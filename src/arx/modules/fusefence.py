@@ -469,7 +469,7 @@ def resolve(top: str, name: str, start: str | None = None, pid: int | None = Non
             if part in ("", ".") or (part == ".." and _same_dir(here, root)):
                 continue
             _step(here, pid)
-            fd, st, to = _look(part, here, pid)
+            fd, st, to = look(part, here, pid)
             if to is not None:
                 links += 1
                 if not to or links > MAX_LINKS or (not parts and not follow):
@@ -490,7 +490,7 @@ def resolve(top: str, name: str, start: str | None = None, pid: int | None = Non
                 return _no("missing")   # «fichero/…»
             os.close(here)
             here = fd
-    except _Served:
+    except Served:
         return _no("risky")
     except OSError as e:
         return _no(_errwhy(e))
@@ -502,7 +502,7 @@ def resolve(top: str, name: str, start: str | None = None, pid: int | None = Non
                 os.close(fd)
 
 
-class _Served(Exception):
+class Served(Exception):
     """Lo sirve un FUSE que no es de fiar: no se le pregunta."""
 
 
@@ -511,7 +511,7 @@ def _same_dir(a: int, b: int) -> bool:
     return (x.st_dev, x.st_ino) == (y.st_dev, y.st_ino)
 
 
-def _look(name: str, dfd: int, pid: int | None):
+def look(name: str, dfd: int, pid: int | None = None):
     """(descriptor O_PATH o None, stat, a dónde apunta si es un enlace) de lo que hay en esa carpeta, sin seguirlo."""
     extra = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     if not getattr(os, "O_PATH", 0):
@@ -523,7 +523,7 @@ def _look(name: str, dfd: int, pid: int | None):
     keep = False
     try:
         if fd_risky(fd, pid):   # cruzó a un montaje que no es de fiar: ni su fstat
-            raise _Served
+            raise Served
         _step(fd, pid)
         st = os.fstat(fd)
         if _stat.S_ISLNK(st.st_mode):

@@ -41,9 +41,10 @@ class _Rounds(unittest.TestCase):
         self.did, self.hold, self.held = [], {}, threading.Event()
         g = self.g = types.SimpleNamespace(
             stop=threading.Event(), written=threading.Event(), queue=collections.deque(), counts=collections.Counter(),
-            zones={}, tops=[], dirwatch_fd=-1, rewalk_due=False, failed=[], authorship=None, _walk_due=lambda: False)
+            zones={}, tops=[], top_ids={}, dirwatch_fd=-1, rewalk_due=False, failed=[], authorship=None, _walk_due=lambda: False)
         g._not_marked = lambda path, why: g.failed.append(f"{path}: {why}")
-        for name in ("mark_data", "mark_files", "mark_canaries", "mark_zones", "_walk_dirs", "_dirwatch_read"):
+        for name in ("mark_data", "mark_files", "mark_canaries", "mark_zones", "_walk_dirs", "_dirwatch_read",
+                     "look_at_tops"):
             setattr(g, name, lambda name=name: self.work(name))
         self.r = g.rounds = gaterounds.Rounds(g)
         self.addCleanup(self.end)
@@ -300,7 +301,8 @@ class WhatAnAccountServesIsNotTouched(unittest.TestCase):
         with mock.patch.object(gate, "_libc", lambda: None):
             self.g = gate.Gate({}, mode="prevent")
         self.marks = []
-        self.g.libc = types.SimpleNamespace(fanotify_mark=lambda fd, fl, mask, dfd, path: self.marks.append(path) or 0)
+        self.g.libc = types.SimpleNamespace(
+            fanotify_mark=lambda fd, fl, mask, dfd, path: self.marks.append(path or os.fstat(dfd).st_ino) or 0)
         self.g.fd = 50
         for p in (mock.patch.object(fusefence, "risky", self.risky),
                   *(mock.patch.object(os, n, self.not_there(getattr(os, n))) for n in ("stat", "lstat", "scandir"))):
@@ -319,8 +321,16 @@ class WhatAnAccountServesIsNotTouched(unittest.TestCase):
 
     def test_the_folders_of_a_zone(self):
         self.g.tops = [self.tmp + "/"]
-        self.assertEqual(self.g._walk_dirs(), 3)
-        self.assertEqual(sorted(self.marks), [os.fsencode(os.path.join(self.tmp, d)) for d in ("", "a", "z")])
+        real = fusefence.look
+
+        def look(name, dfd, pid=None):
+            if name == "m":
+                raise fusefence.Served
+            return real(name, dfd, pid)
+        with mock.patch.object(fusefence, "look", look):
+            self.assertEqual(self.g._walk_dirs(), 3)
+        self.assertEqual(sorted(self.marks), sorted(os.stat(os.path.join(self.tmp, d)).st_ino for d in ("", "a", "z")))
+        self.assertEqual(self.g.counts["foreign_mounts"], 1)
         self.assertEqual(self.g.dirs_unread["n"], 1)
         self.assertIn("la sirve el sistema de ficheros de una cuenta", self.g.dirs_unread["why"])
 
@@ -337,7 +347,8 @@ class WhatAnAccountServesIsNotTouched(unittest.TestCase):
             self.g.bait_fd = 51
             self.assertEqual((self.g.mark_files(), self.g.mark_canaries(), self.g.mark_data(), self.g.mark_zones()),
                              (0, 0, 0, 0))
-        self.assertEqual((self.marks, self.g.tops), ([], []))
+        self.assertEqual((self.marks, self.g.top_fds), ([], {}))
+        self.assertEqual(self.g.top_ids, {self.m: "la sirve el sistema de ficheros de una cuenta"})
         self.assertEqual((self.g.counts["foreign_mounts"], self.g.counts["path_errors"]), (6, 0))
 
     def test_the_folders_of_the_scripts(self):

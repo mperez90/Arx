@@ -43,6 +43,7 @@ class Rounds:
         self.piece: str | None = None            # lo que se está repasando…
         self.path: str | None = None             # …la ruta en la que va…
         self.beat_at = 0.0                       # …y desde cuándo
+        self.tops_at = 0.0                       # cuándo se miró por última vez que las raíces son las de antes
         self.first = threading.Event()           # el primer repaso, hecho
         self._first_left: set[str] = set()
         self.zones_new = False                   # hay zonas nuevas: el bucle pone al día el mapa del núcleo
@@ -166,8 +167,14 @@ class Rounds:
                 if piece in todo and self.held.get(piece, 0.0) <= time.monotonic() \
                         and not self._do(piece, self._round_of(piece)):
                     return
-            if self.held.get("zones", 0.0) <= time.monotonic() and g._walk_due() \
-                    and not self._do("zones", g._walk_dirs):
+            now = time.monotonic()
+            if self.held.get("zones", 0.0) > now:
+                continue
+            if g.tops and now - self.tops_at >= IDLE_S:
+                self.tops_at = now
+                if not self._do("zones", g.look_at_tops):
+                    return
+            if g._walk_due() and not self._do("zones", g._walk_dirs):
                 return
 
     def _round_of(self, piece: str):
@@ -178,7 +185,7 @@ class Rounds:
     def _do(self, piece: str, fn) -> bool:
         """Un repaso. False si, mientras tanto, otro hilo siguió por este (o el gate se va)."""
         g, me = self.g, threading.current_thread()
-        zones, tops = g.zones, list(g.tops)
+        zones, tops = g.zones, g.top_ids
         self.path, self.beat_at, self.piece = None, time.monotonic(), piece
         try:
             fn()
@@ -190,7 +197,7 @@ class Rounds:
         if self.thread is not me or g.stop.is_set():
             return False
         self.piece = None
-        tell = g.zones is not zones or g.tops != tops
+        tell = g.zones is not zones or g.top_ids != tops
         if tell:
             self.zones_new = True
         if piece in self._first_left:

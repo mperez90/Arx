@@ -784,6 +784,15 @@ def kernel_dev_of(fd: int, st_dev: int | None = None, proc: str = "/proc") -> in
     return kernel_dev(st_dev)
 
 
+def root_key(fd: int) -> tuple[int, int, int]:
+    """(inodo, dispositivo del superbloque, subvolumen de btrfs o 0) de la carpeta abierta en `fd`: la de una zona."""
+    from arx.modules import fusefence
+    st = os.fstat(fd)
+    mount = fusefence.mount_of_fd(fd)
+    sub = kernel_dev(st.st_dev) if mount and mount.get("fstype") == "btrfs" else 0
+    return st.st_ino, kernel_dev_of(fd, st.st_dev), sub
+
+
 def cgroup_id(path: str) -> int | None:
     try:
         return os.stat(os.path.join(CGROUP_ROOT, path.strip("/"))).st_ino
@@ -884,30 +893,22 @@ class Enforcer:
                 map_update(self.zones_fd, struct.pack("<I", d), struct.pack("<I", v))
         self._zone_devs = want
 
-    def set_roots(self, paths, mountinfo: str | None = None) -> dict:
+    def set_roots(self, roots: dict) -> dict:
         """Las zonas que no son un sistema de ficheros propio (/tmp y /var/tmp en la raíz, las que añadiste), por su
-        carpeta: (ino, s_dev del superbloque, subvolumen de btrfs). En btrfs sin lo de btrfs_inode en el BTF, no: valdría
+        carpeta: {ruta: su `root_key`, o por qué no la tiene}. En btrfs sin lo de btrfs_inode en el BTF, no: valdría
         en todos los subvolúmenes del disco (las cubre fanotify, y queda en `roots_out`). {ruta: por qué no}."""
         if not self.walking:
-            return {p: "walk" for p in paths}
-        from arx.modules import kshield
+            return {p: "walk" for p in roots}
         ids, out = {}, {}
-        for path in list(paths)[:ZONE_ROOTS_MAX]:
-            try:
-                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
-            except OSError as e:
-                out[path] = e.strerror or "open"
-                continue
-            try:
-                st = os.fstat(fd)
-                dev = kernel_dev_of(fd, st.st_dev)
-            finally:
-                os.close(fd)
-            sub = kshield.subvol_dev(path, st)
-            if sub and self.off.get("btrfs") is None:
+        for path, key in roots.items():
+            if isinstance(key, str):
+                out[path] = key
+            elif key[2] and self.off.get("btrfs") is None:
                 out[path] = "btrfs"
-                continue
-            ids[path] = struct.pack("<QQQ", st.st_ino, dev, sub)
+            elif len(ids) >= ZONE_ROOTS_MAX:
+                out[path] = "full"
+            else:
+                ids[path] = struct.pack("<QQQ", *key)
         top, low = {}, {}
         by: dict[bytes, list] = {}
         for k in ids.values():
