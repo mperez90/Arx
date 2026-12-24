@@ -39,7 +39,7 @@ import time
 import unicodedata
 
 from arx import config, obstime, sshsig, throttle, totp
-from arx.i18n import lang, tr
+from arx.i18n import N_, lang, tr
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9._-]{2,31}$")
 RESERVED = frozenset({"root", "arx", "system", "admin", "superadmin", "daemon", "nobody", "arx-admin", "everyone"})
@@ -365,8 +365,17 @@ def seed_entropy(text: str) -> bytes | None:
     return None
 
 
+# alta12: la semilla de recuperación se guarda con N=2^15, no con el SCRYPT_N de las claves. Son 128 bits de azar (12
+# palabras BIP-39): nadie los adivina a ningún coste de scrypt, así que bajarlo no debilita nada; y así las versiones
+# anteriores a la 0.1.2, que no leen más de 2^15 (64 MiB), aceptan esas 12 palabras tras bajar de versión. Solo para lo
+# que sale de new_seed: nunca para algo que elige una persona (una clave), que sigue con SCRYPT_N.
+SEED_SCRYPT_N = 2 ** 15
+
+
 def _seed_hash(ent: bytes) -> dict:
-    return hash_pw(ent.hex())
+    if not isinstance(ent, bytes) or len(ent) != 16:
+        raise ValueError("a recovery seed is 16 bytes of entropy")
+    return hash_pw(ent.hex(), n=SEED_SCRYPT_N)
 
 
 # ── TOTP por cuenta ──────────────────────────────────────────────────────────
@@ -856,6 +865,200 @@ def new_install(cfg: dict | None) -> bool:
     return not c.get("auth_word") and not c.get("accounts_since")
 
 
+# alta12: lo que deja una instalación que tuvo cuentas (o un Arx anterior), para no crear una «primera» cuenta libre
+LOG_ACCOUNT_KINDS = ("account_created", "accounts_recreated", "account_enrolled", "account_recovered",
+                     "account_authorized", "account_transfer_done", "accounts_reclaimed", "accounts_start_over")
+ACCOUNT_TRACES = ("accounts", "accounts_since", "governs", "gate_photo", "retained_config", "sealed_log")
+
+
+def governed_traces(cfg: dict | None = None, scope: str = "install") -> list[str]:
+    """Las huellas de que este servidor ya se gobernó con cuentas de Arx, cada una por su nombre:
+      · «accounts» y «accounts_since»: accounts.json, o la marca de la configuración;
+      · «governs», «gate_photo», «retained_config»: en el estado del gate, su marca de que gobierna, su foto de las
+        cuentas o la configuración que tenía por buena con cuentas;
+      · «sealed_log»: el registro sellado con eventos de cuentas (también los ficheros apartados).
+    Con `scope` «install» (lo que mira el alta), además lo que deja un Arx anterior aunque no se sepa si tuvo cuentas:
+      · «tpm_counter»: el contador del TPM pasado de cero sin un estado de esta instalación que lo explique
+        («tpm_unknown»: el TPM no contesta ahora; se vuelve a probar);
+      · «pinned_sets»: conjuntos fijados en bpffs que no sujeta nadie vivo;
+      · «previous_install»: el registro sellado dice que el gate encontró una instalación anterior.
+    Vacío: una instalación nueva de verdad."""
+    c = cfg if cfg is not None else (config.load_config() or {})
+    out = []
+    from arx.modules import uninstall
+    if os.path.exists(config.state_dir() / uninstall.UNFINISHED_MARK):
+        out.append("uninstall_unfinished")
+    if load()["accounts"]:
+        out.append("accounts")
+    if c.get("accounts_since"):
+        out.append("accounts_since")
+    d = config.read_json(config.state_dir() / GATE_STATE, {})
+    d = d if isinstance(d, dict) else {}
+    if d.get("governs"):
+        out.append("governs")
+    photo = d.get("accounts_photo") if isinstance(d.get("accounts_photo"), dict) else {}
+    if photo.get("accounts"):
+        out.append("gate_photo")
+    held = (d.get("photos") or {}).get("config") if isinstance(d.get("photos"), dict) else None
+    if isinstance(held, dict) and (held.get("accounts_since") or (held.get("accounts") or {}).get("require_key")):
+        out.append("retained_config")
+    log_kinds = LOG_ACCOUNT_KINDS + (("self_tamper",) if scope == "install" else ())
+    try:
+        from arx.modules import logchain, response
+        found = logchain.records(response._incidents_path(), log_kinds)
+        if any(r.get("kind") in LOG_ACCOUNT_KINDS for r in found):
+            out.append("sealed_log")
+        if scope == "install" and any(str(r.get("fp_key") or "").startswith("self_tamper|previous|") for r in found):
+            out.append("previous_install")
+    except Exception as e:  # noqa: BLE001 - sin poder leerlo, no se da por limpio: se dice
+        from arx.modules import vitals
+        vitals.swallowed("accounts.governed_traces.log", e)
+        out.append("sealed_log_unreadable")
+    if scope != "install":
+        return out
+    out += _tpm_trace(d)
+    try:
+        from arx.modules import bpflsm, selfprotect
+        if any(selfprotect._set_occupied(p) is False or selfprotect._set_orphan(p) in ("orphan", "unlisted")
+               for p in bpflsm.secret_sets()):
+            out.append("pinned_sets")
+    except Exception as e:  # noqa: BLE001 - sin bpffs (otro sistema, sin root): nada que mirar ahí
+        from arx.modules import vitals
+        vitals.swallowed("accounts.governed_traces.bpffs", e)
+    return out
+
+
+def _tpm_trace(state: dict) -> list[str]:
+    from arx import tpmseal
+    try:
+        if not tpmseal.available():
+            return []
+        seen = tpmseal._nv_seen()
+        if seen is None:
+            return ["tpm_unknown"]
+        if seen <= 0:
+            return []
+        if isinstance(state.get("tpm"), dict):
+            from arx.modules import selfprotect
+            verdict, _body = tpmseal.state_open(selfprotect.GATE_SEAL, dict(state))
+            if verdict == "ok":
+                return []   # el contador es el de esta instalación: su estado sellado casa con él
+            if verdict == "unavailable":
+                return ["tpm_unknown"]
+        return ["tpm_counter"]
+    except Exception as e:  # noqa: BLE001 - lo que no se pudo mirar no se da por limpio
+        from arx.modules import vitals
+        vitals.swallowed("accounts._tpm_trace", e)
+        return ["tpm_unknown"]
+
+
+def ever_governed(cfg: dict | None = None) -> bool:
+    """¿Queda alguna huella de que aquí hubo cuentas (o un Arx anterior)? Sin ninguna, la primera cuenta se crea libre."""
+    return bool(governed_traces(cfg))
+
+
+TRACE_TEXT = {
+    "accounts": N_("the accounts file"), "accounts_since": N_("the accounts mark in the configuration"),
+    "governs": N_("the gate's mark that it governs with accounts"), "gate_photo": N_("the gate's photo of the accounts"),
+    "retained_config": N_("the configuration the gate held as good"), "sealed_log": N_("account events in the sealed log"),
+    "sealed_log_unreadable": N_("a sealed log that cannot be read"), "tpm_counter": N_("the TPM counter of an earlier Arx"),
+    "tpm_unknown": N_("the TPM, which does not answer now (try again in a minute)"),
+    "pinned_sets": N_("sets pinned in bpffs by an earlier Arx"),
+    "previous_install": N_("the sealed log says there was an earlier installation of Arx"),
+    "uninstall_unfinished": N_("an uninstall of Arx that did not finish (sudo arx uninstall)"),
+}
+
+
+def traces_text(traces: list[str]) -> str:
+    return ", ".join(tr(TRACE_TEXT[t]) if t in TRACE_TEXT else t for t in traces)
+
+
+def no_free_first_text(traces: list[str]) -> str:
+    """Por qué no se crea una «primera» cuenta libre, y qué hacer."""
+    return tr("this server already had Arx accounts ({traces}): no first account is created anew. Recover the superadmin "
+              "with its 12 words:  sudo arx setup  (it asks for them). If you are reinstalling and nobody has them:  "
+              "sudo arx setup --start-over  (critical, told on every channel; what was before has no continuity)",
+              traces=traces_text(traces))
+
+
+def start_installed_gate(wait_s: float = 15.0) -> bool:
+    """El gate instalado y parado se arranca antes de decidir nada (quien guarda la foto de las cuentas es él). True si
+    contesta."""
+    from arx import runcmd
+    if _ask_gate({"op": "status"}, timeout=2.0) is not None:
+        return True
+    unit = "/etc/systemd/system/arx-gate.service"
+    if not (os.path.exists(unit) and os.path.isdir("/run/systemd/system") and runcmd.tool("systemctl")
+            and hasattr(os, "geteuid") and os.geteuid() == 0):
+        return False
+    runcmd.run(["systemctl", "start", "arx-gate"], check=False, timeout=60)
+    end = time.monotonic() + wait_s
+    while time.monotonic() < end:
+        if _ask_gate({"op": "status"}, timeout=2.0) is not None:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def start_over_blocker() -> str | None:
+    """`--start-over` no es más barato que las 12 palabras cuando alguien puede comprobarlas: con el gate gobernando
+    (también el que estaba instalado y parado: se arranca primero), o con su foto de las cuentas en el disco y el gate
+    sin contestar, no vale. None: se puede empezar de nuevo."""
+    up = start_installed_gate()
+    state = gate_state()
+    if state == "rules":
+        return tr("Arx's gate still governs this server with its accounts: --start-over does not replace them. Recover "
+                  "the superadmin with its 12 words:  sudo arx setup")
+    if state == "silent":
+        return gate_silent_text()
+    if not up and "gate_photo" in governed_traces(scope="accounts"):
+        return tr("the gate's state still holds the photo of the accounts and the gate does not answer: start it "
+                  "(sudo systemctl start arx-gate) and recover the superadmin with its 12 words:  sudo arx setup")
+    return None
+
+
+def reclaim(name: str, seed_text: str, new_pw: str, language: str | None = None):
+    """alta12: el superadmin de un servidor cuyo accounts.json ya no las tiene, con sus 12 palabras. Las comprueba el
+    gate con su foto; con ese pase, accounts.json se rehace desde la foto del gate y la cuenta se recupera (clave,
+    código y semilla nuevos). Crítico y aviso por los canales. (hecho, motivo, secreto TOTP, semilla)"""
+    name = clean_name(name)
+    problem = password_problem(new_pw, name)
+    if problem:
+        return False, problem, None, None
+    if not start_installed_gate() or gate_state() != "rules":
+        return False, tr("nobody on this server can check the 12 words now (no gate with the photo of the accounts): "
+                         "if you are reinstalling,  sudo arx setup --start-over"), None, None
+    r = _ask_gate({"op": "authorize", "account": name, "perm": "self", "seed": str(seed_text or ""),
+                   "action": "account reclaim"})
+    if not r or not r.get("ok"):
+        _record("account_recover_failed", "high", tr("account {name}: wrong recovery seed", name=name), account=name)
+        return False, tr("the recovery words do not match"), None, None
+    _GATE.update(grant=r.get("grant"), account=name)
+    p = _ask_gate({"op": "photo", "grant": r.get("grant")}, timeout=10.0) or {}
+    if not p.get("ok") or not p.get("accounts"):
+        return False, tr("Arx's gate did not hand over its photo of the accounts ({why})", why=p.get("why") or "?"), \
+            None, None
+    from arx.modules import selfprotect
+    plan = selfprotect._revert_plan(p)
+    with config.locked("accounts"), unannounced():
+        if load()["accounts"]:
+            return False, tr("there are already accounts: the superadmin is {o}", o=owner() or "?"), None, None
+        _save(plan["accounts"] or {"accounts": p["accounts"]}, vouch=False)   # lo que el gate ya tiene
+    with config.locked():
+        cfg = config.load_config_disk() or {}
+        if not cfg.get("accounts_since"):
+            cfg["accounts_since"] = _iso(_now())
+            config.save_config(cfg)
+    ok, why, secret, seed = recover(name, seed_text, new_pw, language)
+    if not ok:
+        return ok, why, secret, seed
+    _record("accounts_reclaimed", "crit", tr("the accounts file was rebuilt from the gate's photo and {name} recovered "
+                                              "its account with its 12 words", name=name), account=name)
+    _notify(tr("🚨 Arx: the accounts file of this server was rebuilt from what the gate holds, and {name} recovered "
+               "the superadmin with its 12 words. If it wasn't you, act now.", name=name))
+    return True, "", secret, seed
+
+
 def keyless() -> list[str]:
     """Las cuentas activas que pueden hacer algo crítico y no tienen llave: su segundo factor para eso es el TOTP,
     cuyo secreto está en el servidor."""
@@ -881,6 +1084,24 @@ def key_warning() -> str | None:
     return tr("⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code; a key is "
               "stronger. Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)",
               names=", ".join(names))
+
+
+REQUIRE_KEY_ON = "sudo arx config set accounts.require_key true"
+
+
+def require_key_advice() -> str | None:
+    """alta12 (5): un servidor con cuentas y sin accounts.require_key (las instalaciones de antes de la 0.1.2 no lo
+    traen): lo que proponen arx doctor, arx status y el resumen tras actualizar, con la orden exacta. Nunca se pone solo:
+    dejaría fuera de lo crítico a quien no tiene llave."""
+    if not exist() or require_key():
+        return None
+    names = keyless()
+    if names:
+        return tr("accounts.require_key is off: what is critical is approved with the key and the 6-digit code. Add a "
+                  "security key to {names}:  sudo arx account key add  — and then:  {cmd}", names=", ".join(names),
+                  cmd=REQUIRE_KEY_ON)
+    return tr("accounts.require_key is off and every account has a key: to make what is critical always ask for it:  "
+              "{cmd}", cmd=REQUIRE_KEY_ON)
 
 
 def _host() -> str:
@@ -1120,7 +1341,8 @@ def _new_account(name: str, display: str, role: str, perms, pw: str, by: str, la
 
 
 def init_superadmin(name: str, display: str, pw: str, by: str = "setup", language: str | None = None,
-                    require_key_if_new: bool = False) -> tuple[bool, str, str | None, list | None]:
+                    require_key_if_new: bool = False,
+                    start_over: bool = False) -> tuple[bool, str, str | None, list | None]:
     """La primera cuenta: el superadmin. (hecho, motivo, secreto TOTP, semilla). Queda «pendiente» hasta su primer
     código válido. `require_key_if_new` (setup y `arx account init`; decisión 17 de 0.1.2): en una instalación nueva
     (`new_install`), accounts.require_key queda puesto; la primera llave de cada cuenta entra con su código."""
@@ -1128,6 +1350,13 @@ def init_superadmin(name: str, display: str, pw: str, by: str = "setup", languag
     problem = name_problem(name) or password_problem(pw, name)
     if problem:
         return False, problem, None, None
+    # alta12: con cualquier huella de que aquí ya hubo cuentas (o un Arx anterior), no hay «primera» cuenta libre: las
+    # 12 palabras del superadmin (reclaim) o, si nadie puede comprobarlas, empezar de nuevo a la vista (start_over)
+    traces = [] if load()["accounts"] else governed_traces()
+    if traces and not start_over:
+        return False, no_free_first_text(traces), None, None
+    if traces and (blocker := start_over_blocker()):
+        return False, blocker, None, None
     was_lost = lost()
     with config.locked("accounts"):
         d = load()
@@ -1137,14 +1366,22 @@ def init_superadmin(name: str, display: str, pw: str, by: str = "setup", languag
         d["accounts"][name] = a
         _set_secret(name, secret)
         _save(d)
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     fresh = not was_lost and new_install(cfg)
     cfg.pop("auth_word", None)            # la palabra deja de existir: nada vuelve a ella
     cfg.setdefault("accounts_since", _iso(_now()))
     if require_key_if_new and fresh and "require_key" not in (cfg.get("accounts") or {}):
         cfg["accounts"] = {**(cfg.get("accounts") or {}), "require_key": True}
     config.save_config(cfg)
-    if was_lost:   # recrear el superadmin tras perder accounts.json: siempre con aviso crítico
+    if traces:   # empezar de nuevo: crítico, por todos los canales, y lo de antes queda sin continuidad
+        _record("accounts_start_over", "crit", tr("Arx accounts started over on this server: {name} is the new superadmin "
+                                                   "(by {by}); what was before ({traces}) has no continuity from here",
+                                                   name=name, by=by, traces=traces_text(traces)),
+                account=name, traces=traces)
+        _notify(tr("🚨 Arx: the accounts of this server were started over and {name} is the new superadmin. What was "
+                   "before has no continuity. If it wasn't you, someone with root is taking over Arx on this server.",
+                   name=name))
+    elif was_lost:   # recrear el superadmin tras perder accounts.json: siempre con aviso crítico
         _record("accounts_recreated", "crit", tr("the Arx accounts file was lost or emptied and {name} was created as "
                                                   "the new superadmin (by {by})", name=name, by=by), account=name)
         _notify(tr("🚨 Arx: the accounts file was lost or emptied and {name} was created as the new superadmin. If it "

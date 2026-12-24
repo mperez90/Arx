@@ -331,8 +331,8 @@ class Told(Case):
         """El vigía del gate, por si el hilo está parado en una lectura; y el repaso de cada 2 s, lo que hay que decir."""
         src = inspect.getsource(gate.run_service)
         self.assertLess(src.index("_stuck("), src.index("g.privcheck.overdue()"))
-        self.assertLess(src.index("g.privcheck.overdue()"), src.index("writer.check()"))
-        self.assertLess(src.index("g.mark_privileged()"), src.index("g.privcheck.flush()"))
+        self.assertLess(src.index("g.privcheck.overdue()"), src.index("(writer.check, g.rounds.check)"))
+        self.assertLess(src.index('g.rounds.ask("privileged")'), src.index("g.privcheck.flush()"))
 
 
 class Leaving(Case):

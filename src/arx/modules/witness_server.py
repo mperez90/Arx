@@ -632,6 +632,7 @@ class Witness:
         con él parado), o con su verificador hacia atrás (contadores de códigos o de llaves que bajan, la marca de
         que el servidor se gobierna con cuentas quitada)."""
         old, new = (a.get("last") or {}).get("gate"), p.get("gate")
+        self._runs_transition(a, old, new)
         if not (isinstance(old, dict) and isinstance(new, dict)):
             return
         pending = a.get("gate_pending")
@@ -657,6 +658,19 @@ class Witness:
         if old.get("files") and new.get("files") and old.get("files") != new.get("files"):
             self.alert(a, "high", None, tr("its gate was restarted and now trusts a different configuration, mode or "
                                            "pause than before: they may have been written while it was stopped"))
+
+    def _runs_transition(self, a: dict, old, new) -> None:
+        """Los programas del núcleo de ese servidor: si dejaron de contestar a su gate, o si lo hicieron entre dos latidos
+        (el mismo gate cuenta más veces). Un Arx que no lo manda, nada."""
+        was, now = (g.get("runs") if isinstance(g, dict) and isinstance(g.get("runs"), dict) else {} for g in (old, new))
+        if now.get("ok") is False:
+            if was.get("ok") is not False:
+                self.alert(a, "crit", None, tr("its gate says that Arx's kernel programs do not answer: they do not decide "
+                                               "anything until they do"))
+        elif isinstance(now.get("gaps"), int) and isinstance(was.get("gaps"), int) and now["gaps"] > was["gaps"] and \
+                was.get("ok") is not False and old.get("started") == new.get("started"):
+            self.alert(a, "crit", None, tr("its gate says that Arx's kernel programs did not answer for a while since the "
+                                           "last beat; now they do"))
 
     def _auth_transition(self, a: dict, oa, na) -> None:
         """Lo sellado del gate de antes de reiniciarse frente a cómo encontró su estado el de ahora."""
@@ -1808,8 +1822,8 @@ def print_pair(base: Path | None = None, url_hint: str | None = None) -> int:
     host = url_hint or f"https://{os.uname().nodename}:{DEFAULT_PORT}"
     print(tr("One-time pairing code (15 minutes): {code}", code=code))
     print(tr("On the server to protect, run:"))
-    print(f"  arx witness add {host} --pin {pin} --code {code} --key {key}")
-    print(tr("  (use the address at which that server reaches this one)"))
+    print(f"  arx witness add {host} --pin {pin} --key {key}")
+    print(tr("  (it asks for the code; use the address at which that server reaches this one)"))
     return 0
 
 

@@ -80,13 +80,26 @@ t = time.time(); r = s.ask_gate({\"op\": \"status\"}, timeout=10); print(\"statu
 s.forget_identity(); u = \"arx-gate.service\"; m = s._systemd_main(u)
 print(\"identidad del gate vista por un cliente: MainPID\", m, \"comienzo\", m and s._stat(m) and s._stat(m)[1] / s._clk_tck(), \"tiempos\", s._unit_times(u), \"candidatos\", s._candidates(u), \"main\", s._main_pid(u), \"forged\", s._forged.get(u), \"duda\", s._ambiguous.get(u))"
     ls -la /run/arx/ 2>&1 | head -5
-    journalctl -u arx-gate --no-pager -o short-monotonic -n 25' 2>&1 | sed 's/^/    /' | cut -c1-220
+    journalctl -u arx-gate --no-pager -o short-monotonic -n 25 --since -10min' 2>&1 | sed 's/^/    /' | cut -c1-220
 }
 word() { acct "$@"; }   # los labs de antes de rc14 lo llamaban así
 
 reaches() { a nc -z -w 3 victim "$1" 2>/dev/null; }
 # Arx corre como root con el .deb: un trozo de Python con su mismo código
 vpy() { docker exec -i "$VIC" python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz'); $1"; }
+# alta12: lo que Arx deja en el sistema (unidades en marcha o fallidas, sus ficheros, directorios, bpffs, reglas de
+# auditd cargadas, su tabla de nftables y el programa), para comparar antes de instalarlo y después de purgarlo
+arx_traces() {
+  v bash -c '{
+    systemctl list-units --all --plain --no-legend "arx*" 2>/dev/null | awk "\$3 != \"inactive\" {print \"unit\", \$1, \$2, \$3, \$4}"
+    find /etc/systemd/system /etc/audit /etc/dpkg /usr/lib/arx -name "*arx*" 2>/dev/null | sed "s/^/file /"
+    ls -d /etc/arx /var/lib/arx /run/arx /usr/lib/arx 2>/dev/null | sed "s/^/dir /"
+    ls /sys/fs/bpf 2>/dev/null | grep "^arx" | sed "s/^/bpffs /"
+    if command -v auditctl >/dev/null 2>&1; then auditctl -l 2>/dev/null | grep -E "key=arx|-k arx" | sed "s/^/audit /"; fi
+    nft list table inet arx >/dev/null 2>&1 && echo "nft table inet arx"
+    command -v arx >/dev/null 2>&1 && echo "program arx"
+  } | sort'
+}
 # Libera lo que caduca, como si hubiera pasado el techo de la reincidencia (7 días; la cuenta no caduca)
 release() {
   vpy "from datetime import datetime, timedelta, timezone as t
@@ -148,6 +161,7 @@ step "instalación real: .deb, setup por consola, recon, learn, seal, servicio"
 docker_dns_save
 v systemctl start nftables
 docker_dns_restore
+ARX_BEFORE=$(arx_traces)   # alta12: lo de Arx antes de instalarlo (al final, purgado, igual)
 v bash -c 'rm -rf /build && mkdir /build && cp -r /src/src /src/packaging /build/ && cd /build && packaging/build-deb.sh 2>&1 | tail -1 && dpkg -i dist/arx_all.deb >/dev/null'
 check "el paquete instala arx" v arx --version
 # Sin proveedores LLM. rc14: desatendido, desde un fichero de respuestas 0600 con el superadmin; su autenticador y sus

@@ -364,11 +364,12 @@ class Elevation(unittest.TestCase):
         self.assertTrue(privwatch._removable("/dev/sdb", sys_root=sysr))
 
     def test_nosuid_mounts(self):
-        nosuid = mock.Mock(f_flag=getattr(os, "ST_NOSUID", 2))
-        with mock.patch.object(os, "statvfs", return_value=nosuid):
-            self.assertFalse(privwatch._suid_applies(1, self.p.root))
-        with mock.patch.object(os, "statvfs", return_value=mock.Mock(f_flag=0)):
-            self.assertTrue(privwatch._suid_applies(1, self.p.root))
+        opened = mock.patch.object(privwatch.fusefence, "safe_open", lambda path, flags: os.open("/", os.O_RDONLY))
+        for flag, want in ((getattr(os, "ST_NOSUID", 2), False), (0, True)):
+            with opened, mock.patch.object(os, "fstatvfs", return_value=mock.Mock(f_flag=flag)):
+                self.assertIs(privwatch._suid_applies(1, self.p.root), want)
+        with mock.patch.object(privwatch.fusefence, "safe_open", lambda path, flags: None):
+            self.assertFalse(privwatch._suid_applies(1, self.p.root))   # de lo que sirve el FUSE de una cuenta, no
 
     def test_sudo_chroot_from_an_account_that_does_not_administer(self):
         """CVE-2025-32463: el sudo del paquete, con -R, desde quien no está en sudoers."""
@@ -722,10 +723,17 @@ class LoginRecords(unittest.TestCase):
                'auid=1000 tty=(none) old-ses=4294967295 ses=3 res=1']
         forged = ['type=LOGIN msg=audit(1700000000.2:6): pid=999999902 uid=33 old-auid=4294967295 auid=0 '
                   'tty=(none) old-ses=4294967295 ses=9 res=1']
+        from arx.modules import containers, exeid
         with mock.patch.object(kcover.os, "readlink", lambda p: "/usr/sbin/sshd" if "999999901" in p
                                else "/usr/sbin/php-fpm8.2"):
-            got = kcover.login_records([pam, forged])
-        self.assertEqual([(f["kind"], f["sev"], f["target"]["loginuid"]) for f in got], [("self_tamper", "med", 0)])
+            with mock.patch.object(exeid, "another", return_value=False):
+                got = kcover.login_records([pam, forged])
+            self.assertEqual([(f["kind"], f["sev"], f["target"]["loginuid"]) for f in got], [("self_tamper", "med", 0)])
+            # corre otro fichero que el sshd de aquí: en un contenedor es el suyo; fuera, no es un inicio de sesión
+            with mock.patch.object(exeid, "another", lambda pid, path: (pid, path) == (999999901, "/usr/sbin/sshd")):
+                for box, n in (({"id": "x"}, 0), (None, 1)):
+                    with mock.patch.object(containers, "of_process", return_value=box):
+                        self.assertEqual(len(kcover.login_records([pam])), n)
         # O-N4: Teleport, xinetd o Webmin (un script de perl: por su comm) abren sesiones con pam_loginuid
         webmin = ['type=LOGIN msg=audit(1700000000.3:7): pid=999999903 uid=0 old-auid=4294967295 auid=1000 '
                   'tty=(none) old-ses=4294967295 ses=11 comm="miniserv.pl" res=1']
@@ -996,6 +1004,12 @@ class KernelPrograms(unittest.TestCase):
         self.assertTrue(kguard.package_transaction(12, proc=p.root, paths=paths))
         self.assertTrue(kguard.package_transaction(14, proc=p.root, paths=paths))
         self.assertFalse(kguard.package_transaction(21, proc=p.root, paths=paths))
+        # lo que corre cada uno, y su script, se miran por el camino que no espera a nadie
+        from arx.modules import fusefence
+        with mock.patch.object(fusefence, "is_one_of", return_value=False) as asked:
+            self.assertFalse(kguard.package_transaction(14, proc=p.root, paths=paths))
+        self.assertEqual([c.args[0] for c in asked.call_args_list],
+                         [f"{p.root}/14/exe", f"{p.root}/13/exe", mgr["unattended-upgrade"]])
         # S-N3: un padre llamado dpkg que no es el dpkg del sistema (cp /bin/sh /tmp/x/dpkg), o el script detrás de -c
         fake = os.path.join(tempfile.mkdtemp(dir=p.root), "dpkg")
         open(fake, "w").close()
@@ -1018,7 +1032,7 @@ class KernelPrograms(unittest.TestCase):
         self.assertFalse(kguard.should_stop({**ev, "class": "unknown"}))
         # un servicio: solo si lo negó el núcleo o su programa no es de un paquete o es temporal (bloque 11)
         blk = {"hook": "blk", "pid": 9, "loginuid": None, "denied": False, "class": "service"}
-        with mock.patch.object(kguard, "_packaged", lambda exe: exe == "/usr/bin/dd" or None):
+        with mock.patch.object(kguard, "_packaged", lambda exe, *_a: exe == "/usr/bin/dd" or None):
             self.assertFalse(kguard.should_stop({**blk, "exe": "/usr/bin/dd"}))
         self.assertTrue(kguard.should_stop({**blk, "exe": "/tmp/.x/wiper"}))
         self.assertFalse(kguard.should_stop({**blk, "exe": "/tmp/.x/wiper", "mode": "nolu"}))   # bloque 10
@@ -1141,7 +1155,7 @@ class KernelPrograms(unittest.TestCase):
 class BpfLoads(unittest.TestCase):
     def test_the_bpf_program_assembles_with_and_without_loads(self):
         off = {"hooks": {"read": 1, "load": 2, "bpf": 3}, "arg": {"read": 1, "load": 0, "bpf": 0, "attr": 1},
-               "loginuid": 2000}
+               "loginuid": 2000, "group_leader": 16, "start": 24}
         plain = modguard.bpf_program(off, 5, 6, 7)
         maps = {"marked": 12, "nonadmins": 13, "admins": 14, "sessions": 15}
         loads = modguard.bpf_program(off, 5, 6, 7, 8, maps, 10, 11)
@@ -1343,8 +1357,9 @@ class IoUring(unittest.TestCase):
         os.makedirs(os.path.join(p.root, "51", "fd"))
         os.symlink("anon_inode:[io_uring]", os.path.join(p.root, "51", "fd", "4"))
         kcover._state["uring_seen"].clear()
-        from arx.modules import provenance
-        with mock.patch.object(provenance, "package_of", lambda exe: "mariadb-server" if "mariadb" in exe else None):
+        from arx.modules import exeid, provenance
+        with mock.patch.object(provenance, "package_of", lambda exe: "mariadb-server" if "mariadb" in exe else None), \
+                mock.patch.object(exeid, "another", lambda *_a: False):       # el /proc es simulado: no hay programa que mirar
             got = kcover.io_uring_scan(proc=p.root, budget_s=5)
         self.assertEqual([(f["kind"], f["target"]["exe"]) for f in got], [("io_uring_use", "/opt/x/agent")])
         self.assertTrue((kcover._load().get("io_uring") or {}).get("users") is not None)

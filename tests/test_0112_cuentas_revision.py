@@ -113,7 +113,7 @@ class S5_PassesBoundToTheOperation(_Gate):
         """`arx protect modules guard off`: abre la ventana de módulos (gasta el pase) y después escribe config.json."""
         c = self.creds("maintain", "protect modules guard")
         self.assertTrue(self.ask({"op": "unlock", "scope": "modules", **c.gate})["ok"])
-        config.save_config({**config.load_config(), "modules": {"guard": "observe"}})
+        config.save_config({**config.load_config_disk(), "modules": {"guard": "observe"}})
         self.assertTrue(self.ask({"op": "wrote", "file": "config", **c.gate,
                                   "sha256": config.written_sha256(config.config_path())})["ok"])
 

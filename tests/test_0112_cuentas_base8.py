@@ -67,9 +67,9 @@ class V1OnlyExactlyWhatWasSealedComesBack(_Restart):
 
     def test_the_previous_copy_does_not_come_back_on_its_own(self):
         self.start()
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         config.save_config({**cfg, "modules": {"guard": "observe"}})
-        config.save_config({**config.load_config(), "modules": {"guard": "enforce"}})   # el último cambio: endurece
+        config.save_config({**config.load_config_disk(), "modules": {"guard": "enforce"}})   # el último cambio: endurece
         self.restart()
         self.k._persist_auth()
         p = config.config_path()
@@ -119,7 +119,7 @@ class V3WhatIsVouchedForIsSealedAtOnce(_Restart):
         self.sealed_once()
         self.assertEqual(self.login("mperez", KEY, "configure", "config set lang"), "mperez")
         before = gate_state()["photos"]["config"].get("lang")
-        config.save_config({**config.load_config(), "lang": "en" if before != "en" else "es"})
+        config.save_config({**config.load_config_disk(), "lang": "en" if before != "en" else "es"})
         self.assertEqual(gate_state()["photos"]["config"].get("lang"), self.k.files["config"].get("lang"))
 
     def test_what_the_watcher_takes_is_sealed_too(self):
@@ -264,7 +264,8 @@ class ChangedWhileTheGateWasStopped(_Restart):
         sec["accounts_totp"] = {}
         config.save_secrets(sec)
         accounts._forget_gate()
-        ok, why, self.secrets["otro"], _ = accounts.init_superadmin("otro", "x", "otra frase larga de verdad")
+        with mock.patch.object(accounts, "governed_traces", lambda *a, **k: []):   # root sin la orden oficial (alta12: ella ya no crea otra primera cuenta)
+            ok, why, self.secrets["otro"], _ = accounts.init_superadmin("otro", "x", "otra frase larga de verdad")
         self.assertTrue(ok, why)
         for tpm in (False, True):
             with self.subTest(tpm=tpm):

@@ -20,7 +20,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import modguard, selfprotect  # noqa: E402
 
-OFF = {"hooks": {"read": 1, "load": 2, "bpf": 3}, "arg": {"read": 1, "load": 0, "bpf": 0, "attr": 1}}
+OFF = {"hooks": {"read": 1, "load": 2, "bpf": 3}, "arg": {"read": 1, "load": 0, "bpf": 0, "attr": 1},
+       "group_leader": 16, "start": 24}
 
 
 class Programs(unittest.TestCase):
@@ -188,6 +189,7 @@ class ProtectIdsCost(unittest.TestCase):
         self.mg.protect_ids([3, 4], now=1000.0)
         n = len(self.reads)
         with mock.patch.object(self.b, "_libc", mock.Mock(syscall=lambda *a: 7)), \
+                mock.patch("arx.modules.ftguard.loadable", lambda attr: None), \
                 mock.patch.dict(self.b.SYS_BPF, {self.b.platform.machine(): 321}):
             self.b._sys(self.b.BPF_PROG_LOAD, b"\0" * 8)      # un programa nuevo (otro objeto tras el mismo número)
         self.mg.protect_ids([3, 4], now=1002.0)
@@ -201,7 +203,7 @@ class ProtectIdsCost(unittest.TestCase):
 
     def test_arx_processes_are_listed_once_per_sync(self):
         k = selfprotect.Keeper({"modules": {"guard": "enforce"}, "protect": {"enabled": True}})
-        k.mg = mock.Mock(own_fds=lambda: [], prog_ids=set())
+        k.mg = mock.Mock(own_fds=lambda: [], prog_ids=set(), hold_attempts=lambda: [])
         k.sg = mock.Mock(fds=[])
         k.mg_mode = "enforce"
         calls = []

@@ -34,7 +34,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, runcmd
+from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.textio import textlines
 
@@ -76,7 +76,8 @@ _COB_RED = {"imds_access": ("cred", 4, "TA0006"), "beacon": ("c2", 3, "TA0011"),
 CANARY = "canary"
 _CANARY_KINDS = {"canary_echo": (CANARY, 3, "TA0006")}
 _EVASION_KINDS = {"log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "self_tamper", "self_stopped",
-                  "log_injection", "web_log_forged", "own_mark_foreign", "firewall_weakened", "sysctl_weakened"}
+                  "log_injection", "web_log_forged", "own_mark_foreign", "firewall_weakened", "sysctl_weakened",
+                  "kernel_switch"}
 _SEV = {"info": 0, "low": 1, "med": 2, "high": 3, "crit": 4}
 _lock = threading.Lock()                 # el barrido y el vigía de exec escriben el mismo estado
 _priv_cache: dict[str, tuple[float, str]] = {}
@@ -335,6 +336,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
             # un SDK de un servicio pide token y credenciales por diseño: débil; confirma solo con algo grave (O4). Ronda
             # 3: también desde cualquier principal de una cuenta de sistema (cron:www-data con WP-CLI y el SDK de S3)
             cap = 2
+        if kind == "beacon" and str(t.get("principal") or "").startswith("unit:"):
+            cap = 2   # un servicio habla con regularidad por diseño: débil; confirma solo con algo grave
         return cls, min(sev, cap)
     if kind == "outbound_sweep":   # rc9: explorar la red desde dentro (descubrimiento; con otra clase, una historia);
         return DISCOVERY, sev     # grave solo si fue contra la red interna desde una cuenta que no sirve nada
@@ -350,6 +353,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
     if kind in ("suid_new", "sgid_new", "file_caps_new", "uid0_account", "sensitive_denied",
                 "ptrace_attach", "kernel_module_new", "kernel_module_hidden"):
         return PRIVESC, sev
+    if kind == "table_emptied":   # la recarga del propio firewall del host no es de ninguna cuenta
+        return None if t.get("unit") else (EVASION, sev)
     if kind in _EVASION_KINDS:
         return EVASION, sev
     if kind == "integrity":
@@ -941,7 +946,7 @@ def _artifact_c2(user: str) -> list[tuple[str, int]]:
     seen = 0
     for base in _WRITABLE_PLACES:
         base = base.rstrip("/")
-        for dirpath, dirnames, files in os.walk(base, followlinks=False):
+        for dirpath, dirnames, files in fswalk.tree(base):
             if dirpath.count("/") - base.count("/") >= SWEEP_DEPTH:
                 dirnames[:] = []
             for name in files:
@@ -1119,7 +1124,7 @@ def _sweep_drops(user: str, ran=()) -> list[str]:
     found, seen = [], 0
     for base in _WRITABLE_PLACES:
         base = base.rstrip("/")
-        for dirpath, dirnames, files in os.walk(base, followlinks=False):
+        for dirpath, dirnames, files in fswalk.tree(base):
             if dirpath.count("/") - base.count("/") >= SWEEP_DEPTH:
                 dirnames[:] = []
             for name in files:
@@ -1231,17 +1236,18 @@ def _drop_jobs(user: str) -> list[str]:
     return out
 
 
-def _can_log_in(user: str) -> bool:
+def _can_log_in(user: str, ips=None) -> bool:
     """¿Es una puerta? Con shell de entrada y con contraseña o llaves, también una cuenta de sistema (en pruebas:
     `backup`, uid 34, con /bin/bash y la contraseña que el bot adivinó desde dentro, quedó abierta tras la contención)."""
-    from arx.modules import response
+    from arx.modules import doors, response
     try:
         p = pwd.getpwnam(user)
     except KeyError:
         return False
     if p.pw_uid == 0 or not response._login_shell(user):
         return False
-    return p.pw_uid >= 1000 or response._can_log_in(user)
+    # rc4 (puertas): la misma verdad que la guarda de no dejar fuera, leída al revés: lo seguro y lo dudoso son puerta
+    return doors.can_get_in(user, origins=ips)   # from where the intruder came: the sshd of those addresses
 
 
 def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
@@ -1263,10 +1269,12 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
     if rep["evidence"]:
         rep["done"].append(tr("programs kept as evidence: {q}", q=", ".join(rep["evidence"])))
     # la cuenta: si puede entrar al sistema y no es la última de administración
-    if _can_log_in(user) and priv != "root":
+    if _can_log_in(user, actor.get("ips")) and priv != "root":
         ip = (actor.get("ips") or [""])[0]
+        ats = sorted(str(s.get("at")) for s in actor["signals"] if s.get("at"))
         f = {"kind": "login_users", "sev": "crit", "detail": tr("intrusion confirmed on account {user}", user=user),
-             "target": {"user": f"{user}@{ip}" if ip else user}, "fp_key": f"intrusion|{user}"}
+             "target": {"user": f"{user}@{ip}" if ip else user}, "fp_key": f"intrusion|{user}",
+             **({"since": ats[0]} if ats else {})}   # rc4 (puertas): el comienzo, para «lo de antes del incidente»
         ident = response.contain_identity(f, tr("Arx, on its own: intrusion confirmed by deterministic signals"),
                                           cfg=cfg, indefinite_origin=True)
         rep["done"].append(ident.get("summary") or "")

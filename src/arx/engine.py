@@ -514,9 +514,19 @@ class Engine:
     `on_usage(proveedor, modelo, entrada, salida, papel, de_caché)` recibe lo que cobró cada respuesta (contabilidad
     real)."""
 
+    @property
+    def cfg(self):
+        """Si es una foto de lo en vigor (load_config), lo de ahora; si no, la dada."""
+        held = self._cfg
+        return config.load_config() if isinstance(held, dict) and held.get(config.IN_FORCE_MARK) else held
+
+    @cfg.setter
+    def cfg(self, value):
+        self._cfg = value
+
     def __init__(self, cfg: dict | None = None, post=_http_post, max_tokens: int = 16000, role: str | None = None,
                  on_usage=None, budget_role: str | None = None):
-        self.cfg = cfg if cfg is not None else config.load_config()
+        self._cfg = cfg if cfg is not None else config.load_config()
         self._post = post
         self.max_tokens = max_tokens
         self.role = role

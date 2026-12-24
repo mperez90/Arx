@@ -385,19 +385,18 @@ class ElsewhereMounted(Base):
     """Lo que corre un proceso puede estar en un sistema de ficheros que atiende una cuenta: el hilo del conector no le
     pregunta nunca nada."""
     def test_who_answers(self):
-        st = os.stat(self.su)
-        with mock.patch.object(fusefence, "stat_proc_exe", return_value=st) as exe, \
-                mock.patch.object(fusefence, "safe_stat", return_value=st) as path, \
+        st, asked = os.stat(self.su), []
+        with mock.patch.object(fusefence, "safe_stat", side_effect=lambda p, follow=True: asked.append(p) or answers.get(p)), \
                 mock.patch.object(os, "stat", side_effect=AssertionError):
+            exe, root, there = "/proc/300/exe", "/proc/300/root", "/proc/300/root/usr/bin/su"
+            answers = {exe: st, root: st, there: st}
             self.assertIs(privwatch._same_file("/usr/bin/su", 300, "/proc"), st)
-            exe.assert_called_once_with(300)
-            path.assert_called_once_with("/usr/bin/su", seen_by=300)
-            path.return_value = None
+            self.assertEqual(asked, [exe, root, there])
+            del answers[there]
             self.assertIsNone(privwatch._same_file("/usr/bin/su", 300, "/proc"))
-            exe.return_value = None
-            path.reset_mock()
+            answers.clear()
             self.assertIsNone(privwatch._same_file("/usr/bin/su", 300, "/proc"))
-            path.assert_not_called()
+            self.assertIsNone(privwatch._exe_stat(300, "/proc"))
 
     def test_what_cannot_be_asked_gives_no_reason(self):
         self.runs(300, self.su)
@@ -407,7 +406,7 @@ class ElsewhereMounted(Base):
             self.assertFalse(privwatch._plain_still(300, self.p.root))
             privwatch.on_exec(300)
             self.assertNotIn(300, privwatch._plain)
-            with mock.patch.object(privwatch, "_path_stat", return_value=None):
+            with mock.patch.object(fusefence, "safe_stat", return_value=None):
                 self.assertIsNone(privwatch._ran_reason(300, 500, self.su, None, self.p.root))
 
 

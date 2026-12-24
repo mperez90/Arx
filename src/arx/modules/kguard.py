@@ -149,7 +149,8 @@ def offsets(btf: b.BTF) -> dict:
     m = btf.member
     out: dict = {"hooks": {}, "arg": {},
                  "loginuid": m("task_struct", "loginuid"), "tgid": m("task_struct", "tgid"),
-                 "group_leader": m("task_struct", "group_leader"), "start_boottime": m("task_struct", "start_boottime"),
+                 "group_leader": m("task_struct", "group_leader"), 
+                 "start_boottime": m("task_struct", "start_boottime") or m("task_struct", "real_start_time"),
                  "comm": m("task_struct", "comm"),
                  "cred_uid": m("cred", "uid"), "cred_euid": m("cred", "euid"), "cred_suid": m("cred", "suid"),
                  "cred_fsuid": m("cred", "fsuid"), "cred_gid": m("cred", "gid"), "cred_egid": m("cred", "egid"),
@@ -1340,6 +1341,13 @@ class KernelCover:
             self.why["pin_guard"] = tr("the pinned lineage is not guarded on this kernel (it needs the shield maps "
                                        "and the inode and bpf_map hooks)")
             return
+        if not sh.has_arx(os.getpid()):
+            # la guarda niega a quien no sea Arx: hasta que el gate está comprobado como tal, no se pone (retry_pin_guard)
+            self.pin_waits = True
+            self.why["pin_guard"] = tr("waiting until the gate is verified as Arx's own process")
+            return
+        self.pin_waits = False
+        self.why.pop("pin_guard", None)
         try:
             self.pindir_fd = self._map(16, 8, 4, b"arx_ks_pindir")
             self.pinids_fd = self._map(4, 8, 64, b"arx_ks_pinids")
@@ -1348,12 +1356,12 @@ class KernelCover:
             self.why["pin_guard"] = str(e)[:200]
             return
         b.map_update(self.pindir_fd, key, struct.pack("<Q", 1))
-        for fd in (getattr(lin, a) for a, *_r in lin.MAPS.values()):
+        for fd in lin.map_fds():
             mid = _fdinfo(fd).get("map_id")
             if isinstance(mid, int) and mid:
                 b.map_update(self.pinids_fd, struct.pack("<I", mid), struct.pack("<Q", 1))
         fds = {"pindir": self.pindir_fd, "pinids": self.pinids_fd, "pindeny": self.pindeny_fd,
-               "arxcg": sh.fds_dict()["arxcg"]}
+               "arxid": sh.fds_dict()["arxid"]}
         self.pin_seen: dict[int, int] = {}
         for name, (func, dirs) in _ks.PIN_GUARD.items():
             tid = (self.off.get("func_ids") or {}).get(func)
@@ -1367,6 +1375,13 @@ class KernelCover:
                 self.loaded[name] = True
             except b.BpfError as e:
                 self.why[name] = str(e)[:300]
+
+    def retry_pin_guard(self) -> bool:
+        """La guarda de lo clavado, si esperaba a que el gate estuviera comprobado y ya lo está. True si se puso ahora."""
+        if not getattr(self, "pin_waits", False):
+            return False
+        self._load_pin_guard()
+        return not self.pin_waits
 
     def set_valuable(self, trees, budget: int, window_s: int, accept=False, budgets: dict | None = None,
                      actor_budgets: dict | None = None, names: dict | None = None, roots: dict | None = None) -> dict:
@@ -1383,7 +1398,7 @@ class KernelCover:
                 self.why["valuable"] = tr("its maps could not be created")
                 return {}
             try:
-                vb = self.valuable = _ks.ValuableBrake(self.off, self.shield.fds_dict()["arxcg"],
+                vb = self.valuable = _ks.ValuableBrake(self.off, self.shield.fds_dict()["arxid"],
                                                        self.shield.fds_dict().get("exempt"))
             except b.BpfError as e:
                 self.why["valuable"] = str(e)[:200]
@@ -1581,6 +1596,8 @@ class KernelCover:
                 # (#11), siguen apuntando y el gate siguiente lo retoma sin hueco
                 self.lineage.disarm()
             self.armed = False
+        if getattr(self, "shield", None) is not None and hasattr(self.shield, "release"):
+            self.shield.release()   # otro hilo del gate puede estar poniendo al día su mapa de identidad
         mine = set(self.fds)
         b.close_fds(self.fds, links=[x[2] for x in getattr(self, "links", []) if x[2] in mine])
         self.fds = []
@@ -1800,7 +1817,7 @@ def should_stop(ev: dict) -> bool:
     if ev.get("denied") or ev.get("kstopped"):
         return True
     if cls == "service" and hook in ("blk", "blkpg", "agent") and (temp_exe(ev.get("exe")) or
-                                                                  _packaged(ev.get("exe")) is False):
+                                                                  _packaged(ev.get("exe"), ev.get("pid")) is False):
         return True   # bloque 11: un servicio, solo si su programa no es de ningún paquete o corre desde un sitio temporal
     return False
 
@@ -1848,6 +1865,7 @@ def act(ev: dict, *_ignored) -> dict:
 
 
 def _arx(pid: int) -> bool:
+    """¿Es de Arx, o puede serlo (una unidad en duda)? Solo para no pararlo: quien esté en duda se avisa igual."""
     try:
         from arx.modules import selfprotect
         return pid in selfprotect.arx_procs()
@@ -1864,12 +1882,12 @@ def _who(e: dict) -> str:
               if e.get("loginuid") is not None else "")
 
 
-def _packaged(exe: str | None) -> bool | None:
+def _packaged(exe: str | None, pid: int | None = None) -> bool | None:
     if not exe or temp_exe(exe):
         return False
     try:
-        from arx.modules import provenance
-        return bool(provenance.package_of(exe))
+        from arx.modules import exeid
+        return bool(exeid.package(pid, exe))
     except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: no se sabe
         return None
 
@@ -1903,9 +1921,10 @@ def _sev(e: dict, hook: str) -> str:
         return "crit" if hook in CREDENTIAL_HOOKS or e.get("denied") else "high"
     if hook in CREDENTIAL_HOOKS:
         return "crit"
-    if hook in ("blk", "blkpg") and _disk_tool(e.get("exe")):
+    from arx.modules import exeid
+    if hook in ("blk", "blkpg") and _disk_tool(e.get("exe")) and not exeid.another(e.get("pid"), e.get("exe")):
         return "low"
-    return "crit" if _packaged(e.get("exe")) is False else "high"
+    return "crit" if _packaged(e.get("exe"), e.get("pid")) is False else "high"
 
 
 def _disk_tool(exe: str | None) -> bool:
@@ -1942,7 +1961,9 @@ def package_transaction(pid: int, proc: str = "/proc", depth: int = 16, paths=MA
     cada antepasado (mismo dispositivo e inodo que el gestor de paquetes del sistema) y, en los que son Python o Perl
     (dnf, unattended-upgrades), por su script, que tiene que ser el del sistema y estar donde va el script (no detrás
     de un -c). Lo de un paquete no se para nunca (grub-install a mitad de escribir el arranque dejaría el servidor sin
-    arrancar: O6/S10)."""
+    arrancar: O6/S10). Lo que corre y la ruta de su script los elige cada proceso: se miran sin esperar a nadie
+    (fusefence.is_one_of)."""
+    from arx.modules import fusefence
     ids = _file_ids(paths)
     if not ids:
         return False
@@ -1953,10 +1974,9 @@ def package_transaction(pid: int, proc: str = "/proc", depth: int = 16, paths=MA
             ppid = int(raw.rsplit(")", 1)[1].split()[1])
         except (IndexError, ValueError):
             return False
+        if fusefence.is_one_of(f"{proc}/{p}/exe", ids):
+            return True
         try:
-            st = os.stat(f"{proc}/{p}/exe")
-            if (st.st_dev, st.st_ino) in ids:
-                return True
             exe = os.path.basename(os.readlink(f"{proc}/{p}/exe").removesuffix(" (deleted)"))
         except OSError:
             exe = ""
@@ -1964,7 +1984,7 @@ def package_transaction(pid: int, proc: str = "/proc", depth: int = 16, paths=MA
             argv = _read(f"{proc}/{p}/cmdline", 1024).split("\0")
             script = argv[1] if len(argv) > 1 and not argv[1].startswith("-") else \
                 (argv[2] if len(argv) > 2 and argv[1] in _PY_FLAGS else None)
-            if script and script.startswith("/") and _file_ids([script]) & ids:
+            if script and script.startswith("/") and fusefence.is_one_of(script, ids):
                 return True
         if ppid <= 1:
             return False

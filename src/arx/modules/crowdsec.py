@@ -152,10 +152,9 @@ def ensure_sets() -> bool:
     from arx.modules import response
     if not response._nft_setup():
         return False
-    try:
-        rules = runcmd.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
-                               timeout=30).stdout
-    except (OSError, subprocess.TimeoutExpired):
+    from arx.modules import netcover
+    rules = netcover._present()
+    if rules is None:   # sin saber qué hay, nada: las reglas quedarían dos veces
         return False
     script = []
     for fam, name in SETS.items():
@@ -166,7 +165,7 @@ def ensure_sets() -> bool:
         if "@cs_block4" not in body:
             # 0.1.2 · lim-red (revisión #13): en cabeza, pero DETRÁS de la exención de los sockets de Arx (marca y
             # cgroup de su servicio): una decisión de CrowdSec sobre la IP de un servicio que usa Arx no le corta
-            own = re.search(r'cgroupv2 level 2 "[^"]+" socket mark 0x0*30a5 accept # handle (\d+)', body)
+            own = re.search(r'cgroupv2 level 2 "[^"]+" socket mark 0x0*30a5 (?:meta mark set 0x0*30a5 )?accept # handle (\d+)', body)
             at = f"add rule inet arx {chain} position {own.group(1)}" if own else f"insert rule inet arx {chain}"
             script.append(f"{at} ip6 saddr @cs_block6 drop")
             script.append(f"{at} ip saddr @cs_block4 drop")

@@ -91,21 +91,31 @@ class TheTableAcceptsArxFirst(unittest.TestCase):
 
     def test_the_exemption_needs_the_mark_and_arx_cgroup(self):
         cmds = [" ".join(c) for c in selfnet.mark_rules("table inet arx {\n}\n", self.CG)]
-        self.assertIn(f'nft insert rule inet arx output socket cgroupv2 level 2 "{self.CG}" meta mark {self.MARK} '
-                      f"accept", cmds)
-        self.assertIn(f'nft insert rule inet arx input socket cgroupv2 level 2 "{self.CG}" socket mark {self.MARK} '
-                      f"accept", cmds)
+        for chain in ("output", "input"):         # y la pone en el paquete, que es lo que mira ownmark
+            self.assertIn(f'nft insert rule inet arx {chain} socket cgroupv2 level 2 "{self.CG}" socket mark {self.MARK} '
+                          f"meta mark set {self.MARK} accept", cmds)
+
+    def test_the_rule_of_an_earlier_version_is_replaced(self):
+        old = f'socket cgroupv2 level 2 "{self.CG}" socket mark {self.MARK} accept'
+        handled = (" chain input {\n  " + old + " # handle 7\n }\n chain output {\n  " + old + " # handle 8\n }\n")
+        cmds = [" ".join(c) for c in selfnet.mark_rules(handled, self.CG, handled)]
+        self.assertEqual([c for c in cmds if "delete" in c], ["nft delete rule inet arx output handle 8",
+                                                              "nft delete rule inet arx input handle 7"])
+        self.assertEqual(sum(f"meta mark set {self.MARK} accept" in c for c in cmds), 2)
+        new = handled.replace(" accept", f" meta mark set {self.MARK} accept")
+        self.assertEqual(selfnet.mark_rules(new, self.CG, new), [])
 
     def test_without_its_own_cgroup_there_is_no_exemption(self):
         handled = (" chain input {\n  socket mark " + self.MARK + " accept # handle 7\n }\n"
-                   " chain output {\n  meta mark " + self.MARK + " accept # handle 8\n }\n")
+                   " chain output {\n  socket mark " + self.MARK + " meta mark set " + self.MARK +
+                   " accept # handle 8\n }\n")
         cmds = [" ".join(c) for c in selfnet.mark_rules(handled, None, handled)]
         self.assertEqual(sorted(cmds), ["nft delete rule inet arx input handle 7",
                                         "nft delete rule inet arx output handle 8"])   # la de antes, sin cgroup, fuera
 
     def test_it_must_be_the_first_rule_and_is_renewed_on_each_start(self):
-        rule_in = f'socket cgroupv2 level 2 "{self.CG}" socket mark {self.MARK} accept'
-        rule_out = f'socket cgroupv2 level 2 "{self.CG}" meta mark {self.MARK} accept'
+        rule_in = rule_out = \
+            f'socket cgroupv2 level 2 "{self.CG}" socket mark {self.MARK} meta mark set {self.MARK} accept'
         handled = (" chain input {\n  ip saddr @crowdsec drop # handle 3\n  " + rule_in + " # handle 7\n }\n"
                    " chain output {\n  " + rule_out + " # handle 8\n }\n")
         cmds = [" ".join(c) for c in selfnet.mark_rules(handled, self.CG, handled)]
@@ -210,8 +220,7 @@ class ScopedC2Cut(unittest.TestCase):
     def test_a_foreign_socket_with_arx_mark_is_reported(self):
         from arx.modules import flowwatch
         flowwatch._foreign_marks.clear()
-        with mock.patch.object(flowwatch, "_own_socket_inodes", lambda: {"11"}), \
-                mock.patch.object(flowwatch, "_owner_pid", lambda inode, proc="/proc": None):
+        with mock.patch.object(flowwatch, "_owner_pid", lambda inode, proc="/proc": None):
             flowwatch.note([{"cookie": 1, "uid": 65534, "dst": C2, "dport": 443, "sport": 41000, "inode": 99,
                              "mark": selfnet.OWN_MARK, "data_segs_out": 1, "bytes_acked": 1}], 1000.0, listening=set())
             (f,) = flowwatch.foreign_mark_findings(1000.0)
@@ -250,13 +259,14 @@ class CrowdSecGoesBehindArx(unittest.TestCase):
         return sent[0]
 
     def test_its_drops_go_right_after_the_exemption(self):
-        listing = ('table inet arx { # handle 1\n\tchain input { # handle 2\n'
-                   '\t\tsocket cgroupv2 level 2 "system.slice/arx.service" socket mark 0x000030a5 accept # handle 7\n'
-                   '\t\tip saddr @block_ipv4 drop # handle 9\n\t}\n\tchain forward { # handle 3\n\t}\n}\n')
-        script = self._run(listing)
-        self.assertIn("add rule inet arx input position 7 ip saddr @cs_block4 drop", script)
-        self.assertIn("add rule inet arx input position 7 ip6 saddr @cs_block6 drop", script)
-        self.assertIn("insert rule inet arx forward ip saddr @cs_block4 drop", script)   # sin exención: en cabeza
+        for own in ("", "meta mark set 0x000030a5 "):         # la de antes y la de ahora
+            listing = ('table inet arx { # handle 1\n\tchain input { # handle 2\n'
+                       f'\t\tsocket cgroupv2 level 2 "system.slice/arx.service" socket mark 0x000030a5 {own}accept # handle 7\n'
+                       '\t\tip saddr @block_ipv4 drop # handle 9\n\t}\n\tchain forward { # handle 3\n\t}\n}\n')
+            script = self._run(listing)
+            self.assertIn("add rule inet arx input position 7 ip saddr @cs_block4 drop", script)
+            self.assertIn("add rule inet arx input position 7 ip6 saddr @cs_block6 drop", script)
+            self.assertIn("insert rule inet arx forward ip saddr @cs_block4 drop", script)   # sin exención: en cabeza
 
     def test_without_the_exemption_at_the_head(self):
         script = self._run("table inet arx {\n\tchain input {\n\t}\n\tchain forward {\n\t}\n}\n")

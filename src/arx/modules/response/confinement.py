@@ -638,6 +638,12 @@ def boot_restore() -> str:
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("response.boot_restore", _err)
         confined = broken
+    try:   # 0.1.2 · egreso: la cadena que corta a los servicios vigilados, antes de que arranque el primero
+        from arx.modules import cutchain
+        if os.path.exists(cutchain.path()):
+            cutchain.lay()
+    except Exception as _err:  # noqa: BLE001 - cada servicio la vuelve a poner al arrancar
+        vitals.swallowed("response.boot_restore", _err)
     msg = tr("containment back in the kernel: {blocks} · confinements: {confined}", blocks=blocks, confined=confined)
     _base.record({"kind": "boot_restore", "detail": msg})
     return msg
@@ -776,7 +782,7 @@ def _extend_containment(blk: dict) -> int:
     if tool == "sigstop" and exe.startswith(baseline._SYSTEM_DIRS):
         return 0   # 03-H12: los procesos nuevos de un programa del sistema no se suspenden «por ser ese programa»
     births: dict = {}
-    pids = [p for p in actuators._pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not actuators._is_own_process(p)]
+    pids = [p for p in actuators._pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not actuators._spared(p)]
     if tool == "sigstop":
         cands = [p for p in pids if p not in (revert.get("pids") or [])]
         plan = {"tool": "sigstop", "exe": exe, "pids": cands, "pid_only": True,

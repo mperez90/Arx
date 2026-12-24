@@ -15,8 +15,11 @@ import tempfile  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, os.path.join(HERE, "..", "src")]
+
 import _chainkit as ck  # noqa: E402
+import arx  # noqa: E402
 
 pgp = ck.pgp
 ROOT = ck.ROOT
@@ -65,8 +68,6 @@ class CommittedKey(unittest.TestCase):
 
     def test_install_sh_carries_its_own_version_as_the_minimum(self):
         """S-H7: install.sh nunca instala una versión más vieja que la suya; la suya es la de arx.__version__ (sync)."""
-        sys.path.insert(0, os.path.join(ROOT, "src"))
-        import arx
         with open(os.path.join(ROOT, "packaging", "install.sh"), encoding="utf-8") as f:
             self.assertIn(f'\nARX_MIN_VERSION="{arx.__version__}"\n', f.read())
         d = tempfile.mkdtemp()

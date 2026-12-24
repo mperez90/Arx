@@ -558,11 +558,13 @@ def _sudo_defaults(output: str) -> tuple[bool, bool, dict, frozenset]:
     return noexec, env, per, frozenset(keep)
 
 
-def _sudo_root(output: str) -> bool:
-    """¿Le concede `sudo -l` algo equivalente a root (`grant_is_root`)? Las etiquetas (NOEXEC, SETENV) pasan a los
-    comandos que siguen en la misma lista hasta que otra las cambia, como en sudoers. `(ALL, !root)` no es root."""
+def sudo_root_grants(output: str) -> list[dict]:
+    """Lo que `sudo -l` concede que equivale a root (`grant_is_root`), cada uno con «nopasswd» (la etiqueta NOPASSWD que
+    lleva). Las etiquetas (NOEXEC, SETENV, NOPASSWD) pasan a los comandos que siguen en la misma lista hasta que otra
+    las cambia, como en sudoers. `(ALL, !root)` no es root."""
     body = output.split("may run the following commands", 1)[-1] if "may run the following" in output else ""
     g_noexec, g_env, per, keep = _sudo_defaults(output)
+    out: list[dict] = []
     for line in textlines(body)[1:]:
         m = re.match(r"\s*\(([^)]*)\)\s*(.*)$", line)
         if not m:
@@ -570,7 +572,7 @@ def _sudo_root(output: str) -> bool:
         runas = m.group(1).split(":")[0].replace(" ", "").split(",")
         if not ({"ALL", "root"} & set(runas)) or "!root" in runas or "!#0" in runas:
             continue
-        noexec, setenv = g_noexec, g_env
+        noexec, setenv, nopasswd = g_noexec, g_env, False
         for raw in _split_cmds(m.group(2)):
             c = raw.strip()
             while True:
@@ -581,14 +583,37 @@ def _sudo_root(output: str) -> bool:
                     noexec = bool(t.group(1))
                 elif t.group(2) == "SETENV":
                     setenv = not t.group(1)
+                elif t.group(2) == "PASSWD":
+                    nopasswd = bool(t.group(1))
                 c = c[t.end():]
             if not c or c.startswith("!"):
                 continue
             prog = _words(c)[0] if _words(c) else ""
             p_noexec, p_env = per.get(prog, (False, False))
             if grant_is_root(c, noexec=noexec or p_noexec, setenv=(setenv or p_env or prog == "ALL"), env_keep=keep):
-                return True
-    return False
+                out.append({"cmd": c, "nopasswd": nopasswd})
+    return out
+
+
+def sudo_default_flags(output: str) -> set[str]:
+    """Las opciones de los Defaults que `sudo -l` dice que se le aplican (las globales y las de esa cuenta, en «Matching
+    Defaults entries»), con su «!»: {"rootpw", "!authenticate", "requiretty", …}."""
+    head = output.split("may run the following commands", 1)[0]
+    flags: set[str] = set()
+    for line in textlines(head):
+        line = line.strip()
+        if not line or line.endswith(":") or line.startswith("Defaults!"):
+            continue
+        for w in line.split(","):
+            w = w.strip()
+            if w and "=" not in w:
+                flags.add(w)
+    return flags
+
+
+def _sudo_root(output: str) -> bool:
+    """¿Le concede `sudo -l` algo equivalente a root (`grant_is_root`)?"""
+    return bool(sudo_root_grants(output))
 
 
 def _by_sudo(name: str) -> bool | None:

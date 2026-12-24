@@ -21,7 +21,7 @@ import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import (execfanwatch, fusefence, gate, kcover, privcontent as pc, privwatch, provenance,  # noqa: E402
+from arx.modules import (execfanwatch, fusefence, gate, gaterounds, kcover, privcontent as pc, privwatch, provenance,  # noqa: E402
                          rpmtrust, statsig)
 
 
@@ -545,7 +545,7 @@ class GateSide(Base):
             g = gate.Gate({"gate": {"mode": mode}}, mode=mode)
         g.policy.admins = set(admins) if admins is not None else None
         g.libc = mock.Mock(fanotify_mark=mock.Mock(return_value=0))
-        g._respond = mock.Mock()
+        g._reply = g._respond = mock.Mock()
         g.keeper = mock.Mock(privileged={})
         return g
 
@@ -560,7 +560,10 @@ class GateSide(Base):
         path, other = self.program(), self.program("ping", data=b"p" * 100)
         g = self.gate()
         g.keeper.privileged = {**self.refs(path), other: ("otra firma", "0" * 64), "/no/such": ("x", "0" * 64)}
+        self.assertTrue(g.privileged_due())
         self.assertEqual(g.mark_privileged(), 1)
+        self.assertFalse(g.privileged_due())
+        self.assertEqual((g.failed, g.counts["path_errors"]), ([], 0))   # lo que ya no está no es un fallo
         st = os.stat(path)
         self.assertEqual(list(g.privileged), [(st.st_dev, st.st_ino)])
         n = g.libc.fanotify_mark.call_count
@@ -569,7 +572,53 @@ class GateSide(Base):
         g.mode = "observe"
         self.assertEqual(g.mark_privileged(), 0)
         self.assertEqual(g.libc.fanotify_mark.call_args[0][1], gate.FAN_MARK_REMOVE)
+        self.assertEqual((g.privileged, g.privileged_due()), ({}, False))
         self.assertEqual(self.gate("observe").mark_privileged(), 0)
+
+    def test_the_loop_always_knows_what_a_mark_is_for(self):
+        """Las marcas se ponen y se quitan en otro hilo: cada programa está en la lista mientras tenga la suya."""
+        path, other = self.program(), self.program("ping", data=b"p" * 100)
+        g, seen = self.gate(), []
+        g.libc.fanotify_mark = lambda fd, how, mask, dfd, p: seen.append((
+            how, (os.stat(p).st_dev, os.stat(p).st_ino) in g.privileged, g.privcheck is not None)) or 0
+        g.keeper.privileged = self.refs(path, other)
+        self.assertEqual(g.mark_privileged(), 2)
+        g.keeper.privileged = self.refs(other)
+        self.assertEqual(g.mark_privileged(), 1)
+        self.assertEqual(seen, [(gate.FAN_MARK_ADD, True, True)] * 3 + [(gate.FAN_MARK_REMOVE, True, True)])
+        self.assertEqual([v[0] for v in g.privileged.values()], [other])
+        g.libc.fanotify_mark = lambda *a: -1                        # la que no se pudo poner no se queda
+        g.keeper.privileged = self.refs(path)
+        self.assertEqual((g.mark_privileged(), g.privileged), (0, {}))
+
+    def test_a_round_that_does_not_end_is_done_again(self):
+        path = self.program()
+        g = self.gate()
+        g.keeper.privileged = self.refs(path)
+        g.rounds = mock.Mock(beat=mock.Mock(side_effect=gaterounds.Superseded))
+        with self.assertRaises(gaterounds.Superseded):
+            g.mark_privileged()
+        self.assertTrue(g.privileged_due())
+        g.rounds = None
+        with mock.patch.object(fusefence, "risky", return_value=True) as risky, \
+                mock.patch.object(gate.os, "stat", side_effect=AssertionError):
+            self.assertEqual(g.mark_privileged(), 0)                # antes de tocarlo, dónde está
+        risky.assert_called_once_with(path)
+        self.assertEqual(g.counts["foreign_mounts"], 1)
+
+    def test_who_answers_from_another_thread_says_nothing_of_the_one_of_the_loop(self):
+        g = self.gate()
+        del g._reply, g._respond
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        g.fd, g.answered = w, None
+        g.keeper.privileged = self.refs(self.program())
+        g.mark_privileged()
+        g.privcheck.respond(9, False)
+        self.assertEqual((os.read(r, 64), g.answered), (gate._RESPONSE.pack(9, gate.FAN_DENY), None))
+        g._respond(9, True)
+        self.assertEqual((os.read(r, 64), g.answered), (gate._RESPONSE.pack(9, gate.FAN_ALLOW), True))
 
     def test_an_update_does_not_lose_the_mark_of_the_new_file(self):
         path = self.program()
@@ -679,9 +728,9 @@ class GateSide(Base):
         path = self.program()
         g = self.gate()
         g.keeper.privileged = self.refs(path)
-        g.mark_privileged()
         g.fd, order = 77, []
-        g._respond = lambda efd, allow: order.append((g.fd, allow))
+        g._reply = lambda efd, allow: order.append((g.fd, allow))
+        g.mark_privileged()
         fd = os.open(path, os.O_RDONLY)
         with mock.patch.object(gate, "_uid", return_value=5), mock.patch.object(g.privcheck, "_alive", return_value=True):
             g.handle_privileged(fd, 4242)

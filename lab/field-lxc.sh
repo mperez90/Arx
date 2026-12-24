@@ -17,6 +17,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
+LXC_T0=$(date +%s)    # el contenedor comparte el reloj del host: el journal que se guarda, desde aquí
 LOG="$OUT/actions.log"
 : > "$LOG"
 : > "$OUT/marks.env"
@@ -80,7 +81,7 @@ mark control_end "$(date -u +%FT%TZ)"
 
 log "== collect"
 in_ct 'cat /var/lib/arx/incidents.jsonl' > "$OUT/incidents.jsonl" 2>/dev/null
-in_ct 'journalctl -u arx --no-pager' > "$OUT/journal.txt" 2>&1
+in_ct "journalctl -u arx --no-pager --since @$LXC_T0" > "$OUT/journal.txt" 2>&1
 in_ct 'arx status' > "$OUT/status.txt" 2>&1
 in_ct 'arx doctor' > "$OUT/doctor.txt" 2>&1
 python3 "$HERE/field/summarize.py" "$OUT"

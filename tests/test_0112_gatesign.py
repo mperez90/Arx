@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import config, consensus, ed25519, statefile, tpmseal  # noqa: E402
-from arx.modules import bpflsm, gatesign, logchain, peers, response, selfprotect, witness  # noqa: E402
+from arx.modules import arxprog, bpflsm, gatesign, logchain, peers, response, selfprotect, witness  # noqa: E402
 from arx.modules import witness_cli as wcli  # noqa: E402
 from arx.modules import witness_server as ws  # noqa: E402
 from _cuentas_fake import CLI, GUARD, KEY, _Gate  # noqa: E402
@@ -963,7 +963,7 @@ class TheCliAsksForThePermission(unittest.TestCase):
 
     def test_each_signing_command_asks_for_its_permission(self):
         self.assertEqual(self.run_cli("witness", "add", "https://w.example:8445", "--pin", "ab" * 32,
-                                      "--code", "AAAA"), 1)
+                                      "--code-stdin"), 1)
         self.assertEqual(self.run_cli("witness", "test"), 1)
         self.assertEqual(self.run_cli("log", "anchor"), 1)
         self.assertEqual(self.asked, [("configure", "witness add"), ("maintain", "witness test"),
@@ -983,14 +983,20 @@ class TheStopOfTheUnit(unittest.TestCase):
     OWN = "{ path=/usr/bin/env ; argv[]=/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz service stopped ; }"
     ARGV = ["/usr/bin/python3", "-I", "-S", "/usr/lib/arx/arx.pyz", "service", "stopped"]
 
-    def check(self, props=None, exe="/usr/bin/python3", argv=None, alive=True, cgroup=True):
+    def check(self, props=None, exe="/usr/bin/python3", argv=None, alive=True, cgroup=True, runs=None, unit=()):
         shown = {"ControlPID": "4321", "SubState": "stop-post", "DropInPaths": "", "ExecStopPost": self.OWN,
                  **(props or {})}
-        with mock.patch("arx.sdbus.show_many", lambda units, ps, path=None: {"arx.service": shown}), \
+        def show_many(units, props, path=None):          # como systemd: solo lo que se le pide
+            return {"arx.service": {k: v for k, v in shown.items() if k in props}}
+        with mock.patch("arx.sdbus.show_many", show_many), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service" if cgroup
                                   else "/user.slice"), \
                 mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, root=None: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
                 mock.patch.object(selfprotect, "_exe_argv", lambda pid: (exe, argv or self.ARGV)), \
+                mock.patch.object(arxprog, "programs", lambda: frozenset({("/usr/lib/arx/arx.pyz",)})), \
+                mock.patch.object(arxprog, "why_not", lambda pid, **kw: runs), \
+                mock.patch.object(selfprotect, "_read_unit_code", lambda _u, shown: list(unit)), \
                 mock.patch.object(selfprotect, "_pid_still", lambda pid, fd: alive):
             return selfprotect.verified_stop_post(4321, 9)
 
@@ -1006,6 +1012,11 @@ class TheStopOfTheUnit(unittest.TestCase):
         self.assertFalse(self.check({"ExecStopPost": "  "}))
         self.assertFalse(self.check(argv=["/usr/bin/python3", "/usr/lib/arx/arx.pyz", "service", "down"]))
         self.assertFalse(self.check(exe="/usr/bin/perl"))
+        self.assertFalse(self.check(argv=["/usr/bin/python3", "/srv/arx.pyz", "service", "stopped"]))
+        self.assertFalse(self.check({"ExecStart": "{ path=/bin/sh ; argv[]=/bin/sh -c x ; }"}))
+        self.assertFalse(self.check(runs="interpreter: /srv/python3"))      # la misma identidad que se pide al guardián
+        self.assertFalse(self.check(runs=arxprog.PENDING))
+        self.assertFalse(self.check(unit=["User= (/etc/systemd/system/service.d/x.conf)"]))
         self.assertFalse(self.check(alive=False))
         self.assertFalse(self.check(cgroup=False))
 
@@ -1635,15 +1646,15 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertEqual(renamed, [])                        # ni se reclama
         self.assertEqual(tmp.read_bytes(), b"llave a medias")
         os.unlink(self.state / "otro-nombre")
-        st = selfprotect._stat(os.getppid())
-        if st is None:
-            self.skipTest("sin /proc")
-        self.g.who = {(os.getppid(), bpflsm.ROLE_GATE, st[1])}   # el gate de antes, registrado y vivo
-        self.k.signer.tick()
-        self.assertTrue(tmp.exists())
-        self.assertIsNone(self.k.signer.orphans_gone)
-        self.g.who = {(2 ** 22 + 7, bpflsm.ROLE_GATE, 5)}     # uno que ya no vive no cuenta
-        self.assertFalse(self.k.signer._other_gate())
+        alive = {4242: (1, 777)}                              # un proceso vivo: su padre y su comienzo
+        with mock.patch.object(selfprotect, "_stat", alive.get):
+            self.g.who = {(4242, bpflsm.ROLE_GATE, 777)}     # el gate de antes, registrado y vivo
+            self.k.signer.tick()
+            self.assertTrue(tmp.exists())
+            self.assertIsNone(self.k.signer.orphans_gone)
+            for gone in ((4242, bpflsm.ROLE_GATE, 5), (2 ** 22 + 7, bpflsm.ROLE_GATE, 777)):
+                self.g.who = {gone}                          # otro con su pid, o uno que ya no vive: no cuenta
+                self.assertFalse(self.k.signer._other_gate())
         self.g.who = set()
         self.k.signer.tick()
         self.assertFalse(tmp.exists())

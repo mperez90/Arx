@@ -286,6 +286,8 @@ def shield_report(st: dict) -> dict:
         # dentro de un contenedor con su espacio de pids) también se dice
         for part, why in sorted((st.get("lineage_partial") or {}).items()):
             missing[f"lineage.{part}"] = str(why)
+    for part, why in sorted((st.get("kernel_reads") or {}).items()):   # quién hizo una carga, quién abrió lo guardado
+        missing[str(part)] = str(why)
     full = {k: int(v) for k, v in (st.get("lineage_counters") or {}).items() if isinstance(v, int) and v > 0}
     # revisión de L1 (punto 5d): un runc dentro de un contenedor que no es el de su imagen no se exime: se dice
     for r in st.get("inner_runtimes") or []:
@@ -295,6 +297,7 @@ def shield_report(st: dict) -> dict:
                                                           "from memory", why=r.get("why") or "?")
     ver = st.get("shield_verified") or {}
     return {"missing": missing, "bad": list(ver.get("bad") or []), "canary": ver.get("canary"), "full": full,
+            "quiet": bool(ver.get("quiet")),
             "loaded": len(st.get("kcover") or []), "verified": ver.get("ok"), "total": ver.get("total"),
             "degraded": {str(h): str(w) for h, w in (st.get("kcover_degraded") or {}).items()}}
 
@@ -305,11 +308,15 @@ def shield_parts(rep: dict) -> list[str]:
     parts += [tr("{h} loaded in a lesser variant (the kernel refused the full one) → {why}", h=h, why=str(w)[:120])
               for h, w in sorted((rep.get("degraded") or {}).items())]
     parts += [tr("link no longer its own: {h}", h=h) for h in rep["bad"]]
+    if rep.get("quiet"):
+        parts.append(tr("its programs do not answer when the gate checks them"))
     if rep["canary"] is False:
         parts.append(tr("the credential canary was not refused"))
-    if rep["full"]:
+    if set(rep["full"]) - {"scripts_full"}:
         parts.append(tr("kernel marks that did not fit (map full): holds {h}, containers {c}",
                         h=rep["full"].get("holds_full", 0), c=rep["full"].get("ctrs_full", 0)))
+    if rep["full"].get("scripts_full"):
+        parts.append(tr("processes whose script the kernel could not note (map full): {n}", n=rep["full"]["scripts_full"]))
     return parts
 
 
@@ -477,7 +484,9 @@ def packaged_fcaps(now: float | None = None, scan=FCAP_SCAN) -> list[str]:
 
 
 # ── S5: quién cambia un loginuid ─────────────────────────────────────────────
+# systemd-executor: desde systemd 255, quien abre la sesión PAM de una unidad (user@<uid>.service, un PAMName=) es él
 PAM_PROGRAMS = frozenset({"sshd", "sshd-session", "sshd-auth", "login", "cron", "crond", "atd", "systemd",
+                          "systemd-executor",
                           "gdm-session-worker", "gdm-session-wor", "lightdm", "sddm-helper", "xrdp-sesman",
                           "systemd-logind", "vsftpd", "proftpd", "pure-ftpd", "run0", "systemd-run", "cockpit-session",
                           "dovecot", "screen", "tmux", "runuser",
@@ -504,8 +513,9 @@ def _login_program(exe: str, comm: str, uid, pid: int) -> bool:
     """M1 (revisión): ¿es un programa de inicio de sesión de verdad? pam_loginuid corre siempre como root: el registro
     LOGIN tiene que traer uid=0 (un webshell de www-data con el nombre de sshd, LD_PRELOAD en un binario del sistema o
     un python con prctl, no). Y además: en un directorio del sistema; en /opt o /usr/local, un fichero de root que nadie
-    más puede cambiar (ni su directorio); Webmin y Usermin (un script de perl, por su nombre), dentro de su unidad."""
-    from arx.modules import procid
+    más puede cambiar (ni su directorio); Webmin y Usermin (un script de perl, por su nombre), dentro de su unidad. Con el
+    proceso vivo, lo que corre es el de esa ruta (en un contenedor, el suyo)."""
+    from arx.modules import containers, exeid, procid
     if str(uid) != "0" or not exe:
         return False
     base = os.path.basename(exe)
@@ -514,9 +524,10 @@ def _login_program(exe: str, comm: str, uid, pid: int) -> bool:
         return any(f"/{u}.service" in cg for u in ("webmin", "usermin"))
     if base not in PAM_PROGRAMS:
         return False
-    if exe.startswith(procid.SYSTEM_DIRS):
-        return True
-    return exe.startswith(_LOCAL_DIRS) and procid.trusted_file(exe) is not None
+    if not (exe.startswith(procid.SYSTEM_DIRS)
+            or (exe.startswith(_LOCAL_DIRS) and procid.trusted_file(exe) is not None)):
+        return False
+    return not exeid.another(pid, exe) or bool(containers.of_process(pid))
 
 
 def login_records(events=None) -> list[dict]:
@@ -1145,7 +1156,7 @@ def io_uring_scan(proc: str = "/proc", budget_s: float = URING_BUDGET_S, now: fl
     """Procesos con io_uring abierto (un fd `anon_inode:[io_uring]`): su E/S no pasa por las llamadas al sistema que
     miran casi todas las herramientas. Uno que no es de un paquete: medio, una vez por programa. Con presupuesto de
     tiempo; lo que no dio tiempo, en la pasada siguiente. Lo visto alimenta la propuesta de kernel.io_uring_disabled."""
-    from arx.modules import provenance
+    from arx.modules import exeid
     now = time.time() if now is None else now
     end = time.monotonic() + budget_s
     seen = _state["uring_seen"]
@@ -1180,7 +1191,7 @@ def io_uring_scan(proc: str = "/proc", budget_s: float = URING_BUDGET_S, now: fl
             continue
         users.append(uid)
         try:
-            pkg = provenance.package_of(exe)
+            pkg = exeid.package(int(p), exe, proc)
         except Exception:  # noqa: BLE001
             pkg = "?"
         if not pkg:

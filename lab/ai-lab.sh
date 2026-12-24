@@ -168,6 +168,7 @@ step "gasto: cada consulta contada"
 check "consultas y tokens en arx ai spend" bash -c "python3 -m arx.cli ai spend | grep -Eq '[1-9][0-9]* queries'"
 check "el modelo falso recibió consultas" test -s /tmp/fake_model.count
 # 0.1.2 (verificación final): todo bloque de datos que llegó al modelo llevaba el sufijo que citaban las instrucciones
+# testigo: al menos un bloque llegó con su sufijo (« ok» en el registro del modelo falso)
 check "ningún bloque de datos llegó sin su sufijo citado" bash -c \
     "grep -q ' ok\$' /tmp/fake_model.fence && ! grep -q UNFENCED /tmp/fake_model.fence"
 
