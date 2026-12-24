@@ -38,13 +38,13 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "path_mnt": 0, "vfs_sb": 8, "d_sb": 56, "task_flags": 216, "tgid": 220, "group_leader": 224,
        "start_boottime": 232, "thread_pid": 240, "task_ptrace": 248, "pid_level": 4, "pid_numbers": 8, "upid_nr": 0,
        "s_magic": 24}
-FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
+FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxid": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
        "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18,
        "vabudget": 19, "vtotal": 20, "vwinused": 21, "vstopped": 22, "vcgc": 24, "vself": 25, "vcgdeep": 26,
        "vtsub": 27, "vansub": 28}
-KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8, 18: 4, 19: 8,
+KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 16, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8, 18: 4, 19: 8,
        20: 4, 21: 16, 22: 4, 24: 16, 25: 4, 26: 8, 27: 16, 28: 16}
-VALUE = {3: 8, 4: 8, 5: 32, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4, 16: 8, 17: 56, 18: 8, 19: 8,
+VALUE = {3: 8, 4: 8, 5: 32, 6: 8, 7: 4, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4, 16: 8, 17: 56, 18: 8, 19: 8,
          20: 32, 21: 8, 22: 16, 24: 16, 25: 16, 26: 4, 27: 8, 28: 8}
 BIRTH = 777 * 10_000_000                                     # el nacimiento del proceso que escribe (ns)
 TASK, LOGINUID, SES = 0x50000, 1000, 4242
@@ -174,7 +174,7 @@ class VM:
             return (self.uid << 32) | self.uid
         if n == kshield.HELPER_CURRENT_CGROUP:
             return 77
-        if n == kshield.HELPER_CURRENT_TASK:
+        if n in (kshield.HELPER_CURRENT_TASK, bpflsm.HELPER_CURRENT_TASK_BTF):
             return TASK
         if n == kshield.HELPER_PID_TGID:
             return (self.tgid << 32) | (self.tgid + 1)
@@ -394,6 +394,16 @@ class WhatCounts(unittest.TestCase):
         fs.vm.now += 30 * SEC
         self.assertEqual(fs.unlink(tmp), 0)
         self.assertEqual(fs.spent(), 0)
+
+    def test_arx_does_not_count_by_its_identity(self):
+        key = struct.pack("<QQ", 4321, 777)                   # su tgid y su comienzo, en ticks (BIRTH)
+        for known, start, spent in ((key, BIRTH, 0), (key, BIRTH + 10 ** 7, 3), (b"", BIRTH, 3)):
+            fs = Fs(budget=2)
+            fs.vm.put(TASK + OFF["start_boottime"], 8, start)
+            if known:
+                fs.vm.update(7, known, struct.pack("<I", 1))
+            got = [fs.unlink(fs.dentry(fs.tree)) for _ in range(3)]
+            self.assertEqual((got[2], fs.spent()), (-bpflsm.EPERM if spent else 0, spent), (known, start))
 
     def test_a_file_from_before_counts(self):
         fs = Fs()

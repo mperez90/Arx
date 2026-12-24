@@ -29,7 +29,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import born, kexec, privwatch, procring, procsig, statsig, vitals
+from arx.modules import born, kexec, privwatch, procring, procsig, statsig, vitals, weblog
 from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
@@ -237,8 +237,10 @@ def _observe(what: int, pid: int) -> None:
         if what == PROC_EVENT_EXEC:
             procring.observe_exec(pid)
             kexec.observe_exec(pid)   # 0.1.2 (H7, H8): `touch -d`, `systemctl stop` en ráfaga (un readlink por exec)
+            weblog.observe_exec(pid)  # rev-caza-012d (W1): quién abre un registro web y sale en ms (una recarga)
         elif what == PROC_EVENT_EXIT:
             procring.observe_exit(pid)
+            weblog.observe_exit(pid)
     except Exception as _err:
         vitals.swallowed("execwatch._observe", _err)
         pass
@@ -1357,6 +1359,7 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
             _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
             procring.lost()   # lo que no se leyó tampoco se vio salir
             born.lost()
+            weblog.execs_lost()
             if not privwatch.has_reader():
                 privwatch.lost(enforce)   # 0.1.2 (H1): se vuelve a mirar /proc (sin lector propio)
             time.sleep(min(30.0, 0.1 * 2 ** fails))
