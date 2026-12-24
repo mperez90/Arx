@@ -3136,6 +3136,10 @@ class Keeper:
         except TotpUnreadable as e:
             self.totp_wait = True
             self.totp_wait_why = _sealed_why(e, self._totp_key_retry)
+            # lo dice ya: el guardián despierta con esto (gate.WAKE_ACTIONS) y le pasa el conjunto en el acto, sin
+            # esperar a su barrido
+            self.__dict__.setdefault("_early_events", []).append({"at": time.time(), "action": "secrets_wait",
+                                                                  "why": self.totp_wait_why})
         except Exception:  # noqa: BLE001
             held = {}
         self._held_start = dict(held)
@@ -13307,6 +13311,10 @@ def run(args) -> int:
             elif gst.get("totp_wait") and gst.get("totp_wait_why") == "sealed":
                 print(tr("  code secrets   the TPM does not open their key: nothing is overwritten and no account code "
                          "can be checked (restart the gate when the TPM is back, or  arx account recover <name>)"))
+            elif gst.get("totp_wait") and not guard_running():
+                print(tr("  code secrets   guarded in the kernel for the previous gate, and Arx's guard, the one that "
+                         "hands them over, is not running:  {cmd}  (meanwhile no account code can be checked)",
+                         cmd=guard_fix()))
             elif gst.get("totp_wait"):
                 print(tr("  code secrets   guarded in the kernel for the previous gate; this one waits for the guardian "
                          "to hand them over (meanwhile no account code can be checked)"))
@@ -13357,11 +13365,13 @@ def run(args) -> int:
         # nunca un ✓ sin que el gate diga que la tiene puesta (en el núcleo, si el núcleo la admite) y, con cuentas,
         # con sus cuentas y los secretos de sus códigos ya tomados
         why = _protect_in_force()
-        if why:
+        if why and not isinstance(why, InForceButNoWindowYet):
             print(why)
             return 1
         print(tr("✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an "
                  "Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it."))
+        if why:
+            print(why)
         return 0
     if cmd == "limits":
         return limits_cmd(args)
@@ -14074,6 +14084,29 @@ def _gate_off(st: dict) -> bool:
     return i18n.starts(st.get("why"), "off (arx protect on)")
 
 
+def guard_running() -> bool:
+    """¿Corre el guardián (arx.service, según systemd)? Él pasa al gate los secretos de los códigos tras un reinicio."""
+    try:
+        return _systemd_main("arx.service") is not None
+    except Exception as _err:  # noqa: BLE001 - sin poder preguntarlo, como si corriera (no se acusa a nadie)
+        vitals.swallowed("selfprotect.guard_running", _err)
+        return True
+
+
+def guard_fix() -> str:
+    """La orden que pone en marcha al guardián: con su unidad instalada, arrancarla; sin ella, instalar el servicio."""
+    try:
+        load = _systemd_show("arx.service", ("LoadState",)).get("LoadState", "")
+    except Exception as _err:  # noqa: BLE001 - un consejo nunca rompe la orden que lo da
+        vitals.swallowed("selfprotect.guard_fix", _err)
+        load = ""
+    return "sudo systemctl start arx" if load == "loaded" else "sudo arx service install"
+
+
+class InForceButNoWindowYet(str):
+    """La protección ya está puesta de verdad (en el núcleo); lo que falta es poder abrir una ventana con una cuenta."""
+
+
 def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> str | None:
     """`arx protect on`, al final: None cuando el gate dice que la protección está puesta de verdad (cargada en el
     núcleo, si el núcleo la admite) y, con cuentas, que ya tiene sus cuentas y los secretos de sus códigos. Si no, con
@@ -14084,9 +14117,10 @@ def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> 
         lsm = bool(bpflsm.available()[0])
     except Exception:  # noqa: BLE001
         lsm = False
-    deadline = time.monotonic() + timeout
+    t0 = time.monotonic()
+    deadline = t0 + timeout
     st: dict = {}
-    said = False
+    said = handed = False
     while True:
         st = ask_gate({"op": "status"}, timeout=3.0) or {}
         off = _gate_off(st)
@@ -14094,6 +14128,12 @@ def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> 
         held = not st.get("totp_wait") and (not accounts.exist() or bool(st.get("accounts")))
         if st and loaded and held:
             return None
+        if st and loaded and not handed and accounts.exist() and not st.get("accounts") and not st.get("word"):
+            # el gate de una instalación nueva toma las primeras cuentas que aparecen (lo mismo que al final de  arx
+            # setup): se le entregan ahora, sin reiniciar nada
+            handed = True
+            ask_gate({"op": "adopt_accounts", "word": ""})
+            continue
         if time.monotonic() >= deadline:
             break
         if not said:
@@ -14111,6 +14151,21 @@ def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> 
                       "vouched, where it is off: vouch it with an account:  sudo arx protect adopt")
         return tr("⚠ Self-protection is in the configuration, but Arx's gate did not put it in the kernel ({why}): "
                   "look at  sudo arx protect status  and  journalctl -u arx-gate", why=why or "?")
+    if (st.get("loaded") or not lsm) and st.get("totp_wait") and not guard_running():
+        # el que pasa los secretos al gate es el guardián: sin él, ninguna cuenta puede abrir una ventana; no se calla
+        return InForceButNoWindowYet(tr("  window with an account: not yet: Arx's guard is not running, and it is the "
+                                        "one that hands the gate the secrets of the codes:  {cmd}", cmd=guard_fix()))
+    if (st.get("loaded") or not lsm) and not st.get("totp_wait") and accounts.exist() and not st.get("accounts"):
+        # puesta de verdad, pero el gate aún no tiene las CUENTAS (no los secretos): sin ellas, ninguna abre una ventana
+        return InForceButNoWindowYet(tr("  window with an account: not yet: Arx's gate does not have the accounts: "
+                                        "finish  sudo arx setup  (it hands them over at the end) or restart the "
+                                        "machine (the gate takes them when it starts)"))
+    if st.get("loaded") or not lsm:
+        # puesta de verdad: lo que falta es la ventana de una cuenta (el gate toma aún los secretos de sus códigos)
+        return InForceButNoWindowYet(tr("  window with an account: Arx's gate is still taking the secrets of the "
+                                        "accounts' codes ({state}, {s} s so far):  sudo arx protect status  says when",
+                                        state=str(st.get("totp_wait_why") or "waiting"),
+                                        s=int(time.monotonic() - t0)))
     return tr("⚠ Self-protection is on, but Arx's gate is still taking the accounts and the secrets of their codes "
               "({state}): run  sudo arx protect status  in a moment", state=str(st.get("totp_wait_why") or "waiting"))
 

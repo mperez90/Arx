@@ -1158,6 +1158,11 @@ def check_gate_secrets(c: dict) -> dict:
                                                "previous gate ({why}); the gate tries again by itself", why=m.group(1)),
                       tr("if it lasts, look at  journalctl -u arx-gate"))
     if state.startswith("waiting"):
+        from arx.modules import selfprotect
+        if not selfprotect.guard_running():
+            return _check("gate_secrets", FAIL, tr("the gate waits for the set that guards the accounts' code secrets "
+                                                   "and Arx's guard, the one that hands it over, is not running: no "
+                                                   "account code can be checked"), selfprotect.guard_fix())
         return _check("gate_secrets", WARN, tr("the gate waits for the guardian to hand over the set that guards the "
                                                "accounts' code secrets ({state}): meanwhile no account code can be "
                                                "checked", state=state), tr("look at  arx protect status"))
