@@ -1139,7 +1139,7 @@ class KernelPrograms(unittest.TestCase):
 class BpfLoads(unittest.TestCase):
     def test_the_bpf_program_assembles_with_and_without_loads(self):
         off = {"hooks": {"read": 1, "load": 2, "bpf": 3}, "arg": {"read": 1, "load": 0, "bpf": 0, "attr": 1},
-               "loginuid": 2000}
+               "loginuid": 2000, "group_leader": 16, "start": 24}
         plain = modguard.bpf_program(off, 5, 6, 7)
         maps = {"marked": 12, "nonadmins": 13, "admins": 14, "sessions": 15}
         loads = modguard.bpf_program(off, 5, 6, 7, 8, maps, 10, 11)
