@@ -5734,6 +5734,36 @@ class Keeper:
         except OSError:
             return False
 
+    def _note_package_tx(self) -> None:
+        """0.1.2 (H2): la transacción del paquete que avaló este gate, en su conjunto fijado (solo lo escriben los
+        registrados): el gestor de paquetes, con su comienzo. El gate siguiente lo lee (vouched_package_tx)."""
+        from arx.modules import bpflsm
+        sec = self.sec
+        put = getattr(sec, "anchor_put", None)
+        mgr = package_manager()
+        st = _stat(mgr) if mgr else None
+        if put is None or st is None:
+            return
+        try:
+            put(bpflsm.ANCHOR_PKG_TX, mgr, st[1], _boot_clock(), bytes(32), only=True)
+        except OSError as _err:
+            vitals.counted("selfprotect.Keeper._note_package_tx", _err)
+
+    def vouched_package_tx(self) -> bool:
+        """¿Sigue en marcha la transacción del paquete de Arx que avaló un gate (el de antes, o este)? El mismo gestor,
+        con el mismo comienzo, que anotó en el conjunto. Ningún fichero de /run ni ningún tiempo lo dice."""
+        from arx.modules import bpflsm
+        try:
+            anchors = self.sec.anchors() if self.sec is not None else {}
+        except (OSError, AttributeError):
+            return False
+        for (kind, pid, ticks), _v in (anchors or {}).items():
+            if kind == bpflsm.ANCHOR_PKG_TX:
+                st = _stat(pid)
+                if st is not None and st[1] == ticks:
+                    return True
+        return False
+
     def _gates_that_left(self, now: float | None = None) -> dict:
         """{pid: comienzo} de los gates que dejaron su registro en este conjunto al irse (ANCHOR_GATE_LEFT: el mapa de
         las anclas solo lo escribe quien está registrado) hace menos de GATE_LEFT_S (CLOCK_BOOTTIME) y que siguen siendo
@@ -5782,7 +5812,15 @@ class Keeper:
             # revisión R3: las sondas del guardián antes de irse (las trae el relevo) se descuentan una vez, la primera
             # vez que se lee lo acumulado, y la lista se vacía: un pid que se vuelva a ocupar no queda sin aviso
             probes, self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()), set()
+            pkg_tx = None
             for a in got:
+                if a["sig"] == 254 and a["sender"] == 1 and _unit_limit(a.get("target")):
+                    # H2: los topes de las unidades de Arx que systemd vuelve a poner en el daemon-reload de la
+                    # transacción del paquete que avaló el gate: se cuentan, sin aviso. Fuera de ella, el aviso de siempre
+                    pkg_tx = self.vouched_package_tx() if pkg_tx is None else pkg_tx
+                    if pkg_tx:
+                        self.pkg_limits_quiet = int(getattr(self, "pkg_limits_quiet", 0) or 0) + int(a.get("n") or 1)
+                        continue
                 if a["sender"] in probes and a["sig"] == bpflsm.MAPW_MARK:
                     probes.discard(a["sender"])
                     a = {**a, "n": a["n"] - 1}
@@ -6296,6 +6334,7 @@ class Keeper:
             # después por la misma, mientras dure
             with self.state_lock:
                 self.package_stop_until = time.monotonic() + PACKAGE_STOP_S
+            self._note_package_tx()
             reply = {"ok": True}
         elif op == "shutdown" and is_service(pid):
             # el apagado que dice el guardián, comprobado aquí (los trabajos de systemd, o PID 1 ya es systemd-shutdown):
@@ -6339,6 +6378,8 @@ class Keeper:
                      # gatesign: el conjunto de este arranque sin sitio para una llave que firma (hasta reiniciar)
                      "keys_full": getattr(getattr(self, "signer", None), "full", None),
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
+                     # H2: los topes que systemd volvió a poner durante la transacción avalada del paquete (sin aviso)
+                     "pkg_limits_quiet": int(getattr(self, "pkg_limits_quiet", 0) or 0),
                      # el guardián que este gate tiene registrado (otro arx.service que arranque mira si sigue vivo)
                      "guard": ({"pid": self._guard_known[0], "start": self._guard_known[2]}
                                if getattr(self, "_guard_known", None) else None),
@@ -10228,6 +10269,12 @@ def package_transaction(proc: str = "/proc") -> bool:
     """¿Se está instalando, actualizando o quitando el paquete de Arx ahora? (un gestor de paquetes con «arx» en sus
     argumentos, o con un paquete de Arx abierto). Un paquete llamado arx que se instala es una actualización, y se
     juzga como tal."""
+    return package_manager(proc) is not None
+
+
+def package_manager(proc: str = "/proc") -> int | None:
+    """El pid del gestor de paquetes que instala, actualiza o quita el paquete de Arx ahora (package_transaction), o
+    None."""
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
@@ -10247,8 +10294,8 @@ def package_transaction(proc: str = "/proc") -> bool:
         if not names & set(PKG_TOOLS):
             continue
         if any(re.search(r"(?:^|[/_\s])arx(?:[_.\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p):
-            return True
-    return False
+            return int(p)
+    return None
 
 
 class StopPolicy:
