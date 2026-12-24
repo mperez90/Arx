@@ -3065,6 +3065,7 @@ class Keeper:
             config.disk_rest(True)
         self.word = (self.cfg.get("auth_word") or None)   # la de ESTE arranque: cambiarla después no abre nada
         from arx import accounts                          # rc14: y las cuentas de ESTE arranque, igual
+        from arx.modules import ftguard
         self.totp_inode: tuple[int, int] | None = None    # revisión de L3: el fichero de los secretos TOTP
         self._totp_sig: str | None = None
         self.totp_saved: dict = {}                        # lo que ya está escrito en él (solo eso se quita del disco)
@@ -3165,6 +3166,8 @@ class Keeper:
         elif self.accts.get("accounts"):
             self._persist_if_changed()   # U1/U4: lo de este arranque, sellado para el siguiente
         self.sg = None
+        self.runs = ftguard.Runs()             # ¿corren los programas de Arx? (check_runs)
+        self.to_say: list[str] = []            # lo que se dirá cuando se haya comprobado (_announce)
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
         # B101: las últimas ventanas abiertas por una cuenta, con la sesión (loginuid, sessionid) que las abrió y cuándo
@@ -5138,8 +5141,9 @@ class Keeper:
                     self.sg = bpflsm.SelfGuard()
                 self.sg.gate_alive()       # desde ya: un gate que se cuelga antes de su primera vuelta, también
                 self.why, self.why_code = None, None
-                print(tr("▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace it"),
-                      flush=True)
+                self._announce(tr("▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace "
+                                  "it"))
+                self.check_runs(now=True)
             except (OSError, ValueError) as e:
                 self.why, self.why_code = f"{type(e).__name__}: {str(e)[:300]}", "error"
                 print(tr("⚠ gate: self-protection could not load ({e})", e=self.why), flush=True)
@@ -5481,8 +5485,8 @@ class Keeper:
                 self.bt = bindtrace.BindTrace()
             self.retry["bindtrace"].ok()
             self.bt_why = None
-            print(tr("▸ gate: port binds traced in the kernel (bpf-lsm): a listener that closes at once still has an "
-                     "owner"), flush=True)
+            self._announce(tr("▸ gate: port binds traced in the kernel (bpf-lsm): a listener that closes at once still "
+                              "has an owner"))
         except (OSError, ValueError) as e:
             self.retry["bindtrace"].failed()
             self.bt_why = f"{type(e).__name__}: {str(e)[:300]}"
@@ -5546,8 +5550,7 @@ class Keeper:
             self.retry["lineage"].ok()
             self.lin_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.lin.why.items()) or None
             self._lin_at = {"prune": time.monotonic()}
-            print(tr("▸ gate: process lineage in the kernel: {parts}", parts=", ".join(sorted(self.lin.loaded))),
-                  flush=True)
+            self._announce(tr("▸ gate: process lineage in the kernel: {parts}", parts=", ".join(sorted(self.lin.loaded))))
             if self.lin.reused:
                 print(tr("▸ gate: the lineage continues from the previous gate (pinned in bpffs){gap}",
                          gap="" if self.lin.continuous else tr(": its tracepoints had been released, credforge "
@@ -5593,6 +5596,8 @@ class Keeper:
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._shield_verify", _err)
             return
+        if getattr(getattr(self, "runs", None), "ok", None) is False:   # los enlaces, vivos; los programas, sin contestar
+            v = {**v, "ok": 0, "quiet": True}
         prev = getattr(self, "shield_verified", None) or {}
         canary = prev.get("canary")
         if now - prev.get("canary_at", -1e9) >= self.CANARY_EVERY_S and getattr(kc, "armed", False) and \
@@ -5995,8 +6000,7 @@ class Keeper:
                 at = getattr(self, "_kc_at", None)
                 if isinstance(at, dict):
                     at["mounted"] = -1e9
-                print(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))),
-                      flush=True)
+                self._announce(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))))
         if self.kc is None:
             ok, why = bpflsm.available()
             if not ok:
@@ -6017,8 +6021,7 @@ class Keeper:
                 self.retry["kcover"].ok()
                 self._shield_refresh()
                 self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
-                print(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))),
-                      flush=True)
+                self._announce(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))))
                 nolu = sorted(h for h, m in self.kc.modes.items() if m == "nolu")
                 if nolu:   # bloque 10: sin loginuid, esos ganchos solo apuntan; que se sepa
                     print(tr("⚠ gate: the kernel cover runs without the login session on this kernel ({hooks}): it "
@@ -6440,8 +6443,8 @@ class Keeper:
                 self._new_modguard(ids)
                 self.retry["modguard"].ok()
                 self.mg_why = None
-                print(tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your "
-                         "word, nobody takes Arx's programs"), flush=True)
+                self._announce(tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without "
+                                  "your word, nobody takes Arx's programs"))
             except (OSError, ValueError) as e:
                 self.retry["modguard"].failed()
                 self.mg_why = f"{type(e).__name__}: {str(e)[:300]}"
@@ -6673,7 +6676,8 @@ class Keeper:
         with self.lock:
             out += self.events
             self.events = []
-        return out
+        runs = getattr(self, "runs", None)
+        return out + [{"action": "kernel_switch", **e} for e in (runs.drain() if runs is not None else [])]
 
     # el socket
     def serve(self, path: str | None = None) -> bool:
@@ -6738,6 +6742,40 @@ class Keeper:
                 self.sg.gate_alive()
             except OSError as _err:
                 vitals.swallowed("selfprotect.Keeper.alive", _err)
+
+    def check_runs(self, now: bool = False) -> None:
+        """El bucle del gate, como mucho una vez por segundo: comprueba que los programas de Arx corren. Lo que el gate
+        anuncia del núcleo sale cuando ya contestaron."""
+        if self._nobody_to_ask():
+            self._say()
+            return
+        if self.sg is None:
+            return
+        was = self.runs.ok
+        if self.runs.look(self.sg.check, now):
+            self._say()
+        elif was is not False and self.runs.ok is False:
+            print(tr("⚠ gate: Arx's kernel programs did not answer when checked; it keeps asking them"), flush=True)
+
+    def _nobody_to_ask(self) -> bool:
+        """¿Aquí no hay quien compruebe que los programas corren? Sin autoprotección en el núcleo (y ya se sabe por qué), o
+        en un espacio de pids propio (un contenedor), donde el núcleo conoce al gate por otro número."""
+        if self.sg is None:
+            return getattr(self, "why_code", None) is not None
+        from arx.modules import kshield
+        return kshield.nested_pidns()
+
+    def _announce(self, text: str) -> None:
+        """Lo que el núcleo ya hace por Arx: se dice cuando se comprobó que sus programas corren, o ya si no hay quien lo
+        compruebe."""
+        self.__dict__.setdefault("to_say", []).append(text)
+        if self._nobody_to_ask() or (self.sg is not None and self.runs.ok):
+            self._say()
+
+    def _say(self) -> None:
+        texts, self.to_say = getattr(self, "to_say", []), []
+        for text in texts:
+            print(text, flush=True)
 
     def accept_ok(self) -> bool:
         """Para el vigía de systemd: ¿sigue vivo el hilo que acepta? Si murió se vuelve a arrancar; si ni así, el gate
@@ -7205,6 +7243,7 @@ class Keeper:
                      "slice_seal": getattr(self, "slice_seal", None),
                      "switches": self.fg.status() if getattr(self, "fg", None) is not None else None,
                      "sysctl": cg.status() if (cg := _sysctl_guard(self)) is not None else None,
+                     "runs": self.runs.status() if self.sg is not None else None,
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "kernel_reads": self._unread(),
@@ -13385,15 +13424,18 @@ def _files_print(files: dict | None) -> str | None:
         return None
 
 
+GATE_BEAT = ("started", "accounts", "files", "auth", "runs")
+
+
 def gate_beat(ask: bool = False) -> dict:
     """Lo que va en el latido al testigo: cuándo arrancó el gate, la huella de sus cuentas, la de lo que da por bueno
-    de la configuración, el modo y la pausa, y el resumen de su verificador. Verificación S-N5: al arrancar (el
+    de la configuración, el modo y la pausa, el resumen de su verificador y si sus programas del núcleo corren. Verificación S-N5: al arrancar (el
     guardián aún no ha barrido) se le pregunta al gate; antes el latido «starting» iba sin nada."""
     if ask or not _gate_seen.get("started"):
         st = ask_gate({"op": "status"}) or {}
         if st.get("started"):
-            return {k: st.get(k) for k in ("started", "accounts", "files", "auth")}
-    return {k: _gate_seen.get(k) for k in ("started", "accounts", "files", "auth")}
+            return {k: st.get(k) for k in GATE_BEAT}
+    return {k: _gate_seen.get(k) for k in GATE_BEAT}
 
 
 # B111a: un reinicio legítimo del gate (needrestart tras actualizar Python, systemd tras un fallo) lo deja sin contestar
@@ -13452,7 +13494,7 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     if st.get("accounts"):
         accounts._see_gate()
     _gate_seen["down"] = False
-    _gate_seen.update(files=st.get("files"), auth=st.get("auth"))
+    _gate_seen.update(files=st.get("files"), auth=st.get("auth"), runs=st.get("runs"))
     if isinstance(st.get("totp_held"), dict) and st.get("accounts"):
         scrub_totp(st["totp_held"])                # revisión de L3: lo que ya tiene el gate sale de secrets.json
     vouchers_now = st.get("vouchers") if isinstance(st.get("vouchers"), dict) else None

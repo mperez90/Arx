@@ -995,6 +995,14 @@ class Gate:
     def kernel_cgroups(self) -> set:
         return set(self.bpf.protected) if self.bpf is not None else set()
 
+    def _announce(self, text: str) -> None:
+        """Lo que el núcleo ya hace: cuando se comprobó que los programas corren (Keeper._announce)."""
+        keeper = getattr(self, "keeper", None)
+        if keeper is not None:
+            keeper._announce(text)
+        else:
+            print(text, flush=True)
+
     def kernel_devs(self) -> set:
         """Los st_dev de las zonas que el núcleo vigila DE VERDAD (tmpfs y en su mapa)."""
         if self.bpf is None:
@@ -1029,7 +1037,7 @@ class Gate:
                     self.bpf = bpflsm.Enforcer()
                     self._guard_new_backend()
                 self.bpf_why = None
-                print(tr("▸ gate: exec from tmpfs by services decided in the kernel (bpf-lsm, experimental)"), flush=True)
+                self._announce(tr("▸ gate: exec from tmpfs by services decided in the kernel (bpf-lsm, experimental)"))
             except (OSError, ValueError) as e:
                 self.bpf_why = f"{type(e).__name__}: {str(e)[:300]}"
                 print(tr("⚠ gate: bpf-lsm could not load ({e}); fanotify decides", e=self.bpf_why), flush=True)
@@ -1365,8 +1373,8 @@ class Gate:
                     with self._creating():
                         self.brake = kbrake.Brake()
                     self.brake_why = None
-                    print(tr("▸ gate: kernel brake ready (bpf-lsm): what is stopped for ransomware cannot write a byte "
-                             "more"), flush=True)
+                    self._announce(tr("▸ gate: kernel brake ready (bpf-lsm): what is stopped for ransomware cannot write a "
+                                      "byte more"))
                 except (OSError, ValueError) as e:
                     self.brake_why = f"{type(e).__name__}: {str(e)[:300]}"
                     print(tr("⚠ gate: the kernel brake could not load ({e}); SIGSTOP and the cgroup freezer as before",
@@ -2499,6 +2507,11 @@ def _sysctl_now(g: Gate) -> dict | None:
     return cg.status() if cg is not None else None
 
 
+def _runs_now(g: Gate) -> dict | None:
+    k = getattr(g, "keeper", None)
+    return k.runs.status() if getattr(k, "sg", None) is not None and hasattr(k, "runs") else None
+
+
 def _save_status(g: Gate) -> None:
     """El estado (para `arx gate` y el guardián). Solo cuando cambia: la vida del gate la dice su pid y su arranque,
     no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s). Con el disco en reposo (un
@@ -2513,7 +2526,7 @@ def _save_status(g: Gate) -> None:
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
            g.apart.stamp() if getattr(g, "apart", None) is not None else None,
            vitals.silenced_status(0)["total"].bit_length(),   # 05-B R7: al doblarse lo apartado, no en cada uno
-           _limit_files.get("why"), repr((_switches_now(g), _sysctl_now(g))))
+           _limit_files.get("why"), repr((_switches_now(g), _sysctl_now(g), _runs_now(g))))
     if getattr(g, "_saved_sig", None) == sig:
         return
     def fill(st: dict) -> None:
@@ -2540,7 +2553,7 @@ def _save_status(g: Gate) -> None:
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
                              "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
                              "refused": sorted(_refused_where)[:20]},
-            "switches": _switches_now(g), "sysctl": _sysctl_now(g),
+            "switches": _switches_now(g), "sysctl": _sysctl_now(g), "runs": _runs_now(g),
             "silenced": vitals.silenced_status(5)})
         if getattr(g, "apart", None) is not None:
             st["apart"] = g.apart.dump()
@@ -3093,6 +3106,7 @@ def _verifier_only(cfg: dict | None, fg=None) -> int:
             if keeper.accept_ok():        # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
                 _sd_notify("WATCHDOG=1")
                 keeper.alive()
+            keeper.check_runs()
     except KeyboardInterrupt:
         pass
     finally:
@@ -3507,6 +3521,8 @@ def run_service(cfg: dict | None = None) -> int:
                 ready_tick()
             with sec("gate.bpf_poll"):
                 g.bpf_poll()
+            with sec("gate.check_runs"):
+                keeper.check_runs()
             if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
                 with sec("gate.brake_poll(thaw)"):
                     g.brake_poll(force=True)

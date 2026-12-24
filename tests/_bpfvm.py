@@ -19,10 +19,10 @@ class HashMap:
 
 class VM:
     def __init__(self, maps: dict, pid: int = 100, now: int = 10 ** 9, name: bytes = b"", value: bytes = b"",
-                 comm: bytes = b"prueba", uid: int = 0, task: int = TASK):
+                 comm: bytes = b"prueba", uid: int = 0, task: int = TASK, tid: int | None = None):
         self.mem: dict[int, int] = {}
         self.maps, self.pid, self.now, self.name, self.value = maps, pid, now, name, value
-        self.comm, self.uid, self.task = comm, uid, task
+        self.comm, self.uid, self.task, self.tid = comm, uid, task, pid if tid is None else tid
         self.heap, self.live = 0x800000, {}
         self.calls: list[int] = []
         self.unreadable: set[int] = set()                   # direcciones que probe_read_kernel no puede leer
@@ -105,7 +105,7 @@ class VM:
         if fn == 5:
             return self.now
         if fn == 14:
-            return self.pid << 32 | self.pid
+            return self.pid << 32 | self.tid
         if fn == 15:
             return self.uid << 32 | self.uid
         if fn == 16:

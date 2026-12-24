@@ -27,6 +27,7 @@ import ctypes
 import errno
 import os
 import platform
+import secrets
 import struct
 import threading
 import time
@@ -1926,10 +1927,50 @@ MEND_SUFFIX = "-new"        # el nombre temporal al reponer un enlace fijado (bp
 BPF_LINK_TYPE_TRACING = 2
 
 
-def kill_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int) -> bytes:
+def _health_branch(off: dict, ask_fd: int, answer_fd: int) -> list:
+    """La comprobación de salud del gate (SelfGuard.check), con el ctx en r6 y la señal en r7: si el hilo que dice `ask`
+    se manda a sí mismo la señal 0, su número se copia a `answer` y se le contesta lo que pide (EPERM o nada). Lo demás
+    sigue. Gasta r0-r5, r8, r9 y [r10-24, r10)."""
+    return [
+        ("jne_imm", 7, 0, "no_ask"),
+        st_w(10, -4, 0),
+        ld_map_fd(1, ask_fd),
+        mov_reg(2, 10), add_imm(2, -4),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "no_ask"),
+        ldx_w(9, 0, 0),                         # el número (0: no se pregunta nada)
+        ("jeq_imm", 9, 0, "no_ask"),
+        ldx_w(8, 0, 4),                         # qué contestar
+        ldx_dw(1, 0, 8),                        # el hilo que pregunta
+        stx_dw(10, 1, -16),
+        call(HELPER_PID_TGID),
+        ldx_dw(1, 10, -16),
+        ("jne_reg", 0, 1, "no_ask"),
+        rsh_imm(0, 32),
+        ldx_dw(1, 6, 0),
+        ldx_w(1, 1, off["tgid"]),
+        ("jne_reg", 0, 1, "no_ask"),
+        ld_map_fd(1, answer_fd),
+        mov_reg(2, 10), add_imm(2, -4),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "no_ask"),
+        stx_dw(0, 9, 0),
+        ("jeq_imm", 8, 0, "allow"),
+        mov_imm(0, -EPERM),
+        exit_(),
+        "no_ask",
+    ]
+
+
+def kill_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, ask_fd: int | None = None,
+                 answer_fd: int | None = None) -> bytes:
     harmless = [("jeq_imm", 7, s, "allow") for s in HARMLESS_SIGNALS]
-    return assemble([mov_reg(6, 1), ldx_dw(7, 6, 16), *harmless, *_target(off, protect_fd),
+    health = _health_branch(off, ask_fd, answer_fd) if ask_fd is not None and answer_fd is not None else []
+    return assemble([mov_reg(6, 1), ldx_dw(7, 6, 16), *health, *harmless, *_target(off, protect_fd),
                      *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True)])
+
+
+HEALTH_ASK = struct.Struct("<IIQ")     # número, qué contestar (1: EPERM) y el hilo que pregunta (pid_tgid)
 
 
 def ptrace_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int) -> bytes:
@@ -1960,11 +2001,16 @@ class SelfGuard:
             self.fds.append(self.files_fd)
             self.arxfiles_fd = map_create(8, 4, MAX_SECRETS, b"arx_self_own")   # L3, M1
             self.fds.append(self.arxfiles_fd)
+            self.ask_fd = map_create(4, HEALTH_ASK.size, 1, b"arx_self_ask", BPF_MAP_TYPE_ARRAY, BPF_F_RDONLY_PROG)
+            self.fds.append(self.ask_fd)
+            self.answer_fd = map_create(4, 8, 1, b"arx_self_ans", BPF_MAP_TYPE_ARRAY)
+            self.fds.append(self.answer_fd)
             for prog, hook, name in ((kill_program, "kill", b"arx_self_kill"),
                                      (ptrace_program, "ptrace", b"arx_self_trace"),
                                      (cgfile_program, "open", b"arx_self_cgf")):
                 args = (self.off, self.protect_fd, self.state_fd, self.tries_fd) + \
-                    ((self.files_fd,) if prog is cgfile_program else ())
+                    ((self.files_fd,) if prog is cgfile_program else
+                     (self.ask_fd, self.answer_fd) if prog is kill_program else ())
                 fd, _log = prog_load(prog(*args), self.off[hook], name)
                 self.fds.append(fd)
                 self.fds.append(attach(fd))
@@ -2048,6 +2094,26 @@ class SelfGuard:
         # el reloj de bpf_ktime_get_ns: CLOCK_MONOTONIC del espacio de tiempo inicial (dentro de uno con desfase se le
         # quita, como en Enforcer.beat)
         self.mono_offset_ns = timens_monotonic_offset_ns()
+
+    def check(self) -> bool:
+        """¿Corren los programas de Arx? El gate se manda la señal 0 con un número al azar por preguntar, pidiendo una vez
+        que pase y otra que no: su programa copia el número y contesta lo pedido. False si algo no casa; lanza OSError si
+        no se pudo preguntar."""
+        zero, ok = struct.pack("<I", 0), True
+        me = os.getpid() << 32 | threading.get_native_id()
+        for deny in (0, 1):
+            number = 1 + secrets.randbelow(0xFFFFFFFF)
+            map_update(self.ask_fd, zero, HEALTH_ASK.pack(number, deny, me))
+            try:
+                os.kill(os.getpid(), 0)
+                denied = 0
+            except PermissionError:
+                denied = 1
+            finally:
+                map_update(self.ask_fd, zero, bytes(HEALTH_ASK.size))
+            got = _elem(BPF_MAP_LOOKUP_ELEM, self.answer_fd, zero, bytes(8))
+            ok = ok and denied == deny and struct.unpack("<Q", got[:8])[0] == number
+        return ok
 
     def _load_exe_writes(self) -> None:
         """N2 y N1 (rev-gatepin13/14): abrir para escribir y truncar un ejecutable de la lista del TPM, negado (programas

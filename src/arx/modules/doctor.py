@@ -1192,14 +1192,17 @@ def check_kernel_switches(c: dict) -> dict:
         return _check("switches", OK, tr("not checked: the gate does not answer (see the service check)"))
     if st.get("switches") is None:
         return _check("switches", OK, tr("no kernel program of Arx is used here"))
-    bad = ftguard.problems(st)
+    bad = ftguard.problems(st) or ftguard.runs_problems(st)
     if bad:
         return _check("switches", FAIL, "; ".join(t for t, _ in bad), bad[0][1])
     bad = ftguard.sysctl_problems(st)
     if bad:
         return _check("switches", WARN, "; ".join(t for t, _ in bad), bad[0][1])
-    return _check("switches", OK, tr("Arx keeps at 1 what its kernel programs need ({keys})",
-                                     keys=", ".join(sorted(st["switches"]))))
+    keys = ", ".join(sorted(st["switches"]))
+    if (st.get("runs") or {}).get("ok"):
+        return _check("switches", OK, tr("Arx keeps at 1 what its kernel programs need ({keys}), and checks every second "
+                                         "that they run", keys=keys))
+    return _check("switches", OK, tr("Arx keeps at 1 what its kernel programs need ({keys})", keys=keys))
 
 
 def check_own_sockets(c: dict) -> dict:

@@ -11641,6 +11641,27 @@ ES = {
     "Arx's kernel programs need it at 1; if a file of /etc/sysctl.d sets it, take that line out":
         "los programas de Arx en el núcleo lo necesitan en 1; si lo pone un fichero de /etc/sysctl.d, quita esa línea",
     "no kernel program of Arx is used here": "aquí Arx no usa ningún programa del núcleo",
+    "⚠ gate: Arx's kernel programs did not answer when checked; it keeps asking them":
+        "⚠ gate: los programas de Arx en el núcleo no contestaron al comprobarlos; se les sigue preguntando",
+    "its programs do not answer when the gate checks them":
+        "sus programas no contestan cuando el gate los comprueba",
+    "Arx's kernel programs do not answer when the gate checks them; the gate goes on with fanotify":
+        "los programas de Arx en el núcleo no contestan cuando el gate los comprueba; el gate sigue con fanotify",
+    "Arx checks every second that its kernel programs run; look at who changed the kernel's settings (sudo journalctl, "
+    "/etc/sysctl.d)":
+        "Arx comprueba cada segundo que sus programas del núcleo corren; mira quién cambió los ajustes del núcleo (sudo "
+        "journalctl, /etc/sysctl.d)",
+    "Arx's kernel programs did not answer when the gate started; now they do":
+        "los programas de Arx en el núcleo no contestaban al arrancar el gate; ya contestan",
+    "Arx's kernel programs did not answer for up to {s} s (times: {n}); now they do":
+        "los programas de Arx en el núcleo no contestaron durante un máximo de {s} s (veces: {n}); ya contestan",
+    "Arx keeps at 1 what its kernel programs need ({keys}), and checks every second that they run":
+        "Arx mantiene en 1 lo que usan sus programas del núcleo ({keys}) y comprueba cada segundo que corren",
+    "its gate says that Arx's kernel programs do not answer: they do not decide anything until they do":
+        "su gate dice que los programas de Arx en el núcleo no contestan: hasta que lo hagan no deciden nada",
+    "its gate says that Arx's kernel programs did not answer for a while since the last beat; now they do":
+        "su gate dice que los programas de Arx en el núcleo no contestaron durante un rato desde el último latido; ya "
+        "contestan",
     "Arx keeps at 1 what its kernel programs need ({keys})":
         "Arx mantiene en 1 lo que usan sus programas del núcleo ({keys})",
     "log and alert outside the host; Arx sets it back to 1 by itself":

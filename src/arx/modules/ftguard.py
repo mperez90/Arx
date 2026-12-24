@@ -6,7 +6,9 @@ los mantiene así:
   · antes de cargar un programa (`loadable`, que llama bpflsm._sys), mira los que ese programa usa; el que no lo está,
     lo pone (procsys) y lo vuelve a leer. Si no queda puesto, ese programa no se carga (`SwitchOff`): el gate sigue con
     fanotify y lo dice en crítico, con el comando;
-  · al arrancar el gate y en cada vuelta (`Guard`), lo mismo.
+  · al arrancar el gate y en cada vuelta (`Guard`), lo mismo;
+  · cada segundo comprueba que sus programas corren (`Runs`): le pregunta a uno, y si no contesta pone los interruptores
+    y vuelve a preguntar.
 
 Lo que Arx pone o no puede poner sale como evento del gate (`kernel_switch`), y el guardián lo convierte en hallazgo
 (`findings`). `arx status`, `arx protect` y `arx doctor` dicen cómo está cada uno (`problems`).
@@ -14,12 +16,13 @@ Lo que Arx pone o no puede poner sale como evento del gate (`kernel_switch`), y 
 from __future__ import annotations
 
 import collections
+import contextlib
 import errno
 import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import bpflsm, procsys
+from arx.modules import bpflsm, procsys, vitals
 
 JIT_KEY = "net/core/bpf_jit_enable"
 FTRACE_KEY = "kernel/ftrace_enabled"
@@ -30,6 +33,7 @@ FUNCTION_TYPES = (bpflsm.BPF_PROG_TYPE_LSM, bpflsm.BPF_PROG_TYPE_TRACING)
 FAILED_S = 1.0          # lo que vale un «no se pudo»: una carga prueba varias variantes seguidas
 AGAIN_S = 60.0          # lo repuesto se cuenta como mucho una vez en este tiempo (con cuántas veces)
 STILL_S = 3600.0        # lo que sigue sin poder ponerse se repite cada hora
+CHECK_S = 1.0           # cada cuánto se comprueba que los programas corren
 ACTION = "kernel_switch"
 
 _lock = threading.RLock()
@@ -169,12 +173,93 @@ class Guard:
         return {dotted(k): dict(v) for k, v in self.now.items()} if self.on else None
 
 
+def _boot() -> float:
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    return time.clock_gettime(clock) if clock is not None else time.monotonic()
+
+
+class Runs:
+    """¿Corren los programas de Arx? Se le pregunta a uno (`check` → bool, bpflsm.SelfGuard.check). Lo que pase sale como
+    evento del gate con su tramo: desde la última vez que contestó hasta la primera que vuelve a hacerlo, en segundos
+    desde el arranque (CLOCK_BOOTTIME)."""
+
+    def __init__(self):
+        self.ok: bool | None = None           # None: aún no se ha preguntado
+        self.good_at: float | None = None     # la última vez que contestó
+        self.gaps = 0                         # cuántas veces dejó de hacerlo
+        self._next = float("-inf")
+        self._quiet_at: float | None = None   # cuándo se dijo que no contesta
+        self._quiet: dict | None = None       # ese evento, sin entregar
+        self._back: dict | None = None        # los tramos que ya terminaron, sin entregar
+        self._back_at = float("-inf")
+
+    def look(self, check, now: bool = False) -> bool:
+        """Pregunta, como mucho una vez cada CHECK_S (`now`: ya). True si contestó."""
+        t = time.monotonic()
+        if t < self._next and not now:
+            return self.ok is True
+        self._next = t + CHECK_S
+        if self._ask(check):
+            if self.ok is False:
+                self._ended()
+            self.ok, self.good_at = True, _boot()
+            return True
+        if self.ok is not False:
+            self.gaps += 1
+        for key in SWITCHES:
+            with contextlib.suppress(SwitchOff):       # lo que no se pueda poner lo cuenta su propio evento
+                switch_on(key, "check")
+        if self._ask(check):
+            self._ended()
+            self.ok, self.good_at = True, _boot()
+            return True
+        if self.ok is not False or t - self._quiet_at >= STILL_S:
+            self._quiet_at = t
+            self._quiet = {"at": time.time(), "what": "quiet", "ok": False, "from": self.good_at}
+        self.ok = False
+        return False
+
+    @staticmethod
+    def _ask(check) -> bool:
+        try:
+            return bool(check())
+        except OSError as e:
+            vitals.swallowed("ftguard.Runs", e)
+            return False
+
+    def _ended(self) -> None:
+        now = _boot()
+        gap = now - self.good_at if self.good_at is not None else None
+        old = self._back or {"n": 0, "longest": None}
+        longest = max((g for g in (gap, old["longest"]) if g is not None), default=None)
+        self._back = {"at": time.time(), "what": "quiet", "ok": True, "from": old.get("from", self.good_at), "to": now,
+                      "n": old["n"] + 1, "longest": longest}
+
+    def drain(self) -> list[dict]:
+        """Los eventos nuevos. Los tramos que ya terminaron, juntando los de un minuto."""
+        out, self._quiet = [self._quiet] if self._quiet else [], None
+        now = time.monotonic()
+        if self._back is not None and now - self._back_at >= AGAIN_S:
+            out, self._back, self._back_at = [*out, self._back], None, now
+        return out
+
+    def status(self) -> dict:
+        return {"ok": self.ok, "gaps": self.gaps}
+
+
 _local = Guard()
 
 
 def local_findings() -> list[dict]:
-    """Los de las cargas de este proceso, fuera del gate (el guardián también carga alguno)."""
-    return findings(_local.drain())
+    """Los de las cargas de este proceso, fuera del gate (el guardián también carga alguno), y los interruptores, que el
+    guardián mira y repone por su cuenta en cada barrido mientras el gate dice que los usa."""
+    from arx.modules import gate
+    try:
+        used = bool(gate.status().get("switches"))
+    except Exception as e:  # noqa: BLE001 - sin el estado del gate, solo lo de este proceso
+        vitals.swallowed("ftguard.local_findings", e)
+        used = False
+    return findings(_local.round(used))
 
 
 def _why_text(why: str | None) -> str:
@@ -214,9 +299,20 @@ def sysctl_problems(st: dict | None) -> list[tuple[str, str]]:
     return []
 
 
+def runs_problems(st: dict | None) -> list[tuple[str, str]]:
+    """[(texto, qué hacer)] si los programas de Arx no contestan (Runs), según el estado del gate (`runs`)."""
+    runs = (st or {}).get("runs")
+    if not isinstance(runs, dict) or runs.get("ok") is not False:
+        return []
+    off = problems(st)
+    return [(tr("Arx's kernel programs do not answer when the gate checks them; the gate goes on with fanotify"),
+             off[0][1] if off else tr("restart the server"))]
+
+
 def status_lines(st: dict | None) -> list[str]:
     """Lo mismo, para `arx status` y `arx protect status`."""
-    return [tr("  kernel switch  ✗ {what}: {todo}", what=what, todo=todo) for what, todo in problems(st)] + \
+    return [tr("  kernel switch  ✗ {what}: {todo}", what=what, todo=todo)
+            for what, todo in problems(st) + runs_problems(st)] + \
         [tr("  kernel switch  ⚠ {what}: {todo}", what=what, todo=todo) for what, todo in sysctl_problems(st)]
 
 
@@ -240,10 +336,30 @@ def _program_finding(e: dict) -> dict:
             "why": why, "fp_key": f"kernel_switch|program|{e.get('cgroup')}|{p.get('tag')}"}
 
 
+def _quiet_finding(e: dict) -> dict:
+    """El hallazgo de un tramo en que los programas de Arx no contestaron (Runs): `ok` si ya terminó."""
+    out = {"kind": "kernel_switch", "sev": "crit", "item": "runs",
+           "target": {k: e.get(k) for k in ("ok", "from", "to", "n", "longest")},
+           "fp_key": f"kernel_switch|runs|{bool(e.get('ok'))}|{int(float(e.get('at') or 0)) // 3600}"}
+    why = tr("Arx checks every second that its kernel programs run; look at who changed the kernel's settings "
+             "(sudo journalctl, /etc/sysctl.d)")
+    if not e.get("ok"):
+        return {**out, "why": why, "detail": tr("Arx's kernel programs do not answer when the gate checks them; the gate "
+                                                "goes on with fanotify")}
+    if not isinstance(e.get("longest"), (int, float)):
+        return {**out, "why": why, "detail": tr("Arx's kernel programs did not answer when the gate started; now they do")}
+    return {**out, "why": why,
+            "detail": tr("Arx's kernel programs did not answer for up to {s} s (times: {n}); now they do",
+                         s=max(1, round(e["longest"])), n=e.get("n") or 1)}
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los hallazgos de los eventos `kernel_switch` del gate."""
     out = []
     for e in events:
+        if e.get("what") == "quiet":
+            out.append(_quiet_finding(e))
+            continue
         if e.get("what") in ("evicted", "lost"):
             out.append(_program_finding(e))
             continue
