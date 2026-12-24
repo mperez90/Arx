@@ -42,7 +42,7 @@ def named(who: str, names: frozenset) -> str | None:
 
 def verified(unit: str, pid: int) -> bool | None:
     """¿Ese proceso es el programa del paquete de esa unidad? None si no se puede saber ahora."""
-    from arx.modules import exeid, fusefence, pkgdb, procid, provenance
+    from arx.modules import fusefence, pkgdb, procid, provenance
     if not provenance.available():
         return True
     exe, runs, born = provenance._exe(pid), fusefence.stat_proc_exe(pid), procid.started_at(pid)
@@ -56,11 +56,7 @@ def verified(unit: str, pid: int) -> bool | None:
             hit = _kept.get(key)
         if hit and now - hit[0] < KEEP_S:
             return hit[1]
-        its = exeid.of(pid, exe)
-        if its is None:
-            return None
-        there = its in (exeid.SAME, exeid.COPY) or its == exeid.UPDATED and (this in _seen or _before_arx(born))
-        got = there and _of_its_package(unit, exe.removesuffix(" (deleted)"))
+        got = _of_its_package(unit, pid, exe, this in _seen or _before_arx(born))
     except provenance.NoAnswer:
         return None
     if got:
@@ -68,7 +64,7 @@ def verified(unit: str, pid: int) -> bool | None:
             if len(_seen) >= KEPT_MAX:
                 _seen.difference_update([s for s in _seen if procid.started_at(s[0]) != s[1]])
             _seen.add(this)
-    if packages is None:                             # el gestor acaba de escribir: vale para ahora
+    if got is None or packages is None:              # el gestor acaba de escribir: vale para ahora
         return got
     with _lock:
         if len(_kept) >= KEPT_MAX:
@@ -84,8 +80,15 @@ def _before_arx(born: float) -> bool:
     return mine is None or born <= mine
 
 
-def _of_its_package(unit: str, exe: str) -> bool:
-    from arx.modules import provenance
+def _of_its_package(unit: str, pid: int, exe: str, before: bool) -> bool | None:
+    """`before`: ¿vale el que había antes de actualizar su paquete?"""
+    from arx.modules import exeid, provenance
+    its = exeid.of(pid, exe)
+    if its is None:
+        return None
+    if its not in (exeid.SAME, exeid.COPY) and not (its == exeid.UPDATED and before):
+        return False
+    exe = exe.removesuffix(" (deleted)")
     name = os.path.basename(exe)
     pkg = provenance.package_of(exe)
     if not pkg or provenance._INTERPRETER_RE.match(name) or provenance.intact(exe, pkg) is False:
