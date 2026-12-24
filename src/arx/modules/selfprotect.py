@@ -7178,6 +7178,7 @@ class Keeper:
                      "slice_seal": getattr(self, "slice_seal", None),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
+                     "modguard_bpf_grant": ((self.mg.grant or {}).get("hook") if self.mg is not None else None),
                      "kernel_reads": self._unread(),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,

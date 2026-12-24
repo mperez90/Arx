@@ -4,6 +4,7 @@ el equipo dado de alta con `arx remote` que entra con su llave.
 El programa del guardián de módulos se ejecuta en una máquina de prueba; nada de esto toca el núcleo ni la red.
 """
 import contextlib
+import itertools
 import json
 import os
 import struct
@@ -18,7 +19,7 @@ sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "
 
 from test_0112_gaterelay import ByteVM  # noqa: E402
 
-from arx.modules import bpflsm, guard, integrity, kcover, kshield, modguard, procid, remote, selfprotect  # noqa: E402
+from arx.modules import bpfgrant, bpflsm, guard, integrity, kcover, kshield, modguard, procid, remote, selfprotect  # noqa: E402
 from arx.modules import sensors  # noqa: E402
 
 UID = 1003
@@ -31,9 +32,13 @@ OFF = {"arg": {"bpf": 0, "attr": 1}, "loginuid": 104, "who": WHO, "group_leader"
        "start": WHO["start_boottime"]}
 SESSION, OWN_CG = 5001, 9009
 MAPS = {"ids": 3, "procs": 4, "denied": 5, "state": 6, "loads": 7, "seq": 8, "marked": 9, "sessions": 10,
-        "nonadmins": 11, "admins": 12, "slices": 13}
-KEYS = {"ids": 8, "sessions": 8, "procs": 16, **dict.fromkeys(("denied", "state", "loads", "seq", "marked", "nonadmins",
-                                                  "admins", "slices"), 4)}
+        "nonadmins": 11, "admins": 12, "slices": 13, "asked": 14}
+KEYS = {"ids": 8, "sessions": 8, "procs": 16, "loads": 8, "asked": 8,
+        **dict.fromkeys(("denied", "state", "seq", "marked", "nonadmins", "admins", "slices"), 4)}
+# Dónde se decide y se apunta una carga (bpfgrant): en el gancho de la petición, o en el de la carga ya concedida, que la
+# recibe o, en un núcleo anterior, la toma de lo que ese hilo pidió
+VIAS = {"bpf": None, "load": {"arg": 1, "asks": False, "asked_fd": None},
+        "alloc": {"arg": 0, "asks": True, "asked_fd": MAPS["asked"]}}
 FDS = {k: MAPS[k] for k in ("marked", "sessions", "nonadmins", "admins", "slices")}
 
 
@@ -55,14 +60,21 @@ ASKED = {"257": [FIREWALL, MEMCG, BIND, IFACES], "255": [FIREWALL, MEMCG, BIND, 
 
 
 class LoadVM(ByteVM):
-    """Con la tarea por BTF, los cgroups y el registro de cargas entero: lo que se encuentra en él se cambia en su sitio."""
+    """Con la tarea por BTF, los cgroups y el registro de cargas entero: lo que se encuentra en él se cambia en su sitio. Y
+    como el verificador del núcleo, no deja leer de la pila lo que el programa no ha escrito."""
+    STACK = 0x7FFF0000
+
+    def get(self, addr, size):
+        if self.STACK - 512 <= addr < self.STACK:
+            assert all(addr + i in self.mem for i in range(size)), f"sin escribir: [r10{addr - self.STACK}]"
+        return super().get(addr, size)
 
     def helper(self, n, r):
         if n == bpflsm.HELPER_MAP_LOOKUP and self._name(r[1]) == "loads":
             got = super().helper(n, r)
             self.heap += modguard.LOADS_VALUE                      # el valor es mayor que el hueco de los demás mapas
             if got:
-                key = bytes(self.mem.get(r[2] + i, 0) for i in range(4))
+                key = bytes(self.mem.get(r[2] + i, 0) for i in range(KEYS["loads"]))
                 self.__dict__.setdefault("held", []).append((got, key))
             return got
         if n == bpflsm.HELPER_CURRENT_TASK_BTF:
@@ -84,7 +96,7 @@ class LoadVM(ByteVM):
         if n == bpflsm.HELPER_UID_GID:
             return UID << 32 | UID
         if n == bpflsm.HELPER_MAP_UPDATE and self._name(r[1]) == "loads":
-            key = bytes(self.mem.get(r[2] + i, 0) for i in range(4))
+            key = bytes(self.mem.get(r[2] + i, 0) for i in range(KEYS["loads"]))
             if r[4] == 1 and key in self.tables["loads"]:
                 return -17 & self.M64                              # BPF_NOEXIST: ya está
             self.tables["loads"][key] = bytes(self.mem.get(r[3] + i, 0) for i in range(modguard.LOADS_VALUE))
@@ -103,14 +115,32 @@ class LoadVM(ByteVM):
         return got
 
 
-def load(off=OFF, enforce=True, nonadmin=True, before=None, **who):
+def load(off=OFF, enforce=True, nonadmin=True, before=None, via="bpf", **who):
     """(lo que dice el programa, lo que queda en el registro) de una carga de un proceso de la cuenta UID. `before`: lo que
-    ya había apuntado de ese proceso."""
-    task, mm, f, inode, sb, cred, parent = (0x6000 + 0x100 * i for i in range(7))
-    lead = 0x7000
-    tables = {"loads": {struct.pack("<I", 4242): before} if before else {}, "nonadmins": {struct.pack("<I", UID): b"\1\0\0\0"} if nonadmin else {},
+    ya había apuntado de ese proceso. `via`: el gancho que decide (VIAS)."""
+    had = {struct.pack("<II", 4242, struct.unpack_from("<Q", before, 48)[0]): before} if before else {}
+    tables = {"loads": dict(had), "nonadmins": {struct.pack("<I", UID): b"\1\0\0\0"} if nonadmin else {},
               "slices": {struct.pack("<I", UID): struct.pack("<Q", SESSION)},
               "state": {struct.pack("<I", 0): struct.pack("<QQQQ", 0, 0, 0, modguard.BPF_F_ENFORCE if enforce else 0)}}
+    grant = VIAS[via]
+    asked = modguard.bpf_program(off, 3, 4, 5, 6, FDS, 7, 8, grant=grant)
+    ctx = 0x1000
+    got = machine(tables, ctx, **who).run(asked, ctx)
+    if grant is not None:
+        assert (got, tables["loads"]) == ("allow", had), "la petición ni decide ni apunta"
+        vm = machine(tables, ctx, **who)                   # otra pila: de un gancho al otro solo pasa lo que está en los mapas
+        if grant["asks"]:
+            vm.put(ctx, 16, 0xBAD0000 | 0xBAD0000 << 64)   # este gancho no recibe la petición, sino otra cosa, que
+            vm.put(0xBAD0000 + 8, 8, 0xAAAA0000)           # leída como una petición parecería una pregunta
+        got = vm.run(bpfgrant.program(off, grant, 6, FDS, 7, 8), ctx)
+    written, = (v for k, v in tables["loads"].items() if v != had.get(k))
+    return got, written
+
+
+def machine(tables, ctx, **who):
+    """La máquina con la tarea que hace la carga y lo que pide."""
+    task, mm, f, inode, sb, cred, parent = (0x6000 + 0x100 * i for i in range(7))
+    lead, attr = 0x7000, 0x2000
     vm = LoadVM(MAPS, tables, KEYS, 4242, task=[task])
     ino, dev, nsec, sec = struct.unpack("<QIIQ", EXE)
     for at, size, v in ((task + WHO["mm"], 8, who.get("mm", mm)), (mm + WHO["exe_file"], 8, f),
@@ -121,7 +151,6 @@ def load(off=OFF, enforce=True, nonadmin=True, before=None, **who):
                         (parent + WHO["tgid"], 4, who.get("ppid", 1)), (task + OFF["loginuid"], 4, UID),
                         (task + WHO["group_leader"], 8, lead), (lead + WHO["start_boottime"], 8, BIRTH)):
         vm.put(at, size, v)
-    ctx, attr = 0x1000, 0x2000
     vm.put(ctx, 8, modguard.BPF_PROG_LOAD)
     vm.put(ctx + 8, 8, attr)
     prog = who.get("prog", ONE + EXIT)
@@ -134,8 +163,7 @@ def load(off=OFF, enforce=True, nonadmin=True, before=None, **who):
         vm.put(attr + at, 4, value)
     vm.user = {0xAAAA0000: prog} if who.get("mapped", True) else {}
     vm.unread = {attr + at for at in who.get("unread", ())}
-    code = modguard.bpf_program(off, 3, 4, 5, 6, FDS, 7, 8)
-    return vm.run(code, ctx), tables["loads"][struct.pack("<I", 4242)]
+    return vm
 
 
 class WhoLoadsAProgram(unittest.TestCase):
@@ -161,7 +189,7 @@ class WhoLoadsAProgram(unittest.TestCase):
         first = load()[1]
         other = struct.pack("<QII", 778, 0xfe00001, 4242) + struct.pack("<Q", 1_700_000_000)
         for name, kw in (("otra petición", {"extra": {108: 7}}), ("otro tamaño", {"insns": 40}), ("otro padre", {"ppid": 9}),
-                         ("otras capacidades", {"caps": 1 << 39}), ("decidida de otra manera", {"enforce": False})):
+                         ("otras capacidades", {"caps": 1 << 39})):
             v = load(before=first, **kw)[1]
             self.assertEqual(struct.unpack_from("<Q", v)[0], 2, name)
             self.assertEqual(struct.unpack_from("<Q", v, modguard.L_MIXED)[0], 1, name)
@@ -171,8 +199,25 @@ class WhoLoadsAProgram(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<Q", v, modguard.L_MIXED)[0], 1, "otro ejecutable")
         self.assertEqual(v[modguard.L_EXE:modguard.L_EXE + 24], EXE)   # se ve la última
 
+    def test_one_decided_another_way_has_its_own_record(self):
+        for via in VIAS:
+            first = load(via=via)[1]
+            got, v = load(before=first, enforce=False, via=via)
+            self.assertEqual((got, struct.unpack_from("<Q", v)[0], struct.unpack_from("<Q", v, 48)[0]), ("allow", 1, 2), via)
+            self.assertEqual(struct.unpack_from("<Q", v, modguard.L_MIXED)[0], 0, via)
+
+    def test_each_hook_leaves_the_same_record(self):
+        for name, kw in (("una pregunta", {}), ("un programa", {"insns": 40}), ("sin clase", {"type_": 64}),
+                         ("sin leer la petición", {"mapped": False}), ("sin mirar quién", {"off": {**OFF, "who": None}}),
+                         ("quien administra", {"nonadmin": False})):
+            want = load(**kw)
+            for via in ("load", "alloc"):
+                self.assertEqual(load(via=via, **kw), want, (name, via))
+
     def form(self, **kw):
-        return struct.unpack_from("<QQ", load(**kw)[1], modguard.L_KINDS)
+        got = {via: struct.unpack_from("<QQ", load(via=via, **kw)[1], modguard.L_KINDS) for via in VIAS}
+        self.assertEqual(len(set(got.values())), 1, got)
+        return got["bpf"]
 
     def test_a_question_is_told_by_its_form(self):
         """Una clase cualquiera, de 2 a 4 instrucciones, sin mapas y sin nada más en la petición."""
@@ -195,25 +240,25 @@ class WhoLoadsAProgram(unittest.TestCase):
 
     def test_the_questions_of_each_systemd(self):
         """La secuencia de cada versión, entera: una sola cosa, con todas sus clases apuntadas."""
-        for version, asked in ASKED.items():
-            v = None
+        for version, via in itertools.product(ASKED, VIAS):
+            asked, v = ASKED[version], None
             for n, (kind, prog, extra) in enumerate(asked, 1):
-                got, v = load(before=v, type_=kind, prog=prog, extra=extra)
-                self.assertEqual((got, struct.unpack_from("<Q", v)[0]), ("deny", n), version)
+                got, v = load(before=v, type_=kind, prog=prog, extra=extra, via=via)
+                self.assertEqual((got, struct.unpack_from("<Q", v)[0]), ("deny", n), (version, via))
             kinds = sum({1 << kind for kind, _p, _e in asked})
-            self.assertEqual(struct.unpack_from("<QQQ", v, modguard.L_MIXED), (0, kinds, 1), version)
+            self.assertEqual(struct.unpack_from("<QQQ", v, modguard.L_MIXED), (0, kinds, 1), (version, via))
 
     def test_a_load_among_questions_is_the_one_seen(self):
         """Lo que no es una pregunta se dice, y es lo que queda a la vista, antes o después de ellas."""
-        first = load()[1]
-        for kw in ({"type_": 2, "insns": 40}, {"type_": 18, "extra": {120: 9}}, {"insns": 1}):
+        for via, kw in itertools.product(VIAS, ({"type_": 2, "insns": 40}, {"type_": 18, "extra": {120: 9}}, {"insns": 1})):
+            first = load(via=via)[1]
             seen = (kw.get("type_", 8), kw.get("insns", 2))
-            after = load(before=first, **kw)[1]
-            before = load(before=load(**kw)[1])[1]
-            for name, v in (("después", after), ("antes", before), ("entre dos", load(before=after)[1])):
-                self.assertEqual(struct.unpack_from("<Q", v, modguard.L_MIXED)[0], 1, (name, kw))
-                self.assertEqual(struct.unpack_from("<Q", v, modguard.L_FORM)[0], 0, (name, kw))
-                self.assertEqual(struct.unpack_from("<II", v, 40), seen, (name, kw))
+            after = load(before=first, via=via, **kw)[1]
+            before = load(before=load(via=via, **kw)[1], via=via)[1]
+            for name, v in (("después", after), ("antes", before), ("entre dos", load(before=after, via=via)[1])):
+                self.assertEqual(struct.unpack_from("<Q", v, modguard.L_MIXED)[0], 1, (name, via, kw))
+                self.assertEqual(struct.unpack_from("<Q", v, modguard.L_FORM)[0], 0, (name, via, kw))
+                self.assertEqual(struct.unpack_from("<II", v, 40), seen, (name, via, kw))
 
     def test_what_could_not_be_read_whole_leaves_no_cgroup(self):
         got, v = load(mm=0)
@@ -257,20 +302,40 @@ class WhoLoadsAProgram(unittest.TestCase):
         self.assertIn("BTF", mg.who_why)
         self.assertEqual(tried.count(b"arx_mod_bpf"), 1)
         self.assertIsNone(self.loaded(refused=0)[0].who_why)
+        for via in VIAS:                                              # y si ni así lo acepta, no hay nada más que quitarle
+            mg, _tried = self.loaded(refused=1, who=None, via=via)
+            self.assertIn("BTF", mg.who_why)
+            self.assertEqual((mg.grant, mg.bpf_loads), (None, via != "bpf"))
 
-    def loaded(self, refused, **o):
+    def test_with_the_other_hook_it_is_that_one_that_tells_who(self):
+        for via in ("load", "alloc"):
+            for refused, tries, who in ((0, 1, True), (1, 2, False)):
+                mg, tried = self.loaded(refused, via=via)
+                self.assertIsNotNone(mg.grant)
+                self.assertEqual((tried.count(b"arx_mod_grant"), tried.count(b"arx_mod_bpf")), (tries, 1), via)
+                self.assertEqual((bool(mg.off["who"]), mg.who_why is None), (who, who), via)
+            mg, tried = self.loaded(refused=2, via=via)              # ni así: decide el de la petición, con todo
+            self.assertIsNone(mg.grant)
+            self.assertTrue(mg.bpf_loads)
+            self.assertEqual((bool(mg.off["who"]), mg.who_why, tried.count(b"arx_mod_bpf")), (True, None, 1), via)
+
+    def loaded(self, refused, via="bpf", **o):
+        """`refused`: las veces que el núcleo no acepta el programa que apunta las cargas."""
+        records = b"arx_mod_grant" if VIAS[via] else b"arx_mod_bpf"
         tried = []
 
         def prog_load(code, hook, name):
             tried.append(name)
-            if name == b"arx_mod_bpf" and tried.count(name) <= refused:
+            if name == records and tried.count(name) <= refused:
                 raise bpflsm.BpfError(13, "no")
             return 40 + len(tried), ""
         off = {**OFF, **o, "hooks": {"read": 1, "load": 2, "bpf": 3}, "arg": {**OFF["arg"], "read": 1, "load": 0}}
         with mock.patch.object(modguard, "offsets", lambda btf: dict(off)), \
                 mock.patch.object(modguard.b, "BTF", mock.Mock()), \
                 mock.patch.object(modguard.b, "map_create", mock.Mock(side_effect=range(20, 40))), \
+                mock.patch.object(modguard.os, "close"), \
                 mock.patch.object(modguard.b, "attach", lambda fd: 90), \
+                mock.patch.object(bpfgrant, "offsets", lambda btf: VIAS[via] and {**VIAS[via], "btf_id": 9}), \
                 mock.patch.object(modguard.b, "prog_load", prog_load):
             return modguard.ModGuard(maps=mock.Mock(fds_dict=lambda: FDS), btf_path=os.devnull), tried
 
@@ -323,7 +388,7 @@ class TheSessionManager(unittest.TestCase):
         _got, v = load(**who)
         mg = modguard.ModGuard.__new__(modguard.ModGuard)
         mg.loads_fd, mg.seq_fd = 7, None
-        store = {struct.pack("<I", 4242): v}
+        store = {struct.pack("<II", 4242, struct.unpack_from("<Q", v, 48)[0]): v}
         with mock.patch.object(modguard.b, "map_items", lambda fd, ks, vs, limit=0: dict(store)), \
                 mock.patch.object(modguard.b, "map_take", lambda fd, k, vs: store.pop(k)):
             out = mg.loads()
@@ -348,12 +413,12 @@ class TheSessionManager(unittest.TestCase):
             got = self.drain(**kw)[0]
             self.assertNotIn("manager", got, name)
             self.assertNotIn("kinds", got, name)
-        for version, asked in ASKED.items():
-            v = None
+        for version, via in itertools.product(ASKED, VIAS):
+            asked, v = ASKED[version], None
             for kind, prog, extra in asked[:-1]:
-                v = load(before=v, type_=kind, prog=prog, extra=extra)[1]
+                v = load(before=v, type_=kind, prog=prog, extra=extra, via=via)[1]
             kind, prog, extra = asked[-1]
-            got = self.drain(before=v, type_=kind, prog=prog, extra=extra)[0]
+            got = self.drain(before=v, type_=kind, prog=prog, extra=extra, via=via)[0]
             self.assertEqual((got["manager"], got["n"]), ("/usr/lib/systemd/systemd", len(asked)), version)
             self.assertEqual(got["kinds"], sorted({k for k, _p, _e in asked}), version)
             self.assertLessEqual(set(got["kinds"]), set(modguard.PROBE_TYPES), version)
@@ -362,7 +427,7 @@ class TheSessionManager(unittest.TestCase):
             struct.pack_into("<Q", v, 48, dec)
             mg = modguard.ModGuard.__new__(modguard.ModGuard)
             mg.loads_fd = 7
-            with mock.patch.object(modguard.b, "map_items", lambda fd, ks, vs, limit=0: {b"\1\0\0\0": bytes(v)}), \
+            with mock.patch.object(modguard.b, "map_items", lambda fd, ks, vs, limit=0: {struct.pack("<II", 1, dec): bytes(v)}), \
                     mock.patch.object(modguard.b, "map_take", lambda fd, k, vs: bytes(v)):
                 self.assertNotIn("manager", mg.loads()[0], dec)
 
@@ -468,8 +533,9 @@ class WhatIsSaidOfIt(unittest.TestCase):
             self.assertLessEqual(len(k._probes), 256)
         self.assertEqual([f["sev"] for f in self.said("intact", manager="/usr/lib/systemd/systemd", many=True)], ["crit"])
 
-    def test_systemd_executor_opens_sessions(self):
-        self.assertIn("systemd-executor", kcover.PAM_PROGRAMS)
+    def test_the_name_of_systemd_executor_opens_no_session(self):
+        # la abre si systemd dice que es el de esa unidad (kcover._opened_by_pid1), no por llamarse así
+        self.assertNotIn("systemd-executor", kcover.PAM_PROGRAMS)
 
 
 class _Devices(unittest.TestCase):

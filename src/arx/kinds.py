@@ -142,6 +142,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                            N_("the password worked after a burst of failures: change it; the block buys time")),
     "service_login_new": (0, N_("log and alert"), True,
                           N_("a new place for a known account can be travel or a stolen password: you know which")),
+    "run0_session": (0, N_("log who asked for it"), True,
+                     N_("run0 is systemd's own way to open a session of another account, like sudo")),
     "auth_bruteforce": (1, N_("block the source IP in the firewall (temporary, auto-expires)"), True,
                         N_("stops the brute force without touching the attacked account (that is "
                            "Tier 2)")),

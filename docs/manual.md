@@ -2561,7 +2561,7 @@ default):
 |---|---|---|---|
 | Becoming root with an abused capability (`setuid`) | **Refused** and stopped | **Refused** and stopped | Recorded (info) |
 | Taking a sensitive group (0, disk, docker, shadow, sudo, wheel, adm) with `setgid`/`setgroups`, from the host's user namespace | **Refused** and stopped | Recorded | Recorded (info) |
-| Loading a BPF program (modguard) | **Refused** | Recorded | Recorded |
+| Loading a BPF program, with what the kernel asks for to load it (modguard) | **Refused** | Recorded | Recorded |
 | Opening the memory of sshd, sudo or a key agent | Recorded (high) | Recorded (high if its program is from a package; critical, and the reader is suspended, if not) | Recorded (info) |
 | Writing a mounted disk, BLKPG, its pass-through device | Recorded (high) | Recorded; stopped only from a temp path or a program in no package | Recorded (info) |
 | Connecting to another person's SSH agent | Recorded (high) | Recorded; stopped only from a temp path or a program in no package | Recorded (info) |

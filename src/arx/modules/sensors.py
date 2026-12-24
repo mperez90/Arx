@@ -738,6 +738,7 @@ def _audit_poll(now: float | None = None) -> None:
         return
     keyed: dict[str, str] = {}
     logins: dict[str, list[str]] = {}
+    units: list[list[str]] = []
     if any(text.startswith("type=SOFTWARE_UPDATE") for text in lines):
         from arx.modules import pkgtx  # perezoso: pkgtx importa este módulo
         try:
@@ -756,6 +757,11 @@ def _audit_poll(now: float | None = None) -> None:
             e = _AUDIT_EVENT.search(text)
             if e:
                 logins[e.group(0)] = [text]
+        elif text.startswith("type=SERVICE_START ") and " pid=1 " in text and ("'unit=user@" in text or "'unit=run-p" in text):
+            # 0.1.2: qué sesiones de systemd arrancó PID 1 (kcover.unit_starts)
+            units.append([text])
+    if units:
+        _audit_pending["arx_units"] = [*_audit_pending.get("arx_units", []), *units][-AUDIT_QUEUE_MAX:]
     if logins:
         for text in lines:
             e = _AUDIT_EVENT.search(text) if text.startswith("type=SYSCALL") else None

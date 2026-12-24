@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import bindtrace, bpflsm, doctor, kbrake, kguard, kshield, modguard, selfprotect  # noqa: E402
+from arx.modules import bindtrace, bpfgrant, bpflsm, doctor, kbrake, kguard, kshield, modguard, selfprotect  # noqa: E402
 from test_0112_lim_kernel import OFF  # noqa: E402
 
 
@@ -249,8 +249,14 @@ def sweep() -> tuple[list, list]:
     run("modguard bpf", lambda: modguard.bpf_program(koff, 3, 4, 5))
     who = AnyOff({"ctime_nsec_w": 4})
     for name, fields in (("sin quién", None), ("con quién", who), ("ctime en 8", AnyOff({"ctime_nsec_w": 8}))):
+        known = AnyOff({**koff, "who": fields})
         run(f"modguard bpf con cargas, {name}",
-            lambda w=fields: modguard.bpf_program(AnyOff({**koff, "who": w}), 3, 4, 5, 6, AnyFds(), 7, 8))
+            lambda o=known: modguard.bpf_program(o, 3, 4, 5, 6, AnyFds(), 7, 8))
+        for asks, asked in ((False, None), (True, 9), (True, None)):       # bpfgrant: el gancho de la carga concedida
+            g = {"arg": 1, "asks": asks, "asked_fd": asked}
+            run(f"bpfgrant asks={asks} asked={asked}, {name}", lambda g_=g, o=known: bpfgrant.program(o, g_, 6, AnyFds(), 7, 8))
+            run(f"modguard bpf con bpfgrant asks={asks} asked={asked}, {name}",
+                lambda g_=g, o=known: modguard.bpf_program(o, 3, 4, 5, 6, AnyFds(), 7, 8, 9, grant=g_))
     run("bindtrace", lambda: bindtrace.program(koff, 3))
     return bad, errs
 
