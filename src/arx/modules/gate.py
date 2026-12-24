@@ -4006,12 +4006,8 @@ def install_unit(exec_start: str | None = None) -> bool:
 def _main_exec() -> str | None:
     """El mismo ejecutable que el servicio principal (paquete: /usr/bin/env python3 /usr/lib/arx/arx.pyz)."""
     from arx.modules import service
-    try:
-        with open(service.UNIT_PATH, newline="\n") as f:
-            m = service._EXEC_RE.search(f.read())
-    except OSError:
-        return None
-    return service.isolated(m.group(1)) if m else None
+    command = service._own_command(service.sealed_units())
+    return command[0] if command else None
 
 
 def systemctl(*args: str) -> bool:

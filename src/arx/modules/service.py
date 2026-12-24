@@ -747,15 +747,15 @@ def refresh_maintenance() -> int:
     _refresh_auto_timer()  # B80: también si el servicio aún espera al sellado
     if not os.path.exists(UNIT_PATH):
         return 0
-    _done, failed = place_units({MAINTENANCE_SLICE_PATH: maintenance_slice_text(), **_units_to_refresh(sealed_units())})
+    sealed = sealed_units()
+    exe = (_own_command(sealed) or (_default_exec(),))[0]
+    _done, failed = place_units({MAINTENANCE_SLICE_PATH: maintenance_slice_text(), **_units_to_refresh(sealed)})
     say_not_written(failed)   # lo que no cupo sigue como estaba: lo demás se hace igual y la orden acaba con error
     whole = not failed
     _persist_audit_rules()  # 0.1.0: las instalaciones anteriores lo reciben con la actualización
     from arx.modules import dnsearly
     if not os.path.exists(dnsearly.UNIT_PATH):   # 0.1.2: el vigía del DNS desde el arranque llega con la actualización
-        m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
-        if m:
-            whole = _install_dnsearly(isolated(m.group(1))) and whole
+        whole = _install_dnsearly(exe) and whole
     # si ya estaba, sigue: con el código nuevo se reinicia él solo cuando el guardián mira el DNS (sin un tramo a ciegas)
     from arx.modules import selfprotect
     if selfprotect.settings(config.load_config())["enabled"] and not selfprotect.write_dropin():   # B4: el preinst lo quitó para parar; vuelve
@@ -763,9 +763,7 @@ def refresh_maintenance() -> int:
         whole = False
     from arx.modules import gate
     if not os.path.exists(gate.UNIT_PATH):  # 0.1.0: el proceso de permisos llega con la actualización
-        m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
-        if m:
-            whole = _install_gate(isolated(m.group(1))) and whole
+        whole = _install_gate(exe) and whole
     else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo (arrancarlo no lo niega nada)
         try:
             runcmd.run(["systemctl", "daemon-reload"], check=False, timeout=20)
@@ -813,28 +811,27 @@ def cut_short(path: str, text: str) -> bool:
 
 
 def _own_command(sealed: dict) -> tuple[str, bool] | None:
-    """(con qué se lanza Arx, ¿--enforce?), de la unidad del guardián. Si está cortada antes de decirlo: con qué, de otra unidad
-    suya que siga como se selló (o como se lanza ahora mismo); y el modo, el de la última vez que corrió. None si no lo dice y
-    no está cortada: es otra cosa."""
-    from arx.modules import dnsearly, gate
+    """(con qué se lanza Arx, ¿--enforce?): lo que dice la unidad del guardián si sigue como Arx la selló. Si no (a medias, o
+    cambiada por otro), no se le hace caso: con qué, de otra unidad suya que siga como se selló o como se lanza ahora mismo; y el
+    modo, el de la última vez que corrió o el que se pidió al instalar. None si la unidad del guardián no está."""
+    from arx.modules import dnsearly, gate, guard
     try:
-        current = textread(Path(UNIT_PATH))
+        with open(UNIT_PATH, "rb") as f:
+            raw = f.read()
     except OSError:
         return None
-    m = _EXEC_RE.search(current[:current.rfind("\n") + 1])   # la última línea, si está a medias, no dice nada
-    if m:
-        return isolated(m.group(1)), bool(m.group(2))
+    said = _EXEC_RE.search(raw.decode("utf-8", "replace"))
+    if said and sealed.get(UNIT_PATH) == hashlib.sha256(raw).hexdigest():
+        return isolated(said.group(1)), bool(said.group(2))
     exe = None
     for path in (gate.UNIT_PATH, EARLY_UNIT_PATH, DOWN_UNIT_PATH, dnsearly.UNIT_PATH):
         if exe is None and sealed.get(path) and _sha(path) == sealed[path]:
             m = _SIDE_EXEC_RE.search(textread(Path(path)))
             exe = m.group(1) if m else None
-    exe = isolated(exe or _default_exec())
-    if not (cut_short(UNIT_PATH, unit_text(exe, True)) or cut_short(UNIT_PATH, unit_text(exe, False))):
-        return None
-    from arx.modules import guard
-    mode = guard.mode_seen()
-    return exe, bool((config.read_json(_pending_path(), {}) or {}).get("enforce") if mode is None else mode)
+    for mode in (guard.mode_seen(), (config.read_json(_pending_path(), {}) or {}).get("enforce"), bool(said and said.group(2))):
+        if mode is not None:
+            break
+    return isolated(exe or _default_exec()), bool(mode)
 
 
 def _unit_texts(exec_start: str, enforce: bool) -> dict[str, str]:
@@ -854,12 +851,8 @@ def _units_to_refresh(sealed: dict) -> dict[str, str]:
     `service install` solo corre la primera vez. Se reescribe cada unidad de Arx que siga EXACTAMENTE como Arx la
     selló, con su misma ruta y su mismo modo (--enforce), y la que quedó vacía o a medias; la que alguien tocó no se
     toca, y se dice."""
-    if not os.path.exists(UNIT_PATH):
-        return {}
     command = _own_command(sealed)
     if command is None:
-        print(tr("  ⚠ {path} is not as Arx wrote it: not updated (run  arx service install  to rewrite it)",
-                 path=UNIT_PATH))
         return {}
     out = {}
     for path, text in _unit_texts(*command).items():
