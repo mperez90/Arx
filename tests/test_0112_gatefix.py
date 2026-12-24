@@ -877,7 +877,6 @@ class GateRescue(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux") and __import__("shutil").which("python3"),
                          "el preinst de verdad, en Linux")
     def test_the_real_preinst_runs_the_helper_only_from_before_0_1_2(self):
-        import base64
         import shutil
         import subprocess
         root = os.path.join(os.path.dirname(__file__), "..")

@@ -16,7 +16,6 @@ import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
-import time  # noqa: E402
 import unittest  # noqa: E402
 from contextlib import redirect_stderr, redirect_stdout  # noqa: E402
 from unittest import mock  # noqa: E402

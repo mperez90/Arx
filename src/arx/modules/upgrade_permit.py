@@ -547,7 +547,6 @@ class Snap:
     def close(self) -> None:
         """Suelta la copia: el memfd, o el fichero aparte y su directorio (revisión R7: no deja nada en el temporal)."""
         import contextlib
-        import shutil
         if self.fd is not None:
             with contextlib.suppress(OSError):
                 os.close(self.fd)
