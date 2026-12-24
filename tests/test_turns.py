@@ -189,7 +189,7 @@ class GivingUp(Clean):
             gate._giving_up["next"] = 0.0
             self.look()
             with mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}):   # el de verdad acaba el proceso
-            self.assertTrue(gate._beats(self.keeper))
+                self.assertTrue(gate._beats(self.keeper))
         with mock.patch.object(obstime, "elapsed", lambda m: 3600.0):
             self.look()
             self.assertTrue(gate._beats(self.keeper), "se vuelve a mirar al minuto, no en cada vuelta")
@@ -212,7 +212,7 @@ class GivingUp(Clean):
             with mock.patch.object(gate, "_update_state", change):
                 self.look()
             with mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}):   # el de verdad acaba el proceso
-            self.assertTrue(gate._beats(self.keeper))
+                self.assertTrue(gate._beats(self.keeper))
         self.assertEqual(self.events(), [])
         self.assertEqual(self.counted(), {"gate._look_threads": 1})
 
