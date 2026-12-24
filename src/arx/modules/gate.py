@@ -2253,7 +2253,10 @@ class Gate:
         if not z.get("upper"):
             self._not_marked(z["name"], tr("it has no layers of its own: its files are on the server's disk"))
             return False
-        return st.st_dev != host.st_dev
+        if st.st_dev == host.st_dev:
+            self._not_marked(z["name"], tr("its root is a folder of the server's disk"))
+            return False
+        return True
 
     def _top_key(self, top: str) -> tuple[int, tuple | str, BaseException | None]:
         """(la carpeta que hay hoy en la ruta de esa raíz, abierta, o -1; su clave en el núcleo, o por qué no la tiene;
