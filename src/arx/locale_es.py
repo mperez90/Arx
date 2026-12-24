@@ -4048,6 +4048,13 @@ ES = {
         '  ⚠ sin vigilar  {seen} directorios, pasado el tope: la cuenta {who} tiene {n}',
     '  proposal       make /tmp a tmpfs (sudo systemctl enable --now tmp.mount, then restart): Arx watches it whole':
         '  propuesta      haz de /tmp un tmpfs (sudo systemctl enable --now tmp.mount y reinicia): Arx lo vigila entero',
+    'an executable more than {depth} folders deep was counted as inside a temporary zone ({path}, {n} times)':
+        'un ejecutable a más de {depth} carpetas de hondo contó como dentro de una zona temporal ({path}, {n} veces)',
+    'so deep a folder hides a program from whoever looks at it; if it is yours, put it at a normal depth (arx gate log says who ran it)':
+        'una carpeta tan honda esconde un programa a quien mire; si es tuyo, ponlo a una profundidad normal (arx gate log '
+        'dice quién lo ejecutó)',
+    'inode {ino}':
+        'inodo {ino}',
     'in the kernel, by their folder (bpf-lsm)':
         'en el núcleo, por su carpeta (bpf-lsm)',
     'by directory marks (fanotify): {n} of at most {cap}':

@@ -21,9 +21,9 @@ import test_0112_vtrees as vt  # noqa: E402
 
 from arx.modules import bpflsm  # noqa: E402
 
-PROTECT, DENIED, ZONES, ZROOTS, ZSUB = 40, 41, 42, 44, 45
-vt.KEY.update({PROTECT: 8, DENIED: 8, ZONES: 4, ZROOTS: 16, ZSUB: 16})
-vt.VALUE.update({PROTECT: 4, DENIED: 16, ZONES: 4, ZROOTS: 8, ZSUB: 8})
+PROTECT, DENIED, ZONES, ZROOTS, ZSUB, ZDEEP = 40, 41, 42, 44, 45, 46
+vt.KEY.update({PROTECT: 8, DENIED: 8, ZONES: 4, ZROOTS: 16, ZSUB: 16, ZDEEP: 8})
+vt.VALUE.update({PROTECT: 4, DENIED: 16, ZONES: 4, ZROOTS: 8, ZSUB: 8, ZDEEP: 16})
 OFF = {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "s_dev": 16, "hook": 1,
        "walk": {"f_path": 16, "path_dentry": 8, "d_parent": 24, "d_inode": 48}, "btrfs": None}
 BTRFS = {"btrfs_vfs_inode": 64, "btrfs_root": 8, "btrfs_anon_dev": 16}
@@ -34,7 +34,7 @@ UNIT = 77
 class Disk:
     """Un sistema de ficheros de directorios en memoria y el programa del gate, para ejecutar desde cualquier sitio."""
 
-    def __init__(self, off=OFF, walk=True, zsub=True, dev=DEV, magic=0xEF53):
+    def __init__(self, off=OFF, walk=True, zsub=True, dev=DEV, magic=0xEF53, loop=True):
         self.vm = vt.VM()
         self.vm.cgs = {bpflsm.UNIT_LEVELS[0]: UNIT}
         self.off = off
@@ -44,8 +44,9 @@ class Disk:
         self.ino = 100
         self.root = self.dir(None)
         self.vm.update(PROTECT, struct.pack("<Q", UNIT), struct.pack("<I", 1))
+        self.vm.maps.setdefault(ZDEEP, {})
         self.code = bpflsm.program(off, PROTECT, DENIED, ZONES, None, ZROOTS if walk else None,
-                                   ZSUB if walk and zsub else None)
+                                   ZSUB if walk and zsub else None, ZDEEP if walk else None, loop=loop)
 
     def dir(self, parent, ino=None, sub=None):
         vm, w = self.vm, self.off["walk"]
@@ -111,13 +112,26 @@ class Walk(unittest.TestCase):
         self.assertEqual(disk.run(tmp2, cg=78), 0)                 # quien no es un servicio protegido
         self.assertIsNone(disk.vm.value(DENIED, struct.pack("<Q", UNIT)))
 
-    def test_deeper_than_the_limit_on_a_disk_with_a_zone_is_inside(self):
+    def test_forty_levels_go_by_where_they_are_and_past_the_loop_it_is_inside_and_said(self):
         disk = Disk()
-        disk.zone_root(disk.dir(disk.root))
-        deep = disk.path(disk.root, bpflsm.ZONE_DEPTH + 3)
-        self.assertEqual(disk.run(deep), -bpflsm.EPERM)
+        tmp = disk.dir(disk.root)
+        disk.zone_root(tmp)
+        self.assertEqual(disk.run(disk.path(disk.root, 40)), 0)            # 40 niveles fuera de la zona: sí
+        self.assertEqual(disk.run(disk.path(tmp, 40)), -bpflsm.EPERM)      # 40 dentro: no
+        self.assertEqual(disk.vm.maps[ZDEEP], {})
+        self.assertEqual(disk.run(disk.path(disk.root, 1100)), -bpflsm.EPERM)   # 1100: dentro, y se dice
+        (k, a), = disk.vm.maps[ZDEEP].items()
+        self.assertEqual(struct.unpack("<QQ", disk.vm.read(a, 16)), (DEV, 1))
         other = Disk(dev=OTHER)                                    # un disco sin zona: nada
-        self.assertEqual(other.run(other.path(other.root, bpflsm.ZONE_DEPTH + 3)), 0)
+        self.assertEqual(other.run(other.path(other.root, 1100)), 0)
+
+    def test_unrolled_where_the_kernel_has_no_bounded_loops(self):
+        disk = Disk(loop=False)
+        tmp = disk.dir(disk.root)
+        disk.zone_root(tmp)
+        self.assertEqual(disk.run(disk.path(tmp, 5)), -bpflsm.EPERM)
+        self.assertEqual(disk.run(disk.path(disk.root, bpflsm.ZONE_DEPTH + 3)), -bpflsm.EPERM)   # su límite: 32
+        self.assertGreater(len(disk.code), len(Disk().code))
 
     def test_a_tmpfs_zone_is_still_the_whole_filesystem(self):
         shm = Disk(dev=SHM, magic=bpflsm.TMPFS_MAGIC)
@@ -238,6 +252,25 @@ class Roots(unittest.TestCase):
         self.assertEqual(struct.unpack("<II", v), (1, bpflsm.ZONE_MANY))
         self.assertEqual({struct.unpack("<QQ", x)[1] >> 32 for x in maps[ZSUB]}, {41, 42})
 
+    def test_the_loop_first_and_unrolled_if_the_verifier_refuses_it(self):
+        e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
+        e.off, e.protect_fd, e.denied_fd, e.zones_fd, e.hb_fd = OFF, PROTECT, DENIED, ZONES, -1
+        e.zroots_fd, e.zsub_fd, e.zdeep_fd = ZROOTS, ZSUB, ZDEEP
+        sizes = []
+
+        def load(code, hook):
+            sizes.append(len(code))
+            if len(sizes) == 1:
+                raise bpflsm.BpfError(7, "back-edge")
+            return 5, ""
+        with mock.patch.object(bpflsm, "prog_load", side_effect=load):
+            self.assertEqual(e._load(), (5, ""))
+        self.assertEqual((e.walk_mode, len(sizes)), ("unrolled", 2))
+        self.assertLess(sizes[0], sizes[1])
+        with mock.patch.object(bpflsm, "prog_load", return_value=(6, "")):
+            e._load()
+        self.assertEqual(e.walk_mode, "loop")
+
     def test_without_the_walk_nothing_goes_to_the_kernel(self):
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
         e.zroots_fd = -1
@@ -268,6 +301,32 @@ class Offsets(unittest.TestCase):
         with mock.patch("arx.modules.kshield.btrfs_offsets", return_value=BTRFS):
             self.assertEqual(bpflsm.offsets(bpflsm.BTF(b.blob()))["btrfs"], BTRFS)
 
+
+
+class Deep(unittest.TestCase):
+    def test_the_gate_says_what_was_too_deep_with_its_path(self):
+        from arx.modules import gate
+        with tempfile.TemporaryDirectory() as top:
+            d = top
+            for i in range(30):
+                d = os.path.join(d, f"d{i}")
+            os.makedirs(d)
+            open(os.path.join(d, "x"), "w").close()
+            ino = os.stat(os.path.join(d, "x")).st_ino
+            self.assertEqual(gate._deep_path(ino, [top]), os.path.join(d, "x"))
+            self.assertIsNone(gate._deep_path(1, [top]))
+            g = gate.Gate.__new__(gate.Gate)
+            g.bpf = mock.Mock(denials=lambda: [], deep=lambda: [{"ino": ino, "dev": DEV, "n": 2}], walk_mode="loop")
+            g.queue, g.written, g.tops, g.mode = __import__("collections").deque(), mock.Mock(), [top], "prevent"
+            g.bpf_denied, g.counts = 0, __import__("collections").Counter()
+            g.bpf_polled, g.bpf_beat_why = 0.0, None
+            g.bpf_poll()
+        (e,) = list(g.queue)
+        self.assertEqual((e["action"], e["depth"], e["n"]), ("zone_deep", bpflsm.ZONE_LOOP_DEPTH, 2))
+        (f,) = gate.findings([e])
+        self.assertEqual((f["kind"], f["sev"]), ("gate_zone_deep", "med"))
+        self.assertIn("1024", f["detail"])
+        self.assertIn("d29", f["detail"])
 
 
 class FakeLibc:

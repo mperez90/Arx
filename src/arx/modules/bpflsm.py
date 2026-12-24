@@ -323,43 +323,68 @@ def _beat_ok(hb_fd: int | None) -> list:
             ("jgt_reg", 0, 2, "allow")]
 
 
-ZONE_DEPTH = 32           # los directorios que se suben buscando la raíz de una zona (más: dentro, si su disco tiene una)
+ZONE_DEPTH = 32           # desenrollado (sin bucles acotados): los directorios que se suben buscando la raíz de una zona
+ZONE_LOOP_DEPTH = 1024    # con un bucle acotado: más de los que caben en una ruta normal (PATH_MAX); más, dentro y aviso
 ZONE_ROOTS_MAX = 64
+ZONE_DEEP_MAX = 1024
 ZONE_TMPFS, ZONE_ROOTS = 1, 2   # el valor de `zones`: un tmpfs entero, o un disco con raíces de zona (zroots)
 ZONE_MANY = 0xFFFFFFFF    # zroots: esa clave es de raíces de varios subvolúmenes de btrfs (las busca zsub)
 
 
-def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None) -> list:
-    """bprm->file en un disco con raíces de zona: sube por d_parent desde su dentry hasta ZONE_DEPTH niveles buscando
-    (ino, s_dev) en zroots (en btrfs, del mismo subvolumen: btrfs_inode.root->anon_dev; una clave de varios, en zsub con
-    s_dev | subvolumen << 32). La halla: a «zone». Llega a la raíz del sistema de ficheros: «allow». Más hondo que el
-    límite: «zone» (cerrado). r7 = el dentry; la pila, [-56, -40) la clave, -80 y -88 lo del subvolumen."""
+def _zone_level(off: dict, zroots_fd: int, zsub_fd: int | None, up: str) -> list:
+    """Un nivel de la subida: r7 = el dentry. Su (ino, s_dev) en zroots (en btrfs, del mismo subvolumen: btrfs_inode.root
+    ->anon_dev; una clave de varios, en zsub con s_dev | subvolumen << 32): a «zone»; si no, a `up`. La pila: [-56, -40)
+    la clave, -80 y -88 lo del subvolumen."""
     w, bt = off["walk"], off.get("btrfs")
+    out = [ldx_dw(1, 7, w["d_inode"]), ("jeq_imm", 1, 0, up),
+           ldx_dw(2, 1, off["i_ino"]), stx_dw(10, 2, -56),
+           ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, up), ldx_w(2, 2, off["s_dev"]), stx_dw(10, 2, -48),
+           ld_map_fd(1, zroots_fd), mov_reg(2, 10), add_imm(2, -56), call(HELPER_MAP_LOOKUP),
+           ("jeq_imm", 0, 0, up), ldx_w(2, 0, 4), ("jeq_imm", 2, 0, "zone")]   # sin subvolumen: es ella
+    if bt is not None:   # en btrfs: el inodo, de ese subvolumen
+        out += [stx_dw(10, 0, -80), ldx_dw(3, 7, w["d_inode"]), add_imm(3, bt["btrfs_root"] - bt["btrfs_vfs_inode"]),
+                st_dw(10, -88, 0), mov_reg(1, 10), add_imm(1, -88), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL),
+                ldx_dw(3, 10, -88), ("jeq_imm", 3, 0, up), add_imm(3, bt["btrfs_anon_dev"]),
+                st_dw(10, -88, 0), mov_reg(1, 10), add_imm(1, -88), mov_imm(2, 4), call(HELPER_PROBE_READ_KERNEL),
+                ldx_dw(0, 10, -80), ldx_w(1, 10, -88), ldx_w(2, 0, 4), ("jeq_reg", 1, 2, "zone")]
+        if zsub_fd is not None:
+            out += [("jne32_imm", 2, ZONE_MANY - (1 << 32), up), stx_w(10, 1, -44),
+                    ld_map_fd(1, zsub_fd), mov_reg(2, 10), add_imm(2, -56), call(HELPER_MAP_LOOKUP),
+                    ("jne_imm", 0, 0, "zone")]   # (la clave de cada nivel se vuelve a escribir entera)
+    return out
+
+
+def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None, zdeep_fd: int | None = None, loop: bool = True) -> list:
+    """bprm->file en un disco con raíces de zona: sube por d_parent desde su dentry buscando la raíz de una zona
+    (_zone_level). La halla: a «zone». Llega a la raíz del sistema de ficheros: «allow». Con `loop`, un bucle acotado
+    (Linux 5.3+) de ZONE_LOOP_DEPTH niveles, más de los que caben en una ruta normal; sin él, desenrollado, ZONE_DEPTH.
+    Más hondo que el límite: dentro («zone»), y su inodo y su disco quedan en zdeep para el aviso."""
+    w = off["walk"]
     out = [ldx_dw(2, 6, 0), ldx_dw(2, 2, off["file"]), ldx_dw(7, 2, w["f_path"] + w["path_dentry"]),
            ("jeq_imm", 7, 0, "allow")]
-    for i in range(ZONE_DEPTH):
-        out += [ldx_dw(1, 7, w["d_inode"]), ("jeq_imm", 1, 0, f"zu{i}"),
-                ldx_dw(2, 1, off["i_ino"]), stx_dw(10, 2, -56),
-                ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, f"zu{i}"), ldx_w(2, 2, off["s_dev"]), stx_dw(10, 2, -48),
-                ld_map_fd(1, zroots_fd), mov_reg(2, 10), add_imm(2, -56), call(HELPER_MAP_LOOKUP),
-                ("jeq_imm", 0, 0, f"zu{i}"), ldx_w(2, 0, 4), ("jeq_imm", 2, 0, "zone")]   # sin subvolumen: es ella
-        if bt is not None:   # en btrfs: el inodo, de ese subvolumen
-            out += [stx_dw(10, 0, -80), ldx_dw(3, 7, w["d_inode"]), add_imm(3, bt["btrfs_root"] - bt["btrfs_vfs_inode"]),
-                    st_dw(10, -88, 0), mov_reg(1, 10), add_imm(1, -88), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL),
-                    ldx_dw(3, 10, -88), ("jeq_imm", 3, 0, f"zu{i}"), add_imm(3, bt["btrfs_anon_dev"]),
-                    st_dw(10, -88, 0), mov_reg(1, 10), add_imm(1, -88), mov_imm(2, 4), call(HELPER_PROBE_READ_KERNEL),
-                    ldx_dw(0, 10, -80), ldx_w(1, 10, -88), ldx_w(2, 0, 4), ("jeq_reg", 1, 2, "zone")]
-            if zsub_fd is not None:
-                out += [("jne32_imm", 2, ZONE_MANY - (1 << 32), f"zu{i}"), stx_w(10, 1, -44),
-                        ld_map_fd(1, zsub_fd), mov_reg(2, 10), add_imm(2, -56), call(HELPER_MAP_LOOKUP),
-                        ("jne_imm", 0, 0, "zone")]   # (la clave de cada nivel se vuelve a escribir entera)
-        out += [f"zu{i}", ldx_dw(2, 7, w["d_parent"]), ("jeq_reg", 2, 7, "allow"), ("jeq_imm", 2, 0, "allow"),
-                mov_reg(7, 2)]
+    if loop:
+        out += [mov_imm(9, 0),
+                "zw_loop", *_zone_level(off, zroots_fd, zsub_fd, "zw_up"),
+                "zw_up", ldx_dw(2, 7, w["d_parent"]), ("jeq_reg", 2, 7, "allow"), ("jeq_imm", 2, 0, "allow"),
+                mov_reg(7, 2), add_imm(9, 1), ("jgt_imm", 9, ZONE_LOOP_DEPTH - 1, "zw_deep"), ("ja", "zw_loop")]
+    else:
+        for i in range(ZONE_DEPTH):
+            out += [*_zone_level(off, zroots_fd, zsub_fd, f"zu{i}"),
+                    f"zu{i}", ldx_dw(2, 7, w["d_parent"]), ("jeq_reg", 2, 7, "allow"), ("jeq_imm", 2, 0, "allow"),
+                    mov_reg(7, 2)]
+    out += ["zw_deep"]
+    if zdeep_fd is not None:   # zdeep[inodo del fichero] = {s_dev, veces}
+        out += [ld_map_fd(1, zdeep_fd), mov_reg(2, 10), add_imm(2, -72), call(HELPER_MAP_LOOKUP),
+                ("jeq_imm", 0, 0, "zw_dnew"), mov_imm(1, 1), atomic_add_dw(0, 1, 8), ("ja", "zone"),
+                "zw_dnew", ldx_w(1, 10, -32), stx_dw(10, 1, -104), st_dw(10, -96, 1),
+                ld_map_fd(1, zdeep_fd), mov_reg(2, 10), add_imm(2, -72), mov_reg(3, 10), add_imm(3, -104),
+                mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE)]
     return out + [("ja", "zone")]
 
 
 def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: int | None = None,
-            zroots_fd: int | None = None, zsub_fd: int | None = None) -> bytes:
+            zroots_fd: int | None = None, zsub_fd: int | None = None, zdeep_fd: int | None = None,
+            loop: bool = True) -> bytes:
     """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de la UNIDAD de quien ejecuta.
 
     Solo los tmpfs que vigila el gate (los de escritura para todos: su s_dev en el mapa `zones`): un memfd vive en el
@@ -396,7 +421,7 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: in
         ("jne_imm", 3, TMPFS_MAGIC, "allow"),  # un tmpfs entero
         ("ja", "zone"),
         "z_roots",
-        *(_zone_walk(off, zroots_fd, zsub_fd) if walk else [("ja", "allow")]),   # ZONE_ROOTS: un disco con raíces
+        *(_zone_walk(off, zroots_fd, zsub_fd, zdeep_fd, loop) if walk else [("ja", "allow")]),   # ZONE_ROOTS
         "zone",
         ldx_dw(7, 10, -72),                    # el inodo del fichero, para decir cuál
         mov_imm(1, UNIT_LEVELS[0]),
@@ -753,22 +778,21 @@ class Enforcer:
         self.protect_fd = map_create(8, 4, MAX_PROTECT, b"arx_protect", flags=BPF_F_RDONLY_PROG)
         self.denied_fd = map_create(8, 16, MAX_DENIED, b"arx_denied")
         self.zones_fd = map_create(4, 4, MAX_ZONES, b"arx_zones", flags=BPF_F_RDONLY_PROG)
-        self.hb_fd = self.zroots_fd = self.zsub_fd = -1
+        self.hb_fd = self.zroots_fd = self.zsub_fd = self.zdeep_fd = -1
+        self.walk_mode = None                     # "loop" (bucle acotado) o "unrolled" (desenrollado)
         self.mono_offset_ns = timens_monotonic_offset_ns()
         try:
             self.hb_fd = map_create(4, 8, 1, b"arx_gate_hb", BPF_MAP_TYPE_ARRAY, flags=BPF_F_RDONLY_PROG)
             if self.off.get("walk") is not None:   # las zonas de la raíz, por su carpeta (sin marcas por directorio)
                 self.zroots_fd = map_create(16, 8, ZONE_ROOTS_MAX, b"arx_zroots", flags=BPF_F_RDONLY_PROG)
                 self.zsub_fd = map_create(16, 8, ZONE_ROOTS_MAX, b"arx_zsub", flags=BPF_F_RDONLY_PROG)
+                self.zdeep_fd = map_create(8, 16, ZONE_DEEP_MAX, b"arx_zdeep")
             self.beat()
-            self.prog_fd, self.log = prog_load(program(
-                self.off, self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd,
-                self.zroots_fd if self.zroots_fd >= 0 else None, self.zsub_fd if self.zsub_fd >= 0 else None),
-                self.off["hook"])
+            self.prog_fd, self.log = self._load()
             self.link_fd = attach(self.prog_fd)
         except BaseException:
             for fd in (self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd, self.zroots_fd, self.zsub_fd,
-                       getattr(self, "prog_fd", -1)):
+                       self.zdeep_fd, getattr(self, "prog_fd", -1)):
                 if fd >= 0:
                     os.close(fd)
             raise
@@ -779,6 +803,37 @@ class Enforcer:
         self.roots: dict[str, bytes] = {}         # ruta → (ino, s_dev, subvolumen) de cada raíz de zona en el núcleo
         self.roots_out: dict[str, str] = {}       # ruta → por qué no va al núcleo (la cubren las marcas de fanotify)
         self.seen: dict[int, int] = {}            # cgroup id → veces ya contadas
+
+    def _load(self):
+        """El programa con la subida en un bucle acotado; si el verificador de este núcleo no lo acepta, desenrollado."""
+        args = (self.off, self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd,
+                self.zroots_fd if self.zroots_fd >= 0 else None, self.zsub_fd if self.zsub_fd >= 0 else None,
+                self.zdeep_fd if self.zdeep_fd >= 0 else None)
+        if self.zroots_fd < 0:
+            return prog_load(program(*args), self.off["hook"])
+        try:
+            got = prog_load(program(*args, loop=True), self.off["hook"])
+            self.walk_mode = "loop"
+            return got
+        except BpfError as e:
+            self.loop_why = str(e)[:200]
+        got = prog_load(program(*args, loop=False), self.off["hook"])
+        self.walk_mode = "unrolled"
+        return got
+
+    def deep(self) -> list[dict]:
+        """Lo ejecutado más hondo que el límite en un disco con zona (contó como dentro): [{ino, dev, n}], una vez."""
+        out = []
+        if getattr(self, "zdeep_fd", -1) < 0:
+            return out
+        for k in list(map_items(self.zdeep_fd, 8, 16, ZONE_DEEP_MAX)):
+            try:
+                v = map_take(self.zdeep_fd, k, 16)
+            except OSError:
+                continue
+            dev, n = struct.unpack("<QQ", v[:16])
+            out.append({"ino": struct.unpack("<Q", k)[0], "dev": dev, "n": n})
+        return out
 
     @property
     def walking(self) -> bool:
@@ -893,7 +948,8 @@ class Enforcer:
         out = {"g_denied": map_info(self.denied_fd)["id"], "g_protect": map_info(self.protect_fd)["id"],
                "g_zones": map_info(self.zones_fd)["id"], "g_hb": map_info(self.hb_fd)["id"]}
         if self.walking:
-            out.update(g_zroots=map_info(self.zroots_fd)["id"], g_zsub=map_info(self.zsub_fd)["id"])
+            out.update(g_zroots=map_info(self.zroots_fd)["id"], g_zsub=map_info(self.zsub_fd)["id"],
+                       g_zdeep=map_info(self.zdeep_fd)["id"])
         return out
 
     def pin_into(self, path: str) -> None:
@@ -913,7 +969,8 @@ class Enforcer:
     def close(self) -> None:
         """Suelta los descriptores. Sin fijar, el enlace se suelta y el núcleo deja de preguntar al programa; fijado en
         el conjunto, sigue decidiendo mientras dure el latido o hasta que se quite el conjunto."""
-        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "zones_fd", "hb_fd", "zroots_fd", "zsub_fd"):
+        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "zones_fd", "hb_fd", "zroots_fd", "zsub_fd",
+                     "zdeep_fd"):
             fd = getattr(self, name, -1)
             if fd >= 0:
                 try:

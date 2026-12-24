@@ -787,6 +787,29 @@ def _dfid_names(data: bytes):
         pos += ev_len
 
 
+def _deep_path(ino: int, tops: list[str], limit: int = 200000) -> str | None:
+    """La ruta de un inodo muy hondo bajo las raíces de zona, por descriptores (os.fwalk: más allá de PATH_MAX), o None.
+    Se dice hasta donde cabe una ruta."""
+    seen = 0
+    for top in tops:
+        try:
+            for dirpath, dirnames, filenames, dirfd in os.fwalk(top, follow_symlinks=False):
+                for name in filenames:
+                    seen += 1
+                    try:
+                        if os.stat(name, dir_fd=dirfd, follow_symlinks=False).st_ino == int(ino):
+                            path = os.path.join(dirpath, name)
+                            return path if len(path) < 4000 else path[:1000] + " … " + path[-200:]
+                    except OSError:
+                        continue
+                seen += len(dirnames)
+                if seen > limit:
+                    return None
+        except OSError:
+            continue
+    return None
+
+
 def _uid_name(uid) -> str | None:
     import pwd
     try:
@@ -1298,6 +1321,12 @@ class Gate:
                                + tr(" · denied in the kernel (bpf-lsm)"),
                                "action": "denied", "mode": "prevent", "count": d["n"], "backend": "bpf-lsm",
                                "tops": [z["path"] for z in self.zones.values() if z.get("kind") == "tmpfs"]})
+            self.written.set()
+        from arx.modules import bpflsm as _bl
+        for d in (self.bpf.deep() if hasattr(self.bpf, "deep") else []):   # más hondo que el límite: contó como dentro
+            self.queue.append({"at": time.time(), "action": "zone_deep", "ino": d["ino"], "n": d["n"],
+                               "depth": _bl.ZONE_LOOP_DEPTH if getattr(self.bpf, "walk_mode", None) != "unrolled"
+                               else _bl.ZONE_DEPTH, "path": _deep_path(d["ino"], list(self.tops))})
             self.written.set()
         if self.mode != "prevent":       # una avalancha lo devolvió a observar: el núcleo deja de negar ya
             self.bpf_sync()
@@ -4539,6 +4568,15 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                 "detail": tr("the gate went back to observing: {n} denials in a minute (probably legitimate software "
                              "not learned yet: arx gate log)", n=e.get("count")),
                 "why": tr("so as not to break a legitimate service, the gate does not keep denying in a storm")}
+            continue
+        if action == "zone_deep":   # zonas: un ejecutable más hondo que el límite de la subida contó como dentro
+            groups[("zone_deep", e.get("ino"))] = {
+                "kind": "gate_zone_deep", "sev": "med", "fp_key": f"gate|zone_deep|{e.get('ino')}",
+                "detail": tr("an executable more than {depth} folders deep was counted as inside a temporary zone "
+                             "({path}, {n} times)", depth=e.get("depth"), n=e.get("n"),
+                             path=e.get("path") or tr("inode {ino}", ino=e.get("ino"))),
+                "why": tr("so deep a folder hides a program from whoever looks at it; if it is yours, put it at a normal "
+                          "depth (arx gate log says who ran it)")}
             continue
         if action == "dirs_capped":   # zonas: más directorios en /tmp o /var/tmp de la raíz de los que se marcan
             who = e.get("user") or e.get("uid")
