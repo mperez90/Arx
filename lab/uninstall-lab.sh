@@ -19,7 +19,17 @@ leftovers() { v sh -c 'ls /etc/systemd/system/*.service.d/9[01]-arx-*.conf /etc/
   systemctl list-units --type=scope --all --plain --no-legend 2>/dev/null | awk '\''$1 ~ /^arx-maint-.*\.scope$/ {print $1}'\''
   grep -lsE "inet:arx:|inet arx confined" /etc/systemd/system.control/*.service.d/*.conf
   nft list table inet arx >/dev/null 2>&1 && echo "tabla inet arx"
-  ls -d /etc/arx /var/lib/arx 2>/dev/null; true'; }
+  ls -d /etc/arx /var/lib/arx 2>/dev/null; echo fin'; }
+# testigo: systemd de la VM contesta el estado (inactive o failed); no basta con que limactl o systemctl fallen
+unit_stopped() { local s; s=$(v systemctl show -p ActiveState --value "$1") || return 1; s=${s%$'\r'}
+  [ "$s" = inactive ] || [ "$s" = failed ]; }
+# testigo: la VM contesta antes de que cuente que algo no está
+vm_absent() { v true || return 1; ! v test -e "$1"; }
+# testigo: la VM contestó entera (su última línea es «fin»); lo de antes, los restos
+no_leftovers() { local out; out=$(leftovers) || return 1; [ "$(tail -n 1 <<<"$out")" = fin ] || return 1
+  [ -z "$(sed '$d' <<<"$out")" ]; }
+# testigo: la VM contesta, el proceso entró en el cgroup (si no, sale con 99) y nc sale con 1, el «no conecta»
+blocked_from() { v true || return 1; v sh -c "echo \$\$ > '$1/cgroup.procs' || exit 99; exec nc -z -w 5 1.1.1.1 443"; [ $? = 1 ]; }
 incidents_count() { v sh -c 'test ! -f /var/lib/arx/incidents.jsonl || wc -l < /var/lib/arx/incidents.jsonl' | tr -d '[:space:]'; }
 # B60: canales falsos en la propia VM. Token y chat_id inventados; el servidor solo anota si el token casaba.
 FAKE=/tmp/fakechan
@@ -63,6 +73,9 @@ PY
 }
 
 limactl list --format '{{.Status}}' "$VM" 2>/dev/null | grep -q Running || limactl start "$VM" >/dev/null 2>&1
+LAB_T0=$(v date +%s)   # lo del journal, desde el comienzo de esta pasada, con el reloj de la VM
+LAB_T0=${LAB_T0%$'\r'}
+[[ "$LAB_T0" =~ ^[0-9]+$ ]] || { echo "la marca de tiempo de la VM no es un instante ($LAB_T0)"; exit 2; }
 
 step "víctima limpia, Arx instalado desde su paquete"
 v bash -c 'systemctl disable --now arx arx-firewall loose 2>/dev/null; pkill -9 -f "[a]rx.pyz"; pkill -f "[f]akechan/server.py"; rm -rf /tmp/fakechan
@@ -74,7 +87,7 @@ v bash -c 'systemctl disable --now arx arx-firewall loose 2>/dev/null; pkill -9 
   grep -lsE "inet:arx:|inet arx confined" /etc/systemd/system.control/*.service.d/*.conf | xargs -r rm -f
   nft delete table inet arx 2>/dev/null; systemctl daemon-reload
   export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 install -y -qq socat nftables netcat-openbsd auditd >/dev/null'
-check "precondición: sin restos de antes" test -z "$(leftovers)"
+check "precondición: sin restos de antes" no_leftovers
 v bash -c "mkdir -p /tmp/arxsrc && cp -r $PWD/src $PWD/packaging /tmp/arxsrc/ && cd /tmp/arxsrc && packaging/build-deb.sh >/dev/null 2>&1 && dpkg -i ./dist/arx_all.deb >/dev/null 2>&1"
 check "Arx instalado" v arx --version
 # El servidor falso existe antes de aprender: su proceso y su puerto local son parte de lo normal.
@@ -139,7 +152,7 @@ if wait_for 90 pinned; then pass "precondición: loose.service confinado y atado
   v sh -c 'systemctl show loose -p NFTSet; ls -R /etc/systemd/system.control 2>/dev/null | head; for p in $(pgrep -f /opt/loose/server); do cat /proc/$p/cgroup; done
     nft list set inet arx confined2; nft list set inet arx confined3; grep -h loose /var/lib/arx/incidents.jsonl | cut -c1-300'
 fi
-check "precondición: desde loose no se sale" sh -c "! limactl shell $VM sudo sh -c 'echo \$\$ > /sys/fs/cgroup/system.slice/loose.service/cgroup.procs && exec nc -z -w 5 1.1.1.1 443'"
+check "precondición: desde loose no se sale" blocked_from /sys/fs/cgroup/system.slice/loose.service
 profiled() { v sh -c 'ls /etc/systemd/system/*.service.d/90-arx-profile.conf' >/dev/null 2>&1; }
 check "precondición: servicios vigilados con su drop-in" wait_for 420 profiled
 
@@ -160,10 +173,14 @@ INC=$(incidents_count); T0=$(date +%s)
 v systemctl stop arx
 ELAPSED=$(( $(date +%s) - T0 ))
 echo "  parada con los dos canales colgados: ${ELAPSED} s (presupuesto de avisos 45 s, TimeoutStopSec 90 s)"
-check "con canales colgados la parada termina dentro del presupuesto" test "$ELAPSED" -le 60
+# testigo: systemd dice que arx quedó parado (la parada se hizo, no falló al momento)
+stopped_within() { [ "$1" -le 60 ] && unit_stopped arx; }
+check "con canales colgados la parada termina dentro del presupuesto" stopped_within "$ELAPSED"
 check "y aun así deja el resultado de cada canal" \
   notify_check "$INC" self_stopped '"error" in r.get("telegram", "") and "error" in r.get("webhook", "")'
-check "systemd no tuvo que matar el aviso" sh -c "! limactl shell $VM systemctl show arx -p Result --value | grep -q timeout"
+# testigo: systemd contesta el resultado de la parada (no vacío)
+no_timeout() { local r; r=$(v systemctl show arx -p Result --value) || return 1; r=${r%$'\r'}; [ -n "$r" ] && [ "$r" != timeout ]; }
+check "systemd no tuvo que matar el aviso" no_timeout
 chan_mode telegram ok; chan_mode webhook ok
 
 channels ""
@@ -192,7 +209,7 @@ check "el estado terminal sí declara StartLimit agotado" wait_for 30 incident '
 check "self_down deja su resultado: canal mal configurado redactado, el otro aceptado" \
   notify_check "$INC_DOWN" self_down '"error" in r.get("telegram", "") and "/bot" in r.get("telegram", "") and r.get("webhook") == "ok"'
 no_fake_token() {
-  v sh -c "t=\$(cat $FAKE/token); ! grep -qF \"\$t\" /var/lib/arx/incidents.jsonl && ! journalctl --no-pager -u arx -u arx-down -u arx-revive | grep -qF \"\$t\""
+  v sh -c "t=\$(cat $FAKE/token); ! grep -qF \"\$t\" /var/lib/arx/incidents.jsonl && ! journalctl --no-pager --since @$LAB_T0 -u arx -u arx-down -u arx-revive | grep -qF \"\$t\""
 }
 check "el token falso no aparece ni en incidents.jsonl ni en el journal" no_fake_token
 channels "http://127.0.0.1:18181"
@@ -200,14 +217,14 @@ v bash -c 'mv /root/baseline.lab /var/lib/arx/baseline.json && systemctl start a
 check "el relanzador lo vuelve a arrancar" wait_for 30 v systemctl is-active -q arx
 v systemctl stop arx
 v systemctl start arx-revive.service
-check "pero no deshace una parada hecha a mano" sh -c "! limactl shell $VM systemctl is-active -q arx"
+check "pero no deshace una parada hecha a mano" unit_stopped arx
 v systemctl start arx
 
 step "desinstalar (purge)"
 check "Arx activo antes de desinstalar" wait_for 30 v systemctl is-active -q arx
 REQ=$(fake_count)
 v bash -c 'DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1'
-check "Arx ya no corre" sh -c "! limactl shell $VM systemctl is-active -q arx"
+check "Arx ya no corre" unit_stopped arx
 no_stop_alert_since() {
   v python3 - "$1" <<'PY2'
 import json, sys
@@ -217,9 +234,9 @@ assert not any("Arx stopped" in r["text"] or "Arx failure" in r["text"] for r in
 PY2
 }
 check "su propia desinstalación es una parada planeada: ningún aviso de parada" no_stop_alert_since "$REQ"
-LEFT=$(leftovers)
+LEFT=$(leftovers | sed '/^fin$/d')
 [ -n "$LEFT" ] && echo "  restos: $LEFT"
-check "sin restos: drop-ins, pines, units, tabla nft, configuración ni estado" test -z "$LEFT"
+check "sin restos: drop-ins, pines, units, tabla nft, configuración ni estado" no_leftovers
 check "loose.service sigue en pie" v systemctl is-active -q loose
 check "y recupera la red" in_unit loose.service nc -z -w 5 1.1.1.1 443
 v systemctl restart loose cron

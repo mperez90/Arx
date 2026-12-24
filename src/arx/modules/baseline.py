@@ -59,9 +59,21 @@ def _baseline_path():
 
 
 # ── instantánea de comportamiento ────────────────────────────────────────────
-def _arx_own(cgroup_text: str | None) -> bool:
-    """¿Es ese /proc/<pid>/cgroup el del servicio de Arx o el de su slice de mantenimiento? (el mismo criterio que
-    response._is_own_process: los cgroups de Arx solo los cambia root)."""
+def _launched_by_arx(pid: int) -> bool:
+    """M4 (revisión): fuera de la muestra solo lo que lanzó Arx: desciende del guardián, del gate o del vigía comprobados
+    (selfprotect.is_arx). Dónde corra da igual: lo que root meta en el slice de mantenimiento o en el cgroup del servicio
+    tiene otro padre, y cuenta como cualquier otro. El propio servicio, también: es un programa de este sistema."""
+    from arx.modules import proctable, selfprotect
+    st = proctable.stat_fields(pid)
+    try:
+        ppid = int(st[1]) if st else 0
+    except (ValueError, IndexError):
+        return False
+    return ppid > 1 and _in_arx_cgroup(proctable.cgroup_text(pid)) and selfprotect.is_arx(pid)
+
+
+def _in_arx_cgroup(cgroup_text: str | None) -> bool:
+    """¿Es uno de los cgroups donde corre lo de Arx? Solo para no comprobar la identidad de cada proceso del sistema."""
     line = next((ln for ln in textlines((cgroup_text or "")) if ln.startswith("0::")), None)
     if line is None:
         return False
@@ -71,33 +83,6 @@ def _arx_own(cgroup_text: str | None) -> bool:
     if own and cg.startswith(own + "/"):
         cg = cg[len(own) + 1:]
     return bool(_base._OWN_CGROUP_RE.match(cg))
-
-
-def _service_cgroup(cgroup_text: str | None) -> bool:
-    """¿Es ese /proc/<pid>/cgroup el del servicio del guardián (system.slice/arx.service)?"""
-    line = next((ln for ln in textlines((cgroup_text or "")) if ln.startswith("0::")), None)
-    if line is None:
-        return False
-    from arx.modules import containers
-    cg, own = line[3:].strip().strip("/"), containers.own_root()
-    if own and cg.startswith(own + "/"):
-        cg = cg[len(own) + 1:]
-    return cg == "system.slice/arx.service" or cg.startswith("system.slice/arx.service/")
-
-
-def _launched_by_arx(pid: int) -> bool:
-    """M4 (revisión): fuera de la muestra solo lo que lanzó Arx: un proceso de sus cgroups (el servicio o el slice de
-    mantenimiento) cuyo padre es el guardián (su cgroup de servicio). Lo que root meta en arx-maintenance.slice con su
-    propio systemd-run tiene otro padre: cuenta como cualquier otro."""
-    from arx.modules import proctable
-    if not _arx_own(proctable.cgroup_text(pid)):
-        return False
-    st = proctable.stat_fields(pid)
-    try:
-        ppid = int(st[1]) if st else 0
-    except (ValueError, IndexError):
-        return False
-    return ppid > 1 and _service_cgroup(proctable.cgroup_text(ppid))
 
 
 def _executables() -> list[str]:
@@ -957,7 +942,8 @@ def accept(key: str, item: str) -> bool:
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
                    "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
-                   "service_logins", "pkg_trust", "kernel_exempt", "suid_pairs", "root_unexplained", *COB_RED_SETS) and b:
+                   "service_logins", "pkg_trust", "kernel_exempt", "suid_pairs", "root_unexplained", "secret_readers",
+                   *COB_RED_SETS) and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False

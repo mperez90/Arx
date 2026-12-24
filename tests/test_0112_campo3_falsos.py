@@ -171,32 +171,46 @@ class OwnMark(unittest.TestCase):
         flowwatch._foreign_marks.clear()
         self.addCleanup(flowwatch._foreign_marks.clear)
 
-    def sock(self, cgroup=None, inode=4242):
+    def sock(self, cgroup=None, inode=4242, cookie=0xA1):
         return {"mark": selfnet.OWN_MARK, "inode": inode, "uid": 0, "dst": "2a01:4ff:ff00::3:3", "dport": 443,
-                "cgroup": cgroup}
+                "cgroup": cgroup, "cookie": cookie}
 
-    def test_a_socket_of_arxs_own_cgroup(self):
-        with mock.patch.object(flowwatch, "_own_socket_inodes", lambda: set()), \
-                mock.patch.object(selfnet, "own_cgroup", lambda: "system.slice/arx.service"), \
-                mock.patch.object(flowwatch, "_cgroup_path", lambda cg: {7: "system.slice/arx.service",
-                                                                         8: "system.slice/evil.service"}.get(cg)):
-            flowwatch.note([self.sock(cgroup=7)], listening=set())
+    def test_a_socket_is_arxs_if_this_process_opened_it(self):
+        self.addCleanup(selfnet._opened.clear)
+        with mock.patch.object(flowwatch, "_cgroup_path", lambda cg: {7: "system.slice/arx.service"}.get(cg)):
+            selfnet._opened[0xA1] = True
+            flowwatch.note([self.sock(cgroup=7), self.sock()], listening=set())     # lo abrió: abierto o ya cerrado
             self.assertEqual(flowwatch._foreign_marks, [])
-            flowwatch.note([self.sock(cgroup=8)], listening=set())
+            # el inodo de uno de Arx que se cerró, ahora en otro socket: lo abrió otro, esté donde esté
+            flowwatch.note([self.sock(cgroup=7, cookie=0xA2)], listening=set())
             self.assertEqual(len(flowwatch._foreign_marks), 1)
             with mock.patch.object(flowwatch, "_owner_pid", lambda inode: None):
                 out = flowwatch.foreign_mark_findings(now=1.0)
         self.assertEqual([f["kind"] for f in out], ["own_mark_foreign"])
-        self.assertIn("system.slice/evil.service", out[0]["detail"])
+        self.assertIn("system.slice/arx.service", out[0]["detail"])
 
-    def test_a_closed_socket_of_arxs_account_without_owner_or_cgroup_is_gone(self):
+    def test_what_it_marked_is_remembered_after_closing_and_up_to_a_limit(self):
+        self.addCleanup(selfnet._opened.clear)
+        from arx.modules import ownmark
+        with mock.patch.object(ownmark, "grant", lambda s: True), mock.patch.object(ownmark, "cookie_of", lambda s: s.raw), \
+                mock.patch.object(selfnet, "OPENED_MAX", 2):
+            def mark(cookie):
+                selfnet._set_mark(mock.Mock(raw=cookie.to_bytes(8, sys.byteorder)))
+            mark(100)
+            mark(101 << 32 | 5)
+            self.assertTrue(selfnet.opened(101 << 32 | 5) and selfnet.opened(100))      # esta, la última que se vio en uso
+            self.assertFalse(selfnet.opened(102) or selfnet.opened(None) or selfnet.opened("x"))
+            mark(102)
+        self.assertEqual([selfnet.opened(i) for i in (101 << 32 | 5, 100, 102)], [False, True, True])
+
+    def test_the_cookie_of_a_listing_is_the_one_the_socket_gives(self):
+        import struct
+        self.assertEqual(flowwatch.cookie_int(struct.pack("=II", 5, 101)), 101 << 32 | 5)
+
+    def test_whoever_owns_it_does_not_matter_if_arx_did_not_open_it(self):
         flowwatch._foreign_marks.append({"uid": os.geteuid(), "inode": 4242, "dst": "x", "port": 443, "cgroup": None})
         with mock.patch.object(flowwatch, "_owner_pid", lambda inode: None):
-            self.assertEqual(flowwatch.foreign_mark_findings(now=2.0), [])
-        # de otra cuenta, aunque ya no se encuentre a su dueño, no es de Arx
-        flowwatch._foreign_marks.append({"uid": os.geteuid() + 1, "inode": 4243, "dst": "x", "port": 443})
-        with mock.patch.object(flowwatch, "_owner_pid", lambda inode: None):
-            self.assertEqual([f["kind"] for f in flowwatch.foreign_mark_findings(now=3.0)], ["own_mark_foreign"])
+            self.assertEqual([f["kind"] for f in flowwatch.foreign_mark_findings(now=2.0)], ["own_mark_foreign"])
 
 
 class WebLogReader(unittest.TestCase):
@@ -218,11 +232,11 @@ class WebLogReader(unittest.TestCase):
 
 
 class OwnThingsAreNotNew(unittest.TestCase):
-    def test_arx_scopes_are_not_executables_of_the_system(self):
+    def test_where_arx_runs(self):
         for text, mine in (("0::/arx.slice/arx-maintenance.slice/arx-maint-1-2-3.scope\n", True),
                            ("0::/system.slice/arx.service\n", True), ("0::/system.slice/cron.service\n", False),
                            ("0::/user.slice/user-0.slice/session-4.scope\n", False), (None, False)):
-            self.assertEqual(baseline._arx_own(text), mine, text)
+            self.assertEqual(baseline._in_arx_cgroup(text), mine, text)
 
     def test_modules_the_kernel_loads_for_arxs_own_questions(self):
         loaded = {"unix_diag": "", "tcp_diag": "", "inet_diag": "", "evil": "", "unix_diag_x": ""}

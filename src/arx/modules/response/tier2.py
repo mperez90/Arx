@@ -369,7 +369,7 @@ def _with_seen_pids(finding: dict) -> dict:
             or not _base._is_linux_root():
         return finding
     births: dict = {}
-    pids = [p for p in actuators._pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not actuators._is_own_process(p)][:64]
+    pids = [p for p in actuators._pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not actuators._spared(p)][:64]
     if not pids:
         return finding
     return {**finding, "target": {**t, "pids": pids, "births": actuators._births_json(births, pids)}}
@@ -550,6 +550,10 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
         for other, oe in list(findings_store.load_findings().items()):
             if oe.get("set") == "untrusted_update" and oe.get("item") == e["item"]:
                 contained = blocking._active_block(other) or contained
+                forget(other)
+    if e["set"] == "secret_readers":   # los recordatorios de ese programa, uno por semana: todos aceptados
+        for other, oe in list(findings_store.load_findings().items()):
+            if oe.get("set") == e["set"] and oe.get("item") == e["item"]:
                 forget(other)
     _base.record({"kind": "accepted", "detail": e.get("detail")})
     out = [tr("✓ Accepted as normal: {item}", item=e['item']) + (tr("  ·  its block has been lifted") if contained else "")]
