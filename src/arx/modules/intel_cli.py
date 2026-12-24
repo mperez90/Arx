@@ -87,7 +87,7 @@ def _status(_args=None) -> int:
 def _set(asked: bool = False, **values) -> bool:
     """intel.abuseipdb, por el camino oficial (config_cli.official_save). False: no se cambió y ya se dijo por qué."""
     from arx.modules import config_cli
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     intel = cfg.setdefault("intel", {})
     a = intel.setdefault("abuseipdb", {})
     for k, v in values.items():
@@ -104,11 +104,11 @@ def _set(asked: bool = False, **values) -> bool:
 def _abuseipdb(args) -> int:
     from arx.modules import intel, response
     if args.off:
+        if not _set(report=None, off=None):
+            return 1
         sec = config.load_secrets()
         if sec.pop(intel.SECRET, None) is not None:
             config.save_secrets(sec)
-        if not _set(report=None, off=None):
-            return 1
         response.record({"kind": "intel_off", "sev": "info", "detail": tr("AbuseIPDB turned off")})
         print(tr("✓ AbuseIPDB off: no checks, no reports, key forgotten."))
         return 0
@@ -118,11 +118,11 @@ def _abuseipdb(args) -> int:
         if not key or len(key) < 32 or not key.isalnum():
             print(tr("That does not look like an AbuseIPDB key (letters and digits, about 80 characters)."))
             return 1
+        if not _set(off=None):
+            return 1
         sec = config.load_secrets()
         sec[intel.SECRET] = key
         config.save_secrets(sec)
-        if not _set(off=None):
-            return 1
         intel.clear_pause()           # una clave nueva: se vuelve a intentar ya
         print(tr("✓ key saved. The IPs in your alerts now carry their AbuseIPDB reputation. Reporting stays off."))
     if args.report == "on":
@@ -159,15 +159,15 @@ def _saved(cfg: dict, action: str) -> bool:
 
 def _crowdsec(args) -> int:
     from arx.modules import crowdsec, response
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     c = cfg.setdefault("crowdsec", {})
     if args.off:
-        sec = config.load_secrets()
-        if sec.pop(crowdsec.SECRET, None) is not None:
-            config.save_secrets(sec)
         cfg.pop("crowdsec", None)
         if not _saved(cfg, "crowdsec off"):
             return 1
+        sec = config.load_secrets()
+        if sec.pop(crowdsec.SECRET, None) is not None:
+            config.save_secrets(sec)
         crowdsec.flush()
         response.record({"kind": "crowdsec_off", "sev": "info", "detail": tr("CrowdSec decisions no longer applied")})
         print(tr("✓ CrowdSec off: its decisions were removed from Arx's firewall (Arx's own blocks stay)."))

@@ -123,7 +123,15 @@ DROPS_TOLD_S = 3600.0          # lo que el guardián sigue viendo de un episodio
 QUEUE_MAX = 4096               # lo decidido y las aperturas sensibles que esperan al escritor (lo más viejo se descarta)
 REMARK_EVERY_S = 15            # ¿cambió la configuración? (por su fecha, sin leerla si no cambió)
 REMARK_FILES_S = 120           # ficheros sensibles reescritos (otro inodo) y zonas nuevas: un repaso cada 2 min
-MAX_DIR_MARKS = 4000           # directorios de /tmp y /var/tmp marcados uno a uno
+MAX_DIR_MARKS = 4000           # directorios de /tmp y /var/tmp marcados uno a uno (sin FAN_UNLIMITED_MARKS)
+MAX_DIR_MARKS_UNLIMITED = 20000   # con FAN_UNLIMITED_MARKS: las marcas no compiten con otras herramientas de root
+FAN_UNLIMITED_MARKS = 0x00000020
+FAN_EVENT_INFO_TYPE_DFID_NAME = 2
+FAN_Q_OVERFLOW = 0x00004000
+FULL_WALK_S = 60.0             # el repaso entero, para lo que se escape del marcado de cada directorio nuevo
+DIRS_CAPPED_EVERY_S = 3600.0   # el aviso de directorios sin marca, como mucho cada hora
+MAX_HANDLE_SZ = 128
+AT_EMPTY_PATH = 0x1000
 AVALANCHE = 20                 # costumbres DISTINTAS denegadas en AVALANCHE_S…
 AVALANCHE_UNITS = 3            # …de al menos tantos servicios o contenedores: algo general (una actualización que lo
 AVALANCHE_S = 60               # rompió todo), no un atacante en un servicio repitiendo su exec (revisión de seguridad)
@@ -280,9 +288,21 @@ def _read(path: str, limit: int = 8192) -> str:
         os.close(fd)
 
 
-# El propio Arx: su servicio, el gate, el vigía de la red y su slice de mantenimiento (= response._OWN_CGROUP_RE, que
-# el gate no importa para no cargar el módulo de respuesta).
+# Dónde corre lo de Arx: su servicio, el gate, el vigía de la red y su slice de mantenimiento (= response._OWN_CGROUP_RE,
+# que el gate no importa para no cargar el módulo de respuesta). Estar ahí no hace a nadie Arx: solo dice a quién merece la
+# pena comprobar (_arx_proc)
 _OWN_CG = re.compile(r"^(?:(?:arx|system)\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
+
+
+def _arx_proc(pid: int, cgroup: str | None) -> str | None:
+    """«arx»: es de Arx por su identidad (selfprotect.is_arx: un servicio suyo comprobado, o lo que lanzó); «maybe»: puede
+    ser un servicio suyo recién arrancado o en duda (no se para, y se apunta como cualquiera); None: no es de Arx."""
+    if not _OWN_CG.match(cgroup or ""):
+        return None
+    from arx.modules import selfprotect
+    return "arx" if selfprotect.is_arx(pid) else "maybe" if selfprotect.maybe_arx(pid) else None
+
+
 # Una sesión de alguien (su login o un systemd-run): su cgroup entero se frena con el proceso (un cifrador que lanza un
 # proceso por fichero); un servicio no (pararía a todos sus clientes)
 _SESSION_CG = re.compile(r"/(?:session-\d+|run-[A-Za-z0-9_.-]+)\.scope$")
@@ -558,7 +578,7 @@ def accept_habit(item: str) -> bool:
         return False
     rule = {"unit": unitpath.label(unit), "path": sh}
     with config.locked():
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         allow = cfg.setdefault("gate", {}).setdefault("allow", [])
         if rule not in allow:
             allow.append(rule)
@@ -706,14 +726,175 @@ def root_dirs(tmpfs: list[dict]) -> list[str]:
     return [d for d in ROOT_DIRS if d not in covered and os.path.isdir(d)]
 
 
-def _subdirs(top: str, limit: int) -> list[str]:
-    out = []
-    for dirpath, dirnames, _files in os.walk(top, followlinks=False):
-        out.append(dirpath)
-        if len(out) >= limit:
-            break
-        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
-    return out
+class _FileHandle(ctypes.Structure):
+    _fields_ = [("handle_bytes", ctypes.c_uint), ("handle_type", ctypes.c_int),
+                ("f_handle", ctypes.c_ubyte * MAX_HANDLE_SZ)]
+
+
+def _subdirs_wide(tops: list[str], limit: int, scan: int | None = None):
+    """(directorios, cuentas, vistos): por anchura y repartido entre raíces, hasta `limit` (todas las raíces y su primer
+    nivel antes de bajar: llenar una de directorios no deja las otras sin marca). Sigue contando hasta `scan` para saber
+    de quién son los que quedan fuera (collections.Counter por uid)."""
+    out, owners, total = [], collections.Counter(), 0
+    queue = collections.deque(t for t in tops if os.path.isdir(t) and not os.path.islink(t))
+    scan = limit if scan is None else max(limit, scan)
+    while queue and total < scan:
+        d = queue.popleft()
+        total += 1
+        if len(out) < limit:
+            out.append(d)
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            queue.append(e.path)
+                            owners[e.stat(follow_symlinks=False).st_uid] += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return out, owners, total + len(queue)
+
+
+def _dfid_names(data: bytes):
+    """(handle del directorio padre, nombre) de cada evento FAN_CREATE|FAN_ONDIR con FAN_REPORT_DFID_NAME; (None, None)
+    si la cola se desbordó o un evento no se entiende (hay que repasar)."""
+    pos = 0
+    while pos + 24 <= len(data):
+        ev_len, _vers, _res, meta_len, mask = struct.unpack_from("<IBBHQ", data, pos)
+        if ev_len < 24 or pos + ev_len > len(data):
+            yield None, None
+            return
+        if mask & FAN_Q_OVERFLOW:
+            yield None, None
+        info = pos + meta_len
+        got = False
+        while info + 4 <= pos + ev_len:
+            itype, _pad, ilen = struct.unpack_from("<BBH", data, info)
+            if ilen < 4:
+                break
+            if itype == FAN_EVENT_INFO_TYPE_DFID_NAME and ilen >= 4 + 8 + 8:
+                hb, ht = struct.unpack_from("<Ii", data, info + 12)
+                body = data[info + 20:info + 20 + hb]
+                name = data[info + 20 + hb:info + ilen].split(b"\0", 1)[0]
+                if len(body) == hb and name and name not in (b".", b".."):
+                    yield struct.pack("<i", ht) + body, name.decode("utf-8", "surrogateescape")
+                    got = True
+            info += ilen
+        if not got and mask & FAN_ONDIR and mask & FAN_CREATE:   # un directorio nuevo sin su nombre: repasar
+            yield None, None
+        pos += ev_len
+
+
+DEEP_SEARCH_S = 2.0            # lo que dura como mucho la búsqueda de la ruta de un ejecutable muy hondo
+DEEP_SEARCH_EVERY_S = 60.0     # y como mucho una cada tanto (el árbol lo pone quien ejecuta)
+_deep_seen: dict = {"at": -DEEP_SEARCH_EVERY_S, "paths": {}}
+
+
+def _deep_path_once(ino: int, tops: list[str], dev: int | None = None) -> str | None:
+    """La ruta de ese inodo, una vez por inodo y como mucho una búsqueda cada DEEP_SEARCH_EVERY_S; None si no se buscó o
+    no se encontró a tiempo (el aviso sale con el inodo y la cuenta)."""
+    paths = _deep_seen["paths"]
+    if ino in paths:
+        return paths[ino]
+    now = time.monotonic()
+    if now - _deep_seen["at"] < DEEP_SEARCH_EVERY_S:
+        return None
+    _deep_seen["at"] = now
+    paths[ino] = _deep_path(ino, tops, deadline=now + DEEP_SEARCH_S, dev=dev)
+    if len(paths) > 256:
+        paths.pop(next(iter(paths)))
+    return paths[ino]
+
+
+def _deep_path(ino: int, tops: list[str], limit: int = 200000, deadline: float | None = None,
+               dev: int | None = None) -> str | None:
+    """La ruta de un inodo muy hondo bajo las raíces de zona, sin recursión y por descriptores: se baja con openat y se
+    vuelve con «..», sin más de un descriptor abierto a la vez ni rutas que pasen de PATH_MAX. Solo en el sistema de
+    ficheros del evento (`dev`, el s_dev del núcleo): no se entra en otro (un montaje ajeno) y el fichero hallado tiene
+    que ser de él. Como mucho `limit` entradas, también dentro de una carpeta, y hasta `deadline` (monotónico), mirado
+    cada 256. Si al volver por «..» no se está en la carpeta de la que se bajó (alguien movió el árbol), None. Se dice
+    hasta donde cabe una ruta."""
+    from arx.modules import bpflsm as _bl
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    seen = 0
+
+    def late() -> bool:
+        return (deadline is not None and time.monotonic() > deadline) or seen > limit
+
+    for top in tops:
+        try:
+            fd = os.open(top, flags)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if dev is not None and _bl.kernel_dev_of(fd, st.st_dev) != int(dev):
+                continue                               # otro sistema de ficheros: aquí no está
+            home = st.st_dev
+            # por nivel: (ruta, subcarpetas que quedan, (st_dev, st_ino) de la carpeta)
+            stack: list[tuple[str, list | None, tuple]] = [(top, None, (st.st_dev, st.st_ino))]
+            while stack:
+                if late():
+                    return None
+                path, todo, here = stack[-1]
+                if todo is None:
+                    todo = []
+                    try:
+                        with os.scandir(fd) as it:
+                            for e in it:
+                                seen += 1
+                                if seen % 256 == 0 and late():
+                                    return None
+                                try:
+                                    est = e.stat(follow_symlinks=False)
+                                    if est.st_dev != home:
+                                        continue       # un montaje (u otro subvolumen): no se entra
+                                    if e.is_dir(follow_symlinks=False):
+                                        todo.append(e.name)   # (como mucho limit + 256: lo mira late())
+                                    elif est.st_ino == int(ino):
+                                        full = os.path.join(path, e.name)
+                                        return full if len(full) < 4000 else full[:1000] + " … " + full[-200:]
+                                except OSError:
+                                    continue
+                    except OSError:
+                        pass
+                    stack[-1] = (path, todo, here)
+                if todo:
+                    name = todo.pop()
+                    try:
+                        child = os.open(name, flags, dir_fd=fd)
+                    except OSError:
+                        continue
+                    os.close(fd)
+                    fd = child
+                    cst = os.fstat(fd)
+                    stack.append((os.path.join(path, name), None, (cst.st_dev, cst.st_ino)))
+                    continue
+                stack.pop()
+                if stack:   # de vuelta al de encima, por «..»: tiene que ser la misma carpeta
+                    try:
+                        up = os.open("..", flags, dir_fd=fd)
+                    except OSError:
+                        return None
+                    os.close(fd)
+                    fd = up
+                    ust = os.fstat(fd)
+                    if (ust.st_dev, ust.st_ino) != stack[-1][2]:
+                        return None                    # el árbol se movió mientras se miraba
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return None
+
+
+def _uid_name(uid) -> str | None:
+    import pwd
+    try:
+        return pwd.getpwuid(int(uid)).pw_name
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def container_zones(immutable: set[str]) -> list[dict]:
@@ -953,6 +1134,11 @@ class Gate:
         self.rewalk_due = False
         self.last_walk = 0.0
         self.tops: list[str] = []
+        self.unlimited = False         # los grupos con FAN_UNLIMITED_MARKS
+        self.dir_handles: dict[bytes, str] = {}   # los directorios marcados, por su handle (los que salen, se desmarcan)
+        self.top_fds: dict[str, int] = {}         # un descriptor de cada raíz, para abrir por handle
+        self.dirs_capped: dict | None = None      # el tope de marcas agotado: cuántos, y la cuenta que más tiene
+        self.dirs_capped_at = 0.0
         self.bpf = None                # backend bpf-lsm (bpflsm.Enforcer) si está activo
         self.keeper = None             # la autoprotección (su conjunto fijado guarda también el backend: gatepin)
         self.bpf_pin_why: str | None = None
@@ -1028,6 +1214,9 @@ class Gate:
         users = self._kernel_users()
         try:
             self.bpf.set_zones(kernel_zone_devs(self.zones))
+            # /tmp y /var/tmp de la raíz y los que añadiste: por su carpeta, en el núcleo (sin tope ni carrera)
+            self.bpf_roots_out = self.bpf.set_roots(list(getattr(self, "tops", []) or [])) \
+                if hasattr(self.bpf, "set_roots") else {}
             self.bpf.protect({**service_cgroups(skip=own), **user_cgroups(users)})
         except OSError as e:     # el mapa no se pudo poner al día: mejor fanotify que una protección a medias
             self._bpf_drop()
@@ -1211,6 +1400,14 @@ class Gate:
                                + tr(" · denied in the kernel (bpf-lsm)"),
                                "action": "denied", "mode": "prevent", "count": d["n"], "backend": "bpf-lsm",
                                "tops": [z["path"] for z in self.zones.values() if z.get("kind") == "tmpfs"]})
+            self.written.set()
+        from arx.modules import bpflsm as _bl
+        for d in (self.bpf.deep() if hasattr(self.bpf, "deep") else []):   # más hondo que el límite: contó como dentro
+            # (la ruta la busca el hilo que escribe, con plazo: este es el que contesta a fanotify)
+            self.queue.append({"at": time.time(), "action": "zone_deep", "ino": d["ino"], "n": d["n"],
+                               "uid": d.get("uid"), "dev": d.get("dev"), "tops": list(self.tops),
+                               "depth": _bl.ZONE_LOOP_DEPTH if getattr(self.bpf, "walk_mode", None) != "unrolled"
+                               else _bl.ZONE_DEPTH})
             self.written.set()
         if self.mode != "prevent":       # una avalancha lo devolvió a observar: el núcleo deja de negar ya
             self.bpf_sync()
@@ -1445,12 +1642,15 @@ class Gate:
         try:
             w = who(pid) if pid != os.getpid() else None
             tampered = _bait_tampered(efd, pid) if w is not None else None
+            ours = _arx_proc(pid, w.get("cgroup")) if w is not None and not tampered else None
             if tampered:   # enlazado, con otros permisos, o lo abre quien no es su dueño: una trampa, no un cifrador
                 rec = {"at": time.time(), "action": "bait", "intent": "tampered", "why": tampered, "pid": pid,
                        "path": _fd_path(efd), "who": w, "stopped": False, "start": _start_of(pid)}
-            elif w is not None and not _OWN_CG.match(w.get("cgroup") or ""):
+            elif w is not None and ours != "arx":
                 intent = open_intent(pid)
-                if intent == "write":
+                if ours == "maybe":
+                    pass
+                elif intent == "write":
                     stopped = self._halt(pid)
                 elif intent == "unknown" and self._halt(pid):
                     how = "fdinfo"
@@ -1605,7 +1805,8 @@ class Gate:
         now = time.monotonic() if now is None else now
         w = who(pid)
         cg = w.get("cgroup") or ""
-        if _OWN_CG.match(cg):
+        ours = _arx_proc(pid, cg)
+        if ours == "arx":
             return
         # por proceso y por grupo de control: un cifrador que lanza un proceso por fichero (cada uno destruye uno)
         # suma en su sesión o su servicio
@@ -1637,10 +1838,10 @@ class Gate:
         # no su nombre; y de acciones, el arranque leído antes (start is None: se fue o se reutilizó el pid)
         if _protected(exe_link, pid) or str(owner) not in uids or start is None:
             return
-        stopped = self._halt(pid, start)
+        stopped = self._halt(pid, start) if ours != "maybe" else False      # un servicio de Arx, comprobándose: se avisa
         if stopped:
             self.stopped_pids.add(pid)
-        parent = self._stop_spawner(pid, uids, cg) if len({k for _t, _p, k in q}) > 1 else None
+        parent = self._stop_spawner(pid, uids, cg) if ours != "maybe" and len({k for _t, _p, k in q}) > 1 else None
         self.destroyed.pop(pid, None)
         self.destroyed.pop(f"cg:{cg}", None)
         self.counts["destroyed_stop"] += 1
@@ -1775,29 +1976,162 @@ class Gate:
                 n += 1
         return n
 
+    def dir_cap(self) -> int:
+        return MAX_DIR_MARKS_UNLIMITED if getattr(self, "unlimited", False) else MAX_DIR_MARKS
+
     def _walk_dirs(self) -> int:
-        """Marca cada directorio de /tmp y /var/tmp (de la raíz) y de los que añadiste. Volver a marcar es idempotente
-        en el kernel, y una marca de un directorio borrado la quita el kernel: se repasa entero cada vez (un inodo
-        reutilizado nunca queda sin marca por creerlo ya marcado)."""
-        n = 0
-        for top in self.tops:
-            for d in _subdirs(top, MAX_DIR_MARKS - n):
-                try:
-                    st = os.stat(d)
-                except OSError:
-                    continue
-                if self._mark(0, FAN_OPEN_EXEC_PERM | FAN_EVENT_ON_CHILD, d):
-                    self.zones.setdefault(st.st_dev, {"kind": "dir", "name": top, "path": top})
-                    if self.dirwatch_fd >= 0:   # sus subdirectorios nuevos, en cuanto aparezcan
-                        self.libc.fanotify_mark(self.dirwatch_fd, FAN_MARK_ADD, FAN_CREATE | FAN_ONDIR, AT_FDCWD,
-                                                d.encode())
-                    n += 1
-                if n >= MAX_DIR_MARKS:
-                    break
+        """Marca cada directorio de /tmp y /var/tmp (de la raíz) y de los que añadiste, por anchura y repartido entre
+        raíces (todas y su primer nivel antes de bajar). Volver a marcar es idempotente en el kernel, y una marca de un
+        directorio borrado la quita el kernel: se repasa entero cada vez (un inodo reutilizado nunca queda sin marca por
+        creerlo ya marcado). Lo marcado antes que ya no cuelga de una raíz (movido fuera) se desmarca, por su handle.
+        Pasado el tope, lo que queda sin marca se dice (aviso alto) con la cuenta que más directorios tiene."""
+        n, cap = 0, self.dir_cap()
+        dirs, owners, total = _subdirs_wide(self.tops, cap, scan=2 * cap)
+        seen: dict[bytes, str] = {}
+        for d in dirs:
+            try:
+                st = os.stat(d)
+            except OSError:
+                continue
+            if self._mark(0, FAN_OPEN_EXEC_PERM | FAN_EVENT_ON_CHILD, d):
+                self.zones.setdefault(st.st_dev, {"kind": "dir", "name": next(
+                    (t for t in self.tops if d == t or d.startswith(t.rstrip("/") + "/")), "?"), "path": d})
+                if self.dirwatch_fd >= 0:   # sus subdirectorios nuevos, en cuanto aparezcan
+                    self.libc.fanotify_mark(self.dirwatch_fd, FAN_MARK_ADD, FAN_CREATE | FAN_ONDIR, AT_FDCWD,
+                                            d.encode())
+                h = self._handle(AT_FDCWD, d.encode(), 0)
+                if h:
+                    seen[h] = d
+                n += 1
+        for h in [h for h in getattr(self, "dir_handles", {}) if h not in seen]:   # ya no cuelga de una raíz
+            self._unmark_handle(h)
+        self.dir_handles = seen
         self.dir_marks = n
         self.last_walk = time.monotonic()
         self.rewalk_due = False
+        self._dirs_capped(total, cap, owners)
         return n
+
+    def _dirs_capped(self, total: int, cap: int, owners) -> None:
+        if total <= cap:
+            self.dirs_capped = None
+            return
+        uid, many = owners.most_common(1)[0] if owners else (None, 0)
+        self.dirs_capped = {"cap": cap, "seen": total, "uid": uid, "n": many}
+        now = time.time()
+        if now - getattr(self, "dirs_capped_at", 0.0) >= DIRS_CAPPED_EVERY_S:
+            self.dirs_capped_at = now
+            self.queue.append({"at": now, "action": "dirs_capped", **self.dirs_capped, "user": _uid_name(uid),
+                               "tops": list(self.tops)})
+
+    # los directorios por su handle (name_to_handle_at / open_by_handle_at): marcar uno nuevo y desmarcar lo que sale
+    def _handle(self, dirfd: int, path: bytes, flags: int) -> bytes | None:
+        fh = _FileHandle()
+        fh.handle_bytes = MAX_HANDLE_SZ
+        mid = ctypes.c_int(0)
+        fn = getattr(self.libc, "name_to_handle_at", None)
+        if fn is None or fn(dirfd, path, ctypes.byref(fh), ctypes.byref(mid), flags) != 0:
+            return None
+        return struct.pack("<i", fh.handle_type) + bytes(fh.f_handle[:fh.handle_bytes])
+
+    def _open_handle(self, h: bytes) -> int:
+        """Un descriptor del directorio de ese handle (O_DIRECTORY), por el sistema de ficheros de alguna raíz; -1."""
+        fn = getattr(self.libc, "open_by_handle_at", None)
+        if fn is None or len(h) < 4:
+            return -1
+        fh = _FileHandle()
+        fh.handle_type = struct.unpack_from("<i", h)[0]
+        body = h[4:4 + MAX_HANDLE_SZ]
+        fh.handle_bytes = len(body)
+        ctypes.memmove(fh.f_handle, body, len(body))
+        for tfd in self._top_fds():
+            fd = fn(tfd, ctypes.byref(fh), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+            if fd >= 0:
+                return fd
+        return -1
+
+    def _top_fds(self) -> list[int]:
+        fds = getattr(self, "top_fds", None)
+        if fds is None:
+            fds = self.top_fds = {}
+        for top in self.tops:
+            if top not in fds:   # (no O_PATH: open_by_handle_at toma su mount_fd con fdget, que no los acepta)
+                with contextlib.suppress(OSError):
+                    fds[top] = os.open(top, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+        for top in [t for t in fds if t not in self.tops]:
+            with contextlib.suppress(OSError):
+                os.close(fds.pop(top))
+        return list(fds.values())
+
+    def _unmark_handle(self, h: bytes) -> None:
+        fd = self._open_handle(h)
+        if fd < 0:
+            return   # ya no existe (el núcleo quitó su marca)
+        try:
+            self.libc.fanotify_mark(self.fd, FAN_MARK_REMOVE, FAN_OPEN_EXEC_PERM | FAN_EVENT_ON_CHILD, fd, None)
+            if self.dirwatch_fd >= 0:
+                self.libc.fanotify_mark(self.dirwatch_fd, FAN_MARK_REMOVE, FAN_CREATE | FAN_ONDIR, fd, None)
+            self.counts["dirs_unmarked"] += 1
+        finally:
+            os.close(fd)
+
+    def mark_new_dirs(self, data: bytes) -> bool:
+        """Los directorios nuevos de los eventos de dirwatch (FAN_REPORT_DFID_NAME): cada uno y lo que ya tenga dentro,
+        marcados en cuanto llega su evento, sin esperar al repaso. False si hay que repasar todo (una cola desbordada, un
+        evento que no se entiende, el tope)."""
+        ok = True
+        for parent, name in _dfid_names(data):
+            if parent is None:
+                ok = False
+                continue
+            pfd = self._open_handle(parent)
+            if pfd < 0:
+                ok = False
+                continue
+            try:
+                cfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                              dir_fd=pfd)
+            except OSError:
+                continue   # ya no está, o no es un directorio
+            finally:
+                os.close(pfd)
+            ok = self._mark_tree_fd(cfd) and ok
+        return ok
+
+    def _mark_tree_fd(self, fd: int) -> bool:
+        """Marca el directorio abierto en fd y, por anchura, lo que tenga dentro (mkdir -p deja hijos antes de que su
+        padre tenga marca). Cierra fd. False si se llegó al tope."""
+        queue, cap = collections.deque([fd]), self.dir_cap()
+        try:
+            while queue:
+                d = queue.popleft()
+                try:
+                    if self.dir_marks >= cap:
+                        return False
+                    if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_OPEN_EXEC_PERM | FAN_EVENT_ON_CHILD, d,
+                                               None) == 0:
+                        self.dir_marks += 1
+                        self.counts["dirs_marked_new"] += 1
+                        if self.dirwatch_fd >= 0:
+                            self.libc.fanotify_mark(self.dirwatch_fd, FAN_MARK_ADD, FAN_CREATE | FAN_ONDIR, d, None)
+                        h = self._handle(d, b"", AT_EMPTY_PATH)
+                        if h:
+                            self.dir_handles[h] = "+"
+                    with os.scandir(d) as it:
+                        for e in it:
+                            if e.is_dir(follow_symlinks=False) and len(queue) < 256:
+                                with contextlib.suppress(OSError):
+                                    queue.append(os.open(e.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                                         | getattr(os, "O_CLOEXEC", 0), dir_fd=d))
+                except OSError:
+                    pass
+                finally:
+                    os.close(d)
+        finally:
+            for d in queue:
+                with contextlib.suppress(OSError):
+                    os.close(d)
+        return True
 
     def open(self) -> None:
         """Los tres grupos: primero los dos de NOTIFICACIÓN y el de PERMISO el último, con el número más alto.
@@ -1812,14 +2146,22 @@ class Gate:
         grupos ya no esperan a nadie. Vale también si systemd lo mata (SIGKILL, vigía): el
         orden lo pone el número, no el código de salida (`release` lo hace igual a mano)."""
         _no_gil_holding_spawn()
-        dfd = self.libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_DFID_NAME,
-                                      os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        # zonas: FAN_UNLIMITED_MARKS (root): las marcas por directorio no compiten con fs.fanotify.max_user_marks
+        dflags = FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_DFID_NAME
+        dfd = self.libc.fanotify_init(dflags | FAN_UNLIMITED_MARKS, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        unl = dfd >= 0
+        if dfd < 0:
+            dfd = self.libc.fanotify_init(dflags, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
         self.dirwatch_fd = dfd if dfd >= 0 else -1  # sin FID (kernel < 5.9): los directorios nuevos, en cada repaso
         bfd = self.libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK,
                                       os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | getattr(os, "O_CLOEXEC", 0))
         self.bait_fd = bfd if bfd >= 0 else -1
-        fd = self.libc.fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC, os.O_RDONLY | getattr(os, "O_LARGEFILE", 0)
-                                     | getattr(os, "O_CLOEXEC", 0))
+        pflags = os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = self.libc.fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_UNLIMITED_MARKS, pflags)
+        if fd < 0:
+            unl = False
+            fd = self.libc.fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC, pflags)
+        self.unlimited = unl and fd >= 0
         if fd < 0:
             err = ctypes.get_errno()
             self.release()
@@ -1851,6 +2193,10 @@ class Gate:
             except OSError:
                 pass
         self.releasing = -1
+        for tfd in list(getattr(self, "top_fds", {}).values()):
+            with contextlib.suppress(OSError):
+                os.close(tfd)
+        self.top_fds = {}
         for name in ("bait_fd", "dirwatch_fd"):
             nfd = getattr(self, name, -1)
             setattr(self, name, -1)
@@ -2068,14 +2414,27 @@ class Gate:
             self._expired_at = time.monotonic()
             self.expire_readers()
         if self.dirwatch_fd >= 0 and self.dirwatch_fd in r:
-            try:
-                while os.read(self.dirwatch_fd, 64 * 1024):  # qué directorio da igual: se repasa el árbol
-                    pass
-            except OSError:
-                pass
-            self.rewalk_due = True
-        if self.rewalk_due and time.monotonic() - self.last_walk > 0.5:  # una ráfaga de mkdir, un repaso
+            self._dirwatch_read()
+        if self._walk_due():
             self._walk_dirs()
+
+    def _dirwatch_read(self) -> None:
+        """Zonas: cada directorio nuevo, marcado ya (mark_new_dirs); el repaso entero, solo si hace falta."""
+        try:
+            while True:
+                data = os.read(self.dirwatch_fd, 64 * 1024)
+                if not data:
+                    break
+                if not self.mark_new_dirs(data):
+                    self.rewalk_due = True
+        except OSError:
+            pass
+
+    def _walk_due(self, now: float | None = None) -> bool:
+        """Una ráfaga de directorios que no se pudo marcar uno a uno: un repaso (no más de uno cada 0,5 s). Y cada
+        FULL_WALK_S, uno entero de todos modos: lo que se escape y lo que salió de las raíces."""
+        now = time.monotonic() if now is None else now
+        return (self.rewalk_due and now - self.last_walk > 0.5) or bool(self.tops and now - self.last_walk > FULL_WALK_S)
 
 
 _OWN_UNIT_RE = re.compile(r"^arx(?:-[a-z]+)?\.service$")   # los de Arx; «arxlab-…» o «arxiv.service» no lo son
@@ -2101,6 +2460,38 @@ def service_cgroups(skip: set | None = None, root: str | None = None) -> dict[in
     return out
 
 
+def cover_lines(c: dict, marks: int = 0) -> list[str]:
+    """Cómo se cubren /tmp y /var/tmp de la raíz (y las carpetas añadidas): en el núcleo por su carpeta, o por marcas
+    de fanotify directorio a directorio; y, si /tmp está en la raíz sin el núcleo, la propuesta de hacerlo tmpfs."""
+    from arx.redact import printable
+    out = []
+    kernel = [t for t in (c.get("kernel_roots") or [])]
+    if c.get("kernel") and kernel:
+        out.append(tr("  root zones     in the kernel, by their folder: {z}", z=", ".join(printable(t) for t in kernel)))
+    rest = [t for t in (c.get("tops") or []) if t not in kernel]
+    if rest or not c:
+        out.append(tr("  directories    {n} marked one by one (at most {cap})", n=c.get("marks", marks),
+                      cap=c.get("cap", MAX_DIR_MARKS)) if c else
+                   tr("  directories    {n} marked one by one", n=marks))
+    cap = c.get("capped") or {}
+    if cap:
+        out.append(tr("  ⚠ unwatched    {seen} directories, past the limit: account {who} has {n}", seen=cap.get("seen"),
+                      who=_uid_name(cap.get("uid")) or cap.get("uid"), n=cap.get("n")))
+    if "/tmp" in rest:
+        out.append(tr("  proposal       make /tmp a tmpfs (sudo systemctl enable --now tmp.mount, then restart): Arx "
+                      "watches it whole"))
+    return out
+
+
+def cover_short(c: dict) -> str | None:
+    """Una línea para arx status: cuál de las dos coberturas tienen las zonas de la raíz."""
+    if not c or not c.get("tops"):
+        return None
+    if c.get("kernel") and set(c.get("tops") or []) <= set(c.get("kernel_roots") or []):
+        return tr("in the kernel, by their folder (bpf-lsm)")
+    return tr("by directory marks (fanotify): {n} of at most {cap}", n=c.get("marks", 0), cap=c.get("cap"))
+
+
 def kernel_zone_devs(zones: dict) -> list[int]:
     """Las zonas para el mapa del núcleo: solo tmpfs (el programa no sabe de ramfs) y, si no caben todas, primero las
     de siempre (/tmp, /dev/shm…), luego las de cada usuario, luego las demás."""
@@ -2115,6 +2506,10 @@ def kernel_zone_devs(zones: dict) -> list[int]:
 def _kernel_paths(items: list[dict]) -> list[dict]:
     """Lo que negó el núcleo trae el inodo: su ruta se busca aquí (en el hilo que escribe), fuera del que contesta."""
     for e in items:
+        if e.get("action") == "zone_deep" and "path" not in e:
+            e["path"] = _deep_path_once(e.get("ino") or 0, e.pop("tops", []) or [], e.get("dev"))
+            e["user"] = _uid_name(e.get("uid"))
+            continue
         if e.get("backend") == "bpf-lsm" and e.get("path") is None:
             e["path"] = _path_of_inode(e.get("ino") or 0, e.pop("tops", []) or []) or f"(tmpfs inode {e.get('ino')})"
         e.pop("tops", None)
@@ -2514,7 +2909,13 @@ def _save_status(g: Gate) -> None:
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
                              "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
                              "refused": sorted(_refused_where)[:20]},
-            "silenced": vitals.silenced_status(5)})
+            "silenced": vitals.silenced_status(5),
+            # zonas: /tmp y /var/tmp de la raíz (y las añadidas), en el núcleo por su carpeta o por marcas de fanotify
+            "cover": {"kernel": bool(g.bpf is not None and getattr(g.bpf, "walking", False)),
+                      "kernel_roots": sorted(getattr(g.bpf, "roots", None) or {}) if g.bpf is not None else [],
+                      "kernel_out": dict(getattr(g, "bpf_roots_out", None) or {}), "tops": list(g.tops),
+                      "marks": g.dir_marks, "cap": g.dir_cap(), "unlimited": bool(getattr(g, "unlimited", False)),
+                      "capped": getattr(g, "dirs_capped", None)}})
         if getattr(g, "apart", None) is not None:
             st["apart"] = g.apart.dump()
 
@@ -2542,7 +2943,7 @@ SESSION_EXEC_GAP_S = 30.0
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
 WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "pending"', b'"action": "bait"',
-                b'"action": "brake_denied"', b'"action": "kernel_code"')
+                b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "secrets_wait"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
@@ -3021,9 +3422,9 @@ def _verifier_only(cfg: dict | None) -> int:
     from arx.modules import selfprotect
     _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
-    selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                 watch_path=str(config.state_dir() / "watch.json"))
+    config.set_in_force(getattr(keeper, "in_force_here", None))   # en el gate, lo en vigor: lo que él tiene avalado
     from arx.modules import gatesign
     keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
@@ -3341,9 +3742,9 @@ def run_service(cfg: dict | None = None) -> int:
         if ransomware_on(cfg):
             g.mark_data()   # rc8: el camino rápido contra lo destruido (notificación: no retiene a nadie)
         selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
-        selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
         keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                     watch_path=str(config.state_dir() / "watch.json"))
+        config.set_in_force(getattr(keeper, "in_force_here", None))   # en el gate, lo en vigor: lo que él tiene avalado
         from arx.modules import gatesign
         keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
         g.keeper = keeper
@@ -3698,9 +4099,10 @@ _refused_where: set = set()
 def _barriers() -> None:
     """Sin volcados de memoria y sin procesos nuevos (gatefix3/4: la red de Python y seccomp), en run_service y en
     _verifier_only. Antes, lo único que el gate lanza y solo al arrancar: abrir (o crear) con el TPM la llave de datos
-    de los secretos de las cuentas (systemd-creds). Se puede llamar dos veces (_verifier_only tras un fallo de abrir)."""
+    de los secretos de las cuentas (systemd-creds), con la memoria ya fuera del swap (secure_memory). Se puede llamar
+    dos veces (_verifier_only tras un fallo de abrir)."""
     from arx.modules import selfprotect
-    _no_core_dumps()
+    secure_memory("arx-gate")
     selfprotect.prepare_gate()
     _forbid_processes()
     if not _seccomp_state.get("on") and not _seccomp_no_processes(netlink=NETLINK_SOCK_DIAG):
@@ -3907,6 +4309,26 @@ def _seccomp_no_processes(netlink: int | None = None) -> bool:
         return False
     _seccomp_state.update(on=True, why=None, abi=abi, log=log)
     return True
+
+
+_memory_said: list = []
+
+
+def secure_memory(who: str) -> bool:
+    """0.1.2: antes de abrir ningún secreto (la llave de datos, los de las cuentas, las llaves): sin volcado de memoria
+    y toda la memoria, ahora y la que venga, fuera del swap (selfprotect.lock_memory). En el gate y en el relevo de una
+    actualización. Si no se puede, se dice (una vez por proceso) y se cuenta; `arx protect` lo dice también."""
+    from arx.modules import selfprotect, vitals
+    _no_core_dumps()
+    if selfprotect.lock_memory():
+        return True
+    why = str(selfprotect._memory.get("why") or "?")[:80]
+    if not _memory_said:
+        _memory_said.append(why)
+        print(tr("⚠ {who}: its memory could not be kept out of swap ({why}); the secrets it holds could reach the disk",
+                 who=who, why=why), flush=True)
+        vitals.swallowed(f"{who}.lock_memory", RuntimeError(f"mlockall: {why}"))
+    return False
 
 
 def _no_core_dumps() -> None:
@@ -4233,6 +4655,26 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                 "detail": tr("the gate went back to observing: {n} denials in a minute (probably legitimate software "
                              "not learned yet: arx gate log)", n=e.get("count")),
                 "why": tr("so as not to break a legitimate service, the gate does not keep denying in a storm")}
+            continue
+        if action == "zone_deep":   # zonas: un ejecutable más hondo que el límite de la subida contó como dentro
+            groups[("zone_deep", e.get("ino"))] = {
+                "kind": "gate_zone_deep", "sev": "med", "fp_key": f"gate|zone_deep|{e.get('ino')}",
+                "detail": tr("an executable more than {depth} folders deep was counted as inside a temporary zone "
+                             "({path}, {n} times)", depth=e.get("depth"), n=e.get("n"),
+                             path=e.get("path") or tr("inode {ino}, run by {who}", ino=e.get("ino"),
+                                                      who=e.get("user") or e.get("uid"))),
+                "why": tr("so deep a folder hides a program from whoever looks at it; if it is yours, put it at a normal "
+                          "depth (arx gate log says who ran it)")}
+            continue
+        if action == "dirs_capped":   # zonas: más directorios en /tmp o /var/tmp de la raíz de los que se marcan
+            who = e.get("user") or e.get("uid")
+            groups[("dirs_capped",)] = {
+                "kind": "gate_dirs_capped", "sev": "high", "fp_key": f"gate|dirs_capped|{e.get('uid')}",
+                "detail": tr("the gate watches at most {cap} directories of {tops} one by one and there are {seen}: "
+                             "account {who} has {n} of them", cap=e.get("cap"), seen=e.get("seen"), who=who,
+                             n=e.get("n"), tops=", ".join(str(t) for t in (e.get("tops") or [])[:4])),
+                "why": tr("thousands of directories of one account in a temporary folder is a signal by itself; look at "
+                          "what account {who} keeps there and what runs from it (arx gate log)", who=who)}
             continue
         if action == "brake_denied":   # rc9: el freno del núcleo negó escrituras a algo ya parado: alguien lo reanudó
             groups[("brake_denied",)] = {

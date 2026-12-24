@@ -659,13 +659,21 @@ class ASetThatWillNeverHaveRoom(unittest.TestCase):
         k.events, k.sec, k.sec_state = [], old, "kernel"
         k._me = lambda: (1, 2)
         k.creating = lambda: contextlib.nullcontext()
-        k._record_set = lambda sec=None: self.order.append(("record", sec))
+        def record(sec=None):
+            self.order.append(("record", sec))
+            if sec is not None:
+                k.auth["set"] = {"name": os.path.basename(sec.path)}
+            return True
+        k._record_set = record
+        k._record_intent = lambda name: self.order.append("intent") or True
         k._mark_made = lambda sec: None
+        k.auth = {"set": {"name": "arx-sec-1"}}
+        k._persist_auth = lambda now=False: True
         self.k = k
 
     def regen(self):
         with mock.patch.object(bpflsm, "pin_root_ok", lambda root=None: True), \
-                mock.patch.object(bpflsm.SecretGuard, "create", lambda me: self.new), \
+                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, name=None: self.new), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             got = self.k._regenerate()
         return got, out.getvalue()
@@ -674,7 +682,7 @@ class ASetThatWillNeverHaveRoom(unittest.TestCase):
         got, said = self.regen()
         self.assertTrue(got)
         self.assertIs(self.k.sec, self.new)
-        self.assertEqual(self.order[0], ("record", self.new), "P1: anotado antes de que guarde nada")
+        self.assertEqual(self.order[:2], ["intent", ("record", self.new)], "P1: anotado antes de que guarde nada")
         self.assertLess(self.order.index("new.set_files"), self.order.index("old.unpin"))
         self.assertLess(self.order.index("new.carry_n2"), self.order.index("old.unpin"))
         self.new.guard_ids.assert_called_once_with({"g_denied": 31, "g_protect": 32})
@@ -701,12 +709,12 @@ class ASetThatWillNeverHaveRoom(unittest.TestCase):
         self.assertIs(self.k.sec, self.old)
         self.new.unpin.assert_called_once()
         self.old.unpin.assert_not_called()
-        self.assertEqual(self.order[-1], ("record", None), "el de antes, anotado otra vez")
+        self.assertEqual(self.k.auth.get("set"), {"name": "arx-sec-1"}, "lo anotado vuelve a ser el de antes")
 
     def test_the_gate_does_it_when_the_upgrade_does_not_fit(self):
         self.old.upgrade_programs.side_effect = bpflsm.BpfError(errno.E2BIG, "E2BIG")
         with mock.patch.object(bpflsm, "pin_root_ok", lambda root=None: True), \
-                mock.patch.object(bpflsm.SecretGuard, "create", lambda me: self.new), \
+                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, name=None: self.new), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.k._mend_set({}, upgrade=True)
         self.assertIs(self.k.sec, self.new)

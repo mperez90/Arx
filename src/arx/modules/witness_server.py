@@ -1808,8 +1808,8 @@ def print_pair(base: Path | None = None, url_hint: str | None = None) -> int:
     host = url_hint or f"https://{os.uname().nodename}:{DEFAULT_PORT}"
     print(tr("One-time pairing code (15 minutes): {code}", code=code))
     print(tr("On the server to protect, run:"))
-    print(f"  arx witness add {host} --pin {pin} --code {code} --key {key}")
-    print(tr("  (use the address at which that server reaches this one)"))
+    print(f"  arx witness add {host} --pin {pin} --key {key}")
+    print(tr("  (it asks for the code; use the address at which that server reaches this one)"))
     return 0
 
 
