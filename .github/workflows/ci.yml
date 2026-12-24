@@ -242,7 +242,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -q nftables libcap2-bin util-linux openssh-client qemu-system-x86 qemu-utils \
-            cloud-image-utils >/dev/null
+            cloud-image-utils systemd-container >/dev/null
           sudo useradd -m arxlimk
           sudo useradd -m arxcobk
       - name: As root on the runner
