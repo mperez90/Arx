@@ -682,6 +682,10 @@ class OtherRules(unittest.TestCase):
         self.assertEqual(f[0]["sev"], "low")
         self.assertIn("auditd sí arranca (audit 3)", f[0]["detail"])
 
+    def test_it_is_said_also_while_arx_learns(self):
+        from arx.modules import guard
+        self.assertTrue(guard.learning_keeps(sensors.foreign_rules_findings()[0]))
+
     def test_the_guard_says_it_also_without_a_file_of_arx(self):
         os.unlink(self.arx)
         f = sensors.revalidate_persisted(now=1.0)

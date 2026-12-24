@@ -116,7 +116,9 @@ LEARNING_KINDS = frozenset({
     "kernel_shield_degraded",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
     "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
-    "canary_key_read"})
+    "canary_key_read",
+    # rev auditreglas: una regla de rules.d que no carga deja sin auditd al arrancar, sea cual sea lo normal aquí
+    "audit_rules_unfit"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
