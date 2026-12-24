@@ -293,7 +293,8 @@ def enabled(cfg: dict | None = None) -> bool:
 
 def _api(cfg: dict, method: str, payload: dict, post=_post, timeout: int = 15) -> dict:
     base = (cfg.get("notify") or {}).get("telegram_api") or API
-    token = config.load_secrets().get("telegram_bot_token", "")
+    from arx import notify
+    token = notify.bot_token() or ""
     return post(f"{base}/bot{token}/{method}", payload, timeout=timeout)
 
 

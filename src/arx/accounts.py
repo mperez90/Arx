@@ -2141,6 +2141,13 @@ def last_announced(key: str, forget: bool = False) -> dict | None:
 def _on_write(path) -> None:
     """Cada escritura de config.json, mode.json o pause.json hecha por un proceso que habla con el gate se le anuncia
     (config._write_observers). Las de cuentas no pasan por aquí: cada operación declara qué cuentas tocó."""
+    if getattr(path, "name", "") == "secrets.json" and _GATE["seen"] and _GATE.get("grant") and not _GATE.get("quiet"):
+        try:   # los secretos de destino que esta orden escribió: el gate renueva las huellas de los suyos
+            if path.parent == config.config_dir():
+                _ANNOUNCED["dest"] = _ask_gate({"op": "dest_wrote", "grant": _GATE["grant"]}, timeout=10.0)
+                _tell_dest_held(_ANNOUNCED["dest"])
+        except Exception:  # noqa: BLE001 - anunciar nunca rompe una escritura
+            pass
     key = _WATCHED.get(getattr(path, "name", ""))
     if key and _GATE["seen"] and not _GATE.get("quiet"):
         try:
@@ -2178,6 +2185,14 @@ def list_changes(before, after) -> dict:
             ch["order"] = new_l
         out[k] = ch
     return out
+
+
+def _tell_dest_held(reply) -> None:
+    held = [str(e) for e in ((reply or {}).get("held") or [])]
+    if held:
+        print(tr("⚠ secrets.json also has {entries} that no account set: this command does not vouch them, so Arx does "
+                 "not use them. If they are yours:  sudo arx protect adopt", entries=", ".join(held[:8])),
+              file=sys.stderr)
 
 
 _TOLD_HELD: set = set()

@@ -39,8 +39,12 @@ def secret_key(name: str, field: str) -> str:
 
 
 def secret(name: str, field: str) -> str | None:
+    """El secreto de ese destino, si es el que avaló una cuenta (selfprotect.dest_secret_ok); si no, ninguno."""
     v = config.load_secrets().get(secret_key(name, field))
-    return v if isinstance(v, str) and v else None
+    if not (isinstance(v, str) and v):
+        return None
+    from arx.modules import selfprotect
+    return v if selfprotect.dest_secret_ok(f"export.{name}.{field}", v) else None
 
 
 def validate(spec: dict) -> list[str]:

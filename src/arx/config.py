@@ -2671,8 +2671,16 @@ def verify_word(word: str, stored: dict) -> bool:
 
 # ── claves de API ─────────────────────────────────────────────────────────────
 def get_api_key(provider: str) -> str | None:
+    """La llave del proveedor: la del entorno, o la de secrets.json si es la que avaló una cuenta (si no, ninguna)."""
     env = os.environ.get(f"ARX_{provider.upper()}_API_KEY")
-    return env if env else load_secrets().get(provider)
+    if env:
+        return env
+    v = load_secrets().get(provider)
+    if isinstance(v, str) and v:
+        from arx.modules import selfprotect
+        if not selfprotect.dest_secret_ok(f"ai.{provider}", v):
+            return None
+    return v
 
 
 def redact(key: str | None) -> str:
