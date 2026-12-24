@@ -120,6 +120,39 @@ class TheHandover(_Pair):
         self.assertFalse(self.old.asked.is_set())
         self.assertEqual(len(self.old.refused), 1)
 
+    def test_one_that_fails_does_not_leave_the_next_without_it(self):
+        broken = [True]
+
+        def who(pid, main=False):
+            if main and broken:
+                broken.pop()
+                raise ValueError("una lectura rota")
+            return True
+        with mock.patch.object(dnsearly, "is_dns_watch", who), mock.patch.object(dnsearly, "HANDOVER_RETRY_S", 0.01), \
+                mock.patch.object(dnsearly.vitals, "counted") as counted:
+            self.assertIsNone(dnsearly.Handover(self.addr).take())
+            t, out = self.old_gives()
+            took = dnsearly.Handover(self.addr).take()
+            took.sendall(b"bound\n")
+            self.assertTrue(dnsearly._line(took).startswith(b"released"))
+            t.join(5)
+        self.assertTrue(out["left"])
+        self.assertEqual([c.args[0] for c in counted.call_args_list], ["dnsearly.handover"])
+
+    def test_another_program_that_connects_and_says_nothing_is_not_waited_for(self):
+        import socket
+        import time
+        with mock.patch.object(dnsearly, "is_dns_watch", lambda pid, main=False: not main):
+            quiet = [socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) for _ in range(20)]
+            began = time.monotonic()
+            for s in quiet:
+                s.settimeout(5)
+                s.connect(self.addr)
+                self.assertEqual(s.recv(1), b"")             # se le corta al momento
+                s.close()
+        self.assertLess(time.monotonic() - began, dnsearly.HANDOVER_WAIT_S / 2)
+        self.assertEqual(len(self.old.refused), 16)
+
     def test_the_new_one_asks_only_arxs_dns_watch(self):
         self.arx = False
         new = dnsearly.Handover(self.addr)

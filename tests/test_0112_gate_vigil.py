@@ -74,6 +74,14 @@ class TheVigil(unittest.TestCase):
     def test_watchdog_and_writer_are_left_to_turns(self):
         self.assertEqual(self.run_vigil({"watchdog": Dead(), "writer": Dead()}), [])
 
+    def test_it_leaves_also_when_it_cannot_say_so(self):
+        exits = []
+        with mock.patch.object(turns, "essentials", lambda: {"fanotify": Dead()}), \
+                mock.patch("builtins.print", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):         # el de verdad ya se fue con os._exit
+                gate.threads_vigil(threading.Event(), exit_=exits.append, sleep=lambda s: None)
+        self.assertEqual(exits, [gate.THREAD_EXIT])
+
     def test_stopping_on_purpose_is_not_a_dead_thread(self):
         stop = threading.Event()
         stop.set()

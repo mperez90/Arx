@@ -481,6 +481,22 @@ class AKubeletThatRunsTheReplacedBinary(unittest.TestCase):
         with self.prev(hashlib.md5(self.old).hexdigest()):
             self.assertTrue(vitals._real_kubelet("4242", self.proc))
 
+    def test_a_program_that_another_serves_is_not_asked(self):
+        """El que corre está en un sistema de ficheros que no es de fiar: ni se lee ni cuenta como el del paquete."""
+        from arx.modules import fusefence
+        exe, asked = os.path.join(self.proc, "4242", "exe"), []
+
+        def no(path, *a, **k):
+            asked.append(path)
+            return fusefence._no("risky")
+        with self.prev(hashlib.md5(self.old).hexdigest()), mock.patch.object(fusefence, "safe_open", no), \
+                mock.patch.object(fusefence, "safe_stat", no):
+            self.assertEqual(vitals._kubelet_ident("4242", self.proc)[2], None)
+            self.assertFalse(vitals._real_kubelet("4242", self.proc))
+        self.assertEqual(asked, [exe] * 3)
+        with self.prev(hashlib.md5(self.old).hexdigest()):
+            self.assertTrue(vitals._real_kubelet("4242", self.proc))
+
     def test_a_reused_pid_is_another_process(self):
         with open(os.path.join(self.proc, "4242", "stat"), "w") as f:
             f.write("4242 (kubelet) S " + " ".join(["0"] * 18) + " 1000 0\n")

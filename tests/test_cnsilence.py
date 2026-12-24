@@ -504,6 +504,18 @@ class Readers(unittest.TestCase):
         self.assertEqual(sock.settimeout.call_args_list, [mock.call(cnsilence.BEAT_S), mock.call(0.0)])
         new.settimeout.assert_called_once_with(cnsilence.BEAT_S)
 
+    def test_a_new_connection_waits_like_the_one_before(self):
+        sock, new = mock.Mock(), mock.Mock()
+        sock.recv.side_effect = [b"uno", TimeoutError()]
+        new.recv.side_effect = [b"dos"]
+        turns = iter([False] * 3 + [True])
+        with mock.patch.object(cnsilence, "Ear", return_value=mock.Mock(quiet=lambda s: new)), \
+                mock.patch.object(privwatch, "feed") as feed:
+            privwatch._read_loop(sock, None, stop=lambda: next(turns))
+        self.assertEqual([c.args[0] for c in feed.call_args_list], [b"uno", b"dos"])
+        for s in (sock, new):
+            s.settimeout.assert_called_once_with(cnsilence.BEAT_S)
+
     def test_the_credentials_reader_replaces_a_connection_that_fails(self):
         sock, new = mock.Mock(), mock.Mock()
         sock.recv.side_effect = OSError(errno.EBADF, "x")

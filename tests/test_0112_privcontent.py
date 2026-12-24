@@ -617,16 +617,22 @@ class GateSide(Base):
         """Aunque en su ruta haya otro un momento después; y no queda abierto ninguno."""
         path, new = self.program(), self.program("su.nuevo", data=b"B" * 10)
         g, was, marked = self.gate(), os.stat(path).st_ino, []
+        stamp = mock.patch.object(statsig, "stamp", lambda st: str(st.st_ino))     # (sin la fecha de su inodo, que cambia)
+        stamp.start()
+        self.addCleanup(stamp.stop)
         g.keeper.privileged = self.refs(path)
         fds = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
         before = len(os.listdir(fds))
 
-        def mark(fd, how, mask, dfd, p):
+        real = fusefence.safe_open
+
+        def safe_open(p):
+            fd = real(p)
             os.replace(new, path)
-            marked.append(os.fstat(dfd).st_ino)
-            return 0
-        g.libc.fanotify_mark = mark
-        self.assertEqual(g.mark_privileged(), 1)
+            return fd
+        g.libc.fanotify_mark = lambda fd, how, mask, dfd, p: marked.append(os.fstat(dfd).st_ino) or 0
+        with mock.patch.object(fusefence, "safe_open", safe_open):
+            self.assertEqual(g.mark_privileged(), 1)
         self.assertEqual((marked, [k[1] for k in g.privileged]), ([was], [was]))
         self.assertEqual(len(os.listdir(fds)), before)
 
