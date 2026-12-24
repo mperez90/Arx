@@ -32,13 +32,12 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import time
 from pathlib import Path
 
-from arx import config, runcmd
+from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.textio import textlines
 
@@ -197,7 +196,7 @@ def backend_for(root: str, cfg: dict | None = None, table: list[dict] | None = N
 
 
 def _rootkey(root: str) -> str:
-    return hashlib.sha256(root.encode()).hexdigest()[:12]
+    return hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
 
 
 def _stamp(now: float) -> str:
@@ -251,8 +250,7 @@ def drop(b: dict, name: str) -> bool:
         return _run(["lvremove", "-q", "-y", f"{b['vg']}/{name}"])[0] == 0
     if kind == "copies":
         d = _copies_root() / _rootkey(b["root"]) / name
-        shutil.rmtree(d, ignore_errors=True)
-        return not d.exists()
+        return fswalk.rmtree(d)   # la copia tiene la forma del árbol que copia: sin recursión
     return False
 
 
@@ -315,7 +313,7 @@ def _reflink_or_copy(src_fd: int, dst_fd: int) -> None:
 def _store_bytes(base) -> int:
     """Lo que ocupan ya las copias de esa raíz: cada inodo una vez (las versiones comparten por enlaces duros)."""
     seen, total = set(), 0
-    for dirpath, _dirs, files in os.walk(base):
+    for dirpath, _dirs, files in fswalk.tree(base):
         for fn in files:
             try:
                 st = os.lstat(os.path.join(dirpath, fn))
@@ -353,12 +351,12 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     budget = _disk_budget(base, s["copies_max_gb"])
     used = _store_bytes(base)
     tmp = base / (name + ".part")
-    shutil.rmtree(tmp, ignore_errors=True)
+    fswalk.rmtree(tmp)
     os.makedirs(tmp / "data", mode=0o700)
     index: dict[str, dict] = {}
     new_bytes, seen, skipped = 0, 0, 0
     root = b["root"]
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in fswalk.tree(root):
         dirnames[:] = [d for d in dirnames if d not in (SNAP_DIR, EVIDENCE_DIR, ".zfs")]
         for fn in filenames:
             seen += 1

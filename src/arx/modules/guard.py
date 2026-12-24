@@ -3215,7 +3215,7 @@ def _still_pending(pending: bool, wait, service: bool) -> bool:
 def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: bool = False,
         verbose: bool = False) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # bajo systemd, sin esto el journal queda vacío
-        sys.stdout.reconfigure(line_buffering=True)
+        sys.stdout.reconfigure(line_buffering=True)   # lo que no se puede codificar, ya escapado (cli.main)
     if not once and hangguard.in_service():   # el asignador, antes de que arranque ningún hilo
         _quietly(vitals.tune_malloc, False)
     cfg = config.load_config()

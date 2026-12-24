@@ -1443,7 +1443,8 @@ def cut(text, n: int, free: bool = False, show: bool | str = False) -> str:
         s = printable_lines(s)
     elif show:
         s = printable(s)
-    return s[:max(0, int(n))]
+    from arx import fsname
+    return fsname.text_out(s[:max(0, int(n))])   # un nombre que no es UTF-8 no deja el aviso sin salir
 
 
 def scrub_free(text):
@@ -1469,7 +1470,9 @@ def printable(text) -> str:
     text = str(text)
     if text.isprintable():
         return text
+    from arx import fsname
     return "".join(c if c.isprintable()
+                   else fsname._escape(c) if 0xD800 <= ord(c) <= 0xDFFF   # un byte de un nombre que no es UTF-8: «\xNN»
                    else c.encode("unicode_escape", "backslashreplace").decode("ascii")
                    for c in text)
 

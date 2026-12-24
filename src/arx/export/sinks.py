@@ -203,7 +203,7 @@ class WebhookSink(Sink):
     def deliver(self, events):
         key = secret(self.name, "hmac")
         for e in events:
-            body = json.dumps(e, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+            body = json.dumps(e, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8", "backslashreplace")
             headers = {"X-Arx-Event": str(e.get("id") or "test"), "X-Arx-Schema": schema.SCHEMA}
             if key:
                 headers["X-Arx-Signature"] = signature(key.encode(), body)
@@ -224,7 +224,7 @@ class ChatSink(Sink):
         worst = sorted(events, key=lambda e: -schema.SEV_RANK.get(e.get("sev"), 0))
         shown = sorted(worst[:10], key=lambda e: e.get("seq") or 0)
         payload = self.render(shown, extra=len(events) - len(shown))
-        body = json.dumps(payload, ensure_ascii=False).encode()
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8", "backslashreplace")
         post(self.url, body, None, self.spec.get("ca"), self.spec.get("pin"), self.spec.get("proxy"))
 
 

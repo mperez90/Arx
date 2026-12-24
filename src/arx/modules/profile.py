@@ -852,7 +852,7 @@ def _host_seed() -> bytes:
 
 def _share(unit: str, what: str) -> float:
     """Un número en [0, 1) que solo sabe este host: HMAC de su secreto con el servicio."""
-    digest = hmac.new(_host_seed(), f"{what}|{unit}".encode(), hashlib.sha256).digest()
+    digest = hmac.new(_host_seed(), os.fsencode(f"{what}|{unit}"), hashlib.sha256).digest()
     return int.from_bytes(digest[:8], "big") / 2**64
 
 

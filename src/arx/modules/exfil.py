@@ -42,7 +42,7 @@ _PATH_RE = re.compile(r"^[A-Za-z0-9@_.:\\/-]{1,200}\.service$")
 
 
 def counter_name(path: str) -> str:
-    return "tx_" + hashlib.sha256(path.encode()).hexdigest()[:12]
+    return "tx_" + hashlib.sha256(os.fsencode(path)).hexdigest()[:12]
 
 
 def _state_path():

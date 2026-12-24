@@ -957,7 +957,7 @@ def _audit_value(key: str, value: str) -> str:
         return value.strip('"')
     if key in _AUDIT_HEX_FIELDS and len(value) % 2 == 0 and re.fullmatch(r"(?:[0-9A-F]{2})+", value):
         try:
-            return bytes.fromhex(value).decode("utf-8", "replace")
+            return os.fsdecode(bytes.fromhex(value))   # los bytes del nombre, sin perder ninguno (fsname.shown al enseñarlo)
         except ValueError:
             return value
     return value

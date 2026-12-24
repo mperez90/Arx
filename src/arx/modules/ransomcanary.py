@@ -297,7 +297,7 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
             existing = os.listdir(dfd)
             if dst.st_dev not in sbs:
                 sbs[dst.st_dev] = ext4hash.superblock(d)
-            seed = int(hashlib.sha256(f"{d}|{now}".encode()).hexdigest()[:8], 16)
+            seed = int(hashlib.sha256(os.fsencode(f"{d}|{now}")).hexdigest()[:8], 16)
             name, by_hash = choose_name(d, existing, sbs[dst.st_dev], seed)
             path = os.path.join(d, name)
             data = content(os.path.splitext(name)[1], seed)
