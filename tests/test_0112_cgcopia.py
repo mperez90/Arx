@@ -16,6 +16,9 @@ os.environ["ARX_LANG"] = "es"
 
 import errno  # noqa: E402
 import shutil  # noqa: E402
+import sys  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import tempfile  # noqa: E402
 import threading  # noqa: E402
 import unittest  # noqa: E402
@@ -70,6 +73,17 @@ class _Tree(unittest.TestCase):
             files = selfprotect._arx_cgfiles(self.sl)
         return files
 
+    def view_with(self, r):
+        selfprotect._cgfiles_view.update(units=(), verified=False, real=False)
+        self.addCleanup(selfprotect._cgfiles_view.update, {"units": (), "verified": False, "real": False, "why": None})
+        with mock.patch.object(selfprotect, "_cg_root", lambda: r), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"), \
+                mock.patch.object(selfprotect, "CGROUP_ROOT", self.d), \
+                mock.patch.object(selfprotect, "CGROUP", self.sl), \
+                mock.patch.object(selfprotect, "LEGACY_CGROUP", os.path.join(self.d, "system.slice")), \
+                mock.patch.object(cgroupfs, "mnt_id", lambda fd: 1):
+            return selfprotect._arx_cgfiles(self.sl)
+
     def root(self, **kw):
         with mock.patch.object(cgroupfs, "mnt_id", lambda fd: 1):
             r = cgroupfs.Root(self.d, magic=None, **kw)
@@ -98,6 +112,23 @@ class TheCopyOfTheTree(_Tree):
             self.assertIn("open_tree", r.clone_why)
             with self.assertRaises(OSError):
                 cgroupfs.Root(self.d, magic=None, writable=True)     # la de escritura no se hace por la ruta
+
+    def test_without_the_copy_it_is_said_and_nothing_is_taken_away(self):
+        def nope(path):
+            raise OSError(errno.EPERM, "open_tree")
+        with mock.patch.object(cgroupfs, "open_tree_clone", nope):
+            r = self.root(clone=True)
+        self.assertFalse(r.checkable())                            # por la ruta, sin la copia: no se da por buena
+        files = self.view_with(r)
+        self.assertTrue(files)
+        self.assertFalse(selfprotect._cgfiles_view["verified"])
+        self.assertIn("open_tree", selfprotect._cgfiles_view["why"])
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": "active"}):
+            self.assertFalse(selfprotect.cgfiles_complete())        # el gate no quita nada de lo que protege
+        (f,) = selfprotect.findings([{"at": 1.0, "action": "self_cgroup_view", "missing": [], "verified": False,
+                                      "why": selfprotect._cgfiles_view["why"]}])
+        self.assertEqual(f["sev"], "high")
+        self.assertIn("su propia copia del árbol de cgroups", f["detail"])
 
     def test_the_copy_is_asked_with_cloexec(self):
         got = []

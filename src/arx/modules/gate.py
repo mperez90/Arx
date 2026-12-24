@@ -4014,7 +4014,9 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
-# Of the mount calls, only what it does in its own mount namespace (umount2, a remount) and its copy of the cgroup tree.
+# The newer mount calls it never makes are refused: fsopen, fsconfig, fsmount, fspick, move_mount and pivot_root. It
+# keeps mount and umount2 (it uses them in its own mount namespace) and open_tree and mount_setattr (its copy of the
+# cgroup tree).
 SystemCallFilter=~fsopen fsconfig fsmount fspick move_mount pivot_root
 SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL CAP_LEASE CAP_SYS_RESOURCE
