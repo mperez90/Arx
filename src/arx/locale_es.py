@@ -1,6 +1,16 @@
 """Arx · catálogo español. La clave es el texto fuente (inglés) tal como aparece en tr(...)."""
 
 ES = {
+    "Arx's gate cannot take its own copy of the cgroup tree ({why}): it keeps protecting what it protected before "
+    "and takes nothing away":
+        "el gate de Arx no puede tomar su propia copia del árbol de cgroups ({why}): sigue protegiendo lo que protegía "
+        "y no quita nada",
+    "without that copy, what is mounted under /sys/fs/cgroup in its mount namespace would hide what is under it. Look "
+    "at:  sudo arx doctor":
+        "sin esa copia, lo montado bajo /sys/fs/cgroup en su espacio de montajes taparía lo que hay debajo. Mira:  "
+        "sudo arx doctor",
+    "the gate cannot put back its limits nor those of Arx's slice: {why}":
+        "el gate no puede reponer sus topes ni los del slice de Arx: {why}",
     "full": "completa",
     "partial": "parcial",
     "degraded": "degradada",
@@ -2800,6 +2810,10 @@ ES = {
         'con contraseña',
     '{user} from {origin} with a certificate from the CA {ca} (trusted since sealing)':
         '{user} desde {origin} con un certificado de la CA {ca} (autorizada desde el sellado)',
+    'the key belongs to a device enrolled with arx remote: only the origin is new':
+        'la clave es de un equipo dado de alta con arx remote: solo el origen es nuevo',
+    '{user} from {origin} with the key of the arx remote device {name} ({fp})':
+        '{user} desde {origin} con la clave del equipo de arx remote {name} ({fp})',
     'the key is one the sealed authorized_keys already trusts: only the origin is new':
         'la clave es una que el authorized_keys sellado ya autoriza: solo el origen es nuevo',
     '{user} from {origin} with the key {fp} (known since sealing)':
@@ -5742,6 +5756,8 @@ ES = {
         "  configuración  el gate hace cumplir lo que avaló una cuenta; config.json dice otra cosa en {keys} (el guardián y las órdenes leen el disco): aválalo con  sudo arx protect adopt  o déjalo como estaba",
     "  Arx's gate has not sealed yet what was just written to the accounts: it is not restarted now (it takes the new mode within 15 s; a new backend, the next time it starts).":
         "  el gate de Arx aún no ha sellado lo que se acaba de escribir de las cuentas: no se reinicia ahora (toma el modo nuevo en 15 s; un backend nuevo, la próxima vez que arranque).",
+    "  Arx's gate already holds active an account that accounts.json still shows pending (its code was checked; the command that activated it did not finish): the file is brought up to date and the gate is restarted.":
+        "  el gate de Arx ya tiene activa una cuenta que accounts.json aún dice pendiente (su código se comprobó; la orden que la activaba no terminó): se pone al día el fichero y se reinicia el gate.",
     'off (arx protect on)':
         'apagada (arx protect on)',
     'self-protection: nobody, not even root, stops, kills or traces Arx without the word':
@@ -8377,6 +8393,10 @@ ES = {
         "un programa eBPF corre dentro del núcleo: desde la sesión de una cuenta que no administra es un rootkit instalándose con un root que nadie le dio",
     "{who} loaded a BPF program ({type}, {n} instructions) from a session of {user}, who does not administer (the module guard only watches here)":
         "{who} cargó un programa BPF ({type}, {n} instrucciones) desde una sesión de {user}, que no administra (el guardián de módulos aquí solo observa)",
+    "{who}, the session manager of {user}, asked the kernel about a class of BPF program it had not been seen asking about ({type}); it was refused and nothing was loaded":
+        "{who}, el gestor de la sesión de {user}, preguntó al núcleo por una clase de programa BPF por la que no se le había visto preguntar ({type}); se le negó y no se cargó nada",
+    "systemd asks which classes exist when a session starts, with a program that does nothing. A new version of systemd may ask about more (this one: {version})":
+        "systemd pregunta qué clases hay al empezar una sesión, con un programa que no hace nada. Una versión nueva de systemd puede preguntar por más (esta: {version})",
     "{who} loaded a BPF program inside the window you opened with your word":
         "{who} cargó un programa BPF dentro de la ventana que abriste con tu palabra",
     "{who} ran sudo with --chroot (-R) without being an administrator: that is the CVE-2025-32463 exploit, which runs the user's own library as root before sudo checks anything (pid {pid})":
@@ -10439,10 +10459,54 @@ ES = {
         "el gate de Arx no puede preguntar a systemd por {units}: hasta que pueda, no toma ningún proceso nuevo por Arx ni barre sus cgroups",
     "systemd not answering on its private socket (/run/systemd/private) for seconds is a systemd in trouble, or someone in the way. Check:  systemctl status":
         "que systemd no conteste en su socket privado (/run/systemd/private) durante segundos es un systemd con problemas, o alguien en medio. Revisa:  systemctl status",
-    "the kernel did not let {comm} (pid {pid}) read {path}, the secrets of the Arx accounts' codes ({n} time(s))":
-        "el núcleo no dejó a {comm} (pid {pid}) leer {path}, los secretos de los códigos de las cuentas de Arx ({n} vez/veces)",
-    "{tool} looks like a backup or antivirus tool walking /var/lib. Exclude that file from it: only Arx's gate reads it, and backups never carry those secrets (after restoring on another server, the accounts enrol their codes again). If {tool} is not yours, treat it as an attempt":
-        "{tool} parece una herramienta de copias o un antivirus que recorre /var/lib. Excluye ese fichero: solo lo lee el gate de Arx, y las copias nunca llevan esos secretos (al restaurar en otro servidor, las cuentas vuelven a dar de alta sus códigos). Si {tool} no es tuyo, trátalo como un intento",
+    "the kernel did not let {tool} ({path}, pid {pid}) read {file}, which only Arx's gate reads ({n} time(s))":
+        "el núcleo no dejó a {tool} ({path}, pid {pid}) leer {file}, que solo lee el gate de Arx ({n} vez/veces)",
+    "{tool} (package {pkg}) walks /var/lib to back it up or scan it, and backups never carry those files (after "
+    "restoring on another server, the accounts enrol their codes again). To exclude them:  {line}":
+        "{tool} (paquete {pkg}) recorre /var/lib para copiarlo o analizarlo, y las copias nunca llevan esos ficheros (al "
+        "restaurar en otro servidor, las cuentas vuelven a dar de alta sus códigos). Para excluirlos:  {line}",
+    "{tool} is a program of the package {pkg}. If it walks /var/lib, exclude from it:  {line}":
+        "{tool} es un programa del paquete {pkg}. Si recorre /var/lib, exclúyele:  {line}",
+    "Or accept it (arx accept): the kernel keeps refusing it and Arx stops telling you while the program and its package "
+    "do not change. Until then, a reminder a week. If {tool} is not yours, treat it as an attempt":
+        "O acéptalo (arx accept): el núcleo se lo sigue negando y Arx deja de avisar mientras el programa y su paquete no "
+        "cambien. Hasta entonces, un recordatorio por semana. Si {tool} no es tuyo, trátalo como un intento",
+    "It was {path}, which is not as a signed package installed it. If it is yours, exclude from it:  {line}  · Or accept "
+    "it (arx accept): it is told again only if it changes":
+        "Fue {path}, que no está como lo instaló un paquete firmado. Si es tuyo, exclúyele:  {line}  · O acéptalo (arx "
+        "accept): solo se vuelve a avisar si cambia",
+    "only Arx reads the key of what it seals in the TPM":
+        "solo Arx lee la llave de lo que sella en el TPM",
+    "{path} ({n} time(s), last {at})": "{path} ({n} vez/veces, la última el {at})",
+    "refused without an alert, to the programs you accepted: {who}":
+        "negado sin aviso, a los programas que aceptaste: {who}",
+    "Until it is excluded, a reminder a week: a key of Arx is not accepted for any program. If {tool} is not yours, treat "
+    "it as an attempt":
+        "Hasta que lo excluyas, un recordatorio por semana: una llave de Arx no se acepta para ningún programa. Si {tool} no "
+        "es tuyo, trátalo como un intento",
+    "It was {path}, which is not as a signed package installed it. If it is yours, exclude from it:  {line}":
+        "Fue {path}, que no está como lo instaló un paquete firmado. Si es tuyo, exclúyele:  {line}",
+    "It runs with code of others: {what}": "Corre con código de otros: {what}",
+    "The Python modules next to it ({n}) count as part of it: a change in any of them is told again. If it does not use them, put it in a directory of its own": "Los módulos de Python que tiene al lado ({n}) cuentan como parte de él: si cambia alguno, se vuelve a decir. Si no los usa, ponlo en un directorio para él solo",
+    "{n} of the files next to it are bytecode of a Python version Arx does not know: it cannot tell whether Python made them "
+    "from their source, so they count as they are, and it is told again when Python writes them again":
+        "{n} de los ficheros que tiene al lado son bytecode de una versión de Python que Arx no conoce: no puede decir si los "
+        "hizo Python de su fuente, así que cuentan como están, y se vuelve a decir cuando Python los escriba otra vez",
+    "It says it was {path}, and next to it there are more Python modules than Arx compares: put it in a directory of its own and you will be able to accept it": "Dice que fue {path}, y a su lado hay más módulos de Python de los que Arx compara: ponlo en un directorio para él solo y podrás aceptarlo",
+    "{tool} reads whatever it is told, and nothing says whose copy this is. If it is yours, exclude the files from it:  "
+    "{line}  · Run from a script of yours, the script is what Arx recognises (and what you can accept)":
+        "{tool} lee lo que se le diga, y nada dice de quién es esta copia. Si es tuya, excluye los ficheros:  {line}  · "
+        "Lanzado desde un guion tuyo, lo que Arx reconoce (y lo que puedes aceptar) es el guion",
+    "The device {name} ({id}) of arx remote came in for the first time from the network {net} (address {ip}, {at} UTC). If "
+    "you do not recognise it, remove it on the server:  sudo arx remote remove {id}":
+        "El equipo {name} ({id}) de arx remote entró por primera vez desde la red {net} (dirección {ip}, {at} UTC). Si no lo "
+        "reconoces, retíralo en el servidor:  sudo arx remote remove {id}",
+    "⚠ gate: the kernel does not tell who opens the files only the gate reads ({e})":
+        "⚠ gate: el núcleo no dice quién abre los ficheros que solo lee el gate ({e})",
+    "this kernel's BTF lacks what telling who opens a file needs":
+        "al BTF de este núcleo le falta lo necesario para decir quién abre un fichero",
+    "this kernel's BTF lacks the fields that tell who did it":
+        "al BTF de este núcleo le faltan los campos que dicen quién lo hizo",
     "only Arx's gate reads the secrets of the accounts' codes":
         "solo el gate de Arx lee los secretos de los códigos de las cuentas",
     # verificación de 0c8abc4, punto 2: el conjunto fijado de los secretos
@@ -11315,6 +11379,42 @@ ES = {
         "la IP {ip} ya tiene una regla tuya en ufw: se deja como está",
     "this address already has a rule of yours in ufw for SSH: left as it is":
         "esta dirección ya tiene una regla tuya de ufw para SSH: se deja como está",
+    'the test process could not be started: {error}':
+        'el proceso de prueba no se pudo lanzar: {error}',
+    'the test process could not load the copy of the library: a noexec mount or a missing dependency':
+        'el proceso de prueba no pudo cargar la copia de la biblioteca: un montaje noexec o una dependencia que falta',
+    'the kernel did not let the test process set its system call filter':
+        'el núcleo no dejó al proceso de prueba poner su filtro de llamadas',
+    'the probe could not be put on the copy of the library: {error}':
+        'la sonda no se pudo poner en la copia de la biblioteca: {error}',
+    'the test process ended with code {code}':
+        'el proceso de prueba terminó con el código {code}',
+    'it could not be tested whether this kernel ({kernel}) lets a process with a system call filter return from a probe ({reason}): Arx puts none until it can':
+        'queda sin probar si este núcleo ({kernel}) deja volver de una sonda a un proceso con filtro de llamadas ({reason}): Arx no pone ninguna hasta poder probarlo',
+    'without BTF, a refusal counts only while its smbd is still alive with that connection':
+        'sin BTF, un rechazo solo cuenta mientras su smbd sigue vivo con esa conexión',
+    "Samba's refusals are not counted inside smbd: its main process ({pid}) is not trusted: {why}":
+        'los rechazos de Samba no se cuentan dentro de smbd: su proceso principal ({pid}) no es de fiar: {why}',
+    'it is not from any package':
+        'no es de ningún paquete',
+    'its package is not verified yet':
+        'su paquete aún no está verificado',
+    'it cannot be proven intact':
+        'no se puede probar que esté intacto',
+    'started with {var} in its environment':
+        'arrancado con {var} en su entorno',
+    'traced by process {tracer}':
+        'trazado por el proceso {tracer}',
+    'executable memory that is not a file ({range})':
+        'memoria ejecutable que no es de un fichero ({range})',
+    'code from a memory file ({path})':
+        'código de un fichero en memoria ({path})',
+    'its executable {path}: {state}':
+        'su ejecutable {path}: {state}',
+    'the library {path}: {state}':
+        'la biblioteca {path}: {state}',
+    'nothing counts while the main smbd is not trusted: {why}':
+        'no cuenta nada mientras el smbd principal no sea de fiar: {why}',
     "wait until the gate has the TPM users of now (dpkg runs it after each operation)":
         "espera a que el gate tenga los usuarios del TPM de ahora (lo ejecuta dpkg al terminar cada operación)",
     "arx: the gate did not confirm the TPM users of now in time; it keeps checking":
@@ -11335,6 +11435,60 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    'its {what} cannot be read ({error})':
+        'no se puede leer su {what} ({error})',
+    'its package does not match what its distribution signed':
+        'su paquete no es el que firmó su distribución',
+    'uses a file replaced on disk that Arx had not verified ({path})':
+        'usa un fichero sustituido en disco que Arx no había verificado ({path})',
+    'library updated on disk, restart smbd ({path})':
+        'biblioteca actualizada en disco, reinicia smbd ({path})',
+    'smbd ({pid}) still uses libraries that were updated on disk: {why}':
+        'smbd ({pid}) sigue usando bibliotecas que se actualizaron en disco: {why}',
+    "it keeps counting Samba's refusals inside smbd; restarting smbd loads the new version":
+        'sigue contando los rechazos de Samba dentro de smbd; al reiniciar smbd carga la versión nueva',
+    'checking the main smbd takes {ms} ms per sweep':
+        'comprobar el smbd principal cuesta {ms} ms por barrido',
+    "Samba's refusals are not counted inside smbd until Arx verifies the packages of what smbd ({pid}) loads: {why}":
+        'los rechazos de Samba no se cuentan dentro de smbd hasta que Arx verifique los paquetes de lo que carga smbd ({pid}): {why}',
+    'after an update, the new libraries are verified against their signed packages first':
+        'tras una actualización, las bibliotecas nuevas se verifican antes contra sus paquetes firmados',
+    "Samba's refusals are not counted inside smbd: Arx cannot read what smbd ({pid}) loads: {why}":
+        'los rechazos de Samba no se cuentan dentro de smbd: Arx no puede leer lo que carga smbd ({pid}): {why}',
+    'a security profile (such as AppArmor) for smbd that does not let root read its /proc':
+        'un perfil de seguridad (como AppArmor) para smbd que no deja a root leer su /proc',
+    'without the bpf LSM active, a change to smbd between two sweeps is not seen ({why})':
+        'sin el LSM bpf activo, un cambio en smbd entre dos barridos no se ve ({why})',
+    'its code in memory was rewritten ({path}, {kb} kB): restart smbd':
+        'su código en memoria fue reescrito ({path}, {kb} kB): reinicia smbd',
+    '{who} opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): nothing counts until smbd restarts':
+        '{who} lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): no cuenta nada hasta que se reinicie smbd',
+    '{who} opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): its refusals do not count while it lives':
+        '{who} lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): sus rechazos no cuentan mientras viva',
+    '{comm} ({by}, {exe})':
+        '{comm} ({by}, {exe})',
+    'it already exited':
+        'ya salió',
+    'the map of touched smbd processes was full and {n} marks were lost: nothing counts until smbd restarts':
+        'el mapa de procesos smbd tocados se llenó y se perdieron {n} marcas: no cuenta nada hasta que se reinicie smbd',
+    "the map of processes opened to read or change their memory is full of root processes of {path}: {n} of their marks did not fit; Samba's count does not change":
+        'el mapa de procesos abiertos para leer o cambiar su memoria está lleno de procesos de root de {path}: {n} de sus marcas no cupieron; la cuenta de Samba no cambia',
+    "the map of processes opened to read or change their memory is full: {n} marks did not fit, nor did their cgroups; Samba's count does not change":
+        'el mapa de procesos abiertos para leer o cambiar su memoria está lleno: no cupieron {n} marcas, ni sus cgroups; la cuenta de Samba no cambia',
+    'something opened the memory of many root processes (ptrace or /proc/<pid>/mem), and they are not smbd; look at what runs there':
+        'algo abrió la memoria de muchos procesos de root (ptrace o /proc/<pid>/mem), y no son smbd; mira qué corre ahí',
+    'the record of touched smbd processes from before Arx restarted is missing or does not match: nothing counts until smbd restarts':
+        'el registro de procesos smbd tocados de antes de reiniciarse Arx falta o no casa: no cuenta nada hasta que se reinicie smbd',
+    '{n} more child smbd processes were opened to read or change their memory in the last hour (besides {cap} already said): {pids}':
+        'otros {n} smbd hijos se abrieron para leer o cambiar su memoria en la última hora (además de los {cap} ya avisados): {pids}',
+    'so many in an hour is not someone looking at one process: restart smbd':
+        'tantos en una hora no es alguien mirando un proceso: reinicia smbd',
+    'a child smbd ({pid}) was opened to read or change its memory: {why}':
+        'un smbd hijo ({pid}) se abrió para leer o cambiar su memoria: {why}',
+    'code injected into the smbd that serves a connection could count refusals for anyone; its refusals do not count while it lives':
+        'código inyectado en el smbd que atiende una conexión podría contar rechazos para cualquiera; sus rechazos no cuentan mientras viva',
+    'a main smbd started with an injected library, traced, or running code that is not from its packages could make its children count refusals for anyone; restart smbd':
+        'un smbd principal arrancado con una biblioteca inyectada, trazado o con código que no es de sus paquetes podría hacer que sus hijos contasen rechazos para cualquiera; reinicia smbd',
     "{c} no longer acts as the account {name}":
         "{c} ya no actúa como la cuenta {name}",
     "{c} no longer acts as the account {name}.":
@@ -11438,6 +11592,10 @@ ES = {
         ", quitado con permiso",
     "read Arx's signing key {name}":
         "leer la llave de firma de Arx {name}",
+    "read one of the keys Arx signs with":
+        "leer una de las llaves con las que firma Arx",
+    "a key of Arx":
+        "una llave de Arx",
     "only Arx's gate opens the keys Arx signs with (heartbeats, the network, the incident log)":
         "solo el gate de Arx abre las llaves con las que firma Arx (los latidos, la red, el registro de incidentes)",
     "  ⚠ the witness says it watched an earlier Arx of this server, but the gate did not accept its signature ({why})":
@@ -11555,13 +11713,12 @@ ES = {
         "vez/veces): Arx mantiene los que declara su unidad",
     "to change the limits of Arx's units: arx protect limits (with an Arx account)":
         "para cambiar los topes de las unidades de Arx: arx protect limits (con una cuenta de Arx)",
-    "the limits of the slice above Arx's units were below what Arx needs ({what}): put back":
-        "los topes del slice de encima de las unidades de Arx estaban por debajo de lo que necesita Arx ({what}): "
-        "repuestos",
-    "a lower limit on the slice above (systemctl set-property system.slice) slows Arx down as much as one on its own "
-    "unit: look at who changed it":
-        "un tope más bajo en el slice de encima (systemctl set-property system.slice) frena a Arx tanto como uno en su "
-        "propia unidad: mira quién lo cambió",
+    "someone put limits on Arx's slice ({what}): taken off":
+        "alguien puso topes al slice de Arx ({what}): quitados",
+    "a limit on Arx's slice (systemctl set-property arx.slice) slows Arx down as much as one on its own unit: look at "
+    "who changed it":
+        "un tope en el slice de Arx (systemctl set-property arx.slice) frena a Arx tanto como uno en su propia unidad: "
+        "mira quién lo cambió",
     "the memory and task limits of Arx's units; to change them, an account with configure":
         "los topes de memoria y de tareas de las unidades de Arx; para cambiarlos, una cuenta con configure",
     "arx, arx-gate or arx-dnsearly":

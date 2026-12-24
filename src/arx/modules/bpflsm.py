@@ -55,7 +55,7 @@ HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP =
 HELPER_MAP_DELETE = 3
 HELPER_KTIME, HELPER_PID_TGID, HELPER_UID_GID, HELPER_COMM = 5, 14, 15, 16
 HELPER_CURRENT_TASK_BTF = 158
-UNIT_LEVELS = (2, 3)      # system.slice/x.service (nivel 2) o system.slice/y.slice/x.service (nivel 3)
+UNIT_LEVELS = (2, 3)      # system.slice/x.service, arx.slice/arx.service (nivel 2) o system.slice/y.slice/x.service (3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
 MAX_ZONES = 256
@@ -129,6 +129,11 @@ class BTF:
         """Desplazamiento en BYTES de un campo de un struct (entra en los struct y union anónimos)."""
         tid = self.find(self.KIND_STRUCT, struct_name)
         return None if tid is None else self._member_in(tid, field, 0, 0)
+
+    def size(self, name: str) -> int | None:
+        """Lo que ocupa, en bytes, un struct o un union."""
+        tid = self.find(self.KIND_STRUCT, name) or self.find(self.KIND_UNION, name)
+        return self.types[tid][3] if tid else None
 
     def _member_in(self, tid: int, field: str, base_bits: int, depth: int) -> int | None:
         if depth > 6:
@@ -220,6 +225,10 @@ def lsh_imm(dst, imm):
 
 def or_reg(dst, src):
     return insn(0x4F, dst, src)
+
+
+def lsh_reg(dst, src):
+    return insn(0x6F, dst, src)
 
 
 def rsh_imm(dst, imm):
@@ -793,7 +802,7 @@ SELF_HOOKS = ("bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check", "bpf_lsm_file_
 # Lab B4 en Debian 13: `systemctl kill -s KILL arx` pasaba. systemd intenta el proceso principal (negado) y después
 # escribe en `cgroup.kill` de la unidad: ese SIGKILL lo manda el núcleo y no pasa por task_kill. Lo mismo congelar con
 # `cgroup.freeze`. El tercer programa (file_open) niega abrir para escribir esos dos ficheros de los cgroups de Arx (y de
-# system.slice) a quien no es Arx, con las mismas reglas para systemd. `cgroup.procs` no: systemd escribe en él para
+# su slice, arx.slice) a quien no es Arx, con las mismas reglas para systemd. `cgroup.procs` no: systemd escribe en él para
 # arrancar la unidad (negarlo podía dejar a Arx sin volver tras un fallo) y sacar a Arx de su cgroup se escribe en el
 # del destino.
 CGROUP2_MAGIC = 0x63677270
@@ -802,9 +811,10 @@ FMODE_WRITE = 0x2
 # reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. A
 # diferencia de kill y freeze (acciones), los topes son atributos que systemd escribe al crear el cgroup de la unidad
 # (antes de que el gate los anote) y vuelve a aplicar a una unidad en marcha (set-property, daemon-reload). Los de las
-# unidades de Arx (ROLE_LIMITS): el guardián y el gate; pid 1, con la ventana de una cuenta, en un apagado o con el
-# guardián colgado, como lo demás de Arx; cualquier otro, no. Los de los cgroups de encima (system.slice…,
-# ROLE_SLICE_LIMITS): pid 1 siempre (el administrador los cambia por systemd); el guardián y el gate, también. Con la
+# unidades de Arx y de su slice (ROLE_LIMITS): el guardián y el gate; pid 1, con la ventana de una cuenta, en un apagado
+# o con el guardián colgado, como lo demás de Arx; cualquier otro, no. Los de un cgroup de encima que no es de Arx
+# (system.slice, mientras una unidad instalada antes aún corre ahí; ROLE_SLICE_LIMITS): pid 1 siempre (el
+# administrador los cambia por systemd); el guardián y el gate, también. Con la
 # autoprotección puesta, el guardián quita los drop-ins ajenos (selfprotect.keep_units) y el guardián y el gate escriben
 # sus topes como los declara su unidad (gate.keep_own_limits).
 CG_ACTION_FILES = ("cgroup.kill", "cgroup.freeze")
@@ -1000,7 +1010,7 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
             out += [("jeq_imm", 7, SIGTERM, "allow")]
         out += [
             ldx_w(4, 10, -8),
-            ("jeq_imm", 4, ROLE_SLICE_LIMITS, "allow"),   # los topes de los cgroups de encima (system.slice…)
+            ("jeq_imm", 4, ROLE_SLICE_LIMITS, "allow"),   # los topes de un cgroup de encima que no es de Arx
             ("jne_imm", 3, 0, "allow"),
             # el gate, colgado (lleva GATE_STALE_NS sin decir que sigue vivo): su WatchdogSec lo mata y lo vuelve a
             # arrancar
@@ -1308,7 +1318,7 @@ def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fi
 # 0.1.2 · cgvista (rev-lanzamiento2, M1, pieza 3): montajes sobre el árbol de cgroups de Arx. El gate lee el árbol
 # desde un descriptor de su raíz sin cruzar montajes; además, el núcleo niega a quien no es Arx montar (mount,
 # move_mount) sobre un inodo de `files` (los directorios de las unidades de Arx y sus ficheros de control) o de `mnts`
-# (la raíz de cgroup2 y system.slice, que no van en `files`: ahí crean cgroups docker o kubelet con su driver
+# (la raíz de cgroup2 y arx.slice, que no van en `files`: ahí crean cgroups systemd, docker o kubelet con su driver
 # cgroupfs, y mkdir_program los negaría), con las reglas de pid 1, pero solo desde los espacios de montajes que
 # importan (`mntns`: el de pid 1 y los de las unidades de Arx, que lo reciben por propagación). systemd prepara cada
 # unidad (ProtectControlGroups=, ReadOnlyPaths=…) en un espacio de montajes nuevo, y lo de un contenedor va en el suyo:
@@ -1989,7 +1999,7 @@ class SelfGuard:
             self.cgfiles[i] = role
 
     def protect_mounts(self, inodes: dict[int, int], namespaces) -> None:
-        """cgvista (M1): exactamente esos inodos de más sobre los que no se monta (la raíz de cgroup2, system.slice) y
+        """cgvista (M1): exactamente esos inodos de más sobre los que no se monta (la raíz de cgroup2, arx.slice) y
         esos espacios de montajes (los inodos de /proc/<pid>/ns/mnt) desde los que se mira."""
         if getattr(self, "mnts_fd", None) is None:
             return
@@ -2628,6 +2638,7 @@ def set_dir_fd(path: str) -> int | None:
 
 class SecretGuard:
     """Los secretos TOTP del gate en el núcleo: un conjunto fijado en bpffs que sobrevive a la parada del gate."""
+    on_files = None                          # a quién se le dice que los ficheros guardados cambiaron (Keeper)
 
     def __init__(self, path: str | None, fds: dict, ids: dict, created: bool):
         self.path, self.fds, self.ids, self.created = path, fds, ids, created
@@ -2951,6 +2962,8 @@ class SecretGuard:
         for d, i, g in self.files - want:
             map_delete(self.fds["files"], file_key(d, i, g))
         self.files = want
+        if self.on_files is not None:
+            self.on_files()
 
     def _held(self) -> dict:
         """{clave: [dueño, (dispositivo, inodo) de su stat, ya en su ruta]}. Ni el tiempo ni que el fichero se quede sin

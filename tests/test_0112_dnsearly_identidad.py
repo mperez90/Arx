@@ -33,7 +33,7 @@ class _WithWatch(_SweepBase):
         self.f.started["arx-dnsearly.service"] = 30.0
         self.f.types["arx-dnsearly.service"] = "notify"
         self.f.members["arx-dnsearly.service"] = [700]
-        self.f.cgroup[700] = "/system.slice/arx-dnsearly.service"
+        self.f.cgroup[700] = "/arx.slice/arx-dnsearly.service"
         self.tree["arx-dnsearly.service"] = {"/cg/arx-dnsearly.service": [700]}
         self.unit["arx-dnsearly.service"] = {"ActiveState": "active", "ControlPID": "0", "MainPID": "700"}
 
@@ -64,7 +64,7 @@ class TheWatchIsItsMainPid(_WithWatch):
 
     def test_its_moved_cgroup_is_told_under_its_own_unit(self):
         self.f.cgroup[700] = "/system.slice/otra.service"
-        with mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: f"/system.slice/{unit}"):
+        with mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, *a, **k: f"/arx.slice/{unit}"):
             self.k._identity_events(selfprotect.arx_procs())
         moved = [e for e in self.k.events if e["action"] == "self_moved_cgroup"]
         self.assertEqual([(e["unit"], e["pid"]) for e in moved], [("arx-dnsearly.service", 700)])

@@ -279,7 +279,7 @@ class Proposal(Host):
         self.assertIn("modo FIPS", why())
         (self.d / "proc" / "cmdline").write_text("root=/dev/sda1 ro nofips=1\n")
         tab = self.d / "crypttab"
-        tab.write_text("# win /dev/sdc none bitlk\nroot UUID=1 none luks,discard\nswap /dev/sdb /dev/urandom swap\n")
+        tab.write_text("# win /dev/sdc none bitlk\n#win /dev/sdc none bitlk\nroot UUID=1 none luks,discard\nswap /dev/sdb /dev/urandom swap\n")
         self.assertIsNone(why())
         for option in ("tcrypt-veracrypt,noauto", "noauto,tcrypt", "bitlk"):
             tab.write_text(f"win /dev/sdc none {option}\n")
@@ -430,6 +430,7 @@ class Refresh(unittest.TestCase):
         self.assertEqual(self.r.ubuntu(doc), (
             {"6.8.0": {"generic": "8.8"}, "6.14.0": {"generic": "37.37"}},
             {"4.4.0": ["aws"], "4.15.0": ["generic"], "6.17.0": ["aws", "generic"]}))
+        self.assertEqual(self.r._ubuntu_base("linux-hwe-6.14", "noble", ""), "6.14.0")      # el nombre, aunque sin versión
 
     def test_debian(self):
         row = "<tr><td>linux{own}</td><td>source</td><td>{rel}</td><td>{ver}</td></tr>\n"

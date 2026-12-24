@@ -1410,7 +1410,7 @@ The keys:
 | `pkgseal.snapshot` | true / false | false | check package versions no signed index keeps any more against the distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), which then see which versions this server runs |
 | `ports.bind_trace` | on / off | on | see in the kernel which program opens each listening port |
 | `protect.tpm_strict` | true / false | false | the kernel denies the TPM to whatever is neither Arx nor a known TPM user; off, it is alerted (11.16) |
-| `protect.slice_writer` | auto / kubelet / none | auto (none without a kubelet package) | who writes `memory.max` and `pids.max` of `system.slice` outside systemd (kubelet with the cgroupfs driver): those two are then warned about instead of put back and guarded in the kernel, with a high alert when it appears; `auto` only recognizes the kubelet of its package, unchanged and verified against its signed repository (on apt systems, once someone with an account accepts the pkgs.k8s.io key; on dnf systems, once someone with an account accepts the key dnf imported from pkgs.k8s.io), that says it uses cgroupfs |
+| `protect.slice_writer` | auto / kubelet / none | auto (none without a kubelet package) | who writes `memory.max` and `pids.max` of `system.slice` outside systemd (kubelet with the cgroupfs driver), for a unit of Arx installed before `arx.slice` that still runs in `system.slice` until it starts again: those two are then warned about instead of put back and guarded in the kernel, with a high alert when it appears; `auto` only recognizes the kubelet of its package, unchanged and verified against its signed repository (on apt systems, once someone with an account accepts the pkgs.k8s.io key; on dnf systems, once someone with an account accepts the key dnf imported from pkgs.k8s.io), that says it uses cgroupfs |
 | `public_ports` | port, port… | — | public ports: a scan never cuts new connections to them (the ones many networks reach are found by themselves) |
 | `ransomware.canaries` | true / false | true | bait files an encryptor finds first |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | at most this many directories get a bait file |
@@ -1531,7 +1531,7 @@ asks, in addition, for an account with the `accounts` permission).
 
 **Where the codes' secrets live.** The key each account's authenticator app uses lives with the gate, in
 `/var/lib/arx/gate-totp.json` (0600), which only the gate writes. With self-protection on and the kernel's bpf LSM,
-the kernel refuses to open that file to every other process, and each attempt is a critical alert. That guard is
+the kernel refuses to open that file to every other process, and Arx tells you who tried. That guard is
 pinned in bpffs (`/sys/fs/bpf/arx-sec-…`) and stays when the gate stops. A gate that comes back gets the secrets from
 the guardian, which checks it first. Both units run with `python3 -I -S` and without `LD_PRELOAD` or `PYTHON*` in
 their environment. The gate's memory is locked (it never goes to swap), and where the server has a TPM2 the file is
@@ -1549,11 +1549,24 @@ takes it, and then Arx removes it from there. For what is critical, a key (`arx 
 code. To go back to a version before 0.1.2 (`arx authorize-upgrade --to …`), your account's permit leaves that account's
 secret in `/etc/arx/secrets.json` right before the downgrade, and stores its key so that version can check it: with it
 you sign in to that version, and from there you enroll the other accounts again. If `/etc` is kept in a repository
-(etckeeper), exclude `arx/secrets.json`. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsync,
-clamscan, AIDE…) runs into that file: Arx alerts once a day, and excluding it is enough. The alert is high if its
-executable is the one of a signed package, unchanged; if it is not, or if the tool is a Python or Perl program (borg, for
-example: what runs is the interpreter), it is critical and says how to exclude it too. Backups do not carry those
-secrets, and after restoring on another server the accounts enroll their code again.
+(etckeeper), exclude `arx/secrets.json`. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsnapshot,
+clamscan, AIDE…) runs into that file. The kernel always refuses it; the alert depends on which program it is, and a
+Python, Perl or shell program is its script and the package that installed it, not the interpreter:
+
+- **From a signed package, unchanged**: one high alert the first time, with the exact line that excludes Arx's files
+  from that tool (`--exclude …` in restic or borg, `exclude` in `rsnapshot.conf`…). Until you exclude it or accept it,
+  one reminder a week.
+- **From no package, or changed** (a script of yours, a Java agent by its `.jar`…): critical once, and again only if the
+  program changes.
+- **A command that copies or reads whatever it is told** (`cat`, `cp`, `rsync`, `tar`, `rclone`…): what counts is the
+  script that runs it, with that command. Bare, with no script behind it, it is critical each day and cannot be accepted:
+  put it in a script owned by root.
+- **Accepted** (`sudo arx accept <id>`): the kernel keeps refusing it and Arx stops telling you while the program, its
+  package and what it loads do not change. `arx doctor` counts the attempts. What can be accepted are the attempts on the
+  secrets of the codes; Arx's own keys (`tpm-auth.key`, which opens what it seals in the TPM, and the ones it signs
+  with: `witness.key`, `node.key`, `node.x25519`, `logchain.key`, `logchain.sign`), never: exclude them.
+
+Backups do not carry those secrets, and after restoring on another server the accounts enroll their code again.
 
 What the gate gives back for a good credential is a one-time pass, held only in its memory: good for 120 seconds, for
 that one process and for that one action (with a key, the action that was signed). The gate does not leave while
@@ -3644,8 +3657,9 @@ sudo arx protect off             # turn it off (account)
 
 With self-protection on, the limits of Arx's units (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) are the ones
 they declare, or the ones an account accepted with `arx protect limits`: systemd only applies other values with the
-window of an account, a drop-in Arx did not put is removed, and a limit on the slice above (system.slice) lower than
-what Arx needs is put back. Each of these is a critical alert. Accepting other limits needs Arx accounts, and each unit
+window of an account, and a drop-in Arx did not put is removed. Arx's units run in their own top-level slice,
+`arx.slice`: what is done to `system.slice` (a `set-property`, kubelet's reserve, a freeze) does not reach them, and a
+limit put on `arx.slice` itself is taken off. Each of these is a critical alert. Accepting other limits needs Arx accounts, and each unit
 has a floor below which they are not accepted (what it needs to do its work, and never below what it uses now).
 
 An intruder with root stops the guard first. With self-protection on, three walls stand in the way:
@@ -3865,6 +3879,8 @@ opening a shell on it. What you send is never run by a shell: it is only compare
 
 - `sudo arx remote init` creates a system account, `arx-admin`, with no password and no usable shell. Its
   `authorized_keys` belongs to root, so the account cannot change its own keys.
+- The first time an enrolled device connects from a network, Arx tells you once through your channels, with its name, the
+  network and the command that removes it (`sudo arx remote remove <id>`).
 - Each enrolled device gets one line there with `restrict` (no port forwarding, agent, X11 or user rc) and a **forced
   command**. Whatever the device asks, SSH runs `sudo -n /usr/bin/arx remote serve --device <id>`, and Arx reads the
   request (`SSH_ORIGINAL_COMMAND`) as data, split into words.

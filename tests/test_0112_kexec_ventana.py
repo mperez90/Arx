@@ -668,10 +668,12 @@ class Told(unittest.TestCase):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
         ids = {}
-        for rel in ("system.slice/web.service", "machine.slice/vm.scope", "docker/abc", "user.slice/user-1000.slice"):
+        for rel in ("system.slice/web.service", "arx.slice/arx.service", "machine.slice/vm.scope", "docker/abc",
+                    "user.slice/user-1000.slice"):
             (d / rel).mkdir(parents=True)
             ids[rel] = (d / rel).stat().st_ino
         self.assertEqual(m.unit_of(ids["system.slice/web.service"], str(d)), "web.service")
+        self.assertEqual(m.unit_of(ids["arx.slice/arx.service"], str(d)), "arx.service")
         self.assertEqual(m.unit_of(ids["machine.slice/vm.scope"], str(d)), "machine.slice/vm.scope")
         self.assertEqual(m.unit_of(ids["docker/abc"], str(d)), "docker/abc")
         self.assertIsNone(m.unit_of(ids["user.slice/user-1000.slice"], str(d)))

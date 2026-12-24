@@ -547,6 +547,10 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
             if oe.get("set") == "untrusted_update" and oe.get("item") == e["item"]:
                 contained = blocking._active_block(other) or contained
                 forget(other)
+    if e["set"] == "secret_readers":   # los recordatorios de ese programa, uno por semana: todos aceptados
+        for other, oe in list(findings_store.load_findings().items()):
+            if oe.get("set") == e["set"] and oe.get("item") == e["item"]:
+                forget(other)
     _base.record({"kind": "accepted", "detail": e.get("detail")})
     out = [tr("✓ Accepted as normal: {item}", item=e['item']) + (tr("  ·  its block has been lifted") if contained else "")]
     if e.get("vaccine") and vaccines.note_false_positive(e["vaccine"]):  # a la tercera se retira sola
