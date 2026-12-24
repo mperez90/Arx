@@ -25,7 +25,9 @@ from arx import runcmd  # noqa: E402
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 BOOT = NOW.timestamp() - 100000.0
-IDS = ["version", "service", "gate_pin", "gate_secrets", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
+IDS = ["version", "service", "gate_pin", "gate_secrets",
+       "peer_identity",   # 0.1.2 · V1 (peerid): si el gate puede saber quién tiene el otro extremo de cada conexión
+       "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
        "alerts", "accounts",       # alta12 (5): con cuentas y sin accounts.require_key, se propone la llave
        "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
        "blocks",   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
@@ -37,7 +39,8 @@ IDS = ["version", "service", "gate_pin", "gate_secrets", "exec_watch", "file_wat
        "valuable",                 # 0.1.2: el presupuesto de cada árbol valioso (aprendiendo, fijado o el suyo)
        "own_sockets",              # 0.1.2: las conexiones de Arx pasan por delante de sus propios bloqueos
        "dns_boot",                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
-       "samba"]                    # S4 (cuarta revisión de detección): los rechazos de Samba, dentro de smbd
+       "samba",                    # S4 (cuarta revisión de detección): los rechazos de Samba, dentro de smbd
+       "yara"]                     # rev-cierre (yara): con qué motor juzga arx scan las reglas importadas
 
 
 def _isolate(test):

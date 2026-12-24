@@ -112,8 +112,12 @@ class StopPolicyTests(Base):
         pkg = os.path.join(self.d, "cache", "arx-0.1.0-1.noarch.rpm")
         other = os.path.join(self.d, "cache", "bash-5.2-1.x86_64.rpm")
         os.makedirs(os.path.dirname(pkg))
-        for path in (pkg, other):
-            open(path, "w").close()
+        from test_0112_paquete_por_contenido import rpm_bytes
+        for path, name in ((pkg, "arx"), (other, "bash")):     # Arx reconoce su paquete por lo que dice dentro
+            with open(path, "wb") as f:
+                f.write(rpm_bytes(name))
+        selfprotect._pkg_memo.forget()
+        self.addCleanup(selfprotect._pkg_memo.forget)
         for pid, argv, opened in ((20, ["/usr/bin/python3", "/usr/bin/dnf", "upgrade", "-y"], [other]),
                                   (21, ["python3", "/tmp/fake.py"], [pkg])):          # no es un gestor: no cuenta
             os.makedirs(os.path.join(proc, str(pid), "fd"))
@@ -172,7 +176,8 @@ class GateSocket(Base):
         self.addCleanup(a.close)
         self.addCleanup(b.close)
         a.sendall((json.dumps(req) + "\n").encode())
-        with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
             keeper._handle(b)
         return json.loads(a.recv(4096).decode())
 
@@ -330,7 +335,7 @@ class GateSocket(Base):
         closed = []
         k = selfprotect.Keeper(self.cfg)
         k.sg = type("SG", (), {"close": lambda me: closed.append(1), "protect": lambda me, p: None,
-                               "protect_files": lambda me, f, keep=False: None, "allow_systemd": lambda me, b: None,
+                               "protect_files": lambda me, f, keep=False, core=(): None, "allow_systemd": lambda me, b: None,
                                "attempts": lambda me: []})()
         with mock.patch.object(selfprotect, "arx_procs", lambda root=None: {}), \
                 mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None: []):

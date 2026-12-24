@@ -64,6 +64,41 @@ def _mark_busy() -> None:
     _busy["until"] = _time.monotonic() + BUSY_TTL_S
 
 
+# gate-vuelve (5): desde cuándo espera este proceso al TPM (un comando en curso, o abriendo el dispositivo): el gate no
+# cuenta ese tiempo en su plazo de READY (un TPM lento tarda segundos por comando) y se lo dice a systemd
+_waits: dict = {"n": 0, "since": None}
+_waits_lock = threading.Lock()
+
+
+def _wait_begin() -> None:
+    import time as _time
+    with _waits_lock:
+        if _waits["n"] == 0:
+            _waits["since"] = _time.monotonic()
+        _waits["n"] += 1
+
+
+def _wait_end() -> None:
+    with _waits_lock:
+        _waits["n"] = max(0, _waits["n"] - 1)
+        if _waits["n"] == 0:
+            _waits["since"] = None
+
+
+def waiting_since() -> float | None:
+    """Desde cuándo (reloj monotónico) este proceso espera al TPM; None si no lo espera."""
+    return _waits["since"]
+
+
+@contextlib.contextmanager
+def waiting():
+    _wait_begin()
+    try:
+        yield
+    finally:
+        _wait_end()
+
+
 class SealUnavailable(ValueError):
     """Cuarta revisión de L3 (A1): el TPM no pudo AHORA (ocupado, en autoprueba, sin memoria, sin respuesta, el
     dispositivo no está): hay que reintentar; nada se da por perdido ni se rota."""
@@ -399,26 +434,34 @@ class _Tpm:
         import errno
         import time as _time
         delay, waited = RETRY_FIRST_S, 0.0
-        while True:
-            try:
-                self.fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
-                return self
-            except OSError as e:   # A1: /dev/tpm0 es exclusivo: ocupado un momento no es «no hay TPM»
-                if e.errno != errno.EBUSY or waited >= retry_budget():
-                    raise
-            _time.sleep(delay)
-            waited += delay
-            delay = min(delay * 2, 1.0)
+        _wait_begin()
+        try:
+            while True:
+                try:
+                    self.fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+                    return self
+                except OSError as e:   # A1: /dev/tpm0 es exclusivo: ocupado un momento no es «no hay TPM»
+                    if e.errno != errno.EBUSY or waited >= retry_budget():
+                        raise
+                _time.sleep(delay)
+                waited += delay
+                delay = min(delay * 2, 1.0)
+        except BaseException:
+            _wait_end()
+            raise
 
     def __exit__(self, *exc):
-        for h in reversed(self.loaded):
-            try:
-                self.flush(h)
-            except (OSError, TPMError):
-                pass
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
+        try:
+            for h in reversed(self.loaded):
+                try:
+                    self.flush(h)
+                except (OSError, TPMError):
+                    pass
+            if self.fd >= 0:
+                os.close(self.fd)
+                self.fd = -1
+        finally:
+            _wait_end()
 
     def _raw(self, cmd: bytes) -> bytes:
         os.write(self.fd, cmd)
@@ -678,7 +721,7 @@ class NVCounter:
         self._lock = threading.Lock()
 
     def _raw(self, cmd: bytes) -> bytes:
-        with self._lock:
+        with self._lock, waiting():
             fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
             try:
                 os.write(fd, cmd)

@@ -10,6 +10,7 @@ os.environ["ARX_LANG"] = "es"
 import errno  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
+import sqlite3  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
@@ -212,9 +213,9 @@ class Versions(Isolated):
         os.makedirs(root)
         Path(root, "a.txt").write_text("hola")
         b = {"kind": "copies", "root": root}
-        for what in ("_to_disk", "write"):
-            fail = mock.patch.object(recovery, "_to_disk", side_effect=OSError(errno.EIO, "Input/output error")) if what == "_to_disk" else \
-                mock.patch.object(config, "write_file", side_effect=FULL)
+        for fail in (mock.patch.object(recovery, "_to_disk", side_effect=OSError(errno.EIO, "Input/output error")),
+                     mock.patch.object(recovery._IndexWriter, "close",
+                                       side_effect=sqlite3.OperationalError("database or disk is full"))):
             with fail:
                 name, why = recovery.take(b, time.time())
             self.assertIsNone(name)

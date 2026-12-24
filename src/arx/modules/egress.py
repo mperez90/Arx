@@ -21,8 +21,6 @@ import re
 import time
 from typing import NamedTuple
 
-from arx import fswalk
-
 SETTLE_DAYS = 7
 MANY_DESTS = 8            # tantos destinos con ritmo a la vez en un puerto: un proxy, un monitor o un rastreador
 SEP = " + "               # varios elementos de un conjunto en un mismo aviso (baseline.accept los separa)
@@ -99,14 +97,19 @@ def oldest_start(path: str, exe: str | None = None, proc: str = "/proc", root: s
     if btime is None:
         return None
     try:
+        from arx.modules import selfprotect
         hz = os.sysconf("SC_CLK_TCK")
         pids: list[str] = []
-        for top, dirs, _files in fswalk.tree(f"{root}/{path}"):
-            with open(f"{top}/cgroup.procs", encoding="ascii", newline="\n") as f:
-                pids += f.read().split()
-            if len(pids) > 4096:
+        with selfprotect._cg_view(f"{root}/{path}", ns=True) as (r, base, _real):   # la copia del árbol
+            if r is None:
                 return None
-            dirs.sort()
+            todo = [base]
+            while todo:
+                top = todo.pop()
+                pids += r.read(selfprotect._rel(top, "cgroup.procs"), 1 << 20).decode("ascii", "replace").split()
+                if len(pids) > 4096:
+                    return None
+                todo += sorted((selfprotect._rel(top, n) for n, isdir in r.listdir(top) if isdir), reverse=True)
     except (OSError, ValueError):
         return None
     best = None

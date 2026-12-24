@@ -310,7 +310,7 @@ def _mount_calls_in_code() -> dict[str, set]:
                 name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
                 if name in MOUNT_CALLS:
                     used.setdefault(name, set()).add(path.name)
-                if name == "syscall" and node.args:
+                if name in ("syscall", "_syscall") and node.args:
                     a = node.args[0]
                     if isinstance(a, ast.Call) and a.args:
                         a = a.args[0]
@@ -332,14 +332,46 @@ class TheMountCallsTheCodeMakes(unittest.TestCase):
     """El filtro de la unidad del gate no se queda corto ni sobra: las llamadas de montaje del código son exactamente
     estas, y ninguna de las que la unidad niega."""
 
+    # rev-cgvista3: el superbloque de cgroup2 solo lo reconfigura el guardián (cgroupfs.restore_options → _reconfigure:
+    # fspick + fsconfig); la unidad del gate las sigue negando
+    GUARDIAN_ONLY = {"fspick", "fsconfig"}
+
     def test_exactly_these_and_none_denied(self):
         used = _mount_calls_in_code()
-        self.assertEqual(set(used), {"mount", "umount2", "open_tree", "mount_setattr"}, used)
+        self.assertEqual(set(used), {"mount", "umount2", "open_tree", "mount_setattr"} | self.GUARDIAN_ONLY, used)
         self.assertEqual(used["open_tree"] | used["mount_setattr"], {"cgroupfs.py"})
+        self.assertEqual(set().union(*(used[c] for c in self.GUARDIAN_ONLY)), {"cgroupfs.py"})
         lines = _service_lines(gate.unit_text("/usr/bin/arx"))
         denied = set(next(x for x in lines if x.startswith("SystemCallFilter=~")).split("~", 1)[1].split())
-        self.assertFalse(denied & set(used), denied & set(used))
-        self.assertEqual(denied, MOUNT_CALLS - set(used) - {"umount"})   # umount: en estas arquitecturas no hay
+        gate_used = set(used) - self.GUARDIAN_ONLY
+        self.assertFalse(denied & gate_used, denied & gate_used)
+        self.assertEqual(denied, MOUNT_CALLS - gate_used - {"umount"})   # umount: en estas arquitecturas no hay
+
+    def test_only_the_guardian_reconfigures_the_superblock(self):
+        """fspick y fsconfig, solo en cgroupfs._reconfigure; esta, solo desde restore_options; y restore_options, solo
+        desde el repaso del guardián (selfprotect.cg_options_findings). El gate (gate.py) no la nombra."""
+        callers: dict = {}
+        for path in sorted(SRC.rglob("*.py")):
+            if path.name.startswith("locale_"):
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+
+            def walk(node, fn, path=path):
+                for child in ast.iter_child_nodes(node):
+                    name = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else fn
+                    if isinstance(child, ast.Call):
+                        f = child.func
+                        called = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+                        if called in ("restore_options", "_reconfigure"):
+                            callers.setdefault(called, set()).add((path.name, fn))
+                        if called == "_syscall" and child.args and isinstance(child.args[0], ast.Name) and \
+                                child.args[0].id in ("SYS_FSPICK", "SYS_FSCONFIG"):
+                            callers.setdefault("fs", set()).add((path.name, fn))
+                    walk(child, name)
+            walk(tree, "<module>")
+        self.assertEqual(callers.get("fs"), {("cgroupfs.py", "_reconfigure")})
+        self.assertEqual(callers.get("_reconfigure"), {("cgroupfs.py", "restore_options")})
+        self.assertEqual(callers.get("restore_options"), {("selfprotect.py", "cg_options_findings")})
 
 
 class WhoTouchesTheWritableCopy(unittest.TestCase):

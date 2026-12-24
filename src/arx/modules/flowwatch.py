@@ -641,32 +641,10 @@ _cg_paths: dict[int, str] = {}
 
 
 def _cgroup_path(cg_id, root: str = "/sys/fs/cgroup", depth: int = 7) -> str | None:
-    """La ruta de un cgroup v2 por su id (el inodo de su directorio), con caché. Solo para los candidatos."""
-    if not isinstance(cg_id, int) or cg_id <= 1:
-        return None
-    hit = _cg_paths.get(cg_id)
-    if hit and os.path.isdir(os.path.join(root, hit)):
-        return hit
-    todo, seen = [("", 0)], 0
-    while todo and seen < 20000:
-        rel, d = todo.pop()
-        try:
-            with os.scandir(os.path.join(root, rel) if rel else root) as it:
-                for e in it:
-                    if not e.is_dir(follow_symlinks=False):
-                        continue
-                    seen += 1
-                    sub = f"{rel}/{e.name}" if rel else e.name
-                    if e.inode() == cg_id:
-                        if len(_cg_paths) > 512:
-                            _cg_paths.clear()
-                        _cg_paths[cg_id] = sub
-                        return sub
-                    if d + 1 < depth:
-                        todo.append((sub, d + 1))
-        except OSError:
-            continue
-    return None
+    """La ruta de un cgroup v2 por su id (el inodo de su directorio), con caché. Solo para los candidatos. Desde la copia
+    del árbol (selfprotect.cg_path_of_id)."""
+    from arx.modules import selfprotect
+    return selfprotect.cg_path_of_id(cg_id, root, depth, _cg_paths)
 
 
 def _owner_pids(inodes: set, proc: str = "/proc") -> dict[int, int]:

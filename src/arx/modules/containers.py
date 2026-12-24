@@ -22,7 +22,7 @@ import os
 import re
 
 from arx import redact
-from arx.modules import statsig
+from arx.modules import fusefence, statsig
 from arx.textio import textlines
 
 PROC_ROOT = "/proc"
@@ -103,6 +103,15 @@ def _root_overlay(pid: int) -> dict:
     return {}
 
 
+def _entering(pid: int) -> bool:
+    """¿Tiene ese proceso todavía la raíz del servidor? (quien arranca el contenedor entra en su cgroup antes que en su raíz)"""
+    from arx.modules import fusefence
+    st, host = fusefence.safe_stat(f"{PROC_ROOT}/{int(pid)}/root"), os.stat("/")
+    if st is None:                             # ya no está: no dice cómo es el contenedor; en un FUSE, es la suya
+        return fusefence.last_why() != "risky"
+    return (st.st_dev, st.st_ino) == (host.st_dev, host.st_ino)
+
+
 def layers(pid: int, box: dict) -> tuple[str | None, str]:
     """(capa escribible del contenedor en el host, clave de su imagen). La capa escribible es donde aparece todo lo que
     el contenedor crea o modifica: un ejecutable ahí NO venía en la imagen (drift). La clave de imagen es el id de
@@ -122,6 +131,8 @@ def layers(pid: int, box: dict) -> tuple[str | None, str]:
         import hashlib
         image = "lower:" + hashlib.sha256(os.fsencode(ov["lowerdir"])).hexdigest()[:12]
     out = (upper if upper.startswith("/") else None, image or f"{box.get('runtime')}:{box['id'][:12]}")
+    if out[0] is None and _entering(pid):
+        return out                             # aún sin su raíz: lo que se vea después es lo que se recuerda
     if len(_upper_cache) >= CONTAINERS_MAX:
         _upper_cache.pop(next(iter(_upper_cache)))
     _upper_cache[box["id"]] = out
@@ -246,8 +257,9 @@ def delegated(box: dict) -> bool:
     cg = str(box.get("cgroup") or "")
     if _DELEGATED_RE.search(cg):
         return True
-    try:
-        return os.stat(f"{CGROUP_FS}/{cg}").st_uid != 0
+    from arx.modules import selfprotect
+    try:   # desde la copia del árbol (la del guardián): un montaje encima de la ruta no lo hace parecer delegado
+        return selfprotect._cg_stat(f"{CGROUP_FS}/{cg}").st_uid != 0
     except OSError:
         return False
 
@@ -271,7 +283,7 @@ def verify(pid: int, box: dict | None, proc_root: str | None = None) -> dict | N
         if not mine or not theirs or mine == theirs:
             return None
     try:
-        a, b = os.stat(f"{root}/{pid}/root/"), os.stat(f"{root}/self/root/")
+        a, b = fusefence.proc_stat(f"{root}/{pid}/root"), os.stat(f"{root}/self/root/")
     except OSError:
         return None
     if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):

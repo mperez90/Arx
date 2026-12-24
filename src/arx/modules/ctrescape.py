@@ -33,7 +33,7 @@ import struct
 import threading
 import time
 
-from arx.modules import containers
+from arx.modules import containers, fusefence
 from arx.textio import textlines
 
 PROC = "/proc"
@@ -325,7 +325,7 @@ def escaped(pid: int, proc: str = PROC, host: dict | None = None) -> str | None:
     if mnt and host.get("mnt") and mnt == host["mnt"]:
         return "mnt"
     try:
-        st = os.stat(f"{proc}/{pid}/root/")
+        st = fusefence.proc_stat(f"{proc}/{pid}/root")
         if host.get("root") and (st.st_dev, st.st_ino) == host["root"]:
             return "root"
     except OSError:
@@ -469,33 +469,10 @@ _cg_paths: dict = {}
 
 
 def cgroup_path_of(cg_id: int, root: str = "/sys/fs/cgroup", depth: int = 8) -> str | None:
-    """La ruta (relativa) del cgroup con ese id (su número de inodo), o None si ya no existe. Con caché."""
-    if not isinstance(cg_id, int) or cg_id <= 1:
-        return None
-    hit = _cg_paths.get(cg_id)
-    if hit and os.path.isdir(os.path.join(root, hit)):
-        return hit
-    todo = [("", 0)]
-    seen = 0
-    while todo and seen < 20000:
-        rel, d = todo.pop()
-        try:
-            with os.scandir(os.path.join(root, rel) if rel else root) as it:
-                for e in it:
-                    if not e.is_dir(follow_symlinks=False):
-                        continue
-                    seen += 1
-                    sub = f"{rel}/{e.name}" if rel else e.name
-                    if e.inode() == cg_id:
-                        _cg_paths[cg_id] = sub
-                        while len(_cg_paths) > 512:
-                            _cg_paths.pop(next(iter(_cg_paths)))
-                        return sub
-                    if d + 1 < depth:
-                        todo.append((sub, d + 1))
-        except OSError:
-            continue
-    return None
+    """La ruta (relativa) del cgroup con ese id (su número de inodo), o None si ya no existe. Con caché. Desde la copia
+    del árbol (selfprotect.cg_path_of_id): un montaje encima de una carpeta no la cambia por otra."""
+    from arx.modules import selfprotect
+    return selfprotect.cg_path_of_id(cg_id, root, depth, _cg_paths)
 
 
 def note_lineage(events, proc: str = PROC) -> int:
@@ -535,11 +512,12 @@ CGROUP_FS = "/sys/fs/cgroup"
 
 def _cgroup_id(cg_text: str, root: str | None = None) -> int | None:
     """El id (inodo) del cgroup v2 que dice /proc/<pid>/cgroup, o None."""
+    from arx.modules import selfprotect
     path = _cgroup_path(cg_text)
     if path is None:
         return None
     try:
-        return os.stat(os.path.join(root or CGROUP_FS, path)).st_ino
+        return selfprotect._cg_stat(os.path.join(root or CGROUP_FS, path)).st_ino
     except OSError:
         return None
 
@@ -554,7 +532,11 @@ SIBLINGS_MAX = 64
 def _cgroup_has_own_mnt(path: str, host_mnt: str, proc: str = PROC) -> bool:
     """¿Algún proceso de ese cgroup (v2) vive en un espacio de montaje que no es el del host? El de un contenedor: sus
     demás procesos siguen en el suyo aunque uno haya entrado en el del host. Un servicio en su chroot, no."""
-    text = _read(os.path.join(CGROUP_FS, path, "cgroup.procs"), 1 << 16)
+    from arx.modules import selfprotect
+    try:   # desde la copia del árbol: un cgroup.procs tapado no lo hace pasar por un servicio del host
+        text = selfprotect._cg_text(os.path.join(CGROUP_FS, path, "cgroup.procs"), 1 << 16)
+    except OSError:
+        text = ""
     for tok in text.split()[:SIBLINGS_MAX]:
         if tok.isdigit():
             mnt = _ns(int(tok), "mnt", proc)
@@ -585,7 +567,7 @@ def host_chroot_state(pid: int, mark: dict, cg_text: str, proc: str = PROC, host
     if not host.get("pid") or _ns(pid, "pid", proc) != host["pid"]:
         return None
     try:
-        st = os.stat(f"{proc}/{pid}/root/")
+        st = fusefence.proc_stat(f"{proc}/{pid}/root")
     except OSError:
         return None
     if not host.get("root") or (st.st_dev, st.st_ino) == host["root"]:
@@ -1104,7 +1086,11 @@ def release_agents(pid: int, proc: str = PROC) -> list[tuple[str, str]]:
         if len(f) < 5 or not t or t[0] != "cgroup":
             continue
         path = f"{proc}/{pid}/root{_unescape(f[4])}/release_agent"
-        value = _read(path, 4096).strip()
+        try:
+            with fusefence.proc_open(path) as fh:
+                value = fh.read(4096).decode("utf-8", "replace").strip()
+        except OSError:
+            continue
         if value and tamper._program_risk(value if value.startswith("|") else "|" + value) == "crit":
             out.append((_unescape(f[4]) + "/release_agent", value))
     return out[:4]

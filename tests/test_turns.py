@@ -74,6 +74,9 @@ class Turns(Clean):
                 turns.mark(name)
                 self.assertEqual((turns.late(), turns.hopeless()), ({}, None))
 
+    def test_the_gate_starts_again_only_for_what_it_cannot_do_without(self):
+        self.assertEqual({n for n, (_s, _always, needed) in turns.RULES.items() if needed}, {"fanotify", "kcover", "accept"})
+
     def test_the_first_turn_of_the_one_that_loads_programs_has_longer(self):
         turns.essential("kcover", threading.current_thread())
         self.go(179)
@@ -170,7 +173,8 @@ class GivingUp(Clean):
 
     def test_once_an_hour_and_written_down_each_time(self):
         turns.failed("kcover", KeyError("x"))
-        self.assertTrue(gate._beats(self.keeper))
+        with mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}):   # el de verdad acaba el proceso
+            self.assertTrue(gate._beats(self.keeper))
         self.look()
         self.assertFalse(gate._beats(self.keeper))
         self.look()
@@ -184,7 +188,8 @@ class GivingUp(Clean):
         with mock.patch.object(obstime, "elapsed", lambda m: 3599.0):
             gate._giving_up["next"] = 0.0
             self.look()
-            self.assertTrue(gate._beats(self.keeper))
+            with mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}):
+                self.assertTrue(gate._beats(self.keeper))
         with mock.patch.object(obstime, "elapsed", lambda m: 3600.0):
             self.look()
             self.assertTrue(gate._beats(self.keeper), "se vuelve a mirar al minuto, no en cada vuelta")
@@ -206,7 +211,8 @@ class GivingUp(Clean):
             self.again()
             with mock.patch.object(gate, "_update_state", change):
                 self.look()
-            self.assertTrue(gate._beats(self.keeper))
+            with mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}):
+                self.assertTrue(gate._beats(self.keeper))
         self.assertEqual(self.events(), [])
         self.assertEqual(self.counted(), {"gate._look_threads": 1})
 
@@ -217,7 +223,7 @@ class GivingUp(Clean):
         look.assert_called_once_with()
 
     def test_the_loops_of_the_gate_look_before_they_beat(self):
-        alone, whole = inspect.getsource(gate._verifier_only), inspect.getsource(gate.run_service)
+        alone, whole = inspect.getsource(gate._verifier_only), inspect.getsource(gate._run_service)
         self.assertRegex(alone, r"_look_threads\(\)\n +if _beats\(keeper\):\n +_sd_notify\(\"WATCHDOG=1\"\)")
         self.assertIn('looker.start()\n        turns.essential("watchdog", looker)\n', whole)
         self.assertIn('if g.bait_error is None:\n                turns.mark("fanotify")\n            else:\n'
@@ -226,7 +232,8 @@ class GivingUp(Clean):
     def test_nothing_happens_without_a_reason_and_deaf_it_does_not_beat(self):
         self.name = None
         self.look()
-        self.assertTrue(gate._beats(self.keeper))
+        with mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}):   # el de verdad acaba el proceso
+            self.assertTrue(gate._beats(self.keeper))
         self.assertEqual(self.events(), [])
         self.assertFalse(gate._beats(mock.Mock(accept_ok=lambda: False)))
 
@@ -257,6 +264,11 @@ class Told(Clean):
         self.assertNotIn("falla cada vez", got[0]["why"])
         self.assertIn("no logra leer lo que el núcleo vio y paró desde las", got[1]["detail"])
         self.assertIn("(KeyError)", got[1]["why"])
+        (f,) = selfprotect.gate_health_findings({"threads": {"rounds": {"alive": False, "age": 70.0, "late": late}}})
+        self.assertIn("no logra repasar sus marcas desde las", f["detail"])
+        self.assertIn("arranca otra vez ese hilo él solo", f["why"])
+        self.assertNotIn("el gate se arranca otra vez", f["why"])
+        self.assertIn("(KeyError)", f["why"])
         for odd in (None, [], "x", {"threads": None}, {"threads": []}):
             self.assertEqual(selfprotect.gate_health_findings(odd), [])
 
@@ -281,6 +293,9 @@ class Accepting(Clean):
 
         def fileno(self):
             return self.sock.fileno()
+
+        def setblocking(self, flag):
+            self.sock.setblocking(flag)
 
         def close(self):
             self.sock.close()
@@ -362,6 +377,9 @@ class Accepting(Clean):
                 raise OSError(errno.EBADF, "cerrado")
             return _real()
         self.server.accept = accept
+        caller = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)    # alguien espera en la cola: hay a quien aceptar
+        self.addCleanup(caller.close)
+        caller.connect(self.path)
         with mock.patch.object(selfprotect, "ACCEPT_AGAIN_S", 0.25), mock.patch.object(selfprotect.time, "sleep", slept.append):
             k._accept()
         self.assertEqual(slept, [0.25, 0.25])

@@ -117,7 +117,9 @@ LEARNING_KINDS = frozenset({
     "kernel_shield_degraded", "kernel_switch",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
     "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
-    "canary_key_read"})
+    "canary_key_read",
+    # rev auditreglas: una regla de rules.d que no carga deja sin auditd al arrancar, sea cual sea lo normal aquí
+    "audit_rules_unfit"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
@@ -1228,11 +1230,24 @@ def _container_drift(sets: dict) -> list[dict]:
     return out
 
 
+_modules_waiting: set[str] = set()
+
+
+def _who_first(found: list[dict]) -> list[dict]:
+    """0.1.2 (kdoors): un módulo nuevo de la distribución (leve) espera un barrido: si lo hizo cargar una cuenta, el gate
+    lo cuenta entre tanto con quién y por qué vía, y no sale dos veces. Lo de fuera del árbol o escondido, ya."""
+    low = {f["item"] for f in found if f.get("sev") == "low" and f.get("item")}
+    out = [f for f in found if f.get("item") not in low or f["item"] in _modules_waiting]
+    _modules_waiting.clear()
+    _modules_waiting.update(low)
+    return out
+
+
 def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     """Los detectores que añadió 0.1.0 (fase 1), cada uno por su cuenta: uno roto no deja a los demás sin ver."""
     out: list[dict] = []
     out += _quietly(lambda: _fileless(sets), [])                 # W3: memfd y ejecutables borrados
-    out += _quietly(lambda: _kernel_modules(sets), [])           # W6: módulos nuevos, fuera de árbol o escondidos
+    out += _quietly(lambda: _who_first(_kernel_modules(sets)), [])   # W6: módulos nuevos, fuera de árbol o escondidos
     out += _quietly(lambda: _rootcheck(sets), [])                # rc9: rootkits por vista cruzada
     out += _quietly(lambda: modguard.sweep(config.load_config()), [])   # rc10: solo módulos firmados, rechazos
     ssh_learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base) or \
@@ -1552,12 +1567,14 @@ def _gate_admins_compute(now: float | None = None) -> bool:
             except KeyError:
                 continue
         st.update(base=base, at=now, sig=sig, seen={})
+    from arx.modules import selfprotect
     active = set()
     try:
-        for entry in os.listdir("/sys/fs/cgroup/user.slice"):
-            m = re.fullmatch(r"user-(\d+)\.slice", entry)
-            if m:
-                active.add(int(m.group(1)))
+        with selfprotect._cg_view(f"{selfprotect.CGROUP_ROOT}/user.slice", ns=True) as (r, base, _real):
+            for entry, _isdir in (r.listdir(base) if r is not None else []):
+                m = re.fullmatch(r"user-(\d+)\.slice", entry)
+                if m:
+                    active.add(int(m.group(1)))
     except OSError:
         pass
     for uid in active - st["base"] - {0}:
@@ -1569,6 +1586,16 @@ def _gate_admins_compute(now: float | None = None) -> bool:
 
 
 _protect_cfg: list = [None]   # la configuración con la que arrancó el guardián (B4: cambiarla en disco no lo desarma)
+
+
+def _own_cgroup_mount() -> str | None:
+    """rev-cgvista3 (3b): la contención escribe en los cgroups por un montaje propio de escritura, sin colgar: lo que le
+    pase al de /sys/fs/cgroup en el espacio de montajes del guardián no la deja sin poder escribir. Sin él, la ruta."""
+    from arx import cgroupfs
+    own = cgroupfs.writable_root()
+    if own:
+        response.use_cgroup_root(own)
+    return own
 
 
 def _selfprotect_keep() -> list[dict]:
@@ -3041,6 +3068,7 @@ def _vitals_tick() -> None:
     _quietly(vitals.check_writes, None)   # M5: lo que no se pudo escribir por otra cosa que el disco lleno
     _quietly(vitals.check_state, None)
     _quietly(vitals.check_sensors, None)
+    _quietly(vitals.check_kubelet, None)   # rev-firmas (H3): un kubelet que sigue con el binario de antes
     from arx.modules import selfprotect
     _quietly(selfprotect.poll_stop, None)   # R7b: un SIGTERM apuntado sin el hilo que decide, decidido aquí
     for rec in vitals.take_records():
@@ -3143,6 +3171,7 @@ def _memory_restart(cfg: dict, act: dict, exit_now=None) -> None:
         _quietly(lambda: notify.send(tr("♻ {host}: {detail}", host=socket.gethostname(), detail=detail), cfg,
                                      budget_s=20.0), None)
     _quietly(persist_watch_status, None)
+    _quietly(lambda: service.goodbye("memory"), None)   # el último latido lo da él (el ExecStopPost ya no corre Arx)
     (exit_now or selfprotect.exit_now)(0)
 
 
@@ -3309,8 +3338,15 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     # cuanto los directorios donde escribe Arx son otra vez los de este arranque (los que dejó el gate en /run): tras un
     # apagado cancelado después de desmontarlos, en su sitio está el directorio del disco raíz, y ahí no escribe nada.
     service = bool(not once and response._is_linux_root())
-    pending = bool(service and _quietly(shutdown_pending, False))
     from arx.modules import selfprotect
+    if service and hangguard.in_service():
+        # otro guardián de Arx sigue haciendo su trabajo (systemd dio por parado al que negó su parada y arrancó este):
+        # este espera sin hacer nada y, cuando el otro se va, arranca como él (selfprotect.standby, que no vuelve)
+        other = _quietly(selfprotect.other_guard, None)
+        if other is not None:
+            from arx.modules import gate as _gate
+            selfprotect.standby(other, "guardian", _gate._sd_notify)
+    pending = bool(service and _quietly(shutdown_pending, False))
     pending_wait = selfprotect.ShutdownWait()
     if service:
         _quietly(selfprotect.service_places, None)
@@ -3327,6 +3363,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # parado antes con el sistema parándose y de vuelta en el mismo arranque: ese apagado no ocurrió (crítico, con
         # aviso; en su hilo, para no esperar a los canales)
         _shutdown_check_soon()
+    if service and hangguard.in_service():
+        # 0.1.2: una parada que el guardián anterior no dijo (su ExecStopPost la dejó anotada), en crítico
+        from arx.modules import service as _service
+        _quietly(_service.report_unsaid, None)
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
@@ -3335,6 +3375,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # exención; y el gate, si está, ya conoce a este guardián antes de lo que solo Arx puede hacer
         _quietly(lambda: _own_sockets(first=True), None)
         _quietly(selfnet.mark_own_sockets, False)
+        _quietly(_own_cgroup_mount, None)
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado
@@ -3387,11 +3428,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     enforce = telegram.effective_enforce(enforce)  # lo último que dijo el dueño desde el chat
     sens = sensors.available()
     audit_st = sensors.audit_status() if sens.get("auditd") else None
-    dead_audit = audit_st in ("unreachable", "no-daemon")
+    dead_audit = audit_st in ("unreachable", "no-daemon", "off")
     if dead_audit:  # instalado no es activo: en un LXC sin privilegios el banner decía «auditd» sin un evento
         sens["auditd"] = False
     # solo si el núcleo no deja: sin daemon todavía (arranca después que Arx) las reglas se ponen cuando aparezca
-    sensors._audit_watch["disabled"] = audit_st == "unreachable"
+    sensors._audit_watch["disabled"] = not sensors.audit_watch_applies(audit_st)
     active = [k for k, v in sens.items() if v] or [tr("base collectors (/proc)")]
     _quietly(lambda: sensors.ensure_audit_rules([c["path"] for c in canaries._load().get("canaries", [])]), None)
     chans = notify.channels(cfg)
@@ -3403,7 +3444,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  learning: the unequivocal (an intrusion, ransomware, a reverse shell, brute force…) is contained "
                  "from now on; what depends on this server's normal waits for the baseline, which seals itself when "
                  "mature"))
-    if dead_audit:
+    if audit_st == "off":
+        print(tr("  ⚠ the kernel's audit is off now (auditd did not start?): Arx says why and, if it was its own "
+                 "rules, starts it again"))
+    elif dead_audit:
         print(tr("  ⚠ auditd is installed but cannot reach the kernel's audit (an unprivileged container?): "
                  "see arx doctor"))
     print(tr("  alerts: {v}  ·  LLM: only on new findings (max {llm_daily_budget}/day)",
@@ -3501,7 +3545,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _protect_cfg[0] = cfg
         from arx.modules import hangguard as _hangguard
         _unit = "arx.service" if _hangguard.in_service() else None   # también con cgroup v1
-        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit).install()
+        # 0.1.2: al irse, el guardián dice él lo que antes decía su ExecStopPost (service.goodbye)
+        from arx.modules import service as _svcmod
+        _goodbye = (lambda why: _svcmod.goodbye(why)) if _unit else None
+        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit, on_leave=_goodbye).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
@@ -3526,7 +3573,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         import signal as _signal
         if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
                 _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
-            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit).install(), None)
+            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit, on_leave=_goodbye).install(), None)
         if hangguard.in_service() and threading.current_thread() is threading.main_thread():
             _quietly(_ignore_stray_signals, None)
     if pending:

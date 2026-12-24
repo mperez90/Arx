@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, kinds  # noqa: E402
-from arx.modules import execwatch, gate, opwrites, profile, selfprotect  # noqa: E402
+from arx.modules import execwatch, gate, opener, opwrites, profile, selfprotect  # noqa: E402
 from _cuentas_fake import KEY, _Gate  # noqa: E402
 
 OPERATOR, OTHER_SESSION, SERVICE, CHILD = 4242, 5151, 6161, 7070
@@ -48,11 +48,11 @@ class FakeLibc:
         self.calls = []
 
     def fanotify_mark(self, fd, flags, mask, dirfd, path):
-        self.calls.append((flags, mask, dirfd, path))
+        self.calls.append((flags, mask, dirfd, path, None if path else os.fstat(dirfd).st_ino))
         return 0
 
     def removed_inodes(self):
-        return [c for c in self.calls if c[0] == opwrites.FAN_MARK_REMOVE and c[3] is None]
+        return [c for c in self.calls if c[0] == opwrites.FAN_MARK_REMOVE and c[1] == opwrites.INODE_MASK]
 
 
 class _Tracked(unittest.TestCase):
@@ -76,7 +76,7 @@ class _Tracked(unittest.TestCase):
         self.modes: dict[int, str | None] = {}
         self.writer_open = False          # alguien más lo tiene abierto para escribir (la lease no se concede)
         for obj, name, value in (
-                (opwrites, "open_mode", lambda pid, key, proc="/proc": self.modes.get(pid, "replace")),
+                (opwrites, "open_mode", lambda pid, proc="/proc": self.modes.get(pid, "replace")),
                 (opwrites, "_pidfd", lambda pid: -1),
                 (opwrites, "plainly_reading", lambda pid, proc="/proc": self.modes.get(pid, "replace") == "read"),
                 (opwrites, "_lease", lambda fd, on: not (on and self.writer_open)),
@@ -250,7 +250,7 @@ class TheGateSeesWhoWrites(_Tracked):
             self.keeper.windows[0]["until"] = self.now - 1
             self.t.sync(self.now)
         self.assertEqual((self.t.marked, self.t.pending, self.t.inode_fds), ([], {}, {}))
-        mask = [c[1] for c in self.libc.calls if c[3] == self.app.encode()]
+        mask = [c[1] for c in self.libc.calls if c[4] == os.stat(self.app).st_ino]
         self.assertEqual(mask, [opwrites.DIR_MASK, opwrites.DIR_MASK])   # puesta y quitada
 
     def test_a_process_that_is_not_the_session_is_not_read_again_for_a_moment(self):
@@ -276,7 +276,7 @@ class TheGateSeesWhoWrites(_Tracked):
         self.assertEqual(self.authored()["account"], "ana")
 
     def test_holding_an_open_never_goes_past_its_budget(self):
-        def slow(pid, key, proc="/proc"):
+        def slow(pid, proc="/proc"):
             time.sleep(OPEN_BUDGET_S * 2)
             return "write"
         with mock.patch.object(opwrites, "OPEN_BUDGET_S", OPEN_BUDGET_S), \
@@ -324,61 +324,49 @@ class TheGateAlwaysAnswers(_Tracked):
 
 
 class OpenMode(unittest.TestCase):
-    """Qué apertura pide el proceso retenido, de /proc/<pid>/task/*/syscall y la ruta que nombra (en su memoria)."""
+    """Qué apertura pide el proceso retenido, por la llamada del hilo que espera al gate (opener.waiting)."""
 
     CALLS = {257: ("open", 0, 1, 2), 85: ("creat", None, 0, None)}
-    ADDR = 0x1000
+    ADDR, HERE = 0x1000, 0xFFFFFFFFFFFFFF9C
+    AT_GATE, ELSEWHERE = "[<0>] fanotify_handle_event+0x1f0/0x3a0\n", "[<0>] do_poll+0x1/0x2\n"
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.proc = os.path.join(self.tmp, "proc")
-        self.rootfs = os.path.join(self.tmp, "rootfs")
-        os.makedirs(os.path.join(self.rootfs, "opt", "app"))
-        self.script = os.path.join(self.rootfs, "opt", "app", "x.py")
-        with open(self.script, "w") as f:
-            f.write("x\n")
-        st = os.stat(self.script)
-        self.key = (st.st_dev, st.st_ino)
         os.makedirs(os.path.join(self.proc, "4242", "task"))
-        os.symlink(self.rootfs, os.path.join(self.proc, "4242", "root"))
-        os.symlink(os.path.join(self.rootfs, "opt"), os.path.join(self.proc, "4242", "cwd"))
 
-    def thread(self, tid, nr, *args, path="/opt/app/x.py"):
+    def thread(self, tid, nr, *args, stack=AT_GATE):
         d = os.path.join(self.proc, "4242", "task", str(tid))
         os.makedirs(d, exist_ok=True)
         regs = list(args) + [0] * (6 - len(args))
         with open(os.path.join(d, "syscall"), "w") as f:
             f.write(" ".join([str(nr)] + [hex(a) for a in regs] + ["0x7ffd0000", "0x7f000000"]) + "\n")
-        with open(os.path.join(d, "mem"), "wb") as f:
-            f.seek(self.ADDR)
-            f.write(path.encode() + b"\0")
+        with open(os.path.join(d, "stack"), "w") as f:
+            f.write(stack)
 
     def mode(self):
-        return opwrites.open_mode(4242, self.key, self.proc, calls=self.CALLS)
+        return opwrites.open_mode(4242, self.proc, calls=self.CALLS)
 
     def test_open_for_writing_with_or_without_emptying_it(self):
         for flags, want in ((0o1, "write"), (0o2, "write"), (0o1101, "replace"), (0o1002, "replace"),
                             (0o2001, "write"), (0o1000, "read")):
-            self.thread(4242, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, flags)
+            self.thread(4242, 257, self.HERE, self.ADDR, flags)
             self.assertEqual(self.mode(), want, oct(flags))
 
     def test_open_for_reading_is_read(self):
-        self.thread(4242, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, 0o0)
+        self.thread(4242, 257, self.HERE, self.ADDR, 0o0)
         self.assertEqual(self.mode(), "read")
 
-    def test_creat_replaces_and_a_relative_path_resolves_from_its_cwd(self):
-        self.thread(4242, 85, self.ADDR, path="app/x.py")
+    def test_creat_replaces(self):
+        self.thread(4242, 85, self.ADDR)
         self.assertEqual(self.mode(), "replace")
 
-    def test_a_path_that_is_another_file_is_not_known(self):
-        other = os.path.join(self.rootfs, "opt", "app", "y.py")
-        open(other, "w").close()
-        self.thread(4242, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, 0o1, path="/opt/app/y.py")
+    def test_an_open_that_does_not_wait_for_the_gate_is_not_known(self):
+        self.thread(4242, 257, self.HERE, self.ADDR, 0o1101, stack=self.ELSEWHERE)
         self.assertIsNone(self.mode())
 
     def test_a_plain_read_is_told_from_the_first_thread_alone(self):
-        os.makedirs(os.path.join(self.proc, "4242"), exist_ok=True)
         for flags, expect in ((0o0, True), (0o1, False), (0o1000, False), (0o2, False)):
             with open(os.path.join(self.proc, "4242", "syscall"), "w") as f:
                 f.write(f"257 0xffffffffffffff9c 0x1000 {hex(flags)} 0x0 0x0 0x0 0x7ffd0000 0x7f000000\n")
@@ -387,33 +375,34 @@ class OpenMode(unittest.TestCase):
             f.write("running\n")
         self.assertFalse(opwrites.plainly_reading(4242, self.proc, calls=self.CALLS))
 
-    def test_another_call_or_two_threads_opening_it_is_not_known(self):
+    def test_another_call_or_two_that_ask_for_different_things_are_not_known(self):
         self.thread(4242, 0, 3, 0, 0)    # read(2)
         self.assertIsNone(self.mode())
-        self.thread(4242, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, 0o1)
-        self.thread(4243, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, 0o0)
+        self.thread(4242, 257, self.HERE, self.ADDR, 0o1)
+        self.thread(4243, 257, self.HERE, self.ADDR, 0o0)
         self.assertIsNone(self.mode())
+        self.thread(4243, 257, self.HERE, self.ADDR, 0o1)
+        self.assertEqual(self.mode(), "write")          # las dos piden lo mismo
 
     def test_an_opener_not_yet_asleep_is_waited_for_a_few_milliseconds(self):
-        self.thread(4242, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, 0o1)
-        real, seen = opwrites._syscall, []
+        self.thread(4242, 257, self.HERE, self.ADDR, 0o1)
+        real, seen = opener.syscall, []
 
         def first_running(path):
             seen.append(path)
-            return opwrites.RUNNING if len(seen) == 1 else real(path)
-        with mock.patch.object(opwrites, "_syscall", first_running):
+            return opener.RUNNING if len(seen) == 1 else real(path)
+        with mock.patch.object(opener, "syscall", first_running):
             # se vuelve a mirar: con margen, porque en una máquina cargada la primera lectura ya puede pasar de SETTLE_S
-            self.assertEqual(opwrites.open_mode(4242, self.key, self.proc, calls=self.CALLS, settle_s=UNHURRIED_S),
-                             "write")
+            self.assertEqual(opwrites.open_mode(4242, self.proc, calls=self.CALLS, settle_s=UNHURRIED_S), "write")
         self.assertGreaterEqual(len(seen), 2)
-        with mock.patch.object(opwrites, "_syscall", lambda path: opwrites.RUNNING):
+        with mock.patch.object(opener, "syscall", lambda path: opener.RUNNING):
             t = time.monotonic()
             self.assertIsNone(self.mode())        # nunca dormido: no se sabe, y no se espera más de unos ms (SETTLE_S)
             self.assertLess(time.monotonic() - t, 0.5)
 
     def test_a_thread_that_is_not_the_first_one_counts(self):
-        self.thread(4242, 7, 0, 0, 0)    # poll(2)
-        self.thread(4250, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, 0o1)
+        self.thread(4242, 7, 0, 0, 0, stack=self.ELSEWHERE)    # poll(2)
+        self.thread(4250, 257, self.HERE, self.ADDR, 0o1)
         self.assertEqual(self.mode(), "write")
 
 

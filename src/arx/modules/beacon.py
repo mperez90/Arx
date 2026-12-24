@@ -1094,9 +1094,10 @@ def obs_opening(ip: str, port: int, before: int, secret: bytes | None) -> dict |
 
 # ── las reglas ───────────────────────────────────────────────────────────────
 def kube_root(root: str = "/sys/fs/cgroup") -> str | None:
-    """El cgroup de los pods de Kubernetes en este nodo (driver systemd o cgroupfs), o None."""
+    """El cgroup de los pods de Kubernetes en este nodo (driver systemd o cgroupfs), o None. Desde la copia del árbol."""
+    from arx.modules import selfprotect
     for name in ("kubepods.slice", "kubepods"):
-        if os.path.isdir(os.path.join(root, name)):
+        if selfprotect._cg_isdir(os.path.join(root, name)):
             return name
     return None
 

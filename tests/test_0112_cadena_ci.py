@@ -379,6 +379,9 @@ class Pinning(unittest.TestCase):
         d = os.path.join(ROOT, ".github", "workflows")
         for name in sorted(os.listdir(d)):
             for use in re.findall(r"uses: (\S+)", read(f".github/workflows/{name}")):
+                if use.startswith("./"):                     # uno de aquí: el del mismo commit
+                    self.assertTrue(os.path.isfile(os.path.join(ROOT, use)), (name, use))
+                    continue
                 self.assertRegex(use, r"@[0-9a-f]{40}$", (name, use))
 
 

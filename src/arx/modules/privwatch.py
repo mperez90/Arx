@@ -32,6 +32,7 @@ bajar con uid real distinto de 0.
 from __future__ import annotations
 
 import collections
+import errno
 import grp
 import os
 import re
@@ -42,7 +43,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import statsig, vitals
+from arx.modules import fusefence, statsig, vitals
 from arx.textio import textlines
 
 CN_IDX_PROC = 1
@@ -652,8 +653,9 @@ def _same_file(path: str, pid: int, proc: str) -> os.stat_result | None:
     dispositivo e inodo): en un contenedor de sistema (LXC, nspawn) o un chroot, su /usr/bin/sudo es el suyo, no el del
     host. Un set-uid escondido en otro sitio y mostrado con otra ruta no lo es."""
     try:
-        running = os.stat(f"{proc}/{pid}/exe")
-        there = os.stat(f"{proc}/{pid}/root{path}") if os.path.isdir(f"{proc}/{pid}/root") else os.stat(path)
+        running = fusefence.proc_stat(f"{proc}/{pid}/exe")
+        inside = fusefence.safe_stat(f"{proc}/{pid}/root")
+        there = fusefence.proc_stat(f"{proc}/{pid}/root{path}" if inside is not None else path)
     except OSError:
         return None
     return running if (running.st_dev, running.st_ino) == (there.st_dev, there.st_ino) else None
@@ -662,7 +664,7 @@ def _same_file(path: str, pid: int, proc: str) -> os.stat_result | None:
 def _host_root(pid: int, proc: str) -> bool:
     """¿Ve el proceso la misma raíz que el host? (sus rutas se pueden probar contra los paquetes de aquí)"""
     try:
-        a, b = os.stat(f"{proc}/{pid}/root"), os.stat("/")
+        a, b = fusefence.proc_stat(f"{proc}/{pid}/root"), os.stat("/")
     except OSError:
         return True
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
@@ -704,7 +706,13 @@ def _local_system_fs(pid: int, path: str, proc: str) -> bool:
 def _suid_applies(pid: int, proc: str) -> bool:
     """¿El set-uid del programa que corre vale en su montaje? (no si es nosuid)"""
     try:
-        return not os.statvfs(f"{proc}/{pid}/exe").f_flag & getattr(os, "ST_NOSUID", 2)
+        fd = fusefence.safe_open(f"{proc}/{pid}/exe", getattr(os, "O_PATH", 0))
+        if fd is None:
+            return False
+        try:
+            return not os.fstatvfs(fd).f_flag & getattr(os, "ST_NOSUID", 2)
+        finally:
+            os.close(fd)
     except (OSError, AttributeError):
         return False
 
@@ -1025,7 +1033,16 @@ def admin_session(pid: int, proc: str | None = None) -> bool:
 
 def kernel_state() -> dict:
     """Lo que el gate necesita saber de aquí: las sesiones de administración por su/sudo y lo que escaló sin razón."""
-    for path in [p for p in _admin_scopes if not os.path.isdir(f"/sys/fs/cgroup/{p}")]:
+    from arx.modules import selfprotect
+
+    def gone(p: str) -> bool:   # solo si ya no está: sin la copia, o con otro error, la sesión sigue
+        try:
+            return not stat.S_ISDIR(selfprotect._cg_stat(f"{selfprotect.CGROUP_ROOT}/{p}").st_mode)
+        except selfprotect.NoTree:
+            return False
+        except OSError as e:
+            return e.errno in (errno.ENOENT, errno.ENODEV)
+    for path in [p for p in _admin_scopes if gone(p)]:
         _admin_scopes.pop(path, None)   # la sesión ya terminó
     return {"sessions": sorted(_admin_scopes), "marked": sorted(_marked)[:4096],
             "fcaps": sorted(_state["known_fcaps"])[:256]}

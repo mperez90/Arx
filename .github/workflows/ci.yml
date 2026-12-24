@@ -224,9 +224,12 @@ jobs:
 
   # Lo que solo se prueba como root, contra el núcleo de verdad: lo que .github/skips/test.txt dice que «corre en el
   # trabajo root». Como root en el runner, lo que no necesita el LSM bpf (nft, NFLOG, el congelador de cgroups,
-  # fanotify, la unidad del gate); lo que sí, en una VM Debian 13 con KVM (scripts/ci-root-vm.sh): el núcleo de Ubuntu
-  # no trae bpf en lsm= y el runner no se reinicia. Con /usr/bin/python3 (de root, en un directorio del sistema), no el
-  # de setup-python. Si se salta algo que no está en .github/skips/root.txt, falla.
+  # fanotify, la unidad del gate); lo que sí, en una VM Debian 13 con KVM (scripts/ci-root-vm.sh).
+  # El runner (ubuntu-26.04) ya trae bpf en lsm= (lockdown,capability,landlock,yama,apparmor,bpf,ima,evm). La VM no está
+  # por el lsm=: es para probar con el núcleo de Debian al día (6.12.122, con lockdown,capability,landlock,yama,apparmor,
+  # tomoyo,bpf,ipe,ima,evm), donde el verificador y las listas de punteros que puede dar por nulos son los de esa rama
+  # estable. Con /usr/bin/python3 (de root, en un directorio del sistema), no el de setup-python. Si se salta algo que no
+  # está en .github/skips/root.txt, falla.
   # Sin esperar al trabajo test: lo que dice uno no tapa lo que diría el otro (son pruebas distintas)
   root:
     if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
@@ -253,14 +256,20 @@ jobs:
           echo
           sudo env ARX_TESTS_AS_ROOT=1 ARX_TEST_REAL_NFT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt \
             /usr/bin/python3 scripts/run_tests.py -v "${k[@]}"
-      - name: As root in a Debian 13 VM (bpf in lsm=)
+      - name: As root in a Debian 13 VM (its current kernel)
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
-          mapfile -t ids < <(sed -n 's/^\([^ #]*\)  # corre en el trabajo root, en su VM con bpf en lsm=$/\1/p' .github/skips/test.txt)
+          mapfile -t ids < <(sed -n 's/^\([^ #]*\)  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)$/\1/p' .github/skips/test.txt)
           [ "${#ids[@]}" -gt 0 ]   # testigo: la lista dice qué corre aquí
           k=()
           for i in "${ids[@]}"; do k+=(-k "$i"); done
-          bash scripts/ci-root-vm.sh "$RUNNER_TEMP/root-vm" -v "${k[@]}"
+          bash scripts/ci-root-vm.sh debian-13 "$RUNNER_TEMP/root-vm" -v "${k[@]}"
+
+  # Cada programa que Arx carga en el núcleo, en el núcleo de varias distribuciones. Aquí, donde se decide una versión; en una
+  # rama de trabajo que toque esos programas, y cada semana, corre solo (kernels.yml)
+  kernels:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.ref_name == 'f1-core-mvp' || startsWith(github.ref_name, 'release/')
+    uses: ./.github/workflows/kernels.yml
 
   # Labs en contenedores desechables y en el runner, con lo que se instala de verdad. Solo donde importa: tardan más
   # que toda la suite.
@@ -305,13 +314,16 @@ jobs:
       - name: Labs 0.1.2, lo que necesitan
         id: lab012
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        run: sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin >/dev/null
+        run: sudo apt-get update -qq && sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin yara >/dev/null
       - name: Lab 0.1.2, un resolutor que no contesta
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.lab012.outcome == 'success' }}
         run: sudo python3 lab/lim-varios/dns_lab.py "$PWD"
       - name: Lab 0.1.2, lo que solo se ve dentro de la unidad de Arx
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.lab012.outcome == 'success' }}
         run: sudo python3 lab/lim-varios/unit_lab.py "$PWD"
+      - name: Lab 0.1.2, el hijo de yara (encerrado, con el yara de verdad)
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.lab012.outcome == 'success' }}
+        run: sudo python3 lab/lim-varios/yara_lab.py "$PWD"
       - name: Lab 0.1.2, Samba en x86
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
@@ -425,7 +437,7 @@ jobs:
     # firma (SHA256SUMS.asc, 05-A1), comprobada aquí otra vez contra el llavero publicado; una candidata, sin firma
     # (la firmó una llave desechable). install.sh va como fichero de la release, con su procedencia.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-package, test-el, root, lab, reproducible, chain, repos]
+    needs: [build-package, test-el, root, kernels, lab, reproducible, chain, repos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -603,15 +615,15 @@ jobs:
     # SHA256SUMS y el .rpm de la release (05-A1); con una RC o lanzado a mano (workflow_dispatch) se construyen, se
     # firman con una llave desechable y se verifican: un artefacto, nada público, y la llave de release nunca firma
     # código sin publicar.
-    # 05-A3: solo con la suite RHEL, las pruebas como root, el lab, la reproducibilidad y el lab de la cadena en verde. El lab solo corre en
+    # 05-A3: solo con la suite RHEL, las pruebas como root, los núcleos, el lab, la reproducibilidad y el lab de la cadena en verde. El lab solo corre en
     # tags y ramas feat/release: lanzado a mano en otra rama, que se haya saltado no bloquea la comprobación (nunca en
     # un tag).
-    needs: [build-package, test-el, root, lab, reproducible, chain]
+    needs: [build-package, test-el, root, kernels, lab, reproducible, chain]
     if: >-
       ${{ !cancelled()
       && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
       && needs.build-package.result == 'success' && needs.test-el.result == 'success' && needs.root.result == 'success'
-      && needs.reproducible.result == 'success' && needs.chain.result == 'success'
+      && needs.kernels.result == 'success' && needs.reproducible.result == 'success' && needs.chain.result == 'success'
       && (needs.lab.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.lab.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:

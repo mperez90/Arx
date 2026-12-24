@@ -706,6 +706,15 @@ def _read(path: str) -> str | None:
         return None
 
 
+def _cg_read(path: str) -> str | None:
+    """Un fichero del árbol de cgroups, desde su copia (selfprotect._cg_text): un montaje encima no cambia lo que dice."""
+    from arx.modules import selfprotect
+    try:
+        return selfprotect._cg_text(path, 65536)
+    except OSError:
+        return None
+
+
 def own_cgroup(proc: str = "/proc/self/cgroup", root: str | None = None) -> str | None:
     """El directorio del cgroup v2 de este proceso (`0::/system.slice/arx.service`), o None (v1, fuera de Linux)."""
     text = _read(proc)
@@ -760,16 +769,16 @@ def own_memory(cg: str | None = None) -> dict:
                  "events_high": None, "events_max": None, "oom_kill": None, "pressure": {}}
     if not cg:
         return out
-    out["current"] = _int((_read(f"{cg}/memory.current") or "").strip())
-    stat = _kv(_read(f"{cg}/memory.stat"))
+    out["current"] = _int((_cg_read(f"{cg}/memory.current") or "").strip())
+    stat = _kv(_cg_read(f"{cg}/memory.stat"))
     out["anon"], out["file"] = _int(stat.get("anon")), _int(stat.get("file"))
     for key, name in _CAP_FILES.items():
-        raw = (_read(f"{cg}/{name}") or "").strip()
+        raw = (_cg_read(f"{cg}/{name}") or "").strip()
         out[key] = None if raw in ("", "max") else _int(raw)
-    ev = _kv(_read(f"{cg}/memory.events"))
+    ev = _kv(_cg_read(f"{cg}/memory.events"))
     out["events_high"], out["events_max"], out["oom_kill"] = (_int(ev.get("high")), _int(ev.get("max")),
                                                                _int(ev.get("oom_kill")))
-    out["pressure"] = _pressure(_read(f"{cg}/memory.pressure"))
+    out["pressure"] = _pressure(_cg_read(f"{cg}/memory.pressure"))
     out["above"] = _caps_above(cg)
     return out
 
@@ -783,7 +792,7 @@ def _caps_above(cg: str) -> dict:
     while d.startswith(root + "/"):
         caps = {}
         for key, name in _CAP_FILES.items():
-            raw = (_read(f"{d}/{name}") or "").strip()
+            raw = (_cg_read(f"{d}/{name}") or "").strip()
             if raw not in ("", "max") and _int(raw) is not None:
                 caps[key] = _int(raw)
         if caps:
@@ -1212,9 +1221,11 @@ def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str
 
 def _file_digest(path: str, algo: str) -> str | None:
     import hashlib
+
+    from arx.modules import fusefence
     try:
         h = hashlib.new(algo)
-        with open(path, "rb") as f:
+        with fusefence.proc_open(path) as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 h.update(chunk)
         return h.hexdigest()
@@ -1233,13 +1244,87 @@ def _real_kubelet(pid: str, proc: str) -> bool:
         exe = os.readlink(f"{proc}/{pid}/exe")
     except OSError:
         return False
-    from arx.modules import exeid
-    if exe.endswith(" (deleted)") or not _root_only(exe) or not kubelet_package_file(exe) \
-            or exeid.another(int(pid), exe, proc):
-        return False
     cg = next((ln[3:].strip() for ln in textlines(_read(f"{proc}/{pid}/cgroup") or "") if ln.startswith("0::")),
               None)
-    return cg == "/system.slice/kubelet.service"
+    if cg != "/system.slice/kubelet.service":
+        return False
+    if exe.endswith(" (deleted)"):
+        # rev-firmas (H3): sigue en marcha con el binario de antes de una actualización: cuenta si es el que se verificó
+        # de la versión anterior (su md5, del registro sellado), y se dice que hay que reiniciarlo
+        return _stale_kubelet(pid, proc, exe[:-len(" (deleted)")]) is not None
+    from arx.modules import exeid
+    return _root_only(exe) and kubelet_package_file(exe) and not exeid.another(int(pid), exe, proc)
+
+
+_kubelet_stale: dict = {}   # pid → (versión anterior, ruta): un kubelet que corre con su binario ya sustituido
+
+
+def _kubelet_ident(pid: str, proc: str) -> tuple:
+    """(pid, comienzo, inodo del ejecutable): el mismo proceso con el mismo binario (un pid reutilizado es otro)."""
+    from arx.modules import fusefence
+    stat_line = _read(f"{proc}/{pid}/stat") or ""
+    fields = stat_line.rpartition(")")[2].split()
+    start = fields[19] if len(fields) > 19 else None
+    try:
+        ino = fusefence.proc_stat(f"{proc}/{pid}/exe").st_ino
+    except OSError:
+        ino = None
+    return str(pid), start, ino
+
+
+def _stale_kubelet(pid: str, proc: str, path: str) -> str | None:
+    """La versión anterior de kubelet si `pid` corre el binario de esa versión (verificada contra la firma) que ya se
+    sustituyó; None si no lo es o no se puede saber. rev-firmas2: el md5 del binario (decenas de MB), una vez por
+    proceso, binario y md5 sellado de la versión anterior; no en cada vuelta."""
+    from arx.modules import pkgseal
+    try:
+        prev = pkgseal.previous_file("kubelet", path)
+    except Exception:  # noqa: BLE001
+        prev = None
+    if prev is None or not _root_only(os.path.dirname(path) or "/"):
+        return None
+    key = ("seen", _kubelet_ident(pid, proc), prev[0])
+    if key not in _kubelet_stale:   # /proc/<pid>/exe abre el fichero que ya no está
+        got = _file_digest(f"{proc}/{pid}/exe", "md5")
+        if got is None:
+            return None             # no se pudo leer: se vuelve a mirar la próxima vez
+        _kubelet_stale[key] = got == prev[0]
+    if not _kubelet_stale[key]:
+        return None
+    _kubelet_stale[str(pid)] = (prev[1], path)
+    return prev[1]
+
+
+def check_kubelet(proc: str = "/proc") -> None:
+    """En el guardián: un kubelet que sigue en marcha con el binario de su versión anterior (ya sustituido por una
+    actualización) se dice una vez, para que se reinicie (rev-firmas H3)."""
+    for pid in [p for p in os.listdir(proc) if p.isdigit()] if os.path.isdir(proc) else []:
+        if (_read(f"{proc}/{pid}/comm") or "").strip() != "kubelet":
+            continue
+        try:
+            exe = os.readlink(f"{proc}/{pid}/exe")
+        except OSError:
+            continue
+        if not exe.endswith(" (deleted)"):
+            continue
+        status = _kv((_read(f"{proc}/{pid}/status") or "").replace(":\t", " ").replace(":", " "))
+        cg = next((ln[3:].strip() for ln in textlines(_read(f"{proc}/{pid}/cgroup") or "") if ln.startswith("0::")),
+                  None)
+        if status.get("Uid") != "0" or cg != "/system.slice/kubelet.service":
+            continue
+        path = exe[:-len(" (deleted)")]
+        ident = _kubelet_ident(pid, proc)
+        if _kubelet_stale.get(("told", ident)):
+            continue   # ya dicho: ni se vuelve a mirar
+        prev = _stale_kubelet(pid, proc, path) or "?"
+        key = f"kubelet_stale|{pid}|{ident[1] or 0}"
+        _kubelet_stale[("told", ident)] = True
+        _queue({"sev": "med", "kind": "kubelet_stale", "item": key,
+                "detail": tr("kubelet (pid {pid}) still runs the program of its previous version ({prev}), replaced "
+                             "by the update: restart it so it runs the installed one", pid=pid, prev=prev),
+                "why": tr("until it restarts, the kubelet that runs is not the one installed:  systemctl restart "
+                          "kubelet"),
+                "target": {"pid": int(pid), "file": path}, "fp_key": key})
 
 
 def slice_mode(cfg: dict | None = None) -> str:
@@ -1594,8 +1679,9 @@ def with_live_memory(v: dict | None, unit: str = "arx.service") -> dict:
 def unit_memory(unit: str = "arx.service") -> dict | None:
     """La memoria de una unidad de Arx leída en vivo de su cgroup (para `arx status` y `arx doctor`: no depende de que
     el guardián, quizá ahogado, haya podido escribir watch.json)."""
+    from arx.modules import selfprotect
     for cg in (f"{CGROUP_ROOT}/{ARX_SLICE}/{unit}", f"{CGROUP_ROOT}/{LEGACY_SLICE}/{unit}"):
-        if os.path.isdir(cg):
+        if selfprotect._cg_isdir(cg):
             return own_memory(cg)
     return None
 
@@ -1630,6 +1716,7 @@ def reset() -> None:
         _slice_writer.update(at=float("-inf"), who=None, told=None, seal=None)
         _slice_gate.update(at=float("-inf"), who=None, seal=None)
         _kubelet_pkg.update(sig=None, ok=False)
+        _kubelet_stale.clear()
 
 
 # ── para `arx status` y `arx doctor` ─────────────────────────────────────────
