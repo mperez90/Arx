@@ -1929,7 +1929,9 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
                 self.k.signer.tick()
             return out
         done = []
-        before = os.stat(self.state / "node.key").st_ino
+        kept = open(self.state / "node.key", "rb")       # abierto: su inodo no se reutiliza para la que entra
+        self.addCleanup(kept.close)
+        before = os.fstat(kept.fileno()).st_ino
         self.assertTrue(self.k._set_files(lambda: {self.totp} | slow()))
         new = os.stat(self.state / "node.key").st_ino
         self.assertNotEqual(new, before)

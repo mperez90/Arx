@@ -1,6 +1,16 @@
 """Arx · catálogo español. La clave es el texto fuente (inglés) tal como aparece en tr(...)."""
 
 ES = {
+    "Arx's gate cannot take its own copy of the cgroup tree ({why}): it keeps protecting what it protected before "
+    "and takes nothing away":
+        "el gate de Arx no puede tomar su propia copia del árbol de cgroups ({why}): sigue protegiendo lo que protegía "
+        "y no quita nada",
+    "without that copy, what is mounted under /sys/fs/cgroup in its mount namespace would hide what is under it. Look "
+    "at:  sudo arx doctor":
+        "sin esa copia, lo montado bajo /sys/fs/cgroup en su espacio de montajes taparía lo que hay debajo. Mira:  "
+        "sudo arx doctor",
+    "the gate cannot put back its limits nor those of Arx's slice: {why}":
+        "el gate no puede reponer sus topes ni los del slice de Arx: {why}",
     "full": "completa",
     "partial": "parcial",
     "degraded": "degradada",
@@ -5447,6 +5457,8 @@ ES = {
         "  configuración  el gate hace cumplir lo que avaló una cuenta; config.json dice otra cosa en {keys} (el guardián y las órdenes leen el disco): aválalo con  sudo arx protect adopt  o déjalo como estaba",
     "  Arx's gate has not sealed yet what was just written to the accounts: it is not restarted now (it takes the new mode within 15 s; a new backend, the next time it starts).":
         "  el gate de Arx aún no ha sellado lo que se acaba de escribir de las cuentas: no se reinicia ahora (toma el modo nuevo en 15 s; un backend nuevo, la próxima vez que arranque).",
+    "  Arx's gate already holds active an account that accounts.json still shows pending (its code was checked; the command that activated it did not finish): the file is brought up to date and the gate is restarted.":
+        "  el gate de Arx ya tiene activa una cuenta que accounts.json aún dice pendiente (su código se comprobó; la orden que la activaba no terminó): se pone al día el fichero y se reinicia el gate.",
     'off (arx protect on)':
         'apagada (arx protect on)',
     'self-protection: nobody, not even root, stops, kills or traces Arx without the word':
@@ -9762,6 +9774,83 @@ ES = {
         "mantiene la protección del gate durante una actualización del paquete (lo lanza el guardián)",
     "not checked: the gate does not answer (see the service check)":
         "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
+    "kernel brake: this kernel's BTF does not name {args}; it uses their usual place":
+        "freno del núcleo: el BTF de este núcleo no nombra {args}; usa su sitio de siempre",
+    "a folder or a file of a valuable tree leaves it only with a window of an Arx account: open it with  sudo arx "
+    "protect unlock  from that session and repeat it (it counts as one and is reported)":
+        "una carpeta o un fichero de un árbol valioso solo sale de él con una ventana de una cuenta de Arx: ábrela con  "
+        "sudo arx protect unlock  desde esa sesión y repítelo (cuenta como uno y se avisa)",
+    "for your records: a window opened with an Arx account allowed it":
+        "para que conste: lo permitió una ventana abierta con una cuenta de Arx",
+    "the fexit on vfs_mkdir did not load":
+        "el fexit en vfs_mkdir no cargó",
+    "the fentry on do_page_mkwrite did not load":
+        "el fentry en do_page_mkwrite no cargó",
+    "the kernel did not let {person} (account {user}) move a folder or link a file out of the valuable tree {tree} ({n} times)":
+        "el núcleo no dejó a {person} (cuenta {user}) sacar una carpeta o enlazar un fichero fuera del árbol valioso "
+        "{tree} ({n} veces)",
+    "{person} (account {user}) moved or linked {n} folder(s) or file(s) out of the valuable tree {tree} with an Arx window":
+        "{person} (cuenta {user}) sacó o enlazó fuera {n} carpeta(s) o fichero(s) del árbol valioso {tree} con una "
+        "ventana de Arx",
+    "there is a window open from another session of {person}; it only applies to that one. ":
+        "hay una ventana abierta desde otra sesión de {person}; solo vale para esa. ",
+    "the window of {person} is closed. ":
+        "la ventana de {person} está cerrada. ",
+    "the path of the valuable tree {tree} no longer leads to its folder (renamed, replaced or something mounted on top): Arx keeps protecting that folder and what is at the path now":
+        "la ruta del árbol valioso {tree} ya no lleva a su carpeta (renombrada, sustituida o con algo montado encima): "
+        "Arx sigue protegiendo esa carpeta y lo que hay ahora en la ruta",
+    "if you changed it on purpose, have Arx take only what is at the path now (it asks for your Arx account):  sudo arx protect tree-accept {tree}":
+        "si lo cambiaste a propósito, haz que Arx tome solo lo que hay ahora en la ruta (pide tu cuenta de Arx):  sudo "
+        "arx protect tree-accept {tree}",
+    "the folder that {tree} protected before is no longer protected: {account} had the tree take what its path leads to now":
+        "la carpeta que protegía {tree} antes ya no se protege: {account} hizo que el árbol tome a la que lleva su ruta "
+        "ahora",
+    "for your records: only that account's command does it; if it was not you, put the folder back under the tree's path":
+        "para que conste: solo lo hace la orden de esa cuenta; si no fuiste tú, vuelve a poner la carpeta en la ruta del "
+        "árbol",
+    "{uid} through a kernel file server":
+        "{uid} por un servidor de ficheros del núcleo",
+    "Arx ended process {comm} (pid {pid}, running since {since}) of account {user}: it kept writing files of {tree} through a shared mapping past its budget ({budget} in {window} s) once stopped, or while being debugged":
+        "Arx terminó el proceso {comm} (pid {pid}, en marcha desde {since}) de la cuenta {user}: siguió escribiendo "
+        "ficheros de {tree} por una proyección compartida pasado su presupuesto ({budget} en {window} s) una vez "
+        "detenido, o mientras lo depuraban",
+    "if it was yours, raise this tree's budget (it asks for your Arx account):  {cmd}  and start it again; or start it from a session with an Arx account window open (sudo arx protect unlock), which is not braked":
+        "si era tuyo, sube el presupuesto de este árbol (pide tu cuenta de Arx):  {cmd}  y vuelve a lanzarlo; o lánzalo "
+        "desde una sesión con la ventana de una cuenta de Arx abierta (sudo arx protect unlock), que no se frena",
+    "Arx stopped process {comm} (pid {pid}, running since {since}) of account {user}: it was writing files of {tree} through a shared mapping past its budget ({budget} in {window} s). Arx resumes it when the window ends":
+        "Arx detuvo el proceso {comm} (pid {pid}, en marcha desde {since}) de la cuenta {user}: escribía ficheros de "
+        "{tree} por una proyección compartida pasado su presupuesto ({budget} en {window} s). Arx lo reanuda al acabar "
+        "la ventana",
+    "if it is yours, raise this tree's budget (it asks for your Arx account):  {cmd} ; to resume it now, from a session with an Arx account window open (sudo arx protect unlock):  kill -CONT {pid}":
+        "si es tuyo, sube el presupuesto de este árbol (pide tu cuenta de Arx):  {cmd} ; para reanudarlo ya, desde una "
+        "sesión con la ventana de una cuenta de Arx abierta (sudo arx protect unlock):  kill -CONT {pid}",
+    "the folder that {tree} protected before (on btrfs) is no longer protected: Arx does not know its subvolume, and without it the brake would count files of every subvolume of that disk":
+        "la carpeta que {tree} protegía antes (en btrfs) ya no se protege: Arx no sabe su subvolumen, y sin él el freno "
+        "contaría ficheros de todos los subvolúmenes de ese disco",
+    "the tree keeps protecting what its path leads to now. If the folder was replaced or rolled back and it was not you, look at it; to stop this alert, have the tree take what is at its path now (it asks for your Arx account):  sudo arx protect tree-accept {tree}":
+        "el árbol sigue protegiendo aquello a lo que lleva su ruta ahora. Si la carpeta se sustituyó o se volvió atrás y "
+        "no fuiste tú, mírala; para que no se avise más, haz que el árbol tome lo que hay en su ruta ahora (pide tu "
+        "cuenta de Arx):  sudo arx protect tree-accept {tree}",
+    "this kernel does not describe btrfs to Arx (no BTF for it): for {trees}, files of the other subvolumes of the same disk count as files of the tree":
+        "este núcleo no le describe btrfs a Arx (no tiene su BTF): para {trees}, los ficheros de los demás subvolúmenes "
+        "del mismo disco cuentan como del árbol",
+    "their brake may refuse or stop work of other subvolumes. Load the btrfs module with its BTF (a kernel of your distribution has it) or give each of those trees its own disk; arx doctor shows it":
+        "su freno puede negar o detener trabajo de otros subvolúmenes. Carga el módulo de btrfs con su BTF (lo trae un "
+        "núcleo de tu distribución) o da a cada uno de esos árboles su propio disco; arx doctor lo enseña",
+    "load the btrfs module with its BTF (a kernel of your distribution has it) or give each of those trees its own disk":
+        "carga el módulo de btrfs con su BTF (lo trae un núcleo de tu distribución) o da a cada uno de esos árboles su "
+        "propio disco",
+    "{tree}: the general budget, {n}":
+        "{tree}: el presupuesto general, {n}",
+    "{tree} is not a valuable tree of the configuration (kernel.valuable): nothing changed.":
+        "{tree} no es un árbol valioso de la configuración (kernel.valuable): no cambió nada.",
+    "{tree} protects only the folder its path leads to: there was nothing to accept.":
+        "{tree} solo protege la carpeta a la que lleva su ruta: no había nada que aceptar.",
+    "take the folder a valuable tree's path leads to now, and stop protecting the one from before (an account with configure)":
+        "tomar la carpeta a la que lleva ahora la ruta de un árbol valioso, y dejar de proteger la de antes (una cuenta "
+        "con configure)",
+    "✓ {tree} now protects the folder its path leads to; the one from before is no longer protected (it is reported).":
+        "✓ {tree} protege ahora la carpeta a la que lleva su ruta; la de antes ya no se protege (se avisa).",
     "kernel shield not active: {why}":
         "escudo del núcleo sin activar: {why}",
     "the gate did not load it":
@@ -9810,10 +9899,73 @@ ES = {
         "un root conseguido antes de que Arx vigilara (un exploit del núcleo, una puerta trasera) lo conserva: desde ahora cuenta como legítimo. Revísalo; si es una herramienta tuya que eleva sin apuntarlo: arx accept",
     "Docker inside a container runs a runc that is not the one its image shipped ({why}): it may not start containers from memory":
         "Docker dentro de un contenedor ejecuta un runc que no es el que trae su imagen ({why}): puede que no arranque contenedores desde memoria",
-    "the kernel braked account {user} in {tree}: more than {budget} files deleted, renamed or truncated in {window} s ({n} more refused)":
-        "el núcleo frenó a la cuenta {user} en {tree}: más de {budget} ficheros borrados, renombrados o truncados en {window} s ({n} más negados)",
-    "a wiper or a ransomware empties a valuable folder file after file; the brake lets it do at most that many per window while you look. If it is a cleanup of yours, raise the budget in kernel.valuable or wait for the window":
-        "un borrador o un ransomware vacía una carpeta valiosa fichero a fichero; el freno le deja como mucho esos por ventana mientras miras. Si es una limpieza tuya, sube el presupuesto en kernel.valuable o espera a que pase la ventana",
+    "the kernel braked account {user} in {tree}: it reached {reached} files deleted, renamed, truncated or written in {window} s and its budget there is {budget} ({n} refused)":
+        "el núcleo frenó a la cuenta {user} en {tree}: llegó a {reached} ficheros borrados, renombrados, truncados o "
+        "escritos en {window} s y su presupuesto ahí es {budget} ({n} negados)",
+    "a wiper or a ransomware empties a valuable folder file after file; the brake lets it do at most that many per window while you look. If it is a load of yours, set this tree's budget (it asks for your Arx account):  {cmd}  ; or do it from a session with an Arx account window open (sudo arx protect unlock), which is not braked":
+        "un borrador o un ransomware vacía una carpeta valiosa fichero a fichero; el freno le deja como mucho esos por "
+        "ventana mientras miras. Si es una carga tuya, fija el presupuesto de este árbol (pide tu cuenta de Arx):  {cmd}"
+        "  ; o hazlo desde una sesión con la ventana de una cuenta de Arx abierta (sudo arx protect unlock), que no se "
+        "frena",
+    "all accounts at once":
+        "todas las cuentas a la vez",
+    "account {user}":
+        "la cuenta {user}",
+    "while {tree} learns its budget, {who} changed {n} files in one window (the ceiling is {ceiling})":
+        "mientras {tree} aprende su presupuesto, {who} cambió {n} ficheros en una ventana (el techo es {ceiling})",
+    "while {tree} learns its budget, {who} changed {n} files in one window, more than {x} times the general budget ({floor})":
+        "mientras {tree} aprende su presupuesto, {who} cambió {n} ficheros en una ventana, más de {x} veces el "
+        "presupuesto general ({floor})",
+    "it may be an encryptor: Arx does not learn from that window. If that load is yours, accept it by setting this tree's budget (it asks for your Arx account):  {cmd}":
+        "puede ser un cifrador: Arx no aprende de esa ventana. Si esa carga es tuya, acéptala fijando el presupuesto de "
+        "este árbol (pide tu cuenta de Arx):  {cmd}",
+    ". {n} account(s) did more and stay at {cap}: if that load is yours, set it (it asks for your Arx account):  {cmd}":
+        ". {n} cuenta(s) hicieron más y se quedan en {cap}: si esa carga es tuya, fíjalo (pide tu cuenta de Arx):  "
+        "{cmd}",
+    "while {tree} learns its budget, {who} changed {n} files in one window, more than {x} times what it did before ({peak})":
+        "mientras {tree} aprende su presupuesto, {who} cambió {n} ficheros en una ventana, más de {x} veces lo que "
+        "hacía antes ({peak})",
+    "it may be an encryptor: Arx does not learn from that window. If it was yours, the brake will stop it at the learned budget; set this tree's budget then with the command its alert gives":
+        "puede ser un cifrador: Arx no aprende de esa ventana. Si fue tuyo, el freno lo parará en lo aprendido; fija "
+        "entonces el presupuesto del árbol con la orden que dé su aviso",
+    "{tree} learned its budget: {n} account(s) between {lo} and {hi} files per window; any other account, {floor}":
+        "{tree} aprendió su presupuesto: {n} cuenta(s) entre {lo} y {hi} ficheros por ventana; cualquier otra, {floor}",
+    "for your records: from now on it does not rise by itself; arx doctor shows it":
+        "para que conste: desde ahora no sube solo; arx doctor lo enseña",
+    "with the window of {person} open, its session changed {n} files of {tree}":
+        "con la ventana de {person} abierta, su sesión cambió {n} ficheros de {tree}",
+    "for your records: an Arx account window lifts the budget for its session":
+        "para que conste: la ventana de una cuenta de Arx levanta el presupuesto para su sesión",
+    "valuable trees' budgets sealed: {n} tree(s)":
+        "presupuestos de los árboles valiosos sellados: {n} árbol(es)",
+    "valuable trees' budgets":
+        "presupuestos de los árboles valiosos",
+    "no valuable trees configured (kernel.valuable)":
+        "sin árboles valiosos configurados (kernel.valuable)",
+    "{tree}: its own budget, {n}":
+        "{tree}: su propio presupuesto, {n}",
+    "{tree}: learning, day {d} of {of} (ceiling {c})":
+        "{tree}: aprendiendo, día {d} de {of} (techo {c})",
+    "{tree}: fixed at up to {n} ({a} account(s); any other, {floor})":
+        "{tree}: fijado en hasta {n} ({a} cuenta(s); cualquier otra, {floor})",
+    "{tree}: starts learning when the service takes it":
+        "{tree}: empieza a aprender cuando lo tome el servicio",
+    "{p} is not a valuable tree (kernel.valuable.trees)":
+        "{p} no es un árbol valioso (kernel.valuable.trees)",
+    "{v} is not a number (or auto)":
+        "{v} no es un número (ni auto)",
+    "{p} already has that budget":
+        "{p} ya tiene ese presupuesto",
+    "budget of the valuable tree {p}: {old} → {new} (by {by})":
+        "presupuesto del árbol valioso {p}: {old} → {new} (por {by})",
+    "learned":
+        "aprendido",
+    "✓ {p}: {v}. The service takes it within a minute":
+        "✓ {p}: {v}. El servicio lo toma en menos de un minuto",
+    "back to the learned budget":
+        "vuelve a lo aprendido",
+    "a valuable tree's own budget, or auto for the learned one":
+        "el presupuesto propio de un árbol valioso, o auto para el aprendido",
     "no snapshots of {tree}: {why}":
         "sin instantáneas de {tree}: {why}",
     "the brake still limits a wiper; to keep the state from before an attack, put this folder on a btrfs subvolume or a ZFS dataset":
@@ -10880,6 +11032,42 @@ ES = {
         "la IP {ip} ya tiene una regla tuya en ufw: se deja como está",
     "this address already has a rule of yours in ufw for SSH: left as it is":
         "esta dirección ya tiene una regla tuya de ufw para SSH: se deja como está",
+    'the test process could not be started: {error}':
+        'el proceso de prueba no se pudo lanzar: {error}',
+    'the test process could not load the copy of the library: a noexec mount or a missing dependency':
+        'el proceso de prueba no pudo cargar la copia de la biblioteca: un montaje noexec o una dependencia que falta',
+    'the kernel did not let the test process set its system call filter':
+        'el núcleo no dejó al proceso de prueba poner su filtro de llamadas',
+    'the probe could not be put on the copy of the library: {error}':
+        'la sonda no se pudo poner en la copia de la biblioteca: {error}',
+    'the test process ended with code {code}':
+        'el proceso de prueba terminó con el código {code}',
+    'it could not be tested whether this kernel ({kernel}) lets a process with a system call filter return from a probe ({reason}): Arx puts none until it can':
+        'queda sin probar si este núcleo ({kernel}) deja volver de una sonda a un proceso con filtro de llamadas ({reason}): Arx no pone ninguna hasta poder probarlo',
+    'without BTF, a refusal counts only while its smbd is still alive with that connection':
+        'sin BTF, un rechazo solo cuenta mientras su smbd sigue vivo con esa conexión',
+    "Samba's refusals are not counted inside smbd: its main process ({pid}) is not trusted: {why}":
+        'los rechazos de Samba no se cuentan dentro de smbd: su proceso principal ({pid}) no es de fiar: {why}',
+    'it is not from any package':
+        'no es de ningún paquete',
+    'its package is not verified yet':
+        'su paquete aún no está verificado',
+    'it cannot be proven intact':
+        'no se puede probar que esté intacto',
+    'started with {var} in its environment':
+        'arrancado con {var} en su entorno',
+    'traced by process {tracer}':
+        'trazado por el proceso {tracer}',
+    'executable memory that is not a file ({range})':
+        'memoria ejecutable que no es de un fichero ({range})',
+    'code from a memory file ({path})':
+        'código de un fichero en memoria ({path})',
+    'its executable {path}: {state}':
+        'su ejecutable {path}: {state}',
+    'the library {path}: {state}':
+        'la biblioteca {path}: {state}',
+    'nothing counts while the main smbd is not trusted: {why}':
+        'no cuenta nada mientras el smbd principal no sea de fiar: {why}',
     "wait until the gate has the TPM users of now (dpkg runs it after each operation)":
         "espera a que el gate tenga los usuarios del TPM de ahora (lo ejecuta dpkg al terminar cada operación)",
     "arx: the gate did not confirm the TPM users of now in time; it keeps checking":
@@ -10900,6 +11088,60 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    'its {what} cannot be read ({error})':
+        'no se puede leer su {what} ({error})',
+    'its package does not match what its distribution signed':
+        'su paquete no es el que firmó su distribución',
+    'uses a file replaced on disk that Arx had not verified ({path})':
+        'usa un fichero sustituido en disco que Arx no había verificado ({path})',
+    'library updated on disk, restart smbd ({path})':
+        'biblioteca actualizada en disco, reinicia smbd ({path})',
+    'smbd ({pid}) still uses libraries that were updated on disk: {why}':
+        'smbd ({pid}) sigue usando bibliotecas que se actualizaron en disco: {why}',
+    "it keeps counting Samba's refusals inside smbd; restarting smbd loads the new version":
+        'sigue contando los rechazos de Samba dentro de smbd; al reiniciar smbd carga la versión nueva',
+    'checking the main smbd takes {ms} ms per sweep':
+        'comprobar el smbd principal cuesta {ms} ms por barrido',
+    "Samba's refusals are not counted inside smbd until Arx verifies the packages of what smbd ({pid}) loads: {why}":
+        'los rechazos de Samba no se cuentan dentro de smbd hasta que Arx verifique los paquetes de lo que carga smbd ({pid}): {why}',
+    'after an update, the new libraries are verified against their signed packages first':
+        'tras una actualización, las bibliotecas nuevas se verifican antes contra sus paquetes firmados',
+    "Samba's refusals are not counted inside smbd: Arx cannot read what smbd ({pid}) loads: {why}":
+        'los rechazos de Samba no se cuentan dentro de smbd: Arx no puede leer lo que carga smbd ({pid}): {why}',
+    'a security profile (such as AppArmor) for smbd that does not let root read its /proc':
+        'un perfil de seguridad (como AppArmor) para smbd que no deja a root leer su /proc',
+    'without the bpf LSM active, a change to smbd between two sweeps is not seen ({why})':
+        'sin el LSM bpf activo, un cambio en smbd entre dos barridos no se ve ({why})',
+    'its code in memory was rewritten ({path}, {kb} kB): restart smbd':
+        'su código en memoria fue reescrito ({path}, {kb} kB): reinicia smbd',
+    '{who} opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): nothing counts until smbd restarts':
+        '{who} lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): no cuenta nada hasta que se reinicie smbd',
+    '{who} opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): its refusals do not count while it lives':
+        '{who} lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): sus rechazos no cuentan mientras viva',
+    '{comm} ({by}, {exe})':
+        '{comm} ({by}, {exe})',
+    'it already exited':
+        'ya salió',
+    'the map of touched smbd processes was full and {n} marks were lost: nothing counts until smbd restarts':
+        'el mapa de procesos smbd tocados se llenó y se perdieron {n} marcas: no cuenta nada hasta que se reinicie smbd',
+    "the map of processes opened to read or change their memory is full of root processes of {path}: {n} of their marks did not fit; Samba's count does not change":
+        'el mapa de procesos abiertos para leer o cambiar su memoria está lleno de procesos de root de {path}: {n} de sus marcas no cupieron; la cuenta de Samba no cambia',
+    "the map of processes opened to read or change their memory is full: {n} marks did not fit, nor did their cgroups; Samba's count does not change":
+        'el mapa de procesos abiertos para leer o cambiar su memoria está lleno: no cupieron {n} marcas, ni sus cgroups; la cuenta de Samba no cambia',
+    'something opened the memory of many root processes (ptrace or /proc/<pid>/mem), and they are not smbd; look at what runs there':
+        'algo abrió la memoria de muchos procesos de root (ptrace o /proc/<pid>/mem), y no son smbd; mira qué corre ahí',
+    'the record of touched smbd processes from before Arx restarted is missing or does not match: nothing counts until smbd restarts':
+        'el registro de procesos smbd tocados de antes de reiniciarse Arx falta o no casa: no cuenta nada hasta que se reinicie smbd',
+    '{n} more child smbd processes were opened to read or change their memory in the last hour (besides {cap} already said): {pids}':
+        'otros {n} smbd hijos se abrieron para leer o cambiar su memoria en la última hora (además de los {cap} ya avisados): {pids}',
+    'so many in an hour is not someone looking at one process: restart smbd':
+        'tantos en una hora no es alguien mirando un proceso: reinicia smbd',
+    'a child smbd ({pid}) was opened to read or change its memory: {why}':
+        'un smbd hijo ({pid}) se abrió para leer o cambiar su memoria: {why}',
+    'code injected into the smbd that serves a connection could count refusals for anyone; its refusals do not count while it lives':
+        'código inyectado en el smbd que atiende una conexión podría contar rechazos para cualquiera; sus rechazos no cuentan mientras viva',
+    'a main smbd started with an injected library, traced, or running code that is not from its packages could make its children count refusals for anyone; restart smbd':
+        'un smbd principal arrancado con una biblioteca inyectada, trazado o con código que no es de sus paquetes podría hacer que sus hijos contasen rechazos para cualquiera; reinicia smbd',
     "{c} no longer acts as the account {name}":
         "{c} ya no actúa como la cuenta {name}",
     "{c} no longer acts as the account {name}.":
@@ -11120,13 +11362,12 @@ ES = {
         "vez/veces): Arx mantiene los que declara su unidad",
     "to change the limits of Arx's units: arx protect limits (with an Arx account)":
         "para cambiar los topes de las unidades de Arx: arx protect limits (con una cuenta de Arx)",
-    "the limits of the slice above Arx's units were below what Arx needs ({what}): put back":
-        "los topes del slice de encima de las unidades de Arx estaban por debajo de lo que necesita Arx ({what}): "
-        "repuestos",
-    "a lower limit on the slice above (systemctl set-property system.slice) slows Arx down as much as one on its own "
-    "unit: look at who changed it":
-        "un tope más bajo en el slice de encima (systemctl set-property system.slice) frena a Arx tanto como uno en su "
-        "propia unidad: mira quién lo cambió",
+    "someone put limits on Arx's slice ({what}): taken off":
+        "alguien puso topes al slice de Arx ({what}): quitados",
+    "a limit on Arx's slice (systemctl set-property arx.slice) slows Arx down as much as one on its own unit: look at "
+    "who changed it":
+        "un tope en el slice de Arx (systemctl set-property arx.slice) frena a Arx tanto como uno en su propia unidad: "
+        "mira quién lo cambió",
     "the memory and task limits of Arx's units; to change them, an account with configure":
         "los topes de memoria y de tareas de las unidades de Arx; para cambiarlos, una cuenta con configure",
     "arx, arx-gate or arx-dnsearly":
