@@ -183,7 +183,7 @@ def _apply(label: str, name: str, error: BaseException | None) -> None:
                 return
             d["ok"] = int(d.get("ok") or 0) + 1
             d["ok_since"] = d.get("ok_since") or now
-            if d["ok"] < DETECTOR_OK_AFTER or now - d["ok_since"] < DETECTOR_OK_S:
+            if d["ok"] < DETECTOR_OK_AFTER or now - d["ok_since"] < DETECTOR_OK_S:   # con la pared atrás: aún sin probar
                 return
             n, since = d["fails_episode"], d["since"]
             d.update(alerted=False, since=None, error=None, ok=0, ok_since=None, fails_episode=0, window=[])
@@ -370,7 +370,7 @@ def check_sensors(now: float | None = None) -> None:
         if now < s["next_try"]:
             s["state"] = "down" if s["down"] else "restarting"
             continue
-        s["fails"] = [t for t in s["fails"] if now - t < SENSOR_FAILS_WINDOW_S] + [now]
+        s["fails"] = [t for t in s["fails"] if now - t < SENSOR_FAILS_WINDOW_S] + [now]   # la pared atrás no borra fallos
         s["restarts"] += 1
         try:
             ok = bool(s["restart"]())

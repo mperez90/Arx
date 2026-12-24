@@ -4947,7 +4947,7 @@ def health_findings() -> list[dict]:
     if st.get("unavailable") or not st.get("ran"):
         return []   # este host no lo admite, o aún no arrancó nunca: no se da por caído lo que nunca pudo correr
     at = st.get("at")
-    if isinstance(at, (int, float)) and time.time() - at < 150:
+    if isinstance(at, (int, float)) and 0 <= time.time() - at < 150:   # C2-3: con la pared atrás, no calla
         return []   # recién reiniciado (actualización, avalancha apagada): un barrido de margen
     return [{"kind": "sensor_loss", "sev": "high", "fp_key": "sensor_loss|arx-gate",
              "detail": tr("arx-gate is not running: sensitive-file reads are only noticed (not held) and exec prevention "

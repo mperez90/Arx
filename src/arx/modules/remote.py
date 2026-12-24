@@ -40,7 +40,7 @@ import subprocess
 import sys
 import time
 
-from arx import config, runcmd
+from arx import config, obstime, runcmd
 from arx.i18n import tr
 from arx.textio import textlines
 
@@ -171,6 +171,21 @@ def add_device(name: str, key_line: str, trusted: bool = False, breakglass: bool
     return True, did
 
 
+def _within_wrong_window(t, now: float) -> bool:
+    """C2-4: ¿cuenta aún esa palabra incorrecta? Por el tiempo que Arx ha visto pasar (obstime): adelantar la pared no
+    vacía la cuenta. Una de antes de esto (solo la hora de pared), o de otra época: con la pared, y la pared atrás no la
+    quita (cuenta)."""
+    if isinstance(t, dict):
+        e = obstime.elapsed(t.get("o"))
+        if e is not None:
+            return e < WRONG_WORDS_WINDOW_S
+        t = t.get("w")
+    try:
+        return now - float(t) < WRONG_WORDS_WINDOW_S
+    except (TypeError, ValueError):
+        return False
+
+
 def _wrong_word(did: str, now: float | None = None) -> bool:
     """Apunta una palabra incorrecta de ese equipo; True si con esta queda desactivado."""
     now = time.time() if now is None else now
@@ -179,7 +194,8 @@ def _wrong_word(did: str, now: float | None = None) -> bool:
         dev = d["devices"].get(did)
         if not dev:
             return False
-        recent = [t for t in dev.get("wrong_words") or [] if now - float(t) < WRONG_WORDS_WINDOW_S] + [now]
+        recent = [t for t in dev.get("wrong_words") or [] if _within_wrong_window(t, now)] + \
+            [{"w": now, "o": obstime.mark()}]
         dev["wrong_words"] = recent[-10:]
         disabled = len(recent) >= WRONG_WORDS_MAX
         if disabled:

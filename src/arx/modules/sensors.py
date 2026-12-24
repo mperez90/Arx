@@ -2114,7 +2114,7 @@ def campaign_findings(slow: dict, win: dict, batch_ips: list, now: float, own: s
         s = slow.get(ip)
         if not isinstance(s, dict) or ip in own or (win.get(ip) or {}).get("fired") or _slow_reasons(s):
             continue   # lo de su umbral ya lo avisa la ráfaga o lo lento
-        if s.get("fired") and now - float(s["fired"]) < SLOW_REFIRE_S:
+        if s.get("fired") and 0 <= now - float(s["fired"]) < SLOW_REFIRE_S:   # C2-3: la pared atrás no lo calla
             continue
         if not _campaign_member(s, st["common"]):
             continue
@@ -3140,7 +3140,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             continue   # su ráfaga se acaba de avisar (la respuesta va con ella), o ya está bloqueada: no se avisa dos veces
         # R1: si su ráfaga no se bloqueó (un origen conocido, el techo lleno), lo lento la sigue mirando
         reasons = _slow_reasons(s)
-        if not reasons or (s.get("fired") and now - float(s["fired"]) < SLOW_REFIRE_S):
+        if not reasons or (s.get("fired") and 0 <= now - float(s["fired"]) < SLOW_REFIRE_S):
             continue
         s["fired"] = now
         own = own if own is not None else _own_addresses()

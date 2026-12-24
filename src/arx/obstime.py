@@ -72,6 +72,43 @@ def boot_now() -> float:
     return _readings()[1]
 
 
+def stamp(seconds: float, persist: bool = True) -> dict:
+    """C2: un plazo de `seconds` con los relojes que no mueve la pared: CLOCK_BOOTTIME de este arranque («b», con su
+    identificador «bid») y, con `persist` (lo que se guarda en disco), el tiempo observado («o», para después de un
+    reinicio). Va en el dict del plazo («plazo»). Lo que vive solo en la memoria de un proceso no necesita «o»."""
+    bid = _readings()[2]
+    return {"b": round(boot_now() + float(seconds), 3), "bid": bid, **({"o": mark(seconds)} if persist else {})}
+
+
+def left(st) -> float | None:
+    """Los segundos que le quedan a un plazo de stamp(): del mismo arranque, por CLOCK_BOOTTIME; de otro, por el tiempo
+    observado; None si no se sabe (y entonces no se da por vivo)."""
+    if not isinstance(st, dict):
+        return None
+    if st.get("bid") == _readings()[2] and isinstance(st.get("b"), (int, float)):
+        return float(st["b"]) - boot_now()
+    return remaining(st.get("o"))
+
+
+def alive(d, key: str = "until", ttl_max: float | None = None, now: float | None = None) -> bool:
+    """¿Sigue el plazo de ese dict? Con su marca («plazo»), solo lo que dicen los relojes que no mueve la pared. Sin ella
+    (escrito antes de esto), con la pared, pero nunca antes de que empezara («at») ni más de `ttl_max` por delante."""
+    if not isinstance(d, dict):
+        return False
+    if isinstance(d.get("plazo"), dict):
+        x = left(d["plazo"])
+        return x is not None and x > 0 and (ttl_max is None or x <= ttl_max)
+    now = time.time() if now is None else now
+    try:
+        until = float(d.get(key) or 0.0)
+        at = float(d["at"]) if d.get("at") is not None else None
+    except (TypeError, ValueError):
+        return False
+    if until <= now or (at is not None and now < at):
+        return False
+    return ttl_max is None or until - now <= ttl_max
+
+
 def _path():
     return config.state_dir() / STATE
 

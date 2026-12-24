@@ -78,11 +78,15 @@ class Permits(unittest.TestCase):
         now = time.time()
         up.issue("remove", None, self.creds, cfg={}, now=now)
         self.assertTrue(up.check("remove", now=now + 60)[0])
-        self.assertFalse(up.check("remove", now=now + up.TTL_S + 1)[0])
+        from arx import obstime
+        w, b, bid = obstime._readings()
+        with mock.patch.object(obstime, "_readings", lambda: (w + up.TTL_S + 1, b + up.TTL_S + 1, bid)):
+            self.assertFalse(up.check("remove", now=now + up.TTL_S + 1)[0])      # por el reloj que no mueve la pared
         p = json.load(open(up._path()))
         p["until"] = now + 10 * 86400
+        p["plazo"]["b"] = b + 10 * 86400                     # alargarlo a mano: la firma ya no casa
         config.write_json(up._path(), p)
-        self.assertFalse(up.check("remove", now=now + up.TTL_S + 1)[0])
+        self.assertFalse(up.check("remove", now=now + 60)[0])
 
     def test_no_permit_to_go_forward(self):
         self.assertFalse(up.issue("downgrade", "0.1.0", self.creds, cfg={})[0])

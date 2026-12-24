@@ -746,6 +746,7 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.assertTrue(self.downgrade_to("0.1.1")[0])
         self.assertEqual(accounts.load()["accounts"]["mperez"]["pw"]["n"], accounts.LEGACY_SCRYPT_N)
         self.k.permits["downgrade"]["until"] = time.time() - 1
+        self.k.permits["downgrade"]["plazo"] = __import__("arx.obstime", fromlist=["x"]).stamp(-1, persist=False)
         self.assertEqual(self.login("mperez", KEY), "mperez")
         self.assertEqual(accounts.load()["accounts"]["mperez"]["pw"]["n"], accounts.SCRYPT_N)
 
@@ -753,6 +754,7 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.held_and_scrubbed()
         self.assertTrue(self.downgrade_to("0.1.1")[0])
         self.k.permits["downgrade"]["until"] = time.time() - 1
+        self.k.permits["downgrade"]["plazo"] = __import__("arx.obstime", fromlist=["x"]).stamp(-1, persist=False)
         with self.as_guardian():
             selfprotect.gate_restart_findings(self.ask({"op": "status"}))
         self.assertEqual(disk_secrets(), {})

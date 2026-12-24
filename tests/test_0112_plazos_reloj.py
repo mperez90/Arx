@@ -23,8 +23,9 @@ DAY = 86400.0
 class _Clocks(unittest.TestCase):
     def setUp(self):
         self.wall, self.boot = 1_800_000_000.0, 1000.0
+        # la pared, CLOCK_BOOTTIME y el arranque, de la prueba (sin /proc, el identificador sale de la pared)
         for p in (mock.patch.object(selfprotect.time, "time", lambda: self.wall),
-                  mock.patch.object(obstime, "boot_now", lambda: self.boot)):
+                  mock.patch.object(obstime, "_readings", lambda: (self.wall, self.boot, "arranque-1"))):
             p.start()
             self.addCleanup(p.stop)
         self.k = selfprotect.Keeper.__new__(selfprotect.Keeper)
@@ -81,6 +82,68 @@ class TheKernelWindowIsClosedWhenItEnds(_Clocks):
         self.boot += 61
         self.k._close_ended_windows()
         self.assertEqual(synced, [0.0])
+
+
+class StampedDeadlines(_Clocks):
+    """obstime.stamp/alive: what the gate keeps in memory (permits, passes, confirmations) and what goes to disk (an
+    upgrade permit) lasts what it was given, whatever the wall clock does."""
+
+    def test_neither_back_nor_forward(self):
+        d = {"until": self.wall + 120, "plazo": obstime.stamp(120, persist=False)}
+        self.wall -= DAY
+        self.boot += 60
+        self.assertTrue(obstime.alive(d, ttl_max=120))
+        self.wall += 2 * DAY
+        self.assertTrue(obstime.alive(d, ttl_max=120))
+        self.boot += 61
+        self.wall -= 2 * DAY
+        self.assertFalse(obstime.alive(d, ttl_max=120))
+
+    def test_without_a_stamp_the_wall_only_within_what_could_be_given(self):
+        d = {"at": self.wall, "until": self.wall + 120}
+        self.assertTrue(obstime.alive(d, ttl_max=120, now=self.wall))
+        self.assertFalse(obstime.alive(d, ttl_max=120, now=self.wall - 1))      # antes de empezar
+        self.assertFalse(obstime.alive({"until": self.wall + DAY}, ttl_max=120, now=self.wall))
+
+    def test_the_gates_permit_and_pass(self):
+        k = self.k
+        k.permits = {"remove": {"until": self.wall + 900, "plazo": obstime.stamp(900, persist=False)}}
+        self.wall -= DAY
+        self.assertTrue(obstime.alive(k.permits["remove"], ttl_max=selfprotect.PERMIT_TTL_S))
+        self.boot += 901
+        self.assertFalse(obstime.alive(k.permits["remove"], ttl_max=selfprotect.PERMIT_TTL_S))
+
+
+class RecentIsNeverInTheFuture(_Clocks):
+    """C2-3: what "was said a moment ago" is never so because the wall clock went back."""
+
+    def test_the_witness_sees_a_hung_guardian_whatever_the_wall(self):
+        from arx.modules import witness
+        with mock.patch.dict(witness._guard, {"last_sweep": self.wall, "last_sweep_b": self.boot}):
+            self.assertTrue(witness.guard_fresh(stale=30))
+            self.boot += 31
+            self.wall -= DAY
+            self.assertFalse(witness.guard_fresh(stale=30))
+            self.boot -= 31
+            self.wall += 2 * DAY                                    # adelantar la pared no lo da por colgado
+            self.assertTrue(witness.guard_fresh(stale=30))
+
+    def test_a_relay_beat_from_the_future_is_said(self):
+        self.assertFalse(0 <= self.wall - (self.wall + 50) <= selfprotect.RELAY_STALE_S)
+
+
+class CountingWindowsDoNotRestart(unittest.TestCase):
+    """C2-4: moving the wall clock forward does not empty a count of failures (remote's wrong words)."""
+
+    def test_wrong_words_keep_counting(self):
+        from arx.modules import remote
+        wall, obs = 1_800_000_000.0, 100.0
+        with mock.patch.object(obstime, "now", lambda *a, **k: ("e1", obs)):
+            t = {"w": wall, "o": obstime.mark()}
+            self.assertTrue(remote._within_wrong_window(t, wall + 10 * DAY))      # la pared adelantada: sigue
+        with mock.patch.object(obstime, "now", lambda *a, **k: ("e1", obs + remote.WRONG_WORDS_WINDOW_S + 1)):
+            self.assertFalse(remote._within_wrong_window(t, wall))               # lo visto pasar: ya no
+        self.assertTrue(remote._within_wrong_window(wall, wall - DAY))           # una de antes, con la pared atrás
 
 
 class ThePauseFollowsObservedTime(unittest.TestCase):
