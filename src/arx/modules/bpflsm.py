@@ -2721,8 +2721,12 @@ def current_ident(off: dict, at: int, task_btf: bool = False) -> list:
     if task_btf:
         out += [call(HELPER_CURRENT_TASK_BTF),
                 ldx_dw(1, 0, off["group_leader"]),
-                insn(0x15, 1, 0, 1, 0),                # sin líder (el verificador puede darlo por nulo): 0
-                ldx_dw(1, 1, off["start"])]            # su comienzo, en ns
+                # sin líder (un núcleo que lo dé por anulable): 0. En esa rama, uno que no lo da por anulable lo
+                # deja como puntero: el 0 se pone a mano (si no, «pointer arithmetic prohibited» en el div de abajo)
+                insn(0x15, 1, 0, 2, 0),
+                ldx_dw(1, 1, off["start"]),            # su comienzo, en ns
+                insn(0x05, 0, 0, 1, 0),
+                mov_imm(1, 0)]
     else:
         out += [call(HELPER_CURRENT_TASK),
                 mov_reg(3, 0), add_imm(3, off["group_leader"]),
