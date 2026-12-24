@@ -220,7 +220,9 @@ class Days(unittest.TestCase):
         self.assertEqual(self.day(11, {(0, 8, S3): (30 * GB, range(2, 4))}, subjects=subs), [])
 
     def test_arx_own_traffic_is_not_counted(self):
-        self.assertEqual(self.day(0, {(0, 10, C2): (30 * GB, range(24))}), [])
+        from arx.modules import selfprotect
+        with mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"):
+            self.assertEqual(self.day(0, {(0, 10, C2): (30 * GB, range(24))}), [])
         self.assertEqual(egressbook.part("days"), {})
 
     def test_the_measure_keeps_when_each_threshold_was_crossed(self):
