@@ -144,7 +144,9 @@ class WhatIsNotCopiedIsSaid(_Base):
         def full(*a):
             raise sqlite3.OperationalError("database or disk is full")
         with mock.patch.object(recovery._IndexWriter, "add", full):
-            self.assertEqual(recovery.take(self.b, 1_000_000.0, {}), (None, "OperationalError"))
+            name, why = recovery.take(self.b, 1_000_000.0, {})
+        self.assertIsNone(name)
+        self.assertEqual(why, "la copia no se pudo escribir en el disco (OperationalError)")
 
 
 class WhatACutCopyLeft(_Base):
@@ -336,7 +338,7 @@ class TheBudget(_Base):
             self.assertIsNone(recovery._store_bytes(pathlib.Path(self.base())))
             name, why = recovery.copy_version(self.b, "arx-20261224T010000", {})
         self.assertIsNone(name)
-        self.assertIn("no se pudo contar lo que ya ocupan las copias", why)
+        self.assertIn("lo que ya ocupan las copias no se pudo contar", why)
 
 
 class WhatTheCopiesTakeUp(_Base):

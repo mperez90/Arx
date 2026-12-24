@@ -28,6 +28,9 @@ AGAIN = {("modules/filewatch.py", "_listen"): ("modules/guard.py", "_quietly(fil
          ("modules/intel.py", "_work"): ("modules/intel.py", "_worker[0].is_alive()"),
          ("modules/profile.py", "_investigate_work"): ("modules/profile.py", "_investigate_worker[0].is_alive()"),
          ("modules/trust.py", "_work"): ("modules/trust.py", "_worker[0].is_alive()"),
+         # sin él, el gate no da su latido y systemd lo arranca otra vez
+         ("modules/gate.py", "threads_vigil"): ("modules/gate.py", "not _giving_up[\"done\"] and _vigil_ok()"),
+         ("modules/gaterounds.py", "_run"): ("modules/gate.py", "g.rounds.check()"),   # otro sigue con sus repasos
          ("modules/guard.py", "loop"): ("modules/guard.py", "_memory_restart(cfg, act)")}   # la última vuelta: reinicia el guardián
 
 

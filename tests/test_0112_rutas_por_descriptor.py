@@ -29,9 +29,7 @@ CHANGES = {"os.unlink", "os.remove", "os.rename", "os.replace", "os.rmdir", "os.
 IN_HOMES = ("modules/ransomcanary.py", "modules/canaryecho.py", "modules/ransomware.py", "modules/webroots.py",
             "modules/webrce.py", "modules/response/quarantine.py", "modules/response/actuators.py")
 
-INSIDE = {
-    ("modules/privwatch.py", "_same_file"): "compara el inodo que corre con el de su ruta, que da el núcleo sin enlaces",
-}
+INSIDE: dict = {}
 OF_A_PROCESS = {
     ("modules/guard.py", "_closed_listeners"): "el proceso ya cerró: no queda qué mirar",
     ("modules/kshield.py", "engine_runtimes"): "mira ficheros de este servidor y guarda la clave de cada uno, no de un proceso",
@@ -43,7 +41,6 @@ OF_A_PROCESS = {
     ("modules/vitals.py", "kubelet_package_file"): "una ruta; del proceso responde _real_kubelet",
 }
 CHANGED_BY_PATH = {
-    ("modules/canaryecho.py", "_write_keyring"): "el estado de Arx",
     ("modules/canaryecho.py", "_reset_for_clone"): "el estado de Arx",
     ("modules/response/quarantine.py", "_make_room"): "el almacén de la cuarentena, solo de root",
     ("modules/response/quarantine.py", "_keep"): "el almacén de la cuarentena, solo de root",
@@ -51,7 +48,6 @@ CHANGED_BY_PATH = {
     ("modules/response/quarantine.py", "forget_quarantined"): "el almacén de la cuarentena, solo de root",
     ("modules/response/quarantine.py", "restore_quarantined"): "el almacén de la cuarentena, solo de root",
     ("modules/response/quarantine.py", "_drop_empty_quarantine"): "el almacén de la cuarentena, solo de root",
-    ("modules/response/actuators.py", "_flood_response"): "/proc/sys, del núcleo",
 }
 
 
