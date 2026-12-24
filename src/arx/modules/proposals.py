@@ -140,7 +140,7 @@ _NEVER_NORMALIZE = ("login_users", "login_known", "uid0_account", "suid_new", "i
 _BEHAVIOR_SETS = ("outbound_sweepers", "ssh_out", "ssh_lateral", "ssh_tunnels", "beacons", "dns_tunnel", "doh_clients",
                   "imds_access", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
                   "root_unexplained", "remote_agents", "cpu_heavy", "bulk_writers", "sensor_busy",
-                  "egress_lasting", "egress_volume", "net_tunnels", "learned_odd", "gate_habit")
+                  "egress_lasting", "egress_volume", "net_tunnels", "raw_sockets", "learned_odd", "gate_habit")
 _MALWARE_PLACES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/run/shm/", "/run/lock/", "/var/crash/",
                    "/dev/mqueue/", "/var/lib/php/sessions/")
 _USER_UNIT_RE = re.compile(r"^user(?:-runtime-dir)?@(\d+)\.service$")

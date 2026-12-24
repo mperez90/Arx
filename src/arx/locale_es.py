@@ -11359,6 +11359,14 @@ ES = {
     ", held by {program}": ", abierto por {program}",
     ", made by {unit}": ", creado por {unit}",
     "UDP destinations": "destinos por UDP",
+    "{who} has a socket that writes its own packets ({kinds}), opened by {program}":
+        "{who} tiene un socket que escribe sus propios paquetes ({kinds}), abierto por {program}",
+    "what goes out through it is not a connection that can be counted. A sniffer or a hidden channel looks like this, and so does a "
+    "network monitor: if it is yours, arx accept":
+        "lo que sale por él no es una conexión que se pueda contar. Un programa que captura tráfico o un canal oculto se ven así, y también "
+        "un monitor de red: si es tuyo, arx accept",
+    "few services need one: check what opened it and whether it came with an update":
+        "pocos servicios necesitan uno: mira qué lo abrió y si llegó con una actualización",
     "the containers of the network {name}": "los contenedores de la red {name}",
     "the tunnel {name}": "el túnel {name}",
     "what goes through it has no account behind it, and the machine at the other end decides where it goes. A VPN, a cluster network or a "

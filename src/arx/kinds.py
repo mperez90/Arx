@@ -290,6 +290,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.3: una interfaz que lleva el tráfico a otra máquina, o un extremo suyo que no estaba
     "net_tunnel": (0, N_("log and alert"), True,
                    N_("a VPN or a link between sites is normal when somebody set it up: check who did and where it goes")),
+    # 0.1.3: un servicio o un contenedor con un socket de paquete o crudo que no tenía
+    "raw_socket": (0, N_("log and alert"), True,
+                   N_("few services need one: check what opened it and whether it came with an update")),
     # lo aprendido, vuelto a mirar: contra las vacunas y la reputación cada día, y un resumen al terminar de aprender
     "learned_bad": (0, N_("log and alert"), True,
                     N_("a shared address can carry other people's reputation: look at what opens the connection")),

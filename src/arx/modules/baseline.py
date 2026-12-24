@@ -876,7 +876,7 @@ COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_cli
                 "container_risky", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
                 "ssh_tunnels", "sensor_busy", "egress_lasting", "egress_volume", "learned_odd")
 # 0.1.2 · interruptores: lo que calla la auditoría y lo que actúa antes que el cortafuegos
-GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels")
+GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels", "raw_sockets")
 
 
 _seal_sig: list = [None]
