@@ -561,7 +561,7 @@ class TheStateFile(Base):
                                    "health_findings": {"ran"}, "status": set()})
         here = Path(gate.__file__).parents[1]
         self.assertEqual({str(p.relative_to(here)) for p in here.rglob("*.py") if '"gate_state.json"' in p.read_text(encoding="utf-8")},
-                         {"cli.py", "statefile.py", "modules/gate.py"})     # cli, para enseñarlo
+                         {"cli.py", "statefile.py", "modules/gate.py", "modules/doctor.py"})     # cli y doctor, para enseñarlo
         for name in ("Apart", "Breaks"):                        # y a ninguno de los dos le llega de ahí
             calls = [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Call) and
                      ast.unparse(n.func).rsplit(".", 1)[-1] == name]
