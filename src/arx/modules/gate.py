@@ -3878,7 +3878,15 @@ def _stop_policy(g: Gate, keeper) -> None:
     sigue. SIGINT sigue parando (lo manda solo quien tiene el gate en primer plano)."""
     from arx.modules import selfprotect
 
-    def leave(_why) -> None:
+    def leave(why) -> None:
+        if why == "unlocked":
+            # la ventana de una cuenta es de ESTE gate: el que arranque no la hereda (lo dice al arrancar)
+            try:
+                os.makedirs(os.path.dirname(WINDOW_LOST), exist_ok=True)
+                with open(WINDOW_LOST, "w", encoding="ascii", newline="\n") as f:
+                    f.write("1\n")
+            except OSError as _err:
+                vitals.counted("gate._stop_policy.leave", _err)
         if getattr(g.stop, "at", 0) is None:
             g.stop.at = time.monotonic()
         g.stop_signal = signal.SIGTERM
@@ -3894,6 +3902,20 @@ def _stop_policy(g: Gate, keeper) -> None:
         g.stop_policy = policy
     except Exception as _err:  # noqa: BLE001 - sin política, el SIGTERM para como antes (_stop_on_signals)
         vitals.swallowed("gate._stop_policy", _err)
+
+
+WINDOW_LOST = "/run/arx/gate-window-lost"
+
+
+def _say_window_lost() -> None:
+    """El gate que arranca tras irse el de antes dentro de la ventana de una cuenta: esa ventana no pasa a este (por
+    seguridad), y se dice en su diario. La marca solo pone la línea: no decide nada."""
+    try:
+        os.unlink(WINDOW_LOST)
+    except OSError:
+        return
+    print(tr("▸ gate: the window an account opened was the previous gate's; it closed with this restart (to stop or "
+             "restart Arx again, open it again:  arx protect unlock)"), flush=True)
 
 
 def _take_stop_signal(g) -> bool:
@@ -4439,8 +4461,10 @@ def _run_service(cfg: dict | None = None) -> int:
         return 1
     from arx.modules import provenance, selfprofile, selfprotect
     _vigil.update(thread=None, stop=threading.Event())   # el vigilante de este gate, nuevo
+    _say_window_lost()
     other = selfprotect.other_gate()
-    if other is not None:   # antes de abrir nada: el que ya está sigue con todo lo suyo
+    if other is not None:   # antes de abrir nada: el que ya está sigue con todo lo suyo; este espera a que se vaya
+        selfprotect.standby(other, "gate", _sd_notify)   # no vuelve: exec cuando el otro se va
         return _gate_taken(other)
     with contextlib.suppress(Exception):    # gate-vuelve (3): volvió tras una parada con la ventana
         back = selfprotect.window_return_event()

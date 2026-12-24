@@ -97,12 +97,16 @@ class TheGateSignsHeartbeats(_Signed):
     def test_a_beat_that_is_not_the_callers_is_not_signed(self):
         cases = {"pid": {**self.beat(), "pid": CLI}, "started": {**self.beat(), "started": 5.0},
                  "boot": {**self.beat(), "boot_id": "otro"}, "source": self.beat(source="cli"),
-                 "state": self.beat(state="stopped"), "agent": {**self.beat(), "agent": "0" * 32},
+                 "state": self.beat(state="frozen"), "agent": {**self.beat(), "agent": "0" * 32},
                  "hseq": {**self.beat(), "hseq": 0}, "entries": {**self.beat(), "entries": [1]}}
         for why, b in cases.items():
             r = self.sign(b)
             self.assertFalse(r["ok"], why)
             self.assertEqual(r["why"], why)
+
+    def test_the_guardian_gives_its_own_last_beat_as_it_leaves(self):
+        r = self.sign(self.beat(state="stopped", why="upgrade"))   # service.goodbye: ya no lo da su ExecStopPost
+        self.assertTrue(r["ok"], r)
 
     def test_what_only_the_gate_says_is_not_taken_from_the_caller(self):
         for extra in ({"removed": {"what": "remove"}}, {"signer": "gate"}):
@@ -676,7 +680,8 @@ class TheSetListsTheKeys(_Signed):
             self.assertEqual(len(got), len(gatesign.KEY_FILES))
             self.assertTrue(got <= self.k._extra_guard())
             calls = []
-            self.k.sec = mock.Mock(files=set(), set_files=lambda f: calls.append(set(f)), generation=None)
+            self.k.sec = mock.Mock(files=set(), set_files=lambda f, gen=None: calls.append(set(f)) or True,
+                                   generation=lambda: 0)
             self.k.totp_inode = None
             with mock.patch.object(selfprotect.Keeper, "_registered", lambda s: True):
                 self.k._sync_extra()
@@ -695,9 +700,13 @@ class TheSetListsTheKeys(_Signed):
             def set_who(self, who):
                 pass
 
-            def set_files(self, files):
+            def generation(self):
+                return 0
+
+            def set_files(self, files, gen=None):
                 self.calls.append(set(files))
                 self.files = set(files)
+                return True
         self.k.sec, self.k.totp_inode, self.k.totp_wait = Set(), None, False
         with mock.patch("arx.modules.bpflsm.file_generation", lambda fd: 7), \
                 mock.patch("arx.modules.bpflsm.kernel_dev_of", lambda fd, dev: dev), \
@@ -1327,9 +1336,11 @@ class AKeyThatReplacesAnotherGoesToANewFile(_Signed):
         sec = mock.Mock(files=set(files))
         sec.lists = lambda d, i: any((f[0], f[1]) == (d, i) for f in sec.files)
 
-        def set_files(fs):
+        def set_files(fs, gen=None):
             sec.files = set(fs)
+            return True
         sec.set_files = set_files
+        sec.generation = lambda: 0
         sec.add_file = lambda d, i, g=0: set_files(sec.files | {(d, i, g)})
         self.k.sec = sec
         for p in (mock.patch("arx.modules.bpflsm.file_generation", lambda fd: 0),

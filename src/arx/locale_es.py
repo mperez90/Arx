@@ -8295,6 +8295,20 @@ ES = {
         'añadida el {a} · {label}',
     'the console key needs 12 to 128 characters and cannot be one character repeated':
         'la clave de la consola necesita de 12 a 128 caracteres y no puede ser un mismo carácter repetido',
+    "DNS watch: took over from the instance that was still running":
+        "vigía del DNS: toma el relevo de la instancia que seguía en marcha",
+    "⚠ DNS watch: another process holds its lock and is not Arx's DNS watch":
+        "⚠ vigía del DNS: otro proceso tiene su cerrojo y no es el vigía del DNS de Arx",
+    "DNS watch: handed over to the new instance":
+        "vigía del DNS: relevo dado a la instancia nueva",
+    "arx: Arx did not get out of the way for this downgrade (the reason is above): nothing was replaced":
+        "arx: Arx no se apartó para esta bajada (el motivo está arriba): no se sustituyó nada",
+    "Arx's gate came back after another version or a removal authorized with an account's permit, and took the Arx accounts from /etc/arx; changed: {names}":
+        "el gate de Arx volvió tras otra versión o una retirada autorizadas con el permiso de una cuenta y tomó las cuentas de Arx de /etc/arx; cambiaron: {names}",
+    "Arx's gate came back after another version or a removal authorized with an account's permit, and took the Arx accounts from /etc/arx; none changed":
+        "el gate de Arx volvió tras otra versión o una retirada autorizadas con el permiso de una cuenta y tomó las cuentas de Arx de /etc/arx; no cambió ninguna",
+    "the other version could change them. If one of them is not yours, remove it:  sudo arx account remove <name>":
+        "la otra versión podía cambiarlas. Si alguna no es tuya, quítala:  sudo arx account remove <nombre>",
     "Arx's gate was restarted and came back with different Arx accounts than it held (it takes them from /etc/arx when it starts)":
         'El gate de Arx se reinició y volvió con otras cuentas de Arx que las que tenía (las toma de /etc/arx al arrancar)',
     "the gate takes accounts only through Arx. If you restarted it after recreating the accounts, this is that.":
@@ -8740,6 +8754,55 @@ ES = {
     "Arx network": "red de Arx",
     "license": "licencia",
     "event export": "exportación de eventos",
+    "proxy of Arx's connections": "proxy de las conexiones de Arx",
+    "log it; look at them, and if they are all yours:  arx accept --egress-seen":
+        "se registra; míralos y, si son todos tuyos:  arx accept --egress-seen",
+    "they were in the system's files when Arx was updated: Arx took them once, without an account accepting them":
+        "estaban en los ficheros del sistema cuando se actualizó Arx: Arx los tomó una vez, sin que una cuenta los "
+        "aceptara",
+    "▸ selfnet: Arx's gate did not answer: of the package mirrors and proxies the system declares, only the ones this "
+    "guardian already knew stay among the destinations Arx never cuts":
+        "▸ selfnet: el gate de Arx no contestó: de los espejos de paquetes y proxies que declara el sistema, solo los que "
+        "este guardián ya conocía siguen entre los destinos que Arx nunca corta",
+    "Arx took as its own the package mirrors and proxies the system declared when it was updated: {hosts}":
+        "Arx tomó como suyos los espejos de paquetes y proxies que declaraba el sistema al actualizarse: {hosts}",
+    "Arx's gate started without its sealed state: the package mirrors and proxies the system declares now are "
+    "unconfirmed, and Arx may cut them, until an account confirms them (arx accept --egress-seen): {hosts}":
+        "el gate de Arx arrancó sin su estado sellado: los espejos de paquetes y proxies que declara ahora el sistema "
+        "quedan sin confirmar, y Arx puede cortarlos, hasta que una cuenta los confirme (arx accept --egress-seen): "
+        "{hosts}",
+    "  ⚠ egress       unconfirmed (Arx's gate started without its sealed state), and Arx may cut them: {hosts}. If "
+    "they are yours:  arx accept --egress-seen":
+        "  ⚠ salida       sin confirmar (el gate de Arx arrancó sin su estado sellado), y Arx puede cortarlos: {hosts}. "
+        "Si son tuyos:  arx accept --egress-seen",
+    "without its sealed state Arx cannot know they were there before: anyone with root may have put them":
+        "sin su estado sellado Arx no puede saber si ya estaban: pudo ponerlos cualquiera con root",
+    "Arx's gate did not take it ({why}): nothing was changed":
+        "el gate de Arx no lo tomó ({why}): no se cambió nada",
+    "no answer":
+        "sin respuesta",
+    "✓ {host} is among the destinations Arx never cuts.":
+        "✓ {host} está entre los destinos que Arx nunca corta.",
+    "✓ Seen: the list stays as it is (arx status no longer shows it).":
+        "✓ Visto: la lista sigue como está (arx status ya no la enseña).",
+    "  ⓘ egress       Arx took as its own the package mirrors and proxies the system declared when it was updated: "
+    "{hosts}. If they are yours:  arx accept --egress-seen":
+        "  ⓘ salida       Arx tomó como suyos los espejos de paquetes y proxies que declaraba el sistema al "
+        "actualizarse: {hosts}. Si son tuyos:  arx accept --egress-seen",
+    "you looked at the package mirrors and proxies Arx took when it was updated":
+        "ya miraste los espejos de paquetes y proxies que Arx tomó al actualizarse",
+    "{account} accepted {host} among the destinations Arx never cuts":
+        "{account} aceptó {host} entre los destinos que Arx nunca corta",
+    "{account} looked at the package mirrors and proxies Arx took when it was updated":
+        "{account} miró los espejos de paquetes y proxies que Arx tomó al actualizarse",
+    "an Arx account with decide accepted it (arx accept)":
+        "lo aceptó una cuenta de Arx con decide (arx accept)",
+    "log it; if it is yours, accept it and Arx never cuts it:  arx accept":
+        "se registra; si es tuyo, acéptalo y Arx nunca lo corta:  arx accept",
+    "the system declares it in a file root writes without an account: Arx does not take it as one of its own "
+    "destinations until you accept it":
+        "el sistema lo declara en un fichero que root escribe sin cuenta: Arx no lo toma por uno de sus destinos hasta "
+        "que lo aceptes",
     "package mirror": "espejo de paquetes",
     "untouchable IP: {why}": "IP intocable: {why}",
     "an address of this host, of the operator or one Arx itself needs is in it":
@@ -12425,6 +12488,30 @@ ES = {
     "network, a load balancer or a flood filter does it by design: if it is yours, arx accept":
         "lo que deja pasar, copia o manda a otro sitio no lo cortan ni lo cuentan las reglas del cortafuegos, tampoco las de Arx. Una red "
         "de contenedores, un balanceador o un filtro contra inundaciones lo hacen por diseño: si es tuyo, arx accept",
+    "no transaction of the Arx package is running":
+        "no hay en marcha una transacción del paquete de Arx",
+    "arx: could not ask whether Arx would let this package stop it ({name})":
+        "arx: no se pudo preguntar si Arx dejaría que este paquete lo parara ({name})",
+    "⚠ {units} did not stop (still running): nothing was removed. Open the window first:  sudo arx protect unlock":
+        "⚠ {units} no se paró (sigue en marcha): no se quitó nada. Abre antes la ventana:  sudo arx protect unlock",
+    "⚠ arx-gate did not stop (still running): what it holds stays; remove the package with the window open:  sudo arx "
+    "protect unlock":
+        "⚠ arx-gate no se paró (sigue en marcha): lo que guarda se queda; quita el paquete con la ventana abierta:  sudo "
+        "arx protect unlock",
+    " (Arx recognizes its package by the file name: arx_<version>_<arch>.deb or arx-<version>.rpm)":
+        " (Arx reconoce su paquete por el nombre del fichero: arx_<versión>_<arquitectura>.deb o arx-<versión>.rpm)",
+    "the public seal of the incident log closed an epoch up to line {seq}, and it certifies {n} line(s) that the certificate of line {at} had left out: another version of Arx (a downgrade) wrote them without the chain of what the compaction keeps. They are still in the log; from here on they count as certified":
+        "el sello público del registro de incidentes cerró una época hasta la línea {seq}, y certifica {n} línea(s) que el certificado de la línea {at} había dejado fuera: las escribió otra versión de Arx (una bajada) sin la cadena de lo que conserva la compactación. Siguen en el registro; desde aquí cuentan como certificadas",
+    "since the last public seal certificate a line of the incident log is missing or was changed":
+        "desde el último certificado del sello público falta una línea del registro de incidentes o se cambió",
+    "a public seal certificate claims to repair an earlier one but does not match what is in the log":
+        "un certificado del sello público dice reparar otro anterior pero no casa con lo que hay en el registro",
+    "  ⓘ line {line}: its public seal certificate had left out {n} line(s) (seq {seqs}) that another version of Arx wrote; the certificate of line {by} names them, signed: certified from there":
+        "  ⓘ línea {line}: su certificado del sello público había dejado fuera {n} línea(s) (seq {seqs}) que escribió otra versión de Arx; el certificado de la línea {by} las nombra, firmado: certificadas desde ahí",
+    "⚠ the proxy Arx's connections use (network.proxy) could not be written in its unit.":
+        "⚠ no se pudo escribir en la unidad de Arx el proxy de sus conexiones (network.proxy).",
+    " (the package manager has no package whose contents say it is arx)":
+        " (el gestor de paquetes no tiene ningún paquete que por dentro diga que es arx)",
     # ftguard: los interruptores del núcleo que usan los programas de Arx
     "/proc/sys is read-only here": "/proc/sys es de solo lectura aquí",
     "the kernel refused the write": "el núcleo no admitió la escritura",
@@ -12764,6 +12851,60 @@ ES = {
         "reinicia cuando puedas: el conjunto que se crea entonces tiene sitio para todas",
     "⚠ needrestart: its configuration for Arx's units could not be written ({e})":
         "⚠ needrestart: no se pudo escribir su configuración para las unidades de Arx ({e})",
+    "⚠ gate: the new pinned set could not take the files it guards ({e}); it tries again on the next turn":
+        "⚠ gate: el conjunto fijado nuevo no pudo tomar los ficheros que guarda ({e}); lo intenta otra vez en la vuelta "
+        "siguiente",
+    "Arx's guardian stopped before without saying why (systemd: {result}, {code} {status}): it died or was killed":
+        "el guardián de Arx se paró antes sin decir por qué (systemd: {result}, {code} {status}): murió o lo mataron",
+    "  Restarting the gate (systemctl restart arx-gate) closes it: the gate that starts does not inherit it.":
+        "  Reiniciar el gate (systemctl restart arx-gate) la cierra: el gate que arranca no la hereda.",
+    "▸ gate: the window an account opened was the previous gate's; it closed with this restart (to stop or restart "
+    "Arx again, open it again:  arx protect unlock)":
+        "▸ gate: la ventana que abrió una cuenta era del gate de antes; se cerró con este reinicio (para parar o "
+        "reiniciar Arx otra vez, ábrela de nuevo:  arx protect unlock)",
+    # 0.1.2: el proxy de Arx (network.proxy)
+    "no spaces, line breaks, quotes or shell characters":
+        "sin espacios, saltos de línea, comillas ni caracteres de la shell",
+    "a proxy with a user and a password would be readable by anyone in the unit of Arx: not accepted (use a proxy "
+    "that accepts Arx's address, or one on this host)":
+        "un proxy con usuario y contraseña quedaría a la vista de cualquiera en la unidad de Arx: no se acepta (usa un "
+        "proxy que admita la dirección de Arx, o uno en este servidor)",
+    "http://host:port or https://host:port":
+        "http://servidor:puerto o https://servidor:puerto",
+    "the port goes from 1 to 65535":
+        "el puerto va de 1 a 65535",
+    "the proxy of Arx's own connections (http://host:port or https://host:port, without user and password); empty: "
+    "none":
+        "el proxy de las conexiones de Arx (http://servidor:puerto o https://servidor:puerto, sin usuario ni "
+        "contraseña); vacío: ninguno",
+    "{key} saved, but the drop-in of the proxy in Arx's unit could not be written: run  sudo arx service "
+    "refresh-maintenance":
+        "{key} guardado, pero no se pudo escribir el drop-in del proxy en la unidad de Arx: ejecuta  sudo arx service "
+        "refresh-maintenance",
+    "for a proxy of Arx's own connections, its own way (with your account):  arx config set network.proxy "
+    "http://host:port":
+        "para un proxy de las conexiones de Arx, su vía propia (con tu cuenta):  arx config set network.proxy "
+        "http://servidor:puerto",
+    # 0.1.2: el proxy de un destino de exportación
+    "no spaces, line breaks or quotes":
+        "sin espacios, saltos de línea ni comillas",
+    "a proxy with a user and a password does not go on the command line, where anyone on this host can read it: "
+    "give it with --proxy-stdin":
+        "un proxy con usuario y contraseña no va en la línea de órdenes, que cualquiera en este servidor puede leer: "
+        "dalo con --proxy-stdin",
+    "http://host:port (the tunnel to the destination is already TLS)":
+        "http://servidor:puerto (el túnel hasta el destino ya es TLS)",
+    "http://host:port, without user and password (a proxy with them: --proxy-stdin)":
+        "http://servidor:puerto, sin usuario ni contraseña (un proxy con ellos: --proxy-stdin)",
+    "read the proxy URL from standard input, kept with the secrets (one with a user and a password goes this way)":
+        "lee la URL del proxy de la entrada estándar y la guarda con los secretos (uno con usuario y contraseña va "
+        "por aquí)",
+    "Proxy URL (not shown): ":
+        "URL del proxy (no se muestra): ",
+    "only for {t}":
+        "solo para {t}",
+    "--proxy or --proxy-stdin, not both":
+        "--proxy o --proxy-stdin, no los dos",
     # 0.1.2 (secmem): los secretos que escribe la persona, por la entrada estándar o sin eco
     "read the one-time pairing code from standard input (without it, it is asked, not shown)":
         "lee el código de emparejamiento de un solo uso de la entrada estándar (sin esto, se pide sin mostrarlo)",

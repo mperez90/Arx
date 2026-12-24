@@ -25,6 +25,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 
 from arx.textio import textlines
 
@@ -435,6 +436,14 @@ def prepare(argv, env: dict | None = None) -> tuple[str | None, dict | None]:
         exe = tool(argv[0]) or os.path.join(SYSTEM_PATH.split(":", 1)[0], argv[0])
         return exe, system_env(env)
     return None, env
+
+
+def replace_self() -> None:
+    """Este mismo programa, con los mismos argumentos, en este mismo proceso (exec; no vuelve): el pid no cambia, y para
+    systemd sigue siendo el proceso principal de la unidad. Lo usa el que esperaba a que el de antes se fuera
+    (selfprotect.standby) para arrancar como él."""
+    argv = list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])
+    os.execv(sys.executable, argv)
 
 
 def run(argv, *, timeout, via: str = "direct", **kw) -> subprocess.CompletedProcess:

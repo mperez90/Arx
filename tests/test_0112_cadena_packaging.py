@@ -371,7 +371,9 @@ class DnfPriority(unittest.TestCase):
 
 def deb_script(name):
     text = read("packaging/build-deb.sh")
-    return text.split(f'cat > "$PKG/DEBIAN/{name}" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0]
+    text = text.split(f'cat > "$PKG/DEBIAN/{name}" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0]
+    from _pkg_scripts import inline
+    return inline(text)   # como build-deb.sh
 
 
 class PackageKeyring(unittest.TestCase):
