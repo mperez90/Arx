@@ -380,6 +380,26 @@ def _pid1_holds(ino: int, proc: str = "/proc") -> bool | None:
     return False
 
 
+def _pid1_exact(s: socket.socket) -> bool | None:
+    """¿PID 1 tiene AHORA el otro extremo de `s`? (peerid.holds con un pidfd de PID 1). None si no se puede saber."""
+    try:
+        from arx.modules import peerid
+    except ImportError:
+        return None
+    pidfd = None
+    try:
+        pidfd = os.pidfd_open(1) if hasattr(os, "pidfd_open") else None
+        if pidfd is None:
+            return None
+        return peerid.holds(s, pidfd) is None
+    except (OSError, peerid.Unverifiable):
+        return None
+    finally:
+        if pidfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(pidfd)
+
+
 def _attrs(data: bytes, off: int, end: int) -> dict[int, bytes]:
     out = {}
     while off + 4 <= end:
@@ -577,6 +597,13 @@ def _check_peer(s: socket.socket, deadline: float | None = None, proc: str = "/p
     if peer is None:
         raise Error("diag")
     held = _pid1_holds(peer, proc)
+    if held and proc == "/proc":
+        # V1 (peerid): el número de inodo que da /proc no identifica un socket (32 bits, común a todas las familias):
+        # el descriptor, cogido a PID 1 con pidfd_getfd, y su cookie, exactos por sock_diag en los dos sentidos. Sin
+        # con qué (sin permiso de ptrace sobre PID 1, un núcleo sin pidfd_getfd), lo de antes
+        exact = _pid1_exact(s)
+        if exact is not None:
+            held = exact
     if held is False:
         raise _foreign("not_pid1", peer=peer)
     vfs = _vfs_of(peer, _left(deadline))

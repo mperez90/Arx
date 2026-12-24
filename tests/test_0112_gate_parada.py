@@ -126,7 +126,8 @@ class TheGuardTellsTheGate(_Env):
         self.addCleanup(a.close)
         self.addCleanup(b.close)
         a.sendall((json.dumps(req) + "\n").encode())
-        with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
             keeper._handle(b)
         return json.loads(a.recv(4096).decode() or "{}")
 
@@ -859,6 +860,7 @@ class ASecondGate(_Env):
 
     def gate_behind(self, arx=True, cgroup="/arx.slice/arx-gate.service"):
         return [mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242),
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True),
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: arx),
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: cgroup),
                 mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"),
@@ -1385,6 +1387,7 @@ class TheGateIsWhoIsRegistered(_Env):
         srv.listen(4)
         self.addCleanup(srv.close)
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"), \
                 mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"), \
@@ -1419,6 +1422,7 @@ class AGateThatDoesNotAnswer(_Env):
         srv.listen(4)                                     # escucha, pero no contesta
         self.addCleanup(srv.close)
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"), \
                 mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"), \
@@ -1426,6 +1430,7 @@ class AGateThatDoesNotAnswer(_Env):
                 mock.patch.object(selfprotect, "registered_gate", lambda pid: True):
             self.assertEqual(selfprotect.other_gate(path, timeout=0.2), 4242)
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"), \
                 mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"), \

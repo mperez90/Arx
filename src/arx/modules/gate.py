@@ -4076,8 +4076,7 @@ def _stop_policy(g: Gate, keeper) -> None:
             # la ventana de una cuenta es de ESTE gate: el que arranque no la hereda (lo dice al arrancar)
             try:
                 os.makedirs(os.path.dirname(WINDOW_LOST), exist_ok=True)
-                with open(WINDOW_LOST, "w", encoding="ascii", newline="\n") as f:
-                    f.write("1\n")
+                config.write_file(WINDOW_LOST, "1\n")
             except OSError as _err:
                 vitals.counted("gate._stop_policy.leave", _err)
         if getattr(g.stop, "at", 0) is None:
