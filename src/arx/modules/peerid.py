@@ -27,13 +27,16 @@ Si no queda ninguna, no: se niega el papel y se dice el motivo y la salida (rein
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import os
+import select
 import socket
 import stat
 import struct
 import threading
+import time
 import weakref
 
 SO_COOKIE = 57
@@ -58,11 +61,13 @@ NAME_PREFIX = b"\0arx-"         # el nombre abstracto que se da a un socket sin 
 NAME_HEX = 32
 _libc: list = []
 _kernel: dict = {}             # lo que este núcleo da, mirado una vez (peerpidfd_supported)
-# holds_by_name: el nombre que se le dio al extremo de cada conexión del gate y el SO_COOKIE de ese socket (un nombre solo
-# prueba algo si se puso en ese momento y para esa conexión), y las conexiones abiertas del gate (track)
-_named: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+# holds_by_name: las conexiones abiertas del gate (track, al aceptarlas, bajo el cerrojo) y sus sockets que escuchan
 _open: "weakref.WeakSet" = weakref.WeakSet()
-_named_lock = threading.Lock()
+_servers: "weakref.WeakSet" = weakref.WeakSet()
+_open_lock = threading.Lock()
+SO_PEERCRED_LINUX = 17
+POLLRDHUP = 0x2000
+QUEUE_WAIT_S, QUEUE_STEP_S = 0.05, 0.001     # lo que se espera a que la cola de accept quede vacía
 
 
 def _syscall():
@@ -424,28 +429,41 @@ def _raw(name) -> bytes:
     return name if isinstance(name, bytes) else (name.encode("latin-1") if isinstance(name, str) else b"")
 
 
+def serving(srv: socket.socket) -> None:
+    """El gate (o el relevo), al escuchar: su socket, para mirar su cola de accept (holds_by_name)."""
+    _servers.add(srv)
+
+
+@contextlib.contextmanager
+def accepting():
+    """El hilo que acepta: el accept y track(c), juntos y bajo el cerrojo con que holds_by_name cuenta las abiertas."""
+    with _open_lock:
+        yield
+
+
 def track(conn: socket.socket) -> None:
-    """El gate, al aceptar: esta conexión está abierta (holds_by_name mira entre ellas a quién le tocó un nombre)."""
-    with _named_lock:
-        _open.add(conn)
+    """Esta conexión del gate está abierta (dentro de accepting(), justo tras el accept)."""
+    _open.add(conn)
 
 
 def _peer_name(c) -> bytes:
     try:
+        if c.fileno() == -1:
+            return b""
         return _raw(c.getpeername())
     except OSError:
         return b""
 
 
 def holds_by_name(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
-    """Lo de holds sin sock_diag (sin unix_diag): de los sockets del proceso, los unix del mismo tipo que esta conexión y
-    conectados al socket del gate (su par se llama como el mío), cogidos con pidfd_getfd. Un nombre solo prueba algo si
-    se pone en ese momento y para esa conexión: con el par de esta conexión aún sin nombre, al candidato sin nombre se le
-    da uno abstracto al azar y, si el par de esta conexión se llama así ahora, se apunta en ella con el SO_COOKIE de ese
-    socket; en las comprobaciones siguientes de esta conexión valen los dos juntos. Si el nombrado es el de otra conexión
-    abierta del gate, se apunta en esa. Y ninguna otra conexión abierta del gate puede llamarse igual (los nombres
-    abstractos son únicos por espacio de red, no en todo el equipo). Un par con un nombre que no se apuntó en su
-    conexión, no. No se escribe nada en ninguna conexión. Unverifiable sin pidfd_getfd."""
+    """Lo de holds sin sock_diag (sin unix_diag). De los sockets del proceso (cogidos con pidfd_getfd), el que es unix, del
+    mismo tipo que esta conexión, está conectado a este gate (su par se llama como el mío y SO_PEERCRED dice que quien
+    escucha es este proceso) y con el extremo del gate abierto (sin POLLHUP ni POLLRDHUP): si no tiene nombre, se le da
+    uno al azar; si lo tiene, vale el que tenga. Con la cola de accept vacía (todo lo conectado, aceptado y apuntado:
+    track), es el otro extremo de `conn` si `conn` es la única conexión abierta del gate cuyo par se llama así: el extremo
+    de ese socket es una de ellas, y si solo una se llama así, es esa. Da igual quién puso el nombre o si se repite en
+    otro espacio de red: repetido son dos, y entonces no. No se escribe nada en ninguna conexión. Unverifiable sin
+    pidfd_getfd o sin el socket que escucha."""
     pid = pidfd_pid(pidfd)
     if pid is None or not alive(pidfd):
         return "gone"
@@ -456,10 +474,9 @@ def holds_by_name(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
         return "conn"
     if not me:
         raise Unverifiable("name: the gate's socket has no name")
-    with _named_lock:
-        rec = _named.get(conn)
-    if rec is None and _peer_name(conn):
-        return "does not hold it"         # su par ya tiene un nombre que no le dio el gate para esta conexión
+    srv = next((x for x in list(_servers) if x.fileno() != -1 and _sockname(x) == me), None)
+    if srv is None:
+        raise Unverifiable("name: the gate's listening socket is not known")
     cands = _socket_fds(pid)
     numbers = cands if cands is not None else range(MAX_SCAN_FDS)
     for n in numbers:
@@ -476,7 +493,7 @@ def holds_by_name(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
                 return "gone"
             continue
         try:
-            got = _named_peer(conn, d, me, kind, rec)
+            got = _named_peer(conn, d, me, kind, srv)
         finally:
             os.close(d)
         if not got:
@@ -489,11 +506,48 @@ def holds_by_name(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
     return "does not hold it"
 
 
-def _named_peer(conn: socket.socket, d: int, me, kind: int, rec) -> bool:
-    """¿Es ese descriptor el otro extremo de `conn`? Solo un socket unix del mismo tipo, conectado al gate (su par se
-    llama `me`). Con lo apuntado de `conn` (rec = (nombre, cookie)): ese mismo nombre en su par y ese cookie en el
-    candidato. Sin nada apuntado: al candidato sin nombre se le da uno nuevo; si `conn` se llama así ahora, se apunta y
-    vale (si ninguna otra conexión abierta se llama igual); si se llama así otra conexión abierta, se apunta en ella."""
+def _sockname(s) -> bytes | str:
+    try:
+        return s.getsockname()
+    except OSError:
+        return b""
+
+
+def _listener_pid(s) -> int | None:
+    """El pid de quien escucha al otro lado de un socket conectado (SO_PEERCRED)."""
+    try:
+        return struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, SO_PEERCRED_LINUX, 12))[0]
+    except (OSError, struct.error):
+        return None
+
+
+def _end_open(s) -> bool:
+    """¿Sigue abierto el otro extremo (sin POLLHUP ni POLLRDHUP)?"""
+    try:
+        p = select.poll()
+        p.register(s.fileno(), select.POLLIN | POLLRDHUP)
+        return not any(ev & (select.POLLHUP | POLLRDHUP | select.POLLERR) for _fd, ev in p.poll(0))
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
+def _queue_empty(srv) -> bool:
+    """¿Está vacía la cola de accept del gate? Si no, se espera a que lo esté, hasta QUEUE_WAIT_S."""
+    until = time.monotonic() + QUEUE_WAIT_S
+    while True:
+        try:
+            ready, _w, _x = select.select([srv], [], [], 0)
+        except (OSError, ValueError):
+            return False
+        if not ready:
+            return True
+        if time.monotonic() >= until:
+            return False
+        time.sleep(QUEUE_STEP_S)
+
+
+def _named_peer(conn: socket.socket, d: int, me, kind: int, srv) -> bool:
+    """¿Es ese descriptor el otro extremo de `conn`? (las reglas de holds_by_name)"""
     try:
         s = socket.socket(fileno=os.dup(d))
     except OSError:
@@ -506,43 +560,24 @@ def _named_peer(conn: socket.socket, d: int, me, kind: int, rec) -> bool:
                 return False
         except OSError:
             return False
-        ck = cookie(s.fileno())
-        if ck is None:
+        if _listener_pid(s) != os.getpid() or not _end_open(s):
+            return False                  # conectado a otro que escucha con la misma ruta, o su extremo ya se cerró
+        name = _raw(s.getsockname())
+        if not name:
+            name = NAME_PREFIX + os.urandom(NAME_HEX // 2).hex().encode()
+            try:
+                s.bind(name)
+            except OSError:
+                name = _raw(s.getsockname())   # otra comprobación le puso nombre a la vez: vale el que tenga
+                if not name:
+                    return False
+        if _peer_name(conn) != name or not _queue_empty(srv):
             return False
-        if rec is not None:
-            return ck == rec[1] and _raw(s.getsockname()) == rec[0] and _peer_name(conn) == rec[0] and \
-                _alone(conn, rec[0])
-        if s.getsockname():
-            return False                  # ya tiene nombre: el de otra conexión (apuntado allí) o uno que no es nuestro
-        name = NAME_PREFIX + os.urandom(NAME_HEX // 2).hex().encode()
-        try:
-            s.bind(name)
-        except OSError:
-            return False
-        with _named_lock:
+        with _open_lock:
             others = [c for c in list(_open) if c is not conn]
-        if _peer_name(conn) == name:
-            if not _alone(conn, name, others):
-                return False
-            with _named_lock:
-                _named[conn] = (name, ck)
-            return True
-        for c in others:                  # el de otra conexión abierta del gate: apuntado en ella
-            if _peer_name(c) == name:
-                with _named_lock:
-                    _named[c] = (name, ck)
-                break
-        return False
+        return not any(_peer_name(c) == name for c in others)
     finally:
         s.close()
-
-
-def _alone(conn, name: bytes, others=None) -> bool:
-    """¿Ninguna otra conexión abierta del gate tiene un par que se llama así?"""
-    if others is None:
-        with _named_lock:
-            others = [c for c in list(_open) if c is not conn]
-    return not any(_peer_name(c) == name for c in others)
 
 
 def yama_scope() -> int | None:

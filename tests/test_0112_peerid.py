@@ -575,14 +575,15 @@ class TheDumpOfAllUnixSockets(unittest.TestCase):
 
 
 class TheName(unittest.TestCase):
-    """Sin unix_diag: un nombre solo prueba algo si el gate lo pone en ese momento y para esa conexión. Con el par de esta
-    conexión aún sin nombre, al descriptor del proceso sin nombre se le da uno al azar; si el par de esta conexión se
-    llama así ahora (y ninguna otra conexión abierta del gate), se apunta en ella con el SO_COOKIE de ese socket, y
-    después valen los dos juntos. No se escribe nada en ninguna conexión. Con sockets de verdad (en Linux, nombres
-    abstractos; donde no los hay, de ruta en un temporal; el cookie, donde no hay SO_COOKIE, el inodo)."""
+    """Sin unix_diag. El socket del proceso, conectado a este gate (su par se llama como el mío, SO_PEERCRED dice que
+    escucha este proceso) y con el extremo del gate abierto, recibe un nombre al azar si no lo tiene; con la cola de
+    accept vacía, es el otro extremo de esta conexión si es la única abierta del gate cuyo par se llama así. No se
+    escribe nada en ninguna conexión. Con sockets de verdad (en Linux, nombres abstractos; donde no los hay, de ruta en
+    un temporal; quien escucha, donde no hay SO_PEERCRED, este proceso)."""
 
     def setUp(self):
         import tempfile
+        import weakref
         d = tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, d, True)
         self.path = os.path.join(d, "g.sock")
@@ -591,35 +592,33 @@ class TheName(unittest.TestCase):
         self.srv.listen(8)
         self.addCleanup(self.srv.close)
         ps = [mock.patch.object(peerid, "SO_TYPE", socket.SO_TYPE),
-              mock.patch.object(peerid, "_named", __import__("weakref").WeakKeyDictionary()),
-              mock.patch.object(peerid, "_open", __import__("weakref").WeakSet())]
+              mock.patch.object(peerid, "_open", weakref.WeakSet()),
+              mock.patch.object(peerid, "_servers", weakref.WeakSet())]
         if not sys.platform.startswith("linux"):
             ps += [mock.patch.object(peerid, "NAME_PREFIX", os.fsencode(os.path.join(d, "arx-"))),
-                   mock.patch.object(peerid, "cookie", lambda fd: os.fstat(fd).st_ino)]
+                   mock.patch.object(peerid, "_listener_pid", lambda s: os.getpid())]
         for p in ps:
             p.start()
             self.addCleanup(p.stop)
+        peerid.serving(self.srv)
         self.d = d
 
-    def pair(self, bind=None):
+    def pair(self, bind=None, accept=True):
         c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         if bind:
             c.bind(bind)
         c.connect(self.path)
-        g, _ = self.srv.accept()
-        peerid.track(g)
         self.addCleanup(c.close)
+        if not accept:
+            return c, None
+        with peerid.accepting():                    # como el gate: el accept y apuntarla, juntos
+            g, _ = self.srv.accept()
+            peerid.track(g)
         self.addCleanup(g.close)
         return c, g
 
-    def named(self, g, c, rec=None):
-        return peerid._named_peer(g, c.fileno(), g.getsockname(), socket.SOCK_STREAM, rec)
-
-    def quiet(self, *socks):
-        for x in socks:
-            x.setblocking(False)
-            with self.assertRaises(BlockingIOError):
-                x.recv(10)                          # nada escrito en ninguna
+    def named(self, g, c):
+        return peerid._named_peer(g, c.fileno(), g.getsockname(), socket.SOCK_STREAM, self.srv)
 
     def by_name(self, g, table, numbers):
         with mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "alive", lambda fd: True), \
@@ -628,52 +627,82 @@ class TheName(unittest.TestCase):
                 mock.patch.object(peerid, "_socket_fds", lambda pid: list(numbers)):
             return peerid.holds_by_name(g, 9, cloexec=True)
 
-    def test_named_now_for_this_connection_then_name_and_cookie_together(self):
+    def quiet(self, *socks):
+        for x in socks:
+            x.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                x.recv(10)                          # nada escrito en ninguna
+
+    def test_its_own_end(self):
         c, g = self.pair()
         self.assertTrue(self.named(g, c))
-        name, ck = peerid._named[g]
         self.assertTrue(peerid._ours(c.getsockname()))
-        self.assertIsNone(self.by_name(g, {4: c.fileno()}, [4]), "después, con lo apuntado")
+        self.assertTrue(self.named(g, c), "y otra vez, con el nombre que ya tiene")
         self.quiet(c, g)
 
-    def test_the_end_of_another_open_connection_is_noted_in_that_one(self):
+    def test_two_connections_of_the_same_process_neither_is_refused(self):
         c1, g1 = self.pair()
         c2, g2 = self.pair()
+        table = {3: c2.fileno(), 4: c1.fileno()}
         self.assertFalse(self.named(g1, c2))
-        self.assertIn(g2, peerid._named, "a la otra le queda su nombre apuntado")
-        self.assertIsNone(self.by_name(g1, {3: c2.fileno(), 4: c1.fileno()}, [3, 4]), "y esta sigue con el siguiente")
-        self.assertIsNone(self.by_name(g2, {3: c2.fileno(), 4: c1.fileno()}, [3, 4]), "y la otra no queda negada")
+        self.assertIsNone(self.by_name(g1, table, [3, 4]))
+        self.assertIsNone(self.by_name(g2, table, [3, 4]))
         self.quiet(c1, g1, c2, g2)
 
-    def test_a_name_that_was_ours_proves_nothing_without_its_cookie(self):
-        """Otro socket con el mismo nombre (otro espacio de red: los abstractos son únicos solo en el suyo): con lo
-        apuntado, el cookie de otro no vale."""
+    def test_at_the_same_time_from_two_threads(self):
+        import threading
+        c1, g1 = self.pair()
+        c2, g2 = self.pair()
+        table = {3: c2.fileno(), 4: c1.fileno()}
+        bad = []
+        with mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "alive", lambda fd: True), \
+                mock.patch.object(peerid, "_getfd", lambda pidfd, n: os.dup(table[n])), \
+                mock.patch.object(peerid, "_socket_fds", lambda pid: [3, 4]):
+            def run(g):
+                for _ in range(100):
+                    got = peerid.holds_by_name(g, 9)
+                    if got is not None:
+                        bad.append(got)
+            ts = [threading.Thread(target=run, args=(g,)) for g in (g1, g2)]
+            [t.start() for t in ts]
+            [t.join(60) for t in ts]
+        self.assertEqual(bad, [])
+
+    def test_a_name_of_its_own_is_as_good_while_it_is_the_only_one(self):
+        c, g = self.pair(bind=os.path.join(self.d, "own"))
+        self.assertTrue(self.named(g, c))
+
+    def test_two_open_connections_whose_ends_have_that_name_is_no(self):
+        """Otro espacio de red puede repetir un nombre abstracto: repetido son dos, y entonces no."""
         c, g = self.pair()
         self.assertTrue(self.named(g, c))
-        name, ck = peerid._named[g]
-        self.assertFalse(self.named(g, c, (name, ck + 1)))
-        self.assertTrue(self.named(g, c, (name, ck)))
-
-    def test_a_peer_with_a_name_the_gate_did_not_note_here_is_not_it(self):
-        c, g = self.pair(bind=os.path.join(self.d, "own"))
-        self.assertFalse(self.named(g, c), "un nombre propio")
-        self.assertEqual(self.by_name(g, {4: c.fileno()}, [4]), "does not hold it")
-        c2, g2 = self.pair()
-        self.assertTrue(self.named(g, c2) is False)
-        peerid._named.pop(g2, None)
-        self.assertEqual(self.by_name(g2, {4: c2.fileno()}, [4]), "does not hold it",
-                         "con un nombre de los nuestros que no se apuntó en ella, no")
-
-    def test_no_other_open_connection_may_have_the_same_name(self):
-        c, g = self.pair()
 
         class Twin:
+            def fileno(self):
+                return 99
+
             def getpeername(self):
                 return c.getsockname()
         twin = Twin()
         peerid._open.add(twin)
-        self.assertFalse(self.named(g, c), "otra conexión abierta con un par que se llama igual")
-        self.assertNotIn(g, peerid._named)
+        self.assertFalse(self.named(g, c))
+
+    def test_with_something_waiting_to_be_accepted_it_waits_and_then_no(self):
+        c, g = self.pair()
+        self.pair(accept=False)                     # en la cola: no está entre las apuntadas
+        with mock.patch.object(peerid, "QUEUE_WAIT_S", 0.01):
+            self.assertFalse(self.named(g, c))
+
+    def test_connected_to_another_that_listens_or_with_the_gates_end_closed(self):
+        c, g = self.pair()
+        with mock.patch.object(peerid, "_listener_pid", lambda s: os.getpid() + 1):
+            self.assertFalse(self.named(g, c), "conectado a otro que escucha con la misma ruta")
+        with mock.patch.object(peerid, "_end_open", lambda s: False):
+            self.assertFalse(self.named(g, c), "el extremo del gate ya se cerró")
+        c3, g3 = self.pair()
+        g3.close()
+        self.assertFalse(peerid._end_open(c3), "de verdad: cerrado el del gate, POLLHUP")
+        self.assertTrue(peerid._end_open(c))
 
     def test_not_connected_to_the_gate_listening_or_another_type(self):
         c, g = self.pair()
@@ -681,20 +710,23 @@ class TheName(unittest.TestCase):
         self.addCleanup(a.close)
         self.addCleanup(b.close)
         self.assertFalse(self.named(g, a))
-        self.assertFalse(peerid._named_peer(g, self.srv.fileno(), g.getsockname(), socket.SOCK_STREAM, None))
+        self.assertFalse(peerid._named_peer(g, self.srv.fileno(), g.getsockname(), socket.SOCK_STREAM, self.srv))
         dg = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.addCleanup(dg.close)
-        self.assertFalse(peerid._named_peer(g, dg.fileno(), g.getsockname(), socket.SOCK_STREAM, None), "otro tipo")
+        self.assertFalse(peerid._named_peer(g, dg.fileno(), g.getsockname(), socket.SOCK_STREAM, self.srv))
 
-    def test_without_pidfd_getfd_it_cannot_be_done(self):
+    def test_without_pidfd_getfd_or_without_its_listening_socket_it_cannot_be_done(self):
         c, g = self.pair()
 
         def getfd(pidfd, n):
             raise OSError(errno.EPERM, "EPERM")
         with mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "alive", lambda fd: True), \
-                mock.patch.object(peerid, "_socket_fds", lambda pid: [4]), mock.patch.object(peerid, "_getfd", getfd), \
-                self.assertRaises(peerid.Unverifiable):
-            peerid.holds_by_name(g, 9)
+                mock.patch.object(peerid, "_socket_fds", lambda pid: [4]), mock.patch.object(peerid, "_getfd", getfd):
+            with self.assertRaises(peerid.Unverifiable):
+                peerid.holds_by_name(g, 9)
+            peerid._servers.discard(self.srv)
+            with self.assertRaises(peerid.Unverifiable):
+                peerid.holds_by_name(g, 9)
 
     def test_only_our_names(self):
         self.assertTrue(peerid._ours(peerid.NAME_PREFIX + b"0" * peerid.NAME_HEX))
@@ -732,7 +764,10 @@ class OnARealKernel(unittest.TestCase):
         self.addCleanup(child.wait, 20)
         self.addCleanup(child.stdin.close)
         srv.settimeout(20)
-        conn, _ = srv.accept()
+        peerid.serving(srv)
+        with peerid.accepting():                    # como el gate
+            conn, _ = srv.accept()
+            peerid.track(conn)
         self.addCleanup(conn.close)
         conn.settimeout(20)
         self.assertEqual(conn.recv(2), b"ok")
@@ -755,7 +790,7 @@ class OnARealKernel(unittest.TestCase):
         conn, fd = self.child("import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); "
                               "s.send(b'ok'); sys.stdin.read()")
         self.assertIsNone(peerid.holds_by_name(conn, fd), "lo tiene")
-        self.assertTrue(peerid._ours(conn.getpeername()), "y su extremo se llama como uno de los nuestros")
+        self.assertTrue(peerid._ours(conn.getpeername()), "y su extremo, sin nombre, recibió uno de los nuestros")
         self.assertIsNone(peerid.holds_by_name(conn, fd, cloexec=True))
 
     def test_one_that_keeps_it_across_an_exec_is_not_close_on_exec(self):

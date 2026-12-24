@@ -6123,6 +6123,8 @@ class Keeper:
             self.why = self.why or f"socket: {type(e).__name__}"
             return False
         self._server = s
+        from arx.modules import peerid
+        peerid.serving(s)                  # V1 (peerid): su cola de accept (holds_by_name)
         return self.start_accepting()
 
     CLIENTS_MAX = 32
@@ -6174,13 +6176,33 @@ class Keeper:
         """Un hilo por cliente (revisión 0.1.2, O5): antes se atendía de uno en uno, y cada comprobación con scrypt 2^17
         tarda 0,2-0,5 s; nueve órdenes a la vez dejaban sin respuesta a la consulta de estado más de 2 s y a varias
         con «conexión rechazada». scrypt va además con un semáforo de heavy_max() (128 MiB cada uno)."""
+        import select as _select
+        from arx.modules import peerid
         slots = self._slots
         reserve = getattr(self, "_reserve", None)
+        srv = self._server
+        peerid.serving(srv)
         while True:
+            # V1 (peerid): lo aceptado se apunta como abierto en el mismo paso que el accept (bajo el cerrojo con que
+            # holds_by_name las cuenta): con la cola vacía, toda conexión al gate está entre las apuntadas
             try:
-                c, _ = self._server.accept()
-            except OSError:
+                _select.select([srv], [], [])
+            except (OSError, ValueError):
                 return
+            with peerid.accepting():
+                try:
+                    srv.setblocking(False)
+                    c, _ = srv.accept()
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return
+                peerid.track(c)
+            try:
+                c.setblocking(True)
+            except OSError:
+                c.close()
+                continue
             use = slots
             if not slots.acquire(blocking=False):
                 # revisión gatepin N1: con los huecos ocupados (por cualquiera con root, sin pedir nada), el guardián,
@@ -9272,7 +9294,6 @@ def _peer_pidfd(c: socket.socket, pid) -> int | None:
     da, pidfd_open del pid de SO_PEERCRED al aceptar. V1 (peerid): si lo da y falla (quien conectó ya no existe),
     ninguno: ese número es ya de otro. None si no se puede."""
     from arx.modules import peerid
-    peerid.track(c)                        # abierta: holds_by_name mira entre las conexiones abiertas del gate
     try:
         fd, _why = peerid.peer_pidfd(c, pid if isinstance(pid, int) else None)
     except Exception as _err:  # noqa: BLE001 - sin pidfd, sin papel
