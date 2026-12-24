@@ -91,6 +91,13 @@ def tmp_dir(path) -> Path | None:
     return d
 
 
+def temp_for(path, name: str) -> Path:
+    """Dónde va el temporal `name` de una escritura de `path`: en el `.arx-tmp` de su árbol, si está en uno (borrarlo
+    ahí no pide nada); si no, junto a él, como siempre. Un árbol cuyo `.arx-tmp` no se puede crear, también junto a él."""
+    d = tmp_dir(path)
+    return (d if d is not None else Path(str(path)).parent) / name
+
+
 def in_tmp(path) -> bool:
     p = _real(path)
     root = tree_of(p)

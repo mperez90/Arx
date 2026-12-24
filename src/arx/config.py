@@ -2045,7 +2045,9 @@ def clean_orphan_temps(dirs=None) -> int:
     mitad de una escritura. Devuelve cuántos."""
     from arx.modules import treeops
     n = 0
-    for d in dirs if dirs is not None else (state_dir(),):
+    if dirs is None:   # los temporales de los árboles nacen en su .arx-tmp
+        dirs = [state_dir()] + [Path(r) / treeops.TMP_NAME for r in treeops.trees()]
+    for d in dirs:
         try:
             names = os.listdir(d)
         except OSError:
@@ -2098,7 +2100,8 @@ def serialized(data) -> bytes:
 def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False) -> tuple[bool, bool]:
     """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora)."""
     from arx.modules import treeops
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    # en un árbol de Arx, en su .arx-tmp (de ahí solo sale por el rename de abajo, y borrarlo ahí no pide nada)
+    tmp = treeops.temp_for(path, f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
     # estado escrito en cada barrido); sin ella, el de C en todas las versiones. `jq .` lo lee igual
     raw = serialized(data)
@@ -2129,7 +2132,20 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
                 # no había `.bak` y la única salida a un fichero dañado era empezar de cero)
                 first = not os.path.lexists(path) and not os.path.lexists(path.with_name(path.name + ".bak"))
                 _keep_backup(path)
-            os.replace(tmp, path)
+            try:
+                os.replace(tmp, path)
+            except OSError as e:
+                if e.errno != errno.EXDEV:
+                    raise
+                # otro sistema de ficheros montado dentro del árbol: el temporal, junto al fichero, como antes
+                treeops.remove(tmp, missing_ok=False)
+                tmp = path.with_name(tmp.name)
+                fd2 = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd2, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
         except BaseException:
             with contextlib.suppress(OSError):
                 treeops.remove(tmp, missing_ok=False)

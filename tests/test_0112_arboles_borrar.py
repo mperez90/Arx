@@ -129,9 +129,7 @@ class RemovingThroughTheGate(_Gate):
         self.assertEqual(self.ask_remove(self.f, grant=accounts._GATE["grant"])["why"], "set")
 
 
-class TheCommandSide(unittest.TestCase):
-    """treeops.remove: directo; si el núcleo lo niega en un sitio de Arx, la autorización del gate y otra vez."""
-
+class _Dirs(unittest.TestCase):
     def setUp(self):
         import tempfile
         self.d = Path(tempfile.mkdtemp())
@@ -143,6 +141,10 @@ class TheCommandSide(unittest.TestCase):
         (self.d / "s").mkdir()
         self.f = self.d / "c" / "pause.json"
         self.f.write_text("{}")
+
+
+class TheCommandSide(_Dirs):
+    """treeops.remove: directo; si el núcleo lo niega en un sitio de Arx, la autorización del gate y otra vez."""
 
     def denied_once(self):
         real, n = os.unlink, []
@@ -198,6 +200,48 @@ class TheCommandSide(unittest.TestCase):
         self.assertFalse(d.exists())
         self.assertTrue((self.d / "s").exists())                  # un enlace se quita, no se sigue
 
+
+
+class TheTemporariesOfAWrite(_Dirs):
+    """Lo que Arx escribe en sus árboles nace en el .arx-tmp del árbol y de ahí sale por el rename: si una escritura se
+    corta, lo que queda se borra ahí sin pedir nada (y a .arx-tmp no entra nada de fuera)."""
+
+    def test_a_json_write_makes_its_temporary_in_the_trees_tmp(self):
+        seen = []
+        real = os.replace
+
+        def replace(src, dst, *a, **k):
+            seen.append((str(src), str(dst)))
+            return real(src, dst, *a, **k)
+        target = self.d / "c" / "remote.json"
+        with mock.patch.object(config.os, "replace", replace):
+            config.write_json(target, {"a": 1})
+        (src, dst), = [x for x in seen if x[1] == str(target)]
+        self.assertTrue(treeops.in_tmp(src), src)
+        self.assertEqual(config.read_json(target, None), {"a": 1})
+        self.assertEqual(os.listdir(Path(os.path.realpath(self.d / "c")) / treeops.TMP_NAME), [])
+
+    def test_another_filesystem_inside_the_tree_writes_next_to_the_file(self):
+        real, n = os.replace, []
+
+        def replace(src, dst, *a, **k):
+            n.append(src)
+            if len(n) == 1:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real(src, dst, *a, **k)
+        target = self.d / "s" / "baseline.json"
+        with mock.patch.object(config.os, "replace", replace):
+            config.write_json(target, {"b": 2})
+        self.assertEqual(config.read_json(target, None), {"b": 2})
+        self.assertEqual(Path(n[1]).parent, target.parent)
+
+    def test_orphans_of_a_dead_writer_are_cleaned_in_the_trees_tmp(self):
+        d = treeops.tmp_dir(self.d / "s" / "x.json")
+        orphan = d / ".x.json.999999.0123abcd.tmp"
+        orphan.write_text("medio")
+        with mock.patch.object(config.os, "kill", lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError())):
+            self.assertGreaterEqual(config.clean_orphan_temps(), 1)
+        self.assertFalse(orphan.exists())
 
 if __name__ == "__main__":
     unittest.main()
