@@ -21,7 +21,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TESTS = os.path.join(ROOT, "tests")
 LISTS = {name: os.path.join(ROOT, ".github", "skips", name) for name in ("test.txt", "root.txt")}
 ON_THE_RUNNER = "corre en el trabajo root"
-IN_THE_VM = "corre en el trabajo root, en su VM con bpf en lsm="
+IN_THE_VM = "corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)"
 
 
 def _load(name):

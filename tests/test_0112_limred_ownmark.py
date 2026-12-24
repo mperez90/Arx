@@ -18,7 +18,7 @@ os.environ["ARX_LANG"] = "es"
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 
-from arx.modules import response, selfnet  # noqa: E402
+from arx.modules import ownmark, response, selfnet  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 C2 = "149.154.167.220"   # una IP de la API de Telegram: un C2 por bot de Telegram comparte destino con Arx
@@ -73,14 +73,44 @@ class OwnSocketsAreMarked(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0, "root")
     def test_the_kernel_keeps_the_mark_on_the_socket(self):
-        selfnet.mark_own_sockets(force=True)
-        srv = socket.socket()
+        """En un cgroup propio, con el programa de ownmark: un socket de Arx sale con su marca y habla en los dos sentidos;
+        uno que se pone la misma marca sin que Arx lo haya apuntado no sale."""
+        srv = socket.socket()                     # el otro extremo, de fuera de ese cgroup
         srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
+        srv.listen(4)
         self.addCleanup(srv.close)
-        c = socket.create_connection(srv.getsockname(), timeout=2)
+        with open("/proc/self/cgroup", encoding="utf-8", newline="\n") as f:
+            was = next(ln for ln in f if ln.startswith("0::")).rstrip("\n")[3:]
+        cg = tempfile.mkdtemp(prefix="arx-marca-", dir=ownmark.CGROUP_FS)
+        self.addCleanup(os.rmdir, cg)
+
+        def move(to):
+            with open(os.path.join(to, "cgroup.procs"), "w", encoding="ascii") as f:
+                f.write(str(os.getpid()))
+        state = mock.patch.dict(ownmark._state, {"live": None, "ran": False, "why": None, "earlier": [], "seen": {}})
+        state.start()
+        self.addCleanup(state.stop)
+        self.addCleanup(ownmark.stop)
+        self.addCleanup(move, os.path.join(ownmark.CGROUP_FS, was.lstrip("/")))
+        move(cg)
+        self.assertTrue(ownmark.start(os.path.basename(cg), selfnet.OWN_MARK), ownmark.status())
+        self.assertTrue(ownmark.settle(), ownmark.status())
+        with socket.socket() as c:                # sin pasar por Arx, con la misma marca
+            c.setsockopt(socket.SOL_SOCKET, selfnet.SO_MARK, selfnet.OWN_MARK)
+            c.settimeout(0.7)
+            with self.assertRaises(OSError):
+                c.connect(srv.getsockname())
+        self.assertGreater(ownmark.new_drops(), 0)
+        selfnet.mark_own_sockets(force=True)
+        c = socket.create_connection(srv.getsockname(), timeout=5)
         self.addCleanup(c.close)
         self.assertEqual(c.getsockopt(socket.SOL_SOCKET, selfnet.SO_MARK), selfnet.OWN_MARK)
+        peer, _addr = srv.accept()
+        self.addCleanup(peer.close)
+        c.sendall(b"ida")
+        self.assertEqual(peer.recv(8), b"ida")
+        peer.sendall(b"vuelta")
+        self.assertEqual(c.recv(8), b"vuelta")
 
 
 class TheTableAcceptsArxFirst(unittest.TestCase):

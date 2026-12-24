@@ -1687,8 +1687,7 @@ def goodbye(why: str) -> None:
     (el ExecStopPost ya no anota una parada sin decir) y todo va dentro del tope de su salida (selfprotect.exit_now)."""
     try:
         os.makedirs(os.path.dirname(GOODBYE), exist_ok=True)
-        with open(GOODBYE, "w", encoding="ascii", newline="\n") as f:
-            f.write(f"{str(why)[:32]}\n")
+        config.write_file(GOODBYE, f"{str(why)[:32]}\n")
     except OSError as _err:
         from arx.modules import vitals
         vitals.counted("service.goodbye", _err)

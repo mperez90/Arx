@@ -85,6 +85,13 @@ printf '%s\n' "# Arx: its services restart with Arx's own updates; needrestart l
   "# self-protection on, a restart from here would be refused)." \
   '$nrconf{override_rc}->{qr(^arx(-[a-z]+)?\.service$)} = 0;' > "$PKG/etc/needrestart/conf.d/50-arx.conf"
 chmod 0644 "$PKG/etc/needrestart/conf.d/50-arx.conf"
+# 0.1.2: unix_diag (sock_diag de los sockets unix), con lo que el gate sabe quién tiene de verdad el otro extremo de cada
+# conexión: se carga en cada arranque antes que systemd-sysctl (así también con kernel.modules_disabled=1; sin eso, el
+# propio núcleo lo pide cuando el gate pregunta). Es del paquete: se va con él
+mkdir -p "$PKG/usr/lib/modules-load.d"
+printf '%s\n' "# Arx: the gate checks who holds the other end of each of its connections (sock_diag of unix sockets)" \
+  "unix_diag" > "$PKG/usr/lib/modules-load.d/arx.conf"
+chmod 0644 "$PKG/usr/lib/modules-load.d/arx.conf"
 
 # lo que ocupa en KiB, sin depender del sistema de ficheros de quien construye (du cuenta bloques: 05-A7)
 INSTALLED_KB="$(python3 -c 'import os,sys; print(sum((os.lstat(os.path.join(d, f)).st_size + 1023) // 1024 for d, _, fs in os.walk(sys.argv[1]) for f in fs) + 1)' "$PKG")"

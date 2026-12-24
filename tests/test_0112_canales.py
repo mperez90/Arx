@@ -120,11 +120,15 @@ class TheGateDecidesTheChannel(_Gate):
         def sent(fd, sig):
             if fd != 9:
                 raise ProcessLookupError(fd)
-        with mock.patch("signal.pidfd_send_signal", sent, create=True):
+        verified = []
+        with mock.patch("signal.pidfd_send_signal", sent, create=True), \
+                mock.patch.object(selfprotect, "_conn_verified",
+                                  lambda c, fd, pid, cloexec=False: verified.append(cloexec) or c != "otro"):
             for peer, want in ((None, False), ((CLI, 9, None), True), ((CLI, 8, None), False), ((CLI, None, None), False),
-                               ((GUARD, 9, None), False)):
+                               ((GUARD, 9, None), False), ((CLI, 9, "otro"), False)):
                 self.k._tl = mock.Mock(peer=peer)
                 self.assertIs(self.k._peer_is(CLI), want, peer)
+        self.assertTrue(verified and all(verified), "V1: con close-on-exec (un papel que se gana por lo que se es)")
         with mock.patch("signal.pidfd_send_signal", mock.Mock(side_effect=AttributeError), create=True):
             self.k._tl = mock.Mock(peer=(CLI, 9, None))
             self.assertFalse(self.k._peer_is(CLI))

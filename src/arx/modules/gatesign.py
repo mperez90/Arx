@@ -918,7 +918,8 @@ class Signer:
             if why == "memory":
                 m = getattr(k, "mem_restart", None) or {}
                 seen = float(getattr(k, "mem_confirmed_at", 0.0) or 0.0)
-                return bool(m.get("at")) or 0 <= time.monotonic() - seen < VOUCH_RECENT_S
+                # (sin ninguna confirmación, `seen` es 0: no es un momento, tampoco con la máquina recién arrancada)
+                return bool(m.get("at")) or bool(seen) and 0 <= time.monotonic() - seen < VOUCH_RECENT_S
             if why == "shutdown":
                 return bool(getattr(k, "shutdown", False)) or selfprotect.shutting_down() is True
             if why == "restart":

@@ -212,7 +212,7 @@ def files_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, kfil
         b.mov_reg(6, 1),
         b.ldx_dw(1, 6, 0),                      # file
         b.ldx_w(2, 1, off["f_mode"]), b.and_imm(2, b.FMODE_WRITE), ("jeq_imm", 2, 0, "allow"),
-        b.ldx_dw(9, 1, off["f_inode"]),
+        b.ldx_dw(9, 1, off["f_inode"]), ("jeq_imm", 9, 0, "allow"),
         b.ldx_dw(3, 9, off["i_sb"]), b.ldx_dw(3, 3, off["s_magic"]),
         ("jeq_imm", 3, PROC_MAGIC, "proc"),
         ("jne_imm", 3, SYSFS_MAGIC, "allow"),

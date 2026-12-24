@@ -111,10 +111,10 @@ def start() -> bool:
             fds["seen"] = b.map_create(4, VALUE, SEEN_MAX, b"arx_py_exec", LRU_HASH)
             fds["prog"] = kshield._raw_load(program(off, fds["seen"]), b"arx_py_exec")
             fds["link"] = kshield._raw_attach(fds["prog"], "sched_process_exec")
-    except (OSError, ValueError, struct.error) as e:
+    except Exception as e:  # noqa: BLE001 - sin el programa, lo dice blind; lo demás de pymods sigue
         for fd in fds.values():
             os.close(fd)
-        _kernel.update(mode="off", why=str(e)[:120])
+        _kernel.update(mode="off", why=(str(e) or type(e).__name__)[:120])
         return False
     _kernel.update(mode="on", why=None, fds=fds)
     return True

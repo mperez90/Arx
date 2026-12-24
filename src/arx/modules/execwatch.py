@@ -929,6 +929,10 @@ def script_root(pid, start: int | None = None) -> str:
         if not same():
             return "unknown"
         same_ns = os.readlink(f"/proc/{pid}/ns/mnt") == os.readlink("/proc/self/ns/mnt")
+        if not same():
+            return "unknown"
+        if not same_ns:        # con otro espacio de montajes no hace falta mirar su raíz
+            return "own"
         from arx.modules import fsworker   # revisión L4 ronda 2 (N8): la raíz de otro, por el trabajador
         a, b = fsworker.stat(f"/proc/{int(pid)}/root"), os.stat("/")
         if not same():
@@ -937,7 +941,7 @@ def script_root(pid, start: int | None = None) -> str:
         return "unknown"
     if a is None:
         return "unknown"
-    return "host" if same_ns and (a["dev"], a["ino"]) == (b.st_dev, b.st_ino) else "own"
+    return "host" if (a["dev"], a["ino"]) == (b.st_dev, b.st_ino) else "own"
 
 
 def writable_script(ev: dict) -> str | None:

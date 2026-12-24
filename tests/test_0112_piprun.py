@@ -136,6 +136,12 @@ class TheArguments(_Seen):
             for _ in range(piprun.TRIES + 2):
                 self.assertFalse(piprun.start())
         self.assertEqual((len(asked), piprun.blind()), (piprun.TRIES, "BTF"))
+        for error, why in ((KeyError("task_struct"), "'task_struct'"), (AssertionError(), "AssertionError")):
+            piprun.reset()
+            with mock.patch.object(piprun.sys, "platform", "linux"), \
+                    mock.patch.object(piprun, "offsets", mock.Mock(side_effect=error)):
+                self.assertFalse(piprun.start())
+            self.assertEqual(piprun.blind(), why)
         closed = []
         piprun.reset()
         with mock.patch.object(piprun.sys, "platform", "linux"), mock.patch.object(piprun, "offsets", lambda: OFF), \

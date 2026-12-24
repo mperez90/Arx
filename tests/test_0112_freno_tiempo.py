@@ -583,6 +583,9 @@ class WhoIsAtTheOtherSide(unittest.TestCase):
                 self.addCleanup(os.close, fd)
                 k = selfprotect.Keeper.__new__(selfprotect.Keeper)
                 k._tl = mock.Mock(peer=(p.pid, fd, c))
+                verify = mock.patch.object(selfprotect, "_conn_verified", lambda *a, **kw: True)   # V1: aparte
+                verify.start()
+                self.addCleanup(verify.stop)
                 self.assertTrue(k._peer_is(p.pid))
                 self.assertFalse(k._peer_is(os.getpid()))
                 p.stdin.close()

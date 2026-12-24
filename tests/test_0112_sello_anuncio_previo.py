@@ -452,6 +452,7 @@ class TheGateIsKnownBeforeConnecting(unittest.TestCase):
 
         with mock.patch.object(selfprotect, "_main_pid", lambda unit: order.append("who") or 4242), \
                 mock.patch.object(selfprotect, "_peer_pid", lambda s: 4242), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "exchange", lambda s, req, limit: order.append("send") or {"ok": True}), \
                 mock.patch.object(socket, "socket", _Sock):
             self.assertEqual(selfprotect.ask_gate({"op": "status"}, path=sock), {"ok": True})

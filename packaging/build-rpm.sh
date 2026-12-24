@@ -53,6 +53,9 @@ gzip -9n -c "$ROOT/packaging/arx.1" > "$TOP/stage/arx.1.gz"
 # .deb (service.NEEDRESTART_TEXT)
 "$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from arx.modules import service; sys.stdout.write(service.NEEDRESTART_TEXT)' \
   "$ROOT/src" > "$TOP/stage/50-arx.conf"
+# 0.1.2: unix_diag en cada arranque (el gate comprueba con él quién tiene el otro extremo de sus conexiones), como el .deb
+printf '%s\n' "# Arx: the gate checks who holds the other end of each of its connections (sock_diag of unix sockets)" \
+  "unix_diag" > "$TOP/stage/arx-modules.conf"
 cat > "$TOP/stage/arx" <<'EOF'
 #!/bin/sh
 # El primer Python ≥ 3.10 que haya: en EL9 el de sistema (python3) es 3.9 y Arx corre con python3.11 o 3.12.
@@ -99,6 +102,7 @@ install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys
 install -D -m 0644 $TOP/stage/maintainers %{buildroot}/usr/lib/arx/keys/maintainers
 install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/maintainers.sig
 install -D -m 0644 $TOP/stage/50-arx.conf %{buildroot}/etc/needrestart/conf.d/50-arx.conf
+install -D -m 0644 $TOP/stage/arx-modules.conf %{buildroot}/usr/lib/modules-load.d/arx.conf
 
 %files
 /usr/lib/arx/arx.pyz
@@ -109,6 +113,7 @@ install -D -m 0644 $TOP/stage/50-arx.conf %{buildroot}/etc/needrestart/conf.d/50
 /usr/lib/arx/keys/maintainers
 /usr/lib/arx/keys/maintainers.sig
 %config(noreplace) /etc/needrestart/conf.d/50-arx.conf
+/usr/lib/modules-load.d/arx.conf
 %dir /etc/needrestart
 %dir /etc/needrestart/conf.d
 %dir /usr/lib/arx

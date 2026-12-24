@@ -230,8 +230,8 @@ class NobodyLoadsElsewhere(unittest.TestCase):
         self.assertEqual(got, self.KNOWN)
 
     def test_the_command_that_loads(self):
-        """BPF_PROG_LOAD (5) solo en _prog_load (al que solo llama prog_load, que lleva la cuenta de lo sellado) y en
-        _raw_load, y las dos por bpflsm._sys."""
+        """BPF_PROG_LOAD (5) solo en _prog_load, por bpflsm._sys. A ese solo lo llama prog_load, que lleva la cuenta de lo
+        sellado (y _raw_load, por prog_load)."""
         users = set()
         for name, tree in self.trees:
             for fn in ast.walk(tree):
@@ -244,7 +244,7 @@ class NobodyLoadsElsewhere(unittest.TestCase):
                         what = a.value if isinstance(a, ast.Constant) else getattr(a, "attr", getattr(a, "id", None))
                         if what in (5, "BPF_PROG_LOAD"):
                             users.add((name, fn.name, getattr(c.func, "attr", getattr(c.func, "id", ""))))
-        self.assertEqual(users, {("bpflsm.py", "_prog_load", "_sys"), ("kshield.py", "_raw_load", "_sys")})
+        self.assertEqual(users, {("bpflsm.py", "_prog_load", "_sys")})
         callers = set()
         for name, tree in self.trees:
             for fn in ast.walk(tree):

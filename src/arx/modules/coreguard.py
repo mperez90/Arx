@@ -89,7 +89,7 @@ def needs(btf) -> tuple[dict, dict]:
                        "thread_pid": m("task_struct", "thread_pid"), "pid_level": m("pid", "level"),
                        "pid_numbers": m("pid", "numbers"), "upid_ns": m("upid", "ns"),
                        "child_reaper": m("pid_namespace", "child_reaper"), "cgroups": m("task_struct", "cgroups"),
-                       "dfl_cgrp": m("css_set", "dfl_cgrp"), "cg_level": m("cgroup", "level"), "cg_kn": m("cgroup", "kn"),
+                       "dfl_cgrp": m("css_set", "dfl_cgrp"), "cg_level": m("cgroup", "level"), "kn": m("cgroup", "kn"),
                        "cg_self": m("cgroup", "self"), "css_parent": m("cgroup_subsys_state", "parent"),
                        "kn_name": m("kernfs_node", "name")}},
             {"loginuid": m("task_struct", "loginuid"), "mm": m("task_struct", "mm"),
@@ -128,9 +128,9 @@ def _starting(off: dict, yes: str) -> list:
     return [*_follow(6, off["real_parent"], no), *_get(7, off["tgid"], no, 4), b.ldx_w(1, 10, -40), ("jne_imm", 1, 1, no),
             *_follow(6, off["cgroups"], no), *_follow(7, off["dfl_cgrp"], no), b.stx_dw(10, 7, -56),
             *_get(7, off["cg_level"], no, 4), b.ldx_w(1, 10, -40), ("jne_imm", 1, 2, no),
-            *_follow(7, off["cg_kn"], no), *_follow(7, off["kn_name"], no), *_named(UNITS, "unit"), ("ja", no),
+            *_follow(7, off["kn"], no), *_follow(7, off["kn_name"], no), *_named(UNITS, "unit"), ("ja", no),
             "unit", b.ldx_dw(7, 10, -56), *_follow(7, off["cg_self"] + off["css_parent"], no),
-            *_follow(7, off["cg_kn"] - off["cg_self"], no), *_follow(7, off["kn_name"], no),
+            *_follow(7, off["kn"] - off["cg_self"], no), *_follow(7, off["kn_name"], no),
             *_named((vitals.ARX_SLICE,), yes),
             no]
 
@@ -253,7 +253,7 @@ def swap_program(off: dict, m: dict) -> bytes:
     return b.assemble([
         b.ldx_dw(6, 1, 0),
         b.ldx_w(1, 6, off["f_mode"]), b.and_imm(1, FMODE_READ), ("jeq_imm", 1, 0, "allow"),
-        b.ldx_dw(6, 6, off["f_inode"]),
+        b.ldx_dw(6, 6, off["f_inode"]), ("jeq_imm", 6, 0, "allow"),
         b.mov_imm(8, SWAP),
         b.ldx_w(1, 6, off["i_flags"]), b.and_imm(1, S_SWAPFILE), ("jne_imm", 1, 0, "asked"),
         b.insn(0x69, 1, 6, off["i_mode"]), b.and_imm(1, S_IFMT), ("jne_imm", 1, S_IFBLK, "allow"),

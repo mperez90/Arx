@@ -105,6 +105,7 @@ REVIEWED = {
     "modules.smbwatch:_seen": STATE,
     "modules.snapshot:_index_cache": KEYED,
     "modules.trust:_memo": KEYED,
+    "modules.tablestate:_seen": "lo que había en la tabla, por su generación, y solo hasta cuándo vale",
     "modules.vaccines:_samples_cache": KEYED,
     "modules.witness:_started_cache": KEYED,
     "modules.yara:_cache": KEYED,
@@ -119,6 +120,7 @@ RULE_EXCEPTIONS = {
     "modules.burst:_cache:reset": "vaciarla",
     "modules.canaryops:_memo:_reset_for_tests": "vaciarla",
     "modules.fusefence:_cache:adopt_hung": "invalida lo de un FUSE colgado",
+    "modules.fusefence:_cache:forget_hung": "invalida: ese FUSE volvió a contestar",
     "modules.fusefence:_cache:invalidate": "invalida",
     "modules.fusefence:_cache:note_hung": "invalida lo de un FUSE colgado",
     "modules.integrity:_ssh_ca_cache:clear_ssh_ca_cache": "vaciarla",
@@ -135,6 +137,7 @@ RULE_EXCEPTIONS = {
     "modules.sigma:_cache:load_rules": "una carpeta ilegible da su propia firma: al leerse, otra firma y se recarga",
     "modules.smbwatch:_seen:sweep": "el estado de lo visto en el barrido",
     "modules.snapshot:_index_cache:_signed_record": "solo dura una pasada (clear al acabar)",
+    "modules.tablestate:_seen:pinned": "invalida: los puertos de SSH cambiaron",
     "redact:_known_cache:invalidate_known": "vaciarla",
     "redact:_known_cache:known_secrets": "sin firma (None, None) nunca se usa lo guardado",
 }

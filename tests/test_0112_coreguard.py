@@ -41,7 +41,7 @@ OFF = {"tgid": 0x10, "group_leader": 0x18, "start": 0x28, "loginuid": 0x30, "mm"
                    "LOCKDOWN_BPF_READ_KERNEL": 23, "LOCKDOWN_BPF_WRITE_USER": 16},
        "real_parent": 0x50, "task_fs": 0x58, "thread_pid": 0x60, "cgroups": 0x68, "fs_root": 0x18, "path_dentry": 0x08,
        "pid_level": 0x04, "pid_numbers": 0x60, "upid_ns": 0x08, "child_reaper": 0x40, "dfl_cgrp": 0x88, "cg_level": 0xEC,
-       "cg_kn": 0x100, "cg_self": 0x10, "css_parent": 0xD0, "kn_name": 0x70}
+       "kn": 0x100, "cg_self": 0x10, "css_parent": 0xD0, "kn_name": 0x70}
 MM, EXE, EXE_INODE, EXE_SB, FILE, INODE, PT = (0x100000 * i for i in range(2, 9))
 KEY = bpflsm.file_key(0x800002, 77, 5)
 WAYS = {cg.KCORE: 20, cg.DEVMEM: 2, cg.MODULE: 1, cg.HIBERNATE: 5, cg.BPFREAD: 23, cg.BPFWRITE: 16}
@@ -252,9 +252,9 @@ class ABpfProgram(Programs):
                     (TASK + f["cgroups"], self.SET), (self.THREAD + f["pid_numbers"] + f["upid_ns"], self.NS),
                     (self.NS + f["child_reaper"], self.INIT), (self.INIT + f["task_fs"], self.INIT_FS),
                     (self.INIT_FS + f["fs_root"] + f["path_dentry"], self.ROOT), (self.FS + f["fs_root"] + f["path_dentry"], root),
-                    (self.SET + f["dfl_cgrp"], self.UNIT_CG), (self.UNIT_CG + f["cg_kn"], self.UNIT_KN),
+                    (self.SET + f["dfl_cgrp"], self.UNIT_CG), (self.UNIT_CG + f["kn"], self.UNIT_KN),
                     (self.UNIT_CG + f["cg_self"] + f["css_parent"], self.SLICE_CG + f["cg_self"]),
-                    (self.SLICE_CG + f["cg_kn"], self.SLICE_KN), (self.UNIT_KN + f["kn_name"], self.UNIT_NAME),
+                    (self.SLICE_CG + f["kn"], self.SLICE_KN), (self.UNIT_KN + f["kn_name"], self.UNIT_NAME),
                     (self.SLICE_KN + f["kn_name"], self.SLICE_NAME)]
         more = [(self.ATTR, u32(kind)), (self.PARENT + f["tgid"], u32(parent)), (self.THREAD + f["pid_level"], u32(ns)),
                 (self.UNIT_CG + f["cg_level"], u32(level)), (self.UNIT_NAME, unit + b"\0basura"),
@@ -289,7 +289,7 @@ class ABpfProgram(Programs):
             self.assertEqual(self.load(unit=unit, top=b"arx.slice"), self.PASS, unit)
             self.assertEqual(self.load(unit=unit, top=b"arx.slice", session=True), self.DENIED, unit)
         for k in ({"unit": b"arx-gate.servicex"}, {"unit": b"arx-gate.service.d"}, {"unit": b"arx.servic"}, {"unit": b"arx"},
-                  {"unit": b""}, {"unit": b"xarx.service"}, {"unit": b"arx-gate.service-otra-mas-larga"},
+                  {"unit": b""}, {"unit": b"xarx.service"}, {"unit": b"mysql-db.service"}, {"unit": b"arx-gate.service-otra-mas-larga"},
                   {"top": b"system.slice"}, {"top": b"arx.slice2"}, {"top": b"arx.slic"}, {"level": 1}, {"level": 3},
                   {"parent": 2}, {"parent": PID}, {"parent": 0}):
             self.assertEqual(self.load(**{"unit": b"arx-gate.service", "top": b"arx.slice", **k}), self.DENIED, k)
@@ -298,8 +298,8 @@ class ABpfProgram(Programs):
         """Lo que no se puede leer no reconoce a nadie: ni a Arx ni a un contenedor."""
         f, arx = OFF, {"unit": b"arx.service", "top": b"arx.slice"}
         for at in (TASK + f["real_parent"], self.PARENT + f["tgid"], TASK + f["cgroups"], self.SET + f["dfl_cgrp"],
-                   self.UNIT_CG + f["cg_level"], self.UNIT_CG + f["cg_kn"], self.UNIT_KN + f["kn_name"], self.UNIT_NAME,
-                   self.UNIT_CG + f["cg_self"] + f["css_parent"], self.SLICE_CG + f["cg_kn"], self.SLICE_KN + f["kn_name"],
+                   self.UNIT_CG + f["cg_level"], self.UNIT_CG + f["kn"], self.UNIT_KN + f["kn_name"], self.UNIT_NAME,
+                   self.UNIT_CG + f["cg_self"] + f["css_parent"], self.SLICE_CG + f["kn"], self.SLICE_KN + f["kn_name"],
                    self.SLICE_NAME):
             self.assertEqual(self.load(gone=(at,), **arx), self.DENIED, hex(at))
         for at in (TASK + f["thread_pid"], self.THREAD + f["pid_level"], self.THREAD + f["pid_numbers"] + f["upid_ns"],
@@ -588,12 +588,13 @@ class TheBase(unittest.TestCase):
         self.c.look(None, 100.0, False, True)
         with mock.patch.object(cg, "signature", lambda paths: tuple(now[p] for p in paths)), \
                 mock.patch.object(cg, "allowed", lambda learned, trusted: {}), mock.patch.object(cg, "swap_ids", set):
-            self.c.prepare({"/opt/x": kshield.X_BPFREAD | kshield.X_SWAP, "/opt/y": kshield.X_SWAP})
+            learned = {"/opt/x": kshield.X_BPFREAD | kshield.X_SWAP, "/opt/y": kshield.X_SWAP}
+            self.c.prepare(learned)
             self.assertFalse(self.c.due(101.0, False))
             for path, want in (("/usr/bin/falco", True), ("/opt/x", True), ("/opt/y", False)):
                 now[path] += 1
                 self.assertIs(self.c.due(101.0, False), want, path)
-                self.c.prepare({"/opt/x": kshield.X_BPFREAD})
+                self.c.prepare(learned)
                 self.assertFalse(self.c.due(101.0, False))
         self.assertEqual(cg.signature(["/no/existe"]), (None,))
 
@@ -992,6 +993,8 @@ class WhatThePersonSees(unittest.TestCase):
                     f = self.find(target=code, session=True, loginuid=uid, exe="/usr/bin/bpftool")
                     self.assertEqual(f["sev"] == "crit", crit, (uid, code))
                     self.assertEqual(f["target"].get("session"), "nonadmin" if crit else None)
+                    if code == cg.TRACE:                  # lo normal en quien administra no lo es en otra cuenta
+                        self.assertEqual("bpftool" in f["why"], not crit)
             self.assertNotEqual(self.find(target=cg.TRACE, session=False, loginuid=1001)["sev"], "crit")
             self.assertEqual(self.find(target=cg.MODULE | cg.WIDE, session=True, loginuid=1001)["sev"], "info")
 

@@ -19,7 +19,8 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 from arx.modules import bpflsm, kshield, piprun, selfprotect, webopen  # noqa: E402
 
-CALLS = {("modules/bpflsm.py", "map_create"), ("modules/bpflsm.py", "prog_load"), ("modules/bpflsm.py", "attach"),
+CALLS = {("modules/bpflsm.py", "map_create"), ("modules/bpflsm.py", "prog_load"), ("modules/bpflsm.py", "_prog_load"),
+         ("modules/bpflsm.py", "attach"),
          ("modules/kshield.py", "_raw_load"), ("modules/kshield.py", "_raw_attach"), ("modules/ownmark.py", "_link"),
          ("modules/sysctlguard.py", "load"), ("modules/sysctlguard.py", "attach")}
 ONLY_OF_ITS_MODULE = {"attach", "_link", "load"}     # nombres de muchos: cuentan solo si se sabe de qué módulo son
@@ -29,7 +30,7 @@ OF_THE_GATE = {
     ("modules/kguard.py", "SessionMaps"), ("modules/kguard.py", "KernelCover"), ("modules/kshield.py", "ValuableBrake"),
     ("modules/kshield.py", "Lineage"), ("modules/kshield.py", "ShieldMaps"), ("modules/modguard.py", "ModGuard"),
     ("modules/readerlog.py", "ReaderLog"), ("modules/selfprotect.py", "Keeper"), ("modules/gate.py", "Gate"),
-    ("modules/sysctlguard.py", "SysctlGuard"),
+    ("modules/sysctlguard.py", "SysctlGuard"), ("modules/procguard.py", "ProcGuard"),
 }
 NOT_BUILDING = {"selfprotect.Keeper._mine"}          # se le pregunta a la clase, sin construirla
 WHERE_THE_GATE_STARTS = {"modules/gate.py", "modules/gaterelay.py"}

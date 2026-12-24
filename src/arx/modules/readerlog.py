@@ -83,7 +83,8 @@ def program(off: dict, files_fd: int, protect_fd: int, log_fd: int, ring_fd: int
         b.ld_map_fd(1, ring_fd), b.mov_reg(2, 10), b.add_imm(2, K + 24), b.mov_imm(3, 8), b.mov_imm(4, WAKE_ALWAYS),
         b.call(HELPER_RINGBUF_OUTPUT)]
     return b.assemble([
-        b.mov_reg(6, 1), b.ldx_dw(1, 6, 0), b.ldx_dw(2, 1, off["f_inode"]), b.ldx_dw(8, 2, off["i_ino"]),
+        b.mov_reg(6, 1), b.ldx_dw(1, 6, 0), b.ldx_dw(2, 1, off["f_inode"]), ("jeq_imm", 2, 0, "out"),
+        b.ldx_dw(8, 2, off["i_ino"]),
         b.stx_dw(10, 8, F), b.ldx_dw(3, 2, off["i_sb"]), b.ldx_w(3, 3, off["s_dev"]), b.stx_dw(10, 3, F + 8),
         b.ld_map_fd(1, files_fd), b.mov_reg(2, 10), b.add_imm(2, F), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "out"), b.ldx_w(7, 0, 0),

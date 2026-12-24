@@ -41,7 +41,6 @@ OF_A_PROCESS = {
     ("modules/vitals.py", "kubelet_package_file"): "una ruta; del proceso responde _real_kubelet",
 }
 CHANGED_BY_PATH = {
-    ("modules/canaryecho.py", "_write_keyring"): "el estado de Arx",
     ("modules/canaryecho.py", "_reset_for_clone"): "el estado de Arx",
     ("modules/response/quarantine.py", "_make_room"): "el almacén de la cuarentena, solo de root",
     ("modules/response/quarantine.py", "_keep"): "el almacén de la cuarentena, solo de root",
@@ -49,7 +48,6 @@ CHANGED_BY_PATH = {
     ("modules/response/quarantine.py", "forget_quarantined"): "el almacén de la cuarentena, solo de root",
     ("modules/response/quarantine.py", "restore_quarantined"): "el almacén de la cuarentena, solo de root",
     ("modules/response/quarantine.py", "_drop_empty_quarantine"): "el almacén de la cuarentena, solo de root",
-    ("modules/response/actuators.py", "_flood_response"): "/proc/sys, del núcleo",
 }
 
 

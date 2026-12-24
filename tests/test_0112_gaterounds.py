@@ -307,7 +307,7 @@ class TheLoopTouchesNoTree(unittest.TestCase):
     def test_the_watcher_looks_at_them_every_second(self):
         with open(gate.__file__, encoding="utf-8", newline="\n") as f:
             tree = ast.parse(f.read())
-        (dog,) = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "watchdog"]
+        (dog,) = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_watchdog"]
         self.assertIn("g.rounds.check", [ast.unparse(n) for n in ast.walk(dog) if isinstance(n, ast.Attribute)])
 
     def test_each_step_says_where_it_is(self):
