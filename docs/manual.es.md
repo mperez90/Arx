@@ -898,8 +898,14 @@ medio y no se envía. Una parada por un apagado del sistema queda como aviso baj
 ocurre (se canceló) y el sistema sigue en marcha en el mismo arranque, te avisa en crítico: cuando
 Arx vuelve, o a los 10 minutos si sigue parado.
 
-El resto de acciones de `service` (`restore`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
-`refresh-maintenance`) las ejecutan systemd y el paquete. No hace falta ejecutarlas a mano.
+Arx escribe sus unidades enteras: la nueva queda en el disco, en su sitio, o la de antes sigue como estaba y la
+orden lo dice y acaba con error. Si una unidad aparece vacía o a medias (un disco que se llenó, un corte de luz),
+Arx la vuelve a escribir y te lo dice: el guardián mientras corre, `arx-firewall` al arrancar el servidor y el
+temporizador que hace volver al guardián.
+
+El resto de acciones de `service` (`restore`, `mend`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
+`refresh-maintenance`) las ejecutan systemd y el paquete. No hace falta ejecutarlas a mano, salvo
+`refresh-maintenance` cuando una actualización diga que las unidades no están al día.
 
 ---
 
@@ -4384,7 +4390,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 `arx intel`, `arx vaccines`, `arx proposals`, `arx telemetry`).
 
 **Internos:** `witness serve` y `console serve` (primer plano) los arrancan sus unidades de systemd; `remote serve` es
-la orden forzada de `arx remote`. `service stopped`, `service down`, `service shutdown-check` y
+la orden forzada de `arx remote`. `service stopped`, `service down`, `service shutdown-check`, `service mend` y
 `service refresh-maintenance` los ejecutan las unidades de systemd y la actualización del paquete. `gate relay` lo lanza
 el guardián durante una actualización del paquete: mantiene la protección del gate en el núcleo y se la pasa al gate
 nuevo. No son para uso manual.

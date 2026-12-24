@@ -124,7 +124,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "egress_lasting": ("T1071",),   # 0.1.2 · egreso: un destino a todas horas, sin ritmo
     "egress_volume": ("T1041", "T1030"),    # y mucho más enviado en un día de lo que ese actor le manda
     "learned_bad": ("T1071",),   # 0.1.2 · egreso: lo aprendido, vuelto a contrastar
-    "table_emptied": ("T1686",), "cut_late": ("T1686",),   # 0.1.2 · egreso: los servicios vigilados, sin su corte
+    "table_emptied": ("T1686",), "nft_table_changed": ("T1686",), "cut_late": ("T1686",),   # 0.1.2 · egreso: los servicios vigilados, sin su corte
     "sensor_flooded": ("T1685",),   # 0.1.2 · egreso: más conexiones de las que se anotan por cuenta
     "service_login_new": ("T1078",),
     "local_auth_failure": ("T1110",),
@@ -250,6 +250,7 @@ BY_GROUP: dict[str, tuple[str, ...]] = {
     "fstab": ("T1564.013",),
     "gitconfig": ("T1546",),
     "net_ifupdown": ("T1546",),
+    "sysctl_conf": ("T1685",),
 }
 
 

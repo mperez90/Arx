@@ -12,7 +12,8 @@ from arx import runcmd
 from arx.i18n import tr
 from arx.modules import procsig, vitals
 from arx.modules.response import _base, actuators, confinement, policy
-from arx.textio import textlines
+from arx.textio import kernel_set
+from arx.textio import kernel_set, textlines
 
 
 HOLD_STOP_S = 20   # lo que se espera a que systemd pare la zona antes de matarla
@@ -203,8 +204,7 @@ def _hold_area() -> str | None:
             return None
         os.makedirs(f"{CGROUP_FS}/{path}/keep", exist_ok=True)
         for pid in procs:   # el guardián, a su subgrupo (Delegate: la zona es nuestra)
-            with open(f"{CGROUP_FS}/{path}/keep/cgroup.procs", "w") as f:
-                f.write(pid)
+            kernel_set(f"{CGROUP_FS}/{path}/keep/cgroup.procs", pid)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return path
@@ -259,8 +259,7 @@ def _move_into(cell: str, pid: int, birth: int | None) -> str | None:
         if not origin or confinement._in_container(pid):
             return None
         try:
-            with open(f"{CGROUP_FS}/{cell}/cgroup.procs", "w") as f:
-                f.write(str(pid))
+            kernel_set(f"{CGROUP_FS}/{cell}/cgroup.procs", pid)
         except OSError:
             return None
         alive = proc.fd is None or procsig._unreaped(proc.fd)
@@ -386,8 +385,7 @@ def _release_cells(revert: dict) -> set[int]:
                             "result": tr("released, but its service or session ({origin}) no longer exists: ended "
                                          "instead of resuming it outside any unit", origin=origin)})
                 continue
-            with open(f"{CGROUP_FS}/{origin}/cgroup.procs", "w") as f:
-                f.write(str(pid))
+            kernel_set(f"{CGROUP_FS}/{origin}/cgroup.procs", pid)
         except OSError:
             pass
         finally:
@@ -580,8 +578,7 @@ def _freeze_cgroup(path: str, on: bool) -> bool:
     if not (confinement._CGROUP_PATH_RE.match(path) and ".." not in path and f"{confinement._CONFINE_SLICE}/" in f"{path}/"):
         return False
     try:
-        with open(f"{CGROUP_FS}/{path}/cgroup.freeze", "w") as f:
-            f.write("1" if on else "0")
+        kernel_set(f"{CGROUP_FS}/{path}/cgroup.freeze", int(on))
         return True
     except OSError:
         return False
@@ -615,8 +612,7 @@ def _freeze_scope(path: str, uid: int, on: bool) -> bool:
     try:
         if os.stat(target).st_uid != 0:
             return False
-        with open(target, "w") as f:
-            f.write("1" if on else "0")
+        kernel_set(target, "1" if on else "0")
     except OSError:
         return False
     try:   # quién lo congeló, en el propio cgroup: sin registro que lo nombre, el guardián lo suelta al arrancar
@@ -645,8 +641,7 @@ def _freeze_container(cgroup: str, on: bool) -> bool:
     if not box or box["cgroup"] != path or ".." in path.split("/") or not re.fullmatch(r"[A-Za-z0-9@_.:/\\-]{1,512}", path):
         return False
     try:
-        with open(f"{CGROUP_FS}/{path}/cgroup.freeze", "w") as f:
-            f.write("1" if on else "0")
+        kernel_set(f"{CGROUP_FS}/{path}/cgroup.freeze", int(on))
         return True
     except OSError:
         return False

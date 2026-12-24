@@ -29,7 +29,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import born, kexec, piprun, privwatch, procring, procsig, statsig, vitals, weblog
+from arx.modules import born, cnsilence, kexec, piprun, privwatch, procring, procsig, statsig, vitals, weblog
 from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
@@ -103,7 +103,7 @@ def recent_exec(pid: int, start: int) -> dict | None:
 def status() -> dict:
     from arx.modules import execfanwatch
     return {"mode": _state.get("mode"), "lost": _state.get("lost", 0), "rcvbuf": _state.get("rcvbuf"),
-            "capture": execfanwatch.status(),
+            "connector": cnsilence.status(), "capture": execfanwatch.status(),
             "containers": {"checked": _state.get("ctr_checked", 0), "skipped": _state.get("ctr_skipped", 0)}}
 
 
@@ -246,11 +246,18 @@ def _observe(what: int, pid: int) -> None:
         pass
 
 
+def _ask(sock: socket.socket, times: int = 1) -> None:
+    """Pide al núcleo los avisos por esa conexión."""
+    payload = struct.pack("=IIIIHH", CN_IDX_PROC, CN_VAL_PROC, 0, 0, 4, 0) + struct.pack("=I", PROC_CN_MCAST_LISTEN)
+    msg = struct.pack("=IHHII", 16 + len(payload), NLMSG_DONE, 0, 0, sock.getsockname()[0]) + payload
+    for _ in range(times):
+        sock.send(msg)
+
+
 def _subscribe() -> socket.socket:
     sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_CONNECTOR)
     sock.bind((0, CN_IDX_PROC))
-    payload = struct.pack("=IIIIHH", CN_IDX_PROC, CN_VAL_PROC, 0, 0, 4, 0) + struct.pack("=I", PROC_CN_MCAST_LISTEN)
-    sock.send(struct.pack("=IHHII", 16 + len(payload), NLMSG_DONE, 0, 0, sock.getsockname()[0]) + payload)
+    _ask(sock)
     _state["rcvbuf"] = _grow_buffer(sock)
     return sock
 
@@ -1327,8 +1334,9 @@ def retry_pending(pending: collections.deque, root: str, enforce, now: float | N
 # Revisión 0.1.2, 04-A2: todo OSError era «ENOBUFS, se cuenta y se sigue», sin pausa. Un socket roto (EBADF, un error
 # que se repite) giraba al 100 % de un núcleo contando «eventos perdidos». ENOBUFS sigue igual (el socket está bien y
 # los datos siguen llegando); lo demás espera con retroceso y, al tercero seguido, se rehace la suscripción. El recv
-# despierta cada IDLE_BEAT_S sin exec: el latido dice al guardián que el hilo no está colgado.
-IDLE_BEAT_S = 60.0
+# despierta cada IDLE_BEAT_S sin exec: el latido dice al guardián que el hilo no está colgado, y `cnsilence` comprueba si es
+# que no nace nadie o que el núcleo no lo cuenta.
+IDLE_BEAT_S = cnsilence.BEAT_S
 STALE_S = 300.0
 RECREATE_AFTER = 3
 _ENOBUFS = frozenset({errno.ENOBUFS, 105})   # 105: el de Linux, el único sitio con este conector
@@ -1337,9 +1345,67 @@ _thread: list = [None]
 _listen_args: list = [None]
 
 
+def _on_exec(pid: int, root: str, enforce, ts: int | None, pending: collections.deque | None = None) -> None:
+    """Un exec: su servicio, su contenedor, y si es una orden que acaba de llegar."""
+    try:
+        got = handle_pid(pid, root, enforce, ts, wait=False)
+        if got is PENDING and pending is not None:
+            pending.append((pid, time.monotonic()))
+        if got is None or got is PENDING:
+            container_exec(pid)  # W2: no es (aún) de un servicio; ¿es drift en un contenedor?
+            _escape_check(pid)  # 0.1.2 · cobertura-red (06-H3): herramientas de escape o ya fuera
+    except Exception as _err:
+        vitals.swallowed("execwatch._on_exec", _err)
+        return
+    _command_check(pid)   # 0.1.2 · lim-red (revisión, punto 8): ¿una orden que acaba de llegar?
+    piprun.on_exec(pid)
+
+
+def _catch_up(since: float, root: str, enforce, seen: dict) -> int:
+    """El núcleo no contó lo que nació desde `since` (cnsilence.clock): cada proceso vivo de entonces acá se mira como si su
+    exec acabara de llegar, una vez por programa que corra (`seen`). Cuántos son."""
+    live = []
+    try:
+        pids = [int(n) for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        pids = []
+    for pid in pids:
+        st = _stat(pid)
+        if st and st[1] >= (since - 1.0) * born.CLK_TCK:
+            live.append((st[1], pid))
+    procring.lost()   # lo que se daba por vivo ya no se prueba: su salida pudo no contarse
+    born.lost()
+    _judge([pid for _start, pid in sorted(live)], root, enforce, seen)
+    return len(live)
+
+
+def _judge(pids: list[int], root: str, enforce, seen: dict) -> None:
+    """Procesos vivos de los que no llegó aviso: cada uno, como un exec que llega ahora."""
+    fresh = False
+    for pid in pids:
+        try:
+            now = (_stat(pid), os.readlink(f"/proc/{pid}/exe"))
+        except OSError:   # terminó, o es un hilo del núcleo
+            continue
+        if seen.get(pid) == now:
+            continue
+        seen[pid], fresh = now, True
+        _observe(PROC_EVENT_EXEC, pid)
+        _on_exec(pid, root, enforce, None)
+    if not fresh:
+        return
+    if not privwatch.has_reader():
+        privwatch.lost(enforce)
+    if _state.get("wake"):
+        _state["wake"]("exec")
+
+
 def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> None:
     gen = _gen[0] if gen is None else gen   # sin generación: la de ahora (las pruebas lo llaman así)
     pending: collections.deque = collections.deque(maxlen=PENDING_MAX)
+    judged: dict = {}
+    ear = cnsilence.Ear("exec", _ask, _subscribe, lambda since: _catch_up(since, root, enforce, judged))
+    unseen = cnsilence.Unseen()
     retried = 0.0
     fails = 0
     while _gen[0] == gen:
@@ -1348,10 +1414,16 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
             sock.settimeout(ASYNC_WAIT_S if pending else IDLE_BEAT_S)
             data = sock.recv(1 << 16)
             fails = 0
+            ear.heard()
         except TimeoutError:
             data = b""
+            try:
+                sock = ear.quiet(sock)
+            except Exception as _err:  # noqa: BLE001 - comprobarlo nunca para al lector
+                vitals.swallowed("execwatch._listen", _err)
         except OSError as e:
             if e.errno in _ENOBUFS:   # el kernel tiró eventos; se cuenta y se sigue
+                ear.heard()
                 _state["lost"] += 1
                 procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
                 born.lost()
@@ -1388,18 +1460,14 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
             _observe(what, pid)
             if what != PROC_EVENT_EXEC:
                 continue
+            _on_exec(pid, root, enforce, ts, pending)
+        if ear.ever and not ear.deaf:
             try:
-                got = handle_pid(pid, root, enforce, ts, wait=False)
-                if got is PENDING:
-                    pending.append((pid, time.monotonic()))
-                if got is None or got is PENDING:
-                    container_exec(pid)  # W2: no es (aún) de un servicio; ¿es drift en un contenedor?
-                    _escape_check(pid)  # 0.1.2 · cobertura-red (06-H3): herramientas de escape o ya fuera
-            except Exception as _err:
+                if found := unseen.look(sock):   # vive, y nadie contó que naciera
+                    _judge(found, root, enforce, judged)
+                    privwatch.lost(enforce)
+            except Exception as _err:  # noqa: BLE001 - buscarlo nunca para al lector
                 vitals.swallowed("execwatch._listen", _err)
-                continue
-            _command_check(pid)   # 0.1.2 · lim-red (revisión, punto 8): ¿una orden que acaba de llegar?
-            piprun.on_exec(pid)
         if pending and time.monotonic() - retried >= ASYNC_WAIT_S:
             retry_pending(pending, root, enforce)
             retried = time.monotonic()
@@ -1414,7 +1482,7 @@ def health() -> dict:
     t = _thread[0]
     beat = _state.get("beat")
     return {"alive": t is not None and t.is_alive(), "idle_s": None if beat is None else time.monotonic() - beat,
-            "stale_s": STALE_S, "error": _state.get("error")}
+            "stale_s": STALE_S, "error": _state.get("error"), "silent_s": cnsilence.silent_s()}
 
 
 def restart() -> bool:

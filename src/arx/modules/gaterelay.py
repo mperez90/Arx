@@ -75,13 +75,10 @@ def read_state(path: str = STATE) -> dict:
 
 
 def write_state(st: dict, path: str = STATE) -> None:
+    from arx import config
     with contextlib.suppress(OSError):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(st, f)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        config.write_file(path, json.dumps(st))
 
 
 def preload(cfg: dict | None = None) -> None:
@@ -807,6 +804,8 @@ def start_watch(relay: Relay, progress: list, leaving, poll: float = POLL_S, sta
     de un apagado (sale en el acto, sin esperar el plazo de systemd) y el vigía: si el bucle principal no da una vuelta
     en `stall` segundos, lo dice y sale en orden (Relay.stalled). Devuelve el evento que lo para."""
     import threading
+
+    from arx.modules import vitals
     stop = threading.Event()
 
     def loop():
@@ -839,5 +838,5 @@ def start_watch(relay: Relay, progress: list, leaving, poll: float = POLL_S, sta
                     relay.stalled(idle)
                 exit_fn(3)
                 return
-    threading.Thread(target=loop, name="arx-relay-watch", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(loop,), name="arx-relay-watch", daemon=True).start()
     return stop

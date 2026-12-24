@@ -41,7 +41,7 @@ import time
 import urllib.parse
 
 from arx import fsname, memo
-from arx.modules import webroots, webworkers
+from arx.modules import vitals, webroots, webworkers
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK, FAN_UNLIMITED_MARKS = 0x0, 0x1, 0x2, 0x20
 FAN_CLOSE_WRITE, FAN_EVENT_ON_CHILD, FAN_Q_OVERFLOW = 0x8, 0x08000000, 0x4000
@@ -528,7 +528,7 @@ def start() -> bool:
     _by_handle.clear()
     webworkers.refresh()   # quién sirve la web, antes del primer aviso
     mark_new(libc)
-    threading.Thread(target=_listen, args=(fd, libc), name="arx-webwrite", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(_listen, fd, libc), name="arx-webwrite", daemon=True).start()
     return True
 
 

@@ -548,7 +548,7 @@ class TheStateFile(Base):
         t.join(5)
 
     def test_who_reads_it_and_what(self):
-        """En el gate, `prevent_asked` (que solo puede acabar antes); el guardián, si llegó a correr (que solo puede añadir un
+        """En el gate, `prevent_asked` (que solo puede acabar antes) y cuándo se reinició por un hilo suyo; el guardián, si llegó a correr (que solo puede añadir un
         aviso)."""
         tree = ast.parse(Path(gate.__file__).read_text(encoding="utf-8"))
         readers = {}
@@ -557,7 +557,8 @@ class TheStateFile(Base):
                 readers[fn.name] = {n.args[0].value for n in ast.walk(fn) if isinstance(n, ast.Call) and
                                     isinstance(n.func, ast.Attribute) and n.func.attr == "get" and
                                     "_state_path()" in ast.unparse(n.func.value)}
-        self.assertEqual(readers, {"_update_state": set(), "take_loose": {"prevent_asked"}, "run_service": {"prevent_asked"},
+        self.assertEqual(readers, {"_update_state": set(), "take_loose": {"prevent_asked"}, "_run_service": {"prevent_asked"},
+                                   "_look_threads": {"gave_up"},
                                    "health_findings": {"ran"}, "status": set()})
         here = Path(gate.__file__).parents[1]
         self.assertEqual({str(p.relative_to(here)) for p in here.rglob("*.py") if '"gate_state.json"' in p.read_text(encoding="utf-8")},
@@ -649,7 +650,7 @@ class WhatTheGuardSays(Base):
         self.assertEqual(asked[2]["enforce"], False)
 
     def test_the_service_uses_it_before_the_marks(self):
-        src = inspect.getsource(gate.run_service)
+        src = inspect.getsource(gate._run_service)
         self.assertLess(src.index("g.take_loose(keeper)"), src.index("g.mode = effective_mode(cfg, g.said)"))
         self.assertLess(src.index("g.mode = effective_mode(cfg, g.said)"), src.index("g.mark_zones()"))
         self.assertLess(src.index("g.said = keeper.guard_said()"), src.index("effective_mode(cfg_now, g.said)"))

@@ -68,29 +68,11 @@ def _key_path():
 
 
 def secret() -> bytes:
-    """La llave del latido: se crea una vez (0600) y nunca sale del host (al testigo solo va la pública)."""
-    path = _key_path()
-    try:
-        with open(path, encoding="ascii", newline="\n") as f:
-            raw = bytes.fromhex(f.read().strip())
-        if len(raw) == 32:
-            return raw
-    except (FileNotFoundError, ValueError):
-        pass
-    raw = os.urandom(32)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(raw.hex() + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    try:
-        os.link(tmp, path)      # si otro proceso la creó a la vez, vale la suya
-    except FileExistsError:
-        os.unlink(tmp)
-        return secret()
-    os.unlink(tmp)
-    return raw
+    """La llave del latido: se crea una vez (0600) y nunca sale del host (al testigo solo va la pública). Si la tiene el gate,
+    solo la lee él."""
+    from arx.modules import gatesign
+    gatesign.only_here()
+    return config.secret_once(_key_path())
 
 
 def public_hex(sec: bytes | None = None) -> str:

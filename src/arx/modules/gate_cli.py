@@ -158,6 +158,11 @@ def run(args: argparse.Namespace) -> int:
     from arx.modules import gate, guard
     cmd = getattr(args, "gate_cmd", None) or "status"
     if cmd == "run":
+        from arx.modules import sysctls, vitals
+        try:
+            sysctls.keep()   # antes de abrir sus grupos: con un límite por debajo de lo que necesita, el núcleo no se los da
+        except Exception as err:  # noqa: BLE001 - el gate arranca igual
+            vitals.swallowed("gate_cli.run", err)
         return gate.run_service()
     if cmd == "relay":
         from arx.modules import gaterelay

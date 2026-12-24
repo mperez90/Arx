@@ -25,6 +25,7 @@ import argparse
 import atexit
 import gc
 import sys
+import threading
 import time
 
 from arx import __version__, term
@@ -1375,7 +1376,9 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("stopped", help=tr("report that Arx was stopped (systemd runs it)"))
     ssub.add_parser("down", help=tr("report Arx's real systemd restart state (systemd runs it)"))
     ssub.add_parser("shutdown-check", help=tr("say whether a shutdown Arx stopped for did happen (systemd runs it)"))
+    ssub.add_parser("revive-due", help=tr("whether arx-revive has to start Arx again (systemd runs it)"))
     ssub.add_parser("refresh-maintenance", help=tr("refresh the maintenance slice after a package upgrade"))
+    ssub.add_parser("mend", help=tr("write again any unit of Arx left empty or cut short (systemd runs it)"))
     ssub.add_parser("dns-watch", help=tr("watch the DNS answers this host receives, from boot (systemd runs it)"))
     p_acc = sub.add_parser("accept", help=tr("accept a legitimate change as normal (adds it to the "
                                              "baseline)"))
@@ -1438,6 +1441,11 @@ def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
     return any(getattr(args, k, False) is True for k in ("json", "as_json", "indicators", "public"))
 
 
+def _thread_died(died) -> None:
+    from arx.modules import vitals
+    vitals.thread_died(died)
+
+
 def _streams_never_break() -> None:
     """Un nombre de fichero que no es UTF-8 (un str con sustitutos) escrito en la terminal o en el journal no tumba al
     que avisa: lo que no se puede codificar sale escapado (fsname.shown es lo que lo enseña bien)."""
@@ -1452,6 +1460,7 @@ def main(argv: list[str] | None = None) -> int:
     _streams_never_break()
     from arx.modules import netguard
     netguard.install()   # revisión L4: ningún hilo de Arx se queda esperando a un resolutor DNS que no contesta
+    threading.excepthook = _thread_died   # y ninguno termina por un error sin que se cuente
     p = build_parser()
     args = p.parse_args(argv)
     if args.cmd != "guard":   # 0.1.2 · canarios (X1): fuera del guardián, la llave de los cebos solo en su ventana

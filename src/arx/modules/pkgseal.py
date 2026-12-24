@@ -535,11 +535,7 @@ def _keep_keys(files: list[str], extra: list[bytes] | None = None, want: set | N
             pass
         if not _may_write("pkgseal-keys", digest):
             return
-        tmp = p.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, p)
+        config.write_file(p, data)
         _announce("pkgseal-keys", digest)
 
 
@@ -1569,8 +1565,7 @@ def _self_download(st: tuple[bytes, str], s: dict, keys: list, budget: list[int]
         url = SELF_RELEASE_URL.format(version=s["version"], name=name)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Arx"})
-            with urllib.request.urlopen(req, timeout=30) as r, \
-                    open(dest, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as out:
+            with urllib.request.urlopen(req, timeout=30) as r, config.writing(dest) as out:
                 n = 0
                 while chunk := r.read(1 << 20):
                     n += len(chunk)
@@ -1635,8 +1630,7 @@ def _self_by_sums(s: dict, data, download: bool, budget: list[int]) -> tuple[str
         url = repoindex.RELEASE_URL.format(tag=str(s["version"]).replace("~", "")) + name
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Arx"})
-            with urllib.request.urlopen(req, timeout=30) as r, \
-                    open(dest, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as out:
+            with urllib.request.urlopen(req, timeout=30) as r, config.writing(dest) as out:
                 n = 0
                 while chunk := r.read(1 << 20):
                     n += len(chunk)

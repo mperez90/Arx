@@ -421,7 +421,7 @@ class Learning(Base):
 
     def test_the_service_writes_it_before_the_slow_part_of_its_start(self):
         import inspect
-        src = inspect.getsource(gate.run_service)
+        src = inspect.getsource(gate._run_service)
         self.assertLess(src.index("keeper.sync()"), src.index("g.take_loose(keeper)"))
         self.assertLess(src.index("g.take_loose(keeper)"), src.index("g.keep_loose()"))
         self.assertLess(src.index("g.keep_loose()"), src.index("g.bpf_sync()"))
