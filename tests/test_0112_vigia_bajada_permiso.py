@@ -221,6 +221,46 @@ class OnlyTheOneRealManagerOfRootIsBound(_RoundTrip):
             procs["1300"] = (True, True)
             self.assertIsNone(selfprotect.package_manager(strict=True), "dos: ninguno")
 
+    def chain(self, arx_args):
+        """apt (4000) lanza dpkg (4001); `arx_args`: cuáles llevan «arx» en su orden. Otro dpkg suelto (5000), aparte."""
+        from arx.modules import upgrade_permit as up
+        parents = {4000: 1, 4001: 4000, 5000: 1}
+        return (mock.patch.object(selfprotect.os, "listdir", lambda proc: [str(p) for p in parents]),
+                mock.patch.object(selfprotect, "_is_arx_manager", lambda proc, p: int(p) in arx_args),
+                mock.patch.object(selfprotect, "_root_owned", lambda proc, p: True),
+                mock.patch.object(selfprotect, "_exe_argv", lambda pid: ("/usr/bin/dpkg", ["dpkg"])),
+                mock.patch.object(selfprotect, "_stat", lambda pid: (parents[pid], BORN) if pid in parents else None),
+                mock.patch.object(up, "_manager_idents", lambda: set()),
+                mock.patch.object(up, "_real_manager", lambda proc, p, argv, idents=None: int(p) in parents))
+
+    def test_apt_and_its_dpkg_are_one_transaction(self):
+        """V5: «apt remove arx» o «apt install ./arx_….deb» (los dos llevan arx) y «apt install arx=…» (solo dpkg):
+        una sola transacción, la de apt, que vive toda ella. Dos cadenas distintas, ninguna."""
+        import contextlib
+        for arx_args in ({4000, 4001}, {4001}):
+            with contextlib.ExitStack() as stack:
+                for p in self.chain(arx_args):
+                    stack.enter_context(p)
+                self.assertEqual(selfprotect.package_manager(strict=True), 4000, arx_args)
+        with contextlib.ExitStack() as stack:
+            for p in self.chain({4000, 4001, 5000}):
+                stack.enter_context(p)
+            self.assertIsNone(selfprotect.package_manager(strict=True), "otro dpkg aparte: dos cadenas")
+
+    def test_bound_later_from_the_script_under_dpkg_to_apt(self):
+        import contextlib
+        from arx.modules import upgrade_permit as up
+        self.start()
+        self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "mperez", "until": time.time() + 600,
+                                       "used_at": time.time(), "used_tick": BORN + 1, "gate": True,
+                                       "used_by": {"via": "arx"}}
+        with contextlib.ExitStack() as stack:
+            for p in self.chain({4000, 4001}):
+                stack.enter_context(p)
+            stack.enter_context(mock.patch.object(up, "asking_manager", lambda pid: ("/usr/bin/dpkg", 4001)))
+            self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})
+        self.assertEqual(self.k.permits["downgrade"]["used_by"]["via_pid"], 4000, "el de fuera: apt")
+
     def test_not_one_born_after_the_permit_was_used_nor_with_another_one_alive(self):
         self.start()
         self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "mperez", "until": time.time() + 600,

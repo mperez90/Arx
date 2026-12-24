@@ -10401,10 +10401,11 @@ class Keeper:
             else:
                 self._event("self_permit_unbound", account=p.get("by"), what=p.get("what"), to=p.get("to"))
         elif (via := up.asking_manager(pid)) is not None:
-            by["via"], by["via_pid"] = via
-            st = _stat(via[1]) if isinstance(via[1], int) else None
+            outer = _outer_manager(via[1]) if isinstance(via[1], int) else via[1]
+            by["via"], by["via_pid"] = via[0], outer
+            st = _stat(outer) if isinstance(outer, int) else None
             if st:
-                by["via_born"] = st[1]   # B1: la transacción que lo usó, por su gestor (pid y nacimiento)
+                by["via_born"] = st[1]   # B1: la transacción que lo usó, por su gestor de fuera (pid y nacimiento)
         reply["counted"] = "via" in by
         if "via" in by:
             p["used_by"] = by
@@ -10424,11 +10425,12 @@ class Keeper:
         propia base, no se la lleva)."""
         from arx.modules import upgrade_permit as up
         via = up.asking_manager(pid) if pid is not None else None
-        st = _stat(via[1]) if via is not None and isinstance(via[1], int) else None
+        outer = _outer_manager(via[1]) if via is not None and isinstance(via[1], int) else None
+        st = _stat(outer) if outer else None
         tick = p.get("used_tick")
-        if not st or not isinstance(tick, int) or st[1] > tick or package_manager(strict=True) != via[1]:
+        if not st or not isinstance(tick, int) or st[1] > tick or package_manager(strict=True) != outer:
             return
-        p["used_by"] = {**(p.get("used_by") or {}), "via_pid": via[1], "via_born": st[1]}
+        p["used_by"] = {**(p.get("used_by") or {}), "via_pid": outer, "via_born": st[1]}
 
     def _trust(self, req: dict, pid) -> dict:
         """Verificación O-N3: una cuenta con el permiso «accounts» (su clave, y su firma si tiene llave) responde de este
@@ -12856,6 +12858,26 @@ def _is_arx_manager(proc: str, p: str) -> bool:
     return any(re.search(r"(?:^|[/_\s])arx(?:[_.:\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p)
 
 
+def _true_manager(proc: str, pid: int, idents=None) -> bool:
+    """¿Es un gestor de paquetes de verdad (su ejecutable, por inodo) que corre como root?"""
+    from arx.modules import upgrade_permit as up
+    return _root_owned(proc, str(pid)) and \
+        up._real_manager(proc, str(pid), (_exe_argv(int(pid)) or ("", []))[1], idents)
+
+
+def _outer_manager(pid: int, proc: str = "/proc", idents=None) -> int:
+    """El gestor de paquetes de fuera de la cadena de ese (apt, si lo lanzó apt; él mismo, si no): sube por sus padres
+    mientras sean gestores de verdad de root."""
+    out = pid
+    for _ in range(8):
+        st = _stat(out)
+        up_pid = st[0] if st else 0
+        if up_pid <= 1 or not _true_manager(proc, up_pid, idents):
+            return out
+        out = up_pid
+    return out
+
+
 def _root_owned(proc: str, p: str) -> bool:
     """¿Corre como root (uid real y efectivo 0)?"""
     try:
@@ -12896,9 +12918,10 @@ def package_manager(proc: str = "/proc", strict: bool = False) -> int | None:
     if strict:
         from arx.modules import upgrade_permit as up
         idents = up._manager_idents()
-        found = [int(p) for p in pids if _is_arx_manager(proc, p) and _root_owned(proc, p)
-                 and up._real_manager(proc, p, (_exe_argv(int(p)) or ("", []))[1], idents)]
-        return found[0] if len(found) == 1 else None
+        found = [int(p) for p in pids if _is_arx_manager(proc, p) and _true_manager(proc, int(p), idents)]
+        # una transacción es una cadena de gestores (apt y el dpkg que lanza): cuenta el de fuera, que vive toda ella
+        tops = {_outer_manager(p, proc, idents) for p in found}
+        return next(iter(tops)) if len(tops) == 1 else None
     for p in pids:
         try:
             with open(f"{proc}/{p}/cmdline", "rb") as f:
