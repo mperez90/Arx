@@ -110,7 +110,7 @@ REASONS = {
     "no_login": N_("a process with no login session: it does not say on whose behalf"),
     "via_container": N_("written through a container: the session that ran the container command, by closeness"),
     "tool_unconfirmed": N_("the command's result is not known"),
-    "before_root": N_("the last program that session ran before it went to root: never left out"),
+    "before_root": N_("one of the last programs that account ran before it went to root: never left out"),
     "via_service": N_("written by a unit that systemd-run launched for that session"),
     "hash_size": N_("too big to read its SHA-256: kept by its device and inode"),
     "hash_budget": N_("too many programs at once to read each one: kept by its device and inode"),
@@ -669,13 +669,32 @@ def _seg_t0(name: str) -> float | None:
         return None
 
 
+def _attested_cap() -> tuple[bool, int | None]:
+    """(does the gate govern this server with accounts, the cap in config.json if the gate says an account left it as it
+    is now). Root writing a «config_changed» line with Arx's own code never went through the gate; what an account set
+    did."""
+    from arx import accounts
+    try:
+        if not accounts.governed():
+            return False, None
+        if not accounts.attested("config"):
+            return True, None
+        mb = (config.load_config() or {}).get("actions", {}).get("max_mb", MAX_MB)
+    except Exception:  # noqa: BLE001 - without the gate's word, no lowering counts
+        return True, None
+    return True, (max(MAX_MB_MIN, min(MAX_MB_MAX, mb)) << 20) if type(mb) is int else None
+
+
 def recorded_caps() -> list[tuple[float, int]]:
     """[(when, cap in bytes)] of each change of actions.max_mb that went through Arx's configuration (config_changed in
-    the incident log, which the witness has): the cap is what those say, not what a file edited by hand says."""
+    the incident log, which the witness has): the cap is what those say, not what a file edited by hand says. With a
+    gate that governs, a line that lowers the cap below what the gate vouches for now (the config.json an account left)
+    never went through it: it does not count, and without the gate's word no lowering does."""
     try:
         recs = logchain.records(_incidents_path(), ("config_changed",))
     except Exception:  # noqa: BLE001
         recs = []
+    governed, vouched = _attested_cap()
     out = []
     for r in recs:
         if r.get("key") != "actions.max_mb":
@@ -687,7 +706,10 @@ def recorded_caps() -> list[tuple[float, int]]:
             t = datetime.fromisoformat(str(r.get("at") or "").replace("Z", "+00:00")).timestamp()
         except ValueError:
             continue
-        out.append((t, max(MAX_MB_MIN, min(MAX_MB_MAX, mb)) << 20))
+        cap = max(MAX_MB_MIN, min(MAX_MB_MAX, mb)) << 20
+        if governed and cap < (MAX_MB << 20) and (vouched is None or cap < vouched):
+            continue
+        out.append((t, cap))
     return sorted(out)
 
 
@@ -2303,7 +2325,8 @@ def _many(acct: str, who: dict, what: str, folder: str, sample: _Sample, first: 
 
 
 def _root_at(acts: list) -> dict:
-    """{(account, session): when it first went to root in these lines}: an action of that session as euid 0."""
+    """{(account, session): when it first went to root in these lines}: an action of that session as euid 0 (a root
+    with no session, a service, does not count)."""
     out: dict = {}
     for a in acts:
         w = a.get("who") or {}
@@ -2315,33 +2338,62 @@ def _root_at(acts: list) -> dict:
 
 
 BEFORE_ROOT_S = 3600.0
+BEFORE_ROOT_KEEP = 64       # distinct programs of each session kept for when its account goes to root
+BEFORE_ROOT_SESSIONS = 256  # sessions held at once (the oldest go first)
+
+
+def _prog_key(a: dict) -> str:
+    sha, path = _ident(a)
+    return sha or path
+
+
+def _distinct_last(acts: list, n: int) -> list:
+    """The last `n` distinct programs (by SHA-256, or path) of these lines, in order."""
+    out, seen = [], set()
+    for a in reversed(acts):
+        k = _prog_key(a)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(a)
+        if len(out) >= n:
+            break
+    return list(reversed(out))
 
 
 def _ration(st: dict, acts: list, now: float) -> tuple[list, list]:
     """(the lines to write, the accounts that flooded today). Only `rationable` lines are counted, and never the last
-    program a session ran before it went to root (the shape of a local exploit): that one is always written, also
-    when the session goes to root in a later sweep."""
+    BEFORE_ROOT_KEEP distinct programs each session of an account ran before that account went to root, in that
+    session or in another one (the shape of a local exploit, with its decoys before and after): those are always
+    written, also when root comes in a later sweep."""
     out, bursts = [], {}
     roots = _root_at(acts)
-    held = st.setdefault("before_root", {})        # (account|ses) → the last rationed program, while it may matter
+    acct_root: dict = {}
+    for (acct, _ses), t_root in roots.items():
+        acct_root[acct] = min(acct_root.get(acct, t_root), t_root)
+    held = st.setdefault("before_root", {})        # (account|ses) → its last distinct rationed programs, while it matters
     for k in [k for k, v in held.items() if now - float(v.get("t") or 0) > BEFORE_ROOT_S]:
         held.pop(k, None)
-    for (acct, ses), t_root in roots.items():
-        h = held.pop(f"{acct}|{ses}", None)
-        if h and float(h.get("t") or 0) <= t_root:   # rationed in an earlier sweep, before it went to root
-            a = dict(h["a"])
-            a["why"] = list(dict.fromkeys([*(a.get("why") or []), "before_root"]))
-            out.append(a)
-    last_before: dict = {}
+    for k in sorted(held):
+        acct = k.rpartition("|")[0]
+        if acct not in acct_root:
+            continue
+        h = held.pop(k)
+        items = h.get("items") or ([h["a"]] if h.get("a") else [])
+        for a in items:   # rationed in an earlier sweep, before its account went to root
+            if float((a.get("when") or {}).get("t") or 0) <= acct_root[acct]:
+                a = dict(a)
+                a["why"] = list(dict.fromkeys([*(a.get("why") or []), "before_root"]))
+                out.append(a)
+    before: dict = {}
     for a in acts:
         if not rationable(a):
             continue
-        w = a.get("who") or {}
-        k = (_acct(a), w.get("ses"))
+        acct = _acct(a)
         t = float((a.get("when") or {}).get("t") or 0)
-        if k in roots and t <= roots[k]:
-            last_before[k] = a
-    exempt = {id(a) for a in last_before.values()}
+        if acct in acct_root and t <= acct_root[acct]:
+            before.setdefault((acct, (a.get("who") or {}).get("ses")), []).append(a)
+    exempt = {id(a) for lst in before.values() for a in _distinct_last(lst, BEFORE_ROOT_KEEP)}
     for a in acts:
         if id(a) in exempt:
             a["why"] = list(dict.fromkeys([*(a.get("why") or []), "before_root"]))
@@ -2361,9 +2413,18 @@ def _ration(st: dict, acts: list, now: float) -> tuple[list, list]:
     flooded: list = []
 
     def hold(a: dict) -> None:
+        """A rationed program, kept with the last distinct ones of its session for if its account goes to root."""
         w = a.get("who") or {}
-        if w.get("ses") is not None:
-            held[f"{_acct(a)}|{w['ses']}"] = {"t": float((a.get("when") or {}).get("t") or now), "a": a}
+        if w.get("ses") is None:
+            return
+        k = f"{_acct(a)}|{w['ses']}"
+        h = held.setdefault(k, {"t": 0.0, "items": []})
+        items = [x for x in (h.get("items") or ([h["a"]] if h.get("a") else [])) if _prog_key(x) != _prog_key(a)]
+        h.pop("a", None)
+        h["items"] = (items + [a])[-BEFORE_ROOT_KEEP:]
+        h["t"] = max(float(h.get("t") or 0), float((a.get("when") or {}).get("t") or now))
+        while len(held) > BEFORE_ROOT_SESSIONS:
+            held.pop(min(held, key=lambda x: float(held[x].get("t") or 0)), None)
 
     for (acct, _ses, folder, what), group in bursts.items():
         keep = group[:BURST_MAX]
@@ -2373,7 +2434,8 @@ def _ration(st: dict, acts: list, now: float) -> tuple[list, list]:
             for a in rest:
                 sample.add(a)
             out.append(_many(acct, keep[0].get("who") or {}, what, folder, sample, rest[0], now, "burst"))
-            hold(rest[-1])
+            for a in rest:
+                hold(a)
         for a in keep:
             k = f"low|{acct}"
             if int(used.get(k, 0)) < LOW_DAY_MAX:

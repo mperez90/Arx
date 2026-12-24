@@ -35,6 +35,7 @@ import time
 from arx import __version__, config
 from arx.i18n import N_, tr
 from arx.redact import printable
+from arx.textio import textlines
 
 SECTIONS = (("intrusions", N_("Intrusions and attacks in progress")), ("miners", N_("Miners")),
             ("backdoors", N_("Backdoors and persistence")), ("rootkits", N_("Rootkits")),
@@ -144,7 +145,7 @@ class _Owners:
 
     def of_pid(self, pid) -> str | None:
         try:
-            with open(f"/proc/{int(pid)}/status", encoding="utf-8", errors="replace") as f:
+            with open(f"/proc/{int(pid)}/status", encoding="utf-8", errors="replace", newline="\n") as f:
                 for line in f:
                     if line.startswith("Uid:"):
                         return self.of_uid(line.split()[1])
@@ -243,7 +244,7 @@ def _incidents(days: int = GUARD_DAYS, now: float | None = None) -> list[dict]:
         return []
     now = time.time() if now is None else now
     out = []
-    for line in raw.splitlines():
+    for line in textlines(raw):
         try:
             e = json.loads(line)
         except ValueError:
@@ -950,7 +951,7 @@ def to_pdf(md: str, title: str = "Arx") -> bytes:
     W, H, M = 595, 842, 50
     styles = {"h1": ("F2", 15), "h2": ("F2", 12), "p": ("F1", 9)}
     lines: list[tuple[str, str]] = []
-    for raw in md.splitlines():
+    for raw in textlines(md):
         line = raw.replace("**", "")
         if len(line) > 1 and line.startswith("*") and line.endswith("*") and not line.startswith("* "):
             line = line[1:-1]   # la cursiva de una línea entera (la fecha y la versión)

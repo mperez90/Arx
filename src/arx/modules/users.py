@@ -67,6 +67,7 @@ import time
 from arx import config
 from arx.i18n import N_, tr
 from arx.redact import printable
+from arx.textio import textlines
 
 # ── niveles ──────────────────────────────────────────────────────────────────
 LEVELS = (4, 3, 2, 1, 0)
@@ -573,7 +574,7 @@ def _getent(keys: list[str], budget_s: float) -> list[list[str]]:
         text = text.rsplit("\n", 1)[0]   # la última línea puede estar a medias
     except OSError:
         return []
-    return [p for p in (ln.split(":") for ln in text.splitlines()) if len(p) >= 7]
+    return [p for p in (ln.split(":") for ln in textlines(text)) if len(p) >= 7]
 
 
 def nss_accounts(known: set[str], extra_names=(), extra_uids=(), getent=None,
@@ -869,7 +870,7 @@ def sudo_grants(output: str) -> list[dict]:
     body = output.split("may run the following commands", 1)[-1]
     g_noexec, g_env, per, keep = admins._sudo_defaults(output)
     out = []
-    for line in body.splitlines()[1:]:
+    for line in textlines(body)[1:]:
         m = re.match(r"\s*\(([^)]*)\)\s*(.*)$", line)
         if not m:
             continue
@@ -1033,7 +1034,7 @@ def polkit_rules(root: str = "") -> list[dict]:
                 text = _read(os.path.join(sub, name)) or ""
                 for sect in re.split(r"(?m)^\s*\[", text):
                     fields = dict((k.strip().lower(), v.strip()) for k, _, v in
-                                  (ln.partition("=") for ln in sect.splitlines() if "=" in ln))
+                                  (ln.partition("=") for ln in textlines(sect) if "=" in ln))
                     if not any(fields.get(k, "").lower().startswith(("yes", "auth_self"))
                                for k in ("resultactive", "resultinactive", "resultany")):
                         continue
@@ -1097,7 +1098,7 @@ def _sshd_file_lines(path: str, root: str, depth: int = 0, seen: set | None = No
     if path in seen or depth > 4:
         return
     seen.add(path)
-    for line in (_read(root + path) or "").splitlines():
+    for line in textlines(_read(root + path) or ""):
         s = line.strip()
         if not s or s.startswith("#"):
             continue
@@ -1123,7 +1124,7 @@ def sshd_settings(root: str = "") -> dict | None:
         text = integrity._sshd_T()
     if text is not None:
         d = _sshd_parse((ln.strip().partition(" ")[0].lower(), ln.strip().partition(" ")[2].strip())
-                        for ln in text.splitlines() if ln.strip())
+                        for ln in textlines(text) if ln.strip())
     elif os.path.exists(root + "/etc/ssh/sshd_config"):
         d = _sshd_parse(_sshd_file_lines("/etc/ssh/sshd_config", root))
     else:
@@ -1369,7 +1370,7 @@ def journal_logins(days: int = LOGIN_DAYS) -> dict[str, list[dict]] | None:
     """{cuenta: [{t, origin, method, fingerprint}]} de los «Accepted …» que escribió un sshd de verdad (sensors: el
     `_EXE` del journal), de los últimos `days` días. None sin journald."""
     from arx.modules import recon, sensors
-    if not (shutil.which("journalctl") and os.path.exists(sensors.JOURNAL_SOCKET)):
+    if not (_tool("journalctl") and os.path.exists(sensors.JOURNAL_SOCKET)):
         return None
     fields = "--output-fields=MESSAGE,_EXE,_COMM,__REALTIME_TIMESTAMP,_UID,_SYSTEMD_UNIT"
     text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", f"-{int(days)}d", fields,
@@ -1397,7 +1398,7 @@ def wtmp_logins(text: str | None = None) -> dict[str, list[dict]]:
         from arx.modules import recon
         text = recon._run(["last", "-F", "-w", "-i", "-n", "5000"], timeout=20) or ""
     out: dict[str, list[dict]] = {}
-    for line in text.splitlines():
+    for line in textlines(text):
         m = _LAST_RE.match(line)
         if not m or m.group(1) in ("reboot", "shutdown", "wtmp", "wtmpdb"):
             continue
@@ -1496,7 +1497,7 @@ def _unit_texts(name: str, root: str) -> list[str]:
 
 def _unit_key(texts: list[str], key: str) -> str | None:
     for text in texts:
-        for line in text.splitlines():
+        for line in textlines(text):
             kw, _, val = line.strip().partition("=")
             if kw.strip().lower() == key and val.strip():
                 return val.strip()
@@ -1553,7 +1554,7 @@ def units(root: str = "") -> list[dict]:
             continue
         user, code = None, []
         for text in texts:
-            for line in text.splitlines():
+            for line in textlines(text):
                 kw, _, val = line.strip().partition("=")
                 kw = kw.strip().lower()
                 if kw == "user" and val.strip():
@@ -1600,7 +1601,7 @@ def cron_root_code(root: str = "") -> list[dict]:
             out.append({"file": file, "path": tok})
     system = ["/etc/crontab", *(f"/etc/cron.d/{n}" for n in _listdir(root + "/etc/cron.d"))]
     for file in system:
-        for line in (_read(root + file) or "").splitlines():
+        for line in textlines(_read(root + file) or ""):
             s = line.strip()
             if not s or s.startswith("#") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", s):
                 continue
@@ -1610,7 +1611,7 @@ def cron_root_code(root: str = "") -> list[dict]:
             if user == "root" and cmd:
                 take(file, cmd)
     for file in ("/var/spool/cron/crontabs/root", "/var/spool/cron/root"):
-        for line in (_read(root + file) or "").splitlines():
+        for line in textlines(_read(root + file) or ""):
             s = line.strip()
             if not s or s.startswith("#") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", s):
                 continue
@@ -1888,7 +1889,7 @@ def _lock_holders(proc: str = "/proc", lock: str | None = None) -> set[int]:
     except OSError:
         return set()
     out = set()
-    for line in text.splitlines():
+    for line in textlines(text):
         parts = line.split()
         if "->" in parts or len(parts) < 6:
             continue   # «->»: espera el cerrojo, no lo tiene
