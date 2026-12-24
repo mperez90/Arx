@@ -6342,6 +6342,11 @@ class Keeper:
             reply = self._unlock_until(0.0, pid, "lock")
         elif op == "forget_dns_watch":
             reply = self._forget_dns_watch()
+        elif op == "package_permitted":
+            # B1: ¿hay una bajada o una retirada con el permiso de una cuenta, usado por un gestor de paquetes que sigue?
+            # Lo pregunta el vigía del DNS al recibir el SIGTERM de esa transacción (él no puede leer el paquete)
+            p = live_permitted_transaction(getattr(self, "permits", None))
+            reply = {"ok": True, "live": p is not None, **({"what": p.get("what")} if p else {})}
         elif op == "package_stop" and is_service(pid):
             # el guardián se va por una transacción del paquete de Arx que él comprobó (la versión firmada, o el permiso
             # de una cuenta para bajar de versión o quitar Arx): el gate, que no lanza procesos para leerla, se va
@@ -10306,7 +10311,7 @@ class StopPolicy:
 
     def __init__(self, cfg: dict | None, record=None, shutdown=None, live_settings: bool = False,
                  unit: str | None = None, on_leave=None, exit_budget: float = EXIT_BUDGET_S,
-                 stop_deadline: float | None = None, ask=None):
+                 stop_deadline: float | None = None, ask=None, gate_vouches: bool = False):
         """`shutdown`: cómo saber si hay un apagado en curso (True, False o None si no se pudo saber; por defecto, los
         trabajos de systemd). `live_settings`: la protección puesta DESPUÉS de arrancar también cuenta (quitarla en el
         disco no la quita: solo la ventana de una cuenta). `unit`: la unidad de systemd del proceso (por defecto, la de
@@ -10316,6 +10321,10 @@ class StopPolicy:
         la ventana y los permisos (por defecto, al gate y solo a él: revisión gatepin N1, el guardián se fía del gate que
         ha seguido; el relevo, a su propio verificador)."""
         self.ask = ask
+        # B1: un proceso de Arx que no puede leer el paquete que se instala (el vigía del DNS: sin CAP_SYS_PTRACE no ve
+        # los descriptores del gestor de paquetes) se va por la transacción que el gate da por buena (el permiso de una
+        # cuenta, usado por ese gestor, que sigue en marcha), sin juzgarla él
+        self.gate_vouches = gate_vouches
         self.cfg = cfg or {}
         self.shutdown = shutdown
         self.live_settings = live_settings
@@ -10362,6 +10371,8 @@ class StopPolicy:
             # el preinst de una actualización de Arx (deja la marca justo antes de parar). rc14: bajar de versión es
             # librarse de Arx sin pararlo a mano: solo con el permiso de una cuenta para ESA versión, también si el
             # paquete viejo no sabe nada de permisos (la versión se lee del paquete, no de su nombre)
+            if self.gate_vouches and (self._ask()({"op": "package_permitted"}) or {}).get("live") is True:
+                return "package"
             self.why_refused = self._package_without_permit()
             if self.why_refused is None:
                 return "package"
@@ -10580,7 +10591,8 @@ class StopPolicy:
                 vitals.swallowed("selfprotect.StopPolicy.leave", _err)
             if why == "package":
                 try:    # el gate se va por la misma transacción, que él no puede leer (no lanza procesos)
-                    ask_gate({"op": "package_stop", "probes": list(_probe_pids)}, timeout=2.0)
+                    ask_gate({"op": "package_stop", **({"probes": list(_probe_pids)} if _probe_pids else {})},
+                             timeout=2.0)
                 except Exception as _err:  # noqa: BLE001
                     vitals.swallowed("selfprotect.StopPolicy.leave", _err)
             hook = self.on_leave
@@ -10657,6 +10669,22 @@ def poll_stop() -> None:
             vitals.swallowed("selfprotect.poll_stop", _err)
 
 
+def live_permitted_transaction(permits) -> dict | None:
+    """B1: de los permisos del gate, el de bajada o de retirada vigente y ya usado por un gestor de paquetes cuya
+    transacción sigue (su proceso, por pid y nacimiento). None si no hay."""
+    now = time.time()
+    for what in ("downgrade", "remove"):
+        p = (permits or {}).get(what)
+        if not isinstance(p, dict) or float(p.get("until") or 0) <= now or not p.get("used_at"):
+            continue
+        by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
+        vp, born = by.get("via_pid"), by.get("via_born")
+        st = _stat(vp) if isinstance(vp, int) else None
+        if st and born is not None and st[1] == born:
+            return p
+    return None
+
+
 class GateStopPolicy(StopPolicy):
     """El SIGTERM del gate, como el del guardián: se va con un apagado del sistema, con una transacción del paquete de
     Arx en curso que el guardián comprobó al irse (la versión firmada, o el permiso de una cuenta para bajar de versión
@@ -10701,17 +10729,7 @@ class GateStopPolicy(StopPolicy):
         """El permiso de bajada o de retirada vigente, ya usado por un gestor de paquetes (el que preguntó desde su
         script), cuya transacción sigue (su proceso, por pid y nacimiento); None si no lo hay. Lo sabe el gate, sin
         lanzar nada."""
-        now = time.time()
-        for what in ("downgrade", "remove"):
-            p = (getattr(self.keeper, "permits", None) or {}).get(what)
-            if not isinstance(p, dict) or float(p.get("until") or 0) <= now or not p.get("used_at"):
-                continue
-            by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
-            vp, born = by.get("via_pid"), by.get("via_born")
-            st = _stat(vp) if isinstance(vp, int) else None
-            if st and born is not None and st[1] == born:
-                return p
-        return None
+        return live_permitted_transaction(getattr(self.keeper, "permits", None))
 
     def _note_left(self, p: dict) -> None:
         """Lo que el gate sella al irse por ese permiso: en la marca de tomar el disco al volver (Y3), que se fue por él.
