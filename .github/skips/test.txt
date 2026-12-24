@@ -3,6 +3,7 @@
 # runner o, si necesita el LSM bpf, en su VM Debian 13 (scripts/ci-root-vm.sh); lo que allí aún se salta, con su
 # porqué, está en .github/skips/root.txt.
 test_0112_cob_kernel_root.BpfLoads.test_a_bpf_program_from_a_session_that_does_not_administer  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_cob_kernel_root.BpfLoads.test_what_the_kernel_does_not_grant_is_not_recorded  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_cob_kernel_root.Connector.test_an_escalation_is_stopped_at_once  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_cob_kernel_root.DeleteGroup.test_fid_events_of_a_real_rm  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_cob_kernel_root.KernelCover.test_a_flood_of_user_namespaces_does_not_sweep_the_log  # corre en el trabajo root, en su VM con bpf en lsm=
