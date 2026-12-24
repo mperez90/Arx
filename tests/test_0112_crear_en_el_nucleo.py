@@ -26,12 +26,14 @@ CALLS = {("modules/bpflsm.py", "map_create"), ("modules/bpflsm.py", "prog_load")
 ONLY_OF_ITS_MODULE = {"attach", "_link", "load"}     # nombres de muchos: cuentan solo si se sabe de qué módulo son
 OF_THE_GATE = {
     ("modules/bpflsm.py", "Enforcer"), ("modules/bpflsm.py", "SelfGuard"), ("modules/bpflsm.py", "SecretGuard"),
-    ("modules/bindtrace.py", "BindTrace"), ("modules/execscript.py", "Scripts"), ("modules/kbrake.py", "Brake"),
+    ("modules/bindtrace.py", "BindTrace"), ("modules/execscript.py", "Scripts"), ("modules/execscript.py", "Kept"),
+    ("modules/unithome.py", "Homes"), ("modules/kbrake.py", "Brake"),
     ("modules/kguard.py", "SessionMaps"), ("modules/kguard.py", "KernelCover"), ("modules/kshield.py", "ValuableBrake"),
     ("modules/kshield.py", "Lineage"), ("modules/kshield.py", "ShieldMaps"), ("modules/modguard.py", "ModGuard"),
     ("modules/readerlog.py", "ReaderLog"), ("modules/selfprotect.py", "Keeper"), ("modules/gate.py", "Gate"),
     ("modules/sysctlguard.py", "SysctlGuard"),
 }
+ONLY_INHERITED = {("modules/execscript.py", "Kept")}  # la base de Scripts y de Homes: nadie la construye
 NOT_BUILDING = {"selfprotect.Keeper._mine"}          # se le pregunta a la clase, sin construirla
 WHERE_THE_GATE_STARTS = {"modules/gate.py", "modules/gaterelay.py"}
 BY_THE_CALLER = {("modules/ownmark.py", "start"), ("modules/ownmark.py", "Grants"), ("modules/smbprobe.py", "_attach"),
@@ -143,7 +145,10 @@ class WhereItIsCreated(unittest.TestCase):
                   if creates(what, first)}
         built = {what for m in self.modules for _w, what, _f, _i in m.calls}
         self.assertEqual((CALLS | BY_THE_CALLER) - makers - {("modules/ownmark.py", "start")}, set())
-        self.assertEqual(OF_THE_GATE - built, set())
+        self.assertEqual(OF_THE_GATE - built, ONLY_INHERITED)
+        from arx.modules import execscript, unithome
+        self.assertEqual({c.__name__ for c in execscript.Kept.__subclasses__()},
+                         {execscript.Scripts.__name__, unithome.Homes.__name__})
         self.assertEqual({n for m in self.modules for n in m.numbers}, NUMBER)
 
     def test_those_of_the_gate_are_built_by_the_gate(self):

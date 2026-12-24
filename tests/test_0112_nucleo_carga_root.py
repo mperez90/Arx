@@ -21,6 +21,7 @@ import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -42,6 +43,7 @@ COVERED = {
     ("modules/bpflsm.py", "SecretGuard"): "test_secret_guard",
     ("modules/kshield.py", "Lineage"): "test_lineage_and_cover",
     ("modules/execscript.py", "Scripts"): "test_lineage_and_cover",
+    ("modules/execscript.py", "Kept"): "test_lineage_and_cover",             # lo que cargan Scripts y unithome.Homes
     ("modules/kguard.py", "KernelCover"): "test_lineage_and_cover",
     ("modules/kshield.py", "ValuableBrake"): "test_tree_brake",
     ("modules/modguard.py", "ModGuard"): "test_module_guard",
@@ -378,7 +380,7 @@ class EveryProgram(unittest.TestCase):
         if older("arx_kc_setgroups"):
             hooks[hooks.index("arx_kc_setgroups")] = "arx_kc_sgroups_f"
         want = ["arx_ks_fork", "arx_ks_exit", "arx_ks_exec", "arx_scr_check", "arx_scr_fork", "arx_scr_exec",
-                "arx_scr_free", *hooks, "arx_ks_trk_exec", "arx_ks_trk_setuid",
+                "arx_scr_free", "arx_uh_fork", "arx_uh_exec", "arx_uh_free", *hooks, "arx_ks_trk_exec", "arx_ks_trk_setuid",
                 "arx_ks_trkcomm", "arx_ks_agent_listen", "arx_ks_agent_accept", "arx_ks_agent_free",
                 *(f"arx_ks_{n}" for n in kshield.PIN_GUARD)]
         with self.every(*want):
@@ -388,6 +390,22 @@ class EveryProgram(unittest.TestCase):
             kc.retry_pin_guard()
             self.assertEqual((lin.why, unexpected(kc.why, "arx_kc_", "arx_ks_")), ({}, {}))
             self.assertEqual(kc.verify()["bad"], [])
+            self.unit_of_what_systemd_starts(lin.homes)
+
+    def unit_of_what_systemd_starts(self, homes):
+        """Lo que apunta unithome, en este núcleo y con este systemd: el cgroup de la unidad, y cuándo empezó."""
+        unit = f"arx-load-{os.getpid()}.service"
+        subprocess.run(["systemd-run", "--quiet", "--collect", f"--unit={unit}", "sleep", "60"], check=True, timeout=30)
+        self.addCleanup(subprocess.run, ["systemctl", "stop", unit], timeout=30)
+        path, end, got = f"/system.slice/{unit}", time.monotonic() + 15, None
+        while time.monotonic() < end and not (got and got["home"] == bpflsm.cgroup_id(path) != 0):
+            time.sleep(0.1)
+            with open(f"/sys/fs/cgroup{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
+                pids = [int(x) for x in f.read().split()]
+            got = homes.of(pids[0]) if pids else None
+        self.assertTrue(got and got["home"] == bpflsm.cgroup_id(path) != 0, got)
+        self.assertGreater(got["launch"], 0)
+        self.assertEqual(homes.lost(), 0)
 
     def test_tree_brake(self):
         want = [*(f"arx_{n}" for n in kshield.VALUABLE_HOOKS), "arx_vt_mkdir", "arx_vt_mkwrite", "arx_vt_kill",

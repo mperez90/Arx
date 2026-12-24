@@ -95,6 +95,9 @@ class ByteVM:
             elif op in (0x15, 0x55):
                 if (r[dst] == (imm & self.M64)) == (op == 0x15):
                     pc += off
+            elif op in (0x16, 0x56):
+                if (r[dst] & 0xFFFFFFFF == imm & 0xFFFFFFFF) == (op == 0x16):
+                    pc += off
             elif op == 0x1D:
                 if r[dst] == r[src]:
                     pc += off

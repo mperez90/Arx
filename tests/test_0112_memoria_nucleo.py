@@ -101,8 +101,8 @@ class Reading(unittest.TestCase):
             self.assertEqual(asked("LOCKDOWN_DEV_MEM", locked=locked, **SERVICE), (False, "service"))
             self.assertEqual(asked("LOCKDOWN_KCORE", locked=locked, **SERVICE), (True, "service"))
             self.assertEqual(asked("LOCKDOWN_BPF_READ_KERNEL", locked=locked, exempt=s.X_BPFREAD, **SERVICE), (False, None))
-            self.assertEqual(asked("LOCKDOWN_KPROBES", locked=locked, **SERVICE), (False, None))
-            self.assertEqual(asked("LOCKDOWN_TRACEFS", locked=locked, **SERVICE), (False, None))
+            for reason in ("LOCKDOWN_KPROBES", "LOCKDOWN_TRACEFS"):              # con ella puesta, además se apunta
+                self.assertEqual(asked(reason, locked=locked, **SERVICE), (False, "service" if locked else None))
 
     def test_a_known_tool_is_known_only_for_a_service(self):
         for reason, bit in (("LOCKDOWN_KCORE", s.X_KCORE), ("LOCKDOWN_DEV_MEM", s.X_DEVMEM),
@@ -211,7 +211,8 @@ class Loading(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<I", v, 40)[0], t)
 
 
-HOLD, WALK = 54, 55
+HOLD, WALK, TOOLS = 54, 55, 56
+BPFTOOL, COPY = (31, 5, 0), (32, 5, 0)                 # inodo, dispositivo y generación: el de su paquete, y otro
 NEXT = {m.OBJ_PROG: 11, m.OBJ_MAP: 12, m.OBJ_LINK: 31}
 BY_ID = {m.OBJ_PROG: m.BPF_PROG_GET_FD_BY_ID, m.OBJ_MAP: m.BPF_MAP_GET_FD_BY_ID, m.OBJ_LINK: m.BPF_LINK_GET_FD_BY_ID}
 SELF = struct.pack("<I", 77)
@@ -221,15 +222,19 @@ class Asking(unittest.TestCase):
     """Los objetos BPF de Arx, pedidos por su id."""
 
     def setUp(self):
-        self.ker = Kernel(**WHO["administra"])
-        self.ker.sizes.update({HOLD: (4, 8), WALK: (4, 8)})
+        self.start(BPFTOOL)
+
+    def start(self, exe):
+        self.ker = Kernel(exe=exe, **WHO["administra"])
+        self.ker.sizes.update({HOLD: (4, 8), WALK: (4, 8), TOOLS: (16, 4)})
+        self.ker.tables[TOOLS] = {b.file_key(BPFTOOL[1], BPFTOOL[0], BPFTOOL[2]): b"\1\0\0\0"}
         self.ker.tables[IDS] = {struct.pack("<II", cls, i): b"\1\0\0\0" for cls in BY_ID for i in (5, 6)}
         self.ker.tables[PROCS] = {}
 
     def bpf(self, cmd, value):
         self.ker.put(0xA000, 4, value)
         self.ker.ask(cmd, 0).ask(0xA000, 1)
-        return self.ker.run(m.bpf_program(BOFF, IDS, PROCS, DENIED, 3, MAPS, LOADS, 6, HOLD, 7, WALK))
+        return self.ker.run(m.bpf_program(BOFF, IDS, PROCS, DENIED, 3, MAPS, LOADS, 6, HOLD, 7, WALK, tools_fd=TOOLS))
 
     def counted(self):
         n = struct.unpack("<Q", self.ker.tables.get(DENIED, {}).get(SELF, b"\0" * 8))[0]
@@ -246,6 +251,14 @@ class Asking(unittest.TestCase):
                 seen += [nxt] if rc == 0 else []
             self.assertEqual(seen, [3, 9])
             self.assertEqual(self.counted(), (0, 2 * i))
+
+    def test_only_a_packaged_tool_is_listing(self):
+        """Otro programa que pide el siguiente antes de cada uno: cada petición cuenta."""
+        self.start(COPY)
+        for i, cls in enumerate(BY_ID, 1):
+            self.bpf(NEXT[cls], 4)
+            self.assertEqual(self.bpf(BY_ID[cls], 5), -errno.ENOENT)
+            self.assertEqual(self.counted(), (i, 0))
 
     def test_one_asked_for_alone_is_told_apart(self):
         for n, cls in enumerate(BY_ID, 1):

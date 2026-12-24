@@ -167,48 +167,27 @@ def told(raw: bytes) -> dict | None:
     return {"key": raw[:24], "gen": gen, "flags": flags, "at": at}
 
 
-class Scripts:
-    """Los mapas, los programas y sus enlaces, clavados en `store` (kshield.PinStore) si lo hay. Construirlo puede lanzar
-    BpfError: este núcleo no lo acepta."""
+class Kept:
+    """Unos mapas, sus programas y sus enlaces, clavados en `store` (kshield.PinStore) si lo hay: el gate siguiente sigue
+    con los mismos si ninguno se soltó."""
 
-    MAPS = {"scr_scripts": ("scripts", 4, VALUE, 65536, 1, b.BPF_MAP_TYPE_HASH),      # 1: BPF_F_NO_PREALLOC
-            "scr_pending": ("pending", 4, KEY, 4096, 0, LRU_HASH),
-            "scr_names": ("names", KEY, NAME, 2048, 0, LRU_HASH),
-            "scr_state": ("state", 4, 8, 2, 0, b.BPF_MAP_TYPE_ARRAY)}
+    MAPS: dict = {}            # nombre con que se clava → (atajo en `map_fds`, clave, valor, entradas, flags, tipo)
+    LINKS: tuple = ()
 
-    def __init__(self, off: dict, store=None, seed: bool = True):
-        from arx.modules import kshield
-        self.off, self.store, self.map_fds = off, store, {}
+    def _open(self, store) -> None:
+        self.store, self.map_fds = store, {}
         self.fds: list[int] = []
-        self.seeded = 0
-        try:
-            before = store is not None and all(store.exists(n) for n in LINKS)
-            self.reused = before and self._reuse()
-            if not self.reused:
-                for name, (short, k, v, n, flags, kind) in self.MAPS.items():
-                    self.map_fds[short] = self._keep(b.map_create(k, v, n, f"arx_{name}".encode(), kind, flags=flags))
-            links = {"scr_check": self._keep(b.attach(self._keep(b.prog_load(
-                check_program(off, self.map_fds), off["check"], b"arx_scr_check")[0])))}
-            for name, tp, build in (("scr_fork", "sched_process_fork", fork_program),
-                                    ("scr_exec", "sched_process_exec", exec_program),
-                                    ("scr_free", "sched_process_free", free_program)):
-                prog = self._keep(kshield._raw_load(build(off, self.map_fds), f"arx_{name}".encode()))
-                links[name] = self._keep(kshield._raw_attach(prog, tp))
-            if not self.reused:
-                b.map_update(self.map_fds["state"], struct.pack("<I", SINCE), struct.pack("<Q", kshield.boottime_ns()))
-                if seed:
-                    self.seeded = self.seed()
-            self.pinned = store is not None and self._pin(links)
-        except BaseException:
-            self.close()
-            raise
+        self.reused = store is not None and all(store.exists(n) for n in self.LINKS) and self._reuse()
+        if not self.reused:
+            for name, (short, k, v, n, flags, kind) in self.MAPS.items():
+                self.map_fds[short] = self._keep(b.map_create(k, v, n, f"arx_{name}".encode(), kind, flags=flags))
 
     def _keep(self, fd: int) -> int:
         self.fds.append(fd)
         return fd
 
     def _reuse(self) -> bool:
-        """Los mapas del gate anterior, si están todos, son como los de ahora y sus cuatro programas no se soltaron."""
+        """Los mapas del gate anterior, si están todos y son como los de ahora."""
         from arx.modules import kshield
         got = {}
         for name, (short, k, v, n, flags, kind) in self.MAPS.items():
@@ -224,6 +203,12 @@ class Scripts:
         for fd in got.values():
             os.close(fd)
         return False
+
+    def _trace(self, links: dict, programs) -> None:
+        """Carga y engancha cada (nombre, tracepoint, instrucciones), y apunta su enlace."""
+        from arx.modules import kshield
+        for name, tp, insns in programs:
+            links[name] = self._keep(kshield._raw_attach(self._keep(kshield._raw_load(insns, f"arx_{name}".encode())), tp))
 
     def _pin(self, links: dict) -> bool:
         ok = True
@@ -244,6 +229,44 @@ class Scripts:
 
     def lost(self) -> int:
         return self._state(LOST)
+
+    def close(self) -> None:
+        fds, self.fds, self.map_fds = self.fds, [], {}
+        for fd in reversed(fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+class Scripts(Kept):
+    """Qué guion corre cada proceso. Construirlo puede lanzar BpfError: este núcleo no lo acepta."""
+
+    LINKS = LINKS
+
+    MAPS = {"scr_scripts": ("scripts", 4, VALUE, 65536, 1, b.BPF_MAP_TYPE_HASH),      # 1: BPF_F_NO_PREALLOC
+            "scr_pending": ("pending", 4, KEY, 4096, 0, LRU_HASH),
+            "scr_names": ("names", KEY, NAME, 2048, 0, LRU_HASH),
+            "scr_state": ("state", 4, 8, 2, 0, b.BPF_MAP_TYPE_ARRAY)}
+
+    def __init__(self, off: dict, store=None, seed: bool = True):
+        from arx.modules import kshield
+        self.off, self.seeded = off, 0
+        try:
+            self._open(store)
+            links = {"scr_check": self._keep(b.attach(self._keep(b.prog_load(
+                check_program(off, self.map_fds), off["check"], b"arx_scr_check")[0])))}
+            self._trace(links, [("scr_fork", "sched_process_fork", fork_program(off, self.map_fds)),
+                                ("scr_exec", "sched_process_exec", exec_program(off, self.map_fds)),
+                                ("scr_free", "sched_process_free", free_program(off, self.map_fds))])
+            if not self.reused:
+                b.map_update(self.map_fds["state"], struct.pack("<I", SINCE), struct.pack("<Q", kshield.boottime_ns()))
+                if seed:
+                    self.seeded = self.seed()
+            self.pinned = store is not None and self._pin(links)
+        except BaseException:
+            self.close()
+            raise
 
     def name(self, told_: dict) -> str | None:
         """La ruta con la que se ejecutó ese guion la última vez, tal como se escribió."""
@@ -280,14 +303,6 @@ class Scripts:
                 continue
             n += 1
         return n
-
-    def close(self) -> None:
-        fds, self.fds, self.map_fds = self.fds, [], {}
-        for fd in reversed(fds):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 def generation(path: str) -> int:

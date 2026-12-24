@@ -92,8 +92,10 @@ VALUE = 104     # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, a, b, decisi
 # user-<loginuid>.slice (un servicio no puede entrar en user.slice) o una sesión que se hizo root con un su/sudo/doas/
 # pkexec autenticado; «no administra» es lo COMPROBADO (o un proceso que escaló sin razón); sin loginuid, un servicio;
 # lo demás, desconocido: solo se apunta, nunca se niega ni se para.
-CLS_UNKNOWN, CLS_SERVICE, CLS_NONADMIN, CLS_ADMIN = 0, 1, 2, 3
-CLASS_NAME = {CLS_UNKNOWN: "unknown", CLS_SERVICE: "service", CLS_NONADMIN: "nonadmin", CLS_ADMIN: "admin"}
+CLS_UNKNOWN, CLS_SERVICE, CLS_NONADMIN, CLS_ADMIN, CLS_UNIT = 0, 1, 2, 3, 4
+# «unit» (solo en memdev, con la autoprotección puesta): lo que arrancó systemd desde una unidad que Arx no conoce
+CLASS_NAME = {CLS_UNKNOWN: "unknown", CLS_SERVICE: "service", CLS_NONADMIN: "nonadmin", CLS_ADMIN: "admin",
+              CLS_UNIT: "unit"}
 POLL_S = 0.2
 # las víctimas de H5 (su comm del núcleo: 15 caracteres)
 VICTIMS = ("sshd", "sshd-session", "sshd-auth", "sudo", "su", "ssh-agent", "gpg-agent", "systemd-logind", "polkitd",
@@ -546,7 +548,7 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
                 "ag_session"]
     out += classify(fds, V + O_LU) if lu is not None else [b.mov_imm(9, CLS_UNKNOWN)]
     if hook == "memdev" and lu is not None and _ks._lock_ready(off, fds):
-        out += _ks.lock_class(V + O_LU, 9, CLS_SERVICE, CLS_UNKNOWN)
+        out += _ks.lock_class(V + O_LU, 9, CLS_SERVICE, CLS_UNKNOWN, CLS_UNIT)
     if hook in _ks.FILTERS:
         # verificación de 5e578fe: una excepción de kshield vale para un servicio o un administrador (sin registro),
         # nunca para quien no administra (para él sigue la política); sin clase (< 5.11), como antes
@@ -1098,7 +1100,7 @@ class KernelCover:
                     for h in want_shield:
                         self.why[h] = str(e)[:200]
             if lineage is not None:
-                fds.update({k: v for k, v in lineage.fds_dict().items() if k in ("credexp", "shield_state")})
+                fds.update({k: v for k, v in lineage.fds_dict().items() if k in ("credexp", "shield_state", "homes", "units")})
             self._prepare_pins()
             self._load_commit_tracker(fds)   # antes que setuid: con él, setuid deja la identidad pendiente (#15)
             self.fds_all = fds
@@ -1526,13 +1528,15 @@ class KernelCover:
                 b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", want))
                 self.flags = want
 
-    def set_lock(self, on: bool, until_ns: int, session, user_cg: int | None) -> None:
+    def set_lock(self, on: bool, until_ns: int, session, user_cg: int | None, units: bool = False) -> None:
         """0.1.2: con la autoprotección puesta (`on`), leer la memoria del núcleo pide la ventana de módulos a cualquier
         sesión, e hibernar, a todos. `until_ns` (reloj monótono) y `session` (loginuid, sesión de auditoría): la ventana
-        abierta y quién la abrió. El plazo se da de nuevo en cada repaso: solo se escribe si cambia de verdad."""
+        abierta y quién la abrió. `units`: lo que arranca systemd desde una unidad que Arx no conoce, también (knownunits).
+        El plazo se da de nuevo en cada repaso: solo se escribe si cambia de verdad."""
         ok = bool(session) and None not in session and UNSET not in session and until_ns > 0
         who = int(session[0]) | int(session[1]) << 32 if ok else 0
-        want = (int(bool(on)), max(0, int(until_ns)), who, max(0, int(until_ns)) if ok else 0, int(user_cg or 0))
+        want = ((1 | (_ks.LOCK_UNITS if units else 0)) if on else 0, max(0, int(until_ns)), who,
+                max(0, int(until_ns)) if ok else 0, int(user_cg or 0))
         was = self.lock_put
         if was is not None and (was[0], was[2], was[4], bool(was[1]), bool(was[3])) == \
                 (want[0], want[2], want[4], bool(want[1]), bool(want[3])) and abs(was[1] - want[1]) < LOCK_SLACK_NS:

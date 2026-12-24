@@ -142,8 +142,12 @@ PK = -512                 # la clave de un par (ejecutable, biblioteca) de suidm
 PX_EXEMPT = 1 << 8
 # 0.1.2: con la autoprotección puesta, la memoria del núcleo pide la ventana a cualquier sesión, administre o no (una
 # cuenta de administración robada no saca de ella nada de Arx). El filtro no sabe la clase: lo deja dicho en [P], y
-# kguard suma las sesiones a lo que ya se niega. PX_USER: corre en user.slice; PX_QUIET: a un servicio, ni se apunta
-PX_LOCK, PX_USER, PX_QUIET = 1 << 9, 1 << 10, 1 << 11
+# kguard suma las sesiones a lo que ya se niega. PX_USER: corre en user.slice; PX_UNIT: lo que arrancó systemd desde una
+# unidad que Arx no conoce (unithome, knownunits), que sigue la regla de una sesión
+PX_LOCK, PX_USER, PX_UNIT = 1 << 9, 1 << 10, 1 << 11
+C_UNIT = 1 << 4
+LOCK_UNITS = 4            # en ¿puesta?: las unidades conocidas ya están dichas
+UH = -496                 # lo de unithome.placed: [-496, -480)
 LOCK_VALUE = 40           # ¿puesta?, la ventana más larga (hasta), sesión que la abrió (loginuid|ses<<32), hasta, user.slice
 PV = -480                 # (cred nueva, identidad) pendiente de un setuid: [-480, -464) (solo en setuid, sin suidmap)
 
@@ -723,8 +727,8 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
     end = "md_lock" if _lock_ready(off, fds) else "md_end"      # lo que además pide la ventana, tras la política de siempre
     out += [("ja", "allow")]
     if any(n in locked for n in LOCKDOWN_PROBES):
-        out += ["md_probes", *_lock(off, fds, "mlk", "mlk_on", "md_win", "allow"),
-                "mlk_on", b.mov_imm(1, PX_QUIET), b.stx_dw(10, 1, P), ("ja", "md_locked")]
+        out += ["md_probes", *_arx_itself(off, fds, PV, "allow"),
+                *_lock(off, fds, "mlk", "md_locked", "md_win", "allow")]
     if "LOCKDOWN_HIBERNATION" in locked:
         # hiberna un servicio (systemd-sleep) por encargo de quien abrió la ventana: vale la de cualquier sesión
         out += ["md_LOCKDOWN_HIBERNATION", *_lock(off, fds, "mlh", "mlh_on", "allow", "allow", whole=True),
@@ -755,8 +759,19 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
                 "md_locked", b.mov_imm(7, PX_LOCK),
                 b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP), b.ldx_dw(1, 8, 32),
                 ("jeq_imm", 1, 0, "ml_nouser"), ("jne_reg", 0, 1, "ml_nouser"), _or_imm(7, PX_USER), "ml_nouser",
+                *_unplaced(off, fds),
                 b.ldx_dw(1, 10, P), b.insn(0x4F, 1, 7), b.stx_dw(10, 1, P)]
     return [*out, "md_end"]
+
+
+def _unplaced(off: dict, fds: dict) -> list:
+    """Con LOCK_UNITS en el mapa del cerrojo (r8), r7 |= PX_UNIT si quien llama no viene de una unidad conocida."""
+    from arx.modules import unithome
+    if "units" not in fds or off.get("group_leader") is None or off.get("start_boottime") is None:
+        return []
+    return [b.ldx_dw(1, 8, 0), b.and_imm(1, LOCK_UNITS), ("jeq_imm", 1, 0, "ml_unit"),
+            *unithome.placed(off, fds, UH, "ml_unit", "ml_stray", "uh"),
+            "ml_stray", _or_imm(7, PX_UNIT), "ml_unit"]
 
 
 def _lock_ready(off: dict, fds: dict) -> bool:
@@ -777,18 +792,19 @@ def _lock(off: dict, fds: dict, tag: str, on: str, window: str, no: str, whole: 
             *([b.call(b.HELPER_KTIME), b.ldx_dw(3, 8, 8), ("jgt_reg", 3, 0, window)] if whole else []), *mine]
 
 
-def lock_class(lu_slot: int, cls_reg: int, cls_service: int, cls_unknown: int) -> list:
+def lock_class(lu_slot: int, cls_reg: int, cls_service: int, cls_unknown: int, cls_unit: int) -> list:
     """Con PX_LOCK en [P], tras saber la clase: a una sesión se le niega, administre o no, con excepción o sin ella; y
     cuenta como sesión lo que nació de un inicio de sesión (loginuid) o corre en user.slice, aunque se haya movido a la
-    unidad de un servicio. Un servicio, como sin ella. Usa r1-r3."""
+    unidad de un servicio. Lo que systemd arrancó desde una unidad que Arx no conoce (PX_UNIT), igual, con su clase. Un
+    servicio, como sin ella. Usa r1-r3."""
     return [b.ldx_dw(1, 10, P), b.and_imm(1, PX_LOCK), ("jeq_imm", 1, 0, "lk_no"),
             ("jne_imm", cls_reg, cls_service, "lk_sess"),
             b.ldx_dw(2, 10, lu_slot), b.mov_imm(3, -1), b.rsh_imm(3, 32), ("jne_reg", 2, 3, "lk_unk"),
             b.ldx_dw(1, 10, P), b.and_imm(1, PX_USER), ("jne_imm", 1, 0, "lk_unk"),
-            b.ldx_dw(1, 10, P), b.and_imm(1, PX_QUIET), ("jne_imm", 1, 0, "allow"),
-            ("ja", "lk_no"),
+            b.ldx_dw(1, 10, P), b.and_imm(1, PX_UNIT), ("jeq_imm", 1, 0, "lk_no"),
+            b.mov_imm(cls_reg, cls_unit), ("ja", "lk_sess"),
             "lk_unk", b.mov_imm(cls_reg, cls_unknown),
-            "lk_sess", b.ldx_dw(1, 10, P), b.and_imm(1, ~PX_EXEMPT), _or_imm(1, C_NONADMIN | C_ADMIN | C_UNKNOWN),
+            "lk_sess", b.ldx_dw(1, 10, P), b.and_imm(1, ~PX_EXEMPT), _or_imm(1, C_NONADMIN | C_ADMIN | C_UNKNOWN | C_UNIT),
             b.stx_dw(10, 1, P),
             "lk_no"]
 
@@ -3290,8 +3306,7 @@ class Lineage:
 
     def __init__(self, btf_path: str = b.BTF_PATH, store: PinStore | None = None):
         self.btf_path = btf_path
-        with open(btf_path, "rb") as f:
-            self.off = lineage_offsets(b.BTF(f.read()))
+        self.off = lineage_offsets(self._btf())
         if self.off is None:
             raise b.BpfError(0, tr("this kernel's BTF lacks what the lineage needs"))
         self.fds: list[int] = []
@@ -3363,6 +3378,8 @@ class Lineage:
             if not self.reused and root:
                 self.seeded = seed_containers(self)
             self._load_scripts()
+            self._load_homes()
+            self._btf_read = None                 # megas, y ya no hace falta
             # revisión de L1 (#1): ya no se arma aquí. Lo arma KernelCover (arm) cuando el seguimiento del exec y el de
             # setuid están enganchados; hasta entonces el fork no crea identidades ni credforge juzga nada
             self.load_ns = 0
@@ -3371,6 +3388,13 @@ class Lineage:
             raise
         self.last_esc = 0
         self.next_hold = 1
+
+    def _btf(self) -> b.BTF:
+        """El BTF de este núcleo, leído una vez mientras se carga todo."""
+        if getattr(self, "_btf_read", None) is None:
+            with open(self.btf_path, "rb") as f:
+                self._btf_read = b.BTF(f.read())
+        return self._btf_read
 
     def _load_scripts(self) -> None:
         """0.1.2: qué guion corre cada proceso, dicho por el núcleo en el exec (execscript). Pide el LSM bpf; sin él, o si
@@ -3383,8 +3407,7 @@ class Lineage:
         try:
             if "bpf" not in b.lsm_list():
                 raise b.BpfError(0, tr("the kernel's bpf LSM is off"))
-            with open(self.btf_path, "rb") as f:
-                off = execscript.offsets(b.BTF(f.read()))
+            off = execscript.offsets(self._btf())
             if off is None:
                 raise b.BpfError(0, tr("this kernel's BTF lacks what telling which script runs needs"))
             self.scripts = execscript.Scripts(off, self.store)
@@ -3392,13 +3415,32 @@ class Lineage:
         except (OSError, ValueError) as e:
             self.why["scripts"] = str(e)[:300]
 
+    def _load_homes(self) -> None:
+        """0.1.2: en qué unidad de systemd empezó cada proceso (unithome). Sin ello el resto del linaje sigue, y lo que
+        arranca systemd cuenta todo como un servicio."""
+        from arx.modules import unithome
+        self.homes = None
+        if self.nested:
+            self.why["homes"] = tr("Arx runs inside a container with its own pid namespace")
+            return
+        try:
+            off = unithome.offsets(self._btf())
+            if off is None:
+                raise b.BpfError(0, tr("this kernel's BTF lacks what telling the unit of each process needs"))
+            self.homes = unithome.Homes(off, self.store)
+            self.loaded["homes"] = True
+        except (OSError, ValueError) as e:
+            self.why["homes"] = str(e)[:300]
+
+    def _kept(self) -> list:
+        return [x for x in (getattr(self, "scripts", None), getattr(self, "homes", None)) if x is not None]
+
     def map_fds(self) -> list[int]:
-        """Los mapas clavados, los del linaje y los de los guiones."""
-        return [getattr(self, a) for a, *_r in self.MAPS.values()] + \
-            list(self.scripts.map_fds.values() if getattr(self, "scripts", None) is not None else ())
+        """Los mapas clavados: los del linaje, los de los guiones y los de las unidades."""
+        return [getattr(self, a) for a, *_r in self.MAPS.values()] + [fd for k in self._kept() for fd in k.map_fds.values()]
 
     def own_fds(self) -> list[int]:
-        return self.fds + (self.scripts.fds if getattr(self, "scripts", None) is not None else [])
+        return self.fds + [fd for k in self._kept() for fd in k.fds]
 
     def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH, flags: int = 0) -> int:
         a = bytearray(b._attr([(0, "I", kind), (4, "I", k), (8, "I", v), (12, "I", n), (16, "I", flags)]))
@@ -3487,7 +3529,7 @@ class Lineage:
         return {"credexp": self.credexp_fd, "holds": self.holds_fd, "ctrs": self.ctrs_fd,
                 "escapes": self.escapes_fd, "esc_seq": self.esc_seq_fd, "shield_state": self.state_fd,
                 "lineage_state": self.lstate_fd, "lineage_cnt": self.lcnt_fd, "pending": self.pending_fd,
-                "kids": self.kids_fd}
+                "kids": self.kids_fd, **(self.homes.lsm_fds() if getattr(self, "homes", None) is not None else {})}
 
     def born_of_init(self, pid: int, birth_ns: int) -> bool | None:
         """¿Lanzó el PID 1 a ese proceso (el que nació en ese instante, en ns desde el arranque)? None: no se sabe (nació
@@ -3500,13 +3542,14 @@ class Lineage:
 
     def counters(self) -> dict[str, int]:
         """Revisión de L1 (#22): {«holds_full»: marcas de retención que no cupieron, «ctrs_full»: de contenedor,
-        «scripts_full»: procesos de los que no cupo su guion}."""
+        «scripts_full»: procesos de los que no cupo su guion, «homes_full»: ni su unidad}."""
         out = {}
-        if getattr(self, "scripts", None) is not None:
-            try:
-                out["scripts_full"] = self.scripts.lost()
-            except (b.BpfError, OSError):
-                out["scripts_full"] = 0
+        for name, kept in (("scripts_full", getattr(self, "scripts", None)), ("homes_full", getattr(self, "homes", None))):
+            if kept is not None:
+                try:
+                    out[name] = kept.lost()
+                except (b.BpfError, OSError):
+                    out[name] = 0
         for i, name in enumerate(LCNT):
             try:
                 raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.lcnt_fd, struct.pack("<I", i), b"\0" * 8)
@@ -3587,8 +3630,8 @@ class Lineage:
         return n
 
     def close(self) -> None:
-        if getattr(self, "scripts", None) is not None:
-            self.scripts.close()
+        for kept in self._kept():
+            kept.close()
         for fd in reversed(self.fds):
             try:
                 os.close(fd)

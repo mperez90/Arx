@@ -27,6 +27,7 @@ on:
       - src/arx/modules/readerlog.py
       - src/arx/modules/smbprobe.py
       - src/arx/modules/sysctlguard.py
+      - src/arx/modules/unithome.py
       - src/arx/modules/webopen.py
       - tests/test_0112_nucleo_carga_root.py
       - scripts/ci-root-vm.sh
