@@ -435,6 +435,7 @@ class ProtectOn(_Env):
         with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: ran.append(argv) or
                                mock.Mock(returncode=0, stdout="")), \
                 mock.patch.object(selfprotect, "write_dropin", lambda: True), \
+                mock.patch.object(selfprotect, "stop_refused", lambda *a, **k: (True, [])), \
                 mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: None), mock.patch("sys.stdout"):
             selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
         return ran
@@ -517,6 +518,7 @@ class ProtectOn(_Env):
         out = []
         with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: mock.Mock(returncode=0, stdout="")), \
                 mock.patch.object(selfprotect, "write_dropin", lambda: True), \
+                mock.patch.object(selfprotect, "stop_refused", lambda *a, **k: (True, [])), \
                 mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: "⚠ no"), \
                 mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
             rc = selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
