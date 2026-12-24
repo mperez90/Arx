@@ -26,7 +26,7 @@ remove_arx() {
     systemctl disable --now arx arx-gate arx-firewall >/dev/null 2>&1
     pkill -9 -f "[a]rx.pyz" 2>/dev/null
     rm -rf /etc/arx /var/lib/arx /etc/systemd/system/arx*.service /etc/systemd/system/arx*.timer \
-        /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/arx.service.d /run/arx
+        /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/arx*.service.d /run/arx
     # con la autoprotección puesta y sin códigos que abran la ventana (un estado que no se puede creer), los scripts del
     # paquete no paran a Arx: el lab lo quita sin ellos (lo demás de este arranque se va al reiniciar la VM)
     if [ "$KIND" = deb ]; then
@@ -143,6 +143,107 @@ pinned() { gate_q "r.get('loaded') and r.get('secrets_pinned')"; }
 OFF="(r.get('why_code') == 'off' if 'why_code' in r else str(r.get('why') or '').startswith(('off (arx protect on)', 'apagada (arx protect on)')))"
 
 PHASE=${5:-main}   # main: hasta la purga · rest: lo demás, en un arranque nuevo · after-boot: el último arranque
+if [ "${PHASE%-es}" = fresh-unlock ] || [ "${PHASE#perm-}" != "$PHASE" ]; then
+    # …-es: con el servidor en español (setup con "lang": "es": el gate, el guardián y la CLI); …-sin: sin guardián
+    # (arx service install no se hace: alguien que pone gate on y protect on antes de instalar el servicio)
+    NOGUARD=0
+    while :; do
+        case $PHASE in
+            *-es) LABLANG=es; PHASE=${PHASE%-es} ;;
+            *-sin) NOGUARD=1; PHASE=${PHASE%-sin} ;;
+            *) break ;;
+        esac
+    done
+    # una instalación de cero en este arranque y la ventana de la cuenta al poco de poner la protección:
+    #   fresh-unlock: setup --answers, learn, learn --seal, service install y protect on; la ventana a los 5 s, 30 s,
+    #                 2 min y 5 min
+    #   perm-X-Y-Z:   tras el paquete y service install, en ese orden: g (arx gate on), a (setup --answers: la cuenta),
+    #                 p (arx protect on); la protección puesta de verdad en el núcleo y la ventana a los 30 s
+    # de cero de verdad: sin el paquete ni nada de la fase anterior (unidades, sus .d, el estado)
+    remove_arx
+    if [ "$KIND" = deb ]; then dpkg --purge arx >/dev/null 2>&1; else rpm -e --noscripts arx >/dev/null 2>&1; fi
+    rm -rf /etc/arx /var/lib/arx /etc/systemd/system/arx*.service.d; systemctl daemon-reload
+    install_pkg "$NEW" >/tmp/arxlab-mig-fresh.log 2>&1
+    answers() { ( umask 077; printf '{"lang": "%s", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
+        "$LABLANG" "$ACCT" "$KEY" > /root/answers.json ); arx setup --answers /root/answers.json >/tmp/arxlab-mig-setup.log 2>&1
+        rm -f /root/answers.json /root/lab-win; CURKEY=$KEY; }
+    protect_on() { arx protect on >/tmp/arxlab-mig-pon.log 2>&1; PON=$?; T0=$(date +%s); sed 's/^/    | /' /tmp/arxlab-mig-pon.log | tail -2; }
+    try_window() {   # try_window ETIQUETA: la ventana con la cuenta, y cerrarla
+        local r; r=$(acct "$CURKEY" protect unlock --minutes 30); arx protect lock >/dev/null 2>&1
+        if grep -q 'Open for' <<<"$r"; then ok "$1 (a los $(( $(date +%s) - T0 )) s)"; return 0; fi
+        bad "$1 (a los $(( $(date +%s) - T0 )) s)"; said_tail "$r"
+        echo "    gate: $(gate_q "print({k: r.get(k) for k in ('accounts', 'totp_wait', 'totp_wait_why', 'secrets', 'loaded', 'why')})" 2>/dev/null)"
+        journalctl -u arx-gate --since "@$T0" --no-pager 2>/dev/null | grep -E "▸|⚠" | grep -viE "kernel cover|sensitive files|brake ready" \
+            | tail -4 | sed 's/^.*python3[^:]*: /      /'
+        return 1
+    }
+    if [ "$PHASE" = fresh-unlock ]; then
+        echo "▸ instalación de cero, protect on y la ventana al poco"
+        answers
+        arx learn >/dev/null 2>&1; arx learn --seal >/dev/null 2>&1
+        arx service install >/dev/null 2>&1
+        check "arx-gate activo" waitfor 60 systemctl is-active --quiet arx-gate
+        protect_on
+        check "protect on dice que la puso" test "$PON" = 0
+        for d in 5 30 120 300; do
+            left=$(( T0 + d - $(date +%s) )); [ "$left" -gt 0 ] && sleep "$left"
+            try_window "la ventana con la cuenta, ${d} s después de protect on"
+        done
+    else
+        order=${PHASE#perm-}
+        echo "▸ instalación de cero en el orden $order, $LABLANG$([ "$NOGUARD" = 1 ] && echo ", sin guardián") (g: gate on · a: la cuenta · s: service install --enforce · p: protect on)"
+        T0=$(date +%s)
+        for step in ${order//-/ }; do
+            TS=$(( $(date +%s) - 60 ))
+            case $step in
+                g) arx gate on >/tmp/arxlab-mig-gon.log 2>&1; sed 's/^/    | /' /tmp/arxlab-mig-gon.log | tail -1 ;;
+                a) answers   # como en la realidad: tras setup, el servicio (salvo con s en el orden, o sin guardián)
+                   case $order in *s*) ;; *) [ "$NOGUARD" = 1 ] || arx service install >/dev/null 2>&1 ;; esac ;;
+                s) arx service install --enforce >/tmp/arxlab-mig-svc.log 2>&1; sed 's/^/    | /' /tmp/arxlab-mig-svc.log | tail -1 ;;
+                p) protect_on ;;
+            esac
+            sleep 3
+            # lo que hizo esa orden con systemd (desde un minuto antes): quién se paró, arrancó o se reinició
+            echo "    · $step, systemd:"
+            journalctl -u arx-gate -u arx --since "@$TS" --no-pager -o short-monotonic 2>/dev/null \
+                | grep -E "systemd\[1\]: (Start|Stopp|Stopped|Started|arx[-a-z]*\.service: (Main process|Failed|Scheduled|Killing|Consumed|State))" \
+                | sed 's/^/        /' | tail -12
+        done
+        echo "    · al final: $(gate_q "print({k: r.get(k) for k in ('accounts', 'totp_wait', 'secrets', 'loaded', 'why')})" 2>/dev/null)"
+        echo "    · configuración en vigor: $(gate_q "print(r.get('config_ok'), r.get('why'))" 2>/dev/null) · disco: $(python3 -c "import json; d=json.load(open('/etc/arx/config.json')); print((d.get('gate') or {}).get('mode'), (d.get('protect') or {}).get('enabled'))" 2>/dev/null)"
+        check "arx-gate activo" waitfor 60 systemctl is-active --quiet arx-gate
+        check "protect on la dio por puesta" test "${PON:-1}" = 0
+        [ "${PON:-1}" = 0 ] || sed 's/^/      | /' /tmp/arxlab-mig-pon.log | tail -4
+        check "puesta de verdad: el gate la tiene en el núcleo" waitfor 30 gate_q "r.get('loaded') and not $OFF"
+        arx protect status 2>&1 | head -4 | sed 's/^/    | /'
+        systemctl stop arx-gate >/tmp/arxlab-mig-stop.log 2>&1; STOP=$?
+        check "systemctl stop arx-gate, negado" bash -c "[ $STOP != 0 ] && systemctl is-active --quiet arx-gate"
+        CRIT=$(python3 -c "
+import json
+for line in open('/var/lib/arx/incidents.jsonl'):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if e.get('sev') == 'crit':
+        print(e.get('kind'), '·', str(e.get('detail'))[:160])" 2>/dev/null); READ=$?
+        # testigo: el registro se leyó y tiene entradas (la lista sale de él; vacía, solo si ninguna es crítica)
+        check "ningún crítico" bash -c '[ "$1" = 0 ] && [ -s /var/lib/arx/incidents.jsonl ] && [ -z "$2" ]' _ "$READ" "$CRIT"
+        [ -n "$CRIT" ] && sed 's/^/      · /' <<<"$CRIT"
+        if [ "$NOGUARD" = 1 ]; then
+            # sin guardián nadie pasa al gate los secretos de los códigos: protect on y protect status lo dicen
+            check "sin guardián, protect on lo dice (arx service install)" grep -q "service install" /tmp/arxlab-mig-pon.log
+            check "y arx protect status también" bash -c "arx protect status 2>&1 | grep -q 'service install'"
+        else
+            left=$(( T0 + 30 - $(date +%s) )); [ "$left" -gt 0 ] && sleep "$left"
+            try_window "la ventana con la cuenta tras $order"
+        fi
+    fi
+    remove_arx
+    echo "migrate-upgrade ($KIND, $PHASE, $LABLANG): $PASS bien, $FAIL mal"
+    [ "$FAIL" = 0 ]
+    exit
+fi
 if [ "${PHASE#protect-loop}" != "$PHASE" ]; then
     # protect-loop-es: lo mismo con el servidor en español (el gate, el guardián y la CLI)
     [ "$PHASE" = protect-loop-es ] && LABLANG=es

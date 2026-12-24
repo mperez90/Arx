@@ -66,7 +66,8 @@ def toy_btf() -> bytes:
 class BTFParse(unittest.TestCase):
     def test_offsets_from_a_toy_kernel(self):
         off = bpflsm.offsets(bpflsm.BTF(toy_btf()))
-        self.assertEqual({k: v for k, v in off.items() if k != "hook"},
+        self.assertEqual((off["walk"], off["btrfs"]), (None, None))     # sin lo de subir por directorios
+        self.assertEqual({k: v for k, v in off.items() if k not in ("hook", "walk", "btrfs")},
                          {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "s_dev": 16})
         self.assertGreater(off["hook"], 0)
 
@@ -174,7 +175,8 @@ class Program(unittest.TestCase):
         vm = VM({3: {"vs": 4, "d": {}}, 4: {"vs": 16, "d": {}}, 5: {"vs": 4, "d": {}}}, cgroup, ancestors)
         for cg in protected:
             vm.maps[3]["d"][cg] = vm.alloc(4)
-        vm.maps[5]["d"][SHM_DEV] = vm.alloc(4)
+        vm.maps[5]["d"][SHM_DEV] = a = vm.alloc(4)
+        vm.mem[a] = bpflsm.ZONE_TMPFS                                  # (lo que pone set_zones)
         ctx, bprm, f, ino, sb = 0x1000, 0x2000, 0x3000, 0x4000, 0x5000
         vm.mem.update({ctx: bprm, bprm + 64: f, f + 40: ino, ino + 64: 4242, ino + 40: sb, sb + 96: magic, sb + 16: dev})
         return vm, ctx

@@ -518,6 +518,46 @@ def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = Fa
     return True
 
 
+def arx_audit_keys() -> set:
+    """Las claves de las reglas de auditd de Arx: las suyas de siempre y las que lleve su fichero de reglas (una
+    versión anterior pudo poner otras). Nunca una que no sea de Arx."""
+    keys = set(AUDIT_KEYS) | {CANARYKEY_KEY}
+    try:
+        from arx.modules import landlock
+        keys.add(landlock.TRIAL_KEY)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("sensors.arx_audit_keys", _err)
+    try:
+        with open(ARX_AUDIT_RULES, encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read(1 << 20)
+    except OSError:
+        text = ""
+    for line in text.split("\n"):
+        words = line.split()
+        for i, w in enumerate(words[:-1]):
+            if w == "-k" and re.fullmatch(r"arx[_-][a-z0-9_-]{1,40}", words[i + 1]):
+                keys.add(words[i + 1])
+    return keys
+
+
+def remove_loaded_rules() -> int:
+    """Quita del núcleo las reglas de auditd de Arx (por cada clave suya, como `auditctl -D -k`); las de otros se
+    quedan. Sin netlink de auditoría, con auditctl. Devuelve cuántas quitó (por netlink; con auditctl, cuántas claves)."""
+    from arx.modules import auditnl
+    keys = sorted(arx_audit_keys())
+    rules = auditnl.list_rules()
+    if rules is None:
+        tool = runcmd.tool("auditctl")
+        if not tool:
+            return 0
+        n = 0
+        for k in keys:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                n += runcmd.run([tool, "-D", "-k", k], capture_output=True, check=False, timeout=15).returncode == 0
+        return n
+    return sum(auditnl.remove_key(k, rules) for k in keys)
+
+
 def remove_audit_rules_file() -> None:
     from arx.modules import integrity
     try:   # antes de borrar: su desaparición no es un aviso

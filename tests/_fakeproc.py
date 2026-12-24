@@ -10,16 +10,21 @@ Lo encontró un barrido de la suite que apunta cada acceso a /proc/<n> (DevelopD
 Lo que esto no puede ocultar es el propio proceso: en un contenedor (test-el) los pids empiezan en 1 y, a mitad de la
 suite, la prueba misma puede ser el 7000 que otra inventa. Entonces el producto la trata como lo que es, Arx (no se para
 a sí mismo), y la prueba ve otra cosa de la que espera (release 4faf0432, rocky9: `KeyError: 'stopped'`). Si uno de los
-pids que escribe la prueba es este proceso o uno de sus hilos, la prueba se salta y dice por qué: en otra ejecución corre.
+pids que escribe la prueba es este proceso o uno de sus hilos, la prueba corre en otro proceso, que tiene otro pid, y
+aquí cuenta lo que dio allí: ni se salta ni depende de en qué pid tocó correr.
 """
 import ast
 import builtins
 import errno
 import inspect
 import io
+import json
 import os
 import re
+import subprocess
+import sys
 import textwrap
+import unittest
 from unittest import mock
 
 _PROC = re.compile(r"^/proc/(\d+)(?:/|$)")
@@ -124,13 +129,49 @@ def collision(test) -> set[int]:
     return _own_ids() & _written_ints(test)
 
 
-def isolate(test) -> None:
-    """Para esta prueba (se quita sola al acabar). Envuelve lo que haya en ese momento: otros dobles se apilan."""
+ELSEWHERE = "ARX_PRUEBA_EN_OTRO_PROCESO"   # cuántas veces se ha pasado ya la prueba a otro proceso
+ELSEWHERE_MAX = 5
+_ONE_TEST = """
+import json, sys, unittest
+sys.path[:] = json.loads(sys.argv[1])
+r = unittest.TestResult()
+unittest.defaultTestLoader.loadTestsFromName(sys.argv[2]).run(r)
+bad = [e for _t, e in r.errors + r.failures] + [f"unexpected success: {t}" for t in r.unexpectedSuccesses]
+sys.stdout.write("\\n" + json.dumps({"ran": r.testsRun, "bad": bad, "skipped": [w for _t, w in r.skipped]}) + "\\n")
+"""
+
+
+def _in_another_process(test) -> None:
+    """La prueba, sola, en otro proceso: si falla allí, falla aquí con lo mismo; si se salta, se salta con su motivo; y
+    si pasa, aquí ya no corre nada más de ella (ni su setUp, ni ella, ni su tearDown)."""
+    turn = int(os.environ.get(ELSEWHERE) or 0) + 1
+    if turn > ELSEWHERE_MAX:
+        test.fail(f"{ELSEWHERE_MAX} procesos seguidos con un pid de los que inventa la prueba")
+    name = f"{type(test).__module__}.{type(test).__qualname__}.{test._testMethodName}"
+    got = subprocess.run([sys.executable, "-c", _ONE_TEST, json.dumps(sys.path), name], capture_output=True, text=True,
+                         env={**os.environ, ELSEWHERE: str(turn)}, timeout=600)
+    try:
+        r = json.loads(got.stdout.splitlines()[-1])
+    except (IndexError, ValueError):
+        test.fail(f"en otro proceso no acabó ({got.returncode}):\n{got.stdout[-2000:]}\n{got.stderr[-4000:]}")
+    if r["bad"]:
+        test.fail("en otro proceso:\n" + "\n".join(r["bad"]))
+    if r["skipped"]:
+        raise unittest.SkipTest(r["skipped"][0])
+    if r["ran"] != 1:
+        test.fail(f"en otro proceso corrieron {r['ran']} pruebas, no una")
+    test._callTestMethod = lambda method: None
+    test.tearDown = lambda: None
+
+
+def isolate(test) -> bool:
+    """Para esta prueba (se quita sola al acabar). Envuelve lo que haya en ese momento: otros dobles se apilan. True si
+    la prueba ya corrió en otro proceso (aquí no queda nada que hacer)."""
     if getattr(test, "_fakeproc_on", False):
-        return
-    if (same := collision(test)):
-        test.skipTest(f"el pid {min(same)} que inventa esta prueba es, en esta ejecución, el propio proceso o uno de "
-                      "sus hilos: Arx no se trata a sí mismo como a otro, así que aquí no se puede probar")
+        return False
+    if collision(test):
+        _in_another_process(test)
+        return True
     test._fakeproc_on = True
     opener = _wrap("open", builtins.open)
     patches = [mock.patch.object(builtins, "open", opener), mock.patch.object(io, "open", opener)]
@@ -139,6 +180,7 @@ def isolate(test) -> None:
         p.start()
         test.addCleanup(p.stop)
     test.addCleanup(setattr, test, "_fakeproc_on", False)
+    return False
 
 
 def isolated(cls):
@@ -146,8 +188,8 @@ def isolated(cls):
     orig = cls.setUp
 
     def setUp(self, *a, **k):
-        isolate(self)
-        orig(self, *a, **k)
+        if not isolate(self):
+            orig(self, *a, **k)
     setUp.__doc__ = orig.__doc__
     cls.setUp = setUp
     return cls

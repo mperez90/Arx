@@ -166,6 +166,44 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
                                                 tr(" Now install that version with your package manager."))
 
 
+OLD_SCRYPT_N_MAX = 2 ** 15   # lo que leen las versiones anteriores a selfprotect.TOTP_IN_GATE_SINCE (64 MiB de memoria)
+
+
+def downgrade_lockouts(to: str | None) -> tuple[list[str], list[str]]:
+    """alta12: en una bajada a una versión que lee los secretos de los códigos de secrets.json, solo vuelve el de la
+    cuenta que firma. Las demás no entran con su código: (las que pueden volver con sus 12 palabras en esa versión, las
+    que no: su semilla se guardó con un coste de scrypt que esa versión no lee)."""
+    from arx import accounts
+    from arx.modules import selfprotect
+    if not selfprotect.totp_back_for(to):
+        return [], []
+    d = accounts.load()["accounts"]
+    live = sorted(n for n, a in d.items() if a.get("status") in ("active", "pending"))
+
+    def readable(a: dict) -> bool:
+        try:
+            return int((a.get("seed") or {}).get("n") or 0) <= OLD_SCRYPT_N_MAX
+        except (TypeError, ValueError, AttributeError):
+            return False
+    return [n for n in live if readable(d[n])], [n for n in live if not readable(d[n])]
+
+
+def downgrade_notice(to: str | None) -> str | None:
+    """Lo que se dice ANTES de firmar una bajada: quién no podrá entrar en esa versión, por su nombre, y su salida."""
+    words, none = downgrade_lockouts(to)
+    if not words and not none:
+        return None
+    parts = [tr("In Arx {to} only the account that signs this gets its code back.", to=to)]
+    back = tr("All of them get in again with their codes when you come back to this version.")
+    if words:
+        parts.append(tr("The others with no code there ({names}) get back in with their 12 words:  sudo arx account "
+                        "recover <name>", names=", ".join(words)))
+    if none:
+        parts.append(tr("{names} cannot get in there at all: their 12 words were saved with a cost Arx {to} cannot "
+                        "read. If one of them signs, only that one gets in", names=", ".join(none), to=to))
+    return "⚠ " + " ".join([*parts, back])
+
+
 def restore_totp(held: dict) -> int:
     """Escribe en secrets.json (0600, atómico) los secretos TOTP que devolvió el gate para una bajada de versión. Lo
     que ya está para una cuenta (un alta aún sin adoptar) se queda; devuelve cuántos se escribieron."""
