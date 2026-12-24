@@ -241,13 +241,23 @@ class TheQuotaIsOfWhoSpendsIt(Base):
                 self.assertIsNone(o.get("revert"))
         self.assertEqual((self.signals[n:], len(r._load_blocks())), ([], blocks))
 
-    def test_what_comes_back_with_the_total_used_up_is_contained_too(self):
-        pid, first = self.site(5)[0]
-        fp = first["fp"]
+    def came_back(self, i):
+        pid, first = self.site(i)[0]
         r._save_blocks([])
         st = r.load_findings()
-        st[fp]["blocked_before"] = True
+        st[first["fp"]]["blocked_before"] = True
         r._save_findings(st)
+        return pid
+
+    def test_what_comes_back_is_an_action_of_the_hour(self):
+        pid = self.came_back(5)
+        spent = len(r.recent_actions(NOW))
+        o = self.handle(self.program(pid, "/home/sitio5/m0", "cryptominer"))
+        self.assertIsNotNone(o.get("revert"), o["status"])
+        self.assertEqual(len(r.recent_actions(NOW)), spent + 1)
+
+    def test_what_comes_back_with_the_total_used_up_is_contained_too(self):
+        pid = self.came_back(5)
         for i in range(r.MAX_TIER1_PER_HOUR // r.ACTOR_TOTAL):
             self.site(i, r.ACTOR_TOTAL)
         n, spent = len(self.signals), len(r.recent_actions(NOW))

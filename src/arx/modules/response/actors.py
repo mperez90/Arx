@@ -108,7 +108,7 @@ def _actor_unknown(f: dict) -> dict:
 def _actor_parent(pid: int, t: dict) -> dict | None:
     """El actor del proceso que lanzó lo del hallazgo, si el que hoy tiene ese número ya estaba cuando nació lo que lanzó."""
     births = t["births"].values() if isinstance(t.get("births"), dict) else ()
-    child = min((b for b in (t.get("start"), *births) if isinstance(b, int) and not isinstance(b, bool)), default=None)
+    child = min((b for b in (t.get("start"), *births) if isinstance(b, int)), default=None)
     born = procsig.birth_of(pid)
     if child is None or born is None or born > child:
         return None

@@ -404,7 +404,8 @@ def _entered(said: dict) -> bool:
 
 
 def _this_host(host: str) -> bool:
-    """¿Es este mismo servidor? Por su dirección o, si sshd apunta nombres (`UseDNS yes`), por el suyo."""
+    """¿Es este mismo servidor? Por su dirección o, si sshd apunta nombres (`UseDNS yes`), por el suyo. Si lo es, esa sesión no
+    cuenta como de una persona (`_entered`): quita confianza a lo que escriba, nunca deja de mirar nada."""
     import ipaddress
 
     from arx.modules import recon
