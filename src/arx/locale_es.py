@@ -12,6 +12,33 @@ ES = {
     "changes to the times of Arx's cgroups": "los cambios de las horas de los cgroups de Arx",
     "Arx's processes moved out of their cgroup": "los procesos de Arx que alguien saque de su cgroup",
     "what those programs do": "lo que hacen esos programas",
+    "systemd brings Arx's services back if they die": "systemd vuelve a arrancar los servicios de Arx si mueren",
+    "systemctl stop of Arx's services refused (drop-in)": "systemctl stop de los servicios de Arx, negado (drop-in)",
+    "this kernel does not attach LSM programs (error {n}): {e}": "este núcleo no engancha programas LSM (error {n}): {e}",
+    "⚠ gate: this kernel does not attach LSM programs (error {n}): the self-protection programs are not in the kernel "
+    "with this kernel (not covered: {missing}); in force: {kept}":
+        "⚠ gate: este núcleo no engancha programas LSM (error {n}): los programas de la autoprotección no están en el "
+        "núcleo con este núcleo (sin cubrir: {missing}); en vigor: {kept}",
+    "the kernel refused loading it before checking it ({e}): a security module or the system's policy decides; "
+    "loaded: {lsms}":
+        "el núcleo negó cargarla antes de comprobarla ({e}): lo decide un módulo de seguridad o la política del sistema; "
+        "cargados: {lsms}",
+    "⚠ gate: self-protection could not load ({e}); it tries again by itself, waiting longer each time (up to {m:.0f} s)":
+        "⚠ gate: la autoprotección no pudo cargar ({e}); lo vuelve a intentar solo, esperando más cada vez (hasta "
+        "{m:.0f} s)",
+    "  not covered    {what}": "  sin cubrir     {what}",
+    "  in force       {what}": "  en vigor       {what}",
+    "  next try       in {s:.0f} s (the gate tries again by itself)":
+        "  otro intento   en {s:.0f} s (el gate lo vuelve a intentar solo)",
+    "  next try       with another kernel (this one does not attach LSM programs)":
+        "  otro intento   con otro núcleo (este no engancha programas LSM)",
+    "self-protection not in the kernel ({why}); not covered: {missing}; in force: {kept}":
+        "autoprotección fuera del núcleo ({why}); sin cubrir: {missing}; en vigor: {kept}",
+    "a kernel that attaches LSM programs (BPF trampolines) loads them; this one is looked at once per gate start":
+        "un núcleo que engancha programas LSM (trampolines BPF) los carga; este se mira una vez por arranque del gate",
+    "the gate tries again by itself; look at  journalctl -u arx-gate  and at the policy of the security modules listed":
+        "el gate lo vuelve a intentar solo; mira  journalctl -u arx-gate  y la política de los módulos de seguridad de "
+        "la lista",
     "Arx's gate is not loading {names} in this boot: the kernel failed with them. Until the server restarts or Arx or "
     "the kernel is updated, Arx does not cover: {covers}":
         "el gate de Arx no carga {names} en este arranque: el núcleo falló con ellos. Hasta reiniciar el equipo o "

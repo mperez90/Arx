@@ -1988,6 +1988,24 @@ def _sealed_programs() -> dict:
         return {}
 
 
+SELF_LSM_PROGRAMS = ("arx_self_kill", "arx_self_trace", "arx_self_cgf", "arx_self_own", "arx_self_tpm",
+                     "arx_self_mkdir", "arx_self_mount", "arx_self_move_m", "arx_self_attr")
+
+
+def self_lsm_covers() -> list[str]:
+    """Lo que cubren los programas LSM de la autoprotección (lo que falta en un núcleo que no los engancha)."""
+    from arx.modules import bpflsm
+    return [tr(c) for c in (bpflsm.program_covers(n) for n in SELF_LSM_PROGRAMS) if c]
+
+
+def self_kept_without_lsm(dropin: str = DROPIN) -> list[str]:
+    """Lo de la autoprotección que no pasa por programas LSM."""
+    out = [tr("systemd brings Arx's services back if they die")]
+    if os.path.exists(dropin):
+        out.insert(0, tr("systemctl stop of Arx's services refused (drop-in)"))
+    return out
+
+
 def self_identity_findings(env=None) -> list[dict]:
     """En cada barrido del guardián que corre como servicio (N1, N2): ¿systemd dice que el proceso principal de
     arx.service es él? ¿sigue en su cgroup? Si no, crítico (una vez por valor)."""
@@ -4807,16 +4825,18 @@ class Keeper:
             if not ok:
                 self.why, self.why_code = why, "no_lsm"
                 return
+            if time.monotonic() < getattr(self, "_sg_next", 0.0):
+                return                     # la espera tras no cargar (_sg_failed)
             try:
                 with self.creating():
                     self.sg = bpflsm.SelfGuard()
                 self.sg.gate_alive()       # desde ya: un gate que se cuelga antes de su primera vuelta, también
                 self.why, self.why_code = None, None
+                self._sg_wait, self._sg_next, self._sg_said = 0.0, 0.0, None
                 print(tr("▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace it"),
                       flush=True)
             except (OSError, ValueError) as e:
-                self.why, self.why_code = f"{type(e).__name__}: {str(e)[:300]}", "error"
-                print(tr("⚠ gate: self-protection could not load ({e})", e=self.why), flush=True)
+                self._sg_failed(e)
                 return
         try:
             with section("keeper.procs"):
@@ -4835,6 +4855,58 @@ class Keeper:
                 self._sync_secrets()
             except Exception as e:  # noqa: BLE001 - el conjunto nunca tumba al gate
                 self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
+
+    def _sg_status(self) -> dict:
+        """Para arx protect status y arx doctor: sin los programas LSM, qué sigue en vigor y qué no; si no cargó, cuándo
+        se vuelve a intentar."""
+        if self.sg is not None or getattr(self, "why_code", None) not in ("no_attach", "denied", "error", "sealed"):
+            return {}
+        from arx.modules import bpflsm
+        out = {"self_missing": self_lsm_covers(),
+               "self_kept": [*bpflsm.attached_besides_lsm(), *self_kept_without_lsm()]}
+        nxt = getattr(self, "_sg_next", 0.0)
+        if nxt != float("inf"):
+            out["self_retry_s"] = round(max(0.0, nxt - time.monotonic()), 1)
+        return out
+
+    SG_RETRY_MAX_S = 60.0   # gate-vuelve: lo que no cargó se reintenta a 1, 2, 4… s, hasta esto
+
+    def _sg_failed(self, e: BaseException, now: float | None = None) -> None:
+        """La autoprotección no cargó: se dice una vez (otra solo si cambia el porqué) y se reintenta con la espera
+        creciente. Un núcleo que no engancha programas LSM (ENOTSUPP) no cambia hasta otro núcleo: se mira una vez por
+        arranque del gate. Lo negado antes del verificador (EACCES, EPERM sin su registro) dice qué módulos de
+        seguridad hay cargados."""
+        from arx.modules import bpflsm
+        now = time.monotonic() if now is None else now
+        kind = bpflsm.load_failure(e) if isinstance(e, OSError) else "error"
+        detail = f"{type(e).__name__}: {str(e)[:300]}"
+        if kind == "no_attach":
+            self._sg_next = float("inf")
+            self.why, self.why_code = tr("this kernel does not attach LSM programs (error {n}): {e}",
+                                         n=getattr(e, "errno", "?"), e=str(e)[:160]), "no_attach"
+            key = (kind,)
+            kept = bpflsm.attached_besides_lsm()
+            text = tr("⚠ gate: this kernel does not attach LSM programs (error {n}): the self-protection programs are "
+                      "not in the kernel with this kernel (not covered: {missing}); in force: {kept}",
+                      n=getattr(e, "errno", "?"), missing="; ".join(self_lsm_covers()),
+                      kept="; ".join([*kept, *self_kept_without_lsm()]))
+        else:
+            wait = min(self.SG_RETRY_MAX_S, max(1.0, 2 * float(getattr(self, "_sg_wait", 0.0) or 0.0)))
+            self._sg_wait, self._sg_next = wait, now + wait
+            if kind == "denied":
+                lsms = bpflsm.foreign_lsms()
+                self.why = tr("the kernel refused loading it before checking it ({e}): a security module or the system's "
+                              "policy decides; loaded: {lsms}", e=str(e).split(":", 1)[0][:80],
+                              lsms=", ".join(lsms) or "?")
+                self.why_code, key = "denied", (kind, getattr(e, "errno", None), tuple(lsms))
+            else:
+                self.why, self.why_code = detail, "sealed" if kind == "sealed" else "error"
+                key = (kind, getattr(e, "errno", None))
+            text = tr("⚠ gate: self-protection could not load ({e}); it tries again by itself, waiting longer each "
+                      "time (up to {m:.0f} s)", e=self.why, m=self.SG_RETRY_MAX_S)
+        if key != getattr(self, "_sg_said", None):
+            self._sg_said = key
+            print(text, flush=True)
 
     def _tpm_status(self) -> dict:
         """Para arx doctor (T1): lo del TPM visto desde el gate (que puede abrirlo sin avisarse a sí mismo)."""
@@ -6355,6 +6427,7 @@ class Keeper:
         else:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why,
                      "why_code": getattr(self, "why_code", None), "shutdown": self.shutdown,
+                     **self._sg_status(),
                      "config_unvouched": self._config_unvouched(),
                      "stuck": self._still_stuck(), "relay": self._relay_redirect(),
                      "dnsearly": bool(getattr(self, "dns_watch", False)),
@@ -10608,7 +10681,10 @@ def status(cfg: dict | None) -> dict:
     ok, why = bpflsm.available()
     return {"enabled": settings(cfg)["enabled"], "dropin": os.path.exists(DROPIN), "kernel": bool(st.get("loaded")),
             "kernel_why": st.get("why") or (None if ok else why), "gate": bool(st),
-            "unlocked_until": st.get("unlocked_until") or 0}
+            "unlocked_until": st.get("unlocked_until") or 0,
+            # gate-vuelve: sin los programas LSM, qué sigue en vigor y qué no
+            "kernel_code": st.get("why_code"), "kept": list(st.get("self_kept") or []),
+            "missing": list(st.get("self_missing") or []), "retry_s": st.get("self_retry_s")}
 
 
 def bpflsm_dev_mark() -> int:
@@ -12047,6 +12123,13 @@ def run(args) -> int:
         print(tr("  systemctl stop {v}", v=tr("refused (drop-in)") if st["dropin"] else tr("allowed")))
         print(tr("  kernel         {v}", v=tr("bpf-lsm: nobody outside Arx can kill or trace it") if st["kernel"] else
                  tr("not active: {why}", why=st["kernel_why"] or tr("the gate is not running"))))
+        if not st["kernel"] and st.get("missing"):      # gate-vuelve: lo que sigue y lo que no
+            print(tr("  not covered    {what}", what="; ".join(st["missing"])))
+            print(tr("  in force       {what}", what="; ".join(st.get("kept") or [])))
+            if st.get("retry_s") is not None:
+                print(tr("  next try       in {s:.0f} s (the gate tries again by itself)", s=float(st["retry_s"])))
+            elif st.get("kernel_code") == "no_attach":
+                print(tr("  next try       with another kernel (this one does not attach LSM programs)"))
         if st["unlocked_until"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["unlocked_until"]))))
         from arx import accounts   # 0.1.2: quién comprueba las cuentas, y las que aún no tienen llave

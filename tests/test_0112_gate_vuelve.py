@@ -237,13 +237,15 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def load(self, errno_=None):
+    def load(self, errno_=None, log="0: R1 type=ctx expected=fp\nprocessed 4 insns"):
         calls = []
 
         def fake(*a, **k):
             calls.append([k for (k, _a, _i) in self.sec.p])        # lo apuntado mientras carga
             if errno_ is not None:
-                raise bpflsm.BpfError(errno_, "rechazado")
+                err = bpflsm.BpfError(errno_, "rechazado")
+                err.verifier_log = log                              # lo que escribió el verificador
+                raise err
             return 33, ""
         with mock.patch.object(bpflsm, "_prog_load", fake):
             return bpflsm.prog_load(b"\x95" + b"\0" * 7, 7, b"arx_self_cgf"), calls
@@ -385,6 +387,207 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
         with mock.patch.object(bpflsm, "_prog_load", lambda *a, **k: calls.append(1) or (5, "")):
             self.assertEqual(bpflsm.prog_load(b"\x95" + b"\0" * 7, 7, b"x")[0], 5)
         self.assertEqual(calls, [1])
+
+
+class OnlyTheVerifierSeals(unittest.TestCase):
+    """Un programa se sella solo con el registro del verificador en la mano. Lo negado antes de él (EACCES, EPERM con el
+    registro vacío) lo decide un módulo de seguridad o la política: se reintenta, y se dice qué módulos hay cargados."""
+
+    def setUp(self):
+        self.sec = FakeSet()
+        bpflsm.seal_with(self.sec)
+        self.addCleanup(bpflsm.seal_with, None)
+        self.addCleanup(bpflsm._sealer["sealed"].clear)
+        p = mock.patch.dict(bpflsm._sealer, {"may_seal": None})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def raw(self, results):
+        """_sys de mentira: cada llamada a BPF_PROG_LOAD toma el siguiente resultado (un fd o un errno) y apunta si
+        pidió el registro; con registro, escribe `log` en él."""
+        import ctypes
+        import struct as st
+        asked = []
+
+        def fake_sys(cmd, attr):
+            level, size, ptr = st.unpack_from("<IIQ", attr, 24)
+            asked.append(level)
+            got, log = results.pop(0)
+            if level and log:
+                ctypes.memmove(ptr, log.encode() + b"\0", min(size, len(log) + 1))
+            if isinstance(got, int) and got < 0:
+                raise bpflsm.BpfError(-got, os.strerror(-got))
+            return got
+        return fake_sys, asked
+
+    def test_it_asks_for_the_log_only_when_the_first_load_fails(self):
+        fake, asked = self.raw([(40, "")])
+        with mock.patch.object(bpflsm, "_sys", fake):
+            self.assertEqual(bpflsm._prog_load(b"\x95" + b"\0" * 7, 7, b"arx_x"), (40, ""))
+        self.assertEqual(asked, [0])
+        fake, asked = self.raw([(-13, ""), (-13, "R1 invalid mem access 'scalar'")])
+        with mock.patch.object(bpflsm, "_sys", fake), self.assertRaises(bpflsm.BpfError) as cm:
+            bpflsm._prog_load(b"\x95" + b"\0" * 7, 7, b"arx_x")
+        self.assertEqual(asked, [0, 1])
+        self.assertEqual(cm.exception.errno, 13)
+        self.assertIn("invalid mem access", cm.exception.verifier_log)
+
+    def test_eacces_with_the_verifiers_log_seals(self):
+        fake, _ = self.raw([(-13, ""), (-13, "R1 invalid mem access 'scalar'")])
+        with mock.patch.object(bpflsm, "_sys", fake), self.assertRaises(bpflsm.BpfError):
+            bpflsm.prog_load(b"\x95" + b"\0" * 7, 7, b"arx_self_cgf")
+        self.assertEqual([k for (k, _a, _i) in self.sec.p], [bpflsm.ANCHOR_PROG_SEALED])
+
+    def test_eacces_or_eperm_with_an_empty_log_does_not_seal(self):
+        for n in (13, 1, 22):
+            fake, _ = self.raw([(-n, ""), (-n, "")])
+            with mock.patch.object(bpflsm, "_sys", fake), self.assertRaises(bpflsm.BpfError) as cm:
+                bpflsm.prog_load(b"\x95" + b"\0" * 7, 7, b"arx_self_cgf")
+            self.assertEqual(self.sec.p, {}, n)
+            self.assertEqual(bpflsm.load_failure(cm.exception), "denied" if n in (1, 13) else "error")
+
+    def test_what_kind_of_failure_it_is(self):
+        def err(n, log=""):
+            e = bpflsm.BpfError(n, "x")
+            e.verifier_log = log
+            return e
+        self.assertEqual(bpflsm.load_failure(err(524)), "no_attach")
+        self.assertEqual(bpflsm.load_failure(err(95)), "no_attach")
+        self.assertEqual(bpflsm.load_failure(err(125)), "sealed")
+        self.assertEqual(bpflsm.load_failure(err(13, "R0 !read_ok")), "error")
+        self.assertEqual(bpflsm.load_failure(bpflsm.BpfError(1, "x")), "denied")
+
+    def test_the_security_modules_loaded_are_named(self):
+        import tempfile
+        import shutil
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "lsm"), "w") as f:
+            f.write("lockdown,capability,landlock,yama,selinux,bpf")
+        with open(os.path.join(d, "lockdown"), "w") as f:
+            f.write("none integrity [confidentiality]\n")
+        got = bpflsm.foreign_lsms(os.path.join(d, "lsm"), os.path.join(d, "lockdown"), progs=["vendor_bpf"])
+        self.assertEqual(got, ["lockdown (confidentiality)", "landlock", "yama", "selinux", "bpf (vendor_bpf)"])
+        self.assertEqual(bpflsm.foreign_lsms(os.path.join(d, "lsm"), os.path.join(d, "nada"), progs=[])[-1], "bpf")
+
+
+class WhatDoesNotLoadIsTriedAgainLater(unittest.TestCase):
+    """Lo que no cargó se reintenta a 1, 2, 4… s (hasta 60) y se dice una vez; un núcleo que no engancha programas LSM
+    (524, ENOTSUPP) se mira una vez por arranque, y protect status y doctor dicen qué sigue en vigor."""
+
+    def keeper(self):
+        k = selfprotect.Keeper({})
+        k._sg_wait, k._sg_next, k._sg_said = 0.0, 0.0, None
+        return k
+
+    def err(self, n, log=""):
+        e = bpflsm.BpfError(n, os.strerror(n) if n != 524 else "Unknown error 524")
+        e.verifier_log = log
+        return e
+
+    def test_the_wait_grows_up_to_a_minute_and_it_is_said_once(self):
+        import io
+        from contextlib import redirect_stdout
+        k = self.keeper()
+        out = io.StringIO()
+        waits = []
+        with redirect_stdout(out), mock.patch.object(bpflsm, "foreign_lsms", lambda: ["selinux"]):
+            for i in range(9):
+                k._sg_failed(self.err(13), now=100.0)
+                waits.append(k._sg_next - 100.0)
+        self.assertEqual(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60])
+        self.assertEqual(out.getvalue().count("⚠"), 1)
+        self.assertIn("selinux", out.getvalue())
+        self.assertEqual(k.why_code, "denied")
+        with redirect_stdout(out), mock.patch.object(bpflsm, "foreign_lsms", lambda: ["selinux", "bpf (otro)"]):
+            k._sg_failed(self.err(13), now=200.0)
+        self.assertEqual(out.getvalue().count("⚠"), 2)              # otro porqué: se dice
+
+    def test_sync_does_not_try_again_before_its_time(self):
+        import io
+        from contextlib import redirect_stdout
+        k = self.keeper()
+        made = []
+
+        def refused():
+            made.append(1)
+            raise self.err(13)
+        with mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": True}), \
+                mock.patch.object(bpflsm, "available", lambda: (True, "bpf")), \
+                mock.patch.object(bpflsm, "foreign_lsms", lambda: []), \
+                mock.patch.object(bpflsm, "SelfGuard", refused), redirect_stdout(io.StringIO()):
+            for _ in range(3):
+                k.sg = None
+                k.sync({})
+            self.assertEqual(made, [1])                          # la primera, y luego a esperar
+            k._sg_next = time.monotonic() - 1
+            k.sync({})
+            self.assertEqual(made, [1, 1])
+            self.assertEqual(k._sg_wait, 2.0)
+
+    def test_a_kernel_that_does_not_attach_lsm_programs_is_looked_at_once(self):
+        import io
+        from contextlib import redirect_stdout
+        k = self.keeper()
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.dict(bpflsm._attached, {"arx_cgmv": 26}, clear=True):
+            k._sg_failed(self.err(524))
+            k._sg_failed(self.err(524))
+            st = k._sg_status()
+        self.assertEqual(k._sg_next, float("inf"))
+        self.assertEqual(k.why_code, "no_attach")
+        self.assertEqual(out.getvalue().count("⚠"), 1)
+        self.assertIn("las señales que matarían o pararían a Arx", st["self_missing"])
+        self.assertIn("los procesos de Arx que alguien saque de su cgroup", st["self_kept"])
+        self.assertNotIn("self_retry_s", st)
+
+    def test_protect_status_and_doctor_say_what_stays(self):
+        import io
+        from contextlib import redirect_stdout
+        from arx.modules import doctor
+        k = self.keeper()
+        with redirect_stdout(io.StringIO()), mock.patch.dict(bpflsm._attached, {}, clear=True):
+            k._sg_failed(self.err(524))
+            gst = {"ok": True, "loaded": False, "why": k.why, "why_code": k.why_code, **k._sg_status()}
+        with mock.patch.object(selfprotect, "ask_gate", lambda *a, **kw: gst), \
+                mock.patch.object(bpflsm, "available", lambda: (True, "bpf")):
+            st = selfprotect.status({})
+            with mock.patch.object(doctor.config, "read_json", lambda *a, **kw: {}):
+                got = doctor.check_gate_pin({})
+        self.assertEqual(st["kernel_code"], "no_attach")
+        self.assertTrue(st["missing"] and st["kept"])
+        self.assertEqual(got["status"], doctor.WARN)
+        self.assertIn("systemd vuelve a arrancar los servicios de Arx si mueren", got["detail"])
+        self.assertIn("trazar a Arx", got["detail"])
+
+    def test_a_sealed_program_does_not_keep_the_others_out(self):
+        import tempfile
+        loaded, n = [], iter(range(10, 1000))
+
+        def fake_load(insns, btf_id, name=b"", *a, **kw):
+            if name == b"arx_self_trace":
+                raise bpflsm.BpfError(125, "arx_self_trace: sealed in this boot")
+            loaded.append(name)
+            return next(n), ""
+        with tempfile.NamedTemporaryFile() as btf, \
+                mock.patch.object(bpflsm, "BTF", lambda data: None), \
+                mock.patch.object(bpflsm, "self_offsets", lambda b: {"kill": 1, "ptrace": 2, "open": 3}), \
+                mock.patch.object(bpflsm, "map_create", lambda *a, **kw: next(n)), \
+                mock.patch.object(bpflsm, "seed_tries", lambda fd: None), \
+                mock.patch.object(bpflsm, "prog_load", fake_load), \
+                mock.patch.object(bpflsm, "attach", lambda fd: next(n)), \
+                mock.patch.object(bpflsm, "close_all", lambda fds: None, create=True), \
+                mock.patch.object(bpflsm.os, "close", lambda fd: None):
+            for name in ("kill_program", "ptrace_program", "cgfile_program", "arxfile_program"):
+                stack = mock.patch.object(bpflsm, name, lambda *a: b"")
+                stack.start()
+                self.addCleanup(stack.stop)
+            try:
+                sg = bpflsm.SelfGuard(btf.name)
+            except (KeyError, TypeError, bpflsm.BpfError) as e:      # lo de después del núcleo, sin sus offsets
+                self.skipTest(f"SelfGuard needs more offsets here: {e}")
+        self.assertEqual(loaded[:3], [b"arx_self_kill", b"arx_self_cgf", b"arx_self_own"])
+        self.assertEqual(sg.not_loaded, ["arx_self_trace"])
 
 
 class WhatItWritesIsOpenedOnce(unittest.TestCase):

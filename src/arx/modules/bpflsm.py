@@ -538,7 +538,7 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
     """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir).
     `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry).
     gate-vuelve (2), con el conjunto del gate (seal_with): uno sellado no se carga (BpfError); antes de cargar, se apunta
-    que se está cargando; si el verificador lo rechaza, queda sellado."""
+    que se está cargando; si el verificador lo rechaza (con su registro), queda sellado."""
     sec, key = _sealer["sec"], None
     if sec is not None:
         key = prog_key(name, prog_type, attach_type, attach_btf_id, flags)
@@ -564,8 +564,9 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         return got
     except BpfError as e:
         may = _sealer.get("may_seal")
-        # un EACCES sin registro del verificador lo dio otro (un LSM que niega bpf()), no el verificador: no se sella
-        verifier = e.errno != 13 or bool(getattr(e, "verifier_log", "").strip())
+        # solo con el registro del verificador en la mano: sin él, lo negó otro antes (un módulo de seguridad, la
+        # política), y eso se reintenta
+        verifier = bool(str(getattr(e, "verifier_log", "") or "").strip())
         if key is not None and e.errno in SEAL_ERRNOS and verifier and _prog_room(sec) and \
                 (may is None or may(bytes(name))):
             with _quiet():
@@ -603,27 +604,104 @@ class _quiet:
 
 def _prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
                prog_type: int | None = None, attach_type: int | None = None) -> tuple[int, str]:
+    """(fd, registro del verificador, que solo se le pide si no lo acepta: escribirlo cuesta más que comprobarlo). Si
+    tampoco carga la segunda vez, el error de la primera con ese registro (verifier_log: vacío, lo negó otro antes del
+    verificador: un módulo de seguridad o la política del sistema)."""
     ibuf = ctypes.create_string_buffer(insns, len(insns))
     lic = ctypes.create_string_buffer(b"Dual BSD/GPL")
-    log = ctypes.create_string_buffer(LOG_SIZE)
-    a = bytearray(_attr([(0, "I", BPF_PROG_TYPE_LSM if prog_type is None else prog_type), (4, "I", len(insns) // 8),
-                         (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic)), (24, "I", 1),
-                         (28, "I", LOG_SIZE), (32, "Q", ctypes.addressof(log)), (44, "I", flags),
+    ptype = BPF_PROG_TYPE_LSM if prog_type is None else prog_type
+    a = bytearray(_attr([(0, "I", ptype), (4, "I", len(insns) // 8),
+                         (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic)), (44, "I", flags),
                          (68, "I", BPF_LSM_MAC if attach_type is None else attach_type), (108, "I", attach_btf_id)]))
     a[48:48 + 16] = name[:15].ljust(16, b"\0")
     try:
-        fd = _sys(BPF_PROG_LOAD, bytes(a))
+        fd, text = _sys(BPF_PROG_LOAD, bytes(a)), ""
     except BpfError as e:
-        text = log.value.decode("ascii", "replace")
-        err = BpfError(e.errno, f"{e.strerror}: {text[-2000:]}")
-        err.verifier_log = text          # vacío: no lo rechazó el verificador (otro LSM, permisos)
-        raise err from None
-    return fd, log.value.decode("ascii", "replace")
+        first = e
+        log = ctypes.create_string_buffer(LOG_SIZE)
+        struct.pack_into("<IIQ", a, 24, 1, LOG_SIZE, ctypes.addressof(log))
+        try:
+            fd, text = _sys(BPF_PROG_LOAD, bytes(a)), log.value.decode("ascii", "replace")
+        except BpfError:
+            text = log.value.decode("ascii", "replace")
+            err = BpfError(first.errno, f"{first.strerror}: {text[-2000:]}")
+            err.verifier_log = text
+            raise err from None
+    _loaded[fd] = (bytes(name[:15]).decode("ascii", "replace"), ptype)
+    return fd, text
+
+
+_loaded: dict[int, tuple[str, int]] = {}      # fd de un programa cargado → (nombre, tipo)
+_attached: dict[str, int] = {}                # nombre → tipo, de lo enganchado por este proceso
+
+
+def attached_besides_lsm() -> list[str]:
+    """Lo que este proceso tiene enganchado que no es un programa LSM (un tracepoint, un kprobe): lo que sigue en un
+    núcleo que no engancha los LSM. Con lo que cubre cada uno, si se sabe."""
+    return sorted(tr(program_covers(n)) if program_covers(n) else n for n, t in _attached.items()
+                  if t != BPF_PROG_TYPE_LSM)
+
+
+def load_failure(e: BaseException) -> str:
+    """Por qué no cargó: "no_attach" (el núcleo no engancha ese tipo de programa: ENOTSUPP, EOPNOTSUPP), "denied" (lo
+    negó otro antes del verificador: EACCES o EPERM sin su registro), "sealed" (sellado en este arranque) o "error"."""
+    n = getattr(e, "errno", None)
+    if n in (95, 524):
+        return "no_attach"
+    if n == 125:
+        return "sealed"
+    if n in (1, 13) and not str(getattr(e, "verifier_log", "") or "").strip():
+        return "denied"
+    return "error"
+
+
+LOCKDOWN = "/sys/kernel/security/lockdown"
+
+
+def foreign_lsms(lsm_path: str | None = None, lockdown_path: str = LOCKDOWN, progs=None) -> list[str]:
+    """Los módulos de seguridad cargados, además de capability, que deciden sobre bpf(): lockdown con su modo, y en
+    «bpf» los programas LSM que no son de Arx (por su nombre)."""
+    out = []
+    for lsm in lsm_list(lsm_path):
+        if lsm == "capability":
+            continue
+        if lsm == "lockdown":
+            try:
+                with open(lockdown_path, newline="\n") as f:
+                    mode = next((w.strip("[]") for w in f.read().split() if w.startswith("[")), "")
+            except OSError:
+                mode = ""
+            out.append(f"lockdown ({mode})" if mode else lsm)
+            continue
+        if lsm == "bpf":
+            others = _foreign_lsm_programs() if progs is None else list(progs)
+            out.append(f"bpf ({', '.join(others[:6])})" if others else lsm)
+            continue
+        out.append(lsm)
+    return out
+
+
+def _foreign_lsm_programs(limit: int = 512) -> list[str]:
+    from arx.modules import rootcheck
+    try:
+        ids = rootcheck.bpf_prog_ids(limit) or []
+    except OSError:
+        return []
+    names = []
+    for pid in ids:
+        info = rootcheck.bpf_prog_info(pid)
+        if info and info.get("type") == "lsm" and not str(info.get("name", "")).startswith("arx_"):
+            names.append(str(info.get("name") or f"id {pid}"))
+    return sorted(set(names))
 
 
 def attach(prog_fd: int) -> int:
     """El enlace (un fd): mientras viva, el programa decide; al cerrarse, se suelta."""
-    return _sys(BPF_RAW_TRACEPOINT_OPEN, _attr([(0, "Q", 0), (8, "I", prog_fd)]))
+    link = _sys(BPF_RAW_TRACEPOINT_OPEN, _attr([(0, "Q", 0), (8, "I", prog_fd)]))
+    if prog_fd in _loaded:
+        name, ptype = _loaded[prog_fd]
+        _attached[name] = ptype
+    return link
 
 
 CLOSE_WIDTH = 8        # los hilos que sueltan enlaces a la vez (cuentan en el TasksMax de la unidad)
@@ -1942,19 +2020,25 @@ class SelfGuard:
             self.fds.append(self.files_fd)
             self.arxfiles_fd = map_create(8, 4, MAX_SECRETS, b"arx_self_own")   # L3, M1
             self.fds.append(self.arxfiles_fd)
+            self.not_loaded: list[str] = []     # gate-vuelve (2): los sellados en este arranque; el resto carga
             for prog, hook, name in ((kill_program, "kill", b"arx_self_kill"),
                                      (ptrace_program, "ptrace", b"arx_self_trace"),
-                                     (cgfile_program, "open", b"arx_self_cgf")):
-                args = (self.off, self.protect_fd, self.state_fd, self.tries_fd) + \
-                    ((self.files_fd,) if prog is cgfile_program else ())
-                fd, _log = prog_load(prog(*args), self.off[hook], name)
+                                     (cgfile_program, "open", b"arx_self_cgf"),
+                                     (arxfile_program, "open", b"arx_self_own")):
+                if prog is arxfile_program:      # cuarta revisión de L3 (M1): el valor de autorización del TPM
+                    args = (self.off, self.protect_fd, self.tries_fd, self.arxfiles_fd)
+                else:
+                    args = (self.off, self.protect_fd, self.state_fd, self.tries_fd) + \
+                        ((self.files_fd,) if prog is cgfile_program else ())
+                try:
+                    fd, _log = prog_load(prog(*args), self.off[hook], name)
+                except BpfError as e:
+                    if load_failure(e) != "sealed":
+                        raise
+                    self.not_loaded.append(name.decode())
+                    continue
                 self.fds.append(fd)
                 self.fds.append(attach(fd))
-            # cuarta revisión de L3 (M1): el valor de autorización de lo que Arx sella en el TPM, solo de Arx
-            fd, _log = prog_load(arxfile_program(self.off, self.protect_fd, self.tries_fd, self.arxfiles_fd),
-                                 self.off["open"], b"arx_self_own")
-            self.fds.append(fd)
-            self.fds.append(attach(fd))
             self.devs_fd = None
             self.exes_fd = None
             self.tpm_guarded = False
