@@ -19,9 +19,13 @@ Un programa nuevo (o una variante nueva de uno que ya está):
   2. Si lee uno de los campos de KERNEL_FIELDS con un nombre de desplazamiento nuevo (como «vma_file» o «sock_sk» en
      kshield), ese nombre en NULLABLE; si el desplazamiento pasa antes por una variable, en VIA_VARIABLE. Si falta, falla
      test_every_name_of_such_a_field_is_watched.
-  3. Lo que diga esta prueba se arregla en el programa: tras cargar el campo, ("jeq_imm", reg, 0, <etiqueta de salida>)
-     antes de leer de él, sumarle o compararlo (cada carga, aunque otra del mismo campo ya se mirara).
+  3. Lo que diga esta prueba se arregla en el programa: tras cargar el campo, ("jeq_imm", reg, 0, <etiqueta>) antes de
+     leer de él, sumarle, compararlo o pasárselo a una llamada (cada carga, aunque otra del mismo campo ya se mirara). La
+     etiqueta es la que da lo mismo que daba antes leer a través de ese nulo (una lectura a través de NULL da 0): no un
+     «allow» en un camino que negaba.
   4. Si el núcleo añade un campo a sus listas (BTF_TYPE_SAFE_*_OR_NULL de kernel/bpf/verifier.c), a KERNEL_FIELDS.
+  5. Si el programa llama a una función del núcleo que no está en HELPER_ARGS (o a un kfunc que no está en KFUNC_ARGS),
+     con cuántos argumentos y cuáles aceptan cualquier valor (como el puntero que lee probe_read_kernel).
 Corre con:  python -m unittest discover -s tests
 """
 import os
@@ -65,18 +69,32 @@ NULLABLE = {
 BASE = 0x4000      # los centinelas: múltiplos de 8 que ningún desplazamiento de las pruebas usa
 SENTINELS = {k: BASE + 8 * i for i, k in enumerate(NULLABLE)}
 WATCH = {v: NULLABLE[k] for k, v in SENTINELS.items()}
+# Las funciones del núcleo que llaman los programas de Arx: {id de bpf_func_id: (argumentos, los que aceptan cualquier
+# valor)}. Un puntero que puede ser nulo en otro argumento lo rechaza el verificador (o el helper lo usa).
+HELPER_ARGS = {
+    1: (2, ()), 2: (4, ()), 3: (2, ()), 4: (3, (3,)), 5: (0, ()), 14: (0, ()), 15: (0, ()), 16: (2, ()), 35: (0, ()),
+    46: (1, ()), 80: (0, ()), 95: (1, ()), 101: (4, ()), 103: (3, ()), 104: (3, ()), 109: (1, ()), 112: (3, (3,)),
+    113: (3, (3,)), 115: (3, (3,)), 123: (1, ()), 125: (0, ()), 130: (4, ()), 158: (0, ()), 164: (4, ()), 193: (3, ()),
+}
+KF_RDONLY_CAST = 0x5F00   # el id (de mentira) de bpf_rdonly_cast en el barrido: su primer argumento, cualquiera
+KFUNC_ARGS = {KF_RDONLY_CAST: (2, (1,))}
+EXTRA = {**SENTINELS, "kf_rdonly_cast": KF_RDONLY_CAST}
 
 
 def null_problems(code: bytes, watch: dict[int, str] = WATCH) -> list[str]:
     """Cada uso de un puntero cargado de un campo de `watch` (desplazamiento → nombre) antes de compararlo con 0: leer o
     escribir a través de él, sumarle, compararlo con otra cosa o devolverlo. El puntero se sigue por copias (mov) y por
     la pila (un derrame de 8 bytes); la comparación con 0 lo da por mirado en las dos ramas, a él y a todas sus copias
-    (como mark_ptr_or_null_regs). Una llamada deja r0-r5 sin nada que seguir."""
+    (como mark_ptr_or_null_regs). Pasárselo a una llamada, salvo en un argumento que acepta cualquier valor
+    (HELPER_ARGS, KFUNC_ARGS), también cuenta; después, r0-r5 quedan sin nada que seguir. Se recorre desde la 0, desde
+    cada llamada de vuelta (ld_imm64 con BPF_PSEUDO_FUNC) y cada subrutina; lo que quede sin recorrer, se dice."""
     n = len(code) // 8
     ins = [struct.unpack_from("<BBhi", code, 8 * i) for i in range(n)]
     out: set[str] = set()
     seen: set = set()
     todo = [(0, frozenset())]
+    todo += [(i + 1 + ins[i][3], frozenset()) for i in range(n)
+             if ins[i][0] == 0x18 and ins[i][1] >> 4 == 4]               # las llamadas de vuelta (for_each_map_elem)
     while todo:
         pc, st = todo.pop()
         if pc >= n or (pc, st) in seen:
@@ -139,6 +157,18 @@ def null_problems(code: bytes, watch: dict[int, str] = WATCH) -> list[str]:
             elif op == 0x85:                                       # call (bpf a bpf: su cuerpo, aparte)
                 if src == 1:
                     todo.append((pc + 1 + imm, frozenset()))
+                    nargs, anything = 5, ()
+                elif src == 2:
+                    nargs, anything = KFUNC_ARGS.get(imm, (5, ()))
+                    if imm not in KFUNC_ARGS:
+                        out.add(f"insn {pc}: el kfunc {imm} no está en KFUNC_ARGS")
+                else:
+                    nargs, anything = HELPER_ARGS.get(imm, (5, ()))
+                    if imm not in HELPER_ARGS:
+                        out.add(f"insn {pc}: la función {imm} del núcleo no está en HELPER_ARGS")
+                for r in range(1, nargs + 1):
+                    if bad(r) and r not in anything:
+                        say("se lo pasa a una llamada en", r)
                 for r in range(6):
                     m.pop(("r", r), None)
             elif op == 0x05:
@@ -157,6 +187,11 @@ def null_problems(code: bytes, watch: dict[int, str] = WATCH) -> list[str]:
                 nxt = [pc + 1, pc + 1 + off]
         after = frozenset(m.items())
         todo.extend((t, after) for t in nxt)
+    walked, i = {pc for pc, _st in seen}, 0
+    while i < n:                                                   # lo que no se recorrió no se calla
+        if i not in walked:
+            out.add(f"insn {i}: sin recorrer")
+        i += 2 if ins[i][0] == 0x18 else 1
     return sorted(out)
 
 
@@ -211,6 +246,40 @@ class Analyzer(unittest.TestCase):
                                                  bpflsm.ldx_dw(2, 0, 64))), [])
         self.assertEqual(null_problems(self.code(bpflsm.ldx_dw(1, 7, self.D), bpflsm.ldx_dw(1, 7, 64),
                                                  bpflsm.ldx_dw(2, 1, 64))), [])
+
+    def test_a_callback_is_walked_too(self):
+        """El cuerpo de una llamada de vuelta (lv_cb de ktrees-map) va después del exit: también se recorre."""
+        cb = bpflsm.insn(0x18, 2, 4, 0, 3) + bpflsm.insn(0, 0, 0, 0, 0)    # r2 = la llamada de vuelta (pc + 1 + 3)
+        bad = bpflsm.assemble([cb, bpflsm.mov_imm(0, 0), bpflsm.exit_(), bpflsm.ldx_dw(1, 7, self.D),
+                               bpflsm.ldx_dw(2, 1, 64), bpflsm.mov_imm(0, 0), bpflsm.exit_()])
+        self.assertIn("lee de r1", " ".join(null_problems(bad)))
+        good = bpflsm.assemble([cb, bpflsm.mov_imm(0, 0), bpflsm.exit_(), bpflsm.ldx_dw(1, 7, self.D),
+                                ("jeq_imm", 1, 0, "o"), bpflsm.ldx_dw(2, 1, 64), "o", bpflsm.mov_imm(0, 0), bpflsm.exit_()])
+        self.assertEqual(null_problems(good), [])
+
+    def test_what_is_not_walked_is_said(self):
+        code = bpflsm.assemble([bpflsm.mov_imm(0, 0), bpflsm.exit_(), bpflsm.ldx_dw(1, 7, self.D), bpflsm.exit_()])
+        self.assertEqual(null_problems(code), ["insn 2: sin recorrer", "insn 3: sin recorrer"])
+
+    def test_handed_to_a_call_counts_unless_it_takes_anything(self):
+        p = null_problems(self.code(bpflsm.ldx_dw(1, 7, self.D), bpflsm.call(bpflsm.HELPER_MAP_LOOKUP)))
+        self.assertIn("se lo pasa a una llamada en r1", p[0])
+        self.assertEqual(null_problems(self.code(bpflsm.ldx_dw(3, 7, self.D), bpflsm.mov_reg(1, 10),
+                                                 bpflsm.add_imm(1, -8), bpflsm.mov_imm(2, 8), bpflsm.call(113))), [])
+        self.assertTrue(null_problems(self.code(bpflsm.ldx_dw(2, 7, self.D), bpflsm.call(113))))   # r2: el tamaño
+        self.assertEqual(null_problems(self.code(bpflsm.ldx_dw(3, 7, self.D), bpflsm.call(5))), [])  # sin argumentos
+        sub = bpflsm.assemble([bpflsm.ldx_dw(1, 7, self.D), bpflsm.insn(0x85, 0, 1, 0, 2), bpflsm.mov_imm(0, 0),
+                               bpflsm.exit_(), bpflsm.mov_imm(0, 0), bpflsm.exit_()])             # una subrutina, en 4
+        self.assertEqual([p.split(",")[0] for p in null_problems(sub)], ["insn 1: se lo pasa a una llamada en r1"])
+        self.assertEqual(null_problems(self.code(bpflsm.ldx_dw(1, 7, self.D), bpflsm.mov_imm(2, 0),
+                                                 bpflsm.insn(0x85, 0, 2, 0, KF_RDONLY_CAST))), [])
+        self.assertTrue(null_problems(self.code(bpflsm.ldx_dw(2, 7, self.D), bpflsm.insn(0x85, 0, 2, 0,
+                                                                                         KF_RDONLY_CAST))))
+
+    def test_an_unknown_function_is_said(self):
+        self.assertEqual(null_problems(self.code(bpflsm.call(9999))),
+                         ["insn 0: la función 9999 del núcleo no está en HELPER_ARGS"])
+        self.assertEqual(null_problems(self.code(bpflsm.insn(0x85, 0, 2, 0, 7))), ["insn 0: el kfunc 7 no está en KFUNC_ARGS"])
 
     def test_other_fields_are_not_followed(self):
         self.assertEqual(null_problems(self.code(bpflsm.ldx_dw(1, 7, 64), bpflsm.ldx_dw(2, 1, 64))), [])
@@ -281,7 +350,7 @@ def assembling_functions() -> set:
 
 class EveryProgram(unittest.TestCase):
     def test_every_load_of_a_field_that_may_be_null_is_checked(self):
-        bad, errs = sweep(check, SENTINELS)
+        bad, errs = sweep(check, EXTRA)
         self.assertEqual(errs, [])
         self.assertEqual(bad, [])
 
@@ -295,7 +364,7 @@ class EveryProgram(unittest.TestCase):
             self.assertEqual(out[i + 2], ("jeq_imm", 1, 0, miss))
             return out[:i + 2] + out[i + 3:]
         with mock.patch.object(kshield, "_vt_candidate", broken):
-            bad, _errs = sweep(check, SENTINELS)
+            bad, _errs = sweep(check, EXTRA)
         # los dos que 6.12.122 rechazó (insn 1043 de vt_unlink: «R1 invalid mem access 'trusted_ptr_or_null_'»)
         self.assertTrue({"vt_unlink", "vt_rename"} <= {w.split(" ")[0] for w, _p in bad}, bad)
         self.assertTrue(all("dentry->d_inode" in p for _w, ps in bad for p in ps), bad)
@@ -316,7 +385,7 @@ class EveryProgram(unittest.TestCase):
             seen.add((os.path.basename(f.f_code.co_filename), f.f_code.co_name))
             return real(parts)
         with mock.patch.object(bpflsm, "assemble", spy):
-            sweep(check, SENTINELS)
+            sweep(check, EXTRA)
         self.assertEqual(assembling_functions() - seen, set())
 
 
