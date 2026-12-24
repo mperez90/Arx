@@ -791,33 +791,48 @@ def _child(uid: int, parent: int, fprog: int, plan: dict | None = None, mnt: str
     comprobados); que muera si muere Arx (PR_SET_PDEATHSIG, después de cambiar de credenciales, que lo borra, y
     comprobando que Arx sigue siendo el padre); y el filtro de llamadas. Si algo de esto falla, el hijo sale con 97 y
     no ejecuta nada."""
+    import ctypes
+    filt = ctypes.c_void_p(fprog)   # un puntero entero (64 bits): sin el tipo, ctypes lo pasaría como int y lo cortaría
+
+    def fail(step: str) -> None:
+        """Sale con 97 diciendo en qué paso (y su errno) por la salida de errores: lo lee _launch (last_text)."""
+        try:
+            err = ctypes.get_errno()
+            os.write(2, f"arx-yara-child: {step} ({os.strerror(err) if err else '-'})\n".encode())
+        finally:
+            os._exit(97)
+
     def run() -> None:
         libc = _LIBC[0] if _LIBC else None
-        if libc is None or plan is None or mnt is None or \
-                libc.unshare(CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWNS) != 0:
-            os._exit(97)
+        if libc is None or plan is None or mnt is None:
+            fail("prepare")
+        if libc.unshare(CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWNS) != 0:
+            fail("unshare")
         # que nada de lo que se monta aquí se propague fuera (systemd deja / compartido)
         if libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None) != 0:
-            os._exit(97)
+            fail("mount private")
         try:
             _build_root(plan, libc, mnt)
-        except OSError:
-            os._exit(97)
+        except OSError as e:
+            fail(str(e)[:80])
         for lim, val in ((resource.RLIMIT_CPU, YARA_CPU_S), (resource.RLIMIT_AS, YARA_MEM_MB * 1024 * 1024),
                          (resource.RLIMIT_FSIZE, 0), (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NPROC, YARA_NPROC)):
             resource.setrlimit(lim, (val, val))
         if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-            os._exit(97)
+            fail("no_new_privs")
         os.setgroups([])
         os.setresgid(uid, uid, uid)
         os.setresuid(uid, uid, uid)
         if os.getresuid() != (uid, uid, uid) or os.getresgid() != (uid, uid, uid):
-            os._exit(97)
+            fail("credentials")
         if libc.prctl(PR_SET_PDEATHSIG, 9, 0, 0, 0) != 0 or os.getppid() != parent:
-            os._exit(97)
-        if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, fprog, 0, 0) != 0:
-            os._exit(97)
+            fail("pdeathsig")
+        if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, filt, 0, 0) != 0:
+            fail("seccomp")
     return run
+
+
+_child_said: list = []   # el paso en que el hijo no pudo encerrarse (lo que escribió antes de salir con 97)
 
 
 def _launch(argv: list, pass_fds: tuple, preexec) -> tuple[int | None, str]:
@@ -832,7 +847,7 @@ def _launch(argv: list, pass_fds: tuple, preexec) -> tuple[int | None, str]:
     proc = subprocess.Popen(argv, executable=exe, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, pass_fds=pass_fds, preexec_fn=preexec, start_new_session=True)
     end = time.monotonic() + YARA_TIMEOUT_S
-    out = bytearray()
+    out, err = bytearray(), bytearray()
     timed_out = False
     sel = selectors.DefaultSelector()
     try:
@@ -849,6 +864,8 @@ def _launch(argv: list, pass_fds: tuple, preexec) -> tuple[int | None, str]:
                     sel.unregister(key.fileobj)
                 elif key.fileobj is proc.stdout and len(out) < YARA_OUT_MAX:
                     out += chunk[:YARA_OUT_MAX - len(out)]
+                elif key.fileobj is proc.stderr and len(err) < 4096:
+                    err += chunk[:4096 - len(err)]
         while not timed_out:   # cerró su salida: que termine, sin recogerlo aún
             if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
                 break
@@ -865,6 +882,8 @@ def _launch(argv: list, pass_fds: tuple, preexec) -> tuple[int | None, str]:
         rc = proc.wait()
         for f in (proc.stdout, proc.stderr):
             f.close()
+    _child_said[:] = [line[len("arx-yara-child: "):][:120] for line in textlines(err.decode("utf-8", "replace"))
+                      if line.startswith("arx-yara-child: ")][:1]
     return (None if timed_out else rc), out.decode("utf-8", "replace")
 
 
@@ -881,7 +900,8 @@ def _system_yara(data: bytes) -> list[dict] | None:
     si falla: entonces juzga el motor propio, y se dice (last())."""
     exe = runcmd.tool("yara")   # el del sistema (SYSTEM_PATH), nunca el primero del PATH del proceso
     fs = files()
-    _last.update(engine="own", why=None)
+    _last.update(engine="own", why=None, step=None)
+    _child_said.clear()
     if not exe or not fs:
         return None
     arch = os.uname().machine
@@ -921,7 +941,7 @@ def _system_yara(data: bytes) -> list[dict] | None:
         _last["why"] = "timeout"     # rev-cierre (B5): el fichero lo colgó: sin veredicto, salvo coincidencias propias
         return None
     if rc == 97:
-        _last["why"] = "unprivileged"
+        _last.update(why="unprivileged", step=_child_said[0] if _child_said else None)
         return None
     if rc < 0:
         _last["why"] = "killed"      # B5: muerto por una señal (también la de su tope de CPU o de memoria)
@@ -984,6 +1004,8 @@ def last_text() -> str | None:
                "include": tr("a rules file still uses include: import it again with  arx yara import"),
                "timeout": tr("the yara program ran out of time"),
                "killed": tr("the yara program was killed by a signal")}.get(_last.get("why") or "")
+        if why and _last.get("step"):   # en qué paso del encierro no pudo
+            why = f"{why}: {_last['step']}"
         return tr("Arx's own engine ({why})", why=why) if why else tr("Arx's own engine")
     return None
 

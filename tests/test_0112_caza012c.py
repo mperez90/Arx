@@ -7,6 +7,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import ctypes  # noqa: E402
 import io  # noqa: E402
 import struct  # noqa: E402
 import subprocess  # noqa: E402
@@ -108,7 +109,7 @@ class SystemYara(unittest.TestCase):
         self.assertIn("YARA       el motor propio de Arx (el programa yara falló)", buf.getvalue())
 
     def child(self, uid=1900000000, parent=4242, resuid=None, resgid=None, ppid=4242, prctl_rc=0, unshare_rc=0,
-              loaded=True, mount_rc=0, root_error=None, plan=True):
+              loaded=True, mount_rc=0, root_error=None, plan=True, fprog=0xABC):
         """El hijo con todo lo del sistema simulado: lo que hace, en orden, y si sale con 97."""
         calls = []
         libc = mock.Mock()
@@ -136,9 +137,10 @@ class SystemYara(unittest.TestCase):
                 mock.patch.object(yara.os, "getresgid", lambda: resgid or (uid, uid, uid), create=True), \
                 mock.patch.object(yara.os, "getppid", lambda: ppid), \
                 mock.patch.object(yara, "_build_root", build), \
+                mock.patch.object(yara.os, "write", lambda fd, b: calls.append(("said", fd, b.decode())) or len(b)), \
                 mock.patch.object(yara.os, "_exit", _exit):
             try:
-                yara._child(uid, parent, 0xABC, {"entries": []} if plan else None, "/run/arx/yara-root")()
+                yara._child(uid, parent, fprog, {"entries": []} if plan else None, "/run/arx/yara-root")()
             except SystemExit:
                 pass
         return calls, exited
@@ -170,7 +172,35 @@ class SystemYara(unittest.TestCase):
         self.assertEqual(names[-6:], [yara.PR_SET_NO_NEW_PRIVS, "setgroups", "setresgid", "setresuid",
                                       yara.PR_SET_PDEATHSIG, yara.PR_SET_SECCOMP])   # la muerte, tras el uid
         self.assertIn(("setresuid", (uid, uid, uid)), calls)
-        self.assertIn(("prctl", (yara.PR_SET_SECCOMP, yara.SECCOMP_MODE_FILTER, 0xABC, 0, 0)), calls)
+        seccomp = [c[1] for c in calls if c[0] == "prctl" and c[1][0] == yara.PR_SET_SECCOMP]
+        self.assertEqual(len(seccomp), 1)
+        self.assertEqual((seccomp[0][1], seccomp[0][3:]), (yara.SECCOMP_MODE_FILTER, (0, 0)))
+        self.assertIsInstance(seccomp[0][2], ctypes.c_void_p)                   # el puntero entero, no un int cortado
+        self.assertEqual(seccomp[0][2].value, 0xABC)
+        big = 0x7FFF12345678                                                    # una dirección de 64 bits de verdad
+        calls, _exited = self.child(uid=uid, fprog=big)
+        self.assertEqual([c[1][2].value for c in calls if c[0] == "prctl" and c[1][0] == yara.PR_SET_SECCOMP], [big])
+
+    def test_y1_the_child_says_at_which_step_it_could_not_confine_itself(self):
+        calls, exited = self.child(prctl_rc=lambda a: -1 if a[0] == yara.PR_SET_SECCOMP else 0)
+        self.assertEqual(exited, [97])
+        said = [c for c in calls if c[0] == "said"]
+        self.assertEqual(said[0][1], 2)
+        self.assertTrue(said[0][2].startswith("arx-yara-child: seccomp"))
+
+        def launch(argv, pass_fds, preexec):
+            yara._child_said[:] = ["seccomp (Bad address)"]
+            return 97, ""
+        with mock.patch.object(yara.runcmd, "tool", lambda name: "/usr/bin/yara"), \
+                mock.patch.object(yara, "files", lambda: list(self.rules)), \
+                mock.patch.object(yara.os, "setresuid", create=True), \
+                mock.patch.object(yara.os, "geteuid", lambda: 0), \
+                mock.patch.object(yara.os, "uname", lambda: SimpleNamespace(machine="x86_64")), \
+                mock.patch.object(yara, "free_uid", lambda: 1900000000), \
+                mock.patch.object(yara, "_mountpoint", lambda: "/run/arx/yara-root"), \
+                mock.patch.object(yara, "_launch", launch):
+            self.assertIsNone(yara._system_yara(b"x"))
+        self.assertIn("seccomp (Bad address)", yara.last_text())
 
 
 def _seccomp(prog: bytes, nr: int, arch: int, arg0: int = 0, arg1: int = 0, arg2: int = 0) -> int:
