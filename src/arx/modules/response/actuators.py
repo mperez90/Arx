@@ -13,7 +13,7 @@ from arx import config, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import procsig, vitals
 from arx.modules.response import _base, accounts_lock, blocking, confinement, freezer, intents, netmem, nft, policy, quarantine, tier1
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 
 
 def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
@@ -21,7 +21,7 @@ def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
     del atacante) y quarantine_file lo movería; aquí solo se para el proceso, con su identidad comprobada."""
     pid, exe = target.get("pid"), str(target.get("exe") or "")
     base = exe.rsplit("/", 1)[-1]
-    if not isinstance(pid, int) or pid <= 1 or _is_own_process(pid) or policy.protected_daemon(exe, pid):
+    if not isinstance(pid, int) or pid <= 1 or _spared(pid) or policy.protected_daemon(exe, pid):
         return tr("critical process ({base}): observed only", base=base or "?"), None
     birth = procsig.birth_of(pid)   # con su nacimiento: retenerlo después (03-H10) es a ESE proceso
     revert = {"tool": "sigstop", "exe": exe, "pids": [pid], "pid_only": True,
@@ -66,7 +66,9 @@ def _keep_script(path: str, pid=None, root_hint: str | None = None) -> str:
         return tr("its root is unknown (the process already ended outside the host's view): no copy")
     got = safepath.open_in_root(root, path) if root else safepath.open_regular(path)
     if got is None:
-        gone = not os.path.lexists(f"{root}{path}" if root else path)
+        from arx.modules import fusefence
+        gone = fusefence.safe_stat(f"{root}{path}" if root else path, follow=False) is None \
+            and fusefence.last_why() == "missing"
         return tr("the script is already gone: no copy") if gone else tr("not a regular file: no copy")
     fd, _st = got
     try:
@@ -88,7 +90,7 @@ def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
     """W3: primero la evidencia (lo que corre desde memoria solo existe en /proc/<pid>/exe), después suspender. Ningún
     fichero del sistema se borra: la ruta de un memfd no existe y la de un ejecutable borrado tampoco."""
     exe = str(target.get("exe") or "")
-    pids = [p for p in target.get("pids") or [] if isinstance(p, int) and p > 1 and not _is_own_process(p)]
+    pids = [p for p in target.get("pids") or [] if isinstance(p, int) and p > 1 and not _spared(p)]
     if not pids:
         return tr("the process is no longer alive: nothing to suspend"), None
     q = None
@@ -145,16 +147,38 @@ def _memory_payload(pid: int) -> str | None:
 
 
 def _is_own_process(pid) -> bool:
-    """¿Es el propio Arx (o algo que lanzó dentro de su servicio o de su slice de mantenimiento)?"""
+    """¿Es el propio Arx, o algo que lanzó? Este proceso, o uno en sus cgroups que además sea de Arx por su identidad
+    (selfprotect.is_arx: un servicio suyo comprobado o su descendiente; service.runs_unit: una de sus unidades de tarea).
+    El cgroup solo ahorra trabajo: estar en él no hace a nadie Arx."""
     if not isinstance(pid, int) or pid <= 0:
         return False
     if pid == os.getpid():
         return True
+    cg = _arx_cgroup_of(pid)
+    if not cg:
+        return False
+    from arx.modules import selfprotect, service
+    return selfprotect.is_arx(pid) or service.runs_unit(pid, cg)
+
+
+def _arx_cgroup_of(pid: int) -> str:
+    """El cgroup de ese proceso si es uno de los de Arx (relativo a su contenedor); «» si no."""
     from arx.modules import containers
     cg, own = confinement._cgroup_of(pid) or "", containers.own_root()
     if own and cg.startswith(own + "/"):
         cg = cg[len(own) + 1:]
-    return bool(_base._OWN_CGROUP_RE.match(cg))
+    return cg if _base._OWN_CGROUP_RE.match(cg) else ""
+
+
+def _spared(pid) -> bool:
+    """¿No se le puede parar? Lo de Arx, y un servicio suyo recién arrancado mientras se comprueba (selfprotect.maybe_arx,
+    segundos). Solo para actuar: quien se está comprobando se detecta y se avisa como cualquiera."""
+    if _is_own_process(pid):
+        return True
+    if not isinstance(pid, int) or pid <= 1 or not _arx_cgroup_of(pid):
+        return False
+    from arx.modules import selfprotect
+    return selfprotect.maybe_arx(pid)
 
 
 _LEGACY_REVERT = re.compile(r"^ufw delete deny (\d{1,5})/(tcp|udp)$")
@@ -216,11 +240,12 @@ def _strong_harm(finding: dict) -> bool:
     return any(str(h) in strong for h in finding.get("harm") or [])
 
 
-def _packaged(exe: str) -> bool:
-    """¿Lo trae un paquete instalado? (Ante la duda, sí: no suspender lo que podría ser del sistema.)"""
+def _packaged(exe: str, pid: int | None = None) -> bool:
+    """¿Lo trae un paquete instalado? Con el pid, lo que corre ese proceso. (Ante la duda, sí: no suspender lo que podría
+    ser del sistema.)"""
     try:
-        from arx.modules import provenance
-        return provenance.package_of(exe) is not None
+        from arx.modules import exeid
+        return exeid.package(pid, exe) is not None
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("response._packaged", _err)
         return True
@@ -1069,7 +1094,7 @@ def _contain_container_drift(target: dict, finding: dict) -> tuple[str, dict | N
         return tr("logged only"), None
     exe = str(target.get("exe") or "")
     box = target.get("container") if isinstance(target.get("container"), dict) else {}
-    pids = [p for p in target.get("pids") or [] if isinstance(p, int) and p > 1 and not _is_own_process(p)]
+    pids = [p for p in target.get("pids") or [] if isinstance(p, int) and p > 1 and not _spared(p)]
     from arx.modules import containers
     if not pids:
         return _contain_ended_drift(exe, box, target, finding)
@@ -1123,7 +1148,7 @@ def _contain_process(target: dict, finding: dict) -> tuple[str, dict | None]:
         if not current:
             return tr("the process is no longer alive: nothing to suspend"), None
         exe, transitioned = current, True
-    if _is_own_process(pid):  # no una subcadena: una unidad de usuario «arx.service» no es Arx
+    if _spared(pid):  # no una subcadena: una unidad de usuario «arx.service» no es Arx
         return tr("critical process ({base})", base="arx"), None
     stopped = bool(target.get("stopped"))
     family = [m for m in target.get("family") or [] if isinstance(m, dict) and isinstance(m.get("pid"), int)
@@ -1245,8 +1270,7 @@ def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str,
         # de /proc/sys (ReadWritePaths= anidado, como sig_enforce); con una unidad anterior, o si el núcleo lo niega, se
         # dice como propuesta, con la orden.
         try:
-            with open(SYNCOOKIES, "w") as f:
-                f.write("1\n")
+            kernel_set(SYNCOOKIES, 1)
         except OSError as e:
             return tr("could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and "
                       "net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)", e=type(e).__name__), None

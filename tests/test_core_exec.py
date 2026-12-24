@@ -1070,7 +1070,7 @@ class ExecWatchTests(unittest.TestCase):
     def test_a_new_child_from_a_verified_package_only_alerts_unless_it_is_an_attack_tool(self):
         """Ruido: un servicio que estrena una herramienta de su paquete no se ve aislado; curl o bash, sí."""
         child = dict(unit="system.slice/app.service", parent_exe="/usr/sbin/app", parent_user="app")
-        with mock.patch.object(self.p, "_verified", lambda exe: True):
+        with mock.patch.object(self.p, "_verified", lambda exe, pid=None: True):
             found = self._events(self._subjects(), self._ev(**child, exe="/usr/lib/app/bin/reindex"),
                                  self._ev(**child, exe="/usr/bin/curl", pid=4343))
         tool, curl = found
@@ -1610,16 +1610,18 @@ class InjectedLibraryAndSensitiveFileTests(unittest.TestCase):
 
     def test_sensitive_open_is_allowed_and_closed_even_if_attribution_fails(self):
         import struct
+        efd = os.open(os.devnull, os.O_RDONLY)          # uno abierto de verdad: su número no se lo dan a otro mientras tanto
+        self.addCleanup(os.close, efd)
         self.f._state.update(fd=10, running=True)
         self.addCleanup(self.f._state.update, running=False, fd=-1)
         errors = self.f._state["errors"]
         with mock.patch.object(self.f, "_record", side_effect=OSError("gone")) as record, \
                 mock.patch.object(self.f.os, "write", return_value=8) as write, \
                 mock.patch.object(self.f.os, "close") as close:
-            self.f._permission(10, 7, 4242, "/etc/shadow", 1, "")
+            self.f._permission(10, efd, 4242, "/etc/shadow", 1, "")
             self.assertEqual(self.f.drain(), [])
-        write.assert_called_once_with(10, struct.pack("=iI", 7, self.f.FAN_ALLOW))
-        self.assertEqual([c for c in close.call_args_list if c == mock.call(7)], [mock.call(7)])   # ese, una vez
+        write.assert_called_once_with(10, struct.pack("=iI", efd, self.f.FAN_ALLOW))
+        self.assertEqual(close.call_args_list.count(mock.call(efd)), 1)
         record.assert_called_once_with(4242, 1, "/etc/shadow", "")
         self.assertEqual(self.f._state["errors"], errors + 1)
 

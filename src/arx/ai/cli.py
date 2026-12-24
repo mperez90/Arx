@@ -149,10 +149,12 @@ def level(cfg: dict, pairs: list[str]) -> int:
             print(tr("Use severity=level, with severity crit, high, med or low and level 0-3: {p}", p=printable(pair)))
             return 1
         new[sev] = int(val)
-    if any(new[s] > cur[s] for s in SEVS) and not _word(cfg):
+    asked = any(new[s] > cur[s] for s in SEVS)
+    if asked and not _word(cfg, action="ai level"):
         return 1
     cfg.setdefault("ai", {})["level"] = {s: new[s] for s in SEVS}
-    config.save_config(cfg)
+    if not _saved(cfg, "ai level", asked):
+        return 1
     print(tr("✓ levels: {v}", v="  ".join(f"{s}={new[s]}" for s in SEVS)))
     return 0
 
@@ -161,10 +163,11 @@ def shadow(cfg: dict, state: str) -> int:
     if state == "off":
         print(tr("Leaving shadow mode: within its levels the operator will act on its own, and every action can be "
                  "undone with  arx undo."))
-        if not _word(cfg):
+        if not _word(cfg, action="ai shadow off"):
             return 1
     cfg.setdefault("ai", {})["shadow"] = state == "on"
-    config.save_config(cfg)
+    if not _saved(cfg, f"ai shadow {state}", state == "off"):
+        return 1
     if state == "on":   # P0-3: lo decides tú, y manda: ya no sale sola de la sombra
         from arx.ai import autonomy
         autonomy.back_to_shadow("cli")
@@ -352,16 +355,27 @@ def _scrub(text: str, key: str | None) -> str:
     return text.replace(key, "•" * 8) if key else text
 
 
+def _saved(new: dict, action: str, asked: bool = False) -> bool:
+    """config.json, por el camino oficial (cuenta si hace falta; donde manda el gate, que lo tome). False: ya dicho."""
+    from arx.modules import config_cli
+    ok, why = config_cli.official_save(new, action, asked=asked)
+    if not ok:
+        print("⛔ " + why)
+    return ok
+
+
 def key_set(cfg: dict, prov: str, model: str | None, from_stdin: bool, test: bool) -> int:
     key = _read_key(from_stdin)
     if len(key) < _MIN_KEY or any(c.isspace() for c in key) or not key.isprintable():
         print(tr("That does not look like an API key. Nothing changed."))
         return 1
+    from arx import accounts
     from arx.modules import setup
+    # la cuenta, antes de escribir nada (también la llave): a quién se le mandan los incidentes es suyo
+    if accounts.authorize("configure", f"ai key set {prov}") is None:
+        return 1
     sec = config.load_secrets() or {}
     old_key = sec.get(prov)
-    sec[prov] = key
-    config.save_secrets(sec)
     prev = dict(cfg.get("providers") or {})
     providers = {**prev, prov: model or prev.get(prov) or dict(KEY_PROVIDERS)[prov]}
     order = [p for p in (cfg.get("fallback_order") or list(prev)) if p in providers]
@@ -369,7 +383,10 @@ def key_set(cfg: dict, prov: str, model: str | None, from_stdin: bool, test: boo
     ai = dict(cfg.get("ai") or {})
     ai["models"] = setup._role_models(ai.get("models"), providers, prev)
     new = {**cfg, "providers": providers, "fallback_order": order, "ai": ai}
-    config.save_config(new)
+    if not _saved(new, f"ai key set {prov}", asked=True):
+        return 1
+    sec[prov] = key
+    config.save_secrets(sec)
     print(tr("✓ key for {prov} saved (only root can read it) · model {m} · order {o}", prov=prov,
              m=providers[prov], o=" → ".join(order)))
     if not test:
@@ -386,16 +403,23 @@ def key_set(cfg: dict, prov: str, model: str | None, from_stdin: bool, test: boo
 
 
 def key_remove(cfg: dict, prov: str) -> int:
+    from arx import accounts
+    if accounts.authorize("configure", f"ai key remove {prov}") is None:
+        return 1
     sec = config.load_secrets() or {}
-    had = sec.pop(prov, None) is not None
-    config.save_secrets(sec)
+    had = prov in sec
     providers = {p: m for p, m in (cfg.get("providers") or {}).items() if p != prov}
     order = [p for p in (cfg.get("fallback_order") or []) if p != prov]
     ai = dict(cfg.get("ai") or {})
     models = {r: {p: m for p, m in v.items() if p != prov} for r, v in (ai.get("models") or {}).items()
               if isinstance(v, dict)}
     ai["models"] = {r: v for r, v in models.items() if v}
-    config.save_config({**cfg, "providers": providers, "fallback_order": order, "ai": ai})
+    if not _saved({**cfg, "providers": providers, "fallback_order": order, "ai": ai}, f"ai key remove {prov}",
+                  asked=True):
+        return 1
+    if had:
+        sec.pop(prov, None)
+        config.save_secrets(sec)
     print(tr("✓ {prov} removed", prov=prov) if had or prov in (cfg.get("providers") or {}) else
           tr("{prov} was not configured", prov=prov))
     if not providers:
@@ -426,9 +450,9 @@ def run(args: argparse.Namespace) -> int:
     if cmd == "status":
         return status(cfg)
     if cmd == "level":
-        return level(cfg, args.pairs)
+        return level(config.load_config_disk(), args.pairs)
     if cmd == "shadow":
-        return shadow(cfg, args.state)
+        return shadow(config.load_config_disk(), args.state)
     if cmd == "history":
         return history(args.n)
     if cmd == "label":
@@ -447,9 +471,9 @@ def run(args: argparse.Namespace) -> int:
     if cmd == "key":
         kc = getattr(args, "key_cmd", None)
         if kc == "set":
-            return key_set(cfg, args.provider, args.model, args.stdin, not args.no_test)
+            return key_set(config.load_config_disk(), args.provider, args.model, args.stdin, not args.no_test)
         if kc == "remove":
-            return key_remove(cfg, args.provider)
+            return key_remove(config.load_config_disk(), args.provider)
         if kc == "test":
             return key_test(cfg, args.provider)
         print(tr("Use: arx ai key set|remove|test <provider>"))

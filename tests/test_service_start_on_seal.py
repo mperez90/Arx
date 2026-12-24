@@ -6,10 +6,13 @@ os.environ["ARX_LANG"] = "es"
 
 import importlib  # noqa: E402
 import subprocess  # noqa: E402
+import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 
 class _StateDir(unittest.TestCase):
@@ -33,7 +36,7 @@ class _StateDir(unittest.TestCase):
         self.addCleanup(p.stop)
         self.units = {n: str(Path(d) / n) for n in ("UNIT_PATH", "EARLY_UNIT_PATH", "DOWN_UNIT_PATH",
                                                      "REVIVE_UNIT_PATH", "REVIVE_TIMER_PATH",
-                                                     "MAINTENANCE_SLICE_PATH")}
+                                                     "MAINTENANCE_SLICE_PATH", "SLICE_PATH")}
 
     def _systemd(self, rc_for=None):
         calls = []

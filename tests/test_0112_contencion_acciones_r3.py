@@ -23,6 +23,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import procsig, response  # noqa: E402
+from arx.modules.response import freezer  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(__file__))
+import _fakecgroup  # noqa: E402
 
 LINUX = sys.platform.startswith("linux")
 # como root, los ficheros «de la cuenta» de las pruebas son de nobody (los de root se apartan, no solo se neutralizan)
@@ -264,6 +268,8 @@ class UndoWithoutOrigin(Isolated):
         with open(os.path.join(self.cg, self.cell, "cgroup.freeze"), "w") as f:
             f.write("1")
         os.makedirs(os.path.join(self.cg, "system.slice", "vivo.service"))
+        with open(os.path.join(self.cg, "system.slice", "vivo.service", "cgroup.procs"), "w"):
+            pass   # el núcleo lo crea con el cgroup
         self.sent, self.cont = [], []
         world = self
 
@@ -374,6 +380,7 @@ class HoldAreaBySystemd(Isolated):
             return R()
         with mock.patch.object(response, "CGROUP_FS", cg), \
                 mock.patch.object(response, "_confine_root", lambda: "arxconfine.slice/"), \
+                mock.patch.object(freezer, "kernel_set", _fakecgroup.kernel_set), \
                 mock.patch.object(response.subprocess, "run", run), \
                 mock.patch.object(response.subprocess, "Popen", side_effect=AssertionError("un hijo de Arx")):
             self.assertEqual(response._hold_area(), "arxconfine.slice/arxhold.service")
@@ -513,10 +520,12 @@ class ScriptOfAnEndedProcess(Isolated):
         self.assertEqual(execwatch.script_root(os.getpid()), "host")
         self.assertEqual(execwatch.script_root(NOPID), "unknown")
 
-    @unittest.skipUnless(LINUX and ROOT and shutil.which("unshare") and shutil.which("chroot"), "lab: root")
+    @unittest.skipUnless(LINUX and ROOT, "lab: root")
     def test_a_chrooted_process_that_ended_does_not_copy_the_hosts_file(self):
         """Con un ELF estático propio (verificación final, N4): copiar /bin/sleep no vale con coreutils-single
-        (RHEL 10, Alma 10, Fedora: es un script) ni con el coreutils de Rust."""
+        (RHEL 10, Alma 10, Fedora: es un script) ni con el coreutils de Rust. Sin unshare(1) ni chroot(1), que no
+        están en todas partes ni con los mismos permisos."""
+        import ctypes
         from arx.modules import execwatch
         from test_0112_contencion_acciones import tiny_elf
         r = os.path.join(self.d, "croot")
@@ -524,7 +533,14 @@ class ScriptOfAnEndedProcess(Isolated):
         os.makedirs(os.path.join(r, "bin"))
         if not tiny_elf(os.path.join(r, "bin", "espera")):
             self.skipTest("sin ELF de prueba para esta arquitectura")
-        p = subprocess.Popen(["unshare", "-m", "chroot", r, "/bin/espera"])   # unshare y chroot hacen exec: su pid
+        libc = ctypes.CDLL(None, use_errno=True)
+
+        def inside():
+            if libc.unshare(0x00020000):                                 # CLONE_NEWNS
+                raise OSError(ctypes.get_errno(), "unshare")
+            os.chroot(r)
+            os.chdir("/")
+        p = subprocess.Popen(["/bin/espera"], preexec_fn=inside)
         self.addCleanup(lambda: (p.kill(), p.wait()))
         pid = p.pid
         for _ in range(100):

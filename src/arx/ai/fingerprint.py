@@ -140,7 +140,7 @@ def parts_of(finding: dict) -> dict:
 
 
 def fp_of(parts: dict) -> str:
-    return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode("utf-8", "backslashreplace")).hexdigest()[:16]
 
 
 def behavior(finding: dict) -> dict:

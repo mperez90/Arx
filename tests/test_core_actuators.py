@@ -804,6 +804,25 @@ class IdentityActuatorTests(unittest.TestCase):
         self.assertEqual(self.closed, [])
         self.assertFalse(any("usermod" in c or "198.51.100.9" in c for c in self._flat()))
 
+    def test_the_last_one_is_never_left_in_silence(self):
+        """rc4 (puertas): si no se bloquea por ser la última que puede entrar, el aviso dice por qué y la orden exacta
+        para bloquearla igualmente; con esa orden (y la cuenta de una persona) se bloquea."""
+        self._pwuid(1001)
+        self._patch(self.r, "_leaves_no_admin", lambda u: True)
+        f = self._login("mallory@198.51.100.9")
+        res = self.r.contain_identity(f, "t")["summary"]
+        self.assertIn("sería la última cuenta de administración que puede entrar", res)
+        pid = self.r.pending_id_of(self.r.fingerprint(f))
+        self.assertIn(f"sudo arx authorize {pid} --accept-lockout", res)
+        self.assertFalse(any("usermod" in c for c in self._flat()))
+        from arx.modules.response import _base
+        seen = []
+        real = _base.record
+        self._patch(_base, "record", lambda e, *a, **k: (seen.append(e), real(e, *a, **k))[1])
+        out = self.r._execute_tier2(f, accept_lockout=True)
+        self.assertTrue(any("usermod" in c for c in self._flat()), out)
+        self.assertTrue(any(e.get("kind") == "lockout_accepted" for e in seen))
+
     def test_authorizing_the_last_admin_blocks_the_origin_and_closes_that_session_not_the_account(self):
         """B75: sí se puede impedir que vuelva desde ese origen, así que con la palabra humana se hace."""
         self._pwuid(1001)
@@ -1486,6 +1505,79 @@ class ConfinementTests(unittest.TestCase):
         self._patch(self.r.os, "readlink", lambda p: "/opt/y")
         self.r._apply_revert(self.r._load_blocks()[0]["revert"])
         self.assertIn((7002, signal.SIGCONT), self.kills)
+
+    # 0.1.2 · apunte: lo que se contiene de más (un proceso nuevo del mismo programa) se actúa con el cerrojo suelto. Ni
+    # una persona que levanta el bloqueo entre medias, ni otro cambio en él, ni Arx cayendo a mitad dejan un proceso
+    # parado o sin red sin un bloqueo que lo suelte
+    def _second_run(self, meanwhile=None):
+        from arx.modules.response import confinement
+        self._live([7000])
+        g = self._exe("/opt/y")
+        self.r.handle(g, enforce=True, cfg={})
+        self._live([7000, 7002])
+        self._patch(self.r, "_confine_pid", lambda pid: None)
+        self._patch(self.r.os, "readlink", lambda p: "/opt/y")
+        real = confinement._extend_now
+
+        def acting(*a, **k):
+            part = real(*a, **k)
+            if meanwhile:
+                meanwhile()
+            return part
+        self._patch(confinement, "_extend_now", acting)
+        self.r.handle(g, enforce=True, cfg={})
+
+    def test_the_new_ones_are_let_go_if_a_person_lifts_the_block_meanwhile(self):
+        import signal
+        self._second_run(lambda: self.r._save_blocks([]))
+        self.assertIn((7002, signal.SIGSTOP), self.kills)
+        self.assertIn((7002, signal.SIGCONT), self.kills)   # su decisión manda: nada queda parado sin bloqueo
+        self.assertEqual(self.r._load_blocks(), [])
+
+    def test_what_it_adds_keeps_what_changed_in_the_block_meanwhile(self):
+        def other():
+            blocks = self.r._load_blocks()
+            blocks[0]["revert"]["stopped"] = [7009]
+            self.r._save_blocks(blocks)
+        self._second_run(other)
+        self.assertEqual(self.r._load_blocks()[0]["revert"]["stopped"], [7009, 7002])
+
+    def test_while_it_acts_what_it_is_about_to_do_is_written_down(self):
+        from arx.modules.response import intents
+        notes = []
+        self._second_run(lambda: notes.append([(i.get("kind"), (i.get("revert") or {}).get("stopped"))
+                                               for i in intents._load_intents()]))
+        self.assertEqual(notes, [[("containment_extended", [7002])]])   # si Arx cae aquí, reconcile_intents lo adopta
+        self.assertEqual(intents._load_intents(), [])                   # apuntado en su bloqueo: la nota, fuera
+
+    def test_arx_itself_is_never_stopped_and_what_it_stops_is_written_down(self):
+        """El caso de la CI (release 4faf0432, rocky9): el proceso de la prueba ERA el 7000 inventado."""
+        import signal
+        self._patch(self.r.os, "getpid", lambda: 7000)
+        self._live([7000])
+        g = self._exe("/opt/y")
+        self.r.handle(g, enforce=True, cfg={})
+        self._live([7000, 7002])
+        self._patch(self.r, "_confine_pid", lambda pid: None)
+        self.r.handle(g, enforce=True, cfg={})
+        stopped = {p for p, s in self.kills if s == signal.SIGSTOP}
+        self.assertNotIn(7000, stopped)
+        written = {p for b in self.r._load_blocks() for k in ("pids", "stopped") for p in b["revert"].get(k) or []}
+        self.assertEqual(stopped, {7002})
+        self.assertLessEqual(stopped, written)   # todo lo parado, con un bloqueo que lo suelta
+
+    def test_without_a_note_it_does_not_stop_anyone(self):
+        import signal
+        from arx.modules.response import intents
+        self._live([7000])
+        g = self._exe("/opt/y")
+        self.r.handle(g, enforce=True, cfg={})
+        self._live([7000, 7002])
+        self._patch(self.r, "_confine_pid", lambda pid: None)
+        self._patch(intents, "_write_intent", lambda *a, **k: None)   # ni disco ni /run donde anotarlo
+        self.r.handle(g, enforce=True, cfg={})
+        self.assertNotIn((7002, signal.SIGSTOP), self.kills)
+        self.assertNotIn("stopped", self.r._load_blocks()[0]["revert"])
 
     def test_after_a_reboot_or_flush_it_is_put_back(self):
         self._live([300], {300: ("system.slice/app.service", "app.service")})

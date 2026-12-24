@@ -66,9 +66,18 @@ def toy_btf() -> bytes:
 class BTFParse(unittest.TestCase):
     def test_offsets_from_a_toy_kernel(self):
         off = bpflsm.offsets(bpflsm.BTF(toy_btf()))
-        self.assertEqual({k: v for k, v in off.items() if k != "hook"},
+        self.assertEqual((off["walk"], off["btrfs"]), (None, None))     # sin lo de subir por directorios
+        self.assertEqual({k: v for k, v in off.items() if k not in ("hook", "walk", "btrfs")},
                          {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "s_dev": 16})
         self.assertGreater(off["hook"], 0)
+
+    def test_the_size_of_a_struct_or_a_union(self):
+        b = BTFBuilder()
+        u64 = b.add("unsigned long", 1, 0, 8, struct.pack("<I", 64))
+        b.struct_("inode", 24, [("i_mode", u64, 0)])
+        b.struct_("bpf_attr", 168, [("cmd", u64, 0)], kind=5)
+        btf = bpflsm.BTF(b.blob())
+        self.assertEqual([btf.size(n) for n in ("inode", "bpf_attr", "unsigned long", "no_esta")], [24, 168, None, None])
 
     def test_not_btf(self):
         with self.assertRaises(ValueError):
@@ -166,7 +175,8 @@ class Program(unittest.TestCase):
         vm = VM({3: {"vs": 4, "d": {}}, 4: {"vs": 16, "d": {}}, 5: {"vs": 4, "d": {}}}, cgroup, ancestors)
         for cg in protected:
             vm.maps[3]["d"][cg] = vm.alloc(4)
-        vm.maps[5]["d"][SHM_DEV] = vm.alloc(4)
+        vm.maps[5]["d"][SHM_DEV] = a = vm.alloc(4)
+        vm.mem[a] = bpflsm.ZONE_TMPFS                                  # (lo que pone set_zones)
         ctx, bprm, f, ino, sb = 0x1000, 0x2000, 0x3000, 0x4000, 0x5000
         vm.mem.update({ctx: bprm, bprm + 64: f, f + 40: ino, ino + 64: 4242, ino + 40: sb, sb + 96: magic, sb + 16: dev})
         return vm, ctx
@@ -314,6 +324,64 @@ class Wiring(unittest.TestCase):
             ok, why = bpflsm.available()
         self.assertFalse(ok)
         self.assertIn("lsm=lockdown,capability,yama,apparmor,landlock,bpf", why)   # 0.1.2 (O5): conserva landlock
+
+    def test_what_the_kernel_did_not_take_starts_with_its_reason(self):
+        log = b"0: (bf) r6 = r1\n1: (79) r7 = *(u64 *)(r6 +0)\nR7 invalid mem access 'scalar'\n" \
+              b"processed 2 insns (limit 1000000) max_states_per_insn 0 total_states 0\n\n"
+        e = bpflsm.verifier_error(PermissionError(13, "Permission denied"), log)
+        self.assertIsInstance(e, bpflsm.BpfError)
+        self.assertEqual((e.errno, e.strerror.split(" \u00b7 ")[0]), (13, "Permission denied: R7 invalid mem access 'scalar'"))
+        self.assertIn("r6 = r1", str(e))
+        self.assertEqual(e.verifier_log, log.decode().strip())
+        long = b"".join(b"%d: (b7) r0 = 0\n" % i for i in range(5000)) + b"BPF program is too large\n"
+        got = bpflsm.verifier_error(OSError(7, "Argument list too long"), long).strerror
+        self.assertTrue(got.startswith("Argument list too long: BPF program is too large \u00b7 "))
+        self.assertLess(len(got), 2100)
+        self.assertEqual(bpflsm.verifier_error(OSError(1, "Operation not permitted"), b"").strerror, "Operation not permitted")
+
+    def test_the_reason_when_the_kernel_explains_it_at_length_after(self):
+        log = b"0: (79) r1 = *(u64 *)(r7 +48)\n1: (79) r2 = *(u64 *)(r1 +64)\nR1 invalid mem access 'trusted_ptr_or_null_'\n\n" \
+              b"Verification failed: Register Type Safety: Invalid dereference\n\nReason:\n  R1 may be NULL here.\n\n" \
+              b"Suggestion:\n  Add a NULL check before the access.\n\nprocessed 2 insns (limit 1000000)\n"
+        e = bpflsm.verifier_error(PermissionError(13, "Permission denied"), log)
+        self.assertEqual(e.strerror.split(" \u00b7 ")[0], "Permission denied: R1 invalid mem access 'trusted_ptr_or_null_'")
+        self.assertNotIn("Suggestion", str(e))
+        self.assertIn("Suggestion", e.verifier_log)                          # entero, en su registro
+        for before in (b"", b"processed 2 insns (limit 1000000)\n"):   # sin más motivo que el de la explicación
+            alone = before + b"Verification failed: Program Too Large\nprocessed 2 insns (limit 1000000)\n"
+            self.assertIn("Program Too Large", bpflsm.verifier_error(OSError(7, "x"), alone).strerror)
+
+    def loading(self, answers, load=None):
+        """prog_load con un núcleo que contesta eso, una respuesta por petición: [(nivel del registro, su tamaño)]."""
+        import ctypes
+        asked = []
+
+        def _sys(cmd, attr):
+            self.assertEqual((cmd, attr[48:64].rstrip(b"\0")), (bpflsm.BPF_PROG_LOAD, b"arx_x"))
+            level, size, buf = struct.unpack_from("<IIQ", attr, 24)
+            asked.append((level, size))
+            got = answers.pop(0)
+            if isinstance(got, int):
+                return got
+            if buf:
+                ctypes.memmove(buf, got[1] + b"\0", len(got[1]) + 1)
+            raise bpflsm.BpfError(got[0], os.strerror(got[0]))
+        with mock.patch.object(bpflsm, "_sys", _sys):
+            try:
+                return (load or (lambda: bpflsm.prog_load(b"\0" * 16, 7, b"arx_x")))(), asked
+            except bpflsm.BpfError as e:
+                return e, asked
+
+    def test_a_program_is_asked_without_the_log_and_with_it_only_to_say_why(self):
+        self.assertEqual(self.loading([5]), ((5, ""), [(0, 0)]))
+        e, asked = self.loading([(13, b""), (28, b"0: (bf) r6 = r1\nR7 invalid mem access 'scalar'\n")])
+        self.assertEqual(asked, [(0, 0), (1, bpflsm.LOG_SIZE)])
+        self.assertEqual(e.errno, 13)                       # lo que dijo la primera vez, no que el registro no cupo
+        self.assertTrue(e.strerror.startswith("Permission denied: R7 invalid mem access 'scalar'"), e.strerror)
+        self.assertEqual(self.loading([(11, b""), 6]), ((6, ""), [(0, 0), (1, bpflsm.LOG_SIZE)]))    # y si entonces entra, vale
+        from arx.modules import kshield
+        got, asked = self.loading([8], lambda: kshield._raw_load(b"\0" * 16, b"arx_x"))
+        self.assertEqual((got, asked), (8, [(0, 0)]))
 
     def test_protect_keeps_the_kernel_map_in_step(self):
         calls = []

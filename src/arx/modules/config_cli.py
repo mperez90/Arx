@@ -113,6 +113,11 @@ def _schema() -> dict[str, dict]:
                           "doc": tr("with kernel.guard enforce, also refuse reading the memory of sshd or sudo, writing "
                                     "a mounted disk and using another person's SSH agent to sessions that do not "
                                     "administer")},
+        # 0.1.2: el proxy de las conexiones de Arx, en un drop-in suyo (service.PROXY_DROPIN); vacío, sin proxy. Cambiarlo
+        # pide la cuenta, como cualquier clave que no solo endurece
+        "network.proxy": {"type": "proxy", "default": "",
+                          "doc": tr("the proxy of Arx's own connections (http://host:port or https://host:port, without "
+                                    "user and password); empty: none")},
         "crowdsec.lapi": {"type": "str", "default": _d("crowdsec", "DEFAULT_LAPI", "http://127.0.0.1:8080"),
                           "doc": tr("address of the CrowdSec API whose decisions Arx applies")},
         "crowdsec.poll_s": {"type": "float", "min": 5, "max": 3600, "default": _d("crowdsec", "POLL_S", 10.0),
@@ -328,6 +333,14 @@ def parse(spec: dict, raw: str):
                 raise ValueError(tr("{p} is not a port (1-65535)", p=part))
             out.append(int(part))
         return sorted(set(out))
+    if t == "proxy":
+        if v in ("", "none", "off"):
+            return ""
+        from arx.modules import service
+        why = service.proxy_url_problem(v)
+        if why is not None:
+            raise ValueError(why)
+        return v.rstrip("/")
     if t == "paths":
         out = [p.strip() for p in v.split(",") if p.strip()]
         bad = [p for p in out if not p.startswith("/")]
@@ -374,7 +387,7 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
         new = spec["default"] if raw is None else parse(spec, raw)
     except ValueError as e:
         return False, tr("{key}: {why}", key=key, why=str(e))
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     old, present = _get(cfg, key)
     if present and old == new and raw is not None:
         return True, tr("{key} was already {v}", key=key, v=_show(new))
@@ -386,7 +399,7 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
                              "sudo arx account key add", names=", ".join(names))
     if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg, key, new)))():
         return False, tr("nothing was changed")
-    cfg = config.load_config()   # tras la palabra: otro pudo cambiarla mientras tanto
+    cfg = config.load_config_disk()   # tras la palabra: otro pudo cambiarla mientras tanto
     if raw is None:
         _unset(cfg, key)
     else:
@@ -405,8 +418,94 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
                      "old": old if present else None, "new": new if raw is not None else None, "by": str(by)[:40],
                      "detail": tr("setting {key}: {old} → {new} (by {by})", key=key,
                                   old=_show(old if present else spec["default"]), new=_show(new), by=str(by)[:40])})
-    return True, tr("✓ {key} = {v}. It applies when the service restarts:  sudo systemctl restart arx", key=key,
-                    v=_show(new))
+    from arx.modules import service
+    if key == "network.proxy" and not service.write_proxy_dropin(new or None):
+        return False, tr("{key} saved, but the drop-in of the proxy in Arx's unit could not be written: run  sudo arx "
+                         "service refresh-maintenance", key=key)
+    return True, tr("✓ {key} = {v}. It applies when the service restarts:  {cmd}", key=key, v=_show(new),
+                    cmd=service.restart_order())
+
+
+def official_save(new: dict, action: str, asked: bool = False, perm: str = "configure") -> tuple[bool, str]:
+    """Lo que una orden oficial escribe en config.json. Lo que solo endurece o es contabilidad, sin más; lo demás, con
+    una cuenta con `perm` (sin cuentas todavía: créala primero; `asked`: la orden ya la pidió). Y donde manda el gate, lo
+    tiene que tomar: si no lo toma, se deja como estaba y se dice por qué; nunca un ✓ de lo que no vale. `new` sale de
+    config.load_config_disk(), y lo de antes que se vuelve a poner también: el fichero, no lo que está en vigor."""
+    from arx import accounts
+    from arx.modules import selfprotect
+    cur = config.load_config_disk() or {}
+    if not asked and selfprotect.config_suspicious(cur, new) and accounts.authorize(perm, action) is None:
+        return False, tr("nothing was changed")
+    accounts.last_announced("config", forget=True)
+    try:
+        config.save_config(new)
+    except config.LockTimeout as e:
+        return False, str(e)
+    r = accounts.last_announced("config")
+    if r is not None and not r.get("ok") and not _only_others_held(r, cur, new):
+        with accounts.unannounced():   # el fichero de antes, sin anunciarlo: no es un cambio de quien lo pide
+            config.save_config(cur)
+        return False, tr("Arx's gate did not take the change ({why}): nothing was changed", why=r.get("why") or "?")
+    return True, ""
+
+
+def _only_others_held(reply: dict, cur: dict, new: dict) -> bool:
+    """¿Tomó el gate lo de esta orden y dejó fuera solo otras claves (lo del disco que nadie avaló, que el aviso de
+    accounts._tell_held ya dijo)? Entonces lo de la orden vale y el fichero se queda como está: nada se lleva por
+    delante lo que había."""
+    from arx.modules import selfprotect
+    held = set(map(str, reply.get("held") or []))
+    return reply.get("why") == "grant" and bool(held) and not held & set(selfprotect.config_suspicious(cur, new))
+
+
+def tree_budget(path: str, raw: str, by: str = "cli", word_ok=None) -> tuple[bool, str]:
+    """El presupuesto propio de un árbol valioso (kernel.valuable.trees): un número, o «auto» para que vuelva a lo
+    aprendido. Subirlo (o quitarlo) pide tu cuenta; bajarlo, no."""
+    from arx.modules import kshield, response
+    path = path.rstrip("/") or "/"
+    if not path.startswith("/"):
+        return False, tr("absolute paths only: {p}", p=path)
+    cfg = config.load_config_disk() or {}
+    trees = list((((cfg.get("kernel") or {}).get("valuable") or {}).get("trees")) or [])
+    names = [(t.get("path") if isinstance(t, dict) else t) for t in trees]
+    if path not in [str(n).rstrip("/") or "/" for n in names]:
+        return False, tr("{p} is not a valuable tree (kernel.valuable.trees)", p=path)
+    i = [str(n).rstrip("/") or "/" for n in names].index(path)
+    old = trees[i].get("budget") if isinstance(trees[i], dict) else None
+    if raw == "auto":
+        new = None
+    else:
+        try:
+            new = max(10, min(kshield.VT_BUDGET_MAX, int(raw)))
+        except ValueError:
+            return False, tr("{v} is not a number (or auto)", v=raw)
+    if new == old:
+        return True, tr("{p} already has that budget", p=path)
+    hardens = new is not None and old is not None and new < int(old)
+    action = f"config set kernel.valuable.trees[{path}].budget"
+    if not hardens and not (word_ok or (lambda: _word_ok(cfg, action[len("config set "):], new)))():
+        return False, tr("nothing was changed")
+    cfg = config.load_config_disk() or {}   # tras la cuenta: otro pudo cambiarla mientras tanto
+    trees = list((((cfg.get("kernel") or {}).get("valuable") or {}).get("trees")) or [])
+    names = [str(t.get("path") if isinstance(t, dict) else t).rstrip("/") or "/" for t in trees]
+    if path not in names:
+        return False, tr("{p} is not a valuable tree (kernel.valuable.trees)", p=path)
+    i = names.index(path)
+    entry = {"path": trees[i].get("path") if isinstance(trees[i], dict) else trees[i]}
+    if new is not None:
+        entry["budget"] = new
+    trees[i] = entry if new is not None else entry["path"]
+    cfg.setdefault("kernel", {}).setdefault("valuable", {})["trees"] = trees
+    ok, why = official_save(cfg, action, asked=True)   # bajarlo no pide cuenta; lo demás ya la pidió
+    if not ok:
+        return False, why
+    response.record({"kind": "config_changed", "sev": "info" if hardens else "med",
+                     "key": f"kernel.valuable.trees[{path}].budget", "old": old, "new": new, "by": str(by)[:40],
+                     "detail": tr("budget of the valuable tree {p}: {old} → {new} (by {by})", p=path,
+                                  old=_show(old) if old is not None else tr("learned"),
+                                  new=_show(new) if new is not None else tr("learned"), by=str(by)[:40])})
+    return True, tr("✓ {p}: {v}. The service takes it within a minute", p=path,
+                    v=_show(new) if new is not None else tr("back to the learned budget"))
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
@@ -423,6 +522,9 @@ def register(sub) -> None:
     st.add_argument("value")
     un = s.add_parser("unset", help=tr("back to the default value"))
     un.add_argument("key")
+    tb = s.add_parser("tree-budget", help=tr("a valuable tree's own budget, or auto for the learned one"))
+    tb.add_argument("path")
+    tb.add_argument("value")
     p.add_argument("--json", action="store_true", help=tr("machine-readable output"))
 
 
@@ -464,6 +566,10 @@ def run(args: argparse.Namespace) -> int:
         v, present = _get(cfg, args.key)
         print(_show(v if present else spec["default"]))
         return 0
+    if cmd == "tree-budget":
+        ok, msg = tree_budget(args.path, args.value)
+        print(msg)
+        return 0 if ok else 1
     ok, msg = change(args.key, args.value if cmd == "set" else None)
     print(msg)
     return 0 if ok else 1

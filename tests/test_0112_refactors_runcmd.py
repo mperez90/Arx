@@ -24,7 +24,7 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 
 # lo que lanza sin pasar por runcmd.run, y por qué (fichero relativo a src/arx → llamadas permitidas)
 DIRECT = {
-    "runcmd.py": {"subprocess.run", "maintenance.run"},       # el propio lanzador
+    "runcmd.py": {"subprocess.run", "maintenance.run", "os.execv"},   # el propio lanzador (y replace_self)
     "modules/maintenance.py": {"subprocess.Popen"},           # el scope de mantenimiento, con su propio Popen
     "modules/fsworker.py": {"subprocess.Popen"},              # el trabajador de E/S con plazo, con tuberías
     "modules/sensors.py": {"subprocess.Popen"},               # el seguidor del journal (vive lo que el guardián)
@@ -754,7 +754,7 @@ class EveryLaunchHasADeadline(unittest.TestCase):
         with mock.patch.object(runcmd, "tool", lambda name: f"/usr/bin/{name}"), \
                 mock.patch("sys.stdout", new=out):
             accounts_cli.show_totp("ana", "JBSWY3DPEHPK3PXP")
-        self.assertEqual(self.calls, [(["qrencode", "-t", "ANSIUTF8", self.calls[0][0][3]], 10)])
+        self.assertEqual(self.calls, [(["qrencode", "-t", "ANSIUTF8"], 10)])   # el enlace, por la entrada estándar
         self.assertIn("JBSW Y3DP EHPK 3PXP", out.getvalue())   # la clave sale igual
 
     def test_profile_says_systemd_did_not_answer(self):
@@ -799,6 +799,8 @@ class EveryLaunchHasADeadline(unittest.TestCase):
         import contextlib
         import io
 
+        from _stopped import units_stopped
+
         from arx import config
         from arx.modules import gate, profile, response, selfprotect, sensors, service
         d = _isolate(self)
@@ -811,6 +813,7 @@ class EveryLaunchHasADeadline(unittest.TestCase):
                 mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}), \
                 mock.patch.object(selfprotect, "remove_dropin", lambda: True), \
                 mock.patch.object(service, "systemctl", lambda *a, **k: None), \
+                units_stopped(), \
                 mock.patch.object(service, "_units", lambda: ()), \
                 mock.patch.object(service, "_seal_extra", lambda *a, **k: None), \
                 mock.patch.object(service, "DNSEARLY_UNIT_PATH", os.path.join(d, "u")), \

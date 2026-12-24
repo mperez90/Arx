@@ -22,7 +22,7 @@ import socket
 import time
 
 from arx import config, telemetry, totp
-from arx.i18n import SUPPORTED, lang, set_lang, tr
+from arx.i18n import N_, SUPPORTED, lang, set_lang, tr
 from arx.modules import telegram
 from arx.modules import baseline as baseline_defaults  # un solo valor de días (W0)
 
@@ -69,6 +69,7 @@ def _role_models(prev: dict | None, providers: dict, prev_providers: dict | None
 # estable; lo que falte toma el valor por defecto, como en el asistente.
 _ANSWERS: dict | None = None
 _MIGRATION_WORD: str | None = None   # rc14: la palabra ya comprobada, para que el gate adopte las cuentas
+_START_OVER = False   # alta12: `--start-over` (o "start_over": true en las respuestas): empezar de nuevo, a la vista
 _HAND_OVER = False   # se creó la primera cuenta: se le entrega al gate en marcha al final, con todo escrito
 
 
@@ -83,6 +84,8 @@ def _hand_over() -> None:
     from arx.modules import selfprotect
     if (warn := selfprotect.adopt_accounts(_MIGRATION_WORD)):   # migración con el gate en marcha
         print("   " + warn)
+
+
 SECRET_KEYS = ("openai_key", "anthropic_key", "kimi_key", "word", "license_key", "telegram_token", "admin_key")
 
 
@@ -113,9 +116,11 @@ def load_answers(path: str, key_stdin: bool = False, word_stdin: bool = False) -
     if key_stdin or word_stdin:   # rc14: la clave del superadmin (antes, la palabra; 07-#9: `--key-stdin`)
         out["admin_key"] = sys.stdin.readline().strip()
     from arx import accounts
-    if accounts.exist():
+    if accounts.load()["accounts"]:
         raise SystemExit(tr("There are Arx accounts already: change settings with  arx config  (it asks an account "
                             "for its key and code). An answers file is for a first install."))
+    if out.get("start_over") is not True and (traces := accounts.governed_traces()):
+        raise SystemExit(accounts.no_free_first_text(traces))   # alta12: sin nadie que teclee las 12 palabras
     if not (out.get("admin_name") and out.get("admin_key")):
         raise SystemExit(tr("The answers need the superadmin account (\"admin_name\" and \"admin_key\", which can be "
                             "\"env:NAME\")"))
@@ -205,16 +210,45 @@ def show() -> int:
     return 0
 
 
-def run(show_only: bool = False, answers: str | None = None, key_stdin: bool = False, word_stdin: bool = False) -> int:
-    global _ANSWERS, _HAND_OVER
+def run(show_only: bool = False, answers: str | None = None, key_stdin: bool = False, word_stdin: bool = False,
+        start_over: bool = False) -> int:
+    global _ANSWERS, _START_OVER, _HAND_OVER
     if show_only:
         return show()
     _ANSWERS = load_answers(answers, key_stdin or word_stdin) if answers else None
+    _START_OVER = bool(start_over or (_ANSWERS or {}).get("start_over") is True)
     try:
         return _run()
     finally:
-        _ANSWERS = None
+        _ANSWERS, _START_OVER = None, False
         _HAND_OVER = False
+
+
+def _reclaim(traces: list[str]) -> int:
+    """alta12: este servidor ya tuvo cuentas y accounts.json no las tiene: las 12 palabras del superadmin, ahora, por el
+    gate (que guarda su foto). Sin nadie que pueda comprobarlas, solo empezar de nuevo, a la vista (--start-over)."""
+    from arx import accounts, accounts_cli
+    print(tr("\n⚠ This server already had Arx accounts ({traces}): no first account is created anew.",
+             traces=accounts.traces_text(traces)))
+    if not accounts.start_installed_gate() or accounts.gate_state() != "rules":
+        print(tr("   Nobody here can check the superadmin's 12 words now (no gate holds the photo of the accounts). If you "
+                 "are reinstalling and nobody has them:  sudo arx setup --start-over  (critical, told on every channel; "
+                 "what was before has no continuity)"))
+        return 1
+    print(tr("   The superadmin recovers it with its 12 recovery words; Arx's gate checks them."))
+    name = _ask(tr("   Superadmin account name"), key="admin_name").strip()
+    words = config.read_word(tr("   Its 12 recovery words: "))
+    key = accounts_cli._new_key(name)
+    if not key:
+        return 1
+    ok, why, secret, seed = accounts.reclaim(name, words, key)
+    if not ok:
+        print("   ⚠ " + why)
+        return 1
+    accounts_cli._finish_enrollment(name, secret, seed)
+    print(tr("   ✓ {name} recovered. To change the settings, run  sudo arx setup  again (it asks for the account).",
+             name=name))
+    return 0
 
 
 def _superadmin_step(cfg: dict):
@@ -238,6 +272,10 @@ def _superadmin_step(cfg: dict):
     else:
         return False
     display = _ask(tr("   Your name as it should appear"), name, key="admin_display")
+    if (why := gate_cannot_save()):   # alta12: sin poder guardar su estado, el siguiente arranque no sabría de la cuenta
+        print("   ⛔ " + why)
+        return False
+    say_first_counter()
     if _ANSWERS is not None:
         key = str(_ANSWERS.get("admin_key") or "")
     else:
@@ -247,7 +285,7 @@ def _superadmin_step(cfg: dict):
     # decisión 17 de 0.1.2: en una instalación nueva lo crítico pide una llave (accounts.require_key); las respuestas
     # desatendidas pueden dejarlo apagado de entrada con "require_key": false
     ok, why, secret, seed = accounts.init_superadmin(name, display, key, by="setup", require_key_if_new=(
-        (_ANSWERS or {}).get("require_key") is not False))
+        (_ANSWERS or {}).get("require_key") is not False), start_over=_START_OVER)
     if not ok:
         print("   ⚠ " + why)
         return False
@@ -262,6 +300,41 @@ def _superadmin_step(cfg: dict):
     return None
 
 
+SAVE_FIX = {
+    "ENOSPC": N_("free space where Arx keeps its state (df -h /var/lib/arx) and then:  sudo systemctl restart arx-gate"),
+    "EDQUOT": N_("free space where Arx keeps its state (df -h /var/lib/arx) and then:  sudo systemctl restart arx-gate"),
+    "EROFS": N_("a systemd drop-in leaves /var/lib/arx read-only for arx-gate: look at  systemctl cat arx-gate , remove "
+                "it, and then:  sudo systemctl daemon-reload && sudo systemctl restart arx-gate"),
+}
+
+
+def say_first_counter() -> None:
+    """alta12: si el gate empezó aquí como una instalación nueva en un TPM que ya tenía contadores, se dice una vez."""
+    from arx.modules import selfprotect
+    r = selfprotect.ask_gate({"op": "first_counter"})
+    if r and r.get("counter"):
+        print("   ℹ " + tr("This server's TPM already remembered earlier counters (from another Arx or from another "
+                         "program): Arx starts here as a new installation. If nobody uninstalled Arx from this "
+                         "server, look into it."))
+
+
+def gate_cannot_save() -> str | None:
+    """alta12: antes de crear la primera cuenta, ¿puede el gate escribir su estado? (si no, al arrancar otra vez no sabría
+    de ella). El gate instalado y parado se arranca antes. Sin gate, nada que comprobar. Devuelve por qué no, con la
+    orden que lo arregla."""
+    from arx import accounts
+    from arx.modules import selfprotect
+    if not accounts.start_installed_gate():
+        return None
+    r = selfprotect.ask_gate({"op": "probe_save"})
+    if r is None or r.get("ok"):
+        return None
+    why = str(r.get("why") or "?")
+    fix = SAVE_FIX.get(why)
+    return tr("Arx's gate cannot write its state in /var/lib/arx ({why}): no account was created.", why=why) + " " + (
+        tr(fix) if fix else tr("look at  journalctl -u arx-gate  and then:  sudo systemctl restart arx-gate"))
+
+
 def _write_enrollment(name: str, secret: str, seed: list) -> None:
     """Instalación desatendida: el alta del autenticador y la semilla, en un fichero 0600 que la persona recoge y borra.
     La cuenta queda «pendiente» hasta su primer código válido."""
@@ -271,11 +344,17 @@ def _write_enrollment(name: str, secret: str, seed: list) -> None:
                "paper off the server, then DELETE this file.", name=name) + "\n\n"
             + tr("Authenticator key: {k}", k=secret) + "\n" + totp.uri(secret, f"{name}@{socket.gethostname()}")
             + "\n\n" + tr("Recovery words: {w}", w=" ".join(seed)) + "\n")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
+    config.write_file(path, text)
     print(tr("   ✓ Superadmin {name} created. Their authenticator key and recovery words are in {path} (0600): hand it "
              "over and delete it.", name=name, path=path))
+
+
+def can_block() -> bool | None:
+    """¿Hay con qué cortar una dirección aquí (nftables, o ufw activo)? None: fuera de Linux no se sabe."""
+    if not sys.platform.startswith("linux"):
+        return None
+    from arx.modules.response import nft
+    return nft._nft_available() or nft._ufw_active()
 
 
 def _merge_secrets(current: dict, before: dict, wizard: dict) -> dict:
@@ -292,7 +371,7 @@ def _merge_secrets(current: dict, before: dict, wizard: dict) -> dict:
 
 def _run() -> int:
 
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     store = config.load_secrets()
     start_secrets = copy.deepcopy(store)   # para saber al final qué cambió el asistente (07-#3)
     chosen = _ask("Language / Idioma (en/es)", cfg.get("lang") or lang(), key="lang").lower()
@@ -309,6 +388,14 @@ def _run() -> int:
             return 1
         if creds[0] == "word":
             _MIGRATION_WORD = creds[1]
+    elif not accounts.exist() and not cfg.get("auth_word") and (traces := accounts.governed_traces(cfg)):
+        if not _START_OVER:
+            return _reclaim(traces) if _ANSWERS is None else 1
+        if (why := accounts.start_over_blocker()):
+            print("⛔ " + why)
+            return 1
+        print(tr("⚠ Starting over: what this server had before ({traces}) will have no continuity. It is recorded as "
+                 "critical and told on every channel.", traces=accounts.traces_text(traces)))
 
     print(tr("\n1) LLM providers  (Enter on the key = skip that provider)"))
     print(tr("   Use a key only for Arx, with a monthly spending limit set at your provider: that limit is the real "
@@ -321,7 +408,8 @@ def _run() -> int:
         if key or prov in store:
             providers[prov] = _ask(tr("   Model for {prov}", prov=prov), default_model, key=f"{prov}_model")
     if not providers:
-        print(tr("   ⚠ No providers: Arx cannot reason until you configure at least one."))
+        print(tr("   No providers: Arx defends exactly the same. What would need the model to judge waits for you, and "
+                 "findings come without its explanation (add one later:  sudo arx setup)."))
     order = [p for p, _ in PROVIDERS if p in providers]
 
     auth = _superadmin_step(cfg)
@@ -383,12 +471,12 @@ def _run() -> int:
                     print(tr("   ✓ License activated on this server · tier {et}", et=et))
                 else:
                     store["license_key"] = key
-                    print(tr("   ⚠ Could not activate now ({reason}). Saved; retry:  arx license "
-                             "activate <KEY>", reason=res.get('reason')))
+                    print(tr("   ⚠ Could not activate now ({reason}). Saved; retry:  arx license activate  (it "
+                             "asks for the key)", reason=res.get('reason')))
             except Exception as e:  # sin conexión, etc.
                 store["license_key"] = key
-                print(tr("   ⚠ No connection to activate ({e}). Saved; retry:  arx license "
-                         "activate <KEY>", e=e))
+                print(tr("   ⚠ No connection to activate ({e}). Saved; retry:  arx license activate  (it asks for "
+                         "the key)", e=e))
 
     print(tr("\n6) Alerts  (Enter = skip)"))
     notify_cfg = dict(cfg.get("notify") or {})
@@ -469,6 +557,9 @@ def _run() -> int:
                                  key="min_sev")
 
     print(tr("\n7) Automatic response  (the unequivocal is always contained; this is about what is only new)"))
+    if can_block() is False:
+        print(tr("   ⚠ nftables is not installed and ufw is not active: Arx sees and warns, but cannot block an address "
+                 "or a port here. Install it:  sudo apt install nftables  (or dnf)"))
     ip_response = _ask(tr("   On a scan: block (cut the IP) or tarpit (throttle it: useful if the "
                           "IP may be shared)"), cfg.get("ip_response", "block"), key="ip_response").lower()
     llm_acts = True
@@ -527,7 +618,7 @@ def _run() -> int:
     if accounts.load()["accounts"]:   # rc14 (B3): con superadmin, la palabra deja de existir y queda la marca
         cfg.pop("auth_word", None)
         auth = None
-        disk = config.load_config() or {}
+        disk = config.load_config_disk() or {}
         cfg["accounts_since"] = cfg.get("accounts_since") or disk.get("accounts_since") \
             or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if isinstance(disk.get("accounts"), dict):   # lo que el alta del superadmin dejó (accounts.require_key)
@@ -588,10 +679,35 @@ def _run() -> int:
         print(tr("\n▸ Protection"))
         try:
             service.install()
+            say_first_counter()
         except Exception as e:  # noqa: BLE001
             print(tr("   ⚠ The service could not be installed ({e}):  arx service install", e=type(e).__name__))
         print(tr("\nArx guards this server from now on: what is unequivocal (an intrusion, ransomware, a reverse "
                  "shell, brute force) is contained already, while it learns what is normal here. See it:  arx status\n"))
+        _first_key_left()
         return 0
-    print(tr("\nNext step:  arx recon\n"))
+    print(_next_step(can_start))
+    _first_key_left()
     return 0
+
+
+def _next_step(can_start: bool) -> str:
+    """Lo que toca al acabar: si el servicio ya está de guardia, nada que lanzar encima de él; si no, instalarlo."""
+    from arx.modules import service
+    if service.guarding():
+        return tr("\nArx already guards this server. What you changed applies when the service restarts:  {cmd}  ·  see it "
+                  "with:  sudo arx status  ·  sudo arx doctor\n", cmd=service.restart_order())
+    if can_start:
+        return tr("\nNext step, to protect this server from now on:  sudo arx service install\n")
+    return tr("\nNext step:  arx recon\n")
+
+
+def _first_key_left() -> None:
+    """Lo último en pantalla, si falta: la primera llave del superadmin. Lo crítico pide su firma, y sin ella lo primero
+    que se quisiera cambiar no se podría."""
+    from arx import accounts
+    d = accounts.load()
+    if d["accounts"] and accounts.require_key() and not any(accounts.keys_of(a) for a in d["accounts"].values()):
+        print(tr("One thing left: {name}'s first key. The configuration, the accounts and opening self-protection ask for "
+                 "its signature, so enroll it now (a FIDO2 key, or a key file with a passphrase):  sudo arx account key "
+                 "add\n", name=accounts.owner() or "?"))

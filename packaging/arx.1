@@ -73,7 +73,7 @@ talks to the configured model; it cannot act.
 .TP
 .BR "service install " [ \-\-enforce ] " " [ "\-\-exec \fIpath\fP" ] | " uninstall" | " status"
 Run Arx 24/7 under systemd (arx.service, arx-firewall.service, arx-dnsearly.service,
-arx-down.service, arx-revive.timer, arx-maintenance.slice).
+arx-down.service, arx-revive.timer, arx.slice and arx-maintenance.slice inside it).
 .SS Day to day
 .TP
 .BR "status " [ \-\-json ]
@@ -87,8 +87,9 @@ accepts a service's program directory;
 .B \-\-children
 also what that program starts.
 .TP
-.BR "authorize " [ \fIid\fP ]
+.BR "authorize " [ \fIid\fP " [" \-\-accept\-lockout ]]
 List pending Tier 2 actions, or carry one out after asking for an account.
+\-\-accept\-lockout locks the account even if it could be the last one that can get in and administer.
 .TP
 .BR "blocks " [ keep | permanent | lift " " \fIref\fP ]
 What a confirmed intrusion left blocked with no time limit (its command-and-control server, its origin, a reverse
@@ -159,10 +160,20 @@ an older package, even one that knows nothing about permits, before it is unpack
 .B \-\-check upgrade|remove
 is for the package scripts. Upgrading needs nothing.
 .TP
+.B uninstall
+Take Arx off this server before removing the package: its services and units, configuration, accounts, state, audit
+rules, pinned sets and TPM counter, with the permit of
+.BR "authorize-upgrade \-\-remove" .
+The sealed log is closed and the witness and every channel are told. A package purge runs it first.
+.TP
 .BR "config " [ show " [" \-\-all "] | " keys " | " "get \fIkey\fP" " | " "set \fIkey value\fP" " | " "unset \fIkey\fP" ]
 Every setting from the console, checked against its type and limits. Changing one asks for an account with configure unless the new
 value only hardens; each change goes to the sealed log. What has its own command (model keys, accounts, alerts, AI
 levels, self\-protection, the Arx network) is shown with it.
+.TP
+.BI "block " ip
+Block one address now, for 60 minutes. No account needed: it hardens. Never this server's own addresses, the one you are
+connected from, or one marked out\-of\-bounds.
 .TP
 .BR "unblock " [ \fIip\fP | \fIid\fP ]
 List temporary blocks, or lift one now (an account).
@@ -389,10 +400,10 @@ Improvement program: anonymous usage reports, sent only after the owner says yes
 .B show
 prints exactly what would be sent.
 .TP
-.BR "license activate \fIKEY\fP" " | " status " | " deactivate
+.BR "license activate " [ \-\-key\-stdin ] " | " status " | " deactivate
 Pro/Business license. Core needs none.
 .TP
-.BR "fleet enroll \-\-console \fIURL\fP \-\-token \fITOKEN\fP" " | " status " | " sync
+.BR "fleet enroll \-\-console \fIURL\fP " [ \-\-token\-stdin ] " | " status " | " sync
 Fleet console (Business).
 .TP
 .B shell

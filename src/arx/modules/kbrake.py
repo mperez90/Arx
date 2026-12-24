@@ -29,11 +29,13 @@ import time
 from arx import config
 from arx.i18n import tr
 from arx.modules import bpflsm as b
+from arx.modules import vitals
 
 HOOKS = {"permission": "bpf_lsm_file_permission", "open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink",
          "rename": "bpf_lsm_inode_rename", "truncate": "bpf_lsm_path_truncate",
          "ftruncate": "bpf_lsm_file_truncate", "mmap": "bpf_lsm_mmap_file"}
 REQUIRED = ("permission", "open", "unlink", "rename")
+RENAME_NEW_DEFAULT = 3   # inode_rename(old_dir, old_dentry, new_dir, new_dentry): la firma desde 5.7
 # de dónde sale el inodo en cada gancho: (nombre del parámetro, qué es)
 INODE_FROM = {"permission": ("file", "file"), "open": ("file", "file"), "ftruncate": ("file", "file"),
               "mmap": ("file", "file"), "unlink": ("dentry", "dentry"), "rename": ("old_dentry", "dentry"),
@@ -67,7 +69,11 @@ def lsh_imm(dst, imm):
 
 
 def func_params(btf: b.BTF, func: str) -> list[str] | None:
-    """Los nombres de los parámetros de una función del núcleo según su BTF (FUNC → FUNC_PROTO), o None."""
+    """Los nombres de los parámetros de una función del núcleo según su BTF (FUNC → FUNC_PROTO), o None.
+
+    El núcleo marca algunos para el verificador con un sufijo (`file__nullable`, `x__ign`): va sin él, salvo que otro se
+    llame ya así o que dos se quedasen con el mismo nombre. Con `__nullable` el verificador no deja leer de un puntero sin
+    mirar antes si es nulo: los programas de Arx lo miran siempre."""
     tid = btf.find(btf.KIND_FUNC, func)
     if tid is None:
         return None
@@ -77,16 +83,19 @@ def func_params(btf: b.BTF, func: str) -> list[str] | None:
     _n, kind, vlen, _s, at, _f = btf.types[proto]
     if kind != 13:
         return None
-    return [btf.name(struct.unpack_from("<II", btf.data, at + 8 * i)[0]) for i in range(vlen)]
+    names = [btf.name(struct.unpack_from("<II", btf.data, at + 8 * i)[0]) for i in range(vlen)]
+    plain = [n.split("__")[0] or n for n in names]
+    return [p if plain.count(p) == 1 else n for n, p in zip(names, plain)]
 
 
 def offsets(btf: b.BTF) -> dict | None:
     """Ids de los ganchos que existen en ESTE núcleo, dónde va el inodo de cada uno y lo que sus filtros necesitan;
-    None si falta lo obligatorio."""
+    None si falta lo obligatorio. El que existe pero no nombra lo que Arx lee de él queda en `incomplete`: se dice."""
     out = {"hooks": {}, "arg": {}, "f_mode": btf.member("file", "f_mode"), "f_inode": btf.member("file", "f_inode"),
            "i_mode": btf.member("inode", "i_mode"), "d_inode": btf.member("dentry", "d_inode"),
            "p_dentry": btf.member("path", "dentry"), "real_parent": btf.member("task_struct", "real_parent"),
-           "tgid": btf.member("task_struct", "tgid"), "start_boottime": btf.member("task_struct", "start_boottime"),
+           "tgid": btf.member("task_struct", "tgid"), "start_boottime": btf.member("task_struct", "start_boottime") or
+           btf.member("task_struct", "real_start_time"),
            "group_leader": btf.member("task_struct", "group_leader")}
     if any(out[k] is None for k in ("f_mode", "f_inode", "i_mode", "d_inode", "p_dentry", "real_parent", "tgid",
                                     "start_boottime", "group_leader")):
@@ -95,14 +104,22 @@ def offsets(btf: b.BTF) -> dict | None:
         tid = btf.find(btf.KIND_FUNC, func)
         params = func_params(btf, func) or []
         name = INODE_FROM[hook][0]
-        if tid is None or name not in params:
+        if tid is None:
+            continue                                         # el núcleo no trae esa función: lo normal
+        lack = [n for n in (name, *(("prot", "flags") if hook == "mmap" else ())) if n not in params]
+        if lack:
+            out.setdefault("incomplete", {})[hook] = ", ".join(lack)
             continue
         if hook == "mmap":
-            if not {"prot", "flags"} <= set(params):
-                continue
             out["mmap_prot"], out["mmap_flags"] = params.index("prot"), params.index("flags")
         if hook == "permission":
             out["perm_mask"] = params.index("mask") if "mask" in params else 1
+        if hook == "rename":   # lo que había en el destino, si había algo; sin su nombre en el BTF, su sitio de siempre
+            if "new_dentry" in params:
+                out["rename_new"] = params.index("new_dentry")
+            else:
+                out["rename_new"] = RENAME_NEW_DEFAULT
+                out.setdefault("assumed", []).append("inode_rename.new_dentry")
         out["hooks"][hook] = tid
         out["arg"][hook] = params.index(name)
     if any(k not in out["hooks"] for k in REQUIRED):
@@ -124,6 +141,12 @@ def _filter(hook: str, off: dict) -> list:
         out += [b.ldx_dw(2, 6, arg), ("jeq_imm", 2, 0, "allow"),            # sin fichero: memoria anónima
                 b.ldx_dw(2, 6, 8 * off["mmap_prot"]), b.and_imm(2, PROT_WRITE), ("jeq_imm", 2, 0, "allow"),
                 b.ldx_dw(2, 6, 8 * off["mmap_flags"]), b.and_imm(2, MAP_SHARED), ("jeq_imm", 2, 0, "allow")]
+    if hook == "rename":
+        # un renombre escribe en el fichero regular que mueve y en el que había en el destino, que sustituye
+        out += _regular_dentry(off, arg, "regular", "dst")
+        new = off.get("rename_new", RENAME_NEW_DEFAULT)
+        out += ["dst", *_regular_dentry(off, 8 * new, "regular", "allow"), "regular"]
+        return out
     # el inodo, y que sea un fichero regular (no un pipe, un socket o un terminal)
     out += [b.ldx_dw(2, 6, arg), ("jeq_imm", 2, 0, "allow")]
     kind = INODE_FROM[hook][1]
@@ -138,6 +161,13 @@ def _filter(hook: str, off: dict) -> list:
             ("jne_imm", 3, S_IFBLK, "allow"),      # un disco entero (un borrador o un cifrador de disco), también
             "regular"]
     return out
+
+
+def _regular_dentry(off: dict, at: int, yes: str, no: str) -> list:
+    """r6 = ctx: salta a `yes` si el dentry de ctx[at] tiene un fichero regular o un disco; si no, a `no`."""
+    return [b.ldx_dw(2, 6, at), ("jeq_imm", 2, 0, no), b.ldx_dw(2, 2, off["d_inode"]), ("jeq_imm", 2, 0, no),
+            ldx_h(3, 2, off["i_mode"]), b.and_imm(3, S_IFMT), ("jeq_imm", 3, S_IFREG, yes), ("jeq_imm", 3, S_IFBLK, yes),
+            ("ja", no)]
 
 
 def program(hook: str, off: dict, armed_fd: int, tgid_fd: int, cg_fd: int, hits_fd: int) -> bytes:
@@ -251,6 +281,7 @@ class Brake:
             raise b.BpfError(0, tr("this kernel's BTF lacks the hooks the kernel brake needs"))
         self.fds: list[int] = []
         self.links: dict[str, int] = {}
+        self.attach_why: str | None = None
         self.stop = None
         try:
             self.armed_fd = b.map_create(4, 8, 1, b"arx_brk_armed", b.BPF_MAP_TYPE_ARRAY)
@@ -285,6 +316,26 @@ class Brake:
         self.worker = threading.Thread(target=self._links_loop, name="arx-kbrake", daemon=True)
         self.worker.start()
 
+    def check(self) -> str | None:
+        """Comprobado en el núcleo antes de decir que está listo: los ganchos de siempre, enganchados, y el de las
+        escrituras (que se engancha cuando hay alguien frenado) se deja enganchar ahora. None si todo; si no, por qué.
+        Enganchar y soltar tarda (ver IDLE_DETACH_S): en el hilo que lo carga, antes de que nadie lo use."""
+        missing = [h for h in REQUIRED if h not in ON_DEMAND and h not in self.links]
+        if missing:
+            return "not hooked: " + ", ".join(missing)
+        for hook, fd in zip(self.hooks, self.progs):
+            if hook not in ON_DEMAND or hook in self.links:
+                continue
+            try:
+                link = b.attach(fd)
+            except b.BpfError as e:
+                return f"{hook}: {e}"
+            try:
+                os.close(link)
+            except OSError as e:
+                return f"{hook}: {e}"
+        return None
+
     def _links_loop(self) -> None:
         """Engancha file_permission en cuanto hay alguien congelado; lo suelta tras IDLE_DETACH_S sin nadie."""
         while not self.stop.is_set():
@@ -296,16 +347,16 @@ class Brake:
             for hook, fd in zip(self.hooks, self.progs):
                 if hook not in ON_DEMAND:
                     continue
-                if n and hook not in self.links:
-                    try:
+                try:
+                    if n and hook not in self.links:
                         self.links[hook] = b.attach(fd)
-                    except b.BpfError:
-                        pass
-                elif not n and hook in self.links and time.monotonic() - self.idle_since >= IDLE_DETACH_S:
-                    try:
+                        self.attach_why = None
+                    elif not n and hook in self.links and time.monotonic() - self.idle_since >= IDLE_DETACH_S:
                         os.close(self.links.pop(hook))
-                    except OSError:
-                        pass
+                except Exception as err:  # noqa: BLE001 - se cuenta, y se intenta otra vez en la vuelta siguiente
+                    if n and hook not in self.links:
+                        self.attach_why = f"{hook}: {err}"[:200]     # lo dice el estado
+                    vitals.counted("kbrake.Brake._links_loop", err)
 
     def _armed(self) -> None:
         """El contador del núcleo, solo cuando cambia; al quedarse sin nadie empieza la cuenta para soltar. Y la lista

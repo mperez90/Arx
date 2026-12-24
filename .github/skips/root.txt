@@ -1,0 +1,3 @@
+# Lo que se salta en el trabajo root (como root en el runner y en la VM Debian 13, con el núcleo de Debian al día), y por qué. Ese
+# trabajo corre lo que .github/skips/test.txt dice que «corre en el trabajo root»; si allí se salta algo que no está
+# aquí, falla (scripts/run_tests.py, ARX_TESTS_SKIPS).

@@ -297,13 +297,13 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
             existing = os.listdir(dfd)
             if dst.st_dev not in sbs:
                 sbs[dst.st_dev] = ext4hash.superblock(d)
-            seed = int(hashlib.sha256(f"{d}|{now}".encode()).hexdigest()[:8], 16)
+            seed = int(hashlib.sha256(os.fsencode(f"{d}|{now}")).hexdigest()[:8], 16)
             name, by_hash = choose_name(d, existing, sbs[dst.st_dev], seed)
             path = os.path.join(d, name)
             data = content(os.path.splitext(name)[1], seed)
             response.note_own_write("ransomcanary", self_write=True)
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | safepath.NOFOLLOW, BAIT_MODE, dir_fd=dfd)
-            with os.fdopen(fd, "wb") as f:
+            with safepath.or_gone(dfd, name), os.fdopen(fd, "wb") as f:
                 # del dueño del directorio (quien cifra sus ficheros lo abre), por el DESCRIPTOR: por la ruta, el dueño
                 # de la carpeta podría cambiar el cebo por un enlace a /etc/shadow entre crearlo y el chown
                 os.fchown(f.fileno(), dst.st_uid, dst.st_gid)
@@ -397,7 +397,7 @@ def summary() -> dict:
 
 
 def set_enabled(on: bool) -> None:
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     r = cfg.get("ransomware") if isinstance(cfg.get("ransomware"), dict) else {}
     cfg["ransomware"] = {**r, "canaries": bool(on)}
     config.save_config(cfg)

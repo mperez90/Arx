@@ -27,6 +27,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import errno  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import socket  # noqa: E402
@@ -36,8 +37,10 @@ import sys  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
+sys.path.insert(0, SRC)
 
 USER = "arxlimk"
 
@@ -800,6 +803,23 @@ except b.BpfError as e:
         ev = [e for e in self.events("selfmem") if e["denied"]]
         self.assertTrue(ev and ev[0]["class"] == "service", ev)
 
+    def test_the_kernel_takes_every_program_of_the_tree_brake(self):
+        b, said, load = self.ks.b, {}, self.ks.b.prog_load
+
+        def noted(code, tid, name, *rest, **kw):
+            try:
+                return load(code, tid, name, *rest, **kw)
+            except b.BpfError as e:
+                said[name.decode()] = f"{len(code) // 8} instrucciones · {str(e)[:300]}\n… {e.verifier_log[-5000:]}"
+                raise
+        with mock.patch.object(b, "prog_load", noted):
+            try:
+                self.ks.ValuableBrake(self.kc.off, self.kc.shield.fds_dict()["arxid"],
+                                      self.kc.shield.fds_dict().get("exempt")).close()
+            except b.BpfError as e:
+                said.setdefault("?", str(e))
+        self.assertEqual(said, {}, "\n\n".join(f"── {k}: {v}" for k, v in said.items()))
+
     def test_a_valuable_tree_brakes_a_wiper(self):
         """Revisión de L1 (punto 5c): en un árbol valioso, una cuenta borra, renombra o trunca como mucho `budget`
         ficheros por ventana; fuera del árbol, nada; pasada la ventana, otra tanda."""
@@ -816,14 +836,13 @@ except b.BpfError as e:
                     f.write("datos\n")
                 os.utime(p, (old, old))                                   # con datos y de hace una hora
             sh(f"chown -R {uid} {d}")
-        # lo vacío y lo recién escrito no cuentan (verificación de 5e578fe): un temporal, lo que se está creando
         open(os.path.join(tree, "sub", "empty"), "w").close()
-        with open(os.path.join(tree, "sub", "fresh"), "w") as f:
-            f.write("nuevo\n")
-        sh(f"chown {uid} {tree}/sub/empty {tree}/sub/fresh")
+        sh(f"chown {uid} {tree}/sub/empty")
         try:
             got = self.kc.set_valuable([tree], budget=10, window_s=4)
             self.assertEqual(list(got), [tree], self.kc.why.get("valuable"))
+            # lo vacío y lo recién creado no cuentan: un temporal, lo que se está creando
+            self.assertEqual(sh(f"su {USER} -s /bin/sh -c 'echo nuevo > {tree}/sub/fresh'")[0], 0)
             self.assertEqual(sh(f"su {USER} -s /bin/sh -c 'rm -f {tree}/sub/empty {tree}/sub/fresh'")[0], 0)
             sh(f"su {USER} -s /bin/sh -c 'rm -f {tree}/sub/f* {other}/sub/f*'")
             self.assertEqual(len(os.listdir(os.path.join(tree, "sub"))), 30)
@@ -908,7 +927,7 @@ except b.BpfError as e:
         rc, out = sh(f"unshare --pid --fork --mount-proc {sys.executable} -I -c {shlex_quote(code)}")
         self.assertEqual(rc, 0, out)
         got = json.loads(out.strip().splitlines()[-1])
-        self.assertEqual(got, {"nested": True, "esc": [], "marks": 0, "hold": 0, "why": ["containers"]})
+        self.assertEqual(got, {"nested": True, "esc": [], "marks": 0, "hold": 0, "why": ["containers", "scripts"]})
 
 
 PIN_BASE = "/sys/fs/bpf/arx-limk-test"
@@ -981,19 +1000,39 @@ class Pins(unittest.TestCase):
                 kc2.shield.refresh()
                 kc2.set_policy(self.kguard.CREDENTIAL_HOOKS + self.kguard.SHIELD_HOOKS)
                 self.assertIs(self.ks.canary(lin2), True)       # y credforge sigue negando
-                # mientras el gate vive, quien no es Arx no lo quita ni toma sus mapas
-                with self.assertRaises(PermissionError):
-                    os.unlink(os.path.join(PIN_BASE, "credexp"))
-                with self.assertRaises(PermissionError):
-                    os.rename(os.path.join(PIN_BASE, "trk_exec"), os.path.join(PIN_BASE, "x"))
-                self.assertIsNone(st.get("credexp"))
-                self.assertIn(os.getpid(), [a["pid"] for a in kc2.pin_attempts()])
+                # comprobado el gate (aquí, este proceso), su guarda está puesta, desde el principio o ahora; mientras
+                # vive, quien no es Arx no lo quita ni toma sus mapas
+                kc2.retry_pin_guard()
+                self.assertLessEqual(set(self.ks.PIN_GUARD), set(kc2.loaded), kc2.why)
+                other = subprocess.run([sys.executable, "-c", self.NOT_ARX.format(base=PIN_BASE)], capture_output=True,
+                                       text=True, timeout=60, env={**os.environ, "PYTHONPATH": SRC})
+                self.assertEqual(other.returncode, 0, other.stderr)
+                got = json.loads(other.stdout)
+                self.assertEqual((got["unlink"], got["rename"], got["get"]), (errno.EPERM, errno.EPERM, None))
+                self.assertIn(got["pid"], [a["pid"] for a in kc2.pin_attempts()])
+                fd = st.get("credexp")                          # y Arx sí
+                self.assertIsNotNone(fd)
+                os.close(fd)
             finally:
                 kc2.close()
                 lin2.close()
         finally:
             p.kill()
             p.wait()
+
+    NOT_ARX = """
+import json, os
+from arx.modules import kshield
+got = {{"pid": os.getpid(), "unlink": 0, "rename": 0}}
+for what, do in (("unlink", lambda: os.unlink("{base}/credexp")),
+                 ("rename", lambda: os.rename("{base}/trk_exec", "{base}/x"))):
+    try:
+        do()
+    except OSError as e:
+        got[what] = e.errno
+got["get"] = kshield.PinStore(base="{base}", create=False).get("credexp")
+print(json.dumps(got))
+"""
 
     def test_the_lineage_alone_survives_a_restart(self):
         """Sin el LSM bpf (o sin poder enganchar sus programas: arm64 antes de 6.4), el linaje solo son tracepoints: sus

@@ -8,6 +8,9 @@ import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
+import sys  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx.modules import service  # noqa: E402
 
@@ -28,7 +31,7 @@ class InstallRestartTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             paths = {n: str(Path(d) / n) for n in ("UNIT_PATH", "EARLY_UNIT_PATH", "DOWN_UNIT_PATH",
                                                    "REVIVE_UNIT_PATH", "REVIVE_TIMER_PATH",
-                                                   "MAINTENANCE_SLICE_PATH")}
+                                                   "MAINTENANCE_SLICE_PATH", "SLICE_PATH")}
             with mock.patch.multiple(service, **paths), \
                     mock.patch.object(service, "_prereqs_ok", return_value=True), \
                     mock.patch.object(service, "_systemd_available", return_value=True), \

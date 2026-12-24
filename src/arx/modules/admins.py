@@ -92,6 +92,7 @@ def _includes(files: list[str]) -> tuple[str, ...]:
     own = {os.path.normpath(d) for d in (*SUDOERS, *SUDOERS_D)}
     seen = {os.path.normpath(f) for f in files}
     out: list[str] = []
+    unread = False
     queue = [(f, 0) for f in files]
     while queue and len(out) < INCLUDE_FILES_MAX:
         f, depth = queue.pop(0)
@@ -100,7 +101,10 @@ def _includes(files: list[str]) -> tuple[str, ...]:
         try:
             with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
                 lines = textlines(fh.read(1 << 20))
+        except FileNotFoundError:
+            continue                 # no está: su firma lo dice, y si aparece se relee
         except OSError:
+            unread = True            # está y no se puede leer: lo que incluya no se sabe, no se recuerda
             continue
         for line in lines:
             m = _INCLUDE_RE.match(line)
@@ -123,6 +127,8 @@ def _includes(files: list[str]) -> tuple[str, ...]:
             else:
                 queue.append((path, depth + 1))
     out = out[:INCLUDE_FILES_MAX]
+    if unread:
+        return tuple(out)
     _includes_seen.update(sig=(key, tuple((p, _stat_sig(p)) for p in out)), paths=tuple(out))
     return _includes_seen["paths"]
 
@@ -558,11 +564,13 @@ def _sudo_defaults(output: str) -> tuple[bool, bool, dict, frozenset]:
     return noexec, env, per, frozenset(keep)
 
 
-def _sudo_root(output: str) -> bool:
-    """¿Le concede `sudo -l` algo equivalente a root (`grant_is_root`)? Las etiquetas (NOEXEC, SETENV) pasan a los
-    comandos que siguen en la misma lista hasta que otra las cambia, como en sudoers. `(ALL, !root)` no es root."""
+def sudo_root_grants(output: str) -> list[dict]:
+    """Lo que `sudo -l` concede que equivale a root (`grant_is_root`), cada uno con «nopasswd» (la etiqueta NOPASSWD que
+    lleva). Las etiquetas (NOEXEC, SETENV, NOPASSWD) pasan a los comandos que siguen en la misma lista hasta que otra
+    las cambia, como en sudoers. `(ALL, !root)` no es root."""
     body = output.split("may run the following commands", 1)[-1] if "may run the following" in output else ""
     g_noexec, g_env, per, keep = _sudo_defaults(output)
+    out: list[dict] = []
     for line in textlines(body)[1:]:
         m = re.match(r"\s*\(([^)]*)\)\s*(.*)$", line)
         if not m:
@@ -570,7 +578,7 @@ def _sudo_root(output: str) -> bool:
         runas = m.group(1).split(":")[0].replace(" ", "").split(",")
         if not ({"ALL", "root"} & set(runas)) or "!root" in runas or "!#0" in runas:
             continue
-        noexec, setenv = g_noexec, g_env
+        noexec, setenv, nopasswd = g_noexec, g_env, False
         for raw in _split_cmds(m.group(2)):
             c = raw.strip()
             while True:
@@ -581,14 +589,37 @@ def _sudo_root(output: str) -> bool:
                     noexec = bool(t.group(1))
                 elif t.group(2) == "SETENV":
                     setenv = not t.group(1)
+                elif t.group(2) == "PASSWD":
+                    nopasswd = bool(t.group(1))
                 c = c[t.end():]
             if not c or c.startswith("!"):
                 continue
             prog = _words(c)[0] if _words(c) else ""
             p_noexec, p_env = per.get(prog, (False, False))
             if grant_is_root(c, noexec=noexec or p_noexec, setenv=(setenv or p_env or prog == "ALL"), env_keep=keep):
-                return True
-    return False
+                out.append({"cmd": c, "nopasswd": nopasswd})
+    return out
+
+
+def sudo_default_flags(output: str) -> set[str]:
+    """Las opciones de los Defaults que `sudo -l` dice que se le aplican (las globales y las de esa cuenta, en «Matching
+    Defaults entries»), con su «!»: {"rootpw", "!authenticate", "requiretty", …}."""
+    head = output.split("may run the following commands", 1)[0]
+    flags: set[str] = set()
+    for line in textlines(head):
+        line = line.strip()
+        if not line or line.endswith(":") or line.startswith("Defaults!"):
+            continue
+        for w in line.split(","):
+            w = w.strip()
+            if w and "=" not in w:
+                flags.add(w)
+    return flags
+
+
+def _sudo_root(output: str) -> bool:
+    """¿Le concede `sudo -l` algo equivalente a root (`grant_is_root`)?"""
+    return bool(sudo_root_grants(output))
 
 
 def _by_sudo(name: str) -> bool | None:
@@ -691,19 +722,29 @@ def _ask_later(name: str, uid: int | None, sig: tuple, use_sudo: bool = True) ->
 NO_LOGIN_SHELLS = frozenset({"nologin", "false", "sync", "halt", "shutdown", ""})
 
 
+class Census(set):
+    """Las cuentas que administran; en `unsure`, las que no se pudo saber ahora (sudo sin contestar): ni dentro ni
+    fuera, y nadie las guarda como sabidas."""
+    unsure: frozenset = frozenset()
+
+
 def admin_names() -> set[str]:
     """Las cuentas LOCALES que administran (las que enumera passwd): uid 0, y las que pueden entrar al sistema (con
     shell de entrada) y `account_is_admin` dice que sí. Para «la última cuenta de administración» y lo que necesita una
     lista; la decisión de una sesión concreta va por `account_is_admin`. Una cuenta sin shell de entrada (nobody, o
     una de servicio con uid ≥ 1000) no abre sesión para administrar: no se le pregunta a sudo por ella."""
     import pwd
-    out = set()
+    out, unsure = Census(), set()
     for p in pwd.getpwall():
         if p.pw_uid == 0:
             out.add(p.pw_name)
             continue
         if os.path.basename(p.pw_shell or "") in NO_LOGIN_SHELLS:
             continue
-        if account_is_admin(p.pw_name, p.pw_uid):
+        said = account_is_admin(p.pw_name, p.pw_uid)
+        if said:
             out.add(p.pw_name)
+        elif said is None:
+            unsure.add(p.pw_name)
+    out.unsure = frozenset(unsure)
     return out

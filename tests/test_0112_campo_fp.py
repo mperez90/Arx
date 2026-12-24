@@ -446,12 +446,13 @@ class B111a_AShortGateRestartIsNotAStoppedGate(unittest.TestCase):
         self.assertLessEqual(delay, self.sp.GATE_SILENT_GRACE_S + 1)
 
     def test_the_grace_covers_a_normal_restart(self):
-        # el del watchdog: WatchdogSec=10 + parar (TimeoutStopSec=15s) + RestartSec=2 + arrancar (TimeoutStartSec=30)
+        # el del watchdog: WatchdogSec=10 + parar (TimeoutStopSec=15s) + RestartSec=500ms + arrancar (READY en
+        # READY_LIMIT_S: uno que murió después de READY no espera nada)
         from arx.modules import gate
         unit = gate.unit_text("/usr/bin/arx")
-        for line in ("WatchdogSec=10s", "TimeoutStopSec=15s", "RestartSec=2", "TimeoutStartSec=30"):
+        for line in ("WatchdogSec=10s", "TimeoutStopSec=15s", "RestartSec=500ms"):
             self.assertIn(line, unit)
-        self.assertGreater(self.sp.GATE_SILENT_GRACE_S, 10 + 15 + 2 + 30)
+        self.assertGreater(self.sp.GATE_SILENT_GRACE_S, 10 + 15 + 0.5 + gate.READY_LIMIT_S)
 
     def test_a_gate_back_within_the_grace_gives_no_down_alert(self):
         self.assertEqual(self.sp.gate_restart_findings(None), [])
@@ -508,7 +509,8 @@ class B111b_ArxDoesNotOpenWhatTheKernelGuardsForTheGate(unittest.TestCase):
     def test_the_registry_marks_them(self):
         from arx import statefile
         self.assertEqual(sorted(e.name for e in statefile._ENTRIES if e.kernel_guarded),
-                         ["gate-totp.json", "gate-totp.json.locked-{}", "tpm-auth.key"])
+                         ["gate-totp.json", "gate-totp.json.locked-{}", "logchain.key", "logchain.sign", "node.key",
+                          "node.x25519", "tpm-auth.key", "witness.key"])   # 0.1.2 (gatesign): las llaves, del gate
         for name in ("gate-totp.json", "tpm-auth.key", "gate-totp.json.locked-arx-sec-7"):
             self.assertTrue(self.guarded(self.files[name]), name)
         self.assertFalse(self.guarded(self.files["pkgseal.json"]))

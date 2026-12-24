@@ -2,6 +2,7 @@
 biblioteca estándar) y se comprueban las puertas de la release, los permisos, el fijado de imágenes y herramientas y la
 versión del snap. Corre con:  python -m unittest discover -s tests
 """
+import json
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -50,7 +51,7 @@ def job_permissions(block):
 
 
 class ReleaseGates(unittest.TestCase):
-    """05-A3: nada se publica sin la suite RHEL, el lab, la reproducibilidad y el lab de la cadena."""
+    """05-A3: nada se publica sin la suite RHEL, las pruebas como root, el lab, la reproducibilidad y el lab de la cadena."""
 
     def setUp(self):
         self.ci = read(".github/workflows/ci.yml")
@@ -58,21 +59,35 @@ class ReleaseGates(unittest.TestCase):
 
     def test_release_and_repos_need_the_labs(self):
         for job in ("release", "repos"):
-            for gate in ("build-package", "test-el", "lab", "reproducible", "chain"):
+            for gate in ("build-package", "test-el", "root", "lab", "reproducible", "chain"):
                 self.assertIn(gate, needs(self.jobs[job]), (job, gate))
         self.assertIn("repos", needs(self.jobs["release"]))             # la release, después de firmar
 
     def test_the_lab_runs_on_every_tag_so_a_tag_is_never_stuck(self):
         self.assertIn("github.ref_type == 'tag'", self.jobs["lab"])
         self.assertIn('    tags: ["v*"]\n', self.ci)
-        for job in ("test-el", "reproducible", "chain", "build-package"):    # corren siempre salvo en un push a una rama dev/
+        for job in ("test-el", "root", "reproducible", "chain", "build-package"):   # siempre salvo en un push a una rama dev/
             cond = re.findall(r"(?m)^    if: (.+)$", self.jobs[job])
             self.assertIn(cond, ([], ["github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')"]), job)
 
-    def test_only_a_dev_branch_runs_the_short_matrix(self):
-        m = re.search(r"(?m)^        python-version: (.+)$", self.jobs["test"])
-        self.assertEqual(m.group(1), "${{ fromJSON(startsWith(github.ref_name, 'dev/') && '[\"3.10\"]' "
-                                     "|| '[\"3.10\", \"3.12\", \"3.13\", \"3.14\"]') }}")
+    def folded(self, job, key):
+        m = re.search(rf"(?m)^        {key}: >-\n((?:          .+\n)+)", self.jobs[job])
+        return " ".join(m.group(1).split())
+
+    def test_only_a_working_branch_runs_a_short_matrix(self):
+        """La condición, entera: con otro nombre de rama (release/, la principal), una etiqueta o una pull request, todo."""
+        self.assertEqual(self.folded("test", "python-version"),
+                         "${{ fromJSON(startsWith(github.ref_name, 'dev/') && '[\"3.10\"]' "
+                         "|| startsWith(github.ref_name, 'feat/') && '[\"3.10\", \"3.14\"]' "
+                         "|| '[\"3.10\", \"3.12\", \"3.13\", \"3.14\"]') }}")
+        for job, key, every in (("test-el", "include", {"rocky9", "alma10", "fedora", "al2023"}),
+                                ("chain", "image", {"debian12", "debian13", "ubuntu2204", "ubuntu2404", "rocky9", "alma10",
+                                                    "fedora", "al2023"})):
+            m = re.fullmatch(r"\$\{\{ fromJSON\(startsWith\(github\.ref_name, 'feat/'\) && '(\[.+?\])' \|\| '(\[.+\])'\) \}\}",
+                             self.folded(job, key))
+            few, full = ({x["image"] if isinstance(x, dict) else x for x in json.loads(g)} for g in m.groups())
+            self.assertEqual(full, every, job)
+            self.assertTrue(few and few < full, job)
 
     def test_a_new_push_replaces_only_a_working_branch_run(self):
         m = re.search(r"(?m)^concurrency:\n  group: >-\n((?:    .+\n)+)  cancel-in-progress: true\n", self.ci)
@@ -87,7 +102,7 @@ class ReleaseGates(unittest.TestCase):
         self.assertIn("!cancelled()", cond)                                 # sin él, un «skipped» saltaría el job entero
         self.assertIn("needs.lab.result == 'success'", cond)
         self.assertIn("github.event_name == 'workflow_dispatch' && needs.lab.result == 'skipped'", cond)
-        for gate in ("build-package", "test-el", "reproducible", "chain"):
+        for gate in ("build-package", "test-el", "root", "reproducible", "chain"):
             self.assertIn(f"needs.{gate}.result == 'success'", cond)
 
     def test_a_stable_tag_needs_the_key_ceremony_first(self):
@@ -364,6 +379,9 @@ class Pinning(unittest.TestCase):
         d = os.path.join(ROOT, ".github", "workflows")
         for name in sorted(os.listdir(d)):
             for use in re.findall(r"uses: (\S+)", read(f".github/workflows/{name}")):
+                if use.startswith("./"):                     # uno de aquí: el del mismo commit
+                    self.assertTrue(os.path.isfile(os.path.join(ROOT, use)), (name, use))
+                    continue
                 self.assertRegex(use, r"@[0-9a-f]{40}$", (name, use))
 
 

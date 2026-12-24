@@ -23,10 +23,13 @@ step() { echo; echo "══ $1 ══"; }
 pass() { echo "  [PASS] $1"; }
 fail() { echo "  [FAIL] $1"; FAILED=1; }
 
-# marca en el journal: contamos tracebacks SOLO desde aquí
-_mark_journal() { v journalctl -u arx --no-pager -o short-unix 2>/dev/null | tail -1 | awk '{print $1}' | tr -d '[].'; }
+# marca en el journal: contamos tracebacks SOLO desde aquí (segundos de época, con el reloj de la víctima)
+_mark_journal() { v date +%s; }
 _no_traceback_since() {
-  local out; out=$(v journalctl -u arx --no-pager --since "@$1" 2>/dev/null)
+  local out
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1                    # testigo: la marca es un instante de verdad
+  out=$(v journalctl -q -u arx --no-pager --since "@$1") || return 1
+  [ -n "$out" ] || return 1                              # testigo: lo que arx escribió desde la marca se leyó
   ! grep -qE "Traceback \(most recent call last\)|Unhandled|KeyError|AttributeError|TypeError:" <<<"$out"
 }
 
@@ -35,7 +38,8 @@ invariants() {
   local name="$1" mark="$2"
   v systemctl is-active -q arx && pass "$name · servicio activo" || fail "$name · servicio CAÍDO"
   if _no_traceback_since "$mark"; then pass "$name · sin traceback en el journal"; else
-    fail "$name · traceback en el journal"; v journalctl -u arx --since "@$mark" --no-pager 2>/dev/null | grep -A3 Traceback | head -8; fi
+    fail "$name · traceback en el journal, o no se pudo leer desde la marca (${mark:-sin marca})"
+    v journalctl -u arx --since "@$mark" --no-pager 2>/dev/null | grep -A3 Traceback | head -8; fi
   v arx status >/dev/null 2>&1 && pass "$name · arx status responde" || fail "$name · arx status falla"
 }
 

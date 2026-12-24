@@ -549,7 +549,7 @@ def unit_from_cgroup(path: str, root: str | None = None) -> tuple[str, str] | No
     else:
         rel = path
     parts = rel.split("/")
-    if not parts or parts[0] != "system.slice":
+    if not parts or parts[0] not in ("system.slice", "arx.slice"):
         return None  # un servicio de usuario, una sesión o un contenedor no son servicios del sistema
     for i, comp in enumerate(parts):
         if comp.endswith(".service"):
@@ -666,9 +666,11 @@ def verify_process(pid: int) -> dict:
     exe = _exe(pid)
     if not exe:
         return {"verified": False, "gone": True, "reason": tr("the process is gone or cannot be read")}
-    if exe.endswith(" (deleted)"):
+    from arx.modules import exeid
+    if exe.endswith(" (deleted)") and exeid.of(pid, exe) not in (exeid.COPY, exeid.UPDATED):
         return {"verified": False, "reason": tr("its executable was deleted from disk")}
-    base = verify_file(exe, deep=True)  # atiende la red: la prueba completa, también contra el repositorio
+    exe = exe.removesuffix(" (deleted)")
+    base = exeid.verify(pid, exe, deep=True)  # atiende la red: la prueba completa, también contra el repositorio
     if not base["verified"]:
         return base
     pkg = base["package"]
@@ -834,7 +836,9 @@ def enrich(finding: dict) -> dict:
             return f
         from arx.modules import response
         pids = [p for p in response._pids_for_exe(exe) if p > 1 and p != os.getpid()]
-        prov = verify_file(exe)
+        from arx.modules import exeid
+        odd = next((p for p in pids if exeid.another(p, exe)), None)   # uno que corre otra cosa con esa ruta
+        prov = verify_file(exe) if odd is None else exeid.verify(odd, exe)
         f["provenance"] = prov
         if prov["verified"]:
             return f

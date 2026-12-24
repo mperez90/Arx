@@ -250,7 +250,8 @@ def is_admin(uid: int) -> bool:
 def throttleable(cg: str) -> bool:
     """¿Se le puede limitar la CPU sin tocar el sistema ni a quien lo administra? Un usuario sin privilegios (su slice
     entero), un contenedor y un ámbito transitorio, sí; un *.service de system.slice, init, root, un administrador o el
-    propio Arx, nunca (solo se avisa)."""
+    propio Arx (sus servicios y su slice de mantenimiento), nunca (solo se avisa). Un ámbito no es de Arx por llamarse
+    como él: los suyos están en su slice."""
     if not cg or ".." in cg.split("/") or cg.startswith("/"):
         return False
     m = re.match(r"^user\.slice/user-(\d+)\.slice(?:/|$)", cg)
@@ -259,7 +260,7 @@ def throttleable(cg: str) -> bool:
     if cg.startswith("machine.slice/"):
         return True
     leaf = unit_of(cg).rsplit("/", 1)[-1]
-    return cg.startswith("system.slice/") and leaf.endswith(".scope") and not leaf.startswith("arx")
+    return cg.startswith("system.slice/") and leaf.endswith(".scope")
 
 
 def _episode(name: str, active: bool, now: float) -> bool:

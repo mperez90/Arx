@@ -159,7 +159,7 @@ class _Gate(unittest.TestCase):
             ok, why, self.secrets[name], _seed = accounts.enroll(name, code, key)
             self.assertTrue(ok, why)
             self.assertIsNone(accounts.check_code(name, self.code(name)))
-        config.save_config({**config.load_config(), "protect": {"enabled": True}})
+        config.save_config({**config.load_config_disk(), "protect": {"enabled": True}})
 
     # ── el gate ──
     def start(self):
@@ -187,7 +187,8 @@ class _Gate(unittest.TestCase):
             b.close()
 
     def _serve(self, b, pid):
-        with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
             self.k._handle(b)
 
     def day(self, ago=0):

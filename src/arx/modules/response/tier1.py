@@ -85,6 +85,8 @@ def _respond_confine_unit(finding: dict, target: dict, cfg, ttl_min) -> tuple[st
 
 def _respond_sensor_loss(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict | None]:
     """El origen de una inundación de eventos: estrangulado."""
+    if "cgroup" not in target:   # avisos que faltan sin que nadie inunde (cnsilence)
+        return tr("no flood to slow down: alert only"), None
     return actuators._throttle(str(target.get("cgroup") or ""), finding)
 
 
@@ -189,7 +191,7 @@ def _respond_executable(finding: dict, target: dict, cfg, ttl_min) -> tuple[str,
         return tr("{base} is a shared program (a shell, an interpreter, a system service): nothing is contained "
                   "by its name, only a concrete process", base=base), None
     pids = given if given is not None else actuators._pids_for_exe(exe, births)
-    pids = [p for p in pids if p > 1 and p != os.getpid() and not actuators._is_own_process(p)]
+    pids = [p for p in pids if p > 1 and p != os.getpid() and not actuators._spared(p)]
     if not pids:
         return tr("the process is no longer alive: nothing to suspend"), None
     from arx.modules import baseline  # perezoso: baseline importa response (gancho de sellado)
@@ -200,7 +202,8 @@ def _respond_executable(finding: dict, target: dict, cfg, ttl_min) -> tuple[str,
             confined_status, revert, pids = confinement._confine(exe, pids, finding)
             if not pids:
                 return confined_status, revert
-        if system and not (actuators._strong_harm(finding) and not actuators._packaged(exe)):
+        loose = [p for p in pids if not actuators._packaged(exe, p)] if system else []
+        if system and not (actuators._strong_harm(finding) and loose):
             # lo que no se pudo dejar sin red sigue: suspender a todos los de /usr/bin/x, nunca
             return " · ".join(x for x in (confined_status, tr(
                 "{exe} lives in a system directory: its processes are not all suspended at once (other services "
@@ -209,7 +212,7 @@ def _respond_executable(finding: dict, target: dict, cfg, ttl_min) -> tuple[str,
             # revisión de la pista: sin confinamiento posible, un binario de un directorio del sistema que no es de
             # ningún paquete y con señales fuertes de daño no se queda solo en aviso: se suspenden los procesos
             # vistos, uno a uno, por pid y nacimiento (no «todos los de ese programa» a partir de ahora)
-            pid_only = True
+            pid_only, pids = True, loose
             fallback = tr(" (no confinement possible: the processes seen were suspended one by one, by pid and "
                           "birth)")
         else:

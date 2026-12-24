@@ -14,7 +14,7 @@ from datetime import timedelta
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import selfnet, vitals
+from arx.modules import ownmark, selfnet, vitals
 from arx.modules.response import _base, actuators, blocking, confinement, decide, identity, intents, netmem, policy
 from arx.textio import textlines
 from arx.statelock import serialized
@@ -47,7 +47,7 @@ STRUCTURE_EVERY_S = 300  # la estructura de la tabla (sets, cadenas, reglas) se 
 # …pero listarla (`nft -t list table`: 62–154 ms de CPU) solo hace falta si cambió: toda transacción de nf_tables sube la
 # generación, así que con la misma generación lo listado vale. Una hora como cinturón y tirantes, no cinco minutos (M5.5).
 STRUCTURE_GEN_MAX_S = 3600
-_tracking = {"ok_until": 0.0, "epoch": 0}
+_tracking: dict = {"ok_until": 0.0, "epoch": 0, "handle": None}
 
 
 # ¿Existe `table inet arx`? Se le pregunta al kernel por netlink (nf_tables: NFT_MSG_GETTABLE) y no con `nft list tables`:
@@ -55,6 +55,31 @@ _tracking = {"ok_until": 0.0, "epoch": 0}
 _NFNL_SUBSYS_NFTABLES, _NFT_MSG_NEWTABLE, _NFT_MSG_GETTABLE = 10, 0, 1
 _NETLINK_NETFILTER, _NLMSG_ERROR, _NLM_F_REQUEST, _NFPROTO_INET, _NFTA_TABLE_NAME = 12, 2, 1, 1, 1
 _AF_NETLINK = getattr(socket, "AF_NETLINK", 16)  # Linux; en otro sistema el socket falla y se usa `nft`
+_NFTA_TABLE_HANDLE = 4
+
+
+def _table_handle(reply: bytes) -> int | None:
+    """El handle de la tabla en la respuesta del núcleo."""
+    off, end = 20, min(len(reply), struct.unpack_from("=I", reply)[0])
+    while off + 4 <= end:
+        alen, atype = struct.unpack_from("=HH", reply, off)
+        if alen < 4:
+            return None
+        if atype & 0x3FFF == _NFTA_TABLE_HANDLE and alen >= 12 and off + 12 <= end:
+            return struct.unpack_from("!Q", reply, off + 4)[0]
+        off += (alen + 3) & ~3
+    return None
+
+
+def _note_table(handle: int | None) -> None:
+    """Una tabla con otro handle es otra tabla (un handle no se repite), aunque la vuelta de alguien entre dos miradas la
+    dejara puesta: lo que se cargó en la de antes hay que volver a cargarlo."""
+    if handle is None:
+        return
+    before, _tracking["handle"] = _tracking["handle"], handle
+    if before is not None and before != handle:
+        _tracking["epoch"] += 1
+        _tracking["ok_until"] = 0.0
 
 
 def _table_by_netlink() -> bool | None:
@@ -76,6 +101,7 @@ def _table_by_netlink() -> bool | None:
         return None
     kind = struct.unpack("=IHHII", reply[:16])[1]
     if kind == (_NFNL_SUBSYS_NFTABLES << 8) | _NFT_MSG_NEWTABLE:
+        _note_table(_table_handle(reply))
         return True
     if kind == _NLMSG_ERROR and len(reply) >= 20 and struct.unpack("=i", reply[16:20])[0] == -2:  # ENOENT
         return False
@@ -801,6 +827,13 @@ def restore_kernel_blocks(now=None) -> dict | None:
 def _restore_found(flushed: bool, restored: int, missing: int) -> dict:
     """El hallazgo de lo que faltaba en el kernel: un firewall vaciado (reinicio o flush) o elementos que se fueron."""
     if flushed:
+        from arx.modules import tablewatch
+        unit = tablewatch.cause()
+        if unit:   # lo recargó el servicio del firewall del host: ni un reinicio ni alguien
+            return {"sev": "info", "kind": "firewall_reset", "fp_key": f"firewall_reset|{unit}: {restored} de {missing}",
+                    "detail": tr("{unit} reloaded the host firewall, which empties every table: {restored} of {missing} blocks "
+                                 "put back", unit=unit, restored=restored, missing=missing),
+                    "why": tr("reloading the host firewall empties every table, also Arx's: nothing to do")}
         return {"sev": "high", "kind": "firewall_reset",
                 "fp_key": f"firewall_reset|el firewall se vació (reinicio o flush): {restored} de {missing} bloqueos repuestos",
                 "detail": tr("the firewall was emptied (reboot or flush): {restored} of {missing} "
@@ -1127,6 +1160,7 @@ def _nft_setup() -> bool:
     Solo mira SU tabla: mirando todo el firewall, la `chain input` de otra tabla (la que trae la
     configuración por defecto de Debian y Ubuntu) parecía la suya y Arx quedaba sin reglas (B22).
     """
+    _table_by_netlink()   # ¿es la misma tabla que la última vez?
     ruleset = _table_listing()
     if ruleset is None:
         return False
@@ -1141,13 +1175,34 @@ def _nft_setup() -> bool:
             vitals.swallowed("response._nft_setup", _err)
     elif not _needs_size(ruleset) and "table inet arx" in ruleset and _migration_state().exists():
         migrate_block_sets(ruleset)   # S3: retira el aviso de un rechazo que ya no aplica
-    cmds = []
     if "table inet arx" not in ruleset:
-        cmds.append(["nft", "add", "table", "inet", "arx"])
         # La tabla se recrea AQUÍ, la llame quien la llame: con bloqueos activos, restore_kernel_blocks llega antes que
         # ensure_nft_tracking y la volvía a crear sin que nadie supiera que había desaparecido; los sets del perfil
         # (ok, watched2, seen…) faltaban hasta 5 min (doctor-lab tras files-lab, 0.0.9.1)
-        _tracking["epoch"] += 1
+        _tracking.update(epoch=_tracking["epoch"] + 1, handle=None)   # la de ahora se conocerá al mirarla
+    cmds = setup_cmds(ruleset)
+    # El meter de las reglas de antes deja su set (arx_tpp4/6) al quitarlas: mirar «arx_tpp4» en toda la tabla volvía a
+    # lanzar `nft -a list chain` en cada montaje en todo host que venía de 0.1.1.1. Se miran las reglas de input, y el
+    # set que ya no usa ninguna se quita.
+    input_rules = _nft_chain(ruleset, "input")
+    stale = []
+    if "arx_tpp4" in input_rules or "arx_tpp6" in input_rules:
+        cmds += _old_tarpit_rules()
+    else:
+        stale = [["nft", "delete", "set", "inet", "arx", name] for name in ("arx_tpp4", "arx_tpp6")
+                 if f"set {name} " in ruleset]
+    ok = _run_nft_cmds(cmds)
+    if ok and stale:
+        _run_nft_cmds(stale)   # aparte y sin contar: si no se pudiera quitar, el montaje sigue valiendo
+    # 0.1.2 · lim-red (L2-6, L2-7; revisión #1 y #13): lo del propio Arx (marca Y cgroup de su servicio) en cabeza, en
+    # su propio lote (si este núcleo no lo admite, lo demás ya está puesto)
+    ensure_own_exemption(ruleset)
+    return ok
+
+
+def setup_cmds(ruleset: str) -> list[list[str]]:
+    """Lo que le falta a esa tabla para ser la de Arx: con un listado vacío, entera (`tablestate` la compara con la que hay)."""
+    cmds = [] if "table inet arx" in ruleset else [["nft", "add", "table", "inet", "arx"]]
     if "block_tcp" not in ruleset:
         cmds += [["nft", "add", "set", "inet", "arx", "block_tcp",
                   "{", "type", "inet_service;", "flags", "timeout;", "}"],
@@ -1306,23 +1361,7 @@ def _nft_setup() -> bool:
                   "meter", "arx_tpq4", "{", "ip", "saddr", "limit", "rate", "over", "50/second", "}", "drop"],
                  ["nft", "add", "rule", "inet", "arx", "input", "ct", "state", "new", "ip6", "saddr", "@tarpit6",
                   "meter", "arx_tpq6", "{", "ip6", "saddr", "limit", "rate", "over", "50/second", "}", "drop"]]
-    # El meter de las reglas de antes deja su set (arx_tpp4/6) al quitarlas: mirar «arx_tpp4» en toda la tabla volvía a
-    # lanzar `nft -a list chain` en cada montaje en todo host que venía de 0.1.1.1. Se miran las reglas de input, y el
-    # set que ya no usa ninguna se quita.
-    input_rules = _nft_chain(ruleset, "input")
-    stale = []
-    if "arx_tpp4" in input_rules or "arx_tpp6" in input_rules:
-        cmds += _old_tarpit_rules()
-    else:
-        stale = [["nft", "delete", "set", "inet", "arx", name] for name in ("arx_tpp4", "arx_tpp6")
-                 if f"set {name} " in ruleset]
-    ok = _run_nft_cmds(cmds)
-    if ok and stale:
-        _run_nft_cmds(stale)   # aparte y sin contar: si no se pudiera quitar, el montaje sigue valiendo
-    # 0.1.2 · lim-red (L2-6, L2-7; revisión #1 y #13): lo del propio Arx (marca Y cgroup de su servicio) en cabeza, en
-    # su propio lote (si este núcleo no lo admite, lo demás ya está puesto)
-    ensure_own_exemption(ruleset)
-    return ok
+    return cmds
 
 
 def _c2u_empty_in_kernel() -> bool:
@@ -1371,10 +1410,12 @@ def ensure_own_exemption(ruleset: str | None = None, fresh: bool = False) -> boo
     ruleset = _table_listing() if ruleset is None else ruleset
     if ruleset is None:
         return False
-    cgroup = selfnet.own_cgroup()
+    if not ownmark.ran():
+        return True   # la exención es del guardián, que abre los sockets que la llevan: una orden de `arx` no la toca
+    # la regla y el programa que mira lo que exime van juntos: sin él (ownmark), la regla se quita
+    cgroup = selfnet.own_cgroup() if ownmark.active() else None
     present = f"mark 0x{selfnet.OWN_MARK:08x}" in ruleset
-    current = bool(cgroup) and present and f'cgroupv2 level 2 "{cgroup}"' in ruleset
-    if not fresh and (current or (not cgroup and not present)):
+    if not fresh and (selfnet.exempted(ruleset, cgroup) if cgroup else not present):
         # ya está (o no puede estar y no queda nada de antes): sin listar nada. Lo que se inserta en cabeza son
         # aceptaciones o cortes de otros cgroups; CrowdSec va detrás de la exención (revisión #13)
         return True
@@ -1386,7 +1427,9 @@ def ensure_own_exemption(ruleset: str | None = None, fresh: bool = False) -> boo
     except (OSError, subprocess.TimeoutExpired):
         handled = None
     cmds = selfnet.mark_rules(ruleset, cgroup, handled, fresh)
-    return _run_nft_cmds(cmds) if cmds else True
+    ok = _run_nft_cmds(cmds) if cmds else True
+    ownmark.note_rule(ok if cgroup else None)
+    return ok
 
 
 def _old_tarpit_rules() -> list[list[str]]:
@@ -1476,6 +1519,25 @@ def _replace_rules(listing: str, rules: list[tuple[str, str, str]]) -> list[str]
     return script + [rule for _mark, _meter, rule in todo]
 
 
+# (qué la reconoce, su medidor, la regla): por dirección, y por /64
+SSHSLOW_RULES = [(rf"@sshslow{fam}\b", f"arx_ssht{fam}", _sshslow_rule(addr, f"@sshslow{fam}", f"arx_ssht{fam}", f"{addr} saddr"))
+                 for fam, addr in (("4", "ip"), ("6", "ip6"))]
+SSHSLOW_NET_RULES = [(r"@sshslow6n\b", "arx_sshw6", _sshslow_rule("ip6", "@sshslow6n ip6 saddr != @sshslow_ok6n", "arx_sshw6",
+                                                                 "ip6 saddr & ffff:ffff:ffff:ffff::"))]
+
+
+def sshslow_sets(listing: str) -> list[str]:
+    out = [f"add set inet arx sshslow{fam} {{ type ipv{fam}_addr; flags timeout; size {_base.NFT_SET_SIZE}; }}"
+           for fam in ("4", "6") if f"set sshslow{fam} " not in listing]
+    return out if "set sshports " in listing else [*out, "add set inet arx sshports { type inet_service; }"]
+
+
+def sshslow_net_sets(listing: str) -> list[str]:
+    return [f"add set inet arx {name} {{ type ipv6_addr; flags {flags}; size {size}; }}"
+            for name, flags, size in (("sshslow6n", "interval, timeout", _base.NFT_SET_SIZE), ("sshslow_ok6n", "interval", SSHSLOW_OK_MAX))
+            if f"set {name} " not in listing]
+
+
 def _nft_setup_sshslow() -> bool:
     """R1 (revisión de la pista de respuesta): el freno de SSH por origen. Lo que no cabe ya en el techo de bloqueos
     automáticos no se queda sin nada: sus conexiones SSH nuevas pasan por un límite por dirección en el núcleo (un set
@@ -1487,17 +1549,9 @@ def _nft_setup_sshslow() -> bool:
     if listing is None:
         return False
     ports = sorted(p for p in policy.ssh_ports() if isinstance(p, int) and 0 < p < 65536) or [22]
-    script = []
-    for fam in ("4", "6"):
-        if f"set sshslow{fam} " not in listing:
-            script.append(f"add set inet arx sshslow{fam} {{ type ipv{fam}_addr; flags timeout; "
-                          f"size {_base.NFT_SET_SIZE}; }}")
-    if "set sshports " not in listing:
-        script.append("add set inet arx sshports { type inet_service; }")
-    script += ["flush set inet arx sshports", f"add element inet arx sshports {{ {', '.join(map(str, ports))} }}"]
-    rules = _replace_rules(listing, [(rf"@sshslow{fam}\b", f"arx_ssht{fam}",
-                                      _sshslow_rule(addr, f"@sshslow{fam}", f"arx_ssht{fam}", f"{addr} saddr"))
-                                     for fam, addr in (("4", "ip"), ("6", "ip6"))])
+    script = [*sshslow_sets(listing), "flush set inet arx sshports",
+              f"add element inet arx sshports {{ {', '.join(map(str, ports))} }}"]
+    rules = _replace_rules(listing, SSHSLOW_RULES)
     if rules is None:
         return False
     try:
@@ -1550,17 +1604,9 @@ def _nft_setup_sshslow_net() -> bool:
     listing = _table_listing()
     if listing is None:
         return False
-    script = []
-    if "set sshslow6n " not in listing:
-        script.append(f"add set inet arx sshslow6n {{ type ipv6_addr; flags interval, timeout; "
-                      f"size {_base.NFT_SET_SIZE}; }}")
-    if "set sshslow_ok6n " not in listing:
-        script.append(f"add set inet arx sshslow_ok6n {{ type ipv6_addr; flags interval; size {SSHSLOW_OK_MAX}; }}")
     ok = _sshslow_ok6()
-    script += _ok6_script(ok)
-    rules = _replace_rules(listing, [(r"@sshslow6n\b", "arx_sshw6",
-                                      _sshslow_rule("ip6", "@sshslow6n ip6 saddr != @sshslow_ok6n", "arx_sshw6",
-                                                    "ip6 saddr & ffff:ffff:ffff:ffff::"))])
+    script = [*sshslow_net_sets(listing), *_ok6_script(ok)]
+    rules = _replace_rules(listing, SSHSLOW_NET_RULES)
     if rules is None:
         return False
     if "set sshslow_ok6 " in listing:   # el set por dirección de antes (W1), ya sin regla que lo nombre
@@ -1603,8 +1649,10 @@ def _nft_setup_net() -> bool:
     if not _nft_setup():
         return False
     listing = _table_listing()
-    if listing is None:
-        return False
+    return listing is not None and _run_nft_cmds(net_cmds(listing))
+
+
+def net_cmds(listing: str) -> list[list[str]]:
     cmds = []
     if "set block_net4 " not in listing:
         cmds += [["nft", "add", "set", "inet", "arx", "block_net4",
@@ -1615,7 +1663,7 @@ def _nft_setup_net() -> bool:
         if "ip saddr @block_net4" not in _nft_chain(listing, chain):
             cmds += [["nft", "add", "rule", "inet", "arx", chain, "ip", "saddr", "@block_net4", "drop"],
                      ["nft", "add", "rule", "inet", "arx", chain, "ip6", "saddr", "@block_net6", "drop"]]
-    return _run_nft_cmds(cmds)
+    return cmds
 
 
 def _nft_setup_scan() -> bool:
@@ -1639,6 +1687,21 @@ def _nft_setup_scan() -> bool:
     listing = _table_listing()
     if listing is None:
         return False
+    cmds = scan_cmds(listing)
+    if "set pub_ports " not in listing or "set pub_udp " not in listing:
+        netmem._public_synced.update(ports=None)
+    if not _run_nft_cmds(cmds):
+        return False
+    if cmds:   # revisión #11: los puertos públicos en el set ya, no en el barrido siguiente (el set nace vacío)
+        try:
+            netmem.sync_public_ports(config.load_config())
+        except Exception as _err:  # noqa: BLE001 - sin los puertos, el corte sigue siendo solo de lo nuevo
+            vitals.swallowed("response._nft_setup_scan", _err)
+            pass
+    return True
+
+
+def scan_cmds(listing: str) -> list[list[str]]:
     cmds = []
     if "set scan_block4 " not in listing:
         cmds += [["nft", "add", "set", "inet", "arx", "scan_block4", "{", "type", "ipv4_addr;", "flags", "timeout;",
@@ -1648,7 +1711,6 @@ def _nft_setup_scan() -> bool:
     for name in ("pub_ports", "pub_udp"):   # 0.1.2 · lim-red (L2-9, revisión #11): lo nuevo hacia lo público pasa
         if f"set {name} " not in listing:
             cmds.append(["nft", "add", "set", "inet", "arx", name, "{", "type", "inet_service;", "}"])
-            netmem._public_synced.update(ports=None)
     for chain in ("input", "forward"):
         text = _nft_chain(listing, chain)
         if "@scan_block4" in text and "@pub_udp" not in text:
@@ -1673,15 +1735,7 @@ def _nft_setup_scan() -> bool:
                           "udp", "ct", "original", "proto-dst", "!=", "@pub_udp", "ct", "state", "new", "drop"],
                          ["nft", "add", "rule", "inet", "arx", chain, fam, "saddr", f"@{sset}", "meta", "l4proto",
                           "!=", "{", "tcp,", "udp", "}", "ct", "state", "new", "drop"]]
-    if not _run_nft_cmds(cmds):
-        return False
-    if cmds:   # revisión #11: los puertos públicos en el set ya, no en el barrido siguiente (el set nace vacío)
-        try:
-            netmem.sync_public_ports(config.load_config())
-        except Exception as _err:  # noqa: BLE001 - sin los puertos, el corte sigue siendo solo de lo nuevo
-            vitals.swallowed("response._nft_setup_scan", _err)
-            pass
-    return True
+    return cmds
 
 
 def _scan_block(finding: dict, ip: str, fam: int, ttl_min: int) -> tuple[str, dict | None]:

@@ -121,11 +121,12 @@ def ports() -> tuple[int, ...]:
 
 
 def _is_smbd(pid: int) -> bool:
-    from arx.modules import sensors
+    from arx.modules import exeid, sensors
     try:
-        return os.readlink(f"/proc/{pid}/exe") in sensors.SMBD_EXES
+        exe = os.readlink(f"/proc/{pid}/exe")
     except OSError:
         return False
+    return exe in sensors.SMBD_EXES and not exeid.another(pid, exe)
 
 
 def conf_ports(text: str) -> list[int]:
@@ -549,6 +550,9 @@ def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=
     failing_nft = set(fail_hot)
     guest_hot = set(guests(read)) if metered else set()
     probe, shared = _probe_counts(now, probe_fn, read)
+    if probe_fn is None:   # el aviso de un smbd principal que no se admite (smbprobe.main_trust)
+        from arx.modules import smbprobe
+        out += smbprobe.findings()
     fail_hot |= {ip for ip, (recent, _hour) in probe.items() if recent >= FAIL_BURST} | guest_hot
     long_fail = {ip for ip, (_recent, hour) in probe.items() if hour >= FAIL_HOUR_MIN * 2}
     for ip in [k for k, v in _seen.items() if not any(now - t <= VERIFY_WINDOW_S for t in v.values())]:
@@ -907,21 +911,9 @@ def restored(text: str, old) -> str:
 def _write(path: str, text: str) -> None:
     """Escritura atómica con los permisos de siempre; lo que escribe Arx por una propuesta aprobada no es un cambio
     ajeno para la vigilancia de integridad (como el drop-in de sshd)."""
-    tmp = f"{path}.arx-new"
+    from arx.modules import integrity
     st = os.stat(path)
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.chmod(tmp, st.st_mode & 0o7777)
-    try:
-        os.chown(tmp, st.st_uid, st.st_gid)
-    except OSError:
-        pass
-    try:
-        from arx.modules import integrity
-        integrity.register_own(path, text)
-    except Exception:  # noqa: BLE001 - sin poder anotarlo, la vigilancia lo dirá
-        pass
-    os.replace(tmp, path)
+    integrity.place_own(path, text, st.st_mode & 0o7777, (st.st_uid, st.st_gid) if os.geteuid() == 0 else None)
 
 
 def _check(conf: str, run=None) -> bool:
