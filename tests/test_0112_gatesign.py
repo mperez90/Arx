@@ -986,7 +986,9 @@ class TheStopOfTheUnit(unittest.TestCase):
     def check(self, props=None, exe="/usr/bin/python3", argv=None, alive=True, cgroup=True, runs=None, unit=()):
         shown = {"ControlPID": "4321", "SubState": "stop-post", "DropInPaths": "", "ExecStopPost": self.OWN,
                  **(props or {})}
-        with mock.patch("arx.sdbus.show_many", lambda units, ps, path=None: {"arx.service": shown}), \
+        def show_many(units, props, path=None):          # como systemd: solo lo que se le pide
+            return {"arx.service": {k: v for k, v in shown.items() if k in props}}
+        with mock.patch("arx.sdbus.show_many", show_many), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service" if cgroup
                                   else "/user.slice"), \
                 mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, root=None: "/system.slice/arx.service"), \
