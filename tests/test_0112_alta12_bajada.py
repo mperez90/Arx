@@ -75,8 +75,9 @@ class _ThereAndBack(_Held):
 
     def test_back_again_every_account_gets_in_and_no_code_spent_there_counts_twice(self):
         self.go_back()
+        self.now += 90                                                     # unos minutos en la versión anterior
         step = int(self.now // 30)
-        self.spend_there("mperez", step)                                   # gastado en la versión anterior
+        self.spend_there("mperez", step)                                   # gastado allí, después del último del gate
         self.spend_there("luis", 10 ** 12)                                 # imposible: no deja a nadie sin códigos
         self.start()                                                       # la versión de antes otra vez
         self.assertEqual(self.k.accts["secrets"], {n: self.secrets[n] for n in ("mperez", "ana", "luis")})
