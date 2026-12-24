@@ -6105,7 +6105,7 @@ class Keeper:
         if waited >= KDUMP_RELOAD_S:
             return False
         kd = self.__dict__.get("kd")
-        if kd is not None and kd.waiting is not None:
+        if kd is not None and kd.coming():
             return True
         got = sdbus.show_many(kdumpid.UNITS, ("ActiveState",)) or {}
         return any((v or {}).get("ActiveState") in ("activating", "deactivating", "reloading") for v in got.values())
@@ -6131,10 +6131,10 @@ class Keeper:
             out["kdump"] = kd is not None or kdumpid.present()
         return out
 
-    def _kexec_context(self, a: dict, since: float = 0.0) -> dict | None:
+    def _kexec_context(self, a: dict, first: float | None = None) -> dict | None:
         """Lo que el gate sabe de esa carga y el núcleo no: qué comprobó kdumpid, y de quién era la ventana. None para el
-        kernel de volcado descargado sin ventana: lo dice _crash_kernel_gone cuando se ve cómo queda. `since`: cuándo se
-        miró la vez anterior lo que contó el núcleo."""
+        kernel de volcado descargado sin ventana: lo dice _crash_kernel_gone cuando se ve cómo queda. `first`: cuándo lo
+        decidió el núcleo por primera vez, en el reloj de time.monotonic."""
         from arx.modules import kdumpid
         out: dict = {}
         if a["kind"] == "kdump_unload":
@@ -6150,7 +6150,7 @@ class Keeper:
         if a["kind"] != "module" and kd is not None:
             known = kd.explain(int(a["pid"]))
             if a["kind"] == "kdump" and a.get("decision") == "denied" and a.get("unit") in kdumpid.UNITS and \
-                    kd.early(a["unit"], int(a["pid"]), known.get("why_not"), since):
+                    kd.early(a, known.get("why_not"), first):
                 known = {"why_not": "early", "what": ""}
             out = {"kdump_unit": known["unit"], "kdump_exe": known["exe"], "kernel": known["kernel"],
                    "initrd": known["initrd"]} if "unit" in known else known
@@ -6346,10 +6346,8 @@ class Keeper:
                             **({"exe_id": _exe_ident(a["sender"], exe)} if a["sig"] == bpflsm.SECRET_MARK else {})})
             out += _tries_full(self.sec)
         if self.mg is not None or self.kc is not None:
-            since, now = self.__dict__.get("mg_read", 0.0), time.monotonic()
             try:
                 got = self.mg.attempts() if self.mg is not None else []
-                self.mg_read = now
             except OSError:
                 got = []
             try:   # revisión de L1 (#11): lo clavado del linaje, igual que los objetos BPF de Arx
@@ -6360,7 +6358,8 @@ class Keeper:
                 got, self.held_attempts = got + list(getattr(self, "held_attempts", None) or []), []
             for a in got:
                 who = a.get("session_uid") if a.get("session_uid") is not None else a.get("uid")
-                known = self._kexec_context(a, since) if a.get("kind") in ("kexec", "kdump", "kdump_unload", "module") else {}
+                first = a.pop("first", None)
+                known = self._kexec_context(a, first) if a.get("kind") in ("kexec", "kdump", "kdump_unload", "module") else {}
                 row = {"at": time.time(), "action": "kernel_code", **a, **(known or {}), "exe": _asker_exe(a),
                        "comm": a.get("comm") or _comm(a["pid"]), "user": _user(who)}
                 if known is None:

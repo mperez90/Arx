@@ -81,6 +81,8 @@ PROVE_S = 1800.0            # lo que se espera a saber si los paquetes nuevos de
 NOTE_S = 60.0               # recién empezado a mirar
 REFUSED_S = 120.0
 KNOWN_MAX, CONF_MAX, CHAIN_MAX, WRITERS_MAX, EDITIONS_MAX = 32, 400, 24, 256, 4
+EARLY_MAX = 4               # los intentos de su guion en un arranque: kexec, y kexec con la otra llamada
+RETRIES = 60                # y las veces que se vuelve a mirar quién generó un initramfs, si no se pudo saber (cada 5 s)
 HASH_MAX = 1 << 30
 INITRD_NAME = re.compile(r"\.?initr(d|amfs)", re.I)       # al principio de su nombre
 
@@ -282,7 +284,8 @@ def owners_of(paths) -> set[str]:
 
 def trust(ids: dict[str, str], accepted: dict[str, str]) -> tuple[list[str], list[str]]:
     """(los que no son ni de la distribución ni aceptados, los que aún no se saben) de esos paquetes tal como están
-    instalados. Vale lo que Arx comprobó con la firma, lo que ya estaba cuando llegó y lo que aceptó una cuenta."""
+    instalados. Vale lo que Arx comprobó con la firma, lo que ya estaba cuando llegó y lo que aceptó una cuenta. El que
+    Arx no pudo comprobar aún (no tiene su .deb) no se sabe: lo sigue intentando."""
     from arx.modules import pkgseal
     bad, unknown = [], []
     for pkg, now in sorted(ids.items()):
@@ -291,13 +294,22 @@ def trust(ids: dict[str, str], accepted: dict[str, str]) -> tuple[list[str], lis
         rec, valid = pkgseal._judged(pkg)
         rec = rec or {}
         wrong = rec.get("bad") or {}
-        if not valid or (wrong and wrong.get("md5") in (None, now.rpartition(" ")[2])):
+        unsure = wrong.get("kind") == "unverified"
+        if not valid or (wrong and not unsure and wrong.get("md5") in (None, now.rpartition(" ")[2])):
             bad.append(pkg)
-        elif f"{rec.get('ver')} {rec.get('md5') or '?'}" != now or rec.get("lvl") in (None, "pending"):
+        elif unsure or f"{rec.get('ver')} {rec.get('md5') or '?'}" != now or rec.get("lvl") in (None, "pending"):
             unknown.append(pkg)
         elif rec["lvl"] not in ("signed", "launchpad", "tofu", "accepted"):
             bad.append(pkg)
     return bad, unknown
+
+
+def replaced(ids: dict[str, str]) -> bool:
+    """¿Alguno de esos paquetes ya no está como dice? Con dpkg a medias, o sin respuesta, no se sabe: no."""
+    from arx.modules import pkgseal
+    if pkgseal.dpkg_busy() or not pkgseal._status_cached():
+        return False
+    return any(now != ids[p] for p, now in ids_of(ids).items())
 
 
 def edition() -> dict[str, str] | None:
@@ -492,7 +504,10 @@ class Watch:
         self.snap: dict | None = None                     # la configuración al abrirse la ventana
         self.ready = threading.Event()                    # ya reconoce al de kdump, también al que estaba en marcha
         self.ready_at: float | None = None
-        self.retried: int | None = None                   # el kexec por el que ya se reinició su servicio (early)
+        self.early_wait: dict[str, dict] = {}             # el servicio que cargó antes de tiempo, hasta reiniciarlo (early)
+        self.retried: dict[str, int] = {}                 # y el kexec por el que ya se le reinició
+        self.tried: dict[str, int] = {}                   # cuántas de sus cargas se dijeron así
+        self.later: list[dict] = []                       # quien escribió un initramfs, para otra vuelta (_written)
         self.threads: list[threading.Thread] = []
         self.waiting: dict | None = None                  # los paquetes nuevos que corre kdump, hasta comprobar su firma
         self.refused_pkgs: set[str] = set()               # los que no eran de la distribución: --kdump los acepta también
@@ -727,8 +742,11 @@ class Watch:
             except Exception as e:  # noqa: BLE001
                 vitals.swallowed("kdumpid.Watch._work_loop", e)
             if self.ready.is_set():
-                self.wake.wait(5.0 if (self.waiting or {}).get("early") else 30.0)
+                self.wake.wait(5.0 if self.early_wait or self.later else 30.0)
             self.wake.clear()
+            with self.lock:
+                self.jobs.extend(self.later)
+                self.later = []
             while not self.stop_ev.is_set():
                 with self.lock:
                     job = self.jobs.popleft() if self.jobs else None
@@ -745,6 +763,8 @@ class Watch:
                     elif "fd" in job:
                         os.close(job["fd"])
             self._is_ready()
+        for job in self.later:
+            os.close(job["fd"])
 
     def _is_ready(self) -> None:
         if not self.ready.is_set():
@@ -883,7 +903,7 @@ class Watch:
             raise Refused("initrd", initrd)
         if not window:
             self._proved(unit, pid, ids_of(owners_of([p for p, good in ok.items() if good] + [frag, kernel])), box,
-                         entry.get("pkgs"))
+                         entry.get("pkgs"), initrd)
         ed, core = edition(), digest(fds[0])
         mark = _half(core, sha, digest(want["dtb"]) if want["dtb"] else "", want["cmdline"]) + edition_id(ed)
         if core is None:
@@ -896,7 +916,7 @@ class Watch:
                 "ids": [_file_id(fd) for fd in fds], "window": bool(window) or again, "unleased": unleased,
                 "digests": [core, sha] if unleased else [], "mark": mark, "ed": ed}
 
-    def _proved(self, unit: str, pid: int, ids: dict, box: dict, fixed: dict | None = None) -> None:
+    def _proved(self, unit: str, pid: int, ids: dict, box: dict, fixed: dict | None = None, initrd: str = "") -> None:
         """Lo que corre ese kexec es de la distribución, o lo aceptó una cuenta. Lo recién instalado, que Arx aún comprueba,
         queda en `waiting`, y `_follow` reinicia el servicio cuando se sabe. `fixed`: los de cuando se generó el
         initramfs."""
@@ -905,11 +925,14 @@ class Watch:
             if bad:
                 self.refused_pkgs.update(bad)
                 raise Refused("unsigned", " ".join(bad))
+            if unknown and some is fixed and replaced({p: fixed[p] for p in unknown}):
+                raise Refused("old", initrd)
             if unknown:
-                self._wait(unit, pid, ids, fixed)
+                self._wait(unit, pid, ids, fixed, initrd)
 
-    def _wait(self, unit: str, pid: int, pkgs, fixed: dict | None = None):
-        self.waiting = {"unit": unit, "pid": pid, "at": time.monotonic(), "pkgs": sorted(pkgs), "fixed": dict(fixed or {})}
+    def _wait(self, unit: str, pid: int, pkgs, fixed: dict | None = None, initrd: str = ""):
+        self.waiting = {"unit": unit, "pid": pid, "at": time.monotonic(), "pkgs": sorted(pkgs), "fixed": dict(fixed or {}),
+                        "initrd": initrd}
         raise Refused("pending")
 
     def _again(self, unit: str, pid: int, mark: bytes, ed: dict | None, box: dict) -> bytes:
@@ -928,47 +951,100 @@ class Watch:
             raise Refused("unsigned", " ".join(sorted(ed)))
         return mark
 
-    def early(self, unit: str, pid: int, code: str | None, since: float) -> bool:
-        """¿El núcleo negó esa carga de kdump porque aquí aún no se podía comprobar? O pasó antes de estar listo (`since`:
-        cuándo se miró la vez anterior), o no dio tiempo. Ni se acepta ni se da por perdida: `_follow` reinicia su
-        servicio cuando ya se puede, una sola vez, y entonces se comprueba entera."""
-        before = code in (None, "gone") and (self.ready_at is None or self.ready_at > since)
-        if not before and (code != "late" or self.retried not in (None, pid)):
+    def early(self, row: dict, code: str | None, first: float | None) -> bool:
+        """¿El núcleo negó esa carga del servicio de kdump porque aquí aún no se podía comprobar? O fue antes de estar listo
+        (`first`: cuándo la negó por primera vez, en el reloj de time.monotonic), o no dio tiempo. Ni se acepta ni se da
+        por perdida: `_follow` reinicia su servicio cuando ya se puede, una sola vez, y entonces se comprueba entera.
+        Vale para el servicio de la distribución y EARLY_MAX intentos; lo demás se dice como cualquier carga negada."""
+        unit, pid = str(row.get("unit")), int(row["pid"])
+        before = code in (None, "gone") and (self.ready_at is None or (first is not None and first < self.ready_at))
+        if row.get("short") or not (before or (code == "late" and self.retried.get(unit, pid) == pid)):
             return False
-        if self.retried is None and self.waiting is None:
-            self.retried = pid
-            self.waiting = {"unit": unit, "pid": pid, "at": time.monotonic(), "pkgs": [], "fixed": {}, "early": True}
+        self.tried[unit] = self.tried.get(unit, 0) + 1
+        if self.tried[unit] > EARLY_MAX:
+            return False
+        try:
+            why = self._service(unit)
+        except Exception as e:  # noqa: BLE001 - lo pregunta el gate: que se siga sin saber
+            vitals.swallowed("kdumpid.Watch.early", e)
+            why = Refused("late")
+        if why is not None and why.code not in ("late", "state"):
+            return False
+        if unit not in self.retried and (self.waiting or {}).get("unit") != unit:
+            self.retried[unit] = pid
+            self.early_wait[unit] = {"unit": unit, "pid": pid, "at": time.monotonic()}
             self.wake.set()
-        return True
+        return why is None
+
+    def _service(self, unit: str) -> Refused | None:
+        """None si esa unidad es el servicio de kdump de este servidor: cargada, con el fichero de su paquete o con uno de
+        /etc avalado (si aún no se sabe qué hay avalado, vale: se mira otra vez antes de reiniciarla). Si no, por qué."""
+        from arx import sdbus
+        got = sdbus.show(unit, ("LoadState", "FragmentPath"))
+        if got is None:
+            return Refused("late")
+        try:
+            owners_of([str(got.get("FragmentPath") or "")])     # si el sistema de paquetes no contesta, no se sabe
+            frag = self._fragment(got)
+        except Refused as r:
+            return r
+        if not frag:
+            return Refused("unit", unit)
+        if packaged([frag]).get(frag):
+            return None
+        box = self.gate.kdump_box()
+        if box is False:
+            return Refused("state")
+        return Refused("conf", frag) if box and unproven([frag]).get(frag) != (box.get("conf") or {}).get(frag) else None
+
+    def coming(self) -> bool:
+        """¿Va a reiniciar Arx el servicio de kdump en cuanto pueda?"""
+        return any(not w.get("told") for w in (self.waiting, *list(self.early_wait.values())) if w)
 
     def _follow(self) -> None:
         """Lo que no se pudo comprobar todavía: los paquetes recién instalados que corre kdump, hasta saber si son los de la
-        distribución, y lo que cargó antes de que se pudiera mirar (early)."""
-        wait, box = self.waiting, self.gate.kdump_box()
-        if wait is None:
-            return
-        if wait.get("early"):
-            if self.ready.is_set() and (box is False or (box and self.gate.kdump_left() is not None)):
+        distribución, y lo que cargó antes de que se pudiera mirar (early). Pasado PROVE_S se dice, y se sigue mirando."""
+        box = self.gate.kdump_box()
+        for unit, wait in list(self.early_wait.items()):
+            ready = self.ready.is_set() and (box is False or (box and self.gate.kdump_left() is not None))
+            why = self._service(unit) if ready else Refused("late")
+            if why is not None and why.code == "late":
+                self._overdue_wait(wait, "", "late")
+                continue
+            del self.early_wait[unit]
+            if why is None:
                 self._restart(wait)
-            elif time.monotonic() - wait["at"] >= PROVE_S:
-                self.waiting = None
-                self.gate.kdump_unproven(wait["unit"], wait["pid"], "", "late")
-            return
-        if not box:
+            else:
+                self.gate.kdump_unproven(unit, wait["pid"], why.what, why.code)
+        wait = self.waiting
+        if wait is None or not box:
             return
         ed, (bad, unknown) = edition(), trust(ids_of(wait["pkgs"]), box.get("pkgs") or {})
         old = trust(wait["fixed"], box.get("pkgs") or {})
         bad, unknown = bad + old[0], unknown + old[1]
-        if (ed is None or (unknown and not bad)) and time.monotonic() - wait["at"] < PROVE_S:
-            return
-        if ed is None or bad or unknown:
+        if bad:
             self.waiting = None
-            self.gate.kdump_unproven(wait["unit"], wait["pid"], " ".join(bad or unknown or wait["pkgs"]), "unsigned")
+            self.refused_pkgs.update(bad)
+            self.gate.kdump_unproven(wait["unit"], wait["pid"], " ".join(bad), "unsigned")
+        elif old[1] and replaced({p: wait["fixed"][p] for p in old[1]}):
+            self.waiting = None
+            self.gate.kdump_unproven(wait["unit"], wait["pid"], wait.get("initrd") or "", "old")
+        elif ed is None or unknown:
+            if self._overdue_wait(wait, " ".join(unknown or wait["pkgs"]), "unsigned"):
+                self.refused_pkgs.update(unknown)
         else:
+            self.waiting = None
             self._restart(wait)
 
+    def _overdue_wait(self, wait: dict, what: str, why: str) -> bool:
+        """Lleva PROVE_S sin saberse: se dice, una vez."""
+        if wait.get("told") or time.monotonic() - wait["at"] < PROVE_S:
+            return False
+        wait["told"] = True
+        self.gate.kdump_unproven(wait["unit"], wait["pid"], what, why)
+        return True
+
     def _restart(self, wait: dict) -> None:
-        self.waiting = None
         if not self.gate.kdump_restart(wait["unit"]):
             self.gate.kdump_unproven(wait["unit"], wait["pid"], "", "restart")
 
@@ -996,8 +1072,9 @@ class Watch:
         out = {}
         for sha, e in have.items():
             bad, unknown = trust(e.get("pkgs") or {}, box.get("pkgs") or {})
-            if not bad:
-                out[sha] = e if unknown else {k: v for k, v in e.items() if k != "pkgs"}
+            if not bad:                     # `old`: se actualizaron antes de comprobarlos; de esa versión ya no habrá prueba
+                out[sha] = {k: v for k, v in e.items() if k not in ("pkgs", "old")} if not unknown else \
+                    {**e, "old": True} if e.get("old") or replaced({p: e["pkgs"][p] for p in unknown}) else e
         if out != have:
             self.gate.kdump_save({**box, "known": out})
 
@@ -1016,11 +1093,19 @@ class Watch:
             got = sdbus.show(unit, ("LoadState", "MainPID", "ControlPID", "FragmentPath")) or {}
             if got.get("LoadState") == "loaded" and str(links[-1]["pid"]) in (str(got.get("MainPID")),
                                                                              str(got.get("ControlPID"))):
-                frag = str(got.get("FragmentPath") or "")
-                if not packaged([frag]).get(frag) and not frag.startswith("/etc/systemd/system/"):
-                    raise Refused("unitfile", frag)
-                return unit, frag
+                return unit, Watch._fragment(got)
         raise Refused("unit", os.path.basename(links[-1]["exe"]))
+
+    @staticmethod
+    def _fragment(got: dict) -> str:
+        """El fichero de una unidad cargada: el de su paquete, o uno de /etc (si está avalado lo dice _conf_ok). «» si no
+        está cargada."""
+        if got.get("LoadState") != "loaded":
+            return ""
+        frag = str(got.get("FragmentPath") or "")
+        if not packaged([frag]).get(frag) and not frag.startswith("/etc/systemd/system/"):
+            raise Refused("unitfile", frag)
+        return frag
 
     def _box(self, until: float) -> dict:
         """Lo sellado, esperando a que se pueda comprobar (el TPM, al arrancar)."""
@@ -1123,17 +1208,23 @@ class Watch:
             if how == "first":                  # otra vuelta: lo avalado la primera vez es para siempre
                 raise
             pkgs = set()
-        self._seal(conf, known, how, pkgs=ids_of(pkgs | self.refused_pkgs))
+        waiting = set((self.waiting or {}).get("pkgs") or ()) if how == "account" else set()
+        self._seal(conf, known, how, pkgs=ids_of(pkgs | self.refused_pkgs | waiting))
+        if waiting:
+            self.waiting = {**self.waiting, "fixed": {}}       # el initramfs de ahora ya está avalado
         self.refused_pkgs = set()
         return sorted([*conf, *known.values()])
 
     def _written(self, job: dict) -> None:
         """Alguien terminó de escribir un initramfs: si fue la herramienta de la distribución, su huella queda avalada."""
-        links = job.get("chain") or chain(job["pid"])
+        links, tries = job.get("chain") or chain(job["pid"]), job.get("tries", 0)
+        window = job["window"] if tries else self.gate.kdump_window()        # la de cuando lo escribió
         try:
-            pending = self.generated(links, self._box(time.monotonic() + HOLD_S))
+            pending = self.generated(links, self._box(time.monotonic() + (0 if tries else HOLD_S)), window)
         except Refused as r:
             self.last_written = (r.code, r.what)
+            if r.code == "late" and tries < RETRIES:             # no se supo: en otra vuelta, con quien lo escribió
+                self.later.append({**job, "chain": links, "fd": os.dup(job["fd"]), "tries": tries + 1, "window": window})
             return
         fd = os.open(f"/proc/self/fd/{job['fd']}", os.O_RDONLY | os.O_CLOEXEC)
         try:
@@ -1146,13 +1237,12 @@ class Watch:
         finally:
             os.close(fd)
 
-    def generated(self, links: list[dict], box: dict) -> dict[str, str]:
+    def generated(self, links: list[dict], box: dict, window=None) -> dict[str, str]:
         """¿Lo escribió la herramienta de la distribución, sin nada cambiado, y lanzada por quien puede? Refused si no.
-        Devuelve los paquetes suyos que Arx aún comprueba."""
+        `window`: la que había al escribirlo. Devuelve los paquetes suyos que Arx aún comprueba."""
         at = next((i for i, ln in enumerate(links) if os.path.basename(ln["script"] or "") in TOOLS), None)
         if at is None:
             raise Refused("script")
-        window = self.gate.kdump_window()
         conf = self._conf_ok(None, box, window, generators=True)
         ours, by = links[:at + 1], []
         opt = next((a for a in ours[-1]["argv"][1:] if a.startswith("-") and a not in ("-f", "--force", "--norc")), None)

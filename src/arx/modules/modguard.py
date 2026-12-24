@@ -66,8 +66,10 @@ MAX_IDS = 512
 MAX_WINDOWS, MAX_KDUMP = 16, 8
 WINDOW_SLACK_NS = 500_000_000
 UNIT_NAME = 128
-# n, kind|via<<8, decision, uid_gid, cgroup de 2º nivel (user-UID.slice), comm[16], nivel de su cgroup, nombre[128]
-LOG_VALUE = 64 + UNIT_NAME
+# n, kind|via<<8, decision, uid_gid, cgroup de 2º nivel (user-UID.slice), comm[16], nivel de su cgroup, nombre[128] y
+# cuándo fue la primera (bpf_ktime_get_ns)
+LOG_WHEN = 64 + UNIT_NAME
+LOG_VALUE = LOG_WHEN + 8
 STATE_VALUE = 40        # ventana (hasta), enforce, cgroup de user.slice, banderas, ¿puede aún el kdump del arranque?
 UNLOCK_MAX_MIN = 60
 # 0.1.2: el kexec que kdumpid comprobó: hasta cuándo, ¿con la ventana abierta?, y los inodos y dispositivos del kernel y
@@ -349,10 +351,12 @@ def _record(log_fd: int, off: dict) -> list:
     u, at = off.get("unit"), AT_LOG
     return [
         "record",
+        b.call(b.HELPER_KTIME), b.stx_dw(10, 0, at + LOG_WHEN),
         b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
         b.ld_map_fd(1, log_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
         b.mov_imm(1, 1),
         ("jeq_imm", 0, 0, "fresh"),
+        b.ldx_dw(1, 0, LOG_WHEN), b.stx_dw(10, 1, at + LOG_WHEN),
         b.ldx_dw(1, 0, 0), b.add_imm(1, 1),
         "fresh",
         b.stx_dw(10, 1, at),
@@ -361,7 +365,7 @@ def _record(log_fd: int, off: dict) -> list:
         b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, at + 24),
         b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, at + 32),   # la sesión, o la unidad
         b.mov_reg(1, 10), b.add_imm(1, at + 40), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
-        *[b.st_dw(10, at + i, 0) for i in range(56, LOG_VALUE, 8)],
+        *[b.st_dw(10, at + i, 0) for i in range(56, LOG_WHEN, 8)],
         *([] if u is None else [
             b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "unnamed"),
             b.ldx_dw(1, 0, u["cgroups"]), ("jeq_imm", 1, 0, "unnamed"),
@@ -1060,7 +1064,8 @@ class ModGuard:
                         "via": "memory" if (kv >> 8) == 2 else "file", "decision": d,
                         "uid": int(ugid & 0xFFFFFFFF), "session_uid": session_uid(slice_id),
                         "unit": unit, **({"short": True} if short else {}),
-                        **({"typed": self.off.get("kexec") is not None} if (kv & 0xFF) != KIND_MODULE else {}),
+                        **({"typed": self.off.get("kexec") is not None,
+                            "first": struct.unpack_from("<Q", v, LOG_WHEN)[0] / 1e9} if (kv & 0xFF) != KIND_MODULE else {}),
                         # negado con una ventana abierta: quien cargaba no era de su sesión
                         **({"window": "other"} if d == "denied" and self.unlock_until_ns > time.monotonic_ns() else {}),
                         "comm": v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")})
@@ -1311,6 +1316,8 @@ def kdump_why(code: str | None, what: str = "") -> str | None:
                       "then restarts its service"),
         "unsigned": tr("these packages are neither the ones the distribution signed nor accepted: {what}", what=what),
         "early": tr("Arx was still starting; it restarts its service as soon as it can check what it loads"),
+        "old": tr("the crash initramfs {what} was made with packages that were updated before Arx could check them",
+                  what=what),
         "restart": tr("Arx could not have its service restarted"),
         "late": tr("Arx could not finish checking it in time"),
         "gone": tr("it ended before Arx finished checking it"),
@@ -1381,7 +1388,7 @@ def _kexec_finding(e: dict, who: str) -> dict:
             tr("there is none loaded now: if the server panics it will not save a dump")
         changed = e.get("why_not") in ("initrd", "kernel_changed")
         accept = tr(". If that change is yours, add --kdump to accept the files there are now") \
-            if e.get("why_not") in ("initrd", "conf", "state", "unsigned") else ""
+            if e.get("why_not") in ("initrd", "conf", "state", "unsigned", "old") else ""
         return {"sev": "crit" if changed else "info" if e.get("why_not") in ("pending", "early") else "high",
                 "kind": "kernel_code_denied", "target": target,
                 "detail": tr("the kernel refused {who} loading a crash kernel (kdump) from {place}: {why}; {now}", who=who,

@@ -113,6 +113,7 @@ class Dpkg:
         case.patch(pkgseal, "_judged", lambda p: (self.recs.get(p) if self.valid else None, self.valid))
         case.patch(pkgseal, "_status_for", lambda p: {"name": p, "arch": "amd64", "version": self.have[p][0]}
                    if self.have.get(p, ("",))[0] else None)
+        case.patch(pkgseal, "_status_cached", lambda: self.have)
         case.patch(aptchain, "installed_md5sums", lambda name, arch: (self.have[name][1], ""))
 
     def owner(self, path):
@@ -453,7 +454,7 @@ class Judged(Case):
         self.w._follow()
         self.w._follow()                                     # una sola vez
         self.gate.restarts = True
-        return self.gate.restarted, self.gate.unproven, self.w.waiting is None
+        return self.gate.restarted, self.gate.unproven, not self.w.coming()
 
     def test_its_service_restarts_when_the_packages_are_known(self):
         self.dpkg.install("kdump-tools", "2", "signed")
@@ -477,8 +478,77 @@ class Judged(Case):
         self.assertEqual(self.following(), ([], told, True))
         self.gate.box["pkgs"] = {"kexec-tools": self.dpkg.now("kexec-tools")}
         self.assertEqual(self.following(), ([UNIT], [], True))
+        self.dpkg.judge("kexec-tools", "pending", kind="unverified", md5=self.dpkg.now("kexec-tools").split()[1])
+        self.gate.box.pop("pkgs")
+        self.assertEqual(self.following(), ([], [], False))      # Arx no consiguió su .deb: lo sigue intentando
+        self.assertEqual(self.following(ago=kd.PROVE_S + 1), ([], told, True))
+        self.assertIn("kexec-tools", self.w.refused_pkgs)
+        self.dpkg.judge("kexec-tools", "signed")
+        self.w._follow()                                         # se dijo; y al comprobarlo, se reinicia
+        self.assertEqual((self.gate.restarted, self.gate.unproven, self.w.waiting), ([UNIT], told, None))
+        self.dpkg.judge("kexec-tools", "local")
+        self.following()
+        self.assertIsNone(self.w.waiting)                        # el que ya se sabe que no, no se espera
+        self.dpkg.judge("kexec-tools", "signed")
         self.gate.box = None                                 # el estado sin comprobar aún
         self.assertEqual(self.following(), ([], [], False))
+
+    def test_an_initramfs_made_with_packages_that_are_gone(self):
+        """Se actualizaron antes de comprobarlos: de esa versión ya no habrá prueba. Se dice, y no se espera."""
+        sha, now = kd.digest(str(self.initrd)), self.gate.box["known"]
+        self.dpkg.install("dracut", "2")
+        made = {"dracut": self.dpkg.now("dracut")}
+        now[sha] = {"at": 1, "pkgs": made}
+        self.dpkg.install("dracut", "3")
+        for self.dpkg.busy, have, code in (("lock", self.dpkg.have, "pending"), (None, {}, "pending"),
+                                           (None, self.dpkg.have, "old")):
+            self.w.waiting = None
+            with mock.patch("arx.modules.pkgseal._status_cached", lambda have=have: have):
+                self.refused(code, INITRD if code == "old" else None)
+                self.assertIs(self.w.waiting is None, code == "old")
+                self.w._settle_known()
+                self.assertEqual(self.gate.box["known"][sha], {"at": 1, "pkgs": made, **({"old": True} if code == "old" else {})})
+        self.gate.window = ("ana", 1000, 7)
+        self.judge()
+        self.gate.window = None
+        self.dpkg.install("dracut", "2")                         # vuelve la que lo hizo
+        self.refused("pending")
+        self.w._settle_known()
+        self.dpkg.judge("dracut", "signed")
+        self.w._settle_known()
+        self.assertEqual(self.gate.box["known"][sha], {"at": 1})
+        self.judge()
+        self.gate.box["known"][sha] = {"at": 1, "pkgs": made}    # y si pasa mientras se espera
+        self.dpkg.install("dracut", "2")
+        self.dpkg.recs.pop("dracut")
+        self.refused("pending")
+        self.dpkg.install("dracut", "3", "signed")
+        self.w._follow()
+        self.assertEqual((self.gate.unproven, self.w.waiting), ([(UNIT, 30, INITRD, "old")], None))
+
+    def test_a_package_arx_could_not_check_yet(self):
+        """Sin su .deb no se sabe si es el de la distribución: se espera, no se da por malo ni por bueno."""
+        self.dpkg.install("kexec-tools", "9")
+        self.dpkg.judge("kexec-tools", "pending", kind="unverified", md5=self.dpkg.now("kexec-tools").split()[1])
+        self.refused("pending")
+        self.assertEqual(self.w.refused_pkgs, set())
+        for kind in ("mismatch", "tamper", "unsigned"):
+            self.w.waiting = None
+            self.dpkg.judge("kexec-tools", "pending", kind=kind, md5=self.dpkg.now("kexec-tools").split()[1])
+            self.refused("unsigned", "kexec-tools")
+            self.assertIsNone(self.w.waiting)
+
+    def test_an_account_accepts_what_is_still_waiting(self):
+        self.dpkg.install("dash", "9")
+        self.gate.box["known"][kd.digest(str(self.initrd))]["pkgs"] = {"dash": "8 x"}
+        self.dpkg.busy = "lock"
+        self.refused("pending")
+        self.dpkg.busy = None
+        with mock.patch.object(kd.Watch, "current_initrds", lambda w: {kd.digest(str(self.initrd)): INITRD}):
+            self.w.accept()
+        self.w._follow()
+        self.assertEqual((self.gate.restarted, self.gate.unproven, self.w.waiting), ([UNIT], [], None))
+        self.judge()
 
     def test_with_which_version_it_was_loaded(self):
         ed = {"kexec-tools": "1", "kdump-tools": "1"}
@@ -624,67 +694,148 @@ class Judged(Case):
                     self.refused("turn")
                 self.assertEqual(w.call_count, 1)
 
+    def early(self, unit=UNIT, pid=30, code=None, first=0.0, w=None, **kw):
+        return (w or self.w).early({"kind": "kdump", "decision": "denied", "unit": unit, "pid": pid, **kw}, code, first)
+
     def test_kdump_that_loads_later(self):
         """Su carga llegó antes de que se pudiera mirar: negada, nada gastado ni avalado. Cuando se puede, su servicio se
         reinicia una vez y entonces se comprueba entera."""
         box = json.dumps(self.gate.box)
         self.gate.turn = None
-        self.assertTrue(self.w.early(UNIT, 29, None, 0.0))
-        self.assertTrue(self.w.early(UNIT, 28, None, 0.0))       # el otro intento de su guion
+        self.assertTrue(self.early(pid=29))
+        self.assertTrue(self.early(pid=28))                      # el otro intento de su guion
         for _ in range(3):
             self.w._follow()                                     # aún no está listo
         self.w._is_ready()
         self.w._follow()                                         # ni se sabe si queda la vez
         self.assertEqual((self.gate.restarted, self.gate.unproven, self.gate.done), ([], [], 0))
         self.assertEqual(json.dumps(self.gate.box), box)
-        self.assertEqual(self.w.waiting["pid"], 29)
+        self.assertEqual(self.w.early_wait[UNIT]["pid"], 29)
+        self.assertTrue(self.w.coming())
         self.gate.turn = True
         self.w._follow()
         self.w._follow()
-        self.assertEqual((self.gate.restarted, self.gate.unproven, self.w.waiting), ([UNIT], [], None))
+        self.assertEqual((self.gate.restarted, self.gate.unproven, self.w.early_wait), ([UNIT], [], {}))
+        self.assertFalse(self.w.coming())
         self.assertFalse(self.judge()["window"])                 # la que lanza su servicio
         self.dpkg.install("kexec-tools", "9", "local")           # y no más de lo que pasaría a cualquier otra hora
         self.dpkg.files["/usr/sbin/kexec"] = "kexec-tools"
         self.refused("unsigned", "kexec-tools")
 
     def test_what_is_early(self):
-        for ready, since, code, got in ((None, 0.0, None, True), (None, 9.0, "gone", True), (5.0, 4.0, None, True),
+        for ready, first, code, got in ((None, 0.0, None, True), (None, 9.0, "gone", True), (5.0, 4.0, None, True),
+                                        (None, None, None, True), (5.0, None, None, False),
                                         (5.0, 5.0, None, False), (5.0, 6.0, "gone", False), (5.0, 6.0, "late", True),
                                         (None, 0.0, "conf", False), (5.0, 4.0, "unsigned", False), (5.0, 4.0, "state", False)):
             w = kd.Watch(self.gate)
             w.ready_at = ready
-            self.assertIs(w.early(UNIT, 30, code, since), got)
-            self.assertEqual((w.waiting is not None, w.retried, w.wake.is_set()), (got, 30 if got else None, got))
+            self.assertIs(self.early(code=code, first=first, w=w), got)
+            self.assertEqual((list(w.early_wait), w.retried, w.wake.is_set()),
+                             (([UNIT], {UNIT: 30}, True) if got else ([], {}, False)))
         w = kd.Watch(self.gate)
         w.ready_at = 1.0
-        self.assertTrue(w.early(UNIT, 30, "late", 2.0))
-        w.waiting = None
-        self.assertTrue(w.early(UNIT, 30, "late", 2.0))          # el mismo, que lo intenta de otra manera
-        self.assertFalse(w.early(UNIT, 31, "late", 2.0))         # tampoco la segunda vez: se avisa
-        self.assertIsNone(w.waiting)
+        self.assertTrue(self.early(code="late", w=w))
+        w.early_wait = {}
+        self.assertTrue(self.early(code="late", w=w))            # el mismo, que lo intenta de otra manera
+        self.assertFalse(self.early(pid=31, code="late", w=w))   # tampoco la segunda vez: se avisa
+        self.assertEqual(w.early_wait, {})
         w = kd.Watch(self.gate)
         w.waiting = pending = {"unit": UNIT, "pid": 5, "at": 0.0, "pkgs": ["p"], "fixed": {}}
-        self.assertTrue(w.early(UNIT, 30, None, 0.0))            # ya se va a reiniciar, cuando se sepa lo de sus paquetes
-        self.assertIs(w.waiting, pending)
+        self.assertTrue(self.early(w=w))                         # ya se va a reiniciar, cuando se sepa lo de sus paquetes
+        self.assertEqual((w.waiting, w.early_wait), (pending, {}))
+
+    def test_only_a_few_tries_of_the_service(self):
+        got = [self.early(pid=pid) for pid in range(40, 40 + kd.EARLY_MAX + 2)]
+        self.assertEqual(got, [True] * kd.EARLY_MAX + [False] * 2)
+        self.assertEqual(self.w.early_wait[UNIT]["pid"], 40)     # y se reinicia igual, una vez
+
+    def test_only_the_service_of_this_server(self):
+        """La unidad que carga: la instalada, con el fichero de su paquete o uno avalado."""
+        other, etc = "kdump.service", f"/etc/systemd/system/{UNIT}"
+        loaded = {"LoadState": "loaded", "FragmentPath": FRAG}
+        for shown, box, changed, short, unpacked, got, waits in (
+                (loaded, {"v": 1}, {}, False, (), True, True), (loaded, {"v": 1}, {}, True, (), False, False),
+                ({"LoadState": "not-found", "FragmentPath": ""}, {"v": 1}, {}, False, ("",), False, False),
+                ({}, {"v": 1}, {}, False, ("",), False, False), (None, {"v": 1}, {}, False, (), False, True),
+                ({**loaded, "FragmentPath": "/run/x"}, {"v": 1}, {}, False, ("/run/x",), False, False),
+                ({**loaded, "FragmentPath": etc}, {"v": 1, "conf": {etc: "d"}}, {etc: "d"}, False, (etc,), True, True),
+                ({**loaded, "FragmentPath": etc}, {"v": 1, "conf": {etc: "d"}}, {etc: "e"}, False, (etc,), False, False),
+                ({**loaded, "FragmentPath": etc}, {"v": 1}, {etc: "d"}, False, (etc,), False, False),
+                ({**loaded, "FragmentPath": etc}, None, {etc: "d"}, False, (etc,), True, True),
+                ({**loaded, "FragmentPath": etc}, False, {etc: "d"}, False, (etc,), False, True)):
+            with self.subTest(shown=shown, box=box, changed=changed, short=short):
+                self.units, self.unpacked, self.changed = {UNIT: shown}, set(unpacked), changed
+                w = kd.Watch(self.gate)
+                self.gate.box = box
+                self.assertIs(self.early(w=w, **({"short": True} if short else {})), got)
+                self.assertEqual(bool(w.early_wait), waits)
+        self.units, self.unpacked, self.changed, self.gate.box = {UNIT: loaded}, {""}, {}, {"v": 1}
+        w = kd.Watch(self.gate)                                  # otra con un nombre parecido no gasta la vez de la suya
+        self.assertFalse(self.early(other, 40, w=w))
+        self.assertFalse(self.early(other, 41, w=w, short=True))
+        self.assertTrue(self.early(UNIT, 30, w=w))
+        w._is_ready()
+        w._follow()
+        self.assertEqual(self.gate.restarted, [UNIT])
+
+    def test_two_services_each_its_turn(self):
+        self.units["kdump.service"] = {"LoadState": "loaded", "FragmentPath": "/usr/lib/systemd/system/kdump.service"}
+        for unit, pid in (("kdump.service", 40), (UNIT, 30)):
+            self.assertTrue(self.early(unit, pid))
+        self.w._is_ready()
+        self.w._follow()
+        self.assertEqual(sorted(self.gate.restarted), sorted(["kdump.service", UNIT]))
+
+    def test_without_the_package_system_or_systemd_it_is_not_known(self):
+        from arx.modules import pkgdb, provenance
+        with mock.patch.object(pkgdb, "owners", side_effect=provenance.NoAnswer("x")), \
+                mock.patch.object(kd, "packaged", lambda paths: dict.fromkeys(paths, False)):
+            self.assertFalse(self.early())                       # se dice como cualquier otra
+        with mock.patch.object(kd, "packaged", side_effect=ValueError("x")), \
+                mock.patch.object(kd.vitals, "swallowed") as said:
+            self.assertFalse(self.early(pid=31))
+            said.assert_called_once()
+        self.w._is_ready()
+        self.w._follow()
+        self.assertEqual(self.gate.restarted, [UNIT])            # y se reinicia en cuanto se sabe
 
     def test_early_and_then(self):
-        for box, turn, ago, takes, restarted, unproven, left in (
-                ({"v": 1}, True, 0, True, [UNIT], [], False), ({"v": 1}, False, 0, True, [UNIT], [], False),
-                (False, None, 0, True, [UNIT], [], False), (None, True, 0, True, [], [], True), ({}, True, 0, True, [], [], True),
-                ({"v": 1}, None, 0, True, [], [], True),
-                (None, True, kd.PROVE_S + 1, True, [], [(UNIT, 30, "", "late")], False),
-                ({"v": 1}, True, 0, False, [UNIT], [(UNIT, 30, "", "restart")], False)):
-            gate = Gate(box=box, turn=turn)
-            gate.box, gate.restarts = box, takes
-            w = kd.Watch(gate)
-            w.early(UNIT, 30, None, 0.0)
-            w.waiting["at"] -= ago
-            if not ago:
-                w._follow()                                      # aún no está listo: no se pide nada
-                self.assertEqual((gate.restarted, w.waiting is not None), ([], True))
-            w._is_ready()
-            w._follow()
-            self.assertEqual((gate.restarted, gate.unproven, w.waiting is not None), (restarted, unproven, left))
+        etc = f"/etc/systemd/system/{UNIT}"
+        for box, turn, ago, takes, frag, restarted, unproven, left in (
+                ({"v": 1}, True, 0, True, FRAG, [UNIT], [], False), ({"v": 1}, False, 0, True, FRAG, [UNIT], [], False),
+                (False, None, 0, True, FRAG, [UNIT], [], False), (None, True, 0, True, FRAG, [], [], True),
+                ({}, True, 0, True, FRAG, [], [], True), ({"v": 1}, None, 0, True, FRAG, [], [], True),
+                (None, True, kd.PROVE_S + 1, True, FRAG, [], [(UNIT, 30, "", "late")], True),
+                ({"v": 1}, True, 0, False, FRAG, [UNIT], [(UNIT, 30, "", "restart")], False),
+                ({"v": 1}, True, 0, True, etc, [], [(UNIT, 30, etc, "conf")], False),
+                (False, True, 0, True, etc, [], [(UNIT, 30, "", "state")], False),
+                ({"v": 1}, True, 0, True, "/run/x", [], [(UNIT, 30, "/run/x", "unitfile")], False),
+                ({"v": 1}, True, 0, True, None, [], [], True)):
+            with self.subTest(box=box, turn=turn, ago=ago, takes=takes, frag=frag):
+                gate = Gate(box=box, turn=turn)
+                gate.box, gate.restarts, self.unpacked = box, takes, {etc, "/run/x"}
+                w = kd.Watch(gate)
+                self.units[UNIT]["FragmentPath"] = FRAG
+                self.early(w=w)
+                w.early_wait[UNIT]["at"] -= ago
+                if not ago:
+                    w._follow()                                  # aún no está listo: no se pide nada
+                    self.assertEqual((gate.restarted, w.coming()), ([], True))
+                w._is_ready()
+                self.changed = {etc: "d"}
+                with mock.patch.dict(self.units, {UNIT: frag and {"LoadState": "loaded", "FragmentPath": frag}}):
+                    for _ in range(3):
+                        w._follow()
+                self.assertEqual((gate.restarted, gate.unproven, bool(w.early_wait)), (restarted, unproven, left))
+                self.assertIs(w.coming(), left and not ago)
+        gate.box, w = None, kd.Watch(gate)                       # se dijo que no daba tiempo; cuando se puede, se reinicia
+        self.early(w=w)
+        w._is_ready()
+        w.early_wait[UNIT]["at"] -= kd.PROVE_S + 1
+        w._follow()
+        gate.box = {"v": 1}
+        w._follow()
+        self.assertEqual((gate.unproven[-1:], gate.restarted), ([(UNIT, 30, "", "late")], [UNIT]))
 
     def load(self, held=True):
         key = (30, 300)
@@ -774,7 +925,7 @@ class Generated(Case):
 
     def ok(self, links):
         try:
-            self.w.generated(links, self.gate.box)
+            self.w.generated(links, self.gate.box, self.gate.window)
             return True
         except kd.Refused as r:
             return r.code
@@ -832,7 +983,7 @@ class Generated(Case):
                 self.dpkg.judge(pkg, "signed")
         self.dpkg.install("dracut", "3", "local")
         self.gate.window = ("ana", 1000, 7)                                        # el de la ventana, con lo suyo
-        self.assertEqual(self.w.generated(self.by_hand(), self.gate.box), {})
+        self.assertEqual(self.w.generated(self.by_hand(), self.gate.box, self.gate.window), {})
         self.assertEqual(self.ok(self.by_unit()), "unsigned")
 
     def written(self, nth=1, links=None, lease=True):
@@ -864,6 +1015,29 @@ class Generated(Case):
 
     def test_its_digest_is_sealed(self):
         self.assertTrue(self.written())
+
+    def test_while_the_package_system_does_not_answer(self):
+        """Quién lo generó se mira otra vez, con la ventana que había al escribirlo."""
+        self.patch(kd, "HOLD_S", 0.0)
+        with mock.patch.object(kd, "owners_of", side_effect=kd.Refused("late")):
+            self.assertFalse(self.written())
+            job, = self.w.later
+            self.w.later = []
+            self.w._written(job)                                 # y otra
+            job, = self.w.later
+            self.w.later = []
+            self.w._written({**job, "tries": kd.RETRIES})
+            self.assertEqual(self.w.later, [])
+        self.assertEqual(job["tries"], 2)
+        self.w._written(job)
+        self.assertEqual([e["path"] for e in self.gate.box["known"].values()], [str(self.d / "initrd.img-x")])
+        self.gate.box["known"] = {}
+        self.gate.box, box = None, self.gate.box                 # el estado aún no se sabe; lo hizo a mano una sesión
+        self.assertRaises(TypeError, self.written, links=self.by_hand())
+        job, = self.w.later
+        self.w.later, self.gate.box, self.gate.window = [], box, ("ana", 1000, 7)
+        self.w._written(job)
+        self.assertEqual((box["known"], self.w.later), ({}, []))  # la ventana es de después
 
     def test_what_is_still_being_checked_goes_with_it(self):
         self.dpkg.install("dracut", "2")
@@ -1004,6 +1178,25 @@ class Reader(Case):
         self.assertTrue(self.w.ready.is_set())
         self.assertGreater(self.w.ready_at, 0)
         self.assertEqual(self.w.held, {})
+
+    def test_what_waits_for_another_round(self):
+        """Lo que no se supo vuelve a la cola en la vuelta siguiente, sin dormir de más; al parar, su descriptor se suelta."""
+        closed, seen, waits = [], [], []
+        self.patch(kd.os, "listdir", lambda p: [])
+        self.patch(kd.os, "close", closed.append)
+        for name in ("_mark_all", "refresh_exes", "_adopt_first", "_note_edition", "_settle_known", "_follow"):
+            self.patch(self.w, name, lambda: None)
+        self.patch(self.w, "wake", mock.Mock(wait=waits.append))
+        self.w.later = [{"op": "written", "fd": 7, "n": 0}]
+
+        def written(job):
+            seen.append(job["n"])
+            self.w.later.append({**job, "fd": job["fd"] + 1, "n": job["n"] + 1})
+            if job["n"] == 1:
+                self.w.stop_ev.set()
+        self.patch(self.w, "_written", written)
+        self.w._work_loop()
+        self.assertEqual((seen, waits, closed), ([0, 1], [5.0], [7, 8, 9]))
 
     def test_ready_before_waiting_for_it_to_end(self):
         w, seen = self.w, []
@@ -1268,13 +1461,13 @@ class Keeper(Case):
             self.assertEqual(len(self.gone(busy, seen=seen, unit="failed")), 1)
             self.assertEqual(len(self.gone(busy, seen=seen, unit=None)), 1)
         for seen in ({"pid": 40, "unit": None, "session_uid": 1000}, {"pid": 40, "unit": "cron.service"}):
-            for kd_ in (None, mock.Mock(waiting={"unit": UNIT})):
+            for kd_ in (None, mock.Mock(coming=lambda: True)):
                 self.assertEqual(len(self.gone(busy, seen=seen, unit="activating", kd_=kd_)), 1)
         for seen in (who, None):
-            waits = mock.Mock(waiting={"unit": UNIT})
+            waits = mock.Mock(coming=lambda: True)
             self.assertEqual(self.gone(busy, seen=seen, kd_=waits), [])
             self.assertEqual(len(self.gone(busy, seen=seen, kd_=waits, step=selfprotect.KDUMP_RELOAD_S)), 1)
-        self.assertEqual(len(self.gone(busy, seen=who, kd_=mock.Mock(waiting=None))), 1)
+        self.assertEqual(len(self.gone(busy, seen=who, kd_=mock.Mock(coming=lambda: False))), 1)
 
     def test_what_the_gate_adds_to_what_the_kernel_saw(self):
         k = self.keeper(kd=mock.Mock(explain=lambda pid: {"why_not": "late", "what": ""} if pid == 5 else
@@ -1354,34 +1547,28 @@ class Keeper(Case):
     def test_a_load_that_nobody_could_check_yet(self):
         w = kd.Watch(mock.Mock())
         w.explain = lambda pid: dict(known)
+        w._service = lambda unit: None
         k = self.keeper(kd=w)
         e = {"kind": "kdump", "decision": "denied", "pid": 7, "unit": UNIT}
         early = {"why_not": "early", "what": ""}
-        for known, since, row, got in (({}, 5.0, e, early), ({"why_not": "gone", "what": ""}, 5.0, e, early),
-                                       ({}, 5.0, {**e, "unit": "otra.service"}, {}), ({}, 5.0, {**e, "unit": None}, {}),
-                                       ({}, 5.0, {**e, "decision": "verified"}, {}), ({}, 5.0, {**e, "kind": "kexec"}, {}),
-                                       ({"why_not": "conf", "what": "/c"}, 5.0, e, {"why_not": "conf", "what": "/c"})):
+        for known, row, got in (({}, e, early), ({"why_not": "gone", "what": ""}, e, early),
+                                ({}, {**e, "unit": "otra.service"}, {}), ({}, {**e, "unit": None}, {}),
+                                ({}, {**e, "short": True}, {}),
+                                ({}, {**e, "decision": "verified"}, {}), ({}, {**e, "kind": "kexec"}, {}),
+                                ({"why_not": "conf", "what": "/c"}, e, {"why_not": "conf", "what": "/c"})):
             for at in (None, 6.0):
-                w.ready_at = at
-                self.assertEqual(k._kexec_context(row, since), got)
+                w.ready_at, w.tried = at, {}
+                self.assertEqual(k._kexec_context(row, 5.0), got)
         known = {}
-        self.assertEqual(k._kexec_context(e, 6.5), {})                   # ya estaba listo la vez anterior que se miró
-        self.assertEqual(k._kexec_context(e), early)                     # la primera vez que se mira
+        self.assertEqual(k._kexec_context(e, 6.5), {})                   # la negó cuando ya estaba listo
 
-    def test_since_when_it_looks(self):
-        """Cada vuelta mira lo que contó el núcleo desde la anterior."""
-        seen, clock = [], [50.0]
-        tries = mock.Mock(side_effect=lambda: [{"kind": "kdump", "pid": 1, "comm": "kexec", "uid": 0}])
-        k = self.keeper(mg=mock.Mock(attempts=tries), kc=None, sg=None)
-        k._kexec_context = lambda a, since: seen.append(since) or {}
-        with mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
-            for clock[0] in (50.0, 52.0, 54.0):
-                k.poll()
-            tries.side_effect, clock[0], ok = OSError(1, "x"), 56.0, tries.side_effect
-            k.poll()                                                     # no se pudo leer: sigue contando desde la última
-            tries.side_effect, clock[0] = ok, 58.0
-            k.poll()
-        self.assertEqual(seen, [0.0, 50.0, 52.0, 54.0])
+    def test_when_the_kernel_decided(self):
+        """El gate lo usa y no lo deja en el registro."""
+        seen, row = [], {"kind": "kdump", "pid": 1, "comm": "kexec", "uid": 0, "first": 7.5}
+        k = self.keeper(mg=mock.Mock(attempts=lambda: [dict(row)]), kc=None, sg=None)
+        k._kexec_context = lambda a, first: seen.append((first, "first" in a)) or {}
+        out = k.poll()
+        self.assertEqual((seen, ["first" in e for e in out]), ([(7.5, False)], [False]))
 
     def test_the_kernel_knows_the_kexec_of_the_package_before_it_loads(self):
         mg = mock.Mock(exe_keys=set())
