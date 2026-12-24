@@ -4345,9 +4345,11 @@ def threads_vigil(stop: threading.Event, exit_=os._exit, sleep=time.sleep, now=t
             if seen is None or seen[0] is not t:
                 seen = dead[name] = (t, t_now)
             if (name in VIGIL_NOW or t_now - seen[1] >= WATCHDOG_PING_S) and not stop.is_set():
-                print(tr("⚠ gate: its thread \"{name}\" died: the gate leaves and systemd starts it again", name=name),
-                      flush=True)
-                exit_(THREAD_EXIT)
+                try:
+                    print(tr("⚠ gate: its thread \"{name}\" died: the gate leaves and systemd starts it again", name=name),
+                          flush=True)
+                finally:                      # sin poder escribirlo (el diario caído, el disco lleno), también se va
+                    exit_(THREAD_EXIT)
                 return
         sleep(VIGIL_EVERY_S)
 

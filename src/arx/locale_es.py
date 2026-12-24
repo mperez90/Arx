@@ -5895,7 +5895,7 @@ ES = {
     'more than {n} files: the rest is not in this version':
         'más de {n} ficheros: el resto no está en esta versión',
     'what the copies already take up could not be counted: no new version':
-        'no se pudo contar lo que ya ocupan las copias: sin versión nueva',
+        'lo que ya ocupan las copias no se pudo contar: sin versión nueva',
     "{n} folder(s) not walked (too many or unreadable): what is inside them is not in this version":
         "{n} carpeta(s) sin recorrer (demasiadas o ilegibles): lo que tienen dentro no está en esta versión",
     'the encryptor is still running: contain it first (arx authorize) or stop it':
