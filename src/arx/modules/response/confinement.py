@@ -5,6 +5,7 @@ import ipaddress
 import os
 import re
 import signal
+import stat
 import subprocess
 import time
 
@@ -13,6 +14,8 @@ from arx.i18n import tr
 from arx.modules import procid, recon, vitals
 from arx.modules.response import _base, actuators, blocking, freezer, intents, nft, policy
 from arx.textio import textlines
+
+CGROUP_FS = "/sys/fs/cgroup"
 
 
 # ── confinamiento (decisión E): el programa sigue, pero no sale a la red ──────
@@ -260,7 +263,8 @@ _UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/generator", "/run/systemd/gen
 
 def _ssh_templates() -> list[str]:
     """Las plantillas de sshd por conexión de este host (socket con Accept=yes; el generador de ssh de systemd)."""
-    return [t for t in _SSH_TEMPLATES if os.path.isdir(f"/sys/fs/cgroup/system.slice/system-{t}.slice")
+    from arx.modules import selfprotect
+    return [t for t in _SSH_TEMPLATES if selfprotect._cg_isdir(f"{CGROUP_FS}/system.slice/system-{t}.slice")
             or any(os.path.exists(os.path.join(d, f"{t}@.service")) for d in _UNIT_DIRS)]
 
 
@@ -492,8 +496,9 @@ def _nft_setup_confine() -> bool:
 
 
 def _can_confine() -> bool:
+    from arx.modules import selfprotect
     return (_base._is_linux_root() and nft._nft_available() and bool(runcmd.tool("busctl"))
-            and os.path.exists("/sys/fs/cgroup/cgroup.controllers") and _nft_setup_confine())
+            and selfprotect._cg_exists(f"{CGROUP_FS}/cgroup.controllers") and _nft_setup_confine())
 
 
 def _cgroup_of(pid: int) -> str | None:
@@ -861,6 +866,7 @@ def _merge_into(fp, tool: str, exe: str, part: dict) -> bool:
 def _restore_confinements(report: dict | None = None) -> int:
     """Tras un reinicio o un `flush`, los confinamientos vuelven: no caducan. En `report["failed"]` cuenta lo que no
     se pudo comprobar o reponer (entonces no se da el estado por bueno)."""
+    from arx.modules import selfprotect
     restored = 0
     report = report if report is not None else {}
     report.setdefault("failed", 0)
@@ -875,7 +881,13 @@ def _restore_confinements(report: dict | None = None) -> int:
                     or not _CGROUP_PATH_RE.match(path) or ".." in path:
                 continue   # 03-H13: lo que va a nft, validado también al reponer (el registro se puede editar)
             asked.add((path, set_name))
-            if not os.path.isdir(f"/sys/fs/cgroup/{path}"):
+            try:   # desde la copia del árbol: un cgroup tapado por un montaje no se queda sin su confinamiento
+                if not stat.S_ISDIR(selfprotect._cg_stat(f"{CGROUP_FS}/{path}").st_mode):
+                    continue
+            except selfprotect.NoTree:
+                report["failed"] += 1   # sin poder mirarlo no se da por parado (cg_tree_findings lo dice)
+                continue
+            except OSError:
                 continue  # el servicio está parado o el proceso ya no existe
             try:
                 there = runcmd.run(["nft", "get", "element", "inet", "arx", set_name,
@@ -892,8 +904,8 @@ def _restore_confinements(report: dict | None = None) -> int:
                 if entry.get("unit") and isinstance(entry.get("allow"), list):
                     _pin_allow(str(entry["unit"]), path, _valid_allow(entry["allow"]))
         for e in revert.get("templates") or []:  # las conexiones por instancia: el slice, si ya existe
-            if isinstance(e, dict) and e.get("template") in _SSH_TEMPLATES and os.path.isdir(
-                    f"/sys/fs/cgroup/system.slice/system-{e['template']}.slice"):
+            if isinstance(e, dict) and e.get("template") in _SSH_TEMPLATES and selfprotect._cg_isdir(
+                    f"{CGROUP_FS}/system.slice/system-{e['template']}.slice"):
                 path = f"system.slice/system-{e['template']}.slice"
                 for name, elements in _allow_elements(path, _valid_allow(e.get("allow"))).items():
                     runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {elements} }}"],

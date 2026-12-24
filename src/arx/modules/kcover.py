@@ -802,13 +802,14 @@ def _units_matching(pattern: str, sys_cgroup: str = "/sys/fs/cgroup", unit_dirs=
     import fnmatch
     if "." not in pattern.rsplit("/", 1)[-1]:
         pattern += ".service"
+    from arx.modules import selfprotect
     names: set[str] = set()
     for base in (os.path.join(sys_cgroup, "system.slice"),):
-        try:
-            for e in os.scandir(base):
-                names.add(e.name)
-                if e.name.endswith(".slice") and e.is_dir(follow_symlinks=False):
-                    names.update(x.name for x in os.scandir(e.path))
+        try:   # desde la copia del árbol: un montaje encima no esconde ninguna unidad en marcha
+            for name, isdir in selfprotect._cg_list(base):
+                names.add(name)
+                if name.endswith(".slice") and isdir:
+                    names.update(n for n, _d in selfprotect._cg_list(os.path.join(base, name)))
         except OSError:
             pass
     for d in unit_dirs or ("/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system",

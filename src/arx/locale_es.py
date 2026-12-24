@@ -5441,6 +5441,26 @@ ES = {
         'no se encontró su montaje',
     'no backend':
         'sin manera de guardar versiones',
+    "Arx's guardian cannot open the cgroup tree of this server ({why}): what it reads from it (containers, service profiles, hidden processes, maintenance, pressure, confinements) is not looked at by its path":
+        "el guardián de Arx no puede abrir el árbol de cgroups de este servidor ({why}): lo que lee de él (contenedores, perfiles de servicios, procesos escondidos, mantenimiento, presión, confinamientos) no se mira por su ruta",
+    "it is read from a copy of the tree checked to be cgroup2 and PID 1's, never by its path. Look at:  findmnt -R /sys/fs/cgroup":
+        "se lee de una copia del árbol comprobada (cgroup2 y la de PID 1), nunca por su ruta. Mira:  findmnt -R /sys/fs/cgroup",
+    'the cgroup tree could not be opened ({why}): processes are not compared with their cgroups':
+        'no se pudo abrir el árbol de cgroups ({why}): los procesos no se comparan con sus cgroups',
+    'hidden processes are found by comparing /proc with the cgroups, read from a checked copy of the tree, never by its path':
+        'los procesos escondidos se encuentran comparando /proc con los cgroups, leídos de una copia comprobada del árbol, nunca por su ruta',
+    'the maintenance scope {scope} could not be looked at ({why}): it is stopped whole':
+        'no se pudo mirar el scope de mantenimiento {scope} ({why}): se para entero',
+    'what is left in it is read from a checked copy of the cgroup tree, never by its path':
+        'lo que queda en él se lee de una copia comprobada del árbol de cgroups, nunca por su ruta',
+    'the cgroup tree could not be opened ({why}): {unit} is not slowed down':
+        'no se pudo abrir el árbol de cgroups ({why}): {unit} no se frena',
+    'without a checked copy of the cgroup tree, hidden processes are not looked for':
+        'sin una copia comprobada del árbol de cgroups, no se buscan procesos escondidos',
+    "{n} file(s) of the cgroup of Arx's relay could not be put in its set: they are not guarded":
+        "{n} fichero(s) del cgroup del relevo de Arx no se pudieron meter en su conjunto: no están guardados",
+    'they are found in a checked copy of the cgroup tree, never by its path. Look at:  journalctl -u arx-gate-relay':
+        'se buscan en una copia comprobada del árbol de cgroups, nunca por su ruta. Mira:  journalctl -u arx-gate-relay',
     'nothing fits the copies budget ({gb} GB)':
         'nada cabe en el presupuesto de copias ({gb} GB)',
     '{n} file(s) left out (budget, size or count)':

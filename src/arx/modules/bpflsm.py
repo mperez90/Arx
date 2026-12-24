@@ -764,7 +764,7 @@ def cgroup_id(path: str) -> int | None:
     ruta no cambia cuál es."""
     from arx.modules import selfprotect
     try:
-        return selfprotect._cg_stat(os.path.join(CGROUP_ROOT, path.strip("/"))).st_ino
+        return selfprotect._cg_stat(os.path.join(CGROUP_ROOT, path.strip("/")), ns=False).st_ino
     except OSError:
         return None
 

@@ -265,23 +265,27 @@ def _getdents64(path: str) -> list[str] | None:
 
 def cgroup_pids(root: str = CGROUP_ROOT, limit: int = 20000) -> set[int]:
     """Los pids de todos los cgroups (cgroup.procs, leído con read(): otro iterador del kernel que getdents de
-    /proc)."""
+    /proc). Desde la copia del árbol (selfprotect._cg_view): un cgroup.procs tapado por un montaje no esconde a nadie.
+    None sin raíz (cg_tree_why dice por qué)."""
+    from arx.modules import selfprotect
     out: set[int] = set()
-    stack = [root]
-    seen = 0
-    while stack and seen < limit:
-        d = stack.pop()
-        seen += 1
-        for line in _read(f"{d}/cgroup.procs", 4 << 20).split():
-            if line.isdigit():
-                out.add(int(line))
-        try:
-            with os.scandir(d) as it:
-                for e in it:
-                    if e.is_dir(follow_symlinks=False):
-                        stack.append(e.path)
-        except OSError:
-            continue
+    with selfprotect._cg_view(root) as (r, base, _real):
+        if r is None:
+            return None
+        stack = [base]
+        seen = 0
+        while stack and seen < limit:
+            d = stack.pop()
+            seen += 1
+            try:
+                text = r.read(selfprotect._rel(d, "cgroup.procs"), 4 << 20).decode("ascii", "replace")
+            except OSError:
+                text = ""
+            out.update(int(x) for x in text.split() if x.isdigit())
+            try:
+                stack += [selfprotect._rel(d, n) for n, isdir in r.listdir(d) if isdir]
+            except OSError:
+                continue
     return out
 
 
@@ -296,6 +300,13 @@ def check_processes(proc_root: str = PROC, cg_root: str = CGROUP_ROOT, listing=N
     except OSError:
         return []
     in_cg = cgroup_pids(cg_root)
+    if in_cg is None:
+        from arx.modules import selfprotect
+        return [_finding("rootkit_cgroups_unseen", "med",
+                         tr("the cgroup tree could not be opened ({why}): processes are not compared with their "
+                            "cgroups", why=selfprotect.cg_tree_why() or "?"),
+                         tr("hidden processes are found by comparing /proc with the cgroups, read from a checked copy "
+                            "of the tree, never by its path"), "cgroups", {})]
     if not in_cg:
         return []
     out = []

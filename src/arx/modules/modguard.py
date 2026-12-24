@@ -795,14 +795,15 @@ def user_slice_id() -> int | None:
 def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
     """La unidad (system.slice/<unidad>, o arx.slice/<unidad> las de Arx) de un cgroup de segundo nivel; «» si ya no
     existe (una unidad efímera)."""
+    from arx.modules import selfprotect
     if not cg_id:
         return None
     seen = False
     for slice_ in ("system.slice", "arx.slice"):
-        try:
-            for e in os.scandir(os.path.join(root, slice_)):
-                if e.inode() == cg_id:
-                    return e.name
+        try:   # desde la copia del árbol
+            for name, _isdir, ino in selfprotect._cg_entries(os.path.join(root, slice_)):
+                if ino == cg_id:
+                    return name
             seen = True
         except OSError:
             continue
@@ -811,12 +812,13 @@ def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
 
 def session_uid(slice_id: int, root: str = b.CGROUP_ROOT) -> int | None:
     """De quién es la sesión: el uid de su user-UID.slice (por el id del cgroup, su inodo)."""
+    from arx.modules import selfprotect
     if not slice_id:
         return None
     try:
-        for e in os.scandir(os.path.join(root, "user.slice")):
-            m = re.fullmatch(r"user-(\d+)\.slice", e.name)
-            if m and e.inode() == slice_id:
+        for name, _isdir, ino in selfprotect._cg_entries(os.path.join(root, "user.slice")):
+            m = re.fullmatch(r"user-(\d+)\.slice", name)
+            if m and ino == slice_id:
                 return int(m.group(1))
     except OSError:
         return None

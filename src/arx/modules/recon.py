@@ -362,15 +362,15 @@ _services_cache: dict = {}
 
 
 def _populated(path: str) -> bool:
-    """¿Corre algo en este cgroup o debajo? `cgroup.events` lo dice (cgroup v2); sin él, los procesos del propio cgroup."""
+    """¿Corre algo en este cgroup o debajo? `cgroup.events` lo dice (cgroup v2); sin él, los procesos del propio cgroup.
+    Desde la copia del árbol (selfprotect._cg_text)."""
+    from arx.modules import selfprotect
     try:
-        with open(os.path.join(path, "cgroup.events"), encoding="ascii", errors="replace", newline="\n") as f:
-            return "populated 1" in f.read()
+        return "populated 1" in selfprotect._cg_text(os.path.join(path, "cgroup.events"))
     except OSError:
         pass
     try:
-        with open(os.path.join(path, "cgroup.procs"), "rb") as f:
-            return bool(f.read(1))
+        return bool(selfprotect._cg_text(os.path.join(path, "cgroup.procs"), 1).strip())
     except OSError:
         return False
 
@@ -378,19 +378,20 @@ def _populated(path: str) -> bool:
 def _services_signature() -> frozenset | None:
     """{(servicio, ¿con procesos?)} de la jerarquía cgroup v2: cada `*.service` en cualquier slice, sin descender dentro de un
     servicio ni de un scope. None si esto no es cgroup v2 o no se puede leer."""
-    if not os.path.exists(os.path.join(CGROUP_ROOT, "cgroup.controllers")):
+    from arx.modules import selfprotect
+    if not selfprotect._cg_exists(os.path.join(CGROUP_ROOT, "cgroup.controllers")):
         return None
     found, stack = set(), [CGROUP_ROOT]
     while stack:
-        try:
-            with os.scandir(stack.pop()) as entries:
-                for e in entries:
-                    if not e.is_dir(follow_symlinks=False) or e.name.endswith(".scope"):
-                        continue
-                    if e.name.endswith(".service"):
-                        found.add((e.name, _populated(e.path)))
-                    else:
-                        stack.append(e.path)  # un slice
+        d = stack.pop()
+        try:   # desde la copia del árbol: un montaje encima no esconde un servicio
+            for name, isdir in selfprotect._cg_list(d):
+                if not isdir or name.endswith(".scope"):
+                    continue
+                if name.endswith(".service"):
+                    found.add((name, _populated(os.path.join(d, name))))
+                else:
+                    stack.append(os.path.join(d, name))  # un slice
         except OSError:
             return None
     return frozenset(found)

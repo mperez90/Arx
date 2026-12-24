@@ -1537,7 +1537,7 @@ def _gate_admins_compute(now: float | None = None) -> bool:
     from arx.modules import selfprotect
     active = set()
     try:
-        with selfprotect._cg_view(f"{selfprotect.CGROUP_ROOT}/user.slice") as (r, base, _real):
+        with selfprotect._cg_view(f"{selfprotect.CGROUP_ROOT}/user.slice", ns=True) as (r, base, _real):
             for entry, _isdir in (r.listdir(base) if r is not None else []):
                 m = re.fullmatch(r"user-(\d+)\.slice", entry)
                 if m:

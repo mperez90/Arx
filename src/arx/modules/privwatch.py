@@ -991,7 +991,8 @@ def admin_session(pid: int, proc: str | None = None) -> bool:
 
 def kernel_state() -> dict:
     """Lo que el gate necesita saber de aquí: las sesiones de administración por su/sudo y lo que escaló sin razón."""
-    for path in [p for p in _admin_scopes if not os.path.isdir(f"/sys/fs/cgroup/{p}")]:
+    from arx.modules import selfprotect
+    for path in [p for p in _admin_scopes if not selfprotect._cg_isdir(f"{selfprotect.CGROUP_ROOT}/{p}")]:
         _admin_scopes.pop(path, None)   # la sesión ya terminó
     return {"sessions": sorted(_admin_scopes), "marked": sorted(_marked)[:4096],
             "fcaps": sorted(_state["known_fcaps"])[:256]}

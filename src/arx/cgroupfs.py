@@ -27,6 +27,7 @@ import sys
 import threading
 
 CGROUP2_SUPER_MAGIC = 0x63677270
+CGROUP_SUPER_MAGIC = 0x27E0EB                     # cgroup v1 (la jerarquía «systemd» de un sistema v1 o híbrido)
 SYS_OPENAT2 = 437                 # el mismo número en x86_64 y aarch64 (la tabla unificada)
 RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_BENEATH = 0x01, 0x02, 0x04, 0x08
 RESOLVE = RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
@@ -370,10 +371,13 @@ class Root:
     copia separada de ese montaje (open_tree_clone; sin poder hacerla, la ruta, como antes), y con `writable`, de
     escritura (sin poder, OSError). `detached`: es la copia. Paso a paso, cada descriptor tiene que ser del mismo
     montaje que la raíz (mnt_id). rev-cgvista3: si lo de `path` no es cgroup2 (un árbol híbrido: tmpfs en /sys/fs/cgroup
-    y cgroup2 en unified/), su unified/. `how`: «open_tree» (la copia) o «path»; `why`, por qué no hay copia."""
+    y cgroup2 en unified/), su unified/. `how`: «open_tree» (la copia) o «path»; `why`, por qué no hay copia.
+    `nsroot`: la raíz de un espacio de cgroups (un contenedor en el que también está PID 1): del tipo pedido, sin exigir
+    que sea la raíz del árbol ni la de PID 1 del anfitrión."""
 
     def __init__(self, path: str = "/sys/fs/cgroup", magic: int | None = CGROUP2_SUPER_MAGIC, clone: bool = False,
-                 writable: bool = False, host_root: str = "/proc/1/root"):
+                 writable: bool = False, host_root: str = "/proc/1/root", nsroot: bool = False):
+        self.nsroot = nsroot
         try:
             self._open(path, magic, clone, writable, host_root)
         except ViewError as e:
@@ -411,11 +415,11 @@ class Root:
             self.verified = self.checkable()
             if magic is not None and fstype(self.fd) != magic:
                 raise ViewError(errno.EXDEV, "not cgroup2", path)
-            if magic is not None and self.exists("cgroup.events"):
+            if magic is not None and not self.nsroot and self.exists("cgroup.events"):
                 raise ViewError(errno.EXDEV, "not the root of the cgroup tree (a cgroup namespace)", path)
-            if magic is not None and st.st_ino != CGROUP2_ROOT_INO:
+            if magic is not None and not self.nsroot and st.st_ino != CGROUP2_ROOT_INO:
                 raise ViewError(errno.EXDEV, "not the root of the cgroup tree (another root inode)", path)
-            if magic is not None and host_root:
+            if magic is not None and host_root and not self.nsroot:
                 try:
                     host = os.stat(host_root.rstrip("/") + self.path)
                 except OSError:
@@ -553,6 +557,15 @@ class Root:
         try:
             with os.scandir(fd) as it:
                 return [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
+        finally:
+            os.close(fd)
+
+    def entries(self, rel: str) -> list[tuple[str, bool, int]]:
+        """[(nombre, es directorio, inodo)] de `rel`, sin seguir enlaces (el inodo de un cgroup es su id)."""
+        fd = self._dir(rel)
+        try:
+            with os.scandir(fd) as it:
+                return [(e.name, e.is_dir(follow_symlinks=False), e.inode()) for e in it]
         finally:
             os.close(fd)
 

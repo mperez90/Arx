@@ -592,12 +592,18 @@ _OWN_CG: list = [None]   # rev-cgvista3 (3b): la raíz de cgroup2 en un montaje 
 
 def use_cgroup_root(path: str | None) -> None:
     """rev-cgvista3 (3b): la contención lee y escribe los cgroups por `path` (/proc/self/fd/N de un montaje propio de
-    escritura, sin colgar); None: por CGROUP_FS."""
+    escritura, sin colgar); None: por la copia del árbol que dé selfprotect.cg_tree_dir."""
     _OWN_CG[0] = path
 
 
 def _cgfs() -> str:
-    return _OWN_CG[0] or CGROUP_FS
+    """Por dónde lee y escribe la contención: la copia de escritura del guardián o, en otro proceso (una orden suelta),
+    la raíz abierta con open_tree (selfprotect.cg_tree_dir); nunca /sys/fs/cgroup por su ruta. Sin ninguna, una ruta
+    que no lleva a nada (no se congela, y cg_tree_why lo dice). Un árbol de prueba (CGROUP_FS movido), donde está."""
+    from arx.modules import selfprotect
+    if _OWN_CG[0]:
+        return _OWN_CG[0]
+    return CGROUP_FS if CGROUP_FS != selfprotect.CGROUP_ROOT else selfprotect.cg_tree_dir()
 
 
 def _freeze_container(cgroup: str, on: bool) -> bool:

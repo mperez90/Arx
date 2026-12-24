@@ -11,6 +11,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import ast  # noqa: E402
+import functools  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
@@ -38,6 +39,13 @@ FS_CALLS = {"open", "os.open", "os.stat", "os.lstat", "os.listdir", "os.scandir"
             "os.path.getsize", "os.path.realpath", "os.readlink", "os.access", "os.rmdir", "os.mkdir", "os.makedirs",
             "os.utime", "os.unlink", "os.remove", "os.rename", "os.replace", "os.chmod", "os.chown", "os.statvfs",
             "glob.glob", "Path", "pathlib.Path", "textread", "_read", "fswalk.walk", "fswalk.tree", "fswalk.rmtree"}
+
+
+@functools.lru_cache(maxsize=4)
+def _parsed(src: Path) -> dict:
+    """{fichero: su AST} de src/arx sin cgroupfs ni los textos (las dos guardianas los leen una vez)."""
+    return {p: ast.parse(p.read_text(encoding="utf-8")) for p in sorted(src.rglob("*.py"))
+            if not p.name.startswith("locale_") and p.name != "cgroupfs.py"}
 
 
 def _dotted(f):
@@ -142,7 +150,8 @@ class _Fn:
                 self.flows.append(({n.id for t in tgts for n in ast.walk(t) if isinstance(n, ast.Name)}, _info(src)))
 
 
-THROUGH_THE_ROOT = {("selfprotect", "_cg_view")}   # la raíz abierta: lo que se le pasa no va por la ruta
+# la raíz abierta: lo que se le pasa no va por la ruta, y lo que devuelven es la copia del árbol (/proc/self/fd/N)
+THROUGH_THE_ROOT = {("selfprotect", "_cg_view"), ("selfprotect", "cg_tree_dir"), ("freezer", "_cgfs")}
 
 
 def scan_by_path(src: Path) -> dict[str, list[tuple[int, str]]]:
@@ -150,15 +159,14 @@ def scan_by_path(src: Path) -> dict[str, list[tuple[int, str]]]:
     la ruta escrita, una constante de módulo que la lleva (de cualquier módulo), un parámetro que la tiene por defecto,
     lo que se calcula de ellos o lo que devuelve una función que la calcula (de ese módulo o de otro)."""
     mods = {}
-    for p in sorted(src.rglob("*.py")):
-        if not p.name.startswith("locale_") and p.name != "cgroupfs.py":
-            tree = ast.parse(p.read_text(encoding="utf-8"))
-            g = {t.id for st in tree.body if isinstance(st, ast.Assign) and _info(st.value)[0]
-                 for t in st.targets if isinstance(t, ast.Name)}
-            mods[p] = (g, [_Fn(f) for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))])
+    for p, tree in _parsed(src).items():
+        g = {t.id for st in tree.body if isinstance(st, ast.Assign) and _info(st.value)[0]
+             for t in st.targets if isinstance(t, ast.Name)}
+        mods[p] = (g, [_Fn(f) for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))])
     consts = set().union(*(g for g, _f in mods.values()))
     producers: set[tuple[str, str]] = set()
-    byname = {(p.stem, fn.name): fn for p, (_g, fns) in mods.items() for fn in fns}
+    stems = {p: p.stem for p in mods}
+    byname = {(stems[p], fn.name): fn for p, (_g, fns) in mods.items() for fn in fns}
 
     def callee(here, mod, name):
         return byname.get((mod.rpartition(".")[2] or here, name))
@@ -181,20 +189,28 @@ def scan_by_path(src: Path) -> dict[str, list[tuple[int, str]]]:
     # parámetros que llegan a una llamada a ficheros (en la función o en otra a la que se pasan): quien les pasa la
     # ruta del árbol, la usa
     sinks: dict[tuple[str, str], set] = {}
+    closures = {}
+    for p, (_g, fns) in mods.items():
+        for fn in fns:
+            if (stems[p], fn.name) in THROUGH_THE_ROOT:
+                continue
+            for prm in fn.params + sorted(fn.kw - set(fn.params)):
+                t = closure(fn, {prm})
+                if any(info[1] & t for _l, info in fn.fs):
+                    sinks.setdefault((stems[p], fn.name), set()).add(prm)
+                elif fn.calls:
+                    closures[(p, fn.name, prm)] = (fn, t)
     for _ in range(6):
         n = sum(len(v) for v in sinks.values())
-        for p, (_g, fns) in mods.items():
-            for fn in fns:
-                for prm in fn.params + sorted(fn.kw - set(fn.params)):
-                    if prm in sinks.get((p.stem, fn.name), ()) or (p.stem, fn.name) in THROUGH_THE_ROOT:
-                        continue
-                    t = closure(fn, {prm})
-                    if any(info[1] & t for _l, info in fn.fs) or any(
-                            (c := callee(p.stem, mod, name)) is not None and
-                            any(info[1] & t and param_of(c, at) in sinks.get((mod.rpartition(".")[2] or p.stem, name), ())
-                                for at, info in args)
-                            for _l, mod, name, args in fn.calls):
-                        sinks.setdefault((p.stem, fn.name), set()).add(prm)
+        for (p, name, prm), (fn, t) in closures.items():
+            here = stems[p]
+            if prm in sinks.get((here, name), ()):
+                continue
+            if any((c := callee(here, mod, cname)) is not None and
+                   any(info[1] & t and param_of(c, at) in sinks.get((mod.rpartition(".")[2] or here, cname), ())
+                       for at, info in args)
+                   for _l, mod, cname, args in fn.calls):
+                sinks.setdefault((here, name), set()).add(prm)
         if sum(len(v) for v in sinks.values()) == n:
             break
 
@@ -217,23 +233,101 @@ def scan_by_path(src: Path) -> dict[str, list[tuple[int, str]]]:
         n = len(producers)
         for p, (g, fns) in mods.items():
             for fn in fns:
-                t = taint(p.stem, g, fn)
-                if any(hit(r, p.stem, t) for r in fn.returns):
-                    producers.add((p.stem, fn.name))
+                if not fn.returns or (stems[p], fn.name) in THROUGH_THE_ROOT or (stems[p], fn.name) in producers:
+                    continue
+                t = taint(stems[p], g, fn)
+                if any(hit(r, stems[p], t) for r in fn.returns):
+                    producers.add((stems[p], fn.name))
         if len(producers) == n:
             break
     out: dict[str, list] = {}
     for p, (g, fns) in mods.items():
         for fn in fns:
-            t = taint(p.stem, g, fn)
+            if not fn.fs and not fn.calls:
+                continue
+            t = taint(stems[p], g, fn)
             for line, info in fn.fs:
-                if hit(info, p.stem, t):
+                if hit(info, stems[p], t):
                     out.setdefault(str(p.relative_to(src)), []).append((line, fn.name))
             for line, mod, name, args in fn.calls:
-                c = callee(p.stem, mod, name)
-                want = sinks.get((mod.rpartition(".")[2] or p.stem, name), ())
-                if c is not None and want and any(param_of(c, at) in want and hit(info, p.stem, t) for at, info in args):
+                c = callee(stems[p], mod, name)
+                want = sinks.get((mod.rpartition(".")[2] or stems[p], name), ())
+                if c is not None and want and any(param_of(c, at) in want and hit(info, stems[p], t)
+                                                  for at, info in args):
                     out.setdefault(str(p.relative_to(src)), []).append((line, fn.name))
+    return out
+
+
+CG_NAME = "sys/fs/cgroup"   # la guardiana de las menciones
+
+
+def _lit(v) -> bool:
+    """¿Un literal que lleva la ruta del árbol, o un trozo de ella (/sys/fs al final, fs/cgroup dentro)?"""
+    return isinstance(v, str) and (CG_NAME in v or "fs/cgroup" in v or v.rstrip("/").endswith("/sys/fs"))
+
+
+def _docstrings(tree):
+    out = set()
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and n.body and \
+                isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant):
+            out.add(id(n.body[0].value))
+    return out
+
+
+def mentions_of_the_tree(src: Path, lines: dict | None = None) -> dict[tuple[str, str], int]:
+    """{(módulo, función): menciones} de la ruta del árbol de cgroups: un literal que la lleva (o que acaba en /sys/fs),
+    cada nombre de una constante del módulo que la lleva (también las hechas a partir de otra), cada atributo con el
+    nombre de una de cualquier módulo y cada importación de una. Los docstrings no cuentan."""
+    trees = _parsed(src)
+    consts: dict[str, set] = {p.stem: set() for p in trees}
+    imported: dict[str, set] = {p.stem: set() for p in trees}
+    froms, assigns = {}, {}
+    for p, tree in trees.items():
+        froms[p] = [(n.module.rpartition(".")[2], a.name, a.asname or a.name) for n in ast.walk(tree)
+                    if isinstance(n, ast.ImportFrom) and n.module for a in n.names]
+        assigns[p] = []
+        for st in tree.body:
+            if isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
+                vals = list(ast.walk(st.value))
+                tg = st.targets if isinstance(st, ast.Assign) else [st.target]
+                assigns[p].append(({t.id for t in tg if isinstance(t, ast.Name)},
+                                   any(isinstance(x, ast.Constant) and _lit(x.value) for x in vals),
+                                   {x.id for x in vals if isinstance(x, ast.Name)},
+                                   {x.attr for x in vals if isinstance(x, ast.Attribute)}))
+    for _ in range(4):
+        before = sum(map(len, consts.values())) + sum(map(len, imported.values()))
+        every = set().union(*consts.values())
+        for p in trees:
+            for src_mod, name, as_ in froms[p]:
+                if name in consts.get(src_mod, ()):
+                    imported[p.stem].add(as_)
+            mine = consts[p.stem] | imported[p.stem]
+            for targets, lit, names, attrs in assigns[p]:
+                if lit or names & mine or attrs & every:
+                    consts[p.stem] |= targets
+        if sum(map(len, consts.values())) + sum(map(len, imported.values())) == before:
+            break
+    every = set().union(*consts.values())
+    out: dict[tuple[str, str], int] = {}
+    for p, tree in trees.items():
+        docs, rel, mine = _docstrings(tree), str(p.relative_to(src)), consts[p.stem] | imported[p.stem]
+
+        def visit(node, where):
+            for ch in ast.iter_child_nodes(node):
+                w = where
+                if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    w = f"{where}.{ch.name}" if where != "<module>" else ch.name
+                hit = (isinstance(ch, ast.Constant) and _lit(ch.value) and id(ch) not in docs) or \
+                    (isinstance(ch, ast.Name) and ch.id in mine) or \
+                    (isinstance(ch, ast.Attribute) and ch.attr in every) or \
+                    (isinstance(ch, ast.alias) and ch.name in every)
+                if hit:
+                    out[(rel, w)] = out.get((rel, w), 0) + 1
+                    if lines is not None and hasattr(ch, "lineno"):
+                        lines.setdefault((rel, w), set()).add(ch.lineno)
+                visit(ch, w)
+        visit(tree, "<module>")
     return out
 
 
@@ -1124,58 +1218,214 @@ class TheGateAndTheGuardianGoThroughTheRoot(_Tree):
 
 
 class WhoTouchesTheTreeByItsPath(unittest.TestCase):
-    """Guardiana: lo que el gate y el guardián leen o escriben del árbol de cgroups va por la raíz abierta (cgroupfs; en
-    selfprotect, _cg_view y los _cg_*): un montaje encima de una ruta no cambia lo que ven. Los demás módulos que van
-    por la ruta, en una lista cerrada con su motivo."""
+    """Guardianas: lo que Arx lee o escribe del árbol de cgroups va por su copia (cgroupfs; en selfprotect, _cg_view y
+    los _cg_*): un montaje encima de una ruta no cambia lo que ve.
 
-    ONLY_BY_THE_ROOT = ("modules/selfprotect.py", "modules/gate.py", "modules/gatesign.py", "modules/guard.py",
-                        "modules/bpflsm.py", "modules/gaterelay.py", "modules/unitpath.py", "modules/kshield.py",
-                        "modules/kbrake.py")
-    BY_THE_PATH = {
-        "modules/beacon.py": "dónde está el cgroup de los pods de Kubernetes, para el resumen del nodo",
-        "modules/containers.py": "si el cgroup de un contenedor está delegado a una cuenta",
-        "modules/ctrescape.py": "la ruta y el id del cgroup de un proceso, para describir lo que sale de un contenedor",
-        "modules/doctor.py": "si hay cgroup2, para el diagnóstico",
-        "modules/exfil.py": "el id del cgroup de un servicio, para su regla de red",
-        "modules/flowwatch.py": "la ruta de un cgroup por su id, para nombrar al dueño de un flujo",
-        "modules/kcover.py": "qué unidades en marcha alcanza un patrón de systemctl, para describir la orden",
-        "modules/landlock.py": "los procesos de la unidad a la que se ajusta su perfil",
-        "modules/maintenance.py": "el scope de mantenimiento de Arx: matar y recoger lo que deja",
-        "modules/modguard.py": "la unidad o la sesión de quien carga un módulo, para describirlo",
-        "modules/netcover.py": "la ruta de un id de cgroup y si la jerarquía es unificada, para las reglas de red",
-        "modules/portwatch.py": "el slice de la unidad dueña de un puerto, para describirlo",
-        "modules/pressure.py": "lo que gasta cada cgroup, para atribuir la presión de memoria, CPU y disco",
-        "modules/privwatch.py": "si sigue la sesión de administración (su cgroup existe)",
-        "modules/profile.py": "los servicios en marcha y sus cgroups, para aprender y aplicar su perfil de red",
-        "modules/ransomware.py": "la hora del cgroup de una unidad transitoria, para la caché de quién la pidió",
-        "modules/recon.py": "qué servicios hay en marcha, para su firma",
-        "modules/response/actuators.py": "el cpu.max de un cgroup al frenarlo",
-        "modules/response/confinement.py": "las plantillas de sshd y los cgroups de los confinados, para confinar y "
-                                           "reponer",
-        "modules/response/freezer.py": "la contención de terceros (zona de retención, contenedores), por la copia de "
-                                       "escritura del guardián (cgroupfs.writable_root)",
-        "modules/response/intents.py": "el id de un cgroup confinado, para comprobar el conjunto de nft",
-        "modules/response/nft.py": "el id del cgroup de cada confinado, para nft",
-        "modules/rootcheck.py": "los pids de todos los cgroups frente a los de /proc",
-        "modules/safepath.py": "los dispositivos de los sistemas de ficheros virtuales",
-        "modules/sensors.py": "la CPU que gasta un cgroup",
-        "modules/service.py": "instalar y desinstalar: las unidades de Arx y sus slices vacíos",
-        "modules/smbprobe.py": "el cgroup de smbd",
-        "modules/vitals.py": "la memoria de las unidades de Arx, para su estado",
+    1. Cada mención de la ruta (un literal, una constante que la lleva, su importación o un atributo con su nombre), en
+       una lista cerrada por módulo y función, con su motivo: da igual cómo se llame después a ficheros.
+    2. Además, el análisis del flujo (scan_by_path): ninguna llamada a ficheros con la ruta, salvo las de la lista."""
+
+    CONST = "define la ruta del árbol"
+    COPY = "la ruta solo va a la copia del árbol (selfprotect._cg_*, _cg_view, cg_path_of_id)"
+    TEXT = "la ruta en un texto (un aviso o una unidad de systemd): no se abre"
+    OPEN = "abre la copia: cgroupfs.Root comprueba el tipo (cgroup2, o v1 para la jerarquía systemd), la raíz y PID 1"
+    VIEW = "pasa de la ruta a la copia del árbol"
+    MOUNTINFO = "compara puntos de montaje de mountinfo: no se abre nada"
+    NAME = "calcula la ruta de un cgroup (su nombre), que después se lee de la copia"
+    LIMITFILES = "la copia de escritura del gate (LimitFiles, sobre cgroupfs.Root)"
+    FREEZER = "la copia del árbol (cg_tree_dir, /proc/self/fd/N); un árbol de prueba, donde está"
+    WATCH = "inotify de user.slice: solo despierta antes; lo que cuenta se lee de la copia"
+    VIRTUAL = "los sistemas de ficheros virtuales, por su dispositivo: no se lee nada de dentro"
+    DOCTOR = "doctor: si hay cgroup2 montado (informativo)"
+
+    MENTIONS = {
+        ("modules/beacon.py", "kube_root"): COPY,
+        ("modules/bpflsm.py", "<module>"): CONST,
+        ("modules/bpflsm.py", "cgroup_id"): COPY,
+        ("modules/containers.py", "<module>"): CONST,
+        ("modules/containers.py", "delegated"): COPY,
+        ("modules/ctrescape.py", "<module>"): CONST,
+        ("modules/ctrescape.py", "_cgroup_has_own_mnt"): COPY,
+        ("modules/ctrescape.py", "_cgroup_id"): COPY,
+        ("modules/ctrescape.py", "cgroup_path_of"): COPY,
+        ("modules/doctor.py", "<module>"): CONST,
+        ("modules/doctor.py", "check_host"): DOCTOR,
+        ("modules/exfil.py", "<module>"): CONST,
+        ("modules/exfil.py", "cgroup_ino"): COPY,
+        ("modules/flowwatch.py", "_cgroup_path"): COPY,
+        ("modules/gate.py", "Gate._kernel_users"): COPY,
+        ("modules/gate.py", "Gate.bpf_sync"): COPY,
+        ("modules/gate.py", "HeldSliceLimits.__init__"): LIMITFILES,
+        ("modules/gate.py", "_cgroup_names"): COPY,
+        ("modules/gate.py", "keep_own_limits"): COPY,
+        ("modules/gate.py", "open_limit_files"): LIMITFILES,
+        ("modules/gate.py", "service_cgroups"): COPY,
+        ("modules/gate.py", "throttle_mark"): COPY,
+        ("modules/gate.py", "unit_text"): TEXT,
+        ("modules/gate.py", "user_cgroups"): COPY,
+        ("modules/gaterelay.py", "Hold.guard_cgroup"): COPY,
+        ("modules/guard.py", "_gate_admins_compute"): COPY,
+        ("modules/kbrake.py", "_cg_has_procs"): COPY,
+        ("modules/kcover.py", "_units_matching"): COPY,
+        ("modules/kguard.py", "<module>"): WATCH,
+        ("modules/kguard.py", "Accounts.__init__"): COPY,
+        ("modules/kguard.py", "SliceWatch.__init__"): WATCH,
+        ("modules/kshield.py", "deep_levels"): COPY,
+        ("modules/kshield.py", "pod_levels"): COPY,
+        ("modules/landlock.py", "_unit_pids"): COPY,
+        ("modules/maintenance.py", "<module>"): CONST,
+        ("modules/maintenance.py", "MaintenanceProcess._reap"): COPY,
+        ("modules/maintenance.py", "_kill_cgroup"): COPY,
+        ("modules/modguard.py", "session_uid"): COPY,
+        ("modules/modguard.py", "unit_of"): COPY,
+        ("modules/netcover.py", "<module>"): CONST,
+        ("modules/netcover.py", "cgroup_path"): COPY,
+        ("modules/netcover.py", "unified_cgroups"): COPY,
+        ("modules/ownmark.py", "<module>"): CONST,
+        ("modules/ownmark.py", "start"): COPY,
+        ("modules/portwatch.py", "_from_bind"): COPY,
+        ("modules/pressure.py", "<module>"): CONST,
+        ("modules/pressure.py", "_leaves"): COPY,
+        ("modules/pressure.py", "_read_stat"): COPY,
+        ("modules/pressure.py", "_unreclaimable"): COPY,
+        ("modules/privwatch.py", "kernel_state"): COPY,
+        ("modules/profile.py", "<module>"): CONST,
+        ("modules/profile.py", "_cgroup_exists"): COPY,
+        ("modules/profile.py", "_cgroup_id"): COPY,
+        ("modules/profile.py", "_cgroup_pids"): COPY,
+        ("modules/profile.py", "_live_cgroups.read"): COPY,
+        ("modules/profile.py", "_package_transaction"): COPY,
+        ("modules/profile.py", "running_services"): COPY,
+        ("modules/ransomware.py", "Watch._requester_key"): COPY,
+        ("modules/recon.py", "<module>"): CONST,
+        ("modules/recon.py", "_services_signature"): COPY,
+        ("modules/response/actuators.py", "_throttle"): COPY,
+        ("modules/response/confinement.py", "<module>"): CONST,
+        ("modules/response/confinement.py", "_can_confine"): COPY,
+        ("modules/response/confinement.py", "_restore_confinements"): COPY,
+        ("modules/response/confinement.py", "_ssh_templates"): COPY,
+        ("modules/response/freezer.py", "<module>"): CONST,
+        ("modules/response/freezer.py", "_cgfs"): FREEZER,
+        ("modules/response/intents.py", "_cgroup_in_set"): COPY,
+        ("modules/response/nft.py", "_confined_cgroups"): COPY,
+        ("modules/rootcheck.py", "<module>"): CONST,
+        ("modules/rootcheck.py", "cgroup_pids"): COPY,
+        ("modules/rootcheck.py", "check_processes"): COPY,
+        ("modules/safepath.py", "<module>"): VIRTUAL,
+        ("modules/safepath.py", "virtual_fs"): VIRTUAL,
+        ("modules/selfprotect.py", "<module>"): CONST,
+        ("modules/selfprotect.py", "Keeper._sync_cgfiles"): COPY,
+        ("modules/selfprotect.py", "Keeper._take_own_links"): COPY,
+        ("modules/selfprotect.py", "Keeper.set_kernel_state"): COPY,
+        ("modules/selfprotect.py", "_arx_cgfiles"): COPY,
+        ("modules/selfprotect.py", "_cg_at"): VIEW,
+        ("modules/selfprotect.py", "_cg_other_root"): OPEN,
+        ("modules/selfprotect.py", "_cg_view"): VIEW,
+        ("modules/selfprotect.py", "_cgroup_members"): COPY,
+        ("modules/selfprotect.py", "_cgroup_tree"): COPY,
+        ("modules/selfprotect.py", "_open_cg_root"): OPEN,
+        ("modules/selfprotect.py", "_own_limit"): COPY,
+        ("modules/selfprotect.py", "_procs_of"): COPY,
+        ("modules/selfprotect.py", "_slice_thaw"): COPY,
+        ("modules/selfprotect.py", "_slices_above"): COPY,
+        ("modules/selfprotect.py", "_unit_cgroup"): NAME,
+        ("modules/selfprotect.py", "_unit_limit"): COPY,
+        ("modules/selfprotect.py", "_unit_procs"): COPY,
+        ("modules/selfprotect.py", "_unit_root"): NAME,
+        ("modules/selfprotect.py", "arx_cgfiles"): COPY,
+        ("modules/selfprotect.py", "arx_procs"): COPY,
+        ("modules/selfprotect.py", "cg_mount_points"): COPY,
+        ("modules/selfprotect.py", "cg_mounts_watch"): MOUNTINFO,
+        ("modules/selfprotect.py", "cg_path_of_id"): COPY,
+        ("modules/selfprotect.py", "findings"): TEXT,
+        ("modules/selfprotect.py", "in_unit_cgroup"): NAME,
+        ("modules/selfprotect.py", "keep_slices"): COPY,
+        ("modules/sensors.py", "<module>"): CONST,
+        ("modules/sensors.py", "_cgroup_rate"): COPY,
+        ("modules/service.py", "<module>"): CONST,
+        ("modules/service.py", "_stop_empty_slices"): COPY,
+        ("modules/service.py", "unit_text"): TEXT,
+        ("modules/smbprobe.py", "_cgid"): COPY,
+        ("modules/vitals.py", "<module>"): CONST,
+        ("modules/vitals.py", "_caps_above"): COPY,
+        ("modules/vitals.py", "own_cgroup"): NAME,
+        ("modules/vitals.py", "unit_memory"): COPY,
     }
 
-    def test_the_gate_and_the_guardian_only_by_the_opened_root(self):
-        src = Path(__file__).resolve().parent.parent / "src" / "arx"
-        got = scan_by_path(src)
-        for m in self.ONLY_BY_THE_ROOT:
-            self.assertNotIn(m, got, got.get(m))
-        self.assertEqual(sorted(got), sorted(self.BY_THE_PATH),
-                         "un módulo nuevo que va por la ruta, a la lista con su motivo; uno que ya no, fuera")
+    BY_THE_PATH = {
+        "modules/doctor.py": DOCTOR,
+        "modules/safepath.py": VIRTUAL,
+    }
 
-    def test_what_the_guardian_counts_as_by_its_path(self):
+    def setUp(self):
+        self.src = Path(__file__).resolve().parent.parent / "src" / "arx"
+
+    def test_every_mention_of_the_tree_is_listed(self):
+        got = set(mentions_of_the_tree(self.src))
+        self.assertEqual(sorted(got - set(self.MENTIONS)), [], "una mención nueva: a la lista con su motivo")
+        self.assertEqual(sorted(set(self.MENTIONS) - got), [], "una que ya no está: fuera de la lista")
+
+    def test_nothing_reads_it_by_its_path(self):
+        got = scan_by_path(self.src)
+        self.assertEqual(sorted(got), sorted(self.BY_THE_PATH),
+                         {m: v for m, v in got.items() if m not in self.BY_THE_PATH})
+
+    def sample(self, files: dict) -> Path:
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
-        (d / "uno.py").write_text(textwrap.dedent("""
+        for name, text in files.items():
+            (d / name).write_text(textwrap.dedent(text), encoding="utf-8")
+        return d
+
+    def test_what_counts_as_a_mention(self):
+        d = self.sample({"uno.py": """
+            import os as _os
+            ROOT = "/sys/fs/cgroup"
+            BASE = ROOT
+            PATHS = {"a": "/sys/fs/cgroup/a"}
+
+            def by_alias(u):
+                return _os.stat(BASE + u)
+
+            class K:
+                def __init__(self):
+                    self.base = ROOT
+
+            def split():
+                return _os.path.join("/sys/fs", "cgroup")
+
+            def summed():
+                return "/sys" + "/fs/cgroup"
+
+            def formatted(u):
+                return "{r}/{u}".format(r=ROOT, u=u)
+
+            def lam():
+                return lambda u: open(ROOT + u)
+
+            def clean(p):
+                return open(p)
+
+            def documented():
+                \"\"\"Lee /sys/fs/cgroup.\"\"\"
+                return 1
+            """, "dos.py": """
+            import uno
+
+            def imported():
+                from uno import ROOT
+                return ROOT
+
+            def attribute():
+                return uno.BASE
+            """})
+        got = mentions_of_the_tree(d)
+        self.assertEqual(sorted(f for m, f in got if m == "uno.py"),
+                         ["<module>", "K.__init__", "by_alias", "formatted", "lam", "split", "summed"])
+        self.assertEqual(sorted(f for m, f in got if m == "dos.py"), ["attribute", "imported"])
+
+    def test_what_the_flow_counts_as_by_its_path(self):
+        d = self.sample({"uno.py": """
             import os
             ROOT = "/sys/fs/cgroup"
 
@@ -1203,8 +1453,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
 
             def caller():
                 return given(ROOT)
-            """), encoding="utf-8")
-        (d / "dos.py").write_text(textwrap.dedent("""
+            """, "dos.py": """
             import os
             import uno
 
@@ -1213,7 +1462,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
 
             def its_constant():
                 return os.listdir(uno.ROOT)
-            """), encoding="utf-8")
+            """})
         got = scan_by_path(d)
         self.assertEqual(sorted(f for _l, f in got["uno.py"]), ["caller", "constant", "default", "literal", "produced"])
         self.assertEqual(sorted(f for _l, f in got["dos.py"]), ["its_constant", "other"])

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import subprocess
 import time
@@ -64,8 +63,9 @@ _RULE_RE = re.compile(r'counter name "?(tx_[0-9a-f]{12})"?(?: comment "arx-tx (\
 
 def cgroup_ino(path: str) -> int | None:
     """El inodo (= id) del cgroup del servicio ahora; None si no está en marcha."""
-    try:
-        return os.stat(f"{CGROUP_ROOT}/{path}").st_ino
+    from arx.modules import selfprotect
+    try:   # desde la copia del árbol: un montaje encima no le da a la regla el id de otro cgroup
+        return selfprotect._cg_stat(f"{CGROUP_ROOT}/{path}").st_ino
     except OSError:
         return None
 

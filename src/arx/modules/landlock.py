@@ -529,9 +529,10 @@ def _unit_pids(unit: str) -> list[int]:
                 path = line.strip()[3:]
     except (OSError, ValueError):
         return []
+    from arx.modules import selfprotect
     try:
-        with open(f"{response.CGROUP_FS}{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
-            return [int(x) for x in f.read().split()[:256] if x.isdigit()]
+        return [int(x) for x in selfprotect._cg_text(f"{response.CGROUP_FS}{path}/cgroup.procs", 1 << 16).split()[:256]
+                if x.isdigit()]
     except (OSError, TypeError):
         return []
 

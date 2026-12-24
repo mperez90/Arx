@@ -325,19 +325,24 @@ class Hold:
             with contextlib.suppress(OSError):
                 self.links.append(bpflsm.obj_get(os.path.join(self.path, n)))
 
-    def guard_cgroup(self, cgroup: str) -> None:
+    def guard_cgroup(self, cgroup: str) -> int:
         """Los ficheros de su cgroup (y cgroup.kill/freeze del de encima) entre los del conjunto: solo el gate
-        registrado los abre. `systemctl kill -s KILL`, congelarlo o ponerle límites van por ahí y no por task_kill."""
+        registrado los abre. `systemctl kill -s KILL`, congelarlo o ponerle límites van por ahí y no por task_kill.
+        Devuelve cuántos no pudo meter (lo dice el estado del relevo)."""
         from arx.modules import bpflsm, selfprotect
         base = os.path.join(selfprotect.CGROUP_ROOT, cgroup.lstrip("/"))
         names = [os.path.join(base, n) for n in CG_FILES] + \
             [os.path.join(os.path.dirname(base), n) for n in CG_PARENT_FILES]
+        missing = 0
         for p in names:
-            with contextlib.suppress(OSError):
-                st = selfprotect._cg_stat(p)      # desde la raíz abierta: un montaje encima no cambia cuáles son
+            try:
+                st = selfprotect._cg_stat(p, ns=False)   # desde la raíz abierta: un montaje encima no cambia cuáles son
                 key = bpflsm.file_key(bpflsm.kernel_dev(st.st_dev), st.st_ino)
                 bpflsm.map_update(self.files, key, struct.pack("<I", 1))
                 self.cg_keys.append(key)
+            except OSError:
+                missing += 1
+        return missing
 
     def unguard_cgroup(self) -> None:
         """Sus ficheros fuera de la lista (con el descriptor que tiene: el núcleo lo dio a un registrado y sigue
@@ -409,10 +414,13 @@ class Relay:
         for h in self.holds:
             h.open()
         self.cgroup = selfprotect._proc_cgroup(os.getpid())
+        missing = 0
         for h in self.holds:
             if self.cgroup:
-                h.guard_cgroup(self.cgroup)
+                missing += h.guard_cgroup(self.cgroup)
             h.beat()
+        if missing:
+            self.state["cg_missing"] = missing   # ficheros de su cgroup fuera del conjunto: el guardián lo dice
         if not all(h.guarded for h in self.holds):
             self.state["unguarded"] = True   # el núcleo no aceptó la guarda del relevo (L6): el guardián lo dice
 

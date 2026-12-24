@@ -382,7 +382,9 @@ def rule_handles(present: str, pred) -> list[tuple[str, str, str]]:
 def unified_cgroups(root: str = "/sys/fs/cgroup") -> bool:
     """¿Jerarquía cgroup v2 unificada con systemd? En un sistema híbrido (cgroup v1, p. ej. Ubuntu 20.04 con un núcleo
     HWE) todos los sockets están en la raíz de v2 y `socket cgroupv2 level 2` no casa: la regla no registraría nada."""
-    return os.path.exists(os.path.join(root, "cgroup.controllers")) and os.path.isdir(os.path.join(root, "system.slice"))
+    from arx.modules import selfprotect
+    return selfprotect._cg_exists(os.path.join(root, "cgroup.controllers")) and \
+        selfprotect._cg_isdir(os.path.join(root, "system.slice"))
 
 
 def _dns_quiet_sync(force: bool = False) -> None:
@@ -506,19 +508,18 @@ def cgroup_path(cg_id: int | None, now: float | None = None) -> str | None:
     hit = _cg_cache["map"].get(cg_id)
     if hit or now - _cg_cache["at"] < 30:
         return hit
+    from arx.modules import selfprotect
     out: dict[int, str] = {}
-    try:
-        with os.scandir(CG_ROOT) as top:
-            for a in top:
-                if not a.is_dir(follow_symlinks=False):
-                    continue
-                try:
-                    with os.scandir(a.path) as sub:
-                        for b in sub:
-                            if b.is_dir(follow_symlinks=False):
-                                out[b.inode()] = f"{a.name}/{b.name}"
-                except OSError:
-                    continue
+    try:   # desde la copia del árbol
+        for a, isdir, _ino in selfprotect._cg_entries(CG_ROOT):
+            if not isdir:
+                continue
+            try:
+                for b, bdir, ino in selfprotect._cg_entries(os.path.join(CG_ROOT, a)):
+                    if bdir:
+                        out[ino] = f"{a}/{b}"
+            except OSError:
+                continue
     except OSError:
         pass
     _cg_cache.update(at=now, map=out)

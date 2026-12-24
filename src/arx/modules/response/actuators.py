@@ -1205,10 +1205,14 @@ def _throttle(cgroup: str, finding: dict) -> tuple[str, dict | None]:
                   unit=unit), None
     if not _UNIT_NAME_RE.match(unit):
         return tr("the source of the flood is not a unit Arx can limit: observed only"), None
-    try:
-        with open(f"/sys/fs/cgroup/{cgroup}/cpu.max", newline="\n") as f:
-            if not f.read().startswith("max"):  # ya tenía un límite propio (un contenedor con --cpus): no se pisa
-                return tr("{unit} already has its own CPU limit: not touched", unit=unit), None
+    from arx.modules import selfprotect
+    try:   # desde la copia del árbol: un cpu.max tapado no hace pasar la fuente por limitada
+        if not selfprotect._cg_text(f"{selfprotect.CGROUP_ROOT}/{cgroup}/cpu.max").startswith("max"):
+            # ya tenía un límite propio (un contenedor con --cpus): no se pisa
+            return tr("{unit} already has its own CPU limit: not touched", unit=unit), None
+    except selfprotect.NoTree:
+        return tr("the cgroup tree could not be opened ({why}): {unit} is not slowed down",
+                  why=selfprotect.cg_tree_why() or "?", unit=unit), None
     except OSError:
         pass  # sin controlador de CPU aún en ese subárbol: systemd lo activa
     revert = {"tool": "cpuquota", "unit": unit, "cgroup": cgroup}

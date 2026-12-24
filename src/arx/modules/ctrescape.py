@@ -469,33 +469,10 @@ _cg_paths: dict = {}
 
 
 def cgroup_path_of(cg_id: int, root: str = "/sys/fs/cgroup", depth: int = 8) -> str | None:
-    """La ruta (relativa) del cgroup con ese id (su número de inodo), o None si ya no existe. Con caché."""
-    if not isinstance(cg_id, int) or cg_id <= 1:
-        return None
-    hit = _cg_paths.get(cg_id)
-    if hit and os.path.isdir(os.path.join(root, hit)):
-        return hit
-    todo = [("", 0)]
-    seen = 0
-    while todo and seen < 20000:
-        rel, d = todo.pop()
-        try:
-            with os.scandir(os.path.join(root, rel) if rel else root) as it:
-                for e in it:
-                    if not e.is_dir(follow_symlinks=False):
-                        continue
-                    seen += 1
-                    sub = f"{rel}/{e.name}" if rel else e.name
-                    if e.inode() == cg_id:
-                        _cg_paths[cg_id] = sub
-                        while len(_cg_paths) > 512:
-                            _cg_paths.pop(next(iter(_cg_paths)))
-                        return sub
-                    if d + 1 < depth:
-                        todo.append((sub, d + 1))
-        except OSError:
-            continue
-    return None
+    """La ruta (relativa) del cgroup con ese id (su número de inodo), o None si ya no existe. Con caché. Desde la copia
+    del árbol (selfprotect.cg_path_of_id): un montaje encima de una carpeta no la cambia por otra."""
+    from arx.modules import selfprotect
+    return selfprotect.cg_path_of_id(cg_id, root, depth, _cg_paths)
 
 
 def note_lineage(events, proc: str = PROC) -> int:
@@ -535,11 +512,12 @@ CGROUP_FS = "/sys/fs/cgroup"
 
 def _cgroup_id(cg_text: str, root: str | None = None) -> int | None:
     """El id (inodo) del cgroup v2 que dice /proc/<pid>/cgroup, o None."""
+    from arx.modules import selfprotect
     path = _cgroup_path(cg_text)
     if path is None:
         return None
     try:
-        return os.stat(os.path.join(root or CGROUP_FS, path)).st_ino
+        return selfprotect._cg_stat(os.path.join(root or CGROUP_FS, path)).st_ino
     except OSError:
         return None
 
@@ -554,7 +532,11 @@ SIBLINGS_MAX = 64
 def _cgroup_has_own_mnt(path: str, host_mnt: str, proc: str = PROC) -> bool:
     """¿Algún proceso de ese cgroup (v2) vive en un espacio de montaje que no es el del host? El de un contenedor: sus
     demás procesos siguen en el suyo aunque uno haya entrado en el del host. Un servicio en su chroot, no."""
-    text = _read(os.path.join(CGROUP_FS, path, "cgroup.procs"), 1 << 16)
+    from arx.modules import selfprotect
+    try:   # desde la copia del árbol: un cgroup.procs tapado no lo hace pasar por un servicio del host
+        text = selfprotect._cg_text(os.path.join(CGROUP_FS, path, "cgroup.procs"), 1 << 16)
+    except OSError:
+        text = ""
     for tok in text.split()[:SIBLINGS_MAX]:
         if tok.isdigit():
             mnt = _ns(int(tok), "mnt", proc)

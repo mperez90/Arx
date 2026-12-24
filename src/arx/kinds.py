@@ -97,6 +97,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                               "freezer does not go through the kill() a rootkit hooks)"), True,
                         N_("a hidden process is unequivocal; freezing it is reversible, and the kernel still has to be "
                            "treated as compromised (reinstall from a trusted image)")),
+    "rootkit_cgroups_unseen": (0, N_("log and alert"), True,
+                               N_("without a checked copy of the cgroup tree, hidden processes are not looked for")),
     "sgid_new": (2, N_("remove its SGID bit (chmod g-s); the file stays as evidence"), True,
                  N_("it may come from a package → needs your word")),
     "file_caps_new": (2, N_("remove its capabilities (setcap -r); the file stays as evidence"), True,

@@ -34,6 +34,7 @@ import re
 import select
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -1036,7 +1037,7 @@ def _descendants(d: str) -> int | None:
 # ancla del lanzamiento y quién hay en cada cgroup se leen desde la raíz de cgroup2 abierta una vez (arx.cgroupfs.Root:
 # cgroup2 de verdad, y la raíz, no la de un espacio de nombres), con openat2 sin cruzar montajes. Un árbol que no es el
 # de /sys/fs/cgroup (las pruebas) se abre donde está.
-_cgroot: dict = {"root": None, "why": None, "kind": None, "at": None}
+_cgroot: dict = {"root": None, "why": None, "kind": None, "at": None, "told": None}
 CGROOT_RETRY_S = 30.0          # rev-cgvista2 (2): sin montaje propio, se vuelve a intentar cada esto
 OWN_MOUNT = ("open_tree",)
 INIT_CGROUP_NS = 0xEFFFFFFB    # el inodo del espacio de cgroups inicial (cgroupfs.INIT_CGROUP_NS)
@@ -1112,14 +1113,22 @@ def _cg_root():
 
 
 @contextlib.contextmanager
-def _cg_view(root: str, write: bool = False):
-    """(raíz, ruta relativa de `root` en ella, ¿es la de verdad?). Para /sys/fs/cgroup, la raíz abierta una vez (con
-    `write`, la copia de escritura del guardián si la tiene); para un árbol de prueba, uno abierto en el directorio más
-    alto que sigue siendo del árbol (tiene cgroup.controllers)."""
+def _cg_view(root: str, ns: bool = False):
+    """(raíz, ruta relativa de `root` en ella, ¿es la de verdad?). Para /sys/fs/cgroup, la copia del guardián
+    (cgroupfs.writable_tree, abierta al arrancar) o, sin ella (el gate, una orden suelta), la raíz abierta una vez: las
+    dos comprobadas (cgroup2, la raíz del árbol y la de PID 1). Con `ns` y dentro de un contenedor (cg_kind «ns»), la
+    raíz de su espacio (cgroup2, sin pedir que sea la del anfitrión): lo que se protege en el núcleo no la usa. La
+    jerarquía v1 «systemd» (/sys/fs/cgroup/systemd), la suya (cgroup v1). Sin ninguna, None (y cg_tree_why dice por
+    qué). Para un árbol de prueba, uno abierto en el directorio más alto que sigue siendo del árbol."""
     from arx import cgroupfs
     ab = os.path.abspath(root)
+    v1 = f"{CGROUP_ROOT}/systemd"
+    if ab == v1 or ab.startswith(v1 + "/"):
+        r = _cg_other_root("v1")
+        yield (r, os.path.relpath(ab, v1) if ab != v1 else "", True) if r is not None else (None, None, True)
+        return
     if ab == CGROUP_ROOT or ab.startswith(CGROUP_ROOT + "/"):
-        r = (cgroupfs.writable_tree() if write else None) or _cg_root()
+        r = cgroupfs.writable_tree() or _cg_root() or (_cg_other_root("ns") if ns else None)
         if r is None:
             yield None, None, True
             return
@@ -1145,23 +1154,79 @@ def _rel(*parts: str) -> str:
 
 # lo que el gate y el guardián leen o escriben del árbol de cgroups va por la raíz abierta (cgroupfs): un montaje encima
 # de una ruta no cambia lo que ven (lo fija una guardiana de test_0112_cgvista)
+class NoTree(OSError):
+    """Sin la raíz del árbol de cgroups (cg_tree_why dice por qué): lo de debajo no se mira por su ruta."""
+
+
 @contextlib.contextmanager
-def _cg_at(path: str, write: bool = False):
-    """(raíz, ruta relativa) de algo del árbol de cgroups, desde la de _cg_view de su carpeta. OSError sin raíz."""
-    d, name = os.path.split(os.path.abspath(path))
-    with _cg_view(d, write) as (r, base, _real):
+def _cg_at(path: str, ns: bool = True):
+    """(raíz, ruta relativa) de algo del árbol de cgroups, desde la de _cg_view de su carpeta (la raíz misma, si es
+    ella). `ns`: dentro de un contenedor, la raíz de su espacio (ver _cg_view). NoTree sin raíz."""
+    ab = os.path.abspath(path)
+    if ab == CGROUP_ROOT:
+        with _cg_view(ab, ns) as (r, base, _real):
+            if r is None:
+                raise NoTree(errno.ENODEV, "no cgroup2 root", path)
+            yield r, base
+        return
+    d, name = os.path.split(ab)
+    with _cg_view(d, ns) as (r, base, _real):
         if r is None:
-            raise OSError(errno.ENODEV, "no cgroup2 root", path)
+            raise NoTree(errno.ENODEV, "no cgroup2 root", path)
         yield r, _rel(base, name)
 
 
-def _cg_text(path: str, limit: int = 4096) -> str:
-    with _cg_at(path) as (r, rel):
+_cgother: dict = {}
+
+
+def _cg_other_root(kind: str):
+    """La raíz que no es la del sistema, abierta una vez y comprobada por su tipo: «ns», la del espacio de cgroups de un
+    contenedor en el que está PID 1 (cg_kind «ns»); «v1», la jerarquía v1 «systemd». None si no aplica o no se abre."""
+    from arx import cgroupfs
+    if kind in _cgother:
+        return _cgother[kind]
+    r = None
+    try:
+        if kind == "ns" and cg_kind() == "ns":
+            r = cgroupfs.Root(CGROUP_ROOT, clone=True, nsroot=True)
+        elif kind == "v1":   # sin ella, Root no se abre
+            r = cgroupfs.Root(f"{CGROUP_ROOT}/systemd", magic=cgroupfs.CGROUP_SUPER_MAGIC, clone=True)
+    except OSError:
+        r = None
+    _cgother[kind] = r
+    return r
+
+
+def cg_tree_why() -> str | None:
+    """Por qué no hay raíz del árbol de cgroups de este equipo (no es cgroup2, no es la raíz o no es la de PID 1, o no
+    aplica: «v1», «ns», «private»); None si la hay. Quien lee el árbol y no la tiene lo dice con esto."""
+    from arx import cgroupfs
+    if cgroupfs.writable_tree() is not None or _cg_root() is not None:
+        return None
+    return _cgroot.get("kind") or _cgroot.get("why") or "?"
+
+
+def cg_tree_findings() -> list[dict]:
+    """En cada barrido del guardián: sin raíz del árbol de cgroups, se dice (una vez por motivo); lo que lee de él
+    (contenedores, perfiles, procesos escondidos, mantenimiento, presión, confinamientos) no se mira por la ruta."""
+    if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return []
+    why = cg_tree_why()
+    if why is None or _cgroot.get("told") == why:
+        _cgroot["told"] = why
+        return []
+    _cgroot["told"] = why
+    return findings([{"at": time.time(), "action": "self_cgroup_tree", "why": why}])
+
+
+def _cg_text(path: str, limit: int = 4096, ns: bool = True) -> str:
+    with _cg_at(path, ns) as (r, rel):
         return r.read(rel, limit).decode("ascii", "replace")
 
 
-def _cg_stat(path: str) -> os.stat_result:
-    with _cg_at(path) as (r, rel):
+def _cg_stat(path: str, ns: bool = True) -> os.stat_result:
+    """os.stat desde la copia del árbol. `ns=False` para lo que va al núcleo: dentro de un contenedor, sin raíz."""
+    with _cg_at(path, ns) as (r, rel):
         return r.stat(rel)
 
 
@@ -1173,9 +1238,89 @@ def _cg_exists(path: str) -> bool:
         return False
 
 
+def _cg_isdir(path: str) -> bool:
+    try:
+        return stat.S_ISDIR(_cg_stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _cg_opendir(path: str) -> int:
+    """Un descriptor de una carpeta del árbol (para enganchar un programa a ese cgroup), abierto desde la copia."""
+    with _cg_at(path) as (r, rel):
+        return r._dir(rel)
+
+
+def _cg_entries(path: str) -> list[tuple[str, bool, int]]:
+    """[(nombre, es carpeta, inodo)] de una carpeta del árbol, desde la raíz. NoTree sin raíz; OSError si no se puede."""
+    with _cg_view(path, ns=True) as (r, base, _real):
+        if r is None:
+            raise NoTree(errno.ENODEV, "no cgroup2 root", path)
+        return r.entries(base)
+
+
+def cg_path_of_id(cg_id, root: str = CGROUP_ROOT, depth: int = 8, cache: dict | None = None) -> str | None:
+    """La ruta (relativa) del cgroup con ese id (el inodo de su carpeta), desde la raíz abierta; None si no está. Con
+    `cache` (id → ruta), lo de antes se comprueba antes de buscar."""
+    if not isinstance(cg_id, int) or cg_id <= 1:
+        return None
+    with _cg_view(root, ns=True) as (r, base, _real):
+        if r is None:
+            return None
+        hit = (cache or {}).get(cg_id)
+        if hit:
+            with contextlib.suppress(OSError):
+                if r.stat(_rel(base, hit)).st_ino == cg_id:
+                    return hit
+        todo, seen = [("", 0)], 0
+        while todo and seen < 20000:
+            rel, d = todo.pop()
+            try:
+                found = r.entries(_rel(base, rel))
+            except OSError:
+                continue
+            for name, isdir, ino in found:
+                if not isdir:
+                    continue
+                seen += 1
+                sub = f"{rel}/{name}" if rel else name
+                if ino == cg_id:
+                    if cache is not None:
+                        if len(cache) > 512:
+                            cache.clear()
+                        cache[cg_id] = sub
+                    return sub
+                if d + 1 < depth:
+                    todo.append((sub, d + 1))
+    return None
+
+
+_NO_TREE = "/proc/self/fd/-1"     # una ruta que no lleva a nada: sin copia del árbol, nada se hace por /sys/fs/cgroup
+
+
+def cg_tree_dir() -> str:
+    """La copia del árbol de cgroups como carpeta (/proc/self/fd/N: la de escritura del guardián o la raíz abierta con
+    open_tree), para quien escribe por rutas (el congelador). Sin copia, _NO_TREE (y cg_tree_why dice por qué)."""
+    from arx import cgroupfs
+    r = cgroupfs.writable_tree()
+    if r is None:
+        r = _cg_root()
+        if r is not None and getattr(r, "how", None) != "open_tree":
+            r = None
+    return f"/proc/self/fd/{r.fd}" if r is not None else _NO_TREE
+
+
+def _cg_list(path: str) -> list[tuple[str, bool]]:
+    """[(nombre, es carpeta)] de una carpeta del árbol, desde la raíz. NoTree sin raíz; OSError si no se puede."""
+    with _cg_view(path, ns=True) as (r, base, _real):
+        if r is None:
+            raise NoTree(errno.ENODEV, "no cgroup2 root", path)
+        return r.listdir(base)
+
+
 def _cg_put(path: str, text: str) -> None:
     """Escribe `text` en un fichero del árbol de cgroups (entero, desde el principio)."""
-    with _cg_at(path, write=True) as (r, rel):
+    with _cg_at(path) as (r, rel):
         fd = r.open(rel, os.O_WRONLY | os.O_TRUNC)
         try:
             os.write(fd, text.encode("ascii"))
@@ -1184,7 +1329,7 @@ def _cg_put(path: str, text: str) -> None:
 
 
 def _cg_rmdir(path: str) -> None:
-    with _cg_at(path, write=True) as (r, rel):
+    with _cg_at(path) as (r, rel):
         parent, _, name = rel.rpartition("/")
         fd = r._dir(parent)
         try:
@@ -2611,6 +2756,9 @@ def cg_mounts_watch(who: str, pid: int | None = None, now: float | None = None) 
     cur = cgroupfs.cgroup2_mounts(info)
     if cur is None:
         return []   # no se pudo leer (no es «no hay ninguno»)
+    # solo el del sistema (/sys/fs/cgroup, o su unified/): otro (el /sys de un chroot, montado y quitado) ni se dice ni
+    # se toca
+    cur = {m: ro for m, ro in cur.items() if m in (CGROUP_ROOT, CGROUP_ROOT + "/unified")}
     if st["base"] is None:
         # rev-cgvista3 (revisión, C3): en el espacio de pid 1, fuera de un contenedor, de escritura siempre: uno de
         # solo lectura ya en la primera mirada no es «así estaba»
@@ -2703,6 +2851,8 @@ def cg_options_findings(now: float | None = None) -> list[dict]:
     st = _cgopts
     if st["at"] is not None and now - st["at"] < CG_MOUNTS_EVERY_S:
         return []
+    if cg_kind() is not None:
+        return []   # en un contenedor (o v1) las opciones son del anfitrión: ni se reponen ni se avisa
     st["at"] = now
     cur = cgroupfs.cgroup2_options()
     if st["opts"] is None:
@@ -6450,7 +6600,7 @@ class Keeper:
         for path in list(sessions or [])[:1024]:
             if isinstance(path, str) and re.fullmatch(r"user\.slice/user-\d+\.slice/[A-Za-z0-9@_.:-]+\.scope", path):
                 try:
-                    ids.add(_cg_stat(os.path.join(CGROUP_ROOT, path)).st_ino)
+                    ids.add(_cg_stat(os.path.join(CGROUP_ROOT, path), ns=False).st_ino)
                 except OSError:
                     continue
         try:
@@ -12800,6 +12950,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("its unit does not ask for it; a drop-in can (ProtectControlGroups=private, "
                                   "PrivatePIDs=). Look at:  systemctl cat arx-gate"),
                         "fp_key": "self_tamper|cgprivate"})
+        elif a == "self_cgroup_tree":   # sin la raíz del árbol de cgroups en el guardián
+            out.append({"sev": "low" if e.get("why") in ("v1", "ns") else "high", "kind": "self_tamper",
+                        "detail": tr("Arx's guardian cannot open the cgroup tree of this server ({why}): what it reads "
+                                     "from it (containers, service profiles, hidden processes, maintenance, pressure, "
+                                     "confinements) is not looked at by its path", why=e.get("why") or "?"),
+                        "why": tr("it is read from a copy of the tree checked to be cgroup2 and PID 1's, never by its "
+                                  "path. Look at:  findmnt -R /sys/fs/cgroup"),
+                        "fp_key": "self_tamper|cgtree"})
         elif a == "self_cgroup_options":   # rev-cgvista3 (3b): en un repaso del guardián (solo él las repone)
             found, was = ",".join(e.get("found") or []) or "—", ",".join(e.get("was") or []) or "—"
             out.append({"sev": "high" if e.get("restored") else "crit", "kind": "self_tamper",
@@ -15360,6 +15518,13 @@ def relay_findings() -> list[dict]:
                         "why": tr("without its beat the kernel lets go of the gate's protection; look at:  journalctl "
                                   "-u arx-gate-relay"),
                         "fp_key": f"self_tamper|relay_stale|{since}"})
+        if s.get("cg_missing"):
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("{n} file(s) of the cgroup of Arx's relay could not be put in its set: they are "
+                                     "not guarded", n=s.get("cg_missing")),
+                        "why": tr("they are found in a checked copy of the cgroup tree, never by its path. Look at:  "
+                                  "journalctl -u arx-gate-relay"),
+                        "fp_key": f"self_tamper|relay_cgfiles|{since}"})
         if s.get("unguarded"):
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("this kernel does not take the kernel guard of Arx's relay (task_kill, ptrace)"),
@@ -15644,7 +15809,7 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
     try:     # rev-cgvista3 (3b): los montajes de cgroup2 de pid 1 y del guardián, de escritura
-        extra += cg_mount_findings() + cg_options_findings()
+        extra += cg_mount_findings() + cg_options_findings() + cg_tree_findings()
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
     try:     # verificación N1 y N2: ¿systemd sigue diciendo que el proceso principal es este, y sigue en su cgroup?

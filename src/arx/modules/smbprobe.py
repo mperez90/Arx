@@ -1151,19 +1151,6 @@ def _hook_task_free(off: dict) -> None:
 
 
 # ── los desbordes del mapa de tocados, por cgroup (rev-cierre-det10, A1) ─────────────────────────────────────────
-def _cgroup_mount() -> str:
-    """Donde está montado cgroup2: /sys/fs/cgroup o, en un sistema híbrido, /sys/fs/cgroup/unified."""
-    try:
-        with open(f"{PROC}/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
-            for line in f.read(1 << 20).split("\n"):
-                left, sep, right = line.partition(" - ")
-                if sep and right.split(" ", 1)[0] == "cgroup2":
-                    return left.split(" ")[4]
-    except OSError:
-        pass
-    return "/sys/fs/cgroup"
-
-
 def _cgid(pid: int | None) -> int | None:
     """El id del cgroup (v2) de un proceso: el inodo de su directorio, el mismo que da el núcleo (kn->id)."""
     if not pid:
@@ -1175,24 +1162,18 @@ def _cgid(pid: int | None) -> int | None:
         return None
     if path is None:
         return None
-    try:
-        return os.stat(_cgroup_mount().rstrip("/") + "/" + path.strip().lstrip("/")).st_ino
+    from arx.modules import selfprotect
+    try:   # desde la copia del árbol (la raíz de cgroup2, también la de unified/ en un híbrido)
+        return selfprotect._cg_stat(selfprotect.CGROUP_ROOT + "/" + path.strip().lstrip("/")).st_ino
     except OSError:
         return None
 
 
 def _cgroup_path(cgid: int) -> str:
     """La ruta de un cgroup por su id (para decir cuál llena el mapa); su número si ya no está."""
-    root = _cgroup_mount().rstrip("/")
-    for d, dirs, _files in os.walk(root):
-        try:
-            if os.stat(d).st_ino == cgid:
-                return d[len(root):] or "/"
-        except OSError:
-            continue
-        if d.count("/") - root.count("/") >= 6:
-            dirs[:] = []
-    return f"cgroup {cgid}"
+    from arx.modules import selfprotect
+    got = selfprotect.cg_path_of_id(cgid, depth=7)
+    return f"/{got}" if got else f"cgroup {cgid}"
 
 
 def _seed_over(cgs: set[int]) -> None:

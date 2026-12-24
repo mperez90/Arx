@@ -657,7 +657,7 @@ def user_cgroups(uids, root: str | None = None) -> dict[int, str]:
     for uid in sorted(uids):
         name = f"user-{int(uid)}.slice"
         try:
-            out[selfprotect._cg_stat(os.path.join(base, name)).st_ino] = name
+            out[selfprotect._cg_stat(os.path.join(base, name), ns=False).st_ino] = name
         except OSError:
             continue
     return out
@@ -2456,7 +2456,7 @@ def service_cgroups(skip: set | None = None, root: str | None = None) -> dict[in
         if _OWN_UNIT_RE.match(unit) or skip and (unit in skip or path in skip):
             continue
         try:
-            out[selfprotect._cg_stat(os.path.join(base, path)).st_ino] = unit
+            out[selfprotect._cg_stat(os.path.join(base, path), ns=False).st_ino] = unit
         except OSError:   # terminó entre medias
             continue
         if len(out) >= bpflsm.MAX_PROTECT:
@@ -3080,7 +3080,7 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
         def opened(name: str, flags: int) -> int:
             if files is not None:
                 return files.open(rel, name, flags)
-            with selfprotect._cg_at(os.path.join(cgroup_root, rel, name), write=True) as (r, at):
+            with selfprotect._cg_at(os.path.join(cgroup_root, rel, name)) as (r, at):
                 return r.open(at, flags)
 
         for name, want in limits.items():
@@ -3146,7 +3146,7 @@ class HeldSliceLimits:
         for d in selfprotect._slices_above(root)[:1]:   # el de Arx; encima, la raíz
             for name in self.NAMES:
                 try:
-                    with selfprotect._cg_at(os.path.join(d, name), write=True) as (r, rel):
+                    with selfprotect._cg_at(os.path.join(d, name)) as (r, rel):
                         self.fds[(os.path.basename(d), name)] = r.open(rel, os.O_RDWR)
                 except OSError:
                     continue

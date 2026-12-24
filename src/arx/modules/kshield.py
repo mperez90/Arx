@@ -1078,7 +1078,7 @@ def pod_levels(root: str = "/sys/fs/cgroup") -> dict:
     for rel in ("kubepods.slice/kubepods-burstable.slice", "kubepods.slice/kubepods-besteffort.slice",
                 "kubepods/burstable", "kubepods/besteffort"):
         try:
-            out[selfprotect._cg_stat(os.path.join(root, rel)).st_ino] = 3
+            out[selfprotect._cg_stat(os.path.join(root, rel), ns=False).st_ino] = 3
         except OSError:
             continue
     return out
@@ -1092,7 +1092,7 @@ def deep_levels(root: str = "/sys/fs/cgroup") -> dict:
     out = {}
     for path, _unit in unitpath.running(root, (3,)):
         try:
-            out[selfprotect._cg_stat(os.path.join(root, path.rsplit("/", 1)[0])).st_ino] = 3
+            out[selfprotect._cg_stat(os.path.join(root, path.rsplit("/", 1)[0]), ns=False).st_ino] = 3
         except OSError:
             continue
     out.update(pod_levels(root))
