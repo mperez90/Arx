@@ -44,7 +44,7 @@ def record(entry: dict, now: datetime | None = None) -> None:
     path = _dir() / f"{now:%Y-%m}.jsonl"
     with _lock:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
+        with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as f:   # un nombre que no es UTF-8
             f.write(line + "\n")
 
 

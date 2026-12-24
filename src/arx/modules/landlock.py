@@ -85,7 +85,7 @@ def ll_open(path, libc=None):
     if sys.platform.startswith("linux"):   # 437 es otra llamada en otros sistemas
         libc = libc or ll_libc()
         how = ctypes.create_string_buffer(struct.pack("=QQQ", O_PATH | os.O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS), 24)
-        fd = libc.syscall(ctypes.c_long(SYS_OPENAT2), ctypes.c_long(AT_FDCWD), ctypes.c_char_p(path.encode()), how,
+        fd = libc.syscall(ctypes.c_long(SYS_OPENAT2), ctypes.c_long(AT_FDCWD), ctypes.c_char_p(os.fsencode(path)), how,
                           ctypes.c_size_t(24))
         if fd >= 0:
             return int(fd)

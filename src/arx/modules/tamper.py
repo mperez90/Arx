@@ -23,12 +23,10 @@ Coste en reposo: una petición netlink, ~15 lecturas de /proc/sys y ~8 `stat` po
 from __future__ import annotations
 
 import glob
-import json
 import os
 import re
 import socket
 import struct
-import subprocess
 import time
 
 from arx import runcmd
@@ -217,14 +215,8 @@ def weakenings(before: dict, after: dict) -> list[dict]:
 
 
 def _list_ruleset() -> dict | None:
-    if not runcmd.tool("nft"):
-        return None
-    try:
-        r = runcmd.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True, timeout=LIST_TIMEOUT_S,
-                           env={"LC_ALL": "C"})
-        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
+    from arx.modules import nftrules
+    return nftrules.host_listing(as_json=True, timeout=LIST_TIMEOUT_S) if runcmd.tool("nft") else None
 
 
 def firewall(now: float | None = None, generation=None, lister=None) -> list[dict]:

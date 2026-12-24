@@ -1206,7 +1206,9 @@ def _real_kubelet(pid: str, proc: str) -> bool:
         exe = os.readlink(f"{proc}/{pid}/exe")
     except OSError:
         return False
-    if exe.endswith(" (deleted)") or not _root_only(exe) or not kubelet_package_file(exe):
+    from arx.modules import exeid
+    if exe.endswith(" (deleted)") or not _root_only(exe) or not kubelet_package_file(exe) \
+            or exeid.another(int(pid), exe, proc):
         return False
     cg = next((ln[3:].strip() for ln in textlines(_read(f"{proc}/{pid}/cgroup") or "") if ln.startswith("0::")),
               None)

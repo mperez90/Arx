@@ -138,6 +138,14 @@ class WithoutTheBpfLsm(_Replay):
         st = {"loaded": False, "why": "no bpf", "why_code": None, "totp_wait": False, "accounts": "x"}
         self.assertIsNone(self.run_in_force([RESTARTING, st], lsm=False))
 
+    def test_the_secrets_still_being_taken_is_a_check_mark_with_its_note(self):
+        """Sin LSM bpf, con las cuentas ya dentro y el gate tomando aún los secretos: puesta (✓) y la nota aparte."""
+        st = {"loaded": False, "why": "no bpf", "why_code": None, "totp_wait": True, "totp_wait_why": "kernel",
+              "accounts": "x"}
+        got = self.run_in_force([RESTARTING, st], lsm=False)
+        self.assertIsInstance(got, selfprotect.InForceButNoWindowYet)
+        self.assertIn("aún está tomando", got)
+
     def test_off_in_the_gate_is_not_a_check_mark(self):
         st = {"loaded": False, "why": "off", "why_code": "off", "totp_wait": False, "accounts": "x"}
         self.assertIsNotNone(self.run_in_force([RESTARTING, st], lsm=False))

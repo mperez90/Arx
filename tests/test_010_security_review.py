@@ -88,7 +88,7 @@ class MinerWords(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
         self.verified = {"/usr/bin/grep"}
-        for p in (mock.patch.object(sensors, "_verified_exe", lambda exe, now: exe in self.verified),
+        for p in (mock.patch.object(sensors, "_verified_exe", lambda exe, now, *_who: exe in self.verified),
                   mock.patch.object(response, "_is_own_process", lambda pid: False),
                   mock.patch.object(sensors, "_cpu_seen", {}),
                   mock.patch.object(execwatch, "_stat", lambda pid: None)):

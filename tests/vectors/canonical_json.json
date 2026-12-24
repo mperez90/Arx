@@ -1,0 +1,59 @@
+{
+ "note": "JSON can\u00f3nico (claves ordenadas, sin espacios, sin escapar lo que no es ASCII; un sustituto suelto como \\udcXX en min\u00fasculas, como JSON.stringify): lo firma un nodo y lo comprueba el Worker. Lo leen tests/test_0112_nombres_rutas.py y tools/network-worker/test/canonical.test.mjs",
+ "cases": [
+  {
+   "why": "un nombre que no es UTF-8 (un sustituto suelto)",
+   "obj": {
+    "path": "/tmp/x\udcff\udcfe",
+    "n": 1
+   },
+   "hex": "7b226e223a312c2270617468223a222f746d702f785c75646366665c7564636665227d"
+  },
+  {
+   "why": "el sustituto tambi\u00e9n en una clave",
+   "obj": {
+    "a\udcff": [
+     "b"
+    ],
+    "z": null
+   },
+   "hex": "7b22615c7564636666223a5b2262225d2c227a223a6e756c6c7d"
+  },
+  {
+   "why": "un sustituto alto suelto",
+   "obj": {
+    "s": "\ud800"
+   },
+   "hex": "7b2273223a225c7564383030227d"
+  },
+  {
+   "why": "lo que no se imprime (control) y U+2028",
+   "obj": {
+    "s": "a\u0001b\n\t\u2028"
+   },
+   "hex": "7b2273223a22615c7530303031625c6e5c74e280a8227d"
+  },
+  {
+   "why": "UTF-8 de verdad, tambi\u00e9n fuera del plano b\u00e1sico",
+   "obj": {
+    "s": "a\u00f1o \ud83d\udee1",
+    "t": true
+   },
+   "hex": "7b2273223a2261c3b16f20f09f9ba1222c2274223a747275657d"
+  },
+  {
+   "why": "claves ordenadas",
+   "obj": {
+    "b": 2,
+    "a": [
+     3,
+     {
+      "d": 4,
+      "c": 5
+     }
+    ]
+   },
+   "hex": "7b2261223a5b332c7b2263223a352c2264223a347d5d2c2262223a327d"
+  }
+ ]
+}
