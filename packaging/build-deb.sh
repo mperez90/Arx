@@ -457,7 +457,8 @@ assert text.count("@ARX_PKG_STOP@\n") == 1
 with open(path, "w") as f:
     f.write(text.replace("@ARX_PKG_STOP@\n", helpers))
 PY
-sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/postrm" && rm -f "$PKG/DEBIAN/postrm.bak"
+sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/postrm"
+rm -f "$PKG/DEBIAN/postrm.bak"
 chmod 0755 "$PKG/DEBIAN/postrm"
 
 # 3) empaquetar

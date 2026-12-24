@@ -60,8 +60,23 @@ class TheWindowIsOfTheGateThatOpenedIt(unittest.TestCase):
         self.assertFalse(os.path.exists(gate.WINDOW_LOST))
 
     def test_opening_it_says_that_a_restart_of_the_gate_closes_it(self):
-        src = open(selfprotect.__file__, encoding="utf-8", newline="\n").read()
-        self.assertIn("Restarting the gate (systemctl restart arx-gate) closes it", src)
+        import contextlib
+        import io
+        import types
+
+        from arx import accounts
+        out = io.StringIO()
+        with mock.patch.object(accounts, "authorize_creds", lambda *a, **k: types.SimpleNamespace(gate={})), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"ok": True}), \
+                mock.patch.object(selfprotect, "ask_relaying", lambda req, **k: {"ok": True}), \
+                mock.patch.object(selfprotect, "gate_without_accounts", lambda: False), \
+                mock.patch.object(selfprotect, "remove_dropin", lambda: None), \
+                mock.patch.object(selfprotect, "gate_tainted", lambda: False), \
+                mock.patch.object(selfprotect.config, "load_config", lambda: {}), \
+                mock.patch.object(selfprotect.config, "load_config_disk", lambda: {}), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(selfprotect.run(types.SimpleNamespace(protect_cmd="unlock", minutes=5)), 0)
+        self.assertIn("Reiniciar el gate (systemctl restart arx-gate) la cierra", out.getvalue())
 
 
 if __name__ == "__main__":

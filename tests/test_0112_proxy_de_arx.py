@@ -19,6 +19,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import config_cli, selfprotect, service  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _cuentas_fake import _Gate  # noqa: E402
 
 
 class TheProxyIsAUrlAndNothingElse(unittest.TestCase):
@@ -37,6 +39,8 @@ class TheProxyIsAUrlAndNothingElse(unittest.TestCase):
     def test_a_user_and_a_password_are_refused_with_the_reason(self):
         why = service.proxy_url_problem("http://u:p@proxy:3128")
         self.assertIn("a la vista de cualquiera", why)
+        for url in ("http://pr oxy:3128", "http://proxy:3128\nx", "http://proxy:3128\t"):
+            self.assertIn("sin espacios", service.proxy_url_problem(url), url)
 
     def test_empty_is_no_proxy(self):
         self.assertEqual(config_cli.parse(config_cli._schema()["network.proxy"], ""), "")
@@ -79,6 +83,70 @@ class ArxWritesItsOwnDropin(unittest.TestCase):
         with open(p, "a", encoding="utf-8") as f:
             f.write("ExecStartPre=/tmp/x\n")
         self.assertFalse(selfprotect._only_proxy(p))
+
+    def keep(self, found, st=None):
+        """keep_units con estos drop-ins ajenos en arx.service; st None: el gate no contesta (a ciegas)."""
+        from arx.modules import gate
+        removed = []
+        with mock.patch.object(selfprotect, "_in_guard_unit", lambda: True), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None), \
+                mock.patch.object(selfprotect, "_identity_units", lambda: ("arx.service",)), \
+                mock.patch.object(selfprotect, "foreign_dropins",
+                                  lambda unit, acc, proxy=None: list(found) if unit == "arx.service" else []), \
+                mock.patch.object(selfprotect.os, "unlink", lambda p: removed.append(p)), \
+                mock.patch.object(selfprotect, "_daemon_reload", lambda: True), \
+                mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: []), \
+                mock.patch.object(selfprotect, "_keep_unit_files", lambda: ([], [])), \
+                mock.patch.object(gate, "keep_own_limits", lambda *a, **k: []):
+            out = selfprotect.keep_units({"protect": {"enabled": True}}, st, wait=False)
+        return removed, out
+
+    def foreign(self, name, text):
+        p = os.path.join(self.d, name)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return p
+
+    def test_without_the_gate_arxs_proxy_dropin_waits_and_a_foreign_one_goes(self):
+        service.write_proxy_dropin("http://proxy:3128")
+        theirs = self.foreign("70-x.conf", "[Service]\nExecStartPre=/tmp/x\n")
+        removed, _out = self.keep([self.path, theirs])
+        self.assertEqual(removed, [theirs])           # el de Arx se juzga cuando el gate diga qué proxy avala
+
+    def test_a_foreign_proxy_dropin_is_removed_and_the_notice_says_arxs_way(self):
+        proxy = self.foreign("70-proxy.conf", "[Service]\nEnvironment=https_proxy=http://x:1\n")
+        removed, out = self.keep([proxy], st={"ok": True})
+        self.assertEqual(removed, [proxy])
+        self.assertIn("arx config set network.proxy", out[-1].get("fix", ""))
+        other = self.foreign("70-env.conf", "[Service]\nEnvironment=FOO=1\n")
+        removed, out = self.keep([other], st={"ok": True})
+        self.assertEqual(removed, [other])
+        self.assertNotIn("fix", out[-1])                   # no era un proxy: sin la vía del proxy
+
+    def test_an_update_writes_it_from_the_configuration(self):
+        from arx import config
+        from arx.modules import dnsearly, gate
+        units = {n: os.path.join(self.d, n) for n in ("arx.service", "arx-gate.service", "arx-dnsearly.service")}
+        for p in units.values():
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("[Service]\nExecStart=/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz service run\n")
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "state")}), \
+                mock.patch.object(service, "_systemd_available", lambda: True), \
+                mock.patch.object(service, "_is_root", lambda: True), \
+                mock.patch.object(service, "_refresh_auto_timer", lambda: None), \
+                mock.patch.object(service, "UNIT_PATH", units["arx.service"]), \
+                mock.patch.object(service, "SLICE_PATH", os.path.join(self.d, "arx.slice")), \
+                mock.patch.object(service, "MAINTENANCE_SLICE_PATH", os.path.join(self.d, "arx-maintenance.slice")), \
+                mock.patch.object(service, "_refresh_own_units", lambda sealed: []), \
+                mock.patch.object(service, "_persist_audit_rules", lambda: None), \
+                mock.patch.object(dnsearly, "UNIT_PATH", units["arx-dnsearly.service"]), \
+                mock.patch.object(gate, "UNIT_PATH", units["arx-gate.service"]), \
+                mock.patch.object(selfprotect, "settings", lambda cfg=None: {"enabled": False}), \
+                mock.patch.object(config, "load_config", lambda: {"network": {"proxy": "http://proxy:3128"}}):
+            self.assertEqual(service.refresh_maintenance(), 0)
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), service.proxy_dropin_text("http://proxy:3128"))
 
     def test_setting_it_writes_the_dropin(self):
         with mock.patch.object(config_cli, "_word_ok", lambda cfg, key, new: True), \
@@ -138,6 +206,14 @@ class WhatArxGoesThroughIsNeverCut(unittest.TestCase):
         for h in ("hooks.example.com", "egress.example", "10.0.0.8"):
             self.assertEqual(got.get(h), "export", h)
         self.assertNotIn("not-configured.example", got)
+
+
+class TheGateSaysTheProxyItVouches(_Gate):
+    def test_its_status_carries_the_proxy_of_its_configuration(self):
+        from arx import config
+        config.save_config({**config.load_config_disk(), "network": {"proxy": "http://proxy:3128"}})
+        self.start()
+        self.assertEqual(self.ask({"op": "status"}).get("proxy"), "http://proxy:3128")
 
 
 if __name__ == "__main__":

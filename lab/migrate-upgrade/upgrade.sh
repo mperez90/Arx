@@ -227,6 +227,8 @@ for line in open('/var/lib/arx/incidents.jsonl'):
         continue
     if e.get('sev') == 'crit':
         print(e.get('kind'), '·', str(e.get('detail'))[:160])" 2>/dev/null)
+        check "el registro de incidentes se puede leer y tiene algo" test -s /var/lib/arx/incidents.jsonl
+        # testigo: el registro de incidentes está y no está vacío (la comprobación de arriba)
         check "ningún crítico" test -z "$CRIT"
         [ -n "$CRIT" ] && sed 's/^/      · /' <<<"$CRIT"
         if [ "$NOGUARD" = 1 ]; then

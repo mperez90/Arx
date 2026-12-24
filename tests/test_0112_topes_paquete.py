@@ -44,17 +44,17 @@ class TheVouchedTransactionOfThePackage(unittest.TestCase):
         k.events, k.lock = [], __import__("threading").Lock()
         return k
 
-    def limit_denial(self):
-        return {"sender": 1, "sig": 254, "n": 4, "target": 99, "uid": 0, "comm": "systemd"}
+    def limit_denial(self, sender=1):
+        return {"sender": sender, "sig": 254, "n": 4, "target": 99, "uid": 0, "comm": "systemd"}
 
-    def poll(self, k, alive_start):
+    def poll(self, k, alive_start, sender=1):
         with mock.patch.object(selfprotect, "_unit_limit", lambda t, root=None: "arx-dnsearly.service/pids.max"), \
                 mock.patch.object(selfprotect, "_stat",
                                   lambda pid: (1, alive_start) if pid == MGR and alive_start else None), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None), \
                 mock.patch.object(selfprotect, "_tries_full", lambda s: []), \
                 mock.patch.object(selfprotect, "_exe", lambda pid: "/usr/lib/systemd/systemd"):
-            k.sec.tries = [self.limit_denial()]
+            k.sec.tries = [self.limit_denial(sender)]
             return [e for e in k.poll() if e.get("action") == "self_denied"]
 
     def test_the_gate_that_vouches_notes_the_manager_in_its_set(self):
@@ -69,6 +69,21 @@ class TheVouchedTransactionOfThePackage(unittest.TestCase):
         k.sec.anchor_put(bpflsm.ANCHOR_PKG_TX, MGR, MGR_START, 1.0, bytes(32))
         self.assertEqual(self.poll(k, MGR_START), [])
         self.assertEqual(k.pkg_limits_quiet, 4)
+
+    def test_only_what_systemd_puts_back_is_counted(self):
+        k = self.keeper()
+        k.sec.anchor_put(bpflsm.ANCHOR_PKG_TX, MGR, MGR_START, 1.0, bytes(32))
+        self.assertEqual(len(self.poll(k, MGR_START, sender=4242)), 1)   # otro proceso, también en la transacción
+        self.assertEqual(int(getattr(k, "pkg_limits_quiet", 0) or 0), 0)
+
+    def test_one_transaction_at_a_time(self):
+        k = self.keeper()
+        k.sec.anchor_put(bpflsm.ANCHOR_PKG_TX, 77, 1, 1.0, bytes(32))       # la de antes
+        with mock.patch.object(selfprotect, "package_manager", lambda proc="/proc": MGR), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, MGR_START)):
+            k._note_package_tx()
+        self.assertEqual([a for a in k.sec.anchors() if a[0] == bpflsm.ANCHOR_PKG_TX],
+                         [(bpflsm.ANCHOR_PKG_TX, MGR, MGR_START)])
 
     def test_without_it_or_once_it_ended_they_are_said(self):
         k = self.keeper()
