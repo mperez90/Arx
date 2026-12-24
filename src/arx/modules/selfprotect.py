@@ -7595,7 +7595,6 @@ class Keeper:
         Vale una vez. Lo que anuncia solo lo puede anunciar el guardián (is_service): una marca en /run/arx escrita por
         otro no lo confirma. Solo contesta al ExecStopPost de esa parada (el ControlPID de arx.service, en su cgroup):
         otro no puede gastar el anuncio antes que él."""
-        import hmac
         if not _stop_post_of_guard(pid):
             return {"ok": False, "why": "peer"}
         m = getattr(self, "mem_restart", None) or {}
