@@ -268,5 +268,109 @@ class TheGateLeavesOnlyForTheTransactionThatUsedThePermit(unittest.TestCase):
         self.assertEqual((p["used_by"]["via_pid"], p["used_by"]["via_born"]), (4242, 777))
 
 
+OLD = os.path.join(HERE, "data", "deb-0.1.1.1")   # los scripts del .deb de 0.1.1.1, tal cual los dejó su build-deb.sh
+# el Arx instalado niega al preinst de la anterior lo que su prerm marcó (upgrade_permit.refused_here)
+ARX_SEQ = ARX.replace('  "authorize-upgrade --check upgrade"*) cat',
+                      '  "authorize-upgrade --check upgrade"*)\n'
+                      '    [ -f "$FAKE/../run/arx/downgrade-refused" ] && exit 3\n'
+                      '    cat')
+
+
+class TheWholeDpkgSequence(_Down):
+    """La bajada entera en el orden de dpkg (Debian Policy 6.6), con los scripts de esta versión y los de 0.1.1.1:
+    prerm de la instalada «upgrade 0.1.1.1» (si falla: prerm de la nueva «failed-upgrade», que en 0.1.1.1 acepta), preinst
+    de la nueva (si falla: su postrm y el postinst de la instalada, «abort-upgrade»), desempaquetar, postrm de la
+    instalada y postinst de la nueva."""
+    ARX = ARX_SEQ
+
+    def old(self, name):
+        with open(os.path.join(OLD, name), encoding="utf-8") as f:
+            return f.read()
+
+    def dpkg(self):
+        steps = []
+
+        def run(text, *args):
+            r, _calls = self.run_script(text, *args)
+            steps.append((args[0], r.returncode))
+            return r.returncode
+        if run(deb_script("prerm"), "upgrade", "0.1.1.1") != 0 and run(self.old("prerm"), "failed-upgrade", "0.1.3"):
+            run(deb_script("postinst"), "abort-upgrade", "0.1.1.1")
+            return steps
+        if run(self.old("preinst"), "upgrade", "0.1.3") != 0:
+            run(self.old("postrm"), "abort-upgrade", "0.1.3")
+            run(deb_script("postinst"), "abort-upgrade", "0.1.1.1")
+            return steps
+        steps.append(("unpack", 0))
+        run(deb_script("postrm"), "upgrade", "0.1.1.1")
+        run(self.old("postinst"), "configure", "0.1.3")
+        return steps
+
+    def test_with_the_permit_the_older_version_comes_up_with_its_guardian(self):
+        steps = self.dpkg()
+        self.assertIn(("unpack", 0), steps)
+        self.assertEqual(steps[-1], ("configure", 0))
+        self.assertEqual(self.state("arx.service"), "active")              # su postinst, por la marca
+        self.assertFalse(self.exists("run/arx/package-upgrade-active"))
+        self.assertTrue(self.gone(self.gdropin) and self.gone(self.ddropin))
+
+    def test_a_gate_that_does_not_leave_stops_the_transaction_before_unpacking(self):
+        self.put("arx-gate.service.refuse", "1")
+        self.alive_in_cgroup("arx-gate.service")
+        steps = self.dpkg()
+        self.assertEqual(steps[:3], [("upgrade", 1), ("failed-upgrade", 0), ("upgrade", 1)])
+        self.assertNotIn(("unpack", 0), steps)
+        self.assertEqual(self.state("arx.service"), "active")              # el postrm abort-upgrade lo devuelve
+        self.assertTrue(os.path.exists(self.gdropin) and os.path.exists(self.ddropin))
+
+    def test_without_the_permit_the_older_preinst_refuses_too(self):
+        self.put("arx.check.rc", "3")
+        steps = self.dpkg()
+        self.assertNotIn(("unpack", 0), steps)
+        self.assertEqual(self.state("arx-gate.service"), "active")
+        self.assertEqual(self.state("arx.service"), "active")
+
+
+class TheRpmTriggerAsksWithoutAVersion(unittest.TestCase):
+    """`arx authorize-upgrade --check upgrade` sin --to (el %triggerprein no la sabe): la del paquete que tiene abierto el
+    gestor de paquetes, cada una comprobada; se imprimen. Sin poder leerla, como hasta ahora."""
+
+    def run_cli(self, found, verdicts=None):
+        import argparse
+        import contextlib
+        import io
+        from arx import cli
+        from arx.modules import upgrade_permit as up
+        seen = []
+
+        def check(what, to, background=False, path=None):
+            seen.append((what, to, path))
+            return (verdicts or {}).get(to, (True, ""))
+        out, err = io.StringIO(), io.StringIO()
+        args = argparse.Namespace(check="upgrade", to=None, file=None, remove=False)
+        with mock.patch.object(cli, "_is_root", lambda: True), \
+                mock.patch.object(up, "transaction_packages", found if callable(found) else lambda strict=False: found), \
+                mock.patch.object(up, "check", check), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.cmd_authorize_upgrade(args)
+        return rc, out.getvalue(), err.getvalue(), seen
+
+    def test_the_version_of_the_package_being_installed(self):
+        rc, out, _err, seen = self.run_cli([("/var/cache/dnf/arx-0.1.1.1-1.noarch.rpm", "0.1.1.1-1")])
+        self.assertEqual((rc, out.strip()), (0, "0.1.1.1-1"))
+        self.assertEqual(seen, [("upgrade", "0.1.1.1-1", "/var/cache/dnf/arx-0.1.1.1-1.noarch.rpm")])
+
+    def test_denied_is_3(self):
+        rc, _out, err, _seen = self.run_cli([("/x.rpm", "0.1.1.1-1")], {"0.1.1.1-1": (False, "arx: sin permiso")})
+        self.assertEqual(rc, 3)
+        self.assertIn("sin permiso", err)
+
+    def test_unreadable_falls_back_to_the_old_check(self):
+        def unreadable(strict=False):
+            raise ValueError("x")
+        _rc, _out, _err, seen = self.run_cli(unreadable)
+        self.assertEqual(seen, [("upgrade", None, None)])
+
+
 if __name__ == "__main__":
     unittest.main()
