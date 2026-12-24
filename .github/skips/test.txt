@@ -2,24 +2,24 @@
 # algo que no está aquí (ARX_TESTS_SKIPS). Lo que «corre en el trabajo root» lo corre ese trabajo, como root en el
 # runner o, si necesita el LSM bpf, en su VM Debian 13 (scripts/ci-root-vm.sh); lo que allí aún se salta, con su
 # porqué, está en .github/skips/root.txt.
-test_0112_cob_kernel_root.BpfLoads.test_a_bpf_program_from_a_session_that_does_not_administer  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.Connector.test_an_escalation_is_stopped_at_once  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.DeleteGroup.test_fid_events_of_a_real_rm  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_a_flood_of_user_namespaces_does_not_sweep_the_log  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_a_learned_file_capability_is_let_through  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_a_loginuid_nobody_knows_outside_its_slice_is_a_service  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_a_mounted_disk_for_writing  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_all_hooks_load  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_an_authenticated_su_session_is_an_administrators  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_another_persons_ssh_agent  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_groups_in_containers_and_only_sensitive_ones  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_if_the_verifier_refuses_the_fcap_exemption_it_loads_without_it  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_memory_of_a_victim_through_another_thread  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_memory_of_sshd  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_more_than_32_groups_hide_nothing  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_setuid_with_an_abused_capability  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_the_variant_without_the_login_session_only_records  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_cob_kernel_root.KernelCover.test_user_namespaces_are_recorded  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_cob_kernel_root.BpfLoads.test_a_bpf_program_from_a_session_that_does_not_administer  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.Connector.test_an_escalation_is_stopped_at_once  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.DeleteGroup.test_fid_events_of_a_real_rm  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_a_flood_of_user_namespaces_does_not_sweep_the_log  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_a_learned_file_capability_is_let_through  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_a_loginuid_nobody_knows_outside_its_slice_is_a_service  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_a_mounted_disk_for_writing  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_all_hooks_load  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_an_authenticated_su_session_is_an_administrators  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_another_persons_ssh_agent  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_groups_in_containers_and_only_sensitive_ones  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_if_the_verifier_refuses_the_fcap_exemption_it_loads_without_it  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_memory_of_a_victim_through_another_thread  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_memory_of_sshd  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_more_than_32_groups_hide_nothing  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_setuid_with_an_abused_capability  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_the_variant_without_the_login_session_only_records  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.KernelCover.test_user_namespaces_are_recorded  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_cobred_web.FanotifyKernel.test_a_script_the_web_account_writes_is_seen_with_what_it_wrote  # corre en el trabajo root
 test_0112_cobred_web.Landlock.test_without_landlock_the_launcher_starts_the_service_anyway  # un núcleo sin Landlock: nunca en ubuntu-latest
 test_0112_contencion_acciones.FreezerForReal.test_a_zombie_among_the_held_does_not_defeat_the_freezer  # corre en el trabajo root
@@ -31,6 +31,11 @@ test_0112_contencion_acciones_r3.ScriptOfAnEndedProcess.test_a_chrooted_process_
 test_0112_contencion_acciones_r3.VirtualByType.test_another_proc_instance_is_not_opened  # corre en el trabajo root
 test_0112_contencion_acciones_r3.ZombieLeader.test_the_freezer_holds_a_zombie_leader_against_kill_cont  # corre en el trabajo root
 test_0112_contencion_acciones_rev.AsRoot.test_a_user_owned_link_is_not_trusted_even_by_root  # corre en el trabajo root
+test_0112_exec_root.TheArgumentsOfAPython.test_an_installer_is_noted  # corre en el trabajo root
+test_0112_exec_root.TheArgumentsOfAPython.test_the_last_exec_of_a_process  # corre en el trabajo root
+test_0112_exec_root.TheArgumentsOfAPython.test_what_it_was_given  # corre en el trabajo root
+test_0112_exec_root.TheScriptOfAProcess.test_which_one_it_is  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_exec_root.TheScriptOfAProcess.test_who_opens_a_file  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_gatefix5.TheRealUnitSandbox.test_the_gate_sandbox_can_bind_its_socket_and_keeps_the_rest_read_only  # corre en el trabajo root
 test_0112_lim_confianza_revision.D_Toctou.test_zstd_control_is_read_without_dpkg_deb  # sin compression.zstd (solo la trae 3.14)
 test_0112_lim_confianza_robustez_compactacion.GapResyncCompactando.test_n1_a_retention_gap_across_several_epochs  # variante «solo con borrado» de una prueba cuya base corre
@@ -40,45 +45,61 @@ test_0112_lim_confianza_robustez_compactacion.RetentionCompactando.test_r4_the_r
 test_0112_lim_confianza_robustez_compactacion.RotationCompactando.test_old_set_aside_files_are_removed_and_it_is_said  # variante «solo con borrado» de una prueba cuya base corre
 test_0112_lim_confianza_robustez_compactacion.WitnessRemovedCompactando.test_rn1_history_changed_before_the_retention_removed_it_is_critical_at_the_witness  # variante «solo con borrado» de una prueba cuya base corre
 test_0112_lim_kernel.Helpers.test_a_sealed_copy_of_itself_is_recognised  # corre en el trabajo root
-test_0112_lim_kernel_root.Pins.test_a_fresh_lineage_marks_what_already_runs_in_a_container  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Pins.test_a_restart_of_the_gate_leaves_no_gap  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Pins.test_the_lineage_alone_survives_a_restart  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Pins.test_the_real_gate_unit_pins_and_continues  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Pins.test_without_its_pinned_trackers_credforge_starts_afresh  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_a_real_runc_starts_a_container_from_a_session_that_does_not_administer  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_a_runtime_outside_the_usual_dirs  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_a_service_running_from_memory_or_writing_its_own_memory_is_refused  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_a_setuid_mapping_code_through_an_idmapped_mount  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_a_setuid_run_from_a_thread_keeps_its_identity  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_a_setuid_that_applies_moves_the_identity_at_commit  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_a_setuid_that_fails_after_the_hook_keeps_its_identity  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_a_valuable_tree_brakes_a_wiper  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_agent_with_any_path_is_recognised  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_all_load  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_an_accepted_setuid_library_pair  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_arx_inside_a_container_with_its_own_pid_namespace_marks_nothing  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_bpf_loaders_among_services  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_bpf_reading_kernel_memory_refused  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_escape_back_to_the_host_is_recorded  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_forged_root_credential_refused  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_hold_mark_inherited_by_a_double_fork  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_kcore_and_devmem  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_ldso_runs_a_noexec_sealed_memfd_and_is_refused  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_legitimate_credential_paths_are_quiet  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_links_verified_and_the_canary_refused  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_memfd_exec_refused_to_a_nonadmin_session  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_memopen_loads_without_the_lineage  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_memory_of_a_victim_launched_from_a_parent_with_a_longer_name  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_otmpfile_in_dev_shm_is_anonymous  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_own_pid_namespace_on_the_hosts_root_is_not_a_container  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_reading_a_swap_file  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_runc_exception_only_sealed_and_byte_identical  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_selfmem_write_refused  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_setuid_program_mapping_user_code_refused  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_setuid_programs_run_during_the_load_are_not_forged  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_shared_executable_memfd_is_a_jit_and_passes  # corre en el trabajo root, en su VM con bpf en lsm=
-test_0112_lim_kernel_root.Shield.test_without_its_trackers_credforge_is_not_armed  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_lim_kernel_root.Pins.test_a_fresh_lineage_marks_what_already_runs_in_a_container  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Pins.test_a_restart_of_the_gate_leaves_no_gap  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Pins.test_the_lineage_alone_survives_a_restart  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Pins.test_the_real_gate_unit_pins_and_continues  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Pins.test_without_its_pinned_trackers_credforge_starts_afresh  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_a_real_runc_starts_a_container_from_a_session_that_does_not_administer  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_a_runtime_outside_the_usual_dirs  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_a_service_running_from_memory_or_writing_its_own_memory_is_refused  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_a_setuid_mapping_code_through_an_idmapped_mount  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_a_setuid_run_from_a_thread_keeps_its_identity  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_a_setuid_that_applies_moves_the_identity_at_commit  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_a_setuid_that_fails_after_the_hook_keeps_its_identity  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_a_valuable_tree_brakes_a_wiper  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_agent_with_any_path_is_recognised  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_all_load  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_an_accepted_setuid_library_pair  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_arx_inside_a_container_with_its_own_pid_namespace_marks_nothing  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_bpf_loaders_among_services  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_bpf_reading_kernel_memory_refused  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_escape_back_to_the_host_is_recorded  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_forged_root_credential_refused  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_hold_mark_inherited_by_a_double_fork  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_kcore_and_devmem  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_ldso_runs_a_noexec_sealed_memfd_and_is_refused  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_legitimate_credential_paths_are_quiet  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_links_verified_and_the_canary_refused  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_memfd_exec_refused_to_a_nonadmin_session  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_memopen_loads_without_the_lineage  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_memory_of_a_victim_launched_from_a_parent_with_a_longer_name  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_otmpfile_in_dev_shm_is_anonymous  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_own_pid_namespace_on_the_hosts_root_is_not_a_container  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_reading_a_swap_file  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_runc_exception_only_sealed_and_byte_identical  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_selfmem_write_refused  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_setuid_program_mapping_user_code_refused  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_setuid_programs_run_during_the_load_are_not_forged  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_shared_executable_memfd_is_a_jit_and_passes  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_the_kernel_takes_every_program_of_the_tree_brake  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_without_its_trackers_credforge_is_not_armed  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_varios_fuse.ThoseOfTheKernel.test_a_process_in_a_chroot_and_another_mount_namespace  # corre en el trabajo root
 test_0112_limred_ownmark.OwnSocketsAreMarked.test_the_kernel_keeps_the_mark_on_the_socket  # corre en el trabajo root
+test_0112_nucleo_carga_root.EveryProgram.test_bind_trace  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_brake  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_enforcer  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_lineage_and_cover  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_module_guard  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_own_mark  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_pip_run  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_reader_log  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_secret_guard  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_self_guard  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_smb_probe  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_sysctl_guard  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_tree_brake  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_web_open  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_robustez_nflog_root.RealKernel.test_g1_a_refused_subscription_is_deaf_and_vitals_sees_it  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_g1_a_second_subscription_with_the_old_one_open_is_refused_loudly  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_g1_resubscribing_leaves_the_group_listened  # corre en el trabajo root

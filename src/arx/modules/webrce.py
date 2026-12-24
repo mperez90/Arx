@@ -36,7 +36,8 @@ import threading
 import time
 import urllib.parse
 
-from arx.modules import webroots
+from arx import fsname, memo
+from arx.modules import vitals, webroots
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK, FAN_UNLIMITED_MARKS = 0x0, 0x1, 0x2, 0x20
 FAN_CLOSE_WRITE, FAN_EVENT_ON_CHILD, FAN_Q_OVERFLOW = 0x8, 0x08000000, 0x4000
@@ -187,17 +188,13 @@ def http_line(line: str, now: float | None = None, roots: list[str] | None = Non
             w.setdefault("ua", ua[:120])
 
 
-_roots_cache = {"at": 0.0, "roots": []}
+_roots_cache = memo.Memo(ttl=300.0, retry=5.0, retry_max=120.0, size=1, stale=True)   # las raíces web
 
 
 def _roots(now: float | None = None) -> list[str]:
-    now = time.monotonic() if now is None else now
-    if now - _roots_cache["at"] > 300:
-        try:
-            _roots_cache.update(at=now, roots=webroots.roots())
-        except Exception:  # noqa: BLE001
-            _roots_cache.update(at=now, roots=[])
-    return list(_roots_cache["roots"])
+    """Las raíces web, renovadas cada 5 min; si al renovarlas no se pueden leer, siguen las de antes y se reintenta
+    al poco (nunca «ninguna» por un fallo)."""
+    return list(_roots_cache.get(None, webroots.roots, []) or [])
 
 
 # ── fanotify: lo que el servidor web escribe ─────────────────────────────────
@@ -230,7 +227,7 @@ def mark_new(libc=None) -> int:
         if d in _state["marked"] or len(_state["marked"]) >= MARKS_MAX:
             continue
         rc = libc.fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
-                                FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d.encode())
+                                FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, os.fsencode(d))
         if rc == 0:
             _state["marked"].add(d)
             n += 1
@@ -349,7 +346,7 @@ def start() -> bool:
         return False
     _state.update(fd=fd, mode="on", marked=set())
     mark_new(libc)
-    threading.Thread(target=_listen, args=(fd, libc), name="arx-webwrite", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(_listen, fd, libc), name="arx-webwrite", daemon=True).start()
     return True
 
 
@@ -678,7 +675,7 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
         for p in paths:
             out.append({
                 "sev": "med", "kind": "web_script_modified", "set": "web_script_modified", "item": p,
-                "detail": tr("the web server rewrote an existing script: {path}", path=p),
+                "detail": tr("the web server rewrote an existing script: {path}", path=fsname.shown(p)),
                 "why": tr("code injected into a page of the site runs with every visit and leaves no new file; a "
                           "plugin updated from the panel looks the same. If it was an update: arx accept"),
                 "target": {"path": p, "root": root, "signature": False, "user": user},

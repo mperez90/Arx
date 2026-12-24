@@ -77,6 +77,8 @@ class ByteVM:
                 r[dst] = (r[dst] << r[src]) & self.M64
             elif op == 0x4F:
                 r[dst] |= r[src]
+            elif op == 0x1F:
+                r[dst] = (r[dst] - r[src]) & self.M64
             elif op == 0x37:
                 r[dst] //= imm
             elif op in (0x79, 0x61):
@@ -101,6 +103,9 @@ class ByteVM:
                     pc += off
             elif op == 0x2D:
                 if r[dst] > r[src]:
+                    pc += off
+            elif op == 0x45:
+                if r[dst] & imm & self.M64:
                     pc += off
             elif op == 0x25:
                 if r[dst] > (imm & self.M64):
@@ -1590,7 +1595,8 @@ class N1TheClientChecksTheRelay(unittest.TestCase):
         self.addCleanup(self.fake.close)
         self.rec = {"name": "arx-sec-77", "ids": {"who": 5, "files": 6}, "boot": "b1"}
         for p in (mock.patch.object(selfprotect, "RELAY_SOCK", self.sock),
-                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 31337),
+                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 31337), \
+                  mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True),
                   mock.patch.object(selfprotect, "_relay_main", lambda: 31337),
                   mock.patch.object(selfprotect, "_boot_id", lambda: "b1"),
                   mock.patch.object(bpflsm, "pin_root", lambda: "/sys/fs/bpf")):
@@ -1736,7 +1742,8 @@ class R2TheChallenge(unittest.TestCase):
         self.sock = os.path.join(self.tmp, "gate-relay.sock")
         for p in (mock.patch.object(selfprotect, "RELAY_SOCK", self.sock),
                   mock.patch.object(selfprotect, "_totp_path", lambda: self.totp),
-                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 5150)):
+                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 5150), \
+                  mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -1939,6 +1946,7 @@ class N1ReservedSlots(unittest.TestCase):
 
     def test_the_guardian_still_gets_an_answer(self):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4321), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
             path = self.serve()
@@ -1952,10 +1960,12 @@ class N1ReservedSlots(unittest.TestCase):
         class C:
             pass
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 5150), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: pid == 5150 and path == SET):
             self.assertEqual(k._priority_peer(C()), "relay")
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 6000), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
             self.assertIsNone(k._priority_peer(C()), "el principal de la unidad del relevo no basta")
@@ -1964,6 +1974,7 @@ class N1ReservedSlots(unittest.TestCase):
 
     def test_anyone_else_gets_no_answer(self):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 9999), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
             path = self.serve()
@@ -2186,8 +2197,10 @@ class N4OneReadOfThePackage(unittest.TestCase):
         from arx.modules import upgrade_permit as up
         proc = os.path.join(self.tmp, "proc")
         os.makedirs(os.path.join(proc, "42", "fd"))
+        from test_0112_lim_confianza_manifiestos import make_deb
         deb = os.path.join(self.tmp, "arx_9.9.9_all.deb")
-        open(deb, "wb").close()
+        with open(deb, "wb") as f:                           # un paquete que por dentro es arx
+            f.write(make_deb("arx", "9.9.9", "all", {}))
         with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
             f.write(b"\0".join([b"/tmp/dpkg", b"--unpack", deb.encode()]) + b"\0")
         fake_dpkg = os.path.join(self.tmp, "dpkg")
@@ -2316,7 +2329,7 @@ class ProbesAreNotAttempts(unittest.TestCase):
         import subprocess
         with mock.patch.object(selfprotect, "_set_name_ok", lambda p: True), \
                 mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=1)), \
-                mock.patch.object(selfprotect, "_probe_cache", {}), \
+                mock.patch.object(selfprotect, "_probe_cache", selfprotect.memo.Memo(ttl=60.0)), \
                 mock.patch.object(selfprotect, "_probe_pids", []), \
                 mock.patch.object(selfprotect, "_guarded_idents", lambda: []), \
                 mock.patch.object(selfprotect.runcmd, "run", lambda *a, **kw: subprocess.CompletedProcess(
@@ -2456,7 +2469,8 @@ class RevGatepin8(unittest.TestCase):
                 mock.patch.object(bpflsm, "SEC_PROGRAMS", [(h, l, (lambda off, m: b""), b"x")
                                                            for h, l, _b, _n in bpflsm.SEC_PROGRAMS]):
             g.files = {(8, 77, 0)}
-            self.assertTrue(g.upgrade_programs())
+            with mock.patch.object(g, "_new_maps", lambda: None):      # test_0112_sysctlguard
+                self.assertTrue(g.upgrade_programs())
         self.assertEqual(g.schema, bpflsm.SET_SCHEMA)
         self.assertEqual(struct.unpack("<I", k.m[7][struct.pack("<I", 0)])[0], bpflsm.SET_SCHEMA)
         first_replace = next(i for i, o in enumerate(order) if isinstance(o, tuple) and o[0] == "replace")
@@ -2608,7 +2622,7 @@ class RevGatepin8(unittest.TestCase):
         made = []
         self.listed = []
         guard = mock.Mock(path=SET2)
-        guard.generation = lambda: 3
+        guard.generation, guard.anchors = lambda: 3, dict
 
         def set_files(files, gen=None):         # como SecretGuard: con la generación de antes de calcular la lista
             self.assertEqual(gen, 3)
@@ -2616,6 +2630,7 @@ class RevGatepin8(unittest.TestCase):
             return True
         guard.set_files = set_files
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
+                mock.patch.object(bpflsm, "anchor_entries", lambda root=None: None), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: verdict), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \

@@ -452,6 +452,7 @@ class TheGateIsKnownBeforeConnecting(unittest.TestCase):
 
         with mock.patch.object(selfprotect, "_main_pid", lambda unit: order.append("who") or 4242), \
                 mock.patch.object(selfprotect, "_peer_pid", lambda s: 4242), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "exchange", lambda s, req, limit: order.append("send") or {"ok": True}), \
                 mock.patch.object(socket, "socket", _Sock):
             self.assertEqual(selfprotect.ask_gate({"op": "status"}, path=sock), {"ok": True})
@@ -496,6 +497,19 @@ class TheGateKnowsTheGuardianFromItsFirstWord(unittest.TestCase):
             self.assertTrue(selfprotect.is_service_now(4242))
         self.assertEqual(woke, [1])
         self.assertNotIn("arx.service", selfprotect._unresolved)
+
+    def test_it_is_asked_again_when_the_last_answer_is_from_before_it_started(self):
+        for where in ("/arx.slice/arx.service", "/system.slice/arx.service"):
+            cache, woke, soon = self.gate_cache()
+            cache["data"]["arx.service"] = {"ActiveState": "inactive", "ControlGroup": ""}
+            selfprotect._fresh["at"] = float("-inf")
+            with self.subTest(where), mock.patch.object(selfprotect, "is_service", lambda pid: bool(woke)), \
+                    mock.patch.object(selfprotect, "_stat", lambda pid: (1, 12345)), \
+                    mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: where), \
+                    mock.patch.object(selfprotect, "_unit_cache", cache), \
+                    mock.patch.object(selfprotect, "refresh_soon", soon):
+                self.assertTrue(selfprotect.is_service_now(4242))
+                self.assertEqual(woke, [1])
 
     def test_someone_else_is_not_worth_asking_systemd(self):
         cache, woke, soon = self.gate_cache()

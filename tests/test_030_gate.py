@@ -55,7 +55,8 @@ class Who(Base):
                                        "cgroup": "system.slice/apache2.service"})
         self.assertEqual(gate.who(2)["kind"], "container")
         self.assertEqual(gate.who(3)["kind"], "session")
-        self.assertEqual(gate.who(4)["kind"], "other")          # ya no está: se permite
+        self.assertEqual(gate.who(4)["kind"], "unknown")        # su cgroup no se pudo leer
+        self.assertEqual(gate.who(0)["kind"], "other")          # fuera de lo que este sistema ve
 
 
 class Decide(Base):
@@ -63,6 +64,7 @@ class Decide(Base):
         super().setUp()
         self.as_pid(10, SVC)
         self.as_pid(11, SESSION)
+        self.cg["/proc/11/status"] = "Name:\tbash\nUid:\t1000\t1000\t1000\t1000\n"
         self.as_pid(12, CTR)
         self.zone = {"kind": "tmpfs", "name": "/dev/shm"}
 
@@ -114,8 +116,9 @@ class Decide(Base):
             self.assertTrue(gate.decide("/m/tmp/xmrig", 12, zone, gate.Policy({}))[0])
             self.assertFalse(gate.decide("/m/usr/bin/python3", 12, zone, gate.Policy({}))[0])
 
-    def test_anything_unknowable_is_allowed(self):
-        self.assertFalse(gate.decide("/dev/shm/x", 999, self.zone, gate.Policy({}))[0])
+    def test_what_is_not_known_is_not_decided(self):
+        with self.assertRaises(gate.Unknown):
+            gate.decide("/dev/shm/x", 999, self.zone, gate.Policy({}))
 
 
 class Zones(unittest.TestCase):
@@ -190,20 +193,23 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.responses(), [gate.FAN_DENY, gate.FAN_ALLOW])
         self.assertEqual([e["action"] for e in self.g.queue], ["denied", "would_deny"])
 
-    def test_any_error_allows(self):
+    def test_an_error_denies_and_observing_it_allows(self):
         def boom(*a, **k):
             raise RuntimeError("x")
-        with mock.patch.object(gate, "decide", boom):
+        with mock.patch.object(gate, "decide", boom), mock.patch.object(gate, "_gone", lambda pid: False):
             self.g.handle(self.f.fileno(), 1)
-        self.assertEqual(self.responses(), [gate.FAN_ALLOW])
+            self.g.mode = "observe"
+            self.g.handle(self.f.fileno(), 1)
+        self.assertEqual(self.responses(), [gate.FAN_DENY, gate.FAN_ALLOW])
+        self.assertEqual([e["action"] for e in self.g.queue], ["denied", "would_deny"])
 
-    def test_a_decision_past_its_budget_allows(self):
+    def test_a_decision_past_its_budget_is_the_same_decision(self):
         def slow(*a, **k):
             time.sleep(gate.DECIDE_BUDGET_S + 0.05)
             return True, "x", {}
         with mock.patch.object(gate, "decide", slow):
             self.g.handle(self.f.fileno(), 1)
-        self.assertEqual(self.responses(), [gate.FAN_ALLOW])
+        self.assertEqual((self.responses(), self.g.counts["late"]), ([gate.FAN_DENY], 1))
 
     def exec_as(self, who, path):
         with mock.patch.object(gate, "_fd_path", lambda efd: path), \
@@ -407,6 +413,8 @@ class Unit(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = d
+        from _stopped import units_stopped
+
         from arx.modules import maintenance, profile
         with mock.patch.object(service, "_systemd_available", lambda: True), \
                 mock.patch.object(service, "_is_root", lambda: True), \
@@ -415,6 +423,7 @@ class Unit(unittest.TestCase):
                 mock.patch.object(maintenance, "stop_all", lambda: None), \
                 mock.patch.object(profile, "release_all", lambda: None), \
                 mock.patch.object(response, "release_all_confinements", lambda: 0), \
+                units_stopped(), \
                 mock.patch.object(runcmd, "tool", lambda c: None), mock.patch("sys.stdout"):
             service.uninstall()
         self.assertIn(["systemctl", "disable", "--now", "arx-gate"], calls)

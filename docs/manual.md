@@ -882,8 +882,14 @@ as medium and not sent. A stop for a system shutdown is recorded as low; if the 
 happen (it was cancelled) and the system keeps running in the same boot, you are told in critical:
 when Arx comes back, or 10 minutes later if it is still stopped.
 
-The other `service` actions (`restore`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
-`refresh-maintenance`) are run by systemd and the package. You do not need to run them by hand.
+Arx writes its units whole: the new one is on the disk, in its place, or the old one stays as it was and the
+command says so and ends with an error. If a unit is found empty or cut short (a disk that filled up, a power
+cut), Arx writes it again and tells you: the guard while it runs, `arx-firewall` when the server starts, and
+the timer that brings the guard back.
+
+The other `service` actions (`restore`, `mend`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
+`refresh-maintenance`) are run by systemd and the package. You do not need to run them by hand, except
+`refresh-maintenance` when an update says that the units are not up to date.
 
 ---
 
@@ -1002,7 +1008,8 @@ sudo arx undo <id|ip|account>  # undo one (asks for your account)
 ```
 
 One place for every automatic action: temporary blocks, confinements, accounts Arx locked and files in
-quarantine. Undoing is loosening, so it always asks for your account. It does not teach the
+quarantine. It also lists, and undoes, the modules you approved not to load on demand (`modblock:…`, section 11.5).
+Undoing is loosening, so it always asks for your account. It does not teach the
 baseline anything (that is `arx accept`): it leaves your decision on record, and if the same thing comes
 back, Arx watches it and tells you, reminding you that you undid it. An incident with several actions
 (a reverse shell: its channel blocked and its process suspended; a container: its network cut and its
@@ -1820,10 +1827,23 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "something is mounted over /proc/N" (critical) or "/proc now hides the processes of other accounts" (high) (since 0.1.2) | Alerted | Keep the evidence, then `umount` it: someone with root is hiding a process |
 | "a BPF program … from a session of X, who does not administer" (critical if refused) (since 0.1.2) | The kernel refused it; what the program calls is checked at once | An eBPF rootkit being installed: treat the server as compromised |
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
+| "the kernel refused … loading a kernel for kexec from … without an open window" (critical), or "… loading a crash kernel (kdump) …" (high) (since 0.1.2) | The kernel refused it. For kdump, the alert says whether a crash kernel is still loaded | Not yours: someone with root tried to swap the kernel, treat the server as compromised. Yours, or an update that restarted kdump: `sudo arx protect modules unlock --minutes 10` from that same session and do it again; if the alert says kdump's configuration or initramfs changed and it was you, add `--kdump` |
+| "… unloaded the crash kernel (kdump) from …" or "the crash kernel (kdump) was unloaded" (high; info with a window open) (since 0.1.2) | Alerted, with who unloaded it | Not yours: someone with root removed what saves the dump of a crash. Yours: load it again with the window open |
+| "the window closed with a kernel for kexec still loaded" (medium if Arx unloaded it or you asked to keep it; high if it could not) (since 0.1.2) | Unloaded it, unless you asked to keep it | To reboot with it, `sudo systemctl kexec` before the window closes, or open it with `--keep-kexec` |
+| "… made the kernel load X, never loaded on this server before" (high if the running kernel has a known flaw in that module; medium for a rare protocol; low for what containers and tunnels use) (since 0.1.2) | Alerted, with who asked, the program and through what (and via which service, if one asked for an account) | High: update the kernel and reboot, and meanwhile `sudo arx proposals`. Yours: `sudo arx accept <id>` |
+| "… asked for the module X, which you chose not to load on demand" (high; low if it was root) (since 0.1.2) | The module did not load | Something of yours needs it: `sudo arx undo modblock:<name>`. If not, look at that account |
 | "… uses io_uring and is not from a package" (medium) (since 0.1.2) | Alerted | Yours (a database, an agent): `sudo arx accept <id>` |
 | "… asked the cloud metadata service (169.254.169.254) for the machine's cloud credentials" (high; instance data only, or an administrator: medium) | Recorded it as a credential-access step in that account's story; with a webshell or a reverse shell in the same story, the account is contained. From a service unit or any other principal of a system account (an SDK, a WP-CLI cron job) it is a weak step that needs another serious one; from a login session it is never learned in silence. What used it while the baseline matured (provider agents, services, images) is normal, learned by who and what: reading the instance id does not authorise asking for credentials | Not yours: rotate that role's credentials and look for how it got in. Yours: `sudo arx accept <id>` |
 | "This instance answers metadata requests without a session token (IMDSv1)" (medium) | Nothing: it is a setting of the cloud instance. Only said when the answer comes from AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack or Linode answer without a token by design | Require IMDSv2 with the `aws ec2 modify-instance-metadata-options` command in the alert |
 | "… connects to IP:port every N s or so" (medium; high if nobody resolved that IP by DNS, it has a bad reputation, or the calls rotate among several bare IPs) | Nothing on its own: a regular call home is a command-and-control step in that account's story. A beacon to a bare IP is never learned in silence, not even while learning. If the server takes part in the Arx network, a beacon to a bare IP can become a report that other hosts corroborate (never from a container or to a CDN). | An agent of yours: `sudo arx accept <id>` (it accepts that account, that destination, by its domain when it has one, and that port; not every destination on that port). Otherwise find the process (`arx explain <id>`) |
+| "service X … connects to … every N s or so" or "service X makes regular connections to N destinations" (medium; high if nobody resolved that IP by DNS since the service started, or it has a bad reputation) (since 0.1.2) | Nothing on its own. A service is looked at like this while its behavior profile is not watching it yet (it is still being observed, it is allowed by ports, or it is only observed); once the profile watches it, a new destination is its business. One alert per service, with its destinations; a proxy or a monitor that talks regularly to many is said once | Yours: `sudo arx accept <id>` (all the destinations in the alert) |
+| "… has been talking to … at every hour of the last 24 h" (medium) (since 0.1.2) | Alerted only: it acts on nothing and does not count in the account's story. No rhythm is needed: it is said when the destination is also unusual for whoever talks to it (an address nobody resolved, a name that looks generated, a bad reputation, or one it started using after Arx had learned) | A new integration, a queue or a replica: `sudo arx accept <id>`. Otherwise find the process |
+| "Arx finished learning and took as normal N things worth a look: …" (medium) (since 0.1.2) | Only the list, once: they still count as normal | The ones that are yours (a peer or a server configured by its address): `sudo arx accept <id>`. If you do not know one, see what opens it |
+| "… was already talking to IP:port when Arx learned it, and that address is in the vaccine …" (high) or "… has a bad reputation" (medium) (since 0.1.2) | With a vaccine, it is taken out of what that service may do. With a bad reputation, alerted only: a shared address can carry other people's | See what opens that connection in the service. If it is yours: `sudo arx accept <id>` |
+| "… removed or changed Arx's nftables rules; the cut of the watched services (…) was back in N ms" (high; informational if it was the host firewall's own service, as its package installed it) (since 0.1.2) | Puts its rules back at once, and says what those services have open outside their usual behavior | You reloaded the firewall: nothing to do. If it was not you, look at the session the alert names |
+| "… started without the cut of its outbound connections" (high) (since 0.1.2) | Puts the cut in place and says what the service has open outside its usual behavior | See in `systemctl status` why its list did not load before it started |
+| "… sent N GB to … in the last 24 h; its highest day was …" (medium) (since 0.1.2) | Alerted only, once the transfer stops growing (6 h at most), with its whole size. The comparison is by who sends and where to, over the last 24 hours, against its highest day while Arx learned or the size you accepted; in the session of someone who administers it is said from 10 GB up | The first run of a new backup: `sudo arx accept <id>` takes a day of that size as normal. Otherwise see what that account or service is sending |
+| "… opens more destinations than Arx notes for one account" (medium), or "the limit of what Arx notes for the whole server was reached" (high) (since 0.1.2) | Alerted. Each account has its own room in what the kernel notes, and there is a reserve for whoever opens little, so the others keep theirs. How much each account opens is learned, and going past twice that is said | A proxy, a crawler or a mail server: `sudo arx accept <id>`. Otherwise see what opens so many connections |
 | "Account … asked for N different names under domain in 5 min" (high: encoded names or TXT/NULL; medium: mostly NXDOMAIN) | Recorded it in that account's story. The local resolver and the mail server are watched too, only for encoded names (mail to x@<data>.evil.com makes the mail server resolve that domain); an encoded or TXT tunnel is never learned in silence | Find what runs as that account; a legitimate tool: `sudo arx accept <id>` |
 | "… talks to the public DNS resolver … over port 443/853" (medium, once a day) | Alerted: something that is not a browser or a packaged resolver hiding its DNS (curl or python3 count too; an interpreter is accepted together with its script) | Yours: `sudo arx accept <id>` |
 | "Service account … opened SSH connections to …" (high), or "account … opened SSH to N internal machines in 10 min" (medium) | Recorded it in that account's story | A deployment or backup of yours: `sudo arx accept <id>`. Otherwise treat that account as compromised |
@@ -1841,6 +1861,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… failed to start confined by Landlock: Arx removed the confinement" (high) | Put the service back as it was and started it, once, only with the kernel's own Landlock audit (Linux 6.15+) for that very process, within its first two minutes, and if it never ran fine confined. That proposal is not offered again. Never because of what the service prints | Look for `Permission denied` in `journalctl -u <unit>` and propose it again later |
 | "…, confined by Landlock, is failing (…), with nothing showing that Landlock caused it: the confinement stays" (high) | Nothing. Arx never removes a confinement by itself without proof that Landlock caused it: a failed start, a `Restart=` loop of quick exits, or a death by a signal can also be an intruder trying to get the confinement removed. A legitimate automatic restart after running fine is not an alert | If it really is Landlock: `sudo arx proposals revert landlock:<unit>` |
 | A new persistence place changed: `~/.ssh/rc` (also of system accounts with a shell, such as gitea or postgres), `/etc/ssh/sshrc`, a Python `.pth` or `sitecustomize.py` (also in virtualenvs and conda), a `logrotate` script, a NetworkManager/dhclient/dhcpcd/ppp hook or an ifupdown `up`/`post-up`, `pam_env` or `environment.d` (`LD_PRELOAD` is critical), a polkit rule in `/etc` (`Result.YES` is critical), the boot command line, BLS entries or grubenv (`init=`, `apparmor=0`, `systemd.debug_shell`, `security=` with another LSM… are critical), `/etc/fstab`, a gitconfig that runs something (`hooksPath`, `pager`, a `credential.helper` or `gpg.program` with its own path; included files are watched too) | As any changed critical file: alerted and asked for your decision. What `apt`, `dnf` or `pip` wrote, with the exact content their package recorded, is adopted silently; on upgrade, what was already there is adopted and listed once | `sudo arx authorize <id>` puts it back; `sudo arx accept <id>` if it was you |
+| New or changed Python code where the Pythons of this server look for modules (`sys.path`: `dist-packages`, `site-packages`, the standard library, and the virtualenvs of the services that are running) | Packages installed with `pip` (also `uv`, `pipx`, `poetry`, `conda`…) that match what it wrote down: one alert for the whole installation, medium if Arx saw the installer run and high if it did not. A loose or changed file, or saved bytecode that is not what its source compiles to: high. What a package of the system installs or updates says nothing, and neither does a file whose content did not change, even if its owner or date did. What was already there is taken as normal and listed once | `sudo arx accept <id>` if it was you; if not, look at who wrote it and delete it |
 | Arx stopped, or its unit or files changed | Told you through your channels | If it was not you, assume someone with root: work from another machine |
 
 ---
@@ -2348,6 +2369,16 @@ medium otherwise, and `arx accept` for an Ansible or a CI account that does it o
 For root or the last admin account the only response is your decision: `sudo arx authorize <id>` blocks the origin
 and closes that session. The account itself stays open.
 
+**Who counts as another way in.** Before it takes access away from an account, Arx checks whether anyone else who
+administers can still get in today, as sshd, PAM, shadow and sudo really work for each account (its shell, the expiry
+of the account and of its password, `AllowUsers` and `DenyUsers`, `PermitRootLogin`, `AuthenticationMethods`, the
+StrictModes of its keys file, each key's options, `PubkeyAcceptedAlgorithms`, revoked keys, the PAM stack, `sudo`
+and `requiretty`). Only what is certain counts, and only what was already in the accepted baseline before the
+incident started: a key, a group or a sudo rule added since then does not make anyone "another way in". When Arx does
+not lock an account for this reason, the alert says why, which accounts still get in and why each of the others does
+not count, and gives the exact order to lock it anyway: `sudo arx authorize <id> --accept-lockout` (an account with
+`decide`, key and code; if nobody else can get in, only your provider's console will).
+
 ### 10.3 Guardrails
 
 - Arx never acts on your SSH port, PID 1, itself, the host's own IPs (IPv4 and IPv6), its default gateways and DNS
@@ -2588,7 +2619,8 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | `/proc/kcore`; BPF writing into another process | **Refused** | **Refused** | Recorded |
 | `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | Recorded |
 | Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted | Recorded |
-| MSR, I/O ports, PCI, hibernation, kexec (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
+| Loading a kernel for kexec, or a crash kernel other than your distribution's kdump, with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
+| MSR, I/O ports, PCI, hibernation (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
 
 Container runtimes keep working: runc runs a sealed copy of itself from memory, and that copy is let through only once
 Arx has verified it as a runtime; a runtime in another place (k3s, rke2, a snap, /opt) is found next to the running
@@ -3014,6 +3046,26 @@ The change to the boot line it makes is not an integrity alert, once: the exact 
 undo it, and the new `/proc/cmdline` on the next boot. Any other change to the same lines, or the same change later,
 is.
 
+**Modules loaded on demand (0.1.2).** Opening a socket of a rare family or asking for an algorithm makes the kernel load
+the module that serves it, whoever asks. When the RUNNING kernel has a known flaw that is reached through one of those
+modules, not fixed yet in it, and this server does not use the module, Arx proposes `modblock:<name>`:
+
+- **How it knows:** by the version the running kernel itself reports, compared with the one in which YOUR distribution
+  fixed that flaw, with its backports (Debian by kernel branch, Ubuntu by base kernel and flavour, RHEL, Rocky Linux and
+  AlmaLinux by minor release). It proposes when it knows the version that fixes the flaw in your distribution and the
+  running kernel does not have it.
+- **What changes:** Arx's own file `/etc/modprobe.d/arx-modblock.conf` tells modprobe not to load those modules. It works
+  at once. The proposal lists them, says what stops working (IPsec tunnels, for example) and why it cannot be applied
+  when something here uses them: loaded now, loaded before on this server, a program that needs them is installed
+  (NetworkManager's VPNs too), a BitLocker or TrueCrypt disk, or FIPS mode.
+- **How to undo it:** `sudo arx undo modblock:<name>`. The real fix is your distribution's kernel update and a reboot:
+  once the running kernel has it, `arx proposals` says the block is no longer needed.
+
+The hardening score counts it («no known kernel flaw within any account's reach»). And with the bpf LSM, if an account
+other than root makes the kernel load a module never loaded on this server before, the alert says who, with which
+program and through what. If a service asked for it because of what someone did with it (a NetworkManager VPN, a udisks
+disk, a libvirt machine), it says "via" that service and how to see who it was.
+
 **Landlock (0.1.2).** For each service that listens on the network and that Arx has observed long enough, Arx
 proposes `landlock:<unit>`: the kernel confines that service to what it was seen doing (run only its own programs,
 write only in its own directories, listen and connect only on its learned ports from Linux 6.7). A webshell or an
@@ -3046,6 +3098,26 @@ its server's, even split into pieces); an access log written by anyone but the w
 an implant with an ordinary rhythm shows itself when a command arrives and a shell starts right after; and with Linux
 before 6.15 a service broken by its Landlock confinement after an update is brought back by a trial start under the
 kernel's audit, widened only with what its package or root's configuration declares (never removed on a hunch).
+
+**Who looks at each outgoing connection (0.1.2).** Either the behavior profile of its service or the watchers of
+regular, long and persistent connections; the watchers only leave out what a profile is really comparing in the
+kernel at that moment. A `systemctl --user` unit counts as its account, and a service is the same one every time it
+starts: the connections of a timer job are followed from one run to the next. Services have a profile by the real path of
+their cgroup, so the instances of a template (`postgresql@15-main`) and what runs in a slice of its own
+(`web.slice/app.service`) are learned and watched like the rest. The instances of a template that are the same (they run
+the same thing, as the same account, from the same package) share what at least two of them do and what you accept for one;
+what only one does stays with it until another does it. In `/var/lib/arx/egress.json` (it never leaves the server) Arx
+keeps who talks to whom, since when, at which hours and how much, and, under `measure`, when each of the two medium
+checks above would have spoken with other thresholds.
+
+**The cut of the watched services (0.1.2).** With `--enforce`, what cuts a service's outgoing connections lives in a chain of
+its own in the `inet arx` table. Each watched service loads it with its list before it starts, also when the server boots, and
+if something removes it (reloading the host firewall empties everyone's tables) Arx puts it back as soon as the kernel
+announces the change, and says what those services have open outside their usual behavior.
+
+**What was learned is looked at again (0.1.2).** Every day, and as soon as a vaccine arrives, Arx compares the learned
+addresses with the vaccines and with their reputation. When it finishes learning it also gives a list, once, of what is worth
+a look: addresses nobody looked up by name, and names that look generated.
 
 ### 11.6 `arx metrics`: how much noise
 
@@ -3688,7 +3760,9 @@ arrives as a module (Diamorphine, Reptile, Singularity) or by swapping the whole
 
 ```bash
 sudo arx protect modules                       # what is on: only signed, the guard, an open window
-sudo arx protect modules unlock --minutes 10   # a session may load (signed) modules for a while (asks for your account)
+sudo arx protect modules unlock --minutes 10   # your session may load (signed) modules for a while (asks for your account)
+sudo arx protect modules unlock --kdump        # also accept kdump's files as they are now
+sudo arx protect modules unlock --keep-kexec   # also keep the kexec kernel you load when the window closes
 sudo arx protect modules lock                  # close the window now
 sudo arx protect modules signed on|auto|off    # «only signed»: on now, Arx decides (default), or never (account)
 sudo arx protect modules guard enforce|observe|off   # the session rule (observe and off ask for your account)
@@ -3704,7 +3778,27 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
 2. **The session rule (bpf LSM).** Two kernel programs record every load of a module or a kexec kernel: who, which
    account, from where, and what was decided. From an interactive session (a shell, `sudo` inside it) it is refused
    unless you opened a window with your account; a service (dockerd), the loads the kernel itself asks for and the boot
-   are not touched. Editing the configuration to loosen it changes nothing without an account.
+   are not touched. Editing the configuration to loosen it changes nothing without an account. The window is good for the
+   session that opens it and no other: open it from the terminal you are going to load from.
+
+   **A kernel for kexec needs the window from everyone (0.1.2).** With self-protection on, loading one is refused to a
+   session, a service, a systemd-run unit or a container alike, with a critical alert that says who, from where and how
+   to do it. To restart through kexec: `sudo arx protect modules unlock --minutes 10`, then `sudo systemctl kexec`. A
+   normal reboot and `systemctl soft-reboot` need nothing. If a kexec kernel that was not there before is still loaded
+   when the window closes, Arx unloads it and says so; with `--keep-kexec` it stays.
+
+   **Your distribution's kdump keeps working.** At boot Arx recognizes the crash kernel its service loads: by the
+   program, the unit and the kernel of their packages, and by the initramfs its own tool generated. It lets it load and
+   records it with the unit, the program and the files. In the same boot it can load that same one again, if you restart
+   its service, and the one an update of its packages brings: Arx verifies the distribution's signature and, if needed,
+   restarts the service itself. It also restarts it if kdump started before Arx could check what it loads. To load a
+   different one, open the window and then `sudo systemctl restart kdump` (RHEL family) or `kdump-tools` (Debian,
+   Ubuntu). If you changed its configuration, generated the initramfs yourself outside a window, or use a kexec or a
+   kernel your distribution does not sign, accept them when you open it: `sudo arx protect modules unlock --kdump`. If
+   it does not let it load, the alert says why, and `sudo arx protect modules` says how it stands.
+
+   On Linux 6.3 or later `arx proposals` also offers `sysctl:kernel.kexec_load_limit_reboot`: no restart through kexec at
+   all until the next reboot, where nothing uses it.
 3. **Arx's own programs can't be taken.** A third program refuses anything that is not Arx a descriptor of Arx's BPF
    programs, maps or links by their id, the step needed to detach them or empty their maps.
 
@@ -3972,7 +4066,10 @@ closes it lists, once, everything it learned; then it alerts on what is new. Hig
 not even in the window: cloud credentials asked from a login session, beacons to a bare IP, encoded or TXT DNS tunnels
 and `ssh -R` from a person's account. What was learned or accepted for a container goes by image repository, so a new
 image version does not make it new again; the 15-minute grace of a new image applies only to a new version of a
-repository already known, never to one never seen.
+repository already known, never to one never seen. Services and `systemctl --user` units have a window of their own,
+also 7 days, from the first sweep that looks at their connections: what a service already talked to is learned, with a
+name or without one, and it is listed once when the window closes. The profiles you had are kept as they were; the
+instances of a template and the services of other slices start being observed.
 
 **Witnesses before servers.** From 0.1.2 the key of the sealed log evolves without the chain head (it no longer needs
 a "step" for every epoch that compaction removes). A witness older than 0.1.2 does not know that derivation and would
@@ -4186,7 +4283,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 `arx intel`, `arx vaccines`, `arx proposals`, `arx telemetry`).
 
 **Internal:** `witness serve` and `console serve` (foreground) are started by their systemd units; `remote serve` is
-the forced command of `arx remote`. `service stopped`, `service down`, `service shutdown-check` and
+the forced command of `arx remote`. `service stopped`, `service down`, `service shutdown-check`, `service mend` and
 `service refresh-maintenance` are run by the systemd units and the package upgrade. `gate relay` is started by the
 guardian during a package upgrade: it keeps the gate's protection in the kernel and hands it to the new gate. Not for
 manual use.

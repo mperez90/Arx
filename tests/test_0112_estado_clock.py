@@ -205,6 +205,21 @@ class Jumps(Base):
         response.settle_state(set(), set(), now=self.clock.dt)
         self.assertIn(response.fingerprint(f), response.load_findings())
 
+    def test_a_finding_seen_again_keeps_the_time_it_was_last_seen(self):
+        """Las vistas de un hallazgo conocido se apuntan juntas: con su hora va su tiempo observado, y reanclar no la mueve."""
+        from arx.modules.response import findings_store
+        f = {"sev": "med", "kind": "listen_ports", "detail": "d", "why": "w", "target": {"port": 1}, "set": "listen_ports", "item": "tcp:1"}
+        response.handle(f, enforce=False, cfg={}, now=self.clock.dt)
+        self.loop(3600)
+        with mock.patch.object(findings_store, "SEEN_FLUSH_S", 10 ** 9):
+            response.handle(f, enforce=False, cfg={}, now=self.clock.dt)
+        self.assertTrue(findings_store._pending_seen)
+        response.flush_seen()
+        seen = response.load_findings()[response.fingerprint(f)]["last_seen"]
+        self.assertEqual(datetime.fromisoformat(seen).timestamp(), int(self.clock.wall))
+        self.loop()
+        self.assertEqual(response.load_findings()[response.fingerprint(f)]["last_seen"], seen)
+
     def test_two_processes_reanchoring_at_once_move_it_once(self):
         """Revisión C: dos procesos con note_clock a la vez desplazaban dos veces. Ahora va bajo el cerrojo y es
         idempotente (calcula desde la marca, no suma diferencias)."""

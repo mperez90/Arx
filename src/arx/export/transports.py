@@ -10,6 +10,7 @@ Reglas de todos:
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import http.client
@@ -24,6 +25,7 @@ import urllib.parse
 import urllib.request
 
 from arx import redact
+from arx.i18n import tr
 from arx import __version__
 from arx.modules import safepath
 
@@ -299,7 +301,32 @@ def _retry_after(value) -> float | None:
         return None
 
 
+def proxy_problem(url, with_user: bool = False) -> str | None:
+    """Por qué esa URL no vale como proxy de un destino, o None. http://host:port (el túnel hasta el destino ya es TLS);
+    ni espacios, ni saltos, ni comillas, ni ruta. Usuario y clave solo con `with_user`: los que llegan por la entrada
+    estándar y se guardan con los secretos, nunca por la línea de órdenes, que lee cualquiera en este equipo."""
+    if not isinstance(url, str) or not url:
+        return tr("empty")
+    if any(ch.isspace() or ch in "\"'`\\" or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return tr("no spaces, line breaks or quotes")
+    p = urllib.parse.urlsplit(url)
+    if p.username is not None or "@" in p.netloc:
+        if not with_user:
+            return tr("a proxy with a user and a password does not go on the command line, where anyone on this host "
+                      "can read it: give it with --proxy-stdin")
+    try:
+        port = p.port
+    except ValueError:
+        port = 0
+    if p.scheme != "http" or not p.hostname or port == 0 or p.path not in ("", "/") or p.query or p.fragment \
+            or "#" in url or "?" in url:
+        return tr("http://host:port (the tunnel to the destination is already TLS)")
+    return None
+
+
 def _proxy_for(u: urllib.parse.SplitResult, proxy: str | None):
+    """(host, puerto, cabeceras del CONNECT) del proxy por el que ir, o None. Con usuario y clave, el CONNECT lleva
+    Proxy-Authorization (Basic): el proxy los pide antes de abrir el túnel, y el túnel sigue siendo TLS."""
     if proxy:
         p = urllib.parse.urlsplit(proxy)
     else:
@@ -307,7 +334,13 @@ def _proxy_for(u: urllib.parse.SplitResult, proxy: str | None):
         if not env or urllib.request.proxy_bypass(u.hostname or ""):
             return None
         p = urllib.parse.urlsplit(env if "://" in env else f"http://{env}")
-    return (p.hostname, p.port or 3128) if p.hostname else None
+    if not p.hostname:
+        return None
+    headers = {}
+    if p.username is not None:
+        cred = f"{urllib.parse.unquote(p.username)}:{urllib.parse.unquote(p.password or '')}"
+        headers["Proxy-Authorization"] = "Basic " + base64.b64encode(cred.encode("utf-8")).decode("ascii")
+    return p.hostname, p.port or 3128, headers
 
 
 def post(url: str, body: bytes, headers: dict | None = None, ca: str | None = None, pin: str | None = None,
@@ -326,7 +359,7 @@ def post(url: str, body: bytes, headers: dict | None = None, ca: str | None = No
             conn = http.client.HTTPConnection(via[0] if via else u.hostname, via[1] if via else port,
                                               timeout=timeout)
         if via:
-            conn.set_tunnel(u.hostname, port)
+            conn.set_tunnel(u.hostname, port, headers=via[2] or None)
     except (OSError, ssl.SSLError) as e:
         raise Transient(_short(e)) from e
     try:

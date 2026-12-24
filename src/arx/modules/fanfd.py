@@ -1,4 +1,8 @@
-"""Arx · fanfd — soltar un grupo de fanotify sin dejar libre su número de descriptor.
+"""Arx · fanfd — leer un grupo de fanotify sin gastar los descriptores del proceso, y soltarlo sin dejar libre su número.
+
+Cada aviso que se lee trae abierto el fichero del que habla: una lectura de 64 KiB son hasta 2.730 descriptores de golpe. Si
+no quedan, el núcleo no puede crear el del aviso siguiente y niega él mismo ese permiso. `read` pide, cada vez, solo los que
+caben dejando una reserva para lo demás que abre el proceso: el resto sigue en la cola del núcleo hasta la lectura siguiente.
 
 Cerrar el fd de un grupo desde otro hilo libera su número, y el siguiente `fanotify_init` de otro módulo lo recibe.
 El hilo lector del grupo viejo, que aún tiene ese número (dentro de `poll`, o entre `poll` y `read`), leería
@@ -14,6 +18,42 @@ libera `release`, y solo lo llama quien lee el grupo, al salir.
 from __future__ import annotations
 
 import os
+import time
+
+READ_MAX = 64 * 1024
+EVENT_BYTES = 24              # lo que ocupa un aviso, y cada uno trae un descriptor
+RESERVE = 128                 # descriptores que quedan para lo demás del proceso
+COUNT_EVERY_S = 0.25          # cada cuánto se cuentan los abiertos si sobran; si no, en cada lectura
+SLACK = 4096                  # una lectura que deja sitio para otro aviso vació la cola
+FDS = "/proc/self/fd"
+_free: dict = {"at": float("-inf"), "n": 0}
+
+
+def _open_now() -> int:
+    n = os.stat(FDS).st_size      # el número de descriptores abiertos (desde 6.2; antes, 0)
+    return n if n > 0 else len(os.listdir(FDS))
+
+
+def room(now: float | None = None) -> int:
+    """Cuántos bytes de avisos se pueden leer ahora: al menos uno, para que la cola avance, y como mucho READ_MAX."""
+    import resource
+    now = time.monotonic() if now is None else now
+    most = READ_MAX // EVENT_BYTES
+    if _free["n"] < 2 * most or not 0 <= now - _free["at"] < COUNT_EVERY_S:
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        try:
+            used = 0 if soft == resource.RLIM_INFINITY else _open_now()
+        except OSError:           # sin /proc que lo diga, como si la mitad estuviera en uso
+            used = soft // 2
+        _free.update(at=now, n=2 * most if soft == resource.RLIM_INFINITY else soft - used - RESERVE)
+    return EVENT_BYTES * max(1, min(most, _free["n"]))
+
+
+def read(fd: int) -> tuple[bytes, bool]:
+    """(los avisos que hay, si con ellos quedó vacía la cola). Lanza el OSError de la lectura."""
+    size = room()
+    data = os.read(fd, size)
+    return data, len(data) <= size - min(SLACK, size // 2)
 
 
 def retire(fd: int) -> None:

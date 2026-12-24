@@ -234,6 +234,7 @@ class WhatIsRead(unittest.TestCase):
         k.table = {struct.pack("<I", OUT): struct.pack("<Q", 2)}
         mg = modguard.ModGuard.__new__(modguard.ModGuard)
         mg.log_fd, mg.denied_fd, mg.seen_denied, mg.bpf_loads = 6, 7, {}, False
+        mg.requests_on = False
         with mock.patch.object(bpflsm, "map_items",
                                lambda fd, ks, vs, limit=0: dict(k.table) if fd == 7 else {}):
             self.assertEqual([(a["pid"], a["n"], a["kind"]) for a in mg.attempts()], [(OUT, 2, "arx_bpf")])
@@ -279,6 +280,7 @@ class ASetOfTheSchemaBefore(unittest.TestCase):
         g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-77", {"occupied": 7, "tries": 8}, {}, False)
         g.schema, done = schema, []
         with mock.patch.object(g, "mend", lambda links, btf_path=None: done.append(sorted(links))), \
+                mock.patch.object(g, "_new_maps", lambda: None), \
                 mock.patch.object(bpflsm, "map_update", lambda fd, k, v: done.append((fd, struct.unpack("<I", v)[0]))):
             self.assertTrue(g.upgrade_programs())
         return g.schema, done

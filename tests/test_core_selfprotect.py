@@ -322,10 +322,12 @@ class SelfProtectionTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         # ni la unidad del gate del host que corre las pruebas (en una VM con Arx instalado existe)
-        from arx.modules import gate
-        p = mock.patch.object(gate, "UNIT_PATH", os.path.join(self.d, "arx-gate.service"))
-        p.start()
-        self.addCleanup(p.stop)
+        from arx.modules import dnsearly, gate
+        for mod, name in ((gate, "arx-gate.service"), (dnsearly, "arx-dnsearly.service")):
+            p = mock.patch.object(mod, "UNIT_PATH", os.path.join(self.d, name))
+            p.start()
+            self.addCleanup(p.stop)
+        open(dnsearly.UNIT_PATH, "w").write(dnsearly.unit_text("/usr/bin/arx"))
         open(self.unit, "w").write(service.unit_text("/usr/bin/arx", enforce=True))
         open(self.early, "w").write(service.early_unit_text("/usr/bin/arx"))
         open(service.MAINTENANCE_SLICE_PATH, "w").write(service.maintenance_slice_text())
@@ -358,7 +360,11 @@ class SelfProtectionTests(unittest.TestCase):
         self.assertNotIn("Nice=5", unit)  # la prioridad baja dejaba a Arx detrás de cualquiera
 
     def test_stopping_arx_runs_a_report(self):
-        self.assertIn("ExecStopPost=-/usr/bin/arx service stopped", self.s.unit_text("/usr/bin/arx"))
+        """La parada la dice el guardián; la unidad solo anota la que no dijo, sin correr nada de Arx."""
+        lines = [x for x in self.s.unit_text("/usr/bin/arx").splitlines() if x.startswith("ExecStopPost=")]
+        self.assertEqual(lines, [f"ExecStopPost={self.s.STOP_POST}"])
+        self.assertIn(self.s.GOODBYE, self.s.STOP_POST)
+        self.assertNotIn("/usr/bin/arx", lines[0])
 
     def test_on_failure_reports_the_real_restart_state_and_keeps_the_revive_policy(self):
         """B61: OnFailure también corre con auto-restart; no equivale a StartLimit agotado."""
@@ -371,7 +377,12 @@ class SelfProtectionTests(unittest.TestCase):
         self.assertIn("TimeoutStartSec=90", down_unit)
         self.assertNotIn("gave up restarting", down_unit)
         revive = self.s.revive_unit_text()
-        self.assertIn("is-failed -q arx.service", revive.split("ExecStart")[0])  # una parada a mano no se deshace
+        self.assertIn(" service revive-due\n", revive.split("ExecStart")[0])
+        with mock.patch("arx.modules.selfprotect.window_stop_due", return_value=False):   # una parada a mano no se deshace
+            asked = []
+            self.assertEqual(self.s.revive_due(run=lambda argv: asked.append(argv) or 1), 1)
+            self.assertEqual(asked[0][1:], ["is-failed", "-q", "arx.service", "arx-gate.service"])
+            self.assertEqual(self.s.revive_due(run=lambda argv: 0), 0)
         self.assertIn("OnUnitActiveSec=15min", self.s.revive_timer_text())
 
         cases = [
