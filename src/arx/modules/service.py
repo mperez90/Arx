@@ -471,7 +471,6 @@ def launched_as(pid: int, unit: str) -> bool:
     return True
 
 
-@serialized("self_seal")
 def write_unit(path, text: str, mode: int = 0o644) -> None:
     """C8-1: una unidad de Arx (o su copia) se sustituye de golpe: un temporal en su directorio, al disco, y renombrado
     encima. Nunca queda a medias ni vacía (el disco lleno, un corte) y no se escribe encima del inodo: lo que juzgan
@@ -484,6 +483,7 @@ def write_unit(path, text: str, mode: int = 0o644) -> None:
         raise OSError(errno.EIO, f"{path}: {got}")
 
 
+@serialized("self_seal")
 def _seal_extra(paths: list[str], add: bool) -> None:
     """Sella (o desella) unidades propias extra en self.json y en el manifiesto B77 (own-artifacts)."""
     from arx.modules import integrity
