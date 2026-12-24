@@ -452,7 +452,16 @@ def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
         # solo si sigue siendo el fichero corrupto que se leyó: otro proceso pudo escribir uno bueno entre medias
         if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) == (st.st_dev, st.st_ino, st.st_size,
                                                                         st.st_mtime_ns):
-            os.replace(path, aside)
+            try:
+                os.replace(path, aside)
+            except PermissionError as e:
+                # en un árbol de Arx, a una orden el núcleo no le deja mover lo que está (sería quitarlo de su
+                # sitio): la copia apartada se escribe aparte, y lo bueno de su .bak lo sustituye abajo
+                if e.errno != errno.EPERM:
+                    raise
+                fd = os.open(aside, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
             moved = True
             _fsync_dir(path.parent)
     except OSError:

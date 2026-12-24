@@ -246,5 +246,32 @@ class TheTemporariesOfAWrite(_Dirs):
             self.assertGreaterEqual(config.clean_orphan_temps(), 1)
         self.assertFalse(orphan.exists())
 
+
+class ACorruptFileWhenTheKernelWillNotMoveIt(_Dirs):
+    """A una orden el núcleo no le deja mover un fichero de un árbol a otro nombre (sería quitarlo de su sitio): el
+    fichero dañado se aparta como copia y lo bueno de su .bak lo sustituye por el rename de siempre."""
+
+    def test_the_copy_aside_and_the_backup_put_back(self):
+        target = self.d / "c" / "remote.json"
+        config.write_json(target, {"ok": 1})
+        config.write_json(target, {"ok": 2})
+        if not target.with_name("remote.json.bak").exists():
+            target.with_name("remote.json.bak").write_text('{"ok": 1}')
+        target.write_text("{roto")
+        real = os.replace
+
+        def replace(src, dst, *a, **k):
+            if str(src) == str(target):
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real(src, dst, *a, **k)
+        with mock.patch.object(config.os, "replace", replace), \
+                mock.patch.object(config, "_managed", lambda p: True):
+            got = config.read_json(target, None)
+        self.assertEqual(got, {"ok": 1})
+        asides = [n for n in os.listdir(target.parent) if n.startswith("remote.json.corrupt-")]
+        self.assertEqual(len(asides), 1)
+        self.assertEqual((target.parent / asides[0]).read_text(), "{roto")
+        self.assertEqual(config.read_json(target, None), {"ok": 1})
+
 if __name__ == "__main__":
     unittest.main()
