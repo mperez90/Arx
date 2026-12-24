@@ -36,6 +36,9 @@ from arx.modules import vitals
 from arx.textio import textread
 
 GROUP = 10
+# las reglas registran en los dos grupos; cada vigía escucha en uno. En un relevo el nuevo escucha en el que está libre
+# antes de que el viejo suelte el suyo: sin un instante en que no escuche nadie
+GROUPS = (10, 11)
 PREFIX = "arxdnse:"        # las respuestas que llegan
 PREFIX_Q = "arxdnseq:"     # las consultas que salen (una respuesta solo se adopta si contesta a una de ellas)
 COPY_RANGE = 512
@@ -82,6 +85,10 @@ RATE_EACH = "100/second burst 200 packets"     # y con cgroup, uno por cgroup de
 
 
 # ── la regla ─────────────────────────────────────────────────────────────────
+def _logs(prefix: str) -> str:
+    return " ".join(f'log prefix "{prefix}" group {g}' for g in GROUPS)
+
+
 def rules_text(present: str, cgroup_key: bool = True) -> str:
     """Lo que falta en la tabla (idempotente; `present` con handles), a su grupo y con un límite por cgroup del socket
     (5.13+) o común: las consultas DNS (UDP y TCP/53) que salen y sus respuestas, solo las de una conversación que
@@ -89,9 +96,10 @@ def rules_text(present: str, cgroup_key: bool = True) -> str:
     from arx.modules.netcover import rule_handles
     resp = rule_handles(present, lambda t: f'"{PREFIX}"' in t)
     asks = rule_handles(present, lambda t: f'"{PREFIX_Q}"' in t)
-    ok = (len(resp) == 2 and all(f"group {GROUP}" in t and (f"@{RL_SET} " in t) == bool(cgroup_key)
+    groups = lambda t: all(f"group {g}" in t for g in GROUPS)   # noqa: E731
+    ok = (len(resp) == 2 and all(groups(t) and (f"@{RL_SET} " in t) == bool(cgroup_key)
                                  and "ct direction reply" in t for _c, _h, t in resp)
-          and len(asks) == 2 and all(f"group {GROUP}" in t and (f"@{RLQ_SET} " in t) == bool(cgroup_key)
+          and len(asks) == 2 and all(groups(t) and (f"@{RLQ_SET} " in t) == bool(cgroup_key)
                                      for _c, _h, t in asks))
     lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in resp + asks]
     for name in (RL_SET, RLQ_SET):
@@ -103,10 +111,10 @@ def rules_text(present: str, cgroup_key: bool = True) -> str:
             return (f"update @{rl_set} {{ socket cgroupv2 level 2 limit rate {RATE_EACH} }}" if cgroup_key
                     else f"limit rate {RATE}")
         for match in ("udp dport 53", "tcp dport 53 tcp flags & psh == psh"):
-            lines.append(f"add rule inet arx output {match} {lim(RLQ_SET)} log prefix \"{PREFIX_Q}\" group {GROUP}")
+            lines.append(f"add rule inet arx output {match} {lim(RLQ_SET)} " + _logs(PREFIX_Q))
         for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):
             lines.append(f"add rule inet arx input ct state established ct direction reply {match} {lim(RL_SET)} "
-                         f"log prefix \"{PREFIX}\" group {GROUP}")
+                         + _logs(PREFIX))
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -136,6 +144,17 @@ HANDOVER_WAIT_S = 10.0       # lo que el viejo espera a que el nuevo escuche, y 
 HANDOVER_LOCK_S = 15.0       # lo que el nuevo espera a que el viejo se vaya del todo (y deje el cerrojo)
 
 
+def _line(conn) -> bytes:
+    """Una línea del otro lado del relevo (como mucho 64 bytes); b"" si se cortó."""
+    got = b""
+    while not got.endswith(b"\n") and len(got) < 64:
+        part = conn.recv(64 - len(got))
+        if not part:
+            break
+        got += part
+    return got
+
+
 def _peer_pid(conn) -> int | None:
     try:
         raw = conn.getsockopt(socket.SOL_SOCKET, getattr(socket, "SO_PEERCRED", 17), struct.calcsize("3i"))
@@ -159,6 +178,33 @@ def is_dns_watch(pid: int | None, main: bool = False) -> bool:
                                 selfprotect._unit_cgroup(UNIT, selfprotect.LEGACY_CGROUP)}:
         return False
     return not main or selfprotect._systemd_main(UNIT) == pid
+
+
+def _take_over(w: "Watch", took: socket.socket) -> "Watch":
+    """El nuevo, con el viejo listo. Con las reglas en los dos grupos, escucha en el que está libre ANTES de que el viejo
+    suelte el suyo (sin un instante en que no escuche nadie); si no, le pide que lo suelte primero. Lo que el viejo guardó
+    al soltarlo se lee otra vez, y el grupo de este pasa a ese estado con lo que ya le haya llegado esperando en él."""
+    try:
+        if rules_dual() and w.bind(GROUPS):
+            took.sendall(b"bound\n")
+            _line(took)                        # «released», o el corte: el viejo ya soltó o ya no está
+        else:
+            took.sendall(b"release\n")
+            if _line(took).startswith(b"released"):
+                w.retry_at = float("-inf")
+                w.bind(GROUPS)
+            with contextlib.suppress(OSError):
+                took.sendall(b"bound\n" if w.sock is not None else b"failed\n")
+    except OSError:
+        if w.sock is None:
+            w.bind(GROUPS)
+    finally:
+        _close_quiet(took)
+    sock, group, changes = w.sock, w.group, w.changes
+    w.sock = w.changes = None
+    fresh = Watch()
+    fresh.sock, fresh.group, fresh.changes = sock, group, changes
+    return fresh
 
 
 class Handover:
@@ -204,33 +250,34 @@ class Handover:
             self.asked.set()
 
     def give(self, release, rebind) -> bool:
-        """El viejo, pedido el relevo: `release()` suelta el grupo con lo visto guardado; si el nuevo dice que escucha,
-        True (este se va); si no llega a escuchar (o se corta), `rebind()` (True si el grupo volvió a este) y False
-        (este sigue)."""
+        """El viejo, pedido el relevo. Con las reglas en los dos grupos, el nuevo ya escucha en el otro («bound») y este
+        suelta el suyo con lo visto guardado (`release()`): True, este se va. Con un solo grupo, el nuevo pide antes que
+        lo suelte («release»): si después dice que escucha, True; si no, `rebind()` (True si el grupo volvió a este) y
+        este sigue salvo que otro lo tenga ya. Si el nuevo se corta antes de nada, este no soltó nada: False."""
         conn = self.conn
-        release()
-        got = b""
+        left = False
         try:
-            conn.sendall(b"released\n")
-            while not got.endswith(b"\n") and len(got) < 64:
-                part = conn.recv(64)
-                if not part:
-                    break
-                got += part
+            conn.sendall(b"ready\n")
+            got = _line(conn)
+            if got.startswith(b"bound"):
+                release()
+                left = True
+                with contextlib.suppress(OSError):
+                    conn.sendall(b"released\n")
+            elif got.startswith(b"release"):
+                release()
+                conn.sendall(b"released\n")
+                left = _line(conn).startswith(b"bound") or not rebind()
         except OSError:
             pass
         _close_quiet(conn)
         self.conn = None
         self.asked.clear()
-        if got.startswith(b"bound"):
-            return True
-        # el nuevo no dijo que escucha (se cortó antes): el grupo vuelve a este; si ya lo tiene otro (el nuevo llegó a
-        # escuchar sin decirlo), el que sobra es este
-        return not rebind()
+        return left
 
     def take(self) -> socket.socket | None:
-        """El nuevo, sin el cerrojo: pide el relevo a quien lo tiene, si es el vigía de Arx. El socket abierto cuando el
-        viejo ya soltó el grupo (para decirle «bound»), o None si no hay relevo."""
+        """El nuevo, sin el cerrojo: pide el relevo a quien lo tiene, si es el vigía de Arx. El socket, con el viejo
+        listo (aún escuchando), o None si no hay relevo."""
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(HANDOVER_WAIT_S)
         try:
@@ -240,8 +287,8 @@ class Handover:
                 self.refused.append(holder)
                 raise OSError(errno.EPERM, "not Arx's DNS watch")
             s.sendall(b"handover\n")
-            if not s.recv(32).startswith(b"released"):
-                raise OSError(errno.EPROTO, "no release")
+            if not _line(s).startswith(b"ready"):
+                raise OSError(errno.EPROTO, "not ready")
         except OSError:
             _close_quiet(s)
             return None
@@ -262,7 +309,7 @@ class Handover:
 
 
 # ── netlink: el grupo de NFLOG y la regla vista desde el núcleo ──────────────
-def _subscribe() -> socket.socket:
+def _subscribe(group: int = GROUP) -> socket.socket:
     """El grupo de NFLOG de este proceso, con ACK (si es de otro programa, lanza) y entregando cada mensaje al momento."""
     from arx.modules import dnswatch
     sock = dnswatch._new_socket()
@@ -271,8 +318,8 @@ def _subscribe() -> socket.socket:
         attr = dnswatch._attr
         for fam in (socket.AF_INET, socket.AF_INET6):
             dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
-        dnswatch.bind_and_mode(sock, GROUP, struct.pack("!IBB", COPY_RANGE, dnswatch.COPY_PACKET, 0))
-        dnswatch._config_checked(sock, socket.AF_UNSPEC, GROUP, attr(NFULA_CFG_QTHRESH, struct.pack("!I", 1)))
+        dnswatch.bind_and_mode(sock, group, struct.pack("!IBB", COPY_RANGE, dnswatch.COPY_PACKET, 0))
+        dnswatch._config_checked(sock, socket.AF_UNSPEC, group, attr(NFULA_CFG_QTHRESH, struct.pack("!I", 1)))
         sock.setblocking(False)
     except BaseException:
         sock.close()
@@ -351,6 +398,23 @@ def _rule_handles(chain: bytes, needle: bytes) -> list[int] | None:
         if h and len(h) >= 8:
             mine.append(struct.unpack("!Q", h[:8])[0])
     return sorted(mine)
+
+
+def rules_dual() -> bool:
+    """¿Registran las reglas de este vigía en los dos grupos (cada una lleva su prefijo una vez por grupo)? Sin eso, un
+    relevo no puede escuchar en el otro grupo antes de soltar este."""
+    try:
+        for chain, needle in ((b"input", PREFIX.encode() + b"\0"), (b"output", PREFIX_Q.encode() + b"\0")):
+            rules = _nft_request(NFT_MSG_GETRULE, _nla(NFTA_RULE_TABLE, b"arx\0") + _nla(NFTA_RULE_CHAIN, chain + b"\0"),
+                                 dump=True)
+            if isinstance(rules, int):
+                return False
+            mine = [body for typ, body in rules if typ == NFT_MSG_NEWRULE and needle in body]
+            if len(mine) != 2 or any(body.count(needle) < len(GROUPS) for body in mine):
+                return False
+    except OSError:
+        return False
+    return True
 
 
 def rule_identity() -> tuple | None:
@@ -478,6 +542,7 @@ class Watch:
         self.spans: list[list[float]] = []
         self.span: list[float] | None = None
         self.sock = None
+        self.group: int | None = None
         self.changes = None
         self.ident = None
         self.rule_ok: float | None = None
@@ -532,17 +597,22 @@ class Watch:
             self.first_of_boot = True
 
     # ── escuchar ─────────────────────────────────────────────────────────────
-    def bind(self) -> bool:
+    def bind(self, groups: tuple = (GROUP,)) -> bool:
+        """El grupo de NFLOG: el primero de `groups` que esté libre (en un relevo, el que no tiene el vigía viejo)."""
         if self.sock is not None:
             return True
         if self.now() < self.retry_at:
             return False
-        try:
-            self.sock = _subscribe()
-            self.bound_error = None
-        except OSError as e:
-            self.sock = None
-            self.bound_error = f"{type(e).__name__}: {e.strerror or e}"[:160]
+        err = None
+        for g in groups:
+            try:
+                self.sock = _subscribe(g)
+                self.group, self.bound_error = g, None
+                break
+            except OSError as e:
+                err = e
+        if self.sock is None:
+            self.bound_error = f"{type(err).__name__}: {err.strerror or err}"[:160]
             self.retry_at = self.now() + RETRY_S
             self.dirty = True
             return False
@@ -917,13 +987,10 @@ def run_service(cfg: dict | None = None) -> int:
             # otro vigía vivo tiene el cerrojo (uno que negó su parada y quedó en su cgroup): el relevo
             took = ho.take()
             if took is not None:
-                w = Watch()            # lo que el viejo acaba de guardar al soltar el grupo, leído otra vez
-            w.bind()
-            if took is not None:
-                with contextlib.suppress(OSError):
-                    took.sendall(b"bound\n" if w.sock is not None else b"failed\n")
-                _close_quiet(took)
+                w = _take_over(w, took)
                 print(tr("DNS watch: took over from the instance that was still running"), flush=True)
+            else:
+                w.bind()
             if not ho.lock_wait():
                 print(tr("⚠ DNS watch: another process holds its lock and is not Arx's DNS watch"), flush=True)
         else:
@@ -946,7 +1013,7 @@ def run_service(cfg: dict | None = None) -> int:
                 def rebind():
                     with stepping:
                         w.retry_at = float("-inf")
-                        return w.bind()
+                        return w.bind(GROUPS)
                 if ho.give(release, rebind):
                     print(tr("DNS watch: handed over to the new instance"), flush=True)
                     handed[0] = True     # el estado ya es del nuevo: este no lo vuelve a escribir al salir
