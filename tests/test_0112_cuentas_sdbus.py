@@ -40,6 +40,7 @@ class FakeSystemd:
 
     def __init__(self, path, drop_first=0):
         self.path, self.drop, self.calls = path, drop_first, []
+        self.first: list[bytes] = []     # lo que manda antes de contestar (señales)
         self.threads = []
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(path)
@@ -75,16 +76,19 @@ class FakeSystemd:
                     mtype, fields, body, rest = self.next_message(c, rest)
                 except (OSError, AssertionError, IndexError):
                     return
-                iface = sdbus._Reader(body).read("s")
-                self.calls.append((fields.get(1), iface))
+                r = sdbus._Reader(body)
+                iface = r.read("s")
+                name = r.read("s") if fields.get(3) == "Get" else None
+                self.calls.append((fields.get(1), iface) if name is None else (fields.get(1), iface, name))
                 if self.drop > 0:
                     self.drop -= 1
                     import time
                     time.sleep(1.0)              # no contesta (como systemd en la carrera de BEGIN)
                     return
                 props = UNIT_PROPS if iface.endswith(".Unit") else SERVICE_PROPS
-                reply = self.reply(fields, {k: v for k, v in props.items()})
-                c.sendall(reply)
+                while self.first:
+                    c.sendall(self.first.pop(0))
+                c.sendall(self.reply(fields, dict(props)) if name is None else self.one(fields, props.get(name)))
 
     @staticmethod
     def next_message(c, rest):
@@ -109,15 +113,31 @@ class FakeSystemd:
         return rest[1], fields, body, rest[total:]
 
     @staticmethod
-    def reply(fields, props):
+    def message(kind, fields, sig, value):
         import struct
         body = sdbus._Writer()
-        body.write("a{sv}", [(k, (t, v)) for k, (t, v) in props.items()])
+        body.write(sig, value)
         h = sdbus._Writer()
-        h.b += b"l" + bytes([2, 1, 1]) + struct.pack("<II", len(body.b), 99)
-        h.write("a(yv)", [(5, ("u", fields[-1])), (8, ("g", "a{sv}"))])
+        h.b += b"l" + bytes([kind, 1, 1]) + struct.pack("<II", len(body.b), 99)
+        h.write("a(yv)", [*fields, (8, ("g", sig))])
         h.align(8)
         return bytes(h.b) + bytes(body.b)
+
+    @classmethod
+    def reply(cls, fields, props):
+        return cls.message(2, [(5, ("u", fields[-1]))], "a{sv}", [(k, (t, v)) for k, (t, v) in props.items()])
+
+    @classmethod
+    def one(cls, fields, value):
+        """Lo que contesta a un Get: el valor, o un error si no tiene esa propiedad."""
+        if value is None:
+            return cls.message(3, [(4, ("s", "org.freedesktop.DBus.Error.UnknownProperty")), (5, ("u", fields[-1]))],
+                               "s", "Unknown property")
+        return cls.message(2, [(5, ("u", fields[-1]))], "v", value)
+
+    @classmethod
+    def signal(cls, path, member, sig="b", value=True):
+        return cls.message(4, [(1, ("o", path)), (2, ("s", "org.freedesktop.systemd1.Manager")), (3, ("s", member))], sig, value)
 
     def close(self):
         self.srv.close()

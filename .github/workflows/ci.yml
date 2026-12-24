@@ -321,6 +321,9 @@ jobs:
       - name: Lab 0.1.2, lo que solo se ve dentro de la unidad de Arx
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.lab012.outcome == 'success' }}
         run: sudo python3 lab/lim-varios/unit_lab.py "$PWD"
+      - name: Lab 0.1.2, lo que el gate sabe de las unidades de Arx
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: sudo python3 lab/lim-varios/gate_units_lab.py "$PWD"
       - name: Lab 0.1.2, el hijo de yara (encerrado, con el yara de verdad)
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.lab012.outcome == 'success' }}
         run: sudo python3 lab/lim-varios/yara_lab.py "$PWD"

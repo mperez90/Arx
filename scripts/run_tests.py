@@ -456,7 +456,8 @@ def _left(base: str, skip: tuple) -> list[str]:
 def _base() -> str:
     """El temporal de toda la suite. Como root (en una máquina desechable), otras cuentas también pasan por él: hay
     pruebas que corren algo como otra cuenta."""
-    base = tempfile.mkdtemp(prefix="arx-tests-")
+    # en macOS el temporal del usuario ya mide 49 y el nombre de un socket no pasa de 104: ahí, en /tmp
+    base = tempfile.mkdtemp(prefix="arx-tests-", dir="/tmp" if sys.platform == "darwin" else None)
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         os.chmod(base, 0o711)
     return base

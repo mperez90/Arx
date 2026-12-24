@@ -915,7 +915,8 @@ class TheName(unittest.TestCase):
     def setUp(self):
         import tempfile
         import weakref
-        d = tempfile.mkdtemp()
+        # en /tmp: la ruta de un socket unix cabe en 104 bytes (macOS) o 108 (Linux), y el temporal de la tanda es largo
+        d = tempfile.mkdtemp(dir="/tmp")
         self.addCleanup(__import__("shutil").rmtree, d, True)
         self.path = os.path.join(d, "g.sock")
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1141,7 +1142,7 @@ class OnARealKernel(unittest.TestCase):
     def child(self, code):
         import subprocess
         import tempfile
-        d = tempfile.mkdtemp()
+        d = tempfile.mkdtemp(dir="/tmp")   # la ruta del socket, corta
         self.addCleanup(__import__("shutil").rmtree, d, True)
         path = os.path.join(d, "g.sock")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

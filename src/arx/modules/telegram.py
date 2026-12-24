@@ -293,13 +293,16 @@ def enabled(cfg: dict | None = None) -> bool:
     cfg = cfg if cfg is not None else config.load_config()
     n = cfg.get("notify") or {}
     sec = config.load_secrets()
+    from arx import notify
+    # S6: con el token que avaló una cuenta (si no, el lector no llama a la API con uno vacío)
     return bool(n.get("telegram_interactive") and n.get("telegram_chat_id")
-                and sec.get("telegram_bot_token") and (sec.get("telegram_totp") or accounts.exist()))
+                and (sec.get("telegram_totp") or accounts.exist()) and notify.bot_token())
 
 
 def _api(cfg: dict, method: str, payload: dict, post=_post, timeout: int = 15) -> dict:
     base = (cfg.get("notify") or {}).get("telegram_api") or API
-    token = config.load_secrets().get("telegram_bot_token", "")
+    from arx import notify
+    token = notify.bot_token() or ""
     return post(f"{base}/bot{token}/{method}", payload, timeout=timeout)
 
 
