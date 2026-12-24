@@ -197,6 +197,87 @@ class OnlyStartsThatDieBeforeReadyCount(unittest.TestCase):
         self.assertGreaterEqual(95, self.gate.START_WAIT_MAX_S + self.gate.READY_LIMIT_S)
 
 
+class FakeSet:
+    def __init__(self):
+        self.a = {}
+
+    def anchors(self):
+        return dict(self.a)
+
+    def anchor_put(self, kind, aux, aid, at, digest, only=False):
+        self.a[(kind, aux, aid)] = (at, digest)
+        return True
+
+    def anchor_drop(self, kind, aux, aid):
+        self.a.pop((kind, aux, aid), None)
+
+
+class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
+    def setUp(self):
+        self.sec = FakeSet()
+        bpflsm.seal_with(self.sec)
+        self.addCleanup(bpflsm.seal_with, None)
+        self.addCleanup(bpflsm._sealer["sealed"].clear)
+
+    def load(self, errno_=None):
+        calls = []
+
+        def fake(*a, **k):
+            calls.append([k for (k, _a, _i) in self.sec.a])        # lo apuntado mientras carga
+            if errno_ is not None:
+                raise bpflsm.BpfError(errno_, "rechazado")
+            return 33, ""
+        with mock.patch.object(bpflsm, "_prog_load", fake):
+            return bpflsm.prog_load(b"\x95" + b"\0" * 7, 7, b"arx_self_cgf"), calls
+
+    def test_it_is_marked_while_it_loads_and_unmarked_after(self):
+        (fd, _log), calls = self.load()
+        self.assertEqual(fd, 33)
+        self.assertEqual(calls, [[bpflsm.ANCHOR_PROG_LOADING]])
+        self.assertEqual(self.sec.a, {})
+
+    def test_one_the_verifier_rejects_is_sealed_and_not_loaded_again(self):
+        with self.assertRaises(bpflsm.BpfError):
+            self.load(22)
+        self.assertEqual([k for (k, _a, _i) in self.sec.a], [bpflsm.ANCHOR_PROG_SEALED])
+        with self.assertRaises(bpflsm.BpfError) as cm:
+            self.load()
+        self.assertIn("sealed", str(cm.exception))
+        self.assertEqual(list(bpflsm.sealed_now().values()), ["arx_self_cgf"])
+
+    def test_a_passing_failure_is_not_sealed(self):
+        with self.assertRaises(bpflsm.BpfError):
+            self.load(12)                                           # ENOMEM: otra vez puede ir
+        self.assertEqual(self.sec.a, {})
+
+    def test_another_version_of_arx_or_of_the_kernel_tries_again(self):
+        with self.assertRaises(bpflsm.BpfError):
+            self.load(22)
+        with mock.patch.object(bpflsm, "seal_aux", lambda: 12345):
+            (fd, _l), _c = self.load()
+        self.assertEqual(fd, 33)
+
+    def test_the_gate_that_comes_back_seals_what_was_loading_and_says_it(self):
+        aux = bpflsm.seal_aux()
+        self.sec.a[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (1.0, b"k" * 32)
+        self.sec.a[(bpflsm.ANCHOR_PROG_SEALED, aux + 1, 78)] = (1.0, b"v" * 32)   # de otra versión
+        k = selfprotect.Keeper({})
+        k.sec = self.sec
+        k._seal_programs()
+        self.assertEqual(set(self.sec.a), {(bpflsm.ANCHOR_PROG_SEALED, aux, 77)})
+        ev = [e for e in k.events if e["action"] == "self_program_sealed"]
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(selfprotect.findings(ev)[0]["sev"], "high")
+        self.assertIs(bpflsm._sealer["sec"], self.sec)
+
+    def test_without_the_gates_set_nothing_is_sealed(self):
+        bpflsm.seal_with(None)
+        calls = []
+        with mock.patch.object(bpflsm, "_prog_load", lambda *a, **k: calls.append(1) or (5, "")):
+            self.assertEqual(bpflsm.prog_load(b"\x95" + b"\0" * 7, 7, b"x")[0], 5)
+        self.assertEqual(calls, [1])
+
+
 class EveryAnchorHasItsOwnNumber(unittest.TestCase):
     """Guardiana: dos tipos de ancla del núcleo con el mismo número se confundirían (el de uno lo leería el otro)."""
 

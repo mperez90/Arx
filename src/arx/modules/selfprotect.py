@@ -1957,6 +1957,15 @@ def window_return(start=None) -> bool:
     return bool((start or sdbus.start_unit)("arx-gate.service"))
 
 
+def _sealed_programs() -> dict:
+    from arx.modules import bpflsm
+    try:
+        return bpflsm.sealed_now()
+    except Exception as _err:  # noqa: BLE001 - sin poder leerlo, nada sellado que decir
+        vitals.swallowed("selfprotect._sealed_programs", _err)
+        return {}
+
+
 def self_identity_findings(env=None) -> list[dict]:
     """En cada barrido del guardián que corre como servicio (N1, N2): ¿systemd dice que el proceso principal de
     arx.service es él? ¿sigue en su cgroup? Si no, crítico (una vez por valor)."""
@@ -3251,6 +3260,31 @@ class Keeper:
         _drop_unlocked()
         self._load_held()
         self._record_set()
+        self._seal_programs()
+
+    def _seal_programs(self) -> None:
+        """gate-vuelve (2): lo que el gate carga, apuntado en su conjunto; y lo que se estaba cargando cuando murió el gate
+        anterior (un oops del núcleo en ese programa), sellado: no se vuelve a cargar hasta reiniciar el equipo o
+        actualizar Arx o el núcleo, y se dice."""
+        from arx.modules import bpflsm
+        sec = self.sec
+        if sec is None or getattr(sec, "anchor_put", None) is None:
+            return
+        aux = bpflsm.seal_aux()
+        try:
+            have = sec.anchors()
+            for (kind, a, aid), (_at, digest) in have.items():
+                if kind in (bpflsm.ANCHOR_PROG_LOADING, bpflsm.ANCHOR_PROG_SEALED) and a != aux:
+                    sec.anchor_drop(kind, a, aid)            # de otra versión de Arx o del núcleo: ya no vale
+                elif kind == bpflsm.ANCHOR_PROG_LOADING and (bpflsm.ANCHOR_PROG_SEALED, a, aid) not in have:
+                    sec.anchor_put(bpflsm.ANCHOR_PROG_SEALED, a, aid, time.time(), digest)
+                    sec.anchor_drop(kind, a, aid)
+                    with self.lock:
+                        self.events.append({"at": time.time(), "action": "self_program_sealed", "id": aid,
+                                            "why": "oops"})
+        except OSError as _err:
+            vitals.swallowed("selfprotect.Keeper._seal_programs", _err)
+        bpflsm.seal_with(sec)
 
     def ready_pending(self) -> bool:
         """rev-gatepin15 (Q1), para gate.run_service antes de READY: ¿espera aún su conjunto de otro de Arx vivo que
@@ -6289,6 +6323,7 @@ class Keeper:
                      "secrets_unheld": sorted(getattr(self.sec, "unheld", None) or {})
                      if self.sec is not None and isinstance(getattr(self.sec, "unheld", None), dict) else None,
                      "totp_sealed": getattr(self, "_totp_key", None) is not None, "memory_locked": _memory["locked"],
+                     "programs_sealed": sorted(str(v) for v in _sealed_programs().values()),
                      "files": _files_print(self.files), "auth": self._auth_summary(),
                      # revisión R2 de rendimiento3: quién exime memory.max y pids.max de los slices (kubelet con
                      # cgroupfs), de la configuración buena y lo que ve el gate; el guardián lo toma de aquí
@@ -11194,6 +11229,14 @@ def findings(events: list[dict]) -> list[dict]:
                            account=e.get("account") or "?"),
                         "why": tr("a stop with an account's window lasts as long as the window"),
                         "fp_key": f"self_tamper|window_back|{int(float(e.get('at') or 0))}"})
+        elif a == "self_program_sealed":   # gate-vuelve (2)
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's gate died while it was loading one of its kernel programs: it does not load "
+                                     "that one again until the server restarts or Arx or the kernel is updated, and "
+                                     "the protection it gives is missing until then"),
+                        "why": tr("the kernel failed with that program (look at:  journalctl -k -b | grep -i bpf). "
+                                  "The rest of Arx keeps working; arx protect status says which one is missing"),
+                        "fp_key": f"self_tamper|prog_sealed|{e.get('id')}"})
         elif a == "self_set_orphan":   # lab14 / rev-gatepin8 (G3): lo que dejó un Arx anterior sin fichero de secretos
             out.append({"sev": "info", "kind": "self_tamper",
                         "detail": tr("a set left by a previous Arx whose processes are gone ({sets}): there is no secrets "
@@ -11968,6 +12011,10 @@ def run(args) -> int:
             if st["enabled"]:
                 print(tr("  on disk        encrypted with a key sealed by the TPM") if gst.get("totp_sealed") else
                       tr("  on disk        not encrypted (no TPM2 here)"))
+                if gst.get("programs_sealed"):     # gate-vuelve (2): lo que no se vuelve a cargar, y lo que falta
+                    print(tr("  ⚠ not loaded   {names}: the kernel failed with them in this boot; that protection is "
+                             "missing until the server restarts or Arx or the kernel is updated",
+                             names=", ".join(gst["programs_sealed"])))
                 print(tr("  gate memory    locked (never written to swap)") if gst.get("memory_locked") else
                       tr("  gate memory    not locked"))
         from arx.redact import printable

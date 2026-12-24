@@ -1,6 +1,18 @@
 """Arx · catálogo español. La clave es el texto fuente (inglés) tal como aparece en tr(...)."""
 
 ES = {
+    "  ⚠ not loaded   {names}: the kernel failed with them in this boot; that protection is missing until the "
+    "server restarts or Arx or the kernel is updated":
+        "  ⚠ sin cargar   {names}: el núcleo falló con ellos en este arranque; esa protección falta hasta reiniciar el "
+        "equipo o actualizar Arx o el núcleo",
+    "Arx's gate died while it was loading one of its kernel programs: it does not load that one again until the server "
+    "restarts or Arx or the kernel is updated, and the protection it gives is missing until then":
+        "el gate de Arx murió mientras cargaba uno de sus programas del núcleo: no lo vuelve a cargar hasta reiniciar el "
+        "equipo o actualizar Arx o el núcleo, y la protección que da falta hasta entonces",
+    "the kernel failed with that program (look at:  journalctl -k -b | grep -i bpf). The rest of Arx keeps working; arx "
+    "protect status says which one is missing":
+        "el núcleo falló con ese programa (mira:  journalctl -k -b | grep -i bpf). El resto de Arx sigue; arx protect "
+        "status dice cuál falta",
     "⚠ gate: not ready after {s} s: it leaves and systemd starts it again":
         "⚠ gate: sin estar listo a los {s} s: sale y systemd lo vuelve a arrancar",
     "▸ gate: the last {n} start(s) did not get ready: waiting {s} s before trying again":

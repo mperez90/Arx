@@ -480,10 +480,85 @@ def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED) 
     return out
 
 
+def seal_aux() -> int:
+    """La versión de Arx y del núcleo, en 32 bits: un sello de otra ya no vale."""
+    import zlib
+    from arx import __version__
+    return zlib.crc32(f"{__version__}|{platform.release()}".encode()) & 0xFFFFFFFF
+
+
+def prog_key(name: bytes, prog_type, attach_type, attach_btf_id: int, flags: int) -> bytes:
+    import hashlib
+    return hashlib.sha256(b"%s|%r|%r|%d|%d" % (bytes(name), prog_type, attach_type, int(attach_btf_id),
+                                                int(flags))).digest()
+
+
+def _prog_id(key: bytes) -> int:
+    return int.from_bytes(key[:8], "little")
+
+
+def seal_with(sec) -> None:
+    """gate-vuelve (2): desde aquí, lo que el gate carga se apunta en su conjunto (`sec`, SecretGuard); None, nada."""
+    _sealer["sec"] = sec
+
+
+def sealed_now() -> dict:
+    """{id: nombre} de lo sellado en el conjunto del gate con esta versión de Arx y del núcleo."""
+    sec = _sealer["sec"]
+    if sec is None:
+        return {}
+    aux = seal_aux()
+    try:
+        have = sec.anchors()
+    except OSError:
+        return {}
+    return {aid: _sealer["sealed"].get(aid, "?") for (kind, a, aid) in have if kind == ANCHOR_PROG_SEALED and a == aux}
+
+
 def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
               prog_type: int | None = None, attach_type: int | None = None) -> tuple[int, str]:
     """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir).
-    `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry)."""
+    `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry).
+    gate-vuelve (2), con el conjunto del gate (seal_with): uno sellado no se carga (BpfError); antes de cargar, se apunta
+    que se está cargando; si el verificador lo rechaza, queda sellado."""
+    sec, key = _sealer["sec"], None
+    if sec is not None:
+        key = prog_key(name, prog_type, attach_type, attach_btf_id, flags)
+        aid, aux = _prog_id(key), seal_aux()
+        try:
+            have = sec.anchors()
+        except OSError:
+            have = {}
+        if (ANCHOR_PROG_SEALED, aux, aid) in have:
+            raise BpfError(125, f"{bytes(name).decode('ascii', 'replace')}: sealed in this boot")   # ECANCELED
+        try:
+            sec.anchor_put(ANCHOR_PROG_LOADING, aux, aid, time.time(), key)
+        except OSError:
+            key = None
+    try:
+        return _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type)
+    except BpfError as e:
+        if key is not None and e.errno in SEAL_ERRNOS:
+            with _quiet():
+                sec.anchor_put(ANCHOR_PROG_SEALED, seal_aux(), _prog_id(key), time.time(), key)
+                _sealer["sealed"][_prog_id(key)] = bytes(name).decode("ascii", "replace")
+        raise
+    finally:
+        if key is not None:
+            with _quiet():
+                sec.anchor_drop(ANCHOR_PROG_LOADING, seal_aux(), _prog_id(key))
+
+
+class _quiet:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return exc[0] is not None and issubclass(exc[0], OSError)
+
+
+def _prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
+               prog_type: int | None = None, attach_type: int | None = None) -> tuple[int, str]:
     ibuf = ctypes.create_string_buffer(insns, len(insns))
     lic = ctypes.create_string_buffer(b"Dual BSD/GPL")
     log = ctypes.create_string_buffer(LOG_SIZE)
@@ -2148,6 +2223,12 @@ EPISODE_OPEN, EPISODE_SEEN = 1, 2
 ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
 ANCHOR_GATE_LEFT = 5      # el gate que deja su registro al irse: (pid, comienzo en ticks), para no contarse como ajeno
 ANCHOR_GATE_READY = 9     # gate-vuelve (1): el gate llegó a READY (id: su pid; at: el reloj del arranque)
+# gate-vuelve (2): el programa que se está cargando (si el gate muere en medio, un oops: el siguiente lo sella) y el que
+# quedó sellado (no se vuelve a cargar). En el conjunto del propio gate (nadie más escribe ahí): aux, la versión de Arx y
+# del núcleo (con otra, ya no vale); id y huella, del programa (nombre, tipo, gancho y flags)
+ANCHOR_PROG_LOADING, ANCHOR_PROG_SEALED = 10, 11
+SEAL_ERRNOS = (22, 13, 7)          # EINVAL, EACCES, E2BIG: el verificador lo rechaza (otra vez igual)
+_sealer: dict = {"sec": None, "sealed": {}, "loaded": set()}
 
 
 def pin_root() -> str:
@@ -2879,6 +2960,11 @@ class SecretGuard:
                     map_delete(fd, k)
         map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest))
         return True
+
+    def anchor_drop(self, kind: int, aux: int, aid: int) -> None:
+        fd = self.fds.get("anchors")
+        if fd is not None:
+            map_delete(fd, anchor_key(kind, aux, aid))
 
     def anchors(self) -> dict:
         """Las de este conjunto: {(tipo, aux, id): (at, digest)}."""
