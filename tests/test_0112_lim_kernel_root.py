@@ -39,7 +39,7 @@ import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
-SRC = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 sys.path.insert(0, SRC)
 
 USER = "arxlimk"
