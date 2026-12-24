@@ -1343,6 +1343,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/selfprotect.py", "_unit_root"): NAME,
         ("modules/selfprotect.py", "arx_cgfiles"): COPY,
         ("modules/selfprotect.py", "arx_procs"): COPY,
+        ("modules/selfprotect.py", "capless_main_pid"): NAME,
         ("modules/selfprotect.py", "cg_is_unified"): COPY,
         ("modules/selfprotect.py", "cg_mount_points"): COPY,
         ("modules/selfprotect.py", "cg_mounts_watch"): MOUNTINFO,

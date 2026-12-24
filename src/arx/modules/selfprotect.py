@@ -2004,7 +2004,7 @@ def _capless(status: str = "/proc/self/status") -> bool:
     el ejecutable, la memoria ni los descriptores de un proceso con más capacidades que él o que no se deja volcar (el
     gate, el guardián, otro vigía): solo lo que cualquiera ve (su orden, su padre y su nacimiento, su cgroup)."""
     try:
-        with open(status, encoding="ascii", errors="replace") as f:
+        with open(status, encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("CapEff:"):
                     return not (int(line.split()[1], 16) >> CAP_SYS_PTRACE) & 1
@@ -14704,7 +14704,7 @@ def _outer_manager(pid: int, proc: str = "/proc", idents=None) -> int:
 def _root_owned(proc: str, p: str) -> bool:
     """¿Corre como root (uid real y efectivo 0)?"""
     try:
-        with open(f"{proc}/{p}/status", encoding="ascii", errors="replace") as f:
+        with open(f"{proc}/{p}/status", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("Uid:"):
                     ids = line.split()[1:3]
@@ -15191,12 +15191,12 @@ def package_db_busy(locks=PKG_LOCKS, proc_locks: str = "/proc/locks", proc: str 
     no se puede ver)."""
     ids = {(os.major(d), os.minor(d), i) for d, i in lock_ids(locks).values()}
     try:
-        with open(proc_locks, encoding="ascii", errors="replace") as f:
+        with open(proc_locks, encoding="ascii", errors="replace", newline="\n") as f:
             text = f.read()
     except OSError:
         return True
     holders = set()
-    for line in text.splitlines():
+    for line in text.split("\n"):
         words = [w for w in line.split() if w != "->"]
         if len(words) > 4 and words[4].isdigit():
             holders.add(int(words[4]))
