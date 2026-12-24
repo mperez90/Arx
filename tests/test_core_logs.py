@@ -174,13 +174,19 @@ class DeniedSensitiveOpenTests(unittest.TestCase):
 
     def test_rules_cover_each_sensitive_file_only_for_failed_opens_and_are_idempotent(self):
         calls = []
+        from arx.modules import auditrules
+        auditrules._known.clear()
+        self.addCleanup(auditrules._known.clear)
         with mock.patch.object(self.s, "_is_root", return_value=True), \
                 mock.patch.object(runcmd, "tool", lambda name: "/usr/sbin/" + name), \
+                mock.patch.object(auditrules, "machine", lambda: "x86_64"), \
+                mock.patch.object(auditrules, "_number", lambda abi, name: None), \
                 mock.patch.object(self.s.os.path, "exists", return_value=False), \
                 mock.patch("arx.modules.filewatch.sensitive_files", return_value=["/etc/shadow", "/etc/sudoers"]), \
-                mock.patch.object(self.s.recon, "_run",
-                                  return_value="-a always,exit -F arch=b64 -S openat -F path=/etc/sudoers "
-                                               "-F success=0 -F key=arx_denied\n"), \
+                mock.patch.object(self.s.recon, "_run",   # la de sudoers ya está, con sus tres llamadas
+                                  return_value="".join(f"-a always,exit -F arch=b64 -S {sc} -F path=/etc/sudoers "
+                                                       "-F success=0 -F key=arx_denied\n"
+                                                       for sc in ("openat", "open", "openat2"))), \
                 mock.patch.object(self.s.subprocess, "run",
                                   side_effect=lambda argv, **k: calls.append(argv) or mock.Mock(returncode=0)):
             self.assertTrue(self.s.ensure_audit_rules([]))
@@ -188,7 +194,7 @@ class DeniedSensitiveOpenTests(unittest.TestCase):
         self.assertEqual(sorted((c[c.index("-F") + 1], c[c.index("-S") + 3]) for c in ptrace),
                          sorted((f"arch={a}", f"a0={r}") for a in ("b64", "b32") for r in ("0x10", "0x4206")))
         calls = [c for c in calls if c[-1] == "arx_denied"]
-        self.assertEqual([c[c.index("-S") + 1] for c in calls], ["openat", "open", "openat2"])
+        self.assertEqual([c[c.index("-S") + 1] for c in calls], ["openat", "open", "openat2"])   # x86_64: las tres
         for argv in calls:
             self.assertIn("path=/etc/shadow", argv)
             self.assertIn("success=0", argv)

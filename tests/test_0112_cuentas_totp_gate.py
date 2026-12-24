@@ -424,7 +424,8 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.sets = []                       # lo que hay en /sys/fs/bpf
         self.occupied = set()
         self.created, self.adopted, self.discarded = [], [], []
-        for p in (mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(self.sets)),
+        for p in (mock.patch.object(bpflsm, "PIN_ROOT", "/sys/fs/bpf"),      # sus conjuntos son de mentira: la ruta, la de siempre
+                  mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(self.sets)),
                   mock.patch.object(bpflsm, "discard_set", self.discard),
                   mock.patch.object(bpflsm.SecretGuard, "create", self.create),
                   mock.patch.object(bpflsm.SecretGuard, "adopt", self.adopt),
