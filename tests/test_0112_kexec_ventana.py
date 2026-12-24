@@ -525,6 +525,7 @@ class Told(unittest.TestCase):
                                ("late", "high", "no le dio tiempo"), (None, "high", "sin una ventana")):
             f, = m.findings([{**e, "why_not": why}])
             self.assertEqual((f["sev"], f["kind"]), (sev, "kernel_code_denied"))
+            self.assertEqual("añade --kdump" in f["why"], why == "old")
             self.assertIn(text, f["detail"])
 
     def test_a_service_that_ended_keeps_its_name(self):
