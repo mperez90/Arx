@@ -63,7 +63,9 @@ MSG_PEEK, MSG_DONTWAIT, MSG_NOSIGNAL = 0x2, 0x40, 0x4000
 NAME_PREFIX = b"\0arx-"         # el nombre abstracto que se da a un socket sin nombre (holds_by_name), y 32 hex al azar
 NAME_HEX = 32
 _libc: list = []
-_kernel: dict = {}             # lo que este núcleo da, mirado una vez (peerpidfd_supported)
+# lo que este núcleo da, mirado una vez (peerpidfd_supported); y «no_table»: el error con el que se le niega a un hilo su
+# propia tabla de descriptores (_Taker), si es que se le niega: todo va entonces por la vía de solo lectura
+_kernel: dict = {}
 # holds_by_name: las conexiones abiertas del gate (track, al aceptarlas, bajo el cerrojo) y sus sockets que escuchan
 _open: "weakref.WeakSet" = weakref.WeakSet()
 _servers: "weakref.WeakSet" = weakref.WeakSet()
@@ -212,7 +214,8 @@ def _own_table(keep) -> bool:
 
 @contextlib.contextmanager
 def _no_gc():
-    """Sin el recolector de Python: en un hilo con su propia tabla, lo que cerrase no sería lo de las demás."""
+    """Sin el recolector de Python: en un hilo con su propia tabla, lo que cerrase no sería lo de las demás. Solo mientras se
+    le pide algo a ese hilo: vuelve al salir de _Taker, haya acabado el hilo o siga cerrando."""
     with _gc_lock:
         _gc_held["n"] += 1
         if _gc_held["n"] == 1:
@@ -251,7 +254,12 @@ class _Taker:
             except RuntimeError:                  # sin sitio para otro hilo
                 raise _NotTaken("no thread") from None
             self.thread = thread
-            self._answer()
+            try:
+                self._answer()
+            except OSError as e:
+                _kernel["no_table"] = errno.errorcode.get(e.errno, str(e.errno))
+                raise
+            _kernel.pop("no_table", None)
         except BaseException:
             self.__exit__()
             raise

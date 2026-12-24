@@ -9046,6 +9046,7 @@ class Keeper:
                      "totp_sealed": getattr(self, "_totp_key", None) is not None, "memory_locked": _memory["locked"],
                      "peer_why": _peer_why.get("last"), "peer_why_at": _peer_why.get("at"),
                      "peer_method": _peer_why.get("method"), "peer_refused": dict(_peer_why.get("counts") or {}),
+                     "peer_no_table": _peer_why.get("no_table"),
                      "programs_sealed": sorted(str(v) for v in _sealed_programs().values()),
                      "files": _files_print(self.files), "auth": self._auth_summary(),
                      # revisión R2 de rendimiento3: quién exime memory.max y pids.max de los slices (kubelet con
@@ -11949,6 +11950,7 @@ def _conn_verified(conn, pidfd, pid, cloexec: bool = False, unit_role: bool = Fa
         except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, no
             vitals.swallowed("selfprotect._conn_verified", _err)
             why = "error"
+        _peer_why["no_table"] = peerid._kernel.get("no_table")
     if why is None:
         # comprobado: lo que antes no se pudo (un sock_diag que tardó, unix_diag que no estaba) ya no vale, y la vía es
         # la de ahora

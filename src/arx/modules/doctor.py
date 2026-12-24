@@ -1249,7 +1249,8 @@ def check_peer_identity(c: dict) -> dict:
                                                 tr("by the pidfd of the connection")),
                       tr("load it:  modprobe unix_diag  (with kernel.modules_disabled=1, at the next boot: Arx leaves it "
                          "in modules-load.d)"))
-    note = tr(" (read-only: kernel.yama.ptrace_scope=3)") if how == "read-only" else ""
+    note = tr(" (read-only: kernel.yama.ptrace_scope=3)") if how == "read-only" else \
+        tr(" (read-only: the gate's unit may not use unshare ({why}))", why=st["peer_no_table"]) if st.get("peer_no_table") else ""
     return _check("peer_identity", OK, tr("who is at the other end of each connection of the gate is checked") + note)
 
 

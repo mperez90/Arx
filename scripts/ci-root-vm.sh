@@ -162,6 +162,7 @@ if [ "$image" = ubuntu-22.04-hybrid ]; then
   # shellcheck disable=SC2016  # la variable es de grub
   printf 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX systemd.unified_cgroup_hierarchy=0"\n' |
     vm 'sudo tee /etc/default/grub.d/98-arx-ci.cfg >/dev/null'
+  vm 'sudo update-grub >/dev/null 2>&1'
 fi
 
 # el LSM bpf, si no viene puesto, como lo dice arx doctor: la lista de ahora con él al final

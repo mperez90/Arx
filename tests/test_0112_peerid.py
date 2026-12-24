@@ -298,7 +298,7 @@ class TheThreadThatTakes(unittest.TestCase):
 
     def setUp(self):
         self.pidfd = -1
-        ps = [mock.patch.dict(peerid._stuck, clear=True)]
+        ps = [mock.patch.dict(peerid._stuck, clear=True), mock.patch.dict(peerid._kernel)]
         if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
             self.pidfd = os.pidfd_open(os.getpid())
             self.addCleanup(os.close, self.pidfd)
@@ -358,6 +358,7 @@ class TheThreadThatTakes(unittest.TestCase):
                 os.close(take(a.fileno()))
                 a.close()                              # el último es ya el del hilo
             self.assertLess(time.monotonic() - began, 30)
+            self.assertEqual((peerid._gc_held["n"], gc.isenabled()), (0, True), "el recolector no espera a ese hilo")
         self.assertTrue(peerid._hands_off(self.WHO))
         self.assertFalse(peerid._hands_off((500, "2")))
         now = time.monotonic()
@@ -390,8 +391,28 @@ class TheThreadThatTakes(unittest.TestCase):
         (waits,) = peerid._stuck[self.WHO]
         self.assertGreaterEqual(waits.them.fileno(), 0, "su extremo, abierto mientras no acabe")
         self.assertEqual((asked, peerid.unlike(time.monotonic() + 3600)), ([7], []), "no cierra nada: no hay nada que decir")
+        self.assertTrue(gc.isenabled(), "el recolector no espera a ese hilo")
         go.set()
         waits.thread.join(60)
+        self.assertFalse(peerid._hands_off(self.WHO))
+        self.nothing_left()
+
+    def test_a_late_answer_is_not_the_one_of_the_next(self):
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def slow(pidfd, n):
+            go.wait(60)
+            raise OSError(errno.EBADF, "x")
+        with mock.patch.object(peerid, "_getfd", slow), mock.patch.object(peerid, "TAKE_S", 0.2), self.taker() as take:
+            with self.assertRaises(peerid._NotTaken):
+                take(7)
+            go.set()
+            time.sleep(0.1)
+            with self.assertRaises(peerid._NotTaken):
+                take(8)
+        for waits in peerid._stuck.get(self.WHO, ()):
+            waits.thread.join(60)
         self.assertFalse(peerid._hands_off(self.WHO))
         self.nothing_left()
 
@@ -402,6 +423,9 @@ class TheThreadThatTakes(unittest.TestCase):
         with mock.patch.object(peerid, "_own_table", side_effect=PermissionError(errno.EPERM, "x")), \
                 self.assertRaises(PermissionError), self.taker():
             self.fail("sin tabla")
+        self.assertEqual(peerid._kernel["no_table"], "EPERM")
+        with self.taker():
+            self.assertNotIn("no_table", peerid._kernel, "ya se puede")
         self.nothing_left()
 
     def test_how_it_runs(self):
@@ -632,12 +656,13 @@ class TheGateChecksItInEachRequest(unittest.TestCase):
     def test_once_it_can_be_checked_again_what_came_before_does_not_count(self):
         """Un «sock_diag: timed out» suelto, o unix_diag que faltaba y se cargó: la vuelta siguiente que sí se comprueba
         quita lo de antes, y la vía es la de ahora (doctor no se queda en FAIL)."""
-        with mock.patch.dict(self.sp._peer_why, {"last": "unverifiable: sock_diag: timed out", "said": {"x"},
-                                                 "method": "name"}, clear=True):
+        with mock.patch.dict(peerid._kernel, {"no_table": "EPERM"}), \
+                mock.patch.dict(self.sp._peer_why, {"last": "unverifiable: sock_diag: timed out", "said": {"x"},
+                                                    "method": "name"}, clear=True):
             self.assertTrue(self.verified())
             self.assertNotIn("last", self.sp._peer_why)
             self.assertNotIn("said", self.sp._peer_why)
-            self.assertEqual(self.sp._peer_why["method"], "exact")
+            self.assertEqual((self.sp._peer_why["method"], self.sp._peer_why["no_table"]), ("exact", "EPERM"))
 
     def test_without_unix_diag_nor_a_name_only_what_systemd_designates_by_its_pidfd(self):
         noname = peerid.Unverifiable("pidfd_getfd: EPERM")
@@ -742,6 +767,9 @@ class TheGateChecksItInEachRequest(unittest.TestCase):
         doctor, got = self.doctor("read-only")
         self.assertEqual(got["status"], doctor.OK)
         self.assertIn("ptrace_scope=3", got["detail"])
+        doctor, got = self.doctor("exact", {"peer_method": "exact", "peer_no_table": "EPERM"})
+        self.assertEqual(got["status"], doctor.OK)
+        self.assertIn("unshare (EPERM)", got["detail"])
         doctor, got = self.doctor("name")
         self.assertEqual(got["status"], doctor.WARN)
         self.assertIn("modprobe unix_diag", got["fix"])

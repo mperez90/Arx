@@ -32,6 +32,8 @@ AGAIN = {("modules/filewatch.py", "_listen"): ("modules/guard.py", "_quietly(fil
          ("modules/gate.py", "threads_vigil"): ("modules/gate.py", "not _giving_up[\"done\"] and _vigil_ok()"),
          # un repaso que falla suelta la marca: el aviso siguiente empieza otro, y el barrido mira igual cada poco
          ("modules/selfprotect.py", "series"): ("modules/selfprotect.py", 'if _cgpend["busy"]:'),
+         # se abre uno para cada comprobación; si falla, esa va por la vía de solo lectura
+         ("modules/peerid.py", "_taking"): ("modules/peerid.py", "with _Taker(pidfd, who) as take:"),
          ("modules/gaterounds.py", "_run"): ("modules/gate.py", "g.rounds.check()"),   # otro sigue con sus repasos
          ("modules/guard.py", "loop"): ("modules/guard.py", "_memory_restart(cfg, act)")}   # la última vuelta: reinicia el guardián
 

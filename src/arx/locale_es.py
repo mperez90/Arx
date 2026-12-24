@@ -11952,6 +11952,8 @@ ES = {
         "cárgalo:  modprobe unix_diag  (con kernel.modules_disabled=1, en el arranque siguiente: Arx lo deja en modules-load.d)",
     " (read-only: kernel.yama.ptrace_scope=3)":
         " (de solo lectura: kernel.yama.ptrace_scope=3)",
+    " (read-only: the gate's unit may not use unshare ({why}))":
+        " (de solo lectura: la unidad del gate no puede usar unshare ({why}))",
     "⚠ gate: it cannot tell who holds the other end of a connection ({why}): what only Arx's guardian, the stop of its unit or its relay may ask is refused until it can. Way out: restart the server (see arx doctor)":
         "⚠ gate: no puede saber quién tiene el otro extremo de una conexión ({why}): lo que solo pueden pedir el guardián de Arx, la parada de su unidad o su relevo se niega hasta que pueda. Salida: reiniciar el servidor (mira arx doctor)",
     "who is at the other end of each connection of the gate is checked":
