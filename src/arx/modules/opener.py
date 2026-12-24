@@ -6,8 +6,8 @@ ficheros:
 
   · antes de contestar, por la llamada en la que duerme el hilo que espera al gate (`waiting`): de cada hilo, dónde duerme
     (stack) y con qué argumentos llamó (syscall). La llamada de otro hilo no cuenta;
-  · después de contestar, con el proceso parado, por el descriptor nuevo (`on_file`, `got`): el texto de su enlace, su
-    montaje, su inodo y el modo con que se abrió (fdinfo), comparados con los del descriptor del evento.
+  · después de contestar, con el proceso parado, por el descriptor nuevo (`already`, `got`): el que no tenía antes. De él,
+    el texto de su enlace, su montaje, su inodo y el modo con que se abrió (fdinfo), comparados con los del evento.
 
 Las dos tienen plazo. Lo que no se llega a saber se dice (None, «unknown»): quien pregunta toma entonces lo prudente.
 """
@@ -20,7 +20,11 @@ PROC = "/proc"
 RUNNING = "running"
 SETTLE_S = 0.004       # lo que se espera a que quien abre se duerma en la espera del permiso (microsegundos)
 THREADS_S = 0.03       # lo que se dedica a mirar los hilos de un proceso
-FDS_S = 0.1            # …y sus descriptores, cada vez
+FDS_S = 0.1            # …y a listar sus descriptores, cada vez; más si puede tener muchos (FD_S por cada uno), con tope
+FD_S = 5e-6
+FDS_MAX_S = 0.5
+QUIET_S = 0.05         # lo que se espera a que se paren sus otros hilos
+ALL_S = 1.2            # todo lo del descriptor, desde que se empieza: por debajo de los 2 s que el gate da a una decisión
 GOT_S = 0.25           # desde que se contesta hasta que su descriptor nuevo tiene que estar a la vista
 # la función del núcleo en la que duerme quien espera la respuesta de fanotify, según la versión
 _WAITS = (b"fanotify_handle_event", b"fanotify_get_response", b"fanotify_handle_permission")
@@ -111,51 +115,115 @@ def place(fd: int, proc: str = PROC) -> tuple[str, str | None, str | None] | Non
     return link, (info.get("mnt_id") or "").strip() or None, (info.get("ino") or "").strip() or None
 
 
-def on_file(pid: int, what: tuple | None, proc: str = PROC, budget_s: float = FDS_S) -> dict[str, str] | None:
-    """{descriptor: «write» o «read»} de los que ese proceso tiene sobre ese fichero. None si no se sabe: no se pudieron
-    leer, o no dio tiempo."""
-    if what is None:
-        return None
-    end, out = time.monotonic() + budget_s, {}
-    base = f"{proc}/{int(pid)}"
+def _until(pid: int, proc: str, until: float | None = None) -> float:
+    """Hasta cuándo se listan los descriptores de un proceso: más cuantos más pueda tener (FDSize), con un tope, y nunca más
+    allá de `until`."""
     try:
-        with os.scandir(f"{base}/fd") as it:
+        with open(f"{proc}/{int(pid)}/status", encoding="ascii", errors="replace", newline="\n") as f:
+            size = next((int(line.split()[1]) for line in f if line.startswith("FDSize:")), 0)
+    except (OSError, ValueError, IndexError):
+        size = 0
+    end = time.monotonic() + min(FDS_MAX_S, max(FDS_S, size * FD_S))
+    return end if until is None else min(end, until)
+
+
+def numbers(pid: int, proc: str = PROC, until: float | None = None) -> set[str] | None:
+    """Los números de los descriptores que tiene abiertos, sin mirar ninguno. None si no se sabe: no se pudieron leer, o no
+    dio tiempo."""
+    end, out = _until(pid, proc, until), set()
+    try:
+        with os.scandir(f"{proc}/{int(pid)}/fd") as it:
             for e in it:
+                out.add(e.name)
                 if time.monotonic() > end:
                     return None
-                try:
-                    if os.readlink(e.path) != what[0]:
-                        continue
-                except OSError:
-                    continue                           # se cerró entre medias
-                info = _fdinfo(f"{base}/fdinfo/{e.name}")
-                theirs = tuple((info.get(k) or "").strip() or None for k in ("mnt_id", "ino"))
-                if any(a and b and a != b for a, b in zip(theirs, what[1:])):
-                    continue                           # la misma ruta, en otro montaje: otro fichero
-                try:
-                    flags = int(info["flags"], 8)
-                except (KeyError, ValueError):
-                    continue
-                out[e.name] = "write" if flags & (_ACCMODE | _APPEND) else "read"
     except OSError:
         return None
     return out
 
 
-def got(pid: int, what: tuple | None, before: dict | None, stopped=lambda pid: False, proc: str = PROC,
-        wait_s: float = GOT_S) -> str:
+def modes(pid: int, what: tuple | None, names, proc: str = PROC, until: float | None = None) -> dict | None:
+    """{número: «write» o «read»} de los que, entre esos descriptores, son de ese fichero. None si no dio tiempo."""
+    out, base, end = {}, f"{proc}/{int(pid)}", _until(pid, proc, until)
+    for n in names if what is not None else ():
+        if time.monotonic() > end:
+            return None
+        try:
+            if os.readlink(f"{base}/fd/{n}") != what[0]:
+                continue
+        except OSError:
+            continue                                   # se cerró entre medias
+        info = _fdinfo(f"{base}/fdinfo/{n}")
+        theirs = tuple((info.get(k) or "").strip() or None for k in ("mnt_id", "ino"))
+        if any(a and b and a != b for a, b in zip(theirs, what[1:])):
+            continue                                   # la misma ruta, en otro montaje: otro fichero
+        try:
+            flags = int(info["flags"], 8)
+        except (KeyError, ValueError):
+            continue
+        out[n] = "write" if flags & (_ACCMODE | _APPEND) else "read"
+    return out
+
+
+def quiet(pid: int, proc: str = PROC, wait_s: float = QUIET_S) -> bool:
+    """¿Están ya parados sus hilos, menos los que esperan al gate? Con eso, lo que tenga abierto no cambia hasta que se le
+    conteste. Espera hasta `wait_s`."""
+    end = time.monotonic() + wait_s
+    while True:
+        moving = False
+        try:
+            with os.scandir(f"{proc}/{int(pid)}/task") as it:
+                for t in it:
+                    if _state(t.path) not in ("T", "t", "Z", "X", None) and not _at_the_gate(t.path):
+                        moving = True
+                        break
+                    if time.monotonic() > end:
+                        return False
+        except OSError:
+            return False
+        if not moving:
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.0005)
+
+
+def _state(task: str) -> str | None:
+    try:
+        with open(f"{task}/stat", encoding="ascii", errors="replace", newline="\n") as f:
+            return f.read().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return None
+
+
+def already(pid: int, what: tuple | None, proc: str = PROC, until: float | None = None) -> set[str] | None:
+    """Los números que no dicen nada de la apertura que espera, mirados antes de contestarle: con sus otros hilos parados,
+    todos los que tiene (el nuevo será otro); si alguno sigue en marcha, un número puede cerrarse y volver a darse, y
+    son solo los que ya son de ese fichero. None si no se sabe."""
+    still = quiet(pid, proc)
+    names = numbers(pid, proc, until)
+    if still or names is None:
+        return names
+    on_it = modes(pid, what, names, proc, until)
+    return None if on_it is None else set(on_it)
+
+
+def got(pid: int, what: tuple | None, before: set | None, stopped=lambda pid: False, proc: str = PROC,
+        wait_s: float = GOT_S, until: float | None = None) -> str:
     """«write» o «read»: el modo del descriptor que ese proceso, recién contestado, obtuvo sobre ese fichero. `before`: los
-    que ya tenía (`on_file`). «unknown» si no aparece: no se pudo mirar entero, o pasó `wait_s`, o está ya parado
+    números que no cuentan (`already`). «unknown» si no aparece: no se pudo mirar entero, o pasó `wait_s`, o está ya parado
     (`stopped`) y no lo tiene."""
     end = time.monotonic() + wait_s
     while before is not None and what is not None:
         still = stopped(pid)                           # antes de mirar: lo que abrió antes de pararse ya está puesto
-        now = on_file(pid, what, proc, max(0.0, min(FDS_S, end - time.monotonic())))
+        now = numbers(pid, proc, until)
         if now is None:
             break
-        new = {mode for n, mode in now.items() if before.get(n) != mode}
+        new = modes(pid, what, now - before, proc, until)
+        if new is None:
+            break
         if new:
-            return "write" if "write" in new else "read"
+            return "write" if "write" in new.values() else "read"
         if still or time.monotonic() >= end:
             break
         time.sleep(0.0005)

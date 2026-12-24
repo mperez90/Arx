@@ -1514,10 +1514,11 @@ class Gate:
                 elif intent == "unknown" and not _kernel_thread(pid) and self._halt(pid):
                     how, born = "fdinfo", _start_of(pid)
                     what, size = opener.place(efd), _size(efd)
-                    before = opener.on_file(pid, what)
+                    until = time.monotonic() + opener.ALL_S
+                    before = opener.already(pid, what, until=until)
                     self._respond(efd, True)
                     responded = True
-                    intent = fd_intent(pid, what, before)
+                    intent = fd_intent(pid, what, before, until=until)
                     if intent == "read" and _size(efd) < size:   # abierto para leer, y vaciado al abrirlo
                         intent = "write"
                     if intent == "unknown" and born is not None and _start_of(pid) == born:
@@ -4280,11 +4281,12 @@ def stopped_state(pid: int, proc_root: str = "/proc", wait_s: float = 0.1) -> bo
         time.sleep(0.0005)
 
 
-def fd_intent(pid: int, what: tuple | None, before: dict | None, proc_root: str = "/proc") -> str:
+def fd_intent(pid: int, what: tuple | None, before: set | None, proc_root: str = "/proc",
+              until: float | None = None) -> str:
     """«write», «read» o «unknown» por el descriptor que el proceso (ya parado, o parándose) acaba de obtener sobre ese
     fichero (opener.got): su modo es el de la apertura, sin carreras y sin seguir ninguno de sus descriptores."""
     from arx.modules import opener
-    return opener.got(pid, what, before, lambda p: stopped_state(p, proc_root, wait_s=0), proc_root)
+    return opener.got(pid, what, before, lambda p: stopped_state(p, proc_root, wait_s=0), proc_root, until=until)
 
 
 def findings(events: list[dict] | None = None) -> list[dict]:

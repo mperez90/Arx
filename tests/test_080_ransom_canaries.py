@@ -229,12 +229,12 @@ class TheGateDecides(Base):
         what = (target, "29", None)
         with mock.patch.object(gate, "stopped_state", lambda pid, root, wait_s=0: True):
             info(0o100002)                                               # O_RDWR | O_LARGEFILE
-            self.assertEqual(gate.fd_intent(77, what, {}, root), "write")
+            self.assertEqual(gate.fd_intent(77, what, set(), root), "write")
             info(0o2100000)                                              # O_RDONLY | O_CLOEXEC
-            self.assertEqual(gate.fd_intent(77, what, {}, root), "read")
-            self.assertEqual(gate.fd_intent(77, what, {"5": "read"}, root), "unknown")     # ya lo tenía
-            self.assertEqual(gate.fd_intent(77, (target, "30", None), {}, root), "unknown")
-            self.assertEqual(gate.fd_intent(77, None, {}, root), "unknown")
+            self.assertEqual(gate.fd_intent(77, what, set(), root), "read")
+            self.assertEqual(gate.fd_intent(77, what, {"5"}, root), "unknown")     # ya lo tenía
+            self.assertEqual(gate.fd_intent(77, (target, "30", None), set(), root), "unknown")
+            self.assertEqual(gate.fd_intent(77, None, set(), root), "unknown")
 
     def test_stopped_means_every_thread_stopped(self):
         root = tempfile.mkdtemp()
@@ -276,7 +276,7 @@ class TheGateDecides(Base):
         for p in common:
             p.start()
         try:
-            with mock.patch.object(gate, "fd_intent", lambda pid, what, before: "write"):
+            with mock.patch.object(gate, "fd_intent", lambda pid, what, before, until: "write"):
                 g.handle_canary(NO_FD, 4242)
             self.assertEqual(self.answers, [True])                       # se permitió, pero está parado
             self.assertEqual(self.kills, [(4242, gate.signal.SIGSTOP)])  # y sigue parado: no escribió nada
@@ -284,7 +284,7 @@ class TheGateDecides(Base):
                              ("write", True, "fdinfo"))
             self.answers.clear()
             self.kills.clear()
-            with mock.patch.object(gate, "fd_intent", lambda pid, what, before: "read"):
+            with mock.patch.object(gate, "fd_intent", lambda pid, what, before, until: "read"):
                 g.handle_canary(NO_FD, 5151)
             self.assertEqual(self.answers, [True])
             self.assertEqual(self.kills, [(5151, gate.signal.SIGSTOP), (5151, gate.signal.SIGCONT)])

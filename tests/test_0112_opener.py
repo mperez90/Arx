@@ -124,11 +124,18 @@ class TheCallThatWaits(_Proc):
 class TheDescriptorItGot(_Proc):
     PLACE = ("/srv/a/x.docx", "29", "77")
 
+    def all(self):
+        return opener.numbers(PID, self.proc)
+
     def on(self, **kw):
-        return opener.on_file(PID, self.PLACE, self.proc, **kw)
+        return opener.modes(PID, self.PLACE, self.all(), self.proc, **kw)
 
     def got(self, before, stopped=True, wait_s=0.05):
         return opener.got(PID, self.PLACE, before, lambda pid: stopped, self.proc, wait_s)
+
+    def task(self, tid, state, stack=ELSEWHERE):
+        self.put(f"{tid} (x) y) {state} 1 1", PID, "task", tid, "stat")
+        self.put(stack, PID, "task", tid, "stack")
 
     def test_the_same_file_by_its_path_its_mount_and_its_inode(self):
         self.descriptor(3, "/srv/a/x.docx", READ)
@@ -139,8 +146,9 @@ class TheDescriptorItGot(_Proc):
         self.descriptor(8, "/srv/a/x.docx", 0o2000, ino=None)          # un núcleo que no da el inodo
         self.descriptor(9, "/srv/a/x.docx", 0o3)
         self.assertEqual(self.on(), {"3": "read", "4": "write", "8": "write", "9": "write"})
-        self.assertIsNone(opener.on_file(PID, None, self.proc))
-        self.assertIsNone(opener.on_file(PID + 1, self.PLACE, self.proc))
+        self.assertEqual(self.all(), set("3456789"))
+        self.assertEqual(opener.modes(PID, None, self.all(), self.proc), {})
+        self.assertIsNone(opener.numbers(PID + 1, self.proc))
 
     def test_none_is_followed(self):
         """De lo que tiene abierto solo se leen el texto del enlace y su fdinfo: a dónde lleva no se pregunta."""
@@ -153,18 +161,41 @@ class TheDescriptorItGot(_Proc):
             return real(path, *a, **kw)
         with mock.patch("builtins.open", noted), mock.patch.object(os, "stat", side_effect=AssertionError), \
                 mock.patch.object(os, "open", side_effect=AssertionError):
-            self.assertEqual(self.on(), {"3": "write"})
-        self.assertEqual(opened, [f"{PID}/fdinfo/3"])
+            self.assertEqual(self.got(set()), "write")
+        self.assertEqual({p for p in opened if "/fd" in p}, {f"{PID}/fdinfo/3"})
 
     def test_the_new_one_says_it(self):
         self.descriptor(3, "/srv/a/x.docx", READ)
-        before = self.on()
+        before = self.all()
         self.assertEqual(self.got(before), "unknown")                  # el que ya tenía no dice nada de esta apertura
         self.descriptor(4, "/srv/a/x.docx", READ)
         self.assertEqual(self.got(before), "read")
         self.descriptor(5, "/srv/a/x.docx", WRITE)
         self.assertEqual(self.got(before), "write")
         self.assertEqual(self.got(None), "unknown")
+
+    def test_what_it_had_with_every_other_thread_stopped(self):
+        self.descriptor(3, "/srv/a/x.docx", READ)
+        self.descriptor(4, "/srv/a/y.docx", READ)
+        for state, stack, want in (("T", ELSEWHERE, {"3", "4"}), ("t", ELSEWHERE, {"3", "4"}), ("D", AT_GATE, {"3", "4"}),
+                                   ("S", ELSEWHERE, {"3"}), ("R", "", {"3"})):
+            self.task(4242, "T")
+            self.task(4243, state, stack)
+            with mock.patch.object(opener, "QUIET_S", 0.0):
+                self.assertEqual(opener.already(PID, self.PLACE, self.proc), want, (state, stack))
+        self.assertIsNone(opener.already(PID + 1, self.PLACE, self.proc))
+        with mock.patch.object(opener, "modes", lambda *a: None):
+            self.assertIsNone(opener.already(PID, self.PLACE, self.proc))
+
+    def test_it_waits_for_them_to_stop_only_a_moment(self):
+        self.task(4243, "R", "")
+        with mock.patch.object(opener.time, "sleep", lambda s: self.task(4243, "T")):
+            self.assertTrue(opener.quiet(PID, self.proc, 30.0))
+        self.task(4243, "R", "")
+        t = time.monotonic()
+        self.assertFalse(opener.quiet(PID, self.proc, 0.01))
+        self.assertLess(time.monotonic() - t, 5.0)
+        self.assertFalse(opener.quiet(PID + 1, self.proc))
 
     def test_it_waits_for_it_only_while_it_can_come(self):
         looks = []
@@ -174,21 +205,38 @@ class TheDescriptorItGot(_Proc):
             if len(looks) == 3:
                 self.descriptor(4, "/srv/a/x.docx", WRITE)
             return False
-        self.assertEqual(opener.got(PID, self.PLACE, {}, comes, self.proc, 30.0), "write")
+        self.assertEqual(opener.got(PID, self.PLACE, set(), comes, self.proc, 30.0), "write")
         self.assertEqual(len(looks), 3)
         os.unlink(os.path.join(self.proc, str(PID), "fd", "4"))
         t = time.monotonic()
-        self.assertEqual(self.got({}, stopped=True, wait_s=30.0), "unknown")      # parado y sin él: no va a venir
-        self.assertEqual(self.got({}, stopped=False, wait_s=0.02), "unknown")
+        self.assertEqual(self.got(set(), stopped=True, wait_s=30.0), "unknown")   # parado y sin él: no va a venir
+        self.assertEqual(self.got(set(), stopped=False, wait_s=0.02), "unknown")
         self.assertLess(time.monotonic() - t, 5.0)
 
-    def test_with_a_limit(self):
+    def test_with_a_limit_that_grows_with_how_many_it_can_have(self):
         self.descriptor(3, "/srv/a/x.docx", READ)
-        self.assertIsNone(self.on(budget_s=-1.0))
+        self.assertIsNone(opener.numbers(PID, self.proc, 0.0))
+        self.assertIsNone(self.on(until=0.0))
+        for size, want in ((256, 0.1), (65536, 65536 * 5e-6), (1 << 20, 0.5), ("x", 0.1)):
+            self.put(f"Name:\tx\nFDSize:\t{size}\n", PID, "status")
+            with mock.patch.object(opener.time, "monotonic", lambda: 100.0):
+                self.assertAlmostEqual(opener._until(PID, self.proc), 100.0 + want)
+                self.assertEqual(opener._until(PID, self.proc, 100.01), 100.01)
         t = time.monotonic()
-        with mock.patch.object(opener, "FDS_S", -1.0):
-            self.assertEqual(self.got({}, stopped=False, wait_s=30.0), "unknown")
+        for name in ("numbers", "modes"):
+            with mock.patch.object(opener, name, lambda *a: None):
+                self.assertEqual(self.got(set(), stopped=False, wait_s=30.0), "unknown", name)
         self.assertLess(time.monotonic() - t, 5.0)
+
+    def test_everything_within_what_a_decision_can_take(self):
+        """El mismo final para lo de antes y lo de después, por debajo de lo que el vigía del gate deja a una decisión."""
+        ends = []
+        with mock.patch.object(opener, "_until", lambda pid, proc, until=None: ends.append(until) or 1 << 60), \
+                mock.patch.object(opener, "quiet", lambda *a: False):
+            opener.already(PID, self.PLACE, self.proc, 7.0)
+            opener.got(PID, self.PLACE, set(), lambda pid: True, self.proc, until=7.0)
+        self.assertEqual(ends, [7.0] * 4)
+        self.assertLess(opener.THREADS_S + opener.ALL_S + opener.QUIET_S + opener.GOT_S, gate.STALL_S)
 
     def test_the_one_of_the_event(self):
         self.descriptor(9, "/srv/a/x.docx", READ, who="self")
@@ -263,15 +311,15 @@ class WhenItIsNotKnown(unittest.TestCase):
                 mock.patch.object(gate, "_fd_path", lambda efd: "/srv/a/x.docx"), \
                 mock.patch.object(gate, "_start_of", lambda pid: next(births)), \
                 mock.patch.object(opener, "place", lambda fd: ("/srv/a/x.docx", "1", "2")), \
-                mock.patch.object(opener, "on_file", lambda pid, what: order.append("before") or {}), \
-                mock.patch.object(gate, "fd_intent", lambda pid, what, before: order.append((what, before)) or intent):
+                mock.patch.object(opener, "already", lambda pid, what, until: order.append("before") or set()), \
+                mock.patch.object(gate, "fd_intent", lambda pid, what, before, until: order.append((what, before)) or intent):
             g.handle_canary(3, PID)
         return g.queue[-1], order
 
     def test_it_stays_stopped(self):
         rec, order = self.bait("unknown")
         self.assertEqual((rec["intent"], rec["how"], rec["stopped"]), ("write", "unsure", True))
-        self.assertEqual(order, ["halt", "before", True, (("/srv/a/x.docx", "1", "2"), {})])
+        self.assertEqual(order, ["halt", "before", True, (("/srv/a/x.docx", "1", "2"), set())])
 
     def test_what_is_known(self):
         rec, order = self.bait("write")
