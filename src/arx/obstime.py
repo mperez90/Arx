@@ -66,6 +66,83 @@ def _readings() -> tuple[float, float, str]:
     return wall, boot, boot_id
 
 
+def boot_now() -> float:
+    """CLOCK_BOOTTIME en segundos (el monotónico donde no lo hay): no lo mueve ningún cambio de la pared y cuenta
+    también lo que la máquina pasa suspendida (una VM parada gasta su plazo). Para los plazos de dentro de un arranque."""
+    return _readings()[1]
+
+
+_steady_off: dict = {}
+
+
+def steady() -> float:
+    """C2-4: una hora con la forma de la de pared que solo avanza con el tiempo observado: para las ventanas de recuento
+    (los fallos de los últimos N minutos), que así no se parten ni se vacían adelantando o atrasando la pared. Su
+    desfase se fija la primera vez en este proceso y en esta época."""
+    ep, o = reading()
+    off = _steady_off.get(ep)
+    if off is None:
+        off = _steady_off[ep] = _readings()[0] - o
+    return o + off
+
+
+def stamp(seconds: float, persist: bool = True) -> dict:
+    """C2: un plazo de `seconds` con los relojes que no mueve la pared: CLOCK_BOOTTIME de este arranque («b», con su
+    identificador «bid») y, con `persist` (lo que se guarda en disco), el tiempo observado («o», para después de un
+    reinicio). Va en el dict del plazo («plazo»). Lo que vive solo en la memoria de un proceso no necesita «o»."""
+    bid = _readings()[2]
+    return {"b": round(boot_now() + float(seconds), 3), "bid": bid, **({"o": mark(seconds)} if persist else {})}
+
+
+def left(st) -> float | None:
+    """Los segundos que le quedan a un plazo de stamp(): del mismo arranque, por CLOCK_BOOTTIME; de otro, por el tiempo
+    observado; None si no se sabe (y entonces no se da por vivo)."""
+    if not isinstance(st, dict):
+        return None
+    if st.get("bid") == _readings()[2] and isinstance(st.get("b"), (int, float)):
+        return float(st["b"]) - boot_now()
+    return remaining(st.get("o"))
+
+
+def alive(d, key: str = "until", ttl_max: float | None = None, now: float | None = None,
+          need_mark: bool = False) -> bool:
+    """¿Sigue el plazo de ese dict? Con su marca («plazo»), solo lo que dicen los relojes que no mueve la pared. Sin ella
+    (escrito antes de esto), con la pared, pero nunca antes de que empezara («at») ni más de `ttl_max` por delante; con
+    `need_mark`, sin ella no sigue (lo que abre algo: un permiso, un pase)."""
+    if not isinstance(d, dict):
+        return False
+    if isinstance(d.get("plazo"), dict):
+        x = left(d["plazo"])
+        return x is not None and x > 0 and (ttl_max is None or x <= ttl_max)
+    if need_mark:
+        return False
+    now = time.time() if now is None else now
+    try:
+        until = float(d.get(key) or 0.0)
+        at = float(d["at"]) if d.get("at") is not None else None
+    except (TypeError, ValueError):
+        return False
+    if until <= now or (at is not None and now < at):
+        return False
+    return ttl_max is None or until - now <= ttl_max
+
+
+def alive_marked(d, key: str = "until", ttl_max: float | None = None, now: float | None = None) -> bool:
+    """alive() de lo que solo vale con su marca: sin «plazo» (de otra versión, o sin él), no sigue."""
+    return alive(d, key, ttl_max, now, need_mark=True)
+
+
+def trusted_floor() -> float:
+    """La hora por debajo de la cual seguro que no estamos, solo de lo autenticado (trusttime). La última pared
+    sincronizada no vale aquí: NTP sin autenticar puede llevarla a cualquier año y ahí se quedaría."""
+    try:
+        from arx.modules import trusttime   # noqa: PLC0415
+        t = trusttime.mark()
+    except Exception:  # noqa: BLE001
+        return 0.0
+    return float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else 0.0
+
+
 def _path():
     return config.state_dir() / STATE
 

@@ -43,7 +43,7 @@ import threading
 import time
 from pathlib import Path
 
-from arx import config, i18n, memo, runcmd
+from arx import config, i18n, memo, obstime, runcmd
 from arx.i18n import tr
 from arx.modules import arxprog, statsig, unitcheck, vitals
 from arx.textio import textlines, textread
@@ -2174,17 +2174,68 @@ def _registered(pid: int, unit: str) -> bool:
 UNIT_WORDS = {"arx.service": "guard", "arx-gate.service": "gate run", "arx-dnsearly.service": "service dns-watch"}
 
 
+def own_unit_text(unit: str, program: str, enforce: bool = False) -> str | None:
+    """El texto que escribe Arx para esa unidad con esa orden: el mismo código que la escribe (lo propio se decide
+    comparando con él, nunca con una lista aparte). None si Arx no escribe esa unidad. Una unidad nueva de Arx entra
+    aquí (la guardiana test_0112_unidades_propias lo exige)."""
+    from arx.modules import dnsearly, gate, service
+    if unit == "arx.service":
+        return service.unit_text(program, enforce)
+    if unit == "arx-gate.service":
+        return gate.unit_text(program)
+    if unit == "arx-dnsearly.service":
+        return dnsearly.unit_text(program)
+    return None
+
+
 def _own_unit_texts(unit: str, paths: list[str]) -> list[str]:
     """Lo que Arx pone en esa unidad: su texto, con la orden que lleva (si es la de Arx), y sus drop-ins."""
-    from arx.modules import dnsearly, gate, service
     out = {"arx.service": [DROPIN_TEXT], "arx-gate.service": [DROPIN_GATE_TEXT],
            "arx-dnsearly.service": [DROPIN_DNS_TEXT]}.get(unit, [])
     words = UNIT_WORDS.get(unit)
     for path in paths if words else ():
         m = re.search(rf"^ExecStart=(\S.*?) {words}( --enforce)?$", unitcheck.read(path) or "", re.M)
         if m and _unit_command((m.group(1) + " " + words + (m.group(2) or "")).split(), unit):
-            out = out + [service.unit_text(m.group(1), bool(m.group(2))) if unit == "arx.service" else
-                         gate.unit_text(m.group(1)) if unit == "arx-gate.service" else dnsearly.unit_text(m.group(1))]
+            text = own_unit_text(unit, m.group(1), bool(m.group(2)))
+            out = out + ([text] if text else [])
+    return out
+
+
+def _unit_line_words(cmd: str) -> list[str] | None:
+    """Una orden Exec* de un fichero de unidad partida como la parte systemd: sin sus prefijos (- @ : + ! |), las
+    comillas fuera y `$$` como `$`. None si lleva especificadores (%x) que systemd expande al leerla."""
+    import shlex
+    body = cmd.lstrip("-@:+!|")
+    if re.search(r"%[^%]", body.replace("%%", "")):
+        return None
+    try:
+        words = shlex.split(body.replace("$$", "\0"), posix=True)
+    except ValueError:
+        return None
+    return [w.replace("\0", "$").replace("%%", "%") for w in words]
+
+
+def _shown_argvs(value: str) -> list[str]:
+    """Las órdenes de una propiedad Exec* tal como las da `systemctl show` (argv[]=… ; ignore_errors=…): el argv unido
+    con espacios, también si lleva `;` dentro (un `sh -c`)."""
+    return re.findall(r"argv\[\]=(.*?) ; ignore_errors=", value or "")
+
+
+def own_exec_forms(unit: str, shown: dict) -> dict[str, set[str]]:
+    """{directiva: {argv como lo da systemctl show}} de lo que Arx escribe en esa unidad con la orden que lleva (si es
+    la de Arx): sale del mismo código que la escribe (own_unit_text), para todas las directivas Exec*."""
+    words = UNIT_WORDS.get(unit)
+    starts = _shown_argvs((shown or {}).get("ExecStart") or "")
+    if not words or len(starts) != 1:
+        return {}
+    m = re.fullmatch(rf"(\S.*?) {words}( --enforce)?", starts[0])
+    if not m or not _unit_command(starts[0].split(), unit):
+        return {}
+    out: dict[str, set[str]] = {}
+    for line in (own_unit_text(unit, m.group(1), bool(m.group(2))) or "").split("\n"):
+        key, sep, value = line.partition("=")
+        if sep and key in ("ExecStart",) + UNIT_EXEC_PROPS and (w := _unit_line_words(value)):
+            out.setdefault(key, set()).add(" ".join(w))
     return out
 
 
@@ -3794,14 +3845,6 @@ def _systemd_newborn(pid: int) -> bool:
     return exe == "systemd" and (_comm(pid) or "").startswith("(")
 
 
-def _own_stop_post(value: str) -> bool:
-    """¿El ExecStopPost de arx.service es el que pone Arx (`… arx service stopped`, con cualquiera de las formas de
-    lanzar Arx: el script, el zipapp o `python3 -m arx.cli`)?"""
-    cmds = re.findall(r"argv\[\]=([^;]*)", value or "")
-    got = arxprog.command_of(cmds[0].split()) if len(cmds) == 1 else None
-    return got is not None and got[0] in arxprog.programs() and got[1] == ["service", "stopped"]
-
-
 def unit_foreign(unit: str, accepted: dict | None = None, shown: dict | None = None) -> tuple[list[str], list[str]]:
     """(drop-ins, órdenes Exec*) de una unidad de Arx que Arx no puso (verificación final N3). `accepted`: los topes que
     aceptó una cuenta (arx protect limits): su drop-in, con ese contenido, también es de Arx. `shown`: lo que systemd
@@ -3816,16 +3859,18 @@ def unit_foreign(unit: str, accepted: dict | None = None, shown: dict | None = N
     dropins = [d for d in (sh.get("DropInPaths") or "").split()
                if d and d not in own and os.path.basename(os.path.dirname(d)).startswith("arx")]
     execs = []
+    forms = own_exec_forms(unit, sh)   # lo que escribe el mismo código que escribe la unidad, como lo da systemd
     for k in ("ExecStart",) + UNIT_EXEC_PROPS:
         v = (sh.get(k) or "").strip()
         if not v:
             continue
-        starts = re.findall(r"argv\[\]=([^;]*)", v) if k == "ExecStart" else []
+        argvs = _shown_argvs(v)
+        if argvs and all(a in forms.get(k, ()) for a in argvs):
+            continue
+        starts = argvs if k == "ExecStart" else []
         if len(starts) == 1 and _unit_command(starts[0].split(), unit):
-            continue
-        if unit == "arx.service" and k == "ExecStopPost" and _own_stop_post(v):
-            continue
-        cmds = [c.strip() for c in re.findall(r"argv\[\]=([^;]*)", v)] or [v]
+            continue   # la orden de Arx con otra forma de lanzarlo (la identidad la juzga aparte)
+        cmds = [c.strip() for c in argvs] or [v]
         execs.append(f"{k}={' | '.join(cmds)}"[:200])
     return dropins, execs
 
@@ -4287,6 +4332,38 @@ def scrub_totp(held: dict | None) -> list[str]:
     return gone
 
 
+def _window_set(obj, name: str, until) -> None:
+    """C2-1: una ventana que abre una persona dura lo que se pidió, medido con CLOCK_BOOTTIME (obstime.boot_now): ningún
+    cambio de la pared (date -s, un paso de NTP, en un sentido o en el otro) la alarga ni la acorta. `until` es la hora
+    de pared que pide quien la abre; de ella solo cuenta cuánto falta ahora."""
+    from arx import obstime
+    until = float(until or 0.0)
+    left = max(0.0, until - time.time()) if until else 0.0
+    obj.__dict__[f"_{name}_boot"] = obstime.boot_now() + left if left else 0.0
+
+
+def _window_left(obj, name: str) -> float:
+    """Los segundos que le quedan a esa ventana (0.0: cerrada), de CLOCK_BOOTTIME."""
+    from arx import obstime
+    end = float(obj.__dict__.get(f"_{name}_boot", 0.0) or 0.0)
+    return max(0.0, end - obstime.boot_now()) if end else 0.0
+
+
+def _window_get(obj, name: str) -> float:
+    """La hora de pared en que acaba, calculada ahora desde lo que le queda (para contestar y enseñarla), o 0.0."""
+    left = _window_left(obj, name)
+    return time.time() + left if left else 0.0
+
+
+def _window_record_live(w: dict, now: float) -> bool:
+    """C2-1: ¿sigue la ventana de cuenta de ese registro? Por su reloj desde el arranque («b_until», opwrites.boot_now),
+    que no mueve la pared; un registro sin él, por su hora de pared."""
+    from arx.modules import opwrites
+    if isinstance(w.get("b_until"), (int, float)):
+        return opwrites.boot_now() < float(w["b_until"])
+    return float(w.get("until") or 0) > now
+
+
 def _sysctl_guard(keeper):
     """El programa de sysctl del gate (sysctlguard.SysctlGuard), o None fuera de él."""
     return getattr(getattr(keeper, "fg", None), "cg", None)
@@ -4294,6 +4371,12 @@ def _sysctl_guard(keeper):
 
 class Keeper:
     """Lo que hace el gate: los programas del núcleo, la lista de procesos de Arx, la ventana y el socket."""
+
+    # C2-1: las dos ventanas que abre una persona, medidas con CLOCK_BOOTTIME (_window_set/_window_get)
+    unlocked_until = property(lambda self: _window_get(self, "unlock"),
+                              lambda self, v: _window_set(self, "unlock", v))
+    mod_unlocked_until = property(lambda self: _window_get(self, "mod_unlock"),
+                                  lambda self, v: _window_set(self, "mod_unlock", v))
 
     def __init__(self, cfg: dict | None, watch_path=None):
         self.cfg = cfg or {}
@@ -5991,7 +6074,7 @@ class Keeper:
             out["passes"] = len(gone)
         now = time.time()
         if float(getattr(self, "unlocked_until", 0) or 0) > now and \
-                any(w.get("account") in names and w.get("until", 0) > now for w in getattr(self, "windows", None) or []):
+                any(w.get("account") in names and _window_record_live(w, now) for w in getattr(self, "windows", None) or []):
             self._unlock_until(0.0, None, "lock")
             out["window"] = True
         if float(getattr(self, "mod_unlocked_until", 0) or 0) > now and \
@@ -6090,7 +6173,7 @@ class Keeper:
 
     def _totp_handed_back(self) -> bool:
         p = self.permits.get("downgrade")
-        return isinstance(p, dict) and bool(p.get("totp_back")) and float(p.get("until") or 0) > time.time()
+        return isinstance(p, dict) and bool(p.get("totp_back")) and obstime.alive(p, ttl_max=PERMIT_TTL_S)
 
     def _exit_reason(self) -> str | None:
         """Por qué se va el gate, si es una salida aceptada para el conjunto: quitar Arx con permiso o la protección
@@ -6100,7 +6183,7 @@ class Keeper:
             return "off"
         for what in ("remove", "downgrade"):     # un Arx anterior no sabe de conjuntos fijados: se quita entero
             p = self.permits.get(what)
-            if isinstance(p, dict) and float(p.get("until") or 0) > now:
+            if isinstance(p, dict) and obstime.alive(p, ttl_max=PERMIT_TTL_S, now=now):
                 return "remove"
         if self.unlocked_until > now:
             return "window"
@@ -6731,7 +6814,7 @@ class Keeper:
             last = os.stat(stamp).st_mtime
         except OSError:
             last = 0.0
-        if time.time() - last < VIEW_RESTART_S:
+        if 0 <= time.time() - last < VIEW_RESTART_S:
             return
         with contextlib.suppress(OSError):
             os.makedirs(os.path.dirname(stamp), mode=0o700, exist_ok=True)
@@ -7116,7 +7199,7 @@ class Keeper:
         selló Arx, sigue en la identidad, en el barrido y en los drop-ins, y el guardián lo avisa en alto. Lo olvida
         una desinstalación de Arx: con el permiso de retirada, o sin la unidad del guardián (Arx ya no está)."""
         from arx.modules import dnsearly, service
-        removing = (self.permits.get("remove") or {}).get("until", 0) > time.time()
+        removing = obstime.alive(self.permits.get("remove"), ttl_max=PERMIT_TTL_S)
         seen = dnsearly.present()
         had = bool(getattr(self, "dns_watch", False))
         want = bool((had or seen) and not removing and os.path.exists(service.UNIT_PATH))
@@ -7131,7 +7214,7 @@ class Keeper:
         from arx.modules import dnsearly
         now = time.time()
         allowed = (not settings(self.cfg)["enabled"] or self.unlocked_until > now
-                   or (self.permits.get("remove") or {}).get("until", 0) > now)
+                   or obstime.alive(self.permits.get("remove"), ttl_max=PERMIT_TTL_S, now=now))
         if not allowed:
             return {"ok": False, "why": "protected"}
         if dnsearly.present():
@@ -7141,6 +7224,19 @@ class Keeper:
             self._persist_auth()
         _dns_known["gate"] = False
         return {"ok": True}
+
+    def _close_ended_windows(self) -> None:
+        """C2-1: el núcleo mide sus ventanas con su monotónico, que no avanza mientras la máquina está suspendida: una que
+        CLOCK_BOOTTIME ya dio por acabada se cierra aquí también en el núcleo (una VM suspendida gasta su plazo)."""
+        if getattr(self, "sg", None) is not None and getattr(self.sg, "unlock_until_ns", 0) \
+                and not _window_left(self, "unlock"):
+            self.sg.unlock(0)
+            if (cg := _sysctl_guard(self)) is not None:
+                cg.window(0)
+        if self.__dict__.get("_mod_unlock_boot") and not _window_left(self, "mod_unlock"):
+            self.__dict__["_mod_unlock_boot"] = 0.0
+            if getattr(self, "mg", None) is not None:
+                self._sync_modules()
 
     SEALED_SAY_S = 3600.0   # gate-vuelve (2): lo sellado se repite cada hora, como lo demás alto
 
@@ -7246,6 +7342,7 @@ class Keeper:
                 self._start_fast()     # el hilo arx-kcover, si terminó
             if getattr(self, "kc_thread", None) is None and self.lin is not None:
                 self._lineage_tick()   # sin el hilo arx-kcover (sin LSM bpf), las marcas se atienden aquí
+        self._close_ended_windows()
         want = settings(self.cfg)["enabled"]
         if not want and self.sg is not None and self.unlocked_until <= time.time():
             # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
@@ -7522,7 +7619,7 @@ class Keeper:
         self.sg.protect_devices(strict=self._tpm_strict())
         now = time.time()
         changed = getattr(self, "_tpm_sig", None) != tpmusers.exe_stats()
-        if not changed and now - getattr(self, "_tpm_exes_at", 0.0) < TPM_EXES_EVERY_S:
+        if not changed and 0 <= now - getattr(self, "_tpm_exes_at", 0.0) < TPM_EXES_EVERY_S:
             return
         exes = self._tpm_recompute(now)
         nogen = sorted(tpmusers.no_generation()) if self._tpm_strict() else []
@@ -8006,7 +8103,7 @@ class Keeper:
         ev = {"at": now, "action": "valuable_dir", **a, "user": _user(a["uid"])}
         lu = a.get("loginuid")
         mine = [w for w in list(getattr(self, "windows", []) or []) if lu is not None and w.get("loginuid") == lu]
-        open_ = [w for w in mine if float(w.get("until") or 0) > now]
+        open_ = [w for w in mine if _window_record_live(w, now)]
         if open_ or mine:
             w = max(open_ or mine, key=lambda x: float(x.get("since") or 0))
             ev["person"] = w.get("account") or _user(lu)
@@ -8035,7 +8132,7 @@ class Keeper:
             return
         now = time.time()
         for w in list(self.windows):   # la sesión que la abrió ya acabó: lo que quede de ella no la hereda
-            if float(w.get("until") or 0) > now and not _session_alive(w):
+            if _window_record_live(w, now) and not _session_alive(w):
                 self._window_session_ended(w, now)
         mw = self.__dict__.get("mod_window")
         if mw and self.mod_unlocked_until > now and not _session_alive(mw):   # la de módulos, igual
@@ -8043,7 +8140,7 @@ class Keeper:
             self.mod_window = self._mod_unlocked_by = None
             self._sync_modules()
         open_ = [w for w in list(self.windows) if w.get("loginuid") is not None and w.get("ses") is not None
-                 and float(w.get("until") or 0) > now]
+                 and _window_record_live(w, now)]
         kc.set_valuable_windows([(w["loginuid"], w["ses"], float(w["until"])) for w in open_])
         was = self.__dict__.get("_vt_open", {})
         cur = {(w["loginuid"], w["ses"]): w for w in open_}
@@ -8056,7 +8153,8 @@ class Keeper:
         """La sesión que abrió una ventana de cuenta acabó: la ventana acaba con ella, para el freno, para opwrites (su
         reloj desde el arranque) y, si es la abierta ahora, para todo el gate."""
         from arx.modules import opwrites
-        current = abs(float(w.get("until") or 0) - float(self.unlocked_until or 0)) < 1e-6 and self.unlocked_until > now
+        # la ventana abierta ahora es la de ese registro (su hora de pared se calcula en cada lectura: C2-1)
+        current = abs(float(w.get("until") or 0) - float(self.unlocked_until or 0)) < 1.0 and self.unlocked_until > now
         w["until"] = now
         if isinstance(w.get("b_until"), (int, float)):
             w["b_until"] = min(w["b_until"], opwrites.boot_now())
@@ -8679,7 +8777,7 @@ class Keeper:
                 return
         from arx.modules.selfprofile import section
         try:
-            until, mw = self.mod_unlocked_until, self.__dict__.get("mod_window") or {}
+            mw = self.__dict__.get("mod_window") or {}
             kexec = bool(settings(self.cfg)["enabled"] or self.sg is not None)
             with section("modules.kdump"):
                 try:
@@ -8687,11 +8785,12 @@ class Keeper:
                 except Exception as e:  # noqa: BLE001 - sin reconocerlo, kdump pide la ventana; lo demás sigue
                     self.kdump_why = f"{type(e).__name__}: {str(e)[:200]}"
                     vitals.swallowed("selfprotect.Keeper._sync_modules", e)
+            left = _window_left(self, "mod_unlock")   # C2-1: lo que le queda de verdad; la pared no la mueve
             with section("modules.set"):
                 # 0.1.2: con la autoprotección puesta, kexec pide la ventana a todos, también a un servicio; y la
                 # ventana es de la sesión que la abrió
                 self.mg.set(mode == "enforce", modguard.user_slice_id(),
-                            time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0,
+                            time.monotonic_ns() + int(left * 1e9) if left else 0,
                             kexec=kexec, kdump=kexec and self._kdump_free(),
                             session=(mw.get("loginuid"), mw.get("ses")) if mw else None)
             with section("modules.procs"):
@@ -10054,7 +10153,7 @@ class Keeper:
         S10: el código de alta o la semilla cambian la entrada propia, nada más)."""
         import secrets as _secrets
         now = time.time()
-        for tok in [t for t, g in self.grants.items() if g["exp"] <= now]:
+        for tok in [t for t, g in self.grants.items() if not obstime.alive(g, "exp", GRANT_TTL_S, now)]:
             self.grants.pop(tok, None)
         while len(self.grants) >= GRANTS_MAX:
             self.grants.pop(min(self.grants, key=lambda t: self.grants[t]["exp"]))
@@ -10064,14 +10163,15 @@ class Keeper:
                               "full": bool(info.get("pw")) and info.get("factor") in ("totp", "key"),
                               "first_key": bool(info.get("first_key")), "prints": list(info.get("prints") or [])[:8],
                               "pid": pid, "start": (_stat(pid) or (None, None))[1] if pid else None,
-                              "exp": now + GRANT_TTL_S, "spent": False}
+                              "exp": now + GRANT_TTL_S, "spent": False,
+                              "plazo": obstime.stamp(GRANT_TTL_S, persist=False)}   # C2-2: la pared no lo alarga
         return token, now + GRANT_TTL_S
 
     def _grant(self, token, pid, use: str | None = None) -> dict | None:
         """El pase vivo de ESE proceso. Con `use`: tiene que ser de esa clase de operación y no estar gastado (se gasta
         aquí)."""
         g = self.grants.get(token) if isinstance(token, str) else None
-        if not g or g["exp"] <= time.time() or g["pid"] != pid or pid is None or not _same_start(g, pid):
+        if not g or not obstime.alive(g, "exp", GRANT_TTL_S) or g["pid"] != pid or pid is None or not _same_start(g, pid):
             return None
         if use is not None:
             if g.get("spent") or not any(g["op"].startswith(p) for p in USES[use]):
@@ -10130,6 +10230,14 @@ class Keeper:
             other = obstime.Own(mark.get("clock"))
             if other.epoch == self._own.epoch and other.base > self._own.base:
                 self._own = other
+
+    def _return_alive(self, ret) -> bool:
+        """¿Sigue en pie «volví de una bajada o retirada con permiso»? Con el tiempo observado del gate."""
+        until = ret.get("until") if isinstance(ret, dict) else None
+        if not (isinstance(until, list) and len(until) == 2 and isinstance(until[1], (int, float))):
+            return False
+        epoch, seen = self._seen_now()
+        return until[0] == epoch and 0 < until[1] - seen <= RETURNED_TTL_S + 1
 
     def _settle_fails(self) -> None:
         """Lo anotado por el gate de antes, en el tiempo de este (throttle.rebase)."""
@@ -10327,8 +10435,9 @@ class Keeper:
                 if isinstance(d["reseal"].get("left"), dict):
                     # punto 4: la vuelta con permiso se dice hasta que el guardián la ve, aunque el gate vuelva a arrancar
                     # antes (la marca se gasta al sellar)
-                    self.sealed["returned"] = {**d["reseal"], "until": time.time() + RETURNED_TTL_S}
-            elif isinstance(d.get("returned"), dict) and float(d["returned"].get("until") or 0) > time.time():
+                    epoch, seen = self._seen_now()
+                    self.sealed["returned"] = {**d["reseal"], "until": [epoch, round(seen + RETURNED_TTL_S, 3)]}
+            elif self._return_alive(d.get("returned")):
                 self.sealed["returned"] = d.get("returned")
             elif d.get("reseal"):
                 # Y3: el permiso se consultó, pero el programa instalado es el mismo: no hubo otra versión. La marca no
@@ -10338,7 +10447,7 @@ class Keeper:
                               "what": str((d.get("reseal") or {}).get("what") or "")[:16]})
             now_ = time.time()
             self.relay_grants = {h: g for h, g in (d.get("grants") or {}).items()
-                                 if isinstance(g, dict) and float(g.get("exp") or 0) > now_}
+                                 if isinstance(g, dict) and obstime.alive(g, "exp", GRANT_TTL_S, now_)}
         # U1 (decisión de rev-gatepin15): con el estado falsificado, de antes sin la marca que lo explica o con la llave
         # del TPM perdida sin un re-sellado preparado con cuenta, no se puede saber si el fichero de los secretos es el
         # que escribió el gate: no se toma (_totp_unverified). Una instalación nueva («empty»), la actualización desde
@@ -10623,7 +10732,7 @@ class Keeper:
         esperando y del disco sigue sin tomarse lo que afloja."""
         raw = getattr(self, "_auth_recheck", None)
         now = time.time() if now is None else now
-        if raw is None or now - getattr(self, "_auth_recheck_at", 0.0) < AUTH_RECHECK_S:
+        if raw is None or 0 <= now - getattr(self, "_auth_recheck_at", 0.0) < AUTH_RECHECK_S:
             return
         self._auth_recheck_at = now
         from arx import throttle, tpmseal
@@ -11084,7 +11193,7 @@ class Keeper:
         if getattr(self, "auth_unsaved", None) is not None:
             out["auth_unsaved"] = dict(self.auth_unsaved)
         closed = getattr(self, "auth_closed", None)
-        if closed is not None and time.time() - float(closed.get("at") or 0) < AUTH_CLOSED_TOLD_S:
+        if closed is not None and 0 <= time.time() - float(closed.get("at") or 0) < AUTH_CLOSED_TOLD_S:
             out["auth_closed"] = dict(closed)
         health = getattr(self, "writer_health", None)
         if callable(health):
@@ -11207,8 +11316,9 @@ class Keeper:
         la orden cuyo anuncio no llegó porque el gate se reiniciaba lo repite ella misma al gate nuevo (_relay_grant)."""
         now = time.time()
         return {hashlib.sha256(t.encode()).hexdigest(): {k: g.get(k) for k in ("account", "perm", "op", "full",
-                                                                                  "first_key", "exp", "pid", "start")}
-                for t, g in (getattr(self, "grants", None) or {}).items() if g.get("exp", 0) > now}
+                                                                                  "first_key", "exp", "pid", "start",
+                                                                                  "plazo")}
+                for t, g in (getattr(self, "grants", None) or {}).items() if obstime.alive(g, "exp", GRANT_TTL_S, now)}
 
     def _relay_grant(self, token, pid) -> dict | None:
         """Y5: un pase del gate de antes de reiniciarse, que vuelve a presentar el mismo proceso que lo recibió (el
@@ -11216,7 +11326,8 @@ class Keeper:
         if not isinstance(token, str) or pid is None:
             return None
         g = (getattr(self, "relay_grants", None) or {}).get(hashlib.sha256(token.encode()).hexdigest())
-        if not isinstance(g, dict) or float(g.get("exp") or 0) <= time.time():
+        # del estado de un gate anterior: solo con su plazo en los relojes que no mueve la pared (sin él, no vale)
+        if not isinstance(g, dict) or not obstime.alive_marked(g, "exp", GRANT_TTL_S):
             return None
         if g.get("pid") != pid or g.get("start") is None or (_stat(pid) or (None, None))[1] != g.get("start"):
             return None
@@ -11227,7 +11338,7 @@ class Keeper:
         arranque)? Esa orden repite su anuncio en cuanto el gate conteste: el aviso al arrancar la espera."""
         now = time.time()
         for g in (getattr(self, "relay_grants", None) or {}).values():
-            if isinstance(g, dict) and float(g.get("exp") or 0) > now and g.get("start") is not None \
+            if isinstance(g, dict) and obstime.alive_marked(g, "exp", GRANT_TTL_S, now) and g.get("start") is not None \
                     and isinstance(g.get("pid"), int) and (_stat(g["pid"]) or (None, None))[1] == g["start"]:
                 return True
         return False
@@ -11259,7 +11370,7 @@ class Keeper:
         if getattr(self, "_reseal", None):
             out["reseal"] = self._reseal
         ret = (getattr(self, "sealed", None) or {}).get("returned")
-        if isinstance(ret, dict) and float(ret.get("until") or 0) > time.time():
+        if self._return_alive(ret):
             out["returned"] = ret
         return out
 
@@ -11870,12 +11981,14 @@ class Keeper:
         from arx import accounts
         from arx.modules import confirm
         now = time.time()
-        for k in [k for k, e in self.confirms.items() if e["until"] <= now or e["state"] != "waiting"]:
+        for k in [k for k, e in self.confirms.items()
+                  if not obstime.alive(e, ttl_max=confirm.TTL_S, now=now) or e["state"] != "waiting"]:
             if self.confirms[k]["until"] <= now - 3600 or self.confirms[k]["state"] != "waiting":
                 self.confirms.pop(k, None)
         if op == "confirm_list":
             return {"ok": True, "entries": [dict(e) for e in self.confirms.values()
-                                            if e["state"] == "waiting" and e["until"] > now]}
+                                            if e["state"] == "waiting"
+                                            and obstime.alive(e, ttl_max=confirm.TTL_S, now=now)]}
         if op == "confirm_put":
             cmd = req.get("cmd")
             if not is_service(pid) or req.get("via") not in confirm.VIAS or req.get("perm") not in accounts.PERMS \
@@ -11888,12 +12001,13 @@ class Keeper:
             while cid in self.confirms:
                 cid = _secrets.token_hex(3)
             e = {"id": cid, "at": now, "until": now + confirm.TTL_S, "via": req["via"],
+                 "plazo": obstime.stamp(confirm.TTL_S, persist=False),
                  "account": str(req.get("account") or "")[:32] or None, "perm": req["perm"], "op": list(cmd),
                  "state": "waiting"}
             self.confirms[cid] = e
             return {"ok": True, "entry": dict(e)}
         e = self.confirms.get(str(req.get("id") or "").lower())
-        if not e or e["state"] != "waiting" or e["until"] <= now:
+        if not e or e["state"] != "waiting" or not obstime.alive(e, ttl_max=confirm.TTL_S, now=now):
             return {"ok": False, "why": "none"}
         if op == "confirm_drop":
             e["state"] = "cancelled"
@@ -12166,7 +12280,8 @@ class Keeper:
             return {"ok": False, "why": "grant"}
         until = time.time() + PERMIT_TTL_S
         self.permits[what] = {"what": what, "to": str(req.get("to") or "")[:48] or None, "by": g["account"],
-                              "until": until, "used_at": None, "gate": True}
+                              "until": until, "used_at": None, "gate": True,
+                              "plazo": obstime.stamp(PERMIT_TTL_S, persist=False)}   # C2-2: la pared no lo mueve
         self._event("self_permit", account=g["account"], what=what, to=self.permits[what]["to"], until=until)
         out = {"ok": True, "until": until}
         if what == "remove":   # quitarlo pasa por parar el servicio: la misma cuenta abre también la ventana
@@ -12214,7 +12329,7 @@ class Keeper:
         from arx.modules import upgrade_permit as up
         p = self.permits.get(what)
         now = time.time()
-        if p and p["until"] <= now:
+        if p and not obstime.alive(p, ttl_max=PERMIT_TTL_S, now=now):
             self.permits.pop(what, None)
             p = None
         if p and what == "downgrade" and not (to and p.get("to") and up.same_version(p["to"], str(to))):
@@ -12721,7 +12836,8 @@ class Keeper:
                 hook()   # el gate marca (o deja de marcar) antes de que la ventana se dé por abierta (o cerrada)
             except Exception as _err:  # noqa: BLE001 - la ventana se abre igual
                 vitals.swallowed("selfprotect.Keeper._unlock_until", _err)
-        until_ns = time.monotonic_ns() + int(max(0.0, until - time.time()) * 1e9) if until else 0
+        left = _window_left(self, "unlock")          # C2-1: lo que le queda de verdad, no lo que diga la pared
+        until_ns = time.monotonic_ns() + int(left * 1e9) if left else 0
         if self.sg is not None:
             self.sg.unlock(until_ns)
         if (cg := _sysctl_guard(self)) is not None:
@@ -15312,7 +15428,7 @@ def live_permitted_transaction(permits) -> dict | None:
     now = time.time()
     for what in ("downgrade", "remove"):
         p = (permits or {}).get(what)
-        if not isinstance(p, dict) or float(p.get("until") or 0) <= now or not p.get("used_at"):
+        if not isinstance(p, dict) or not obstime.alive(p, ttl_max=PERMIT_TTL_S, now=now) or not p.get("used_at"):
             continue
         by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
         vp, born = by.get("via_pid"), by.get("via_born")
@@ -19301,6 +19417,12 @@ def dead_relays() -> list[tuple[str, int]]:
     return out
 
 
+def _relay_beat_stale(beat: float, now: float | None = None) -> bool:
+    """¿El latido del relevo es viejo? C2-3: uno «del futuro» (la pared atrás) también, y se dice: no calla."""
+    now = time.time() if now is None else now
+    return not 0 <= now - beat <= RELAY_STALE_S
+
+
 def relay_findings() -> list[dict]:
     """En cada barrido del guardián: el relevo de una actualización que no pudo quedarse (alto), que se fue sin pasar el
     conjunto (alto), al que mataron con el conjunto todavía suyo (crítico, de «who»), que no tiene la guarda del núcleo
@@ -19351,7 +19473,7 @@ def relay_findings() -> list[dict]:
                     "fp_key": f"self_tamper|relay_left|{since}"})
     if phase in ("holding", "handing"):
         beat = float(s.get("beat") or s.get("held") or 0)
-        if beat and time.time() - beat > RELAY_STALE_S:
+        if beat and _relay_beat_stale(beat):
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's relay holds the protection of the update but has not beaten for {s} s",
                                      s=int(time.time() - beat)),
@@ -19993,7 +20115,7 @@ def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool |
     removed = float(_dropin_doubt.get("at") or time.time())
     _dropin_doubt.clear()
     last = max(float(st.get("last_window") or 0), _seen_window["at"])
-    if last and removed - last < 3600:
+    if last and 0 <= removed - last < 3600:   # C2-3: con la pared atrás, se dice
         return []   # lo quitó tu ventana (arx protect unlock), que ya se cerró: vuelve sin aviso
     return [{"sev": "high", "kind": "self_tamper",
              "detail": tr("the systemd drop-in that stops `systemctl stop arx` was removed without the word: {v}",

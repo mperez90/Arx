@@ -521,7 +521,7 @@ def _overflow_findings(now: float) -> list[dict]:
     told = _state.setdefault("told_over", {})
     for uid, n in list(_overflow.items()):
         _overflow.pop(uid, None)
-        if uid in told and now - told[uid] < 86400:
+        if uid in told and 0 <= now - told[uid] < 86400:
             continue
         told[uid] = now
         try:
@@ -549,7 +549,7 @@ def foreign_mark_findings(now: float | None = None) -> list[dict]:
     from arx.modules import ownmark
     out += ownmark.findings()
     n = ownmark.new_drops()
-    if n and not ("dropped" in told and now - told["dropped"] < 3600):
+    if n and not ("dropped" in told and 0 <= now - told["dropped"] < 3600):
         told["dropped"] = now
         out.append({"sev": "high", "kind": "own_mark_foreign",
                     "detail": tr("the kernel dropped {n} packet(s) with Arx's own mark from a socket Arx did not open, "
@@ -565,7 +565,7 @@ def foreign_mark_findings(now: float | None = None) -> list[dict]:
         if pid is None:
             exe = _cgroup_path(e.get("cgroup")) or "?"   # sin dueño vivo, su cgroup dice de qué servicio era
         key = f"{e.get('uid')}|{exe}"
-        if key in told and now - told[key] < 3600:
+        if key in told and 0 <= now - told[key] < 3600:
             continue
         told[key] = now
         out.append({"sev": "high", "kind": "own_mark_foreign",
@@ -1243,7 +1243,7 @@ def command_findings(learning: bool, known=(), now: float | None = None, sealed_
         if learning and not high and not unpackaged:
             learn.append(item)
             continue
-        if item in told and now - told[item] < beacon.TELL_EVERY_S:
+        if item in told and 0 <= now - told[item] < beacon.TELL_EVERY_S:
             continue
         told[item] = now
         why = [x for x, on in ((tr("an address nobody looked up by DNS"), literal),
