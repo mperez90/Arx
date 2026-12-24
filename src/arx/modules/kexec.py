@@ -15,7 +15,9 @@ El juicio va en el barrido (kcover.judge_execs), nunca en el hilo del conector.
 from __future__ import annotations
 
 import collections
+import getopt
 import os
+import re
 import threading
 import time
 from arx.textio import textlines
@@ -34,6 +36,11 @@ _enforce: list = [None]   # si se puede actuar ahora (lo pone execwatch al arran
 # con el momento en que nace el cgroup de la unidad. Sin ese cruce (otro cliente de D-Bus, varias peticiones a la vez de
 # sesiones distintas), se sigue sumando por cuenta: repartir el borrado en unidades no escapa.
 RUNS_MAX = 256
+_BY_PID = re.compile(r"run-p(\d+)-i(\d+)(?:\.service)?")   # el nombre que pone systemd-run (≥ 257): su pid y el inodo de su pidfd
+_RUN0_OPTIONS = ("hVu:g:D:i", ["help", "version", "no-ask-password", "machine=", "unit=", "property=", "description=", "slice=",
+                               "slice-inherit", "user=", "group=", "nice=", "chdir=", "via-shell", "login", "setenv=",
+                               "background=", "pty", "pty-late", "pipe", "shell-prompt-prefix=", "lightweight=", "area=",
+                               "empower", "same-root-dir"])
 _runs: collections.deque = collections.deque(maxlen=RUNS_MAX)
 # L1-11: la expansión de `systemctl stop '<patrón>'` en el instante del exec (las unidades aún existen), en un hilo
 # aparte (nunca en el del conector), con tope de hilos a la vez
@@ -134,14 +141,43 @@ def observe_exec(pid: int, proc: str = "/proc", now: float | None = None) -> dic
     return rec
 
 
+def _run0_args(argv: list[str]) -> tuple[str | None, str | None]:
+    """(unidad que nombra, cuenta que pide) de una orden de run0: ahí `-u` es la cuenta, y sin ella es root."""
+    try:
+        opts = getopt.getopt(argv[1:], *_RUN0_OPTIONS)[0]
+    except getopt.GetoptError:
+        return None, None
+    said = dict(opts)
+    user = [v for k, v in opts if k in ("-u", "--user")]
+    return said.get("--unit"), user[-1] if user else "root"
+
+
+def _pidfd_inode(pid: int) -> int | None:
+    """El número con el que el núcleo distingue a ese proceso de cualquier otro de este arranque, aunque repita pid."""
+    try:
+        fd = os.pidfd_open(pid)
+    except (OSError, AttributeError):
+        return None
+    try:
+        return os.fstat(fd).st_ino
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def _note_run(pid: int, proc: str, now: float | None) -> None:
     argv = _read(f"{proc}/{pid}/cmdline", 2048).decode("utf-8", "replace").rstrip("\0").split("\0")[:32]
-    unit = None
-    for i, a in enumerate(argv[1:], 1):
-        if a.startswith("--unit="):
-            unit = a.split("=", 1)[1]
-        elif a in ("-u", "--unit") and i + 1 < len(argv):
-            unit = argv[i + 1]
+    unit = account = None
+    run0 = os.path.basename(argv[0]) == "run0"      # el mismo programa, con otro nombre
+    if run0:
+        unit, account = _run0_args(argv)
+    else:
+        for i, a in enumerate(argv[1:], 1):
+            if a.startswith("--unit="):
+                unit = a.split("=", 1)[1]
+            elif a in ("-u", "--unit") and i + 1 < len(argv):
+                unit = argv[i + 1]
     try:
         lu = int(_read(f"{proc}/{pid}/loginuid", 32).strip() or b"-1")
     except ValueError:
@@ -151,19 +187,26 @@ def _note_run(pid: int, proc: str, now: float | None) -> None:
         uid = os.stat(f"{proc}/{pid}").st_uid
     except OSError:
         uid = None
+    ino = _pidfd_inode(pid)
     with _lock:
-        _runs.append({"at": time.time() if now is None else now, "pid": pid, "unit": unit, "uid": uid,
-                      "loginuid": None if lu in (-1, 0xFFFFFFFF) else lu, "cgroup": cg})
+        _runs.append({"at": time.time() if now is None else now, "pid": pid, "unit": unit, "uid": uid, "ino": ino,
+                      "loginuid": None if lu in (-1, 0xFFFFFFFF) else lu, "cgroup": cg,
+                      **({"run0": account} if run0 else {})})
 
 
 def requester_of(unit: str, born: float | None, slack: float = 3.0) -> dict | None:
     """Quién pidió la unidad transitoria `unit` (nacida en `born`, reloj de pared): el systemd-run que la nombró con
-    --unit, o el único (o todos de la misma sesión) que corrió en los `slack` segundos de antes. None si no se sabe."""
+    --unit, o el que ella misma dice en el nombre que le puso; sin eso, el único (o todos de la misma sesión) que corrió en
+    los `slack` segundos de antes. None si no se sabe."""
     with _lock:
         runs = list(_runs)
     named = [r for r in runs if r.get("unit") and (r["unit"] == unit or f"{r['unit']}.service" == unit)]
     if named:
         return named[-1]
+    own = _BY_PID.fullmatch(unit)
+    if own:
+        pid, ino = int(own.group(1)), int(own.group(2))
+        return next((r for r in reversed(runs) if r["pid"] == pid and r.get("ino") in (None, ino)), None)
     if born is None:
         return None
     near = [r for r in runs if not r.get("unit") and born - slack <= r["at"] <= born + 0.5]

@@ -2,7 +2,15 @@
 # algo que no está aquí (ARX_TESTS_SKIPS). Lo que «corre en el trabajo root» lo corre ese trabajo, como root en el
 # runner o, si necesita el LSM bpf, en su VM Debian 13 (scripts/ci-root-vm.sh); lo que allí aún se salta, con su
 # porqué, está en .github/skips/root.txt.
+test_0112_cgvista4_root.OnTheRealKernel.test_a_new_mount_from_outside_does_not_stay  # corre en el trabajo root
+test_0112_cgvista4_root.OnTheRealKernel.test_a_privileged_container_with_the_hosts_cgroup_namespace  # corre en el trabajo root
+test_0112_cgvista4_root.OnTheRealKernel.test_a_systemd_nspawn_machine_boots  # corre en el trabajo root
+test_0112_cgvista4_root.OnTheRealKernel.test_cgnames_starts_its_watch  # corre en el trabajo root
+test_0112_cgvista4_root.OnTheRealKernel.test_remount_fs_with_the_tree_in_fstab  # corre en el trabajo root
+test_0112_cgvista4_root.OnTheRealKernel.test_the_guardian_puts_them_back  # corre en el trabajo root
+test_0112_cgvista4_root.OnTheRealKernel.test_what_systemd_does_normally  # corre en el trabajo root
 test_0112_cob_kernel_root.BpfLoads.test_a_bpf_program_from_a_session_that_does_not_administer  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_cob_kernel_root.BpfLoads.test_what_the_kernel_does_not_grant_is_not_recorded  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_cob_kernel_root.Connector.test_an_escalation_is_stopped_at_once  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_cob_kernel_root.DeleteGroup.test_fid_events_of_a_real_rm  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_cob_kernel_root.KernelCover.test_a_flood_of_user_namespaces_does_not_sweep_the_log  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
@@ -88,6 +96,7 @@ test_0112_lim_varios_fuse.ThoseOfTheKernel.test_a_process_in_a_chroot_and_anothe
 test_0112_limred_ownmark.OwnSocketsAreMarked.test_the_kernel_keeps_the_mark_on_the_socket  # corre en el trabajo root
 test_0112_nucleo_carga_root.EveryProgram.test_bind_trace  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_brake  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.EveryProgram.test_cg2_watch  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_enforcer  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_lineage_and_cover  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_module_guard  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)

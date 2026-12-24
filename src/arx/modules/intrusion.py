@@ -92,6 +92,35 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _capped(d: dict, user: str) -> bool:
+    """¿Ya se contuvieron MAX_PER_HOUR cuentas en la hora? La misma cuenta contenida otra vez cuenta una sola: quien
+    vuelve a actuar desde la suya no gasta el sitio de las demás."""
+    seen = [c.get("user") if isinstance(c, dict) else None for c in d["contained"]]
+    return user not in seen and len({u for u in seen if u}) + seen.count(None) >= MAX_PER_HOUR
+
+
+def _over_cap(user: str, actor: dict, cfg: dict | None, enforce: bool, now: datetime) -> None:
+    """Una intrusión confirmada que no cabe en la hora: se dice y, mientras tanto, se contiene de forma reversible (sus
+    procesos señalados y, si es una cuenta de usuario, sus sesiones congeladas). Una vez por hora y cuenta."""
+    from arx.modules import response
+    last = _when(actor.get("capped_at"))
+    if last is not None and (now - last).total_seconds() < 3600:
+        return
+    actor["capped_at"] = now.isoformat()
+    done = ""
+    if enforce:
+        try:
+            done = response.hold_account(user, [s["finding"] for s in actor.get("signals") or []
+                                                if isinstance(s.get("finding"), dict)], cfg, now)
+        except Exception as _err:  # noqa: BLE001 - se dice igual
+            from arx.modules import vitals
+            vitals.swallowed("intrusion._over_cap", _err)
+    response.record({"kind": "intrusion_brake", "sev": "high", "target": {"user": user},
+                     "detail": tr("intrusion confirmed on {user}, but Arx already contained {n} in the last "
+                                  "hour: waiting for you", user=user, n=MAX_PER_HOUR),
+                     **({"result": done} if done else {})})
+
+
 def settings(cfg: dict | None) -> dict:
     a = (cfg or {}).get("autonomy") or {}
     mode = a.get("mode") if a.get("mode") in ("autonomous", "assisted") else "autonomous"
@@ -301,6 +330,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         if not finding.get("harm"):
             return None
         return EXEC, (sev if _strong_harm(finding) else min(sev, 2))
+    if kind == "webshell_file" and t.get("writer") in ("unknown", "other"):
+        return None   # quien sube su web, o una tarea suya que la despliega: se avisa, y no sostiene una intrusión
     if kind in ("fileless_exec", "reverse_shell", "unexpected_exec", "webshell_file", "attack_tool"):
         return EXEC, sev
     if kind == "ai_hunt":   # rc10 + 02-H4 (ia): lo que verificó el cazador con IA tiene su clase propia, nunca más que grave
@@ -739,7 +770,7 @@ def _prune(d: dict, now: datetime) -> None:
                 and not a.get("judged"):
             d["actors"].pop(user)
     hour = (now - timedelta(hours=1)).isoformat()
-    d["contained"] = [c for c in d["contained"] if c >= hour]
+    d["contained"] = [c for c in d["contained"] if str(c.get("at") if isinstance(c, dict) else c) >= hour]
 
 
 def _in_container(f: dict) -> bool:
@@ -1764,28 +1795,24 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
             priv = privilege(user)
             if not confirmed(actor["signals"], priv):
                 continue
-            if len(d["contained"]) >= MAX_PER_HOUR:
-                response.record({"kind": "intrusion_brake", "sev": "high",
-                                 "detail": tr("intrusion confirmed on {user}, but Arx already contained {n} in the last "
-                                              "hour: waiting for you", user=user, n=MAX_PER_HOUR)})
-                break
+            if _capped(d, user):
+                _over_cap(user, actor, cfg, enforce, now)
+                continue
             rep = contain(user, actor, cfg, enforce)
             reports.append(rep)
             if enforce:
                 actor["contained_at"] = now.isoformat()
-                d["contained"].append(now.isoformat())
+                d["contained"].append({"at": now.isoformat(), "user": user})
                 _judge(actor, now)
                 # lo de esta historia pasa al historial: lo que vuelva a aparecer es una historia nueva
                 actor["history"] = ((actor.get("history") or []) + actor["signals"])[-MAX_SIGNALS:]
                 actor["signals"] = []
                 for other in siblings(user, actor, d):
-                    if len(d["contained"]) >= MAX_PER_HOUR:   # el freno vale también para las hermanas
-                        response.record({"kind": "intrusion_brake", "sev": "high",
-                                         "detail": tr("intrusion confirmed on {user}, but Arx already contained {n} in "
-                                                      "the last hour: waiting for you", user=other, n=MAX_PER_HOUR)})
-                        break
-                    d["contained"].append(now.isoformat())
                     o = d["actors"][other]
+                    if _capped(d, other):   # el freno vale también para las hermanas
+                        _over_cap(other, o, cfg, enforce, now)
+                        continue
+                    d["contained"].append({"at": now.isoformat(), "user": other})
                     rep2 = contain(other, o, cfg, enforce)
                     rep2["sibling_of"] = user
                     reports.append(rep2)

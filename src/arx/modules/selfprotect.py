@@ -478,6 +478,7 @@ def sealed_config() -> dict | None:
 
 SEALED_GOOD = ("ok", "plain", "unsealed")   # un estado del gate que se puede creer (con o sin TPM)
 KEYS_LOOSE = ("lc", "witnesses", "pause")   # gatesign: lo del estado de las llaves que afloja (solo si se comprueba)
+LOOSE_OVER = {"apart": {"over": True}}       # sin un estado que se pueda comprobar, lo que el gate mira sin parar ya acabó
 NO_REFERENCE = ("forged", "gone", "previous", "reinstalled")   # W5: sin referencia: del disco, solo lo que no afloja
 STRICT_AT_START = NO_REFERENCE + ("unavailable",)   # al arrancar, del disco solo lo que no afloja
 STATE_SEALED_KIND = "gate_state_sealed"      # W5: en el registro encadenado, el primer sellado del estado del gate
@@ -3166,6 +3167,14 @@ CGVIEW_TELL_S = 30.0           # una vista incompleta que dura más que esto se 
 CGVIEW_OWN = ("arx-gate.service", "arx.service")   # el cgroup del gate y el del guardián: sin verlos, crítico al momento
 CGVIEW_BLIND_N = 2             # el del guardián, en dos vistas seguidas (un reinicio suyo lo quita un instante)
 CG_MOUNTS_EVERY_S = 10.0       # rev-cgvista3 (3b): los montajes de cgroup2 y sus opciones, cada esto
+CG2_RECHECK_S = (0.02, 0.1, 0.5)   # cgvista4: tras el aviso de un remontaje, otra vez a estos segundos
+CG2_NOTE_S = 1.0               # cgvista4: los avisos del núcleo, juntados por (pid, gancho) durante esto en la cadena
+def _urgent_state() -> str | None:
+    """cgvista4: «on» si el ringbuf urgente de este proceso está en marcha; si no, por qué (o None si no se pidió)."""
+    from arx.modules import bpfring
+    return "on" if bpfring._urgent.get("disp") is not None else bpfring.why()
+
+
 _cgmounts: dict = {}           # quién → {"base": {punto de montaje: ¿solo lectura?}, "at": cuándo, "told": {…}}
 CG_WHO = {"pid1": "1", "gate": "$(systemctl show -p MainPID --value arx-gate)",
           "guardian": "$(systemctl show -p MainPID --value arx)"}
@@ -3242,6 +3251,7 @@ def cg_mount_findings() -> list[dict]:
 
 CG2_BASE = "cg2-options.json"   # en run_dir: las opciones de cgroup2 de este arranque (con su boot_id)
 _cgopts: dict = {"opts": None, "told": None, "at": None}
+_cgopts_lock = threading.Lock()   # el barrido y el aviso del núcleo (otro hilo) no reponen a la vez
 
 
 def _cg2_base(cur: list[str] | None) -> list[str] | None:
@@ -3269,39 +3279,114 @@ def _cg2_base(cur: list[str] | None) -> list[str] | None:
     return base
 
 
-def cg_options_findings(now: float | None = None) -> list[dict]:
+def cg_options_findings(now: float | None = None, force: bool = False, by: dict | None = None) -> list[dict]:
     """rev-cgvista3 (3b), en el guardián (el único que reconfigura el superbloque de cgroup2: restore_options): las
     opciones de todo el sistema contra las de este arranque. Montar cgroup2 otra vez sin ellas las quita a todos: se
     reponen y se vuelven a leer. Cada cambio se dice (repuesto, alto; si no se pudo, crítico y una vez por lo que se
-    encontró). Cada CG_MOUNTS_EVERY_S; solo root en Linux."""
+    encontró). Cada CG_MOUNTS_EVERY_S y, con `force`, en el acto: al arrancar el guardián (lo primero: lo que cambió
+    mientras no estaba) y con el aviso del núcleo (cgvista4; `by`, quién montó). Solo root en Linux, en el anfitrión."""
     from arx import cgroupfs
     if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return []
     now = time.monotonic() if now is None else now
-    st = _cgopts
-    if st["at"] is not None and now - st["at"] < CG_MOUNTS_EVERY_S:
-        return []
-    if cg_kind() is not None:
-        return []   # en un contenedor (o v1) las opciones son del anfitrión: ni se reponen ni se avisa
-    st["at"] = now
-    cur = cgroupfs.cgroup2_options()
-    if st["opts"] is None:
-        st["opts"] = _cg2_base(cur)
-    if cur is None or st["opts"] is None or set(cur) == set(st["opts"]):
-        st["told"] = None
-        return []
-    found = tuple(sorted(cur))
-    try:   # se reponen y se vuelve a mirar: «repuestas» solo si quedaron
-        again = cgroupfs.restore_options(st["opts"])
-        ok = again is not None and set(again) == set(st["opts"])
-        why = None if ok else "still " + (",".join(sorted(again or [])) or "—")
-    except OSError as e:
-        ok, why = False, e.strerror or str(e)
-    if not ok and st["told"] == found:
-        return []
-    st["told"] = None if ok else found
-    return findings([{"at": time.time(), "action": "self_cgroup_options", "was": sorted(st["opts"]),
-                      "found": list(found), "restored": ok, **({"why": why} if why else {})}])
+    with _cgopts_lock:
+        st = _cgopts
+        if not force and st["at"] is not None and now - st["at"] < CG_MOUNTS_EVERY_S:
+            return []
+        if cg_kind() is not None:
+            return []   # en un contenedor (o v1) las opciones son del anfitrión: ni se reponen ni se avisa
+        st["at"] = now
+        cur = cgroupfs.cgroup2_options()
+        if st["opts"] is None:
+            st["opts"] = _cg2_base(cur)
+        if cur is None or st["opts"] is None or set(cur) == set(st["opts"]):
+            st["told"] = None
+            return []
+        found = tuple(sorted(cur))
+        try:   # se reponen y se vuelve a mirar: «repuestas» solo si quedaron
+            again = cgroupfs.restore_options(st["opts"])
+            ok = again is not None and set(again) == set(st["opts"])
+            why = None if ok else "still " + (",".join(sorted(again or [])) or "—")
+        except OSError as e:
+            ok, why = False, e.strerror or str(e)
+        if not ok and st["told"] == found:
+            return []
+        st["told"] = None if ok else found
+        event = {"at": time.time(), "action": "self_cgroup_options", "was": sorted(st["opts"]), "found": list(found),
+                 "restored": ok, **({"why": why} if why else {}), **({"by": by} if by else {})}
+    return findings([event])
+
+
+_cgwatch: dict = {"watch": None, "why": None}
+_cgpend: dict = {"by": None, "busy": False, "n": 0, "lock": threading.Lock()}   # el repaso que el aviso del núcleo tiene en marcha
+
+
+def guardian_cg_watch() -> str | None:
+    """cgvista4, en el guardián al arrancar: lo primero, las opciones de cgroup2 de este arranque (lo que cambió
+    mientras no estaba); después, su propio aviso del núcleo (bpflsm.Cg2Watch, a su ringbuf urgente): al montar o
+    volver a montar el cgroup2 del sistema, las repone en el acto (tras un remontaje, también un poco después: el
+    gancho avisa antes de que cambien). Lo que dice va con el barrido siguiente (vitals.report). None si queda puesto;
+    si no, por qué (sigue el repaso de cada CG_MOUNTS_EVERY_S)."""
+    from arx.modules import bpflsm, bpfring
+    for f in cg_options_findings(force=True):
+        vitals.report(f)
+    if _cgwatch["watch"] is not None:
+        return None
+    with creating_bpf():
+        ring, disp = bpfring.urgent()
+    if disp is None:
+        _cgwatch["why"] = bpfring.why() or "no ringbuf"
+        return _cgwatch["why"]
+
+    def series() -> None:
+        """Un solo repaso en marcha: en el acto y a los CG2_RECHECK_S (el remontaje avisa antes de cambiarlas); lo que
+        llegue mientras tanto se junta con él (una ráfaga de intentos no son una tarea por intento). Si llegó algo
+        durante una vuelta, otra al acabar: un aviso de la última vuelta no se queda sin mirar."""
+        try:
+            while True:
+                with _cgpend["lock"]:
+                    seen = _cgpend["n"]
+                done = 0.0
+                for at in (0.0, *CG2_RECHECK_S):
+                    time.sleep(max(0.0, at - done))
+                    done = at
+                    with _cgpend["lock"]:
+                        by = _cgpend["by"]
+                    for f in cg_options_findings(force=True, by=by):
+                        vitals.report(f)
+                with _cgpend["lock"]:
+                    if _cgpend["n"] == seen:
+                        _cgpend["busy"] = False
+                        return
+        except BaseException:
+            with _cgpend["lock"]:
+                _cgpend["busy"] = False
+            raise
+
+    def urgent(raw: bytes) -> None:
+        if len(raw) < bpflsm.CG2_EVENT_SIZE:
+            return
+        _kind, pid, hook = struct.unpack_from("<III", raw, 0)
+        if pid == os.getpid():
+            return      # lo que repone el propio guardián también avisa
+        by = {"pid": pid, "comm": raw[16:32].split(b"\0", 1)[0].decode("utf-8", "replace"),
+              "hook": "remount" if hook == bpflsm.CG2_HOOK_REMOUNT else "mount"}
+        with _cgpend["lock"]:
+            _cgpend["by"] = by
+            _cgpend["n"] += 1
+            if _cgpend["busy"]:
+                return
+            _cgpend["busy"] = True
+        threading.Thread(target=series, name="arx-cg2-options", daemon=True).start()
+    disp.on(bpfring.KIND_CG2_OPTIONS, urgent)
+    disp.on_lost(lambda _n: [vitals.report(f) for f in cg_options_findings(force=True)], key=bpfring.KIND_CG2_OPTIONS)
+    try:
+        with creating_bpf():
+            _cgwatch["watch"] = bpflsm.Cg2Watch((ring.fd, ring.lost_fd))
+        _cgwatch["why"] = None if _cgwatch["watch"].hooks else "no hook"
+    except (OSError, bpflsm.BpfError) as e:
+        _cgwatch["why"] = f"{type(e).__name__}: {e}"[:200]
+    return _cgwatch["why"]
 
 
 _UP_STATES = ("active", "reloading", "deactivating")
@@ -5420,6 +5505,66 @@ class Keeper:
             with self.lock:
                 self.events.extend(events)
 
+    def _cg_urgent(self, raw: bytes) -> None:
+        """cgvista4: el aviso del núcleo (ringbuf urgente, KIND_CG2_OPTIONS): alguien montó o volvió a montar el cgroup2
+        del sistema, o lo intentó (el gancho avisa antes de decidir). El gate solo lo apunta en su cadena, juntado por
+        (pid, gancho) durante CG2_NOTE_S: cuántas veces, si las opciones cambiaron y si el guardián estaba para
+        reponerlas (las repone él, con su propio aviso). Lo de pid 1 (systemd) y lo que repone Arx, no."""
+        from arx import cgroupfs
+        from arx.modules import bpflsm
+        if len(raw) < bpflsm.CG2_EVENT_SIZE:
+            return
+        _kind, pid, hook = struct.unpack_from("<III", raw, 0)
+        if pid == 1 or pid in arx_procs():
+            return
+        key = (pid, hook)
+        with self.lock:
+            pend = self.__dict__.setdefault("_cgseen", {})
+            if key in pend:
+                pend[key]["n"] += 1
+                return
+            first = not pend
+            pend[key] = {"n": 1, "at": time.time(), "comm": raw[16:32].split(b"\0", 1)[0].decode("utf-8", "replace"),
+                         "hook": "remount" if hook == bpflsm.CG2_HOOK_REMOUNT else "mount"}
+            if first:
+                self._cgseen_opts = cgroupfs.cgroup2_options()
+        if first:
+            t = threading.Timer(CG2_NOTE_S, self._cg_seen_flush)
+            t.daemon = True
+            t.start()
+
+    def _cg_seen_flush(self) -> None:
+        from arx import cgroupfs
+        try:
+            up = guard_running()
+        except Exception:  # noqa: BLE001 - sin saberlo, como si estuviera (no se acusa a nadie)
+            up = True
+        now_opts = cgroupfs.cgroup2_options()
+        with self.lock:
+            pend, self._cgseen = self.__dict__.get("_cgseen") or {}, {}
+            changed = now_opts is not None and set(now_opts) != set(getattr(self, "_cgseen_opts", None) or now_opts)
+            for (pid, _hook), p in pend.items():
+                self.events.append({"at": p["at"], "action": "self_cgroup_options_seen", "guardian": bool(up),
+                                    "by": {"pid": pid, "comm": p["comm"], "hook": p["hook"]}, "n": p["n"],
+                                    "changed": changed})
+
+    def _load_guard(self) -> None:
+        """Carga SelfGuard con el ringbuf urgente del gate (cgvista4: sus avisos de cgroup2, a la cadena)."""
+        from arx.modules import bpflsm
+        with self.creating():   # el ringbuf también: su id, entre los de Arx (su página del lector es de escritura)
+            ring = self._urgent()
+            self.sg = bpflsm.SelfGuard(ring=(ring.fd, ring.lost_fd) if ring is not None else None)
+        self.sg.gate_alive()       # desde ya: un gate que se cuelga antes de su primera vuelta, también
+
+    def _urgent(self):
+        """cgvista4: el ringbuf urgente del gate (bpfring) y, la primera vez y cada vez que se vuelve a cargar
+        SelfGuard, quién atiende sus avisos de cgroup2."""
+        from arx.modules import bpfring
+        ring, disp = bpfring.urgent()
+        if disp is not None:
+            disp.on(bpfring.KIND_CG2_OPTIONS, self._cg_urgent)
+        return ring
+
     def _identity_events(self, procs: dict[int, int]) -> None:
         """Verificación N1 y N2: un MainPID que systemd da y no es Arx, y un proceso de Arx fuera de su cgroup. Se apunta
         una vez por valor; el guardián lo convierte en un aviso crítico."""
@@ -6214,9 +6359,7 @@ class Keeper:
             if time.monotonic() < getattr(self, "_sg_next", 0.0):
                 return                     # la espera tras no cargar (_sg_failed)
             try:
-                with self.creating():
-                    self.sg = bpflsm.SelfGuard()
-                self.sg.gate_alive()       # desde ya: un gate que se cuelga antes de su primera vuelta, también
+                self._load_guard()
                 self.why, self.why_code = None, None
                 self._sg_wait, self._sg_next, self._sg_said = 0.0, 0.0, None
                 self._announce(tr("▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace "
@@ -8784,6 +8927,12 @@ class Keeper:
                 self._tpm_recompute()
                 checked = getattr(self, "_tpm_checked", None)
             reply = {"ok": True, "checked": checked}
+        elif op == "units_told" and is_service(pid):   # 0.1.2: de quién es cada unidad que el gate preguntó (gatebreak)
+            if (told := getattr(self, "units_told", None)) is not None:
+                told(req.get("units"), req.get("packages"))
+            reply = {"ok": True}
+        elif op == "guard_says" and is_service(pid):   # 0.1.2: su modo y quién administra
+            reply = self._guard_says(req)
         elif op == "tpm_check":   # gatepin: `arx protect tpm-sync`, al terminar dpkg: lo de ahora, juzgado ahora
             reply = {"ok": True, "tpm": self._tpm_check()}
         elif op == "kcover_state" and is_service(pid):   # 0.1.2: solo el guardián verificado (N4 y gatefix 2), no sus hijos
@@ -8908,13 +9057,19 @@ class Keeper:
                                 "root": getattr(_cgroot.get("root"), "how", None),
                                 "why": getattr(_cgroot.get("root"), "why", None) or _cgroot.get("why"),
                                 "keep": (getattr(self, "_cgview", None) or {}).get("since") is not None,
-                                "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
+                                "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else [],
+                                # cgvista4: los ganchos de las opciones de cgroup2 y si van por el ringbuf urgente
+                                "options": (list(getattr(self.sg, "cg2opts_guarded", None) or [])
+                                            + (["sb_remount"] if getattr(self.sg, "remount_guarded", False) else []))
+                                if self.sg else [],
+                                "urgent": _urgent_state()},
                      "slice_seal": getattr(self, "slice_seal", None),
                      "switches": self.fg.status() if getattr(self, "fg", None) is not None else None,
                      "sysctl": cg.status() if (cg := _sysctl_guard(self)) is not None else None,
                      "runs": self.runs.status() if self.sg is not None else None,
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
+                     "modguard_bpf_grant": ((self.mg.grant or {}).get("hook") if self.mg is not None else None),
                      "modguard_enforce": self.mg.enforced_in_kernel() if self.mg is not None else None,
                      "modguard_kexec": bool(self.mg is not None and self.mg.kexec_all),
                      "modguard_kdump": {"on": self.__dict__.get("kd") is not None, "spent": not self.kdump_turn(),
@@ -8942,6 +9097,8 @@ class Keeper:
                      "kcover_accounts": self._accounts_status(),
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0,
                      "tpm": self._tpm_status()}
+            # lo que mira el gate de las aperturas sensibles (filewatch.gate_word): el guardián lo sabe por aquí
+            reply["opens"] = {"mode": self.opens()["mode"]} if callable(getattr(self, "opens", None)) else None
             reply.update(self._health())   # tmpleak3: lo que el guardián tiene que saber aunque el disco no admita nada
         return reply
 
@@ -9170,6 +9327,7 @@ class Keeper:
         self._state_known = not missing
         # alta12: lo que dejó aquí un gate de antes, mirado antes de que este escriba nada (_first_counter)
         self._gate_here = _gate_was_here() if missing else True
+        self._state_was_here = missing and _state_traces()   # gate-dicho: su estado falta y lo hubo (_take_loose)
         verdict, d = _open_state(d)
         self.auth_seal = verdict
         self.dns_watch = bool(isinstance(d, dict) and d.get("dnsearly"))   # el vigía del DNS, ya instalado
@@ -9242,6 +9400,7 @@ class Keeper:
         if verdict == "empty" and self._sealed_before():
             # rev-gatepin16 (U1-c): sin estado en una máquina que ya selló no es una instalación nueva: lo borraron
             self._state_unverified, self._unverified_why = True, "gone"
+        self._take_loose(verdict, raw)
         self._state_totp_v = d.get("totp_v") if not unverifiable and isinstance(d, dict) else None
         if self._state_totp_v == 2:
             self.auth["totp_v"] = 2
@@ -9393,6 +9552,7 @@ class Keeper:
             # (rev-integra2): y sellado ya, no solo en memoria; W1 (rev-integra3): en este mismo guardado
             self._state_unverified, self._unverified_why = True, None
             self._seal_locked(persist=False)
+            self.auth["loose"] = dict(LOOSE_OVER)
         self._persist_auth()
         if got > 1:
             self.auth_seal = "previous"
@@ -9404,6 +9564,75 @@ class Keeper:
             self.auth["prudent"] = throttle.pause(self._seen_now(), "previous")
             self._relearn_keys()
             self.cfg_refresh = True
+
+    def _take_loose(self, verdict: str, raw: dict) -> None:
+        """Lo que el gate miraba sin parar al irse (la semana de los servicios de otros slices, gatebreak): de un estado con un
+        sello que casa, sigue; una primera vez, sin rastro de otro estado (_state_traces), empieza; con cualquier otro, ya
+        acabó, y el gate impide. Mientras no se pueda comprobar no se sabe (loose), y se toma otra vez al comprobarlo
+        (_recheck_auth)."""
+        from arx import tpmseal
+        if verdict in SEALED_GOOD and isinstance(raw.get("guard"), dict) and tpmseal.state_signed(GATE_SEAL, raw):
+            self.auth["guard"] = {**raw["guard"], **(self.auth.get("guard") or {})}   # manda lo que haya dicho mientras tanto
+        if verdict == "empty" and not getattr(self, "_state_unverified", False) and not self._state_was_here:
+            self.auth["loose"] = {}
+        elif verdict in SEALED_GOOD and tpmseal.state_signed(GATE_SEAL, raw):
+            self.auth["loose"] = copy.deepcopy(raw["loose"]) if isinstance(raw.get("loose"), dict) else {}
+        else:
+            self.auth["loose"] = dict(LOOSE_OVER)
+
+    def loose(self) -> dict | None:
+        """Lo que el gate de antes miraba sin parar, para el de ahora: {"apart", "breaks"} con lo que va de cada uno («done», en
+        el tiempo observado del gate); {} una primera vez; None si aún no se sabe. Lo de gatebreak, solo de este arranque."""
+        if getattr(self, "_auth_recheck", None) is not None:
+            return None
+        kept = self.auth.get("loose")
+        if kept == {}:
+            return {}
+        out, at = dict(LOOSE_OVER), kept.get("at") if isinstance(kept, dict) else None
+        if not isinstance(at, dict):
+            return out
+        epoch, now = self._seen_now()
+        gone = now - at["o"] if at.get("e") == epoch and type(at.get("o")) in (int, float) and at["o"] <= now else None
+        for name in ("apart", "breaks"):
+            part = kept.get(name)
+            if not isinstance(part, dict) or not part:
+                continue
+            here = name == "apart" or (kept.get("boot") is not None and kept["boot"] == _boot_id())
+            if here and gone is not None and type(part.get("done")) in (int, float) and part["done"] >= 0:
+                out[name] = {**part, "done": part["done"] + gone}
+            else:
+                out[name] = {**part, "done": None, "week": None, "mark": None}
+        return out
+
+    def guard_said(self) -> dict:
+        """Lo último que dijo el guardián por el socket: «enforce» (si hace cumplir) y «admins» (quién administra). Lo que no
+        haya dicho a este gate ni a uno de antes, no está."""
+        return dict(self.auth.get("guard") or {})
+
+    def _guard_says(self, req: dict) -> dict:
+        said, admins = {}, req.get("admins")
+        if isinstance(req.get("enforce"), bool):
+            said["enforce"] = req["enforce"]
+        if isinstance(admins, list) and all(type(u) is int and u >= 0 for u in admins):
+            said["admins"] = sorted(set(admins))
+        with self.state_lock:
+            before = self.guard_said()
+            self.auth["guard"] = {**before, **said}
+            changed = self.auth["guard"] != before
+        if changed:
+            self.cfg_refresh = True
+            self._persist_auth(loose=True)
+        return {"ok": True}
+
+    def keep_loose(self, parts: dict) -> bool:
+        """Lo que el gate mira ahora sin parar, a su estado sellado. True si quedó escrito. Perderlo solo hace que impida antes:
+        no deja la marca de «sin guardar»."""
+        if getattr(self, "_auth_recheck", None) is not None:
+            return False
+        epoch, now = self._seen_now()
+        with self.state_lock:
+            self.auth["loose"] = {**parts, "boot": _boot_id(), "at": {"e": epoch, "o": round(now, 3)}}
+        return self._persist_auth(loose=True)
 
     def _take_keys_loose(self, keys) -> None:
         """0.1.2 (gatesign): de un estado comprobado después de arrancar (_recheck_auth), lo de las llaves que afloja
@@ -9513,6 +9742,7 @@ class Keeper:
         first = not raw and verdict == "empty" and tpmseal.available() and tpmseal._nv_seen() == 0
         if not raw and verdict == "empty" and self._sealed_before():
             self._state_unverified, self._unverified_why = True, "gone"
+        self._take_loose(verdict, raw)
         if getattr(self, "_auth_nv", None) is None:
             cur = 0 if first else tpmseal.nv_read()
             if cur is not None:
@@ -9634,7 +9864,7 @@ class Keeper:
         """Verificación S-N9: gate-auth.json lo escribe solo el gate. Si cambia por otra mano (contadores a cero, la
         marca «governs» quitada para que el prerm pase), se avisa y se vuelve a escribir con lo que tiene en memoria."""
         from arx import accounts
-        if not self.accts.get("accounts"):
+        if not self.accts.get("accounts") and "at" not in (self.auth.get("loose") or {}):
             return
         path = config.state_dir() / accounts.GATE_STATE
         try:
@@ -9878,11 +10108,11 @@ class Keeper:
                 out["writer"] = w
         return out
 
-    def _persist_auth(self, now: bool = False) -> bool:
+    def _persist_auth(self, now: bool = False, loose: bool = False) -> bool:
         """Lo que hay que conservar del verificador, en /var/lib/arx (el gate puede escribir ahí). También la marca de
         que este servidor se gobierna con cuentas: el prerm, otro proceso, la mira si el gate no contesta (S4). En el
         reposo del disco de un apagado espera, salvo con `now` (un código gastado): entonces se escribe ya, si el
-        directorio de estado sigue siendo el de siempre. True si quedó escrito."""
+        directorio de estado sigue siendo el de siempre. `loose`: solo cambió lo de keep_loose o _guard_says. True si quedó escrito."""
         from arx import accounts
         if config.disk_resting() and not (now and self._state_writable()):
             self._auth_dirty = True       # en el reposo de un apagado: al disco cuando acabe
@@ -9936,7 +10166,7 @@ class Keeper:
                 # códigos de la ventana y hacer esperar a lo remoto); se vuelve a intentar
                 self._auth_dirty = True
                 return False
-            if not config.disk_resting():   # en el reposo de un apagado, lo que no puede esperar ya falla cerrado
+            if not config.disk_resting() and not loose:   # en el reposo de un apagado, lo que no puede esperar ya falla cerrado
                 self._auth_unsaved(e)
             return False   # en memoria sigue valiendo: guardarlo es para después de un reinicio
 
@@ -10065,16 +10295,19 @@ class Keeper:
                    else {}),
                 **({"totp_v": 2} if self.auth.get("totp_v") == 2 else {}),
                 **({"unit_limits": self.auth["unit_limits"]} if self.auth.get("unit_limits") else {}),
+                **{k: self.auth[k] for k in ("loose", "guard") if isinstance(self.auth.get(k), dict)},
                 **({"kdump": self.auth["kdump"]} if self.auth.get("kdump") else {}),
                 **({"first_counter": self.auth["first_counter"]} if self.auth.get("first_counter") else {}),
                 # 0.1.2 (gatesign): que tiene las llaves que firman, y sus públicas
                 **({"keys": self.auth["keys"]} if isinstance(self.auth.get("keys"), dict) else {})}
 
     def _auth_digest(self) -> str | None:
-        """La huella de lo que hay que conservar (sin la hora de su reloj, que cambia sola)."""
+        """La huella de lo que hay que conservar (sin la hora de su reloj, que cambia sola, ni lo de keep_loose y _guard_says)."""
         try:
             d = self._auth_body()
             d.pop("clock", None)
+            d.pop("loose", None)
+            d.pop("guard", None)
             return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()
         except (TypeError, ValueError):
             return None
@@ -11563,6 +11796,8 @@ def _session_anchor(pid, ses) -> dict:
         cur = _ppid(sid)
     try:
         for name in sorted(os.listdir(LOGIND_SESSIONS)):
+            if not _SESSION_FILE.fullmatch(name):
+                continue              # junto a cada ficha, logind deja una tubería («3.ref»): no es una ficha
             fields = _kv_file(os.path.join(LOGIND_SESSIONS, name))
             if fields.get("AUDIT") == str(ses):
                 return {"logind": name}
@@ -11584,12 +11819,25 @@ def _session_alive(w: dict) -> bool:
     return True
 
 
+_SESSION_FILE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 def _kv_file(path: str) -> dict:
+    """Un fichero «CLAVE=valor», solo si es un fichero normal: leer una tubería espera a quien escribe en ella, y aquí lee el
+    gate con el cerrojo de su estado cogido."""
     try:
-        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
-            return {k: v for k, _, v in (line.rstrip("\n").partition("=") for line in f) if k}
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
     except OSError:
         return {}
+    try:
+        if os.fstat(fd).st_mode & 0o170000 != 0o100000:
+            return {}
+        text = os.read(fd, 65536).decode("utf-8", "replace")
+    except OSError:
+        return {}
+    finally:
+        os.close(fd)
+    return {k: v for k, _, v in (line.partition("=") for line in textlines(text)) if k}
 
 
 def _audit_ses(pid: int) -> int | None:
@@ -12053,7 +12301,10 @@ def _line(s: socket.socket, limit: int) -> dict:
     return json.loads(data.decode("utf-8", "replace"))
 
 
-def exchange(s: socket.socket, req: dict, limit: int = 8192) -> dict:
+REPLY_MAX = 1 << 18      # lo que se lee de una respuesta del gate: con muchas cuentas y límites su estado pasa de 8 KiB
+
+
+def exchange(s: socket.socket, req: dict, limit: int = REPLY_MAX) -> dict:
     """Una petición por un socket ya abierto con el gate. Lo que lleva `content` va en un cuerpo: primero la cabecera
     (con el tamaño), y el cuerpo solo si el gate lo pide (W1)."""
     if "content" not in req:
@@ -12074,7 +12325,7 @@ def exchange(s: socket.socket, req: dict, limit: int = 8192) -> dict:
 BUSY_RETRY_S = (0.2, 0.5, 1.0)
 
 
-def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 8192) -> dict | None:
+def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = REPLY_MAX) -> dict | None:
     """Pregunta al gate; None si no contesta, o si quien contesta no es el gate (un socket plantado). Con
     path=RELAY_SOCK, al relevo de una actualización, comprobado (relay_checked antes de conectar y el reto, gatepin R2,
     ya conectado) antes de mandarle nada."""
@@ -14193,6 +14444,7 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("write into the kernel maps that guard those secrets") if e.get("sig") == 249 \
                 else tr("mount something over Arx's cgroup tree") if e.get("sig") == 248 \
                 else tr("write over a program that may use the TPM") if e.get("sig") == 247 \
+                else tr("mount cgroup2 again, which changes the options of the whole system") if e.get("sig") == 246 \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
             why = tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \
                 else tr("only Arx and the known TPM users of this server use it") if e.get("sig") == 252 \
@@ -14200,6 +14452,10 @@ def findings(events: list[dict]) -> list[dict]:
                 if e.get("sig") == 248 \
                 else tr("a TPM user is what its signed package installed, unchanged: the package manager replaces it, "
                         "nobody writes over it") if e.get("sig") == 247 \
+                else tr("systemd (PID 1) sets the options of cgroup2 when the system starts; nobody else changes them "
+                        "afterwards, and Arx keeps the ones that were set. If it was systemd-remount-fs (/sys/fs/cgroup "
+                        "in /etc/fstab), nothing is lost: those options are already set; the line can go from "
+                        "/etc/fstab") if e.get("sig") == 246 \
                 else tr("nobody legitimate kills or traces the guard without the word")
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
@@ -14592,14 +14848,36 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("it is read from a copy of the tree checked to be cgroup2 and PID 1's, never by its "
                                   "path. Look at:  findmnt -R /sys/fs/cgroup"),
                         "fp_key": "self_tamper|cgtree"})
+        elif a == "self_cgroup_options_seen":   # cgvista4: el aviso del núcleo, apuntado por el gate
+            by = e.get("by") if isinstance(e.get("by"), dict) else {}
+            comm, pid = by.get("comm") or "?", by.get("pid") or "?"
+            if not e.get("changed"):
+                detail = tr("{comm} (pid {pid}) tried to mount cgroup2 again ({n} time(s)): nothing changed", comm=comm,
+                            pid=pid, n=e.get("n") or 1)
+                sev = "low"
+            elif e.get("guardian"):
+                detail = tr("{comm} (pid {pid}) mounted cgroup2 again, which changes the options of the whole system: "
+                            "Arx's guardian puts them back", comm=comm, pid=pid)
+                sev = "low"
+            else:
+                detail = tr("{comm} (pid {pid}) mounted cgroup2 again, which changes the options of the whole system, "
+                            "with Arx's guardian stopped: it puts them back first thing when it returns", comm=comm, pid=pid)
+                sev = "high"
+            out.append({"sev": sev, "kind": "self_tamper", "detail": detail,
+                        "why": tr("the gate notes it in its chain; only the guardian reconfigures cgroup2. Look at:  "
+                                  "findmnt -no OPTIONS /sys/fs/cgroup"),
+                        "fp_key": f"self_tamper|cgoptions_seen|{by.get('pid')}"})
         elif a == "self_cgroup_options":   # rev-cgvista3 (3b): en un repaso del guardián (solo él las repone)
             found, was = ",".join(e.get("found") or []) or "—", ",".join(e.get("was") or []) or "—"
+            by = e.get("by") if isinstance(e.get("by"), dict) else None
             out.append({"sev": "high" if e.get("restored") else "crit", "kind": "self_tamper",
                         "detail": (tr("the system's cgroup2 options changed ({found} instead of {was}): Arx's guardian "
                                       "put them back", found=found, was=was) if e.get("restored") else
                                    tr("the system's cgroup2 options changed ({found} instead of {was}) and Arx's "
                                       "guardian could not put them back: {err}", found=found, was=was,
-                                      err=e.get("why") or "?")),
+                                      err=e.get("why") or "?"))
+                        + (" " + tr("(when {comm}, pid {pid}, mounted cgroup2 again)", comm=by.get("comm") or "?",
+                                    pid=by.get("pid") or "?") if by else ""),
                         "why": tr("those options are the whole system's (nsdelegate, memory_recursiveprot…); mounting "
                                   "cgroup2 again changes them. Look at:  findmnt -no OPTIONS /sys/fs/cgroup"),
                         "fp_key": "self_tamper|cgoptions"})

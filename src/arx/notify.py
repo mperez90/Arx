@@ -295,8 +295,12 @@ def defer_findings(items: list) -> None:
     cur = config.read_json(_deferred_path(), []) or []
     for f, o in items:
         cur.append({"at": o.get("at") or "", "sev": f.get("sev"), "detail": redact.cut(f.get("detail", ""), 200),
-                    "fp": o.get("fp")})
-    config.write_json(_deferred_path(), cur[-200:], soft=True)
+                    "fp": o.get("fp"), **({"who": o["actor"]} if o.get("actor") else {})})
+    if len(cur) > 200:   # lo que sobra es de quien más ruido hizo, no lo más antiguo
+        from arx.modules import explain
+        keep = {id(e) for e in explain.fair_order(cur[::-1], lambda e: e.get("sev"), lambda e: e.get("who") or id(e))[:200]}
+        cur = [e for e in cur if id(e) in keep]
+    config.write_json(_deferred_path(), cur, soft=True)
 
 
 @serialized("notify_deferred", soft=True)

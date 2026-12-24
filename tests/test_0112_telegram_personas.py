@@ -840,7 +840,7 @@ class TheWebSignatureStaysBeneathItsRoot(unittest.TestCase):
         with open(os.path.join(other, "x.php"), "w") as f:
             f.write("<?php eval($_POST['c']); ?>")
         os.symlink(other, os.path.join(root, "sub"))
-        with mock.patch.object(webroots, "has_signature", lambda path, data, root=None: bool(data)):
+        with mock.patch.object(webroots, "signed_lines", lambda path, data, root=None: ("x",) if data else ()):
             self.assertFalse(webroots.signature(os.path.join(root, "sub", "x.php"), root))
             self.assertTrue(webroots.signature(os.path.join(other, "x.php"), other))
 

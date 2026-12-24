@@ -18,6 +18,7 @@ on:
     branches: ["feat/**"]
     paths:
       - src/arx/modules/bindtrace.py
+      - src/arx/modules/bpfgrant.py
       - src/arx/modules/bpflsm.py
       - src/arx/modules/execscript.py
       - src/arx/modules/kbrake.py
