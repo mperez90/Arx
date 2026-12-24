@@ -134,6 +134,9 @@ def check_version(c: dict) -> dict:
     if (major, minor) < (3, 10):
         return _check("version", WARN, detail + tr(" · Python older than 3.10 is not supported"),
                       tr("install Python 3.10 or newer"))
+    pkg = check_package(c)
+    if pkg["status"] != OK:   # corte 1: el paquete a medio instalar, con la orden exacta
+        return _check("version", FAIL, detail + " · " + pkg["detail"], pkg["fix"])
     return _check("version", OK, detail)
 
 
@@ -1583,7 +1586,7 @@ def check_yara(c: dict) -> dict:
                                  "other files", n=len(fs)))
 
 
-CHECKS = (("version", check_version), ("package", check_package), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets),
+CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets),
           ("peer_identity", check_peer_identity), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),

@@ -410,7 +410,10 @@ class DoctorAndStatusSayTheWayOut(unittest.TestCase):
         self.assertEqual((got["status"], got["fix"]), (doctor.FAIL, "ORDEN"))
         with mock.patch.object(selfprotect, "package_half_installed", lambda status=None: False):
             self.assertEqual(doctor.check_package({})["status"], doctor.OK)
-        self.assertIn(("package", doctor.check_package), doctor.CHECKS)
+        with mock.patch.object(selfprotect, "package_half_installed", lambda status=None: True), \
+                mock.patch.object(selfprotect, "repair_command", lambda version=None: "ORDEN"):
+            got = doctor.check_version({})
+        self.assertEqual((got["status"], got["fix"]), (doctor.FAIL, "ORDEN"), "en la línea de la versión")
 
 
 class TheTransactionWatch(unittest.TestCase):
