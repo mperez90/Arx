@@ -121,7 +121,8 @@ LEARNING_KINDS = frozenset({
     # 0.1.3 (F1, §9-5): las cuentas nuevas y los cambios de nivel se avisan también mientras Arx aprende
     "account_new_powerful", "account_new", "account_level_changed"})
 # 0.1.3 (F1, §9-5): de las cuentas, a los canales va lo de nivel 2 o más (medio); lo de nivel 0-1 queda en el resumen
-ACCOUNT_PUSH_KINDS = frozenset({"account_new_powerful", "account_new", "account_level_changed"})
+ACCOUNT_PUSH_KINDS = frozenset({"account_new_powerful", "account_new", "account_level_changed", "work_window_opened",
+                                "work_window_closed"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
@@ -1725,6 +1726,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     from arx.modules import actionlog   # 0.1.3 (F2): what each account did, attributed and chained
     with sec("sweep.actions"):
         findings += _quietly(lambda: actionlog.collect(cfg), [])
+    from arx.modules import workwin   # 0.1.3 (decision 7): each work window, when it opens and when it closes
+    findings += _quietly(workwin.findings, [])
     try:   # 0.1.2 · lim-kernel: con --enforce y la base madura, kshield niega también a los servicios no aprendidos
         from arx.modules import kcover
         kcover.set_shield_mode(bool(enforce) and bool((base.get("meta") or {}).get("sealed"))

@@ -350,6 +350,11 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "account_level_changed": (0, N_("log and alert"), True,
                               N_("more or less power may be the change you made: look at it (arx users explain) and "
                                  "decide")),
+    # 0.1.3 (decision 7): the work window of a system operator, said when it opens and summed up when it closes
+    "work_window_opened": (0, N_("log and alert"), True,
+                           N_("Arx keeps watching as always; if it is not that person, contain the account")),
+    "work_window_closed": (0, N_("log and alert"), True,
+                           N_("what the session did is in the action log; what was not accepted stays open")),
 }
 
 # la clase del freno de cada tipo que puede llevar una acción automática

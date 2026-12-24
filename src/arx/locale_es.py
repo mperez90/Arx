@@ -13670,4 +13670,36 @@ ES = {
         '  la última: {when}',
     'The detail, on the server:  arx users actions {name}  ·  to contain it:  /contain {name}':
         'El detalle, en el servidor:  arx users actions {name}  ·  para contenerla:  /contener {name}',
+    'Arx keeps watching as always; if it is not that person, contain the account':
+        'Arx sigue vigilando como siempre; si no es esa persona, contén la cuenta',
+    'what the session did is in the action log; what was not accepted stays open':
+        'lo que hizo la sesión está en el registro de acciones; lo que no se aceptó sigue abierto',
+    '🧱 Contain the account':
+        '🧱 Contener la cuenta',
+    'contain the account {user}':
+        'contener la cuenta {user}',
+    'it expired':
+        'venció su plazo',
+    'closed from its session':
+        'cerrada desde su sesión',
+    'another one was opened':
+        'se abrió otra',
+    'the account was contained':
+        'se contuvo la cuenta',
+    '{units} unit(s), {paths} path(s), {packages} package(s)':
+        '{units} unidad(es), {paths} ruta(s), {packages} paquete(s)',
+    'closed by {name}':
+        'la cerró {name}',
+    'Work window {id} of {account} ({user}) closed: {how} · {since}–{until} UTC · for: {reason}':
+        'Ventana de trabajo {id} de {account} ({user}) cerrada: {how} · {since}–{until} UTC · para: {reason}',
+    'The detail, on the server:  arx users actions {user}':
+        'El detalle, en el servidor:  arx users actions {user}',
+    'Its session did {n} action(s): {kinds}':
+        'Su sesión hizo {n} acción(es): {kinds}',
+    'Its session did nothing Arx records.':
+        'Su sesión no hizo nada de lo que Arx registra.',
+    'While it was open, Arx raised {n} high or critical alert(s) on the server: /findings':
+        'Mientras estuvo abierta, Arx dio {n} aviso(s) altos o críticos en el servidor: /hallazgos',
+    '{account} ({user}) opened a work window until {until} UTC for: {reason} · scope: {scope}':
+        '{account} ({user}) abrió una ventana de trabajo hasta las {until} UTC para: {reason} · alcance: {scope}',
 }

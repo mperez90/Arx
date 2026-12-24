@@ -222,3 +222,117 @@ def run(args) -> int:
              "what is dangerous is said at once, the rest goes into one summary when it closes:  sudo arx window close",
              id=r["id"], until=time.strftime("%H:%M", time.gmtime(float(r["until"])))))
     return 0
+
+
+# ── what whoever looks after security is told: the opening, and the summary when it closes ─────────────────────────
+SUMMARY_KEEP_S = 86400   # a window closed longer ago than this is not summed up again
+_summaries: dict[str, str] = {}
+
+
+def _unix_user(loginuid) -> str | None:
+    import pwd
+    try:
+        return pwd.getpwuid(int(loginuid)).pw_name
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _clock(t: float) -> str:
+    return time.strftime("%H:%M", time.gmtime(t))
+
+
+def _scope_text(scope: dict) -> str:
+    n = sum(len(scope.get(k) or []) for k in ("units", "paths", "packages"))
+    return tr("any") if not n else tr("{units} unit(s), {paths} path(s), {packages} package(s)",
+                                      units=len(scope.get("units") or []), paths=len(scope.get("paths") or []),
+                                      packages=len(scope.get("packages") or []))
+
+
+def _session_actions(w: dict) -> list[dict]:
+    """What the window's session (its loginuid and audit session) did while it was open, from the action log."""
+    from arx.modules import actionlog
+    since, until = float(w.get("since") or 0), float(w.get("until") or 0)
+    out = []
+    for a in actionlog.read(None, since):
+        who, t = a.get("who") or {}, (a.get("when") or {}).get("t")
+        if who.get("loginuid") == w.get("loginuid") and who.get("ses") == w.get("ses") and \
+                isinstance(t, (int, float)) and since <= t <= until:
+            out.append(a)
+    return out
+
+
+def _alerts_between(since: float, until: float) -> int:
+    """The high and critical findings Arx raised on the server while the window was open (not only that session's)."""
+    from arx.modules.response import findings_store
+    n = 0
+    for f in (findings_store.load_findings() or {}).values():
+        if not isinstance(f, dict) or f.get("sev") not in ("high", "crit") or \
+                str(f.get("kind") or "").startswith("work_window_"):
+            continue
+        first = f.get("first_seen") or f.get("at")
+        try:
+            t = float(first) if not isinstance(first, str) else time.mktime(time.strptime(first[:19],
+                                                                                         "%Y-%m-%dT%H:%M:%S"))
+        except (TypeError, ValueError):
+            continue
+        n += since <= t <= until
+    return n
+
+
+HOW = {None: N_("it expired"), "session": N_("closed from its session"), "another": N_("another one was opened"),
+       "contained": N_("the account was contained")}
+
+
+def summary(w: dict) -> str:
+    """The summary of a closed work window: who, why, when, how it closed, what its session did by kind (never paths,
+    keys or addresses) and the alerts while it was open."""
+    from arx.modules import actionlog
+    acts = _session_actions(w)
+    by = actionlog.by_kind(acts)
+    user = _unix_user(w.get("loginuid")) or str(w.get("loginuid"))
+    how = w.get("closed_by")
+    how_text = tr(HOW[how]) if how in HOW else tr("closed by {name}", name=printable(str(how)))
+    lines = [tr("Work window {id} of {account} ({user}) closed: {how} · {since}–{until} UTC · for: {reason}",
+                id=w.get("id"), account=printable(str(w.get("account") or "?")), user=printable(user), how=how_text,
+                since=_clock(float(w.get("since") or 0)), until=_clock(float(w.get("until") or 0)),
+                reason=printable(str(w.get("reason") or "")))]
+    if by:
+        lines.append(tr("Its session did {n} action(s): {kinds}", n=sum(s + x for _k, s, x in by),
+                        kinds=", ".join(f"{tr(k)} {s + x}" for k, s, x in by)))
+    else:
+        lines.append(tr("Its session did nothing Arx records."))
+    alerts = _alerts_between(float(w.get("since") or 0), float(w.get("until") or 0))
+    if alerts:
+        lines.append(tr("While it was open, Arx raised {n} high or critical alert(s) on the server: /findings", n=alerts))
+    lines.append(tr("The detail, on the server:  arx users actions {user}", user=printable(user)))
+    return "\n".join(lines)
+
+
+def findings(now: float | None = None) -> list[dict]:
+    """For the guardian's sweep: each work window when it opens (said at once, with «contain the account») and, once
+    it has closed, its summary. The same window gives the same fingerprint every sweep: it is said once."""
+    now = time.time() if now is None else now
+    out = []
+    for w in windows():
+        wid = str(w.get("id") or "")
+        if not wid:
+            continue
+        user = _unix_user(w.get("loginuid"))
+        until = float(w.get("until") or 0)
+        target = {"user": user, "account": w.get("account"), "window": wid, "loginuid": w.get("loginuid"),
+                  "ses": w.get("ses")}
+        if until > now:
+            out.append({"kind": "work_window_opened", "sev": "med",
+                        "detail": tr("{account} ({user}) opened a work window until {until} UTC for: {reason} · scope: "
+                                     "{scope}", account=printable(str(w.get("account") or "?")),
+                                     user=printable(str(user or w.get("loginuid"))), until=_clock(until),
+                                     reason=printable(str(w.get("reason") or "")),
+                                     scope=_scope_text(w.get("scope") or {})),
+                        "target": target, "fp_key": f"work_window_opened|{wid}"})
+        elif now - until < SUMMARY_KEEP_S:
+            text = _summaries.get(wid)
+            if text is None:
+                text = _summaries[wid] = summary(w)
+            out.append({"kind": "work_window_closed", "sev": "med", "detail": text, "target": target,
+                        "fp_key": f"work_window_closed|{wid}"})
+    return out

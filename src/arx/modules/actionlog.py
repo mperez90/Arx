@@ -3315,6 +3315,16 @@ def _chat_kind(what: str) -> str:
     return N_("other actions")
 
 
+def by_kind(acts: list[dict]) -> list[tuple[str, int, int]]:
+    """(kind, strong, weak) of these actions, the most first; repeats count."""
+    by: dict[str, list[int]] = {}
+    for a in acts:
+        n = 1 + int((a.get("repeat") or {}).get("n") or 0)
+        c = by.setdefault(_chat_kind(str(a.get("what") or "")), [0, 0])
+        c[0 if a.get("certainty") == STRONG else 1] += n
+    return [(k, s, w) for k, (s, w) in sorted(by.items(), key=lambda kv: -sum(kv[1]))]
+
+
 def chat_text(account: str | None = None, days: int = CHAT_DAYS) -> str:
     """`/actions [account]` in the chat: what an account did in the last `days` days, by kind, with how sure Arx is;
     without an account, one line each."""
@@ -3334,16 +3344,12 @@ def chat_text(account: str | None = None, days: int = CHAT_DAYS) -> str:
     name = printable(account)
     if not acts:
         return tr("Arx has recorded nothing done by {name} in the last {days} days.", name=name, days=days)
-    by: dict[str, list[int]] = {}
-    for a in acts:
-        n = 1 + int((a.get("repeat") or {}).get("n") or 0)
-        c = by.setdefault(_chat_kind(str(a.get("what") or "")), [0, 0])
-        c[0 if a.get("certainty") == STRONG else 1] += n
-    strong = sum(c[0] for c in by.values())
-    weak = sum(c[1] for c in by.values())
+    by = by_kind(acts)
+    strong = sum(s for _k, s, _w in by)
+    weak = sum(w for _k, _s, w in by)
     lines = [tr("▸ Arx: what {name} did in the last {days} days ({n} action(s) · {s} strong · {w} weak):", name=name,
                 days=days, n=strong + weak, s=strong, w=weak)]
-    for label, (s, w) in sorted(by.items(), key=lambda kv: -sum(kv[1])):
+    for label, s, w in by:
         lines.append(tr("  · {what}: {n} ({s} strong, {w} weak)", what=tr(label), n=s + w, s=s, w=w))
     last = (acts[-1].get("when") or {}).get("t")
     if isinstance(last, (int, float)):

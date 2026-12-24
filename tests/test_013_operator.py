@@ -162,3 +162,114 @@ class TheGateKeepsTheWindows(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TheAlertCarriesContain(unittest.TestCase):
+    """An alert about an account that can take the server carries «contain the account», always with the code."""
+
+    def _offers(self, kind, sev="high", outcome=None, **target):
+        from arx.modules import actions
+        return [o["action"] for o in actions.offers({"kind": kind, "sev": sev, "detail": "x",
+                                                     "target": {"user": "bob", **target}},
+                                                    {"fp": "f1", **(outcome or {})})]
+
+    def test_which_alerts(self):
+        self.assertEqual(self._offers("account_level_changed", level=3, previous=1)[0], "contain")
+        self.assertNotIn("contain", self._offers("account_level_changed", sev="info", level=1, previous=3))
+        self.assertNotIn("contain", self._offers("account_level_changed", level=1, previous=3))
+        self.assertEqual(self._offers("account_new_powerful")[0], "contain")
+        self.assertEqual(self._offers("account_new_powerful", outcome={"pending_id": "p1"})[:2],
+                         ["contain", "authorize"])   # the first thing one wants
+        self.assertNotIn("contain", self._offers("account_new_powerful", sev="low"))
+        self.assertEqual(self._offers("work_window_opened", sev="med")[0], "contain")
+        self.assertNotIn("contain", self._offers("account_new", sev="low"))
+        self.assertNotIn("contain", self._offers("port_scan"))
+
+    def test_always_with_the_code_and_it_applies_the_plan(self):
+        from arx.modules import actions, contain
+        entry = {"action": "contain", "ref": "bob"}
+        self.assertTrue(actions.needs_code(entry))
+        self.assertEqual(actions.perm_for(entry), "decide")
+        with mock.patch.object(actions, "peek", return_value=dict(entry)), \
+                mock.patch.object(actions, "_take", return_value=dict(entry)), \
+                mock.patch("arx.modules.response.record"), \
+                mock.patch.object(contain, "telegram", return_value="Cuenta bob contenida") as t:
+            self.assertFalse(actions.execute("tok", "telegram:sec")[0])          # without the code, nothing
+            t.assert_not_called()
+            ok, msg = actions.execute("tok", "telegram:sec", code_ok=True)
+        self.assertTrue(ok)
+        self.assertEqual(msg, "Cuenta bob contenida")
+        self.assertEqual(t.call_args[0][:3], ("bob", "button", "telegram:sec"))
+
+
+class WhatSecurityIsTold(unittest.TestCase):
+    NOW = 1_800_100_000.0
+
+    def _win(self, **kw):
+        return {"kind": "work", "id": "ab12cd34", "account": "ana", "loginuid": 1001, "ses": 7,
+                "since": self.NOW - 3600, "until": self.NOW + 600, "reason": "impresora de recepción",
+                "scope": {"units": ["cups.service"], "paths": [], "packages": []}, "closed_by": None, **kw}
+
+    def setUp(self):
+        p = mock.patch.object(workwin, "_unix_user", lambda uid: {1001: "ana", 1002: "luis"}.get(uid))
+        p.start()
+        self.addCleanup(p.stop)
+        workwin._summaries.clear()
+        self.addCleanup(workwin._summaries.clear)
+
+    def _acts(self):
+        mine = {"loginuid": 1001, "ses": 7, "user": "ana"}
+        return [{"what": "service_cmd", "who": mine, "when": {"t": self.NOW - 3000}, "certainty": "strong",
+                 "object": {"unit": "cups.service"}},
+                {"what": "package_install", "who": mine, "when": {"t": self.NOW - 2000}, "certainty": "strong",
+                 "object": {"package": "printer-driver-x"}},
+                {"what": "file_write", "who": mine, "when": {"t": self.NOW - 1000}, "certainty": "weak",
+                 "object": {"path": "/etc/cups/printers.conf"}},
+                {"what": "file_write", "who": {**mine, "ses": 8}, "when": {"t": self.NOW - 900}, "certainty": "strong",
+                 "object": {"path": "/etc/other"}},                                      # another session
+                {"what": "sudo", "who": mine, "when": {"t": self.NOW - 7200}, "certainty": "strong",
+                 "object": {"command": "id"}}]                                            # before the window
+
+    def test_the_opening_is_said_with_who_why_and_the_scope(self):
+        with mock.patch.object(workwin, "windows", return_value=[self._win()]):
+            fs = workwin.findings(self.NOW)
+        self.assertEqual([f["kind"] for f in fs], ["work_window_opened"])
+        f = fs[0]
+        self.assertEqual((f["sev"], f["target"]["user"], f["fp_key"]), ("med", "ana", "work_window_opened|ab12cd34"))
+        self.assertIn("impresora de recepción", f["detail"])
+        self.assertIn("1 unidad(es)", f["detail"])
+        from arx.modules import guard
+        self.assertTrue(guard._account_push(f))
+
+    def test_the_summary_says_what_its_session_did_and_never_a_path(self):
+        from arx.modules import actionlog
+        from arx.modules.response import findings_store
+        w = self._win(until=self.NOW - 60, closed_by="session")
+        found = {"x": {"sev": "high", "kind": "listen_ports", "first_seen": self.NOW - 1500},
+                 "y": {"sev": "high", "kind": "listen_ports", "first_seen": self.NOW - 9000},
+                 "z": {"sev": "med", "kind": "integrity", "first_seen": self.NOW - 1500}}
+        with mock.patch.object(workwin, "windows", return_value=[w]), \
+                mock.patch.object(actionlog, "read", return_value=self._acts()), \
+                mock.patch.object(findings_store, "load_findings", return_value=found):
+            fs = workwin.findings(self.NOW)
+        self.assertEqual([f["kind"] for f in fs], ["work_window_closed"])
+        text = fs[0]["detail"]
+        for want in ("cerrada desde su sesión", "Su sesión hizo 3 acción(es)", "unidades 1", "paquetes 1",
+                     "ficheros sensibles 1", "1 aviso(s) altos", "arx users actions ana"):
+            self.assertIn(want, text)
+        for never in ("/etc/cups", "printer-driver", "cups.service", "/etc/other"):
+            self.assertNotIn(never, text)
+
+    def test_said_once_and_not_again_a_day_later(self):
+        from arx.modules import actionlog
+        w = self._win(until=self.NOW - 60, closed_by="contained")
+        with mock.patch.object(workwin, "windows", return_value=[w]), \
+                mock.patch.object(actionlog, "read", return_value=[]) as rd, \
+                mock.patch("arx.modules.response.findings_store.load_findings", return_value={}):
+            a = workwin.findings(self.NOW)
+            b = workwin.findings(self.NOW + 10)
+            self.assertEqual(rd.call_count, 1)                      # summed up once
+            self.assertEqual(a[0]["fp_key"], b[0]["fp_key"])
+            self.assertIn("se contuvo la cuenta", a[0]["detail"])
+            self.assertIn("no hizo nada", a[0]["detail"])
+            self.assertEqual(workwin.findings(self.NOW + workwin.SUMMARY_KEEP_S), [])

@@ -43,7 +43,10 @@ LOOSEN = {"undo", "normal", "unlock", "recover", "lift", "confirm"}   # confirm:
 AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
                                "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
 ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover", "hold", "permanent", "share",
-           "lift", "pending_undo", "pending_choose", "remote_cancel", "confirm")
+           "lift", "pending_undo", "pending_choose", "remote_cancel", "confirm", "contain")
+# 0.1.3 (F3, decision 4): the alerts about an account that can take a server carry «contain the account», always with
+# the second factor of whoever presses it
+CONTAIN_OFFER = frozenset({"account_level_changed", "account_new_powerful", "work_window_opened"})
 MAX_TTL_S = 7 * 86400   # rc13: lo que decidió la IA se puede deshacer una semana (el resto, TOKEN_TTL_S)
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
              "credential_guessed")
@@ -67,7 +70,8 @@ def label(action: str) -> str:
             "hold": tr("⏸ Keep it blocked"), "permanent": tr("🔒 Make it permanent"),
             "share": tr("📣 Ban and warn the network"),
             "lift": tr("↩ Lift the block"), "pending_undo": tr("↩ Undo the AI's decision"),
-            "pending_choose": tr("Choose another option"), "remote_cancel": tr("✋ Cancel it")}[action]
+            "pending_choose": tr("Choose another option"), "remote_cancel": tr("✋ Cancel it"),
+            "contain": tr("🧱 Contain the account")}[action]
 
 
 def _blockable_ip(ip) -> str | None:
@@ -137,6 +141,10 @@ def offers(finding: dict, outcome: dict) -> list[dict]:
         return out
     if fp and finding.get("kind") == "ransomware" and t.get("touched"):
         out.insert(0, {"action": "recover", "ref": fp, **ctx})   # B3: lo primero que quieres tras un cifrado
+    user = str(t.get("user") or "")
+    if user and finding.get("kind") in CONTAIN_OFFER and finding.get("sev") in ("med", "high", "crit") and \
+            (finding.get("kind") != "account_level_changed" or int(t.get("level") or 0) > int(t.get("previous") or 0)):
+        out.insert(0, {"action": "contain", "ref": user, **ctx})
     if fp and finding.get("sev") in ("high", "crit"):
         out.append({"action": "keep", "ref": fp, "bfp": finding.get("bfp"), **ctx})
     return out
@@ -169,8 +177,9 @@ def peek(token: str, now: float | None = None) -> dict | None:
 
 
 def needs_code(entry: dict) -> bool:
-    """Aflojar pide código; autorizar, también, salvo lo que solo endurece y se puede deshacer."""
-    if entry.get("action") in LOOSEN:
+    """Aflojar pide código; autorizar, también, salvo lo que solo endurece y se puede deshacer. Contener una cuenta,
+    siempre (decisión 4)."""
+    if entry.get("action") in LOOSEN or entry.get("action") == "contain":
         return True
     if entry.get("action") in ("pending_undo", "pending_choose"):   # rc13: lo calcula ai.pendings al emitirlo
         from arx.ai import pendings
@@ -204,6 +213,7 @@ def describe(entry: dict) -> str:
             "pending_undo": tr("undo the AI decision {ref}", ref=entry.get("ref")),
             "remote_cancel": tr("cancel the remote change {ref}", ref=entry.get("ref")),
             "confirm": tr("confirm what was asked through another channel ({ref})", ref=entry.get("ref")),
+            "contain": tr("contain the account {user}", user=entry.get("ref")),
             "pending_choose": tr("choose «{opt}» instead", opt=str(entry.get("text") or entry.get("ref")))}.get(
                 entry.get("action"),
                                                                              str(entry.get("action") or "?"))
@@ -286,6 +296,9 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
     if action == "confirm":   # 0.1.2 (01-M2): lo que se pidió por OTRO canal; aquí llega ya con el código comprobado
         from arx.modules import confirm
         return confirm.run(ref, via=str(by).split(":", 1)[0], by=by, now=now)
+    if action == "contain":   # 0.1.3: the code was checked by whoever called (needs_code); the default items applied
+        from arx.modules import contain
+        return True, contain.telegram(ref, "button", by, config.load_config())
     if action == "remote_cancel":   # cancelar endurece: sin código
         from arx.modules import remote
         return remote.cancel(ref, by)
