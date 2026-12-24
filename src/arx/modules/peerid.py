@@ -323,11 +323,21 @@ def holds(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
 
 def _sockprotoname(pid: int, n: int) -> bytes | None:
     """El protocolo del socket de ese descriptor del proceso (el xattr system.sockprotoname de sockfs, como lsof):
-    b"UNIX", b"UNIX-STREAM"… None si no se puede leer."""
+    b"UNIX", b"UNIX-STREAM"… None si no se puede leer o si no es un socket. Un proceso cambia lo que tiene en ese número
+    cuando quiere: se abre sin preguntar a nadie (O_PATH), se mira qué es y se lee por ese mismo descriptor."""
+    from arx.modules import fusefence
     try:
-        return bytes(os.getxattr(f"/proc/{pid}/fd/{n}", "system.sockprotoname")).rstrip(b"\0")
+        fd = os.open(f"/proc/{pid}/fd/{n}", getattr(os, "O_PATH", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    try:
+        if fusefence.fd_risky(fd, pid) or not stat.S_ISSOCK(os.fstat(fd).st_mode):
+            return None
+        return bytes(os.getxattr(f"/proc/self/fd/{fd}", "system.sockprotoname")).rstrip(b"\0")
     except (OSError, AttributeError):
         return None
+    finally:
+        os.close(fd)
 
 
 def _readlink_fd(pid: int, n: int) -> str | None:

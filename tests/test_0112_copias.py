@@ -61,9 +61,9 @@ class MemoryDoesNotGrowWithTheTree(_Base):
         return peak
 
     def test_the_same_peak_for_more_files(self):
-        small = self.peak(1500)
+        small = self.peak(3 * recovery.INDEX_BATCH)      # con la tanda y las cachés ya llenas
         shutil.rmtree(self.out, True)
-        big = self.peak(6000)
+        big = self.peak(9 * recovery.INDEX_BATCH)
         self.assertLess(big, small * 1.5 + 200_000, (small, big))
 
 
@@ -310,8 +310,11 @@ class TheBudget(_Base):
         used = recovery._store_bytes(pathlib.Path(self.base()))
         with open(os.path.join(self.root, "a", "nuevo"), "w") as f:
             f.write("x")
+        walk = recovery.fswalk.spooled      # el orden de una carpeta es el de su sistema de ficheros: aquí, por nombre
+        in_order = mock.patch.object(recovery.fswalk, "spooled",
+                                     lambda *a, **k: iter(sorted(walk(*a, **k), key=lambda x: x[1].path)))
         # lo nuevo cabe justo, sin la fila de lo enlazado (a/f0) en el índice; con ella, no
-        with mock.patch.object(recovery, "_disk_budget", lambda *a: used + 1 + len("a/nuevo")):
+        with in_order, mock.patch.object(recovery, "_disk_budget", lambda *a: used + 1 + len("a/nuevo")):
             name, why = recovery.copy_version(self.b, "arx-20261224T010000", {})
         self.assertIn("1 fichero(s) fuera", why)
 
@@ -338,7 +341,7 @@ class TheBudget(_Base):
             self.assertIsNone(recovery._store_bytes(pathlib.Path(self.base())))
             name, why = recovery.copy_version(self.b, "arx-20261224T010000", {})
         self.assertIsNone(name)
-        self.assertIn("no se pudo contar lo que ya ocupan las copias", why)
+        self.assertIn("lo que ya ocupan las copias no se pudo contar", why)
 
 
 class WhatTheCopiesTakeUp(_Base):

@@ -87,6 +87,19 @@ class AiKeysGoThroughTheGate(_Gate):
         self.assertFalse(config.load_secrets().get("openai"))
 
 
+class AnEmptySectionIsNoSection(unittest.TestCase):
+    def test_it_is_not_a_change_by_itself(self):
+        from arx.modules import selfprotect as sp
+        self.assertEqual(sp.config_suspicious({}, {"ai": {"models": {}}, "providers": {}}), [])
+        self.assertEqual(sp.config_suspicious({"providers": {}}, {}), [])
+
+    def test_what_it_had_or_gets_still_counts(self):
+        from arx.modules import selfprotect as sp
+        self.assertEqual(sp.config_suspicious({"providers": {"kimi": "m"}}, {"providers": {}}), ["providers.kimi"])
+        self.assertEqual(sp.config_suspicious({"providers": {}}, {"providers": {"kimi": "m"}}), ["providers.kimi"])
+        self.assertEqual(sp.config_suspicious({"providers": "x"}, {"providers": {}}), ["providers"])
+
+
 class WithoutAccountsTheAccountComesFirst(unittest.TestCase):
     def setUp(self):
         from _core_fixture import _isolate

@@ -12,6 +12,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import argparse  # noqa: E402
 import sys  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -211,7 +212,7 @@ class C7_TheUpgradePermitSaysWhatItAllows(_Gate):
 
         class Creds(tuple):
             gate = {"grant": "x"}
-        args = mock.Mock(remove=True, to=None, check=None)
+        args = argparse.Namespace(remove=True, to=None, check=None)
         with mock.patch.object(cli, "_is_root", lambda: True), \
                 mock.patch.object(accounts, "governed", lambda: True), \
                 mock.patch.object(accounts, "authorize_creds",

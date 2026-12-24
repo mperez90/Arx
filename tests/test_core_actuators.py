@@ -1583,7 +1583,9 @@ class ConfinementTests(unittest.TestCase):
         self._live([300], {300: ("system.slice/app.service", "app.service")})
         self.r.handle(self._exe("/opt/app/server"), enforce=True, cfg={})
         self.calls.clear()
-        self._patch(self.r.os.path, "isdir", lambda p: True)
+        from arx.modules import selfprotect as _sp      # los cgroups de los confinados, en la copia del árbol
+        self._patch(_sp, "_cg_stat", lambda p, ns=True: os.stat_result((0o40755, 1, 1, 1, 0, 0, 0, 0, 0, 0)))
+        self._patch(_sp, "cg_is_unified", lambda root=None: True)
         self.assertEqual(self.r._restore_confinements(), 1)
         self.assertIn(["nft", "add", "element", "inet", "arx", "confined2", '{ "system.slice/app.service" }'], self.calls)
 
@@ -1595,7 +1597,9 @@ class ConfinementTests(unittest.TestCase):
         self._patch(self.r, "_nft_setup", lambda: True)
         self._patch(self.r, "_nft_setup_confine", lambda: True)
         self._patch(self.r, "restore_kernel_blocks", lambda now=None: None)
-        self._patch(self.r.os.path, "isdir", lambda p: True)
+        from arx.modules import selfprotect as _sp      # los cgroups de los confinados, en la copia del árbol
+        self._patch(_sp, "_cg_stat", lambda p, ns=True: os.stat_result((0o40755, 1, 1, 1, 0, 0, 0, 0, 0, 0)))
+        self._patch(_sp, "cg_is_unified", lambda root=None: True)
         self.calls.clear()
         self.assertIn("confinements: 1", self.r.boot_restore())
         self.assertIn(["nft", "add", "element", "inet", "arx", "confined2", '{ "system.slice/app.service" }'], self.calls)

@@ -74,6 +74,14 @@ class TheVigil(unittest.TestCase):
     def test_watchdog_and_writer_are_left_to_turns(self):
         self.assertEqual(self.run_vigil({"watchdog": Dead(), "writer": Dead()}), [])
 
+    def test_it_leaves_also_when_it_cannot_say_so(self):
+        exits = []
+        with mock.patch.object(turns, "essentials", lambda: {"fanotify": Dead()}), \
+                mock.patch("builtins.print", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):         # el de verdad ya se fue con os._exit
+                gate.threads_vigil(threading.Event(), exit_=exits.append, sleep=lambda s: None)
+        self.assertEqual(exits, [gate.THREAD_EXIT])
+
     def test_stopping_on_purpose_is_not_a_dead_thread(self):
         stop = threading.Event()
         stop.set()
@@ -86,9 +94,12 @@ class TheVigil(unittest.TestCase):
 class NoBeatWithoutTheVigil(unittest.TestCase):
     def test_the_main_thread_checks_it_before_each_beat(self):
         keeper = mock.Mock(accept_ok=lambda: True)
-        with mock.patch.dict(gate._vigil, {"thread": Alive()}), mock.patch.dict(gate._giving_up, {"done": False}):
+        going = threading.Event()        # otra prueba del mismo proceso puede haber dejado la suya parando
+        with mock.patch.dict(gate._vigil, {"thread": Alive(), "stop": going}), \
+                mock.patch.dict(gate._giving_up, {"done": False}):
             self.assertTrue(gate._beats(keeper))
-        with mock.patch.dict(gate._vigil, {"thread": Dead()}), mock.patch.dict(gate._giving_up, {"done": False}):
+        with mock.patch.dict(gate._vigil, {"thread": Dead(), "stop": going}), \
+                mock.patch.dict(gate._giving_up, {"done": False}):
             self.assertFalse(gate._beats(keeper))
 
     def test_stopping_on_purpose_keeps_the_beat(self):

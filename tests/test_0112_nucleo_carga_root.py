@@ -387,6 +387,7 @@ class EveryProgram(unittest.TestCase):
     def test_self_guard(self):
         want = ["arx_self_kill", "arx_self_trace", "arx_self_cgf", "arx_self_own", "arx_self_tpm", "arx_self_tpmw",
                 "arx_self_mkdir", "arx_self_attr", *(f"arx_self_{k[:6]}" for k in bpflsm.MOUNT_HOOKS),
+                "arx_self_remnt",          # rev-cgvista3 (3b): el remontaje del superbloque de cgroup2 (sb_remount)
                 *(n.decode() for _h, _p, n in bpflsm.TRUNCATE_PROGRAMS),
                 *(n.decode() for _h, _b, n in bpflsm.STRICT_WRITE_PROGRAMS)]
         with self.every(*want):
@@ -438,11 +439,11 @@ class EveryProgram(unittest.TestCase):
             self.assertEqual((unexpected(vb.why, "arx_"), vb.__dict__.get("plain", {})), ({}, {}))
 
     def test_module_guard(self):
-        with self.every("arx_mod_read", "arx_mod_load", "arx_mod_bpf"):
+        with self.every("arx_mod_read", "arx_mod_load", "arx_mod_bpf", "arx_mod_kexmem", "arx_mod_request"):
             maps = kguard.SessionMaps()
             self.addCleanup(bpflsm.close_fds, maps.fds)
             mg = self.closing(modguard.ModGuard(maps=maps))
-            self.assertEqual((mg.bpf_loads, mg.who_why), (True, None))
+            self.assertEqual((mg.bpf_loads, mg.who_why, mg.kdump_why, mg.requests_why), (True, None, None, None))
         me = {(os.getpid(), kshield.start_ticks(os.getpid()))}
         mg.close()
         with self.every("arx_mod_read", "arx_mod_load", "arx_mod_bpf"):

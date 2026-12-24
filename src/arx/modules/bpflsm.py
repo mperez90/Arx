@@ -33,6 +33,7 @@ import struct
 import threading
 import time
 
+from arx import cgroupfs
 from arx.i18n import tr
 
 LSM_LIST = "/sys/kernel/security/lsm"
@@ -1052,9 +1053,21 @@ def kernel_dev_of(fd: int, st_dev: int | None = None, proc: str = "/proc") -> in
     return kernel_dev(st_dev)
 
 
+def root_key(fd: int) -> tuple[int, int, int]:
+    """(inodo, dispositivo del superbloque, subvolumen de btrfs o 0) de la carpeta abierta en `fd`: la de una zona."""
+    from arx.modules import fusefence
+    st = os.fstat(fd)
+    mount = fusefence.mount_of_fd(fd)
+    sub = kernel_dev(st.st_dev) if mount and mount.get("fstype") == "btrfs" else 0
+    return st.st_ino, kernel_dev_of(fd, st.st_dev), sub
+
+
 def cgroup_id(path: str) -> int | None:
+    """El id (inodo) del cgroup `path`, desde la raíz abierta del árbol (selfprotect._cg_stat): un montaje encima de la
+    ruta no cambia cuál es."""
+    from arx.modules import selfprotect
     try:
-        return os.stat(os.path.join(CGROUP_ROOT, path.strip("/"))).st_ino
+        return selfprotect._cg_stat(os.path.join(CGROUP_ROOT, path.strip("/")), ns=False).st_ino
     except OSError:
         return None
 
@@ -1156,30 +1169,22 @@ class Enforcer:
                 map_update(self.zones_fd, struct.pack("<I", d), struct.pack("<I", v))
         self._zone_devs = want
 
-    def set_roots(self, paths, mountinfo: str | None = None) -> dict:
+    def set_roots(self, roots: dict) -> dict:
         """Las zonas que no son un sistema de ficheros propio (/tmp y /var/tmp en la raíz, las que añadiste), por su
-        carpeta: (ino, s_dev del superbloque, subvolumen de btrfs). En btrfs sin lo de btrfs_inode en el BTF, no: valdría
+        carpeta: {ruta: su `root_key`, o por qué no la tiene}. En btrfs sin lo de btrfs_inode en el BTF, no: valdría
         en todos los subvolúmenes del disco (las cubre fanotify, y queda en `roots_out`). {ruta: por qué no}."""
         if not self.walking:
-            return {p: "walk" for p in paths}
-        from arx.modules import kshield
+            return {p: "walk" for p in roots}
         ids, out = {}, {}
-        for path in list(paths)[:ZONE_ROOTS_MAX]:
-            try:
-                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
-            except OSError as e:
-                out[path] = e.strerror or "open"
-                continue
-            try:
-                st = os.fstat(fd)
-                dev = kernel_dev_of(fd, st.st_dev)
-            finally:
-                os.close(fd)
-            sub = kshield.subvol_dev(path, st)
-            if sub and self.off.get("btrfs") is None:
+        for path, key in roots.items():
+            if isinstance(key, str):
+                out[path] = key
+            elif key[2] and self.off.get("btrfs") is None:
                 out[path] = "btrfs"
-                continue
-            ids[path] = struct.pack("<QQQ", st.st_ino, dev, sub)
+            elif len(ids) >= ZONE_ROOTS_MAX:
+                out[path] = "full"
+            else:
+                ids[path] = struct.pack("<QQQ", *key)
         top, low = {}, {}
         by: dict[bytes, list] = {}
         for k in ids.values():
@@ -1368,6 +1373,15 @@ def self_offsets(btf: BTF) -> dict | None:
         names = kbrake.func_params(btf, hook) or []
         out[key] = btf.find(BTF.KIND_FUNC, hook)
         out[key + "_arg"] = names.index(arg) if arg in names else None
+        # rev-cgvista2 (4): las banderas de sb_mount (un remontaje o un cambio de propagación no pone nada encima)
+        out[key + "_flags_arg"] = names.index("flags") if "flags" in names else None
+    out["p_mnt"] = btf.member("path", "mnt")
+    out["mnt_flags"] = btf.member("vfsmount", "mnt_flags")
+    # rev-cgvista3 (3b): volver a montar el superbloque de cgroup2 (sus opciones son de todo el sistema), también por
+    # fspick + fsconfig(RECONFIGURE), que no pasa por sb_mount
+    names = kbrake.func_params(btf, "bpf_lsm_sb_remount") or []
+    out["sb_remount"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_sb_remount")
+    out["sb_remount_arg"] = names.index("sb") if "sb" in names else None
     # revisión de L3 (R6): opcionales, para negar el TPM a quien no es Arx
     out["i_rdev"] = btf.member("inode", "i_rdev")
     out["real_parent"] = btf.member("task_struct", "real_parent")
@@ -1839,24 +1853,69 @@ MAX_MNTNS = 16
 MOUNT_KEYS = ("p_dentry", "d_inode", "nsproxy", "mnt_ns", "mntns_inum")
 
 
-def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int, mnts_fd: int,
-                  mntns_fd: int, arg: int) -> bytes:
-    """sb_mount(dev, path, …) o move_mount(from, to): el destino (`arg`: la posición del struct path) es un inodo de
-    `files` o de `mnts`, y quien monta está en un espacio de montajes de `mntns`. r8 = el inodo, r7 = MOUNT_MARK."""
-    return assemble([
-        mov_reg(6, 1),
+MS_RDONLY, MS_REMOUNT, MS_BIND = 0x1, 0x20, 0x1000
+MS_PROPAGATION = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)   # MS_UNBINDABLE, MS_PRIVATE, MS_SLAVE, MS_SHARED
+MNT_READONLY = 0x40
+
+
+def _mount_flags(off: dict, arg: int, flags_arg: int | None, mntns_fd: int) -> list:
+    """rev-cgvista2 (4) y rev-cgvista3 (3a): lo que no pone nada encima pasa: un cambio de propagación y, FUERA de los
+    espacios de montajes de `mntns` (donde systemd prepara las unidades: ReadOnlyPaths=, ProtectControlGroups=…), un
+    remontaje de las banderas de un montaje (MS_REMOUNT|MS_BIND) salvo si quita el solo lectura a uno que lo tiene.
+    Dentro (el de pid 1 y los de Arx: dejar de solo lectura /sys/fs/cgroup es dejar sin cgroups a systemd), el
+    remontaje del superbloque (MS_REMOUNT solo: las opciones de todo el sistema de cgroup2) y lo demás, a las reglas de
+    siempre (mnt_check)."""
+    if flags_arg is None or off.get("p_mnt") is None or off.get("mnt_flags") is None:
+        return []
+    return [
+        ldx_dw(4, 6, 8 * flags_arg),
+        mov_reg(5, 4), and_imm(5, MS_REMOUNT),
+        ("jeq_imm", 5, 0, "mnt_noremount"),
+        mov_reg(5, 4), and_imm(5, MS_BIND),
+        ("jeq_imm", 5, 0, "mnt_check"),        # el superbloque: como siempre
+        mov_reg(5, 4), and_imm(5, MS_RDONLY),
+        ("jne_imm", 5, 0, "mnt_rbind_ns"),     # se queda (o se pone) de solo lectura
+        ldx_dw(2, 6, 8 * arg),
+        ("jeq_imm", 2, 0, "mnt_check"),
+        ldx_dw(2, 2, off["p_mnt"]),
+        ("jeq_imm", 2, 0, "mnt_check"),
+        ldx_w(3, 2, off["mnt_flags"]),
+        and_imm(3, MNT_READONLY),
+        ("jeq_imm", 3, 0, "mnt_rbind_ns"),     # no era de solo lectura: nada que quitar
+        ("ja", "mnt_check"),                   # le quitaría el solo lectura
+        "mnt_rbind_ns",                        # ¿desde un espacio de montajes de mntns?
         call(HELPER_CURRENT_TASK_BTF),
-        ("jeq_imm", 0, 0, "allow"),
+        ("jeq_imm", 0, 0, "mnt_check"),
         ldx_dw(1, 0, off["nsproxy"]),
-        ("jeq_imm", 1, 0, "allow"),
+        ("jeq_imm", 1, 0, "mnt_check"),
         ldx_dw(1, 1, off["mnt_ns"]),
-        ("jeq_imm", 1, 0, "allow"),
+        ("jeq_imm", 1, 0, "mnt_check"),
         ldx_w(1, 1, off["mntns_inum"]),
         stx_w(10, 1, -44),
         ld_map_fd(1, mntns_fd),
         mov_reg(2, 10), add_imm(2, -44),
         call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "allow"),            # otro espacio de montajes: el de una unidad que se prepara, un contenedor
+        ("jeq_imm", 0, 0, "allow"),            # fuera: una unidad que se prepara
+        ("ja", "mnt_check"),                   # dentro: las reglas de siempre
+        "mnt_noremount",
+        mov_reg(5, 4), and_imm(5, MS_BIND),
+        ("jne_imm", 5, 0, "mnt_check"),        # un bind: pone algo encima
+        mov_reg(5, 4), and_imm(5, MS_PROPAGATION),
+        ("jne_imm", 5, 0, "allow"),            # solo la propagación
+        "mnt_check",
+    ]
+
+
+def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int, mnts_fd: int,
+                  mntns_fd: int, arg: int, flags_arg: int | None = None) -> bytes:
+    """sb_mount(dev, path, …) o move_mount(from, to): el destino (`arg`: la posición del struct path) es un inodo de
+    `files` (el directorio de una unidad de Arx o sus ficheros de control: desde cualquier espacio de montajes, que un
+    montaje en otro le llega por propagación) o de `mnts` (la raíz de cgroup2 y system.slice: solo desde un espacio de
+    montajes de `mntns`; systemd los vuelve a montar al preparar una unidad con ProtectControlGroups=, en uno nuevo).
+    r8 = el inodo, r7 = MOUNT_MARK. `flags_arg`: la posición de las banderas de sb_mount (rev-cgvista2, 4)."""
+    return assemble([
+        mov_reg(6, 1),
+        *_mount_flags(off, arg, flags_arg, mntns_fd),
         ldx_dw(2, 6, 8 * arg),                 # struct path * del destino
         ("jeq_imm", 2, 0, "allow"),
         ldx_dw(2, 2, off["p_dentry"]),
@@ -1871,14 +1930,51 @@ def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
         ld_map_fd(1, files_fd),
         mov_reg(2, 10), add_imm(2, -40),
         call(HELPER_MAP_LOOKUP),
-        ("jne_imm", 0, 0, "found"),
+        ("jne_imm", 0, 0, "mnt_files"),        # lo de las unidades de Arx: sin mirar el espacio de montajes
         ld_map_fd(1, mnts_fd),
         mov_reg(2, 10), add_imm(2, -40),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
-        "found",
         ldx_w(3, 0, 0),
         stx_w(10, 3, -8),                      # el rol
+        call(HELPER_CURRENT_TASK_BTF),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_dw(1, 0, off["nsproxy"]),
+        ("jeq_imm", 1, 0, "allow"),            # una tarea que sale
+        ldx_dw(1, 1, off["mnt_ns"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_w(1, 1, off["mntns_inum"]),
+        stx_w(10, 1, -44),
+        ld_map_fd(1, mntns_fd),
+        mov_reg(2, 10), add_imm(2, -44),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),            # la raíz o system.slice en otro espacio: una unidad que se prepara
+        ("ja", "mnt_rules"),
+        "mnt_files",
+        ldx_w(3, 0, 0),
+        stx_w(10, 3, -8),                      # el rol
+        "mnt_rules",
+        mov_imm(7, MOUNT_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
+    ])
+
+
+def remount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, arg: int,
+                    dev: int | None = None) -> bytes:
+    """rev-cgvista3 (3b): sb_remount(sb, …) del superbloque de cgroup2 (mount -o remount, o fspick + RECONFIGURE): sus
+    opciones son de todo el sistema (nsdelegate, memory_recursiveprot…). Con el papel de los topes de encima: pid 1
+    pasa siempre (systemd las pone al arrancar), Arx también (repone las suyas) y lo demás con la ventana. r8 = 1 (la
+    raíz del árbol), r7 = MOUNT_MARK. `dev`: el s_dev del superbloque de cgroup2 del sistema; el de un contenedor con su
+    propio espacio de cgroups es otro superbloque y sus opciones no salen de él."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 8 * arg),                 # struct super_block *
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 2, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        *([ldx_w(3, 2, off["s_dev"]), ("jne_imm", 3, dev, "allow")] if dev is not None else []),
+        mov_imm(8, 1),
+        st_w(10, -8, ROLE_SLICE_LIMITS),
         mov_imm(7, MOUNT_MARK),
         *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
     ])
@@ -2557,13 +2653,26 @@ class SelfGuard:
                             self.fds.append(self.mntns_fd)
                         fd, _log = prog_load(mount_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
                                                            self.files_fd, self.mnts_fd, self.mntns_fd,
-                                                           self.off[key + "_arg"]), self.off[key],
+                                                           self.off[key + "_arg"], self.off.get(key + "_flags_arg")),
+                                             self.off[key],
                                              b"arx_self_" + key.encode()[:6])
                         self.fds.append(fd)
                         self.fds.append(attach(fd))
                         self.mounts_guarded.append(key)
                     except BpfError:
                         continue
+            self.remount_guarded = False
+            if self.off.get("sb_remount") is not None and self.off.get("sb_remount_arg") is not None:
+                try:   # rev-cgvista3 (3b): si este núcleo no lo admite, sigue lo demás (y el repaso de las opciones)
+                    fd, _log = prog_load(remount_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                         self.off["sb_remount_arg"], cgroupfs.cgroup2_dev()),
+                                         self.off["sb_remount"],
+                                         b"arx_self_remnt")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.remount_guarded = True
+                except BpfError:
+                    self.remount_guarded = False
             self.setattr_guarded = False
             if all(self.off.get(k) is not None for k in ("setattr", "setattr_dentry", "d_inode")):
                 try:   # rev-lanzamiento (N2): si este núcleo no lo admite, sigue lo demás
@@ -2650,14 +2759,21 @@ class SelfGuard:
                 map_update(self.protect_fd, struct.pack("<I", p), struct.pack("<I", role))
             self.procs[p] = role
 
-    def protect_files(self, inodes: dict[int, int], keep: bool = False) -> None:
+    def protect_files(self, inodes: dict[int, int], keep: bool = False, core=()) -> None:
         """Exactamente esos ficheros de control de cgroup (inodo → rol de su unidad). `keep` (cgvista, M1): la vista del
         árbol no se pudo comprobar o le falta el directorio de una unidad en marcha: se añade lo que se ve y no se quita
-        nada (un inodo de cgroupfs no se reutiliza en un arranque: lo que sobra no protege a nadie más)."""
-        want = dict(list(inodes.items())[:MAX_SELF])
-        if keep:
-            want = {**{i: r for i, r in self.cgfiles.items() if i not in want}, **want}
-            want = dict(list(want.items())[-MAX_SELF:])
+        nada (un inodo de cgroupfs no se reutiliza en un arranque: lo que sobra no protege a nadie más). `core`: lo de
+        cada unidad (su directorio y sus ficheros de control, los de system.slice y los topes de encima): con más de
+        MAX_SELF, lo primero que se guarda, también lo de antes con `keep` (rev-cgvista N1); luego lo que se ve ahora y,
+        de lo de antes, lo más reciente."""
+        core = set(core or ())
+        old_core = set(getattr(self, "cgcore", None) or ()) if keep else set()
+        old = [(i, r) for i, r in self.cgfiles.items() if i not in inodes] if keep else []
+        new = list(inodes.items())
+        ranked = [p for p in new if p[0] in core] + [p for p in old if p[0] in old_core] + \
+            [p for p in new if p[0] not in core] + [p for p in reversed(old) if p[0] not in old_core]
+        want = dict(ranked[:MAX_SELF])
+        self.cgcore = {i for i in want if i in core or i in old_core}
         for i in [i for i in self.cgfiles if i not in want]:
             map_delete(self.files_fd, struct.pack("<Q", i))
             self.cgfiles.pop(i, None)

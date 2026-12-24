@@ -17,7 +17,9 @@ from unittest import mock  # noqa: E402
 _ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "state"),
                                         "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
 
+import contextlib  # noqa: E402
 import struct  # noqa: E402
+import subprocess  # noqa: E402
 import sys  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -53,6 +55,21 @@ NAMES = ("state", "seq", "admins", "victims", "mounted", "log", "marked", "nonad
          "holds", "ctrs", "escapes", "esc_seq", "lineage_state", "suid_ok", "suid_aux", "copies", "copies_beat",
          "copies_ring")
 FDS = {k: n for n, k in enumerate(NAMES, 3)}
+
+
+@contextlib.contextmanager
+def _files_of_root():
+    """Los ficheros de la prueba, como si fueran de root y nadie más pudiera escribirlos: por su ruta o por un
+    descriptor (fusefence mira cada tramo con fstat donde hay O_PATH)."""
+    def as_root(real):
+        def got(*a, **k):
+            st = real(*a, **k)
+            return os.stat_result((st.st_mode & ~0o022, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size,
+                                   st.st_atime, st.st_mtime, st.st_ctime))
+        return got
+    with mock.patch.object(os, "stat", side_effect=as_root(os.stat)), \
+            mock.patch.object(os, "fstat", side_effect=as_root(os.fstat)):
+        yield
 
 
 def maps_loaded(code: bytes) -> set[int]:
@@ -349,13 +366,7 @@ class Helpers(unittest.TestCase):
                 f.write(f"Name:\t{comm}\nNSpid:\t{nspid}\n")
             with open(os.path.join(d, "root", "usr", "bin", "runc"), "wb") as f:
                 f.write(b"runc")
-        real = os.stat
-
-        def as_root(p, *a, **k):
-            st = real(p, *a, **k)
-            return os.stat_result((st.st_mode & ~0o022, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size,
-                                   st.st_atime, st.st_mtime, st.st_ctime))
-        with mock.patch.object(os, "stat", side_effect=as_root):
+        with _files_of_root():
             got = kshield.inner_runtimes(root)
         self.assertEqual(got, [os.path.join(root, "40", "root", "usr", "bin", "runc")])
 
@@ -383,13 +394,7 @@ class Helpers(unittest.TestCase):
             f.write("501 500 0:51 / /usr/bin rw - tmpfs tmpfs rw\n")
         os.makedirs(os.path.join(uppers["41"], "usr", "bin"))
         open(os.path.join(uppers["41"], "usr", "bin", "runc"), "w").close()   # copiado arriba: lo cambiaron
-        real = os.stat
-
-        def as_root(p, *a, **k):
-            st = real(p, *a, **k)
-            return os.stat_result((st.st_mode & ~0o022, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size,
-                                   st.st_atime, st.st_mtime, st.st_ctime))
-        with mock.patch.object(os, "stat", side_effect=as_root):
+        with _files_of_root():
             got = {v["pid"]: (v["verified"], len(v["key"])) for v in kshield.inner_runtime_verdicts(root)}
             asked = {}
 
@@ -495,11 +500,14 @@ class Helpers(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "memfd")
     def test_the_denied_payload_is_found_for_evidence(self):
-        fd = os.memfd_create("payload")
+        """En un proceso aparte: el de las pruebas puede tener abierto otro fichero sin nombre."""
+        p = subprocess.Popen([sys.executable, "-c", "import os,sys; print(os.memfd_create('payload'), flush=True); "
+                              "sys.stdin.read()"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
-            self.assertEqual(response._memory_payload(os.getpid()), f"/proc/{os.getpid()}/fd/{fd}")
+            fd = int(p.stdout.readline())
+            self.assertEqual(response._memory_payload(p.pid), f"/proc/{p.pid}/fd/{fd}")
         finally:
-            os.close(fd)
+            p.communicate("", timeout=30)
 
 
 class LearnedExemptions(unittest.TestCase):
@@ -1159,7 +1167,8 @@ class SecondVerification(unittest.TestCase):
         real_readlink = os.readlink
         with mock.patch.object(procid, "trusted_file", return_value=True), \
                 mock.patch.object(kshield.os, "readlink",
-                                  side_effect=lambda p: "/memfd:x (deleted)" if "/fd/" in p else real_readlink(p)):
+                                  side_effect=lambda p, **k: "/memfd:x (deleted)" if "/fd/" in str(p) and not k
+                                  else real_readlink(p, **k)):
             self.assertIsNone(kshield.self_clone(9, os.path.join(root, "proc"), ino=os.stat(other).st_ino))
             self.assertIsNotNone(kshield.self_clone(9, os.path.join(root, "proc"), ino=os.stat(twin).st_ino))
 

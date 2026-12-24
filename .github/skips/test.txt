@@ -113,6 +113,7 @@ test_0112_robustez_nflog_root.RealKernel.test_g1_a_second_subscription_with_the_
 test_0112_robustez_nflog_root.RealKernel.test_g1_resubscribing_leaves_the_group_listened  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_gn1_subscribing_during_a_dns_flood_never_fails  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_gn1_the_receive_buffer_is_big_before_the_group_is_bound  # corre en el trabajo root
+test_0112_zonewalk.InTheKernel.test_the_root_of_a_process_in_another_mount_namespace  # corre en el trabajo root
 test_040_vault_selinux.RealSelinux.test_replace_file_sets_the_label_it_was_given  # SELinux en enforcing: no lo hay en ubuntu-latest
 test_040_vault_selinux.RealSelinux.test_the_policy_default_for_etc_shadow  # SELinux en enforcing: no lo hay en ubuntu-latest
 test_adv_migration.SealedBasesMigrateWithoutFalseAlarms.test_each_base_migrates_cleanly  # sus datos de prueba no están en este repositorio
