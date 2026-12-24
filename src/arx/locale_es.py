@@ -3625,8 +3625,8 @@ ES = {
     "self-protection on that needs a window, and there was none":
         "{who} pidió cargar un programa BPF que puede leer la memoria del núcleo ({type}) desde una sesión de {user}: con la "
         "autoprotección puesta eso pide una ventana, y no la había",
-    "bpftool prog list only loses the column of which process holds each program":
-        "a bpftool prog list solo le falta la columna de qué proceso tiene cada programa",
+    "bpftool loads it to name the process that holds each program; what it lists does not depend on it":
+        "bpftool lo carga para nombrar al proceso que tiene cada programa; lo que enseña no depende de él",
     "a probe on the kernel's code (kprobe), which can read its memory":
         "una sonda en el código del núcleo (kprobe), que puede leer su memoria",
     "the kernel's tracing files (tracefs), where probes that read memory are set":

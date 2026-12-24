@@ -3732,13 +3732,12 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
 
    **Reading the kernel's memory from a session needs the window too (0.1.2).** That memory holds the secrets of
    everything that runs. With self-protection on, `/proc/kcore`, `/dev/mem` and the BPF programs that read it (bpftrace,
-   the bcc tools, trace-cmd, `perf probe`, drgn, crash) are refused to any session, an administrator's included, until you open
-   the window from that session: `sudo arx protect modules unlock --minutes 10`, then repeat the command. The alert
-   says so with the exact command. Network programs (XDP, tc, cgroup) that do not read the kernel's memory need
-   nothing, and services (Falco, Cilium, Docker, systemd) stay as they were. `bpftool prog list` works; it only lacks
-   the column of which process holds each program. **Hibernating** leaves that memory on the disk: with self-protection
-   on it needs an open window too, whoever opened it (`sudo arx protect modules unlock --minutes 10`, then `sudo
-   systemctl hibernate`), and Arx closes it on waking.
+   the bcc tools, trace-cmd, `perf probe`, drgn, crash) are refused to any session, an administrator's included, until
+   you open the window from that session: `sudo arx protect modules unlock --minutes 10`, then repeat the command. The
+   alert says so with the exact command. Network programs (XDP, tc, cgroup) that do not read the kernel's memory need
+   nothing, and services (Falco, Cilium, Docker, systemd) stay as they were. **Hibernating** leaves that memory on the
+   disk: with self-protection on it needs an open window too, whoever opened it (`sudo arx protect modules unlock
+   --minutes 10`, then `sudo systemctl hibernate`), and Arx closes it on waking.
 
    On Linux 6.3 or later `arx proposals` also offers `sysctl:kernel.kexec_load_limit_reboot`: no restart through kexec at
    all until the next reboot, where nothing uses it.

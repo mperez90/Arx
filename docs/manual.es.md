@@ -3790,13 +3790,12 @@ sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (o
 
    **Leer la memoria del núcleo desde una sesión también pide la ventana (0.1.2).** Esa memoria guarda los secretos de
    todo lo que corre. Con la autoprotección puesta, `/proc/kcore`, `/dev/mem` y los programas BPF que la leen (bpftrace,
-   las herramientas de bcc, trace-cmd, `perf probe`, drgn, crash) se niegan a cualquier sesión, la de un administrador incluida,
-   hasta que abras la ventana desde esa sesión: `sudo arx protect modules unlock --minutes 10`, y repite la orden. El
-   aviso lo dice con la orden exacta. Los programas de red (XDP, tc, cgroup) que no leen la memoria del núcleo no piden
-   nada, y los servicios (Falco, Cilium, Docker, systemd) siguen como estaban. `bpftool prog list` funciona; solo le
-   falta la columna de qué proceso tiene cada programa. **Hibernar** deja esa memoria en el disco: con la
-   autoprotección puesta también pide una ventana abierta, la abra quien la abra (`sudo arx protect modules unlock
-   --minutes 10` y después `sudo systemctl hibernate`), y al despertar Arx la cierra.
+   las herramientas de bcc, trace-cmd, `perf probe`, drgn, crash) se niegan a cualquier sesión, la de un administrador
+   incluida, hasta que abras la ventana desde esa sesión: `sudo arx protect modules unlock --minutes 10`, y repite la
+   orden. El aviso lo dice con la orden exacta. Los programas de red (XDP, tc, cgroup) que no leen la memoria del núcleo no piden
+   nada, y los servicios (Falco, Cilium, Docker, systemd) siguen como estaban. **Hibernar** deja esa memoria en el
+   disco: con la autoprotección puesta también pide una ventana abierta, la abra quien la abra (`sudo arx protect
+   modules unlock --minutes 10` y después `sudo systemctl hibernate`), y al despertar Arx la cierra.
 
    En Linux 6.3 o posterior, `arx proposals` ofrece además `sysctl:kernel.kexec_load_limit_reboot`: ningún reinicio por
    kexec hasta el próximo arranque, donde nada lo usa.

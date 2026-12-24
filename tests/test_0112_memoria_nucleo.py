@@ -117,6 +117,9 @@ class Reading(unittest.TestCase):
             self.assertTrue(asked(reason, until=NOW, own=(ADMIN, 7), **WHO["administra"])[0], "acabada")
             self.assertTrue(asked(reason, until=NOW + 1, own=(ADMIN, 6), **WHO["administra"])[0], "de otra sesión")
             self.assertTrue(asked(reason, until=NOW + 1, own=(OTHER, 7), **WHO["administra"])[0], "de otra cuenta")
+            later = {**WHO["administra"], "ses": 9}
+            self.assertTrue(asked(reason, until=NOW + 1, own=(ADMIN, 7), **later)[0], "otra sesión de la misma cuenta")
+            self.assertFalse(asked(reason, until=NOW + 1, own=(ADMIN, 9), **later)[0])
             self.assertTrue(asked(reason, until=NOW + 1, **WHO["administra"])[0], "abierta fuera de una sesión")
         self.assertEqual(asked("LOCKDOWN_KCORE", until=NOW + 1, own=(ADMIN, 7), **WHO["administra"]), (False, "admin"))
 
@@ -301,6 +304,18 @@ class TheGate(_Gate):
         f, = selfprotect.findings([e for e in self.k.events if e["action"] == "self_modules_resumed"])
         self.assertEqual((f["sev"], f["kind"]), ("info", "self_unlocked"))
         self.assertIn("durmió 59 s", f["detail"])
+
+    def test_what_was_refused_for_the_window_says_so(self):
+        ker = Kernel(**WHO["administra"])
+        ker.ask(REASONS["LOCKDOWN_KCORE"], 0).run(k.program("memdev", KOFF, FDS))
+        c = k.KernelCover.__new__(k.KernelCover)
+        c.log_fd, c.userns_fd, c.modes, c.shield, c.off = KLOG, 99, {}, None, KOFF
+        for put, locked in ((None, False), ((0, 0, 0, 0, 0), False), ((1, 0, 0, 0, 0), True)):
+            c.lock_put = put
+            with mock.patch.object(b, "map_items", lambda fd, *a, **kw: dict(ker.tables[KLOG]) if fd == KLOG else {}), \
+                    mock.patch.object(b, "map_delete", lambda *a: None):
+                e, = c.drain()
+            self.assertEqual((e["reason"], e["denied"], bool(e.get("locked"))), ("LOCKDOWN_KCORE", True, locked))
 
     def test_what_the_state_says(self):
         g = m.ModGuard.__new__(m.ModGuard)

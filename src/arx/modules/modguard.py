@@ -1458,7 +1458,7 @@ def _bpf_load_finding(e: dict, who: str) -> dict | None:
                 "detail": tr("{who} asked to load a BPF program that can read the kernel's memory ({type}) from a session of "
                              "{user}: with self-protection on that needs a window, and there was none", who=who, type=kind,
                              user=user),
-                "why": tr("bpftool prog list only loses the column of which process holds each program") if lists else
+                "why": tr("bpftool loads it to name the process that holds each program; what it lists does not depend on it") if lists else
                 kmem_why(),
                 "fp_key": f"bpf_load|locked|{e.get('exe') or e.get('comm')}|{user}"}
     if d == "observed":
