@@ -63,9 +63,9 @@ class Base(unittest.TestCase):
         for box in (tpmseal._keys, tpmseal._fresh):
             box.clear()
         if self.TPM:
-            counter = tpmseal.NVCounter(device="/dev/fake-tpm")
-            counter._xfer = test_0112_lim_confianza_tpm.FakeTPM().xfer
-            p = mock.patch.dict(tpmseal._nv, {"counter": counter, "why": None})
+            tpm = test_0112_lim_confianza_tpm.FakeTPM()          # su contador lo crea Arx, como en un servidor
+            self.patch(tpmseal.NVCounter, "_xfer", lambda counter, cmd: tpm.xfer(cmd))
+            p = mock.patch.dict(tpmseal._nv, {"counter": None, "why": None, "at": 0.0})
             p.start()
             self.addCleanup(p.stop)
             _tpm2fake.patch_tpm(self)
@@ -117,6 +117,7 @@ class TheSealedState(Base):
         g.apart.habits.add((WEB, TOOL))
         self.assertTrue(g.keep_loose())
         self.ahead += HOUR                                      # con el gate parado también pasa
+        self.patch(selfprotect, "_boot_id", lambda: "arranque-2")   # y con el servidor reiniciado
         g = self.start()
         self.assertAlmostEqual(g.apart.elapsed(), 3 * DAY + HOUR, delta=30)
         self.assertEqual((g.apart.habits, g.policy.learned), ({(WEB, TOOL)}, {(WEB, TOOL)}))
@@ -160,6 +161,35 @@ class TheSealedState(Base):
         self.path.unlink()
         self.closed(self.start())
         self.closed(self.start())
+        self.server()
+        with mock.patch.object(selfprotect.Keeper, "_sealed_before", lambda s: True):   # nada queda, pero ya selló aquí
+            self.closed(self.start())
+
+    def test_what_was_not_taken_stays_closed_whoever_saves_first(self):
+        self.opened(self.start())
+        self.edit(lambda d: d["loose"]["apart"]["habits"].append([WEB, DROP]))
+        with mock.patch.object(selfprotect.Keeper, "keep_loose", lambda s, parts: False):
+            self.closed(self.start())
+            self.assertTrue(self.k._persist_auth())
+        self.closed(self.start())
+
+    def test_only_its_own_seal_counts(self):
+        self.start()
+        d = json.loads(self.path.read_text())
+        self.assertTrue(tpmseal.state_signed(selfprotect.GATE_SEAL, d))
+        self.assertFalse(tpmseal.state_signed(selfprotect.GATE_SEAL, {**d, "tpm": {**d["tpm"], "mac": "0" * 64}}))
+        self.assertFalse(tpmseal.state_signed(selfprotect.GATE_SEAL, {k: v for k, v in d.items() if k != "tpm"}))
+
+    def test_without_knowing_how_long_it_was_stopped_the_time_is_up(self):
+        """Otra época del reloj del gate: no se sabe cuánto ha pasado."""
+        g = self.start()
+        g.apart.habits.add((WEB, TOOL))
+        self.opened(g)
+        real = selfprotect.Keeper._seen_now
+        with mock.patch.object(selfprotect.Keeper, "_seen_now", lambda s: ("otra", real(s)[1])):
+            g = self.start()
+            self.assertEqual((g.apart.learning(), g.apart.habits), (False, {(WEB, TOOL)}))
+            self.assertEqual([(e["action"], e["units"]) for e in g.breaks.settle()], [("break_over", UNITS[:4])])
 
     def test_it_waits_for_a_state_that_cannot_be_checked_yet(self):
         g = self.start()
@@ -172,7 +202,9 @@ class TheSealedState(Base):
             self.assertIsNone(g.loose_from)
             self.closed(g)
             self.assertFalse(g.keep_loose())
-            self.assertFalse(self.k.keep_loose({"apart": {}}))
+            with mock.patch.object(self.k, "_persist_auth") as saves:
+                self.assertFalse(self.k.keep_loose({"apart": {}}))
+            saves.assert_not_called()
             self.assertEqual(self.path.read_text(), before)
         self.k.sec, self.k._auth_recheck_at = None, 0.0
         self.assertIs(tpmseal.state_open, real)
@@ -211,6 +243,23 @@ class TheSealedState(Base):
 
 class WithATPM(TheSealedState):
     TPM = True
+
+    def test_an_older_state_with_its_seal_is_not_taken(self):
+        g = self.start()
+        g.keep_loose()
+        older = self.path.read_text()
+        self.start()                                            # otro arranque: el contador del TPM ya va por delante
+        self.path.write_text(older)
+        self.closed(self.start())
+        self.assertEqual(self.k.auth_seal, "rolled_back")
+        self.closed(self.start())
+
+    def test_a_tpm_that_already_had_a_counter_is_not_a_first_time(self):
+        g = self.start()
+        self.assertTrue(g.apart.learning())
+        with mock.patch.object(tpmseal, "_nv_seen", lambda: self.k._auth_nv + 5):
+            self.k._first_counter([])
+        self.assertEqual(self.k.loose(), selfprotect.LOOSE_OVER)
 
 
 class AfterARestart(Base):
@@ -256,6 +305,30 @@ class AfterARestart(Base):
         self.assertTrue(g.keep_loose())
         self.assertEqual(sorted(self.ask(self.start())), UNITS[:4])                     # y otro gate lo sigue sabiendo
 
+    def test_the_hour_ends_too_for_the_ones_that_wait(self):
+        self.opened(self.start())
+        g = self.start()
+        g.breaks.told({UNITS[0]: CLEAN})
+        self.assertEqual([e["action"] for e in g.breaks.settle()], ["break_back", "break_ask"])
+        self.ahead = HOUR + 1
+        self.assertEqual([(e["action"], e["units"]) for e in g.breaks.settle()], [("break_over", UNITS[:4])])
+        self.ahead += gatebreak.ASK_AGAIN_S + 1
+        self.assertEqual((g.breaks.settle(), g.breaks.shown()), ([], {}))
+        g.breaks.told({u: CLEAN for u in UNITS})
+        self.assertEqual(g.breaks.units(), frozenset())
+
+    def test_what_changes_in_who_it_watches_is_saved(self):
+        self.opened(self.start())
+        g = self.start()
+        seen = [g.breaks.stamp()]
+        for told in ({UNITS[0]: CLEAN}, {UNITS[1]: TOUCHED}):
+            g.breaks.told(told)
+            g.breaks.settle()
+            seen.append(g.breaks.stamp())
+            self.assertTrue(g.keep_loose())
+            self.assertEqual(json.loads(self.path.read_text())["loose"]["breaks"]["units"], g.breaks.dump()["units"])
+        self.assertEqual(len(set(seen)), 3)
+
     def test_more_than_fit_in_a_question(self):
         many = [f"u{i:02}.service" for i in range(gatebreak.ASK_MAX + 3)]
         b = gatebreak.Breaks({"units": many, "at": time.time(), "done": 5})
@@ -278,10 +351,11 @@ class AfterARestart(Base):
     def test_another_boot_or_an_hour_later_it_is_over_and_says_so(self):
         def later():
             self.ahead += HOUR + 1
-        for name, change in (("otro arranque", lambda: self.patch(selfprotect, "_boot_id", lambda: "arranque-2")),
-                             ("sin saber cuál", lambda: self.patch(selfprotect, "_boot_id", lambda: None)), ("una hora", later)):
+        for name, first, change in (("otro arranque", "arranque-1", lambda: self.patch(selfprotect, "_boot_id", lambda: "arranque-2")),
+                                    ("sin saber cuál", "arranque-1", lambda: self.patch(selfprotect, "_boot_id", lambda: None)),
+                                    ("sin saber ninguno", None, lambda: None), ("una hora", "arranque-1", later)):
             with self.subTest(name):
-                self.patch(selfprotect, "_boot_id", lambda: "arranque-1")
+                self.patch(selfprotect, "_boot_id", lambda first=first: first)
                 self.opened(self.start())
                 change()
                 g = self.start()

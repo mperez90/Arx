@@ -6777,10 +6777,8 @@ class Keeper:
     def _take_loose(self, verdict: str, raw: dict) -> None:
         """Lo que el gate miraba sin parar al irse (la semana de los servicios de otros slices, gatebreak): de un estado con un
         sello que casa, sigue; una primera vez, empieza; con cualquier otro, ya acabó, y el gate impide. Mientras no se pueda
-        comprobar, no se sabe."""
+        comprobar no se sabe (loose), y se toma otra vez al comprobarlo (_recheck_auth)."""
         from arx import tpmseal
-        if verdict == "unavailable":
-            return
         if verdict == "empty" and not getattr(self, "_state_unverified", False):
             self.auth["loose"] = {}
         elif verdict in SEALED_GOOD and tpmseal.state_signed(GATE_SEAL, raw):
