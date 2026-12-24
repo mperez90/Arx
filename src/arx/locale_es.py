@@ -11152,6 +11152,24 @@ ES = {
         'código inyectado en el smbd que atiende una conexión podría contar rechazos para cualquiera; sus rechazos no cuentan mientras viva',
     'a main smbd started with an injected library, traced, or running code that is not from its packages could make its children count refusals for anyone; restart smbd':
         'un smbd principal arrancado con una biblioteca inyectada, trazado o con código que no es de sus paquetes podría hacer que sus hijos contasen rechazos para cualquiera; reinicia smbd',
+    '  YARA       {v}':
+        '  YARA       {v}',
+    'the yara program, without privileges or network, on the bytes Arx read':
+        'el programa yara, sin privilegios ni red, sobre los bytes que leyó Arx',
+    "Arx's own engine ({why})":
+        'el motor propio de Arx ({why})',
+    "Arx's own engine":
+        'el motor propio de Arx',
+    'the yara program could not run without privileges':
+        'el programa yara no se pudo ejecutar sin privilegios',
+    'the yara program failed':
+        'el programa yara falló',
+    'the yara program ran out of time':
+        'al programa yara se le acabó el plazo',
+    'the yara program was killed by a signal':
+        'el programa yara murió por una señal',
+    'the yara program died or ran out of time on this file: without its verdict, this file is not declared clean':
+        'el programa yara murió o se quedó sin tiempo con este fichero: sin su veredicto, no se da por limpio',
     "{c} no longer acts as the account {name}":
         "{c} ya no actúa como la cuenta {name}",
     "{c} no longer acts as the account {name}.":
