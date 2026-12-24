@@ -33,6 +33,7 @@ MAX_FAILS = 5
 LOCKOUT_S = 900
 MAX_MUTE_H = 72
 HELP = (N_("Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n"
+           "/users · /user <account> · /explain <account> · /window [close <id>]\n"
            "/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\n"
            "With your 6-digit code:\n/authorize <id> <code>\n"
            "/unlock <account> <code>\n/accept <id> <code>\n"
@@ -48,7 +49,8 @@ HELP = (N_("Commands:\n/status · /findings · /pending · /report\n/actions [ac
 _ALIASES = {"/ayuda": "/help", "/estado": "/status", "/hallazgos": "/findings", "/pendientes": "/pending",
             "/informe": "/report", "/callar": "/mute", "/autorizar": "/authorize", "/desbloquear": "/unlock",
             "/aceptar": "/accept", "/modo": "/mode", "/pausa": "/pause", "/pausar": "/pause", "/reanudar": "/resume",
-            "/confirmar": "/confirm", "/contener": "/contain", "/acciones": "/actions"}
+            "/confirmar": "/confirm", "/contener": "/contain", "/acciones": "/actions",
+            "/usuarios": "/users", "/usuario": "/user", "/explicar": "/explain", "/ventana": "/window"}
 _MODES = {"observe": False, "protect": True, "observar": False, "proteger": True}
 
 
@@ -613,6 +615,25 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         return _pendientes()
     if cmd == "/report":
         return _informe()
+    if cmd == "/users":   # 0.1.3 (F5): the accounts, by level, never a path or an address
+        from arx.modules import users
+        return users.chat_users()
+    if cmd in ("/user", "/explain"):
+        from arx.modules import users
+        if len(args) != 1:
+            return tr("Usage: {cmd} <account>", cmd=typed)
+        return users.chat_user(args[0]) if cmd == "/user" else users.chat_explain(args[0])
+    if cmd == "/window":   # the work windows; closing one only hardens
+        from arx.modules import selfprotect, workwin
+        if not args:
+            return workwin.chat_windows()
+        if args[0] not in ("close", "cerrar") or len(args) != 2:
+            return tr("Usage: /window [close <id>]")
+        if (no := _may("window")):
+            return no
+        r = selfprotect.ask_gate({"op": "work_close", "id": args[1], "by": _by()}) or {}
+        return tr("✓ Work window {id} closed. Its summary goes to whoever looks after security.", id=args[1]) \
+            if r.get("ok") else tr("That work window was already closed.")
     if cmd == "/actions":   # 0.1.3 (F2): what an account did, by kind; the detail stays on the server
         from arx.modules import actionlog
         return actionlog.chat_text(args[0] if args else None)

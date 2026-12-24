@@ -32,7 +32,7 @@ MAX_ITEMS = 50
 MAX_ACTIONS = 5
 MAX_RESULTS = 20
 MUTE_MAX_H = 24
-ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "share", "lift", "confirm")
+ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "share", "lift", "confirm", "contain", "work_close")
 # mantener o hacer permanente un bloqueo sin plazo endurece: sin código; levantarlo afloja: con código
 NEEDS_CODE = {"undo", "authorize", "mute", "lift"}
 _DECISION_REF = re.compile(r"^[0-9A-Za-z_.:@\-]{1,100}$")   # intrusion:<cuenta>, una IP, IP:puerto o una huella
@@ -43,7 +43,9 @@ _CODE_RE = re.compile(r"[0-9]{6}")   # 0.1.2 (C1): «\d» casa también dígitos
 _REFS = {"undo": re.compile(r"^[^\x00-\x1f\x7f]{1,200}$"), "authorize": re.compile(r"^[0-9A-Za-z_-]{1,40}$"),
          "mute": re.compile(r"^\d{1,2}$"), "block": re.compile(r"^[0-9A-Fa-f.:]{2,45}$"),
          "hold": _DECISION_REF, "permanent": _DECISION_REF, "share": _DECISION_REF, "lift": _DECISION_REF,
-         "confirm": re.compile(r"^[0-9a-f]{6}$")}
+         "confirm": re.compile(r"^[0-9a-f]{6}$"),
+         # 0.1.3 (F5): an account of the server to contain; a work window to close
+         "contain": re.compile(r"^[a-z_][a-z0-9_.-]{0,31}\$?$"), "work_close": re.compile(r"^[0-9a-f]{8}$")}
 
 
 def valid_ref(action: str, ref: str) -> bool:
@@ -99,6 +101,49 @@ def _hardening() -> int | None:
     return _score[1]
 
 
+_users_cache: list = [0.0, []]
+USERS_EVERY_S = 600
+USERS_MAX = 50
+
+
+def _users() -> list[dict]:
+    """0.1.3 (F5): the accounts that can log in or act, with their level and signals (the inventory reads sudo of every
+    account: as much as once every 10 min)."""
+    if _users_cache[0] and time.monotonic() - _users_cache[0] < USERS_EVERY_S:
+        return _users_cache[1]
+    try:
+        from arx.modules import users
+        accts = [a for a in users.inventory(users.context(), note=False) if a["level"] >= 1 or a["signals"]]
+        _users_cache[1] = [{"name": _txt(a["name"], 32), "level": int(a["level"]), "level_name": _txt(a["level_name"], 20),
+                            "phrase": _txt(a["phrase"], 160), "because": _txt(a["because"], 200),
+                            "signals": [_txt(s.get("text"), 200) for s in a["signals"][:3]]}
+                           for a in accts[:USERS_MAX]]
+    except Exception:  # noqa: BLE001 - without the inventory, the rest of the summary
+        _users_cache[1] = []
+    _users_cache[0] = time.monotonic()
+    return _users_cache[1]
+
+
+def _windows() -> list[dict]:
+    """0.1.3 (F5): the work windows of the last day, with what each one proposes and what was said at once."""
+    try:
+        from arx.modules import selfprotect, workwin
+        ws = (selfprotect.ask_gate({"op": "work_list"}, limit=1 << 18) or {}).get("windows") or []
+        rec = workwin.load_state()
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for w in ws[:20]:
+        items = ((rec.get(str(w.get("id"))) or {}).get("items") or {}).values()
+        n = {c: sum(1 for i in items if i.get("cls") == c and not i.get("accepted")) for c in "ABC"}
+        out.append({"id": _txt(w.get("id"), 8), "account": _txt(w.get("account"), 32),
+                    "since": int(float(w.get("since") or 0)), "until": int(float(w.get("until") or 0)),
+                    "reason": _txt(w.get("reason"), 200), "closed_by": _txt(w.get("closed_by"), 40),
+                    "signals": [_txt(x, 30) for x in ((rec.get(str(w.get("id"))) or {}).get("signals") or [])][:3],
+                    "proposed": n["C"], "dangerous": n["B"], "attack": n["A"]})
+    return out
+
+
 def summary(url: str, cfg: dict | None = None) -> dict:
     """El resumen para esa consola. Nunca lanza: lo que no se pueda leer, falta."""
     from arx import __version__
@@ -128,6 +173,8 @@ def summary(url: str, cfg: dict | None = None) -> dict:
     except Exception:  # noqa: BLE001
         pass
     s["sensors"] = _sensors()
+    s["users"] = _users()
+    s["windows"] = _windows()
     try:   # 0.1.2 (01-M2): lo que espera una confirmación (lo pedido por otro canal se confirma desde aquí)
         from arx.modules import confirm
         s["loosen"] = "confirm" if confirm.needed(cfg) else "code"
@@ -232,6 +279,14 @@ def _do(action: str, ref: str) -> tuple[bool, str]:
         return response.decide_blocks(ref, "shared", _by())
     if action == "lift":
         return response.lift_blocks(ref, _by())
+    if action == "contain":   # 0.1.3 (F5): the default items of the plan, as from the chat
+        from arx.modules import contain
+        return True, contain.telegram(ref, "console", _by(), config.load_config())
+    if action == "work_close":   # closing it only hardens
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "work_close", "id": ref, "by": _by()}) or {}
+        return bool(r.get("ok")), (tr("✓ Work window {id} closed. Its summary goes to whoever looks after security.",
+                                      id=ref) if r.get("ok") else tr("That work window was already closed."))
     return False, tr("Unknown action.")
 
 
@@ -304,6 +359,19 @@ def _one(url: str, a: dict, on: bool, cfg: dict | None) -> dict:
             why = _check_code(code, str(entry.get("perm") or "decide")) if _CODE_RE.fullmatch(code) \
                 else tr("This needs your 6-digit code.")
             ok, msg = (False, why) if why else confirm.run(ref, via="console", by=_by())
+        return {"ok": bool(ok), "msg": _txt(msg, 400)}
+    if action == "contain":   # 0.1.3 (F5): it hardens, but always with the code of whoever does it (decision 4)
+        why = _check_code(code, "decide") if _CODE_RE.fullmatch(code) else tr("This needs your 6-digit code.")
+        if why:
+            return _refused(action, ref, why)
+        ok, msg = _do(action, ref)
+        _tell(url, action, ref, ok)
+        return {"ok": bool(ok), "msg": _txt(msg, 800)}
+    if action == "work_close":
+        why = _check_code(None, "window")
+        if why:
+            return _refused(action, ref, why)
+        ok, msg = _do(action, ref)
         return {"ok": bool(ok), "msg": _txt(msg, 400)}
     if action in NEEDS_CODE and confirm.needed(cfg):
         # 0.1.2 (01-M2 y 01-M4): lo que afloja, pedido desde la consola, es una petición que se confirma por otro

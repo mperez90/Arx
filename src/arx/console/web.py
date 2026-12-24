@@ -39,7 +39,7 @@ CONN_TIMEOUT_S = 20
 PAGE = 100
 TAIL_BYTES = 4 * 1024 * 1024
 SEVS = ("info", "low", "med", "high", "crit")
-ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "lift", "confirm")
+ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "lift", "confirm", "contain", "work_close")
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/static/app.css": ("app.css", "text/css; charset=utf-8")}
@@ -225,6 +225,20 @@ class Console:
             "results": [{k: _txt(r.get(k), 400) for k in ("id", "msg", "at")} | {"ok": bool(r.get("ok"))}
                         for r in (a.get("console_results") or [])[-20:]],
             "queued": len(a.get("console_queue") or []),
+            # 0.1.3 (F5): the accounts and the work windows of that server
+            "users": [{"name": _txt(u.get("name"), 32), "level": u.get("level") if u.get("level") in (0, 1, 2, 3, 4) else 0,
+                       "level_name": _txt(u.get("level_name"), 20), "phrase": _txt(u.get("phrase"), 160),
+                       "because": _txt(u.get("because"), 200),
+                       "signals": [_txt(x, 200) for x in _l(u.get("signals"))[:3]]}
+                      for u in _l(cs.get("users"))[:50] if isinstance(u, dict)],
+            "windows": [{"id": _txt(w.get("id"), 8), "account": _txt(w.get("account"), 32),
+                         "until": w.get("until") if isinstance(w.get("until"), int) else 0,
+                         "since": w.get("since") if isinstance(w.get("since"), int) else 0,
+                         "reason": _txt(w.get("reason"), 200), "closed_by": _txt(w.get("closed_by"), 40),
+                         "signals": [_txt(x, 30) for x in _l(w.get("signals"))[:3]],
+                         **{k: w.get(k) if isinstance(w.get(k), int) and 0 <= w[k] < 10000 else 0
+                            for k in ("proposed", "dangerous", "attack")}}
+                        for w in _l(cs.get("windows"))[:20] if isinstance(w, dict)],
         }
 
     def incidents(self, aid: str, before: int | None, sev: str | None, kind: str | None) -> dict | None:

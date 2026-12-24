@@ -1349,7 +1349,8 @@ def telegram(name: str, code: str | None, by: str, cfg: dict | None = None, not_
     """`/contain <account>`: the plan; with the code (checked by the caller), the default items applied. Who asks is
     the Arx account bound to the chat, as the server knows it: its own accounts are said and never by default; if Arx
     knows none, it asks (`notmine` says that one is not)."""
-    account = by.partition(":")[2] if by.startswith("telegram:") else (None if by == "telegram" else by)
+    account = by.partition(":")[2] if by.startswith(("telegram:", "console:")) else (
+        None if by in ("telegram", "console") else by)
     me = chat_requester(account)
     pl = plan(name, cfg, me=me)
     if pl.get("refusal"):

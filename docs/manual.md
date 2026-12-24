@@ -4577,6 +4577,10 @@ manual use.
 | `/confirm <id> <code>` | `/confirmar` | confirm what was asked from the console |
 | `/actions [<account>]` | `/acciones` | what an account did in the last 7 days, by kind (the detail stays on the server: `arx users actions`) |
 | `/contain <account> [<code>]` | `/contener` | what containing it would do; with the code, do it (section 5.1.5) |
+| `/users` | `/usuarios` | the accounts by level, those that can log in or act (section 5.1.3) |
+| `/user <account>` | `/usuario` | its card: level and why, signals, what gives it that level |
+| `/explain <account>` | `/explicar` | in plain words, with a recommendation (with your AI: `arx users explain`) |
+| `/window [close <id>]` | `/ventana [cerrar <id>]` | the work windows open now; closing one only hardens (section 7.12) |
 | `/help` | `/ayuda` | the list |
 
 **Exit codes.** 0 when the command did what was asked; 1 when it could not, or the answer is

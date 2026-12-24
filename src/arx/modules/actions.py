@@ -35,7 +35,8 @@ from arx.i18n import tr
 
 TOKEN_TTL_S = 15 * 60
 MAX_TOKENS = 500
-LOOSEN = {"undo", "normal", "unlock", "recover", "lift", "confirm"}   # confirm: 0.1.2 (01-M2)
+LOOSEN = {"undo", "normal", "unlock", "recover", "lift", "confirm", "window_accept"}   # confirm: 0.1.2 (01-M2)
+READ_ONLY = frozenset({"user_card", "window_list"})   # 0.1.3 (F5): they only show, with the read permission
 # Pendientes cuya ejecución solo endurece: bloquear un origen o un puerto nuevo (el de SSH y las IP intocables los
 # protege response.protected_reason) o quitar SUID/SGID/capacidades a un fichero NUEVO. Todo lo demás pide código:
 # restaurar desde el vault (revisión de seguridad de la fase 5: devolvía a authorized_keys la llave que acababas de
@@ -43,7 +44,8 @@ LOOSEN = {"undo", "normal", "unlock", "recover", "lift", "confirm"}   # confirm:
 AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
                                "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
 ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover", "hold", "permanent", "share",
-           "lift", "pending_undo", "pending_choose", "remote_cancel", "confirm", "contain", "work_close")
+           "lift", "pending_undo", "pending_choose", "remote_cancel", "confirm", "contain", "work_close",
+           "user_card", "window_list", "window_accept")
 # 0.1.3 (F3, decision 4): the alerts about an account that can take a server carry «contain the account», always with
 # the second factor of whoever presses it
 CONTAIN_OFFER = frozenset({"account_level_changed", "account_new_powerful", "work_window_opened"})
@@ -71,7 +73,9 @@ def label(action: str) -> str:
             "share": tr("📣 Ban and warn the network"),
             "lift": tr("↩ Lift the block"), "pending_undo": tr("↩ Undo the AI's decision"),
             "pending_choose": tr("Choose another option"), "remote_cancel": tr("✋ Cancel it"),
-            "contain": tr("🧱 Contain the account"), "work_close": tr("✋ Close the window")}[action]
+            "contain": tr("🧱 Contain the account"), "work_close": tr("✋ Close the window"),
+            "user_card": tr("👤 See its card"), "window_list": tr("📋 See the list"),
+            "window_accept": tr("✓ Accept all of the list")}[action]
 
 
 def _blockable_ip(ip) -> str | None:
@@ -147,6 +151,15 @@ def offers(finding: dict, outcome: dict) -> list[dict]:
         out.insert(0, {"action": "contain", "ref": user, **ctx})
     if finding.get("kind") == "work_window_opened" and t.get("window"):   # closing it only hardens: no code
         out.insert(1, {"action": "work_close", "ref": str(t["window"]), **ctx})
+    if user and finding.get("kind") in CONTAIN_OFFER | {"account_new"}:   # 0.1.3 (F5): its card, to read
+        out.append({"action": "user_card", "ref": user, **ctx})
+    if finding.get("kind") == "work_window_closed" and t.get("window"):   # what it proposes: see it, then accept
+        from arx.modules import workwin
+        items, witness = workwin.review_list(str(t["window"]))
+        if items:
+            out.append({"action": "window_list", "ref": str(t["window"]), **ctx})
+        if any(i.get("cls") == "C" for _fp, i in items):
+            out.append({"action": "window_accept", "ref": f"{t['window']}:{witness}", **ctx})
     if fp and finding.get("sev") in ("high", "crit"):
         out.append({"action": "keep", "ref": fp, "bfp": finding.get("bfp"), **ctx})
     return out
@@ -195,6 +208,8 @@ def needs_code(entry: dict) -> bool:
 def perm_for(entry: dict) -> str:
     """rc14: el permiso de cuenta que pide ese botón. Lo que pide código afloja (decide); el resto endurece (operate).
     0.1.2: confirmar una petición de otro canal pide el permiso de esa petición (pausar es «maintain»)."""
+    if entry.get("action") in READ_ONLY:
+        return "read"
     if entry.get("action") == "confirm":
         from arx import accounts
         return entry.get("perm") if entry.get("perm") in accounts.PERMS else "decide"
@@ -217,6 +232,10 @@ def describe(entry: dict) -> str:
             "confirm": tr("confirm what was asked through another channel ({ref})", ref=entry.get("ref")),
             "contain": tr("contain the account {user}", user=entry.get("ref")),
             "work_close": tr("close the work window {ref}", ref=entry.get("ref")),
+            "user_card": tr("see the card of {user}", user=entry.get("ref")),
+            "window_list": tr("see what the window {ref} proposes", ref=entry.get("ref")),
+            "window_accept": tr("accept all that the window {ref} proposes, in the list that was seen",
+                                ref=str(entry.get("ref") or "").partition(":")[0]),
             "pending_choose": tr("choose «{opt}» instead", opt=str(entry.get("text") or entry.get("ref")))}.get(
                 entry.get("action"),
                                                                              str(entry.get("action") or "?"))
@@ -302,6 +321,16 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
     if action == "contain":   # 0.1.3: the code was checked by whoever called (needs_code); the default items applied
         from arx.modules import contain
         return True, contain.telegram(ref, "button", by, config.load_config())
+    if action == "user_card":
+        from arx.modules import users
+        return True, users.chat_user(ref)
+    if action == "window_list":
+        from arx.modules import workwin
+        return True, workwin.chat_review(ref)
+    if action == "window_accept":   # loosens: it comes here once the request was confirmed from somewhere else
+        from arx.modules import workwin
+        wid, _, witness = ref.partition(":")
+        return workwin.accept_all(wid, witness, by)
     if action == "work_close":   # 0.1.3: the gate closes it for the guardian (it only hardens)
         from arx.modules import selfprotect
         r = selfprotect.ask_gate({"op": "work_close", "id": ref, "by": by}) or {}

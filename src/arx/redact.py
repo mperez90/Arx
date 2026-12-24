@@ -1498,6 +1498,22 @@ def scrub_free(text):
     return text
 
 
+_CHAT_ADDR = re.compile(r"(?<![\w.:])(?:\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,3})?|[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}"
+                        r"(?:/\d{1,3})?)(?![\w.:])")
+_CHAT_PATH = re.compile(r"(?<![\w~/])(?:~/|/)(?:[\w.@+-]+/)*[\w.@+-]+/?")
+_CHAT_KEY = re.compile(r"\b(?:SHA256|MD5):[A-Za-z0-9+/=:]{8,}")
+
+
+def for_chat(text) -> str:
+    """0.1.3 (F5): what a chat may say about the server: no address, no path and no key fingerprint (a chat is not the
+    server; the detail stays there), and nothing that is not printable."""
+    t = printable(text)
+    t = _CHAT_KEY.sub(tr("‹key›"), t)
+    t = _CHAT_ADDR.sub(lambda m: tr("‹address›") if "." in m.group(0) or "::" in m.group(0)
+                       or m.group(0).count(":") >= 5 else m.group(0), t)   # 10:30:00 is a time
+    return _CHAT_PATH.sub(tr("‹path›"), t)
+
+
 def printable(text) -> str:
     """Datos del host (rutas, usuarios, salidas de sensores) → texto seguro de mostrar.
 

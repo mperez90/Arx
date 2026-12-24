@@ -3646,3 +3646,78 @@ def explain_cli(name: str, ai: bool = True, as_json: bool = False) -> int:
         print(tr("\n  Facts it relied on: {ids} (see them with  arx users explain {name} --json)",
                  ids=", ".join(ex["evidence_used"]), name=printable(name)))
     return 0
+
+
+# ── 0.1.3 (F5): the accounts in the chat (never a path, an address or a key: the detail stays on the server) ──────
+CHAT_USERS_MAX = 25
+
+
+def _chat_line(a: dict) -> str:
+    from arx.redact import for_chat
+    line = tr("· {name} · {level} — {phrase}", name=a["name"], level=a["level_name"], phrase=a["phrase"].rstrip("."))
+    if a["signals"]:
+        line += " · ⚠ " + tr("{n} signal(s)", n=len(a["signals"]))
+    return for_chat(line)
+
+
+def chat_users(ctx: dict | None = None) -> str:
+    """`/users`: how many accounts of each level and those that can log in or act, one line each."""
+    ctx = ctx or context(related=_related_from_last())
+    accts = inventory(ctx, note=False)
+    c = counts(accts)
+    lines = [tr("▸ Arx: accounts and permissions ({n} accounts)", n=len(accts)),
+             "  " + " · ".join(f"{level_name(lv)} {c[lv]}" for lv in LEVELS)]
+    shown = [a for a in accts if a["level"] >= 1 or a["signals"]]
+    lines += [_chat_line(a) for a in shown[:CHAT_USERS_MAX]]
+    if len(shown) > CHAT_USERS_MAX:
+        lines.append(tr("  … and {n} more: arx users on the server", n=len(shown) - CHAT_USERS_MAX))
+    if len(accts) > len(shown):
+        lines.append(tr("  {n} account(s) cannot log in or act", n=len(accts) - len(shown)))
+    lines.append(tr("One account:  /user <account>"))
+    return "\n".join(lines)
+
+
+def _find(name: str, ctx: dict) -> dict | None:
+    if not any(x["name"] == name for x in ctx["accounts"]):
+        return None
+    return next((x for x in inventory(ctx, note=False) if x["name"] == name), None)
+
+
+def chat_user(name: str, ctx: dict | None = None) -> str:
+    """`/user <account>` and «See its card»: its level and why, its signals, what gives it that level and what the log
+    has of it."""
+    from arx.redact import for_chat
+    ctx = ctx or context(related=_related_from_last())
+    a = _find(name, ctx)
+    if a is None:
+        return tr("There is no account {name} on this server. See them all with:  /users", name=for_chat(name))
+    lines = [for_chat(tr("▸ {name} · {level} — \"{phrase}\", because {because}.", name=a["name"],
+                         level=a["level_name"], phrase=a["phrase"].rstrip("."), because=a["because"]))]
+    for s in a["signals"][:6]:
+        lines.append("  ⚠ " + for_chat(s["text"]))
+    if len(a["paths"]) > 1:
+        lines.append(tr("What gives it that level:"))
+        lines += ["  · " + for_chat(f"[{level_name(p['level'])}] {p['text']}") for p in a["paths"][:4]]
+    rec = recorded_line(a["name"])
+    if rec:
+        lines.append(for_chat(rec.split(" · arx users actions")[0]))
+    lines.append(tr("/actions {name} · /explain {name} · /contain {name}", name=for_chat(a["name"])))
+    return "\n".join(lines)
+
+
+def chat_explain(name: str, ctx: dict | None = None) -> str:
+    """`/explain <account>`: the summary, what does not fit and the recommendation, in plain words (Arx's template: the
+    explanation of your AI, which takes its time, on the server)."""
+    from arx.redact import for_chat
+    ctx = ctx or context(related=_related_from_last())
+    a = _find(name, ctx)
+    if a is None:
+        return tr("There is no account {name} on this server. See them all with:  /users", name=for_chat(name))
+    ex = explain_template(a, ctx)
+    lines = [for_chat(ex["summary"])]
+    if ex["does_not_fit"]:
+        lines.append(tr("What does not fit:"))
+        lines += ["  · " + for_chat(t) for t in ex["does_not_fit"][:5]]
+    lines.append(tr("Recommendation: {r}", r=for_chat(ex["recommendation"])))
+    lines.append(tr("With your AI, on the server:  sudo arx users explain {name}", name=for_chat(a["name"])))
+    return "\n".join(lines)

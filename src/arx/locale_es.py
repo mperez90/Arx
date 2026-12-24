@@ -7818,8 +7818,8 @@ ES = {
         'se escribió una pausa de mantenimiento en pause.json sin una cuenta de Arx ({by}, hasta las {t} UTC): Arx no hace caso y sigue actuando',
     '🚨 Arx: someone wrote a maintenance pause by hand, without an Arx account. Arx ignores it and keeps acting. A pause is started with  sudo arx pause  (an account with «maintain»).':
         '🚨 Arx: alguien escribió a mano una pausa de mantenimiento, sin una cuenta de Arx. Arx no hace caso y sigue actuando. Una pausa se empieza con  sudo arx pause  (una cuenta con «maintain»).',
-    'Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n/contain <account>: what containing it would do · /contain <account> <code>: do it\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
-        'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/acciones [cuenta]: lo que hizo una cuenta\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\n/contener <cuenta> — lo que haría contenerla · /contener <cuenta> <código> — hacerlo\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
+    'Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n/users · /user <account> · /explain <account> · /window [close <id>]\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n/contain <account>: what containing it would do · /contain <account> <code>: do it\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
+        'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/acciones [cuenta]: lo que hizo una cuenta\n/usuarios · /usuario <cuenta> · /explicar <cuenta> · /ventana [cerrar <id>]\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\n/contener <cuenta> — lo que haría contenerla · /contener <cuenta> <código> — hacerlo\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
     'a channel acts as a dedicated subadmin account with just the permissions it needs, never as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide':
         'un canal actúa como una cuenta de subadmin dedicada, con los permisos justos, nunca como el superadmin ni un admin (sus códigos no se teclean en un chat). Crea una:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide',
     'This needs root:  sudo arx confirm …':
@@ -13772,4 +13772,68 @@ ES = {
         'acabó su sesión',
     'the codes of its Arx account were taken back':
         'se retiraron los códigos de su cuenta de Arx',
+    '‹address›':
+        '‹dirección›',
+    '‹path›':
+        '‹ruta›',
+    '‹key›':
+        '‹llave›',
+    '· {name} · {level} — {phrase}':
+        '· {name} · {level} — {phrase}',
+    '▸ Arx: accounts and permissions ({n} accounts)':
+        '▸ Arx: cuentas y permisos ({n} cuentas)',
+    'One account:  /user <account>':
+        'Una cuenta:  /usuario <cuenta>',
+    'There is no account {name} on this server. See them all with:  /users':
+        'No hay ninguna cuenta {name} en este servidor. Míralas todas con:  /usuarios',
+    '/actions {name} · /explain {name} · /contain {name}':
+        '/acciones {name} · /explicar {name} · /contener {name}',
+    'Recommendation: {r}':
+        'Recomendación: {r}',
+    'With your AI, on the server:  sudo arx users explain {name}':
+        'Con tu IA, en el servidor:  sudo arx users explain {name}',
+    '{n} signal(s)':
+        '{n} señal(es)',
+    '  … and {n} more: arx users on the server':
+        '  … y {n} más: arx users en el servidor',
+    '  {n} account(s) cannot log in or act':
+        '  {n} cuenta(s) no pueden entrar ni actuar',
+    '▸ {name} · {level} — "{phrase}", because {because}.':
+        '▸ {name} · {level} — «{phrase}», porque {because}.',
+    'What gives it that level:':
+        'Lo que le da ese nivel:',
+    'What does not fit:':
+        'Lo que no encaja:',
+    'Usage: {cmd} <account>':
+        'Uso: {cmd} <cuenta>',
+    'Usage: /window [close <id>]':
+        'Uso: /ventana [cerrar <id>]',
+    '👤 See its card':
+        '👤 Ver su ficha',
+    '📋 See the list':
+        '📋 Ver la lista',
+    '✓ Accept all of the list':
+        '✓ Aceptar todo lo de la lista',
+    'see the card of {user}':
+        'ver la ficha de {user}',
+    'see what the window {ref} proposes':
+        'ver lo que propone la ventana {ref}',
+    'accept all that the window {ref} proposes, in the list that was seen':
+        'aceptar todo lo que propone la ventana {ref}, en la lista que se vio',
+    '▸ Arx: work windows open now ({n})':
+        '▸ Arx: ventanas de trabajo abiertas ahora ({n})',
+    'Close one:  /window close <id>':
+        'Cerrar una:  /ventana cerrar <id>',
+    'Nothing left to review in the window {id}.':
+        'No queda nada que revisar en la ventana {id}.',
+    '▸ Window {id}: {n} to review (witness {w})':
+        '▸ Ventana {id}: {n} por revisar (testigo {w})',
+    'The detail and one by one, on the server:  sudo arx window review {id}':
+        'El detalle y uno a uno, en el servidor:  sudo arx window review {id}',
+    'Accepted {n} of {m} proposed in the window {id}; the rest follows its own path.':
+        'Aceptado {n} de {m} propuesto(s) en la ventana {id}; lo demás sigue su propio camino.',
+    'The list changed since it was seen: nothing was accepted. Look at it again.':
+        'La lista cambió desde que se vio: no se aceptó nada. Mírala otra vez.',
+    '· {id} · {account} · until {until} UTC · {reason} · scope: {scope}':
+        '· {id} · {account} · hasta las {until} UTC · {reason} · alcance: {scope}',
 }

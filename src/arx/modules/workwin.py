@@ -743,3 +743,52 @@ def _accept(wid: str, numbers: str, witness: str | None) -> int:
                 ((d.get(wid) or {}).get("items") or {}).get(fp, {})["accepted"] = who
         _update(put)
     return 0 if done else 1
+
+
+# ── 0.1.3 (F5): the windows in the chat ──────────────────────────────────────
+def chat_windows(now: float | None = None) -> str:
+    """`/window`: the work windows open now, one line each."""
+    from arx.redact import for_chat
+    now = time.time() if now is None else now
+    ws = [w for w in (_ask({"op": "work_list"}) or {}).get("windows") or [] if float(w.get("until") or 0) > now]
+    if not ws:
+        return tr("No work window is open.")
+    lines = [tr("▸ Arx: work windows open now ({n})", n=len(ws))]
+    for w in ws:
+        lines.append(for_chat(tr("· {id} · {account} · until {until} UTC · {reason} · scope: {scope}", id=w.get("id"),
+                                 account=w.get("account"), until=_clock(float(w.get("until") or 0)),
+                                 reason=w.get("reason") or "", scope=_scope_text(w.get("scope") or {}))))
+    lines.append(tr("Close one:  /window close <id>"))
+    return "\n".join(lines)
+
+
+def chat_review(wid: str) -> str:
+    """«See the list»: what a window proposes and what was said at once, by kind and numbered as on the server, with
+    the witness of that exact list (accepting all of it is a request, confirmed from somewhere else)."""
+    from arx.redact import for_chat
+    items, witness = review_list(wid)
+    if not items:
+        return tr("Nothing left to review in the window {id}.", id=for_chat(wid))
+    lines = [tr("▸ Window {id}: {n} to review (witness {w})", id=for_chat(wid), n=len(items), w=witness)]
+    for n, (_fp, i) in enumerate(items[:30], 1):
+        mark = tr("proposed") if i.get("cls") == "C" else tr("dangerous: only one by one")
+        lines.append(f"  {n}. [{mark}] " + for_chat(str(i.get("kind") or "?")) + f" ({i.get('sev') or '?'})")
+    lines.append(tr("The detail and one by one, on the server:  sudo arx window review {id}", id=for_chat(wid)))
+    return "\n".join(lines)
+
+
+def accept_all(wid: str, witness: str, by: str) -> tuple[bool, str]:
+    """All that is proposed (C) in the exact list someone saw, accepted the way it always is, by `by`."""
+    from arx.modules import response
+    items, now_witness = review_list(wid)
+    if witness != now_witness:
+        return False, tr("The list changed since it was seen: nothing was accepted. Look at it again.")
+    chosen = [(fp, i) for fp, i in items if i.get("cls") == "C"]
+    done = [fp for fp, _i in chosen if response.accept(fp, by=by)]
+    if done:
+        def put(d):
+            for fp in done:
+                ((d.get(wid) or {}).get("items") or {}).get(fp, {})["accepted"] = by
+        _update(put)
+    return bool(done), tr("Accepted {n} of {m} proposed in the window {id}; the rest follows its own path.",
+                          n=len(done), m=len(chosen), id=wid)
