@@ -159,6 +159,14 @@ class Reading(Host):
                          [("fs.protected_fifos", "2"), ("fs.protected_hardlinks", "0"), ("fs.protected_symlinks", "0")])
         self.assertEqual(sysctls.values("kernel.*=0"), sorted((k, "0") for k in sysctls.watched() if k.count(".") == 1 and k.startswith("kernel.")))
         self.assertEqual(sysctls.values("*=0\nkernel.yama.*=0\nkernel.yama.*=1"), [("kernel.yama.ptrace_scope", "1")])
+        self.conf("etc/1.conf", "kernel.yama.*=0")
+        self.conf("etc/2.conf", "kernel.y*.*=2")
+        last = self.conf("etc/3.conf", "kernel.yama.*=1")                                     # de todos, el último
+        self.assertEqual(sysctls.at_boot(), {"kernel.yama.ptrace_scope": ("1", last)})
+
+    def test_a_name_with_dots_goes_with_slashes(self):
+        self.assertEqual([sysctls.norm(n) for n in ("net/ipv4/conf/eth0.1/x", "net.ipv4.conf.eth0/1.x", " vm ", "a/b")],
+                         ["net.ipv4.conf.eth0.1.x", "net.ipv4.conf.eth0/1.x", "vm", "a.b"])
 
     def test_which_file_wins(self):
         self.conf("usr/50-a.conf", "kernel.pid_max=1\nkernel.dmesg_restrict=1\nfs.suid_dumpable=2")
@@ -205,6 +213,13 @@ class NextBoot(Host):
             with self.subTest(text):
                 got = self.change(text)
                 self.assertEqual(got and got.sev, sev)
+
+    def test_what_is_already_like_that_is_not_left_weaker(self):
+        self.now({"fs.fanotify.max_user_groups": 10, "kernel.kptr_restrict": 2, "kernel.modprobe": "/tmp/x"})
+        for key, value in (("fs.fanotify.max_user_groups", "20"), ("fs.fanotify.max_user_groups", "10"), ("kernel.kptr_restrict", "1"),
+                           ("kernel.modprobe", "/tmp/x")):
+            self.assertIsNone(sysctls.weaker(key, value), (key, value))
+        self.assertEqual((sysctls.weaker("fs.fanotify.max_user_groups", "9") or "")[0:2], ("high", "10"))
 
     def test_the_text_says_what_and_from_what(self):
         self.assertEqual(self.change("kernel.yama.ptrace_scope = 0").summary,
@@ -255,7 +270,8 @@ class KernelLine(Host):
     def test_what_leaves_out_what_arx_uses(self):
         base = 'GRUB_CMDLINE_LINUX="ro"'
         for extra, want in (("lsm=landlock,yama,apparmor", "crit"), ("lsm=yama,bpf", "crit"), ("lsm=landlock,yama,bpf", "high"),
-                            ("lsm=landlock,lockdown,bpf_x", "crit"), ("sysctl.kernel.yama.ptrace_scope=0", "crit"), ("sysctl/kernel/yama/ptrace_scope=0", "crit"),
+                            ("lsm=landlock,lockdown,bpf_x", "crit"), ("lsm=landlock,bpf lsm=yama", "crit"),      # vale la última
+                            ("lsm=yama lsm=landlock,yama,bpf", "high"), ("sysctl.kernel.yama.ptrace_scope=0", "crit"), ("sysctl/kernel/yama/ptrace_scope=0", "crit"),
                             ("sysctl.fs.fanotify.max_user_groups=1", "crit"), ("sysctl.kernel.yama.ptrace_scope=2", "high"), ("sysctl.vm.swappiness=0", "high"),
                             ("init=/bin/sh", "crit"), ("preempt=full", "high")):
             for line in (f'GRUB_CMDLINE_LINUX="ro {extra}"', f'GRUB_CMDLINE_LINUX="{extra} ro"'):

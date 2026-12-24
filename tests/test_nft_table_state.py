@@ -98,7 +98,7 @@ class Same(Tables):
         self.do("add rule inet arx input ip saddr 192.0.2.7 drop", "add rule inet arx input counter",
                 "add chain inet arx mira", "add rule inet arx mira tcp dport 1 return", "add rule inet arx output jump mira",
                 "add chain inet arx suelta", "add rule inet arx suelta accept",
-                "add table inet otra", "add chain inet otra input { type filter hook input priority 0; policy accept; }",
+                "add rule inet arx input meta nftrace set 1", "add table inet otra", "add chain inet otra input { type filter hook input priority 0; policy accept; }",
                 "add rule inet otra input accept", "delete set inet arx tarpit4",
                 "add set inet arx tarpit4 { type ipv4_addr; flags dynamic, timeout; }")
         self.assertEqual(tablestate.look(), ())
@@ -110,6 +110,10 @@ class Same(Tables):
         self.do(f"insert rule inet arx output {' '.join(confinement.ssh_live_rule(3, [22, 2222]))}")
         self.assertEqual(tablestate.look(), ())
         self.assertEqual(tablestate._state()["ports"], [[22, 2222]])
+        for port in range(1, tablestate.PORTS_MAX + 1):
+            tablestate.pinned([port])
+        self.assertEqual(tablestate._state()["ports"], [[p] for p in range(1, tablestate.PORTS_MAX + 1)])
+        tablestate.pinned([2222, 22])
         self.do(f"insert rule inet arx output {' '.join(confinement.ssh_live_rule(3, [1, 65535]))}")
         self.assertEqual([d[:2] for d in tablestate.look()], [("passes", "output")])
 
@@ -123,6 +127,14 @@ class Same(Tables):
             self.assertFalse(tablestate._of_before(does(8).replace("cc", "cd"), [does(7)]))
             self.assertFalse(tablestate._of_before(does(8) + " dd", [does(7)]))
             self.assertFalse(tablestate._of_before(does(8), []))
+        self.whole()
+        self.do("insert rule inet arx output ip daddr 192.0.2.5 accept")
+        for of_before, want in ((True, ()), (False, ("passes",))):
+            self.k.touched()
+            asked = []
+            with mock.patch.object(tablestate, "_of_before", lambda does, mine: asked.append(mine) or of_before):
+                self.assertEqual(tuple(d.what for d in tablestate.look()), want)
+            self.assertEqual([len(mine) for mine in asked], [len(self.k.rules("output")) - 1])     # con las de su cadena
 
     def test_without_a_table_or_without_an_answer(self):
         self.k.tables.clear()
@@ -132,6 +144,15 @@ class Same(Tables):
         self.assertIsNone(tablestate.look())
         self.assertIsNone(tablestate.check())
         self.assertEqual(self.k.tables, {})
+
+    def test_without_knowing_how_arx_s_own_way_out_looks_one_like_it_is_not_judged(self):
+        self.whole()
+        real = tablestate._piece
+        with mock.patch.object(tablestate, "_piece", lambda lines, sig: None if any("socket mark" in ln for ln in lines) else real(lines, sig)):
+            self.k.touched()
+            self.assertEqual(tablestate.look(), ())
+            self.do("insert rule inet arx output ip daddr 192.0.2.5 accept")
+            self.assertEqual([d.what for d in tablestate.look()], ["passes"])
 
     def test_a_piece_this_kernel_does_not_take_is_not_missed(self):
         real = nftrules._load
@@ -167,7 +188,8 @@ class Another(Tables):
                 self.assertEqual(self.saved("block_ipv6"), ["2001:db8::1 timeout 5m", "2001:db8::2"])
                 self.assertEqual(nft.tracking_epoch(), epoch + 1)      # los sensores ponen lo suyo otra vez
                 self.assertEqual((nft._tracking["ok_until"], nft._kernel_verified["gen"]), (0.0, None))
-                self.assertEqual(self.k.rules("input")[0][1], f'socket cgroupv2 level 2 "{OWN}" socket mark 0x{selfnet.OWN_MARK:08x} accept')
+                own = [ln for ln in tablestate._lines(selfnet.mark_rules("", OWN)) if ln.startswith("insert rule inet arx input ")]
+                self.assertEqual("insert rule inet arx input " + self.k.rules("input")[0][1], own[-1])
 
     def test_what_a_confined_service_needs_goes_back_with_it(self):
         self.lay("confine")
@@ -322,7 +344,7 @@ class When(Tables):
         with mock.patch.object(nftrules, "_load", lambda t: tried.append(1) if "delete table inet arx\n" in t else load(t)):
             self.assertEqual([d.what for d in tablestate.check()["left"]], ["passes"])
             (f,) = tablestate.findings()
-            self.assertIn("no se pudo reponer", f["detail"])
+            self.assertIn("sin reponer: no se ha podido", f["detail"])
             self.assertTrue(f["fp_key"].endswith(", pending"))
             n = len(tried)
             self.assertIsNone(tablestate.check())

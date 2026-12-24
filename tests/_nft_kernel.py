@@ -148,7 +148,8 @@ class Kernel:
             verdict = attr(1, code) + (attr(2, to.encode() + b"\0") if to else b"")
             exprs += expr(b"immediate", attr(1, b"\0\0\0\0") + attr(2 | 0x8000, attr(2 | 0x8000, verdict)))
         for word, name, data in ((" vmap ", b"lookup", attr(3, b"\0\0\0\0")), ("queue", b"queue", b""), ("notrack", b"notrack", b""),
-                                 (" saddr set ", b"payload", attr(5, b"\0\0\0\1")), ("meta mark set", b"meta", attr(3, b"\0\0\0\1"))):
+                                 (" saddr set ", b"payload", attr(5, b"\0\0\0\1")), ("meta mark set", b"meta", attr(3, b"\0\0\0\1")),
+                                 ("meta nftrace set", b"meta", attr(2, b"\0\0\0\x0c") + attr(3, b"\0\0\0\1"))):
             exprs += expr(name, data) if word in f" {does} " else b""
         user = bytes((0, len(mark) + 1)) + mark.encode() + b"\0" if mark else b""
         return (attr(2, chain.encode() + b"\0") if chain else b"") + attr(3, struct.pack("!Q", handle)) + attr(4 | 0x8000, exprs) + \

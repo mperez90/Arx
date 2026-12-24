@@ -139,7 +139,7 @@ def _reached(rules: dict) -> list[tuple[str, nftrules.Rule, bool]]:
         seen.add((chain, first))
         for r in rules.get(chain, ()):
             out.append((chain, r, first))
-            todo += [(to, first and what == "goto") for what, to in r.acts if what in ("jump", "goto")]
+            todo += [(to, False) for what, to in r.acts if what in ("jump", "goto")]     # el `goto` ya cuenta donde está
     return out
 
 
