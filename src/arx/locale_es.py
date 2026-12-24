@@ -3642,8 +3642,7 @@ ES = {
     "needs a window: {why}": "pide una ventana: {why}",
     "Arx is not looking at it yet": "Arx aún no lo está mirando",
     "loaded in this boot; changing it takes a window": "cargado en este arranque; cambiarlo pide una ventana",
-    "loads at boot, once, when it is the distribution's":
-        "se carga al arrancar, una vez, si es el de la distribución",
+    "loads by itself when it is the distribution's": "se carga solo si es el de la distribución",
     "with unlock: accept the crash initramfs and the kdump configuration there are now":
         "con unlock: aceptar el initramfs de volcado y la configuración de kdump que hay ahora",
     "with unlock: a kernel loaded for kexec stays loaded when the window closes":
@@ -3658,12 +3657,14 @@ ES = {
         ". Había una ventana abierta, pero es de otra sesión: solo puede cargar la que la abrió",
     "outside any service": "fuera de cualquier servicio",
     "this kernel's BTF lacks what it needs": "al BTF de este núcleo le falta lo que necesita",
-    "the crash kernel of this boot had already been loaded once and its packages were not updated since; changing it "
-    "takes a window":
-        "el núcleo de volcado de este arranque ya se había cargado una vez y sus paquetes no se han actualizado desde "
-        "entonces; cambiarlo pide una ventana",
-    "the crash kernel (kdump) was unloaded while its package is updated; its service loads it again":
-        "el núcleo de volcado (kdump) se descargó mientras se actualiza su paquete; su servicio lo carga de nuevo",
+    "the crash kernel of this boot had already been loaded; changing it takes a window":
+        "el núcleo de volcado de este arranque ya se había cargado; cambiarlo pide una ventana",
+    "its packages have just changed; Arx checks them against the distribution's signature and then restarts its service":
+        "sus paquetes acaban de cambiar; Arx los comprueba con la firma de la distribución y después reinicia su servicio",
+    "Arx could not verify these packages against the distribution's signature: {what}":
+        "Arx no ha podido comprobar estos paquetes con la firma de la distribución: {what}",
+    "the crash kernel (kdump) was unloaded and its service loaded it again":
+        "el núcleo de volcado (kdump) se descargó y su servicio lo cargó de nuevo",
     "Arx could not finish checking it in time": "a Arx no le dio tiempo a comprobarlo",
     "it ended before Arx finished checking it": "terminó antes de que Arx acabara de comprobarlo",
     "another process was attached to it": "otro proceso estaba enganchado a él",

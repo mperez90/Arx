@@ -1317,8 +1317,10 @@ def _not_its_window(e: dict) -> str:
 def kdump_why(code: str | None, what: str = "") -> str | None:
     """Por qué no se dio por bueno el kdump de la distribución (los códigos de kdumpid)."""
     texts = {
-        "turn": tr("the crash kernel of this boot had already been loaded once and its packages were not updated since; "
-                   "changing it takes a window"),
+        "turn": tr("the crash kernel of this boot had already been loaded; changing it takes a window"),
+        "pending": tr("its packages have just changed; Arx checks them against the distribution's signature and then "
+                      "restarts its service"),
+        "unsigned": tr("Arx could not verify these packages against the distribution's signature: {what}", what=what),
         "late": tr("Arx could not finish checking it in time"),
         "gone": tr("it ended before Arx finished checking it"),
         "traced": tr("another process was attached to it"),
@@ -1359,10 +1361,10 @@ def _kdump_finding(e: dict, who: str) -> dict | None:
                 "fp_key": f"kernel_code_denied|kexec_mem|{e.get('exe') or e.get('comm')}"}
     if e.get("shutdown"):
         return None
-    if e.get("window") == "update":
+    if e.get("window") == "again":
         return {"sev": "info", "kind": "kernel_code_load", "target": target,
-                "detail": tr("the crash kernel (kdump) was unloaded while its package is updated; its service loads it again"),
-                "fp_key": f"kernel_code_unload|update|{int(float(e.get('at') or 0)) // 3600}"}
+                "detail": tr("the crash kernel (kdump) was unloaded and its service loaded it again"),
+                "fp_key": f"kernel_code_unload|again|{int(float(e.get('at') or 0)) // 3600}"}
     return {"sev": "info" if e.get("window") == "open" else "high", "kind": "kernel_code_load", "target": target,
             "detail": tr("{who} unloaded the crash kernel (kdump) from {place}: if the server panics it will not save a "
                          "dump", who=who, place=_place(e)) if e.get("pid") else
@@ -1389,7 +1391,8 @@ def _kexec_finding(e: dict, who: str) -> dict:
         changed = e.get("why_not") in ("initrd", "kernel_changed")
         accept = tr(". If that change is yours, add --kdump to accept the files there are now") \
             if e.get("why_not") in ("initrd", "conf", "state") else ""
-        return {"sev": "crit" if changed else "high", "kind": "kernel_code_denied", "target": target,
+        return {"sev": "crit" if changed else "info" if e.get("why_not") == "pending" else "high",
+                "kind": "kernel_code_denied", "target": target,
                 "detail": tr("the kernel refused {who} loading a crash kernel (kdump) from {place}: {why}; {now}", who=who,
                              place=place, why=why_not, now=now) if why_not else
                 tr("the kernel refused {who} loading a crash kernel (kdump) from {place} with a window that is not "

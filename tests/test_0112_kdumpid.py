@@ -50,7 +50,7 @@ class Gate:
     def __init__(self, box=None, turn=True, window=None):
         self.box, self.turn, self.window = {} if box is None else box, turn, window
         self.events, self.granted, self.dropped, self.done = [], [], [], 0
-        self.loaded_at = 1000.0
+        self.mark, self.restarted, self.unproven = None, [], []
 
     def kdump_box(self):
         return self.box
@@ -61,8 +61,14 @@ class Gate:
     def kdump_turn(self):
         return self.turn
 
-    def kdump_loaded_at(self):
-        return self.loaded_at
+    def kdump_mark(self):
+        return self.mark
+
+    def kdump_restart(self, unit):
+        self.restarted.append(unit)
+
+    def kdump_unproven(self, *a):
+        self.unproven.append(a)
 
     def kdump_window(self):
         return self.window
@@ -73,8 +79,8 @@ class Gate:
     def kdump_drop(self, *a):
         self.dropped.append(a)
 
-    def kdump_done(self):
-        self.done += 1
+    def kdump_done(self, mark):
+        self.done, self.mark = self.done + 1, mark
 
     def kdump_event(self, action, **kw):
         self.events.append({"action": action, **kw})
@@ -227,25 +233,81 @@ class Judged(Case):
         self.gate.window = ("ana", 1000, 7)
         self.assertTrue(self.judge()["window"])
 
-    def test_once_more_after_its_packages_are_updated(self):
-        """El gestor de paquetes reinicia kdump: se comprueba igual, y el núcleo lo deja como con una ventana."""
-        self.gate.turn, asked = False, []
-        for at, ok in ((None, False), (999.0, False), (1000.0, False), (1001.0, True), (time.time() + 60, False)):
-            with mock.patch.object(kd, "installed_at", lambda paths, at=at: asked.append(paths) or at):
-                if ok:
-                    self.assertTrue(self.judge()["window"])
-                    self.unpacked = {"/usr/bin/dash"}
-                    self.refused("maps", "/usr/bin/dash")
-                    self.unpacked = set()
-                    self.assertFalse(self.w.renewed(kd.UPDATING_S))         # hace mucho
-                else:
-                    self.refused("turn")
-        with mock.patch.object(kd, "installed_at", lambda paths: time.time() - 5):
-            self.assertTrue(self.w.renewed(kd.UPDATING_S))
-            self.gate.loaded_at = None
-            self.refused("turn")                                            # no se sabe cuándo cargó
-            self.gate.turn = True
-            self.assertFalse(self.judge()["window"])
+    def test_the_same_one_again(self):
+        """Reiniciar el servicio: si es lo que ya cargó en este arranque, pasa con las mismas comprobaciones."""
+        self.gate.mark, self.gate.turn = self.judge()["mark"], False
+        self.assertTrue(self.judge()["window"])                              # el núcleo lo deja como con una ventana
+        self.unpacked = {"/usr/bin/dash"}
+        self.refused("maps", "/usr/bin/dash")
+        self.unpacked = set()
+        self.links = boot_chain(argv=["/sbin/kexec", "-p", f"--command-line={CMDLINE} quiet", f"--initrd={INITRD}", KERNEL])
+        self.refused("turn")
+        self.links = boot_chain()
+        for f in (self.kernel, self.initrd):
+            was = f.read_bytes()
+            f.write_bytes(b"another")
+            self.gate.box["known"][kd.digest(str(self.initrd))] = {"at": 2}
+            self.refused("turn")
+            f.write_bytes(was)
+        self.assertTrue(self.judge()["window"])
+        self.assertIsNone(self.w.waiting)
+
+    def test_another_one_needs_the_distributions_new_packages(self):
+        """Otra versión que la de la última carga, y comprobada con la firma de la distribución."""
+        ed, sig = {"kdump-tools": "1", "kexec-tools": "1"}, [True]
+        self.patch(kd, "edition", lambda: ed)
+        self.patch(kd, "signed", lambda pkgs: sig[0])
+        first = self.judge()["mark"]
+        self.gate.mark, self.gate.turn = first, False
+        self.initrd.write_bytes(b"the new one")
+        self.gate.box["known"][kd.digest(str(self.initrd))] = {"at": 2}
+        self.refused("turn")                                                 # los mismos paquetes
+        ed = {"kdump-tools": "2", "kexec-tools": "1"}
+        got = self.judge()
+        self.assertTrue(got["window"])
+        self.assertNotEqual((got["mark"][:16], got["mark"][16:]), (first[:16], first[16:]))
+        self.assertIsNone(self.w.waiting)
+        sig[0] = False
+        self.refused("unsigned", "kdump-tools kexec-tools")
+        self.assertIsNone(self.w.waiting)
+        for ed, sig[0] in ((ed, None), (None, True)):                        # sin comprobar aún; dpkg a medias
+            self.w.waiting = None
+            self.refused("pending")
+            self.assertEqual((self.w.waiting["unit"], self.w.waiting["pid"]), (UNIT, 30))
+        for self.gate.mark in (None, first[:16] + bytes(16)):                # no se sabe con qué se cargó
+            self.w.waiting = None
+            self.refused("turn")
+            self.assertIsNone(self.w.waiting)
+
+    def following(self, ed, good, ago=0.0):
+        self.gate.restarted, self.gate.unproven = [], []
+        self.w.waiting = {"unit": UNIT, "pid": 30, "at": time.monotonic() - ago}
+        with mock.patch.object(kd, "edition", lambda: ed), mock.patch.object(kd, "signed", lambda pkgs: good):
+            self.w._follow()
+            self.w._follow()                                                 # una sola vez
+        return self.gate.restarted, self.gate.unproven, self.w.waiting is None
+
+    def test_its_service_restarts_when_the_packages_are_known(self):
+        new = {"kexec-tools": "2", "kdump-tools": "2"}
+        self.assertEqual(self.following(new, True), ([UNIT], [], True))
+        self.assertEqual(self.following(new, None), ([], [], False))
+        self.assertEqual(self.following(None, True), ([], [], False))
+        told = [(UNIT, 30, "kdump-tools kexec-tools")]
+        self.assertEqual(self.following(new, False), ([], told, True))
+        self.assertEqual(self.following(new, None, kd.PROVE_S + 1), ([], told, True))
+        self.assertEqual(self.following(None, True, kd.PROVE_S + 1), ([], [(UNIT, 30, "")], True))
+
+    def test_with_which_version_it_was_loaded(self):
+        ed = {"kexec-tools": "2"}
+        self.patch(kd, "edition", lambda: ed)
+        for mark, want in ((None, None), (bytes(32), bytes(16) + kd.edition_id(ed)), (b"c" * 16 + bytes(16),
+                           b"c" * 16 + kd.edition_id(ed)), (b"c" * 32, b"c" * 32)):
+            self.gate.mark = mark
+            self.w._note_edition()
+            self.assertEqual(self.gate.mark, want)
+        ed, self.gate.mark = None, bytes(32)
+        self.w._note_edition()
+        self.assertEqual((self.gate.mark, self.gate.done), (bytes(32), 2))
 
     def test_who_runs_it(self):
         for seen in ([99, 0], [0, 99]):                                     # al empezar a mirarlo, o al terminar
@@ -697,22 +759,39 @@ class Keeper(Case):
             with mock.patch.object(m, "crash_kernel", lambda loaded=loaded: (loaded, True)):
                 self.assertIs(self.keeper(sec=self.secrets(anchors=False)).kdump_turn(), turn)
 
-    def test_when_it_was_loaded(self):
-        now = [2000.0]
-        self.patch(selfprotect.time, "time", lambda: now[0])
+    def test_what_was_loaded(self):
         sec = self.secrets()
         k = self.keeper(sec=sec)
-        self.assertIsNone(k.kdump_loaded_at())
-        k.kdump_done()
-        now[0] = 3000.0
-        self.assertEqual((k.kdump_loaded_at(), self.keeper(sec=sec).kdump_loaded_at()), (2000.0, 2000.0))
-        k.kdump_done()
-        self.assertEqual((k.kdump_loaded_at(), self.keeper(sec=sec).kdump_loaded_at()), (3000.0, 3000.0))
+        self.assertIsNone(k.kdump_mark())
+        for mark in (b"a" * 32, b"b" * 32):
+            k.kdump_done(mark)
+            self.assertEqual((k.kdump_mark(), self.keeper(sec=sec).kdump_mark()), (mark, mark))
         k = self.keeper()
+        k.kdump_done(b"c" * 32)
+        self.assertEqual(k.kdump_mark(), b"c" * 32)                         # sin conjunto, lo que recuerda
         k.kdump_done()
-        self.assertEqual(k.kdump_loaded_at(), 3000.0)                      # sin conjunto, lo que recuerda
+        self.assertEqual(k.kdump_mark(), bytes(32))
         broken = mock.Mock(anchors=mock.Mock(side_effect=OSError(1, "x")))
-        self.assertIsNone(self.keeper(sec=broken).kdump_loaded_at())
+        self.assertIsNone(self.keeper(sec=broken, kdump_last=b"c" * 32).kdump_mark())
+
+    def test_restarting_its_service(self):
+        from arx import sdbus
+        asked = []
+        self.patch(sdbus, "restart_unit", asked.append)
+        for loaded, down, n in ((False, False, 1), (True, False, 0), (None, False, 0), (False, True, 0), (False, None, 0)):
+            asked.clear()
+            with mock.patch.object(m, "crash_kernel", lambda: (loaded, True)), \
+                    mock.patch.object(selfprotect, "shutting_down", lambda: down):
+                self.keeper().kdump_restart(UNIT)
+            self.assertEqual(asked, [UNIT] * n)
+
+    def test_packages_that_could_not_be_checked(self):
+        k = self.keeper(crash_down={"at": 0.0, "event": {}})
+        k.kdump_unproven(UNIT, 30, "kexec-tools")
+        self.assertIsNone(k.crash_down)                                     # un aviso, no dos
+        f, = m.findings(k.events)
+        self.assertEqual((f["sev"], f["kind"], f["target"]["unit"]), ("high", "kernel_code_denied", UNIT))
+        self.assertIn("kexec-tools", f["detail"])
 
     def test_the_accepted_files_come_from_a_checked_state(self):
         self.assertEqual(self.keeper().kdump_box(), {})
@@ -787,29 +866,84 @@ class Keeper(Case):
         self.assertFalse(self.left(at=time.time() - 9999, still="1")[1])            # de hace rato
         self.assertFalse(self.left(window=time.time() + 60, still="1")[1])          # hay otra ventana abierta
 
-    def gone(self, states, down=False, told=False, window=0.0):
-        k = self.keeper(mod_unlocked_until=window)
+    def gone(self, states, down=False, told=False, window=0.0, seen=None, unit="inactive", kd_=None, step=None):
+        """Lo que se cuenta con el kernel de volcado así en cada vuelta. `seen`: lo que vio el núcleo, tras la primera."""
+        from arx import sdbus
+        k = self.keeper(mod_unlocked_until=window, kd=kd_)
         clock = [100.0]
         with mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]), \
-                mock.patch.object(selfprotect, "shutting_down", lambda: down):
-            for s in states:
+                mock.patch.object(selfprotect, "shutting_down", lambda: down), \
+                mock.patch.object(sdbus, "show_many", lambda units, props: unit and {UNIT: {"ActiveState": unit}}):
+            for i, s in enumerate(states):
                 with mock.patch.object(m, "crash_kernel", lambda s=s: (s, True)):
                     k._crash_kernel_gone()
                 if told:
                     k.crash_told = clock[0]
-                clock[0] += selfprotect.CRASH_GONE_S / 2
+                if seen is not None and not i:
+                    k.crash_down = {"at": clock[0], "event": {"kind": "kdump_unload", "action": "kernel_code",
+                                                              "decision": "allowed", **seen}}
+                clock[0] += step or selfprotect.CRASH_GONE_S / 2
         return k.events
 
     def test_the_crash_kernel_is_gone(self):
         e, = self.gone([True, False, False, False, False, False])
         self.assertEqual((e["kind"], e["action"], e["pid"]), ("kdump_unload", "kernel_code", None))
         self.assertNotIn("window", e)
+        self.assertEqual(self.gone([True, False, False]), [])                       # aún puede volver
         self.assertEqual(self.gone([True, False, False, False], window=time.time() + 60)[0]["window"], "open")
         self.assertEqual(self.gone([False] * 5), [])
-        self.assertEqual(self.gone([True, False, True, True, True]), [])            # se cargó otra vez
+        self.assertEqual([e["window"] for e in self.gone([True, False, True, True, True])], ["again"])
         self.assertEqual(self.gone([True, None, None, None]), [])
         self.assertEqual(self.gone([True, False, False, False], down=True), [])     # un apagado
-        self.assertEqual(self.gone([True, False, False, False], told=True), [])     # ya lo contó quien vio la llamada
+        self.assertEqual(self.gone([True, False, False, False], told=True), [])     # ya se contó
+
+    def test_a_shutdown_that_is_cancelled(self):
+        down = mock.Mock(side_effect=[True, True, False, False])
+        with mock.patch.object(selfprotect, "shutting_down", down):
+            k = self.keeper()
+            k.crash_was = True
+            for now in (100.0, 110.0, 120.0, 130.0):
+                with mock.patch.object(selfprotect.time, "monotonic", lambda now=now: now), \
+                        mock.patch.object(m, "crash_kernel", lambda: (False, True)), \
+                        mock.patch.object(k, "_kdump_coming", lambda *a: False):
+                    k._crash_kernel_gone()
+        self.assertEqual(len(k.events), 1)
+
+    def test_who_unloaded_it_and_how_it_ended(self):
+        who = {"pid": 40, "comm": "kexec", "unit": UNIT}
+        self.assertEqual([(e["pid"], e.get("window")) for e in self.gone([True, True, True], seen=who)], [(40, "again")])
+        self.assertEqual(self.gone([True, True], seen=who, step=0.5), [])           # la llamada puede no haber acabado
+        self.assertEqual([(e["pid"], e.get("window")) for e in self.gone([True] + [False] * 4, seen=who)], [(40, None)])
+        self.assertEqual([e["pid"] for e in self.gone([True] + [None] * 4, seen=who)], [40])
+        # y se cuenta también la descarga siguiente
+        self.assertEqual([e.get("window") for e in self.gone([True, True, True, False, False, False, False], seen=who)],
+                         ["again", None])
+
+    def test_the_kernels_word_waits_for_how_it_ends(self):
+        """Lo que vio el núcleo al descargarlo, con quién lo hizo, no se cuenta hasta saber cómo queda."""
+        seen = {"kind": "kdump_unload", "pid": 40, "uid": 0, "comm": "kexec", "unit": UNIT, "decision": "allowed", "n": 1}
+        for window, n in ((0.0, 0), (time.time() + 60, 1)):
+            k = self.keeper(sg=None, kc=None, mg=mock.Mock(attempts=lambda: [dict(seen)]), mod_unlocked_until=window,
+                            crash_down={"at": 1.0, "event": {"pid": None}})
+            with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
+                    mock.patch.object(selfprotect, "_asker_exe", lambda a: "/usr/sbin/kexec"):
+                out = k.poll()
+            self.assertEqual([(e["pid"], e["window"]) for e in out], [(40, "open")] * n)
+            self.assertEqual(k.crash_down and (k.crash_down["event"]["pid"], k.crash_down["event"]["exe"]),
+                             None if n else (40, "/usr/sbin/kexec"))
+
+    def test_while_its_service_is_loading_it(self):
+        who, busy = {"pid": 40, "unit": UNIT}, [True] + [False] * 6
+        for seen in (who, {"pid": 40, "unit": ""}, None):
+            self.assertEqual(self.gone(busy, seen=seen, unit="activating"), [])
+            self.assertEqual(len(self.gone(busy, seen=seen, unit="activating", step=selfprotect.KDUMP_RELOAD_S)), 1)
+            self.assertEqual(len(self.gone(busy, seen=seen, unit="failed")), 1)
+            self.assertEqual(len(self.gone(busy, seen=seen, unit=None)), 1)
+        for seen in ({"pid": 40, "unit": None, "session_uid": 1000}, {"pid": 40, "unit": "cron.service"}):
+            for kd_ in (None, mock.Mock(waiting={"unit": UNIT})):
+                self.assertEqual(len(self.gone(busy, seen=seen, unit="activating", kd_=kd_)), 1)
+        self.assertEqual(self.gone(busy, seen=who, kd_=mock.Mock(waiting={"unit": UNIT}), step=9999.0), [])
+        self.assertEqual(len(self.gone(busy, seen=who, kd_=mock.Mock(waiting=None))), 1)
 
     def test_what_the_gate_adds_to_what_the_kernel_saw(self):
         k = self.keeper(kd=mock.Mock(explain=lambda pid: {"why_not": "late", "what": ""} if pid == 5 else
@@ -823,11 +957,7 @@ class Keeper(Case):
         with mock.patch.object(selfprotect, "shutting_down", lambda: True):
             self.assertEqual(k._kexec_context({"kind": "kdump_unload", "pid": 6}), {"shutdown": True})
         with mock.patch.object(selfprotect, "shutting_down", lambda: False):
-            for new, out in ((True, {"window": "update"}), (False, {})):
-                k.kd.renewed = mock.Mock(return_value=new)
-                self.assertEqual(k._kexec_context({"kind": "kdump_unload", "pid": 6}), out)
-                k.kd.renewed.assert_called_once_with(kd.UPDATING_S)
-            self.assertEqual(self.keeper()._kexec_context({"kind": "kdump_unload", "pid": 6}), {})
+            self.assertIsNone(k._kexec_context({"kind": "kdump_unload", "pid": 6}))      # lo dice _crash_kernel_gone
         k.mod_unlocked_until = time.time() + 60
         self.assertEqual(k._kexec_context({"kind": "kdump_unload", "pid": 6}), {"window": "open"})
 
@@ -912,6 +1042,9 @@ class Keeper(Case):
         self.assertFalse(self.keeper(kd=object(), sec=sec)._kexec_ready())
         now[0] += 2
         self.assertTrue(self.keeper(kd=object(), sec=sec)._kexec_ready())
+        other = self.secrets()
+        other.anchor_put(b.ANCHOR_GATE_LEFT, 0, 0, 5.0, bytes(32))       # otra cosa apuntada en el conjunto, no la espera
+        self.assertFalse(self.keeper(kd=object(), sec=other)._kexec_ready())
         now[0] = 99.0                                                    # apuntada para después de ahora: no es de aquí
         k = self.keeper(kd=object(), sec=sec, kexec_since=100.0)
         self.assertTrue(k._kexec_ready())
@@ -926,10 +1059,12 @@ class Keeper(Case):
         self.assertTrue(self.keeper(kd=object(), sec=broken, kdump_turn=lambda: True)._kexec_ready())
 
     def test_without_a_pinned_set_only_when_the_server_starts(self):
-        for sec in (None, self.secrets(pinned=False)):
-            for at, ready in ((100.0, False), (selfprotect.KDUMP_BOOT_S, True)):
+        for pinned in (None, False):
+            for at, since, ready in ((100.0, 100.0, False), (selfprotect.KDUMP_BOOT_S, selfprotect.KDUMP_BOOT_S, True),
+                                     (100.0, 100.0 - selfprotect.KDUMP_READY_S, True)):
                 self.boot(now=at)
-                self.assertIs(self.keeper(kd=object(), sec=sec)._kexec_ready(), ready)
+                sec = None if pinned is None else self.secrets(pinned=pinned)
+                self.assertIs(self.keeper(kd=object(), sec=sec, kexec_since=since)._kexec_ready(), ready)
         self.boot(now=selfprotect.KDUMP_BOOT_S)                           # con él, tarde lo que tarde en arrancar
         self.assertFalse(self.keeper(kd=object(), sec=self.secrets())._kexec_ready())
 
@@ -992,33 +1127,89 @@ class Kernel(Case):
             self.assertTrue(kd.present())
 
 
-class Installed(Case):
-    """Cuándo se instalaron los paquetes de kdump."""
+class Restart(unittest.TestCase):
+    def test_what_systemd_is_asked(self):
+        from arx import sdbus
+        for got, want in (("/org/freedesktop/systemd1/job/1", True), (None, False)):
+            with mock.patch.object(sdbus, "_call", mock.Mock(return_value=got)) as call:
+                self.assertIs(sdbus.restart_unit(UNIT), want)
+            call.assert_called_once_with(*sdbus.MANAGER, "RestartUnit", "ss", [UNIT, "replace"], "o", path=sdbus.PRIVATE)
+
+
+class Packages(Case):
+    """Con qué versión de sus paquetes carga kdump, y si es la que firmó la distribución."""
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import pkgdb, pkgseal
+        self.backend, self.busy = "dpkg", None
+        self.unit = self.d / UNIT
+        self.unit.write_text("[Unit]\n")
+        self.status = {"kdump-tools": "1.10", "kexec-tools": "2.0"}
+        self.origins = {"kdump-tools": "signed", "kexec-tools": "launchpad"}
+        self.owned = {str(self.unit): "kdump-tools", "/usr/sbin/kexec": "kexec-tools"}
+        self.patch(kd, "UNIT_DIRS", (str(self.d),))
+        self.patch(kd.os.path, "exists", lambda p: p in self.owned)
+        self.patch(pkgdb, "backend", lambda: self.backend)
+        self.patch(pkgdb, "owners", lambda paths: {p: self.owned.get(p) for p in paths})
+        self.patch(pkgseal, "dpkg_busy", lambda: self.busy)
+        self.patch(pkgseal, "_status_for", lambda p: {"version": self.status[p]} if p in self.status else None)
+        self.patch(pkgseal, "origin", lambda p: self.origins.get(p))
 
     def test_dpkg(self):
-        from arx.modules import pkgdb
-        self.patch(pkgdb, "backend", lambda: "dpkg")
-        self.patch(pkgdb, "INFO_DIR", str(self.d))
-        self.patch(pkgdb, "owners", lambda paths: {p: {"/a": "kdump-tools", "/b": "kexec-tools:amd64"}.get(p) for p in paths})
-        for name in ("kdump-tools.list", "kexec-tools:amd64.list", "kdump-tools-x.list"):
-            (self.d / name).write_text("")
-        when = {"kdump-tools.list": 5.0, "kexec-tools:amd64.list": 7.0, "kdump-tools-x.list": 9.0}
-        self.patch(kd.os, "stat", lambda p: mock.Mock(st_ctime=when[os.path.basename(p)]))
-        self.assertEqual(kd.installed_at(["/a"]), 5.0)
-        self.assertEqual(kd.installed_at(["/a", "/b", "/c"]), 7.0)
-        self.assertIsNone(kd.installed_at(["/c"]))
-        self.assertIsNone(kd.installed_at([]))
+        from arx.modules import pkgdb, provenance
+        self.assertEqual(kd.edition(), self.status)
+        self.busy = "updates"
+        self.assertIsNone(kd.edition())                       # a medias, el estado puede decir aún la versión de antes
+        self.busy = None
+        del self.status["kexec-tools"]
+        self.assertIsNone(kd.edition())
+        self.patch(pkgdb, "owners", mock.Mock(side_effect=provenance.NoAnswer("x")))
+        self.assertIsNone(kd.edition())
 
     def test_rpm(self):
-        from datetime import datetime, timezone
-        from arx.modules import pkgdb, provenance, rpmtrust
-        self.patch(pkgdb, "backend", lambda: "rpm")
-        self.patch(pkgdb, "owners", lambda paths: dict.fromkeys(paths, "kexec-tools"))
-        for when, want in ((datetime.fromtimestamp(50, timezone.utc), 50.0), (None, None)):
-            self.patch(rpmtrust, "installed_at", lambda pkg, when=when: when)
-            self.assertEqual(kd.installed_at(["/a"]), want)
-        self.patch(pkgdb, "owners", mock.Mock(side_effect=provenance.NoAnswer("x")))
-        self.assertIsNone(kd.installed_at(["/a"]))
+        from arx.modules import provenance, rpmtrust
+        self.backend, self.busy = "rpm", "lock"
+        self.patch(rpmtrust, "_headers", lambda p: [mock.Mock(evr=lambda v=v: v) for v in ("2-1", "1-1")])
+        self.assertEqual(kd.edition(), {"kdump-tools": "1-1 2-1", "kexec-tools": "1-1 2-1"})
+        asked = []
+        for good in (True, False):
+            self.patch(provenance, "signed_origin", lambda p, installed_only=False, good=good: asked.append(
+                (p, installed_only)) or (good or p == "a", ""))
+            self.assertIs(kd.signed(["a", "b"]), good)
+        self.assertEqual(asked[:2], [("a", True), ("b", True)])
+
+    def test_signed(self):
+        self.assertIs(kd.signed(self.status), True)
+        for origin, want in ((None, None), ("local", False), ("mismatch", False)):
+            self.origins["kexec-tools"] = origin
+            self.assertIs(kd.signed(self.status), want)
+        self.origins["kdump-tools"] = None
+        self.assertIs(kd.signed(self.status), False)
+
+    def test_a_date_or_a_package_of_ones_own_is_not_an_update(self):
+        w = kd.Watch(Gate())
+        w.gate.mark = b"c" * 16 + kd.edition_id(kd.edition())
+
+        def again():
+            ed = kd.edition()
+            with self.assertRaises(kd.Refused) as r:
+                w._again(UNIT, 30, b"n" * 16 + kd.edition_id(ed), ed)
+            return r.exception.code
+        for when in (0, time.time(), time.time() + 86400):
+            os.utime(self.unit, (when, when))
+            self.assertEqual(again(), "turn")
+        self.unit.write_text("[Unit]\n")
+        self.assertEqual(again(), "turn")
+        self.status["kdump-tools"] = "9.9"                    # con otra versión: suya, o que dice ser la de la distribución
+        for origin in ("local", "mismatch"):
+            self.origins["kdump-tools"] = origin
+            self.assertEqual(again(), "unsigned")
+        self.assertIsNone(w.waiting)
+        self.origins["kdump-tools"] = None                    # sin juzgar aún
+        self.assertEqual(again(), "pending")
+        self.origins["kdump-tools"] = "signed"
+        w._again(UNIT, 30, b"n" * 16 + kd.edition_id(kd.edition()), kd.edition())
 
 
 class Files(Case):

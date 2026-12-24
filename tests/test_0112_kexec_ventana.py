@@ -644,13 +644,14 @@ class Told(unittest.TestCase):
         def told(code, what=""):
             return m.findings([self.ev(kind="kdump", unit="kdump.service", why_not=code, what=what)])[0]
         for code, sev, word, accept in (("initrd", "crit", "/boot/i.img", True), ("conf", "high", "/etc/kdump.conf", True),
-                                        ("turn", "high", "una vez", False), ("cmdline", "high", "init=/x", False)):
-            f = told(code, word if "/" in word else "")
+                                        ("turn", "high", "ya se había cargado", False), ("pending", "info", "la firma de la distribución", False),
+                                        ("unsigned", "high", "kexec-tools", False), ("cmdline", "high", "init=/x", False)):
+            f = told(code, word if "/" in word or "-" in word else "")
             self.assertEqual(f["sev"], sev)
             self.assertIn(word, f["detail"])
             self.assertEqual("--kdump" in f["why"], accept)
         for code in ("late", "gone", "traced", "maps", "script", "env", "unit", "unitfile", "option", "kernel",
-                     "kernel_changed", "writing", "state"):
+                     "kernel_changed", "writing", "state", "unsigned", "pending"):
             self.assertIn(m.kdump_why(code, "XX"), told(code, "XX")["detail"])
         self.assertIsNone(m.kdump_why(None))
 
@@ -678,9 +679,9 @@ class Told(unittest.TestCase):
         self.assertIn("cron.service", told()[0]["detail"])
         self.assertEqual(told(window="open")[0]["sev"], "info")
         self.assertEqual(told(shutdown=True), [])
-        f, = told(window="update")
+        f, = told(window="again")
         self.assertEqual(f["sev"], "info")
-        self.assertIn("se actualiza su paquete", f["detail"])
+        self.assertIn("lo cargó de nuevo", f["detail"])
         self.assertIn("se descargó", told(pid=None)[0]["detail"])
 
     def test_attaching_to_kexec(self):
