@@ -601,6 +601,32 @@ def _soft_count() -> int:
     return soft & 0xFFFFFFFF if isinstance(soft, int) and not isinstance(soft, bool) else 0
 
 
+TREE_PERMITTED_EXITS = ("off", "remove", "window", "package")   # las salidas del gate con permiso (leave_mark)
+
+
+def tree_roots() -> list[tuple[int, int, int]]:
+    """Las raíces que guardan los programas de los árboles de Arx, como (inodo, dispositivo del núcleo, clase): los árboles
+    de Arx (/etc/arx, el directorio de estado, /usr/lib/arx), los directorios de unidades de systemd y el temporal de
+    cada árbol (<raíz>/.arx-tmp). Lo que no está, no va (un árbol que aún no existe no ocupa sitio)."""
+    from arx.modules import bpflsm
+    trees = [str(config.config_dir()), str(config.state_dir()), "/usr/lib/arx"]
+    units = ["/etc/systemd/system", "/run/systemd/system", "/etc/systemd/system.control", "/run/systemd/system.control"]
+    out: list[tuple[int, int, int]] = []
+    for kind, paths in ((bpflsm.TREE_ROOT, trees), (bpflsm.TREE_UNITS, units),
+                        (bpflsm.TREE_TMP, [os.path.join(t, ".arx-tmp") for t in trees])):
+        for p in paths:
+            try:
+                fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                out.append((st.st_ino, bpflsm.kernel_dev_of(fd, st.st_dev), kind))
+            finally:
+                os.close(fd)
+    return out
+
+
 def _arx_sets(sets) -> list:
     """pinroot (H1, A1): de los conjuntos fijados, los de Arx (_set_shape_why: sus programas, por tag, gancho y mapas).
     Un directorio con mapas sueltos, o con programas que no son los de Arx, no aporta anclas."""
@@ -3604,6 +3630,8 @@ class Keeper:
         old = getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.SET_SCHEMA
         if (old or unheld) and time.monotonic() >= getattr(self, "_mend_next", 0.0) and self._registered():
             self._mend_set(unheld, upgrade=old)
+        # los árboles de Arx: después de set_who (con `lead` ya en este gate) y de subir un conjunto de antes (sus mapas ya están)
+        self._tree_sync()
         try:   # gatesign: lo que no cabe en el conjunto (ENOSPC) no pasa en silencio; se intenta en la vuelta siguiente
             if self.totp_inode is not None:
                 self._sync_generation()
@@ -3629,6 +3657,44 @@ class Keeper:
         with contextlib.suppress(OSError):
             put(bpflsm.ANCHOR_SET_MADE, _soft_count(), 0, time.time(), _made_digest(_boot_id(), os.path.basename(path)),
                 only=True)
+
+    def _tree_sync(self) -> None:
+        """En cada vuelta, tras set_who: lo que los programas de los árboles de Arx leen del conjunto. Registrado
+        por primera vez, sin el permiso con que se fue el gate anterior (left_clear: una caída de este no se toma por
+        una salida con permiso). La ventana de una cuenta, en el reloj del núcleo. Las autorizaciones de una sola vez
+        ya caducadas, fuera. Y lo último, las raíces (tree_roots), si cambiaron: lo que las raíces encienden ya tiene
+        con qué decidir (lo que se escriba en store, manifest o tx va antes que ellas). Un conjunto sin esos mapas (de
+        antes, aún sin subir) no hace nada."""
+        sec = self.sec
+        fds = getattr(sec, "fds", None) if sec is not None else None
+        if not isinstance(fds, dict) or "left" not in fds:
+            return
+        put = self.__dict__.get("_tree_put")
+        if not isinstance(put, dict) or put.get("sec") is not sec:
+            put = self.__dict__["_tree_put"] = {"sec": sec}   # un conjunto nuevo (creado, adoptado, vuelto a hacer): todo
+        try:
+            if not put.get("cleared"):
+                sec.left_clear()
+                put["cleared"] = True
+            # la ventana, en el reloj del núcleo: su fin se calcula una vez, al abrirse (o al cambiar su fin); atrasar
+            # después el reloj de pared no la alarga en el núcleo, y adelantarlo la cierra aquí
+            until = float(getattr(self, "unlocked_until", 0.0) or 0.0)
+            now = time.time()
+            if until <= now:
+                want = None
+            elif put.get("until") == until and put.get("window") is not None:
+                want = put["window"]
+            else:
+                want = time.monotonic_ns() + int((until - now) * 1e9)
+            if "window" not in put or want != put["window"]:
+                sec.window_until(want)
+                put["window"], put["until"] = want, until
+            sec.allow_expire(time.monotonic_ns())
+            roots = tree_roots()
+            if roots != put.get("roots") and sec.set_roots(roots):
+                put["roots"] = roots
+        except (OSError, ValueError) as e:
+            vitals.counted("selfprotect.Keeper._tree_sync", e)
 
     def _sight_check(self) -> None:
         """P3 (rev-pinancla): cada SIGHT_EVERY_S, si lo que hay en /sys/fs/bpf es lo que hay en el núcleo. Un bpffs
@@ -3685,25 +3751,13 @@ class Keeper:
         if bpflsm.pin_root_ok() is not True:
             return                         # sin bpffs en su sitio: nada que intentar aún
         old = self.sec
+        before, done = self.auth.get("set"), getattr(self, "_recorded", None)
         new, _why = self._new_pinned(self._me())
         if new is None:
             return                         # el sitio sigue guardado por otro, o sin anotarlo: la vez siguiente, más tarde
-        try:
-            # lo que se está escribiendo aparte (hold_file, gatesign) pasa retenido como estaba: ningún repaso lo quita
-            # del conjunto nuevo antes de que su dueño lo suelte o lo asiente
-            held = dict(old.__dict__.get("held") or {}) if isinstance(getattr(old, "__dict__", None), dict) else {}
-            new.carry_held(old)
-            new.set_files(set(old.files) - set(held), gen=new.generation())   # un conjunto nuevo: nadie más lo toca
-            for (kind, eid), (since, sha) in old.episodes().items():
-                new.episode_put(kind, eid, since, sha)
-            for (kind, aux, aid), (at, digest) in old.anchors().items():
-                new.anchor_put(kind, aux, aid, at, digest)
-        except OSError:
-            with contextlib.suppress(OSError):
-                new.unpin()
+        if not self._carry_into(new, old):
+            self._restore_record(before, done)
             return
-        with contextlib.suppress(OSError):
-            self.__dict__.setdefault("_attempts_carry", []).extend(old.attempts())
         why = str(getattr(self, "sec_state", "") or "")[len("unpinned"):].strip(" ()")
         self.sec, self.sec_state, self._repin_at = new, "kernel", None
         old.close()
@@ -3711,6 +3765,91 @@ class Keeper:
                  "gate stopped", path=new.path), flush=True)
         self._event("self_set_pinned", path=str(new.path)[:120], why=why[:160])
         self._record_set()
+
+    def _carry_into(self, new, old) -> bool:
+        """Lo de un conjunto de este gate en otro nuevo que lo sustituye (_repin, _regenerate), antes de soltar aquel
+        (sin hueco): lo retenido como estaba (hold_file, gatesign: ningún repaso lo quita del nuevo antes de que su
+        dueño lo suelte o lo asiente), los ficheros, los episodios y las anclas, los ids de lo del gate (su backend: los
+        sigue guardando el nuevo antes de que lo fije en él), lo de los árboles (carry_trees, las raíces lo último) y el guardián
+        registrado. Lo negado en el de antes se lee aquí y no se pierde. False (y el nuevo, quitado) si algo falla."""
+        from arx.modules import bpflsm
+        try:
+            held = dict(old.__dict__.get("held") or {}) if isinstance(getattr(old, "__dict__", None), dict) else {}
+            new.carry_held(old)
+            new.set_files(set(old.files) - set(held), gen=new.generation())   # un conjunto nuevo: nadie más lo toca
+            for (kind, eid), (since, sha) in old.episodes().items():
+                new.episode_put(kind, eid, since, sha)
+            for (kind, aux, aid), (at, digest) in old.anchors().items():
+                new.anchor_put(kind, aux, aid, at, digest)
+            own = set(bpflsm.SEC_MAPS) | set(bpflsm.SEC_OPTIONAL)
+            ids = getattr(old, "ids", None)
+            gate = {n: v for n, v in ids.items() if n not in own} if isinstance(ids, dict) else {}
+            if gate:
+                new.guard_ids(gate)
+            new.carry_trees(old)
+            # el guardián ya comprobado del de antes, registrado ya en el nuevo: si este gate muriera antes de su vuelta
+            # siguiente, alguien vivo y registrado lo sujeta y lo pasa
+            who = getattr(old, "who", None)
+            guard = {tuple(e) for e in who if e[1] == bpflsm.ROLE_GUARD} if isinstance(who, (set, frozenset)) else set()
+            if guard:
+                new.set_who(set(new.who) | guard)
+        except OSError:
+            with contextlib.suppress(OSError):
+                new.unpin()
+            return False
+        with contextlib.suppress(OSError):
+            self.__dict__.setdefault("_attempts_carry", []).extend(old.attempts())
+        return True
+
+    def _regenerate(self) -> bool:
+        """Un conjunto heredado en cuyo «ids» no cabe lo que esta versión le añade, ni va a caber (ids_prunable: no
+        queda nada de otro gate que soltar; uno de 16 sitios de una versión anterior), no se queda con los programas
+        de antes hasta reiniciar: el gate hace otro conjunto, le pasa todo (_carry_into), lo anota y suelta el de
+        antes, quitándolo (sigue registrado en él). Sin hueco: el nuevo guarda antes de que el viejo se quite, y el
+        backend del gate pasa en la misma vuelta (pin_due). No con un relevo en el de antes (una actualización en
+        curso: se intenta en la vuelta siguiente). True si quedó el nuevo."""
+        from arx.modules import bpflsm
+        old = self.sec
+        try:
+            left = old.ids_prunable() if old is not None and getattr(old, "pinned", False) is True else None
+        except (OSError, KeyError, AttributeError):
+            left = None
+        if not isinstance(left, int) or left > 0:
+            return False
+        who = getattr(old, "who", None)
+        if not isinstance(who, (set, frozenset)) or any(e[1] == bpflsm.ROLE_RELAY for e in who):
+            return False
+        if bpflsm.pin_root_ok() is not True:
+            return False
+        before, done = self.auth.get("set"), getattr(self, "_recorded", None)
+        new, _why = self._new_pinned(self._me())   # anotado antes de que guarde nada (intención, conjunto, anotado)
+        if new is None:
+            return False
+        if not self._carry_into(new, old):
+            self._restore_record(before, done)    # sigue el de antes: anotado como estaba
+            return False
+        self.sec, self.sec_state = new, "kernel"
+        self._mend_said = False
+        with contextlib.suppress(OSError):
+            old.unpin()
+        old.close()
+        print(tr("▸ gate: the set it inherited had no room for the maps of this version: the accounts' code secrets "
+                 "are now in a new set ({path}), with everything the other one guarded", path=new.path), flush=True)
+        self._event("self_set_renewed", old=os.path.basename(str(old.path or ""))[:40],
+                    path=os.path.basename(str(new.path or ""))[:40])
+        self._record_set()
+        return True
+
+    def _restore_record(self, before, done) -> None:
+        """Un conjunto nuevo que no llegó a sustituir al de ahora (_repin, _regenerate): lo anotado vuelve a ser el de
+        ahora, también en el disco (si se puede)."""
+        if isinstance(before, dict):
+            self.auth["set"] = before
+        else:
+            self.auth.pop("set", None)
+        self._recorded = done
+        with contextlib.suppress(Exception):
+            self._persist_auth(now=True)
 
     def _new_pinned(self, me) -> tuple:
         """Lab de pinroot (protect off → protect on): un conjunto fijado nuevo, en tres pasos y sin usarlo antes del
@@ -3841,6 +3980,8 @@ class Keeper:
             wait = min(MEND_WAIT_MAX_S, 2 * (getattr(self, "_mend_wait", None) or MEND_WAIT_S / 2))
             self._mend_wait, self._mend_next = wait, time.monotonic() + wait
             full = getattr(e, "errno", None) in (errno.E2BIG, errno.ENOSPC)
+            if full and upgrade and self._regenerate():
+                return                     # no iba a caber nunca: otro conjunto, con todo
             why = "no room in its ids" if full else f"{type(e).__name__}: {str(e)[:80]}"
             self.sec_state = f"kernel ({'old programs' if upgrade else 'not mended'}: {why})"
             if not getattr(self, "_mend_said", False):
@@ -4842,6 +4983,13 @@ class Keeper:
 
     def _leave_held(self, sec, reason: str | None) -> None:
         try:
+            if reason in TREE_PERMITTED_EXITS:
+                # los árboles de Arx: una salida con permiso (la protección apagada, quitar Arx con permiso, la ventana de una cuenta, la
+                # transacción del paquete): los programas de los árboles abren en el acto. Una caída no pasa por aquí
+                mark = getattr(sec, "leave_mark", None)
+                if callable(mark):
+                    with contextlib.suppress(OSError):
+                        mark(True)
             if reason not in ("off", "remove"):
                 with contextlib.suppress(OSError):
                     self._leave_to_guard(sec)
@@ -13337,6 +13485,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("usually another process held the place of those sets when the gate started (look at "
                                   "the critical about the sets in /sys/fs/bpf); the gate tried again by itself"),
                         "fp_key": f"self_tamper|set_pinned|{e.get('path')}"})
+        elif a == "self_set_renewed":   # el heredado no tenía sitio para los mapas de esta versión
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("Arx's gate moved the accounts' code secrets to a new pinned set ({path}): the one "
+                                     "it inherited ({old}) had no room for the maps of this version",
+                                     path=e.get("path") or "?", old=e.get("old") or "?"),
+                        "why": tr("a set made by an earlier version, with fewer places; the new one guards everything "
+                                  "the other did, and the other one was removed"),
+                        "fp_key": f"self_tamper|set_renewed|{e.get('path')}"})
         elif a == "self_secrets_unlisted":   # rev-gatepin8 (G3): un fichero de secretos que ningún conjunto vivo guarda
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("Arx's gate found a secrets file that the set left by a previous gate does not "

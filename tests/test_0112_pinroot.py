@@ -295,7 +295,7 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         g.schema = 4
         self.room, self.calls, self.next = room, [], 40
 
-        def create(ks, vs, n, kname, flags=0):
+        def create(ks, vs, n, kname, kind=None, flags=0):
             self.next += 1
             self.calls.append(("create", kname))
             return self.next
@@ -340,18 +340,39 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         self.assertIn("lead", g.fds)
         self.assertNotIn("gone", g.fds)
         self.assertNotIn(("lead",), self.calls, "sin `gone`, `lead` no se pone a contar")
-        self.room, self.calls = 1, []
-        g2, ps2 = self.guard(room=1)
+        rest = len(bpflsm.SEC_UPGRADE_MAPS) - 1
+        self.room, self.calls = rest, []
+        g2, ps2 = self.guard(room=rest)
         g2.fds, g2.ids = g.fds, g.ids
         self.run_ensure(g2, ps2)
-        self.assertEqual([c for c in self.calls if c[0] == "create"], [("create", b"arx_sec_gone")], "solo lo que faltaba")
-        self.assertEqual(self.calls[-1], ("lead",))
+        made = [c[1] for c in self.calls if c[0] == "create"]
+        self.assertEqual(made, [bpflsm.SEC_MAP_SPECS[n][3] for n in bpflsm.SEC_UPGRADE_MAPS[1:]], "solo lo que faltaba")
+        self.assertEqual(self.calls.count(("lead",)), 1)
+
+    def test_lead_counts_even_if_what_the_trees_add_does_not_fit(self):
+        """Los mapas de los árboles de Arx van detrás de `lead` y `gone`: si no caben, `lead` ya cuenta."""
+        g, ps = self.guard(room=2)
+        with self.assertRaises(OSError):
+            self.run_ensure(g, ps)
+        self.assertIn("gone", g.fds)
+        self.assertIn(("lead",), self.calls)
+        self.assertNotIn("roots", g.fds)
+        self.assertEqual([n for n in bpflsm.SEC_UPGRADE_MAPS[:2]], ["lead", "gone"])
+
+    def test_with_lead_and_gone_already_there_lead_counts_whatever_comes_after(self):
+        g, ps = self.guard(room=0)
+        g.fds.update(lead=21, gone=22)
+        with self.assertRaises(OSError):
+            self.run_ensure(g, ps)
+        self.assertIn(("lead",), self.calls)
 
     def test_each_map_is_listed_before_it_is_pinned(self):
-        g, ps = self.guard(room=2)
+        n = len(bpflsm.SEC_UPGRADE_MAPS)
+        g, ps = self.guard(room=n)
         self.run_ensure(g, ps)
         order = [c[0] for c in self.calls if c[0] in ("create", "ids", "pin")]
-        self.assertEqual(order, ["create", "ids", "pin", "create", "ids", "pin"])
+        self.assertEqual(order, ["create", "ids", "pin"] * n)
+        self.assertLessEqual(set(bpflsm.SEC_UPGRADE_MAPS), set(g.fds))
 
     def test_the_gate_says_it_and_goes_on(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
@@ -387,7 +408,7 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
     conjunto de antes se daría por actualizado y se quedaría con lo de antes: esta huella lo para. Al cambiarlos: el
     esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
-    PRINTS = {6: "c153d3f9e8bfdb11"}
+    PRINTS = {6: "c153d3f9e8bfdb11", 7: "6ec98d6f0e51b789"}   # 7: los árboles de Arx (sus mapas y l_tree_free)
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
            "p_dentry": 16, "d_parent": 17}
@@ -399,8 +420,9 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
         for hook, link, build, kname in bpflsm.SEC_PROGRAMS:
             h.update(f"{hook}|{link}|{kname.decode()}|".encode() + build(self.OFF, m))
         for name, (ks, vs, _n, kname) in sorted(bpflsm.SEC_MAP_SPECS.items()):
+            kind = getattr(bpflsm, "SEC_MAP_KINDS", {}).get(name)
             h.update(f"{name}|{ks}|{vs}|{kname.decode()}|{name in bpflsm.SEC_RDONLY_PROG}|"
-                     f"{name in bpflsm.SEC_ANY_FD}".encode())
+                     f"{name in bpflsm.SEC_ANY_FD}".encode() + (f"|{kind}".encode() if kind else b""))
         return h.hexdigest()[:16]
 
     def test_the_programs_and_maps_change_only_with_the_schema(self):
@@ -410,7 +432,7 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
                          "de antes en bpflsm_hist y la huella nueva aquí")
 
     def test_pinroot_is_this_schema(self):
-        self.assertEqual(bpflsm.ROOT_SCHEMA, bpflsm.SET_SCHEMA)
+        self.assertLessEqual(bpflsm.ROOT_SCHEMA, bpflsm.SET_SCHEMA)
         self.assertLess(bpflsm.GEN_SCHEMA, bpflsm.SET_SCHEMA)
 
 
@@ -445,7 +467,7 @@ class TheSetCarriesItsPlace(unittest.TestCase):
         for _h, _l, _b, kname in bpflsm.SEC_PROGRAMS:
             self.assertLessEqual(len(kname), 15, kname)
         self.assertEqual(bpflsm.SEC_HOOKS["renin"], bpflsm.SEC_HOOKS["rename"], "dos programas en inode_rename")
-        self.assertEqual(bpflsm.SET_SCHEMA, bpflsm.ROOT_SCHEMA)
+        self.assertLessEqual(bpflsm.ROOT_SCHEMA, bpflsm.SET_SCHEMA)
         self.assertNotIn(bpflsm.ROOT_MARK, (bpflsm.PIN_MARK, bpflsm.MAPW_MARK, bpflsm.MOUNT_MARK, bpflsm.EXEW_MARK,
                                             bpflsm.SECRET_MARK, bpflsm.PTRACE_MARK, bpflsm.CG_MARK,
                                             bpflsm.ARXFILE_MARK, bpflsm.DEV_MARK))
@@ -472,7 +494,7 @@ class TheSetCarriesItsPlace(unittest.TestCase):
     def test_the_maps_of_the_place(self):
         self.assertIn("lead", bpflsm.SEC_RDONLY_PROG)
         self.assertNotIn("gone", bpflsm.SEC_RDONLY_PROG, "lo escribe sec_free_program")
-        self.assertEqual(bpflsm.SEC_ANY_FD, ("gone",))
+        self.assertIn("gone", bpflsm.SEC_ANY_FD)
         self.assertLessEqual({"lead", "gone"}, set(bpflsm.SEC_OPTIONAL), "un conjunto de antes no los lleva")
 
     def test_create_names_its_gate_and_closes_gone(self):
@@ -557,8 +579,9 @@ class _ShapeKernel:
     TAG = {}
 
     def __init__(self, test, ids_value=None, drop=(), wrong_map=None, foreign=(), gone_in_use=None, unlisted=None,
-                 no_rdonly=None, other_set=None, other_hook=None):
+                 no_rdonly=None, other_set=None, other_hook=None, wrong_kind=None):
         self.t = test
+        self.wrong_kind = wrong_kind
         names = bpflsm.SEC_MAPS + bpflsm.SEC_OPTIONAL
         self.id = {n: 100 + i for i, n in enumerate(names)}
         self.listed = {self.id[n]: (bpflsm.IDS_ANY_FD if n in bpflsm.SEC_ANY_FD else 1) for n in names}
@@ -592,7 +615,10 @@ class _ShapeKernel:
         flags = bpflsm.BPF_F_RDONLY_PROG if name in bpflsm.SEC_RDONLY_PROG and name != self.no_rdonly else 0
         if name == self.wrong_map:
             vs += 1
-        return {"id": self.id[name], "key": ks, "value": vs, "flags": flags}
+        kind = bpflsm.SEC_MAP_KINDS.get(name, (bpflsm.BPF_MAP_TYPE_HASH, 0))[0]
+        if name == self.wrong_kind:
+            kind = bpflsm.BPF_MAP_TYPE_HASH if kind != bpflsm.BPF_MAP_TYPE_HASH else bpflsm.BPF_MAP_TYPE_ARRAY
+        return {"id": self.id[name], "key": ks, "value": vs, "flags": flags, "type": kind}
 
     def map_create(self, ks, vs, n, kname, kind=None, flags=0):
         return self._fd(("stand", kname))
@@ -745,6 +771,12 @@ class WhatAnArxSetLooksLikeFromOutside(unittest.TestCase):
 
     def test_a_map_programs_could_write(self):
         self.assertEqual(_ShapeKernel(self, no_rdonly="who").run(), "map who", "sin RDONLY_PROG")
+
+    def test_a_map_of_another_type(self):
+        """Los árboles de Arx: `roots` es un ARRAY y `store` un LPM_TRIE: un HASH con su misma clave y valor en su sitio no es el de Arx."""
+        self.assertEqual(_ShapeKernel(self, wrong_kind="roots").run(), "map roots")
+        self.assertEqual(_ShapeKernel(self, wrong_kind="store").run(), "map store")
+        self.assertEqual(_ShapeKernel(self, wrong_kind="who").run(), "map who", "y uno de siempre que no sea HASH")
 
     def test_a_program_with_the_maps_of_another_set(self):
         self.assertEqual(_ShapeKernel(self, other_set="l_open").run(), "foreign l_open")
