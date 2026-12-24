@@ -443,6 +443,7 @@ def _arx_own_paths() -> set[str]:
     own.update(service._units())
     for d in service.DROPIN_DIRS:
         own.update(glob.glob(f"{d}/*"))
+    own.update(service.own_dropins_now())   # los del gate también: por su contenido
     return own
 
 

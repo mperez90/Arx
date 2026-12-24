@@ -193,6 +193,7 @@ def _own_artifacts() -> tuple[dict[str, str], set[str]]:
     for d in service.DROPIN_DIRS:
         skip.update(glob.glob(f"{d}/*"))
     own = dict(integrity.own_artifacts())
+    own.update(service.own_dropins_now())   # sus drop-ins, por lo que dicen (también los del gate)
     # también las unidades de Arx selladas aparte (arx-gate, el temporizador de learn --auto): Rocky 9, el enlace de
     # `systemctl enable arx-gate` salía como integridad alta
     names = {os.path.basename(p): p for p in (*service._units(), *self_units)

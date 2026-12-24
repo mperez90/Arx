@@ -11836,6 +11836,14 @@ def _dropins_wanted() -> dict[str, str]:
     return out
 
 
+def _retire_own(path: str) -> None:
+    try:
+        from arx.modules import integrity
+        integrity.retire_own(path)
+    except Exception as _err:  # noqa: BLE001 - retirarlo de la base nunca impide quitar el fichero
+        vitals.swallowed("selfprotect._retire_own", _err)
+
+
 def write_dropin() -> bool:
     try:
         from arx.modules import safepath
@@ -11851,6 +11859,8 @@ def write_dropin() -> bool:
 def remove_dropin() -> bool:
     removed, ok = False, True
     for path in dropins():
+        if os.path.exists(path):
+            _retire_own(path)          # Arx quita lo suyo: que la base no lo eche en falta
         try:
             os.unlink(path)
             removed = True

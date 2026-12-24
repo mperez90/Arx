@@ -1538,6 +1538,27 @@ def stopped(env=None, notify_send=None) -> int:
     return 0
 
 
+def own_dropins_now() -> dict[str, str]:
+    """{ruta: sha256} de los drop-ins de las unidades de Arx (también los del gate, sellado aparte) que dicen
+    exactamente lo que escribe Arx (_own_dropin: la autoprotección, los topes aceptados): son de Arx por su contenido,
+    no por cómo se llaman. Uno con otra cosa dentro no está aquí."""
+    import glob
+    import hashlib
+
+    from arx.modules import gate
+    out = {}
+    for d in (*DROPIN_DIRS, gate.UNIT_PATH + ".d"):
+        for path in glob.glob(f"{d}/*.conf"):
+            try:
+                with open(path, "rb") as f:
+                    raw = f.read(1 << 16)
+                if _own_dropin(path):
+                    out[path] = hashlib.sha256(raw).hexdigest()
+            except OSError:
+                continue
+    return out
+
+
 def _own_dropin(path: str) -> bool:
     """B4: el drop-in de la autoprotección es de Arx si dice exactamente lo que escribe Arx (solo niega la parada
     manual); con cualquier otra cosa dentro, es de otro."""
