@@ -109,6 +109,8 @@ install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/main
 # 0.1.2 (W3): la instalación de este paquete, para el paso de lo vigilado a la forma estricta (arx migrate-state): esta
 # versión, ahora. La quita el %post
 mkdir -p /run/arx 2>/dev/null && printf '%s\n' "$VERSION" > /run/arx/package-transaction 2>/dev/null || :
+# la versión que había, para la línea del script post (el rpm no se la pasa)
+[ -x /usr/bin/arx ] && /usr/bin/arx --version 2>/dev/null | sed -n 's/^Arx //p' > /run/arx/pkg-old-version 2>/dev/null || :
 # \$1 = 1 instalación, ≥ 2 actualización. Antes de sustituir el archive (zipimport lo reabre en cada import perezoso,
 # B63): el gate se para y el guardián se para con una parada planeada y una marca para volver a arrancarlo, como el
 # preinst del .deb. También en una instalación (\$1 = 1) que sustituye a un Arx instalado a mano que ya corre.
@@ -264,11 +266,17 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
   fi
 fi
 rm -f /run/arx/package-transaction
-if [ "\$1" -eq 1 ]; then
+# 0.1.2: en una actualización de un Arx ya configurado, una línea (de qué versión a cuál) y lo que quede pendiente;
+# la guía de instalación, solo cuando aún no está configurado (como el postinst del .deb)
+OLDV=\$(cat /run/arx/pkg-old-version 2>/dev/null || true); rm -f /run/arx/pkg-old-version
+if [ "\$1" -ge 2 ] && [ -f /etc/arx/config.json ]; then
+  echo "Arx \${OLDV:-?} -> $VERSION: updated."
+  [ -f /etc/systemd/system/arx.service ] || echo "  pending: the 24/7 defense is not installed:  sudo arx service install"
+else
   cat <<'MSG'
 
 Arx installed. To put it on guard:
-  sudo arx setup            # language, LLM model, authorization word, license
+  sudo arx setup            # language, your account (passphrase and authenticator app), AI model, license
   sudo arx recon            # map the server
   sudo arx learn            # learn what is normal (repeat over a few days)
   sudo arx learn --seal     # seal the baseline

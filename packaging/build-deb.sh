@@ -281,10 +281,17 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
   fi
 fi
 rm -f /run/arx/package-transaction
-cat <<'MSG'
+# 0.1.2: en una actualización de un Arx ya configurado, una línea (de qué versión a cuál) y lo que quede pendiente;
+# la guía de instalación, solo cuando aún no está configurado
+NEW=$(/usr/bin/arx --version 2>/dev/null | sed -n 's/^Arx //p')
+if [ -n "${2:-}" ] && [ -f /etc/arx/config.json ]; then
+  echo "Arx $2 -> ${NEW:-?}: updated."
+  [ -f /etc/systemd/system/arx.service ] || echo "  pending: the 24/7 defense is not installed:  sudo arx service install"
+else
+  cat <<'MSG'
 
 Arx installed. To put it on guard:
-  sudo arx setup            # language, LLM model, authorization word, license
+  sudo arx setup            # language, your account (passphrase and authenticator app), AI model, license
   sudo arx recon            # map the server
   sudo arx learn            # learn what is normal (repeat over a few days)
   sudo arx learn --seal     # seal the baseline
@@ -292,6 +299,7 @@ Arx installed. To put it on guard:
   sudo arx notify test      # check that alerts reach you
 
 MSG
+fi
 exit 0
 EOF
 chmod 0755 "$PKG/DEBIAN/postinst"

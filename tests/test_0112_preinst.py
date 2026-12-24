@@ -245,6 +245,7 @@ exit 0
 echo "arx $*" >> "$FAKE/calls"
 case "$*" in
   "authorize-upgrade --help") cat "$FAKE/arx.help" 2>/dev/null; exit 0 ;;
+  "--version") echo "Arx 0.1.3"; exit 0 ;;
   "authorize-upgrade --check stop") [ -f "$FAKE/verdict.msg" ] && cat "$FAKE/verdict.msg" >&2
     exit "$(cat "$FAKE/verdict.rc" 2>/dev/null || echo 0)" ;;
   "service uninstall") exit "$(cat "$FAKE/uninstall.rc" 2>/dev/null || echo 0)" ;;
@@ -703,3 +704,45 @@ class TheSharedHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WhatThePackageSaysAtTheEnd(_Scripts):
+    """After an upgrade of a configured Arx: one line, from which version to which, and what is left to do; the guide to
+    put it on guard, only when it is not configured yet (accounts, not the authorization word). The same in the .rpm."""
+
+    def postinst(self, *args):
+        return self.run_script(deb_script("postinst"), *args)
+
+    def test_an_upgrade_of_a_configured_arx_says_one_line(self):
+        with open(os.path.join(self.d, "etc/arx/config.json"), "w") as f:
+            f.write("{}\n")
+        r, _calls = self.postinst("configure", "0.1.2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Arx 0.1.2 -> 0.1.3: updated.", r.stdout)
+        self.assertNotIn("To put it on guard", r.stdout)
+        self.assertNotIn("pending", r.stdout)
+
+    def test_what_is_left_to_do_is_said(self):
+        with open(os.path.join(self.d, "etc/arx/config.json"), "w") as f:
+            f.write("{}\n")
+        os.unlink(os.path.join(self.d, "etc/systemd/system/arx.service"))
+        r, _calls = self.postinst("configure", "0.1.2")
+        self.assertIn("pending: the 24/7 defense is not installed:  sudo arx service install", r.stdout)
+
+    def test_a_new_install_shows_the_guide_with_the_account(self):
+        r, _calls = self.postinst("configure", "")
+        self.assertIn("To put it on guard", r.stdout)
+        self.assertIn("your account (passphrase and authenticator app)", r.stdout)
+        self.assertNotIn("authorization word", r.stdout)
+
+    def test_the_rpm_says_the_same(self):
+        with open(os.path.join(ROOT, "packaging", "build-rpm.sh"), encoding="utf-8") as f:
+            rpm = f.read()
+        post = rpm.split("\n%post\n", 1)[1].split("\n%preun\n", 1)[0]
+        self.assertIn('if [ "\\$1" -ge 2 ] && [ -f /etc/arx/config.json ]; then', post)
+        self.assertIn("-> $VERSION: updated.", post)
+        self.assertIn("pending: the 24/7 defense is not installed:  sudo arx service install", post)
+        self.assertIn("your account (passphrase and authenticator app)", post)
+        self.assertNotIn("authorization word", post)
+        self.assertIn("/run/arx/pkg-old-version", rpm.split("\n%pre\n", 1)[1].split("\n%post\n", 1)[0])
+
