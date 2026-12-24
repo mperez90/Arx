@@ -892,11 +892,12 @@ class GateRescue(unittest.TestCase):
         d = tempfile.mkdtemp(dir=_TMP)
         self.addCleanup(shutil.rmtree, d, True)
         pre = pre.replace("@ARX_DEB_VERSION@", "0.1.2").replace("/run/", d + "/run/").replace("/etc/", d + "/etc/")
+        pre = pre.replace("/sys/fs/cgroup/", d + "/cgroup/")     # los cgroups de un Arx instalado aquí no cuentan
         os.makedirs(os.path.join(d, "run", "systemd", "system"))
         os.makedirs(os.path.join(d, "bin"))
         with open(os.path.join(d, "bin", "systemctl"), "w") as f:
-            f.write('#!/bin/sh\necho "$*" >> "%s/calls"\ncase "$*" in *"-p MainPID arx"*) echo ActiveState=inactive; '
-                    'echo MainPID=0 ;; *ActiveState*) echo inactive ;; esac\nexit 0\n' % d)
+            f.write('#!/bin/sh\necho "$*" >> "%s/calls"\ncase "$*" in *"-p ActiveState -p "*) echo ActiveState=inactive; '
+                    'echo MainPID=0; echo ControlGroup= ;; *ActiveState*) echo inactive ;; esac\nexit 0\n' % d)
         with open(os.path.join(d, "bin", "dpkg"), "w") as f:   # 0.1.1.1 < 0.1.2; 0.1.2 no
             f.write('#!/bin/sh\n[ "$2" = 0.1.1.1 ] && [ "$3" = lt ] && exit 0\nexit 1\n')
         for n in ("systemctl", "dpkg"):

@@ -16,7 +16,7 @@ import time
 
 # hilo → (segundos sin una vuelta útil, si da vueltas aunque no pase nada, si sin él el gate no hace lo suyo)
 RULES = {"fanotify": (20.0, True, True), "kcover": (60.0, True, True), "accept": (20.0, False, True),
-         "watchdog": (30.0, True, False), "writer": (240.0, True, False)}
+         "watchdog": (30.0, True, False), "writer": (240.0, True, False), "rounds": (60.0, True, False)}
 FIRST_S = {"kcover": 180.0}      # la primera vuelta carga los programas del núcleo
 PAUSE_S = 10.0                   # sin que nadie mirara en esto: quien mira tampoco corría
 TOLD_S = 3600.0                  # lo que se sigue contando de un episodio que ya acabó
