@@ -793,8 +793,9 @@ _deep_seen: dict = {"at": -DEEP_SEARCH_EVERY_S, "paths": {}}
 
 
 def _deep_path_once(ino: int, tops: list[str], dev: int | None = None) -> str | None:
-    """La ruta de ese inodo, una vez por inodo y como mucho una búsqueda cada DEEP_SEARCH_EVERY_S; None si no se buscó o
-    no se encontró a tiempo (el aviso sale con el inodo y la cuenta)."""
+    """La ruta de ese inodo, recordada una vez encontrada, y como mucho una búsqueda cada DEEP_SEARCH_EVERY_S; None si
+    no se buscó o no se encontró a tiempo (el aviso sale con el inodo y la cuenta). Lo que no se encontró no se
+    recuerda: se vuelve a buscar en la vez siguiente que toque."""
     paths = _deep_seen["paths"]
     if ino in paths:
         return paths[ino]
@@ -802,10 +803,13 @@ def _deep_path_once(ino: int, tops: list[str], dev: int | None = None) -> str | 
     if now - _deep_seen["at"] < DEEP_SEARCH_EVERY_S:
         return None
     _deep_seen["at"] = now
-    paths[ino] = _deep_path(ino, tops, deadline=now + DEEP_SEARCH_S, dev=dev)
+    got = _deep_path(ino, tops, deadline=now + DEEP_SEARCH_S, dev=dev)
+    if got is None:
+        return None
+    paths[ino] = got
     if len(paths) > 256:
         paths.pop(next(iter(paths)))
-    return paths[ino]
+    return got
 
 
 def _deep_path(ino: int, tops: list[str], limit: int = 200000, deadline: float | None = None,

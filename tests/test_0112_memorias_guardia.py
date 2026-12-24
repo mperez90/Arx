@@ -21,6 +21,9 @@ KEYED = "recordado por la firma (o la clave) de lo que lo decide, sin guardar un
 STATE = "estado de lo ya visto, avisado o en curso: no es una respuesta recordada"
 # «módulo:almacén»: por qué puede seguir hecha a mano
 REVIEWED = {
+    "modules.gate:_deep_seen": "la ruta de un inodo, solo una vez encontrada; lo no encontrado se vuelve a buscar",
+    "modules.selfprotect:_in_force_cache": "lo avalado por el gate, por la firma de config.json y su generación; sin "
+                                           "respuesta se reintenta con espera creciente y no se guarda nada",
     "modules.selfprotect:_unit_code_seen": KEYED,
     "modules.smbprobe:_touch_seen": STATE,
     "modules.uprobes:_cache": "la lista de ahora, rehecha cada TTL_S; con una fuente sin leer se rehace al poco",

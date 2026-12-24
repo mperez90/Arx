@@ -228,6 +228,23 @@ class C1_3AnUnknownBinaryIsNotAMiner(unittest.TestCase):
         self.assertEqual(ev, [])
 
 
+class ADeepPathNotFoundIsSearchedAgain(unittest.TestCase):
+    def setUp(self):
+        from arx.modules import gate
+        self.g = gate
+        saved = {"at": gate._deep_seen["at"], "paths": dict(gate._deep_seen["paths"])}
+        self.addCleanup(lambda: gate._deep_seen.update(at=saved["at"], paths=saved["paths"]))
+        gate._deep_seen.update(at=-1e9, paths={})
+
+    def test_not_found_in_time_is_not_kept(self):
+        found = iter([None, "/srv/a/b/c/x"])
+        with mock.patch.object(self.g, "_deep_path", lambda ino, tops, deadline=None, dev=None: next(found)), \
+                mock.patch.object(self.g.time, "monotonic", side_effect=[1000.0, 1000.0 + self.g.DEEP_SEARCH_EVERY_S + 1]):
+            self.assertIsNone(self.g._deep_path_once(7, ["/srv"]))
+            self.assertEqual(self.g._deep_path_once(7, ["/srv"]), "/srv/a/b/c/x")
+        self.assertEqual(self.g._deep_seen["paths"], {7: "/srv/a/b/c/x"})
+
+
 class TheUnitFilesAreReadAgainIfOneCouldNotBe(unittest.TestCase):
     def setUp(self):
         from arx.modules import selfprotect
