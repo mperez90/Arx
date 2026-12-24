@@ -959,7 +959,8 @@ class TheSet(Fake):
             gone.assert_not_called()
 
     def test_an_older_set_gets_the_new_maps(self):
-        for schema in (3, 4, 5):
+        for schema, names in ((3, ("knobs", "judged", "killed")), (4, ("knobs", "judged", "killed")),
+                              (5, ("knobs", "judged", "killed")), (bpflsm.SYSCTL_SCHEMA, ("killed",))):
             with self.subTest(schema=schema):
                 fds = {"ids": self.k.fd(), "occupied": self.k.fd(), "knobs": self.k.fd()}
                 self.k.maps.update({fd: {} for fd in fds.values()})
@@ -972,13 +973,14 @@ class TheSet(Fake):
                         mock.patch.object(bpflsm.SecretGuard, "mend", lambda s, links, b: order.append("mend")):
                     self.assertTrue(g.upgrade_programs())
                     self.assertTrue(g.upgrade_programs())
-                new = {n: g.fds[n] for n in ("knobs", "judged")}
-                self.assertNotEqual(new["knobs"], fds["knobs"])     # lo que hubiera con ese nombre no vale
-                self.assertEqual(order, [(new["knobs"], "knobs"), (new["judged"], "judged"), "mend"])
-                self.assertEqual(set(self.k.maps[fds["ids"]]), {struct.pack("<I", i) for i in new.values()})
+                new = {n: g.fds[n] for n in names}
+                self.assertEqual(order, [*((new[n], n) for n in names), "mend"])
+                kept = set() if "knobs" in names else {fds["knobs"]}
+                self.assertEqual(set(self.k.maps[fds["ids"]]), {struct.pack("<I", i) for i in {*new.values(), *kept}})
                 self.assertEqual({n: g.ids[n] for n in new}, new)
                 self.assertEqual(self.k.maps[fds["occupied"]][bytes(4)], struct.pack("<I", bpflsm.SET_SCHEMA))
-                self.assertIn(fds["knobs"], self.k.closed)
+                # lo que hubiera con ese nombre no vale en un conjunto que aún no lo traía
+                self.assertEqual((g.fds["knobs"] != fds["knobs"], fds["knobs"] in self.k.closed), (not kept, not kept))
 
     def test_a_map_that_cannot_be_pinned_leaves_nothing_in_ids(self):
         fds = {"ids": self.k.fd()}

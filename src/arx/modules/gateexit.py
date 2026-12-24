@@ -1,8 +1,9 @@
 """Arx · gateexit: cómo acabó el gate anterior, según el diario de systemd.
 
 El guardián ve que el gate que contesta es otro y pregunta aquí por el que se fue: si acabó por su cuenta, porque dejó de
-latir, por falta de memoria o por una señal fuera de una parada pedida a systemd. Lo último se avisa como crítico, con los últimos
-intentos sobre los procesos de Arx que negó el núcleo.
+latir, por falta de memoria o por una señal fuera de una parada pedida a systemd. Lo último se avisa como crítico (alto, si la
+mandó alguien con la ventana de una cuenta), con quién la mandó, si el conjunto del gate lo apuntó, y los últimos intentos
+sobre los procesos de Arx que negó el núcleo.
 
 Solo cuentan las entradas que escribió systemd (_PID=1), entre el arranque del gate anterior y el del que contesta."""
 from __future__ import annotations
@@ -14,6 +15,7 @@ import time
 
 from arx import runcmd
 from arx.i18n import tr
+from arx.modules import vitals
 from arx.textio import textlines
 
 UNIT = "arx-gate.service"
@@ -64,16 +66,41 @@ def _signal(n: int) -> str:
         return str(n)
 
 
+def _sent(sig: int, since: float, until: float) -> dict | None:
+    """Quién mandó esa señal al gate entre esas horas, según lo que apunta el conjunto del gate (bpflsm.last_killed). None si
+    no consta: la mandó el propio núcleo (falta de memoria, un fallo del programa) o el conjunto no lo apunta."""
+    from arx.modules import bpflsm
+    try:
+        got = bpflsm.last_killed()
+    except (OSError, ValueError, AttributeError) as e:
+        vitals.swallowed("gateexit._sent", e)
+        return None
+    return next((k for k in got if k["sig"] == sig and since - SLACK_S <= k["at"] <= until + SLACK_S), None)
+
+
+def _sender(sent: dict | None) -> str:
+    if sent is None:
+        return ""
+    who = f"{sent['comm'] or '?'} (pid {sent['sender']}, uid {sent['uid']})"
+    if sent["by"] == "systemd":
+        return tr(". systemd sent it: someone asked it to (systemctl kill)")
+    if sent["by"] == "account":
+        return tr(". {who} sent it, with the window of an Arx account open", who=who)
+    return tr(". {who}, one of Arx's own processes, sent it", who=who)
+
+
 def finding(started: float, previous: float) -> dict | None:
     """El hallazgo de un gate que acabó por una señal, o None si acabó de otra forma o no se sabe."""
     got = last_exit(previous, started)
     if got is None or got["code"] not in BY_SIGNAL or got["result"] in ("watchdog", "oom-kill", "timeout"):
         return None
     name, now = _signal(got["status"]), time.time()
+    sent = _sent(got["status"], previous, started)
     who = list(dict.fromkeys(f"{comm} (pid {pid}{', ' + exe if exe else ''})" for at, comm, pid, exe in _tries
                              if 0 <= now - at <= RECENT_S))
-    return {"sev": "crit", "kind": "self_tamper", "item": UNIT,
+    return {"sev": "high" if sent and sent["by"] == "account" else "crit", "kind": "self_tamper", "item": UNIT,
             "detail": tr("Arx's gate ended by the signal {sig}, outside a stop ordered through systemd; it is running again", sig=name)
+            + _sender(sent)
             + (tr(". What the kernel stopped against Arx just before: {who}", who="; ".join(who)) if who else ""),
             "why": tr("the kernel keeps signals from outside away from Arx's processes: look at who had root then, and at "
                       "journalctl -u arx-gate"),

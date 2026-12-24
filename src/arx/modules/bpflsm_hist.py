@@ -12,6 +12,7 @@ from arx.modules.bpflsm import (  # noqa: F401
     MAPW_MARK, PIN_MARK, PTRACE_MARK, PTRACE_MODE_ATTACH, RELAY_OK_SIGNALS, ROLE_GATE, ROLE_GUARD, ROLE_RELAY,
     SECRET_MARK, _sec_pinned, _sec_target_relay, _sec_vacant, _sec_who, add_imm, and_imm, assemble, atomic_add_dw, call,
     exit_, ld_map_fd, ldx_dw, ldx_w, mov_imm, mov_reg, st_dw, st_w, stx_dw, stx_w)
+from arx.modules.bpflsm import _sec_tail as _sec_tail4      # la cola desde el esquema 4 (la clase del intento en la clave)
 
 
 def _sec_tail(tries_fd: int) -> list:
@@ -460,6 +461,19 @@ def _v_kill_21fb7237(off: dict, m: dict) -> bytes:
     ])
 
 
+def _v_kill_b5114a90(off: dict, m: dict) -> bytes:
+    """El kill de los esquemas 4 a 6: solo la guarda del relevo."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_w(7, 6, 16),                       # la señal (tercer argumento)
+        *[("jeq_imm", 7, sig, "allow") for sig in RELAY_OK_SIGNALS],
+        ldx_dw(1, 6, 0),                       # el destino
+        *_sec_target_relay(off, m["who"], 1, "allow"),
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
+        *_sec_tail4(m["tries"]),
+    ])
+
+
 def _v_ptrace_a2d824ca(off: dict, m: dict) -> bytes:
     """El ptrace del esquema 3 (variante a2d824ca)."""
     return assemble([
@@ -477,7 +491,7 @@ def _v_ptrace_a2d824ca(off: dict, m: dict) -> bytes:
 
 OLD_BUILDS = {
     "l_ptrace": (_v_ptrace_a2d824ca,),
-    "l_kill": (_v_kill_21fb7237,),
+    "l_kill": (_v_kill_b5114a90, _v_kill_21fb7237,),
     "l_ioctl": (_v_open_ce9c4381, _v_open_24807a19,),
     "l_lock": (_v_open_ce9c4381, _v_open_24807a19,),
     "l_map": (_v_map_047bf4da, _v_map_25536b52, _v_map_3ff39c5a, _v_map_7a8e1e6b, _v_map_97b756e2, _v_map_f811ca94,),
@@ -495,6 +509,7 @@ DIGESTS = {
     "_v_umount_a7892f18": "a7892f18",
     "_v_map_f811ca94": "f811ca94",
     "_v_kill_21fb7237": "21fb7237",
+    "_v_kill_b5114a90": "b5114a90",
     "_v_ptrace_a2d824ca": "a2d824ca",
     "_v_open_ce9c4381": "ce9c4381",
     "_v_map_047bf4da": "047bf4da",

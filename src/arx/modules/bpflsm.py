@@ -1335,7 +1335,7 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
 # (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try); 5 = también
 # file_ioctl_compat (los ioctl de 32 bits), con la regla de file_ioctl; SYSCTL_SCHEMA = l_bpf, l_prog y los mapas `knobs` y
-# `judged` (sysctlguard); PROC_SCHEMA = l_sigio y l_limit (procguard) y l_switch. Un gate que adopta uno de esquema menor
+# `judged` (sysctlguard); PROC_SCHEMA = l_sigio y l_limit (procguard), l_switch y el mapa `killed`. Un gate que adopta uno de esquema menor
 # pone sus programas encima (upgrade_programs)
 SYSCTL_SCHEMA = 6
 PROC_SCHEMA = SYSCTL_SCHEMA + 1
@@ -2011,18 +2011,54 @@ def _sec_target_relay(off: dict, who_fd: int, task_reg: int, no: str) -> list:
     ]
 
 
+KILLED = struct.Struct("<IIIIQII16s")     # señal, tgid y uid de quien la mandó, tgid del gate, cuándo (ns), por qué pasó, 0, nombre
+KILLED_WHY = {1: "systemd", 2: "account", 3: "arx"}
+
+
+def _killed_note(killed_fd: int) -> list:
+    """Apunta en `killed` la señal que le llega al gate (r7), con su tgid en r8, quién la manda en [r10-16] y por qué pasa
+    en r9."""
+    return [stx_w(10, 7, -112), ldx_w(1, 10, -16), stx_w(10, 1, -108),
+            call(HELPER_UID_GID), stx_w(10, 0, -104), stx_w(10, 8, -100),
+            call(HELPER_KTIME), stx_dw(10, 0, -96), stx_w(10, 9, -88), st_w(10, -84, 0),
+            st_dw(10, -80, 0), st_dw(10, -72, 0), mov_reg(1, 10), add_imm(1, -80), mov_imm(2, 16), call(HELPER_COMM),
+            st_w(10, -60, 0), ld_map_fd(1, killed_fd), mov_reg(2, 10), add_imm(2, -60), mov_reg(3, 10), add_imm(3, -112),
+            mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE)]
+
+
 def sec_kill_program(off: dict, m: dict) -> bytes:
     """task_kill: al relevo registrado solo le llegan de fuera las señales inofensivas, SIGTERM y SIGINT (las decide
     él, como el guardián); SIGKILL, SIGSTOP y las demás, solo de un proceso registrado en el conjunto (tampoco pid 1:
-    `systemctl kill -s KILL` no lo saca; una parada de verdad le llega como SIGTERM)."""
+    `systemctl kill -s KILL` no lo saca; una parada de verdad le llega como SIGTERM). Al gate registrado, las que no son
+    inofensivas solo le llegan de un proceso registrado, de systemd (pid 1) o con la ventana de una cuenta (`knobs`,
+    KNOB_SYSRQ), y la última queda apuntada en `killed` (SecretGuard.killed_by): lo que manda el propio núcleo no pasa
+    por aquí."""
+    window = [] if m.get("knobs") is None else [
+        *_knob(m["knobs"], KNOB_SYSRQ), ("jeq_imm", 0, 0, "no"), ldx_dw(6, 0, 8), call(HELPER_KTIME),
+        mov_imm(9, 2), ("jgt_reg", 6, 0, "passes")]
     return assemble([
         mov_reg(6, 1),
         ldx_w(7, 6, 16),                       # la señal (tercer argumento)
-        *[("jeq_imm", 7, sig, "allow") for sig in RELAY_OK_SIGNALS],
+        *[("jeq_imm", 7, sig, "allow") for sig in HARMLESS_SIGNALS],
         ldx_dw(1, 6, 0),                       # el destino
-        *_sec_target_relay(off, m["who"], 1, "allow"),
+        ldx_w(8, 1, off["tgid"]), stx_w(10, 8, -16), st_w(10, -12, ROLE_RELAY),
+        ldx_dw(2, 1, off["group_leader"]), ldx_dw(3, 2, off["start"]), div_imm(3, NSEC_PER_TICK), stx_dw(10, 3, -8),
+        ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16), call(HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "relay"),
+        st_w(10, -12, ROLE_GATE),
+        ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16), call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"),
+        *_sec_vacant(m["occupied"], "allow"),
+        call(HELPER_PID_TGID), rsh_imm(0, 32), ("jeq_reg", 0, 8, "allow"),      # él mismo
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "arx"),
+        mov_imm(9, 1), ldx_w(1, 10, -16), ("jeq_imm", 1, 1, "passes"),
+        *window,
+        ("ja", "no"),
+        "arx", mov_imm(9, 3),
+        "passes", *(_killed_note(m["killed"]) if m.get("killed") is not None else []), ("ja", "allow"),
+        "relay",
+        *[("jeq_imm", 7, sig, "allow") for sig in RELAY_OK_SIGNALS if sig not in HARMLESS_SIGNALS],
+        call(HELPER_PID_TGID), rsh_imm(0, 32), ("jeq_reg", 0, 8, "allow"),      # él mismo
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
-        *_sec_tail(m["tries"]),
+        "no", *_sec_tail(m["tries"]),
     ])
 
 
@@ -2640,7 +2676,8 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
                  "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, 64, b"arx_sec_anchor"),
-                 "knobs": (4, 16, 4, b"arx_sec_knobs"), "judged": (4, 16, 1, b"arx_sec_judged")}
+                 "knobs": (4, 16, 4, b"arx_sec_knobs"), "judged": (4, 16, 1, b"arx_sec_judged"),
+                 "killed": (4, KILLED.size, 1, b"arx_sec_killed")}
 SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs")
 # tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
 # mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
@@ -2649,9 +2686,11 @@ SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchor
 # sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
 # Desde SYSCTL_SCHEMA: `knobs`, lo que el gate les dice a estos programas (KNOB_SYSRQ: la base de kernel.sysrq y hasta cuándo
 # vale una ventana, en el CLOCK_MONOTONIC del núcleo), `judged`, lo que sec_prog_program le contesta, y desde
-# PROC_SCHEMA, KNOB_OPEN: 1 si las claves las guarda sec_switch_program (l_switch)
-SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged")
-SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged")}   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
+# PROC_SCHEMA, KNOB_OPEN: 1 si las claves las guarda sec_switch_program (l_switch), y `killed`, la última señal que le llegó
+# al gate (sec_kill_program)
+SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged", "killed")
+SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged"),   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
+                PROC_SCHEMA: ("killed",)}
 KNOB_SYSRQ, KNOB_OPEN, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 1, 2, 3
 EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # Anclas del arranque, en su propio mapa del conjunto (opcional, como `episode`): lo que un gate deja dicho al irse para
@@ -2684,6 +2723,38 @@ def anchor_key(kind: int, aux: int, aid: int) -> bytes:
 
 def anchor_value(at: float, digest: bytes) -> bytes:
     return struct.pack("<d", float(at)) + bytes(digest or b"")[:32].ljust(32, b"\0")
+
+
+def killed_note(raw: bytes | None) -> dict | None:
+    """Lo que sec_kill_program dejó en `killed`: {"sig", "sender", "uid", "gate", "at" (hora del reloj), "by" (KILLED_WHY),
+    "comm"}. None si no hay nada."""
+    if raw is None or len(raw) < KILLED.size:
+        return None
+    sig, sender, uid, gate, ktime, why, _zero, comm = KILLED.unpack_from(raw)
+    if not gate:
+        return None
+    ago = max(0, time.monotonic_ns() - timens_monotonic_offset_ns() - ktime) / 1e9
+    return {"sig": sig, "sender": sender, "uid": uid, "gate": gate, "at": time.time() - ago, "by": KILLED_WHY.get(why, "?"),
+            "comm": comm.split(b"\0", 1)[0].decode("utf-8", "replace")}
+
+
+def last_killed(root: str | None = None) -> list[dict]:
+    """La última señal que llegó al gate de cada conjunto fijado (leer lo deja el núcleo a todos), como killed_note."""
+    out = []
+    for path in secret_sets(root):
+        try:
+            fd = obj_get(os.path.join(path, "killed"), BPF_F_RDONLY)
+        except OSError:
+            continue                      # un conjunto de antes, sin ese mapa
+        try:
+            got = killed_note(map_items(fd, 4, KILLED.size, 1).get(struct.pack("<I", 0)))
+        except OSError:
+            got = None
+        finally:
+            os.close(fd)
+        if got is not None:
+            out.append(got)
+    return out
 
 
 def anchor_entries(root: str | None = None) -> list[dict] | None:
@@ -3572,6 +3643,19 @@ class SecretGuard:
         for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2]).items():
             out[struct.unpack("<IIQ", k)] = (struct.unpack_from("<d", v)[0], bytes(v[8:40]))
         return out
+
+    def killed_by(self, pid: int) -> dict | None:
+        """La última señal que le llegó de fuera al gate `pid` de este conjunto (killed_note: "sig", "sender", "uid", "comm",
+        "at", "by"), sin contar las inofensivas. None si no le llegó ninguna (una que manda el núcleo, como la falta de
+        memoria, no se apunta), si no se sabe o si el conjunto es de antes de ese mapa."""
+        fd = self.fds.get("killed")
+        if fd is None:
+            return None
+        try:
+            got = killed_note(_elem(BPF_MAP_LOOKUP_ELEM, fd, struct.pack("<I", 0), b"\0" * KILLED.size))
+        except OSError:
+            return None
+        return got if got is not None and got["gate"] == pid else None
 
     def episode_drop(self, eid: int) -> None:
         fd = self.fds.get("episode")
