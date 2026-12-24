@@ -422,6 +422,19 @@ class Marks(unittest.TestCase):
         self.assertFalse(g._walk_due(1000.0))
 
 
+    def test_the_roots_are_opened_for_open_by_handle_at(self):
+        """open_by_handle_at toma su mount_fd con fdget: un descriptor O_PATH da EBADF (el lab de Debian 13 lo vio: lo
+        movido fuera no se desmarcaba)."""
+        with tempfile.TemporaryDirectory() as a:
+            g = gate_with(FakeLibc(), [a])
+            flags = []
+            real = os.open
+            with mock.patch.object(os, "open", side_effect=lambda p, f, *x, **k: flags.append(f) or real(p, f, *x, **k)):
+                (fd,) = g._top_fds()
+            os.close(fd)
+            self.assertFalse(flags[0] & getattr(os, "O_PATH", 0x200000))
+            self.assertTrue(flags[0] & os.O_DIRECTORY)
+
 def gate_mod():
     from arx.modules import gate
     return gate

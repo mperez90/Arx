@@ -1929,9 +1929,9 @@ class Gate:
         if fds is None:
             fds = self.top_fds = {}
         for top in self.tops:
-            if top not in fds:
+            if top not in fds:   # (no O_PATH: open_by_handle_at toma su mount_fd con fdget, que no los acepta)
                 with contextlib.suppress(OSError):
-                    fds[top] = os.open(top, getattr(os, "O_PATH", 0) | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+                    fds[top] = os.open(top, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
         for top in [t for t in fds if t not in self.tops]:
             with contextlib.suppress(OSError):
                 os.close(fds.pop(top))
