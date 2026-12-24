@@ -669,7 +669,7 @@ def _audit_off_cause() -> str | None:
     """Lo que en la configuración de esta máquina deja la auditoría del núcleo apagada al arrancar: audit=0 en la línea
     del núcleo, o un -e 0 en las reglas que carga augenrules. None si nada."""
     try:
-        with open(PROC_CMDLINE, encoding="utf-8", errors="replace") as f:
+        with open(PROC_CMDLINE, encoding="utf-8", errors="replace", newline="\n") as f:
             if "audit=0" in f.read(1 << 16).split():
                 return tr("audit=0 on the kernel command line")
     except OSError:
