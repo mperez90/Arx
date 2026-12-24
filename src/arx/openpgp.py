@@ -717,7 +717,9 @@ def _cert(group: list) -> Cert | None:
         binds = [g for g in sigs if g.type == 0x18 and self_ok(g, blob, s.key)]
         if not binds:
             continue
-        last = max(binds, key=lambda g: g.created)
+        legacy = pinned is not None and material_sha256(s.key) in pinned
+        # a igual fecha, la unión cuya firma cruzada verifica (la misma unión sin su zona sin resumir verifica igual)
+        last = max(binds, key=lambda g: (g.created, _backsig_ok(g, primary, s.key, blob, legacy)))
         s.flags = last.flags or 0
         s.expires = s.key.created + last.key_expires_after if last.key_expires_after else None
         if s.flags & FLAG_SIGN and not _backsig_ok(last, primary, s.key, blob,
@@ -952,6 +954,17 @@ KEEP_UIDS_MAX = 8          # rev-firmas2: de cuántas identidades conserva decis
 KEEP_TAGS = (2, 6, 13, 14, 17)
 
 
+def _better_bind(new: Signature, old: Signature | None, primary: PubKey, subkey: PubKey, blob: bytes,
+                 pinned) -> bool:
+    """¿`new` manda sobre `old`? La más nueva; a igual fecha, la que trae una firma cruzada que verifica."""
+    if old is None or new.created > old.created:
+        return True
+    if new.created < old.created:
+        return False
+    legacy = pinned is not None and material_sha256(subkey) in pinned
+    return _backsig_ok(new, primary, subkey, blob, legacy) and not _backsig_ok(old, primary, subkey, blob, legacy)
+
+
 def _decisive_revocation(sigs: list) -> list:
     """De las revocaciones que verifican, la que decide: una dura (cualquiera: invalida desde siempre) o, si no hay, la
     blanda más antigua (invalida desde antes)."""
@@ -1032,7 +1045,7 @@ def decisive(data: bytes, want: set | None = None) -> bytes:
                 if sig.type == 0x28 and _revocation_ok(primary, sig, blob):
                     st["revs"].append((sig, body))
                 elif sig.type == 0x18 and _self_ok(primary, pinned, sig, blob, ctx[2]) and \
-                        (st["bind"] is None or sig.created >= st["bind"][0].created):
+                        _better_bind(sig, st["bind"][0] if st["bind"] else None, primary, ctx[2], blob, pinned):
                     st["bind"] = (sig, body)
         out.append(encode_packet(6, g[0][1]))
         out += [encode_packet(2, b) for _s, b in _decisive_revocation(revs)]
@@ -1056,24 +1069,25 @@ def key_groups(data: bytes, want: set | None = None) -> list[tuple[str, list]]:
     paquetes de llave (primaria, identidades, subllaves, firmas) y enteros (uno cortado al final, y lo de después,
     fuera)."""
     wanted = {w.upper() for w in want} if want is not None else None
-    out: list[tuple[str, list]] = []
-    keep = False
+    groups: dict[str, list] = {}        # la misma primaria varias veces en un llavero: un solo grupo, con sus topes
+    cur = None
     try:
         for tag, body in packets(data):
             if tag == 6:
                 try:
                     fpr = _pubkey(body, strict=False).fpr
                 except Error:
-                    keep = False
+                    cur = None
                     continue
-                keep = wanted is None or fpr in wanted
-                if keep:
-                    out.append((fpr, [(tag, body)]))
-            elif keep and tag in KEEP_TAGS and len(out[-1][1]) < 4096:
-                out[-1][1].append((tag, body))
+                if (wanted is not None and fpr not in wanted) or (fpr not in groups and len(groups) >= MAX_CERTS):
+                    cur = None
+                    continue
+                cur = groups.setdefault(fpr, [(tag, body)])
+            elif cur is not None and tag in KEEP_TAGS and len(cur) < 4096:
+                cur.append((tag, body))
     except Error:
         pass
-    return out
+    return list(groups.items())
 
 
 def encode_group(group: list) -> bytes:

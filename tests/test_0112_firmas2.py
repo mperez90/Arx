@@ -255,6 +255,26 @@ class TheCopyIsBuiltInOrder(unittest.TestCase):
             pkgseal._preserved({self.k.fpr})
         self.assertLessEqual(len(n), 1)
 
+    def test_at_the_same_date_the_binding_with_its_cross_signature(self):
+        """La firma cruzada va en la zona sin resumir: la misma unión sin ella verifica igual y tiene la misma fecha. A
+        igual fecha manda la que trae la cruzada (la subllave sigue pudiendo firmar)."""
+        k = LegacyKey(self_hash="sha256", sub=(1_600_000_100, 0x02, "sha256", "sha256"))
+        full = k.keyring()
+        both = k.blob + k.sub_blob
+        bare = _pkt(2, k._sig("sha256", both, 0x18, _sub(27, bytes([0x02])), b"", created=1_600_000_101))
+        head = full.index(_pkt(14, k.sub_body))
+        stripped = full[:head] + _pkt(14, k.sub_body) + bare
+        for disk in (full + stripped, stripped + full):
+            sub = openpgp.merge_certs([openpgp.decisive(disk)])[0].subkeys[0]
+            self.assertTrue(sub.flags & openpgp.FLAG_SIGN, "la cruzada se perdió")
+            sub = openpgp.merge_certs([disk])[0].subkeys[0]
+            self.assertTrue(sub.flags & openpgp.FLAG_SIGN, "_cert, igual")
+
+    def test_the_same_key_many_times_in_one_file_is_one_group(self):
+        ring = self.k.keyring()
+        groups = openpgp.key_groups(ring * 50)
+        self.assertEqual([f for f, _g in groups], [self.k.fpr])
+
     def test_the_same_signature_counts_in_each_place(self):
         g = [(6, b"P"), (14, b"A"), (2, b"\x04\x18S"), (14, b"B"), (2, b"\x04\x18S"), (14, b"A"), (2, b"\x04\x18S"),
              (2, b"\x04\x20R"), (13, b"u"), (2, b"\x04\x20R")]
