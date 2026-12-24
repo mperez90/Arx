@@ -2574,7 +2574,8 @@ class RevGatepin8(unittest.TestCase):
         for st, want in (({"started": 1, "registered": False}, 1), ({"started": 1, "registered": True}, 0),
                          ({"started": 1, "totp_wait": True}, 1)):
             tried.clear()
-            with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: st), \
+            with mock.patch.dict(selfprotect._relay_seen, {"marks": None}), \
+                    mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: st), \
                     mock.patch.object(selfprotect, "_try_handover", lambda s: tried.append(s)), \
                     mock.patch.object(selfprotect, "_refresh_seen", lambda s: None):
                 selfprotect._secrets_relay_once()

@@ -250,6 +250,54 @@ class WhatTheGateReadsAgain(unittest.TestCase):
         self.assertEqual(seen[3:], [f"{d}/usr/bin/{n}" for n in ("lvm", "swapon", "fsck")])
 
 
+class WhatTheGuardianAsksAgain(unittest.TestCase):
+    def test_the_gate_every_turn_while_something_is_new_and_less_often_in_calm(self):
+        now, asked, marks = [1000.0], [], ["a"]
+        answer = {"started": 5.0, "registered": True, "accounts": "x"}
+
+        def turns(n):
+            asked.clear()
+            for _ in range(n):
+                now[0] += selfprotect.SECRETS_RELAY_S
+                selfprotect._secrets_relay_once()
+            return len(asked)
+        with mock.patch.dict(selfprotect._relay_seen, {"marks": None, "since": -1e18, "asked": -1e18}), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: now[0]), \
+                mock.patch.object(selfprotect.statsig, "settling_at", lambda path: marks[0]), \
+                mock.patch.object(selfprotect, "_watch_sig", lambda key: "cuentas"), \
+                mock.patch.object(selfprotect, "_refresh_seen", lambda st: None), \
+                mock.patch.object(selfprotect, "_try_handover", lambda st: None), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: asked.append(1) or dict(answer)):
+            self.assertEqual((turns(10), turns(30)), (10, 6))          # 20 s en cada vuelta; después, un minuto: 6
+            marks[0] = "b"                                             # el socket del gate es otro
+            self.assertEqual((turns(10), turns(30)), (10, 6))
+            for bad in ({"registered": False}, {"totp_wait": True}, {"started": None}):
+                before = dict(answer)
+                answer.update(bad)
+                turns(5)                                               # como mucho a los 10 s se entera
+                self.assertEqual(turns(30), 30, bad)
+                answer.clear()
+                answer.update(before)
+                self.assertEqual((turns(10), turns(30)), (9, 6), bad)       # 20 s desde la última vez que algo faltaba
+
+    def test_an_owner_is_confirmed_without_walking_the_lists(self):
+        from arx.modules import pkgdb, provenance, tpmusers
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(pkgdb, "INFO_DIR", d), \
+                mock.patch.dict(tpmusers._owner_mem, {}, clear=True), mock.patch.dict(tpmusers._list_mem, {}, clear=True), \
+                mock.patch.dict(provenance._told, {"pkgs": {}}), mock.patch("arx.modules.statsig.settled", return_value=True), \
+                mock.patch.object(provenance, "package_of", lambda p: None):
+            with open(f"{d}/libtss2:arm64.list", "w") as f:
+                f.write("/usr/bin/tpm-a\n")
+            tpmusers._owner_mem["/usr/bin/tpm-a"] = "libtss2"
+            self.assertEqual(tpmusers.owner_of("/usr/bin/tpm-a"), "libtss2:arm64")    # la de su arquitectura
+            with mock.patch.object(tpmusers.glob, "glob", side_effect=AssertionError("sin recorrer")), \
+                    mock.patch.object(tpmusers, "open", side_effect=AssertionError("sin leer"), create=True):
+                self.assertEqual(tpmusers.owner_of("/usr/bin/tpm-a"), "libtss2:arm64")
+            with open(f"{d}/libtss2:arm64.list", "w") as f:
+                f.write("/usr/bin/otro-nombre\n")
+            self.assertIsNone(tpmusers.owner_of("/usr/bin/tpm-a"))
+
+
 class ThePortsInPieces(unittest.TestCase):
     """La pasada por todos los puertos, repartida entre barridos."""
 

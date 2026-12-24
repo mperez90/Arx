@@ -13877,11 +13877,14 @@ def secrets_handover(st: dict) -> list[dict]:
 
 
 SECRETS_RELAY_S = 2.0
-_relay = {"on": False}
+SECRETS_CALM_S = 20.0     # sin nada nuevo desde hace esto, al gate se le pregunta cada SECRETS_SURE_S y no en cada vuelta
+SECRETS_SURE_S = 10.0
+_relay: dict = {"on": False}
+_relay_seen: dict = {"marks": None, "since": -1e18, "asked": -1e18}
 
 
 def start_secrets_relay() -> None:
-    """En el guardián: un hilo que pregunta cada SECRETS_RELAY_S si el gate espera los secretos y, si es así, hace el
+    """En el guardián: un hilo que mira cada SECRETS_RELAY_S si el gate espera los secretos y, si es así, hace el
     relevo ya (el barrido, cada 30 s, dejaba el gate sin poder comprobar códigos hasta medio minuto tras reiniciarse).
     Los avisos los sigue dando el barrido."""
     if _relay["on"]:
@@ -14024,10 +14027,20 @@ def _wait_guard_registered(timeout: float = GUARD_REGISTER_WAIT_S, sleep=time.sl
 
 def _secrets_relay_once() -> None:
     """Una vuelta del hilo de los secretos: si el gate espera los secretos o perdió su registro en el conjunto (lab de
-    gatepin), el paso ya."""
+    gatepin), el paso ya. Se le pregunta en cada vuelta mientras el gate o las cuentas son nuevos o algo le falta; cuando
+    todo lleva SECRETS_CALM_S igual, cada SECRETS_SURE_S."""
+    now, marks, seen = time.monotonic(), (statsig.settling_at(SOCK), _watch_sig("accounts")), _relay_seen
+    if marks != seen["marks"]:                 # otro gate (crea su socket al arrancar), o cambió una cuenta
+        seen.update(marks=marks, since=now)
+    elif now - seen["since"] >= SECRETS_CALM_S and now - seen["asked"] < SECRETS_SURE_S:
+        return
+    seen["asked"] = now
     st = ask_gate({"op": "secrets_state"}, timeout=2.0) or {}
-    if (st.get("totp_wait") or st.get("registered") is False) and st.get("started"):
+    missing = st.get("totp_wait") or st.get("registered") is False
+    if missing and st.get("started"):
         _try_handover(st)          # los avisos, del barrido (secrets_handover)
+    if missing or not st.get("started"):
+        seen["since"] = now
     _refresh_seen(st)
 
 
