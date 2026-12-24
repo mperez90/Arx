@@ -521,7 +521,7 @@ class Told(unittest.TestCase):
     def test_a_crash_kernel_while_arx_starts(self):
         """Negado, como a cualquier otra hora; se dice por qué y que su servicio se reinicia. Sin conseguirlo, se avisa."""
         e = {"action": "kernel_code", "kind": "kdump", "decision": "denied", "pid": 5, "comm": "kexec", "unit": "kdump.service"}
-        for why, sev, text in (("early", "info", "aún estaba arrancando"), ("restart", "high", "no consiguió"),
+        for why, sev, text in (("early", "info", "aún estaba arrancando"), ("old", "high", "se actualizaron antes"), ("restart", "high", "no consiguió"),
                                ("late", "high", "no le dio tiempo"), (None, "high", "sin una ventana")):
             f, = m.findings([{**e, "why_not": why}])
             self.assertEqual((f["sev"], f["kind"]), (sev, "kernel_code_denied"))
@@ -557,12 +557,14 @@ class Told(unittest.TestCase):
 
     def test_the_kernel_records_whole_events(self):
         k = Run(state=state(), comm=b"modprobe").ask(m.READING_MODULE)
-        for _ in range(2):
+        for k.now in (NOW, NOW + 5_000_000_000):
             k.run(m.load_program("read", OFF, STATE, LOG, WIN, KDUMP, EXES))
         (v,) = k.tables[LOG].values()
         self.assertEqual(len(v), m.LOG_VALUE)
         self.assertEqual(struct.unpack_from("<QQQQQ", v), (2, m.KIND_MODULE | 1 << 8, 0, 0, 555))
-        self.assertEqual((v[40:56].rstrip(b"\0"), v[56], v[64:].rstrip(b"\0")), (b"modprobe", 2, b"kexec-load.service"))
+        self.assertEqual((v[40:56].rstrip(b"\0"), v[56], v[64:m.LOG_WHEN].rstrip(b"\0")), (b"modprobe", 2, b"kexec-load.service"))
+        self.assertEqual(struct.unpack_from("<Q", v, m.LOG_WHEN), (NOW,))      # la primera vez, no la última
+        self.assertEqual(self.from_the_kernel()[0]["first"], NOW / 1e9)
 
     def test_a_service_made_for_the_occasion(self):
         d = Path(tempfile.mkdtemp())

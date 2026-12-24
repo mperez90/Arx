@@ -3660,6 +3660,8 @@ ES = {
     "service":
         "corre con paquetes que acaban de cambiar; Arx los comprueba con la firma de la distribución y después reinicia su "
         "servicio",
+    "the crash initramfs {what} was made with packages that were updated before Arx could check them":
+        "el initramfs de volcado {what} se generó con paquetes que se actualizaron antes de que Arx pudiera comprobarlos",
     "these packages are neither the ones the distribution signed nor accepted: {what}":
         "estos paquetes no son los que firmó la distribución ni están aceptados: {what}",
     "the crash kernel (kdump) was unloaded and its service loaded it again":
