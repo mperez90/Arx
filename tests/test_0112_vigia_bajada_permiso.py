@@ -112,6 +112,10 @@ class TheDNSWatchFindsTheGateWithWhatItCanSee(_Capless):
                 self.assertIsNone(selfprotect.capless_main_pid("arx-gate.service"))
             self.procs, self.main = saved_p, saved_m
 
+    def test_without_knowing_when_the_unit_started_it_is_not_it(self):
+        with mock.patch.object(selfprotect, "_unit_times", lambda unit: (None, None, "")):
+            self.assertIsNone(selfprotect.capless_main_pid("arx-gate.service"))
+
     def test_one_born_before_this_start_of_the_unit_is_not_it(self):
         with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 100)):          # 1 s, antes de los 40 s
             self.assertIsNone(selfprotect.capless_main_pid("arx-gate.service"))
@@ -173,7 +177,8 @@ class ThePermitTheGuardianUsedIsTiedToItsTransaction(_RoundTrip):
         self.start()
         self.permit()
         with mock.patch.object(selfprotect, "is_service", lambda pid: True), \
-                mock.patch.object(selfprotect, "package_manager", lambda proc="/proc": MANAGER), \
+                mock.patch.object(selfprotect, "package_manager",
+                                  lambda proc="/proc", strict=False: MANAGER if strict else None), \
                 mock.patch.object(selfprotect, "_stat", self.stat):
             self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})
             by = self.k.permits["downgrade"]["used_by"]
@@ -184,15 +189,52 @@ class ThePermitTheGuardianUsedIsTiedToItsTransaction(_RoundTrip):
         self.start()
         self.permit()
         with mock.patch.object(selfprotect, "is_service", lambda pid: True), \
-                mock.patch.object(selfprotect, "package_manager", lambda proc="/proc": None), \
+                mock.patch.object(selfprotect, "package_manager", lambda proc="/proc", strict=False: None), \
+                mock.patch.object(selfprotect, "_boot_ticks", lambda: BORN + 10), \
                 mock.patch.object(selfprotect, "_stat", self.stat):
             self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})
         self.assertNotIn("via_pid", self.k.permits["downgrade"]["used_by"])
-        with self.from_package(), mock.patch.object(selfprotect, "_stat", self.stat):
+        self.assertEqual([e["action"] for e in self.k.events if e["action"] == "self_permit_unbound"],
+                         ["self_permit_unbound"], "dicho: sin un gestor único, no se ata a nada")
+        with self.from_package(), mock.patch.object(selfprotect, "_stat", self.stat), \
+                mock.patch.object(selfprotect, "package_manager", lambda proc="/proc", strict=False: MANAGER):
             self.assertEqual(self.ask({"op": "package_permitted"}), {"ok": True, "live": False})
             self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})
             self.assertEqual(self.ask({"op": "package_permitted"}), {"ok": True, "live": True, "what": "downgrade"})
         self.assertEqual(sum(1 for e in self.k.events if e["action"] == "self_permit_used"), 1, "avisado una vez")
+
+
+class OnlyTheOneRealManagerOfRootIsBound(_RoundTrip):
+    """V1/V2 (revisión): una cuenta cualquiera con `exec -a dpkg sleep infinity --remove arx` no se queda con la
+    transacción; ni otro dpkg de verdad aparte, nacido después de usarse el permiso."""
+
+    def test_by_its_real_program_and_root_and_only_if_it_is_the_only_one(self):
+        from arx.modules import upgrade_permit as up
+        procs = {"1200": (False, False), "4321": (True, True)}       # (de root, gestor de verdad)
+        with mock.patch.object(selfprotect.os, "listdir", lambda proc: list(procs)), \
+                mock.patch.object(selfprotect, "_is_arx_manager", lambda proc, p: True), \
+                mock.patch.object(selfprotect, "_root_owned", lambda proc, p: procs[p][0]), \
+                mock.patch.object(selfprotect, "_exe_argv", lambda pid: ("/usr/bin/dpkg", ["dpkg"])), \
+                mock.patch.object(up, "_manager_idents", lambda: set()), \
+                mock.patch.object(up, "_real_manager", lambda proc, p, argv, idents=None: procs[p][1]):
+            self.assertEqual(selfprotect.package_manager(strict=True), 4321, "no el sleep de ana")
+            procs["1300"] = (True, True)
+            self.assertIsNone(selfprotect.package_manager(strict=True), "dos: ninguno")
+
+    def test_not_one_born_after_the_permit_was_used_nor_with_another_one_alive(self):
+        self.start()
+        self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "mperez", "until": time.time() + 600,
+                                       "used_at": time.time(), "used_tick": BORN - 1, "gate": True,
+                                       "used_by": {"via": "arx"}}
+        with self.from_package(), mock.patch.object(selfprotect, "_stat", self.stat), \
+                mock.patch.object(selfprotect, "package_manager", lambda proc="/proc", strict=False: MANAGER):
+            self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})
+        self.assertNotIn("via_pid", self.k.permits["downgrade"]["used_by"], "nació después de usarse")
+        self.k.permits["downgrade"]["used_tick"] = BORN + 1
+        with self.from_package(), mock.patch.object(selfprotect, "_stat", self.stat), \
+                mock.patch.object(selfprotect, "package_manager", lambda proc="/proc", strict=False: None):
+            self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})
+        self.assertNotIn("via_pid", self.k.permits["downgrade"]["used_by"], "no es el único gestor de verdad")
 
 
 class WithoutAPermitItIsSaidOnce(unittest.TestCase):
@@ -203,7 +245,12 @@ class WithoutAPermitItIsSaidOnce(unittest.TestCase):
                                    ask=lambda req, **kw: {"ok": True, "live": False} if req.get("op") ==
                                    "package_permitted" else {"ok": True, "permit": None}, gate_vouches=True)
         ticks = iter(range(10_000))
-        with mock.patch.object(selfprotect.os.path, "exists", lambda path: path == selfprotect.PLANNED_STOP), \
+        left = []
+        with mock.patch.object(selfprotect, "exit_now", lambda *a, **k: left.append(a)), \
+                mock.patch.object(selfprotect, "guardian_leave_secrets", lambda why: None), \
+                mock.patch.object(selfprotect, "package_manager", lambda proc="/proc", strict=False: 900), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 777)), \
+                mock.patch.object(selfprotect.os.path, "exists", lambda path: path == selfprotect.PLANNED_STOP), \
                 mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True), \
                 mock.patch.object(up, "transaction_packages", lambda strict=False: []), \
                 mock.patch.object(up, "_record", lambda kind, sev, detail, **extra: said.append(kind)), \
@@ -218,6 +265,30 @@ class WithoutAPermitItIsSaidOnce(unittest.TestCase):
             self.assertFalse(p.handle())
         self.assertEqual(said, ["upgrade_refused"], "una vez, no una por cada segundo de espera")
         self.assertEqual(p.refused, 1)
+        self.assertEqual(left, [], "negado: no se va")
+
+    def test_another_transaction_while_it_waits_is_said(self):
+        from arx.modules import upgrade_permit as up
+        said, targets = [], [[]]
+        p = selfprotect.StopPolicy({"protect": {"enabled": True}}, record=lambda e: None, unit="arx-dnsearly.service",
+                                   ask=lambda req, **kw: {"ok": True, "live": False} if req.get("op") ==
+                                   "package_permitted" else {"ok": True, "permit": None}, gate_vouches=True)
+        with mock.patch.object(selfprotect.os.path, "exists", lambda path: path == selfprotect.PLANNED_STOP), \
+                mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True), \
+                mock.patch.object(selfprotect, "package_manager", lambda proc="/proc", strict=False: 900), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 777)), \
+                mock.patch.object(selfprotect, "shutting_down", lambda *a, **k: False), \
+                mock.patch.object(up, "transaction_packages", lambda strict=False: targets[0]), \
+                mock.patch.object(up, "_record", lambda kind, sev, detail, **extra: said.append(extra.get("what"))), \
+                mock.patch.object(up, "_say", lambda *a, **k: None), \
+                mock.patch.object(up, "refused_here", lambda: False), \
+                mock.patch.object(up, "is_downgrade", lambda v: True):
+            self.assertIsNone(p.decide())
+            p._rechecking = True
+            self.assertIsNone(p.decide())
+            targets[0] = [("/var/cache/apt/archives/arx_0.1.0_all.deb", "0.1.0")]   # otra: una bajada a otra versión
+            self.assertIsNone(p.decide())
+        self.assertEqual(said, ["remove", "downgrade"], "la misma, una vez; otra distinta, también se dice")
 
 
 class TheUnitHasRoomForTwo(unittest.TestCase):

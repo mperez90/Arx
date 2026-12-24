@@ -1619,8 +1619,8 @@ def capless_main_pid(unit: str) -> int | None:
     if not arxprog.runs_unit(_cmdline_argv(claimed), unit):
         return None
     began, _active, _kind = _unit_times(unit)
-    if began is not None and st[1] / _clk_tck() < began - LAUNCH_SLACK_S + _suspended():
-        return None                                  # de antes de este arranque de la unidad
+    if began is None or st[1] / _clk_tck() < began - LAUNCH_SLACK_S + _suspended():
+        return None                                  # sin saber cuándo arrancó la unidad, o de antes de ese arranque
     return claimed
 
 
@@ -10377,6 +10377,7 @@ class Keeper:
             self._permit_bind(p, pid)   # B1: usado por el guardián; su transacción, por quien pregunta desde ella
         if p and not p.get("used_at") and self._permit_counts(p, pid, out["permit"]):
             p["used_at"] = now          # quien pregunta primero lo apunta y avisa: un aviso, no cuatro
+            p["used_tick"] = _boot_ticks()
             # W2: la bajada o la retirada se está haciendo con permiso; otra versión (o ninguna) puede cambiar lo
             # vigilado mientras tanto. Queda dicho, sellado: en el arranque siguiente se toma el disco y se sella de nuevo
             self._reseal = {"what": what, "at": now, "program": _program_id()}   # Y3: con el programa de ahora
@@ -10393,10 +10394,12 @@ class Keeper:
             by["via"] = "arx"
             # B1: el guardián lo usa al pararse por una transacción del paquete: queda atado a ESA transacción (su gestor,
             # por pid y nacimiento), la que el vigía del DNS pregunta después si sigue (live_permitted_transaction)
-            mgr = package_manager()
+            mgr = package_manager(strict=True)
             st = _stat(mgr) if mgr else None
             if st:
                 by["via_pid"], by["via_born"] = mgr, st[1]
+            else:
+                self._event("self_permit_unbound", account=p.get("by"), what=p.get("what"), to=p.get("to"))
         elif (via := up.asking_manager(pid)) is not None:
             by["via"], by["via_pid"] = via
             st = _stat(via[1]) if isinstance(via[1], int) else None
@@ -10416,12 +10419,16 @@ class Keeper:
 
     def _permit_bind(self, p: dict, pid) -> None:
         """Un permiso que se apuntó como usado sin su transacción (lo usó el guardián sin gestor a la vista): la de quien
-        pregunta ahora desde un gestor de paquetes de verdad (asking_manager), sin volver a avisar."""
+        pregunta ahora desde un gestor de paquetes de verdad (asking_manager), sin volver a avisar. Solo si ese gestor
+        nació antes de que se usara el permiso y es el único gestor de verdad que instala Arx (otro dpkg aparte, con su
+        propia base, no se la lleva)."""
         from arx.modules import upgrade_permit as up
         via = up.asking_manager(pid) if pid is not None else None
         st = _stat(via[1]) if via is not None and isinstance(via[1], int) else None
-        if st:
-            p["used_by"] = {**(p.get("used_by") or {}), "via_pid": via[1], "via_born": st[1]}
+        tick = p.get("used_tick")
+        if not st or not isinstance(tick, int) or st[1] > tick or package_manager(strict=True) != via[1]:
+            return
+        p["used_by"] = {**(p.get("used_by") or {}), "via_pid": via[1], "via_born": st[1]}
 
     def _trust(self, req: dict, pid) -> dict:
         """Verificación O-N3: una cuenta con el permiso «accounts» (su clave, y su firma si tiene llave) responde de este
@@ -12832,6 +12839,44 @@ def _holds_arx_package(proc: str, pid: str) -> bool:
     return False
 
 
+def _is_arx_manager(proc: str, p: str) -> bool:
+    """¿Ese proceso es un gestor de paquetes (por su orden) que instala, actualiza o quita Arx?"""
+    try:
+        with open(f"{proc}/{p}/cmdline", "rb") as f:
+            argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return False
+    if not argv:
+        return False
+    names = {os.path.basename(a) for a in argv[:2]}
+    if os.path.basename(argv[0]).startswith(("python", "platform-python")):
+        names.add(os.path.basename(next((a for a in argv[1:] if not a.startswith("-")), "")))
+    if not names & set(PKG_TOOLS):
+        return False
+    return any(re.search(r"(?:^|[/_\s])arx(?:[_.:\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p)
+
+
+def _root_owned(proc: str, p: str) -> bool:
+    """¿Corre como root (uid real y efectivo 0)?"""
+    try:
+        with open(f"{proc}/{p}/status", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    ids = line.split()[1:3]
+                    return ids == ["0", "0"]
+    except OSError:
+        return False
+    return False
+
+
+def _boot_ticks() -> int | None:
+    """Ahora, en el reloj de los comienzos de /proc/<pid>/stat (ticks desde el arranque, con la suspensión)."""
+    try:
+        return int(time.clock_gettime(time.CLOCK_BOOTTIME) * _clk_tck())
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def package_transaction(proc: str = "/proc") -> bool:
     """¿Se está instalando, actualizando o quitando el paquete de Arx ahora? (un gestor de paquetes con «arx» en sus
     argumentos, o con un paquete de Arx abierto). Un paquete llamado arx que se instala es una actualización, y se
@@ -12839,13 +12884,21 @@ def package_transaction(proc: str = "/proc") -> bool:
     return package_manager(proc) is not None
 
 
-def package_manager(proc: str = "/proc") -> int | None:
+def package_manager(proc: str = "/proc", strict: bool = False) -> int | None:
     """El pid del gestor de paquetes que instala, actualiza o quita el paquete de Arx ahora (package_transaction), o
-    None."""
+    None. Con `strict` (lo que queda atado a un permiso): solo un gestor de verdad (su ejecutable, por inodo:
+    upgrade_permit._real_manager) que corre como root, y solo si es el único; si hay más de uno, ninguno (cualquiera se
+    llama dpkg y lleva «arx» en sus argumentos)."""
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
         return None
+    if strict:
+        from arx.modules import upgrade_permit as up
+        idents = up._manager_idents()
+        found = [int(p) for p in pids if _is_arx_manager(proc, p) and _root_owned(proc, p)
+                 and up._real_manager(proc, p, (_exe_argv(int(p)) or ("", []))[1], idents)]
+        return found[0] if len(found) == 1 else None
     for p in pids:
         try:
             with open(f"{proc}/{p}/cmdline", "rb") as f:
@@ -12984,10 +13037,15 @@ class StopPolicy:
         protect unlock). Revisión 0.1.2 (01-H3): una transacción de paquetes que no instala ninguna versión de Arx lo
         está QUITANDO, y eso pide el permiso «remove» (antes solo se miraba el de bajar de versión: borrando dos
         ficheros de /etc/arx, `apt remove arx` paraba al guardián sin cuenta)."""
-        quiet = bool(getattr(self, "_rechecking", False))
         try:
             from arx.modules import upgrade_permit as up
             targets = up.transaction_packages(strict=True)
+            mgr = package_manager()
+            born = (_stat(mgr) or (None, None))[1] if mgr else None
+            key = (tuple((str(p), str(v)) for p, v in targets), mgr, born)
+            # la misma negativa que ya se apuntó (misma transacción, mismo gestor): no se repite; otra, sí
+            quiet = bool(getattr(self, "_rechecking", False)) and key == getattr(self, "_said_key", None)
+            self._said_key = key
             if not targets:
                 ok, why = up.check("remove", ask=self._ask(), background=background, quiet=quiet)
                 if not ok:
@@ -14093,6 +14151,15 @@ def findings(events: list[dict]) -> list[dict]:
                                      what=tr("remove Arx") if e.get("what") == "remove" else
                                      tr("go back to Arx {to}", to=e.get("to") or "?")),
                         "fp_key": f"self_permit|{e.get('what')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_permit_unbound":   # V1: el permiso usado por el guardián, sin un gestor único al que atarlo
+            out.append({"sev": "info", "kind": "self_permit",
+                        "detail": tr("the permit of {a} to {what} was used by Arx's guardian while no single package "
+                                     "manager of the system was installing Arx: it is not tied to any transaction",
+                                     a=e.get("account") or "?",
+                                     what=tr("remove Arx") if e.get("what") == "remove" else
+                                     tr("go back to Arx {to}", to=e.get("to") or "?")),
+                        "why": tr("the DNS watch and the gate leave only for the transaction of a real package manager"),
+                        "fp_key": f"self_permit|unbound|{int(float(e.get('at') or 0))}"})
         elif a == "self_permit_used":
             who = tr("Arx itself") if e.get("via") == "arx" else tr("{tool} (pid {pid})", tool=e.get("via") or "?",
                                                                     pid=e.get("via_pid") or "?")
