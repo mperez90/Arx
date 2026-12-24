@@ -117,7 +117,7 @@ LEARNING_KINDS = frozenset({
     "kernel_shield_degraded", "kernel_switch",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
     "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
-    "canary_key_read",
+    "canary_key_read", "bot_token_shared",
     # rev auditreglas: una regla de rules.d que no carga deja sin auditd al arrancar, sea cual sea lo normal aquí
     "audit_rules_unfit"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
@@ -607,7 +607,7 @@ def _offers(groups: list[dict]) -> list[dict]:
     from arx.modules import actions
     out: list[dict] = []
     try:
-        for g in sorted(groups, key=lambda g: explain._SEV_ORDER.get(g.get("sev"), 9)):
+        for g in explain.fair_groups(groups):
             for f, o in g.get("members") or []:
                 out += actions.offers(f, o)
                 if len(out) >= MAX_OFFERS:
@@ -1268,6 +1268,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     from arx.modules import smbwatch
     out += _quietly(smbwatch.sweep, [])   # H4 (campo rc3): la de Samba que Samba no escribe, por sus conexiones
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
+    out += _quietly(telegram.findings, [])                        # otro programa lee los mensajes del bot
     out += _quietly(lambda: _kcover(sets), [])                    # 0.1.2: escaladas, memoria, montajes, BPF, T1554
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
     out += _quietly(lambda: _tamper(sets, snap), [])              # A4: cortafuegos, sysctl del núcleo y registros
@@ -1281,7 +1282,8 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(_needrestart_keep, [])                        # needrestart, si llega después: no toca a Arx
     out += _quietly(_places_findings, [])                         # 0.1.2 · apagado: sus directorios, borrados o cambiados
     out += _quietly(_vulns_tick, [])                              # C1: vulnerabilidades conocidas (cada día)
-    return out
+    from arx.modules import webrce
+    return _quietly(lambda: webrce.one_per_script(out), out)      # un script visto por dos caminos es uno
 
 
 def _places_findings() -> list[dict]:
@@ -1582,6 +1584,9 @@ def _gate_admins_compute(now: float | None = None) -> bool:
         if hit is None or now - hit[1] >= GATE_ADMINS_EVERY_S:
             st["seen"][uid] = (_is_admin_uid(uid), now)
     admins = st["base"] | {u for u, (yes, _t) in st["seen"].items() if yes}
+    before, st["told"] = st.get("told"), sorted(admins)
+    if st["told"] != before:                     # y en cada barrido, con el modo (_say_mode)
+        _quietly(lambda: gate.tell(admins=st["told"]), None)
     return gate.write_admins(admins)
 
 
@@ -1684,8 +1689,10 @@ def _recovery_take() -> list[dict]:
 
 
 def _gate_findings() -> list[dict]:
-    from arx.modules import ftguard, gate
-    return gate.findings() + gate.health_findings() + ftguard.local_findings()
+    from arx.modules import ftguard, gate, gatebreak
+    events = gate.read_events()
+    gatebreak.answer(events)      # lo que el gate pregunta de alguna unidad: cuanto antes, corre lo que se rompió
+    return gate.findings(events) + gate.health_findings() + ftguard.local_findings()
 
 
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
@@ -2151,15 +2158,42 @@ def _budget_left(cfg: dict) -> int:
     return int(cfg.get("llm_daily_budget", LLM_DAILY_BUDGET)) - used
 
 
+def _batch_actors(batch: list[tuple[dict, dict]]) -> set[str]:
+    """Quiénes provocaron el lote (response.actors); lo que no se sabe de quién es, «?»."""
+    return {str(o.get("actor") or "?") for _f, o in batch}
+
+
+def _actors_budget_left(cfg: dict, who: set[str]) -> bool:
+    """¿Le queda a alguno de ellos parte del análisis de texto del día (usage.ACTOR_SHARE; usage.NET_SHARE para toda la
+    red)? Un lote en el que hay algo de otro se analiza."""
+    from arx.ai import usage
+    today = datetime.now(timezone.utc).date().isoformat()
+    by = config.read_json(_usage_path()).get("by") or {}
+    n = by.get("n") if by.get("day") == today and isinstance(by.get("n"), dict) else {}
+    total = int(cfg.get("llm_daily_budget", LLM_DAILY_BUDGET))
+    cap = max(1, int(total * usage.ACTOR_SHARE))
+    if who and all(map(usage.from_net, who)) and by.get("day") == today and \
+            int(by.get("net") or 0) >= max(1, int(total * usage.NET_SHARE)):
+        return False
+    return not who or "?" in who or any(int(n.get(w) or 0) < cap for w in who)
+
+
 _budget_lock = threading.Lock()  # el hilo del modelo y los demás gastan del mismo presupuesto
 
 
 @serialized("ai_day", soft=True)
-def _spend_budget() -> None:
+def _spend_budget(who=()) -> None:
+    from arx.ai import usage
     today = datetime.now(timezone.utc).date().isoformat()
     with _budget_lock:
         u = config.read_json(_usage_path())
-        config.write_json(_usage_path(), {today: u.get(today, 0) + 1}, soft=True)  # solo el día en curso
+        by = u.get("by") if isinstance(u.get("by"), dict) and u["by"].get("day") == today else {"day": today, "n": {}}
+        for w in set(who) - {"?"}:
+            by["n"][w] = int(by["n"].get(w) or 0) + 1
+        if who and all(map(usage.from_net, who)):
+            by["net"] = int(by.get("net") or 0) + 1
+        config.write_json(_usage_path(), {today: u.get(today, 0) + 1, **({"by": by} if by["n"] else {})},
+                          soft=True)  # solo el día en curso
 
 
 def _recent_incidents(n: int = 15) -> list[dict]:
@@ -2253,13 +2287,16 @@ def _text_budget_role(new: list[tuple[dict, dict]]) -> str | None:
 
 
 def _assess_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -> str | None:
+    who = _batch_actors(new)
+    if not _actors_budget_left(cfg, who):
+        return None
     try:
-        eng = engine.Engine(cfg, budget_role=_text_budget_role(new))
+        eng = engine.Engine(cfg, budget_role=_text_budget_role(new), actor=next(iter(who)) if len(who) == 1 else None)
         if not eng.providers_in_order():
             return None
         fence = redact.nonce()
         content = _request_for_model(new, base, ANALYSIS_REQUEST, fence)
-        _spend_budget()
+        _spend_budget(who)
         ans, _ = eng.ask([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence))
         return ans
     except engine.ProviderError:
@@ -2341,6 +2378,15 @@ def _chat(cfg: dict) -> int:
 
 def _mode_seen_path():
     return config.state_dir() / "guard_mode.json"
+
+
+def _say_mode(enforce: bool, once: bool) -> None:
+    """Con qué modo corre: al disco, para quien lo enseña, y (el servicio) al gate por su socket, con quién administra."""
+    _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
+    if not once:
+        from arx.modules import gate
+        admins = _gate_admins_state.get("told")
+        _quietly(lambda: gate.tell(enforce=bool(enforce), **({} if admins is None else {"admins": admins})), None)
 
 
 def mode_seen() -> bool | None:
@@ -2732,7 +2778,7 @@ class SlowLayer:
         from arx.ai import operator, usage
         judgements: list[tuple] = []
         _quietly(lambda: intel.annotate([f for f, _o in batch], wait_s=3.0), None)  # el expediente, con su reputación
-        groups = sorted(explain.group_findings(batch), key=lambda g: explain._SEV_ORDER.get(g["sev"], 9))
+        groups = explain.fair_groups(explain.group_findings(batch))   # el ruido de uno no se queda los turnos de todos
         groups = [g for g in groups if not operator.settled({"members": g["members"]})]   # ya resuelto: sin modelo
         # H15 (campo de rc3): lo leve sin ninguna acción posible (web_attack, web_scan: solo se registran) no va al
         # modelo, tampoco al análisis de texto de abajo: ni puede cambiar nada ni aporta, y agotaba cada día el
@@ -2754,8 +2800,11 @@ class SlowLayer:
                 low += 1
             else:
                 role = "critical" if g["sev"] == "crit" else "decision"
+                who = operator.who_of({"lead": g["members"][0]})
                 cap = ("batch" if serious_n >= per_batch else "hour" if operator.steps_left(self.cfg, g["sev"]) <= 0
-                       else "day" if usage.over_hard_budget(self.cfg, role) else None)
+                       else "day" if usage.over_hard_budget(self.cfg, role)
+                       else "actor" if operator.steps_left(self.cfg, g["sev"], who=who) <= 0
+                       or usage.over_hard_budget(self.cfg, role, who=who) else None)
                 if cap:   # con el tope, solo un veredicto que ya hubiera (02-H1: reutilizar no gasta nada)
                     model_ok = False
             lead = min(g["members"], key=lambda m: explain._SEV_ORDER.get(m[0].get("sev"), 9))
@@ -2773,9 +2822,9 @@ class SlowLayer:
             if j:
                 judgements.append((j, lead))
         reasons = {"batch": tr("the cap of {n} per batch", n=per_batch), "hour": tr("the hourly cap"),
-                   "day": tr("the daily cap")}
+                   "day": tr("the daily cap"), "actor": tr("the share of whoever caused them")}
         note = tr("{n} serious incident(s) of this batch went without the AI operator ({why}); Arx's usual response "
-                  "applies to them", n=skipped, why=", ".join(reasons[w] for w in ("batch", "hour", "day")
+                  "applies to them", n=skipped, why=", ".join(reasons[w] for w in ("batch", "hour", "day", "actor")
                                                               if w in why)) if skipped else ""
         if not judgements:
             if skipped:   # los topes: tampoco el análisis de texto (sería otra consulta)
@@ -3539,7 +3588,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if _watch:
             _spawn(lambda: _sp.guardian_tpm_watch(tpm=_watch == "tpm"), "arx-tpm-watch")
     started_with = enforce
-    _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
+    _say_mode(enforce, once)
     if not once:   # B4: el SIGTERM se decide (apagado, actualización de Arx o tu palabra); sin protección, como siempre
         from arx.modules import selfprotect
         _protect_cfg[0] = cfg
@@ -3639,6 +3688,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             _quietly(response.note_clock, None)   # 04-M7: un salto del reloj mueve los plazos, no los vence de golpe
             _quietly(response.reconcile_intents, [])   # 03-H8: intenciones de un proceso que murió (la CLI, otro hilo)
             expired = _quietly(response.expire_blocks, [])  # auto-expira bloqueos Tier 1 vencidos
+            _quietly(response.extend_frozen_accounts, 0)    # lo que una cuenta congelada abrió después
             _quietly(response.refresh_sshslow_ok, None)   # Y1: con un /64 frenado, lo legítimo de ahora sigue entrando
             if expired:
                 print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))
@@ -3647,7 +3697,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 learning, base = _quietly(lambda: _learning_step(base, cfg, once), (learning, base))
             slow.base = base
             enforce = slow.enforce = _quietly(lambda: telegram.effective_enforce(started_with), enforce)  # /modo
-            _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
+            _say_mode(enforce, once)
             if not once:
                 _quietly(persist_watch_status, None)
             _quietly(lambda: _daily_report(cfg), None)

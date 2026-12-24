@@ -183,6 +183,12 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "action": tr("log and alert (sustained CPU only)"), "reversible": True,
                 "why": tr("CPU alone does not prove mining: a heavy program of yours looks the same. If it is yours: "
                           "arx accept")}
+    if kind == "webshell_file" and (finding.get("target") or {}).get("writer") == "unknown":
+        return {"tier": 0, "action": tr("log and alert: it was not seen who wrote it, so it is not moved"),
+                "reversible": True, "why": tr("the account of the site also uploads its pages")}
+    if kind == "webshell_file" and (finding.get("target") or {}).get("writer") == "other":
+        return {"tier": 0, "action": tr("log and alert: the web server did not write it, so it is not moved"),
+                "reversible": True, "why": tr("a scheduled task or a deployment of that account does the same")}
     if kind == "webshell_file" and finding.get("sev") in ("info", "low"):
         return {"tier": 0, "action": tr("log and alert (new script from the web server)"), "reversible": True,
                 "why": tr("installing a plugin from the panel looks the same: no signature and not in an upload "

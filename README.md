@@ -255,9 +255,9 @@ Guardrails against self-inflicted damage:
   without network. Only signs of harm suspend it: a temporary or hidden path, a static-analysis hit,
   being started by a web server, or coming from an unknown login. Suspending on signs of harm is automatic;
   confining what merely cannot prove its origin needs `--enforce`.
-- The safety brake counts by kind and by origin: 20 network actions, 10 on processes, 6 on services an hour, at most
-  3 on the same program, unit or account, and 40 in all. Critical findings keep a reserve, so cheap actions can't be
-  used to exhaust it before a reverse shell. An attacker's IP is never rationed.
+- The safety brake gives each account, service or container its own quota: 10 actions on processes, 6 on services an
+  hour, and 40 in all, of which one alone never counts for more than 8. Whoever uses up theirs stays contained, in one
+  single containment you undo at once; the others keep their quota. Critical findings keep a reserve.
 - An account can't be locked if it would leave nobody able to administer the server.
 - If a threat comes back after its block expires, Arx doesn't re-block in a loop. It asks you; one with clear signs
   of harm is suspended again and held until you decide, and if someone resumes a held process (`kill -CONT`), it is

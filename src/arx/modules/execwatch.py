@@ -811,10 +811,11 @@ _WEB_INTERPRETER_RE = re.compile(r"^(?:python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|nod
 def webshell(ev: dict) -> bool:
     """Un servidor web o una base de datos que, con su usuario de servicio, lanza una shell, un descargador o (si es un
     servidor nativo) directamente un intérprete."""
-    from arx.modules import provenance
+    from arx.modules import provenance, webworkers
     child, parent = os.path.basename(ev["exe"]), os.path.basename(ev["parent_exe"])
-    if ev.get("parent_user") not in _SERVICE_USERS:
-        return False
+    if ev.get("parent_user") not in _SERVICE_USERS and not (
+            ev.get("parent_user") not in (None, "root") and webworkers.serves(ev.get("unit"))):
+        return False   # la cuenta de cada sitio no sale en ninguna lista: la dice la unidad en la que corre
     if child in _DOWNLOADERS_AND_SHELLS and provenance._NET_PARENT_RE.match(parent):
         return True
     # php-fpm lanzando el php de línea de órdenes de su misma versión es raro pero existe (colas de trabajo): no basta

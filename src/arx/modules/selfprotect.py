@@ -477,6 +477,7 @@ def sealed_config() -> dict | None:
 
 SEALED_GOOD = ("ok", "plain", "unsealed")   # un estado del gate que se puede creer (con o sin TPM)
 KEYS_LOOSE = ("lc", "witnesses", "pause")   # gatesign: lo del estado de las llaves que afloja (solo si se comprueba)
+LOOSE_OVER = {"apart": {"over": True}}       # sin un estado que se pueda comprobar, lo que el gate mira sin parar ya acabó
 NO_REFERENCE = ("forged", "gone", "previous", "reinstalled")   # W5: sin referencia: del disco, solo lo que no afloja
 STRICT_AT_START = NO_REFERENCE + ("unavailable",)   # al arrancar, del disco solo lo que no afloja
 STATE_SEALED_KIND = "gate_state_sealed"      # W5: en el registro encadenado, el primer sellado del estado del gate
@@ -8749,6 +8750,12 @@ class Keeper:
                 self._tpm_recompute()
                 checked = getattr(self, "_tpm_checked", None)
             reply = {"ok": True, "checked": checked}
+        elif op == "units_told" and is_service(pid):   # 0.1.2: de quién es cada unidad que el gate preguntó (gatebreak)
+            if (told := getattr(self, "units_told", None)) is not None:
+                told(req.get("units"), req.get("packages"))
+            reply = {"ok": True}
+        elif op == "guard_says" and is_service(pid):   # 0.1.2: su modo y quién administra
+            reply = self._guard_says(req)
         elif op == "tpm_check":   # gatepin: `arx protect tpm-sync`, al terminar dpkg: lo de ahora, juzgado ahora
             reply = {"ok": True, "tpm": self._tpm_check()}
         elif op == "kcover_state" and is_service(pid):   # 0.1.2: solo el guardián verificado (N4 y gatefix 2), no sus hijos
@@ -8880,6 +8887,7 @@ class Keeper:
                      "runs": self.runs.status() if self.sg is not None else None,
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
+                     "modguard_bpf_grant": ((self.mg.grant or {}).get("hook") if self.mg is not None else None),
                      "modguard_enforce": self.mg.enforced_in_kernel() if self.mg is not None else None,
                      "modguard_kexec": bool(self.mg is not None and self.mg.kexec_all),
                      "modguard_kdump": {"on": self.__dict__.get("kd") is not None, "spent": not self.kdump_turn(),
@@ -8907,6 +8915,8 @@ class Keeper:
                      "kcover_accounts": self._accounts_status(),
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0,
                      "tpm": self._tpm_status()}
+            # lo que mira el gate de las aperturas sensibles (filewatch.gate_word): el guardián lo sabe por aquí
+            reply["opens"] = {"mode": self.opens()["mode"]} if callable(getattr(self, "opens", None)) else None
             reply.update(self._health())   # tmpleak3: lo que el guardián tiene que saber aunque el disco no admita nada
         return reply
 
@@ -9135,6 +9145,7 @@ class Keeper:
         self._state_known = not missing
         # alta12: lo que dejó aquí un gate de antes, mirado antes de que este escriba nada (_first_counter)
         self._gate_here = _gate_was_here() if missing else True
+        self._state_was_here = missing and _state_traces()   # gate-dicho: su estado falta y lo hubo (_take_loose)
         verdict, d = _open_state(d)
         self.auth_seal = verdict
         self.dns_watch = bool(isinstance(d, dict) and d.get("dnsearly"))   # el vigía del DNS, ya instalado
@@ -9207,6 +9218,7 @@ class Keeper:
         if verdict == "empty" and self._sealed_before():
             # rev-gatepin16 (U1-c): sin estado en una máquina que ya selló no es una instalación nueva: lo borraron
             self._state_unverified, self._unverified_why = True, "gone"
+        self._take_loose(verdict, raw)
         self._state_totp_v = d.get("totp_v") if not unverifiable and isinstance(d, dict) else None
         if self._state_totp_v == 2:
             self.auth["totp_v"] = 2
@@ -9358,6 +9370,7 @@ class Keeper:
             # (rev-integra2): y sellado ya, no solo en memoria; W1 (rev-integra3): en este mismo guardado
             self._state_unverified, self._unverified_why = True, None
             self._seal_locked(persist=False)
+            self.auth["loose"] = dict(LOOSE_OVER)
         self._persist_auth()
         if got > 1:
             self.auth_seal = "previous"
@@ -9369,6 +9382,75 @@ class Keeper:
             self.auth["prudent"] = throttle.pause(self._seen_now(), "previous")
             self._relearn_keys()
             self.cfg_refresh = True
+
+    def _take_loose(self, verdict: str, raw: dict) -> None:
+        """Lo que el gate miraba sin parar al irse (la semana de los servicios de otros slices, gatebreak): de un estado con un
+        sello que casa, sigue; una primera vez, sin rastro de otro estado (_state_traces), empieza; con cualquier otro, ya
+        acabó, y el gate impide. Mientras no se pueda comprobar no se sabe (loose), y se toma otra vez al comprobarlo
+        (_recheck_auth)."""
+        from arx import tpmseal
+        if verdict in SEALED_GOOD and isinstance(raw.get("guard"), dict) and tpmseal.state_signed(GATE_SEAL, raw):
+            self.auth["guard"] = {**raw["guard"], **(self.auth.get("guard") or {})}   # manda lo que haya dicho mientras tanto
+        if verdict == "empty" and not getattr(self, "_state_unverified", False) and not self._state_was_here:
+            self.auth["loose"] = {}
+        elif verdict in SEALED_GOOD and tpmseal.state_signed(GATE_SEAL, raw):
+            self.auth["loose"] = copy.deepcopy(raw["loose"]) if isinstance(raw.get("loose"), dict) else {}
+        else:
+            self.auth["loose"] = dict(LOOSE_OVER)
+
+    def loose(self) -> dict | None:
+        """Lo que el gate de antes miraba sin parar, para el de ahora: {"apart", "breaks"} con lo que va de cada uno («done», en
+        el tiempo observado del gate); {} una primera vez; None si aún no se sabe. Lo de gatebreak, solo de este arranque."""
+        if getattr(self, "_auth_recheck", None) is not None:
+            return None
+        kept = self.auth.get("loose")
+        if kept == {}:
+            return {}
+        out, at = dict(LOOSE_OVER), kept.get("at") if isinstance(kept, dict) else None
+        if not isinstance(at, dict):
+            return out
+        epoch, now = self._seen_now()
+        gone = now - at["o"] if at.get("e") == epoch and type(at.get("o")) in (int, float) and at["o"] <= now else None
+        for name in ("apart", "breaks"):
+            part = kept.get(name)
+            if not isinstance(part, dict) or not part:
+                continue
+            here = name == "apart" or (kept.get("boot") is not None and kept["boot"] == _boot_id())
+            if here and gone is not None and type(part.get("done")) in (int, float) and part["done"] >= 0:
+                out[name] = {**part, "done": part["done"] + gone}
+            else:
+                out[name] = {**part, "done": None, "week": None, "mark": None}
+        return out
+
+    def guard_said(self) -> dict:
+        """Lo último que dijo el guardián por el socket: «enforce» (si hace cumplir) y «admins» (quién administra). Lo que no
+        haya dicho a este gate ni a uno de antes, no está."""
+        return dict(self.auth.get("guard") or {})
+
+    def _guard_says(self, req: dict) -> dict:
+        said, admins = {}, req.get("admins")
+        if isinstance(req.get("enforce"), bool):
+            said["enforce"] = req["enforce"]
+        if isinstance(admins, list) and all(type(u) is int and u >= 0 for u in admins):
+            said["admins"] = sorted(set(admins))
+        with self.state_lock:
+            before = self.guard_said()
+            self.auth["guard"] = {**before, **said}
+            changed = self.auth["guard"] != before
+        if changed:
+            self.cfg_refresh = True
+            self._persist_auth(loose=True)
+        return {"ok": True}
+
+    def keep_loose(self, parts: dict) -> bool:
+        """Lo que el gate mira ahora sin parar, a su estado sellado. True si quedó escrito. Perderlo solo hace que impida antes:
+        no deja la marca de «sin guardar»."""
+        if getattr(self, "_auth_recheck", None) is not None:
+            return False
+        epoch, now = self._seen_now()
+        with self.state_lock:
+            self.auth["loose"] = {**parts, "boot": _boot_id(), "at": {"e": epoch, "o": round(now, 3)}}
+        return self._persist_auth(loose=True)
 
     def _take_keys_loose(self, keys) -> None:
         """0.1.2 (gatesign): de un estado comprobado después de arrancar (_recheck_auth), lo de las llaves que afloja
@@ -9478,6 +9560,7 @@ class Keeper:
         first = not raw and verdict == "empty" and tpmseal.available() and tpmseal._nv_seen() == 0
         if not raw and verdict == "empty" and self._sealed_before():
             self._state_unverified, self._unverified_why = True, "gone"
+        self._take_loose(verdict, raw)
         if getattr(self, "_auth_nv", None) is None:
             cur = 0 if first else tpmseal.nv_read()
             if cur is not None:
@@ -9599,7 +9682,7 @@ class Keeper:
         """Verificación S-N9: gate-auth.json lo escribe solo el gate. Si cambia por otra mano (contadores a cero, la
         marca «governs» quitada para que el prerm pase), se avisa y se vuelve a escribir con lo que tiene en memoria."""
         from arx import accounts
-        if not self.accts.get("accounts"):
+        if not self.accts.get("accounts") and "at" not in (self.auth.get("loose") or {}):
             return
         path = config.state_dir() / accounts.GATE_STATE
         try:
@@ -9843,11 +9926,11 @@ class Keeper:
                 out["writer"] = w
         return out
 
-    def _persist_auth(self, now: bool = False) -> bool:
+    def _persist_auth(self, now: bool = False, loose: bool = False) -> bool:
         """Lo que hay que conservar del verificador, en /var/lib/arx (el gate puede escribir ahí). También la marca de
         que este servidor se gobierna con cuentas: el prerm, otro proceso, la mira si el gate no contesta (S4). En el
         reposo del disco de un apagado espera, salvo con `now` (un código gastado): entonces se escribe ya, si el
-        directorio de estado sigue siendo el de siempre. True si quedó escrito."""
+        directorio de estado sigue siendo el de siempre. `loose`: solo cambió lo de keep_loose o _guard_says. True si quedó escrito."""
         from arx import accounts
         if config.disk_resting() and not (now and self._state_writable()):
             self._auth_dirty = True       # en el reposo de un apagado: al disco cuando acabe
@@ -9901,7 +9984,7 @@ class Keeper:
                 # códigos de la ventana y hacer esperar a lo remoto); se vuelve a intentar
                 self._auth_dirty = True
                 return False
-            if not config.disk_resting():   # en el reposo de un apagado, lo que no puede esperar ya falla cerrado
+            if not config.disk_resting() and not loose:   # en el reposo de un apagado, lo que no puede esperar ya falla cerrado
                 self._auth_unsaved(e)
             return False   # en memoria sigue valiendo: guardarlo es para después de un reinicio
 
@@ -10030,16 +10113,19 @@ class Keeper:
                    else {}),
                 **({"totp_v": 2} if self.auth.get("totp_v") == 2 else {}),
                 **({"unit_limits": self.auth["unit_limits"]} if self.auth.get("unit_limits") else {}),
+                **{k: self.auth[k] for k in ("loose", "guard") if isinstance(self.auth.get(k), dict)},
                 **({"kdump": self.auth["kdump"]} if self.auth.get("kdump") else {}),
                 **({"first_counter": self.auth["first_counter"]} if self.auth.get("first_counter") else {}),
                 # 0.1.2 (gatesign): que tiene las llaves que firman, y sus públicas
                 **({"keys": self.auth["keys"]} if isinstance(self.auth.get("keys"), dict) else {})}
 
     def _auth_digest(self) -> str | None:
-        """La huella de lo que hay que conservar (sin la hora de su reloj, que cambia sola)."""
+        """La huella de lo que hay que conservar (sin la hora de su reloj, que cambia sola, ni lo de keep_loose y _guard_says)."""
         try:
             d = self._auth_body()
             d.pop("clock", None)
+            d.pop("loose", None)
+            d.pop("guard", None)
             return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()
         except (TypeError, ValueError):
             return None
@@ -12016,7 +12102,10 @@ def _line(s: socket.socket, limit: int) -> dict:
     return json.loads(data.decode("utf-8", "replace"))
 
 
-def exchange(s: socket.socket, req: dict, limit: int = 8192) -> dict:
+REPLY_MAX = 1 << 18      # lo que se lee de una respuesta del gate: con muchas cuentas y límites su estado pasa de 8 KiB
+
+
+def exchange(s: socket.socket, req: dict, limit: int = REPLY_MAX) -> dict:
     """Una petición por un socket ya abierto con el gate. Lo que lleva `content` va en un cuerpo: primero la cabecera
     (con el tamaño), y el cuerpo solo si el gate lo pide (W1)."""
     if "content" not in req:
@@ -12037,7 +12126,7 @@ def exchange(s: socket.socket, req: dict, limit: int = 8192) -> dict:
 BUSY_RETRY_S = (0.2, 0.5, 1.0)
 
 
-def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 8192) -> dict | None:
+def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = REPLY_MAX) -> dict | None:
     """Pregunta al gate; None si no contesta, o si quien contesta no es el gate (un socket plantado). Con
     path=RELAY_SOCK, al relevo de una actualización, comprobado (relay_checked antes de conectar y el reto, gatepin R2,
     ya conectado) antes de mandarle nada."""

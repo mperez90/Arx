@@ -479,7 +479,7 @@ class Status(_Gate):
         self.start()
         g = m.ModGuard.__new__(m.ModGuard)
         g.state_fd, g.bpf_hook, g.requests_on, g.requests_why = STATE, True, requests, why
-        g.win_fd, g.windows, g.kdump_why = WIN, {}, None
+        g.win_fd, g.windows, g.kdump_why, g.grant = WIN, {}, None, None
         with mock.patch.object(b, "map_update"):
             g.set(True, USER_CG, 0, kexec=kexec)
         self.k.mg = g

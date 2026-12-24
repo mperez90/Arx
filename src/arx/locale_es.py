@@ -4417,8 +4417,8 @@ ES = {
         '✓ Permitido ({n}). El gate lo aplica en 15 s.',
     '✓ That file is denied in every marked place (applies within 15 s).':
         '✓ Ese fichero queda denegado en todos los sitios marcados (se aplica en 15 s).',
-    '  ⚠ it went back to observing by itself after {n} denials in a minute (arx gate log; arx gate prevent to deny again)':
-        '  ⚠ volvió a observar solo tras {n} denegaciones en un minuto (arx gate log; arx gate prevent para volver a denegar)',
+    '  ⚠ until {at} UTC it watches instead of stopping: {units} (arx gate log; arx gate prevent to stop them already)':
+        '  ⚠ hasta las {at} UTC mira en vez de parar: {units} (arx gate log; arx gate prevent para pararlos ya)',
     '  zones          {z}':
         '  zonas          {z}',
     '  directories    {n} marked one by one':
@@ -4542,8 +4542,8 @@ ES = {
         'registrar (el gate está observando)',
     'in prevent mode this would have been denied; if it is legitimate: arx gate allow':
         'en modo prevenir se habría denegado; si es legítimo: arx gate allow',
-    'too many denials in a minute: the gate went back to observing so it breaks nothing':
-        'demasiadas denegaciones en un minuto: el gate volvió a observar para no romper nada',
+    'something general (an update, a setting) broke several services at once: for an hour the gate watches them instead of stopping them, and then it prevents again by itself':
+        'algo general (una actualización, un ajuste) rompió varios servicios a la vez: durante una hora el gate los mira en vez de pararlos, y después vuelve a impedir solo',
     'a container ({c})':
         'un contenedor ({c})',
     '{who} tried to run a file from a writable place ({zone})':
@@ -4562,10 +4562,32 @@ ES = {
         'el gate habría bloqueado: {who} ejecutando {path} (modo observar)',
     'The gate cannot start here: {e}':
         'El gate no puede arrancar aquí: {e}',
-    'the gate went back to observing: {n} denials in a minute (probably legitimate software not learned yet: arx gate log)':
-        'el gate volvió a observar: {n} denegaciones en un minuto (probablemente software legítimo aún sin aprender: arx gate log)',
-    'so as not to break a legitimate service, the gate does not keep denying in a storm':
-        'para no romper un servicio legítimo, el gate no sigue denegando en una tormenta',
+    'several services of the system started to run programs from writable places at once: until {at} UTC the gate watches {units} instead of stopping them':
+        'varios servicios del sistema empezaron a la vez a ejecutar programas desde sitios escribibles: hasta las {at} UTC el gate mira {units} en vez de pararlos',
+    '{units} needed it too: until {at} UTC the gate watches them instead of stopping them':
+        '{units} también lo necesitaba: hasta las {at} UTC el gate los mira en vez de pararlos',
+    'the gate restarted: until {at} UTC it goes on watching {units} instead of stopping them':
+        'el gate se reinició: hasta las {at} UTC sigue mirando {units} en vez de pararlos',
+    'the gate restarted, and prevents again for what it was watching':
+        'el gate se reinició, y vuelve a impedir lo que estaba mirando',
+    ' · right after a change of packages: {names}':
+        ' · justo después de un cambio de paquetes: {names}',
+    ' · changed less than an hour ago, and not by their package: {names}':
+        ' · cambiados hace menos de una hora, y no por su paquete: {names}',
+    ' · still stopped: {names}':
+        ' · siguen parados: {names}',
+    'something general (an update, a setting) broke them. Everything else stays as it was, and at that time the gate prevents again by itself. What they need for good: arx gate allow <path> --unit <unit>; to prevent already: arx gate prevent':
+        'algo general (una actualización, un ajuste) los rompió. Lo demás sigue como estaba, y a esa hora el gate vuelve a impedir solo. Lo que necesiten para siempre: arx gate allow <ruta> --unit <unidad>; para impedir ya: arx gate prevent',
+    'the gate prevents again for {units}: from now on it denies what they ran meanwhile ({what})':
+        'el gate vuelve a impedir para {units}: desde ahora niega lo que ejecutaron mientras tanto ({what})',
+    'the gate prevents again for {units}: they ran nothing from writable places meanwhile':
+        'el gate vuelve a impedir para {units}: mientras tanto no ejecutaron nada desde sitios escribibles',
+    ' · you asked for it, so it will not go back to only watching them by itself':
+        ' · lo pediste tú, así que no volverá por su cuenta a solo mirarlos',
+    'if they need it, allow it: arx gate allow <path> --unit <unit>':
+        'si lo necesitan, permítelo: arx gate allow <ruta> --unit <unidad>',
+    '{who} ran {path}: the gate watches it for now, instead of stopping it':
+        '{who} ejecutó {path}: el gate lo mira por ahora, en vez de pararlo',
     'container {c}':
         'contenedor {c}',
     'not part of the image of an immutable container ({image})':
@@ -4628,6 +4650,8 @@ ES = {
         '⚠ gate: una decisión se atascó; se sueltan todos los exec pendientes y se reinicia',
     'Arx could not decide about it ({what})':
         'Arx no pudo decidir sobre ello ({what})',
+    'while that lasts it stays blocked; if it has to run in the meantime: sudo arx gate observe':
+        'mientras dure, sigue bloqueado; si tiene que correr entretanto: sudo arx gate observe',
     '  ⚠ not looked at {n} directories (the first: {path}, {why})':
         '  ⚠ sin mirar    {n} directorios (el primero: {path}, {why})',
     'blocked before it ran, because Arx could not decide about it: {who} tried to run {path}':
@@ -5930,8 +5954,8 @@ ES = {
         ' · ⚠ {e}',
     '✓ Self-protection off. Arx can be stopped like any service; it still reports who stops it.':
         '✓ Autoprotección apagada. Arx se puede parar como cualquier servicio; sigue avisando de quién lo para.',
-    "⚠ The gate is in prevent mode in the configuration, but its state could not be updated (another Arx process holds it): the avalanche mark stays. Run  arx gate prevent  again in a moment.":
-        "⚠ El gate queda en modo prevent en la configuración, pero su estado no se pudo poner al día (lo tiene otro proceso de Arx): la marca de la avalancha sigue. Repite  arx gate prevent  en un momento.",
+    "⚠ The gate is in prevent mode in the configuration, but its state could not be updated (another Arx process holds it): what it only watches now goes on for up to an hour. Run  arx gate prevent  again in a moment.":
+        "⚠ El gate queda en modo prevent en la configuración, pero su estado no se pudo poner al día (lo tiene otro proceso de Arx): lo que ahora solo mira sigue así una hora como mucho. Repite  arx gate prevent  en un momento.",
     "⚠ gate: its state could not be written (another Arx process holds it)":
         "⚠ gate: su estado no se pudo escribir (lo tiene otro proceso de Arx)",
     "  configuration  the gate enforces what an account vouched; config.json says otherwise in {keys} (the guardian and the commands read the disk): vouch it with  sudo arx protect adopt  or put it back":
@@ -8752,6 +8776,20 @@ ES = {
         "un exploit hace fork justo después de hacerse root para que su hijo root sobreviva a la parada; el hijo es parte de la misma escalada",
     "{exe} (pid {pid}) changed its login session (loginuid) from {old} to {new}, and it is not a login program":
         "{exe} (pid {pid}) cambió su sesión de inicio (loginuid) de {old} a {new}, y no es un programa de inicio de sesión",
+    "{exe} (pid {pid}) changed its login session (loginuid) from {old} to {new}, and systemd did not start it for a session of that account":
+        "{exe} (pid {pid}) cambió su sesión de inicio (loginuid) de {old} a {new}, y systemd no lo lanzó para una sesión de esa cuenta",
+    "{who} opened a session of {account} with run0 (pid {pid})":
+        "{who} abrió una sesión de {account} con run0 (pid {pid})",
+    "{who}, who does not administer, opened a session of {account} with run0 (pid {pid})":
+        "{who}, que no administra, abrió una sesión de {account} con run0 (pid {pid})",
+    "a session of {account} was opened as run0 does (pid {pid}), and it is not known who asked for it":
+        "se abrió una sesión de {account} como lo hace run0 (pid {pid}), y no se sabe quién la pidió",
+    "run0 asks systemd for a session of another account; this records who asked for it":
+        "run0 pide a systemd una sesión de otra cuenta; esto deja apuntado quién la pidió",
+    "log who asked for it":
+        "apuntar quién la pidió",
+    "run0 is systemd's own way to open a session of another account, like sudo":
+        "run0 es la forma de systemd de abrir una sesión de otra cuenta, como sudo",
     "the login session is how Arx tells an administrator from someone who is not; a service that sets its own is trying to pass for someone else":
         "la sesión de inicio es como Arx distingue a quien administra de quien no; un servicio que se pone la suya intenta hacerse pasar por otro",
     "loaded without the login session (only records): {e}":
@@ -10086,10 +10124,10 @@ ES = {
         "antes de cambiar el firmware o Secure Boot: la llave del TPM del estado del gate se renueva en el siguiente arranque sin aviso crítico (una cuenta con configure)",
     "gate state sealed to the TPM and to the measured boot (Secure Boot, PCR 7), with a monotonic counter":
         "estado del gate sellado al TPM y al arranque medido (Secure Boot, PCR 7), con un contador monotónico",
-    "no TPM2 here: the gate state is not sealed to this machine (a restored copy of it is not detected); with or without it, no code from before the gate started is accepted":
-        "aquí no hay TPM2: el estado del gate no está sellado a esta máquina (una copia restaurada no se detecta); con o sin él, no vale ningún código de antes de arrancar el gate",
-    "TPM2 without a usable monotonic counter ({why}): a restored copy of the gate state is not detected":
-        "TPM2 sin un contador monotónico utilizable ({why}): una copia restaurada del estado del gate no se detecta",
+    "no TPM2 here: the gate keeps its state without sealing it to the hardware; with or without it, no code from before the gate started is accepted":
+        "aquí no hay TPM2: el gate guarda su estado sin sellarlo al hardware; con o sin él, no vale ningún código de antes de arrancar el gate",
+    "TPM2 without a usable monotonic counter ({why}): the gate state is sealed without it":
+        "TPM2 sin un contador monotónico utilizable ({why}): el estado del gate se sella sin él",
     "gate state sealed to the TPM, but with no boot binding: Secure Boot is off, so PCR 7 does not tell a trusted boot from another":
         "estado del gate sellado al TPM, pero sin atadura de arranque: Secure Boot está apagado y el PCR 7 no distingue un arranque de confianza de otro",
     "turn Secure Boot on in the firmware (before:  sudo arx protect reseal)":
@@ -11604,6 +11642,133 @@ ES = {
         ' · sigue fallando con el bloqueo puesto: alto',
     ' · it keeps failing with the block in place ({m} min): high':
         ' · sigue fallando con el bloqueo puesto ({m} min): alto',
+    "container {name}":
+        "el contenedor {name}",
+    "the service {name}":
+        "el servicio {name}",
+    "the address {ip}":
+        "la dirección {ip}",
+    "the share of the AI that {who} can use in a day is used up ({pct}% of the daily cap): what it does still gets Arx's usual response, and the incidents of others still go to the model":
+        "se agotó la parte de la IA que puede gastar en un día {who} ({pct} % del tope diario): lo que haga sigue con la respuesta de siempre de Arx, y los incidentes de los demás siguen yendo al modelo",
+    "already {n} automatic actions in the last hour because of {who}":
+        "ya hubo {n} acciones automáticas en la última hora por {who}",
+    "already {n} decisions in the last day about {who}":
+        "ya hubo {n} decisiones en el último día sobre {who}",
+    "the share of whoever caused them":
+        "la parte de quien los provocó",
+    "a new script with the signature of a webshell appeared in {root}: {path}":
+        "apareció en {root} un script nuevo con la firma de un webshell: {path}",
+    "it belongs to the account that serves that site, and it was not seen who wrote it: an upload by SFTP or FTP looks the same, so nothing is moved. If it is not yours, take it out and change the passwords of the site":
+        "es de la cuenta que sirve ese sitio y no se vio quién lo escribió: una subida por SFTP o FTP se ve igual, así que no se mueve nada. Si no es tuyo, quítalo y cambia las contraseñas del sitio",
+    "log and alert: it was not seen who wrote it, so it is not moved":
+        "registrar y avisar: no se vio quién lo escribió, así que no se mueve",
+    "the account of the site also uploads its pages":
+        "la cuenta del sitio también sube sus páginas",
+    "the gate goes on blocking them: one alone, or several ordinary accounts, never sends it back to observing":
+        "el gate los sigue bloqueando: uno solo, o varias cuentas corrientes, nunca lo devuelven a observar",
+    "blocked before they ran: {n} different programs of {k} accounts ({names}): {sample}…":
+        "bloqueados antes de correr: {n} programas distintos de {k} cuentas ({names}): {sample}…",
+    "blocked before they ran: {n} different programs of {who} in a few minutes: {sample}…":
+        "bloqueados antes de correr: {n} programas distintos de {who} en unos minutos: {sample}…",
+    "containers created less than an hour ago":
+        "contenedores creados hace menos de una hora",
+    "something that could not be identified":
+        "algo que no se pudo identificar",
+    "log and alert: the web server did not write it, so it is not moved":
+        "registrar y avisar: no lo escribió el servidor web, así que no se mueve",
+    "a scheduled task or a deployment of that account does the same":
+        "una tarea programada o un despliegue de esa cuenta hacen lo mismo",
+    "a script that was already in {root} now carries the signature of a webshell: {path}":
+        "un script que ya estaba en {root} lleva ahora la firma de un webshell: {path}",
+    "another program wrote it (a scheduled task, a deployment), not the web server nor someone who logged in: nothing is moved. If it is not yours, take it out and look at what that account has scheduled (crontab, at, timers)":
+        "lo escribió otro programa (una tarea programada, un despliegue), no el servidor web ni alguien que entró: no se mueve nada. Si no es tuyo, quítalo y mira qué tiene programado esa cuenta (crontab, at, temporizadores)",
+    "a new script appeared in {root}, and it was not seen who wrote it: {path}":
+        "apareció un script nuevo en {root} y no se vio quién lo escribió: {path}",
+    "it belongs to the account that serves that site; a deployment looks the same. If it is not yours, take it out":
+        "es de la cuenta que sirve ese sitio; un despliegue se ve igual. Si no es tuyo, quítalo",
+    "  web roots      {root}: going through all of it takes {h} h":
+        "  raíces web     {root}: recorrerla entera lleva {h} h",
+    "log and alert on every channel; renew the bot's token":
+        "registrar y avisar por todos los canales; renueva el token del bot",
+    "only you can give the bot a new token; until then, whoever has it reads the chat":
+        "solo tú puedes darle al bot un token nuevo; hasta entonces, quien lo tenga lee el chat",
+    "another program is reading the messages of Arx's Telegram bot: someone else has its token":
+        "otro programa está leyendo los mensajes del bot de Telegram de Arx: alguien más tiene su token",
+    "someone redirected the messages of Arx's Telegram bot to an address of theirs: they have its token":
+        "alguien desvió los mensajes del bot de Telegram de Arx a una dirección suya: tiene su token",
+    "whoever has the token reads what you write to the bot, codes included, before Arx does. Renew it: {how}":
+        "quien tiene el token lee lo que le escribes al bot, códigos incluidos, antes que Arx. Renuévalo: {how}",
+    "in Telegram, open @BotFather, send /revoke, choose this bot and paste the new token into  sudo arx setup  (step 6). Until then, do not send codes in this chat. If you run another Arx with this same bot, give each server its own":
+        "en Telegram, abre @BotFather, manda /revoke, elige este bot y pega el token nuevo en  sudo arx setup  (paso 6). Hasta entonces, no mandes códigos por este chat. Si tienes otro Arx con este mismo bot, dale a cada servidor el suyo",
+    "another program reads the messages of the Telegram bot: its token is in other hands":
+        "otro programa lee los mensajes del bot de Telegram: su token está en otras manos",
+    "an unknown origin":
+        "un origen desconocido",
+    "{actions} of {who}":
+        "{actions} de {who}",
+    "already contained by itself (arx undo {fp})":
+        "ya contenido por su cuenta (arx undo {fp})",
+    "already contained together with the rest of {who} ({blk})":
+        "ya contenido junto con lo demás de {who} ({blk})",
+    "already contained: {who} has no outbound network":
+        "ya contenido: {who} está sin salida a la red",
+    "{quota}: {n} of {limit}":
+        "{quota}: {n} de {limit}",
+    "{who}: added to one single containment of its own (arx undo {fp}; only this: arx undo {own}) · {done}":
+        "{who}: va a una sola contención suya (arx undo {fp}; solo esto: arx undo {own}) · {done}",
+    "the network {net}": "la red {net}",
+    "the share of the AI for everything that comes from the network is used up today ({pct}% of the daily cap): it still gets Arx's usual response, and what happens inside the server still goes to the model":
+        "la parte de la IA para todo lo que viene de la red se ha gastado hoy ({pct} % del tope diario): sigue teniendo la respuesta de siempre de Arx, y lo que pasa dentro del servidor sigue yendo al modelo",
+    "already {n} automatic actions in the last hour because of what comes from the network":
+        "ya van {n} acciones automáticas en la última hora por lo que viene de la red",
+    "actions on what is of unknown origin": "acciones sobre lo que no se sabe de quién es",
+    "you released this on {at}, together with other things of {who}: only watching it until {until} UTC. Anything new is contained as always":
+        "soltaste esto el {at}, junto con otras cosas de {who}: solo se vigila hasta el {until} UTC. Lo nuevo se contiene como siempre",
+    "released: {detail}": "soltado: {detail}",
+    "intrusion confirmed on {user}": "intrusión confirmada en {user}",
+    "noted: {detail}. Its processes are also part of something else, and stay contained":
+        "apuntado: {detail}. Sus procesos son también parte de otra cosa, y siguen contenidos",
+    " · {who} stays frozen whole because of something else: arx undo {fp} releases it":
+        " · {who} sigue con todo congelado por otra cosa: arx undo {fp} lo suelta",
+    " · it held: {what}. If any of it comes back, new, it is contained again":
+        " · reunía: {what}. Si algo de eso vuelve, nuevo, se contiene otra vez",
+    "Released together with everything else of whoever did it (for one day, and only that):":
+        "Soltado junto con todo lo demás de quien lo hizo (durante un día, y solo eso):",
+    "  {bfp}  until {until} UTC  {who}  {detail}": "  {bfp}  hasta {until} UTC  {who}  {detail}",
+    "{who}: {n} process(es) contained together":
+        "{who}: {n} proceso(s) contenidos juntos",
+    "{who} frozen whole: clear signs of an attack":
+        "{who}, todo congelado: señales claras de ataque",
+    "{who} could not be frozen whole":
+        "{who}: no se pudo congelar entero",
+    "{who} frozen whole for {m} min (arx undo {fp} releases it)":
+        "{who}, todo congelado {m} min (arx undo {fp} lo suelta)",
+    "{who} is not frozen whole: {why}":
+        "{who} no se congela entero: {why}",
+    "you already released {who} whole today, with this in it: only its flagged processes":
+        "ya soltaste hoy entero a {who}, con esto dentro: solo sus procesos señalados",
+    "an ordinary account opening one port after another":
+        "una cuenta corriente que abre un puerto tras otro",
+    "its processes are not all from one single origin":
+        "sus procesos no son todos de un mismo origen",
+    "marked out-of-bounds":
+        "marcado fuera de límites",
+    "whoever runs this container would restart it frozen":
+        "quien gestiona este contenedor lo reiniciaría al verlo congelado",
+    "it is not the account that runs the container":
+        "no es la cuenta que lleva el contenedor",
+    "a service keeps running: only its flagged processes are stopped":
+        "un servicio sigue en marcha: solo se paran sus procesos señalados",
+    "it administers this server":
+        "administra este servidor",
+    "Arx itself runs in one of its sessions":
+        "el propio Arx corre en una de sus sesiones",
+    "someone who administers this server has a session open in it":
+        "alguien que administra este servidor tiene ahí una sesión abierta",
+    "the sessions of account {name} had already ended":
+        "las sesiones de la cuenta {name} ya habían terminado",
+    "account {name} released: its sessions run again":
+        "la cuenta {name}, suelta: sus sesiones siguen",
     "SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only":
         "FRENO DE SEGURIDAD: agotado el cupo por hora de {quota} ({n} de {limit}) → solo observo",
     "blocks of addresses with verified evidence":

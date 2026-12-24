@@ -358,7 +358,8 @@ def _release_cells(revert: dict) -> set[int]:
     origins = revert.get("origins") if isinstance(revert.get("origins"), dict) else {}
     cells = [c for c in revert.get("frozen") or [] if isinstance(c, str) and _ours_frozen_path(c)]
     for cell in cells:
-        _freeze_cgroup(cell, False)
+        if cell not in (revert.get("shared") or ()):   # con procesos que siguen retenidos: salen los demás, sin descongelarla
+            _freeze_cgroup(cell, False)
     ended: set[int] = set()
     for key, origin in origins.items():
         b = births.get(key)
@@ -600,6 +601,53 @@ def _cgfs() -> str:
     if _OWN_CG[0]:
         return _OWN_CG[0]
     return CGROUP_FS if CGROUP_FS != selfprotect.CGROUP_ROOT else selfprotect.cg_tree_dir()
+
+
+_FROZEN_MARK = "trusted.arx_frozen"
+_SESSION_SCOPE_RE = re.compile(r"(?:[A-Za-z0-9@_.:\\-]{1,200}/){0,8}user\.slice/user-(\d{1,10})\.slice/session-\w{1,32}\.scope")
+
+
+def _session_scopes(slice_path: str) -> list[str]:
+    """Los scopes de las sesiones abiertas de una cuenta, por la ruta de su porción."""
+    try:
+        names = sorted(os.listdir(f"{_cgfs()}/{slice_path}"))
+    except OSError:
+        return []
+    return [p for n in names if _SESSION_SCOPE_RE.fullmatch(p := f"{slice_path}/{n}")]
+
+
+def _freeze_scope(path: str, uid: int, on: bool) -> bool:
+    """Congela o suelta el scope de UNA sesión de esa cuenta. Solo un `session-*.scope`, con su `cgroup.freeze` de root:
+    systemd crea procesos dentro de la porción `user-N.slice` y de los servicios que cuelgan de ella
+    (`user-runtime-dir@N`, `user@N`) y espera a que arranquen, así que nada de eso se congela nunca; en el scope de una
+    sesión no crea ninguno."""
+    from arx.modules import provenance
+    m = _SESSION_SCOPE_RE.fullmatch(str(path or ""))
+    root = provenance.system_root()
+    if not m or int(m.group(1)) != uid or not path.startswith(f"{root + '/' if root else ''}user.slice/user-{uid}.slice/"):
+        return False
+    target = f"{_cgfs()}/{path}/cgroup.freeze"
+    try:
+        if os.stat(target).st_uid != 0:
+            return False
+        kernel_set(target, "1" if on else "0")
+    except OSError:
+        return False
+    try:   # quién lo congeló, en el propio cgroup: sin registro que lo nombre, el guardián lo suelta al arrancar
+        if on:
+            os.setxattr(f"{_cgfs()}/{path}", _FROZEN_MARK, b"1")
+        else:
+            os.removexattr(f"{_cgfs()}/{path}", _FROZEN_MARK)
+    except (OSError, AttributeError):
+        pass   # un núcleo sin atributos en cgroup2, o ya sin marca
+    return True
+
+
+def _frozen_by_arx(path: str) -> bool:
+    try:
+        return os.getxattr(f"{_cgfs()}/{path}", _FROZEN_MARK) == b"1" and _cgroup_frozen(path)
+    except (OSError, AttributeError):
+        return False
 
 
 def _freeze_container(cgroup: str, on: bool) -> bool:

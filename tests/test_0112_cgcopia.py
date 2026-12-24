@@ -335,15 +335,18 @@ class TheMountCallsTheCodeMakes(unittest.TestCase):
     # rev-cgvista3: el superbloque de cgroup2 solo lo reconfigura el guardián (cgroupfs.restore_options → _reconfigure:
     # fspick + fsconfig); la unidad del gate las sigue negando
     GUARDIAN_ONLY = {"fspick", "fsconfig"}
+    # la raíz propia del proceso que compila y pasa las reglas (yara._build_root): lo lanza el guardián, nunca el gate
+    SCANNER_ONLY = {"pivot_root"}
 
     def test_exactly_these_and_none_denied(self):
         used = _mount_calls_in_code()
-        self.assertEqual(set(used), {"mount", "umount2", "open_tree", "mount_setattr"} | self.GUARDIAN_ONLY, used)
+        self.assertEqual(set(used), {"mount", "umount2", "open_tree", "mount_setattr"} | self.GUARDIAN_ONLY | self.SCANNER_ONLY, used)
         self.assertEqual(used["open_tree"] | used["mount_setattr"], {"cgroupfs.py"})
         self.assertEqual(set().union(*(used[c] for c in self.GUARDIAN_ONLY)), {"cgroupfs.py"})
+        self.assertEqual(set().union(*(used[c] for c in self.SCANNER_ONLY)), {"yara.py"})
         lines = _service_lines(gate.unit_text("/usr/bin/arx"))
         denied = set(next(x for x in lines if x.startswith("SystemCallFilter=~")).split("~", 1)[1].split())
-        gate_used = set(used) - self.GUARDIAN_ONLY
+        gate_used = set(used) - self.GUARDIAN_ONLY - self.SCANNER_ONLY
         self.assertFalse(denied & gate_used, denied & gate_used)
         self.assertEqual(denied, MOUNT_CALLS - gate_used - {"umount"})   # umount: en estas arquitecturas no hay
 

@@ -9,7 +9,8 @@ Cómo, sin libbpf ni clang (solo ctypes):
   · BTF del núcleo (/sys/kernel/btf/vmlinux): un parser mínimo da el id del gancho y los desplazamientos de
     `linux_binprm.file`, `file.f_inode`, `inode.i_sb`, `inode.i_ino` y `super_block.s_magic` de ESTE núcleo;
   · el programa (~35 instrucciones, ensambladas aquí): si el fichero está en un tmpfs y el cgroup de quien ejecuta
-    está en el mapa `protect`, cuenta en `denied` (por cgroup: veces e inodo) y devuelve -EPERM; si no, 0. El
+    está en el mapa `protect`, cuenta en `denied` (por cgroup: veces e inodo) y en `denied_by` (por cgroup y cuenta:
+    además, de quién es el fichero) y devuelve -EPERM; si no, 0. El
     verificador del núcleo comprueba cada carga contra los tipos de BTF;
   · se carga y se engancha con bpf(2) (BPF_PROG_LOAD de tipo LSM y BPF_RAW_TRACEPOINT_OPEN). El enlace vive mientras
     viva el descriptor de `arx-gate`: si el proceso muere, el núcleo lo suelta y todo queda ABIERTO (sin pin en bpffs).
@@ -73,6 +74,8 @@ GATE_GRACE_NS = GATE_GRACE_S * 1_000_000_000
 # (programa → mapas, por id); el conjunto solo da un descriptor de ese mapa al gate o al guardián registrados (o, para
 # leer, con el conjunto vacante). La política y el latido, por id, solo Arx (modguard)
 GATE_PINS = ("g_link",)
+BY_MAP = b"arx_denied_by"  # lo negado, por (cgroup, cuenta). El de un gate anterior a la 0.1.2 no lo tiene: no se sabe la cuenta
+GATE_DENIED = ("g_denied", "g_denied_by")
 IDS_ANY_FD = 2             # valor en «ids»: ningún descriptor (ni para leer) a quien no esté registrado
 
 
@@ -180,7 +183,7 @@ def offsets(btf: BTF) -> dict | None:
     para distinguir sus subvolúmenes en btrfs, lo de btrfs_inode (`btrfs`)."""
     out = {"hook": btf.find(BTF.KIND_FUNC, HOOK),
            "file": btf.member("linux_binprm", "file"), "f_inode": btf.member("file", "f_inode"),
-           "i_sb": btf.member("inode", "i_sb"), "i_ino": btf.member("inode", "i_ino"),
+           "i_sb": btf.member("inode", "i_sb"), "i_ino": btf.member("inode", "i_ino"), "i_uid": btf.member("inode", "i_uid"),
            "s_magic": btf.member("super_block", "s_magic"), "s_dev": btf.member("super_block", "s_dev")}
     if not all(v is not None for v in out.values()):
         return None
@@ -332,6 +335,27 @@ def _beat_ok(hb_fd: int | None) -> list:
             ("jgt_reg", 0, 2, "allow")]
 
 
+def _denied_by(off: dict, by_fd: int | None) -> list:
+    """Cuenta lo negado por (cgroup, cuenta que ejecuta): {veces, inodo, dueño del fichero}. r6 = ctx; r7 = inodo; la clave
+    del cgroup, en [r10-8]. Gasta r0-r5, r9 y [r10-80, r10-40)."""
+    if by_fd is None:
+        return []
+    return [ldx_dw(2, 6, 0), ldx_dw(2, 2, off["file"]), ("jeq_imm", 2, 0, "deny"),
+            ldx_dw(2, 2, off["f_inode"]), ("jeq_imm", 2, 0, "deny"),
+            ldx_w(9, 2, off["i_uid"]),
+            ldx_dw(1, 10, -8), stx_dw(10, 1, -56),
+            call(HELPER_UID_GID),
+            stx_w(10, 0, -48), st_w(10, -44, 0),   # la cuenta (el uid real) son los 32 bits de abajo
+            ld_map_fd(1, by_fd), mov_reg(2, 10), add_imm(2, -56), call(HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "new_by"),
+            mov_imm(1, 1), atomic_add_dw(0, 1, 0), stx_dw(0, 7, 8), stx_dw(0, 9, 16),
+            ("ja", "deny"),
+            "new_by",
+            st_dw(10, -80, 1), stx_dw(10, 7, -72), stx_dw(10, 9, -64),
+            ld_map_fd(1, by_fd), mov_reg(2, 10), add_imm(2, -56), mov_reg(3, 10), add_imm(3, -80),
+            mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE)]
+
+
 ZONE_DEPTH = 32           # desenrollado (sin bucles acotados): los directorios que se suben buscando la raíz de una zona
 ZONE_LOOP_DEPTH = 1024    # con un bucle acotado: más de los que caben en una ruta normal (PATH_MAX); más, dentro y aviso
 ZONE_LOOP_LEAST = 128     # el bucle más corto que se pide antes de desenrollarlo
@@ -410,7 +434,7 @@ def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None, zdeep_fd: int | N
 
 def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: int | None = None,
             zroots_fd: int | None = None, zsub_fd: int | None = None, zdeep_fd: int | None = None,
-            loop: int = ZONE_LOOP_DEPTH) -> bytes:
+             loop: int = ZONE_LOOP_DEPTH, by_fd: int | None = None) -> bytes:
     """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de la UNIDAD de quien ejecuta.
 
     Solo los tmpfs que vigila el gate (los de escritura para todos: su s_dev en el mapa `zones`): un memfd vive en el
@@ -477,7 +501,7 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: in
         mov_imm(1, 1),
         atomic_add_dw(0, 1, 0),                # veces += 1
         stx_dw(0, 7, 8),                       # último inodo
-        ("ja", "deny"),
+        ("ja", "who"),
         "new",
         st_dw(10, -24, 1),                     # {veces: 1, inodo}
         stx_dw(10, 7, -16),
@@ -486,6 +510,8 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: in
         mov_reg(3, 10), add_imm(3, -24),
         mov_imm(4, BPF_ANY),
         call(HELPER_MAP_UPDATE),
+        "who",
+        *_denied_by(off, by_fd),
         "deny",
         mov_imm(0, -EPERM),
         exit_(),
@@ -1064,12 +1090,14 @@ class Enforcer:
         # conjunto (c0dbcc0: un programa BPF escribía a través de un descriptor de solo lectura). `denied` lo escribe
         self.protect_fd = map_create(8, 4, MAX_PROTECT, b"arx_protect", flags=BPF_F_RDONLY_PROG)
         self.denied_fd = map_create(8, 16, MAX_DENIED, b"arx_denied")
+        self.by_fd = -1
         self.zones_fd = map_create(4, 4, MAX_ZONES, b"arx_zones", flags=BPF_F_RDONLY_PROG)
         self.hb_fd = self.zroots_fd = self.zsub_fd = self.zdeep_fd = -1
         self.walk_mode = None                     # "loop" (bucle acotado) o "unrolled" (desenrollado)
         self.walk_depth = 0                       # los niveles que sube
         self.mono_offset_ns = timens_monotonic_offset_ns()
         try:
+            self.by_fd = map_create(16, 24, MAX_DENIED, BY_MAP)
             self.hb_fd = map_create(4, 8, 1, b"arx_gate_hb", BPF_MAP_TYPE_ARRAY, flags=BPF_F_RDONLY_PROG)
             if self.off.get("walk") is not None:   # las zonas de la raíz, por su carpeta (sin marcas por directorio)
                 self.zroots_fd = map_create(16, 8, ZONE_ROOTS_MAX, b"arx_zroots", flags=BPF_F_RDONLY_PROG)
@@ -1079,18 +1107,18 @@ class Enforcer:
             self.prog_fd, self.log = self._load()
             self.link_fd = attach(self.prog_fd)
         except BaseException:
-            for fd in (self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd, self.zroots_fd, self.zsub_fd,
-                       self.zdeep_fd, getattr(self, "prog_fd", -1)):
+            for fd in (self.protect_fd, self.denied_fd, self.zones_fd, self.by_fd, self.hb_fd, self.zroots_fd,
+                       self.zsub_fd, self.zdeep_fd, getattr(self, "prog_fd", -1)):
                 if fd >= 0:
                     os.close(fd)
             raise
         self.pinned: str | None = None            # el conjunto protegido donde quedó fijado (gatepin)
         self.protected: dict[int, str] = {}       # cgroup id → unidad
         self.zones: set[int] = set()              # dev_t del núcleo de los tmpfs vigilados
+        self.owed: dict[int, tuple[int, int]] = {}   # cgroup id → (negaciones de las que aún no se sabe la cuenta, su inodo)
         self.root_devs: set[int] = set()          # los discos con raíces de zona (zroots)
         self.roots: dict[str, bytes] = {}         # ruta → (ino, s_dev, subvolumen) de cada raíz de zona en el núcleo
         self.roots_out: dict[str, str] = {}       # ruta → por qué no va al núcleo (la cubren las marcas de fanotify)
-        self.seen: dict[int, int] = {}            # cgroup id → veces ya contadas
 
     def _load(self):
         """El programa con la subida en un bucle acotado, el más hondo que acepte el verificador de este núcleo; si no
@@ -1099,16 +1127,16 @@ class Enforcer:
                 self.zroots_fd if self.zroots_fd >= 0 else None, self.zsub_fd if self.zsub_fd >= 0 else None,
                 self.zdeep_fd if self.zdeep_fd >= 0 else None)
         if self.zroots_fd < 0:
-            return prog_load(program(*args), self.off["hook"])
+            return prog_load(program(*args, by_fd=self.by_fd), self.off["hook"])
         for depth in zone_depths(self.off, args[6]):
             try:
-                got = prog_load(program(*args, loop=depth), self.off["hook"])
+                got = prog_load(program(*args, loop=depth, by_fd=self.by_fd), self.off["hook"])
             except BpfError as e:
                 self.loop_why = str(e)[:200]
                 continue
             self.walk_mode, self.walk_depth = "loop", depth
             return got
-        got = prog_load(program(*args, loop=0), self.off["hook"])
+        got = prog_load(program(*args, loop=0, by_fd=self.by_fd), self.off["hook"])
         self.walk_mode, self.walk_depth = "unrolled", ZONE_DEPTH
         return got
 
@@ -1200,20 +1228,11 @@ class Enforcer:
             self.protected[cg] = unit
 
     def denials(self) -> list[dict]:
-        """Lo denegado desde la última vez: [{cgroup, unit, n, ino}]. Cada entrada se consume al leerla (leer y borrar
-        en una llamada): en el mapa queda solo lo que nadie ha contado, que es lo que lee el gate siguiente si este
+        """Lo denegado desde la última vez: [{cgroup, unit, n, ino, uid, owner}]. Cada entrada se consume al leerla (leer y
+        borrar en una llamada): en el mapa queda solo lo que nadie ha contado, que es lo que lee el gate siguiente si este
         muere (revisión de gatepin, U1)."""
-        out = []
-        for k in list(map_items(self.denied_fd, 8, 16)):
-            try:
-                v = map_take(self.denied_fd, k, 16)
-            except OSError:
-                continue
-            cg = struct.unpack("<Q", k)[0]
-            n, ino = struct.unpack("<QQ", v[:16])
-            if n > 0:
-                out.append({"cgroup": cg, "unit": self.protected.get(cg), "n": n, "ino": ino})
-        return out
+        return [{**d, "unit": self.protected.get(d["cgroup"])}
+                for d in take_denials(self.denied_fd, self.by_fd, self.owed)]
 
     def beat(self) -> None:
         """El latido del gate, en el reloj de bpf_ktime_get_ns (CLOCK_MONOTONIC del espacio de tiempo inicial: dentro de
@@ -1228,7 +1247,8 @@ class Enforcer:
         pueden pedir por id, y el programa del conjunto (que sigue con el gate muerto, a diferencia de modguard) solo
         guarda lo que está en «ids» (V1). Lo negado con IDS_ANY_FD; la política, las zonas y el latido, para escribir
         solo el registrado (para leer no sirve de nada: BPF_F_RDONLY_PROG)."""
-        out = {"g_denied": map_info(self.denied_fd)["id"], "g_protect": map_info(self.protect_fd)["id"],
+        out = {"g_denied": map_info(self.denied_fd)["id"], "g_denied_by": map_info(self.by_fd)["id"],
+               "g_protect": map_info(self.protect_fd)["id"],
                "g_zones": map_info(self.zones_fd)["id"], "g_hb": map_info(self.hb_fd)["id"]}
         if self.walking:
             out.update(g_zroots=map_info(self.zroots_fd)["id"], g_zsub=map_info(self.zsub_fd)["id"],
@@ -1252,8 +1272,8 @@ class Enforcer:
     def close(self) -> None:
         """Suelta los descriptores. Sin fijar, el enlace se suelta y el núcleo deja de preguntar al programa; fijado en
         el conjunto, sigue decidiendo mientras dure el latido o hasta que se quite el conjunto."""
-        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "zones_fd", "hb_fd", "zroots_fd", "zsub_fd",
-                     "zdeep_fd"):
+        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "by_fd", "zones_fd", "hb_fd", "zroots_fd",
+                     "zsub_fd", "zdeep_fd"):
             fd = getattr(self, name, -1)
             if fd >= 0:
                 try:
@@ -3304,34 +3324,66 @@ def _gate_denied_fd(path: str) -> int | None:
 BEAT_RELEASED = 1 << 63
 
 
-def take_denials(fd: int) -> list[dict]:
-    """Lo negado con el backend fijado, consumido (cada entrada se lee y se borra en una llamada): [{cgroup, n, ino}].
-    Pide un descriptor para escribir (el relevo, registrado)."""
-    out = []
-    for k in list(map_items(fd, 8, 16)):
+def _taken(fd: int, key_size: int, value_size: int):
+    for k in list(map_items(fd, key_size, value_size)):
         try:
-            v = map_take(fd, k, 16)
+            yield k, map_take(fd, k, value_size)
         except OSError:
             continue
+
+
+def _denial_rows(denied, by, owed: dict | None = None) -> list[dict]:
+    """Los dos mapas, juntos: una fila por (cgroup, cuenta) y, de lo que solo está en el primero, una sin cuenta. `owed`: lo que
+    la vez anterior aún no se sabía de quién era (el programa escribe un mapa y después el otro, y se leen en marcha)."""
+    out, left, inos = [], {}, {}
+    for k, v in denied:
         n, ino = struct.unpack("<QQ", v[:16])
-        if n > 0:
-            out.append({"cgroup": struct.unpack("<Q", k)[0], "n": int(n), "ino": int(ino)})
+        if n:
+            cg = struct.unpack("<Q", k)[0]
+            left[cg], inos[cg] = left.get(cg, 0) + int(n), int(ino)
+    for k, v in by:
+        cg, uid = struct.unpack("<QI", k[:12])
+        n, ino, owner = struct.unpack("<QQQ", v[:24])
+        if n:
+            left[cg] = left.get(cg, 0) - int(n)
+            out.append({"cgroup": cg, "n": int(n), "ino": int(ino), "uid": int(uid), "owner": int(owner)})
+    before = owed if owed is not None else {}
+    for cg in {*left, *before}:
+        now = before.get(cg, (0, 0))[0] + left.get(cg, 0)
+        lost = now if owed is None else min(now, before.get(cg, (0, 0))[0])
+        if lost > 0:
+            out.append({"cgroup": cg, "n": lost, "ino": inos.get(cg) or before.get(cg, (0, 0))[1], "uid": None, "owner": None})
+            now -= lost
+        if owed is not None:
+            if now:
+                owed[cg] = (now, inos.get(cg) or before.get(cg, (0, 0))[1])
+            else:
+                owed.pop(cg, None)
     return out
+
+
+def take_denials(fd: int, by_fd: int | None = None, owed: dict | None = None) -> list[dict]:
+    """Lo negado en el núcleo, consumido (cada entrada se lee y se borra en una llamada): [{cgroup, n, ino, uid, owner}]; sin
+    el mapa de cuentas, `uid` y `owner` son None. Pide descriptores para escribir (el gate, o el relevo registrado)."""
+    return _denial_rows(_taken(fd, 8, 16), _taken(by_fd, 16, 24) if by_fd is not None and by_fd >= 0 else (), owed)
 
 
 def stale_denials(path: str) -> tuple[list[dict], int | None]:
     """Lo que negó el núcleo con el backend que fijó otro gate y nadie contó (el gate vivo consume cada entrada al
-    leerla): ([{cgroup, n, ino}], id del mapa). Se llega desde el enlace fijado; ([], None) si no hay o no se pudo."""
+    leerla): ([{cgroup, n, ino, uid, owner}], id del mapa). Se llega desde el enlace fijado; ([], None) si no hay o no se
+    pudo."""
     fd = _gate_denied_fd(path)
     if fd is None:
         return [], None
+    by = None
     try:
+        by = gate_map_fd(path, BY_MAP)
         mid = map_info(fd)["id"]
-        out = [{"cgroup": struct.unpack("<Q", k)[0], "n": struct.unpack("<QQ", v)[0],
-                "ino": struct.unpack("<QQ", v)[1]} for k, v in map_items(fd, 8, 16).items()]
-        return [d for d in out if d["n"] > 0], mid
+        return _denial_rows(map_items(fd, 8, 16).items(), map_items(by, 16, 24).items() if by is not None else ()), mid
     finally:
-        os.close(fd)
+        for x in (fd, by):
+            if x is not None:
+                os.close(x)
 
 
 def drop_gate_pins(path: str, names=GATE_PINS) -> None:
@@ -3728,7 +3780,7 @@ class SecretGuard:
         done = []
         try:
             for name, mid in ids.items():
-                value = IDS_ANY_FD if name == "g_denied" else 1
+                value = IDS_ANY_FD if name in GATE_DENIED else 1
                 map_update(self.fds["ids"], struct.pack("<I", int(mid)), struct.pack("<I", value))
                 done.append(name)
                 self.ids[name] = int(mid)

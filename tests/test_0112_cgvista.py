@@ -1268,6 +1268,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/gate.py", "keep_own_limits"): COPY,
         ("modules/gate.py", "open_limit_files"): LIMITFILES,
         ("modules/gate.py", "service_cgroups"): COPY,
+        ("modules/gate.py", "_box_settled"): COPY,
         ("modules/gate.py", "throttle_mark"): COPY,
         ("modules/gate.py", "unit_text"): TEXT,
         ("modules/gate.py", "user_cgroups"): COPY,
