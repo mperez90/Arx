@@ -22,7 +22,12 @@ ssh_confined() { local out; out=$(v nft list set inet arx confined2 2>/dev/null)
 inst() { v sh -c 'ls -d /sys/fs/cgroup/system.slice/system-sshd.slice/sshd@*.service 2>/dev/null | head -1'; }
 in_inst() { local i; i=$(inst); [ -n "$i" ] && v sh -c "echo \$\$ > '$i/cgroup.procs' && exec $*"; }
 leftovers() { v sh -c 'ls /etc/systemd/system/ssh@.service.d/91-arx-* /etc/systemd/system/sshd@.service.d/91-arx-* \
-  /etc/systemd/system/ssh.service.d/9[01]-arx-* 2>/dev/null; nft list table inet arx >/dev/null 2>&1 && echo "tabla inet arx"; true'; }
+  /etc/systemd/system/ssh.service.d/9[01]-arx-* 2>/dev/null; nft list table inet arx >/dev/null 2>&1 && echo "tabla inet arx"; echo fin'; }
+# testigo: la VM contestó entera (su última línea es «fin»); lo de antes, los restos
+no_leftovers() { local out; out=$(leftovers) || return 1; [ "$(tail -n 1 <<<"$out")" = fin ] || return 1
+  [ -z "$(sed '$d' <<<"$out")" ]; }
+# testigo: la VM contesta, el proceso entró en el cgroup (si no, sale con 99) y nc sale con 1, el «no conecta»
+blocked_from() { v true || return 1; v sh -c "echo \$\$ > '$1/cgroup.procs' || exit 99; exec nc -z -w 5 1.1.1.1 443"; [ $? = 1 ]; }
 
 limactl list --format '{{.Status}}' "$VM" 2>/dev/null | grep -q Running || limactl start "$VM" >/dev/null 2>&1
 
@@ -65,15 +70,15 @@ v systemctl start arx
 check "precondición: sshd queda sin salida" wait_for 240 ssh_confined
 if [ -n "$(inst)" ]; then
   check "precondición: la plantilla sshd@ lleva su drop-in" v test -e /etc/systemd/system/sshd@.service.d/91-arx-confallow.conf
-  check "precondición: y una conexión por instancia no sale" sh -c "! limactl shell $VM sudo sh -c 'echo \$\$ > \"$(inst)/cgroup.procs\" && exec nc -z -w 5 1.1.1.1 443'"
+  check "precondición: y una conexión por instancia no sale" blocked_from "$(inst)"
 fi
 check "precondición: un login nuevo funciona con Arx confinando" fresh_login
 
 step "desinstalar (purge) con todo eso confinado"
 v bash -c 'DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1'
-LEFT=$(leftovers)
+LEFT=$(leftovers | sed '/^fin$/d')
 [ -n "$LEFT" ] && echo "  restos: $LEFT"
-check "sin drop-ins de Arx en ssh, ssh@ ni sshd@, y sin tabla inet arx" test -z "$LEFT"
+check "sin drop-ins de Arx en ssh, ssh@ ni sshd@, y sin tabla inet arx" no_leftovers
 OK=0; for i in $(seq 10); do fresh_login && OK=$((OK + 1)); done
 check "10 logins nuevos tras desinstalar (hechos: $OK)" test "$OK" = 10
 check "sshd vuelve a salir" in_sshd nc -z -w 5 1.1.1.1 443

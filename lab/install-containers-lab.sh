@@ -38,10 +38,12 @@ for IMG in $IMAGES; do
   echo "$OUT" | sed 's/^/  | /' | head -14
   check "$IMG: instala (exit 0)" grep -q '^EXIT=0$' <<<"$OUT"
   check "$IMG: un único mensaje final" test "$(grep -c 'Arx installed' <<<"$OUT")" = 1
-  check "$IMG: sin ruido de apt ni del postinst" bash -c '! grep -qE "Reading package lists|Setting up|NEW packages|Unpacking|Selecting previously|^N: |^W: " <<<"$1"' _ "$OUT"
+  # testigo: la salida es la del instalador, que terminó (EXIT=0)
+  check "$IMG: sin ruido de apt ni del postinst" bash -c 'grep -q "^EXIT=0$" <<<"$1" && ! grep -qE "Reading package lists|Setting up|NEW packages|Unpacking|Selecting previously|^N: |^W: " <<<"$1"' _ "$OUT"
   check "$IMG: apt resolvió python3 y auditd" run 'dpkg -s python3 auditd | grep -c "^Status: install ok installed" | grep -qx 2'
   check "$IMG: el paquete quedó instalado y arx arranca" run 'dpkg -s arx | grep -q "Status: install ok installed" && arx --version'
-  check "$IMG: sin avisos de apt por el .deb (_apt, ruta relativa)" bash -c '! grep -qiE "unsandboxed|not a package|Unable to locate" <<<"$1"' _ "$OUT"
+  # testigo: la salida es la del instalador, que terminó (EXIT=0)
+  check "$IMG: sin avisos de apt por el .deb (_apt, ruta relativa)" bash -c 'grep -q "^EXIT=0$" <<<"$1" && ! grep -qiE "unsandboxed|not a package|Unable to locate" <<<"$1"' _ "$OUT"
 
   OUT2=$(run 'cd /dist && ARX_DEB_PATH=arx_all.deb sh /install.sh; echo "EXIT=$?"')
   check "$IMG: volver a ejecutarlo es inocuo (exit 0, un mensaje)" bash -c 'grep -q "^EXIT=0$" <<<"$1" && test "$(grep -c "Arx installed" <<<"$1")" = 1' _ "$OUT2"
@@ -50,6 +52,7 @@ for IMG in $IMAGES; do
   # sin red: apt no puede traer las dependencias; el instalador lo dice con la salida de apt y sale con 1, sin victoria falsa
   OUT3=$(docker run --rm --network none -v "$WORK/dist:/dist:ro" -v "$WORK/install.sh:/install.sh:ro" "$IMG" \
          sh -c 'cd /dist && ARX_DEB_PATH=arx_all.deb sh /install.sh; echo "EXIT=$?"' 2>&1)
+  # testigo: el instalador terminó con EXIT=1 y dijo «could not be installed»
   check "$IMG: sin red falla con exit 1, enseña la salida de apt y no canta victoria" bash -c \
     'grep -q "^EXIT=1$" <<<"$1" && grep -q "could not be installed" <<<"$1" && ! grep -q "Arx installed" <<<"$1"' _ "$OUT3"
 done

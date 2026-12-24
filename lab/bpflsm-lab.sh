@@ -86,6 +86,7 @@ for VM in "${VMS[@]}"; do
     check "EPERM desde el núcleo (126 en el shell) y /usr/bin sigue" waitfor 60 on "$VM" "test \"\$(tr '\n' ' ' < /run/arxlab-bpf.rc)\" = '126 0 '"
     check "el evento del gate dice «en el núcleo»" waitfor 20 on "$VM" "tail -n +$((E0 + 1)) /var/lib/arx/gate_events.jsonl | \
         grep -q '\"backend\": \"bpf-lsm\"'"
+    # testigo: el registro del gate trae el evento de bpf-lsm de arxlab-tool (la comprobación de arriba)
     check "fanotify no lo decidió (le dejó pasar al núcleo)" on "$VM" "! tail -n +$((E0 + 1)) /var/lib/arx/gate_events.jsonl | \
         grep arxlab-tool | grep -v bpf-lsm | grep -q '\"action\": \"denied\"'"
 

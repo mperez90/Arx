@@ -337,6 +337,9 @@ class GateSocket(Base):
             k.sync({"protect": {"enabled": False}, "auth_word": self.word})
             self.assertEqual(closed, [])
             self.assertIsNotNone(k.sg)
+            with mock.patch.object(k, "_sync_readers", mock.Mock(side_effect=AttributeError("x"))):   # tampoco lo tumba
+                k.sync({"protect": {"enabled": False}, "auth_word": self.word})
+            self.assertEqual((closed, k.rl_why), ([], "AttributeError: x"))
             f = selfprotect.findings(k.poll())
             self.assertEqual((f[0]["sev"], f[0]["kind"]), ("high", "self_tamper"))
             k.unlocked_until = time.time() + 300                                # arx protect off abre antes la ventana

@@ -362,7 +362,7 @@ _RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_un
 _NO_PLAN = (
     "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing",
     "audit_rules_unfit", "auditd", "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec",
-    "container_image", "export_test",
+    "container_image", "dns_window_flushed", "export_test",
     "falco", "flow_overflow", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident", "incident_group",
     "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "landlock_healed", "landlock_stale",
@@ -372,7 +372,11 @@ _NO_PLAN = (
     "privileged_files", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
     "self_secrets_read", "self_state_unsaved", "self_unsigned_build", "self_writes_untaken", "sensitive_denied",
-    "suid_scope_added", "unverified_change", "valuable_brake",
+    "smbd_untrusted", "suid_scope_added", "unverified_change", "valuable_brake", "valuable_dir_moved",
+    "valuable_dir_refused",
+    "valuable_budget_fixed", "valuable_budget_sealed", "valuable_learning_peak", "valuable_stopped",
+    "valuable_tree_moved", "valuable_tree_released", "valuable_window_used", "valuable_tree_unresolved",
+    "valuable_btrfs_blind",
     "valuable_no_snapshot", "valuable_refused", "web_inprocess_code"
 )
 

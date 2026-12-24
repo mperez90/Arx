@@ -29,6 +29,7 @@ DIRECT = {
     "modules/fsworker.py": {"subprocess.Popen"},              # el trabajador de E/S con plazo, con tuberías
     "modules/sensors.py": {"subprocess.Popen"},               # el seguidor del journal (vive lo que el guardián)
     "modules/vaccines.py": {"subprocess.Popen"},              # el hijo con límites que mide una regla
+    "modules/yara.py": {"subprocess.Popen"},                  # yara sin privilegios: su grupo se mata antes de recogerlo
     "modules/bootlock.py": {"subprocess.Popen"},              # zstd en flujo: se lee la cola sin cargarlo entero
     "modules/trust.py": {"maintenance.Popen"},                # dpkg-deb en flujo, sin cargar el paquete en memoria
     "modules/landlock.py": {"os.fork", "os.execv"},           # el lanzador que se confina antes de ejecutar
@@ -753,7 +754,7 @@ class EveryLaunchHasADeadline(unittest.TestCase):
         with mock.patch.object(runcmd, "tool", lambda name: f"/usr/bin/{name}"), \
                 mock.patch("sys.stdout", new=out):
             accounts_cli.show_totp("ana", "JBSWY3DPEHPK3PXP")
-        self.assertEqual(self.calls, [(["qrencode", "-t", "ANSIUTF8", self.calls[0][0][3]], 10)])
+        self.assertEqual(self.calls, [(["qrencode", "-t", "ANSIUTF8"], 10)])   # el enlace, por la entrada estándar
         self.assertIn("JBSW Y3DP EHPK 3PXP", out.getvalue())   # la clave sale igual
 
     def test_profile_says_systemd_did_not_answer(self):

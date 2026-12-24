@@ -142,7 +142,7 @@ class ScanRecordsStdio(unittest.TestCase):
 
 @_fakeproc.isolated
 class ResponseProtection(unittest.TestCase):
-    """Que se llame python3 no hace intocable a una shell remota; el propio Arx se reconoce por pid y cgroup."""
+    """Que se llame python3 no hace intocable a una shell remota; el propio Arx se reconoce por su identidad."""
 
     def setUp(self):
         from arx.modules import response
@@ -165,10 +165,15 @@ class ResponseProtection(unittest.TestCase):
 
     def test_arx_itself_is_never_touched(self):
         self.assertIsNotNone(self.r.protected_reason(self.finding("/usr/bin/python3", [os.getpid()]), {}))
+        from arx.modules import selfprotect
         self.cg[4243] = "system.slice/arx.service"
-        self.assertIsNotNone(self.r.protected_reason(self.finding("/usr/bin/python3.12", [4243]), {}))
         self.cg[4244] = "arx.slice/arx-maintenance.slice/run-r1.scope"  # la ruta real (labs de mantenimiento)
-        self.assertIsNotNone(self.r.protected_reason(self.finding("/usr/bin/apt-get", [4244]), {}))
+        self.cg[4245] = "system.slice/arx.service"
+        with mock.patch.object(selfprotect, "is_arx", lambda pid: pid in (4243, 4244)), \
+                mock.patch.object(selfprotect, "maybe_arx", lambda pid: False):
+            self.assertIsNotNone(self.r.protected_reason(self.finding("/usr/bin/python3.12", [4243]), {}))
+            self.assertIsNotNone(self.r.protected_reason(self.finding("/usr/bin/apt-get", [4244]), {}))
+            self.assertIsNone(self.r.protected_reason(self.finding("/usr/bin/python3.12", [4245]), {}))
 
     def test_critical_daemons_stay_protected_by_name(self):
         # 0.1.2, 03-H1: por su identidad (el sshd del sistema, como en un servidor; sin depender del equipo que corre
