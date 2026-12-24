@@ -5416,6 +5416,8 @@ ES = {
         "⚠ El gate queda en modo prevent en la configuración, pero su estado no se pudo poner al día (lo tiene otro proceso de Arx): la marca de la avalancha sigue. Repite  arx gate prevent  en un momento.",
     "⚠ gate: its state could not be written (another Arx process holds it)":
         "⚠ gate: su estado no se pudo escribir (lo tiene otro proceso de Arx)",
+    "  configuration  the gate enforces what an account vouched; config.json says otherwise in {keys} (the guardian and the commands read the disk): vouch it with  sudo arx protect adopt  or put it back":
+        "  configuración  el gate hace cumplir lo que avaló una cuenta; config.json dice otra cosa en {keys} (el guardián y las órdenes leen el disco): aválalo con  sudo arx protect adopt  o déjalo como estaba",
     'off (arx protect on)':
         'apagada (arx protect on)',
     'self-protection: nobody, not even root, stops, kills or traces Arx without the word':
@@ -7373,6 +7375,8 @@ ES = {
         'cuenta {name}: {n} intentos fallidos por {channel} en {d} días; ese canal queda cerrado para ella hasta que alguien lo reabra en el servidor',
     'account {name}: {n} failed attempts in a row through {channel}; next try in {t}':
         'cuenta {name}: {n} intentos fallidos seguidos por {channel}; el siguiente, dentro de {t}',
+    'account {name}: a failed attempt through {channel}, and the attempts without a wait were already used through its other ways in; next try in {t}':
+        'cuenta {name}: un intento fallido por {channel}, y los intentos sin espera ya se habían gastado por sus otras vías; el siguiente, dentro de {t}',
     'every channel':
         'todos los canales',
     'account {name}: {channel} reopened after failed attempts':
