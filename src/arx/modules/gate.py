@@ -100,8 +100,8 @@ AT_FDCWD = -100
 _EVENT = struct.Struct("=IBBHQii")
 _RESPONSE = struct.Struct("=iI")
 
-DECIDE_BUDGET_S = 0.1          # una decisión que tarda más, permite
-STALL_S = 2.0                  # un permiso sin contestar más que esto: se suelta el grupo (el kernel permite)
+STALL_S = 2.0                  # un permiso sin contestar más que esto: se suelta el grupo (el kernel permite). Lo que tarda
+#                                menos se contesta como se decidió: quien espera ya ha esperado lo mismo
 # frenado por el núcleo por sus topes de memoria (memory.events: high, max), el gate no está colgado: la decisión tiene
 # hasta esto (cada frenazo dura como mucho 2 s; por debajo de los 9 s sin latir que el núcleo da al gate)
 STALL_THROTTLED_S = 6.0
@@ -1928,8 +1928,6 @@ class Gate:
             if zone.get("kind") == "dir":
                 zone = {**zone, "name": next((t for t in self.tops if path.startswith(t.rstrip("/") + "/")), "?")}
             deny, why, w = decide(path, pid, zone, self.policy, efd, self.kernel_cgroups(), self.kernel_devs())
-            if time.monotonic() - start > DECIDE_BUDGET_S:
-                deny, why = False, why + tr(" (decided too late: allowed)")
         except Exception as e:  # cualquier error permite: el gate nunca es la causa de una caída
             deny, why = False, f"error: {type(e).__name__}"
         lets = deny and self.mode == "prevent" and self.apart.lets(w)

@@ -4154,8 +4154,6 @@ ES = {
         '⚠ gate: {where} intentó ejecutar {what}; el gate nunca lanza procesos',
     '⚠ gate: a decision got stuck; releasing every pending exec and restarting':
         '⚠ gate: una decisión se atascó; se sueltan todos los exec pendientes y se reinicia',
-    ' (decided too late: allowed)':
-        ' (decidido tarde: permitido)',
     '▸ Arx gate · sensitive files: {f} · exec prevention: {mode} · {n} zone(s): {zones}':
         '▸ Arx gate · ficheros sensibles: {f} · bloqueo previo: {mode} · {n} zona(s): {zones}',
     'arx-gate (a separate process holds the open; the guard never does)':

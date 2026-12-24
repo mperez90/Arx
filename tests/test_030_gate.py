@@ -197,13 +197,17 @@ class Loop(unittest.TestCase):
             self.g.handle(self.f.fileno(), 1)
         self.assertEqual(self.responses(), [gate.FAN_ALLOW])
 
-    def test_a_decision_past_its_budget_allows(self):
+    def test_a_slow_decision_is_the_same_decision(self):
+        """Con la máquina cargada, o la primera (que carga los textos): se contesta lo decidido, y queda apuntado."""
+        clock = [0.0]
+
         def slow(*a, **k):
-            time.sleep(gate.DECIDE_BUDGET_S + 0.05)
-            return True, "x", {}
-        with mock.patch.object(gate, "decide", slow):
+            clock[0] += gate.STALL_S - 0.1
+            return True, "x", {"kind": "service", "unit": "a.service"}
+        with mock.patch.object(gate, "decide", slow), mock.patch.object(gate.time, "monotonic", lambda: clock[0]):
             self.g.handle(self.f.fileno(), 1)
-        self.assertEqual(self.responses(), [gate.FAN_ALLOW])
+        self.assertEqual(self.responses(), [gate.FAN_DENY])
+        self.assertEqual([e["action"] for e in self.g.queue], ["denied"])
 
     def exec_as(self, who, path):
         with mock.patch.object(gate, "_fd_path", lambda efd: path), \
