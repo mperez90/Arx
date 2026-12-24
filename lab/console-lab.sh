@@ -221,7 +221,7 @@ check "nginx bien puesto sigue entrando" test "$(echo "$R" | js 'd["status"]')" 
 
 step "7. confirmaciones: la consola actúa como su propio subadmin"
 PCODE=$(on "arx console pair --url https://127.0.0.1:$WPORT" | sed -n 's/.*(15 minutes): \([A-Z0-9-]*\).*/\1/p')
-R=$(acct witness add "https://127.0.0.1:$WPORT" --pin "$PIN" --code "$PCODE")
+R=$(printf '%s\n' "$PCODE" | limactl shell "$VM" sudo env ARX_LANG=en arx witness add "https://127.0.0.1:$WPORT" --pin "$PIN" --code-stdin 2>&1)
 check "arx witness add" bash -c "echo \"$R\" | grep -qi paired"
 on "systemctl restart arx"
 subadmin "$CSUB" "$CKEY" read,operate,decide,maintain

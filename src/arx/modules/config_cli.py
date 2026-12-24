@@ -426,6 +426,53 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
                     cmd=service.restart_order())
 
 
+def tree_budget(path: str, raw: str, by: str = "cli", word_ok=None) -> tuple[bool, str]:
+    """El presupuesto propio de un árbol valioso (kernel.valuable.trees): un número, o «auto» para que vuelva a lo
+    aprendido. Subirlo (o quitarlo) pide tu cuenta; bajarlo, no."""
+    from arx.modules import kshield, response
+    path = path.rstrip("/") or "/"
+    if not path.startswith("/"):
+        return False, tr("absolute paths only: {p}", p=path)
+    cfg = config.load_config()
+    trees = list((((cfg.get("kernel") or {}).get("valuable") or {}).get("trees")) or [])
+    names = [(t.get("path") if isinstance(t, dict) else t) for t in trees]
+    if path not in [str(n).rstrip("/") or "/" for n in names]:
+        return False, tr("{p} is not a valuable tree (kernel.valuable.trees)", p=path)
+    i = [str(n).rstrip("/") or "/" for n in names].index(path)
+    old = trees[i].get("budget") if isinstance(trees[i], dict) else None
+    if raw == "auto":
+        new = None
+    else:
+        try:
+            new = max(10, min(kshield.VT_BUDGET_MAX, int(raw)))
+        except ValueError:
+            return False, tr("{v} is not a number (or auto)", v=raw)
+    if new == old:
+        return True, tr("{p} already has that budget", p=path)
+    hardens = new is not None and old is not None and new < int(old)
+    if not hardens and not (word_ok or (lambda: _word_ok(cfg, f"kernel.valuable.trees[{path}].budget", new)))():
+        return False, tr("nothing was changed")
+    cfg = config.load_config()   # tras la cuenta: otro pudo cambiarla mientras tanto
+    trees = list((((cfg.get("kernel") or {}).get("valuable") or {}).get("trees")) or [])
+    names = [str(t.get("path") if isinstance(t, dict) else t).rstrip("/") or "/" for t in trees]
+    if path not in names:
+        return False, tr("{p} is not a valuable tree (kernel.valuable.trees)", p=path)
+    i = names.index(path)
+    entry = {"path": trees[i].get("path") if isinstance(trees[i], dict) else trees[i]}
+    if new is not None:
+        entry["budget"] = new
+    trees[i] = entry if new is not None else entry["path"]
+    cfg.setdefault("kernel", {}).setdefault("valuable", {})["trees"] = trees
+    config.save_config(cfg)
+    response.record({"kind": "config_changed", "sev": "info" if hardens else "med",
+                     "key": f"kernel.valuable.trees[{path}].budget", "old": old, "new": new, "by": str(by)[:40],
+                     "detail": tr("budget of the valuable tree {p}: {old} → {new} (by {by})", p=path,
+                                  old=_show(old) if old is not None else tr("learned"),
+                                  new=_show(new) if new is not None else tr("learned"), by=str(by)[:40])})
+    return True, tr("✓ {p}: {v}. The service takes it within a minute", p=path,
+                    v=_show(new) if new is not None else tr("back to the learned budget"))
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────────
 def register(sub) -> None:
     p = sub.add_parser("config", help=tr("every setting from the console: show, keys, get, set, unset"))
@@ -440,6 +487,9 @@ def register(sub) -> None:
     st.add_argument("value")
     un = s.add_parser("unset", help=tr("back to the default value"))
     un.add_argument("key")
+    tb = s.add_parser("tree-budget", help=tr("a valuable tree's own budget, or auto for the learned one"))
+    tb.add_argument("path")
+    tb.add_argument("value")
     p.add_argument("--json", action="store_true", help=tr("machine-readable output"))
 
 
@@ -481,6 +531,10 @@ def run(args: argparse.Namespace) -> int:
         v, present = _get(cfg, args.key)
         print(_show(v if present else spec["default"]))
         return 0
+    if cmd == "tree-budget":
+        ok, msg = tree_budget(args.path, args.value)
+        print(msg)
+        return 0 if ok else 1
     ok, msg = change(args.key, args.value if cmd == "set" else None)
     print(msg)
     return 0 if ok else 1

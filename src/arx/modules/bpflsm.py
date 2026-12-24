@@ -47,14 +47,15 @@ BPF_PROG_LOAD, BPF_RAW_TRACEPOINT_OPEN = 5, 17
 BPF_MAP_TYPE_HASH = 1
 BPF_MAP_TYPE_ARRAY = 2
 BPF_PROG_TYPE_LSM = 29
-BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY = 26, 24
+BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY, BPF_TRACE_FEXIT = 26, 24, 25
 BPF_LSM_MAC = 27
 BPF_ANY = 0
 BPF_PSEUDO_MAP_FD = 1
 HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP = 1, 2, 80, 123
+HELPER_MAP_DELETE = 3
 HELPER_KTIME, HELPER_PID_TGID, HELPER_UID_GID, HELPER_COMM = 5, 14, 15, 16
 HELPER_CURRENT_TASK_BTF = 158
-UNIT_LEVELS = (2, 3)      # system.slice/x.service (nivel 2) o system.slice/y.slice/x.service (nivel 3)
+UNIT_LEVELS = (2, 3)      # system.slice/x.service, arx.slice/arx.service (nivel 2) o system.slice/y.slice/x.service (3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
 MAX_ZONES = 256
@@ -79,7 +80,12 @@ class BTF:
               12: lambda v: 0, 13: lambda v: 8 * v, 14: lambda v: 4, 15: lambda v: 12 * v, 16: lambda v: 0,
               17: lambda v: 4, 18: lambda v: 0, 19: lambda v: 12 * v}
 
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, str_base: int = 0, type_base: int = 0, base_strs: bytes | None = None):
+        """`str_base` y `type_base`: en el BTF de un módulo (dividido), dónde acaban los nombres y los tipos del núcleo
+        (los suyos siguen a esos). `base_strs`: los nombres del núcleo, que el módulo reutiliza (un miembro «root» o
+        «vfs_inode» lleva el nombre que ya estaba en vmlinux)."""
+        self.str_base, self.type_base = int(str_base), max(0, int(type_base) - 1)
+        self.base_strs = base_strs
         if len(data) < 24:
             raise ValueError("not BTF")
         magic, _ver, _flags, hdr_len, type_off, type_len, str_off, str_len = struct.unpack_from("<HBBIIIII", data, 0)
@@ -101,8 +107,16 @@ class BTF:
         self._by_name: dict[tuple[int, str], int] = {}
 
     def name(self, off: int) -> str:
-        end = self.strs.find(b"\0", off)
-        return self.strs[off:end if end >= 0 else None].decode("ascii", "replace")
+        strs = self.strs
+        if self.str_base:
+            if off < self.str_base:
+                if self.base_strs is None:
+                    return ""
+                strs = self.base_strs    # un nombre que ya tenía el núcleo
+            else:
+                off -= self.str_base
+        end = strs.find(b"\0", off)
+        return strs[off:end if end >= 0 else None].decode("ascii", "replace")
 
     def find(self, kind: int, name: str) -> int | None:
         if not self._by_name:
@@ -115,6 +129,11 @@ class BTF:
         """Desplazamiento en BYTES de un campo de un struct (entra en los struct y union anónimos)."""
         tid = self.find(self.KIND_STRUCT, struct_name)
         return None if tid is None else self._member_in(tid, field, 0, 0)
+
+    def size(self, name: str) -> int | None:
+        """Lo que ocupa, en bytes, un struct o un union."""
+        tid = self.find(self.KIND_STRUCT, name) or self.find(self.KIND_UNION, name)
+        return self.types[tid][3] if tid else None
 
     def _member_in(self, tid: int, field: str, base_bits: int, depth: int) -> int | None:
         if depth > 6:
@@ -136,6 +155,8 @@ class BTF:
 
     def _resolve(self, tid: int) -> int | None:
         for _ in range(10):
+            if self.type_base:
+                tid = tid - self.type_base if tid > self.type_base else 0   # un tipo del núcleo: no se recorre
             if tid <= 0 or tid >= len(self.types):
                 return None
             _n, kind, _v, size_type, _a, _f = self.types[tid]
@@ -204,6 +225,10 @@ def lsh_imm(dst, imm):
 
 def or_reg(dst, src):
     return insn(0x4F, dst, src)
+
+
+def lsh_reg(dst, src):
+    return insn(0x6F, dst, src)
 
 
 def rsh_imm(dst, imm):
@@ -777,7 +802,7 @@ SELF_HOOKS = ("bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check", "bpf_lsm_file_
 # Lab B4 en Debian 13: `systemctl kill -s KILL arx` pasaba. systemd intenta el proceso principal (negado) y después
 # escribe en `cgroup.kill` de la unidad: ese SIGKILL lo manda el núcleo y no pasa por task_kill. Lo mismo congelar con
 # `cgroup.freeze`. El tercer programa (file_open) niega abrir para escribir esos dos ficheros de los cgroups de Arx (y de
-# system.slice) a quien no es Arx, con las mismas reglas para systemd. `cgroup.procs` no: systemd escribe en él para
+# su slice, arx.slice) a quien no es Arx, con las mismas reglas para systemd. `cgroup.procs` no: systemd escribe en él para
 # arrancar la unidad (negarlo podía dejar a Arx sin volver tras un fallo) y sacar a Arx de su cgroup se escribe en el
 # del destino.
 CGROUP2_MAGIC = 0x63677270
@@ -786,9 +811,10 @@ FMODE_WRITE = 0x2
 # reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. A
 # diferencia de kill y freeze (acciones), los topes son atributos que systemd escribe al crear el cgroup de la unidad
 # (antes de que el gate los anote) y vuelve a aplicar a una unidad en marcha (set-property, daemon-reload). Los de las
-# unidades de Arx (ROLE_LIMITS): el guardián y el gate; pid 1, con la ventana de una cuenta, en un apagado o con el
-# guardián colgado, como lo demás de Arx; cualquier otro, no. Los de los cgroups de encima (system.slice…,
-# ROLE_SLICE_LIMITS): pid 1 siempre (el administrador los cambia por systemd); el guardián y el gate, también. Con la
+# unidades de Arx y de su slice (ROLE_LIMITS): el guardián y el gate; pid 1, con la ventana de una cuenta, en un apagado
+# o con el guardián colgado, como lo demás de Arx; cualquier otro, no. Los de un cgroup de encima que no es de Arx
+# (system.slice, mientras una unidad instalada antes aún corre ahí; ROLE_SLICE_LIMITS): pid 1 siempre (el
+# administrador los cambia por systemd); el guardián y el gate, también. Con la
 # autoprotección puesta, el guardián quita los drop-ins ajenos (selfprotect.keep_units) y el guardián y el gate escriben
 # sus topes como los declara su unidad (gate.keep_own_limits).
 CG_ACTION_FILES = ("cgroup.kill", "cgroup.freeze")
@@ -984,7 +1010,7 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
             out += [("jeq_imm", 7, SIGTERM, "allow")]
         out += [
             ldx_w(4, 10, -8),
-            ("jeq_imm", 4, ROLE_SLICE_LIMITS, "allow"),   # los topes de los cgroups de encima (system.slice…)
+            ("jeq_imm", 4, ROLE_SLICE_LIMITS, "allow"),   # los topes de un cgroup de encima que no es de Arx
             ("jne_imm", 3, 0, "allow"),
             # el gate, colgado (lleva GATE_STALE_NS sin decir que sigue vivo): su WatchdogSec lo mata y lo vuelve a
             # arrancar
@@ -1070,9 +1096,11 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
 # el gate parado: el siguiente lo lee y avisa.
 SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "rename": "bpf_lsm_inode_rename",
              "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map", "kill": "bpf_lsm_task_kill",
-             "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock"}
+             "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock",
+             "ioctl32": "bpf_lsm_file_ioctl_compat"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
-SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock")
+SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
+             "l_ioctl32")
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
 # bloqueos o arrendamientos (F_SETLEASE): file_ioctl y file_lock con la misma regla que file_open
@@ -1080,14 +1108,15 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # rev-gatepin8 (G1): el esquema del conjunto, en el valor de la clave 0 de `occupied` (los programas solo miran que esté).
 # Los programas de un conjunto son los del gate que lo creó: 1 = sin generación en las claves de `files` (hasta 85c5ba40,
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
-# (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try). Un gate que adopta uno de
-# esquema menor pone sus programas encima (upgrade_programs)
-SET_SCHEMA = 4
+# (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try); 5 = también
+# file_ioctl_compat (los ioctl de 32 bits), con la regla de file_ioctl. Un gate que adopta uno de esquema menor pone sus
+# programas encima (upgrade_programs)
+SET_SCHEMA = 5
 GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
 ROLE_RELAY = 5
-SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
+SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
 #                                                     guarda del relevo; sin la de ioctl y bloqueos, el relevo no da el
 #                                                     reto y no atiende cuentas)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
@@ -1289,7 +1318,7 @@ def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fi
 # 0.1.2 · cgvista (rev-lanzamiento2, M1, pieza 3): montajes sobre el árbol de cgroups de Arx. El gate lee el árbol
 # desde un descriptor de su raíz sin cruzar montajes; además, el núcleo niega a quien no es Arx montar (mount,
 # move_mount) sobre un inodo de `files` (los directorios de las unidades de Arx y sus ficheros de control) o de `mnts`
-# (la raíz de cgroup2 y system.slice, que no van en `files`: ahí crean cgroups docker o kubelet con su driver
+# (la raíz de cgroup2 y arx.slice, que no van en `files`: ahí crean cgroups systemd, docker o kubelet con su driver
 # cgroupfs, y mkdir_program los negaría), con las reglas de pid 1, pero solo desde los espacios de montajes que
 # importan (`mntns`: el de pid 1 y los de las unidades de Arx, que lo reciben por propagación). systemd prepara cada
 # unidad (ProtectControlGroups=, ReadOnlyPaths=…) en un espacio de montajes nuevo, y lo de un contenedor va en el suyo:
@@ -1778,7 +1807,8 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("ptrace", "l_ptrace", sec_ptrace_program, b"arx_sec_ptrace"),
                 # file_ioctl(file, cmd, arg) y file_lock(file, cmd): el primer argumento es el mismo que el de file_open
                 ("ioctl", "l_ioctl", sec_open_program, b"arx_sec_ioctl"),
-                ("lock", "l_lock", sec_open_program, b"arx_sec_lock"))
+                ("lock", "l_lock", sec_open_program, b"arx_sec_lock"),
+                ("ioctl32", "l_ioctl32", sec_open_program, b"arx_sec_ioctl32"))
 def old_builds(link: str) -> tuple:
     """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
     los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""
@@ -1969,7 +1999,7 @@ class SelfGuard:
             self.cgfiles[i] = role
 
     def protect_mounts(self, inodes: dict[int, int], namespaces) -> None:
-        """cgvista (M1): exactamente esos inodos de más sobre los que no se monta (la raíz de cgroup2, system.slice) y
+        """cgvista (M1): exactamente esos inodos de más sobre los que no se monta (la raíz de cgroup2, arx.slice) y
         esos espacios de montajes (los inodos de /proc/<pid>/ns/mnt) desde los que se mira."""
         if getattr(self, "mnts_fd", None) is None:
             return
@@ -2250,6 +2280,67 @@ def open_episodes(root: str | None = None) -> dict:
 
 def who_key(tgid: int, role: int, ticks: int) -> bytes:
     return struct.pack("<IIQ", int(tgid), int(role), int(ticks))
+
+
+# ── ¿es Arx quien corre? (rev-deteccion10, 1): por identidad, no por cgroup ──────────────────────────────────────────
+# Estar en el cgroup de una unidad de Arx no hace a nadie Arx (S-N6). La identidad es el proceso: su tgid y el comienzo
+# de su líder en ticks, los del guardián y el gate verificados (selfprotect.arx_identity), nunca sus hijos. Cada
+# programa que la necesita lleva su propio mapa de identidades (clave ident_key, valor u32 a 1) y lo pone al día con
+# sync_ident; en el núcleo, current_ident deja la clave de quien corre y is_ident salta si está.
+IDENT_MAX = 16
+
+
+def ident_key(tgid: int, ticks: int) -> bytes:
+    """Clave de un mapa de identidades: tgid, relleno a 0 y el comienzo del líder en ticks (como /proc/<pid>/stat)."""
+    return struct.pack("<IIQ", int(tgid), 0, int(ticks))
+
+
+def current_ident(off: dict, at: int, task_btf: bool = False) -> list:
+    """Deja en [r10+at, +16) la clave de quien corre (ident_key): su tgid y el comienzo de su group_leader en ticks. Usa
+    r0-r3 y solo esos 16 bytes; si una lectura falla, el comienzo queda en 0 y no casa con nadie.
+
+    Con `task_btf` (bpf_get_current_task_btf, Linux 5.11+), las lecturas son cargas directas: el programa no pide
+    probe_read_kernel y carga igual en un núcleo que se lo niega a todos. Sin él, con probe_read_kernel (vale en todo
+    programa de traza o LSM; el puntero al líder pasa por [at+8])."""
+    out = [call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, at), st_w(10, at + 4, 0)]
+    if task_btf:
+        out += [call(HELPER_CURRENT_TASK_BTF),
+                ldx_dw(1, 0, off["group_leader"]),
+                ldx_dw(1, 1, off["start"])]            # su comienzo, en ns
+    else:
+        out += [call(HELPER_CURRENT_TASK),
+                mov_reg(3, 0), add_imm(3, off["group_leader"]),
+                mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
+                call(HELPER_PROBE_READ_KERNEL),        # [at+8] = task->group_leader
+                ldx_dw(3, 10, at + 8), add_imm(3, off["start"]),
+                mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
+                call(HELPER_PROBE_READ_KERNEL),        # [at+8] = su comienzo, en ns
+                ldx_dw(1, 10, at + 8)]
+    return [*out, div_imm(1, NSEC_PER_TICK), stx_dw(10, 1, at + 8)]
+
+
+def is_ident(fd: int, at: int, yes: str) -> list:
+    """Salta a `yes` si la clave de [r10+at] (current_ident) está en el mapa de identidades `fd`. Usa r0-r3."""
+    return [ld_map_fd(1, fd), mov_reg(2, 10), add_imm(2, at), call(HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, yes)]
+
+
+def sync_ident(fd: int, want, have) -> set:
+    """Pone el mapa de identidades `fd` en `want` ({(tgid, ticks)}), sabiendo que tenía `have`. Devuelve lo que tiene
+    ahora: lo que no cupo o no se pudo poner, fuera; lo que no se pudo quitar, dentro."""
+    want = {(int(t), int(s)) for t, s in want}
+    now = set(have)
+    for t, s in now - want:
+        if map_delete(fd, ident_key(t, s)):
+            now.discard((t, s))
+    for t, s in sorted(want - now):
+        if len(now) >= IDENT_MAX:
+            break
+        try:
+            map_update(fd, ident_key(t, s), struct.pack("<I", 1))
+            now.add((t, s))
+        except (BpfError, OSError):
+            continue
+    return now
 
 
 def file_key(kdev: int, ino: int, gen: int = 0) -> bytes:
@@ -2547,6 +2638,7 @@ def set_dir_fd(path: str) -> int | None:
 
 class SecretGuard:
     """Los secretos TOTP del gate en el núcleo: un conjunto fijado en bpffs que sobrevive a la parada del gate."""
+    on_files = None                          # a quién se le dice que los ficheros guardados cambiaron (Keeper)
 
     def __init__(self, path: str | None, fds: dict, ids: dict, created: bool):
         self.path, self.fds, self.ids, self.created = path, fds, ids, created
@@ -2870,6 +2962,8 @@ class SecretGuard:
         for d, i, g in self.files - want:
             map_delete(self.fds["files"], file_key(d, i, g))
         self.files = want
+        if self.on_files is not None:
+            self.on_files()
 
     def _held(self) -> dict:
         """{clave: [dueño, (dispositivo, inodo) de su stat, ya en su ruta]}. Ni el tiempo ni que el fichero se quede sin
