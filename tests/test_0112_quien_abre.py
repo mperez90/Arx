@@ -168,8 +168,8 @@ class TheLogOfTheGate(unittest.TestCase):
         r, there = self.log(), {}
         with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: there.update({k: v})), \
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: there.pop(k)):
-            r.set_files({(8, 5): 1, (8, 6): 2})
-            r.set_files({(8, 7): 1, (8, 6): 2})
+            r.watch({(8, 5): 1, (8, 6): 2})
+            r.watch({(8, 7): 1, (8, 6): 2})
         self.assertEqual(there, {struct.pack("<QQ", 7, 8): struct.pack("<I", 1),
                                  struct.pack("<QQ", 6, 8): struct.pack("<I", 2)})
 
@@ -299,9 +299,53 @@ class TheGateLooks(unittest.TestCase):
         k = keeper(rl=mock.Mock(), sec=mock.Mock(files={(8, 55, 1), (8, 56, 1)}), sg=mock.Mock(arxfiles={(8, 60)}),
                    totp_inode=(8, 55))
         k._tell_readers()
-        k.rl.set_files.assert_called_once_with({(8, 55): readerlog.CODES, (8, 56): readerlog.OWN_KEY,
-                                                (8, 60): readerlog.OWN_KEY})
+        k.rl.watch.assert_called_once_with({(8, 55): readerlog.CODES, (8, 56): readerlog.OWN_KEY,
+                                            (8, 60): readerlog.OWN_KEY})
         self.assertEqual(k.sec.on_files, k._files_changed)           # el fichero de los códigos se reescribe con otro inodo
+
+    def test_two_threads_do_not_undo_each_other(self):
+        """Una llave que otro hilo reescribe mientras se cuentan los ficheros: queda la lista de después, no la de antes."""
+        k = keeper(rl=mock.Mock(), sec=mock.Mock(files={(8, 60, 1)}), sg=mock.Mock(arxfiles={}), totp_inode=(8, 55))
+        told, inside, other = [], threading.Event(), []
+
+        def write(files):
+            if not told:
+                told.append(None)
+                k.sec.files = {(8, 61, 1)}
+                other.append(threading.Thread(target=lambda: (inside.set(), k._files_changed())))
+                other[0].start()
+                inside.wait(10)
+                other[0].join(0.2)
+            told.append(set(files))
+        k.rl.watch = write
+        k._tell_readers()
+        other[0].join(10)
+        self.assertEqual(told, [None, {(8, 60)}, {(8, 61)}])
+        k.rl = None
+        k._files_changed()                              # cerrado antes o mientras se esperaba: no hay a quién decírselo
+        k._tell_readers()
+
+    def test_the_name_of_a_key_that_was_written_again(self):
+        """La llave del registro de incidentes se reescribe en cada época: un intento sobre el inodo de antes dice cuál era."""
+        now = {"node.key": 60, "logchain.key": 61}
+        k = keeper(rl=mock.Mock(), sec=mock.Mock(files=set()), sg=mock.Mock(arxfiles={}), totp_inode=(8, 55))
+        with mock.patch.object(secretreads, "own_keys", lambda: dict(now)):
+            k._tell_readers()
+            now["logchain.key"] = 62
+            k._files_changed()
+            now["node.key"] = 61                       # un inodo que se vuelve a usar es del último
+            k._files_changed()
+            self.assertEqual(k._key_names, {60: "node.key", 62: "logchain.key", 61: "node.key"})
+            for i in range(200, 200 + selfprotect.KEY_NAMES + 5):
+                now["logchain.key"] = i
+                k._files_changed()
+        self.assertEqual(len(k._key_names), selfprotect.KEY_NAMES)
+        self.assertEqual({k._key_names.get(i) for i in now.values()}, set(now))     # la que no cambia no se olvida
+        k.rl = Log(rec(70, cls=readerlog.OWN_KEY))
+        k._key_names = {INO: "logchain.key"}
+        out = k._who_tried([{"sender": 70, "sig": 253, "n": 2, "target": INO, "uid": 0}])
+        self.assertEqual([(e["n"], e["codes"], e["file"]) for e in out],
+                         [(1, False, "logchain.key"), (1, False, "logchain.key")])
 
     def test_in_front_again_when_any_of_the_refusing_programs_is_another(self):
         numbers = {7: 70, 8: 80, 9: 90}

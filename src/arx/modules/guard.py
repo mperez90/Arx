@@ -635,6 +635,14 @@ def _retro_hunt(cfg: dict | None, protect: bool) -> None:
         print(tr("  ⚠ in this server's history: {summary}", summary=rep.get("summary") or rep.get("user")))
 
 
+def _needrestart_keep() -> list[dict]:
+    """La configuración de needrestart para las unidades de Arx (service.ensure_needrestart), también si needrestart
+    se instala después de Arx. Sin hallazgos: lo que haga falta se pone."""
+    from arx.modules import service
+    service.ensure_needrestart()
+    return []
+
+
 def _quietly(fn, default):
     """Un sensor roto se queda sin ver lo suyo; no deja al host sin guardia. Revisión 0.1.2, 04-A3: y ya no en silencio.
     Antes imprimía una línea y devolvía `default`, en cada barrido, para siempre: un detector roto dejaba un punto
@@ -1216,6 +1224,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado
     out += _quietly(lambda: _selfprotect_keep(), [])              # B4: el drop-in que niega systemctl stop
+    out += _quietly(_needrestart_keep, [])                        # needrestart, si llega después: no toca a Arx
     out += _quietly(_places_findings, [])                         # 0.1.2 · apagado: sus directorios, borrados o cambiados
     out += _quietly(_vulns_tick, [])                              # C1: vulnerabilidades conocidas (cada día)
     return out
@@ -3404,6 +3413,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # (0.1.2 · apagado: por el mismo camino que con ella, desde su hilo y sin interrumpir al principal)
         from arx import obstime
         atexit.register(lambda: _quietly(obstime.save_now, None))
+        from arx.modules import logchain as _logchain   # 0.1.2 (gatesign): lo que esperaba al gate, también al parar
+        atexit.register(lambda: _quietly(lambda: _logchain.leave_queue(response._incidents_path()), 0))
         from arx.modules import privwatch as _privwatch   # revisión A6: lo que escale hasta el siguiente guardián
         atexit.register(lambda: _quietly(_privwatch.save_exit, False))
         import signal as _signal

@@ -182,7 +182,7 @@ class ReaderLog:
             os.close(fd)
         return True
 
-    def set_files(self, files: dict) -> None:
+    def watch(self, files: dict) -> None:
         """Exactamente esos ficheros: {(dispositivo del núcleo, inodo): clase}."""
         for (dev, ino), cls in files.items():
             if self.files.get((dev, ino)) != cls:
