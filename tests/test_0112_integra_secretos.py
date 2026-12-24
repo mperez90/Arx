@@ -312,6 +312,7 @@ class TheCheckWithoutAStateLooksAtWhatWasThere(unittest.TestCase):
         k._auth_recheck = {}
         k._auth_recheck_at = 0.0
         k.auth_seal, k.sec, k.started = "unavailable", None, 0.0
+        k._state_was_here = False
         k.state_lock = threading.RLock()
         k._after_waiting = lambda verdict, d, now: None
         for before, want in ((True, "gone"), (False, "empty")):

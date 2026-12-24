@@ -50,6 +50,8 @@ class _Op(unittest.TestCase):
                   mock.patch.object(response, "has_live_session", lambda u, o="": False)):
             p.start()
             self.addCleanup(p.stop)
+        operator._steps.clear()   # los pasos de la hora son del proceso: los de otra prueba no gastan la parte de esta
+        self.addCleanup(operator._steps.clear)
 
     def incident(self, kind="reverse_shell", sev="crit", detail="shell → 203.0.113.5:4444", **target):
         t = target or {"exe": "/usr/bin/python3", "ip": "203.0.113.5", "port": 4444, "pids": [4242]}

@@ -199,8 +199,6 @@ class StopSignal(unittest.TestCase):
             signal.signal(signal.SIGTERM, old_term)
             signal.signal(signal.SIGINT, old_int)
             signal.set_wakeup_fd(old_wake)
-            if g.wake_fd >= 0:
-                os.close(g.wake_fd)
         self.addCleanup(restore)
         gate._stop_on_signals(g)
         self.assertGreaterEqual(g.wake_fd, 0)
@@ -211,6 +209,12 @@ class StopSignal(unittest.TestCase):
         import select
         r, _, _ = select.select([g.wake_fd], [], [], 2)
         self.assertEqual(r, [g.wake_fd])
+        pair = gate._wake[-1]
+        gate._drop_wake()                            # al acabar el servicio: cerrada, y las señales ya no escriben en ella
+        self.assertEqual((gate._wake, signal.set_wakeup_fd(-1)), ([], -1))
+        for fd in pair:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
 
     def test_the_unit_waits_little_for_a_clean_stop(self):
         u = gate.unit_text("/usr/bin/arx")
@@ -328,6 +332,9 @@ class ServiceOrder(unittest.TestCase):
             check_runs = rec("keeper.check_runs")
             close = rec("keeper.close")
 
+            def loose(self):
+                """Aún no se sabe: la llave no se ha abierto."""
+
         def loop_once(g):
             calls.append("loop_once")
             g.rounds.first.wait(5)            # las marcas las pone el hilo de los repasos (gaterounds)
@@ -367,7 +374,7 @@ class ServiceOrder(unittest.TestCase):
                    mock.patch.object(gate, "_seccomp_no_processes", lambda netlink=None: rec("seccomp")() or True),
                    mock.patch.object(gate, "_save_status", lambda g: None),
                    mock.patch.object(gate, "_append_events", lambda *a, **k: None),
-                   mock.patch.object(gate, "effective_mode", lambda cfg=None: "observe"),
+                   mock.patch.object(gate, "effective_mode", lambda *a: "observe"),
                    mock.patch.object(gate.sys, "setswitchinterval", lambda v: None)]
         for p in patches:
             p.start()

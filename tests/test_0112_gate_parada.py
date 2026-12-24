@@ -1475,7 +1475,7 @@ class TheLoopSaysItIsAlive(_Env):
             def serve(self, *a, **k):
                 return None
 
-            start_follow = sync = close = check_runs = serve
+            start_follow = sync = close = loose = check_runs = serve
 
             def poll(self, *a, **k):
                 return []

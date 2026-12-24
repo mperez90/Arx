@@ -308,6 +308,8 @@ _ENTRIES = (
     StateFile("verdict_stats.json", "metrics", run_overlay=True),
     StateFile("vulns", "vulns", shape="dir"),
     StateFile("watch.json", "guard", run_overlay=True),
+    StateFile("webroots-lap.json", "webroots", lock="webroots"),
+    StateFile("webroots-signed.json", "webroots", lock="webroots"),
     StateFile("webroots.json", "webroots", run_overlay=True, lock="webroots"),
     StateFile("witness", "witness_server", shape="dir"),
     StateFile("witness.key", "witness", shape="bin", kernel_guarded=True),

@@ -448,7 +448,7 @@ ROUNDS = {
 }
 # Los que esperan a que alguien llame, los de una sola vez y los que no son del gate.
 NO_ROUNDS = {"arx-gate-protect", "arx-gate-client", "arx-gate-leave", "arx-close", "arx-close-", "arx-close-links", "arx-kbrake-load", "arx-canary",
-             "arx-gatewake", "arx-kdump-accept", "arx-launched", "arx-secrets-relay", "arx-tpm-seal"}
+             "arx-cg2-options", "arx-gatewake", "arx-kdump-accept", "arx-launched", "arx-secrets-relay", "arx-tpm-seal"}
 ROUNDS_PER_MIN = 870
 
 

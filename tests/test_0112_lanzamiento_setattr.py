@@ -78,6 +78,9 @@ def run_prog(code: bytes, ctx: int, vm) -> str:
             elif op in (0x15, 0x55):
                 if (r[dst] == (imm & M64)) == (op == 0x15):
                     pc += off
+            elif op in (0x16, 0x56):   # jeq32/jne32: los 32 bits de abajo (cgvista4)
+                if ((r[dst] & 0xFFFFFFFF) == (imm & 0xFFFFFFFF)) == (op == 0x16):
+                    pc += off
             elif op == 0x05:
                 pc += off
             elif op == 0x85:

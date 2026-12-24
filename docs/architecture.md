@@ -65,8 +65,9 @@ administrator's account with three classes including execution or impact, or an 
 never root or an unknown account. Containment: evidence copies from `/proc/<pid>/exe`; the account locked with its
 sessions closed and origin blocked (`contain_identity`), or, for a service account, its processes involved ended;
 persistence and privilege findings through the Tier 2 executor (quarantine, vault restore, setuid bit removed); the
-actor's pending decisions settled; one critical `intrusion` incident with the undo commands. At most 3 an hour
-(`intrusion_brake` after that). Then `decide_pending` executes what has waited more than `autonomy.decide_after_s`
+actor's pending decisions settled; one critical `intrusion` incident with the undo commands. At most 3 accounts an
+hour (the same one again counts once); the next one gets the reversible containment of its actor
+(`response/actors.py`) and an `intrusion_brake` incident. Then `decide_pending` executes what has waited more than `autonomy.decide_after_s`
 (60) for a normal or service account's process, persistence or setuid bit at high or critical. `autonomy.mode:
 assisted` turns both off.
 
@@ -97,12 +98,17 @@ investigation's results; the model's own confidence weighs little. Scope limits 
 automatic Tier 2 on a service in the baseline or an account with a verified legitimate session; releasing needs a
 benign verdict on trustworthy evidence; a verdict that contradicts its action is asked, not done; at most 10 actions an
 hour. What you undo is remembered by behavior fingerprint, so the same behavior coming back is reported, not acted on
-again. Exceptions it learns need your explicit confirmation, are narrow and expire after 90 days.
+again. What you release whole together with the rest of an actor is remembered for a day by actor, cause and process, so
+a new cause contains it again. Exceptions it learns need your explicit confirmation, are narrow and expire after 90 days.
 
 Guardrails that hold whoever decides: never your SSH port, PID 1, Arx itself, root, the last account that can
 administer the host, or an authenticated SSH session seen to persist. The safety brake counts what acts on the host
-itself by class (new ports, processes, services) and by origin (the same unit, program or account), with an overall
-ceiling and a reserve for critical findings. Blocking an attacker's address is counted apart, by the kind of proof:
+itself by class (new ports, processes, services) and by actor: the account, service or container that causes it, as the
+kernel tells it (its slice of cgroups, its container, its login uid, its uid, its unit). An overall ceiling, in which one
+actor counts for at most 8 of 40, and a reserve for critical findings complete it. One rule says who the actor is for all
+of Arx, the gate included (`modules/actorkey.py`); what has no known actor is keyed by what is known of it and shares one
+quota. Past its own quota an actor stays
+contained in one single record (`response/actors.py`), undone at once. Blocking an attacker's address is counted apart, by the kind of proof:
 failed logins that the system journal attributes to sshd, over a completed TCP connection, get a reversible /32 block
 with an expiry; what can be forged with SYN packets (a port scan, a connection flood) is counted on its own and never
 reaches an address the host trusts.
@@ -140,7 +146,10 @@ prevent mode, a service or a container can't run a file from those places unless
 hashes are denied anywhere it watches. It never delays the system's own programs, and systemd watches it. A script
 read by an interpreter from those places is judged by the process watch: a service doing that is frozen at once. The
 experimental eBPF-LSM backend loads a small program on `bprm_check_security` (built from the kernel's own BTF, no
-compiler) that denies in the kernel for the units and zones the gate hands it.
+compiler) that denies in the kernel for the units and zones the gate hands it, and counts each denial by cgroup and account. What
+breaks several services at once is told apart by `modules/gatebreak.py`: the guard answers whose each unit is, and the ones
+of a package are watched for an hour; the kernel and fanotify read that one list. What the gate only watches, and what it
+learned of the services of other slices, is kept in its sealed state: when that cannot be checked, the gate prevents.
 
 ## 5. Tamper resistance
 
