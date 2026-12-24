@@ -61,6 +61,7 @@ HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP =
 HELPER_MAP_DELETE = 3
 HELPER_KTIME, HELPER_PID_TGID, HELPER_UID_GID, HELPER_COMM = 5, 14, 15, 16
 HELPER_CURRENT_TASK_BTF = 158
+HELPER_PROBE_READ_KERNEL_STR = 115
 UNIT_LEVELS = (2, 3)      # system.slice/x.service, arx.slice/arx.service (nivel 2) o system.slice/y.slice/x.service (3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
@@ -1381,6 +1382,18 @@ def self_offsets(btf: BTF) -> dict | None:
     names = kbrake.func_params(btf, "bpf_lsm_sb_remount") or []
     out["sb_remount"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_sb_remount")
     out["sb_remount_arg"] = names.index("sb") if "sb" in names else None
+    # cgvista4: un montaje NUEVO del superbloque de cgroup2 del sistema (mount -t cgroup2, fsopen + FSCONFIG_CMD_CREATE)
+    # aplica sus opciones en get_tree, antes de ningún gancho que lo pueda negar; vfs_get_tree llama a sb_set_mnt_opts
+    # justo después, por los dos caminos. Y sb_mount ve el tipo: un montaje nuevo de cgroup2 por mount(2) se niega antes.
+    names = kbrake.func_params(btf, "bpf_lsm_sb_set_mnt_opts") or []
+    out["sb_set_mnt_opts"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_sb_set_mnt_opts")
+    out["sb_set_mnt_opts_arg"] = names.index("sb") if "sb" in names else None
+    names = kbrake.func_params(btf, "bpf_lsm_sb_mount") or []
+    out["mount_type_arg"] = names.index("type") if "type" in names else None
+    cgns, inum = btf.member("nsproxy", "cgroup_ns"), btf.member("cgroup_namespace", "ns")
+    nsc = btf.member("ns_common", "inum")
+    out["cgroup_ns"] = cgns
+    out["cgns_inum"] = None if inum is None or nsc is None else inum + nsc
     # revisión de L3 (R6): opcionales, para negar el TPM a quien no es Arx
     out["i_rdev"] = btf.member("inode", "i_rdev")
     out["real_parent"] = btf.member("task_struct", "real_parent")
@@ -1848,6 +1861,7 @@ def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fi
 # eso no se toca.
 MOUNT_HOOKS = {"mount": ("bpf_lsm_sb_mount", "path"), "move_mount": ("bpf_lsm_move_mount", "to_path")}
 MOUNT_MARK = 248           # 248 = montar sobre el árbol de cgroups de Arx (249 es MAPW_MARK)
+CGOPTS_MARK = 246          # 246 = montar o volver a montar cgroup2 (las opciones de todo el sistema); 247 es EXEW_MARK
 MAX_MNTNS = 16
 MOUNT_KEYS = ("p_dentry", "d_inode", "nsproxy", "mnt_ns", "mntns_inum")
 
@@ -1958,8 +1972,33 @@ def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
     ])
 
 
+CG2_EVENT_AT, CG2_EVENT_SIZE = -136, 32      # el registro del ringbuf urgente, en la pila [-136, -104)
+CG2_HOOK_MOUNT, CG2_HOOK_REMOUNT = 1, 2
+
+
+def _cg2_event(ring: tuple[int, int] | None, hook: int) -> list:
+    """cgvista4: al ringbuf urgente del gate, {tipo KIND_CG2_OPTIONS, tgid, gancho, 0, comm[16]}: el gate mira las
+    opciones en el acto (y las repone si cambiaron). Sin ringbuf, nada: queda su repaso. Usa r0-r5."""
+    if ring is None:
+        return []
+    from arx.modules import bpfring
+    at = CG2_EVENT_AT
+    return [
+        st_w(10, at, bpfring.KIND_CG2_OPTIONS),
+        call(HELPER_PID_TGID),
+        rsh_imm(0, 32),
+        stx_w(10, 0, at + 4),
+        st_w(10, at + 8, hook),
+        st_w(10, at + 12, 0),
+        mov_reg(1, 10), add_imm(1, at + 16),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        *bpfring.emit(ring[0], ring[1], at, CG2_EVENT_SIZE),
+    ]
+
+
 def remount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, arg: int,
-                    dev: int | None = None) -> bytes:
+                    dev: int | None = None, ring: tuple[int, int] | None = None) -> bytes:
     """rev-cgvista3 (3b): sb_remount(sb, …) del superbloque de cgroup2 (mount -o remount, o fspick + RECONFIGURE): sus
     opciones son de todo el sistema (nsdelegate, memory_recursiveprot…). Con el papel de los topes de encima: pid 1
     pasa siempre (systemd las pone al arrancar), Arx también (repone las suyas) y lo demás con la ventana. r8 = 1 (la
@@ -1971,10 +2010,129 @@ def remount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, ar
         ("jeq_imm", 2, 0, "allow"),
         ldx_dw(3, 2, off["s_magic"]),
         ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
-        *([ldx_w(3, 2, off["s_dev"]), ("jne_imm", 3, dev, "allow")] if dev is not None else []),
+        *([ldx_w(3, 2, off["s_dev"]), ("jne32_imm", 3, dev, "allow")] if dev is not None else []),
+        *_cg2_event(ring, CG2_HOOK_REMOUNT),   # antes de que cambien: el gate vuelve a mirar en seguida
         mov_imm(8, 1),
         st_w(10, -8, ROLE_SLICE_LIMITS),
-        mov_imm(7, MOUNT_MARK),
+        mov_imm(7, CGOPTS_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
+    ])
+
+
+def cg2opts_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, arg: int, dev: int,
+                    ring: tuple[int, int] | None = None) -> bytes:
+    """cgvista4: sb_set_mnt_opts(sb, …) con el superbloque de cgroup2 del sistema (su s_dev): alguien lo montó otra vez
+    (mount(2) o fsopen + FSCONFIG_CMD_CREATE) y get_tree ya aplicó sus opciones a todo el sistema. A quien no es pid 1
+    ni Arx (ni tiene la ventana) se le niega el montaje mismo (falla y no se queda con él); el gate repone las opciones.
+    Un cgroup2 de otro espacio de cgroups (un contenedor) es otro superbloque. r8 = 1, r7 = CGOPTS_MARK."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 8 * arg),                 # struct super_block *
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 2, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        ldx_w(3, 2, off["s_dev"]),
+        ("jne32_imm", 3, dev, "allow"),
+        *_cg2_event(ring, CG2_HOOK_MOUNT),     # ya cambiaron (get_tree): el gate las repone en el acto
+        mov_imm(8, 1),
+        st_w(10, -8, ROLE_SLICE_LIMITS),
+        mov_imm(7, CGOPTS_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
+    ])
+
+
+def cg2watch_program(off: dict, arg: int, dev: int, ring: tuple[int, int], hook: int) -> bytes:
+    """cgvista4, el del guardián: el mismo aviso que el gate (KIND_CG2_OPTIONS, al ringbuf urgente del guardián) cuando
+    se monta o se vuelve a montar el superbloque de cgroup2 del sistema (su s_dev), sin decidir nada: deja pasar
+    siempre. Con él, el guardián repone las opciones en el acto."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 8 * arg),                 # struct super_block *
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 2, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        ldx_w(3, 2, off["s_dev"]),
+        ("jne32_imm", 3, dev, "allow"),
+        *_cg2_event(ring, hook),
+        "allow",
+        mov_imm(0, 0),
+        exit_(),
+    ])
+
+
+class Cg2Watch:
+    """cgvista4, en el guardián: los dos avisos de cgroup2 (sb_set_mnt_opts: un montaje nuevo; sb_remount: uno vuelto a
+    montar) a su ringbuf urgente. Solo avisan; lo que se niega lo niega el gate. `hooks`: los que quedaron puestos."""
+
+    def __init__(self, ring: tuple[int, int], btf_path: str = BTF_PATH):
+        from arx import cgroupfs
+        with open(btf_path, "rb") as f:
+            self.off = self_offsets(BTF(f.read()))
+        if self.off is None:
+            raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
+        dev = cgroupfs.cgroup2_dev()
+        self.fds: list[int] = []
+        self.hooks: list[str] = []
+        if dev is None:
+            return
+        for name, arg, hook in (("sb_set_mnt_opts", "sb_set_mnt_opts_arg", CG2_HOOK_MOUNT),
+                                ("sb_remount", "sb_remount_arg", CG2_HOOK_REMOUNT)):
+            if self.off.get(name) is None or self.off.get(arg) is None:
+                continue
+            try:
+                fd, _log = prog_load(cg2watch_program(self.off, self.off[arg], dev, ring, hook), self.off[name],
+                                     b"arx_cg2_watch")
+                self.fds.append(fd)
+                self.fds.append(attach(fd))
+                self.hooks.append(name)
+            except BpfError:
+                continue
+
+    def close(self) -> None:
+        for fd in reversed(self.fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds, self.hooks = [], []
+
+
+INIT_CGROUP_NS = 0xEFFFFFFB
+CGROUP2_NAME = (0x6F726763, 0x00327075)   # «cgroup2\0» en dos palabras de 32 bits (little-endian)
+MS_MOVE = 0x2000
+
+
+def newcg2_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, type_arg: int, flags_arg: int) -> bytes:
+    """cgvista4: sb_mount(dev, path, type, flags, data) de un montaje NUEVO de tipo «cgroup2» desde el espacio de cgroups
+    inicial: se niega antes de get_tree (las opciones no llegan a cambiar) a quien no es pid 1 ni Arx. Desde otro
+    espacio de cgroups (un contenedor con el suyo) es otro superbloque: pasa. Un remontaje, un bind, un move o un
+    cambio de propagación no montan nada nuevo. `type` es la copia del núcleo (copy_mount_string)."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(4, 6, 8 * flags_arg),
+        and_imm(4, MS_REMOUNT | MS_BIND | MS_MOVE | MS_PROPAGATION),
+        ("jne_imm", 4, 0, "allow"),
+        ldx_dw(3, 6, 8 * type_arg),
+        ("jeq_imm", 3, 0, "allow"),
+        st_dw(10, -16, 0),
+        mov_reg(1, 10), add_imm(1, -16),
+        mov_imm(2, 8),
+        call(HELPER_PROBE_READ_KERNEL_STR),
+        ldx_w(1, 10, -16),
+        ("jne_imm", 1, CGROUP2_NAME[0], "allow"),
+        ldx_w(1, 10, -12),
+        ("jne_imm", 1, CGROUP2_NAME[1], "allow"),
+        call(HELPER_CURRENT_TASK_BTF),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_dw(1, 0, off["nsproxy"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(1, 1, off["cgroup_ns"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_w(1, 1, off["cgns_inum"]),
+        ("jne32_imm", 1, INIT_CGROUP_NS, "allow"),   # los 32 bits de abajo (el imm se extendería con signo)
+        mov_imm(8, 1),
+        st_w(10, -8, ROLE_SLICE_LIMITS),
+        mov_imm(7, CGOPTS_MARK),
         *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
     ])
 
@@ -2568,7 +2726,9 @@ class SelfGuard:
     """Carga los dos programas (en arx-gate), mantiene quién es Arx, la ventana de la palabra y el permiso de systemd,
     y lee los intentos."""
 
-    def __init__(self, btf_path: str = BTF_PATH):
+    def __init__(self, btf_path: str = BTF_PATH, ring: tuple[int, int] | None = None):
+        """`ring`: (fd, fd de los perdidos) del ringbuf urgente del gate (bpfring.urgent), para lo que tiene que saber en
+        el acto (cgvista4: las opciones de cgroup2)."""
         with open(btf_path, "rb") as f:
             self.off = self_offsets(BTF(f.read()))
         if self.off is None:
@@ -2660,11 +2820,36 @@ class SelfGuard:
                         self.mounts_guarded.append(key)
                     except BpfError:
                         continue
+            self.cg2opts_guarded: list[str] = []
+            cg2dev = cgroupfs.cgroup2_dev()
+            if cg2dev is not None and self.off.get("sb_set_mnt_opts") is not None \
+                    and self.off.get("sb_set_mnt_opts_arg") is not None:
+                try:   # cgvista4: si este núcleo no lo admite, sigue el repaso del gate (las opciones)
+                    fd, _log = prog_load(cg2opts_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                         self.off["sb_set_mnt_opts_arg"], cg2dev, ring),
+                                         self.off["sb_set_mnt_opts"], b"arx_self_cg2op")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.cg2opts_guarded.append("sb_set_mnt_opts")
+                except BpfError:
+                    pass
+            if self.off.get("mount") is not None and self.off.get("mount_type_arg") is not None \
+                    and self.off.get("mount_flags_arg") is not None \
+                    and all(self.off.get(k) is not None for k in ("nsproxy", "cgroup_ns", "cgns_inum")):
+                try:
+                    fd, _log = prog_load(newcg2_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                        self.off["mount_type_arg"], self.off["mount_flags_arg"]),
+                                         self.off["mount"], b"arx_self_cg2mn")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.cg2opts_guarded.append("sb_mount")
+                except BpfError:
+                    pass
             self.remount_guarded = False
             if self.off.get("sb_remount") is not None and self.off.get("sb_remount_arg") is not None:
                 try:   # rev-cgvista3 (3b): si este núcleo no lo admite, sigue lo demás (y el repaso de las opciones)
                     fd, _log = prog_load(remount_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
-                                                         self.off["sb_remount_arg"], cgroupfs.cgroup2_dev()),
+                                                         self.off["sb_remount_arg"], cg2dev, ring),
                                          self.off["sb_remount"],
                                          b"arx_self_remnt")
                     self.fds.append(fd)

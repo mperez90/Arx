@@ -1073,9 +1073,9 @@ class TheGateLoadsIt(unittest.TestCase):
         devs = []
         real = bpflsm.remount_program
 
-        def prog(off, p, s, t, arg, dev=None):
+        def prog(off, p, s, t, arg, dev=None, ring=None):
             devs.append((arg, dev))
-            return real(off, p, s, t, arg, dev)
+            return real(off, p, s, t, arg, dev, ring)
         with mock.patch.object(cgroupfs, "cgroup2_dev", lambda paths=None: 27), \
                 mock.patch.object(bpflsm, "remount_program", prog):
             g, loaded = self.guard({**self.BASE, "mount": None, "mount_arg": None, "move_mount": None,

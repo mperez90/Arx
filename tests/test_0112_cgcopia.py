@@ -365,7 +365,7 @@ class TheMountCallsTheCodeMakes(unittest.TestCase):
                     if isinstance(child, ast.Call):
                         f = child.func
                         called = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
-                        if called in ("restore_options", "_reconfigure"):
+                        if called in ("restore_options", "_reconfigure", "cg_options_findings"):
                             callers.setdefault(called, set()).add((path.name, fn))
                         if called == "_syscall" and child.args and isinstance(child.args[0], ast.Name) and \
                                 child.args[0].id in ("SYS_FSPICK", "SYS_FSCONFIG"):
@@ -375,6 +375,10 @@ class TheMountCallsTheCodeMakes(unittest.TestCase):
         self.assertEqual(callers.get("fs"), {("cgroupfs.py", "_reconfigure")})
         self.assertEqual(callers.get("_reconfigure"), {("cgroupfs.py", "restore_options")})
         self.assertEqual(callers.get("restore_options"), {("selfprotect.py", "cg_options_findings")})
+        # cgvista4: el repaso, solo desde el guardián (su barrido, su arranque y su propio aviso del núcleo)
+        self.assertEqual(callers.get("cg_options_findings"), {("selfprotect.py", "keep_dropin"),
+                                                              ("selfprotect.py", "guardian_cg_watch"),
+                                                              ("selfprotect.py", "again")})
 
 
 class WhoTouchesTheWritableCopy(unittest.TestCase):
