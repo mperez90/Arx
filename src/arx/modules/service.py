@@ -2044,9 +2044,9 @@ def _stop_empty_slices() -> list[str]:
         cg = str(getattr(r, "stdout", None) or "").strip()
         if not cg.startswith("/") or ".." in cg:
             continue
-        try:
-            with open(f"{CGROUP_FS}{cg}/cgroup.events", encoding="utf-8", newline="\n") as f:
-                events = f.read(4096).split("\n")
+        from arx.modules import selfprotect
+        try:   # desde la copia del árbol: un cgroup.events tapado no hace parar una slice con procesos
+            events = selfprotect._cg_text(f"{CGROUP_FS}{cg}/cgroup.events").split("\n")
         except OSError:
             continue
         if "populated 0" in events:

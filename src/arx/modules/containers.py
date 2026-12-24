@@ -257,8 +257,9 @@ def delegated(box: dict) -> bool:
     cg = str(box.get("cgroup") or "")
     if _DELEGATED_RE.search(cg):
         return True
-    try:
-        return os.stat(f"{CGROUP_FS}/{cg}").st_uid != 0
+    from arx.modules import selfprotect
+    try:   # desde la copia del árbol (la del guardián): un montaje encima de la ruta no lo hace parecer delegado
+        return selfprotect._cg_stat(f"{CGROUP_FS}/{cg}").st_uid != 0
     except OSError:
         return False
 

@@ -471,7 +471,7 @@ class TheGateChecksItInEachRequest(unittest.TestCase):
         self.assertEqual(opened, [])
 
     def test_the_guardian_only_through_its_own_connection(self):
-        self.sp._PEER.cur = (500, 9, "conn")
+        self.sp._PEER.cur, self.sp._PEER.seen = (500, 9, "conn"), None     # sin lo comprobado en otra petición
         with mock.patch.object(self.sp, "_procs_of", lambda unit: [500, 600]):
             with mock.patch.object(self.sp, "_conn_verified", lambda *a, **kw: True):
                 self.assertTrue(self.sp.is_service(500))

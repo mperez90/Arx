@@ -365,8 +365,11 @@ def _cgroup_in_set(set_name: str, path: str) -> bool | None:
     from arx.modules import nftnl
     if set_name not in confinement._CONFINE_SETS.values() or not confinement._CGROUP_PATH_RE.match(path) or ".." in path:
         return None
+    from arx.modules import selfprotect
     try:
-        ino = os.stat(f"/sys/fs/cgroup/{path}").st_ino
+        ino = selfprotect._cg_stat(f"{selfprotect.CGROUP_ROOT}/{path}").st_ino
+    except selfprotect.NoTree:
+        return None
     except OSError:
         return False
     els = nftnl.set_elements(set_name)

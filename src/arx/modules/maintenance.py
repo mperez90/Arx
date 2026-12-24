@@ -16,7 +16,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.textio import kernel_set, textlines
+from arx.textio import textlines
 
 SLICE = "arx-maintenance.slice"
 CGROUP = "/proc/self/cgroup"
@@ -121,9 +121,11 @@ def _scope_launch(argv: list[str], cwd: str | None, env: dict | None) -> tuple[l
 
 
 def _kill_cgroup(scope: str) -> bool:
-    """Sin D-Bus todavía podemos matar el cgroup completo; matar solo systemd-run no basta."""
+    """Sin D-Bus todavía podemos matar el cgroup completo; matar solo systemd-run no basta. Por la copia del árbol
+    (selfprotect._cg_put): un montaje encima de la ruta no se lleva la orden."""
+    from arx.modules import selfprotect
     try:
-        kernel_set(os.path.join(CGROUP_ROOT, SLICE, scope, "cgroup.kill"), 1)
+        selfprotect._cg_put(os.path.join(CGROUP_ROOT, SLICE, scope, "cgroup.kill"), "1")
         return True
     except OSError:
         return False
@@ -163,11 +165,21 @@ class MaintenanceProcess:
     def _reap(self) -> None:
         """M4 (revisión): al acabar, lo que el ayudante dejó vivo en su scope (un demonio que arrancó un postinst por su
         cuenta) se mata: un scope de mantenimiento no sobrevive a su orden. Sin lanzar nada: el cgroup del scope."""
+        from arx.i18n import tr
+        from arx.modules import selfprotect, vitals
         if not self._scope or self._scope_stopped:
             return
-        try:
-            with open(os.path.join(CGROUP_ROOT, SLICE, self._scope, "cgroup.procs"), encoding="ascii", newline="\n") as fh:
-                alive = fh.read().split()
+        try:   # desde la copia del árbol: un cgroup.procs tapado no hace pasar el scope por vacío
+            alive = selfprotect._cg_text(os.path.join(CGROUP_ROOT, SLICE, self._scope, "cgroup.procs"), 1 << 20).split()
+        except selfprotect.NoTree:
+            # sin la copia del árbol no se sabe si quedó algo: se dice, y se para el scope entero (systemd)
+            vitals.report({"sev": "med", "kind": "self_tamper",
+                           "detail": tr("the maintenance scope {scope} could not be looked at ({why}): it is stopped "
+                                        "whole", scope=self._scope, why=selfprotect.cg_tree_why() or "?"),
+                           "why": tr("what is left in it is read from a checked copy of the cgroup tree, never by its "
+                                     "path"), "fp_key": f"self_tamper|maint|{self._scope}"})
+            self._scope_stopped = self._stop_scope()
+            return
         except OSError:
             self._scope_stopped = True   # ya no existe (--collect lo quitó al quedarse vacío)
             return

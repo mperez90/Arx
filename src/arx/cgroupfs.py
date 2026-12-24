@@ -1,19 +1,21 @@
-"""0.1.2 · cgvista (rev-lanzamiento2, M1): el árbol de cgroups se lee desde un descriptor de su raíz, no por ruta.
+"""0.1.2 · cgvista (rev-lanzamiento2 M1; rev-cgvista, rev-cgvista2 y rev-cgvista3; H1 de rev-clase7): el árbol de cgroups
+se lee desde un descriptor de su raíz, no por ruta.
 
 El gate decide qué inodos protege (los directorios de las unidades de Arx y sus ficheros de control) y el ancla del
 lanzamiento lee las horas del directorio de cada unidad: los dos leen el árbol de cgroups de verdad, no lo que haya en
 la ruta. Para eso:
-  · la raíz se abre una vez (`Root`): tiene que ser cgroup2 (fstatfs: CGROUP2_SUPER_MAGIC) y la raíz de verdad, no la
-    de un espacio de nombres de cgroups (la raíz de verdad no tiene cgroup.events);
-  · todo lo de debajo se resuelve desde ese descriptor con openat2(RESOLVE_BENEATH | RESOLVE_NO_XDEV |
-    RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS): un montaje en el camino (de cualquier sistema de ficheros, también
-    otro bind de cgroup2) da EXDEV y no se lee nada de él;
-  · sin openat2 (un núcleo anterior a 5.6; o una unidad con RestrictSUIDSGID=, que lo deja en ENOSYS porque seccomp
-    no puede mirar el modo dentro de struct open_how: el guardián y el gate la llevan), componente a componente sin
-    seguir enlaces, con el mismo st_dev que la raíz, y sin pasar por ningún punto de montaje de los que da
-    /proc/self/mountinfo bajo la raíz (un bind del mismo sistema de ficheros tiene el mismo st_dev). Sin mountinfo que
-    leer, `verified` es falso, y quien lee lo tiene en cuenta (el gate no quita nada de lo que protege con una vista que
-    no puede comprobar).
+  · la raíz es una copia separada del montaje de cgroup2 (`Root` con `clone`: open_tree con OPEN_TREE_CLONE, sin lo que
+    esté montado debajo): nadie más tiene su descriptor y nada se monta en ella. En un árbol híbrido (tmpfs en
+    /sys/fs/cgroup, cgroup2 en unified/), la de unified/. Nunca se vuelve a montar cgroup2 (fsopen/fsmount): montarlo
+    cambia las opciones de todo el sistema;
+  · tiene que ser cgroup2 (fstatfs: CGROUP2_SUPER_MAGIC), la raíz de verdad (su inodo, y sin cgroup.events: no la de un
+    espacio de nombres de cgroups) y el árbol de PID 1;
+  · sin copia (sin open_tree), la ruta, y `checkable()` es falso: quien lo usa no quita nada de lo que protege y lo
+    dice. Lo de debajo, con openat2(RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS) o,
+    sin él, componente a componente sin seguir enlaces y cada descriptor del mismo montaje que la raíz (mnt_id);
+  · la copia de escritura (LimitFiles) solo abre los topes; la del guardián (writable_root) es para su contención.
+Las opciones de cgroup2 (las de todo el sistema) las mira el gate y las repone el guardián (restore_options, lo único
+que reconfigura un superbloque: fspick, solo desde el guardián).
 """
 from __future__ import annotations
 
@@ -22,8 +24,10 @@ import errno
 import os
 import struct
 import sys
+import threading
 
 CGROUP2_SUPER_MAGIC = 0x63677270
+CGROUP_SUPER_MAGIC = 0x27E0EB                     # cgroup v1 (la jerarquía «systemd» de un sistema v1 o híbrido)
 SYS_OPENAT2 = 437                 # el mismo número en x86_64 y aarch64 (la tabla unificada)
 RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_BENEATH = 0x01, 0x02, 0x04, 0x08
 RESOLVE = RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
@@ -44,6 +48,21 @@ AT_EMPTY_PATH = 0x1000
 MOUNT_ATTR_RDONLY = 0x1
 CGROUP2_ROOT_INO = 1                              # kernfs: la raíz del árbol de cgroup2
 LIMIT_FILES = ("memory.high", "memory.max", "memory.swap.max", "pids.max")
+SYS_STATX = {"x86_64": 332, "aarch64": 291}
+AT_SYMLINK_NOFOLLOW, STATX_MNT_ID = 0x100, 0x1000
+FDINFO = "/proc/self/fdinfo"
+# rev-cgvista3: solo el guardián reconfigura el superbloque de cgroup2 (restore_options); el gate no lo hace nunca
+SYS_FSCONFIG, SYS_FSPICK = 431, 433
+FSCONFIG_SET_FLAG, FSCONFIG_SET_STRING, FSCONFIG_CMD_RECONFIGURE, FSPICK_CLOEXEC = 0, 1, 7, 0x01
+SYS_UNSHARE = {"x86_64": 272, "aarch64": 97}
+SYS_SETNS = {"x86_64": 308, "aarch64": 268}
+CLONE_FS, CLONE_NEWNS = 0x200, 0x20000
+# las opciones del superbloque de cgroup2 son de todo el sistema (kernel/cgroup/cgroup.c, apply_cgroup_root_flags):
+# todas, sin lista cerrada, menos rw/ro y las que añade un LSM a la línea (seclabel y los contextos de SELinux, Smack)
+CG2_SKIP = ("rw", "ro", "seclabel")
+CG2_SKIP_PREFIX = ("context=", "fscontext=", "defcontext=", "rootcontext=", "smackfs")
+MOUNTINFOS = ("/proc/self/mountinfo", "/proc/1/mountinfo")
+INIT_CGROUP_NS = 0xEFFFFFFB    # el inodo del espacio de cgroups inicial (include/linux/proc_ns.h)
 
 
 class ViewError(OSError):
@@ -56,6 +75,20 @@ def _lib():
         lib.syscall.restype = ctypes.c_long
         _libc[0] = lib
     return _libc[0]
+
+
+def _syscall(nr: int, *args) -> int:
+    """Una llamada por número (solo en Linux); OSError con su errno (ENOSYS si no la hay)."""
+    if not sys.platform.startswith("linux"):
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+    try:
+        r = _lib().syscall(ctypes.c_long(nr), *args)
+    except (OSError, AttributeError) as e:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS)) from e
+    if r < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    return int(r)
 
 
 def fstype(fd: int) -> int | None:
@@ -106,31 +139,45 @@ def open_tree_clone(path: str) -> int:
     return int(fd)
 
 
+def _attr_clr(dirfd: int, path: str, flags: int, clr: int) -> None:
+    """mount_setattr(dirfd, path, flags, {attr_clr: clr}): la única llamada a mount_setattr."""
+    attr = ctypes.create_string_buffer(struct.pack("<QQQQ", 0, clr, 0, 0), 32)   # struct mount_attr (VER0)
+    _syscall(SYS_MOUNT_SETATTR, ctypes.c_int(dirfd), ctypes.c_char_p(os.fsencode(path)), ctypes.c_uint(flags), attr,
+             ctypes.c_size_t(32))
+
+
 def mount_writable(fd: int) -> None:
     """mount_setattr(fd, "", AT_EMPTY_PATH, {attr_clr: MOUNT_ATTR_RDONLY}): esa copia separada, de escritura."""
-    if not sys.platform.startswith("linux"):
-        raise OSError(errno.ENOSYS, "mount_setattr")
-    attr = struct.pack("<QQQQ", 0, MOUNT_ATTR_RDONLY, 0, 0)
-    buf = ctypes.create_string_buffer(attr, len(attr))
-    try:
-        r = _lib().syscall(ctypes.c_long(SYS_MOUNT_SETATTR), ctypes.c_int(fd), ctypes.c_char_p(b""),
-                           ctypes.c_uint(AT_EMPTY_PATH), buf, ctypes.c_size_t(len(attr)))
-    except (OSError, AttributeError) as e:
-        raise OSError(errno.ENOSYS, "mount_setattr") from e
-    if r < 0:
-        e = ctypes.get_errno()
-        raise OSError(e, os.strerror(e), "mount_setattr")
+    _attr_clr(fd, "", AT_EMPTY_PATH, MOUNT_ATTR_RDONLY)
 
 
 def mnt_id(fd: int) -> int | None:
-    """El montaje de un descriptor (mnt_id de /proc/self/fdinfo), o None si no se sabe."""
+    """El montaje de un descriptor (statx con STATX_MNT_ID, núcleo 5.8; si no, /proc/self/fdinfo), o None."""
+    if not sys.platform.startswith("linux"):
+        return None
+    buf = ctypes.create_string_buffer(256)
+    lib = _lib()
     try:
-        with open(f"/proc/self/fdinfo/{fd}", "rb") as f:
+        fn = getattr(lib, "statx", None)
+        if fn is not None:
+            r = fn(ctypes.c_int(fd), ctypes.c_char_p(b""), ctypes.c_int(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW),
+                   ctypes.c_uint(STATX_MNT_ID), buf)
+        else:
+            nr = SYS_STATX.get(os.uname().machine)
+            r = -1 if nr is None else lib.syscall(ctypes.c_long(nr), ctypes.c_int(fd), ctypes.c_char_p(b""),
+                                                   ctypes.c_int(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW),
+                                                   ctypes.c_uint(STATX_MNT_ID), buf)
+        if r == 0 and struct.unpack_from("<I", buf.raw, 0)[0] & STATX_MNT_ID:
+            return struct.unpack_from("<Q", buf.raw, 0x90)[0]
+    except (OSError, AttributeError, ValueError):
+        pass
+    try:
+        with open(f"{FDINFO}/{int(fd)}", "rb") as f:
             for line in f.read(4096).split(b"\n"):
                 if line.startswith(b"mnt_id:"):
-                    return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
+                    return int(line.split(b":", 1)[1])
+    except (OSError, ValueError):
+        pass
     return None
 
 
@@ -163,6 +210,154 @@ def mount_points(path: str | None = None) -> list[str] | None:
     return out
 
 
+def _cg2_opts(superopts: str) -> list[str]:
+    return [o for o in superopts.split(",") if o and o not in CG2_SKIP and not o.startswith(CG2_SKIP_PREFIX)]
+
+
+def _cg2_line(paths=None) -> tuple[list[str], list[str]] | None:
+    """Los campos (de antes y de después del « - ») del primer cgroup2 de mountinfo."""
+    for p in MOUNTINFOS if paths is None else paths:
+        try:
+            with open(p, "rb") as f:
+                raw = f.read(1 << 22)
+        except OSError:
+            continue
+        for line in raw.decode("utf-8", "replace").split("\n"):
+            left, sep, right = line.partition(" - ")
+            parts, lparts = right.split(" "), left.split(" ")
+            if sep and len(parts) >= 3 and parts[0] == "cgroup2" and len(lparts) > 4:
+                return lparts, parts
+    return None
+
+
+def cgroup2_mount(paths=None) -> tuple[str, list[str]] | None:
+    """(punto de montaje, opciones de su superbloque) del primer cgroup2 de mountinfo, o None si no hay ninguno (cgroup
+    v1 sin la jerarquía unificada). Las opciones son las mismas en todos sus montajes: son de todo el sistema."""
+    got = _cg2_line(paths)
+    return None if got is None else (_unescape(got[0][4]), _cg2_opts(got[1][2]))
+
+
+def cgroup2_dev(paths=None) -> int | None:
+    """El dispositivo de su superbloque (sb->s_dev, en el formato del núcleo: mayor << 20 | menor), o None."""
+    got = _cg2_line(paths)
+    try:
+        major, minor = (int(x) for x in got[0][2].split(":")) if got else (None, None)
+    except ValueError:
+        return None
+    return None if major is None else (major << 20) | minor
+
+
+def cgroup2_mounts(path: str) -> dict[str, bool] | None:
+    """rev-cgvista3 (3b): los montajes de cgroup2 de un mountinfo (el de un proceso: su espacio de montajes), punto de
+    montaje → ¿de solo lectura? (las banderas de ESE montaje, no las del superbloque). Con varios en el mismo punto,
+    el de encima (el último). {} si no hay ninguno; None si no se puede leer."""
+    out: dict[str, bool] = {}
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(1 << 22)
+    except OSError:
+        return None
+    for line in raw.decode("utf-8", "replace").split("\n"):
+        left, sep, right = line.partition(" - ")
+        parts, lparts = right.split(" "), left.split(" ")
+        if sep and parts and parts[0] == "cgroup2" and len(lparts) > 5:
+            out[_unescape(lparts[4])] = "ro" in lparts[5].split(",")
+    return out
+
+
+def cgroup2_options(paths=None) -> list[str] | None:
+    """Las opciones de todo el sistema de cgroup2 que están puestas, o None si no hay ningún cgroup2 montado."""
+    got = cgroup2_mount(paths)
+    return None if got is None else got[1]
+
+
+
+def _reconfigure(want: list[str], path: str) -> None:
+    """fspick + FSCONFIG_CMD_RECONFIGURE con exactamente las opciones `want` (las de todo el sistema). Solo desde
+    restore_options, y esta solo desde el guardián (lo fija una guardiana): el gate no reconfigura superbloques."""
+    fd = _syscall(SYS_FSPICK, ctypes.c_int(-100), ctypes.c_char_p(os.fsencode(path)), ctypes.c_uint(FSPICK_CLOEXEC))
+    try:
+        for o in want:   # cada opción: una bandera, o «clave=valor» como cadena
+            key, eq, val = o.partition("=")
+            cmd, value = (FSCONFIG_SET_STRING, ctypes.c_char_p(val.encode())) if eq else (FSCONFIG_SET_FLAG, None)
+            _syscall(SYS_FSCONFIG, ctypes.c_int(fd), ctypes.c_uint(cmd), ctypes.c_char_p((key if eq else o).encode()),
+                     value, ctypes.c_int(0))
+        _syscall(SYS_FSCONFIG, ctypes.c_int(fd), ctypes.c_uint(FSCONFIG_CMD_RECONFIGURE), None, None, ctypes.c_int(0))
+    finally:
+        os.close(fd)
+
+
+def restore_options(want: list[str]) -> list[str] | None:
+    """En el guardián: vuelve a poner las opciones `want` en el cgroup2 que esté montado (su punto de montaje, de
+    mountinfo) y las vuelve a leer: las que quedaron (iguales a `want` si se pudo), o None sin cgroup2."""
+    got = cgroup2_mount()
+    if got is None:
+        return None
+    _reconfigure(want, got[0])
+    return cgroup2_options()
+
+
+def _arch() -> str:
+    return os.uname().machine
+
+
+def make_writable(path: str, pid: int | None = None, timeout: float = 10.0, proc: str = "/proc") -> None:
+    """rev-cgvista3 (3b): quita el solo lectura al montaje de `path` (mount_setattr; volver a ponerlo de escritura no
+    pasa por ningún gancho). Con `pid`, en SU espacio de montajes: desde un hilo propio, que deja de compartir con los
+    demás su raíz y su directorio (unshare(CLONE_FS)) y entra en él (setns); el resto del proceso no cambia de espacio
+    y el hilo termina ahí. OSError si no se pudo."""
+    if pid is None:
+        _attr_clr(-100, path, 0, MOUNT_ATTR_RDONLY)
+        return
+    arch = _arch()
+    if arch not in SYS_SETNS:
+        raise OSError(errno.ENOSYS, "setns")
+    err: list = []
+
+    def run() -> None:
+        try:
+            nsfd = os.open(f"{proc}/{int(pid)}/ns/mnt", os.O_RDONLY | O_CLOEXEC)
+            try:
+                _syscall(SYS_UNSHARE[arch], ctypes.c_int(CLONE_FS))
+                _syscall(SYS_SETNS[arch], ctypes.c_int(nsfd), ctypes.c_int(CLONE_NEWNS))
+            finally:
+                os.close(nsfd)
+            _attr_clr(-100, path, 0, MOUNT_ATTR_RDONLY)
+        except OSError as e:
+            err.append(e)
+
+    t = threading.Thread(target=run, name="arx-cgns", daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise OSError(errno.ETIMEDOUT, "mount_setattr")
+    if err:
+        raise err[0]
+
+
+_own_rw: dict = {"root": None, "why": None}
+
+
+def writable_root(path: str = "/sys/fs/cgroup") -> str | None:
+    """rev-cgvista3 (3b), en el guardián: la raíz de cgroup2 en una copia separada y de escritura (Root con `writable`),
+    abierta una vez, como /proc/self/fd/N: lo que su contención escribe por ahí no depende de las banderas del montaje
+    de `path` en su espacio de montajes (un mount_setattr de fuera puede dejarlo de solo lectura). None si no se puede."""
+    if _own_rw["root"] is not None:
+        return f"/proc/self/fd/{_own_rw['root'].fd}"
+    try:
+        r = Root(path, clone=True, writable=True)
+    except OSError as e:
+        _own_rw["why"] = e.strerror or str(e)
+        return None
+    _own_rw.update(root=r, why=None)
+    return f"/proc/self/fd/{r.fd}"
+
+
+def writable_tree() -> "Root | None":
+    """La copia de escritura que abrió writable_root (en el guardián), o None (no se abre aquí)."""
+    return _own_rw["root"]
+
+
 def _parts(rel: str) -> list[str]:
     parts = [p for p in rel.strip("/").split("/") if p not in ("", ".")]
     if ".." in parts:
@@ -175,10 +370,27 @@ class Root:
     el camino no pasa). `magic`: el tipo que tiene que tener (None: no se mira; solo para las pruebas). `clone`: una
     copia separada de ese montaje (open_tree_clone; sin poder hacerla, la ruta, como antes), y con `writable`, de
     escritura (sin poder, OSError). `detached`: es la copia. Paso a paso, cada descriptor tiene que ser del mismo
-    montaje que la raíz (mnt_id)."""
+    montaje que la raíz (mnt_id). rev-cgvista3: si lo de `path` no es cgroup2 (un árbol híbrido: tmpfs en /sys/fs/cgroup
+    y cgroup2 en unified/), su unified/. `how`: «open_tree» (la copia) o «path»; `why`, por qué no hay copia.
+    `nsroot`: la raíz de un espacio de cgroups (un contenedor en el que también está PID 1): del tipo pedido, sin exigir
+    que sea la raíz del árbol ni la de PID 1 del anfitrión."""
 
     def __init__(self, path: str = "/sys/fs/cgroup", magic: int | None = CGROUP2_SUPER_MAGIC, clone: bool = False,
-                 writable: bool = False, host_root: str = "/proc/1/root"):
+                 writable: bool = False, host_root: str = "/proc/1/root", nsroot: bool = False):
+        self.nsroot = nsroot
+        try:
+            self._open(path, magic, clone, writable, host_root)
+        except ViewError as e:
+            unified = os.path.join(os.path.abspath(path), "unified")
+            if magic is None or e.strerror != "not cgroup2" or not os.path.isdir(unified):
+                raise
+            self._open(unified, magic, clone, writable, host_root)
+
+    @property
+    def how(self) -> str:
+        return "open_tree" if self.detached else "path"
+
+    def _open(self, path: str, magic: int | None, clone: bool, writable: bool, host_root: str) -> None:
         self.path = os.path.abspath(path)
         self._below: tuple = (0.0, None)
         self.detached = False
@@ -203,11 +415,11 @@ class Root:
             self.verified = self.checkable()
             if magic is not None and fstype(self.fd) != magic:
                 raise ViewError(errno.EXDEV, "not cgroup2", path)
-            if magic is not None and self.exists("cgroup.events"):
+            if magic is not None and not self.nsroot and self.exists("cgroup.events"):
                 raise ViewError(errno.EXDEV, "not the root of the cgroup tree (a cgroup namespace)", path)
-            if magic is not None and st.st_ino != CGROUP2_ROOT_INO:
+            if magic is not None and not self.nsroot and st.st_ino != CGROUP2_ROOT_INO:
                 raise ViewError(errno.EXDEV, "not the root of the cgroup tree (another root inode)", path)
-            if magic is not None and host_root:
+            if magic is not None and host_root and not self.nsroot:
                 try:
                     host = os.stat(host_root.rstrip("/") + self.path)
                 except OSError:
@@ -219,15 +431,15 @@ class Root:
             raise
 
     def _probe(self) -> bool:
-        self.why = None
+        self.why = self.clone_why
         if O_PATH is None:
-            self.why = "no O_PATH"
+            self.why = self.clone_why or "no O_PATH"
             return False
         try:
             os.close(openat2(self.fd, ".", O_PATH))
             return True
         except OSError as e:
-            self.why = f"openat2: {e.strerror or e}"
+            self.why = self.clone_why or f"openat2: {e.strerror or e}"
             return False
 
     def mounts_below(self, now: float | None = None) -> set[str] | None:
@@ -345,6 +557,15 @@ class Root:
         try:
             with os.scandir(fd) as it:
                 return [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
+        finally:
+            os.close(fd)
+
+    def entries(self, rel: str) -> list[tuple[str, bool, int]]:
+        """[(nombre, es directorio, inodo)] de `rel`, sin seguir enlaces (el inodo de un cgroup es su id)."""
+        fd = self._dir(rel)
+        try:
+            with os.scandir(fd) as it:
+                return [(e.name, e.is_dir(follow_symlinks=False), e.inode()) for e in it]
         finally:
             os.close(fd)
 
