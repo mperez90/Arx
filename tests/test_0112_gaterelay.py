@@ -2501,7 +2501,7 @@ class RevGatepin8(unittest.TestCase):
         src = inspect.getsource(selfprotect.Keeper._write_totp)
         self.assertIn("bpflsm.file_generation(fd)", src)
         self.assertIn("self.sec.add_file(*ino, gen)", src)
-        self.assertIn("self.sec.set_files({(*ino, gen)} | self._extra_guard())", src)
+        self.assertIn("self._set_files(lambda: {(*ino, gen)} | self._extra_guard())", src)
 
     # ── m9: la segunda búsqueda en files ──
     def test_the_program_looks_twice_in_files(self):
@@ -2589,7 +2589,13 @@ class RevGatepin8(unittest.TestCase):
         made = []
         self.listed = []
         guard = mock.Mock(path=SET2)
-        guard.set_files = lambda files: self.listed.append(set(files))
+        guard.generation = lambda: 3
+
+        def set_files(files, gen=None):         # como SecretGuard: con la generación de antes de calcular la lista
+            self.assertEqual(gen, 3)
+            self.listed.append(set(files))
+            return True
+        guard.set_files = set_files
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: verdict), \

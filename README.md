@@ -1,8 +1,8 @@
 <h1>Arx</h1>
 
 **Autonomous defensive security for Linux servers.** Arx sees the whole server, contains what is plainly an attack
-the moment it starts, and lets its AI operator, your model with your key, judge the rest. Every action can be undone
-from your phone.
+the moment it starts, and lets its AI operator, your model with your key, judge the rest. Blocks, confinements,
+quarantines and locked accounts can be undone from your phone.
 
 ![Arx containing a port scan, an SSH brute force and a reverse shell](docs/assets/arx-demo.gif)
 
@@ -37,11 +37,14 @@ when mature, 3 days by default), and acted on only once you allow it.
 ```bash
 curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh
 less install.sh          # a root installer for a security tool: read it first
-sudo sh install.sh       # Debian/Ubuntu or RHEL/Rocky/Alma/Fedora/Amazon Linux: sets up Arx's signed repository
+sudo sh install.sh       # Debian 12+, Ubuntu 22.04+, RHEL/Rocky/Alma 9+, Fedora or Amazon Linux 2023: sets up Arx's
+                         # signed repository
 
 sudo arx setup           # your superadmin account (key, authenticator, recovery words); LLM keys and alerts are
                          # optional. It ends with «Start protecting now?»:
                          # a check that the server is not already compromised (arx triage), then the service, guarding
+sudo arx account key add # your first signing key (FIDO2, or a key file): the configuration, the accounts and opening
+                         # self-protection ask for its signature
 sudo arx status          # what it sees and how the learning goes
 ```
 
@@ -62,7 +65,8 @@ Each release carries a signed `SHA256SUMS` (`SHA256SUMS.asc`) and signed build p
 **What it changes on your system:** its config and state (`/etc/arx`,
 `/var/lib/arx`), a backup of your critical files in its vault when you seal the baseline,
 its own `inet arx` nftables table (a passive SYN tracker and empty block sets), and auditd
-watch rules. auditd is installed with Arx.
+watch rules. auditd is installed with Arx, and nftables too unless you skip recommended packages (without it, or an
+active ufw, Arx cannot block addresses, and says so).
 
 ## What it does against real attacks
 
@@ -74,10 +78,10 @@ shown above. Both only need Docker.
 |---|---|---|
 | Port scan (`nmap -sS`) | Blocks the source IP | Lab |
 | SSH brute force, also on key-only servers (invalid users, rejected keys, pre-auth disconnects), in bursts and slow (a patient attacker over 24 hours: rejected credentials, connections that never log in, invented account names) | Blocks the source IP, longer each time it comes back | Lab, cloud servers |
-| Brute force on web basic auth (401), FTP, Samba or PostgreSQL; a success right after failures (a guessed credential) | Blocks the source IP; a guessed credential is critical. A first login from a new origin is reported | Lab |
+| Brute force on web basic auth (401), FTP, PostgreSQL, or Samba once it writes its logins (Arx proposes the setting); a success right after failures (a guessed credential) | Blocks the source IP; a guessed credential is critical. A first login from a new origin is reported | Lab |
 | New service from a signed package (`apt install nginx`, `dnf install nginx`) | Alerts only: it proves it comes from a signed repository, intact, started by its own unit | VM |
-| New listening port, TCP or UDP, from software that can't prove that | Blocks the port within about 2 seconds | VM |
-| New program of unproven origin, with no sign of harm | Confines it: it keeps running, but can't open connections. Survives restarts and reboots | VM |
+| New listening port, TCP or UDP, from software that can't prove that | Reports it; in protect mode (`--enforce`, baseline sealed), blocks the port within about 2 seconds | VM |
+| New program of unproven origin, with no sign of harm | Reports it; in protect mode, confines it: it keeps running, but can't open connections. Survives restarts and reboots | VM |
 | Dropper in `/tmp`, a hidden path, or started by a web server | Suspends the process; with the gate in prevent mode, a service, a container or an account without administration can't even run it | Lab, VM, cloud servers |
 | A service running a script from `/tmp` through an interpreter (`sh /tmp/x.sh`, `python3 /dev/shm/x.py`), the way around the gate | Freezes it at once, with what it started, and keeps a copy of the script | VM |
 | Reverse shell in any language (bash, Python, Perl, PHP, `nc`, `socat`…), on the host or inside a container | Cuts the channel and suspends only that process, in about a second | Lab, VM |

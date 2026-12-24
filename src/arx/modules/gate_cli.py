@@ -124,6 +124,12 @@ def _observed_habits(days: int = 30) -> dict[tuple, int]:
 
 def _restart_gate() -> None:
     from arx.modules import gate, selfprotect
+    if not selfprotect.gate_holds_accounts():
+        # lo último que se escribió de las cuentas (una activación, un alta) aún no está en lo que el gate tiene
+        # sellado: reiniciarlo ahora lo perdería. No se reinicia: el cambio de modo lo toma en su repaso
+        print(tr("  Arx's gate has not sealed yet what was just written to the accounts: it is not restarted now "
+                 "(it takes the new mode within 15 s; a new backend, the next time it starts)."))
+        return
     if gate.install_unit():
         gate.systemctl("daemon-reload")
         gate.systemctl("enable", "arx-gate.service")
