@@ -2471,7 +2471,7 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, 64, b"arx_sec_anchor"),
                  # pinroot: {slot: clave de `who`} del gate (LEAD_GATE) y del relevo (LEAD_RELAY); los muertos apuntados
                  "lead": (4, 16, 2, b"arx_sec_lead"), "gone": (16, 8, MAX_GONE, b"arx_sec_gone"),
-                 # N2 (los ficheros de Arx, guardados por programas del conjunto): ver N2_MAPS
+                 # N2 (los ficheros de Arx, guardados por programas del conjunto): N2_MAPS
                  "roots": (4, N2_ROOT_SIZE * N2_MAX_ROOTS, 1, b"arx_sec_roots"), "left": (4, 8, 4, b"arx_sec_left"),
                  "store": (4 + N2_NAME_MAX // 2, 4, N2_MAX_STORE, b"arx_sec_store"),
                  "tx": (16, 4, N2_MAX_TX, b"arx_sec_tx"), "manifest": (N2_NAME_KEY, 4, N2_MAX_MANIFEST, b"arx_sec_manif"),
@@ -2492,6 +2492,14 @@ SEC_OPTIONAL = ("episode", "anchors", "lead", "gone",     # pinroot: los dos úl
                 "roots", "left", "store", "tx", "manifest", "allow")   # N2
 # los que un gate que adopta un conjunto de antes le añade (ensure_maps), en este orden
 SEC_UPGRADE_MAPS = ("lead", "gone", "roots", "left", "store", "tx", "manifest", "allow")
+# N2: los de los programas de los árboles de Arx (claves n2_<x>). Si el núcleo no da alguno al crear el conjunto, el
+# conjunto se hace sin ellos y sin esos programas (n2_ready): N2 nunca deja sin guardar los secretos de los códigos
+N2_MAPS = ("roots", "left", "store", "tx", "manifest", "allow")
+
+
+def n2_ready(fds: dict) -> bool:
+    """¿Están todos los mapas de N2? Sin alguno, sus programas no se cargan (ni al crear, ni al reponer)."""
+    return all(n in fds for n in N2_MAPS)
 EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # Anclas del arranque, en su propio mapa del conjunto (opcional, como `episode`): lo que un gate deja dicho al irse para
 # el siguiente de este arranque. Clave {tipo, aux, id}; valor {at, digest}. Escriben solo el gate o el guardián
@@ -3210,7 +3218,12 @@ class SecretGuard:
         path = None
         try:
             for name in SEC_MAP_SPECS:
-                fds[name] = sec_map_create(name)
+                try:
+                    fds[name] = sec_map_create(name)
+                except OSError:
+                    if name in N2_MAPS:
+                        continue          # sin N2 (n2_ready), el conjunto guarda lo de siempre
+                    raise
             ids = {name: map_info(fd)["id"] for name, fd in fds.items()}
             for name, mid in ids.items():
                 map_update(fds["ids"], struct.pack("<I", mid),
@@ -3221,6 +3234,8 @@ class SecretGuard:
             seed_tries(fds["tries"])
             for hook, link, build, kname in SEC_PROGRAMS:
                 if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS:
+                    continue
+                if hook.startswith("n2_") and not n2_ready(fds):
                     continue
                 try:
                     pfd, _log = prog_load(build(off, fds), off[hook], kname)
@@ -3317,11 +3332,14 @@ class SecretGuard:
         return True
 
     def ensure_maps(self) -> None:
-        """pinroot: un conjunto de esquema anterior no tiene `lead` ni `gone`. El gate registrado los crea, pone sus ids en
-        `ids` ANTES de fijarlos (nadie los pide por id sin pasar por sec_map_program) y los fija en el directorio del
-        conjunto; después vienen los programas que los usan (upgrade_programs). Si algo falla, lanza (se reintenta)."""
+        """pinroot: un conjunto de esquema anterior no tiene `lead` ni `gone` (ni, antes de N2, los mapas de los ficheros
+        de Arx: SEC_UPGRADE_MAPS). El gate registrado los crea, pone sus ids en `ids` ANTES de fijarlos (nadie los pide
+        por id sin pasar por sec_map_program) y los fija en el directorio del conjunto; `lead` cuenta en cuanto están él
+        y `gone`; después vienen los programas que los usan (upgrade_programs). Si algo falla, lanza (se reintenta)."""
         for name in SEC_UPGRADE_MAPS:
             if name in self.fds:
+                if name == "gone":
+                    self.set_lead()   # `lead` cuenta en cuanto están los dos, aunque lo de N2 no quepa aún
                 continue
             fd = sec_map_create(name)
             try:
@@ -3334,7 +3352,8 @@ class SecretGuard:
                 os.close(fd)
                 raise
             self.fds[name], self.ids[name] = fd, mid
-        self.set_lead()
+            if name == "gone":
+                self.set_lead()
 
     # ── N2: lo que los programas de los árboles de Arx leen del conjunto (lo escribe el gate registrado) ──
     def set_roots(self, roots) -> bool:
@@ -3370,10 +3389,35 @@ class SecretGuard:
         return self._left(LEFT_PERMIT, 1 if permitted else None)
 
     def left_clear(self) -> bool:
-        """El gate que se registra: ni la hora de la muerte del de antes ni su permiso."""
-        ok = self._left(LEFT_AT, None)
-        self._left(LEFT_PERMIT, None)
-        return ok
+        """El gate que se registra: sin el permiso con que se fue el de antes (una caída de este no se toma por una salida
+        con permiso). La hora de la muerte se queda: con este vivo no cuenta, y la suya la pone l_n2_free encima; quitarla
+        con `lead` aún en el de antes abriría los árboles (sin hora apuntada, D1)."""
+        return self._left(LEFT_PERMIT, None)
+
+    def carry_n2(self, other) -> None:
+        """N2: lo que otro conjunto de este gate da a los programas de los árboles (el de antes, al volver a hacerlo o al
+        fijarlo), aquí igual: store, manifest, la transacción, las autorizaciones de una sola vez y la ventana; las raíces,
+        lo último (lo que encienden ya tiene con qué decidir). Sin los mapas en alguno de los dos, nada."""
+        theirs = getattr(other, "fds", None) or {}
+        for name in ("store", "manifest", "tx", "allow"):
+            if name in self.fds and name in theirs:
+                ks, vs, n, _k = SEC_MAP_SPECS[name]
+                for k, v in map_items(theirs[name], ks, vs, n).items():
+                    map_update(self.fds[name], k, v)
+        if "left" in self.fds and "left" in theirs:
+            got = map_items(theirs["left"], 4, 8, SEC_MAP_SPECS["left"][2]).get(struct.pack("<I", LEFT_WINDOW))
+            if got is not None:
+                map_update(self.fds["left"], struct.pack("<I", LEFT_WINDOW), got)
+        if "roots" in self.fds and "roots" in theirs:
+            got = map_items(theirs["roots"], 4, N2_ROOT_SIZE * N2_MAX_ROOTS, 1).get(struct.pack("<I", 0))
+            if got is not None:
+                map_update(self.fds["roots"], struct.pack("<I", 0), got)
+
+    def ids_prunable(self) -> int:
+        """Cuántos de «ids» no son de este conjunto ni de lo que este gate puso (guard_ids): lo que prune_ids puede
+        quitar. Con 0 y sin sitio para lo que falta, ese conjunto no lo va a tener nunca."""
+        listed = {struct.unpack("<I", k)[0] for k in map_items(self.fds["ids"], 4, 4, MAX_IDS)}
+        return len(listed - {int(v) for v in self.ids.values()})
 
     def window_until(self, ktime_ns: int | None) -> bool:
         """Hasta cuándo está abierta la ventana de una cuenta, en el reloj de bpf_ktime_get_ns (CLOCK_MONOTONIC); None o 0:
@@ -3592,7 +3636,8 @@ class SecretGuard:
         skipped = []
         try:
             for hook, link, build, kname in want:
-                if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS:
+                if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS or \
+                        hook.startswith("n2_") and not n2_ready(self.fds):
                     skipped.append(link)      # este núcleo no lo tiene: el conjunto sigue sin él, como al crearlo
                     continue
                 try:
