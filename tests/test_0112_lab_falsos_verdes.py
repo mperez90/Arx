@@ -5,7 +5,10 @@ tenía que mirar no corrió: el journal leído con una marca que no es un instan
 no existe. Aquí:
   · las funciones del journal de lab/chaos-lab.sh, corridas con un `v` de mentira: sin marca, sin salida o con un
     traceback, rojo; con salida limpia, verde;
-  · reglas sobre lab/*.sh y los `run:` de .github/workflows/ci.yml (ver cada clase).
+  · cada lab corre aunque falle el anterior, en lab/ci.sh y en la CI;
+  · las cuatro reglas de tests/_shell_rules.py, sobre todo lab/, scripts/*.sh, packaging/*.sh y los `run:` de la CI,
+    sin nada perdonado: listas && sueltas con set -e, un testigo en lo que pasa por ausencia, journalctl acotado a
+    esta pasada y nada de `tr -d` sobre una marca de tiempo. Cada regla, también contra un trozo que la rompe.
 Corre con:  python3 scripts/run_tests.py
 """
 import os
@@ -17,6 +20,8 @@ import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
+
+import _shell_rules as rules  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 LAB = os.path.join(ROOT, "lab")
@@ -145,6 +150,100 @@ class EveryLabRuns(unittest.TestCase):
         self.assertEqual(len(checks), 4)
         for s in checks:
             self.assertEqual(s["if"], "${{ !cancelled() && steps.build.outcome == 'success' }}", s["name"])
+
+
+class TheFourRules(unittest.TestCase):
+    """Las cuatro reglas, primero contra trozos que las rompen y luego sobre todo lo de verdad, sin lista de perdonados."""
+
+    # 1 · listas && sueltas con set -e
+    def test_rule1_marks_a_loose_list(self):
+        self.assertTrue(rules.loose_lists("set -e\ncd /x && make\necho hecho\n"))
+        self.assertTrue(rules.loose_lists("set -e\nmkdir -p a && cp b a/\nls\n"))
+
+    def test_rule1_lets_what_is_not_loose(self):
+        for ok in ("set -e\ncd /x\nmake\n",
+                   "set -e\ncd /x && make || exit 1\nls\n",
+                   "set -e\n[ -n \"$X\" ] && PRIV=(-v x)\nls\n",
+                   "set -e\ngrep -q a f && echo si\nls\n",
+                   "set -e\nfound() { grep -q a f; }\nfound && return 0\nls\n",
+                   "set -e\nf() { a && b; }\nls\n",
+                   "set -e\nif a && b; then c; fi\nls\n",
+                   "set -e\n{ apt-get update && apt-get install x; } >>log 2>&1 || exit 1\nls\n",
+                   "set -e\nls\nlast && one\n",
+                   "set -e\nx=$(a && b)\nls\n",
+                   "set -e\nbash -c 'cd /x && make'\nls\n",
+                   "set -e\nmake 2>&1 && echo bien\n"):
+            self.assertEqual(rules.loose_lists(ok), [], ok)
+
+    # 2 · lo que pasa por ausencia lleva su testigo
+    def test_rule2_marks_an_absence_without_witness(self):
+        for bad in ('check "no está" v test ! -e /run/x\n',
+                    'check "nada" bash -c "! docker exec $C test -e /x"\n',
+                    'check "vacío" test -z "$LEFT"\n',
+                    'check "pocos" test "$N" -le 3\n',
+                    'gone() { ! limactl shell $VM test -e /x; }\n'):
+            text = bad
+            hits = rules.unwitnessed(text) + rules.remote_negations(text)
+            self.assertTrue(hits, bad)
+
+    def test_rule2_takes_a_witness_and_lets_positives_and_exit_codes(self):
+        for ok in ('# testigo: la VM contesta\ncheck "no está" v test ! -e /run/x\n',
+                   'check "no está" v test ! -e /run/x  # testigo: /run existe\n',
+                   'check "está" v test -e /run/x\n',
+                   'check "terminó (rc=$RC)" [ "$RC" = 0 ]\n',
+                   'check "sano" [ "$CODE" -le 1 ]\n',
+                   'if ! docker exec "$c" true; then echo caído; exit 1; fi\n'):
+            self.assertEqual(rules.unwitnessed(ok) + rules.remote_negations(ok), [], ok)
+
+    # 3 · el journal de esta pasada
+    def test_rule3_marks_an_unbounded_journal(self):
+        self.assertTrue(rules.unbounded_journals('j=$(journalctl -u arx -n 200)\n'))
+        self.assertTrue(rules.unbounded_journals('journalctl -b -u arx | grep -q x\n'))   # sin reinicio, -b no acota
+
+    def test_rule3_takes_since_invocation_cursor_and_the_boot_of_a_rebooting_lab(self):
+        for ok in ('journalctl -u arx --since "@$T0"\n',
+                   "journalctl _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value arx)\n",
+                   'journalctl --after-cursor "$C" -u arx\n',
+                   'journalctl -u arx -n 0 --show-cursor\n',
+                   'limactl stop "$VM"\nlimactl start "$VM"\njournalctl -b 0 -u arx\n'):
+            self.assertEqual(rules.unbounded_journals(ok), [], ok)
+
+    # 4 · tr -d sobre una marca de tiempo
+    def test_rule4_marks_tr_on_a_time(self):
+        self.assertTrue(rules.trimmed_times('T0=$(v date +%s | tr -d "\\r")\n'))
+        self.assertEqual(rules.trimmed_times('N=$(v wc -l < f | tr -d " ")\n'), [])
+
+    # sobre todo lo de verdad
+    def test_nothing_breaks_the_four_rules(self):
+        bad, looked = [], {"files": 0, "checks": 0, "journals": 0, "blocks": 0}
+        for path in rules.shell_files():
+            text = rules.read(path)
+            looked["files"] += 1
+            looked["checks"] += len(re.findall(r"(?m)^\s*check\b", text))
+            looked["journals"] += text.count("journalctl")
+            name = rules.rel(path)
+            if rules.set_e(text):
+                bad += [f"1 {name}:{ln}: {t}" for ln, t in rules.loose_lists(text)]
+            if name.startswith("lab/"):
+                bad += [f"2 {name}:{ln}: {t}" for ln, t in rules.unwitnessed(text) + rules.remote_negations(text)]
+            bad += [f"3 {name}:{ln}: {t}" for ln, t in rules.unbounded_journals(text)]
+            bad += [f"4 {name}:{ln}: {t}" for ln, t in rules.trimmed_times(text)]
+        for path in rules.python_labs():
+            bad += [f"3 {rules.rel(path)}:{ln}: {t}" for ln, t in rules.unbounded_journals(rules.read(path))]
+        for start, body in rules.run_blocks(read(".github/workflows/ci.yml")):
+            looked["blocks"] += 1
+            bad += [f"1 ci.yml:{start + ln - 1}: {t}" for ln, t in rules.loose_lists(body)]
+            for at, inner in rules.inner_scripts(body):
+                if rules.set_e(inner):
+                    bad += [f"1 ci.yml:{start + at + ln - 2}: {t}" for ln, t in rules.loose_lists(inner)]
+            bad += [f"3 ci.yml:{start + ln - 1}: {t}" for ln, t in rules.unbounded_journals(body)]
+            bad += [f"4 ci.yml:{start + ln - 1}: {t}" for ln, t in rules.trimmed_times(body)]
+        # testigo: se miró de verdad (los guiones, sus comprobaciones, sus journalctl y los bloques de la CI)
+        self.assertGreater(looked["files"], 60)
+        self.assertGreater(looked["checks"], 800)
+        self.assertGreater(looked["journals"], 40)
+        self.assertGreater(looked["blocks"], 30)
+        self.assertEqual(bad, [], "\n".join(bad[:40]))
 
 
 if __name__ == "__main__":
