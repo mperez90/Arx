@@ -2161,12 +2161,13 @@ class Gate:
         Sin capas propias no hay nada que distinguir en él, y su disco es el del servidor."""
         from arx.modules import containers
         box = containers.identify(_read(f"/proc/{z['pid']}/cgroup") or "")
-        if not box or box["id"] != z["container"] or os.fstat(fd).st_dev == os.stat("/").st_dev and z.get("upper"):
+        st, host = os.fstat(fd), os.stat("/")
+        if not box or box["id"] != z["container"] or (st.st_dev, st.st_ino) == (host.st_dev, host.st_ino):
             return False
         if not z.get("upper"):
             self._not_marked(z["name"], tr("it has no layers of its own: its files are on the server's disk"))
             return False
-        return True
+        return st.st_dev != host.st_dev
 
     def _top_key(self, top: str) -> tuple[int, tuple | str, BaseException | None]:
         """(la carpeta que hay hoy en la ruta de esa raíz, abierta, o -1; su clave en el núcleo, o por qué no la tiene;
