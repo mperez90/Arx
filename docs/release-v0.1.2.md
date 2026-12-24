@@ -584,10 +584,18 @@ every Arx.
 - **The same rules while the gate restarts.** Reading `/proc/kcore`, `/dev/mem` or the swap, kexec, hibernating and
   loading a module without a signature the kernel accepts are also judged by the programs Arx leaves pinned in the
   kernel. The swap needs a window from administrators and services too, except the system's own disk tools. A service or a
-  container that starts loading BPF programs able to read the kernel's memory needs a window or your approval, except known
-  agents from their packages. What the server already used when self-protection was turned on (such modules, such agents,
+  container that starts loading BPF programs able to read the kernel's memory, or setting kernel or user probes, needs a
+  window or your approval, except known agents from their packages. A program that already had the kernel's memory or the
+  swap open is told, with its name, and what systemd opens for a unit is judged as that unit's. What the server already used when self-protection was turned on (such modules, such agents,
   hibernation) stays as it was; `sudo arx protect
   hibernate allow` lets a computer hibernate without a window, and `arx setup` asks it once on a laptop.
+- **Two kernel settings Arx keeps.** Arx's kernel programs run with `kernel.ftrace_enabled` and `net.core.bpf_jit_enable`
+  at 1. The gate sets them before it loads anything, checks every second that its programs answer, and with self-protection
+  on the kernel accepts no other value. When one of them was off, the alert names the sysctl file or the kernel command line
+  that sets it at start.
+- **More of what surrounds Arx's processes.** The kernel also keeps their limits, priority, scheduling and `/proc` files,
+  refuses following them with `perf`, and holds writes to `/proc/sysrq-trigger` for a window (the high availability services
+  that were already running here only raise an alert). If a signal ends the gate outside a stop, it says so when it is back.
 - **Modules the kernel loads on demand.** When the running kernel lacks your distribution's fix for a known flaw that is
   reached through a module this server does not use (AF_ALG, IPsec ESP, RxRPC, the ebtables snat target), `arx proposals`
   offers not to load it (`modblock:…`), with what stops working; `arx undo` takes it back, and once the kernel is updated

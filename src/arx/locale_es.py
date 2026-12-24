@@ -12627,8 +12627,17 @@ ES = {
     "{key} is {value} and Arx could not set it to 1 ({why}): its kernel programs are not loaded":
         "{key} está en {value} y Arx no pudo ponerlo en 1 ({why}): sus programas del núcleo no se cargan",
     "{key} was {was}: Arx set it back to 1 (times: {n})": "{key} estaba en {was}: Arx lo volvió a poner en 1 (veces: {n})",
-    "Arx's kernel programs need it at 1; look at who changes it (sysctl, /etc/sysctl.d)":
-        "los programas de Arx en el núcleo lo necesitan en 1; mira quién lo cambia (sysctl, /etc/sysctl.d)",
+    "Arx's kernel programs need it at 1; {origin}": "los programas de Arx en el núcleo lo necesitan en 1; {origin}",
+    "Arx's kernel programs need it at 1": "los programas de Arx en el núcleo lo necesitan en 1",
+    "the kernel command line": "la línea del núcleo",
+    "{who} sets it to {value} when the server starts: take that out": "{who} lo pone en {value} al arrancar el servidor: quítalo de ahí",
+    "it was like that when the gate started, and neither the sysctl files nor the kernel command line set it: look at what did "
+    "(sudo journalctl -b)":
+        "ya estaba así cuando arrancó el gate, y no lo ponen ni los ficheros de sysctl ni la línea del núcleo: mira qué lo hizo "
+        "(sudo journalctl -b)",
+    "neither the sysctl files nor the kernel command line set it: look at who changes it (sudo journalctl)":
+        "no lo ponen ni los ficheros de sysctl ni la línea del núcleo: mira quién lo cambia (sudo journalctl)",
+    "if that program is yours, take that setting out of it": "si ese programa es tuyo, quítale ese ajuste",
     "the gate goes on with fanotify; to load them again: {cmd}":
         "el gate sigue con fanotify; para volver a cargarlos: {cmd}",
     "⚠ gate: no kernel program is loaded ({why}): the gate goes on with fanotify":
@@ -12674,8 +12683,6 @@ ES = {
     "if it was you: sudo arx protect unlock, change it, and Arx keeps the new value":
         "si fuiste tú: sudo arx protect unlock, cámbialo, y Arx se queda con el valor nuevo",
     "change {key}": "cambiar {key}",
-    "Arx's kernel programs need it at 1; if a file of /etc/sysctl.d sets it, take that line out":
-        "los programas de Arx en el núcleo lo necesitan en 1; si lo pone un fichero de /etc/sysctl.d, quita esa línea",
     "no kernel program of Arx is used here": "aquí Arx no usa ningún programa del núcleo",
     # gapcheck: lo que se mira cuando vuelven a contestar
     "▸ gate: its kernel programs answer again and the check is done; it starts again with new maps":
@@ -13105,9 +13112,7 @@ ES = {
         "el núcleo no deja llegar señales de fuera a los procesos de Arx: mira quién tenía root entonces, y journalctl -u "
         "arx-gate",
     "open {key} to write": "abrir {key} para escribir",
-    "on this server only Arx's gate writes it, and it keeps it at 1; if a file of /etc/sysctl.d sets it, take that line out":
-        "en este servidor solo lo escribe el gate de Arx, y lo mantiene en 1; si lo pone un fichero de /etc/sysctl.d, quita "
-        "esa línea",
+    "on this server only Arx's gate writes it, and it keeps it at 1": "en este servidor solo lo escribe el gate de Arx, y lo mantiene en 1",
     "follow a process of Arx (pid {pid}) with perf": "seguir con perf a un proceso de Arx (pid {pid})",
     "copy with perf the stack or the registers of every process of the server, Arx's included":
         "copiar con perf la pila o los registros de todos los procesos del servidor, también los de Arx",

@@ -340,7 +340,8 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
            "i_rdev": 24, "loginuid": 25, "mm": 26, "exe_file": 27, "reasons": {"LOCKDOWN_KCORE": 20},
            **{name: 28 + i for i, name in enumerate((
                "real_parent", "task_fs", "fs_root", "path_dentry", "thread_pid", "pid_level", "pid_numbers", "upid_ns",
-               "child_reaper", "cgroups", "dfl_cgrp", "cg_level", "kn", "cg_self", "css_parent", "kn_name"))}}
+               "child_reaper", "cgroups", "dfl_cgrp", "cg_level", "kn", "cg_self", "css_parent", "kn_name", "event_attr", "attr_type",
+               "f_path", "d_name", "qstr_name"))}}
     MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "knobs": 9, "judged": 10, "core": 11,
             "coreok": 12, "swaps": 13}
 

@@ -707,6 +707,11 @@ class SysctlGuard:
         return False
 
 
+def _said(key: str, why: str) -> str:
+    """`why`, y lo que pone ese valor al arrancar; si no es ninguno de esos sitios, qué hacer con el programa que lo cambia."""
+    return f"{why}; {ftguard.set_at_boot(key) or tr('if that program is yours, take that setting out of it')}"
+
+
 def denied_finding(e: dict) -> dict:
     """El hallazgo de un intento negado por el programa de sysctl o por el que guarda quién lo cambia (`self_denied` con
     SWITCH_MARK, SYSRQ_MARK o CGBPF_MARK)."""
@@ -733,13 +738,12 @@ def denied_finding(e: dict) -> dict:
         key = ftguard.dotted(KEYS[at - OPENED])
         out.update(sev="high", fp_key=f"{out['fp_key']}|open|{key}")
         what = tr("open {key} to write", key=key)
-        why = tr("on this server only Arx's gate writes it, and it keeps it at 1; if a file of /etc/sysctl.d sets it, take "
-                 "that line out")
+        why = _said(KEYS[at - OPENED], tr("on this server only Arx's gate writes it, and it keeps it at 1"))
     else:
         key = ftguard.dotted(KEYS[at]) if isinstance(at, int) and 0 <= at < len(KEYS) else "?"
         out["fp_key"] += f"|{key}"
         what = tr("change {key}", key=key)
-        why = tr("Arx's kernel programs need it at 1; if a file of /etc/sysctl.d sets it, take that line out")
+        why = _said(key.replace(".", "/"), tr("Arx's kernel programs need it at 1"))
     return {**out, "why": why,
             "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))",
                          comm=e.get("comm") or "?", pid=e.get("sender"), uid="?" if e.get("uid") is None else e["uid"],

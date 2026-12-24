@@ -1175,6 +1175,14 @@ class InTheKeeper(Fake):
 
 
 class Told(unittest.TestCase):
+    def setUp(self):
+        from arx.modules import sysctls
+        self.boot = {"net.core.bpf_jit_enable": ("0", "/etc/sysctl.d/90-x.conf")}
+        for name, fn in (("at_boot", lambda: self.boot), ("cmdline_value", lambda key: None)):
+            p = mock.patch.object(sysctls, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
     def finding(self, **e):
         got = [f for f in selfprotect.findings([{"at": 1.0, "action": "self_denied", "sender": 9, "comm": "sysctl",
                                                  "exe": "/usr/sbin/sysctl", "uid": 0, "n": 2, **e}])]
@@ -1185,8 +1193,12 @@ class Told(unittest.TestCase):
         f = self.finding(sig=245, target=1)
         self.assertEqual(f["sev"], "crit")
         self.assertIn("cambiar net.core.bpf_jit_enable", f["detail"])
-        self.assertIn("/etc/sysctl.d", f["why"])
+        self.assertIn("/etc/sysctl.d/90-x.conf lo pone en 0 al arrancar el servidor", f["why"])
         g = self.finding(sig=245, target=sysctlguard.OPENED + 1)
+        self.assertIn("/etc/sysctl.d/90-x.conf lo pone en 0 al arrancar el servidor", g["why"])
+        for e in (self.finding(sig=245, target=0), self.finding(sig=245, target=sysctlguard.OPENED),
+                  self.finding(sig=245, target=sysctlguard.OPENED + 2), self.finding(sig=245, target=99)):
+            self.assertIn("si ese programa es tuyo", e["why"])
         self.assertEqual(g["sev"], "high")
         self.assertIn("abrir net.core.bpf_jit_enable para escribir", g["detail"])
         self.assertEqual(len({f["fp_key"], g["fp_key"], self.finding(sig=245, target=sysctlguard.OPENED)["fp_key"],

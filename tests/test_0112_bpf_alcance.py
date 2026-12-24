@@ -227,7 +227,8 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     for dirs in ((0,), (0, 2), None):
         run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FO, AnyFds(_fds(LINEAGE)), d))
     # bpflsm
-    off, m = AnyOff({"reasons": {name: i for i, name in enumerate(coreguard.REASONS, 1)}, "kexec_regs": None, **extra}), AnyFds()
+    off, m = AnyOff({"reasons": {name: i for i, name in enumerate(coreguard.REASONS, 1)}, "kexec_regs": None,
+                      "swap_calls": coreguard.SWAP_CALLS["x86_64"], **extra}), AnyFds()
     run("gate tmpfs", lambda: bpflsm.program(off, 3, 4, 5))
     for build in (bpflsm.cgfile_program, bpflsm.mkdir_program, bpflsm.setattr_program):
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
@@ -250,7 +251,7 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
             (link, old) for link in bpflsm_hist.OLD_BUILDS for old in bpflsm.old_builds(link) if not extra]:
         if link not in ("l_bpf", "l_prog"):                       # (los que llegaron con `knobs` y `judged`)
             run(f"{build.__name__} en un conjunto de antes", lambda b_=build: b_(off, before))
-    for lost in ((), ("loginuid",), ("mm",), ("loginuid", "mm"), ("sessionid",), ("s_magic",)):
+    for lost in ((), ("loginuid",), ("mm",), ("loginuid", "mm"), ("sessionid",), ("s_magic",), ("swap_calls",)):
         for size in (4, 8):
             core = AnyOff({**off, **dict.fromkeys(lost), "kexec_regs": {
                 "nr": 64, "nr_size": size, "load_nr": 246, "load_flags": 80, "load_segs": 96, "file_nr": 320, "file_flags": 88}})

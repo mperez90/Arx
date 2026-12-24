@@ -325,6 +325,27 @@ def status_lines(st: dict | None) -> list[str]:
         [tr("  kernel switch  ⚠ {what}: {todo}", what=what, todo=todo) for what, todo in sysctl_problems(st)]
 
 
+def set_at_boot(key: str) -> str | None:
+    """Qué le pone a esa clave otro valor al arrancar el servidor, dicho con lo que hay que hacer: el último fichero de
+    sysctl que la nombra (leídos como los lee systemd-sysctl) o, si no la nombra ninguno, la línea del núcleo. None si nada."""
+    from arx.modules import sysctls, tamper
+    name = dotted(key)
+    value, who = sysctls.at_boot().get(name) or (sysctls.cmdline_value(name), tr("the kernel command line"))
+    if value is None or key not in SWITCHES or str(tamper._num(value)) in SWITCHES[key]:
+        return None
+    return tr("{who} sets it to {value} when the server starts: take that out", who=who, value=value[:80])
+
+
+def _origin(key: str, phase: str | None) -> str:
+    """De dónde sale el valor que Arx cambió: lo que lo pone al arrancar, o por dónde mirar."""
+    if (found := set_at_boot(key)) is not None:
+        return found
+    if phase == "start":
+        return tr("it was like that when the gate started, and neither the sysctl files nor the kernel command line set it: "
+                  "look at what did (sudo journalctl -b)")
+    return tr("neither the sysctl files nor the kernel command line set it: look at who changes it (sudo journalctl)")
+
+
 def _program_finding(e: dict) -> dict:
     """El hallazgo de un evento del programa de sysctl: «evicted» (uno ajeno que se quitó) o «lost» (el de Arx no
     estaba)."""
@@ -385,7 +406,7 @@ def findings(events: list[dict]) -> list[dict]:
             out.append({"kind": "kernel_switch", "sev": "high", "item": name, "target": target,
                         "detail": tr("{key} was {was}: Arx set it back to 1 (times: {n})", key=name, was=was,
                                      n=e.get("n") or 1),
-                        "why": tr("Arx's kernel programs need it at 1; look at who changes it (sysctl, /etc/sysctl.d)"),
+                        "why": tr("Arx's kernel programs need it at 1; {origin}", origin=_origin(key, e.get("phase"))),
                         "fp_key": f"kernel_switch|{name}|restored"})
         else:
             out.append({"kind": "kernel_switch", "sev": "crit", "item": name, "target": {**target, "why": e.get("why")},
@@ -393,6 +414,7 @@ def findings(events: list[dict]) -> list[dict]:
                                      "not loaded", key=name, value=e.get("now") if e.get("now") is not None else "?",
                                      why=_why_text(e.get("why"))),
                         "why": tr("the gate goes on with fanotify; to load them again: {cmd}",
-                                  cmd=tr("restart the server") if e.get("why") == "broken" else command(key)),
+                                  cmd=tr("restart the server") if e.get("why") == "broken" else command(key)) +
+                        (f"; {found}" if (found := set_at_boot(key)) else ""),
                         "fp_key": f"kernel_switch|{name}|off|{e.get('why')}"})
     return out
