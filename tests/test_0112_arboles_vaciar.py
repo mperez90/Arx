@@ -1,7 +1,7 @@
-"""0.1.2 · los árboles de Arx: vaciar (path_truncate y file_truncate), en el núcleo de mentira.
+"""0.1.2 · los árboles de Arx: vaciar (path_truncate y file_truncate) y enlazar (inode_link), en el núcleo de mentira.
 
-Lo que no tiene copia sellada (lo del gate, el registro y las llaves, directamente en el estado) no se vacía, salvo
-quien pasa siempre. Lo demás no se niega, y lo ajeno ni sube por los árboles (medido aquí). Y el registro: una orden lo
+Lo que no tiene copia sellada (lo del gate, el registro y las llaves, directamente en el estado) no se vacía ni se
+enlaza en otro sitio (por ese otro nombre se vaciaría), salvo quien pasa siempre. Lo demás no se niega, y lo ajeno ni sube por los árboles (medido aquí). Y el registro: una orden lo
 alarga, pero apartarlo (rotar) es del guardián.
 Corre con:  python3 scripts/run_tests.py
 """
@@ -43,8 +43,14 @@ class EmptyingInTheTrees(_Scene, unittest.TestCase):
         vm.put(ctx, 8, path)
         return _run_with_and(vm, bpflsm.tree_trunc_program(TOFF, MAPS), ctx)
 
+    def link(self, vm, dentry, where=None):
+        ctx = self.alloc()
+        vm.put(ctx, 8, dentry)
+        vm.put(ctx + 16, 8, where or self.new(vm, "root/enlace", base=self.root))
+        return _run_with_and(vm, bpflsm.tree_link_program(TOFF, MAPS), ctx)
+
     def both(self, vm, dentry):
-        return {self.truncate(vm, dentry), self.truncate(vm, dentry, file=True)}
+        return {self.truncate(vm, dentry), self.truncate(vm, dentry, file=True), self.link(vm, dentry)}
 
     def test_what_has_no_sealed_copy_is_not_emptied(self):
         vm = self.scene()
@@ -97,7 +103,8 @@ class TheProgramsInTheSet(unittest.TestCase):
     def test_their_hooks_links_and_flow(self):
         progs = {p[0]: p for p in bpflsm.SEC_PROGRAMS}
         for h, fn, prog in (("tree_ptrunc", "bpf_lsm_path_truncate", bpflsm.tree_trunc_program),
-                            ("tree_ftrunc", "bpf_lsm_file_truncate", bpflsm.tree_ftrunc_program)):
+                            ("tree_ftrunc", "bpf_lsm_file_truncate", bpflsm.tree_ftrunc_program),
+                            ("tree_link", "bpf_lsm_inode_link", bpflsm.tree_link_program)):
             self.assertEqual(bpflsm.SEC_HOOKS[h], fn)
             self.assertIs(progs[h][2], prog)
             self.assertIn(h, bpflsm.SEC_OPTIONAL_HOOKS)

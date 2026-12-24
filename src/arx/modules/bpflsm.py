@@ -1325,12 +1325,12 @@ SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "ren
              # los árboles de Arx (sus programas se añaden con claves tree_<x>); la muerte del gate
              "tree_free": "bpf_lsm_task_free", "tree_unlink": "bpf_lsm_inode_unlink", "tree_rmdir": "bpf_lsm_inode_rmdir",
              "tree_rename": "bpf_lsm_inode_rename", "tree_ptrunc": "bpf_lsm_path_truncate",
-             "tree_ftrunc": "bpf_lsm_file_truncate"}
+             "tree_ftrunc": "bpf_lsm_file_truncate", "tree_link": "bpf_lsm_inode_link"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
 SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
              "l_ioctl32", "l_rmdir", "l_mkdir", "l_symlink", "l_create", "l_link", "l_renin", "l_mount", "l_mvmount",
              "l_free", "l_tree_free", "l_tree_unlink", "l_tree_rmdir", "l_tree_rename",
-             "l_tree_ptrunc", "l_tree_ftrunc")
+             "l_tree_ptrunc", "l_tree_ftrunc", "l_tree_link")
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
 # bloqueos o arrendamientos (F_SETLEASE): file_ioctl y file_lock con la misma regla que file_open
@@ -1353,7 +1353,7 @@ ROLE_RELAY = 5
 SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32",
                       "rmdir", "mkdir", "symlink", "create", "link", "renin", "mount", "mvmount", "free",
                       "tree_free", "tree_unlink", "tree_rmdir", "tree_rename", "tree_ptrunc",
-                      "tree_ftrunc")   # los de los árboles: opcionales (file_truncate, desde Linux 6.2)
+                      "tree_ftrunc", "tree_link")   # los de los árboles: opcionales (file_truncate, desde Linux 6.2)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
@@ -2479,15 +2479,21 @@ def tree_rename_program(off: dict, m: dict) -> bytes:
     ])
 
 
-def tree_trunc_program(off: dict, m: dict, file: bool = False) -> bytes:
-    """path_truncate (path) / file_truncate (file, Linux 6.2+: ftruncate y open con O_TRUNC): lo que no tiene copia
-    sellada (clase a: lo del gate, el registro y las llaves, directamente en el estado) no se vacía, salvo quien pasa
-    siempre. Lo demás, nada: ni se sube por los árboles (lo de cada sitio, por su directorio)."""
-    dentry = [ldx_dw(7, 7, off["f_path"] + off["p_dentry"])] if file else [ldx_dw(7, 7, off["p_dentry"])]
+def tree_trunc_program(off: dict, m: dict, file: bool = False, link: bool = False) -> bytes:
+    """path_truncate (path) / file_truncate (file, Linux 6.2+: ftruncate y open con O_TRUNC) / inode_link (old_dentry,
+    dir, new_dentry): lo que no tiene copia sellada (clase a: lo del gate, el registro y las llaves, directamente en el
+    estado) no se vacía ni se enlaza en otro sitio (un enlace fuera lo dejaría vaciar por ese otro nombre), salvo quien
+    pasa siempre. Lo demás, nada: ni se sube por los árboles (lo de cada sitio, por su directorio)."""
+    if link:
+        dentry = []
+    elif file:
+        dentry = [ldx_dw(7, 7, off["f_path"] + off["p_dentry"]), ("jeq_imm", 7, 0, "allow")]
+    else:
+        dentry = [ldx_dw(7, 7, off["p_dentry"]), ("jeq_imm", 7, 0, "allow")]
     return assemble([
         mov_reg(6, 1),
         ldx_dw(7, 6, 0), ("jeq_imm", 7, 0, "allow"),
-        *dentry, ("jeq_imm", 7, 0, "allow"),
+        *dentry,
         *_tree_roots_ptr(m, "allow"),
         ldx_dw(1, 7, off["d_parent"]), ("jeq_imm", 1, 0, "allow"), ("jeq_reg", 1, 7, "allow"),
         ldx_dw(1, 1, off["d_inode"]),
@@ -2506,6 +2512,10 @@ def tree_trunc_program(off: dict, m: dict, file: bool = False) -> bytes:
 
 def tree_ftrunc_program(off: dict, m: dict) -> bytes:
     return tree_trunc_program(off, m, file=True)
+
+
+def tree_link_program(off: dict, m: dict) -> bytes:
+    return tree_trunc_program(off, m, link=True)
 
 
 SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
@@ -2534,7 +2544,8 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("tree_rmdir", "l_tree_rmdir", tree_unlink_program, b"arx_tree_rmdir"),
                 ("tree_rename", "l_tree_rename", tree_rename_program, b"arx_tree_rename"),
                 ("tree_ptrunc", "l_tree_ptrunc", tree_trunc_program, b"arx_tree_ptrunc"),
-                ("tree_ftrunc", "l_tree_ftrunc", tree_ftrunc_program, b"arx_tree_ftrunc"))
+                ("tree_ftrunc", "l_tree_ftrunc", tree_ftrunc_program, b"arx_tree_ftrunc"),
+                ("tree_link", "l_tree_link", tree_link_program, b"arx_tree_link"))
 def old_builds(link: str) -> tuple:
     """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
     los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""
