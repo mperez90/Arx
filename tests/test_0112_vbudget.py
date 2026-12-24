@@ -174,6 +174,43 @@ class Upgrade(unittest.TestCase):
             self.assertIn("presupuesto general, 200", doctor.check_valuable({"cfg": {}})["detail"])
 
 
+class LiveReserve(unittest.TestCase):
+    """ktrees-map: la reserva común de las cuentas sin presupuesto aprendido, por árbol."""
+
+    def test_by_phase(self):
+        lr = learner()
+        lr.plan([T, "/b", "/c"], {"/b": 300}, 200)
+        self.assertEqual(lr.pool_caps([T, "/b"], {"/b": 300}, 200), {T: vbudget.CEILING, "/b": 600})
+        run_days(lr, 7.01, [(1000, 100)])
+        self.assertEqual(lr.pool_caps([T], {}, 200), {T: 400})
+        legacy = vbudget.Learner(boot="b1")
+        legacy.plan([T], {}, 200)
+        self.assertEqual(legacy.pool_caps([T], {}, 200), {T: 400})
+
+    def test_what_is_mapped_at_once_is_learned_too(self):
+        kc, calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        k._vlearn.plan([T], {}, 200)
+        kc.valuable_live_counts = lambda: {(T, 1000): 600}
+        k._vt_cfg = ([T], {}, 200, 60)
+        k._vlearn_read = 0.0
+        with mock.patch.object(vbudget, "save", return_value={"state": {}, "root": "r"}):
+            k._valuable_learn(kc)
+        self.assertEqual(vbudget.peak(k._vlearn.state["trees"][T]["tops"]["1000"]), 600)
+
+    def test_the_keeper_seeds_what_was_mapped_before(self):
+        from arx.modules import selfprotect
+        kc, calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        seeded = []
+        kc.valuable_seed_live = lambda: seeded.append(1) or 0
+        kc.valuable_attempts = lambda: []
+        k._valuable_learn = lambda kc_: None
+        selfprotect.Keeper._valuable_tick(k, kc)
+        selfprotect.Keeper._valuable_tick(k, kc)                      # cada LIVE_SEED_S, no en cada vuelta
+        self.assertEqual(seeded, [1])
+
+
 class NewTrees(unittest.TestCase):
     def fixed(self):
         lr = learner()

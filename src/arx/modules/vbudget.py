@@ -189,6 +189,16 @@ class Learner:
                     actors[(t, int(uid))] = n
         return budgets, actors
 
+    def pool_caps(self, trees, explicit: dict, floor: int) -> dict:
+        """ktrees-map: {árbol: proyecciones vivas que caben, juntas, de las cuentas sin presupuesto aprendido}: con el suyo
+        propio, 2 × ese; aprendiendo, el techo; aprendido o el general (de antes), 2 × el general."""
+        out = {}
+        for t in trees:
+            st = self.state["trees"].get(t) or {}
+            out[t] = 2 * int(explicit[t]) if t in explicit else \
+                int(st.get("ceiling") or CEILING) if st.get("phase") == "learning" else 2 * max(1, int(floor))
+        return out
+
     def _new(self, path: str, keys, explicit: dict, floor: int) -> dict:
         """Un árbol que no estaba: aprende con el techo, salvo si es la misma carpeta que uno ya conocido (otra ruta,
         o su carpeta sustituida: se queda lo de ese) o está dentro o encima de uno fijado o con presupuesto propio (su

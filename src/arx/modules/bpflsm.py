@@ -249,8 +249,13 @@ def ld_map_fd(dst, fd):
     return insn(0x18, dst, BPF_PSEUDO_MAP_FD, 0, fd) + insn(0, 0, 0, 0, 0)
 
 
+BPF_PSEUDO_FUNC = 4      # ld_imm64 con la dirección de un subprograma (la función de bpf_for_each_map_elem)
+HELPER_FOR_EACH_MAP_ELEM = 164
+
+
 def assemble(parts: list) -> bytes:
-    """Instrucciones (bytes), etiquetas (str) y saltos a etiqueta: ("ja", etq), ("jne_imm"|"jeq_imm", reg, imm, etq)."""
+    """Instrucciones (bytes), etiquetas (str) y saltos a etiqueta: ("ja", etq), ("jne_imm"|"jeq_imm", reg, imm, etq).
+    ("ld_func", reg, etq): en reg, el subprograma que empieza en etq (dos instrucciones)."""
     labels, pos = {}, 0
     for part in parts:
         if isinstance(part, str):
@@ -258,17 +263,22 @@ def assemble(parts: list) -> bytes:
                 raise ValueError(f"duplicate BPF label: {part}")
             labels[part] = pos
         else:
-            pos += 1 if isinstance(part, tuple) else len(part) // 8
+            pos += (2 if part[0] == "ld_func" else 1) if isinstance(part, tuple) else len(part) // 8
     out, pos = bytearray(), 0
     for part in parts:
         if isinstance(part, str):
+            continue
+        if isinstance(part, tuple) and part[0] == "ld_func":
+            out += insn(0x18, part[1], BPF_PSEUDO_FUNC, 0, labels[part[2]] - pos - 1) + insn(0, 0, 0, 0, 0)
+            pos += 2
             continue
         if isinstance(part, tuple):
             rel = labels[part[-1]] - pos - 1
             # 0.1.2 · lim-kernel: jeq32/jne32 (BPF_JMP32, Linux 5.1+) comparan los 32 bits de abajo: un s_magic con el
             # bit alto puesto (ramfs, hugetlbfs) en un imm de 32 bits se extendería con signo y no casaría nunca
             code = {"ja": 0x05, "jne_imm": 0x55, "jeq_imm": 0x15, "jeq_reg": 0x1D, "jgt_reg": 0x2D,
-                    "jne_reg": 0x5D, "jgt_imm": 0x25, "jeq32_imm": 0x16, "jne32_imm": 0x56, "jset_imm": 0x45}[part[0]]
+                    "jne_reg": 0x5D, "jgt_imm": 0x25, "jeq32_imm": 0x16, "jne32_imm": 0x56, "jset_imm": 0x45,
+                    "jge_reg": 0x3D, "jsle32_imm": 0xD6, "jne32_reg": 0x5E}[part[0]]
             if part[0] == "ja":
                 out += insn(code, 0, 0, rel)
             elif part[0].endswith("_reg"):

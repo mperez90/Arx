@@ -9809,6 +9809,9 @@ ES = {
     "load the btrfs module with its BTF (a kernel of your distribution has it) or give each of those trees its own disk":
         "carga el módulo de btrfs con su BTF (lo trae un núcleo de tu distribución) o da a cada uno de esos árboles su "
         "propio disco",
+    "writable shared mappings count once per file and window (this kernel cannot go through the live ones)":
+        "las proyecciones compartidas con escritura cuentan una vez por fichero y ventana (este núcleo no puede recorrer "
+        "las vivas)",
     "{tree}: the general budget, {n}":
         "{tree}: el presupuesto general, {n}",
     "{tree} is not a valuable tree of the configuration (kernel.valuable): nothing changed.":

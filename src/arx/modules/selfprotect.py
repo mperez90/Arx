@@ -5033,7 +5033,8 @@ class Keeper:
             budgets, actors = learner.plan(v["trees"], v.get("budgets") or {}, v["budget"], keys)
             self._vt_cfg = (list(v["trees"]), dict(v.get("budgets") or {}), int(v["budget"]), int(v["window_s"]))
             kc.set_valuable(v["trees"], v["budget"], v["window_s"], accept=accept, budgets=budgets,
-                            actor_budgets=actors, names=v.get("names") or {}, roots=learner.state.get("roots") or {})
+                            actor_budgets=actors, names=v.get("names") or {}, roots=learner.state.get("roots") or {},
+                            pool_caps=learner.pool_caps(v["trees"], v.get("budgets") or {}, v["budget"]))
             released = kc.valuable_released() if hasattr(kc, "valuable_released") else []
             self._vt_released_last = [tree for tree, _key in released]
             for tree, key in released:
@@ -5109,6 +5110,11 @@ class Keeper:
                    for t in trees if t not in explicit):
             return
         done = kc.valuable_windows_done() if hasattr(kc, "valuable_windows_done") else {}
+        if hasattr(kc, "valuable_live_counts") and mono - self.__dict__.get("_vlive_sample", 0.0) >= LIVE_SAMPLE_S:
+            self._vlive_sample = mono   # ktrees-map: lo proyectado a la vez también es lo que hace falta
+            now_ns = time.monotonic_ns()
+            done = {**done, "actor": list(done.get("actor") or []) +
+                    [(t, uid, n, now_ns) for (t, uid), n in sorted(kc.valuable_live_counts().items())]}
         evs = learner.observe(done, dt, trees, explicit, floor, int(window_s) * 1_000_000_000)
         now = time.time()
         for e in evs:
@@ -5178,6 +5184,13 @@ class Keeper:
             self._valuable_learn(kc)
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
+        mono = time.monotonic()
+        if hasattr(kc, "valuable_seed_live") and mono - self.__dict__.get("_vlive_seed", -LIVE_SEED_S) >= LIVE_SEED_S:
+            self._vlive_seed = mono   # ktrees-map: lo proyectado antes de que el freno lo viera, y lo que ya no está
+            try:
+                kc.valuable_seed_live()
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
         try:
             got = kc.valuable_attempts()
             dirs = kc.valuable_dir_attempts() if hasattr(kc, "valuable_dir_attempts") else []
@@ -8828,6 +8841,8 @@ def _peer_pid(c: socket.socket) -> int | None:
 
 WINDOWS_KEPT = 16          # B101: las ventanas de cuenta que se recuerdan, con su sesión
 LEARN_READ_S = 10.0        # cada cuánto se leen las ventanas acabadas de los árboles que aprenden
+LIVE_SAMPLE_S = 60.0       # ktrees-map: cada cuánto lo proyectado a la vez entra en lo que se aprende
+LIVE_SEED_S = 30.0         # y cada cuánto se miran en /proc/*/maps las proyecciones que el núcleo no vio hacerse
 STOPPED_STATE = "valuable-stopped.json"   # lo que el freno detuvo y el gate reanuda al acabar su ventana
 LOGIND_SESSIONS = "/run/systemd/sessions"
 

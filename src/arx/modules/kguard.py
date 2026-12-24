@@ -1369,7 +1369,8 @@ class KernelCover:
                 self.why[name] = str(e)[:300]
 
     def set_valuable(self, trees, budget: int, window_s: int, accept=False, budgets: dict | None = None,
-                     actor_budgets: dict | None = None, names: dict | None = None, roots: dict | None = None) -> dict:
+                     actor_budgets: dict | None = None, names: dict | None = None, roots: dict | None = None,
+                     pool_caps: dict | None = None) -> dict:
         """Revisión de L1 (punto 5c): el freno de árboles valiosos, cargado la primera vez que hay árboles; sin árboles se
         suelta. {árbol: id}."""
         vb = getattr(self, "valuable", None)
@@ -1391,7 +1392,16 @@ class KernelCover:
                 return {}
             self.why.update(vb.why)
         return vb.set(trees, budget, window_s, accept=accept, budgets=budgets, actor_budgets=actor_budgets, names=names,
-                      roots=roots)
+                      roots=roots, pool_caps=pool_caps)
+
+    def valuable_seed_live(self) -> int:
+        """ktrees-map: lo proyectado con escritura antes de que el freno lo viera, de /proc/*/maps (kshield.seed_live)."""
+        vb = getattr(self, "valuable", None)
+        return vb.seed_live() if vb is not None and hasattr(vb, "seed_live") else 0
+
+    def valuable_live_counts(self) -> dict:
+        vb = getattr(self, "valuable", None)
+        return vb.live_counts() if vb is not None and hasattr(vb, "live_counts") else {}
 
     def valuable_attempts(self) -> list[dict]:
         vb = getattr(self, "valuable", None)
