@@ -321,6 +321,8 @@ class Health(Base):
         self.assertEqual(quiet(0), [])
         word["mode"] = None
         self.assertEqual((quiet(0), quiet(80)), ([], ["sensor_loss"]))
+        config.write_json(config.state_dir() / "self.json", {})      # y al desinstalarlo, calla
+        self.assertEqual(quiet(3600), [])
 
     def test_a_guard_that_starts_with_the_gate_stopped_says_so_too(self):
         """El guardián recién arrancado no ha visto al gate: lo dice el registro encadenado, o el propio estado del gate."""

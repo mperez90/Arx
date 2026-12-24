@@ -235,6 +235,8 @@ class TheSealedState(Base):
         digest = self.k._auth_digest()
         self.k.auth["loose"] = {}
         self.assertEqual(self.k._auth_digest(), digest)
+        self.tell(enforce=True, admins=[1000])
+        self.assertEqual(self.k._auth_digest(), digest)
 
     def test_the_gate_looks_after_it_without_accounts_too(self):
         g = self.start()
@@ -432,6 +434,8 @@ class TheStateFile(Base):
             g = self.start()
             self.assertEqual((gate.effective_mode(cfg, g.said), g.policy.admins), ("prevent", {1000}))
         self.assertEqual(gate.effective_mode(cfg), "observe")
+        self.tell(admins=[])                                    # ninguna cuenta administra: tampoco las del fichero
+        self.assertEqual(self.start().policy.admins, set())
 
     def test_whether_the_gate_holds_the_opens_is_what_it_answers(self):
         """El guardián se lo pregunta por su socket; lo que ponga el fichero no quita su propia vigilancia."""
