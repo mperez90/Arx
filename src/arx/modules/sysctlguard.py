@@ -217,13 +217,34 @@ def release_pinned(path: str) -> None:
         b._close_quiet(fd)
 
 
+def _held_by_set(ids: list[int], but: str | None) -> int | None:
+    """El programa de sysctl enganchado de un conjunto fijado y ocupado (que no sea `but`), si lo hay."""
+    from arx.modules import selfprotect
+    for path in b.secret_sets():
+        if path == but:
+            continue
+        try:
+            fd = b.obj_get(os.path.join(path, b.SEC_SYSCTL))
+        except OSError:
+            continue
+        try:
+            pid = describe(fd)["id"]
+            if pid in ids and selfprotect._set_occupied(path):
+                return pid
+        except OSError as e:
+            vitals.swallowed("sysctlguard._held_by_set", e)
+        finally:
+            b._close_quiet(fd)
+    return None
+
+
 def sweep() -> None:
     """Al quitar Arx: los programas de sysctl de Arx que no lleva ningún conjunto ocupado dejan el cgroup."""
     from arx.modules import selfprotect
     root = selfprotect._cg_root()
     if root is None:
         return
-    keep = SysctlGuard()._held_by_set(ids := attached(root.fd)[1], None)
+    keep = _held_by_set(ids := attached(root.fd)[1], None)
     for i in ids:
         if i == keep:
             continue
@@ -380,7 +401,7 @@ class SysctlGuard:
             all(sec.fds.get(n) is not None for n in OWN_MAPS) else None
         if new is not None or self.fd is None:
             # otro conjunto de Arx, ocupado, ya decide aquí (y solo quien esté registrado en él cambia los programas)
-            self.held = self._held_by_set(ids, getattr(new, "path", None))
+            self.held = _held_by_set(ids, getattr(new, "path", None))
             if self.held is not None:
                 self.state, self.why = "held", None
                 self._look(cg, ids)
@@ -406,26 +427,6 @@ class SysctlGuard:
         if self.until:
             self._keep_base()
             self._write_knob()
-
-    def _held_by_set(self, ids: list[int], but: str | None) -> int | None:
-        """El programa de sysctl enganchado de un conjunto fijado y ocupado (que no sea `but`), si lo hay."""
-        from arx.modules import selfprotect
-        for path in b.secret_sets():
-            if path == but:
-                continue
-            try:
-                fd = b.obj_get(os.path.join(path, b.SEC_SYSCTL))
-            except OSError:
-                continue
-            try:
-                pid = describe(fd)["id"]
-                if pid in ids and selfprotect._set_occupied(path):
-                    return pid
-            except OSError as e:
-                vitals.swallowed("sysctlguard.SysctlGuard._held_by_set", e)
-            finally:
-                b._close_quiet(fd)
-        return None
 
     def _own_maps(self) -> None:
         if self.maps is not None:
