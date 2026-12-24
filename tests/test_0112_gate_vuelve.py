@@ -189,6 +189,82 @@ class OnlyStartsThatDieBeforeReadyCount(unittest.TestCase):
         self.gate._ready_deadline(0.05, exit_=exits.append).join(1)
         self.assertEqual(exits, [])
 
+    def test_a_slow_tpm_does_not_count_toward_getting_ready(self):
+        """Un TPM de mentira que tarda 40 s: lo que se le espera no cuenta en el plazo, systemd recibe más plazo
+        mientras tanto y se dice una vez."""
+        import io
+        from contextlib import redirect_stdout
+        now = [0.0]
+        sent, exits = [], []
+        t = self.gate._ReadyDeadline(30, exits.append, clock=lambda: now[0],
+                                     tpm_since=lambda: 5.0 if 5.0 <= now[0] < 45.0 else None, notify=sent.append)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            while now[0] < 68.0:                 # 30 s que cuentan + 40 s del TPM (mirado cada segundo)
+                now[0] += 1.0
+                self.assertTrue(t.step(), now[0])
+            self.assertEqual(exits, [])
+            now[0] = 71.0
+            self.assertFalse(t.step())
+        self.assertEqual(exits, [self.gate.PRE_READY_EXIT])
+        self.assertTrue(sent and all(m.startswith("EXTEND_TIMEOUT_USEC=") for m in sent))
+        self.assertEqual(len(sent), 40)
+        left = [int(m.split("=")[1]) / 1e6 for m in sent]
+        self.assertAlmostEqual(left[-1], 30 - 5 + self.gate.EXTEND_MARGIN_S, delta=1.5)
+        self.assertEqual(out.getvalue().count("TPM"), 1)
+
+    def test_a_tpm_that_never_answers_counts_after_a_while(self):
+        now, exits = [0.0], []
+        t = self.gate._ReadyDeadline(30, exits.append, clock=lambda: now[0], tpm_since=lambda: 0.0,
+                                     notify=lambda m: None)
+        import io
+        from contextlib import redirect_stdout
+        with redirect_stdout(io.StringIO()):
+            while t.step():
+                now[0] += 1.0
+        self.assertEqual(exits, [self.gate.PRE_READY_EXIT])
+        self.assertAlmostEqual(now[0], self.gate.READY_TPM_MAX_S + 30, delta=1.5)
+
+    def test_while_the_tpm_is_in_use_it_is_known(self):
+        from arx import tpmseal
+        self.assertIsNone(tpmseal.waiting_since())
+        with tpmseal.waiting():
+            with tpmseal.waiting():
+                self.assertIsNotNone(tpmseal.waiting_since())
+            self.assertIsNotNone(tpmseal.waiting_since())
+        self.assertIsNone(tpmseal.waiting_since())
+        with self.assertRaises(OSError):
+            with tpmseal._Tpm("/nonexistent/tpm"):
+                pass
+        self.assertIsNone(tpmseal.waiting_since())
+
+    def test_a_real_wait_on_the_tpm_holds_the_deadline(self):
+        import io
+        import threading as th
+        from contextlib import redirect_stdout
+        from arx import tpmseal
+        exits, sent = [], []
+        held, go = th.Event(), th.Event()
+
+        def slow_tpm():
+            with tpmseal.waiting():
+                held.set()
+                go.wait(2)
+        w = th.Thread(target=slow_tpm)
+        w.start()
+        held.wait(1)
+        with redirect_stdout(io.StringIO()):
+            t = self.gate._ReadyDeadline(0.2, exits.append, notify=sent.append, tick=0.02)
+            t.start()
+            time.sleep(0.6)                       # el TPM tarda el triple del plazo
+            self.assertEqual(exits, [])
+            go.set()
+            w.join(2)
+            self.gate._ready_state["sent"] = True
+            t.join(1)
+        self.assertEqual(exits, [])
+        self.assertTrue(sent)
+
     def test_the_unit_never_stops_trying(self):
         text = self.gate.unit_text("/usr/bin/arx").splitlines()
         self.assertIn("StartLimitIntervalSec=0", text)

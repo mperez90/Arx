@@ -12,6 +12,8 @@ ES = {
     "changes to the times of Arx's cgroups": "los cambios de las horas de los cgroups de Arx",
     "Arx's processes moved out of their cgroup": "los procesos de Arx que alguien saque de su cgroup",
     "what those programs do": "lo que hacen esos programas",
+    "▸ gate: waiting for the TPM, which answers slowly: that time does not count toward getting ready":
+        "▸ gate: esperando al TPM, que contesta despacio: ese tiempo no cuenta para estar listo",
     "systemd brings Arx's services back if they die": "systemd vuelve a arrancar los servicios de Arx si mueren",
     "systemctl stop of Arx's services refused (drop-in)": "systemctl stop de los servicios de Arx, negado (drop-in)",
     "this kernel does not attach LSM programs (error {n}): {e}": "este núcleo no engancha programas LSM (error {n}): {e}",

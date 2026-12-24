@@ -2472,14 +2472,65 @@ def may_seal(name: bytes) -> bool:
     return True
 
 
-def _ready_deadline(limit: float = READY_LIMIT_S, exit_=os._exit) -> threading.Timer:
-    """Sin READY en `limit`, el gate sale con error (lo que hacía TimeoutStartSec=30: un arranque colgado no se queda)."""
-    def check():
-        if not _ready_state["sent"]:
-            print(tr("⚠ gate: not ready after {s} s: it leaves and systemd starts it again", s=int(limit)), flush=True)
-            exit_(PRE_READY_EXIT)
-    t = threading.Timer(limit, check)
-    t.daemon = True
+READY_TPM_MAX_S = 300.0   # gate-vuelve (5): lo que espera al TPM antes de READY no cuenta en el plazo, hasta esto
+READY_TICK_S = 1.0
+EXTEND_MARGIN_S = 10.0    # a systemd, el plazo que queda más esto (TimeoutStartSec no lo saca antes que el gate)
+
+
+class _ReadyDeadline(threading.Thread):
+    """Sin READY en `limit` segundos que cuenten, el gate sale con error (un arranque colgado no se queda). Lo que espera
+    al TPM no cuenta (uno lento tarda segundos por comando), hasta READY_TPM_MAX_S en total; mientras lo espera, a
+    systemd se le alarga el plazo de arranque (EXTEND_TIMEOUT_USEC) y se dice una vez."""
+
+    def __init__(self, limit: float, exit_, clock=time.monotonic, tpm_since=None, notify=None,
+                 tick: float = READY_TICK_S):
+        super().__init__(name="arx-gate-ready", daemon=True)
+        from arx import tpmseal
+        self.limit, self.exit_, self.clock, self.tick = float(limit), exit_, clock, float(tick)
+        self.tpm_since = tpm_since or tpmseal.waiting_since
+        self.notify = notify or _sd_notify
+        self.t0 = self.prev = clock()
+        self.tpm = 0.0                  # lo esperado al TPM, que no cuenta
+        self.said = False
+        self.stop = threading.Event()
+
+    def cancel(self) -> None:
+        self.stop.set()
+
+    def counted(self, now: float) -> float:
+        return now - self.t0 - min(self.tpm, READY_TPM_MAX_S)
+
+    def step(self) -> bool:
+        """Una mirada; False cuando ya no hay que mirar más (listo, o salió)."""
+        if _ready_state["sent"] or self.stop.is_set():
+            return False
+        now = self.clock()
+        since = self.tpm_since()
+        if since is not None:
+            self.tpm += max(0.0, now - max(self.prev, since))
+            if self.tpm <= READY_TPM_MAX_S:
+                left = max(0.0, self.limit - self.counted(now))
+                self.notify(f"EXTEND_TIMEOUT_USEC={int((left + EXTEND_MARGIN_S) * 1e6)}")
+                if not self.said:
+                    self.said = True
+                    print(tr("▸ gate: waiting for the TPM, which answers slowly: that time does not count toward "
+                             "getting ready"), flush=True)
+        self.prev = now
+        if self.counted(now) >= self.limit:
+            print(tr("⚠ gate: not ready after {s} s: it leaves and systemd starts it again", s=int(self.limit)),
+                  flush=True)
+            self.exit_(PRE_READY_EXIT)
+            return False
+        return True
+
+    def run(self) -> None:
+        while self.step():
+            self.stop.wait(min(self.tick, max(0.01, self.limit / 4)))
+
+
+def _ready_deadline(limit: float = READY_LIMIT_S, exit_=os._exit, **kw) -> _ReadyDeadline:
+    """Sin READY en `limit` (sin contar lo que espera al TPM), el gate sale con error."""
+    t = _ReadyDeadline(limit, exit_, **kw)
     t.start()
     _ready_state["timer"] = t
     return t
