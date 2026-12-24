@@ -1043,6 +1043,8 @@ StartLimitBurst=30
 [Service]
 Type=notify
 NotifyAccess=main
+# In Arx's own slice: what is done to system.slice does not reach it.
+Slice=arx.slice
 ExecStart={exec_start} service dns-watch
 Restart=always
 RestartSec=2

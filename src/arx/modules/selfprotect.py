@@ -112,7 +112,7 @@ def limits_why(props, unit: str | None = None) -> str | None:
 def limits_in_use_why(unit: str, props: dict, root: str | None = None) -> str | None:
     """¿Bajan de lo que la unidad ocupa ahora (memory.current, pids.current, con LIMITS_USE_MARGIN)? Por qué; None si
     no (o si no se puede leer)."""
-    base = os.path.join(root or CGROUP, unit)
+    base = os.path.join(root or _unit_root(unit), unit)
     for prop, current in (("MemoryHigh", "memory.current"), ("MemoryMax", "memory.current"),
                           ("TasksMax", "pids.current")):
         n = limit_value(prop, props.get(prop)) if prop in props else None
@@ -209,7 +209,12 @@ def own_limits_dropin(unit: str, accepted: dict | None, path: str | None = None)
 PROTECTED_UNITS = (("arx.service", 1), ("arx-gate.service", 2), ("arx-dnsearly.service", 3))   # bpflsm.ROLE_*
 SOCK_DIR = "/run/arx"
 SOCK = "/run/arx/gate.sock"
-CGROUP = "/sys/fs/cgroup/system.slice"
+# S1: las unidades de Arx cuelgan de su propio slice de primer nivel: lo que se haga con system.slice (set-property,
+# la reserva de kubelet, congelarlo) no llega a Arx. LEGACY_CGROUP: donde corre una unidad instalada antes, hasta que
+# vuelve a arrancar (systemd la pone entonces en el slice nuevo)
+ARX_SLICE = vitals.ARX_SLICE
+CGROUP = f"/sys/fs/cgroup/{ARX_SLICE}"
+LEGACY_CGROUP = f"/sys/fs/cgroup/{vitals.LEGACY_SLICE}"
 CGROUP_ROOT = "/sys/fs/cgroup"
 UNLOCK_MAX_MIN = 30
 # lo más que se lee de una petición al socket del gate. Antes 4 KiB: el estado del guardián (hasta 4096 pids
@@ -245,6 +250,7 @@ GRANT_TTL_S = 120          # un pase del gate: lo justo para la orden que lo pid
 # el permiso de quitar Arx. Se gasta en el primer uso de estos; lo que la orden escribe después (`wrote`) se acepta
 # mientras el pase viva.
 USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect-modules",),
+        "tree_accept": ("protect-tree-accept",),
         "permit": ("authorize-upgrade",), "diff": ("protect-adopt",), "photo": ("protect-revert",),
         "reopen": ("account-reopen",),
         "trust": ("protect-trust",), "limits": ("protect-limits",)}
@@ -995,7 +1001,9 @@ def _cg_root():
     why = None
     for path in (CGROUP_ROOT, os.path.join(CGROUP_ROOT, "unified")):
         try:
-            r = cgroupfs.Root(path)
+            # H1 de rev-clase7: una copia separada del montaje (lo montado debajo en este espacio de montajes no tapa
+            # nada de lo que se mira); sin poder hacerla, la ruta
+            r = cgroupfs.Root(path, clone=True)
         except OSError as e:
             why = why or f"{path}: {e}"
             continue
@@ -1059,7 +1067,7 @@ def _cgroup_members(unit: str, root: str = CGROUP) -> list[int]:
     los ~35 ficheros de control de cada cgroup (0,7-0,9 ms); cgroup.stat dice si hay cgroups dentro, y casi nunca los
     hay. Estar aquí NO es ser Arx (revisión S2): ver `_procs_of`. cgvista: desde la raíz, sin cruzar montajes."""
     out: list[int] = []
-    with _cg_view(root) as (r, base, _real):
+    with _cg_view(_unit_root(unit, root)) as (r, base, _real):
         if r is None:
             return out
         stack = [_rel(base, unit)]
@@ -1205,7 +1213,7 @@ def _identity_units() -> tuple[str, ...]:
 
 
 def _gate_props() -> tuple[str, ...]:
-    return ("MainPID", "ControlPID", "ActiveState", "Type", "InactiveExitTimestampMonotonic",
+    return ("MainPID", "ControlPID", "ActiveState", "Type", "ControlGroup", "InactiveExitTimestampMonotonic",
             "ActiveEnterTimestampMonotonic", "StateChangeTimestampMonotonic", "DropInPaths", "InvocationID",
             "NRestarts", "ExecMainStartTimestampMonotonic") + UNIT_EXEC_PROPS + \
         tuple(p for p in LAUNCH_PROPS if p not in ("InactiveExitTimestampMonotonic", "ActiveEnterTimestampMonotonic"))
@@ -1498,7 +1506,7 @@ def _cgroup_born(unit: str) -> float | None:
     """La hora (CLOCK_REALTIME, s) más temprana del directorio del cgroup de la unidad, o None. cgvista: desde la raíz
     de cgroup2 (la de /sys/fs/cgroup, o la de unified/ en un árbol híbrido: la misma que recorre _arx_cgfiles, así que
     su directorio está en `files` y su hora la guarda el núcleo); la jerarquía v1 de systemd, no (N2-a)."""
-    with _cg_view(CGROUP) as (r, base, _real):
+    with _cg_view(_unit_root(unit)) as (r, base, _real):
         if r is None:
             return None
         try:
@@ -1619,6 +1627,25 @@ def _candidates(unit: str, times: tuple | None = None) -> list[int]:
     return [pid for _start, pid in sorted(strict or lenient)]
 
 
+def arx_identity() -> set[tuple[int, int]]:
+    """{(tgid, comienzo en ticks)} de lo que es Arx (rev-deteccion10, 1): el guardián y el gate, cada uno el proceso
+    principal comprobado de su unidad (_main_pid: sin dudas ni MainPID falsificado), y nunca sus hijos ni nada por su
+    cgroup. El propio proceso que pregunta entra solo si es el guardián, el gate o el vigía del DNS en su servicio;
+    una orden suelta de la CLI, nunca."""
+    out: set[tuple[int, int]] = set()
+    me = os.getpid()
+    for unit in _identity_units():
+        pid = _main_pid(unit)
+        if pid is None or unit in _ambiguous or _forged.get(unit):
+            continue
+        if unit not in _UNITS and pid != me:   # el vigía, solo como quien pregunta
+            continue
+        st = _stat(pid)
+        if st:
+            out.add((pid, st[1]))
+    return out
+
+
 def _main_pid(unit: str, now: float | None = None) -> int | None:
     """El proceso principal de la unidad, comprobado (ver arriba); None si no hay ninguno o si hay más de uno."""
     now = time.monotonic() if now is None else now
@@ -1724,7 +1751,7 @@ def _lineage(main: int) -> list[int]:
 
 
 def _proc_cgroup(pid: int) -> str | None:
-    """El cgroup (v2) de un proceso, p. ej. «/system.slice/arx.service»; None si no se sabe."""
+    """El cgroup (v2) de un proceso, p. ej. «/arx.slice/arx.service»; None si no se sabe."""
     try:
         with open(f"/proc/{int(pid)}/cgroup", newline="\n") as f:
             for line in f:
@@ -1737,6 +1764,31 @@ def _proc_cgroup(pid: int) -> str | None:
 
 def _unit_cgroup(unit: str, root: str = CGROUP) -> str:
     return "/" + os.path.relpath(os.path.join(root, unit), "/sys/fs/cgroup")
+
+
+def systemd_unit_cgroup(unit: str) -> str | None:
+    """El cgroup en que systemd tiene la unidad (su ControlGroup), o None si no se sabe."""
+    cg = str(_systemd_show(unit, ("ControlGroup",)).get("ControlGroup") or "")
+    return cg or None
+
+
+def in_unit_cgroup(cg: str | None, unit: str) -> bool:
+    """¿Es `cg` el cgroup de esa unidad de Arx? El de su slice; o el de system.slice, solo mientras systemd la tiene
+    ahí (instalada antes de su slice propio y aún sin volver a arrancar)."""
+    if not cg:
+        return False
+    if cg == _unit_cgroup(unit):
+        return True
+    legacy = _unit_cgroup(unit, LEGACY_CGROUP)
+    return cg == legacy and systemd_unit_cgroup(unit) == legacy
+
+
+def _unit_root(unit: str, root: str | None = None) -> str:
+    """El slice en que está ahora esa unidad de Arx: el suyo o, mientras systemd la tiene ahí, system.slice."""
+    root = root or CGROUP
+    if root == CGROUP and systemd_unit_cgroup(unit) == _unit_cgroup(unit, LEGACY_CGROUP):
+        return LEGACY_CGROUP
+    return root
 
 
 def _procs_of(unit: str, root: str = CGROUP, now: float | None = None) -> list[int]:
@@ -1792,7 +1844,7 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
             s.connect(path)
             peer = _peer_pid(s)
             if not peer or peer == os.getpid() or not _looks_like_arx(peer, "arx-gate.service") \
-                    or _proc_cgroup(peer) != _unit_cgroup("arx-gate.service") or not registered_gate(peer):
+                    or not in_unit_cgroup(_proc_cgroup(peer), "arx-gate.service") or not registered_gate(peer):
                 return None
             with contextlib.suppress(OSError, ValueError):
                 exchange(s, {"op": "status", "from_gate": True})
@@ -1804,13 +1856,13 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
 def _second_gate(pid) -> bool:
     """¿Quien pregunta es otro gate de Arx en el cgroup de su unidad (uno que systemd lanzó con este vivo)?"""
     return bool(pid) and pid != os.getpid() and _looks_like_arx(pid, "arx-gate.service") \
-        and _proc_cgroup(pid) == _unit_cgroup("arx-gate.service")
+        and in_unit_cgroup(_proc_cgroup(pid), "arx-gate.service")
 
 
 def _stop_post_of_guard(pid) -> bool:
     """¿Ese pid es lo que systemd está ejecutando ahora para arx.service (su ControlPID: el ExecStopPost de una parada),
     dentro del cgroup de la unidad? Preguntado a systemd en el momento, no a la caché."""
-    if pid is None or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+    if pid is None or not in_unit_cgroup(_proc_cgroup(pid), "arx.service"):
         return False
     try:
         from arx import sdbus
@@ -1899,7 +1951,7 @@ def is_service_now(pid, wait: float = FRESH_WAIT_S) -> bool:
     if pid is None:
         return False
     st = _stat(pid)
-    if not st or st[0] != 1 or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+    if not st or st[0] != 1 or not in_unit_cgroup(_proc_cgroup(pid), "arx.service"):
         return False
     with _fresh_lock:
         if _fresh["busy"] or 0 <= time.monotonic() - _fresh["at"] < FRESH_EVERY_S:
@@ -1949,7 +2001,7 @@ def self_identity_findings(env=None) -> list[dict]:
     else:
         _identity_seen.pop("main", None)
     cg, want = _proc_cgroup(me), _unit_cgroup("arx.service")
-    if cg is not None and cg != want:
+    if cg is not None and not in_unit_cgroup(cg, "arx.service"):
         if _identity_seen.get("cgroup") != cg:
             _identity_seen["cgroup"] = cg
             out.append({"sev": "crit", "kind": "self_tamper",
@@ -1971,10 +2023,11 @@ def _cgfiles_key(root: str) -> tuple | None:
     """Qué cgroup es cada unidad (su inodo, que cambia si systemd la recrea); None si alguna tiene cgroups dentro o no
     se sabe: entonces se recorre siempre (uno de dentro recreado tendría ficheros nuevos con la misma cuenta)."""
     key = []
-    with _cg_view(root) as (r, base, _real):
-        if r is None:
-            return None
-        for unit, _role in PROTECTED_UNITS:
+    for unit, _role in PROTECTED_UNITS:
+        where = _unit_root(unit, root)
+        with _cg_view(where) as (r, base, _real):
+            if r is None:
+                return None
             d = _rel(base, unit)
             try:
                 ino = r.stat(d).st_ino
@@ -1982,7 +2035,7 @@ def _cgfiles_key(root: str) -> tuple | None:
                 ino = None
             if ino is not None and _cg_descendants(r, d) != 0:
                 return None
-            key.append((unit, ino))
+            key.append((unit, where, ino))
     return tuple(key)
 
 
@@ -1991,7 +2044,7 @@ _cgfiles_mode: list = [None]   # en el gate: protect.slice_writer de la configur
 
 def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str | None = None) -> dict[int, int]:
     """{inodo: rol} de los ficheros de control (kill, freeze, procs, threads) de los cgroups de Arx (también los de
-    dentro) y de kill/freeze de system.slice, que los contiene a todos. rc12: el gate lo pide cada 2 s con la
+    dentro) y de kill/freeze de su slice, que los contiene a todos. rc12: el gate lo pide cada 2 s con la
     autoprotección puesta; los mismos cgroups (sin nada dentro) no se recorren otra vez antes de CGFILES_EVERY_S."""
     now = time.monotonic() if now is None else now
     writer_mode = _cgfiles_mode[0] if writer_mode is None else writer_mode
@@ -2015,45 +2068,64 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     from arx.modules import bpflsm
     out: dict[int, int] = {}
     seen: list[str] = []
-    with _cg_view(root) as (r, base, real):
-        if r is None:
-            _cgfiles_view.update(units=(), verified=False, real=real, why=_cgroot.get("why") or "no cgroup2 root")
-            return out
-        for unit, role in PROTECTED_UNITS:
-            for dirpath, files in r.walk(_rel(base, unit)):
-                try:   # L3-6: el directorio (crear dentro un subcgroup lo niega el núcleo, mkdir_program)
-                    out[r.stat(dirpath).st_ino] = role
+    verified = True
+    why = None
+    by_root: dict[str, list] = {}
+    for unit, role in PROTECTED_UNITS:      # S1: cada unidad, en el slice en que está (el suyo, o aún system.slice)
+        by_root.setdefault(_unit_root(unit, root), []).append((unit, role))
+    for where in sorted(by_root, key=lambda w: w != root):
+        with _cg_view(where) as (r, base, real):
+            if r is None:
+                _cgfiles_view.update(units=(), verified=False, real=real, why=_cgroot.get("why") or "no cgroup2 root")
+                return {}
+            for unit, role in by_root[where]:
+                for dirpath, files in r.walk(_rel(base, unit)):
+                    try:   # L3-6: el directorio (crear dentro un subcgroup lo niega el núcleo, mkdir_program)
+                        out[r.stat(dirpath).st_ino] = role
+                    except OSError:
+                        continue
+                    if dirpath == _rel(base, unit):
+                        seen.append(unit)
+                    for name in bpflsm.CG_FILES:
+                        if name in files:
+                            try:   # los topes, con su propio papel: pid 1 solo cuando puede con Arx (bpflsm)
+                                out[r.stat(_rel(dirpath, name)).st_ino] = \
+                                    bpflsm.ROLE_LIMITS if name in bpflsm.CG_ATTR_FILES else role
+                            except OSError:
+                                continue
+            for name in ("cgroup.kill", "cgroup.freeze"):
+                try:
+                    out.setdefault(r.stat(_rel(base, name)).st_ino, bpflsm.ROLE_GUARD)
                 except OSError:
                     continue
-                if dirpath == _rel(base, unit):
-                    seen.append(unit)
-                for name in bpflsm.CG_FILES:
-                    if name in files:
-                        try:   # los topes, con su propio papel: pid 1 solo cuando puede con Arx (bpflsm)
-                            out[r.stat(_rel(dirpath, name)).st_ino] = \
-                                bpflsm.ROLE_LIMITS if name in bpflsm.CG_ATTR_FILES else role
-                        except OSError:
-                            continue
-        for name in ("cgroup.kill", "cgroup.freeze"):
-            try:
-                out.setdefault(r.stat(_rel(base, name)).st_ino, bpflsm.ROLE_GUARD)
-            except OSError:
-                continue
-        _cgfiles_view.update(units=tuple(seen), verified=r.checkable(), real=real, why=None)
-        _cg_caps_above(r, base, out, writer_mode)
+            verified = verified and r.checkable()
+            why = why or getattr(r, "clone_why", None)
+            _cg_caps_above(r, base, out, writer_mode, own=where == CGROUP)
+    _cgfiles_view.update(units=tuple(seen), verified=verified, real=real, why=why)
     return out
 
 
-def _cg_caps_above(r, base: str, out: dict, writer_mode: str | None) -> None:
+def _cg_caps_above(r, base: str, out: dict, writer_mode: str | None, own: bool = True) -> None:
     from arx.modules import bpflsm
-    # revisión R6c: los topes de system.slice (y de los cgroups de encima, mientras sean del sistema de ficheros de
-    # cgroups) también limitan al guardián: con su propio rol (ROLE_SLICE_LIMITS), que pid 1 escribe siempre (el
-    # administrador los cambia por systemd); el guardián y el gate también; nadie más
-    # con kubelet (driver cgroupfs) escribiendo la reserva del sistema en system.slice, memory.max y pids.max no: lo que
+    # S1: el slice de Arx es de Arx: sus topes llevan ROLE_LIMITS, como los de sus unidades (pid 1 solo con la ventana,
+    # en un apagado o con el guardián colgado). Encima solo queda la raíz, sin topes.
+    # revisión R6c (una unidad que aún corre en system.slice): los topes de system.slice (y de los cgroups de encima,
+    # mientras sean del sistema de ficheros de cgroups) también la limitan: con su propio rol (ROLE_SLICE_LIMITS), que
+    # pid 1 escribe siempre (el administrador los cambia por systemd); el guardián y el gate también; nadie más. Con
+    # kubelet (driver cgroupfs) escribiendo la reserva del sistema en system.slice, memory.max y pids.max no: lo que
     # kubelet escribe es legítimo y estable, y el núcleo se lo negaría (vitals.slice_writer; se avisa sin reponer y lo
     # dice arx doctor). memory.high y memory.swap.max, siempre
-    skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer(mode=writer_mode) else set()
     d = base
+    if own and base:
+        for name in bpflsm.CG_ATTR_FILES:
+            try:
+                out.setdefault(r.stat(_rel(d, name)).st_ino, bpflsm.ROLE_LIMITS)
+            except OSError:
+                continue
+        d = d.rpartition("/")[0]
+        if not d:
+            return
+    skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer(mode=writer_mode) else set()
     while r.exists(_rel(d, "cgroup.controllers")):
         for name in (n for n in bpflsm.CG_ATTR_FILES if n not in skip):
             try:
@@ -2066,7 +2138,7 @@ def _cg_caps_above(r, base: str, out: dict, writer_mode: str | None) -> None:
 
 
 def cg_mount_points() -> dict[int, int]:
-    """cgvista (M1, pieza 3): lo de más sobre lo que no se monta: la raíz de cgroup2 y system.slice (con el papel que
+    """cgvista (M1, pieza 3): lo de más sobre lo que no se monta: la raíz de cgroup2 y el slice de Arx (con el papel que
     pid 1 pasa siempre, ROLE_SLICE_LIMITS; no van en `files`, ver bpflsm.mount_program)."""
     from arx.modules import bpflsm
     out: dict[int, int] = {}
@@ -2188,7 +2260,7 @@ def _cgroup_tree(unit: str, root: str = CGROUP) -> dict[str, list[int]]:
     cgroup.threads que no son de ninguno de ellos (verificación final N3: en un subgrupo «threaded» van hilos sueltos).
     cgvista: se lee desde la raíz, sin cruzar montajes; las claves siguen siendo rutas (las de verdad)."""
     out: dict[str, list[int]] = {}
-    with _cg_view(root) as (r, base, _real):
+    with _cg_view(_unit_root(unit, root)) as (r, base, _real):
         if r is None:
             return out
         stack = [_rel(base, unit)]
@@ -4084,9 +4156,9 @@ class Keeper:
                     bpflsm.ROLE_WATCH: "arx-dnsearly.service"}.get(role)
             if unit is None:
                 continue
-            cg, want = _proc_cgroup(pid), _unit_cgroup(unit)
+            cg = _proc_cgroup(pid)
             key = ("moved", pid, cg)
-            if cg is not None and cg != want and key not in told:
+            if cg is not None and not in_unit_cgroup(cg, unit) and key not in told:
                 told.add(key)
                 with self.lock:
                     self.events.append({"at": time.time(), "action": "self_moved_cgroup", "unit": unit, "pid": pid,
@@ -5169,21 +5241,257 @@ class Keeper:
         from arx.modules import kshield
         try:
             v = kshield.valuable_settings(config.load_config())
-            kc.set_valuable(v["trees"], v["budget"], v["window_s"])
+            now = time.time()
+            accept = set(self.__dict__.get("_vt_accept") or ())   # lo que una cuenta aceptó con su orden
+            learner = self._vlearner()
+            keys = kc.valuable_tree_keys() if hasattr(kc, "valuable_tree_keys") else {}
+            budgets, actors = learner.plan(v["trees"], v.get("budgets") or {}, v["budget"], keys)
+            self._vt_cfg = (list(v["trees"]), dict(v.get("budgets") or {}), int(v["budget"]), int(v["window_s"]))
+            kc.set_valuable(v["trees"], v["budget"], v["window_s"], accept=accept, budgets=budgets,
+                            actor_budgets=actors, names=v.get("names") or {}, roots=learner.state.get("roots") or {})
+            released = kc.valuable_released() if hasattr(kc, "valuable_released") else []
+            self._vt_released_last = [tree for tree, _key in released]
+            for tree, key in released:
+                self._event("valuable_tree_released", tree=tree, key=key,
+                            account=(self.__dict__.get("_vt_accept_by") or {}).get(tree))
+            self._vt_accept = set()
+            told = self.__dict__.setdefault("_vt_lost_told", set())
+            for tree, key in (kc.valuable_unresolved() if hasattr(kc, "valuable_unresolved") else []):
+                if ("unresolved", tree, key) not in told:   # de btrfs sin su subvolumen: no se carga, se dice
+                    told.add(("unresolved", tree, key))
+                    self._event("valuable_tree_unresolved", tree=tree, key=key)
+            blind = sorted(kc.valuable_btrfs_blind()) if hasattr(kc, "valuable_btrfs_blind") else []
+            if blind and ("blind", tuple(blind)) not in told:
+                told.add(("blind", tuple(blind)))
+                self._event("valuable_btrfs_blind", trees=blind)
+            if hasattr(kc, "valuable_set_cgdeep"):   # cuenta el servicio o el pod, no el slice que los agrupa
+                kc.valuable_set_cgdeep(kshield.deep_levels())
+            if hasattr(kc, "valuable_tree_keys"):
+                learner.set_roots(kc.valuable_tree_keys())
+            if hasattr(kc, "valuable_set_self"):   # el gate: el único que reanuda antes de tiempo lo detenido
+                kc.valuable_set_self(os.getpid(), kshield.start_ticks(os.getpid()) or 0)
+            self._vt_resume_load()
+            self._vlearn_seal(learner, now)
+            vb = getattr(kc, "valuable", None)
+            for tree, key in (getattr(vb, "lost", None) or {}).items():   # la ruta ya no lleva a su carpeta: se dice
+                if (tree, key) not in told:
+                    told.add((tree, key))
+                    with self.lock:
+                        self.events.append({"at": now, "action": "valuable_tree_moved", "tree": tree,
+                                            "key": key.hex() if isinstance(key, bytes) else str(key)})
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._valuable_sync", _err)
             pass
 
+    def _vlearner(self):
+        """El aprendiz de los presupuestos de los árboles valiosos, cargado una vez: lo más prudente del fichero y del
+        registro encadenado (un fichero reescrito o restaurado se dice)."""
+        from arx.modules import vbudget
+        learner = self.__dict__.get("_vlearn")
+        if learner is None:
+            learner, verdict = vbudget.load(vbudget.last_logged())
+            self._vlearn, self._vlearn_at, self._vlearn_sealed = learner, time.monotonic(), 0.0
+            if verdict in ("forged", "rolled_back", "key_lost"):
+                self._event("self_state_tampered", file=vbudget.STATE, what=[verdict], by=None)
+        return learner
+
+    def _vlearn_seal(self, learner, now: float) -> None:
+        """Guarda y sella lo aprendido: ya si cambió lo que decide, y como mucho cada SEAL_EVERY_S mientras aprende."""
+        from arx.modules import vbudget
+        mono = time.monotonic()
+        if not learner.dirty or (not learner.decisive and mono - self.__dict__.get("_vlearn_sealed", 0.0)
+                                 < vbudget.SEAL_EVERY_S):
+            return
+        try:
+            rec = vbudget.save(learner)
+        except Exception as _err:  # noqa: BLE001 - sin guardar ahora, se vuelve a intentar en la siguiente
+            vitals.swallowed("selfprotect.Keeper._vlearn_seal", _err)
+            return
+        self._vlearn_sealed = mono
+        self._event("valuable_budget_sealed", **rec)
+
+    def _valuable_learn(self, kc) -> None:
+        """Cada LEARN_READ_S, si algún árbol aprende: las ventanas acabadas, al aprendiz."""
+        cfg = self.__dict__.get("_vt_cfg")
+        learner = self.__dict__.get("_vlearn")
+        mono = time.monotonic()
+        if cfg is None or learner is None or mono - self.__dict__.get("_vlearn_read", 0.0) < LEARN_READ_S:
+            return
+        trees, explicit, floor, window_s = cfg
+        dt = mono - self.__dict__.get("_vlearn_read", mono)
+        self._vlearn_read = mono
+        if not any((learner.state["trees"].get(t) or {}).get("phase") == "learning"
+                   for t in trees if t not in explicit):
+            return
+        done = kc.valuable_windows_done() if hasattr(kc, "valuable_windows_done") else {}
+        evs = learner.observe(done, dt, trees, explicit, floor, int(window_s) * 1_000_000_000)
+        now = time.time()
+        for e in evs:
+            if e.get("uid") is not None:
+                e["user"] = _user(e["uid"])
+            self._event(e.pop("action"), **e)
+        if any(e.get("budgets") is not None for e in evs):
+            self._valuable_sync(kc)   # lo fijado, al núcleo ya
+        self._vlearn_seal(learner, now)
+
+    def _vt_resume_load(self) -> None:
+        """Una vez por gate: lo que dejó detenido un gate anterior de este arranque, para reanudarlo a su hora."""
+        if self.__dict__.get("_vt_resume") is not None:
+            return
+        from arx.modules import vbudget
+        d = config.read_json(config.state_dir() / STOPPED_STATE, {}) or {}
+        items = d.get("items") if isinstance(d, dict) and d.get("boot") == vbudget._now_boot() else []
+        self._vt_resume = {}
+        for it in items or []:
+            try:
+                pid, birth, until = (int(x) for x in it)
+            except (TypeError, ValueError):
+                continue
+            self._vt_resume[(pid, birth)] = until
+
+    def _vt_resume_add(self, pid: int, birth: int, until: int) -> None:
+        self._vt_resume_load()
+        if self._vt_resume.get((pid, birth)) != until:
+            self._vt_resume[(pid, birth)] = until
+            self._vt_resume_save()
+
+    def _vt_resume_save(self) -> None:
+        from arx.modules import vbudget
+        config.write_json(config.state_dir() / STOPPED_STATE,
+                          {"boot": vbudget._now_boot(),
+                           "items": [[p, b_, u] for (p, b_), u in sorted(self._vt_resume.items())]})
+
+    def _vt_resume_due(self, now_ns: int | None = None) -> None:
+        """SIGCONT (pidfd, con su nacimiento) a lo detenido cuya ventana acabó; lo que ya no está, se olvida."""
+        from arx.modules import kshield
+        self._vt_resume_load()
+        now_ns = time.monotonic_ns() if now_ns is None else now_ns
+        due = [(k, u) for k, u in self._vt_resume.items() if u <= now_ns]
+        if not due:
+            return
+        for (pid, birth), _u in due:
+            if kshield.resume_stopped(pid, birth):
+                self._event("valuable_resumed", pid=pid)
+            self._vt_resume.pop((pid, birth), None)
+        self._vt_resume_save()
+
+    def _valuable_window_closed(self, kc, closed: list[dict]) -> None:
+        """Lo que tocó cada sesión con su ventana abierta, al cerrarse: un aviso informativo por árbol."""
+        for w in closed:
+            try:
+                used = kc.valuable_window_used(w["loginuid"], w["ses"]) if hasattr(kc, "valuable_window_used") else {}
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("selfprotect.Keeper._valuable_window_closed", _err)
+                continue
+            for tree, n in sorted(used.items()):
+                if n > 0:
+                    self._event("valuable_window_used", tree=tree, n=int(n), account=w.get("account"),
+                                loginuid=w.get("loginuid"), since=w.get("since"))
+
     def _valuable_tick(self, kc) -> None:
         try:
+            self._valuable_learn(kc)
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
+        try:
             got = kc.valuable_attempts()
+            dirs = kc.valuable_dir_attempts() if hasattr(kc, "valuable_dir_attempts") else []
+            stops = kc.valuable_stops() if hasattr(kc, "valuable_stops") else []
+            self._valuable_windows(kc)
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
             return
-        if got:
+        for st in stops:   # lo detenido se reanuda al acabar su ventana (lo matado o negado, no)
+            if st.get("sig") == 19 and st.get("birth") and st.get("until"):
+                self._vt_resume_add(int(st["pid"]), int(st["birth"]), int(st["until"]))
+        try:
+            self._vt_resume_due()
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
+        if got or dirs or stops:
             with self.lock:
                 self.events += [{"at": time.time(), "action": "valuable_brake", **a, "user": _user(a["uid"])}
                                 for a in got]
+                self.events += [self._valuable_dir_event(a) for a in dirs]
+                self.events += [{"at": time.time(), "action": "valuable_stopped", **a, "user": _user(a["uid"]),
+                                 **({"started": _started(a["birth"])} if a.get("birth") else {})} for a in stops]
+
+    def _valuable_dir_event(self, a: dict, now: float | None = None) -> dict:
+        """Lo apuntado en vdir, para el aviso: la persona (la cuenta de Arx de una ventana suya, o quien entró), y si al
+        negarlo tenía una ventana abierta en otra sesión («elsewhere») o ya cerrada («closed»). Pasado el tope de
+        avisos por cuenta, árbol y hora, «capped»."""
+        from arx.modules import kshield
+        now = time.time() if now is None else now
+        ev = {"at": now, "action": "valuable_dir", **a, "user": _user(a["uid"])}
+        lu = a.get("loginuid")
+        mine = [w for w in list(getattr(self, "windows", []) or []) if lu is not None and w.get("loginuid") == lu]
+        open_ = [w for w in mine if float(w.get("until") or 0) > now]
+        if open_ or mine:
+            w = max(open_ or mine, key=lambda x: float(x.get("since") or 0))
+            ev["person"] = w.get("account") or _user(lu)
+            if a.get("refused"):
+                ev["window"], ev["window_since"] = ("elsewhere" if open_ else "closed"), int(float(w.get("since") or 0))
+        elif lu is not None:
+            ev["person"] = _user(lu)
+        if a.get("refused"):   # el tope: avisos distintos por cuenta, persona, árbol y hora
+            told = self.__dict__.setdefault("_vdir_told", {})
+            hour = int(now) // 3600
+            for old in [x for x in told if x[3] < hour - 1]:
+                told.pop(old, None)
+            seen = told.setdefault((a["uid"], lu, a.get("tree"), hour), set())
+            alert = (ev.get("window"), ev.get("window_since"))
+            if alert not in seen and len(seen) >= kshield.VT_DIR_ALERTS_MAX:
+                ev["capped"] = True
+            else:
+                seen.add(alert)
+        return ev
+
+    def _valuable_windows(self, kc=None) -> None:
+        """Las ventanas abiertas con una cuenta (su sesión: loginuid y sesión de auditoría), al freno de los árboles
+        valiosos: desde esa sesión un directorio puede salir de un árbol (cuenta uno y se avisa)."""
+        kc = kc if kc is not None else getattr(self, "kc", None)
+        if kc is None or not hasattr(kc, "set_valuable_windows"):
+            return
+        now = time.time()
+        for w in list(self.windows):   # la sesión que la abrió ya acabó: lo que quede de ella no la hereda
+            if float(w.get("until") or 0) > now and not _session_alive(w):
+                self._window_session_ended(w, now)
+        mw = self.__dict__.get("mod_window")
+        if mw and self.mod_unlocked_until > now and not _session_alive(mw):   # la de módulos, igual
+            self.mod_unlocked_until = now
+            self.mod_window = self._mod_unlocked_by = None
+            self._sync_modules()
+        open_ = [w for w in list(self.windows) if w.get("loginuid") is not None and w.get("ses") is not None
+                 and float(w.get("until") or 0) > now]
+        kc.set_valuable_windows([(w["loginuid"], w["ses"], float(w["until"])) for w in open_])
+        was = self.__dict__.get("_vt_open", {})
+        cur = {(w["loginuid"], w["ses"]): w for w in open_}
+        self._vt_open = cur
+        closed = [w for k, w in was.items() if k not in cur]
+        if closed:
+            self._valuable_window_closed(kc, closed)
+
+    def _window_session_ended(self, w: dict, now: float) -> None:
+        """La sesión que abrió una ventana de cuenta acabó: la ventana acaba con ella, para el freno, para opwrites (su
+        reloj desde el arranque) y, si es la abierta ahora, para todo el gate."""
+        from arx.modules import opwrites
+        current = abs(float(w.get("until") or 0) - float(self.unlocked_until or 0)) < 1e-6 and self.unlocked_until > now
+        w["until"] = now
+        if isinstance(w.get("b_until"), (int, float)):
+            w["b_until"] = min(w["b_until"], opwrites.boot_now())
+        if not current:
+            return
+        self.unlocked_until = now
+        if (hook := getattr(self, "on_window", None)) is not None:
+            try:
+                hook()
+            except Exception as _err:  # noqa: BLE001 - se cierra igual
+                vitals.swallowed("selfprotect.Keeper._window_session_ended", _err)
+        if getattr(self, "sg", None) is not None:
+            self.sg.unlock(0)
+        with self.lock:
+            self.events.append({"at": now, "action": "self_lock", "peer": None, "until": now,
+                                "account": w.get("account"), "why": "session"})
 
     def _classify_root(self, kc) -> None:
         """Revisión de L1 (punto 5b): una vez por armado sin continuidad, el root que ya corría y no se explica."""
@@ -6125,6 +6433,8 @@ class Keeper:
             reply = self._permit_check(str(req.get("what") or ""), req.get("to"), pid)
         elif op == "trust" and has_accounts:
             reply = self._trust(req, pid)
+        elif op == "tree_accept" and has_accounts:
+            reply = self._tree_accept(req, pid)
         elif op == "secrets_state":
             return {"totp_wait": self.totp_wait, "why": self.totp_wait_why, "started": self.started,
                     "accounts": _accounts_print(self.accts),
@@ -6478,9 +6788,18 @@ class Keeper:
             if activated:
                 self.accts = {**self.accts, "accounts": {**self.accts["accounts"], name: {**a, "status": "active"}}}
                 self._accts_vouched = True
+        saved = self._persist_auth(now=resting or activated)
+        if activated and not saved:
+            # sin poder sellarla, la activación no se queda solo en memoria: se deshace (la cuenta sigue «pendiente»
+            # en lo que el gate tiene; la activa el anuncio de quien la escribe en accounts.json, cuando se pueda)
+            with self.state_lock:
+                cur = (self.accts.get("accounts") or {}).get(name)
+                if isinstance(cur, dict) and cur.get("status") == "active":
+                    self.accts = {**self.accts, "accounts": {**self.accts["accounts"], name: {**cur, "status": "pending"}}}
+            activated = False
         if activated:
             self._event("self_account_activated", peer=pid, account=name, channel=channel)
-        if not self._persist_auth(now=resting or activated) and resting:
+        if not saved and resting:
             with self.state_lock:
                 self.grants.pop(token, None)
             return {"ok": False, "why": self._rest_why(), "wait": 0}
@@ -8186,6 +8505,32 @@ class Keeper:
         self._event("self_gate_trusted", account=g["account"])
         return {"ok": True}
 
+    def _tree_accept(self, req: dict, pid) -> dict:
+        """`arx protect tree-accept <árbol>`: una cuenta con «configure» (su clave, y su firma si tiene llave) acepta la
+        carpeta que la ruta de un árbol valioso da ahora; la de antes deja de protegerse (y se avisa)."""
+        from arx import accounts
+        from arx.modules import kshield
+        asked = str(req.get("tree") or "")[:4096]
+        g = self._grant(req.get("grant"), pid, use="tree_accept")
+        if not g or not g["full"] or g["perm"] != "configure" or g["op"] != accounts._slug(f"protect tree-accept {asked}"):
+            self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None,
+                        account=(g or {}).get("account"), channel="local", why="grant", perm="configure")
+            return {"ok": False, "why": "grant"}
+        v = kshield.valuable_settings(config.load_config())   # la ruta como se escriba: la del árbol configurado
+        norm = os.path.normpath(asked) if asked.startswith("/") else None
+        real = next((r for r, name in (v.get("names") or {}).items() if norm in (os.path.normpath(name), r)), None)
+        if norm is None or real is None or real not in v["trees"]:
+            return {"ok": False, "why": "not_tree"}
+        name = (v.get("names") or {}).get(real, real)
+        self.__dict__.setdefault("_vt_accept", set()).add(name)
+        self.__dict__.setdefault("_vt_accept_by", {})[real] = g["account"]
+        self._vt_released_last = []
+        if getattr(self, "kc", None) is not None:
+            self._valuable_sync(self.kc)
+        if real not in (self.__dict__.get("_vt_released_last") or []):
+            return {"ok": False, "why": "nothing", "tree": name}
+        return {"ok": True, "tree": name}
+
     def _vouchers(self) -> dict:
         """{cuenta: huellas de sus credenciales} de las cuentas en uso que gobiernan las cuentas (superadmin y admins:
         las que pueden responder del gate). El guardián las recuerda mientras se fía del gate (verificación final N2)."""
@@ -8490,6 +8835,10 @@ class Keeper:
                 minutes = 10
             self.mod_unlocked_until = time.time() + 60 * minutes
             self._mod_unlocked_by = name           # rev-gatepin15: quién la abrió (_revoke_with)
+            ident = _session_of(pid, self._peer_pidfd_of(pid) if hasattr(self, "_peer_pidfd_of") else None)
+            # la de módulos, por la sesión que la abrió (como las de cuenta): acaba con ella
+            self.mod_window = {"account": name, "loginuid": ident[0], "ses": ident[1],
+                               **_session_anchor(pid, ident[1])} if ident else None
             self._sync_modules()
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_modules_unlock", "peer": pid,
@@ -8533,6 +8882,7 @@ class Keeper:
             minutes = 10
         self.mod_unlocked_until = time.time() + 60 * minutes
         self._mod_unlocked_by = None             # rev-gatepin16 (N1): por palabra, de ninguna cuenta
+        self.mod_window = None   # con la palabra no hay sesión de cuenta que la cierre
         self._sync_modules()
         with self.lock:
             self.events.append({"at": time.time(), "action": "self_modules_unlock", "peer": pid,
@@ -8556,7 +8906,12 @@ class Keeper:
             # revisión global (B101-6): también por el reloj desde el arranque (b_*), que no salta con la hora
             self.windows = (self.windows + [{"account": account, "loginuid": ident[0], "ses": ident[1], "since": now,
                                              "until": until, "b_since": nb,
-                                             "b_until": nb + max(0.0, until - now)}])[-WINDOWS_KEPT:]
+                                             "b_until": nb + max(0.0, until - now),
+                                             **_session_anchor(pid, ident[1])}])[-WINDOWS_KEPT:]
+        try:
+            self._valuable_windows()
+        except Exception as _err:  # noqa: BLE001 - la ventana se abre igual
+            vitals.swallowed("selfprotect.Keeper._unlock_until", _err)
         if (hook := getattr(self, "on_window", None)) is not None:
             try:
                 hook()   # el gate marca (o deja de marcar) antes de que la ventana se dé por abierta (o cerrada)
@@ -8690,11 +9045,22 @@ def close_together(work: list, clock=None, timeout: float = 10.0) -> None:
         t.join(max(0.0, end - time.monotonic()))
 
 
+def _started(birth_ns) -> float | None:
+    """La hora en que empezó un proceso, de su nacimiento (ns desde el arranque, con lo suspendido)."""
+    try:
+        return time.time() - (time.clock_gettime(time.CLOCK_BOOTTIME) - int(birth_ns) / 1e9)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
 def _user(uid) -> str | None:
     import pwd
     try:
+        if uid is not None and int(uid) & 0x80000000 and int(uid) != 0xFFFFFFFF:   # (kshield.WHO_KTHREAD)
+            from arx.modules import kshield
+            return kshield.account_label(uid)
         return pwd.getpwuid(int(uid)).pw_name if uid is not None else None
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, OverflowError):
         return None
 
 
@@ -8739,9 +9105,11 @@ def arx_bpf_ids() -> set[int]:
         return set()
 
 
-def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool:
+def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool | str:
     """Antes de reiniciar el gate: ¿tiene ya (sellado) lo que hay en accounts.json? Con tope. True sin cuentas, sin gate
-    que conteste (nada que perder en él) o cuando coincide."""
+    que conteste (nada que perder en él) o cuando coincide. «ahead»: el gate va por delante (tiene activa una cuenta
+    cuyo código ya comprobó y que accounts.json aún dice pendiente: la orden que la activaba no llegó a escribirlo):
+    reiniciarlo no pierde nada."""
     from arx import accounts
     if not accounts.exist():
         return True
@@ -8753,8 +9121,14 @@ def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool:
         if "accounts_body" not in st:
             return True                  # un gate de antes, que no lo dice: como hasta ahora
         try:
-            if st.get("accounts_body") == accounts.body_print(accounts.snapshot()):
+            snap = accounts.snapshot()
+            if st.get("accounts_body") == accounts.body_print(snap):
                 return True
+            flipped = {n: {**a, "status": "active"} if isinstance(a, dict) and a.get("status") == "pending" else a
+                       for n, a in (snap.get("accounts") or {}).items()}
+            if flipped != snap.get("accounts") and \
+                    st.get("accounts_body") == accounts.body_print({**snap, "accounts": flipped}):
+                return "ahead"
         except Exception as _err:  # noqa: BLE001 - sin poder leer las cuentas: no se reinicia a ciegas
             vitals.swallowed("selfprotect.gate_holds_accounts", _err)
         if time.monotonic() >= deadline:
@@ -8778,6 +9152,98 @@ def _peer_pid(c: socket.socket) -> int | None:
 
 
 WINDOWS_KEPT = 16          # B101: las ventanas de cuenta que se recuerdan, con su sesión
+LEARN_READ_S = 10.0        # cada cuánto se leen las ventanas acabadas de los árboles que aprenden
+STOPPED_STATE = "valuable-stopped.json"   # lo que el freno detuvo y el gate reanuda al acabar su ventana
+LOGIND_SESSIONS = "/run/systemd/sessions"
+
+
+ELEVATORS = ("sudo", "sudo-rs", "su", "doas", "run0", "pkexec")   # lo que abre una sesión de terminal para su orden
+
+
+def _session_anchor(pid, ses) -> dict:
+    """Lo que dice si la sesión de una ventana sigue: quien encabeza la sesión de terminal de quien la pidió (pid y su
+    arranque), sin contar la que sudo abre para su orden: el shell de esa terminal (en tmux, el de su panel), de esa
+    misma sesión de auditoría. Sin él, su sesión de logind (la que lleva AUDIT=ses). {} si no se sabe."""
+    cur = pid
+    for _ in range(16):
+        sid = _sid(cur) if isinstance(cur, int) and cur > 1 else None
+        if not sid or sid <= 1 or _audit_ses(sid) != ses:
+            break
+        if (_comm(sid) or "") not in ELEVATORS:
+            start = _start_time(sid)
+            if start is not None:
+                return {"anchor": [sid, start]}
+            break
+        cur = _ppid(sid)
+    try:
+        for name in sorted(os.listdir(LOGIND_SESSIONS)):
+            fields = _kv_file(os.path.join(LOGIND_SESSIONS, name))
+            if fields.get("AUDIT") == str(ses):
+                return {"logind": name}
+    except OSError:
+        pass
+    return {}
+
+
+def _session_alive(w: dict) -> bool:
+    """¿Sigue la sesión que abrió la ventana? Con quien la encabeza, mientras ese proceso viva (aunque su sesión de
+    logind se esté cerrando: tmux); sin él, mientras su sesión de logind no se cierre. Sin nada con que saberlo (una
+    ventana de antes), sí."""
+    a = w.get("anchor")
+    if isinstance(a, list) and len(a) == 2 and isinstance(a[0], int):
+        return _start_time(a[0]) == a[1]
+    if w.get("logind"):
+        fields = _kv_file(os.path.join(LOGIND_SESSIONS, str(w["logind"])))
+        return bool(fields) and fields.get("STATE") not in ("closing",)
+    return True
+
+
+def _kv_file(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            return {k: v for k, _, v in (line.rstrip("\n").partition("=") for line in f) if k}
+    except OSError:
+        return {}
+
+
+def _audit_ses(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/sessionid", encoding="ascii", newline="\n") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _stat_fields(pid: int) -> list[str] | None:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
+            return f.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+
+
+def _ppid(pid: int) -> int | None:
+    st = _stat_fields(pid)
+    try:
+        return int(st[1]) if st else None
+    except (ValueError, IndexError):
+        return None
+
+
+def _sid(pid: int) -> int | None:
+    st = _stat_fields(pid)
+    try:
+        return int(st[3]) if st else None
+    except (ValueError, IndexError):
+        return None
+
+
+def _start_time(pid: int | None) -> int | None:
+    st = _stat_fields(pid) if isinstance(pid, int) else None
+    try:
+        return int(st[19]) if st else None
+    except (ValueError, IndexError):
+        return None
 
 
 def _peer_pidfd(c: socket.socket, pid) -> int | None:
@@ -9377,7 +9843,7 @@ def _unit_state(unit: str) -> str | None:
 
 def _unit_procs(unit: str) -> bool:
     """¿Queda algún proceso en el cgroup de la unidad? (uno que negó su parada sigue ahí aunque systemd la dé por caída)"""
-    for root in (CGROUP, f"{CGROUP_ROOT}/systemd/system.slice"):
+    for root in (CGROUP, LEGACY_CGROUP, f"{CGROUP_ROOT}/systemd/{ARX_SLICE}", f"{CGROUP_ROOT}/systemd/system.slice"):
         try:
             with open(f"{root}/{unit}/cgroup.procs", encoding="ascii", newline="\n") as f:
                 if f.read(64).split():
@@ -10732,7 +11198,7 @@ def _unit_limit(target, root: str | None = None) -> str | None:
 
 
 def _slice_thaw(target, root: str = CGROUP) -> str | None:
-    """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (system.slice…) y systemd no lo está congelando
+    """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (arx.slice) y systemd no lo está congelando
     (FreezerState «running»)? Entonces lo que pid 1 escribía era el descongelado de cada arranque de un servicio: el
     nombre del slice. None si no (un intento de congelar sigue siendo crítico)."""
     if not isinstance(target, int):
@@ -10856,7 +11322,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"self_secrets_read|{e.get('exe')}|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _slice_thaw(e.get("target")):
             # systemd (desde la 25x) descongela el slice de encima cada vez que arranca un servicio: escribe 0 en su
-            # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar system.slice congela a Arx) y systemd
+            # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar arx.slice congela a Arx) y systemd
             # lo apunta en su diario («Failed to thaw slice»), pero no es un intento de congelar: dicho una vez al día
             out.append({"sev": "info", "kind": "self_tamper",
                         "detail": tr("systemd thaws {slice} every time it starts a service; the kernel holds that write "
@@ -10973,13 +11439,12 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("starving the gate of memory or tasks makes it look hung so that systemd stops it: "
                                   "look at who changed its unit (systemctl set-property, a drop-in)"),
                         "fp_key": f"self_tamper|gate_limits|{int(float(e.get('at') or 0)) // 3600}"})
-        elif a == "self_slice_limits_restored":   # el gate repuso los topes del slice de encima
+        elif a == "self_slice_limits_restored":   # el gate quitó los topes puestos al slice de Arx
             what = ", ".join(str(x) for x in (e.get("what") or []))[:200]
             out.append({"sev": "crit", "kind": "self_tamper",
-                        "detail": tr("the limits of the slice above Arx's units were below what Arx needs ({what}): put "
-                                     "back", what=what),
-                        "why": tr("a lower limit on the slice above (systemctl set-property system.slice) slows Arx "
-                                  "down as much as one on its own unit: look at who changed it"),
+                        "detail": tr("someone put limits on Arx's slice ({what}): taken off", what=what),
+                        "why": tr("a limit on Arx's slice (systemctl set-property arx.slice) slows Arx down as much as one "
+                                  "on its own unit: look at who changed it"),
                         "fp_key": f"self_tamper|slice_limits|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_unit_limits_ignored":   # topes guardados por debajo del mínimo de su unidad: no se toman
             out.append({"sev": "high", "kind": "self_tamper",
@@ -11256,6 +11721,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("only Arx tells systemd its main process. Find and stop that process"),
                         "target": {"pid": e.get("pid")},
                         "fp_key": f"self_tamper|forged|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_cgroup_view" and str(e.get("why") or "").startswith("open_tree"):   # H1: sin su copia
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's gate cannot take its own copy of the cgroup tree ({why}): it keeps "
+                                     "protecting what it protected before and takes nothing away",
+                                     why=e.get("why")),
+                        "why": tr("without that copy, what is mounted under /sys/fs/cgroup in its mount namespace "
+                                  "would hide what is under it. Look at:  sudo arx doctor"),
+                        "fp_key": f"self_tamper|cgview|open_tree|{e.get('why')}"})
         elif a == "self_cgroup_view":   # cgvista (M1)
             what = ", ".join(e.get("missing") or []) or (tr("the view cannot be checked without crossing mounts")
                                                          if not e.get("verified") else "—")
@@ -11511,6 +11984,9 @@ def register(sub) -> None:
     pu = s.add_parser("unlock", help=tr("open it for a while, to stop or restart Arx (asks for your word)"))
     pu.add_argument("--minutes", type=int, default=5)
     s.add_parser("lock", help=tr("close the window now"))
+    ta = s.add_parser("tree-accept", help=tr("take the folder a valuable tree's path leads to now, and stop protecting "
+                                             "the one from before (an account with configure)"))
+    ta.add_argument("tree")
     s.add_parser("adopt", help=tr("make yours what was changed by hand in Arx's files (an account with configure)"))
     s.add_parser("revert", help=tr("put back what Arx's gate holds in the files that were changed by hand (an account "
                                    "with configure)"))
@@ -11533,7 +12009,7 @@ def _cgroup_limits(unit: str) -> dict:
     out = {}
     for prop, name in LIMIT_PROPS.items():
         try:
-            with open(os.path.join(CGROUP, unit, name), encoding="ascii", newline="\n") as f:
+            with open(os.path.join(_unit_root(unit), unit, name), encoding="ascii", newline="\n") as f:
                 out[prop] = f.read().strip()
         except OSError:
             continue
@@ -11561,7 +12037,7 @@ def _wait_limits(unit: str, props: dict, timeout: float = LIMITS_APPLY_S) -> boo
         now = {}
         for name in want:
             try:
-                with open(os.path.join(CGROUP, unit, name), encoding="ascii", newline="\n") as f:
+                with open(os.path.join(_unit_root(unit), unit, name), encoding="ascii", newline="\n") as f:
                     now[name] = f.read().strip()
             except OSError:
                 now[name] = None
@@ -11727,6 +12203,27 @@ def modules_cmd(cfg: dict, args) -> int:
     config.save_config(cfg)
     print(tr("✓ {k}: {v}.", k=key, v=val) + (tr(" «Only signed» stays on until the next boot.") if act == "signed" and
                                           modguard.sig_enforced() else ""))
+    return 0
+
+
+def tree_accept_cmd(tree: str) -> int:
+    """`arx protect tree-accept <árbol>`: el árbol toma la carpeta a la que lleva su ruta ahora."""
+    from arx import accounts
+    creds = accounts.authorize_creds("configure", f"protect tree-accept {tree}")
+    if creds is None:
+        return 1
+    r = ask_gate({"op": "tree_accept", "tree": tree, **creds.gate}) or {}
+    if r.get("why") == "not_tree":
+        print(tr("{tree} is not a valuable tree of the configuration (kernel.valuable): nothing changed.", tree=tree))
+        return 1
+    if r.get("why") == "nothing":
+        print(tr("{tree} protects only the folder its path leads to: there was nothing to accept.", tree=tree))
+        return 1
+    if not r.get("ok"):
+        print(tr("The gate did not take it ({why}): nothing changed.", why=r.get("why") or "?"))
+        return 1
+    print(tr("✓ {tree} now protects the folder its path leads to; the one from before is no longer protected (it is "
+             "reported).", tree=tree))
     return 0
 
 
@@ -12121,6 +12618,8 @@ def run(args) -> int:
         return revert_cmd()
     if cmd == "trust":
         return trust_cmd()
+    if cmd == "tree-accept":
+        return tree_accept_cmd(args.tree)
     if cmd == "lock":
         r = ask_gate({"op": "lock"})
         print(tr("✓ Window closed.") if r and r.get("ok") else tr("The gate did not answer."))
@@ -13298,7 +13797,7 @@ def _start_relay(relay: dict) -> str | None:
                         "-p", "RefuseManualStop=yes", "-p", "SendSIGKILL=no", "-p", "TimeoutStopSec=15",
                         # como el gate: fuera de la transacción del apagado (revisión M4)
                         "-p", "DefaultDependencies=no", "-p", "After=local-fs.target sysinit.target",
-                        "-p", "CPUWeight=10000", "-p", "Nice=-10",
+                        "-p", "CPUWeight=10000", "-p", "Nice=-10", f"--slice={ARX_SLICE}",
                         "--description=Arx gate relay (package update)", "--",
                         *shlex.split(cmd), "gate", "relay", *sets, "--pyz-digest", spec,
                         *(["--probe-pids", ",".join(str(x) for x in _probe_pids)] if _probe_pids else [])],
@@ -14056,25 +14555,6 @@ def _keep_unit_files() -> tuple[list[str], list[str]]:
     return fixed, failed
 
 
-SLICE_CONTROL_ROOTS = ("/etc/systemd/system.control", "/run/systemd/system.control")   # los de set-property
-
-
-def arx_floor(accepted: dict | None = None) -> dict:
-    """Lo que necesitan juntas las unidades de Arx en los cgroups de encima: la suma de sus MemoryMax (para memory.high
-    y memory.max) y de sus TasksMax (pids.max), con lo que aceptó una cuenta."""
-    from arx.modules import dnsearly, gate, service
-    accepted = accepted or {}
-    units = [(service.GUARD_LIMITS, "arx.service"), (gate.GATE_LIMITS, "arx-gate.service")]
-    if os.path.exists(dnsearly.UNIT_PATH):
-        units.append((unit_caps(dnsearly.unit_text("/usr/bin/arx")), dnsearly.UNIT))
-    mem = tasks = 0
-    for base, unit in units:
-        d = declared_limits(base, accepted.get(unit))
-        mem += d.get("memory.max") or base.get("memory.max") or 0
-        tasks += d.get("pids.max") or base.get("pids.max") or 0
-    return {"memory.high": mem, "memory.max": mem, "pids.max": tasks}
-
-
 def unit_caps(text: str) -> dict:
     """Los topes que declara el texto de una unidad, como los ficheros del cgroup (None: sin tope)."""
     out = {name: None for name in LIMIT_PROPS.values()}
@@ -14086,7 +14566,7 @@ def unit_caps(text: str) -> dict:
 
 
 def _slices_above(root: str = CGROUP) -> list[str]:
-    """Los cgroups de encima de las unidades de Arx (system.slice y los suyos, sin la raíz)."""
+    """Los cgroups de encima de las unidades de Arx (arx.slice, sin la raíz)."""
     out, d = [], root.rstrip("/")
     while d and d != CGROUP_ROOT and os.path.exists(os.path.join(d, "cgroup.controllers")):
         out.append(d)
@@ -14097,69 +14577,35 @@ def _slices_above(root: str = CGROUP) -> list[str]:
     return out
 
 
-def keep_slices(floor: dict, root: str = CGROUP, control_roots=SLICE_CONTROL_ROOTS) -> tuple[list[str], list[str]]:
-    """Los cgroups de encima de Arx con un tope de memoria o de tareas por debajo de lo que Arx necesita (`floor`): los
-    drop-ins de set-property que lo bajan se quitan, y el fichero se vuelve a escribir con lo que necesita (salvo lo
-    que escribe kubelet, vitals.slice_writer). (drop-ins quitados, topes repuestos «slice/fichero=antes»)."""
-    removed, restored = [], []
-    skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
-    for d in _slices_above(root):
+def keep_slices(root: str = CGROUP) -> list[str]:
+    """S1: el slice de Arx no tiene topes (los de cada unidad bastan): uno puesto desde fuera vuelve a «max». Los
+    drop-ins que lo ponían (set-property) los quita keep_units, como los de las unidades. Lo repuesto,
+    «slice/fichero=antes»."""
+    from arx.modules import bpflsm
+    restored = []
+    for d in _slices_above(root)[:1]:   # el de Arx; encima, la raíz
         name = os.path.basename(d)
-        for croot in control_roots:
-            folder = os.path.join(croot, f"{name}.d")
-            try:
-                files = sorted(os.listdir(folder))
-            except OSError:
-                continue
-            for f in files:
-                path = os.path.join(folder, f)
-                if not f.endswith(".conf") or not _lowers(path, floor):
-                    continue
-                try:
-                    os.unlink(path)
-                    removed.append(path)
-                except OSError:
-                    continue
-        for fname, want in floor.items():
-            if fname in skip or not want:
-                continue
+        for fname in bpflsm.CG_ATTR_FILES:
             path = os.path.join(d, fname)
             try:
                 with open(path, encoding="ascii", newline="\n") as fh:
                     cur = fh.read().strip()
             except OSError:
                 continue
-            if cur == "max" or not cur.isdigit() or int(cur) >= want:
+            if cur in ("", "max"):
                 continue
             try:
                 with open(path, "w", encoding="ascii") as fh:
-                    fh.write(str(want))
+                    fh.write("max")
                 restored.append(f"{name}/{fname}={cur}")
             except OSError:
                 continue
-    return removed, restored
-
-
-def _lowers(path: str, floor: dict) -> bool:
-    """¿Ese drop-in pone algún tope de memoria o de tareas por debajo de `floor`?"""
-    try:
-        text = textread(Path(path))
-    except OSError:
-        return False
-    for line in textlines(text):
-        k, _, v = line.partition("=")
-        k = k.strip()
-        if k in ("MemoryHigh", "MemoryMax", "TasksMax"):
-            n = limit_value(k, v)
-            want = floor.get(LIMIT_PROPS[k])
-            if isinstance(n, int) and not isinstance(n, bool) and want and n < want:
-                return True
-    return False
+    return restored
 
 
 def _in_guard_unit() -> bool:
     """¿Corre esto el guardián, en el cgroup de arx.service? (lo de keep_units es suyo: sus topes son los de su proceso)"""
-    return _proc_cgroup(os.getpid()) == _unit_cgroup("arx.service")
+    return in_unit_cgroup(_proc_cgroup(os.getpid()), "arx.service")
 
 
 def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:
@@ -14186,7 +14632,7 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     if unknown:
         accepted = {u: p for u in LIMITS_UNITS.values() if (p := plausible_limits(u))}
     removed, stuck = [], []
-    for unit in _identity_units():
+    for unit in (*_identity_units(), ARX_SLICE):   # S1: también los del slice de Arx (set-property arx.slice…)
         for path in foreign_dropins(unit, accepted):
             try:
                 os.unlink(path)
@@ -14195,9 +14641,9 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
                 continue
             except OSError:
                 stuck.append(path)
-    slice_dropins, slice_limits = keep_slices(arx_floor(accepted))
-    if removed or slice_dropins:
-        for d in sorted({os.path.dirname(p) for p in removed + slice_dropins}):
+    slice_limits = keep_slices()
+    if removed:
+        for d in sorted({os.path.dirname(p) for p in removed}):
             with contextlib.suppress(OSError):
                 os.rmdir(d)          # solo si quedó vacío
         _daemon_reload()
@@ -14223,12 +14669,11 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
                     "why": tr("lowering the limits of Arx's units (systemctl set-property) or adding orders to them makes "
                               "Arx look hung or stop without an account: look at who wrote them"),
                     "fp_key": f"self_tamper|unit_dropins|{hour}"})
-    if slice_dropins or slice_limits:
+    if slice_limits:
         out.append({"sev": "crit", "kind": "self_tamper",
-                    "detail": tr("the limits of the slice above Arx's units were below what Arx needs ({what}): put "
-                                 "back", what=", ".join(slice_limits + slice_dropins)[:300]),
-                    "why": tr("a lower limit on the slice above (systemctl set-property system.slice) slows Arx down "
-                              "as much as one on its own unit: look at who changed it"),
+                    "detail": tr("someone put limits on Arx's slice ({what}): taken off", what=", ".join(slice_limits)[:300]),
+                    "why": tr("a limit on Arx's slice (systemctl set-property arx.slice) slows Arx down as much as one "
+                              "on its own unit: look at who changed it"),
                     "fp_key": f"self_tamper|slice_limits|{hour}"})
     if fixed or failed:
         out.append({"sev": "crit", "kind": "self_tamper",

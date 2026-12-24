@@ -111,7 +111,7 @@ _TRANSIENT_RE = re.compile(r"^run-(?:[ur][0-9a-f]+|p\d+-i\d+)\.service$")
 LEVEL_MAX = 5
 MAX_INSTANCES = 32            # instancias de una misma plantilla con perfil propio
 INSTANCE_KEEP_DAYS = 30       # una instancia que no corre desde hace tanto, habiendo otras, se olvida
-_NOT_SERVICES = re.compile(r"^(?:user|machine|arxconfine|arx-maintenance|kubepods[\w-]*|init)\.(?:slice|scope)(?:/|$)")
+_NOT_SERVICES = re.compile(r"^(?:user|machine|arx|arxconfine|arx-maintenance|kubepods[\w-]*|init)\.(?:slice|scope)(?:/|$)")
 _NO_PROFILE_RE = re.compile(r"^(?:systemd-[\w-]+|modprobe|getty|serial-getty|autovt|user|user-runtime-dir|dracut-[\w-]+)@")
 _PER_CONNECTION_RE = re.compile(r"@\d+-(?:.*:\d+-.*:\d+|\d+(?:-\d+)*)\.service$")   # Accept=yes: foo@3-10.0.0.1:22-….service
 # cualquier servicio, también en un slice propio (system-postgresql.slice/postgresql@15-main.service)

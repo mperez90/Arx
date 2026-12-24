@@ -1187,7 +1187,7 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
             sev = privwatch.memory_sev(auid, exe, actor)
             quiet = sev != "crit" and auid is None
         elif (str(tracer).isdigit() and _in_a_container(cg, int(tracer))) or \
-                (cg.startswith("system.slice/") and cg.endswith(".service")):
+                (cg.startswith(("system.slice/", "arx.slice/")) and cg.endswith(".service")):
             sev = "high"
         elif login and _PTRACE_DEBUGGERS.match(tname):
             sev = "info"
@@ -3504,7 +3504,7 @@ def _revshell_context(pid: int) -> tuple[str, str]:
         name = _proc_exe_name(cur)
         if _SERVER_RE.match(name):
             return tr("launched by {name}", name=name), "crit"
-    if cg.startswith("system.slice/") and cg.endswith(".service"):
+    if cg.startswith(("system.slice/", "arx.slice/")) and cg.endswith(".service"):
         return tr("in service {unit}", unit=cg.rsplit("/", 1)[-1]), "crit"
     if cg.startswith("user.slice/"):
         return tr("in an interactive session"), "high"

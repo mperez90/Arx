@@ -314,7 +314,7 @@ class Notices(unittest.TestCase):
         """Lo que confirma Arx, él o un `nft` suyo, no es de nadie más; lo que viene en el mismo bloque, sí."""
         sock = mock.Mock(recv=mock.Mock(side_effect=[message(DELRULE, *names("arx", "cut")) + commit(os.getpid(), "python3") + commit(50, "nft"),
                                                      commit(51, "nft"), OSError(errno.ENOBUFS, ""), commit(52, "nft"), BlockingIOError]))
-        cgroups = {50: "system.slice/arx.service", 51: "system.slice/arx-gate.service", 52: "user.slice/user-0.slice/session-1.scope"}
+        cgroups = {50: "arx.slice/arx.service", 51: "arx.slice/arx-gate.service", 52: "user.slice/user-0.slice/session-1.scope"}
         with mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name, "cgroup": cgroups[pid]}):
             look, who, pending = tablewatch._drain(sock)
         self.assertEqual((look, [w["pid"] for w in who], pending), (True, [52], False))
@@ -569,7 +569,7 @@ class Repairs(unittest.TestCase):
     def test_each_one_goes_with_the_time_of_its_change(self):
         asked = []
         for at in (160.0, 100.0):
-            tablewatch._events.append({"at": at, "table": True, "who": [{"pid": 9, "name": "nft"}, {"pid": 8, "name": "x", "cgroup": "y"}, {"pid": 7}],
+            tablewatch._events.append({"at": at, "table": True, "who": [{"pid": 9, "name": "nft"}, {"pid": 8, "name": "x", "cgroup": "y"}, {"pid": 7, "name": ""}],
                                        "services": [], "left": [], "ms": 1})
         tablewatch.findings(lambda seen: asked.append(seen))
         tablewatch._told[:] = [None, 0.0]
