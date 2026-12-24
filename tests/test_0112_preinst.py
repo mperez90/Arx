@@ -249,6 +249,8 @@ case "$*" in
   "authorize-upgrade --check stop") [ -f "$FAKE/verdict.msg" ] && cat "$FAKE/verdict.msg" >&2
     exit "$(cat "$FAKE/verdict.rc" 2>/dev/null || echo 0)" ;;
   "service uninstall") exit "$(cat "$FAKE/uninstall.rc" 2>/dev/null || echo 0)" ;;
+  "service refresh-maintenance") [ -f "$FAKE/refresh.msg" ] && cat "$FAKE/refresh.msg" >&2
+    exit "$(cat "$FAKE/refresh.rc" 2>/dev/null || echo 0)" ;;
   "authorize-upgrade --check upgrade"*) exit "$(cat "$FAKE/arx.check.rc" 2>/dev/null || echo 0)" ;;
 esac
 exit 0
@@ -745,4 +747,54 @@ class WhatThePackageSaysAtTheEnd(_Scripts):
         self.assertIn("your account (passphrase and authenticator app)", post)
         self.assertNotIn("authorization word", post)
         self.assertIn("/run/arx/pkg-old-version", rpm.split("\n%pre\n", 1)[1].split("\n%post\n", 1)[0])
+
+
+class WhenAStepFails(_Scripts):
+    """The scripts of an upgrade with each step failing in turn: at the end the self-protection drop-ins are in place,
+    or the output (what apt or dnf show) says why not. Never in silence."""
+
+    def preinst(self):
+        return self.run_script(deb_script("preinst"), "upgrade", "0.1.2")
+
+    def dropins_in_place(self):
+        return os.path.exists(self.dropin) and os.path.exists(self.gdropin)
+
+    def test_everything_goes_well(self):
+        r, _calls = self.preinst()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r, _calls = self.run_script(deb_script("postinst"), "configure", "0.1.2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.dropins_in_place())
+        self.assertNotIn("failed", r.stderr)
+
+    def test_the_unpack_fails_and_dpkg_aborts(self):
+        self.assertEqual(self.preinst()[0].returncode, 0)
+        r, _calls = self.run_script(deb_script("postrm"), "abort-upgrade", "0.1.2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.dropins_in_place())
+        self.assertEqual(self.state("arx.service"), "active")
+
+    def test_the_stop_fails(self):
+        self.put("arx.service.refuse", "")
+        self.alive_in_cgroup("arx.service")
+        r, _calls = self.preinst()
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(self.dropins_in_place())
+        self.assertIn("keeps running", r.stderr)
+
+    def test_the_disk_is_full_when_the_units_are_refreshed(self):
+        self.assertEqual(self.preinst()[0].returncode, 0)
+        self.put("refresh.rc", "1")
+        self.put("refresh.msg", "OSError: [Errno 28] No space left on device")
+        r, _calls = self.run_script(deb_script("postinst"), "configure", "0.1.2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.dropins_in_place())                    # el preinst no los quitó
+        self.assertIn("refreshing Arx's units after the upgrade failed", r.stderr)
+        self.assertIn("No space left on device", r.stderr)          # el motivo, en la salida de apt
+
+    def test_no_hook_of_the_packages_throws_its_output_away(self):
+        for name in ("build-deb.sh", "build-rpm.sh"):
+            with open(os.path.join(ROOT, "packaging", name), encoding="utf-8") as f:
+                text = f.read()
+            self.assertNotIn("refresh-maintenance >/dev/null 2>&1 || true", text, name)
 

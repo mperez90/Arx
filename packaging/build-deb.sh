@@ -270,7 +270,12 @@ fi
 # Actualiza el slice. Si el guardián corría, preinst ya lo detuvo antes de reemplazar
 # el zipapp; aquí vuelve a arrancar con un único archive coherente.
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
-  arx service refresh-maintenance >/dev/null 2>&1 || true
+  # lo que falle se ve en la salida de apt (nunca en silencio); los drop-ins de la autoprotección siguen puestos (el
+  # preinst no los quita), así que lo que no se pudo renovar se queda como estaba
+  if ! ARXOUT=$(arx service refresh-maintenance 2>&1); then
+    echo "arx: refreshing Arx's units after the upgrade failed (they stay as they were; run  sudo arx service refresh-maintenance  again):" >&2
+    printf '%s\n' "$ARXOUT" | tail -n 5 | sed 's/^/arx:   /' >&2
+  fi
   if [ -f "$MARK" ]; then
     # Si no arranca, la marca se queda: `dpkg --configure -a` (o la siguiente actualización) lo reintenta.
     if ! systemctl start arx.service; then

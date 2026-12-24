@@ -258,7 +258,11 @@ if [ -d /etc/arx ]; then
   /usr/bin/arx migrate-state || true
 fi
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
-  /usr/bin/arx service refresh-maintenance >/dev/null 2>&1 || true
+  # lo que falle se ve en la salida de dnf (nunca en silencio); los drop-ins de la autoprotección siguen puestos
+  if ! ARXOUT=\$(/usr/bin/arx service refresh-maintenance 2>&1); then
+    echo "arx: refreshing Arx's units after the upgrade failed (they stay as they were; run  sudo arx service refresh-maintenance  again):" >&2
+    printf '%s\n' "\$ARXOUT" | tail -n 5 | sed 's/^/arx:   /' >&2
+  fi
   if [ -f "\$MARK" ]; then
     if systemctl start arx.service; then rm -f "\$MARK"; else
       echo "arx: arx.service did not start after the upgrade; fix it and start it" >&2
