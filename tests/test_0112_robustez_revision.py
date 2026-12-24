@@ -721,6 +721,10 @@ SOFT_CALLS = {
     "modules/vitals.py:memory_restart_done",
     # revisión A6: las credenciales de privwatch al parar; sin disco, el arranque siguiente hace su foto como antes
     "modules/privwatch.py:save_exit",
+    # la tabla del cortafuegos: con qué puertos y con qué texto quedó entera; sin disco se compara como tras un arranque
+    "modules/tablestate.py:pinned", "modules/tablestate.py:_remember",
+    # los mínimos del núcleo que se repusieron, para contarlos; sin disco se reponen igual
+    "modules/sysctls.py:keep", "modules/sysctls.py:_told",
     # 0.1.2 · lim-red (L2-8, L2-2): memorias de red guardadas para el reinicio; sin disco se pierden como antes
     "modules/response.py:save_net_memory", "modules/netnew.py:save_memory", "modules/dnstunnel.py:save_long",
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",
@@ -762,6 +766,8 @@ SOFT_CALLS = {
     # 0.1.2 · refactors (05-B R2): el registro del estado pasa el soft de quien llama, y la nota de versiones es soft
     # (sin disco, sigue en memoria; perderla solo hace volver a pasar por migraciones idempotentes)
     "statefile.py:write", "statefile.py:_record",
+    # 0.1.2 · lo ya visto en los directorios de Python; sin disco vale lo de memoria y, si se pierde, se vuelve a juzgar
+    "modules/pymods.py:look",
 }
 
 

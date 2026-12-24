@@ -1367,7 +1367,7 @@ class KernelCover:
             self.why["pin_guard"] = str(e)[:200]
             return
         b.map_update(self.pindir_fd, key, struct.pack("<Q", 1))
-        for fd in (getattr(lin, a) for a, *_r in lin.MAPS.values()):
+        for fd in lin.map_fds():
             mid = _fdinfo(fd).get("map_id")
             if isinstance(mid, int) and mid:
                 b.map_update(self.pinids_fd, struct.pack("<I", mid), struct.pack("<Q", 1))
@@ -1828,7 +1828,7 @@ def should_stop(ev: dict) -> bool:
     if ev.get("denied") or ev.get("kstopped"):
         return True
     if cls == "service" and hook in ("blk", "blkpg", "agent") and (temp_exe(ev.get("exe")) or
-                                                                  _packaged(ev.get("exe")) is False):
+                                                                  _packaged(ev.get("exe"), ev.get("pid")) is False):
         return True   # bloque 11: un servicio, solo si su programa no es de ningún paquete o corre desde un sitio temporal
     return False
 
@@ -1893,12 +1893,12 @@ def _who(e: dict) -> str:
               if e.get("loginuid") is not None else "")
 
 
-def _packaged(exe: str | None) -> bool | None:
+def _packaged(exe: str | None, pid: int | None = None) -> bool | None:
     if not exe or temp_exe(exe):
         return False
     try:
-        from arx.modules import provenance
-        return bool(provenance.package_of(exe))
+        from arx.modules import exeid
+        return bool(exeid.package(pid, exe))
     except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: no se sabe
         return None
 
@@ -1932,9 +1932,10 @@ def _sev(e: dict, hook: str) -> str:
         return "crit" if hook in CREDENTIAL_HOOKS or e.get("denied") else "high"
     if hook in CREDENTIAL_HOOKS:
         return "crit"
-    if hook in ("blk", "blkpg") and _disk_tool(e.get("exe")):
+    from arx.modules import exeid
+    if hook in ("blk", "blkpg") and _disk_tool(e.get("exe")) and not exeid.another(e.get("pid"), e.get("exe")):
         return "low"
-    return "crit" if _packaged(e.get("exe")) is False else "high"
+    return "crit" if _packaged(e.get("exe"), e.get("pid")) is False else "high"
 
 
 def _disk_tool(exe: str | None) -> bool:

@@ -11,6 +11,7 @@ y con las mismas expresiones; los contadores no cuentan, y un conjunto anónimo 
   · `dormant(tabla)`       si la tabla está apagada (sus cadenas no ven ningún paquete);
   · `table()`              la tabla entera: cómo está, sus reglas por cadena y cómo son sus conjuntos;
   · `expected(texto)`      las reglas que salen de ese texto, para compararlas con las de `read`; `reference`, la tabla entera;
+  · `texts(cadena)`        el texto de sus reglas, para volver a poner una; `fits(guion)`, si entraría, sin cargarlo;
   · `signature()`          de qué nft son esas expresiones: con otro, se vuelven a escribir;
   · `host_listing()`       el cortafuegos del equipo, sin la tabla de Arx y sin lo que guardan los conjuntos: el único sitio
                            de Arx que lista el cortafuegos entero.
@@ -61,6 +62,7 @@ class Rule(NamedTuple):
     does: str                  # sus expresiones, normalizadas
     mark: str                  # su comentario
     acts: tuple = ()           # lo que saca a un paquete de la cadena sin cortarlo, o lo cambia: (qué, a dónde)
+    sets: tuple = ()           # los conjuntos con nombre que usa
 
 
 class Set(NamedTuple):
@@ -176,8 +178,12 @@ def _act(name: bytes, data: bytes) -> tuple[str, str] | None:
     return None
 
 
+def _uses(name: bytes, data: bytes) -> list[str]:
+    return [n.decode("utf-8", "replace") for k, v in _tlv(data) if k in _NAMED.get(name, ()) and not _ANON.match(n := v.rstrip(b"\0"))]
+
+
 def _rule(body: bytes, table: str) -> Rule | None:
-    handle, does, mark, acts = 0, [], "", []
+    handle, does, mark, acts, sets = 0, [], "", [], []
     for k, v in _tlv(body):
         if k == 3 and len(v) >= 8:
             handle = struct.unpack("!Q", v[:8])[0]
@@ -192,7 +198,8 @@ def _rule(body: bytes, table: str) -> Rule | None:
                 does.append(one)
                 if act := _act(parts.get(EXPR_NAME, b"").rstrip(b"\0"), parts.get(EXPR_DATA, b"")):
                     acts.append(act)
-    return Rule(handle, b" ".join(does).decode(), mark, tuple(acts))
+                sets += _uses(parts.get(EXPR_NAME, b"").rstrip(b"\0"), parts.get(EXPR_DATA, b""))
+    return Rule(handle, b" ".join(does).decode(), mark, tuple(acts), tuple(sets))
 
 
 def _rules(chain: str, table: str) -> list[Rule] | None:
@@ -352,11 +359,26 @@ def _joined(text: str) -> dict | None:
     return {"nftables": objs}
 
 
-def _load(script: str) -> bool:
+_HANDLE = re.compile(r"\s*(\S.*?) # handle (\d+)")
+
+
+def texts(chain: str, table: str = "arx") -> dict[int, str]:
+    """{handle: el texto} de las reglas de una cadena, como las escribe este nft: para volver a poner una que no es de quien
+    pregunta. Vacío si no se pudieron leer."""
+    out = _list("-a", "list", "chain", "inet", table, chain, timeout=10) or ""
+    return {int(m.group(2)): m.group(1) for m in map(_HANDLE.fullmatch, textlines(out)) if m and not m.group(1).endswith("{")}
+
+
+def _load(script: str, *options: str) -> bool:
     try:
-        return runcmd.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15).returncode == 0
+        return runcmd.run(["nft", *options, "-f", "-"], input=script, capture_output=True, text=True, timeout=15).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def fits(script: str) -> bool:
+    """¿Entraría ese guion? El núcleo lo mira entero y no cambia nada."""
+    return _load(script, "-c")
 
 
 def expected(text, chain: str, sig: str) -> tuple[str, ...] | None:

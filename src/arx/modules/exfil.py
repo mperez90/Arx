@@ -51,7 +51,7 @@ def level_of(path: str) -> int:
 
 
 def counter_name(path: str) -> str:
-    return "tx_" + hashlib.sha256(path.encode()).hexdigest()[:12]
+    return "tx_" + hashlib.sha256(os.fsencode(path)).hexdigest()[:12]
 
 
 def _state_path():

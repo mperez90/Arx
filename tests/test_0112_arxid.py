@@ -440,6 +440,7 @@ class TheGuardianIntroducesItself(unittest.TestCase):
         sent, clock = [], [0.0]
         answers = iter(answers)
         with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx.service" if inside else "/x"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: sent.append(req) or next(answers)), \
                 mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(selfprotect.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
@@ -522,7 +523,7 @@ class WaitingForTheGate(unittest.TestCase):
     def test_the_guard_of_the_pinned_lineage_waits_until_the_gate_is_known(self):
         known = []
         kc = kguard.KernelCover.__new__(kguard.KernelCover)
-        kc.lineage = mock.Mock(store=mock.Mock(dir_key=lambda: b"k" * 16), MAPS={})
+        kc.lineage = mock.Mock(store=mock.Mock(dir_key=lambda: b"k" * 16), map_fds=lambda: [])
         kc.shield = mock.Mock(has_arx=lambda pid: pid in known, fds_dict=lambda: {"arxid": 6})
         kc.off = {"i_ino": 1, "i_sb": 2, "s_dev": 3, "map_id": 4, "func_ids": {f: 9 for f, _d in kshield.PIN_GUARD.values()}}
         kc.why, kc.loaded, made = {}, {}, []

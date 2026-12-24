@@ -30,7 +30,7 @@ def _parse(s) -> datetime | None:
 
 # ── sellar y abrir ───────────────────────────────────────────────────────────
 def canonical(obj) -> bytes:
-    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
 
 
 def seal(obj: dict, secret: bytes) -> dict:

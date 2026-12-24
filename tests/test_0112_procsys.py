@@ -18,7 +18,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import procsys  # noqa: E402
+from arx.modules import binfmt, procsys  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 FTRACE, JIT = "kernel/ftrace_enabled", "net/core/bpf_jit_enable"
@@ -206,6 +206,9 @@ class Detached(unittest.TestCase):
 
     def test_nothing_else_in_arx_makes_one(self):
         numbers = set(range(428, 434))    # open_tree, move_mount, fsopen, fsconfig, fsmount, fspick
+        known = {("cgroupfs.py", 428),    # open_tree de lo que ya está montado: el mismo superbloque
+                 *((os.path.join("modules", "binfmt.py"), n) for n in (430, 431, 432))}   # el de binfmt_misc, y ningún otro
+        self.assertEqual(binfmt.NAME, "binfmt_misc")
         bad = []
         for path in glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True):
             rel = os.path.relpath(path, SRC)
@@ -216,7 +219,8 @@ class Detached(unittest.TestCase):
                     named = [t for x in n.targets for t in (x.elts if isinstance(x, ast.Tuple) else [x])]
                     vals = n.value.elts if isinstance(n.value, ast.Tuple) else [n.value]
                     bad += [(rel, n.lineno) for t, v in zip(named, vals) if isinstance(t, ast.Name)
-                            and t.id.startswith("SYS_") and isinstance(v, ast.Constant) and v.value in numbers]
+                            and t.id.startswith("SYS_") and isinstance(v, ast.Constant) and v.value in numbers
+                            and (rel, v.value) not in known]
                 if not isinstance(n, ast.Call):
                     continue
                 name = n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", "")

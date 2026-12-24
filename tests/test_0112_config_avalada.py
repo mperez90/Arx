@@ -40,7 +40,8 @@ DISK_READERS = {
     "modules.peers:cli": "edita config.json", "modules.ransomcanary:set_enabled": "edita config.json",
     "modules.selfprotect:run": "arx protect: edita config.json (y su estado enseña lo que no está avalado)",
     "modules.setup:_run": "setup enseña lo que hay en el fichero y lo escribe entero con su pase",
-    "modules.vulns:run_cli": "edita config.json", "ai.cli:run": "les pasa el fichero a los editores (level, shadow, key)", "modules.witness:pair": "edita config.json",
+    "modules.vulns:run_cli": "edita config.json",
+    "modules.guard:_held_notice": "sin nada avalado: solo los destinos del fichero, para un aviso fijo sin datos", "ai.cli:run": "les pasa el fichero a los editores (level, shadow, key)", "modules.witness:pair": "edita config.json",
     "modules.witness:remove": "edita config.json", "modules.witness_cli:run": "edita config.json",
     "telemetry:set_consent": "edita config.json",
 }
@@ -191,6 +192,19 @@ class TheMarkNeitherShowsNorChangesAnything(_Installed):
         self.by_hand(ip_response="tarpit")                           # oficial: lo de ahora, no lo del arranque
         self.assertEqual(layer.cfg.get("ip_response"), "tarpit")
         self.assertEqual(guard.SlowLayer({"x": 1}, {}).cfg, {"x": 1})   # una dada a mano, tal cual
+
+    def test_the_engine_too(self):
+        """El motor de IA vive tanto como el guardián: con lo en vigor de su arranque, ve lo que se avala después."""
+        from arx import engine
+        eng = engine.Engine(config.load_config())
+        self.assertEqual(eng.cfg.get("ip_response"), "block")
+        self.assertTrue(self.login("mperez", KEY, perm="configure", action="config set ip_response"))
+        self.by_hand(ip_response="tarpit")
+        self.assertEqual(eng.cfg.get("ip_response"), "tarpit")
+        self.assertNotIn(config.IN_FORCE_MARK, engine.Engine({"x": 1}).cfg)      # una dada a mano, tal cual
+        self.assertEqual(engine.Engine({"x": 1}).cfg, {"x": 1})
+        eng.cfg = {"y": 2}                                                        # y una puesta después, también
+        self.assertEqual(eng.cfg, {"y": 2})
 
     def test_a_refused_save_is_said_plainly_and_the_file_is_intact(self):
         from arx import cli
@@ -383,6 +397,111 @@ class OneReadingGuard(unittest.TestCase):
                         seen.add(f"{mod}:{fn.name}")
         self.assertEqual(sorted(seen - set(PARAM_SAVERS)), [], "que le pasen load_config_disk(), y anótalo aquí")
         self.assertEqual(sorted(set(PARAM_SAVERS) - seen), [])
+
+
+class WithNothingVouchedOneFixedNotice(unittest.TestCase):
+    """Mientras el gate no puede avalar la configuración (un TPM que tarda), lo en vigor no tiene destinos de avisos:
+    por los del fichero sale un aviso fijo sin datos, y otro al recuperarse; lo demás espera y sale entonces."""
+
+    def setUp(self):
+        import shutil
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        p = mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": self.d, "ARX_STATE_DIR": self.d})
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(selfprotect._in_force_cache.update, held_since=None)
+        selfprotect._in_force_cache["held_since"] = None
+
+    def _in_force(self, vouched):
+        with mock.patch.object(selfprotect.os.path, "exists", lambda p: True), \
+                mock.patch.object(selfprotect, "_vouched_now", lambda: vouched), \
+                mock.patch("sys.stderr"):
+            return selfprotect.client_in_force({"notify": {"webhook_url": "https://x.example/h"}})
+
+    def test_held_back_is_what_the_last_reading_had(self):
+        self._in_force(None)
+        self.assertTrue(selfprotect.held_back())
+        self._in_force({"notify": {}})
+        self.assertFalse(selfprotect.held_back())
+        self._in_force(None)
+        self._in_force("none")
+        self.assertFalse(selfprotect.held_back())
+
+    def test_only_the_destinations_of_the_file(self):
+        got = selfprotect.held_notice_cfg({"notify": {"telegram_chat_id": 5, "webhook_url": "https://x.example/h",
+                                                      "telegram_api": "https://otro.example", "min_sev": "low"}})
+        self.assertEqual(got, {"notify": {"telegram_chat_id": 5, "webhook_url": "https://x.example/h"}})
+        self.assertEqual(selfprotect.held_notice_cfg({}), {"notify": {}})
+
+    def _layer(self, held, disk=None):
+        from arx.modules import guard
+        if disk is not None:
+            config.write_json(config.config_path(), disk)
+        layer = guard.SlowLayer({}, {})
+        sent, printed = [], []
+        self.held = held
+        p = [mock.patch.object(selfprotect, "held_back", lambda: self.held),
+             mock.patch.object(guard.notify, "send", lambda text, cfg, **k: sent.append((text, cfg)) or {"webhook": "ok"}),
+             mock.patch("builtins.print", lambda *a, **k: printed.append(" ".join(map(str, a))))]
+        for x in p:
+            x.start()
+            self.addCleanup(x.stop)
+        return layer, sent, printed
+
+    def test_one_fixed_notice_by_the_file_and_one_when_it_is_back(self):
+        layer, sent, printed = self._layer(True, {"notify": {"webhook_url": "https://x.example/h",
+                                                             "telegram_api": "https://otro.example"}})
+        layer._held_notice(now=100.0)
+        layer._held_notice(now=200.0)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "⚠ Arx no puede comprobar su configuración: mira  sudo arx doctor")
+        self.assertEqual(sent[0][1], {"notify": {"webhook_url": "https://x.example/h"}})
+        self.assertEqual(len(printed), 1)
+        layer._held_notice(now=100.0 + layer.HELD_NOTICE_EVERY_S + 1)   # si sigue, otra vez cada tanto
+        self.assertEqual(len(sent), 2)
+        self.held = False
+        layer.cfg = {"notify": {"webhook_url": "https://avalado.example/h"}}
+        layer._held_notice(now=300.0)
+        self.assertEqual(sent[-1], ("✓ Arx vuelve a poder comprobar su configuración",
+                                    {"notify": {"webhook_url": "https://avalado.example/h"}}))
+        self.assertIn("vuelve a poder", printed[-1])
+        layer._held_notice(now=400.0)
+        self.assertEqual(len(sent), 3)
+
+    def test_without_destinations_in_the_file_nothing_goes_out(self):
+        layer, sent, printed = self._layer(True, {})
+        layer._held_notice(now=1.0)
+        self.assertEqual(sent, [])
+        self.assertEqual(len(printed), 1)                                   # el journal, sí
+        self.held = False
+        layer._held_notice(now=2.0)
+        self.assertEqual(sent, [])                                          # nada que recuperar por ningún canal
+
+    def _deliver(self, held):
+        from arx.modules import guard
+        layer, sent, _printed = self._layer(held)
+        deferred = []
+        f = {"sev": "crit", "detail": "algo", "kind": "x"}
+        with mock.patch.object(guard.notify, "defer_findings", lambda items: deferred.extend(items)):
+            layer._deliver([(f, {"fp": "a", "new": True})], None, [], [])
+        return deferred, sent
+
+    def test_what_had_to_be_said_waits(self):
+        deferred, sent = self._deliver(True)
+        self.assertEqual([f["detail"] for f, _o in deferred], ["algo"])
+        self.assertEqual(sent, [])
+
+    def test_with_something_vouched_nothing_changes(self):
+        deferred, _sent = self._deliver(False)
+        self.assertEqual(deferred, [])
+
+    def test_doctor_says_it(self):
+        from arx.modules import doctor
+        with mock.patch.object(selfprotect, "held_back", lambda: True):
+            got = doctor.check_alerts({"cfg": {}, "now": None, "opts": {}})
+        self.assertEqual(got["status"], doctor.WARN)
+        self.assertIn("aún no puede avalar", got["detail"])
 
 
 if __name__ == "__main__":

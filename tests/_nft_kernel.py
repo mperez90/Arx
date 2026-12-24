@@ -1,7 +1,7 @@
 """Un nf_tables de mentira para las pruebas: carga los guiones de `nft` que escribe Arx y contesta por netlink como el núcleo
 (tablas, cadenas, reglas, conjuntos, generación). Cada regla es una expresión con su texto dentro (dos reglas son iguales si lo es su
 texto), y otra con lo que decide.
-Un guion entra entero o no entra."""
+Un guion entra entero o no entra; un conjunto o una cadena que se usan no se pueden borrar."""
 import copy
 import errno
 import re
@@ -20,8 +20,9 @@ def attr(kind: int, body: bytes) -> bytes:
 class Kernel:
     def __init__(self, test):
         self.tables, self.gen, self.handle, self.loads, self.answers = {}, 1, 0, [], True
+        self.same_meter = False        # hay versiones de nft que dejan poner un `meter` sobre el conjunto que ya creó otro igual
         for target, name, value in ((dnsearly, "_nft_request", self.request), (nftrules, "_load", self.load),
-                                    (profile, "_nft_script", self.load), (nftrules, "signature", lambda: self.nft),
+                                    (nftrules, "fits", self.fits), (nftrules, "texts", self.texts), (profile, "_nft_script", self.load), (nftrules, "signature", lambda: self.nft),
                                     (response, "_ruleset_generation", lambda: self.gen if self.answers else None)):
             p = mock.patch.object(target, name, value)
             p.start()
@@ -42,6 +43,17 @@ class Kernel:
         self.gen += 1
         return True
 
+    def fits(self, script: str) -> bool:
+        was = copy.deepcopy((self.tables, self.handle)), self.gen, len(self.loads)
+        try:
+            return self.load(script)
+        finally:
+            (self.tables, self.handle), self.gen = was[:2]
+            del self.loads[was[2]:]
+
+    def texts(self, chain: str, table: str = "arx") -> dict:
+        return {h: does + (f' comment "{mark}"' if mark else "") for h, does, mark in self.rules(chain, table)}
+
     def order(self, line: str) -> bool:
         verb, what, _inet, table, *rest = re.split(r"\s+", line, maxsplit=5)
         name, more = rest[0] if rest else "", rest[1] if len(rest) > 1 else ""
@@ -58,9 +70,10 @@ class Kernel:
         if what == "chain":
             return self.chain(t["chains"], verb, name, more)
         if what == "rule":
-            return self.rule(t["chains"].get(name), verb, more)
+            return self.rule(t, t["chains"].get(name), verb, more)
         if what == "set":
-            return self.set(t["sets"], verb, name, more)
+            used = {n for c in t["chains"].values() for r in c["rules"] for n in self.uses(r[1])}
+            return not (verb == "delete" and name in used) and self.set(t["sets"], verb, name, more)
         if what == "element":
             if name not in t["sets"]:
                 return False
@@ -89,7 +102,8 @@ class Kernel:
         if verb == "add":
             old = chains.setdefault(name, {"base": base, "rules": []})
             return base is None or old["base"] == base
-        if name not in chains or (verb == "delete" and chains[name]["rules"]):
+        if name not in chains or (verb == "delete" and (chains[name]["rules"] or any(
+                re.search(rf"\b(jump|goto) {name}$", r[1]) for c in chains.values() for r in c["rules"]))):
             return False
         if verb == "delete":
             del chains[name]
@@ -97,12 +111,31 @@ class Kernel:
             chains[name]["rules"].clear()
         return True
 
-    def rule(self, chain: dict | None, verb: str, more: str) -> bool:
+    @staticmethod
+    def uses(does: str) -> list[str]:
+        return re.findall(r"@(\w+)", does) + re.findall(r" meter (\w+) ", does)
+
+    def rule(self, table: dict, chain: dict | None, verb: str, more: str) -> bool:
         if chain is None:
             return False
-        m = re.match(r'(.*?)(?: comment "([^"]*)")?$', more)
+        m = re.match(r'(?:(?:position|handle) (\d+) ?)?(.*?)(?: comment "([^"]*)")?$', more)
+        at = len(chain["rules"]) if verb == "add" else 0
+        if m.group(1):
+            at = next((i for i, r in enumerate(chain["rules"]) if r[0] == int(m.group(1))), None)
+            if at is None:
+                return False
+            if verb == "delete":
+                del chain["rules"][at]
+                return True
+            at += verb == "add"
+        for meter in re.findall(r" meter (\w+) ", more):
+            if table["sets"].setdefault(meter, new := {"flags": 48, "key": "meter", "size": 0, "timeout": 0, "elements": []}) is not new and \
+                    not self.same_meter:
+                return False
+        if any(n not in table["sets"] for n in self.uses(m.group(2))):
+            return False
         self.handle += 1
-        chain["rules"].insert(len(chain["rules"]) if verb == "add" else 0, (self.handle, m.group(1), m.group(2) or ""))
+        chain["rules"].insert(at, (self.handle, m.group(2), m.group(3) or ""))
         return True
 
     # ── contestar
@@ -140,7 +173,7 @@ class Kernel:
     def packed(handle: int, does: str, mark: str, chain: str = "") -> bytes:
         def expr(name: bytes, data: bytes) -> bytes:
             return attr(1, attr(1, name + b"\0") + attr(2 | 0x8000, data))
-        exprs = expr(b"text", attr(1, does.encode()))
+        exprs = expr(b"text", attr(1, does.encode())) + b"".join(expr(b"dynset", attr(1, n.encode() + b"\0")) for n in Kernel.uses(does))
         last = re.search(r"\b(accept|return|(?:jump|goto) \w+)$", does)
         if last:
             what, _, to = last.group(1).partition(" ")

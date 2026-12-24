@@ -1155,7 +1155,7 @@ def _lists_sig() -> str:
     for f in aptchain.release_files():
         try:
             st = os.stat(f)
-            h.update(f"{f}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+            h.update(os.fsencode(f"{f}\0{st.st_size}\0{st.st_mtime_ns}\n"))
         except OSError:
             continue
     return h.hexdigest()

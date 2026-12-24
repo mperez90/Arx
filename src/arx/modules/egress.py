@@ -21,6 +21,8 @@ import re
 import time
 from typing import NamedTuple
 
+from arx import fswalk
+
 SETTLE_DAYS = 7
 MANY_DESTS = 8            # tantos destinos con ritmo a la vez en un puerto: un proxy, un monitor o un rastreador
 SEP = " + "               # varios elementos de un conjunto en un mismo aviso (baseline.accept los separa)
@@ -99,7 +101,7 @@ def oldest_start(path: str, exe: str | None = None, proc: str = "/proc", root: s
     try:
         hz = os.sysconf("SC_CLK_TCK")
         pids: list[str] = []
-        for top, dirs, _files in os.walk(f"{root}/{path}"):
+        for top, dirs, _files in fswalk.tree(f"{root}/{path}"):
             with open(f"{top}/cgroup.procs", encoding="ascii", newline="\n") as f:
                 pids += f.read().split()
             if len(pids) > 4096:
