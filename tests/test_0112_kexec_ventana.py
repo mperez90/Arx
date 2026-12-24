@@ -33,7 +33,8 @@ REGS = {"nr": 0x40, "nr_size": 8, "load_nr": 246, "load_flags": 0x50, "load_segs
 IDENT = {"group_leader": 0x10, "mm": 0x18, "start": 0x20, "exe_file": 0x28, "f_inode": 0x30, "i_ino": 0x38,
          "i_sb": 0x40, "s_dev": 0x48, "i_generation": 0x50}
 OFF = {"arg": {"read": 1, "load": 0, "request": 0, "file": 0, "ptrace": 1, "child": 0}, "loginuid": 0x700,
-       "sessionid": 0x704, "kexec": REGS, "ident": IDENT}
+       "sessionid": 0x704, "kexec": REGS, "ident": IDENT,
+       "unit": {"cgroups": 0x60, "dfl_cgrp": 0x68, "kn": 0x70, "level": 0x78, "name": 0x80}}
 NOW = 100 * 10 ** 9
 START = 4200                             # el comienzo de quien corre, en ticks
 KEXEC, KERNEL, INITRD = (11, 5, 3), (21, 5, 0), (22, 5, 0)      # inodo, dispositivo y generación
@@ -44,7 +45,8 @@ class Run:
     CTX, TASK, PTREGS, NAME, MM = 0x1000, 0x2000, 0x3000, 0x4000, 0x5000
 
     def __init__(self, loginuid=UNSET, cg=UNIT_CG, nr=320, flags=0, uid=0, state=(0, 0, 0, 0, 0), now=NOW,
-                 comm=b"kexec", segs=4, ses=UNSET, win=None, exe=KEXEC, kdump=None, start=START):
+                 comm=b"kexec", segs=4, ses=UNSET, win=None, exe=KEXEC, kdump=None, start=START,
+                 unit="kexec-load.service", level=2):
         self.mem, self.heap, self.now, self.cg, self.uid, self.comm = {}, 0x900000, now, cg, uid, comm
         self.tables = {STATE: {b"\0" * 4: struct.pack("<QQQQQ", *state)}, SEQ: {b"\0" * 4: b"\0" * 8},
                        WIN: {struct.pack("<II", *k): struct.pack("<Q", v) for k, v in (win or {}).items()},
@@ -60,6 +62,11 @@ class Run:
         self.put(self.TASK + IDENT["start"], 8, start * 10_000_000 + 1234)
         self.put(self.TASK + IDENT["mm"], 8, self.MM)
         self.put(self.MM + IDENT["exe_file"], 8, self.file(0x6000, exe))
+        for at, name, size, v in ((self.TASK, "cgroups", 8, 0x8000), (0x8000, "dfl_cgrp", 8, 0x8100),
+                                  (0x8100, "level", 4, level), (0x8100, "kn", 8, 0x8200), (0x8200, "name", 8, 0x8300)):
+            self.put(at + OFF["unit"][name], size, v)
+        for i, x in enumerate(unit.encode() + b"\0"):
+            self.mem[0x8300 + i] = x
         self.put(self.PTREGS + REGS["nr"], 8, nr)
         self.put(self.PTREGS + REGS["load_segs"], 8, segs)
         for name in ("load_flags", "file_flags"):      # los de una llamada que no es ninguna de las dos, en los dos sitios
@@ -117,8 +124,8 @@ class Run:
             self.tables[r[1][1]].pop(self.raw(r[2], self.sizes[r[1][1]][0]), None)
             return 0
         if n == m.HELPER_PROBE_READ_KERNEL_STR:
-            for i in range(r[2]):
-                self.mem[r[1] + i] = self.mem.get(r[3] + i, 0)
+            for i in range(r[2]):                    # siempre acaba en cero, aunque no quepa entero
+                self.mem[r[1] + i] = self.mem.get(r[3] + i, 0) if i < r[2] - 1 else 0
                 if not self.mem[r[1] + i]:
                     break
             return 1
@@ -468,10 +475,10 @@ class Told(unittest.TestCase):
         return {"action": "kernel_code", "pid": 42, "uid": 0, "comm": "kexec", "exe": "/usr/sbin/kexec",
                 "decision": "denied", "kind": "kexec", **kw}
 
-    def from_the_kernel(self, open_until=0, **kw):
-        """Del programa del núcleo al aviso: lo que apuntó, leído por el gate."""
+    def from_the_kernel(self, open_until=0, what=m.READING_KEXEC_IMAGE, ended=False, off=OFF, **kw):
+        """Del programa del núcleo al aviso: lo que apuntó, leído por el gate (`ended`: su cgroup ya no está)."""
         k = Run(state=state(), **kw).reading(KERNEL)
-        k.ask(m.READING_KEXEC_IMAGE, 1).run(m.load_program("read", OFF, STATE, LOG, WIN, KDUMP, EXES))
+        k.ask(what, 1).run(m.load_program("read", off, STATE, LOG, WIN, KDUMP, EXES))
         g = m.ModGuard.__new__(m.ModGuard)
         g.bpf_loads, g.requests_on, g.log_fd, g.denied_fd, g.seen_denied, g.off = False, False, LOG, 0, {}, OFF
         g.unlock_until_ns = open_until
@@ -479,9 +486,67 @@ class Told(unittest.TestCase):
                 mock.patch.object(b, "map_delete", lambda *a: None), \
                 mock.patch.object(b, "drain_counts", lambda *a: {}), \
                 mock.patch.object(m, "session_uid", lambda cg: None), \
-                mock.patch.object(m, "unit_of", lambda cg: "kexec-load.service" if cg == 555 else ""):
+                mock.patch.object(m, "unit_of", lambda cg: "kexec-load.service" if cg == 555 and not ended else ""):
             a, = g.attempts()
-        return a, m.findings([{"action": "kernel_code", **a}])[0]
+        return a, (m.findings([{"action": "kernel_code", **a}]) or [None])[0]
+
+    def test_a_service_that_ended_keeps_its_name(self):
+        """El que carga y acaba antes de que el gate lo lea (modprobe@.service, en cada arranque): el núcleo apuntó su
+        nombre, y si está instalado en el servidor no es una unidad hecha para la ocasión."""
+        roots = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, roots, True)
+        (roots / "modprobe@.service").write_text("")
+        (roots / "fsck@.service").write_text("")
+        (roots / "one.mount").write_text("")
+        old = m.short_lived.__defaults__
+        self.addCleanup(setattr, m.short_lived, "__defaults__", old)
+        m.short_lived.__defaults__ = (str(roots / "transient"), (str(roots),))
+
+        def loaded(unit, level=2, **kw):
+            a, f = self.from_the_kernel(what=m.READING_MODULE, comm=b"modprobe", ended=True, unit=unit, level=level, **kw)
+            return a["unit"], f and f["sev"]
+        self.assertEqual(loaded("modprobe@drm.service", 3), ("modprobe@drm.service", None))
+        self.assertEqual(loaded("one.mount"), ("one.mount", None))
+        for unit in ("job.service", "run-u7.service", "modprobe@drm.mount", "modprobe@.scope", "docker-0a.scope"):
+            self.assertEqual(loaded(unit), (unit, "high"))
+        self.assertEqual(loaded("modprobe@drm.service", 4), ("", "high"))      # dentro de otra unidad: no es la suya
+        self.assertEqual(loaded("payload", 3), ("", "high"))
+        cut = "fsck@" + "x" * 200 + ".service"
+        self.assertEqual(loaded(cut, 3), (cut[:m.UNIT_NAME - 1], None))
+        self.assertEqual(loaded("job" + cut), (("job" + cut)[:m.UNIT_NAME - 1], "high"))
+        a, f = self.from_the_kernel(what=m.READING_MODULE, ended=True, off={**OFF, "unit": None})   # sin el nombre
+        self.assertEqual((a["unit"], f["sev"]), ("", "high"))
+        self.assertIn("un servicio que ya acabó", f["detail"])
+
+    def test_the_kernel_records_whole_events(self):
+        k = Run(state=state(), comm=b"modprobe").ask(m.READING_MODULE)
+        for _ in range(2):
+            k.run(m.load_program("read", OFF, STATE, LOG, WIN, KDUMP, EXES))
+        (v,) = k.tables[LOG].values()
+        self.assertEqual(len(v), m.LOG_VALUE)
+        self.assertEqual(struct.unpack_from("<QQQQQ", v), (2, m.KIND_MODULE | 1 << 8, 0, 0, 555))
+        self.assertEqual((v[40:56].rstrip(b"\0"), v[56], v[64:].rstrip(b"\0")), (b"modprobe", 2, b"kexec-load.service"))
+
+    def test_a_service_made_for_the_occasion(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        for n in ("job.service", "docker-0a.scope"):
+            (d / n).write_text("")
+        self.assertTrue(m.short_lived("job.service", False, str(d)))
+        self.assertTrue(m.short_lived("system.slice/run-u3.service", False, str(d)))
+        self.assertFalse(m.short_lived("docker-0a.scope", False, str(d)))      # el de cada contenedor
+        self.assertFalse(m.short_lived("web.service", False, str(d)))
+        self.assertTrue(m.short_lived("web.service", True, str(d), (str(d / "none"),)))
+
+    def test_different_things_are_different_alerts(self):
+        """Lo que se dijo una vez no calla lo siguiente cuando es otra cosa."""
+        def key(**kw):
+            return m.findings([self.ev(**{"unit": "kdump.service", "kind": "kdump", **kw})])[0]["fp_key"]
+        keys = [key(), key(why_not="turn"), key(why_not="conf"), key(why_not="unit"), key(window="other"),
+                key(kind="kexec"), key(kind="kexec", window="other"), key(kind="kdump_unload", decision="allowed", at=5),
+                key(kind="kdump_unload", decision="allowed", at=5, window="open")]
+        self.assertEqual(len(set(keys)), len(keys))
+        self.assertEqual(key(), key())
 
     def test_a_refused_service_is_named(self):
         a, f = self.from_the_kernel()
@@ -529,8 +594,11 @@ class Told(unittest.TestCase):
         for kind in ("kexec", "kdump", "module"):
             f = m.findings([self.ev(kind=kind, unit="a.service", window="other")])[0]
             self.assertIn("es de otra sesión", f["why"])
+            self.assertNotIn("sin una ventana abierta", f["detail"])
+            self.assertEqual(kind != "module", "una ventana que no es la suya" in f["detail"])
             f = m.findings([self.ev(kind=kind, unit="a.service", window="none")])[0]
             self.assertIn("no se abrió desde una sesión", f["why"])
+            self.assertNotIn("sin una ventana abierta", f["detail"])
 
     def test_a_recognized_crash_kernel_is_always_told(self):
         f = m.findings([self.ev(kind="kdump", decision="verified", unit="", kdump_unit="kdump.service",
@@ -569,7 +637,7 @@ class Told(unittest.TestCase):
         self.assertEqual(told(kind="kexec", unit="", typed=False), ["info"])
         self.assertEqual(told(kind="kexec", unit="", typed=False, loaded="1"), ["high"])      # quedó uno para reiniciar
         self.assertEqual(told(kind="kexec", unit="", typed=True), ["high"])
-        self.assertEqual(told(kind="module", unit=""), ["high"])
+        self.assertEqual(told(kind="module", unit="", short=True), ["high"])
 
     def test_the_unit_in_any_slice(self):
         d = Path(tempfile.mkdtemp())
@@ -584,8 +652,9 @@ class Told(unittest.TestCase):
         self.assertIsNone(m.unit_of(ids["user.slice/user-1000.slice"], str(d)))
         self.assertEqual(m.unit_of(1, str(d)), "")                         # ya no existe
         self.assertIsNone(m.unit_of(0, str(d)))
-        f = m.findings([self.ev(kind="module", decision="allowed", unit="machine.slice/run-u3.service")])
+        f = m.findings([self.ev(kind="module", decision="allowed", unit="machine.slice/run-u3.service", short=True)])
         self.assertEqual(f[0]["sev"], "high")
+        self.assertIn("machine.slice/run-u3.service", f[0]["detail"])
 
     def test_two_units_are_two_alerts(self):
         fps = {m.findings([self.ev(unit=u)])[0]["fp_key"] for u in ("a.service", "b.service")}

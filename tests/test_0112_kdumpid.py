@@ -445,6 +445,20 @@ class Generated(Case):
         self.w._written({"fd": fd, "pid": 5, "chain": links or self.by_unit(), "ino": (1, 2), "nth": nth})
         return kd.digest(str(p)) in self.gate.box["known"]
 
+    def test_what_counts_as_an_initramfs(self):
+        """Por cómo empieza su nombre: junto a él, el sistema deja otros ficheros que lo llevan dentro."""
+        d = self.d / "kdump"
+        d.mkdir()
+        for n in ("initrd.img-6.12", "initramfs-5.14kdump.img", ".initramfs-5.14kdump.img", "size_initrd.img-6.12",
+                  "mem-6.12"):
+            (d / n).write_text(n)
+        self.w.dirs = (str(d),)
+        self.assertEqual({os.path.basename(p) for p in kd.Watch.current_initrds(self.w).values()},
+                         {"initrd.img-6.12", "initramfs-5.14kdump.img", ".initramfs-5.14kdump.img"})
+        for n, want in (("initrd.img-6.12", True), ("size_initrd.img-6.12", False)):
+            with mock.patch.object(kd.os, "readlink", lambda _p, n=n: f"/var/lib/kdump/{n}"):
+                self.assertIs(kd.Watch._is_initrd(3), want)
+
     def test_its_digest_is_sealed(self):
         self.assertTrue(self.written())
 

@@ -65,7 +65,9 @@ MAX_LOG = 1024
 MAX_IDS = 512
 MAX_WINDOWS, MAX_KDUMP = 16, 8
 WINDOW_SLACK_NS = 500_000_000
-LOG_VALUE = 56          # n, kind|via<<8, decision, uid_gid, cgroup de 2º nivel (user-UID.slice), comm[16]
+UNIT_NAME = 128
+# n, kind|via<<8, decision, uid_gid, cgroup de 2º nivel (user-UID.slice), comm[16], nivel de su cgroup, nombre[128]
+LOG_VALUE = 64 + UNIT_NAME
 STATE_VALUE = 40        # ventana (hasta), enforce, cgroup de user.slice, banderas, ¿puede aún el kdump del arranque?
 UNLOCK_MAX_MIN = 60
 # 0.1.2: el kexec que kdumpid comprobó: hasta cuándo, ¿con la ventana abierta?, y los inodos y dispositivos del kernel y
@@ -207,6 +209,10 @@ def offsets(btf: b.BTF) -> dict | None:
             out["arg"][extra] = params.index(extra)
     out["kexec"] = kexec_regs(btf)
     out["ident"] = kdump_offsets(btf)
+    unit = {"cgroups": btf.member("task_struct", "cgroups"), "dfl_cgrp": btf.member("css_set", "dfl_cgrp"),
+            "kn": btf.member("cgroup", "kn"), "level": btf.member("cgroup", "level"),
+            "name": btf.member("kernfs_node", "name")}
+    out["unit"] = None if None in unit.values() else unit
     return out if {"read", "load"} <= set(out["hooks"]) else None
 
 
@@ -285,6 +291,7 @@ def _own_window(off: dict, win_fd: int | None, at: int, state_reg: int, yes: str
 # la pila de load_program, por debajo de lo que se apunta: lo de bpflsm._exe_in en [-104, -88), quién corre, el contexto
 # y la clave de su ventana
 AT_IDENT, AT_CTX, AT_WIN = -128, -136, -144
+AT_LOG = AT_WIN - LOG_VALUE
 
 
 def _kdump_checked(hook: str, off: dict, kdump_fd: int, exes_fd: int) -> list:
@@ -336,8 +343,10 @@ def _kexec_branch(hook: str, off: dict, win_fd: int | None, kdump_fd: int | None
             "kdeny", b.mov_imm(6, 1), ("ja", "record")]
 
 
-def _record(log_fd: int) -> list:
-    """Apunta en `log` (por tgid) lo que se decidió: r6 la decisión, r8 cómo, r9 qué. Usa la pila en [-72, -4)."""
+def _record(log_fd: int, off: dict) -> list:
+    """Apunta en `log` (por tgid) lo que se decidió: r6 la decisión, r8 cómo, r9 qué. Con el nombre de su cgroup, que es
+    el de su unidad: una que carga y acaba ya no tendrá ninguno cuando el gate lo lea. Usa la pila en [AT_LOG, -4)."""
+    u, at = off.get("unit"), AT_LOG
     return [
         "record",
         b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
@@ -346,14 +355,24 @@ def _record(log_fd: int) -> list:
         ("jeq_imm", 0, 0, "fresh"),
         b.ldx_dw(1, 0, 0), b.add_imm(1, 1),
         "fresh",
-        b.stx_dw(10, 1, -72),
-        b.mov_reg(2, 8), kbrake_lsh(2, 8), b.mov_reg(3, 9), add_reg(2, 3), b.stx_dw(10, 2, -64),
-        b.stx_dw(10, 6, -56),
-        b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, -48),
-        b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, -40),   # la sesión, o la unidad
-        b.mov_reg(1, 10), b.add_imm(1, -32), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
+        b.stx_dw(10, 1, at),
+        b.mov_reg(2, 8), kbrake_lsh(2, 8), b.mov_reg(3, 9), add_reg(2, 3), b.stx_dw(10, 2, at + 8),
+        b.stx_dw(10, 6, at + 16),
+        b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, at + 24),
+        b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, at + 32),   # la sesión, o la unidad
+        b.mov_reg(1, 10), b.add_imm(1, at + 40), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
+        *[b.st_dw(10, at + i, 0) for i in range(56, LOG_VALUE, 8)],
+        *([] if u is None else [
+            b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "unnamed"),
+            b.ldx_dw(1, 0, u["cgroups"]), ("jeq_imm", 1, 0, "unnamed"),
+            b.ldx_dw(1, 1, u["dfl_cgrp"]), ("jeq_imm", 1, 0, "unnamed"),
+            b.ldx_w(2, 1, u["level"]), b.stx_dw(10, 2, at + 56),
+            b.ldx_dw(1, 1, u["kn"]), ("jeq_imm", 1, 0, "unnamed"),
+            b.ldx_dw(3, 1, u["name"]),
+            b.mov_reg(1, 10), b.add_imm(1, at + 64), b.mov_imm(2, UNIT_NAME), b.call(HELPER_PROBE_READ_KERNEL_STR),
+            "unnamed"]),
         b.ld_map_fd(1, log_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
-        b.mov_reg(3, 10), b.add_imm(3, -72), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]
+        b.mov_reg(3, 10), b.add_imm(3, at), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]
 
 
 def kexec_mem_program(off: dict, state_fd: int, exes_fd: int, log_fd: int) -> bytes:
@@ -371,7 +390,7 @@ def kexec_mem_program(off: dict, state_fd: int, exes_fd: int, log_fd: int) -> by
         b.ldx_dw(2, 7, 24), b.and_imm(2, BPF_F_KEXEC), ("jeq_imm", 2, 0, "allow"),
         b.call(b.HELPER_KTIME), b.ldx_dw(3, 7, 0), ("jgt_reg", 3, 0, "allow"),
         b.mov_imm(6, 1), b.mov_imm(8, 0), b.mov_imm(9, KIND_KEXEC_MEM),
-        *_record(log_fd),
+        *_record(log_fd, off),
         b.mov_imm(0, -b.EPERM),
         b.exit_(),
         "allow",
@@ -434,7 +453,7 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int, win_fd: int |
             "mwin", b.mov_imm(6, 3), ("ja", "record"),           # dentro de la ventana de tu palabra
             "mdeny", b.mov_imm(6, 1), ("ja", "record"),          # negado
             *_kexec_branch(hook, off, win_fd, kdump_fd, exes_fd),
-            *_record(log_fd),
+            *_record(log_fd, off),
             ("jne_imm", 6, 1, "allow"),
             b.mov_imm(0, -b.EPERM),
             b.exit_(),
@@ -809,12 +828,14 @@ class ModGuard:
 
     def _load_programs(self) -> list[int]:
         """Los programas de leer y de cargar código. Un núcleo que no deja leer los registros de la llamada desde ahí se
-        queda sin distinguir kdump; uno que no deja comprobar a su kexec, con la ventana para él, como para todos."""
-        regs, ident = self.off.get("kexec"), self.off.get("ident")
+        queda sin distinguir kdump; uno que no deja comprobar a su kexec, con la ventana para él, como para todos; y uno
+        que no deja leer el nombre del cgroup, sin el nombre de las unidades que ya acabaron."""
+        regs, ident, unit = self.off.get("kexec"), self.off.get("ident"), self.off.get("unit")
         tries = [(regs, ident)] + ([(None, ident)] if regs else []) + ([(regs, None)] if ident else []) + \
             ([(None, None)] if regs and ident else [])
-        for i, (kexec, who) in enumerate(tries):
-            self.off["kexec"], self.off["ident"] = kexec, who
+        tries = [(*t, u) for u in ((unit, None) if unit else (None,)) for t in tries]
+        for i, (kexec, who, name) in enumerate(tries):
+            self.off["kexec"], self.off["ident"], self.off["unit"] = kexec, who, name
             fds: list[int] = []
             try:
                 for hook in ("read", "load"):
@@ -1034,10 +1055,11 @@ class ModGuard:
             tgid = struct.unpack("<I", k)[0]
             n, kv, decision, ugid, slice_id = struct.unpack_from("<QQQQQ", v)
             d = DECIDED.get(int(decision), "?")
+            unit, short = _from_unit(slice_id, v) if d == "allowed" or (kv & 0xFF) != KIND_MODULE else (None, False)
             out.append({"pid": tgid, "n": int(n), "kind": KIND_NAME.get(int(kv & 0xFF), "module"),
                         "via": "memory" if (kv >> 8) == 2 else "file", "decision": d,
                         "uid": int(ugid & 0xFFFFFFFF), "session_uid": session_uid(slice_id),
-                        "unit": unit_of(slice_id) if d == "allowed" or (kv & 0xFF) != KIND_MODULE else None,
+                        "unit": unit, **({"short": True} if short else {}),
                         **({"typed": self.off.get("kexec") is not None} if (kv & 0xFF) != KIND_MODULE else {}),
                         # negado con una ventana abierta: quien cargaba no era de su sesión
                         **({"window": "other"} if d == "denied" and self.unlock_until_ns > time.monotonic_ns() else {}),
@@ -1092,6 +1114,41 @@ def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
         except OSError:
             continue
     return ""
+
+
+UNIT_FILE = re.compile(r"[\w:.@\\-]+\.(?:service|scope|socket|mount|swap)", re.A)
+TRANSIENT_DIR = "/run/systemd/transient"
+UNIT_ROOTS = ("/etc/systemd/system", "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
+              "/run/systemd/system", "/run/systemd/generator.early", "/run/systemd/generator",
+              "/run/systemd/generator.late")
+
+
+def _from_unit(cg_id: int, v: bytes) -> tuple[str | None, bool]:
+    """(la unidad desde la que se cargó, ¿es efímera?). La que ya acabó no tiene cgroup: vale el nombre que apuntó el
+    núcleo al cargar (el de una unidad de una slice, o de una plantilla en la suya); si no lo hay, «»."""
+    unit = unit_of(cg_id)
+    ended = unit == ""
+    if ended:
+        level = struct.unpack_from("<Q", v, 56)[0]
+        name = v[64:64 + UNIT_NAME].split(b"\0", 1)[0].decode("utf-8", "replace")
+        unit = name if level in (2, 3) and (UNIT_FILE.fullmatch(name) or len(name) == UNIT_NAME - 1) else ""
+    return unit, unit is not None and short_lived(unit, ended)
+
+
+def short_lived(unit: str, ended: bool, transient: str = TRANSIENT_DIR, roots=UNIT_ROOTS) -> bool:
+    """¿Se creó esa unidad para un rato (systemd-run) o está instalada en este servidor? De la que sigue lo dice systemd
+    (guarda aparte los servicios sin fichero; los scope, como el de cada contenedor, no lo tienen nunca); de la que
+    acabó, que su fichero, o el de su plantilla, esté."""
+    name = unit.rsplit("/", 1)[-1]
+    if not name or name.startswith("run-") or \
+            (name.endswith(".service") and os.path.lexists(os.path.join(transient, name))):
+        return True
+    if not ended:
+        return False
+    stem, at, rest = name.partition("@")
+    kind = name.rsplit(".", 1)[-1] if UNIT_FILE.fullmatch(name) else "service"     # cortado, sin su final: un servicio
+    files = [name] + ([f"{stem}@.{kind}"] if at and rest else [])
+    return not any(os.path.lexists(os.path.join(r, f)) for r in roots for f in files)
 
 
 def running_exe(pid: int, ino: int, kdev: int, proc: str = "/proc") -> str | None:
@@ -1202,15 +1259,13 @@ def findings(events: list[dict]) -> list[dict]:
                                   "with self-protection on it needs a window:  arx protect on"),
                         "target": {"pid": e.get("pid"), "comm": e.get("comm"), "unit": e.get("unit")},
                         "fp_key": f"kernel_code_unit|{e.get('kind')}|{e.get('comm')}|{e.get('unit')}"})
-        elif d == "allowed" and e.get("unit") is not None and (e.get("unit") == "" or
-                                                              str(e["unit"]).rsplit("/", 1)[-1].startswith("run-")):
-            # un servicio que ya no existe o una unidad de systemd-run: aviso propio
-            unit = e.get("unit") or tr("a unit that no longer exists")
+        elif d == "allowed" and e.get("short"):     # una unidad que nadie instaló (systemd-run): aviso propio
+            unit = e.get("unit") or tr("a service that has already ended")
             out.append({"sev": "high", "kind": "kernel_code_load",
                         "detail": tr("{who} loaded {what} from {unit} (a short-lived unit)", who=who, what=what,
                                      unit=unit),
-                        "why": tr("Docker, udev and the kernel load modules from units that stay; a transient one "
-                                  "(systemd-run) is unusual"),
+                        "why": tr("the distribution's services, Docker and udev load modules from units installed on "
+                                  "this server; one made for the occasion (systemd-run) is unusual"),
                         "target": {"pid": e.get("pid"), "comm": e.get("comm"), "unit": e.get("unit")},
                         "fp_key": f"kernel_code_unit|{e.get('comm')}|{e.get('unit')}"})
         elif d == "window":
@@ -1231,7 +1286,7 @@ def _place(e: dict) -> str:
     """Desde dónde: la sesión de alguien, o la unidad."""
     if e.get("session_uid") is not None:
         return tr("a session of {user}", user=e.get("user") or e["session_uid"])
-    return e.get("unit") or (tr("a unit that no longer exists") if e.get("unit") == "" else tr("outside any service"))
+    return e.get("unit") or (tr("a service that has already ended") if e.get("unit") == "" else tr("outside any service"))
 
 
 def _not_its_window(e: dict) -> str:
@@ -1294,7 +1349,8 @@ def _kdump_finding(e: dict, who: str) -> dict | None:
             tr("the crash kernel (kdump) was unloaded: if the server panics it will not save a dump"),
             "why": tr("the crash kernel is what runs if the server panics. To have it again:  arx protect modules unlock "
                       "--minutes 10  and then systemctl restart kdump (kdump-tools on Debian and Ubuntu)"),
-            "fp_key": f"kernel_code_unload|{e.get('exe') or e.get('comm')}|{int(float(e.get('at') or 0)) // 3600}"}
+            "fp_key": f"kernel_code_unload|{'window' if e.get('window') == 'open' else 'none'}|"
+                      f"{e.get('exe') or e.get('comm')}|{int(float(e.get('at') or 0)) // 3600}"}
 
 
 def _kexec_finding(e: dict, who: str) -> dict:
@@ -1315,19 +1371,23 @@ def _kexec_finding(e: dict, who: str) -> dict:
         return {"sev": "crit" if changed else "high", "kind": "kernel_code_denied", "target": target,
                 "detail": tr("the kernel refused {who} loading a crash kernel (kdump) from {place}: {why}; {now}", who=who,
                              place=place, why=why_not, now=now) if why_not else
+                tr("the kernel refused {who} loading a crash kernel (kdump) from {place} with a window that is not "
+                   "its own; {now}", who=who, place=place, now=now) if e.get("window") in ("other", "none") else
                 tr("the kernel refused {who} loading a crash kernel (kdump) from {place} without an open "
                    "window; {now}", who=who, place=place, now=now),
                 "why": tr("the crash kernel is what runs if the server panics. If it was you, or an update that "
                           "restarted kdump:  arx protect modules unlock --minutes 10  and then systemctl restart kdump "
                           "(kdump-tools on Debian and Ubuntu)") + accept + _not_its_window(e),
-                "fp_key": f"kernel_code_denied|kdump|{key}" + (f"|{e['why_not']}" if changed else "")}
+                "fp_key": f"kernel_code_denied|kdump|{key}|{e.get('why_not') or e.get('window') or 'no window'}"}
     return {"sev": "crit", "kind": "kernel_code_denied", "target": target,
-            "detail": tr("the kernel refused {who} loading a kernel for kexec from {place} without an open window",
-                         who=who, place=place),
+            "detail": tr("the kernel refused {who} loading a kernel for kexec from {place} with a window that is not its "
+                         "own", who=who, place=place) if e.get("window") in ("other", "none") else
+            tr("the kernel refused {who} loading a kernel for kexec from {place} without an open window",
+               who=who, place=place),
             "why": tr("kexec swaps the running kernel for another one without going through the firmware. If you "
                       "want to restart that way:  arx protect modules unlock --minutes 10  and then systemctl kexec; "
                       "a normal reboot needs nothing") + _not_its_window(e),
-            "fp_key": f"kernel_code_denied|kexec|{key}"}
+            "fp_key": f"kernel_code_denied|kexec|{key}|{e.get('window') or 'no window'}"}
 
 
 def _bpf_load_finding(e: dict, who: str) -> dict | None:

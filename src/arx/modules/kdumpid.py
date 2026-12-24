@@ -76,7 +76,7 @@ ALLOW_S = 10.0              # lo que dura su identidad en el núcleo
 REFUSED_S = 120.0
 KNOWN_MAX, CONF_MAX, CHAIN_MAX, WRITERS_MAX = 32, 400, 24, 256
 HASH_MAX = 1 << 30
-INITRD_NAME = re.compile(r"initr(d|amfs)", re.I)
+INITRD_NAME = re.compile(r"\.?initr(d|amfs)", re.I)       # al principio de su nombre
 
 
 class Refused(Exception):
@@ -499,7 +499,7 @@ class Watch:
     @staticmethod
     def _is_initrd(efd: int) -> bool:
         try:
-            return bool(INITRD_NAME.search(os.path.basename(os.readlink(f"/proc/self/fd/{efd}"))))
+            return bool(INITRD_NAME.match(os.path.basename(os.readlink(f"/proc/self/fd/{efd}"))))
         except OSError:
             return False
 
@@ -864,7 +864,7 @@ class Watch:
                 continue
             for n in names:
                 p = os.path.join(d, n)
-                if INITRD_NAME.search(n) and (d != "/boot" or "kdump" in n) and not os.path.islink(p):
+                if INITRD_NAME.match(n) and (d != "/boot" or "kdump" in n) and not os.path.islink(p):
                     sha = digest(p)
                     if sha:
                         out[sha] = p

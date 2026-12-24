@@ -3547,6 +3547,9 @@ ES = {
     # 0.1.2 · núcleo: kexec con ventana para todos, y los módulos que se cargan a demanda (kdoors)
     "a crash kernel (kdump)": "un núcleo de volcado (kdump)",
     "a session of {user}": "una sesión de {user}",
+    "the kernel refused {who} loading a crash kernel (kdump) from {place} with a window that is not its own; {now}":
+        "el núcleo impidió a {who} cargar un núcleo de volcado (kdump) desde {place} con una ventana que no es la suya; "
+        "{now}",
     "the kernel refused {who} loading a crash kernel (kdump) from {place} without an open window; {now}":
         "el núcleo impidió a {who} cargar un núcleo de volcado (kdump) desde {place} sin una ventana abierta; {now}",
     "the one that was loaded is still there": "sigue el que estaba cargado",
@@ -3557,6 +3560,8 @@ ES = {
         "el núcleo de volcado es lo que corre si el servidor se cae. Si fuiste tú, o una actualización que reinició "
         "kdump:  arx protect modules unlock --minutes 10  y después systemctl restart kdump (kdump-tools en Debian y "
         "Ubuntu)",
+    "the kernel refused {who} loading a kernel for kexec from {place} with a window that is not its own":
+        "el núcleo impidió a {who} cargar un núcleo para kexec desde {place} con una ventana que no es la suya",
     "the kernel refused {who} loading a kernel for kexec from {place} without an open window":
         "el núcleo impidió a {who} cargar un núcleo para kexec desde {place} sin una ventana abierta",
     "kexec swaps the running kernel for another one without going through the firmware. If you want to restart that "
@@ -3821,12 +3826,14 @@ ES = {
         'el programa ya no está: ni en disco ni corriendo',
     'Arx already contained that account':
         'Arx ya contuvo esa cuenta',
-    'a unit that no longer exists':
-        'una unidad que ya no existe',
+    'a service that has already ended':
+        'un servicio que ya acabó',
     "{who} loaded {what} from {unit} (a short-lived unit)":
         "{who} cargó {what} desde {unit} (una unidad efímera)",
-    'Docker, udev and the kernel load modules from units that stay; a transient one (systemd-run) is unusual':
-        'Docker, udev y el kernel cargan módulos desde unidades que se quedan; una efímera (systemd-run) es rara',
+    "the distribution's services, Docker and udev load modules from units installed on this server; one made for the "
+    "occasion (systemd-run) is unusual":
+        "los servicios de la distribución, Docker y udev cargan módulos desde unidades instaladas en este servidor; una "
+        "creada para la ocasión (systemd-run) no es habitual",
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':

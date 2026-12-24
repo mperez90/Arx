@@ -248,8 +248,9 @@ def sweep() -> tuple[list, list]:
                       "file_flags": 88} for size, load, file in ((8, 246, 320), (4, 104, 294))]
     for lu, kexec in ((lu, k) for lu in (8, None) for k in regs):
         moff = {"arg": AnyOff(), "loginuid": lu, "kexec": kexec}
-        for hook in ("read", "load"):
-            run(f"modguard {hook} loginuid={lu} kexec={kexec}", lambda h=hook, o=moff: modguard.load_program(h, o, 3, 4))
+        for hook, unit in (("read", None), ("load", None), ("read", AnyOff()), ("load", AnyOff())):
+            run(f"modguard {hook} loginuid={lu} kexec={kexec} unidad={unit is not None}",
+                lambda h=hook, o={**moff, "unit": unit}: modguard.load_program(h, o, 3, 4))
         run(f"modguard request loginuid={lu}", lambda o=moff: modguard.request_program(o, 3, 4))
         run(f"modguard request con puertas loginuid={lu}",
             lambda o={**moff, "arg": AnyOff(), "ident": AnyOff()}: modguard.request_program(o, 3, 4, 5, 6))
