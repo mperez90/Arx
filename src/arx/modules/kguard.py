@@ -149,8 +149,8 @@ def offsets(btf: b.BTF) -> dict:
     m = btf.member
     out: dict = {"hooks": {}, "arg": {},
                  "loginuid": m("task_struct", "loginuid"), "sessionid": m("task_struct", "sessionid"),
-                 "tgid": m("task_struct", "tgid"),
-                 "group_leader": m("task_struct", "group_leader"), "start_boottime": m("task_struct", "start_boottime"),
+                 "tgid": m("task_struct", "tgid"), "group_leader": m("task_struct", "group_leader"),
+                 "start_boottime": m("task_struct", "start_boottime") or m("task_struct", "real_start_time"),
                  "comm": m("task_struct", "comm"),
                  "cred_uid": m("cred", "uid"), "cred_euid": m("cred", "euid"), "cred_suid": m("cred", "suid"),
                  "cred_fsuid": m("cred", "fsuid"), "cred_gid": m("cred", "gid"), "cred_egid": m("cred", "egid"),
@@ -1346,6 +1346,13 @@ class KernelCover:
             self.why["pin_guard"] = tr("the pinned lineage is not guarded on this kernel (it needs the shield maps "
                                        "and the inode and bpf_map hooks)")
             return
+        if not sh.has_arx(os.getpid()):
+            # la guarda niega a quien no sea Arx: hasta que el gate está comprobado como tal, no se pone (retry_pin_guard)
+            self.pin_waits = True
+            self.why["pin_guard"] = tr("waiting until the gate is verified as Arx's own process")
+            return
+        self.pin_waits = False
+        self.why.pop("pin_guard", None)
         try:
             self.pindir_fd = self._map(16, 8, 4, b"arx_ks_pindir")
             self.pinids_fd = self._map(4, 8, 64, b"arx_ks_pinids")
@@ -1359,7 +1366,7 @@ class KernelCover:
             if isinstance(mid, int) and mid:
                 b.map_update(self.pinids_fd, struct.pack("<I", mid), struct.pack("<Q", 1))
         fds = {"pindir": self.pindir_fd, "pinids": self.pinids_fd, "pindeny": self.pindeny_fd,
-               "arxcg": sh.fds_dict()["arxcg"]}
+               "arxid": sh.fds_dict()["arxid"]}
         self.pin_seen: dict[int, int] = {}
         for name, (func, dirs) in _ks.PIN_GUARD.items():
             tid = (self.off.get("func_ids") or {}).get(func)
@@ -1373,6 +1380,13 @@ class KernelCover:
                 self.loaded[name] = True
             except b.BpfError as e:
                 self.why[name] = str(e)[:300]
+
+    def retry_pin_guard(self) -> bool:
+        """La guarda de lo clavado, si esperaba a que el gate estuviera comprobado y ya lo está. True si se puso ahora."""
+        if not getattr(self, "pin_waits", False):
+            return False
+        self._load_pin_guard()
+        return not self.pin_waits
 
     def set_valuable(self, trees, budget: int, window_s: int, accept=False, budgets: dict | None = None,
                      actor_budgets: dict | None = None, names: dict | None = None, roots: dict | None = None) -> dict:
@@ -1389,7 +1403,7 @@ class KernelCover:
                 self.why["valuable"] = tr("its maps could not be created")
                 return {}
             try:
-                vb = self.valuable = _ks.ValuableBrake(self.off, self.shield.fds_dict()["arxcg"],
+                vb = self.valuable = _ks.ValuableBrake(self.off, self.shield.fds_dict()["arxid"],
                                                        self.shield.fds_dict().get("exempt"))
             except b.BpfError as e:
                 self.why["valuable"] = str(e)[:200]
@@ -1603,6 +1617,8 @@ class KernelCover:
                 # (#11), siguen apuntando y el gate siguiente lo retoma sin hueco
                 self.lineage.disarm()
             self.armed = False
+        if getattr(self, "shield", None) is not None and hasattr(self.shield, "release"):
+            self.shield.release()   # otro hilo del gate puede estar poniendo al día su mapa de identidad
         mine = set(self.fds)
         b.close_fds(self.fds, links=[x[2] for x in getattr(self, "links", []) if x[2] in mine])
         self.fds = []
@@ -1870,6 +1886,7 @@ def act(ev: dict, *_ignored) -> dict:
 
 
 def _arx(pid: int) -> bool:
+    """¿Es de Arx, o puede serlo (una unidad en duda)? Solo para no pararlo: quien esté en duda se avisa igual."""
     try:
         from arx.modules import selfprotect
         return pid in selfprotect.arx_procs()

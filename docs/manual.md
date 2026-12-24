@@ -3137,7 +3137,7 @@ sudo arx doctor --network      # also checks that the improvement collector is r
 
 It checks the version, the 24/7 service and the age of its last sweep, the process and
 sensitive-file watchers, auditd and its rules, the isolation of helpers, the baseline, that Arx itself
-was not changed, the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
+was not changed, whether Arx's own connections go ahead of its blocks (`own_sockets`), the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
 mode, any domain made permissive, how many profiles enforce, and whether the policy denied Arx anything) and
 the host (clock, disk, nftables, cgroup v2, and each program Arx uses that is only outside the system folders,
 such as a docker from snap or a zfs built by hand, with what Arx does not do because of it; a file the system proxy
@@ -3199,7 +3199,7 @@ sudo arx witness verify <server>             # check its copy of that server's l
 On each server to protect:
 
 ```bash
-sudo arx witness add https://witness:8445 --pin <sha256> --code <code> --key <key>   # pair (account; printed by `pair`)
+sudo arx witness add https://witness:8445 --pin <sha256> --key <key>   # pair (account): asks for the code `pair` printed (or --code-stdin)
 sudo arx witness status                      # witnesses, last beat accepted, how much log was sent
 sudo arx witness test                        # a beat now (account)
 sudo arx witness pause 30m --reason "kernel upgrade"   # you are going to stop Arx (account; at most 24 h)
@@ -3571,7 +3571,7 @@ sudo arx console passkey                     # a one-time code to add a passkey 
 sudo arx console password                    # the console key: with the 6-digit code, the other way in
 ```
 
-On each server: `sudo arx witness add https://console:8445 --pin <sha256> --code <code>` (it is recognised as a
+On each server: `sudo arx witness add https://console:8445 --pin <sha256>`, typing the code when asked (it is recognised as a
 console by itself). Then open the screen from your computer through an SSH tunnel:
 
 ```bash
@@ -3694,11 +3694,18 @@ Measured on a cloud server (Debian 13, as root): `kill -9`, `kill -STOP` and `pk
 `/proc/<pid>/mem` all failed, the guard kept its pid and every attempt reached the incident log.
 
 **Who is Arx.** For the gate, Arx is the process systemd started with the unit (a child of PID 1, born when the unit
-started, running Arx's program); if systemd names another main process, that is a critical alert and the real guard
-keeps its protection. If two processes could be it, Arx protects both, gives neither the guard's rights and raises a
-critical alert until one is left. Processes that are not Arx inside its cgroups are stopped by the gate within two
-seconds, and a command or drop-in added to Arx's units (`ExecReload=`, `TimeoutSec=infinity`, other resource settings)
-is an alert.
+started) that runs Arx's program and nothing else: the system's Python, the file Arx's package installed, the unit's
+exact command, and code from the system's folders. If systemd names another main process, that is a critical alert and
+the real guard keeps its protection. If two processes could be it, Arx protects both, gives neither the guard's rights
+and raises a critical alert until one is left. Processes that are not Arx inside its cgroups are stopped by the gate
+within two seconds, and a command or drop-in added to Arx's units (`ExecReload=`, `TimeoutSec=infinity`, other resource
+settings) is an alert.
+
+A setting that does not change what the unit runs (limits, priorities, order, restarts, more isolation, or a proxy:
+`Environment=HTTPS_PROXY=…`, and the same for `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`) is that alert and nothing more:
+the process is still Arx. With any other setting or variable, the gate does not take that process as Arx, and the
+alert names the setting and its file. An interpreter registered with the kernel (binfmt_misc) for a program that starts
+Arx is a high alert, with the command that removes it.
 
 Without the `bpf` LSM, `arx protect` says so and how to turn it on; the first two walls and the alerts remain.
 
@@ -3982,7 +3989,7 @@ Core is free and needs no key. Pro and Business open after Core's testing phase.
 
 ```bash
 sudo arx license status                # tier, key (redacted), expiry, last check
-sudo arx license activate <KEY>        # activate a Pro/Business key on this server
+sudo arx license activate              # activate a Pro/Business key on this server (asks for it; or --key-stdin)
 sudo arx license deactivate            # release the activation (before reinstalling the server)
 ```
 
@@ -3992,7 +3999,7 @@ and, at worst, falls back to Core: the defense never stops.
 **Fleet (Business):**
 
 ```bash
-sudo arx fleet enroll --console <URL> --token <TOKEN>
+sudo arx fleet enroll --console <URL>   # asks for the token (or --token-stdin)
 sudo arx fleet status
 sudo arx fleet sync            # heartbeat and incidents now
 ```
@@ -4202,9 +4209,9 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | what fails and how to fix it |
 | `arx notify` | `test` | test the alert channels |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | improvement program |
-| `arx license` | `activate <KEY>`, `status`, `deactivate` | license |
-| `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | fleet console (Business) |
-| `arx witness` | `add <URL> --pin <sha256> --code <code> [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
+| `arx license` | `activate [--key-stdin]`, `status`, `deactivate` | license |
+| `arx fleet` | `enroll --console <URL> [--token-stdin]`, `status`, `sync` | fleet console (Business) |
+| `arx witness` | `add <URL> --pin <sha256> --key <key> [--code-stdin] [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | known vulnerabilities: exploited, exposed, installable; a security review with your model (section 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <tree>` | self-protection: nobody stops Arx without an account (section 11.16) |

@@ -52,6 +52,15 @@ fail() { echo "[FAIL] $1"; FAILED=1; }
 check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 v() { limactl shell "$VM" sudo "$@"; }
 vsh() { limactl shell "$VM" sudo sh -c "$1"; }
+# testigo: systemd de la VM contesta el estado (inactive o failed); no basta con que limactl o systemctl fallen
+unit_stopped() { local s; s=$(v systemctl show -p ActiveState --value "$1") || return 1; s=${s%$'\r'}
+  [ "$s" = inactive ] || [ "$s" = failed ]; }
+# testigo: la VM contesta antes de que cuente que algo no está
+vm_absent() { v true || return 1; ! v test -e "$1"; }
+# testigo: tras el intento, systemd dice que la unidad sigue activa (no basta con que limactl falle)
+stop_refused() { v true || return 1; ! v systemctl stop "$1" 2>/dev/null && v systemctl is-active -q "$1"; }
+# testigo: la VM contesta y mountpoint sale con 32, su «no es un punto de montaje» (no con 1, un error)
+not_mounted() { v true || return 1; v mountpoint -q "$1"; [ $? = 32 ]; }
 # con plazo de reloj (si el Mac se duerme, no un bucle sin fin)
 within() { local end=$((SECONDS + $1)); shift; while [ $SECONDS -lt $end ]; do "$@" && return 0; sleep 2; done; return 1; }
 running() { vsh "systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'"; }
@@ -219,7 +228,7 @@ check "cada systemctl stop, en ≤ $STOP_MAX_S s" all_fast
 
 step "B · con protección: $REBOOTS apagados"
 v arx protect on </dev/null 2>&1 | tail -1
-check "la protección, puesta (systemctl stop se niega)" bash -c "! limactl shell $VM sudo systemctl stop arx 2>/dev/null"
+check "la protección, puesta (systemctl stop se niega)" stop_refused arx
 R0=$(refused_count)
 S0=$(stops_crit)
 reboots "con protección" con
@@ -528,7 +537,8 @@ within 240 running || true
 within 60 v systemctl is-active -q arx || true
 sleep 60
 check "D6: tras un soft-reboot, Arx en marcha" v systemctl is-active -q arx arx-gate
-check "D6: sin la marca del apagado" v test ! -e /run/arx/shutdown-seen
+# testigo: /run/arx existe (Arx en marcha, la comprobación de arriba): que falte la marca dice algo
+check "D6: sin la marca del apagado" v sh -c 'test -d /run/arx && test ! -e /run/arx/shutdown-seen'
 check "D6: y sin ningún aviso de un apagado cancelado o sin terminar (${F6:-0} → $(false_alerts))" \
   test "$(false_alerts)" = "${F6:-0}"
 
@@ -999,7 +1009,7 @@ vsh "rm -rf /var/lib/arxlab-e8.py /var/lib/arxlab-e8.start /srv/arxlab-data /tmp
 vsh "sed -i 's#^/srv/arxlab/arxlib.img /var/lib/arx ext4 loop 0 0#/srv/arxlab/arxlib.img /var/lib/arx ext4 loop,nofail 0 0#' \
   /etc/fstab && mv /srv/arxlab/arxlib.img /srv/arxlab/arxlib.img.away"
 limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
-check "E2: el montaje de /var/lib/arx no está" bash -c "! limactl shell $VM sudo mountpoint -q /var/lib/arx"
+check "E2: el montaje de /var/lib/arx no está" not_mounted /var/lib/arx
 check "E2: el guardián, el vigía y el gate arrancan igual" within 120 v systemctl is-active -q arx arx-dnsearly arx-gate
 # E2b: ese /var/lib/arx (en el disco raíz), borrado y vuelto a crear con Arx en marcha: el directorio del gate ya no
 # existe, y vuelve a arrancar (lo dice); lo que anota llega al directorio de ahora
@@ -1029,7 +1039,7 @@ vsh "printf '[Unit]\nDescription=lab: montaje roto\n[Mount]\nWhat=/dev/disk/by-l
 limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
 check "E3: con una unidad de montaje rota para /var/log/arx, Arx arranca igual" \
   within 120 v systemctl is-active -q arx arx-dnsearly arx-gate
-check "E3: y esa unidad no la pide nadie" bash -c "! limactl shell $VM sudo systemctl is-active -q var-log-arx.mount"
+check "E3: y esa unidad no la pide nadie" unit_stopped var-log-arx.mount
 
 # D9-D11: un reinicio cancelado después de alcanzar shutdown.target (ya no queda ningún trabajo y el gestor sigue en
 # «stopping»). Mientras el disco del gate reposa, un intento de leer la memoria del gate (el núcleo lo niega y el gate lo
@@ -1158,9 +1168,10 @@ vsh "sed -i 's#^\(/srv/arxlab/arxlib.img /var/lib/arx ext4 \)loop 0 0#\1loop,_ne
 limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
 check "D10n: /var/lib/arx, montaje de red (quiere network-online.target)" \
   vsh "systemctl show -p Wants var-lib-arx.mount | grep -q network-online.target"
+# testigo: /var/lib/arx montado, el journal de PID 1 de este arranque leído y no vacío, y las tres unidades activas
 check "D10n: al arrancar, montado, sin ciclos de orden y con el gate, el vigía y el guardián en marcha" \
-  vsh "mountpoint -q /var/lib/arx && ! journalctl -b _PID=1 --no-pager -q | grep -qi 'ordering cycle' && \
-       systemctl is-active -q arx-gate arx-dnsearly arx"
+  vsh "mountpoint -q /var/lib/arx && j=\$(journalctl -b 0 _PID=1 --no-pager -q) && [ -n \"\$j\" ] && \
+       ! printf '%s\n' \"\$j\" | grep -qi 'ordering cycle' && systemctl is-active -q arx-gate arx-dnsearly arx"
 # el vigía arranca antes que la red (y que el montaje): hasta que el gate publica sus directorios, nada en el disco raíz
 boot_root_clean() { vsh "mkdir -p /mnt/arxlab-b0 && mount --bind / /mnt/arxlab-b0 && \
   n=\$(find /mnt/arxlab-b0/var/lib/arx -newermt @\$(( \$(date +%s) - \$(cut -d. -f1 /proc/uptime) )) | wc -l); \
@@ -1248,7 +1259,9 @@ check "D8: a los 5 min, el aviso de que el apagado no termina" grep -aq "$STUCK_
 d8_unmounted() { console_part "$SERIAL_DIR/d8.log" | grep -aq "Unmounted var-log.mount" && \
                  console_part "$SERIAL_DIR/d8.log" | grep -aq "Unmounted var-lib-arx.mount"; }
 check "D8: /var/log y /var/lib/arx, desmontados" d8_unmounted
-check "D8: sin «busy» ni nada forzado en la consola" test -z "$TROUBLE8"
+# testigo: la consola del apagado se copió y trae algo (y arriba se leyó en ella el aviso de los 5 min)
+no_trouble8() { [ -s "$SERIAL_DIR/d8.log" ] && [ -z "$TROUBLE8" ]; }
+check "D8: sin «busy» ni nada forzado en la consola" no_trouble8
 limactl start "$VM" >/dev/null 2>&1
 within 180 running || true
 vsh "systemctl disable --now arxlab-slow.service >/dev/null 2>&1; rm -f /etc/systemd/system/arxlab-slow.service; systemctl daemon-reload"

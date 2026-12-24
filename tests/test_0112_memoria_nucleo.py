@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import bpflsm as b, doctor, kguard as k, kshield as s, modguard as m, rootcheck, selfprotect, triage  # noqa: E402
 from test_0112_cuentas_gate import _Gate  # noqa: E402
-from test_0112_kexec_ventana import IDENT, KEXEC, NOW, OFF, UNSET, USER_CG, Run  # noqa: E402
+from test_0112_kexec_ventana import IDENT, KEXEC, NOW, OFF, START, UNSET, USER_CG, Run  # noqa: E402
 
 REASONS = {"LOCKDOWN_KCORE": 5, "LOCKDOWN_DEV_MEM": 6, "LOCKDOWN_BPF_READ_KERNEL": 7, "LOCKDOWN_BPF_WRITE_USER": 8,
            "LOCKDOWN_KPROBES": 9, "LOCKDOWN_HIBERNATION": 10, "LOCKDOWN_MSR": 11, "LOCKDOWN_PERF": 12, "LOCKDOWN_TRACEFS": 13}
@@ -58,7 +58,7 @@ class Kernel(Run):
             EXEMPT: {struct.pack("<QIIQ", KEXEC[0], KEXEC[1], 0, 0): struct.pack("<Q", exempt)} if exempt else {}})
         self.sizes.update({KSTATE: (4, 8), LOCK: (4, s.LOCK_VALUE), KLOG: (8, k.VALUE), KSEQ: (4, 8), EXEMPT: (24, 8),
                            ARXCG: (8, 4), MARKED: (4, 4), SESSIONS: (8, 4), NONADMINS: (4, 4), ADMINS: (4, 8),
-                           SLICES: (4, 8), LOADS: (4, m.LOADS_VALUE), DENIED: (4, 8), IDS: (8, 4), PROCS: (4, 4)})
+                           SLICES: (4, 8), LOADS: (4, m.LOADS_VALUE), DENIED: (4, 8), IDS: (8, 4), PROCS: (16, 4)})
 
     def helper(self, n, r):
         return self.up[r[1]] if n == b.HELPER_ANCESTOR_CGROUP else super().helper(n, r)
@@ -148,7 +148,7 @@ class Hibernating(unittest.TestCase):
 
 
 LOADS, DENIED, IDS, PROCS = 50, 51, 52, 53
-BOFF = {**OFF, "arg": {"bpf": 0, "attr": 1}}
+BOFF = {**OFF, "arg": {"bpf": 0, "attr": 1}, "group_leader": IDENT["group_leader"], "start": IDENT["start"]}
 
 
 def program():
@@ -204,6 +204,11 @@ class Loading(unittest.TestCase):
             (v,) = ker.tables[LOADS].values()
             self.assertEqual((struct.unpack_from("<Q", v)[0], m.LOAD_DECIDED[struct.unpack_from("<Q", v, 48)[0]],
                               struct.unpack_from("<I", v, 40)[0]), (len(order), "locked", KPROBE), order)
+        for t in (KPROBE, TRACING):                                      # de lo negado, lo último
+            ker.put(0xA000, 4, t)
+            ker.ask(m.BPF_PROG_LOAD, 0).ask(0xA000, 1).run(program())
+            (v,) = ker.tables[LOADS].values()
+            self.assertEqual(struct.unpack_from("<I", v, 40)[0], t)
 
 
 HOLD, WALK = 54, 55
@@ -263,10 +268,12 @@ class Asking(unittest.TestCase):
         self.assertEqual(self.counted(), (4, 1), "de otra clase")
 
     def test_arx_gets_its_own(self):
-        self.ker.tables[PROCS] = {SELF: b"\1\0\0\0"}
+        self.ker.tables[PROCS] = {b.ident_key(77, START): b"\1\0\0\0"}
         for cls in BY_ID:
             self.assertEqual(self.bpf(BY_ID[cls], 5), 0)
         self.assertEqual(self.counted(), (0, 0))
+        self.ker.tables[PROCS] = {b.ident_key(77, START + 1): b"\1\0\0\0"}         # el número de Arx, y otro proceso
+        self.assertEqual(self.bpf(BY_ID[m.OBJ_MAP], 5), -errno.ENOENT)
 
     def test_while_arx_creates_maps(self):
         """Aún no se sabe de quién es: no se dice que no existe."""

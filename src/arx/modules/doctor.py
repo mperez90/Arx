@@ -1186,6 +1186,24 @@ def check_kshield(c: dict) -> dict:
     return _check("kshield", OK, count)
 
 
+def check_own_sockets(c: dict) -> dict:
+    """¿Pasan las conexiones de Arx por delante de sus propios bloqueos (ownmark)? Lo que el guardián le dice al gate."""
+    from arx.modules import ownmark, selfprotect
+    st = (selfprotect.ask_gate({"op": "status"}) or {}).get("own_sockets")
+    if not isinstance(st, dict):
+        return _check("own_sockets", OK, tr("not checked: the gate has not heard from the guardian yet"))
+    if st.get("active"):
+        return _check("own_sockets", OK, tr("Arx's own connections go ahead of its blocks"))
+    if st.get("why") == ownmark.NO_CGROUP:
+        return _check("own_sockets", WARN, tr("Arx's own connections do not go ahead of its blocks: this system does not "
+                                              "give each service its own cgroup v2"),
+                      tr("boot with systemd.unified_cgroup_hierarchy=1; meanwhile Arx does not block the addresses it uses"))
+    return _check("own_sockets", WARN, tr("Arx's own connections do not go ahead of its blocks: {why}",
+                                          why=str(st.get("why") or "?")[:200]),
+                  tr("Arx tries again on its own, and meanwhile it does not block the addresses it uses; if it lasts, send "
+                     "this report (arx doctor --json)"))
+
+
 def check_valuable(c: dict) -> dict:
     """Los árboles valiosos (kernel.valuable): en qué punto está el presupuesto de cada uno (aprendiendo, día n de 7;
     fijado; o el suyo propio)."""
@@ -1363,8 +1381,9 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("valuable", check_valuable), ("dns_boot", check_dns_boot),
-          ("samba", check_samba))
+          ("tpm", check_tpm), ("kshield", check_kshield), ("valuable", check_valuable),
+          ("own_sockets", check_own_sockets),
+          ("dns_boot", check_dns_boot), ("samba", check_samba))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────
