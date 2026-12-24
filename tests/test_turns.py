@@ -1,6 +1,7 @@
 """Los hilos esenciales del gate: cuándo dio cada uno su última vuelta útil, qué se dice cuando no, y que un error no los para."""
 import contextlib
 import errno
+import inspect
 import io
 import json
 import os
@@ -209,6 +210,19 @@ class GivingUp(Clean):
         self.assertEqual(self.events(), [])
         self.assertEqual(self.counted(), {"gate._look_threads": 1})
 
+    def test_every_look_keeps_the_count_of_the_threads(self):
+        self.name = None
+        with mock.patch.object(turns, "look") as look:
+            self.look()
+        look.assert_called_once_with()
+
+    def test_the_loops_of_the_gate_look_before_they_beat(self):
+        alone, whole = inspect.getsource(gate._verifier_only), inspect.getsource(gate.run_service)
+        self.assertRegex(alone, r"_look_threads\(\)\n +if _beats\(keeper\):\n +_sd_notify\(\"WATCHDOG=1\"\)")
+        self.assertIn('looker.start()\n        turns.essential("watchdog", looker)\n', whole)
+        self.assertIn('if g.bait_error is None:\n                turns.mark("fanotify")\n            else:\n'
+                      '                turns.failed("fanotify", g.bait_error)\n', whole)
+
     def test_nothing_happens_without_a_reason_and_deaf_it_does_not_beat(self):
         self.name = None
         self.look()
@@ -339,6 +353,21 @@ class Accepting(Clean):
                     self.assertEqual(self.ask(), b"ok", "más veces que sitios, y el siguiente entra")
                 self.assertTrue(k._accept_thread.is_alive())
 
+    def test_what_fails_all_the_time_counts_and_waits_between_one_and_the_next(self):
+        slept, k = [], self.keeper(OSError(errno.EMFILE, "x"), OSError(errno.EMFILE, "x"))
+
+        def accept(_real=self.server.accept):
+            if not self.server.errors:
+                self.server.close()                               # se cierra mientras espera: no es un fallo, es el final
+                raise OSError(errno.EBADF, "cerrado")
+            return _real()
+        self.server.accept = accept
+        with mock.patch.object(selfprotect, "ACCEPT_AGAIN_S", 0.25), mock.patch.object(selfprotect.time, "sleep", slept.append):
+            k._accept()
+        self.assertEqual(slept, [0.25, 0.25])
+        self.assertEqual((turns._turns["accept"].fails, turns._turns["accept"].last), (2, None))
+        self.assertEqual(self.counted(), {"selfprotect.Keeper._accept": 2})
+
     def test_with_every_place_taken_the_next_is_told_at_once(self):
         k = self.keeper(slots=1)
         k._slots.acquire()
@@ -424,6 +453,11 @@ class Covering(Clean):
         self.assertEqual(self.k.accounts.seen, {1005})
         self.assertEqual(turns._turns["kcover"].fails, 1)
         self.assertEqual(self.counted(), {"selfprotect.Keeper._kc_loop": 2})
+
+    def test_a_turn_that_could_not_be_told_is_not_a_good_one(self):
+        self.k._kc_tell = mock.Mock(side_effect=TypeError("raro"))
+        self.assertEqual(self.loop(set()), [kguard.POLL_S])
+        self.assertEqual((turns._turns["kcover"].fails, turns._turns["kcover"].last), (1, None))
 
     def test_one_that_cannot_be_named_is_told_without_the_name(self):
         with mock.patch.object(selfprotect, "_exe", side_effect=[TypeError, "/b"]), mock.patch.object(selfprotect, "_user", lambda u: f"u{u}"):
@@ -511,6 +545,25 @@ class Watching(Clean):
                 mock.patch.object(g.stop, "wait", lambda s, real=g.stop: real.is_set()):
             gate._watchdog(g, mock.Mock())
         self.assertEqual(done, [g])
+
+
+class Writing(Clean):
+    def test_each_turn_of_the_writer_counts_only_if_it_was_good(self):
+        g = mock.Mock(stop=threading.Event())
+        rounds, seen, w = [False, True, KeyError("x")], [], gate._Writer(g)
+
+        def turn():
+            seen.append((turns._turns["writer"].last is not None) if "writer" in turns._turns else False)
+            got = rounds.pop(0)
+            if isinstance(got, Exception):
+                raise got
+            return got
+        w.round = turn
+        self.assertTrue(w.start())
+        w.thread.join(5)
+        self.assertEqual((rounds, seen), ([], [False, False, True]))
+        self.assertEqual((turns._turns["writer"].fails, turns._turns["writer"].error), (1, "KeyError"))
+        self.assertIs(turns.essentials()["writer"], w.thread)
 
 
 class Others(Clean):

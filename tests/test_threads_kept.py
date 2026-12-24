@@ -147,6 +147,19 @@ class EveryLoop(unittest.TestCase):
                          {"f": ["work:4"]})
 
 
+class Handed(unittest.TestCase):
+    def test_what_is_kept_is_given_and_not_already_done(self):
+        """`vitals.keep` recibe la función: con unos paréntesis de más, ya habría corrido (y sin quien la cuide)."""
+        n = 0
+        for path in sorted(SRC.rglob("*.py")):
+            for c in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(c, ast.Call) and any(k.arg == "target" and getattr(k.value, "attr", "") == "keep" for k in c.keywords):
+                    args = next(k.value for k in c.keywords if k.arg == "args")
+                    self.assertIsInstance(args.elts[0], (ast.Name, ast.Attribute), f"{path.name}:{c.lineno}")
+                    n += 1
+        self.assertGreater(n, 1)
+
+
 class Kept(unittest.TestCase):
     def setUp(self):
         self.waits, self.now = [], 0.0

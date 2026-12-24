@@ -3041,7 +3041,7 @@ def _look_threads() -> None:
     (`findings`): el guardián la lee aunque el gate ya no esté."""
     turns.look()
     name, now = turns.hopeless(), time.monotonic()
-    if name is None or _giving_up["done"] or now < _giving_up["next"]:
+    if name is None or now < _giving_up["next"]:
         return
     _giving_up["next"] = now + GIVE_UP_AGAIN_S
     try:
