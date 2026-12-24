@@ -217,6 +217,7 @@ def offsets(btf: b.BTF) -> dict:
            "pid_level": m("pid", "level"), "fs_root": m("fs_struct", "root"),
            "mnt_ns": m("nsproxy", "mnt_ns"), "mntns_inum": _mntns_inum(btf),
            "vfs_sb": m("vfsmount", "mnt_sb"), "sock_sk": m("socket", "sk"),
+           "file_hash": "BPF_FUNC_ima_file_hash" in enum_values(btf, "bpf_func_id"),       # 5.18+
            "lockdown": enum_values(btf, "lockdown_reason"), "map_id": m("bpf_map", "id"),
            # revisión de L1 (#16): el idmap del montaje (6.3+: mnt_idmap; 5.12-6.2: mnt_userns; antes no hay)
            "mnt_idmap": m("vfsmount", "mnt_idmap") if m("vfsmount", "mnt_idmap") is not None else

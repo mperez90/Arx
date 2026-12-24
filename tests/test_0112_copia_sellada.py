@@ -579,16 +579,25 @@ class TheCover(unittest.TestCase):
         kc.close()
         copies.close.assert_called_once_with()
 
-    def test_the_variant_without_the_hash_is_not_a_failure(self):
-        kc = self.cover()
-        kc.off, kc.why, kc.modes, kc.loaded = {"hooks": {"memexec": 1}}, {}, {}, {}
-        kc._link = mock.Mock()
-        refused = b.BpfError(22, "invalid func unknown#193")
-        with mock.patch.object(b, "prog_load", side_effect=[refused, (9, "")]) as load, \
-                mock.patch.object(kguard, "program", return_value=b"") as program:
-            kc._load_shield("memexec", {})
-        self.assertEqual((load.call_count, kc.why, kc.sleepable), (2, {}, {"memexec": False}))
-        self.assertEqual([c.args[2]["_sleepable"] for c in program.mock_calls], [True, False])
+    def test_which_variant_is_loaded(self):
+        """La que resume, solo si este núcleo sabe; la otra no es un fallo, y tampoco si el núcleo no admite la primera."""
+        refused = b.BpfError(22, "Sleepable programs can only use array, hash, and ringbuf maps")
+        for has, answers_, asked in ((True, [(9, "")], [True]), (False, [(9, "")], [False]),
+                                     (True, [refused, (9, "")], [True, False])):
+            kc = self.cover()
+            kc.off, kc.why, kc.modes, kc.loaded = {"hooks": {"memexec": 1}, "file_hash": has}, {}, {}, {}
+            kc._link = mock.Mock()
+            with mock.patch.object(b, "prog_load", side_effect=answers_) as load, \
+                    mock.patch.object(kguard, "program", return_value=b"") as program:
+                kc._load_shield("memexec", {})
+            self.assertEqual((load.call_count, kc.why, kc.sleepable), (len(asked), {}, {"memexec": asked[-1]}))
+            self.assertEqual([c.args[2]["_sleepable"] for c in program.mock_calls], asked)
+
+    def test_whether_this_kernel_can_hash(self):
+        for names, has in (({"BPF_FUNC_ima_inode_hash": 161, "BPF_FUNC_ima_file_hash": 193}, True),
+                           ({"BPF_FUNC_ima_inode_hash": 161}, False), ({}, False)):
+            with mock.patch.object(kshield, "enum_values", lambda _btf, what, n=names: n if what == "bpf_func_id" else {}):
+                self.assertIs(kshield.offsets(b.BTF(b.INT_AND_U64))["file_hash"], has)
 
 
 class TheMap(unittest.TestCase):

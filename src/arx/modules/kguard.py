@@ -1247,10 +1247,11 @@ class KernelCover:
         return {h: why for h, why in (self.why or {}).items() if h not in self.loaded and h not in absent}
 
     def _load_shield(self, hook: str, fds: dict) -> None:
-        """Un programa de kshield: dormible primero donde sirve (bpf_ima_file_hash, 5.18+), y si el núcleo no lo admite
-        (sin programas dormibles, sin el ayudante, o un mapa LRU que un dormible no puede usar), sin dormir: ahí la copia
-        sellada de un runtime la compara el gate (sealedcopy). `sleepable` dice cuál quedó."""
-        tries = ([(True, _ks.BPF_F_SLEEPABLE)] if hook in _ks.SLEEPABLE else []) + [(False, 0)]
+        """Un programa de kshield: dormible donde sirve (el núcleo tiene bpf_ima_file_hash, 5.18+) y, si no, o si no lo
+        admite (un mapa LRU que un dormible no puede usar), sin dormir: ahí la copia sellada de un runtime la compara el
+        gate (sealedcopy). `sleepable` dice cuál quedó."""
+        hashes = hook in _ks.SLEEPABLE and self.off.get("file_hash")
+        tries = ([(True, _ks.BPF_F_SLEEPABLE)] if hashes else []) + [(False, 0)]
         last = None
         for sleepable, flags in tries:
             try:
