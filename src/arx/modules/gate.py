@@ -3074,7 +3074,7 @@ def start_wait() -> tuple[float, int]:
     n, b_at = 0, None
     if p is not None:
         try:
-            got = json.loads(p.read_text(encoding="utf-8"))
+            got = json.loads(p.read_bytes())
             if isinstance(got, dict) and got.get("boot") == selfprotect._boot_id():
                 n = int(got.get("n") or 0)
                 b_at = float(got.get("b_at")) if got.get("b_at") is not None else None
@@ -3172,7 +3172,7 @@ def env_changed(keeper=None) -> list[str] | None:
     before: dict = {}
     d = config.run_dir()
     with contextlib.suppress(OSError, ValueError, TypeError):
-        got = json.loads((d / ENV_FILE).read_text(encoding="utf-8")) if d is not None else {}
+        got = json.loads((d / ENV_FILE).read_bytes()) if d is not None else {}
         if isinstance(got, dict) and env_digest(got) == ready[-1]:
             before = got
     if not before:
