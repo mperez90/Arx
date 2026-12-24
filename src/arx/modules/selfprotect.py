@@ -3338,21 +3338,32 @@ class Keeper:
             self._mend_told = bad
             self._event("self_set_pin_replaced", set=os.path.basename(str(self.sec.path or "")), pins=bad)
         try:
-            if upgrade:
-                self.sec.upgrade_programs()
-            else:
-                self.sec.mend(list(unheld))
+            # los mapas nuevos (lead, gone) tienen id desde que existen, antes de estar en «ids»: mientras, el guardián
+            # de módulos no da ninguno por su id a quien no es Arx (creating)
+            with self.creating():
+                if upgrade:
+                    self.sec.upgrade_programs()
+                else:
+                    self.sec.mend(list(unheld))
         except (OSError, bpflsm.BpfError) as e:
             wait = min(MEND_WAIT_MAX_S, 2 * (getattr(self, "_mend_wait", None) or MEND_WAIT_S / 2))
             self._mend_wait, self._mend_next = wait, time.monotonic() + wait
-            why = f"{type(e).__name__}: {str(e)[:80]}"
+            full = getattr(e, "errno", None) in (errno.E2BIG, errno.ENOSPC)
+            why = "no room in its ids" if full else f"{type(e).__name__}: {str(e)[:80]}"
             self.sec_state = f"kernel ({'old programs' if upgrade else 'not mended'}: {why})"
             if not getattr(self, "_mend_said", False):
                 self._mend_said = True
-                print(tr("⚠ gate: the set it inherited keeps the programs of the gate that made it ({why}); it tries "
-                         "again later", why=why) if upgrade else
-                      tr("⚠ gate: it could not put Arx's programs back on the set that guards the secrets ({why}); it "
-                         "tries again later", why=why), flush=True)
+                if full:
+                    # un conjunto de una versión anterior con menos sitio en «ids»: los mapas del gate que se va y los del
+                    # que llega no caben a la vez; al irse aquel (prune_ids) queda sitio y se vuelve a intentar
+                    print(tr("⚠ gate: the set it inherited has no room yet for the maps of this version; it keeps the "
+                             "programs of the gate that made it, which still guard, and tries again when the previous "
+                             "gate's maps are let go"), flush=True)
+                else:
+                    print(tr("⚠ gate: the set it inherited keeps the programs of the gate that made it ({why}); it tries "
+                             "again later", why=why) if upgrade else
+                          tr("⚠ gate: it could not put Arx's programs back on the set that guards the secrets ({why}); "
+                             "it tries again later", why=why), flush=True)
             return
         self._mend_wait = None
         if str(getattr(self, "sec_state", "")).startswith("kernel ("):

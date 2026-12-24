@@ -12,6 +12,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
+import errno  # noqa: E402
 import io  # noqa: E402
 import struct  # noqa: E402
 import subprocess  # noqa: E402
@@ -282,6 +283,91 @@ class TheDeathOfWhoIsRegistered(_Kernel, unittest.TestCase):
     def test_a_thread_or_someone_unregistered(self):
         self.assertEqual(self.free(self.GATE + 1, self.GATE), set(), "un hilo")
         self.assertEqual(self.free(self.OUTSIDER, self.OUTSIDER, registered=False), set())
+
+
+class ASetWithLittleRoomInItsIds(unittest.TestCase):
+    """Un conjunto de una versión anterior con 16 sitios en «ids»: con los mapas del gate que se va y los del que llega
+    no caben `lead` y `gone`. Lo que no cabe no queda a medias, nadie lo pide por su id antes de estar en «ids», se dice,
+    y en cuanto hay sitio (el gate anterior se fue: prune_ids) se completa."""
+
+    def guard(self, room):
+        g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-90", {"ids": 6, "who": 3, "occupied": 7}, {}, False)
+        g.schema = 4
+        self.room, self.calls, self.next = room, [], 40
+
+        def create(ks, vs, n, kname, flags=0):
+            self.next += 1
+            self.calls.append(("create", kname))
+            return self.next
+
+        def update(fd, k, v):
+            if fd == 6:
+                if self.room <= 0:
+                    raise bpflsm.BpfError(errno.E2BIG, "E2BIG")
+                self.room -= 1
+            self.calls.append(("ids" if fd == 6 else "map", fd))
+
+        return g, [mock.patch.object(bpflsm, "map_create", create),
+                   mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 500 + fd}),
+                   mock.patch.object(bpflsm, "map_update", update),
+                   mock.patch.object(bpflsm, "obj_pin", lambda fd, path: self.calls.append(("pin", path))),
+                   mock.patch.object(bpflsm.os, "close", lambda fd: self.calls.append(("close", fd))),
+                   mock.patch.object(bpflsm.SecretGuard, "set_lead", lambda g: self.calls.append(("lead",)))]
+
+    def run_ensure(self, g, patches):
+        for p in patches:
+            p.start()
+        try:
+            g.ensure_maps()
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def test_without_room_nothing_is_left_half_done(self):
+        g, ps = self.guard(room=0)
+        with self.assertRaises(OSError) as got:
+            self.run_ensure(g, ps)
+        self.assertEqual(got.exception.errno, errno.E2BIG)
+        self.assertNotIn("lead", g.fds)
+        self.assertNotIn(("lead",), self.calls)
+        self.assertFalse([c for c in self.calls if c[0] == "pin"], "nada fijado")
+        self.assertIn(("close", 41), self.calls, "el mapa que no cupo se suelta")
+
+    def test_room_for_one_and_then_for_the_other(self):
+        g, ps = self.guard(room=1)
+        with self.assertRaises(OSError):
+            self.run_ensure(g, ps)
+        self.assertIn("lead", g.fds)
+        self.assertNotIn("gone", g.fds)
+        self.assertNotIn(("lead",), self.calls, "sin `gone`, `lead` no se pone a contar")
+        self.room, self.calls = 1, []
+        g2, ps2 = self.guard(room=1)
+        g2.fds, g2.ids = g.fds, g.ids
+        self.run_ensure(g2, ps2)
+        self.assertEqual([c for c in self.calls if c[0] == "create"], [("create", b"arx_sec_gone")], "solo lo que faltaba")
+        self.assertEqual(self.calls[-1], ("lead",))
+
+    def test_each_map_is_listed_before_it_is_pinned(self):
+        g, ps = self.guard(room=2)
+        self.run_ensure(g, ps)
+        order = [c[0] for c in self.calls if c[0] in ("create", "ids", "pin")]
+        self.assertEqual(order, ["create", "ids", "pin", "create", "ids", "pin"])
+
+    def test_the_gate_says_it_and_goes_on(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.events = __import__("threading").Lock(), []
+        held = []
+        k.creating = lambda: (held.append("in"), contextlib.nullcontext())[1]
+        k.sec = mock.Mock(path=SET)
+        k.sec.upgrade_programs.side_effect = bpflsm.BpfError(errno.E2BIG, "E2BIG")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            k._mend_set({}, upgrade=True)
+            k._mend_set({}, upgrade=True)
+        self.assertEqual(held, ["in", "in"], "con el guardián de módulos cerrado mientras se crean")
+        self.assertEqual(k.sec_state, "kernel (old programs: no room in its ids)")
+        self.assertEqual(out.getvalue().count("sitio para los mapas de esta versión"), 1, "se dice una vez")
+        self.assertGreater(k._mend_next, 0, "y se vuelve a intentar más tarde")
 
 
 class TheLiveGateIsNotGone(unittest.TestCase):

@@ -10033,6 +10033,8 @@ ES = {
         "no hay un bpffs en {path}: el gate de Arx guarda en el núcleo los secretos de los códigos de las cuentas solo mientras funciona",
     "mount it there (systemd does it at boot:  mount -t bpf bpf /sys/fs/bpf ); the gate pins its set by itself as soon as it is there":
         "móntalo ahí (systemd lo hace al arrancar:  mount -t bpf bpf /sys/fs/bpf ); el gate fija su conjunto solo en cuanto esté",
+    "⚠ gate: the set it inherited has no room yet for the maps of this version; it keeps the programs of the gate that made it, which still guard, and tries again when the previous gate's maps are let go":
+        "⚠ gate: el conjunto que heredó aún no tiene sitio para los mapas de esta versión; sigue con los programas del gate que lo hizo, que siguen guardando, y lo vuelve a intentar cuando se suelten los mapas del gate anterior",
     "▸ gate: the key of the code secrets is sealed with the TPM: their file is written encrypted":
         "▸ gate: la llave de los secretos de los códigos está sellada con el TPM: su fichero se escribe cifrado",
     "Arx's gate does not write the secrets of the accounts' codes until the TPM seals their key: {why}; they are never written unencrypted":
