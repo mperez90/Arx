@@ -298,6 +298,18 @@ class LiveReserve(unittest.TestCase):
                                  "valuable_live_stranger": "med"})
         selfprotect.Keeper._valuable_tick(k, kc)
         self.assertEqual(len(k.events), 3)                                       # cada informe, una vez
+        self.assertEqual(k._vlive_status()["unanswered"], 0)
+        kc.valuable_seed_live = lambda **kw: {"done": True, "unanswered": {"n": 2, "pids": [11, 12]}}
+        k._vlive_round()
+        selfprotect.Keeper._valuable_tick(k, kc)
+        self.assertEqual(k.events[-1]["action"], "valuable_live_unanswered")
+        self.assertEqual({f["kind"]: f["sev"] for f in gate.findings(k.events[-1:])},
+                         {"valuable_live_unanswered": "med"})
+        st = k._vlive_status()
+        self.assertEqual(st["unanswered"], 2)
+        self.assertLess(st["age_s"], 60)
+        k.vlive_thread = None
+        self.assertIsNone(k._vlive_status())
 
 
 class NewTrees(unittest.TestCase):
@@ -422,7 +434,7 @@ class Keeper(unittest.TestCase):
         k = types.SimpleNamespace(lock=threading.Lock(), events=[], windows=[], kc=kc)
         for name in ("_vlearner", "_vlearn_seal", "_valuable_learn", "_valuable_sync", "_valuable_window_closed",
                      "_valuable_windows", "_event", "_vt_resume_load", "_window_session_ended", "_vlive_start",
-                     "_vlive_loop", "_vlive_round"):
+                     "_vlive_loop", "_vlive_round", "_vlive_status"):
             setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
         k._vlearn = learner()
         k._vt_resume = {}

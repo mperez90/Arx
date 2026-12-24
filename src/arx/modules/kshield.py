@@ -59,6 +59,7 @@ import hashlib
 import os
 import stat
 import struct
+import threading
 import time
 
 from arx import runcmd
@@ -934,6 +935,10 @@ VT_CTR_MAX = 65536                # contenedores con hueco (vctr); el hueco, est
 LIVE_ROUND_S = 0.25               # la pasada de /proc: trabajo de cada vuelta; la siguiente sigue donde quedó
 LIVE_ROUND_PIDS = 512             # y procesos de cada vuelta, como mucho
 LIVE_PW_TTL_S = 600.0             # lo que dijo NSS de un uid (getpwall, getpwuid), recordado
+LIVE_PW_NEG_TTL_S = 60.0          # que un uid no es de nadie, menos: una cuenta recién creada no espera 10 min
+PASSWD = "/etc/passwd"            # si cambia, lo recordado de NSS se olvida
+LIVE_READ_S = 2.0                 # lo que se espera a que /proc/PID/maps conteste (toma el mmap_lock del proceso)
+LIVE_READERS_STUCK = 4            # lectores de maps atrapados a la vez; más, y lo demás se salta (y se cuenta)
 VT_LIVE_CNT_MAX = 16384           # sus cuentas, por (cuenta, árbol) y por árbol (las de su reserva común)
 VT_POOL = 0xFFFFFFFD              # la «cuenta» de la reserva común de un árbol: las cuentas sin presupuesto aprendido
 VT_LK, VT_LV = -408, -384         # la clave de vlive [-408, -384) (cuenta|árbol, ino, generación) y su valor (16)
@@ -1169,6 +1174,47 @@ def _userns_owner(proc: str, pid, uid: int, init_ns: int | None) -> int:
         return uid
     finally:
         os.close(fd)
+
+
+class _MapsReader:
+    """/proc/PID/maps, leído en un hilo aparte con plazo (LIVE_READ_S). Leerlo toma el mmap_lock del proceso, y su
+    dueño, sin privilegios, puede retenerlo: un fallo de página sobre un FUSE que su demonio no contesta, con un munmap
+    esperando en otro hilo, deja a cualquier lector esperando. Un lector que no contesta se abandona (vuelve solo cuando
+    el núcleo lo suelta, y entonces acaba) y su proceso se salta hasta entonces; con LIVE_READERS_STUCK atrapados, lo
+    demás también. Así arx-vlive nunca se queda parado."""
+
+    def __init__(self):
+        self.q = None
+        self.stuck: dict[str, threading.Thread] = {}   # pid → su lector atrapado
+
+    @staticmethod
+    def _serve(q) -> None:
+        while (job := q.get()) is not None:
+            path, limit, box = job
+            try:
+                with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+                    box["text"] = f.read(limit)
+            except OSError:
+                box["text"] = None
+            box["done"].set()
+
+    def read(self, path: str, pid: str, limit: int):
+        """El texto, None si no se pudo leer (el proceso acabó) o False si no contestó a tiempo (se salta)."""
+        import queue
+        self.stuck = {p: t for p, t in self.stuck.items() if t.is_alive()}
+        if pid in self.stuck or len(self.stuck) >= LIVE_READERS_STUCK:
+            return False
+        if self.q is None:
+            self.q = queue.SimpleQueue()
+            self.t = threading.Thread(target=self._serve, args=(self.q,), name="arx-vlive-maps", daemon=True)
+            self.t.start()
+        box = {"done": threading.Event()}
+        self.q.put((path, limit, box))
+        if box["done"].wait(LIVE_READ_S):
+            return box.get("text")
+        self.q.put(None)             # cuando el núcleo lo suelte, acaba
+        self.stuck[pid], self.q = self.t, None
+        return False
 
 
 def _container_cgroup(proc: str, pid) -> int | None:
@@ -2393,6 +2439,19 @@ def valuable_reserve_full_finding(e: dict) -> dict:
             "fp_key": f"valuable_reserve_full|{tree}|{int(time.time()) // 3600}"}
 
 
+def valuable_live_unanswered_finding(e: dict) -> dict:
+    """Medio: la pasada de lo proyectado no pudo leer /proc/PID/maps de unos procesos a tiempo (retienen su mmap_lock:
+    un fallo de página sobre un FUSE que no contesta, por ejemplo). Se saltan; lo suyo lo sigue contando el núcleo."""
+    pids = [int(p) for p in (e.get("pids") or [])][:16]
+    return {"sev": "med", "kind": "valuable_live_unanswered", "set": "valuable_live_unanswered", "item": "vlive",
+            "detail": tr("{n} processes did not let Arx read what they have mapped in time ({pids})", n=e.get("n"),
+                         pids=", ".join(str(p) for p in pids)),
+            "why": tr("a process that holds its memory map that long is waiting on something that does not answer (a FUSE "
+                      "mount, for example); look at it (cat /proc/PID/stack, as root) and at whose it is"),
+            "target": {"pids": pids, "n": e.get("n")},
+            "fp_key": f"valuable_live_unanswered|{int(time.time()) // 3600}"}
+
+
 def valuable_live_stranger_finding(e: dict) -> dict:
     """Medio: un uid que no existe en el host ni es de un contenedor conocido tiene más proyecciones vivas que el mínimo
     de una cuenta (en un servidor normal no pasa)."""
@@ -2837,7 +2896,7 @@ class ValuableBrake:
         cache = self.__dict__.setdefault("_pw_uid", {})
         now = time.monotonic()
         got = cache.get(uid)
-        if got is None or now - got[1] >= LIVE_PW_TTL_S:
+        if got is None or now - got[1] >= (LIVE_PW_TTL_S if got[0] else LIVE_PW_NEG_TTL_S):
             if len(cache) >= VT_HOSTUID_MAX:
                 cache.clear()
             got = cache[uid] = (_uid_resolves(uid), now)
@@ -2860,11 +2919,19 @@ class ValuableBrake:
             pids = sorted((p for p in os.listdir(proc) if p.isdigit()), key=int)
         except OSError:
             return None
+        try:
+            pw = os.stat(PASSWD).st_mtime_ns
+        except OSError:
+            pw = None
+        if pw != self.__dict__.get("_pw_mtime"):   # passwd cambió (una cuenta nueva): lo de NSS, otra vez
+            self._pw_mtime = pw
+            self.__dict__.pop("_pw_all", None)
+            self.__dict__.pop("_pw_uid", None)
         cy = {"proc": proc, "fp": self._live_fingerprint(), "pids": pids, "i": 0, "ids": dict(self.trees),
               "trees": sorted(self.trees.items(), key=lambda ti: -len(ti[0])),
               "learned": {(t, uid) for t, uid in (getattr(self, "actor_budgets", None) or {})},
               "hosts": set(self._live_hosts()), "strange": set(), "ctrs": set(), "found": {}, "per": {}, "gens": {},
-              "counted": 0, "init_ns": _ns_ino(proc, 1)}
+              "counted": 0, "init_ns": _ns_ino(proc, 1), "unanswered": []}
         self._live_cycle = cy
         return cy
 
@@ -2876,17 +2943,22 @@ class ValuableBrake:
         except (OSError, StopIteration, ValueError, IndexError):
             return
         who = _userns_owner(proc, pid, uid, cy["init_ns"])
-        host = self._live_is_host(cy, who)
-        ctr = None
-        if not host:   # (los contenedores, todos: el que aún no proyectó nada también tiene su mínimo)
+        # de quién: getpwall; si no, su contenedor (todos: el que aún no proyectó nada también tiene su mínimo); y solo
+        # fuera de un contenedor, getpwuid (nss-mymachines da por cuentas los uid de los contenedores de machined)
+        host, ctr = who in cy["hosts"], None
+        if not host:
             cg = _container_cgroup(proc, pid)
             if cg is not None and self._live_slot(cg) is not None:
                 ctr = cg
                 cy["ctrs"].add(cg)
-        try:
-            with open(f"{proc}/{pid}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
-                text = f.read(limit)
-        except OSError:
+            else:
+                host = self._live_is_host(cy, who)
+        reader = self.__dict__.get("_maps_reader") or self.__dict__.setdefault("_maps_reader", _MapsReader())
+        text = reader.read(f"{proc}/{pid}/maps", pid, limit)
+        if text is False:
+            cy["unanswered"].append(int(pid))
+            return
+        if text is None:
             return
         for parts in (ln.split(None, 5) for ln in text.split("\n")):
             if not (len(parts) == 6 and len(parts[1]) >= 4 and parts[1][1] == "w" and parts[1][3] == "s"
@@ -2981,6 +3053,8 @@ class ValuableBrake:
                                                     for cg, slot in slots.items()})
         self._put_all(self.vlivecnt, 8, 8, VT_LIVE_CNT_MAX, {k: struct.pack("<Q", n) for k, n in counts.items()},
                       zero=True)
+        if cy["unanswered"]:
+            out["unanswered"] = {"n": len(cy["unanswered"]), "pids": cy["unanswered"][:16]}
         out["done"] = True
         return out
 

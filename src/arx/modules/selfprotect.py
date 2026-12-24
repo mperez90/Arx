@@ -5426,7 +5426,16 @@ class Keeper:
             q = self.__dict__.setdefault("_vlive_reports", [])
             q.append(rep)
             del q[:-LIVE_REPORTS_KEPT]
+            self._vlive_last = (time.monotonic(), int((rep.get("unanswered") or {}).get("n") or 0))
         return LIVE_SEED_S
+
+    def _vlive_status(self) -> dict | None:
+        """arx-vlive: hace cuánto acabó su última pasada y cuántos procesos no contestaron en ella (arx doctor)."""
+        if getattr(self, "vlive_thread", None) is None:
+            return None
+        last = self.__dict__.get("_vlive_last")
+        return {"age_s": round(time.monotonic() - last[0], 1) if last else None,
+                "unanswered": last[1] if last else 0}
 
     def _valuable_tick(self, kc) -> None:
         try:
@@ -5442,6 +5451,8 @@ class Keeper:
                                   ("valuable_live_stranger", "strangers")):
                     for item in rep.get(key) or []:
                         self._event(kind, **item, **({"user": _user(item["uid"])} if "uid" in item else {}))
+                if rep.get("unanswered"):
+                    self._event("valuable_live_unanswered", **rep["unanswered"])
         try:
             got = kc.valuable_attempts()
             dirs = kc.valuable_dir_attempts() if hasattr(kc, "valuable_dir_attempts") else []
@@ -6685,6 +6696,7 @@ class Keeper:
                      "shield_verified": getattr(self, "shield_verified", None),
                      "shield_sleepable": dict(getattr(self.kc, "sleepable", {}) or {}) if self.kc is not None else {},
                      "kcover_accounts": self._accounts_status(),
+                     "vlive": self._vlive_status(),
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0,
                      "tpm": self._tpm_status()}
             reply.update(self._health())   # tmpleak3: lo que el guardián tiene que saber aunque el disco no admita nada

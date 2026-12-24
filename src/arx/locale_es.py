@@ -9866,6 +9866,11 @@ ES = {
     "uid {uid}, which is not an account of this server nor of a known container, has {n} files of {tree} mapped shared and writable":
         "el uid {uid}, que no es una cuenta de este servidor ni de un contenedor conocido, tiene {n} ficheros de {tree} "
         "proyectados compartidos y con escritura",
+    "{n} processes did not let Arx read what they have mapped in time ({pids})":
+        "{n} procesos no dejaron a Arx leer a tiempo lo que tienen proyectado ({pids})",
+    "a process that holds its memory map that long is waiting on something that does not answer (a FUSE mount, for example); look at it (cat /proc/PID/stack, as root) and at whose it is":
+        "un proceso que retiene su mapa de memoria tanto tiempo espera algo que no contesta (un montaje FUSE, por "
+        "ejemplo); míralo (cat /proc/PID/stack, como root) y de quién es",
     "look at what runs with that uid (ps -u {uid}); a program that changes its uid to look like many accounts does this":
         "mira qué corre con ese uid (ps -u {uid}); así hace un programa que cambia de uid para parecer muchas cuentas",
     "writable shared mappings count once per file and window (this kernel cannot go through the live ones)":

@@ -4309,11 +4309,13 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             f = kshield.valuable_tree_moved_finding(e)
             groups[(f["fp_key"],)] = f
             continue
-        if action in ("valuable_live_over", "valuable_reserve_full", "valuable_live_stranger"):   # ktrees-map
+        if action in ("valuable_live_over", "valuable_reserve_full", "valuable_live_stranger",
+                      "valuable_live_unanswered"):   # ktrees-map
             from arx.modules import kshield
             f = {"valuable_live_over": kshield.valuable_live_over_finding,
                  "valuable_reserve_full": kshield.valuable_reserve_full_finding,
-                 "valuable_live_stranger": kshield.valuable_live_stranger_finding}[action](e)
+                 "valuable_live_stranger": kshield.valuable_live_stranger_finding,
+                 "valuable_live_unanswered": kshield.valuable_live_unanswered_finding}[action](e)
             groups[(f["fp_key"],)] = f
             continue
         if action == "valuable_tree_unresolved":   # una carpeta de antes, en btrfs y sin su subvolumen: no se carga

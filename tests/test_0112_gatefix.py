@@ -430,6 +430,72 @@ class NoSudoInTheGate(unittest.TestCase):
                 mock.patch.object(admins, "_by_doas", lambda name, groups: None):
             self.assertIsNone(admins.account_is_admin("luis", 1001, use_sudo=False))   # solo sudo lo sabría
 
+    def users(self, groups=False, doas=None, known=(1000, 1001)):
+        """pwd con las cuentas `known` (u1000, u1001; su grupo principal, el mismo número) y lo que digan sus grupos y
+        doas."""
+        import pwd
+        import types
+
+        def by_uid(uid):
+            if uid not in known:
+                raise KeyError(uid)
+            return types.SimpleNamespace(pw_name=f"u{uid}", pw_uid=uid, pw_gid=uid)
+
+        def by_name(name):
+            return by_uid(int(name[1:])) if name[1:].isdigit() else (_ for _ in ()).throw(KeyError(name))
+        for target in (mock.patch.object(pwd, "getpwuid", by_uid), mock.patch.object(pwd, "getpwnam", by_name),
+                       mock.patch.object(admins, "_by_groups", lambda name, gid: groups(name) if callable(groups)
+                                         else groups),
+                       mock.patch.object(admins, "_by_doas", lambda name, gs: doas),
+                       mock.patch.object(admins, "_group_names", lambda name, gid: set())):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def test_from_the_first_session_an_account_without_administration_is_known(self):
+        """a081e14 (6.12 arm64, recién instalado): las primeras sesiones de una cuenta sin administración salían «sin
+        saberse» (su carga de BPF solo se apuntaba) hasta que hablaba el guardián. El gate lo sabe por sí solo."""
+        self.users(groups=lambda name: name == "u1000")
+        acc = kguard.Accounts(cgroup_root=self.root, local_only=True)
+        admins_, nonadmins, _ = acc.refresh()
+        self.assertEqual((set(admins_), nonadmins), ({1000}, {1001}))
+        acc.tell([1001], [])                           # sudoers se lo da: el guardián lo dice, y manda
+        self.assertEqual(set(acc.refresh()[0]), {1000, 1001})
+
+    def test_the_guard_side_still_waits_for_sudo(self):
+        self.users()
+        with mock.patch.object(admins, "_ask_later"):
+            acc = kguard.Accounts(cgroup_root=self.root)
+            self.assertEqual(acc.refresh()[:2], ({}, set()))   # allí sudo contesta (en segundo plano)
+
+    def test_the_local_verdict(self):
+        self.users(groups=None)                        # NSS no da sus grupos: el /etc/group local
+        path = os.path.join(self.root, "group")
+        with open(path, "w") as f:
+            f.write("root:x:0:\nsudo:x:27:u1000\nwheel:x:10:\nstaff:x:50:u1001\nadmin:x:1001:\n")
+        with mock.patch.object(admins, "GROUP_FILE", path):
+            self.assertTrue(admins.local_verdict(1000))
+            self.assertTrue(admins.local_verdict(1001))    # su grupo principal es «admin»
+            with open(path, "w") as f:
+                f.write("sudo:x:27:\n")
+            self.assertFalse(admins.local_verdict(1001))
+        self.assertTrue(admins.local_verdict(0))
+        self.assertFalse(admins.local_verdict(4242))   # sin nombre: ningún grupo local la hace administrar
+        self.assertFalse(admins._in_local_admin_group("u1000", 1000, os.path.join(self.root, "nada")))
+        admins.invalidate()
+        self.users(groups=False, doas=True)
+        self.assertTrue(admins.local_verdict(1001))    # doas
+        self.users(groups=False, doas=None)
+        self.assertFalse(admins.local_verdict(1001))
+
+    def test_a_local_verdict_that_fails_stays_unknown_and_is_said(self):
+        self.users()
+        with mock.patch.object(admins, "local_verdict", side_effect=OSError(5, "x")), \
+                mock.patch.object(kguard.vitals if hasattr(kguard, "vitals") else __import__("arx.modules.vitals",
+                                  fromlist=["x"]), "swallowed") as sw:
+            acc = kguard.Accounts(cgroup_root=self.root, local_only=True)
+            self.assertEqual(acc.refresh()[:2], ({}, set()))
+        self.assertEqual(sw.call_args[0][0], "kguard._local_verdict")
+
     def test_the_gate_accounts_never_ask_sudo_and_never_poll(self):
         calls = []
 

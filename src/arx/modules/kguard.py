@@ -952,6 +952,11 @@ class Accounts:
                         asig = admins.signature()
                     value = (_account_is_admin(uid, sig=asig, block=True, use_sudo=False) if self.local_only
                              else _account_is_admin(uid, sig=asig, block=False))
+                    if value is None and self.local_only:
+                        # a081e14: sin sudo, lo de una cuenta que no es root ni de un grupo de administración local
+                        # quedaba «sin saberse» hasta que hablara el guardián (un minuto o dos: lo suyo solo se
+                        # apuntaba). Desde la primera sesión: no administra, hasta que el guardián diga otra cosa
+                        value = _local_verdict(uid)
                 else:
                     value = self.judge(uid)
                 if value is not True and uid in self.told:
@@ -1037,6 +1042,17 @@ def _account_is_admin(uid: int, sig: tuple | None = None, block: bool = True, us
         from arx.modules import admins
         return admins.account_is_admin(name, uid, block=block, sig=sig, use_sudo=use_sudo)
     except Exception:  # noqa: BLE001
+        return None
+
+
+def _local_verdict(uid: int) -> bool | None:
+    """admins.local_verdict: lo que el gate sabe solo (None si no se pudo mirar)."""
+    try:
+        from arx.modules import admins
+        return admins.local_verdict(uid)
+    except Exception as _err:  # noqa: BLE001
+        from arx.modules import vitals
+        vitals.swallowed("kguard._local_verdict", _err)
         return None
 
 

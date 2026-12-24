@@ -2896,6 +2896,100 @@ class LiveSeeding(unittest.TestCase):
             self.assertEqual(self.nss.call_count, 2)
         self.assertNotIn(struct.pack("<I", 5000), maps[33])
 
+    def test_the_uids_of_a_known_container_that_nss_resolves_are_still_one_account(self):
+        """Revisión de ab40f6a (137225e2, 1): nss-mymachines (nspawn con machined) da nombre a cada uid de un contenedor
+        y getpwuid los resuelve. Un contenedor conocido sigue siendo UNA cuenta (un solo mínimo) y sus uid no van a
+        vhostuid; fuera de un contenedor, getpwuid sí cuenta."""
+        import tempfile
+        vb, maps = self.brake2()
+        with tempfile.TemporaryDirectory() as d:
+            self.proc(d, [(10 + i, 100000 + i, self.lines(1, 50 + i, f"u{i}")) for i in range(5)]
+                      + [(20, 5000, self.lines(1, 90, "v"))])
+            self.seed(vb, d, hosts=(0,), ctr={10 + i: 7777 for i in range(5)},
+                      resolves={100000 + i for i in range(5)} | {5000})
+        accounts = {struct.unpack_from("<Q", k)[0] >> 32 for k in maps[30]}
+        self.assertEqual(accounts, {kshield.VT_WHO_CTR | 1, 5000})
+        self.assertEqual(sorted(c.args[0] for c in self.nss.call_args_list), [5000])   # a los del contenedor, no
+        self.assertFalse({struct.pack("<I", 100000 + i) for i in range(5)} & set(maps[33]))
+
+    def test_a_process_that_does_not_let_its_maps_be_read_is_skipped_and_said(self):
+        """Revisión de ab40f6a (137225e2, 2): leer /proc/PID/maps toma el mmap_lock del proceso, y su dueño puede
+        retenerlo (un FUSE que no contesta). La pasada no espera más de LIVE_READ_S: lo salta, lo cuenta y sigue; hasta
+        que el lector vuelva, ese proceso se salta sin esperar; con LIVE_READERS_STUCK atrapados, lo demás también."""
+        import builtins
+        import tempfile
+        import threading
+        from unittest import mock
+        vb, maps = self.brake2()
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        real = builtins.open
+
+        def slow(path, *a, **kw):
+            if str(path).endswith(("/11/maps", "/12/maps")):
+                hold.wait(10)
+            return real(path, *a, **kw)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(kshield, "LIVE_READ_S", 0.05), \
+                mock.patch.object(kshield, "LIVE_READERS_STUCK", 3), mock.patch.object(builtins, "open", slow):
+            self.proc(d, [(10, 1000, self.lines(1, 1, "a")), (11, 1000, self.lines(1, 2, "b")),
+                          (12, 1000, self.lines(1, 3, "c")), (13, 1000, self.lines(1, 4, "d"))])
+            rep = self.seed(vb, d)
+            self.assertEqual(rep["unanswered"], {"n": 2, "pids": [11, 12]})
+            self.assertEqual({struct.unpack("<QQII", k)[1] for k in maps[30]}, {1, 4})
+            started = threading.active_count()
+            rep = self.seed(vb, d)
+            self.assertEqual(rep["unanswered"]["pids"], [11, 12])              # se saltan sin esperar
+            self.assertLessEqual(threading.active_count(), started)            # sin hilos nuevos atrapados
+            with mock.patch.object(kshield, "LIVE_READERS_STUCK", 2):
+                self.assertEqual(self.seed(vb, d)["unanswered"]["pids"], [10, 11, 12, 13])   # en el tope: todo
+            hold.set()
+            for _ in range(100):
+                if not any(t.is_alive() for t in vb._maps_reader.stuck.values()):
+                    break
+                time.sleep(0.02)
+            rep = self.seed(vb, d)
+        self.assertNotIn("unanswered", rep)
+        self.assertEqual({struct.unpack("<QQII", k)[1] for k in maps[30]}, {1, 2, 3, 4})
+        f = kshield.valuable_live_unanswered_finding({"n": 2, "pids": [11, 12]})
+        self.assertEqual((f["sev"], f["kind"]), ("med", "valuable_live_unanswered"))
+        self.assertIn("11, 12", f["detail"])
+
+    def test_a_reader_that_is_left_ends_when_the_kernel_lets_it(self):
+        import queue
+        import threading
+        q = queue.SimpleQueue()
+        box = {"done": threading.Event()}
+        q.put(("/nonexistent/maps", 10, box))
+        q.put(None)
+        t = threading.Thread(target=kshield._MapsReader._serve, args=(q,))
+        t.start()
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertIsNone(box["text"])
+
+    def test_a_new_account_is_not_a_stranger_for_long(self):
+        """Revisión de ab40f6a (137225e2, 3): que un uid no es de nadie se recuerda LIVE_PW_NEG_TTL_S (no 10 min), y
+        si /etc/passwd cambia, lo de NSS se olvida."""
+        import tempfile
+        from unittest import mock
+        vb, maps = self.brake2()
+        with tempfile.TemporaryDirectory() as d, tempfile.NamedTemporaryFile() as pw, \
+                mock.patch.object(kshield, "PASSWD", pw.name):
+            self.proc(d, [(10, 5000, self.lines(1))])
+            self.seed(vb, d, hosts=(0,))
+            self.assertNotIn(struct.pack("<I", 5000), maps[33])
+            self.seed(vb, d, hosts=(0,), resolves=(5000,))
+            self.assertEqual(self.nss.call_count, 0)                               # aún recordado
+            with mock.patch.object(kshield.time, "monotonic",
+                                   return_value=time.monotonic() + kshield.LIVE_PW_NEG_TTL_S + 1):
+                self.seed(vb, d, hosts=(0,), resolves=(5000,))
+            self.assertIn(struct.pack("<I", 5000), maps[33])                       # a los 60 s, no a los 10 min
+            self.proc(d, [(11, 6000, self.lines(1, 800, "w"))])
+            self.seed(vb, d, hosts=(0,))                                           # 6000 aún no existe
+            os.utime(pw.name, ns=(1, 1))                                           # useradd
+            self.seed(vb, d, hosts=(0,), resolves=(5000, 6000))
+        self.assertIn(struct.pack("<I", 6000), maps[33])
+
     def test_what_nss_said_is_remembered_within_a_ceiling(self):
         import tempfile
         from unittest import mock

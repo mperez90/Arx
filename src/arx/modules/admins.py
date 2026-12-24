@@ -632,6 +632,44 @@ def _decide(name: str, uid: int | None, use_sudo: bool = True) -> bool | None:
     return False
 
 
+GROUP_FILE = "/etc/group"
+
+
+def _in_local_admin_group(name: str, gid: int | None, path: str | None = None) -> bool:
+    """¿Está en un grupo de administración (sudo, wheel, admin, el de pam_wheel) del /etc/group local, por nombre o por
+    su grupo principal? Para cuando NSS no da sus grupos."""
+    wanted = {*ADMIN_GROUPS, *pam_wheel_groups()}
+    try:
+        with open(path or GROUP_FILE, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read(1 << 20))
+    except OSError:
+        return False
+    for ln in lines:
+        parts = ln.split(":")
+        if len(parts) >= 4 and parts[0] in wanted:
+            if name in parts[3].split(",") or (gid is not None and parts[2].isdigit() and int(parts[2]) == gid):
+                return True
+    return False
+
+
+def local_verdict(uid: int) -> bool:
+    """Lo que el gate sabe por sí solo, sin sudo (no puede preguntarle) y sin esperar al guardián: administra con uid 0,
+    con un grupo de administración (por NSS o, si NSS no los da, el del /etc/group local) o con doas; si no, no
+    administra. Una concesión que solo da sudoers la sabe el guardián (kguard.Accounts.tell), y su «administra» manda
+    sobre esto en la vuelta siguiente: hasta entonces, lo que esa cuenta haga se niega en vez de solo apuntarse."""
+    import pwd
+    if uid == 0:
+        return True
+    try:
+        p = pwd.getpwuid(uid)
+    except (KeyError, OverflowError, ValueError):
+        return False   # sin nombre no hay grupo local que la haga administrar
+    groups = _by_groups(p.pw_name, p.pw_gid)
+    if groups or (groups is None and _in_local_admin_group(p.pw_name, p.pw_gid)):
+        return True
+    return bool(_by_doas(p.pw_name, _group_names(p.pw_name, p.pw_gid)))
+
+
 def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, sig: tuple | None = None,
                      use_sudo: bool = True) -> bool | None:
     """¿Administra esta cuenta? True/False si se sabe; None si no se puede decidir (desconocida, sin red de
