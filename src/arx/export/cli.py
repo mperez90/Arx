@@ -17,6 +17,7 @@ import argparse
 import secrets
 import sys
 import time
+import urllib.parse
 
 from arx import config
 from arx.i18n import tr
@@ -185,6 +186,8 @@ def _add(args) -> int:
             print(tr("Not valid: {e}", e=str(e)))
             return 1
         new_secrets["url"] = url
+        # el servidor (no la ruta, que es el secreto), en la configuración que avala el gate: lo que Arx nunca corta
+        spec["url_host"] = urllib.parse.urlsplit(url).hostname
     if args.type == "webhook" and args.hmac:
         new_secrets["hmac"] = secrets.token_urlsafe(32)
     if args.type == "smtp" and spec.get("user"):
@@ -199,6 +202,7 @@ def _add(args) -> int:
             print(tr("Not valid: {e}", e="proxy: " + why))
             return 1
         new_secrets["proxy"] = proxy
+        spec["proxy_host"] = urllib.parse.urlsplit(proxy).hostname   # sin usuario ni clave, como url_host
     if new_secrets:
         sec = config.load_secrets()
         for k, v in new_secrets.items():

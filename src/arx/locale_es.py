@@ -8324,6 +8324,12 @@ ES = {
     "license": "licencia",
     "event export": "exportación de eventos",
     "proxy of Arx's connections": "proxy de las conexiones de Arx",
+    "log it; if it is yours, accept it and Arx never cuts it:  arx accept":
+        "se registra; si es tuyo, acéptalo y Arx nunca lo corta:  arx accept",
+    "the system declares it in a file root writes without an account: Arx does not take it as one of its own "
+    "destinations until you accept it":
+        "el sistema lo declara en un fichero que root escribe sin cuenta: Arx no lo toma por uno de sus destinos hasta "
+        "que lo aceptes",
     "package mirror": "espejo de paquetes",
     "untouchable IP: {why}": "IP intocable: {why}",
     "an address of this host, of the operator or one Arx itself needs is in it":

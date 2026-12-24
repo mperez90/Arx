@@ -199,11 +199,60 @@ class WhatArxGoesThroughIsNeverCut(unittest.TestCase):
         from arx import config
         config.save_secrets({"export_ops_url": "https://203.0.113.67/T0/X",
                              "export_ops_proxy": "http://u:p@203.0.113.68:3128"})
-        got = self.hosts({"export": {"sinks": [{"name": "ops", "type": "webhook"},
+        got = self.hosts({"export": {"sinks": [{"name": "ops", "type": "webhook", "url_host": "hooks.example.com",
+                                                "proxy_host": "egress.example"},
                                                {"name": "team", "type": "slack", "proxy": "http://10.0.0.8:3128"}]}})
-        self.assertEqual(got.get("10.0.0.8"), "export")
+        for h in ("10.0.0.8", "hooks.example.com", "egress.example"):   # los de la configuración avalada
+            self.assertEqual(got.get(h), "export", h)
         for h in ("203.0.113.67", "203.0.113.68"):     # secrets.json lo escribe root sin cuenta
             self.assertNotIn(h, got, h)
+
+
+class TheSystemsEgressIsLearned(unittest.TestCase):
+    """The package mirrors and the proxy the system declares are learned by the baseline: once sealed, only those are
+    never cut; a new one is a deviation that can be accepted. A baseline sealed before takes the current ones once."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for k, sub in (("ARX_CONFIG_DIR", "cfg"), ("ARX_STATE_DIR", "state")):
+            p = mock.patch.dict(os.environ, {k: os.path.join(self.d, sub)})
+            p.start()
+            self.addCleanup(p.stop)
+            os.makedirs(os.path.join(self.d, sub))
+        from arx.modules import baseline, selfnet
+        self.baseline, self.selfnet = baseline, selfnet
+        self.now = {"deb.debian.org": "package mirror", "proxy.corp.example": "proxy"}
+        p = mock.patch.object(selfnet, "system_egress_hosts", lambda: dict(self.now))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def sealed(self, sets):
+        b = self.baseline.new_baseline()
+        b["meta"]["sealed"] = True
+        b["sets"].update(sets)
+        self.baseline.save(b)
+
+    def test_a_new_one_after_sealing_is_a_deviation_and_not_untouchable(self):
+        self.sealed({"egress_hosts": {"deb.debian.org": 3, "proxy.corp.example": 3}})
+        self.now["203.0.113.70"] = "proxy"
+        self.assertEqual(self.selfnet.sealed_egress(), {"deb.debian.org", "proxy.corp.example"})
+        got = self.baseline.compare(self.baseline.load(), {"sets": {"egress_hosts": sorted(self.now)}, "gauges": {}})
+        self.assertEqual([(a["kind"], a["item"]) for a in got], [("egress_hosts", "203.0.113.70")])
+        self.assertTrue(self.baseline.accept("egress_hosts", "203.0.113.70"))
+        self.assertIn("203.0.113.70", self.selfnet.sealed_egress())
+
+    def test_a_baseline_sealed_before_takes_the_current_ones_once(self):
+        self.sealed({})
+        self.assertEqual(self.selfnet.sealed_egress(), {"deb.debian.org", "proxy.corp.example"})
+        self.now["203.0.113.71"] = "proxy"
+        self.assertNotIn("203.0.113.71", self.selfnet.sealed_egress())      # ya sembrada: lo nuevo, no
+
+    def test_while_learning_none(self):
+        b = self.baseline.new_baseline()
+        b["sets"]["egress_hosts"] = {"deb.debian.org": 1}
+        self.baseline.save(b)
+        self.assertEqual(self.selfnet.sealed_egress(), set())
 
 
 class TheGateSaysTheProxyItVouches(_Gate):

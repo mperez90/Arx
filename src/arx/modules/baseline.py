@@ -40,6 +40,7 @@ KIND_SEV = {
     "services": "med",
     "executables": "med",
     "processes": "med",
+    "egress_hosts": "med",
 }
 # Ejecutar desde estas rutas es típico de malware descargado → severidad alta.
 _SUSPECT_DIRS = ("/tmp/", "/dev/shm/", "/var/tmp/", "/run/user/")
@@ -264,9 +265,30 @@ def snapshot() -> dict:
             "kernel_modules": _kernel_modules(),
             "mac": _mac_state(),
             "sysctl": _sysctl_state(),
+            "egress_hosts": _egress_hosts(),
         },
         "gauges": _gauges(),
     }
+
+
+def _egress_hosts() -> list[str]:
+    """Los espejos de paquetes y el proxy que declara el sistema (selfnet): los que se aprenden son los que Arx nunca
+    corta; uno nuevo se dice y se acepta (arx accept)."""
+    from arx.modules import selfnet
+    return sorted(selfnet.system_egress_hosts())
+
+
+def seed_egress() -> dict | None:
+    """Una base sellada antes de aprender egress_hosts: los de ahora, una vez (lo que había al actualizar Arx). Desde
+    ahí, uno nuevo es un desvío como cualquier otro."""
+    with config.locked("baseline"):
+        b = load()
+        if not b or not b.get("meta", {}).get("sealed") or "egress_hosts" in b.get("sets", {}):
+            return b
+        b["sets"]["egress_hosts"] = dict.fromkeys(_egress_hosts(), 1)
+        b["meta"]["egress_seeded"] = _now()
+        save(b)
+        return b
 
 
 def _sysctl_state() -> list[str]:

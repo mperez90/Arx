@@ -217,6 +217,41 @@ def _dnf_vars(text: str) -> str:
     return re.sub(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", lambda m: values.get(m.group(1), m.group(0)), text)
 
 
+def system_egress_hosts() -> dict[str, str]:
+    """{servidor: para qué}: los espejos de paquetes configurados y el proxy que declara el sistema (/etc/environment y
+    DefaultEnvironment de systemd; no_proxy no). Lo que aprende la base (egress_hosts)."""
+    out: dict[str, str] = {}
+    for url in _mirror_urls():
+        if (h := _host_of(url)):
+            out.setdefault(h, "package mirror")
+    try:
+        from arx import runcmd
+        for name, value in runcmd.system_proxy().items():
+            if not name.lower().startswith("no_") and (h := _host_of(value if "://" in value else f"http://{value}")):
+                out.setdefault(h, "proxy")
+    except Exception as _err:  # noqa: BLE001 - sin poder leer lo del sistema, los espejos (y se cuenta)
+        from arx.modules import vitals
+        vitals.swallowed("selfnet.system_egress_hosts", _err)
+    return out
+
+
+def sealed_egress() -> set[str]:
+    """Los servidores de egress_hosts de la base sellada (vacío mientras aprende). Una base sellada antes de que la
+    base los aprendiera los toma una vez, los de ahora (baseline.seed_egress)."""
+    try:
+        from arx.modules import baseline
+        b = baseline.load()
+        if not b or not b.get("meta", {}).get("sealed"):
+            return set()
+        if "egress_hosts" not in b.get("sets", {}):
+            b = baseline.seed_egress() or b
+        return set((b.get("sets") or {}).get("egress_hosts") or ())
+    except Exception as _err:  # noqa: BLE001 - sin base legible, ninguno (y se cuenta)
+        from arx.modules import vitals
+        vitals.swallowed("selfnet.sealed_egress", _err)
+        return set()
+
+
 def hosts(cfg: dict | None = None) -> dict[str, str]:
     """{nombre o IP: para qué lo usa Arx} de todo lo que Arx necesita alcanzar, según su configuración."""
     cfg = cfg if isinstance(cfg, dict) else (config.load_config() or {})
@@ -270,6 +305,9 @@ def hosts(cfg: dict | None = None) -> dict[str, str]:
     for sink in (s for s in exp.get("sinks") or [] if isinstance(s, dict)):
         for key in ("url", "endpoint", "proxy", "lapi"):
             add(sink.get(key), "export")
+        for key in ("url_host", "proxy_host"):          # el servidor de lo que guarda secrets.json, avalado aquí
+            if isinstance(sink.get(key), str):
+                add(f"https://{sink[key]}", "export")
         if isinstance(sink.get("host"), str):
             add(f"tcp://{sink['host']}", "export")
     # el proxy de las conexiones de Arx (network.proxy, con cuenta): cortarlo deja a Arx sin alertas, sin IA y sin red
@@ -277,8 +315,12 @@ def hosts(cfg: dict | None = None) -> dict[str, str]:
     add(net.get("proxy"), "proxy")
     cs = cfg.get("crowdsec") if isinstance(cfg.get("crowdsec"), dict) else {}
     add(cs.get("lapi"), "export")
-    for url in _mirror_urls():
-        add(url, "package mirror")
+    # los espejos de paquetes y el proxy que declara el sistema: ficheros que root escribe sin cuenta, así que solo los
+    # que ya estaban al sellar la base, o que se aceptaron después (arx accept)
+    known = sealed_egress()
+    for h, what in system_egress_hosts().items():
+        if h in known:
+            found.append((h, what))
     out: dict[str, str] = {}
     for h, what in found:
         if h not in out and len(out) < MAX_HOSTS:

@@ -884,6 +884,8 @@ class CliTests(Base):
         self.assertNotIn("S3CRETPW", json.dumps(cfg))
         self.assertNotIn("proxy", cfg["export"]["sinks"][0])
         self.assertEqual(config.load_secrets()["export_ops_proxy"], "http://ops:S3CRETPW@proxy.example:3128")
+        self.assertEqual((cfg["export"]["sinks"][0]["url_host"], cfg["export"]["sinks"][0]["proxy_host"]),
+                         ("hooks.example.com", "proxy.example"))     # sus servidores, sin secreto, en la avalada
         self.assertEqual(sinks.build(cfg["export"]["sinks"][0]).proxy, "http://ops:S3CRETPW@proxy.example:3128")
         rc, out = self.run_cli("export", "add", "slack", "team", "--url-stdin", "--proxy-stdin", "--no-test",
                                stdin="https://hooks.slack.com/services/T0/X\nhttps://ops:S3CRETPW@proxy.example:3128\n")
