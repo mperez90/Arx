@@ -54,6 +54,7 @@ MAX_FILES = 16                     # ficheros que se miran de la línea de órde
 MAX_VALUE = 200
 MAX_ENV = 4 << 20                  # lo que se lee del entorno de un proceso
 MAX_MODULES = 2048                 # lo que Python puede cargar del directorio de un guion
+MAX_NODE = 8192                    # y lo que puede cargar Node: sus paquetes van en muchos ficheros
 PER_MINUTE = 60                    # programas que se reconocen por minuto
 SPEND_S = 20.0                     # y lo que se tarda en ello, también por minuto
 NEAR_S = 10.0                      # lo que se tarda en comprobar lo que hay junto a un guion
@@ -132,7 +133,12 @@ _CONF_OPTION = frozenset({"-c", "-C", "-f", "--config", "--config-file", "--conf
 _ENV = frozenset({"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH", "MONO_PATH", "MONO_CONFIG",
                   "MONO_ENV_OPTIONS", "DOTNET_STARTUP_HOOKS", "DOTNET_ADDITIONAL_DEPS", "CORECLR_PROFILER_PATH",
                   "PERL5DB", "PYTHONPYCACHEPREFIX", "PYTHONUSERBASE", "PYTHONWARNINGS", "TAR_OPTIONS", "GCONV_PATH",
-                  "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"})
+                  "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES",
+                  # las bibliotecas que cargan módulos por su cuenta, en cualquier programa que las use
+                  "SASL_PATH", "GIO_EXTRA_MODULES", "GIO_MODULE_DIR", "GTK_PATH", "GTK_MODULES", "GTK_EXE_PREFIX",
+                  "GDK_PIXBUF_MODULE_FILE", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "GST_PLUGIN_PATH",
+                  "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SCANNER", "KRB5_CONFIG", "KRB5_KDC_PROFILE", "ODBCINI",
+                  "ODBCSYSINI", "ODBCINSTINI", "PKCS11_MODULE_PATH", "XTABLES_LIBDIR", "LIBVIRT_DRIVER_DIR"})
 # y lo que empieza como lo de un intérprete (en el suyo; lo del cargador y lo de OpenSSL, en todos), mientras no se sepa
 # que no carga nada: {lenguaje: (cómo empieza, lo que no carga nada)}
 _OWN_ENV = {lang: (re.compile(starts), re.compile(plain)) for lang, starts, plain in (
@@ -164,7 +170,7 @@ _OWN_ENV = {lang: (re.compile(starts), re.compile(plain)) for lang, starts, plai
 # y de lo que carga código, lo que se dice con palabras (el nombre de un módulo) y no con una lista de rutas
 _WORDS = frozenset({"-M", "-m", "-r", "-W", "-X", "-d", "-z", "-l", "--require", "--import", "--loader", "PS4", "SHELLOPTS",
                     "--experimental-loader", "BASHOPTS", "PERL5OPT", "RUBYOPT", "PERL5DB", "LUA_INIT",
-                    "DOTNET_ADDITIONAL_DEPS", "PYTHONWARNINGS"})
+                    "DOTNET_ADDITIONAL_DEPS", "PYTHONWARNINGS", "GTK_MODULES"})
 
 
 def _lang(exe: str) -> str | None:
@@ -657,10 +663,12 @@ def identify(e: dict) -> dict:
     now = kshield.exe_key_of(path) if told else None
     renewed = told is not None and (now is None or now.hex() != told.get("key"))   # ya no es el fichero que se ejecutó
     until = time.monotonic() + max(1.0, SPEND_S - _asked["spent"])     # lo que queda de este minuto: espera el barrido
-    near: list = []                        # lo que Python puede cargar de junto a cada guion: [[ruta, firma, resumen]…]
-    for s in sorted({s for s, ln, x in ((own, lang, e), (script, prog.get("lang"), prog))
-                     if s and ln == "python" and not x.get("alone")}):
-        got = fsworker.modules(s, MAX_MODULES, until - time.monotonic())
+    near: list = []                        # lo que Python o Node pueden cargar por cada guion: [[ruta, firma, resumen]…]
+    for s, ln, run in sorted({(s, ln, run) for s, ln, x, run in ((own, lang, e, exe), (script, prog.get("lang"), prog, runner))
+                              if s and ln in ("python", "node") and not x.get("alone")}):
+        left = until - time.monotonic()
+        got = fsworker.modules(s, MAX_MODULES, left) if ln == "python" else \
+            fsworker.node_modules(s, _node_homes(run, e.get("uid")), MAX_NODE, left)
         if not got and got != []:
             return {**_nobody(), **({"crowd": s} if got is False else {})}
         near += got
@@ -721,6 +729,17 @@ def identify(e: dict) -> dict:
     return {**out, "pkg": None, "id": f"{path}|sha256:{sums[0][:32]}{tail}{others}{end}",
             "with": [p for p in loose if p in site] + code + strange, "near": 0 if strange else len(near),
             "unread": sum(h.startswith(fsworker.UNKNOWN) for _p, _s, h in near)}
+
+
+def _node_homes(exe: str, uid) -> list[str]:
+    """Dónde busca Node, además de los `node_modules` del guion hacia arriba: los de la cuenta y el que va con él."""
+    import pwd
+    try:
+        home = pwd.getpwuid(int(uid)).pw_dir
+    except (KeyError, ValueError, TypeError, OverflowError):
+        home = ""
+    return ([f"{home}/.node_modules", f"{home}/.node_libraries"] if home.startswith("/") else []) + \
+        [os.path.join(os.path.dirname(os.path.dirname(exe)), "lib", "node")]
 
 
 def _load() -> dict:
@@ -899,15 +918,15 @@ def finding(e: dict) -> dict | None:
         if who.get("with"):
             out["why"] += "  · " + tr("It runs with code of others: {what}", what=", ".join(who["with"])[:300])
         if who.get("near") and codes:
-            out["why"] += "  · " + tr("The Python modules next to it ({n}) count as part of it: a change in any of them "
-                                       "is told again. If it does not use them, put it in a directory of its own",
+            out["why"] += "  · " + tr("The modules it can load from around it ({n}) count as part of it: a change in any "
+                                       "of them is told again. If it does not use them, put it in a directory of its own",
                                        n=who["near"])
         if who.get("unread") and codes:
             out["why"] += "  · " + tr("{n} of the files next to it are bytecode of a Python version Arx does not know: it "
                                        "cannot tell whether Python made them from their source, so they count as they are, "
                                        "and it is told again when Python writes them again", n=who["unread"])
     elif who.get("crowd"):
-        out["why"] += ". " + tr("It says it was {path}, and next to it there are more Python modules than Arx compares: "
+        out["why"] += ". " + tr("It says it was {path}, and around it there are more modules than Arx compares: "
                                 "put it in a directory of its own and you will be able to accept it", path=who["crowd"])
     elif named := _called_like_a_tool({**e, "exe": who.get("loose") or e.get("exe")}):
         if os.path.basename(who.get("loose") or "").lower() == named:

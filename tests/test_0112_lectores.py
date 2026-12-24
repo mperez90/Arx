@@ -300,6 +300,7 @@ class WhoWasIt(unittest.TestCase):
 
     def test_the_variables_of_each_interpreter(self):
         for name in ("PYTHONWARNINGS", "PYTHONUSERBASE", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "GCONV_PATH",
+                     "SASL_PATH", "GIO_EXTRA_MODULES", "GTK_MODULES", "QT_PLUGIN_PATH", "KRB5_CONFIG", "ODBCSYSINI",
                      "LD_LIBRARY_PATH", "LD_OTRA", "OPENSSL_OTRA", "CLASSPATH", "NODE_OPTIONS", "RUBYOPT", "PERL5OPT"):
             for lang in (None, "sh", "python"):
                 self.assertEqual(self.loads(lang, **{name: "a.b/c"}), [name], lang)
@@ -413,6 +414,8 @@ class _Server(unittest.TestCase):
                   mock.patch.object(fsworker, "realpath", self.real),
                   mock.patch.object(fsworker, "modules", lambda script, limit, seconds: (
                       self.asked.append(script), self.near.get(script, []))[1]),
+                  mock.patch.object(fsworker, "node_modules", lambda script, homes, limit, seconds: (
+                      self.asked.append((script, homes, limit)), self.near.get(script, []))[1]),
                   mock.patch.object(fsworker, "file_hash", lambda path, *a, **k: {
                       "hex": self.content[path] * 64} if path in self.content else None),
                   mock.patch.object(baseline, "load", lambda *a, **k: {"sets": self.sets})):
@@ -787,10 +790,10 @@ class TheModulesNextToAScript(_Server):
     def test_a_script_of_yours(self):
         self.content["/opt/c/copia.py"] = "c"
         alone = self.said(self.ev(PY, "/opt/c/copia.py"))
-        self.assertNotIn("al lado", alone["why"])
+        self.assertNotIn("de su alrededor", alone["why"])
         self.near["/opt/c/copia.py"] = [self.mod("/opt/c/a.py"), self.mod("/opt/c/b.py")]
         f = self.said(self.ev(PY, "/opt/c/copia.py"))
-        self.assertIn("Los módulos de Python que tiene al lado (2) cuentan como parte de él", f["why"])
+        self.assertIn("Los módulos que puede cargar de su alrededor (2) cuentan como parte de él", f["why"])
         self.assertIn("ponlo en un directorio para él solo", f["why"])
         self.assertNotEqual(f["item"], alone["item"])
         self.accept(f)
@@ -829,7 +832,7 @@ class TheModulesNextToAScript(_Server):
         f = self.said(self.ev(PY, "/usr/bin/borg"))
         self.assertEqual((f["sev"], "=1.0" in f["item"]), ("crit", False))
         self.assertIn("Corre con código de otros: /usr/bin/os.py", f["why"])
-        self.assertNotIn("al lado", f["why"])
+        self.assertNotIn("de su alrededor", f["why"])
 
     def test_what_a_package_put_next_to_it_does_not_count(self):
         """Ni al ponerlo, ni al cambiarlo una actualización: lo comprueba el gestor de paquetes."""
@@ -897,7 +900,7 @@ class TheModulesNextToAScript(_Server):
             here, by = {"alone": True} if alone else {}, self.by("/root/copia.py", PY, **({"alone": True} if alone else {}))
             f = self.said(self.ev(PY, "/usr/bin/borg", **here))
             self.assertEqual(f["sev"], "high" if alone else "crit")
-            self.assertEqual("al lado" in self.said(self.ev("/usr/bin/rsync", by=by))["why"], not alone)
+            self.assertEqual("de su alrededor" in self.said(self.ev("/usr/bin/rsync", by=by))["why"], not alone)
             self.assertEqual(self.asked, [] if alone else ["/usr/bin/borg", "/root/copia.py"])
         for opts, alone in (("-I", True), ("-P", True), ("-sP", True), ("-Es", False), ("-u", False), ("-EIu", True)):
             got = secretreads.parse(PY, ["python3", opts, "/root/copia.py", "-P"])
@@ -910,16 +913,16 @@ class TheModulesNextToAScript(_Server):
         self.content["/root/copia.py"] = "c"
         self.near["/root/copia.py"] = False
         f = self.nobody(self.ev(PY, "/root/copia.py"))
-        self.assertIn("Dice que fue /root/copia.py, y a su lado hay más módulos de Python de los que Arx compara", f["why"])
+        self.assertIn("Dice que fue /root/copia.py, y a su alrededor hay más módulos de los que Arx compara", f["why"])
         self.near["/root/copia.py"] = None
-        self.assertNotIn("a su lado", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
+        self.assertNotIn("a su alrededor", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
         self.near["/root/copia.py"] = [self.mod(f"/root/m{i}.py") for i in range(5)]
         with mock.patch.object(pkgdb, "owners", return_value={}) as asked:
             self.assertIn("item", self.said(self.ev(PY, "/root/copia.py")))
         asked.assert_called_once_with([f"/root/m{i}.py" for i in range(5)])                         # todos de una vez
         clock = iter(range(0, 10 ** 6, 4))
         with mock.patch.object(secretreads.time, "monotonic", lambda: float(next(clock))):         # cuatro segundos cada uno
-            self.assertIn("a su lado hay más módulos", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
+            self.assertIn("a su alrededor hay más módulos", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
 
     def test_with_what_is_left_of_the_minute(self):
         self.content["/root/copia.py"], self.near["/root/copia.py"] = "c", [self.mod("/root/a.py"), self.mod("/root/b.py")]

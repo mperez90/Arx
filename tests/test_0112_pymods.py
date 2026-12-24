@@ -8,7 +8,6 @@ import json
 import os
 import py_compile
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -19,7 +18,6 @@ os.environ["ARX_LANG"] = "es"
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
-from arx import config  # noqa: E402
 from arx.modules import baseline, fsworker, pkgdb, pkgtx, provenance, pycache, pymods, response  # noqa: E402
 from arx.modules.response import policy  # noqa: E402
 

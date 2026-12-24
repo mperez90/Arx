@@ -10027,7 +10027,10 @@ ES = {
     "It was {path}, which is not as a signed package installed it. If it is yours, exclude from it:  {line}":
         "Fue {path}, que no está como lo instaló un paquete firmado. Si es tuyo, exclúyele:  {line}",
     "It runs with code of others: {what}": "Corre con código de otros: {what}",
-    "The Python modules next to it ({n}) count as part of it: a change in any of them is told again. If it does not use them, put it in a directory of its own": "Los módulos de Python que tiene al lado ({n}) cuentan como parte de él: si cambia alguno, se vuelve a decir. Si no los usa, ponlo en un directorio para él solo",
+    "The modules it can load from around it ({n}) count as part of it: a change in any of them is told again. If it does "
+    "not use them, put it in a directory of its own":
+        "Los módulos que puede cargar de su alrededor ({n}) cuentan como parte de él: si cambia alguno, se vuelve a decir. "
+        "Si no los usa, ponlo en un directorio para él solo",
     "this kernel does not tell which script each process runs (arx doctor says why), and a command line says whatever its "
     "process wants: it cannot be accepted. If it is yours, exclude from it:  {line}":
         "este núcleo no dice qué guion corre cada proceso (arx doctor dice por qué), y una línea de órdenes dice lo que "
@@ -10081,7 +10084,10 @@ ES = {
         "averigua quién lo puso",
     " and {n} more": " y {n} más",
     "What Arx knew about them was gone, and it starts again": "Lo que Arx sabía de ellos ya no estaba, y empieza otra vez",
-    "It says it was {path}, and next to it there are more Python modules than Arx compares: put it in a directory of its own and you will be able to accept it": "Dice que fue {path}, y a su lado hay más módulos de Python de los que Arx compara: ponlo en un directorio para él solo y podrás aceptarlo",
+    "It says it was {path}, and around it there are more modules than Arx compares: put it in a directory of its own and "
+    "you will be able to accept it":
+        "Dice que fue {path}, y a su alrededor hay más módulos de los que Arx compara: ponlo en un directorio para él solo y "
+        "podrás aceptarlo",
     "{tool} reads whatever it is told, and nothing says whose copy this is. If it is yours, exclude the files from it:  "
     "{line}  · Run from a script of yours, the script is what Arx recognises (and what you can accept)":
         "{tool} lee lo que se le diga, y nada dice de quién es esta copia. Si es tuya, excluye los ficheros:  {line}  · "

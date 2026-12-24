@@ -108,6 +108,7 @@ def _glob(pattern: str, limit: int) -> list[str]:
 
 _IMPORTS = (".py", ".pyc", ".so")
 _METADATA = (".dist-info", ".egg-info")
+_NODE = (".js", ".mjs", ".cjs", ".node", ".ts", ".mts", ".cts")   # y package.json, que dice cuál de ellos se carga
 _SITES = ("site-packages", "dist-packages")
 MARK = 20                # lo que ocupa la marca de un fichero (_tree)
 SOURCE_CAP = 256 << 10   # un fichero de Python más grande no se compila (cuesta memoria): cuenta el bytecode que haya de él
@@ -243,6 +244,51 @@ def _modules(script: str, limit: int, seconds: float = WALK_S) -> list | bool | 
                     todo.append(path)
                 elif what == "?" or (what == "file" and name.endswith(_IMPORTS)):
                     out.append(_module(path))
+            if len(out) > limit or time.monotonic() > until:
+                return False
+            _beat()
+    return sorted(out, key=lambda m: m[0])
+
+
+def _node_modules(script: str, homes: list[str], limit: int, seconds: float = WALK_S) -> list | bool | None:
+    """Lo que Node puede cargar por un guion, como _modules: los ficheros con código y los package.json de su directorio, de
+    cada `node_modules` de ahí hacia arriba y de `homes` (los de la cuenta), con todo lo que cuelgue de ellos."""
+    from arx.modules import fusefence
+    real = _real(script, True)
+    if real is None:
+        return None
+    top = at = os.path.dirname(real)
+    todo, out, seen, looked, until = list(homes), [], set(), 0, time.monotonic() + min(seconds, WALK_S)
+    while at != (up := os.path.dirname(at)):
+        at = up
+        todo.append(os.path.join(at, "node_modules"))
+    may_miss = set(todo)
+    todo.append(top)
+    while todo:
+        at = todo.pop()
+        st = fusefence.safe_stat(at, follow=True)
+        if st is None and at in may_miss and fusefence.last_why() == "missing":
+            continue
+        key = (st.st_dev, st.st_ino) if st else at
+        if key in seen:
+            continue
+        seen.add(key)
+        names = _names(at)
+        if names is None:
+            if at == top:
+                return None
+            out.append([at, None, None])
+            continue
+        looked += len(names)
+        if looked > NAMES_CAP:
+            return False
+        for name in names:
+            path = os.path.join(at, name)
+            what = _what(path) if path != real else None
+            if what == "dir":
+                todo.append(path)
+            elif what and (name.endswith(_NODE) or name == "package.json"):
+                out.append(_module(path))
             if len(out) > limit or time.monotonic() > until:
                 return False
             _beat()
@@ -432,6 +478,9 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
         return {"chain": out}, b""
     if op == "glob":
         return {"hits": _glob(path, int(req.get("limit") or 256))}, b""
+    if op == "modules" and req.get("lang") == "node":
+        return {"modules": _node_modules(path, [str(h) for h in req.get("homes") or []], int(req.get("limit") or 256),
+                                         float(req.get("seconds") or 0.0))}, b""
     if op == "modules":
         return {"modules": _modules(path, int(req.get("limit") or 256), float(req.get("seconds") or 0.0))}, b""
     if op == "tree":
@@ -814,6 +863,12 @@ def glob(pattern: str, limit: int = 256) -> list[str] | None:
 def modules(script: str, limit: int = 256, seconds: float = WALK_S) -> list | bool | None:
     """Lo que Python puede cargar del directorio de ese guion (ver _modules): False si es demasiado, None si no se sabe."""
     got = call({"op": "modules", "path": script, "limit": limit, "seconds": seconds})
+    return (got[0] or {}).get("modules") if got and got[0] else None
+
+
+def node_modules(script: str, homes: list[str], limit: int = 256, seconds: float = WALK_S) -> list | bool | None:
+    """Lo mismo, de un guion de Node (ver _node_modules)."""
+    got = call({"op": "modules", "lang": "node", "path": script, "homes": homes, "limit": limit, "seconds": seconds})
     return (got[0] or {}).get("modules") if got and got[0] else None
 
 

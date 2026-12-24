@@ -135,9 +135,9 @@ def level(name: str) -> int:
 
 
 def compiled_from(source: bytes, cache: bytes, name: str, mark: str | None = None, by=None) -> bool | None:
-    """¿`cache` (un .pyc entero, que se llama `name`) es lo que sale de compilar `source`? `mark`: su resumen, si ya se tiene.
-    `by`: quien compila con su versión (`magic` y `compile`), si no es la de este Python. None: no se puede saber (es de otro Python que no está, o de
-    uno que no se conoce); no es un sí."""
+    """¿`cache` (un .pyc entero, que se llama `name`) es lo que sale de compilar `source`? `mark`: su resumen, si ya se
+    tiene. `by`: quien compila con su versión (`magic` y `compile`), si no es la de este Python. None: no se puede saber (es
+    de otro Python que no está, o de uno que no se conoce); no es un sí."""
     ours = cache[:4] == importlib.util.MAGIC_NUMBER
     if not known(cache) or not (ours or by is not None and cache[:4] == by.magic):
         return None

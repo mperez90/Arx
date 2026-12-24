@@ -258,6 +258,14 @@ def needs(hook: str) -> tuple:
 
 
 # ── trozos comunes ───────────────────────────────────────────────────────────
+def _ctime_nsec(off: dict, inode_reg: int, slot: int) -> list:
+    """[slot, slot+4) = los nanosegundos del ctime de ese inodo, como los da stat. Desde Linux 6.13 el bit de arriba solo
+    dice que alguien preguntó por él (I_CTIME_QUERIED: marcas de tiempo de varios granos): no es parte del ctime. Usa r2."""
+    if off["ctime_nsec_w"] == 4:
+        return [b.ldx_w(2, inode_reg, off["ctime_nsec"]), b.and_imm(2, 0x7FFFFFFF), b.stx_w(10, 2, slot)]
+    return [b.ldx_dw(2, inode_reg, off["ctime_nsec"]), b.stx_w(10, 2, slot)]
+
+
 def exe_key(off: dict, slot: int, fail: str, task_reg: int | None = None) -> list:
     """[slot, slot+24) = la clave del ejecutable de quien llama: (i_ino u64, s_dev u32, ctime nsec u32, ctime sec u64).
     El ctime separa dos ficheros con el mismo número de inodo en el mismo superbloque (subvolúmenes de btrfs, L1-7) y
@@ -270,8 +278,7 @@ def exe_key(off: dict, slot: int, fail: str, task_reg: int | None = None) -> lis
             b.ldx_dw(1, 1, off["f_inode"]), ("jeq_imm", 1, 0, fail),
             b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, slot),
             b.ldx_dw(2, 1, off["ctime_sec"]), b.stx_dw(10, 2, slot + 16)]
-    out += [b.ldx_w(2, 1, off["ctime_nsec"]) if off["ctime_nsec_w"] == 4 else b.ldx_dw(2, 1, off["ctime_nsec"]),
-            b.stx_w(10, 2, slot + 12),
+    out += [*_ctime_nsec(off, 1, slot + 12),
             b.ldx_dw(1, 1, off["i_sb"]), ("jeq_imm", 1, 0, fail),
             b.ldx_w(2, 1, off["s_dev"]), b.stx_w(10, 2, slot + 8)]
     return out
@@ -281,8 +288,7 @@ def inode_key(off: dict, inode_reg: int, slot: int, fail: str) -> list:
     """[slot, slot+24) = la clave (ino, s_dev, ctime nsec, ctime sec) de ESE inodo, como exe_key. Usa r1-r2."""
     return [b.ldx_dw(2, inode_reg, off["i_ino"]), b.stx_dw(10, 2, slot),
             b.ldx_dw(2, inode_reg, off["ctime_sec"]), b.stx_dw(10, 2, slot + 16),
-            b.ldx_w(2, inode_reg, off["ctime_nsec"]) if off["ctime_nsec_w"] == 4 else
-            b.ldx_dw(2, inode_reg, off["ctime_nsec"]), b.stx_w(10, 2, slot + 12),
+            *_ctime_nsec(off, inode_reg, slot + 12),
             b.ldx_dw(1, inode_reg, off["i_sb"]), ("jeq_imm", 1, 0, fail),
             b.ldx_w(2, 1, off["s_dev"]), b.stx_w(10, 2, slot + 8)]
 

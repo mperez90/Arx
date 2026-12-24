@@ -65,7 +65,7 @@ class OpenVM(ByteVM):
         return got
 
 
-def opened(log=None, role=None, listed=True, above=4, mm=True, ring=True, raced=None, off=OFF):
+def opened(log=None, role=None, listed=True, above=4, mm=True, ring=True, raced=None, off=OFF, asked=0):
     """(lo que dice el programa, el registro, veces que despertó) de una apertura de un proceso con `above` encima."""
     file, inode, sb, exe, exe_inode, lead = (0x3000 + 0x100 * i for i in range(6))
     tasks = [0x5000 + 0x100 * i for i in range(6)]
@@ -76,7 +76,7 @@ def opened(log=None, role=None, listed=True, above=4, mm=True, ring=True, raced=
     ino, dev, nsec, sec = struct.unpack("<QIIQ", EXE)
     puts = [(0x1000, 8, file), (file + 8, 8, inode), (inode + 16, 8, INO), (inode + 24, 8, sb), (sb + 32, 4, DEV),
             (exe + 8, 8, exe_inode), (exe_inode + 16, 8, ino), (exe_inode + 24, 8, sb), (exe_inode + 96, 8, sec),
-            (exe_inode + 104, 4, nsec), (tasks[0] + 64, 8, lead), (lead + 72, 8, 777_000)]
+            (exe_inode + 104, 4, nsec | asked), (tasks[0] + 64, 8, lead), (lead + 72, 8, 777_000)]
     for i, t in enumerate(tasks[:above + 1]):
         m = 0x8000 + 0x100 * i
         puts += [(t + 40, 8, m if mm else 0), (m + 48, 8, exe), (m + 56, 8, 1000 * (i + 1)), (t + 88, 4, PID - i),
@@ -99,6 +99,20 @@ class WhatTheKernelNotes(unittest.TestCase):
         self.assertEqual(self.one(log), {
             "pid": PID, "exe": EXE, "class": 1, "args": 1000, "ino": INO, "n": 1, "ktime": 99, "birth": 777_000,
             "uid": 1003, "comm": "copia", "script": None, "above": [(PID - i, 1000 * (i + 1), None) for i in range(1, 5)]})
+
+    def test_the_ctime_is_the_one_stat_gives(self):
+        """Desde Linux 6.13, el bit de arriba de los nanosegundos dice que alguien preguntó por el ctime: no es de él."""
+        _got, log, _w = opened(asked=1 << 31)
+        self.assertEqual(self.one(log)["exe"], EXE)
+        for width in (4, 8):
+            vm = ByteVM({}, {}, {}, PID)
+            for at, size, v in ((0x2000 + 16, 8, 7), (0x2000 + 24, 8, 0x2800), (0x2800 + 32, 4, 9), (0x2000 + 96, 8, 1700),
+                                (0x2000 + 104, 4, 555 | (1 << 31 if width == 4 else 0))):
+                vm.put(at, size, v)
+            vm.run(bpflsm.assemble([bpflsm.mov_reg(6, 1), *kshield.inode_key({**OFF, "ctime_nsec_w": width}, 6, -24, "x"),
+                                    "x", bpflsm.mov_imm(0, 0), bpflsm.exit_()]), 0x2000)
+            self.assertEqual([vm.get(0x7FFF0000 - 24 + i, n) for i, n in ((0, 8), (8, 4), (12, 4), (16, 8))],
+                             [7, 9, 555, 1700], width)
 
     def test_again_is_counted_and_does_not_wake(self):
         _got, log, _w = opened()
