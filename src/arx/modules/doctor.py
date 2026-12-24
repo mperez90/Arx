@@ -620,6 +620,17 @@ def check_alerts(c: dict) -> dict:
 WITNESS_STALE_S = 300
 
 
+def check_accounts(c: dict) -> dict:
+    """alta12 (5): con cuentas, ¿lo crítico pide una llave? (accounts.require_key) Si no, se propone, con la orden."""
+    from arx import accounts
+    if not accounts.exist():
+        return _check("accounts", OK, tr("no Arx accounts yet:  sudo arx setup"))
+    if (advice := accounts.require_key_advice()):
+        return _check("accounts", WARN, advice, accounts.REQUIRE_KEY_ON if not accounts.keyless()
+                      else "sudo arx account key add")
+    return _check("accounts", OK, tr("what is critical asks for a security key (accounts.require_key)"))
+
+
 def check_witness(c: dict) -> dict:
     """¿Alguien de fuera notaría que Arx se para? Y ¿el registro de incidentes sigue intacto?"""
     from arx.modules import logchain, response, witness
@@ -1147,6 +1158,11 @@ def check_gate_secrets(c: dict) -> dict:
                                                "previous gate ({why}); the gate tries again by itself", why=m.group(1)),
                       tr("if it lasts, look at  journalctl -u arx-gate"))
     if state.startswith("waiting"):
+        from arx.modules import selfprotect
+        if not selfprotect.guard_running():
+            return _check("gate_secrets", FAIL, tr("the gate waits for the set that guards the accounts' code secrets "
+                                                   "and Arx's guard, the one that hands it over, is not running: no "
+                                                   "account code can be checked"), selfprotect.guard_fix())
         return _check("gate_secrets", WARN, tr("the gate waits for the guardian to hand over the set that guards the "
                                                "accounts' code secrets ({state}): meanwhile no account code can be "
                                                "checked", state=state), tr("look at  arx protect status"))
@@ -1376,6 +1392,7 @@ def check_samba(c: dict) -> dict:
 CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
+          ("accounts", check_accounts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),

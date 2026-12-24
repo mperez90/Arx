@@ -387,7 +387,7 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
         new = spec["default"] if raw is None else parse(spec, raw)
     except ValueError as e:
         return False, tr("{key}: {why}", key=key, why=str(e))
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     old, present = _get(cfg, key)
     if present and old == new and raw is not None:
         return True, tr("{key} was already {v}", key=key, v=_show(new))
@@ -399,7 +399,7 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
                              "sudo arx account key add", names=", ".join(names))
     if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg, key, new)))():
         return False, tr("nothing was changed")
-    cfg = config.load_config()   # tras la palabra: otro pudo cambiarla mientras tanto
+    cfg = config.load_config_disk()   # tras la palabra: otro pudo cambiarla mientras tanto
     if raw is None:
         _unset(cfg, key)
     else:
@@ -426,6 +426,29 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
                     cmd=service.restart_order())
 
 
+def official_save(new: dict, action: str, asked: bool = False, perm: str = "configure") -> tuple[bool, str]:
+    """Lo que una orden oficial escribe en config.json. Lo que solo endurece o es contabilidad, sin más; lo demás, con
+    una cuenta con `perm` (sin cuentas todavía: créala primero; `asked`: la orden ya la pidió). Y donde manda el gate, lo
+    tiene que tomar: si no lo toma, se deja como estaba y se dice por qué; nunca un ✓ de lo que no vale. `new` sale de
+    config.load_config_disk(), y lo de antes que se vuelve a poner también: el fichero, no lo que está en vigor."""
+    from arx import accounts
+    from arx.modules import selfprotect
+    cur = config.load_config_disk() or {}
+    if not asked and selfprotect.config_suspicious(cur, new) and accounts.authorize(perm, action) is None:
+        return False, tr("nothing was changed")
+    accounts.last_announced("config", forget=True)
+    try:
+        config.save_config(new)
+    except config.LockTimeout as e:
+        return False, str(e)
+    r = accounts.last_announced("config")
+    if r is not None and not r.get("ok"):
+        with accounts.unannounced():   # el fichero de antes, sin anunciarlo: no es un cambio de quien lo pide
+            config.save_config(cur)
+        return False, tr("Arx's gate did not take the change ({why}): nothing was changed", why=r.get("why") or "?")
+    return True, ""
+
+
 def tree_budget(path: str, raw: str, by: str = "cli", word_ok=None) -> tuple[bool, str]:
     """El presupuesto propio de un árbol valioso (kernel.valuable.trees): un número, o «auto» para que vuelva a lo
     aprendido. Subirlo (o quitarlo) pide tu cuenta; bajarlo, no."""
@@ -433,7 +456,7 @@ def tree_budget(path: str, raw: str, by: str = "cli", word_ok=None) -> tuple[boo
     path = path.rstrip("/") or "/"
     if not path.startswith("/"):
         return False, tr("absolute paths only: {p}", p=path)
-    cfg = config.load_config()
+    cfg = config.load_config_disk() or {}
     trees = list((((cfg.get("kernel") or {}).get("valuable") or {}).get("trees")) or [])
     names = [(t.get("path") if isinstance(t, dict) else t) for t in trees]
     if path not in [str(n).rstrip("/") or "/" for n in names]:
@@ -450,9 +473,10 @@ def tree_budget(path: str, raw: str, by: str = "cli", word_ok=None) -> tuple[boo
     if new == old:
         return True, tr("{p} already has that budget", p=path)
     hardens = new is not None and old is not None and new < int(old)
-    if not hardens and not (word_ok or (lambda: _word_ok(cfg, f"kernel.valuable.trees[{path}].budget", new)))():
+    action = f"config set kernel.valuable.trees[{path}].budget"
+    if not hardens and not (word_ok or (lambda: _word_ok(cfg, action[len("config set "):], new)))():
         return False, tr("nothing was changed")
-    cfg = config.load_config()   # tras la cuenta: otro pudo cambiarla mientras tanto
+    cfg = config.load_config_disk() or {}   # tras la cuenta: otro pudo cambiarla mientras tanto
     trees = list((((cfg.get("kernel") or {}).get("valuable") or {}).get("trees")) or [])
     names = [str(t.get("path") if isinstance(t, dict) else t).rstrip("/") or "/" for t in trees]
     if path not in names:
@@ -463,7 +487,9 @@ def tree_budget(path: str, raw: str, by: str = "cli", word_ok=None) -> tuple[boo
         entry["budget"] = new
     trees[i] = entry if new is not None else entry["path"]
     cfg.setdefault("kernel", {}).setdefault("valuable", {})["trees"] = trees
-    config.save_config(cfg)
+    ok, why = official_save(cfg, action, asked=True)   # bajarlo no pide cuenta; lo demás ya la pidió
+    if not ok:
+        return False, why
     response.record({"kind": "config_changed", "sev": "info" if hardens else "med",
                      "key": f"kernel.valuable.trees[{path}].budget", "old": old, "new": new, "by": str(by)[:40],
                      "detail": tr("budget of the valuable tree {p}: {old} → {new} (by {by})", p=path,

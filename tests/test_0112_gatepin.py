@@ -117,7 +117,8 @@ class VM:
 def kernel(now, beat):
     vm = VM({3: {"vs": 4, "d": {}}, 4: {"vs": 16, "d": {}}, 5: {"vs": 4, "d": {}}, 6: {"vs": 8, "d": {}}}, 77, now)
     vm.maps[3]["d"][77] = vm.alloc(4)
-    vm.maps[5]["d"][SHM_DEV] = vm.alloc(4)
+    vm.maps[5]["d"][SHM_DEV] = a = vm.alloc(4)
+    vm.mem[a] = bpflsm.ZONE_TMPFS
     if beat is not None:
         a = vm.alloc(8)
         vm.mem[a] = beat

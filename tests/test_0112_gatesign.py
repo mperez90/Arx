@@ -1656,15 +1656,15 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertEqual(renamed, [])                        # ni se reclama
         self.assertEqual(tmp.read_bytes(), b"llave a medias")
         os.unlink(self.state / "otro-nombre")
-        st = selfprotect._stat(os.getppid())
-        if st is None:
-            self.skipTest("sin /proc")
-        self.g.who = {(os.getppid(), bpflsm.ROLE_GATE, st[1])}   # el gate de antes, registrado y vivo
-        self.k.signer.tick()
-        self.assertTrue(tmp.exists())
-        self.assertIsNone(self.k.signer.orphans_gone)
-        self.g.who = {(2 ** 22 + 7, bpflsm.ROLE_GATE, 5)}     # uno que ya no vive no cuenta
-        self.assertFalse(self.k.signer._other_gate())
+        alive = {4242: (1, 777)}                              # un proceso vivo: su padre y su comienzo
+        with mock.patch.object(selfprotect, "_stat", alive.get):
+            self.g.who = {(4242, bpflsm.ROLE_GATE, 777)}     # el gate de antes, registrado y vivo
+            self.k.signer.tick()
+            self.assertTrue(tmp.exists())
+            self.assertIsNone(self.k.signer.orphans_gone)
+            for gone in ((4242, bpflsm.ROLE_GATE, 5), (2 ** 22 + 7, bpflsm.ROLE_GATE, 777)):
+                self.g.who = {gone}                          # otro con su pid, o uno que ya no vive: no cuenta
+                self.assertFalse(self.k.signer._other_gate())
         self.g.who = set()
         self.k.signer.tick()
         self.assertFalse(tmp.exists())
