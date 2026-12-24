@@ -710,7 +710,7 @@ class Enforcer:
         self.pinned: str | None = None            # el conjunto protegido donde quedó fijado (gatepin)
         self.protected: dict[int, str] = {}       # cgroup id → unidad
         self.zones: set[int] = set()              # dev_t del núcleo de los tmpfs vigilados
-        self.owed: dict[int, int] = {}            # cgroup id → negaciones de las que aún no se sabe la cuenta
+        self.owed: dict[int, tuple[int, int]] = {}   # cgroup id → (negaciones de las que aún no se sabe la cuenta, su inodo)
 
     def set_zones(self, st_devs) -> None:
         """Los tmpfs que el gate vigila (su st_dev visto desde aquí, en orden de prioridad): al dev_t del núcleo."""

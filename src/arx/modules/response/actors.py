@@ -90,7 +90,7 @@ def _actor_unknown(f: dict) -> dict:
     su inodo; si no, su clase), para que unas no dejen sin respuesta a otras."""
     t = f.get("target") if isinstance(f.get("target"), dict) else {}
     for pid in (t.get("ppid"), t.get("parent")):
-        a = actor_of_pid(pid) if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 else None
+        a = _actor_parent(pid, t) if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 else None
         if a and (a["type"] == "container" or a.get("uid")):   # no un servicio de root: cron lanza lo de todos
             return {**a, "proven": False, "pids": []}
     key = f"{ACTOR_UNKNOWN}kind:{f.get('kind') or ''}"
@@ -103,6 +103,17 @@ def _actor_unknown(f: dict) -> dict:
             key = f"{ACTOR_UNKNOWN}file:{st.st_dev:x}:{st.st_ino}"
             break
     return {"key": key, "type": "unknown", "name": ACTOR_UNKNOWN, "proven": False, "pids": []}
+
+
+def _actor_parent(pid: int, t: dict) -> dict | None:
+    """El actor del proceso que lanzó lo del hallazgo, si el que hoy tiene ese número ya estaba cuando nació lo que lanzó."""
+    births = t["births"].values() if isinstance(t.get("births"), dict) else ()
+    child = min((b for b in (t.get("start"), *births) if isinstance(b, int) and not isinstance(b, bool)), default=None)
+    born = procsig.birth_of(pid)
+    if child is None or born is None or born > child:
+        return None
+    a = actor_of_pid(pid)
+    return a if procsig.birth_of(pid) == born else None
 
 
 def _actor_account(uid=None, name: str | None = None, cgroup: str | None = None, proven: bool = False,
@@ -389,7 +400,7 @@ def _unit_confined(unit: str) -> bool:
 def contain_actor(finding: dict, cfg: dict | None = None, now=None) -> tuple[str, dict | None] | None:
     """Lo que toca hacer con un hallazgo de un actor que ya agotó su cupo: (estado, reversión), o None si solo se
     observa (no se sabe quién es, o es un puerto nuevo sin señales de daño). Lo que se contiene por el fichero o la unidad
-    no necesita saber de quién es."""
+    no necesita saber de quién es. Con el techo del servidor lleno, quien la llama pide antes señales inequívocas."""
     a = actor_of(finding)
     kind = finding.get("kind")
     t = finding.get("target") if isinstance(finding.get("target"), dict) else {}
