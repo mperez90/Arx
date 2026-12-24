@@ -9267,7 +9267,7 @@ CONFIG_ASK_S = 0.2          # la pregunta al gate por lo avalado: nunca más (un
 CONFIG_FIRST_S = 1.0        # la primera pregunta de un proceso
 CONFIG_GEN_RECHECK_S = 2.0  # con config.json igual, cada cuánto se mira si cambió la generación (lo avalado)
 _in_force_cache: dict = {"cfg": None, "gen": None, "sig": None, "checked": 0.0, "retry": 0.0, "wait": 0.0,
-                         "told": False}
+                         "told": False, "held_since": None}
 _in_force_lock = threading.Lock()
 
 
@@ -9321,17 +9321,37 @@ def client_in_force(raw: dict) -> dict:
     afloja (without_loosening), y se dice una vez."""
     from arx.modules import gate
     if not os.path.exists(gate.UNIT_PATH):
+        _in_force_cache["held_since"] = None
         return raw
     vouched = _vouched_now()
     if vouched == "none":
+        _in_force_cache["held_since"] = None
         return raw
     if vouched is None:
+        if _in_force_cache["held_since"] is None:
+            _in_force_cache["held_since"] = time.time()
         if not _in_force_cache["told"] and os.path.exists(SOCK):   # sin socket aún (arrancando antes que el gate): calla
             _in_force_cache["told"] = True
             print(tr("⚠ Arx's gate does not answer and this process never had what it vouched: it goes on with the "
                      "configuration without what loosens"), file=sys.stderr, flush=True)
         return without_loosening(raw)
+    _in_force_cache["held_since"] = None
     return with_vouched(vouched, raw, config_suspicious(vouched, raw))
+
+
+def held_back() -> bool:
+    """¿Va este proceso sin nada avalado (el gate aún no puede comprobar su configuración, o nunca contestó)? Entonces
+    lo en vigor es el disco sin lo que afloja, y eso deja fuera los destinos de los avisos. Lo dice la última vez que
+    se tomó la configuración en vigor."""
+    return _in_force_cache.get("held_since") is not None
+
+
+def held_notice_cfg(disk: dict) -> dict:
+    """Para el aviso fijo de mientras no hay nada avalado: solo los destinos que dice config.json (el chat de Telegram
+    y el webhook), nunca otra dirección de la API de Telegram (llevaría el token del bot a quien la puso)."""
+    n = (disk or {}).get("notify") if isinstance((disk or {}).get("notify"), dict) else {}
+    return {"notify": {k: n[k] for k in ("telegram_chat_id", "webhook_url") if isinstance(n.get(k), (str, int))
+                       and n.get(k) != ""}}
 
 
 def unvouched_text(st: dict | None = None) -> str | None:

@@ -2574,6 +2574,36 @@ class SlowLayer:
     def _chan(self) -> str:
         return "telegram" if "telegram" in notify.channels(self.cfg) else "webhook"
 
+    HELD_NOTICE_EVERY_S = 6 * 3600
+
+    def _held_notice(self, now: float | None = None) -> None:
+        """Mientras el gate no puede avalar la configuración (lo en vigor no tiene destinos: un destino nuevo afloja y
+        sin avalar no vale), por los canales que dice config.json sale UN aviso fijo, sin ningún dato de hallazgos; y
+        otro, por los de lo en vigor, al poder avalarla. Lo que se tenía que avisar se difiere y sale entonces."""
+        from arx.modules import selfprotect
+        now = time.monotonic() if now is None else now
+        held = selfprotect.held_back()
+        st = self.__dict__.setdefault("_held", {"told": False, "at": None, "logged": False})
+        if held:
+            if not st["logged"]:
+                st["logged"] = True
+                print(tr("⚠ Arx cannot check its configuration yet (its gate does not vouch it): alerts wait and go "
+                         "out once it does; a fixed notice goes by the channels config.json names"), flush=True)
+            if st["at"] is not None and 0 <= now - st["at"] < self.HELD_NOTICE_EVERY_S:
+                return
+            ncfg = selfprotect.held_notice_cfg(config.load_config_disk())
+            if not notify.channels(ncfg):
+                return
+            st["at"] = now
+            r = notify.send(tr("⚠ Arx cannot check its configuration: look at  sudo arx doctor"), ncfg)
+            st["told"] = st["told"] or any(v == "ok" for v in r.values())
+            return
+        if st["logged"]:
+            print(tr("✓ Arx can check its configuration again: what waited goes out now"), flush=True)
+        if st["told"] and notify.channels(self.cfg):
+            notify.send(tr("✓ Arx can check its configuration again"), self.cfg)
+        st.update(told=False, at=None, logged=False)
+
     def _flush_deferred(self) -> None:
         """HZ#M7-5: al salir de las horas de silencio se vuelca lo diferido, HAYA o no un lote nuevo (si no, el
         compendio podría esperar días hasta el próximo hallazgo)."""
@@ -2707,6 +2737,7 @@ class SlowLayer:
         self.queue += [(f, o) for f, o in zip(findings, outcomes)
                        if (o.get("new") or o.get("renotify")) and f.get("kind") != "login_known"
                        and not o.get("learned")]
+        _quietly(self._held_notice, None)   # sin nada avalado: un aviso fijo, y lo demás espera
         self._flush_deferred()  # cada barrido, aunque no haya lote nuevo (M7)
         assessment, fresh, errors = None, [], []
         while True:  # lo que el hilo del modelo terminó desde el barrido anterior, cada lote una vez y en su orden
@@ -2799,6 +2830,10 @@ class SlowLayer:
                 continue  # /callar: silencio manual, no se avisa (ni se difiere)
             else:
                 alert.append((f, o))
+        if alert and not notify.channels(self.cfg):
+            from arx.modules import selfprotect
+            if selfprotect.held_back():   # sin nada avalado, lo en vigor no tiene destinos: espera a que lo haya
+                deferred, alert = deferred + alert, []
         if deferred:
             notify.defer_findings(deferred)
         chan = self._chan()
