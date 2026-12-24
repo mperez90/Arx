@@ -13142,4 +13142,46 @@ ES = {
         "corrige o quita esa línea (Arx no toca las reglas ajenas) y después:  sudo augenrules --load",
     "  ⚠ the kernel's audit is off now (auditd did not start?): Arx says why and, if it was its own rules, starts it again":
         "  ⚠ la auditoría del núcleo está apagada ahora (¿no arrancó auditd?): Arx dice por qué y, si fueron sus propias reglas, lo vuelve a arrancar",
+    "too many nested includes":
+        "demasiados include anidados",
+    "include \"{f}\" includes itself again":
+        "include \"{f}\" vuelve a incluirse a sí mismo",
+    "include \"{f}\" cannot be read ({e})":
+        "include \"{f}\" no se puede leer ({e})",
+    "the yara program named a rule Arx does not find in its file":
+        "el programa yara nombró una regla que Arx no encuentra en su fichero",
+    "a rules file still uses include: import it again with  arx yara import":
+        "un fichero de reglas aún usa include: impórtalo otra vez con  arx yara import",
+    "a YARA rules file still uses include and its rules could not be checked: import it again with  arx yara import":
+        "un fichero de reglas YARA aún usa include y sus reglas no se pudieron comprobar: impórtalo otra vez con  arx yara import",
+    "    its include files were copied inside it (arx scan does not read them from disk): {list}":
+        "    lo que incluye (include) se copió dentro (arx scan no lo lee del disco): {list}",
+    "(uses include: import it again)":
+        "(usa include: impórtalo otra vez)",
+    "it needs root":
+        "necesita root",
+    "this architecture has no call filter for it ({arch})":
+        "esta arquitectura no tiene filtro de llamadas para él ({arch})",
+    "no free uid for the analysis":
+        "no hay un uid libre para el análisis",
+    "its mount point is not a folder of root only":
+        "su punto de montaje no es una carpeta solo de root",
+    "its namespaces could not be tried ({e})":
+        "sus espacios de nombres no se pudieron probar ({e})",
+    "this context does not let it create its namespaces or mount ({err})":
+        "aquí no se le deja crear sus espacios de nombres ni montar ({err})",
+    "no YARA rules imported (arx yara import <file|folder>)":
+        "no hay reglas YARA importadas (arx yara import <fichero|carpeta>)",
+    "{f} still uses include: with it, arx scan does not declare a file clean":
+        "{f} aún usa include: con él, arx scan no declara limpio ningún fichero",
+    "import the original file again:  sudo arx yara import <file>":
+        "importa otra vez el fichero original:  sudo arx yara import <fichero>",
+    "{n} YARA rules file(s), judged by Arx's own engine (the yara program is not installed)":
+        "{n} fichero(s) de reglas YARA, juzgados por el motor propio de Arx (el programa yara no está instalado)",
+    "{n} YARA rules file(s), judged by Arx's own engine: the yara program cannot run confined here ({why})":
+        "{n} fichero(s) de reglas YARA, juzgados por el motor propio de Arx: el programa yara no puede correr encerrado aquí ({why})",
+    "arx scan as root, outside a container that forbids namespaces:  sudo arx scan <file>":
+        "arx scan como root, fuera de un contenedor que prohíba los espacios de nombres:  sudo arx scan <fichero>",
+    "{n} YARA rules file(s), judged by the yara program, without privileges, network or other files":
+        "{n} fichero(s) de reglas YARA, juzgados por el programa yara, sin privilegios, red ni más ficheros",
 }
