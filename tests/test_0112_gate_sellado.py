@@ -637,6 +637,7 @@ class WhatTheGuardSays(Base):
         guard._say_mode(False, once=True)                       # `arx guard --once` no es el servicio
         self.assertEqual((asked, guard.mode_seen()), ([], False))
         self.patch(guard.response, "_admin_accounts", lambda: ["root"])
+        self.patch(guard, "_is_admin_uid", lambda uid: False)    # quien tenga una sesión abierta en esta máquina
         guard._gate_admins_compute()
         guard._gate_admins_compute()
         self.assertEqual(asked, [{"op": "guard_says", "admins": [0]}])
