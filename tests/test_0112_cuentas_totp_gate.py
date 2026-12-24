@@ -764,14 +764,15 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.assertFalse(r.get("ok"))
         self.assertNotIn("totp", r)
 
-    def test_the_gate_leaving_for_that_version_takes_its_file_and_its_guard(self):
+    def test_the_gate_leaving_for_that_version_takes_its_guard_and_only_what_went_back(self):
+        """Lo devuelto (el de quien firmó, ya en secrets.json) sale del fichero; el de las demás cuentas se queda."""
         self.held_and_scrubbed()
         self.assertTrue(self.downgrade_to("0.1.1")[0])
         g = FakeSet()
         self.k.sec = g
         self.k.leave_secrets()
         self.assertTrue(g.unpinned)
-        self.assertFalse((config.state_dir() / selfprotect.TOTP_FILE).exists())
+        self.assertEqual(selfprotect.load_totp(), {n: self.secrets[n] for n in ("ana", "luis")})
 
     def test_only_well_formed_secrets_are_written(self):
         self.held_and_scrubbed()

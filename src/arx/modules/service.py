@@ -1595,7 +1595,7 @@ def _stop_empty_slices() -> list[str]:
     stopped = []
     for unit in ARX_SLICES:
         r = systemctl("show", "-p", "ControlGroup", "--value", unit, capture_output=True, text=True, check=False)
-        cg = str(r.stdout or "").strip()
+        cg = str(getattr(r, "stdout", None) or "").strip()
         if not cg.startswith("/") or ".." in cg:
             continue
         try:
