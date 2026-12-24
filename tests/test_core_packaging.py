@@ -515,9 +515,11 @@ class MaintainerScriptTests(unittest.TestCase):
 echo "$*" >> "$FAKE/calls"
 # el estado simulado es el de arx.service; otra unidad (arx-gate, 0.1.0) solo queda anotada en las llamadas
 case "$*" in
-  "show -p ActiveState -p MainPID arx-gate.service") echo ActiveState=inactive; echo MainPID=0; exit 0 ;;
-  "show -p ActiveState -p MainPID arx.service") [ -f "$FAKE/show_fails" ] && exit 1
-    echo "ActiveState=$(cat "$FAKE/state")"; echo MainPID=0; exit 0 ;;
+  "show -p ActiveState -p MainPID -p ControlGroup arx-gate.service") echo ActiveState=inactive; echo MainPID=0
+    echo ControlGroup=; exit 0 ;;
+  "show -p ActiveState -p MainPID -p ControlGroup arx.service") [ -f "$FAKE/show_fails" ] && exit 1
+    echo "ActiveState=$(cat "$FAKE/state")"; echo MainPID=0; echo ControlGroup=; exit 0 ;;
+  "show -p ControlGroup --value "*) exit 0 ;;
   *arx-gate*) exit 0 ;;
 esac
 case "$1" in

@@ -992,10 +992,13 @@ class ThePackageScripts(unittest.TestCase):
 echo "$*" >> "$FAKE/calls"
 case "$*" in
   "show -p ActiveState --value arx-gate.service") cat "$FAKE/gate" 2>/dev/null; exit 0 ;;
-  "show -p ActiveState -p MainPID arx-gate.service") echo "ActiveState=$(cat "$FAKE/gate")"; echo MainPID=0; exit 0 ;;
+  "show -p ControlGroup --value "*) exit 0 ;;
+  "show -p ActiveState -p MainPID -p ControlGroup arx-gate.service") echo "ActiveState=$(cat "$FAKE/gate")"; echo MainPID=0
+    echo ControlGroup=; exit 0 ;;
   "stop arx-gate.service") echo inactive > "$FAKE/gate"; exit 0 ;;
   *arx-gate*) exit 0 ;;
-  "show -p ActiveState -p MainPID arx.service") echo "ActiveState=$(cat "$FAKE/state")"; echo MainPID=0; exit 0 ;;
+  "show -p ActiveState -p MainPID -p ControlGroup arx.service") echo "ActiveState=$(cat "$FAKE/state")"; echo MainPID=0
+    echo ControlGroup=; exit 0 ;;
 esac
 case "$1" in
   show) cat "$FAKE/state" ;;

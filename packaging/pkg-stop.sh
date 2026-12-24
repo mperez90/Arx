@@ -3,15 +3,22 @@
 # systemctl stop exits 0 also when a process refused the stop and keeps running (systemd gives up and calls the
 # unit stopped): what counts is what is left, never that exit code.
 
-# arx_unit_gone UNIT: 0 if systemd does not have it running, it has no main process and nothing is left in its cgroup
-# (nor in the cgroups below it); what cannot be read does not count as stopped
+# arx_unit_gone UNIT [CGROUP]: 0 if systemd does not have it running, it has no main process and nothing is left in its
+# cgroup (nor in the cgroups below it); what cannot be read does not count as stopped. Its cgroup: the one systemd says
+# (ControlGroup; once stopped it says nothing, so arx_stop_unit passes the one it read before), and the places a unit of
+# Arx lives in (its own arx.slice, or system.slice when installed before it), on cgroup v2 and on the hybrid tree
 arx_unit_gone() {
-  arx_show=$(systemctl show -p ActiveState -p MainPID "$1" 2>/dev/null) || return 1
+  arx_show=$(systemctl show -p ActiveState -p MainPID -p ControlGroup "$1" 2>/dev/null) || return 1
   arx_st=$(echo "$arx_show" | sed -n 's/^ActiveState=//p')
   arx_mp=$(echo "$arx_show" | sed -n 's/^MainPID=//p')
+  arx_cg=${2:-$(echo "$arx_show" | sed -n 's/^ControlGroup=//p')}
   case "$arx_st" in active|activating|reloading|deactivating|"") return 1 ;; esac
   [ "$arx_mp" = 0 ] || return 1
-  for arx_d in "/sys/fs/cgroup/system.slice/$1" "/sys/fs/cgroup/systemd/system.slice/$1"; do
+  arx_cg=${arx_cg#/}
+  for arx_d in ${arx_cg:+"/sys/fs/cgroup/$arx_cg" "/sys/fs/cgroup/unified/$arx_cg" "/sys/fs/cgroup/systemd/$arx_cg"} \
+      "/sys/fs/cgroup/arx.slice/$1" "/sys/fs/cgroup/system.slice/$1" \
+      "/sys/fs/cgroup/unified/arx.slice/$1" "/sys/fs/cgroup/unified/system.slice/$1" \
+      "/sys/fs/cgroup/systemd/arx.slice/$1" "/sys/fs/cgroup/systemd/system.slice/$1"; do
     [ -d "$arx_d" ] || continue
     if [ -n "$(find "$arx_d" -name cgroup.procs -exec cat {} + 2>/dev/null)" ]; then
       return 1
@@ -26,6 +33,8 @@ arx_unit_gone() {
 # the running process decides as always (the package's window, vouched by the gate). Bounded in time.
 arx_stop_unit() {
   arx_to=""; command -v timeout >/dev/null 2>&1 && arx_to="timeout -k 5 330"
+  # its cgroup, before stopping it: afterwards systemd no longer says it, and a process that refused stays there
+  arx_stop_cg=$(systemctl show -p ControlGroup --value "$1" 2>/dev/null) || arx_stop_cg=""
   if [ "$(systemctl show -p RefuseManualStop --value "$1" 2>/dev/null)" = yes ] && command -v systemd-run >/dev/null 2>&1
   then
     $arx_to systemd-run --quiet --wait --collect --unit="arx-pkg-stop-$$-$(echo "$1" | tr '.@' '--')" -p Type=oneshot \
@@ -33,7 +42,7 @@ arx_stop_unit() {
   else
     $arx_to systemctl stop "$1" 2>/dev/null || true
   fi
-  arx_unit_gone "$1"
+  arx_unit_gone "$1" "$arx_stop_cg"
 }
 
 # arx_stop_verdict: before stopping anything, what the running guardian will decide when this package asks

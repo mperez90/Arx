@@ -186,6 +186,42 @@ class TheDebDowngrade(_Down):
         self.assertFalse(self.exists(self.REFUSED))
 
 
+class TheUnitIsGoneOnlyWithNothingLeftInItsCgroup(_Down):
+    """arx_unit_gone: la unidad parada para systemd, sin proceso principal y sin nadie en su cgroup. Su cgroup, el que dice
+    systemd (leído antes de pararla: parada ya no lo dice) y los sitios de una unidad de Arx: su arx.slice o
+    system.slice (instalada antes de él), en cgroup v2 y en el árbol híbrido (unified y systemd)."""
+    UNIT = "arx-gate.service"
+
+    def gone(self, cg=""):
+        from _pkg_scripts import inline
+        r, _calls = self.run_script(inline("@ARX_PKG_STOP@\n") + f'arx_unit_gone {self.UNIT} "{cg}"; echo "rc=$?"\n')
+        return r.stdout.strip().endswith("rc=0")
+
+    def test_each_place_where_a_process_of_it_can_be_left(self):
+        self.put(f"{self.UNIT}.state", "failed")               # systemd se rindió: lo da por parado
+        for where in ("arx.slice", "system.slice", "unified/arx.slice", "unified/system.slice", "systemd/arx.slice",
+                      "systemd/system.slice"):
+            with self.subTest(where=where):
+                self.alive_in_cgroup(self.UNIT, where)
+                self.assertFalse(self.gone())
+                os.unlink(os.path.join(self.d, "sys/fs/cgroup", where, self.UNIT, "cgroup.procs"))
+        self.assertTrue(self.gone())
+
+    def test_the_cgroup_systemd_said_before_it_stopped(self):
+        self.put(f"{self.UNIT}.state", "failed")
+        self.alive_in_cgroup(self.UNIT, "otro.slice")
+        self.assertTrue(self.gone())                          # sin decirlo systemd, ese sitio no se conoce
+        self.assertFalse(self.gone("/otro.slice/arx-gate.service"))
+
+    def test_stopping_reads_it_first(self):
+        self.put(f"{self.UNIT}.cg", "/otro.slice/arx-gate.service")
+        self.put(f"{self.UNIT}.refuse", "1")
+        self.alive_in_cgroup(self.UNIT, "otro.slice")
+        from _pkg_scripts import inline
+        r, _calls = self.run_script(inline("@ARX_PKG_STOP@\n") + f'arx_stop_unit {self.UNIT}; echo "rc=$?"\n')
+        self.assertTrue(r.stdout.strip().endswith("rc=1"), r.stdout + r.stderr)
+
+
 class CutHalfway(_Down):
     """El prerm cortado en cada paso: lo que queda lo terminan el postrm de la versión que se va (con «upgrade
     <anterior>», tras desempaquetar) o, si dpkg aborta, el postinst abort-upgrade de la instalada."""
