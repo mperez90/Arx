@@ -623,7 +623,7 @@ class Others(Clean):
     def test_notices_that_cannot_be_read_do_not_hold_the_rest(self):
         g = gate.Gate.__new__(gate.Gate)
         g.fd, g.bait_fd, g.dirwatch_fd, g.wake_fd, g.authorship = 90, 91, -1, -1, None
-        g.readers, g.stopped_pids, g.rewalk_due = {}, set(), False
+        g.readers, g.stopped_pids, g.rewalk_due, g.tops = {}, set(), False, []
         asked, now, err = [], [100.0], [OSError(errno.EMFILE, "x")]
 
         def ready(r, w, x, t):
