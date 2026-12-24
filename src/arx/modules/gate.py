@@ -1538,8 +1538,7 @@ class Gate:
             # (la ruta la busca el hilo que escribe, con plazo: este es el que contesta a fanotify)
             self.queue.append({"at": time.time(), "action": "zone_deep", "ino": d["ino"], "n": d["n"],
                                "uid": d.get("uid"), "dev": d.get("dev"), "tops": list(self.tops),
-                               "depth": _bl.ZONE_LOOP_DEPTH if getattr(self.bpf, "walk_mode", None) != "unrolled"
-                               else _bl.ZONE_DEPTH})
+                               "depth": getattr(self.bpf, "walk_depth", 0) or _bl.ZONE_DEPTH})
             self.written.set()
         if self.mode != "prevent":       # una avalancha lo devolvió a observar: el núcleo deja de negar ya
             self.bpf_sync()
@@ -3187,6 +3186,7 @@ def _save_status(g: Gate) -> None:
             "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
                       "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
                       "assumed": list((getattr(getattr(g, "brake", None), "off", None) or {}).get("assumed") or []),
+                      "incomplete": dict((getattr(getattr(g, "brake", None), "off", None) or {}).get("incomplete") or {}),
                       "denied": getattr(g, "brake_denied", 0)},
             # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),

@@ -333,6 +333,8 @@ def _beat_ok(hb_fd: int | None) -> list:
 
 ZONE_DEPTH = 32           # desenrollado (sin bucles acotados): los directorios que se suben buscando la raíz de una zona
 ZONE_LOOP_DEPTH = 1024    # con un bucle acotado: más de los que caben en una ruta normal (PATH_MAX); más, dentro y aviso
+ZONE_LOOP_LEAST = 128     # el bucle más corto que se pide antes de desenrollarlo
+JMP_SEQ = 8192            # los saltos por decidir que el verificador guarda a la vez, como mucho (Linux 5.3+)
 ZONE_ROOTS_MAX = 64
 ZONE_DEEP_MAX = 1024
 ZONE_TMPFS, ZONE_ROOTS = 1, 2   # el valor de `zones`: un tmpfs entero, o un disco con raíces de zona (zroots)
@@ -363,10 +365,23 @@ def _zone_level(off: dict, zroots_fd: int, zsub_fd: int | None, up: str) -> list
     return out
 
 
-def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None, zdeep_fd: int | None = None, loop: bool = True) -> list:
+def zone_depths(off: dict, zsub_fd: int | None) -> list[int]:
+    """Los niveles del bucle que se piden al núcleo, del más hondo al más corto. El verificador recorre el bucle entero
+    y guarda un salto por decidir por cada condición de cada nivel, JMP_SEQ como mucho: un nivel de btrfs (que mira
+    además el subvolumen) tiene más, y el bucle más hondo que le cabe es más corto."""
+    each = 2 + sum(1 for x in _zone_level(off, 0, zsub_fd, "up") if isinstance(x, tuple) and x[0] != "ja")
+    out, depth = [], ZONE_LOOP_DEPTH
+    while depth >= ZONE_LOOP_LEAST:
+        if depth * each < JMP_SEQ - 64:        # (64: lo de antes del bucle)
+            out.append(depth)
+        depth //= 2
+    return out
+
+
+def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None, zdeep_fd: int | None = None, loop: int = ZONE_LOOP_DEPTH) -> list:
     """bprm->file en un disco con raíces de zona: sube por d_parent desde su dentry buscando la raíz de una zona
     (_zone_level). La halla: a «zone». Llega a la raíz del sistema de ficheros: «allow». Con `loop`, un bucle acotado
-    (Linux 5.3+) de ZONE_LOOP_DEPTH niveles, más de los que caben en una ruta normal; sin él, desenrollado, ZONE_DEPTH.
+    (Linux 5.3+) de esos niveles (zone_depths); con 0, desenrollado, ZONE_DEPTH.
     Más hondo que el límite: dentro («zone»), y su inodo y su disco quedan en zdeep para el aviso."""
     w = off["walk"]
     out = [ldx_dw(2, 6, 0), ldx_dw(2, 2, off["file"]), ("jeq_imm", 2, 0, "allow"),
@@ -375,7 +390,7 @@ def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None, zdeep_fd: int | N
         out += [mov_imm(9, 0),
                 "zw_loop", *_zone_level(off, zroots_fd, zsub_fd, "zw_up"),
                 "zw_up", ldx_dw(2, 7, w["d_parent"]), ("jeq_reg", 2, 7, "allow"), ("jeq_imm", 2, 0, "allow"),
-                mov_reg(7, 2), add_imm(9, 1), ("jgt_imm", 9, ZONE_LOOP_DEPTH - 1, "zw_deep"), ("ja", "zw_loop")]
+                mov_reg(7, 2), add_imm(9, 1), ("jgt_imm", 9, loop - 1, "zw_deep"), ("ja", "zw_loop")]
     else:
         for i in range(ZONE_DEPTH):
             out += [*_zone_level(off, zroots_fd, zsub_fd, f"zu{i}"),
@@ -394,7 +409,7 @@ def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None, zdeep_fd: int | N
 
 def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: int | None = None,
             zroots_fd: int | None = None, zsub_fd: int | None = None, zdeep_fd: int | None = None,
-            loop: bool = True) -> bytes:
+            loop: int = ZONE_LOOP_DEPTH) -> bytes:
     """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de la UNIDAD de quien ejecuta.
 
     Solo los tmpfs que vigila el gate (los de escritura para todos: su s_dev en el mapa `zones`): un memfd vive en el
@@ -611,13 +626,16 @@ def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED) 
 
 
 _LOG_TAIL = re.compile(r"processed \d+ insns|verification time|stack depth|insns processed|max_states")
+_LOG_REPORT = "\nVerification failed:"
 
 
 def verifier_error(e: OSError, log: bytes, tail: int = 2000) -> BpfError:
     """Por qué no aceptó el núcleo un programa: primero lo que dijo al final de su registro (el motivo) y después lo de
-    antes. Quien lo guarda recorta por el final, y el motivo queda siempre. El registro entero, en `log`."""
+    antes. Quien lo guarda recorta por el final, y el motivo queda siempre. Los núcleos 7.x añaden al final una
+    explicación larga (_LOG_REPORT): el motivo es la línea de antes. El registro entero, en `log`."""
     text = log.decode("ascii", "replace").strip()
-    lines = [ln for ln in text.split("\n") if ln.strip() and not _LOG_TAIL.match(ln.strip())]
+    own = text.partition(_LOG_REPORT)[0]
+    lines = [ln for ln in (own if own.strip() else text).split("\n") if ln.strip() and not _LOG_TAIL.match(ln.strip())]
     said = f"{e.strerror}: {lines[-1].strip()}" if lines else f"{e.strerror}"
     rest = "\n".join(lines[:-1])[-tail:]
     out = BpfError(e.errno, f"{said} · {rest}" if rest else said)
@@ -828,6 +846,7 @@ class Enforcer:
         self.zones_fd = map_create(4, 4, MAX_ZONES, b"arx_zones", flags=BPF_F_RDONLY_PROG)
         self.hb_fd = self.zroots_fd = self.zsub_fd = self.zdeep_fd = -1
         self.walk_mode = None                     # "loop" (bucle acotado) o "unrolled" (desenrollado)
+        self.walk_depth = 0                       # los niveles que sube
         self.mono_offset_ns = timens_monotonic_offset_ns()
         try:
             self.hb_fd = map_create(4, 8, 1, b"arx_gate_hb", BPF_MAP_TYPE_ARRAY, flags=BPF_F_RDONLY_PROG)
@@ -853,20 +872,23 @@ class Enforcer:
         self.seen: dict[int, int] = {}            # cgroup id → veces ya contadas
 
     def _load(self):
-        """El programa con la subida en un bucle acotado; si el verificador de este núcleo no lo acepta, desenrollado."""
+        """El programa con la subida en un bucle acotado, el más hondo que acepte el verificador de este núcleo; si no
+        acepta ninguno, desenrollado."""
         args = (self.off, self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd,
                 self.zroots_fd if self.zroots_fd >= 0 else None, self.zsub_fd if self.zsub_fd >= 0 else None,
                 self.zdeep_fd if self.zdeep_fd >= 0 else None)
         if self.zroots_fd < 0:
             return prog_load(program(*args), self.off["hook"])
-        try:
-            got = prog_load(program(*args, loop=True), self.off["hook"])
-            self.walk_mode = "loop"
+        for depth in zone_depths(self.off, args[6]):
+            try:
+                got = prog_load(program(*args, loop=depth), self.off["hook"])
+            except BpfError as e:
+                self.loop_why = str(e)[:200]
+                continue
+            self.walk_mode, self.walk_depth = "loop", depth
             return got
-        except BpfError as e:
-            self.loop_why = str(e)[:200]
-        got = prog_load(program(*args, loop=False), self.off["hook"])
-        self.walk_mode = "unrolled"
+        got = prog_load(program(*args, loop=0), self.off["hook"])
+        self.walk_mode, self.walk_depth = "unrolled", ZONE_DEPTH
         return got
 
     def deep(self) -> list[dict]:

@@ -71,6 +71,18 @@ class BTFParse(unittest.TestCase):
                          {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "s_dev": 16})
         self.assertGreater(off["hook"], 0)
 
+    def test_the_name_of_a_parameter_that_may_be_null_is_the_same(self):
+        from arx.modules import kbrake
+        b = BTFBuilder()
+        u64 = b.add("unsigned long", 1, 0, 8, struct.pack("<I", 64))
+        for func, first in (("bpf_lsm_mmap_file", "file__nullable"), ("bpf_lsm_file_open", "file")):
+            proto = b.add("", 13, 2, u64, b"".join(struct.pack("<II", b.s(n), u64) for n in (first, "prot")))
+            b.add(func, 12, 0, proto)
+        btf = bpflsm.BTF(b.blob())
+        for func in ("bpf_lsm_mmap_file", "bpf_lsm_file_open"):
+            self.assertEqual(kbrake.func_params(btf, func), ["file", "prot"])
+        self.assertIsNone(kbrake.func_params(btf, "bpf_lsm_no_esta"))
+
     def test_the_size_of_a_struct_or_a_union(self):
         b = BTFBuilder()
         u64 = b.add("unsigned long", 1, 0, 8, struct.pack("<I", 64))
@@ -338,6 +350,17 @@ class Wiring(unittest.TestCase):
         self.assertTrue(got.startswith("Argument list too long: BPF program is too large \u00b7 "))
         self.assertLess(len(got), 2100)
         self.assertEqual(bpflsm.verifier_error(OSError(1, "Operation not permitted"), b"").strerror, "Operation not permitted")
+
+    def test_the_reason_when_the_kernel_explains_it_at_length_after(self):
+        log = b"0: (79) r1 = *(u64 *)(r7 +48)\n1: (79) r2 = *(u64 *)(r1 +64)\nR1 invalid mem access 'trusted_ptr_or_null_'\n\n" \
+              b"Verification failed: Register Type Safety: Invalid dereference\n\nReason:\n  R1 may be NULL here.\n\n" \
+              b"Suggestion:\n  Add a NULL check before the access.\n\nprocessed 2 insns (limit 1000000)\n"
+        e = bpflsm.verifier_error(PermissionError(13, "Permission denied"), log)
+        self.assertEqual(e.strerror.split(" \u00b7 ")[0], "Permission denied: R1 invalid mem access 'trusted_ptr_or_null_'")
+        self.assertNotIn("Suggestion", str(e))
+        self.assertIn("Suggestion", e.log)                          # entero, en su registro
+        alone = b"\nVerification failed: Program Too Large\nprocessed 2 insns (limit 1000000)\n"
+        self.assertIn("Program Too Large", bpflsm.verifier_error(OSError(7, "x"), alone).strerror)
 
     def loading(self, answers, load=None):
         """prog_load con un núcleo que contesta eso, una respuesta por petición: [(nivel del registro, su tamaño)]."""

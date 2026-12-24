@@ -260,7 +260,7 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     # 0.1.2 · bpf_nulos: lo que el barrido aún no veía. La subida por las zonas del gate, cada variante
     for bt in (None, AnyOff(extra)):
         zoff = AnyOff({**extra, "walk": AnyOff(extra), "btrfs": bt})
-        for loop in (True, False):
+        for loop in (bpflsm.ZONE_LOOP_DEPTH, 0):
             for zsub, zdeep, hb in ((None, None, None), (9, None, None), (9, 10, 11), (None, 10, None)):
                 run(f"gate zonas loop={loop} btrfs={bt is not None} zsub={zsub} zdeep={zdeep} hb={hb}",
                     lambda o=zoff, lp=loop, s=zsub, d=zdeep, h=hb: bpflsm.program(o, 3, 4, 5, h, 8, s, d, lp))
@@ -589,7 +589,50 @@ class RenamePrograms(unittest.TestCase):
         params["bpf_lsm_inode_rename"] = ["old_dir", "old_dentry", "a", "b"]
         with mock.patch.object(kbrake, "func_params", lambda btf, func: params[func]):
             off = kbrake.offsets(FakeBTF())
-        self.assertEqual((off["rename_new"], off["assumed"]), (3, ["inode_rename.new_dentry"]))
+        self.assertEqual((off["rename_new"], off["assumed"], off.get("incomplete")), (3, ["inode_rename.new_dentry"], None))
+
+    def test_a_hook_that_does_not_name_what_the_brake_reads_is_said(self):
+        params = {f: ["file", "mask"] for f in ("bpf_lsm_file_permission", "bpf_lsm_file_open", "bpf_lsm_file_truncate")}
+        params.update(bpf_lsm_inode_unlink=["dir", "dentry"], bpf_lsm_mmap_file=["file", "reqprot", "prot", "x"],
+                      bpf_lsm_inode_rename=["old_dir", "old_dentry", "new_dir", "new_dentry"], bpf_lsm_path_truncate=["p"])
+        there = set(params)
+
+        class FakeBTF:
+            KIND_FUNC = 12
+
+            def member(self, struct_name, member):
+                return 8
+
+            def find(self, kind, name):
+                return 100 if name in there else None
+        with mock.patch.object(kbrake, "func_params", lambda btf, func: params[func] if func in there else None):
+            off = kbrake.offsets(FakeBTF())
+            self.assertEqual(off["incomplete"], {"mmap": "flags", "truncate": "path"})
+            self.assertEqual(set(off["hooks"]), set(kbrake.HOOKS) - {"mmap", "truncate"})
+            there -= {"bpf_lsm_mmap_file", "bpf_lsm_path_truncate"}        # el núcleo no los trae: no falta nada
+            self.assertNotIn("incomplete", kbrake.offsets(FakeBTF()))
+            there -= {"bpf_lsm_file_open"}                                 # y uno obligatorio: no hay freno
+            self.assertIsNone(kbrake.offsets(FakeBTF()))
+
+    def test_doctor_says_the_hook_the_brake_goes_without(self):
+        state = {"brake": {"incomplete": {"mmap": "file"}}}
+        for gate_says in ({}, {"kcover": None, "kcover_why": "apagado"}):
+            with mock.patch.object(selfprotect, "ask_gate", return_value=gate_says), \
+                    mock.patch.object(doctor.config, "read_json", return_value=state):
+                got = doctor.check_kshield({})
+            self.assertEqual(got["status"], doctor.WARN, gate_says)
+            self.assertIn("gancho mmap", got["detail"])
+            self.assertIn("(file)", got["detail"])
+            self.assertIn("doctor --json", got["fix"])
+        with mock.patch.object(selfprotect, "ask_gate", return_value={}), \
+                mock.patch.object(doctor.config, "read_json", return_value={"brake": {"incomplete": {}}}):
+            self.assertEqual(doctor.check_kshield({})["status"], doctor.OK)
+
+    def test_the_gate_tells_the_doctor(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "arx", "modules", "gate.py"),
+                  encoding="utf-8", newline="\n") as f:
+            text = f.read()
+        self.assertIn('"incomplete": dict(', text)
 
     def test_doctor_says_what_the_brake_takes_from_its_usual_place(self):
         with mock.patch.object(selfprotect, "ask_gate", return_value={}), \

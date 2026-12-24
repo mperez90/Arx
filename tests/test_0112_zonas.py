@@ -34,7 +34,7 @@ UNIT = 77
 class Disk:
     """Un sistema de ficheros de directorios en memoria y el programa del gate, para ejecutar desde cualquier sitio."""
 
-    def __init__(self, off=OFF, walk=True, zsub=True, dev=DEV, magic=0xEF53, loop=True):
+    def __init__(self, off=OFF, walk=True, zsub=True, dev=DEV, magic=0xEF53, loop=bpflsm.ZONE_LOOP_DEPTH):
         self.vm = vt.VM()
         self.vm.cgs = {bpflsm.UNIT_LEVELS[0]: UNIT}
         self.off = off
@@ -126,7 +126,7 @@ class Walk(unittest.TestCase):
         self.assertEqual(other.run(other.path(other.root, 1100)), 0)
 
     def test_unrolled_where_the_kernel_has_no_bounded_loops(self):
-        disk = Disk(loop=False)
+        disk = Disk(loop=0)
         tmp = disk.dir(disk.root)
         disk.zone_root(tmp)
         self.assertEqual(disk.run(disk.path(tmp, 5)), -bpflsm.EPERM)
@@ -260,16 +260,37 @@ class Roots(unittest.TestCase):
 
         def load(code, hook):
             sizes.append(len(code))
-            if len(sizes) == 1:
+            if len(sizes) <= refused:
                 raise bpflsm.BpfError(7, "back-edge")
             return 5, ""
-        with mock.patch.object(bpflsm, "prog_load", side_effect=load):
-            self.assertEqual(e._load(), (5, ""))
-        self.assertEqual((e.walk_mode, len(sizes)), ("unrolled", 2))
-        self.assertLess(sizes[0], sizes[1])
-        with mock.patch.object(bpflsm, "prog_load", return_value=(6, "")):
-            e._load()
-        self.assertEqual(e.walk_mode, "loop")
+        loops = bpflsm.zone_depths(OFF, ZSUB)
+        for refused, mode, depth in ((0, "loop", 1024), (1, "loop", 512), (len(loops), "unrolled", bpflsm.ZONE_DEPTH)):
+            sizes.clear()
+            with mock.patch.object(bpflsm, "prog_load", side_effect=load):
+                self.assertEqual(e._load(), (5, ""))
+            self.assertEqual((e.walk_mode, e.walk_depth, len(sizes)), (mode, depth, refused + 1))
+        self.assertLess(sizes[0], sizes[-1])                       # el último, desenrollado
+
+    def test_the_loop_asked_for_is_one_the_verifier_can_follow_whole(self):
+        """El verificador guarda un salto por decidir por cada condición de cada nivel del bucle, 8192 como mucho."""
+        for off, zsub, deepest in ((OFF, ZSUB, 1024), ({**OFF, "btrfs": BTRFS}, None, 512), ({**OFF, "btrfs": BTRFS}, ZSUB, 512)):
+            got = bpflsm.zone_depths(off, zsub)
+            self.assertEqual((got[0], got[-1]), (deepest, bpflsm.ZONE_LOOP_LEAST))
+            whole, less = (bpflsm.program(off, PROTECT, DENIED, ZONES, None, ZROOTS, zsub, ZDEEP, loop=n) for n in (4, 0))
+            body = bpflsm._zone_walk(off, ZROOTS, zsub, ZDEEP, loop=4)
+            first, last = body.index("zw_loop"), next(i for i, x in enumerate(body) if isinstance(x, tuple) and x[0] == "jgt_imm")
+            each = sum(1 for x in body[first:last] if isinstance(x, tuple) and x[0] != "ja")
+            self.assertLess(deepest * each, bpflsm.JMP_SEQ)
+            self.assertLess(len(whole), len(less))
+
+    def test_on_btrfs_past_its_loop_it_is_inside_and_said(self):
+        off = {**OFF, "btrfs": BTRFS}
+        disk = Disk(off, loop=bpflsm.zone_depths(off, ZSUB)[0])
+        disk.zone_root(disk.dir(disk.root))
+        self.assertEqual(disk.run(disk.path(disk.root, 500)), 0)
+        self.assertEqual(disk.vm.maps[ZDEEP], {})
+        self.assertEqual(disk.run(disk.path(disk.root, 520)), -bpflsm.EPERM)
+        self.assertEqual(len(disk.vm.maps[ZDEEP]), 1)
 
     def test_without_the_walk_nothing_goes_to_the_kernel(self):
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
@@ -472,15 +493,14 @@ class Deep(unittest.TestCase):
             g = gate.Gate.__new__(gate.Gate)
             here = bpflsm.kernel_dev(os.stat(top).st_dev)
             g.bpf = mock.Mock(denials=lambda: [], deep=lambda: [{"ino": ino, "dev": here, "uid": os.getuid(), "n": 2}],
-                              walk_mode="loop")
+                              walk_mode="loop", walk_depth=1024)
             g.queue, g.written, g.tops, g.mode = __import__("collections").deque(), mock.Mock(), [top], "prevent"
             g.bpf_denied, g.counts = 0, __import__("collections").Counter()
             g.bpf_polled, g.bpf_beat_why = 0.0, None
             with mock.patch.object(gate, "_deep_path", side_effect=AssertionError("no en el bucle")):
                 g.bpf_poll()
             (e,) = list(g.queue)
-            self.assertEqual((e["action"], e["depth"], e["n"], e["uid"]), ("zone_deep", bpflsm.ZONE_LOOP_DEPTH, 2,
-                                                                            os.getuid()))
+            self.assertEqual((e["action"], e["depth"], e["n"], e["uid"]), ("zone_deep", 1024, 2, os.getuid()))
             self.assertNotIn("path", e)
             gate._deep_seen.update(at=-1e9, paths={})
             (e,) = gate._kernel_paths([e])
