@@ -1154,10 +1154,11 @@ def detect_kernel_modules(known=(), proc_root: str = "/proc", sys_root: str = "/
     loaded = kernel_modules(proc_root)
     if loaded is None:
         return []
+    from arx.modules import kdoors
     known = set(known or ())
     out = []
     for name, flags in sorted(loaded.items()):
-        if name in known:
+        if name in known or (kdoors.told(name) and not set(flags) & _TAINT_BAD):   # ya contado, con quién lo pidió
             continue
         if (name.startswith(_NETFILTER) or name in ARX_AUTOLOADED) and not set(flags) & _TAINT_BAD:
             # netfilter del propio árbol, firmado: lo carga cualquier regla de nftables a demanda (las de Arx, las de

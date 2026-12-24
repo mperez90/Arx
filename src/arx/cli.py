@@ -816,8 +816,19 @@ def cmd_undo(args: argparse.Namespace) -> int:
     from arx.modules import response
     from arx.redact import printable
 
+    from arx.modules import kdoors
+    if args.ref is not None and kdoors.owns(args.ref):   # 0.1.2: lo que aprobaste en arx proposals (pide su permiso)
+        from arx.modules import proposals
+        return proposals.run("revert", args.ref)
     if args.ref is None:
         items = response.undoable()
+        mine = kdoors.applied()
+        if mine:
+            print(tr("What you approved in arx proposals, undone the same way:"))
+            for pid in mine:
+                print(f"  {pid}")
+        if not items and mine:
+            return 0
         if not items:
             print(tr("Arx has nothing in force that can be undone."))
             return 0

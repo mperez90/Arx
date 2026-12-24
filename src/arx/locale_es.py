@@ -3591,8 +3591,265 @@ ES = {
         '✓ Guardián de módulos: impedir.',
     'Use: arx protect modules signed auto|on|off · arx protect modules guard enforce|observe|off':
         'Uso: arx protect modules signed auto|on|off · arx protect modules guard enforce|observe|off',
-    '✓ For {m} min a session can load kernel modules (signed ones). It closes by itself; to close it now: arx protect modules lock':
-        '✓ Durante {m} min una sesión puede cargar módulos del kernel (firmados). Se cierra sola; para cerrarla ya: arx protect modules lock',
+    # 0.1.2 · núcleo: kexec con ventana para todos, y los módulos que se cargan a demanda (kdoors)
+    "a crash kernel (kdump)": "un núcleo de volcado (kdump)",
+    "a session of {user}": "una sesión de {user}",
+    "the kernel refused {who} loading a crash kernel (kdump) from {place} with a window that is not its own; {now}":
+        "el núcleo impidió a {who} cargar un núcleo de volcado (kdump) desde {place} con una ventana que no es la suya; "
+        "{now}",
+    "the kernel refused {who} loading a crash kernel (kdump) from {place} without an open window; {now}":
+        "el núcleo impidió a {who} cargar un núcleo de volcado (kdump) desde {place} sin una ventana abierta; {now}",
+    "the one that was loaded is still there": "sigue el que estaba cargado",
+    "there is none loaded now: if the server panics it will not save a dump":
+        "ahora no hay ninguno cargado: si el servidor se cae, no guardará el volcado",
+    "the crash kernel is what runs if the server panics. If it was you, or an update that restarted kdump:  arx protect "
+    "modules unlock --minutes 10  and then systemctl restart kdump (kdump-tools on Debian and Ubuntu)":
+        "el núcleo de volcado es lo que corre si el servidor se cae. Si fuiste tú, o una actualización que reinició "
+        "kdump:  arx protect modules unlock --minutes 10  y después systemctl restart kdump (kdump-tools en Debian y "
+        "Ubuntu)",
+    "the kernel refused {who} loading a kernel for kexec from {place} with a window that is not its own":
+        "el núcleo impidió a {who} cargar un núcleo para kexec desde {place} con una ventana que no es la suya",
+    "the kernel refused {who} loading a kernel for kexec from {place} without an open window":
+        "el núcleo impidió a {who} cargar un núcleo para kexec desde {place} sin una ventana abierta",
+    "kexec swaps the running kernel for another one without going through the firmware. If you want to restart that "
+    "way:  arx protect modules unlock --minutes 10  and then systemctl kexec; a normal reboot needs nothing":
+        "kexec cambia el núcleo en marcha por otro sin pasar por el firmware. Si quieres reiniciar así:  arx protect "
+        "modules unlock --minutes 10  y después systemctl kexec; un reinicio normal no pide nada",
+    "{who} loaded {what} from {unit}": "{who} cargó {what} desde {unit}",
+    "Arx was still starting; it restarts its service as soon as it can check what it loads":
+        "Arx aún estaba arrancando; reinicia su servicio en cuanto pueda comprobar lo que carga",
+    "Arx could not have its service restarted": "Arx no consiguió que se reiniciara su servicio",
+    "kexec swaps the running kernel for another one without going through the firmware; with self-protection on it needs "
+    "a window:  arx protect on":
+        "kexec cambia el núcleo en marcha por otro sin pasar por el firmware; con la autoprotección puesta pide una "
+        "ventana:  arx protect on",
+    "  kexec          {v}": "  kexec          {v}",
+    "  on demand      {v}": "  a demanda      {v}",
+    "recorded: who makes the kernel load each module": "apuntado: quién hace que el núcleo cargue cada módulo",
+    "not recorded: {why}": "sin apuntar: {why}",
+    "this kernel does not say": "este núcleo no lo dice",
+    "with an open window for everyone, services too":
+        "con una ventana abierta para todos, también los servicios",
+    "with an open window from a session": "con una ventana abierta desde una sesión",
+    "✓ For {m} min this session can load kernel modules (signed ones) and a kernel for kexec (systemctl kexec); no other "
+    "session can. It closes by itself; to close it now: arx protect modules lock":
+        "✓ Durante {m} min esta sesión puede cargar módulos del núcleo (los firmados) y un núcleo para kexec (systemctl "
+        "kexec); ninguna otra. Se cierra sola; para cerrarla ya: arx protect modules lock",
+    # kdumpid: el núcleo de volcado de la distribución, por su identidad, y lo que deja una ventana al cerrarse
+    "⚠ This was not run from a session of this server: nothing can be loaded with this window except the distribution's "
+    "kdump. Open it from the session that loads.":
+        "⚠ Esto no se lanzó desde una sesión de este servidor: con esta ventana no se puede cargar nada salvo el kdump de "
+        "la distribución. Ábrela desde la sesión que va a cargar.",
+    "  A kernel loaded for kexec stays when the window closes (--keep-kexec).":
+        "  Un núcleo cargado para kexec se queda al cerrarse la ventana (--keep-kexec).",
+    "  A kernel loaded for kexec is unloaded when the window closes (--keep-kexec leaves it).":
+        "  Un núcleo cargado para kexec se descarga al cerrarse la ventana (--keep-kexec lo deja).",
+    "  The kdump files there are now are accepted.": "  Los ficheros de kdump que hay ahora quedan aceptados.",
+    "⚠ There is no kdump here to accept (no crashkernel= memory, or no kdump service).":
+        "⚠ Aquí no hay kdump que aceptar (sin memoria de crashkernel=, o sin servicio de kdump).",
+    "  kdump          {v}": "  kdump          {v}",
+    "needs a window: {why}": "pide una ventana: {why}",
+    "Arx is not looking at it yet": "Arx aún no lo está mirando",
+    "loaded in this boot; changing it takes a window": "cargado en este arranque; cambiarlo pide una ventana",
+    "loads by itself when it is the distribution's": "se carga solo si es el de la distribución",
+    "with unlock: accept the crash initramfs, the kdump configuration and its packages as they are now":
+        "con unlock: aceptar el initramfs de volcado, la configuración de kdump y sus paquetes como están ahora",
+    "with unlock: a kernel loaded for kexec stays loaded when the window closes":
+        "con unlock: un núcleo cargado para kexec sigue cargado al cerrarse la ventana",
+    " (it was not opened from a session of this server: no session can load anything with it)":
+        " (no se abrió desde una sesión de este servidor: con ella ninguna sesión puede cargar nada)",
+    ". The window that was open was not opened from a session of this server, so it lets no session load anything: open it "
+    "from the session that loads":
+        ". La ventana que había no se abrió desde una sesión de este servidor, así que con ella ninguna sesión puede "
+        "cargar nada: ábrela desde la sesión que carga",
+    ". There was an open window, but it belongs to another session: only the one that opened it can load":
+        ". Había una ventana abierta, pero es de otra sesión: solo puede cargar la que la abrió",
+    "outside any service": "fuera de cualquier servicio",
+    "this kernel's BTF lacks what it needs": "al BTF de este núcleo le falta lo que necesita",
+    "the crash kernel of this boot had already been loaded; changing it takes a window":
+        "el núcleo de volcado de este arranque ya se había cargado; cambiarlo pide una ventana",
+    "it runs packages that have just changed; Arx checks them against the distribution's signature and then restarts its "
+    "service":
+        "corre con paquetes que acaban de cambiar; Arx los comprueba con la firma de la distribución y después reinicia su "
+        "servicio",
+    "the crash initramfs {what} was made with packages that were updated before Arx could check them":
+        "el initramfs de volcado {what} se generó con paquetes que se actualizaron antes de que Arx pudiera comprobarlos",
+    "these packages are neither the ones the distribution signed nor accepted: {what}":
+        "estos paquetes no son los que firmó la distribución ni están aceptados: {what}",
+    "the crash kernel (kdump) was unloaded and its service loaded it again":
+        "el núcleo de volcado (kdump) se descargó y su servicio lo cargó de nuevo",
+    "Arx could not finish checking it in time": "a Arx no le dio tiempo a comprobarlo",
+    "it ended before Arx finished checking it": "terminó antes de que Arx acabara de comprobarlo",
+    "another process was attached to it": "otro proceso estaba enganchado a él",
+    "it had code in memory that is not from an intact package: {what}":
+        "tenía en memoria código que no es de un paquete intacto: {what}",
+    "this file is not as its package installed it: {what}": "este fichero no está como lo instaló su paquete: {what}",
+    "its environment sets {what}": "su entorno fija {what}",
+    "the kdump service did not launch it ({what})": "no lo lanzó el servicio de kdump ({what})",
+    "the kdump unit does not say that: {what}": "la unidad de kdump no dice eso: {what}",
+    "Arx does not know this part of its command: {what}": "Arx no conoce esta parte de su orden: {what}",
+    "the crash kernel's command line adds {what}, which neither this boot nor its accepted configuration has":
+        "la línea de órdenes del núcleo de volcado añade {what}, que no está ni en este arranque ni en la configuración "
+        "aceptada",
+    "{what} is neither the running kernel nor the one kdump's configuration names":
+        "{what} no es ni el núcleo en marcha ni el que nombra la configuración de kdump",
+    "{what} is not as its package installed it": "{what} no está como lo instaló su paquete",
+    "the crash initramfs {what} is not one the distribution's tool made in Arx's sight":
+        "el initramfs de volcado {what} no es uno que la herramienta de la distribución generara a la vista de Arx",
+    "{what} changed outside a window": "{what} cambió fuera de una ventana",
+    "something had {what} open for writing": "algo tenía {what} abierto para escribir",
+    "Arx could not check its own sealed state": "Arx no pudo comprobar su propio estado sellado",
+    "the kernel refused {who} loading a crash kernel (kdump) from {place}: {why}; {now}":
+        "el núcleo impidió a {who} cargar un núcleo de volcado (kdump) desde {place}: {why}; {now}",
+    ". If that change is yours, add --kdump to accept the files there are now":
+        ". Si el cambio es tuyo, añade --kdump para aceptar los ficheros que hay ahora",
+    "{unit} loaded the crash kernel with {exe}: {kernel} and {initrd}, both checked":
+        "{unit} cargó el núcleo de volcado con {exe}: {kernel} y {initrd}, los dos comprobados",
+    "the kernel stopped {who} attaching to the kexec program from {place} ({n} time(s))":
+        "el núcleo impidió a {who} engancharse al programa kexec desde {place} ({n} vez/veces)",
+    "what kexec has in memory is what it loads as the next kernel; with an open window it can be debugged:  arx protect "
+    "modules unlock --minutes 10":
+        "lo que kexec tiene en memoria es lo que carga como núcleo siguiente; con una ventana abierta se puede depurar:  "
+        "arx protect modules unlock --minutes 10",
+    "{who} unloaded the crash kernel (kdump) from {place}: if the server panics it will not save a dump":
+        "{who} descargó el núcleo de volcado (kdump) desde {place}: si el servidor se cae, no guardará el volcado",
+    "the crash kernel (kdump) was unloaded: if the server panics it will not save a dump":
+        "se descargó el núcleo de volcado (kdump): si el servidor se cae, no guardará el volcado",
+    "the crash kernel is what runs if the server panics. To have it again:  arx protect modules unlock --minutes 10  and "
+    "then systemctl restart kdump (kdump-tools on Debian and Ubuntu)":
+        "el núcleo de volcado es lo que corre si el servidor se cae. Para tenerlo otra vez:  arx protect modules unlock "
+        "--minutes 10  y después systemctl restart kdump (kdump-tools en Debian y Ubuntu)",
+    "the files of the distribution's kdump changed inside the window and are accepted now: {files}":
+        "los ficheros del kdump de la distribución cambiaron dentro de la ventana y quedan aceptados: {files}",
+    "Arx took the files of the distribution's kdump that there are now as the good ones: {files}":
+        "Arx dio por buenos los ficheros del kdump de la distribución que hay ahora: {files}",
+    "the crash kernel loads at boot only with these files; if you did not change them, look at who did":
+        "el núcleo de volcado solo se carga al arrancar con estos ficheros; si no los cambiaste tú, mira quién fue",
+    "the crash kernel loads at boot without a window when kdump loads it with these files":
+        "el núcleo de volcado se carga al arrancar sin ventana cuando kdump lo carga con estos ficheros",
+    "the crash kernel's files changed while {unit} was loading them: {kernel}, {initrd}":
+        "los ficheros del núcleo de volcado cambiaron mientras {unit} los cargaba: {kernel}, {initrd}",
+    "what runs if the server panics may not be what Arx checked. Load it again:  arx protect modules unlock --minutes 10  "
+    "and then systemctl restart kdump (kdump-tools on Debian and Ubuntu)":
+        "lo que corre si el servidor se cae puede no ser lo que Arx comprobó. Cárgalo otra vez:  arx protect modules "
+        "unlock --minutes 10  y después systemctl restart kdump (kdump-tools en Debian y Ubuntu)",
+    "the window closed and a kernel for kexec stays loaded, as you asked (--keep-kexec)":
+        "la ventana se cerró y un núcleo para kexec sigue cargado, como pediste (--keep-kexec)",
+    "systemctl kexec restarts the server with it; to drop it:  kexec -u":
+        "systemctl kexec reinicia el servidor con él; para descargarlo:  kexec -u",
+    "the window closed with a kernel for kexec still loaded: Arx unloaded it":
+        "la ventana se cerró con un núcleo para kexec aún cargado: Arx lo descargó",
+    "the window closed with a kernel for kexec still loaded, and Arx could not unload it":
+        "la ventana se cerró con un núcleo para kexec aún cargado, y Arx no pudo descargarlo",
+    "what is loaded in a window does not outlive it. To keep it until you restart:  arx protect modules unlock "
+    "--keep-kexec":
+        "lo que se carga en una ventana no dura más que ella. Para dejarlo hasta que reinicies:  arx protect modules "
+        "unlock --keep-kexec",
+    "systemctl kexec would restart the server with it; to drop it:  kexec -u":
+        "systemctl kexec reiniciaría el servidor con él; para descargarlo:  kexec -u",
+    "no restart through kexec": "sin reinicio por kexec",
+    "kexec swaps the running kernel for another without going through the firmware; nothing here uses it. Crash dumps "
+    "(kdump) and normal reboots stay the same, and until the next reboot not even a window reopens it":
+        "kexec cambia el núcleo en marcha por otro sin pasar por el firmware; aquí nada lo usa. Los volcados (kdump) y "
+        "los reinicios normales siguen igual, y hasta el próximo reinicio no lo reabre ni una ventana",
+    "undone: {key} goes back to {v} on the next reboot (the running kernel only lowers it)":
+        "deshecho: {key} vuelve a {v} en el próximo reinicio (el núcleo en marcha solo lo deja bajar)",
+    "What you approved in arx proposals, undone the same way:":
+        "Lo que aprobaste en arx proposals, que se deshace igual:",
+    "the module did not load; who asked for it is what deserves a look":
+        "el módulo no se cargó; lo que merece una mirada es quién lo pidió",
+    "no known kernel flaw within any account's reach":
+        "ningún fallo conocido del núcleo al alcance de cualquier cuenta",
+    "a local flaw of the kernel turns any account, or a compromised service, into root":
+        "un fallo local del núcleo convierte en root a cualquier cuenta o a un servicio comprometido",
+    "the kernel's cryptography for programs (AF_ALG)": "el cifrado del núcleo para los programas (AF_ALG)",
+    "programs that ask the kernel to encrypt for them (AF_ALG): iwd, the kcapi tools, some cryptsetup formats "
+    "(TrueCrypt, BitLocker) and OpenSSL's afalg engine; LUKS disks, TLS and SSH do not use it":
+        "los programas que piden al núcleo que cifre por ellos (AF_ALG): iwd, las herramientas kcapi, algunos formatos "
+        "de cryptsetup (TrueCrypt, BitLocker) y el motor afalg de OpenSSL; los discos LUKS, TLS y SSH no lo usan",
+    "authenticated encryption by the kernel for programs (AF_ALG, aead)":
+        "el cifrado autenticado del núcleo para los programas (AF_ALG, aead)",
+    "programs that ask the kernel for authenticated encryption (AF_ALG, aead): the kcapi tools and little else; LUKS "
+    "disks, TLS and SSH do not use it":
+        "los programas que piden al núcleo cifrado autenticado (AF_ALG, aead): las herramientas kcapi y poco más; los "
+        "discos LUKS, TLS y SSH no lo usan",
+    "IPsec encryption (ESP)": "el cifrado de IPsec (ESP)",
+    "IPsec tunnels (strongSwan, Libreswan) and the encrypted networks of Docker Swarm and of some Kubernetes "
+    "networks; WireGuard and OpenVPN do not use it":
+        "los túneles IPsec (strongSwan, Libreswan) y las redes cifradas de Docker Swarm y de algunas redes de "
+        "Kubernetes; WireGuard y OpenVPN no lo usan",
+    "the network protocol of AFS (RxRPC)": "el protocolo de red de AFS (RxRPC)",
+    "the kernel's own AFS client (kafs); OpenAFS brings its own":
+        "el cliente de AFS del propio núcleo (kafs); OpenAFS trae el suyo",
+    "source address rewriting on bridges (ebtables snat)":
+        "el cambio de la dirección de origen en los puentes (snat de ebtables)",
+    "ebtables rules with the snat target, which some libvirt filters use; nftables and iptables do not":
+        "las reglas de ebtables con el destino snat, que usan algunos filtros de libvirt; nftables e iptables no",
+    "{m} is loaded now: something here uses it": "{m} está cargado ahora: algo de aquí lo usa",
+    "{m} has been loaded on this server before: something here uses it":
+        "{m} ya se cargó antes en este servidor: algo de aquí lo usa",
+    "{p} is installed here and may need it": "{p} está instalado aquí y puede necesitarlo",
+    "{p} has a TrueCrypt or BitLocker disk, which is opened with it":
+        "{p} tiene un disco de TrueCrypt o de BitLocker, que se abre con él",
+    "a TrueCrypt or BitLocker disk is open, and it is opened with it":
+        "hay abierto un disco de TrueCrypt o de BitLocker, que se abre con él",
+    "this server is in FIPS mode, which checks the kernel with it at every boot":
+        "este servidor está en modo FIPS, que comprueba con él el núcleo en cada arranque",
+    "systemd {v} uses it for the identifiers it derives (it stopped in 250)":
+        "systemd {v} lo usa para los identificadores que calcula (dejó de hacerlo en la 250)",
+    "the latest minor version of Rocky Linux {n}": "la última versión menor de Rocky Linux {n}",
+    "{m} is built into this kernel, not a module: only the update closes it":
+        "{m} va dentro de este núcleo, no es un módulo: solo lo cierra la actualización",
+    "do not load {what} on demand ({m})": "no cargar a demanda {what} ({m})",
+    "the running kernel ({k}) has a known flaw that any account reaches through it ({cves}); it is fixed in {fix}":
+        "el núcleo en marcha ({k}) tiene un fallo conocido que cualquier cuenta alcanza por ahí ({cves}); está arreglado "
+        "en {fix}",
+    "what changes: {f} gets «install {m} /bin/false» for: {mods}. It works at once, without a reboot":
+        "qué cambia: {f} lleva «install {m} /bin/false» para: {mods}. Vale desde ese momento, sin reiniciar",
+    "what stops working: {what}": "qué deja de funcionar: {what}",
+    "the fix is your distribution's kernel update and a reboot; then this is no longer needed":
+        "el arreglo es la actualización del núcleo de tu distribución y reiniciar; después esto ya no hace falta",
+    "undo: arx undo {pid}": "se deshace con: arx undo {pid}",
+    "the running kernel ({k}) already has the fix: you can undo it":
+        "el núcleo en marcha ({k}) ya lleva el arreglo: puedes deshacerlo",
+    "not applied: this kernel has nothing open there, or it is closed already":
+        "no aplicada: este núcleo no tiene nada abierto ahí, o ya está cerrado",
+    "not applied: modprobe did not take {f}. It was left as it was":
+        "no aplicada: modprobe no tomó {f}. Se dejó como estaba",
+    "done: {mods} will not be loaded on demand, now and after every reboot. Undo with:  arx undo {pid}":
+        "hecho: {mods} no se cargará a demanda, ni ahora ni tras cada reinicio. Se deshace con:  arx undo {pid}",
+    "could not undo {pid}: {f} could not be written": "no se pudo deshacer {pid}: no se pudo escribir {f}",
+    "undone: {mods} load on demand again": "deshecho: {mods} vuelve a cargarse a demanda",
+    "update the kernel and reboot (it fixes {cves})": "actualiza el núcleo y reinicia (arregla {cves})",
+    "  ·  meanwhile:  arx proposals apply {pid}": "  ·  mientras tanto:  arx proposals apply {pid}",
+    "opening a socket of protocol {p} (family {f})": "al abrir un socket del protocolo {p} (familia {f})",
+    "opening a socket of family {f}": "al abrir un socket de la familia {f}",
+    "asking the kernel to encrypt (AF_ALG, {t})": "al pedir al núcleo que cifre (AF_ALG, {t})",
+    "asking for «{alias}»": "al pedir «{alias}»",
+    "uid {uid}": "uid {uid}",
+    "{user}, with {exe} (pid {pid})": "{user}, con {exe} (pid {pid})",
+    "{user}, with a program that calls itself «{comm}» (pid {pid})":
+        "{user}, con un programa que se hace llamar «{comm}» (pid {pid})",
+    "via {unit}": "vía {unit}",
+    ". {unit} does what an account asks it to; its log says which:  journalctl -u {unit}":
+        ". {unit} hace lo que le pide una cuenta; su registro dice cuál:  journalctl -u {unit}",
+    "{who} asked the kernel for {n} more modules at once": "{who} pidió al núcleo {n} módulos más de golpe",
+    "a program asks for the one it needs; going through a list is looking for what this kernel has":
+        "un programa pide el que necesita; recorrer una lista es buscar qué tiene este núcleo",
+    "{who} asked for the module {m}, which you chose not to load on demand ({way})":
+        "{who} pidió el módulo {m}, que decidiste no cargar a demanda ({way})",
+    "if something of yours needs it:  arx undo {pid}": "si lo necesita algo tuyo:  arx undo {pid}",
+    "nothing on this server used it when you closed it ({cves}); if it is yours:  arx undo {pid}":
+        "nada de este servidor lo usaba cuando lo cerraste ({cves}); si es tuyo:  arx undo {pid}",
+    "the running kernel has a known flaw in that module ({cves}): update it and reboot; meanwhile:  arx proposals":
+        "el núcleo en marcha tiene un fallo conocido en ese módulo ({cves}): actualízalo y reinicia; mientras tanto:  arx "
+        "proposals",
+    "the kernel loads a module for whoever asks, and the rare ones are where most local flaws are; if it is yours, "
+    "accept it":
+        "el núcleo carga un módulo para quien lo pida, y en los poco usados están la mayoría de los fallos locales; si es "
+        "tuyo, acéptalo",
+    "{who} made the kernel load {m}, never loaded on this server before ({way})":
+        "{who} hizo que el núcleo cargara {m}, que nunca se había cargado en este servidor ({way})",
     '✓ {k}: {v}.':
         '✓ {k}: {v}.',
     ' «Only signed» stays on until the next boot.':
@@ -3646,12 +3903,14 @@ ES = {
         'el programa ya no está: ni en disco ni corriendo',
     'Arx already contained that account':
         'Arx ya contuvo esa cuenta',
-    'a unit that no longer exists':
-        'una unidad que ya no existe',
+    'a service that has already ended':
+        'un servicio que ya acabó',
     "{who} loaded {what} from {unit} (a short-lived unit)":
         "{who} cargó {what} desde {unit} (una unidad efímera)",
-    'Docker, udev and the kernel load modules from units that stay; a transient one (systemd-run) is unusual':
-        'Docker, udev y el kernel cargan módulos desde unidades que se quedan; una efímera (systemd-run) es rara',
+    "the distribution's services, Docker and udev load modules from units installed on this server; one made for the "
+    "occasion (systemd-run) is unusual":
+        "los servicios de la distribución, Docker y udev cargan módulos desde unidades instaladas en este servidor; una "
+        "creada para la ocasión (systemd-run) no es habitual",
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':

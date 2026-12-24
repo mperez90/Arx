@@ -2914,6 +2914,12 @@ class _nolock:
 
 FCAPS_STATE = "kcover-fcaps.json"
 RUNTIMES_STATE = "kshield-runtimes.json"   # verificación de dd5b203: los runtimes aprendidos por self_clone
+KEXEC_LEFT_S = 900.0        # pasado esto, lo que dijo el gate de un kernel que quedó cargado ya no manda descargarlo
+CRASH_GONE_S = 5.0          # lo que se espera, con el kernel de volcado descargado, a que se cargue otra vez
+KDUMP_RELOAD_S = 300.0      # y con su servicio arrancando (genera el initramfs) o sus paquetes comprobándose
+_KDUMP_LOCK = threading.Lock()
+
+
 class Backoff:
     """Reintentar una carga con espera creciente (revisión 0.1.2, S25: kguard, modguard y bindtrace se reintentaban cada
     2 s con un parseo de BTF de 0,13 s de CPU): 2 s, 4 s, 8 s… hasta una hora; un acierto lo deja a cero."""
@@ -3452,8 +3458,7 @@ class Keeper:
         self.kc_why: str | None = None
         self.kc_failed = False                  # se intentó cargar y no pudo (no es «apagado» ni «sin LSM bpf»)
         self.kc_thread = None
-        self.retry = {"bindtrace": Backoff(), "modguard": Backoff(), "kcover": Backoff(), "lineage": Backoff(),
-                      "readers": Backoff()}
+        self.retry = {k: Backoff() for k in ("bindtrace", "modguard", "kcover", "lineage", "kdump", "readers")}
         self.rl = None                          # 0.1.2: quién abre lo que solo lee el gate (readerlog)
         self.rl_why: str | None = None
         self.kc_sync_lock = threading.Lock()
@@ -3795,6 +3800,7 @@ class Keeper:
             if self.totp_inode is not None:
                 with contextlib.suppress(Exception):
                     self._set_files(lambda: {self._totp_guard_key()} | self._extra_guard())   # antes de quitar vacantes
+            self._keep_kdump(sets)
         for p in sets:
             if p != self.sec.path and not _set_occupied(p):
                 # 0.1.2 (gatepin): una actualización del paquete no deja el conjunto vacante (el relevo lo sujeta y se
@@ -6480,7 +6486,7 @@ class Keeper:
                     self._count_session_probes(loads)
                     for a in loads:
                         who = a.get("loginuid") if a.get("loginuid") is not None else a.get("uid")
-                        self.events.append({"at": time.time(), "action": "kernel_code", **a, "exe": _exe(a["pid"]),
+                        self.events.append({"at": time.time(), "action": "kernel_code", **a, "exe": _asker_exe(a),
                                             "user": _user(who)})
 
     def _peek_readers(self) -> None:
@@ -6705,10 +6711,21 @@ class Keeper:
                 return
         from arx.modules.selfprofile import section
         try:
-            until = self.mod_unlocked_until
+            until, mw = self.mod_unlocked_until, self.__dict__.get("mod_window") or {}
+            kexec = bool(settings(self.cfg)["enabled"] or self.sg is not None)
+            with section("modules.kdump"):
+                try:
+                    self._sync_kdump(mode, kexec)
+                except Exception as e:  # noqa: BLE001 - sin reconocerlo, kdump pide la ventana; lo demás sigue
+                    self.kdump_why = f"{type(e).__name__}: {str(e)[:200]}"
+                    vitals.swallowed("selfprotect.Keeper._sync_modules", e)
             with section("modules.set"):
+                # 0.1.2: con la autoprotección puesta, kexec pide la ventana a todos, también a un servicio; y la
+                # ventana es de la sesión que la abrió
                 self.mg.set(mode == "enforce", modguard.user_slice_id(),
-                            time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0)
+                            time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0,
+                            kexec=kexec, kdump=kexec and self._kdump_free(),
+                            session=(mw.get("loginuid"), mw.get("ses")) if mw else None)
             with section("modules.procs"):
                 self.mg.protect(self._mine(ids))
             with section("modules.fds"):
@@ -6722,6 +6739,260 @@ class Keeper:
                 self._announce(_modguard_loaded_text(self.mg))
         except OSError as e:
             self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    # ── el kernel de volcado del kdump de la distribución (kdumpid) y lo que deja una ventana al cerrarse ──
+    def kdump_turn(self) -> bool:
+        """¿Queda la vez de este arranque? El kernel de volcado del kdump de la distribución pasa sin ventana una vez
+        por arranque de verdad: lo dice un ancla del conjunto fijado, que dura lo que el núcleo. Sin conjunto, no."""
+        from arx.modules import bpflsm, modguard
+        if self.__dict__.get("kdump_spent") or self.__dict__.get("sec") is None:
+            return False
+        if self.sec.fds.get("anchors") is None:          # un conjunto de antes, sin anclas: que no haya ya uno cargado
+            return modguard.crash_kernel()[0] is False
+        try:
+            return not any(k[0] == bpflsm.ANCHOR_KDUMP for k in self.sec.anchors())
+        except OSError:
+            return False
+
+    def _kdump_free(self) -> bool:
+        """La vez de este arranque, si queda. Con un kernel de volcado ya cargado, que nadie apuntó, esa fue: cargó antes
+        de que el gate mirase."""
+        from arx.modules import modguard
+        turn = self.kdump_turn()
+        if turn and modguard.crash_kernel()[0]:
+            self.kdump_done()
+            return False
+        return turn
+
+    def kdump_left(self) -> bool | None:
+        """kdump_turn para quien comprueba, que puede empezar antes: None mientras no se sabe (aún sin el conjunto fijado)
+        o el núcleo no lo tiene dicho."""
+        if self.__dict__.get("sec") is None and not self.__dict__.get("kdump_spent"):
+            return None
+        turn = self.kdump_turn()
+        return None if turn and not getattr(self.mg, "kdump_left", False) else turn
+
+    def kdump_mark(self) -> bytes | bool | None:
+        """Lo último que cargó el kdump de la distribución en este arranque (kdumpid.Watch); ceros si no se vio qué era,
+        None si no ha cargado y False si ahora no se puede saber."""
+        from arx.modules import bpflsm
+        try:
+            got = [v[1] for k, v in (self.sec.anchors() if self.sec is not None else {}).items()
+                   if k[0] == bpflsm.ANCHOR_KDUMP]
+        except OSError as e:
+            vitals.swallowed("selfprotect.Keeper.kdump_mark", e)
+            return False
+        return got[0] if got else self.__dict__.get("kdump_last")
+
+    def kdump_done(self, mark: bytes | None = None) -> None:
+        """Ya cargó el suyo: la vez de este arranque queda gastada, y qué cargó, también para el gate siguiente. Sin `mark`
+        (no se vio qué era), lo que ya esté apuntado se queda, se pueda leer ahora o no."""
+        from arx.modules import bpflsm
+        with _KDUMP_LOCK:
+            self.kdump_spent = time.time()
+            if mark is not None or not self.__dict__.get("kdump_last"):
+                self.kdump_last = mark or bytes(32)
+            try:
+                if self.sec is not None:
+                    self.sec.anchor_put(bpflsm.ANCHOR_KDUMP, 0, 0, self.kdump_spent, self.kdump_last, new=mark is None)
+            except OSError as e:
+                vitals.swallowed("selfprotect.Keeper.kdump_done", e)
+
+    def kdump_restart(self, unit: str) -> bool:
+        """Ya se puede comprobar lo que carga su servicio: que lo cargue. Si ya hay uno cargado, el servidor se apaga o
+        alguien paró el servicio, no hace falta. False si systemd no aceptó el trabajo."""
+        from arx import sdbus
+        from arx.modules import modguard
+        if modguard.crash_kernel()[0] is not False or shutting_down() is not False or \
+                (sdbus.show(unit, ("ActiveState",)) or {}).get("ActiveState") == "inactive":
+            return True
+        return sdbus.restart_unit(unit)
+
+    def kdump_unproven(self, unit: str, pid: int, pkgs: str, why: str = "unsigned") -> None:
+        """No se pudo comprobar: se dice como lo que es, una carga negada y nada cargado."""
+        self.crash_down = None
+        self._event("kernel_code", kind="kdump", decision="denied", pid=pid, exe=None, uid=0, n=1, comm="kexec",
+                    unit=unit, why_not=why, what=pkgs)
+
+    def _keep_kdump(self, sets) -> None:
+        """Un conjunto nuevo en el mismo arranque (tras una salida con permiso): lo del kdump sigue apuntado en él."""
+        from arx.modules import bpflsm
+        if not sets:
+            return
+        try:
+            entries = bpflsm.anchor_entries()
+            if entries is None:                          # sin saberlo, la vez del arranque se da por gastada
+                self.kdump_done()
+            for e in entries or []:
+                if e["kind"] == bpflsm.ANCHOR_KDUMP and e["set"] != self.sec.path:
+                    self.sec.anchor_put(e["kind"], e["aux"], e["id"], e["at"], e["digest"])
+        except OSError as e:
+            self.kdump_spent = time.time()
+            vitals.swallowed("selfprotect.Keeper._keep_kdump", e)
+
+    def kdump_window(self) -> tuple | None:
+        """(cuenta, loginuid, sesión) de la ventana de módulos abierta, o None."""
+        if self.mod_unlocked_until <= time.time():
+            return None
+        w = self.__dict__.get("mod_window") or {}
+        return w.get("account"), w.get("loginuid"), w.get("ses")
+
+    def kdump_box(self) -> dict | bool | None:
+        """Lo avalado del kdump ({known, conf}) del estado sellado; {} si aún no hay nada (la primera vez), None mientras
+        el estado está sin comprobar (el TPM no contesta aún), False si no se puede comprobar."""
+        if getattr(self, "_auth_recheck", None) is not None:
+            return None
+        box = self.auth.get("kdump")
+        return box if isinstance(box, dict) and box else False if getattr(self, "_state_unverified", False) else {}
+
+    def kdump_save(self, box: dict) -> None:
+        with self.state_lock:
+            self.auth["kdump"] = box
+        self._persist_auth()
+
+    def _kdump_exes(self, mg, keys: set) -> None:
+        if keys != getattr(mg, "exe_keys", set()):
+            mg.kexec_exe(keys)
+            mg.exe_keys = keys
+
+    def kdump_grant(self, pid: int, ticks: int, until_ns: int, kernel, initrd, window: bool, exes: set) -> None:
+        """`exes`: el kexec del paquete, por si el núcleo aún no lo sabe (recién arrancado, o recién actualizado)."""
+        mg = self.mg
+        if mg is None:
+            raise OSError("no module guard")
+        self._kdump_exes(mg, exes)
+        mg.kdump_allow(pid, ticks, until_ns, kernel, initrd, window)
+
+    def kdump_drop(self, pid: int, ticks: int) -> None:
+        mg = self.mg
+        if mg is not None:
+            mg.kdump_forget(pid, ticks)
+
+    def kdump_event(self, action: str, **extra) -> None:
+        self._event(action, **extra)
+
+    def _sync_kdump(self, mode: str, kexec: bool) -> None:
+        """Quien reconoce al kdump de la distribución, mientras haga falta: con la autoprotección puesta (`kexec`) y
+        memoria reservada para un kernel de volcado. Y lo que se mira de los dos kernels preparados."""
+        from arx.modules import kdumpid
+        kd = self.__dict__.get("kd")
+        want = mode == "enforce" and kexec and self.mg.kdump_ready
+        if kd is not None and (not want or kd.stop_ev.is_set()):
+            kd.stop()
+            self.kdump_why = kd.why
+            self.kd = kd = None
+        if want and kd is None and self.retry["kdump"].ready() and kdumpid.present():
+            kd = kdumpid.Watch(self)
+            if kd.start():
+                self.kd, self.kdump_why = kd, None
+                self.retry["kdump"].ok()
+            else:
+                self.kdump_why, kd = kd.why, None
+                self.retry["kdump"].failed()
+        self._kdump_exes(self.mg, set(kd.exes.values()) if kd is not None else set())
+        self._crash_kernel_gone()
+        self._window_kernel()
+
+    def _crash_kernel_gone(self) -> None:
+        """El kernel de volcado que había y ya no: lo que contó modguard, con quien lo hizo, o lo que se ve aquí (con
+        kexec_file_load no pasa por ningún gancho). Reiniciar el servicio de kdump lo descarga y lo carga: se espera a ver
+        cómo queda, y con lo que tarda ese servicio, o la firma de sus paquetes nuevos, si está en ello."""
+        from arx.modules import modguard
+        down, now = self.__dict__.get("crash_down"), time.monotonic()      # antes de mirar cómo está
+        loaded = modguard.crash_kernel()[0]
+        was, self.crash_was = self.__dict__.get("crash_was"), loaded
+        if down is None and was and loaded is False and now - self.__dict__.get("crash_told", -1e9) > 3 * CRASH_GONE_S:
+            down = self.crash_down = {"at": now, "event": {
+                "at": time.time(), "action": "kernel_code", "kind": "kdump_unload", "decision": "allowed", "pid": None,
+                "exe": None, "uid": None, "n": 1, "comm": "kexec", "unit": None}}
+        if down is None or now - down["at"] < (1.0 if loaded else CRASH_GONE_S) or shutting_down() is not False:
+            return                          # si el apagado se cancela, se dice entonces
+        if not loaded and self._kdump_coming(now - down["at"], down["event"]):
+            return
+        self.crash_down = None
+        if not loaded:
+            self.crash_told = now
+        extra = {"window": "open"} if self.kdump_window() else {"window": "again"} if loaded else {}
+        with self.lock:
+            self.events.append({**down["event"], **extra})
+
+    def _kdump_coming(self, waited: float, event: dict) -> bool:
+        """¿Lo va a cargar otra vez su servicio, que es quien lo descargó? Está arrancando, o Arx comprueba la firma de sus
+        paquetes."""
+        from arx import sdbus
+        from arx.modules import kdumpid
+        if event.get("pid") is not None and event.get("unit") not in ("", *kdumpid.UNITS):
+            return False
+        if waited >= KDUMP_RELOAD_S:
+            return False
+        kd = self.__dict__.get("kd")
+        if kd is not None and kd.coming():
+            return True
+        got = sdbus.show_many(kdumpid.UNITS, ("ActiveState",)) or {}
+        return any((v or {}).get("ActiveState") in ("activating", "deactivating", "reloading") for v in got.values())
+
+    def _window_opened(self, req: dict, pid) -> dict:
+        """Lo que se hace al abrir la ventana de módulos: de qué sesión es, qué había cargado y qué se pidió."""
+        from arx.modules import kdumpid, modguard
+        ident = _session_of(pid, self._peer_pidfd_of(pid) if hasattr(self, "_peer_pidfd_of") else None)
+        name = self.__dict__.get("_mod_unlocked_by")
+        self.mod_window = {"account": name, "loginuid": ident[0], "ses": ident[1],
+                           **_session_anchor(pid, ident[1])} if ident else None
+        self.kexec_before = modguard._first_line(modguard.KEXEC_LOADED) == "1"
+        self.kexec_keep, self.kexec_open = bool(req.get("keep_kexec")), True
+        kd = self.__dict__.get("kd")
+        if kd is not None:
+            kd.ask("opened")
+        out = {"session": bool(ident)}
+        if req.get("kdump"):
+            if kd is not None:
+                kd.ask("accept")
+            elif kdumpid.present():                 # quien lo mira no está: se avala igual, sin hacer esperar a nadie
+                threading.Thread(target=kdumpid.Watch(self).accept, name="arx-kdump-accept", daemon=True).start()
+            out["kdump"] = kd is not None or kdumpid.present()
+        return out
+
+    def _kexec_context(self, a: dict, first: float | None = None) -> dict | None:
+        """Lo que el gate sabe de esa carga y el núcleo no: qué comprobó kdumpid, y de quién era la ventana. None para el
+        kernel de volcado descargado sin ventana: lo dice _crash_kernel_gone cuando se ve cómo queda. `first`: cuándo lo
+        decidió el núcleo por primera vez, en el reloj de time.monotonic."""
+        from arx.modules import kdumpid
+        out: dict = {}
+        if a["kind"] == "kdump_unload":
+            if self.kdump_window():
+                out["window"] = "open"
+            elif shutting_down() is not False:
+                out["shutdown"] = True
+            else:
+                return None
+            self.crash_told, self.crash_down = time.monotonic(), None
+            return out
+        kd = self.__dict__.get("kd")
+        if a["kind"] != "module" and kd is not None:
+            known = kd.explain(int(a["pid"]))
+            if a["kind"] == "kdump" and a.get("decision") == "denied" and a.get("unit") in kdumpid.UNITS and \
+                    kd.early(a, known.get("why_not"), first):
+                known = {"why_not": "early", "what": ""}
+            out = {"kdump_unit": known["unit"], "kdump_exe": known["exe"], "kernel": known["kernel"],
+                   "initrd": known["initrd"]} if "unit" in known else known
+        if a.get("window") == "other" and not self.__dict__.get("mod_window"):
+            out["window"] = "none"
+        return out
+
+    def _window_kernel(self) -> None:
+        """Al cerrarse la ventana de módulos: un kernel para kexec cargado en ella no se queda preparado (lo descarga el
+        guardián, que puede), salvo que se pidiera dejarlo o el servidor se esté reiniciando con él."""
+        from arx.modules import modguard
+        if not self.__dict__.get("kexec_open") or self.mod_unlocked_until > time.time():
+            return
+        left = not self.kexec_before and modguard._first_line(modguard.KEXEC_LOADED) == "1"
+        if left and shutting_down() is not False:
+            return                          # se está reiniciando con él; si se cancela, se mira otra vez
+        self.kexec_open = False
+        if (kd := self.__dict__.get("kd")) is not None:
+            kd.ask("closed")
+        if left:
+            self._event("self_kexec_left", keep=bool(self.kexec_keep))
 
     @staticmethod
     def _mine(ids=None) -> set[tuple[int, int]]:
@@ -6927,8 +7198,14 @@ class Keeper:
             self._count_session_probes(got)
             for a in got:
                 who = a.get("session_uid") if a.get("session_uid") is not None else a.get("uid")
-                out.append({"at": time.time(), "action": "kernel_code", **a, "exe": _exe(a["pid"]),
-                            "comm": a.get("comm") or _comm(a["pid"]), "user": _user(who)})
+                first = a.pop("first", None)
+                known = self._kexec_context(a, first) if a.get("kind") in ("kexec", "kdump", "kdump_unload", "module") else {}
+                row = {"at": time.time(), "action": "kernel_code", **a, **(known or {}), "exe": _asker_exe(a),
+                       "comm": a.get("comm") or _comm(a["pid"]), "user": _user(who)}
+                if known is None:
+                    self.crash_down = {"at": time.monotonic(), "event": row}
+                else:
+                    out.append(row)
         with self.lock:
             out += self.events
             self.events = []
@@ -7402,7 +7679,7 @@ class Keeper:
         elif op == "unit_limits" and has_accounts:   # arx protect limits: los topes de una unidad de Arx, con una cuenta
             reply = self._unit_limits(req, pid)
         elif op == "unlock" and req.get("scope") == "modules":
-            reply = self._unlock_modules(str(req.get("word") or ""), req.get("minutes"), pid)
+            reply = self._unlock_modules(str(req.get("word") or ""), req.get("minutes"), pid, req)
         elif op == "lock" and req.get("scope") == "modules":
             self.mod_unlocked_until = 0.0
             self._sync_modules()
@@ -7517,6 +7794,11 @@ class Keeper:
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "modguard_enforce": self.mg.enforced_in_kernel() if self.mg is not None else None,
+                     "modguard_kexec": bool(self.mg is not None and self.mg.kexec_all),
+                     "modguard_kdump": {"on": self.__dict__.get("kd") is not None, "spent": not self.kdump_turn(),
+                                        "why": self.__dict__.get("kdump_why") or getattr(self.mg, "kdump_why", None)},
+                     "modguard_requests": bool(self.mg is not None and self.mg.requests_on),
+                     "modguard_requests_why": self.mg.requests_why if self.mg is not None else self.mg_why,
                      "kernel_reads": self._unread(),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
@@ -7858,6 +8140,8 @@ class Keeper:
             self.auth["totp_prints"] = [p for p in d["totp_prints"] if isinstance(p, dict)][-2:]
         if not unverifiable and isinstance(d.get("unit_limits"), dict):
             self._take_unit_limits(d["unit_limits"])   # arx protect limits
+        if not unverifiable and isinstance(d.get("kdump"), dict):
+            self.auth["kdump"] = d["kdump"]             # lo avalado del kdump de la distribución (kdumpid)
         if not unverifiable and isinstance(d.get("first_counter"), int) and not isinstance(d["first_counter"], bool):
             self.auth["first_counter"] = d["first_counter"]   # alta12: lo que arx setup aún no dijo
         # 0.1.2 (gatesign): que el gate tiene las llaves que firman, y sus públicas: solo endurece (los demás procesos no
@@ -8088,6 +8372,8 @@ class Keeper:
                 self.auth["tpm_origins"] = d["tpm_origins"]
             if isinstance(d.get("unit_limits"), dict) and not self.auth.get("unit_limits"):
                 self._take_unit_limits(d["unit_limits"])   # los topes aceptados, comprobados ahora
+            if isinstance(d.get("kdump"), dict) and not self.auth.get("kdump"):
+                self.auth["kdump"] = d["kdump"]             # lo avalado del kdump, comprobado ahora
             self._take_keys_loose(d.get("keys"))   # gatesign: lo de las llaves que afloja, comprobado ahora
             # A1: lo del disco frente a lo sellado ya comprobado (las cuentas incluidas); después, los secretos de
             # esas cuentas frente a las huellas (U1: _totp_check y, abajo, _totp_settle)
@@ -8652,6 +8938,7 @@ class Keeper:
                    else {}),
                 **({"totp_v": 2} if self.auth.get("totp_v") == 2 else {}),
                 **({"unit_limits": self.auth["unit_limits"]} if self.auth.get("unit_limits") else {}),
+                **({"kdump": self.auth["kdump"]} if self.auth.get("kdump") else {}),
                 **({"first_counter": self.auth["first_counter"]} if self.auth.get("first_counter") else {}),
                 # 0.1.2 (gatesign): que tiene las llaves que firman, y sus públicas
                 **({"keys": self.auth["keys"]} if isinstance(self.auth.get("keys"), dict) else {})}
@@ -9792,15 +10079,13 @@ class Keeper:
                 minutes = 10
             self.mod_unlocked_until = time.time() + 60 * minutes
             self._mod_unlocked_by = name           # rev-gatepin15: quién la abrió (_revoke_with)
-            ident = _session_of(pid, self._peer_pidfd_of(pid) if hasattr(self, "_peer_pidfd_of") else None)
             # la de módulos, por la sesión que la abrió (como las de cuenta): acaba con ella
-            self.mod_window = {"account": name, "loginuid": ident[0], "ses": ident[1],
-                               **_session_anchor(pid, ident[1])} if ident else None
+            opened = self._window_opened(req, pid)
             self._sync_modules()
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_modules_unlock", "peer": pid,
-                                    "until": self.mod_unlocked_until, "account": name})
-            return {"ok": True, "until": self.mod_unlocked_until}
+                                    "until": self.mod_unlocked_until, "account": name, "session": opened["session"]})
+            return {"ok": True, "until": self.mod_unlocked_until, **opened}
         try:
             minutes = max(1, min(UNLOCK_MAX_MIN, int(req.get("minutes") or 5)))
         except (TypeError, ValueError):
@@ -9826,7 +10111,7 @@ class Keeper:
             minutes = 5
         return self._unlock_until(time.time() + 60 * minutes, pid, "unlock")
 
-    def _unlock_modules(self, word: str, minutes, pid) -> dict:
+    def _unlock_modules(self, word: str, minutes, pid, req: dict | None = None) -> dict:
         from arx.modules import modguard
         if not word or not config.verify_word(word, self.word or {}):
             with self.lock:
@@ -9839,12 +10124,12 @@ class Keeper:
             minutes = 10
         self.mod_unlocked_until = time.time() + 60 * minutes
         self._mod_unlocked_by = None             # rev-gatepin16 (N1): por palabra, de ninguna cuenta
-        self.mod_window = None   # con la palabra no hay sesión de cuenta que la cierre
+        opened = self._window_opened(req or {}, pid)      # con la palabra, también de la sesión que la abre
         self._sync_modules()
         with self.lock:
             self.events.append({"at": time.time(), "action": "self_modules_unlock", "peer": pid,
-                                "until": self.mod_unlocked_until})
-        return {"ok": True, "until": self.mod_unlocked_until}
+                                "until": self.mod_unlocked_until, "session": opened["session"]})
+        return {"ok": True, "until": self.mod_unlocked_until, **opened}
 
     def _unlock_until(self, until: float, pid, what: str, account: str | None = None) -> dict:
         self.unlocked_until = until
@@ -9913,6 +10198,8 @@ class Keeper:
         # sujetaba y el gate siguiente lo esperaba hasta reiniciar el servidor
         with part("secrets"), contextlib.suppress(Exception):
             self.leave_secrets()             # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
+        if (kd := self.__dict__.pop("kd", None)) is not None:
+            kd.stop()                        # nadie se queda esperando a quien ya no comprueba
         if (cg := _sysctl_guard(self)) is not None:
             with part("sysctl"), contextlib.suppress(Exception):
                 cg.leave()                   # después del conjunto: lo que siga fijado en él, se queda
@@ -10258,6 +10545,11 @@ def _exe(pid) -> str | None:
         return os.readlink(f"/proc/{int(pid)}/exe")[:200]
     except (OSError, TypeError, ValueError):
         return None
+
+
+def _asker_exe(a: dict) -> str | None:
+    """El ejecutable de quien vio modguard: el que él mismo comprobó (kdoors), si lo trae, o el de ese pid ahora."""
+    return a["exe"] if "exe" in a else _exe(a["pid"])
 
 
 RESEAL_VALID_S = 14 * 86400
@@ -12370,6 +12662,47 @@ def _slice_thaw(target, root: str = CGROUP) -> str | None:
     return None
 
 
+def _kdump_event_finding(e: dict) -> dict:
+    """Lo que el gate dice del kdump y de lo que quedó cargado al cerrarse la ventana de módulos. Un kernel para kexec que
+    nadie pidió dejar lo descarga aquí el guardián (el gate no puede)."""
+    from arx.modules import kdumpid, modguard
+    at, files = int(float(e.get("at") or 0)), ", ".join(str(f) for f in e.get("files") or [])
+    if e.get("action") == "self_kdump_sealed":
+        how = e.get("how")
+        return {"sev": "med" if how == "window" else "info", "kind": "kernel_code_load", "target": {"files": e.get("files")},
+                "detail": tr("the files of the distribution's kdump changed inside the window and are accepted now: "
+                             "{files}", files=files) if how == "window" else
+                tr("Arx took the files of the distribution's kdump that there are now as the good ones: {files}",
+                   files=files or "—"),
+                "why": tr("the crash kernel loads at boot only with these files; if you did not change them, look at who "
+                          "did") if how == "window" else
+                tr("the crash kernel loads at boot without a window when kdump loads it with these files"),
+                "fp_key": f"kernel_code_kdump|sealed|{how}|{at}"}
+    if e.get("action") == "self_kdump_swapped":
+        return {"sev": "crit", "kind": "kernel_code_load", "target": {"unit": e.get("unit"), "path": e.get("initrd")},
+                "detail": tr("the crash kernel's files changed while {unit} was loading them: {kernel}, {initrd}",
+                             unit=e.get("unit"), kernel=e.get("kernel"), initrd=e.get("initrd")),
+                "why": tr("what runs if the server panics may not be what Arx checked. Load it again:  arx protect modules "
+                          "unlock --minutes 10  and then systemctl restart kdump (kdump-tools on Debian and Ubuntu)"),
+                "fp_key": f"kernel_code_kdump|swapped|{at}"}
+    if e.get("keep"):
+        return {"sev": "med", "kind": "kernel_code_load", "target": {},
+                "detail": tr("the window closed and a kernel for kexec stays loaded, as you asked (--keep-kexec)"),
+                "why": tr("systemctl kexec restarts the server with it; to drop it:  kexec -u"),
+                "fp_key": f"kernel_code_window|kept|{at}"}
+    fresh = time.time() - at < KEXEC_LEFT_S and not (ask_gate({"op": "status"}) or {}).get("mod_unlocked_until")
+    gone = fresh and kdumpid.unload_kexec()
+    if not gone and modguard._first_line(modguard.KEXEC_LOADED) != "1":
+        gone = True
+    return {"sev": "med" if gone else "high", "kind": "kernel_code_load", "target": {},
+            "detail": tr("the window closed with a kernel for kexec still loaded: Arx unloaded it") if gone else
+            tr("the window closed with a kernel for kexec still loaded, and Arx could not unload it"),
+            "why": tr("what is loaded in a window does not outlive it. To keep it until you restart:  arx protect modules "
+                      "unlock --keep-kexec") if gone else
+            tr("systemctl kexec would restart the server with it; to drop it:  kexec -u"),
+            "fp_key": f"kernel_code_window|left|{at}"}
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     from arx import accounts
@@ -13087,8 +13420,12 @@ def findings(events: list[dict]) -> list[dict]:
         elif a == "self_modules_unlock":
             out.append({"sev": "info", "kind": "self_unlocked",
                         "detail": tr("kernel modules can be loaded from a session with your word until {t} UTC",
-                                     t=time.strftime("%H:%M", time.gmtime(float(e.get("until") or 0)))),
+                                     t=time.strftime("%H:%M", time.gmtime(float(e.get("until") or 0)))) +
+                        ("" if e.get("session") is not False else
+                         tr(" (it was not opened from a session of this server: no session can load anything with it)")),
                         "fp_key": f"modules_unlocked|{int(float(e.get('at') or 0))}"})
+        elif a in ("self_kdump_sealed", "self_kdump_swapped", "self_kexec_left"):
+            out.append(_kdump_event_finding(e))
         elif a == "self_accounts_adopted":   # rc14: la migración de la palabra a cuentas, o un cambio de cuentas
             names = ", ".join(e.get("accounts") or [])
             out.append({"sev": "info" if e.get("by") else "med", "kind": "self_accounts",
@@ -13120,7 +13457,11 @@ def register(sub) -> None:
     pm.add_argument("action", nargs="?", default="status", choices=["status", "unlock", "lock", "signed", "guard"])
     pm.add_argument("value", nargs="?", help=tr("signed: auto|on|off · guard: enforce|observe|off"))
     pm.add_argument("--minutes", type=int, default=10)
-    pu = s.add_parser("unlock", help=tr("open it for a while, to stop or restart Arx (asks for your word)"))
+    pm.add_argument("--kdump", action="store_true", help=tr("with unlock: accept the crash initramfs, the kdump "
+                                                            "configuration and its packages as they are now"))
+    pm.add_argument("--keep-kexec", action="store_true", help=tr("with unlock: a kernel loaded for kexec stays loaded "
+                                                                 "when the window closes"))
+    pu =s.add_parser("unlock", help=tr("open it for a while, to stop or restart Arx (asks for your word)"))
     pu.add_argument("--minutes", type=int, default=5)
     s.add_parser("lock", help=tr("close the window now"))
     ta = s.add_parser("tree-accept", help=tr("take the folder a valuable tree's path leads to now, and stop protecting "
@@ -13312,6 +13653,19 @@ def modules_cmd(cfg: dict, args) -> int:
             for x in modguard.blockers()[:6]:
                 print(tr("    would stop loading: {x}", x=x))
         print(tr("  guard          {v}", v=_modguard_status_text(st, s)))
+        if st["guard"]:
+            print(tr("  kexec          {v}", v=tr("with an open window for everyone, services too")
+                     if st.get("kexec") else tr("with an open window from a session")))
+            from arx.modules import kdumpid
+            kd = st.get("kdump") or {}
+            if st.get("kexec") and kdumpid.present():
+                print(tr("  kdump          {v}", v=tr("needs a window: {why}", why=kd.get("why") or tr(
+                    "Arx is not looking at it yet")) if not kd.get("on") else
+                    tr("loaded in this boot; changing it takes a window") if kd.get("spent") else
+                    tr("loads by itself when it is the distribution's")))
+            print(tr("  on demand      {v}", v=tr("recorded: who makes the kernel load each module")
+                     if st.get("requests") else
+                     tr("not recorded: {why}", why=st.get("requests_why") or tr("this kernel does not say"))))
         if st["window"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["window"]))))
         print(tr("  port binds     {v}", v=tr("traced: a listener that closes at once still has an owner") if st["binds"]
@@ -13356,6 +13710,8 @@ def modules_cmd(cfg: dict, args) -> int:
         return 1
     minutes = max(1, min(modguard.UNLOCK_MAX_MIN, getattr(args, "minutes", 10) or 10))
     req = {"op": "unlock", "scope": "modules", "minutes": minutes if act == "unlock" else 2}
+    if act == "unlock":
+        req.update({k: True for k in ("kdump", "keep_kexec") if getattr(args, k, False)})
     req.update(creds.gate)   # 0.1.2: el pase del gate, la palabra (sin cuentas) o lo escrito
     r = ask_gate(req)
     if r is not None and not r.get("ok"):
@@ -13365,8 +13721,16 @@ def modules_cmd(cfg: dict, args) -> int:
         if not r:
             print(tr("The gate did not open the window (is arx-gate running?)."))
             return 1
-        print(tr("✓ For {m} min a session can load kernel modules (signed ones). It closes by itself; to close it now: "
-                 "arx protect modules lock", m=minutes))
+        print(tr("✓ For {m} min this session can load kernel modules (signed ones) and a kernel for kexec (systemctl "
+                 "kexec); no other session can. It closes by itself; to close it now: arx protect modules lock", m=minutes))
+        if r.get("session") is False:
+            print(tr("⚠ This was not run from a session of this server: nothing can be loaded with this window except the "
+                     "distribution's kdump. Open it from the session that loads."))
+        print(tr("  A kernel loaded for kexec stays when the window closes (--keep-kexec).") if req.get("keep_kexec") else
+              tr("  A kernel loaded for kexec is unloaded when the window closes (--keep-kexec leaves it)."))
+        if req.get("kdump"):
+            print(tr("  The kdump files there are now are accepted.") if r.get("kdump") else
+                  tr("⚠ There is no kdump here to accept (no crashkernel= memory, or no kdump service)."))
         return 0
     key = "signed_only" if act == "signed" else "guard"
     cfg.setdefault("modules", {})[key] = val
