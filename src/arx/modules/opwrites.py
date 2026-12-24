@@ -209,19 +209,16 @@ def _mem_string(pid: int, tid: int, addr: int, proc: str) -> str | None:
 
 def _resolves_to(pid: int, dirfd: int | None, name: str, key: tuple[int, int], proc: str) -> bool:
     d32 = None if dirfd is None else dirfd & 0xFFFFFFFF   # el kernel lee el dirfd como int
-    if name.startswith("/"):
-        target = f"{proc}/{pid}/root{name}"
-    elif d32 is None or d32 == AT_FDCWD_U32:
-        target = f"{proc}/{pid}/cwd/{name}"
+    if name.startswith("/") or d32 is None or d32 == AT_FDCWD_U32:
+        start = f"{proc}/{pid}/cwd"
     elif d32 < 1 << 31:
-        target = f"{proc}/{pid}/fd/{d32}/{name}"
+        start = f"{proc}/{pid}/fd/{d32}"
     else:
         return False
-    try:
-        st = os.stat(target)
-    except (OSError, ValueError):
-        return False
-    return (st.st_dev, st.st_ino) == key
+    # como lo resuelve él: sus enlaces absolutos empiezan en su raíz, no en la de Arx
+    from arx.modules import safepath
+    got = safepath.stat_as(f"{proc}/{pid}/root", name, start)
+    return got is not None and (got[0].st_dev, got[0].st_ino) == key
 
 
 def open_mode(pid: int, key: tuple[int, int], proc: str = "/proc", calls: dict | None = None,

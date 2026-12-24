@@ -261,6 +261,7 @@ _ENTRIES = (
     StateFile("profiles.json", "profile", run_overlay=True),
     StateFile("ransom-canaries.json", "ransomcanary"),
     StateFile("ransomware-touched.json", "ransomware", run_overlay=True, lock="ransomware_touched"),
+    StateFile("python-modules.json", "pymods", lock="python_modules"),
     StateFile("recon-{}.json", "recon"),
     StateFile("recovery", "recovery", shape="dir"),
     StateFile("recovery-mnt", "recovery", shape="dir"),

@@ -1070,7 +1070,7 @@ class ExecWatchTests(unittest.TestCase):
     def test_a_new_child_from_a_verified_package_only_alerts_unless_it_is_an_attack_tool(self):
         """Ruido: un servicio que estrena una herramienta de su paquete no se ve aislado; curl o bash, sí."""
         child = dict(unit="system.slice/app.service", parent_exe="/usr/sbin/app", parent_user="app")
-        with mock.patch.object(self.p, "_verified", lambda exe: True):
+        with mock.patch.object(self.p, "_verified", lambda exe, pid=None: True):
             found = self._events(self._subjects(), self._ev(**child, exe="/usr/lib/app/bin/reindex"),
                                  self._ev(**child, exe="/usr/bin/curl", pid=4343))
         tool, curl = found

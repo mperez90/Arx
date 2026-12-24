@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 
-from arx.modules import fanfd
+from arx.modules import fanfd, piprun
 from arx.textio import textlines
 
 FAN_CLASS_NOTIF, FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x4, 0x1, 0x2
@@ -498,6 +498,7 @@ def _note_shell(efd: int, pid: int) -> None:
     exe = _fd_path(efd)
     if not exe:
         return
+    piprun.note(pid, exe)                  # ¿un instalador de paquetes de Python?
     if _command_re[0] is None:
         from arx.modules import flowwatch
         _command_re[0] = flowwatch._CMD_RE
