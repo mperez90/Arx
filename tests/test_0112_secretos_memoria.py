@@ -35,12 +35,14 @@ NOT_SECRET_OPTIONS = {
     ("remote.py", "--key"): "the public key line of a device",
     ("export/cli.py", "--key"): "the path of the client key file",
     ("export/cli.py", "--pin"): "the sha256 of the server certificate",
+    ("export/cli.py", "--proxy"): "a proxy URL without user and password: one with them is refused, it goes by "
+                                  "--proxy-stdin",
     ("witness_cli.py", "--pin"): "the sha256 of the witness certificate",
     ("witness_cli.py", "--key"): "the witness's own public key",
     ("config_cli.py", "key"): "the name of a setting",
 }
 OPTION_WORDS = re.compile(r"(?:^|[-_])(code|codes|token|secret|password|passwd|pass|passphrase|word|words|seed|key|"
-                          r"apikey|otp|totp|pin|cred|credentials|recovery)(?:$|[-_])", re.I)
+                          r"apikey|otp|totp|pin|cred|credentials|recovery|proxy)(?:$|[-_])", re.I)
 FLAG_ACTIONS = {"store_true", "store_false", "count", "store_const", "append_const", "help", "version"}
 RUNNERS = {"run", "Popen", "check_output", "check_call", "call", "execv", "execve", "execvp", "execvpe", "spawnv"}
 
@@ -81,6 +83,9 @@ class NoSecretOnACommandLine(unittest.TestCase):
             ("modules/witness_server.py", "Environment=ARX_CONFIG_DIR=%d"): "a directory (LoadCredential)",
             ("modules/witness_server.py", "Environment=ARX_WITNESS_DIR={STATE} ARX_STATE_DIR={STATE}/state"):
                 "two directories",
+            ("modules/service.py", "Environment=https_proxy={u} http_proxy={u} no_proxy=localhost,127.0.0.1,::1"):
+                "the proxy of network.proxy: a URL checked before, without user and password (refused)",
+            ("modules/unitcheck.py", "Environment="): "the start of a notice that names the variables of a drop-in",
         }
         pat = re.compile(r"(?<![A-Za-z])Environment(?:File)?=[^\n]*|--setenv=[^\n'\"]*")
         found = []

@@ -5,6 +5,7 @@
   arx export add json file [--path /var/log/arx/events.json]
   arx export add slack team --min-sev high          (la URL del webhook por la entrada estándar o preguntada)
   arx export add webhook ops --hmac                 (genera la clave de firma y la enseña UNA vez)
+  arx export add webhook ops --proxy-stdin          (un proxy con usuario y clave: por la entrada estándar)
   arx export add smtp mail --host smtp.example.com --from arx@example.com --to ops@example.com --user arx@…
   arx export add prometheus prom [--path …/arx.prom]
   arx export test NOMBRE                            un evento de prueba ahora, con el resultado
@@ -50,7 +51,11 @@ def register(sub) -> None:
     pa.add_argument("--path", default=None)
     pa.add_argument("--url-stdin", action="store_true", help=tr("read the URL from standard input"))
     pa.add_argument("--hmac", action="store_true", help=tr("sign webhooks (X-Arx-Signature); shows the key once"))
-    pa.add_argument("--proxy", default=None, help="http://proxy:3128")
+    pa.add_argument("--proxy", default=None,
+                    help=tr("http://host:port, without user and password (a proxy with them: --proxy-stdin)"))
+    pa.add_argument("--proxy-stdin", action="store_true",
+                    help=tr("read the proxy URL from standard input, kept with the secrets (one with a user and a "
+                            "password goes this way)"))
     pa.add_argument("--from", dest="sender", default=None)
     pa.add_argument("--to", default=None, help=tr("addresses, comma separated"))
     pa.add_argument("--user", default=None)
@@ -123,6 +128,19 @@ def _read_secret(prompt: str, from_stdin: bool) -> str:
     return config.read_masked(prompt).strip()
 
 
+def _proxy_errors(args) -> list[str]:
+    """Lo que está mal en el proxy pedido; el de --proxy, sin usuario ni clave (la línea de órdenes la lee cualquiera
+    en este equipo: esos van por --proxy-stdin, con los secretos)."""
+    from arx.export import sinks
+    from arx.export.transports import proxy_problem
+    if args.type not in sinks.PROXY_TYPES:
+        return ["proxy: " + tr("only for {t}", t=", ".join(sinks.PROXY_TYPES))]
+    if args.proxy is not None and args.proxy_stdin:
+        return ["proxy: " + tr("--proxy or --proxy-stdin, not both")]
+    why = proxy_problem(args.proxy) if args.proxy is not None else None
+    return ["proxy: " + why] if why else []
+
+
 def _split(v):
     return [x.strip() for x in v.split(",") if x.strip()] if v else None
 
@@ -152,6 +170,8 @@ def _add(args) -> int:
             print(tr("No node_exporter textfile directory here; give one with --path DIR/arx.prom"))
             return 1
     errs = sinks.validate(spec)
+    if args.proxy is not None or args.proxy_stdin:
+        errs += _proxy_errors(args)
     if errs:
         print(tr("Not valid: {e}", e="; ".join(errs)))
         return 1
@@ -171,6 +191,14 @@ def _add(args) -> int:
         new_secrets["password"] = _read_secret(tr("SMTP password (not shown): "), args.password_stdin)
     if args.type == "crowdsec":
         new_secrets["password"] = _read_secret(tr("CrowdSec machine password (not shown): "), args.password_stdin)
+    if args.proxy_stdin:
+        from arx.export.transports import proxy_problem
+        proxy = _read_secret(tr("Proxy URL (not shown): "), False)
+        why = proxy_problem(proxy, with_user=True)
+        if why:
+            print(tr("Not valid: {e}", e="proxy: " + why))
+            return 1
+        new_secrets["proxy"] = proxy
     if new_secrets:
         sec = config.load_secrets()
         for k, v in new_secrets.items():
@@ -239,7 +267,8 @@ def _rm(args) -> int:
     cfg["export"]["sinks"] = keep
     config.save_config(cfg)
     sec = config.load_secrets()
-    if any(sec.pop(sinks.secret_key(args.name, f), None) for f in ("url", "hmac", "password")):
+    fields = sorted({f for fs in sinks.SECRET_FIELDS.values() for f in fs})
+    if [sec.pop(sinks.secret_key(args.name, f)) for f in fields if sinks.secret_key(args.name, f) in sec]:
         config.save_secrets(sec)
     runner.forget(args.name)
     from arx.modules import response
