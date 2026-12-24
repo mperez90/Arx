@@ -335,7 +335,13 @@ fi
 # purge: también la configuración (claves de API, la palabra) y el estado, y el repositorio que puso install.sh
 # (05-A1: solo si es el suyo, con su marca; quitado Arx, una fuente sin su llavero haría fallar apt update)
 if [ "$1" = "purge" ]; then
-  rm -rf /etc/arx /var/lib/arx /run/arx
+  # alta12: con la marca de un `arx uninstall` a medias, lo que queda es la huella que impide una primera vez libre: no
+  # se borra. Se dice cómo acabar
+  if [ -e /var/lib/arx/uninstall-unfinished ]; then
+    echo "arx: an uninstall of Arx did not finish: /etc/arx and /var/lib/arx are kept. To finish it, install Arx again and run:  sudo arx uninstall  then  sudo apt purge arx" >&2
+  else
+    rm -rf /etc/arx /var/lib/arx /run/arx
+  fi
   if head -n 1 /etc/apt/sources.list.d/arx.sources 2>/dev/null | grep -q '^# Arx: signed repository'; then
     rm -f /etc/apt/sources.list.d/arx.sources /usr/share/keyrings/arx-archive-keyring.gpg
   fi

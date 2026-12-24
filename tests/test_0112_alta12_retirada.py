@@ -192,6 +192,28 @@ class Uninstalling(_WithTPM, _Gate):
             self.assertEqual(self.fresh(), [])
         self.assertGreater(k, 3)
 
+    def test_repeated_after_a_cut_nothing_is_left(self):
+        """Cortado a mitad del borrado, `sudo arx uninstall` otra vez lo acaba: ni la marca queda."""
+        self.k.permits["remove"] = _permit()
+        real, n = os.unlink, [0]
+
+        def third_fails(path, *a, **kw):
+            n[0] += 1
+            if n[0] == 3:
+                raise OSError(5, "Input/output error")
+            return real(path, *a, **kw)
+        with mock.patch.object(uninstall.os, "unlink", third_fails):
+            rc, out = self.run_it()
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(os.path.exists(os.path.join(os.environ["ARX_STATE_DIR"], uninstall.UNFINISHED_MARK)))
+        self.assertIn("uninstall_unfinished", accounts.governed_traces(scope="install"))
+        rc, out = self.run_it()                                              # otra vez: ya sin cuentas, sin permiso
+        self.assertEqual(rc, 0, out)
+        for d in (os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"]):
+            self.assertFalse(os.path.exists(d), d)
+        self.assertEqual((self.fs.sets, self.tpm.nv), ({}, {}))
+        self.assertEqual(self.fresh(), [])
+
     def test_without_accounts_no_permit_is_asked_and_root_is_who_did_it(self):
         self._services_stop()
         os.unlink(config.config_dir() / "accounts.json")

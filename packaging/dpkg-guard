@@ -48,13 +48,18 @@ done
 [ -n "$args" ] || exit 0
 
 # alta12: `apt purge arx` (dpkg --purge): antes que nada, Arx quita lo que guarda, en orden (arx uninstall: el permiso,
-# el registro sellado cerrado, los servicios, el estado, los conjuntos fijados y el contador del TPM, lo último). Solo
-# «negado» (3) aborta; un corte a medias deja el contador, y una instalación nueva lo ve.
+# el registro sellado cerrado, los servicios, el estado, los conjuntos fijados y el contador del TPM, lo último). Si no
+# termina (negado, un paso que falla, el tope), el purge no sigue y Arx queda instalado: se repite. El tope deja tiempo
+# a un TPM lento. Con un Arx que no arranca: apt remove arx primero (sin Arx, este gancho no estorba).
+UNINSTALL_TIMEOUT=600
 if [ "${DPKG_HOOK_ACTION:-}" = purge ]; then
   if printf '%s\n' "$args" | grep -qE '^arx(:[a-z0-9]+)?$'; then
-    U=""; command -v timeout >/dev/null 2>&1 && U="timeout -k 5 120"
+    U=""; command -v timeout >/dev/null 2>&1 && U="timeout -k 10 $UNINSTALL_TIMEOUT"
     rc=0; $U /usr/bin/arx uninstall --package || rc=$?
-    [ "$rc" = 3 ] && exit 1
+    if [ "$rc" != 0 ]; then
+      echo "arx: arx uninstall did not finish (exit $rc): nothing was purged and Arx stays installed. Fix what it said and repeat:  sudo apt purge arx   (if Arx does not start at all:  sudo apt remove arx  and then  sudo apt purge arx)" >&2
+      exit 1
+    fi
   fi
   exit 0
 fi
