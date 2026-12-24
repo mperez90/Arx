@@ -163,6 +163,26 @@ class Insist:
                 self.seen.pop(k, None)
         return len(q) >= self.n
 
+    def later(self, pid: int, fn) -> None:
+        """La vuelta que la insistencia aplazó, a BACK_EVERY_S (una por proceso a la vez)."""
+        import threading
+        timers = self.__dict__.setdefault("timers", {})
+        t = timers.get(pid)
+        if t is not None and t.is_alive():
+            return
+
+        def run():
+            timers.pop(pid, None)
+            try:
+                fn()
+            except Exception as _err:  # noqa: BLE001 - la vuelta aplazada nunca tumba a nadie
+                from arx.modules import vitals
+                vitals.swallowed("cgmoves.Insist.later.run", _err)
+        t = threading.Timer(BACK_EVERY_S, run)
+        t.daemon = True
+        timers[pid] = t
+        t.start()
+
     def may_return(self, pid: int, now: float, insisting: bool) -> bool:
         """Sin insistencia, siempre; con ella, una vez por BACK_EVERY_S (lo que quede fuera lo devuelve el repaso de la
         vuelta siguiente)."""

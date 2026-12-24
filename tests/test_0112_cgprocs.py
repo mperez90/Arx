@@ -238,6 +238,22 @@ class ItGoesBack(_Units):
         f = selfprotect.findings([got[-3]])[0]
         self.assertEqual(f["target"]["pid"], ROOTSH)
 
+    def test_what_insistence_held_back_returns_without_another_event(self):
+        self.cg[GATE] = "/evil"
+        calls = []
+        ins = cgmoves.Insist()
+
+        def mover(pid, unit):
+            calls.append(pid)
+            return None
+        with mock.patch.object(cgmoves, "BACK_EVERY_S", 0.05):
+            for _ in range(cgmoves.INSIST_N + 1):
+                selfprotect.cg_moved_back(self.ev(), mover, ins)
+            n = len(calls)
+            import time as _t
+            _t.sleep(0.3)
+        self.assertEqual(len(calls), n + 1)                           # la aplazada, sola
+
     def test_without_a_mover_or_when_it_fails(self):
         self.cg[GATE] = "/evil"
         got = selfprotect.cg_moved_back(self.ev(), None, cgmoves.Insist())
@@ -313,6 +329,20 @@ class TheGuardsSide(_Units):
             got = selfprotect.guard_cgmoves()
         self.assertEqual(watched, [{GATE: bpflsm.ROLE_GATE}])
         self.assertEqual([(e["action"], e["back"], e["missed"]) for e in got], [("self_cgroup_moved", True, True)])
+
+    def test_the_guard_moves_the_one_it_checked_without_asking_systemd(self):
+        saved = dict(selfprotect._guard_cgmv)
+        self.addCleanup(selfprotect._guard_cgmv.update, saved)
+        moved = []
+        selfprotect._guard_cgmv.update(procs=SimpleNamespace(move=lambda rel, pid: moved.append(pid)),
+                                       checked={GATE: ("arx-gate.service", 77)})
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 77)), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit: self.fail("sin D-Bus en el suceso")):
+            self.assertIsNone(selfprotect._guard_move_back(GATE, "arx-gate.service"))
+        self.assertEqual(moved, [GATE])
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 78)), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit: None):
+            self.assertEqual(selfprotect._guard_move_back(GATE, "arx-gate.service"), "not a checked Arx process")
 
     def test_the_guard_only_moves_the_checked_main(self):
         saved = dict(selfprotect._guard_cgmv)

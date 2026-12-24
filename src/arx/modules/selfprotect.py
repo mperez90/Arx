@@ -1765,6 +1765,9 @@ class _NoInsist:
     def may_return(self, pid, now, insisting) -> bool:
         return True
 
+    def later(self, pid, fn) -> None:
+        return None
+
 
 def cg_moved_back(ev: dict, mover, insist) -> dict | None:
     """cgprocs (a), en el gate y en el guardián: el suceso de un proceso de Arx movido de cgroup. Si sigue fuera de su
@@ -1787,6 +1790,9 @@ def cg_moved_back(ev: dict, mover, insist) -> dict | None:
     elif insist.may_return(pid, now, insisting):
         why = mover(pid, unit)
         back = why is None
+    else:
+        # con insistencia, en cuanto se pueda (no hace falta otro suceso para volver)
+        insist.later(pid, lambda: cg_moved_back({**ev, "at_ns": 0}, mover, insist))
     ms = round((cgmoves.now_ns() - int(ev["at_ns"])) / 1e6, 1) if back and ev.get("at_ns") else None
     by = ev.get("by")
     return {"at": time.time(), "action": "self_cgroup_moved", "unit": unit, "pid": pid, "to": cg, "by": by,
@@ -2311,11 +2317,15 @@ def guard_cgmoves(sync: bool = True, repass: bool = False) -> list[dict]:
             main = _main_pid(unit)
             if main is not None and is_arx(main):
                 watched[main] = role
+                st = _stat(main)
+                if st:      # comprobado en este barrido: el hilo del suceso lo devuelve sin preguntar a nadie
+                    g.setdefault("checked", {})[main] = (unit, st[1])
                 got = cg_moved_back({"role": role, "pid": main, "by": 0, "comm": "?", "at_ns": 0},
                                     _guard_move_back, g["insist"] or cgmoves.Insist())
                 if got is not None:
                     with g["lock"]:
                         g["events"].append({**got, "missed": True})
+        g["checked"] = {p: v for p, v in (g.get("checked") or {}).items() if p in watched}
         if g["moves"] is not None:
             with contextlib.suppress(OSError):
                 g["moves"].watch(watched)
@@ -2336,7 +2346,11 @@ def _guard_move_back(pid: int, unit: str) -> str | None:
     procs = _guard_cgmv.get("procs")
     if procs is None:
         return _guard_cgmv.get("why") or "no view of the cgroup tree"
-    if pid != _main_pid(unit) or not is_arx(pid):
+    # el comprobado en el último barrido (el mismo proceso: su comienzo), sin D-Bus en el camino del suceso; si no,
+    # como siempre
+    known = (_guard_cgmv.get("checked") or {}).get(pid)
+    st = _stat(pid) if known else None
+    if not (known and known[0] == unit and st and st[1] == known[1]) and (pid != _main_pid(unit) or not is_arx(pid)):
         return "not a checked Arx process"
     try:
         procs.move(f"{os.path.relpath(CGROUP, CGROUP_ROOT)}/{unit}", pid)
