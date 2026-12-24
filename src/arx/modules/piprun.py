@@ -94,7 +94,7 @@ def program(off: dict, seen_fd: int) -> bytes:
 
 def start() -> bool:
     """Carga el programa, si no lo está. Si este núcleo no lo acepta, se vuelve a probar en unas cuantas vueltas."""
-    from arx.modules import bpflsm as b, kshield
+    from arx.modules import bpflsm as b, kshield, selfprotect
     if _kernel["mode"] == "on":
         return True
     if _kernel["tries"] >= TRIES:
@@ -107,9 +107,10 @@ def start() -> bool:
         off = offsets()
         if off is None:
             raise OSError("BTF")
-        fds["seen"] = b.map_create(4, VALUE, SEEN_MAX, b"arx_py_exec", LRU_HASH)
-        fds["prog"] = kshield._raw_load(program(off, fds["seen"]), b"arx_py_exec")
-        fds["link"] = kshield._raw_attach(fds["prog"], "sched_process_exec")
+        with selfprotect.creating_bpf():
+            fds["seen"] = b.map_create(4, VALUE, SEEN_MAX, b"arx_py_exec", LRU_HASH)
+            fds["prog"] = kshield._raw_load(program(off, fds["seen"]), b"arx_py_exec")
+            fds["link"] = kshield._raw_attach(fds["prog"], "sched_process_exec")
     except (OSError, ValueError, struct.error) as e:
         for fd in fds.values():
             os.close(fd)
