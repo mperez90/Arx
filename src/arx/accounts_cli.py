@@ -33,7 +33,7 @@ def _say_strict() -> None:
         st = selfprotect.ask_gate({"op": "status"}, timeout=3.0) or {}
     except Exception:  # noqa: BLE001 - sin gate, nada que decir
         return
-    if st.get("config_strict"):
+    if st.get("config_unknown"):
         print("⚠ " + tr("Arx's configuration is {note}", note=selfprotect.strict_note()))
 
 

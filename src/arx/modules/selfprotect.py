@@ -7020,7 +7020,7 @@ class Keeper:
                      if self.sec is not None and isinstance(getattr(self.sec, "unheld", None), dict) else None,
                      "totp_sealed": getattr(self, "_totp_key", None) is not None, "memory_locked": _memory["locked"],
                      "totp_tpm": _tpm_present(), "totp_key_why": _totp_key_unanswered.get("why"),
-                     "config_strict": _unknown((getattr(self, "files", None) or {}).get("config")),
+                     "config_unknown": _unknown((getattr(self, "files", None) or {}).get("config")),
                      "files": _files_print(self.files), "auth": self._auth_summary(),
                      # revisión R2 de rendimiento3: quién exime memory.max y pids.max de los slices (kubelet con
                      # cgroupfs), de la configuración buena y lo que ve el gate; el guardián lo toma de aquí
@@ -13106,7 +13106,7 @@ def run(args) -> int:
                              "written unencrypted, and the gate tries again by itself"))
                 else:
                     print(tr("  on disk        not encrypted (no TPM2 here)"))
-                if gst.get("config_strict"):
+                if gst.get("config_unknown"):
                     print(tr("  config         {note}", note=strict_note()))
                 print(tr("  gate memory    locked (never written to swap)") if gst.get("memory_locked") else
                       tr("  gate memory    not locked"))
