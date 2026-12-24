@@ -61,6 +61,11 @@ class ThePlacesOfArx(_Gate):
 class RemovingThroughTheGate(_Gate):
     def setUp(self):
         super().setUp()
+        # el nacimiento de los pids de la prueba, el mismo al dar el pase y al comprobarlo
+        real, born = selfprotect._stat, {CLI: (1, 777), GUARD: (1, 555)}
+        p = mock.patch.object(selfprotect, "_stat", lambda pid: born.get(pid) or real(pid))
+        p.start()
+        self.addCleanup(p.stop)
         self.f = Path(os.path.realpath(config.config_dir())) / "sigma" / "regla.yml"
         self.f.parent.mkdir()
         self.f.write_text("x")
@@ -72,9 +77,7 @@ class RemovingThroughTheGate(_Gate):
         return self.k
 
     def ask_remove(self, path, what="unlink", grant=None, pid=CLI):
-        born = {CLI: 777, GUARD: 555}
-        with mock.patch.object(selfprotect, "_stat", lambda p: (1, born[p]) if p in born else None), \
-                mock.patch.object(bpflsm, "kernel_dev_of", lambda fd, *a, **k: 42), \
+        with mock.patch.object(bpflsm, "kernel_dev_of", lambda fd, *a, **k: 42), \
                 mock.patch.object(self, "pid", pid):
             return self.ask({"op": "tree_remove", "what": what, "path": str(path), "grant": grant})
 

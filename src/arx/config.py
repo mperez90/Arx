@@ -486,10 +486,11 @@ def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
 
 def _leave_marker(ev: dict) -> None:
     """La CLI no vive para avisar: deja el evento en el directorio de estado; el guardián lo recoge."""
+    from arx.modules import treeops
     try:
         sdir = state_dir()
         name = f"{CORRUPT_MARKER_PREFIX}{int(ev['at'] * 1000)}-{secrets.token_hex(3)}.json"
-        tmp = sdir / f".{name}.tmp"
+        tmp = treeops.temp_for(sdir / name, f".{name}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(ev, f)
@@ -1971,8 +1972,12 @@ def _fsync_dir(directory: Path) -> None:
 
 def _keep_backup(path: Path) -> None:
     """La versión que se va a sustituir queda como `<fichero>.bak` (un enlace al mismo inodo: sin copiar datos). Si el
-    fichero no existe o el sistema de ficheros no admite enlaces, no hay copia."""
+    fichero no existe o el sistema de ficheros no admite enlaces, no hay copia. En un árbol de Arx, una copia nacida en
+    su .arx-tmp (a .arx-tmp no entra nada por un enlace: lo que se borra ahí solo puede ser un temporal)."""
     from arx.modules import treeops
+    if treeops.tmp_dir(path) is not None:
+        _copy_backup(path)
+        return
     tmp = path.with_name(f".{path.name}.bak.{os.getpid()}.{secrets.token_hex(4)}")
     try:
         os.link(path, tmp, follow_symlinks=False)
@@ -2559,7 +2564,7 @@ def _copy_backup(path: Path) -> None:
     try:
         raw = Path(path).read_bytes()
         bak = Path(path).with_name(Path(path).name + ".bak")
-        tmp = bak.with_name(f".{bak.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        tmp = treeops.temp_for(bak, f".{bak.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(fd, "wb") as f:

@@ -273,7 +273,7 @@ def _write(path: str, text: str) -> None:
     import os
     import tempfile
     d = os.path.dirname(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(prefix=".arx-public-", dir=d)
+    fd, tmp = tempfile.mkstemp(prefix=".arx-public-", dir=treeops.tmp_dir(path) or d)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)

@@ -29,6 +29,7 @@ import json
 import os
 import re
 from arx.textio import textlines, textread
+from arx.modules import treeops
 
 NAMESPACE = "arx-release"
 CTX = "arx-release-v1"
@@ -178,7 +179,7 @@ def _write_copy(text: str) -> None:
             _unsaid_copy["text"] = text
             return
         _unsaid_copy.update(text=None, prev=None)
-        tmp = p.with_suffix(".tmp")
+        tmp = treeops.temp_for(p, f".{p.name}.{os.getpid()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="ascii") as f:
             f.write(text)

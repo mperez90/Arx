@@ -459,7 +459,7 @@ def _write_keyring(ring: dict) -> str:
     if old_mode == "tpm2" and _keys_mode(blob) != "tpm2":
         raise OSError("the TPM did not seal the canary key: the sealed one stays")
     path = str(_keys_path())
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp = str(treeops.temp_for(path, f"{os.path.basename(path)}.{os.getpid()}.{threading.get_ident()}.tmp"))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         with os.fdopen(fd, "wb") as f:

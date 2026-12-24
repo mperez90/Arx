@@ -704,7 +704,7 @@ def download(urls: list[str], filename: str, want_sha: str, want_size: int, dest
         url = base.rstrip("/") + "/" + filename.lstrip("/")
         if not url.startswith(("http://", "https://")):
             continue
-        tmp = dest + ".part"
+        tmp = str(treeops.temp_for(dest, f"{os.path.basename(dest)}.{os.getpid()}.part"))
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Arx"})
             with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_S) as r, \

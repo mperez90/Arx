@@ -2844,7 +2844,7 @@ def follow_health(now: float | None = None, wall: float | None = None) -> dict:
 def _write_text_atomic(path, text: str) -> None:
     """Como config.write_json, para un texto (el cursor del journal): nombre de temporal único, 0600, fsync, rename."""
     path = Path(path)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    tmp = treeops.temp_for(path, f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:

@@ -100,7 +100,7 @@ def migrate_one(p: Path) -> dict | None:
         return {"path": str(p), "done": False, "why": why}
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     aside = p.with_name(f"{p.name}.pre-0.1.2-{stamp}")
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.migrate.tmp")
+    tmp = treeops.temp_for(p, f".{p.name}.{os.getpid()}.migrate.tmp")   # árboles de Arx: en su .arx-tmp
     try:
         os.link(p, aside)          # el original, tal cual (mismo inodo, mismos permisos)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), st.st_mode & 0o777)
@@ -220,7 +220,7 @@ def _write_mark() -> None:
     try:
         sdir = config.state_dir()
         if sdir.is_dir():
-            tmp = sdir / f".{MARK}.{os.getpid()}.tmp"
+            tmp = treeops.temp_for(_mark_path(), f".{MARK}.{os.getpid()}.tmp")
             tmp.write_text(__version__ + "\n")
             os.replace(tmp, _mark_path())
     except OSError:

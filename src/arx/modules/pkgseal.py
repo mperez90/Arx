@@ -455,7 +455,7 @@ def _keep_keys(files: list[str], extra: list[bytes] | None = None) -> None:
             pass
         if not _may_write("pkgseal-keys", digest):
             return
-        tmp = p.with_suffix(".tmp")
+        tmp = treeops.temp_for(p, f".{p.name}.{os.getpid()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)

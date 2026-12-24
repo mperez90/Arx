@@ -120,7 +120,7 @@ def _fetch(url: str, dest, etag_key: str, state: dict, max_bytes: int = ZIP_MAX)
         req.add_header("If-Modified-Since", old["modified"])
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
-            tmp = f"{dest}.part"
+            tmp = str(treeops.temp_for(dest, f"{os.path.basename(dest)}.{os.getpid()}.part"))
             n = 0
             with open(tmp, "wb") as f:
                 while chunk := r.read(1 << 20):
@@ -255,7 +255,7 @@ def _ingest(db: sqlite3.Connection, entry: dict, eco: str) -> None:
 
 def build_index(zip_path: str, db_path: str, eco: str) -> int:
     """Del `all.zip` a un índice nuevo (en un fichero aparte que sustituye al anterior)."""
-    tmp = f"{db_path}.new"
+    tmp = str(treeops.temp_for(db_path, f"{os.path.basename(db_path)}.{os.getpid()}.new"))
     try:
         treeops.remove(tmp, missing_ok=False)
     except FileNotFoundError:
@@ -326,7 +326,7 @@ def build_oval(path: str, db_path: str) -> int:
             elif tag == "constant_variable":
                 variables[el.get("id")] = [(v.text or "").strip() for v in el if local(v.tag) == "value"]
                 el.clear()
-    tmp = f"{db_path}.new"
+    tmp = str(treeops.temp_for(db_path, f"{os.path.basename(db_path)}.{os.getpid()}.new"))
     try:
         treeops.remove(tmp, missing_ok=False)
     except FileNotFoundError:
@@ -664,7 +664,7 @@ def _finish(d, db_path: str, eco: dict, st: dict, now: float) -> dict:
               "kev": sum(1 for v in found if v["kev"]), "exposed": sum(1 for v in found if v["exposed"]),
               "fixable": sum(1 for v in found if v["fixed"]), "installable": sum(1 for v in found if v["installable"]),
               "items": found[:2000]}
-    tmp = d / "report.json.tmp"
+    tmp = treeops.temp_for(d / "report.json", f"report.json.{os.getpid()}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(report, f)
     os.replace(tmp, d / "report.json")
