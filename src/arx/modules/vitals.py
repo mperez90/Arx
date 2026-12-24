@@ -236,8 +236,8 @@ def swallowed(where: str, error: BaseException) -> None:
     (un proceso que terminó, un fichero que se movió) es lo esperable al leer /proc o el disco; un TypeError, un
     KeyError o un AttributeError es un error del código que, apartado, no se veía. Sin cerrojo: se llama también desde
     manejadores de señal y en el camino de cada evento del gate."""
-    if isinstance(error, OSError):
-        return
+    if isinstance(error, OSError) or getattr(type(error), "expected", False) is True:
+        return             # lo del sistema, o una situación conocida que quien la tiene ya reintenta y dice (SealUnavailable)
     _count_silenced(where, error)
 
 

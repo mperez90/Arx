@@ -447,7 +447,8 @@ class SetNotArx(unittest.TestCase):
                 mock.patch.object(selfprotect, "_guarded_idents", idents), \
                 mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0: keys), \
                 mock.patch.object(selfprotect.os, "open", open_), \
-                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect, "_set_shape_why", lambda path, who_ino=None: None):   # pinroot: aparte
             return selfprotect.set_not_arx(SET, registered)
 
     def test_a_real_set_before_and_after(self):
@@ -2268,13 +2269,36 @@ class N5OnlyTheRecordedSetFromTheRelay(unittest.TestCase):
     def test_the_gate_records_its_set(self):
         k = self.keeper()
         k.sec = mock.Mock(path=SET, pinned=True)
-        saved = []
-        k._persist_auth = lambda now=False: saved.append(dict(k.auth["set"]))
+        saved, disk = [], {}
+        k._persist_auth = lambda now=False: saved.append(dict(k.auth["set"])) or disk.update(rec=dict(k.auth["set"]))
         with mock.patch.object(selfprotect, "set_ids", lambda path: {"who": 5}), \
+                mock.patch.object(selfprotect, "gate_record", lambda: disk.get("rec")), \
                 mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
             k._record_set()
             k._record_set()
         self.assertEqual(saved, [{"name": "arx-sec-77", "ids": {"who": 5}, "boot": "b1"}])
+
+    def test_what_did_not_reach_the_disk_is_tried_again_and_not_at_every_pass(self):
+        k = self.keeper()
+        k.sec = mock.Mock(path=SET, pinned=True)
+        saved, disk, clock = [], {}, [1000.0]
+        k._persist_auth = lambda now=False: saved.append(1)
+        with mock.patch.object(selfprotect, "set_ids", lambda path: {"who": 5}), \
+                mock.patch.object(selfprotect, "gate_record", lambda: disk.get("rec")), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
+            k._record_set()
+            self.assertEqual(len(saved), 1, "anotado en memoria; el disco no lo tiene")
+            k._record_set()
+            self.assertEqual(len(saved), 2, "otra vez, en la vuelta siguiente")
+            k._record_set()
+            self.assertEqual(len(saved), 2, "y no en cada vuelta: espera RECORD_RETRY_S")
+            clock[0] += selfprotect.RECORD_RETRY_S + 1
+            disk["rec"] = {"name": "arx-sec-77", "ids": {"who": 5}, "boot": "b1"}
+            k._record_set()
+            self.assertEqual(len(saved), 2, "ya en el disco: nada más")
+            k._record_set()
+        self.assertEqual(len(saved), 2)
 
 
 class ProbesAreNotAttempts(unittest.TestCase):
@@ -2420,7 +2444,8 @@ class RevGatepin8(unittest.TestCase):
         k = _Maps()
         k.update(7, struct.pack("<I", 0), struct.pack("<I", occ_value))
         g = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)
-        g.path, g.files, g.fds = SET, set(), {"files": 4, "occupied": 7, "who": 3}
+        g.path, g.files, g.fds = SET, set(), {"files": 4, "occupied": 7, "who": 3, "ids": 6}
+        g.ids, g.who = {}, set()
         with mock.patch.object(bpflsm, "_elem", lambda cmd, fd, key, value=None, flags=0: k.m.get(fd, {}).get(key)):
             val = bpflsm._elem(bpflsm.BPF_MAP_LOOKUP_ELEM, 7, struct.pack("<I", 0), bytes(4))
         g.schema = struct.unpack("<I", val)[0] if val else 1
@@ -2441,7 +2466,7 @@ class RevGatepin8(unittest.TestCase):
         g, k = self.adopted(1)
         g.files = {(8, 77, 0)}
         k.update(4, bpflsm.file_key(8, 77, 0), b"\1\0\0\0")
-        pinned, order = [], []
+        pinned, order, made = [], [], []
         with mock.patch.object(bpflsm, "map_update", lambda fd, key, val: (order.append(("upd", fd)), k.update(fd, key, val))), \
                 mock.patch.object(bpflsm, "map_delete", k.delete), \
                 mock.patch("builtins.open", mock.mock_open(read_data=b"")), \
@@ -2453,14 +2478,24 @@ class RevGatepin8(unittest.TestCase):
                 mock.patch.object(bpflsm.os, "unlink", lambda p: None), \
                 mock.patch.object(bpflsm.os, "replace", lambda a, b: (order.append(("replace", os.path.basename(b))))), \
                 mock.patch.object(bpflsm.os, "close", lambda fd: None), \
+                mock.patch.object(bpflsm, "map_create", lambda *a, **kw: 60 + len(made)), \
+                mock.patch.object(bpflsm, "map_info", lambda fd: made.append(fd) or {"id": 900 + fd}), \
+                mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0: {}), \
                 mock.patch.object(bpflsm, "SEC_PROGRAMS", [(h, l, (lambda off, m: b""), b"x")
                                                            for h, l, _b, _n in bpflsm.SEC_PROGRAMS]):
             g.files = {(8, 77, 0)}
             self.assertTrue(g.upgrade_programs())
+        # pinroot: un conjunto de antes recibe `lead` y `gone` (sus ids en «ids» antes de fijarlos) antes de los programas
+        self.assertEqual(sorted(os.path.basename(p) for p in pinned if os.path.basename(p) in ("lead", "gone")),
+                         ["gone", "lead"])
+        self.assertEqual(struct.unpack("<I", k.m[6][struct.pack("<I", g.ids["gone"])])[0], bpflsm.IDS_ANY_FD)
+        self.assertEqual(struct.unpack("<I", k.m[6][struct.pack("<I", g.ids["lead"])])[0], 1)
+        self.assertLess(order.index(("upd", 6)), order.index("attach"))
         self.assertEqual(g.schema, bpflsm.SET_SCHEMA)
         self.assertEqual(struct.unpack("<I", k.m[7][struct.pack("<I", 0)])[0], bpflsm.SET_SCHEMA)
         first_replace = next(i for i, o in enumerate(order) if isinstance(o, tuple) and o[0] == "replace")
-        self.assertTrue(all(o == "attach" for o in order[:first_replace]), "todos enganchados antes de sustituir")
+        self.assertTrue(all(o == "attach" for o in order[:first_replace] if not (isinstance(o, tuple) and o[0] == "upd")),
+                        "todos enganchados antes de sustituir")   # (las escrituras de ensure_maps van antes, pinroot)
         # n4 (rev-gatepin9): los nueve, no uno: ningún enlace se sustituye hasta que todos los nuevos están enganchados
         self.assertEqual(order[:first_replace].count("attach"), len(bpflsm.SEC_PROGRAMS))
         replaced = [o[1] for o in order if isinstance(o, tuple) and o[0] == "replace"]
@@ -2602,7 +2637,11 @@ class RevGatepin8(unittest.TestCase):
         k._me = lambda: (1, 2)
         k.creating = lambda: contextlib.nullcontext()
         k._load_held = lambda: None
-        k._record_set = lambda: None
+        k._record_set = lambda sec=None: True
+        k._record_intent = lambda name: True
+        k._intent_for_wait = lambda: None
+        k._mark_made = lambda sec: None
+        k.auth = getattr(k, "auth", None) or {}
         k._totp_guard_key = lambda: (*k.totp_inode, 77)
         k._extra_guard = lambda: set()          # sin tpm-auth.key en este disco de mentira
         made = []
@@ -2620,7 +2659,10 @@ class RevGatepin8(unittest.TestCase):
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: verdict), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
                 mock.patch.object(selfprotect, "_totp_ident", lambda: ident), \
-                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: made.append(me) or guard):
+                mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: None), \
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "arx" if verdict is None else "none"), \
+                mock.patch.object(bpflsm.SecretGuard, "create",
+                                  lambda me, pin=True, name=None: made.append(me) or guard):
             k._establish_secrets()
         return k, made
 
@@ -2641,8 +2683,16 @@ class RevGatepin8(unittest.TestCase):
         self.assertEqual(got[0]["sev"], "crit")
 
     def test_held_by_someone_alive_waits_without_events(self):
-        k, made = self.gate_with(None)
+        with mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None):
+            k, made = self.gate_with(None)
         self.assertEqual((made, k.events, k.sec_state), ([], [], "waiting"))
+
+    def test_held_alive_but_not_the_recorded_one_is_not_waited_for(self):
+        """P1 (rev-pinancla): quien lo sujeta se lee de su propio «who»; sin ser el anotado, no se espera y se dice."""
+        with mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: "not the recorded set"):
+            k, made = self.gate_with(None)
+        self.assertEqual((len(made), k.sec_state), (1, "kernel"))
+        self.assertEqual((k.events[0]["action"], k.events[0]["why"]), ("self_set_not_arx", "not the recorded set"))
 
 
 class N6TheRelayPassesItsCounters(unittest.TestCase):
