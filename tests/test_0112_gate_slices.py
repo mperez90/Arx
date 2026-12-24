@@ -116,11 +116,20 @@ class Base(unittest.TestCase):
     def as_pid(self, pid, cgroup):
         self.cg[f"/proc/{pid}/cgroup"] = f"0::/{cgroup}\n"
 
+    kept = {}
+
     def state(self, days, **apart):
-        config.write_json(gate._state_path(), {"apart": {"week": obstime.mark(-days * DAY), "done": days * DAY, **apart}})
+        self.kept = {"apart": {"week": obstime.mark(-days * DAY), "done": days * DAY, **apart}}
+
+    def loose(self):
+        return json.loads(json.dumps(self.kept))
+
+    def keep_loose(self, parts):
+        self.kept = parts
+        return True
 
     def saved(self):
-        return json.loads(Path(gate._state_path()).read_text())
+        return self.loose()
 
 
 class Who(Base):
@@ -170,6 +179,7 @@ class Learning(Base):
         libc = mock.Mock()
         with mock.patch.object(gate, "_libc", lambda: libc):
             g = gate.Gate(cfg or {}, mode=mode)
+        g.take_loose(self)                                                                     # lo sellado: test_0112_gate_sellado
         g.zones = {}
         g.tops = ["/tmp", "/srv/app"]
         self.answers = []
@@ -189,7 +199,7 @@ class Learning(Base):
         self.assertEqual(self.run_from(g, self.TOOL), (True, "learned"))
         self.assertEqual(self.run_from(g, self.TOOL), (True, None))                            # ya lo sabe
         self.assertEqual(self.run_from(g, self.TOOL, pid=2), (False, "denied"))                # el de siempre, como siempre
-        gate._save_status(g)
+        self.assertTrue(g.keep_loose())
         self.assertEqual((self.saved()["apart"]["habits"], self.saved()["apart"]["pending"]), ([[WEB, self.TOOL]], []))
         self.state(8, habits=self.saved()["apart"]["habits"])
         g = self.gate()
@@ -209,7 +219,7 @@ class Learning(Base):
             self.assertEqual(self.run_from(g, self.DROP), (True, "pending"))
         self.assertEqual((g.apart.habits, g.apart.pending), (set(), {(WEB, self.DROP)}))
         self.assertEqual((g.counts["would_deny"], g.counts["denied"]), (3, 0))
-        gate._save_status(g)
+        self.assertTrue(g.keep_loose())
         self.state(8, pending=self.saved()["apart"]["pending"])
         g = self.gate()
         self.assertEqual(self.run_from(g, self.DROP), (False, "denied"))
@@ -264,7 +274,7 @@ class Learning(Base):
         self.assertEqual((g.apart.habits, g.apart.pending, g.settler is first), ({(WEB, self.TOOL)}, {(WEB, self.DROP)}, True))
 
     def test_one_thread_notes_while_the_other_asks(self):
-        apart, w = gate.Apart(), {"kind": "service", "cgroup": WEB}
+        apart, w = gate.Apart({}), {"kind": "service", "cgroup": WEB}
         lock, touched = apart._lock, []
 
         class Held(dict):                                                                       # lo toca quien tiene el cerrojo
@@ -366,11 +376,11 @@ class Learning(Base):
         self.assertFalse(gate.Apart({"week": obstime.mark(-8 * DAY), "done": 0}).learning())
 
     def test_the_week_starts_once(self):
-        first = gate.Apart(None)
+        first = gate.Apart({})
         self.assertTrue(first.begins and first.learning())
         self.assertAlmostEqual(first.elapsed(), 0, delta=5)
         ahead = {"e": obstime.mark()["e"], "o": obstime.mark(DAY)["o"]}
-        for st in ({"week": ahead}, {"since": time.time() + DAY}, {"week": None, "habits": 3}, {"done": -1}, {"done": "x"},
+        for st in (None, [], {"over": True}, {"week": ahead}, {"since": time.time() + DAY}, {"week": None, "habits": 3}, {"done": -1}, {"done": "x"},
                    {"done": float("nan")}, {"done": True, "week": 7}, {"habits": [1, ["a"]], "pending": "x"}):
             a = gate.Apart(st)
             self.assertFalse(a.begins or a.learning(), st)
@@ -387,24 +397,31 @@ class Learning(Base):
 
     def test_the_beginning_is_written_at_once(self):
         g = self.gate()
-        gate._begin_week(g)
-        self.assertEqual(self.saved()["apart"]["done"], 0)
+        self.assertTrue(g.apart.begins and g.keep_loose())
+        self.assertLess(self.saved()["apart"]["done"], 5)
         self.assertAlmostEqual(obstime.elapsed(self.saved()["apart"]["week"]), 0, delta=60)
-        self.assertFalse(self.gate().apart.begins)                                             # el siguiente sigue la misma
-        with mock.patch.object(config, "write_json", side_effect=AssertionError("dos veces")):
-            gate._begin_week(g)
-        g.apart.begins = True
-        with mock.patch.object(config, "write_json", side_effect=OSError(28, "lleno")):
-            gate._begin_week(g)
-        self.assertTrue(g.apart.begins)                                                        # va con el estado, que lo reintenta
+        self.assertFalse(g.apart.begins)
+        again = self.gate()
+        self.assertTrue(again.apart.learning() and not again.apart.begins)                     # el siguiente sigue la misma
+        with mock.patch.object(self, "keep_loose", side_effect=AssertionError("dos veces"), create=True):
+            self.assertTrue(g.keep_loose())
+        g = self.gate()
+        g.apart.pending.add((WEB, "/tmp/z"))
+        with mock.patch.object(self, "keep_loose", lambda parts: False):
+            self.assertFalse(g.keep_loose())
+        self.assertEqual(self.saved()["apart"]["pending"], [])
         with mock.patch.object(config, "disk_resting", lambda: True), \
-                mock.patch.object(config, "write_json", side_effect=AssertionError("en reposo")):
-            gate._begin_week(g)
+                mock.patch.object(self, "keep_loose", side_effect=AssertionError("en reposo")):
+            self.assertFalse(g.keep_loose())
+        self.assertTrue(g.keep_loose())                                                        # y lo reintenta
+        self.assertEqual(self.saved()["apart"]["pending"], [[WEB, "/tmp/z"]])
 
     def test_the_service_writes_it_before_the_slow_part_of_its_start(self):
         import inspect
         src = inspect.getsource(gate.run_service)
-        self.assertLess(src.index("_begin_week(g)"), src.index("g.bpf_sync()"))
+        self.assertLess(src.index("keeper.sync()"), src.index("g.take_loose(keeper)"))
+        self.assertLess(src.index("g.take_loose(keeper)"), src.index("g.keep_loose()"))
+        self.assertLess(src.index("g.keep_loose()"), src.index("g.bpf_sync()"))
 
     def test_what_goes_of_the_week_is_saved_as_it_goes(self):
         a = gate.Apart({"done": 0})
@@ -418,7 +435,9 @@ class Learning(Base):
             gate._save_status(g)
         g.apart.pending.add((WEB, "/tmp/z"))
         gate._save_status(g)
-        self.assertEqual(self.saved()["apart"]["pending"], [[WEB, "/tmp/z"]])
+        shown = config.read_json(gate._state_path(), {})["learning"]                           # lo que enseña arx gate status
+        self.assertEqual((shown["pending"], shown["habits"]), ([[WEB, "/tmp/z"]], []))
+        self.assertAlmostEqual(shown["until"], time.time() + 7 * DAY, delta=60)
 
     def test_a_gate_that_only_observes_learns_nothing(self):
         g = self.gate("observe")
@@ -444,7 +463,7 @@ class Learning(Base):
         self.assertEqual((len(g.apart.pending), g.apart.habits), (3, {(API, self.TOOL)}))
         with mock.patch.object(gate, "APART_UNITS", 2):
             self.assertTrue(g.apart.note("/srv/x", {"kind": "service", "cgroup": "b.slice/b.service"})["full"])
-        self.assertTrue(gate.Apart().note("/srv/" + "x" * 600, {"kind": "service", "cgroup": WEB})["full"])
+        self.assertTrue(gate.Apart({}).note("/srv/" + "x" * 600, {"kind": "service", "cgroup": WEB})["full"])
 
     def test_one_alone_is_not_something_general(self):
         for obj, name, value in ((gate, "_uid", 0), (gate.actorkey, "loginuid", None)):   # servicios que corren como root
@@ -485,8 +504,9 @@ class Learning(Base):
 
     def test_the_kernel_program_waits_for_the_week_and_for_what_it_would_decide(self):
         running = [("system.slice/nginx.service", "nginx.service"), (WEB, "app.service"), ("b.slice/b.service", "b.service")]
-        a = gate.Apart()
+        a = gate.Apart({})
         self.assertEqual(a.held(running, ["/tmp"]), {WEB, "b.slice/b.service"})
+        self.assertEqual(gate.Apart().held(running, ["/tmp"]), set())
         a = gate.Apart({"done": 8 * DAY, "habits": [[WEB, "/run/user/0/x"]], "pending": [["b.slice/b.service", "/tmp/x"]]})
         self.assertEqual(a.held(running, ["/tmp", "/run/user/0"]), {WEB})
         for zones in ([], ["/tmp"], ["/run/us"]):
@@ -557,6 +577,7 @@ class Learning(Base):
         self.assertTrue(gate_cli._covered((WEB, "/tmp/x"), {"allow": [], "learned": {(WEB, "/tmp/x")}}))
 
     def status(self, allow=()):
+        gate._save_status(self.gate())
         said = []
         with mock.patch("builtins.print", lambda *a, **k: said.append(" ".join(map(str, a)))), \
                 mock.patch.object(gate, "settings", lambda cfg=None: {**SETTINGS, "mode": "prevent", "allow": list(allow)}):

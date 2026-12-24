@@ -3345,8 +3345,10 @@ denied within ten minutes, at least three of them exactly as their signed packag
 system account runs. You get a high finding with the services, the time it ends and the packages that had just changed. A
 service whose unit somebody created or changed in the last hour, and not its package, stays denied and makes the finding
 critical. When the hour ends the gate prevents again by itself and tells you what ran meanwhile, so that you can allow
-what they need for good (`sudo arx gate allow <path> --unit <unit>`). `sudo arx gate` lists the services it is only
-watching, and `sudo arx gate prevent` ends it at once. A known malicious hash never runs, not even then.
+what they need for good (`sudo arx gate allow <path> --unit <unit>`). A gate that restarts meanwhile prevents until the
+guard has said again whose each of those services is; after a reboot of the server it simply prevents. `sudo arx gate`
+lists the services it is only watching, and `sudo arx gate prevent` ends it at once. A known malicious hash never runs,
+not even then.
 
 Why it cannot hang your server: it **never marks system binaries** (an exec from `/usr/bin` never waits for Arx,
 whatever happens to the gate); it runs **without a CPU cap** and with the highest weight; and systemd watches it

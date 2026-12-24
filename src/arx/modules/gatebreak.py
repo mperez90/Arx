@@ -13,6 +13,9 @@ Entonces esos servicios, y los que cumplan lo mismo después, corren mirados y n
 resto del servidor sigue igual. Uno que alguien creó o cambió en la última hora, y no su paquete, sigue negado. Al acabar
 el gate vuelve a impedir solo, y lo dice. Un hash maligno no corre nunca.
 
+Un gate que se reinicia a mitad empieza impidiendo. Lo que guardó el de antes en su estado sellado, y es de este arranque del
+sistema, solo dice por quién volver a preguntar: cada unidad sigue mirada cuando el guardián contesta por ella.
+
 El gate (`Breaks`) lleva la cuenta y no lanza procesos; el guardián (`answer`) contesta de quién es cada unidad.
 """
 from __future__ import annotations
@@ -63,6 +66,7 @@ class Breaks:
         self._lock = threading.Lock()
         self._inbox: dict | None = None
         self._want, self._asked = False, -ASK_AGAIN_S
+        self._back: list[str] = []               # las que miraba el gate de antes, hasta que el guardián conteste por ellas
         d = st if isinstance(st, dict) else {}
         units = d.get("units")
         at = d.get("at") if isinstance(d.get("at"), (int, float)) else 0.0
@@ -70,7 +74,7 @@ class Breaks:
             known = [float(x) for x in (d.get("done"), obstime.elapsed(d.get("mark")))
                      if isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0]
             self._from, self.at = time.monotonic() - max(known, default=EASE_S), at
-            self._eased = {str(u): {} for u in units[:ASK_MAX * 4]}
+            self._back = [str(u) for u in units[:ASK_MAX * 4]]
             self.ran = {(str(r[0]), str(r[1])): int(r[2]) for r in (d.get("ran") or [])[:RAN_MAX]
                         if isinstance(r, list) and len(r) == 3 and type(r[2]) is int}
 
@@ -112,14 +116,14 @@ class Breaks:
         return {g: [u for u, at in r["units"].items() if now - at <= WINDOW_S] for g, r in self.seen.items()}
 
     def told(self, units, packages=()) -> None:
-        """Lo que dice el guardián de las unidades por las que se le preguntó."""
+        """Lo que dice el guardián de las unidades por las que se le preguntó; None, de la que no sabe."""
         if not isinstance(units, dict):
             return
-        said = {str(u)[:256]: {"clean": v.get("clean") is True, "touched": v.get("touched") is not False}
-                for u, v in list(units.items())[:ASK_MAX] if isinstance(v, dict)}
+        rows = [(str(u)[:256], v) for u, v in list(units.items())[:ASK_MAX]]
+        said = {u: {"clean": v.get("clean") is True, "touched": v.get("touched") is not False} for u, v in rows if isinstance(v, dict)}
         names = [str(p)[:100] for p in (packages if isinstance(packages, list) else [])[:50]]
         with self._lock:
-            self._inbox = {"units": said, "packages": names}
+            self._inbox = {"units": said, "about": {u for u, _ in rows}, "packages": names}
 
     # ── el bucle ──
     def settle(self, now: float | None = None) -> list[dict]:
@@ -129,22 +133,35 @@ class Breaks:
             said, self._inbox = self._inbox, None
         out = []
         if self._from is not None and now - self._from >= EASE_S:
-            out.append({"action": "break_over", "units": sorted(self._eased), "ran": self._ran()})
-            self._from, self._eased, self.ran = None, {}, {}
+            out.append({"action": "break_over", "units": self._all(), "ran": self._ran()})
+            self._from, self._eased, self._back, self.ran = None, {}, [], {}
             self.seen.clear()
             self._want = False
             return out
         if said is not None:
-            out += self._judge(now, said)
-        if self._want and now - self._asked >= ASK_AGAIN_S:
-            groups = self._window(now)
-            ask = [u for us in reversed(list(groups.values())) for u in us if u not in self._eased]
+            out += self._return(now, said) + self._judge(now, said)
+        if (self._want or self._back) and now - self._asked >= ASK_AGAIN_S:
+            groups = self._window(now) if self._want else {}
+            ask = [u for us in reversed(list(groups.values())) for u in us if u not in self._eased and u not in self._back]
             if not ask or (self._from is None and len(groups) < UNITS):
-                self._want = False               # la próxima negativa lo vuelve a mirar
-            else:
+                ask, self._want = [], False      # la próxima negativa lo vuelve a mirar
+            if ask := [*self._back, *ask][:ASK_MAX]:
                 self._asked = now
-                out.append({"action": "break_ask", "units": ask[:ASK_MAX]})
+                out.append({"action": "break_ask", "units": ask})
         return out
+
+    def _return(self, now: float, said: dict) -> list[dict]:
+        """Lo que contesta el guardián de las que miraba el gate de antes: siguen miradas las que hoy también lo estarían."""
+        verdicts, mine = said["units"], [u for u in self._back if u in said["about"]]
+        if not mine:
+            return []
+        self._back = [u for u in self._back if u not in mine]
+        if self._back:
+            self._asked = now - ASK_AGAIN_S      # las que no cabían en la pregunta, ya
+        let = {u: verdicts[u] for u in mine if u in verdicts and (verdicts[u]["clean"] or not verdicts[u]["touched"])}
+        self._eased = {**self._eased, **let}
+        return [{"action": "break_back", "units": sorted(let), "held": sorted(set(mine) - set(let)),
+                 "touched": sorted(u for u in mine if verdicts.get(u, {}).get("touched")), "until": round(self.until(now))}]
 
     def _judge(self, now: float, said: dict) -> list[dict]:
         verdicts, self._want = said["units"], False
@@ -179,18 +196,27 @@ class Breaks:
     def _ran(self) -> list[list]:
         return [[u, sh, n] for (u, sh), n in sorted(self.ran.items(), key=lambda kv: -kv[1])]
 
+    def _all(self) -> list[str]:
+        return sorted({*self._eased, *self._back})
+
     def stamp(self) -> tuple:
-        return self._from is not None, len(self._eased), len(self.ran), int((self._age() or 0) // 300)
+        """Cuándo hay algo que guardar (lo que va de la hora lo mide el reloj del estado del gate)."""
+        return self._from is not None, tuple(self._all()), tuple(sorted(self.units())), len(self.ran)
 
     def _age(self, now: float | None = None) -> float | None:
         return None if self._from is None else (time.monotonic() if now is None else now) - self._from
 
     def dump(self) -> dict:
-        """Para el estado del gate: uno que se reinicia a mitad sigue donde iba."""
+        """Para el estado sellado del gate: uno que se reinicia a mitad sabe por quién volver a preguntar."""
         age = self._age()
         if age is None:
             return {}
-        return {"units": sorted(self._eased), "at": self.at, "done": round(age), "mark": obstime.mark(-age), "ran": self._ran()}
+        return {"units": self._all(), "at": self.at, "done": round(age), "mark": obstime.mark(-age), "ran": self._ran()}
+
+    def shown(self) -> dict:
+        """Para `arx gate status`: a quién mira ahora y hasta cuándo. De aquí no se vuelve a leer para decidir."""
+        units = sorted(self.units())
+        return {"units": units, "until": round(self.until())} if units else {}
 
 
 # ── el guardián: de quién es cada unidad ─────────────────────────────────────
@@ -273,7 +299,8 @@ def answer(events: list[dict]) -> bool:
     except Exception as err:  # noqa: BLE001 - sin el registro de paquetes, se contesta igual
         vitals.swallowed("gatebreak.answer", err)
     try:
-        selfprotect.ask_gate({"op": "units_told", "units": judge(units), "packages": packages[:50]}, timeout=2.0)
+        said = judge(units)
+        selfprotect.ask_gate({"op": "units_told", "units": {u: said.get(u) for u in units}, "packages": packages[:50]}, timeout=2.0)
     except Exception as err:  # noqa: BLE001 - sin respuesta, esas unidades siguen negadas y el gate vuelve a preguntar
         vitals.swallowed("gatebreak.answer", err)
     return True
@@ -287,7 +314,7 @@ def _some(names: list, most: int = 6) -> str:
 
 
 def finding(e: dict) -> dict | None:
-    """El aviso de algo general que empieza, de quien se suma o de que ya acabó."""
+    """El aviso de algo general que empieza, de quien se suma, de que sigue tras reiniciarse el gate o de que ya acabó."""
     units = [str(u) for u in e.get("units") or []]
     out = {"kind": "gate_avalanche", "target": {"units": units[:50]}}
     if e.get("action") == "break_over":
@@ -302,18 +329,24 @@ def finding(e: dict) -> dict | None:
     touched, held = [str(u) for u in e.get("touched") or []], [str(u) for u in e.get("held") or []]
     packages = [str(p) for p in e.get("packages") or []]
     out["target"].update(packages=packages[:20], touched=touched[:20], held=held[:20], count=e.get("count"))
-    joined = e.get("action") == "break_join"
-    detail = tr("{units} needed it too: until {at} UTC the gate watches them instead of stopping them", units=_some(units), at=at) \
-        if joined else tr("several services of the system started to run programs from writable places at once: until {at} UTC the "
-                          "gate watches {units} instead of stopping them", units=_some(units), at=at)
-    if packages and not joined:
+    joined, back = e.get("action") == "break_join", e.get("action") == "break_back"
+    if back:
+        detail = tr("the gate restarted: until {at} UTC it goes on watching {units} instead of stopping them", units=_some(units),
+                    at=at) if units else tr("the gate restarted, and prevents again for what it was watching")
+    else:
+        detail = tr("{units} needed it too: until {at} UTC the gate watches them instead of stopping them", units=_some(units),
+                    at=at) if joined else \
+            tr("several services of the system started to run programs from writable places at once: until {at} UTC the "
+               "gate watches {units} instead of stopping them", units=_some(units), at=at)
+    if packages and not joined and not back:
         detail += tr(" · right after a change of packages: {names}", names=_some(packages, 5))
     if touched:
         detail += tr(" · changed less than an hour ago, and not by their package: {names}", names=_some(touched))
     if held:
         detail += tr(" · still stopped: {names}", names=_some(held))
-    return {**out, "sev": "crit" if touched else "low" if joined else "high",
-            "fp_key": ("gate|break|join|" if joined else "gate|break|") + ",".join(units)[:300], "detail": detail,
+    return {**out, "sev": "crit" if touched else "high",
+            "fp_key": ("gate|break|join|" if joined else "gate|break|back|" if back else "gate|break|") +
+            ",".join(units or held)[:300], "detail": detail,
             "why": tr("something general (an update, a setting) broke them. Everything else stays as it was, and at that time the "
                       "gate prevents again by itself. What they need for good: arx gate allow <path> --unit <unit>; to prevent "
                       "already: arx gate prevent")}

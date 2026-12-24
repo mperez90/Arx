@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import gatebreak, unitpath
+from arx.modules import unitpath
 from arx.redact import printable
 from arx.textio import textlines, textread
 
@@ -149,7 +149,7 @@ def run(args: argparse.Namespace) -> int:
         return gaterelay.run(args.relay_set, args.relay_digest,
                              [int(x) for x in str(args.relay_probes or "").split(",") if x.strip().isdigit()][:32])
     cfg = config.load_config() or {}
-    s = {**gate.settings(cfg), "learned": gate.Apart._rows(((config.read_json(gate._state_path(), {}) or {}).get("apart") or {})
+    s = {**gate.settings(cfg), "learned": gate.Apart._rows(((config.read_json(gate._state_path(), {}) or {}).get("learning") or {})
                                                            .get("habits"))}
     if cmd == "on":
         if s["mode"] != "off":
@@ -186,7 +186,7 @@ def run(args: argparse.Namespace) -> int:
         _set(mode="prevent")
         def asked(st: dict) -> None:
             st.pop("avalanche", None)
-            st.pop("breaks", None)
+            st.pop("watching", None)
             st["prevent_asked"] = time.time()
         if not gate._update_state(asked, wait=config.LOCK_WAIT_S):
             print(tr("⚠ The gate is in prevent mode in the configuration, but its state could not be updated (another "
@@ -309,10 +309,10 @@ def run(args: argparse.Namespace) -> int:
     st = gate.status()
     print(tr("\n▸ Arx: gate (prevention)"))
     print(tr("  mode           {req} (effective: {eff})", req=st["configured"], eff=st["effective"]))
-    if st["effective"] == "prevent" and \
-            (now := gatebreak.Breaks(st.get("breaks"), asked=st.get("prevent_asked"))).units():
+    now = st.get("watching") or {}
+    if st["effective"] == "prevent" and now.get("units") and (now.get("until") or 0) > time.time():
         print(tr("  ⚠ until {at} UTC it watches instead of stopping: {units} (arx gate log; arx gate prevent to stop them already)",
-                 at=datetime.fromtimestamp(now.until(), timezone.utc).strftime("%H:%M"), units=", ".join(sorted(now.units()))))
+                 at=datetime.fromtimestamp(now["until"], timezone.utc).strftime("%H:%M"), units=printable(", ".join(now["units"]))))
     if st.get("zones"):
         print(tr("  zones          {z}", z=", ".join(printable(z) for z in st["zones"])))
         print(tr("  directories    {n} marked one by one", n=st.get("dir_marks", 0)))
@@ -329,12 +329,12 @@ def run(args: argparse.Namespace) -> int:
                 print(tr("  pinned         no: {why}", why=printable(b["pin_why"])))
             if b.get("beat_why"):
                 print(tr("  heartbeat      not written: {why}", why=printable(b["beat_why"])))
-    week, wait = gate.Apart(st["apart"]) if st["configured"] == "prevent" and st.get("apart") else None, []
-    if week and week.learning():
-        wait = sorted(h for h in week.pending if not _covered(h, s))
-        day = datetime.fromtimestamp(week.until(), timezone.utc).date().isoformat()
+    week, wait = (st.get("learning") or {}) if st["configured"] == "prevent" else {}, []
+    if (week.get("until") or 0) > time.time():
+        wait = sorted(h for h in gate.Apart._rows(week.get("pending")) if not _covered(h, s))
+        day = datetime.fromtimestamp(week["until"], timezone.utc).date().isoformat()
         print(tr("  learning       until {date}, the services outside system.slice: {n} learned, {p} waiting for you", date=day,
-                 n=len(week.habits), p=len(wait)))
+                 n=len(week.get("habits") or []), p=len(wait)))
         if wait:
             print(tr("  waiting        they run until {date}; to keep them:", date=day))
             for unit, sh in wait[:10]:

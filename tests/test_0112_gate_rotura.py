@@ -190,21 +190,30 @@ class TheRule(Base):
         b.close(b.at + 1)
         self.assertEqual((b.units(), b.settle()[0]["action"]), (frozenset(), "break_over"))
 
-    def test_a_restart_goes_on_where_it_was(self):
+    def test_a_restart_knows_where_it_was(self):
+        """Lo que guarda y lo que toma el siguiente, que pregunta otra vez antes de mirar a nadie (test_0112_gate_sellado)."""
         b, _ = self.opened()
         b.note_ran("s0.service", "/tmp/x")
         kept = config.json.loads(config.json.dumps(b.dump()))
-        self.assertEqual(gatebreak.Breaks(kept).units(), b.units())
+
+        def goes_on(st, asked=None):
+            new = gatebreak.Breaks(st, asked=asked)
+            self.assertEqual(new.units(), frozenset())
+            got = new.settle()
+            return [e["action"] for e in got], sorted(got[0]["units"]) if got else []
+        self.assertEqual(goes_on(kept), (["break_ask"], UNITS[:4]))
         self.assertEqual(gatebreak.Breaks(kept).ran, b.ran)
-        self.assertEqual(gatebreak.Breaks(kept, asked=b.at + 1).units(), frozenset())
-        self.assertEqual(gatebreak.Breaks(kept, asked=b.at - 1).units(), b.units())
-        self.assertEqual(gatebreak.Breaks({**kept, "done": gatebreak.EASE_S + 1}).units(), frozenset())
+        self.assertEqual(gatebreak.Breaks(kept).dump()["units"], UNITS[:4])
+        self.assertEqual(goes_on(kept, asked=b.at + 1), ([], []))
+        self.assertEqual(goes_on(kept, asked=b.at - 1), (["break_ask"], UNITS[:4]))
+        over = (["break_over"], UNITS[:4])
+        self.assertEqual(goes_on({**kept, "done": gatebreak.EASE_S + 1}), over)
         with mock.patch.object(obstime, "elapsed", lambda m: gatebreak.EASE_S + 5.0):     # el tiempo parado también cuenta
-            self.assertEqual(gatebreak.Breaks(kept).units(), frozenset())
+            self.assertEqual(goes_on(kept), over)
         with mock.patch.object(obstime, "elapsed", lambda m: None):
-            self.assertEqual(gatebreak.Breaks({**kept, "done": None}).units(), frozenset())
+            self.assertEqual(goes_on({**kept, "done": None}), over)
         for bad in (None, [], {}, {"units": "x"}, {"units": []}):
-            self.assertEqual(gatebreak.Breaks(bad).units(), frozenset())
+            self.assertEqual(goes_on(bad), ([], []))
 
     def test_what_it_remembers_has_a_bound(self):
         b = gatebreak.Breaks()
@@ -316,22 +325,9 @@ class TheGate(Base):
         self.assertEqual(g.queue[0]["who"]["uid"], 0)
         self.assertNotIn("uid", g.queue[4]["who"])
 
-    def test_the_state_goes_with_the_gate_and_an_old_mark_goes_away(self):
-        config.write_json(gate._state_path(), {"avalanche": {"at": 1}, "breaks": self.opened()[0].dump()})
-        with mock.patch.object(gate, "_libc", lambda: None):
-            g = gate.Gate({}, mode="prevent")
-        self.assertEqual(g.breaks.units(), set(UNITS[:4]))
-        config.write_json(gate._state_path(), {"avalanche": {"at": 1}})
-        gate._save_status(g)
-        st = config.read_json(gate._state_path(), {})
-        self.assertEqual((st["breaks"]["units"], "avalanche" in st), (UNITS[:4], False))
-        config.write_json(gate._state_path(), {**st, "prevent_asked": time.time() + 5})
-        with mock.patch.object(gate, "_libc", lambda: None):
-            self.assertEqual(gate.Gate({}, mode="prevent").breaks.units(), frozenset())
-
     def test_a_person_ends_it_with_the_command(self):
         """`arx gate prevent` cuando ya impide: acaba en el acto, sin repasar lo que se observó."""
-        st = {"breaks": self.opened()[0].dump(), "avalanche": {"at": 1}, "otra": 1}
+        st = {"watching": self.opened()[0].shown(), "avalanche": {"at": 1}, "otra": 1}
         config.write_json(gate._state_path(), st)
         gate._append_events([{"at": time.time(), "path": "/tmp/x", "who": {"kind": "service", "unit": "s0.service"},
                               "action": "would_deny", "watched": True}])
@@ -386,7 +382,7 @@ class TheFindings(Base):
         self.assertIn("s0.service", f["detail"])
         self.assertEqual(response.classify(f)["tier"], 0)
         j = gatebreak.finding({**e, "action": "break_join", "units": ["s5.service"]})
-        self.assertEqual((j["sev"], "libc6" in j["detail"]), ("low", False))
+        self.assertEqual((j["sev"], "libc6" in j["detail"]), ("high", False))
         self.assertEqual(gatebreak.finding({**e, "action": "break_join", "touched": ["s5.service"]})["sev"], "crit")
         self.assertEqual(len({x["fp_key"] for x in (f, j, gatebreak.finding({**e, "action": "break_over"}))}), 3)
         many = gatebreak.finding({**e, "units": [f"u{i}.service" for i in range(30)]})

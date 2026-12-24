@@ -429,12 +429,14 @@ class Apart:
       · lo demás (algo de /tmp, de un directorio donde escribe el propio servicio): se avisa, y espera a que lo acepte una
         persona (`arx accept`, `arx gate allow`). Sin eso, después de la semana se niega.
 
+    Lo apuntado y lo que va de semana van en el estado sellado del gate (Keeper.loose): sin poder comprobarlo, la semana ya pasó.
+
     Un servicio es la ruta del cgroup de su unidad, y cada uno tiene su propio cupo (APART_EACH). Un gate que solo observa no
     aprende: sus costumbres las revisa quien pasa a impedir, como las demás. Un hash maligno no corre nunca."""
 
     def __init__(self, st: dict | None = None):
         d = st if isinstance(st, dict) else {}
-        self.begins = not d            # la semana empieza ahora
+        self.begins = st == {}         # la semana empieza ahora; sin saber nada (None), ya pasó
         # lo que va de semana: su marca y lo que se había cumplido al guardar, lo que más diga. Sin ninguna de las dos que
         # valga, ya pasó: solo empieza una vez
         known = [float(x) for x in (d.get("done"), obstime.elapsed(d.get("week")))
@@ -525,6 +527,11 @@ class Apart:
     def stamp(self) -> tuple:
         """Cuándo hay algo que guardar: lo apuntado, y cada cuatro horas de la semana, lo que va de ella."""
         return len(self.habits), len(self.pending), int(min(self.elapsed(), WEEK_S) // 14400)
+
+    def shown(self) -> dict:
+        """Para `arx gate status`: hasta cuándo aprende y qué lleva. De aquí no se vuelve a leer para decidir."""
+        d = self.dump()
+        return {"until": round(self.until()) if self.learning() else 0, "habits": d["habits"], "pending": d["pending"]}
 
     def dump(self) -> dict:
         done = self.elapsed()
@@ -971,10 +978,9 @@ class Gate:
         self.libc = _libc()
         self.cfg = cfg
         self.mode = mode or effective_mode(cfg)
-        kept = config.read_json(_state_path(), {}) or {}
-        self.apart = Apart(kept.get("apart"))
-        # algo general que rompió varios servicios a la vez, si nadie pidió impedir ya
-        self.breaks = gatebreak.Breaks(kept.get("breaks"), asked=kept.get("prevent_asked"))
+        # lo que el gate mira sin parar, y lo que aprendió: nada hasta que lo diga su estado sellado (take_loose)
+        self.apart, self.breaks, self.loose_from = Apart(), gatebreak.Breaks(), None
+        self._loose_sig = None
         self.load_policy()
         self.fd = -1
         self.zones: dict[int, dict] = {}          # st_dev → zona
@@ -1031,6 +1037,34 @@ class Gate:
         """La política de la configuración de ahora, con lo aprendido por el gate."""
         self.policy = Policy(self.cfg)
         self.policy.learned = self.apart.habits
+
+    def take_loose(self, keeper) -> None:
+        """La semana de los servicios de otros slices y lo que rompió varios a la vez, de donde los dejó el gate de antes: solo de
+        lo que la autoprotección comprobó. Mientras no pueda, el gate impide; lo vuelve a mirar entre exec y exec."""
+        if self.loose_from is not None or (kept := keeper.loose()) is None:
+            return
+        try:
+            asked = (config.read_json(_state_path(), {}) or {}).get("prevent_asked")     # solo puede acabar antes
+        except OSError as e:
+            asked = None
+            vitals.swallowed("gate.take_loose", e)
+        self.apart = Apart(kept.get("apart") if kept else {})
+        self.breaks = gatebreak.Breaks(kept.get("breaks"), asked=asked)
+        self.policy.learned = self.apart.habits
+        keeper.units_told = self.breaks.told
+        self.loose_from = keeper       # lo último: el escritor solo guarda lo que ya se tomó
+
+    def keep_loose(self) -> bool:
+        """Eso mismo, de vuelta a su estado sellado si cambió. True si no queda nada por guardar."""
+        if self.loose_from is None or config.disk_resting():
+            return False
+        sig = self.apart.stamp(), self.breaks.stamp()
+        if sig == self._loose_sig:
+            return True
+        if not self.loose_from.keep_loose({"apart": self.apart.dump(), "breaks": self.breaks.dump()}):
+            return False
+        self._loose_sig, self.apart.begins = sig, False
+        return True
 
     # backend bpf-lsm (experimental)
     def kernel_cgroups(self) -> set:
@@ -2579,27 +2613,17 @@ def _save_status(g: Gate) -> None:
                              "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
                              "refused": sorted(_refused_where)[:20]},
             "silenced": vitals.silenced_status(5)})
+        # para enseñarlo (arx gate status); lo que vale es lo sellado (Gate.keep_loose)
         if getattr(g, "apart", None) is not None:
-            st["apart"] = g.apart.dump()
+            st["learning"] = g.apart.shown()
         if getattr(g, "breaks", None) is not None:
-            st["breaks"] = g.breaks.dump()
-        st.pop("avalanche", None)        # de antes de la 0.1.2: un gate que se quedó observando vuelve a impedir
+            st["watching"] = g.breaks.shown()
+        for old in ("avalanche", "apart", "breaks"):     # de antes: ya no se lee
+            st.pop(old, None)
 
     if not _update_state(fill):
         return       # el cerrojo, ocupado: la vez siguiente (la firma no queda guardada)
     g._saved_sig = sig   # solo ya escrito: un estado que no cupo se reintenta (P4)
-
-
-def _begin_week(g: Gate) -> None:
-    """La semana de los servicios de otros slices, al disco en cuanto empieza: un gate que acabe pronto no la empieza otra vez.
-    Si ahora no se puede escribir, va con el estado, que lo reintenta."""
-    if not g.apart.begins or config.disk_resting():
-        return
-    try:
-        if _update_state(lambda st: st.__setitem__("apart", g.apart.dump())):
-            g.apart.begins = False
-    except OSError as e:
-        vitals.swallowed("gate._begin_week", e)
 
 
 SESSION_EXEC_GAP_S = 30.0
@@ -3260,7 +3284,7 @@ class _Writer:
             # sin directorio de estado lanza aquí, antes de sacar nada de las colas
             fpath = files_path()
             items = _drain(g.queue)
-            if any(e.get("action") in ("break_open", "break_join", "break_over") for e in items):
+            if any(e.get("action") in ("break_open", "break_join", "break_back", "break_over") for e in items):
                 self.status_at = 0.0
             _append_events(_kernel_paths(items))
             reads = _drain(g.files)
@@ -3268,6 +3292,8 @@ class _Writer:
                 _append_events(reads, fpath)
             if final or time.monotonic() >= self.status_at:
                 _save_status(g)   # solo escribe si algo cambió
+                if not final:     # al salir, antes de soltar la autoprotección (run_service)
+                    g.keep_loose()
                 saved = not config.disk_resting()
                 self.status_at = time.monotonic() + 60
         except OSError as e:
@@ -3383,7 +3409,6 @@ def run_service(cfg: dict | None = None) -> int:
         g.authorship.keeper = keeper
         keeper.on_window = g.authorship.sync
         keeper.authored = g.authorship.lookup
-        keeper.units_told = g.breaks.told
         if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
             other, g.keeper = keeper.taken_by, None
             keeper.signer.close()
@@ -3394,7 +3419,9 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.sync()
         keeper.signer.note_held()
         _limits_watch(keeper, g.stop)   # los topes y el OOM de su unidad, también si alguien los bajó
-        _begin_week(g)
+        # la semana de los servicios de otros slices, al disco en cuanto empieza: un gate que acabe pronto no la empieza otra vez
+        g.take_loose(keeper)
+        g.keep_loose()
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
         g.bpf_sync()
         g.brake_sync()
@@ -3486,6 +3513,8 @@ def run_service(cfg: dict | None = None) -> int:
                 ready_tick()
             with sec("gate.bpf_poll"):
                 g.bpf_poll()
+                if g.loose_from is None:
+                    g.take_loose(keeper)       # el TPM, o quien guardaba la llave, ya contestó
                 g.break_poll()
             if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
                 with sec("gate.brake_poll(thaw)"):
@@ -3589,6 +3618,8 @@ def run_service(cfg: dict | None = None) -> int:
                 reason = keeper._exit_reason()
                 if reason == "package" and keeper.last_out():
                     reason = "alone"
+        with clock.part("state"), contextlib.suppress(Exception):
+            g.keep_loose()
         # lab de relevo-r2: lo fijado del backend (rápido, aún registrado) y el conjunto de los secretos, antes de soltar
         # los programas, el freno y lo demás: eso puede pasar del tope de la parada (_watch_stop sale sin ello) y el
         # registro de este gate se quedaba, ya muerto, como único titular del conjunto
@@ -4245,7 +4276,7 @@ def findings(events: list[dict] | None = None) -> list[dict]:
     storms: dict[str, list] = {}
     for e in events:
         action = e.get("action")
-        if action in ("break_open", "break_join", "break_over"):
+        if action in ("break_open", "break_join", "break_back", "break_over"):
             f = gatebreak.finding(e)
             groups[(f["fp_key"],)] = f
             continue

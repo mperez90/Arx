@@ -148,7 +148,8 @@ read by an interpreter from those places is judged by the process watch: a servi
 experimental eBPF-LSM backend loads a small program on `bprm_check_security` (built from the kernel's own BTF, no
 compiler) that denies in the kernel for the units and zones the gate hands it, and counts each denial by cgroup and account. What
 breaks several services at once is told apart by `modules/gatebreak.py`: the guard answers whose each unit is, and the ones
-of a package are watched for an hour; the kernel and fanotify read that one list.
+of a package are watched for an hour; the kernel and fanotify read that one list. What the gate only watches, and what it
+learned of the services of other slices, is kept in its sealed state: when that cannot be checked, the gate prevents.
 
 ## 5. Tamper resistance
 

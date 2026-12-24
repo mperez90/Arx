@@ -4121,6 +4121,10 @@ ES = {
         'varios servicios del sistema empezaron a la vez a ejecutar programas desde sitios escribibles: hasta las {at} UTC el gate mira {units} en vez de pararlos',
     '{units} needed it too: until {at} UTC the gate watches them instead of stopping them':
         '{units} también lo necesitaba: hasta las {at} UTC el gate los mira en vez de pararlos',
+    'the gate restarted: until {at} UTC it goes on watching {units} instead of stopping them':
+        'el gate se reinició: hasta las {at} UTC sigue mirando {units} en vez de pararlos',
+    'the gate restarted, and prevents again for what it was watching':
+        'el gate se reinició, y vuelve a impedir lo que estaba mirando',
     ' · right after a change of packages: {names}':
         ' · justo después de un cambio de paquetes: {names}',
     ' · changed less than an hour ago, and not by their package: {names}':
