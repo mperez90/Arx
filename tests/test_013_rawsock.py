@@ -298,7 +298,7 @@ class ByItsPackage(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.its, self.runs, self.born, self.gen = exeid.SAME, (8, 1), 100.0, "1"
-        for what, fn in (("pkgdb.generation", lambda: self.gen), ("exeid.of", lambda pid, path: self.its), ("procid.started_at", lambda pid: self.born),
+        for what, fn in (("pkgdb.generation", lambda: self.gen), ("exeid.of", lambda pid, path: self.its), ("procid.started_at", lambda pid: 50.0 if pid == os.getpid() else self.born),
                          ("fusefence.stat_proc_exe", lambda pid: mock.Mock(st_dev=self.runs[0], st_ino=self.runs[1]))):
             p = mock.patch(f"arx.modules.{what}", fn)
             p.start()
@@ -314,7 +314,7 @@ class ByItsPackage(unittest.TestCase):
         self.assertIs(self.ok(), True)
         self.assertIs(netroles.verified("keepalived.service", 10), True)
         self.assertEqual(self.asked, ["keepalived.service"])                      # una vez, y se guarda
-        for its, good in ((exeid.UPDATED, True), (exeid.COPY, True), (exeid.OTHER, False), (exeid.IMAGE, False), (None, None)):
+        for its, good in ((exeid.COPY, True), (exeid.UPDATED, False), (exeid.OTHER, False), (exeid.IMAGE, False), (None, None)):
             for exe in ("/usr/sbin/keepalived (deleted)", "/usr/sbin/keepalived"):
                 self.assertIs(self.ok(exe=exe, its=its), good, (exe, its))          # lo que corre, no solo su ruta
         self.its = exeid.SAME
@@ -336,6 +336,28 @@ class ByItsPackage(unittest.TestCase):
         self.assertIs(self.ok(), True)                                            # no se guardó el «no se sabe»
         with mock.patch.object(provenance, "available", lambda: False):
             self.assertIs(self.ok(frag=None), True)                               # sin base de paquetes, vale el nombre
+
+    def test_the_one_of_before_an_update(self):
+        there, gone = {"its": exeid.SAME, "exe": "/usr/sbin/keepalived", "gen": "1"}, {"its": exeid.UPDATED, "exe": "/usr/sbin/keepalived (deleted)", "gen": "2"}
+
+        def look(pid=10, **now):
+            for k, v in now.items():
+                setattr(self, k, v)
+            return netroles.verified("keepalived.service", pid)
+        self.assertEqual([look(**there), look(**gone), look(11)], [True, True, False])     # el 11 empezó y se cambió entre dos miradas
+        self.assertIs(look(12, born=50.0), True)                                          # ya estaba cuando llegó Arx
+        self.assertIs(look(12, born=51.0), False)
+        self.assertEqual([look(13, born=100.0, runs=(8, 3), sound=False, **there), look(13, sound=True, **gone)], [False, False])
+        self.assertIs(look(10, runs=(8, 1)), True)
+        self.assertIs(look(10, runs=(8, 4)), False)
+
+    def test_there_is_room_for_who_is_running(self):
+        with mock.patch.object(netroles, "KEPT_MAX", 3):
+            for pid in (20, 21, 22):
+                self.assertIs(netroles.verified("keepalived.service", pid), True)
+            with mock.patch("arx.modules.procid.started_at", lambda pid: 100.0 if pid in (20, 23) else 7.0):
+                self.assertIs(netroles.verified("keepalived.service", 23), True)
+            self.assertEqual(sorted(s[0] for s in netroles._seen), [20, 23])
 
     def test_what_is_kept_is_of_that_process(self):
         self.assertIs(self.ok(), True)

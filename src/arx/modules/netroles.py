@@ -3,8 +3,8 @@
 Un cliente de DHCP abre un socket de paquete, un demonio de rutas uno crudo y el de la hora habla por UDP con direcciones sueltas:
 es su trabajo, y no se dice. Que un servicio se llame como uno de ellos no basta: su unidad es la de un paquete, nada cambia lo que
 arranca, y el programa que lo hace es el de ese mismo paquete, sin tocar. Se mira lo que corre, no solo su ruta (`exeid`): el fichero
-que hay en ella, o el que había antes de actualizar su paquete con el servicio en marcha. Un ayudante conocido (`dhclient` dentro
-de NetworkManager) vale con ser de un paquete. En un host sin base de paquetes contra la que mirar, vale el nombre."""
+que hay en ella, o el que había antes de actualizar su paquete con el servicio en marcha, si ya se comprobó entonces. Un ayudante
+conocido (`dhclient` dentro de NetworkManager) vale con ser de un paquete. En un host sin base de paquetes contra la que mirar, vale el nombre."""
 from __future__ import annotations
 
 import os
@@ -23,11 +23,13 @@ KEEP_S = 3600.0
 KEPT_MAX = 256
 _lock = threading.Lock()
 _kept: dict[tuple, tuple[float, bool]] = {}      # (unidad, proceso, lo que corre, los paquetes) → (cuándo, sí o no)
+_seen: set[tuple] = set()                        # (proceso, cuándo empezó, lo que corre) comprobados con su fichero en su sitio
 
 
 def reset() -> None:
     with _lock:
         _kept.clear()
+        _seen.clear()
 
 
 def named(who: str, names: frozenset) -> str | None:
@@ -48,7 +50,8 @@ def verified(unit: str, pid: int) -> bool | None:
         return None
     try:
         packages, now = pkgdb.generation(), time.monotonic()
-        key = (unit, pid, born, exe, runs and (runs.st_dev, runs.st_ino), packages)
+        this = (pid, born, runs and (runs.st_dev, runs.st_ino))
+        key = (unit, *this, exe, packages)
         with _lock:
             hit = _kept.get(key)
         if hit and now - hit[0] < KEEP_S:
@@ -56,9 +59,15 @@ def verified(unit: str, pid: int) -> bool | None:
         its = exeid.of(pid, exe)
         if its is None:
             return None
-        got = its in (exeid.SAME, exeid.COPY, exeid.UPDATED) and _of_its_package(unit, exe.removesuffix(" (deleted)"))
+        there = its in (exeid.SAME, exeid.COPY) or its == exeid.UPDATED and (this in _seen or _before_arx(born))
+        got = there and _of_its_package(unit, exe.removesuffix(" (deleted)"))
     except provenance.NoAnswer:
         return None
+    if got:
+        with _lock:
+            if len(_seen) >= KEPT_MAX:
+                _seen.difference_update([s for s in _seen if procid.started_at(s[0]) != s[1]])
+            _seen.add(this)
     if packages is None:                             # el gestor acaba de escribir: vale para ahora
         return got
     with _lock:
@@ -66,6 +75,13 @@ def verified(unit: str, pid: int) -> bool | None:
             _kept.clear()
         _kept[key] = (now, got)
     return got
+
+
+def _before_arx(born: float) -> bool:
+    """¿Empezó antes que este proceso? Entonces no se le pudo ver con su fichero en su sitio."""
+    from arx.modules import procid
+    mine = procid.started_at(os.getpid())
+    return mine is None or born <= mine
 
 
 def _of_its_package(unit: str, exe: str) -> bool:
