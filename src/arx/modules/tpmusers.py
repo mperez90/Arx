@@ -303,19 +303,36 @@ def owner_pkgs() -> list[str]:
 
 
 _owner_mem: dict = {}   # ruta → su dueño la última vez (una actualización no cambia de dueño)
+_list_mem: dict = {}    # (lista, rutas) → (su firma, lo que se decidió)
 
 
 def _list_has(name: str, paths) -> bool:
     """¿La lista de dpkg `name` (lo que dpkg-query -S diría: «systemd» o «libc6:arm64») tiene alguna de esas rutas?
-    Un fichero, sin procesos."""
-    from arx.modules import pkgdb
+    Un fichero, sin procesos, y se lee otra vez solo si cambió: el guardián lo pregunta en cada barrido."""
+    from arx.modules import pkgdb, statsig
+    path = os.path.join(pkgdb.INFO_DIR, name + ".list")
+    key, sig = (path, tuple(paths)), statsig.settling_at(path)
+    hit = _list_mem.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
     try:
-        with open(os.path.join(pkgdb.INFO_DIR, name + ".list"), "rb") as f:
+        with open(path, "rb") as f:
             text = f.read().decode("utf-8", "surrogateescape")
     except OSError:
         return False
     want = set(paths)
-    return any(line in want for line in text.split("\n"))   # solo «\n» separa, como en pkgdb
+    got = any(line in want for line in text.split("\n"))   # solo «\n» separa, como en pkgdb
+    if len(_list_mem) >= 256:
+        _list_mem.clear()
+    _list_mem[key] = (sig, got)
+    return got
+
+
+def _lists_of(cand: str, info: str):
+    """Las listas de ese candidato: la suya tal cual y, solo si no basta, las de sus otras arquitecturas."""
+    yield cand
+    for q in sorted(glob.glob(os.path.join(info, glob.escape(cand.partition(":")[0]) + ":*.list"))):
+        yield os.path.basename(q)[:-len(".list")]
 
 
 def owner_of(path: str) -> str | None:
@@ -328,10 +345,7 @@ def owner_of(path: str) -> str | None:
     cands = [c for c in (_owner_mem.get(path),) if c] + list((provenance._told.get("pkgs") or {}))
     seen: set = set()
     for c in cands:
-        base = c.partition(":")[0]
-        names = [c] + sorted(os.path.basename(q)[:-len(".list")]
-                             for q in glob.glob(os.path.join(pkgdb.INFO_DIR, glob.escape(base) + ":*.list")))
-        for n in names:
+        for n in _lists_of(c, pkgdb.INFO_DIR):
             if n not in seen:
                 seen.add(n)
                 if _list_has(n, want):

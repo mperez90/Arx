@@ -4303,6 +4303,8 @@ def _verifier_only(cfg: dict | None, fg=None, opens: str = "off") -> int:
     return 0
 
 
+THREADS_EVERY_S = 1.0      # cada cuánto mira el vigía a los demás hilos (turns.PAUSE_S lo da por parado mucho después)
+WRITER_IDLE_S = 60.0       # y el escritor, sin que nadie lo despierte
 GIVE_UP_EVERY_S = 3600.0   # un gate que se arrancó otra vez por un hilo suyo no lo repite antes de esto: seguiría igual
 GIVE_UP_AGAIN_S = 60.0     # sin poder apuntarlo (o ya hecho hace poco), se vuelve a mirar en esto
 _giving_up: dict = {"done": False, "next": 0.0}
@@ -4425,7 +4427,7 @@ def _watchdog(g, writer) -> None:
             g.rounds.check()                 # un repaso que no vuelve: otro hilo sigue con los demás
 
     jobs = (lambda: _take_stop_signal(g), braked, let_go, writer.check, rounds, _look_threads)
-    while not g.stop.wait(1.0):
+    while not g.stop.wait(THREADS_EVERY_S):
         good = True
         for job in jobs:
             try:
@@ -4590,7 +4592,7 @@ class _Writer:
         g = self.g
         try:
             while not g.stop.is_set():
-                g.written.wait(60)   # lo que se decide la despierta al instante; en reposo, una vez por minuto
+                g.written.wait(WRITER_IDLE_S)   # lo que se decide la despierta al instante; en reposo, una vez por minuto
                 g.written.clear()
                 if self.round():
                     turns.mark("writer")
