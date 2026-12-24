@@ -122,6 +122,9 @@ class TheTable(unittest.TestCase):
         self.assertIsNone(selfprotect.op_keys("gate"))                  # ninguna entrada «madre»
         self.assertIsNone(selfprotect.op_keys("gate-observe-x"))         # una exacta no vale con algo detrás
         self.assertIsNone(selfprotect.op_keys("witness-nuevo"))          # una suborden sin entrada no avala nada
+        self.assertEqual(selfprotect.op_keys("accept-gate_habit-x"), ("gate.allow",))
+        self.assertIsNone(selfprotect.op_keys("accept-egress-seen"))     # la más larga manda: no es «accept <huella>»
+        self.assertIsNone(selfprotect.op_keys("accept-egress-repo.example"))
 
     def test_a_key_and_what_hangs_from_it(self):
         self.assertTrue(selfprotect._covered("network.participate", ("network",)))

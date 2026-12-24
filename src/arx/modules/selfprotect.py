@@ -1008,6 +1008,8 @@ NO_CONFIG_OPS = frozenset({
     "protect-unlock", "protect-lock", "recover", "remote", "remote-add", "restore", "service-install",
     "service-uninstall", "telemetry-", "unblock", "undo", "unlock", "vaccines-remove", "vulns-apply", "vulns-undo",
     "witness-pause", "witness-test", "yara-",
+    # preinst (egress_accept): al estado sellado del gate
+    "accept-egress-seen", "accept-egress-",
     # lo que solo endurece o no escribe config.json
     "ai-shadow-on", "gate-on", "gate-deny-hash", "gate-immutable", "gate-status", "gate-log", "gate-run", "gate-relay",
     "gate-backend", "network-status", "network-reviews", "network-preview", "proposals-list", "protect-on",
@@ -1021,11 +1023,12 @@ def _op_match(op: str, o: str) -> bool:
 
 
 def op_keys(op: str) -> tuple | None:
-    """Lo que cubre el pase de esa suborden (la entrada exacta, o la de su forma con argumento); None si no está."""
+    """Lo que cubre el pase de esa suborden (la entrada exacta, o la de su forma con argumento; la más larga que case,
+    de OP_KEYS o de NO_CONFIG_OPS: «accept egress …» no es «accept <huella>»); None si no está o no escribe config."""
     op = str(op or "")
-    for o in sorted(OP_KEYS, key=len, reverse=True):
+    for o in sorted({*OP_KEYS, *NO_CONFIG_OPS}, key=len, reverse=True):
         if _op_match(op, o):
-            return OP_KEYS[o]
+            return OP_KEYS.get(o) if o in OP_KEYS else None
     return None
 
 
