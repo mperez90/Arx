@@ -1003,7 +1003,8 @@ OP_KEYS = {
 }
 # Las subórdenes cuyo pase no avala nada de config.json (lo suyo va por otro sitio: el gate, las cuentas, el estado)
 NO_CONFIG_OPS = frozenset({
-    "account-", "ai-pending", "authorize", "authorize-upgrade-", "blocks", "close-the-7-day-learning-window-of-the-",
+    "account-", "ai-pending", "authorize", "authorize---accept-lockout", "authorize-upgrade-", "blocks",
+    "close-the-7-day-learning-window-of-the-",
     "config", "fleet-enroll", "learn-as-normal", "learn-on-a-sealed-baseline", "license-", "log-anchor",
     "network-sync", "pause", "proposals-revert", "protect-adopt-accounts", "protect-limits-", "protect-modules-lock",
     "protect-modules-unlock", "protect-reseal", "protect-revert", "protect-tree-accept-", "protect-trust",
