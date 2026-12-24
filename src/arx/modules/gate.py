@@ -909,8 +909,9 @@ _deep_seen: dict = {"at": -DEEP_SEARCH_EVERY_S, "paths": {}}
 
 
 def _deep_path_once(ino: int, tops: list[str], dev: int | None = None) -> str | None:
-    """La ruta de ese inodo, una vez por inodo y como mucho una búsqueda cada DEEP_SEARCH_EVERY_S; None si no se buscó o
-    no se encontró a tiempo (el aviso sale con el inodo y la cuenta)."""
+    """La ruta de ese inodo, recordada una vez encontrada, y como mucho una búsqueda cada DEEP_SEARCH_EVERY_S; None si
+    no se buscó o no se encontró a tiempo (el aviso sale con el inodo y la cuenta). Lo que no se encontró no se
+    recuerda: se vuelve a buscar en la vez siguiente que toque."""
     paths = _deep_seen["paths"]
     if ino in paths:
         return paths[ino]
@@ -918,10 +919,13 @@ def _deep_path_once(ino: int, tops: list[str], dev: int | None = None) -> str | 
     if now - _deep_seen["at"] < DEEP_SEARCH_EVERY_S:
         return None
     _deep_seen["at"] = now
-    paths[ino] = _deep_path(ino, tops, deadline=now + DEEP_SEARCH_S, dev=dev)
+    got = _deep_path(ino, tops, deadline=now + DEEP_SEARCH_S, dev=dev)
+    if got is None:
+        return None
+    paths[ino] = got
     if len(paths) > 256:
         paths.pop(next(iter(paths)))
-    return paths[ino]
+    return got
 
 
 def _deep_path(ino: int, tops: list[str], limit: int = 200000, deadline: float | None = None,
@@ -1697,7 +1701,12 @@ class Gate:
                     return
                 try:
                     with self._creating():
-                        self.brake = kbrake.Brake()
+                        brake = kbrake.Brake()
+                        why = brake.check()     # nunca «listo» sin que el núcleo deje enganchar cada gancho
+                    if why is not None:
+                        brake.close()
+                        raise ValueError(why)
+                    self.brake = brake
                     self.brake_why = None
                     self._announce(tr("▸ gate: kernel brake ready (bpf-lsm): what is stopped for ransomware cannot write a "
                                       "byte more"))
@@ -3184,7 +3193,8 @@ def _save_status(g: Gate) -> None:
                         "beat_why": getattr(g, "bpf_beat_why", None)},
             # H1 de rev-clase7: sin su copia de escritura del árbol de cgroups, los topes no se reponen
             "limits": {"why": _limit_files.get("why")},
-            "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
+            "brake": {"on": getattr(g, "brake", None) is not None,
+                      "why": getattr(g, "brake_why", None) or getattr(getattr(g, "brake", None), "attach_why", None),
                       "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
                       "assumed": list((getattr(getattr(g, "brake", None), "off", None) or {}).get("assumed") or []),
                       "denied": getattr(g, "brake_denied", 0)},

@@ -1865,6 +1865,16 @@ ES = {
         "No hay ubicaciones válidas donde plantar. Usa: arx canaries plant --in <DIR>",
     "✓ All canaries intact.":
         "✓ Todos los señuelos intactos.",
+    "✓ {k} of {n} canaries intact.":
+        '✓ {k} de {n} señuelos intactos.',
+    "No canaries planted: nothing to check (arx canaries plant)":
+        'No hay señuelos plantados: nada que comprobar (arx canaries plant)',
+    "No canary could be checked by this command.":
+        'Esta orden no pudo comprobar ningún señuelo.',
+    "  {n} echo bait(s): this command does not open their records; the guard checks them in its sweep (arx canaries echo)":
+        '  {n} cebo(s) de eco: esta orden no abre sus registros; los comprueba el guardián en su barrido (arx canaries echo)',
+    "  ⚠ {n} echo bait(s) cannot be checked: their key is not on this server":
+        '  ⚠ {n} cebo(s) de eco no se pueden comprobar: su llave no está en este servidor',
     "canary RECREATED: {path}":
         "señuelo RECREADO: {path}",
     "the bait file was replaced (different inode)":
@@ -3589,6 +3599,14 @@ ES = {
         ' «Solo firmados» sigue puesto hasta el próximo arranque.',
     "▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your word, nobody takes Arx's programs":
         '▸ gate: guardián de módulos en el kernel (bpf-lsm): ningún código en el kernel desde una sesión sin tu palabra, nadie se lleva los programas de Arx',
+    "▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your word":
+        '▸ gate: guardián de módulos en el kernel (bpf-lsm): ningún código en el kernel desde una sesión sin tu palabra',
+    "▸ gate: module guard in the kernel (bpf-lsm), in observe: kernel code from a session is recorded{ids}":
+        '▸ gate: guardián de módulos en el kernel (bpf-lsm), en observar: el código en el kernel desde una sesión se apunta{ids}',
+    ", nobody takes Arx's programs":
+        ', nadie se lleva los programas de Arx',
+    "▸ gate: module guard loaded (bpf-lsm); its state in the kernel could not be read":
+        '▸ gate: guardián de módulos cargado (bpf-lsm); no se pudo leer su estado en el kernel',
     '    would stop loading: {x}':
         '    dejaría de cargar: {x}',
     '✓ Only signed kernel modules from now on (until the next boot it cannot be undone; Arx applies it again at every boot).':
@@ -3597,8 +3615,18 @@ ES = {
         '⚠ gate: el guardián de módulos no pudo cargarse ({e})',
     'yes: a module built outside the distribution is refused':
         'sí: un módulo compilado fuera de la distribución se rechaza',
-    "{m}: no kernel code from a session without your word; Arx's programs cannot be taken":
-        '{m}: ningún código en el kernel desde una sesión sin tu palabra; los programas de Arx no se pueden tomar',
+    "; Arx's programs cannot be taken":
+        '; los programas de Arx no se pueden tomar',
+    "enforce: no kernel code from a session without your word{ids}":
+        'impedir: ningún código en el kernel desde una sesión sin tu palabra{ids}',
+    "observe: kernel code from a session is recorded{ids}":
+        'observar: el código en el kernel desde una sesión se apunta{ids}',
+    " (enforce configured: the gate has not applied it yet)":
+        ' (impedir en la configuración: el gate aún no lo ha aplicado)',
+    "{m} configured: the gate did not say what the kernel has":
+        '{m} en la configuración: el gate no dijo lo que tiene el kernel',
+    "⚠ Module guard: enforce is in the configuration, but Arx's gate has not put it in the kernel yet: sudo arx protect modules status":
+        '⚠ Guardián de módulos: impedir está en la configuración, pero el gate de Arx aún no lo ha puesto en el kernel: sudo arx protect modules status',
     'not available on this kernel':
         'no disponible en este kernel',
     'no ({m})':
@@ -5587,6 +5615,14 @@ ES = {
         "Arx: {path} espera a que el gate de Arx diga qué topes aceptó una cuenta; se juzga entonces",
     'refused (drop-in)':
         'se niega (drop-in)',
+    "unknown: systemd did not answer (the drop-in is written):  systemctl show arx -p RefuseManualStop":
+        "no se sabe: systemd no contestó (el drop-in está escrito):  systemctl show arx -p RefuseManualStop",
+    "allowed: systemd does not have the drop-in in force:  systemctl cat arx":
+        "permitido: systemd no tiene en vigor el drop-in:  systemctl cat arx",
+    "⚠ Self-protection on, but systemd does not have `systemctl stop` refused in force for {units}: look at  systemctl cat {unit}":
+        "⚠ Autoprotección puesta, pero systemd no tiene en vigor que se niegue `systemctl stop` en {units}: mira  systemctl cat {unit}",
+    "⚠ Self-protection on, but systemd did not say whether it refuses `systemctl stop` for {units}: look at  systemctl show {unit} -p RefuseManualStop":
+        "⚠ Autoprotección puesta, pero systemd no dijo si niega `systemctl stop` en {units}: mira  systemctl show {unit} -p RefuseManualStop",
     'allowed':
         'permitido',
     'bpf-lsm: nobody outside Arx can kill or trace it':

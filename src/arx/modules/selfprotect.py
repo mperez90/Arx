@@ -42,7 +42,7 @@ import threading
 import time
 from pathlib import Path
 
-from arx import config, i18n, runcmd
+from arx import config, i18n, memo, runcmd
 from arx.i18n import tr
 from arx.modules import arxprog, statsig, unitcheck, vitals
 from arx.textio import textlines, textread
@@ -1528,6 +1528,8 @@ def _read_unit_code(unit: str, shown: dict) -> list[str]:
     hit = _unit_code_seen.get(unit)
     if hit is None or hit[0] != sig:
         hit = (sig, unitcheck.foreign(paths, _own_unit_texts(unit, paths), lambda words: _unit_command(words, unit)))
+        if any(str(x).startswith(unitcheck.UNREADABLE) for x in hit[1]):
+            return hit[1]                  # un fichero que no se pudo leer: se dice ahora y se vuelve a leer, no se guarda
         _unit_code_seen[unit] = hit
     return hit[1]
 
@@ -6574,8 +6576,7 @@ class Keeper:
                 self._new_modguard(ids)
                 self.retry["modguard"].ok()
                 self.mg_why = None
-                self._announce(tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without "
-                                  "your word, nobody takes Arx's programs"))
+                self._mg_told = False      # se dice cuando el núcleo ya lo tiene puesto (abajo)
             except (OSError, ValueError) as e:
                 self.retry["modguard"].failed()
                 self.mg_why = f"{type(e).__name__}: {str(e)[:300]}"
@@ -6595,6 +6596,9 @@ class Keeper:
                 self.mg.protect_ids(fds, extra=self._guardian_objects)
             with section("modules.publish"):
                 _publish_ids(self.mg.prog_ids)     # solo los de programas: check_bpf enumera programas
+            if not getattr(self, "_mg_told", True):
+                self._mg_told = True
+                self._announce(_modguard_loaded_text(self.mg))
         except OSError as e:
             self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
 
@@ -7391,6 +7395,7 @@ class Keeper:
                      "runs": self.runs.status() if self.sg is not None else None,
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
+                     "modguard_enforce": self.mg.enforced_in_kernel() if self.mg is not None else None,
                      "kernel_reads": self._unread(),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
@@ -12058,14 +12063,69 @@ def _daemon_reload() -> bool:
         return False
 
 
+_DROPIN_UNITS = {DROPIN: "arx.service", DROPIN_DNS: "arx-dnsearly.service", DROPIN_GATE: "arx-gate.service"}
+
+
+def stop_refused(units=None) -> tuple[bool | None, list[str]]:
+    """¿Tiene systemd en vigor `RefuseManualStop=yes` en esas unidades (por omisión, las de los drop-ins que tocan)? Lo
+    que dice systemd de cada una, no que exista el fichero. (True, []) si en todas; (False, las que no) si alguna dice
+    que no; (None, las que no contestaron) si no se supo de alguna."""
+    if units is None:
+        units = [_DROPIN_UNITS[p] for p in _dropins_wanted()]
+    no, unknown = [], []
+    for unit in units:
+        try:
+            v = _systemd_show(unit, ("RefuseManualStop",)).get("RefuseManualStop")
+        except Exception as _err:  # noqa: BLE001 - sin respuesta: no se sabe (nunca «se niega» sin saberlo)
+            vitals.swallowed("selfprotect.stop_refused", _err)
+            v = None
+        if v == "no":
+            no.append(unit)
+        elif v != "yes":
+            unknown.append(unit)
+    if no:
+        return False, no
+    return (None, unknown) if unknown else (True, [])
+
+
 def status(cfg: dict | None) -> dict:
-    """Para `arx protect` y `arx doctor`."""
+    """Para `arx protect` y `arx doctor`. `stop_refused`: lo que systemd tiene en vigor para arx.service (True, False o
+    None si no contestó); `dropin`, que su fichero esté."""
     from arx.modules import bpflsm
     st = ask_gate({"op": "status"}) or {}
     ok, why = bpflsm.available()
-    return {"enabled": settings(cfg)["enabled"], "dropin": os.path.exists(DROPIN), "kernel": bool(st.get("loaded")),
+    return {"enabled": settings(cfg)["enabled"], "dropin": os.path.exists(DROPIN),
+            "stop_refused": stop_refused(["arx.service"])[0], "kernel": bool(st.get("loaded")),
             "kernel_why": st.get("why") or (None if ok else why), "gate": bool(st),
             "unlocked_until": st.get("unlocked_until") or 0}
+
+
+def _stop_text(st: dict) -> str:
+    """La línea de `systemctl stop` del estado: lo que systemd tiene en vigor, no que exista el drop-in."""
+    refused = st.get("stop_refused")
+    if refused is True:
+        return tr("refused (drop-in)")
+    if refused is None and st.get("dropin"):
+        return tr("unknown: systemd did not answer (the drop-in is written):  systemctl show arx -p RefuseManualStop")
+    if refused is False and st.get("dropin"):
+        return tr("allowed: systemd does not have the drop-in in force:  systemctl cat arx")
+    return tr("allowed")
+
+
+def _modguard_loaded_text(mg) -> str:
+    """Lo que el gate dice del guardián de módulos ya puesto: lo que el núcleo tiene en su mapa de estado (enforce u
+    observe) y, solo con el gancho `bpf` enganchado, que los programas de Arx no se dan por su id."""
+    enforce = mg.enforced_in_kernel()
+    ids = bool(getattr(mg, "bpf_hook", False))
+    if enforce and ids:
+        return tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your word, "
+                  "nobody takes Arx's programs")
+    if enforce:
+        return tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your word")
+    if enforce is False:
+        return tr("▸ gate: module guard in the kernel (bpf-lsm), in observe: kernel code from a session is recorded"
+                  "{ids}", ids=tr(", nobody takes Arx's programs") if ids else "")
+    return tr("▸ gate: module guard loaded (bpf-lsm); its state in the kernel could not be read")
 
 
 def bpflsm_dev_mark() -> int:
@@ -13084,6 +13144,34 @@ def limits_cmd(args) -> int:
     return 0 if ok else 1
 
 
+MODGUARD_APPLY_S = 30.0
+
+
+def modguard_enforced(timeout: float = MODGUARD_APPLY_S, sleep=time.sleep) -> bool:
+    """¿Tiene el gate el guardián de módulos en enforce en el núcleo (lo que lee de su mapa de estado)? Se le da tiempo
+    a aplicar lo guardado."""
+    t0 = time.monotonic()
+    while True:
+        if (ask_gate({"op": "status"}) or {}).get("modguard_enforce") is True:
+            return True
+        if time.monotonic() - t0 >= timeout:
+            return False
+        sleep(1.0)
+
+
+def _modguard_status_text(st: dict, s: dict) -> str:
+    """La línea del guardián de módulos en `arx protect modules status`: lo que el núcleo tiene, no lo configurado."""
+    if not st["guard"]:
+        return tr("not active: {why}", why=st["guard_why"] or tr("the gate is not running"))
+    ids = tr("; Arx's programs cannot be taken") if st.get("ids_guarded") else ""
+    if st.get("enforce") is True:
+        return tr("enforce: no kernel code from a session without your word{ids}", ids=ids)
+    if st.get("enforce") is False:
+        return tr("observe: kernel code from a session is recorded{ids}", ids=ids) + \
+            (tr(" (enforce configured: the gate has not applied it yet)") if s["guard"] == "enforce" else "")
+    return tr("{m} configured: the gate did not say what the kernel has", m=s["guard"])
+
+
 def modules_cmd(cfg: dict, args) -> int:
     from arx.modules import modguard
     act, val = args.action, (args.value or "").lower()
@@ -13096,9 +13184,7 @@ def modules_cmd(cfg: dict, args) -> int:
         if signed is False and s["signed_only"] != "off":
             for x in modguard.blockers()[:6]:
                 print(tr("    would stop loading: {x}", x=x))
-        print(tr("  guard          {v}", v=(tr("{m}: no kernel code from a session without your word; Arx's programs "
-                                              "cannot be taken", m=s["guard"]) if st["guard"] else
-                                         tr("not active: {why}", why=st["guard_why"] or tr("the gate is not running")))))
+        print(tr("  guard          {v}", v=_modguard_status_text(st, s)))
         if st["window"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["window"]))))
         print(tr("  port binds     {v}", v=tr("traced: a listener that closes at once still has an owner") if st["binds"]
@@ -13127,8 +13213,13 @@ def modules_cmd(cfg: dict, args) -> int:
             print(tr("✓ Only signed kernel modules from now on (until the next boot it cannot be undone; Arx applies it "
                      "again at every boot).") if st["state"] == "on" else tr("Could not: {e}", e=st.get("why")))
             return 0 if st["state"] == "on" else 1
-        print(tr("✓ Module guard: enforce."))
-        return 0
+        # nunca un ✓ por haberlo guardado: cuando el gate lo tiene puesto en el núcleo (leído de su mapa)
+        if modguard_enforced():
+            print(tr("✓ Module guard: enforce."))
+            return 0
+        print(tr("⚠ Module guard: enforce is in the configuration, but Arx's gate has not put it in the kernel yet: "
+                 "sudo arx protect modules status"))
+        return 1
     if act in ("signed", "guard") and val not in (("auto", "off") if act == "signed" else ("observe", "off")):
         print(tr("Use: arx protect modules signed auto|on|off · arx protect modules guard enforce|observe|off"))
         return 2
@@ -13479,7 +13570,7 @@ def run(args) -> int:
         st = status(config.load_config())   # lo en vigor (y aparte, si el fichero dice otra cosa)
         print(tr("▸ Arx: self-protection"))
         print(tr("  state          {v}", v=tr("on") if st["enabled"] else tr("off (arx protect on)")))
-        print(tr("  systemctl stop {v}", v=tr("refused (drop-in)") if st["dropin"] else tr("allowed")))
+        print(tr("  systemctl stop {v}", v=_stop_text(st)))
         print(tr("  kernel         {v}", v=tr("bpf-lsm: nobody outside Arx can kill or trace it") if st["kernel"] else
                  tr("not active: {why}", why=st["kernel_why"] or tr("the gate is not running"))))
         from arx.modules import ftguard
@@ -13557,6 +13648,14 @@ def run(args) -> int:
         ok = write_dropin()
         if not ok:
             print(tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
+            return 1
+        refused, which = stop_refused()
+        if refused is not True:
+            # nunca «se niega» porque esté el fichero: lo dice systemd, unidad por unidad
+            print(tr("⚠ Self-protection on, but systemd does not have `systemctl stop` refused in force for {units}: "
+                     "look at  systemctl cat {unit}", units=", ".join(which), unit=which[0]) if refused is False else
+                  tr("⚠ Self-protection on, but systemd did not say whether it refuses `systemctl stop` for {units}: "
+                     "look at  systemctl show {unit} -p RefuseManualStop", units=", ".join(which), unit=which[0]))
             return 1
         # nunca un ✓ sin que el gate diga que la tiene puesta (en el núcleo, si el núcleo la admite) y, con cuentas,
         # con sus cuentas y los secretos de sus códigos ya tomados
@@ -14904,7 +15003,7 @@ RELAY_CONTRACT = 1              # lo que el relevo y el gate se dicen (secrets_p
 RELAY_CONTRACTS = (1,)          # lo que este gate entiende de un relevo (uno de otra versión lo comprueba al preguntar)
 PROBE_VALID_S = 30.0            # lo probado por el gate (secrets_probe) vale para el paso que viene enseguida
 _PROBE_CACHE_S = 60.0
-_probe_cache: dict = {}
+_probe_cache = memo.Memo(ttl=_PROBE_CACHE_S, retry=2.0, retry_max=30.0, size=64)   # (conjunto, «who») → veredicto
 
 
 def _set_name_ok(path: str) -> bool:
@@ -15016,43 +15115,43 @@ def probe_outsider(path: str) -> str | None:
         who_ino = os.stat(os.path.join(path, "who")).st_ino
     except OSError:
         return "who"
-    hit = _probe_cache.get(path)
-    if hit and hit[0] == who_ino and time.monotonic() - hit[2] < _PROBE_CACHE_S:
-        return hit[1]
-    nr = bpflsm.SYS_BPF.get(platform.machine())
-    why = None
-    if nr is None:
-        why = "bpf"
-    else:
-        try:
-            r = runcmd.run([sys.executable, "-I", "-S", "-c", _PROBE_CHILD, str(nr), os.path.join(path, "who")],
-                           capture_output=True, timeout=10)
-            rc = r.returncode
-            out = r.stdout if isinstance(r.stdout, (bytes, str)) else b""
-            child = (out.encode() if isinstance(out, str) else out).split()[:1]
-            if child and child[0].isdigit():
-                _probe_pids[:] = (_probe_pids + [int(child[0])])[-32:]   # el relevo se los pasa al gate
-        except (OSError, subprocess.TimeoutExpired):
-            rc = None
-        if rc == 0:
-            why = "gives its maps to who is not registered"
-        elif rc != errno.EPERM:
-            why = f"probe: {rc}"
-    if why is None:
-        idents = [i for _p, i in _guarded_idents()]
-        if idents:
+
+    def probe():
+        sure = True
+        nr = bpflsm.SYS_BPF.get(platform.machine())
+        why = None
+        if nr is None:
+            why = "bpf"
+        else:
             try:
-                ffd = bpflsm.obj_get(os.path.join(path, "files"), bpflsm.BPF_F_RDONLY)
+                r = runcmd.run([sys.executable, "-I", "-S", "-c", _PROBE_CHILD, str(nr), os.path.join(path, "who")],
+                               capture_output=True, timeout=10)
+                rc = r.returncode
+                out = r.stdout if isinstance(r.stdout, (bytes, str)) else b""
+                child = (out.encode() if isinstance(out, str) else out).split()[:1]
+                if child and child[0].isdigit():
+                    _probe_pids[:] = (_probe_pids + [int(child[0])])[-32:]   # el relevo se los pasa al gate
+            except (OSError, subprocess.TimeoutExpired):
+                rc, sure = None, False
+            if rc == 0:
+                why = "gives its maps to who is not registered"
+            elif rc != errno.EPERM:
+                why = f"probe: {rc}"
+        if why is None:
+            idents = [i for _p, i in _guarded_idents()]
+            if idents:
                 try:
-                    # rev-gatepin14 (U2): el fichero de los secretos o tpm-auth.key (ver set_not_arx)
-                    if not any(bpflsm.file_listed(ffd, i[0], i[1]) for i in idents):
-                        why = "does not guard the secrets file"
-                finally:
-                    os.close(ffd)
-            except OSError:
-                why = "files"
-    _probe_cache[path] = (who_ino, why, time.monotonic())
-    return why
+                    ffd = bpflsm.obj_get(os.path.join(path, "files"), bpflsm.BPF_F_RDONLY)
+                    try:
+                        # rev-gatepin14 (U2): el fichero de los secretos o tpm-auth.key (ver set_not_arx)
+                        if not any(bpflsm.file_listed(ffd, i[0], i[1]) for i in idents):
+                            why = "does not guard the secrets file"
+                    finally:
+                        os.close(ffd)
+                except OSError:
+                    why, sure = "files", False
+        return why if sure else memo.Partial(why)    # sin respuesta del hijo o sin leer «files»: no se recuerda
+    return _probe_cache.get((path, who_ino), probe, None)
 
 
 def relay_sender(pid, path: str) -> bool:

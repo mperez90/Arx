@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from arx import __version__, blindsig, config, consensus, jury, sealbox, tpmseal
+from arx import __version__, blindsig, config, consensus, jury, memo, sealbox, tpmseal
 from arx.i18n import tr
 
 ECHO_URL = "https://telemetry.adsyslabs.com"
@@ -1733,21 +1733,20 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
 
 
 _broken_memo: dict = {"sig": None, "broken": []}
-_tpm_memo: dict = {"at": 0.0, "plain_with_tpm": False}
+_tpm_memo = memo.Memo(ttl=3600.0, retry=30.0, retry_max=900.0, size=1)
 
 
 def _plain_with_tpm() -> bool:
-    """¿Llavero en claro con un TPM utilizable? Mirado como mucho cada hora (has-tpm2 es un proceso)."""
-    now = time.monotonic()
-    if now - _tpm_memo["at"] >= 3600 or not _tpm_memo["at"]:
+    """¿Llavero en claro con un TPM utilizable? Mirado como mucho cada hora (has-tpm2 es un proceso); si el llavero no
+    se puede leer, no se recuerda nada."""
+    def ask():
         try:
             with open(_keys_path(), "rb") as f:
                 mode = _keys_mode(f.read(64))
         except OSError:
-            mode = None
-        _tpm_memo["plain_with_tpm"] = mode == "plain" and tpmseal.available()
-        _tpm_memo["at"] = now
-    return _tpm_memo["plain_with_tpm"]
+            return memo.UNKNOWN
+        return mode == "plain" and tpmseal.available()
+    return bool(_tpm_memo.get(None, ask, False))
 
 
 def _broken_keys(tracked: dict) -> list[str]:
