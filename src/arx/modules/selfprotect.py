@@ -1911,17 +1911,21 @@ UNIT_AT_S = 5.0                # lo que vale lo que dijo systemd de dónde está
 UNIT_SILENT_S = 30.0           # si no contestó, lo que se tarda en volver a preguntárselo
 _unit_at: dict = {}            # (unidad, cgroup por el que se preguntó) → (cuándo, el id de ese cgroup, lo que dijo systemd)
 _unit_silent = [float("-inf")]
+STOPPED = ("inactive", "failed")
 
 
 def systemd_unit_cgroup(unit: str) -> str | None:
-    """El cgroup en que systemd tiene la unidad en marcha (su ControlGroup): «» si está parada, None si systemd no contesta."""
+    """El cgroup en que systemd tiene la unidad en marcha (su ControlGroup): «» si está parada; None si systemd no contesta
+    o si la está arrancando y aún no se lo ha dado."""
     if not _unit_cache["on"] and time.monotonic() - _unit_silent[0] < UNIT_SILENT_S:
         return None
     sh = _systemd_show(unit, ("ControlGroup", "ActiveState"))
     if "ActiveState" not in sh:
         _unit_silent[0] = time.monotonic()
         return None
-    return "" if sh["ActiveState"] in ("inactive", "failed") else str(sh.get("ControlGroup") or "")
+    if sh["ActiveState"] == "activating" and not sh.get("ControlGroup"):
+        return None
+    return "" if sh["ActiveState"] in STOPPED else str(sh.get("ControlGroup") or "")
 
 
 def _cgroup_id(cg: str) -> int | None:
@@ -1938,9 +1942,9 @@ def in_unit_cgroup(cg: str | None, unit: str, unsure: bool = False) -> bool:
     UNIT_AT_S, mientras el directorio sea el mismo: al volver a arrancar es otro.
 
     Si systemd no contesta (o no cuadra en el gate, que lo lee de su caché: puede ser de antes de que la unidad volviera a
-    arrancar), sigue valiendo aquel en el que está el proceso principal que ya se comprobó. `unsure`: qué decir entonces
-    de otro que esté en su slice. True solo donde además lo prueba otra cosa: que quien pregunta es ese servicio, su
-    registro en el núcleo, o lo que systemd dice de ese proceso."""
+    arrancar), sigue valiendo aquel en el que está el proceso principal que ya se comprobó. `unsure`: qué decir, cuando
+    systemd no contesta, de otro que esté en su slice. True solo donde además lo prueba otra cosa: que quien pregunta es
+    ese servicio, su registro en el núcleo, o lo que systemd dice de ese proceso."""
     own = _unit_cgroup(unit)
     if not cg or cg not in (own, _unit_cgroup(unit, LEGACY_CGROUP)):
         return False
@@ -1956,7 +1960,7 @@ def in_unit_cgroup(cg: str | None, unit: str, unsure: bool = False) -> bool:
         return True
     if said is not None and not _unit_cache["on"]:
         return False
-    if unsure and cg == own:
+    if unsure and said is None and cg == own:
         return True
     main = _main_cache.get(unit)
     with _ident_lock:
@@ -2161,7 +2165,8 @@ MAYBE_S = 30.0                 # lo que se espera, desde que nació, a saber si 
 def maybe_arx(pid) -> bool:
     """¿Se está comprobando aún si este proceso es un servicio de Arx? Mientras tanto no se le para, y se registra y se avisa
     como a cualquiera. La espera termina cuando la unidad tiene a su proceso principal comprobado o a los MAYBE_S de
-    nacer; el que systemd nombra como proceso principal no tiene plazo."""
+    nacer; el que systemd nombra como proceso principal no tiene plazo. Con la unidad parada, según lo último que dijo
+    systemd, no hay nada que esperar: en el gate, el guardián que arranca se anuncia antes (is_service_now)."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return False
     st = _stat(pid)
@@ -2169,7 +2174,7 @@ def maybe_arx(pid) -> bool:
         return False
     for unit in _identity_units():
         if in_unit_cgroup(_proc_cgroup(pid), unit, unsure=True) and _looks_like_arx(pid, unit):
-            if _main_pid(unit) is not None:
+            if _main_pid(unit) is not None or (_unit_cache["data"].get(unit) or {}).get("ActiveState") in STOPPED:
                 return False
             return _systemd_main(unit) == pid or _boot_clock() - st[1] / _clk_tck() < MAYBE_S
     return False
@@ -2250,8 +2255,9 @@ def is_service_now(pid, wait: float = FRESH_WAIT_S) -> bool:
         return True
     if pid is None:
         return False
-    st = _stat(pid)
-    if not st or st[0] != 1 or not in_unit_cgroup(_proc_cgroup(pid), "arx.service", unsure=True):
+    st = _stat(pid)      # lo de systemd puede ser de antes de que arrancara: aquí basta el nombre, solo decide si se relee
+    if not st or st[0] != 1 or _proc_cgroup(pid) not in (_unit_cgroup("arx.service"),
+                                                         _unit_cgroup("arx.service", LEGACY_CGROUP)):
         return False
     with _fresh_lock:
         if _fresh["busy"] or 0 <= time.monotonic() - _fresh["at"] < FRESH_EVERY_S:
