@@ -24,7 +24,8 @@ from arx.modules import bpflsm, bpflsm_hist, selfprotect  # noqa: E402
 SET = "/sys/fs/bpf/arx-sec-77"
 FULL_OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
             "map_id": 9, "i_generation": 10, "tgid": 11,
-            "s_magic": 12, "d_name": 13, "qstr_name": 14, "p_dentry": 15, "d_parent": 16, "pid": 17}   # pinroot
+            "s_magic": 12, "d_name": 13, "qstr_name": 14, "p_dentry": 15, "d_parent": 16, "pid": 17,   # pinroot
+            "real_parent": 18}                                                                         # los árboles
 
 
 class ByteVM:
@@ -479,7 +480,7 @@ class TheGuardianHoldsTheSets(unittest.TestCase):
         self.addCleanup(selfprotect._set_holds.clear)
         self.inodes = {n: 10 + i for i, n in enumerate(bpflsm.SEC_LINKS)}
         self.sets, self.closed, self.got = [SET], [], []
-        counter = iter(range(600, 700))
+        counter = iter(range(600, 1000))
 
         def obj_get(path, flags=0):
             fd = next(counter)
