@@ -254,6 +254,9 @@ class TheSystemsEgressIsTheGates(unittest.TestCase):
         self.now["203.0.113.72"] = "proxy"                     # puesto después: ni intocable ni sembrado otra vez
         self.assertNotIn("203.0.113.72", self.sealed())
         self.assertEqual(len(self.recorded), 1)
+        again = self.k._egress_seed()                          # aunque se lo pida otra vez, el gate no siembra dos
+        self.assertFalse(again["new"])
+        self.assertNotIn("203.0.113.72", again["egress_hosts"])
 
     def test_baseline_json_says_nothing(self):
         from arx.modules import baseline
