@@ -86,7 +86,6 @@ class NoSecretOnACommandLine(unittest.TestCase):
                 "two directories",
             ("modules/service.py", "Environment=https_proxy={u} http_proxy={u} no_proxy=localhost,127.0.0.1,::1"):
                 "the proxy of network.proxy: a URL checked before, without user and password (refused)",
-            ("modules/unitcheck.py", "Environment="): "the start of a notice that names the variables of a drop-in",
         }
         pat = re.compile(r"(?<![A-Za-z])Environment(?:File)?=[^\n]*|--setenv=[^\n'\"]*")
         found = []
