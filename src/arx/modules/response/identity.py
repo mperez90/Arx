@@ -465,7 +465,9 @@ def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None
     import pwd
 
     user, _, origin = str((finding.get("target") or {}).get("user") or "").partition("@")
-    locked, lock_msg = accounts_lock._lock_account(user, finding, accept_lockout=accept_lockout)
+    # la opción solo cuando se acepta: quien sustituye _lock_account (sus dobles de prueba) sigue igual
+    locked, lock_msg = accounts_lock._lock_account(user, finding, **({"accept_lockout": True} if accept_lockout
+                                                                    else {}))
     if not locked and accounts_lock.refused_last_admin(user):
         pid = _lockout_pending(finding)
         if pid:

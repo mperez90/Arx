@@ -71,7 +71,7 @@ def _execute_tier2(finding: dict, accept_lockout: bool = False) -> str:
         return quarantine._drop_caps(str(target["path"]))
     if kind == "uid0_account" and target.get("user"):
         locked, msg = accounts_lock._lock_account(str(target["user"]), finding, allow_uid0=True,
-                                                  accept_lockout=accept_lockout)
+                                                  **({"accept_lockout": True} if accept_lockout else {}))
         # comparte uid con root: cerrar por uid mataría todo lo de root
         return msg + (tr(". Its open sessions are NOT closed: they share a uid with root. Find "
                          "them with `who` and close them by hand") if locked else "")

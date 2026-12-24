@@ -11182,7 +11182,7 @@ ES = {
     "it must change its password when it gets in, in a session with a terminal":
         "tiene que cambiar su contraseña al entrar, en una sesión con terminal",
     "/etc/nologin lets only root in": "/etc/nologin solo deja entrar a root",
-    "its entry in /etc/shadow could not be read": "no se pudo leer su línea de /etc/shadow",
+    "its entry in /etc/shadow could not be read": "su línea de /etc/shadow no se pudo leer",
     "sshd is neither running nor enabled": "sshd no está en marcha ni habilitado",
     "sshd does not accept its own configuration: it would not start again":
         "sshd no acepta su propia configuración: no volvería a arrancar",
@@ -11222,7 +11222,7 @@ ES = {
     "whether its key is revoked cannot be checked": "no se puede comprobar si su llave está revocada",
     "the key line cannot be read": "la línea de la llave no se puede leer",
     "sudo gives it nothing equivalent to root": "sudo no le da nada equivalente a root",
-    "sudo could not be asked": "no se pudo preguntar a sudo",
+    "sudo could not be asked": "a sudo no se le pudo preguntar",
     "sudo asks for its password and it has none it can use":
         "sudo le pide su contraseña y no tiene ninguna que pueda usar",
     "sudo asks for another account's password (rootpw, targetpw or runaspw)":
@@ -11241,7 +11241,7 @@ ES = {
     "incidents":
         "Arx empezó a vigilarlo hace poco: cuenta cuando se acepte la línea base o tras una semana sin cambios ni "
         "incidentes",
-    "it could not be checked ({error})": "no se pudo comprobar ({error})",
+    "it could not be checked ({error})": "comprobarlo no fue posible ({error})",
     "{user}: does not count ({why})": "{user}: no cuenta ({why})",
     "{user}: can still get in ({via}) and administer": "{user}: aún puede entrar ({via}) y administrar",
     "'{user}' would be the last one who can get in and administer: locking it would leave you out of the server. "
