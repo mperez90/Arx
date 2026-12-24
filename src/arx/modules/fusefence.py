@@ -35,7 +35,7 @@ import struct
 import sys
 import threading
 import time
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 
 PROC = "/proc"
 FUSECTL = "/sys/fs/fuse/connections"
@@ -827,8 +827,7 @@ def abort(m: dict) -> bool:
     if d is None:
         return False
     try:
-        with open(f"{d}/abort", "w", encoding="ascii") as f:
-            f.write("1")
+        kernel_set(f"{d}/abort", 1)
         return True
     except OSError:
         return False

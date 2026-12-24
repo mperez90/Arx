@@ -27,7 +27,7 @@ import struct
 import tempfile
 import time
 
-from arx import fswalk
+from arx import config, fswalk
 from arx.i18n import tr
 from arx.modules import ext4raw
 from arx.redact import printable
@@ -610,9 +610,7 @@ def print_report(rep: dict) -> None:
 def run(device: str | None, manifest_path: str | None = None, make: str | None = None, as_json: bool = False) -> int:
     if make:
         man = make_manifest()
-        fd = os.open(make, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(man, f)
+        config.write_file(make, json.dumps(man))
         print(tr("✓ manifest with {n} files written to {p} ({how}). Keep it off this server: on your computer or "
                  "the witness. Check later from a rescue system: arx verify-disk /dev/sdX --manifest {p}",
                  n=len(man["files"]), p=make, how=tr("read from the disk below the file system") if man["raw"]

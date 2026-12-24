@@ -115,23 +115,10 @@ def path() -> str:
     return str(profile._files_dir() / FILE)
 
 
-def replace(file: str, body: str) -> None:
-    """El fichero, entero o el de antes: un servicio puede estar arrancando y leyéndolo."""
-    tmp = f"{file}.{os.getpid()}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(body)
-        os.replace(tmp, file)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
 def write() -> bool:
-    """Deja el fichero con el texto de ahora. False si no se puede (el disco): queda el que hubiera."""
+    """Deja el fichero con el texto de ahora, entero: un servicio puede estar arrancando y leyéndolo. False si no se puede (el
+    disco): queda el que hubiera."""
+    from arx import config
     from arx.modules import vitals
     file, body = path(), text()
     try:
@@ -142,7 +129,7 @@ def write() -> bool:
         pass
     try:
         os.makedirs(os.path.dirname(file), mode=0o700, exist_ok=True)
-        replace(file, body)
+        config.write_file(file, body)
         return True
     except OSError as err:
         vitals.swallowed("cutchain.write", err)

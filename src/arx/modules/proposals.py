@@ -16,7 +16,7 @@ import signal
 import subprocess
 from datetime import datetime, timedelta, timezone
 
-from arx import i18n, runcmd
+from arx import config, i18n, runcmd
 from arx.i18n import N_, tr
 from arx.modules import procsig, response
 from arx.redact import printable
@@ -368,7 +368,12 @@ def all_proposals(now: datetime | None = None) -> list[dict]:
         smb = smbwatch.proposals()
     except Exception:
         smb = []
-    return _ssh_proposals() + execs + confine + kernel + boot + smb + _repeat_proposals(now)
+    try:
+        from arx.modules import kdoors   # 0.1.2: módulos a demanda con un fallo sin arreglar en este núcleo
+        doors = kdoors.proposals()
+    except Exception:
+        doors = []
+    return _ssh_proposals() + execs + confine + doors + kernel + boot + smb + _repeat_proposals(now)
 
 
 def _print_score() -> None:
@@ -436,10 +441,16 @@ def _write_dropin(lines: list[str]) -> None:
             pass
         return
     text = "# Arx: proposal approved by the operator. Undo it with: arx proposals revert <id>\n" + "\n".join(lines) + "\n"
-    fd = os.open(SSHD_DROPIN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    integrity.register_own(SSHD_DROPIN, text)  # W0: sshd_config se vigila; lo que aplica el dueño no es un ataque
+    integrity.place_own(SSHD_DROPIN, text)  # W0: sshd_config se vigila; lo que aplica el dueño no es un ataque
+
+
+def _put_back(lines: list[str]) -> None:
+    """El drop-in de antes. Si ni eso cabe, fuera: con uno que sshd no acepta, no volvería a arrancar."""
+    try:
+        _write_dropin(lines)
+    except OSError as e:
+        _write_dropin([])
+        config.say_unwritten(SSHD_DROPIN, e)
 
 
 def apply_ssh(pid: str) -> str:
@@ -455,11 +466,11 @@ def apply_ssh(pid: str) -> str:
     _write_dropin(sorted({*current, fix["line"]}))
     effective = _sshd_effective()
     if effective is None or effective.get(fix["key"]) != fix["value"]:  # sshd -T falla si no es válida
-        _write_dropin(current)
+        _put_back(current)
         return tr("not applied: sshd does not accept it or keeps another value. It was left as it "
                   "was")
     if not _reload_sshd():
-        _write_dropin(current)
+        _put_back(current)
         return tr("could not reload sshd: it was left as it was")
     response.record({"kind": "proposal_applied", "detail": tr(fix["title"]), "result": fix["line"]})
     return (tr("done: {title}. Open sessions stay up. Test it from ANOTHER terminal before closing "
@@ -487,10 +498,11 @@ def run(action: str = "list", pid: str | None = None) -> int:
     if action == "list":
         from arx.modules import bootlock, hardening, noexec
         props = all_proposals()
+        from arx.modules import kdoors
         from arx.modules import landlock
         from arx.modules import smbwatch
         applied = _applied() + noexec.applied() + landlock.applied() + hardening.sysctl_applied() + bootlock.applied() \
-            + smbwatch.applied()
+            + smbwatch.applied() + kdoors.applied()
         _print_score()
         if not props and not applied:
             print(tr("Arx has nothing to propose right now."))
@@ -510,6 +522,8 @@ def run(action: str = "list", pid: str | None = None) -> int:
             print(tr("  applied: {a}  ·  undo with:  arx proposals revert {a}", a=a))
             if a == bootlock.PID and (st := bootlock.status()):
                 print("      · " + st)
+            if kdoors.owns(a) and (st := kdoors.status(a)):
+                print("      · " + st)
         if props:
             print(tr("\nApply one with:  arx proposals apply <id>\n"))
         return 0
@@ -517,6 +531,20 @@ def run(action: str = "list", pid: str | None = None) -> int:
     who = accounts.authorize("configure", f"proposals {action}")
     if who is None:
         return 1
+    try:
+        msg = _carry_out(action, pid, who)
+    except OSError as e:   # sin sitio o con el disco en solo lectura: lo que había sigue entero
+        msg = not_written(e, pid)
+    print(msg)
+    return 0 if i18n.starts(msg, "done") or i18n.starts(msg, "undone") or msg.startswith("✓") else 1
+
+
+def not_written(e: OSError, pid) -> str:
+    return tr("not applied: {path} could not be written ({err}). What was there stays as it was", err=e.strerror or type(e).__name__,
+              path=printable(str(e.filename or pid)))
+
+
+def _carry_out(action: str, pid: str | None, who: str) -> str:
     from arx.modules import hardening, noexec
     if str(pid).startswith("noexec:"):
         msg = noexec.revert(str(pid)) if action == "revert" else noexec.apply(str(pid))
@@ -528,6 +556,9 @@ def run(action: str = "list", pid: str | None = None) -> int:
     elif str(pid).startswith("boot:"):   # decisión 0.1.2: el lockdown del núcleo (tras reiniciar)
         from arx.modules import bootlock
         msg = bootlock.revert(str(pid)) if action == "revert" else bootlock.apply(str(pid))
+    elif str(pid).startswith("modblock:"):   # 0.1.2: no cargar a demanda un módulo con un fallo sin arreglar
+        from arx.modules import kdoors
+        msg = kdoors.revert(str(pid)) if action == "revert" else kdoors.apply(str(pid))
     elif _smb_owns(str(pid)):   # campo rc3 (H4): la auditoría de Samba, y los monitores declarados (R7)
         from arx.modules import smbwatch
         msg = smbwatch.revert(str(pid)) if action == "revert" else smbwatch.apply(str(pid))
@@ -539,5 +570,4 @@ def run(action: str = "list", pid: str | None = None) -> int:
         msg = refused   # B1: solo lo propuesto ahora (una lista o un botón de antes no mete nada en la base)
     else:
         msg = response.accept(str(pid), by=who) or tr("no proposal with id {pid}", pid=printable(pid))
-    print(msg)
-    return 0 if i18n.starts(msg, "done") or i18n.starts(msg, "undone") or msg.startswith("✓") else 1
+    return msg

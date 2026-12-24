@@ -52,7 +52,7 @@ BPF_MAP_TYPE_ARRAY = 2
 BPF_PROG_TYPE_LSM = 29
 BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY, BPF_TRACE_FEXIT = 26, 24, 25
 BPF_LSM_MAC = 27
-BPF_ANY = 0
+BPF_ANY, BPF_NOEXIST = 0, 1
 BPF_PSEUDO_MAP_FD = 1
 HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP = 1, 2, 80, 123
 HELPER_MAP_DELETE = 3
@@ -566,8 +566,8 @@ def _elem(cmd: int, fd: int, key: bytes, value: bytes | None = None, flags: int 
     return vbuf.raw if vbuf is not None else None
 
 
-def map_update(fd: int, key: bytes, value: bytes) -> None:
-    _elem(BPF_MAP_UPDATE_ELEM, fd, key, value, BPF_ANY)
+def map_update(fd: int, key: bytes, value: bytes, flags: int = BPF_ANY) -> None:
+    _elem(BPF_MAP_UPDATE_ELEM, fd, key, value, flags)
 
 
 BPF_MAP_FREEZE = 22
@@ -586,52 +586,260 @@ def map_delete(fd: int, key: bytes) -> bool:
         return False
 
 
-def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED) -> dict[bytes, bytes]:
+def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED, whole: bool = False) -> dict[bytes, bytes]:
+    """Lo que hay en el mapa. `whole`: entero o un error (OSError), nunca lo que dio tiempo a leer: para quien decide por lo
+    que NO está."""
     out: dict[bytes, bytes] = {}
     key = None
-    for _ in range(limit):
+    for _ in range(limit + 1 if whole else limit):
         cur = ctypes.create_string_buffer(key_size) if key is None else ctypes.create_string_buffer(key, key_size)
         nxt = ctypes.create_string_buffer(key_size)
         attr = _attr([(0, "I", fd), (8, "Q", 0 if key is None else ctypes.addressof(cur)),
                       (16, "Q", ctypes.addressof(nxt))])
         try:
             _sys(BPF_MAP_GET_NEXT_KEY, attr)
-        except BpfError:
+        except BpfError as e:
+            if whole and e.errno != errno.ENOENT:
+                raise
             break
         key = nxt.raw
         try:
             out[key] = _elem(BPF_MAP_LOOKUP_ELEM, fd, key, b"\0" * value_size)[:value_size]
-        except BpfError:
+        except BpfError as e:
+            if whole and e.errno != errno.ENOENT:      # ENOENT: la quitaron entre medias
+                raise
             continue
+    else:
+        if whole:
+            raise BpfError(errno.EAGAIN, "the map changed while it was read")
     return out
+
+
+# lo que deja de cubrir cada programa de la autoprotección si queda sellado (para decirlo); el resto, por su nombre
+PROGRAM_COVERS = {
+    "arx_self_kill": "signals that would kill or stop Arx", "arx_self_trace": "tracing Arx",
+    "arx_self_cgf": "freezing, killing or limiting Arx through its cgroups", "arx_self_own": "Arx's own sealed files",
+    "arx_self_tpm": "the TPM Arx seals with", "arx_self_mkdir": "cgroups created inside Arx's",
+    "arx_self_mount": "mounts over Arx's cgroup tree", "arx_self_move_m": "mounts moved over Arx's cgroup tree",
+    "arx_self_attr": "changes to the times of Arx's cgroups", "arx_cgmv": "Arx's processes moved out of their cgroup",
+}
+
+
+def program_covers(name: str) -> str:
+    return PROGRAM_COVERS.get(name, "")
+
+
+def seal_aux() -> int:
+    """La versión de Arx y del núcleo, en 32 bits: un sello de otra ya no vale."""
+    import zlib
+    from arx import __version__
+    return zlib.crc32(f"{__version__}|{platform.release()}".encode()) & 0xFFFFFFFF
+
+
+def prog_key(name: bytes, prog_type, attach_type, attach_btf_id: int, flags: int) -> bytes:
+    import hashlib
+    return hashlib.sha256(b"%s|%r|%r|%d|%d" % (bytes(name), prog_type, attach_type, int(attach_btf_id),
+                                                int(flags))).digest()
+
+
+def _prog_id(key: bytes) -> int:
+    return int.from_bytes(key[:8], "little")
+
+
+def seal_with(sec) -> None:
+    """gate-vuelve (2): desde aquí, lo que el gate carga se apunta en su conjunto (`sec`, SecretGuard), con el pid de
+    este gate (ANCHOR_GATE_PID); None, nada."""
+    _sealer["sec"] = sec
+    if sec is not None:
+        with _quiet():
+            sec.anchor_put(ANCHOR_GATE_PID, 0, os.getpid(), _boot_seconds(), bytes(32), only=True)
+
+
+def sealed_now() -> dict:
+    """{id: nombre} de lo sellado en el conjunto del gate con esta versión de Arx y del núcleo."""
+    sec = _sealer["sec"]
+    if sec is None:
+        return {}
+    aux = seal_aux()
+    try:
+        have = sec.progs()
+    except OSError:
+        return {}
+    return {aid: _sealer["sealed"].get(aid, "?") for (kind, a, aid) in have if kind == ANCHOR_PROG_SEALED and a == aux}
 
 
 def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
               prog_type: int | None = None, attach_type: int | None = None) -> tuple[int, str]:
-    """(fd, registro del verificador, que solo se le pide si no lo acepta: escribirlo cuesta más que comprobar el programa).
-    `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir). `prog_type`/`attach_type`: otro tipo que un LSM
-    (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry)."""
+    """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir).
+    `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry).
+    gate-vuelve (2), con el conjunto del gate (seal_with): uno sellado no se carga (BpfError); antes de cargar, se apunta
+    que se está cargando; si el verificador lo rechaza (con su registro), queda sellado."""
+    sec, key = _sealer["sec"], None
+    if sec is not None:
+        key = prog_key(name, prog_type, attach_type, attach_btf_id, flags)
+        aid, aux = _prog_id(key), seal_aux()
+        try:
+            have = sec.progs()
+        except OSError:
+            have = {}
+        if (ANCHOR_PROG_SEALED, aux, aid) in have:
+            raise BpfError(125, f"{bytes(name).decode('ascii', 'replace')}: sealed in this boot")   # ECANCELED
+        try:
+            if not _prog_room(sec):
+                raise OSError("no room for program anchors")
+            if not sec.prog_put(ANCHOR_PROG_LOADING, aux, aid, _boot_seconds(), key):
+                key = None                                   # un conjunto de antes, sin el mapa de programas
+        except OSError:
+            key = None
+    try:
+        got = _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type)
+        if key is not None:
+            with _quiet():
+                sec.prog_drop(ANCHOR_PROG_DIED, seal_aux(), _prog_id(key))   # cargó: lo de antes ya no es seguido
+        return got
+    except BpfError as e:
+        may = _sealer.get("may_seal")
+        # solo con el registro del verificador en la mano: sin él, lo negó otro antes (un módulo de seguridad, la
+        # política), y eso se reintenta
+        verifier = bool(str(getattr(e, "verifier_log", "") or "").strip())
+        if key is not None:
+            with _quiet():                               # su «cargando» deja sitio al sello
+                sec.prog_drop(ANCHOR_PROG_LOADING, seal_aux(), _prog_id(key))
+        if key is not None and e.errno in SEAL_ERRNOS and verifier and _prog_room(sec) and \
+                (may is None or may(bytes(name))):
+            with _quiet():
+                sec.prog_put(ANCHOR_PROG_SEALED, seal_aux(), _prog_id(key), _boot_seconds(), key)
+                _sealer["sealed"][_prog_id(key)] = bytes(name).decode("ascii", "replace")
+        raise
+    finally:
+        if key is not None:
+            with _quiet():
+                sec.prog_drop(ANCHOR_PROG_LOADING, seal_aux(), _prog_id(key))
+
+
+def _prog_room(sec) -> bool:
+    """¿Cabe otra ancla de programa en su mapa? (PROG_ANCHORS_MAX)"""
+    try:
+        have = sec.progs()
+    except OSError:
+        return False
+    kinds = (ANCHOR_PROG_LOADING, ANCHOR_PROG_SEALED, ANCHOR_PROG_DIED)
+    return sum(1 for (k, _a, _i) in have if k in kinds) < PROG_ANCHORS_MAX
+
+
+def _boot_seconds() -> float:
+    clk = getattr(time, "CLOCK_BOOTTIME", None)
+    return time.clock_gettime(clk) if clk is not None else time.monotonic()
+
+
+class _quiet:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return exc[0] is not None and issubclass(exc[0], OSError)
+
+
+def _prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
+               prog_type: int | None = None, attach_type: int | None = None) -> tuple[int, str]:
+    """(fd, registro del verificador, que solo se le pide si no lo acepta: escribirlo cuesta más que comprobarlo). Si
+    tampoco carga la segunda vez, el error de la primera con ese registro (verifier_log: vacío, lo negó otro antes del
+    verificador: un módulo de seguridad o la política del sistema)."""
     ibuf = ctypes.create_string_buffer(insns, len(insns))
     lic = ctypes.create_string_buffer(b"Dual BSD/GPL")
-    a = bytearray(_attr([(0, "I", BPF_PROG_TYPE_LSM if prog_type is None else prog_type), (4, "I", len(insns) // 8),
+    ptype = BPF_PROG_TYPE_LSM if prog_type is None else prog_type
+    a = bytearray(_attr([(0, "I", ptype), (4, "I", len(insns) // 8),
                          (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic)), (44, "I", flags),
                          (68, "I", BPF_LSM_MAC if attach_type is None else attach_type), (108, "I", attach_btf_id)]))
     a[48:48 + 16] = name[:15].ljust(16, b"\0")
     try:
-        return _sys(BPF_PROG_LOAD, bytes(a)), ""
+        fd, text = _sys(BPF_PROG_LOAD, bytes(a)), ""
     except BpfError as e:
         first = e
-    log = ctypes.create_string_buffer(LOG_SIZE)
-    struct.pack_into("<IIQ", a, 24, 1, LOG_SIZE, ctypes.addressof(log))
+        log = ctypes.create_string_buffer(LOG_SIZE)
+        struct.pack_into("<IIQ", a, 24, 1, LOG_SIZE, ctypes.addressof(log))
+        try:
+            fd, text = _sys(BPF_PROG_LOAD, bytes(a)), log.value.decode("ascii", "replace")
+        except BpfError:
+            text = log.value.decode("ascii", "replace")
+            err = BpfError(first.errno, f"{first.strerror}: {text[-2000:]}")
+            err.verifier_log = text
+            raise err from None
+    _loaded[fd] = (bytes(name[:15]).decode("ascii", "replace"), ptype)
+    return fd, text
+
+
+_loaded: dict[int, tuple[str, int]] = {}      # fd de un programa cargado → (nombre, tipo)
+_attached: dict[str, int] = {}                # nombre → tipo, de lo enganchado por este proceso
+
+
+def attached_besides_lsm() -> list[str]:
+    """Lo que este proceso tiene enganchado que no es un programa LSM (un tracepoint, un kprobe): lo que sigue en un
+    núcleo que no engancha los LSM. Con lo que cubre cada uno, si se sabe."""
+    return sorted(tr(program_covers(n)) if program_covers(n) else n for n, t in _attached.items()
+                  if t != BPF_PROG_TYPE_LSM)
+
+
+def load_failure(e: BaseException) -> str:
+    """Por qué no cargó: "no_attach" (el núcleo no engancha ese tipo de programa: ENOTSUPP, EOPNOTSUPP), "denied" (lo
+    negó otro antes del verificador: EACCES o EPERM sin su registro), "sealed" (sellado en este arranque) o "error"."""
+    n = getattr(e, "errno", None)
+    if n in (95, 524):
+        return "no_attach"
+    if n == 125:
+        return "sealed"
+    if n in (1, 13) and not str(getattr(e, "verifier_log", "") or "").strip():
+        return "denied"
+    return "error"
+
+
+LOCKDOWN = "/sys/kernel/security/lockdown"
+
+
+def foreign_lsms(lsm_path: str | None = None, lockdown_path: str = LOCKDOWN, progs=None) -> list[str]:
+    """Los módulos de seguridad cargados, además de capability, que deciden sobre bpf(): lockdown con su modo, y en
+    «bpf» los programas LSM que no son de Arx (por su nombre)."""
+    out = []
+    for lsm in lsm_list(lsm_path):
+        if lsm == "capability":
+            continue
+        if lsm == "lockdown":
+            try:
+                with open(lockdown_path, newline="\n") as f:
+                    mode = next((w.strip("[]") for w in f.read().split() if w.startswith("[")), "")
+            except OSError:
+                mode = ""
+            out.append(f"lockdown ({mode})" if mode else lsm)
+            continue
+        if lsm == "bpf":
+            others = _foreign_lsm_programs() if progs is None else list(progs)
+            out.append(f"bpf ({', '.join(others[:6])})" if others else lsm)
+            continue
+        out.append(lsm)
+    return out
+
+
+def _foreign_lsm_programs(limit: int = 512) -> list[str]:
+    from arx.modules import rootcheck
     try:
-        return _sys(BPF_PROG_LOAD, bytes(a)), log.value.decode("ascii", "replace")
-    except BpfError:
-        raise BpfError(first.errno, f"{first.strerror}: {log.value.decode('ascii', 'replace')[-2000:]}") from None
+        ids = rootcheck.bpf_prog_ids(limit) or []
+    except OSError:
+        return []
+    names = []
+    for pid in ids:
+        info = rootcheck.bpf_prog_info(pid)
+        if info and info.get("type") == "lsm" and not str(info.get("name", "")).startswith("arx_"):
+            names.append(str(info.get("name") or f"id {pid}"))
+    return sorted(set(names))
 
 
 def attach(prog_fd: int) -> int:
     """El enlace (un fd): mientras viva, el programa decide; al cerrarse, se suelta."""
-    return _sys(BPF_RAW_TRACEPOINT_OPEN, _attr([(0, "Q", 0), (8, "I", prog_fd)]))
+    link = _sys(BPF_RAW_TRACEPOINT_OPEN, _attr([(0, "Q", 0), (8, "I", prog_fd)]))
+    if prog_fd in _loaded:
+        name, ptype = _loaded[prog_fd]
+        _attached[name] = ptype
+    return link
 
 
 CLOSE_WIDTH = 8        # los hilos que sueltan enlaces a la vez (cuentan en el TasksMax de la unidad)
@@ -2218,20 +2426,26 @@ class SelfGuard:
             self.fds.append(self.ask_fd)
             self.answer_fd = map_create(4, 8, 1, b"arx_self_ans", BPF_MAP_TYPE_ARRAY)
             self.fds.append(self.answer_fd)
+            self.not_loaded: list[str] = []     # gate-vuelve (2): los sellados en este arranque; el resto carga
             for prog, hook, name in ((kill_program, "kill", b"arx_self_kill"),
                                      (ptrace_program, "ptrace", b"arx_self_trace"),
-                                     (cgfile_program, "open", b"arx_self_cgf")):
-                args = (self.off, self.protect_fd, self.state_fd, self.tries_fd) + \
-                    ((self.files_fd,) if prog is cgfile_program else
-                     (self.ask_fd, self.answer_fd) if prog is kill_program else ())
-                fd, _log = prog_load(prog(*args), self.off[hook], name)
+                                     (cgfile_program, "open", b"arx_self_cgf"),
+                                     (arxfile_program, "open", b"arx_self_own")):
+                if prog is arxfile_program:      # cuarta revisión de L3 (M1): el valor de autorización del TPM
+                    args = (self.off, self.protect_fd, self.tries_fd, self.arxfiles_fd)
+                else:
+                    args = (self.off, self.protect_fd, self.state_fd, self.tries_fd) + \
+                        ((self.files_fd,) if prog is cgfile_program else
+                         (self.ask_fd, self.answer_fd) if prog is kill_program else ())
+                try:
+                    fd, _log = prog_load(prog(*args), self.off[hook], name)
+                except BpfError as e:
+                    if load_failure(e) != "sealed":
+                        raise
+                    self.not_loaded.append(name.decode())
+                    continue
                 self.fds.append(fd)
                 self.fds.append(attach(fd))
-            # cuarta revisión de L3 (M1): el valor de autorización de lo que Arx sella en el TPM, solo de Arx
-            fd, _log = prog_load(arxfile_program(self.off, self.protect_fd, self.tries_fd, self.arxfiles_fd),
-                                 self.off["open"], b"arx_self_own")
-            self.fds.append(fd)
-            self.fds.append(attach(fd))
             self.devs_fd = None
             self.exes_fd = None
             self.tpm_guarded = False
@@ -2552,16 +2766,20 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
                  "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, 64, b"arx_sec_anchor"),
-                 "knobs": (4, 16, 4, b"arx_sec_knobs"), "judged": (4, 16, 1, b"arx_sec_judged")}
-SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs")
+                 "knobs": (4, 16, 4, b"arx_sec_knobs"), "judged": (4, 16, 1, b"arx_sec_judged"),
+                 # gate-vuelve (2): las anclas de los programas (cargando, muerto, sellado), aparte de las de la parada
+                 # y la purga: llenar uno no deja sin sitio al otro
+                 "progs": (16, 40, 32, b"arx_sec_progs")}
+SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs", "progs")
 # tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
 # mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
 # escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
 # EPISODE_SEEN, el de otro conjunto (que ya no se puede escribir) que un gate ya tuvo en cuenta. Un conjunto de antes,
 # sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
 # Desde SYSCTL_SCHEMA: `knobs`, lo que el gate les dice a estos programas (KNOB_SYSRQ: la base de kernel.sysrq y hasta cuándo
-# vale una ventana, en el CLOCK_MONOTONIC del núcleo), y `judged`, lo que sec_prog_program le contesta
-SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged")
+# vale una ventana, en el CLOCK_MONOTONIC del núcleo), y `judged`, lo que sec_prog_program le contesta. `progs` (gate-vuelve)
+# no lo usa ningún programa: el gate registrado lo crea en un conjunto que no lo tenga (SecretGuard.ensure_map)
+SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged", "progs")
 SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged")}   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
 KNOB_SYSRQ, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 2, 3
 EPISODE_OPEN, EPISODE_SEEN = 1, 2
@@ -2571,6 +2789,20 @@ EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # retirada con permiso (3, y 4 ya usado)
 ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
 ANCHOR_GATE_LEFT = 5      # el gate que deja su registro al irse: (pid, comienzo en ticks), para no contarse como ajeno
+ANCHOR_PKG_TX = 6         # la transacción del paquete de Arx que el gate avaló: el gestor (pid, comienzo en ticks)
+ANCHOR_DOWNGRADE_REFUSED = 7   # B1: la transacción cuyo prerm no consiguió apartar a Arx: el gestor (pid, comienzo)
+ANCHOR_KDUMP = 8          # el kdump de la distribución ya cargó su kernel en este arranque (selfprotect.kdump_turn)
+ANCHOR_GATE_READY = 9     # gate-vuelve (1): el gate llegó a READY (id: su pid; at: el reloj del arranque)
+# gate-vuelve (2): el programa que se está cargando (si el gate muere en medio, un oops: el siguiente lo sella) y el que
+# quedó sellado (no se vuelve a cargar). En el conjunto del propio gate (nadie más escribe ahí): aux, la versión de Arx y
+# del núcleo (con otra, ya no vale); id y huella, del programa (nombre, tipo, gancho y flags)
+ANCHOR_PROG_LOADING, ANCHOR_PROG_SEALED = 10, 11
+ANCHOR_PROG_DIED = 12     # una muerte del gate cargándolo (la segunda seguida, con el mismo, lo sella)
+ANCHOR_GATE_PID = 13      # el gate que apunta lo que carga (id: su pid): el siguiente pregunta quién lo mató (killed_by)
+ANCHOR_WINDOW = 14        # la última ventana (at: hasta cuándo, reloj de pared): la recupera el gate siguiente
+SEAL_ERRNOS = (22, 13, 7)          # EINVAL, EACCES, E2BIG: el verificador lo rechaza (otra vez igual)…
+PROG_ANCHORS_MAX = 30              # …y como mucho tantas en su mapa (de 32): sitio siempre para la siguiente
+_sealer: dict = {"sec": None, "sealed": {}, "loaded": set(), "may_seal": None}
 
 
 def pin_root() -> str:
@@ -2611,7 +2843,7 @@ def anchor_entries(root: str | None = None) -> list[dict] | None:
                 continue
             return None
         try:
-            items = map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2])
+            items = map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2], whole=True)
         except OSError:
             return None
         finally:
@@ -3166,10 +3398,19 @@ class SecretGuard:
         self.schema = SET_SCHEMA
         return True
 
-    def _new_maps(self) -> None:
-        """Los mapas que traen los esquemas que a este conjunto le faltan: creados ahora (lo que hubiera con ese nombre
-        se sustituye), en «ids» antes de fijarlos."""
-        for name in [n for v, names in SEC_NEW_MAPS.items() if v > getattr(self, "schema", 1) for n in names]:
+    def ensure_map(self, name: str) -> bool:
+        """gate-vuelve: un mapa opcional que ningún programa usa (`progs`) y a este conjunto le falta (uno de antes): lo
+        crea el gate registrado, como los de un esquema nuevo. True si el conjunto lo tiene."""
+        if name not in self.fds and self.path:
+            self._new_maps([name])
+        return name in self.fds
+
+    def _new_maps(self, only: list[str] | None = None) -> None:
+        """Los mapas que traen los esquemas que a este conjunto le faltan (o los de `only`): creados ahora (lo que
+        hubiera con ese nombre se sustituye), en «ids» antes de fijarlos."""
+        names = list(only) if only is not None else \
+            [n for v, names in SEC_NEW_MAPS.items() if v > getattr(self, "schema", 1) for n in names]
+        for name in names:
             ks, vs, n, kname = SEC_MAP_SPECS[name]
             fd = map_create(ks, vs, n, kname, flags=BPF_F_RDONLY_PROG if name in SEC_RDONLY_PROG else 0)
             mid = None
@@ -3462,8 +3703,10 @@ class SecretGuard:
         map_update(fd, episode_key(kind, eid), episode_value(since, sha))
         return True
 
-    def anchor_put(self, kind: int, aux: int, aid: int, at: float, digest: bytes, only: bool = False) -> bool:
-        """Anota un ancla en este conjunto; con `only`, quita antes las demás de ese tipo. False sin el mapa."""
+    def anchor_put(self, kind: int, aux: int, aid: int, at: float, digest: bytes, only: bool = False,
+                   new: bool = False) -> bool:
+        """Anota un ancla en este conjunto; con `only`, quita antes las demás de ese tipo; con `new`, solo si no está (si
+        está, se queda como estaba). False sin el mapa."""
         fd = self.fds.get("anchors")
         if fd is None:
             return False
@@ -3471,16 +3714,48 @@ class SecretGuard:
             for k in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2]):
                 if struct.unpack("<IIQ", k)[0] == int(kind):
                     map_delete(fd, k)
+        try:
+            map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest), *((BPF_NOEXIST,) if new else ()))
+        except OSError as e:
+            if not new or e.errno != errno.EEXIST:
+                raise
+        return True
+
+    def anchor_drop(self, kind: int, aux: int, aid: int) -> None:
+        fd = self.fds.get("anchors")
+        if fd is not None:
+            map_delete(fd, anchor_key(kind, aux, aid))
+
+    def prog_put(self, kind: int, aux: int, aid: int, at: float, digest: bytes) -> bool:
+        """Un ancla de programa (ANCHOR_PROG_*) en su mapa aparte; False sin él (un conjunto de antes)."""
+        fd = self.fds.get("progs")
+        if fd is None:
+            return False
         map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest))
         return True
 
+    def prog_drop(self, kind: int, aux: int, aid: int) -> None:
+        fd = self.fds.get("progs")
+        if fd is not None:
+            map_delete(fd, anchor_key(kind, aux, aid))
+
+    def progs(self) -> dict:
+        """Las anclas de programa de este conjunto: {(tipo, aux, id): (at, digest)}."""
+        fd = self.fds.get("progs")
+        if fd is None:
+            return {}
+        out = {}
+        for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["progs"][2]).items():
+            out[struct.unpack("<IIQ", k)] = (struct.unpack_from("<d", v)[0], bytes(v[8:40]))
+        return out
+
     def anchors(self) -> dict:
-        """Las de este conjunto: {(tipo, aux, id): (at, digest)}."""
+        """Las de este conjunto: {(tipo, aux, id): (at, digest)}. OSError si no se pueden leer todas."""
         fd = self.fds.get("anchors")
         if fd is None:
             return {}
         out = {}
-        for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2]).items():
+        for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2], whole=True).items():
             out[struct.unpack("<IIQ", k)] = (struct.unpack_from("<d", v)[0], bytes(v[8:40]))
         return out
 

@@ -344,9 +344,7 @@ def _write_enrollment(name: str, secret: str, seed: list) -> None:
                "paper off the server, then DELETE this file.", name=name) + "\n\n"
             + tr("Authenticator key: {k}", k=secret) + "\n" + totp.uri(secret, f"{name}@{socket.gethostname()}")
             + "\n\n" + tr("Recovery words: {w}", w=" ".join(seed)) + "\n")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
+    config.write_file(path, text)
     print(tr("   ✓ Superadmin {name} created. Their authenticator key and recovery words are in {path} (0600): hand it "
              "over and delete it.", name=name, path=path))
 

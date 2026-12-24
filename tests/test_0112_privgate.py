@@ -9,6 +9,7 @@ import inspect  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
+import types  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -329,9 +330,14 @@ class Told(Case):
 
     def test_the_gate_looks_at_the_deadlines_and_counts(self):
         """El vigía del gate, por si el hilo está parado en una lectura; y el repaso de cada 2 s, lo que hay que decir."""
-        src = inspect.getsource(gate.run_service)
-        self.assertLess(src.index("_stuck("), src.index("g.privcheck.overdue()"))
-        self.assertLess(src.index("g.privcheck.overdue()"), src.index("(writer.check, g.rounds.check)"))
+        g = types.SimpleNamespace(stop=mock.Mock(**{"wait.side_effect": [False, False, True]}), pending_since=0.0, rounds=None,
+                                  privcheck=mock.Mock(**{"overdue.side_effect": [OSError(5, "x"), None]}))
+        writer = mock.Mock()
+        with mock.patch.object(gate, "_watch_stop"), mock.patch.object(gate, "_take_stop_signal"), \
+                mock.patch.object(gate, "throttle_mark", lambda: None), mock.patch.object(gate, "_look_threads") as threads:
+            gate._watchdog(g, writer)
+        self.assertEqual((g.privcheck.overdue.call_count, writer.check.call_count, threads.call_count), (2, 2, 2))
+        src = inspect.getsource(gate._run_service)
         self.assertLess(src.index('g.rounds.ask("privileged")'), src.index("g.privcheck.flush()"))
 
 

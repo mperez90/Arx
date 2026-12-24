@@ -47,7 +47,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import fusefence, statsig
+from arx.modules import fusefence, statsig, vitals
 from arx.textio import textlines
 
 CN_IDX_PROC = 1
@@ -397,14 +397,21 @@ def _filter_supported(release: str | None = None) -> bool:
     return bool(m) and (int(m.group(1)), int(m.group(2))) >= (6, 6)
 
 
+def _ask(sock, times: int = 1) -> None:
+    """Pide al núcleo los avisos por esa conexión."""
+    data = struct.pack("=II", PROC_CN_MCAST_LISTEN, MY_EVENTS) if _filter_supported() else \
+        struct.pack("=I", PROC_CN_MCAST_LISTEN)
+    payload = struct.pack("=IIIIHH", CN_IDX_PROC, 1, 0, 0, len(data), 0) + data
+    msg = struct.pack("=IHHII", 16 + len(payload), 3, 0, 0, sock.getsockname()[0]) + payload
+    for _ in range(times):
+        sock.send(msg)
+
+
 def _subscribe():
     import socket
     sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_CONNECTOR)
     sock.bind((0, CN_IDX_PROC))
-    data = struct.pack("=II", PROC_CN_MCAST_LISTEN, MY_EVENTS) if _filter_supported() else \
-        struct.pack("=I", PROC_CN_MCAST_LISTEN)
-    payload = struct.pack("=IIIIHH", CN_IDX_PROC, 1, 0, 0, len(data), 0) + data
-    sock.send(struct.pack("=IHHII", 16 + len(payload), 3, 0, 0, sock.getsockname()[0]) + payload)
+    _ask(sock)
     for opt in (getattr(socket, "SO_RCVBUFFORCE", 33), socket.SO_RCVBUF):
         try:
             sock.setsockopt(socket.SOL_SOCKET, opt, 8 * 1024 * 1024)
@@ -412,6 +419,58 @@ def _subscribe():
         except OSError:
             continue
     return sock
+
+
+def _read_loop(sock, enforce, stop=lambda: False) -> None:
+    import errno
+
+    from arx.modules import cnsilence
+    ear = cnsilence.Ear("credentials", _ask, _subscribe, lambda since: lost(enforce))
+    fails, wait = 0, None
+    while not stop():
+        # con un exec a medias se despierta también sin avisos; tras una pérdida, no espera: hasta vaciar la cola el núcleo no
+        # vuelve a avisar de otra (netlink), y al vaciarla se mira /proc otra vez
+        want = 0.0 if _state["behind"] else AWAIT_S if _await else cnsilence.BEAT_S
+        now = time.monotonic_ns()
+        try:
+            if want != wait:
+                sock.settimeout(want)
+                wait = want
+            data = sock.recv(1 << 16)
+            fails = 0
+            ear.heard()
+        except (BlockingIOError, TimeoutError):
+            if _state["behind"]:
+                _state["behind"] = False
+                lost(enforce, again=True)
+            if _await:
+                feed(b"", enforce, idle_ns=now)
+            try:
+                new = ear.quiet(sock)
+            except Exception as _err:  # noqa: BLE001 - comprobarlo nunca para al lector
+                vitals.swallowed("privwatch._read_loop", _err)
+                continue
+            if new is not sock:
+                sock, wait = new, None
+            continue
+        except OSError as e:
+            if e.errno == errno.ENOBUFS:
+                ear.heard()
+                _state["behind"] = True
+                lost(enforce)
+                continue
+            fails += 1   # la conexión falla: con pausa, y a la tercera otra nueva
+            time.sleep(min(30.0, 0.1 * 2 ** fails))
+            if fails % 3 == 0:
+                try:
+                    new = _subscribe()
+                except (OSError, AttributeError):
+                    continue
+                sock.close()
+                sock, wait = new, None
+                lost(enforce)
+            continue
+        feed(data, enforce)
 
 
 def start_reader(enforce) -> bool:
@@ -429,33 +488,8 @@ def start_reader(enforce) -> bool:
     except (OSError, AttributeError):
         return False
 
-    def loop():
-        import errno
-        wait = None
-        while True:
-            # con un exec a medias se despierta también sin avisos; tras una pérdida, no espera: hasta vaciar la cola el
-            # núcleo no vuelve a avisar de otra (netlink), y al vaciarla se mira /proc otra vez
-            want = 0.0 if _state["behind"] else AWAIT_S if _await else None
-            if want != wait:
-                wait = want
-                sock.settimeout(wait)
-            now = time.monotonic_ns()
-            try:
-                data = sock.recv(1 << 16)
-            except (BlockingIOError, TimeoutError):
-                if _state["behind"]:
-                    _state["behind"] = False
-                    lost(enforce, again=True)
-                feed(b"", enforce, idle_ns=now)
-                continue
-            except OSError as e:
-                if e.errno == errno.ENOBUFS:
-                    _state["behind"] = True
-                    lost(enforce)
-                continue
-            feed(data, enforce)
     try:
-        threading.Thread(target=loop, name="arx-privwatch-cn", daemon=True).start()
+        threading.Thread(target=vitals.keep, args=(_read_loop, sock, enforce), name="arx-privwatch-cn", daemon=True).start()
     except (OSError, RuntimeError):
         sock.close()
         return False

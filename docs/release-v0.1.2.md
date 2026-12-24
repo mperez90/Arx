@@ -583,6 +583,18 @@ every Arx.
   from the next reboot), what stops working here (hibernation, kdump, tuned's processor tuning, tools that use
   `/dev/mem`, I/O ports or PCI registers, unsigned modules; never applied while one is loaded, and a high alert if one
   is installed for the next boot) and how to undo it (`arx proposals revert` and a reboot).
+- **Kexec only with your window.** With self-protection on, a kernel for kexec is refused to everyone without a window
+  of an Arx account: sessions, services, systemd-run units and containers. `sudo arx protect modules unlock --minutes
+  10`, then `sudo systemctl kexec`. Normal reboots and soft-reboots need nothing. The window is good for the session that
+  opens it, and a kexec kernel still loaded when it closes is unloaded (`--keep-kexec` keeps it).
+- **Your distribution's kdump keeps working.** Arx recognizes the crash kernel its service loads by its packages
+  and by the initramfs its own tool generated, and every load or unload of a crash kernel is recorded with its unit,
+  program and files. After changing kdump's configuration, `sudo arx protect modules unlock --kdump` accepts it.
+- **Modules the kernel loads on demand.** When the running kernel lacks your distribution's fix for a known flaw that is
+  reached through a module this server does not use (AF_ALG, IPsec ESP, RxRPC, the ebtables snat target), `arx proposals`
+  offers not to load it (`modblock:…`), with what stops working; `arx undo` takes it back, and once the kernel is updated
+  it says so. If an account other than root makes the kernel load a module never seen on this server, the alert says who,
+  with which program and through what, and via which service when one asked on its behalf.
 - Smaller fixes: a file capability exemption can no longer be inherited by another file with the same inode number on
   btrfs, and it is in place from the first boot; transient units are counted with those of whoever asked for them; an
   administrator's root `strace` no longer removes an SSH session's protection; `systemctl stop '<pattern>'` is expanded
@@ -734,6 +746,9 @@ every Arx.
 - A local model over plain http on another machine is refused until `ai.local_insecure_http: true` (step 9 above).
 - With the bpf LSM, `kernel.guard` is `enforce` by default: the kernel refuses what "The kernel cover" lists to
   services and sessions that do not administer (step 10 above).
+- With self-protection on and the bpf LSM, restarting through kexec needs a window (`sudo arx protect modules unlock`),
+  also for a service that loads the kernel on its own; so does loading a different crash kernel after boot.
+- `sudo arx protect modules unlock` opens the window for the session that runs it: load from that same session.
 - A scan with only SYN evidence blocks only new connections from that address, not everything, and never towards the
   host's public ports.
 - A Landlock confinement proposed from now on also limits reads: the homes it was not seen using are out of reach.

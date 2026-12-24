@@ -126,12 +126,7 @@ def _write_mark(ctx: dict) -> tuple[str, str | None]:
     if os.path.exists(mark):
         return mark, None
     try:
-        fd = os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            os.write(fd, f"{ctx.get('by')} {time.time():.0f}\n".encode())
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        config.write_file(mark, f"{ctx.get('by')} {time.time():.0f}\n")
     except OSError as e:
         return mark, tr("{d} could not be deleted ({e})", d=os.path.dirname(mark), e=e.strerror or type(e).__name__)
     return mark, None

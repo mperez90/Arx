@@ -308,13 +308,16 @@ def sites(now: float | None = None, fresh: bool = False) -> frozenset:
     at = _cache["at"]
     if fresh or at is None or not 0 <= now - at < TTL_S:
         found: set[tuple[int, int, int]] = set()
+        whole = True
         for src in (from_tracefs, from_links, from_perf_fds):
             try:
                 found |= src()
             except Exception as e:  # noqa: BLE001 - una fuente que no se puede leer no deja a las otras sin mirar
+                whole = False
                 from arx.modules import vitals
                 vitals.swallowed("uprobes.sites", e)
-        _cache.update(at=now, sites=frozenset(found))
+        # con una fuente sin leer, la lista vale a medias: se da ahora y se rehace al poco (MISS_S), no en TTL_S
+        _cache.update(at=now if whole else now - TTL_S + MISS_S, sites=frozenset(found))
     return _cache["sites"]
 
 

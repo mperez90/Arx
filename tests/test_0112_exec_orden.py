@@ -13,7 +13,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import fusefence, privcontent, privwatch  # noqa: E402
+from arx.modules import cnsilence, fusefence, privcontent, privwatch  # noqa: E402
 from test_0112_cob_kernel import FakeProc, cn_msg  # noqa: E402
 
 MS = 1_000_000
@@ -511,7 +511,7 @@ class Reader(Base):
         """El núcleo dice una vez que perdió avisos, y no lo repite hasta que la cola se vacía."""
         waits, calls, _fed = self.reads(OSError(errno.ENOBUFS, "x"), b"", BlockingIOError())
         self.assertEqual(calls, [(False, True), (True, False)])
-        self.assertEqual(waits, [0.0, None])
+        self.assertEqual(waits, [cnsilence.BEAT_S, 0.0, cnsilence.BEAT_S])
 
     def test_with_an_exec_half_done_it_wakes_up_without_notices(self):
         def enters():
@@ -522,7 +522,7 @@ class Reader(Base):
             privwatch._await.clear()
             return b"b"
         waits, _calls, fed = self.reads(enters, TimeoutError(), ends, b"c")
-        self.assertEqual(waits, [privwatch.AWAIT_S, None])
+        self.assertEqual(waits, [cnsilence.BEAT_S, privwatch.AWAIT_S, cnsilence.BEAT_S])
         self.assertEqual([(data, bool(idle)) for data, idle in fed], [(b"a", False), (b"", True), (b"b", False), (b"c", False)])
 
     def reads(self, *steps):
@@ -547,8 +547,8 @@ class Reader(Base):
         started = {}
 
         class Thread:
-            def __init__(self, target=None, **kw):
-                started["loop"] = target
+            def __init__(self, target=None, args=(), **kw):
+                started["loop"] = lambda: target(*args)
 
             def start(self):
                 pass
@@ -560,7 +560,9 @@ class Reader(Base):
             calls.append((again, privwatch._state["behind"]))
 
         self.addCleanup(privwatch._state.pop, "reader", None)
-        with mock.patch.object(privwatch, "_subscribe", Sock), mock.patch.object(privwatch, "lost", lost), \
+        ear = mock.Mock(quiet=lambda sock: sock)
+        with mock.patch.object(cnsilence, "Ear", return_value=ear), \
+                mock.patch.object(privwatch, "_subscribe", Sock), mock.patch.object(privwatch, "lost", lost), \
                 mock.patch.object(privwatch, "feed", lambda data, enforce=None, idle_ns=0: fed.append((data, idle_ns))), \
                 mock.patch.object(privwatch.threading, "Thread", Thread), \
                 mock.patch.object(os, "geteuid", lambda: 0, create=True):
