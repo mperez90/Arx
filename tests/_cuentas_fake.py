@@ -19,7 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from arx import accounts, config, ed25519, sshsig, totp  # noqa: E402
+from arx import accounts, config, ed25519, obstime, sshsig, totp  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
@@ -125,6 +125,8 @@ class _Gate(unittest.TestCase):
         self.addCleanup(setattr, accounts, "SCRYPT_N", accounts.SCRYPT_N)
         accounts.SCRYPT_N = 2 ** 10
         self.now = time.time()
+        self.wall = 0.0                             # lo que se ha corrido la hora de pared respecto de lo que pasó
+        born = self.now - 5000.0
         self.k = None
         self.pid = CLI
         self.records, self.sent, self.out = [], [], io.StringIO()
@@ -137,7 +139,8 @@ class _Gate(unittest.TestCase):
         self.addCleanup(prepared.stop)
         for p in (mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
                   mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text)),
-                  mock.patch.object(accounts, "_now", lambda: self.now),
+                  mock.patch.object(accounts, "_now", lambda: self.now + self.wall),
+                  mock.patch.object(obstime, "_readings", lambda: (self.now + self.wall, self.now - born, "arranque")),
                   mock.patch.object(selfprotect, "ask_gate", self.ask),
                   # un gate que no contesta aquí es uno parado por la prueba: la orden no espera a que vuelva
                   mock.patch.object(accounts, "ANNOUNCE_WAIT_S", 0.0),
@@ -186,6 +189,11 @@ class _Gate(unittest.TestCase):
     def _serve(self, b, pid):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid):
             self.k._handle(b)
+
+    def day(self, ago=0):
+        """El día observado del gate, como lo guarda en los fallos."""
+        from arx import throttle
+        return throttle._day(self.k._seen_now()[1] - ago * throttle.DAY_S)
 
     def events(self):
         return [e["action"] for e in self.k.events]
@@ -236,9 +244,13 @@ class _Gate(unittest.TestCase):
         config.write_json(path, d)
 
     def serving(self, did, pid=CLI):
-        """Mientras dura, `pid` es la orden que atiende a ese equipo (arx remote serve --device)."""
+        """Mientras dura, `pid` es la orden que atiende a ese equipo (arx remote serve --device), en su sesión de SSH."""
         argv = ["/usr/bin/env", "python3", "/usr/lib/arx/arx.pyz", "remote", "serve", "--device", did]
-        return mock.patch.object(selfprotect, "_arx_argv", lambda p: argv if p == pid else None)
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.multiple(selfprotect, _arx_argv=lambda p: argv if p == pid else None,
+                                                  _in_remote_session=lambda p: p == pid))
+        patches.enter_context(mock.patch.object(selfprotect.Keeper, "_peer_is", lambda k, p: p == pid))
+        return patches
 
     def by_hand(self, fn):
         """Un cambio de accounts.json hecho a mano, sin pasar por ninguna cuenta."""
