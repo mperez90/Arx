@@ -62,9 +62,11 @@ PIN=$(sed -n 's/.*certificate pin \([0-9a-f]\{64\}\).*/\1/p' "$W/witness.log" | 
 
 step "emparejar: código de un solo uso y certificado fijado"
 CODE=$(witness witness pair --url "$URL" | sed -n 's/.*(15 minutes): //p')
-check "un pin equivocado no pasa" bash -c "! python3 -m arx.cli witness add $URL --pin $(printf '0%.0s' $(seq 64)) --code $CODE >/dev/null 2>&1"
+# testigo: se niega con un mensaje suyo (no vacío y sin traceback), no porque se caiga
+refused() { local out; out=$("$@" 2>&1) && return 1; [ -n "$out" ] && ! grep -q Traceback <<<"$out"; }
+check "un pin equivocado no pasa" refused python3 -m arx.cli witness add "$URL" --pin "$(printf '0%.0s' $(seq 64))" --code "$CODE"
 check "emparejado" bash -c "python3 -m arx.cli witness add $URL --pin $PIN --code $CODE | grep -q Paired"
-check "el código ya no vale una segunda vez" bash -c "! python3 -m arx.cli witness add $URL --pin $PIN --code $CODE >/dev/null 2>&1"
+check "el código ya no vale una segunda vez" refused python3 -m arx.cli witness add "$URL" --pin "$PIN" --code "$CODE"
 
 step "el latido llega; lo grave viaja en segundos con su línea del registro"
 python3 -m arx.cli guard --enforce --interval 10 > "$W/guard.txt" 2>&1 &

@@ -149,10 +149,11 @@ before_j=$(vm "grep -c 'systemd-journald' /var/lib/arx/incidents.jsonl 2>/dev/nu
 vm "systemd-run -q --uid=arxlab --unit=arxlab-passfd --collect --wait python3 /tmp/.arxlab-locker/passfd.py /srv/arxlab-fd" \
     >/dev/null 2>&1
 sleep 8
+# testigo: journald es el mismo proceso de antes (MainPID = JPID) y está en su cgroup
 check "journald sigue vivo, sin parar y en su servicio" vm "test \$(systemctl show -p MainPID --value systemd-journald) = $JPID \
     && ! grep -q '^State:.*T' /proc/$JPID/status && grep -q 'systemd-journald.service' /proc/$JPID/cgroup \
     && ! grep -q 1 /sys/fs/cgroup/system.slice/systemd-journald.service/cgroup.freeze 2>/dev/null"
-check "y el journal sigue escribiendo" vm "logger -t arxlab-probe ping-\$\$; sleep 1; journalctl -t arxlab-probe -n 1 --no-pager | grep -q ping"
+check "y el journal sigue escribiendo" vm "p=ping-\$\$-\$(date +%s%N); logger -t arxlab-probe \$p; sleep 1; journalctl -t arxlab-probe --since -1min --no-pager | grep -qF \$p"
 got_j=$(vm "grep -c 'systemd-journald' /var/lib/arx/incidents.jsonl 2>/dev/null || true")
 if [ "$got_j" -gt "$before_j" ]; then
     check "el aviso lo dice: nunca congela un demonio crítico" vm "grep 'systemd-journald' /var/lib/arx/incidents.jsonl | tail -1 | grep -q 'crítico\\|critical'"

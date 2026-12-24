@@ -122,7 +122,8 @@ wait "$EST"
 cat /tmp/arxlab-est.out
 check "una conexión ya abierta desde esa IP sigue" grep -qx ESTABLISHED_OK /tmp/arxlab-est.out
 check "y sigue tras vaciar conntrack (sin SYN no se corta)" grep -qx PICKUP_OK /tmp/arxlab-est.out
-check "una conexión NUEVA desde esa IP se corta" bash -c "! ip netns exec $NS timeout 5 python3 $HELPER new-tcp 2>/dev/null"
+# testigo: el ayudante corrió en el espacio de nombres y dice CUT (3): la red la cortó, no un fallo cualquiera
+check "una conexión NUEVA desde esa IP se corta" bash -c "ip netns exec $NS timeout 5 python3 $HELPER new-tcp 2>/dev/null; [ \$? = 3 ]"
 check "lo que inicia el host hacia esa IP funciona (sus respuestas pasan)" python3 "$HELPER" host-to-ns
 check "una respuesta UDP a una pregunta del host pasa" python3 "$HELPER" udp-ask
 python3 "$HELPER" udp-wait & WAITER=$!
@@ -144,7 +145,7 @@ check "el ping que inicia el host a esa IP vuelve" python3 "$HELPER" ping4
 
 # ── la cadena forward: lo que atraviesa el host ────────────────────────────────────────────────────────────────
 check "una conexión NUEVA desde esa IP hacia la red de detrás del host se corta en forward" \
-  bash -c "! ip netns exec $NS timeout 5 python3 $HELPER fwd-new 2>/dev/null"
+  bash -c "ip netns exec $NS timeout 5 python3 $HELPER fwd-new 2>/dev/null; [ \$? = 3 ]"   # testigo: CUT del ayudante
 check "lo que inicia la red de detrás del host hacia esa IP funciona (sus respuestas cruzan)" \
   ip netns exec "$NS2" python3 "$HELPER" fwd-reply
 
@@ -155,7 +156,7 @@ check "las dos direcciones del «atacante» (global y de enlace) están en scan_
 ip -6 neigh flush dev arxv0 2>/dev/null
 ip -n "$NS" -6 neigh flush dev arxv1 2>/dev/null
 check "una conexión TCP NUEVA por IPv6 desde esa IP se corta" \
-  bash -c "! ip netns exec $NS timeout 5 python3 $HELPER new-tcp6 2>/dev/null"
+  bash -c "ip netns exec $NS timeout 5 python3 $HELPER new-tcp6 2>/dev/null; [ \$? = 3 ]"   # testigo: CUT del ayudante
 check "el descubrimiento de vecinos pasa: el «atacante» resolvió la MAC del host (NS/NA no van por conntrack)" \
   bash -c "ip -n $NS -6 neigh show fd00:200::1 dev arxv1 | grep -Eq 'REACHABLE|STALE|DELAY|PROBE'"
 check "lo que inicia el host por IPv6 hacia esa IP funciona" python3 "$HELPER" host-to-ns6

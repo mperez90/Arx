@@ -156,12 +156,14 @@ echo "    (detectado a los $(( $(date +%s) - T0 )) s; dos ventanas de 5 min por 
 check "su salida, limitada en el núcleo" waitfor 30 vm "nft list chain inet arx exfil | grep -q 'arx-exfil-'"
 sleep 12
 r1=$(rate); echo "    con el límite: $((r1 / 1024)) KB/s"
+# testigo: algo sale (más de 100 KB/s): el servicio sigue y la medida corrió
 check "limitada a ~1 MB/s (sigue funcionando, despacio)" test "$r1" -lt 1500000 -a "$r1" -gt 100000
 check "el límite va antes del contador (lo descartado no cuenta)" vm "nft list chain inet arx exfil | \
     awk '/limit rate over/ {l=NR} /counter name/ {c=NR} END {exit !(l && c && l < c)}'"
 check "arx undo lo lista" vm "arx undo 2>/dev/null | grep -q '$SVC\\|arxlab-exfil'"
 vm "python3 -c \"$(undo_py arxlab-exfil)\"" >/dev/null 2>&1
-check "arx undo quita el límite" waitfor 20 vm "! nft list chain inet arx exfil | grep -q 'arx-exfil-'"
+# testigo: nft lista la tabla de Arx (si no, «no está la regla» no dice nada)
+check "arx undo quita el límite" waitfor 20 vm "t=\$(nft list table inet arx) && ! grep -q 'arx-exfil-' <<<\"\$t\""
 sleep 12
 r2=$(rate); echo "    sin el límite: $((r2 / 1024)) KB/s"
 check "y vuelve a su velocidad" test "$r2" -gt 3000000
@@ -201,8 +203,10 @@ print(round(at - t, 1))
 PY")
 echo "    detectada a los ${lat} s de abrirse la conexión"
 check "en segundos, no al barrido siguiente (≤ 12 s)" python3 -c "import sys; sys.exit(0 if 0 <= float('$lat') <= 12 else 1)"
+# testigo: cada rama dice algo que se vio: el destino en la tabla, systemd con la unidad parada o el proceso en T
 check "contenida: el destino cortado o el intérprete parado" waitfor 30 vm "nft list table inet arx | grep -q '$A' || \
-    ! systemctl is-active -q arxlab-rs || grep -q '^State:.*T' /proc/\$(systemctl show -p MainPID --value arxlab-rs)/status"
+    { s=\$(systemctl show -p ActiveState --value arxlab-rs) && { [ \"\$s\" = inactive ] || [ \"\$s\" = failed ]; }; } || \
+    grep -q '^State:.*T' /proc/\$(systemctl show -p MainPID --value arxlab-rs)/status"
 
 step "4. otra reverse shell al MISMO destino, de otro usuario (nobody), en la ventana de deduplicado"
 # el bloqueo del destino de la primera se levanta: así la segunda conecta (y se ve si Arx la detecta por sí misma)

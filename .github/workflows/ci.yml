@@ -183,7 +183,8 @@ jobs:
             set -euo pipefail
             dnf -y -q install --allowerasing "$PY" rpm-build rpm-sign gnupg2 shadow-utils util-linux procps-ng findutils >/dev/null
             useradd -m t
-            cp -r /src /home/t/arx && chown -R t /home/t/arx
+            cp -r /src /home/t/arx
+            chown -R t /home/t/arx
             P=off; L=; [ -d /priv/tests ] && P=/priv && L=/privlogs/tests-el.log
             echo "▸ suite como usuario normal con $($PY --version)"
             S=.github/skips/test.txt
@@ -450,7 +451,7 @@ jobs:
           if [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
             python3 packaging/pgp.py dearmor packaging/arx-archive-keyring.asc "$RUNNER_TEMP/keyring.gpg"
             gpgv --keyring "$RUNNER_TEMP/keyring.gpg" signed/SHA256SUMS.asc signed/SHA256SUMS
-            (cd signed && sha256sum -c SHA256SUMS)
+            (cd signed || exit 1; sha256sum -c SHA256SUMS)
             cmp dist/arx.pyz signed/arx.pyz
             # L3-4: el .deb publicado puede llevar la declaración del mantenedor (_arx-release): mismos miembros que el
             # que construyó la CI, y es ese el que se publica
@@ -459,7 +460,7 @@ jobs:
             cp signed/arx_all.deb signed/arx.noarch.rpm signed/install.sh signed/SHA256SUMS signed/SHA256SUMS.asc dist/
           else
             cp packaging/install.sh dist/
-            (cd dist && sha256sum arx_all.deb arx.noarch.rpm arx.pyz install.sh > SHA256SUMS)
+            (cd dist || exit 1; sha256sum arx_all.deb arx.noarch.rpm arx.pyz install.sh > SHA256SUMS)
           fi
           cat dist/SHA256SUMS
       - name: Build provenance (verify with `gh attestation verify <file> -R mperez90/Arx`)

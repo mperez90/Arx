@@ -10,6 +10,7 @@
 set -u
 MIN=${1:-100}
 OUT=${2:-field-out}
+DIAG_T0=$(date +%s)   # el journal que se guarda, desde aquí
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$OUT"
 log() { printf '%s %s\n' "$(date -u +%T)" "$*"; }
@@ -66,6 +67,6 @@ while [ "${EPOCHSECONDS}" -lt "$end" ]; do
 done
 log "watch done: $stalls stall(s)"
 cp /var/lib/arx/incidents.jsonl "$OUT/" 2>/dev/null
-journalctl -u arx --no-pager > "$OUT/journal.txt" 2>&1
-journalctl -k --no-pager -o short-monotonic > "$OUT/kernel.txt" 2>&1
+journalctl -u arx --no-pager --since "@$DIAG_T0" > "$OUT/journal.txt" 2>&1
+journalctl -k --no-pager -o short-monotonic --since "@$DIAG_T0" > "$OUT/kernel.txt" 2>&1
 exit 0

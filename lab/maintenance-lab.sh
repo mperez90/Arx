@@ -37,9 +37,21 @@ for name in sys.argv[1:]:
 inv() { v systemctl show arx -p InvocationID --value | tr -d '[:space:]'; }
 incidents_count() { v sh -c 'test ! -f /var/lib/arx/incidents.jsonl || wc -l < /var/lib/arx/incidents.jsonl' | tr -d '[:space:]'; }
 no_zip_errors() {  # $1 = InvocationID
-  [ -n "$1" ] && ! limactl shell "$VM" sudo journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID="$1" 2>/dev/null \
-    | grep -qE 'ZipImportError|bad local file header'
+  local out
+  [ -n "$1" ] || return 1
+  out=$(limactl shell "$VM" sudo journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID="$1" 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1          # testigo: el journal de esa invocación se leyó y trae algo
+  ! grep -qE 'ZipImportError|bad local file header' <<<"$out"
 }
+new_and_clean() { [ -n "$1" ] && [ "$1" != "$2" ] && no_zip_errors "$1"; }   # $1 = la invocación nueva, $2 = la de antes
+# testigo: /run/arx existe (arx-gate lo conserva al parar: RuntimeDirectoryPreserve): que falte una marca dice algo
+no_mark() { v sh -c "test -d /run/arx && test ! -e /run/arx/$1"; }
+no_marks() { no_mark package-upgrade-active && no_mark planned-stop; }
+# testigo: systemd contesta el estado de arx (inactive o failed); no basta con que systemctl o la VM fallen
+arx_stopped() { local s; s=$(v systemctl show -p ActiveState --value arx) || return 1; s=${s%$'\r'}
+  [ "$s" = inactive ] || [ "$s" = failed ]; }
+# testigo: la VM contesta, el .deb está y dpkg sale con 1 (su error), no con el código de limactl o de ssh
+dpkg_refuses() { v test -f "$1" || return 1; v dpkg -i "$1" >/dev/null 2>&1; [ $? = 1 ]; }
 no_self_stopped_since() {  # $1 = líneas de incidents.jsonl antes de la operación
   v python3 - "${1:-0}" <<'PY'
 import json, sys
@@ -116,7 +128,7 @@ data = open(path, "rb").read()
 assert b"MemoryMax=512M" in data, data
 assert json.load(open("/var/lib/arx/self.json"))[path] == hashlib.sha256(data).hexdigest()
 PY
-check "no quedan marcas de la actualización" v sh -c 'test ! -e /run/arx/package-upgrade-active && test ! -e /run/arx/planned-stop'
+check "no quedan marcas de la actualización" no_marks
 
 step "una actualización desde v0.0.8rc5 que falla al desempaquetar deja a Arx en marcha (B71)"
 clean_victim
@@ -136,15 +148,13 @@ v bash -c 'set -e; rm -rf /tmp/b71 && mkdir -p /tmp/b71/other/DEBIAN /tmp/b71/ot
   dpkg-deb -R /tmp/arxsrc/dist/arx_all.deb /tmp/b71/arx && mkdir -p /tmp/b71/arx/usr/share/arx-b71
   echo arx > /tmp/b71/arx/usr/share/arx-b71/conflict
   dpkg-deb --root-owner-group -b /tmp/b71/arx /tmp/b71/arx.deb >/dev/null'
-check "dpkg aborta la actualización (fichero de otro paquete)" \
-  sh -c "! limactl shell '$VM' sudo dpkg -i /tmp/b71/arx.deb >/dev/null 2>&1"
+check "dpkg aborta la actualización (fichero de otro paquete)" dpkg_refuses /tmp/b71/arx.deb
 check "sigue instalada la 0.0.8~rc5" \
   sh -c "limactl shell '$VM' sudo dpkg-query -W -f='\${Version} \${Status}' arx | grep -qx '0.0.8~rc5 install ok installed'"
 check "Arx vuelve a estar activo tras el abort (antes se quedaba parado y sin aviso)" wait_for 30 v systemctl is-active -q arx
 INV_B71B=$(inv)
-check "es un proceso nuevo, del archive anterior y sin errores de zipimport" \
-  sh -c "[ -n '$INV_B71B' ] && [ '$INV_B71B' != '$INV_B71' ] && ! limactl shell '$VM' sudo journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID='$INV_B71B' | grep -qE 'ZipImportError|bad local file header'"
-check "no quedan marcas de la operación" v sh -c 'test ! -e /run/arx/package-upgrade-active && test ! -e /run/arx/planned-stop'
+check "es un proceso nuevo, del archive anterior y sin errores de zipimport" new_and_clean "$INV_B71B" "$INV_B71"
+check "no quedan marcas de la operación" no_marks
 check "y la parada planeada no dejó un self_stopped espurio" no_self_stopped_since "$INC_B71"
 v bash -c 'dpkg --purge arx-b71-other >/dev/null 2>&1; rm -rf /tmp/b71'
 
@@ -191,8 +201,7 @@ check "el nuevo proceso publica readiness con los dos watchers" wait_for 45 watc
 INV_AFTER=$(v systemctl show arx -p InvocationID --value | tr -d '[:space:]')
 new_invocation() { [ -n "$INV_AFTER" ] && [ "$INV_AFTER" != "$INV_BEFORE" ]; }
 check "la actualización reemplazó el proceso antes de cualquier import mezclado" new_invocation
-check "el journal de la nueva invocación no tiene errores de zipimport" \
-  sh -c "! limactl shell '$VM' sudo journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID='$INV_AFTER' 2>/dev/null | grep -qE 'ZipImportError|bad local file header'"
+check "el journal de la nueva invocación no tiene errores de zipimport" no_zip_errors "$INV_AFTER"
 check "la parada de actualización no genera self_stopped espurio" \
   v python3 - "$INCIDENTS_BEFORE" <<'PY'
 import json, sys
@@ -208,16 +217,16 @@ PY
 step "una actualización con Arx detenido conserva ese estado"
 v bash -c 'systemctl stop arx.service && rm -f /run/arx/package-upgrade-active /run/arx/planned-stop'
 check "reinstalar con el guardián detenido termina correctamente" v dpkg -i /tmp/arxsrc/dist/arx_all.deb
-check "postinst no arranca un Arx que ya estaba detenido" v sh -c '! systemctl is-active -q arx'
-check "no queda una marca que provoque un arranque posterior" v test ! -e /run/arx/package-upgrade-active
+check "postinst no arranca un Arx que ya estaba detenido" arx_stopped
+check "no queda una marca que provoque un arranque posterior" no_mark package-upgrade-active
 
 step "una marca heredada no reanima un Arx que alguien arrancó y paró después"
 v bash -c 'mkdir -p /run/arx && : > /run/arx/package-upgrade-active'
 v systemctl start arx
-check "el guardián borra la marca al arrancar como servicio" wait_for 30 v test ! -e /run/arx/package-upgrade-active
+check "el guardián borra la marca al arrancar como servicio" wait_for 30 no_mark package-upgrade-active
 v systemctl stop arx
 check "actualizar después termina correctamente" v dpkg -i /tmp/arxsrc/dist/arx_all.deb
-check "y respeta la parada manual" v sh -c '! systemctl is-active -q arx'
+check "y respeta la parada manual" arx_stopped
 v systemctl start arx
 check "Arx activo de nuevo" wait_for 40 v systemctl is-active -q arx
 
@@ -225,16 +234,16 @@ step "un arranque fallido deja el paquete reintentable con dpkg --configure -a"
 check "readiness antes de actualizar" wait_for 45 watch_ready
 INC_R=$(incidents_count)
 lab_dropin refuse-start "RefuseManualStart=yes"
-check "dpkg informa del arranque rechazado" sh -c "! limactl shell '$VM' sudo dpkg -i /tmp/arxsrc/dist/arx_all.deb >/dev/null 2>&1"
+check "dpkg informa del arranque rechazado" dpkg_refuses /tmp/arxsrc/dist/arx_all.deb
 check "el paquete queda a medio configurar" sh -c "limactl shell '$VM' sudo dpkg-query -W -f='\${Status}' arx | grep -q half-configured"
-check "Arx sigue parado, sin arrancar a medias" v sh -c '! systemctl is-active -q arx'
+check "Arx sigue parado, sin arrancar a medias" arx_stopped
 check "la marca se conserva para el reintento" v test -e /run/arx/package-upgrade-active
-check "la parada planeada no se queda viva" v test ! -e /run/arx/planned-stop
+check "la parada planeada no se queda viva" no_mark planned-stop
 lab_dropin refuse-start
 check "dpkg --configure -a completa la configuración" v dpkg --configure -a
 check "y vuelve a arrancar a Arx" wait_for 30 v systemctl is-active -q arx
 check "el paquete queda configurado" sh -c "limactl shell '$VM' sudo dpkg-query -W -f='\${Status}' arx | grep -qx 'install ok installed'"
-check "sin marca tras el reintento" v test ! -e /run/arx/package-upgrade-active
+check "sin marca tras el reintento" no_mark package-upgrade-active
 check "readiness tras el reintento" wait_for 45 watch_ready
 check "sin self_stopped espurio en todo el ciclo" no_self_stopped_since "$INC_R"
 check "la invocación del reintento no tiene errores de zipimport" no_zip_errors "$(inv)"
@@ -243,10 +252,10 @@ step "una parada fallida aborta antes de reemplazar el zipapp"
 INV_S=$(inv)
 PYZ_S=$(v stat -c '%i.%Y' /usr/lib/arx/arx.pyz | tr -d '[:space:]')
 lab_dropin refuse-stop "RefuseManualStop=yes"
-check "dpkg aborta la actualización" sh -c "! limactl shell '$VM' sudo dpkg -i /tmp/arxsrc/dist/arx_all.deb >/dev/null 2>&1"
+check "dpkg aborta la actualización" dpkg_refuses /tmp/arxsrc/dist/arx_all.deb
 check "el guardián sigue vivo con la misma invocación" test "$(inv)" = "$INV_S"
 check "el zipapp en uso no se reemplazó" test "$(v stat -c '%i.%Y' /usr/lib/arx/arx.pyz | tr -d '[:space:]')" = "$PYZ_S"
-check "no quedan marcas de esa operación" v sh -c 'test ! -e /run/arx/package-upgrade-active && test ! -e /run/arx/planned-stop'
+check "no quedan marcas de esa operación" no_marks
 check "el paquete sigue instalado" sh -c "limactl shell '$VM' sudo dpkg-query -W -f='\${Status}' arx | grep -qx 'install ok installed'"
 lab_dropin refuse-stop
 check "Arx queda activo para el control OOM" wait_for 40 v systemctl is-active -q arx
@@ -319,7 +328,9 @@ for name in ("dpkg", "apt-get", "apt-cache"):
 PY
 
 step "control: la misma presión dentro de arx.service agota su memcg"
-CONTROL_START=$(v date +%s | tr -d '[:space:]')
+CONTROL_START=$(v date +%s)
+CONTROL_START=${CONTROL_START%$'\r'}
+[[ "$CONTROL_START" =~ ^[0-9]+$ ]] || { fail "la marca de tiempo de la VM no es un instante ($CONTROL_START)"; exit 1; }
 svc_high() { v awk '$1 == "high" {print $2}' /sys/fs/cgroup/system.slice/arx.service/memory.events 2>/dev/null | tr -d '[:space:]'; }
 H0=$(svc_high)
 # Con plazo: en Debian 6.12 el kernel mata a los ~2 min; en Ubuntu 6.8 MemoryHigh la estrangula durante decenas de

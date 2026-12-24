@@ -91,7 +91,7 @@ input(type="imtcp" port="6514" ruleset="arxlab_tls" StreamDriver.Name="gtls" Str
 EOF
 rx "chown root:syslog $RXD/rx.key; chmod 0640 $RXD/rx.key; chmod 0644 $RXD/*.pem; chown syslog:adm /var/log/arxlab; systemctl restart rsyslog"
 check "rsyslog escucha 5514/udp, 5515/tcp y 6514/tcp" waitfor 15 rx "ss -lun | grep -q ':5514 ' && ss -ltn | grep -q ':5515 ' && ss -ltn | grep -q ':6514 '"
-rx "ss -ltn | grep -q ':6514 '" || rx "journalctl -u rsyslog -n 20 --no-pager | grep -i error | tail -4"
+rx "ss -ltn | grep -q ':6514 '" || rx "journalctl --no-pager _SYSTEMD_INVOCATION_ID=\$(systemctl show -p InvocationID --value rsyslog) | grep -i error | tail -4"
 
 step "2. Arx de este árbol en $VM, con sus destinos"
 vm "rm -rf /tmp/arxsrc; mkdir -p /tmp/arxsrc /root/arx-export-lab; cp -a /etc/arx/config.json /etc/arx/secrets.json /root/arx-export-lab/ 2>/dev/null; true"
@@ -188,7 +188,8 @@ for m in sent:
 ")
 check "botón «Autorizar» presente" test -n "$AUTH"
 curl -fsS -X POST -d "{\"chat\": $CHAT, \"data\": \"$AUTH\"}" "$TG/press" >/dev/null
-check "«Autorizar» (reversible, sin código) devuelve el cron a como estaba" waitfor 60 vm "! test -e /etc/cron.d/arx-export-lab"
+# testigo: /etc/cron.d está
+check "«Autorizar» (reversible, sin código) devuelve el cron a como estaba" waitfor 60 vm "test -d /etc/cron.d && ! test -e /etc/cron.d/arx-export-lab"
 check "Telegram recibió la respuesta y se quitaron los botones" waitfor 20 python3 -c "
 import json,sys,urllib.request
 sent=json.load(urllib.request.urlopen('$TG/sent'))
@@ -219,7 +220,8 @@ sent=json.load(urllib.request.urlopen('$TG/sent'))
 sys.exit(0 if any(('6-digit' in m.get('text','') or '6 dígitos' in m.get('text','')) for m in sent if m['method']=='sendMessage') else 1)"
 check "sin el código sigue bloqueado" vm "arx undo 2>/dev/null | grep -q '$RXIP'"
 curl -fsS -X POST -d "{\"chat\": $CHAT, \"text\": \"$(code)\"}" "$TG/say" >/dev/null
-check "con el código: desbloqueado" waitfor 30 vm "! arx undo 2>/dev/null | grep -q '$RXIP'"
+# testigo: arx undo contesta (sale bien) y en lo que lista ya no está la IP
+check "con el código: desbloqueado" waitfor 30 vm "o=\$(arx undo 2>/dev/null) && ! grep -q '$RXIP' <<<\"\$o\""
 check "lo del escaneo llega a rsyslog TCP después (la cola no perdió nada)" waitfor 120 rx "grep -q '|port_scan|' /var/log/arxlab/tcp.log"
 check "arx doctor: ningún destino en fallo al final" waitfor 120 vm "arx doctor 2>/dev/null | grep -E '^ *. *export' | grep -vq 'falla\|failing'"
 

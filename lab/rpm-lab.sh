@@ -185,15 +185,21 @@ check "arx ≤ 0,6 % de un núcleo" python3 -c "import sys; sys.exit(0 if $ARX_P
 check "arx-gate ≤ 0,2 %" python3 -c "import sys; sys.exit(0 if $GATE_PCT <= 0.2 else 1)"
 
 step "10. SELinux"
-check "ninguna denegación (AVC) de Arx en todo el lab" vb '! ausearch --input-logs -m AVC -ts today -c python3.11 >/dev/null 2>&1'
+# testigo: ausearch leyó el registro y lo dice («<no matches>»), no basta con que falle
+check "ninguna denegación (AVC) de Arx en todo el lab" vb 'ausearch --input-logs -m AVC -ts today -c python3.11 2>&1 | grep -q "<no matches>"'
 check "doctor: sin denegaciones para Arx" vb 'arx doctor 2>&1 | grep -q "no SELinux denial for Arx"'
 
 step "11. desinstalar"
-check "dnf remove" vb 'dnf -y -q remove arx >/dev/null 2>&1; ! rpm -q arx >/dev/null'
-check "sin unidades de Arx" vb '! ls /etc/systemd/system/arx*.service /etc/systemd/system/arx-maintenance.slice 2>/dev/null | grep -q .'
-check "sin tabla nft de Arx" vb '! nft list tables | grep -q "inet arx"'
-check "sin drop-ins de Arx" vb '! ls /etc/systemd/system/*.service.d/ 2>/dev/null | grep -q arx'
-check "sin 50-arx.rules" vb '! test -e /etc/audit/rules.d/50-arx.rules'
+# testigo: rpm contesta que no está
+check "dnf remove" vb 'dnf -y -q remove arx >/dev/null 2>&1; rpm -q arx 2>&1 | grep -q "is not installed"'
+# testigo: el directorio de las unidades está
+check "sin unidades de Arx" vb 'test -d /etc/systemd/system && ! ls /etc/systemd/system/arx*.service /etc/systemd/system/arx-maintenance.slice 2>/dev/null | grep -q .'
+# testigo: nft contesta la lista de tablas
+check "sin tabla nft de Arx" vb 't=$(nft list tables) && ! grep -q "inet arx" <<<"$t"'
+# testigo: el directorio de las unidades está
+check "sin drop-ins de Arx" vb 'test -d /etc/systemd/system && ! ls /etc/systemd/system/*.service.d/ 2>/dev/null | grep -q arx'
+# testigo: el directorio de las reglas de auditd está
+check "sin 50-arx.rules" vb 'test -d /etc/audit/rules.d && test ! -e /etc/audit/rules.d/50-arx.rules'
 
 vb 'rm -f /etc/cron.d/arxlab; dnf -y -q remove tree >/dev/null 2>&1'
 echo
