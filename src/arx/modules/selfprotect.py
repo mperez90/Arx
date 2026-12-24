@@ -5403,9 +5403,14 @@ class Keeper:
         if hasattr(kc, "valuable_seed_live") and mono - self.__dict__.get("_vlive_seed", -LIVE_SEED_S) >= LIVE_SEED_S:
             self._vlive_seed = mono   # ktrees-map: lo proyectado antes de que el freno lo viera, y lo que ya no está
             try:
-                kc.valuable_seed_live()
+                rep = kc.valuable_seed_live() or {}
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
+                rep = {}
+            for kind, key in (("valuable_live_over", "over"), ("valuable_reserve_full", "full"),
+                              ("valuable_live_stranger", "strangers")):
+                for item in rep.get(key) or []:
+                    self._event(kind, **item, **({"user": _user(item["uid"])} if "uid" in item else {}))
         try:
             got = kc.valuable_attempts()
             dirs = kc.valuable_dir_attempts() if hasattr(kc, "valuable_dir_attempts") else []

@@ -210,6 +210,23 @@ class LiveReserve(unittest.TestCase):
         selfprotect.Keeper._valuable_tick(k, kc)                      # cada LIVE_SEED_S, no en cada vuelta
         self.assertEqual(seeded, [1])
 
+    def test_the_pass_says_what_is_over_full_or_strange(self):
+        from arx.modules import gate, selfprotect
+        kc, calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        kc.valuable_seed_live = lambda: {"over": [{"tree": T, "account": 1000, "uid": 1000, "n": 5, "budget": 2}],
+                                         "full": [{"tree": T, "reserve": 4, "accounts": [
+                                             {"account": 2001, "uid": 2001, "above": 3, "n": 3}]}],
+                                         "strangers": [{"tree": T, "uid": 4242, "n": 200}]}
+        kc.valuable_attempts = lambda: []
+        k._valuable_learn = lambda kc_: None
+        selfprotect.Keeper._valuable_tick(k, kc)
+        acts = sorted(e["action"] for e in k.events)
+        self.assertEqual(acts, ["valuable_live_over", "valuable_live_stranger", "valuable_reserve_full"])
+        kinds = {f["kind"]: f["sev"] for f in gate.findings(k.events)}
+        self.assertEqual(kinds, {"valuable_live_over": "high", "valuable_reserve_full": "high",
+                                 "valuable_live_stranger": "med"})
+
 
 class NewTrees(unittest.TestCase):
     def fixed(self):

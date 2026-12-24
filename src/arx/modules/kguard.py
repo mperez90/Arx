@@ -1397,7 +1397,7 @@ class KernelCover:
     def valuable_seed_live(self) -> int:
         """ktrees-map: lo proyectado con escritura antes de que el freno lo viera, de /proc/*/maps (kshield.seed_live)."""
         vb = getattr(self, "valuable", None)
-        return vb.seed_live() if vb is not None and hasattr(vb, "seed_live") else 0
+        return vb.seed_live() if vb is not None and hasattr(vb, "seed_live") else {}
 
     def valuable_live_counts(self) -> dict:
         vb = getattr(self, "valuable", None)

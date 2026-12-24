@@ -9850,6 +9850,24 @@ ES = {
     "load the btrfs module with its BTF (a kernel of your distribution has it) or give each of those trees its own disk":
         "carga el módulo de btrfs con su BTF (lo trae un núcleo de tu distribución) o da a cada uno de esos árboles su "
         "propio disco",
+    "a container (uid {uid})":
+        "un contenedor (uid {uid})",
+    "{who} has {n} files of {tree} mapped shared and writable, more than its budget ({budget}): its next new mapping there is refused":
+        "{who} tiene {n} ficheros de {tree} proyectados compartidos y con escritura, más que su presupuesto ({budget}): "
+        "su siguiente proyección nueva ahí se niega",
+    "one call can write into every file already mapped; if it is yours, set this tree's budget (it asks for your Arx account):  {cmd}":
+        "una sola llamada puede escribir en todo lo ya proyectado; si es tuyo, fija el presupuesto de este árbol (pide "
+        "tu cuenta de Arx):  {cmd}",
+    "the shared reserve of {tree} ({reserve} mappings) is full; above their minimum: {listing}":
+        "la reserva común de {tree} ({reserve} proyecciones) está llena; por encima de su mínimo: {listing}",
+    "only the account holding most gets its next mapping refused; if it is a load of yours, set this tree's budget (it asks for your Arx account):  {cmd}":
+        "solo a la cuenta que más lleva se le niega la siguiente; si es una carga tuya, fija el presupuesto de este árbol "
+        "(pide tu cuenta de Arx):  {cmd}",
+    "uid {uid}, which is not an account of this server nor of a known container, has {n} files of {tree} mapped shared and writable":
+        "el uid {uid}, que no es una cuenta de este servidor ni de un contenedor conocido, tiene {n} ficheros de {tree} "
+        "proyectados compartidos y con escritura",
+    "look at what runs with that uid (ps -u {uid}); a program that changes its uid to look like many accounts does this":
+        "mira qué corre con ese uid (ps -u {uid}); así hace un programa que cambia de uid para parecer muchas cuentas",
     "writable shared mappings count once per file and window (this kernel cannot go through the live ones)":
         "las proyecciones compartidas con escritura cuentan una vez por fichero y ventana (este núcleo no puede recorrer "
         "las vivas)",

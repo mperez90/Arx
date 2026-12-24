@@ -37,15 +37,19 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "f_flags": 48, "bf_user_path": 72, "backing_file_tid": 4040, "kf_rdonly_cast": 5050,
        "path_mnt": 0, "vfs_sb": 8, "d_sb": 56, "task_flags": 216, "tgid": 220, "group_leader": 224,
        "start_boottime": 232, "thread_pid": 240, "task_ptrace": 248, "pid_level": 4, "pid_numbers": 8, "upid_nr": 0,
-       "s_magic": 24, "f_mapping": 200, "mapping_host": 0, "mmap_writable": 16}
+       "s_magic": 24, "f_mapping": 200, "mapping_host": 0, "mmap_writable": 16,
+       "cred_user_ns": 40, "ns_parent": 0, "ns_level": 8, "ns_owner": 12}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
        "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18,
        "vabudget": 19, "vtotal": 20, "vwinused": 21, "vstopped": 22, "vcgc": 24, "vself": 25, "vcgdeep": 26,
-       "vtsub": 27, "vansub": 28, "vlive": 30, "vlivecnt": 31, "vtlcap": 32}
+       "vtsub": 27, "vansub": 28, "vlive": 30, "vlivecnt": 31, "vtlcap": 32,
+       "vhostuid": 33, "vctr": 34, "vliveflag": 35}
 KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8, 18: 4, 19: 8,
-       20: 4, 21: 16, 22: 4, 24: 16, 25: 4, 26: 8, 27: 16, 28: 16, 30: 24, 31: 8, 32: 4}
+       20: 4, 21: 16, 22: 4, 24: 16, 25: 4, 26: 8, 27: 16, 28: 16, 30: 24, 31: 8, 32: 4, 33: 4, 34: 8,
+       35: 8}
 VALUE = {3: 8, 4: 8, 5: 32, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4, 16: 8, 17: 56, 18: 8, 19: 8,
-         20: 32, 21: 8, 22: 16, 24: 16, 25: 16, 26: 4, 27: 8, 28: 8, 30: 16, 31: 8, 32: 8}
+         20: 32, 21: 8, 22: 16, 24: 16, 25: 16, 26: 4, 27: 8, 28: 8, 30: 16, 31: 8, 32: 8, 33: 4,
+         34: 4, 35: 8}
 BIRTH = 777 * 10_000_000                                     # el nacimiento del proceso que escribe (ns)
 TASK, LOGINUID, SES = 0x50000, 1000, 4242
 S_IFREG, S_IFDIR, S_IFLNK, S_IFBLK = 0o100000, 0o040000, 0o120000, 0o060000
@@ -2600,17 +2604,90 @@ class LiveMappings(unittest.TestCase):
         self.assertEqual(fs.spent(), 1)                                # no otra vez
         self.assertEqual(self.live(fs)[1], 1)                          # pero viva
 
-    def test_accounts_without_a_learned_budget_share_the_trees_reserve(self):
+    def flag(self, fs, uid, bits):
+        fs.vm.update(35, struct.pack("<Q", (uid << 32) | 1), struct.pack("<Q", bits))
+
+    def test_a_full_reserve_refuses_only_the_one_marked_as_holding_most(self):
         fs = Fs(budget=10)
         fs.vm.update(32, struct.pack("<I", 1), struct.pack("<Q", 4))  # la reserva del árbol: 4
         for uid, n in ((1001, 3), (1002, 1)):
             fs.as_user(uid)
             self.assertEqual([self.mm(fs, fs.dentry(fs.tree)) for _ in range(n)], [0] * n)
-        self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), -bpflsm.EPERM)   # 1002: la reserva, llena
+        self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), 0)           # 1002 llega con la reserva llena: entra
+        self.flag(fs, 1002, 0)                                         # (con su entrada en vliveflag, sin marca)
+        self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), 0)
+        self.flag(fs, 1001, kshield.VT_LF_TOP)                         # el gate marca a la que más lleva
+        fs.as_user(1001)
+        self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), -bpflsm.EPERM)
         fs.as_user(1003)
         fs.vm.update(19, struct.pack("<Q", (1003 << 32) | 1), struct.pack("<Q", 5))   # aprendida: lo suyo aparte
         self.assertEqual([self.mm(fs, fs.dentry(fs.tree)) for _ in range(5)], [0] * 5)
         self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), -bpflsm.EPERM)   # su presupuesto
+
+    def test_an_account_within_its_minimum_is_never_refused_for_the_reserve(self):
+        fs = Fs(budget=300)
+        fs.vm.update(32, struct.pack("<I", 1), struct.pack("<Q", 1))
+        fs.as_user(1002)                                               # no es del host: de la reserva
+        self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), 0)
+        self.flag(fs, 1002, kshield.VT_LF_TOP)
+        self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), -bpflsm.EPERM)
+        fs.as_user(1001)
+        fs.vm.update(33, struct.pack("<I", 1001), struct.pack("<I", 1))   # del host: VT_LIVE_G suyas
+        self.flag(fs, 1001, kshield.VT_LF_TOP)                         # aunque estuviera marcada
+        got = [self.mm(fs, fs.dentry(fs.tree)) for _ in range(kshield.VT_LIVE_G)]
+        self.assertEqual(got, [0] * kshield.VT_LIVE_G)
+        self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), -bpflsm.EPERM)   # pasado su mínimo, la reserva (llena)
+
+    def test_the_uids_of_a_known_container_are_one_account(self):
+        fs = Fs(budget=300)
+        fs.vm.update(34, struct.pack("<Q", fs.vm.cg), struct.pack("<I", 5))   # el contenedor, su hueco 5
+        for uid in (999, 100999, 70000):                               # no existen en el host
+            fs.as_user(uid)
+            self.mm(fs, fs.dentry(fs.tree))
+        ctr = ((kshield.VT_WHO_CTR | 5) << 32) | 1
+        self.assertEqual(struct.unpack("<Q", fs.vm.value(31, struct.pack("<Q", ctr)))[0], 3)
+        self.assertEqual({struct.unpack_from("<Q", k)[0] for k in fs.vm.maps[30]}, {ctr})
+
+    def test_marked_over_its_budget_its_next_new_mapping_is_refused(self):
+        fs = Fs(budget=10)
+        f = fs.dentry(fs.tree)
+        self.assertEqual(self.mm(fs, f), 0)
+        self.flag(fs, UID, kshield.VT_LF_OVER)
+        self.assertEqual(self.mm(fs, f), 0)                            # la que ya tenía, sí
+        self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), -bpflsm.EPERM)
+
+    def test_a_full_map_is_paid_by_the_one_marked_as_holding_most(self):
+        fs = Fs(budget=10)
+        fs.vm.cap = {30: 3}
+        fs.as_user(1001)
+        [self.mm(fs, fs.dentry(fs.tree)) for _ in range(2)]
+        self.flag(fs, 1001, kshield.VT_LF_TOP)
+        fs.as_user(1002)
+        self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), 0)
+        self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), 0)           # lleno: sale una de 1001
+        self.assertEqual(sorted(struct.unpack_from("<Q", k)[0] >> 32 for k in fs.vm.maps[30]), [1001, 1002, 1002])
+
+    def test_a_user_namespace_counts_as_its_owner(self):
+        fs = Fs(budget=100)
+
+        def userns(level, owner, parent=0):
+            ns = fs.vm.alloc(64)
+            fs.vm.put(ns + OFF["ns_level"], 4, level)
+            fs.vm.put(ns + OFF["ns_owner"], 4, owner)
+            fs.vm.put(ns + OFF["ns_parent"], 8, parent)
+            return ns
+        top = userns(1, 1000)
+        fs.vm.put(fs.cred + OFF["cred_user_ns"], 8, userns(2, 101000, top))   # un contenedor dentro de otro
+        fs.as_user(165536)
+        fs.unlink(fs.dentry(fs.tree))
+        self.assertEqual(fs.spent(), 1)                                # (UID = 1000: la cuenta de su dueño)
+        fs2 = Fs(budget=100)
+        root_owned = fs2.vm.alloc(64)
+        fs2.vm.put(root_owned + OFF["ns_level"], 4, 1)                 # userns-remap: el dueño es root
+        fs2.vm.put(fs2.cred + OFF["cred_user_ns"], 8, root_owned)
+        fs2.as_user(165536)
+        fs2.unlink(fs2.dentry(fs2.tree))
+        self.assertIsNotNone(fs2.vm.value(5, struct.pack("<Q", (165536 << 32) | 1)))
 
     def test_a_full_map_refuses_the_new_one(self):
         fs = Fs(budget=10)
@@ -2645,7 +2722,7 @@ class LiveMappings(unittest.TestCase):
     def test_the_programs_carry_the_walk_only_where_it_goes(self):
         code = kshield.valuable_program(OFF, FDS, "mmap", 0)
         ld_funcs = [i for i in range(0, len(code), 8) if code[i] == 0x18 and code[i + 1] >> 4 == bpflsm.BPF_PSEUDO_FUNC]
-        self.assertEqual(len(ld_funcs), 1)
+        self.assertEqual(len(ld_funcs), 3)                             # al tope, con la reserva llena, con el mapa lleno
         for kind in ("mkwrite", "perm"):
             c = kshield.valuable_program(OFF, FDS, kind, 0)
             self.assertFalse([i for i in range(0, len(c), 8) if c[i] == 0x18 and c[i + 1] >> 4 == 4])
@@ -2669,12 +2746,23 @@ class LiveSeeding(unittest.TestCase):
             with open(os.path.join(d, str(pid), "maps"), "w") as f:
                 f.write("\n".join(lines) + "\n")
 
+    def brake2(self):
+        vb, maps = _brake_maps(self, fds=(3, 4, 15, 16, 30, 31, 32, 33, 34, 35))
+        vb.vlive, vb.vlivecnt, vb.vtlcap, vb.vhostuid, vb.vctr, vb.vliveflag = 30, 31, 32, 33, 34, 35
+        vb.trees, vb.actor_budgets, vb.budget, vb.budgets = {"/srv/d": 1, "/srv/d2": 2}, {("/srv/d", 0): 900}, 200, {}
+        return vb, maps
+
+    def seed(self, vb, d, hosts=(0, 1000), ctr=None):
+        from unittest import mock
+        with mock.patch.object(kshield, "_generation", return_value=7), \
+                mock.patch.object(kshield, "_host_uids", return_value=set(hosts)), \
+                mock.patch.object(kshield, "_container_cgroup", side_effect=lambda proc, pid: (ctr or {}).get(int(pid))):
+            return vb.seed_live(proc=d)
+
     def test_shared_writable_maps_of_tree_files_are_seeded_and_dropped_when_gone(self):
         import tempfile
-        from unittest import mock
-        vb, maps = self.brake()
-        vb.trees, vb.actor_budgets = {"/srv/d": 1, "/srv/d2": 2}, {("/srv/d", 0): 900}
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(kshield, "_generation", return_value=7):
+        vb, maps = self.brake2()
+        with tempfile.TemporaryDirectory() as d:
             self.proc(d, [(10, 1000, ["7f00-7f10 rw-s 00000000 fd:01 555 /srv/d/a/idx",
                                       "7f10-7f20 r--s 00000000 fd:01 556 /srv/d/a/ro",        # sin escritura
                                       "7f20-7f30 rw-p 00000000 fd:01 557 /srv/d/a/priv",      # privada
@@ -2683,20 +2771,76 @@ class LiveSeeding(unittest.TestCase):
                           (11, 0, ["7f00-7f10 rw-s 00000000 fd:01 600 /srv/d2/z",
                                    "7f00-7f10 rw-s 00000000 fd:01 601 /srv/d/learned"])])
             maps[30][struct.pack("<QQII", (5 << 32) | 1, 999, 3, 0)] = struct.pack("<QQ", 0xABC, 1)   # del núcleo
-            self.assertEqual(vb.seed_live(proc=d), 3)
+            self.assertEqual(self.seed(vb, d)["seeded"], 3)
             keys = {struct.unpack("<QQII", k)[:3]: struct.unpack("<QQ", v) for k, v in maps[30].items()}
-            self.assertEqual(keys[((1000 << 32) | 1, 555, 7)], (0, 1))             # sembrada, en la reserva
-            self.assertEqual(keys[((0 << 32) | 1, 601, 7)], (0, 0))                # con presupuesto aprendido: aparte
+            self.assertEqual(keys[((1000 << 32) | 1, 555, 7)], (0, 0))             # sembrada, dentro de su mínimo
+            self.assertEqual(keys[((0 << 32) | 1, 601, 7)], (0, 0))                # aprendida: aparte
             self.assertIn(((0 << 32) | 2, 600, 7), keys)
-            self.assertEqual(struct.unpack("<Q", maps[31][struct.pack("<Q", (1000 << 32) | 1)])[0], 1)
-            self.assertEqual(struct.unpack("<Q", maps[31][struct.pack("<Q", (kshield.VT_POOL << 32) | 1)])[0], 2)
+            self.assertEqual(struct.unpack("<I", maps[33][struct.pack("<I", 1000)])[0], 1)   # del host
             self.assertEqual(vb.live_counts(), {("/srv/d", 1000): 1, ("/srv/d", 0): 1, ("/srv/d2", 0): 1,
                                                 ("/srv/d", 5): 1})
             os.unlink(os.path.join(d, "10", "maps"))                           # el proceso acabó
-            vb.seed_live(proc=d)
-        keys = {struct.unpack("<QQII", k)[1] for k in maps[30]}
-        self.assertEqual(keys, {600, 601, 999})                                 # la del núcleo la sigue él
+            self.seed(vb, d)
+        self.assertEqual({struct.unpack("<QQII", k)[1] for k in maps[30]}, {600, 601, 999})
         self.assertEqual(struct.unpack("<Q", maps[31][struct.pack("<Q", (1000 << 32) | 1)])[0], 0)
+
+    def test_what_was_mapped_past_the_budget_does_not_go_in_and_marks_it(self):
+        import tempfile
+        vb, maps = self.brake2()
+        vb.budgets = {"/srv/d": 2}
+        with tempfile.TemporaryDirectory() as d:
+            self.proc(d, [(10, 1000, [f"7f{i}-7f{i}f rw-s 00000000 fd:01 {700 + i} /srv/d/f{i}" for i in range(5)])])
+            rep = self.seed(vb, d)
+        self.assertEqual(len(maps[30]), 2)                                     # hasta su presupuesto
+        self.assertEqual(rep["over"], [{"tree": "/srv/d", "account": 1000, "uid": 1000, "n": 5, "budget": 2}])
+        self.assertEqual(struct.unpack("<Q", maps[35][struct.pack("<Q", (1000 << 32) | 1)])[0], kshield.VT_LF_OVER)
+        f = kshield.valuable_live_over_finding({**rep["over"][0], "user": "ana"})
+        self.assertEqual((f["sev"], f["kind"]), ("high", "valuable_live_over"))
+        self.assertIn("sudo arx config tree-budget /srv/d", f["why"])
+
+    def test_a_full_reserve_marks_the_one_holding_most_and_lists_them(self):
+        import tempfile
+        vb, maps = self.brake2()
+        vb.pool_caps = {"/srv/d": 4}
+        with tempfile.TemporaryDirectory() as d:
+            self.proc(d, [(10, 2001, [f"7f{i}-7f{i}f rw-s 00000000 fd:01 {800 + i} /srv/d/a{i}" for i in range(3)]),
+                          (11, 2002, [f"7f{i}-7f{i}f rw-s 00000000 fd:01 {900 + i} /srv/d/b{i}" for i in range(2)])])
+            rep = self.seed(vb, d, hosts=(0,))                                 # 2001 y 2002 no son del host
+        (full,) = rep["full"]
+        self.assertEqual([a["uid"] for a in full["accounts"]], [2001, 2002])   # ordenadas por lo que llevan
+        self.assertEqual(struct.unpack("<Q", maps[35][struct.pack("<Q", (2001 << 32) | 1)])[0], kshield.VT_LF_TOP)
+        self.assertNotIn(struct.pack("<Q", (2002 << 32) | 1), maps[35])
+        f = kshield.valuable_reserve_full_finding(full)
+        self.assertEqual(f["sev"], "high")
+        self.assertIn("2001", f["detail"])
+
+    def test_a_container_is_one_account_and_a_stranger_is_said(self):
+        import tempfile
+        vb, maps = self.brake2()
+        with tempfile.TemporaryDirectory() as d:
+            self.proc(d, [(10, 999, ["7f0-7f1 rw-s 00000000 fd:01 1 /srv/d/p"]),
+                          (11, 70000, ["7f0-7f1 rw-s 00000000 fd:01 2 /srv/d/q"]),
+                          (12, 4242, [f"7f{i}-7f{i}f rw-s 00000000 fd:01 {3000 + i} /srv/d/s{i}"
+                                      for i in range(kshield.VT_LIVE_G + 1)])])
+            rep = self.seed(vb, d, hosts=(0,), ctr={10: 7777, 11: 7777})
+        ctr = (kshield.VT_WHO_CTR | 1) << 32 | 1
+        self.assertEqual(sum(1 for k in maps[30] if struct.unpack_from("<Q", k)[0] == ctr), 2)
+        self.assertEqual(maps[34], {struct.pack("<Q", 7777): struct.pack("<I", 1)})
+        self.assertEqual([x["uid"] for x in rep["strangers"]], [4242])
+        f = kshield.valuable_live_stranger_finding({**rep["strangers"][0]})
+        self.assertEqual(f["sev"], "med")
+
+    def test_a_user_namespace_is_counted_as_its_owner_from_proc(self):
+        from unittest import mock
+        import fcntl
+        with mock.patch.object(kshield, "_ns_ino", side_effect=lambda proc, pid: 1 if pid == 1 else 2), \
+                mock.patch.object(os, "open", return_value=99), mock.patch.object(os, "close"), \
+                mock.patch.object(os, "fstat", return_value=os.stat_result((0, 1, 0, 0, 0, 0, 0, 0, 0, 0))), \
+                mock.patch.object(fcntl, "ioctl", side_effect=lambda fd, req, *a: 98 if req == kshield.NS_GET_PARENT
+                                  else struct.pack("<I", 1000)):
+            self.assertEqual(kshield._userns_owner("/proc", 10, 101000, 1), 1000)
+        with mock.patch.object(kshield, "_ns_ino", return_value=1):
+            self.assertEqual(kshield._userns_owner("/proc", 10, 1000, 1), 1000)     # el inicial: el suyo
 
     def test_the_reserve_of_each_tree_goes_to_the_kernel(self):
         import tempfile
