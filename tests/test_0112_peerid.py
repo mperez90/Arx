@@ -646,7 +646,7 @@ class TheName(unittest.TestCase):
     def setUp(self):
         import tempfile
         import weakref
-        d = tempfile.mkdtemp()
+        d = tempfile.mkdtemp(dir=None if sys.platform.startswith("linux") else "/tmp")   # un nombre de socket cabe en 104
         self.addCleanup(__import__("shutil").rmtree, d, True)
         self.path = os.path.join(d, "g.sock")
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

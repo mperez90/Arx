@@ -29,7 +29,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import dnswatch, profile, response, sweepcache, trust  # noqa: E402
+from arx.modules import dnswatch, profile, response, selfprotect, sweepcache, trust  # noqa: E402
 
 RSYSLOG = "system.slice/rsyslog.service"
 VER = "8.2312.0-3ubuntu9.4"
@@ -211,6 +211,7 @@ class OwnTransactionKeepsTheGate(unittest.TestCase):
                                  (response, "_ruleset_generation", lambda: self.gen[0]),
                                  (response.subprocess, "run", run), (dnswatch.subprocess, "run", run),
                                  (response.os.path, "isdir", lambda p: True),
+                                 (selfprotect, "_cg_stat", lambda p, *a, **k: os.stat("/")),
                                  (response, "_pin_confinement", lambda *a: None)):
             p = mock.patch.object(obj, name, value)
             p.start()

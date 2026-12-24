@@ -507,7 +507,7 @@ class TheKeeper(Kernel):
         loads = []
 
         class SelfGuard:
-            def __init__(self):
+            def __init__(self, ring=None):
                 loads.append(1)
                 raise OSError(errno.EINVAL, "x")
         names = ("_remember_dns_watch", "_identity_events", "_sweep_foreign", "_audit_units", "_sync_modules",
