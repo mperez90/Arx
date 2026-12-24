@@ -859,7 +859,7 @@ def foreign_rules_findings() -> list[dict]:
                               "does not start"),
                     "target": {"path": path, "lines": [n for n, _r, _p in first], "n": len(items), "ours": False},
                     "fp_key": "audit_rules_unfit|" + path + "|" +
-                              hashlib.sha256("\n".join(sorted(told[path])).encode()).hexdigest()[:16]})
+                              hashlib.sha256(os.fsencode("\n".join(sorted(told[path])))).hexdigest()[:16]})
     return out
 
 

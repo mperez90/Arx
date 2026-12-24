@@ -595,7 +595,7 @@ def _build_root(plan: dict, libc, mnt: str) -> None:
     """En el hijo (aún root, ya en su espacio de montajes privado): monta y llena su raíz, la deja de solo lectura y
     entra en ella. OSError si algo falla."""
     def mount(src, dst, fstype, flags, data=None):
-        if libc.mount(src, dst.encode(), fstype, flags, data) != 0:
+        if libc.mount(src, os.fsencode(dst), fstype, flags, data) != 0:
             raise OSError(f"mount {dst}")
     mount(b"arx-yara", mnt, b"tmpfs", MS_NOSUID | MS_NODEV,
           f"size={plan['size']},nr_inodes=4096,mode=0755".encode())
@@ -605,7 +605,7 @@ def _build_root(plan: dict, libc, mnt: str) -> None:
             os.symlink(extra, dst)
         elif kind == "dir":
             os.makedirs(dst, 0o755, exist_ok=True)
-            mount(path.encode(), dst, None, MS_BIND | MS_REC)
+            mount(os.fsencode(path), dst, None, MS_BIND | MS_REC)
             mount(None, dst, None, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV)
         else:
             os.makedirs(os.path.dirname(dst), 0o755, exist_ok=True)
