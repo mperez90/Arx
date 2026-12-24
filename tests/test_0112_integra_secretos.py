@@ -285,20 +285,18 @@ class NoAccountComesInThroughTheSecrets(unittest.TestCase):
 
 
 class WhetherThisMachineSealedBefore(unittest.TestCase):
-    """i3, i5: _sealed_before con el traspaso tomado (no) y por el contador del TPM ya usado (sí)."""
+    """i3, i5: _sealed_before por la llave sellada, el fichero cifrado de los códigos o el contador del TPM ya usado."""
 
-    def _sealed(self, used=None, nv=0, key=False, v=None):
+    def _sealed(self, nv=0, key=False, v=None):
         k = _keeper()
         k._file_v = v
-        with mock.patch.dict(selfprotect._handoff, {"used": used}), \
-                mock.patch("arx.tpmseal.available", lambda: True), \
+        with mock.patch("arx.tpmseal.available", lambda: True), \
                 mock.patch("arx.tpmseal._nv_seen", lambda: nv), \
                 mock.patch("arx.tpmseal._key_path", lambda name: mock.Mock(exists=lambda: key)):
             return k._sealed_before()
 
-    def test_a_handoff_taken_says_no(self):
+    def test_its_sealed_key_says_yes(self):
         self.assertTrue(self._sealed(key=True))
-        self.assertFalse(self._sealed(used={"id": 3}, key=True, nv=4, v=2))
 
     def test_the_counter_already_used_says_yes(self):
         self.assertFalse(self._sealed())
@@ -309,31 +307,27 @@ class WhetherThisMachineSealedBefore(unittest.TestCase):
 
 class TheCheckWithoutAStateLooksAtWhatWasThere(unittest.TestCase):
     def test_it_uses_what_bpffs_had_at_the_start(self):
-        """i17 (A1-c): sin estado al arrancar, el traspaso se mira con lo de bpffs del arranque, no con lo de ahora."""
+        """i17 (A1-c): sin estado al arrancar, lo que decide es lo que había en bpffs al arrancar, no lo de ahora."""
         k = _keeper(unchecked=True)
         k._auth_recheck = {}
         k._auth_recheck_at = 0.0
         k.auth_seal, k.sec, k.started = "unavailable", None, 0.0
         k.state_lock = threading.RLock()
         k._after_waiting = lambda verdict, d, now: None
-        seen = []
-        snap = (["/sys/fs/bpf/arx-sec-1"], [{"kind": 3}])
-
-        def purge(nv, seen_then=None):
-            seen.append(seen_then)
-            return False, False
-        with mock.patch.dict(selfprotect._handoff, {"snapshot": snap, "used": None}), \
-                mock.patch.object(selfprotect, "_purge_handoff", purge), \
-                mock.patch("arx.tpmseal._nv_seen", lambda: 0), \
-                mock.patch("arx.tpmseal.available", lambda: False), \
-                mock.patch("arx.tpmseal.nv_read", lambda: None), \
-                mock.patch("arx.tpmseal.state_commit", lambda d: None):
-            k._persist_auth = lambda now=False: True
-            k._totp_settle = lambda: None
-            k._relearn_keys = lambda: None
-            k._tpm_exes_at = 0.0
-            k._recheck_auth(now=10 ** 10)
-        self.assertEqual(seen, [snap])
+        for before, want in ((True, "gone"), (False, "empty")):
+            with mock.patch.dict(selfprotect._at_start, {"sets": before}), \
+                    mock.patch("arx.modules.bpflsm.secret_sets", lambda root=None: ["/sys/fs/bpf/arx-sec-9"]), \
+                    mock.patch("arx.tpmseal._nv_seen", lambda: 0), \
+                    mock.patch("arx.tpmseal.available", lambda: False), \
+                    mock.patch("arx.tpmseal.nv_read", lambda: None), \
+                    mock.patch("arx.tpmseal.state_commit", lambda d: None):
+                k._auth_recheck, k._auth_recheck_at, k.auth_seal = {}, 0.0, "unavailable"
+                k._persist_auth = lambda now=False: True
+                k._totp_settle = lambda: None
+                k._relearn_keys = lambda: None
+                k._tpm_exes_at = 0.0
+                k._recheck_auth(now=10 ** 10)
+            self.assertEqual(k.auth_seal, want)
 
 
 class WhatAnUnverifiableStateDoesNotGive(unittest.TestCase):

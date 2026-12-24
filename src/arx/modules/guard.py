@@ -120,6 +120,27 @@ LEARNING_KINDS = frozenset({
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
+_own_rule_at = [float("-inf")]
+
+
+def _own_sockets(first: bool = False) -> None:
+    """La exención de los sockets de Arx (ownmark): se engancha al arrancar el servicio, se entrega al gate y, en cada
+    barrido, se vuelve a intentar lo que falte. La regla se repone cuando empieza o deja de valer, y al arrancar: va atada
+    al cgroup de ESTE arranque (su id cambia en cada uno)."""
+    from arx.modules import ownmark, selfnet, selfprotect
+    if not first and not ownmark.ran():
+        return
+    was = ownmark.status()["active"]
+    if not ownmark.attached():
+        with selfprotect.creating_bpf():
+            _quietly(lambda: ownmark.start(selfnet.own_cgroup(), selfnet.OWN_MARK), False)
+    _quietly(lambda: ownmark.settle(selfprotect.hand_own_links), False)
+    now = time.monotonic()
+    if first or ownmark.status()["active"] != was or (ownmark.active() and not was and now - _own_rule_at[0] >= 600):
+        _own_rule_at[0] = now                      # con el programa puesto y la regla rechazada, cada 10 min
+        _quietly(lambda: response.ensure_own_exemption(fresh=True), False)
+
+
 def _never_normal(finding: dict) -> bool:
     """Un programa que la base nunca aprenderá (aprendizaje limpio): su novedad es señal también mientras se aprende."""
     if finding.get("kind") not in ("executables", "processes"):
@@ -1705,6 +1726,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     _quietly(response.note_inbound_peers, 0)   # 0.1.2 (S6): quién ya completó conexiones con el servidor
     _quietly(lambda: response.sync_public_ports(cfg), False)   # 0.1.2 · lim-red (L2-9): lo público pasa un escaneo
     _quietly(response.sync_c2u_peers, False)   # 0.1.2 · lim-red (revisión #13): lo levantado deja de tirarse
+    _quietly(_own_sockets, None)
     if response.save_net_memory(force=False):   # 0.1.2 · lim-red (L2-8): a disco cada pocos minutos
         from arx.modules import netnew as _netnew
         _quietly(_netnew.save_memory, False)
@@ -1810,6 +1832,28 @@ def _how(access: dict, note: dict) -> str:
     return tr("with {method}", method=access.get("method") or "?")
 
 
+def _remote_device(user: str, access: dict | None) -> tuple[str, str] | None:
+    """(id, nombre) del equipo de `arx remote` con cuya llave se entró en la cuenta de `arx remote`; None si no es uno."""
+    import pwd
+
+    from arx.modules import remote
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return None
+    if home != remote.HOME or not (access or {}).get("fingerprint") or access.get("cert"):
+        return None
+    return remote.vouched_devices().get(access["fingerprint"])
+
+
+def _arrived(user: str, access: dict, origin: str) -> None:
+    """Un equipo de `arx remote` entró desde un origen que la base no conoce: `remote.tell_new_networks` dirá si la red es
+    nueva para él."""
+    from arx.modules import remote
+    if who := _remote_device(user, access):
+        remote.arrived(*who, origin)
+
+
 def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identities: dict) -> dict:
     """La severidad de un acceso nuevo (M4). Una clave —o un certificado de una CA— que el `authorized_keys` sellado
     de la cuenta ya autoriza, desde otro origen, es lo normal de un administrador: hallazgo `low` de otro tipo
@@ -1818,7 +1862,8 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
 
     Nunca se rebaja sin prueba: basta UN acceso peor del mismo origen en el barrido para que sea high. Y como un
     acceso con clave conocida es otro hallazgo que el mismo origen sin ella, uno peor que llegue después no se
-    pierde detrás del ya registrado. `who` solo ve que la sesión existe: hereda lo ya decidido (`stored`)."""
+    pierde detrás del ya registrado. `who` solo ve que la sesión existe: hereda lo ya decidido (`stored`) y, si no hay
+    nada, se mira qué acaba de apuntar sshd de ella (entró entre la lectura del registro y la de las sesiones)."""
     item = first["item"]
     user, _, origin = item.partition("@")
     accessed = [g["access"] for g in same if "access" in g]
@@ -1828,6 +1873,7 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
             return sensors.known_login_finding(item, None)
         if low_id in stored or high_id in stored:
             return first
+        accessed = sensors.accesses_now(item)
     if user not in identities:
         identities[user] = integrity.ssh_identities(user, base.get("integrity_files") or {})
     keys, cas = identities[user]
@@ -1837,7 +1883,10 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
     note = _access_note(shown, keys, cas) if shown else None
     session = sensors.login_session(user, origin)
     if accessed and all(v == "low" for v in sevs):
-        out = sensors.known_login_finding(item, shown, note)
+        who = _remote_device(user, shown)
+        out = sensors.known_login_finding(item, shown, note, device=who[1] if who else None)
+        for a in {a["fingerprint"]: a for a in accessed}.values():   # cada equipo, desde cada red: se dice una vez
+            _arrived(user, a, origin)
     else:
         out = dict(first)
         out["target"] = dict(first.get("target") or {})
@@ -2536,8 +2585,22 @@ def _daily_report(cfg: dict, now: float | None = None) -> bool:
     return False
 
 
+def _live_cfg(held):
+    """Lo de larga vida: si es una foto de lo en vigor (load_config), lo de ahora (cambia con lo que el gate avala);
+    si no (una configuración dada a mano, las pruebas), esa."""
+    return config.load_config() if isinstance(held, dict) and held.get(config.IN_FORCE_MARK) else held
+
+
 class SlowLayer:
     """Acumula lo nuevo y decide cuándo despertar al LLM y cuándo alertar."""
+
+    @property
+    def cfg(self):
+        return _live_cfg(self._cfg)
+
+    @cfg.setter
+    def cfg(self, value):
+        self._cfg = value
 
     MAX_PENDING = 4    # lotes esperando al modelo: si no caben, se quedan en `queue` y se reintentan en el barrido siguiente
     MAX_QUEUED = 256   # y si ni así caben (el modelo lleva horas sin contestar), lo más viejo avisa SIN modelo: nada se descarta
@@ -2546,7 +2609,7 @@ class SlowLayer:
         """`threaded`: el modelo se consulta en un hilo propio (M5.1): una consulta de 3 minutos no retrasa ningún barrido.
         Los lotes van a una cola acotada, y análisis y veredictos vuelven por otra al hilo que llama a `feed`, donde se
         aplican y se avisa (`response` sigue en un solo hilo). Sin él (`--once`, las pruebas) todo es síncrono."""
-        self.cfg, self.base, self.enforce, self.threaded = cfg, base, enforce, threaded
+        self._cfg, self.base, self.enforce, self.threaded = cfg, base, enforce, threaded
         self.reports: list[dict] = []  # cuentas sobre las que se actuó (o no) en el último lote
         self.queue: list[tuple[dict, dict]] = []
         self.last_llm: float | None = None  # monotonic() cuenta desde el arranque: no usar 0
@@ -3204,9 +3267,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
         from arx.modules import netnew as _netnew, selfnet
+        # quién es socket de Arx lo decide este proceso (ownmark), enganchado antes de marcar el primero y de poner la
+        # exención; y el gate, si está, ya conoce a este guardián antes de lo que solo Arx puede hacer
+        _quietly(lambda: _own_sockets(first=True), None)
         _quietly(selfnet.mark_own_sockets, False)
-        # la exención va atada al cgroup de ESTE arranque del servicio (su id cambia en cada uno): se repone
-        _quietly(lambda: response.ensure_own_exemption(fresh=True), False)
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado
@@ -3477,6 +3541,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(lambda: repokeys.upkeep_due(record=response.record), [])
             _quietly(lambda: _ai_notices(cfg), None)
             _quietly(lambda: _ai_health_notices(cfg_now), None)   # B106: proveedor caído o de vuelta
+            if not once:   # un equipo de arx remote que entra por primera vez desde una red
+                from arx.modules import remote
+                _quietly(lambda: remote.tell_new_networks(cfg_now), None)
             from arx.modules import confirm   # 0.1.2 (decisión a): aflojar desde un canal es pedir; se dice una vez
             _quietly(lambda: confirm.upgrade_notice(cfg_now), None)
             full = _needs_full(woken, last_full)

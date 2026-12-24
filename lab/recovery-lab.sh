@@ -104,7 +104,8 @@ vm 'for r in '"$ROOTS"'; do find $r -type f -name "*.txt" -exec sha256sum {} +; 
 same=$(vm 'comm -12 /root/arxlab-rec.sha /root/arxlab-rec.after | wc -l'); total=$(vm 'wc -l < /root/arxlab-rec.sha')
 [ "$same" = "$total" ] && pass "los $total ficheros, con el mismo sha256 que antes del ataque" || fail "iguales $same de $total"
 left=$(vm "find $ROOTS -path '*/.arx-recovery' -prune -o -name '*.locked' -print | wc -l")
-[ "$left" = 0 ] && pass "ningún .locked a la vista: lo cifrado está en .arx-recovery" || fail "$left .locked a la vista"
+# testigo: los ficheros están, iguales que antes (la de arriba), y find contestó un número
+[[ "$left" =~ ^[0-9]+$ ]] && [ "$left" = 0 ] && pass "ningún .locked a la vista: lo cifrado está en .arx-recovery" || fail "$left .locked a la vista"
 
 printf '\n%d bien · %d mal\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]

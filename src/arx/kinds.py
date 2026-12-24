@@ -361,8 +361,10 @@ _RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_un
 # tipos de hallazgo sin plan propio (reciben el de por defecto)
 _NO_PLAN = (
     "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing", "auditd",
-    "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "export_test",
-    "falco", "flow_overflow", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident", "incident_group",
+    "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "dns_window_flushed",
+    "export_test",
+    "falco", "flow_overflow", "gate_dirs_capped", "gate_zone_deep", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident",
+    "incident_group",
     "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "kubelet_stale", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
@@ -371,13 +373,17 @@ _NO_PLAN = (
     "privileged_files", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
     "self_secrets_read", "self_state_unsaved", "self_unsigned_build", "self_writes_untaken", "sensitive_denied",
-    "suid_scope_added", "unverified_change", "valuable_brake",
+    "smbd_untrusted", "suid_scope_added", "unverified_change", "valuable_brake", "valuable_dir_moved",
+    "valuable_dir_refused",
+    "valuable_budget_fixed", "valuable_budget_sealed", "valuable_learning_peak", "valuable_stopped",
+    "valuable_tree_moved", "valuable_tree_released", "valuable_window_used", "valuable_tree_unresolved",
+    "valuable_btrfs_blind",
     "valuable_no_snapshot", "valuable_refused", "web_inprocess_code"
 )
 
 # tipos de línea del registro de incidentes que no son hallazgos (record)
 EVENT_KINDS: frozenset[str] = frozenset({
-    "accepted", "account_kept_locked", "adopted_while_maturing", "ai_action", "ai_budget_exhausted",
+    "accepted", "account_kept_locked", "adopted_while_maturing", "arx_uninstalled", "ai_action", "ai_budget_exhausted",
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",

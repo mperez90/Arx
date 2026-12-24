@@ -387,7 +387,7 @@ class OrderlyRestart(StateDir):
         """Revisión R2: otro proceso no puede gastar el anuncio antes que el ExecStopPost."""
         from arx import sdbus
         from arx.modules import selfprotect
-        with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service"), \
+        with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx.service"), \
                 mock.patch.object(sdbus, "show_many", lambda units, props: {"arx.service": {"ControlPID": "4242"}}):
             self.assertTrue(selfprotect._stop_post_of_guard(4242))
             self.assertFalse(selfprotect._stop_post_of_guard(999))          # otro proceso del mismo cgroup

@@ -57,6 +57,8 @@ hostpid() { pgrep -f "^$1" | head -1; }
 state_of() { ps -o stat= -p "$1" 2>/dev/null | tr -d ' '; }
 cg_of() { python3 -c "import sys; from arx.modules import containers; b = containers.of_process(int(sys.argv[1])); print(b['cgroup'] if b else '')" "$1"; }
 frozen() { grep -qx '1' "/sys/fs/cgroup/$1/cgroup.freeze" 2>/dev/null; }
+# testigo: el contenedor tiene un cgroup que se puede leer (un CG vacío o que ya no existe no es «sin congelar»)
+thawed() { [ -n "$1" ] && [ -f "/sys/fs/cgroup/$1/cgroup.freeze" ] && ! grep -qx '1' "/sys/fs/cgroup/$1/cgroup.freeze"; }
 # El registro guarda el desenlace (sev, detalle, estado), no el tipo del hallazgo: se reconoce por su frase.
 incident() {  # incident KIND SEV TEXT → ¿hay un incidente así?
     python3 - "$ARX_STATE_DIR/incidents.jsonl" "$@" <<'EOF'
@@ -148,7 +150,7 @@ sys.exit(0 if any(q['origin'] == '/tmp/xmrig' and q['copy'] for q in response.li
 UNDO=$(python3 -c "from arx.modules import response; print(next((i['id'] for i in response.undoable() \
 if 'not in its image' in str(i.get('detail')) and '/tmp/xmrig' in str(i.get('detail'))), ''))")
 python3 -c "import sys; from arx.modules import response; ok, m = response.undo(sys.argv[1]); print(m); sys.exit(0 if ok else 1)" "$UNDO" > "$W/undo.txt" 2>&1
-check "undo lo descongela" bash -c "! grep -qx 1 /sys/fs/cgroup/$CG/cgroup.freeze"
+check "undo lo descongela" thawed "$CG"
 docker restart -t 1 arxlab-app >/dev/null
 
 step "drift alto (soltado en /opt): solo ese proceso, el contenedor sigue"
@@ -159,7 +161,7 @@ CG=$(cg_of "${P:-0}")
 sweep --enforce
 check "hallazgo alto de drift" incident container_drift high /opt/tool
 check "proceso suspendido" bash -c "[ \"\$(ps -o stat= -p $P | tr -d ' ' | cut -c1)\" = T ]"
-check "contenedor NO congelado" bash -c "! grep -qx 1 /sys/fs/cgroup/$CG/cgroup.freeze"
+check "contenedor NO congelado" thawed "$CG"
 
 step "ejecutar desde un volumen o un tmpfs con exec (no está en la capa escribible): también es drift"
 rce "$W/trig" 'cp /bin/sleep /data/tool && /data/tool 600 & cp /bin/sleep /scratch/xmrig4 && exec /scratch/xmrig4 600'
