@@ -251,7 +251,7 @@ jobs:
           for i in "${ids[@]}"; do k+=(-k "$i"); done
           cat /sys/kernel/security/lsm
           echo
-          sudo env ARX_TEST_REAL_NFT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt \
+          sudo env ARX_TESTS_AS_ROOT=1 ARX_TEST_REAL_NFT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt \
             /usr/bin/python3 scripts/run_tests.py -v "${k[@]}"
       - name: As root in a Debian 13 VM (bpf in lsm=)
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
