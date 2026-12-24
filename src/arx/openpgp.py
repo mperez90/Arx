@@ -718,12 +718,14 @@ def _cert(group: list) -> Cert | None:
         if not binds:
             continue
         legacy = pinned is not None and material_sha256(s.key) in pinned
-        # a igual fecha, la unión cuya firma cruzada verifica (la misma unión sin su zona sin resumir verifica igual)
-        last = max(binds, key=lambda g: (g.created, _backsig_ok(g, primary, s.key, blob, legacy)))
+        # la más nueva; a igual fecha, la unión cuya firma cruzada verifica (la misma unión sin su zona sin resumir
+        # verifica igual): la cruzada se prueba solo en las de la fecha más nueva, y una vez por unión
+        newest = max(g.created for g in binds)
+        last, crossed = max(((g, _backsig_ok(g, primary, s.key, blob, legacy)) for g in binds if g.created == newest),
+                            key=lambda t: t[1])
         s.flags = last.flags or 0
         s.expires = s.key.created + last.key_expires_after if last.key_expires_after else None
-        if s.flags & FLAG_SIGN and not _backsig_ok(last, primary, s.key, blob,
-                                                   pinned is not None and material_sha256(s.key) in pinned):
+        if s.flags & FLAG_SIGN and not crossed:
             s.flags &= ~FLAG_SIGN      # sin firma cruzada no firma por la primaria (ataque de subclave ajena)
         for g in sigs:
             if g.type == 0x28 and revocation_ok(g, blob):
@@ -748,10 +750,13 @@ def _by_primary(sig: Signature, primary: PubKey) -> bool:
     return not sig.issuer_id or sig.issuer_id == primary.keyid
 
 
+EMBEDDED_MAX = 4           # firmas cruzadas que se prueban por unión: la zona sin resumir la escribe quien toque el llavero
+
+
 def _backsig_ok(bind: Signature, primary: PubKey, subkey: PubKey, blob: bytes, legacy: bool = False) -> bool:
-    """La firma cruzada (0x19) de la subllave. `legacy`: una subllave fijada por el SHA-256 de su material, también
-    con SHA-1."""
-    for raw in bind.embedded:
+    """La firma cruzada (0x19) de la subllave, entre las EMBEDDED_MAX primeras que trae la unión (una unión de verdad
+    trae una). `legacy`: una subllave fijada por el SHA-256 de su material, también con SHA-1."""
+    for raw in bind.embedded[:EMBEDDED_MAX]:
         try:
             emb = parse_signature(raw)
         except Error:

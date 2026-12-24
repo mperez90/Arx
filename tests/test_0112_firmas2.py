@@ -270,6 +270,46 @@ class TheCopyIsBuiltInOrder(unittest.TestCase):
             sub = openpgp.merge_certs([disk])[0].subkeys[0]
             self.assertTrue(sub.flags & openpgp.FLAG_SIGN, "_cert, igual")
 
+    def test_the_cross_signatures_tried_per_binding_have_a_cap(self):
+        """La zona sin resumir la escribe quien toque el llavero: cruzadas de más delante de la buena no compran
+        comprobaciones (EMBEDDED_MAX por unión) y esa variante cuenta como sin cruzada; la unión que trae la buena manda
+        sobre ella."""
+        k = LegacyKey(self_hash="sha256", sub=(1_600_000_100, 0x02, "sha256", "sha256"))
+        full = k.keyring()
+        both = k.blob + k.sub_blob
+
+        def emb(raw):
+            return bytes([255]) + struct.pack(">I", len(raw) + 1) + bytes([32]) + raw
+
+        def fake(i):   # resumen correcto, cuenta que no sale
+            back = k._sig("sha256", both, 0x19, fpr=k.sub_fpr, created=1_600_000_200 + i)
+            return back[:-1] + bytes([back[-1] ^ 1])
+        good = k._sig("sha256", both, 0x19, fpr=k.sub_fpr, created=1_600_000_101)
+        binds, per = 3, 10
+        stuffed = b"".join(_pkt(2, k._sig("sha256", both, 0x18, _sub(27, bytes([0x02])),
+                                          b"".join(emb(fake(j * per + i)) for i in range(per)) + emb(good),
+                                          created=1_600_000_101)) for j in range(binds))
+        head = full.index(_pkt(14, k.sub_body))
+        only = full[:head] + _pkt(14, k.sub_body) + stuffed
+        crossed = []
+        real = openpgp._check_math
+
+        def counted(sig, key, data):
+            if sig.type == 0x19:
+                crossed.append(1)
+            return real(sig, key, data)
+        with mock.patch.object(openpgp, "_check_math", counted):
+            for disk, signs, most in ((only, False, binds * openpgp.EMBEDDED_MAX),
+                                      (only + full, True, (binds + 1) * openpgp.EMBEDDED_MAX)):
+                crossed.clear()
+                sub = openpgp.merge_certs([disk])[0].subkeys[0]
+                self.assertEqual(bool(sub.flags & openpgp.FLAG_SIGN), signs)
+                self.assertLessEqual(len(crossed), most)
+                crossed.clear()
+                sub = openpgp.merge_certs([openpgp.decisive(disk)])[0].subkeys[0]
+                self.assertEqual(bool(sub.flags & openpgp.FLAG_SIGN), signs)
+                self.assertLessEqual(len(crossed), 3 * most)
+
     def test_the_same_key_many_times_in_one_file_is_one_group(self):
         ring = self.k.keyring()
         groups = openpgp.key_groups(ring * 50)
