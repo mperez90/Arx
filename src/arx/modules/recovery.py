@@ -333,42 +333,38 @@ def _spool(base) -> Path:
 
 
 def _leftovers(base) -> None:
-    """Lo que dejó una copia cortada a mitad (un guardián muerto): la versión a medias y la cola de su recorrido."""
-    for d in (Path(base), Path(base).parent):
-        try:
-            names = os.listdir(d)
-        except OSError:
-            continue
-        for n in names:
-            if d == Path(base) and n.endswith(".part"):
-                fswalk.rmtree(d / n)
-            elif n.startswith(".walk-"):
-                try:
-                    pid = int(n.split("-")[1])
-                    if pid != os.getpid():
-                        os.kill(pid, 0)
-                    continue
-                except ProcessLookupError:
-                    pass
-                except (ValueError, IndexError, OSError):
-                    continue
-                try:
-                    os.unlink(d / n)
-                except OSError:
-                    pass
+    """Lo que dejó una copia cortada a mitad (un guardián muerto): la versión a medias. La cola de su recorrido no deja
+    nada (no tiene nombre desde que se abre)."""
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    for n in names:
+        if n.endswith(".part"):
+            fswalk.rmtree(Path(base) / n)
 
 
-def _store_bytes(base) -> int:
+def _store_bytes(base) -> int | None:
     """Lo que ocupan ya las copias de esa raíz, entero (o las copias se saldrían del presupuesto). Las versiones comparten
     ficheros por enlaces duros, todos dentro de las copias: cada uno cuenta su tamaño entre sus enlaces, sin apuntar qué
-    inodos se vieron (la memoria no crece con las copias)."""
-    total = 0.0
-    for _d, e in fswalk.spooled(base, _spool(Path(base).parent)):   # la cola, fuera de lo que se cuenta
-        try:
-            st = e.stat(follow_symlinks=False)
-        except OSError:
-            continue
-        total += st.st_size / max(1, st.st_nlink)
+    inodos se vieron (la memoria no crece con las copias). Versión a versión, cada una con su cola; None si alguna no
+    se pudo recorrer entera (entonces no se sabe cuánto queda)."""
+    total, left = 0.0, _Count()
+    try:
+        names = os.listdir(base)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+    for n in names:
+        for _d, e in fswalk.spooled(Path(base) / n, _spool(Path(base).parent), unreadable=left):
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            total += st.st_size / max(1, st.st_nlink)
+        if left.n:
+            return None
     return int(round(total))
 
 
@@ -381,7 +377,7 @@ class _Index:
         p = Path(vdir) / INDEX_DB
         if p.is_file():
             try:
-                self.db = sqlite3.connect(str(p))
+                self.db = sqlite3.connect(p.absolute().as_uri() + "?mode=ro", uri=True)   # solo para leer
                 self.db.execute("PRAGMA query_only = 1")
                 self.db.execute("PRAGMA cache_size = -2048")
             except sqlite3.Error:
@@ -417,7 +413,7 @@ class _IndexWriter:
         self.db.execute("PRAGMA journal_mode = OFF")
         self.db.execute("PRAGMA synchronous = OFF")
         self.db.execute("CREATE TABLE f (rel BLOB PRIMARY KEY, size INTEGER, mtime_ns INTEGER, mode INTEGER, "
-                        "uid INTEGER, gid INTEGER)")
+                        "uid INTEGER, gid INTEGER) WITHOUT ROWID")
         self.batch: list = []
         self.n = 0
 
@@ -458,22 +454,31 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     prev = _Index(base / prev_name[0]) if prev_name else None
     budget = _disk_budget(base, s["copies_max_gb"])
     used = _store_bytes(base)
+    if used is None:
+        if prev is not None:
+            prev.close()
+        return None, tr("what the copies already take up could not be counted: no new version")
     tmp = base / (name + ".part")
     fswalk.rmtree(tmp)
     os.makedirs(tmp / "data", mode=0o700)
     index = _IndexWriter(tmp / INDEX_DB)
-    new_bytes, seen, skipped = 0, 0, 0
+    new_bytes, seen, skipped, over = 0, 0, 0, False
     unreadable = _Count()            # carpetas que no se pudieron listar: la copia no se queda a medias sin decirlo
     root = b["root"]
+    try:
+        own = os.stat(_copies_root())
+        mine = {(own.st_dev, own.st_ino)}   # una raíz que contiene las copias (/var compartido) no se copia a sí misma
+    except OSError:
+        mine = set()
     try:
         # memoria acotada sea cual sea el árbol: lo pendiente del recorrido, en un fichero; el índice, por tandas en el
         # disco; el de la versión anterior, fila a fila
         for dirpath, entry in fswalk.spooled(root, _spool(base.parent), skip=(SNAP_DIR, EVIDENCE_DIR, ".zfs"),
-                                             unreadable=unreadable):
+                                             unreadable=unreadable, skip_ids=mine):
             seen += 1
             if seen > WALK_MAX:
-                skipped += 1
-                continue
+                over = True          # una carpeta que no deja de llenarse tampoco deja la copia sin terminar
+                break
             p = entry.path
             try:
                 st = os.lstat(p)
@@ -492,8 +497,9 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                 if old and old.get("size") == meta["size"] and old.get("mtime_ns") == meta["mtime_ns"]:
                     os.link(base / prev_name[0] / "data" / rel, dst)
                     index.add(rel, meta)
+                    new_bytes += len(os.fsencode(rel))      # lo que ocupa en el índice
                     continue
-                if used + new_bytes + st.st_size > budget:
+                if used + new_bytes + st.st_size + len(os.fsencode(rel)) > budget:
                     skipped += 1
                     continue
                 sfd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -511,7 +517,7 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                         os.close(dfd)
                 finally:
                     os.close(sfd)
-                new_bytes += st.st_size
+                new_bytes += st.st_size + len(os.fsencode(rel))
                 index.add(rel, meta)
             except OSError:
                 skipped += 1
@@ -524,6 +530,9 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     if skipped and not index.n:
         return None, tr("nothing fits the copies budget ({gb} GB)", gb=s["copies_max_gb"])
     why = tr("{n} file(s) left out (budget, size or count)", n=skipped) if skipped else None
+    if over:
+        more = tr("more than {n} files: the rest is not in this version", n=WALK_MAX)
+        why = f"{why}; {more}" if why else more
     if unreadable.n:
         more = tr("{n} folder(s) not walked (too many or unreadable): what is inside them is not in this version",
                   n=unreadable.n)

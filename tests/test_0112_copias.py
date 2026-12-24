@@ -9,13 +9,14 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import errno  # noqa: E402
 import json  # noqa: E402
 import pathlib  # noqa: E402
 import shutil  # noqa: E402
 import sqlite3  # noqa: E402
-import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import tracemalloc  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -79,6 +80,11 @@ class TheIndexOnDisk(_Base):
         self.addCleanup(idx.close)
         self.assertEqual(idx.get("a/f0")["size"], 1)
         self.assertIsNone(idx.get("a/no-esta"))
+        self.assertEqual(idx.db.execute("SELECT type FROM sqlite_master").fetchall(), [("table",)],
+                         "cada ruta una vez (WITHOUT ROWID: sin índice aparte)")
+        idx.db.execute("PRAGMA query_only = 0")
+        with self.assertRaises(sqlite3.OperationalError):    # abierto solo para leer (arx recover no lo cambia)
+            idx.db.execute("INSERT INTO f VALUES (x'00', 0, 0, 0, 0, 0)")
 
     def test_the_unchanged_are_linked_from_the_one_before(self):
         self.files(3)
@@ -144,17 +150,145 @@ class WhatIsNotCopiedIsSaid(_Base):
 class WhatACutCopyLeft(_Base):
     def test_cleaned_before_the_next(self):
         self.files(2)
-        os.makedirs(os.path.join(self.base(), "arx-20261223T000000.part", "data"))
-        gone = subprocess.Popen([sys.executable, "-c", "pass"])
-        gone.wait()
-        for pid in (gone.pid, os.getppid()):
-            with open(os.path.join(self.out, f".walk-{pid}-00000000"), "wb") as f:
-                f.write(b"x" * 100)
+        os.makedirs(os.path.join(self.base(), "arx-20261223T000000.part", "data", "a"))
         name, why = recovery.copy_version(self.b, "arx-20261224T000000", {})
         self.assertIsNone(why)
         self.assertEqual(sorted(os.listdir(self.base())), [name])
-        self.assertEqual([n for n in os.listdir(self.out) if n.startswith(".walk")],
-                         [f".walk-{os.getppid()}-00000000"], "la de un proceso vivo se queda")
+
+    def test_the_queue_has_no_name_while_it_walks(self):
+        self.files(2, sub="a")
+        self.files(2, sub="b")
+        spool = os.path.join(self.d, "cola")
+        it = fswalk.spooled(self.root, spool)
+        next(it)
+        self.assertFalse(os.path.exists(spool), "si el proceso muere aquí, no queda nada")
+        self.assertEqual(len(list(it)), 3)
+
+
+class ARootThatHoldsTheCopies(_Base):
+    def test_does_not_copy_them_whatever_their_name(self):
+        """/var compartido, o la carpeta de las copias en la lista de raíces: no se baja por ellas (por dispositivo e
+        inodo, no por nombre)."""
+        self.files(3)
+        b = {"root": self.d, "kind": "copies"}
+        for i in range(3):
+            name, why = recovery.copy_version(b, f"arx-20261224T0{i}0000", {})
+            self.assertIsNone(why)
+            idx = recovery._Index(os.path.join(self.out, recovery._rootkey(self.d), name))
+            self.addCleanup(idx.close)
+            self.assertEqual(idx.db.execute("SELECT COUNT(*) FROM f").fetchone()[0], 3, i)
+
+
+class TheWalkEnds(_Base):
+    def test_a_folder_that_does_not_stop_filling(self):
+        self.files(10)
+        real, seen = fswalk.spooled, []
+
+        def counted(*a, **k):
+            for x in real(*a, **k):
+                seen.append(1)
+                yield x
+        with mock.patch.object(recovery, "WALK_MAX", 5), mock.patch.object(recovery.fswalk, "spooled", counted):
+            name, why = recovery.copy_version(self.b, "arx-20261224T000000", {})
+        self.assertIn("más de 5 ficheros", why)
+        self.assertEqual(len(seen), 6, "el recorrido para ahí")
+        idx = recovery._Index(os.path.join(self.base(), name))
+        self.addCleanup(idx.close)
+        self.assertEqual(idx.db.execute("SELECT COUNT(*) FROM f").fetchone()[0], 5)
+
+    def test_a_tree_that_grows_while_it_is_walked(self):
+        """Una carpeta nueva por cada una mirada (dentro de la que aún no se ha mirado): sin el tope de la cola no
+        terminaría; con él termina, y lo que no cupo se dice."""
+        open(os.path.join(self.root, "f"), "w").close()
+        os.mkdir(os.path.join(self.root, "s"))
+        left, n = [], 0
+        for d, _e in fswalk.spooled(self.root, os.path.join(self.d, "cola"), unreadable=left, max_bytes=64 << 10):
+            n += 1
+            self.assertLess(n, 10_000, "no termina")
+            os.mkdir(os.path.join(d, "s", "s"))
+            open(os.path.join(d, "s", "f"), "w").close()
+        self.assertGreater(n, 50)
+        self.assertEqual([e.errno for _d, e in left], [errno.EFBIG])
+
+
+class TheRemovalIsBounded(unittest.TestCase):
+    def tree(self, n):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        cur = d
+        while len(cur) < 600:
+            cur = os.path.join(cur, "h" * 50)
+        for i in range(n):
+            os.makedirs(os.path.join(cur, f"c{i}"))
+            open(os.path.join(cur, f"c{i}", "f"), "w").close()
+        return d
+
+    def peak(self, n):
+        d = self.tree(n)
+        tracemalloc.start()
+        self.assertTrue(fswalk.rmtree(d))
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        self.assertFalse(os.path.exists(d))
+        return peak
+
+    def test_the_same_peak_for_more_folders(self):
+        small = self.peak(1000)
+        big = self.peak(4000)
+        self.assertLess(big, small * 1.5 + 50_000, (small, big))
+
+    def test_what_cannot_be_removed_stays_and_it_ends(self):
+        if os.geteuid() == 0:
+            self.skipTest("root quita de cualquier carpeta")
+        d = self.tree(3)
+        shut = os.path.join(d, "cerrada")
+        os.makedirs(os.path.join(shut, "dentro"))
+        open(os.path.join(shut, "f"), "w").close()
+        os.chmod(shut, 0o500)
+        self.addCleanup(os.chmod, shut, 0o700)
+        away = self.tree(1)
+        os.symlink(away, os.path.join(d, "enlace"))
+        got = []
+        t = threading.Thread(target=lambda: got.append(fswalk.rmtree(d)), daemon=True)
+        t.start()
+        t.join(60)
+        self.assertFalse(t.is_alive(), "no termina")
+        self.assertEqual(got, [False])
+        self.assertEqual(sorted(os.listdir(d)), ["cerrada"])
+        self.assertTrue(os.path.exists(os.path.join(shut, "f")))
+        self.assertTrue(os.listdir(away), "el enlace se quita, no se sigue")
+
+
+class TheBudget(_Base):
+    def test_the_index_counts_in_the_budget(self):
+        self.files(3)
+        with mock.patch.object(recovery, "_disk_budget", lambda *a: 3):   # los datos caben; con su índice, no
+            name, why = recovery.copy_version(self.b, "arx-20261224T000000", {})
+        self.assertIsNone(name)
+        self.assertIn("nada cabe", why)
+
+    def test_the_index_of_what_is_linked_counts_too(self):
+        self.files(1)
+        recovery.copy_version(self.b, "arx-20261224T000000", {})
+        used = recovery._store_bytes(pathlib.Path(self.base()))
+        with open(os.path.join(self.root, "a", "nuevo"), "w") as f:
+            f.write("x")
+        # lo nuevo cabe justo, sin la fila de lo enlazado (a/f0) en el índice; con ella, no
+        with mock.patch.object(recovery, "_disk_budget", lambda *a: used + 1 + len("a/nuevo")):
+            name, why = recovery.copy_version(self.b, "arx-20261224T010000", {})
+        self.assertIn("1 fichero(s) fuera", why)
+
+    def test_what_the_copies_take_up_cannot_be_counted(self):
+        def cut(top, spool, unreadable=None, **k):
+            unreadable.append((top, OSError(errno.EFBIG, "walk queue full")))
+            return iter(())
+        self.files(1)
+        recovery.copy_version(self.b, "arx-20261224T000000", {})
+        with mock.patch.object(recovery.fswalk, "spooled", cut):
+            self.assertIsNone(recovery._store_bytes(pathlib.Path(self.base())))
+            name, why = recovery.copy_version(self.b, "arx-20261224T010000", {})
+        self.assertIsNone(name)
+        self.assertIn("no se pudo contar lo que ya ocupan las copias", why)
 
 
 class WhatTheCopiesTakeUp(_Base):
