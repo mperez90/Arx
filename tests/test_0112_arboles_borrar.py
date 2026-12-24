@@ -1,0 +1,201 @@
+"""0.1.2 · los árboles de Arx: borrar en ellos (treeops) y la autorización de una vez del gate (tree_remove).
+
+Con los programas de los árboles cargados, el núcleo niega quitar nada de los árboles de Arx y de sus unidades salvo al
+gate, al guardián y a la transacción del paquete. Una orden de Arx (el CLI, como root) que borra algo suyo lo pide al
+gate con su pase: el gate le deja en el núcleo una autorización de una vez para ese nombre, en ese directorio y para
+ese proceso, y la orden lo vuelve a intentar. Lo que no tiene copia sellada (el almacén del gate y el registro) no se quita así nunca.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import errno  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from pathlib import Path  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from arx import accounts, config  # noqa: E402
+from arx.modules import bpflsm, selfprotect, treeops  # noqa: E402
+from _cuentas_fake import CLI, GUARD, KEY, _Gate  # noqa: E402
+import _fakeproc  # noqa: E402,F401  (pids inventados: su /proc, simulado)
+
+
+class ThePlacesOfArx(_Gate):
+    def test_the_trees_their_units_and_what_has_no_sealed_copy(self):
+        state, cfg = config.state_dir(), config.config_dir()
+        self.assertTrue(treeops.protected(cfg / "config.json"))
+        self.assertTrue(treeops.protected(state / "baseline.json"))
+        self.assertTrue(treeops.protected("/usr/lib/arx/arx.pyz"))
+        self.assertTrue(treeops.protected("/etc/systemd/system/arx-gate.service"))
+        self.assertTrue(treeops.protected("/etc/systemd/system/arx.service.d/50-arx-protect.conf"))
+        self.assertTrue(treeops.protected("/run/systemd/system/arx.service"))
+        self.assertFalse(treeops.protected("/etc/systemd/system/sshd.service"))
+        self.assertFalse(treeops.protected("/etc/systemd/system/sshd.service.d/arx.conf"))
+        self.assertFalse(treeops.protected("/tmp/x"))
+        self.assertTrue(treeops.store_class(state / "gate-auth.json"))
+        self.assertTrue(treeops.store_class(state / "incidents.jsonl.3"))
+        self.assertTrue(treeops.store_class(state / "x.tpmkey"))
+        self.assertFalse(treeops.store_class(state / "baseline.json"))
+        self.assertFalse(treeops.store_class(cfg / "gate-auth.json"))      # fuera del estado no es del gate
+
+    def test_a_link_does_not_take_a_path_out_of_a_tree(self):
+        link = Path(self.tmp) / "fuera"
+        link.symlink_to(config.state_dir())
+        self.assertEqual(treeops.tree_of(link / "baseline.json"), os.path.realpath(config.state_dir()))
+
+    def test_the_temporaries_of_a_tree(self):
+        d = treeops.tmp_dir(config.state_dir() / "baseline.json")
+        self.assertEqual(d, Path(os.path.realpath(config.state_dir())) / treeops.TMP_NAME)
+        self.assertEqual(os.stat(d).st_mode & 0o777, 0o700)
+        self.assertTrue(treeops.in_tmp(d / "x.tmp"))
+        self.assertFalse(treeops.in_tmp(config.state_dir() / "x.tmp"))
+        self.assertIsNone(treeops.tmp_dir("/tmp/x"))
+
+
+class RemovingThroughTheGate(_Gate):
+    def setUp(self):
+        super().setUp()
+        self.f = Path(os.path.realpath(config.config_dir())) / "sigma" / "regla.yml"
+        self.f.parent.mkdir()
+        self.f.write_text("x")
+        self.allowed = []
+
+    def gate(self):
+        self.start()
+        self.k._tree_allow = lambda: (lambda *a: self.allowed.append(a))
+        return self.k
+
+    def ask_remove(self, path, what="unlink", grant=None, pid=CLI):
+        born = {CLI: 777, GUARD: 555}
+        with mock.patch.object(selfprotect, "_stat", lambda p: (1, born[p]) if p in born else None), \
+                mock.patch.object(bpflsm, "kernel_dev_of", lambda fd, *a, **k: 42), \
+                mock.patch.object(self, "pid", pid):
+            return self.ask({"op": "tree_remove", "what": what, "path": str(path), "grant": grant})
+
+    def test_with_an_accounts_pass_it_leaves_a_one_time_authorization(self):
+        self.gate()
+        self.assertTrue(self.login("mperez", KEY))
+        r = self.ask_remove(self.f, grant=accounts._GATE["grant"])
+        self.assertEqual(r, {"ok": True})
+        (pid, born, ino, kdev, name, until), = self.allowed
+        self.assertEqual((pid, born, ino, kdev, name),
+                         (CLI, 777, os.stat(self.f.parent).st_ino, 42, b"regla.yml"))
+        self.assertGreater(until, time.monotonic_ns())
+        self.assertLessEqual(until, time.monotonic_ns() + selfprotect.TREE_ALLOW_NS)
+        self.assertIn("self_tree_removed", self.events())
+
+    def test_without_a_pass_root_gets_nothing_and_it_is_said(self):
+        self.gate()
+        self.assertEqual(self.ask_remove(self.f)["why"], "grant")
+        self.assertEqual(self.allowed, [])
+        found = selfprotect.findings([e for e in self.k.events if e["action"] == "self_tree_refused"])
+        self.assertEqual([(f["sev"], f["kind"]) for f in found], [("high", "self_tamper")])
+
+    def test_the_guardian_and_the_window_need_no_pass(self):
+        self.gate()
+        with mock.patch.object(selfprotect, "is_service", lambda p: p == GUARD):
+            self.assertTrue(self.ask_remove(self.f, pid=GUARD)["ok"])
+        self.k.unlocked_until = time.time() + 60
+        self.assertTrue(self.ask_remove(self.f)["ok"])
+
+    def test_never_what_has_no_sealed_copy_a_root_its_temporaries_or_the_program(self):
+        self.gate()
+        self.assertTrue(self.login("mperez", KEY))
+        g = accounts._GATE["grant"]
+        state = Path(os.path.realpath(config.state_dir()))
+        for path in (state / "gate-auth.json", state / "incidents.jsonl", state, state / treeops.TMP_NAME,
+                     "/usr/lib/arx/arx.pyz", "/tmp/x", "relativo", str(state) + "/../x"):
+            with self.subTest(path=path):
+                self.assertEqual(self.ask_remove(path, grant=g)["why"], "path")
+        self.assertEqual(self.allowed, [])
+
+    def test_a_path_through_a_link_is_not_authorized(self):
+        self.gate()
+        self.assertTrue(self.login("mperez", KEY))
+        link = Path(self.tmp) / "atajo"
+        link.symlink_to(self.f.parent)
+        self.assertEqual(self.ask_remove(link / "regla.yml", grant=accounts._GATE["grant"])["why"], "path")
+
+    def test_a_set_without_the_authorization_map_says_so(self):
+        self.start()
+        self.k._tree_allow = lambda: None
+        self.assertTrue(self.login("mperez", KEY))
+        self.assertEqual(self.ask_remove(self.f, grant=accounts._GATE["grant"])["why"], "set")
+
+
+class TheCommandSide(unittest.TestCase):
+    """treeops.remove: directo; si el núcleo lo niega en un sitio de Arx, la autorización del gate y otra vez."""
+
+    def setUp(self):
+        import tempfile
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.d, True)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": str(self.d / "s"), "ARX_CONFIG_DIR": str(self.d / "c")})
+        env.start()
+        self.addCleanup(env.stop)
+        (self.d / "c").mkdir()
+        (self.d / "s").mkdir()
+        self.f = self.d / "c" / "pause.json"
+        self.f.write_text("{}")
+
+    def denied_once(self):
+        real, n = os.unlink, []
+
+        def unlink(p, *a, **k):
+            n.append(p)
+            if len(n) == 1:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real(p, *a, **k)
+        return unlink, n
+
+    def test_direct_when_the_kernel_lets_it(self):
+        with mock.patch.object(treeops, "_ask_gate", lambda *a: self.fail("no hace falta el gate")):
+            self.assertTrue(treeops.remove(self.f))
+        self.assertFalse(self.f.exists())
+        self.assertFalse(treeops.remove(self.f))                 # ya no estaba
+
+    def test_denied_it_asks_the_gate_and_tries_once_more(self):
+        unlink, n = self.denied_once()
+        asked = []
+        with mock.patch.object(treeops.os, "unlink", unlink), \
+                mock.patch.object(treeops, "_ask_gate", lambda op, p: asked.append((op, p)) or True):
+            self.assertTrue(treeops.remove(self.f))
+        self.assertEqual(asked, [("unlink", os.path.realpath(self.f))])
+        self.assertEqual(len(n), 2)
+        self.assertFalse(self.f.exists())
+
+    def test_the_gate_saying_no_leaves_it_in_place(self):
+        unlink, n = self.denied_once()
+        with mock.patch.object(treeops.os, "unlink", unlink), mock.patch.object(treeops, "_ask_gate", lambda *a: False):
+            self.assertFalse(treeops.remove(self.f))
+        self.assertEqual(len(n), 1)
+        self.assertTrue(self.f.exists())
+
+    def test_outside_the_places_of_arx_the_error_is_the_callers(self):
+        other = self.d / "otro"
+        other.write_text("x")
+        unlink, _n = self.denied_once()
+        with mock.patch.object(treeops.os, "unlink", unlink), \
+                mock.patch.object(treeops, "_ask_gate", lambda *a: self.fail("fuera de Arx no se pide")):
+            with self.assertRaises(PermissionError):
+                treeops.remove(other)
+
+    def test_a_whole_directory_from_the_bottom_up(self):
+        d = self.d / "c" / "sigma"
+        (d / "a").mkdir(parents=True)
+        (d / "a" / "x.yml").write_text("x")
+        (d / "y.yml").write_text("y")
+        (d / "enlace").symlink_to(self.d / "s")
+        self.assertTrue(treeops.rmtree(d))
+        self.assertFalse(d.exists())
+        self.assertTrue((self.d / "s").exists())                  # un enlace se quita, no se sigue
+
+
+if __name__ == "__main__":
+    unittest.main()

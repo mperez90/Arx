@@ -7822,6 +7822,14 @@ ES = {
         'añadida el {a} · {label}',
     'the console key needs 12 to 128 characters and cannot be one character repeated':
         'la clave de la consola necesita de 12 a 128 caracteres y no puede ser un mismo carácter repetido',
+    "{who} removed {path} from Arx's files, with the gate's authorization":
+        "{who} quitó {path} de los ficheros de Arx, con la autorización del gate",
+    "Arx's guardian or the window":
+        "el guardián de Arx o la ventana",
+    "{comm} (pid {pid}) tried to remove {path} from Arx's files without an Arx account: the kernel kept refusing it":
+        "{comm} (pid {pid}) intentó quitar {path} de los ficheros de Arx sin una cuenta de Arx: el núcleo se lo siguió negando",
+    "Arx's files change only through Arx and its accounts":
+        "los ficheros de Arx solo cambian a través de Arx y sus cuentas",
     "arx: Arx did not get out of the way for this downgrade (the reason is above): nothing was replaced":
         "arx: Arx no se apartó para esta bajada (el motivo está arriba): no se sustituyó nada",
     "Arx's gate came back after another version or a removal authorized with an account's permit, and took the Arx accounts from /etc/arx; changed: {names}":

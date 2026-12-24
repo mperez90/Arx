@@ -2426,6 +2426,7 @@ class _nolock:
         return False
 
 
+TREE_ALLOW_NS = 5_000_000_000   # árboles de Arx: lo que dura la autorización de una vez de borrar (tree_remove)
 FCAPS_STATE = "kcover-fcaps.json"
 RUNTIMES_STATE = "kshield-runtimes.json"   # verificación de dd5b203: los runtimes aprendidos por self_clone
 class Backoff:
@@ -6203,6 +6204,8 @@ class Keeper:
                                    channel=str(req.get("channel") or accounts.LOCAL)[:40])
         elif op == "grant_check":
             reply = self._grant_check(req, pid)
+        elif op == "tree_remove":     # árboles de Arx: lo que una orden de Arx borra en un sitio de Arx (treeops)
+            reply = self._tree_remove(req, pid)
         elif op == "wrote":
             reply = self._wrote(req, pid)
         elif op == "base":   # C1: la base de lo que una orden va a escribir
@@ -7581,6 +7584,51 @@ class Keeper:
             return {"ok": False, "why": "account"}
         return {"ok": True, "account": g["account"], "perm": perm, "channel": g["channel"], "factor": g["factor"],
                 "full": g["full"]}
+
+    def _tree_remove(self, req: dict, pid) -> dict:
+        """Árboles de Arx: una orden de Arx (el CLI, como root) va a borrar algo de un sitio de Arx y el núcleo se lo negó. Con el pase
+        de una cuenta, siendo el guardián o con la ventana abierta (sin cuentas no hay a quién pedirlo), el gate le deja
+        en el núcleo una autorización de una vez para ESE nombre en ESE directorio y para ESE proceso (por pid y
+        nacimiento), unos segundos. Nunca lo de la clase (a), una raíz, su directorio de temporales ni el programa del
+        paquete (eso, la transacción del paquete). El gate no borra él: no escribe fuera de /var/lib/arx."""
+        from arx.modules import bpflsm, treeops
+        what, path = req.get("what"), req.get("path")
+        if what not in ("unlink", "rmdir") or not isinstance(path, str) or not path.startswith("/") or "\0" in path \
+                or len(path) > 4096 or len(os.path.basename(path).encode()) > 64:
+            return {"ok": False, "why": "path"}
+        if treeops._real(path) != path or not treeops.protected(path) or path in treeops.trees() \
+                or treeops.store_class(path) or treeops.tree_of(path) == os.path.realpath(treeops.PKG_DIR) \
+                or os.path.basename(path) == treeops.TMP_NAME:
+            return {"ok": False, "why": "path"}
+        g = self._grant(req.get("grant"), pid)
+        ok = (is_service(pid) or float(getattr(self, "unlocked_until", 0) or 0) > time.time()
+              or (g is not None and g.get("perm") not in ("self", "activate")) or not self.accts.get("accounts"))
+        if not ok:
+            self._event("self_tree_refused", path=path[:300], what=what, peer=pid, comm=_comm(pid) if pid else None)
+            return {"ok": False, "why": "grant"}
+        allow = self._tree_allow()
+        st = _stat(pid) if isinstance(pid, int) else None
+        if allow is None or st is None:
+            return {"ok": False, "why": "set"}
+        parent = os.path.dirname(path)
+        try:
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError:
+            return {"ok": False, "why": "path"}
+        try:
+            ino, kdev = os.fstat(fd).st_ino, bpflsm.kernel_dev_of(fd)
+        finally:
+            os.close(fd)
+        try:
+            allow(pid, st[1], ino, kdev, os.path.basename(path).encode(), time.monotonic_ns() + TREE_ALLOW_NS)
+        except OSError as e:
+            return {"ok": False, "why": f"set: {type(e).__name__}"}
+        self._event("self_tree_removed", path=path[:300], what=what, peer=pid, account=(g or {}).get("account"))
+        return {"ok": True}
+
+    def _tree_allow(self):
+        """Quien deja en el conjunto fijado la autorización de una vez (SecretGuard.allow_once), o None sin él."""
+        return getattr(getattr(self, "sec", None), "allow_once", None)
 
     def _memory_restart_check(self, req: dict, pid=None) -> dict:
         """¿El guardián de esa invocación anunció, hace menos de MEMORY_RESTART_S, un reinicio por memoria con ese valor?
@@ -11341,6 +11389,19 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("the witnesses no longer recognize this server's signature (it has to be paired "
                                   "again): someone with root may be trying to speak for Arx"),
                         "fp_key": f"self_tamper|signkey|{e.get('key')}|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_tree_removed":   # árboles de Arx: una orden de Arx borró algo suyo, con la autorización del gate
+            out.append({"sev": "info", "kind": "self_authorized",
+                        "detail": tr("{who} removed {path} from Arx's files, with the gate's authorization",
+                                     who=e.get("account") or tr("Arx's guardian or the window"),
+                                     path=str(e.get("path") or "?")[:200]),
+                        "fp_key": f"self_tree|removed|{e.get('path')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_tree_refused":   # árboles de Arx: alguien sin cuenta quiso que el gate le dejara borrar algo de Arx
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("{comm} (pid {pid}) tried to remove {path} from Arx's files without an Arx account: "
+                                     "the kernel kept refusing it", comm=e.get("comm") or "?", pid=e.get("peer"),
+                                     path=str(e.get("path") or "?")[:200]),
+                        "why": tr("Arx's files change only through Arx and its accounts"),
+                        "fp_key": f"self_tamper|tree_refused|{e.get('path')}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_reseal_unused":   # Y3: el permiso se consultó, pero no se instaló otra versión
             out.append({"sev": "med", "kind": "self_tamper",
                         "detail": tr("the permit to go back to another version or to remove Arx was used, but the "
