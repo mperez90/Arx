@@ -392,6 +392,135 @@ def _sshd_exe(env: Env) -> str | None:
 
 
 OTHER_ORIGIN = "198.51.100.77"   # a second address from outside: does what sshd applies depend on where one comes from?
+INSIDE_ORIGINS = ("10.0.0.1", "172.16.0.1", "192.168.0.1", "127.0.0.1", "::1")   # and from inside
+ORIGIN_PROBES_MAX = 24   # the addresses sshd is asked about, at most, when where one comes from is not known
+_MATCH_NOARG = {"all", "canonical", "final", "invalid-user"}
+_IPISH = re.compile(r"^[0-9A-Fa-f:.*?]+$")
+
+
+def _read_conf(env: Env, p: str, limit: int = 1 << 20) -> str | None:
+    """A file root keeps for sshd, following links as sshd does. None if it is not there or cannot be read whole."""
+    try:
+        fd = os.open(env.path(p), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, limit + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return None if len(data) > limit else data.decode("utf-8", "replace")
+
+
+def _match_criteria(env: Env) -> tuple[list[tuple[str, str]], bool]:
+    """The (criterion, patterns) of every Match block of sshd's files that looks at where one comes from (Address,
+    Host), with their Include followed as sshd does; and whether every file could be read."""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    whole = True
+
+    def walk(path: str, depth: int):
+        nonlocal whole
+        if path in seen:
+            return
+        if depth > 16 or len(seen) >= 128:
+            whole = False
+            return
+        seen.add(path)
+        text = _read_conf(env, path)
+        if text is None:
+            whole = whole and not env.exists(path)   # there and not read: what it holds is not known
+            return
+        for line in textlines(text):
+            m = re.match(r"^\s*([A-Za-z]+)\s*(?:=\s*|\s+)(.*?)\s*$", line)
+            if not m or line.lstrip().startswith("#"):
+                continue
+            kw, val = m.group(1).lower(), m.group(2)
+            if kw == "include":
+                for pat in re.findall(r'"[^"]*"|\S+', val):
+                    pat = pat.strip('"')
+                    pat = pat if pat.startswith("/") else "/etc/ssh/" + pat
+                    for inc in sorted(glob.glob(env.path(pat))):
+                        rel = inc if env.root in ("", "/") else "/" + os.path.relpath(inc, env.root)
+                        walk(rel, depth + 1)
+            elif kw == "match":
+                toks = [t.strip('"') for t in re.findall(r'"[^"]*"|\S+', val)]
+                i = 0
+                while i < len(toks):
+                    k, eq, v = toks[i].partition("=")
+                    k = k.lower()
+                    if eq:
+                        i += 1
+                    elif k in _MATCH_NOARG:
+                        i += 1
+                        continue
+                    else:
+                        v = toks[i + 1] if i + 1 < len(toks) else ""
+                        i += 2
+                    if k in ("address", "host"):
+                        out.append((k, v))
+
+    walk("/etc/ssh/sshd_config", 0)
+    return out, whole
+
+
+def _pattern_net(p: str):
+    """The addresses an Address or Host pattern of sshd lets through, as one network; None if it is not one."""
+    try:
+        if "/" in p:
+            return ipaddress.ip_network(p, strict=False)
+        if not any(c in p for c in "*?"):
+            return ipaddress.ip_network(p)
+    except ValueError:
+        return None
+    if p == "*":
+        return None
+    m = re.fullmatch(r"((?:\d{1,3}\.){1,3})\*", p)   # 10.*, 192.168.1.*: whole octets, then anything
+    if m:
+        octs = m.group(1).rstrip(".").split(".")
+        if all(int(o) <= 255 for o in octs):
+            return ipaddress.ip_network(".".join(octs + ["0"] * (4 - len(octs))) + f"/{8 * len(octs)}")
+    return None
+
+
+def origin_probes(env: Env, cfg: dict) -> tuple[list[str], bool]:
+    """The addresses sshd is asked about when where one comes from is not known: two from outside, the usual ones from
+    inside, and one from each stretch of addresses the Match blocks of its files tell apart. False when those blocks
+    cannot all be told apart this way (a file that cannot be read, a pattern that is not a range of addresses, Host
+    with UseDNS, too many stretches)."""
+    crit, exact = _match_criteria(env)
+    probes = [TEST_ORIGIN, OTHER_ORIGIN, *INSIDE_ORIGINS]
+    usedns = (cfg.get("usedns") or "no").lower() == "yes"
+    nets: dict[int, list] = {4: [], 6: []}
+    for kind, pats in crit:
+        if kind == "host" and usedns:
+            exact = False   # the name, not the address: it cannot be asked about
+            continue
+        for p in pats.split(","):
+            p = p.strip().lstrip("!")
+            if not p or p == "*":
+                continue
+            net = _pattern_net(p)
+            if net is not None:
+                nets[net.version].append(net)
+            elif kind == "address" or _IPISH.fullmatch(p):
+                exact = False   # 10.0.0.?, 10.*.0.1: not one range
+    for v, lst in nets.items():
+        if not lst:
+            continue
+        cls = ipaddress.IPv4Address if v == 4 else ipaddress.IPv6Address
+        top = 1 << (32 if v == 4 else 128)
+        cuts = sorted({0, top} | {int(n.network_address) for n in lst} | {int(n.broadcast_address) + 1 for n in lst})
+        have = [int(a) for a in (ipaddress.ip_address(x) for x in probes) if a.version == v]
+        for lo, hi in zip(cuts, cuts[1:]):
+            if not any(lo <= a < hi for a in have):
+                probes.append(str(cls(lo + 1 if lo + 1 < hi else lo)))
+    if len(probes) > ORIGIN_PROBES_MAX:
+        probes, exact = probes[:ORIGIN_PROBES_MAX], False
+    return probes, exact
 
 
 def _listeners(cfg: dict) -> list[tuple[str, int]]:
@@ -415,8 +544,9 @@ def sshd_configs(env: Env, user: str, addr: str | None) -> tuple[list[dict], str
     """What sshd applies to `user` coming from `addr`, once per address and port it listens on (`sshd -T -C` with
     user, host and addr — UseDNS no, the default: the host is the address — and laddr and lport, which its Match
     blocks may ask for). ([configs], None); ([], «sshd_config_invalid») if sshd does not accept its own configuration
-    (it would not start again: `sshd -t`); ([], «sshd_unknown») if it cannot be asked. Without `addr`, each config says
-    in «addr_dependent» whether it changes with where one comes from."""
+    (it would not start again: `sshd -t`); ([], «sshd_unknown») if it cannot be asked. Without `addr`, sshd is asked
+    from each of `origin_probes`: «_alts» are the configs that differ from the first, and «addr_dependent» says that
+    some address could not be asked about."""
     exe = _sshd_exe(env)
     if exe is None or not _NAME_RE.fullmatch(user):
         return [], "sshd_unknown"
@@ -427,6 +557,8 @@ def sshd_configs(env: Env, user: str, addr: str | None) -> tuple[list[dict], str
         if t is not None and t[0] != 0:
             return [], "sshd_config_invalid"
         return [], "sshd_unknown"
+    probes, exact = origin_probes(env, first) if not addr else ([a], True)
+    strip = lambda c: {k: v for k, v in (c or {}).items() if not k.startswith("_")}   # noqa: E731
     out = []
     for laddr, lport in _listeners(first):
         cfg = first if (laddr, lport) == ("0.0.0.0", 22) else _sshd_T(env, exe, user, a, laddr, lport)
@@ -435,9 +567,17 @@ def sshd_configs(env: Env, user: str, addr: str | None) -> tuple[list[dict], str
             continue
         cfg = dict(cfg, _listener=(laddr, lport))
         if not addr:
-            other = _sshd_T(env, exe, user, OTHER_ORIGIN, laddr, lport)
-            strip = lambda c: {k: v for k, v in (c or {}).items() if not k.startswith("_")}   # noqa: E731
-            cfg["addr_dependent"] = other is None or strip(other) != strip(cfg)
+            alts, unanswered = [], False
+            for p in probes:
+                if p == a:
+                    continue
+                other = _sshd_T(env, exe, user, p, laddr, lport)
+                if other is None:
+                    unanswered = True
+                elif strip(other) != strip(cfg):
+                    alts.append(dict(other, _listener=(laddr, lport), _origin=p))
+            cfg["_alts"] = alts
+            cfg["addr_dependent"] = unanswered or not exact
         out.append(cfg)
     return out, None
 
@@ -1446,6 +1586,25 @@ def check(user: str, origin: str | None = None, since: float | None = None, base
 _RANK = {NO: 0, UNKNOWN: 1, YES: 2}
 
 
+def _origin_ways(env, cfg, user, uid, gid, home, shell, sh, origin, bl, mark_base, after) -> list[dict]:
+    """`_ssh_ways` of one listener from each address sshd was asked about: a way that is not the same from all of them
+    is «unknown» (it depends on where one comes from)."""
+    first = _ssh_ways(env, cfg, user, uid, gid, home, shell, sh, origin, bl, mark_base, after)
+    alts = [_ssh_ways(env, alt, user, uid, gid, home, shell, sh, origin, bl, mark_base, after)
+            for alt in cfg.get("_alts") or ()]
+    if not alts:
+        return first
+    out = []
+    for via in ("ssh-key", "ssh-password"):
+        mine = next((w for w in first if w["via"] == via), None)
+        states = {next((w["state"] for w in got if w["via"] == via), NO) for got in [first, *alts]}
+        if len(states) > 1:
+            out.append({"via": via, "state": UNKNOWN, "why": "depends_on_origin"})
+        elif mine is not None:
+            out.append(mine)
+    return out
+
+
 def _ssh_ways(env, cfg, user, uid, gid, home, shell, sh, origin, bl, mark_base, after) -> list[dict]:
     """The key way and the password way through one listener of sshd (one `sshd -T -C`)."""
     if cfg.get("_unknown"):
@@ -1584,9 +1743,10 @@ def _check(env, user, origin, since, base, mark, incidents, blocked, after) -> d
     else:
         cfgs, cwhy = sshd_configs(env, user, origin)
         if not cfgs:
-            way("ssh-key", NO if cwhy == "sshd_config_invalid" else UNKNOWN, cwhy)
-        found = [_ssh_ways(env, cfg, user, uid, gid, home, shell, sh, origin, bl, mark_base=pw_base, after=after)
-                 for cfg in cfgs]
+            # a configuration sshd does not accept would not start again, but the sshd already running keeps what it
+            # read: for the owner it is not a door, for whoever closes an intruder's it is
+            way("ssh-key", UNKNOWN, cwhy)
+        found = [_origin_ways(env, cfg, user, uid, gid, home, shell, sh, origin, bl, pw_base, after) for cfg in cfgs]
         for via in ("ssh-key", "ssh-password"):
             got = [w for pair in found for w in pair if w["via"] == via]
             if got:
@@ -1623,10 +1783,11 @@ def _check(env, user, origin, since, base, mark, incidents, blocked, after) -> d
 
 def can_get_in(user: str, env: Env | None = None, origins=None) -> bool:
     """For closing an intruder's doors: can anyone get in with this account by some way («yes» or «unknown»)? With
-    `origins` (where the intruder came from), asked from each of them; without, a doubt that depends on the origin is a
-    way in."""
-    for origin in list(origins or [])[:ORIGINS_MAX] or [None]:
-        r = check(user, origin=origin if origin and _ip(origin) is not None else None, env=env)
+    `origins` (where the intruder came from), asked from each of them and then from any address, as whoever holds the
+    key or the password may come from another one; a doubt that depends on the origin is a way in."""
+    for origin in [*list(origins or [])[:ORIGINS_MAX], None]:
+        # an address Arx blocked is not a closed door: the key or the password still open from any other one
+        r = check(user, origin=origin if origin and _ip(origin) is not None else None, env=env, blocked=set())
         if any(w["state"] in (YES, UNKNOWN) for w in r["ways"]) or (not r["ways"] and r["state"] != NO):
             return True
     return False

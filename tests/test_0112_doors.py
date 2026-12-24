@@ -265,7 +265,7 @@ CASES = [
     ("c13b", {"sshd": {"allowusers": "dt@127.0.0.1"}}, "ENTRA", "yes", "yes", "yes", None),
     ("c14", {"sshd": {"allowgroups": "sudo"}}, "ENTRA", "yes", "yes", "yes", None),
     ("c14b", {"sshd": {"denygroups": "sudo"}}, "NO", "no", "yes", "no", "sshd_denygroups"),
-    ("c15", {"sshd_t_fails": True}, "no arranca", "no", "yes", "no", "sshd_config_invalid"),
+    ("c15", {"sshd_t_fails": True}, "no arranca", "unknown", "yes", "unknown", "sshd_config_invalid"),
     ("c15b", {"sshd": {"passwordauthentication": "yes", "authenticationmethods": "publickey,password"}},
      "pide contraseña", "yes", "yes", "yes", None),
     ("c15c", {"sshd": {"passwordauthentication": "yes", "authenticationmethods": "publickey,password"},
@@ -817,3 +817,135 @@ class SecondReview(unittest.TestCase):
         self.assertTrue(seen and all(u == since for _a, u in seen))
         r = self.box.check(since=since, base=base, mark="gate:m1", incidents=lambda at, until: True)
         self.assertNotEqual(r["state"], "yes")
+
+
+class ThirdReview(unittest.TestCase):
+    """Closing an intruder's doors leaves none out: a blocked address, a Match block for some addresses, a
+    configuration sshd would not start with."""
+
+    def setUp(self):
+        self.box = Box()
+        self.addCleanup(self.box.close)
+
+    def _conf(self, text, rel="etc/ssh/sshd_config"):
+        _put(self.box.tmp, rel, text)
+
+    def _probes(self):
+        env = self.box.env()
+        return doors.origin_probes(env, doors.sshd_effective(env, self.box.user, "198.51.100.7"))
+
+    def test_a_blocked_address_still_leaves_the_account_open(self):
+        from unittest import mock
+        with mock.patch.object(doors, "_blocked_origins", lambda: {"203.0.113.9"}):
+            self.assertIn("blocked_origin", _whys(doors.check(self.box.user, origin="203.0.113.9",
+                                                              env=self.box.env())))
+            self.assertTrue(doors.can_get_in(self.box.user, env=self.box.env(), origins=["203.0.113.9"]))
+
+    def test_each_stretch_a_match_block_tells_apart_is_asked_about(self):
+        self._conf("Include sshd_config.d/*.conf\n")
+        self._conf("Match Address 10.20.30.0/24,!10.20.30.128/25 User dt\n    PasswordAuthentication yes\n"
+                   "Match Host 172.31.*\n    PasswordAuthentication yes\nMatch Host *.example.com\n",
+                   "etc/ssh/sshd_config.d/50-inside.conf")
+        probes, exact = self._probes()
+        self.assertTrue(exact)
+        for want in ("10.20.30.1", "10.20.30.129", "172.31.0.1"):
+            self.assertIn(want, probes)
+        self.assertLessEqual(len(probes), doors.ORIGIN_PROBES_MAX)
+
+    def test_a_password_only_from_some_addresses_is_a_door_and_the_key_stays_the_owners(self):
+        self.box.sshd["passwordauthentication"] = "no"
+        self._conf("Match Address 10.20.30.0/24\n    PasswordAuthentication yes\n")
+        self.box.match["10.20.30.1"] = {"passwordauthentication": "yes"}
+        r = self.box.check(origin=None)
+        ways = {w["via"]: w for w in r["ways"]}
+        self.assertEqual(ways["ssh-password"]["state"], "unknown")
+        self.assertEqual(ways["ssh-password"]["why"], "depends_on_origin")
+        self.assertEqual(ways["ssh-key"]["state"], "yes")     # from every address: it still counts for the owner
+        self.box.keys = []
+        self.assertTrue(doors.can_get_in(self.box.user, env=self.box.env(), origins=None))
+
+    def test_what_cannot_be_told_apart_is_unknown(self):
+        for text in ("Match Address 10.*.0.1\n", "Match Host 10.0.0.?\n"):
+            self._conf(text)
+            self.assertFalse(self._probes()[1], text)
+            self.assertEqual(_ssh(self.box.check(origin=None)), "unknown", text)
+        self._conf("UseDNS yes\nMatch Host *.example.com\n")
+        self.box.sshd["usedns"] = "yes"
+        self.assertFalse(self._probes()[1])
+        del self.box.sshd["usedns"]
+        self._conf("".join(f"Match Address 10.0.{i}.7\n" for i in range(doors.ORIGIN_PROBES_MAX)))
+        self.assertFalse(self._probes()[1])
+        self._conf("Include sshd_config.d/*.conf\n")
+        self._conf("#" * ((1 << 20) + 1) + "\n", "etc/ssh/sshd_config.d/big.conf")
+        self.assertFalse(self._probes()[1])
+
+    def test_an_address_sshd_does_not_answer_for_is_unknown(self):
+        real = self.box.runner
+
+        def run(argv):
+            if argv[1:2] == ["-T"] and "addr=172.16.0.1," in argv[3]:
+                return 255, "", "no"
+            return real(argv)
+        self.box.runner = run
+        self.assertEqual(_ssh(self.box.check(origin=None)), "unknown")
+        self.assertEqual(_ssh(self.box.check(origin="198.51.100.7")), "yes")
+
+    def test_from_the_intruders_own_address_and_from_any_other(self):
+        self.box.keys = []
+        self.box.match["203.0.113.9"] = {"passwordauthentication": "yes"}   # what only its own address gets
+        self.assertTrue(doors.can_get_in(self.box.user, env=self.box.env(), origins=["203.0.113.9"]))
+        self.box.match = {"10.0.0.1": {"passwordauthentication": "yes"}}   # and what another address gets
+        self.assertTrue(doors.can_get_in(self.box.user, env=self.box.env(), origins=["203.0.113.9"]))
+        self.box.match = {}
+        self.assertFalse(doors.can_get_in(self.box.user, env=self.box.env(), origins=["203.0.113.9"]))
+
+
+class WhatStillLived(unittest.TestCase):
+    """What the mutations of the third review found without a test."""
+
+    def setUp(self):
+        self.box = Box()
+        self.addCleanup(self.box.close)
+
+    def _partly(self, drop):
+        from unittest import mock
+        from arx.modules import fsworker
+        real = fsworker.call
+        return mock.patch.object(fsworker, "call", lambda req, deadline_s=0, **kw: None if drop(req)
+                                 else real(req, deadline_s=deadline_s, **kw))
+
+    def test_a_keys_file_that_does_not_answer_when_read_is_unknown(self):
+        with self._partly(lambda req: req["op"] == "read"):
+            r = self.box.check()
+        self.assertEqual(_ssh(r), "unknown")
+        self.assertIn("keys_unknown", _whys(r))
+
+    def test_a_folder_on_the_way_that_does_not_answer_is_unknown(self):
+        with self._partly(lambda req: req["op"] == "stat" and req["path"].endswith("/.ssh")):
+            r = self.box.check()
+        self.assertEqual(_ssh(r), "unknown")
+        self.assertIn("keys_unknown", _whys(r))
+
+    def test_the_groups_a_login_gets_count(self):
+        from unittest import mock
+        env = self.box.env()
+        with mock.patch.object(doors.Env, "user_groups", lambda self, user, gid: {"ldapadmins"}):
+            self.assertIn("ldapadmins", doors.groups_of(env, self.box.user, 1001))
+            self.box.sshd["denygroups"] = ["ldapadmins"]
+            self.assertEqual(_ssh(self.box.check()), "no")
+
+    def test_a_bracket_is_a_letter_for_sshd(self):
+        self.box.sshd["allowusers"] = ["d[t]"]
+        self.assertEqual(_ssh(self.box.check()), "no")
+        del self.box.sshd["allowusers"]
+        self.box.sshd["denyusers"] = ["d[t]"]
+        self.assertEqual(_ssh(self.box.check()), "yes")
+
+    def test_only_the_incidents_before_the_time_asked_count(self):
+        from unittest import mock
+        from arx.modules.response import findings_store
+        found = {"f1": {"sev": "high", "first_seen": 2000.0}}
+        with mock.patch.object(findings_store, "load_findings", lambda: found):
+            self.assertTrue(doors._incident_since(1000.0, 3000.0))
+            self.assertFalse(doors._incident_since(1000.0, 1500.0))
+            self.assertTrue(doors._incident_since(1000.0))
