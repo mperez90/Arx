@@ -804,6 +804,21 @@ def _news(ev: dict) -> bool:
     return new
 
 
+def one_per_script(findings: list[dict]) -> list[dict]:
+    """El mismo script, visto al escribirse (`sweep`) y en el recorrido de las raíces (webroots.scan), es una cosa: una
+    respuesta, un registro y una acción del cupo de su cuenta. Queda el más grave y, a igual, el que dice quién lo escribió."""
+    from arx.notify import SEV_RANK
+
+    def order(f: dict) -> tuple:
+        return SEV_RANK.get(f["sev"], 9), not f["target"].get("writer")
+    best: dict[str, dict] = {}
+    for f in findings:
+        if f.get("kind") in ("webshell_file", "web_script_modified") and (k := f.get("fp_key")):
+            if k not in best or order(f) < order(best[k]):
+                best[k] = f
+    return [f for f in findings if best.get(f.get("fp_key") or "", f) is f]
+
+
 def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
     from arx.i18n import tr
     now = time.time() if now is None else now
