@@ -262,6 +262,11 @@ MARK=/run/arx/package-upgrade-active
 # permiso). Nada se sustituyó, y refresh-maintenance reiniciaba arx-gate: un reinicio sin explicación (aviso alto) y
 # unos segundos en los que el gate no contesta, justo cuando el dueño va a pedir el permiso (lab de systemd, 0.1.2).
 case "$1" in abort-remove|abort-deconfigure) exit 0 ;; esac
+# B1: una bajada que se abortó después de que el gate se fuera (el prerm de esta versión lo paró y algo falló después):
+# esta versión sigue instalada, y su gate vuelve (refresh-maintenance repone además los drop-ins que faltaran)
+if [ "$1" = "abort-upgrade" ] && [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx-gate.service ]; then
+  systemctl start arx-gate.service 2>/dev/null || true
+fi
 # 0.1.2 (U1): los ficheros que vigila el gate, a la forma que lee el cargador estricto, ANTES de cualquier otra orden
 # de la versión nueva (refresh-maintenance ya lee config.json). Lo que no se pueda pasar se dice aquí.
 if [ -d /etc/arx ]; then
@@ -329,6 +334,11 @@ if [ "$1" = "upgrade" ] && [ -n "$2" ] && ! dpkg --compare-versions "$2" gt "@AR
   rc=0; $T arx authorize-upgrade --check upgrade --to "$2" || rc=$?
   { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && late && rc=3
   [ "$rc" = 3 ] && exit 1
+  # B1: una bajada autorizada. El preinst de la versión anterior no sabe parar una unidad que niega la parada a mano: el
+  # gate se va aquí (lo decide él, con el permiso que acaba de usar esta transacción) y, ya fuera, sus drop-ins
+  if [ -d /run/systemd/system ] && dpkg --compare-versions "$2" lt "@ARX_DEB_VERSION@" 2>/dev/null; then
+    arx_leave_for_downgrade "$2" || exit 1
+  fi
 fi
 # 0.1.2: «failed-upgrade» (el prerm del instalado falló y dpkg pregunta al de este paquete): lo que se instala es esta
 # versión; si no es mayor que la instalada, pide lo mismo que pedía aquel (la negativa no se salta por esta vía)
@@ -403,6 +413,12 @@ set -e
 # así que se vuelve a arrancar el Arx que corría. Al venir de ≤0.0.8, su postinst abort-upgrade no lo haría.
 @ARX_PKG_STOP@
 case "$1" in abort-upgrade|abort-install) rm -f /run/arx/package-transaction /run/arx/planned-stop ;; esac
+# B1: tras desempaquetar una versión anterior (este postrm es el de la versión que se va, con «upgrade <anterior>»): lo que
+# el prerm empezó (el gate ya fuera), terminado aunque se cortara a mitad
+if [ "$1" = "upgrade" ] && [ -n "$2" ] && [ -d /run/systemd/system ] && \
+   dpkg --compare-versions "$2" lt "@ARX_DEB_VERSION@" 2>/dev/null; then
+  arx_finish_downgrade || true
+fi
 # 0.1.2: el Arx que se paró para la actualización, otra vez en marcha (los drop-ins de la autoprotección no se quitan)
 if [ "$1" = "abort-upgrade" ] && [ -f /run/arx/package-upgrade-active ] && [ -d /run/systemd/system ]; then
   # el gate antes que el guardián, como al arrancar
@@ -441,6 +457,7 @@ assert text.count("@ARX_PKG_STOP@\n") == 1
 with open(path, "w") as f:
     f.write(text.replace("@ARX_PKG_STOP@\n", helpers))
 PY
+sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/postrm" && rm -f "$PKG/DEBIAN/postrm.bak"
 chmod 0755 "$PKG/DEBIAN/postrm"
 
 # 3) empaquetar

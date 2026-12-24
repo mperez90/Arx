@@ -609,9 +609,12 @@ def _program_id() -> list | None:
 
 def _reseal_valid(mark) -> bool:
     """Y3/F2: la marca de «tomar el disco al arrancar» vale si desde que se dejó cambió el programa instalado (su
-    contenido o su versión). Si es el mismo, se compara con lo sellado, como siempre."""
+    contenido o su versión), o si el gate se fue por ese permiso (B1: lo selló al irse; en la ida y vuelta el programa del
+    final es el mismo, pero entre medias corrió otra versión). Si no, se compara con lo sellado, como siempre."""
     if not isinstance(mark, dict):
         return False
+    if isinstance(mark.get("left"), dict):
+        return True
     prog, now = mark.get("program"), _program_id()
     return isinstance(prog, list) and now is not None and list(prog) != list(now)
 
@@ -7310,6 +7313,7 @@ class Keeper:
                      "unit_limits": dict(self.auth.get("unit_limits") or {}),
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "accounts_body": _accounts_body(self.accts),
+                     **({"resealed": self._resealed()} if (self.sealed or {}).get("reseal") else {}),
                      "trusted": getattr(self, "trusted", None),
                      "distrusted": getattr(self, "distrust", None) is not None, "vouchers": self._vouchers(),
                      # lo escrito: lo que el guardián puede quitar (nada mientras están devueltos para una bajada)
@@ -9214,6 +9218,16 @@ class Keeper:
                         n=len(out["totp"]))
         return out
 
+    def _resealed(self) -> dict:
+        """B1: este gate tomó el disco al arrancar por la marca de una bajada o retirada con permiso (Y3). Qué era y qué
+        cuentas cambiaron respecto a la foto sellada de antes (las escribió la otra versión, o se hicieron mientras)."""
+        mark = (self.sealed or {}).get("reseal") or {}
+        before = ((self.sealed or {}).get("accounts_photo") or {}).get("accounts") or {}
+        now_ = (self.accts or {}).get("accounts") or {}
+        changed = sorted(n for n in set(before) | set(now_) if before.get(n) != now_.get(n))[:32]
+        return {"what": mark.get("what"), "left": isinstance(mark.get("left"), dict),
+                "to": (mark.get("left") or {}).get("to"), "changed": changed}
+
     def _permit_check(self, what: str, to, pid=None) -> dict:
         """El permiso vigente para eso, o ninguno. Contestar no lo gasta ni lo da por usado: eso lo anota el gate, con
         quién preguntó, cuando pregunta quien lo va a usar (un gestor de paquetes de verdad, el guardián o el propio
@@ -9245,6 +9259,9 @@ class Keeper:
             by["via"] = "arx"
         elif (via := up.asking_manager(pid)) is not None:
             by["via"], by["via_pid"] = via
+            st = _stat(via[1]) if isinstance(via[1], int) else None
+            if st:
+                by["via_born"] = st[1]   # B1: la transacción que lo usó, por su gestor (pid y nacimiento)
         reply["counted"] = "via" in by
         if "via" in by:
             p["used_by"] = by
@@ -11958,14 +11975,57 @@ class GateStopPolicy(StopPolicy):
             stuck = getattr(self.keeper, "_still_stuck", None)
             if not (callable(stuck) and stuck()):
                 return "shutdown"
+        p = self._permitted_transaction()
         if package_transaction() and \
                 time.monotonic() < float(getattr(self.keeper, "package_stop_until", 0.0) or 0.0):
             # el preinst de una actualización (o el prerm de una retirada) de Arx, que el guardián comprobó al irse
+            if p is not None:
+                self._note_left(p)
             return "package"
+        if p is not None:
+            # B1: una bajada (o una retirada) con el permiso de una cuenta para ESA versión, ya usado por el gestor de
+            # paquetes que sigue en marcha: el prerm de la versión instalada para al gate antes que al guardián, porque
+            # el preinst de una versión anterior no sabe parar una unidad que niega la parada a mano
+            self._note_left(p)
+            return "permit"
         until = getattr(self.keeper, "unlocked_until", 0) or 0
         if float(until) > time.time():
             return "unlocked"
         return None
+
+    def _permitted_transaction(self) -> dict | None:
+        """El permiso de bajada o de retirada vigente, ya usado por un gestor de paquetes (el que preguntó desde su
+        script), cuya transacción sigue (su proceso, por pid y nacimiento); None si no lo hay. Lo sabe el gate, sin
+        lanzar nada."""
+        now = time.time()
+        for what in ("downgrade", "remove"):
+            p = (getattr(self.keeper, "permits", None) or {}).get(what)
+            if not isinstance(p, dict) or float(p.get("until") or 0) <= now or not p.get("used_at"):
+                continue
+            by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
+            vp, born = by.get("via_pid"), by.get("via_born")
+            st = _stat(vp) if isinstance(vp, int) else None
+            if st and born is not None and st[1] == born:
+                return p
+        return None
+
+    def _note_left(self, p: dict) -> None:
+        """Lo que el gate sella al irse por ese permiso: en la marca de tomar el disco al volver (Y3), que se fue por él.
+        Con la ida y vuelta (la misma versión al final) el disco se toma igual, y a la vuelta se dice qué cambió."""
+        k = self.keeper
+        with getattr(k, "state_lock", None) or _nolock():
+            mark = getattr(k, "_reseal", None)
+            if not isinstance(mark, dict) or isinstance(mark.get("left"), dict):
+                return
+            by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
+            # lo que el Arx instalado necesita para el preinst de la versión anterior, ya sin gate (upgrade_permit):
+            # para qué, hasta cuándo, de quién y la transacción (su gestor de paquetes, por pid y nacimiento)
+            mark["left"] = {"what": p.get("what"), "to": p.get("to"), "at": time.time(), "until": p.get("until"),
+                            "by": p.get("by"), "via": [by.get("via_pid"), by.get("via_born")]}
+            try:
+                k._persist_auth(now=True)
+            except Exception as _err:  # noqa: BLE001 - sin sellarlo, a la vuelta se compara con lo sellado (como antes)
+                vitals.swallowed("selfprotect.GateStopPolicy._note_left", _err)
 
     def leave(self, why: str) -> None:
         with self._leaving:
@@ -13862,10 +13922,15 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
                                       "is not yours, remove it:  sudo arx account remove <name>"),
                             "fp_key": f"self_accounts|migrated|{st.get('accounts')}"})
         elif saved.get("started") != st.get("started") and saved.get("accounts") != st.get("accounts"):
-            out.append(_restart_finding(st))
+            out.append(_permitted_return_finding(st) if _permitted_return(st) else _restart_finding(st))
     elif prev_started != st.get("started") and prev_accounts != st.get("accounts"):
-        _gate_seen["tainted"] = True
-        out.append(_restart_finding(st))
+        if _permitted_return(st):
+            out.append(_permitted_return_finding(st))
+        else:
+            _gate_seen["tainted"] = True
+            out.append(_restart_finding(st))
+    elif prev_started != st.get("started") and _permitted_return(st):
+        out.append(_permitted_return_finding(st))     # B1: se fue por la bajada con permiso (o volvió de abortarla)
     elif prev_started != st.get("started"):
         # verificación S-N1: con el guardián corriendo, nada explica un reinicio del gate (ni el arranque del servidor ni
         # una actualización: ahí se reinician los dos). Es el primer paso para hacerse pasar por Arx: sin gate no hay bpf
@@ -15207,6 +15272,26 @@ def _tell_distrust(st: dict) -> None:
     r = ask_gate({"op": "distrust", "vouchers": _gate_seen.get("vouchers")}) or {}
     if r.get("distrust"):
         _gate_seen["told"] = st.get("started")
+
+
+def _permitted_return(st: dict) -> bool:
+    """B1: el gate que contesta arrancó tomando el disco porque el de antes se fue por una bajada o una retirada con el
+    permiso de una cuenta, usado por la transacción del gestor de paquetes (lo selló él al irse, en su estado)."""
+    r = st.get("resealed")
+    return isinstance(r, dict) and r.get("what") in ("downgrade", "remove") and r.get("left") is True
+
+
+def _permitted_return_finding(st: dict) -> dict:
+    r = st.get("resealed") or {}
+    names = ", ".join(str(n) for n in (r.get("changed") or [])[:32])
+    return {"sev": "info", "kind": "self_accounts",
+            "detail": (tr("Arx's gate came back after another version or a removal authorized with an account's "
+                          "permit, and took the Arx accounts from /etc/arx; changed: {names}", names=names) if names else
+                       tr("Arx's gate came back after another version or a removal authorized with an account's "
+                          "permit, and took the Arx accounts from /etc/arx; none changed")),
+            "why": tr("the other version could change them. If one of them is not yours, remove it:  sudo arx account "
+                      "remove <name>"),
+            "fp_key": f"self_accounts|permitted_return|{st.get('started')}"}
 
 
 def _restart_finding(st: dict) -> dict:

@@ -44,6 +44,9 @@ UNIT = "arx-dnsearly.service"
 EXIT_BUDGET_S = 7.0    # una salida aceptada, por debajo de su TimeoutStopSec (10 s)
 STOP_DEADLINE_S = 9.0  # del SIGTERM a haber salido, decidir incluido: por debajo de su TimeoutStopSec (10 s)
 UNIT_PATH = "/etc/systemd/system/arx-dnsearly.service"
+# B1: la bajada a una versión que no lo conoce lo deshabilita (fallaría en cada arranque); la marca, en el estado, para
+# volver a habilitarlo a la vuelta (service.refresh_maintenance) si lo estaba
+REENABLE_MARK = "dnsearly-reenable"
 STORE = "dns_early.json"
 FORMAT = 1
 NFULA_CFG_QTHRESH = 5            # cada respuesta, al momento (sin esperar a juntar 100 o a que pase un segundo)

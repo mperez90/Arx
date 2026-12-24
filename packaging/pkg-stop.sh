@@ -3,15 +3,22 @@
 # systemctl stop exits 0 also when a process refused the stop and keeps running (systemd gives up and calls the
 # unit stopped): what counts is what is left, never that exit code.
 
-# arx_unit_gone UNIT: 0 if systemd does not have it running, it has no main process and nothing is left in its cgroup
-# (nor in the cgroups below it); what cannot be read does not count as stopped
+# arx_unit_gone UNIT [CGROUP]: 0 if systemd does not have it running, it has no main process and nothing is left in its
+# cgroup (nor in the cgroups below it); what cannot be read does not count as stopped. Its cgroup: the one systemd says
+# (ControlGroup; once stopped it says nothing, so arx_stop_unit passes the one it read before), and the places a unit of
+# Arx lives in (its own arx.slice, or system.slice when installed before it), on cgroup v2 and on the hybrid tree
 arx_unit_gone() {
-  arx_show=$(systemctl show -p ActiveState -p MainPID "$1" 2>/dev/null) || return 1
+  arx_show=$(systemctl show -p ActiveState -p MainPID -p ControlGroup "$1" 2>/dev/null) || return 1
   arx_st=$(echo "$arx_show" | sed -n 's/^ActiveState=//p')
   arx_mp=$(echo "$arx_show" | sed -n 's/^MainPID=//p')
+  arx_cg=${2:-$(echo "$arx_show" | sed -n 's/^ControlGroup=//p')}
   case "$arx_st" in active|activating|reloading|deactivating|"") return 1 ;; esac
   [ "$arx_mp" = 0 ] || return 1
-  for arx_d in "/sys/fs/cgroup/system.slice/$1" "/sys/fs/cgroup/systemd/system.slice/$1"; do
+  arx_cg=${arx_cg#/}
+  for arx_d in ${arx_cg:+"/sys/fs/cgroup/$arx_cg" "/sys/fs/cgroup/unified/$arx_cg" "/sys/fs/cgroup/systemd/$arx_cg"} \
+      "/sys/fs/cgroup/arx.slice/$1" "/sys/fs/cgroup/system.slice/$1" \
+      "/sys/fs/cgroup/unified/arx.slice/$1" "/sys/fs/cgroup/unified/system.slice/$1" \
+      "/sys/fs/cgroup/systemd/arx.slice/$1" "/sys/fs/cgroup/systemd/system.slice/$1"; do
     [ -d "$arx_d" ] || continue
     if [ -n "$(find "$arx_d" -name cgroup.procs -exec cat {} + 2>/dev/null)" ]; then
       return 1
@@ -26,6 +33,8 @@ arx_unit_gone() {
 # the running process decides as always (the package's window, vouched by the gate). Bounded in time.
 arx_stop_unit() {
   arx_to=""; command -v timeout >/dev/null 2>&1 && arx_to="timeout -k 5 330"
+  # its cgroup, before stopping it: afterwards systemd no longer says it, and a process that refused stays there
+  arx_stop_cg=$(systemctl show -p ControlGroup --value "$1" 2>/dev/null) || arx_stop_cg=""
   if [ "$(systemctl show -p RefuseManualStop --value "$1" 2>/dev/null)" = yes ] && command -v systemd-run >/dev/null 2>&1
   then
     $arx_to systemd-run --quiet --wait --collect --unit="arx-pkg-stop-$$-$(echo "$1" | tr '.@' '--')" -p Type=oneshot \
@@ -33,7 +42,7 @@ arx_stop_unit() {
   else
     $arx_to systemctl stop "$1" 2>/dev/null || true
   fi
-  arx_unit_gone "$1"
+  arx_unit_gone "$1" "$arx_stop_cg"
 }
 
 # arx_stop_verdict: before stopping anything, what the running guardian will decide when this package asks
@@ -54,4 +63,74 @@ arx_stop_verdict() {
     return 1
   fi
   return "$arx_rc"
+}
+
+# B1 (0.1.2): a downgrade to an older Arx, with the permit of an account for THAT version already checked (and used) by
+# the script that calls. The older version's own preinst cannot stop a unit that refuses a manual stop, so the
+# installed one does it, in order and as an upgrade does: first the guardian (while the gate is there to vouch for this
+# transaction; with the mark that has the older version start its own guardian), then the gate (it decides: the permit
+# used by this very transaction, and it seals that it left for it), and only with it gone are the self-protection
+# drop-ins of the gate and of the DNS watch removed, systemd reloaded and the DNS watch stopped. If something does not
+# leave, nothing else is touched and the transaction is refused: dpkg goes on after a failed prerm when the new
+# package's prerm accepts «failed-upgrade», so this transaction is also marked, and the installed Arx refuses the older
+# version's preinst (or pre) when it asks.
+arx_downgrade_dropins="/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf /etc/systemd/system/arx-dnsearly.service.d/50-arx-protect.conf"
+arx_refused_mark=/run/arx/downgrade-refused
+# arx_refuse_downgrade MESSAGE: say it and mark this transaction (its package manager, by pid and start time)
+arx_refuse_downgrade() {
+  echo "$1" >&2
+  arx_born=$(sed 's/^.*) //' "/proc/$PPID/stat" 2>/dev/null | cut -d' ' -f20) || arx_born=""
+  mkdir -p /run/arx
+  echo "$PPID $arx_born" > "$arx_refused_mark" 2>/dev/null || true
+  return 1
+}
+arx_leave_for_downgrade() {
+  rm -f "$arx_refused_mark"
+  arx_to_v=${1:-<version>}
+  if ! arx_unit_gone arx.service; then
+    arx_rc=0; arx_stop_verdict || arx_rc=$?
+    if [ "$arx_rc" = 3 ]; then
+      arx_refuse_downgrade "arx: Arx's guardian does not stop for the downgrade to $arx_to_v (the reason is above): nothing was replaced"
+      return 1
+    fi
+    mkdir -p /run/arx
+    : > /run/arx/package-upgrade-active
+    : > /run/arx/planned-stop
+    if ! arx_stop_unit arx.service; then
+      rm -f /run/arx/package-upgrade-active /run/arx/planned-stop
+      arx_refuse_downgrade "arx: Arx's guardian did not stop for the downgrade to $arx_to_v and keeps running: nothing was replaced"
+      return 1
+    fi
+    rm -f /run/arx/planned-stop
+  fi
+  if ! arx_unit_gone arx-gate.service && ! arx_stop_unit arx-gate.service; then
+    arx_refuse_downgrade "arx: Arx's gate did not leave for the downgrade to $arx_to_v: nothing was replaced. The permit for that version may have expired or was not used by this package manager:  sudo arx authorize-upgrade --to $arx_to_v"
+    return 1
+  fi
+  arx_finish_downgrade || { arx_refuse_downgrade "arx: nothing was replaced"; return 1; }
+}
+# arx_finish_downgrade: what follows the gate leaving; idempotent, so the old postrm («upgrade <older>») finishes it when
+# the prerm was cut halfway. With the gate still running nothing is touched (its drop-in stays while it lives).
+arx_finish_downgrade() {
+  arx_unit_gone arx-gate.service || return 0
+  arx_left=""
+  for arx_f in $arx_downgrade_dropins; do
+    [ -e "$arx_f" ] && arx_left=1
+  done
+  if [ -n "$arx_left" ]; then
+    rm -f $arx_downgrade_dropins
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  if ! arx_unit_gone arx-dnsearly.service && ! arx_stop_unit arx-dnsearly.service; then
+    echo "arx: Arx's DNS watch did not stop for the downgrade: it would keep running on the code being replaced" >&2
+    return 1
+  fi
+  # an older Arx does not know the DNS watch: enabled, it would fail at every boot. Disabled here, and enabled again
+  # when this version (or a newer one) comes back, if it was (the mark, in Arx's state)
+  if [ "$(systemctl is-enabled arx-dnsearly.service 2>/dev/null)" = enabled ]; then
+    mkdir -p /var/lib/arx
+    : > /var/lib/arx/dnsearly-reenable
+    systemctl disable arx-dnsearly.service 2>/dev/null || true
+  fi
+  return 0
 }

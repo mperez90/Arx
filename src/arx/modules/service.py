@@ -9,6 +9,7 @@ modo OBSERVAR; las acciones Tier 1 automáticas exigen `--enforce` explícito.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -811,10 +812,14 @@ def refresh_maintenance() -> int:
     config.write_json(config.state_dir() / "self.json", sealed)
     _persist_audit_rules()  # 0.1.0: las instalaciones anteriores lo reciben con la actualización
     from arx.modules import dnsearly
-    if not os.path.exists(dnsearly.UNIT_PATH):   # 0.1.2: el vigía del DNS desde el arranque llega con la actualización
+    reenable = config.state_dir() / dnsearly.REENABLE_MARK
+    if not os.path.exists(dnsearly.UNIT_PATH) or os.path.exists(reenable):
+        # 0.1.2: el vigía del DNS desde el arranque llega con la actualización. B1: y vuelve habilitado tras una bajada que
+        # lo deshabilitó (la versión anterior no lo conoce), si lo estaba
         m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
-        if m:
-            _install_dnsearly(isolated(m.group(1)))
+        if m and _install_dnsearly(isolated(m.group(1))):
+            with contextlib.suppress(OSError):
+                os.unlink(reenable)
     # si ya estaba, sigue: con el código nuevo se reinicia él solo cuando el guardián mira el DNS (sin un tramo a ciegas)
     from arx.modules import selfprotect
     if selfprotect.settings(config.load_config())["enabled"]:   # B4: con el texto de esta versión (por rename)

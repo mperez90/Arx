@@ -350,6 +350,22 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
 fi
 exit 0
 
+%triggerprein -- arx < %{version}-%{release}
+# B1 (0.1.2): una versión anterior de Arx se instala encima de esta (una bajada). Su %pre no sabe parar una unidad que
+# niega la parada a mano, y el %preun de esta corre después de él: aquí, antes que nada, la salida en orden si el permiso de
+# una cuenta para esa versión vale (la versión, del paquete que tiene abierto este rpm); sin él, nada se toca y se niega
+[ -d /run/systemd/system ] || exit 0
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+@ARX_PKG_STOP@
+rc=0; to=\$(\$T /usr/bin/arx authorize-upgrade --check upgrade) || rc=\$?
+if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
+  echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; rc=3
+fi
+[ "\$rc" = 3 ] && exit 1
+arx_leave_for_downgrade "\$to" || exit 1
+exit 0
+
 %postun
 # \$1 = 0: Arx se va del todo. El repositorio que puso install.sh (con su marca) también: sin Arx no queda nada suyo.
 # Su configuración y su estado se quedan (rpm no distingue quitar de purgar): los borra  arx uninstall , antes
@@ -365,8 +381,8 @@ fi
 exit 0
 EOF
 
-# 0.1.2: lo que para las unidades de Arx sin fiarse del código de `systemctl stop` (packaging/pkg-stop.sh), en %pre y
-# %preun (sin «%» ni comillas invertidas: va tal cual al spec)
+# 0.1.2: lo que para las unidades de Arx sin fiarse del código de `systemctl stop` (packaging/pkg-stop.sh), en %pre,
+# %preun y %triggerprein (sin «%» ni comillas invertidas: va tal cual al spec)
 "$PY" - "$TOP/SPECS/arx.spec" "$ROOT/packaging" <<'PY'
 import base64, os, sys
 path, d = sys.argv[1], sys.argv[2]
@@ -380,7 +396,7 @@ for t in (helpers, recovery):
     assert "%" not in t and "`" not in t
 with open(path, encoding="utf-8") as f:
     text = f.read()
-assert text.count("@ARX_PKG_STOP@\n") == 2 and text.count("@ARX_RECOVERY_CHECK@\n") == 1
+assert text.count("@ARX_PKG_STOP@\n") == 3 and text.count("@ARX_RECOVERY_CHECK@\n") == 1
 with open(path, "w", encoding="utf-8") as f:
     f.write(text.replace("@ARX_PKG_STOP@\n", helpers).replace("@ARX_RECOVERY_CHECK@\n", recovery))
 PY
