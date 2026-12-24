@@ -17,6 +17,7 @@ import sys  # noqa: E402
 import tarfile  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
@@ -375,6 +376,15 @@ class AptChain(unittest.TestCase):
         deb = make_deb("tool", "1.0", "amd64", {"usr/bin/tool": b"t\n"}, with_md5sums=False)
         m = aptchain.deb_manifest(self.r._tmpdeb(deb))
         self.assertEqual(m["md5sums"], {"usr/bin/tool": hashlib.md5(b"t\n").hexdigest()})
+
+    def test_what_a_deb_brings_is_told_from_its_control_alone(self):
+        deb = make_deb("tool", "1.0", "amd64", {"usr/bin/tool": b"t\n", "etc/tool.conf": b"x\n"}, conffiles=("etc/tool.conf",))
+        with mock.patch.object(aptchain, "_hash_data", side_effect=AssertionError("no se leen sus datos")):
+            self.assertEqual(aptchain.deb_files(self.r._tmpdeb(deb)), {"usr/bin/tool", "etc/tool.conf"})
+            for bad in (make_deb("tool", "1.0", "amd64", {"usr/bin/tool": b"t\n"}, with_md5sums=False), b"", b"!<arch>\n",
+                        b"no es un deb", deb[:100]):
+                self.assertIsNone(aptchain.deb_files(self.r._tmpdeb(bad)))
+        self.assertIsNone(aptchain.deb_files("/no/hay.deb"))
 
     def test_uri_to_filename_like_apt(self):
         self.assertEqual(aptchain.uri_to_filename("mirror+file:///etc/apt/mirrors/debian.list"),

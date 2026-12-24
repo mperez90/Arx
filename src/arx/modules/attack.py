@@ -213,6 +213,7 @@ BY_GROUP: dict[str, tuple[str, ...]] = {
     "at_jobs": ("T1053.002",),
     "systemd": ("T1543.002",),
     "systemd_user": ("T1543.002",),
+    "unit_files": ("T1543.002",),
     "apt_sources": ("T1195.002",),
     "apt_keys": ("T1195.002",),
     "rpm_repos": ("T1195.002",),

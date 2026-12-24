@@ -293,11 +293,13 @@ def shield_parts(rep: dict) -> list[str]:
         parts.append(tr("its programs do not answer when the gate checks them"))
     if rep["canary"] is False:
         parts.append(tr("the credential canary was not refused"))
-    if set(rep["full"]) - {"scripts_full"}:
+    if set(rep["full"]) - {"scripts_full", "homes_full"}:
         parts.append(tr("kernel marks that did not fit (map full): holds {h}, containers {c}",
                         h=rep["full"].get("holds_full", 0), c=rep["full"].get("ctrs_full", 0)))
     if rep["full"].get("scripts_full"):
         parts.append(tr("processes whose script the kernel could not note (map full): {n}", n=rep["full"]["scripts_full"]))
+    if rep["full"].get("homes_full"):
+        parts.append(tr("processes whose systemd unit the kernel could not note (map full): {n}", n=rep["full"]["homes_full"]))
     return parts
 
 

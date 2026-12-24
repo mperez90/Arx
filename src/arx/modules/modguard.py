@@ -1261,6 +1261,7 @@ class ModGuard:
                                   6: "session", 7: "session", 8: "unit"}.get(
                             int(dec), "service"),
                         "decision": LOAD_DECIDED.get(int(dec), "?"), "uid": int(ug & 0xFFFFFFFF),
+                        **({"cg": cg, "unit": unit_of(cg) or ""} if dec == 8 else {}),
                         "loginuid": None if lu == 0xFFFFFFFF else int(lu), "prog_type": int(ti & 0xFFFFFFFF),
                         "insns": int(ti >> 32), "comm": v[56:72].split(b"\0", 1)[0].decode("utf-8", "replace")})
         return out + self.requests()
@@ -1390,7 +1391,8 @@ class ModGuard:
             tgid = struct.unpack("<I", k)[0]
             n, kv, decision, ugid, slice_id = struct.unpack_from("<QQQQQ", v)
             d = DECIDED.get(int(decision), "?")
-            unit, short = _from_unit(slice_id, v) if d == "allowed" or (kv & 0xFF) != KIND_MODULE else (None, False)
+            unit, short = _from_unit(slice_id, v) if d == "allowed" or (kv & 0xFF) != KIND_MODULE or \
+                decision == NOT_KNOWN else (None, False)
             out.append({"pid": tgid, "n": int(n), "kind": KIND_NAME.get(int(kv & 0xFF), "module"),
                         "via": "memory" if (kv >> 8) == 2 else "file", "decision": d,
                         "uid": int(ugid & 0xFFFFFFFF), "session_uid": session_uid(slice_id),
@@ -1398,7 +1400,7 @@ class ModGuard:
                         **({"typed": self.off.get("kexec") is not None,
                             "first": struct.unpack_from("<Q", v, LOG_WHEN)[0] / 1e9} if (kv & 0xFF) != KIND_MODULE else {}),
                         # negado con una ventana abierta: quien cargaba no era de su sesión
-                        **({"class": "unit"} if decision == NOT_KNOWN else {}),
+                        **({"class": "unit", "cg": slice_id} if decision == NOT_KNOWN else {}),
                         **({"window": "other"} if d == "denied" and self.unlock_until_ns > time.monotonic_ns() else {}),
                         "comm": v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")})
         for tgid, new in b.drain_counts(self.denied_fd, self.seen_denied, MAX_LOG).items():
@@ -1584,6 +1586,11 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("nothing outside Arx takes a descriptor of Arx's own programs"),
                         "target": {"pid": e.get("pid"), "exe": e.get("exe")},
                         "fp_key": f"self_tamper|bpf|{e.get('exe')}"})
+            continue
+        if d == "denied" and e.get("class") == "unit":
+            from arx.modules import knownunits
+            out.append(knownunits.finding(e, "kernel_code_denied", who, tr("loading a kernel module"),
+                                          {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"), "uid": e.get("uid")}))
             continue
         if d == "denied":
             out.append({"sev": "crit", "kind": "kernel_code_denied",
@@ -1826,6 +1833,10 @@ def _bpf_load_finding(e: dict, who: str) -> dict | None:
                 "why": tr("an eBPF program runs inside the kernel: from a session of an account that does not "
                           "administer it is a rootkit being installed with a root that was not given"),
                 "fp_key": f"bpf_load|denied|{e.get('exe') or e.get('comm')}|{user}"}
+    if d == "locked" and e.get("class") == "unit":
+        from arx.modules import knownunits
+        return knownunits.finding(e, "bpf_load", who, tr("loading a BPF program that can read the kernel's memory ({type})",
+                                                         type=kind), target)
     if d == "locked":   # 0.1.2: con la autoprotección puesta, lo que lee la memoria del núcleo pide la ventana
         lists = kind == "tracing" and os.path.basename(str(e.get("exe") or "")) == "bpftool"
         return {"sev": "info" if lists else "med", "kind": "bpf_load", "target": target,

@@ -644,6 +644,43 @@ class _Member(io.RawIOBase):
             self.left -= len(got)
 
 
+def _control_files(name: str, blob: bytes) -> dict[str, bytes] | None:
+    """control, md5sums y conffiles de un control.tar. Puede lanzar TarError."""
+    raw = _decompress(name, blob, MAX_CONTROL)
+    if raw is None:
+        return None
+    out: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as t:
+        for m in t.getmembers():
+            nm = m.name.lstrip("./")
+            if m.isfile() and nm in ("control", "md5sums", "conffiles"):
+                f = t.extractfile(m)
+                out[nm] = f.read(MAX_CONTROL) if f else b""
+    return out
+
+
+def deb_files(path: str) -> set[str] | None:
+    """Los ficheros que dice traer un .deb, sin leer más que su control.tar: para saber si interesa comprobarlo
+    (deb_manifest). None si no se entiende o no trae md5sums."""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(8) != b"!<arch>\n":
+                return None
+            for _ in range(4):
+                hdr = fh.read(60)
+                name, size = hdr[:16].decode("ascii", "replace").strip().rstrip("/"), int(hdr[48:58].decode("ascii").strip())
+                if name.startswith("control.tar"):
+                    got = _control_files(name, fh.read(size)) if size <= MAX_CONTROL else None
+                    md5 = parse_md5sums(got["md5sums"].decode("utf-8", "replace")) if got and "md5sums" in got else None
+                    return None if md5 is None else \
+                        set(md5) | {ln.split()[-1].lstrip("/") for ln in textlines(got.get("conffiles", b"").decode("utf-8", "replace"))
+                                    if ln.strip()}
+                fh.seek(size + size % 2, 1)
+    except (OSError, EOFError, lzma.LZMAError, tarfile.TarError, ValueError):
+        pass
+    return None
+
+
 def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:
     """Lo que trae un .deb, leído UNA vez (revisión C3): {sha256, package, version, architecture, md5sums_raw (los bytes
     del md5sums de control.tar, o None), md5sums: {ruta: md5}, conffiles: {ruta: md5}, conffile_names}. Todo lo
@@ -682,16 +719,11 @@ def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:
                 if name.startswith("control.tar"):
                     if size > MAX_CONTROL:
                         return None
-                    raw = _decompress(name, src.read(size), MAX_CONTROL)
+                    got = _control_files(name, src.read(size))
                     mem.left = 0
-                    if raw is None or len(raw) > MAX_CONTROL:
+                    if got is None:
                         return None
-                    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as t:
-                        for m in t.getmembers():
-                            nm = m.name.lstrip("./")
-                            if m.isfile() and nm in ("control", "md5sums", "conffiles"):
-                                f = t.extractfile(m)
-                                files[nm] = f.read(MAX_CONTROL) if f else b""
+                    files.update(got)
                     if "md5sums" in files:
                         md5 = parse_md5sums(files["md5sums"].decode("utf-8", "replace"))
                         if md5 is None:

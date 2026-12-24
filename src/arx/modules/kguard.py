@@ -1823,8 +1823,8 @@ def should_stop(ev: dict) -> bool:
     (variante sin sesión: todo parece un servicio), ni systemd, ni un ptrace concedido (parar a quien se enganchó puede
     dejar parada a la víctima: eso lo decide response, que lo termina si hace falta)."""
     hook, cls = ev.get("hook"), ev.get("class")
-    if ev.get("pid") in (0, 1, os.getpid()) or hook == "userns" or cls in ("admin", "unknown"):
-        return False
+    if ev.get("pid") in (0, 1, os.getpid()) or hook == "userns" or cls in ("admin", "unknown", "unit"):
+        return False   # «unit»: un servicio que Arx no conoce aún puede ser de quien administra: basta con la negativa
     if ev.get("package_tx") or ev.get("fcap"):
         return False   # lo de una transacción de paquetes nunca se para (un grub-install a medias: O6); ni una fcap
         # aprendida (bloque 7, O7)

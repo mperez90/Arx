@@ -381,7 +381,7 @@ class TheGate(_Gate):
     def cover(self):
         put = []
         c = types.SimpleNamespace(lock_fd=LOCK, lock_put=None, loaded={"memdev": True}, own_fds=lambda: [], prog_ids=set())
-        c.set_lock = lambda *a: put.append(a) or k.KernelCover.set_lock(c, *a)
+        c.set_lock = lambda *a, **kw: put.append(a) or k.KernelCover.set_lock(c, *a, **kw)
         return c, put
 
     def test_the_lock_follows_self_protection_and_the_window(self):

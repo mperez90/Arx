@@ -3804,9 +3804,25 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
    the bcc tools, trace-cmd, `perf probe`, drgn, crash) are refused to any session, an administrator's included, until
    you open the window from that session: `sudo arx protect modules unlock --minutes 10`, then repeat the command. The
    alert says so with the exact command. Network programs (XDP, tc, cgroup) that do not read the kernel's memory need
-   nothing, and services (Falco, Cilium, Docker, systemd) stay as they were. **Hibernating** leaves that memory on the
+   nothing, and the services Arx knows (Falco, Cilium, Docker, systemd) stay as they were. **Hibernating** leaves that memory on the
    disk: with self-protection on it needs an open window too, whoever opened it (`sudo arx protect modules unlock
    --minutes 10`, then `sudo systemctl hibernate`), and Arx closes it on waking.
+
+   **Which services Arx knows.** Those that start from an installed systemd unit whose file and drop-ins are from a
+   checked package, or accepted in the baseline. Whatever was there when you installed Arx goes into it, and a package
+   from your distribution or from an accepted repository counts from the moment it is installed. Anything else systemd
+   starts (`systemd-run`, a new unit nobody has accepted) follows the rule of a session for the kernel's memory and
+   modules: it is refused, and the alert says which unit it was, why it is not known, which session started it if that
+   was seen, and what to do:
+
+   | The alert says | What to do if it is yours |
+   |---|---|
+   | it was started on the fly | Run it from your session with the window open, or install its unit and accept it |
+   | its file is from no package, or is not as it was installed | `sudo arx accept <id>` and `sudo systemctl restart <unit>` |
+   | it changed and systemd has not read it again | `sudo systemctl daemon-reload` and `sudo systemctl restart <unit>` |
+   | Arx was still checking its files | Nothing: if that made it fail, Arx starts it again |
+
+   Limits, start order and descriptions in a drop-in (`MemoryMax=`, `After=`) change nothing.
 
    On Linux 6.3 or later `arx proposals` also offers `sysctl:kernel.kexec_load_limit_reboot`: no restart through kexec at
    all until the next reboot, where nothing uses it.

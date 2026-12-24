@@ -500,9 +500,10 @@ def lines(text: str, sudoers: bool = False) -> Parsed:
 _RUNS_COMMANDS = {"cron", "cron_spool", "at_jobs", "anacron", "rc_local", "rc_local_rhel", "shell_init",
                   "shell_init_rhel", "user_shell_init", "motd", "systemd", "systemd_user",
                   # 0.1.2 · cobertura-red (06-H9)
-                  "sshrc", "logrotate", "net_hooks"}
+                  "sshrc", "logrotate", "net_hooks", "unit_files"}
 _ANALYZERS = {
     "apt_sources": apt_sources, "apt_conf": apt_conf, "systemd": systemd_unit,
+    "unit_files": systemd_unit,
     "authorized_keys_root": authorized_keys, "authorized_keys_users": authorized_keys, "ssh_ca": authorized_keys,
     "sudoers": lines, "sudoers_d": lines, "ld_preload": lines, "cron": lines, "passwd": lines,
     "rc_local": lines, "shell_init": lines, "ld_conf": lines,
@@ -976,7 +977,7 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
                 return Change(sev, tr("APT setting that changes how packages are installed: {items}",
                                       items=_short(hit)), added, removed)
         return Change("low", tr("APT setting changed: {items}", items=_short(added or removed)), added, removed)
-    if group == "systemd":
+    if group in ("systemd", "unit_files"):
         if after is None:
             return Change("med", tr("systemd unit removed"), added, removed)
         if before is None:  # una unidad o un drop-in nuevos: candidatos a persistencia aunque no lleven Exec*

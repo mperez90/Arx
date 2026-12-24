@@ -422,6 +422,7 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     findings: list[dict] = []
     _quietly(baseline.refresh_door_seals, False)   # rc4 (puertas): la contraseña y los grupos de cada cuenta, sellados
     sensors.poll_writers()  # la autoría al día antes de comparar (y para invalidar la caché)
+    integrity.watch_units(base.get("integrity_files") or {})
     now_files, overflow = integrity.snapshot(cached=True, writers=sensors.writers_of)
     for g in overflow:
         findings.append({"sev": "high", "kind": "integrity", "set": "integrity", "item": g,
@@ -1744,6 +1745,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("guard.sweep", _err)
         pass
+    from arx.modules import knownunits   # lo aceptado en la base, para saber qué unidades conoce Arx
+    _quietly(lambda: knownunits.teller.accept(base), None)
     findings += _detectors_010(base, snap, sets)
     # ¿pierde eventos algún sensor (una inundación que lo ciega), o está el host saturado? (laboratorio de saturación)
     findings += _quietly(lambda: pressure.check(_sensor_counters()), [])
@@ -3528,6 +3531,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  else tr("none (arx export add: SIEM, Slack/Discord/Teams, email, Prometheus)")))
     if not once and response._is_linux_root():   # la historia de antes de esta versión, una vez y en su hilo
         threading.Thread(target=_retro_hunt, args=(cfg, protect), name="arx-retro", daemon=True).start()
+    if not once and response._is_linux_root():   # las unidades que trae un .deb firmado, al gate mientras dpkg lo instala
+        from arx.modules import knownunits
+        _spawn(knownunits.teller.run, "arx-unit-debs")
     if not once and response._is_linux_root():   # gatepin: lo nuevo de un paquete del TPM, al gate sin esperar al barrido
         from arx.modules import selfprotect as _sp   # y sin TPM, en dpkg, los de WATCH_PKGS (kubelet)
         _watch = _quietly(_sp.pkg_watch_mode, None)

@@ -203,6 +203,10 @@ class Homes(execscript.Kept):
         return {struct.unpack("<Q", k)[0]: struct.unpack("<QQ", v[:16])
                 for k, v in b.map_items(self.map_fds["units"], 8, UNIT_VALUE, UNITS_MAX).items()}
 
+    def used(self) -> set[int]:
+        """Los cgroups que aún nombra algún proceso."""
+        return {struct.unpack_from("<Q", v, 8)[0] for v in b.map_items(self.map_fds["homes"], 4, VALUE, 65536).values()}
+
     def of(self, pid: int) -> dict | None:
         """Lo apuntado de ese proceso: {birth, home, launch}."""
         try:

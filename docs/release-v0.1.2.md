@@ -548,6 +548,8 @@ every Arx.
   affected) or writes into another process, and reading the swap. Other eBPF tools, bpftrace and systemd installed as
   packages keep working. With self-protection on, reading the kernel's memory from any session, an administrator's
   included, and hibernating need a window: `sudo arx protect modules unlock --minutes 10`, and repeat the command.
+  Services started from a unit of a checked package, or accepted in the baseline, need nothing; anything else systemd
+  starts (`systemd-run`, a new unit) follows the rule of a session, and the alert says what to do.
 - **Wipers.** Forty deletions in three folders within 20 seconds, counted per process, session and account, of other
   accounts' data, across data folders or under `/etc` and `/boot`, are frozen when a session that does not administer
   does it, or root or a service with something that backs it up; root or a service alone is a high alert. Slow wipers

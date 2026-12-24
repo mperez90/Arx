@@ -63,7 +63,7 @@ _PRIVESC_GROUPS = {"sudoers", "sudoers_d", "passwd"}
 # las tácticas se deducían de unos pocos tipos) y lo que aporta cada hallazgo nuevo a la historia de su cuenta.
 CRED, C2 = "cred", "c2"
 _PERSIST_GROUPS |= {"sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", "boot", "boot_menu", "gitconfig",
-                     "net_ifupdown"}
+                     "net_ifupdown", "unit_files"}
 _PRIVESC_GROUPS |= {"polkit"}
 # tipo → (clase, fuerza máxima, táctica)
 _COB_RED = {"imds_access": ("cred", 4, "TA0006"), "beacon": ("c2", 3, "TA0011"), "dns_tunnel": ("c2", 3, "TA0011"),
@@ -311,7 +311,7 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         # revisión 0.1.2 (bloque 3, O5): lo de una sesión de administración, o de una que no se pudo comprobar, queda en la
         # línea de tiempo para la persona y fuera de las historias; y ninguna cuenta se contiene por una señal del
         # núcleo sin haber comprobado si administra
-        if t.get("admin") or t.get("session") in ("admin", "unknown") or \
+        if t.get("admin") or t.get("session") in ("admin", "unknown", "unit") or \
                 ("account_admin" in t and t.get("account_admin") is None):
             return None
         return _KERNEL_COVER_CLASS[kind], sev

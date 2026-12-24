@@ -819,6 +819,8 @@ def _accept_integrity_path(b: dict, path: str) -> bool:
     """Acepta el estado actual de un fichero vigilado (o su desaparición) y renueva su copia buena."""
     from arx.modules import integrity, response
     group = next((g for g, ps in integrity.groups().items() if path in ps), None)
+    if group is None and integrity.is_unit_file(path):
+        group = "unit_files"          # la de un paquete, cambiada en el disco (knownunits)
     files = b.setdefault("integrity_files", {})
     if group is None and path not in files:
         return False

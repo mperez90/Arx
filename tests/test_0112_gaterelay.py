@@ -1468,7 +1468,7 @@ class KeeperCreating(unittest.TestCase):
         class FakeMG:
             n = 0
 
-            def __init__(self, maps=None, provisional=None):
+            def __init__(self, maps=None, provisional=None, homes=None):
                 FakeMG.n += 1
                 self.name = "boot" if provisional is not None else "real"
                 self.ids = set()
@@ -1497,10 +1497,11 @@ class KeeperCreating(unittest.TestCase):
         k.events = []
         k.mg, k.sg, k.bt, k.kc, k.extra_fds = None, None, None, None, None
         k._session_maps = lambda: log.append(("session maps",)) or "MAPS"
+        k._sync_lineage = lambda: log.append(("lineage",))
         with mock.patch.object(modguard, "ModGuard", FakeMG), mock.patch.object(selfprotect.os, "getpid", lambda: 7), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 70) if pid == 7 else None):
             k._new_modguard({(1, 10)})
-        self.assertEqual(log, [("new", "boot", None, [(1, 10), (7, 70)]), ("session maps",),
+        self.assertEqual(log, [("new", "boot", None, [(1, 10), (7, 70)]), ("lineage",), ("session maps",),
                                ("new", "real", "MAPS", None), ("procs", "real", [(1, 10), (7, 70)]), ("ids", "real"),
                                ("close", "boot")])
         self.assertEqual(k.mg.name, "real")

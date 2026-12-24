@@ -13121,4 +13121,62 @@ ES = {
         "▸ {what}: otro Arx {what} (pid {pid}) sigue en marcha y haciendo su trabajo: este espera a que se vaya y entonces sigue él",
     "▸ {what}: the other Arx {what} (pid {pid}) left: this one takes over":
         "▸ {what}: el otro Arx {what} (pid {pid}) se fue: sigue este",
+    "Arx finished checking {unit}: it is a unit it knows, and what the kernel had refused it is allowed now":
+        "Arx terminó de comprobar {unit}: es una unidad que conoce, y lo que el núcleo le había negado ya se le permite",
+    "; it had failed, and Arx started it again":
+        "; había fallado, y Arx la volvió a arrancar",
+    "loading a BPF program that can read the kernel's memory ({type})":
+        "cargar un programa BPF que puede leer la memoria del núcleo ({type})",
+    "loading a kernel module":
+        "cargar un módulo del núcleo",
+    "if it was you, run it from your own session with a window open:  sudo arx protect modules unlock --minutes 10 .  If the server always needs it, install its unit in /etc/systemd/system and accept it:  sudo arx accept":
+        "si fuiste tú, hazlo desde tu sesión con una ventana abierta:  sudo arx protect modules unlock --minutes 10 .  Si el servidor lo necesita siempre, instala su unidad en /etc/systemd/system y acéptala:  sudo arx accept",
+    "the kernel refused {who} {what}: it comes from {unit}, a systemd unit Arx does not know ({why})":
+        "el núcleo negó a {who} {what}: viene de {unit}, una unidad de systemd que Arx no conoce ({why})",
+    "it was started on the fly (systemd-run, or a program that asked for it), not from an installed file":
+        "se lanzó sobre la marcha (systemd-run, o un programa que lo pidió), no desde un fichero instalado",
+    "a program wrote its file in /run ({file})":
+        "su fichero lo escribió un programa en /run ({file})",
+    "{file} is neither from a package nor in the baseline":
+        "{file} no es de ningún paquete ni está en la línea base",
+    "{file} is not as its package installed it, and it is not in the baseline":
+        "{file} no está como lo instaló su paquete, ni así en la línea base",
+    "{file} is from a package that Arx could not tie to a trusted repository":
+        "{file} es de un paquete que Arx no pudo ligar a un repositorio de confianza",
+    "{file} changed and systemd has not read it again":
+        "{file} cambió y systemd no lo ha vuelto a leer",
+    "it has no installed file: it was started on the fly, or its file was removed":
+        "no tiene fichero instalado: se lanzó sobre la marcha, o alguien lo quitó",
+    "it started with files that Arx did not know":
+        "arrancó con unos ficheros que Arx no conocía",
+    "its files are the known ones now:  sudo systemctl restart {unit}":
+        "sus ficheros ya son los conocidos:  sudo systemctl restart {unit}",
+    "Arx was still checking its files":
+        "Arx aún comprobaba sus ficheros",
+    "Arx had just finished checking its files":
+        "Arx acababa de comprobar sus ficheros",
+    "it had already ended when Arx looked":
+        "ya había terminado cuando Arx la miró",
+    "nothing to do: if that made it fail, Arx starts it again as soon as it has checked it":
+        "no hay que hacer nada: si por eso falló, Arx la vuelve a arrancar en cuanto la haya comprobado",
+    "if it is yours:  sudo systemctl daemon-reload  and then  sudo systemctl restart {unit}":
+        "si es tuya:  sudo systemctl daemon-reload  y después  sudo systemctl restart {unit}",
+    "if it is yours, accept that file (sudo arx accept  lists this notice with its id) and start it again:  sudo systemctl restart {unit}":
+        "si es tuya, acepta ese fichero (sudo arx accept  enseña este aviso con su id) y arráncala otra vez:  sudo systemctl restart {unit}",
+    "if that package is yours, accept its own notice (sudo arx accept  lists it) and start it again:  sudo systemctl restart {unit}":
+        "si ese paquete es tuyo, acepta el aviso del paquete (sudo arx accept  lo enseña) y arráncala otra vez:  sudo systemctl restart {unit}",
+    "with self-protection on, what systemd starts from a unit Arx does not know follows the same rule as a session; {order}":
+        "con la autoprotección puesta, lo que systemd arranca desde una unidad que Arx no conoce sigue la misma regla que una sesión; {order}",
+    "a systemd unit":
+        "una unidad de systemd",
+    "; it was started from a session of {user}":
+        "; se lanzó desde una sesión de {user}",
+    "processes whose systemd unit the kernel could not note (map full): {n}":
+        "procesos de los que el núcleo no pudo apuntar su unidad de systemd (mapa lleno): {n}",
+    "this kernel's BTF lacks what telling the unit of each process needs":
+        "al BTF de este núcleo le falta lo necesario para saber la unidad de cada proceso",
+    "access to {what}":
+        "acceder a {what}",
+    "the service {who} asked for {what}: {verdict}":
+        "el servicio {who} pidió {what}: {verdict}",
 }

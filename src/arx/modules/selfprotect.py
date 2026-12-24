@@ -6138,6 +6138,7 @@ class Keeper:
             self._sync_binds()
         with section("keeper.lineage"):
             self._sync_lineage()
+            self._sync_units()
         with section("keeper.watch"), self.state_lock:
             try:
                 self.watch_files()
@@ -6664,6 +6665,46 @@ class Keeper:
             print(tr("⚠ gate: the process lineage could not load ({e})", e=self.lin_why), flush=True)
             if not kshield.nested_pidns():   # lo clavado por un gate anterior no se queda huérfano
                 kshield.PinStore(create=False).clear()
+
+    # ── qué unidades de systemd conoce Arx (unithome, knownunits) ──
+    def _homes(self):
+        """Lo del linaje que dice en qué unidad empezó cada proceso; None sin ello."""
+        return getattr(getattr(self, "lin", None), "homes", None)
+
+    def _sync_units(self) -> None:
+        """Con la autoprotección puesta: el hilo que dice al núcleo qué unidades conoce Arx."""
+        homes = self._homes()
+        if homes is None or self.__dict__.get("known") is not None or not (settings(self.cfg)["enabled"] or self.sg is not None):
+            return
+        from arx.modules import knownunits
+        known = knownunits.Units(homes, self._event)
+        if known.start():
+            self.known = known
+
+    def _units_ready(self) -> bool:
+        """¿Ya están dichas todas las que hay en marcha? Hasta entonces, lo que arranca systemd cuenta todo como un servicio."""
+        known = self.__dict__.get("known")
+        return known is not None and known.ready
+
+    def _units_status(self) -> dict:
+        known = self.__dict__.get("known")
+        return {"on": self._units_ready(), **(known.status() if known is not None else {}),
+                "why": (getattr(getattr(self, "lin", None), "why", None) or {}).get("homes")}
+
+    def _of_unit(self, rows: list[dict]) -> None:
+        """De lo que pidió algo desde una unidad que Arx no conoce: cuál es y por qué no la conoce."""
+        known, homes = self.__dict__.get("known"), self._homes()
+        for e in rows:
+            if e.get("class") != "unit":
+                continue
+            cg, launch = e.pop("cg", None) or e.get("cg2"), None
+            got = homes.of(int(e["pid"])) if homes is not None else None
+            if got is not None and 0 < got["home"] < 1 << 63:     # el de su unidad, aunque se haya movido
+                cg, launch = got["home"], got["launch"]
+                if launch:
+                    e["unit_at"] = _started(launch)
+            name = str(e.get("unit") or "").rsplit("/", 1)[-1]
+            e.update(known.denied(cg, name, launch) if known is not None else {"unit": name, "unit_why": "", "unit_file": ""})
 
     def _lineage_tick(self) -> None:
         """Lo que escapó de un contenedor (al momento, con su contador) y, cada 30 s, las marcas de procesos muertos."""
@@ -7355,6 +7396,7 @@ class Keeper:
         if unknown and getattr(self, "accounts", None) is not None:
             self.accounts.seen |= unknown   # se comprueban en la vuelta siguiente: lo que venga después ya se sabe
         try:
+            self._of_unit(got + loads)
             self._own_managers(loads)
             with self.lock:
                 self._count_session_probes(loads)
@@ -7578,6 +7620,18 @@ class Keeper:
                 self.mg = None
             self.mg_why = tr("off in the configuration (modules.guard)")
             return
+        old = None
+        if self.mg is not None and getattr(self.mg, "homes", False) is None and self._homes() is not None and self.retry["modguard"].ready():
+            # se hizo sin saber de qué unidad viene cada proceso (el linaje no había cargado): se rehace con ello, y el de
+            # antes se va cuando el nuevo ya tiene todo puesto
+            old = self.mg
+            try:
+                self._new_modguard(ids)
+                self.retry["modguard"].ok()
+            except (OSError, ValueError) as e:
+                self.retry["modguard"].failed()
+                vitals.counted("selfprotect.Keeper._sync_modules", e)
+                old = None
         if self.mg is None:
             ok, why = bpflsm.available()
             if not ok:
@@ -7611,7 +7665,9 @@ class Keeper:
                 self.mg.set(mode == "enforce", modguard.user_slice_id(),
                             time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0,
                             kexec=kexec, kmem=kexec, kdump=kexec and self._kdump_free(),
-                            session=(mw.get("loginuid"), mw.get("ses")) if mw else None)
+                            session=(mw.get("loginuid"), mw.get("ses")) if mw else None, units=self._units_ready())
+                if (known := self.__dict__.get("known")) is not None:
+                    self.mg.known_tools(known.tools)
             with section("modules.procs"):
                 self.mg.protect(self._mine(ids))
             with section("modules.fds"):
@@ -7625,6 +7681,14 @@ class Keeper:
                 self._announce(_modguard_loaded_text(self.mg))
         except OSError as e:
             self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
+        if old is not None:
+            try:
+                left = old.attempts()
+            except OSError:
+                left = []
+            with self.lock:
+                self.held_attempts = list(getattr(self, "held_attempts", None) or []) + left
+            old.close()
 
     # ── la memoria del núcleo, con la autoprotección puesta: con la ventana de módulos, para cualquier sesión ──
     def memlock(self) -> bool:
@@ -7642,7 +7706,8 @@ class Keeper:
         left = until - time.time()
         try:
             kc.set_lock(self.memlock(), time.monotonic_ns() + int(left * 1e9) if left > 0 else 0,
-                        (mw.get("loginuid"), mw.get("ses")) if mw else None, modguard.user_slice_id())
+                        (mw.get("loginuid"), mw.get("ses")) if mw else None, modguard.user_slice_id(),
+                        units=self._units_ready())
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
@@ -7946,7 +8011,9 @@ class Keeper:
                 self.events.append({"at": time.time(), "action": "self_modguard_provisional", "why": str(e)[:120]})
         lock = self.__dict__.setdefault("_hold_lock", threading.Lock())
         try:
-            mg = modguard.ModGuard(maps=self._session_maps())
+            self._sync_lineage()                  # de qué unidad viene cada proceso; sin ello, se rehace cuando esté
+            homes = self._homes()
+            mg = modguard.ModGuard(maps=self._session_maps(), homes=homes.lsm_fds() if homes is not None else None)
             with lock:
                 self.mg = mg
                 mg.protect(arx)
@@ -8250,6 +8317,7 @@ class Keeper:
                 got, self.held_attempts = got + list(getattr(self, "held_attempts", None) or []), []
             self._own_managers(got)
             self._count_session_probes(got)
+            self._of_unit(got)
             for a in got:
                 who = a.get("session_uid") if a.get("session_uid") is not None else a.get("uid")
                 first = a.pop("first", None)
@@ -8805,6 +8873,11 @@ class Keeper:
                                   strict_services=req.get("strict_services"), suid_pairs=req.get("suid_pairs"),
                                   tpm_origins=req.get("tpm_origins"))
             reply = {"ok": True}
+        elif op == "units_state" and is_service(pid):   # 0.1.2: lo aceptado en la base y lo que trae un .deb comprobado
+            known = self.__dict__.get("known")
+            if known is not None:
+                known.told(req.get("accepted"), req.get("coming"))
+            reply = {"ok": known is not None}
         elif op in ("hold_mark", "hold_family", "hold_clear") and is_service(pid):   # N4: el guardián, no sus hijos
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
         elif op == "lineage" and is_service(pid):   # 0.1.2 · lim-kernel (L1-9); N4: el guardián, no sus hijos
@@ -8933,7 +9006,8 @@ class Keeper:
                      "modguard_kdump": {"on": self.__dict__.get("kd") is not None, "spent": not self.kdump_turn(),
                                         "why": self.__dict__.get("kdump_why") or getattr(self.mg, "kdump_why", None)},
                      "memlock": {"on": self.memlock(), "bpf": bool(self.mg is not None and self.mg.kmem_all),
-                                 "memory": "memdev" in (getattr(self.kc, "loaded", None) or {}) and self.memlock()},
+                                 "memory": "memdev" in (getattr(self.kc, "loaded", None) or {}) and self.memlock(),
+                                 "units": self._units_status()},
                      "modguard_requests": bool(self.mg is not None and self.mg.requests_on),
                      "modguard_requests_why": self.mg.requests_why if self.mg is not None else self.mg_why,
                      "kernel_reads": self._unread(),
@@ -11359,6 +11433,8 @@ class Keeper:
             self.leave_secrets()             # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
         if (kd := self.__dict__.pop("kd", None)) is not None:
             kd.stop()                        # nadie se queda esperando a quien ya no comprueba
+        if (known := self.__dict__.pop("known", None)) is not None:
+            known.stop()                     # sus mapas son del linaje, que se cierra abajo
         if (cg := _sysctl_guard(self)) is not None:
             with part("sysctl"), contextlib.suppress(Exception):
                 cg.leave()                   # después del conjunto: lo que siga fijado en él, se queda
@@ -14933,6 +15009,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("the server slept {n} s with the module window open: Arx closed it on waking",
                                      n=e.get("slept")),
                         "fp_key": f"modules_resumed|{int(float(e.get('at') or 0))}"})
+        elif a == "self_unit_known":         # knownunits: se le negó algo mientras Arx miraba sus ficheros
+            out.append({"sev": "info", "kind": "self_unit_known",
+                        "detail": tr("Arx finished checking {unit}: it is a unit it knows, and what the kernel had refused it "
+                                     "is allowed now", unit=e.get("unit")) +
+                        (tr("; it had failed, and Arx started it again") if e.get("started") else ""),
+                        "target": {"unit": e.get("unit")},
+                        "fp_key": f"self_unit_known|{e.get('unit')}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_accounts_adopted":   # rc14: la migración de la palabra a cuentas, o un cambio de cuentas
             names = ", ".join(e.get("accounts") or [])
             out.append({"sev": "info" if e.get("by") else "med", "kind": "self_accounts",

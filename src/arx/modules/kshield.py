@@ -4580,6 +4580,15 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
                 "LOCKDOWN_BPF_WRITE_USER": tr("the memory of other processes from a BPF program "
                                               "(bpf_probe_write_user)")}.get(reason) or \
             tr("an operation that kernel lockdown would refuse ({reason})", reason=reason)
+        if cls == "unit" and e.get("denied"):
+            from arx.modules import knownunits
+            return [knownunits.finding(e, "memory_access", who, tr("access to {what}", what=what), {**target, "reason": reason})]
+        if cls == "service" and reason in LOCKDOWN_PROBES:
+            # lo pide el servicio de una unidad conocida (un agente que mide el servidor): queda apuntado
+            return [{"kind": "memory_access", "sev": "info",
+                     "detail": tr("the service {who} asked for {what}: {verdict}", who=who, what=what, verdict=verdict),
+                     "target": {**target, "reason": reason},
+                     "fp_key": f"memory_access|{reason}|{e.get('exe')}|service"}]
         bit = {"LOCKDOWN_KCORE": X_KCORE, "LOCKDOWN_DEV_MEM": X_DEVMEM, "LOCKDOWN_BPF_READ_KERNEL": X_BPFREAD}.get(reason)
         return [{"kind": "memory_access", "sev": sev,
                  **_exempt_item(e, cls, bit),

@@ -3864,9 +3864,24 @@ sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (o
    las herramientas de bcc, trace-cmd, `perf probe`, drgn, crash) se niegan a cualquier sesión, la de un administrador
    incluida, hasta que abras la ventana desde esa sesión: `sudo arx protect modules unlock --minutes 10`, y repite la
    orden. El aviso lo dice con la orden exacta. Los programas de red (XDP, tc, cgroup) que no leen la memoria del núcleo no piden
-   nada, y los servicios (Falco, Cilium, Docker, systemd) siguen como estaban. **Hibernar** deja esa memoria en el
+   nada, y los servicios que Arx conoce (Falco, Cilium, Docker, systemd) siguen como estaban. **Hibernar** deja esa memoria en el
    disco: con la autoprotección puesta también pide una ventana abierta, la abra quien la abra (`sudo arx protect
    modules unlock --minutes 10` y después `sudo systemctl hibernate`), y al despertar Arx la cierra.
+
+   **Qué servicios conoce Arx.** Los que arrancan desde una unidad de systemd instalada cuyo fichero y drop-ins son de un
+   paquete comprobado, o están aceptados en la línea base. Lo que ya había al instalar Arx entra en ella, y un paquete de
+   tu distribución o de un repositorio aceptado vale desde que se instala. Lo demás que arranque systemd (`systemd-run`,
+   una unidad nueva que nadie ha aceptado) sigue la regla de una sesión para la memoria y los módulos del núcleo: se
+   niega y el aviso dice qué unidad era, por qué no se conoce, desde qué sesión se lanzó si se vio, y qué hacer:
+
+   | El aviso dice | Qué hacer si es tuyo |
+   |---|---|
+   | se lanzó sobre la marcha | Hazlo desde tu sesión con la ventana abierta, o instala su unidad y acéptala |
+   | su fichero no es de ningún paquete, o no está como lo instaló | `sudo arx accept <id>` y `sudo systemctl restart <unidad>` |
+   | cambió y systemd no lo ha vuelto a leer | `sudo systemctl daemon-reload` y `sudo systemctl restart <unidad>` |
+   | Arx aún comprobaba sus ficheros | Nada: si por eso falló, Arx la vuelve a arrancar |
+
+   Topes, orden de arranque y descripciones en un drop-in (`MemoryMax=`, `After=`) no cambian nada.
 
    En Linux 6.3 o posterior, `arx proposals` ofrece además `sysctl:kernel.kexec_load_limit_reboot`: ningún reinicio por
    kexec hasta el próximo arranque, donde nada lo usa.

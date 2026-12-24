@@ -1,0 +1,1139 @@
+"""0.1.2 · qué unidades de systemd conoce Arx (knownunits): cómo se juzgan sus ficheros, cuándo valen las que arrancan y
+qué se dice de las que no.
+
+systemd, el gestor de paquetes y los mapas del núcleo son de mentira; los ficheros y el árbol de cgroups, carpetas de prueba.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import hashlib  # noqa: E402
+import struct  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import types  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"),
+                os.path.dirname(os.path.abspath(__file__))]
+
+from arx import sdbus  # noqa: E402
+from arx.modules import events, kguard, knownunits as ku, kshield, modguard, selfprotect  # noqa: E402
+from test_0112_cuentas_gate import _Gate  # noqa: E402
+
+FOREVER = ku.FOREVER
+SERVICE = "[Unit]\nDescription=prueba\n[Service]\nExecStart=/usr/bin/agente\n"
+
+
+class Clock:
+    """El reloj de verdad, que además se puede adelantar."""
+
+    def __init__(self):
+        self.skew = 0.0
+
+    def monotonic(self):
+        return time.monotonic() + self.skew
+
+    def time_ns(self):
+        return time.time_ns() + int(self.skew * 1e9)
+
+    def boottime_ns(self):
+        return int(self.monotonic() * 1e9)
+
+    sleep = staticmethod(lambda s: None)
+
+
+class Homes:
+    def __init__(self, kept=None):
+        self.units, self.live, self.reused, self.asked = dict(kept or {}), set(), bool(kept), 0
+
+    def know(self, cg, until=0, since=0):
+        self.units[cg] = (until, since)
+
+    def forget(self, cg):
+        self.units.pop(cg, None)
+
+    def known(self):
+        return dict(self.units)
+
+    def used(self):
+        return set(self.live)
+
+    def executors(self):
+        self.asked += 1
+
+
+class Gate(unittest.TestCase):
+    """Un servidor: su carpeta de unidades, su árbol de cgroups y lo que contesta systemd."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = os.path.realpath(tmp.name)
+        self.etc, self.lib, self.run, self.cg = (f"{self.dir}/{d}" for d in ("etc", "lib", "run", "cg"))
+        for d in (self.etc, self.lib, self.run, f"{self.cg}/system.slice"):
+            os.makedirs(d)
+        self.clock, self.homes, self.told = Clock(), Homes(), []
+        self.shown, self.owned, self.busy, self.state, self.read = {}, {}, False, "active", None
+        self.started, self.asks = [], 0
+        for p in (mock.patch.object(ku, "time", self.clock), mock.patch.object(kshield, "boottime_ns", self.clock.boottime_ns),
+                  mock.patch.object(ku, "ROOT", self.cg), mock.patch.object(ku, "packages", self.packages),
+                  mock.patch.object(ku, "RUNTIME", self.run), mock.patch.object(ku, "LISTERS", ()),
+                  mock.patch.object(sdbus, "show_many", self.show_many), mock.patch.object(sdbus, "show", self.show),
+                  mock.patch.object(sdbus, "start_unit", lambda u: self.started.append(u) or True),
+                  mock.patch.object(sdbus, "manager_property", self.manager),
+                  mock.patch("arx.modules.unithome.EXECUTORS", ())):
+            p.start()
+            self.addCleanup(p.stop)
+        self.g = self.gate()
+
+    def gate(self, homes=None, heard=True):
+        g = ku.Units(homes or self.homes, lambda what, **kw: self.told.append((what, kw)))
+        g.heard = heard
+        return g
+
+    # lo que contestan los demás
+    def packages(self, paths):
+        out = {}
+        for p in paths:
+            want = self.owned.get(p)
+            out[p] = (None, "pending") if self.busy else (False, "unpackaged") if want is None else \
+                (True, "") if want == self.sum(p) else (False, "changed")
+        return out
+
+    def show_many(self, names, props):
+        self.asks += 1
+        return None if self.shown is None else {n: dict(self.shown[n]) for n in names if n in self.shown}
+
+    def show(self, name, props):
+        return {"ActiveState": self.state}
+
+    def manager(self, name):
+        return {"UnitsLoadTimestampMonotonic": self.read and int(self.read * 1e6),
+                "UnitsLoadStartTimestampMonotonic": 1}.get(name)
+
+    @staticmethod
+    def sum(path):
+        with open(path, "rb") as f:
+            return hashlib.md5(f.read()).hexdigest()
+
+    # lo que pasa en el servidor
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".new", "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(path + ".new", path)
+        self.clock.skew += 1
+        return path
+
+    def unit(self, name, text=SERVICE, where=None, own=True, drops=(), **more):
+        """Una unidad, tal como systemd la tiene leída; de su paquete, si `own`."""
+        path = self.write(f"{where or self.lib}/{name}", text)
+        if own:
+            self.owned[path] = self.sum(path)
+        self.shown[name] = {"FragmentPath": path, "DropInPaths": " ".join(drops), "SourcePath": "", "Transient": "no",
+                            "NeedDaemonReload": "no", "DelegateSubgroup": "", **more}
+        return path
+
+    def reload(self):
+        self.clock.skew += 1
+        self.read = self.clock.monotonic()
+        self.clock.skew += 1
+
+    def starts(self, name, sub=""):
+        """systemd crea el cgroup de la unidad y avisa inotify. Devuelve su id."""
+        rel = f"system.slice/{name}{sub and '/' + sub}"
+        os.makedirs(f"{self.cg}/{rel}", exist_ok=True)
+        parent, _, leaf = rel.rpartition("/")
+        ino = os.stat(f"{self.cg}/{rel}").st_ino
+        self.g._born(parent, leaf, ino)
+        return ino
+
+    def turn(self, after=0.0):
+        self.clock.skew += after
+        self.g.turn()
+
+    def verdict(self, name):
+        u = self.g.units[name]
+        return u.ok, u.why
+
+
+class Judged(Gate):
+    """Qué ficheros hacen conocida a una unidad."""
+
+    def judged(self, name, **kw):
+        self.unit(name, **kw)
+        self.reload()
+        cg = self.starts(name)
+        self.turn()
+        return cg, self.verdict(name)
+
+    def test_the_unit_of_a_package_is_known(self):
+        cg, got = self.judged("agente.service")
+        self.assertEqual((got, self.homes.units), ((True, ""), {cg: (0, 0)}))
+
+    def test_one_that_nobody_vouches_for_is_not(self):
+        cg, got = self.judged("mia.service", where=self.etc, own=False)
+        self.assertEqual((got, self.homes.units), ((False, "unpackaged"), {}))
+        self.assertEqual(self.g.denied(cg), {"unit": "mia.service", "unit_why": "unpackaged",
+                                             "unit_file": f"{self.etc}/mia.service"})
+
+    def test_accepted_in_the_baseline_is_known_at_once(self):
+        cg, _got = self.judged("mia.service", where=self.etc, own=False)
+        path = f"{self.etc}/mia.service"
+        self.g.told({path: hashlib.sha256(SERVICE.encode()).hexdigest()}, {})
+        self.turn()
+        self.assertEqual((self.verdict("mia.service"), self.homes.units), ((True, ""), {cg: (0, 0)}))
+        self.g.told({path: "0" * 64}, {})                      # la base ya no dice eso: a la vuelta siguiente
+        self.turn(ku.ALL_S + 1)
+        self.assertEqual((self.verdict("mia.service"), self.homes.units), ((False, "unpackaged"), {}))
+
+    def test_nobody_is_refused_before_the_guardian_speaks(self):
+        self.g = self.gate(heard=False)
+        cg, got = self.judged("mia.service", where=self.etc, own=False)
+        self.assertEqual((got, self.g.ready), ((None, "pending"), False))
+        self.g.told(None, {})
+        self.turn()
+        self.assertEqual(self.verdict("mia.service"), (None, "pending"))
+        _cg, got = self.judged("run-r1.service", where=f"{self.run}/transient", own=False)
+        self.assertEqual(got, (False, "transient"))            # de esta no hay nada que decir
+        self.g.told({f"{self.etc}/mia.service": hashlib.sha256(SERVICE.encode()).hexdigest()}, {})
+        self.turn()
+        self.assertEqual((self.verdict("mia.service"), self.homes.units, self.g.ready), ((True, ""), {cg: (0, 0)}, True))
+
+    def test_what_the_guardian_says_is_checked(self):
+        self.g.told({"relativa": "0" * 64, "/corta": "abc", "/buena": "1" * 64}, "nada")
+        self.g.turn()
+        self.assertEqual((self.g.accepted, self.g.coming), ({"/buena": "1" * 64}, {}))
+        self.g.told(None, {"/x": "2" * 32})
+        self.g.turn()
+        self.assertEqual((self.g.accepted, self.g.coming), ({"/buena": "1" * 64}, {"/x": "2" * 32}))
+
+    def test_a_file_changed_after_its_package_wrote_it(self):
+        self.unit("agente.service")
+        self.write(f"{self.lib}/agente.service", SERVICE + "ExecStartPre=/tmp/x\n")
+        self.reload()
+        self.starts("agente.service")
+        self.turn()
+        self.assertEqual(self.verdict("agente.service"), (False, "changed"))
+
+    def test_every_drop_in_counts_except_what_runs_no_code(self):
+        limits = self.write(f"{self.etc}/a.service.d/topes.conf", "[Service]\nMemoryMax=1G\nCPUQuota=20%\n")
+        _cg, got = self.judged("a.service", drops=(limits,))
+        self.assertEqual(got, (True, ""))
+        code = self.write(f"{self.etc}/b.service.d/antes.conf", "[Service]\nExecStartPre=/usr/local/bin/x\n")
+        _cg, got = self.judged("b.service", drops=(code,))
+        self.assertEqual(got, (False, "unpackaged"))
+        self.assertEqual(self.g.units["b.service"].file, code)
+
+    def test_one_started_on_the_fly(self):
+        _cg, got = self.judged("run-r1.service", where=f"{self.run}/transient", own=True, Transient="yes")
+        self.assertEqual(got, (False, "transient"))
+        _cg, got = self.judged("run-r2.service", where=f"{self.run}/transient", own=False)
+        self.assertEqual(got, (False, "transient"))
+        self.shown["run-p1.scope"] = {}
+        self.g._born("system.slice", "run-p1.scope", 99)       # un scope no lo arranca el PID 1
+        self.assertNotIn("run-p1.scope", self.g.units)
+
+    def test_one_with_no_file(self):
+        self.shown["nada.service"] = {"FragmentPath": "", "DropInPaths": ""}
+        self.starts("nada.service")
+        self.turn()
+        self.assertEqual(self.verdict("nada.service"), (False, "gone"))
+
+    def test_mounts_are_not_code(self):
+        with mock.patch.object(ku, "signature", lambda p: (1, 1, 1, 1, 1)), \
+                mock.patch.object(ku, "_bytes", lambda p: b"[Mount]\nWhat=/dev/sda2\nWhere=/datos\nType=ext4\n"):
+            self.assertEqual(ku.look(["/run/systemd/generator/datos.mount"], {}, {}),
+                             {"/run/systemd/generator/datos.mount": (True, "")})
+            self.assertEqual(ku.look(["/run/x/datos.service"], {}, {})["/run/x/datos.service"][0], False)
+
+    def test_the_wrapper_of_an_init_script(self):
+        text = ("[Unit]\nSourcePath=/etc/init.d/viejo\n[Service]\nType=forking\nRemainAfterExit=yes\nGuessMainPID=no\n"
+                "ExecStart=/etc/init.d/viejo start\nExecStop=/etc/init.d/viejo stop\n")
+        self.assertEqual(ku._script_of(text), "/etc/init.d/viejo")
+        for other in ("ExecStartPre=/tmp/x\n", "ExecStart=/etc/init.d/otro start\n", "Environment=LD_PRELOAD=/tmp/x.so\n",
+                      "User=ana\nExecReload=/bin/sh -c x\n"):
+            self.assertIsNone(ku._script_of(text + other), other)
+        path = self.write(f"{self.run}/generator.late/viejo.service", text)
+        with mock.patch.object(ku, "packages", lambda ps: {p: (p == "/etc/init.d/viejo", "") for p in ps}), \
+                mock.patch.object(ku, "_bytes", lambda p: text.encode()):
+            self.assertEqual(ku.look(["/run/systemd/generator.late/viejo.service"], {}, {}),
+                             {"/run/systemd/generator.late/viejo.service": (False, "runtime")})
+            with mock.patch.object(ku, "RUNTIME", "/run/systemd"):
+                self.assertEqual(ku.look(["/run/systemd/generator.late/viejo.service", "/run/systemd/system/viejo.service"],
+                                         {}, {}), {"/run/systemd/generator.late/viejo.service": (True, ""),
+                                                   "/run/systemd/system/viejo.service": (False, "runtime")})
+        self.assertTrue(os.path.exists(path))
+
+    def test_arxs_own_units_by_what_arx_put_in_them(self):
+        self.unit("arx.service", own=False)
+        self.reload()
+        self.starts("arx.service")
+        for code, want in (([], (True, "")), (["ExecStart=/tmp/x"], (False, "changed"))):
+            with mock.patch.object(selfprotect, "_unit_code", lambda u, c=code: c):
+                self.g.units["arx.service"].due = 0.0
+                self.turn()
+            self.assertEqual(self.verdict("arx.service"), want)
+
+    def test_the_program_that_prepares_every_service(self):
+        ex = self.write(f"{self.dir}/systemd-executor", "x")
+        with mock.patch("arx.modules.unithome.EXECUTORS", (ex,)):
+            _cg, got = self.judged("agente.service")
+            self.assertEqual((got, self.g.units["agente.service"].file), ((None, "pending"), "systemd-executor"))
+            self.g.told(None, {ex: self.sum(ex)})              # lo trae el .deb que se está instalando
+            self.turn(60)
+            self.assertEqual(self.verdict("agente.service"), (True, ""))
+            self.g.coming, self.g.executor = {}, None
+            self.owned[ex] = self.sum(ex)
+            self.assertTrue(self.g._executor())
+            self.write(ex, "otro")
+            self.assertFalse(self.g._executor())
+
+
+class Order(Gate):
+    """Cuándo vale lo que arranca: antes y después de un cambio, de que systemd lo lea y de que Arx lo compruebe."""
+
+    def installed(self, name="agente.service", **kw):
+        path = self.unit(name, **kw)
+        self.reload()
+        return path
+
+    def at(self):
+        self.clock.skew += 1
+        t = self.clock.boottime_ns()
+        self.clock.skew += 1
+        return t
+
+    def allowed(self, cg, launch):
+        """Lo que decide el núcleo (unithome.placed)."""
+        got = self.homes.units.get(cg)
+        return got is not None and (launch <= got[0] or launch >= got[1])
+
+    def test_a_known_unit_is_in_the_kernel_when_its_cgroup_is_born(self):
+        self.installed()
+        cg = self.starts("agente.service")
+        self.turn()
+        os.rmdir(f"{self.cg}/system.slice/agente.service")
+        asks = self.asks
+        new = self.starts("agente.service")                    # la vez siguiente: en el acto, sin preguntar nada
+        self.assertEqual((self.homes.units[new], self.asks), ((0, 0), asks))
+        self.assertIn(cg, self.homes.units)
+
+    def test_a_package_that_installs_a_service_comes_before_its_first_start(self):
+        self.g.arm()
+        self.g.told(None, {f"{self.lib}/falco.service": hashlib.md5(SERVICE.encode()).hexdigest()})
+        self.unit("falco.service", own=False)                  # dpkg lo pone; su base aún no lo dice
+        self.g._touched("falco.service")
+        self.busy = True
+        self.reload()                                          # y su postinst pide releer
+        self.g._reloading()
+        self.turn()
+        self.assertEqual(self.verdict("falco.service"), (True, ""))
+        cg = self.starts("falco.service")
+        self.assertTrue(self.allowed(cg, self.at()))
+        self.assertEqual(self.told, [])
+
+    def test_the_race_it_starts_before_arx_knows(self):
+        self.busy = True
+        self.unit("falco.service")
+        self.g._touched("falco.service")
+        self.reload()
+        cg = self.starts("falco.service")
+        launch = self.at()
+        self.turn()
+        self.assertEqual((self.verdict("falco.service"), self.allowed(cg, launch)), ((None, "pending"), False))
+        self.assertEqual(self.g.denied(cg)["unit_why"], "pending")
+        self.assertGreater(self.g._wait(), 0)
+        self.busy, self.state = False, "failed"                # termina la transacción, y por la negativa terminó él
+        self.g.denied(cg)
+        self.turn()                                            # se mira en el acto, no a la vuelta siguiente
+        self.assertTrue(self.allowed(cg, launch))
+        self.assertEqual((self.started, self.told), (["falco.service"],
+                                                     [("self_unit_known", {"unit": "falco.service", "started": True})]))
+        self.g.denied(cg)
+        self.turn()
+        self.assertEqual(len(self.started), 1)                 # una vez: no en bucle
+        self.turn(ku.RESTART_EVERY_S)
+        self.g.denied(cg)
+        self.state = "active"
+        self.turn()
+        self.assertEqual((self.started, self.told[-1][1]["started"]), (["falco.service"], False))
+
+    def test_a_late_answer_starts_nothing(self):
+        self.busy = True
+        self.installed()
+        cg = self.starts("agente.service")
+        self.turn()
+        self.g.denied(cg)
+        self.turn()
+        self.busy = False
+        self.turn(ku.RESTART_S + 1)
+        self.assertEqual((self.verdict("agente.service"), self.told), ((True, ""), []))
+
+    def test_upgrading_a_package_leaves_the_running_one_alone(self):
+        path = self.installed()
+        cg = self.starts("agente.service")
+        self.turn()
+        old = self.at()
+        self.write(path, SERVICE + "# 2\n")
+        self.g._touched("agente.service")
+        during = self.at()
+        self.assertEqual((self.allowed(cg, old), self.allowed(cg, during)), (True, False))
+        self.owned[path] = self.sum(path)
+        self.turn()
+        # el de antes y el de ahora, buenos: da igual cuál haya leído systemd
+        self.assertEqual((self.homes.units[cg], self.verdict("agente.service")), ((0, 0), (True, "")))
+
+    def test_a_bad_content_in_between(self):
+        path = self.installed()
+        cg = self.starts("agente.service")
+        self.turn()
+        before = self.at()
+        good = open(path, encoding="utf-8", newline="\n").read()
+        self.write(path, SERVICE + "ExecStartPre=/tmp/x\n")
+        self.g._touched("agente.service")
+        self.turn()
+        self.assertEqual(self.verdict("agente.service"), (False, "changed"))
+        self.reload()
+        self.g._reloading()
+        with_it = self.at()
+        self.turn()
+        self.assertEqual((self.allowed(cg, before), self.allowed(cg, with_it)), (True, False))
+        self.write(path, good)                                 # se deja como estaba, sin que systemd lo lea
+        self.g._touched("agente.service")
+        self.turn()
+        still = self.at()
+        self.assertEqual((self.verdict("agente.service"), self.allowed(cg, still)), ((None, "reload"), False))
+        self.reload()
+        self.g._reloading()
+        self.turn()
+        after = self.at()
+        self.assertEqual([self.allowed(cg, t) for t in (before, with_it, still, after)], [True, False, False, True])
+        self.assertEqual([self.g.denied(cg, launch=t)["unit_why"] for t in (before, with_it, still, after, None)],
+                         ["late", "before", "before", "late", "before"])
+        self.g.news = [n for n in self.g.news if not n[2]]
+        self.turn()
+        self.assertEqual(self.told, [])                        # lo que arrancó con el otro no se vuelve a arrancar
+        self.write(path, SERVICE + "ExecStartPre=/tmp/y\n")     # y otra vez: lo de entre medias sigue sin valer
+        self.g._touched("agente.service")
+        self.assertEqual([self.allowed(cg, t) for t in (before, with_it, after, self.at())], [True, False, False, False])
+
+    def test_a_content_that_was_there_when_systemd_read_and_nobody_saw(self):
+        path = self.installed()
+        cg = self.starts("agente.service")
+        self.turn()
+        good = self.at()
+        self.write(path, SERVICE + "ExecStartPre=/tmp/x\n")     # sin aviso (un montaje encima): se compara al releer
+        self.reload()
+        self.g._reloading()
+        with_it = self.at()
+        self.turn()
+        self.assertEqual((self.verdict("agente.service")[0], self.allowed(cg, good), self.allowed(cg, with_it)),
+                         (False, True, False))
+
+    def test_a_change_seen_only_when_judging(self):
+        path = self.installed()
+        cg = self.starts("agente.service")
+        self.turn()
+        self.write(path, SERVICE + "ExecStartPre=/tmp/x\n")
+        self.turn(ku.ALL_S + 1)
+        self.assertEqual((self.verdict("agente.service")[0], self.allowed(cg, self.at())), (False, False))
+
+    def test_a_changed_file_is_not_known_at_birth(self):
+        path = self.installed()
+        self.starts("agente.service")
+        self.turn()
+        self.write(path, SERVICE + "ExecStartPre=/tmp/x\n")
+        os.rmdir(f"{self.cg}/system.slice/agente.service")
+        os.makedirs(f"{self.cg}/system.slice/relleno")         # otro inodo para el siguiente
+        cg = self.starts("agente.service")
+        if cg not in self.homes.units:
+            self.assertEqual(self.g.units["agente.service"].due, 0.0)
+        self.turn()
+        self.assertFalse(self.allowed(cg, self.at()))
+
+    def test_accepting_what_is_already_running(self):
+        path = self.installed("mia.service", where=self.etc, own=False)
+        cg = self.starts("mia.service")
+        launch = self.at()
+        self.turn()
+        self.g.told({path: hashlib.sha256(SERVICE.encode()).hexdigest()}, None)
+        self.turn()
+        self.assertTrue(self.allowed(cg, launch))
+
+    def test_before_systemd_250_it_says_whether_it_needs_to_read_again(self):
+        self.unit("a.service")
+        self.read = None
+        self.shown["a.service"]["NeedDaemonReload"] = "yes"
+        self.starts("a.service")
+        self.turn()
+        self.assertEqual(self.verdict("a.service"), (None, "reload"))
+        self.shown["a.service"]["NeedDaemonReload"] = "no"
+        self.turn(60)
+        self.assertEqual(self.verdict("a.service"), (True, ""))
+
+    def test_the_processes_systemd_puts_in_a_folder_of_the_unit(self):
+        self.installed("udevd.service", DelegateSubgroup="udev")
+        top, sub, own = (self.starts("udevd.service", s) for s in ("", "udev", "suya"))
+        self.turn()
+        self.assertEqual(self.homes.units, {top: (0, 0), sub: (0, 0)})
+        ctl, other = self.starts("udevd.service", ".control"), self.starts("udevd.service", "otra")
+        self.assertEqual(self.homes.units, {top: (0, 0), sub: (0, 0), ctl: (0, 0)})     # las que crea el servicio, no
+        self.assertEqual({self.g.names[i] for i in (own, other)}, {"udevd.service"})
+        again = self.g._born("system.slice/udevd.service", "udev", 4343)
+        self.assertEqual((again, self.homes.units[4343]), (None, (0, 0)))
+
+    def test_a_full_map_does_not_stop_the_others(self):
+        self.installed()
+        with mock.patch.object(self.homes, "know", side_effect=OSError(7, "lleno")), \
+                mock.patch("arx.modules.vitals.counted") as said:
+            self.starts("agente.service")
+            self.turn()
+        self.assertEqual((said.call_count, self.verdict("agente.service")), (1, (True, "")))
+
+    def test_other_units_with_the_same_files(self):
+        path = self.installed("getty@.service")
+        self.shown["getty@tty1.service"] = self.shown["getty@.service"]
+        cg = self.starts("getty@tty1.service")
+        self.turn()
+        self.assertIn(cg, self.homes.units)
+        self.write(path, SERVICE + "ExecStartPre=/tmp/x\n")
+        self.g._touched("getty@.service")
+        self.assertFalse(self.allowed(cg, self.at()))
+        for what, unit, want in (("a.service", "a.service", 1), ("a@.service", "a@b.service", 1), ("a@.service", "a.service", 0),
+                                 ("service", "a.service", 1), ("socket", "a.service", 0), ("a-.service", "a-b.service", 1),
+                                 ("a-.service", "ab.service", 0), ("a-.socket", "a-b.service", 0), ("b.service", "a.service", 0)):
+            self.assertEqual(ku.concerns(what, unit), bool(want), (what, unit))
+
+
+class Thread(Gate):
+    """El hilo: lo que vigila, cuándo mira y qué hereda de un gate anterior."""
+
+    def test_what_was_already_running(self):
+        for n in ("a.service", "b.service"):
+            self.unit(n)
+            os.makedirs(f"{self.cg}/system.slice/{n}")
+        os.makedirs(f"{self.cg}/system.slice/b.service/udev")
+        os.makedirs(f"{self.cg}/system.slice/system-getty.slice/getty@tty1.service")
+        os.makedirs(f"{self.cg}/user.slice/user-1000.slice/user@1000.service")
+        self.shown["getty@tty1.service"] = {}
+        self.reload()
+        self.g.arm()
+        self.assertEqual((sorted(self.g.units), self.g.ready), (["a.service", "b.service", "getty@tty1.service"], False))
+        self.turn()
+        self.assertEqual((len(self.homes.units), self.g.ready), (3, True))
+        self.assertEqual(self.g.status(), {"known": 2, "unknown": [("getty@tty1.service", "gone", "")]})
+
+    def test_ready_waits_for_what_is_running_but_not_forever(self):
+        self.unit("a.service")
+        self.shown["b.service"] = {}
+        self.busy = True
+        self.reload()
+        self.starts("a.service")
+        self.turn()
+        self.assertFalse(self.g.ready)
+        self.g._touched("b.service")                           # una que no corre no hace esperar
+        self.busy = False
+        self.turn(ku.SLOW_S)
+        self.assertTrue(self.g.ready)
+        g = self.g = self.gate()
+        self.busy = True
+        self.starts("a.service")
+        self.turn()
+        self.assertFalse(g.ready)
+        self.turn(ku.FIRST_S)
+        self.assertTrue(g.ready)
+
+    def test_what_the_previous_gate_left(self):
+        self.unit("a.service")
+        self.reload()
+        cg = self.starts("a.service")
+        self.g = self.gate(Homes({cg: (50, 70), 5: (0, 0)}))
+        self.assertTrue(self.g.ready)
+        self.starts("a.service")
+        self.turn()
+        self.assertEqual(self.g.homes.units[cg], (50, 70))     # el intervalo que no valía sigue sin valer
+        self.g = self.gate(Homes({cg: (50, FOREVER)}))
+        self.starts("a.service")
+        self.turn()
+        until, since = self.g.homes.units[cg]
+        self.assertEqual((until, since < self.clock.boottime_ns()), (50, True))
+
+    def test_nothing_is_asked_twice_and_what_is_unknown_slows_down(self):
+        self.unit("a.service")
+        self.busy = True
+        self.reload()
+        self.starts("a.service")
+        waits = []
+        for _ in range(14):
+            self.turn()
+            waits.append(self.g.units["a.service"].due - self.clock.monotonic())
+            self.clock.skew += waits[-1] + 0.001
+        self.assertLess(waits[0], 0.06)
+        self.assertGreater(waits[-1], ku.SLOW_S - 1)
+        self.busy = False
+        self.turn()
+        asks = self.asks
+        self.turn()
+        self.assertEqual((self.asks, self.g.units["a.service"].due), (asks, None))
+
+    def test_systemd_does_not_answer(self):
+        self.unit("a.service")
+        self.reload()
+        self.starts("a.service")
+        there, self.shown = self.shown, None
+        self.turn()
+        self.assertEqual(self.verdict("a.service"), (None, "pending"))
+        self.shown = there
+        self.turn(60)
+        self.assertEqual(self.verdict("a.service"), (True, ""))
+
+    def test_what_ended_leaves_the_kernel(self):
+        self.unit("a.service")
+        self.reload()
+        cg, gone = self.starts("a.service"), 4242
+        self.g._born("system.slice", "a.service", gone)
+        self.turn()
+        self.assertEqual(set(self.homes.units), {cg, gone})
+        self.homes.live = {gone}                               # algún proceso suyo sigue en otro cgroup
+        self.turn(ku.ROUND_S + 1)
+        self.assertIn(gone, self.homes.units)
+        self.homes.live = set()
+        self.turn(ku.ROUND_S + 1)
+        self.assertEqual(set(self.homes.units), {cg})
+        self.assertEqual(self.g.denied(gone)["unit"], "a.service")      # su nombre se recuerda
+        with mock.patch.object(selfprotect, "_cg_entries", side_effect=OSError):
+            self.turn(ku.ROUND_S + 1)                          # sin el árbol, nada se da por ido
+        self.assertEqual(set(self.homes.units), {cg})
+
+    def test_the_notices_of_inotify(self):
+        seen = []
+        self.g.dirs = {1: ("cg", "system.slice"), 2: ("unit", self.lib), 3: ("drop", "a.service"), 4: ("run", ""),
+                       5: ("exec", ""), 6: ("cg", "")}
+        os.makedirs(f"{self.cg}/system.slice/a.service")
+
+        def ev(wd, mask, name):
+            raw = name.encode() + b"\0" * (16 - len(name) % 16)
+            return struct.pack("iIII", wd, mask, 0, len(raw)) + raw
+        with mock.patch.object(self.g, "_touched", lambda w: seen.append(("touched", w))), \
+                mock.patch.object(self.g, "_reloading", lambda: seen.append("reload")), \
+                mock.patch.object(self.g, "_watch", lambda *a: seen.append(("watch", a[0], a[2])) or True), \
+                mock.patch.object(self.g, "_born", lambda p, n, i: seen.append((p, n, i))):
+            data = b"".join((ev(1, events.IN_CREATE, "a.service"), ev(1, events.IN_CREATE, "ida.service"),
+                             ev(2, events.IN_MOVED_TO, "b.service"), ev(2, events.IN_CREATE, "c.service.d"),
+                             ev(3, events.IN_CLOSE_WRITE, "x.conf"), ev(3, events.IN_CLOSE_WRITE, "x.conf.tmp"),
+                             ev(4, events.IN_CREATE, "generator"), ev(4, events.IN_CREATE, "otra"),
+                             ev(5, events.IN_MOVED_TO, "systemd-executor"), ev(5, events.IN_MOVED_TO, "systemd")))
+            self.assertFalse(self.g.handle(data))
+        ino = os.stat(f"{self.cg}/system.slice/a.service").st_ino
+        self.assertEqual(seen, [("system.slice", "a.service", ino), ("touched", "b.service"),
+                                ("watch", f"{self.lib}/c.service.d", ("drop", "c.service")), ("touched", "c.service"),
+                                ("touched", "a.service"), "reload"])
+        self.assertEqual(self.homes.asked, 1)
+        self.g.handle(ev(6, events.IN_IGNORED, ""))
+        self.assertNotIn(6, self.g.dirs)
+        self.assertTrue(self.g.handle(ev(-1, events.IN_Q_OVERFLOW, "")))       # se perdió algo: todo otra vez
+
+    def test_names_systemd_escapes(self):
+        self.unit("cgroup.service")
+        self.reload()
+        ino = self.starts("_cgroup.service")
+        self.turn()
+        self.assertEqual((self.g.names[ino], self.homes.units), ("cgroup.service", {ino: (0, 0)}))
+
+    def test_stopping_leaves_the_maps_alone(self):
+        self.g.stop()
+        self.assertIsNone(self.g.homes)
+
+    def test_the_tools_that_go_through_every_program(self):
+        tool = self.write(f"{self.dir}/bpftool", "x")
+        with mock.patch.object(ku, "LISTERS", (f"{self.dir}/bpft*", "/no/hay")), \
+                mock.patch("arx.modules.unithome.exec_key", lambda p: p.encode()):
+            self.g._find_tools()
+            self.assertEqual(self.g.tools, frozenset())        # la de nadie
+            self.owned[tool] = self.sum(tool)
+            self.busy, self.g.tools_at = True, None
+            self.g._find_tools()
+            self.assertEqual((self.g.tools, self.g.tools_at), (frozenset(), None))
+            self.busy = False
+            self.g._find_tools()
+            self.assertEqual(self.g.tools, {tool.encode()})
+            with mock.patch.object(ku, "packages", side_effect=AssertionError("no cambió")):
+                self.g._find_tools()
+
+
+class Packages(unittest.TestCase):
+    """packages(): de un paquete, sin cambios, y ese paquete, comprobado."""
+
+    def ask(self, owners, intact=(), bad=(), unknown=(), backend="dpkg", busy=(None,)):
+        from arx.modules import provenance
+        busy = iter(busy)
+
+        def own(paths):
+            if owners is None:
+                raise provenance.NoAnswer("x")
+            return {p: owners.get(p) for p in paths}
+        with mock.patch("arx.modules.pkgdb.owners", own), mock.patch("arx.modules.pkgdb.backend", lambda: backend), \
+                mock.patch("arx.modules.pkgseal.dpkg_busy", lambda: next(busy, None)), \
+                mock.patch.object(provenance, "intact", lambda p, pkg: p in intact), \
+                mock.patch("arx.modules.kdumpid._conffile_ok", lambda p, pkg: p.startswith("/etc/ok")), \
+                mock.patch("arx.modules.kdumpid.ids_of", lambda pkgs: {p: "1 x" for p in pkgs}), \
+                mock.patch("arx.modules.kdumpid.trust", lambda ids, acc: ([p for p in ids if p in bad],
+                                                                         [p for p in ids if p in unknown])):
+            return ku.packages(["/a", "/a", "/etc/ok", "/c", "/d"])
+
+    def test_who_vouches_for_each(self):
+        owners = {"/a": "uno", "/etc/ok": "uno", "/c": "dos"}
+        want = {"/a": (True, ""), "/etc/ok": (True, ""), "/c": (False, "changed"), "/d": (False, "unpackaged")}
+        self.assertEqual(self.ask(owners, intact=("/a",)), want)
+        self.assertEqual(self.ask(owners, intact=("/a",), backend="rpm", busy=("lock",)), want)
+        self.assertEqual(self.ask(owners, intact=("/a", "/c"), bad=("uno",), unknown=("dos",)),
+                         {"/a": (False, "unsigned"), "/etc/ok": (False, "unsigned"), "/c": (None, "pending"),
+                          "/d": (False, "unpackaged")})
+
+    def test_without_an_answer_nobody_is_accused(self):
+        pending = dict.fromkeys(("/a", "/etc/ok", "/c", "/d"), (None, "pending"))
+        self.assertEqual(self.ask(None), pending)
+        self.assertEqual(self.ask({}, busy=("lock",)), pending)
+        # una transacción que empezó mientras se miraba: lo bueno vale, lo demás no se sabe
+        self.assertEqual(self.ask({"/a": "uno"}, intact=("/a",), busy=(None, "updates")),
+                         {**pending, "/a": (True, "")})
+        self.assertEqual(ku.packages([]), {})
+
+
+class Guardian(unittest.TestCase):
+    """Lo que el guardián dice al gate: lo aceptado, y las unidades de un .deb firmado."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.spool, self.sent, self.reply = os.path.realpath(tmp.name), [], {"ok": True}
+        self.files, self.signed, self.read = {}, {}, []
+
+        def manifest(path):
+            self.read.append(os.path.basename(path))
+            return self.files[os.path.basename(path)]
+        self.sock = 1
+        for p in (mock.patch("arx.modules.pkgseal.spool_dir", lambda: self.spool),
+                  mock.patch.object(selfprotect, "_sock_print", lambda: self.sock),
+                  mock.patch("arx.modules.pkgseal.anchor_certs", lambda store: ["llave"]),
+                  mock.patch("arx.modules.pkgseal.load", dict),
+                  mock.patch("arx.modules.aptchain.deb_files",
+                             lambda p: set((self.files[os.path.basename(p)] or {}).get("md5sums", ()))),
+                  mock.patch("arx.modules.aptchain.deb_manifest", manifest),
+                  mock.patch("arx.modules.aptchain.signed_records", lambda certs, want: self.signed if certs == ["llave"] else {}),
+                  mock.patch.object(selfprotect, "ask_gate", lambda req, timeout: self.sent.append(req) or self.reply)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.t = ku.Teller()
+
+    def deb(self, name, files, sha="a", signed=True, conffiles=None):
+        self.files[name] = {"sha256": sha, "package": name, "version": "1", "architecture": "amd64", "md5sums": files,
+                            "conffiles": conffiles or {}}
+        if signed:
+            self.signed[(name, "amd64", "1")] = [{"sha256": sha}]
+        with open(f"{self.spool}/{name}", "wb"):
+            pass
+
+    def test_what_the_baseline_accepts(self):
+        base = {"integrity_files": {
+            "/etc/systemd/system/a.service": {"g": "systemd", "sha": "1" * 64},
+            "/usr/lib/systemd/system/b.service": {"g": "unit_files", "sha": "2" * 64},
+            "/etc/systemd/system/x.wants/a.service": {"g": "systemd", "sha": None, "link": "../a.service"},
+            "/etc/crontab": {"g": "cron", "sha": "3" * 64}}}
+        self.t.accept(base)
+        self.assertEqual(self.sent, [{"op": "units_state", "coming": {}, "accepted": {
+            "/etc/systemd/system/a.service": "1" * 64, "/usr/lib/systemd/system/b.service": "2" * 64}}])
+        self.t.accept(base)
+        self.assertEqual(len(self.sent), 1)                    # lo mismo, no
+        self.t.sent_at -= ku.TELL_S
+        self.t.accept(base)
+        self.assertEqual(len(self.sent), 2)                    # al minuto
+        self.sock = 2
+        self.t.accept(base)
+        self.assertEqual(len(self.sent), 3)                    # y a un gate nuevo, en cuanto se ve
+        self.t.accept(None)
+        self.assertEqual(self.sent[-1]["accepted"], {})
+        self.reply = None                                      # el gate no contesta: se repite en la siguiente
+        self.t.accept(base)
+        self.t.accept(base)
+        self.assertEqual(len(self.sent), 6)
+
+    def test_the_units_of_a_signed_package(self):
+        md5 = "4" * 32
+        self.deb("falco", {"usr/lib/systemd/system/falco.service": md5, "usr/bin/falco": "5" * 32},
+                 conffiles={"etc/systemd/system/falco.service.d/x.conf": "6" * 32})
+        self.deb("libreria", {"usr/lib/x.so": "7" * 32})
+        self.deb("propio", {"lib/systemd/system/propio.service": md5}, signed=False)
+        self.deb("cambiado", {"lib/systemd/system/cambiado.service": md5})
+        self.signed[("cambiado", "amd64", "1")] = [{"sha256": "otro"}]
+        self.assertTrue(self.t.debs())
+        lib = os.path.realpath("/usr/lib/systemd/system")
+        etc = os.path.realpath("/etc/systemd/system/falco.service.d")
+        self.assertEqual(self.t.coming(), {f"{lib}/falco.service": md5, f"{etc}/x.conf": "6" * 32})
+        self.assertNotIn("libreria", self.read)                # sin unidades, ni se lee entero
+        self.read.clear()
+        self.assertFalse(self.t.debs())
+        self.deb("otro", {"usr/lib/x.so": "7" * 32})
+        self.t.dir_sig = None
+        self.assertEqual((self.t.debs(), self.read), (False, []))      # cada uno, una vez
+
+    def test_a_package_that_is_gone_is_forgotten_after_a_while(self):
+        self.deb("falco", {"usr/lib/systemd/system/falco.service": "4" * 32})
+        self.t.debs()
+        os.unlink(f"{self.spool}/falco")
+        self.t.dir_sig = None
+        self.t.debs()
+        self.assertEqual(len(self.t.coming()), 1)
+        at, files = self.t.seen["falco"]
+        self.t.seen["falco"], self.t.dir_sig = (at - ku.COMING_S - 1, files), None
+        self.t.debs()
+        self.assertEqual(self.t.coming(), {})
+
+    def test_the_loop_sends_what_it_finds_and_survives(self):
+        import threading
+        stop, turns = threading.Event(), []
+
+        def sleep(_s):
+            turns.append(1)
+            if len(turns) == 1:
+                self.assertEqual(self.sent, [])                # sin nada que decir
+                self.deb("falco", {"usr/lib/systemd/system/falco.service": "4" * 32})
+                self.t.dir_sig = None
+            elif len(turns) == 2:
+                self.assertIsNone(self.sent[0]["accepted"])    # aún no hubo barrido: el gate sigue esperándolo
+                self.t.accepted = {}
+                self.t.sent, self.sock = (None, None), 2
+            elif len(turns) == 3:
+                self.t.debs = mock.Mock(side_effect=ValueError("x"))
+            else:
+                stop.set()
+        with mock.patch("arx.modules.vitals.swallowed") as said:
+            self.t.run(stop, sleep)
+        self.assertEqual((len(self.sent), said.call_count), (2, 1))
+
+
+class Files(unittest.TestCase):
+    """Las unidades que no están en /etc y no son de ningún paquete: en la línea base, como las de /etc."""
+
+    def setUp(self):
+        from arx.modules import integrity
+        self.i = integrity
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = os.path.realpath(tmp.name)
+        self.lib, self.etc, self.att = (f"{self.dir}/{d}" for d in ("lib", "etc", "attached"))
+        for d in (self.lib, self.etc, self.att, f"{self.dir}/opt"):
+            os.makedirs(d)
+        self.owned, self.gen, self.asked = set(), "1", 0
+        for p in (mock.patch.object(integrity, "UNIT_LIB_DIRS", (self.lib,)),
+                  mock.patch.object(integrity, "UNIT_ATTACHED_DIRS", (self.att,)),
+                  mock.patch.object(integrity, "_SYSTEMD_DIRS", (self.etc,)), mock.patch.object(integrity, "_GENERATOR_DIRS", ()),
+                  mock.patch("arx.modules.pkgdb.owners", self.owners), mock.patch("arx.modules.pkgdb.generation", lambda: self.gen)):
+            p.start()
+            self.addCleanup(p.stop)
+        integrity.clear_cache()
+        self.addCleanup(integrity.clear_cache)
+
+    def owners(self, paths):
+        from arx.modules import provenance
+        self.asked += 1
+        if self.owned is None:
+            raise provenance.NoAnswer("x")
+        return {p: "pkg" if p in self.owned else None for p in paths}
+
+    def put(self, path, text=SERVICE):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        return path
+
+    def test_which_ones(self):
+        mine, theirs = self.put(f"{self.lib}/mia.service"), self.put(f"{self.lib}/suya.service")
+        drop, att = self.put(f"{self.lib}/suya.service.d/x.conf"), self.put(f"{self.att}/portatil.service")
+        far, near = self.put(f"{self.dir}/opt/app.service"), self.put(f"{self.etc}/de-etc.service")
+        os.symlink(far, f"{self.etc}/app.service")
+        os.symlink(theirs, f"{self.etc}/alias.service")
+        os.symlink("/dev/null", f"{self.etc}/tapada.service")
+        os.symlink(mine, f"{self.lib}/otra.service")
+        self.owned = {theirs}
+        self.assertEqual(sorted(self.i._unit_file_paths()), sorted((mine, drop, att, far)))
+        for p, want in ((mine, 1), (theirs, 1), (drop, 1), (att, 1), (far, 1), (near, 0), (f"{self.lib}/x.txt", 0),
+                        (f"{self.dir}/opt/otra.service", 0)):
+            self.assertEqual(self.i.is_unit_file(p), bool(want), p)
+
+    def test_they_are_listed_again_only_when_something_changes(self):
+        self.put(f"{self.lib}/mia.service")
+        os.utime(self.lib, (1, 1))
+        with mock.patch.object(self.i.statsig, "sig", lambda st: (st.st_ino, st.st_mtime_ns)):
+            for _ in range(3):
+                self.assertEqual(self.i._unit_file_paths(), [f"{self.lib}/mia.service"])
+            self.assertEqual(self.asked, 1)
+            new = self.put(f"{self.lib}/nueva.service")
+            self.assertIn(new, self.i._unit_file_paths())
+            self.gen = "2"                                     # cambió la base de paquetes: puede ser de uno
+            self.owned = {new}
+            self.assertNotIn(new, self.i._unit_file_paths())
+            self.owned, self.gen = None, "3"                   # no contesta: lo de la última vez
+            self.assertEqual(self.i._unit_file_paths(), [f"{self.lib}/mia.service"])
+
+    def test_what_is_in_the_baseline_is_still_watched(self):
+        path = self.put(f"{self.lib}/suya.service")
+        self.owned = {path}
+        self.assertEqual(self.i._unit_file_paths(), [])
+        self.i.watch_units({path: {"g": "unit_files"}, f"{self.lib}/ida.service": {"g": "unit_files"},
+                            f"{self.etc}/x.service": {"g": "systemd"}})
+        self.assertEqual(self.i._unit_file_paths(), [path])
+
+    def test_a_new_one_is_told_like_those_in_etc_and_accepting_it(self):
+        from arx.modules import attack, baseline, intrusion
+        path = self.put(f"{self.lib}/mia.service")
+        f, = self.i.drift({}, {path: self.i.state(path, "unit_files")})[0]
+        self.assertEqual((f["sev"], f["set"], f["item"]), ("high", "integrity", path))
+        self.assertEqual(attack.technique_ids("integrity", {"file": "unit_files"}), ["T1543.002"])
+        self.assertIn("unit_files", intrusion._PERSIST_GROUPS)
+        base = {"meta": {}, "integrity": {}}
+        with mock.patch.object(self.i, "groups", lambda: {"unit_files": []}), mock.patch.object(baseline, "save"), \
+                mock.patch.object(baseline, "integrity_fingerprint", lambda **kw: {}), \
+                mock.patch("arx.modules.response.backup_critical"):
+            self.assertTrue(baseline._accept_integrity_path(base, path))      # la de un paquete, cambiada
+            self.assertFalse(baseline._accept_integrity_path(base, f"{self.dir}/opt/x"))
+        self.assertEqual(base["integrity_files"][path]["g"], "unit_files")
+        t = ku.Teller()
+        with mock.patch.object(t, "send"):
+            t.accept(base)
+        self.assertEqual(t.accepted, {path: hashlib.sha256(SERVICE.encode()).hexdigest()})
+
+
+class Keeper(_Gate):
+    """El gate: cuándo empieza, qué da a los dos guardianes del núcleo y cómo completa lo que apuntaron."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+        self.where = {}
+        self.homes = types.SimpleNamespace(of=self.where.get, lsm_fds=lambda: {"homes": 3, "units": 4})
+        self.k.lin = types.SimpleNamespace(homes=self.homes, why={}, own_fds=lambda: [])
+        self.addCleanup(setattr, self.k, "lin", None)
+        self.addCleanup(self.k.__dict__.pop, "known", None)
+
+    def known(self, ready=True):
+        self.asked = []
+        self.k.known = types.SimpleNamespace(
+            ready=ready, tools=frozenset({b"h"}), told=lambda a, c: self.asked.append((a, c)), stop=lambda: None,
+            status=lambda: {"known": 1, "unknown": []},
+            denied=lambda cg, name="", launch=None: self.asked.append((cg, name, launch)) or {"unit": "x.service", "unit_why": "unpackaged",
+                                                                         "unit_file": "/etc/x"})
+
+    def test_it_starts_once_with_self_protection_on(self):
+        made = []
+
+        class Fake:
+            def __init__(self, homes, tell):
+                made.append((homes, tell))
+
+            def start(self):
+                return len(made) > 1
+        with mock.patch.object(ku, "Units", Fake):
+            with mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}), mock.patch.object(self.k, "sg", None):
+                self.k._sync_units()
+            self.assertEqual(made, [])
+            self.k._sync_units()                               # no pudo empezar: se repite
+            self.assertIsNone(self.k.__dict__.get("known"))
+            self.k._sync_units()
+            self.k._sync_units()
+            self.assertEqual(made, [(self.homes, self.k._event)] * 2)
+        self.k.known = None
+        self.k.lin = None
+        with mock.patch.object(ku, "Units", Fake):
+            self.k._sync_units()
+        self.assertEqual(len(made), 2)
+
+    def test_both_guards_ask_only_when_the_units_are_told(self):
+        c = mock.Mock(own_fds=lambda: [], prog_ids=set())
+        g = mock.Mock(own_fds=lambda: [], prog_ids=set())
+        with mock.patch.object(self.k, "kc", c), mock.patch.object(self.k, "mg", g), \
+                mock.patch.object(modguard, "user_slice_id", lambda: 5), mock.patch.object(selfprotect, "arx_procs", dict), \
+                mock.patch.object(selfprotect, "_publish_ids", lambda ids: None):
+            for ready, want in ((None, False), (False, False), (True, True)):
+                self.k.__dict__.pop("known", None)
+                if ready is not None:
+                    self.known(ready)
+                self.k._sync_modules()
+                self.assertEqual((g.set.call_args.kwargs["units"], c.set_lock.call_args.kwargs["units"]), (want, want))
+            g.known_tools.assert_called_with(frozenset({b"h"}))
+            self.assertEqual(self.k._units_status(), {"on": True, "known": 1, "unknown": [], "why": None})
+
+    def test_a_guard_made_without_the_lineage_is_made_again(self):
+        old = mock.Mock(own_fds=lambda: [], prog_ids=set(), homes=None, attempts=lambda: [{"pid": 9}])
+        new = mock.Mock(own_fds=lambda: [], prog_ids=set())
+        order = []
+        old.close = lambda: order.append("fuera")
+        new.set = lambda *a, **kw: order.append("puesto")
+        with mock.patch.object(self.k, "mg", old), mock.patch.object(modguard, "user_slice_id", lambda: 5), \
+                mock.patch.object(selfprotect, "arx_procs", dict), mock.patch.object(selfprotect, "_publish_ids", lambda ids: None):
+            with mock.patch.object(self.k, "_new_modguard", side_effect=OSError("no")):
+                self.k._sync_modules()
+            self.assertIs(self.k.mg, old)                      # no se pudo: sigue el de antes
+            old.set.assert_called()
+            self.assertEqual(order, [])
+            self.k.retry["modguard"].ok()
+            with mock.patch.object(self.k, "_new_modguard", lambda ids: setattr(self.k, "mg", new)):
+                self.k._sync_modules()
+            self.assertEqual((order, self.k.held_attempts), (["puesto", "fuera"], [{"pid": 9}]))
+            self.k.held_attempts = []
+
+    def test_the_module_guard_is_born_with_the_lineage(self):
+        got = []
+
+        def make(maps=None, provisional=None, homes=None):
+            got.append(homes)
+            return mock.Mock(own_fds=lambda: [], ids=set(), hold_attempts=lambda: [])
+        for lin, want in ((None, None), (self.k.lin, {"homes": 3, "units": 4})):
+            got.clear()
+            with mock.patch.object(self.k, "lin", None), mock.patch.object(self.k, "mg", None), \
+                    mock.patch.object(modguard, "ModGuard", make), \
+                    mock.patch.object(self.k, "_sync_lineage", lambda lin=lin: setattr(self.k, "lin", lin)):
+                self.k._new_modguard(set())
+            self.assertEqual(got, [None, want])
+
+    def test_which_unit_asked(self):
+        self.known()
+        launch = self.boot() - 5 * 10**9
+        self.where[7] = {"birth": 1, "home": 70, "launch": launch}
+        self.where[8] = {"birth": 1, "home": (1 << 64) - 2, "launch": 0}
+        rows = [{"class": "unit", "pid": 7, "cg": 5}, {"class": "unit", "pid": 8, "cg": 5, "unit": "otra.slice/a.service"},
+                {"class": "unit", "pid": 9, "cg2": 6}, {"class": "service", "pid": 7}]
+        self.k._of_unit(rows)
+        self.assertEqual(self.asked, [(70, "", launch), (5, "a.service", None), (6, "", None)])
+        self.assertAlmostEqual(rows[0].pop("unit_at"), time.time() - 5, delta=2)
+        self.assertEqual(rows[0], {"class": "unit", "pid": 7, "unit": "x.service", "unit_why": "unpackaged",
+                                   "unit_file": "/etc/x"})
+        self.assertEqual(rows[3], {"class": "service", "pid": 7})
+        self.k.__dict__.pop("known")
+        row = {"class": "unit", "pid": 9, "unit": "b.service"}
+        self.k._of_unit([row])
+        self.assertEqual((row["unit"], row["unit_why"]), ("b.service", ""))
+
+    @staticmethod
+    def boot():
+        return int(time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)) * 1e9)
+
+    def test_what_the_kernel_noted_is_completed(self):
+        self.known()
+        with mock.patch.object(self.k, "mg", mock.Mock(attempts=lambda: [
+                {"pid": 9, "kind": "module", "decision": "denied", "class": "unit", "cg": 5, "uid": 0}])), \
+                mock.patch.object(self.k, "kc", None):
+            e, = [e for e in self.k.poll() if e["action"] == "kernel_code"]
+        self.assertEqual((e["unit"], e["unit_why"]), ("x.service", "unpackaged"))
+        self.k._kc_tell([{"hook": "memdev", "class": "unit", "pid": 9, "cg2": 5}],
+                        [{"kind": "bpf_load", "class": "unit", "pid": 9, "cg": 5, "loginuid": None, "uid": 0}])
+        self.assertEqual([e["unit"] for e in self.k.events if e["action"] in ("kcover", "kernel_code")], ["x.service"] * 2)
+
+    def test_only_the_guardian_says_what_is_accepted(self):
+        self.known()
+        req = {"op": "units_state", "accepted": {"/a": "1"}, "coming": {}}
+        with mock.patch.object(selfprotect, "is_service", lambda pid: False):
+            self.assertNotEqual((self.ask_op(req) or {}).get("ok"), True)
+        self.assertEqual(self.asked, [])
+        with mock.patch.object(selfprotect, "is_service", lambda pid: True):
+            self.assertTrue(self.ask_op(req)["ok"])
+            self.assertEqual(self.asked, [({"/a": "1"}, {})])
+            self.k.__dict__.pop("known")
+            self.assertFalse(self.ask_op(req)["ok"])           # aún no hay quien lo tome: el guardián lo repite
+
+    def ask_op(self, req):
+        return self.ask(req)
+
+
+class Notices(unittest.TestCase):
+    """Lo que se dice: qué unidad, por qué no se conoce y la orden que lo arregla."""
+
+    def setUp(self):
+        self.ran = None
+        for p in (mock.patch("arx.modules.kexec.requester_of", lambda unit, born: self.ran),
+                  mock.patch("arx.modules.kcover.inspect_bpf_soon"),
+                  mock.patch.object(selfprotect, "_user", lambda uid: {1000: "ana", 0: "root"}.get(uid))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    ROW = {"class": "unit", "pid": 9, "uid": 0, "comm": "dd", "exe": "/usr/bin/dd", "unit": "x.service",
+           "unit_file": "/etc/systemd/system/x.service", "at": 1e9, "loginuid": None}
+
+    def module(self, why, **kw):
+        f, = modguard.findings([{**self.ROW, "action": "kernel_code", "kind": "module", "decision": "denied", "unit_why": why,
+                                 **kw}])
+        return f
+
+    def test_the_three_ways(self):
+        load, = modguard.findings([{**self.ROW, "action": "kernel_code", "kind": "bpf_load", "decision": "locked",
+                                    "prog_type": 2, "insns": 9, "unit_why": "unpackaged"}])
+        read, = kguard.findings([{**self.ROW, "action": "kcover", "hook": "memdev", "reason": "LOCKDOWN_DEV_MEM", "a": 1,
+                                  "b": 0, "denied": True, "locked": True, "unit_why": "unpackaged"}])
+        mod = self.module("unpackaged")
+        self.assertEqual([f["kind"] for f in (load, read, mod)], ["bpf_load", "memory_access", "kernel_code_denied"])
+        for f in (load, read, mod):
+            self.assertEqual((f["sev"], f["set"], f["item"]), ("high", "integrity", self.ROW["unit_file"]))
+            self.assertEqual((f["target"]["session"], f["target"]["unit"]), ("unit", "x.service"))
+            for word in ("/usr/bin/dd" if f is not mod else "dd", "x.service", self.ROW["unit_file"]):
+                self.assertIn(word, f["detail"])
+            self.assertIn("sudo arx accept", f["why"])
+            self.assertIn("sudo systemctl restart x.service", f["why"])
+        self.assertEqual(len({f["fp_key"] for f in (load, read, mod)}), 3)
+        self.assertIn("/dev/mem", read["detail"])
+
+    def test_each_reason_and_its_order(self):
+        orders = {"transient": "unlock --minutes 10", "runtime": "unlock --minutes 10", "gone": "unlock --minutes 10",
+                  "": "unlock --minutes 10", "changed": "arx accept", "unsigned": "arx accept", "reload": "daemon-reload",
+                  "before": "restart x.service", "pending": "", "late": ""}
+        seen = set()
+        for why, order in orders.items():
+            f = self.module(why)
+            self.assertIn(order, f["why"], why)
+            self.assertEqual(f["sev"], "info" if why in ("pending", "late") else "high", why)
+            self.assertEqual("set" in f, why == "changed", why)
+            seen.add(f["detail"])
+        self.assertEqual(len(seen), len(orders))
+        self.assertIn("una unidad de systemd", self.module("", unit="", unit_file="")["detail"])
+
+    def test_two_runs_of_the_same_are_one_notice(self):
+        a, b = (self.module("transient", unit=f"run-r{n}.service", unit_file="") for n in (1, 2))
+        self.assertEqual(a["fp_key"], b["fp_key"])
+
+    def test_who_started_it(self):
+        self.ran = {"loginuid": 1000}
+        f = self.module("transient")
+        self.assertTrue(f["detail"].endswith("una sesión de ana"), f["detail"])
+        self.assertEqual(f["target"]["by"], "ana")
+        for self.ran in ({"loginuid": 0xFFFFFFFF}, {}, None):
+            self.assertNotIn("by", self.module("transient")["target"])
+
+    def test_a_known_service_that_sets_a_probe_is_noted(self):
+        for reason in ("LOCKDOWN_KPROBES", "LOCKDOWN_TRACEFS"):
+            f, = kguard.findings([{**self.ROW, "action": "kcover", "hook": "memdev", "reason": reason, "a": 1, "b": 0,
+                                   "class": "service", "denied": False}])
+            self.assertEqual((f["sev"], f["kind"]), ("info", "memory_access"))
+            self.assertIn("/usr/bin/dd", f["detail"])
+
+    def test_it_is_refused_not_stopped(self):
+        ev = {"hook": "memdev", "pid": 3999902, "denied": True, "mode": "full", "reason": "LOCKDOWN_DEV_MEM"}
+        self.assertEqual([kguard.should_stop({**ev, "class": c}) for c in ("unit", "service")], [False, True])
+
+    def test_only_what_arx_had_already_checked_counts_as_an_intrusion(self):
+        from arx.modules import intrusion
+        self.assertEqual([intrusion.signal_of(self.module(w)) is None for w in ("pending", "late", "transient", "changed")],
+                         [True, True, False, False])
+
+    def test_when_it_is_known_at_last(self):
+        for started in (False, True):
+            f, = selfprotect.findings([{"action": "self_unit_known", "at": 1e9, "unit": "falco.service", "started": started}])
+            self.assertEqual((f["sev"], f["kind"], f["target"]), ("info", "self_unit_known", {"unit": "falco.service"}))
+            self.assertEqual("volvió a arrancar" in f["detail"], started)
+
+
+if __name__ == "__main__":
+    unittest.main()

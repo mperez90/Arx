@@ -87,7 +87,9 @@ GROUPS_0_1_0 = ("systemd_user", "motd", "pam", "pam_modules", "udev", "kmod_conf
 # 0.1.2 · cobertura-red (revisión 0.1.2, 06-H9): persistencias que ningún grupo veía. Como en 0.1.0, cada lugar va en
 # un grupo NUEVO: lo que ya hubiera al actualizar se adopta una vez y se dice (no sale como «nuevo»).
 GROUPS_0_1_2 = ("sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", "polkit", "boot", "boot_menu", "fstab",
-                "gitconfig", "net_ifupdown", "sysctl_conf")
+                "gitconfig", "net_ifupdown", "sysctl_conf",
+                # las unidades de systemd que no están en /etc ni son de ningún paquete (_unit_file_paths)
+                "unit_files")
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
                *GROUPS_0_1_0, *GROUPS_0_1_2)
@@ -516,7 +518,63 @@ def _groups_0_1_2() -> dict[str, list[str]]:
         "fstab": ["/etc/fstab"],
         # core.hooksPath o core.fsmonitor: código que corre en cada git de quien lo usa (root incluido)
         "gitconfig": [*git, *_git_includes(git)],
+        "unit_files": _unit_file_paths(),
     }
+
+
+# Las carpetas de unidades de los paquetes y las de los servicios portables; y lo que enlaza /etc/systemd/system desde fuera
+UNIT_LIB_DIRS = ("/usr/lib/systemd/system", "/lib/systemd/system")
+UNIT_ATTACHED_DIRS = ("/etc/systemd/system.attached", "/etc/systemd/system.control")
+_unit_files_cache: dict = {}
+
+
+def is_unit_file(path: str) -> bool:
+    """¿Es una unidad (o un drop-in) en una de esas carpetas, o lo que enlaza /etc/systemd/system?"""
+    d = os.path.dirname(path)
+    d = os.path.dirname(d) if d.endswith(".d") and path.endswith(".conf") else d
+    return path.endswith((*_UNIT_EXT, ".swap", ".conf")) and \
+        (d in {os.path.realpath(x) for x in (*UNIT_LIB_DIRS, *UNIT_ATTACHED_DIRS)} or path in _linked_units())
+
+
+def _linked_units() -> set[str]:
+    """Lo que enlaza /etc/systemd/system y no está en ninguna carpeta de unidades (`systemctl link`)."""
+    inside = tuple(os.path.realpath(d) + "/" for d in (*_SYSTEMD_DIRS, *UNIT_LIB_DIRS, *UNIT_ATTACHED_DIRS))
+    out = set()
+    for p in _systemd_paths():
+        if os.path.islink(p):
+            real = os.path.realpath(p)
+            if real.endswith((*_UNIT_EXT, ".swap", ".conf")) and not real.startswith(inside):
+                out.add(real)
+    return out
+
+
+def _unit_file_paths() -> list[str]:
+    """Las unidades y los drop-ins de esas carpetas que no son de ningún paquete, y los de la base mientras sigan ahí
+    (watch_units). Si el gestor de paquetes no contesta, lo de la última vez."""
+    from arx.modules import pkgdb, provenance
+    _systemd_paths()
+    listed, gen = (_systemd_cache.get("v") or {}).get("at"), pkgdb.generation()
+    hit = _unit_files_cache.get("v")
+    if hit is None or gen is None or hit["of"] != (listed, gen) or _dirs_signature(hit["dirs"]) != hit["sig"]:
+        tops = list(dict.fromkeys(os.path.realpath(d) for d in (*UNIT_LIB_DIRS, *UNIT_ATTACHED_DIRS)))
+        subs = [d for top in tops for d in sorted(glob.glob(f"{top}/*.d"))]
+        sig = _dirs_signature([*tops, *subs])
+        there = [p for d in tops for ext in (*_UNIT_EXT, ".swap") for p in glob.glob(f"{d}/*{ext}")]
+        there = [p for p in [*there, *(p for d in subs for p in glob.glob(f"{d}/*.conf")), *sorted(_linked_units())]
+                 if os.path.isfile(p) and not os.path.islink(p)]
+        try:
+            owners = pkgdb.owners(there)
+            hit = {"of": (listed, gen), "dirs": [*tops, *subs], "sig": sig, "paths": [p for p in there if owners.get(p) is None]}
+            _unit_files_cache["v"] = hit
+        except provenance.NoAnswer:
+            pass
+    return list(dict.fromkeys([*(hit["paths"] if hit else []),
+                               *(p for p in _unit_files_cache.get("sealed", ()) if os.path.lexists(p))]))
+
+
+def watch_units(sealed: dict[str, dict]) -> None:
+    """Las de «unit_files» que hay en la base: se siguen mirando aunque un paquete se quede con ellas."""
+    _unit_files_cache["sealed"] = tuple(p for p, s in sealed.items() if s.get("g") == "unit_files")
 
 
 def _read_safely(path: str) -> tuple[dict | None, bytes | None]:
@@ -647,6 +705,7 @@ def _stat_key(path: str) -> tuple | None:
 def clear_cache() -> None:
     _cache.clear()
     _systemd_cache.clear()
+    _unit_files_cache.clear()
 
 
 def cached_state(path: str, group: str, writers=None, now: float | None = None) -> dict | None:
@@ -965,7 +1024,7 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             if a is None:
                 sev, msg = "low", tr("link removed: {path}", path=fsname.shown(path))
             else:
-                sev = "high" if group == "systemd" else "med"
+                sev = "high" if group in ("systemd", "unit_files") else "med"
                 msg = tr("link {path} → {target}", path=fsname.shown(path), target=fsname.shown(a.get("link") or ""))
             findings.append(_finding(sev, group, path, a, msg, tr("a link here enables or redirects configuration")))
             continue
