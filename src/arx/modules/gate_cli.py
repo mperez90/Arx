@@ -158,6 +158,11 @@ def run(args: argparse.Namespace) -> int:
     from arx.modules import gate, guard
     cmd = getattr(args, "gate_cmd", None) or "status"
     if cmd == "run":
+        from arx.modules import sysctls, vitals
+        try:
+            sysctls.keep()   # antes de abrir sus grupos: con un límite por debajo de lo que necesita, el núcleo no se los da
+        except Exception as err:  # noqa: BLE001 - el gate arranca igual
+            vitals.swallowed("gate_cli.run", err)
         return gate.run_service()
     if cmd == "relay":
         from arx.modules import gaterelay
@@ -195,7 +200,7 @@ def run(args: argparse.Namespace) -> int:
             for (unit, sh), n in sorted(habits.items(), key=lambda kv: -kv[1])[:20]:
                 print(f"  {n:5}×  {printable(unitpath.label(unit) if unit else '—')}  {printable(sh)}")
             return 1
-        if not _hardening_free() and not _word(cfg):
+        if not _hardening_free() and not _word(cfg, action="gate prevent"):
             return 1
         _set(mode="prevent")
         def cleared(st: dict) -> None:
@@ -258,7 +263,7 @@ def run(args: argparse.Namespace) -> int:
         for r in new:
             print(f"  + {printable(r.get('unit') or '*')}  {printable(r.get('path') or '')}  "
                   f"{(r.get('sha256') or '')[:16]}")
-        if not _word(cfg):
+        if not _word(cfg, action="gate allow"):
             return 1
         _set(allow=rules + new)
         print(tr("✓ Allowed ({n}). The gate applies it within 15 s.", n=len(new)))
@@ -266,7 +271,7 @@ def run(args: argparse.Namespace) -> int:
     if cmd == "immutable":
         imgs = [i for i in s["immutable"] if i != args.image]
         if args.remove:
-            if not _word(cfg):
+            if not _word(cfg, action="gate immutable remove"):
                 return 1
             _set(immutable=imgs)
             print(tr("✓ {i} is no longer immutable.", i=printable(args.image)))
@@ -297,7 +302,7 @@ def run(args: argparse.Namespace) -> int:
                 print(tr("There are allows without a service (by path or hash): the kernel cannot match them. Scope "
                          "them with --unit first."))
                 return 1
-        if not _word(cfg):
+        if not _word(cfg, action=f"gate backend {args.name}"):
             return 1
         _set(backend=args.name)
         _restart_gate()

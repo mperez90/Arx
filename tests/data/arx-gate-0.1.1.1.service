@@ -1,0 +1,43 @@
+[Unit]
+Description=Arx gate - stops what services and containers try to run from writable places, before it runs
+After=local-fs.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz gate run
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=60
+# Frozen or hung, systemd kills it within 10 s and the kernel lets every pending exec through (fail open).
+WatchdogSec=10s
+# A pending exec waits for this process: no CPU cap, the highest weight, never the OOM killer's pick.
+CPUWeight=10000
+Nice=-10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+OOMScoreAdjust=-1000
+MemoryMin=32M
+MemoryMax=256M
+TasksMax=16
+# It reads /proc and the marked places and writes its state; nothing else.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/arx
+ProtectHome=read-only
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL
+
+[Install]
+WantedBy=multi-user.target

@@ -196,10 +196,14 @@ class TheStopFitsTheUnit(unittest.TestCase):
         self.assertLess(gate.STOP_TOTAL_S + gate.LEAVE_GRACE_S, timeout)
 
     def test_a_watchdog_restart_fits_in_the_guards_grace(self):
+        """Tras un arranque bueno el gate no espera nada al volver: hasta READY, como mucho READY_LIMIT_S."""
         unit = gate.unit_text("/usr/bin/arx")
-        n = {k: float(re.search(rf"^{k}=(\d+)s?$", unit, re.M).group(1))
-             for k in ("WatchdogSec", "TimeoutStopSec", "RestartSec", "TimeoutStartSec")}
-        self.assertGreaterEqual(selfprotect.GATE_SILENT_GRACE_S - sum(n.values()), 10.0)
+
+        def secs(k):
+            v, ms = re.search(rf"^{k}=(\d+)(ms|s)?$", unit, re.M).groups()
+            return float(v) / (1000.0 if ms == "ms" else 1.0)
+        n = [secs(k) for k in ("WatchdogSec", "TimeoutStopSec", "RestartSec")] + [gate.READY_LIMIT_S]
+        self.assertGreaterEqual(selfprotect.GATE_SILENT_GRACE_S - sum(n), 10.0)
 
 
 if __name__ == "__main__":

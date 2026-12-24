@@ -372,6 +372,16 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
 
 
 class TheGateSaysItMadeTheSet(unittest.TestCase):
+    def test_no_anchor_number_is_used_twice(self):
+        """Las anclas de cada rama (la parada, la purga, el paquete, kdump, gate-vuelve, pinroot…) van en el mismo mapa:
+        dos con el mismo número se leerían una por otra."""
+        nums = {}
+        for name in dir(bpflsm):
+            if name.startswith("ANCHOR_") and isinstance(getattr(bpflsm, name), int):
+                nums.setdefault(getattr(bpflsm, name), []).append(name)
+        self.assertEqual({n: v for n, v in nums.items() if len(v) > 1}, {})
+        self.assertEqual(bpflsm.ANCHOR_SET_MADE, 15)
+
     def test_the_gate_marks_the_set_it_makes(self):
         sec = mock.Mock(path="/sys/fs/bpf/arx-sec-9")
         with mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
@@ -388,7 +398,7 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
     conjunto de antes se daría por actualizado y se quedaría con lo de antes: esta huella lo para. Al cambiarlos: el
     esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
-    PRINTS = {7: "e52dd18a5bb6e328"}   # 6 es el de sysctlguard (la release)
+    PRINTS = {7: "b338f185e6ae9ca6"}   # 6 es el de sysctlguard (la release)
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
            "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23}
@@ -1133,9 +1143,14 @@ class AFailureThatPassesIsNotAVerdict(unittest.TestCase):
             self.assertTrue(selfprotect.unsure(selfprotect._set_shape_why(self.SET, 7)))
 
     def probe(self, run):
+        from arx import memo
+        if getattr(self, "memo", None) is None:   # la caché de la prueba, con su reloj
+            real = selfprotect._probe_cache
+            self.memo = memo.Memo(ttl=real.ttl, retry=real.retry, retry_max=real.retry_max, clock=self.clock)
         with mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=7)), \
                 mock.patch.object(selfprotect.runcmd, "run", run), \
                 mock.patch.object(selfprotect, "_guarded_idents", lambda: []), \
+                mock.patch.object(selfprotect, "_probe_cache", self.memo), \
                 mock.patch.object(selfprotect.time, "monotonic", self.clock):
             return selfprotect.probe_outsider(self.SET)
 
@@ -1145,12 +1160,13 @@ class AFailureThatPassesIsNotAVerdict(unittest.TestCase):
         def slow(*a, **kw):
             runs.append(1)
             raise subprocess.TimeoutExpired("probe", 10)
+        self.memo = None
         self.assertTrue(selfprotect.unsure(self.probe(slow)))
-        self.clock.t += selfprotect.UNSURE_FIRST_S + 0.1
+        self.clock.t += self.memo.retry + 0.1
         self.assertTrue(selfprotect.unsure(self.probe(slow)))
         self.assertEqual(len(runs), 2, "no se recuerda un minuto")
         ok = mock.Mock(returncode=selfprotect.errno.EPERM, stdout=b"123\n")
-        self.clock.t += selfprotect.UNSURE_MAX_S
+        self.clock.t += self.memo.retry_max
         self.assertIsNone(self.probe(lambda *a, **kw: ok))
         self.clock.t += 1
         self.assertIsNone(self.probe(slow), "lo firme, recordado")

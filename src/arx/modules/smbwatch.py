@@ -911,21 +911,9 @@ def restored(text: str, old) -> str:
 def _write(path: str, text: str) -> None:
     """Escritura atómica con los permisos de siempre; lo que escribe Arx por una propuesta aprobada no es un cambio
     ajeno para la vigilancia de integridad (como el drop-in de sshd)."""
-    tmp = f"{path}.arx-new"
+    from arx.modules import integrity
     st = os.stat(path)
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.chmod(tmp, st.st_mode & 0o7777)
-    try:
-        os.chown(tmp, st.st_uid, st.st_gid)
-    except OSError:
-        pass
-    try:
-        from arx.modules import integrity
-        integrity.register_own(path, text)
-    except Exception:  # noqa: BLE001 - sin poder anotarlo, la vigilancia lo dirá
-        pass
-    os.replace(tmp, path)
+    integrity.place_own(path, text, st.st_mode & 0o7777, (st.st_uid, st.st_gid) if os.geteuid() == 0 else None)
 
 
 def _check(conf: str, run=None) -> bool:

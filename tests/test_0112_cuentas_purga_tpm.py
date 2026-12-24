@@ -7,6 +7,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import ctypes  # noqa: E402
 import errno  # noqa: E402
 import json  # noqa: E402
 import struct  # noqa: E402
@@ -222,10 +223,12 @@ class Bpffs:
         path, name = self.fd_map[fd]
         return self.sets.get(path, {}).setdefault(name, {})
 
-    def map_items(self, fd, ks, vs, limit=0):
+    def map_items(self, fd, ks, vs, limit=0, whole=False):
         return dict(self._box(fd))
 
-    def map_update(self, fd, k, v):
+    def map_update(self, fd, k, v, flags=0):
+        if flags == bpflsm.BPF_NOEXIST and k in self._box(fd):
+            raise bpflsm.BpfError(errno.EEXIST, "File exists")
         self._box(fd)[k] = v
 
     def map_delete(self, fd, k):
@@ -290,6 +293,44 @@ class TheGateTakesItsSetAwayWhenRemovedWithAPermit(_Gate):
         self.assertTrue(self.k.permits["remove"]["used_at"])
 
 
+REAL_MAP_ITEMS = bpflsm.map_items
+
+
+class KernelMap:
+    """Un mapa visto por bpf(2): la clave siguiente y el valor de una, con los errores que se le pidan."""
+
+    def __init__(self, box):
+        self.box, self.next_error, self.look_error, self.again = box, {}, {}, False
+
+    def __enter__(self):
+        self.patches = [mock.patch.object(bpflsm, "_sys", self.next_key), mock.patch.object(bpflsm, "_elem", self.look)]
+        for p in self.patches:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        for p in self.patches:
+            p.stop()
+
+    def next_key(self, cmd, attr):
+        cur, nxt = struct.unpack_from("<QQ", attr, 8)
+        keys = list(self.box)
+        i = keys.index(ctypes.string_at(cur, len(keys[0]))) + 1 if cur else 0
+        if i in self.next_error:
+            raise bpflsm.BpfError(self.next_error[i], "x")
+        if i >= len(keys):
+            if not self.again:
+                raise bpflsm.BpfError(errno.ENOENT, "x")
+            i = 0
+        ctypes.memmove(nxt, keys[i], len(keys[i]))
+        return 0
+
+    def look(self, cmd, fd, key, value=None, flags=0):
+        if key in self.look_error:
+            raise bpflsm.BpfError(self.look_error[key], "x")
+        return self.box[key]
+
+
 class TheAnchorsMap(unittest.TestCase):
     """El mapa de anclas del conjunto: lo que se lee de todos, lo que no se puede leer y su id en «ids»."""
 
@@ -308,6 +349,49 @@ class TheAnchorsMap(unittest.TestCase):
         self.assertEqual(len(bpflsm.anchor_entries()), 1)
         with mock.patch.object(bpflsm, "map_items", mock.Mock(side_effect=OSError(errno.EPERM, "denied"))):
             self.assertIsNone(bpflsm.anchor_entries())
+
+    def test_one_that_is_there_is_left_as_it_was(self):
+        g = self.fs.make("/sys/fs/bpf/arx-sec-1")
+        key = (bpflsm.ANCHOR_KDUMP, 0, 0)
+        self.assertTrue(g.anchor_put(*key, 1.5, b"d" * 32, new=True))
+        self.assertTrue(g.anchor_put(*key, 2.5, b"e" * 32, new=True))
+        self.assertEqual(g.anchors(), {key: (1.5, b"d" * 32)})
+        self.assertTrue(g.anchor_put(*key, 3.5, b"f" * 32))
+        self.assertEqual(g.anchors(), {key: (3.5, b"f" * 32)})
+        for new, error in ((True, errno.EPERM), (False, errno.EEXIST)):
+            with mock.patch.object(bpflsm, "map_update", mock.Mock(side_effect=bpflsm.BpfError(error, "x"))), \
+                    self.assertRaises(OSError):
+                g.anchor_put(*key, 4.5, b"a" * 32, new=new)
+
+    def test_they_are_read_whole(self):
+        """El de verdad: lo que no se pudo leer entero es un error, no las que dio tiempo a leer."""
+        g = self.fs.make("/sys/fs/bpf/arx-sec-1")
+        keys = [bpflsm.anchor_key(bpflsm.ANCHOR_KDUMP, 0, i) for i in range(3)]
+        box = {k: bpflsm.anchor_value(1.0, b"d" * 32) for k in keys}
+        with mock.patch.object(bpflsm, "map_items", REAL_MAP_ITEMS), KernelMap(box) as kernel:
+            self.assertEqual([k[2] for k in g.anchors()], [0, 1, 2])
+            self.assertEqual(len(bpflsm.anchor_entries()), 3)
+            for at, error in ((0, errno.EPERM), (2, errno.EINTR)):
+                kernel.next_error = {at: error}
+                with self.assertRaises(OSError):
+                    g.anchors()
+                self.assertIsNone(bpflsm.anchor_entries())
+                self.assertEqual(len(bpflsm.map_items(5, 16, 40)), at)      # para los demás, como siempre
+            kernel.next_error, kernel.look_error = {}, {keys[1]: errno.EPERM}
+            with self.assertRaises(OSError):
+                g.anchors()
+            kernel.look_error = {keys[1]: errno.ENOENT}                     # la quitaron entre medias: ya no está
+            self.assertEqual([k[2] for k in g.anchors()], [0, 2])
+
+    def test_a_full_map_is_whole_and_one_that_never_ends_is_not(self):
+        box = {struct.pack("<I", i): bytes(4) for i in range(4)}
+        with KernelMap(box) as kernel:
+            self.assertEqual(len(REAL_MAP_ITEMS(5, 4, 4, 4, whole=True)), 4)
+            self.assertEqual(len(REAL_MAP_ITEMS(5, 4, 4, 3)), 3)
+            kernel.again = True                                             # las claves cambian mientras se lee
+            with self.assertRaises(OSError):
+                REAL_MAP_ITEMS(5, 4, 4, 4, whole=True)
+            self.assertEqual(len(REAL_MAP_ITEMS(5, 4, 4, 4)), 4)
 
     def test_an_anchors_pin_denied_on_opening_is_not_a_set_without_the_map(self):
         """c38: un error al abrirlo que no es «no está» (EPERM) no es «un conjunto de antes sin el mapa»."""
