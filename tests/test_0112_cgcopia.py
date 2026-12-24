@@ -378,7 +378,7 @@ class TheMountCallsTheCodeMakes(unittest.TestCase):
         # cgvista4: el repaso, solo desde el guardián (su barrido, su arranque y su propio aviso del núcleo)
         self.assertEqual(callers.get("cg_options_findings"), {("selfprotect.py", "keep_dropin"),
                                                               ("selfprotect.py", "guardian_cg_watch"),
-                                                              ("selfprotect.py", "again")})
+                                                              ("selfprotect.py", "series")})
 
 
 class WhoTouchesTheWritableCopy(unittest.TestCase):
