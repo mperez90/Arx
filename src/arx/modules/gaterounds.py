@@ -27,8 +27,9 @@ AGAIN_S = 300.0      # lo que dejó a un hilo esperando sin que se sepa su monta
 IDLE_S = 5.0         # sin nada pedido, cada cuánto se mira si toca el repaso entero
 
 
-class Superseded(Exception):
-    """Este hilo se quedó esperando y otro siguió con los repasos: lo que vea ya no vale."""
+class Superseded(BaseException):
+    """Este hilo se quedó esperando y otro siguió con los repasos: lo que vea ya no vale. No es un error de lo que estaba
+    mirando: quien recoge los de cada ruta (`except Exception`) no lo recoge, y el hilo acaba."""
 
 
 class Rounds:

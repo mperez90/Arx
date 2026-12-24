@@ -1016,7 +1016,7 @@ def container_zones(immutable: set[str]) -> list[dict]:
             continue
         out.append({"kind": "container", "name": f"{box.get('runtime')}:{box['id'][:12]}", "image": image,
                     "path": f"/proc/{pid}/root", "merged": _real_safe(f"/proc/{pid}/root"),
-                    "upper": upper, "container": box["id"]})
+                    "upper": upper, "container": box["id"], "pid": pid})
     return out
 
 
@@ -2133,16 +2133,18 @@ class Gate:
         return n
 
     def _mark_fs(self, z: dict, key: tuple) -> bool:
-        """El sistema de ficheros de una zona, entero, por la carpeta donde está montado, abierta: si a esa ruta ya se
-        llega por otro sitio, o es otro que el de la tabla de montajes (`devno`), no se marca."""
+        """El sistema de ficheros de una zona, entero, por la carpeta donde está montado (o la raíz de su contenedor),
+        abierta: si a esa ruta ya se llega por otro sitio, o es otro que el de la tabla de montajes (`devno`), no se marca."""
         if key in self.marked:
             return False
         self._beat(z["path"])
         try:
-            fd = zonewalk.open_top(z["path"])
-        except FileNotFoundError:
+            fd = zonewalk.open_root(z["pid"]) if "pid" in z else zonewalk.open_top(z["path"])
+        except (FileNotFoundError, ProcessLookupError):
             return False
         try:
+            if "pid" in z and not self._its_own_root(z, fd):
+                return False
             dev = os.fstat(fd).st_dev
             if z.get("devno") and z["devno"] != f"{os.major(dev)}:{os.minor(dev)}":
                 return False
@@ -2152,6 +2154,19 @@ class Gate:
             os.close(fd)
         self.marked.add(key)
         self.zones = {**self.zones, dev: {**z, "dev": dev}}   # entera: el bucle la lee desde otro hilo
+        return True
+
+    def _its_own_root(self, z: dict, fd: int) -> bool:
+        """¿Es la carpeta abierta en `fd` la raíz de ese contenedor? Su proceso puede haber terminado y su número ser ya de
+        otro, o estar aún entrando (en su cgroup y todavía con la raíz del servidor): el repaso siguiente lo vuelve a mirar.
+        Sin capas propias no hay nada que distinguir en él, y su disco es el del servidor."""
+        from arx.modules import containers
+        box = containers.identify(_read(f"/proc/{z['pid']}/cgroup") or "")
+        if not box or box["id"] != z["container"] or os.fstat(fd).st_dev == os.stat("/").st_dev and z.get("upper"):
+            return False
+        if not z.get("upper"):
+            self._not_marked(z["name"], tr("it has no layers of its own: its files are on the server's disk"))
+            return False
         return True
 
     def _top_key(self, top: str) -> tuple[int, tuple | str, BaseException | None]:
@@ -2169,18 +2184,24 @@ class Gate:
         """Las raíces, abiertas otra vez en cada repaso: la carpeta que hay hoy en cada ruta. De ahí se recorren, por ahí
         se abren las suyas por su handle, y de ahí sale su clave para el núcleo (`top_ids`)."""
         fds, ids, real = {}, {}, []
-        for top in self.tops:
-            fd, ids[top], err = self._top_key(top)
-            if fd >= 0:
-                fds[top] = fd
-                try:
-                    real.append(_fd_path(fd))
-                except OSError:
-                    real.append(top)
-            elif isinstance(err, _Foreign):
-                self._served(top, err)
-            elif not isinstance(err, FileNotFoundError):
-                self._not_marked(top, _what_failed(err))
+        try:
+            for top in self.tops:
+                fd, ids[top], err = self._top_key(top)
+                if fd >= 0:
+                    fds[top] = fd
+                    try:
+                        real.append(_fd_path(fd))
+                    except OSError:
+                        real.append(top)
+                elif isinstance(err, _Foreign):
+                    self._served(top, err)
+                elif not isinstance(err, FileNotFoundError):
+                    self._not_marked(top, _what_failed(err))
+            self._beat(None)      # si otro hilo siguió por este, las de ahora son las suyas
+        except BaseException:
+            for fd in fds.values():
+                os.close(fd)
+            raise
         old, self.top_fds, self.top_ids, self.top_paths = self.top_fds, fds, ids, real
         for fd in old.values():
             with contextlib.suppress(OSError):
@@ -2225,6 +2246,7 @@ class Gate:
                 n += 1
             else:   # ya no cuelga de una raíz
                 self._unmark_handle(h)
+            self._beat(None)
         self.dirs_unread = {"n": len(walk.lost), "first": _short(walk.lost[0][0]),
                             "why": _what_failed(walk.lost[0][1])} if walk.lost else None
         self.dir_handles = seen

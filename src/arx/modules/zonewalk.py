@@ -73,6 +73,19 @@ def open_top(path: str) -> int:
     raise OSError(code, os.strerror(code), path)
 
 
+def open_root(pid: int) -> int:
+    """La raíz de ese proceso, abierta. /proc/<pid>/root no es un enlace que haya puesto nadie: lo resuelve el núcleo, y su
+    texto dice poco («/» si está en otro espacio de montajes). fusefence.Served si la sirve el FUSE de una cuenta."""
+    flags = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | os.O_DIRECTORY | CLOEXEC
+    at = os.open(f"{fusefence.PROC}/{int(pid)}/root", flags)
+    try:
+        if fusefence.fd_risky(at, pid):
+            raise fusefence.Served
+        return os.open(".", os.O_RDONLY | os.O_DIRECTORY | CLOEXEC, dir_fd=at)
+    finally:
+        os.close(at)
+
+
 class Walk:
     """Las carpetas de `tops` ({ruta: descriptor}, que siguen siendo de quien llama), hasta `limit`; y sigue contando hasta
     `scan`. Al acabar: `total` (a cuántas se llegó), `seen` (cuántas se vieron), `owners` (de qué cuenta son, sin las

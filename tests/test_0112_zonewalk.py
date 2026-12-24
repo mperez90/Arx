@@ -6,10 +6,12 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import ctypes  # noqa: E402
 import errno  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import types  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -17,9 +19,10 @@ from unittest import mock  # noqa: E402
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
-from arx.modules import bpflsm, fusefence, gate, safepath, vitals, zonewalk  # noqa: E402
+from arx.modules import bpflsm, fusefence, gate, gaterounds, safepath, vitals, zonewalk  # noqa: E402
 
 FDS = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+BOX = "a" * 64          # el id de un contenedor
 
 
 class _Dirs(unittest.TestCase):
@@ -465,6 +468,177 @@ class TheGate(_Dirs):
         self.assertEqual((self.marked(self.ZONE), self.g.zones[st.st_dev]["dev"]), ({st.st_ino}, st.st_dev))
         self.assertEqual(len(os.listdir(FDS)), before)
 
+    def container(self, root, cgroup, upper="/capas/1", server=1):
+        """Una zona de contenedor cuyo proceso tiene hoy esa raíz (None: ya no hay proceso) y ese cgroup, en un /proc de
+        mentira; el disco del servidor es `server`."""
+        proc = tempfile.mkdtemp(dir=self.tmp)
+        os.mkdir(os.path.join(proc, "4321"))
+        if root:
+            os.symlink(root, os.path.join(proc, "4321", "root"))
+        real = os.stat
+        for patch in (mock.patch.object(fusefence, "PROC", proc),
+                      mock.patch.object(gate, "_read", lambda path: cgroup if path == "/proc/4321/cgroup" else None),
+                      mock.patch.object(gate.os, "stat", lambda path, *a, **k: types.SimpleNamespace(st_dev=server)
+                                        if path == "/" else real(path, *a, **k))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return {"kind": "container", "name": "docker:" + BOX[:12], "path": "/proc/4321/root", "upper": upper,
+                "container": BOX, "pid": 4321}
+
+    def test_the_root_of_a_container(self):
+        """La de su proceso, por el enlace del núcleo; y solo si ese proceso sigue siendo de ese contenedor."""
+        mine, dev, key = f"0::/system.slice/docker-{BOX}.scope\n", os.stat(self.top).st_dev, ("fs", "ctr:" + BOX)
+        z = self.container(self.top, mine)
+        before = len(os.listdir(FDS))
+        self.assertTrue(self.g._mark_fs(z, key))
+        self.assertEqual((self.marked(self.ZONE), self.g.zones[dev]["container"], self.g.marked),
+                         ({self.ino()}, BOX, {key}))
+        self.assertFalse(self.g._mark_fs(z, key))
+        self.g.libc.marks.clear()
+        self.g.zones, self.g.marked = {}, set()
+        other = f"0::/system.slice/docker-{'b' * 64}.scope\n"
+        for name, root, cgroup, server in (
+                ("su número es ya de otro contenedor", self.top, other, 1),
+                ("o de un proceso del servidor", self.top, "0::/system.slice/cron.service\n", 1),
+                ("o ya no hay proceso", self.top, None, 1), ("ni su raíz", None, mine, 1),
+                ("está entrando: aún con la raíz del servidor", self.top, mine, dev)):
+            with self.subTest(name):
+                self.assertFalse(self.g._mark_fs(self.container(root, cgroup, server=server), key))
+                self.assertEqual((self.g.libc.marks, self.g.zones, self.g.marked, self.g.failed), ([], {}, set(), []))
+        self.assertEqual(len(os.listdir(FDS)), before)
+
+    def test_a_container_without_layers_is_said(self):
+        mine, dev = f"0::/system.slice/docker-{BOX}.scope\n", os.stat(self.top).st_dev
+        for server in (1, dev):
+            self.g.failed = []
+            self.assertFalse(self.g._mark_fs(self.container(self.top, mine, upper=None, server=server), ("fs", "c")))
+            self.assertEqual((self.g.libc.marks, self.g.zones, self.g.marked), ([], {}, set()))
+            self.assertEqual(self.g.failed, [f"docker:{BOX[:12]}: no tiene capas propias: sus ficheros están en el disco "
+                                             "del servidor"])
+
+    def test_a_container_whose_root_an_account_serves(self):
+        z = self.container(self.top, f"0::/system.slice/docker-{BOX}.scope\n")
+        before, asked = len(os.listdir(FDS)), []
+        with mock.patch.object(fusefence, "fd_risky", lambda fd, pid=None: asked.append(pid) or True), \
+                mock.patch.object(gate, "tmpfs_zones", lambda: []), mock.patch.object(gate, "root_dirs", lambda t: []), \
+                mock.patch.object(gate, "container_zones", lambda images: [z]):
+            self.assertEqual(self.g.mark_zones(), 0)
+        self.assertEqual((asked, self.g.libc.marks, self.g.counts["foreign_mounts"]), ([4321], [], 1))
+        self.assertEqual(len(os.listdir(FDS)), before)
+
+    def test_the_zone_of_a_container_says_whose_it_is(self):
+        from arx.modules import containers
+        box = {"id": BOX, "runtime": "docker"}
+        with mock.patch.object(gate.os, "listdir", lambda p: ["4321", "self"]), \
+                mock.patch.object(gate, "_read", lambda p: "0::/x"), \
+                mock.patch.object(containers, "identify", lambda raw: box), \
+                mock.patch.object(containers, "layers", lambda pid, b: ("/capas/1", "web")), \
+                mock.patch.object(gate, "_real_safe", lambda p: "/"):
+            (z,) = gate.container_zones({"web"})
+        self.assertEqual((z["pid"], z["container"], z["upper"]), (4321, BOX, "/capas/1"))
+
+    def test_a_round_that_was_overtaken_leaves_the_roots_of_the_other(self):
+        """Otro hilo siguió con los repasos mientras este esperaba: ni pone sus raíces ni cierra las de ese."""
+        self.g._walk_dirs()
+        good, before = dict(self.g.top_fds), len(os.listdir(FDS))
+        beat, real = [], self.g._beat
+
+        def overtaken(path):
+            beat.append(path)
+            if path is None:                       # ya las ha abierto todas
+                raise gaterounds.Superseded
+            real(path)
+        with mock.patch.object(self.g, "_beat", overtaken), self.assertRaises(gaterounds.Superseded):
+            self.g._walk_dirs()
+        self.assertEqual((beat, self.g.top_fds), ([self.top, None], good))
+        for fd in good.values():
+            os.fstat(fd)                           # siguen abiertas
+        self.assertEqual(len(os.listdir(FDS)), before)
+        self.g.tops = [self.top, self.out]
+        with mock.patch.object(self.g, "_top_key", side_effect=[self.g._top_key(self.top), gaterounds.Superseded]), \
+                self.assertRaises(gaterounds.Superseded):
+            self.g._walk_dirs()                    # o esperando en la segunda
+        self.assertEqual((self.g.top_fds, len(os.listdir(FDS))), (good, before))
+
+    def test_overtaken_in_the_middle_of_a_walk(self):
+        self.dirs("d/x", "e/y", under=self.top)
+        self.g._walk_dirs()
+        self.g.dir_handles[b"otra"] = "+"
+        marks, before = (self.g.dir_handles, self.g.dir_marks, self.g.last_walk), len(os.listdir(FDS))
+        for left in range(2, 99):                  # en cualquier paso: hasta lo último que mira antes de apuntar lo visto
+            steps = iter(range(left))
+            with mock.patch.object(self.g, "_beat", lambda path, steps=steps: self.step(steps)), \
+                    mock.patch.object(self.g, "_open_handle", lambda h: os.open(self.top, os.O_RDONLY)):
+                try:
+                    self.g._walk_dirs()
+                    break
+                except gaterounds.Superseded:
+                    pass
+            self.assertEqual((self.g.dir_handles, self.g.dir_marks, self.g.last_walk), marks)
+            self.assertEqual(len(os.listdir(FDS)), before)
+        else:
+            self.fail("no acaba")
+        self.assertGreater(left, 9)
+        self.g.dir_handles = {b"otra": "+"}
+        marks = (self.g.dir_handles, self.g.dir_marks, self.g.last_walk)
+        late = []                                  # o mientras abría una de las que ya tenían marca
+
+        def open_handle(h):
+            late.append(h)
+            return -1
+        with mock.patch.object(self.g, "_open_handle", open_handle), mock.patch.object(self.g, "_unmark_handle", late.append), \
+                mock.patch.object(self.g, "_beat", lambda path: self.step(iter(()) if late else iter((0,)))), \
+                self.assertRaises(gaterounds.Superseded):
+            self.g._walk_dirs()
+        self.assertEqual((self.g.dir_handles, self.g.dir_marks, self.g.last_walk), marks)
+        self.g.dir_handles = {}                    # o leyendo la última
+        late.clear()
+        with mock.patch.object(zonewalk.Walk, "_names", lambda walk, d: late.append(d.path) or []), \
+                mock.patch.object(self.g, "_beat", lambda path: self.step(iter(()) if late else iter((0,)))), \
+                self.assertRaises(gaterounds.Superseded):
+            self.g._walk_dirs()
+        self.assertEqual((self.g.dir_handles, late), ({}, [self.top]))
+
+    @staticmethod
+    def step(steps):
+        if next(steps, None) is None:
+            raise gaterounds.Superseded
+
+    def test_a_round_that_was_overtaken_ends_there(self):
+        """No es un error de la carpeta que miraba: ni se cuenta ni se dice, y no sigue con la siguiente."""
+        self.dirs("d", "e", under=self.top)
+        self.g._open_handle = lambda h: os.open(self.top, os.O_RDONLY)
+        before, seen = len(os.listdir(FDS)), []
+
+        def overtaken(path):
+            seen.append(path)
+            if len(seen) == 2:                     # ya con ella, y no antes de empezar
+                raise gaterounds.Superseded
+        for run in (lambda: self.g.mark_new_dirs(b""), self.g.mark_zones):
+            seen.clear()
+            with mock.patch.object(self.g, "_beat", overtaken), \
+                    mock.patch.object(gate, "tmpfs_zones", lambda: [{"path": "/a", "devno": "0:1"}, {"path": "/b"}]), \
+                    mock.patch.object(gate, "_dfid_names", lambda data: [(b"h", "d"), (b"h", "e")]), \
+                    self.assertRaises(gaterounds.Superseded):
+                run()
+            self.assertEqual(len(seen), 2)
+        self.assertEqual((self.g.failed, self.g.counts["path_errors"], self.g.counts["errors"]), ([], 0, 0))
+        self.assertEqual(len(os.listdir(FDS)), before)
+
+    def test_inside_by_where_the_root_is(self):
+        """A una raíz se llega por un enlace de root: sus carpetas se dicen por donde están, y ahí se comparan."""
+        link = os.path.join(self.tmp, "enlace")
+        os.symlink(self.top, link)
+        self.dirs("d", under=self.top)
+        self.g.tops = [link]
+        with mock.patch.object(safepath, "open_parent", ARoot.parent):
+            self.g._walk_dirs()
+        self.assertEqual((list(self.g.top_fds), self.g.top_paths), ([link], [self.top]))
+        for where, inside in ((os.path.join(self.top, "d"), True), (self.top, True), (self.out, False),
+                              (self.dirs("zona-otra")[0], False)):
+            self.g._open_handle = lambda h, where=where: os.open(where, os.O_RDONLY)
+            self.assertIs(self.g._still_inside(b"h"), inside, where)
+
     def test_the_kernel_gets_the_folder_that_was_opened(self):
         self.g._walk_dirs()
         with mock.patch.object(bpflsm, "kernel_dev_of", lambda fd, dev=None: 5):
@@ -482,6 +656,47 @@ class TheGate(_Dirs):
                 mock.patch.object(gate.unitpath, "running", lambda *a: []):
             self.g.bpf_sync()
         self.assertEqual(got, [self.g.top_ids])
+
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0, "root: fanotify y un espacio de montajes")
+class InTheKernel(_Dirs):
+    def test_the_root_of_a_process_in_another_mount_namespace(self):
+        """Su raíz es un tmpfs que solo está montado en su espacio de montajes: se abre y se marca por su /proc."""
+        libc = ctypes.CDLL(None, use_errno=True)
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        pid = os.fork()
+        if pid == 0:                                                       # sin exec: nada que el grupo tenga que contestar
+            try:
+                if libc.unshare(0x00020000) == 0 \
+                        and libc.mount(b"none", b"/", None, 0x44000, None) == 0 \
+                        and libc.mount(b"arx", os.fsencode(self.top), b"tmpfs", 0, None) == 0:   # CLONE_NEWNS, MS_REC|MS_PRIVATE
+                    os.mkdir(os.path.join(self.top, "dentro"))
+                    os.chroot(self.top)
+                    os.chdir("/")
+                    os.write(w, b"x")
+                    time.sleep(60)
+            finally:
+                os._exit(1)
+        self.addCleanup(os.waitpid, pid, 0)
+        self.addCleanup(os.kill, pid, 9)
+        os.close(w)
+        self.assertEqual(os.read(r, 1), b"x")
+        fd = zonewalk.open_root(pid)
+        self.addCleanup(os.close, fd)
+        self.assertEqual((os.listdir(fd), os.listdir(self.top)), (["dentro"], []))
+        with mock.patch.object(gate, "_state_path", lambda: os.path.join(self.tmp, "gate.json")):
+            g = gate.Gate({}, mode="prevent")
+        g.fd = g.libc.fanotify_init(gate.FAN_CLASS_CONTENT | gate.FAN_CLOEXEC | gate.FAN_NONBLOCK, os.O_RDONLY)
+        self.assertGreaterEqual(g.fd, 0)
+        self.addCleanup(os.close, g.fd)
+        z = {"kind": "container", "name": "docker:" + BOX[:12], "path": f"/proc/{pid}/root", "upper": "/capas/1",
+             "container": BOX, "pid": pid}
+        with mock.patch.object(gate, "_read", lambda path: f"0::/system.slice/docker-{BOX}.scope\n"):
+            self.assertTrue(g._mark_fs(z, ("fs", "ctr:" + BOX)), g.failed)
+        self.assertEqual((list(g.zones), g.failed), ([os.fstat(fd).st_dev], []))
+        self.assertNotEqual(os.fstat(fd).st_dev, os.stat("/").st_dev)
 
 
 if __name__ == "__main__":
