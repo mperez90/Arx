@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.ai import corpus, decisions  # noqa: E402
-from arx.modules import admins, containers, intrusion, privwatch, procsig, proctable, selfprotect  # noqa: E402
+from arx.modules import admins, containers, intrusion, privwatch, procsig, proctable, provenance, selfprotect  # noqa: E402
 from arx.modules import response as r  # noqa: E402
 from arx.modules.response import actors  # noqa: E402
 import _fakeproc  # noqa: E402
@@ -705,6 +705,17 @@ class TheWholeActor(Base):
             self.assertIsNotNone(r.why_not_whole(a, {}))
         self.host.add(os.getpid(), 1001, 1001, "user.slice/user-1001.slice/session-4.scope")
         self.assertIsNotNone(r.why_not_whole(a, {}))                                           # Arx corre ahí
+
+    def test_the_sessions_of_an_account_and_what_hangs_from_them(self):
+        top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, top, True)
+        for d, pid in (("user-1001.slice/session-3.scope", 80), ("user-1001.slice/user@1001.service/app.slice/x.service", 81),
+                       ("user-1002.slice/session-4.scope", 82)):
+            os.makedirs(os.path.join(top, "user.slice", d))
+            with open(os.path.join(top, "user.slice", d, "cgroup.procs"), "w", encoding="ascii") as f:
+                f.write(f"{pid}\n")
+        with mock.patch.object(actors.freezer, "CGROUP_FS", top), mock.patch.object(provenance, "system_root", lambda: ""):
+            self.assertEqual((actors._slice_pids(1001), actors._slice_pids(1003)), ([80, 81], []))
 
     def test_who_is_inside_the_slice_of_an_account(self):
         """Root, o quien administra (o no se sabe), con su propia entrada en esa porción: hay un operador dentro."""

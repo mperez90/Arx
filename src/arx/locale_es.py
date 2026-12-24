@@ -4235,6 +4235,8 @@ ES = {
         '⚠ gate: una decisión se atascó; se sueltan todos los exec pendientes y se reinicia',
     'Arx could not decide about it ({what})':
         'Arx no pudo decidir sobre ello ({what})',
+    'while that lasts it stays blocked; if it has to run in the meantime: sudo arx gate observe':
+        'mientras dure, sigue bloqueado; si tiene que correr entretanto: sudo arx gate observe',
     '  ⚠ not looked at {n} directories (the first: {path}, {why})':
         '  ⚠ sin mirar    {n} directorios (el primero: {path}, {why})',
     'blocked before it ran, because Arx could not decide about it: {who} tried to run {path}':

@@ -5269,6 +5269,7 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             detail = tr("blocked before it ran, because Arx could not decide about it: {who} tried to run {path}", who=actor,
                         path=printable(path))
             kind, sev = "gate_denied", "high"
+            e = {**e, "why": _why_told([e])}
         elif action == "denied":
             detail = tr("blocked before it ran: {who} tried to run {path}", who=actor, path=printable(path))
             kind, sev = "gate_denied", "high"
@@ -5286,6 +5287,13 @@ def findings(events: list[dict] | None = None) -> list[dict]:
     return list(groups.values()) + [_storm_finding(group, rows) for group, rows in storms.items()]
 
 
+def _why_told(rows: list[dict]) -> str:
+    """De lo que no se supo decidir: qué no se pudo saber, y qué hacer mientras tanto."""
+    whys = sorted({str(e.get("why") or "") for e in rows if (e.get("who") or {}).get("rule") == "unknown"} - {""})
+    return " · ".join([*whys[:3], tr("while that lasts it stays blocked; if it has to run in the meantime: "
+                                     "sudo arx gate observe")]) if whys else ""
+
+
 def _storm_finding(group: str, rows: list[dict]) -> dict:
     """Lo que uno solo (o varias cuentas de usuario) siguió intentando después de AVALANCHE: un aviso, con quiénes son."""
     from arx.redact import printable
@@ -5293,7 +5301,9 @@ def _storm_finding(group: str, rows: list[dict]) -> dict:
     shapes = sorted({shape(str(e.get("path") or "?")) for e in rows})
     sample = ", ".join(printable(p) for p in shapes[:3])
     out = {"kind": "gate_denied", "sev": "high",
-           "why": tr("the gate goes on blocking them: one alone, or several ordinary accounts, never sends it back to observing"),
+           "why": " · ".join(filter(None, (
+               tr("the gate goes on blocking them: one alone, or several ordinary accounts, never sends it back to observing"),
+               _why_told(rows)))),
            "target": {"path": str(rows[-1].get("path") or "?"), "pid": rows[-1].get("pid"),
                       "count": sum(int(e.get("count") or 1) for e in rows), "sample": shapes[:10]}}
     if group == "accounts" and len(uids) > 1:

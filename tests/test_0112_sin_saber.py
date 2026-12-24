@@ -388,6 +388,26 @@ class ItCountsLikeTheOthers(Base):
         self.assertEqual(list(gate_cli._observed_habits()), [(WEB, "/tmp/costumbre")])
 
 
+class ItSaysWhatFailedAndWhatToDo(Base):
+    TODO = " · mientras dure, sigue bloqueado; si tiene que correr entretanto: sudo arx gate observe"
+
+    def row(self, path, rule="unknown", why="Arx no pudo decidir sobre ello (cgroup)", **more):
+        return {"at": 1.0, "action": "denied", "path": path, "pid": 7, "why": why,
+                "who": {"kind": "unknown", "cgroup": "", "group": "web.service", **({"rule": rule} if rule else {})}, **more}
+
+    def test_one_by_one(self):
+        known = self.row("/tmp/b", rule=None, why="un sitio escribible")
+        self.assertEqual([f["why"] for f in gate.findings([self.row("/tmp/a"), known])],
+                         ["Arx no pudo decidir sobre ello (cgroup)" + self.TODO, "un sitio escribible"])
+
+    def test_and_together(self):
+        rows = [self.row(f"/tmp/{i}", storm="?") for i in range(3)] + [self.row("/tmp/x", rule=None, why="otra", storm="?")]
+        why, = (f["why"] for f in gate.findings(rows))
+        self.assertTrue(why.endswith("a observar · Arx no pudo decidir sobre ello (cgroup)" + self.TODO), why)
+        why, = (f["why"] for f in gate.findings(rows[3:]))
+        self.assertTrue(why.endswith("a observar"), why)
+
+
 class AHealthyServiceAndASlowGate(SlowReads, Base):
     """Un servicio que hace lo de siempre arranca aunque el gate vaya lento: ni se niega, ni cuenta, ni se avisa."""
 
