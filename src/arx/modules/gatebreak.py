@@ -13,6 +13,10 @@ Entonces esos servicios, y los que cumplan lo mismo después, corren mirados y n
 resto del servidor sigue igual. Uno que alguien creó o cambió en la última hora, y no su paquete, sigue negado. Al acabar
 el gate vuelve a impedir solo, y lo dice. Un hash maligno no corre nunca.
 
+Si lo acaba una persona (`arx gate prevent`), esos servicios no se vuelven a mirar solos ni cuentan para otra vez mientras se
+les siga negando, y hasta SHUT_S después de la última: lo que decidió una persona no lo cambia el gate. Lo que necesiten se
+permite con `arx gate allow`.
+
 Un gate que se reinicia a mitad empieza impidiendo. Lo que guardó el de antes en su estado sellado, y es de este arranque del
 sistema, solo dice por quién volver a preguntar: cada unidad sigue mirada cuando el guardián contesta por ella.
 
@@ -40,6 +44,9 @@ RAN_MAX = 40              # lo que corrió estando mirado, para decirlo al acaba
 TOUCHED_S = 3600          # una unidad creada o cambiada hace menos
 TX_BEFORE_S = 3600        # la transacción de paquetes que pudo provocarlo
 ACCOUNT_UID_MIN = 1000
+SHUT_S = 7 * 86400.0      # cuánto sin que se le niegue nada para volver a contar con lo que una persona mandó impedir
+SHUT_MAX = 256
+DAY_S = 86400.0
 
 
 def group_of(unit: str | None, uid, owner) -> str | None:
@@ -67,16 +74,32 @@ class Breaks:
         self._inbox: dict | None = None
         self._want, self._asked = False, -ASK_AGAIN_S
         self._back: list[str] = []               # las que miraba el gate de antes, hasta que el guardián conteste por ellas
+        self._closed = False                     # lo acabó una persona
         d = st if isinstance(st, dict) else {}
+        self._shut = self._still_shut(d.get("shut"))     # unidad → (monotónico) la última vez que se le negó algo
         units = d.get("units")
         at = d.get("at") if isinstance(d.get("at"), (int, float)) else 0.0
-        if isinstance(units, list) and units and not (isinstance(asked, (int, float)) and asked > at):
+        if isinstance(units, list) and units:
             known = [float(x) for x in (d.get("done"), obstime.elapsed(d.get("mark")))
                      if isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0]
             self._from, self.at = time.monotonic() - max(known, default=EASE_S), at
             self._back = [str(u) for u in units[:ASK_MAX * 4]]
             self.ran = {(str(r[0]), str(r[1])): int(r[2]) for r in (d.get("ran") or [])[:RAN_MAX]
                         if isinstance(r, list) and len(r) == 3 and type(r[2]) is int}
+            if isinstance(asked, (int, float)):
+                self.close(asked)
+
+    @staticmethod
+    def _still_shut(rows) -> dict[str, float]:
+        """Lo que una persona mandó impedir, de donde lo dejó el gate de antes: [unidad, segundos desde la última vez, marca]. Lo
+        que ha pasado es lo que más diga; si no lo dice nada, no ha pasado nada."""
+        now, out = time.monotonic(), {}
+        for row in (rows if isinstance(rows, list) else [])[:SHUT_MAX]:
+            if isinstance(row, list) and len(row) == 3:
+                known = [float(x) for x in (row[1], obstime.elapsed(row[2]))
+                         if isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0]
+                out[str(row[0])] = now - max(known, default=0.0)
+        return out
 
     # ── lo que lee quien decide: fanotify (`lets`) y el mapa del núcleo (`units`) ──
     def units(self) -> frozenset[str]:
@@ -92,9 +115,14 @@ class Breaks:
         group = group_of(unit, uid, owner)
         if group is None:
             return False
+        name = unitpath.label(unit)
+        if (last := self._shut.get(name)) is not None:
+            if now - last < SHUT_S:
+                self._shut[name] = now           # sigue haciendo falta, y sigue siendo lo que decidió una persona
+                return False
+            self._shut = {u: at for u, at in self._shut.items() if u != name}
         row = self.seen.pop(group, None) or {"n": 0, "units": {}}
         row["at"], row["n"] = now, row["n"] + n
-        name = unitpath.label(unit)
         row["units"].pop(name, None)
         row["units"][name] = now
         while len(row["units"]) > EACH_MAX:
@@ -133,8 +161,10 @@ class Breaks:
             said, self._inbox = self._inbox, None
         out = []
         if self._from is not None and now - self._from >= EASE_S:
-            out.append({"action": "break_over", "units": self._all(), "ran": self._ran()})
-            self._from, self._eased, self._back, self.ran = None, {}, [], {}
+            out.append({"action": "break_over", "units": self._all(), "ran": self._ran(), **({"asked": True} if self._closed else {})})
+            if self._closed:
+                self._shut = dict([*self._shut.items(), *((u, now) for u in self._all())][-SHUT_MAX:])
+            self._from, self._eased, self._back, self.ran, self._closed = None, {}, [], {}, False
             self.seen.clear()
             self._want = False
             return out
@@ -186,9 +216,10 @@ class Breaks:
                  "until": round(self.until(now))}]
 
     def close(self, asked: float) -> None:
-        """A esa hora una persona pidió impedir: si fue después de empezar, se acaba ya."""
+        """A esa hora una persona pidió impedir: si fue después de empezar, se acaba ya, y esos servicios no se vuelven a mirar
+        solos."""
         if self._from is not None and asked > self.at:
-            self._from = time.monotonic() - EASE_S
+            self._from, self._closed = time.monotonic() - EASE_S, True
 
     def until(self, now: float | None = None) -> float:
         return time.time() + max(0.0, EASE_S - (self._age(now) or 0.0))
@@ -200,18 +231,22 @@ class Breaks:
         return sorted({*self._eased, *self._back})
 
     def stamp(self) -> tuple:
-        """Cuándo hay algo que guardar (lo que va de la hora lo mide el reloj del estado del gate)."""
-        return self._from is not None, tuple(self._all()), tuple(sorted(self.units())), len(self.ran)
+        """Cuándo hay algo que guardar (lo que va de la hora lo mide el reloj del estado del gate; de lo que una persona mandó
+        impedir, la última vez que se negó, como mucho una vez al día)."""
+        return self._from is not None, tuple(self._all()), tuple(sorted(self.units())), len(self.ran), \
+            tuple(sorted((u, at // DAY_S) for u, at in self._shut.items()))
 
     def _age(self, now: float | None = None) -> float | None:
         return None if self._from is None else (time.monotonic() if now is None else now) - self._from
 
     def dump(self) -> dict:
-        """Para el estado sellado del gate: uno que se reinicia a mitad sabe por quién volver a preguntar."""
-        age = self._age()
+        """Para el estado sellado del gate: uno que se reinicia a mitad sabe por quién volver a preguntar, y lo que una persona
+        mandó impedir."""
+        age, now = self._age(), time.monotonic()
+        shut = {"shut": [[u, round(now - at), obstime.mark(at - now)] for u, at in self._shut.items()]} if self._shut else {}
         if age is None:
-            return {}
-        return {"units": self._all(), "at": self.at, "done": round(age), "mark": obstime.mark(-age), "ran": self._ran()}
+            return shut
+        return {"units": self._all(), "at": self.at, "done": round(age), "mark": obstime.mark(-age), "ran": self._ran(), **shut}
 
     def shown(self) -> dict:
         """Para `arx gate status`: a quién mira ahora y hasta cuándo. De aquí no se vuelve a leer para decidir."""
@@ -320,10 +355,12 @@ def finding(e: dict) -> dict | None:
     if e.get("action") == "break_over":
         ran = [r for r in e.get("ran") or [] if isinstance(r, list) and len(r) == 3]
         what = _some([f"{r[0]} → {r[1]}" for r in ran], 4)
-        return {**out, "sev": "high" if ran else "low", "fp_key": "gate|break|over|" + ",".join(units)[:300],
-                "detail": tr("the gate prevents again for {units}: from now on it denies what they ran meanwhile ({what})",
-                             units=_some(units), what=what) if ran else
-                tr("the gate prevents again for {units}: they ran nothing from writable places meanwhile", units=_some(units)),
+        detail = tr("the gate prevents again for {units}: from now on it denies what they ran meanwhile ({what})",
+                    units=_some(units), what=what) if ran else \
+            tr("the gate prevents again for {units}: they ran nothing from writable places meanwhile", units=_some(units))
+        if e.get("asked") is True:
+            detail += tr(" · you asked for it, so it will not go back to only watching them by itself")
+        return {**out, "sev": "high" if ran else "low", "fp_key": "gate|break|over|" + ",".join(units)[:300], "detail": detail,
                 "why": tr("if they need it, allow it: arx gate allow <path> --unit <unit>")}
     at = time.strftime("%H:%M", time.gmtime(float(e.get("until") or time.time())))
     touched, held = [str(u) for u in e.get("touched") or []], [str(u) for u in e.get("held") or []]

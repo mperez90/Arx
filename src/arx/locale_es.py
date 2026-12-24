@@ -4550,6 +4550,8 @@ ES = {
         'el gate vuelve a impedir para {units}: desde ahora niega lo que ejecutaron mientras tanto ({what})',
     'the gate prevents again for {units}: they ran nothing from writable places meanwhile':
         'el gate vuelve a impedir para {units}: mientras tanto no ejecutaron nada desde sitios escribibles',
+    ' · you asked for it, so it will not go back to only watching them by itself':
+        ' · lo pediste tú, así que no volverá por su cuenta a solo mirarlos',
     'if they need it, allow it: arx gate allow <path> --unit <unit>':
         'si lo necesitan, permítelo: arx gate allow <ruta> --unit <unidad>',
     '{who} ran {path}: the gate watches it for now, instead of stopping it':

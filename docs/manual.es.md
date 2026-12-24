@@ -3513,8 +3513,9 @@ que acababan de cambiar. Un servicio cuya unidad creó o cambió alguien en la �
 y hace crítico el hallazgo. Al acabar la hora el gate vuelve a impedir solo y te dice qué corrió mientras tanto, para que
 permitas lo que necesiten para siempre (`sudo arx gate allow <ruta> --unit <unidad>`). Un gate que se reinicia mientras
 tanto impide hasta que el guardián vuelve a decir de quién es cada uno de esos servicios; tras reiniciar el servidor,
-impide sin más. `sudo arx gate` enseña los servicios que ahora solo mira, y `sudo arx gate prevent` lo acaba en el acto.
-Un hash malicioso conocido no corre nunca, tampoco entonces.
+impide sin más. `sudo arx gate` enseña los servicios que ahora solo mira, y `sudo arx gate prevent` lo acaba en el acto:
+el gate no vuelve por su cuenta a solo mirar esos servicios hasta que pasa una semana sin que se les deniegue nada. Un
+hash malicioso conocido no corre nunca, tampoco entonces.
 
 Por qué no puede colgar tu servidor: **nunca marca binarios del sistema** (un exec de `/usr/bin` nunca espera a Arx,
 pase lo que pase con el gate); corre **sin tope de CPU** y con el peso más alto; y systemd lo vigila

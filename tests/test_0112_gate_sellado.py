@@ -378,9 +378,15 @@ class AfterARestart(Base):
 
     def test_a_person_who_asked_to_prevent_meanwhile(self):
         self.opened(self.start())
-        for asked, still in ((time.time() - HOUR, True), (time.time() + 5, False)):
+        for asked, then in ((time.time() - HOUR, "break_ask"), (time.time() + 5, "break_over")):
             config.write_json(gate._state_path(), {"prevent_asked": asked})
-            self.assertEqual(bool(self.start().breaks.settle()), still)
+            g = self.start()
+            self.assertEqual(g.breaks.settle()[0]["action"], then)
+        self.assertTrue(g.keep_loose())
+        g = self.start()                             # y el siguiente tampoco los vuelve a mirar solo
+        for u in UNITS[:4]:
+            self.assertFalse(g.breaks.note(gatebreak.time.monotonic(), "system.slice/" + u, 0, 0))
+        self.assertEqual(g.breaks.settle(), [])
 
     def test_what_it_says(self):
         e = {"action": "break_back", "units": UNITS[:2], "held": [], "touched": [], "until": 0}

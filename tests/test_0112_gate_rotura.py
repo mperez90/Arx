@@ -188,7 +188,73 @@ class TheRule(Base):
         b.close(b.at - 1)                                # lo pidió antes de que empezara
         self.assertTrue(b.units())
         b.close(b.at + 1)
-        self.assertEqual((b.units(), b.settle()[0]["action"]), (frozenset(), "break_over"))
+        self.assertEqual(b.units(), frozenset())
+        (e,) = b.settle()
+        self.assertEqual((e["action"], e["asked"]), ("break_over", True))
+        self.assertIn("lo pediste tú", gatebreak.finding(e)["detail"])
+        self.assertNotIn("lo pediste tú", gatebreak.finding({**e, "asked": False})["detail"])
+
+    def closed(self):
+        """La mirada, acabada por una persona."""
+        b, _ = self.opened()
+        b.close(b.at + 1)
+        self.assertEqual([e["action"] for e in b.settle()], ["break_over"])
+        self.t = time.monotonic()
+        return b
+
+    def refused(self, b, at, units=UNITS[:4]):
+        """A quién se le niega entonces, ¿cuenta?; y qué hace el gate."""
+        got = {b.note(self.t + at, "system.slice/" + u, 0, 0) for u in units}
+        return got, [e["action"] for e in b.settle(self.t + at)]
+
+    def test_what_a_person_ended_is_not_watched_again_by_itself(self):
+        b = self.closed()
+        week = int(gatebreak.SHUT_S)
+        for at in (10, 60, week - 10, 2 * week - 20):                      # mientras les siga haciendo falta
+            self.assertEqual(self.refused(b, at), ({False}, []), at)
+        self.assertEqual(self.refused(b, 2 * week, UNITS[4:7]), ({True}, []))       # ni suman para otros
+        self.assertEqual(self.refused(b, 2 * week, UNITS[7:]), ({True}, ["break_ask"]))
+        b.told({u: CLEAN for u in UNITS[4:]})
+        self.assertEqual(b.settle(self.t + 2 * week + 1)[0]["units"], UNITS[4:])
+        self.assertEqual(b.units() & set(UNITS[:4]), set())
+        self.assertEqual(self.refused(b, 3 * week, UNITS[:4])[0], {True})      # una semana entera sin nada
+
+    def test_what_ended_by_itself_counts_again(self):
+        b, _ = self.opened()
+        self.assertEqual(b.settle(self.t + 1 + gatebreak.EASE_S)[0].get("asked"), None)
+        self.assertEqual(self.refused(b, gatebreak.EASE_S + 10), ({True}, ["break_ask"]))
+
+    def test_a_restart_does_not_forget_what_a_person_ended(self):
+        b = self.closed()
+        kept = config.json.loads(config.json.dumps(b.dump()))
+        self.assertEqual((set(kept), [r[0] for r in kept["shut"]]), ({"shut"}, UNITS[:4]))
+        new = gatebreak.Breaks(kept)
+        self.t = time.monotonic()
+        self.assertEqual(self.refused(new, 0), ({False}, []))
+        self.assertEqual(self.refused(new, gatebreak.SHUT_S - 10), ({False}, []))
+        for done, mark, counts in ((gatebreak.SHUT_S + 1, None, True), (0, gatebreak.SHUT_S + 1, True), (0, 60.0, False),
+                                   (None, None, False), (True, None, False), (-5, None, False)):
+            with mock.patch.object(obstime, "elapsed", lambda m: mark):
+                new = gatebreak.Breaks({"shut": [["s0.service", done, {}]]})
+            self.assertEqual(new.note(self.t, "system.slice/s0.service", 0, 0), counts, (done, mark))
+        for bad in (None, "x", [None, ["a"], 3], {"a": 1}):
+            self.assertEqual(gatebreak.Breaks({"shut": bad}).dump(), {})
+        many = gatebreak.Breaks({"shut": [[f"u{i}.service", 0, None] for i in range(2 * gatebreak.SHUT_MAX)]})
+        self.assertEqual(len(many.dump()["shut"]), gatebreak.SHUT_MAX)
+
+    def test_it_is_saved_when_it_changes_and_at_most_once_a_day_after(self):
+        b, _ = self.opened()
+        b.close(b.at + 1)
+        before = b.stamp()
+        b.settle()
+        first = b.stamp()
+        self.assertNotEqual(before[4:], first[4:])
+        self.t = time.monotonic()
+        day = self.t // gatebreak.DAY_S * gatebreak.DAY_S - self.t     # donde empieza ese día
+        b.note(self.t + day + gatebreak.DAY_S - 1, "s0.service", 0, 0)
+        self.assertEqual(b.stamp(), first)
+        b.note(self.t + day + gatebreak.DAY_S, "s0.service", 0, 0)
+        self.assertNotEqual(b.stamp(), first)
 
     def test_a_restart_knows_where_it_was(self):
         """Lo que guarda y lo que toma el siguiente, que pregunta otra vez antes de mirar a nadie (test_0112_gate_sellado)."""
@@ -204,7 +270,7 @@ class TheRule(Base):
         self.assertEqual(goes_on(kept), (["break_ask"], UNITS[:4]))
         self.assertEqual(gatebreak.Breaks(kept).ran, b.ran)
         self.assertEqual(gatebreak.Breaks(kept).dump()["units"], UNITS[:4])
-        self.assertEqual(goes_on(kept, asked=b.at + 1), ([], []))
+        self.assertEqual(goes_on(kept, asked=b.at + 1), (["break_over"], UNITS[:4]))    # una persona pidió impedir entretanto
         self.assertEqual(goes_on(kept, asked=b.at - 1), (["break_ask"], UNITS[:4]))
         over = (["break_over"], UNITS[:4])
         self.assertEqual(goes_on({**kept, "done": gatebreak.EASE_S + 1}), over)
@@ -275,6 +341,14 @@ class TheGate(Base):
         self.assertFalse(self.exec_as(g, UNITS[0], 0, 1001))
         self.assertFalse(self.exec_as(g, UNITS[0], 0, 0, rule="hash"))
         self.assertEqual(g.breaks.ran, {("s0.service", "/tmp/x"): 1})
+        g.breaks.close(g.breaks.at + 1)                                        # `arx gate prevent`
+        g.break_poll()
+        self.assertEqual((g.queue[-1]["action"], g.queue[-1]["asked"]), ("break_over", True))
+        for u in UNITS[:4] * 3:
+            self.assertFalse(self.exec_as(g, u, 0, 0))
+        n = len(g.queue)
+        g.break_poll()
+        self.assertEqual((len(g.queue), g.breaks.units()), (n, frozenset()))   # ni pregunta ni vuelve a mirarlos
 
     def test_the_kernel_and_fanotify_read_the_same_list(self):
         """Para cada servicio y momento: el mapa del núcleo no lo lleva si y solo si fanotify lo deja correr."""
