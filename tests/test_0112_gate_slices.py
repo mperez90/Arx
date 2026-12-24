@@ -519,13 +519,16 @@ class Learning(Base):
         self.state(8, habits=[[WEB, "/dev/shm/x"], [API, "/srv/app/x"]])
         g = self.gate()
         g.zones = {1: {"fs": "tmpfs", "kind": "tmpfs", "path": "/dev/shm"}, 2: {"kind": "dir", "path": "/srv/app"}}
+        g.tops = []
         g.cfg = {"gate": {"mode": "prevent", "backend": "bpf-lsm"}}
         g.bpf, asked = mock.Mock(), []
         with mock.patch.object(unitpath, "running", lambda root, levels: [(WEB, "app.service"), (API, "api.service")]), \
                 mock.patch.object(gate, "service_cgroups", lambda skip=None, root=None: asked.append(skip) or {}), \
                 mock.patch.object(g, "_kernel_users", lambda: []), mock.patch.object(g, "_bpf_pin", lambda: None):
             g.bpf_sync()
-        self.assertEqual(asked, [{WEB}])
+            g.tops = ["/srv/app"]                               # y las carpetas que el núcleo decide por su raíz
+            g.bpf_sync()
+        self.assertEqual(asked, [{WEB}, {WEB, API}])
 
     def event(self, action="pending", cgroup=WEB, path=None, **kw):
         unit = cgroup.rsplit("/", 1)[-1]

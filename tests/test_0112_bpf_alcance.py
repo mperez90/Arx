@@ -223,7 +223,15 @@ def sweep() -> tuple[list, list]:
     # bpflsm
     off, m = AnyOff(), AnyFds()
     run("gate tmpfs", lambda: bpflsm.program(off, 3, 4, 5))
-    run("gate tmpfs, por cuenta", lambda: bpflsm.program(off, 3, 4, 5, 6, 7))
+    run("gate tmpfs, por cuenta", lambda: bpflsm.program(off, 3, 4, 5, 6, by_fd=7))
+    btrfs = {"btrfs_vfs_inode": 64, "btrfs_root": 8, "btrfs_anon_dev": 16}
+    known = {k: 8 for k in ("file", "f_inode", "i_sb", "i_ino", "i_uid", "s_magic", "s_dev")}
+    known["walk"] = {"f_path": 16, "path_dentry": 8, "d_parent": 24, "d_inode": 48}
+    for loop in (True, False):
+        for bt in (None, btrfs):
+            for by in (None, 7):
+                run(f"gate, por carpeta loop={loop} btrfs={bt is not None} por cuenta={by is not None}",
+                    lambda lo=loop, b_=bt, y=by: bpflsm.program({**known, "btrfs": b_}, 3, 4, 5, 6, 8, 9, 10, loop=lo, by_fd=y))
     for build in (bpflsm.cgfile_program, bpflsm.mkdir_program, bpflsm.setattr_program):
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
     for arg in (0, 1):

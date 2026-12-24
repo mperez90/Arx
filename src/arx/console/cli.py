@@ -268,7 +268,7 @@ def _consoles(cfg: dict) -> list[dict]:
 
 def _actions(args) -> int:
     from arx.modules import response
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     cons = _consoles(cfg)
     if not cons:
         print(tr("This server is not paired with any console (arx witness add …, with the code from the console)."))

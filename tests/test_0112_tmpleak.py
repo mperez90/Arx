@@ -1381,6 +1381,52 @@ class TheFakeProcIsolation(unittest.TestCase):
         self.addCleanup(child.kill)
         self.assertFalse(_fakeproc._gone(f"/proc/{child.pid}/stat"))
 
+    def test_a_test_whose_made_up_pid_is_this_process_runs_in_another(self):
+        """Con el pid inventado igual al de este proceso: lo que cuenta es lo que da en otro (pasa, falla o se salta)."""
+        import importlib
+        import tempfile
+        import _fakeproc
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        name = f"prueba_en_otro_{os.getpid()}"
+        with open(os.path.join(d.name, name + ".py"), "w", encoding="utf-8") as f:
+            f.write(f"""import os, unittest
+import _fakeproc
+ran = []
+
+@_fakeproc.isolated
+class T(unittest.TestCase):
+    def setUp(self):
+        ran.append(self._testMethodName)
+    def test_pasa(self):
+        self.assertNotEqual(os.getpid(), {os.getpid()})
+    def test_falla(self):
+        self.assertEqual({os.getpid()}, "aquí no")
+    def test_se_salta(self):
+        self.assertTrue({os.getpid()})
+        self.skipTest("su motivo")
+    def test_sin_pids(self):
+        pass
+""")
+        sys.path.insert(0, d.name)
+        self.addCleanup(sys.path.remove, d.name)
+        mod = importlib.import_module(name)
+        self.addCleanup(sys.modules.pop, name, None)
+        got = {}
+        for t in ("test_pasa", "test_falla", "test_se_salta", "test_sin_pids"):
+            r = unittest.TestResult()
+            mod.T(t).run(r)
+            got[t] = (len(r.failures), len(r.errors), [w for _t, w in r.skipped])
+            if r.failures:
+                self.assertIn("aquí no", r.failures[0][1])
+        self.assertEqual(got, {"test_pasa": (0, 0, []), "test_falla": (1, 0, []), "test_se_salta": (0, 0, ["su motivo"]),
+                               "test_sin_pids": (0, 0, [])})
+        self.assertEqual(mod.ran, ["test_sin_pids"])         # de las otras, aquí no corrió ni su setUp
+        with mock.patch.dict(os.environ, {_fakeproc.ELSEWHERE: str(_fakeproc.ELSEWHERE_MAX)}):
+            r = unittest.TestResult()
+            mod.T("test_pasa").run(r)
+        self.assertEqual(len(r.failures), 1)                 # no pasa de un proceso a otro sin fin
+
     def test_inside_an_isolated_test_a_made_up_pid_has_no_proc(self):
         import _fakeproc
         _fakeproc.isolate(self)

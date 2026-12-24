@@ -467,7 +467,7 @@ class InTheKernel(unittest.TestCase):
         for uid, owner, ino in whos:
             vm.uid = uid
             vm.mem[0x4000 + 4], vm.mem[0x4000 + 64] = owner, ino
-            self.assertEqual(vm.run(bpflsm.program(off, 3, 4, 5, 6, 7), ctx), -bpflsm.EPERM if beat else 0)
+            self.assertEqual(vm.run(bpflsm.program(off, 3, 4, 5, 6, by_fd=7), ctx), -bpflsm.EPERM if beat else 0)
         read = {k: tuple(vm.mem[a + i] for i in (0, 8, 16)) for k, a in vm.maps[7]["d"].items()}
         total = {k: vm.mem[a] for k, a in vm.maps[4]["d"].items()}
         return read, total
@@ -479,8 +479,8 @@ class InTheKernel(unittest.TestCase):
         self.assertEqual(self.run_as((33, 0, 1), beat=False), ({}, {}))
 
     def test_every_instruction_is_reached(self):
-        self.assertTrue(reachable(bpflsm.program({**OFF, "i_uid": 4}, 3, 4, 5, 6, 7)))
-        self.assertLess(len(bpflsm.program({**OFF, "i_uid": 4}, 3, 4, 5, 6, 7)) // 8, 120)
+        self.assertTrue(reachable(bpflsm.program({**OFF, "i_uid": 4}, 3, 4, 5, 6, by_fd=7)))
+        self.assertLess(len(bpflsm.program({**OFF, "i_uid": 4}, 3, 4, 5, 6, by_fd=7)) // 8, 120)
 
     def test_both_maps_together(self):
         cg = struct.pack("<Q", 7)
