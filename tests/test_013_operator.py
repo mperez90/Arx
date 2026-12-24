@@ -181,7 +181,8 @@ class TheAlertCarriesContain(unittest.TestCase):
         self.assertEqual(self._offers("account_new_powerful", outcome={"pending_id": "p1"})[:2],
                          ["contain", "authorize"])   # the first thing one wants
         self.assertNotIn("contain", self._offers("account_new_powerful", sev="low"))
-        self.assertEqual(self._offers("work_window_opened", sev="med")[0], "contain")
+        self.assertEqual(self._offers("work_window_opened", sev="med", window="ab12cd34")[:2], ["contain", "work_close"])
+        self.assertNotIn("work_close", self._offers("account_new_powerful", window="ab12cd34"))
         self.assertNotIn("contain", self._offers("account_new", sev="low"))
         self.assertNotIn("contain", self._offers("port_scan"))
 
@@ -202,6 +203,35 @@ class TheAlertCarriesContain(unittest.TestCase):
         self.assertEqual(t.call_args[0][:3], ("bob", "button", "telegram:sec"))
 
 
+class TheCloseButton(unittest.TestCase):
+    def test_it_hardens_so_no_code_and_the_gate_closes_it_for_the_guardian(self):
+        from arx.modules import actions
+        entry = {"action": "work_close", "ref": "ab12cd34"}
+        self.assertFalse(actions.needs_code(entry))
+        self.assertEqual(actions.perm_for(entry), "operate")
+        with mock.patch.object(actions, "peek", return_value=dict(entry)), \
+                mock.patch.object(actions, "_take", return_value=dict(entry)), \
+                mock.patch("arx.modules.response.record"), \
+                mock.patch.object(selfprotect, "ask_gate", return_value={"ok": True}) as g:
+            ok, msg = actions.execute("tok", "telegram:sec")
+        self.assertTrue(ok)
+        self.assertIn("ab12cd34 cerrada", msg)
+        self.assertEqual(g.call_args[0][0], {"op": "work_close", "id": "ab12cd34", "by": "telegram:sec"})
+
+    def test_only_the_guardian_and_only_a_named_window(self):
+        k = _keeper()
+        with mock.patch.object(selfprotect, "_session_of", return_value=None):
+            for pid, req, closed in ((500, {"id": "w1", "by": "telegram:sec"}, False),
+                                     (400, {"by": "telegram:sec"}, False),
+                                     (400, {"id": "w1", "by": "telegram:sec <b>"}, True)):
+                k.windows = [{"kind": "work", "id": "w1", "account": "ana", "loginuid": 1001, "ses": 7,
+                              "since": time.time(), "until": time.time() + 600, "closed_by": None}]
+                with mock.patch.object(selfprotect, "is_service", side_effect=lambda p: p == 400):
+                    r = k._work_close(req, pid)
+                self.assertEqual(r["ok"], closed, (pid, req))
+        self.assertEqual(k.windows[0]["closed_by"], "telegram:secb")
+
+
 class WhatSecurityIsTold(unittest.TestCase):
     NOW = 1_800_100_000.0
 
@@ -211,9 +241,16 @@ class WhatSecurityIsTold(unittest.TestCase):
                 "scope": {"units": ["cups.service"], "paths": [], "packages": []}, "closed_by": None, **kw}
 
     def setUp(self):
-        p = mock.patch.object(workwin, "_unix_user", lambda uid: {1001: "ana", 1002: "luis"}.get(uid))
-        p.start()
-        self.addCleanup(p.stop)
+        import shutil
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for p in (mock.patch.object(workwin, "_unix_user", lambda uid: {1001: "ana", 1002: "luis"}.get(uid)),
+                  mock.patch.dict(os.environ, {"ARX_STATE_DIR": d}),
+                  mock.patch.object(workwin, "_session_origin", return_value=None),
+                  mock.patch.object(workwin, "_logins", return_value=[])):
+            p.start()
+            self.addCleanup(p.stop)
         workwin._summaries.clear()
         self.addCleanup(workwin._summaries.clear)
 
@@ -255,7 +292,7 @@ class WhatSecurityIsTold(unittest.TestCase):
         self.assertEqual([f["kind"] for f in fs], ["work_window_closed"])
         text = fs[0]["detail"]
         for want in ("cerrada desde su sesión", "Su sesión hizo 3 acción(es)", "unidades 1", "paquetes 1",
-                     "ficheros sensibles 1", "1 aviso(s) altos", "arx users actions ana"):
+                     "ficheros sensibles 1", "0 de esa sesión, 1 no", "arx users actions ana"):
             self.assertIn(want, text)
         for never in ("/etc/cups", "printer-driver", "cups.service", "/etc/other"):
             self.assertNotIn(never, text)

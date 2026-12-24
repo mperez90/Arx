@@ -13702,4 +13702,70 @@ ES = {
         'Mientras estuvo abierta, Arx dio {n} aviso(s) altos o críticos en el servidor: /hallazgos',
     '{account} ({user}) opened a work window until {until} UTC for: {reason} · scope: {scope}':
         '{account} ({user}) abrió una ventana de trabajo hasta las {until} UTC para: {reason} · alcance: {scope}',
+    "this session's account of the server is yours: from the chat it is never contained by default":
+        'la cuenta del servidor de esta sesión es tuya: desde el chat nunca se contiene por defecto',
+    "✓ {user} (uid {uid}) is {name}'s account on this server: from the chat it is never contained by default.":
+        '✓ {user} (uid {uid}) es la cuenta de {name} en este servidor: desde el chat nunca se contiene por defecto.',
+    '⚠ This terminal is not a login session the kernel can name: log in with your own account of the server and run it again.':
+        '⚠ Esta terminal no es una sesión de login que el núcleo sepa nombrar: entra con tu propia cuenta del servidor y vuelve a lanzarlo.',
+    "telegram: Arx does not know which accounts of this server are {names}'s: containing from the chat would ask which ones are not yours":
+        'telegram: Arx no sabe qué cuentas de este servidor son de {names}: contener desde el chat preguntaría cuáles no son tuyas',
+    'from a session of that person:  sudo arx account bind':
+        'desde una sesión de esa persona:  sudo arx account bind',
+    '✋ Close the window':
+        '✋ Cerrar la ventana',
+    'close the work window {ref}':
+        'cerrar la ventana de trabajo {ref}',
+    '✓ Work window {id} closed. Its summary goes to whoever looks after security.':
+        '✓ Ventana de trabajo {id} cerrada. Su resumen va a quien lleva la seguridad.',
+    'That work window was already closed.':
+        'Esa ventana de trabajo ya estaba cerrada.',
+    'an origin never seen for that person':
+        'un origen nunca visto para esa persona',
+    'an hour with nothing of theirs in 30 days':
+        'una hora sin nada suyo en 30 días',
+    'a place none of their windows came from':
+        'un sitio del que no vino ninguna de sus ventanas',
+    '▸ Work window {id} of {account} · for: {reason}':
+        '▸ Ventana de trabajo {id} de {account} · para: {reason}',
+    '\n  Accept by number:  sudo arx window accept {id} 1,3   ·   all that is proposed in this exact list:  sudo arx window accept {id} --all {w}':
+        '\n  Aceptar por número:  sudo arx window accept {id} 1,3   ·   todo lo propuesto de esta misma lista:  sudo arx window accept {id} --all {w}',
+    'what a window proposes and what was said at once, numbered':
+        'lo que propone una ventana y lo que se avisó al momento, numerado',
+    'accept some of what a window proposes (decide): by number, or all of the list you saw with its witness':
+        'aceptar parte de lo que propone una ventana (decide): por número, o toda la lista que viste con su testigo',
+    'it is that person (decide): the signals of a stolen account were a false alarm':
+        'es esa persona (decide): las señales de cuenta robada eran una falsa alarma',
+    'This needs an Arx account (create the first with:  arx account init <name>).':
+        'Esto necesita una cuenta de Arx (crea la primera con:  arx account init <nombre>).',
+    '✓ Window {id}: it is that person. What it proposes goes into its summary again.':
+        '✓ Ventana {id}: es esa persona. Lo que propone vuelve a ir a su resumen.',
+    'Proposed as acceptable: {n} (nothing is accepted by itself)':
+        'Propuesto como aceptable: {n} (nada se acepta solo)',
+    'Said at once: {b} dangerous, {a} handled as an attack':
+        'Avisado al momento: {b} peligroso(s), {a} tratado(s) como ataque',
+    'High or critical alerts while it was open: {mine} of that session, {other} not':
+        'Avisos altos o críticos mientras estuvo abierta: {mine} de esa sesión, {other} no',
+    'To review and accept, on the server:  sudo arx window review {id}':
+        'Para revisar y aceptar, en el servidor:  sudo arx window review {id}',
+    '  Nothing left to review in it.':
+        '  No queda nada que revisar en ella.',
+    'proposed':
+        'propuesto',
+    'dangerous: only one by one':
+        'peligroso: solo uno a uno',
+    '  Nothing to accept.':
+        '  Nada que aceptar.',
+    'in the work window {id} of {account}':
+        'en la ventana de trabajo {id} de {account}',
+    'Signals when it opened: {s}':
+        'Señales al abrirla: {s}',
+    '⚠ The list changed since you saw it: look at it again (sudo arx window review {id}).':
+        '⚠ La lista cambió desde que la viste: mírala otra vez (sudo arx window review {id}).',
+    '⚠ Give the numbers of  sudo arx window review {id}  (for example 1,3).':
+        '⚠ Da los números de  sudo arx window review {id}  (por ejemplo 1,3).',
+    '{detail}: not something Arx accepts here; it follows its own path (arx findings)':
+        '{detail}: no es algo que Arx acepte aquí; sigue su propio camino (arx findings)',
+    'confirmed by {name}':
+        'confirmado por {name}',
 }

@@ -979,7 +979,14 @@ sudoers solo si sudo sigue funcionando con él, y lo que no se pudo deshacer que
 suma a lo ya contenido; lo que ya estaba parado o pausado sigue así. Cada paso queda en
 el registro de incidentes con quién lo ordenó. Desde Telegram, `/contener deploy` enseña qué tipo de elementos tiene el plan (nunca direcciones, llaves ni rutas) y
 `/contener deploy <código>` aplica lo marcado por defecto, con el código de la cuenta de Arx asociada al chat; los
-detalles, elegir elementos y lo que podría dejarte fuera, solo en el servidor.
+detalles, elegir elementos y lo que podría dejarte fuera, solo en el servidor. Un aviso sobre una cuenta que puede
+hacerse con el servidor (sube de nivel, una cuenta nueva con poder, una ventana de trabajo que se abre) lleva el botón
+**Contener la cuenta**, que pide el mismo código. `/acciones deploy` dice lo que hizo en los últimos 7 días, por tipo.
+
+Las cuentas del servidor que son tuyas nunca se contienen por defecto desde el chat. Arx las aprende de la sesión desde
+la que creas o das de alta tu cuenta de Arx (`arx account init` y `enroll`) y de cada una desde la que autorizas algo;
+desde otra sesión, `sudo arx account bind`. `arx doctor` avisa cuando una cuenta que actúa por Telegram no tiene
+ninguna.
 
 ### 5.1.6 `arx users revert`: deshacer lo que hizo una cuenta
 
@@ -1996,6 +2003,44 @@ el primer `arx protect unlock` pide la palabra anterior una vez.
 **Cuentas y autoprotección.** Las cuentas gobiernan todo lo que se hace con Arx: la terminal, Telegram, la consola,
 `arx remote` y la autoprotección. Con la autoprotección encendida, root no puede parar Arx sin una cuenta, porque el
 proceso de protección comprueba cada cuenta con lo que vio al arrancar.
+
+#### Operadores de sistemas y ventanas de trabajo
+
+Quien hace el trabajo diario de un servidor (cuentas, impresoras, escáneres, programas de gestión, instaladores) tiene
+el rol **operator**: lee y abre su propia ventana de trabajo; nada más, diga lo que diga su registro. Lo crea un admin
+con `sudo arx account invite ana --role operator`, y la persona lo completa con `sudo arx account enroll ana`.
+
+```bash
+sudo arx window open --reason "impresora de recepción" --for 2h --units cups.service   # su cuenta y su código
+sudo arx window list                       # las ventanas abiertas ahora
+sudo arx window close                      # solo endurece
+sudo arx window review ab12cd34            # lo que propone y lo que se avisó al momento, numerado
+sudo arx window accept ab12cd34 1,3        # por número (decide)
+sudo arx window accept ab12cd34 --all 3f…  # todo lo propuesto de la lista exacta que viste (su testigo)
+sudo arx window confirm ab12cd34           # es esa persona (decide)
+```
+
+La ventana es de la sesión que la abrió: su identidad de login y su sesión de auditoría, del núcleo. Otra sesión de la
+misma cuenta, una tarea programada u otro servicio no están dentro. Un motivo, de 5 minutos a 8 horas, y un alcance
+opcional de unidades, rutas y paquetes; Arx, sus cuentas y las puertas del servidor (sudoers, PAM, sshd, llaves,
+passwd) nunca entran en un alcance. Se cierra al vencer, a mano, al abrir otra y al contener la cuenta.
+
+Arx sigue vigilando como siempre, y nada de lo hecho en una ventana se acepta solo:
+
+| Clase | Qué | Qué hace Arx |
+|---|---|---|
+| A · ataque | todo lo que Arx llama ataque, y todo tipo que no esté en esta tabla | lo de siempre, contener incluido |
+| B · peligroso | un servicio que escucha fuera, persistencia nueva, un programa sin paquete que corre como root, set-uid o capacidades, sudoers, PAM, sshd o llaves, una cuenta de nivel Alto o Crítico, el cortafuegos, MAC o sysctl debilitados, un módulo del núcleo nuevo | se avisa al momento a quien lleva la seguridad; el trabajo sigue; queda abierto |
+| C · trabajo | lo demás que hizo la sesión (dentro de su alcance, si lo tiene) | sin aviso suelto: un resumen al cerrar la ventana, como propuesta |
+| D · no es suyo | lo que hizo otra sesión, lo que no se puede atribuir y lo que queda fuera de su alcance | lo de siempre |
+
+A quien lleva la seguridad se le avisa al abrir una ventana (quién, para qué, hasta cuándo, el tamaño de su alcance),
+con dos botones en Telegram: **Contener la cuenta** (con el código de quien lo pulsa) y **Cerrar la ventana**. Un
+origen nunca visto para esa persona, una hora de la semana sin nada suyo en 30 días o un sitio del que no vino ninguna
+de sus ventanas suben ese aviso; mientras nadie confirme que es esa persona (`arx window confirm`), lo que propone la
+ventana también se avisa uno a uno. Al cerrar, el resumen dice cómo se cerró, lo que hizo su sesión por tipo (nunca
+rutas, llaves ni direcciones), lo que propone, lo que se avisó al momento y qué avisos altos de ese rato fueron de esa
+sesión y cuáles no. Lo que no se acepta sigue abierto.
 
 ### 7.13 `arx pause`: una pausa de mantenimiento con final
 
@@ -4548,7 +4593,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx report` | `[--format text\|md\|json\|pdf] [-o <fichero>] [--no-ai]` | lo que Arx encuentra en este servidor, en llano, y lo que está limpio (sección 5.1.2) |
 | `arx users` | `[--all] [--json]`, `explain <cuenta> [--no-ai] [--json]`, `actions [<cuenta>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <dirección>] [-o <fichero>]`, `contain <cuenta> [--apply] [--items id,…] [--accept-lockout] [--yes] [--undo] [--json]`, `revert <cuenta> [--apply] [--items id,…] [--since AAAA-MM-DD] [--yes] [--undo] [--json]` | quién puede entrar o actuar, su nivel de peligro y sus señales (sección 5.1.3); lo que hizo cada cuenta y su plazo (sección 5.1.4); contener una cuenta (sección 5.1.5); revertir lo que hizo (sección 5.1.6) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | el operador IA y lo que decide sobre los pendientes (sección 7.9) |
-| `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin\|operator [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]` | las cuentas de Arx: superadmin, admins, subadmins y operadores de sistemas (sección 7.12) |
+| `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin\|operator [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]`, `bind` | las cuentas de Arx: superadmin, admins, subadmins y operadores de sistemas (sección 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `tree-budget <árbol> <n\|auto>`, `--json` | toda la configuración por consola (sección 7.11) |
 | `arx remote` | `status`, `init`, `add <nombre> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | administrar Arx desde otra terminal por SSH (sección 11.19) |
 | `arx verify-disk` | `[<disco>] [--manifest F] [--make-manifest F] [--json]` | el disco comprobado desde fuera del servidor (sección 11.18) |
@@ -4569,7 +4614,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | vulnerabilidades conocidas: explotadas, expuestas, instalables; una revisión de seguridad con tu modelo (sección 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <árbol>` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |
-| `arx window` | `open --reason "…" [--for 2h] [--units …] [--paths …] [--packages …]`, `close [<id>]`, `list` | la ventana de trabajo de un operador de sistemas: el trabajo diario de una sesión, avisado a quien lleva la seguridad y resumido al cerrarla (sección 7.12) |
+| `arx window` | `open --reason "…" [--for 2h] [--units …] [--paths …] [--packages …]`, `close [<id>]`, `list`, `review <id>`, `accept <id> [1,3 | --all <witness>]`, `confirm <id>` | la ventana de trabajo de un operador de sistemas: el trabajo diario de una sesión, avisado a quien lleva la seguridad y resumido al cerrarla (sección 7.12) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
 | `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <nombre>`, `rm <nombre>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, correo, Prometheus, Wazuh (sección 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | reputación de IP; decisiones de CrowdSec; reportar solo si lo activas (sección 11.13) |

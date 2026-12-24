@@ -7330,6 +7330,13 @@ class Keeper:
             reply = self._work_open(req, pid)
         elif op == "work_close":
             reply = self._work_close(req, pid)
+        elif op == "work_list":   # 0.1.3: the work windows of the last day, without their kernel sessions
+            now_l = time.time()
+            reply = {"ok": True, "windows": [{k: w.get(k) for k in ("id", "account", "since", "until", "reason", "scope",
+                                                                    "closed_by", "confirmed")}
+                                             for w in list(getattr(self, "windows", None) or [])
+                                             if isinstance(w, dict) and w.get("kind") == "work"
+                                             and float(w.get("until") or 0) > now_l - 86400]}
         elif op == "work_confirm" and self.accts.get("accounts"):
             reply = self._work_confirm(req, pid)
         elif op == "lock" and "loginuid" in req:
@@ -9808,6 +9815,8 @@ class Keeper:
                 by = "session"
             elif g and (g["account"] == w.get("account") or g["perm"] == "decide"):
                 by = g["account"]
+            elif wid and req.get("by") and is_service(pid):   # the button in the chat, through the guardian: it hardens
+                by = re.sub(r"[^A-Za-z0-9_.:@-]", "", str(req["by"]))[:80] or "chat"
             if by:
                 self._end_work(w, by, now)
                 done.append(w["id"])

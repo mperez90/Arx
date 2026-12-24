@@ -43,7 +43,7 @@ LOOSEN = {"undo", "normal", "unlock", "recover", "lift", "confirm"}   # confirm:
 AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
                                "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
 ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover", "hold", "permanent", "share",
-           "lift", "pending_undo", "pending_choose", "remote_cancel", "confirm", "contain")
+           "lift", "pending_undo", "pending_choose", "remote_cancel", "confirm", "contain", "work_close")
 # 0.1.3 (F3, decision 4): the alerts about an account that can take a server carry «contain the account», always with
 # the second factor of whoever presses it
 CONTAIN_OFFER = frozenset({"account_level_changed", "account_new_powerful", "work_window_opened"})
@@ -71,7 +71,7 @@ def label(action: str) -> str:
             "share": tr("📣 Ban and warn the network"),
             "lift": tr("↩ Lift the block"), "pending_undo": tr("↩ Undo the AI's decision"),
             "pending_choose": tr("Choose another option"), "remote_cancel": tr("✋ Cancel it"),
-            "contain": tr("🧱 Contain the account")}[action]
+            "contain": tr("🧱 Contain the account"), "work_close": tr("✋ Close the window")}[action]
 
 
 def _blockable_ip(ip) -> str | None:
@@ -145,6 +145,8 @@ def offers(finding: dict, outcome: dict) -> list[dict]:
     if user and finding.get("kind") in CONTAIN_OFFER and finding.get("sev") in ("med", "high", "crit") and \
             (finding.get("kind") != "account_level_changed" or int(t.get("level") or 0) > int(t.get("previous") or 0)):
         out.insert(0, {"action": "contain", "ref": user, **ctx})
+    if finding.get("kind") == "work_window_opened" and t.get("window"):   # closing it only hardens: no code
+        out.insert(1, {"action": "work_close", "ref": str(t["window"]), **ctx})
     if fp and finding.get("sev") in ("high", "crit"):
         out.append({"action": "keep", "ref": fp, "bfp": finding.get("bfp"), **ctx})
     return out
@@ -214,6 +216,7 @@ def describe(entry: dict) -> str:
             "remote_cancel": tr("cancel the remote change {ref}", ref=entry.get("ref")),
             "confirm": tr("confirm what was asked through another channel ({ref})", ref=entry.get("ref")),
             "contain": tr("contain the account {user}", user=entry.get("ref")),
+            "work_close": tr("close the work window {ref}", ref=entry.get("ref")),
             "pending_choose": tr("choose «{opt}» instead", opt=str(entry.get("text") or entry.get("ref")))}.get(
                 entry.get("action"),
                                                                              str(entry.get("action") or "?"))
@@ -299,6 +302,12 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
     if action == "contain":   # 0.1.3: the code was checked by whoever called (needs_code); the default items applied
         from arx.modules import contain
         return True, contain.telegram(ref, "button", by, config.load_config())
+    if action == "work_close":   # 0.1.3: the gate closes it for the guardian (it only hardens)
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "work_close", "id": ref, "by": by}) or {}
+        if r.get("ok"):
+            return True, tr("✓ Work window {id} closed. Its summary goes to whoever looks after security.", id=ref)
+        return False, tr("That work window was already closed.")
     if action == "remote_cancel":   # cancelar endurece: sin código
         from arx.modules import remote
         return remote.cancel(ref, by)

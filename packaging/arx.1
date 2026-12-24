@@ -160,7 +160,7 @@ lists what has waited hours for a person and what the AI decided about it (it ma
 evidence, accept; it never unlocks, lifts or shares), with
 .BR show ", " undo ", " choose " and " run .
 .TP
-.BR "account " [ list | init | invite | enroll | remove | perms | passwd | transfer | accept | claim | veto | recover | reopen | key | channel ]
+.BR "account " [ list | init | invite | enroll | remove | perms | passwd | transfer | accept | claim | veto | recover | reopen | key | channel | bind ]
 Who governs Arx on this server: one superadmin, admins, subadmins with permission groups (read, operate, decide,
 maintain, configure, window) and system operators (read and window). Each account has its own security key, a mandatory authenticator code (TOTP) and 12 recovery
 words (BIP\-39), shown once; with them and root on the server,
@@ -318,7 +318,7 @@ is the module guard: only signed kernel modules (switched on at runtime when not
 the distribution's modules keep loading), none loaded from an interactive session without an account (bpf LSM), and
 Arx's own BPF programs cannot be taken by id.
 .TP
-.BR "window " [ open " \-\-reason " \fItext\fP " [" \-\-for " 2h] [" \-\-units " …] [" \-\-paths " …] [" \-\-packages " …] | close " [" \fIid\fP "] | list ]"
+.BR "window " [ open " \-\-reason " \fItext\fP " [" \-\-for " 2h] [" \-\-units " …] [" \-\-paths " …] [" \-\-packages " …] | close " [" \fIid\fP "] | list | review | accept | confirm ]"
 The work window of a system operator (role operator: read and window, nothing else): the daily work of the
 session that opens it, with its own account and second factor, a reason and 5 minutes to 8 hours. Arx keeps
 watching as always; what is dangerous is said at once to whoever looks after security, and the rest is summed up

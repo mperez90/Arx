@@ -401,6 +401,11 @@ _TAGS = {
         "agent_hijack", "attack_tool", "cryptominer", "fileless_exec", "memory_access", "ptrace_attach",
         "reverse_shell"
     }),
+    # 0.1.3 (decision 7): what can be the work of an operator's window (class C), each with its condition in workwin
+    "window_work": frozenset({
+        "account_level_changed", "account_new", "executables", "listen_ports", "processes", "protected_modified",
+        "services", "unexpected_exec"
+    }),
 }
 
 # tipos que se forman en ejecución (los conjuntos de la base, los eventos de la autoprotección, los de los grupos del

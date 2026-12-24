@@ -958,7 +958,14 @@ still parses with it, and what could not be undone stays for another `--undo`. C
 contained; what was already stopped or paused stays so. Each step stays in the
 incident log with who ordered it. From Telegram, `/contain deploy` shows what kind of items the plan has (never addresses, keys or paths) and
 `/contain deploy <code>` applies the default items, with the code of the Arx account bound to the chat; the details,
-choosing items and what could lock you out are only on the server.
+choosing items and what could lock you out are only on the server. An alert about an account that can take the server
+(its level went up, a new powerful account, a work window opened) carries the button **Contain the account**, which
+asks for the same code. `/actions deploy` says what it did in the last 7 days, by kind.
+
+The accounts of the server that are yours are never contained by default from the chat. Arx learns them from the
+session you create or enroll your Arx account from (`arx account init` and `enroll`) and from each one you authorize
+something from; from another session, `sudo arx account bind`. `arx doctor` says when an account that acts through
+Telegram has none.
 
 ### 5.1.6 `arx users revert`: undo what an account did
 
@@ -1976,6 +1983,45 @@ superadmin hands the word to it once so that it takes the accounts; if that coul
 **Accounts and self-protection.** Accounts govern everything done with Arx: the terminal, Telegram, the console,
 `arx remote` and self-protection. With self-protection on, root cannot stop Arx without an account, because the
 protection process checks each account against what it saw when it started.
+
+#### System operators and work windows
+
+Whoever does the daily work of a server (accounts, printers, scanners, management programs, installers) gets the role
+**operator**: it reads, and it opens its own work window; nothing else, whatever its record says. An admin creates it
+with `sudo arx account invite ana --role operator`, and the person completes it with `sudo arx account enroll ana`.
+
+```bash
+sudo arx window open --reason "printer at the front desk" --for 2h --units cups.service   # its account and its code
+sudo arx window list                       # the windows open now
+sudo arx window close                      # it only hardens
+sudo arx window review ab12cd34            # what it proposes and what was said at once, numbered
+sudo arx window accept ab12cd34 1,3        # by number (decide)
+sudo arx window accept ab12cd34 --all 3f…  # all that is proposed in the exact list you saw (its witness)
+sudo arx window confirm ab12cd34           # it is that person (decide)
+```
+
+The window belongs to the session that opened it: its login identity and its audit session, from the kernel. Another
+session of the same account, a scheduled task or another service are not in it. A reason, 5 minutes to 8 hours, and an
+optional scope of units, paths and packages; Arx, its accounts and the doors into the server (sudoers, PAM, sshd, keys,
+passwd) are never in a scope. It closes when it expires, by hand, when another one is opened and when the account is
+contained.
+
+Arx keeps watching as always, and nothing done in a window is accepted by itself:
+
+| Class | What | What Arx does |
+|---|---|---|
+| A · attack | everything Arx calls an attack, and every kind not in this table | as always, containing included |
+| B · dangerous | a service listening outside, new persistence, a program with no package running as root, set-uid or capabilities, sudoers, PAM, sshd or keys, an account of level High or Critical, the firewall, MAC or sysctl weakened, a new kernel module | said at once to whoever looks after security; the work goes on; it stays open |
+| C · work | the rest that the session did (inside its scope, if it has one) | no separate alert: one summary when the window closes, as a proposal |
+| D · not its own | what another session did, what cannot be placed, and what is outside its scope | as always |
+
+Whoever looks after security is told when a window opens (who, why, until when, the size of its scope), with two
+buttons in Telegram: **Contain the account** (with the code of whoever presses it) and **Close the window**. An origin
+never seen for that person, an hour of the week with nothing of theirs in 30 days, or a place none of their windows came
+from raise that alert; until someone confirms it is that person (`arx window confirm`), what the window proposes is said
+one by one too. When it closes, the summary says how it closed, what its session did by kind (never paths, keys or
+addresses), what it proposes, what was said at once, and which high alerts of that time were that session's and which
+were not. What is not accepted stays open.
 
 ### 7.13 `arx pause`: a maintenance pause with an end
 
@@ -4474,7 +4520,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx report` | `[--format text\|md\|json\|pdf] [-o <file>] [--no-ai]` | what Arx finds on this server, in plain words, and what is clean (section 5.1.2) |
 | `arx users` | `[--all] [--json]`, `explain <account> [--no-ai] [--json]`, `actions [<account>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <address>] [-o <file>]`, `contain <account> [--apply] [--items id,…] [--accept-lockout] [--yes] [--undo] [--json]`, `revert <account> [--apply] [--items id,…] [--since YYYY-MM-DD] [--yes] [--undo] [--json]` | who can log in or act, their danger level and their signals (section 5.1.3); what each account did and its retention (section 5.1.4); containing an account (section 5.1.5); reverting what it did (section 5.1.6) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | the AI operator and what it decides about pending items (section 7.9) |
-| `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin\|operator [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]` | the Arx accounts: superadmin, admins, subadmins and system operators (section 7.12) |
+| `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin\|operator [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]`, `bind` | the Arx accounts: superadmin, admins, subadmins and system operators (section 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `tree-budget <tree> <n\|auto>`, `--json` | every setting from the console (section 7.11) |
 | `arx remote` | `status`, `init`, `add <name> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | manage Arx from another terminal over SSH (section 11.19) |
 | `arx verify-disk` | `[<device>] [--manifest F] [--make-manifest F] [--json]` | check the disk from outside the server (section 11.18) |
@@ -4495,7 +4541,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | known vulnerabilities: exploited, exposed, installable; a security review with your model (section 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <tree>` | self-protection: nobody stops Arx without an account (section 11.16) |
-| `arx window` | `open --reason "…" [--for 2h] [--units …] [--paths …] [--packages …]`, `close [<id>]`, `list` | the work window of a system operator: the daily work of a session, said to whoever looks after security and summed up when it closes (section 7.12) |
+| `arx window` | `open --reason "…" [--for 2h] [--units …] [--paths …] [--packages …]`, `close [<id>]`, `list`, `review <id>`, `accept <id> [1,3 | --all <witness>]`, `confirm <id>` | the work window of a system operator: the daily work of a session, said to whoever looks after security and summed up when it closes (section 7.12) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |

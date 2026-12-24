@@ -158,6 +158,8 @@ def _never_normal(finding: dict) -> bool:
 def _account_push(finding: dict) -> bool:
     """§9-5: una cuenta nueva o un cambio de nivel de nivel 2 o más (medio, alto, crítico) va a los canales aunque el
     umbral general sea más alto; lo informativo (nivel 0-1, o un nivel que baja) queda en el resumen diario."""
+    if finding.get("window_class") in ("B", "C"):   # 0.1.3: what is dangerous in a work window, said at once
+        return True
     return finding.get("kind") in ACCOUNT_PUSH_KINDS and _SEV_RANK.get(finding.get("sev"), 9) <= _SEV_RANK["med"]
 
 
@@ -1811,6 +1813,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
                 outcomes.append({"new": False, "tier": 0, "sev": f.get("sev"), "detail": f.get("detail"),
                                  "status": tr("error processing the finding ({name})",
                                               name=type(e).__name__)})
+    from arx.modules import workwin   # 0.1.3 (decision 7): the class of each finding in the work window of its session
+    _quietly(lambda: workwin.classify_sweep(findings, outcomes), None)
     if scopes:  # después de registrar lo de ahora: lo que se va hoy y vuelve mañana avisa otra vez
         _quietly(lambda: response.settle_state(
             present | {response.fingerprint({"fp_key": r}) for r in burst.open_roots()}, scopes), 0)
@@ -2821,7 +2825,7 @@ class SlowLayer:
         # y lo que tú confirmaste como normal (E6) queda solo en el registro
         self.queue += [(f, o) for f, o in zip(findings, outcomes)
                        if (o.get("new") or o.get("renotify")) and f.get("kind") != "login_known"
-                       and not o.get("learned")]
+                       and not o.get("learned") and not o.get("windowed")]   # 0.1.3: C goes into its window's summary
         _quietly(self._held_notice, None)   # sin nada avalado: un aviso fijo, y lo demás espera
         self._flush_deferred()  # cada barrido, aunque no haya lote nuevo (M7)
         assessment, fresh, errors = None, [], []

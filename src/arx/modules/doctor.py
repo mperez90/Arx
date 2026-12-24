@@ -575,6 +575,24 @@ def _live_verdict(cfg: dict) -> dict:
 
 
 # ── 10. alerts ───────────────────────────────────────────────────────────────
+def _chat_accounts_unbound() -> list[str]:
+    """The Arx accounts that act through Telegram and may contain, with no account of this server bound to them."""
+    try:
+        from arx import accounts
+        from arx.modules import contain
+        d = accounts.load()
+        bound = contain.bindings()
+        out = set()
+        for chan, name in (d.get("channels") or {}).items():
+            a = (d.get("accounts") or {}).get(name) or {}
+            if str(chan).startswith("telegram") and a.get("status") == "active" and \
+                    "decide" in accounts.perms_of(a) and not bound.get(name):
+                out.add(str(name))
+        return sorted(out)
+    except Exception:  # noqa: BLE001 - without the accounts, nothing to say (their own check says why)
+        return []
+
+
 def check_alerts(c: dict) -> dict:
     from arx import notify
     from arx.modules import selfprotect
@@ -608,6 +626,11 @@ def check_alerts(c: dict) -> dict:
         parts.append(tr("telegram: the bot API address is http://: the bot token and every alert travel unencrypted"))
         fixes.append(tr("give notify.telegram_api an https:// address in the Arx configuration, or remove it to use "
                         "api.telegram.org"))
+    if "telegram" in channels and (unbound := _chat_accounts_unbound()):   # 0.1.3: containing from the chat
+        status = WARN
+        parts.append(tr("telegram: Arx does not know which accounts of this server are {names}'s: containing from the "
+                        "chat would ask which ones are not yours", names=", ".join(unbound)))
+        fixes.append(tr("from a session of that person:  sudo arx account bind"))
     if "telegram" in channels and telegram.nobody_commands(c["cfg"]):   # T1-b
         status = WARN
         parts.append(tr("telegram: the alerts go to a group and nobody can give orders from it"))

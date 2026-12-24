@@ -54,6 +54,8 @@ def register(sub) -> None:
     s.add_parser("accept", help=tr("accept the superadmin role you were offered"))
     s.add_parser("claim", help=tr("emergency: ask for the superadmin role (two admins, 72 h, it can be vetoed)"))
     s.add_parser("veto", help=tr("the superadmin vetoes an emergency claim"))
+    s.add_parser("bind", help=tr("this session's account of the server is yours: from the chat it is never contained "
+                                 "by default"))
     rc = s.add_parser("recover", help=tr("with your 12 recovery words and root on this server: a new key, code and words"))
     rc.add_argument("name")
     k = s.add_parser("key", help=tr("your account's keys (an SSH or FIDO2 key): the factor whose secret is not on the "
@@ -213,6 +215,22 @@ def show_seed(seed: list[str]) -> bool:
     return False
 
 
+def _bind_here(name: str, say: bool = False) -> bool:
+    """0.1.3: the account of the server this session logged in with is that person's (its login identity, from the
+    kernel). Only ever used to protect it: containing from the chat never takes it by default."""
+    from arx.modules import contain
+    me = contain.requester()
+    if me.get("loginuid") is None:
+        if say:
+            print(tr("⚠ This terminal is not a login session the kernel can name: log in with your own account of the "
+                     "server and run it again."))
+        return False
+    contain.bind(name)
+    print(tr("✓ {user} (uid {uid}) is {name}'s account on this server: from the chat it is never contained by "
+             "default.", user=me.get("user") or me["loginuid"], uid=me["loginuid"], name=name))
+    return True
+
+
 def _finish_enrollment(name: str, secret: str, seed: list[str]) -> int:
     show_totp(name, secret)
     if not verify_totp(name):
@@ -335,6 +353,7 @@ def run(args: argparse.Namespace) -> int:
             print(tr("⚠ Self-protection still holds the accounts from before and does not take this one: nothing can be "
                      "authorized with it yet. If those accounts are really gone, restart the gate (every channel is "
                      "told):  sudo systemctl restart arx-gate"))
+        _bind_here(args.name)
         return _finish_enrollment(args.name, secret, seed)
     if cmd == "enroll":
         code = _ask(tr("Enrollment code you were given: "))
@@ -345,6 +364,7 @@ def run(args: argparse.Namespace) -> int:
         if not ok:
             print("⚠ " + why)
             return 1
+        _bind_here(args.name)
         return _finish_enrollment(args.name, secret, seed)
     if cmd == "recover":
         words = config.read_word(tr("Your 12 recovery words, separated by spaces: "))
@@ -370,6 +390,8 @@ def run(args: argparse.Namespace) -> int:
     actor = _actor()
     if not actor:
         return 1
+    if cmd == "bind":   # 0.1.3: what doctor asks for when Arx does not know which accounts of the server are yours
+        return 0 if _bind_here(actor, say=True) else 1
     if cmd == "invite":
         perms = [p.strip() for p in str(args.perms or "").split(",") if p.strip()]
         ok, res = accounts.invite(actor, args.name, args.display or args.name, args.role, perms)
