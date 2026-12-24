@@ -305,6 +305,10 @@ def effective_mode(cfg: dict | None = None) -> str:
 
 
 # ── quién ejecuta ────────────────────────────────────────────────────────────
+class _Foreign(Exception):
+    """Una ruta que sirve el sistema de ficheros (FUSE) de un usuario: no se toca."""
+
+
 class Unknown(Exception):
     """Algo de lo que depende una decisión no se pudo leer. Quien decide no lo da por bueno."""
 
@@ -844,30 +848,34 @@ class _FileHandle(ctypes.Structure):
                 ("f_handle", ctypes.c_ubyte * MAX_HANDLE_SZ)]
 
 
-def _subdirs_wide(tops: list[str], limit: int, scan: int | None = None, unread: list | None = None):
+def _subdirs_wide(tops: list[str], limit: int, scan: int | None = None, unread: list | None = None, step=None):
     """(directorios, cuentas, vistos): por anchura y repartido entre raíces, hasta `limit` (todas las raíces y su primer
     nivel antes de bajar: llenar una de directorios no deja las otras sin marca). Sigue contando hasta `scan` para saber
-    de quién son los que quedan fuera (collections.Counter por uid). `unread`: las que no se pudieron mirar."""
+    de quién son los que quedan fuera (collections.Counter por uid). `unread`: las que no se pudieron mirar. `step`: se
+    llama con cada carpeta antes de leerla (_Foreign: no se toca)."""
     out, owners, total = [], collections.Counter(), 0
     queue = collections.deque(t for t in tops if os.path.isdir(t) and not os.path.islink(t))
     scan = limit if scan is None else max(limit, scan)
     while queue and total < scan:
         d = queue.popleft()
         total += 1
-        if len(out) < limit:
-            out.append(d)
         try:
+            if step is not None:
+                step(d)          # antes que nada: ni el dueño de una carpeta que sirve otro
+            if d not in tops:
+                owners[os.lstat(d).st_uid] += 1
+            if len(out) < limit:
+                out.append(d)
             with os.scandir(d) as it:
                 for e in it:
                     try:
                         if e.is_dir(follow_symlinks=False):
                             queue.append(e.path)
-                            owners[e.stat(follow_symlinks=False).st_uid] += 1
                     except OSError:
                         continue
         except (FileNotFoundError, NotADirectoryError):   # se fue entre medias
             continue
-        except OSError as err:
+        except (OSError, _Foreign) as err:
             if unread is not None:
                 unread.append((d, err))
     return out, owners, total + len(queue)
@@ -1283,6 +1291,18 @@ class Gate:
         self.release_begun = threading.Event()    # release empezó…
         self.released = threading.Event()         # …y terminó…
         self.finished = threading.Event()         # …y lo último ya está escrito (el vigía deja de vigilar)
+        self.rounds = None                        # gaterounds.Rounds: los repasos de marcas, en su hilo
+
+    def _step(self, path) -> None:
+        """Antes de tocar una ruta en un repaso: que se sepa en cuál va (gaterounds) y que no la sirva un usuario
+        (fusefence lo mira en la tabla de montajes, sin entrar)."""
+        rounds = getattr(self, "rounds", None)
+        if rounds is not None:
+            rounds.beat(path)
+        if path is not None:
+            from arx.modules import fusefence
+            if fusefence.risky(str(path)):
+                raise _Foreign(tr("served by an account's own file system"))
 
     def load_policy(self) -> None:
         """La política de la configuración de ahora, con lo aprendido por el gate."""
@@ -1546,8 +1566,14 @@ class Gate:
     def _each(self, path):
         """Lo que se hace con UNA ruta: si falla, sea por lo que sea, esa queda sin marcar, se cuenta y sale en el
         estado; las demás siguen."""
+        rounds = getattr(self, "rounds", None)
+        if rounds is not None:
+            rounds.beat(path)      # (Superseded sale de aquí: este hilo ya no es el de los repasos)
         try:
             yield
+        except _Foreign as _err:
+            self.counts["foreign_mounts"] += 1
+            self._not_marked(path, str(_err))
         except Exception as _err:  # noqa: BLE001 - una ruta no para el repaso de las otras
             vitals.swallowed("gate.Gate._each", _err)
             self.counts["path_errors"] += 1
@@ -1567,6 +1593,7 @@ class Gate:
         marked, failed, keys = [], [], set()
         for path in filewatch.sensitive_files():
             with self._each(path):
+                self._step(path)
                 if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, os.fsencode(path)) == 0:
                     marked.append(path)
                     try:
@@ -1586,6 +1613,7 @@ class Gate:
         marked: set[tuple[int, int]] = set()
         for c in ransomcanary.load():
             with self._each(c.get("path")):
+                self._step(c["path"])
                 try:
                     st = os.lstat(c["path"])
                 except OSError:
@@ -1925,6 +1953,7 @@ class Gate:
             if m in self.data_marks:
                 continue
             with self._each(m):
+                self._step(m)
                 if self.libc.fanotify_mark(self.bait_fd, FAN_MARK_FILESYSTEM_ADD, FAN_CLOSE_WRITE, AT_FDCWD,
                                            os.fsencode(m)) == 0:
                     self.data_marks.append(m)
@@ -2108,18 +2137,20 @@ class Gate:
             if key in self.marked:
                 continue
             with self._each(z["path"]):
+                self._step(z["path"])
                 try:
                     dev = os.stat(z["path"]).st_dev
                 except OSError:
                     continue
                 if self._mark(FAN_MARK_FILESYSTEM, FAN_OPEN_EXEC_PERM, z["path"]):
                     self.marked.add(key)
-                    self.zones[dev] = {**z, "dev": dev}
+                    self.zones = {**self.zones, dev: {**z, "dev": dev}}   # entera: el bucle la lee desde otro hilo
                     n += 1
-        self.tops = root_dirs(tmpfs) + settings(self.cfg)["dirs"]
+        self.tops = self._own_tops(root_dirs(tmpfs) + settings(self.cfg)["dirs"])
         n += self._walk_dirs()
         for z in container_zones(self.policy.immutable):
             with self._each(z["path"]):
+                self._step(z["path"])
                 try:
                     dev = os.stat(z["path"]).st_dev
                 except OSError:
@@ -2129,9 +2160,18 @@ class Gate:
                     continue
                 if self._mark(FAN_MARK_FILESYSTEM, FAN_OPEN_EXEC_PERM, z["path"]):
                     self.marked.add(key)
-                    self.zones[dev] = z
+                    self.zones = {**self.zones, dev: z}
                     n += 1
         return n
+
+    def _own_tops(self, tops: list[str]) -> list[str]:
+        """Las raíces que no sirve el sistema de ficheros de un usuario (esas, sin tocar y dichas)."""
+        out = []
+        for t in tops:
+            with self._each(t):
+                self._step(t)
+                out.append(t)
+        return out
 
     def dir_cap(self) -> int:
         return MAX_DIR_MARKS_UNLIMITED if getattr(self, "unlimited", False) else MAX_DIR_MARKS
@@ -2144,12 +2184,13 @@ class Gate:
         Pasado el tope, lo que queda sin marca se dice (aviso alto) con la cuenta que más directorios tiene."""
         n, cap = 0, self.dir_cap()
         unread: list = []
-        dirs, owners, total = _subdirs_wide(self.tops, cap, scan=2 * cap, unread=unread)
+        dirs, owners, total = _subdirs_wide(self.tops, cap, scan=2 * cap, unread=unread, step=self._step)
         told = {d for d, _err in unread}
         seen: dict[bytes, str] = {}
         for d in dirs:
             with self._each(d):
                 raw = os.fsencode(d)
+                self._step(d)
                 try:
                     st = os.stat(d)
                 except (FileNotFoundError, NotADirectoryError):
@@ -2159,14 +2200,16 @@ class Gate:
                         unread.append((d, err))
                     continue
                 if self._mark(0, FAN_OPEN_EXEC_PERM | FAN_EVENT_ON_CHILD, d):
-                    self.zones.setdefault(st.st_dev, {"kind": "dir", "name": next(
-                        (t for t in self.tops if d == t or d.startswith(t.rstrip("/") + "/")), "?"), "path": d})
+                    if st.st_dev not in self.zones:
+                        self.zones = {**self.zones, st.st_dev: {"kind": "dir", "name": next(
+                            (t for t in self.tops if d == t or d.startswith(t.rstrip("/") + "/")), "?"), "path": d}}
                     if self.dirwatch_fd >= 0:   # sus subdirectorios nuevos, en cuanto aparezcan
                         self.libc.fanotify_mark(self.dirwatch_fd, FAN_MARK_ADD, FAN_CREATE | FAN_ONDIR, AT_FDCWD, raw)
                     h = self._handle(AT_FDCWD, raw, 0)
                     if h:
                         seen[h] = d
                     n += 1
+        self._step(None)   # nada de lo visto vale si otro hilo siguió por este
         for h in [h for h in getattr(self, "dir_handles", {}) if h not in seen]:
             if unread and self._still_inside(h):   # marcada al nacer, en lo que hoy no se pudo recorrer: se queda
                 seen[h] = "+"
@@ -2555,8 +2598,12 @@ class Gate:
         return True
 
     def loop_once(self) -> None:
-        fds = [self.fd] + [f for f in (self.dirwatch_fd, self.bait_fd, self.wake_fd) if f >= 0]
+        rounds = getattr(self, "rounds", None)
+        told = rounds.tell_r if rounds is not None else -1
+        fds = [self.fd] + [f for f in (self.bait_fd, self.wake_fd, told) if f >= 0]
         r, _, _ = select.select(fds, [], [], POLL_MS / 1000)
+        if told >= 0 and told in r:    # el primer repaso, o zonas nuevas: lo recoge run_service
+            rounds.drain(told)
         if self.wake_fd >= 0 and self.wake_fd in r:
             try:
                 while os.read(self.wake_fd, 512):   # el número de la señal; lo que cuenta es g.stop
@@ -2565,7 +2612,7 @@ class Gate:
                 pass
         from arx.modules import selfprofile
         if r and selfprofile._sections_on[0]:   # rc12: qué despierta al gate (cuántas veces, cada fuente)
-            for name, f in (("perm", self.fd), ("dirs", self.dirwatch_fd), ("data", self.bait_fd)):
+            for name, f in (("perm", self.fd), ("rounds", told), ("data", self.bait_fd)):
                 if f >= 0 and f in r:
                     with selfprofile.section(f"gate.wake.{name}"):
                         pass
@@ -2644,10 +2691,6 @@ class Gate:
         if (self.readers or self.stopped_pids) and time.monotonic() - getattr(self, "_expired_at", 0.0) > 30:
             self._expired_at = time.monotonic()
             self.expire_readers()
-        if self.dirwatch_fd >= 0 and self.dirwatch_fd in r:
-            self._dirwatch_read()
-        if self._walk_due():
-            self._walk_dirs()
 
     def _dirwatch_read(self) -> None:
         """Zonas: cada directorio nuevo, marcado ya (mark_new_dirs); el repaso entero, solo si hace falta."""
@@ -2936,7 +2979,7 @@ def _why_unknown(err: BaseException) -> str:
 
 def _what_failed(err: BaseException) -> str:
     """Para el aviso: qué no se pudo saber, o el error y su número."""
-    if isinstance(err, Unknown):
+    if isinstance(err, (Unknown, _Foreign)):
         return str(err)
     code = errno.errorcode.get(getattr(err, "errno", None) or 0)
     return f"{type(err).__name__} {code}" if code else type(err).__name__
@@ -2954,6 +2997,7 @@ _notify_sock: list = [None]   # rc12: un socket para todos los latidos (antes, u
 
 
 READY_HANDOVER_S = 10.0   # rev-gatepin15: lo más que espera a que le pasen su conjunto antes de darse por listo
+READY_MARKS_S = 10.0      # lo más que espera al primer repaso de marcas (gaterounds), por debajo de TimeoutStartSec
 READY_POLL_S = 0.5        # rev-gatepin16 (R1): cada cuánto, mientras tanto, mira si ya lo tiene
 
 
@@ -4004,8 +4048,6 @@ def run_service(cfg: dict | None = None) -> int:
     # gatefix: desde aquí, cualquier salida (un error al arrancar incluido) suelta los grupos en orden (finally)
     try:
         g.root = provenance.system_root()
-        if ransomware_on(cfg):
-            g.mark_data()   # rc8: el camino rápido contra lo destruido (notificación: no retiene a nadie)
         selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
         keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                     watch_path=str(config.state_dir() / "watch.json"))
@@ -4066,12 +4108,15 @@ def run_service(cfg: dict | None = None) -> int:
                     print(tr("⚠ gate: a decision got stuck; releasing every pending exec and restarting"), flush=True)
                     fanfd.retire(g.fd)
                     os._exit(3)
-                try:
-                    writer.check()
-                except Exception as _err:  # noqa: BLE001 - el vigía nunca muere por mirar al escritor
-                    vitals.swallowed("gate.run_service.watchdog", _err)
+                for look in (writer.check, g.rounds.check):
+                    try:
+                        look()
+                    except Exception as _err:  # noqa: BLE001 - el vigía nunca muere por mirar a los otros hilos
+                        vitals.swallowed("gate.run_service.watchdog", _err)
             _watch_stop(g)
 
+        from arx.modules import gaterounds
+        g.rounds = gaterounds.Rounds(g)
         # Q3: el escritor antes que el vigía (que solo lo vuelve a arrancar). T4: si no arranca (sin hilos), se dice y lo
         # reintenta el vigía; el gate sigue contestando
         writer.start()
@@ -4080,31 +4125,43 @@ def run_service(cfg: dict | None = None) -> int:
         _stop_policy(g, keeper)
         # gatefix: las marcas de PERMISO, lo último antes del bucle. Hasta aquí nadie espera al gate (arrancar el
         # backend, el freno y la autoprotección lleva su tiempo); desde aquí, cada apertura retenida tiene quien la
-        # conteste
-        files = g.mark_files() if settings(cfg)["files"] else 0
-        g.mark_canaries()   # rc8: los cebos contra ransomware, siempre (no dependen de la vigilancia de ficheros)
-        marked = g.mark_zones()
-        if g.bpf is not None:
-            g.bpf_sync()    # las zonas recién marcadas, también al mapa del núcleo
-        print(tr("▸ Arx gate · sensitive files: {f} · exec prevention: {mode} · {n} zone(s): {zones}", f=files,
-                 mode=g.mode, n=marked, zones=_zone_names(g.zones)), flush=True)
-        try:
-            _save_status(g)
-        except OSError as e:
-            # P4a: sin sitio (o sin directorio de estado) al arrancar, el gate arranca igual: lo dice y el escritor lo
-            # guarda en cuanto se pueda (la firma no quedó como guardada)
-            writer.failed(e)
+        # conteste. Las pone el hilo de los repasos (gaterounds), con el bucle ya contestando
+        g.rounds.start(*(["data"] if ransomware_on(cfg) else []), *(["files"] if settings(cfg)["files"] else []),
+                       "canaries", "zones")   # rc8: los cebos, siempre (no dependen de la vigilancia de ficheros)
+
+        def marked() -> None:
+            """El primer repaso, hecho (o pasado de plazo: sigue por su cuenta): se dice y se guarda."""
+            if g.bpf is not None:
+                g.rounds.took_zones()
+                g.bpf_sync()    # las zonas recién marcadas, también al mapa del núcleo
+            print(tr("▸ Arx gate · sensitive files: {f} · exec prevention: {mode} · {n} zone(s): {zones}",
+                     f=len(g.file_marks), mode=g.mode, n=len(g.marked) + g.dir_marks, zones=_zone_names(g.zones)),
+                  flush=True)
+            try:
+                _save_status(g)
+            except OSError as e:
+                # P4a: sin sitio (o sin directorio de estado) al arrancar, el gate arranca igual: lo dice y el escritor
+                # lo guarda en cuanto se pueda (la firma no quedó como guardada)
+                writer.failed(e)
         # rev-gatepin15 (Q1): con su conjunto en manos de otro de Arx vivo (el guardián, o el relevo de una
         # actualización), listo cuando lo tiene y comprobó su estado con él, con la lista del TPM rehecha: quien lo
         # reinicia (needrestart a mitad de una actualización) espera, y lo que arranca después abre el TPM. Con tope.
         # rev-gatepin16 (R1): esperando DENTRO del bucle (el READY lo manda él): lo retenido se contesta, el gate late y
         # el vigía de STALL_S vale igual; mientras, lo del conjunto se mira cada READY_POLL_S en vez de cada 2 s
-        ready = {"sent": False, "at": time.monotonic() + READY_HANDOVER_S, "next": 0.0,
+        ready = {"sent": False, "at": time.monotonic() + READY_HANDOVER_S, "next": 0.0, "marked": False,
+                 "marks": time.monotonic() + READY_MARKS_S,
                  "pending": getattr(keeper, "ready_pending", None)}
 
         def ready_tick() -> None:
             now_m = time.monotonic()
-            if ready["sent"] or now_m < ready["next"]:
+            if ready["sent"]:
+                return
+            if not ready["marked"]:   # listo es con las marcas puestas
+                if not g.rounds.first.is_set() and now_m < ready["marks"]:
+                    return
+                ready["marked"] = True
+                marked()
+            if now_m < ready["next"]:
                 return
             ready["next"] = now_m + READY_POLL_S
             pending = ready["pending"]
@@ -4128,6 +4185,9 @@ def run_service(cfg: dict | None = None) -> int:
                 g.loop_once()
             if not ready["sent"]:
                 ready_tick()
+            if ready["marked"] and g.rounds.took_zones():
+                with sec("gate.zones.bpf_sync"):
+                    g.bpf_sync()
             with sec("gate.bpf_poll"):
                 g.bpf_poll()
             if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
@@ -4157,8 +4217,8 @@ def run_service(cfg: dict | None = None) -> int:
                 if g.pin_due():                       # gatepin: un conjunto recién adoptado (relevo) o lo de antes
                     with sec("gate.2s.bpf_pin"):
                         g._bpf_pin()
-                with sec("gate.2s.authorship"):
-                    g.authorship.sync()           # B101: una ventana que caducó deja de marcar
+                if g.authorship.due():            # B101: una ventana que caducó deja de marcar
+                    g.rounds.ask("authorship")
                 with sec("gate.2s.keeper_poll"):
                     got = keeper.poll()
                 if got:
@@ -4208,15 +4268,11 @@ def run_service(cfg: dict | None = None) -> int:
                     writer.finish()
                     g.finished.set()
                     os._exit(RESTART_EXIT)
-                if settings(g.cfg)["files"]:
-                    g.mark_files()
-                g.mark_canaries()
-                if ransomware_on(g.cfg):
-                    g.mark_data()   # un disco de datos montado después
                 if g.avalanched and cleared > g.avalanched:
                     g.avalanched = 0.0     # volviste a «prevent» después de la avalancha (arx gate prevent)
                 g.mode = "observe" if g.avalanched else new_mode
-                g.mark_zones()
+                g.rounds.ask("canaries", "zones", *(["files"] if settings(g.cfg)["files"] else []),
+                             *(["data"] if ransomware_on(g.cfg) else []))   # (un disco de datos montado después)
                 g.bpf_sync()
     except KeyboardInterrupt:
         pass
@@ -4262,6 +4318,8 @@ def run_service(cfg: dict | None = None) -> int:
             keeper.close(clock, keep_self=True)
         if side is not None:
             side.join(max(0.0, _stop_deadline(g) - time.monotonic()))
+        if g.rounds is not None:
+            g.rounds.close()
         # el escritor, despierto ya y esperado (con tope, T1): lo suyo se escribe ahora, en vida del gate, y no hasta
         # un minuto después (cuando el proceso ya salió, o en el directorio de estado de otro); y lo que quede, aquí
         try:
@@ -4917,6 +4975,15 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                              n=e.get("n"), tops=", ".join(str(t) for t in (e.get("tops") or [])[:4])),
                 "why": tr("thousands of directories of one account in a temporary folder is a signal by itself; look at "
                           "what account {who} keeps there and what runs from it (arx gate log)", who=who)}
+            continue
+        if action == "rounds_stuck":   # gaterounds: un paso de sus repasos que no vuelve
+            groups[("rounds_stuck", e.get("mount") or e.get("path"))] = {
+                "kind": "gate_rounds_stuck", "sev": "high", "item": e.get("mount") or e.get("path"),
+                "fp_key": f"gate|rounds_stuck|{e.get('mount') or e.get('path')}",
+                "detail": tr("the gate looks after the temporary folders and the files it watches, and a file system "
+                             "does not answer: {path}", path=e.get("path")),
+                "why": tr("the gate goes on deciding and looks at everything else; whoever serves that file system can "
+                          "make it wait, so look at what it is and whose (findmnt)")}
             continue
         if action == "brake_denied":   # rc9: el freno del núcleo negó escrituras a algo ya parado: alguien lo reanudó
             groups[("brake_denied",)] = {

@@ -329,7 +329,9 @@ class ServiceOrder(unittest.TestCase):
 
         def loop_once(g):
             calls.append("loop_once")
-            g.stop.set()
+            g.rounds.first.wait(5)            # las marcas las pone el hilo de los repasos (gaterounds)
+            if "READY=1" in calls:
+                g.stop.set()
         from arx.modules import provenance
         def release(g):
             calls.append("release")
@@ -380,8 +382,8 @@ class ServiceOrder(unittest.TestCase):
         for early in ("mark_data", "keeper.sync", "signals"):
             self.assertLess(calls.index(early), calls.index("mark_files"), (early, calls))
         self.assertLess(calls.index("mark_zones"), calls.index("READY=1"))
-        self.assertLess(calls.index("READY=1"), calls.index("loop_once"))
-        self.assertEqual(calls[calls.index("loop_once") + 2], "release")   # tras la vuelta (bpf_poll), lo primero
+        last = max(i for i, c in enumerate(calls) if c == "loop_once")
+        self.assertEqual(calls[last + 2], "release")   # tras la vuelta (bpf_poll), lo primero
 
     def test_the_writer_is_done_when_the_service_returns(self):
         """El escritor esperaba hasta un minuto a despertar y escribía después: en la suite, en el directorio de estado

@@ -107,6 +107,21 @@ def _unit_texts(roots=UNIT_DIRS, limit: int = 4096):
                     continue
 
 
+def _real_dir(d: str) -> str | None:
+    """La carpeta de verdad en `d` (sus enlaces, resueltos), o None. Las de los scripts pueden estar en la casa de una
+    cuenta: se resuelven sin entrar en lo que sirva ella (fusefence.safe_open)."""
+    from arx.modules import fusefence
+    fd = fusefence.safe_open(d, getattr(os, "O_PATH", 0) | os.O_DIRECTORY)
+    if fd is None:
+        return None
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}") if hasattr(os, "O_PATH") else os.path.realpath(d)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def script_dirs(now: float | None = None, roots=UNIT_DIRS, always=ALWAYS_DIRS) -> list[str]:
     """Las carpetas donde viven los scripts de los servicios del administrador: la de cada ruta absoluta de sus líneas
     Exec* y su WorkingDirectory (unidades de /etc, /run y /usr/local), y /usr/local/bin y /usr/local/sbin. Sin las del
@@ -118,11 +133,8 @@ def script_dirs(now: float | None = None, roots=UNIT_DIRS, always=ALWAYS_DIRS) -
     seen: set[str] = set()
 
     def add(d: str) -> None:
-        try:
-            real = os.path.realpath(d)
-        except (OSError, ValueError):
-            return
-        if real in seen or len(found) >= DIRS_MAX or _system_path(real) or not os.path.isdir(real):
+        real = _real_dir(d)
+        if real is None or real in seen or len(found) >= DIRS_MAX or _system_path(real):
             return
         seen.add(real)
         found.append(real)
@@ -136,7 +148,7 @@ def script_dirs(now: float | None = None, roots=UNIT_DIRS, always=ALWAYS_DIRS) -
                 if not tok.startswith("/") or "%" in tok or "$" in tok:
                     continue
                 tok = os.path.normpath(tok)
-                add(tok if m.group(1) == "WorkingDirectory" or os.path.isdir(tok) else os.path.dirname(tok))
+                add(tok if m.group(1) == "WorkingDirectory" or _real_dir(tok) else os.path.dirname(tok))
     if roots is UNIT_DIRS:
         _dirs_cache[:] = [now, list(found)]
     return found
@@ -322,6 +334,10 @@ class Tracker:
     def active(self) -> bool:
         return bool(self.marked or self.inode_fds)
 
+    def due(self) -> bool:
+        """¿Tiene `sync` algo que hacer? Con una ventana abierta, o con marcas o contenidos que ya pueden caducar."""
+        return bool(self.marked or self.pending or self.authored or self.windows(time.time()))
+
     def recent(self) -> bool:
         """Con marcas, o quitadas hace nada: un evento puede venir de ellas."""
         return self.active() or time.monotonic() - self.unmarked_at < QUIET_S
@@ -332,16 +348,18 @@ class Tracker:
         confirmado caduca a los KEEP_S."""
         now = time.time() if now is None else now
         open_now = bool(self.windows(now))
-        dirs = script_dirs() if open_now else []   # fuera del cerrojo: lee las unidades
+        # fuera del cerrojo (el bucle del gate lo espera): lee las unidades y abre las carpetas
+        dirs = script_dirs() if open_now else []
+        held = self._opened([d for d in dirs if d not in self.marked] if open_now else list(self.marked))
         self.not_session = {}   # una ventana nueva (o cerrada): nadie queda descartado de antes
         with self.lock:
             if open_now:
-                for d in dirs:
-                    if d not in self.marked and self._mark_dir(FAN_MARK_ADD, d):
+                for d, fd in held:
+                    if d not in self.marked and self._mark_dir(FAN_MARK_ADD, d, fd):
                         self.marked.append(d)
             else:
-                for d in self.marked:
-                    self._mark_dir(FAN_MARK_REMOVE, d)
+                for d, fd in held:
+                    self._mark_dir(FAN_MARK_REMOVE, d, fd)
                 if self.marked:
                     self.unmarked_at = time.monotonic()
                 self.marked = []
@@ -351,19 +369,36 @@ class Tracker:
                 self.authored.pop(key, None)
                 self._unmark_inode(key)
 
-    def _mark_dir(self, how: int, d: str) -> bool:
-        """La ruta, en los bytes del sistema de ficheros. Una que falla, sea por lo que sea, no para las demás: se cuenta
-        y sale en el estado del gate."""
+    def _opened(self, dirs: list[str]) -> list[tuple[str, int]]:
+        """Cada carpeta con su descriptor, sin entrar en lo que sirve el sistema de ficheros de un usuario
+        (fusefence.safe_open). La que no se puede abrir se cuenta y sale en el estado; la que ya no está, no."""
+        from arx.modules import fusefence
+        out = []
+        for d in dirs:
+            fd = fusefence.safe_open(d, os.O_RDONLY | os.O_DIRECTORY)
+            if fd is not None:
+                out.append((d, fd))
+            elif fusefence.last_why() != "missing":
+                self._failed(d, fusefence.last_why() or "error")
+        return out
+
+    def _mark_dir(self, how: int, d: str, fd: int) -> bool:
+        """Por su descriptor, que se cierra aquí: con el cerrojo cogido no se resuelve ninguna ruta."""
         try:
-            return self.libc.fanotify_mark(self.fd, how | FAN_MARK_ONLYDIR, DIR_MASK, -100, os.fsencode(d)) == 0
-        except Exception as _err:  # noqa: BLE001
+            return self.libc.fanotify_mark(self.fd, how | FAN_MARK_ONLYDIR, DIR_MASK, fd, None) == 0
+        except Exception as _err:  # noqa: BLE001 - una que falla no para las demás
             from arx.modules import vitals
             vitals.swallowed("opwrites.Tracker._mark_dir", _err)
-            self.counts["path_errors"] += 1
-            line = f"{d}: {type(_err).__name__}"
-            if len(self.failed) < 20 and line not in self.failed:
-                self.failed.append(line)
+            self._failed(d, type(_err).__name__)
             return False
+        finally:
+            os.close(fd)
+
+    def _failed(self, d: str, why: str) -> None:
+        self.counts["path_errors"] += 1
+        line = f"{d}: {why}"
+        if len(self.failed) < 20 and line not in self.failed:
+            self.failed.append(line)
 
     def _mark_inode(self, efd: int, key: tuple[int, int]) -> bool:
         if key in self.inode_fds:

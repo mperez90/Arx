@@ -48,11 +48,11 @@ class FakeLibc:
         self.calls = []
 
     def fanotify_mark(self, fd, flags, mask, dirfd, path):
-        self.calls.append((flags, mask, dirfd, path))
+        self.calls.append((flags, mask, dirfd, path, None if path else os.fstat(dirfd).st_ino))
         return 0
 
     def removed_inodes(self):
-        return [c for c in self.calls if c[0] == opwrites.FAN_MARK_REMOVE and c[3] is None]
+        return [c for c in self.calls if c[0] == opwrites.FAN_MARK_REMOVE and c[1] == opwrites.INODE_MASK]
 
 
 class _Tracked(unittest.TestCase):
@@ -250,7 +250,7 @@ class TheGateSeesWhoWrites(_Tracked):
             self.keeper.windows[0]["until"] = self.now - 1
             self.t.sync(self.now)
         self.assertEqual((self.t.marked, self.t.pending, self.t.inode_fds), ([], {}, {}))
-        mask = [c[1] for c in self.libc.calls if c[3] == self.app.encode()]
+        mask = [c[1] for c in self.libc.calls if c[4] == os.stat(self.app).st_ino]
         self.assertEqual(mask, [opwrites.DIR_MASK, opwrites.DIR_MASK])   # puesta y quitada
 
     def test_a_process_that_is_not_the_session_is_not_read_again_for_a_moment(self):

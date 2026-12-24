@@ -4063,6 +4063,17 @@ ES = {
         '  zonas raíz     {v}',
     'the gate watches at most {cap} directories of {tops} one by one and there are {seen}: account {who} has {n} of them':
         'el gate vigila como mucho {cap} directorios de {tops} uno a uno y hay {seen}: la cuenta {who} tiene {n}',
+    'the gate looks after the temporary folders and the files it watches, and a file system does not answer: {path}':
+        'el gate repasa las carpetas temporales y los ficheros que vigila, y un sistema de ficheros no contesta: {path}',
+    'the gate goes on deciding and looks at everything else; whoever serves that file system can make it wait, so look at what it is and whose (findmnt)':
+        'el gate sigue decidiendo y repasa todo lo demás; quien sirve ese sistema de ficheros puede hacerlo esperar: mira '
+        'qué es y de quién (findmnt)',
+    '⚠ gate: a file system does not answer ({path}); the gate goes on deciding and looks at the rest':
+        '⚠ gate: un sistema de ficheros no contesta ({path}); el gate sigue decidiendo y repasa lo demás',
+    'the file system does not answer':
+        'el sistema de ficheros no contesta',
+    "served by an account's own file system":
+        'la sirve el sistema de ficheros de una cuenta',
     'thousands of directories of one account in a temporary folder is a signal by itself; look at what account {who} keeps there and what runs from it (arx gate log)':
         'miles de directorios de una cuenta en una carpeta temporal ya son una señal; mira qué guarda ahí la cuenta {who} '
         'y qué se ejecuta desde ahí (arx gate log)',

@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import collections
 import ctypes
-import glob
 import os
 import select
+import stat
 import struct
 import threading
 import time
@@ -55,9 +55,14 @@ _RESPONSE = struct.Struct("=iI")    # fanotify_response
 
 
 def sensitive_files() -> list[str]:
+    """Los que hay ahora. Varios están en la casa de una cuenta: se buscan con fsworker, que no entra en lo que sirva el
+    sistema de ficheros de un usuario y contesta en un plazo."""
+    from arx.modules import fsworker
     out = set()
     for pattern in SENSITIVE:
-        out |= {p for p in glob.glob(pattern) if not p.endswith(".pub") and os.path.isfile(p)}
+        for p in fsworker.glob(pattern, 1024) or ():
+            if not p.endswith(".pub") and stat.S_ISREG((fsworker.stat(p) or {}).get("mode") or 0):
+                out.add(p)
     return sorted(out)
 
 
