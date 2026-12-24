@@ -775,6 +775,13 @@ class Judged(Case):
                 self.assertIs(self.early(w=w, **({"short": True} if short else {})), got)
                 self.assertEqual(bool(w.early_wait), waits)
         self.units, self.unpacked, self.changed, self.gate.box = {UNIT: loaded}, {""}, {}, {"v": 1}
+        for lvl, accepted, got in (("local", False, False), ("signed", False, True), ("local", True, True), (None, False, True)):
+            self.dpkg.install("kdump-tools", "7", lvl)           # el paquete que la trae: de la distribución, o aceptado
+            self.gate.box = {"v": 1, "pkgs": {"kdump-tools": self.dpkg.now("kdump-tools")} if accepted else {}}
+            w = kd.Watch(self.gate)
+            self.assertIs(self.early(w=w), got)
+            self.assertEqual(bool(w.early_wait), got)
+            self.dpkg.recs.clear()
         w = kd.Watch(self.gate)                                  # otra con un nombre parecido no gasta la vez de la suya
         self.assertFalse(self.early(other, 40, w=w))
         self.assertFalse(self.early(other, 41, w=w, short=True))
