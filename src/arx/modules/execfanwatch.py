@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 
-from arx.modules import fanfd
+from arx.modules import fanfd, piprun
 from arx.textio import textlines
 
 FAN_CLASS_NOTIF, FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x4, 0x1, 0x2
@@ -70,6 +70,7 @@ _sequence = 0
 _service_re = None
 REJECTED_MAX = 4096
 _rejected: collections.OrderedDict = collections.OrderedDict()  # pid → cuándo se leyó y no era de un servicio
+_outside: collections.OrderedDict = collections.OrderedDict()   # pid → (cuándo, cgroup) de esos mismos: quién es si termina enseguida
 REJECTED_TTL_S = 2.0  # pasado esto, un pid podría ser ya otro proceso: no se da por descartado
 UNITS_MAX = 1024
 _exec_units: dict[str, int] = {}  # cuántos exec lanzó cada usuario, contenedor o unidad desde la última lectura
@@ -203,6 +204,11 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
                 _expire(_rejected, REJECTED_TTL_S, now, stamp=lambda v: v)
                 if len(_rejected) > REJECTED_MAX:
                     _rejected.popitem(last=False)
+                _outside.pop(pid, None)
+                _outside[pid] = (now, cg)
+                _expire(_outside, REJECTED_TTL_S, now)
+                if len(_outside) > REJECTED_MAX:
+                    _outside.popitem(last=False)
         return None
     st = _stat(pid)
     if not st:
@@ -249,6 +255,15 @@ def _inherited(efd: int, pid: int, root: str) -> dict | None:
         return None
     _state["inherited"] += 1
     return {**hit[1], "exe": exe, "inherited": True, "_captured_ns": time.monotonic_ns()}
+
+
+def recent(pid: int) -> str | None:
+    """El cgroup donde ese proceso hizo su último exec, si fue hace un instante: vale también si ya terminó."""
+    own = _identities.get(pid)
+    with _lock:
+        hits = [h for h in (_outside.get(pid), own and (own[0], own[1]["unit"])) if h]
+    at, cg = max(hits, default=(0.0, ""))
+    return cg if cg and time.monotonic() - at <= IDENTITY_TTL_S else None
 
 
 LOADER_PREFIXES = ("ld-linux", "ld-musl", "ld.so", "ld64.so")
@@ -483,6 +498,7 @@ def _note_shell(efd: int, pid: int) -> None:
     exe = _fd_path(efd)
     if not exe:
         return
+    piprun.note(pid, exe)                  # ¿un instalador de paquetes de Python?
     if _command_re[0] is None:
         from arx.modules import flowwatch
         _command_re[0] = flowwatch._CMD_RE

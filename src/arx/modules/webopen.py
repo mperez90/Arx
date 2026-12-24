@@ -91,7 +91,7 @@ def program(off: dict, dirs_fd: int, openers_fd: int) -> bytes:
 
 def start() -> bool:
     """Carga el programa (una vez). False si este núcleo no lo deja (se dice en status)."""
-    from arx.modules import bpflsm
+    from arx.modules import bpflsm, selfprotect
     if _state["mode"] == "on":
         return True
     if not sys.platform.startswith("linux"):
@@ -103,12 +103,13 @@ def start() -> bool:
         return False
     fds: dict = {}
     try:
-        fds["dirs"] = bpflsm.map_create(16, 4, DIRS_MAX, b"arx_web_dirs")
-        fds["openers"] = bpflsm.map_create(KEY, VAL, OPENERS_MAX, b"arx_web_open", kind=9)   # BPF_MAP_TYPE_LRU_HASH
-        fds["prog"], _log = bpflsm.prog_load(program(off, fds["dirs"], fds["openers"]), off["func"], b"arx_web_open",
-                                             prog_type=bpflsm.BPF_PROG_TYPE_TRACING,
-                                             attach_type=bpflsm.BPF_TRACE_FENTRY)
-        fds["link"] = bpflsm.attach(fds["prog"])
+        with selfprotect.creating_bpf():
+            fds["dirs"] = bpflsm.map_create(16, 4, DIRS_MAX, b"arx_web_dirs")
+            fds["openers"] = bpflsm.map_create(KEY, VAL, OPENERS_MAX, b"arx_web_open", kind=9)   # BPF_MAP_TYPE_LRU_HASH
+            fds["prog"], _log = bpflsm.prog_load(program(off, fds["dirs"], fds["openers"]), off["func"],
+                                                 b"arx_web_open", prog_type=bpflsm.BPF_PROG_TYPE_TRACING,
+                                                 attach_type=bpflsm.BPF_TRACE_FENTRY)
+            fds["link"] = bpflsm.attach(fds["prog"])
     except Exception as e:  # noqa: BLE001 - sin el programa, el registro por exec de weblog
         for fd in fds.values():
             try:
