@@ -33,6 +33,7 @@ FUNCS = {"bpf_lsm_file_permission": ["file", "mask"], "bpf_lsm_file_open": ["fil
          "bpf_lsm_socket_bind": ["sock", "address", "addrlen"], "bpf_lsm_inode_setattr": ["idmap", "dentry", "attr"],
          "bpf_lsm_sb_mount": ["dev_name", "path", "type", "flags", "data"], "bpf_lsm_move_mount": ["from_path", "to_path"],
          "bpf_lsm_task_kill": ["p", "info", "sig", "cred"]}
+READERS = (4, 45, 112, 113, 114, 115)   # bpf_probe_read y las suyas: aceptan cualquier dirección
 SUFFIXES = ("", "__nullable", "__safe_trusted_or_null", "__ign", "__safe_rcu")
 
 
@@ -107,14 +108,16 @@ def read_unlooked(code: bytes, arg: int) -> list[int]:
                 if op != 0xB7 and isinstance(r.get(d), int):
                     bad.add(pc)
                 put(d, None)
-        elif op == 0x85:
+        elif op == 0x85:                                     # a una función que lo quiere no nulo, mirado; a leer, da igual
+            if imm not in READERS and any(isinstance(r.get(reg), int) for reg in range(1, 6)):
+                bad.add(pc)
             for reg in range(6):
                 put(reg, None)
         elif op == 0x05:
             after += off
         else:                                                # un salto con condición: mirar si es nulo
             known = {k: v for k, v in r.items() if v != r.get(d)} if isinstance(r.get(d), int) else r
-            yes, no = (known, known) if op in (0x15, 0x55) and imm == 0 else (r, r)
+            yes, no = (r, known) if op == 0x15 and imm == 0 else (known, r) if op == 0x55 and imm == 0 else (r, r)
             todo.append((after + off, frozenset(yes.items())))
             r = no
         todo.append((after, frozenset(r.items())))
@@ -166,6 +169,11 @@ class TheOneThatMayBeNull(unittest.TestCase):
                           ([load, ("jeq_imm", 7, 5, "x"), b.ldx_dw(2, 7, 8), "x", *end], [2]),
                           ([load, ("jeq_imm", 7, 0, "x"), b.ldx_dw(7, 1, 0), b.ldx_dw(2, 7, 8), "x", *end], [3]),
                           ([load, b.mov_reg(8, 7), ("jeq_imm", 8, 0, "x"), b.ldx_dw(2, 7, 8), "x", *end], []),
+                          ([load, ("jeq_imm", 7, 0, "x"), *end, "x", b.ldx_dw(2, 7, 8), *end], [4]),
+                          ([load, ("jne_imm", 7, 0, "x"), b.ldx_dw(2, 7, 8), "x", *end], [2]),
+                          ([load, b.mov_reg(1, 7), b.call(147), *end], [2]),
+                          ([load, b.mov_reg(3, 7), b.call(113), *end], []),
+                          ([load, ("jeq_imm", 7, 0, "x"), b.mov_reg(1, 7), b.call(147), "x", *end], []),
                           ([load, b.add_imm(7, 8), *end], [1]),
                           ([b.ldx_dw(7, 1, 8), b.ldx_dw(2, 7, 8), *end], []),
                           ([load, b.stx_dw(10, 7, -8), b.ldx_dw(3, 10, -8), b.ldx_dw(2, 3, 8), *end], [3])):
