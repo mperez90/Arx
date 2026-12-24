@@ -500,6 +500,25 @@ class NotReadOutsideTheGate(unittest.TestCase):
             finally:
                 signer.close()
 
+    def test_the_keys_the_gate_holds_are_not_made_nor_set_aside_here(self):
+        from arx import consensus
+        from arx.modules import peers
+        for read, name in ((witness.secret, "witness.key"), (consensus.node_secret, "node.key"), (peers.x25519_secret, "node.x25519")):
+            path = self.d / "s" / name
+            with self.subTest(name):
+                gatesign._HELD[0] = True
+                with self.assertRaises(gatesign.Unavailable):
+                    read()
+                self.assertFalse(path.exists())
+                path.write_text("ab" * 9, encoding="ascii")        # a medias: del gate
+                with self.assertRaises(gatesign.Unavailable):
+                    read()
+                self.assertEqual(sorted(p.name for p in path.parent.glob(name + "*")), [name])
+                path.unlink()
+                gatesign._HELD[0] = False                          # sin gate, la de siempre
+                self.assertEqual(read(), read())
+                self.assertEqual(len(read()), 32)
+
     def test_without_the_gate_no_beat_goes_out(self):
         gatesign._HELD[0] = True
         config.save_config({"witness": {"targets": [{"url": "https://w.example:8445", "pin": "ab" * 32}]}})
@@ -1645,15 +1664,15 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertEqual(renamed, [])                        # ni se reclama
         self.assertEqual(tmp.read_bytes(), b"llave a medias")
         os.unlink(self.state / "otro-nombre")
-        st = selfprotect._stat(os.getppid())
-        if st is None:
-            self.skipTest("sin /proc")
-        self.g.who = {(os.getppid(), bpflsm.ROLE_GATE, st[1])}   # el gate de antes, registrado y vivo
-        self.k.signer.tick()
-        self.assertTrue(tmp.exists())
-        self.assertIsNone(self.k.signer.orphans_gone)
-        self.g.who = {(2 ** 22 + 7, bpflsm.ROLE_GATE, 5)}     # uno que ya no vive no cuenta
-        self.assertFalse(self.k.signer._other_gate())
+        alive = {4242: (1, 777)}                              # un proceso vivo: su padre y su comienzo
+        with mock.patch.object(selfprotect, "_stat", alive.get):
+            self.g.who = {(4242, bpflsm.ROLE_GATE, 777)}     # el gate de antes, registrado y vivo
+            self.k.signer.tick()
+            self.assertTrue(tmp.exists())
+            self.assertIsNone(self.k.signer.orphans_gone)
+            for gone in ((4242, bpflsm.ROLE_GATE, 5), (2 ** 22 + 7, bpflsm.ROLE_GATE, 777)):
+                self.g.who = {gone}                          # otro con su pid, o uno que ya no vive: no cuenta
+                self.assertFalse(self.k.signer._other_gate())
         self.g.who = set()
         self.k.signer.tick()
         self.assertFalse(tmp.exists())

@@ -83,7 +83,10 @@ def _x_path():
 
 
 def x25519_secret() -> bytes:
-    """La llave X25519 del nodo (para que le envuelvan muestras): se crea una vez (0600) y no sale del host."""
+    """La llave X25519 del nodo (para que le envuelvan muestras): se crea una vez (0600) y no sale del host. Si la tiene el
+    gate, solo la lee él."""
+    from arx.modules import gatesign
+    gatesign.only_here()
     return config.secret_once(_x_path())
 
 
@@ -954,7 +957,7 @@ def preview_text(cfg: dict | None, blocks: list[dict]) -> str:
 def cli(args: list[str]) -> int:
     """arx network [status|join|leave|sync|reviews|preview <ref>]"""
     cmd = args[0] if args else "status"
-    cfg = config.load_config() or {}
+    cfg = config.load_config() or {}   # para decidir (status, sync: lo en vigor); para editar, el fichero
     if cmd == "status":
         print(status_text(cfg, stats(cfg)))
         return 0
@@ -962,8 +965,14 @@ def cli(args: list[str]) -> int:
         if os.geteuid() != 0:
             print(tr("Needs root (sudo)."))
             return 1
-        cfg.setdefault("network", {})["participate"] = cmd == "join"
-        config.save_config(cfg)
+        disk = config.load_config_disk() or {}
+        disk.setdefault("network", {})["participate"] = cmd == "join"
+        from arx.modules import config_cli
+        ok, why = config_cli.official_save(disk, f"network {cmd}")
+        if not ok:
+            print("⛔ " + why)
+            return 1
+        cfg = config.load_config() or {}
         if cmd == "join":
             from arx.ai import peerreview
             print(tr("Joined the Arx network as reporter and juror.") if peerreview.ai_ready(cfg) else

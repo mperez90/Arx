@@ -65,8 +65,10 @@ def _key_path():
 
 
 def node_secret() -> bytes:
-    """La llave del nodo: se crea una vez (0600) y nunca sale del host."""
+    """La llave del nodo: se crea una vez (0600) y nunca sale del host. Si la tiene el gate, solo la lee él."""
     from arx import config
+    from arx.modules import gatesign
+    gatesign.only_here()
     return config.secret_once(_key_path())
 
 

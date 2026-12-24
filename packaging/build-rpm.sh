@@ -307,7 +307,14 @@ fi
 exit 0
 
 %postun
-# \$1 = 0: Arx se va del todo. El repositorio que puso install.sh (con su marca) también: sin Arx no queda nada suyo
+# \$1 = 0: Arx se va del todo. El repositorio que puso install.sh (con su marca) también: sin Arx no queda nada suyo.
+# Su configuración y su estado se quedan (rpm no distingue quitar de purgar): los borra  arx uninstall , antes
+# Con la marca de un arx uninstall a medias, nada (dnf no aborta por un fallo aquí): se dice cómo acabar
+if [ "\$1" -eq 0 ] && [ -e /var/lib/arx/uninstall-unfinished ]; then
+  echo "arx: an uninstall of Arx did not finish: /etc/arx and /var/lib/arx are kept. To finish it, install Arx again and run:  sudo arx uninstall  then  sudo dnf remove arx" >&2
+elif [ "\$1" -eq 0 ]; then
+  rm -rf /run/arx
+fi
 if [ "\$1" -eq 0 ] && head -n 1 /etc/yum.repos.d/arx.repo 2>/dev/null | grep -q '^# Arx: signed repository'; then
   rm -f /etc/yum.repos.d/arx.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
 fi

@@ -134,6 +134,13 @@ def held() -> bool:
     return _sealed_says_held()
 
 
+def only_here() -> None:
+    """Before reading (or making) one of these keys from its file in this process: Unavailable where the gate holds them.
+    It reads its own files, and nobody else makes one or sets one aside."""
+    if held():
+        raise Unavailable("held")
+
+
 def set_auth(gate_creds: dict | None) -> None:
     """The CLI: what accounts.authorize_creds gave for the gate (its grant, or the word), for every signature this
     process asks for."""

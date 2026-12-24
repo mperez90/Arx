@@ -26,7 +26,8 @@ from arx import runcmd  # noqa: E402
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 BOOT = NOW.timestamp() - 100000.0
 IDS = ["version", "service", "gate_pin", "gate_secrets", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
-       "alerts", "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
+       "alerts", "accounts",       # alta12 (5): con cuentas y sin accounts.require_key, se propone la llave
+       "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
        "blocks",   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
        "fuse",     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee
        "packages", "log_anchor",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
@@ -223,7 +224,7 @@ class WitnessTests(Host):
     """W8 (0.1.0): ¿alguien de fuera notaría que Arx se para? ¿El registro sigue intacto?"""
 
     def test_no_witness_is_a_warning_with_the_way_to_get_one(self):
-        cfg = self.config.load_config()
+        cfg = self.config.load_config_disk()
         cfg.pop("witness")
         self.config.save_config(cfg)
         c = self.check("witness")
@@ -239,7 +240,7 @@ class WitnessTests(Host):
 
     def test_a_long_interval_is_not_a_dead_witness(self):
         """Revisión de la fase 3: con interval_s = 600, entre latidos doctor daba FAIL a un testigo sano."""
-        cfg = self.config.load_config()
+        cfg = self.config.load_config_disk()
         cfg["witness"]["interval_s"] = 600
         self.config.save_config(cfg)
         (self.state / "witness_state.json").write_text(json.dumps(
