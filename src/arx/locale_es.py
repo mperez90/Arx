@@ -4211,8 +4211,18 @@ ES = {
         '⚠ gate: {where} intentó ejecutar {what}; el gate nunca lanza procesos',
     '⚠ gate: a decision got stuck; releasing every pending exec and restarting':
         '⚠ gate: una decisión se atascó; se sueltan todos los exec pendientes y se reinicia',
-    ' (decided too late: allowed)':
-        ' (decidido tarde: permitido)',
+    'Arx could not decide about it ({what})':
+        'Arx no pudo decidir sobre ello ({what})',
+    '  ⚠ not looked at {n} directories (the first: {path}, {why})':
+        '  ⚠ sin mirar    {n} directorios (el primero: {path}, {why})',
+    'blocked before it ran, because Arx could not decide about it: {who} tried to run {path}':
+        'bloqueado antes de ejecutarse, porque Arx no pudo decidir sobre ello: {who} intentó ejecutar {path}',
+    '{who} opened {path} with {exe}, and Arx could not read who it was in full':
+        '{who} abrió {path} con {exe}, y Arx no pudo leer del todo quién era',
+    'someone opened a sensitive file and part of who it was could not be read: worth a look (arx gate log)':
+        'alguien abrió un fichero sensible y no se pudo leer del todo quién era: merece una mirada (arx gate log)',
+    '  not known      {n} could not be decided (arx gate log)':
+        '  sin saber      {n} no se pudieron decidir (arx gate log)',
     '▸ Arx gate · sensitive files: {f} · exec prevention: {mode} · {n} zone(s): {zones}':
         '▸ Arx gate · ficheros sensibles: {f} · bloqueo previo: {mode} · {n} zona(s): {zones}',
     'arx-gate (a separate process holds the open; the guard never does)':
