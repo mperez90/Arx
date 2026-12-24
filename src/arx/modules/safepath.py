@@ -222,7 +222,8 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
 
 def put(path: str, data, mode: int, owner: tuple[int, int] | None = None, label: str | None = None) -> bool:
     """Lo mismo que `replace_file`, para quien tiene que decir por qué no pudo: lanza el OSError de lo que falló (sin sitio, un
-    error del disco), con el fichero de antes entero en su sitio, y no da por puesto lo que no llegó al disco con su nombre.
+    error del disco), con el fichero de antes entero en su sitio, y no da por puesto lo que no llegó al disco con su nombre
+    (`config.NotDurable`: el fichero ya es el nuevo).
     Devuelve si quedó con su etiqueta."""
     import secrets
 
@@ -250,7 +251,11 @@ def put(path: str, data, mode: int, owner: tuple[int, int] | None = None, label:
                 pass
             os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
             placed = True
-            config.sync_dirfd(dfd)
+            try:
+                config.sync_dirfd(dfd)
+            except OSError as e:
+                config.say_unwritten(path, e)
+                raise config.not_durable(path, e) from e
             config._note_written(path)
             return label_ok
         finally:

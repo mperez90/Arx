@@ -13,6 +13,7 @@ import json  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -120,16 +121,22 @@ class Writers(Isolated):
             with self.subTest(who=who):
                 config._last_written.clear()
                 self.put()
-                with self.failing("os.fsync", 3 if who == "writing" else 2, errno.EIO), self.assertRaises(OSError) as e:
+                with self.failing("os.fsync", 3 if who == "writing" else 2, errno.EIO), self.assertRaises(config.NotDurable) as e:
                     act()
-                self.assertEqual(e.exception.errno, errno.EIO)
+                self.assertEqual((e.exception.errno, e.exception.filename), (errno.EIO, self.path))
                 self.assertEqual(self.get(), AFTER)
+                self.assertIn(self.path, config._write_failures)       # lo dice el guardián
                 with self.failing("os.write", 1, errno.EIO), self.assertRaises(OSError):
                     if who == "writing":
                         raise OSError(errno.EIO, "")   # no pasa por os.write
                     act()                              # lo mismo otra vez: no se da por hecho
                 act()
                 self.assertEqual(self.get(), AFTER)
+                self.assertNotIn(self.path, config._write_failures)
+        os.unlink(self.path)
+        with self.failing("os.fsync", 2, errno.EIO), self.assertRaises(config.NotDurable):
+            config.create_once(self.path, AFTER)
+        self.assertEqual((self.get(), config.create_once(self.path, BEFORE)), (AFTER, False))
 
     def test_a_filesystem_that_cannot_sync_a_directory_is_not_a_failure(self):
         for act in self.replacing().values():
@@ -181,6 +188,21 @@ class Writers(Isolated):
         with self.assertRaises(FileExistsError):
             safepath.create(self.path, AFTER, 0o600)
         self.assertEqual((self.get(), os.listdir(self.w)), (BEFORE, ["f.json"]))
+
+    def test_without_hard_links_the_first_one_stays_too(self):
+        real, others, got = os.replace, [], []
+
+        def replace(a, b):
+            if not others:             # otro proceso lo crea a la vez, entre mirar y poner
+                others.append(threading.Thread(target=lambda: got.append(config.create_once(self.path, BEFORE))))
+                others[0].start()
+                others[0].join(0.3)
+            return real(a, b)
+        with mock.patch.object(os, "link", side_effect=OSError(errno.EPERM, "")), mock.patch.object(os, "replace", replace):
+            self.assertTrue(config.create_once(self.path, AFTER))
+            others[0].join(20)
+            self.assertFalse(config.create_once(self.path, BEFORE))
+        self.assertEqual((got, self.get(), os.listdir(self.w)), ([False], AFTER, ["f.json"]))
 
     def test_a_line_is_added_whole_or_not_at_all(self):
         for call, nth in CREATES:

@@ -4445,20 +4445,12 @@ class Keeper:
                 with contextlib.suppress(OSError):
                     os.unlink(path)
             return gone
-        path = _totp_path()
-        tmp = path.with_name(f".{TOTP_FILE}.{os.getpid()}.left")
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            try:
-                os.write(fd, json.dumps(self._totp_doc(rest), sort_keys=True).encode())
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(tmp, path)
+            config.write_file(_totp_path(), json.dumps(self._totp_doc(rest), sort_keys=True))
+        except config.NotDurable:    # ya es el nuevo, y está dicho
+            pass
         except OSError as e:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            vitals.swallowed("selfprotect.Keeper._drop_handed_back", e)
+            vitals.counted("selfprotect.Keeper._drop_handed_back", e)
             return []
         self.totp_saved = rest
         return gone
