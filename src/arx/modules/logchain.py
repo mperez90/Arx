@@ -1904,8 +1904,16 @@ _rot_backoff: dict = {"until": 0.0, "fails": 0}
 _early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
 
 
+def _may_rotate() -> bool:
+    """¿Puede este proceso apartar el registro (rotarlo, compactar o quitar lo que dejó una rotación cortada)? Con los
+    árboles de Arx protegidos, el núcleo solo deja reemplazar el registro al guardián: una orden de root que alarga el
+    registro no lo aparta (lo hará el guardián en su escritura siguiente). Quien no es root no escribe en el estado de
+    verdad (en las pruebas, sí: allí no hay núcleo que lo niegue)."""
+    return config.in_service() or os.geteuid() != 0
+
+
 def _rotation_due(st: dict, size: int, now: float) -> bool:
-    if time.monotonic() < _rot_backoff["until"]:
+    if time.monotonic() < _rot_backoff["until"] or not _may_rotate():
         return False
     if size >= ROTATE_BYTES:
         return True
@@ -2092,7 +2100,10 @@ def _sha_of(fd: int, size: int) -> str:
 
 
 def _cleanup_rotation_leftovers(path: Path) -> None:
-    """Lo que dejó una rotación cortada a medias: el temporal y un enlace del fichero actual con nombre de apartado."""
+    """Lo que dejó una rotación cortada a medias: el temporal y un enlace del fichero actual con nombre de apartado.
+    Solo quien puede apartar el registro (_may_rotate); para los demás, se queda para el guardián."""
+    if not _may_rotate():
+        return
     try:
         cur = os.stat(path)
     except OSError:

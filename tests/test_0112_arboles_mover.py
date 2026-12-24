@@ -54,7 +54,8 @@ def _store():
     return {bpflsm.SecretGuard.store_key(n, p): struct.pack("<I", c) for (n, p), c in selfprotect.tree_store().items()}
 
 
-class MovingInTheTrees(_Tree, unittest.TestCase):
+class _Scene(_Tree):
+    """Los árboles en el núcleo de mentira: las raíces con TREE_STATE al final y `store` como un LPM_TRIE."""
     VMCLASS = LpmVM
     NOW = 10_000 * SEC
 
@@ -86,6 +87,11 @@ class MovingInTheTrees(_Tree, unittest.TestCase):
         vm.put(d + OFF["d_inode"], 8, 0)
         return d
 
+    def temp(self, vm, base=None):
+        return self.build(vm, ".baseline.json.1.ab.tmp", base=base or self.tmp)
+
+
+class MovingInTheTrees(_Scene, unittest.TestCase):
     def rename(self, vm, src, dst, flags=0):
         ctx = self.alloc()
         vm.put(ctx, 8, vm.get(self.parent(vm, src) + OFF["d_inode"], 8))
@@ -94,9 +100,6 @@ class MovingInTheTrees(_Tree, unittest.TestCase):
         vm.put(ctx + 24, 8, dst)
         vm.put(ctx + 32, 8, flags)
         return _run_with_and(vm, bpflsm.tree_rename_program(OFF, MAPS), ctx)
-
-    def temp(self, vm, base=None):
-        return self.build(vm, ".baseline.json.1.ab.tmp", base=base or self.tmp)
 
     def test_outside_the_trees_nothing_is_refused_and_it_is_short(self):
         vm = self.scene()
@@ -120,12 +123,14 @@ class MovingInTheTrees(_Tree, unittest.TestCase):
 
     def test_never_what_has_no_sealed_copy(self):
         vm = self.scene()
-        for name in ("gate_state.json", "gate-auth.json", "incidents.jsonl", "logchain.jsonl", ".gate-x",
-                     "gate.tpmkey", "ring.tpmkey"):
+        for name in ("gate-auth.json", "gate-totp.json", "incidents.jsonl", "incidents-000001-20261224.jsonl",
+                     "logchain-certs.jsonl", "node.key", ".gate-x", "gate.tpmkey", "ring.tpmkey"):
             with self.subTest(name=name):
                 self.assertEqual(self.rename(vm, self.temp(vm), self.new(vm, name, base=self.state)), "deny")
-        self.assertEqual(self.rename(vm, self.temp(vm), self.new(vm, "gate.tpmkey.new", base=self.state)), "allow",
-                         "lo que no acaba así, no (como treeops.store_class)")
+                self.assertTrue(name.startswith(treeops.STORE_PREFIXES) or name.endswith(treeops.STORE_SUFFIXES))
+        for name in ("gate.tpmkey.new", "gate_state.json", "witness_state.json", "logchain.json"):
+            with self.subTest(name=name):   # lo que escriben también las órdenes: lo juzgan sus sellos
+                self.assertEqual(self.rename(vm, self.temp(vm), self.new(vm, name, base=self.state)), "allow")
         self.assertTrue(vm.tables["tries"])
 
     def test_without_the_state_root_nothing_is_of_the_store(self):

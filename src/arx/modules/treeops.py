@@ -25,10 +25,14 @@ UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/etc/systemd/system.
              "/run/systemd/system.control")
 UNIT_PREFIX = "arx"
 TMP_NAME = ".arx-tmp"
-# clase (a): lo que no tiene copia sellada (el almacén del gate, el registro y sus llaves): en el estado, por el
-# principio del nombre. Nadie lo quita por una orden; solo el gate (y el guardián, el registro)
-STORE_PREFIXES = ("gate-auth.json", "gate-totp.json", "gate_state", "gate_events", "gate_files", "gate-seen.json",
-                  "incidents.jsonl", "logchain", "node.key", "witness", "secrets", ".gate-")
+# clase (a): lo que no tiene copia sellada (el almacén del gate, el registro y las llaves): en el estado, por el
+# principio del nombre. Nadie lo quita, lo reemplaza ni lo vacía por una orden; solo el gate y el guardián. El registro
+# lo alarga cualquiera (al final, en su sitio); apartarlo (la rotación), solo el guardián. Lo que escriben también las
+# órdenes (gate_state.json, witness_state.json y witness_pause.json, logchain.json, logchain-keysteps.json) no es de
+# esta clase: lo juzgan sus sellos y su cadena
+STORE_PREFIXES = ("gate-auth.json", "gate-totp.", "gate-seen.json", ".gate-", "gate_events", "gate_files.jsonl",
+                  "incidents", "logchain-certs", "logchain.key", "logchain.sign", "node.key", "node.x25519",
+                  "witness.key")
 STORE_SUFFIXES = (".tpmkey",)
 
 
