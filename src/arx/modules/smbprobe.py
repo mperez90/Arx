@@ -1332,6 +1332,35 @@ def _record_digest(marks: list) -> str:
     return hashlib.sha256(repr(sorted(marks)).encode()).hexdigest()
 
 
+RECORD_SEAL = "arx-smbprobe-record"   # rev-deteccion2 (bajo 1): la llave del MAC del resumen, sellada al TPM
+
+
+def _seal_told(told: dict) -> dict:
+    """El resumen del registro con su MAC (tpmseal.state_seal: la llave vive sellada al TPM, que el gate niega a quien
+    no es Arx). Sin TPM, tal cual («plain» al abrirlo)."""
+    from arx import tpmseal
+    from arx.modules import vitals
+    try:
+        return tpmseal.state_seal(RECORD_SEAL, dict(told), nv=None)
+    except Exception as e:  # noqa: BLE001 - sin el sello (el TPM no contestó): al reiniciar, no se sabe qué hubo
+        vitals.swallowed("smbprobe.record_seal", e)
+        return dict(told)
+
+
+def _open_told(raw) -> tuple[str, dict]:
+    """(veredicto de tpmseal.state_open, resumen sin el sello); («missing», {}) si no hay."""
+    from arx import tpmseal
+    if not isinstance(raw, dict) or not raw:
+        return "missing", {}
+    if "tpm" not in raw:   # sin sello: el de una versión de antes (nunca hubo llave para él) o se lo quitaron
+        keyed = tpmseal._key_path(RECORD_SEAL).exists() or tpmseal._new_key_path(RECORD_SEAL).exists()
+        return ("forged" if keyed else "unsealed"), dict(raw)
+    try:
+        return tpmseal.state_open(RECORD_SEAL, dict(raw))
+    except Exception:  # noqa: BLE001 - sin poder comprobarlo, como el TPM que no contesta
+        return "unavailable", {k: v for k, v in raw.items() if k != "tpm"}
+
+
 @serialized("smbprobe")
 def _save_record(marks: list) -> None:
     """Las marcas vivas de smbd, en /run (0600) y su resumen en el estado: un guardián nuevo (una actualización) las
@@ -1348,8 +1377,11 @@ def _save_record(marks: list) -> None:
         config.write_json(path, {"boot": _boot_id(), "marks": marks})
         os.chmod(path, 0o600)
         st = status()
-        st["touched_record"] = {"boot": _boot_id(), "n": len(marks), "sha": _record_digest(marks)}
+        st["touched_record"] = _seal_told({"boot": _boot_id(), "n": len(marks), "sha": _record_digest(marks)})
         config.write_json(config.state_dir() / STATE, st)
+        if isinstance(st["touched_record"].get("tpm"), dict):
+            from arx import tpmseal
+            tpmseal.state_key_commit(RECORD_SEAL)
         _live["record_marks"] = marks
     except OSError as e:
         vitals.swallowed("smbprobe.record", e)
@@ -1363,7 +1395,15 @@ def _restore_record() -> None:
     path = _record_path()
     rec = config.read_json(path, {}) if path is not None else {}
     marks = rec.get("marks") if isinstance(rec, dict) and rec.get("boot") == _boot_id() else None
-    told = status().get("touched_record") or {}
+    # rev-deteccion2 (bajo 1): el resumen va sellado (MAC con la llave del TPM). Reescrito o de otro estado sellado:
+    # no se sabe qué se borró. Sin poder abrirlo (la llave perdida, el TPM que no contesta), cuenta como de este
+    # arranque si el registro de /run (que el arranque vacía) sigue ahí o el resumen lo dice
+    verdict, told = _open_told(status().get("touched_record"))
+    same_boot = told.get("boot") == _boot_id() or bool(rec)
+    if verdict in ("forged", "rolled_back") or (verdict in ("key_lost", "unavailable") and same_boot):
+        _live["record_lost"] = True
+        _live["record_marks"] = None
+        return
     want = told.get("sha") if told.get("boot") == _boot_id() and told.get("n") else None
     good = isinstance(marks, list) and all(isinstance(m, list) and len(m) == 6 for m in marks) and \
         (want is None or _record_digest(marks) == want)
@@ -1600,25 +1640,35 @@ BREAKPOINT = {"x86_64": (1, b"\xcc"), "aarch64": (4, struct.pack("<I", 0xD42000A
               "arm64": (4, struct.pack("<I", 0xD42000A0))}   # int3, y el BRK de los uprobes de arm64
 
 
-def _site_ok(key: tuple[int, int] | None, at: int, path: str | None = None) -> bool:
+def _site_ok(key: tuple[int, int] | None, at: int, path: str | None = None, odd: list | None = None) -> bool:
     """rev-deteccion10 (5): ¿hay un uprobe registrado en ese byte (desplazamiento en el fichero)? Los de Arx, primero;
     después, los del sistema (uprobes.registered), y solo (rev-cierre-det10, A2) si ese byte es el inicio de una función
-    del ELF o un sitio USDT: un uprobe registrado en medio de una instrucción no da por bueno su int3."""
+    del ELF o un sitio USDT: un uprobe registrado en medio de una instrucción no da por bueno su int3. Uno registrado
+    que no es un inicio (bpftrace func+8, una biblioteca sin símbolos) va a `odd`: el aviso dice dónde está."""
     if key is None:
         return False
     if (*key, at) in (_live.get("own_sites") or set()):
         return True
     from arx.modules import uprobes
-    return path is not None and at in uprobes.entry_points(path, key) and uprobes.registered(key[0], key[1], at)
+    if path is None or not uprobes.registered(key[0], key[1], at):
+        return False
+    if at in uprobes.entry_points(path, key):
+        return True
+    if odd is not None:
+        odd.append(at)
+    return False
 
 
-def only_breakpoints(pid: int, rng: str, lo: int, size: int, off: int) -> bool:
+def only_breakpoints(pid: int, rng: str, lo: int, size: int, off: int, odd: list | None = None) -> bool:
     """Novena revisión (5): ¿las páginas propias (anónimas) de esa zona de código solo difieren del fichero en puntos
     de ruptura de un uprobe? Es lo que deja una sonda (la de Arx, o una de BPF ajena de observabilidad o seguridad en
     libc o libssl), no código reescrito. Se mira con pagemap qué páginas son anónimas y se compara cada una con la del
     fichero (por map_files: el inodo que de verdad está cargado). En x86 (rev-deteccion10, 5) un int3 solo vale donde
     hay un uprobe registrado (el byte exacto: un 0xCC en medio de una instrucción cambia un salto o un operando sin
-    detenerse); en arm64, el BRK de los uprobes sustituye una instrucción entera y alineada."""
+    detenerse); en arm64, el BRK de los uprobes sustituye una instrucción entera y alineada. `odd`: si lo único que
+    sobra son uprobes registrados que no están al inicio de una función, sus desplazamientos en el fichero (si hay
+    además otra diferencia, vacío: es código reescrito)."""
+    sites: list = []
     unit, pat = BREAKPOINT.get(platform.machine(), (0, b""))
     if not unit:
         return False
@@ -1651,10 +1701,17 @@ def only_breakpoints(pid: int, rng: str, lo: int, size: int, off: int) -> bool:
                 for i in range(0, page, unit):
                     if m[i:i + unit] == f_[i:i + unit]:
                         continue
-                    if m[i:i + unit] != pat or \
-                            (unit == 1 and not _site_ok(key, off + (addr - lo) + i, f"{PROC}/{pid}/map_files/{rng}")):
+                    at = off + (addr - lo) + i
+                    if m[i:i + unit] != pat:
                         return False
+                    if unit == 1 and not _site_ok(key, at, f"{PROC}/{pid}/map_files/{rng}", sites):
+                        if not sites or sites[-1] != at:   # un int3 sin uprobe registrado: reescrito
+                            return False
     except OSError:
+        return False
+    if sites:
+        if odd is not None:
+            odd.extend(sites)
         return False
     return True
 
@@ -1710,8 +1767,12 @@ def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
                 continue
         if vma is not None and vma["file"] and vma["anon"]:   # el código de un fichero, con páginas propias
             # rev-deteccion10 (5): también la página de la sonda de Arx: su int3, en su sitio, y nada más
-            if not only_breakpoints(pid, vma["rng"], vma["lo"], vma["size"], vma["off"]):
-                why.append(("rewritten", {"path": vma["path"], "kb": str(vma["anon"])}))
+            odd: list = []
+            if not only_breakpoints(pid, vma["rng"], vma["lo"], vma["size"], vma["off"], odd=odd):
+                if odd:   # uprobes registrados fuera del inicio de una función: se dice dónde y qué hacer
+                    why.append(("uprobe_mid", {"path": vma["path"], "at": f"0x{odd[0]:x}", "n": str(len(odd))}))
+                else:
+                    why.append(("rewritten", {"path": vma["path"], "kb": str(vma["anon"])}))
         vma = None
         if not is_head or "x" not in part[1]:
             continue
@@ -1986,6 +2047,11 @@ def trust_text(code: str, a: dict) -> str:
     if code == "rewritten":
         return tr("its code in memory was rewritten ({path}, {kb} kB): restart smbd", path=_v(a, "path"),
                   kb=_v(a, "kb"))
+    if code == "uprobe_mid":
+        return tr("a uprobe registered at {at} of {path} ({n} in all) is not at the start of a function (bpftrace "
+                  "func+N, or a library without symbols): Arx treats it as rewritten code. If it is your tracing, stop "
+                  "it or place it at the start of the function, then restart smbd; if nobody here traces smbd, "
+                  "investigate", at=_v(a, "at"), path=_v(a, "path"), n=_v(a, "n"))
     if code == "touched":
         who = tr("{comm} ({by}, {exe})", comm=_v(a, "comm"), by=_v(a, "by"),
                  exe=_v(a, "by_exe") if a.get("by_exe") else tr("it already exited"))
