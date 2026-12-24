@@ -12515,8 +12515,8 @@ ES = {
         "el núcleo no avisa a Arx de los procesos nuevos desde las {at} UTC; Arx sigue pidiéndoselo",
     "the kernel tells about every process that starts: one it did not tell about is worth a look":
         "el núcleo avisa de cada proceso que nace: conviene mirar uno del que no avisó",
-    "{n} pid(s) given meanwhile (threads count); the {m} process(es) still running were checked":
-        "{n} pid dados entretanto (los hilos cuentan); se revisaron los {m} procesos que siguen vivos",
+    "{n} process(es) and thread(s) started meanwhile; the {m} process(es) still running were checked":
+        "{n} procesos e hilos nacieron entretanto; se revisaron los {m} procesos que siguen vivos",
     "{n} process(es) started without the kernel telling Arx, and were checked when found: {names}":
         "{n} proceso(s) nacieron sin que el núcleo avisara a Arx, y se revisaron al encontrarlos: {names}",
     " · the kernel is not telling Arx about new processes now":

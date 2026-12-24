@@ -3374,16 +3374,6 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
 PROCS_AGAIN_S = 10.0   # aunque no haya nacido ningún proceso, cada cuánto se recorren otra vez los descendientes de Arx
 
 
-def _births(path: str = "/proc/stat") -> bytes | None:
-    """Los procesos e hilos que han nacido desde que arrancó el sistema: el núcleo solo suma. Mientras sea el mismo número, los
-    hijos de Arx son los que ya se vieron, o menos. None si no se sabe."""
-    try:
-        with open(path, "rb") as f:
-            return next((ln.split()[1] for ln in f if ln.startswith(b"processes ")), None)
-    except (OSError, IndexError):
-        return None
-
-
 # ── lo ajeno en los cgroups de Arx (verificación 0.1.2, S-N3; verificación final N3) ─────────────────────────────
 # Estar en el cgroup no hace a nadie Arx, pero sí gasta su techo (TasksMax), y el guardián lo necesita para contener.
 # El gate mata lo que no es de Arx, y solo deja lo que systemd está colocando. Las exenciones (verificación final N3):
@@ -5398,7 +5388,8 @@ class Keeper:
     def _arx_procs(self) -> dict[int, int]:
         """arx_procs. Los descendientes se recorren (cada hilo de cada proceso, en /proc) solo si ha nacido alguien en el
         sistema desde la vez anterior, o si el proceso principal de una unidad es otro."""
-        now, born = time.monotonic(), _births()       # antes de mirar: lo que nazca entre medias se ve la vez siguiente
+        from arx.modules import procid
+        now, born = time.monotonic(), procid.births()     # antes de mirar: lo que nazca entre medias se ve la vez siguiente
         of = (born, [(_main_pid(unit), tuple(_ambiguous.get(unit) or ())) for unit, _role in PROTECTED_UNITS])
         seen = self.__dict__.setdefault("_procs_seen", {"of": None, "at": -1e18, "procs": {}})
         if born is None or of != seen["of"] or now - seen["at"] >= PROCS_AGAIN_S:

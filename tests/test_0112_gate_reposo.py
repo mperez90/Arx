@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import sdbus  # noqa: E402
-from arx.modules import arxprog, bpflsm, gate, kbrake, kguard, kshield, pkgseal, rootcheck, rpmdb, selfprotect, statsig, vitals  # noqa: E402
+from arx.modules import arxprog, bpflsm, gate, kbrake, kguard, kshield, pkgseal, procid, rootcheck, rpmdb, selfprotect, statsig, vitals  # noqa: E402
 from test_0112_cuentas_sdbus import FakeSystemd, _Fake  # noqa: E402
 
 GUARD, GATE = "arx.service", "arx-gate.service"
@@ -257,38 +257,29 @@ class WhatTheGateReadsAgain(unittest.TestCase):
 
     def test_the_descendants_of_arx_only_if_somebody_was_born(self):
         k = selfprotect.Keeper({})
-        walks, last, now, mains, alive = [], [b"77"], [100.0], {GUARD: 500, GATE: 600}, {500: 1, 501: 1, 600: 1}
+        walks, last, now, mains, alive = [], [77], [100.0], {GUARD: 500, GATE: 600}, {500: 1, 501: 1, 600: 1}
         with mock.patch.object(selfprotect, "arx_procs", lambda: walks.append(1) or {500: 1, 501: 4, 600: 2}), \
-                mock.patch.object(selfprotect, "_births", lambda: last[0]), \
+                mock.patch.object(procid, "births", lambda: last[0]), \
                 mock.patch.object(selfprotect, "_main_pid", mains.get), \
                 mock.patch.object(selfprotect, "_stat", lambda p: (1, alive[p]) if p in alive else None), \
                 mock.patch.object(selfprotect.time, "monotonic", lambda: now[0]):
-            for change, n in ((lambda: None, 1), (lambda: None, 1), (lambda: last.__setitem__(0, b"78"), 2),
+            for change, n in ((lambda: None, 1), (lambda: None, 1), (lambda: last.__setitem__(0, 78), 2),
                               (lambda: mains.update({GUARD: 900}), 3), (lambda: now.__setitem__(0, 111.0), 4),
                               (lambda: selfprotect._ambiguous.update({GATE: [1, 2]}), 5), (lambda: last.__setitem__(0, None), 6),
                               (lambda: None, 7)):
                 change()
                 self.assertEqual((k._arx_procs(), len(walks)), ({500: 1, 501: 4, 600: 2}, n))
             selfprotect._ambiguous.clear()
-            last[0] = b"79"
+            last[0] = 79
             k._arx_procs()
             for start in (None, 2):                          # terminó, y su pid es ahora de otro: sin recorrer nada, ya no está
                 alive.pop(501, None) if start is None else alive.update({501: start})
                 self.assertEqual((k._arx_procs(), len(walks)), ({500: 1, 600: 2}, 8))
             alive[501] = 1
             self.assertEqual(k._arx_procs(), {500: 1, 501: 4, 600: 2})
-            last[0] = b"80"
+            last[0] = 80
             alive.pop(600)
             self.assertEqual((k._arx_procs(), len(walks)), ({500: 1, 501: 4}, 9))                  # terminó mientras se miraba
-
-    def test_who_has_been_born(self):
-        with open(self.status, "w") as f:
-            f.write("cpu  1 2 3\ncpu0 1 2 3\nintr 99 0 0\nctxt 5\nbtime 1700000000\nprocesses 6789\nprocs_running 2\n")
-        self.assertEqual(selfprotect._births(self.status), b"6789")
-        with open(self.status, "w") as f:
-            f.write("cpu  1 2 3\n")
-        self.assertIsNone(selfprotect._births(self.status))
-        self.assertIsNone(selfprotect._births(self.status + "-no"))
 
     def test_a_tool_is_resolved_only_where_it_is(self):
         d = os.path.realpath(os.path.dirname(self.status))
@@ -299,7 +290,6 @@ class WhatTheGateReadsAgain(unittest.TestCase):
                 pass
         os.symlink("lvm", f"{d}/usr/bin/swapon")
         seen, real = [], os.path.realpath
-        from arx.modules import procid
         with mock.patch.object(kshield, "TOOL_DIRS", (f"{d}/usr/bin", f"{d}/bin", f"{d}/no")), \
                 mock.patch.object(procid, "trusted_file", lambda p: None if p.endswith("fsck") else os.stat(p)), \
                 mock.patch.object(kshield.os.path, "realpath", lambda p: seen.append(p) or real(p)):
@@ -432,7 +422,6 @@ class WhatTheGateReadsAgain(unittest.TestCase):
                 with open(f"{d}/opt/{comm}/{n}", "w"):
                     pass
             os.symlink(f"{d}/opt/{comm}/{comm}", f"{d}/proc/{pid}/exe")
-        from arx.modules import procid
         with mock.patch.object(kshield, "RUNTIME_GLOBS", ()), mock.patch.object(kshield, "RUNTIME_CONFIGS", ()), \
                 mock.patch.object(procid, "trusted_file", os.stat):
             comms = kshield._comms(f"{d}/proc")
