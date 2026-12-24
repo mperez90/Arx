@@ -94,6 +94,7 @@ NAMES = {
     "T1609": "Container Administration Command",
     "T1610": "Deploy Container",
     "T1620": "Reflective Code Loading",
+    "T1528": "Steal Application Access Token",
     "T1685": "Disable or Modify Tools",
     "T1685.004": "Disable or Modify Tools: Disable or Modify Linux Audit System Log",
     "T1685.006": "Disable or Modify Tools: Clear Linux or Mac System Logs",
@@ -119,6 +120,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "credential_guessed": ("T1110", "T1078"),
     "outbound_sweep": ("T1046", "T1021"),
     "log_injection": ("T1685",),
+    "bot_token_shared": ("T1528",),   # otro lee el bot de Arx con su token
     "web_log_forged": ("T1685",),   # 0.1.2 · lim-red (L2-3): líneas inventadas en el registro de acceso web
     "own_mark_foreign": ("T1685",),   # 0.1.2 · lim-red (revisión #1): pasar por los sockets de Arx
     "flow_overflow": ("T1685",),   # 0.1.2 · lim-red (revisión #8): relleno para que el C2 no se siga

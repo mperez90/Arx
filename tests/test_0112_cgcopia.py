@@ -335,15 +335,18 @@ class TheMountCallsTheCodeMakes(unittest.TestCase):
     # rev-cgvista3: el superbloque de cgroup2 solo lo reconfigura el guardián (cgroupfs.restore_options → _reconfigure:
     # fspick + fsconfig); la unidad del gate las sigue negando
     GUARDIAN_ONLY = {"fspick", "fsconfig"}
+    # la raíz propia del proceso que compila y pasa las reglas (yara._build_root): lo lanza el guardián, nunca el gate
+    SCANNER_ONLY = {"pivot_root"}
 
     def test_exactly_these_and_none_denied(self):
         used = _mount_calls_in_code()
-        self.assertEqual(set(used), {"mount", "umount2", "open_tree", "mount_setattr"} | self.GUARDIAN_ONLY, used)
+        self.assertEqual(set(used), {"mount", "umount2", "open_tree", "mount_setattr"} | self.GUARDIAN_ONLY | self.SCANNER_ONLY, used)
         self.assertEqual(used["open_tree"] | used["mount_setattr"], {"cgroupfs.py"})
         self.assertEqual(set().union(*(used[c] for c in self.GUARDIAN_ONLY)), {"cgroupfs.py"})
+        self.assertEqual(set().union(*(used[c] for c in self.SCANNER_ONLY)), {"yara.py"})
         lines = _service_lines(gate.unit_text("/usr/bin/arx"))
         denied = set(next(x for x in lines if x.startswith("SystemCallFilter=~")).split("~", 1)[1].split())
-        gate_used = set(used) - self.GUARDIAN_ONLY
+        gate_used = set(used) - self.GUARDIAN_ONLY - self.SCANNER_ONLY
         self.assertFalse(denied & gate_used, denied & gate_used)
         self.assertEqual(denied, MOUNT_CALLS - gate_used - {"umount"})   # umount: en estas arquitecturas no hay
 
@@ -362,7 +365,7 @@ class TheMountCallsTheCodeMakes(unittest.TestCase):
                     if isinstance(child, ast.Call):
                         f = child.func
                         called = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
-                        if called in ("restore_options", "_reconfigure"):
+                        if called in ("restore_options", "_reconfigure", "cg_options_findings"):
                             callers.setdefault(called, set()).add((path.name, fn))
                         if called == "_syscall" and child.args and isinstance(child.args[0], ast.Name) and \
                                 child.args[0].id in ("SYS_FSPICK", "SYS_FSCONFIG"):
@@ -372,6 +375,10 @@ class TheMountCallsTheCodeMakes(unittest.TestCase):
         self.assertEqual(callers.get("fs"), {("cgroupfs.py", "_reconfigure")})
         self.assertEqual(callers.get("_reconfigure"), {("cgroupfs.py", "restore_options")})
         self.assertEqual(callers.get("restore_options"), {("selfprotect.py", "cg_options_findings")})
+        # cgvista4: el repaso, solo desde el guardián (su barrido, su arranque y su propio aviso del núcleo)
+        self.assertEqual(callers.get("cg_options_findings"), {("selfprotect.py", "keep_dropin"),
+                                                              ("selfprotect.py", "guardian_cg_watch"),
+                                                              ("selfprotect.py", "series")})
 
 
 class WhoTouchesTheWritableCopy(unittest.TestCase):

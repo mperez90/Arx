@@ -203,7 +203,14 @@ def _add(args) -> int:
             return 1
         new_secrets["proxy"] = proxy
         spec["proxy_host"] = urllib.parse.urlsplit(proxy).hostname   # sin usuario ni clave, como url_host
+    asked = False
     if new_secrets:
+        # el pase antes de escribir sus secretos: el gate renueva sus huellas con él (selfprotect.DEST_OPS)
+        from arx import accounts
+        if accounts.exist():
+            if accounts.authorize("configure", f"export add {args.name}") is None:
+                return 1
+            asked = True
         sec = config.load_secrets()
         for k, v in new_secrets.items():
             sec[sinks.secret_key(args.name, k)] = v
@@ -213,7 +220,7 @@ def _add(args) -> int:
     runner.forget(args.name)                      # un destino viejo con ese nombre no deja su cursor
     runner.init_cursor(args.name, bool(args.backfill))
     from arx.modules import config_cli
-    ok, why = config_cli.official_save(cfg, f"export add {args.name}")
+    ok, why = config_cli.official_save(cfg, f"export add {args.name}", asked=asked)
     if not ok:
         if new_secrets:                           # sin el destino, tampoco quedan sus secretos
             sec = config.load_secrets()

@@ -385,6 +385,16 @@ class ItIsTold(unittest.TestCase):
         self.assertNotIn("ftrace_enabled", out(self.GOOD))
 
 
+class TheGuardianReadsThemAll(unittest.TestCase):
+    def test_in_one_go(self):
+        from arx.modules import gatebreak
+        with mock.patch.object(gate, "read_events", lambda: ["e"]), mock.patch.object(gate, "findings", lambda evs: [("gate", evs)]), \
+                mock.patch.object(gatebreak, "answer") as answer, mock.patch.object(gate, "health_findings", lambda: ["health"]), \
+                mock.patch.object(ftguard, "local_findings", lambda: ["switches"]):
+            self.assertEqual(guard._gate_findings(), [("gate", ["e"]), "health", "switches"])
+        answer.assert_called_once_with(["e"])
+
+
 class TheGateStarts(Kernel):
     """El orden al arrancar: los interruptores antes de los grupos de fanotify; y sin ellos el gate sigue."""
 
@@ -414,7 +424,7 @@ class TheGateStarts(Kernel):
                 mock.patch.object(gate, "_update_state", lambda fn, wait=0: True), \
                 mock.patch.object(gate, "_sd_notify", lambda m: None), \
                 mock.patch.object(gate, "keeps_verifier", lambda: True), \
-                mock.patch.object(gate, "_verifier_only", lambda cfg, fg=None: seen.update(fg=fg) or 0), \
+                mock.patch.object(gate, "_verifier_only", lambda cfg, fg=None, opens="off": seen.update(fg=fg) or 0), \
                 mock.patch.object(ftguard.Guard, "start", start), mock.patch.object(gate.Gate, "open", opened):
             self.assertEqual(gate.run_service({"gate": {"mode": "observe"}, "protect": {"enabled": True}}), 0)
         return order, seen["fg"], out.getvalue()
@@ -497,7 +507,7 @@ class TheKeeper(Kernel):
         loads = []
 
         class SelfGuard:
-            def __init__(self):
+            def __init__(self, ring=None):
                 loads.append(1)
                 raise OSError(errno.EINVAL, "x")
         names = ("_remember_dns_watch", "_identity_events", "_sweep_foreign", "_audit_units", "_sync_modules",

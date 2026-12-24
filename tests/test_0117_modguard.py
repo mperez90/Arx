@@ -18,7 +18,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import modguard, selfprotect  # noqa: E402
+from arx.modules import kshield, modguard, selfprotect  # noqa: E402
 
 OFF = {"hooks": {"read": 1, "load": 2, "bpf": 3}, "arg": {"read": 1, "load": 0, "bpf": 0, "attr": 1},
        "group_leader": 16, "start": 24}
@@ -202,7 +202,15 @@ class ProtectIdsCost(unittest.TestCase):
         self.assertGreater(len(self.reads), n)
 
     def test_arx_processes_are_listed_once_per_sync(self):
+        # como root, sync() carga de verdad: nada se fija en el bpffs del sistema, y lo cargado se suelta al acabar
+        pins = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, pins, True)
+        for p in (mock.patch.object(self.b, "PIN_ROOT", pins),
+                  mock.patch.object(kshield.PinStore, "_bpffs", staticmethod(lambda *a: False))):
+            p.start()
+            self.addCleanup(p.stop)
         k = selfprotect.Keeper({"modules": {"guard": "enforce"}, "protect": {"enabled": True}})
+        self.addCleanup(k.close)
         k.mg = mock.Mock(own_fds=lambda: [], prog_ids=set(), hold_attempts=lambda: [])
         k.sg = mock.Mock(fds=[])
         k.mg_mode = "enforce"

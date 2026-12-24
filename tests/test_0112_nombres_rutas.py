@@ -64,9 +64,12 @@ NOT_PATHS = {
         "un PDF de Arx",
     ("modules/ransomware.py", 'f"{sorted(keys)}|{since}"'): "pids y una hora",
     ("modules/remote.py", 'f"{did}|{now}|{argv}"'): "una orden del chat (JSON)",
+    ("modules/yara.py", 'f"size={plan[\'size\']},nr_inodes=4096,mode=0755"'): "números",
+    ("modules/yara.py", 'f"arx-yara-child: {step} ({os.strerror(err) if err else \'-\'})\\n"'): "un paso y un errno",
     ("modules/secretreads.py", "repr([[_sig(p) for p in (*parts, *runs, *site)], near])"):
         "repr() escapa los sustitutos",
     ("modules/secretreads.py", "repr([[p, h] for p, _s, h in near])"): "repr() escapa los sustitutos",
+    ("modules/selfprotect.py", 'f"arx-set-made|{boot}|{name}"'): "el arranque y el nombre de un conjunto de Arx",
     ("modules/selfprotect.py", 'f"{unit} {shown}"'): "una unidad de Arx y sus topes",
     ("modules/smbprobe.py", "name"): "el nombre de un símbolo ELF, del código",
     ("modules/vaccines.py", 'f"{host}|{vid}"'): "el nombre del equipo y un id",

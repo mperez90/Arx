@@ -944,6 +944,7 @@ sudo arx status --json     # lo mismo, para scripts
 | `bloqueos T1` | bloqueos automáticos en vigor. `⚠ FRENO DE SEGURIDAD activo` significa que Arx ha dejado de actuar solo por ahora (ver [10.3](#103-salvaguardas)) |
 | modo | `observar (lo inequívoco se sigue conteniendo)`, `proteger (--enforce)`, `solo observar` (nada automático, por `"observe_only": true`) o `aún no ha corrido` |
 | procesos, captura | el vigilante de procesos del kernel y la captura de procesos breves. `descartados` u `overflow` por encima de 0 significan que se perdieron eventos |
+| raíces web | solo cuando recorrer una raíz web entera lleva más de una hora: cuánto. Los scripts nuevos se ven al escribirse; esto es la comprobación de detrás, que sigue donde se quedó |
 | ficheros sensibles | la vigilancia con fanotify de shadow, claves y credenciales: `completa`, `parcial`, `degradada` o `no disponible` |
 | salud | la salud del propio guardián: los sensores en vivo que vigila, detectores o barridos que fallan y el sitio que queda para su estado (ver [11.8](#118-arx-doctor-de-verdad-está-protegiendo-arx-este-servidor)) |
 | alertas | canales configurados |
@@ -1022,6 +1023,11 @@ enseña nada a la línea base (eso es `arx accept`): deja anotada tu decisión, 
 lo vigila y te avisa recordándote que lo deshiciste. Un incidente con varias acciones (una reverse
 shell: su canal bloqueado y su proceso suspendido; un contenedor: su red cortada y su proceso parado)
 sale una sola vez y se deshace entero. Los comandos específicos de abajo siguen funcionando.
+
+La contención de una cuenta, un servicio o un contenedor ([10.3](#103-salvaguardas)) sale con todo lo que reúne, cada
+cosa con su propio id. `sudo arx undo <su id>` la suelta entera; `sudo arx undo <id de una cosa>` suelta solo esa.
+Soltarla entera no es un veredicto sobre cada cosa: durante un día Arx solo vigila esas mismas cosas (con señales claras
+de ataque, solo en esos mismos procesos), y lo nuevo que haga la misma cuenta se contiene otra vez.
 
 #### `arx blocks`: lo que una intrusión dejó bloqueado sin plazo
 
@@ -1171,7 +1177,7 @@ sudo arx ai level high=3 med=2       # autonomía por gravedad (subirla pide tu 
 sudo arx ai shadow off               # que actúe dentro de sus niveles (pide tu cuenta); `on` para volver
 sudo arx ai history                  # lo que juzgó, lo que propuso, lo que decidió
 sudo arx ai label <id> tp|fp|unsure  # tu etiqueta: con ellas se mide la precisión
-sudo arx ai decisions                # lo que revertiste y Arx recuerda (--forget para que vuelva a actuar)
+sudo arx ai decisions                # lo que revertiste o soltaste y Arx recuerda (--forget para que vuelva a actuar)
 sudo arx ai spend                    # consultas, tokens y coste de los últimos 7 días
 sudo arx ai learned                  # lo que confirmaste como normal (add <fp> pide tu cuenta; --forget)
 sudo arx ai key set kimi             # tu clave de API (se pide sin eco) de openai, anthropic o kimi (Moonshot)
@@ -1267,7 +1273,10 @@ de un lote van al operador (los más graves primero; los veredictos que puede re
 sin él, con la respuesta de siempre de Arx, y el aviso dice qué tope saltó), como mucho `ai.steps_per_hour` (60)
 consultas del operador por hora (el 30 % para lo bajo y lo medio) y tres juicios por tipo de incidente crítico y
 cuenta por hora (los siguientes te llegan a ti citando el incidente anterior, sin modelo; la defensa determinista actúa
-como siempre). Un veredicto solo se reutiliza para el mismo comportamiento, y el aviso lo dice. Con un tope alcanzado
+como siempre). Lo que provoca un solo actor (una cuenta, un servicio, un contenedor, una dirección) gasta como mucho un
+cuarto de cada tope, también de la reserva, y un tercio de las acciones automáticas del operador. Las direcciones cuentan
+por red (/24 en IPv4, /48 en IPv6), y todo lo que viene de la red junto gasta como mucho la mitad: el resto es para lo
+que pasa dentro del servidor. Lo que se pregunta y lo que se avisa van por gravedad y por turnos, para que el ruido de uno no ocupe el sitio de los demás. Un veredicto solo se reutiliza para el mismo comportamiento, y el aviso lo dice. Con un tope alcanzado
 se sigue reutilizando un veredicto ya dado. Cuando se gasta el 30 % de lo bajo y lo medio, una entrada de gravedad baja
 lo dice: lo grave y lo crítico siguen yendo al modelo. Quien provoca alertas para gastar tu clave se topa con estos límites; el aviso de
 gasto inusual lo dice. Usa también una clave solo para Arx con límite de gasto en tu proveedor. Opcional: `ai.models.triage`
@@ -1871,7 +1880,9 @@ resumen:
 | «Dentro del contenedor … alguien ejecutó nsenter/mount/docker…» (alto) | Avisó | Un intento de huida, salvo que la imagen lo haga por diseño (`arx accept <id>`) |
 | «Un proceso del contenedor … está fuera de él, en el espacio de montaje / la raíz / los cgroups del host» (crítico con drift: algo soltado en ese contenedor, un `release_agent` de cgroup o un proceso que se sacó a sí mismo del cgroup del contenedor; alto sin él) | Crítico: con `--enforce`, guardó una copia y congeló el contenedor entero (Kubernetes: sin red y el proceso suspendido). Alto: solo avisó, porque los drivers de almacenamiento y de red (Longhorn, OpenEBS, Cilium, NVIDIA) entran en el host con lo que traía su imagen | Crítico: trata el host como comprometido. Alto y un driver tuyo: `sudo arx accept <id>` (por repositorio de imagen) |
 | «… del contenedor … está hablando con el docker.sock del host» (alto) | Avisó | Si no es Portainer, Traefik o una herramienta tuya: para ese contenedor |
-| «El servidor web escribió un script nuevo …» con firma de webshell (crítico) | Lo movió a la cuarentena, también sin `--enforce` | `sudo arx restore <id>` solo si era tuyo |
+| «El servidor web escribió un script nuevo …» con firma de webshell (crítico) | Lo movió a la cuarentena, también sin `--enforce`. Con una cuenta por sitio (un pool de PHP-FPM cada uno, cPanel, Plesk), cuenta que lo escribiera el proceso web; lo que subes por SFTP o FTP con esa misma cuenta, no | `sudo arx restore <id>` solo si era tuyo |
+| «Apareció … un script nuevo con la firma de un webshell», o «un script que ya estaba en … lleva ahora la firma de un webshell» (alto) | Avisó, sin mover nada: es de la cuenta de un sitio, y no lo escribió ni el servidor web ni alguien que entró (una tarea programada, un despliegue), o no se vio quién lo escribió. Entrar es SSH, SFTP, FTP, la consola o un escritorio; `su`, cron o un temporizador, no | Si no es tuyo: quítalo, cambia las contraseñas del sitio y mira qué tiene programado esa cuenta (crontab, `at`, temporizadores) |
+| «Apareció un script nuevo … y no se vio quién lo escribió» (bajo; alto en un directorio de subidas) | Avisó, sin mover nada: solo se dice cuando se perdió algún aviso de lo que se escribía ahí | Un despliegue tuyo: `sudo arx accept <id>`. Si no, quítalo |
 | «El servidor web inyectó código de webshell en un script que ya existía» (crítico) | Avisó; la cuarentena espera por ti (tumbaría esa página) | `sudo arx authorize <id>`, y repón la página desde tu despliegue |
 | «El servidor web reescribió un script que ya existía» (medio), o «reescribió N scripts (¿una actualización desde el panel?)» (leve) | Avisó | Una actualización: `sudo arx accept <id>`. Si no, compara la página con tu despliegue |
 | «… llamó a …php: un script que escribió el propio servidor web hace N min» (crítico si ese script lleva firma de webshell; si no, alto, también en un directorio de subidas: un plugin recién instalado desde el panel se ve igual. Un `.user.ini` o `.htaccess` solo tiene firma si `auto_prepend_file` apunta a las subidas, a un temporal o fuera de la raíz web, o si un manejador convierte `.jpg`, `.png`, `.txt`… en PHP o CGI; Wordfence, NinjaFirewall, cPanel MultiPHP y los enlaces permanentes de WordPress no) | Crítico: movió el script a la cuarentena y bloqueó a quien lo llamaba (temporal) si la respuesta fue 2xx y el núcleo vio a esa dirección conectarse de verdad a los puertos web (conntrack: una conexión establecida; dos si el registro lo puede escribir la cuenta web, como nginx en Debian, Ubuntu o RHEL tras logrotate; un SYN falsificado no basta). Nunca una dirección propia, interna, de metadatos de la nube o de una CDN, ni un proxy de confianza del servidor web (`set_real_ip_from`, `RemoteIPTrustedProxy`) o listado en `web.trusted_proxies` de la configuración. Una dirección que trae buena parte del tráfico solo se menciona. Las mismas reglas deciden si se bloquea una fuerza bruta HTTP | Crítico: trata el sitio como comprometido y busca cómo llegó ese script. Alto: revisa ese script; un plugin tuyo: `sudo arx accept <id>` |
@@ -1940,8 +1951,10 @@ oficial de Telegram para crear bots es a su vez un bot llamado **@BotFather**.
    incidencias. Cópialo: lo pegarás en Arx en el paso siguiente.
 
 Usa un bot por servidor, creado solo para Arx. No reutilices un bot que ya use otro programa: dos
-programas no pueden leer los mensajes del mismo bot (Arx avisaría de que «otro programa lee los
-mensajes de este bot» y dejaría Telegram solo para las alertas salientes).
+programas no pueden leer los mensajes del mismo bot. Si otro los lee, alguien más tiene el token: Arx da un aviso alto
+por todos los canales («otro programa está leyendo los mensajes del bot de Telegram de Arx») y `arx doctor` lo sigue
+diciendo. También cuentan las lecturas sueltas: Arx suma las de los últimos 7 días, aunque se reinicie. **Renueva el token:** en Telegram, abre @BotFather, manda `/revoke`, elige el bot y pega el token nuevo en
+`sudo arx setup` (paso 6). Hasta entonces, no mandes códigos por ese chat.
 
 ### 9.3 Paso 3: conecta el bot con Arx
 
@@ -2456,16 +2469,28 @@ entrará por la consola de tu proveedor).
   cuenta; nunca las demás sesiones de la misma cuenta. Un proceso que un administrador arrancó con
   `sudo -u <cuenta>` conserva el uid de acceso del administrador, así que la dirección del administrador nunca se toma
   como origen de la intrusión de esa cuenta: Arx deja el origen sin saber antes que bloquear a quien ejecutó `sudo`.
-- El freno de seguridad limita las acciones automáticas por hora en tres niveles; al pasar el límite, Arx
-  solo observa:
-  - por origen: como mucho 3 para la misma unidad, programa o cuenta (no para la IP de un atacante: volver a
-    cortarla no añade riesgo, y así se contiene cada paso de un ataque desde una sola IP);
-  - por tipo de acción: 20 para la red (IP, puertos), 10 para procesos, 6 para servicios y 6 para el resto;
-  - en total: 40.
+- El freno de seguridad limita las acciones automáticas por hora. Cada actor (una cuenta, un servicio, un contenedor)
+  tiene su propio cupo, así que lo que gasta uno no lo pagan los demás:
+  - por actor y tipo de acción: 10 sobre procesos, 20 sobre puertos, 6 sobre servicios y 6 sobre el resto, y como mucho 3
+    de un tipo sobre la misma unidad o programa;
+  - en total: 40 en todo el servidor, y un solo actor nunca cuenta más de 8. Pasado el total, Arx solo observa;
+  - lo que viene de la red (bloquear una dirección) tiene cupos propios y nunca gasta estos;
+  - lo que Arx no puede atribuir a nadie se contiene por lo que sí sabe (el proceso padre, el fichero, el tipo de
+    hallazgo), y todo ello junto cuenta como un solo actor.
 
-  Los hallazgos críticos conservan una pequeña reserva en cada nivel, y el freno se rearma solo. Como cada
-  tipo tiene su propio cupo, un atacante que hace ruido desde muchas IP no puede agotarlo para dejar
-  ciega la contención de procesos.
+  Los hallazgos críticos conservan una pequeña reserva en cada nivel, y el freno se rearma solo.
+
+  **Un actor que agota su cupo sigue contenido.** Lo siguiente que haga va a una sola contención suya, que crece con él
+  y se deshace de una vez (`arx undo <id>`): sus procesos señalados, retenidos o sin red. Si las señales son inequívocas
+  (un minero, una reverse shell, un programa solo en memoria…), una cuenta corriente queda además congelada entera 60
+  minutos: sus sesiones, lo que tenga en cron, todo lo que corre. Un contenedor de Docker, Podman o nerdctl se congela
+  entero cuando quien actúa en él es la cuenta que lo lleva. Nunca se congela entero un servicio (solo se paran sus
+  procesos señalados; el servicio sigue), root, una cuenta que administra el servidor o que tiene abierta una sesión de
+  administración, una cuenta del sistema, la sesión desde la que corre el propio Arx ni lo que marcaste en
+  `out_of_bounds`. Si hoy ya la soltaste, las mismas señales no la congelan otra vez; una nueva, sí
+  ([7.4](#74-arx-undo-deshacer-cualquier-cosa-que-arx-hizo-por-su-cuenta)). Quién es el actor lo dice el núcleo: la porción de cgroups de una cuenta, el
+  contenedor, la sesión de entrada (sobrevive a `sudo` y a `su`, y es la dueña de las tareas de cron de esa cuenta), la
+  cuenta del proceso o su unidad.
 - Frenar una inundación tiene su propio límite por hora, para que un atacante no pueda agotar antes el
   freno de seguridad con acciones baratas.
 - Una cuenta no se puede bloquear si eso dejara el servidor sin nadie que pueda administrarlo.
@@ -2595,7 +2620,7 @@ después contra su paquete: si no lo instaló ninguno, llega un aviso alto y no 
 |---|---|---|---|
 | Hacerse root con una capacidad abusada (`setuid`) | **Se niega** y se para | **Se niega** y se para | Se apunta (informativo) |
 | Tomar un grupo sensible (0, disk, docker, shadow, sudo, wheel, adm) con `setgid`/`setgroups`, desde el espacio de nombres de usuario del host | **Se niega** y se para | Se apunta | Se apunta (informativo) |
-| Cargar un programa BPF (modguard) | **Se niega** | Se apunta | Se apunta |
+| Cargar un programa BPF, con lo que el núcleo pide para cargarlo (modguard) | **Se niega** | Se apunta | Se apunta |
 | Abrir la memoria de sshd, sudo o un agente de claves | Se apunta (alto) | Se apunta (alto si su programa es de un paquete; crítico, y se suspende al lector, si no) | Se apunta (informativo) |
 | Escribir un disco montado, BLKPG, su dispositivo de paso directo | Se apunta (alto) | Se apunta; se para solo desde un sitio temporal o un programa de ningún paquete | Se apunta (informativo) |
 | Conectarse al agente de SSH de otra persona | Se apunta (alto) | Se apunta; se para solo desde un sitio temporal o un programa de ningún paquete | Se apunta (informativo) |
@@ -3480,9 +3505,23 @@ semana, lo que nadie aceptó se deniega. Un hash malicioso se deniega siempre. E
 este servidor; la de un sistema que corre dentro (LXC, nspawn) se escribe con la ruta de su cgroup, por ejemplo
 `--unit lxc.payload.web/system.slice/app.service`. **Las sesiones de administración (root, sudo,
 wheel) nunca estorban.** Una denegación es un hallazgo alto («bloqueado antes de correr»), con el servicio o la cuenta
-que lo intentó; en modo observar, uno bajo («el gate habría bloqueado»). En una cuenta es además un paso de su
+que lo intentó; en modo observar, uno bajo («el gate habría bloqueado»). Muchos programas distintos denegados al mismo
+en unos minutos salen en un solo hallazgo, y el gate los sigue denegando: una cuenta, un servicio o un contenedor solo,
+o varias cuentas corrientes, nunca lo devuelven a observar. En una cuenta es además un paso de su
 historia (sección 10.1): justo después de entrar desde un sitio nuevo, con una llave recién puesta, confirma una
 intrusión y la cuenta queda contenida.
+
+Cuando algo general rompe varios servicios a la vez (una actualización, un ajuste de todo el servidor), el gate mira a esos
+servicios durante una hora en vez de pararlos, y todo lo demás sigue igual. Hace falta que en diez minutos se les deniegue
+a cuatro servicios del sistema, al menos tres de ellos tal como los dejó su paquete firmado, y vale solo para lo que
+ejecuta root o una cuenta del sistema. Recibes un hallazgo alto con los servicios, la hora a la que acaba y los paquetes
+que acababan de cambiar. Un servicio cuya unidad creó o cambió alguien en la última hora, y no su paquete, sigue denegado
+y hace crítico el hallazgo. Al acabar la hora el gate vuelve a impedir solo y te dice qué corrió mientras tanto, para que
+permitas lo que necesiten para siempre (`sudo arx gate allow <ruta> --unit <unidad>`). Un gate que se reinicia mientras
+tanto impide hasta que el guardián vuelve a decir de quién es cada uno de esos servicios; tras reiniciar el servidor,
+impide sin más. `sudo arx gate` enseña los servicios que ahora solo mira, y `sudo arx gate prevent` lo acaba en el acto:
+el gate no vuelve por su cuenta a solo mirar esos servicios hasta que pasa una semana sin que se les deniegue nada. Un
+hash malicioso conocido no corre nunca, tampoco entonces.
 
 Por qué no puede colgar tu servidor: **nunca marca binarios del sistema** (un exec de `/usr/bin` nunca espera a Arx,
 pase lo que pase con el gate); corre **sin tope de CPU** y con el peso más alto; y systemd lo vigila
@@ -4253,7 +4292,7 @@ horas de silencio y `/callar`, solo los críticos.
 **El bot no responde a los comandos.** El control desde el chat tiene que estar activado
 (`arx setup`, paso 6, «s»), Arx tiene que estar de guardia (`systemctl status arx`) y tienes que
 escribir desde el chat que detectó Arx. Si el journal dice «Otro programa lee los mensajes de este
-bot», otro programa usa el mismo token: crea un bot solo para Arx (sección 9.2).
+bot», otro programa usa el mismo token: renuévalo y dale a Arx un bot solo suyo (sección 9.2).
 
 **Me rechaza todos los códigos.** Pon en automático el reloj del móvil, y el del servidor también
 (`timedatectl`). Cada código sirve una vez: espera al siguiente. Tras 3 códigos incorrectos seguidos, Arx te hace
@@ -4275,8 +4314,9 @@ vez de presumir de una cobertura que no tiene.
 **Algo está bloqueado y no quiero esperar 60 minutos.** `sudo arx unblock <ip|id>`, y después
 `sudo arx accept <id>` para que no se vuelva a bloquear.
 
-**`⚠ FRENO DE SEGURIDAD activo`.** 40 acciones automáticas en la última hora. Por ahora Arx solo avisa.
-Revisa `sudo arx status` y los incidentes; se rearma solo.
+**`⚠ FRENO DE SEGURIDAD activo`.** 40 acciones automáticas en la última hora, de varios actores. Por ahora Arx solo
+avisa. Revisa `sudo arx status` y los incidentes; se rearma solo. Una línea «cupo por hora agotado: acciones sobre
+procesos de la cuenta …» es otra cosa: esa cuenta gastó su parte, y sigue contenida ([10.3](#103-salvaguardas)).
 
 **«Arx está perdiendo eventos».** Algo está inundando el servidor de programas nuevos. La alerta dice
 quién. Si es tuyo (una compilación grande, una prueba), no pasa nada; con `--enforce`, un origen sin

@@ -684,6 +684,11 @@ def check_alerts(c: dict) -> dict:
         if bad:
             status = WARN
             fixes.append(tr("a test message did not arrive: sudo arx setup (step 6)"))
+    from arx.modules import telegram
+    if "telegram" in channels and telegram.shared_token():
+        status = WARN
+        parts.append(tr("another program reads the messages of the Telegram bot: its token is in other hands"))
+        fixes.insert(0, telegram.renew_text())
     return _check("alerts", status, " · ".join(parts), fixes[0] if fixes else "")
 
 
@@ -1123,9 +1128,8 @@ def check_tpm(c: dict) -> dict:
     gate = (selfprotect.ask_gate({"op": "status"}) or {}).get("tpm")
     st = gate if isinstance(gate, dict) and "tpm2" in gate else tpmseal.status()
     if not st["tpm2"]:   # es el hardware, no una configuración: se dice sin pedir nada
-        return _check("tpm", OK, tr("no TPM2 here: the gate state is not sealed to this machine (a restored copy of "
-                                     "it is not detected); with or without it, no code from before the gate started "
-                                     "is accepted"))
+        return _check("tpm", OK, tr("no TPM2 here: the gate keeps its state without sealing it to the hardware; with or "
+                                     "without it, no code from before the gate started is accepted"))
     try:
         users = tpmusers.detect()
     except Exception:  # noqa: BLE001
@@ -1159,8 +1163,8 @@ def check_tpm(c: dict) -> dict:
                       tr("turn protect.tpm_strict off for them, or keep their programs on a filesystem that gives it "
                          "(ext4, xfs, btrfs)"))
     if not st["nv"]:
-        return _check("tpm", WARN, tr("TPM2 without a usable monotonic counter ({why}): a restored copy of the gate "
-                                     "state is not detected", why=st.get("nv_why") or "?") + extra)
+        return _check("tpm", WARN, tr("TPM2 without a usable monotonic counter ({why}): the gate state is sealed "
+                                     "without it", why=st.get("nv_why") or "?") + extra)
     if st.get("secure_boot") is not True:
         return _check("tpm", WARN, tr("gate state sealed to the TPM, but with no boot binding: Secure Boot is off, so "
                                      "PCR 7 does not tell a trusted boot from another") + extra,
@@ -1288,7 +1292,14 @@ def check_gate_secrets(c: dict) -> dict:
                                                "previous gate ({why}); the gate tries again by itself", why=m.group(1)),
                       tr("if it lasts, look at  journalctl -u arx-gate"))
     if state.startswith("waiting"):
-        from arx.modules import selfprotect
+        orphaned = selfprotect.secrets_orphaned()
+        if orphaned:   # pinroot (lab): nadie vivo lo sujeta, nadie se lo va a pasar
+            return _check("gate_secrets", FAIL, tr("the gate waits for the set that guards the accounts' code secrets, "
+                                                   "and nobody alive holds it ({sets}): nobody is going to hand it "
+                                                   "over, and meanwhile no account code can be checked",
+                                                   sets=", ".join(os.path.basename(p) for p in orphaned)),
+                          tr("way out: restart the server (keeps every code), or each account makes its code again "
+                             "with its 12 recovery words:  sudo arx account recover <name>"))
         if not selfprotect.guard_running():
             return _check("gate_secrets", FAIL, tr("the gate waits for the set that guards the accounts' code secrets "
                                                    "and Arx's guard, the one that hands it over, is not running: no "
@@ -1297,6 +1308,13 @@ def check_gate_secrets(c: dict) -> dict:
                                                "accounts' code secrets ({state}): meanwhile no account code can be "
                                                "checked", state=state), tr("look at  arx protect status"))
     if state.startswith("unpinned"):
+        if "PermissionError" in state or "Errno 1]" in state:   # pinroot: otro guardaba el sitio al crearlo
+            return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel only while the "
+                                                   "gate runs ({state}): another process held the place of those sets "
+                                                   "when it made its own; the gate tries again by itself",
+                                                   state=state),
+                          tr("look at who made the sets:  ls -l /sys/fs/bpf  and the critical about them in  "
+                             "journalctl -u arx"))
         return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel only while the gate "
                                                "runs ({state})", state=state),
                       tr("mount bpffs at /sys/fs/bpf to keep them guarded when it stops"))

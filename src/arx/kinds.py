@@ -60,7 +60,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                      N_("a service in its first week ran something that not only root could put there; it is blocked after that "
                         "week unless you accept it")),
     "gate_avalanche": (0, N_("log and alert"), True,
-                       N_("too many denials in a minute: the gate went back to observing so it breaks nothing")),
+                       N_("something general (an update, a setting) broke several services at once: for an hour the gate watches "
+                          "them instead of stopping them, and then it prevents again by itself")),
     "integrity": (2, N_("revert the critical file to a known good copy"), True,
                   N_("altering credentials or system files is sensitive → needs your word")),
     "listen_ports": (1, N_("block the port in the firewall (temporary, auto-expires)"), True,
@@ -144,6 +145,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                         N_("without its key, a bait's echo cannot be opened: plant new ones with a new key")),
     "canary_echo_flooded": (0, N_("log and alert outside the host, with the bait's story"), True,
                             N_("the bait is in use: someone flooded the relay after its first uses")),
+    "bot_token_shared": (0, N_("log and alert on every channel; renew the bot's token"), True,
+                         N_("only you can give the bot a new token; until then, whoever has it reads the chat")),
     "canary_key_read": (0, N_("log and alert; with the key on disk, rotate the echo baits with a new key"), True,
                         N_("whoever read it knows which files are baits")),
     "intel_ip": (1, N_("block the IP in the firewall (temporary, auto-expires)"), True,
@@ -157,6 +160,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                            N_("the password worked after a burst of failures: change it; the block buys time")),
     "service_login_new": (0, N_("log and alert"), True,
                           N_("a new place for a known account can be travel or a stolen password: you know which")),
+    "run0_session": (0, N_("log who asked for it"), True,
+                     N_("run0 is systemd's own way to open a session of another account, like sudo")),
     "auth_bruteforce": (1, N_("block the source IP in the firewall (temporary, auto-expires)"), True,
                         N_("stops the brute force without touching the attacked account (that is "
                            "Tier 2)")),
@@ -434,7 +439,8 @@ _NO_PLAN = (
 
 # tipos de línea del registro de incidentes que no son hallazgos (record)
 EVENT_KINDS: frozenset[str] = frozenset({
-    "accepted", "account_kept_locked", "adopted_while_maturing", "arx_uninstalled", "ai_action", "ai_budget_exhausted",
+    "accepted", "account_kept_locked", "actor_frozen", "adopted_while_maturing", "arx_uninstalled",
+    "ai_action", "ai_budget_exhausted",
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",

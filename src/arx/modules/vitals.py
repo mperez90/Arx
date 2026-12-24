@@ -238,8 +238,8 @@ def swallowed(where: str, error: BaseException) -> None:
     (un proceso que terminó, un fichero que se movió) es lo esperable al leer /proc o el disco; un TypeError, un
     KeyError o un AttributeError es un error del código que, apartado, no se veía. Sin cerrojo: se llama también desde
     manejadores de señal y en el camino de cada evento del gate."""
-    if isinstance(error, OSError):
-        return
+    if isinstance(error, OSError) or getattr(type(error), "expected", False) is True:
+        return             # lo del sistema, o una situación conocida que quien la tiene ya reintenta y dice (SealUnavailable)
     _count_silenced(where, error)
 
 
@@ -1149,21 +1149,29 @@ def _kubelet_driver(pid: str, proc: str) -> str | None:
 DPKG_STATUS = "/var/lib/dpkg/status"
 DPKG_INFO = "/var/lib/dpkg/info"
 _kubelet_pkg: dict = {"sig": None, "ok": False}
+_kubelet_here: dict = {"sig": None, "ok": False}
 
 
 def kubelet_installed(status_path: str | None = None) -> bool:
     """¿Hay un paquete kubelet instalado? De la base de paquetes (el estado de dpkg, o rpmdb.sqlite), sin procesos
-    (vale en el gate) y no por que exista un fichero llamado kubelet (revisión R1 de rendimiento3)."""
+    (vale en el gate) y no por que exista un fichero llamado kubelet (revisión R1 de rendimiento3). Se lee otra vez solo
+    si la base cambió: el gate lo pregunta en cada repaso."""
+    from arx.modules import pkgseal, rpmdb, statsig
     path = status_path or DPKG_STATUS
-    if os.path.exists(path):
-        from arx.modules import pkgseal
-        return any(rec.get("name") == "kubelet" for rec in pkgseal.read_status(path).values())
+    dpkg = statsig.settling_at(path)
     try:
-        from arx.modules import rpmdb
-        d = rpmdb.db()
-        return d is not None and d.header_of("kubelet") is not None
+        sig = (path, dpkg) if dpkg else rpmdb.generation()    # None: rpm acaba de escribir, y no se guarda nada
+        if sig and _kubelet_here["sig"] == sig:
+            return _kubelet_here["ok"]
+        if dpkg:
+            ok = any(rec.get("name") == "kubelet" for rec in pkgseal.read_status(path).values())
+        else:
+            d = rpmdb.db()
+            ok = d is not None and d.header_of("kubelet") is not None
     except Exception:  # noqa: BLE001 - sin base que leer, no hay paquete que lo diga
         return False
+    _kubelet_here.update(sig=sig, ok=ok)
+    return ok
 
 
 def seal_stamp() -> int | None:
@@ -1716,6 +1724,7 @@ def reset() -> None:
         _slice_writer.update(at=float("-inf"), who=None, told=None, seal=None)
         _slice_gate.update(at=float("-inf"), who=None, seal=None)
         _kubelet_pkg.update(sig=None, ok=False)
+        _kubelet_here.update(sig=None, ok=False)
         _kubelet_stale.clear()
 
 
