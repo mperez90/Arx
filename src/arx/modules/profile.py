@@ -133,9 +133,10 @@ def _package_transaction(pid, unit: str) -> bool:
             return True
         st = execwatch._stat(cur)
         cur = st[0] if st else None
-    try:
-        with open(f"/sys/fs/cgroup/{unit}/cgroup.procs", newline="\n") as f:
-            pids = [int(x) for x in f.read().split()[:64] if x.isdigit()]
+    from arx.modules import selfprotect
+    try:   # desde la copia del árbol: un cgroup.procs tapado no hace pasar a nadie por una transacción de paquetes
+        pids = [int(x) for x in selfprotect._cg_text(f"{CGROUP_ROOT}/{unit}/cgroup.procs", 1 << 16).split()[:64]
+                if x.isdigit()]
     except OSError:
         return False
     return any(procring.package_manager(p) for p in pids)
@@ -546,23 +547,27 @@ def _live_cgroups(fresh: bool = False) -> dict[int, str]:
     `fresh`: sin la memoria del barrido. Para decidir quién ha MUERTO no vale un mapa tomado al empezar: un servicio que se
     reinició después, y ya se fijó, parecería muerto."""
     def read() -> dict[int, str]:
+        from arx.modules import selfprotect
         out: dict[int, str] = {}
-        todo = [("", 0)]
-        while todo:
-            rel, depth = todo.pop()
-            try:
-                with os.scandir(f"{CGROUP_ROOT}/{rel}" if rel else CGROUP_ROOT) as it:
-                    for e in it:
-                        if not e.is_dir(follow_symlinks=False):
-                            continue
-                        sub = f"{rel}/{e.name}" if rel else e.name
-                        if depth:
-                            out[e.stat(follow_symlinks=False).st_ino] = sub
-                        # el nivel 2, de todo; más abajo, solo por los slices del sistema (sin sesiones ni contenedores)
-                        if not depth or (e.name.endswith(".slice") and depth + 1 < LEVEL_MAX and not _NOT_SERVICES.match(sub)):
-                            todo.append((sub, depth + 1))
-            except OSError:
-                continue  # el slice desapareció entre medias
+        with selfprotect._cg_view(CGROUP_ROOT, ns=True) as (r, base, _real):   # la copia del árbol, no la ruta
+            if r is None:
+                return out
+            todo = [("", 0)]
+            while todo:
+                rel, depth = todo.pop()
+                try:
+                    found = r.entries(selfprotect._rel(base, rel))
+                except OSError:
+                    continue  # el slice desapareció entre medias
+                for name, isdir, ino in found:
+                    if not isdir:
+                        continue
+                    sub = f"{rel}/{name}" if rel else name
+                    if depth:
+                        out[ino] = sub
+                    # el nivel 2, de todo; más abajo, solo por los slices del sistema (sin sesiones ni contenedores)
+                    if not depth or (name.endswith(".slice") and depth + 1 < LEVEL_MAX and not _NOT_SERVICES.match(sub)):
+                        todo.append((sub, depth + 1))
         return out
     return read() if fresh else sweepcache.memo(("cgroup", "names"), read) or {}
 
@@ -925,13 +930,15 @@ def _net_of(ip: str) -> str:
 
 # ── sujetos ──────────────────────────────────────────────────────────────────
 def _cgroup_exists(path: str) -> bool:
-    return os.path.isdir(f"/sys/fs/cgroup/{path}")
+    from arx.modules import selfprotect
+    return selfprotect._cg_isdir(f"{CGROUP_ROOT}/{path}")
 
 
 def _cgroup_id(path: str) -> str | None:
     """El número con el que nft muestra el cgroup cuando ya no existe (su inodo en cgroup v2)."""
+    from arx.modules import selfprotect
     try:
-        return str(os.stat(f"/sys/fs/cgroup/{path}").st_ino)
+        return str(selfprotect._cg_stat(f"{CGROUP_ROOT}/{path}").st_ino)
     except OSError:
         return None
 
@@ -2651,9 +2658,9 @@ def _started_after(path: str, when) -> bool:
 
 
 def _cgroup_pids(path: str) -> list[int]:
+    from arx.modules import selfprotect
     try:
-        with open(f"/sys/fs/cgroup/{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
-            return [int(x) for x in f.read().split()]
+        return [int(x) for x in selfprotect._cg_text(f"{CGROUP_ROOT}/{path}/cgroup.procs", 1 << 20).split()]
     except (OSError, ValueError):
         return []
 

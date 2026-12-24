@@ -48,6 +48,7 @@ NOT_PATHS = {
     ("modules/canaryecho.py", 'f"arx-ticket-v1|{week}|{os.urandom(16).hex()}"'): "hex",
     ("modules/doctor.py", 'f"scontext={ctx} "'): "un contexto de SELinux",
     ("modules/execscript.py", 'f"arx_{name}"'): "el nombre de un mapa o de un programa BPF de Arx",
+    ("modules/bpflsm.py", 'f"{__version__}|{platform.release()}"'): "la versión de Arx y la del núcleo",
     ("modules/kbrake.py", 'f"arx_brk_{hook}"[:15]'): "el nombre de un programa BPF de Arx",
     ("modules/kguard.py", 'f"arx_kc_{hook}"[:15]'): "el nombre de un programa BPF de Arx",
     ("modules/kguard.py", "name"): "VICTIMS: nombres de funciones del núcleo, del código",
@@ -66,6 +67,7 @@ NOT_PATHS = {
     ("modules/secretreads.py", "repr([[_sig(p) for p in (*parts, *runs, *site)], near])"):
         "repr() escapa los sustitutos",
     ("modules/secretreads.py", "repr([[p, h] for p, _s, h in near])"): "repr() escapa los sustitutos",
+    ("modules/selfprotect.py", 'f"arx-set-made|{boot}|{name}"'): "el arranque y el nombre de un conjunto de Arx",
     ("modules/selfprotect.py", 'f"{unit} {shown}"'): "una unidad de Arx y sus topes",
     ("modules/smbprobe.py", "name"): "el nombre de un símbolo ELF, del código",
     ("modules/vaccines.py", 'f"{host}|{vid}"'): "el nombre del equipo y un id",

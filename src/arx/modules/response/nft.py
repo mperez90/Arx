@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
-import os
 import re
 import socket
 import struct
@@ -655,9 +654,10 @@ def _confined_cgroups(confines: list[dict]) -> list:
         paths = [str(e.get("path", "")) for e in (rv.get("units") or []) + (rv.get("scopes") or [])]
         paths += [f"system.slice/system-{e['template']}.slice" for e in rv.get("templates") or []
                   if isinstance(e, dict) and e.get("template")]
+        from arx.modules import selfprotect
         for path in paths:
             try:
-                out.append((path, os.stat(f"/sys/fs/cgroup/{path}").st_ino))
+                out.append((path, selfprotect._cg_stat(f"{selfprotect.CGROUP_ROOT}/{path}").st_ino))
             except OSError:
                 out.append((path, None))
     return sorted(out, key=repr)

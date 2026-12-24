@@ -521,6 +521,33 @@ def _v_free_2c8f2019(off: dict, m: dict) -> bytes:
     return assemble(out + ["out", mov_imm(0, 0), exit_()])
 
 
+def _v_free_238f02b5(off: dict, m: dict) -> bytes:
+    """pinroot (dev 0.1.2, con P2 y antes de mirar si el líder es nulo): task_free."""
+    out = [
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),
+        ("jeq_imm", 1, 0, "out"),
+        ldx_w(2, 1, off["pid"]),
+        ldx_w(3, 1, off["tgid"]),
+        ("jne_reg", 2, 3, "out"),
+        ldx_dw(2, 1, off["group_leader"]),
+        ("jne_reg", 2, 1, "out"),
+        stx_w(10, 3, -16),
+        ldx_dw(2, 1, off["start"]),
+        div_imm(2, NSEC_PER_TICK),
+        stx_dw(10, 2, -8),
+        st_dw(10, -24, 1),
+    ]
+    for role in (ROLE_GATE, ROLE_GUARD, ROLE_RELAY):
+        nxt = f"free_next{role}"
+        out += [st_w(10, -12, role), ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16),
+                call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, nxt),
+                ld_map_fd(1, m["gone"]), mov_reg(2, 10), add_imm(2, -16), mov_reg(3, 10), add_imm(3, -24),
+                mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE),
+                nxt]
+    return assemble(out + ["out", mov_imm(0, 0), exit_()])
+
+
 def _v_open_0f8ed0e5(off: dict, m: dict) -> bytes:
     """El open del esquema 4 hasta 77904260 (variante 0f8ed0e5): file->f_inode sin comparar con 0."""
     return assemble([
@@ -578,7 +605,7 @@ def _v_ptrace_7340bf5a(off: dict, m: dict) -> bytes:
     ])
 
 OLD_BUILDS = {
-    "l_free": (_v_free_2c8f2019,),
+    "l_free": (_v_free_2c8f2019, _v_free_238f02b5,),
     "l_ptrace": (_v_ptrace_a2d824ca, _v_ptrace_7340bf5a,),
     "l_kill": (_v_kill_21fb7237, _v_kill_b5114a90,),
     "l_ioctl": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5,),
@@ -595,6 +622,7 @@ DIGEST_OFF = {'group_leader': 1, 'start': 2, 'f_inode': 3, 'i_ino': 4, 'i_sb': 5
 DIGEST_MAPS = {'who': 3, 'files': 4, 'pins': 5, 'ids': 6, 'occupied': 7, 'tries': 8, 'episode': 9, 'gone': 10}
 DIGESTS = {
     "_v_free_2c8f2019": "2c8f2019",
+    "_v_free_238f02b5": "238f02b5",
     "_v_open_24807a19": "24807a19",
     "_v_rename_082b6510": "082b6510",
     "_v_umount_a7892f18": "a7892f18",

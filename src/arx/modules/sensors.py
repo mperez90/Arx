@@ -3656,10 +3656,10 @@ def _cgroup_rate(cg: str, now: float, cache: dict) -> float | None:
     """Núcleos que gastó el cgroup desde la última lectura; None si no se puede saber (se mira el proceso)."""
     if cg in cache:
         return cache[cg]
+    from arx.modules import selfprotect
     rate = None
-    try:
-        with open(f"{CG_ROOT}/{cg}/cpu.stat", encoding="ascii", newline="\n") as f:
-            usage = int(f.readline().split()[1])
+    try:   # desde la copia del árbol: un cpu.stat tapado no esconde lo que gasta
+        usage = int(selfprotect._cg_text(f"{CG_ROOT}/{cg}/cpu.stat").split("\n", 1)[0].split()[1])
         prev = _cg_cpu.get(cg)
         _cg_cpu[cg] = (usage, now)
         if prev and now > prev[1]:

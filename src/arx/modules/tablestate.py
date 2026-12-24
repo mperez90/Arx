@@ -24,7 +24,6 @@ import contextlib
 import functools
 import hashlib
 import math
-import os
 import re
 import subprocess
 import sys
@@ -91,7 +90,9 @@ def _passes(sets, ports: list[list[int]]) -> dict[str, tuple[str, list[str]]]:
     from arx.modules import selfnet
     from arx.modules.response import confinement
     out = {}
-    if own := selfnet.own_cgroup() or next((c for c in SERVICE if os.path.isdir(f"/sys/fs/cgroup/{c}")), None):
+    from arx.modules import selfprotect
+    if own := selfnet.own_cgroup() or next((c for c in SERVICE if selfprotect._cg_isdir(f"{selfprotect.CGROUP_ROOT}/{c}")),
+                                           None):
         out["own"] = ("", _lines(selfnet.mark_rules("", own)))
     for level, name in confinement._CONFINE_SETS.items():
         if confinement._allow_set(level, 4) in sets:

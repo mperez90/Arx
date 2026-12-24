@@ -35,6 +35,7 @@ import re
 import select
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -45,7 +46,7 @@ from pathlib import Path
 from arx import config, i18n, memo, runcmd
 from arx.i18n import tr
 from arx.modules import arxprog, statsig, unitcheck, vitals
-from arx.textio import kernel_set, textlines, textread
+from arx.textio import textlines, textread
 from arx.modules import treeops
 
 DROPIN = "/etc/systemd/system/arx.service.d/50-arx-protect.conf"
@@ -120,8 +121,7 @@ def limits_in_use_why(unit: str, props: dict, root: str | None = None) -> str | 
         if not isinstance(n, int) or isinstance(n, bool):
             continue
         try:
-            with open(os.path.join(base, current), encoding="ascii", newline="\n") as f:
-                used = int(f.read().strip())
+            used = int(_cg_text(os.path.join(base, current)).strip())
         except (OSError, ValueError):
             continue
         if n < used * LIMITS_USE_MARGIN:
@@ -1224,7 +1224,8 @@ def config_suspicious(old: dict | None, new: dict | None) -> list[str]:
         schema = config_cli._schema()
     except Exception:  # noqa: BLE001 - sin el esquema, nada se da por inofensivo
         schema = {}
-    a, b = _flat(old), _flat(new)
+    # una sección vacía es como no tenerla: quitar lo último que había en ella (o escribirla vacía) no es otro cambio
+    a, b = ({k: v for k, v in _flat(d).items() if v != {}} for d in (old, new))
     return [k for k in sorted(set(a) | set(b))
             if a.get(k) != b.get(k) and not _free_change(k, a.get(k), b.get(k), k in b, schema)]
 
@@ -1264,43 +1265,109 @@ def _descendants(d: str) -> int | None:
 # ancla del lanzamiento y quién hay en cada cgroup se leen desde la raíz de cgroup2 abierta una vez (arx.cgroupfs.Root:
 # cgroup2 de verdad, y la raíz, no la de un espacio de nombres), con openat2 sin cruzar montajes. Un árbol que no es el
 # de /sys/fs/cgroup (las pruebas) se abre donde está.
-_cgroot: dict = {"root": None, "why": None}
+_cgroot: dict = {"root": None, "why": None, "kind": None, "at": None, "told": None}
+CGROOT_RETRY_S = 30.0          # rev-cgvista2 (2): sin montaje propio, se vuelve a intentar cada esto
+OWN_MOUNT = ("open_tree",)
+INIT_CGROUP_NS = 0xEFFFFFFB    # el inodo del espacio de cgroups inicial (cgroupfs.INIT_CGROUP_NS)
+
+
+def cg_kind() -> str | None:
+    """rev-cgvista2 (3): «v1» si no hay ningún cgroup2 montado (cgroup v1 sin la jerarquía unificada); «ns» si este
+    proceso está en un espacio de cgroups que no es el inicial y pid 1 también (todo el sistema en un contenedor); None
+    si nada de eso. En esos casos la vista de los cgroups de Arx no aplica: lo dice doctor, sin aviso.
+    rev-cgvista3 (4): «private» si el espacio es solo de este proceso (pid 1 está en otro: ProtectControlGroups=private
+    o un drop-in parecido en la unidad) o no se puede saber (con PrivatePIDs=, /proc/1 es el propio proceso): ahí sí
+    hay aviso, en crítico."""
+    from arx import cgroupfs
+    try:
+        mine = os.stat("/proc/self/ns/cgroup").st_ino
+    except OSError:
+        mine = None
+    if mine is not None and mine != INIT_CGROUP_NS:
+        if os.getpid() == 1:
+            return "private"
+        try:
+            return "ns" if os.stat("/proc/1/ns/cgroup").st_ino == mine else "private"
+        except OSError:
+            return "private"
+    # rev-cgvista3 (revisión, C2): «v1» solo si cgroup2 no se ha montado nunca en este arranque (el núcleo enseña la
+    # línea «0::» de /proc/<pid>/cgroup desde que alguien lo monta, y ya no la quita): desmontado después, no aplica
+    return "v1" if sys.platform.startswith("linux") and cgroupfs.cgroup2_options() is None and not _cg2_ever() \
+        else None
+
+
+def _cg2_ever(path: str = "/proc/self/cgroup") -> bool:
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(1 << 16)
+    except OSError:
+        return False
+    return any(line.startswith(b"0::") for line in raw.split(b"\n"))
+
+
+def _open_cg_root():
+    """H1 de rev-clase7: una copia separada del montaje de cgroup2 (lo montado debajo en este espacio de montajes no tapa
+    nada de lo que se mira); sin poder hacerla, la ruta y `checkable()` falso. En un árbol híbrido, Root toma unified/."""
+    from arx import cgroupfs
+    try:
+        return cgroupfs.Root(CGROUP_ROOT, clone=True), None
+    except OSError as e:
+        return None, f"{CGROUP_ROOT}: {e}"
 
 
 def _cg_root():
     """La raíz de verdad (cgroup2): CGROUP_ROOT o, en un árbol híbrido, su unified/. None si no hay (y por qué, en
-    _cgroot["why"])."""
-    from arx import cgroupfs
+    _cgroot["why"]; y si es que no aplica, en _cgroot["kind"]). Sin copia propia (open_tree), se vuelve a intentar cada
+    CGROOT_RETRY_S (un fallo de un momento no deja el peor modo para siempre)."""
     r = _cgroot["root"]
+    now = time.monotonic()
     if r is not None and r.fd >= 0:
+        if r.how in OWN_MOUNT or (_cgroot.get("at") is not None and now - _cgroot["at"] < CGROOT_RETRY_S):
+            return r
+        better, _why = _open_cg_root()
+        _cgroot["at"] = now
+        if better is not None and better.how in OWN_MOUNT:
+            # rev-cgvista3 (revisión, menor): la de antes no se cierra aquí (otro hilo puede estar resolviendo desde ella
+            # y su número se reutilizaría): se retira y queda abierta
+            _cgroot.setdefault("retired", []).append(r)
+            _cgroot.update(root=better, why=None)
+            return better
+        if better is not None:
+            better.close()
         return r
-    why = None
-    for path in (CGROUP_ROOT, os.path.join(CGROUP_ROOT, "unified")):
-        try:
-            # H1 de rev-clase7: una copia separada del montaje (lo montado debajo en este espacio de montajes no tapa
-            # nada de lo que se mira); sin poder hacerla, la ruta
-            r = cgroupfs.Root(path, clone=True)
-        except OSError as e:
-            why = why or f"{path}: {e}"
-            continue
-        _cgroot.update(root=r, why=None)
-        return r
-    _cgroot.update(root=None, why=why)
-    return None
+    r, why = _open_cg_root()
+    _cgroot.update(root=r, why=why, at=now, kind=None if r is not None else cg_kind())
+    return r
 
 
 @contextlib.contextmanager
-def _cg_view(root: str):
-    """(raíz, ruta relativa de `root` en ella, ¿es la de verdad?). Para /sys/fs/cgroup, la raíz abierta una vez; para un
-    árbol de prueba, uno abierto en el directorio más alto que sigue siendo del árbol (tiene cgroup.controllers)."""
+def _cg_view(root: str, ns: bool = False):
+    """(raíz, ruta relativa de `root` en ella, ¿es la de verdad?). Para /sys/fs/cgroup, la copia del guardián
+    (cgroupfs.writable_tree, abierta al arrancar) o, sin ella (el gate, una orden suelta), la raíz abierta una vez: las
+    dos comprobadas (cgroup2, la raíz del árbol y la de PID 1). Con `ns` y dentro de un contenedor (cg_kind «ns»), la
+    raíz de su espacio (cgroup2, sin pedir que sea la del anfitrión): lo que se protege en el núcleo no la usa. La
+    jerarquía v1 «systemd» (/sys/fs/cgroup/systemd), la suya (cgroup v1). Sin ninguna, None (y cg_tree_why dice por
+    qué). Para un árbol de prueba, uno abierto en el directorio más alto que sigue siendo del árbol."""
     from arx import cgroupfs
     ab = os.path.abspath(root)
+    v1 = f"{CGROUP_ROOT}/systemd"
+    if ab == v1 or ab.startswith(v1 + "/"):
+        main = cgroupfs.writable_tree() or _cg_root()
+        if main is None or _at_unified(main):
+            # sin cgroup2 en /sys/fs/cgroup (v1, o un híbrido con cgroup2 en unified/): la jerarquía v1 «systemd». Con
+            # cgroup2 ahí, un cgroup de primer nivel que se llame «systemd» es suyo
+            r = _cg_other_root("v1")
+            yield (r, os.path.relpath(ab, v1) if ab != v1 else "", True) if r is not None else (None, None, True)
+            return
     if ab == CGROUP_ROOT or ab.startswith(CGROUP_ROOT + "/"):
-        r = _cg_root()
+        r = cgroupfs.writable_tree() or _cg_root() or (_cg_other_root("ns") if ns else None)
         if r is None:
             yield None, None, True
             return
-        yield r, os.path.relpath(ab, CGROUP_ROOT).replace("unified/", "", 1) if ab != CGROUP_ROOT else "", True
+        rel = os.path.relpath(ab, CGROUP_ROOT) if ab != CGROUP_ROOT else ""
+        if _at_unified(r) and (rel == "unified" or rel.startswith("unified/")):
+            rel = rel[len("unified"):].lstrip("/")   # solo el prefijo, y solo si la raíz abierta es la de unified/
+        yield r, rel, True
         return
     top = ab
     while os.path.exists(os.path.join(os.path.dirname(top), "cgroup.controllers")) and os.path.dirname(top) != top:
@@ -1316,8 +1383,213 @@ def _cg_view(root: str):
         r.close()
 
 
+def _at_unified(r) -> bool:
+    """¿Es la raíz abierta la de unified/ (un árbol híbrido: cgroup2 en /sys/fs/cgroup/unified)?"""
+    return str(getattr(r, "path", "") or "").rstrip("/") == f"{CGROUP_ROOT}/unified"
+
+
+def cg_is_unified(root: str = CGROUP_ROOT) -> bool:
+    """¿cgroup2 con systemd en `root` misma (no en su unified/ de un híbrido): cgroup.controllers y system.slice, desde
+    la copia? En un híbrido todos los sockets están en la raíz de v2 y una regla por nivel de cgroup no casaría."""
+    with _cg_view(root, ns=True) as (r, base, _real):
+        if r is None or _at_unified(r):
+            return False
+        try:
+            return r.exists(_rel(base, "cgroup.controllers")) and stat.S_ISDIR(r.stat(_rel(base, "system.slice")).st_mode)
+        except OSError:
+            return False
+
+
 def _rel(*parts: str) -> str:
     return "/".join(p.strip("/") for p in parts if p and p.strip("/") not in ("", "."))
+
+
+# lo que el gate y el guardián leen o escriben del árbol de cgroups va por la raíz abierta (cgroupfs): un montaje encima
+# de una ruta no cambia lo que ven (lo fija una guardiana de test_0112_cgvista)
+class NoTree(OSError):
+    """Sin la raíz del árbol de cgroups (cg_tree_why dice por qué): lo de debajo no se mira por su ruta."""
+
+
+@contextlib.contextmanager
+def _cg_at(path: str, ns: bool = True):
+    """(raíz, ruta relativa) de algo del árbol de cgroups, desde la de _cg_view de su carpeta (la raíz misma, si es
+    ella). `ns`: dentro de un contenedor, la raíz de su espacio (ver _cg_view). NoTree sin raíz."""
+    ab = os.path.abspath(path)
+    if ab == CGROUP_ROOT:
+        with _cg_view(ab, ns) as (r, base, _real):
+            if r is None:
+                raise NoTree(errno.ENODEV, "no cgroup2 root", path)
+            yield r, base
+        return
+    d, name = os.path.split(ab)
+    with _cg_view(d, ns) as (r, base, _real):
+        if r is None:
+            raise NoTree(errno.ENODEV, "no cgroup2 root", path)
+        yield r, _rel(base, name)
+
+
+_cgother: dict = {}
+
+
+def _cg_other_root(kind: str):
+    """La raíz que no es la del sistema, abierta una vez y comprobada por su tipo: «ns», la del espacio de cgroups de un
+    contenedor en el que está PID 1 (cg_kind «ns»); «v1», la jerarquía v1 «systemd». None si no aplica o no se abre."""
+    from arx import cgroupfs
+    now = time.monotonic()
+    got = _cgother.get(kind)
+    if got is not None and (got[0] is not None or not got[1] or now - got[2] < CGROOT_RETRY_S):
+        return got[0]
+    r, applies = None, True
+    try:
+        if kind == "ns":
+            applies = cg_kind() == "ns"
+            r = cgroupfs.Root(CGROUP_ROOT, clone=True, nsroot=True) if applies else None
+        elif kind == "v1":   # sin ella, Root no se abre
+            r = cgroupfs.Root(f"{CGROUP_ROOT}/systemd", magic=cgroupfs.CGROUP_SUPER_MAGIC, clone=True)
+    except OSError:
+        r = None
+    _cgother[kind] = (r, applies, now)   # un fallo de un momento se vuelve a intentar cada CGROOT_RETRY_S
+    return r
+
+
+def cg_tree_why() -> str | None:
+    """Por qué no hay raíz del árbol de cgroups de este equipo (no es cgroup2, no es la raíz o no es la de PID 1, o no
+    aplica: «v1», «ns», «private»); None si la hay. Quien lee el árbol y no la tiene lo dice con esto."""
+    from arx import cgroupfs
+    if cgroupfs.writable_tree() is not None or _cg_root() is not None or _cg_other_root("ns") is not None:
+        return None      # en un contenedor, la de su espacio: lo de cg_tree_findings sí se mira
+    return _cgroot.get("kind") or _cgroot.get("why") or "?"
+
+
+def cg_tree_findings() -> list[dict]:
+    """En cada barrido del guardián: sin raíz del árbol de cgroups, se dice (una vez por motivo); lo que lee de él
+    (contenedores, perfiles, procesos escondidos, mantenimiento, presión, confinamientos) no se mira por la ruta."""
+    if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return []
+    why = cg_tree_why()
+    if why is None or _cgroot.get("told") == why:
+        _cgroot["told"] = why
+        return []
+    _cgroot["told"] = why
+    return findings([{"at": time.time(), "action": "self_cgroup_tree", "why": why}])
+
+
+def _cg_text(path: str, limit: int = 4096, ns: bool = True) -> str:
+    with _cg_at(path, ns) as (r, rel):
+        return r.read(rel, limit).decode("ascii", "replace")
+
+
+def _cg_stat(path: str, ns: bool = True) -> os.stat_result:
+    """os.stat desde la copia del árbol. `ns=False` para lo que va al núcleo: dentro de un contenedor, sin raíz."""
+    with _cg_at(path, ns) as (r, rel):
+        return r.stat(rel)
+
+
+def _cg_exists(path: str) -> bool:
+    try:
+        _cg_stat(path)
+        return True
+    except OSError:
+        return False
+
+
+def _cg_isdir(path: str) -> bool:
+    try:
+        return stat.S_ISDIR(_cg_stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _cg_opendir(path: str) -> int:
+    """Un descriptor de una carpeta del árbol (para enganchar un programa a ese cgroup), abierto desde la copia."""
+    with _cg_at(path) as (r, rel):
+        return r._dir(rel)
+
+
+def _cg_entries(path: str) -> list[tuple[str, bool, int]]:
+    """[(nombre, es carpeta, inodo)] de una carpeta del árbol, desde la raíz. NoTree sin raíz; OSError si no se puede."""
+    with _cg_view(path, ns=True) as (r, base, _real):
+        if r is None:
+            raise NoTree(errno.ENODEV, "no cgroup2 root", path)
+        return r.entries(base)
+
+
+def cg_path_of_id(cg_id, root: str = CGROUP_ROOT, depth: int = 8, cache: dict | None = None) -> str | None:
+    """La ruta (relativa) del cgroup con ese id (el inodo de su carpeta), desde la raíz abierta; None si no está. Con
+    `cache` (id → ruta), lo de antes se comprueba antes de buscar."""
+    if not isinstance(cg_id, int) or cg_id <= 1:
+        return None
+    with _cg_view(root, ns=True) as (r, base, _real):
+        if r is None:
+            return None
+        hit = (cache or {}).get(cg_id)
+        if hit:
+            with contextlib.suppress(OSError):
+                if r.stat(_rel(base, hit)).st_ino == cg_id:
+                    return hit
+        todo, seen = [("", 0)], 0
+        while todo and seen < 20000:
+            rel, d = todo.pop()
+            try:
+                found = r.entries(_rel(base, rel))
+            except OSError:
+                continue
+            for name, isdir, ino in found:
+                if not isdir:
+                    continue
+                seen += 1
+                sub = f"{rel}/{name}" if rel else name
+                if ino == cg_id:
+                    if cache is not None:
+                        if len(cache) > 512:
+                            cache.clear()
+                        cache[cg_id] = sub
+                    return sub
+                if d + 1 < depth:
+                    todo.append((sub, d + 1))
+    return None
+
+
+_NO_TREE = "/proc/self/fd/-1"     # una ruta que no lleva a nada: sin copia del árbol, nada se hace por /sys/fs/cgroup
+
+
+def cg_tree_dir() -> str:
+    """La copia del árbol de cgroups como carpeta (/proc/self/fd/N: la de escritura del guardián o la raíz abierta con
+    open_tree), para quien escribe por rutas (el congelador). Sin copia, _NO_TREE (y cg_tree_why dice por qué)."""
+    from arx import cgroupfs
+    r = cgroupfs.writable_tree()
+    if r is None:
+        r = next((c for c in (_cg_root(), _cg_other_root("ns")) if c is not None and getattr(c, "how", None) ==
+                  "open_tree"), None)   # en un contenedor, la copia de su espacio (el congelador de sus servicios)
+    return f"/proc/self/fd/{r.fd}" if r is not None else _NO_TREE
+
+
+def _cg_list(path: str) -> list[tuple[str, bool]]:
+    """[(nombre, es carpeta)] de una carpeta del árbol, desde la raíz. NoTree sin raíz; OSError si no se puede."""
+    with _cg_view(path, ns=True) as (r, base, _real):
+        if r is None:
+            raise NoTree(errno.ENODEV, "no cgroup2 root", path)
+        return r.listdir(base)
+
+
+def _cg_put(path: str, text: str) -> None:
+    """Escribe `text` en un fichero del árbol de cgroups (entero, desde el principio)."""
+    with _cg_at(path) as (r, rel):
+        fd = r.open(rel, os.O_WRONLY | os.O_TRUNC)
+        try:
+            os.write(fd, text.encode("ascii"))
+        finally:
+            os.close(fd)
+
+
+def _cg_rmdir(path: str) -> None:
+    with _cg_at(path) as (r, rel):
+        parent, _, name = rel.rpartition("/")
+        fd = r._dir(parent)
+        try:
+            os.rmdir(name, dir_fd=fd)
+        finally:
+            os.close(fd)
 
 
 def _cg_descendants(r, rel: str) -> int | None:
@@ -2207,10 +2479,10 @@ def systemd_unit_cgroup(unit: str) -> str | None:
 
 
 def _cgroup_id(cg: str) -> int | None:
-    """El id de ese cgroup (el inodo de su directorio): otro con el mismo nombre, creado después, tiene otro."""
-    for root in (CGROUP_ROOT, os.path.join(CGROUP_ROOT, "unified")):
-        with contextlib.suppress(OSError):
-            return os.stat(root + cg).st_ino
+    """El id de ese cgroup (el inodo de su directorio): otro con el mismo nombre, creado después, tiene otro. Desde la
+    copia del árbol (en un híbrido, la de unified/)."""
+    with contextlib.suppress(OSError):
+        return _cg_stat(CGROUP_ROOT + "/" + cg.lstrip("/")).st_ino
     return None
 
 
@@ -2670,7 +2942,7 @@ def window_stop() -> dict | None:
         st = os.lstat(p)
         if st.st_mode & 0o170000 != 0o100000 or (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
             return None
-        got = json.loads(p.read_text(encoding="utf-8"))
+        got = json.loads(p.read_bytes())
     except (OSError, ValueError):
         return None
     if not isinstance(got, dict) or got.get("boot") != _boot_id() or \
@@ -2870,7 +3142,7 @@ def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str |
     return value
 
 
-_cgfiles_view: dict = {"units": (), "verified": False, "real": False, "why": None}
+_cgfiles_view: dict = {"units": (), "verified": False, "real": False, "why": None, "core": ()}
 
 
 def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
@@ -2880,39 +3152,54 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     out: dict[int, int] = {}
     seen: list[str] = []
     verified = True
-    why = None
+    why = how = None
+    core: set[int] = set()   # rev-cgvista N1: lo de cada unidad (no lo de sus cgroups de dentro), lo primero que se guarda
+    members: dict = {}       # rev-cgvista2 (2): quién está en el cgroup de cada unidad, según el núcleo (cgroup.procs)
     by_root: dict[str, list] = {}
     for unit, role in PROTECTED_UNITS:      # S1: cada unidad, en el slice en que está (el suyo, o aún system.slice)
         by_root.setdefault(_unit_root(unit, root), []).append((unit, role))
     for where in sorted(by_root, key=lambda w: w != root):
         with _cg_view(where) as (r, base, real):
             if r is None:
-                _cgfiles_view.update(units=(), verified=False, real=real, why=_cgroot.get("why") or "no cgroup2 root")
+                _cgfiles_view.update(units=(), verified=False, real=real, why=_cgroot.get("why") or "no cgroup2 root",
+                                     core=(), members={}, how=None, kind=_cgroot.get("kind"))
                 return {}
             for unit, role in by_root[where]:
                 for dirpath, files in r.walk(_rel(base, unit)):
+                    top = dirpath == _rel(base, unit)
                     try:   # L3-6: el directorio (crear dentro un subcgroup lo niega el núcleo, mkdir_program)
-                        out[r.stat(dirpath).st_ino] = role
+                        ino = r.stat(dirpath).st_ino
                     except OSError:
                         continue
-                    if dirpath == _rel(base, unit):
+                    out[ino] = role
+                    if top:
                         seen.append(unit)
+                        core.add(ino)
+                        members[unit] = tuple(_cg_pids(r, dirpath, "cgroup.procs") or ())
                     for name in bpflsm.CG_FILES:
                         if name in files:
                             try:   # los topes, con su propio papel: pid 1 solo cuando puede con Arx (bpflsm)
-                                out[r.stat(_rel(dirpath, name)).st_ino] = \
-                                    bpflsm.ROLE_LIMITS if name in bpflsm.CG_ATTR_FILES else role
+                                ino = r.stat(_rel(dirpath, name)).st_ino
                             except OSError:
                                 continue
+                            out[ino] = bpflsm.ROLE_LIMITS if name in bpflsm.CG_ATTR_FILES else role
+                            if top:
+                                core.add(ino)
             for name in ("cgroup.kill", "cgroup.freeze"):
                 try:
-                    out.setdefault(r.stat(_rel(base, name)).st_ino, bpflsm.ROLE_GUARD)
+                    ino = r.stat(_rel(base, name)).st_ino
                 except OSError:
                     continue
+                out.setdefault(ino, bpflsm.ROLE_GUARD)
+                core.add(ino)
             verified = verified and r.checkable()
             why = why or getattr(r, "clone_why", None)
+            how = how or getattr(r, "how", None)
+            before = set(out)
             _cg_caps_above(r, base, out, writer_mode, own=where == CGROUP)
-    _cgfiles_view.update(units=tuple(seen), verified=verified, real=real, why=why)
+            core |= set(out) - before
+    _cgfiles_view.update(units=tuple(seen), verified=verified, real=real, why=why, core=tuple(core), members=members,
+                         how=how, kind=None)
     return out
 
 
@@ -2981,6 +3268,147 @@ def mount_namespaces(procs: dict[int, int]) -> list[int]:
 
 
 CGVIEW_TELL_S = 30.0           # una vista incompleta que dura más que esto se dice (un rearranque la deja segundos)
+CGVIEW_OWN = ("arx-gate.service", "arx.service")   # el cgroup del gate y el del guardián: sin verlos, crítico al momento
+CGVIEW_BLIND_N = 2             # el del guardián, en dos vistas seguidas (un reinicio suyo lo quita un instante)
+CG_MOUNTS_EVERY_S = 10.0       # rev-cgvista3 (3b): los montajes de cgroup2 y sus opciones, cada esto
+_cgmounts: dict = {}           # quién → {"base": {punto de montaje: ¿solo lectura?}, "at": cuándo, "told": {…}}
+CG_WHO = {"pid1": "1", "gate": "$(systemctl show -p MainPID --value arx-gate)",
+          "guardian": "$(systemctl show -p MainPID --value arx)"}
+
+
+def cg_mounts_watch(who: str, pid: int | None = None, now: float | None = None) -> list[dict]:
+    """rev-cgvista3 (3b): los montajes de cgroup2 del espacio de montajes de `pid` (None: el propio) que eran de
+    escritura la primera vez que se miraron y ahora son de solo lectura (sin escribir ahí, systemd no lleva los cgroups
+    de las unidades, ni Arx contiene): se les quita el solo lectura y se vuelve a mirar. Eventos self_cgroup_mount: uno
+    por cada vez que se repone y, si no se puede, uno hasta que vuelva a ser de escritura. Cada CG_MOUNTS_EVERY_S."""
+    from arx import cgroupfs
+    now = time.monotonic() if now is None else now
+    st = _cgmounts.setdefault(who, {"base": None, "at": None, "told": {}})
+    if st["at"] is not None and now - st["at"] < CG_MOUNTS_EVERY_S:
+        return []
+    st["at"] = now
+    info = f"/proc/{int(pid) if pid else 'self'}/mountinfo"
+    cur = cgroupfs.cgroup2_mounts(info)
+    if cur is None:
+        return []   # no se pudo leer (no es «no hay ninguno»)
+    # solo el del sistema (/sys/fs/cgroup, o su unified/): otro (el /sys de un chroot, montado y quitado) ni se dice ni
+    # se toca
+    cur = {m: ro for m, ro in cur.items() if m in (CGROUP_ROOT, CGROUP_ROOT + "/unified")}
+    if st["base"] is None:
+        # rev-cgvista3 (revisión, C3): en el espacio de pid 1, fuera de un contenedor, de escritura siempre: uno de
+        # solo lectura ya en la primera mirada no es «así estaba»
+        st["rw"] = who == "pid1" and _host_pid1()
+        st["base"] = {m: (False if st["rw"] else ro) for m, ro in cur.items()}
+    out = []
+    for mount in sorted(m for m, was_ro in st["base"].items() if not was_ro and m not in cur):
+        # rev-cgvista3 (revisión, C2): uno de escritura que ya no está (desmontado), una vez por episodio
+        if not st["told"].get(("gone", mount)):
+            st["told"][("gone", mount)] = True
+            out.append({"at": time.time(), "action": "self_cgroup_mount", "who": who, "mount": mount, "gone": True,
+                        "restored": False})
+    for mount in cur:
+        st["told"].pop(("gone", mount), None)
+    for mount, ro in sorted(cur.items()):
+        st["base"].setdefault(mount, False if st.get("rw") else ro)   # uno nuevo: como llega (en pid 1, de escritura)
+        if not ro:
+            st["base"][mount] = False
+            st["told"].pop(mount, None)
+            continue
+        if st["base"][mount] or st["told"].get(mount):
+            continue   # de solo lectura desde el principio (un contenedor), o ya dicho
+        try:
+            cgroupfs.make_writable(mount, pid)
+            ok = (cgroupfs.cgroup2_mounts(info) or {}).get(mount) is False
+            why = None if ok else "still read-only"
+        except OSError as e:
+            ok, why = False, e.strerror or str(e)
+        st["told"][mount] = not ok   # repuesto: si vuelve a pasar, es otra vez
+        out.append({"at": time.time(), "action": "self_cgroup_mount", "who": who, "mount": mount, "restored": ok,
+                    **({"why": why} if why else {})})
+    return out
+
+
+CONTAINER_MARKS = ("/.dockerenv", "/run/.containerenv", "/run/systemd/container")
+
+
+def _host_pid1() -> bool:
+    """¿pid 1 es el systemd de la máquina (no el de un contenedor)? Espacio de cgroups inicial y sin las marcas de un
+    contenedor."""
+    return cg_kind() is None and not any(os.path.exists(p) for p in CONTAINER_MARKS)
+
+
+def cg_mount_findings() -> list[dict]:
+    """rev-cgvista3 (3b), en cada barrido del guardián: los montajes de cgroup2 del espacio de montajes de pid 1 y los
+    del suyo (el gate mira los del suyo). Solo root en Linux."""
+    if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return []
+    return findings(cg_mounts_watch("pid1", 1) + cg_mounts_watch("guardian"))
+
+
+CG2_BASE = "cg2-options.json"   # en run_dir: las opciones de cgroup2 de este arranque (con su boot_id)
+_cgopts: dict = {"opts": None, "told": None, "at": None}
+
+
+def _cg2_base(cur: list[str] | None) -> list[str] | None:
+    """Las opciones de cgroup2 de este arranque: las que guardó el primer guardián de este arranque (CG2_BASE, con su
+    boot_id) o, si es el primero, las de ahora, que guarda. Un guardián que vuelve repone lo que cambiara mientras no
+    estaba."""
+    d = config.run_dir()
+    boot = _boot_id()
+    p = d / CG2_BASE if d is not None else None
+    if p is not None and boot:
+        try:
+            with open(p, encoding="utf-8", newline="\n") as f:
+                got = json.load(f)
+            if isinstance(got, dict) and got.get("boot") == boot and isinstance(got.get("opts"), list):
+                return [str(o) for o in got["opts"]]
+        except (OSError, ValueError):
+            pass
+    base = sorted(cur) if cur is not None else None
+    if base is not None and p is not None and boot:
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            config.write_json(p, {"boot": boot, "opts": base}, soft=True)
+        except (OSError, SystemExit):
+            pass
+    return base
+
+
+def cg_options_findings(now: float | None = None) -> list[dict]:
+    """rev-cgvista3 (3b), en el guardián (el único que reconfigura el superbloque de cgroup2: restore_options): las
+    opciones de todo el sistema contra las de este arranque. Montar cgroup2 otra vez sin ellas las quita a todos: se
+    reponen y se vuelven a leer. Cada cambio se dice (repuesto, alto; si no se pudo, crítico y una vez por lo que se
+    encontró). Cada CG_MOUNTS_EVERY_S; solo root en Linux."""
+    from arx import cgroupfs
+    if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return []
+    now = time.monotonic() if now is None else now
+    st = _cgopts
+    if st["at"] is not None and now - st["at"] < CG_MOUNTS_EVERY_S:
+        return []
+    if cg_kind() is not None:
+        return []   # en un contenedor (o v1) las opciones son del anfitrión: ni se reponen ni se avisa
+    st["at"] = now
+    cur = cgroupfs.cgroup2_options()
+    if st["opts"] is None:
+        st["opts"] = _cg2_base(cur)
+    if cur is None or st["opts"] is None or set(cur) == set(st["opts"]):
+        st["told"] = None
+        return []
+    found = tuple(sorted(cur))
+    try:   # se reponen y se vuelve a mirar: «repuestas» solo si quedaron
+        again = cgroupfs.restore_options(st["opts"])
+        ok = again is not None and set(again) == set(st["opts"])
+        why = None if ok else "still " + (",".join(sorted(again or [])) or "—")
+    except OSError as e:
+        ok, why = False, e.strerror or str(e)
+    if not ok and st["told"] == found:
+        return []
+    st["told"] = None if ok else found
+    return findings([{"at": time.time(), "action": "self_cgroup_options", "was": sorted(st["opts"]),
+                      "found": list(found), "restored": ok, **({"why": why} if why else {})}])
+
+
 _UP_STATES = ("active", "reloading", "deactivating")
 
 
@@ -3189,7 +3617,7 @@ def _kill(pid: int) -> None:
 def _cgroup_kill(d: str) -> bool:
     """Mata de golpe todo lo de un cgroup (cgroup.kill, núcleo ≥ 5.14; una bomba de fork no se escapa)."""
     try:
-        kernel_set(os.path.join(d, "cgroup.kill"), 1)
+        _cg_put(os.path.join(d, "cgroup.kill"), "1")
         return True
     except OSError:
         return False
@@ -3213,8 +3641,7 @@ def _own_limit(name: str) -> int | None:
     if cg is None:
         return None
     try:
-        with open(os.path.join("/sys/fs/cgroup", cg.lstrip("/"), name), newline="\n") as f:
-            raw = f.read().strip()
+        raw = _cg_text(os.path.join(CGROUP_ROOT, cg.lstrip("/"), name)).strip()
     except OSError:
         return None
     return int(raw) if raw.isdigit() else None
@@ -4147,40 +4574,61 @@ class Keeper:
         self._event("self_set_pinned", path=str(new.path)[:120], why=why[:160])
         self._record_set()
 
-    def _carry_into(self, new, old) -> bool:
-        """Lo de un conjunto de este gate en otro nuevo que lo sustituye (_repin, _regenerate), antes de soltar aquel
-        (sin hueco): lo retenido como estaba (hold_file, gatesign: ningún repaso lo quita del nuevo antes de que su
-        dueño lo suelte o lo asiente), los ficheros, los episodios y las anclas, los ids de lo del gate (su backend: los
-        sigue guardando el nuevo antes de que lo fije en él), lo de los árboles (carry_trees, las raíces lo último) y el guardián
-        registrado. Lo negado en el de antes se lee aquí y no se pierde. False (y el nuevo, quitado) si algo falla."""
+    def _carry_into(self, new, old, undo: bool = True, files: bool = True) -> bool:
+        """Lo de un conjunto de este gate en otro que lo sustituye (_repin, _regenerate, y al tomar el del gate
+        anterior), antes de soltar aquel (sin hueco): lo retenido como estaba (hold_file, gatesign: ningún repaso lo
+        quita del nuevo antes de que su dueño lo suelte o lo asiente), los ficheros (`files`: en uno recién hecho), los
+        episodios y las anclas (la ventana, kdump, los programas sellados…), los ids de lo del gate (su backend: los
+        sigue guardando el nuevo antes de que lo fije en él), lo de los árboles (carry_trees, las raíces lo último), el
+        guardián registrado y lo negado aún sin leer. Si algo falla: False; con `undo` el nuevo se quita y no se sigue;
+        sin él (el de antes se va igual), cada paso se intenta y lo negado se pasa siempre."""
         from arx.modules import bpflsm
-        try:
-            held = dict(old.__dict__.get("held") or {}) if isinstance(getattr(old, "__dict__", None), dict) else {}
-            new.carry_held(old)
-            new.set_files(set(old.files) - set(held), gen=new.generation())   # un conjunto nuevo: nadie más lo toca
-            for (kind, eid), (since, sha) in old.episodes().items():
-                new.episode_put(kind, eid, since, sha)
-            for (kind, aux, aid), (at, digest) in old.anchors().items():
-                new.anchor_put(kind, aux, aid, at, digest)
+        held = dict(old.__dict__.get("held") or {}) if isinstance(getattr(old, "__dict__", None), dict) else {}
+
+        def gate_ids():
             own = set(bpflsm.SEC_MAPS) | set(bpflsm.SEC_OPTIONAL)
             ids = getattr(old, "ids", None)
             gate = {n: v for n, v in ids.items() if n not in own} if isinstance(ids, dict) else {}
             if gate:
                 new.guard_ids(gate)
-            new.carry_trees(old)
+
+        def guardian():
             # el guardián ya comprobado del de antes, registrado ya en el nuevo: si este gate muriera antes de su vuelta
             # siguiente, alguien vivo y registrado lo sujeta y lo pasa
             who = getattr(old, "who", None)
             guard = {tuple(e) for e in who if e[1] == bpflsm.ROLE_GUARD} if isinstance(who, (set, frozenset)) else set()
             if guard:
                 new.set_who(set(new.who) | guard)
-        except OSError:
-            with contextlib.suppress(OSError):
-                new.unpin()
-            return False
+
+        steps = [lambda: new.carry_held(old)]
+        if files:
+            steps.append(lambda: new.set_files(set(old.files) - set(held), gen=new.generation()))   # uno nuevo
+        ok = True
+        try:
+            # uno a uno: un ancla que no cabe no deja fuera las demás (la de la ventana)
+            steps += [lambda e=e: new.episode_put(e[0][0], e[0][1], e[1][0], e[1][1]) for e in old.episodes().items()]
+            steps += [lambda e=e: new.anchor_put(*e[0], *e[1]) for e in old.anchors().items()]
+        except OSError as e:
+            if undo:
+                with contextlib.suppress(OSError):
+                    new.unpin()
+                return False
+            vitals.swallowed("selfprotect.Keeper._carry_into", e)
+            ok = False
+        steps += [gate_ids, lambda: new.carry_trees(old), guardian]
+        for step in steps:
+            try:
+                step()
+            except OSError as e:
+                if undo:
+                    with contextlib.suppress(OSError):
+                        new.unpin()
+                    return False
+                vitals.swallowed("selfprotect.Keeper._carry_into", e)   # el de antes se va igual: lo demás, sí
+                ok = False
         with contextlib.suppress(OSError):
             self.__dict__.setdefault("_attempts_carry", []).extend(old.attempts())
-        return True
+        return ok
 
     def _regenerate(self) -> bool:
         """Un conjunto heredado en cuyo «ids» no cabe lo que esta versión le añade, ni va a caber (ids_prunable: no
@@ -4222,8 +4670,8 @@ class Keeper:
         return True
 
     def _restore_record(self, before, done) -> None:
-        """Un conjunto nuevo que no llegó a sustituir al de ahora (_repin, _regenerate): lo anotado vuelve a ser el de
-        ahora, también en el disco (si se puede)."""
+        """Un conjunto nuevo que no llegó a sustituir al de ahora (_repin, _regenerate, al tomar el del gate anterior):
+        lo anotado vuelve a ser el de ahora, también en el disco (si se puede)."""
         if isinstance(before, dict):
             self.auth["set"] = before
         else:
@@ -4260,12 +4708,42 @@ class Keeper:
         self._mark_made(new)
         return new, None
 
-    def _unconfirmed(self, path: str) -> bool:
-        """¿Es el que el gate anterior de este arranque iba a crear y no llegó a anotar del todo? (no guarda nada: ni se
-        espera ni es ajeno)."""
-        rec = self._intent_for_wait()
-        return bool(rec) and os.path.basename(path) == rec.get("name") and \
-            recorded_set_ok(path, self._record_for_wait()) is not None
+    def _unconfirmed(self, path: str):
+        """¿No guarda nada un conjunto del gate anterior de este arranque (el que iba a crear, o el anotado que murió
+        antes de guardar nada en él)? Solo si se comprueba lo que afirma: con ese nombre (set_intent o set), la forma de
+        Arx (set_foreign_why), «files» leído y vacío y nadie vivo en su «who». True: no se espera ni es ajeno; False:
+        no; un UNSURE con su motivo: no se pudo mirar ahora (se espera, como lo dudoso)."""
+        from arx.modules import bpflsm
+        name = os.path.basename(path)
+        names = {(r or {}).get("name") for r in (self._intent_for_wait(), self._record_for_wait())} - {None}
+        if name not in names:
+            return False
+        why = set_foreign_why(path)
+        if unsure(why):
+            return why
+        if why is not None:
+            return False
+        try:
+            ffd = bpflsm.obj_get(os.path.join(path, "files"), bpflsm.BPF_F_RDONLY)
+            try:
+                empty = not bpflsm.map_items(ffd, 16, 4, 1)
+            finally:
+                os.close(ffd)
+            wfd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+            try:
+                keys = bpflsm.map_items(wfd, 16, 4, bpflsm.MAX_WHO)
+            finally:
+                os.close(wfd)
+        except OSError as e:
+            return f"{UNSURE}: files or who {e.errno}"
+        if not empty:
+            return False
+        for k in keys:
+            tgid, _role, start = struct.unpack("<IIQ", k)
+            st = _stat(tgid)
+            if st and st[1] == start:
+                return False              # alguien vivo lo sujeta: se espera como siempre
+        return True
 
     def _may_take(self, path: str) -> bool:
         """Lab de pinroot: con un conjunto suyo y sin poder leer los códigos porque otro conjunto los guarda (totp_wait
@@ -4283,24 +4761,53 @@ class Keeper:
                 return True
         return False
 
-    def _drop_own_for(self, path: str) -> None:
-        """_may_take: el suyo fuera (registrado aún: lo puede quitar) y el que le pasan, anotado como el del gate
-        anterior, para compararlo al adoptarlo (_check_adopted)."""
-        own, self.sec = self.sec, None
-        with contextlib.suppress(OSError):
-            own.unpin()
-        with contextlib.suppress(OSError):
-            own.close()
+    def _start_take(self, path: str):
+        """_may_take, antes de adoptarlo: el que le pasan queda anotado como el de ahora y el suyo como el de antes, y eso
+        en el disco antes de nada (si el gate muere en medio, el siguiente espera cualquiera de los dos). El suyo, aparte:
+        se quita solo cuando el otro está adoptado (_end_take). Devuelve el suyo."""
+        own = self.sec
+        own_rec = self.auth.get("set")
+        own_rec = own_rec if isinstance(own_rec, dict) and own_rec.get("name") == \
+            os.path.basename(str(getattr(own, "path", "") or "")) else None
         for key in ("set", "set_prev"):
             rec = self.auth.get(key)
             if isinstance(rec, dict) and recorded_set_ok(path, rec) is None:
                 self.auth["set"] = rec
                 break
-        self.auth.pop("set_prev", None)
+        if own_rec is not None:
+            self.auth["set_prev"] = own_rec
         self._recorded = None
-        self.sec_state = "waiting"
-        self._event("self_set_retaken", own=os.path.basename(str(getattr(own, "path", "") or ""))[:60] or None,
-                    path=os.path.basename(path)[:60])
+        with contextlib.suppress(Exception):
+            self._persist_auth(now=True)
+        self.__dict__["_taking"] = (own, own_rec)
+        self.sec, self.sec_state = None, "waiting"
+        return own
+
+    def _end_take(self, path: str) -> None:
+        """Tras adoptar (o no) el del gate anterior: si quedó, lo del suyo pasa a él (lo retenido, episodios, anclas, ids
+        del backend, lo negado) y el suyo se quita; si no, el suyo sigue como estaba, anotado otra vez."""
+        own, own_rec = self.__dict__.pop("_taking", (None, None))
+        if own is None:
+            return
+        if self.sec is not None and self.sec.path == path:
+            carried = self._carry_into(self.sec, own, undo=False, files=False)
+            with contextlib.suppress(OSError):
+                own.unpin()
+            with contextlib.suppress(OSError):
+                own.close()
+            self._event("self_set_retaken", own=os.path.basename(str(getattr(own, "path", "") or ""))[:60] or None,
+                        path=os.path.basename(path)[:60], **({} if carried else {"carried": False}))
+            return
+        if self.sec is not None:              # adoptó otro (no debería): el suyo, fuera igual de seguro no se suelta
+            return
+        self.sec, self.sec_state = own, "kernel"
+        if own_rec is not None:
+            prev = self.auth.get("set")
+            self.auth["set"] = own_rec
+            if isinstance(prev, dict) and prev.get("name") != own_rec.get("name"):
+                self.auth["set_prev"] = prev
+        with contextlib.suppress(Exception):
+            self._persist_auth(now=True)
 
     @staticmethod
     def _live_guard() -> tuple[int, int, int] | None:
@@ -4441,7 +4948,9 @@ class Keeper:
         occupied = [p for p in sets if (self.sec is None or p != self.sec.path) and _set_occupied(p)]
         # lab de pinroot: el que el gate anterior iba a crear y no anotó del todo no guarda nada (los ficheros entran
         # después de anotarlo): ni se espera ni es ajeno; se dice una vez, informativo
-        unconfirmed = [p for p in occupied if self._unconfirmed(p)]
+        verdict_of = {p: self._unconfirmed(p) for p in occupied}
+        unconfirmed = [p for p, v in verdict_of.items() if v is True]
+        doubtful = [p for p, v in verdict_of.items() if unsure(v)]   # no se pudo mirar: se espera
         if unconfirmed:
             occupied = [p for p in occupied if p not in unconfirmed]
             told = self.__dict__.setdefault("_unconfirmed_told", set())
@@ -4454,7 +4963,7 @@ class Keeper:
         # nada a un fichero nuevo que reutilice aquel inodo
         # rev-gatepin8 (G3): huérfano solo si no hay fichero de secretos; con uno que ese conjunto no lista y nadie
         # vivo, se espera como antes (un fichero plantado no se lee) y se dice en crítico
-        verdict = {p: _set_orphan(p) for p in occupied}
+        verdict = {p: _set_orphan(p) for p in occupied if p not in doubtful}
         orphans = [p for p, v in verdict.items() if v == "orphan"]
         unlisted = [p for p, v in verdict.items() if v == "unlisted"]
         names = sorted(os.path.basename(p) for p in orphans + unlisted)
@@ -4468,8 +4977,21 @@ class Keeper:
         # de secretos que ese conjunto no lista y nadie vivo, esperar dejaba el fichero sin guardar (y el gate ya lo leyó
         # al arrancar): se guarda en un conjunto nuevo, y el crítico de arriba lo dice igual
         occupied = [p for p in occupied if p not in orphans and p not in unlisted]
+        seen = self.__dict__["_doubt_seen"] = set()   # lo dudoso de esta vuelta; lo que ya se pudo mirar se olvida
         if self.sec is None and occupied:
-            occupied = self._waitable(occupied)
+            lasting = [p for p in doubtful if self._doubt_lasts(p)]
+            occupied = self._waitable([p for p in occupied if p not in doubtful]) + \
+                [p for p in doubtful if p not in lasting]
+            told = self.__dict__.setdefault("_foreign_told", {})
+            for p in lasting:
+                why = f"could not be checked for {UNSURE_WAIT_MAX_S:.0f} s ({verdict_of[p]})"
+                if told.get(p) != why:
+                    told[p] = why
+                    self._event("self_set_not_arx", path=p[:120], why=why, waiting=True)
+        since = self.__dict__.get("_doubt_since")
+        if isinstance(since, dict):
+            for p in [p for p in since if p not in seen]:
+                since.pop(p, None)
         if self.sec is None and occupied and not force:
             self.sec_state = "waiting"
             return
@@ -4605,9 +5127,6 @@ class Keeper:
             # al lado. Con este gate ya en su «who» con su nacimiento, esa prueba no aplica: forma y titular, y se espera
             mine = _gate_in_who(p, me)
             why = set_foreign_why(p, registered=mine)
-            if unsure(why):
-                out.append(p)               # no se pudo mirar ahora: se espera y se vuelve a mirar en la vuelta siguiente
-                continue
             holder = _set_holder(p) if why is None else None
             if holder == "other":
                 why = "held by a process that is not Arx"
@@ -4616,6 +5135,15 @@ class Keeper:
                 # espera solo al que anotó el gate de este arranque (mismo nombre e ids, únicos en un arranque). Sin
                 # respuesta de systemd («unknown») se espera como antes: no se sabe quién es
                 why = recorded_set_ok(p, self._record_for_wait())
+                if why and not unsure(why):
+                    # el anotado antes por el gate anterior (set_prev): también se espera; si no se pudo mirar, la duda
+                    why = _prev_or(recorded_set_ok(p, self._prev_for_wait()), why)
+            if unsure(why):
+                if self._doubt_lasts(p):
+                    why = f"could not be checked for {UNSURE_WAIT_MAX_S:.0f} s ({why})"
+                else:
+                    out.append(p)           # no se pudo mirar ahora: se espera y se vuelve a mirar
+                    continue
             if why is None:
                 out.append(p)               # sin nadie vivo, lo de siempre: guarda el fichero de ahora (_set_orphan)
                 continue
@@ -4623,6 +5151,23 @@ class Keeper:
                 told[p] = why
                 self._event("self_set_not_arx", path=p[:120], why=why, waiting=True)
         return out
+
+    def _doubt_lasts(self, path: str) -> bool:
+        """¿Lleva un conjunto dudoso (no se pudo mirar) más de UNSURE_WAIT_MAX_S así? Entonces deja de esperarse y se dice
+        (si es el del gate anterior, la salida es la de siempre: el guardián lo pasa y se toma, _may_take)."""
+        since = self.__dict__.setdefault("_doubt_since", {})
+        seen = self.__dict__.get("_doubt_seen")
+        if isinstance(seen, set):
+            seen.add(path)
+        now = time.monotonic()
+        return now - since.setdefault(path, now) > UNSURE_WAIT_MAX_S
+
+    def _prev_for_wait(self) -> dict | None:
+        """El anotado antes que el de ahora por un gate de este arranque (set_prev), como _record_for_wait."""
+        if getattr(self, "auth_seal", None) in ("forged", "rolled_back"):
+            return None
+        rec = (getattr(self, "auth", None) or {}).get("set_prev")
+        return rec if isinstance(rec, dict) and rec.get("boot") and rec.get("boot") == _boot_id() else None
 
     def ready_pending(self) -> bool:
         """rev-gatepin15 (Q1), para gate.run_service antes de READY: ¿espera aún su conjunto de otro de Arx vivo que
@@ -4873,9 +5418,12 @@ class Keeper:
         if self.auth.get("set") != rec:
             prev = self.auth.get("set")
             if isinstance(prev, dict) and prev.get("name") != rec["name"] and prev.get("boot") == rec["boot"] and \
-                    not getattr(self, "_recorded", None):
-                self.auth["set_prev"] = prev   # el del gate anterior de este arranque: _may_take, y el guardián
+                    (_set_pinned(prev) or not _set_pinned(self.auth.get("set_prev"))):
+                # el anterior (_may_take, el guardián y _waitable): nunca uno que ya no está en el sitio de uno que sí
+                self.auth["set_prev"] = prev
             self.auth["set"] = rec
+            if (self.auth.get("set_intent") or {}).get("name") == rec["name"]:
+                self.auth.pop("set_intent", None)    # anotado del todo: ya no es «iba a crearlo»
             self._persist_auth(now=True)
         elif time.monotonic() >= getattr(self, "_record_retry_at", 0.0) and gate_record() != rec:
             self._record_retry_at = time.monotonic() + RECORD_RETRY_S
@@ -4931,6 +5479,14 @@ class Keeper:
             self._record_set()
             return
         why = recorded_set_ok(sec.path, self._trusted_record())
+        prev = self._prev_for_wait()
+        if why and not unsure(why) and prev is not None:
+            why = _prev_or(recorded_set_ok(sec.path, prev), why)   # set_prev dudoso: la duda, no «no es»
+            if why is None:
+                self.auth["set"] = prev      # el anotado antes (set_prev): pasa a ser el de ahora
+        if unsure(why):
+            self._adopt_unverified = True    # no se pudo leer ahora: la vuelta siguiente
+            return
         if why is None:
             self._record_set()
             self._mark_made(sec)             # P4: lo que hizo un gate de este arranque (uno de antes no lo lleva)
@@ -4941,7 +5497,6 @@ class Keeper:
             sec.vacate((me[0], bpflsm.ROLE_GATE, me[1]))
         sec.close()
         self.sec, self.sec_state = None, "waiting"
-        self.__dict__.setdefault("_not_recorded", set()).add(str(sec.path))
         self._event("self_set_not_recorded", path=str(sec.path)[:120], why=why)
 
     def _trusted_record(self) -> dict | None:
@@ -5514,16 +6069,19 @@ class Keeper:
         se dice si dura; y sobre qué y desde dónde no se monta."""
         files = arx_cgfiles(CGROUP)
         keep = not cgfiles_complete()
-        self.sg.protect_files(files, keep=keep)
+        self.sg.protect_files(files, keep=keep, core=_cgfiles_view.get("core") or ())
         self._cgview_event(keep)
         if getattr(self.sg, "mounts_guarded", None):
             self.sg.protect_mounts(cg_mount_points(), mount_namespaces(procs))
 
     def _cgview_event(self, keep: bool, now: float | None = None) -> None:
         """cgvista (M1): una vista del árbol de cgroups que no se puede comprobar, o sin el directorio de una unidad de
-        Arx en marcha, más de CGVIEW_TELL_S seguidos: se dice una vez por episodio (lo protegido se conserva)."""
+        Arx en marcha, más de CGVIEW_TELL_S seguidos: se dice una vez por episodio (lo protegido se conserva).
+        rev-cgvista (C3): sin la raíz de cgroup2, o sin el cgroup del propio gate o el del guardián en marcha (dos
+        vistas seguidas: un reinicio del guardián lo quita un instante), en crítico y en el acto: no puede protegerlos."""
         now = time.monotonic() if now is None else now
         st = self.__dict__.setdefault("_cgview", {"since": None, "told": False})
+        self._cgview_blind()
         if not keep:
             st.update(since=None, told=False)
             return
@@ -5537,6 +6095,64 @@ class Keeper:
         with self.lock:
             self.events.append({"at": time.time(), "action": "self_cgroup_view", "missing": missing,
                                 "verified": bool(v.get("verified")), "why": v.get("why")})
+
+    def _cgview_blind(self) -> None:
+        v = _cgfiles_view
+        st = self.__dict__.setdefault("_cgblind", {"n": {}, "told": None})
+        if not v.get("real"):
+            return
+        self._cg_watch(st)
+        units = set(v.get("units") or ())
+        rootless = v.get("why") is not None and not units
+        if rootless and v.get("kind") in ("v1", "ns"):
+            return   # rev-cgvista2 (3): cgroup v1 o un espacio de cgroups: no aplica (lo dice doctor)
+        if v.get("kind") == "private":   # rev-cgvista3 (4): un espacio de cgroups solo del gate
+            if not st.get("private"):
+                st["private"] = True
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_cgroup_private"})
+            return
+        expected = set(_cg_expected())
+        blind = [] if not rootless else ["cgroup2"]
+        # el del guardián, el comprobado (rev-cgvista3: el MainPID que dice systemd lo cambia root con sd_notify)
+        main = {CGVIEW_OWN[0]: os.getpid(), CGVIEW_OWN[1]: _main_pid(CGVIEW_OWN[1]) or 0}
+        members = v.get("members") or {}
+        for unit in CGVIEW_OWN:
+            # el cgroup que se ve es el de verdad si su proceso principal está en él (cgroup.procs lo escribe el núcleo:
+            # el de otro cgroup montado encima no lo trae)
+            stranger = unit in units and unit in members and main.get(unit) and main[unit] not in members[unit]
+            if unit in expected and (unit not in units or stranger):
+                st["n"][unit] = st["n"].get(unit, 0) + 1
+                if unit == CGVIEW_OWN[0] or st["n"][unit] >= CGVIEW_BLIND_N:
+                    blind.append(unit)
+            else:
+                st["n"].pop(unit, None)
+        key = tuple(sorted(blind))
+        if not blind:
+            st["told"] = None
+            return
+        if st["told"] == key:
+            return
+        st["told"] = key
+        with self.lock:
+            self.events.append({"at": time.time(), "action": "self_cgroup_blind", "missing": list(key),
+                                "why": v.get("why")})
+
+    def _cg_watch(self, st: dict, now: float | None = None) -> None:
+        """rev-cgvista3 (3b): en el gate, los montajes de cgroup2 de su espacio de montajes (los de escritura de su
+        unidad), cada CG_MOUNTS_EVERY_S. Las opciones de todo el sistema las mira y las repone el guardián
+        (cg_options_findings): el gate no reconfigura superbloques."""
+        from arx.modules import pkgdb
+        if not pkgdb.NO_PROCESSES:
+            return
+        now = time.monotonic() if now is None else now
+        if st.get("mountsat") is not None and now - st["mountsat"] < CG_MOUNTS_EVERY_S:
+            return
+        st["mountsat"] = now
+        events = cg_mounts_watch("gate", None, now=now)
+        if events:
+            with self.lock:
+                self.events.extend(events)
 
     def _identity_events(self, procs: dict[int, int]) -> None:
         """Verificación N1 y N2: un MainPID que systemd da y no es Arx, y un proceso de Arx fuera de su cgroup. Se apunta
@@ -5651,7 +6267,7 @@ class Keeper:
                             acted = True
                         gone_dirs.add(d)
                         try:
-                            os.rmdir(d)
+                            _cg_rmdir(d)
                         except OSError:
                             pass
                         continue
@@ -7352,7 +7968,7 @@ class Keeper:
         for path in list(sessions or [])[:1024]:
             if isinstance(path, str) and re.fullmatch(r"user\.slice/user-\d+\.slice/[A-Za-z0-9@_.:-]+\.scope", path):
                 try:
-                    ids.add(os.stat(os.path.join(CGROUP_ROOT, path)).st_ino)
+                    ids.add(_cg_stat(os.path.join(CGROUP_ROOT, path), ns=False).st_ino)
                 except OSError:
                     continue
         try:
@@ -8820,45 +9436,54 @@ class Keeper:
             # (gatepin): o el relevo de una actualización, registrado en ese conjunto, que trae lo negado en el hueco
             relay = not is_service(pid)
             with self.state_lock:
-                if self.sec is not None and self._may_take(self._handover_path(req)) and \
-                        self._handover_proof(req) is None:
-                    self._drop_own_for(self._handover_path(req))   # lab de pinroot: el anotado del gate anterior
-                if self.sec is not None:
-                    if self.sec.path == self._handover_path(req) and not self.totp_wait:
-                        return {"ok": True, "state": self.sec_state, "contract": RELAY_CONTRACT}
-                    if self.sec.path == self._handover_path(req) and self._handover_proof(req) is None:
-                        # el suyo, otra vez registrado (lo habían quitado de «who»): vuelve a leer los secretos
-                        self._load_held()
-                        self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
-                        return {"ok": not self.totp_wait, "state": self.sec_state, "contract": RELAY_CONTRACT}
-                    self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120],
-                                why="has a set")
-                    return {"ok": False, "why": "has a set", "contract": RELAY_CONTRACT}
-                why = self._handover_proof(req)
-                if not why and relay:
-                    why = recorded_set_ok(self._handover_path(req), self._trusted_record())   # N5, otra vez
-                if why:
-                    self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120], why=why)
-                    return {"ok": False, "why": why, "contract": RELAY_CONTRACT}
-                self._handover = {"path": str(req.get("path") or ""), "ids": req.get("ids") or {}}
+                taking = self.sec is not None and self._may_take(self._handover_path(req)) and \
+                    self._handover_proof(req) is None
+                if taking:
+                    self._start_take(self._handover_path(req))   # lab de pinroot: el anotado del gate anterior
                 try:
-                    self._establish_secrets()
-                except Exception as _err:  # noqa: BLE001
-                    vitals.swallowed("selfprotect.Keeper._dispatch", _err)
-                    pass
-                if self.sec is not None and self.sec.path == self._handover_path(req):
-                    # las sondas de quien lo pasa (el guardián, o el guardián a través del relevo): no son intentos
-                    self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
-                    if not relay and isinstance(req.get("tpm_origins"), dict):
-                        # rev-gatepin15 (Q1): lo que dijo del origen de los paquetes del TPM, de quien lo sabe (el
-                        # guardián, comprobado), no del disco: la lista del TPM sin esperar a su vuelta siguiente
-                        self._tell_origins(req["tpm_origins"])
-                if relay and self.sec is not None and self.sec.path == self._handover_path(req):
-                    self._relay_gap(req.get("gap"))
-                    self._merge_auth(req.get("auth"))    # N6
-                    self.relay_says = None
-                return {"ok": self.sec is not None and not self.totp_wait, "state": self.sec_state,
-                        "contract": RELAY_CONTRACT}
+                    if self.sec is not None:
+                        if self.sec.path == self._handover_path(req) and not self.totp_wait:
+                            return {"ok": True, "state": self.sec_state, "contract": RELAY_CONTRACT}
+                        if self.sec.path == self._handover_path(req) and self._handover_proof(req) is None:
+                            # el suyo, otra vez registrado (lo habían quitado de «who»): vuelve a leer los secretos
+                            self._load_held()
+                            self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
+                            return {"ok": not self.totp_wait, "state": self.sec_state, "contract": RELAY_CONTRACT}
+                        self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120],
+                                    why="has a set")
+                        return {"ok": False, "why": "has a set", "contract": RELAY_CONTRACT}
+                    why = self._handover_proof(req)
+                    if not why and relay:
+                        why = recorded_set_ok(self._handover_path(req), self._trusted_record())   # N5, otra vez
+                    if why:
+                        if taking:
+                            self._end_take(self._handover_path(req))   # el suyo sigue como estaba
+                        self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120], why=why)
+                        return {"ok": False, "why": why, "contract": RELAY_CONTRACT}
+                    self._handover = {"path": str(req.get("path") or ""), "ids": req.get("ids") or {}}
+                    try:
+                        self._establish_secrets()
+                    except Exception as _err:  # noqa: BLE001
+                        vitals.swallowed("selfprotect.Keeper._dispatch", _err)
+                        pass
+                    if taking:
+                        self._end_take(self._handover_path(req))   # adoptado: lo del suyo pasa a él y el suyo se quita
+                    if self.sec is not None and self.sec.path == self._handover_path(req):
+                        # las sondas de quien lo pasa (el guardián, o el guardián a través del relevo): no son intentos
+                        self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
+                        if not relay and isinstance(req.get("tpm_origins"), dict):
+                            # rev-gatepin15 (Q1): lo que dijo del origen de los paquetes del TPM, de quien lo sabe (el
+                            # guardián, comprobado), no del disco: la lista del TPM sin esperar a su vuelta siguiente
+                            self._tell_origins(req["tpm_origins"])
+                    if relay and self.sec is not None and self.sec.path == self._handover_path(req):
+                        self._relay_gap(req.get("gap"))
+                        self._merge_auth(req.get("auth"))    # N6
+                        self.relay_says = None
+                    return {"ok": self.sec is not None and not self.totp_wait, "state": self.sec_state,
+                            "contract": RELAY_CONTRACT}
+                finally:
+                    if taking:
+                        self._end_take(self._handover_path(req))   # si no se cerró arriba (si sí, no hace nada)
         elif op == "relay_rejected" and relay_sender(pid, str(req.get("path") or "")) and \
                 recorded_set_ok(self._handover_path(req), self._trusted_record()) is None:
             # R6: solo del relevo del conjunto anotado (la misma regla que para probar y adoptar, N5)
@@ -9025,6 +9650,7 @@ class Keeper:
                      # cgvista: la vista del árbol de cgroups (arx doctor y el lab)
                      "cgview": {"units": list(_cgfiles_view.get("units") or ()),
                                 "verified": bool(_cgfiles_view.get("verified")),
+                                "root": getattr(_cgroot.get("root"), "how", None),
                                 "why": getattr(_cgroot.get("root"), "why", None) or _cgroot.get("why"),
                                 "keep": (getattr(self, "_cgview", None) or {}).get("since") is not None,
                                 "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
@@ -9582,6 +10208,9 @@ class Keeper:
             return
         self._auth_recheck = None
         self.auth_seal = verdict
+        if str(getattr(self, "sec_state", "") or "").startswith("unpinned"):
+            # el conjunto nació sin fijar porque el estado aún no se podía escribir (el TPM tarde): ya se puede
+            self._repin_at, self._repin_wait = 0.0, REPIN_FIRST_S
         if isinstance(getattr(self, "sealed", None), dict):
             self.sealed["verdict"] = verdict     # lo que dice el resumen (el testigo, el estado), también si es malo
         if not raw:
@@ -12079,8 +12708,8 @@ def recorded_set_ok(path: str, rec: dict | None) -> str | None:
         return "not the recorded set"
     try:
         ids = set_ids(path)
-    except OSError:
-        return "not the recorded set"
+    except OSError as e:          # sin poder leerlo ahora (EMFILE, ENOMEM): dudoso, no «no es»
+        return f"{UNSURE}: ids {getattr(e, 'errno', '?')}"
     return None if same_set_ids(ids, rec.get("ids")) else "not the recorded set"
 
 
@@ -12089,8 +12718,13 @@ def same_set_ids(got, rec_ids) -> bool:
     gate que lo anotó estaba registrado y leía `gone`; uno que arranca sin estarlo no lo abre (IDS_ANY_FD): comparar
     todo daba por ajeno el conjunto del gate anterior, y sin él nadie leía los códigos. Un mapa que se añadió después
     (ensure_maps) tampoco está en lo anotado. Los ids son únicos en un arranque: el de «who» ya dice cuál es."""
+    from arx.modules import bpflsm
     if not isinstance(got, dict) or not isinstance(rec_ids, dict):
         return False
+    if any(n not in got and n not in bpflsm.SEC_ANY_FD for n in rec_ids):
+        return False              # lo anotado que no se ve: solo uno que no se abre sin estar registrado (`gone`)
+    if any(n not in rec_ids and n not in bpflsm.SEC_OPTIONAL for n in got):
+        return False              # lo que se ve y no estaba anotado: solo uno que se añadió después (opcional)
     common = set(got) & set(rec_ids)
     return "who" in common and all(got[n] == rec_ids[n] for n in common)
 
@@ -12681,9 +13315,8 @@ def _unit_procs(unit: str) -> bool:
     """¿Queda algún proceso en el cgroup de la unidad? (uno que negó su parada sigue ahí aunque systemd la dé por caída)"""
     for root in (CGROUP, LEGACY_CGROUP, f"{CGROUP_ROOT}/systemd/{ARX_SLICE}", f"{CGROUP_ROOT}/systemd/system.slice"):
         try:
-            with open(f"{root}/{unit}/cgroup.procs", encoding="ascii", newline="\n") as f:
-                if f.read(64).split():
-                    return True
+            if _cg_text(f"{root}/{unit}/cgroup.procs", 64).split():
+                return True
         except OSError:
             continue
     return False
@@ -14181,8 +14814,8 @@ def _same_exe(path: str, ident) -> bool:
 
 
 def _unit_limit(target, root: str | None = None) -> str | None:
-    """¿Ese inodo es uno de los topes del cgroup de una unidad de Arx (memory.high, memory.max, memory.swap.max,
-    pids.max)? «unidad/fichero», o None."""
+    """¿Ese inodo es uno de los topes del cgroup de una unidad de Arx o de su slice (memory.high, memory.max,
+    memory.swap.max, pids.max; los dos con ROLE_LIMITS)? «unidad/fichero», o None."""
     from arx.modules import bpflsm
     root = root or CGROUP
     if not isinstance(target, int):
@@ -14190,10 +14823,16 @@ def _unit_limit(target, root: str | None = None) -> str | None:
     for unit, _role in PROTECTED_UNITS:
         for name in bpflsm.CG_ATTR_FILES:
             try:
-                if os.stat(os.path.join(root, unit, name)).st_ino == target:
+                if _cg_stat(os.path.join(root, unit, name)).st_ino == target:
                     return f"{unit}/{name}"
             except OSError:
                 continue
+    for name in bpflsm.CG_ATTR_FILES:      # los del slice: systemd los vuelve a poner en cada daemon-reload
+        try:
+            if _cg_stat(os.path.join(root, name)).st_ino == target:
+                return f"{os.path.basename(root.rstrip('/'))}/{name}"
+        except OSError:
+            continue
     return None
 
 
@@ -14202,7 +14841,7 @@ def _cgroup_inodes(files) -> set:
     del cgroup del relevo (gaterelay.guard_cgroup), que el gate recuerda al adoptarlo."""
     from arx.modules import bpflsm
     try:
-        dev = bpflsm.kernel_dev(os.stat("/sys/fs/cgroup").st_dev)
+        dev = bpflsm.kernel_dev(_cg_stat(CGROUP_ROOT, ns=False).st_dev)   # por la copia del árbol (cgvista)
     except OSError:
         return set()
     return {int(e[1]) for e in files if len(e) >= 2 and int(e[0]) == dev}
@@ -14215,9 +14854,9 @@ def _slice_thaw(target, root: str = CGROUP) -> str | None:
     if not isinstance(target, int):
         return None
     d = root.rstrip("/")
-    while d and os.path.exists(os.path.join(d, "cgroup.controllers")):
+    while d and _cg_exists(os.path.join(d, "cgroup.controllers")):
         try:
-            hit = os.stat(os.path.join(d, "cgroup.freeze")).st_ino == target
+            hit = _cg_stat(os.path.join(d, "cgroup.freeze")).st_ino == target
         except OSError:
             hit = False
         if hit:
@@ -14802,6 +15441,65 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("without that copy, what is mounted under /sys/fs/cgroup in its mount namespace "
                                   "would hide what is under it. Look at:  sudo arx doctor"),
                         "fp_key": f"self_tamper|cgview|open_tree|{e.get('why')}"})
+        elif a == "self_cgroup_blind":   # rev-cgvista (C3)
+            what = ", ".join(e.get("missing") or []) or "?"
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate does not see the cgroup of {what} in the cgroup tree: it cannot "
+                                     "protect it in the kernel", what=what),
+                        "why": tr("the gate reads its own cgroup and the guardian's from the root of cgroup2, and they "
+                                  "are running. Something mounted over the tree or a changed tree. Look at:  "
+                                  "findmnt -R /sys/fs/cgroup"),
+                        "fp_key": f"self_tamper|cgblind|{what}"})
+        elif a == "self_cgroup_private":   # rev-cgvista3 (4)
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate runs in a cgroup namespace of its own: it does not see the cgroup tree "
+                                     "of the system nor protect Arx's cgroups in it"),
+                        "why": tr("its unit does not ask for it; a drop-in can (ProtectControlGroups=private, "
+                                  "PrivatePIDs=). Look at:  systemctl cat arx-gate"),
+                        "fp_key": "self_tamper|cgprivate"})
+        elif a == "self_cgroup_tree":   # sin la raíz del árbol de cgroups en el guardián
+            out.append({"sev": "low" if e.get("why") in ("v1", "ns") else "high", "kind": "self_tamper",
+                        "detail": tr("Arx's guardian cannot open the cgroup tree of this server ({why}): what it reads "
+                                     "from it (containers, service profiles, hidden processes, maintenance, pressure, "
+                                     "confinements) is not looked at by its path", why=e.get("why") or "?"),
+                        "why": tr("it is read from a copy of the tree checked to be cgroup2 and PID 1's, never by its "
+                                  "path. Look at:  findmnt -R /sys/fs/cgroup"),
+                        "fp_key": "self_tamper|cgtree"})
+        elif a == "self_cgroup_options":   # rev-cgvista3 (3b): en un repaso del guardián (solo él las repone)
+            found, was = ",".join(e.get("found") or []) or "—", ",".join(e.get("was") or []) or "—"
+            out.append({"sev": "high" if e.get("restored") else "crit", "kind": "self_tamper",
+                        "detail": (tr("the system's cgroup2 options changed ({found} instead of {was}): Arx's guardian "
+                                      "put them back", found=found, was=was) if e.get("restored") else
+                                   tr("the system's cgroup2 options changed ({found} instead of {was}) and Arx's "
+                                      "guardian could not put them back: {err}", found=found, was=was,
+                                      err=e.get("why") or "?")),
+                        "why": tr("those options are the whole system's (nsdelegate, memory_recursiveprot…); mounting "
+                                  "cgroup2 again changes them. Look at:  findmnt -no OPTIONS /sys/fs/cgroup"),
+                        "fp_key": "self_tamper|cgoptions"})
+        elif a == "self_cgroup_mount":   # rev-cgvista3 (3b)
+            whom = {"pid1": tr("of systemd (PID 1)"), "gate": tr("of Arx's gate"),
+                    "guardian": tr("of Arx's guardian")}.get(e.get("who"), e.get("who") or "?")
+            mount = e.get("mount") or "?"
+            if e.get("gone"):   # rev-cgvista3 (revisión, C2)
+                out.append({"sev": "crit", "kind": "self_tamper",
+                            "detail": tr("the cgroup tree at {mount}, in the mount namespace {whom}, was unmounted: "
+                                         "systemd and Arx lose the services' cgroups there until it is back",
+                                         mount=mount, whom=whom),
+                            "why": tr("nothing legitimate unmounts it while the system runs; restarting the server "
+                                      "mounts it again. Look at:  findmnt -t cgroup2 -o TARGET,OPTIONS -N {pid}",
+                                      pid=CG_WHO.get(e.get("who"), "<pid>")),
+                            "fp_key": f"self_tamper|cggone|{e.get('who')}|{mount}"})
+                continue
+            out.append({"sev": "high" if e.get("restored") else "crit", "kind": "self_tamper",
+                        "detail": (tr("the cgroup tree at {mount}, in the mount namespace {whom}, became read-only: "
+                                      "Arx made it writable again", mount=mount, whom=whom) if e.get("restored") else
+                                   tr("the cgroup tree at {mount}, in the mount namespace {whom}, became read-only "
+                                      "and Arx could not make it writable again: {err}", mount=mount, whom=whom,
+                                      err=e.get("why") or "?")),
+                        "why": tr("systemd manages the services' cgroups through it, and Arx contains through it. "
+                                  "Look at:  findmnt -t cgroup2 -o TARGET,OPTIONS -N {pid}",
+                                  pid=CG_WHO.get(e.get("who"), "<pid>")),
+                        "fp_key": f"self_tamper|cgmount|{e.get('who')}|{mount}"})
         elif a == "self_cgroup_view":   # cgvista (M1)
             what = ", ".join(e.get("missing") or []) or (tr("the view cannot be checked without crossing mounts")
                                                          if not e.get("verified") else "—")
@@ -14950,11 +15648,14 @@ def findings(events: list[dict]) -> list[dict]:
                                      "in its own", path=e.get("path") or "?"),
                         "fp_key": f"self_tamper|set_unconfirmed|{e.get('path')}"})
         elif a == "self_set_retaken":   # lab de pinroot: el suyo fuera, el anotado del gate anterior dentro
-            out.append({"sev": "med", "kind": "self_tamper",
+            out.append({"sev": "med" if e.get("carried", True) else "high", "kind": "self_tamper",
                         "detail": tr("Arx's gate had made its own set ({own}) while the one of the previous gate ({path}) "
                                      "still guarded the secrets of the codes; the guardian handed that one over, as "
                                      "recorded in the sealed state, and the gate took it: the codes work again",
-                                     own=e.get("own") or "?", path=e.get("path") or "?"),
+                                     own=e.get("own") or "?", path=e.get("path") or "?") +
+                        ("" if e.get("carried", True) else
+                         tr(" (not everything its own set held could be passed to it: what was held for a moment, "
+                            "or an anchor, may be missing until the gate puts it back)")),
                         "why": tr("it happens when the gate starts before it can tell the set is the previous gate's; "
                                   "if it repeats, send this report (arx doctor --json)"),
                         "fp_key": f"self_tamper|set_retaken|{e.get('path')}"})
@@ -15230,8 +15931,7 @@ def _cgroup_limits(unit: str) -> dict:
     out = {}
     for prop, name in LIMIT_PROPS.items():
         try:
-            with open(os.path.join(_unit_root(unit), unit, name), encoding="ascii", newline="\n") as f:
-                out[prop] = f.read().strip()
+            out[prop] = _cg_text(os.path.join(_unit_root(unit), unit, name)).strip()
         except OSError:
             continue
     return out
@@ -15258,8 +15958,7 @@ def _wait_limits(unit: str, props: dict, timeout: float = LIMITS_APPLY_S) -> boo
         now = {}
         for name in want:
             try:
-                with open(os.path.join(_unit_root(unit), unit, name), encoding="ascii", newline="\n") as f:
-                    now[name] = f.read().strip()
+                now[name] = _cg_text(os.path.join(_unit_root(unit), unit, name)).strip()
             except OSError:
                 now[name] = None
         if all(_same_limit(now[k], v) for k, v in want.items()):
@@ -16376,11 +17075,25 @@ _shape_cache: dict = {}
 # tarde (UNSURE_FIRST_S, el doble, hasta UNSURE_MAX_S)
 UNSURE = "unsure"
 UNSURE_FIRST_S, UNSURE_MAX_S = 1.0, 16.0
+UNSURE_WAIT_MAX_S = 120.0   # un conjunto que sigue sin poder mirarse tanto tiempo deja de esperarse, y se dice
+
+
+def _set_pinned(rec) -> bool:
+    """¿Sigue en /sys/fs/bpf el conjunto de ese registro ({"name", …})?"""
+    from arx.modules import bpflsm
+    name = (rec or {}).get("name") if isinstance(rec, dict) else None
+    return bool(name) and os.path.isdir(os.path.join(bpflsm.pin_root(), os.path.basename(str(name))))
 
 
 def unsure(why) -> bool:
     """¿Es un «no se pudo mirar ahora» (UNSURE...) y no un veredicto?"""
     return isinstance(why, str) and why.startswith(UNSURE)
+
+
+def _prev_or(prev_why, why):
+    """Lab de pinroot: lo de set_prev ante un conjunto que no es el anotado de ahora (`why`): el mismo (None), sin
+    poder mirarlo (la duda: se espera, no se da por ajeno), o el motivo de siempre."""
+    return None if prev_why is None else prev_why if unsure(prev_why) else why
 
 
 def _cache_hit(cache: dict, path: str, who_ino: int, firm_s: float):
@@ -17761,6 +18474,13 @@ def relay_findings() -> list[dict]:
                         "why": tr("without its beat the kernel lets go of the gate's protection; look at:  journalctl "
                                   "-u arx-gate-relay"),
                         "fp_key": f"self_tamper|relay_stale|{since}"})
+        if s.get("cg_missing"):
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("{n} file(s) of the cgroup of Arx's relay could not be put in its set: they are "
+                                     "not guarded", n=s.get("cg_missing")),
+                        "why": tr("they are found in a checked copy of the cgroup tree, never by its path. Look at:  "
+                                  "journalctl -u arx-gate-relay"),
+                        "fp_key": f"self_tamper|relay_cgfiles|{since}"})
         if s.get("unguarded"):
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("this kernel does not take the kernel guard of Arx's relay (task_kill, ptrace)"),
@@ -18041,7 +18761,8 @@ def _late_findings(threads) -> list[dict]:
     """Los hilos esenciales del gate que pasaron de su tope sin una vuelta útil (turns), uno por episodio. Del escritor ya habla su
     propia salud."""
     does = {"fanotify": tr("answering what may open or run"), "kcover": tr("reading what the kernel saw and stopped"),
-            "accept": tr("attending the orders and the guardian"), "watchdog": tr("letting go of an answer that got stuck")}
+            "accept": tr("attending the orders and the guardian"), "watchdog": tr("letting go of an answer that got stuck"),
+            "rounds": tr("looking after its marks")}
     out = []
     for name, row in sorted(threads.items() if isinstance(threads, dict) else ()):
         e = row.get("late") if isinstance(row, dict) else None
@@ -18054,8 +18775,11 @@ def _late_findings(threads) -> list[dict]:
                     if until is not None else
                     tr("Arx's gate has not been {what} since {at}", what=does[name], at=_at(since)),
                     "why": (tr("it keeps trying and fails each time ({err}). ", err=err) if err else "") +
-                    tr("If it does not come back, the gate starts again by itself. A server short of memory, of open files or of "
-                       "processor does this; if it was not, look at who touched the gate at that time"),
+                    (tr("The gate goes on deciding with the marks it had, and starts that thread again on its own. A server "
+                        "short of memory, of open files or of processor does this; if it was not, look at who touched the gate "
+                        "at that time") if name == "rounds" else
+                     tr("If it does not come back, the gate starts again by itself. A server short of memory, of open files or "
+                        "of processor does this; if it was not, look at who touched the gate at that time")),
                     "fp_key": f"gate_thread_late|{name}|{int(float(since or 0))}"})
     return out
 
@@ -18075,6 +18799,10 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
         vitals.swallowed("selfprotect.keep_dropin", _err)
     try:     # pinguard: el directorio y los enlaces de cada conjunto, sujetos también por el guardián
         guardian_hold_sets(st)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.keep_dropin", _err)
+    try:     # rev-cgvista3 (3b): los montajes de cgroup2 de pid 1 y del guardián, de escritura
+        extra += cg_mount_findings() + cg_options_findings() + cg_tree_findings()
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
     try:     # verificación N1 y N2: ¿systemd sigue diciendo que el proceso principal es este, y sigue en su cgroup?
@@ -18221,7 +18949,7 @@ def unit_caps(text: str) -> dict:
 def _slices_above(root: str = CGROUP) -> list[str]:
     """Los cgroups de encima de las unidades de Arx (arx.slice, sin la raíz)."""
     out, d = [], root.rstrip("/")
-    while d and d != CGROUP_ROOT and os.path.exists(os.path.join(d, "cgroup.controllers")):
+    while d and d != CGROUP_ROOT and _cg_exists(os.path.join(d, "cgroup.controllers")):
         out.append(d)
         up = os.path.dirname(d)
         if up == d:
@@ -18241,14 +18969,13 @@ def keep_slices(root: str = CGROUP) -> list[str]:
         for fname in bpflsm.CG_ATTR_FILES:
             path = os.path.join(d, fname)
             try:
-                with open(path, encoding="ascii", newline="\n") as fh:
-                    cur = fh.read().strip()
+                cur = _cg_text(path).strip()
             except OSError:
                 continue
             if cur in ("", "max"):
                 continue
             try:
-                kernel_set(path, "max")
+                _cg_put(path, "max")
                 restored.append(f"{name}/{fname}={cur}")
             except OSError:
                 continue
