@@ -941,14 +941,17 @@ class Watch:
         raise Refused("pending")
 
     def _again(self, unit: str, pid: int, mark: bytes, ed: dict | None, box: dict) -> bytes:
-        """Otra carga en el mismo arranque, sin ventana. Pasa si es la misma (al reiniciar su servicio), o si la
-        distribución actualizó los paquetes de kdump: una versión más nueva que la de la última carga y con su firma
-        comprobada. Devuelve lo que hay que apuntar de ella."""
+        """Otra carga en el mismo arranque, sin ventana. Pasa si es la misma (al reiniciar su servicio), si no se vio qué
+        se cargó y los paquetes de kdump son los de entonces (una vez: desde ahí se sabe), o si la distribución los
+        actualizó: una versión más nueva que la de la última carga y con su firma comprobada. Devuelve lo que hay que
+        apuntar de ella."""
         last = self.gate.kdump_mark()
         if last is False:
             raise Refused("late")
         if last and last[:16] == mark[:16]:
             return mark if ed is not None else mark[:16] + last[16:]
+        if ed is not None and last == bytes(16) + mark[16:]:     # cargó antes de que el gate mirase (_note_edition)
+            return mark
         was = (box.get("eds") or {}).get(last[16:].hex()) if last else None
         if not was or (ed is not None and not newer(ed, was)):
             raise Refused("turn")

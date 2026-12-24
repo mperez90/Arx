@@ -350,6 +350,36 @@ class Judged(Case):
             self.refused("turn")
             self.assertIsNone(self.w.waiting)
 
+    def test_one_that_loaded_before_anyone_looked(self):
+        """No se vio qué era (cargó antes de que el gate mirase): al reiniciar su servicio pasa una vez, con los paquetes
+        que había entonces y comprobada como cualquiera, y lo que carga es lo que queda apuntado."""
+        self.dpkg.install("kexec-tools", "2.0.20", "signed")
+        self.gate.mark, self.gate.turn, self.w.began = bytes(32), False, time.monotonic()
+        self.refused("turn")                                                 # sin saber con qué paquetes fue
+        with mock.patch.object(kd, "edition", lambda: None):
+            self.refused("turn")
+        self.w._note_edition()
+        unseen = self.gate.mark
+        self.assertEqual((unseen[:16], unseen[16:]), (bytes(16), kd.edition_id(kd.edition())))
+        with mock.patch.object(kd, "edition", lambda: None):                 # dpkg a medias: aún no se sabe
+            self.refused("pending")
+        self.w.waiting = None
+        self.unpacked = {"/usr/bin/dash"}
+        self.refused("maps", "/usr/bin/dash")
+        self.unpacked = set()
+        self.dpkg.install("kexec-tools", "2.0.19", "signed")                 # con otros paquetes, como siempre
+        self.refused("turn")
+        self.dpkg.install("kexec-tools", "2.0.20", "local")
+        self.refused("unsigned", "kexec-tools")
+        self.dpkg.install("kexec-tools", "2.0.20", "signed")
+        got = self.judge()
+        self.assertTrue(got["window"])
+        self.assertNotEqual(got["mark"][:16], bytes(16))
+        self.gate.mark = got["mark"]
+        self.judge()
+        self.again()
+        self.refused("turn")                                                 # desde ahí, solo la misma
+
     def test_what_it_runs_is_the_distributions(self):
         """También al arrancar y también si es lo mismo de antes: cada programa, biblioteca y fichero que usa."""
         for turn in (True, False):
