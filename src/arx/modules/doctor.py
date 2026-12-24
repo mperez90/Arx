@@ -577,6 +577,12 @@ def _live_verdict(cfg: dict) -> dict:
 # ── 10. alerts ───────────────────────────────────────────────────────────────
 def check_alerts(c: dict) -> dict:
     from arx import notify
+    from arx.modules import selfprotect
+    if selfprotect.held_back():
+        return _check("alerts", WARN, tr("Arx's gate cannot vouch the configuration yet: the alerts wait and go out "
+                                         "once it does; meanwhile only a fixed notice goes by the channels "
+                                         "config.json names"),
+                      tr("look at  sudo arx protect status  and  journalctl -u arx-gate"))
     channels = notify.channels(c["cfg"])
     if not channels:
         return _check("alerts", WARN, tr("no alert channel configured: nobody is told when Arx finds something"),

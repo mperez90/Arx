@@ -5513,6 +5513,18 @@ ES = {
         "⚠ Arx no escribió config.json: esta orden iba a guardar la configuración en vigor en vez del fichero. No cambió nada. Avísalo, por favor (arx doctor enseña la versión).",
     "⚠ config.json has the key {k}, which Arx keeps for itself: it is ignored":
         "⚠ config.json tiene la clave {k}, que Arx se reserva: se ignora",
+    "⚠ Arx cannot check its configuration yet (its gate does not vouch it): alerts wait and go out once it does; a fixed notice goes by the channels config.json names":
+        "⚠ Arx aún no puede comprobar su configuración (su gate no la avala): los avisos esperan y salen cuando la avale; por los canales que dice config.json sale un aviso fijo",
+    "⚠ Arx cannot check its configuration: look at  sudo arx doctor":
+        "⚠ Arx no puede comprobar su configuración: mira  sudo arx doctor",
+    "✓ Arx can check its configuration again: what waited goes out now":
+        "✓ Arx vuelve a poder comprobar su configuración: lo que esperaba sale ahora",
+    "✓ Arx can check its configuration again":
+        "✓ Arx vuelve a poder comprobar su configuración",
+    "Arx's gate cannot vouch the configuration yet: the alerts wait and go out once it does; meanwhile only a fixed notice goes by the channels config.json names":
+        "el gate de Arx aún no puede avalar la configuración: los avisos esperan y salen cuando la avale; mientras, solo sale un aviso fijo por los canales que dice config.json",
+    "look at  sudo arx protect status  and  journalctl -u arx-gate":
+        "mira  sudo arx protect status  y  journalctl -u arx-gate",
     "  Arx's gate already holds active an account that accounts.json still shows pending (its code was checked; the command that activated it did not finish): the file is brought up to date and the gate is restarted.":
         "  el gate de Arx ya tiene activa una cuenta que accounts.json aún dice pendiente (su código se comprobó; la orden que la activaba no terminó): se pone al día el fichero y se reinicia el gate.",
     'off (arx protect on)':
