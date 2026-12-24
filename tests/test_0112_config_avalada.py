@@ -382,7 +382,9 @@ class WithNothingVouchedOneFixedNotice(unittest.TestCase):
     por los del fichero sale un aviso fijo sin datos, y otro al recuperarse; lo demás espera y sale entonces."""
 
     def setUp(self):
+        import shutil
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         p = mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": self.d, "ARX_STATE_DIR": self.d})
         p.start()
         self.addCleanup(p.stop)
