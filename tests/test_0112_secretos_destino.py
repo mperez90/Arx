@@ -317,5 +317,140 @@ class WithTheTpmLate(_Waiting):
         self.assertIn("ai.openai", self.k._auth_body()["dest_prints"])
 
 
+class WithTheTpmLateTurningOutForged(WithTheTpmLate):
+    def test_nothing_is_vouched_and_it_is_said(self):
+        from arx import tpmseal as T
+        self.start()
+        self.k._dest_watch()
+        self.assertTrue(self.k._persist_auth())
+        self.k.close()
+        T._keys.clear()
+        self.net.down = True
+        self.start()
+        self.assertEqual(self.k.auth_seal, "unavailable")
+        r = self.ask({"op": "dest_wrote", "grant": "x", "content": {}})
+        self.assertEqual(r.get("why"), "grant")
+        raw = dict(self.k._auth_recheck)
+        raw["governs"] = not raw.get("governs")                      # lo que se comprueba después no es lo sellado
+        self.k._auth_recheck = raw
+        self._back()
+        self.assertEqual(self.k.auth_seal, "forged")
+        self.assertEqual(self.k.auth["dest_prints"], {})
+        self.assertTrue([e for e in self.k.events if e["action"] == "self_dest_taken" and e.get("strict")])
+        self.assertFalse(self.ask({"op": "dest_check", "entry": "ai.openai", "value": OPENAI})["match"])
+
+
+class WhileWaitingAWriteIsNotTaken(_Dest):
+    def test_it_says_to_run_it_again(self):
+        from arx import accounts
+        self.start()
+        self.assertTrue(self.login("mperez", KEY, perm="configure", action="ai key set openai"))
+        self.k._dest_wait = True                                       # el TPM aún no contesta: estado sin comprobar
+        r = self.ask({"op": "dest_wrote", "grant": accounts._GATE["grant"], "content": {"ai.openai": OTHER}})
+        self.assertEqual((r["ok"], r.get("why")), (False, "wait"))
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            accounts._tell_dest_held(r)
+        self.assertIn("Repite la orden", err.getvalue())
+        self.k._dest_wait = False
+        self.assertFalse(self.check("ai.openai", OTHER)["match"])     # no se apuntó con otra llave
+
+
+class TheClientAndThePeer(_Dest):
+    def test_without_gate_relay_or_memory_it_is_not_used(self):
+        err = io.StringIO()
+        with mock.patch.object(selfprotect, "ask_relaying", lambda req, **k: None), mock.patch("sys.stderr", err):
+            self.assertFalse(selfprotect.dest_secret_ok("ai.openai", OPENAI))
+        self.assertIn("no contestó", err.getvalue())
+
+    def test_only_root_asks(self):
+        self.start()
+        with mock.patch.object(selfprotect.os, "geteuid", lambda: 0), \
+                mock.patch.object(selfprotect, "_peer_is_root", lambda pid: False):
+            self.assertEqual(self.check("ai.openai", OPENAI), {"ok": False, "why": "root"})
+
+    def test_what_is_sent_is_what_was_written_not_what_the_disk_has_later(self):
+        """Entre la escritura de la orden y su anuncio, otro cambia el fichero: cuenta lo que escribió la orden."""
+        self.start()
+        self.assertTrue(self.login("mperez", KEY, perm="configure", action="ai key set openai"))
+        mine, later = "sk-escrito-por-la-orden-" + "m" * 32, "sk-puesto-en-medio-" + "q" * 32
+        real = config._notify_written
+
+        def between(path):
+            if os.path.basename(str(path)) == "secrets.json":
+                with open(path) as f:
+                    sec = json.load(f)
+                sec["openai"] = later
+                with open(path, "w") as f:
+                    json.dump(sec, f)
+            return real(path)
+        with mock.patch.object(config, "_notify_written", between):
+            self.put(openai=mine)
+        self.assertTrue(self.check("ai.openai", mine)["match"])
+        self.assertFalse(self.check("ai.openai", later)["match"])
+
+
+from test_0112_tmpleak5 import _Unsaved  # noqa: E402
+
+
+class _Episode(_Unsaved):
+    def setUp(self):
+        super().setUp()
+        from _tpm2fake import patch_tpm
+        from test_0112_lim_confianza_tpm import FakeTPM
+        from arx import tpmseal
+        self.tpm = FakeTPM()
+        counter = tpmseal.NVCounter(device="/dev/fake-tpm")
+        counter._xfer = self.tpm.xfer
+        p = mock.patch.dict(tpmseal._nv, {"counter": counter, "why": None})
+        p.start()
+        self.addCleanup(p.stop)
+        patch_tpm(self)
+        counter.ensure()
+        unit = tempfile.NamedTemporaryFile(delete=False)
+        unit.close()
+        self.addCleanup(os.unlink, unit.name)
+        p = mock.patch.object(gate, "UNIT_PATH", unit.name)
+        p.start()
+        self.addCleanup(p.stop)
+        sec = config.load_secrets()
+        sec.update(openai=OPENAI)
+        config.save_secrets(sec)
+
+    def check(self):
+        return self.ask({"op": "dest_check", "entry": "ai.openai", "value": OPENAI})["match"]
+
+
+class AGoodStateKeepsItsPrints(_Episode):
+    def test_a_rollback_that_its_mark_explains_keeps_them(self):
+        """S8: el gate de antes no pudo guardar (disco lleno) y dejó su marca: el estado es bueno y sus huellas valen."""
+        self.start()
+        self.k.auth["dest_prints"] = self.k._dest_now()               # avaladas (una cuenta, setup)
+        self.save()
+        self.assertTrue(self.check())
+        self.fail()
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "rolled_back")
+        self.assertEqual(self.tampered(), [])
+        self.assertTrue(self.check())
+
+    def test_an_older_copy_without_prints_takes_nothing_from_the_disk(self):
+        """Una copia de antes de esta versión (sin huellas), puesta con el gate parado: nada se toma del disco."""
+        with mock.patch.object(selfprotect.Keeper, "_dest_baseline", lambda self, *a, **k: None):
+            self.start()
+            self.save()
+        old = self.disk().read_bytes()
+        self.start()
+        self.k.auth["dest_prints"] = self.k._dest_now()
+        self.save()
+        self.assertTrue(self.check())
+        self.k.close()
+        self.disk().write_bytes(old)
+        self.restart()
+        self.assertEqual([e["what"] for e in self.tampered()], [["rolled_back"]])
+        self.assertEqual(self.k.auth.get("dest_prints"), {})
+        self.assertFalse(self.check())
+
+
 if __name__ == "__main__":
     unittest.main()

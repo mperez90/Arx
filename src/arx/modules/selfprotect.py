@@ -7834,12 +7834,14 @@ class Keeper:
         # los secretos de destino avalados: de un estado que se comprueba, los suyos. Con el TPM sin contestar aún
         # («unavailable»), pendientes: ni se vacían ni se toma el disco hasta comprobarlo (_recheck_auth). De un estado
         # que no se puede creer, ninguno, y una llave nueva: los acepta una cuenta (protect adopt)
+        # S8: lo que no se puede creer es exactamente lo de _state_unverified (un rolled_back explicado o un key_lost
+        # con el re-sellado preparado son buenos: sus huellas valen)
         self._dest_wait = verdict == "unavailable"
-        self._dest_strict = unverifiable and verdict != "unavailable"
-        if not unverifiable:
-            self._take_dest(d)
-        elif self._dest_strict:
+        self._dest_strict = bool(self._state_unverified) and verdict != "unavailable"
+        if self._dest_strict:
             self.auth["dest_prints"] = {}
+        elif not self._dest_wait:
+            self._take_dest(d)
         # 0.1.2 (gatesign): que el gate tiene las llaves que firman, y sus públicas: solo endurece (los demás procesos no
         # vuelven a leerlas), así que vale también de un estado que no se puede comprobar
         if isinstance(d.get("keys"), dict) and d["keys"].get("held") is True:
@@ -8047,14 +8049,18 @@ class Keeper:
             (verdict == "rolled_back" and self._unsaved_trusted(mark) is None) or \
             (verdict == "key_lost" and not _reseal_prepared())
         self._unverified_why = "gone" if not raw and verdict in ("forged", "gone") else None
-        if getattr(self, "_dest_wait", False) and (verdict in NO_REFERENCE or verdict in ("forged", "rolled_back",
-                                                                                          "key_lost")):
-            # comprobado ahora y no se puede creer: ningún secreto de destino avalado, y una llave nueva
+        if getattr(self, "_dest_wait", False) and self._state_unverified:
+            # comprobado ahora y no se puede creer (S8: lo mismo que _state_unverified): ningún secreto de destino
+            # avalado, y una llave nueva
             self._dest_wait = False
             self._dest_strict = True
             self.auth.pop("dest_key", None)
             self.auth.pop("dest_prints", None)
             self._dest_baseline(strict=True)
+        elif getattr(self, "_dest_wait", False) and verdict in ("rolled_back", "key_lost"):
+            self._dest_wait = False                  # explicado o preparado con cuenta: las suyas valen
+            self._take_dest(d)
+            self._dest_sig = None
         if raw and verdict in ("forged", "rolled_back", "key_lost"):   # sin estado, ya dicho arriba
             ev = {"at": now, "action": "self_state_tampered", "file": "gate-auth.json", "what": [verdict],
                   "by": None} if verdict != "key_lost" else \
@@ -9081,6 +9087,8 @@ class Keeper:
         g = self._grant(req.get("grant"), pid)
         if not g or not g["full"] or g["perm"] not in ("configure", "maintain"):
             return {"ok": False, "why": "grant"}
+        if getattr(self, "_dest_wait", False):
+            return {"ok": False, "why": "wait"}      # S9: sin el estado comprobado aún: la orden lo repite después
         prints = dict(self.auth.get("dest_prints") or {})
         held = []
         if isinstance(req.get("adopt"), dict):

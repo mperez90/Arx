@@ -2191,6 +2191,10 @@ def list_changes(before, after) -> dict:
 
 
 def _tell_dest_held(reply) -> None:
+    if (reply or {}).get("why") == "wait":
+        print(tr("⚠ Arx's gate is still checking its state (the TPM has not answered yet): what this command wrote in "
+                 "secrets.json is not vouched yet. Run the command again in a moment."), file=sys.stderr)
+        return
     held = [str(e) for e in ((reply or {}).get("held") or [])]
     if held:
         print(tr("⚠ secrets.json also has {entries} that no account set: this command does not vouch them, so Arx does "

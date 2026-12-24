@@ -5609,6 +5609,8 @@ ES = {
         "el cargador estricto de Arx no acepta secrets.json: Arx no usa ninguno de sus secretos de destino hasta que lo acepte",
     "look at the file (a repeated key, a byte order mark), or, if what is there is yours:  sudo arx protect adopt":
         "mira el fichero (una clave repetida, una marca BOM) o, si lo que hay es tuyo:  sudo arx protect adopt",
+    "⚠ Arx's gate is still checking its state (the TPM has not answered yet): what this command wrote in secrets.json is not vouched yet. Run the command again in a moment.":
+        "⚠ el gate de Arx aún está comprobando su estado (el TPM no ha contestado): lo que esta orden escribió en secrets.json aún no queda avalado. Repite la orden en un momento.",
     'refused (drop-in)':
         'se niega (drop-in)',
     "unknown: systemd did not answer (the drop-in is written):  systemctl show arx -p RefuseManualStop":
