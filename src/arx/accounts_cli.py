@@ -38,7 +38,7 @@ def _say_strict() -> None:
 
 
 def register(sub) -> None:
-    p = sub.add_parser("account", help=tr("the Arx accounts: superadmin, admins and subadmins (rc14)"))
+    p = sub.add_parser("account", help=tr("the Arx accounts: superadmin, admins and subadmins"))
     s = p.add_subparsers(dest="account_cmd")
     s.add_parser("list", help=tr("the accounts, their roles and permissions"))
     i = s.add_parser("init", help=tr("create the superadmin (a new install, or moving on from the authorization word)"))

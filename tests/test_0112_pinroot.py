@@ -1320,7 +1320,7 @@ class TheRecordedSetOnly(unittest.TestCase):
         k._extra_guard = lambda: set()
         order = []
         guard = mock.Mock(path=self.SET, pinned=True)
-        guard.set_files.side_effect = lambda files: order.append("files")
+        guard.set_files.side_effect = lambda files, gen=None: order.append("files")
         k._record_set = lambda sec=None: order.append("record")
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: []), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
@@ -1378,23 +1378,45 @@ class WhatIsInTheKernelAndNotInSight(unittest.TestCase):
     cuenta como «había uno» al arrancar y se dice en crítico. No se arregla negando montajes."""
 
     def mountinfo(self, *mounts):
+        """(id, padre, sitio, tipo[, dispositivo]) de cada montaje, en el orden de /proc/self/mountinfo."""
         tmp = tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, tmp, True)
         path = os.path.join(tmp, "mountinfo")
         with open(path, "w") as f:
-            for i, (point, fstype) in enumerate(mounts):
-                f.write(f"{20 + i} 1 0:{i} / {point} rw,relatime shared:{i} - {fstype} {fstype} rw\n")
+            for m in mounts:
+                mid, parent, point, fstype = m[:4]
+                dev = m[4] if len(m) > 4 else f"0:{mid}"
+                f.write(f"{mid} {parent} {dev} / {point} rw,relatime shared:{mid} - {fstype} {fstype} rw\n")
         return path
 
     def test_a_bpffs_covered_by_a_later_mount(self):
         cov = bpflsm.pin_root_covered
-        self.assertFalse(cov("/sys/fs/bpf", self.mountinfo(("/sys", "sysfs"), ("/sys/fs/bpf", "bpf"))))
-        self.assertTrue(cov("/sys/fs/bpf", self.mountinfo(("/sys/fs/bpf", "bpf"), ("/sys/fs/bpf", "tmpfs"))))
-        self.assertTrue(cov("/sys/fs/bpf", self.mountinfo(("/sys/fs/bpf", "bpf"), ("/sys/fs", "tmpfs"))), "un padre")
-        self.assertFalse(cov("/sys/fs/bpf", self.mountinfo(("/sys/fs", "tmpfs"), ("/sys/fs/bpf", "bpf"))),
-                         "lo de debajo era otra cosa: el bpffs va encima")
-        self.assertFalse(cov("/sys/fs/bpf", self.mountinfo(("/sys/fs/bpf", "bpf"), ("/sys/fs/bpfx", "tmpfs"))))
+        host = [(20, 1, "/sys", "sysfs"), (21, 20, "/sys/fs/bpf", "bpf"), (22, 20, "/sys/fs/cgroup", "cgroup2")]
+        self.assertFalse(cov("/sys/fs/bpf", self.mountinfo(*host), visible=True))
+        self.assertTrue(cov("/sys/fs/bpf", self.mountinfo(*host, (40, 21, "/sys/fs/bpf", "tmpfs")), visible=False),
+                        "otra cosa encima, en el mismo sitio")
+        self.assertTrue(cov("/sys/fs/bpf", self.mountinfo(*host, (40, 21, "/sys/fs/bpf", "bpf")), visible=True),
+                        "otro bpffs encima: el de debajo no se ve aunque lo de arriba sea bpffs")
+        self.assertFalse(cov("/sys/fs/bpf", self.mountinfo(*host, (40, 21, "/sys/fs/bpf", "bpf", "0:21")), visible=True),
+                         "el mismo bpffs otra vez encima (un bind de sí mismo) no tapa nada")
+        self.assertTrue(cov("/sys/fs/bpf", self.mountinfo(*host, (41, 20, "/sys/fs", "tmpfs")), visible=False),
+                        "encima de un padre")
+        self.assertFalse(cov("/sys/fs/bpf", self.mountinfo((20, 1, "/sys", "sysfs")), visible=False),
+                         "sin bpffs: nada que tapar (se dice aparte)")
         self.assertFalse(cov("/sys/fs/bpf", "/nonexistent/mountinfo"))
+
+    def test_what_systemd_does_in_a_service_is_not_covering(self):
+        """El espacio de montajes del gate: /sys otra vez (de solo lectura) con sus submontajes, y /sys/fs/bpf encima,
+        de escritura. Lo que se ve sigue siendo un bpffs y ninguno está sobre otro: ningún crítico en cada arranque."""
+        ns = [(300, 1, "/sys", "sysfs", "0:22"), (301, 300, "/sys/fs/bpf", "bpf", "0:30"),
+              (302, 300, "/sys/fs/cgroup", "cgroup2", "0:27"),
+              (310, 300, "/sys", "sysfs", "0:22"), (311, 310, "/sys/fs/bpf", "bpf", "0:30"),
+              (312, 310, "/sys/fs/cgroup", "cgroup2", "0:27"),
+              (320, 311, "/sys/fs/bpf", "bpf", "0:30")]          # ReadWritePaths: el mismo bpffs otra vez, encima
+        self.assertFalse(bpflsm.pin_root_covered("/sys/fs/bpf", self.mountinfo(*ns), visible=True))
+        other = ns[:6] + [(320, 311, "/sys/fs/bpf", "bpf", "0:99")]
+        self.assertTrue(bpflsm.pin_root_covered("/sys/fs/bpf", self.mountinfo(*other), visible=True),
+                        "control: otro bpffs encima del de su sitio, sí")
 
     def test_the_programs_of_the_sets_loaded_in_the_kernel(self):
         progs = {5: (b"arx_sec_open", [11, 12]), 6: (b"arx_sec_kill", [11]), 9: (b"arx_sec_open", [21, 22])}
@@ -1557,14 +1579,14 @@ class TheGateTriesToPinItAgain(unittest.TestCase):
     def test_once_pinned_the_new_guards_the_same_before_the_old_goes(self):
         new = mock.Mock(pinned=True, path="/sys/fs/bpf/arx-sec-88")
         order = []
-        new.set_files.side_effect = lambda files: order.append("new")
+        new.set_files.side_effect = lambda files, gen=None: order.append("new")
         self.old.close.side_effect = lambda: order.append("old")
         self.results = [new]
         self.at(0)
         self.at(31)
         self.assertIs(self.k.sec, new)
         self.assertEqual(self.k.sec_state, "kernel")
-        new.set_files.assert_called_once_with({(1, 2, 3)})
+        self.assertEqual(new.set_files.call_args[0][0], {(1, 2, 3)})
         new.episode_put.assert_called_once_with(1, 5, 2.0, "ab" * 32)
         new.anchor_put.assert_any_call(5, 0, 7, 3.0, b"x" * 32)
         self.assertEqual(new.anchor_put.call_args_list[0][0][0], bpflsm.ANCHOR_SET_MADE, "y se anota que lo hizo él")
@@ -1578,6 +1600,28 @@ class TheGateTriesToPinItAgain(unittest.TestCase):
         self.assertEqual(got[0]["sev"], "info")
         self.assertIn("arx-sec-88", got[0]["detail"])
         self.assertIn("fijado", got[0]["detail"])
+
+    def test_what_is_being_written_aside_stays_held_in_the_new(self):
+        new = mock.Mock(pinned=True, path="/sys/fs/bpf/arx-sec-88")
+        self.old.files = {(1, 2, 3), (1, 9, 4), (1, 10, 5)}
+        self.old.held = {(1, 9, 4): ["keyfiles", (7, 9), False], (1, 10, 5): ["keyfiles", (7, 10), True]}
+        self.results = [new]
+        self.at(0)
+        self.at(31)
+        new.carry_held.assert_called_once_with(self.old)
+        self.assertEqual(new.set_files.call_args[0][0], {(1, 2, 3)})
+        self.assertIn("gen", new.set_files.call_args[1])
+
+    def test_carrying_what_is_held_keeps_its_owner_and_whether_it_settled(self):
+        old = bpflsm.SecretGuard(None, {}, {}, True)
+        old.held = {(1, 9, 4): ["keyfiles", (7, 9), False], (1, 10, 5): ["keyfiles", (7, 10), True]}
+        new = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-88", {"files": 4}, {}, True)
+        with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: None), \
+                mock.patch.object(bpflsm, "map_delete", lambda fd, k: None):
+            new.carry_held(old)
+            new.set_files({(1, 2, 3)}, gen=new.generation())
+        self.assertEqual(new.files, {(1, 2, 3), (1, 9, 4), (1, 10, 5)})
+        self.assertEqual(new.held, {(1, 9, 4): ["keyfiles", (7, 9), False], (1, 10, 5): ["keyfiles", (7, 10), True]})
 
     def test_if_the_new_cannot_take_the_files_it_goes_and_the_old_stays(self):
         new = mock.Mock(pinned=True, path="/sys/fs/bpf/arx-sec-88")

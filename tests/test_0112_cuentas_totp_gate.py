@@ -471,7 +471,10 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.k._sync_secrets()
         self.k._sync_totp()
         self.assertEqual(os.stat(path).st_ino, before)
-        self.assertEqual(self.created[-1].files, {selfprotect._totp_ident()})   # su inodo, antes de nada
+        # su inodo, antes de nada; junto a él, las llaves que firman que haya ya (0.1.2, gatesign)
+        keys = {os.stat(p).st_ino for p in (config.state_dir() / n for n in ("witness.key", "node.key", "node.x25519",
+                                                                            "logchain.key", "logchain.sign")) if p.exists()}
+        self.assertEqual({f for f in self.created[-1].files if f[1] not in keys}, {selfprotect._totp_ident()})
 
     def test_a_file_it_cannot_open_is_waited_for_never_overwritten(self):
         self.held_and_scrubbed()
@@ -934,6 +937,74 @@ class C0d_ASeedRecoveryIsTheWayOutWithoutARestart(_Held):
         ok, _why, _s, _seed = accounts.recover("mperez", "estas no son las palabras " * 2, "otra clave bien larga")
         self.assertFalse(ok)
         self.assertTrue(self.k.totp_wait)
+
+
+@_fakeproc.isolated
+class ANewCodeThatCannotBeKeptSealedIsNotDone(_Held):
+    """Con TPM en la máquina y la llave de los secretos sin poder sellarse ahora, un cambio de código (aquí, con las 12
+    palabras) se perdería si el gate se reiniciara antes de guardarlo: no se da por hecho. Ni se gasta nada ni se da un
+    secreto nuevo, y lo de antes sigue valiendo: al repetirlo con el TPM de vuelta, las mismas 12 palabras valen."""
+
+    def no_key(self):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(selfprotect, "_tpm_present", lambda: True))
+        stack.enter_context(mock.patch.object(selfprotect, "totp_data_key", lambda create=False: None))
+        stack.enter_context(mock.patch.dict(selfprotect._totp_key_unanswered, {"why": "busy"}))
+        self.k._totp_key = None
+        return stack
+
+    def unchanged_since(self, before, secret_before):
+        self.assertEqual(accounts.load()["accounts"]["mperez"], before)
+        self.assertEqual(accounts._secret_of("mperez"), secret_before)
+
+    def test_asked_while_the_tpm_does_not_answer_nothing_is_done(self):
+        self.held_and_scrubbed()
+        before, secret_before = accounts.load()["accounts"]["mperez"], accounts._secret_of("mperez")
+        with self.no_key():
+            ok, why, secret, seed = accounts.recover("mperez", " ".join(self.seed), "otra clave bien larga")
+        self.assertFalse(ok)
+        self.assertIn("TPM", why)
+        self.assertIsNone(secret)
+        self.unchanged_since(before, secret_before)
+        ok, why, secret, _seed = accounts.recover("mperez", " ".join(self.seed), "otra clave bien larga")
+        self.assertTrue(ok, why)
+
+    def test_if_it_stops_answering_in_the_middle_the_gate_does_not_take_it_and_all_is_put_back(self):
+        """El corte en ese hueco: pasó la comprobación de antes y el TPM deja de contestar justo al tomarlo."""
+        self.held_and_scrubbed()
+        before, secret_before = accounts.load()["accounts"]["mperez"], accounts._secret_of("mperez")
+        held_before = dict(self.k.accts.get("secrets") or {})
+        with self.no_key(), mock.patch.object(accounts, "tpm_not_ready", lambda: None):
+            ok, why, secret, _seed = accounts.recover("mperez", " ".join(self.seed), "otra clave bien larga")
+        self.assertFalse(ok)
+        self.assertIn("TPM", why)
+        self.assertIsNone(secret)
+        self.assertEqual(self.k.accts.get("secrets") or {}, held_before, "el gate sigue con lo de antes")
+        self.unchanged_since(before, secret_before)
+        self.assertTrue([e for e in self.k.events if e["action"] == "self_totp_key_pending"])
+
+    def test_the_way_out_with_the_12_words_is_not_done_either_without_the_key(self):
+        self.held_and_scrubbed()
+        self.k.totp_wait, self.k.totp_wait_why = True, "kernel"
+        self.k.accts["secrets"] = {}
+        before, secret_before = accounts.load()["accounts"]["mperez"], accounts._secret_of("mperez")
+        with self.no_key(), mock.patch.object(accounts, "tpm_not_ready", lambda: None):
+            ok, why, _secret, _seed = accounts.recover("mperez", " ".join(self.seed), "otra clave bien larga")
+        self.assertFalse(ok)
+        self.assertIn("TPM", why)
+        self.unchanged_since(before, secret_before)
+        self.assertEqual(self.k.accts.get("secrets") or {}, {})
+        ok, why, secret, _seed = accounts.recover("mperez", " ".join(self.seed), "otra clave bien larga")
+        self.assertTrue(ok, why)
+
+    def test_the_check_before_asks_the_gate(self):
+        for st, want in (({"totp_tpm": True, "totp_sealed": False, "totp_key_why": "busy"}, True),
+                         ({"totp_tpm": True, "totp_sealed": True}, False),
+                         ({"totp_tpm": False, "totp_sealed": False}, False),
+                         ({"totp_tpm": True, "totp_sealed": False, "totp_key_why": "denied"}, False),
+                         ({"totp_tpm": True, "totp_sealed": False, "totp_key_why": "gone"}, False)):
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=None, st=st: st):
+                self.assertEqual(bool(accounts.tpm_not_ready()), want, st)
 
 
 class C0d_TheGateMustNotCarryForeignCode(unittest.TestCase):

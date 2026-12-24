@@ -1200,6 +1200,8 @@ def enroll(name: str, code: str, pw: str, language: str | None = None,
     state = gate_state()
     if state == "silent":
         return False, gate_silent_text(), None, None
+    if state == "rules" and (busy := tpm_not_ready()):
+        return False, busy, None, None
     if state == "rules":   # 01-H2: el código de alta lo comprueba el gate con su foto y da el pase para completarla
         r = _ask_gate({"op": "authorize", "account": name, "perm": "self", "invite": str(code or "")})
         if not r or not r.get("ok"):
@@ -1463,6 +1465,8 @@ def recover(name: str, seed_text: str, new_pw: str, language: str | None = None)
     state = gate_state()
     if state == "silent":
         return False, gate_silent_text(), None, None
+    if state == "rules" and (busy := tpm_not_ready()):
+        return False, busy, None, None
     if state == "rules":   # 01-H2: la semilla la comprueba el gate con el hash de su foto
         r = _ask_gate({"op": "authorize", "account": name, "perm": "self", "seed": str(seed_text or "")})
         if not r or not r.get("ok"):
@@ -1479,6 +1483,7 @@ def recover(name: str, seed_text: str, new_pw: str, language: str | None = None)
             _persist(d)
             _record("account_recover_failed", "high", tr("account {name}: wrong recovery seed", name=name), account=name)
             return False, tr("the recovery words do not match"), None, None
+        before, before_secret = json.loads(json.dumps(a)), _secret_of(name)   # por si el gate no lo toma
         secret, seed = totp.new_secret(), new_seed(language)
         a.update(pw=hash_pw(new_pw), seed=_seed_hash(seed_entropy(" ".join(seed))), status="pending",
                  totp_counter=-1, throttle={}, seed_fails=0, recovered_at=_iso(_now()))
@@ -1491,6 +1496,13 @@ def recover(name: str, seed_text: str, new_pw: str, language: str | None = None)
         _set_secret(name, secret)
         _save(d)
         if (bad := _took([name])):   # K5: con el cerrojo
+            # el gate no lo tomó (p. ej. el TPM dejó de contestar entretanto): lo de antes otra vez, para que las mismas
+            # 12 palabras valgan al repetirlo (si no, el disco tendría ya la semilla nueva y el gate la de antes)
+            with contextlib.suppress(Exception):
+                d = load()
+                d["accounts"][name] = before
+                _set_secret(name, before_secret or None)
+                _save(d, vouch=False)   # justo lo que el gate sigue reconociendo: nada que avalar
             return bad + (None, None)
     _record("account_recovered", "high", tr("account {name} recovered with its seed: new key, new code, new seed",
                                             name=name), account=name)
@@ -1571,6 +1583,24 @@ def gate_state() -> str:
                 return "rules"
         return "silent"
     return "none"
+
+
+def tpm_not_ready() -> str | None:
+    """Con un gate que manda y TPM en la máquina: ¿puede guardar ya, sellado, un secreto de código nuevo? Si no, por
+    qué. Un alta o un cambio de código hechos mientras no se pueda guardar sellado se perderían si el gate se reiniciara
+    antes, y su dueño acabaría con sus 12 palabras: no se dan por hechos (ni se gasta el código ni se enseña un secreto
+    nuevo); se repite cuando el TPM conteste."""
+    try:
+        from arx.modules import selfprotect
+        st = selfprotect.ask_gate({"op": "status"}, timeout=3.0) or {}
+    except Exception:  # noqa: BLE001 - sin gate que conteste, lo dice gate_state
+        return None
+    # sin llave porque el núcleo guarda el valor de autorización para un conjunto que se quedó, o porque la de antes no
+    # abre aquí: la salida con las 12 palabras la deja aparte y hace otra; solo «el TPM no contesta» espera
+    if st.get("totp_tpm") and not st.get("totp_sealed") and st.get("totp_key_why") not in ("denied", "gone"):
+        return tr("the TPM does not answer yet, so Arx's gate cannot keep a new code sealed: nothing was done (no code "
+                  "was used, no new secret was given). Repeat it in a minute")
+    return None
 
 
 def _gate_unit_state() -> tuple[str, str]:
@@ -1939,6 +1969,10 @@ def _took(names: list) -> tuple | None:
         r = announce("accounts", names)
         if r and r.get("ok") and not set(names) & set(r.get("refused") or []):
             return None
+        if r is not None and r.get("why") == "tpm":
+            # con TPM y sin poder guardar sellado el secreto nuevo: no se da por hecho; se repite cuando conteste
+            return False, tr("the TPM does not answer yet, so Arx's gate cannot keep a new code sealed: nothing was "
+                             "done (no code was used, no new secret was given). Repeat it in a minute")
         if r is not None:
             why = tr("it refused it")
             break
@@ -2423,6 +2457,16 @@ def snapshot_print(snap: dict | None) -> str | None:
         return None
     raw = json.dumps({"accounts": snap.get("accounts"), "secrets": snap.get("secrets") or {},
                       "doc": snap.get("doc") or {}}, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def body_print(snap: dict | None) -> str | None:
+    """La huella de las cuentas y de lo que decide la sucesión, sin los secretos (esos los tiene el gate en su fichero):
+    para comparar lo que hay en accounts.json con lo que el gate tiene, desde fuera del gate."""
+    import json
+    if not (snap or {}).get("accounts"):
+        return None
+    raw = json.dumps({"accounts": snap.get("accounts"), "doc": snap.get("doc") or {}}, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 

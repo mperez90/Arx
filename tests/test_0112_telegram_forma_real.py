@@ -207,10 +207,14 @@ class TheLabsFakeTelegram(unittest.TestCase):
         self.assertEqual(priv["from"]["id"], 4242)
         self.assertIs(priv["from"]["is_bot"], False)
         self.assertEqual(priv["entities"], [{"offset": 0, "length": 7, "type": "bot_command"}])
-        group = self.fake.message({"chat": -1001, "text": "hola", "from": 7}, 6)
+        group = self.fake.message({"chat": -1001987654321, "text": "hola", "from": 7}, 6)
         self.assertEqual((group["chat"]["type"], group["chat"]["title"], group["from"]["id"]), ("supergroup",
                                                                                                 "Lab ops", 7))
         self.assertNotIn("entities", group)
+        self.assertEqual(self.fake.message({"chat": -987654321, "text": "/status", "from": 7}, 7)["chat"]["type"],
+                         "group")
+        with self.assertRaises(KeyError):
+            self.fake.message({"chat": -987654321, "text": "/status"}, 8)          # en un grupo, quién escribe
         for m in (priv, group):
             self.assertEqual(set(m) - {"entities"}, {"message_id", "from", "chat", "date", "text"})
 
@@ -220,8 +224,8 @@ class TheLabsFakeTelegram(unittest.TestCase):
         self.assertIn("Arx", sent[0]["text"])
 
     def test_in_a_group_a_person_not_allowed_is_told_how(self):
-        sent = self.run_chat(-1001, {"chat": -1001, "text": "/status", "from": 9090})
-        self.assertEqual([s["chat_id"] for s in sent], [-1001])
+        sent = self.run_chat(-987654321, {"chat": -987654321, "text": "/status", "from": 9090})
+        self.assertEqual([s["chat_id"] for s in sent], [-987654321])
         self.assertIn("aún no puede dar órdenes", sent[0]["text"])
 
 
