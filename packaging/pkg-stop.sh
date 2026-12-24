@@ -116,5 +116,12 @@ arx_finish_downgrade() {
     echo "arx: Arx's DNS watch did not stop for the downgrade: it would keep running on the code being replaced" >&2
     return 1
   fi
+  # an older Arx does not know the DNS watch: enabled, it would fail at every boot. Disabled here, and enabled again
+  # when this version (or a newer one) comes back, if it was (the mark, in Arx's state)
+  if [ "$(systemctl is-enabled arx-dnsearly.service 2>/dev/null)" = enabled ]; then
+    mkdir -p /var/lib/arx
+    : > /var/lib/arx/dnsearly-reenable
+    systemctl disable arx-dnsearly.service 2>/dev/null || true
+  fi
   return 0
 }

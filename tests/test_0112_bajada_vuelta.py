@@ -350,5 +350,39 @@ class TheGateUnitOfThisVersionBeforeItsGateStarts(unittest.TestCase):
         self.assertLess(order.index(("daemon-reload",)), order.index(("start", "arx-gate")))
 
 
+class TheDNSWatchComesBackEnabled(TheGateUnitOfThisVersionBeforeItsGateStarts):
+    """Tras una bajada que lo deshabilitó (la anterior no lo conoce), refresh-maintenance lo vuelve a habilitar y arrancar
+    si lo estaba (la marca, en el estado); si no hay marca, lo que el dueño dejó."""
+
+    def refresh(self, marked):
+        from arx.modules import dnsearly
+        unit = os.path.join(self.tmp, "arx-dnsearly.service")
+        Path(unit).write_text("x")
+        mark = config.state_dir() / dnsearly.REENABLE_MARK
+        if marked:
+            mark.write_text("")
+        installed = []
+        config.write_json(config.state_dir() / "self.json", self.seal())
+        with mock.patch.object(service, "_systemd_available", lambda: True), \
+                mock.patch.object(service, "_is_root", lambda: True), \
+                mock.patch.object(service, "_refresh_auto_timer", lambda: None), \
+                mock.patch.object(service, "MAINTENANCE_SLICE_PATH", os.path.join(self.tmp, "arx-maintenance.slice")), \
+                mock.patch.object(service, "_persist_audit_rules", lambda: None), \
+                mock.patch.object(dnsearly, "UNIT_PATH", unit), \
+                mock.patch.object(service, "_install_dnsearly", lambda e: installed.append(e) or True), \
+                mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}), \
+                mock.patch.object(service.runcmd, "run", lambda argv, **kw: mock.Mock(returncode=0, stdout="")):
+            self.assertEqual(service.refresh_maintenance(), 0)
+        return installed, mark.exists()
+
+    def test_marked_it_is_enabled_and_started_again(self):
+        installed, left = self.refresh(True)
+        self.assertEqual(installed, [EXEC])
+        self.assertFalse(left)
+
+    def test_unmarked_it_is_left_as_it_is(self):
+        self.assertEqual(self.refresh(False), ([], False))
+
+
 if __name__ == "__main__":
     unittest.main()

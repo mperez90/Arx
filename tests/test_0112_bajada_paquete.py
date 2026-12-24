@@ -64,6 +64,11 @@ def rpm_trigger() -> str:
 class _Down(_Scripts):
     DPKG = DPKG
     ARX = ARX
+    SYSTEMCTL = _Scripts.SYSTEMCTL.replace(
+        "  disable)\n",
+        '  is-enabled) cat "$FAKE/$(unit "$last").enabled" 2>/dev/null || echo disabled ;;\n'
+        "  disable)\n"
+        '    for a in "$@"; do case "$a" in disable|--now) ;; *) echo disabled > "$FAKE/$(unit "$a").enabled" ;; esac; done\n')
 
     def setUp(self):
         super().setUp()
@@ -73,6 +78,7 @@ class _Down(_Scripts):
         with open(self.ddropin, "w") as f:
             f.write("[Unit]\nRefuseManualStop=yes\n")
         self.put("arx-dnsearly.service.state", "active")
+        self.put("arx-dnsearly.service.enabled", "enabled")
 
     def gone(self, path):
         return not os.path.exists(path)
@@ -96,6 +102,22 @@ class TheDebDowngrade(_Down):
         self.assertLess(calls.index("arx authorize-upgrade --check stop"), guard_at)
         self.assertLess(guard_at, gate_at)                     # el gate avala la parada del guardián: después
         self.assertIn("daemon-reload", calls[gate_at:])        # el drop-in sale con el gate ya fuera
+
+    def enabled(self, unit):
+        with open(os.path.join(self.fake, unit + ".enabled")) as f:
+            return f.read().strip()
+
+    def test_the_dns_watch_is_disabled_for_the_older_version_and_marked_to_come_back(self):
+        r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.enabled("arx-dnsearly.service"), "disabled")   # no falla en cada arranque de la anterior
+        self.assertTrue(self.exists("var/lib/arx/dnsearly-reenable"))
+
+    def test_a_dns_watch_that_was_disabled_stays_so_and_unmarked(self):
+        self.put("arx-dnsearly.service.enabled", "disabled")
+        r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.exists("var/lib/arx/dnsearly-reenable"))
 
     def test_without_the_permit_nothing_is_touched(self):
         self.put("arx.check.rc", "3")
