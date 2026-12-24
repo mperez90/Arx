@@ -122,6 +122,9 @@ class WhoIsArx(Machine):
         self.assertFalse(selfprotect.maybe_arx(300))
         self.systemd[GUARD] = 300                        # el que nombra systemd, sin plazo
         self.assertTrue(selfprotect.maybe_arx(300))
+        for state, may in (("inactive", False), ("failed", False), ("activating", True), ("active", True), ("deactivating", True)):
+            with mock.patch.dict(selfprotect._unit_cache, data={GUARD: {"ActiveState": state}}):
+                self.assertEqual(selfprotect.maybe_arx(300), may, state)      # parada, no hay nada que esperar
         self.looks.discard(300)
         self.assertFalse(selfprotect.maybe_arx(300))     # ni corre el programa de Arx
 

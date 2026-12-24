@@ -134,8 +134,10 @@ class WhatSystemdSays(unittest.TestCase):
             self.shown[GATE]["ActiveState"] = state
             selfprotect.forget_identity()
             self.assertEqual(selfprotect.in_unit_cgroup(self.CG, GATE), is_it, state)
-        self.shown[GATE] = {"ActiveState": "active", "ControlGroup": ""}
-        self.assertEqual(selfprotect.systemd_unit_cgroup(GATE), "")
+        for state, said in (("active", ""), ("activating", None)):       # arrancando y aún sin cgroup: no se sabe
+            self.shown[GATE] = {"ActiveState": state, "ControlGroup": ""}
+            self.assertEqual(selfprotect.systemd_unit_cgroup(GATE), said, state)
+        self.assertEqual(selfprotect._unit_silent[0], float("-inf"))       # contestó
 
     def test_any_other_cgroup_is_answered_without_asking(self):
         for cg in ("/arx.slice/otra.service", "/web.slice/" + GATE, self.CG + "/sub", "", None):
@@ -200,14 +202,20 @@ class WhatSystemdSays(unittest.TestCase):
 
     def test_the_gate_reads_it_from_its_cache_which_may_be_from_before_the_start(self):
         with mock.patch.dict(selfprotect._unit_cache, on=True):
-            for said, legacy in (({"ActiveState": "inactive", "ControlGroup": ""}, False), ({}, False),
-                                 ({"ActiveState": "active", "ControlGroup": "/system.slice/" + GATE}, True)):
+            for said, own, legacy in (({"ActiveState": "inactive", "ControlGroup": ""}, False, False), ({}, True, False),
+                                      ({"ActiveState": "activating", "ControlGroup": ""}, True, False),
+                                      ({"ActiveState": "active", "ControlGroup": "/system.slice/" + GATE}, False, True)):
                 self.shown[GATE] = said
                 with self.subTest(said):
                     self.assertFalse(selfprotect.in_unit_cgroup(self.CG, GATE))
-                    self.assertTrue(selfprotect.in_unit_cgroup(self.CG, GATE, unsure=True))
+                    self.assertEqual(selfprotect.in_unit_cgroup(self.CG, GATE, unsure=True), own)
                     self.assertEqual(selfprotect.in_unit_cgroup("/system.slice/" + GATE, GATE, unsure=True), legacy)
-            self.assertEqual(len(self.asked), 9)         # leerla no cuesta: ni se guarda, ni se espera
+            self.assertEqual(len(self.asked), 12)        # leerla no cuesta: ni se guarda, ni se espera
+            self.shown[GATE] = {"ActiveState": "inactive", "ControlGroup": ""}
+            with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 90)), \
+                    mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: self.CG):
+                selfprotect._main_cache[GATE] = (40, 90, 0.0)      # uno ya comprobado lo sigue siendo
+                self.assertTrue(selfprotect.in_unit_cgroup(self.CG, GATE))
 
     def test_this_process(self):
         self.shown.clear()

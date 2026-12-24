@@ -316,7 +316,9 @@ class Notices(unittest.TestCase):
         sock = mock.Mock(recv=mock.Mock(side_effect=[message(DELRULE, *names("arx", "cut")) + commit(os.getpid(), "python3") + commit(50, "nft"),
                                                      commit(51, "nft"), OSError(errno.ENOBUFS, ""), commit(52, "nft"), BlockingIOError]))
         cgroups = {50: "arx.slice/arx.service", 51: "arx.slice/arx-gate.service", 52: "user.slice/user-0.slice/session-1.scope"}
-        with mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name, "cgroup": cgroups[pid]}):
+        from arx.modules import selfprotect
+        with mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name, "cgroup": cgroups[pid]}), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"):
             look, who, pending = tablewatch._drain(sock)
         self.assertEqual((look, [w["pid"] for w in who], pending), (True, [52], False))
         sock = mock.Mock(recv=mock.Mock(side_effect=[message(DELRULE, *names("otra", "cut")) + commit(52, "nft"), BlockingIOError]))
