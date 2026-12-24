@@ -37,6 +37,8 @@ REVIEWED = {
         "bounded on both sides (a little clock skew allowed)",
     ("modules/selfprotect.py", "fresh = time.time() - at < KEXEC_LEFT_S"):
         "strict on purpose: with the wall moved back the kexec kernel loaded in the window counts as fresh and is unloaded",
+    ("modules/telegram.py", 'now - float(v.get("at") or 0) < ASKED_KEEP_S]'):
+        "presentation: who wrote in the group in the last days, for arx status; nothing is decided with it",
     ("modules/vitals.py", 'now - d["ok_since"] < DETECTOR_OK_S'):
         "strict on purpose: with the wall moved back a detector stays unproven longer, never proven sooner",
 }

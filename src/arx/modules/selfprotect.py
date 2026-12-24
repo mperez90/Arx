@@ -1622,17 +1622,68 @@ def _registered(pid: int, unit: str) -> bool:
 UNIT_WORDS = {"arx.service": "guard", "arx-gate.service": "gate run", "arx-dnsearly.service": "service dns-watch"}
 
 
+def own_unit_text(unit: str, program: str, enforce: bool = False) -> str | None:
+    """El texto que escribe Arx para esa unidad con esa orden: el mismo código que la escribe (lo propio se decide
+    comparando con él, nunca con una lista aparte). None si Arx no escribe esa unidad. Una unidad nueva de Arx entra
+    aquí (la guardiana test_0112_unidades_propias lo exige)."""
+    from arx.modules import dnsearly, gate, service
+    if unit == "arx.service":
+        return service.unit_text(program, enforce)
+    if unit == "arx-gate.service":
+        return gate.unit_text(program)
+    if unit == "arx-dnsearly.service":
+        return dnsearly.unit_text(program)
+    return None
+
+
 def _own_unit_texts(unit: str, paths: list[str]) -> list[str]:
     """Lo que Arx pone en esa unidad: su texto, con la orden que lleva (si es la de Arx), y sus drop-ins."""
-    from arx.modules import dnsearly, gate, service
     out = {"arx.service": [DROPIN_TEXT], "arx-gate.service": [DROPIN_GATE_TEXT],
            "arx-dnsearly.service": [DROPIN_DNS_TEXT]}.get(unit, [])
     words = UNIT_WORDS.get(unit)
     for path in paths if words else ():
         m = re.search(rf"^ExecStart=(\S.*?) {words}( --enforce)?$", unitcheck.read(path) or "", re.M)
         if m and _unit_command((m.group(1) + " " + words + (m.group(2) or "")).split(), unit):
-            out = out + [service.unit_text(m.group(1), bool(m.group(2))) if unit == "arx.service" else
-                         gate.unit_text(m.group(1)) if unit == "arx-gate.service" else dnsearly.unit_text(m.group(1))]
+            text = own_unit_text(unit, m.group(1), bool(m.group(2)))
+            out = out + ([text] if text else [])
+    return out
+
+
+def _unit_line_words(cmd: str) -> list[str] | None:
+    """Una orden Exec* de un fichero de unidad partida como la parte systemd: sin sus prefijos (- @ : + ! |), las
+    comillas fuera y `$$` como `$`. None si lleva especificadores (%x) que systemd expande al leerla."""
+    import shlex
+    body = cmd.lstrip("-@:+!|")
+    if re.search(r"%[^%]", body.replace("%%", "")):
+        return None
+    try:
+        words = shlex.split(body.replace("$$", "\0"), posix=True)
+    except ValueError:
+        return None
+    return [w.replace("\0", "$").replace("%%", "%") for w in words]
+
+
+def _shown_argvs(value: str) -> list[str]:
+    """Las órdenes de una propiedad Exec* tal como las da `systemctl show` (argv[]=… ; ignore_errors=…): el argv unido
+    con espacios, también si lleva `;` dentro (un `sh -c`)."""
+    return re.findall(r"argv\[\]=(.*?) ; ignore_errors=", value or "")
+
+
+def own_exec_forms(unit: str, shown: dict) -> dict[str, set[str]]:
+    """{directiva: {argv como lo da systemctl show}} de lo que Arx escribe en esa unidad con la orden que lleva (si es
+    la de Arx): sale del mismo código que la escribe (own_unit_text), para todas las directivas Exec*."""
+    words = UNIT_WORDS.get(unit)
+    starts = _shown_argvs((shown or {}).get("ExecStart") or "")
+    if not words or len(starts) != 1:
+        return {}
+    m = re.fullmatch(rf"(\S.*?) {words}( --enforce)?", starts[0])
+    if not m or not _unit_command(starts[0].split(), unit):
+        return {}
+    out: dict[str, set[str]] = {}
+    for line in (own_unit_text(unit, m.group(1), bool(m.group(2))) or "").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key in ("ExecStart",) + UNIT_EXEC_PROPS and (w := _unit_line_words(value)):
+            out.setdefault(key, set()).add(" ".join(w))
     return out
 
 
@@ -2995,14 +3046,6 @@ def _systemd_newborn(pid: int) -> bool:
     return exe == "systemd" and (_comm(pid) or "").startswith("(")
 
 
-def _own_stop_post(value: str) -> bool:
-    """¿El ExecStopPost de arx.service es el que pone Arx (`… arx service stopped`, con cualquiera de las formas de
-    lanzar Arx: el script, el zipapp o `python3 -m arx.cli`)?"""
-    cmds = re.findall(r"argv\[\]=([^;]*)", value or "")
-    got = arxprog.command_of(cmds[0].split()) if len(cmds) == 1 else None
-    return got is not None and got[0] in arxprog.programs() and got[1] == ["service", "stopped"]
-
-
 def unit_foreign(unit: str, accepted: dict | None = None, shown: dict | None = None) -> tuple[list[str], list[str]]:
     """(drop-ins, órdenes Exec*) de una unidad de Arx que Arx no puso (verificación final N3). `accepted`: los topes que
     aceptó una cuenta (arx protect limits): su drop-in, con ese contenido, también es de Arx. `shown`: lo que systemd
@@ -3017,16 +3060,18 @@ def unit_foreign(unit: str, accepted: dict | None = None, shown: dict | None = N
     dropins = [d for d in (sh.get("DropInPaths") or "").split()
                if d and d not in own and os.path.basename(os.path.dirname(d)).startswith("arx")]
     execs = []
+    forms = own_exec_forms(unit, sh)   # lo que escribe el mismo código que escribe la unidad, como lo da systemd
     for k in ("ExecStart",) + UNIT_EXEC_PROPS:
         v = (sh.get(k) or "").strip()
         if not v:
             continue
-        starts = re.findall(r"argv\[\]=([^;]*)", v) if k == "ExecStart" else []
+        argvs = _shown_argvs(v)
+        if argvs and all(a in forms.get(k, ()) for a in argvs):
+            continue
+        starts = argvs if k == "ExecStart" else []
         if len(starts) == 1 and _unit_command(starts[0].split(), unit):
-            continue
-        if unit == "arx.service" and k == "ExecStopPost" and _own_stop_post(v):
-            continue
-        cmds = [c.strip() for c in re.findall(r"argv\[\]=([^;]*)", v)] or [v]
+            continue   # la orden de Arx con otra forma de lanzarlo (la identidad la juzga aparte)
+        cmds = [c.strip() for c in argvs] or [v]
         execs.append(f"{k}={' | '.join(cmds)}"[:200])
     return dropins, execs
 

@@ -1011,8 +1011,10 @@ class C0d_TheGateMustNotCarryForeignCode(unittest.TestCase):
         self.assertEqual(service.isolated("/usr/bin/python3 -I /usr/lib/arx/arx.pyz"),
                          "/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz")
         # y la orden de la unidad se sigue reconociendo como de Arx (el programa va el quinto)
-        self.assertTrue(selfprotect._own_stop_post(
-            "{ path=/usr/bin/env ; argv[]=/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz service stopped ; }"))
+        forms = selfprotect.own_exec_forms("arx.service", {"ExecStart": "{ path=/usr/bin/env ; argv[]=/usr/bin/env "
+                                                                     "python3 -I -S /usr/lib/arx/arx.pyz guard ; "
+                                                                     "ignore_errors=no ; }"})
+        self.assertIn("/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz guard", forms.get("ExecStart", ()))
 
 
 class C0d_Small(_Held):

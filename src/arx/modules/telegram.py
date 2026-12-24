@@ -196,7 +196,7 @@ def asked() -> list[dict]:
     now = time.time()
     st = _load()
     return [{"id": k, **v} for k, v in (st.get("asked") or {}).items()
-            if isinstance(v, dict) and 0 <= now - float(v.get("at") or 0) < ASKED_KEEP_S][-ASKED_MAX:]
+            if isinstance(v, dict) and now - float(v.get("at") or 0) < ASKED_KEEP_S][-ASKED_MAX:]
 
 
 def _tell_once(cfg: dict, chat, frm: dict | None, post, now: float | None) -> int:
