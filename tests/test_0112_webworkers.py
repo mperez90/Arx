@@ -16,7 +16,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import (execwatch, intrusion, privwatch, procid, proctable, recon, response, webrce,  # noqa: E402
+from arx.modules import (execwatch, guard, intrusion, privwatch, procid, proctable, recon, response, webrce,  # noqa: E402
                          webroots, webwalk, webworkers)
 
 ME = os.getuid()
@@ -429,6 +429,32 @@ class ASiteWithItsOwnAccount(Base):
         self.assertEqual(response.classify(f)["tier"], 1)
         (g,) = self.scan()                       # el barrido dice lo mismo: una sola huella
         self.assertEqual(g["fp_key"], f["fp_key"])
+        for both in ([g, f], [f, g]):            # y una sola cosa que hacer: la que dice quién lo escribió
+            self.assertEqual(webrce.one_per_script(both), [f])
+
+    def test_a_sweep_answers_once_to_each_script(self):
+        paths = [self.write(f"wp-content/uploads/{n}.php") for n in "ab"]
+        for p in paths:
+            self.assertIsNotNone(self.event(p, "web"))
+        ran = {"webroots.scan": self.scan, "_coverage_012": lambda: webrce.sweep(False, {})}
+        name = guard._detector_name
+
+        def only_the_web(fn, default):
+            return fn() if name(fn) == "one_per_script" else ran.get(name(fn), lambda: default)()
+        self.patch(guard, "_quietly", only_the_web)
+        out = guard._detectors_010({}, {}, {})
+        self.assertEqual(sorted((f["kind"], f["target"]["path"]) for f in out), [("webshell_file", p) for p in paths])
+        self.assertTrue(all(f["target"]["pid"] == 4242 for f in out))
+
+    def test_of_the_same_script_the_gravest_stays_and_the_rest_is_not_touched(self):
+        def one(sev, key="webshell_file|/w/a.php", kind="webshell_file", **target):
+            return {"sev": sev, "kind": kind, "fp_key": key, "target": target}
+        low, high, crit, said = one("low"), one("high", writer="other"), one("crit"), one("crit", writer="php-fpm")
+        other, plain = one("low", "webshell_file|/w/b.php"), {"sev": "low", "kind": "webshell_file", "target": {}}
+        self.assertEqual(webrce.one_per_script([low, high, other, crit, plain]), [other, crit, plain])
+        self.assertEqual(webrce.one_per_script([high, crit, said, plain, plain]), [said, plain, plain])
+        same = [one("med", "x", "cpu_heavy"), one("crit", "x", "cpu_heavy")]          # lo de otros detectores, como venía
+        self.assertEqual(webrce.one_per_script(same), same)
 
     def test_what_a_session_uploads_is_not(self):
         path = self.write("wp-content/uploads/a.php")

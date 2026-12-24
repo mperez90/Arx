@@ -1249,7 +1249,8 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(_needrestart_keep, [])                        # needrestart, si llega después: no toca a Arx
     out += _quietly(_places_findings, [])                         # 0.1.2 · apagado: sus directorios, borrados o cambiados
     out += _quietly(_vulns_tick, [])                              # C1: vulnerabilidades conocidas (cada día)
-    return out
+    from arx.modules import webrce
+    return _quietly(lambda: webrce.one_per_script(out), out)      # un script visto por dos caminos es uno
 
 
 def _places_findings() -> list[dict]:
