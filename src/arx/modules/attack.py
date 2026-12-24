@@ -155,6 +155,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "sysctl_weakened": ("T1685",),
     "audit_blind": ("T1685.004",),
     "self_tamper": ("T1685",),
+    "kernel_switch": ("T1685",),
     "self_stopped": ("T1685",),
     "log_tamper": ("T1685.006",),
     "canary": ("T1005",),

@@ -512,9 +512,13 @@ def cmd_status(args: argparse.Namespace) -> int:
             from arx.modules import vitals
             try:   # 05-B R7: lo que el gate apartó sin decir nada (lo publica en su estado)
                 from arx.modules import gate
-                gate_silenced = gate.status().get("silenced")
+                gate_now = gate.status()
             except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
-                gate_silenced = None
+                gate_now = {}
+            gate_silenced = gate_now.get("silenced")
+            from arx.modules import ftguard
+            for line in ftguard.status_lines(gate_now):
+                print(line)
             # la memoria, leída ahora de su cgroup (ahogado, el guardián escribe tarde)
             print(tr("  guard health   {v}", v=vitals.summary(vitals.with_live_memory(watch.get("vitals")),
                                                               gate_silenced)))

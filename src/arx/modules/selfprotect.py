@@ -3153,6 +3153,11 @@ def scrub_totp(held: dict | None) -> list[str]:
     return gone
 
 
+def _sysctl_guard(keeper):
+    """El programa de sysctl del gate (sysctlguard.SysctlGuard), o None fuera de él."""
+    return getattr(getattr(keeper, "fg", None), "cg", None)
+
+
 class Keeper:
     """Lo que hace el gate: los programas del núcleo, la lista de procesos de Arx, la ventana y el socket."""
 
@@ -3165,6 +3170,7 @@ class Keeper:
             config.disk_rest(True)
         self.word = (self.cfg.get("auth_word") or None)   # la de ESTE arranque: cambiarla después no abre nada
         from arx import accounts                          # rc14: y las cuentas de ESTE arranque, igual
+        from arx.modules import ftguard
         self.totp_inode: tuple[int, int] | None = None    # revisión de L3: el fichero de los secretos TOTP
         self._totp_sig: str | None = None
         self.totp_saved: dict = {}                        # lo que ya está escrito en él (solo eso se quita del disco)
@@ -3269,6 +3275,8 @@ class Keeper:
         elif self.accts.get("accounts"):
             self._persist_if_changed()   # U1/U4: lo de este arranque, sellado para el siguiente
         self.sg = None
+        self.runs = ftguard.Runs()             # ¿corren los programas de Arx? (check_runs)
+        self.to_say: list[str] = []            # lo que se dirá cuando se haya comprobado (_announce)
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
         # B101: las últimas ventanas abiertas por una cuenta, con la sesión (loginuid, sessionid) que las abrió y cuándo
@@ -3311,6 +3319,7 @@ class Keeper:
         self.mg_why: str | None = None
         self.mod_unlocked_until = 0.0
         self.extra_fds = None                   # lo que el gate añade: los descriptores BPF del freno y del backend
+        self.fg = None                          # el gate: los interruptores del núcleo, puestos (ftguard.Guard)
         self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
         self.bt_why: str | None = None
         self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
@@ -3542,7 +3551,8 @@ class Keeper:
             self._event("self_set_pin_replaced", set=os.path.basename(str(self.sec.path or "")), pins=bad)
         try:
             if upgrade:
-                self.sec.upgrade_programs()
+                with self.creating():       # trae mapas nuevos
+                    self.sec.upgrade_programs()
             else:
                 self.sec.mend(list(unheld))
         except (OSError, bpflsm.BpfError) as e:
@@ -5163,6 +5173,25 @@ class Keeper:
         from arx.modules.selfprofile import section
         if cfg is not None:
             self.cfg = cfg
+        fg = getattr(self, "fg", None)
+        if fg is not None:                  # antes de cargar nada en esta vuelta
+            with section("keeper.switches"):
+                try:
+                    for e in fg.round(settings(self.cfg)["enabled"] or bool(self._arx_fds())):
+                        self._event("kernel_switch", **e)
+                except Exception as _err:  # noqa: BLE001 - los interruptores nunca tumban al gate
+                    vitals.swallowed("selfprotect.Keeper.sync", _err)
+        cg = _sysctl_guard(self)
+        if cg is not None:
+            with section("keeper.sysctl"):
+                try:                        # con el conjunto de la vuelta anterior: el provisional sigue hasta entonces
+                    cg.creating = self.creating
+                    want = settings(self.cfg)["enabled"] or self.sg is not None
+                    for e in cg.round(want and (cg.state != "off" or bpflsm.available()[0]),
+                                      self.sec if self.sec is not None and self._registered() else None):
+                        self._event("kernel_switch", **e)
+                except Exception as _err:  # noqa: BLE001
+                    vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.dns_watch"):
             try:
                 self._remember_dns_watch()
@@ -5232,13 +5261,17 @@ class Keeper:
             if not ok:
                 self.why, self.why_code = why, "no_lsm"
                 return
+            if fg is not None and not fg.ok():
+                self.why, self.why_code = fg.why(), "switch"   # sin ellos no se carga nada; la vuelta siguiente, otra vez
+                return
             try:
                 with self.creating():
                     self.sg = bpflsm.SelfGuard()
                 self.sg.gate_alive()       # desde ya: un gate que se cuelga antes de su primera vuelta, también
                 self.why, self.why_code = None, None
-                print(tr("▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace it"),
-                      flush=True)
+                self._announce(tr("▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace "
+                                  "it"))
+                self.check_runs(now=True)
             except (OSError, ValueError) as e:
                 self.why, self.why_code = f"{type(e).__name__}: {str(e)[:300]}", "error"
                 print(tr("⚠ gate: self-protection could not load ({e})", e=self.why), flush=True)
@@ -5580,8 +5613,8 @@ class Keeper:
                 self.bt = bindtrace.BindTrace()
             self.retry["bindtrace"].ok()
             self.bt_why = None
-            print(tr("▸ gate: port binds traced in the kernel (bpf-lsm): a listener that closes at once still has an "
-                     "owner"), flush=True)
+            self._announce(tr("▸ gate: port binds traced in the kernel (bpf-lsm): a listener that closes at once still "
+                              "has an owner"))
         except (OSError, ValueError) as e:
             self.retry["bindtrace"].failed()
             self.bt_why = f"{type(e).__name__}: {str(e)[:300]}"
@@ -5645,8 +5678,7 @@ class Keeper:
             self.retry["lineage"].ok()
             self.lin_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.lin.why.items()) or None
             self._lin_at = {"prune": time.monotonic()}
-            print(tr("▸ gate: process lineage in the kernel: {parts}", parts=", ".join(sorted(self.lin.loaded))),
-                  flush=True)
+            self._announce(tr("▸ gate: process lineage in the kernel: {parts}", parts=", ".join(sorted(self.lin.loaded))))
             if self.lin.reused:
                 print(tr("▸ gate: the lineage continues from the previous gate (pinned in bpffs){gap}",
                          gap="" if self.lin.continuous else tr(": its tracepoints had been released, credforge "
@@ -5692,6 +5724,8 @@ class Keeper:
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._shield_verify", _err)
             return
+        if getattr(getattr(self, "runs", None), "ok", None) is False:   # los enlaces, vivos; los programas, sin contestar
+            v = {**v, "ok": 0, "quiet": True}
         prev = getattr(self, "shield_verified", None) or {}
         canary = prev.get("canary")
         if now - prev.get("canary_at", -1e9) >= self.CANARY_EVERY_S and getattr(kc, "armed", False) and \
@@ -6094,8 +6128,7 @@ class Keeper:
                 at = getattr(self, "_kc_at", None)
                 if isinstance(at, dict):
                     at["mounted"] = -1e9
-                print(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))),
-                      flush=True)
+                self._announce(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))))
         if self.kc is None:
             ok, why = bpflsm.available()
             if not ok:
@@ -6116,8 +6149,7 @@ class Keeper:
                 self.retry["kcover"].ok()
                 self._shield_refresh()
                 self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
-                print(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))),
-                      flush=True)
+                self._announce(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))))
                 nolu = sorted(h for h, m in self.kc.modes.items() if m == "nolu")
                 if nolu:   # bloque 10: sin loginuid, esos ganchos solo apuntan; que se sepa
                     print(tr("⚠ gate: the kernel cover runs without the login session on this kernel ({hooks}): it "
@@ -6539,8 +6571,8 @@ class Keeper:
                 self._new_modguard(ids)
                 self.retry["modguard"].ok()
                 self.mg_why = None
-                print(tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your "
-                         "word, nobody takes Arx's programs"), flush=True)
+                self._announce(tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without "
+                                  "your word, nobody takes Arx's programs"))
             except (OSError, ValueError) as e:
                 self.retry["modguard"].failed()
                 self.mg_why = f"{type(e).__name__}: {str(e)[:300]}"
@@ -6614,7 +6646,8 @@ class Keeper:
             (self.rl.own_fds() if getattr(self, "rl", None) is not None else []) + \
             (list(self.maps.fds) if getattr(self, "maps", None) is not None else []) + \
             ([fd for fd in self.sec.fds.values() if isinstance(fd, int) and fd >= 0]
-             if getattr(self, "sec", None) is not None else []) + self.own_links().fds()
+             if getattr(self, "sec", None) is not None else []) + self.own_links().fds() + \
+            (cg.own_fds() if (cg := _sysctl_guard(self)) is not None else [])
         if self.extra_fds is not None:
             try:
                 fds += list(self.extra_fds() or [])
@@ -6705,6 +6738,10 @@ class Keeper:
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
                             **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {})})
             out += _tries_full(self.sg)
+        if (cg := _sysctl_guard(self)) is not None:      # los de antes de tener conjunto
+            out += [{"at": time.time(), "action": "self_denied", "sender": a["sender"],
+                     "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
+                     "sig": a["sig"], "n": a["n"], "target": a["target"]} for a in cg.attempts()]
         if self.sec is not None:     # los del conjunto fijado: también los de mientras el gate estaba parado
             try:
                 got = self.sec.attempts()
@@ -6767,7 +6804,8 @@ class Keeper:
         with self.lock:
             out += self.events
             self.events = []
-        return out
+        runs = getattr(self, "runs", None)
+        return out + [{"action": "kernel_switch", **e} for e in (runs.drain() if runs is not None else [])]
 
     # el socket
     def serve(self, path: str | None = None) -> bool:
@@ -6832,6 +6870,40 @@ class Keeper:
                 self.sg.gate_alive()
             except OSError as _err:
                 vitals.swallowed("selfprotect.Keeper.alive", _err)
+
+    def check_runs(self, now: bool = False) -> None:
+        """El bucle del gate, como mucho una vez por segundo: comprueba que los programas de Arx corren. Lo que el gate
+        anuncia del núcleo sale cuando ya contestaron."""
+        if self._nobody_to_ask():
+            self._say()
+            return
+        if self.sg is None:
+            return
+        was = self.runs.ok
+        if self.runs.look(self.sg.check, now):
+            self._say()
+        elif was is not False and self.runs.ok is False:
+            print(tr("⚠ gate: Arx's kernel programs did not answer when checked; it keeps asking them"), flush=True)
+
+    def _nobody_to_ask(self) -> bool:
+        """¿Aquí no hay quien compruebe que los programas corren? Sin autoprotección en el núcleo (y ya se sabe por qué), o
+        en un espacio de pids propio (un contenedor), donde el núcleo conoce al gate por otro número."""
+        if self.sg is None:
+            return getattr(self, "why_code", None) is not None
+        from arx.modules import kshield
+        return kshield.nested_pidns()
+
+    def _announce(self, text: str) -> None:
+        """Lo que el núcleo ya hace por Arx: se dice cuando se comprobó que sus programas corren, o ya si no hay quien lo
+        compruebe."""
+        self.__dict__.setdefault("to_say", []).append(text)
+        if self._nobody_to_ask() or (self.sg is not None and self.runs.ok):
+            self._say()
+
+    def _say(self) -> None:
+        texts, self.to_say = getattr(self, "to_say", []), []
+        for text in texts:
+            print(text, flush=True)
 
     def accept_ok(self) -> bool:
         """Para el vigía de systemd: ¿sigue vivo el hilo que acepta? Si murió se vuelve a arrancar; si ni así, el gate
@@ -7307,6 +7379,9 @@ class Keeper:
                                 "keep": (getattr(self, "_cgview", None) or {}).get("since") is not None,
                                 "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
                      "slice_seal": getattr(self, "slice_seal", None),
+                     "switches": self.fg.status() if getattr(self, "fg", None) is not None else None,
+                     "sysctl": cg.status() if (cg := _sysctl_guard(self)) is not None else None,
+                     "runs": self.runs.status() if self.sg is not None else None,
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "kernel_reads": self._unread(),
@@ -9660,8 +9735,11 @@ class Keeper:
                 hook()   # el gate marca (o deja de marcar) antes de que la ventana se dé por abierta (o cerrada)
             except Exception as _err:  # noqa: BLE001 - la ventana se abre igual
                 vitals.swallowed("selfprotect.Keeper._unlock_until", _err)
+        until_ns = time.monotonic_ns() + int(max(0.0, until - time.time()) * 1e9) if until else 0
         if self.sg is not None:
-            self.sg.unlock(time.monotonic_ns() + int(max(0.0, until - time.time()) * 1e9) if until else 0)
+            self.sg.unlock(until_ns)
+        if (cg := _sysctl_guard(self)) is not None:
+            cg.window(until_ns)
         if what == "unlock":   # también se adopta la palabra de ahora (la cambiaste con la de antes)
             try:
                 self.word = (config.load_config() or {}).get("auth_word") or self.word
@@ -9696,6 +9774,9 @@ class Keeper:
         # sujetaba y el gate siguiente lo esperaba hasta reiniciar el servidor
         with part("secrets"), contextlib.suppress(Exception):
             self.leave_secrets()             # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
+        if (cg := _sysctl_guard(self)) is not None:
+            with part("sysctl"), contextlib.suppress(Exception):
+                cg.leave()                   # después del conjunto: lo que siga fijado en él, se queda
         with part("state"):
             self._close_epoch()
         # los programas del núcleo, a la vez: soltar cada enlace espera al núcleo (un periodo de gracia por
@@ -12178,6 +12259,9 @@ def findings(events: list[dict]) -> list[dict]:
                                      file=_unit_limit(e.get("target")), n=e.get("n")),
                         "why": tr("to change the limits of Arx's units: arx protect limits (with an Arx account)"),
                         "fp_key": f"self_tamper|unit_limits|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_denied" and e.get("sig") in (241, 244, 245):
+            from arx.modules import sysctlguard
+            out.append(sysctlguard.denied_finding(e))
         elif a == "self_denied":
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("use the TPM that seals Arx's state") if e.get("sig") == 252 \
@@ -13366,6 +13450,10 @@ def run(args) -> int:
         print(tr("  systemctl stop {v}", v=tr("refused (drop-in)") if st["dropin"] else tr("allowed")))
         print(tr("  kernel         {v}", v=tr("bpf-lsm: nobody outside Arx can kill or trace it") if st["kernel"] else
                  tr("not active: {why}", why=st["kernel_why"] or tr("the gate is not running"))))
+        from arx.modules import ftguard
+        gst = ask_gate({"op": "status"}) or {}
+        for line in ftguard.status_lines(gst):
+            print(line)
         if st["unlocked_until"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["unlocked_until"]))))
         from arx import accounts   # 0.1.2: quién comprueba las cuentas, y las que aún no tienen llave
@@ -13375,7 +13463,6 @@ def run(args) -> int:
                      "/etc/arx authorizes nothing", n=len(names)))
         elif accounts.exist():
             print(tr("  accounts       checked on this side, against the files (the gate is not running or holds none)"))
-        gst = ask_gate({"op": "status"}) or {}
         if (line := unvouched_text(gst)):
             print(line)
         if gst.get("totp_held") or gst.get("totp_wait"):
@@ -13624,15 +13711,18 @@ def _files_print(files: dict | None) -> str | None:
         return None
 
 
+GATE_BEAT = ("started", "accounts", "files", "auth", "runs")
+
+
 def gate_beat(ask: bool = False) -> dict:
     """Lo que va en el latido al testigo: cuándo arrancó el gate, la huella de sus cuentas, la de lo que da por bueno
-    de la configuración, el modo y la pausa, y el resumen de su verificador. Verificación S-N5: al arrancar (el
+    de la configuración, el modo y la pausa, el resumen de su verificador y si sus programas del núcleo corren. Verificación S-N5: al arrancar (el
     guardián aún no ha barrido) se le pregunta al gate; antes el latido «starting» iba sin nada."""
     if ask or not _gate_seen.get("started"):
         st = ask_gate({"op": "status"}) or {}
         if st.get("started"):
-            return {k: st.get(k) for k in ("started", "accounts", "files", "auth")}
-    return {k: _gate_seen.get(k) for k in ("started", "accounts", "files", "auth")}
+            return {k: st.get(k) for k in GATE_BEAT}
+    return {k: _gate_seen.get(k) for k in GATE_BEAT}
 
 
 # B111a: un reinicio legítimo del gate (needrestart tras actualizar Python, systemd tras un fallo) lo deja sin contestar
@@ -13691,7 +13781,7 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     if st.get("accounts"):
         accounts._see_gate()
     _gate_seen["down"] = False
-    _gate_seen.update(files=st.get("files"), auth=st.get("auth"))
+    _gate_seen.update(files=st.get("files"), auth=st.get("auth"), runs=st.get("runs"))
     if isinstance(st.get("totp_held"), dict) and st.get("accounts"):
         scrub_totp(st["totp_held"])                # revisión de L3: lo que ya tiene el gate sale de secrets.json
     vouchers_now = st.get("vouchers") if isinstance(st.get("vouchers"), dict) else None
@@ -14773,6 +14863,9 @@ def release_relay(wait: float = 10.0) -> None:
         if not _set_occupied(path):
             with contextlib.suppress(OSError):
                 bpflsm.discard_set(path)
+    from arx.modules import sysctlguard
+    with contextlib.suppress(OSError):
+        sysctlguard.sweep()
 
 
 RELAY_CONTRACT = 1              # lo que el relevo y el gate se dicen (secrets_probe y secrets_handover, con sus campos)

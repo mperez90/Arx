@@ -11749,6 +11749,93 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    # ftguard: los interruptores del núcleo que usan los programas de Arx
+    "/proc/sys is read-only here": "/proc/sys es de solo lectura aquí",
+    "the kernel refused the write": "el núcleo no admitió la escritura",
+    "this kernel no longer accepts it until the server restarts":
+        "este núcleo ya no lo admite hasta reiniciar el servidor",
+    "the value did not change": "el valor no cambió",
+    "restart the server": "reinicia el servidor",
+    "{key} is {value} and Arx could not set it to 1 ({why}): its kernel programs are not loaded":
+        "{key} está en {value} y Arx no pudo ponerlo en 1 ({why}): sus programas del núcleo no se cargan",
+    "{key} was {was}: Arx set it back to 1 (times: {n})": "{key} estaba en {was}: Arx lo volvió a poner en 1 (veces: {n})",
+    "Arx's kernel programs need it at 1; look at who changes it (sysctl, /etc/sysctl.d)":
+        "los programas de Arx en el núcleo lo necesitan en 1; mira quién lo cambia (sysctl, /etc/sysctl.d)",
+    "the gate goes on with fanotify; to load them again: {cmd}":
+        "el gate sigue con fanotify; para volver a cargarlos: {cmd}",
+    "⚠ gate: no kernel program is loaded ({why}): the gate goes on with fanotify":
+        "⚠ gate: no se carga ningún programa del núcleo ({why}): el gate sigue con fanotify",
+    "  kernel switch  ✗ {what}: {todo}": "  interruptor    ✗ {what}: {todo}",
+    "  kernel switch  ⚠ {what}: {todo}": "  interruptor    ⚠ {what}: {todo}",
+    "Arx's sysctl program is not in place ({why}); the gate checks those keys on every round":
+        "el programa de sysctl de Arx no está puesto ({why}); el gate mira esas claves en cada vuelta",
+    "Arx's sysctl program needs cgroup2, and this server does not mount it; the gate checks those keys on every round":
+        "el programa de sysctl de Arx necesita cgroup2 y este servidor no lo monta; el gate mira esas claves en cada "
+        "vuelta",
+    "start the server with systemd.unified_cgroup_hierarchy=1":
+        "arranca el servidor con systemd.unified_cgroup_hierarchy=1",
+    "this kernel did not take the program that decides who changes the sysctl programs; the gate checks its own on every "
+    "round":
+        "este núcleo no admitió el programa que decide quién cambia los de sysctl; el gate mira el suyo en cada vuelta",
+    "Arx's sysctl program was no longer on the root cgroup: Arx put it back":
+        "el programa de sysctl de Arx ya no estaba en el cgroup raíz: Arx lo volvió a poner",
+    "only Arx's gate changes the sysctl programs of the cgroups while self-protection is on":
+        "solo el gate de Arx cambia los programas de sysctl de los cgroups mientras la autoprotección está puesta",
+    "it changes what others write to the kernel's settings":
+        "cambia lo que otros escriben en los ajustes del núcleo",
+    "it did not let Arx's program run next to it": "no dejaba que el de Arx corriera junto a él",
+    "with it there, the kernel refused to set {key} to 1": "con él puesto, el núcleo no dejaba poner {key} en 1",
+    "Arx removed a sysctl program that is not its own from the cgroup {cgroup}: {name} (id {id}, tag {tag}, loaded by uid "
+    "{uid})":
+        "Arx quitó del cgroup {cgroup} un programa de sysctl que no es suyo: {name} (id {id}, tag {tag}, lo cargó el uid "
+        "{uid})",
+    "load or open a sysctl program that changes what others write":
+        "cargar o abrir un programa de sysctl que cambia lo que escriben otros",
+    "while self-protection is on, a program like that is only for Arx's gate; those that only look can be used":
+        "con la autoprotección puesta, un programa así solo lo tiene el gate de Arx; los que solo miran se pueden usar",
+    "put a sysctl program on a cgroup": "poner un programa de sysctl en un cgroup",
+    "Arx lets others be put once it has checked that no sysctl program of this server changes what others write; until "
+    "then, only its own":
+        "Arx deja poner otros cuando ha comprobado que ningún programa de sysctl de este servidor cambia lo que escriben "
+        "los demás; hasta entonces, solo el suyo",
+    "remove a sysctl program from a cgroup": "quitar un programa de sysctl de un cgroup",
+    "only Arx's gate removes the sysctl programs of the cgroups while self-protection is on":
+        "solo el gate de Arx quita los programas de sysctl de los cgroups mientras la autoprotección está puesta",
+    "give kernel.sysrq functions it did not have on this server":
+        "dar a kernel.sysrq funciones que no tenía en este servidor",
+    "if it was you: sudo arx protect unlock, change it, and Arx keeps the new value":
+        "si fuiste tú: sudo arx protect unlock, cámbialo, y Arx se queda con el valor nuevo",
+    "change {key}": "cambiar {key}",
+    "Arx's kernel programs need it at 1; if a file of /etc/sysctl.d sets it, take that line out":
+        "los programas de Arx en el núcleo lo necesitan en 1; si lo pone un fichero de /etc/sysctl.d, quita esa línea",
+    "no kernel program of Arx is used here": "aquí Arx no usa ningún programa del núcleo",
+    "⚠ gate: Arx's kernel programs did not answer when checked; it keeps asking them":
+        "⚠ gate: los programas de Arx en el núcleo no contestaron al comprobarlos; se les sigue preguntando",
+    "its programs do not answer when the gate checks them":
+        "sus programas no contestan cuando el gate los comprueba",
+    "Arx's kernel programs do not answer when the gate checks them; the gate goes on with fanotify":
+        "los programas de Arx en el núcleo no contestan cuando el gate los comprueba; el gate sigue con fanotify",
+    "Arx checks every second that its kernel programs run; look at who changed the kernel's settings (sudo journalctl, "
+    "/etc/sysctl.d)":
+        "Arx comprueba cada segundo que sus programas del núcleo corren; mira quién cambió los ajustes del núcleo (sudo "
+        "journalctl, /etc/sysctl.d)",
+    "Arx's kernel programs did not answer when the gate started; now they do":
+        "los programas de Arx en el núcleo no contestaban al arrancar el gate; ya contestan",
+    "Arx's kernel programs did not answer for up to {s} s (times: {n}); now they do":
+        "los programas de Arx en el núcleo no contestaron durante un máximo de {s} s (veces: {n}); ya contestan",
+    "Arx keeps at 1 what its kernel programs need ({keys}), and checks every second that they run":
+        "Arx mantiene en 1 lo que usan sus programas del núcleo ({keys}) y comprueba cada segundo que corren",
+    "its gate says that Arx's kernel programs do not answer: they do not decide anything until they do":
+        "su gate dice que los programas de Arx en el núcleo no contestan: hasta que lo hagan no deciden nada",
+    "its gate says that Arx's kernel programs did not answer for a while since the last beat; now they do":
+        "su gate dice que los programas de Arx en el núcleo no contestaron durante un rato desde el último latido; ya "
+        "contestan",
+    "Arx keeps at 1 what its kernel programs need ({keys})":
+        "Arx mantiene en 1 lo que usan sus programas del núcleo ({keys})",
+    "log and alert outside the host; Arx sets it back to 1 by itself":
+        "registro y aviso fuera del equipo; Arx lo vuelve a poner en 1 por sí solo",
+    "Arx's kernel programs need it: whoever changes it is worth knowing":
+        "los programas de Arx en el núcleo lo usan: conviene saber quién lo cambia",
     "Arx's gate does not take process {pid} as {unit}: {why}":
         "el gate de Arx no toma el proceso {pid} como {unit}: {why}",
     "a process of Arx runs Arx's own program with the system's Python and nothing else, started by a unit whose settings do not change what it runs. If you changed the unit, keep only limits, priorities, order, restarts, isolation or a proxy; if it was not you, look at:  systemctl cat {unit}":
