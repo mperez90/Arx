@@ -1147,7 +1147,7 @@ def _foreign_fuse(rootdir: str, path: str) -> bool:
     except OSError:
         return False
     norm = os.path.normpath("/" + path.lstrip("/"))
-    return any(fusefence.is_fuse(x) and fusefence._under(norm, x["point"]) for x in mounts)
+    return any(fusefence.is_fuse(x) and fusefence.under(norm, x["point"]) for x in mounts)
 
 
 def read_fd(fd: int, limit: int) -> bytes:

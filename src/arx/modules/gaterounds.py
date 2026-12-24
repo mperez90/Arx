@@ -4,9 +4,11 @@ El bucle del gate tiene a alguien esperando en cada evento: un exec, la apertura
 sensibles, los cebos, los discos de datos, las carpetas de los scripts, las zonas y sus directorios) es leer árboles, y
 lo que tarda lo pone cada sistema de ficheros. Aquí van todos, en su hilo: el bucle los pide (`ask`) y sigue contestando.
 
-Lo que sirve un FUSE de un usuario no se toca (fusefence: se mira en la tabla de montajes, antes de entrar). Y si aun
-así un paso no vuelve en STUCK_S (un disco de red que no contesta), se dice cuál, su montaje queda fuera si es de los
-que pueden colgarse, y otro hilo sigue con lo demás; el que espera, cuando vuelva, se va sin tocar nada.
+Lo que sirve un FUSE de un usuario no se toca (fusefence: se mira en la tabla de montajes, antes de entrar), y en las
+zonas, ningún FUSE: ahí monta quien quiere, y una espera suya no la corta ni SIGKILL. Si aun así un paso no vuelve en
+STUCK_S (un disco de red que no contesta), se dice cuál, su montaje queda fuera si es de los que pueden colgarse, y otro
+hilo sigue con lo demás; el que espera, cuando vuelva, se va sin tocar nada. Con WAITING_MAX esperando, el que sigue solo
+entra en los discos de la máquina, y lo dice; en cuanto vuelve uno, otra vez todo.
 """
 from __future__ import annotations
 
@@ -20,7 +22,7 @@ from arx.modules import vitals
 
 PIECES = ("data", "files", "canaries", "authorship", "zones")   # y en este orden: lo que nadie espera, primero
 STUCK_S = 20.0       # un solo paso (una carpeta, una ruta) sin volver en esto
-WAITING_MAX = 3      # hilos que pueden quedarse esperando a la vez: con más, no se arranca otro hasta que vuelva alguno
+WAITING_MAX = 3      # hilos que pueden quedarse esperando a la vez: con más, el que sigue solo entra en discos locales
 AGAIN_S = 300.0      # lo que dejó a un hilo esperando sin que se sepa su montaje no se vuelve a pedir en esto
 IDLE_S = 5.0         # sin nada pedido, cada cuánto se mira si toca el repaso entero
 
@@ -40,6 +42,9 @@ class Rounds:
         self.held: dict[str, float] = {}         # repaso → hasta cuándo no se pide (dejó un hilo esperando)
         self.thread: threading.Thread | None = None
         self.waiting: list[threading.Thread] = []
+        self.away: dict = {}                     # hilo que espera → (su repaso, su montaje si no es de una cuenta)
+        self.local = False                       # este hilo no entra en montajes de red ni en FUSE: no queda otro después
+        self.stopped = False                     # y tampoco vuelve: no hay repasos
         self.piece: str | None = None            # lo que se está repasando…
         self.path: str | None = None             # …la ruta en la que va…
         self.beat_at = 0.0                       # …y desde cuándo
@@ -96,17 +101,41 @@ class Rounds:
         if self.g.stop.is_set() or self.thread is None:
             return False
         now = time.monotonic() if now is None else now
-        self.waiting = [t for t in self.waiting if t.is_alive()]
+        self._back()
         piece, path = self.piece, self.path
         if self.thread.is_alive():
-            if piece is None or now - self.beat_at < STUCK_S or len(self.waiting) >= WAITING_MAX:
+            if piece is None or now - self.beat_at < STUCK_S:
+                self.stopped = False
+                return False
+            if len(self.waiting) >= WAITING_MAX:
+                if not self.stopped:
+                    self.stopped = True
+                    self._say_less("rounds_stopped", path or piece)
                 return False
             self.waiting.append(self.thread)
             self._say(piece, path, now)
+            if len(self.waiting) >= WAITING_MAX:
+                self._say_less("rounds_local", path or piece)
+        self.stopped = False
         with self.lock:
             if piece is not None:
                 self.asked.add(piece)
         return self._spawn()
+
+    @property
+    def state(self) -> str:
+        """«stopped», no hay repasos; «local», solo de los discos de la máquina; vacío, todos."""
+        return "stopped" if self.stopped else "local" if len(self.waiting) >= WAITING_MAX else ""
+
+    def _back(self) -> None:
+        """Los que esperaban y ya volvieron: su montaje contesta otra vez, y se le ponen sus marcas."""
+        from arx.modules import fusefence
+        for t in [t for t in self.waiting if not t.is_alive()]:
+            piece, mount = self.away.pop(t, (None, None))
+            if mount is not None:
+                fusefence.forget_hung(mount["point"], mount.get("dev"))
+                self.ask(piece)
+        self.waiting = [t for t in self.waiting if t.is_alive()]
 
     def _spawn(self) -> bool:
         self.piece = None
@@ -127,6 +156,8 @@ class Rounds:
         fenced = mount is not None and mount.get("point") != "/" and fusefence.markable(mount)
         if fenced:
             fusefence.note_hung(mount["point"], dev=mount.get("dev"))
+            if not fusefence.is_fuse(mount) or fusefence.owner_of(mount) == 0:
+                self.away[self.thread] = (piece, mount)
         else:
             self.held[piece] = now + AGAIN_S
         g = self.g
@@ -139,7 +170,36 @@ class Rounds:
                         "mount": mount.get("point") if fenced else None, "fstype": (mount or {}).get("fstype")})
         g.written.set()
 
+    def _say_less(self, action: str, path) -> None:
+        """Se repasa menos de lo que se debe: una vez, y queda en el estado."""
+        n = len(self.waiting) + self.stopped
+        print(tr("⚠ gate: {n} file systems do not answer; until one does, the gate looks after no marks", n=n)
+              if self.stopped else
+              tr("⚠ gate: {n} file systems do not answer; until one does, the gate looks after the marks of the disks of "
+                 "this machine only", n=n), flush=True)
+        self.g.queue.append({"at": time.time(), "action": action, "n": n, "path": str(path)})
+        self.g.written.set()
+
     # en el hilo
+    def _where_not(self, piece: str):
+        """Los montajes en los que no entra este hilo en ese repaso (fusefence.keep_out)."""
+        from arx.modules import fusefence
+        if self.local:
+            return fusefence.markable
+        return self._in_a_zone if piece in ("zones", "new") else None
+
+    def _in_a_zone(self, mount: dict) -> bool:
+        """Un FUSE, salvo el que tiene dentro una carpeta que se añadió a las zonas: esa se eligió."""
+        from arx.modules import fusefence
+        return fusefence.is_fuse(mount) and not any(fusefence.under(d, mount["point"]) for d in self.g.chosen_dirs())
+
+    def _reach(self) -> None:
+        """¿Hasta dónde llega este hilo? Al volver a llegar a todo, se repasa todo."""
+        local = len(self.waiting) >= WAITING_MAX
+        if self.local and not local:
+            self.ask(*PIECES)
+        self.local = local
+
     def beat(self, path=None) -> None:
         """Un paso más, y dónde. En el hilo que dejó de ser el bueno, Superseded: no sigue."""
         me = threading.current_thread()
@@ -151,6 +211,7 @@ class Rounds:
     def _run(self) -> None:
         g, me = self.g, threading.current_thread()
         while self.thread is me and not g.stop.is_set():
+            self._reach()
             fds = [f for f in (self.wake_r, g.dirwatch_fd) if f >= 0]
             try:
                 ready = select.select(fds, [], [], 0.0 if self.asked else 0.5 if g.rewalk_due else IDLE_S)[0]
@@ -184,9 +245,11 @@ class Rounds:
 
     def _do(self, piece: str, fn) -> bool:
         """Un repaso. False si, mientras tanto, otro hilo siguió por este (o el gate se va)."""
+        from arx.modules import fusefence
         g, me = self.g, threading.current_thread()
         zones, tops = g.zones, g.top_ids
         self.path, self.beat_at, self.piece = None, time.monotonic(), piece
+        fusefence.keep_out(self._where_not(piece))
         try:
             fn()
         except Superseded:

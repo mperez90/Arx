@@ -1261,7 +1261,7 @@ class Gate:
         self.rounds = None                        # gaterounds.Rounds: los repasos de marcas, en su hilo
 
     def _step(self, path) -> None:
-        """Antes de tocar una ruta en un repaso: que se sepa en cuál va (gaterounds) y que no la sirva un usuario
+        """Antes de tocar una ruta en un repaso: que se sepa en cuál va (gaterounds) y que no esté donde este hilo no entra
         (fusefence lo mira en la tabla de montajes, sin entrar)."""
         self._beat(path)
         if path is not None and fusefence.risky(str(path)):
@@ -1271,6 +1271,10 @@ class Gate:
         rounds = getattr(self, "rounds", None)
         if rounds is not None:
             rounds.beat(path)      # (Superseded sale de aquí: este hilo ya no es el de los repasos)
+
+    def chosen_dirs(self) -> list[str]:
+        """Las carpetas que añadiste a las zonas."""
+        return settings(self.cfg)["dirs"]
 
     def load_policy(self) -> None:
         """La política de la configuración de ahora, con lo aprendido por el gate."""
@@ -2736,6 +2740,11 @@ def cover_lines(c: dict, marks: int = 0) -> list[str]:
     if lost and rest:
         out.append(tr("  ⚠ not looked at {n} directories (the first: {path}, {why})", n=lost.get("n"),
                       path=printable(str(lost.get("first"))), why=lost.get("why")))
+    if c.get("rounds"):
+        out.append(tr("  ⚠ marks        nobody looks after them: several file systems do not answer (findmnt)")
+                   if c["rounds"] == "stopped" else
+                   tr("  ⚠ marks        only those of the disks of this machine: several file systems do not answer "
+                      "(findmnt)"))
     if "/tmp" in rest:
         out.append(tr("  proposal       make /tmp a tmpfs (sudo systemctl enable --now tmp.mount, then restart): Arx "
                       "watches it whole"))
@@ -2961,7 +2970,7 @@ def _why_unknown(err: BaseException) -> str:
 def _what_failed(err: BaseException) -> str:
     """Para el aviso: qué no se pudo saber, o el error y su número."""
     if isinstance(err, _Foreign):
-        return tr("served by an account's own file system")
+        return tr("served by a program (FUSE) or over the network: the gate does not go in")
     if isinstance(err, Unknown):
         return str(err)
     code = errno.errorcode.get(getattr(err, "errno", None) or 0)
@@ -3183,6 +3192,7 @@ def _save_status(g: Gate) -> None:
         return
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), tuple(sorted(g.counts.items())),
            len(g.failed), len(getattr(g.authorship, "failed", ())), (getattr(g, "dirs_unread", None) or {}).get("n"),
+           getattr(getattr(g, "rounds", None), "state", ""),
            bool(_seccomp_state.get("on")), len(_refused_where),
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
@@ -3222,6 +3232,7 @@ def _save_status(g: Gate) -> None:
             "cover": {"kernel": bool(g.bpf is not None and getattr(g.bpf, "walking", False)),
                       "kernel_roots": sorted(getattr(g.bpf, "roots", None) or {}) if g.bpf is not None else [],
                       "kernel_out": dict(getattr(g, "bpf_roots_out", None) or {}), "tops": list(g.tops),
+                      "rounds": getattr(getattr(g, "rounds", None), "state", ""),
                       "marks": g.dir_marks, "cap": g.dir_cap(), "unlimited": bool(getattr(g, "unlimited", False)),
                       "capped": getattr(g, "dirs_capped", None), "unread": getattr(g, "dirs_unread", None)}})
         if getattr(g, "apart", None) is not None:
@@ -5006,6 +5017,18 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                              "does not answer: {path}", path=e.get("path")),
                 "why": tr("the gate goes on deciding and looks at everything else; whoever serves that file system can "
                           "make it wait, so look at what it is and whose (findmnt)")}
+            continue
+        if action in ("rounds_local", "rounds_stopped"):   # gaterounds: se repasa menos de lo que se debe
+            stopped = action == "rounds_stopped"
+            groups[(action,)] = {
+                "kind": "gate_rounds_stuck", "sev": "crit" if stopped else "high", "item": action,
+                "fp_key": f"gate|{action}",
+                "detail": tr("{n} file systems do not answer and the gate looks after no marks: it goes on deciding with "
+                             "those it had", n=e.get("n")) if stopped else
+                tr("{n} file systems do not answer: until one does, the gate looks after the marks of the disks of this "
+                   "machine only", n=e.get("n")),
+                "why": tr("what is new in the temporary folders, the decoys and the data disks is without its mark; look "
+                          "at what does not answer and whose it is (findmnt; arx gate status)")}
             continue
         if action == "brake_denied":   # rc9: el freno del núcleo negó escrituras a algo ya parado: alguien lo reanudó
             groups[("brake_denied",)] = {
