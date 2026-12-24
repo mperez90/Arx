@@ -1,8 +1,8 @@
 """Arx · kdumpid: el kernel de volcado del kdump de la distribución, reconocido por su identidad (0.1.2, en arx-gate)
 
 Con la autoprotección puesta, un kernel para kexec pide la ventana de una cuenta a todos. El kernel de volcado que el
-kdump de la distribución carga al arrancar pasa sin ella, una vez por arranque, si Arx lo reconoce. Lo que se comprueba,
-con `kexec` esperando en su primera lectura (un grupo de fanotify de permiso propio, en su propio hilo):
+kdump de la distribución carga al arrancar pasa sin ella, una vez por arranque, si Arx lo reconoce; y otra después de
+cada actualización de sus paquetes, que reinicia su servicio (`renewed`). Lo que se comprueba, con `kexec` esperando en su primera lectura (un grupo de fanotify de permiso propio, en su propio hilo):
 
   · quién: el kexec de su paquete, intacto, sin nadie enganchado y sin nada en memoria que no sea de un paquete; bajo el
     proceso que PID 1 lanzó para la unidad de kdump (MainPID o ControlPID), con cada eslabón de un paquete, la unidad de
@@ -26,6 +26,7 @@ from __future__ import annotations
 import collections
 import ctypes
 import fcntl
+import glob
 import hashlib
 import os
 import re
@@ -73,6 +74,7 @@ SIGURG = 23                 # de una lease que alguien rompe: una señal que por
 HOLD_S = 20.0               # lo que espera, como mucho, el kexec que se comprueba
 WHO_S = 2.0                 # y quien abre un initramfs, a que se apunte quién es
 ALLOW_S = 10.0              # lo que dura su identidad en el núcleo
+UPDATING_S = 3600.0         # lo que se tarda, como mucho, en reiniciar kdump después de poner su paquete nuevo
 REFUSED_S = 120.0
 KNOWN_MAX, CONF_MAX, CHAIN_MAX, WRITERS_MAX = 32, 400, 24, 256
 HASH_MAX = 1 << 30
@@ -250,6 +252,28 @@ def packaged(paths) -> dict[str, bool]:
     return out
 
 
+def installed_at(paths) -> float | None:
+    """Cuándo se instaló o actualizó, la última vez, alguno de los paquetes de esas rutas; None si no se sabe."""
+    from arx.modules import pkgdb, provenance, rpmtrust
+    try:
+        pkgs = {p for p in pkgdb.owners(paths).values() if p}
+    except provenance.NoAnswer:
+        return None
+    at = []
+    for pkg in pkgs:
+        if pkgdb.backend() == "rpm":
+            when = rpmtrust.installed_at(pkg)
+            at += [when.timestamp()] if when is not None else []
+            continue
+        name = pkg.partition(":")[0]
+        for path in glob.glob(f"{pkgdb.INFO_DIR}/{name}.list") + glob.glob(f"{pkgdb.INFO_DIR}/{name}:*.list"):
+            try:
+                at.append(os.stat(path).st_ctime)          # dpkg la escribe cada vez que desempaqueta el paquete
+            except OSError:
+                continue
+    return max(at, default=None)
+
+
 def conf_files(unit: str | None = None, generators: bool = False) -> list[str]:
     """Lo que decide qué carga kdump y no trae su paquete tal cual: su configuración y lo que cambia su unidad; con
     `generators`, también lo que entra en el initramfs que genera."""
@@ -369,7 +393,7 @@ def _file_id(fd: int) -> tuple[int, int]:
 class Watch:
     """El grupo de fanotify, su hilo lector (contesta al momento a todos menos al kexec que se comprueba) y el que
     comprueba. `gate` da: `kdump_box()` (lo sellado; None si aún no se sabe, False si no se puede comprobar),
-    `kdump_save(caja)`, `kdump_turn()` (¿queda la vez de este arranque?), `kdump_window()` ((cuenta, loginuid, sesión) de
+    `kdump_save(caja)`, `kdump_turn()` (¿queda la vez de este arranque?), `kdump_loaded_at()` (cuándo se gastó), `kdump_window()` ((cuenta, loginuid, sesión) de
     la ventana de módulos abierta, o None), `kdump_grant(…)`, `kdump_drop(…)`, `kdump_done()` y `kdump_event(acción, …)`."""
 
     def __init__(self, gate, dirs=WATCH_DIRS):
@@ -718,7 +742,8 @@ class Watch:
     def judge(self, pid: int, start: int, leases: list[int]) -> dict:
         """Todo lo que tiene que cumplir ese kexec. Refused con lo primero que falla."""
         window = self.gate.kdump_window()
-        if not window and not self.gate.kdump_turn():
+        renewed = not window and not self.gate.kdump_turn()
+        if renewed and not self.renewed():
             raise Refused("turn")
         links = chain(pid)
         if not links or links[0]["start"] != start or links[0]["id"] not in self.exes:
@@ -771,8 +796,18 @@ class Watch:
         if (_stat(pid) or (0, None))[1] != start or _tracer(pid) != 0:
             raise Refused("traced")
         return {"unit": unit, "exe": links[0]["exe"], "kernel": kernel, "initrd": initrd, "fds": fds,
-                "ids": [_file_id(fd) for fd in fds], "window": bool(window), "unleased": unleased,
+                "ids": [_file_id(fd) for fd in fds], "window": bool(window) or renewed, "unleased": unleased,
                 "digests": [digest(fds[0]), sha] if unleased else []}
+
+    def renewed(self, within: float | None = None) -> bool:
+        """¿Se actualizaron los paquetes de kdump después de la última carga (y hace menos de `within`)? El gestor de
+        paquetes reinicia su servicio, y el que carga ahora se comprueba igual que el del arranque."""
+        last, now = self.gate.kdump_loaded_at(), time.time()
+        if last is None:
+            return False
+        files = [os.path.join(d, u) for d in UNIT_DIRS[:2] for u in UNITS] + list(KEXECS)
+        at = installed_at([p for p in files if os.path.exists(p)])
+        return at is not None and last < at <= now and (within is None or now - at < within)
 
     @staticmethod
     def _text(path: str | None) -> str:

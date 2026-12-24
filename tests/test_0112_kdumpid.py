@@ -50,6 +50,7 @@ class Gate:
     def __init__(self, box=None, turn=True, window=None):
         self.box, self.turn, self.window = {} if box is None else box, turn, window
         self.events, self.granted, self.dropped, self.done = [], [], [], 0
+        self.loaded_at = 1000.0
 
     def kdump_box(self):
         return self.box
@@ -59,6 +60,9 @@ class Gate:
 
     def kdump_turn(self):
         return self.turn
+
+    def kdump_loaded_at(self):
+        return self.loaded_at
 
     def kdump_window(self):
         return self.window
@@ -222,6 +226,26 @@ class Judged(Case):
         self.refused("turn")
         self.gate.window = ("ana", 1000, 7)
         self.assertTrue(self.judge()["window"])
+
+    def test_once_more_after_its_packages_are_updated(self):
+        """El gestor de paquetes reinicia kdump: se comprueba igual, y el núcleo lo deja como con una ventana."""
+        self.gate.turn, asked = False, []
+        for at, ok in ((None, False), (999.0, False), (1000.0, False), (1001.0, True), (time.time() + 60, False)):
+            with mock.patch.object(kd, "installed_at", lambda paths, at=at: asked.append(paths) or at):
+                if ok:
+                    self.assertTrue(self.judge()["window"])
+                    self.unpacked = {"/usr/bin/dash"}
+                    self.refused("maps", "/usr/bin/dash")
+                    self.unpacked = set()
+                    self.assertFalse(self.w.renewed(kd.UPDATING_S))         # hace mucho
+                else:
+                    self.refused("turn")
+        with mock.patch.object(kd, "installed_at", lambda paths: time.time() - 5):
+            self.assertTrue(self.w.renewed(kd.UPDATING_S))
+            self.gate.loaded_at = None
+            self.refused("turn")                                            # no se sabe cuándo cargó
+            self.gate.turn = True
+            self.assertFalse(self.judge()["window"])
 
     def test_who_runs_it(self):
         for seen in ([99, 0], [0, 99]):                                     # al empezar a mirarlo, o al terminar
@@ -673,6 +697,23 @@ class Keeper(Case):
             with mock.patch.object(m, "crash_kernel", lambda loaded=loaded: (loaded, True)):
                 self.assertIs(self.keeper(sec=self.secrets(anchors=False)).kdump_turn(), turn)
 
+    def test_when_it_was_loaded(self):
+        now = [2000.0]
+        self.patch(selfprotect.time, "time", lambda: now[0])
+        sec = self.secrets()
+        k = self.keeper(sec=sec)
+        self.assertIsNone(k.kdump_loaded_at())
+        k.kdump_done()
+        now[0] = 3000.0
+        self.assertEqual((k.kdump_loaded_at(), self.keeper(sec=sec).kdump_loaded_at()), (2000.0, 2000.0))
+        k.kdump_done()
+        self.assertEqual((k.kdump_loaded_at(), self.keeper(sec=sec).kdump_loaded_at()), (3000.0, 3000.0))
+        k = self.keeper()
+        k.kdump_done()
+        self.assertEqual(k.kdump_loaded_at(), 3000.0)                      # sin conjunto, lo que recuerda
+        broken = mock.Mock(anchors=mock.Mock(side_effect=OSError(1, "x")))
+        self.assertIsNone(self.keeper(sec=broken).kdump_loaded_at())
+
     def test_the_accepted_files_come_from_a_checked_state(self):
         self.assertEqual(self.keeper().kdump_box(), {})
         self.assertIsNone(self.keeper(_auth_recheck={}).kdump_box())
@@ -781,6 +822,12 @@ class Keeper(Case):
         self.assertEqual(k._kexec_context({"kind": "module", "pid": 6, "window": "other"}), {})
         with mock.patch.object(selfprotect, "shutting_down", lambda: True):
             self.assertEqual(k._kexec_context({"kind": "kdump_unload", "pid": 6}), {"shutdown": True})
+        with mock.patch.object(selfprotect, "shutting_down", lambda: False):
+            for new, out in ((True, {"window": "update"}), (False, {})):
+                k.kd.renewed = mock.Mock(return_value=new)
+                self.assertEqual(k._kexec_context({"kind": "kdump_unload", "pid": 6}), out)
+                k.kd.renewed.assert_called_once_with(kd.UPDATING_S)
+            self.assertEqual(self.keeper()._kexec_context({"kind": "kdump_unload", "pid": 6}), {})
         k.mod_unlocked_until = time.time() + 60
         self.assertEqual(k._kexec_context({"kind": "kdump_unload", "pid": 6}), {"window": "open"})
 
@@ -943,6 +990,35 @@ class Kernel(Case):
             self.assertFalse(kd.present())
             (self.d / UNIT).write_text("")
             self.assertTrue(kd.present())
+
+
+class Installed(Case):
+    """Cuándo se instalaron los paquetes de kdump."""
+
+    def test_dpkg(self):
+        from arx.modules import pkgdb
+        self.patch(pkgdb, "backend", lambda: "dpkg")
+        self.patch(pkgdb, "INFO_DIR", str(self.d))
+        self.patch(pkgdb, "owners", lambda paths: {p: {"/a": "kdump-tools", "/b": "kexec-tools:amd64"}.get(p) for p in paths})
+        for name in ("kdump-tools.list", "kexec-tools:amd64.list", "kdump-tools-x.list"):
+            (self.d / name).write_text("")
+        when = {"kdump-tools.list": 5.0, "kexec-tools:amd64.list": 7.0, "kdump-tools-x.list": 9.0}
+        self.patch(kd.os, "stat", lambda p: mock.Mock(st_ctime=when[os.path.basename(p)]))
+        self.assertEqual(kd.installed_at(["/a"]), 5.0)
+        self.assertEqual(kd.installed_at(["/a", "/b", "/c"]), 7.0)
+        self.assertIsNone(kd.installed_at(["/c"]))
+        self.assertIsNone(kd.installed_at([]))
+
+    def test_rpm(self):
+        from datetime import datetime, timezone
+        from arx.modules import pkgdb, provenance, rpmtrust
+        self.patch(pkgdb, "backend", lambda: "rpm")
+        self.patch(pkgdb, "owners", lambda paths: dict.fromkeys(paths, "kexec-tools"))
+        for when, want in ((datetime.fromtimestamp(50, timezone.utc), 50.0), (None, None)):
+            self.patch(rpmtrust, "installed_at", lambda pkg, when=when: when)
+            self.assertEqual(kd.installed_at(["/a"]), want)
+        self.patch(pkgdb, "owners", mock.Mock(side_effect=provenance.NoAnswer("x")))
+        self.assertIsNone(kd.installed_at(["/a"]))
 
 
 class Files(Case):

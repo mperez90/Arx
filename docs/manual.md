@@ -3735,10 +3735,10 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
    when the window closes, Arx unloads it and says so; with `--keep-kexec` it stays.
 
    **Your distribution's kdump keeps working.** At boot Arx recognizes the crash kernel its service loads: by the program,
-   the unit and the kernel of their packages, and by the initramfs its own tool generated. It lets it load once per boot
-   and records it with the unit, the program and the files. To restart it later, open the window and then
-   `sudo systemctl restart kdump` (RHEL family) or `kdump-tools` (Debian, Ubuntu). If you changed its configuration or
-   generated the initramfs yourself outside a window, accept them when you open it:
+   the unit and the kernel of their packages, and by the initramfs its own tool generated. It lets it load once per boot,
+   and again each time its packages are updated, and records it with the unit, the program and the files. To restart it
+   yourself, open the window and then `sudo systemctl restart kdump` (RHEL family) or `kdump-tools` (Debian, Ubuntu).
+   If you changed its configuration or generated the initramfs yourself outside a window, accept them when you open it:
    `sudo arx protect modules unlock --kdump`. If it does not let it load, the alert says why, and
    `sudo arx protect modules` says how it stands.
 

@@ -3793,11 +3793,11 @@ sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (o
 
    **El kdump de tu distribución sigue funcionando.** Arx reconoce al arrancar el núcleo de volcado que carga su servicio:
    por el programa, la unidad y el núcleo de sus paquetes, y por el initramfs que generó su propia herramienta. Lo deja
-   cargar una vez por arranque y lo anota con la unidad, el programa y los ficheros. Para reiniciarlo más tarde, abre la
-   ventana y después `sudo systemctl restart kdump` (familia RHEL) o `kdump-tools` (Debian, Ubuntu). Si cambiaste su
-   configuración o generaste tú el initramfs fuera de una ventana, dalos por buenos al abrirla:
-   `sudo arx protect modules unlock --kdump`. Si no lo deja cargar, el aviso dice por qué, y `sudo arx protect modules`
-   dice en qué estado está.
+   cargar una vez por arranque, y otra cada vez que se actualizan sus paquetes, y lo anota con la unidad, el programa y los
+   ficheros. Para reiniciarlo tú, abre la ventana y después `sudo systemctl restart kdump` (familia RHEL) o `kdump-tools`
+   (Debian, Ubuntu). Si cambiaste su configuración o generaste tú el initramfs fuera de una ventana, dalos por buenos al
+   abrirla: `sudo arx protect modules unlock --kdump`. Si no lo deja cargar, el aviso dice por qué, y
+   `sudo arx protect modules` dice en qué estado está.
 
    En Linux 6.3 o posterior, `arx proposals` ofrece además `sysctl:kernel.kexec_load_limit_reboot`: ningún reinicio por
    kexec hasta el próximo arranque, donde nada lo usa.
