@@ -34,6 +34,7 @@ from arx.i18n import tr
 from arx.modules import nftnl, recon, statsig, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
+from arx.modules import treeops
 
 FALCO_LOG = "/var/log/falco/events.json"
 MAX_EVENTS = 20  # por sensor y barrido: una avalancha se resume, no se vuelca entera
@@ -729,7 +730,7 @@ def _audit_poll(now: float | None = None) -> None:
         saved = (int(saved["dev"]), int(saved["ino"]), int(saved["off"]))
     except (OSError, ValueError, TypeError, KeyError):
         for old in config.state_dir().glob("ausearch-*.ckpt"):  # los checkpoints de ausearch ya no se usan
-            old.unlink(missing_ok=True)
+            treeops.remove(old)
         _audit_save(st.st_dev, st.st_ino, st.st_size)
         return
     dev, ino, off = saved
@@ -2854,7 +2855,7 @@ def _write_text_atomic(path, text: str) -> None:
             os.replace(tmp, path)
         except BaseException:
             with contextlib.suppress(OSError):
-                os.unlink(tmp)
+                treeops.remove(tmp, missing_ok=False)
             raise
     except OSError as e:
         if not config.note_unwritable(path, e):
@@ -2883,7 +2884,7 @@ def _follow_drain() -> list[str] | None:
         where = _cursor_dir()          # con el disco en reposo, en /run (ver _cursor_dir)
         if where is not None:
             _write_text_atomic(where / "journal-sshd.cursor", last)
-            (where / "journal-sshd.fresh").unlink(missing_ok=True)
+            treeops.remove(where / 'journal-sshd.fresh')
     return _sshd_entries_from(lines)
 
 
@@ -2925,8 +2926,8 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0 and (r.stderr or "").strip():
-        cursor.unlink(missing_ok=True)  # cursor inválido, journal rotado o systemd < 242
-        fresh.unlink(missing_ok=True)
+        treeops.remove(cursor)  # cursor inválido, journal rotado o systemd < 242
+        treeops.remove(fresh)
         return None
     return _sshd_entries(r.stdout or "")
 
@@ -2966,7 +2967,7 @@ def _cursor_dir():
             if (run / "journal-sshd.cursor").is_file():
                 _write_text_atomic(state / "journal-sshd.cursor",
                                    textread((run / "journal-sshd.cursor"), encoding="utf-8", errors="replace"))
-                (state / "journal-sshd.fresh").unlink(missing_ok=True)
+                treeops.remove(state / 'journal-sshd.fresh')
             else:
                 _write_text_atomic(state / "journal-sshd.fresh", "")
             (run / "journal-sshd.cursor").unlink(missing_ok=True)

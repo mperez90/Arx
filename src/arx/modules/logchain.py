@@ -44,6 +44,7 @@ from pathlib import Path
 
 from arx import config, ed25519
 from arx.i18n import tr
+from arx.modules import treeops
 
 FIELD = "logchain"
 EPOCH_S = 3600
@@ -2105,7 +2106,7 @@ def _cleanup_rotation_leftovers(path: Path) -> None:
         p = path.parent / n
         if n.startswith(f".{path.name}.rot."):
             try:
-                os.unlink(p)
+                treeops.remove(p, missing_ok=False)
             except OSError:
                 pass
         elif n.startswith(stem + "-") and n.endswith(suffix):
@@ -2115,7 +2116,7 @@ def _cleanup_rotation_leftovers(path: Path) -> None:
                 continue
             if (st.st_dev, st.st_ino) == (cur.st_dev, cur.st_ino):
                 try:
-                    os.unlink(p)
+                    treeops.remove(p, missing_ok=False)
                 except OSError:
                     pass
 
@@ -2181,7 +2182,7 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
     except OSError:
         for leftover in ([tmp] + ([rotated] if linked else [])):
             try:
-                os.unlink(leftover)
+                treeops.remove(leftover, missing_ok=False)
             except OSError:
                 pass
         if st.get("rotating"):
@@ -2520,7 +2521,7 @@ def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
     for p in gone:
         _skeleton_keep_file(p)   # revisión C1: sus certificados se quedan (de pk0 a lo que queda)
         try:
-            os.unlink(p)
+            treeops.remove(p, missing_ok=False)
             removed.append(p.name)
         except OSError:
             continue
@@ -2644,7 +2645,7 @@ def _compact_one(path: Path, p: Path, files: list[Path], now: float) -> bool:
         config._fsync_dir(p.parent)
     except OSError:
         try:
-            os.unlink(tmp)
+            treeops.remove(tmp, missing_ok=False)
         except OSError:
             pass
         return False

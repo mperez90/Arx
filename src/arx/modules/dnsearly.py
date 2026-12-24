@@ -767,7 +767,7 @@ def run_service(cfg: dict | None = None) -> int:
             vitals.swallowed("dnsearly.run_service.leaving", _err)
     policy = selfprotect.StopPolicy(cfg, record=refused, shutdown=shutting_down, live_settings=True,
                                     unit=UNIT, on_leave=leaving, exit_budget=EXIT_BUDGET_S,
-                                    stop_deadline=STOP_DEADLINE_S)
+                                    stop_deadline=STOP_DEADLINE_S, gate_vouches=True)
     policy.install()
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     last_dog = float("-inf")

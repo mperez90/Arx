@@ -13,12 +13,12 @@ primera vez. `apt remove` y `dnf remove` (con permiso) conservan el estado, las 
 from __future__ import annotations
 
 import os
-import shutil
 import time
 
 from arx import config
 from arx.i18n import tr
 from arx.modules import vitals
+from arx.modules import treeops
 
 GATE_GONE_WAIT_S = 30.0
 DENIED = 3            # como `authorize-upgrade --check`: lo único que hace abortar al paquete
@@ -163,19 +163,22 @@ def _state(ctx: dict) -> str | None:
     if why:
         return why
     files = []
+    # /var y /private/var son lo mismo: se compara la carpeta de verdad (y el nombre: un enlace a la marca no es la marca)
+    mark_at = (os.path.realpath(os.path.dirname(mark)), os.path.basename(mark))
     for d in dirs:
         for root, _subdirs, names in os.walk(d):
-            files += [os.path.join(root, n) for n in names if os.path.join(root, n) != mark]
+            here = os.path.realpath(root)
+            files += [os.path.join(root, n) for n in names if (here, n) != mark_at]
     for f in [*sorted(files, key=_trace_rank), mark]:
         try:
-            os.unlink(f)
+            treeops.remove(f, missing_ok=False)
         except FileNotFoundError:
             pass
         except OSError as e:
             return tr("{d} could not be deleted ({e})", d=f, e=e.strerror or type(e).__name__)
     for d in dirs:
         try:
-            shutil.rmtree(d)
+            treeops.rmtree(d)
         except FileNotFoundError:
             pass
         except OSError as e:

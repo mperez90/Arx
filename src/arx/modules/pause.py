@@ -20,6 +20,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import treeops
 
 MAX_S = 4 * 3600
 MIN_S = 5 * 60
@@ -88,7 +89,7 @@ def active(now: float | None = None) -> dict | None:
         if not p.get("until") or now < float(p["until"]):
             return p if p.get("until") else None
         try:
-            _path().unlink()
+            treeops.remove(_path(), missing_ok=False)
         except OSError:
             pass
     _record("arx_resumed", "info", tr("maintenance pause over: Arx acts again as before"), by="plazo",
@@ -120,7 +121,7 @@ def end(by: str, now: float | None = None) -> tuple[bool, str]:
         return False, tr("Arx is not paused.")
     with _lock, config.locked("pause"):
         try:
-            _path().unlink()
+            treeops.remove(_path(), missing_ok=False)
         except OSError:
             pass
     _record("arx_resumed", "info", tr("maintenance pause ended early by {by}", by=by), by=by)

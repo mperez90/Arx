@@ -570,6 +570,7 @@ def auth_path():
 
 
 def _auth_value(create: bool) -> bytes | None:
+    from arx.modules import treeops
     p = auth_path()
     try:
         with open(p, "rb") as f:
@@ -593,9 +594,9 @@ def _auth_value(create: bool) -> bytes | None:
     try:
         os.link(tmp, p)        # sin pisar uno que otro proceso acabe de crear
     except FileExistsError:
-        os.unlink(tmp)
+        treeops.remove(tmp, missing_ok=False)
         return _auth_value(create=False)
-    os.unlink(tmp)
+    treeops.remove(tmp, missing_ok=False)
     return v
 
 

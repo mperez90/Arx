@@ -25,6 +25,7 @@ from arx.i18n import tr
 from arx.modules import maintenance, pkgdb, provenance, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
+from arx.modules import treeops
 
 UNIT_PATH = "/etc/systemd/system/arx.service"
 EARLY_UNIT_PATH = "/etc/systemd/system/arx-firewall.service"
@@ -470,7 +471,6 @@ def launched_as(pid: int, unit: str) -> bool:
     return True
 
 
-@serialized("self_seal")
 def write_unit(path, text: str, mode: int = 0o644) -> None:
     """C8-1: una unidad de Arx (o su copia) se sustituye de golpe: un temporal en su directorio, al disco, y renombrado
     encima. Nunca queda a medias ni vacía (el disco lleno, un corte) y no se escribe encima del inodo: lo que juzgan
@@ -483,6 +483,7 @@ def write_unit(path, text: str, mode: int = 0o644) -> None:
         raise OSError(errno.EIO, f"{path}: {got}")
 
 
+@serialized("self_seal")
 def _seal_extra(paths: list[str], add: bool) -> None:
     """Sella (o desella) unidades propias extra en self.json y en el manifiesto B77 (own-artifacts)."""
     from arx.modules import integrity
@@ -558,7 +559,7 @@ def remove_auto_timer() -> None:
         systemctl("disable", "--now", "arx-learn.timer", check=False)
         for p in (AUTO_TIMER_PATH, AUTO_SERVICE_PATH):
             try:
-                os.remove(p)
+                treeops.remove(p, missing_ok=False)
             except OSError:
                 pass
         _seal_extra([AUTO_SERVICE_PATH, AUTO_TIMER_PATH], add=False)
@@ -609,7 +610,7 @@ def start_if_pending() -> str:
         ok = False
     if ok:
         try:
-            _pending_path().unlink()
+            treeops.remove(_pending_path(), missing_ok=False)
         except OSError:
             pass
     return "started" if ok else "failed"
@@ -692,7 +693,7 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     # y el servicio no hacía caso de --enforce (ni de su ausencia) sin decirlo.
     from arx.modules import telegram
     try:
-        telegram._mode_path().unlink()
+        treeops.remove(telegram._mode_path(), missing_ok=False)
         print(tr("ℹ The mode chosen earlier from Telegram (/mode) is replaced by this one."))
     except OSError:
         pass
@@ -734,7 +735,7 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         return 0
     if not pending:
         try:
-            _pending_path().unlink()  # ya no espera nada: se arranca ahora
+            treeops.remove(_pending_path(), missing_ok=False)  # ya no espera nada: se arranca ahora
         except OSError:
             pass
     r = systemctl("enable", "--now", "arx", check=False)
@@ -829,7 +830,7 @@ def refresh_maintenance() -> int:
         m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
         if m and _install_dnsearly(isolated(m.group(1))):
             with contextlib.suppress(OSError):
-                os.unlink(reenable)
+                treeops.remove(reenable, missing_ok=False)
     # si ya estaba, sigue: con el código nuevo se reinicia él solo cuando el guardián mira el DNS (sin un tramo a ciegas)
     from arx.modules import selfprotect
     if selfprotect.settings(config.load_config())["enabled"]:   # B4: el preinst lo quitó para parar; vuelve
@@ -1463,7 +1464,7 @@ def _drop(path: Path | None) -> None:
     if path is None:
         return
     try:
-        os.unlink(path)
+        treeops.remove(path, missing_ok=False)
     except OSError:
         pass
 
@@ -1640,7 +1641,7 @@ def uninstall() -> int:
         return UNINSTALL_STILL_RUNNING
     # y el gate, todavía en marcha, deja de recordarlo (si no, una instalación posterior sin vigía lo echaría en falta)
     try:
-        Path(DNSEARLY_UNIT_PATH).unlink()
+        treeops.remove(Path(DNSEARLY_UNIT_PATH), missing_ok=False)
     except OSError:
         pass
     _seal_extra([DNSEARLY_UNIT_PATH], add=False)
@@ -1701,22 +1702,22 @@ def uninstall() -> int:
     from arx.modules import gate
     for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH):
         try:
-            Path(unit).unlink()
+            treeops.remove(Path(unit), missing_ok=False)
         except OSError:
             pass
     _seal_extra([gate.UNIT_PATH, DNSEARLY_UNIT_PATH], add=False)
     for unit in selfprotect.LIMITS_UNITS.values():   # los topes que aceptó una cuenta (arx protect limits)
         try:
-            os.unlink(selfprotect.dropin_limits(unit))
+            treeops.remove(selfprotect.dropin_limits(unit), missing_ok=False)
         except OSError:
             pass
     for d in (*DROPIN_DIRS, *(() if keep_gate else (gate.UNIT_PATH + ".d",))):   # sin sus drop-ins, sus directorios
         try:                                                                       # vacíos tampoco quedan
-            os.rmdir(d)
+            treeops.rmdir(d)
         except OSError:
             pass
     try:   # lo que vio el vigía del DNS es de esta instalación: una posterior empieza de cero
-        (config.state_dir() / "dns_early.json").unlink()
+        treeops.remove(config.state_dir() / 'dns_early.json', missing_ok=False)
     except OSError:
         pass
     from arx.modules import sensors

@@ -40,6 +40,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.textio import textlines
 from arx.statelock import serialized
+from arx.modules import treeops
 
 OSV = "https://osv-vulnerabilities.storage.googleapis.com"
 UBUNTU_OVAL = "https://security-metadata.canonical.com/oval"
@@ -256,7 +257,7 @@ def build_index(zip_path: str, db_path: str, eco: str) -> int:
     """Del `all.zip` a un índice nuevo (en un fichero aparte que sustituye al anterior)."""
     tmp = f"{db_path}.new"
     try:
-        os.unlink(tmp)
+        treeops.remove(tmp, missing_ok=False)
     except FileNotFoundError:
         pass
     db = sqlite3.connect(tmp)
@@ -327,7 +328,7 @@ def build_oval(path: str, db_path: str) -> int:
                 el.clear()
     tmp = f"{db_path}.new"
     try:
-        os.unlink(tmp)
+        treeops.remove(tmp, missing_ok=False)
     except FileNotFoundError:
         pass
     db = sqlite3.connect(tmp)
@@ -617,7 +618,7 @@ def _update_osv(d, db_path: str, eco: dict, st: dict, force: bool) -> None:
         _fetch(f"{base}/all.zip", zpath, "osv_zip", st)
         build_index(str(zpath), db_path, eco["eco"])
         try:
-            os.unlink(zpath)   # el índice basta; el zip son decenas de MB
+            treeops.remove(zpath, missing_ok=False)   # el índice basta; el zip son decenas de MB
         except OSError:
             pass
         st.pop("osv_zip", None)

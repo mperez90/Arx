@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import __version__
 from arx.i18n import tr
+from arx.modules import treeops
 
 SCHEMA_ID = "arx.public/1"
 SEVS = ("low", "med", "high", "crit")
@@ -280,7 +281,7 @@ def _write(path: str, text: str) -> None:
         os.replace(tmp, path)
     except BaseException:
         try:
-            os.unlink(tmp)
+            treeops.remove(tmp, missing_ok=False)
         except OSError:
             pass
         raise

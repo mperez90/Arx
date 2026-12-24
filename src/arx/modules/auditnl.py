@@ -17,6 +17,7 @@ import socket
 import struct
 import threading
 import time
+from arx.modules import treeops
 
 NETLINK_AUDIT = 9
 AUDIT_GET, AUDIT_SET, AUDIT_ADD_RULE, AUDIT_DEL_RULE = 1000, 1001, 1011, 1012
@@ -181,7 +182,7 @@ def release(held: dict | None) -> int:
     if held.get("turned_on"):
         set_enabled(0)
     try:
-        os.unlink(_held_path())
+        treeops.remove(_held_path(), missing_ok=False)
     except OSError:
         pass
     return n

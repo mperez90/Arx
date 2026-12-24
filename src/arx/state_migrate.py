@@ -66,6 +66,7 @@ def _why(raw: bytes) -> str:
 
 def migrate_one(p: Path) -> dict | None:
     """Pasa un fichero a su forma canónica si hace falta. None si ya la tenía; si no, qué se hizo."""
+    from arx.modules import treeops
     try:
         with open(p, "rb") as f:
             raw = f.read(READ_MAX + 1)
@@ -119,7 +120,7 @@ def migrate_one(p: Path) -> dict | None:
             os.close(dfd)
     except OSError as e:
         try:
-            os.unlink(tmp)
+            treeops.remove(tmp, missing_ok=False)
         except OSError:
             pass
         return {"path": str(p), "done": False, "why": f"os:{e.errno}"}

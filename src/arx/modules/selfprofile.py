@@ -26,6 +26,7 @@ import threading
 import time
 
 from arx import config, runcmd
+from arx.modules import treeops
 
 SAMPLE_HZ = 50
 MAX_SECONDS = 3600
@@ -130,7 +131,7 @@ def maybe_start(gate: bool = False) -> bool:
     if not req or _running.is_set():
         return False
     try:
-        os.unlink(_path(_names(gate)[0]))
+        treeops.remove(_path(_names(gate)[0]), missing_ok=False)
     except OSError:
         pass
     memory = bool(req.get("memory"))

@@ -40,6 +40,7 @@ import time
 
 from arx import config, ed25519
 from arx.modules import keyfiles
+from arx.modules import treeops
 
 WITNESS, NODE, X25519 = "witness", "node", "x25519"
 FILES = {WITNESS: "witness.key", NODE: "node.key", X25519: "node.x25519"}
@@ -327,7 +328,7 @@ def _drop_orphans(now: float | None = None, young: bool = False, held=None) -> i
             if fst.st_size:
                 os.pwrite(fd, bytes(fst.st_size), 0)
                 os.fsync(fd)
-            os.unlink(claim)
+            treeops.remove(claim, missing_ok=False)
             n += 1
         except OSError:
             pass

@@ -96,8 +96,9 @@ def _state_path() -> Path:
 
 
 def forget_state() -> None:
+    from arx.modules import treeops
     try:
-        _state_path().unlink()
+        treeops.remove(_state_path(), missing_ok=False)
     except OSError:
         pass
 

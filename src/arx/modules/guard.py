@@ -44,6 +44,7 @@ from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatc
 from arx.modules import fusefence, hangguard
 from arx.textio import textlines   # 0.1.2 · límites (L4-7, L4-8)
 from arx.statelock import serialized
+from arx.modules import treeops
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -3136,7 +3137,7 @@ def _learning_step(base: dict, cfg: dict, once: bool) -> tuple[bool, dict]:
     state = baseline.auto_state()
     if state and base["meta"].get("samples") and baseline.auto_due_to_seal(base, state):
         if _quietly(lambda: baseline.run(seal=True), 1) == 0:
-            _quietly(lambda: baseline._auto_path().unlink(missing_ok=True), None)
+            _quietly(lambda: treeops.remove(baseline._auto_path()), None)
             msg = tr("Arx: the baseline is mature and sealed. From now on it also watches what is new on this "
                      "server, not only the unequivocal.")
             print(msg)

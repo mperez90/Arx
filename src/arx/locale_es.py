@@ -7870,6 +7870,14 @@ ES = {
         'añadida el {a} · {label}',
     'the console key needs 12 to 128 characters and cannot be one character repeated':
         'la clave de la consola necesita de 12 a 128 caracteres y no puede ser un mismo carácter repetido',
+    "{who} removed {path} from Arx's files, with the gate's authorization":
+        "{who} quitó {path} de los ficheros de Arx, con la autorización del gate",
+    "Arx's guardian or the window":
+        "el guardián de Arx o la ventana",
+    "{comm} (pid {pid}) tried to remove {path} from Arx's files without an Arx account: the kernel kept refusing it":
+        "{comm} (pid {pid}) intentó quitar {path} de los ficheros de Arx sin una cuenta de Arx: el núcleo se lo siguió negando",
+    "Arx's files change only through Arx and its accounts":
+        "los ficheros de Arx solo cambian a través de Arx y sus cuentas",
     "arx: Arx did not get out of the way for this downgrade (the reason is above): nothing was replaced":
         "arx: Arx no se apartó para esta bajada (el motivo está arriba): no se sustituyó nada",
     "Arx's gate came back after another version or a removal authorized with an account's permit, and took the Arx accounts from /etc/arx; changed: {names}":
@@ -11866,7 +11874,7 @@ ES = {
     'arx: removing Arx needs a permit:  sudo arx authorize-upgrade --remove':
         'arx: quitar Arx necesita un permiso:  sudo arx authorize-upgrade --remove',
     'the sealed log could not be closed ({e})':
-        'no se pudo cerrar el registro sellado ({e})',
+        'el registro sellado no se pudo cerrar ({e})',
     "Arx's gate is still running: look at  systemctl status arx-gate":
         'el gate de Arx sigue en marcha: mira  systemctl status arx-gate',
     "the TPM did not delete Arx's counter ({e}); run  sudo arx uninstall  again":
@@ -11876,9 +11884,9 @@ ES = {
     "✓ Arx's configuration, accounts, state and TPM counter are deleted. Now remove the package:  sudo apt purge arx  (or dnf remove arx)":
         '✓ Borrados la configuración, las cuentas, el estado y el contador del TPM de Arx. Ahora quita el paquete:  sudo apt purge arx  (o dnf remove arx)',
     '{d} could not be deleted ({e})':
-        'no se pudo borrar {d} ({e})',
+        '{d} no se pudo borrar ({e})',
     'the pinned set {p} could not be removed ({e})':
-        'no se pudo quitar el conjunto fijado {p} ({e})',
+        'el conjunto fijado {p} no se pudo quitar ({e})',
     '  Nothing after that was done; the TPM counter is still there, so a new installation asks for the 12 words. Fix it and run  sudo arx uninstall  again.':
         '  De ahí en adelante no se hizo nada; el contador del TPM sigue ahí, así que una instalación nueva pide las 12 palabras. Arréglalo y repite  sudo arx uninstall .',
     "Arx's counter in this server's TPM was removed while what its gate left here stayed: nobody does that in normal use (sudo arx uninstall removes the counter last, after everything else): self-protection takes from the disk only what does not loosen it":

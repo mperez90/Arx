@@ -500,6 +500,7 @@ def _leave_marker(ev: dict) -> None:
 
 def take_corrupt_markers() -> list[dict]:
     """Los eventos que dejaron otros procesos (la CLI); se borran al recogerlos."""
+    from arx.modules import treeops
     out = []
     try:
         sdir = state_dir()
@@ -515,19 +516,20 @@ def take_corrupt_markers() -> list[dict]:
         except (OSError, ValueError):
             pass
         with contextlib.suppress(OSError):
-            p.unlink()
+            treeops.remove(p, missing_ok=False)
     return out
 
 
 def _trim_corrupt(path: Path) -> None:
     """Las copias corruptas de un fichero, acotadas: un fallo que se repite no llena el disco."""
+    from arx.modules import treeops
     try:
         olds = sorted(p for p in path.parent.iterdir() if p.name.startswith(path.name + ".corrupt-"))
     except OSError:
         return
     for p in olds[:-CORRUPT_KEEP]:
         with contextlib.suppress(OSError):
-            p.unlink()
+            treeops.remove(p, missing_ok=False)
 
 
 def _note_corrupt(ev: dict) -> None:
@@ -1328,6 +1330,7 @@ def _root_id() -> dict | None:
 def publish_places(soft: int | None = None) -> bool:
     """En el gate: deja en /run la identidad de los directorios de este arranque, con la de / y la cuenta de soft-reboots
     del gestor (de root, sin acceso para nadie más)."""
+    from arx.modules import treeops
     d = run_dir()
     ref = _places["ref"]
     if d is None or not ref:
@@ -1343,7 +1346,7 @@ def publish_places(soft: int | None = None) -> bool:
         return True
     except OSError:
         with contextlib.suppress(OSError):
-            os.unlink(tmp)
+            treeops.remove(tmp, missing_ok=False)
         return False
 
 
@@ -1504,6 +1507,7 @@ class RestSpool:
 
     def keep(self, items: list) -> bool:
         """Deja en el fichero solo `items` (lo que aún no se pudo escribir), o lo borra si no queda nada."""
+        from arx.modules import treeops
         p = self.path()
         if p is None:
             return False
@@ -1511,12 +1515,13 @@ class RestSpool:
             self._size.pop(str(p), None)
             if not items:
                 with contextlib.suppress(FileNotFoundError):
-                    os.unlink(p)
+                    treeops.remove(p, missing_ok=False)
                 return True
             return self._write(p, self._lines(items))
 
     def take(self) -> list:
         """Lo apartado, en orden, y el fichero vacío. Una línea que no se lee se salta."""
+        from arx.modules import treeops
         p = self.path()
         if p is None:
             return []
@@ -1524,7 +1529,7 @@ class RestSpool:
             self._size.pop(str(p), None)
             raw = self._read(p)
             with contextlib.suppress(OSError):
-                os.unlink(p)
+                treeops.remove(p, missing_ok=False)
         return self._parse(raw)
 
     @staticmethod
@@ -1533,6 +1538,7 @@ class RestSpool:
                         for x in items)
 
     def _write(self, p: Path, data: bytes) -> bool:
+        from arx.modules import treeops
         tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}")
         try:
             p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1544,7 +1550,7 @@ class RestSpool:
             return True
         except OSError:
             with contextlib.suppress(OSError):
-                os.unlink(tmp)
+                treeops.remove(tmp, missing_ok=False)
             return False
 
     def give_back(self, items: list, cap: bool = False) -> bool:
@@ -1966,6 +1972,7 @@ def _fsync_dir(directory: Path) -> None:
 def _keep_backup(path: Path) -> None:
     """La versión que se va a sustituir queda como `<fichero>.bak` (un enlace al mismo inodo: sin copiar datos). Si el
     fichero no existe o el sistema de ficheros no admite enlaces, no hay copia."""
+    from arx.modules import treeops
     tmp = path.with_name(f".{path.name}.bak.{os.getpid()}.{secrets.token_hex(4)}")
     try:
         os.link(path, tmp, follow_symlinks=False)
@@ -1975,7 +1982,7 @@ def _keep_backup(path: Path) -> None:
         os.replace(tmp, path.with_name(path.name + ".bak"))
     except OSError:
         with contextlib.suppress(OSError):
-            os.unlink(tmp)
+            treeops.remove(tmp, missing_ok=False)
 
 
 def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False) -> bool:
@@ -2040,8 +2047,11 @@ _ORPHAN_TMP = re.compile(r"^\..+\.(\d+)\.[0-9a-f]{8}\.tmp$")
 def clean_orphan_temps(dirs=None) -> int:
     """Borra los temporales de escritura (`.<fichero>.<pid>.<hex>.tmp`) cuyo proceso ya no vive: los deja una salida a
     mitad de una escritura. Devuelve cuántos."""
+    from arx.modules import treeops
     n = 0
-    for d in dirs if dirs is not None else (state_dir(),):
+    if dirs is None:   # los temporales de los árboles nacen en su .arx-tmp
+        dirs = [state_dir()] + [Path(r) / treeops.TMP_NAME for r in treeops.trees()]
+    for d in dirs:
         try:
             names = os.listdir(d)
         except OSError:
@@ -2061,7 +2071,7 @@ def clean_orphan_temps(dirs=None) -> int:
             except OSError:
                 continue                        # existe (sin permiso para señalarlo): no es huérfano
             with contextlib.suppress(OSError):
-                os.unlink(os.path.join(d, name))
+                treeops.remove(os.path.join(d, name), missing_ok=False)
                 n += 1
     return n
 
@@ -2093,7 +2103,9 @@ def serialized(data) -> bytes:
 
 def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False) -> tuple[bool, bool]:
     """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora)."""
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    from arx.modules import treeops
+    # en un árbol de Arx, en su .arx-tmp (de ahí solo sale por el rename de abajo, y borrarlo ahí no pide nada)
+    tmp = treeops.temp_for(path, f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
     # estado escrito en cada barrido); sin ella, el de C en todas las versiones. `jq .` lo lee igual
     raw = serialized(data)
@@ -2124,10 +2136,23 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
                 # no había `.bak` y la única salida a un fichero dañado era empezar de cero)
                 first = not os.path.lexists(path) and not os.path.lexists(path.with_name(path.name + ".bak"))
                 _keep_backup(path)
-            os.replace(tmp, path)
+            try:
+                os.replace(tmp, path)
+            except OSError as e:
+                if e.errno != errno.EXDEV:
+                    raise
+                # otro sistema de ficheros montado dentro del árbol: el temporal, junto al fichero, como antes
+                treeops.remove(tmp, missing_ok=False)
+                tmp = path.with_name(tmp.name)
+                fd2 = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd2, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
         except BaseException:
             with contextlib.suppress(OSError):
-                os.unlink(tmp)
+                treeops.remove(tmp, missing_ok=False)
             raise
     except OSError as e:
         if note_unwritable(path, e) and soft and _degrade[0]:
@@ -2530,6 +2555,7 @@ def save_config(d: dict) -> None:
 
 def _copy_backup(path: Path) -> None:
     """El `.bak` como copia aparte (no un enlace al mismo inodo: una edición en el sitio dañaría los dos)."""
+    from arx.modules import treeops
     try:
         raw = Path(path).read_bytes()
         bak = Path(path).with_name(Path(path).name + ".bak")
@@ -2543,7 +2569,7 @@ def _copy_backup(path: Path) -> None:
             os.replace(tmp, bak)
         except BaseException:
             with contextlib.suppress(OSError):
-                os.unlink(tmp)
+                treeops.remove(tmp, missing_ok=False)
             raise
         _fsync_dir(bak.parent)
     except OSError:

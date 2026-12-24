@@ -31,6 +31,7 @@ import time
 
 from arx import __version__, config, runcmd
 from arx.i18n import tr
+from arx.modules import treeops
 
 TTL_S = 15 * 60
 WHATS = ("remove", "downgrade")
@@ -552,7 +553,7 @@ class Snap:
                 os.close(self.fd)
             self.fd = None
         elif self.path and os.path.basename(os.path.dirname(self.path)).startswith("arx-package-"):
-            shutil.rmtree(os.path.dirname(self.path), ignore_errors=True)
+            treeops.rmtree(os.path.dirname(self.path), ignore_errors=True)
         self.path = ""
 
 
