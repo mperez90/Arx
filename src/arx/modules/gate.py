@@ -2378,12 +2378,98 @@ def _ready_reached() -> None:
             vitals.swallowed("gate._ready_reached", _err)
 
 
+ENV_FILE = "gate-bpf-env.json"
+ENV_SYSCTLS = ("kernel/unprivileged_bpf_disabled", "net/core/bpf_jit_enable", "net/core/bpf_jit_harden",
+               "net/core/bpf_jit_kallsyms", "net/core/bpf_jit_limit", "kernel/ftrace_enabled")
+
+
+def bpf_env(proc_sys: str = "/proc/sys", security: str = "/sys/kernel/security", cg_root: str = "/sys/fs/cgroup") -> dict:
+    """Lo del entorno que cambia lo que el verificador acepta: los sysctl de BPF, el lockdown, la lista de LSM, el tope de
+    memoria bloqueada y los de su unidad."""
+    import resource
+    out: dict = {}
+    for k in ENV_SYSCTLS:
+        with contextlib.suppress(OSError):
+            out[k] = textread(os.path.join(proc_sys, k)).strip()
+    for k in ("lockdown", "lsm"):
+        with contextlib.suppress(OSError):
+            out[k] = textread(os.path.join(security, k)).strip()
+    with contextlib.suppress(OSError, ValueError):
+        out["memlock"] = list(resource.getrlimit(resource.RLIMIT_MEMLOCK))
+    rel = None
+    with contextlib.suppress(OSError):
+        rel = next((ln.split("::", 1)[1].strip().strip("/") for ln in textlines(textread("/proc/self/cgroup"))
+                    if ln.startswith("0::")), None)
+    for name in ("memory.max", "pids.max"):
+        with contextlib.suppress(OSError, TypeError):
+            out[name] = textread(os.path.join(cg_root, rel or "", name)).strip()
+    return out
+
+
+def env_digest(env: dict) -> bytes:
+    import hashlib
+    return hashlib.sha256(json.dumps(env, sort_keys=True).encode()).digest()
+
+
 def _anchor_ready(keeper) -> None:
+    """READY: el ancla (el entorno de este arranque bueno en su huella) y el entorno, en /run para decir qué cambió."""
     from arx.modules import bpflsm
+    env = bpf_env()
+    d = config.run_dir()
+    if d is not None:
+        with contextlib.suppress(OSError):
+            config.write_file(d / ENV_FILE, json.dumps(env, sort_keys=True))
     sec = getattr(keeper, "sec", None)
     put = getattr(sec, "anchor_put", None)
     if put is not None:
-        put(bpflsm.ANCHOR_GATE_READY, 0, os.getpid(), _boot_now(), bytes(32), only=True)
+        put(bpflsm.ANCHOR_GATE_READY, 0, os.getpid(), _boot_now(), env_digest(env), only=True)
+
+
+def env_changed(keeper=None) -> list[str] | None:
+    """Lo que cambió del entorno respecto del último arranque bueno (su huella, en el ancla de READY). [] si nada; None
+    si no hay arranque bueno con que comparar (entonces no se sella nada)."""
+    from arx.modules import bpflsm
+    sec = getattr(keeper, "sec", None) if keeper is not None else bpflsm._sealer.get("sec")
+    try:
+        have = sec.anchors() if sec is not None else {}
+    except OSError:
+        have = {}
+    ready = [d for (kind, _a, _i), (_at, d) in (have.items() if isinstance(have, dict) else [])
+             if kind == bpflsm.ANCHOR_GATE_READY]
+    if not ready:
+        return None
+    now = bpf_env()
+    if env_digest(now) == ready[-1]:
+        return []
+    before: dict = {}
+    d = config.run_dir()
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        got = json.loads((d / ENV_FILE).read_text(encoding="utf-8")) if d is not None else {}
+        if isinstance(got, dict) and env_digest(got) == ready[-1]:
+            before = got
+    if not before:
+        return ["?"]
+    return sorted(k for k in set(before) | set(now) if before.get(k) != now.get(k))
+
+
+_env_said: dict = {"last": None}
+
+
+def may_seal(name: bytes) -> bool:
+    """gate-vuelve (2): un rechazo del verificador sella solo con el mismo entorno que el último arranque bueno. Si algo
+    cambió, se dice qué y no se sella (cuando vuelva a su sitio, se carga otra vez)."""
+    changed = env_changed()
+    if changed is None:
+        return False
+    if changed:
+        key = tuple(changed)
+        if _env_said["last"] != key:
+            _env_said["last"] = key
+            with contextlib.suppress(Exception):
+                _append_events([{"at": time.time(), "action": "self_bpf_env_changed", "changed": list(changed),
+                                 "program": bytes(name).decode("ascii", "replace")}])
+        return False
+    return True
 
 
 def _ready_deadline(limit: float = READY_LIMIT_S, exit_=os._exit) -> threading.Timer:
@@ -2616,6 +2702,7 @@ def _save_status(g: Gate) -> None:
     no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s). Con el disco en reposo (un
     apagado), después. Si no se puede escribir (sin sitio, solo lectura, sin directorio de estado) lanza OSError y
     no da esta firma por guardada: la vez siguiente lo vuelve a intentar."""
+    from arx.modules import bpflsm
     if config.disk_resting():
         return
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), len(g.failed), tuple(sorted(g.counts.items())),
@@ -2624,6 +2711,7 @@ def _save_status(g: Gate) -> None:
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
            g.apart.stamp() if getattr(g, "apart", None) is not None else None,
+           tuple(sorted(bpflsm.sealed_now())),
            vitals.silenced_status(0)["total"].bit_length())   # 05-B R7: al doblarse lo apartado, no en cada uno
     if getattr(g, "_saved_sig", None) == sig:
         return
@@ -2648,7 +2736,9 @@ def _save_status(g: Gate) -> None:
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
                              "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
                              "refused": sorted(_refused_where)[:20]},
-            "silenced": vitals.silenced_status(5)})
+            "silenced": vitals.silenced_status(5),
+            # gate-vuelve (2): lo que el núcleo no aceptó y no se vuelve a cargar en este arranque (arx doctor: FAIL)
+            "programs_sealed": sorted(str(v) for v in bpflsm.sealed_now().values())})
         if getattr(g, "apart", None) is not None:
             st["apart"] = g.apart.dump()
 
@@ -3548,6 +3638,8 @@ def _run_service(cfg: dict | None = None) -> int:
     # gate-vuelve (1): si el arranque anterior no llegó a READY, espera (más cada vez, hasta un minuto); y desde aquí,
     # READY en READY_LIMIT_S o sale
     _ready_state.update(sent=False, hook=None)
+    from arx.modules import bpflsm as _b
+    _b._sealer["may_seal"] = may_seal       # gate-vuelve (2): sellar solo con el entorno del último arranque bueno
     if os.environ.get("NOTIFY_SOCKET"):     # lanzado por systemd (Type=notify): a mano, ni espera ni plazo
         wait, failed = start_wait()
         if wait > 0:

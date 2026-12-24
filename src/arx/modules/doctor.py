@@ -1084,6 +1084,15 @@ def check_gate_pin(c: dict) -> dict:
     from arx.modules import gate
     st = config.read_json(gate._state_path(), {}) or {}
     b = st.get("backend") or {}
+    sealed = [str(x) for x in (st.get("programs_sealed") or []) if x]
+    if sealed:          # gate-vuelve (2): lo que no se vuelve a cargar en este arranque, y qué deja de cubrir
+        from arx.modules import bpflsm
+        covers = [tr(c) for c in (bpflsm.program_covers(n) for n in sealed) if c]
+        return _check("gate_pin", FAIL,
+                      tr("not loaded in this boot (the kernel failed with them): {names}; not covered until the server "
+                         "restarts or Arx or the kernel is updated: {covers}", names=", ".join(sealed),
+                         covers="; ".join(covers) or tr("what those programs do")),
+                      tr("look at  journalctl -k -b | grep -i bpf; a restart of the server loads them again"))
     if not b.get("kernel"):
         return _check("gate_pin", OK, tr("the gate does not decide in the kernel here (bpf-lsm backend off)"))
     problems = []

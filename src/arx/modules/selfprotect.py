@@ -1957,6 +1957,28 @@ def window_return(start=None) -> bool:
     return bool((start or sdbus.start_unit)("arx-gate.service"))
 
 
+WATCHDOG_SIGNALS = (6, 9)     # SIGABRT, SIGKILL: el vigía de systemd (WatchdogSignal=): una carga colgada
+
+
+def _killed_by_someone(sec, have: dict) -> bool:
+    """¿Al gate anterior (el que apuntaba lo que cargaba: ANCHOR_GATE_PID) lo mató alguien conocido? Lo dice el núcleo
+    (SecretGuard.killed_by, de ftguard). Sin registro (murió solo: un fallo del núcleo, la memoria) o con la señal del
+    vigía de systemd (PID 1 con WatchdogSignal: una carga colgada), no: esa muerte cuenta."""
+    from arx.modules import bpflsm
+    killed_by = getattr(sec, "killed_by", None)
+    pids = [aid for (kind, _a, aid) in have if kind == bpflsm.ANCHOR_GATE_PID]
+    if killed_by is None or not pids:
+        return False
+    try:
+        got = killed_by(pids[-1])
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, cuenta
+        vitals.swallowed("selfprotect._killed_by_someone", _err)
+        return False
+    if not isinstance(got, dict):
+        return False
+    return not (got.get("sender") == 1 and got.get("sig") in WATCHDOG_SIGNALS)
+
+
 def _sealed_programs() -> dict:
     from arx.modules import bpflsm
     try:
@@ -3262,7 +3284,7 @@ class Keeper:
         self._record_set()
         self._seal_programs()
 
-    def _seal_programs(self) -> None:
+    def _seal_programs(self) -> None:  # noqa: C901 - cada caso, su regla
         """gate-vuelve (2): lo que el gate carga, apuntado en su conjunto; y lo que se estaba cargando cuando murió el gate
         anterior (un oops del núcleo en ese programa), sellado: no se vuelve a cargar hasta reiniciar el equipo o
         actualizar Arx o el núcleo, y se dice."""
@@ -3271,19 +3293,30 @@ class Keeper:
         if sec is None or getattr(sec, "anchor_put", None) is None:
             return
         aux = bpflsm.seal_aux()
+        progs = (bpflsm.ANCHOR_PROG_LOADING, bpflsm.ANCHOR_PROG_SEALED, bpflsm.ANCHOR_PROG_DIED)
         try:
             have = sec.anchors()
             if not isinstance(have, dict):
                 return
-            for (kind, a, aid), (_at, digest) in have.items():
-                if kind in (bpflsm.ANCHOR_PROG_LOADING, bpflsm.ANCHOR_PROG_SEALED) and a != aux:
+            known = _killed_by_someone(sec, have)
+            for (kind, a, aid), (at, digest) in have.items():
+                if kind in progs and a != aux:
                     sec.anchor_drop(kind, a, aid)            # de otra versión de Arx o del núcleo: ya no vale
-                elif kind == bpflsm.ANCHOR_PROG_LOADING and (bpflsm.ANCHOR_PROG_SEALED, a, aid) not in have:
-                    sec.anchor_put(bpflsm.ANCHOR_PROG_SEALED, a, aid, time.time(), digest)
-                    sec.anchor_drop(kind, a, aid)
+                    continue
+                if kind != bpflsm.ANCHOR_PROG_LOADING:
+                    continue
+                sec.anchor_drop(kind, a, aid)
+                if known:
+                    continue                                 # lo mató alguien conocido mientras cargaba: no cuenta
+                if (bpflsm.ANCHOR_PROG_DIED, a, aid) in have and (bpflsm.ANCHOR_PROG_SEALED, a, aid) not in have:
+                    # la segunda muerte seguida cargando el mismo: un oops repite (un kill ajeno coincide una vez)
+                    sec.anchor_put(bpflsm.ANCHOR_PROG_SEALED, a, aid, at, digest)
+                    sec.anchor_drop(bpflsm.ANCHOR_PROG_DIED, a, aid)
                     with self.lock:
                         self.events.append({"at": time.time(), "action": "self_program_sealed", "id": aid,
                                             "why": "oops"})
+                elif (bpflsm.ANCHOR_PROG_SEALED, a, aid) not in have:
+                    sec.anchor_put(bpflsm.ANCHOR_PROG_DIED, a, aid, at, digest)
         except OSError as _err:
             vitals.swallowed("selfprotect.Keeper._seal_programs", _err)
         bpflsm.seal_with(sec)
@@ -4681,12 +4714,29 @@ class Keeper:
         _dns_known["gate"] = False
         return {"ok": True}
 
+    SEALED_SAY_S = 3600.0   # gate-vuelve (2): lo sellado se repite cada hora, como lo demás alto
+
+    def _sealed_say(self, now: float | None = None) -> None:
+        """Mientras haya algo sellado, el aviso se repite (con qué deja de cubrir)."""
+        from arx.modules import bpflsm
+        now = time.monotonic() if now is None else now
+        if now - getattr(self, "_sealed_said", -1e12) < self.SEALED_SAY_S:
+            return
+        names = sorted(str(v) for v in bpflsm.sealed_now().values())
+        if not names:
+            return
+        self._sealed_said = now
+        with self.lock:
+            self.events.append({"at": time.time(), "action": "self_programs_sealed", "names": names})
+
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
         from arx.modules import bpflsm
         from arx.modules.selfprofile import section
         if cfg is not None:
             self.cfg = cfg
+        with contextlib.suppress(Exception):
+            self._sealed_say()
         with section("keeper.dns_watch"):
             try:
                 self._remember_dns_watch()
@@ -11231,6 +11281,26 @@ def findings(events: list[dict]) -> list[dict]:
                            account=e.get("account") or "?"),
                         "why": tr("a stop with an account's window lasts as long as the window"),
                         "fp_key": f"self_tamper|window_back|{int(float(e.get('at') or 0))}"})
+        elif a == "self_programs_sealed":   # gate-vuelve (2): mientras dure, cada hora
+            from arx.modules import bpflsm
+            names = list(e.get("names") or [])
+            covers = [c for c in (bpflsm.program_covers(n) for n in names) if c]
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's gate is not loading {names} in this boot: the kernel failed with them. "
+                                     "Until the server restarts or Arx or the kernel is updated, Arx does not cover: "
+                                     "{covers}", names=", ".join(names) or "?",
+                                     covers="; ".join(tr(c) for c in covers) or tr("what those programs do")),
+                        "why": tr("look at:  journalctl -k -b | grep -i bpf  and  sudo arx doctor"),
+                        "fp_key": f"self_tamper|progs_sealed|{','.join(names)}|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_bpf_env_changed":   # gate-vuelve (2): no se sella; vuelve a cargar cuando esté en su sitio
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("the kernel did not accept {program} after a change since the last good start "
+                                     "of Arx's gate ({changed}): it is not sealed and is loaded again when that is "
+                                     "back", program=e.get("program") or "?",
+                                     changed=", ".join(e.get("changed") or []) or "?"),
+                        "why": tr("those settings decide what the kernel accepts from Arx; if you did not change "
+                                  "them, look at who did"),
+                        "fp_key": f"self_tamper|bpf_env|{','.join(e.get('changed') or [])}"})
         elif a == "self_program_sealed":   # gate-vuelve (2)
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's gate died while it was loading one of its kernel programs: it does not load "

@@ -480,6 +480,20 @@ def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED) 
     return out
 
 
+# lo que deja de cubrir cada programa de la autoprotección si queda sellado (para decirlo); el resto, por su nombre
+PROGRAM_COVERS = {
+    "arx_self_kill": "signals that would kill or stop Arx", "arx_self_trace": "tracing Arx",
+    "arx_self_cgf": "freezing, killing or limiting Arx through its cgroups", "arx_self_own": "Arx's own sealed files",
+    "arx_self_tpm": "the TPM Arx seals with", "arx_self_mkdir": "cgroups created inside Arx's",
+    "arx_self_mount": "mounts over Arx's cgroup tree", "arx_self_move_m": "mounts moved over Arx's cgroup tree",
+    "arx_self_attr": "changes to the times of Arx's cgroups", "arx_cgmv": "Arx's processes moved out of their cgroup",
+}
+
+
+def program_covers(name: str) -> str:
+    return PROGRAM_COVERS.get(name, "")
+
+
 def seal_aux() -> int:
     """La versión de Arx y del núcleo, en 32 bits: un sello de otra ya no vale."""
     import zlib
@@ -498,8 +512,12 @@ def _prog_id(key: bytes) -> int:
 
 
 def seal_with(sec) -> None:
-    """gate-vuelve (2): desde aquí, lo que el gate carga se apunta en su conjunto (`sec`, SecretGuard); None, nada."""
+    """gate-vuelve (2): desde aquí, lo que el gate carga se apunta en su conjunto (`sec`, SecretGuard), con el pid de
+    este gate (ANCHOR_GATE_PID); None, nada."""
     _sealer["sec"] = sec
+    if sec is not None:
+        with _quiet():
+            sec.anchor_put(ANCHOR_GATE_PID, 0, os.getpid(), _boot_seconds(), bytes(32), only=True)
 
 
 def sealed_now() -> dict:
@@ -532,21 +550,31 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         if (ANCHOR_PROG_SEALED, aux, aid) in have:
             raise BpfError(125, f"{bytes(name).decode('ascii', 'replace')}: sealed in this boot")   # ECANCELED
         try:
-            sec.anchor_put(ANCHOR_PROG_LOADING, aux, aid, time.time(), key)
+            sec.anchor_put(ANCHOR_PROG_LOADING, aux, aid, _boot_seconds(), key)
         except OSError:
             key = None
     try:
-        return _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type)
-    except BpfError as e:
-        if key is not None and e.errno in SEAL_ERRNOS:
+        got = _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type)
+        if key is not None:
             with _quiet():
-                sec.anchor_put(ANCHOR_PROG_SEALED, seal_aux(), _prog_id(key), time.time(), key)
+                sec.anchor_drop(ANCHOR_PROG_DIED, seal_aux(), _prog_id(key))   # cargó: lo de antes ya no es seguido
+        return got
+    except BpfError as e:
+        may = _sealer.get("may_seal")
+        if key is not None and e.errno in SEAL_ERRNOS and (may is None or may(bytes(name))):
+            with _quiet():
+                sec.anchor_put(ANCHOR_PROG_SEALED, seal_aux(), _prog_id(key), _boot_seconds(), key)
                 _sealer["sealed"][_prog_id(key)] = bytes(name).decode("ascii", "replace")
         raise
     finally:
         if key is not None:
             with _quiet():
                 sec.anchor_drop(ANCHOR_PROG_LOADING, seal_aux(), _prog_id(key))
+
+
+def _boot_seconds() -> float:
+    clk = getattr(time, "CLOCK_BOOTTIME", None)
+    return time.clock_gettime(clk) if clk is not None else time.monotonic()
 
 
 class _quiet:
@@ -2227,8 +2255,10 @@ ANCHOR_GATE_READY = 9     # gate-vuelve (1): el gate llegó a READY (id: su pid;
 # quedó sellado (no se vuelve a cargar). En el conjunto del propio gate (nadie más escribe ahí): aux, la versión de Arx y
 # del núcleo (con otra, ya no vale); id y huella, del programa (nombre, tipo, gancho y flags)
 ANCHOR_PROG_LOADING, ANCHOR_PROG_SEALED = 10, 11
+ANCHOR_PROG_DIED = 12     # una muerte del gate cargándolo (la segunda seguida, con el mismo, lo sella)
+ANCHOR_GATE_PID = 13      # el gate que apunta lo que carga (id: su pid): el siguiente pregunta quién lo mató (killed_by)
 SEAL_ERRNOS = (22, 13, 7)          # EINVAL, EACCES, E2BIG: el verificador lo rechaza (otra vez igual)
-_sealer: dict = {"sec": None, "sealed": {}, "loaded": set()}
+_sealer: dict = {"sec": None, "sealed": {}, "loaded": set(), "may_seal": None}
 
 
 def pin_root() -> str:

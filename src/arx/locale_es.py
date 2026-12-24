@@ -1,6 +1,35 @@
 """Arx · catálogo español. La clave es el texto fuente (inglés) tal como aparece en tr(...)."""
 
 ES = {
+    "signals that would kill or stop Arx": "las señales que matarían o pararían a Arx",
+    "tracing Arx": "trazar a Arx",
+    "freezing, killing or limiting Arx through its cgroups": "congelar, matar o limitar a Arx por sus cgroups",
+    "Arx's own sealed files": "los ficheros sellados de Arx",
+    "the TPM Arx seals with": "el TPM con el que sella Arx",
+    "cgroups created inside Arx's": "los cgroups creados dentro de los de Arx",
+    "mounts over Arx's cgroup tree": "lo que se monte sobre el árbol de cgroups de Arx",
+    "mounts moved over Arx's cgroup tree": "lo que se mueva sobre el árbol de cgroups de Arx",
+    "changes to the times of Arx's cgroups": "los cambios de las horas de los cgroups de Arx",
+    "Arx's processes moved out of their cgroup": "los procesos de Arx que alguien saque de su cgroup",
+    "what those programs do": "lo que hacen esos programas",
+    "Arx's gate is not loading {names} in this boot: the kernel failed with them. Until the server restarts or Arx or "
+    "the kernel is updated, Arx does not cover: {covers}":
+        "el gate de Arx no carga {names} en este arranque: el núcleo falló con ellos. Hasta reiniciar el equipo o "
+        "actualizar Arx o el núcleo, Arx no cubre: {covers}",
+    "look at:  journalctl -k -b | grep -i bpf  and  sudo arx doctor":
+        "mira:  journalctl -k -b | grep -i bpf  y  sudo arx doctor",
+    "the kernel did not accept {program} after a change since the last good start of Arx's gate ({changed}): it is "
+    "not sealed and is loaded again when that is back":
+        "el núcleo no aceptó {program} tras un cambio desde el último arranque bueno del gate de Arx ({changed}): no "
+        "se sella y se vuelve a cargar cuando eso vuelva a su sitio",
+    "those settings decide what the kernel accepts from Arx; if you did not change them, look at who did":
+        "esos ajustes deciden lo que el núcleo acepta de Arx; si no los cambiaste tú, mira quién fue",
+    "not loaded in this boot (the kernel failed with them): {names}; not covered until the server restarts or Arx or "
+    "the kernel is updated: {covers}":
+        "sin cargar en este arranque (el núcleo falló con ellos): {names}; sin cubrir hasta reiniciar el equipo o "
+        "actualizar Arx o el núcleo: {covers}",
+    "look at  journalctl -k -b | grep -i bpf; a restart of the server loads them again":
+        "mira  journalctl -k -b | grep -i bpf; al reiniciar el equipo se vuelven a cargar",
     "  ⚠ not loaded   {names}: the kernel failed with them in this boot; that protection is missing until the "
     "server restarts or Arx or the kernel is updated":
         "  ⚠ sin cargar   {names}: el núcleo falló con ellos en este arranque; esa protección falta hasta reiniciar el "

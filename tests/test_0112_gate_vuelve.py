@@ -218,6 +218,10 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
         bpflsm.seal_with(self.sec)
         self.addCleanup(bpflsm.seal_with, None)
         self.addCleanup(bpflsm._sealer["sealed"].clear)
+        self.sec.a.clear()                      # sin el pid del gate (lo comprueban las de abajo)
+        p = mock.patch.dict(bpflsm._sealer, {"may_seal": None})
+        p.start()
+        self.addCleanup(p.stop)
 
     def load(self, errno_=None):
         calls = []
@@ -257,18 +261,108 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
             (fd, _l), _c = self.load()
         self.assertEqual(fd, 33)
 
-    def test_the_gate_that_comes_back_seals_what_was_loading_and_says_it(self):
-        aux = bpflsm.seal_aux()
-        self.sec.a[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (1.0, b"k" * 32)
-        self.sec.a[(bpflsm.ANCHOR_PROG_SEALED, aux + 1, 78)] = (1.0, b"v" * 32)   # de otra versión
+    def comes_back(self, killed=None):
         k = selfprotect.Keeper({})
         k.sec = self.sec
+        if killed is not False:
+            self.sec.killed_by = lambda pid: killed
         k._seal_programs()
-        self.assertEqual(set(self.sec.a), {(bpflsm.ANCHOR_PROG_SEALED, aux, 77)})
-        ev = [e for e in k.events if e["action"] == "self_program_sealed"]
+        return [e for e in k.events if e["action"] == "self_program_sealed"]
+
+    def test_one_death_loading_it_is_not_enough_two_in_a_row_are(self):
+        aux = bpflsm.seal_aux()
+        self.sec.a[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (1.0, b"k" * 32)
+        self.sec.a[(bpflsm.ANCHOR_PROG_SEALED, aux + 1, 78)] = (1.0, b"v" * 32)   # de otra versión: fuera
+        self.assertEqual(self.comes_back(), [])
+        kinds = {k for (k, _a, _i) in self.sec.a}
+        self.assertIn(bpflsm.ANCHOR_PROG_DIED, kinds)
+        self.assertNotIn(bpflsm.ANCHOR_PROG_SEALED, kinds)
+        self.sec.a[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (2.0, b"k" * 32)       # muere otra vez con el mismo
+        ev = self.comes_back()
         self.assertEqual(len(ev), 1)
+        self.assertIn((bpflsm.ANCHOR_PROG_SEALED, aux, 77), self.sec.a)
         self.assertEqual(selfprotect.findings(ev)[0]["sev"], "high")
         self.assertIs(bpflsm._sealer["sec"], self.sec)
+
+    def test_a_good_load_in_between_starts_the_count_again(self):
+        aux = bpflsm.seal_aux()
+        key = bpflsm.prog_key(b"arx_self_cgf", None, None, 7, 0)
+        aid = bpflsm._prog_id(key)
+        self.sec.a[(bpflsm.ANCHOR_PROG_DIED, aux, aid)] = (1.0, key)
+        self.load()                                                   # cargó bien
+        self.assertNotIn((bpflsm.ANCHOR_PROG_DIED, aux, aid), self.sec.a)
+
+    def test_a_death_by_a_known_signal_does_not_count(self):
+        aux = bpflsm.seal_aux()
+        self.sec.a[(bpflsm.ANCHOR_GATE_PID, 0, 4242)] = (1.0, bytes(32))
+        for _ in range(3):
+            self.sec.a[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (2.0, b"k" * 32)
+            self.assertEqual(self.comes_back(killed={"sig": 9, "sender": 6660, "uid": 0, "comm": "bash"}), [])
+        self.assertNotIn(bpflsm.ANCHOR_PROG_DIED, {k for (k, _a, _i) in self.sec.a})
+        # el vigía de systemd (PID 1 con SIGKILL): una carga colgada, cuenta
+        for _ in range(2):
+            self.sec.a[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (3.0, b"k" * 32)
+            self.sec.a[(bpflsm.ANCHOR_GATE_PID, 0, 4242)] = (1.0, bytes(32))
+            ev = self.comes_back(killed={"sig": 9, "sender": 1, "uid": 0, "comm": "systemd"})
+        self.assertEqual(len(ev), 1)
+
+    def test_the_gate_pid_is_noted_for_the_next_one(self):
+        self.assertEqual([i for (k, _a, i) in self.sec.a if k == bpflsm.ANCHOR_GATE_PID], [])
+        bpflsm.seal_with(self.sec)
+        self.assertEqual([i for (k, _a, i) in self.sec.a if k == bpflsm.ANCHOR_GATE_PID], [os.getpid()])
+
+    def test_a_rejection_after_the_environment_changed_is_not_sealed_and_is_said(self):
+        from arx.modules import gate
+        events = []
+        with mock.patch.object(gate, "env_changed", lambda keeper=None: ["net/core/bpf_jit_harden"]), \
+                mock.patch.object(gate, "_append_events", lambda items: events.extend(items)), \
+                mock.patch.dict(gate._env_said, {"last": None}), \
+                mock.patch.dict(bpflsm._sealer, {"may_seal": gate.may_seal}):
+            with self.assertRaises(bpflsm.BpfError):
+                self.load(22)
+        self.assertNotIn(bpflsm.ANCHOR_PROG_SEALED, {k for (k, _a, _i) in self.sec.a})
+        (ev,) = events
+        self.assertEqual(ev["changed"], ["net/core/bpf_jit_harden"])
+        self.assertIn("no se sella", selfprotect.findings([ev])[0]["detail"])
+        with mock.patch.object(gate, "env_changed", lambda keeper=None: None), \
+                mock.patch.dict(bpflsm._sealer, {"may_seal": gate.may_seal}):
+            with self.assertRaises(bpflsm.BpfError):
+                self.load(22)                                         # sin arranque bueno con que comparar, tampoco
+        self.assertNotIn(bpflsm.ANCHOR_PROG_SEALED, {k for (k, _a, _i) in self.sec.a})
+
+    def test_the_environment_is_compared_with_the_last_good_start(self):
+        from arx.modules import gate
+        import tempfile
+        d = tempfile.mkdtemp()
+        env = {"net/core/bpf_jit_enable": "1", "lockdown": "none"}
+        now = dict(env)
+        with mock.patch.dict(os.environ, {"ARX_RUN_DIR": d}), mock.patch.object(gate, "bpf_env", lambda: dict(now)):
+            keeper = SimpleNamespace(sec=self.sec)
+            self.assertIsNone(gate.env_changed(keeper))
+            gate._anchor_ready(keeper)
+            self.assertEqual(gate.env_changed(keeper), [])
+            now["net/core/bpf_jit_enable"] = "0"
+            self.assertEqual(gate.env_changed(keeper), ["net/core/bpf_jit_enable"])
+
+    def test_while_sealed_it_is_said_again_and_doctor_fails(self):
+        from arx.modules import doctor
+        with self.assertRaises(bpflsm.BpfError):
+            self.load(22)
+        k = selfprotect.Keeper({})
+        k._sealed_say(now=10_000.0)
+        k._sealed_say(now=10_001.0)
+        k._sealed_say(now=10_000.0 + k.SEALED_SAY_S + 1)
+        ev = [e for e in k.events if e["action"] == "self_programs_sealed"]
+        self.assertEqual(len(ev), 2)
+        f = selfprotect.findings(ev[:1])[0]
+        self.assertEqual(f["sev"], "high")
+        self.assertIn("arx_self_cgf", f["detail"])
+        self.assertIn("congelar, matar o limitar a Arx por sus cgroups", f["detail"])
+        st = {"backend": {"kernel": True}, "programs_sealed": ["arx_self_cgf"]}
+        with mock.patch.object(doctor.config, "read_json", lambda *a, **kw: st):
+            got = doctor.check_gate_pin({})
+        self.assertEqual(got["status"], doctor.FAIL)
+        self.assertIn("arx_self_cgf", got["detail"])
 
     def test_without_the_gates_set_nothing_is_sealed(self):
         bpflsm.seal_with(None)
