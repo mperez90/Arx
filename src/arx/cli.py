@@ -512,9 +512,13 @@ def cmd_status(args: argparse.Namespace) -> int:
             from arx.modules import vitals
             try:   # 05-B R7: lo que el gate apartó sin decir nada (lo publica en su estado)
                 from arx.modules import gate
-                gate_silenced = gate.status().get("silenced")
+                gate_now = gate.status()
             except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
-                gate_silenced = None
+                gate_now = {}
+            gate_silenced = gate_now.get("silenced")
+            from arx.modules import ftguard
+            for line in ftguard.status_lines(gate_now):
+                print(line)
             # la memoria, leída ahora de su cgroup (ahogado, el guardián escribe tarde)
             print(tr("  guard health   {v}", v=vitals.summary(vitals.with_live_memory(watch.get("vitals")),
                                                               gate_silenced)))
@@ -640,9 +644,13 @@ def cmd_authorize(args: argparse.Namespace) -> int:
     # lo que vas a autorizar, antes de pedirte nada
     print(f"  [{item['sev']}] {printable(item['detail'])}")
     print(f"  → {printable(item['remediation'])}")
-    if not _authorized("decide", "authorize"):
+    lockout = bool(getattr(args, "accept_lockout", False))
+    if lockout:   # rc4 (puertas): bloquear la cuenta aunque pueda ser la última que puede entrar
+        print(tr("  ⚠ With --accept-lockout the account is locked even if nobody else can get in: then only your "
+                 "provider's console will."))
+    if not _authorized("decide", "authorize --accept-lockout" if lockout else "authorize"):
         return 1
-    item = response.authorize_pending(args.pending_id)
+    item = response.authorize_pending(args.pending_id, accept_lockout=lockout)
     print(tr("✓ Authorized: {detail}", detail=printable(item['detail'])))
     print(tr("  Remediation: {remediation}", remediation=printable(item['remediation'])))
     print(tr("  Executed:    {executed}", executed=printable(item.get('executed', '—'))))
@@ -1190,6 +1198,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true", help=tr("as JSON, for scripts"))
     p_auth = sub.add_parser("authorize", help=tr("view/approve pending Tier 2 actions"))
     p_auth.add_argument("pending_id", nargs="?", help=tr("id to authorize (no id: list pending)"))
+    p_auth.add_argument("--accept-lockout", action="store_true",
+                        help=tr("lock the account even if it could be the last one that can get in"))
     from arx.ai import cli as ai_cli  # 0.1.0 (fase 2): el operador IA
     ai_cli.register(sub)
     from arx.modules import config_cli, remote
@@ -1423,7 +1433,18 @@ def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
     return any(getattr(args, k, False) is True for k in ("json", "as_json", "indicators", "public"))
 
 
+def _streams_never_break() -> None:
+    """Un nombre de fichero que no es UTF-8 (un str con sustitutos) escrito en la terminal o en el journal no tumba al
+    que avisa: lo que no se puede codificar sale escapado (fsname.shown es lo que lo enseña bien)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _streams_never_break()
     from arx.modules import netguard
     netguard.install()   # revisión L4: ningún hilo de Arx se queda esperando a un resolutor DNS que no contesta
     p = build_parser()

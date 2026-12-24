@@ -1,7 +1,6 @@
 """Arx · response · tier2: lo que decide una persona: Tier 2, pendientes, autorizar, aceptar y olvidar (revisión 0.1.2, 05-B R4)."""
 from __future__ import annotations
 
-import glob
 import json
 import os
 import time
@@ -24,8 +23,9 @@ def restore_pending(item: dict) -> bool:
     return True
 
 
-def _execute_tier2(finding: dict) -> str:
-    """Ejecuta una remediación Tier 2 ya autorizada por el humano. Nunca antes."""
+def _execute_tier2(finding: dict, accept_lockout: bool = False) -> str:
+    """Ejecuta una remediación Tier 2 ya autorizada por el humano. Nunca antes. `accept_lockout`: esa persona aceptó
+    bloquear una cuenta aunque pueda ser la última que puede entrar (rc4, puertas)."""
     kind, target = finding.get("kind"), finding.get("target") or {}
     if not _base._is_linux_root():
         return tr("ready to run on the target (requires Linux + root)")
@@ -36,6 +36,8 @@ def _execute_tier2(finding: dict) -> str:
     if kind == "login_users" and target.get("user"):
         by = tr("you, with your authorization word")
         reason = accounts_lock._session_only_reason(str(target["user"]).partition("@")[0])
+        if accept_lockout and reason == "last_admin":
+            return identity.contain_identity(finding, by, accept_lockout=True)["summary"]
         if reason:  # root, de sistema o la última de administración: origen + esa sesión, la cuenta no se toca
             return identity.contain_session(finding, by, reason, config.load_config())["summary"]
         return identity.contain_identity(finding, by)["summary"]
@@ -67,7 +69,8 @@ def _execute_tier2(finding: dict) -> str:
     if kind == "file_caps_new" and target.get("path"):
         return quarantine._drop_caps(str(target["path"]))
     if kind == "uid0_account" and target.get("user"):
-        locked, msg = accounts_lock._lock_account(str(target["user"]), finding, allow_uid0=True)
+        locked, msg = accounts_lock._lock_account(str(target["user"]), finding, allow_uid0=True,
+                                                  **({"accept_lockout": True} if accept_lockout else {}))
         # comparte uid con root: cerrar por uid mataría todo lo de root
         return msg + (tr(". Its open sessions are NOT closed: they share a uid with root. Find "
                          "them with `who` and close them by hand") if locked else "")
@@ -441,12 +444,11 @@ def _arx_own_paths() -> set[str]:
     own = set((config.read_json(config.state_dir() / "self.json", {}) or {}).keys())
     own.update(integrity.own_artifacts())
     own.update(service._units())
-    for d in service.DROPIN_DIRS:
-        own.update(glob.glob(f"{d}/*"))
+    own.update(service.own_dropins_now())   # sus drop-ins (también los del gate): por lo que dicen, no por dónde están
     return own
 
 
-def authorize_pending(pid: str, fp: str | None = None) -> dict | None:
+def authorize_pending(pid: str, fp: str | None = None, accept_lockout: bool = False) -> dict | None:
     """Quita el pendiente de la cola, lo registra como autorizado y lo EJECUTA.
 
     La autorización la verifica el llamador (CLI pide la palabra; Telegram pedirá TOTP).
@@ -470,7 +472,7 @@ def authorize_pending(pid: str, fp: str | None = None) -> dict | None:
                              "boot": obstime._readings()[2]}
         _save_pending(pend)
     try:
-        return _authorized_run(pid, item)
+        return _authorized_run(pid, item, accept_lockout)
     except BaseException:
         with config.locked():   # falló a mitad: vuelve a la cola sin la marca (se puede autorizar otra vez)
             pend = _load_pending()
@@ -481,7 +483,7 @@ def authorize_pending(pid: str, fp: str | None = None) -> dict | None:
         raise
 
 
-def _authorized_run(pid: str, item: dict) -> dict:
+def _authorized_run(pid: str, item: dict, accept_lockout: bool = False) -> dict:
     _base.record({"kind": "tier2_authorized", "detail": item["detail"], "remediation": item["remediation"]})
     finding = {"kind": item.get("kind"), "target": item.get("target"), "fp_key": item.get("fp_key"),
                "detail": item.get("detail"), "sev": item.get("sev")}
@@ -495,7 +497,7 @@ def _authorized_run(pid: str, item: dict) -> dict:
         if item.get("ai_incident"):
             corpus.label(item["ai_incident"], "tp", by="authorize")
     else:
-        item["executed"] = _execute_tier2(finding)
+        item["executed"] = _execute_tier2(finding, accept_lockout)
     with config.locked():   # ejecutado: fuera de la cola
         _save_pending([p for p in _load_pending() if p.get("id") != pid])
     item.pop("executing", None)

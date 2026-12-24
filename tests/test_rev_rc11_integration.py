@@ -68,7 +68,7 @@ class ContainHandsToTheNetwork(ti.Base):
         response._save_blocks([_c2_block(), _c2_block("45.9.148.4", group="intrusion:other", fp="otherbbbbb")])
         with mock.patch.object(peers, "consider", consider), \
                 mock.patch.object(intrusion, "_evidence", lambda s, u=None: []), \
-                mock.patch.object(intrusion, "_can_log_in", lambda u: False), \
+                mock.patch.object(intrusion, "_can_log_in", lambda u, ips=None: False), \
                 mock.patch.object(response, "_load_pending", lambda: []), \
                 mock.patch.object(response, "_save_pending", lambda p: None):
             return intrusion.contain("test", {"signals": [], "ips": []}, {}, True)

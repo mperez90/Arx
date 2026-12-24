@@ -874,11 +874,51 @@ def learn_container_exec(items) -> None:
 # 0.1.2 · cobertura-red: los conjuntos que se aprenden (o se aceptan) de la cobertura de red, contenedores y web
 COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_clients", "ssh_out", "ssh_lateral",
                 "container_risky", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
-                "ssh_tunnels")
+                "ssh_tunnels", "sensor_busy", "egress_lasting", "egress_volume", "learned_odd")
+
+
+_seal_sig: list = [None]
+
+
+def refresh_door_seals(force: bool = False) -> bool:
+    """rc4 (puertas): los sellos que necesita doors (la marca del campo de contraseña de cada cuenta y cada línea de
+    /etc/group) al día con la base: lo que cambia se sella con su fecha (como primer sellado si la base ya estaba
+    sellada: no cuenta como puerta hasta que alguien lo acepte o pasen 7 días sin cambios ni incidentes)."""
+    from arx.modules import doors
+    sig = doors.seal_signature()
+    if not force and sig == _seal_sig[0]:
+        return False
+    marks, groups = doors.shadow_marks(), doors.group_lines()
+    changed = False
+    with config.locked("baseline"):
+        b = load()
+        if not b:
+            return False
+        learning = not b["meta"].get("sealed")
+        if marks:   # sin llave para las marcas no se toca lo sellado
+            changed = doors.refresh_seals(b, "shadow_marks", marks, learning=learning)
+        if groups:
+            changed = doors.refresh_seals(b, "group_seal", groups, learning=learning) or changed
+        if changed:
+            save(b)
+    _seal_sig[0] = sig
+    return changed
 
 
 def accept(key: str, item: str) -> bool:
     """Incorpora a la base un cambio legítimo (p. ej. instalaste nginx → 'tcp 80 all')."""
+    if key in COB_RED_SETS and " + " in item:   # un aviso con varios destinos de un mismo servicio (egress.grouped)
+        return all([accept(key, x) for x in item.split(" + ") if x])
+    if key in ("shadow_marks", "group_seal"):   # rc4 (puertas): la contraseña de una cuenta o un grupo, como están
+        from arx.modules import doors
+        items = doors.shadow_marks() if key == "shadow_marks" else doors.group_lines()
+        with config.locked("baseline"):
+            b = load()
+            if not b or not doors.accept_seal(b, key, item, items):
+                return False
+            b["meta"]["updated"] = _now()
+            save(b)
+        return True
     with config.locked("baseline"):
         b = load()
         if key == "integrity" and b and item.startswith("/"):  # B77: un fichero concreto
@@ -905,7 +945,7 @@ def accept(key: str, item: str) -> bool:
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
                    "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
                    "service_logins", "pkg_trust", "kernel_exempt", "suid_pairs", "root_unexplained", "secret_readers",
-                   *COB_RED_SETS) and b:
+                   "python_modules", *COB_RED_SETS) and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False
@@ -982,6 +1022,16 @@ def cobred_learning(base: dict, now=None) -> bool:
     return (_maturation_hwm(now) - since) <= timedelta(days=COBRED_LEARN_DAYS)
 
 
+def egress_learning(base: dict, now=None) -> bool:
+    """Lo mismo para los servicios y las unidades de usuario cuyas conexiones se empiezan a mirar: 7 días desde el primer
+    barrido que las mira (`meta.egress_since`) se aprende lo que ya hacían."""
+    since = _parse((base.get("meta") or {}).get("egress_since"))
+    if since is None:
+        return True
+    now = now or datetime.now(timezone.utc)
+    return (_maturation_hwm(now) - since) <= timedelta(days=COBRED_LEARN_DAYS)
+
+
 def close_cobred_window(by: str) -> int:
     """Cierra ya la ventana de aprendizaje de 0.1.2 (lab de campo, o un operador que no quiere esperar): lo aprendido
     hasta ahora se lista en el próximo barrido y desde ahí lo nuevo avisa. Lo pide una cuenta (cli)."""
@@ -993,8 +1043,9 @@ def close_cobred_window(by: str) -> int:
             print(tr("No baseline yet: nothing to close."))
             return 1
         past = datetime.now(timezone.utc) - timedelta(days=COBRED_LEARN_DAYS + 1)
-        b["meta"]["cobred_since"] = past.isoformat(timespec="seconds")
+        b["meta"]["cobred_since"] = b["meta"]["egress_since"] = past.isoformat(timespec="seconds")
         b["meta"].pop("cobred_listed", None)
+        b["meta"].pop("egress_listed", None)
         save(b)
     response.record({"kind": "cobred_window_closed", "detail": tr("learning window of the 0.1.2 coverage closed"),
                      "by": by})
@@ -1003,13 +1054,14 @@ def close_cobred_window(by: str) -> int:
     return 0
 
 
-def mark_cobred_since() -> None:
-    """La primera vez que corre la cobertura de 0.1.2 con esta base: empieza su ventana de aprendizaje."""
+def mark_cobred_since(key: str = "cobred_since") -> None:
+    """La primera vez que corre la cobertura de 0.1.2 con esta base: empieza su ventana de aprendizaje (`egress_since`, la
+    de los servicios y las unidades de usuario)."""
     with config.locked("baseline"):
         b = load()
-        if not b or (b.get("meta") or {}).get("cobred_since"):
+        if not b or (b.get("meta") or {}).get(key):
             return
-        b["meta"]["cobred_since"] = _now()
+        b["meta"][key] = _now()
         save(b)
 
 

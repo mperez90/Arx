@@ -364,7 +364,7 @@ class Helpers(unittest.TestCase):
         host)."""
         root = tempfile.mkdtemp(dir=_TMP)
         uppers = {}
-        for pid, fstype in (("40", "overlay"), ("41", "overlay"), ("42", "ext4")):
+        for pid, fstype in (("40", "overlay"), ("41", "overlay"), ("42", "ext4"), ("43", "overlay")):
             d = os.path.join(root, pid)
             os.makedirs(os.path.join(d, "root", "usr", "bin"))
             with open(os.path.join(d, "comm"), "w") as f:
@@ -378,6 +378,8 @@ class Helpers(unittest.TestCase):
             uppers[pid] = upper
             with open(os.path.join(d, "mountinfo"), "w") as f:
                 f.write(f"500 400 0:50 / / rw - {fstype} overlay rw,lowerdir=/l,upperdir={upper},workdir=/w\n")
+        with open(os.path.join(root, "43", "mountinfo"), "a") as f:            # con otro montaje en /usr/bin
+            f.write("501 500 0:51 / /usr/bin rw - tmpfs tmpfs rw\n")
         os.makedirs(os.path.join(uppers["41"], "usr", "bin"))
         open(os.path.join(uppers["41"], "usr", "bin", "runc"), "w").close()   # copiado arriba: lo cambiaron
         real = os.stat
@@ -388,7 +390,15 @@ class Helpers(unittest.TestCase):
                                    st.st_atime, st.st_mtime, st.st_ctime))
         with mock.patch.object(os, "stat", side_effect=as_root):
             got = {v["pid"]: (v["verified"], len(v["key"])) for v in kshield.inner_runtime_verdicts(root)}
-        self.assertEqual(got, {40: (True, 24), 41: (False, 24), 42: (False, 24)})
+            asked = {}
+
+            def moved(rootdir, name, start=None, whole=safepath.stat_as):
+                asked[rootdir] = asked.get(rootdir, 0) + 1
+                got_ = whole(rootdir, name, start)
+                return got_ and (got_[0], "/otro/runc") if asked[rootdir] > len(kshield.INNER_RUNTIMES) else got_
+            with mock.patch.object(safepath, "stat_as", moved):            # un enlace en el camino, desde que se encontró
+                self.assertEqual(kshield.inner_runtime_verdicts(root), [])
+        self.assertEqual(got, {40: (True, 24), 41: (False, 24), 42: (False, 24), 43: (False, 24)})
         sm = kshield.ShieldMaps.__new__(kshield.ShieldMaps)
         put = {}
         sm.set_exempt = put.update
@@ -762,6 +772,21 @@ class NestedAndFull(unittest.TestCase):
         self.assertIn("lineage.containers", f["target"]["missing"])
         self.assertEqual(f["target"]["full"], {"ctrs_full": 3})
         self.assertIn("contenedores 3", f["detail"])
+        self.assertNotIn("guion", f["detail"])
+        st["lineage_counters"] = {"scripts_full": 7}
+        kcover._state["shield_at"] = 0.0
+        with mock.patch.object(selfprotect, "ask_gate", return_value=st):
+            (f,) = kcover.shield_health(1e9)
+        self.assertIn("procesos de los que el núcleo no pudo apuntar su guion (mapa lleno): 7", f["detail"])
+        self.assertNotIn("retención 0", f["detail"])
+
+    def test_the_counters_of_the_lineage(self):
+        lin = kshield.Lineage.__new__(kshield.Lineage)
+        lin.lcnt_fd = 3
+        with mock.patch.object(b, "_elem", lambda *_a: struct.pack("<Q", 2)):
+            self.assertEqual(lin.counters(), dict.fromkeys(kshield.LCNT, 2))
+            lin.scripts = mock.Mock(lost=lambda: 5)
+            self.assertEqual(lin.counters()["scripts_full"], 5)
 
 
 class Pinned(unittest.TestCase):
@@ -1155,12 +1180,35 @@ class ThirdVerification(unittest.TestCase):
         os.symlink("/usr/local/bin/rke2", os.path.join(root, "70", "exe"))
         rt = "/var/lib/rancher/rke2/data/v1/bin/runc"
         from arx.modules import procid
+        from arx.modules import exeid
+        other = []
         with mock.patch.object(procid, "trusted_file", return_value=True), \
+                mock.patch.object(exeid, "another", lambda pid, path, proc: (pid, path, proc) in other), \
                 mock.patch.object(kshield, "_trusted_chain", side_effect=lambda p: p == rt):
             self.assertEqual(kshield.engine_owned([rt, "/opt/bin/runc"], proc=root), frozenset({rt}))
+            other.append((70, os.path.realpath("/usr/local/bin/rke2"), root))                   # corre otra cosa
+            self.assertEqual(kshield.engine_owned([rt], proc=root), frozenset())
+            other.clear()
             self.assertEqual(kshield.engine_owned(["/var/lib/rancher/k3s/data/x/bin/runc"], proc=root), frozenset())
         with mock.patch.object(procid, "trusted_file", return_value=None):
             self.assertEqual(kshield.engine_owned([rt], proc=root), frozenset())   # su motor no es de fiar
+
+    def test_a_self_clone_is_of_the_file_that_runs(self):
+        from arx.modules import exeid, procid
+        root = os.path.realpath(tempfile.mkdtemp(dir=_TMP))
+        for name in ("runc", "copia"):
+            with open(os.path.join(root, name), "wb") as f:
+                f.write(b"R" * 64)
+        os.makedirs(os.path.join(root, "9", "fd"))
+        os.symlink(os.path.join(root, "runc"), os.path.join(root, "9", "exe"))
+        os.symlink(os.path.join(root, "copia"), os.path.join(root, "9", "fd", "3"))
+        link = os.readlink
+        for what, there in ((exeid.SAME, True), (exeid.COPY, True), (exeid.OTHER, False), (exeid.UPDATED, False), (None, False)):
+            with mock.patch.object(procid, "trusted_file", return_value=True), \
+                    mock.patch.object(exeid, "of", lambda pid, path, proc, what=what: what), \
+                    mock.patch.object(kshield.os, "readlink",
+                                      side_effect=lambda p, *a, **k: "/memfd:x (deleted)" if "/fd/" in str(p) else link(p, *a, **k)):
+                self.assertEqual(kshield.self_clone_of(9, root) is not None, there, what)
 
     def test_a_runtime_learned_by_self_clone_survives_a_restart(self):
         sm = kshield.ShieldMaps.__new__(kshield.ShieldMaps)
