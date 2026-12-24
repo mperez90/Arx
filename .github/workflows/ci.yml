@@ -314,7 +314,7 @@ jobs:
       - name: Labs 0.1.2, lo que necesitan
         id: lab012
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        run: sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin >/dev/null
+        run: sudo apt-get update -qq && sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin yara >/dev/null
       - name: Lab 0.1.2, un resolutor que no contesta
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.lab012.outcome == 'success' }}
         run: sudo python3 lab/lim-varios/dns_lab.py "$PWD"
@@ -324,6 +324,9 @@ jobs:
       - name: Lab 0.1.2, lo que el gate sabe de las unidades de Arx
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: sudo python3 lab/lim-varios/gate_units_lab.py "$PWD"
+      - name: Lab 0.1.2, el hijo de yara (encerrado, con el yara de verdad)
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.lab012.outcome == 'success' }}
+        run: sudo python3 lab/lim-varios/yara_lab.py "$PWD"
       - name: Lab 0.1.2, Samba en x86
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |

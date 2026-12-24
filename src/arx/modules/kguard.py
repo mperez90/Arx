@@ -919,14 +919,15 @@ class Accounts:
         return tuple((p, statsig.settling_at(p)) for p in self.SOURCES)
 
     def slices(self) -> dict[int, int]:
-        """{uid: id del cgroup de su user-<uid>.slice} de las sesiones de ahora."""
+        """{uid: id del cgroup de su user-<uid>.slice} de las sesiones de ahora, desde la copia del árbol
+        (selfprotect._cg_entries): un montaje encima de user.slice no decide qué id va al núcleo."""
+        from arx.modules import selfprotect
         out = {}
         try:
-            with os.scandir(os.path.join(self.root, "user.slice")) as it:
-                for e in it:
-                    m = re.fullmatch(r"user-(\d+)\.slice", e.name)
-                    if m and e.is_dir(follow_symlinks=False):
-                        out[int(m.group(1))] = e.inode()
+            for name, isdir, ino in selfprotect._cg_entries(os.path.join(self.root, "user.slice")):
+                m = re.fullmatch(r"user-(\d+)\.slice", name)
+                if m and isdir:
+                    out[int(m.group(1))] = ino
         except OSError:
             pass
         return out

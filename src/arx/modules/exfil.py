@@ -75,8 +75,9 @@ _JUMP_RE = re.compile(rf"^\s*jump {CHAIN} # handle (\d+)", re.MULTILINE)
 
 def cgroup_ino(path: str) -> int | None:
     """El inodo (= id) del cgroup del servicio ahora; None si no está en marcha."""
-    try:
-        return os.stat(f"{CGROUP_ROOT}/{path}").st_ino
+    from arx.modules import selfprotect
+    try:   # desde la copia del árbol: un montaje encima no le da a la regla el id de otro cgroup
+        return selfprotect._cg_stat(f"{CGROUP_ROOT}/{path}").st_ino
     except OSError:
         return None
 

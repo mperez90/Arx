@@ -18,7 +18,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import vitals
+from arx.modules import turns, vitals
 
 PIECES = ("data", "files", "canaries", "authorship", "zones")   # y en este orden: lo que nadie espera, primero
 STUCK_S = 20.0       # un solo paso (una carpeta, una ruta) sin volver en esto
@@ -27,8 +27,9 @@ AGAIN_S = 300.0      # lo que dejó a un hilo esperando sin que se sepa su monta
 IDLE_S = 5.0         # sin nada pedido, cada cuánto se mira si toca el repaso entero
 
 
-class Superseded(Exception):
-    """Este hilo se quedó esperando y otro siguió con los repasos: lo que vea ya no vale."""
+class Superseded(BaseException):
+    """Este hilo se quedó esperando y otro siguió con los repasos: lo que vea ya no vale. No es un error de lo que estaba
+    mirando: quien recoge los de cada ruta (`except Exception`) no lo recoge, y el hilo acaba."""
 
 
 class Rounds:
@@ -48,6 +49,7 @@ class Rounds:
         self.piece: str | None = None            # lo que se está repasando…
         self.path: str | None = None             # …la ruta en la que va…
         self.beat_at = 0.0                       # …y desde cuándo
+        self.tops_at = 0.0                       # cuándo se miró por última vez que las raíces son las de antes
         self.first = threading.Event()           # el primer repaso, hecho
         self._first_left: set[str] = set()
         self.zones_new = False                   # hay zonas nuevas: el bucle pone al día el mapa del núcleo
@@ -110,6 +112,7 @@ class Rounds:
                 if not self.stopped:
                     self.stopped = True
                     self._say_less("rounds_stopped", path or piece)
+                turns.mark("rounds")          # ya está dicho, y por qué: su edad no es otro aviso
                 return False
             self.waiting.append(self.thread)
             self._say(piece, path, now)
@@ -145,7 +148,9 @@ class Rounds:
         except RuntimeError as e:             # sin hilos (TasksMax): el vigía lo intenta en el segundo siguiente
             self.thread = old if old is not None else t
             vitals.swallowed("gaterounds.Rounds._spawn", e)
+            turns.failed("rounds", e)
             return False
+        turns.essential("rounds", t)
         return True
 
     def _say(self, piece: str, path: str | None, now: float) -> None:
@@ -204,6 +209,7 @@ class Rounds:
         me = threading.current_thread()
         if me is self.thread:
             self.path, self.beat_at = (None if path is None else str(path)), time.monotonic()
+            turns.mark("rounds")              # un árbol grande lleva su tiempo: cada paso cuenta
         elif me in self.waiting:
             raise Superseded()
 
@@ -214,9 +220,10 @@ class Rounds:
             fds = [f for f in (self.wake_r, g.dirwatch_fd) if f >= 0]
             try:
                 ready = select.select(fds, [], [], 0.0 if self.asked else 0.5 if g.rewalk_due else IDLE_S)[0]
-            except (OSError, ValueError):   # el gate suelta sus grupos
+            except (OSError, ValueError) as e:   # el gate suelta sus grupos; si no es eso, deja de dar vueltas y se dice
                 if g.stop.wait(0.2):
                     return
+                turns.failed("rounds", e)
                 continue
             self.drain(self.wake_r)
             if g.dirwatch_fd >= 0 and g.dirwatch_fd in ready and not self._do("new", g._dirwatch_read):
@@ -227,8 +234,15 @@ class Rounds:
                 if piece in todo and self.held.get(piece, 0.0) <= time.monotonic() \
                         and not self._do(piece, self._round_of(piece)):
                     return
-            if self.held.get("zones", 0.0) <= time.monotonic() and g._walk_due() \
-                    and not self._do("zones", g._walk_dirs):
+            turns.mark("rounds")
+            now = time.monotonic()
+            if self.held.get("zones", 0.0) > now:
+                continue
+            if g.tops and now - self.tops_at >= IDLE_S:
+                self.tops_at = now
+                if not self._do("zones", g.look_at_tops):
+                    return
+            if g._walk_due() and not self._do("zones", g._walk_dirs):
                 return
 
     def _round_of(self, piece: str):
@@ -240,7 +254,7 @@ class Rounds:
         """Un repaso. False si, mientras tanto, otro hilo siguió por este (o el gate se va)."""
         from arx.modules import fusefence
         g, me = self.g, threading.current_thread()
-        zones, tops = g.zones, list(g.tops)
+        zones, tops = g.zones, g.top_ids
         self.path, self.beat_at, self.piece = None, time.monotonic(), piece
         fusefence.keep_out(self._where_not(piece))
         try:
@@ -253,7 +267,7 @@ class Rounds:
         if self.thread is not me or g.stop.is_set():
             return False
         self.piece = None
-        tell = g.zones is not zones or g.tops != tops
+        tell = g.zones is not zones or g.top_ids != tops
         if tell:
             self.zones_new = True
         if piece in self._first_left:
