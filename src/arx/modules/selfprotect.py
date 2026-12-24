@@ -28,6 +28,7 @@ import contextlib
 import copy
 import errno
 import hashlib
+import hmac
 import json
 import os
 import re
