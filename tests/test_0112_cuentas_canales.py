@@ -64,7 +64,7 @@ class _Base(unittest.TestCase):
         ok, why, self.secrets["mperez"], _ = accounts.init_superadmin("mperez", "M", KEY)
         self.assertTrue(ok, why)
         self.assertIsNone(accounts.check_code("mperez", self.code("mperez"), self.now))
-        self.cfg = {**config.load_config(), "notify": {"telegram_interactive": True, "telegram_chat_id": "1"}}
+        self.cfg = {**(config.load_config_disk() or {}), "notify": {"telegram_interactive": True, "telegram_chat_id": "1"}}
         config.save_config(self.cfg)
         config.save_secrets({**config.load_secrets(), "telegram_bot_token": "x"})
 

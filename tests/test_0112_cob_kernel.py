@@ -715,10 +715,17 @@ class LoginRecords(unittest.TestCase):
                'auid=1000 tty=(none) old-ses=4294967295 ses=3 res=1']
         forged = ['type=LOGIN msg=audit(1700000000.2:6): pid=999999902 uid=33 old-auid=4294967295 auid=0 '
                   'tty=(none) old-ses=4294967295 ses=9 res=1']
+        from arx.modules import containers, exeid
         with mock.patch.object(kcover.os, "readlink", lambda p: "/usr/sbin/sshd" if "999999901" in p
                                else "/usr/sbin/php-fpm8.2"):
-            got = kcover.login_records([pam, forged])
-        self.assertEqual([(f["kind"], f["sev"], f["target"]["loginuid"]) for f in got], [("self_tamper", "med", 0)])
+            with mock.patch.object(exeid, "another", return_value=False):
+                got = kcover.login_records([pam, forged])
+            self.assertEqual([(f["kind"], f["sev"], f["target"]["loginuid"]) for f in got], [("self_tamper", "med", 0)])
+            # corre otro fichero que el sshd de aquí: en un contenedor es el suyo; fuera, no es un inicio de sesión
+            with mock.patch.object(exeid, "another", lambda pid, path: (pid, path) == (999999901, "/usr/sbin/sshd")):
+                for box, n in (({"id": "x"}, 0), (None, 1)):
+                    with mock.patch.object(containers, "of_process", return_value=box):
+                        self.assertEqual(len(kcover.login_records([pam])), n)
         # O-N4: Teleport, xinetd o Webmin (un script de perl: por su comm) abren sesiones con pam_loginuid
         webmin = ['type=LOGIN msg=audit(1700000000.3:7): pid=999999903 uid=0 old-auid=4294967295 auid=1000 '
                   'tty=(none) old-ses=4294967295 ses=11 comm="miniserv.pl" res=1']
@@ -1017,7 +1024,7 @@ class KernelPrograms(unittest.TestCase):
         self.assertFalse(kguard.should_stop({**ev, "class": "unknown"}))
         # un servicio: solo si lo negó el núcleo o su programa no es de un paquete o es temporal (bloque 11)
         blk = {"hook": "blk", "pid": 9, "loginuid": None, "denied": False, "class": "service"}
-        with mock.patch.object(kguard, "_packaged", lambda exe: exe == "/usr/bin/dd" or None):
+        with mock.patch.object(kguard, "_packaged", lambda exe, *_a: exe == "/usr/bin/dd" or None):
             self.assertFalse(kguard.should_stop({**blk, "exe": "/usr/bin/dd"}))
         self.assertTrue(kguard.should_stop({**blk, "exe": "/tmp/.x/wiper"}))
         self.assertFalse(kguard.should_stop({**blk, "exe": "/tmp/.x/wiper", "mode": "nolu"}))   # bloque 10
@@ -1342,8 +1349,9 @@ class IoUring(unittest.TestCase):
         os.makedirs(os.path.join(p.root, "51", "fd"))
         os.symlink("anon_inode:[io_uring]", os.path.join(p.root, "51", "fd", "4"))
         kcover._state["uring_seen"].clear()
-        from arx.modules import provenance
-        with mock.patch.object(provenance, "package_of", lambda exe: "mariadb-server" if "mariadb" in exe else None):
+        from arx.modules import exeid, provenance
+        with mock.patch.object(provenance, "package_of", lambda exe: "mariadb-server" if "mariadb" in exe else None), \
+                mock.patch.object(exeid, "another", lambda *_a: False):       # el /proc es simulado: no hay programa que mirar
             got = kcover.io_uring_scan(proc=p.root, budget_s=5)
         self.assertEqual([(f["kind"], f["target"]["exe"]) for f in got], [("io_uring_use", "/opt/x/agent")])
         self.assertTrue((kcover._load().get("io_uring") or {}).get("users") is not None)

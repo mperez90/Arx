@@ -28,7 +28,9 @@ cuando aparece un montaje así (`findings`).
 """
 from __future__ import annotations
 
+import errno
 import os
+import stat as _stat
 import sys
 import threading
 import time
@@ -208,7 +210,6 @@ def resolve_mount(path: str) -> dict | None:
     """El montaje en el que acaba de verdad `path`, siguiendo a mano sus enlaces (también un enlace mágico de /proc,
     cuyo texto da el núcleo sin tocar el destino) y sin mirar nunca dentro de un FUSE: en cuanto un prefijo es un
     montaje FUSE, ese es."""
-    import stat as _stat
     if not isinstance(path, str) or not path.startswith("/"):
         return None
     if _magic(path):
@@ -402,7 +403,6 @@ def _no(why: str):
 
 
 def _errwhy(e: OSError) -> str:
-    import errno
     return "missing" if e.errno in (errno.ENOENT, errno.ENOTDIR) else "error"
 
 
@@ -425,7 +425,6 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
         return _no("bad")
     if not o_path:   # fuera de Linux no hay FUSE de usuarios que mirar
         try:
-            import stat as _stat
             st = os.stat(path, follow_symlinks=follow)
             if _stat.S_ISREG(st.st_mode) and _kernel_guarded(st):
                 return _no("guarded")
@@ -441,63 +440,99 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
             return _no(_errwhy(e))
         return _reopen(pfd, flags, pid)
     top, pid, rest = _inside(path) or ("/", None, path)
-    parts = [x for x in rest.split("/") if x]
+    got = resolve(top, rest.rstrip("/"), pid=pid, follow=follow)
+    return None if got is None else _reopen(got[0], flags, pid)
+
+
+def resolve(top: str, name: str, start: str | None = None, pid: int | None = None, follow: bool = True):
+    """`name` como lo resuelve un proceso cuya raíz es la carpeta `top` (la suya, `pid`), desde `start` si es relativa:
+    (descriptor O_PATH, que cierra quien llama; stat; sus tramos de verdad dentro de `top`, None si se partió de
+    `start`). None si no está, no se puede mirar o lo sirve un FUSE que no es de fiar (last_why).
+
+    Tramo a tramo, por descriptores, como el núcleo: un enlace absoluto empieza en `top` y un «..» no sale de ella; y
+    el montaje de cada tramo se mira antes de preguntar nada en él."""
+    flags = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+    _why.v, root, here = None, None, None
     try:
-        dfd = os.open(top, o_path | os.O_DIRECTORY | cloexec)   # (la raíz de otro proceso: sin preguntar a nadie)
-    except OSError as e:
-        return _no("error" if pid is None else _errwhy(e))
-    links = depth = 0
-    try:
+        root = os.open(top, flags)
+        relative = start is not None and not name.startswith("/")
+        here = os.open(start, flags) if relative else os.dup(root)
+        real: list[str] | None = None if relative else []
+        if fd_risky(root, pid) or (relative and fd_risky(here, pid)):
+            return _no("risky")       # buscar un nombre dentro de una carpeta ya es preguntar a su demonio
+        parts, links = name.split("/"), 0
         while True:
             if not parts:
-                return _reopen(os.dup(dfd), flags, pid)
-            name = parts.pop(0)
-            if name in ("", ".") or (name == ".." and not depth):
+                st, fd, here = os.fstat(here), here, None
+                return fd, st, real
+            part = parts.pop(0)
+            if part in ("", ".") or (part == ".." and _same_dir(here, root)):
                 continue
-            if fd_risky(dfd, pid):
-                return _no("risky")   # buscar un nombre dentro de este directorio ya es preguntar a su demonio
-            _step(dfd, pid)
-            try:
-                pfd = os.open(name, o_path | getattr(os, "O_NOFOLLOW", 0) | cloexec, dir_fd=dfd)
-            except OSError as e:
-                return _no(_errwhy(e))
-            if fd_risky(pfd, pid):   # cruzó a un montaje que no es de fiar: ni su fstat
-                os.close(pfd)
-                return _no("risky")
-            _step(pfd, pid)
-            try:
-                st = os.fstat(pfd)
-            except OSError as e:
-                os.close(pfd)
-                return _no(_errwhy(e))
-            import stat as _stat
-            if _stat.S_ISLNK(st.st_mode):
-                try:
-                    target = os.readlink("", dir_fd=pfd)
-                except OSError:
-                    target = None
-                os.close(pfd)
+            _step(here, pid)
+            fd, st, to = _look(part, here, pid)
+            if to is not None:
                 links += 1
-                if target is None or links > MAX_LINKS or (not parts and not follow):
+                if not to or links > MAX_LINKS or (not parts and not follow):
                     return _no("link")
-                parts = [x for x in target.split("/") if x] + parts
-                if target.startswith("/"):
-                    again = os.open(top, o_path | os.O_DIRECTORY | cloexec)
-                    os.close(dfd)
-                    dfd, depth = again, 0
+                parts = to.split("/") + parts
+                if to.startswith("/"):
+                    os.close(here)
+                    here, real = None, []
+                    here = os.dup(root)
                 continue
-            if parts and not _stat.S_ISDIR(st.st_mode):
-                os.close(pfd)
-                return _no("missing")
-            os.close(dfd)
-            dfd, depth = pfd, depth + (-1 if name == ".." else 1)
+            if real is not None:
+                real = real[:-1] if part == ".." else [*real, part]
+            if not _stat.S_ISDIR(st.st_mode):
+                if not parts:
+                    return fd, st, real
+                if fd is not None:
+                    os.close(fd)
+                return _no("missing")   # «fichero/…»
+            os.close(here)
+            here = fd
+    except _Served:
+        return _no("risky")
     except OSError as e:
         return _no(_errwhy(e))
+    except ValueError:
+        return _no("bad")
     finally:
-        try:
-            os.close(dfd)
-        except OSError:
-            pass
+        for fd in (root, here):
+            if fd is not None:
+                os.close(fd)
+
+
+class _Served(Exception):
+    """Lo sirve un FUSE que no es de fiar: no se le pregunta."""
+
+
+def _same_dir(a: int, b: int) -> bool:
+    x, y = os.fstat(a), os.fstat(b)
+    return (x.st_dev, x.st_ino) == (y.st_dev, y.st_ino)
+
+
+def _look(name: str, dfd: int, pid: int | None):
+    """(descriptor O_PATH o None, stat, a dónde apunta si es un enlace) de lo que hay en esa carpeta, sin seguirlo."""
+    extra = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not getattr(os, "O_PATH", 0):
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if _stat.S_ISLNK(st.st_mode):
+            return None, st, os.readlink(name, dir_fd=dfd)
+        return os.open(name, os.O_RDONLY | extra, dir_fd=dfd) if _stat.S_ISDIR(st.st_mode) else None, st, None
+    fd = os.open(name, os.O_PATH | extra, dir_fd=dfd)
+    keep = False
+    try:
+        if fd_risky(fd, pid):   # cruzó a un montaje que no es de fiar: ni su fstat
+            raise _Served
+        _step(fd, pid)
+        st = os.fstat(fd)
+        if _stat.S_ISLNK(st.st_mode):
+            return None, st, os.readlink("", dir_fd=fd)
+        keep = True
+        return fd, st, None
+    finally:
+        if not keep:
+            os.close(fd)
 
 
 def _kernel_guarded(st) -> bool:
@@ -513,7 +548,6 @@ def _kernel_guarded(st) -> bool:
 def _reopen(pfd: int, flags: int, pid: int | None) -> int | None:
     """De un O_PATH (cuyo montaje se mira primero) a un descriptor con `flags`. Cierra `pfd`. Para leer, solo un fichero
     regular o un directorio (abrir un dispositivo ya tiene efecto: /dev/watchdog)."""
-    import stat as _stat
     try:
         if fd_risky(pfd, pid):
             return _no("risky")
@@ -551,30 +585,23 @@ def safe_stat(path: str, follow: bool = True) -> os.stat_result | None:
         os.close(fd)
 
 
-def may_exist(path: str) -> bool:
-    """Como `os.path.exists`, sin preguntar a un FUSE que no es de fiar: de lo que sirve, no se sabe (True)."""
-    return safe_stat(path) is not None or last_why() == "risky"
-
-
 def proc_stat(path: str) -> os.stat_result:
     """Como `os.stat`, de algo de otro proceso (/proc/<pid>/exe, root, map_files/…, o un fichero de su raíz): lo que
     sirve el FUSE de una cuenta no se pregunta, y es un OSError como cualquier otro que no se puede leer."""
     st = safe_stat(path.rstrip("/"))
     if st is None:
-        import errno
         code = errno.ENOENT if last_why() == "missing" else errno.EACCES
         raise OSError(code, os.strerror(code), path)
     return st
 
 
 def proc_open(path: str):
-    """Como `open(path, "rb", buffering=0)`, igual que `proc_stat`."""
+    """Como `open(path, "rb")`, igual que `proc_stat`."""
     fd = safe_open(path)
     if fd is None:
-        import errno
         code = errno.ENOENT if last_why() == "missing" else errno.EACCES
         raise OSError(code, os.strerror(code), path)
-    return os.fdopen(fd, "rb", buffering=0)
+    return os.fdopen(fd, "rb")
 
 
 def is_one_of(path: str, ids) -> bool:

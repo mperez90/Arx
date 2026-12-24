@@ -16,13 +16,13 @@ sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "
 
 from test_0112_gaterelay import ByteVM  # noqa: E402
 
-from arx.modules import bpflsm, kcover, kshield, readerlog, secretreads, selfprotect  # noqa: E402
+from arx.modules import bpflsm, execscript, kcover, kshield, readerlog, secretreads, selfprotect  # noqa: E402
 
 EXE = struct.pack("<QII", 777, 0xfe00001, 4242) + struct.pack("<Q", 1_700_000_000)
 OFF = {"open": 9, "f_inode": 8, "i_ino": 16, "i_sb": 24, "s_dev": 32, "mm": 40, "exe_file": 48, "arg_start": 56,
        "group_leader": 64, "start": 72, "real_parent": 80, "tgid": 88, "ctime_sec": 96, "ctime_nsec": 104,
        "ctime_nsec_w": 4}
-MAPS = {"files": 3, "protect": 4, "log": 5, "ring": 6}
+MAPS = {"files": 3, "protect": 4, "log": 5, "ring": 6, "scripts": 7}
 PID, INO, DEV = 4242, 123456, 0xfe00001
 
 
@@ -65,25 +65,31 @@ class OpenVM(ByteVM):
         return got
 
 
-def opened(log=None, role=None, listed=True, above=4, mm=True, ring=True, raced=None, off=OFF):
-    """(lo que dice el programa, el registro, veces que despertó) de una apertura de un proceso con `above` encima."""
+def opened(log=None, role=None, listed=True, above=4, mm=True, ring=True, raced=None, off=OFF, asked=0,
+           said=None):
+    """(lo que dice el programa, el registro, veces que despertó) de una apertura de un proceso con `above` encima. `said`: el
+    guion apuntado de cada uno ({cuántos por encima: lo que se apuntó}), si se lleva la cuenta."""
     file, inode, sb, exe, exe_inode, lead = (0x3000 + 0x100 * i for i in range(6))
     tasks = [0x5000 + 0x100 * i for i in range(6)]
     tables = {"files": {struct.pack("<QQ", INO, DEV): struct.pack("<I", 1)} if listed else {},
-              "protect": {struct.pack("<I", PID): struct.pack("<I", role)} if role else {}, "log": dict(log or {})}
-    vm = OpenVM(MAPS, tables, {"files": 16, "protect": 4, "log": readerlog.KEY}, PID, task=tasks)
+              "protect": {struct.pack("<I", PID): struct.pack("<I", role)} if role else {}, "log": dict(log or {}),
+              "scripts": {struct.pack("<I", PID - i): struct.pack("<Q", 777_000 + i) + t for i, t in (said or {}).items()}}
+    vm = OpenVM(MAPS, tables, {"files": 16, "protect": 4, "log": readerlog.KEY, "scripts": 4}, PID, task=tasks)
     vm.raced = raced
     ino, dev, nsec, sec = struct.unpack("<QIIQ", EXE)
     puts = [(0x1000, 8, file), (file + 8, 8, inode), (inode + 16, 8, INO), (inode + 24, 8, sb), (sb + 32, 4, DEV),
             (exe + 8, 8, exe_inode), (exe_inode + 16, 8, ino), (exe_inode + 24, 8, sb), (exe_inode + 96, 8, sec),
-            (exe_inode + 104, 4, nsec), (tasks[0] + 64, 8, lead), (lead + 72, 8, 777_000)]
+            (exe_inode + 104, 4, nsec | asked), (tasks[0] + 64, 8, lead), (lead + 72, 8, 777_000),
+            (lead + 88, 4, PID)]
     for i, t in enumerate(tasks[:above + 1]):
         m = 0x8000 + 0x100 * i
         puts += [(t + 40, 8, m if mm else 0), (m + 48, 8, exe), (m + 56, 8, 1000 * (i + 1)), (t + 88, 4, PID - i),
                  (t + 80, 8, tasks[i + 1] if i < above else 0)]
+        if i:                                                      # el líder de cada uno de los de encima es él mismo
+            puts += [(t + 64, 8, t), (t + 72, 8, 777_000 + i)]
     for at, size, v in puts:
         vm.put(at, size, v)
-    code = readerlog.program(off, 3, 4, 5, 6 if ring else None)
+    code = readerlog.program(off, 3, 4, 5, 6 if ring else None, None if said is None else 7)
     return vm.run(code, 0x1000), tables["log"], getattr(vm, "woken", 0)
 
 
@@ -98,7 +104,33 @@ class WhatTheKernelNotes(unittest.TestCase):
         self.assertEqual((got, woken), ("allow", 1))                 # nunca niega: lo hacen los otros programas
         self.assertEqual(self.one(log), {
             "pid": PID, "exe": EXE, "class": 1, "args": 1000, "ino": INO, "n": 1, "ktime": 99, "birth": 777_000,
-            "uid": 1003, "comm": "copia", "above": [(PID - i, 1000 * (i + 1)) for i in range(1, 5)]})
+            "uid": 1003, "comm": "copia", "script": None, "above": [(PID - i, 1000 * (i + 1), None) for i in range(1, 5)]})
+
+    def test_the_script_each_one_runs(self):
+        """El suyo y el de cada uno de los de encima, cada cual en su sitio."""
+        def noted(i):
+            return struct.pack("<QIIQIIQ", 100 + i, 9, 0, 1700, i, 0, 50 + i)
+        got, log, _w = opened(said={0: noted(0), 2: noted(2), 4: noted(4)})
+        rec = self.one(log)
+        self.assertEqual((got, rec["script"]), ("allow", execscript.told(noted(0))))
+        self.assertEqual([a[2] for a in rec["above"]], [None, execscript.told(noted(2)), None, execscript.told(noted(4))])
+        self.assertEqual([a[:2] for a in rec["above"]], [(PID - i, 1000 * (i + 1)) for i in range(1, 5)])
+        rec = self.one(opened(said={1: noted(1)})[1])
+        self.assertEqual((rec["script"], rec["above"][0][2]["gen"]), (None, 1))
+
+    def test_the_ctime_is_the_one_stat_gives(self):
+        """Desde Linux 6.13, el bit de arriba de los nanosegundos dice que alguien preguntó por el ctime: no es de él."""
+        _got, log, _w = opened(asked=1 << 31)
+        self.assertEqual(self.one(log)["exe"], EXE)
+        for width in (4, 8):
+            vm = ByteVM({}, {}, {}, PID)
+            for at, size, v in ((0x2000 + 16, 8, 7), (0x2000 + 24, 8, 0x2800), (0x2800 + 32, 4, 9), (0x2000 + 96, 8, 1700),
+                                (0x2000 + 104, 4, 555 | (1 << 31 if width == 4 else 0))):
+                vm.put(at, size, v)
+            vm.run(bpflsm.assemble([bpflsm.mov_reg(6, 1), *kshield.inode_key({**OFF, "ctime_nsec_w": width}, 6, -24, "x"),
+                                    "x", bpflsm.mov_imm(0, 0), bpflsm.exit_()]), 0x2000)
+            self.assertEqual([vm.get(0x7FFF0000 - 24 + i, n) for i, n in ((0, 8), (8, 4), (12, 4), (16, 8))],
+                             [7, 9, 555, 1700], width)
 
     def test_again_is_counted_and_does_not_wake(self):
         _got, log, _w = opened()
@@ -118,10 +150,10 @@ class WhatTheKernelNotes(unittest.TestCase):
 
     def test_what_is_missing_is_left_out(self):
         got, log, _w = opened(above=1)
-        self.assertEqual((got, self.one(log)["above"]), ("allow", [(PID - 1, 2000)]))
+        self.assertEqual((got, self.one(log)["above"]), ("allow", [(PID - 1, 2000, None)]))
         got, log, _w = opened(mm=False)
         r = self.one(log)
-        self.assertEqual((got, r["exe"], r["args"], r["above"][0]), ("allow", b"\0" * 24, 0, (PID - 1, 0)))
+        self.assertEqual((got, r["exe"], r["args"], r["above"][0]), ("allow", b"\0" * 24, 0, (PID - 1, 0, None)))
         got, log, woken = opened(ring=False)
         self.assertEqual((got, len(log), woken), ("allow", 1, 0))
 
@@ -186,7 +218,7 @@ class TheLogOfTheGate(unittest.TestCase):
 def keeper(**k):
     out = selfprotect.Keeper.__new__(selfprotect.Keeper)
     out.lock, out.rl, out.rl_why, out.sg, out.sec, out.mg, out.lin = threading.Lock(), None, None, None, None, None, None
-    out.totp_inode = None
+    out.totp_inode, out.retry = None, {"readers": selfprotect.Backoff()}
     for name, v in k.items():
         setattr(out, name, v)
     return out
@@ -214,7 +246,7 @@ class Log:
 class TheGateLooks(unittest.TestCase):
     def setUp(self):
         self.looked = []
-        p = mock.patch.object(secretreads, "look", lambda r: self.looked.append(r["pid"]) or {
+        p = mock.patch.object(secretreads, "look", lambda r, scripts=None: self.looked.append(r["pid"]) or {
             "exe": f"/usr/bin/p{r['pid']}", "kexe": r["exe"].hex()})
         p.start()
         self.addCleanup(p.stop)
@@ -338,9 +370,9 @@ class TheGateLooks(unittest.TestCase):
             self.assertEqual(k._key_names, {60: "node.key", 62: "logchain.key", 61: "node.key"})
             for i in range(200, 200 + selfprotect.KEY_NAMES + 5):
                 now["logchain.key"] = i
-                k._files_changed()
+                k._files_changed()                     # la que no cambia no se olvida
+                self.assertEqual({k._key_names.get(x) for x in now.values()}, set(now))
         self.assertEqual(len(k._key_names), selfprotect.KEY_NAMES)
-        self.assertEqual({k._key_names.get(i) for i in now.values()}, set(now))     # la que no cambia no se olvida
         k.rl = Log(rec(70, cls=readerlog.OWN_KEY))
         k._key_names = {INO: "logchain.key"}
         out = k._who_tried([{"sender": 70, "sig": 253, "n": 2, "target": INO, "uid": 0}])
@@ -350,7 +382,7 @@ class TheGateLooks(unittest.TestCase):
     def test_in_front_again_when_any_of_the_refusing_programs_is_another(self):
         numbers = {7: 70, 8: 80, 9: 90}
         sg = mock.Mock(fds=[7], arxfiles={})
-        k = keeper(rl=mock.Mock(ring_fd=None), rl_of=sg, sg=sg,
+        k = keeper(rl=mock.Mock(ring_fd=None, scripts=None), rl_of=sg, sg=sg,
                    sec=mock.Mock(files=set(), fds={bpflsm.SEC_LINKS[0]: 8}), totp_inode=None, rl_thread=None)
         said = []
         k.rl.attach = lambda on: said.append(on)

@@ -204,7 +204,6 @@ def drain() -> list[dict]:
 
 
 # ── quién fue ────────────────────────────────────────────────────────────────
-_SERVICE_RE = re.compile(r"(?:^|/)([A-Za-z0-9@_.:\\-]{1,200}\.service)$")
 _SESSION_RE = re.compile(r"^user\.slice/user-(\d+)\.slice$")
 
 
@@ -236,11 +235,15 @@ def principal(ev: dict, cgroup: str | None = None, image_of=None) -> tuple[str, 
         pod = containers.pod_of(cg)   # revisión O13: un pod con hostNetwork no es «uid:root»
         if pod:
             return f"pod:{pod}", f"Kubernetes pod {pod} (host network)"
-        m = _SERVICE_RE.search(cg)
-        if m and m.group(1) in ("cron.service", "crond.service", "atd.service"):
+        from arx.modules import egress
+        at = egress.place(cg)
+        if at.kind == "user-unit":   # `systemctl --user`: la unidad y su nombre los pone la cuenta; quien habla es ella
+            owner = _name(at.uid) or at.uid
+            return f"user-unit:{owner}/{egress.stable(at.unit)}", f"user service {at.unit} of {owner}"
+        if at.kind == "unit" and at.unit in ("cron.service", "crond.service", "atd.service"):
             return f"cron:{user or uid}", f"scheduled job of {user or uid}"
-        if m:
-            return f"unit:{m.group(1)}", f"service {m.group(1)}"
+        if at.kind == "unit":
+            return f"unit:{egress.stable(at.unit)}", f"service {at.unit}"
         if _SESSION_RE.match(cg):
             return f"session:{user or uid}", f"login session of {user or uid}"
     return f"uid:{user or uid}", f"account {user or uid}"

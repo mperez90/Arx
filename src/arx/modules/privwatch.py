@@ -1369,7 +1369,7 @@ def memory_sev(loginuid: int | None, exe: str | None, pid: int | None = None) ->
     if cls == "nonadmin":
         return "high"
     from arx.modules import kguard
-    return "crit" if kguard.temp_exe(exe) or kguard._packaged(exe) is False else "high"
+    return "crit" if kguard.temp_exe(exe) or kguard._packaged(exe, pid) is False else "high"
 
 
 def on_ptrace(victim: int, tracer: int) -> dict | None:

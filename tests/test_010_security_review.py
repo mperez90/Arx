@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import containers, execwatch, guard, response, sensors  # noqa: E402
+from arx.modules import born, containers, execwatch, guard, response, sensors  # noqa: E402
 from _system_fake import system_binaries  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
@@ -88,7 +88,7 @@ class MinerWords(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
         self.verified = {"/usr/bin/grep"}
-        for p in (mock.patch.object(sensors, "_verified_exe", lambda exe, now: exe in self.verified),
+        for p in (mock.patch.object(sensors, "_verified_exe", lambda exe, now, *_who: exe in self.verified),
                   mock.patch.object(response, "_is_own_process", lambda pid: False),
                   mock.patch.object(sensors, "_cpu_seen", {}),
                   mock.patch.object(execwatch, "_stat", lambda pid: None)):
@@ -225,6 +225,7 @@ class Volumes(unittest.TestCase):
         self.ps(100, "/usr/bin/node", ppid=1, nspid="100 1")
         self.ps(103, "/data/y")
         with mock.patch.object(execwatch, "_ctr_events", execwatch.collections.deque(maxlen=8)), \
+                mock.patch.dict(born._alive), mock.patch.dict(born._state), \
                 mock.patch.object(execwatch, "_ctr_budget", {"t": 0.0, "n": 0}), \
                 mock.patch.object(execwatch, "_read", lambda path, limit=4096: sensors._read_text(path)), \
                 mock.patch.object(execwatch, "_stat", lambda pid: sensors._stat_of(self.proc, str(pid))), \

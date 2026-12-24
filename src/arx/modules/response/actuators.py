@@ -240,11 +240,12 @@ def _strong_harm(finding: dict) -> bool:
     return any(str(h) in strong for h in finding.get("harm") or [])
 
 
-def _packaged(exe: str) -> bool:
-    """¿Lo trae un paquete instalado? (Ante la duda, sí: no suspender lo que podría ser del sistema.)"""
+def _packaged(exe: str, pid: int | None = None) -> bool:
+    """¿Lo trae un paquete instalado? Con el pid, lo que corre ese proceso. (Ante la duda, sí: no suspender lo que podría
+    ser del sistema.)"""
     try:
-        from arx.modules import provenance
-        return provenance.package_of(exe) is not None
+        from arx.modules import exeid
+        return exeid.package(pid, exe) is not None
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("response._packaged", _err)
         return True

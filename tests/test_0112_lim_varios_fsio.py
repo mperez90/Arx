@@ -25,7 +25,7 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import fsworker, fusefence  # noqa: E402
+from arx.modules import fsworker, fusefence, safepath  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 RAW = {"open", "io.open", "os.open", "os.stat", "os.lstat", "os.listdir", "os.scandir", "os.walk", "os.access",
@@ -128,7 +128,9 @@ def _text(node) -> str:
 MAY_FOLLOW = {
     ("modules/fusefence.py", "stat_proc_exe"): "O_PATH (no pregunta); el os.stat, solo donde no existe O_PATH",
     ("modules/fusefence.py", "safe_open"): "es quien mira: O_PATH y el montaje antes; el os.stat, sin O_PATH",
+    ("modules/fusefence.py", "resolve"): "la raíz y la carpeta de donde se parte, con O_PATH, y su montaje antes que nada",
     ("modules/fusefence.py", "safe_stat"): "por safe_open; el os.stat, solo donde no existe O_PATH",
+    ("modules/exeid.py", "_shipped"): "O_PATH, y de ahí solo su montaje: no pregunta",
     ("modules/safepath.py", "open_in_root"): "la raíz, con O_PATH; quien la pasa la miró antes (_foreign_fuse)",
 }
 BUILTIN = {m for t in (list, dict, set, str) for m in dir(t)}     # x.append(…) no es el append de ningún módulo
@@ -222,22 +224,36 @@ def magic_calls(trees: dict[str, ast.AST]) -> list[tuple[str, str, int, str]]:
             if m and not (call in LINK_ONLY and "/" not in m.group(2) and (m.group(1) != "root" or not m.group(2))):
                 return True
         return False
+    def param(fn, env, arg) -> int | None:
+        """El número del parámetro de `fn` que se pasa tal cual, sin cambiarlo."""
+        params = [a.arg for a in fn.args.args]
+        if not isinstance(arg, ast.Name) or arg.id not in params or env.get(arg.id):
+            return None
+        return params.index(arg.id) - (params[:1] == ["self"])
+
+    def reached(n):
+        name = (_name(n.func) or "").rsplit(".", 1)[-1]
+        return [(n.args[i], call, where) for i, call, *where in (() if name in BUILTIN else sinks.get(name, ()))
+                if 0 <= i < len(n.args)]
     bad = []
     for rel, fn, env, n in calls:
         call = follows(n)
-        if call is None or not n.args:
-            continue
-        params = [a.arg for a in fn.args.args]
-        if isinstance(n.args[0], ast.Name) and n.args[0].id in params and not env.get(n.args[0].id):
-            i = params.index(n.args[0].id) - (params[:1] == ["self"])
-            sinks.setdefault(fn.name, []).append((i, call, rel, fn.name))
-        if magic(n.args[0], env, call):
-            bad.append((rel, fn.name, n.lineno, call))
+        if call is not None and n.args:
+            if (i := param(fn, env, n.args[0])) is not None:
+                sinks.setdefault(fn.name, set()).add((i, call, rel, fn.name))
+            if magic(n.args[0], env, call):
+                bad.append((rel, fn.name, n.lineno, call))
+    size = -1
+    while size != sum(map(len, sinks.values())):     # el que pasa su parámetro a otro que acaba siguiéndolo, también
+        size = sum(map(len, sinks.values()))
+        for _rel, fn, env, n in calls:
+            for arg, call, where in reached(n):
+                if (i := param(fn, env, arg)) is not None:
+                    sinks.setdefault(fn.name, set()).add((i, call, *where))
     for rel, fn, env, n in calls:
-        name = (_name(n.func) or "").rsplit(".", 1)[-1]
-        for i, call, where, name in () if name in BUILTIN else sinks.get(name, ()):
-            if 0 <= i < len(n.args) and magic(n.args[i], env, call):
-                bad.append((where, name, n.lineno, f"{call} (desde {rel} {fn.name})"))
+        for arg, call, where in reached(n):
+            if magic(arg, env, call):
+                bad.append((*where, n.lineno, f"{call} (desde {rel} {fn.name})"))
     return sorted(set(bad))
 
 
@@ -275,7 +291,8 @@ def listed(pid):
 def chosen(pid, stat=None): (stat or os.stat)(f"/proc/{pid}/map_files/{pid}")
 def reads(path):
     with open(path) as f: return f
-def caller(pid): return reads(f"/proc/{pid}/root/etc/passwd")
+def through(path, n): return reads(path)
+def caller(pid): return through(f"/proc/{pid}/root/etc/passwd", 1)
 def below(pid): os.lstat(f"/proc/{pid}/root/etc")
 def fine(pid):
     os.readlink(f"/proc/{pid}/exe"); os.readlink(f"/proc/{pid}/fd/{pid}"); os.lstat(f"/proc/{pid}/root")
@@ -415,8 +432,8 @@ class SafeOpenTests(unittest.TestCase):
         self.assertEqual(fusefence.proc_stat(me + os.path.join(self.tmp, "ok")).st_ino,
                          os.stat(os.path.join(self.tmp, "ok")).st_ino)
         self.assertEqual(fusefence.proc_stat(me).st_ino, os.stat("/").st_ino)
-        self.assertFalse(fusefence.may_exist(me + self.tmp + "/none"))
-        self.assertTrue(fusefence.may_exist(me + self.fuse + "/d/none"))     # no se le pregunta: no se sabe
+        self.assertTrue(safepath.gone_as(me, self.tmp + "/none"))
+        self.assertFalse(safepath.gone_as(me, self.fuse + "/d/none"))        # no se le pregunta: no se sabe
         with self.assertRaises(PermissionError):
             fusefence.proc_stat(me + self.fuse + "/d/payload")
 
@@ -461,16 +478,6 @@ class OfAnotherProcessTests(unittest.TestCase):
                         mock.patch.object(fusefence, "safe_stat", lambda *a, **k: fusefence._no(why)), \
                         self.assertRaises(PermissionError):
                     call(path)
-
-    def test_what_a_user_serves_may_exist(self):
-        path = os.path.join(self.tmp, "x")
-        self.assertFalse(fusefence.may_exist(path))
-        with open(path, "wb"):
-            pass
-        self.assertTrue(fusefence.may_exist(path))
-        for why, want in (("risky", True), ("missing", False), ("error", False)):
-            with mock.patch.object(fusefence, "safe_stat", lambda *a, **k: fusefence._no(why)):
-                self.assertIs(fusefence.may_exist(path), want, why)
 
     def test_the_mount_of_a_container_does_not_reread_the_whole_table(self):
         """El montaje de un descriptor en otro espacio de montajes sale de la tabla de ese proceso, sin releer la de

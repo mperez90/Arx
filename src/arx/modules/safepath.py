@@ -28,6 +28,7 @@ from __future__ import annotations
 import errno
 import os
 import platform
+import re
 import stat
 import struct
 import sys
@@ -1107,6 +1108,29 @@ def open_in_root(rootdir: str, path: str) -> tuple[int, os.stat_result] | None:
         return _reopen_checked(pfd)
     finally:
         os.close(rfd)
+
+
+def stat_as(rootdir: str, name: str, start: str | None = None) -> tuple[os.stat_result, str | None] | None:
+    """(stat, ruta de verdad dentro de esa raíz) de `name` tal como lo resuelve un proceso cuya raíz es `rootdir`
+    (/proc/<pid>/root), desde `start` si es una ruta relativa (/proc/<pid>/cwd, /proc/<pid>/fd/N): un enlace absoluto
+    empieza en esa raíz y no en la del host, y `..` no sale de ella. Tramo a tramo, por descriptores: vale en cualquier
+    núcleo. La ruta es None si se partió de `start`. None si no está o no se puede mirar (fusefence.resolve)."""
+    from arx.modules import fusefence
+    m = re.match(r"/proc/(\d+)/", rootdir)
+    got = fusefence.resolve(rootdir, name, start, pid=int(m.group(1)) if m else None)
+    if got is None:
+        return None
+    fd, st, real = got
+    if fd is not None:
+        os.close(fd)
+    return st, None if real is None else "/" + "/".join(real)
+
+
+def gone_as(rootdir: str, name: str) -> bool:
+    """¿No hay nada en esa ruta, tal como la ve un proceso cuya raíz es `rootdir`? De lo que sirve el FUSE de una cuenta
+    no se sabe, y no se le pregunta: no."""
+    from arx.modules import fusefence
+    return stat_as(rootdir, name) is None and fusefence.last_why() != "risky"
 
 
 def _foreign_fuse(rootdir: str, path: str) -> bool:

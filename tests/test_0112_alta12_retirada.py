@@ -150,14 +150,18 @@ class Uninstalling(_WithTPM, _Gate):
     def test_a_cut_in_the_middle_of_the_files_lands_on_the_strict_side(self):
         """Lo de /etc/arx ya borrado y lo de /var/lib/arx aún no: el gate que vuelve no lo da por una primera vez."""
         self.k.permits["remove"] = _permit()
-        real, n = shutil.rmtree, []
+        real, n = uninstall.fswalk.rmtree, []
 
-        def second_fails(path, *a, **kw):
+        def second_fails(path):
             n.append(path)
-            if len(n) == 2:
+            return len(n) != 2 and real(path)
+        rmdir = os.rmdir
+
+        def its_reason(path, *a, **kw):
+            if n[1:2] == [path]:
                 raise OSError(5, "Input/output error")
-            return real(path, *a, **kw)
-        with mock.patch.object(uninstall.shutil, "rmtree", second_fails):
+            return rmdir(path, *a, **kw)
+        with mock.patch.object(uninstall.fswalk, "rmtree", second_fails), mock.patch.object(os, "rmdir", its_reason):
             rc, out = self.run_it()
         self.assertEqual(rc, 1, out)
         self.assertNotEqual(self.fresh(), [])
@@ -213,6 +217,38 @@ class Uninstalling(_WithTPM, _Gate):
             self.assertFalse(os.path.exists(d), d)
         self.assertEqual((self.fs.sets, self.tpm.nv), ({}, {}))
         self.assertEqual(self.fresh(), [])
+
+    def test_the_mark_goes_last_also_when_the_state_is_reached_through_a_link(self):
+        """El directorio de estado por un enlace (en macOS, /var es /private/var): la marca se borra la última igual."""
+        self._services_stop()
+        self.fs.sets.clear()
+        real = os.environ["ARX_STATE_DIR"]
+        link = real + "-enlace"
+        os.symlink(real, link)
+        self.addCleanup(os.unlink, link)
+        for i in range(5):
+            with open(os.path.join(real, f"cosa{i}.json"), "w") as f:
+                f.write("{}")                                               # lo que no es huella, que va primero
+        os.symlink(os.path.join(real, uninstall.UNFINISHED_MARK), os.path.join(real, "otra"))   # un enlace a ella, no es ella
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": link}), \
+                mock.patch.object(tpmseal, "available", lambda: False):
+            ctx = {"dirs": uninstall._dirs(), "by": "mperez"}
+            real_unlink = os.unlink
+            for k in range(1, 60):
+                n = [0]
+
+                def cut_at(path, *a, k=k, **kw):
+                    n[0] += 1
+                    if n[0] == k:
+                        raise OSError(5, "Input/output error")
+                    return real_unlink(path, *a, **kw)
+                with mock.patch.object(uninstall.os, "unlink", cut_at):
+                    why = uninstall._state(ctx)
+                if why is None:
+                    break
+                self.assertTrue(os.path.exists(os.path.join(link, uninstall.UNFINISHED_MARK)), k)
+        self.assertIsNone(why)
+        self.assertFalse(os.path.lexists(os.path.join(real, "otra")))
 
     def test_without_accounts_no_permit_is_asked_and_root_is_who_did_it(self):
         self._services_stop()

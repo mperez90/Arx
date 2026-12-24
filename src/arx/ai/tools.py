@@ -94,7 +94,7 @@ def _exe(pid: int) -> str | None:
 
 def process(args: dict, ctx: dict) -> list[tuple]:
     from arx.ai import fingerprint
-    from arx.modules import containers, provenance
+    from arx.modules import containers, exeid, provenance
     pid = _pid(args)
     exe = _exe(pid)
     if exe is None:
@@ -116,7 +116,7 @@ def process(args: dict, ctx: dict) -> list[tuple]:
              (f"process[{pid}].cgroup", cg, dos.target_trust("", "cgroup", cg)),
              (f"process[{pid}].container", box, "kernel" if box and not box.get("rootless") else dos.ATTACKER)]
     if not box and clean.startswith("/"):
-        pkg = _quiet(lambda: provenance.package_of(clean))
+        pkg = _quiet(lambda: exeid.package(pid, clean))
         facts.append((f"process[{pid}].package", pkg or "none", "package_db"))
         if pkg:
             facts.append((f"process[{pid}].package_intact", _quiet(lambda: provenance.intact(clean, pkg)), "package_db"))

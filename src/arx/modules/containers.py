@@ -120,7 +120,7 @@ def layers(pid: int, box: dict) -> tuple[str | None, str]:
         image = (_docker_image_id(box["id"]) or "")[:19]
     if not image and ov.get("lowerdir"):
         import hashlib
-        image = "lower:" + hashlib.sha256(ov["lowerdir"].encode()).hexdigest()[:12]
+        image = "lower:" + hashlib.sha256(os.fsencode(ov["lowerdir"])).hexdigest()[:12]
     out = (upper if upper.startswith("/") else None, image or f"{box.get('runtime')}:{box['id'][:12]}")
     if len(_upper_cache) >= CONTAINERS_MAX:
         _upper_cache.pop(next(iter(_upper_cache)))
