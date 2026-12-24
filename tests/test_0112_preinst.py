@@ -216,14 +216,17 @@ unit() { case "$1" in *.*) echo "$1" ;; *) echo "$1.service" ;; esac; }
 state() { cat "$FAKE/$1.state" 2>/dev/null || echo inactive; }
 stop1() {
   if [ -f "$FAKE/$1.refuse" ]; then echo failed > "$FAKE/$1.state"
-  else echo inactive > "$FAKE/$1.state"; rm -f "$FAKE/cg/system.slice/$1/cgroup.procs"; fi
+  else echo inactive > "$FAKE/$1.state"; find "$FAKE/cg/" -path "*/$1/cgroup.procs" -exec rm -f {} + 2>/dev/null; fi
 }
 for last in "$@"; do :; done
 case "$1" in
   show)
     u=$(unit "$last")
     case "$*" in
-      *"-p ActiveState -p MainPID"*) echo "ActiveState=$(state "$u")"; echo "MainPID=$(cat "$FAKE/$u.main" 2>/dev/null || echo 0)" ;;
+      *"-p ActiveState -p MainPID"*) echo "ActiveState=$(state "$u")"; echo "MainPID=$(cat "$FAKE/$u.main" 2>/dev/null || echo 0)"
+        # como systemd: el cgroup se dice mientras corre; parada, nada
+        case "$(state "$u")" in active|activating|deactivating|reloading) echo "ControlGroup=$(cat "$FAKE/$u.cg" 2>/dev/null)" ;; *) echo "ControlGroup=" ;; esac ;;
+      *"-p ControlGroup --value"*) case "$(state "$u")" in active|activating|deactivating|reloading) cat "$FAKE/$u.cg" 2>/dev/null ;; esac ;;
       *"-p RefuseManualStop"*) [ -f "$FAKE/../etc/systemd/system/$u.d/50-arx-protect.conf" ] && echo yes || echo no ;;
       *) state "$u" ;;
     esac ;;
@@ -257,7 +260,7 @@ echo "systemd-run $*" >> "$FAKE/calls"
 for a in "$@"; do
   case "$a" in Conflicts=*) u=${a#Conflicts=}
     if [ -f "$FAKE/$u.refuse" ]; then echo failed > "$FAKE/$u.state"
-    else echo inactive > "$FAKE/$u.state"; rm -f "$FAKE/cg/system.slice/$u/cgroup.procs"; fi
+    else echo inactive > "$FAKE/$u.state"; find "$FAKE/cg/" -path "*/$u/cgroup.procs" -exec rm -f {} + 2>/dev/null; fi
     echo "conflict-stop $u" >> "$FAKE/calls" ;;
   esac
 done
@@ -303,8 +306,8 @@ exec "$REAL_PY" "$@"
         with open(os.path.join(self.fake, name), "w") as f:
             f.write(value + ("" if value.endswith("\n") else "\n"))
 
-    def alive_in_cgroup(self, unit):
-        d = os.path.join(self.d, "sys/fs/cgroup/system.slice", unit)
+    def alive_in_cgroup(self, unit, where="system.slice"):
+        d = os.path.join(self.d, "sys/fs/cgroup", where, unit)
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "cgroup.procs"), "w") as f:
             f.write("4242\n")
