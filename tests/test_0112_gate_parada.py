@@ -1342,7 +1342,7 @@ class TheGuardWaitsForTheGate(_Env):
                 mock.patch.object(selfprotect, "_main_pid", lambda unit: None), \
                 mock.patch.object(selfprotect, "_identity_units", lambda: ("arx-gate.service",)), \
                 mock.patch.object(selfprotect, "foreign_dropins",
-                                  lambda unit, acc: ["/x/50-MemoryHigh.conf"] if unit == "arx-gate.service" else []), \
+                                  lambda unit, acc, proxy=None: ["/x/50-MemoryHigh.conf"] if unit == "arx-gate.service" else []), \
                 mock.patch.object(selfprotect.os, "unlink", lambda p: removed.append(p)), \
                 mock.patch.object(selfprotect, "_daemon_reload", lambda: True), \
                 mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: []), \
@@ -1701,7 +1701,7 @@ class TheAcceptedLimitsCount(_Env):
         st = {"unit_limits": {"arx-gate.service": {"MemoryMax": "768M"}}}
         with mock.patch.object(selfprotect, "_in_guard_unit", lambda: True), \
                 mock.patch.object(selfprotect, "_identity_units", lambda: ("arx-gate.service",)), \
-                mock.patch.object(selfprotect, "foreign_dropins", lambda unit, acc: seen.append(acc) or []), \
+                mock.patch.object(selfprotect, "foreign_dropins", lambda unit, acc, proxy=None: seen.append(acc) or []), \
                 mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: []), \
                 mock.patch.object(selfprotect, "_keep_unit_files", lambda: ([], [])), \
                 mock.patch.object(gate, "keep_own_limits", lambda *a, **k: []):
