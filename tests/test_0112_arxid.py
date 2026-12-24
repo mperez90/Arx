@@ -782,10 +782,13 @@ class Grants(unittest.TestCase):
             nft.ensure_own_exemption(table)
             self.assertFalse(ownmark.status()["active"])
             ran.clear()
-            ownmark._state.update(live=None)
+            ownmark._state.update(live=None, ran=False)
             rule = f'socket cgroupv2 level 2 "{cg}" socket mark 0x000030a5 meta mark set 0x000030a5 accept'
             full = table.replace("input {\n", "input {\n  " + rule + " # handle 7\n")
             with mock.patch.object(nft.runcmd, "run", lambda argv, **kw: mock.Mock(stdout=full if argv[-1] == "input" else "")):
+                self.assertTrue(nft.ensure_own_exemption(full))
+                self.assertEqual(ran, [])                  # la que puso el guardián sigue: esta orden no es él
+                ownmark._state.update(ran=True)
                 nft.ensure_own_exemption(full)
             self.assertEqual(ran, [["nft delete rule inet arx input handle 7"]])      # sin el programa, fuera
 
@@ -818,6 +821,15 @@ class Grants(unittest.TestCase):
                     self.assertRaises(bpflsm.BpfError):
                 ownmark.Grants("/cg", 5)
             self.assertEqual(len(closed), 2)                                  # a medias, no queda nada
+
+    def test_each_sweep_says_that_the_mark_is_not_in_place(self):
+        ownmark._state.update(ran=True, live=None, why="BpfError: no", told=None)
+        self.addCleanup(flowwatch._state.pop, "told_marks", None)
+        flowwatch._foreign_marks.clear()
+        (f,) = flowwatch.foreign_mark_findings(now=10.0)
+        self.assertEqual((f["kind"], f["fp_key"], "BpfError: no" in f["detail"]),
+                         ("kernel_shield_degraded", "kernel_shield_degraded|ownmark", True))
+        self.assertEqual(flowwatch.foreign_mark_findings(now=20.0), [])
 
     def test_drops_are_told_once(self):
         got = {b"a": 3}
@@ -945,14 +957,14 @@ class TheOrderAtStart(unittest.TestCase):
             log.append("created")
         with mock.patch.object(selfprotect, "creating_bpf", creating), mock.patch.object(guard.time, "monotonic", lambda: now[0]), \
                 mock.patch.object(ownmark, "start", lambda cg, mark: log.append("start") or on.update(attached=True)), \
-                mock.patch.object(ownmark, "settle", lambda hand: log.append("settle") or on.update(active=on["attached"])), \
+                mock.patch.object(ownmark, "settle", lambda hand: log.append("settle") or on.update(active=on["attached"] and alone[0])), \
                 mock.patch.object(ownmark, "attached", lambda: on["attached"]), \
                 mock.patch.object(ownmark, "active", lambda: on["active"]), \
                 mock.patch.object(ownmark, "status", lambda: {"active": on["active"] and rule[0], "why": None}), \
                 mock.patch.object(ownmark, "ran", lambda: ran[0]), \
                 mock.patch.object(response, "ensure_own_exemption", lambda fresh=False: log.append("rule")), \
                 mock.patch.object(guard, "_own_rule_at", [float("-inf")]):
-            rule, ran = [True], [False]
+            rule, ran, alone = [True], [False], [True]
             guard._own_sockets()
             self.assertEqual(log, [])                       # no es el guardián
             guard._own_sockets(first=True)
@@ -965,6 +977,12 @@ class TheOrderAtStart(unittest.TestCase):
             for passed, want in ((10.0, ["settle", "rule"]), (10.0, ["settle"]), (600.0, ["settle", "rule"])):
                 now[0] += 1000.0 if passed == 10.0 and want[-1] == "rule" else passed
                 log.clear()
+                guard._own_sockets()
+                self.assertEqual(log, want)
+            rule[0] = True
+            guard._own_sockets()
+            for alone[0], want in ((False, ["settle", "rule"]), (False, ["settle"]), (True, ["settle", "rule"])):
+                log.clear()                                 # deja de valer, o vuelve a valer: la regla, en ese barrido
                 guard._own_sockets()
                 self.assertEqual(log, want)
 

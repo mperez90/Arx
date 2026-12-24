@@ -311,7 +311,7 @@ def _seen_at(mounts: list, path: str) -> tuple[str, str] | None:
     seen = set()
     while at is not None and at[0] not in seen:
         seen.add(at[0])
-        on = [m for m in mounts if m[1] == at[0] and m[0] not in seen and _under(path, m[4]) and _under(m[4], at[4])]
+        on = [m for m in mounts if m[1] == at[0] and m[0] not in seen and _under(path, m[4])]
         if not on:
             return at[2], os.path.normpath(at[3].rstrip("/") + "/" + os.path.relpath(path, at[4]))
         at = min(on, key=lambda m: len(m[4]))

@@ -147,6 +147,8 @@ class WhatDecidesTheCode(_Files):
 
     def test_one_nobody_knows(self):
         self.one("SomethingOfTomorrow=1")
+        for line in ("NiceRoot=/x", "UMaskFile=/x", "DescriptionCommand=/x", "XNice=1"):       # el nombre, entero
+            self.one(line)
         self.one("una línea sin igual", "a line systemd does not understand: una línea sin igual")
 
     def test_written_in_another_way(self):
