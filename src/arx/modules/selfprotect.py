@@ -1937,10 +1937,10 @@ def in_unit_cgroup(cg: str | None, unit: str, unsure: bool = False) -> bool:
     antes de tenerlo y aún no ha vuelto a arrancar), el que systemd tiene ahora para ella, en marcha. Lo que dijo vale
     UNIT_AT_S, mientras el directorio sea el mismo: al volver a arrancar es otro.
 
-    Si systemd no contesta, sigue valiendo aquel en el que está el proceso principal que ya se comprobó. `unsure`: qué
-    decir entonces de otro que esté en su slice. True solo donde además lo prueba otra cosa: que quien pregunta es ese
-    servicio, su registro en el núcleo, o lo que systemd dice de ese proceso. En el gate, que lo lee de su caché, también
-    si no cuadra: puede ser de antes de que la unidad volviera a arrancar."""
+    Si systemd no contesta (o no cuadra en el gate, que lo lee de su caché: puede ser de antes de que la unidad volviera a
+    arrancar), sigue valiendo aquel en el que está el proceso principal que ya se comprobó. `unsure`: qué decir entonces
+    de otro que esté en su slice. True solo donde además lo prueba otra cosa: que quien pregunta es ese servicio, su
+    registro en el núcleo, o lo que systemd dice de ese proceso."""
     own = _unit_cgroup(unit)
     if not cg or cg not in (own, _unit_cgroup(unit, LEGACY_CGROUP)):
         return False
@@ -1954,7 +1954,7 @@ def in_unit_cgroup(cg: str | None, unit: str, unsure: bool = False) -> bool:
             _unit_at[(unit, cg)] = (now, ino, said)
     if cg == said:
         return True
-    if said is not None and not (unsure and _unit_cache["on"]):
+    if said is not None and not _unit_cache["on"]:
         return False
     if unsure and cg == own:
         return True
