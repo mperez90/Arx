@@ -522,7 +522,8 @@ every Arx.
 - **Memory with root.** A lockdown of Arx's own, per session class, without the side effects of kernel lockdown:
   `/proc/kcore`, `/dev/mem`, BPF that reads kernel memory (refused at load time, so cgroup and XDP programs are not
   affected) or writes into another process, and reading the swap. Other eBPF tools, bpftrace and systemd installed as
-  packages keep working.
+  packages keep working. With self-protection on, reading the kernel's memory from any session, an administrator's
+  included, and hibernating need a window: `sudo arx protect modules unlock --minutes 10`, and repeat the command.
 - **Wipers.** Forty deletions in three folders within 20 seconds, counted per process, session and account, of other
   accounts' data, across data folders or under `/etc` and `/boot`, are frozen when a session that does not administer
   does it, or root or a service with something that backs it up; root or a service alone is a high alert. Slow wipers
@@ -713,6 +714,8 @@ every Arx.
 - With self-protection on and the bpf LSM, restarting through kexec needs a window (`sudo arx protect modules unlock`),
   also for a service that loads the kernel on its own; so does restarting kdump after boot.
 - `sudo arx protect modules unlock` opens the window for the session that runs it: load from that same session.
+- With self-protection on and the bpf LSM, bpftrace, bcc, `perf trace`, drgn and crash run from a session, and
+  hibernation, need that window too. Services are not affected.
 - A scan with only SYN evidence blocks only new connections from that address, not everything, and never towards the
   host's public ports.
 - A Landlock confinement proposed from now on also limits reads: the homes it was not seen using are out of reach.

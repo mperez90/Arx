@@ -1167,6 +1167,8 @@ def check_kshield(c: dict) -> dict:
     rep = kcover.shield_report(st)
     parts = kcover.shield_parts(rep)
     count = tr("{n} programs loaded", n=rep["loaded"]) + note
+    if (st.get("memlock") or {}).get("memory"):
+        count += " · " + tr("reading the kernel's memory and hibernating need a window")
     if rep.get("total"):
         count += " · " + tr("shield {ok}/{total} verified", ok=rep.get("verified"), total=rep.get("total"))
     if parts:

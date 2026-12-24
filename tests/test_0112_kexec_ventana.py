@@ -150,6 +150,10 @@ class Run:
                 r[d] = (r[d] + (imm if op == 0x07 else r[s])) & M64
             elif op == 0x57:
                 r[d] &= imm & M64
+            elif op in (0x47, 0x4F):
+                r[d] |= imm & M64 if op == 0x47 else r[s]
+            elif op == 0x7F:
+                r[d] >>= r[s]
             elif op == 0x67:
                 r[d] = r[d] << imm & M64
             elif op == 0x77:

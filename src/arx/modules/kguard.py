@@ -148,7 +148,8 @@ def offsets(btf: b.BTF) -> dict:
     from arx.modules import kbrake
     m = btf.member
     out: dict = {"hooks": {}, "arg": {},
-                 "loginuid": m("task_struct", "loginuid"), "tgid": m("task_struct", "tgid"),
+                 "loginuid": m("task_struct", "loginuid"), "sessionid": m("task_struct", "sessionid"),
+                 "tgid": m("task_struct", "tgid"),
                  "group_leader": m("task_struct", "group_leader"), "start_boottime": m("task_struct", "start_boottime"),
                  "comm": m("task_struct", "comm"),
                  "cred_uid": m("cred", "uid"), "cred_euid": m("cred", "euid"), "cred_suid": m("cred", "suid"),
@@ -544,6 +545,8 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
                 b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 0, 3, "allow"),
                 "ag_session"]
     out += classify(fds, V + O_LU) if lu is not None else [b.mov_imm(9, CLS_UNKNOWN)]
+    if hook == "memdev" and lu is not None and _ks._lock_ready(off, fds):
+        out += _ks.lock_class(V + O_LU, 9, CLS_SERVICE, CLS_UNKNOWN)
     if hook in _ks.FILTERS:
         # verificación de 5e578fe: una excepción de kshield vale para un servicio o un administrador (sin registro),
         # nunca para quien no administra (para él sigue la política); sin clase (< 5.11), como antes
@@ -671,6 +674,7 @@ CAP_SETGID, CAP_SETUID = 6, 7
 # tercera ronda (punto 3): los grupos que valen lo que root, resueltos por nombre en este host al cargar (y cada 30 s)
 SENSITIVE_GROUP_NAMES = ("disk", "docker", "shadow", "sudo", "wheel", "adm", "admin")
 SGIDS_MAX = 64
+LOCK_SLACK_NS = 500_000_000
 
 
 def sensitive_gids() -> list[int]:
@@ -1076,11 +1080,13 @@ class KernelCover:
             self.log_fd = self._map(8, VALUE, MAX_LOG, b"arx_kc_log", 9)   # LRU: nunca se llena (se vacía al leer)
             self.userns_fd = self._map(8, VALUE, MAX_USERNS, b"arx_kc_userns", 9)
             self.sgids_fd = self._map(4, 8, SGIDS_MAX, b"arx_kc_sgids")
+            self.lock_fd = self._map(4, _ks.LOCK_VALUE, 1, b"arx_kc_lock", b.BPF_MAP_TYPE_ARRAY)
+            self.lock_put: tuple | None = None
             self.sgids: list[int] = []
             self.set_sensitive_gids(sensitive_gids())
             fds = {"state": self.state_fd, "seq": self.seq_fd, "victims": self.victims_fd,
                    "mounted": self.mounted_fd, "log": self.log_fd, "userns": self.userns_fd,
-                   "sgids": self.sgids_fd, **self.maps.fds_dict()}
+                   "sgids": self.sgids_fd, "lock": self.lock_fd, **self.maps.fds_dict()}
             want_shield = [h for h in SHIELD_HOOKS if hooks is None or h in hooks]
             if want_shield and self.task_btf:
                 try:
@@ -1506,6 +1512,20 @@ class KernelCover:
                 b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", want))
                 self.flags = want
 
+    def set_lock(self, on: bool, until_ns: int, session, user_cg: int | None) -> None:
+        """0.1.2: con la autoprotección puesta (`on`), leer la memoria del núcleo pide la ventana de módulos a cualquier
+        sesión, e hibernar, a todos. `until_ns` (reloj monótono) y `session` (loginuid, sesión de auditoría): la ventana
+        abierta y quién la abrió. El plazo se da de nuevo en cada repaso: solo se escribe si cambia de verdad."""
+        ok = bool(session) and None not in session and UNSET not in session and until_ns > 0
+        who = int(session[0]) | int(session[1]) << 32 if ok else 0
+        want = (int(bool(on)), max(0, int(until_ns)), who, max(0, int(until_ns)) if ok else 0, int(user_cg or 0))
+        was = self.lock_put
+        if was is not None and (was[0], was[2], was[4], bool(was[1]), bool(was[3])) == \
+                (want[0], want[2], want[4], bool(want[1]), bool(want[3])) and abs(was[1] - want[1]) < LOCK_SLACK_NS:
+            return
+        b.map_update(self.lock_fd, struct.pack("<I", 0), struct.pack("<QQQQQ", *want))
+        self.lock_put = want
+
     def set_sensitive_gids(self, gids) -> None:
         """gid sensible → su bit (1 << posición). Se rehace entero si cambia (un grupo docker que aparece)."""
         want = list(gids)[:SGIDS_MAX]
@@ -1567,6 +1587,8 @@ class KernelCover:
                 if ev["hook"] == "memdev":   # la razón de lockdown por su nombre (el número cambia con el núcleo)
                     names = {v: k for k, v in (self.off.get("lockdown") or {}).items()}
                     ev["reason"] = names.get(ev["a"], str(ev["a"]))
+                    if ev["denied"] and self.lock_put is not None and self.lock_put[0]:
+                        ev["locked"] = True          # con la autoprotección puesta: lo que pide la ventana
                 out.append(ev)
         return out
 

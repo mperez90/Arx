@@ -471,8 +471,15 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int, win_fd: int |
 # (rootcheck.check_bpf: necesita /proc/kallsyms con direcciones, que el gate no tiene).
 BPF_PROG_LOAD = 5
 LOADS_VALUE = 72         # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, tipo|instrucciones<<32, decisión, comm[16]
-LOAD_DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "admin", 5: "unknown"}
-BPF_F_ENFORCE, BPF_F_KEXEC = 2, 4      # del estado: las cargas de BPF se niegan; kexec, con ventana para todos
+LOAD_DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "admin", 5: "unknown", 6: "locked",
+                7: "window"}
+# del estado: las cargas de BPF se niegan; kexec, con ventana para todos; y lo que lee la memoria del núcleo, para toda
+# sesión
+BPF_F_ENFORCE, BPF_F_KEXEC, BPF_F_KMEM = 2, 4, 8
+# los tipos de programa que siguen punteros del núcleo sin pedir ningún ayudante: kprobe, tracepoint, perf_event,
+# raw_tracepoint (y el que escribe), tracing, struct_ops, ext (hereda lo de aquel al que se engancha), lsm y syscall. Los
+# de red y los de cgroup, no: si piden bpf_probe_read_kernel lo ve kshield
+KMEM_TYPES = (2, 5, 7, 17, 24, 26, 27, 28, 29, 31)
 LV = -216                # el valor del registro de una carga, en la pila: [LV, LV+72) (debajo de lo de kguard.classify)
 
 
@@ -500,7 +507,7 @@ def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq
         # revisión 0.1.2 (bloque 3): la misma clase que kguard. Se niega solo a quien se COMPROBÓ que no administra (o a
         # un proceso que escaló sin razón), con la política en «enforce» y fuera de la ventana de una cuenta
         from arx.modules import kguard
-        out += kguard.classify(maps, LV + 24) + [
+        out += kguard.classify(maps, LV + 24) + _kmem_branch(off, state_fd, win_fd) + [
             b.mov_imm(7, 0), ("jeq_imm", 9, kguard.CLS_SERVICE, "lrec"),
             b.mov_imm(7, 4), ("jeq_imm", 9, kguard.CLS_ADMIN, "lrec"),
             b.mov_imm(7, 5), ("jeq_imm", 9, kguard.CLS_UNKNOWN, "lrec"),
@@ -526,9 +533,33 @@ def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq
             b.ld_map_fd(1, seq_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "lseq"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
             "lseq",
+            ("jeq_imm", 7, 6, "deny"),
             ("jne_imm", 7, 1, "allow"),
             ("ja", "deny")]
     return out
+
+
+def _kmem_branch(off: dict, state_fd: int, win_fd: int | None) -> list:
+    """0.1.2: con la autoprotección puesta (BPF_F_KMEM), un programa que puede leer la memoria del núcleo (KMEM_TYPES)
+    pide la ventana a cualquier sesión, administre o no. Sesión es también lo que nació de un inicio de sesión o corre en
+    user.slice aunque su clase sea la de un servicio. r9 = la clase; deja la decisión en r7 y va a «lrec», o sigue."""
+    from arx.modules import kguard
+    return [b.st_w(10, -16, 0),
+            b.ld_map_fd(1, state_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "kmno"),
+            b.mov_reg(8, 0),
+            b.ldx_dw(2, 8, 24), b.and_imm(2, BPF_F_KMEM), ("jeq_imm", 2, 0, "kmno"),
+            b.ldx_dw(1, 10, LV + 40), kbrake_lsh(1, 32), b.rsh_imm(1, 32),
+            *[("jeq_imm", 1, t, "kmtype") for t in KMEM_TYPES], ("ja", "kmno"),
+            "kmtype",
+            ("jne_imm", 9, kguard.CLS_SERVICE, "kmsess"),
+            b.ldx_dw(2, 10, LV + 24), b.mov_imm(3, -1), b.rsh_imm(3, 32), ("jne_reg", 2, 3, "kmsess"),
+            b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP), b.ldx_dw(1, 8, 16), ("jne_reg", 0, 1, "kmno"),
+            "kmsess",
+            *_own_window(off, win_fd, LV - 8, 8, "kmwin", "kmdeny"),
+            "kmwin", b.mov_imm(7, 7), ("ja", "lrec"),
+            "kmdeny", b.mov_imm(7, 6), ("jne_imm", 9, kguard.CLS_NONADMIN, "lrec"), b.mov_imm(7, 1), ("ja", "lrec"),
+            "kmno"]
 
 
 def _hold_branch(ids_fd: int, procs_fd: int, hold_fd: int) -> list:
@@ -887,15 +918,16 @@ class ModGuard:
         return list(self.fds)
 
     def set(self, enforce: bool, user_cg: int | None, unlock_until_ns: int | None = None,
-            now: float | None = None, kexec: bool = False, kdump: bool = False, session=None) -> None:
-        """`kexec`: un kernel para kexec pide la ventana a todos (con la autoprotección puesta y `enforce`). `kdump`:
+            now: float | None = None, kexec: bool = False, kdump: bool = False, session=None, kmem: bool = False) -> None:
+        """`kmem`: cargar un programa que puede leer la memoria del núcleo pide la ventana a toda sesión. `kexec`: un kernel para kexec pide la ventana a todos (con la autoprotección puesta y `enforce`). `kdump`:
         ¿puede aún el kdump comprobado cargar el suyo sin ventana? (una vez por arranque). `session`: (loginuid, sesión
         de auditoría) de quien abrió la ventana; sin ella, ninguna sesión carga nada con esa ventana."""
         self.enforce, self.user_cg = bool(enforce), int(user_cg or 0)
         if unlock_until_ns is not None:
             self.unlock_until_ns = max(0, int(unlock_until_ns))
         # sin user.slice conocido (0) nada casa con una sesión
-        self.bpf_flags = (BPF_F_ENFORCE | (BPF_F_KEXEC if kexec else 0)) if self.enforce else 0
+        self.bpf_flags = (BPF_F_ENFORCE | (BPF_F_KEXEC if kexec else 0) | (BPF_F_KMEM if kmem else 0)) \
+            if self.enforce else 0
         value = struct.pack("<QQQQQ", self.unlock_until_ns, int(self.enforce), self.user_cg or 0xFFFFFFFFFFFFFFFF,
                             self.bpf_flags, int(bool(kdump)))
         now = time.monotonic() if now is None else now
@@ -934,7 +966,8 @@ class ModGuard:
             b.map_delete(self.loads_fd, k)
             n, kt, ug, lu, cg, ti, dec = struct.unpack_from("<QQQQQQQ", v)
             out.append({"pid": struct.unpack("<I", k)[0], "n": int(n), "kind": "bpf_load",
-                        "class": {1: "nonadmin", 2: "nonadmin", 3: "nonadmin", 4: "admin", 5: "unknown"}.get(
+                        "class": {1: "nonadmin", 2: "nonadmin", 3: "nonadmin", 4: "admin", 5: "unknown",
+                                  6: "session", 7: "session"}.get(
                             int(dec), "service"),
                         "decision": LOAD_DECIDED.get(int(dec), "?"), "uid": int(ug & 0xFFFFFFFF),
                         "loginuid": None if lu == 0xFFFFFFFF else int(lu), "prog_type": int(ti & 0xFFFFFFFF),
@@ -1043,6 +1076,11 @@ class ModGuard:
     def kexec_all(self) -> bool:
         """¿Pide un kernel para kexec la ventana a todos? (lo que hay ahora en el estado que lee el núcleo)"""
         return bool(self.bpf_flags & BPF_F_KEXEC)
+
+    @property
+    def kmem_all(self) -> bool:
+        """¿Pide la ventana a toda sesión un programa BPF que puede leer la memoria del núcleo?"""
+        return bool(self.bpf_flags & BPF_F_KMEM) and bool(self.bpf_loads)
 
     @property
     def prog_ids(self) -> set[int]:
@@ -1413,6 +1451,15 @@ def _bpf_load_finding(e: dict, who: str) -> dict | None:
                 "why": tr("an eBPF program runs inside the kernel: from a session of an account that does not "
                           "administer it is a rootkit being installed with a root that was not given"),
                 "fp_key": f"bpf_load|denied|{e.get('exe') or e.get('comm')}|{user}"}
+    if d == "locked":   # 0.1.2: con la autoprotección puesta, lo que lee la memoria del núcleo pide la ventana
+        lists = kind == "tracing" and os.path.basename(str(e.get("exe") or "")) == "bpftool"
+        return {"sev": "info" if lists else "med", "kind": "bpf_load", "target": target,
+                "detail": tr("{who} asked to load a BPF program that can read the kernel's memory ({type}) from a session of "
+                             "{user}: with self-protection on that needs a window, and there was none", who=who, type=kind,
+                             user=user),
+                "why": tr("bpftool prog list only loses the column of which process holds each program") if lists else
+                kmem_why(),
+                "fp_key": f"bpf_load|locked|{e.get('exe') or e.get('comm')}|{user}"}
     if d == "observed":
         return {"sev": "high", "kind": "bpf_load", "target": target,
                 "detail": tr("{who} loaded a BPF program ({type}, {n} instructions) from a session of {user}, who does "
@@ -1431,6 +1478,13 @@ def _bpf_load_finding(e: dict, who: str) -> dict | None:
                 "detail": tr("{who} loaded a BPF program inside the window you opened with your word", who=who),
                 "fp_key": f"bpf_load|window|{e.get('pid')}|{int(float(e.get('at') or 0))}"}
     return None   # un servicio o una sesión de administración: lo que hace el programa lo mira el guardián
+
+
+def kmem_why() -> str:
+    """Por qué leer la memoria del núcleo pide la ventana, y la orden para abrirla."""
+    return tr("the kernel's memory holds the secrets of everything that runs, Arx's included, so with self-protection on no "
+              "session reads it without your word. If it was you, open the window from that session and repeat it:  sudo arx "
+              "protect modules unlock --minutes 10")
 
 
 KERNEL_REJECTED = re.compile(r"Loading of (?:unsigned module|module with unavailable key) is rejected")
@@ -1526,7 +1580,7 @@ def status(cfg: dict | None) -> dict:
     return {"signed": sig_enforced(), "settings": settings(cfg), "guard": st.get("modguard"),
             "guard_why": st.get("modguard_why"), "window": st.get("mod_unlocked_until") or 0,
             "kexec": st.get("modguard_kexec"), "kdump": st.get("modguard_kdump"), "requests": st.get("modguard_requests"),
-            "requests_why": st.get("modguard_requests_why"),
+            "requests_why": st.get("modguard_requests_why"), "memlock": st.get("memlock"),
             "binds": st.get("bindtrace"), "binds_why": st.get("bindtrace_why"),
             "kcover": st.get("kcover"), "kcover_why": st.get("kcover_why"),
             "kcover_modes": st.get("kcover_modes") or {}, "kcover_enforcing": st.get("kcover_enforcing") or []}

@@ -3608,10 +3608,42 @@ ES = {
     "with an open window for everyone, services too":
         "con una ventana abierta para todos, también los servicios",
     "with an open window from a session": "con una ventana abierta desde una sesión",
-    "✓ For {m} min this session can load kernel modules (signed ones) and a kernel for kexec (systemctl kexec); no other "
-    "session can. It closes by itself; to close it now: arx protect modules lock":
+    "✓ For {m} min this session can load kernel modules (signed ones) and a kernel for kexec (systemctl kexec) and read the "
+    "kernel's memory (bpftrace, crash); no other session can. While it is open the server can hibernate. It closes by itself; "
+    "to close it now: arx protect modules lock":
         "✓ Durante {m} min esta sesión puede cargar módulos del núcleo (los firmados) y un núcleo para kexec (systemctl "
-        "kexec); ninguna otra. Se cierra sola; para cerrarla ya: arx protect modules lock",
+        "kexec), y leer la memoria del núcleo (bpftrace, crash); ninguna otra. Mientras está abierta, el servidor puede "
+        "hibernar. Se cierra sola; para cerrarla ya: arx protect modules lock",
+    # 0.1.2: la memoria del núcleo, con la ventana si la autoprotección está puesta
+    "the kernel's memory holds the secrets of everything that runs, Arx's included, so with self-protection on no session "
+    "reads it without your word. If it was you, open the window from that session and repeat it:  sudo arx protect modules "
+    "unlock --minutes 10":
+        "la memoria del núcleo guarda los secretos de todo lo que corre, los de Arx incluidos: con la autoprotección puesta, "
+        "ninguna sesión la lee sin tu palabra. Si fuiste tú, abre la ventana desde esa sesión y repítelo:  sudo arx protect "
+        "modules unlock --minutes 10",
+    "{who} asked to load a BPF program that can read the kernel's memory ({type}) from a session of {user}: with "
+    "self-protection on that needs a window, and there was none":
+        "{who} pidió cargar un programa BPF que puede leer la memoria del núcleo ({type}) desde una sesión de {user}: con la "
+        "autoprotección puesta eso pide una ventana, y no la había",
+    "bpftool prog list only loses the column of which process holds each program":
+        "a bpftool prog list solo le falta la columna de qué proceso tiene cada programa",
+    "a probe on the kernel's code (kprobe), which can read its memory":
+        "una sonda en el código del núcleo (kprobe), que puede leer su memoria",
+    "{who} asked the kernel to hibernate, or whether it can: with self-protection on, not without a window":
+        "{who} pidió al núcleo hibernar, o si puede: con la autoprotección puesta, sin una ventana no",
+    "hibernating leaves the server's whole memory on the disk, with the secrets of everything that runs. To do it:  sudo arx "
+    "protect modules unlock --minutes 10  and then systemctl hibernate":
+        "hibernar deja en el disco toda la memoria del servidor, con los secretos de todo lo que corre. Para hacerlo:  sudo "
+        "arx protect modules unlock --minutes 10  y luego systemctl hibernate",
+    "reading the kernel's memory and hibernating need a window":
+        "leer la memoria del núcleo e hibernar piden una ventana",
+    "  kernel memory  {v}": "  memoria        {v}",
+    "reading it from a session (bpftrace, crash, /dev/mem) and hibernating need a window":
+        "leer la del núcleo desde una sesión (bpftrace, crash, /dev/mem) e hibernar piden una ventana",
+    "reading it from a session needs a window only in part on this kernel":
+        "leer la del núcleo desde una sesión pide una ventana solo en parte en este núcleo",
+    "the server slept {n} s with the module window open: Arx closed it on waking":
+        "el servidor durmió {n} s con la ventana de módulos abierta: Arx la cerró al despertar",
     # kdumpid: el núcleo de volcado de la distribución, por su identidad, y lo que deja una ventana al cerrarse
     "⚠ This was not run from a session of this server: nothing can be loaded with this window except the distribution's "
     "kdump. Open it from the session that loads.":

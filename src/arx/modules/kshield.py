@@ -116,6 +116,9 @@ BPF_F_NO_PREALLOC = 1
 BPF_PROG_TYPE_RAW_TRACEPOINT = 17
 LOCKDOWN_DENY = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER")
 # revisión de L1 (#17): sin HIBERNATION (systemd-logind lo pregunta en cada CanHibernate) ni KEXEC (lo mira modguard)
+# 0.1.2: y con la autoprotección puesta, sin ventana: leer el núcleo con una sonda (kprobe) desde una sesión, e hibernar
+# (la imagen de la memoria se queda en el disco)
+LOCKDOWN_LOCKED = ("LOCKDOWN_KPROBES", "LOCKDOWN_HIBERNATION")
 LOCKDOWN_RECORD = ("LOCKDOWN_IOPORT", "LOCKDOWN_MSR", "LOCKDOWN_PCI_ACCESS", "LOCKDOWN_MMIOTRACE", "LOCKDOWN_ACPI_TABLES", "LOCKDOWN_TIOCSSERIAL",
                    "LOCKDOWN_MODULE_PARAMETERS", "LOCKDOWN_EFI_TEST", "LOCKDOWN_XMON_WR", "LOCKDOWN_DBG_WRITE_KERNEL",
                    "LOCKDOWN_DBG_READ_KERNEL")
@@ -133,6 +136,11 @@ PK = -512                 # la clave de un par (ejecutable, biblioteca) de suidm
 # servicio o un administrador, nunca para una sesión que no administra. El filtro no sabe aún la clase: deja la política
 # solo para C_NONADMIN y este bit en [P]; kguard, ya con la clase, deja pasar sin registro a las demás
 PX_EXEMPT = 1 << 8
+# 0.1.2: con la autoprotección puesta, la memoria del núcleo pide la ventana a cualquier sesión, administre o no (una
+# cuenta de administración robada no saca de ella nada de Arx). El filtro no sabe la clase: lo deja dicho en [P], y
+# kguard suma las sesiones a lo que ya se niega. PX_USER: corre en user.slice; PX_QUIET: a un servicio, ni se apunta
+PX_LOCK, PX_USER, PX_QUIET = 1 << 9, 1 << 10, 1 << 11
+LOCK_VALUE = 40           # ¿puesta?, la ventana más larga (hasta), sesión que la abrió (loginuid|ses<<32), hasta, user.slice
 PV = -480                 # (cred nueva, identidad) pendiente de un setuid: [-480, -464) (solo en setuid, sin suidmap)
 
 
@@ -699,27 +707,79 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
         out += [("jeq_imm", 7, val, f"md_{name}")]
     for val in rec:
         out += [("jeq_imm", 7, val, "md_record")]
+    locked = {n: lv[n] for n in LOCKDOWN_LOCKED if n in lv} if _lock_ready(off, fds) else {}
+    for name, val in locked.items():
+        out += [("jeq_imm", 7, val, f"md_{name}")]
+    end = "md_lock" if _lock_ready(off, fds) else "md_end"      # lo que además pide la ventana, tras la política de siempre
     out += [("ja", "allow")]
+    if "LOCKDOWN_KPROBES" in locked:
+        out += ["md_LOCKDOWN_KPROBES", *_lock(off, fds, "mlk", "mlk_on", "md_win", "allow"),
+                "mlk_on", b.mov_imm(1, PX_QUIET), b.stx_dw(10, 1, P), ("ja", "md_locked")]
+    if "LOCKDOWN_HIBERNATION" in locked:
+        # hiberna un servicio (systemd-sleep) por encargo de quien abrió la ventana: vale la de cualquier sesión
+        out += ["md_LOCKDOWN_HIBERNATION", *_lock(off, fds, "mlh", "mlh_on", "allow", "allow", whole=True),
+                "mlh_on", b.mov_imm(1, C_ALL), b.stx_dw(10, 1, P), ("ja", "md_end")]
     if "LOCKDOWN_KCORE" in deny:
         # B108: el propio Arx (arx.service, arx-gate.service) lee /proc/kcore para comprobar el texto del núcleo
         out += ["md_LOCKDOWN_KCORE", *_arx_itself(fds, "allow", "mdk"), *exempt(off, fds, X_KCORE, "mdk_x", "mdk"),
-                *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN, "mdk"), ("ja", "md_end"),
-                "mdk_x", *_exempted(fds, F_MEMDEV, "mdkx", "md_end")]
+                *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN, "mdk"), ("ja", end),
+                "mdk_x", *_exempted(fds, F_MEMDEV, "mdkx", end)]
     if "LOCKDOWN_DEV_MEM" in deny:
         out += ["md_LOCKDOWN_DEV_MEM", *exempt(off, fds, X_DEVMEM, "mdm_x", "mdm"),
-                *_policy(fds, F_MEMDEV, C_NONADMIN, "mdm", ((F_DEVMEM_SVC, C_SERVICE),)), ("ja", "md_end"),
-                "mdm_x", *_exempted(fds, F_MEMDEV, "mdmx", "md_end")]
+                *_policy(fds, F_MEMDEV, C_NONADMIN, "mdm", ((F_DEVMEM_SVC, C_SERVICE),)), ("ja", end),
+                "mdm_x", *_exempted(fds, F_MEMDEV, "mdmx", end)]
     if "LOCKDOWN_BPF_READ_KERNEL" in deny:
         out += ["md_LOCKDOWN_BPF_READ_KERNEL", *_arx_itself(fds, "allow", "mdb"),
                 *exempt(off, fds, X_BPFREAD, "mdb_x", "mdb"),
                 *_policy(fds, F_MEMDEV, C_NONADMIN, "mdb"), *_svc_policy(off, fds, F_MEMDEV, "mdb"),
-                ("ja", "md_end"),
-                "mdb_x", *_exempted(fds, F_MEMDEV, "mdbx", "md_end")]
+                ("ja", end),
+                "mdb_x", *_exempted(fds, F_MEMDEV, "mdbx", end)]
     if "LOCKDOWN_BPF_WRITE_USER" in deny:
         out += ["md_LOCKDOWN_BPF_WRITE_USER", *_arx_itself(fds, "allow", "mdw"),
-                *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN | C_UNKNOWN, "mdw"), ("ja", "md_end")]
-    out += ["md_record", b.st_dw(10, P, 0), "md_end"]
-    return out
+                *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN | C_UNKNOWN, "mdw"), ("ja", end)]
+    out += ["md_record", b.st_dw(10, P, 0), ("ja", "md_end")]
+    if end == "md_lock":
+        out += ["md_lock", *_lock(off, fds, "ml", "md_locked", "md_win", "md_end"),
+                "md_win", b.st_dw(10, P, 0), ("ja", "md_end"),        # en su ventana: se deja y se apunta
+                "md_locked", b.mov_imm(7, PX_LOCK),
+                b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP), b.ldx_dw(1, 8, 32),
+                ("jeq_imm", 1, 0, "ml_nouser"), ("jne_reg", 0, 1, "ml_nouser"), _or_imm(7, PX_USER), "ml_nouser",
+                b.ldx_dw(1, 10, P), b.insn(0x4F, 1, 7), b.stx_dw(10, 1, P)]
+    return [*out, "md_end"]
+
+
+def _lock_ready(off: dict, fds: dict) -> bool:
+    return "lock" in fds and None not in (off.get("loginuid"), off.get("sessionid"))
+
+
+def _lock(off: dict, fds: dict, tag: str, on: str, window: str, no: str, whole: bool = False) -> list:
+    """¿Pide la autoprotección una ventana para esto? A `no` si no está puesta; a `window` si la hay y la abrió la sesión
+    de quien llama (`whole`: cualquiera); si no, a `on`, con el valor del mapa en r8. Usa r0-r3, r8, [CK] y [CV]."""
+    mine = [("ja", on)] if whole else [
+        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, on),
+        b.ldx_w(1, 0, off["loginuid"]), b.stx_w(10, 1, CV), b.ldx_w(1, 0, off["sessionid"]), b.stx_w(10, 1, CV + 4),
+        b.ldx_dw(1, 10, CV), b.ldx_dw(2, 8, 16), ("jne_reg", 1, 2, on),
+        b.call(b.HELPER_KTIME), b.ldx_dw(3, 8, 24), ("jgt_reg", 3, 0, window), ("ja", on)]
+    return [b.st_w(10, CK, 0), b.ld_map_fd(1, fds["lock"]), b.mov_reg(2, 10), b.add_imm(2, CK),
+            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, no), b.mov_reg(8, 0),
+            b.ldx_dw(1, 8, 0), ("jeq_imm", 1, 0, no),
+            *([b.call(b.HELPER_KTIME), b.ldx_dw(3, 8, 8), ("jgt_reg", 3, 0, window)] if whole else []), *mine]
+
+
+def lock_class(lu_slot: int, cls_reg: int, cls_service: int, cls_unknown: int) -> list:
+    """Con PX_LOCK en [P], tras saber la clase: a una sesión se le niega, administre o no, con excepción o sin ella; y
+    cuenta como sesión lo que nació de un inicio de sesión (loginuid) o corre en user.slice, aunque se haya movido a la
+    unidad de un servicio. Un servicio, como sin ella. Usa r1-r3."""
+    return [b.ldx_dw(1, 10, P), b.and_imm(1, PX_LOCK), ("jeq_imm", 1, 0, "lk_no"),
+            ("jne_imm", cls_reg, cls_service, "lk_sess"),
+            b.ldx_dw(2, 10, lu_slot), b.mov_imm(3, -1), b.rsh_imm(3, 32), ("jne_reg", 2, 3, "lk_unk"),
+            b.ldx_dw(1, 10, P), b.and_imm(1, PX_USER), ("jne_imm", 1, 0, "lk_unk"),
+            b.ldx_dw(1, 10, P), b.and_imm(1, PX_QUIET), ("jne_imm", 1, 0, "allow"),
+            ("ja", "lk_no"),
+            "lk_unk", b.mov_imm(cls_reg, cls_unknown),
+            "lk_sess", b.ldx_dw(1, 10, P), b.and_imm(1, ~PX_EXEMPT), _or_imm(1, C_NONADMIN | C_ADMIN | C_UNKNOWN),
+            b.stx_dw(10, 1, P),
+            "lk_no"]
 
 
 def _arx_itself(fds: dict, yes: str, tag: str) -> list:
@@ -4171,7 +4231,8 @@ class ShieldMaps:
 
 
 # ── lo que ve el guardián ─────────────────────────────────────────────────────
-MEMORY_REASONS = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER")
+MEMORY_REASONS = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER",
+                  "LOCKDOWN_KPROBES")
 
 
 # Revisión de las decisiones de 0.1.2: dónde instalan sus paquetes cada demonio que el gate nunca para (Debian, Ubuntu,
@@ -4323,12 +4384,24 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
                  "target": {**target, "old_uid": bb, "forged": True},
                  "fp_key": f"uid_elevation|credforge|{e.get('exe')}|{user}"}]
     if hook == "memdev":
+        from arx.modules import modguard
         reason = e.get("reason") or str(a)
+        if reason == "LOCKDOWN_HIBERNATION":
+            return [{"kind": "memory_access", "sev": "info" if cls in ("service", "admin") else "med",
+                     "detail": tr("{who} asked the kernel to hibernate, or whether it can: with self-protection on, not "
+                                  "without a window", who=who),
+                     "why": tr("hibernating leaves the server's whole memory on the disk, with the secrets of everything "
+                               "that runs. To do it:  sudo arx protect modules unlock --minutes 10  and then systemctl "
+                               "hibernate"),
+                     "target": {**target, "reason": reason},
+                     "fp_key": f"memory_access|{reason}|{e.get('exe')}|{user}"}]
         memory = reason in MEMORY_REASONS
-        sev = _sev(e, cls, unequivocal=False) if memory else ("info" if cls == "admin" else "med")
+        locked = bool(e.get("locked")) and cls in ("admin", "unknown")
+        sev = "med" if locked or not memory and cls != "admin" else _sev(e, cls, unequivocal=False) if memory else "info"
         what = {"LOCKDOWN_KCORE": tr("the kernel's memory through /proc/kcore"),
                 "LOCKDOWN_DEV_MEM": tr("physical memory through /dev/mem or /dev/port"),
                 "LOCKDOWN_BPF_READ_KERNEL": tr("kernel memory from a BPF program (bpf_probe_read_kernel)"),
+                "LOCKDOWN_KPROBES": tr("a probe on the kernel's code (kprobe), which can read its memory"),
                 "LOCKDOWN_BPF_WRITE_USER": tr("the memory of other processes from a BPF program "
                                               "(bpf_probe_write_user)")}.get(reason) or \
             tr("an operation that kernel lockdown would refuse ({reason})", reason=reason)
@@ -4336,10 +4409,11 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
         return [{"kind": "memory_access", "sev": sev,
                  **_exempt_item(e, cls, bit),
                  "detail": tr("{who} asked for {what}: {verdict}", who=who, what=what, verdict=verdict),
-                 "why": tr("with root, these are the ways around every file permission: they read the keys, passwords "
-                           "and sessions of every process, or let code into the kernel"),
+                 "why": modguard.kmem_why() if locked else
+                 tr("with root, these are the ways around every file permission: they read the keys, passwords "
+                    "and sessions of every process, or let code into the kernel"),
                  "target": {**target, "reason": reason},
-                 "fp_key": f"memory_access|{reason}|{e.get('exe')}|{user}"}]
+                 "fp_key": f"memory_access|{reason}|{e.get('exe')}|{user}" + ("|locked" if locked else "")}]
     if hook == "swapread":
         sev = _sev(e, cls, unequivocal=False)
         dev = int(a or 0)

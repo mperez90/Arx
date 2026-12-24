@@ -2380,6 +2380,7 @@ class _nolock:
 FCAPS_STATE = "kcover-fcaps.json"
 RUNTIMES_STATE = "kshield-runtimes.json"   # verificación de dd5b203: los runtimes aprendidos por self_clone
 KEXEC_LEFT_S = 900.0        # pasado esto, lo que dijo el gate de un kernel que quedó cargado ya no manda descargarlo
+RESUMED_S = 1.0             # lo que el servidor tiene que haber dormido para que la ventana de módulos se cierre al volver
 KDUMP_READY_S = 5.0         # lo que espera, al empezar, a poder reconocer al kdump de la distribución
 CRASH_GONE_S = 5.0          # lo que se espera, con el kernel de volcado descargado, a que lo cuente quien vio la llamada
 
@@ -5596,6 +5597,7 @@ class Keeper:
                                else kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS if mode == "enforce" else ())
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
+        self._sync_memlock()
 
     KC_LIN_RETRY_S = 300.0
 
@@ -5802,6 +5804,8 @@ class Keeper:
         """El guardián de módulos: nadie mete código en el kernel desde una sesión sin tu palabra, y nadie fuera de Arx
         pide los programas de Arx por su id. Independiente de `protect` (es defensa, no autoprotección)."""
         from arx.modules import bpflsm, modguard
+        self._window_resumed()
+        self._sync_memlock()
         mode = modguard.settings(self.cfg)["guard"]
         rank = {"off": 0, "observe": 1, "enforce": 2}
         prev = getattr(self, "mg_mode", None)
@@ -5851,7 +5855,7 @@ class Keeper:
                 # ventana es de la sesión que la abrió
                 self.mg.set(mode == "enforce", modguard.user_slice_id(),
                             time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0,
-                            kexec=kexec and self._kexec_ready(),
+                            kexec=kexec and self._kexec_ready(), kmem=kexec,
                             kdump=self.kdump_turn(), session=(mw.get("loginuid"), mw.get("ses")) if mw else None)
             with section("modules.procs"):
                 self.mg.protect(arx_procs() if procs is None else procs)
@@ -5863,6 +5867,36 @@ class Keeper:
                 _publish_ids(self.mg.prog_ids)     # solo los de programas: check_bpf enumera programas
         except OSError as e:
             self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    # ── la memoria del núcleo, con la autoprotección puesta: con la ventana de módulos, para cualquier sesión ──
+    def memlock(self) -> bool:
+        """¿Pide leer la memoria del núcleo (e hibernar) la ventana? Con la autoprotección puesta y kernel.guard en
+        «enforce»."""
+        from arx.modules import kguard
+        return bool(settings(self.cfg)["enabled"] or self.sg is not None) and kguard.settings(self.cfg)["mode"] == "enforce"
+
+    def _sync_memlock(self) -> None:
+        from arx.modules import modguard
+        kc = self.__dict__.get("kc")
+        if kc is None or not hasattr(kc, "set_lock"):
+            return
+        until, mw = self.mod_unlocked_until, self.__dict__.get("mod_window") or {}
+        left = until - time.time()
+        try:
+            kc.set_lock(self.memlock(), time.monotonic_ns() + int(left * 1e9) if left > 0 else 0,
+                        (mw.get("loginuid"), mw.get("ses")) if mw else None, modguard.user_slice_id())
+        except OSError as e:
+            self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    def _window_resumed(self) -> None:
+        """El servidor durmió (suspendido o hibernado) con la ventana de módulos abierta: al volver, se cierra."""
+        was, now = self.__dict__.get("susp_seen"), _suspended()
+        self.susp_seen = now
+        if was is None or now - was < RESUMED_S or self.mod_unlocked_until <= time.time():
+            return
+        self.mod_unlocked_until = time.time()
+        self.mod_window = self._mod_unlocked_by = None
+        self._event("self_modules_resumed", slept=round(now - was))
 
     # ── el kernel de volcado del kdump de la distribución (kdumpid) y lo que deja una ventana al cerrarse ──
     def kdump_turn(self) -> bool:
@@ -6760,6 +6794,8 @@ class Keeper:
                      "modguard_kexec": bool(self.mg is not None and self.mg.kexec_all),
                      "modguard_kdump": {"on": self.__dict__.get("kd") is not None, "spent": not self.kdump_turn(),
                                         "why": self.__dict__.get("kdump_why") or getattr(self.mg, "kdump_why", None)},
+                     "memlock": {"on": self.memlock(), "bpf": bool(self.mg is not None and self.mg.kmem_all),
+                                 "memory": "memdev" in (getattr(self.kc, "loaded", None) or {}) and self.memlock()},
                      "modguard_requests": bool(self.mg is not None and self.mg.requests_on),
                      "modguard_requests_why": self.mg.requests_why if self.mg is not None else self.mg_why,
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
@@ -12125,6 +12161,11 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"modules_unlocked|{int(float(e.get('at') or 0))}"})
         elif a in ("self_kdump_sealed", "self_kdump_swapped", "self_kexec_left"):
             out.append(_kdump_event_finding(e))
+        elif a == "self_modules_resumed":
+            out.append({"sev": "info", "kind": "self_unlocked",
+                        "detail": tr("the server slept {n} s with the module window open: Arx closed it on waking",
+                                     n=e.get("slept")),
+                        "fp_key": f"modules_resumed|{int(float(e.get('at') or 0))}"})
         elif a == "self_accounts_adopted":   # rc14: la migración de la palabra a cuentas, o un cambio de cuentas
             names = ", ".join(e.get("accounts") or [])
             out.append({"sev": "info" if e.get("by") else "med", "kind": "self_accounts",
@@ -12336,6 +12377,11 @@ def modules_cmd(cfg: dict, args) -> int:
                     "Arx is not looking at it yet")) if not kd.get("on") else
                     tr("loaded in this boot; changing it takes a window") if kd.get("spent") else
                     tr("loads at boot, once, when it is the distribution's")))
+            lock = st.get("memlock") or {}
+            if lock.get("on"):
+                print(tr("  kernel memory  {v}", v=tr("reading it from a session (bpftrace, crash, /dev/mem) and hibernating "
+                                                      "need a window") if lock.get("memory") and lock.get("bpf") else
+                         tr("reading it from a session needs a window only in part on this kernel")))
             print(tr("  on demand      {v}", v=tr("recorded: who makes the kernel load each module")
                      if st.get("requests") else
                      tr("not recorded: {why}", why=st.get("requests_why") or tr("this kernel does not say"))))
@@ -12390,7 +12436,8 @@ def modules_cmd(cfg: dict, args) -> int:
             print(tr("The gate did not open the window (is arx-gate running?)."))
             return 1
         print(tr("✓ For {m} min this session can load kernel modules (signed ones) and a kernel for kexec (systemctl "
-                 "kexec); no other session can. It closes by itself; to close it now: arx protect modules lock", m=minutes))
+                 "kexec) and read the kernel's memory (bpftrace, crash); no other session can. While it is open the server "
+                 "can hibernate. It closes by itself; to close it now: arx protect modules lock", m=minutes))
         if r.get("session") is False:
             print(tr("⚠ This was not run from a session of this server: nothing can be loaded with this window except the "
                      "distribution's kdump. Open it from the session that loads."))
