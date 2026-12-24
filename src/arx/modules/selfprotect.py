@@ -13940,8 +13940,8 @@ def _same_exe(path: str, ident) -> bool:
 
 
 def _unit_limit(target, root: str | None = None) -> str | None:
-    """¿Ese inodo es uno de los topes del cgroup de una unidad de Arx (memory.high, memory.max, memory.swap.max,
-    pids.max)? «unidad/fichero», o None."""
+    """¿Ese inodo es uno de los topes del cgroup de una unidad de Arx o de su slice (memory.high, memory.max,
+    memory.swap.max, pids.max; los dos con ROLE_LIMITS)? «unidad/fichero», o None."""
     from arx.modules import bpflsm
     root = root or CGROUP
     if not isinstance(target, int):
@@ -13953,6 +13953,12 @@ def _unit_limit(target, root: str | None = None) -> str | None:
                     return f"{unit}/{name}"
             except OSError:
                 continue
+    for name in bpflsm.CG_ATTR_FILES:      # los del slice: systemd los vuelve a poner en cada daemon-reload
+        try:
+            if _cg_stat(os.path.join(root, name)).st_ino == target:
+                return f"{os.path.basename(root.rstrip('/'))}/{name}"
+        except OSError:
+            continue
     return None
 
 

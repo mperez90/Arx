@@ -405,6 +405,21 @@ class TheLimitsSystemdReapplies(unittest.TestCase):
                                        ("jgt_reg", 2, 1, "allow")])
         self.assertEqual(b[b.index(("jne_imm", 3, 0, "allow")) + 1], ("jne_imm", 4, bpflsm.ROLE_GATE, "record"))
 
+    def test_what_pid_1_could_not_write_on_the_slice_is_said_low_too(self):
+        """Una subida con la autoprotección puesta: el daemon-reload vuelve a poner pids.max en arx.slice (ROLE_LIMITS) y el
+        núcleo se lo niega a pid 1; es lo de siempre de systemd, no un intento de limitar a Arx."""
+        sl = os.path.join(tempfile.mkdtemp(), "arx.slice")
+        self.addCleanup(shutil.rmtree, os.path.dirname(sl), True)
+        os.makedirs(sl)
+        open(os.path.join(sl, "pids.max"), "w").close()
+        ino = os.stat(os.path.join(sl, "pids.max")).st_ino
+        with mock.patch.object(selfprotect, "CGROUP", sl):
+            self.assertEqual(selfprotect._unit_limit(ino), "arx.slice/pids.max")
+            f = selfprotect.findings([{"at": 1_800_000_000.0, "action": "self_denied", "sig": 254, "sender": 1,
+                                       "target": ino, "n": 12, "comm": "systemd"}])
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("info", "self_tamper")])
+        self.assertIn("arx.slice/pids.max", f[0]["detail"])
+
     def test_what_pid_1_could_not_write_is_said_low(self):
         unit = os.path.join(tempfile.mkdtemp(), "arx-gate.service")
         self.addCleanup(shutil.rmtree, os.path.dirname(unit), True)
