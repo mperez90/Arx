@@ -2440,6 +2440,7 @@ def sec_free_program(off: dict, m: dict) -> bytes:
         # P2 (rev-pinancla): una tarea que no llegó a nacer (copy_process falló en alloc_pid) se libera siendo aún copia
         # de quien la creaba: su pid, tgid y comienzo, pero su líder es el de aquella. Solo el líder de verdad se apunta
         ldx_dw(2, 1, off["group_leader"]),
+        ("jeq_imm", 2, 0, "out"),              # puede ser nulo (el verificador no deja compararlo sin mirarlo antes)
         ("jne_reg", 2, 1, "out"),
         stx_w(10, 3, -16),
         ldx_dw(2, 1, off["start"]),            # su propio comienzo (es el líder)

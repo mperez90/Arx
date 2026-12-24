@@ -12536,6 +12536,10 @@ ES = {
         "el gate de Arx había creado su propio conjunto ({own}) mientras el del gate anterior ({path}) seguía guardando "
         "los secretos de los códigos; el guardián le pasó ese, como está anotado en el estado sellado, y el gate lo "
         "tomó: los códigos vuelven a funcionar",
+    " (not everything its own set held could be passed to it: what was held for a moment, or an anchor, may be "
+    "missing until the gate puts it back)":
+        " (no todo lo que guardaba su propio conjunto se le pudo pasar: lo retenido un momento, o un ancla, puede "
+        "faltar hasta que el gate lo vuelva a poner)",
     "it happens when the gate starts before it can tell the set is the previous gate's; if it repeats, send this "
     "report (arx doctor --json)":
         "pasa cuando el gate arranca antes de poder saber que el conjunto es del gate anterior; si se repite, manda este "

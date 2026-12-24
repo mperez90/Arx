@@ -4045,37 +4045,49 @@ class Keeper:
         soltar aquel (sin hueco): lo retenido como estaba (hold_file, gatesign: ningún repaso lo quita del nuevo antes de
         que su dueño lo suelte o lo asiente), los ficheros (`files`: en uno recién hecho), los episodios y las anclas (la
         ventana, kdump, los programas sellados…), los ids de lo del gate (su backend: los sigue guardando el nuevo antes
-        de que lo fije en él), el guardián registrado y lo negado aún sin leer. Si algo falla: False, y con `undo` el
-        nuevo se quita."""
+        de que lo fije en él), el guardián registrado y lo negado aún sin leer. Si algo falla: False; con `undo` el
+        nuevo se quita y no se sigue; sin él (el de antes se va igual), cada paso se intenta y lo negado se pasa
+        siempre."""
         from arx.modules import bpflsm
-        try:
-            held = dict(old.__dict__.get("held") or {}) if isinstance(getattr(old, "__dict__", None), dict) else {}
-            new.carry_held(old)
-            if files:
-                new.set_files(set(old.files) - set(held), gen=new.generation())   # uno nuevo: nadie más lo toca
-            for (kind, eid), (since, sha) in old.episodes().items():
-                new.episode_put(kind, eid, since, sha)
-            for (kind, aux, aid), (at, digest) in old.anchors().items():
-                new.anchor_put(kind, aux, aid, at, digest)
+        held = dict(old.__dict__.get("held") or {}) if isinstance(getattr(old, "__dict__", None), dict) else {}
+
+        def gate_ids():
             own = set(bpflsm.SEC_MAPS) | set(bpflsm.SEC_OPTIONAL)
             ids = getattr(old, "ids", None)
             gate = {n: v for n, v in ids.items() if n not in own} if isinstance(ids, dict) else {}
             if gate:
                 new.guard_ids(gate)
+
+        def guardian():
             # el guardián ya comprobado del de antes, registrado ya en el nuevo: si este gate muriera antes de su vuelta
             # siguiente, alguien vivo y registrado lo sujeta y lo pasa
             who = getattr(old, "who", None)
             guard = {tuple(e) for e in who if e[1] == bpflsm.ROLE_GUARD} if isinstance(who, (set, frozenset)) else set()
             if guard:
                 new.set_who(set(new.who) | guard)
-        except OSError:
-            if undo:
-                with contextlib.suppress(OSError):
-                    new.unpin()
-            return False
+
+        steps = [lambda: new.carry_held(old)]
+        if files:
+            steps.append(lambda: new.set_files(set(old.files) - set(held), gen=new.generation()))   # uno nuevo
+        steps.append(lambda: [new.episode_put(kind, eid, since, sha)
+                              for (kind, eid), (since, sha) in old.episodes().items()])
+        steps.append(lambda: [new.anchor_put(kind, aux, aid, at, digest)
+                              for (kind, aux, aid), (at, digest) in old.anchors().items()])
+        steps += [gate_ids, guardian]
+        ok = True
+        for step in steps:
+            try:
+                step()
+            except OSError as e:
+                if undo:
+                    with contextlib.suppress(OSError):
+                        new.unpin()
+                    return False
+                vitals.swallowed("selfprotect.Keeper._carry_into", e)   # el de antes se va igual: lo demás, sí
+                ok = False
         with contextlib.suppress(OSError):
             self.__dict__.setdefault("_attempts_carry", []).extend(old.attempts())
-        return True
+        return ok
 
     def _restore_record(self, before, done) -> None:
         """Un conjunto nuevo que no llegó a sustituir al de ahora: lo anotado vuelve a ser el de ahora, también en el
@@ -4120,7 +4132,7 @@ class Keeper:
         """¿No guarda nada un conjunto del gate anterior de este arranque (el que iba a crear, o el anotado que murió
         antes de guardar nada en él)? Solo si se comprueba lo que afirma: con ese nombre (set_intent o set), la forma de
         Arx (set_foreign_why), «files» leído y vacío y nadie vivo en su «who». True: no se espera ni es ajeno; False:
-        no; None: no se pudo mirar ahora (se espera, como lo dudoso)."""
+        no; un UNSURE con su motivo: no se pudo mirar ahora (se espera, como lo dudoso)."""
         from arx.modules import bpflsm
         name = os.path.basename(path)
         names = {(r or {}).get("name") for r in (self._intent_for_wait(), self._record_for_wait())} - {None}
@@ -4128,7 +4140,7 @@ class Keeper:
             return False
         why = set_foreign_why(path)
         if unsure(why):
-            return None
+            return why
         if why is not None:
             return False
         try:
@@ -4142,8 +4154,8 @@ class Keeper:
                 keys = bpflsm.map_items(wfd, 16, 4, bpflsm.MAX_WHO)
             finally:
                 os.close(wfd)
-        except OSError:
-            return None
+        except OSError as e:
+            return f"{UNSURE}: files or who {e.errno}"
         if not empty:
             return False
         for k in keys:
@@ -4198,13 +4210,13 @@ class Keeper:
         if own is None:
             return
         if self.sec is not None and self.sec.path == path:
-            self._carry_into(self.sec, own, undo=False, files=False)
+            carried = self._carry_into(self.sec, own, undo=False, files=False)
             with contextlib.suppress(OSError):
                 own.unpin()
             with contextlib.suppress(OSError):
                 own.close()
             self._event("self_set_retaken", own=os.path.basename(str(getattr(own, "path", "") or ""))[:60] or None,
-                        path=os.path.basename(path)[:60])
+                        path=os.path.basename(path)[:60], **({} if carried else {"carried": False}))
             return
         if self.sec is not None:              # adoptó otro (no debería): el suyo, fuera igual de seguro no se suelta
             return
@@ -4356,7 +4368,7 @@ class Keeper:
         # después de anotarlo): ni se espera ni es ajeno; se dice una vez, informativo
         verdict_of = {p: self._unconfirmed(p) for p in occupied}
         unconfirmed = [p for p, v in verdict_of.items() if v is True]
-        doubtful = [p for p, v in verdict_of.items() if v is None]   # no se pudo mirar: se espera
+        doubtful = [p for p, v in verdict_of.items() if unsure(v)]   # no se pudo mirar: se espera
         if unconfirmed:
             occupied = [p for p in occupied if p not in unconfirmed]
             told = self.__dict__.setdefault("_unconfirmed_told", set())
@@ -4383,9 +4395,21 @@ class Keeper:
         # de secretos que ese conjunto no lista y nadie vivo, esperar dejaba el fichero sin guardar (y el gate ya lo leyó
         # al arrancar): se guarda en un conjunto nuevo, y el crítico de arriba lo dice igual
         occupied = [p for p in occupied if p not in orphans and p not in unlisted]
+        seen = self.__dict__["_doubt_seen"] = set()   # lo dudoso de esta vuelta; lo que ya se pudo mirar se olvida
         if self.sec is None and occupied:
+            lasting = [p for p in doubtful if self._doubt_lasts(p)]
             occupied = self._waitable([p for p in occupied if p not in doubtful]) + \
-                [p for p in doubtful if not self._doubt_lasts(p)]
+                [p for p in doubtful if p not in lasting]
+            told = self.__dict__.setdefault("_foreign_told", {})
+            for p in lasting:
+                why = f"could not be checked for {UNSURE_WAIT_MAX_S:.0f} s ({verdict_of[p]})"
+                if told.get(p) != why:
+                    told[p] = why
+                    self._event("self_set_not_arx", path=p[:120], why=why, waiting=True)
+        since = self.__dict__.get("_doubt_since")
+        if isinstance(since, dict):
+            for p in [p for p in since if p not in seen]:
+                since.pop(p, None)
         if self.sec is None and occupied and not force:
             self.sec_state = "waiting"
             return
@@ -4532,8 +4556,9 @@ class Keeper:
                 # espera solo al que anotó el gate de este arranque (mismo nombre e ids, únicos en un arranque). Sin
                 # respuesta de systemd («unknown») se espera como antes: no se sabe quién es
                 why = recorded_set_ok(p, self._record_for_wait())
-                if why and not unsure(why) and recorded_set_ok(p, self._prev_for_wait()) is None:
-                    why = None              # el anotado antes por el gate anterior (set_prev): también se espera
+                if why and not unsure(why):
+                    # el anotado antes por el gate anterior (set_prev): también se espera; si no se pudo mirar, la duda
+                    why = _prev_or(recorded_set_ok(p, self._prev_for_wait()), why)
             if unsure(why):
                 if self._doubt_lasts(p):
                     why = f"could not be checked for {UNSURE_WAIT_MAX_S:.0f} s ({why})"
@@ -4552,6 +4577,9 @@ class Keeper:
         """¿Lleva un conjunto dudoso (no se pudo mirar) más de UNSURE_WAIT_MAX_S así? Entonces deja de esperarse y se dice
         (si es el del gate anterior, la salida es la de siempre: el guardián lo pasa y se toma, _may_take)."""
         since = self.__dict__.setdefault("_doubt_since", {})
+        seen = self.__dict__.get("_doubt_seen")
+        if isinstance(seen, set):
+            seen.add(path)
         now = time.monotonic()
         return now - since.setdefault(path, now) > UNSURE_WAIT_MAX_S
 
@@ -4873,9 +4901,10 @@ class Keeper:
             return
         why = recorded_set_ok(sec.path, self._trusted_record())
         prev = self._prev_for_wait()
-        if why and not unsure(why) and prev is not None and recorded_set_ok(sec.path, prev) is None:
-            self.auth["set"] = prev          # el anotado antes (set_prev): pasa a ser el de ahora
-            why = None
+        if why and not unsure(why) and prev is not None:
+            why = _prev_or(recorded_set_ok(sec.path, prev), why)   # set_prev dudoso: la duda, no «no es»
+            if why is None:
+                self.auth["set"] = prev      # el anotado antes (set_prev): pasa a ser el de ahora
         if unsure(why):
             self._adopt_unverified = True    # no se pudo leer ahora: la vuelta siguiente
             return
@@ -8762,46 +8791,50 @@ class Keeper:
                     self._handover_proof(req) is None
                 if taking:
                     self._start_take(self._handover_path(req))   # lab de pinroot: el anotado del gate anterior
-                if self.sec is not None:
-                    if self.sec.path == self._handover_path(req) and not self.totp_wait:
-                        return {"ok": True, "state": self.sec_state, "contract": RELAY_CONTRACT}
-                    if self.sec.path == self._handover_path(req) and self._handover_proof(req) is None:
-                        # el suyo, otra vez registrado (lo habían quitado de «who»): vuelve a leer los secretos
-                        self._load_held()
-                        self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
-                        return {"ok": not self.totp_wait, "state": self.sec_state, "contract": RELAY_CONTRACT}
-                    self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120],
-                                why="has a set")
-                    return {"ok": False, "why": "has a set", "contract": RELAY_CONTRACT}
-                why = self._handover_proof(req)
-                if not why and relay:
-                    why = recorded_set_ok(self._handover_path(req), self._trusted_record())   # N5, otra vez
-                if why:
-                    if taking:
-                        self._end_take(self._handover_path(req))   # el suyo sigue como estaba
-                    self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120], why=why)
-                    return {"ok": False, "why": why, "contract": RELAY_CONTRACT}
-                self._handover = {"path": str(req.get("path") or ""), "ids": req.get("ids") or {}}
                 try:
-                    self._establish_secrets()
-                except Exception as _err:  # noqa: BLE001
-                    vitals.swallowed("selfprotect.Keeper._dispatch", _err)
-                    pass
-                if taking:
-                    self._end_take(self._handover_path(req))   # adoptado: lo del suyo pasa a él y el suyo se quita
-                if self.sec is not None and self.sec.path == self._handover_path(req):
-                    # las sondas de quien lo pasa (el guardián, o el guardián a través del relevo): no son intentos
-                    self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
-                    if not relay and isinstance(req.get("tpm_origins"), dict):
-                        # rev-gatepin15 (Q1): lo que dijo del origen de los paquetes del TPM, de quien lo sabe (el
-                        # guardián, comprobado), no del disco: la lista del TPM sin esperar a su vuelta siguiente
-                        self._tell_origins(req["tpm_origins"])
-                if relay and self.sec is not None and self.sec.path == self._handover_path(req):
-                    self._relay_gap(req.get("gap"))
-                    self._merge_auth(req.get("auth"))    # N6
-                    self.relay_says = None
-                return {"ok": self.sec is not None and not self.totp_wait, "state": self.sec_state,
-                        "contract": RELAY_CONTRACT}
+                    if self.sec is not None:
+                        if self.sec.path == self._handover_path(req) and not self.totp_wait:
+                            return {"ok": True, "state": self.sec_state, "contract": RELAY_CONTRACT}
+                        if self.sec.path == self._handover_path(req) and self._handover_proof(req) is None:
+                            # el suyo, otra vez registrado (lo habían quitado de «who»): vuelve a leer los secretos
+                            self._load_held()
+                            self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
+                            return {"ok": not self.totp_wait, "state": self.sec_state, "contract": RELAY_CONTRACT}
+                        self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120],
+                                    why="has a set")
+                        return {"ok": False, "why": "has a set", "contract": RELAY_CONTRACT}
+                    why = self._handover_proof(req)
+                    if not why and relay:
+                        why = recorded_set_ok(self._handover_path(req), self._trusted_record())   # N5, otra vez
+                    if why:
+                        if taking:
+                            self._end_take(self._handover_path(req))   # el suyo sigue como estaba
+                        self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120], why=why)
+                        return {"ok": False, "why": why, "contract": RELAY_CONTRACT}
+                    self._handover = {"path": str(req.get("path") or ""), "ids": req.get("ids") or {}}
+                    try:
+                        self._establish_secrets()
+                    except Exception as _err:  # noqa: BLE001
+                        vitals.swallowed("selfprotect.Keeper._dispatch", _err)
+                        pass
+                    if taking:
+                        self._end_take(self._handover_path(req))   # adoptado: lo del suyo pasa a él y el suyo se quita
+                    if self.sec is not None and self.sec.path == self._handover_path(req):
+                        # las sondas de quien lo pasa (el guardián, o el guardián a través del relevo): no son intentos
+                        self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
+                        if not relay and isinstance(req.get("tpm_origins"), dict):
+                            # rev-gatepin15 (Q1): lo que dijo del origen de los paquetes del TPM, de quien lo sabe (el
+                            # guardián, comprobado), no del disco: la lista del TPM sin esperar a su vuelta siguiente
+                            self._tell_origins(req["tpm_origins"])
+                    if relay and self.sec is not None and self.sec.path == self._handover_path(req):
+                        self._relay_gap(req.get("gap"))
+                        self._merge_auth(req.get("auth"))    # N6
+                        self.relay_says = None
+                    return {"ok": self.sec is not None and not self.totp_wait, "state": self.sec_state,
+                            "contract": RELAY_CONTRACT}
+                finally:
+                    if taking:
+                        self._end_take(self._handover_path(req))   # si no se cerró arriba (si sí, no hace nada)
         elif op == "relay_rejected" and relay_sender(pid, str(req.get("path") or "")) and \
                 recorded_set_ok(self._handover_path(req), self._trusted_record()) is None:
             # R6: solo del relevo del conjunto anotado (la misma regla que para probar y adoptar, N5)
@@ -14843,11 +14876,14 @@ def findings(events: list[dict]) -> list[dict]:
                                      "in its own", path=e.get("path") or "?"),
                         "fp_key": f"self_tamper|set_unconfirmed|{e.get('path')}"})
         elif a == "self_set_retaken":   # lab de pinroot: el suyo fuera, el anotado del gate anterior dentro
-            out.append({"sev": "med", "kind": "self_tamper",
+            out.append({"sev": "med" if e.get("carried", True) else "high", "kind": "self_tamper",
                         "detail": tr("Arx's gate had made its own set ({own}) while the one of the previous gate ({path}) "
                                      "still guarded the secrets of the codes; the guardian handed that one over, as "
                                      "recorded in the sealed state, and the gate took it: the codes work again",
-                                     own=e.get("own") or "?", path=e.get("path") or "?"),
+                                     own=e.get("own") or "?", path=e.get("path") or "?") +
+                        ("" if e.get("carried", True) else
+                         tr(" (not everything its own set held could be passed to it: what was held for a moment, "
+                            "or an anchor, may be missing until the gate puts it back)")),
                         "why": tr("it happens when the gate starts before it can tell the set is the previous gate's; "
                                   "if it repeats, send this report (arx doctor --json)"),
                         "fp_key": f"self_tamper|set_retaken|{e.get('path')}"})
@@ -16274,6 +16310,12 @@ def _set_pinned(rec) -> bool:
 def unsure(why) -> bool:
     """¿Es un «no se pudo mirar ahora» (UNSURE...) y no un veredicto?"""
     return isinstance(why, str) and why.startswith(UNSURE)
+
+
+def _prev_or(prev_why, why):
+    """Lab de pinroot: lo de set_prev ante un conjunto que no es el anotado de ahora (`why`): el mismo (None), sin
+    poder mirarlo (la duda: se espera, no se da por ajeno), o el motivo de siempre."""
+    return None if prev_why is None else prev_why if unsure(prev_why) else why
 
 
 def _cache_hit(cache: dict, path: str, who_ino: int, firm_s: float):

@@ -46,12 +46,15 @@ class World:
         self.persist_ok = True
         self.alive: set = set()       # los pids vivos (los demás, muertos)
         self.ids_fail: set = set()    # set_ids no se puede leer ahora en estos (EMFILE)
+        self.open_fail: set = set()   # ni sus mapas se pueden abrir ahora (EMFILE)
         self.fds: dict = {}
 
     def obj_get(self, path, flags=0):
         d, name = os.path.dirname(path), os.path.basename(path)
         if d not in self.sets:
             raise OSError(2, "ENOENT")
+        if d in self.open_fail:
+            raise OSError(24, "EMFILE")
         fd = 50000 + len(self.fds)
         self.fds[fd] = (d, name)
         return fd
@@ -128,7 +131,7 @@ class FakeSet:
     def vacate(self, me):
         return False
 
-    def anchor_put(self, kind, aux, aid, at, digest, only=False):
+    def anchor_put(self, kind, aux, aid, at, digest, only=False, new=False):
         self.anchors_now = getattr(self, "anchors_now", {})
         self.anchors_now[(kind, aux, aid)] = (at, digest)
         return True
@@ -345,6 +348,43 @@ class TheGateDiesAtEachStep(_Patched):
         self.assertEqual(b.sec_state, "kernel", "deja de esperarse")
         self.assertIn("self_set_not_arx", [e["action"] for e in b.events], "y se dice")
 
+    def test_the_same_when_its_maps_cannot_be_opened(self):
+        """El anotado vacío, sin poder abrir «files» ni «who» (_unconfirmed en duda): el tope también se dice."""
+        self.gate_a_makes_its_set("before_files")
+        (left,) = list(self.w.sets)
+        self.w.open_fail.add(left)
+        b = keeper(self.w, 20)
+        self.w.caller = 20
+        clock = [1000.0]
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
+            b._establish_secrets()
+            self.assertEqual((b.sec_state, b.events), ("waiting", []))
+            clock[0] += selfprotect.UNSURE_WAIT_MAX_S + 1
+            b._establish_secrets()
+        self.assertEqual(b.sec_state, "kernel")
+        said = [e for e in b.events if e["action"] == "self_set_not_arx"]
+        self.assertEqual(len(said), 1, "no en silencio")
+        self.assertIn("files or who 24", said[0]["why"])
+
+    def test_a_doubt_that_went_away_starts_again_from_zero(self):
+        self.gate_a_makes_its_set(None, guard_alive=True)
+        (left,) = list(self.w.sets)
+        b = keeper(self.w, 20)
+        self.w.caller = 20
+        clock = [1000.0]
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
+            self.w.ids_fail.add(left)
+            b._establish_secrets()                      # t=0: duda
+            self.w.ids_fail.discard(left)
+            for dt in (5, 100, 200):                    # se pudo mirar: se espera como siempre
+                clock[0] = 1000.0 + dt
+                b._establish_secrets()
+            self.w.ids_fail.add(left)
+            clock[0] = 1000.0 + selfprotect.UNSURE_WAIT_MAX_S + 81    # una sola duda, después
+            b._establish_secrets()
+        self.assertEqual(b.sec_state, "waiting", "una duda nueva, no la de antes")
+        self.assertEqual(b.events, [])
+
     def test_killed_once_it_guarded_the_secrets(self):
         """Lo del lab: con `gone` en lo anotado y sin poder abrirlo el que arranca, antes se daba por ajeno."""
         self.gate_a_makes_its_set(None, guard_alive=True)
@@ -432,6 +472,61 @@ class TheWayOutWhenItMadeItsOwn(_Patched):
         c._establish_secrets()
         self.assertEqual(c.sec_state, "waiting", "N0, el anotado antes (set_prev), se espera")
         self.assertNotIn("self_set_not_arx", [e["action"] for e in c.events])
+
+    def test_a_previous_one_that_cannot_be_read_now_is_waited_for(self):
+        """El conjunto en set_prev, con un EMFILE al leer sus ids: duda (se espera), no «no es el anotado»."""
+        b, old = self.stuck()
+        self.w.sets.pop(b.sec.path)
+        self.w.alive.add(99)
+        self.w.ids_fail.add(old)
+        c = keeper(self.w, 30)
+        self.w.caller = 30
+        c._establish_secrets()
+        self.assertEqual(c.sec_state, "waiting")
+        self.assertIsNone(c.sec, "y sin otro al lado")
+        self.assertEqual(c.events, [])
+
+    def test_the_same_once_it_was_handed_over(self):
+        b, old = self.stuck()
+        self.w.sets.pop(b.sec.path)
+        self.w.ids_fail.add(old)
+        c = keeper(self.w, 30)
+        self.w.caller = 30
+        c.sec, c.sec_state = self.w.sets[old]["obj"], "kernel"
+        c._check_adopted()
+        self.assertIs(c.sec, self.w.sets[old]["obj"], "no lo suelta")
+        self.assertTrue(c._adopt_unverified, "lo vuelve a mirar en la vuelta siguiente")
+        self.assertEqual(c.events, [])
+        self.w.ids_fail.discard(old)
+        c._check_adopted()
+        self.assertFalse(c._adopt_unverified)
+        self.assertEqual(c.auth["set"]["name"], os.path.basename(old), "el de antes pasa a ser el de ahora")
+        self.assertEqual(c.events, [])
+
+    def test_what_could_not_be_passed_is_said_and_the_denied_are_kept(self):
+        b, old = self.stuck()
+        own_set = b.sec
+        own_set.anchor_put(14, 0, 1, 3.0, b"w" * 32)
+        own_set.attempts = lambda: [("denied", 1)]
+        own_set.who = {(20, bpflsm.ROLE_GATE, 1020), (99, bpflsm.ROLE_GUARD, 1099)}
+        b._start_take(old)
+        b.sec = adopted = self.w.sets[old]["obj"]
+
+        def full(*a, **kw):
+            raise OSError(7, "E2BIG")
+        adopted.anchor_put = full
+        swallowed = []
+        with mock.patch.object(selfprotect.vitals, "swallowed", lambda where, err: swallowed.append(where)):
+            b._end_take(old)
+        self.assertNotIn(own_set.path or "-", self.w.sets)
+        self.assertEqual(b._attempts_carry, [("denied", 1)], "lo negado aún sin leer, pasado igual")
+        self.assertIn((99, bpflsm.ROLE_GUARD, 1099), adopted.who, "y lo que va después del paso que falló")
+        self.assertEqual(swallowed, ["selfprotect.Keeper._carry_into"])
+        ev = b.events[-1]
+        self.assertEqual((ev["action"], ev.get("carried")), ("self_set_retaken", False))
+        got = selfprotect.findings([dict(ev, at=1.0)])[0]
+        self.assertEqual(got["sev"], "high")
+        self.assertIn("no todo lo que guardaba", got["detail"])
 
     def test_only_that_one_and_only_while_it_cannot_read_the_codes(self):
         b, old = self.stuck()
