@@ -200,6 +200,32 @@ class IdleCost(unittest.TestCase):
         self.assertEqual(sum(1 for c in calls if c[:2] == ["nft", "-a"]), 1)     # solo la primera vez
         self.assertEqual(sum(1 for c in calls if c == ["read"]), 4)
 
+    def test_the_structure_is_listed_without_its_elements(self):
+        self.assertEqual([c for c in self.run_sweeps([7]) if c[:2] == ["nft", "-a"]], [["nft", "-a", "-t"]])
+
+    def test_when_nft_cannot_list_nothing_is_added(self):
+        from arx.modules import profile
+        done = []
+        with mock.patch.object(response, "_is_linux_root", lambda: True), \
+                mock.patch.object(response, "_nft_available", lambda: True), \
+                mock.patch.object(response, "_nft_setup", lambda: True), \
+                mock.patch.object(profile, "load", lambda: {"subjects": {WEB: {"status": "watching"}}}), \
+                mock.patch.object(exfil, "cgroup_ino", lambda p: 7), \
+                mock.patch.object(exfil, "read_counters", lambda: {}), \
+                mock.patch.object(exfil, "apply_rules", lambda *a, **k: done.append(a) or 0), \
+                mock.patch.object(exfil.subprocess, "run", lambda *a, **k: mock.Mock(returncode=1, stdout="", stderr="x")):
+            self.assertEqual(exfil.sweep(now=5000.0), [])
+        self.assertEqual(done, [])
+
+    def test_a_repeated_rule_or_jump_is_removed_and_the_first_stays(self):
+        name = exfil.counter_name(WEB)
+        rule = f'socket cgroupv2 level 2 "{WEB}" counter name "{name}" comment "arx-tx 7" # handle '
+        present = (f"table inet arx {{ # handle 1\n\tcounter {name} {{ # handle 4\n\t}}\n\tchain output {{ # handle 2\n"
+                   f"\t\tjump exfil # handle 10\n\t\tjump exfil # handle 11\n\t}}\n\tchain exfil {{ # handle 3\n"
+                   f"\t\t{rule}20\n\t\t{rule}21\n\t}}\n}}\n")
+        self.assertEqual(exfil.rules_text([WEB], present, {WEB: 7}.get).split("\n")[:-1],
+                         ["delete rule inet arx output handle 11", "delete rule inet arx exfil handle 21"])
+
     def test_a_restarted_service_gets_its_rules_checked_at_once(self):
         calls = self.run_sweeps([7, 7, 9])
         self.assertEqual(sum(1 for c in calls if c[:2] == ["nft", "-a"]), 2)

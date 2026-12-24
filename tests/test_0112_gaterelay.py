@@ -77,6 +77,8 @@ class ByteVM:
                 r[dst] = (r[dst] << r[src]) & self.M64
             elif op == 0x4F:
                 r[dst] |= r[src]
+            elif op == 0x1F:
+                r[dst] = (r[dst] - r[src]) & self.M64
             elif op == 0x37:
                 r[dst] //= imm
             elif op in (0x79, 0x61):
@@ -101,6 +103,9 @@ class ByteVM:
                     pc += off
             elif op == 0x2D:
                 if r[dst] > r[src]:
+                    pc += off
+            elif op == 0x45:
+                if r[dst] & imm & self.M64:
                     pc += off
             elif op == 0x25:
                 if r[dst] > (imm & self.M64):
@@ -1591,7 +1596,8 @@ class N1TheClientChecksTheRelay(unittest.TestCase):
         self.addCleanup(self.fake.close)
         self.rec = {"name": "arx-sec-77", "ids": {"who": 5, "files": 6}, "boot": "b1"}
         for p in (mock.patch.object(selfprotect, "RELAY_SOCK", self.sock),
-                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 31337),
+                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 31337), \
+                  mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True),
                   mock.patch.object(selfprotect, "_relay_main", lambda: 31337),
                   mock.patch.object(selfprotect, "_boot_id", lambda: "b1"),
                   mock.patch.object(bpflsm, "pin_root", lambda: "/sys/fs/bpf")):
@@ -1737,7 +1743,8 @@ class R2TheChallenge(unittest.TestCase):
         self.sock = os.path.join(self.tmp, "gate-relay.sock")
         for p in (mock.patch.object(selfprotect, "RELAY_SOCK", self.sock),
                   mock.patch.object(selfprotect, "_totp_path", lambda: self.totp),
-                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 5150)):
+                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 5150), \
+                  mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -1940,6 +1947,7 @@ class N1ReservedSlots(unittest.TestCase):
 
     def test_the_guardian_still_gets_an_answer(self):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4321), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
             path = self.serve()
@@ -1953,10 +1961,12 @@ class N1ReservedSlots(unittest.TestCase):
         class C:
             pass
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 5150), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: pid == 5150 and path == SET):
             self.assertEqual(k._priority_peer(C()), "relay")
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 6000), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
             self.assertIsNone(k._priority_peer(C()), "el principal de la unidad del relevo no basta")
@@ -1965,6 +1975,7 @@ class N1ReservedSlots(unittest.TestCase):
 
     def test_anyone_else_gets_no_answer(self):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 9999), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
             path = self.serve()
@@ -2187,8 +2198,10 @@ class N4OneReadOfThePackage(unittest.TestCase):
         from arx.modules import upgrade_permit as up
         proc = os.path.join(self.tmp, "proc")
         os.makedirs(os.path.join(proc, "42", "fd"))
+        from test_0112_lim_confianza_manifiestos import make_deb
         deb = os.path.join(self.tmp, "arx_9.9.9_all.deb")
-        open(deb, "wb").close()
+        with open(deb, "wb") as f:                           # un paquete que por dentro es arx
+            f.write(make_deb("arx", "9.9.9", "all", {}))
         with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
             f.write(b"\0".join([b"/tmp/dpkg", b"--unpack", deb.encode()]) + b"\0")
         fake_dpkg = os.path.join(self.tmp, "dpkg")
@@ -2340,7 +2353,7 @@ class ProbesAreNotAttempts(unittest.TestCase):
         import subprocess
         with mock.patch.object(selfprotect, "_set_name_ok", lambda p: True), \
                 mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=1)), \
-                mock.patch.object(selfprotect, "_probe_cache", {}), \
+                mock.patch.object(selfprotect, "_probe_cache", selfprotect.memo.Memo(ttl=60.0)), \
                 mock.patch.object(selfprotect, "_probe_pids", []), \
                 mock.patch.object(selfprotect, "_guarded_idents", lambda: []), \
                 mock.patch.object(selfprotect.runcmd, "run", lambda *a, **kw: subprocess.CompletedProcess(
@@ -2485,20 +2498,26 @@ class RevGatepin8(unittest.TestCase):
                                                            for h, l, _b, _n in bpflsm.SEC_PROGRAMS]):
             g.files = {(8, 77, 0)}
             self.assertTrue(g.upgrade_programs())
-        # pinroot: un conjunto de antes recibe `lead` y `gone` (sus ids en «ids» antes de fijarlos) antes de los programas
-        self.assertEqual(sorted(os.path.basename(p) for p in pinned if os.path.basename(p) in ("lead", "gone")),
-                         ["gone", "lead"])
+        # pinroot y sysctl: un conjunto de antes recibe los mapas de los esquemas que le faltan (sus ids en «ids» antes
+        # de fijarlos, con IDS_ANY_FD para `gone`) antes de los programas
+        bare = [os.path.basename(p)[:-len(bpflsm.MEND_SUFFIX)] if p.endswith(bpflsm.MEND_SUFFIX) else os.path.basename(p)
+                for p in pinned]
+        names = sorted(n for n in bare if n in ("lead", "gone", "knobs", "judged"))
+        self.assertEqual(names, ["gone", "judged", "knobs", "lead"])
         self.assertEqual(struct.unpack("<I", k.m[6][struct.pack("<I", g.ids["gone"])])[0], bpflsm.IDS_ANY_FD)
         self.assertEqual(struct.unpack("<I", k.m[6][struct.pack("<I", g.ids["lead"])])[0], 1)
         self.assertLess(order.index(("upd", 6)), order.index("attach"))
         self.assertEqual(g.schema, bpflsm.SET_SCHEMA)
         self.assertEqual(struct.unpack("<I", k.m[7][struct.pack("<I", 0)])[0], bpflsm.SET_SCHEMA)
-        first_replace = next(i for i, o in enumerate(order) if isinstance(o, tuple) and o[0] == "replace")
-        self.assertTrue(all(o == "attach" for o in order[:first_replace] if not (isinstance(o, tuple) and o[0] == "upd")),
-                        "todos enganchados antes de sustituir")   # (las escrituras de ensure_maps van antes, pinroot)
+        # los enlaces: los mapas nuevos también se fijan con un nombre temporal y un renombrado (replace_pin), antes
+        first_replace = next(i for i, o in enumerate(order) if isinstance(o, tuple) and o[0] == "replace" and
+                             o[1].startswith("l_"))
+        self.assertTrue(all(o == "attach" for o in order[:first_replace]
+                            if not (isinstance(o, tuple) and (o[0] == "upd" or not o[1].startswith("l_")))),
+                        "todos enganchados antes de sustituir")   # (los mapas nuevos van antes: pinroot y sysctl)
         # n4 (rev-gatepin9): los nueve, no uno: ningún enlace se sustituye hasta que todos los nuevos están enganchados
         self.assertEqual(order[:first_replace].count("attach"), len(bpflsm.SEC_PROGRAMS))
-        replaced = [o[1] for o in order if isinstance(o, tuple) and o[0] == "replace"]
+        replaced = [o[1] for o in order if isinstance(o, tuple) and o[0] == "replace" and o[1].startswith("l_")]
         self.assertEqual(sorted(replaced), sorted(link for _h, link, _b, _n in bpflsm.SEC_PROGRAMS))
         self.assertTrue(all("." not in os.path.basename(p) for p in pinned), "H0: bpffs niega los nombres con punto")
         # el esquema sube después de la última sustitución
@@ -2647,7 +2666,7 @@ class RevGatepin8(unittest.TestCase):
         made = []
         self.listed = []
         guard = mock.Mock(path=SET2)
-        guard.generation = lambda: 3
+        guard.generation, guard.anchors = lambda: 3, dict
 
         def set_files(files, gen=None):         # como SecretGuard: con la generación de antes de calcular la lista
             self.assertEqual(gen, 3)
@@ -2655,6 +2674,7 @@ class RevGatepin8(unittest.TestCase):
             return True
         guard.set_files = set_files
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
+                mock.patch.object(bpflsm, "anchor_entries", lambda root=None: None), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: verdict), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \

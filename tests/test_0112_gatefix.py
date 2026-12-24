@@ -325,11 +325,14 @@ class ServiceOrder(unittest.TestCase):
             start_follow = rec("keeper.start_follow")
             sync = rec("keeper.sync")
             poll = rec("keeper.poll", [])
+            check_runs = rec("keeper.check_runs")
             close = rec("keeper.close")
 
         def loop_once(g):
             calls.append("loop_once")
-            g.stop.set()
+            g.rounds.first.wait(5)            # las marcas las pone el hilo de los repasos (gaterounds)
+            if "READY=1" in calls:
+                g.stop.set()
         from arx.modules import provenance
         def release(g):
             calls.append("release")
@@ -380,8 +383,8 @@ class ServiceOrder(unittest.TestCase):
         for early in ("mark_data", "keeper.sync", "signals"):
             self.assertLess(calls.index(early), calls.index("mark_files"), (early, calls))
         self.assertLess(calls.index("mark_zones"), calls.index("READY=1"))
-        self.assertLess(calls.index("READY=1"), calls.index("loop_once"))
-        self.assertEqual(calls[calls.index("loop_once") + 2], "release")   # tras la vuelta (bpf_poll), lo primero
+        last = max(i for i, c in enumerate(calls) if c == "loop_once")
+        self.assertEqual(calls[last + 2], "release")   # tras la vuelta (bpf_poll), lo primero
 
     def test_the_writer_is_done_when_the_service_returns(self):
         """El escritor esperaba hasta un minuto a despertar y escribía después: en la suite, en el directorio de estado
@@ -556,6 +559,7 @@ class GuardToGate(unittest.TestCase):
         t = threading.Thread(target=b.sendall, args=(req,))   # más de lo que cabe en el búfer: a la vez que se lee
         t.start()
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [77] if unit == "arx.service"
                                   else []):
             k._handle(a)
@@ -594,7 +598,8 @@ class GuardToGate(unittest.TestCase):
         self.addCleanup(lambda: (stop.set(), t.join(2)))
         t0 = _t.monotonic()
         with mock.patch.object(selfprotect, "REQUEST_DEADLINE_S", 0.5), \
-                mock.patch.object(selfprotect, "_peer_pid", lambda c: 999):
+                mock.patch.object(selfprotect, "_peer_pid", lambda c: 999), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
             k._handle(a)
         self.assertLess(_t.monotonic() - t0, 2.0)
         self.assertEqual(told, [])

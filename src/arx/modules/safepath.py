@@ -25,9 +25,11 @@ su `fstat`.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import platform
+import re
 import stat
 import struct
 import sys
@@ -145,43 +147,60 @@ def _may_write(path: str, dirfd: int | None = None) -> bool:
     return True
 
 
-def write_file(path: str, data, mode: int, exclusive: bool = False, owner: tuple[int, int] | None = None,
-               label: str | None = None, caps: bytes | None = None) -> bool:
-    """Escribe `data` (bytes, o un fichero abierto que se copia por bloques) en `path` (creándolo; con `exclusive`,
-    solo si no existe) y le pone `mode` (y, si se dan, dueño y etiqueta SELinux) sobre el propio descriptor. False si
-    la ruta no es de fiar o no se pudo. Nunca sigue un enlace en el último componente."""
-    if not _may_write(path):
-        return False
-    hit = open_parent(path)
-    if hit is None:
-        return False
-    dfd, name = hit
-    if not _may_write(path, dfd):
-        os.close(dfd)
-        return False
+def create(path: str, data, mode: int, owner: tuple[int, int] | None = None,
+           label: str | None = None, caps: bytes | None = None) -> None:
+    """Crea `path` (solo si no existe: para sustituir, `put`) con `data` (bytes, o un fichero abierto que se copia por bloques) y le
+    pone `mode` (y, si se dan, dueño y etiqueta SELinux) sobre el propio descriptor. Vuelve cuando ya está entero en el disco, con
+    su nombre; si no se pudo lanza (UnsafePath si la ruta no es de fiar) y no queda nada a medias. Nunca sigue un enlace en el
+    último componente."""
+    from arx import config
+    config.write_check(path)
+    dfd, name = _parent_for(path)
     try:
-        # O_NONBLOCK: una FIFO puesta ahí no deja a root esperando para siempre
-        flags = os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | NOFOLLOW | (os.O_EXCL if exclusive else os.O_TRUNC)
+        config.write_check(path, dfd)
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600, dir_fd=dfd)
         try:
-            fd = os.open(name, flags, 0o600, dir_fd=dfd)
-        except OSError:
-            return False
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return False
-            if label:  # la etiqueta antes que el contenido: nunca hay un instante con el contenido y otra etiqueta
-                from arx.modules import selinux
-                selinux.set_label(fd, label)
-            _write(fd, data)
-            _apply(fd, mode, owner, None)
-            _set_caps(fd, caps)
-            return True
-        except OSError:
-            return False
+            with or_gone(dfd, name):
+                if label:  # la etiqueta antes que el contenido: nunca hay un instante con el contenido y otra etiqueta
+                    from arx.modules import selinux
+                    selinux.set_label(fd, label)
+                _write(fd, data)
+                _apply(fd, mode, owner, None)
+                _set_caps(fd, caps)
+                os.fsync(fd)
+                config.sync_dirfd(dfd)
         finally:
             os.close(fd)
+    except OSError as e:
+        raise config.about(e, path)
     finally:
         os.close(dfd)
+
+
+class UnsafePath(OSError):
+    """La ruta pasa por un enlace que no es de fiar."""
+
+
+def _parent_for(path: str) -> tuple[int, str]:
+    """`open_parent`, para quien tiene que decir por qué no: lanza."""
+    hit = open_parent(path)
+    if hit is None:
+        if not os.path.isdir(os.path.dirname(path)):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), os.path.dirname(path))
+        raise UnsafePath(errno.ELOOP, "the path goes through a link that is not trusted", path)
+    return hit
+
+
+@contextlib.contextmanager
+def or_gone(dfd: int, name: str):
+    """Lo que se crea en la carpeta de otro (un cebo, un fichero que vuelve): si el bloque no lo termina, el fichero a medias se
+    quita."""
+    try:
+        yield
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=dfd)
+        raise
 
 
 def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = None,
@@ -194,16 +213,24 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
 
     «ok», «label» (sustituido, pero la etiqueta no se pudo poner), «unsafe» (la ruta pasa por un enlace que no es de
     fiar) o «error»."""
-    import secrets
-    if not _may_write(path):
-        return "error"
-    hit = open_parent(path)
-    if hit is None:
+    try:
+        return "ok" if put(path, data, mode, owner, label) else "label"
+    except (UnsafePath, FileNotFoundError):   # sin directorio donde ponerlo, tampoco hay ruta de fiar
         return "unsafe"
-    dfd, name = hit
-    if not _may_write(path, dfd):
-        os.close(dfd)
+    except OSError:
         return "error"
+
+
+def put(path: str, data, mode: int, owner: tuple[int, int] | None = None, label: str | None = None) -> bool:
+    """Lo mismo que `replace_file`, para quien tiene que decir por qué no pudo: lanza el OSError de lo que falló (sin sitio, un
+    error del disco), con el fichero de antes entero en su sitio, y no da por puesto lo que no llegó al disco con su nombre
+    (`config.NotDurable`: el fichero ya es el nuevo).
+    Devuelve si quedó con su etiqueta."""
+    import secrets
+
+    from arx import config
+    config.write_check(path)
+    dfd, name = _parent_for(path)
     tmp = f".arx-restore-{secrets.token_hex(8)}"  # corto: el nombre original puede llenar los 255 bytes
     # en un árbol de Arx, el temporal en su .arx-tmp (de ahí solo sale por el rename de abajo); si no, junto al fichero
     tdfd = dfd
@@ -215,13 +242,11 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
         except OSError:
             tdfd = dfd
     try:
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | NOFOLLOW, 0o600, dir_fd=tdfd)
-        except OSError:
-            return "error"
+        config.write_check(path, dfd)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | NOFOLLOW, 0o600, dir_fd=tdfd)
         placed = False
         try:
-            label_ok = True
+            data, label_ok = data.encode("utf-8") if isinstance(data, str) else data, True
             if label:
                 from arx.modules import selinux
                 label_ok = selinux.set_label(fd, label)
@@ -231,18 +256,18 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
             try:
                 st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
                 if stat.S_ISDIR(st.st_mode):
-                    return "error"  # un directorio en su sitio: no se toca
+                    raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)  # un directorio en su sitio: no se toca
             except FileNotFoundError:
                 pass
             os.rename(tmp, name, src_dir_fd=tdfd, dst_dir_fd=dfd)
             placed = True
             try:
-                os.fsync(dfd)
-            except OSError:
-                pass
-            return "ok" if label_ok else "label"
-        except OSError:
-            return "error"
+                config.sync_dirfd(dfd)
+            except OSError as e:
+                config.say_unwritten(path, e)
+                raise config.not_durable(path, e) from e
+            config._note_written(path)
+            return label_ok
         finally:
             os.close(fd)
             if not placed:
@@ -250,6 +275,8 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
                     os.unlink(tmp, dir_fd=tdfd)
                 except OSError:
                     pass
+    except OSError as e:
+        raise config.about(e, path)
     finally:
         if tdfd != dfd:
             os.close(tdfd)
@@ -1120,6 +1147,29 @@ def open_in_root(rootdir: str, path: str) -> tuple[int, os.stat_result] | None:
         os.close(rfd)
 
 
+def stat_as(rootdir: str, name: str, start: str | None = None) -> tuple[os.stat_result, str | None] | None:
+    """(stat, ruta de verdad dentro de esa raíz) de `name` tal como lo resuelve un proceso cuya raíz es `rootdir`
+    (/proc/<pid>/root), desde `start` si es una ruta relativa (/proc/<pid>/cwd, /proc/<pid>/fd/N): un enlace absoluto
+    empieza en esa raíz y no en la del host, y `..` no sale de ella. Tramo a tramo, por descriptores: vale en cualquier
+    núcleo. La ruta es None si se partió de `start`. None si no está o no se puede mirar (fusefence.resolve)."""
+    from arx.modules import fusefence
+    m = re.match(r"/proc/(\d+)/", rootdir)
+    got = fusefence.resolve(rootdir, name, start, pid=int(m.group(1)) if m else None)
+    if got is None:
+        return None
+    fd, st, real = got
+    if fd is not None:
+        os.close(fd)
+    return st, None if real is None else "/" + "/".join(real)
+
+
+def gone_as(rootdir: str, name: str) -> bool:
+    """¿No hay nada en esa ruta, tal como la ve un proceso cuya raíz es `rootdir`? De lo que sirve el FUSE de una cuenta
+    no se sabe, y no se le pregunta: no."""
+    from arx.modules import fusefence
+    return stat_as(rootdir, name) is None and fusefence.last_why() != "risky"
+
+
 def _foreign_fuse(rootdir: str, path: str) -> bool:
     """L4-7: ¿pasa `path`, visto desde la raíz de otro proceso, por un FUSE de SU espacio de montajes? (fuse-overlayfs
     de un contenedor sin root, un FUSE montado dentro de un espacio de usuario: el demonio es de esa cuenta.)"""
@@ -1134,7 +1184,7 @@ def _foreign_fuse(rootdir: str, path: str) -> bool:
     except OSError:
         return False
     norm = os.path.normpath("/" + path.lstrip("/"))
-    return any(fusefence.is_fuse(x) and fusefence._under(norm, x["point"]) for x in mounts)
+    return any(fusefence.is_fuse(x) and fusefence.under(norm, x["point"]) for x in mounts)
 
 
 def read_fd(fd: int, limit: int) -> bytes:

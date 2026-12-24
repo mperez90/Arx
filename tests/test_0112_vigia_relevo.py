@@ -63,30 +63,53 @@ class TheLock(_Pair):
 
 
 class TheHandover(_Pair):
-    def test_the_new_one_listens_and_the_old_one_leaves(self):
+    def test_with_both_groups_the_new_one_listens_before_the_old_one_lets_go(self):
         t, out = self.old_gives()
-        new = dnsearly.Handover(self.addr)
-        took = new.take()
+        took = dnsearly.Handover(self.addr).take()
         self.assertIsNotNone(took)
-        self.assertEqual(self.events, ["released"])        # el grupo, suelto antes de que el nuevo escuche
+        self.assertEqual(self.events, [])                  # el viejo, listo y aún escuchando
+        took.sendall(b"bound\n")                          # el nuevo ya escucha en el otro grupo
+        self.assertTrue(dnsearly._line(took).startswith(b"released"))
+        took.close()
+        t.join(5)
+        self.assertTrue(out["left"])
+        self.assertEqual(self.events, ["released"])
+
+    def test_a_cut_before_the_new_one_listens_leaves_the_old_one_listening(self):
+        t, out = self.old_gives()
+        took = dnsearly.Handover(self.addr).take()
+        took.close()                                       # el nuevo muere antes de escuchar: nada se soltó
+        t.join(5)
+        self.assertFalse(out["left"])
+        self.assertEqual(self.events, [])
+        self.assertFalse(self.old.asked.is_set())          # y puede volver a darlo
+
+    def test_with_one_group_the_old_one_lets_go_first(self):
+        t, out = self.old_gives()
+        took = dnsearly.Handover(self.addr).take()
+        took.sendall(b"release\n")
+        self.assertTrue(dnsearly._line(took).startswith(b"released"))
         took.sendall(b"bound\n")
         took.close()
         t.join(5)
         self.assertTrue(out["left"])
-        self.assertNotIn("rebound", self.events)
+        self.assertEqual(self.events, ["released"])
 
-    def test_a_cut_before_the_new_one_listens_brings_the_old_one_back(self):
+    def test_with_one_group_a_cut_after_the_release_brings_the_old_one_back(self):
         t, out = self.old_gives()
         took = dnsearly.Handover(self.addr).take()
+        took.sendall(b"release\n")
+        dnsearly._line(took)
         took.close()                                       # el nuevo muere sin llegar a escuchar
         t.join(5)
         self.assertFalse(out["left"])
         self.assertEqual(self.events, ["released", "rebound"])
-        self.assertFalse(self.old.asked.is_set())          # y puede volver a darlo
 
-    def test_a_cut_after_the_new_one_listens_without_saying_so(self):
+    def test_with_one_group_a_cut_after_the_new_one_listens_without_saying_so(self):
         t, out = self.old_gives(rebind_ok=False)           # el grupo ya es del nuevo: el viejo no lo recupera
         took = dnsearly.Handover(self.addr).take()
+        took.sendall(b"release\n")
+        dnsearly._line(took)
         took.close()
         t.join(5)
         self.assertTrue(out["left"])                       # el que sobra es el viejo
@@ -97,12 +120,119 @@ class TheHandover(_Pair):
         self.assertFalse(self.old.asked.is_set())
         self.assertEqual(len(self.old.refused), 1)
 
+    def test_one_that_fails_does_not_leave_the_next_without_it(self):
+        broken = [True]
+
+        def who(pid, main=False):
+            if main and broken:
+                broken.pop()
+                raise ValueError("una lectura rota")
+            return True
+        with mock.patch.object(dnsearly, "is_dns_watch", who), mock.patch.object(dnsearly, "HANDOVER_RETRY_S", 0.01), \
+                mock.patch.object(dnsearly.vitals, "counted") as counted:
+            self.assertIsNone(dnsearly.Handover(self.addr).take())
+            t, out = self.old_gives()
+            took = dnsearly.Handover(self.addr).take()
+            took.sendall(b"bound\n")
+            self.assertTrue(dnsearly._line(took).startswith(b"released"))
+            t.join(5)
+        self.assertTrue(out["left"])
+        self.assertEqual([c.args[0] for c in counted.call_args_list], ["dnsearly.handover"])
+
+    def test_another_program_that_connects_and_says_nothing_is_not_waited_for(self):
+        import socket
+        import time
+        with mock.patch.object(dnsearly, "is_dns_watch", lambda pid, main=False: not main):
+            quiet = [socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) for _ in range(20)]
+            began = time.monotonic()
+            for s in quiet:
+                s.settimeout(5)
+                s.connect(self.addr)
+                self.assertEqual(s.recv(1), b"")             # se le corta al momento
+                s.close()
+        self.assertLess(time.monotonic() - began, dnsearly.HANDOVER_WAIT_S / 2)
+        self.assertEqual(len(self.old.refused), 16)
+
     def test_the_new_one_asks_only_arxs_dns_watch(self):
         self.arx = False
         new = dnsearly.Handover(self.addr)
         self.assertIsNone(new.take())
         self.assertEqual(len(new.refused), 1)
         self.assertFalse(self.old.asked.is_set())
+
+
+class TheNewOneTakesOver(unittest.TestCase):
+    """_take_over: con las reglas en los dos grupos escucha en el libre y después pide que suelte el viejo; si no, le pide
+    antes que lo suelte. El grupo pasa a un estado leído otra vez (lo que el viejo guardó al soltarlo)."""
+
+    class W:
+        made = []
+
+        def __init__(self):
+            self.sock = self.group = self.changes = None
+            self.retry_at = 0.0
+            self.binds = []
+            TheNewOneTakesOver.W.made.append(self)
+
+        def bind(self, groups=(dnsearly.GROUP,)):
+            self.binds.append(groups)
+            self.sock, self.group, self.changes = object(), groups[-1], "changes"
+            return True
+
+    def run_take(self, dual, answers):
+        import socket
+        a, b = socket.socketpair()
+        self.W.made = []
+        seen = []
+
+        def peer():
+            for ans in answers:
+                seen.append(dnsearly._line(b))
+                b.sendall(ans)
+            seen.append(dnsearly._line(b))
+            b.close()
+        t = threading.Thread(target=peer, daemon=True)
+        t.start()
+        with mock.patch.object(dnsearly, "rules_dual", lambda: dual), mock.patch.object(dnsearly, "Watch", self.W):
+            first = self.W()
+            got = dnsearly._take_over(first, a)
+        t.join(5)
+        return first, got, seen
+
+    def test_with_both_groups(self):
+        first, got, seen = self.run_take(True, [b"released\n"])
+        self.assertEqual(first.binds, [dnsearly.GROUPS])
+        self.assertEqual(seen[0], b"bound\n")
+        self.assertIsNot(got, first)                       # el estado, leído otra vez
+        self.assertEqual((got.group, got.changes), (dnsearly.GROUPS[-1], "changes"))
+
+    def test_with_one_group(self):
+        first, got, seen = self.run_take(False, [b"released\n"])
+        self.assertEqual(seen[:2], [b"release\n", b"bound\n"])
+        self.assertEqual(first.binds, [dnsearly.GROUPS])
+
+
+class TheRulesLogToBothGroups(unittest.TestCase):
+    """El nuevo solo escucha en el otro grupo si las reglas, vistas desde el núcleo, registran en los dos (cada regla
+    lleva su prefijo una vez por grupo); con las de antes (un grupo) el viejo suelta primero."""
+
+    def dump(self, per_rule):
+        def req(msg, attrs, dump=False):
+            needle = (dnsearly.PREFIX if b"input" in attrs else dnsearly.PREFIX_Q).encode() + b"\0"
+            return [(dnsearly.NFT_MSG_NEWRULE, b"x" + needle * per_rule) for _ in range(2)]
+        return req
+
+    def test_both(self):
+        with mock.patch.object(dnsearly, "_nft_request", self.dump(2)):
+            self.assertTrue(dnsearly.rules_dual())
+
+    def test_the_rules_of_before(self):
+        with mock.patch.object(dnsearly, "_nft_request", self.dump(1)):
+            self.assertFalse(dnsearly.rules_dual())
+
+    def test_unreadable(self):
+        with mock.patch.object(dnsearly, "_nft_request", lambda *a, **k: -1):
+            self.assertFalse(dnsearly.rules_dual())
 
 
 class WhoIsTheDNSWatch(unittest.TestCase):

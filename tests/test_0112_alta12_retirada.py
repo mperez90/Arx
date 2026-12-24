@@ -150,14 +150,18 @@ class Uninstalling(_WithTPM, _Gate):
     def test_a_cut_in_the_middle_of_the_files_lands_on_the_strict_side(self):
         """Lo de /etc/arx ya borrado y lo de /var/lib/arx aún no: el gate que vuelve no lo da por una primera vez."""
         self.k.permits["remove"] = _permit()
-        real, n = shutil.rmtree, []
+        real, n = uninstall.fswalk.rmtree, []
 
-        def second_fails(path, *a, **kw):
+        def second_fails(path):
             n.append(path)
-            if len(n) == 2:
+            return len(n) != 2 and real(path)
+        rmdir = os.rmdir
+
+        def its_reason(path, *a, **kw):
+            if n[1:2] == [path]:
                 raise OSError(5, "Input/output error")
-            return real(path, *a, **kw)
-        with mock.patch.object(uninstall.shutil, "rmtree", second_fails):
+            return rmdir(path, *a, **kw)
+        with mock.patch.object(uninstall.fswalk, "rmtree", second_fails), mock.patch.object(os, "rmdir", its_reason):
             rc, out = self.run_it()
         self.assertEqual(rc, 1, out)
         self.assertNotEqual(self.fresh(), [])
@@ -324,6 +328,8 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
         for p in stubs:
             p.start()
             self.addCleanup(p.stop)
+        from _stopped import stopped_for
+        stopped_for(self)      # systemd contesta al show: sus unidades, paradas y sin nadie en su cgroup
         self.cg = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.cg, True)
         p = mock.patch.object(service, "CGROUP_FS", self.cg)
@@ -346,6 +352,21 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
     def run_it(self):
         with redirect_stdout(io.StringIO()):
             return service.uninstall()
+
+    def test_nor_its_proxy_its_slice_limits_or_its_learn_timer(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        proxy = os.path.join(d, "arx.service.d", "60-arx-proxy.conf")
+        sl = os.path.join(d, "arx.slice")
+        limits = os.path.join(sl + ".d", "60-arx-limits.conf")
+        for p in (proxy, limits):
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, "w").close()
+        with mock.patch.object(service, "PROXY_DROPIN", proxy), mock.patch.object(service, "SLICE_PATH", sl):
+            self.assertEqual(self.run_it(), 0)
+        self.assertFalse(os.path.exists(proxy))
+        self.assertFalse(os.path.exists(limits))
+        self.assertIn(("disable", "--now", "arx-learn.timer"), self.calls)   # no apunta a un programa que ya no está
 
     def test_nothing_of_arx_is_left(self):
         from arx.modules import gate

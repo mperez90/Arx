@@ -43,9 +43,7 @@ def record(entry: dict, now: datetime | None = None) -> None:
     line = json.dumps(e, ensure_ascii=False, default=str)
     path = _dir() / f"{now:%Y-%m}.jsonl"
     with _lock:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        config.append_line(path, line)
 
 
 def entries(days: int = 90, now: datetime | None = None) -> list[dict]:

@@ -267,7 +267,7 @@ class SshTunnelResponse(unittest.TestCase):
         sensors._cpu_seen.clear()
         sensors._ssh_learn.clear()
         for target, name, value in (
-                (sensors, "_verified_exe", lambda exe, now: False),
+                (sensors, "_verified_exe", lambda exe, now, *_who: False),
                 (sensors, "_proc_cgroup", lambda pid: "x"),
                 (sensors, "_in_a_container", lambda cg, pid=None: False),
                 (sensors, "_unit_of_pid", lambda pid: None),

@@ -494,8 +494,8 @@ class TheMapsOfTheTreesInTheSet(_Maps, unittest.TestCase):
             self.assertEqual(got[k], (bpflsm.BPF_MAP_TYPE_HASH, 0), f"{k}: lo escribe un programa")
         self.assertIn("left", bpflsm.SEC_ANY_FD, "ni para leer sin estar registrado")
         self.assertLessEqual(set(bpflsm.TREE_MAPS), set(bpflsm.SEC_OPTIONAL))
-        self.assertLessEqual(set(bpflsm.TREE_MAPS), set(bpflsm.SEC_UPGRADE_MAPS))
-        self.assertEqual(bpflsm.SEC_UPGRADE_MAPS[:2], ("lead", "gone"))
+        self.assertEqual(bpflsm.SEC_NEW_MAPS[bpflsm.TREE_SCHEMA], bpflsm.TREE_MAPS, "los trae su esquema al subir")
+        self.assertEqual(bpflsm.TREE_SCHEMA, bpflsm.SET_SCHEMA)
 
     def test_names_for_the_kernel(self):
         for name in bpflsm.TREE_MAPS:
@@ -519,7 +519,8 @@ class TheMapsOfTheTreesInTheSet(_Maps, unittest.TestCase):
         off = {k: 1 + i for i, k in enumerate(("group_leader", "start", "f_inode", "i_ino", "i_sb", "s_dev",
                                                 "d_inode", "mnt_sb", "map_id", "i_generation", "tgid", "pid",
                                                 "s_magic", "d_name", "qstr_name", "p_dentry", "d_parent",
-                                                "real_parent"))}
+                                                "real_parent", "p_type", "p_len", "p_insns", "p_aux", "a_id",
+                                                "a_dst"))}
         off.update({h: 1 for h in bpflsm.SEC_HOOKS})
         with mock.patch.object(bpflsm, "map_create", create), \
                 mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \

@@ -203,7 +203,7 @@ class CredexecOrder(unittest.TestCase):
         self.k.lin_lock = selfprotect.threading.Lock()
         self.k.lin, self.k.lin_why, self.k.kc_why = None, None, None
         self.k.retry = {"kcover": selfprotect.Backoff(), "lineage": selfprotect.Backoff()}
-        self.k.maps = object()
+        self.k.maps, self.k.sg = object(), None
         self.lineage_ok = [True]
 
         def load_lineage():

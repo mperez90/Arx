@@ -53,6 +53,9 @@ gzip -9n -c "$ROOT/packaging/arx.1" > "$TOP/stage/arx.1.gz"
 # .deb (service.NEEDRESTART_TEXT)
 "$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from arx.modules import service; sys.stdout.write(service.NEEDRESTART_TEXT)' \
   "$ROOT/src" > "$TOP/stage/50-arx.conf"
+# 0.1.2: unix_diag en cada arranque (el gate comprueba con él quién tiene el otro extremo de sus conexiones), como el .deb
+printf '%s\n' "# Arx: the gate checks who holds the other end of each of its connections (sock_diag of unix sockets)" \
+  "unix_diag" > "$TOP/stage/arx-modules.conf"
 cat > "$TOP/stage/arx" <<'EOF'
 #!/bin/sh
 # El primer Python ≥ 3.10 que haya: en EL9 el de sistema (python3) es 3.9 y Arx corre con python3.11 o 3.12.
@@ -99,6 +102,7 @@ install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys
 install -D -m 0644 $TOP/stage/maintainers %{buildroot}/usr/lib/arx/keys/maintainers
 install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/maintainers.sig
 install -D -m 0644 $TOP/stage/50-arx.conf %{buildroot}/etc/needrestart/conf.d/50-arx.conf
+install -D -m 0644 $TOP/stage/arx-modules.conf %{buildroot}/usr/lib/modules-load.d/arx.conf
 
 %files
 /usr/lib/arx/arx.pyz
@@ -109,6 +113,7 @@ install -D -m 0644 $TOP/stage/50-arx.conf %{buildroot}/etc/needrestart/conf.d/50
 /usr/lib/arx/keys/maintainers
 /usr/lib/arx/keys/maintainers.sig
 %config(noreplace) /etc/needrestart/conf.d/50-arx.conf
+/usr/lib/modules-load.d/arx.conf
 %dir /etc/needrestart
 %dir /etc/needrestart/conf.d
 %dir /usr/lib/arx
@@ -118,6 +123,8 @@ install -D -m 0644 $TOP/stage/50-arx.conf %{buildroot}/etc/needrestart/conf.d/50
 # 0.1.2 (W3): la instalación de este paquete, para el paso de lo vigilado a la forma estricta (arx migrate-state): esta
 # versión, ahora. La quita el %post
 mkdir -p /run/arx 2>/dev/null && printf '%s\n' "$VERSION" > /run/arx/package-transaction 2>/dev/null || :
+# la versión que había, para la línea del script post (el rpm no se la pasa)
+{ mkdir -p /run/arx && /usr/bin/arx --version | sed -n 's/^Arx //p' > /run/arx/pkg-old-version; } 2>/dev/null || :
 # \$1 = 1 instalación, ≥ 2 actualización. Antes de sustituir el archive (zipimport lo reabre en cada import perezoso,
 # B63): el gate se para y el guardián se para con una parada planeada y una marca para volver a arrancarlo, como el
 # preinst del .deb. También en una instalación (\$1 = 1) que sustituye a un Arx instalado a mano que ya corre.
@@ -265,7 +272,11 @@ if [ -d /etc/arx ]; then
   /usr/bin/arx migrate-state || true
 fi
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
-  /usr/bin/arx service refresh-maintenance >/dev/null 2>&1 || true
+  # lo que falle se ve en la salida de dnf (nunca en silencio); los drop-ins de la autoprotección siguen puestos
+  if ! ARXOUT=\$(/usr/bin/arx service refresh-maintenance 2>&1); then
+    echo "arx: refreshing Arx's units after the upgrade failed (they stay as they were; run  sudo arx service refresh-maintenance  again):" >&2
+    printf '%s\n' "\$ARXOUT" | tail -n 5 | sed 's/^/arx:   /' >&2
+  fi
   if [ -f "\$MARK" ]; then
     if systemctl start arx.service; then rm -f "\$MARK"; else
       echo "arx: arx.service did not start after the upgrade; fix it and start it" >&2
@@ -273,11 +284,17 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
   fi
 fi
 rm -f /run/arx/package-transaction
-if [ "\$1" -eq 1 ]; then
+# 0.1.2: en una actualización de un Arx ya configurado, una línea (de qué versión a cuál) y lo que quede pendiente;
+# la guía de instalación, solo cuando aún no está configurado (como el postinst del .deb)
+OLDV=\$(cat /run/arx/pkg-old-version 2>/dev/null || true); rm -f /run/arx/pkg-old-version
+if [ "\$1" -ge 2 ] && [ -f /etc/arx/config.json ]; then
+  echo "Arx \${OLDV:-?} -> $VERSION: updated."
+  [ -f /etc/systemd/system/arx.service ] || echo "  pending: the 24/7 defense is not installed:  sudo arx service install"
+else
   cat <<'MSG'
 
 Arx installed. To put it on guard:
-  sudo arx setup            # language, LLM model, authorization word, license
+  sudo arx setup            # language, your account (passphrase and authenticator app), AI model, license
   sudo arx recon            # map the server
   sudo arx learn            # learn what is normal (repeat over a few days)
   sudo arx learn --seal     # seal the baseline
@@ -330,8 +347,12 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
       /etc/audit/rules.d/50-arx.rules
     rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
     rm -f /etc/systemd/system/arx.service.d/60-arx-limits.conf /etc/systemd/system/arx-gate.service.d/60-arx-limits.conf \\
-      /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf
-    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d 2>/dev/null || true
+      /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf /etc/systemd/system/arx.slice.d/60-arx-limits.conf \\
+      /etc/systemd/system/arx-maintenance.slice.d/60-arx-limits.conf /etc/systemd/system/arx.service.d/60-arx-proxy.conf
+    systemctl disable --now arx-learn.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/arx-learn.timer /etc/systemd/system/arx-learn.service
+    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d \\
+      /etc/systemd/system/arx.slice.d /etc/systemd/system/arx-maintenance.slice.d 2>/dev/null || true
     rm -f /var/lib/arx/dns_early.json
     systemctl daemon-reload 2>/dev/null || true
   fi

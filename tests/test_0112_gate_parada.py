@@ -126,7 +126,8 @@ class TheGuardTellsTheGate(_Env):
         self.addCleanup(a.close)
         self.addCleanup(b.close)
         a.sendall((json.dumps(req) + "\n").encode())
-        with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
             keeper._handle(b)
         return json.loads(a.recv(4096).decode() or "{}")
 
@@ -189,7 +190,7 @@ class TheGateSaysItIsAlive(unittest.TestCase):
     def test_the_orderly_exit_leaves_the_set_before_the_beat_is_over(self):
         import inspect
         from arx.modules import gate
-        src = inspect.getsource(gate.run_service)
+        src = inspect.getsource(gate._run_service)
         self.assertLess(src.index("keeper.leave_secrets()"), src.index("_decided_to_leave(g)"))
         self.assertLess(src.index("_decided_to_leave(g)"), src.index("g.bpf_exit(reason)"))
 
@@ -374,7 +375,7 @@ class TheSelfProtectionGoesLast(unittest.TestCase):
     def test_the_gate_closes_it_after_its_writer(self):
         import inspect
         from arx.modules import gate
-        src = inspect.getsource(gate.run_service)
+        src = inspect.getsource(gate._run_service)
         self.assertIn("keeper.close(clock, keep_self=True)", src)
         self.assertLess(src.index("side.join("), src.index("keeper.close_self(clock)"))
         self.assertLess(src.index("writer.finish()"), src.index("keeper.close_self(clock)"))
@@ -435,6 +436,7 @@ class ProtectOn(_Env):
         with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: ran.append(argv) or
                                mock.Mock(returncode=0, stdout="")), \
                 mock.patch.object(selfprotect, "write_dropin", lambda: True), \
+                mock.patch.object(selfprotect, "stop_refused", lambda *a, **k: (True, [])), \
                 mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: None), mock.patch("sys.stdout"):
             selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
         return ran
@@ -517,6 +519,7 @@ class ProtectOn(_Env):
         out = []
         with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: mock.Mock(returncode=0, stdout="")), \
                 mock.patch.object(selfprotect, "write_dropin", lambda: True), \
+                mock.patch.object(selfprotect, "stop_refused", lambda *a, **k: (True, [])), \
                 mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: "⚠ no"), \
                 mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
             rc = selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
@@ -814,7 +817,8 @@ class TheLimitsItsUnitDeclares(unittest.TestCase):
         k = SimpleNamespace(cfg={"protect": {"enabled": True}}, unlocked_until=0.0, lock=threading.Lock(), events=[])
         with mock.patch.object(gate, "keep_own_limits", lambda *a, **k: ["pids.max=1"]), \
                 mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: []), \
-                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"):
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"):
             self.assertEqual(gate._keep_limits(k), ["pids.max=1"])
             self.assertEqual([e["action"] for e in k.events], ["self_limits_restored"])
             k.unlocked_until = time.time() + 60
@@ -856,8 +860,10 @@ class ASecondGate(_Env):
 
     def gate_behind(self, arx=True, cgroup="/arx.slice/arx-gate.service"):
         return [mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242),
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True),
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: arx),
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: cgroup),
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"),
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 100) if pid == 4242 else None),
                 mock.patch.object(selfprotect, "registered_gate", lambda pid: pid == 4242)]
 
@@ -928,7 +934,7 @@ class TheReviveTimer(unittest.TestCase):
         text = service.revive_unit_text().splitlines()
         cond = [x for x in text if x.startswith("ExecCondition=")]
         self.assertEqual(len(cond), 1)
-        self.assertTrue(cond[0].endswith("is-failed -q arx.service arx-gate.service"))
+        self.assertTrue(cond[0].endswith(" service revive-due"))       # en fallo, o la ventana de la parada cerrada
         starts = [x.split("=", 1)[1] for x in text if x.startswith("ExecStart=")]
         self.assertEqual([x.lstrip("-").split()[1:] for x in (starts[0], starts[1], starts[3])],
                          [["reset-failed", "arx-gate.service"], ["reset-failed", "arx.service"],
@@ -1275,7 +1281,8 @@ class TheLimitsAnAccountAccepts(_Env):
         with mock.patch.object(gate, "keep_own_limits", lambda limits=None, *a, **kw: got.append(limits) or []), \
                 mock.patch.dict(gate._limit_files, {"files": object()}), \
                 mock.patch.object(selfprotect, "keep_slices", lambda *a, **kw: ["arx.slice/memory.high=8388608"]), \
-                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"):
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"):
             gate._keep_limits(k)
         self.assertEqual(got[0]["memory.max"], 1 << 30)
         self.assertEqual(got[0]["pids.max"], gate.GATE_TASKS_MAX)
@@ -1350,7 +1357,7 @@ class TheGuardWaitsForTheGate(_Env):
                 mock.patch.object(selfprotect, "_main_pid", lambda unit: None), \
                 mock.patch.object(selfprotect, "_identity_units", lambda: ("arx-gate.service",)), \
                 mock.patch.object(selfprotect, "foreign_dropins",
-                                  lambda unit, acc: ["/x/50-MemoryHigh.conf"] if unit == "arx-gate.service" else []), \
+                                  lambda unit, acc, proxy=None: ["/x/50-MemoryHigh.conf"] if unit == "arx-gate.service" else []), \
                 mock.patch.object(selfprotect.os, "unlink", lambda p: removed.append(p)), \
                 mock.patch.object(selfprotect, "_daemon_reload", lambda: True), \
                 mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: []), \
@@ -1380,8 +1387,10 @@ class TheGateIsWhoIsRegistered(_Env):
         srv.listen(4)
         self.addCleanup(srv.close)
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 100)), \
                 mock.patch.object(selfprotect, "registered_gate", lambda pid: False):
             self.assertIsNone(selfprotect.other_gate(path, timeout=0.2))
@@ -1413,14 +1422,18 @@ class AGateThatDoesNotAnswer(_Env):
         srv.listen(4)                                     # escucha, pero no contesta
         self.addCleanup(srv.close)
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 100)), \
                 mock.patch.object(selfprotect, "registered_gate", lambda pid: True):
             self.assertEqual(selfprotect.other_gate(path, timeout=0.2), 4242)
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: None):
             self.assertIsNone(selfprotect.other_gate(path, timeout=0.2))   # ya no existe
 
@@ -1441,7 +1454,7 @@ class TheLoopSaysItIsAlive(_Env):
             def serve(self, *a, **k):
                 return None
 
-            start_follow = sync = close = serve
+            start_follow = sync = close = check_runs = serve
 
             def poll(self, *a, **k):
                 return []
@@ -1709,7 +1722,7 @@ class TheAcceptedLimitsCount(_Env):
         st = {"unit_limits": {"arx-gate.service": {"MemoryMax": "768M"}}}
         with mock.patch.object(selfprotect, "_in_guard_unit", lambda: True), \
                 mock.patch.object(selfprotect, "_identity_units", lambda: ("arx-gate.service",)), \
-                mock.patch.object(selfprotect, "foreign_dropins", lambda unit, acc: seen.append(acc) or []), \
+                mock.patch.object(selfprotect, "foreign_dropins", lambda unit, acc, proxy=None: seen.append(acc) or []), \
                 mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: []), \
                 mock.patch.object(selfprotect, "_keep_unit_files", lambda: ([], [])), \
                 mock.patch.object(gate, "keep_own_limits", lambda *a, **k: []):
@@ -1744,7 +1757,8 @@ class TheAcceptedLimitsCount(_Env):
         held = gate.HeldSliceLimits("/nonexistent")
         calls = []
         with mock.patch.object(selfprotect, "_proc_cgroup",
-                               lambda pid: calls.append(pid) or "/arx.slice/arx-gate.service"):
+                               lambda pid: calls.append(pid) or "/arx.slice/arx-gate.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"):
             held.refresh()
             held.refresh()
         self.assertEqual(len(calls), 1)

@@ -137,14 +137,13 @@ def _write_excl(d, name: str, raw: bytes, durable: bool) -> bool:
                     view = view[os.write(fd, view):]
                 if durable:
                     os.fsync(fd)
+                    config._fsync_dir(d)
             except BaseException:
-                os.close(fd)
                 with contextlib.suppress(OSError):
                     treeops.remove(d / name, missing_ok=False)
                 raise
-            os.close(fd)
-            if durable:
-                config._fsync_dir(d)
+            finally:
+                os.close(fd)
             return True
         except OSError as e:
             if attempt or e.errno not in config.UNWRITABLE_ERRNOS:

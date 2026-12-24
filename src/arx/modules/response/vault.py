@@ -1,6 +1,7 @@
 """Arx · response · vault: la copia segura de los ficheros críticos y su restauración (revisión 0.1.2, 05-B R4)."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import secrets
@@ -62,16 +63,23 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
                         entry.pop("selinux", None)
                         entry.update(meta)
                     continue
-                q = _vault_dir() / f"{hashlib.sha1(path.encode()).hexdigest()[:12]}.bak"
+                q = _vault_dir() / f"{hashlib.sha1(os.fsencode(path)).hexdigest()[:12]}.bak"
                 tmp = treeops.temp_for(q, q.name + f".{secrets.token_hex(4)}.tmp")
                 out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 digest = hashlib.sha256()
                 try:
                     quarantine._copy_sparse(fd, out, st.st_size, digest, full_hash=True)
+                    os.fsync(out)
+                    os.replace(tmp, q)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp)
+                    raise
                 finally:
                     os.close(out)
-                os.replace(tmp, q)
-            except OSError:
+                config._fsync_dir(q.parent)
+            except OSError as e:
+                config.say_unwritten(_vault_dir(), e)   # la copia de antes sigue, con su huella
                 continue
             finally:
                 os.close(fd)
@@ -223,7 +231,7 @@ def vault_copy(path: str) -> bytes | None:
     if path not in manifest or path.startswith(str(_vault_dir())):
         return None
     try:
-        return open(_vault_dir() / f"{hashlib.sha1(path.encode()).hexdigest()[:12]}.bak", "rb").read()
+        return open(_vault_dir() / f"{hashlib.sha1(os.fsencode(path)).hexdigest()[:12]}.bak", "rb").read()
     except OSError:
         return None
 
@@ -273,7 +281,7 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
     restored, quarantined = [], []
     from arx.modules import safepath
     for path, meta in known.items():
-        bak = _vault_dir() / f"{hashlib.sha1(path.encode()).hexdigest()[:12]}.bak"
+        bak = _vault_dir() / f"{hashlib.sha1(os.fsencode(path)).hexdigest()[:12]}.bak"
         if not bak.is_file():
             continue
         state = _vault_state(path, meta, bak)

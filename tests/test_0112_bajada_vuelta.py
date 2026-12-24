@@ -281,10 +281,8 @@ class TheOlderVersionsPreinstAsksTheInstalledArx(_RoundTrip):
         from arx.modules import upgrade_permit as up
         self.up = up
         self.absent = True
-        self.mark = os.path.join(self.tmp, "downgrade-refused")
         for p in (mock.patch.object(up, "_say", lambda *a, **k: None),
                   mock.patch.object(up, "_record", lambda *a, **k: None),
-                  mock.patch.object(up, "REFUSED_MARK", self.mark),
                   mock.patch.object(selfprotect, "gate_absent", lambda: self.absent)):
             p.start()
             self.addCleanup(p.stop)
@@ -353,10 +351,12 @@ class TheOlderVersionsPreinstAsksTheInstalledArx(_RoundTrip):
                                        "until": time.time() + 600, "used_at": None, "gate": True}
         self.absent = False
         self.assertTrue(self.ask_preinst()[0])                      # el gate vivo, con el permiso
-        Path(self.mark).write_text(f"{MANAGER} {BORN}\n")          # el prerm: el gate no se fue
+        self.k.refused_downgrade = lambda: [MANAGER, BORN]          # el prerm: el gate no se fue, y lo anotó
         self.assertFalse(self.ask_preinst()[0])
-        Path(self.mark).write_text(f"{MANAGER} 1\n")               # el de otra transacción no cuenta
+        self.k.refused_downgrade = lambda: [MANAGER, 1]             # el de otra transacción no cuenta
         self.assertTrue(self.ask_preinst()[0])
+        Path(os.path.join(self.tmp, "downgrade-refused")).write_text(f"{MANAGER} {BORN}\n")
+        self.assertTrue(self.ask_preinst()[0])                      # un fichero suelto no niega nada
 
 
 # La unidad del gate de 0.1.1.1 (la que su refresh-maintenance escribió y selló en la bajada), con el ExecStart del lab
@@ -392,22 +392,23 @@ class TheGateUnitOfThisVersionBeforeItsGateStarts(unittest.TestCase):
         self.assertIn(f"ExecStart={EXEC} gate", text)
 
     def test_the_unit_that_0111_sealed_is_rewritten_with_the_limits_of_this_version(self):
-        sealed = self.seal()
-        done = service._refresh_own_units(sealed)
+        config.write_json(config.state_dir() / "self.json", self.seal())
+        done, failed = service.place_units(service._units_to_refresh(service.sealed_units()))
+        self.assertEqual(failed, [])
         self.assertIn(str(self.paths["gate"]), done)
         text = self.paths["gate"].read_text()
         self.assertEqual(text, gate.unit_text(EXEC))
         self.assertIn(f"MemoryMax={gate.GATE_MEMORY_MAX_TEXT}", text)
         self.assertIn(f"TasksMax={gate.GATE_TASKS_MAX}", text)
-        self.assertEqual(sealed[str(self.paths["gate"])], hashlib.sha256(text.encode()).hexdigest())
+        self.assertEqual(service.sealed_units()[str(self.paths["gate"])], hashlib.sha256(text.encode()).hexdigest())
 
     def test_and_before_the_gate_starts(self):
         """refresh-maintenance: la unidad nueva, escrita; después el daemon-reload y solo entonces el arranque."""
         order = []
-        real = service._refresh_own_units
+        real = service.place_units
 
-        def refresh(sealed):
-            out = real(sealed)
+        def place(texts):
+            out = real(texts)
             order.append(("units", self.paths["gate"].read_text() == gate.unit_text(EXEC)))
             return out
 
@@ -422,9 +423,9 @@ class TheGateUnitOfThisVersionBeforeItsGateStarts(unittest.TestCase):
                 mock.patch.object(service, "MAINTENANCE_SLICE_PATH", os.path.join(self.tmp, "arx-maintenance.slice")), \
                 mock.patch.object(service, "SLICE_PATH", os.path.join(self.tmp, "arx.slice")), \
                 mock.patch.object(service, "_persist_audit_rules", lambda: None), \
-                mock.patch.object(service, "_refresh_own_units", refresh), \
+                mock.patch.object(service, "place_units", place), \
                 mock.patch.object(dnsearly, "UNIT_PATH", os.path.join(self.tmp, "arx-dnsearly.service")), \
-                mock.patch.object(service, "_install_dnsearly", lambda e: None), \
+                mock.patch.object(service, "_install_dnsearly", lambda e: True), \
                 mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}), \
                 mock.patch.object(service.runcmd, "run", run):
             self.assertEqual(service.refresh_maintenance(), 0)

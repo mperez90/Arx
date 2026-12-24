@@ -292,7 +292,7 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
 
     def guard(self, room):
         g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-90", {"ids": 6, "who": 3, "occupied": 7}, {}, False)
-        g.schema = 4
+        g.schema = bpflsm.SYSCTL_SCHEMA            # le faltan los de pinroot: `lead` y `gone`
         self.room, self.calls, self.next = room, [], 40
 
         def create(ks, vs, n, kname, kind=None, flags=0):
@@ -310,7 +310,8 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         return g, [mock.patch.object(bpflsm, "map_create", create),
                    mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 500 + fd}),
                    mock.patch.object(bpflsm, "map_update", update),
-                   mock.patch.object(bpflsm, "obj_pin", lambda fd, path: self.calls.append(("pin", path))),
+                   mock.patch.object(bpflsm, "replace_pin", lambda fd, path: self.calls.append(("pin", path))),
+                   mock.patch.object(bpflsm, "map_delete", lambda fd, k: self.calls.append(("unlist", fd))),
                    mock.patch.object(bpflsm.os, "close", lambda fd: self.calls.append(("close", fd))),
                    mock.patch.object(bpflsm.SecretGuard, "set_lead", lambda g: self.calls.append(("lead",)))]
 
@@ -340,13 +341,14 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         self.assertIn("lead", g.fds)
         self.assertNotIn("gone", g.fds)
         self.assertNotIn(("lead",), self.calls, "sin `gone`, `lead` no se pone a contar")
-        rest = len(bpflsm.SEC_UPGRADE_MAPS) - 1
+        rest = len([n for v, ns in bpflsm.SEC_NEW_MAPS.items() if v > bpflsm.SYSCTL_SCHEMA for n in ns]) - 1
         self.room, self.calls = rest, []
         g2, ps2 = self.guard(room=rest)
-        g2.fds, g2.ids = g.fds, g.ids
+        g2.fds, g2.ids, g2._made_maps = g.fds, g.ids, g._made_maps
         self.run_ensure(g2, ps2)
         made = [c[1] for c in self.calls if c[0] == "create"]
-        self.assertEqual(made, [bpflsm.SEC_MAP_SPECS[n][3] for n in bpflsm.SEC_UPGRADE_MAPS[1:]], "solo lo que faltaba")
+        after = [n for v, ns in sorted(bpflsm.SEC_NEW_MAPS.items()) if v > bpflsm.SYSCTL_SCHEMA for n in ns]
+        self.assertEqual(made, [bpflsm.SEC_MAP_SPECS[n][3] for n in after[1:]], "solo lo que faltaba")
         self.assertEqual(self.calls.count(("lead",)), 1)
 
     def test_lead_counts_even_if_what_the_trees_add_does_not_fit(self):
@@ -357,22 +359,29 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         self.assertIn("gone", g.fds)
         self.assertIn(("lead",), self.calls)
         self.assertNotIn("roots", g.fds)
-        self.assertEqual([n for n in bpflsm.SEC_UPGRADE_MAPS[:2]], ["lead", "gone"])
+        self.assertEqual(bpflsm.SEC_NEW_MAPS[bpflsm.ROOT_SCHEMA], ("lead", "gone"))
+        self.assertLess(bpflsm.ROOT_SCHEMA, bpflsm.TREE_SCHEMA, "los de pinroot, antes que los de los árboles")
 
-    def test_with_lead_and_gone_already_there_lead_counts_whatever_comes_after(self):
+    def test_a_set_of_pinroot_keeps_its_lead_and_gone(self):
+        """Uno del esquema de pinroot ya tiene `lead` y `gone`: al subirlo solo se crean los de los esquemas que le faltan
+        (los árboles); si no caben, lo suyo sigue como estaba."""
         g, ps = self.guard(room=0)
+        g.schema = bpflsm.ROOT_SCHEMA
         g.fds.update(lead=21, gone=22)
         with self.assertRaises(OSError):
             self.run_ensure(g, ps)
-        self.assertIn(("lead",), self.calls)
+        self.assertNotIn(("create", b"arx_sec_lead"), self.calls)
+        self.assertNotIn(("create", b"arx_sec_gone"), self.calls)
+        self.assertEqual((g.fds["lead"], g.fds["gone"]), (21, 22))
 
     def test_each_map_is_listed_before_it_is_pinned(self):
-        n = len(bpflsm.SEC_UPGRADE_MAPS)
+        after = [n for v, ns in sorted(bpflsm.SEC_NEW_MAPS.items()) if v > bpflsm.SYSCTL_SCHEMA for n in ns]
+        n = len(after)
         g, ps = self.guard(room=n)
         self.run_ensure(g, ps)
         order = [c[0] for c in self.calls if c[0] in ("create", "ids", "pin")]
         self.assertEqual(order, ["create", "ids", "pin"] * n)
-        self.assertLessEqual(set(bpflsm.SEC_UPGRADE_MAPS), set(g.fds))
+        self.assertLessEqual(set(after), set(g.fds))
 
     def test_the_gate_says_it_and_goes_on(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
@@ -392,6 +401,16 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
 
 
 class TheGateSaysItMadeTheSet(unittest.TestCase):
+    def test_no_anchor_number_is_used_twice(self):
+        """Las anclas de cada rama (la parada, la purga, el paquete, kdump, gate-vuelve, pinroot…) van en el mismo mapa:
+        dos con el mismo número se leerían una por otra."""
+        nums = {}
+        for name in dir(bpflsm):
+            if name.startswith("ANCHOR_") and isinstance(getattr(bpflsm, name), int):
+                nums.setdefault(getattr(bpflsm, name), []).append(name)
+        self.assertEqual({n: v for n, v in nums.items() if len(v) > 1}, {})
+        self.assertEqual(bpflsm.ANCHOR_SET_MADE, 15)
+
     def test_the_gate_marks_the_set_it_makes(self):
         sec = mock.Mock(path="/sys/fs/bpf/arx-sec-9")
         with mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
@@ -408,10 +427,11 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
     conjunto de antes se daría por actualizado y se quedaría con lo de antes: esta huella lo para. Al cambiarlos: el
     esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
-    PRINTS = {6: "c153d3f9e8bfdb11", 7: "b1f610085fc08384"}   # 7: los árboles de Arx (sus mapas y sus programas)
+    PRINTS = {8: "3c7720cc95189d26"}   # 6 sysctlguard; 7 pinroot; 8 los árboles de Arx (sus mapas y sus programas)
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
-           "p_dentry": 16, "d_parent": 17, "real_parent": 18, "f_path": 19}
+           "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23,
+           "real_parent": 24, "f_path": 25}
 
     def fingerprint(self):
         import hashlib
@@ -1164,9 +1184,14 @@ class AFailureThatPassesIsNotAVerdict(unittest.TestCase):
             self.assertTrue(selfprotect.unsure(selfprotect._set_shape_why(self.SET, 7)))
 
     def probe(self, run):
+        from arx import memo
+        if getattr(self, "memo", None) is None:   # la caché de la prueba, con su reloj
+            real = selfprotect._probe_cache
+            self.memo = memo.Memo(ttl=real.ttl, retry=real.retry, retry_max=real.retry_max, clock=self.clock)
         with mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=7)), \
                 mock.patch.object(selfprotect.runcmd, "run", run), \
                 mock.patch.object(selfprotect, "_guarded_idents", lambda: []), \
+                mock.patch.object(selfprotect, "_probe_cache", self.memo), \
                 mock.patch.object(selfprotect.time, "monotonic", self.clock):
             return selfprotect.probe_outsider(self.SET)
 
@@ -1176,12 +1201,13 @@ class AFailureThatPassesIsNotAVerdict(unittest.TestCase):
         def slow(*a, **kw):
             runs.append(1)
             raise subprocess.TimeoutExpired("probe", 10)
+        self.memo = None
         self.assertTrue(selfprotect.unsure(self.probe(slow)))
-        self.clock.t += selfprotect.UNSURE_FIRST_S + 0.1
+        self.clock.t += self.memo.retry + 0.1
         self.assertTrue(selfprotect.unsure(self.probe(slow)))
         self.assertEqual(len(runs), 2, "no se recuerda un minuto")
         ok = mock.Mock(returncode=selfprotect.errno.EPERM, stdout=b"123\n")
-        self.clock.t += selfprotect.UNSURE_MAX_S
+        self.clock.t += self.memo.retry_max
         self.assertIsNone(self.probe(lambda *a, **kw: ok))
         self.clock.t += 1
         self.assertIsNone(self.probe(slow), "lo firme, recordado")

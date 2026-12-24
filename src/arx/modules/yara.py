@@ -21,7 +21,7 @@ import resource
 import struct
 import subprocess
 
-from arx import config, runcmd
+from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.modules import statsig
 from arx.textio import textlines
@@ -430,7 +430,7 @@ def rules_dir():
 def import_path(path: str) -> list[tuple[str, str | None, int]]:
     """[(fichero, motivo si se rechazó o None, nº de reglas)]."""
     files = [path] if os.path.isfile(path) else sorted(
-        os.path.join(r, f) for r, _d, fs in os.walk(path) for f in fs if f.endswith((".yar", ".yara")))
+        os.path.join(r, f) for r, _d, fs in fswalk.tree(path) for f in fs if f.endswith((".yar", ".yara")))
     d = rules_dir()
     d.mkdir(parents=True, exist_ok=True)
     out = []
@@ -444,9 +444,7 @@ def import_path(path: str) -> list[tuple[str, str | None, int]]:
             continue
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(f))[:64]
         dest = d / (name if name.endswith((".yar", ".yara")) else name + ".yar")
-        with open(dest, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(dest, 0o600)
+        config.write_file(dest, text)
         out.append((f, None, len(rules)))
     return out
 

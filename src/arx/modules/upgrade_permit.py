@@ -32,6 +32,7 @@ import time
 from arx import __version__, config, runcmd
 from arx.i18n import tr
 from arx.modules import treeops
+from arx.modules import fusefence
 
 TTL_S = 15 * 60
 WHATS = ("remove", "downgrade")
@@ -264,7 +265,6 @@ def permitted(what: str, to: str | None = None, now: float | None = None, ask=No
     return None
 
 
-REFUSED_MARK = "/run/arx/downgrade-refused"   # B1: el prerm no consiguió apartar a Arx para esta transacción
 
 
 def _in_transaction(pid, root, born) -> bool:
@@ -311,14 +311,23 @@ def left_permit(what: str, to: str | None, now: float) -> dict | None:
 def refused_here() -> bool:
     """B1: ¿el prerm de esta misma transacción no consiguió apartar a Arx (el gate no se fue)? Entonces la versión
     anterior no se instala (dpkg sigue tras un prerm que falla si el de la nueva acepta «failed-upgrade»: su preinst,
-    que pregunta aquí, es quien lo para)."""
-    try:
-        with open(REFUSED_MARK, encoding="ascii", errors="replace") as f:
-            parts = f.read(64).split()
-        root, born = int(parts[0]), int(parts[1])
-    except (OSError, ValueError, IndexError):
+    que pregunta aquí, es quien lo para). Lo dice el gate, que lo anotó en su conjunto (mark_refused): ningún fichero
+    que se escriba sin él. Sin respuesta de un gate que sigue vivo, se niega; sin gate, no hay nada que negar."""
+    from arx.modules import selfprotect
+    st = selfprotect.ask_gate({"op": "status"}, timeout=5.0)
+    if not isinstance(st, dict):
+        return not selfprotect.gate_absent()
+    got = st.get("downgrade_refused")
+    if not (isinstance(got, list) and len(got) == 2):
         return False
-    return _in_transaction(os.getpid(), root, born)
+    return _in_transaction(os.getpid(), got[0], got[1])
+
+
+def mark_refused() -> bool:
+    """B1: el prerm de esta transacción no apartó a Arx: que lo anote el gate (selfprotect.Keeper._downgrade_refused)."""
+    from arx.modules import selfprotect
+    r = selfprotect.ask_gate({"op": "downgrade_refused"}, timeout=5.0)
+    return bool(isinstance(r, dict) and r.get("ok"))
 
 
 def genuine(path: str | None, version: str | None) -> tuple[bool, str]:
@@ -640,7 +649,7 @@ def _real_manager(proc: str, pid: str, argv: list[str], idents: set | None = Non
     no por el nombre en sus argumentos (cualquiera se llama dpkg)."""
     idents = _manager_idents() if idents is None else idents
     try:
-        st = os.stat(f"{proc}/{pid}/exe")
+        st = fusefence.proc_stat(f"{proc}/{pid}/exe")
     except OSError:
         return False
     if (st.st_dev, st.st_ino) in idents:
@@ -655,7 +664,7 @@ def _real_manager(proc: str, pid: str, argv: list[str], idents: set | None = Non
     if not script:
         return False
     try:
-        s2 = os.stat(script)
+        s2 = fusefence.proc_stat(script)
     except OSError:
         return False
     return (s2.st_dev, s2.st_ino) in idents
@@ -737,14 +746,15 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, wit
             continue
         cwd = None
         for a in argv[1:]:
-            if selfprotect._PKG_FILE.fullmatch(os.path.basename(a)):
+            if selfprotect._PKG_EXT.search(a):
                 if not a.startswith("/"):
                     try:
                         cwd = cwd or os.readlink(f"{proc}/{p}/cwd")
                     except OSError:
                         continue
                     a = os.path.join(cwd, a)
-                paths.add(a)
+                if selfprotect.arx_package_file(a):      # por lo que dice dentro, no por el nombre del fichero
+                    paths.add(a)
         try:
             fds = os.listdir(f"{proc}/{p}/fd")
         except OSError:
@@ -754,7 +764,7 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, wit
                 t = os.readlink(f"{proc}/{p}/fd/{fd}")
             except OSError:
                 continue
-            if t.startswith("/") and selfprotect._PKG_FILE.fullmatch(os.path.basename(t)):
+            if t.startswith("/") and selfprotect.arx_package_file(t):
                 paths.add(t)
     if strict and len(paths) > MAX_PACKAGES:
         raise ValueError("too many packages")

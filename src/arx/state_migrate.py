@@ -221,9 +221,7 @@ def _write_mark() -> None:
     try:
         sdir = config.state_dir()
         if sdir.is_dir():
-            tmp = treeops.temp_for(_mark_path(), f".{MARK}.{os.getpid()}.tmp")
-            tmp.write_text(__version__ + "\n")
-            os.replace(tmp, _mark_path())
+            config.write_file(_mark_path(), __version__ + "\n", 0o644)
     except OSError:
         pass
 

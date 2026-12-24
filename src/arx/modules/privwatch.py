@@ -42,7 +42,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import statsig
+from arx.modules import fusefence, statsig, vitals
 from arx.textio import textlines
 from arx.modules import treeops
 
@@ -360,14 +360,21 @@ def _filter_supported(release: str | None = None) -> bool:
     return bool(m) and (int(m.group(1)), int(m.group(2))) >= (6, 6)
 
 
+def _ask(sock, times: int = 1) -> None:
+    """Pide al núcleo los avisos por esa conexión."""
+    data = struct.pack("=II", PROC_CN_MCAST_LISTEN, MY_EVENTS) if _filter_supported() else \
+        struct.pack("=I", PROC_CN_MCAST_LISTEN)
+    payload = struct.pack("=IIIIHH", CN_IDX_PROC, 1, 0, 0, len(data), 0) + data
+    msg = struct.pack("=IHHII", 16 + len(payload), 3, 0, 0, sock.getsockname()[0]) + payload
+    for _ in range(times):
+        sock.send(msg)
+
+
 def _subscribe():
     import socket
     sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_CONNECTOR)
     sock.bind((0, CN_IDX_PROC))
-    data = struct.pack("=II", PROC_CN_MCAST_LISTEN, MY_EVENTS) if _filter_supported() else \
-        struct.pack("=I", PROC_CN_MCAST_LISTEN)
-    payload = struct.pack("=IIIIHH", CN_IDX_PROC, 1, 0, 0, len(data), 0) + data
-    sock.send(struct.pack("=IHHII", 16 + len(payload), 3, 0, 0, sock.getsockname()[0]) + payload)
+    _ask(sock)
     for opt in (getattr(socket, "SO_RCVBUFFORCE", 33), socket.SO_RCVBUF):
         try:
             sock.setsockopt(socket.SOL_SOCKET, opt, 8 * 1024 * 1024)
@@ -375,6 +382,43 @@ def _subscribe():
         except OSError:
             continue
     return sock
+
+
+def _read_loop(sock, enforce, stop=lambda: False) -> None:
+    import errno
+
+    from arx.modules import cnsilence
+    ear = cnsilence.Ear("credentials", _ask, _subscribe, lambda since: lost(enforce))
+    fails = 0
+    while not stop():
+        try:
+            sock.settimeout(cnsilence.BEAT_S)
+            data = sock.recv(1 << 16)
+            fails = 0
+            ear.heard()
+        except TimeoutError:
+            try:
+                sock = ear.quiet(sock)
+            except Exception as _err:  # noqa: BLE001 - comprobarlo nunca para al lector
+                vitals.swallowed("privwatch._read_loop", _err)
+            continue
+        except OSError as e:
+            if e.errno == errno.ENOBUFS:
+                ear.heard()
+                lost(enforce)
+                continue
+            fails += 1   # la conexión falla: con pausa, y a la tercera otra nueva
+            time.sleep(min(30.0, 0.1 * 2 ** fails))
+            if fails % 3 == 0:
+                try:
+                    new = _subscribe()
+                except (OSError, AttributeError):
+                    continue
+                sock.close()
+                sock = new
+                lost(enforce)
+            continue
+        feed(data, enforce)
 
 
 def start_reader(enforce) -> bool:
@@ -392,18 +436,8 @@ def start_reader(enforce) -> bool:
     except (OSError, AttributeError):
         return False
 
-    def loop():
-        import errno
-        while True:
-            try:
-                data = sock.recv(1 << 16)
-            except OSError as e:
-                if e.errno == errno.ENOBUFS:
-                    lost(enforce)
-                continue
-            feed(data, enforce)
     try:
-        threading.Thread(target=loop, name="arx-privwatch-cn", daemon=True).start()
+        threading.Thread(target=vitals.keep, args=(_read_loop, sock, enforce), name="arx-privwatch-cn", daemon=True).start()
     except (OSError, RuntimeError):
         sock.close()
         return False
@@ -619,8 +653,9 @@ def _same_file(path: str, pid: int, proc: str) -> os.stat_result | None:
     dispositivo e inodo): en un contenedor de sistema (LXC, nspawn) o un chroot, su /usr/bin/sudo es el suyo, no el del
     host. Un set-uid escondido en otro sitio y mostrado con otra ruta no lo es."""
     try:
-        running = os.stat(f"{proc}/{pid}/exe")
-        there = os.stat(f"{proc}/{pid}/root{path}") if os.path.isdir(f"{proc}/{pid}/root") else os.stat(path)
+        running = fusefence.proc_stat(f"{proc}/{pid}/exe")
+        inside = fusefence.safe_stat(f"{proc}/{pid}/root")
+        there = fusefence.proc_stat(f"{proc}/{pid}/root{path}" if inside is not None else path)
     except OSError:
         return None
     return running if (running.st_dev, running.st_ino) == (there.st_dev, there.st_ino) else None
@@ -629,7 +664,7 @@ def _same_file(path: str, pid: int, proc: str) -> os.stat_result | None:
 def _host_root(pid: int, proc: str) -> bool:
     """¿Ve el proceso la misma raíz que el host? (sus rutas se pueden probar contra los paquetes de aquí)"""
     try:
-        a, b = os.stat(f"{proc}/{pid}/root"), os.stat("/")
+        a, b = fusefence.proc_stat(f"{proc}/{pid}/root"), os.stat("/")
     except OSError:
         return True
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
@@ -671,7 +706,13 @@ def _local_system_fs(pid: int, path: str, proc: str) -> bool:
 def _suid_applies(pid: int, proc: str) -> bool:
     """¿El set-uid del programa que corre vale en su montaje? (no si es nosuid)"""
     try:
-        return not os.statvfs(f"{proc}/{pid}/exe").f_flag & getattr(os, "ST_NOSUID", 2)
+        fd = fusefence.safe_open(f"{proc}/{pid}/exe", getattr(os, "O_PATH", 0))
+        if fd is None:
+            return False
+        try:
+            return not os.fstatvfs(fd).f_flag & getattr(os, "ST_NOSUID", 2)
+        finally:
+            os.close(fd)
     except (OSError, AttributeError):
         return False
 
@@ -1363,7 +1404,7 @@ def memory_sev(loginuid: int | None, exe: str | None, pid: int | None = None) ->
     if cls == "nonadmin":
         return "high"
     from arx.modules import kguard
-    return "crit" if kguard.temp_exe(exe) or kguard._packaged(exe) is False else "high"
+    return "crit" if kguard.temp_exe(exe) or kguard._packaged(exe, pid) is False else "high"
 
 
 def on_ptrace(victim: int, tracer: int) -> dict | None:

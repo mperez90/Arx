@@ -26,9 +26,13 @@ class FakeSet:
     def __init__(self):
         self.files, self.path, self.schema, self.calls = set(), "/sys/fs/bpf/arx-sec-1", bpflsm.SET_SCHEMA, []
 
-    def set_files(self, files):
+    def generation(self):
+        return 0
+
+    def set_files(self, files, gen=None):
         self.calls.append(set(files))
         self.files = {(int(f[0]), int(f[1]), int(f[2]) if len(f) > 2 else 0) for f in files}
+        return True
 
     def add_file(self, kdev, ino, gen=0):
         self.set_files(self.files | {(kdev, ino, gen)})
@@ -440,6 +444,9 @@ class ReadyOnceItHasItsSet(_Gate):
 
             def accept_ok(self):
                 return False
+
+            def check_runs(self):
+                return None
 
             def ready_pending(self):
                 asked[0] += 1

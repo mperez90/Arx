@@ -18,7 +18,7 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 
-from arx import __version__
+from arx import __version__, config
 from arx.i18n import tr
 from arx.modules import treeops
 
@@ -270,18 +270,4 @@ def run_cli(days: int, html_path: str | None, from_path: str | None, title: str)
 
 
 def _write(path: str, text: str) -> None:
-    import os
-    import tempfile
-    d = os.path.dirname(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(prefix=".arx-public-", dir=treeops.tmp_dir(path) or d)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            treeops.remove(tmp, missing_ok=False)
-        except OSError:
-            pass
-        raise
+    config.write_file(path, text, 0o644)

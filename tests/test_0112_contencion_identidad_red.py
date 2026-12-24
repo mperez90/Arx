@@ -131,10 +131,16 @@ class ArxDestinations(Isolated):
             f.write("[baseos]\nmirrorlist=https://mirrors.rockylinux.org/mirrorlist?arch=x\n")
         self.patch(selfnet, "APT_SOURCES", (sources,))
         self.patch(selfnet, "YUM_REPOS", (repo,))
+        from arx import runcmd
+        self.patch(runcmd, "system_proxy", lambda: {})
+        self.assertEqual(sorted(selfnet.system_egress_hosts()), ["deb.debian.org", "mirrors.rockylinux.org"])
+        # los espejos los escribe root sin cuenta: solo los de la base sellada
+        self.patch(selfnet, "sealed_egress", lambda: {"deb.debian.org"})
         hosts = selfnet.hosts(self.cfg())
         for h in ("api.telegram.org", "api.anthropic.com", "api.moonshot.ai", "192.168.1.20", "witness.example.net",
-                  "telemetry.adsyslabs.com", "deb.debian.org", "mirrors.rockylinux.org"):
+                  "telemetry.adsyslabs.com", "deb.debian.org"):
             self.assertIn(h, hosts, h)
+        self.assertNotIn("mirrors.rockylinux.org", hosts)   # nuevo desde que se selló: se dice y se acepta
         self.assertNotIn("comentado.example", hosts)
 
     def test_resolved_kept_for_a_day_and_bounded(self):
@@ -572,8 +578,8 @@ class SshdReadLikeSshd(EffectiveSshPort):
 
     def test_the_port_of_ssh_socket(self):
         out = "Listen=[::]:2022 (Stream)\nListen=0.0.0.0:2023 (Stream)\nListen=/run/x.sock (Stream)\n\nListen=\n"
-        response._ssh_socket_cache.update(at=None)
-        self.addCleanup(response._ssh_socket_cache.update, at=None)
+        response._ssh_socket_cache.forget()
+        self.addCleanup(response._ssh_socket_cache.forget)
         with mock.patch.object(response.recon, "_run", lambda argv, **k: out if argv[:2] == ["systemctl", "show"]
                                else None):
             self.assertEqual(_SOCKET(), {2022, 2023})

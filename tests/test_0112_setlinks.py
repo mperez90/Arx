@@ -480,7 +480,7 @@ class TheGuardianHoldsTheSets(unittest.TestCase):
         self.addCleanup(selfprotect._set_holds.clear)
         self.inodes = {n: 10 + i for i, n in enumerate(bpflsm.SEC_LINKS)}
         self.sets, self.closed, self.got = [SET], [], []
-        counter = iter(range(600, 1000))
+        counter = iter(range(600, 1600))       # descriptores de sobra para todos los enlaces del conjunto
 
         def obj_get(path, flags=0):
             fd = next(counter)

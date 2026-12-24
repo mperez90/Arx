@@ -34,13 +34,14 @@ class SafePath(unittest.TestCase):
 
     def test_writes_and_sets_mode_on_the_file_itself(self):
         p = os.path.join(self.home, ".bashrc")
-        self.assertTrue(safepath.write_file(p, b"alias ll='ls -l'\n", 0o644))
+        safepath.create(p, b"alias ll='ls -l'\n", 0o644)
         self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o644)
 
     def test_a_final_link_is_never_followed(self):
         p = os.path.join(self.home, ".bashrc")
         os.symlink(os.path.join(self.victim, "passwd"), p)
-        self.assertFalse(safepath.write_file(p, b"pwned::0:0\n", 0o777))
+        with self.assertRaises(OSError):
+            safepath.create(p, b"pwned::0:0\n", 0o777)
         with open(os.path.join(self.victim, "passwd")) as f:
             self.assertEqual(f.read(), "root:x:0:0\n")
 
@@ -48,14 +49,16 @@ class SafePath(unittest.TestCase):
         if os.getuid() == 0:
             self.skipTest("como root el enlace sería de root: la prueba es de un enlace puesto por un usuario")
         os.symlink(self.victim, os.path.join(self.home, ".config"))
-        self.assertFalse(safepath.write_file(os.path.join(self.home, ".config", "passwd"), b"x", 0o777))
+        with self.assertRaises(OSError):
+            safepath.create(os.path.join(self.home, ".config", "passwd"), b"x", 0o777)
         self.assertFalse(safepath.unlink(os.path.join(self.home, ".config", "passwd")))
         self.assertTrue(os.path.exists(os.path.join(self.victim, "passwd")))
 
     def test_exclusive_never_overwrites(self):
         p = os.path.join(self.home, "x")
-        self.assertTrue(safepath.write_file(p, b"1", 0o600, exclusive=True))
-        self.assertFalse(safepath.write_file(p, b"2", 0o600, exclusive=True))
+        safepath.create(p, b"1", 0o600)
+        with self.assertRaises(OSError):
+            safepath.create(p, b"2", 0o600)
 
     def test_relative_and_odd_paths_are_refused(self):
         for p in ("relative/x", "/a/../etc/passwd", "/", ""):
@@ -66,7 +69,8 @@ class SafePath(unittest.TestCase):
             self.skipTest("sin mkfifo")
         p = os.path.join(self.home, "fifo")
         os.mkfifo(p)
-        self.assertFalse(safepath.write_file(p, b"x", 0o600))
+        with self.assertRaises(OSError):
+            safepath.create(p, b"x", 0o600)
 
 
 class Restores(unittest.TestCase):

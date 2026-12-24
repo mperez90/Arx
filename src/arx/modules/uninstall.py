@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import time
 
-from arx import config
+from arx import config, fswalk
 from arx.i18n import tr
 from arx.modules import vitals
 from arx.modules import treeops
@@ -127,12 +127,7 @@ def _write_mark(ctx: dict) -> tuple[str, str | None]:
     if os.path.exists(mark):
         return mark, None
     try:
-        fd = os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            os.write(fd, f"{ctx.get('by')} {time.time():.0f}\n".encode())
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        config.write_file(mark, f"{ctx.get('by')} {time.time():.0f}\n")
     except OSError as e:
         return mark, tr("{d} could not be deleted ({e})", d=os.path.dirname(mark), e=e.strerror or type(e).__name__)
     return mark, None
@@ -166,7 +161,7 @@ def _state(ctx: dict) -> str | None:
     # /var y /private/var son lo mismo: se compara la carpeta de verdad (y el nombre: un enlace a la marca no es la marca)
     mark_at = (os.path.realpath(os.path.dirname(mark)), os.path.basename(mark))
     for d in dirs:
-        for root, _subdirs, names in os.walk(d):
+        for root, _subdirs, names in fswalk.tree(d, limit=1 << 62):   # entero
             here = os.path.realpath(root)
             files += [os.path.join(root, n) for n in names if (here, n) != mark_at]
     for f in [*sorted(files, key=_trace_rank), mark]:
@@ -177,8 +172,10 @@ def _state(ctx: dict) -> str | None:
         except OSError as e:
             return tr("{d} could not be deleted ({e})", d=f, e=e.strerror or type(e).__name__)
     for d in dirs:
-        try:
-            treeops.rmtree(d)
+        if treeops.rmtree(d, ignore_errors=True):
+            continue
+        try:                       # el porqué: lo que quede dentro, o lo que diga el núcleo de la carpeta
+            treeops.rmdir(d)
         except FileNotFoundError:
             pass
         except OSError as e:

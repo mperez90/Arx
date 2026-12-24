@@ -85,6 +85,13 @@ printf '%s\n' "# Arx: its services restart with Arx's own updates; needrestart l
   "# self-protection on, a restart from here would be refused)." \
   '$nrconf{override_rc}->{qr(^arx(-[a-z]+)?\.service$)} = 0;' > "$PKG/etc/needrestart/conf.d/50-arx.conf"
 chmod 0644 "$PKG/etc/needrestart/conf.d/50-arx.conf"
+# 0.1.2: unix_diag (sock_diag de los sockets unix), con lo que el gate sabe quién tiene de verdad el otro extremo de cada
+# conexión: se carga en cada arranque antes que systemd-sysctl (así también con kernel.modules_disabled=1; sin eso, el
+# propio núcleo lo pide cuando el gate pregunta). Es del paquete: se va con él
+mkdir -p "$PKG/usr/lib/modules-load.d"
+printf '%s\n' "# Arx: the gate checks who holds the other end of each of its connections (sock_diag of unix sockets)" \
+  "unix_diag" > "$PKG/usr/lib/modules-load.d/arx.conf"
+chmod 0644 "$PKG/usr/lib/modules-load.d/arx.conf"
 
 # lo que ocupa en KiB, sin depender del sistema de ficheros de quien construye (du cuenta bloques: 05-A7)
 INSTALLED_KB="$(python3 -c 'import os,sys; print(sum((os.lstat(os.path.join(d, f)).st_size + 1023) // 1024 for d, _, fs in os.walk(sys.argv[1]) for f in fs) + 1)' "$PKG")"
@@ -275,7 +282,12 @@ fi
 # Actualiza el slice. Si el guardián corría, preinst ya lo detuvo antes de reemplazar
 # el zipapp; aquí vuelve a arrancar con un único archive coherente.
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
-  arx service refresh-maintenance >/dev/null 2>&1 || true
+  # lo que falle se ve en la salida de apt (nunca en silencio); los drop-ins de la autoprotección siguen puestos (el
+  # preinst no los quita), así que lo que no se pudo renovar se queda como estaba
+  if ! ARXOUT=$(arx service refresh-maintenance 2>&1); then
+    echo "arx: refreshing Arx's units after the upgrade failed (they stay as they were; run  sudo arx service refresh-maintenance  again):" >&2
+    printf '%s\n' "$ARXOUT" | tail -n 5 | sed 's/^/arx:   /' >&2
+  fi
   if [ -f "$MARK" ]; then
     # Si no arranca, la marca se queda: `dpkg --configure -a` (o la siguiente actualización) lo reintenta.
     if ! systemctl start arx.service; then
@@ -286,10 +298,19 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
   fi
 fi
 rm -f /run/arx/package-transaction
-cat <<'MSG'
+# 0.1.2: en una actualización de un Arx ya configurado, una línea (de qué versión a cuál) y lo que quede pendiente;
+# la guía de instalación, solo cuando aún no está configurado
+NEW=$(/usr/bin/arx --version 2>/dev/null | sed -n 's/^Arx //p')
+if [ "$1" = abort-upgrade ] && [ -n "${2:-}" ]; then
+  echo "Arx stays at ${NEW:-?}: the change to $2 was undone."
+elif [ "$1" = configure ] && [ -n "${2:-}" ] && [ -f /etc/arx/config.json ]; then
+  echo "Arx $2 -> ${NEW:-?}: updated."
+  [ -f /etc/systemd/system/arx.service ] || echo "  pending: the 24/7 defense is not installed:  sudo arx service install"
+else
+  cat <<'MSG'
 
 Arx installed. To put it on guard:
-  sudo arx setup            # language, LLM model, authorization word, license
+  sudo arx setup            # language, your account (passphrase and authenticator app), AI model, license
   sudo arx recon            # map the server
   sudo arx learn            # learn what is normal (repeat over a few days)
   sudo arx learn --seal     # seal the baseline
@@ -297,6 +318,7 @@ Arx installed. To put it on guard:
   sudo arx notify test      # check that alerts reach you
 
 MSG
+fi
 exit 0
 EOF
 chmod 0755 "$PKG/DEBIAN/postinst"
@@ -368,8 +390,12 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         /etc/audit/rules.d/50-arx.rules
       rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
       rm -f /etc/systemd/system/arx.service.d/60-arx-limits.conf /etc/systemd/system/arx-gate.service.d/60-arx-limits.conf \
-        /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf
-      rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d 2>/dev/null || true
+        /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf /etc/systemd/system/arx.slice.d/60-arx-limits.conf \
+        /etc/systemd/system/arx-maintenance.slice.d/60-arx-limits.conf /etc/systemd/system/arx.service.d/60-arx-proxy.conf
+      systemctl disable --now arx-learn.timer 2>/dev/null || true
+      rm -f /etc/systemd/system/arx-learn.timer /etc/systemd/system/arx-learn.service
+      rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d \
+        /etc/systemd/system/arx.slice.d /etc/systemd/system/arx-maintenance.slice.d 2>/dev/null || true
       rm -f /var/lib/arx/dns_early.json
       systemctl daemon-reload 2>/dev/null || true
     fi
@@ -444,7 +470,8 @@ assert text.count("@ARX_PKG_STOP@\n") == 1
 with open(path, "w") as f:
     f.write(text.replace("@ARX_PKG_STOP@\n", helpers))
 PY
-sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/postrm" && rm -f "$PKG/DEBIAN/postrm.bak"
+sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/postrm"
+rm -f "$PKG/DEBIAN/postrm.bak"
 chmod 0755 "$PKG/DEBIAN/postrm"
 
 # 3) empaquetar

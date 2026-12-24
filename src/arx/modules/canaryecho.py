@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from arx import __version__, blindsig, config, consensus, jury, sealbox, tpmseal
+from arx import __version__, blindsig, config, consensus, jury, memo, sealbox, tpmseal
 from arx.i18n import tr
 from arx.modules import treeops
 
@@ -458,20 +458,7 @@ def _write_keyring(ring: dict) -> str:
         old_mode = None
     if old_mode == "tpm2" and _keys_mode(blob) != "tpm2":
         raise OSError("the TPM did not seal the canary key: the sealed one stays")
-    path = str(_keys_path())
-    tmp = str(treeops.temp_for(path, f"{os.path.basename(path)}.{os.getpid()}.{threading.get_ident()}.tmp"))
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(blob)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        try:
-            treeops.remove(tmp, missing_ok=False)
-        except OSError:
-            pass
+    config.write_file(_keys_path(), blob)
     return _keys_mode(blob) or "plain"
 
 
@@ -761,12 +748,11 @@ def write_decoy(home: str, kind: str, data: str) -> dict | None:
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | safepath.NOFOLLOW, 0o600,
                      dir_fd=dfd)
         try:
-            view = memoryview(data.encode())
-            while view:
-                view = view[os.write(fd, view):]
-            os.fchown(fd, *owner)
-            os.fchmod(fd, 0o600)
-            os.fsync(fd)
+            with safepath.or_gone(dfd, name):
+                config.write_all(fd, data.encode())
+                os.fchown(fd, *owner)
+                os.fchmod(fd, 0o600)
+                os.fsync(fd)
             return _stat_record(os.fstat(fd))
         finally:
             os.close(fd)
@@ -1734,21 +1720,20 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
 
 
 _broken_memo: dict = {"sig": None, "broken": []}
-_tpm_memo: dict = {"at": 0.0, "plain_with_tpm": False}
+_tpm_memo = memo.Memo(ttl=3600.0, retry=30.0, retry_max=900.0, size=1)
 
 
 def _plain_with_tpm() -> bool:
-    """¿Llavero en claro con un TPM utilizable? Mirado como mucho cada hora (has-tpm2 es un proceso)."""
-    now = time.monotonic()
-    if now - _tpm_memo["at"] >= 3600 or not _tpm_memo["at"]:
+    """¿Llavero en claro con un TPM utilizable? Mirado como mucho cada hora (has-tpm2 es un proceso); si el llavero no
+    se puede leer, no se recuerda nada."""
+    def ask():
         try:
             with open(_keys_path(), "rb") as f:
                 mode = _keys_mode(f.read(64))
         except OSError:
-            mode = None
-        _tpm_memo["plain_with_tpm"] = mode == "plain" and tpmseal.available()
-        _tpm_memo["at"] = now
-    return _tpm_memo["plain_with_tpm"]
+            return memo.UNKNOWN
+        return mode == "plain" and tpmseal.available()
+    return bool(_tpm_memo.get(None, ask, False))
 
 
 def _broken_keys(tracked: dict) -> list[str]:
