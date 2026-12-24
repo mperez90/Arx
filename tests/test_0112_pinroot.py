@@ -349,8 +349,8 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         self.assertEqual(made, [bpflsm.SEC_MAP_SPECS[n][3] for n in bpflsm.SEC_UPGRADE_MAPS[1:]], "solo lo que faltaba")
         self.assertEqual(self.calls.count(("lead",)), 1)
 
-    def test_lead_counts_even_if_what_n2_adds_does_not_fit(self):
-        """N2: sus mapas van detrás de `lead` y `gone`: si no caben, `lead` ya cuenta (pinroot no espera a N2)."""
+    def test_lead_counts_even_if_what_the_trees_add_does_not_fit(self):
+        """Los mapas de los árboles de Arx van detrás de `lead` y `gone`: si no caben, `lead` ya cuenta."""
         g, ps = self.guard(room=2)
         with self.assertRaises(OSError):
             self.run_ensure(g, ps)
@@ -408,7 +408,7 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
     conjunto de antes se daría por actualizado y se quedaría con lo de antes: esta huella lo para. Al cambiarlos: el
     esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
-    PRINTS = {6: "c153d3f9e8bfdb11", 7: "2ec52ea99d4e0316"}   # 7: N2 (sus mapas y l_n2_free)
+    PRINTS = {6: "c153d3f9e8bfdb11", 7: "6ec98d6f0e51b789"}   # 7: los árboles de Arx (sus mapas y l_tree_free)
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
            "p_dentry": 16, "d_parent": 17}
@@ -773,7 +773,7 @@ class WhatAnArxSetLooksLikeFromOutside(unittest.TestCase):
         self.assertEqual(_ShapeKernel(self, no_rdonly="who").run(), "map who", "sin RDONLY_PROG")
 
     def test_a_map_of_another_type(self):
-        """N2: `roots` es un ARRAY y `store` un LPM_TRIE: un HASH con su misma clave y valor en su sitio no es el de Arx."""
+        """Los árboles de Arx: `roots` es un ARRAY y `store` un LPM_TRIE: un HASH con su misma clave y valor en su sitio no es el de Arx."""
         self.assertEqual(_ShapeKernel(self, wrong_kind="roots").run(), "map roots")
         self.assertEqual(_ShapeKernel(self, wrong_kind="store").run(), "map store")
         self.assertEqual(_ShapeKernel(self, wrong_kind="who").run(), "map who", "y uno de siempre que no sea HASH")

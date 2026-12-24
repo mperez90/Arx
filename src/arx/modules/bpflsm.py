@@ -534,20 +534,20 @@ def _attr(fields: list[tuple[int, str, int]], size: int = 128) -> bytes:
 BPF_F_RDONLY_PROG = 1 << 7    # ningún programa BPF escribe en el mapa (solo las llamadas al sistema, con un fd de escritura)
 BPF_F_NO_PREALLOC = 1 << 0    # lo pide LPM_TRIE
 BPF_MAP_TYPE_LPM_TRIE = 11
-# ── N2: los ficheros de Arx, guardados por programas del conjunto fijado (siguen negando si el gate cae) ──
-# roots: un ARRAY de un elemento con N2_MAX_ROOTS registros {ino u64, kdev u32, kind u32} (kind 0 = libre), que el gate
+# ── los árboles de Arx: sus ficheros, guardados por programas del conjunto fijado (siguen negando si el gate cae) ──
+# roots: un ARRAY de un elemento con TREE_MAX_ROOTS registros {ino u64, kdev u32, kind u32} (kind 0 = libre), que el gate
 # escribe y recalcula (set_roots): el tag de los programas no depende de los inodos, y una raíz que cambia es una
 # actualización del mapa, sin sustituir programas
-N2_MAX_ROOTS, N2_ROOT_SIZE = 16, 16
-N2_TREE, N2_UNITS, N2_TMP = 1, 2, 3          # un árbol de Arx; un directorio de unidades; el temporal de un árbol
-# left: LEFT_AT = la hora (ktime) a la que murió el gate registrado (l_n2_free); LEFT_PERMIT ≠ 0: se fue con permiso
+TREE_MAX_ROOTS, TREE_ROOT_SIZE = 16, 16
+TREE_ROOT, TREE_UNITS, TREE_TMP = 1, 2, 3          # un árbol de Arx; un directorio de unidades; el temporal de un árbol
+# left: LEFT_AT = la hora (ktime) a la que murió el gate registrado (l_tree_free); LEFT_PERMIT ≠ 0: se fue con permiso
 # (lo escribe él antes de irse); LEFT_WINDOW: hasta cuándo (ktime) está abierta la ventana de una cuenta
 LEFT_AT, LEFT_PERMIT, LEFT_WINDOW = 0, 1, 2
-N2_LEFT_HOLD_NS = 120 * 1_000_000_000        # D1: tras una salida sin permiso, se niega este tiempo
-N2_TX_DEPTH = 16                             # la transacción verificada: current y hasta tantos antecesores
-N2_NAME_MAX = 64                             # bytes del nombre en las claves (d_name, con el NUL)
-N2_NAME_KEY = 16 + N2_NAME_MAX               # {dir_ino u64, kdev u32, pad u32, name[N2_NAME_MAX]}
-N2_MAX_STORE, N2_MAX_TX, N2_MAX_MANIFEST, N2_MAX_ALLOW = 64, 32, 4096, 256
+TREE_LEFT_HOLD_NS = 120 * 1_000_000_000        # D1: tras una salida sin permiso, se niega este tiempo
+TREE_TX_DEPTH = 16                             # la transacción verificada: current y hasta tantos antecesores
+TREE_NAME_MAX = 64                             # bytes del nombre en las claves (d_name, con el NUL)
+TREE_NAME_KEY = 16 + TREE_NAME_MAX               # {dir_ino u64, kdev u32, pad u32, name[TREE_NAME_MAX]}
+TREE_MAX_STORE, TREE_MAX_TX, TREE_MAX_MANIFEST, TREE_MAX_ALLOW = 64, 32, 4096, 256
 
 
 def map_create(key_size: int, value_size: int, max_entries: int, name: bytes, kind: int = BPF_MAP_TYPE_HASH,
@@ -1314,12 +1314,12 @@ SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "ren
              "rmdir": "bpf_lsm_inode_rmdir", "mkdir": "bpf_lsm_inode_mkdir", "symlink": "bpf_lsm_inode_symlink",
              "create": "bpf_lsm_inode_create", "link": "bpf_lsm_inode_link", "renin": "bpf_lsm_inode_rename",
              "mount": "bpf_lsm_sb_mount", "mvmount": "bpf_lsm_move_mount", "free": "bpf_lsm_task_free",
-             # N2: los ficheros de Arx (los programas de los árboles se añaden con claves n2_<x>); la muerte del gate
-             "n2_free": "bpf_lsm_task_free"}
+             # los árboles de Arx (sus programas se añaden con claves tree_<x>); la muerte del gate
+             "tree_free": "bpf_lsm_task_free"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
 SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
              "l_ioctl32", "l_rmdir", "l_mkdir", "l_symlink", "l_create", "l_link", "l_renin", "l_mount", "l_mvmount",
-             "l_free", "l_n2_free")
+             "l_free", "l_tree_free")
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
 # bloqueos o arrendamientos (F_SETLEASE): file_ioctl y file_lock con la misma regla que file_open
@@ -1329,10 +1329,10 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
 # (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try); 5 = también
 # file_ioctl_compat (los ioctl de 32 bits), con la regla de file_ioctl; 6 = el conjunto guarda dónde
-# vive (pinroot: ROOT_SCHEMA); 7 = los ficheros de Arx (N2: sus mapas y programas; el número es el de la release + 1
+# vive (pinroot: ROOT_SCHEMA); 7 = los árboles de Arx (sus mapas y programas; el número es el de la release + 1
 # al entrar). Un gate que adopta uno de esquema menor pone sus programas encima (upgrade_programs)
 SET_SCHEMA = 7
-N2_SCHEMA = 7
+TREE_SCHEMA = 7
 GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
@@ -1341,7 +1341,7 @@ ROLE_RELAY = 5
 # no da el reto y no atiende cuentas; sin los de pinroot, el conjunto no guarda dónde vive, como hasta el esquema 5)
 SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32",
                       "rmdir", "mkdir", "symlink", "create", "link", "renin", "mount", "mvmount", "free",
-                      "n2_free")            # N2: todos los suyos, opcionales (un núcleo sin el gancho, sin él)
+                      "tree_free")          # los de los árboles: todos opcionales (un núcleo sin el gancho, sin él)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
@@ -1386,10 +1386,10 @@ def sec_offsets(btf: BTF) -> dict | None:
              "qstr_name": btf.member("qstr", "name"), "p_dentry": btf.member("path", "dentry"),
              "d_parent": btf.member("dentry", "d_parent"), "pid": btf.member("task_struct", "pid"),
              "real_parent": btf.member("task_struct", "real_parent")}
-    n2 = tuple(h for h in SEC_HOOKS if h.startswith("n2_") and h != "n2_free")   # los de los árboles (_n2_trusted)
-    need = {"s_magic": ROOT_NAME_HOOKS, "d_name": ROOT_NAME_HOOKS + n2, "qstr_name": ROOT_NAME_HOOKS + n2,
-            "p_dentry": ROOT_MOUNT_HOOKS, "d_parent": ROOT_MOUNT_HOOKS + n2, "pid": ("free", "n2_free"),
-            "real_parent": n2}
+    trees = tuple(h for h in SEC_HOOKS if h.startswith("tree_") and h != "tree_free")   # los de los árboles (_tree_trusted)
+    need = {"s_magic": ROOT_NAME_HOOKS, "d_name": ROOT_NAME_HOOKS + trees, "qstr_name": ROOT_NAME_HOOKS + trees,
+            "p_dentry": ROOT_MOUNT_HOOKS, "d_parent": ROOT_MOUNT_HOOKS + trees, "pid": ("free", "tree_free"),
+            "real_parent": trees}
     for k, hooks in need.items():
         if extra[k] is None:
             for h in hooks:
@@ -2185,11 +2185,11 @@ def sec_free_program(off: dict, m: dict) -> bytes:
 
 
 
-# ── N2: los trozos comunes de los programas de los árboles de Arx (y la muerte del gate) ──
-def sec_n2_free_program(off: dict, m: dict) -> bytes:
-    """N2: task_free(task). Si el que se libera es el líder de verdad (como sec_free_program, P2) del GATE registrado en
+# ── los trozos comunes de los programas de los árboles de Arx (y la muerte del gate) ──
+def sec_tree_free_program(off: dict, m: dict) -> bytes:
+    """Los árboles de Arx: task_free(task). Si el que se libera es el líder de verdad (como sec_free_program, P2) del GATE registrado en
     `who`, apunta en `left` la hora de su muerte (LEFT_AT, en bpf_ktime): los programas de los árboles niegan
-    N2_LEFT_HOLD_NS desde ahí si no se fue con permiso (_n2_gate_down). No niega nada."""
+    TREE_LEFT_HOLD_NS desde ahí si no se fue con permiso (_tree_gate_down). No niega nada."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # task
@@ -2213,40 +2213,40 @@ def sec_n2_free_program(off: dict, m: dict) -> bytes:
         "out", mov_imm(0, 0), exit_()])
 
 
-def _n2_gate_down(m: dict, deny: str, allow: str) -> list:
-    """N2, lo primero de cada programa de los árboles (tras la salida rápida por raíces): con el gate o el relevo del
+def _tree_gate_down(m: dict, deny: str, allow: str) -> list:
+    """Lo primero de cada programa de los árboles (tras la salida rápida por raíces): con el gate o el relevo del
     conjunto vivos (_sec_lead_live) sigue abajo, a la regla del programa. Sin ellos: se fue con permiso (LEFT_PERMIT) →
-    `allow`; murió hace menos de N2_LEFT_HOLD_NS (LEFT_AT) → `deny`; si no, o sin hora apuntada (un conjunto de antes
-    de N2) → `allow` (D1). Usa r0-r3 y [r10-64, r10-24); una vez por programa (sus etiquetas son fijas)."""
-    return [*_sec_lead_live(m, "n2_up"),
+    `allow`; murió hace menos de TREE_LEFT_HOLD_NS (LEFT_AT) → `deny`; si no, o sin hora apuntada (un conjunto de antes
+    de los árboles) → `allow` (D1). Usa r0-r3 y [r10-64, r10-24); una vez por programa (sus etiquetas son fijas)."""
+    return [*_sec_lead_live(m, "tree_up"),
             st_w(10, -52, LEFT_PERMIT), ld_map_fd(1, m["left"]), mov_reg(2, 10), add_imm(2, -52),
-            call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "n2_noperm"),
+            call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "tree_noperm"),
             ldx_dw(1, 0, 0), ("jne_imm", 1, 0, allow),
-            "n2_noperm",
+            "tree_noperm",
             st_w(10, -52, LEFT_AT), ld_map_fd(1, m["left"]), mov_reg(2, 10), add_imm(2, -52),
             call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, allow),
             ldx_dw(1, 0, 0), stx_dw(10, 1, -64),
             call(HELPER_KTIME), ldx_dw(1, 10, -64), insn(0x1F, 0, 1),   # r0 = ahora − su muerte
             rsh_imm(0, 20),                                             # en unidades de 2^20 ns (≈ 1 ms)
-            ("jgt_imm", 0, N2_LEFT_HOLD_NS >> 20, allow),
+            ("jgt_imm", 0, TREE_LEFT_HOLD_NS >> 20, allow),
             ("ja", deny),
-            "n2_up"]
+            "tree_up"]
 
 
-def _n2_trusted(off: dict, m: dict, yes: str) -> list:
-    """N2: a `yes` si quien corre pasa siempre: el gate, el guardián o el relevo registrados (_sec_who); la ventana de
+def _tree_trusted(off: dict, m: dict, yes: str) -> list:
+    """Los árboles de Arx: a `yes` si quien corre pasa siempre: el gate, el guardián o el relevo registrados (_sec_who); la ventana de
     una cuenta abierta (LEFT_WINDOW > ahora); o la transacción verificada del gestor de paquetes: current o uno de sus
-    antecesores por real_parent, hasta N2_TX_DEPTH, con su (tgid, comienzo) en `tx`. Usa r0-r5, r9 y [r10-96, r10-8];
+    antecesores por real_parent, hasta TREE_TX_DEPTH, con su (tgid, comienzo) en `tx`. Usa r0-r5, r9 y [r10-96, r10-8];
     deja el tgid y el comienzo de current en [r10-16]/[r10-8] (los de _sec_who). Una vez por programa."""
     out = [*_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), yes),
            st_w(10, -52, LEFT_WINDOW), ld_map_fd(1, m["left"]), mov_reg(2, 10), add_imm(2, -52),
-           call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "n2_nowin"),
+           call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "tree_nowin"),
            ldx_dw(1, 0, 0), stx_dw(10, 1, -64),
            call(HELPER_KTIME), ldx_dw(1, 10, -64), ("jgt_reg", 1, 0, yes),   # hasta > ahora: abierta
-           "n2_nowin",
+           "tree_nowin",
            call(HELPER_CURRENT_TASK), mov_reg(9, 0)]
-    for i in range(N2_TX_DEPTH):
-        out += [("jeq_imm", 9, 0, "n2_notx"),
+    for i in range(TREE_TX_DEPTH):
+        out += [("jeq_imm", 9, 0, "tree_notx"),
                 mov_reg(3, 9), add_imm(3, off["group_leader"]), mov_reg(1, 10), add_imm(1, -96), mov_imm(2, 8),
                 call(HELPER_PROBE_READ_KERNEL),                  # [r10-96] = su líder
                 ldx_dw(3, 10, -96), add_imm(3, off["tgid"]), mov_reg(1, 10), add_imm(1, -88), mov_imm(2, 4),
@@ -2259,38 +2259,38 @@ def _n2_trusted(off: dict, m: dict, yes: str) -> list:
                 ("jne_imm", 0, 0, yes),
                 mov_reg(3, 9), add_imm(3, off["real_parent"]), mov_reg(1, 10), add_imm(1, -96), mov_imm(2, 8),
                 call(HELPER_PROBE_READ_KERNEL), ldx_dw(1, 10, -96),
-                ("jeq_reg", 1, 9, "n2_notx"),                    # init_task: su padre es él mismo
+                ("jeq_reg", 1, 9, "tree_notx"),                    # init_task: su padre es él mismo
                 mov_reg(9, 1)]
-    return out + ["n2_notx"]
+    return out + ["tree_notx"]
 
 
-def _n2_name_key(off: dict, dir_reg: int, dentry_reg: int, at: int) -> list:
-    """N2: en [r10+at, r10+at+N2_NAME_KEY) la clave {inodo del directorio, su dispositivo, 0, nombre} del dentry nuevo
+def _tree_name_key(off: dict, dir_reg: int, dentry_reg: int, at: int) -> list:
+    """Los árboles de Arx: en [r10+at, r10+at+TREE_NAME_KEY) la clave {inodo del directorio, su dispositivo, 0, nombre} del dentry nuevo
     o quitado en ese directorio (para `manifest` y `allow`). `dir_reg`: el inode del directorio; `dentry_reg`: el dentry.
     Usa r0-r5; los dos registros de entrada, en r6-r9 (no se tocan)."""
-    out = [st_dw(10, at + 16 + i, 0) for i in range(0, N2_NAME_MAX, 8)]
+    out = [st_dw(10, at + 16 + i, 0) for i in range(0, TREE_NAME_MAX, 8)]
     return out + [
         ldx_dw(1, dir_reg, off["i_ino"]), stx_dw(10, 1, at),
         ldx_dw(1, dir_reg, off["i_sb"]), ldx_w(1, 1, off["s_dev"]), stx_w(10, 1, at + 8), st_w(10, at + 12, 0),
         mov_reg(3, dentry_reg), add_imm(3, off["d_name"] + off["qstr_name"]),
         mov_reg(1, 10), add_imm(1, at + 16), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL),   # el puntero al nombre
         ldx_dw(3, 10, at + 16), st_dw(10, at + 16, 0),
-        mov_reg(1, 10), add_imm(1, at + 16), mov_imm(2, N2_NAME_MAX), call(HELPER_PROBE_READ_KERNEL_STR)]
+        mov_reg(1, 10), add_imm(1, at + 16), mov_imm(2, TREE_NAME_MAX), call(HELPER_PROBE_READ_KERNEL_STR)]
 
 
-def _n2_allowed_once(m: dict, at: int, yes: str) -> list:
-    """N2: con la clave de nombre ya en [r10+at+16, …) (_n2_name_key en at + 16) y el tgid y comienzo de current en
-    [r10-16]/[r10-8] (los de _sec_who o _n2_trusted), mira en `allow` una autorización de una sola vez para quitarlo:
+def _tree_allowed_once(m: dict, at: int, yes: str) -> list:
+    """Los árboles de Arx: con la clave de nombre ya en [r10+at+16, …) (_tree_name_key en at + 16) y el tgid y comienzo de current en
+    [r10-16]/[r10-8] (los de _sec_who o _tree_trusted), mira en `allow` una autorización de una sola vez para quitarlo:
     si está y no ha caducado, la gasta (la quita) y salta a `yes`. Usa r0-r3 y [r10+at, r10+at+16)."""
     return [ldx_dw(1, 10, -16), stx_dw(10, 1, at),          # {tgid, rol} — el rol de _sec_who no importa: a 0
             st_w(10, at + 4, 0), ldx_dw(1, 10, -8), stx_dw(10, 1, at + 8),
             ld_map_fd(1, m["allow"]), mov_reg(2, 10), add_imm(2, at), call(HELPER_MAP_LOOKUP),
-            ("jeq_imm", 0, 0, "n2_noallow"),
+            ("jeq_imm", 0, 0, "tree_noallow"),
             ldx_dw(1, 0, 0), stx_dw(10, 1, -64),
-            call(HELPER_KTIME), ldx_dw(1, 10, -64), ("jgt_reg", 0, 1, "n2_noallow"),   # ahora > hasta: caducada
+            call(HELPER_KTIME), ldx_dw(1, 10, -64), ("jgt_reg", 0, 1, "tree_noallow"),   # ahora > hasta: caducada
             ld_map_fd(1, m["allow"]), mov_reg(2, 10), add_imm(2, at), call(HELPER_MAP_DELETE),
             ("ja", yes),
-            "n2_noallow"]
+            "tree_noallow"]
 
 SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("unlink", "l_unlink", sec_pin_program, b"arx_sec_unlink"),
@@ -2313,7 +2313,7 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("mount", "l_mount", sec_mount_program, b"arx_sec_mount"),
                 ("mvmount", "l_mvmount", sec_mount_program, b"arx_sec_mvmount"),
                 ("free", "l_free", sec_free_program, b"arx_sec_free"),
-                ("n2_free", "l_n2_free", sec_n2_free_program, b"arx_n2_free"))
+                ("tree_free", "l_tree_free", sec_tree_free_program, b"arx_tree_free"))
 def old_builds(link: str) -> tuple:
     """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
     los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""
@@ -2674,16 +2674,16 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, 64, b"arx_sec_anchor"),
                  # pinroot: {slot: clave de `who`} del gate (LEAD_GATE) y del relevo (LEAD_RELAY); los muertos apuntados
                  "lead": (4, 16, 2, b"arx_sec_lead"), "gone": (16, 8, MAX_GONE, b"arx_sec_gone"),
-                 # N2 (los ficheros de Arx, guardados por programas del conjunto): N2_MAPS
-                 "roots": (4, N2_ROOT_SIZE * N2_MAX_ROOTS, 1, b"arx_sec_roots"), "left": (4, 8, 4, b"arx_sec_left"),
-                 "store": (4 + N2_NAME_MAX // 2, 4, N2_MAX_STORE, b"arx_sec_store"),
-                 "tx": (16, 4, N2_MAX_TX, b"arx_sec_tx"), "manifest": (N2_NAME_KEY, 4, N2_MAX_MANIFEST, b"arx_sec_manif"),
-                 "allow": (16 + N2_NAME_KEY, 8, N2_MAX_ALLOW, b"arx_sec_allow")}
+                 # los árboles de Arx (sus ficheros, guardados por programas del conjunto): TREE_MAPS
+                 "roots": (4, TREE_ROOT_SIZE * TREE_MAX_ROOTS, 1, b"arx_sec_roots"), "left": (4, 8, 4, b"arx_sec_left"),
+                 "store": (4 + TREE_NAME_MAX // 2, 4, TREE_MAX_STORE, b"arx_sec_store"),
+                 "tx": (16, 4, TREE_MAX_TX, b"arx_sec_tx"), "manifest": (TREE_NAME_KEY, 4, TREE_MAX_MANIFEST, b"arx_sec_manif"),
+                 "allow": (16 + TREE_NAME_KEY, 8, TREE_MAX_ALLOW, b"arx_sec_allow")}
 # el tipo y los flags de los que no son HASH (las 4-tuplas de arriba se desempaquetan en muchos sitios)
 SEC_MAP_KINDS = {"roots": (BPF_MAP_TYPE_ARRAY, 0), "store": (BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC)}
 SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "lead",
                    "roots", "store", "tx", "manifest")
-# ni para leer a quien no esté registrado (IDS_ANY_FD): `gone` lo escribe un programa (sec_free); `left` (N2), el
+# ni para leer a quien no esté registrado (IDS_ANY_FD): `gone` lo escribe un programa (sec_free); `left` (los árboles), el
 # programa de task_free y el gate: con un descriptor, root se daría «se fue con permiso» y abriría los árboles
 SEC_ANY_FD = ("gone", "left")
 # tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
@@ -2692,17 +2692,17 @@ SEC_ANY_FD = ("gone", "left")
 # EPISODE_SEEN, el de otro conjunto (que ya no se puede escribir) que un gate ya tuvo en cuenta. Un conjunto de antes,
 # sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
 SEC_OPTIONAL = ("episode", "anchors", "lead", "gone",     # pinroot: los dos últimos, desde ROOT_SCHEMA
-                "roots", "left", "store", "tx", "manifest", "allow")   # N2
+                "roots", "left", "store", "tx", "manifest", "allow")   # los árboles de Arx
 # los que un gate que adopta un conjunto de antes le añade (ensure_maps), en este orden
 SEC_UPGRADE_MAPS = ("lead", "gone", "roots", "left", "store", "tx", "manifest", "allow")
-# N2: los de los programas de los árboles de Arx (claves n2_<x>). Si el núcleo no da alguno al crear el conjunto, el
-# conjunto se hace sin ellos y sin esos programas (n2_ready): N2 nunca deja sin guardar los secretos de los códigos
-N2_MAPS = ("roots", "left", "store", "tx", "manifest", "allow")
+# los de los programas de los árboles de Arx (claves tree_<x>). Si el núcleo no da alguno al crear el conjunto, el
+# conjunto se hace sin ellos y sin esos programas (tree_ready): los árboles nunca dejan sin guardar los secretos de los códigos
+TREE_MAPS = ("roots", "left", "store", "tx", "manifest", "allow")
 
 
-def n2_ready(fds: dict) -> bool:
-    """¿Están todos los mapas de N2? Sin alguno, sus programas no se cargan (ni al crear, ni al reponer)."""
-    return all(n in fds for n in N2_MAPS)
+def tree_ready(fds: dict) -> bool:
+    """¿Están todos los mapas de los árboles? Sin alguno, sus programas no se cargan (ni al crear, ni al reponer)."""
+    return all(n in fds for n in TREE_MAPS)
 EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # Anclas del arranque, en su propio mapa del conjunto (opcional, como `episode`): lo que un gate deja dicho al irse para
 # el siguiente de este arranque. Clave {tipo, aux, id}; valor {at, digest}. Escriben solo el gate o el guardián
@@ -3431,8 +3431,8 @@ class SecretGuard:
                 try:
                     fds[name] = sec_map_create(name)
                 except OSError:
-                    if name in N2_MAPS:
-                        continue          # sin N2 (n2_ready), el conjunto guarda lo de siempre
+                    if name in TREE_MAPS:
+                        continue          # sin los árboles (tree_ready), el conjunto guarda lo de siempre
                     raise
             ids = {name: map_info(fd)["id"] for name, fd in fds.items()}
             for name, mid in ids.items():
@@ -3445,7 +3445,7 @@ class SecretGuard:
             for hook, link, build, kname in SEC_PROGRAMS:
                 if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS:
                     continue
-                if hook.startswith("n2_") and not n2_ready(fds):
+                if hook.startswith("tree_") and not tree_ready(fds):
                     continue
                 try:
                     pfd, _log = prog_load(build(off, fds), off[hook], kname)
@@ -3542,14 +3542,14 @@ class SecretGuard:
         return True
 
     def ensure_maps(self) -> None:
-        """pinroot: un conjunto de esquema anterior no tiene `lead` ni `gone` (ni, antes de N2, los mapas de los ficheros
+        """pinroot: un conjunto de esquema anterior no tiene `lead` ni `gone` (ni, antes de los árboles de Arx, sus mapas
         de Arx: SEC_UPGRADE_MAPS). El gate registrado los crea, pone sus ids en `ids` ANTES de fijarlos (nadie los pide
         por id sin pasar por sec_map_program) y los fija en el directorio del conjunto; `lead` cuenta en cuanto están él
         y `gone`; después vienen los programas que los usan (upgrade_programs). Si algo falla, lanza (se reintenta)."""
         for name in SEC_UPGRADE_MAPS:
             if name in self.fds:
                 if name == "gone":
-                    self.set_lead()   # `lead` cuenta en cuanto están los dos, aunque lo de N2 no quepa aún
+                    self.set_lead()   # `lead` cuenta en cuanto están los dos, aunque lo de los árboles no quepa aún
                 continue
             fd = sec_map_create(name)
             try:
@@ -3565,18 +3565,18 @@ class SecretGuard:
             if name == "gone":
                 self.set_lead()
 
-    # ── N2: lo que los programas de los árboles de Arx leen del conjunto (lo escribe el gate registrado) ──
+    # ── lo que los programas de los árboles de Arx leen del conjunto (lo escribe el gate registrado) ──
     def set_roots(self, roots) -> bool:
-        """Las raíces: [(inodo, dispositivo del núcleo, N2_TREE|N2_UNITS|N2_TMP)], hasta N2_MAX_ROOTS (ValueError si son
+        """Las raíces: [(inodo, dispositivo del núcleo, TREE_ROOT|TREE_UNITS|TREE_TMP)], hasta TREE_MAX_ROOTS (ValueError si son
         más: nunca se deja fuera una en silencio). False sin el mapa (un conjunto de antes, aún sin subir)."""
         fd = self.fds.get("roots")
         if fd is None:
             return False
         roots = list(roots)
-        if len(roots) > N2_MAX_ROOTS:
-            raise ValueError(f"{len(roots)} roots, at most {N2_MAX_ROOTS}")
+        if len(roots) > TREE_MAX_ROOTS:
+            raise ValueError(f"{len(roots)} roots, at most {TREE_MAX_ROOTS}")
         val = b"".join(struct.pack("<QII", int(i), int(d) & 0xFFFFFFFF, int(k)) for i, d, k in roots)
-        map_update(fd, struct.pack("<I", 0), val.ljust(N2_ROOT_SIZE * N2_MAX_ROOTS, b"\0"))
+        map_update(fd, struct.pack("<I", 0), val.ljust(TREE_ROOT_SIZE * TREE_MAX_ROOTS, b"\0"))
         return True
 
     def _left(self, slot: int, value: int | None) -> bool:
@@ -3595,17 +3595,17 @@ class SecretGuard:
 
     def leave_mark(self, permitted: bool = True) -> bool:
         """El gate, antes de una salida con permiso (permiso usado, transacción, parada avalada): «se fue con permiso», y
-        los programas de los árboles abren en el acto. Sin él, niegan N2_LEFT_HOLD_NS tras su muerte (l_n2_free)."""
+        los programas de los árboles abren en el acto. Sin él, niegan TREE_LEFT_HOLD_NS tras su muerte (l_tree_free)."""
         return self._left(LEFT_PERMIT, 1 if permitted else None)
 
     def left_clear(self) -> bool:
         """El gate que se registra: sin el permiso con que se fue el de antes (una caída de este no se toma por una salida
-        con permiso). La hora de la muerte se queda: con este vivo no cuenta, y la suya la pone l_n2_free encima; quitarla
+        con permiso). La hora de la muerte se queda: con este vivo no cuenta, y la suya la pone l_tree_free encima; quitarla
         con `lead` aún en el de antes abriría los árboles (sin hora apuntada, D1)."""
         return self._left(LEFT_PERMIT, None)
 
-    def carry_n2(self, other) -> None:
-        """N2: lo que otro conjunto de este gate da a los programas de los árboles (el de antes, al volver a hacerlo o al
+    def carry_trees(self, other) -> None:
+        """Lo que otro conjunto de este gate da a los programas de los árboles (el de antes, al volver a hacerlo o al
         fijarlo), aquí igual: store, manifest, la transacción, las autorizaciones de una sola vez y la ventana; las raíces,
         lo último (lo que encienden ya tiene con qué decidir). Sin los mapas en alguno de los dos, nada."""
         theirs = getattr(other, "fds", None) or {}
@@ -3619,7 +3619,7 @@ class SecretGuard:
             if got is not None:
                 map_update(self.fds["left"], struct.pack("<I", LEFT_WINDOW), got)
         if "roots" in self.fds and "roots" in theirs:
-            got = map_items(theirs["roots"], 4, N2_ROOT_SIZE * N2_MAX_ROOTS, 1).get(struct.pack("<I", 0))
+            got = map_items(theirs["roots"], 4, TREE_ROOT_SIZE * TREE_MAX_ROOTS, 1).get(struct.pack("<I", 0))
             if got is not None:
                 map_update(self.fds["roots"], struct.pack("<I", 0), got)
 
@@ -3638,7 +3638,7 @@ class SecretGuard:
     def store_key(name: str | bytes, prefix: bool = False) -> bytes:
         """La clave de `store` (LPM_TRIE): {prefixlen en bits, name[32]}. `prefix`: lo que empieza por `name`."""
         raw = name.encode() if isinstance(name, str) else bytes(name)
-        size = N2_NAME_MAX // 2
+        size = TREE_NAME_MAX // 2
         if len(raw) > size:
             raise ValueError("name too long for store")
         bits = len(raw) * 8 if prefix else size * 8
@@ -3647,21 +3647,21 @@ class SecretGuard:
     def set_store(self, entries) -> bool:
         """`store`: exactamente {(nombre, ¿prefijo?): clase}; lo de más se quita, lo que falta se pone."""
         return self._set_exactly("store", {self.store_key(n, p): struct.pack("<I", int(c))
-                                            for (n, p), c in dict(entries).items()}, N2_MAX_STORE)
+                                            for (n, p), c in dict(entries).items()}, TREE_MAX_STORE)
 
     @staticmethod
     def name_key(dir_ino: int, kdev: int, name: str | bytes) -> bytes:
-        """{dir_ino u64, kdev u32, pad u32, name[N2_NAME_MAX]}: el nombre en un directorio (manifest, allow)."""
+        """{dir_ino u64, kdev u32, pad u32, name[TREE_NAME_MAX]}: el nombre en un directorio (manifest, allow)."""
         raw = name.encode() if isinstance(name, str) else bytes(name)
-        if len(raw) >= N2_NAME_MAX:
+        if len(raw) >= TREE_NAME_MAX:
             raise ValueError("name too long")
-        return struct.pack("<QII", int(dir_ino), int(kdev) & 0xFFFFFFFF, 0) + raw.ljust(N2_NAME_MAX, b"\0")
+        return struct.pack("<QII", int(dir_ino), int(kdev) & 0xFFFFFFFF, 0) + raw.ljust(TREE_NAME_MAX, b"\0")
 
     def set_manifest(self, entries) -> bool:
         """`manifest`: exactamente {(inodo del directorio, dispositivo, nombre)} permitidos (las rutas del paquete
         verificado y sus temporales). Si no caben, no cambia nada y lanza ENOSPC."""
         return self._set_exactly("manifest", {self.name_key(*e): struct.pack("<I", 1) for e in entries},
-                                 N2_MAX_MANIFEST)
+                                 TREE_MAX_MANIFEST)
 
     def _set_exactly(self, name: str, want: dict, cap: int) -> bool:
         fd = self.fds.get(name)
@@ -3680,7 +3680,7 @@ class SecretGuard:
 
     def tx_put(self, tgid: int, start: int) -> bool:
         """La transacción verificada del gestor de paquetes: ese proceso (tgid y comienzo en ticks) y sus descendientes
-        (los programas suben por real_parent hasta N2_TX_DEPTH)."""
+        (los programas suben por real_parent hasta TREE_TX_DEPTH)."""
         fd = self.fds.get("tx")
         if fd is None:
             return False
@@ -3723,7 +3723,7 @@ class SecretGuard:
             return 0
         gone = 0
         ks = SEC_MAP_SPECS["allow"][0]
-        for k, v in map_items(fd, ks, 8, N2_MAX_ALLOW).items():
+        for k, v in map_items(fd, ks, 8, TREE_MAX_ALLOW).items():
             if struct.unpack("<Q", v[:8])[0] <= int(now_ns):
                 try:
                     map_delete(fd, k)
@@ -3847,7 +3847,7 @@ class SecretGuard:
         try:
             for hook, link, build, kname in want:
                 if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS or \
-                        hook.startswith("n2_") and not n2_ready(self.fds):
+                        hook.startswith("tree_") and not tree_ready(self.fds):
                     skipped.append(link)      # este núcleo no lo tiene: el conjunto sigue sin él, como al crearlo
                     continue
                 try:

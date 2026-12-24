@@ -1,4 +1,4 @@
-"""0.1.2 · N2 en el conjunto fijado: lo que guarda los ficheros de Arx vive en el conjunto de los secretos.
+"""0.1.2 · los árboles de Arx en el conjunto fijado: lo que guarda sus ficheros vive en el conjunto de los secretos.
 
 Sus mapas (las raíces, la muerte y el permiso del gate, la ventana, la transacción del paquete, lo permitido y las
 autorizaciones de una sola vez) y sus programas entran en el conjunto como los de siempre: al crearlo, al reponerlo, al
@@ -33,8 +33,8 @@ KEYS = {n: bpflsm.SEC_MAP_SPECS[n][0] for n in MAPS}
 SEC = 1_000_000_000
 
 
-class N2VM(VM):
-    """El núcleo de mentira de pinroot y lo que usan los trozos de N2: restar, «mayor que» sin signo, la hora del
+class TreeVM(VM):
+    """El núcleo de mentira de pinroot y lo que usan los trozos de los árboles: restar, «mayor que» sin signo, la hora del
     núcleo, borrar de un mapa, leer una cadena y valores del tamaño de cada mapa."""
 
     def __init__(self, *a, now=1000 * SEC, **kw):
@@ -119,7 +119,7 @@ class _Task:
     def kernel(self, pid, tables, now=1000 * SEC, chain=()):
         """`chain`: (tgid, ticks) de los antecesores de current, del padre hacia arriba; el último es su propio padre."""
         task, leader = 0x6000, 0x7000
-        vm = N2VM(MAPS, tables, KEYS, pid, task=[task], now=now)
+        vm = TreeVM(MAPS, tables, KEYS, pid, task=[task], now=now)
         self.calls = vm.calls
         vm.put(task + OFF["group_leader"], 8, leader)
         vm.put(leader + OFF["tgid"], 4, pid)
@@ -152,7 +152,7 @@ def _verdicts(snippet: list) -> bytes:
 
 
 class TheDeathOfTheGateIsNoted(_Task, unittest.TestCase):
-    """l_n2_free (task_free): la muerte del líder de verdad del GATE registrado se apunta en `left` con la hora del
+    """l_tree_free (task_free): la muerte del líder de verdad del GATE registrado se apunta en `left` con la hora del
     núcleo; la de un hilo, la de una tarea que no llegó a nacer, la del guardián o la de alguien de fuera, no."""
 
     def free(self, pid, tgid, role=bpflsm.ROLE_GATE, registered=True, leader=None, now=5000 * SEC):
@@ -164,7 +164,7 @@ class TheDeathOfTheGateIsNoted(_Task, unittest.TestCase):
         vm.put(task + OFF["tgid"], 4, tgid)
         vm.put(task + OFF["group_leader"], 8, task if leader is None else leader)
         vm.put(task + OFF["start"], 8, self.TICKS * bpflsm.NSEC_PER_TICK + 5)
-        self.assertEqual(vm.run(bpflsm.sec_n2_free_program(OFF, MAPS), ctx), "allow", "no niega nada")
+        self.assertEqual(vm.run(bpflsm.sec_tree_free_program(OFF, MAPS), ctx), "allow", "no niega nada")
         return vm.tables["left"]
 
     def test_the_registered_gate(self):
@@ -181,16 +181,16 @@ class TheDeathOfTheGateIsNoted(_Task, unittest.TestCase):
 
     def test_it_is_in_the_set_and_optional(self):
         progs = {p[0]: p for p in bpflsm.SEC_PROGRAMS}
-        self.assertIs(progs["n2_free"][2], bpflsm.sec_n2_free_program)
-        self.assertEqual(progs["n2_free"][1], "l_n2_free")
-        self.assertEqual(bpflsm.SEC_HOOKS["n2_free"], "bpf_lsm_task_free")
-        self.assertIn("n2_free", bpflsm.SEC_OPTIONAL_HOOKS)
-        self.assertIn("l_n2_free", bpflsm.SEC_LINKS)
+        self.assertIs(progs["tree_free"][2], bpflsm.sec_tree_free_program)
+        self.assertEqual(progs["tree_free"][1], "l_tree_free")
+        self.assertEqual(bpflsm.SEC_HOOKS["tree_free"], "bpf_lsm_task_free")
+        self.assertIn("tree_free", bpflsm.SEC_OPTIONAL_HOOKS)
+        self.assertIn("l_tree_free", bpflsm.SEC_LINKS)
 
 
 class WhenTheGateIsDown(_Task, unittest.TestCase):
-    """_n2_gate_down: con el gate o el relevo del conjunto vivos, a la regla del programa; sin ellos, se fue con permiso
-    → abre; murió hace menos de N2_LEFT_HOLD_NS → niega; si no (o sin hora apuntada) → abre (D1)."""
+    """_tree_gate_down: con el gate o el relevo del conjunto vivos, a la regla del programa; sin ellos, se fue con permiso
+    → abre; murió hace menos de TREE_LEFT_HOLD_NS → niega; si no (o sin hora apuntada) → abre (D1)."""
     NOW = 10_000 * SEC
 
     def run_down(self, gate="alive", relay=False, **left):
@@ -206,7 +206,7 @@ class WhenTheGateIsDown(_Task, unittest.TestCase):
             tables["who"][rel_key] = struct.pack("<I", 1)
             tables["lead"][struct.pack("<I", bpflsm.LEAD_RELAY)] = rel_key
         vm = self.kernel(self.OUTSIDER, tables, now=self.NOW)
-        got = vm.run(_verdicts(bpflsm._n2_gate_down(MAPS, "deny", "allow")), 0x1000)
+        got = vm.run(_verdicts(bpflsm._tree_gate_down(MAPS, "deny", "allow")), 0x1000)
         return {"exit 7": "rule"}.get(got, got)
 
     def test_with_the_gate_or_the_relay_alive_the_rule_decides(self):
@@ -226,20 +226,20 @@ class WhenTheGateIsDown(_Task, unittest.TestCase):
         self.assertEqual(self.run_down(gate="dead", at=self.NOW - SEC, permit=0), "deny", "un permiso a 0 no es permiso")
 
     def test_without_a_time_noted_it_opens(self):
-        """Un conjunto de antes de N2 (o un núcleo sin task_free): sin hora apuntada, como antes."""
+        """Un conjunto de antes de los árboles (o un núcleo sin task_free): sin hora apuntada, como antes."""
         self.assertEqual(self.run_down(gate="dead"), "allow")
 
 
 class WhoAlwaysPasses(_Task, unittest.TestCase):
-    """_n2_trusted: el gate, el guardián o el relevo registrados; la ventana de una cuenta abierta; o la transacción
-    verificada del paquete: current o uno de sus antecesores (por real_parent, hasta N2_TX_DEPTH) en `tx`."""
+    """_tree_trusted: el gate, el guardián o el relevo registrados; la ventana de una cuenta abierta; o la transacción
+    verificada del paquete: current o uno de sus antecesores (por real_parent, hasta TREE_TX_DEPTH) en `tx`."""
     NOW = 10_000 * SEC
 
     def trusted(self, pid, who=(), window=None, tx=(), chain=()):
         tables = {"who": self.who(*who), "left": self.left(window=window) if window is not None else {},
                   "tx": {bpflsm.who_key(tgid, 0, ticks): struct.pack("<I", 1) for tgid, ticks in tx}}
         vm = self.kernel(pid, tables, now=self.NOW, chain=chain)
-        got = vm.run(_verdicts(bpflsm._n2_trusted(OFF, MAPS, "allow")), 0x1000)
+        got = vm.run(_verdicts(bpflsm._tree_trusted(OFF, MAPS, "allow")), 0x1000)
         return {"exit 7": "no", "allow": "yes"}.get(got, got)
 
     def test_the_registered(self):
@@ -261,7 +261,7 @@ class WhoAlwaysPasses(_Task, unittest.TestCase):
         self.assertEqual(self.trusted(self.OUTSIDER, chain=chain), "no", "sin transacción")
 
     def test_up_to_its_depth_and_no_further(self):
-        top = bpflsm.N2_TX_DEPTH - 1          # current cuenta como el primero
+        top = bpflsm.TREE_TX_DEPTH - 1          # current cuenta como el primero
         chain = [(3000 + i, 10 + i) for i in range(top)] + [(1, 1)]
         self.assertEqual(self.trusted(self.OUTSIDER, tx=[chain[top - 1]], chain=chain), "yes", "el último que mira")
         chain = [(3000 + i, 10 + i) for i in range(top + 1)] + [(1, 1)]
@@ -272,7 +272,7 @@ class WhoAlwaysPasses(_Task, unittest.TestCase):
 
 
 class AnAuthorizationForOnce(_Task, unittest.TestCase):
-    """_n2_name_key y _n2_allowed_once: la clave {proceso, directorio, nombre} que arma el programa es la de
+    """_tree_name_key y _tree_allowed_once: la clave {proceso, directorio, nombre} que arma el programa es la de
     SecretGuard.allow_key; una autorización vigente se gasta al usarla; caducada, de otro proceso o de otro nombre, no
     vale."""
     NOW, AT, DIR, KDEV = 10_000 * SEC, -232, 777, 0x800003
@@ -280,8 +280,8 @@ class AnAuthorizationForOnce(_Task, unittest.TestCase):
     def program(self):
         return _verdicts([mov_reg(6, 1), ldx_dw(7, 6, 0), ldx_dw(8, 6, 8),
                           *bpflsm._sec_who(OFF, MAPS["who"], (bpflsm.ROLE_RELAY,), "deny"),   # [r10-12] ≠ 0
-                          *bpflsm._n2_name_key(OFF, 7, 8, self.AT + 16),
-                          *bpflsm._n2_allowed_once(MAPS, self.AT, "allow")])
+                          *bpflsm._tree_name_key(OFF, 7, 8, self.AT + 16),
+                          *bpflsm._tree_allowed_once(MAPS, self.AT, "allow")])
 
     def unlink(self, name: bytes, allow=None, pid=None):
         vm = self.kernel(pid or self.OUTSIDER, {"allow": dict(allow or {})}, now=self.NOW)
@@ -322,11 +322,11 @@ class AnAuthorizationForOnce(_Task, unittest.TestCase):
                          "no", "otro nombre")
 
     def test_the_longest_name_and_one_longer(self):
-        name = b"n" * (bpflsm.N2_NAME_MAX - 1)
+        name = b"n" * (bpflsm.TREE_NAME_MAX - 1)
         self.assertEqual(self.unlink(name, {self.key(name): struct.pack("<Q", self.NOW + SEC)})[0], "yes")
         with self.assertRaises(ValueError):
-            self.key(b"n" * bpflsm.N2_NAME_MAX)       # nunca se autoriza uno que el programa ve cortado
-        longer = b"n" * (bpflsm.N2_NAME_MAX + 5)
+            self.key(b"n" * bpflsm.TREE_NAME_MAX)       # nunca se autoriza uno que el programa ve cortado
+        longer = b"n" * (bpflsm.TREE_NAME_MAX + 5)
         self.assertEqual(self.unlink(longer, {self.key(name): struct.pack("<Q", self.NOW + SEC)})[0], "yes",
                          "el programa lo ve cortado: por eso el gate nunca autoriza uno así")
 
@@ -359,27 +359,27 @@ class _Maps:
             self.addCleanup(p.stop)
 
     @staticmethod
-    def guard(names=bpflsm.N2_MAPS + ("ids", "who"), base=40, path="/sys/fs/bpf/arx-sec-5"):
+    def guard(names=bpflsm.TREE_MAPS + ("ids", "who"), base=40, path="/sys/fs/bpf/arx-sec-5"):
         fds = {n: base + i for i, n in enumerate(names)}
         g = bpflsm.SecretGuard(path, fds, {n: 900 + base + i for i, n in enumerate(names)}, True)
         g.who = set()
         return g
 
 
-class WhatTheGateWritesForN2(_Maps, unittest.TestCase):
+class WhatTheGateWritesForTheTrees(_Maps, unittest.TestCase):
     def setUp(self):
         self.maps()
 
     def test_roots_in_one_record_and_never_one_left_out(self):
         g = self.guard()
-        roots = [(11, 0x800003, bpflsm.N2_TREE), (12, 0x800003, bpflsm.N2_UNITS), (13, 7, bpflsm.N2_TMP)]
+        roots = [(11, 0x800003, bpflsm.TREE_ROOT), (12, 0x800003, bpflsm.TREE_UNITS), (13, 7, bpflsm.TREE_TMP)]
         self.assertTrue(g.set_roots(roots))
         val = self.store[g.fds["roots"]][struct.pack("<I", 0)]
-        self.assertEqual(len(val), bpflsm.N2_ROOT_SIZE * bpflsm.N2_MAX_ROOTS)
+        self.assertEqual(len(val), bpflsm.TREE_ROOT_SIZE * bpflsm.TREE_MAX_ROOTS)
         self.assertEqual([struct.unpack_from("<QII", val, 16 * i) for i in range(4)], roots + [(0, 0, 0)],
                          "lo libre, con clase 0")
         with self.assertRaises(ValueError):
-            g.set_roots([(i, 1, 1) for i in range(bpflsm.N2_MAX_ROOTS + 1)])
+            g.set_roots([(i, 1, 1) for i in range(bpflsm.TREE_MAX_ROOTS + 1)])
         self.assertEqual(self.store[g.fds["roots"]][struct.pack("<I", 0)], val, "y no cambia nada")
 
     def test_a_set_without_the_maps_says_so(self):
@@ -415,10 +415,10 @@ class WhatTheGateWritesForN2(_Maps, unittest.TestCase):
     def test_store_keys_exact_and_prefix(self):
         k = bpflsm.SecretGuard.store_key("secrets.json")
         self.assertEqual(len(k), bpflsm.SEC_MAP_SPECS["store"][0])
-        self.assertEqual(struct.unpack_from("<I", k)[0], (bpflsm.N2_NAME_MAX // 2) * 8, "exacto: todos los bits")
+        self.assertEqual(struct.unpack_from("<I", k)[0], (bpflsm.TREE_NAME_MAX // 2) * 8, "exacto: todos los bits")
         self.assertEqual(struct.unpack_from("<I", bpflsm.SecretGuard.store_key("tmp-", prefix=True))[0], 32)
         with self.assertRaises(ValueError):
-            bpflsm.SecretGuard.store_key("x" * (bpflsm.N2_NAME_MAX // 2 + 1))
+            bpflsm.SecretGuard.store_key("x" * (bpflsm.TREE_NAME_MAX // 2 + 1))
 
     def test_exactly_what_is_asked_new_before_old_goes(self):
         g = self.guard()
@@ -432,7 +432,7 @@ class WhatTheGateWritesForN2(_Maps, unittest.TestCase):
         self.assertEqual(order, ["put", "drop"], "lo nuevo entra antes de que salga lo de más")
         self.assertEqual(set(self.store[g.fds["manifest"]]), {g.name_key(1, 2, "b"), g.name_key(1, 2, "c")})
         with self.assertRaises(OSError) as got:
-            g.set_manifest([(1, 2, str(i)) for i in range(bpflsm.N2_MAX_MANIFEST + 1)])
+            g.set_manifest([(1, 2, str(i)) for i in range(bpflsm.TREE_MAX_MANIFEST + 1)])
         self.assertEqual(got.exception.errno, errno.ENOSPC)
         self.assertEqual(len(self.store[g.fds["manifest"]]), 2, "si no cabe, no cambia nada")
 
@@ -456,7 +456,7 @@ class WhatTheGateWritesForN2(_Maps, unittest.TestCase):
 
     def test_what_moves_to_another_set(self):
         old, new = self.guard(), self.guard(base=80, path="/sys/fs/bpf/arx-sec-6")
-        old.set_roots([(1, 2, bpflsm.N2_TREE)])
+        old.set_roots([(1, 2, bpflsm.TREE_ROOT)])
         old.set_manifest([(1, 2, "a")])
         old.set_store({("secrets.json", False): 1})
         old.tx_put(5, 6)
@@ -467,22 +467,22 @@ class WhatTheGateWritesForN2(_Maps, unittest.TestCase):
         order = []
         real = bpflsm.map_update
         with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: (order.append(fd), real(fd, k, v))):
-            new.carry_n2(old)
+            new.carry_trees(old)
         for name in ("roots", "manifest", "store", "tx", "allow"):
             self.assertEqual(self.store[new.fds[name]], self.store[old.fds[name]], name)
         self.assertEqual(self.store[new.fds["left"]], {struct.pack("<I", bpflsm.LEFT_WINDOW): struct.pack("<Q", 500)},
                          "la ventana sí; ni la muerte ni el permiso del de antes")
         self.assertEqual(order[-1], new.fds["roots"], "las raíces, lo último")
-        self.guard(names=()).carry_n2(old)                 # sin sus mapas, nada
-        new.carry_n2(self.guard(names=()))
+        self.guard(names=()).carry_trees(old)                 # sin sus mapas, nada
+        new.carry_trees(self.guard(names=()))
 
 
-class TheMapsOfN2InTheSet(_Maps, unittest.TestCase):
+class TheMapsOfTheTreesInTheSet(_Maps, unittest.TestCase):
     def setUp(self):
         self.maps()
 
     def test_their_kind_and_who_writes_them(self):
-        for name in bpflsm.N2_MAPS:
+        for name in bpflsm.TREE_MAPS:
             bpflsm.sec_map_create(name)
         got = {k.decode(): (kind, flags) for k, kind, flags in self.made}
         self.assertEqual(got["arx_sec_roots"], (bpflsm.BPF_MAP_TYPE_ARRAY, bpflsm.BPF_F_RDONLY_PROG))
@@ -493,17 +493,17 @@ class TheMapsOfN2InTheSet(_Maps, unittest.TestCase):
         for k in ("arx_sec_left", "arx_sec_allow"):
             self.assertEqual(got[k], (bpflsm.BPF_MAP_TYPE_HASH, 0), f"{k}: lo escribe un programa")
         self.assertIn("left", bpflsm.SEC_ANY_FD, "ni para leer sin estar registrado")
-        self.assertLessEqual(set(bpflsm.N2_MAPS), set(bpflsm.SEC_OPTIONAL))
-        self.assertLessEqual(set(bpflsm.N2_MAPS), set(bpflsm.SEC_UPGRADE_MAPS))
+        self.assertLessEqual(set(bpflsm.TREE_MAPS), set(bpflsm.SEC_OPTIONAL))
+        self.assertLessEqual(set(bpflsm.TREE_MAPS), set(bpflsm.SEC_UPGRADE_MAPS))
         self.assertEqual(bpflsm.SEC_UPGRADE_MAPS[:2], ("lead", "gone"))
 
     def test_names_for_the_kernel(self):
-        for name in bpflsm.N2_MAPS:
+        for name in bpflsm.TREE_MAPS:
             self.assertLessEqual(len(bpflsm.SEC_MAP_SPECS[name][3]), 15, name)
         self.assertLessEqual(bpflsm.SEC_MAP_SPECS["store"][0] - 4, 256, "los datos de una clave de LPM_TRIE")
 
     def test_without_them_the_set_is_made_and_their_programs_are_not_loaded(self):
-        """N2 nunca deja sin guardar los secretos: un núcleo que no da alguno de sus mapas, conjunto sin N2."""
+        """los árboles nunca dejan sin guardar los secretos: un núcleo que no da alguno de sus mapas, conjunto sin los árboles."""
         loaded = []
 
         def create(ks, vs, n, kname, kind=bpflsm.BPF_MAP_TYPE_HASH, flags=0):
@@ -531,14 +531,14 @@ class TheMapsOfN2InTheSet(_Maps, unittest.TestCase):
                 mock.patch.object(bpflsm, "attach", lambda pfd: 8):
             g = bpflsm.SecretGuard.create((1, 2), pin=False)
         self.assertNotIn("store", g.fds)
-        self.assertNotIn(b"arx_n2_free", loaded)
+        self.assertNotIn(b"arx_tree_free", loaded)
         self.assertIn(b"arx_sec_open", loaded)
-        self.assertFalse(bpflsm.n2_ready(g.fds))
-        self.assertTrue(bpflsm.n2_ready({n: 1 for n in bpflsm.N2_MAPS}))
+        self.assertFalse(bpflsm.tree_ready(g.fds))
+        self.assertTrue(bpflsm.tree_ready({n: 1 for n in bpflsm.TREE_MAPS}))
 
 
-class TheGateKeepsN2InStep(unittest.TestCase):
-    """Keeper._n2_sync, tras set_who: sin el permiso del gate anterior, la ventana en el reloj del núcleo (calculada una
+class TheGateKeepsTheTreesInStep(unittest.TestCase):
+    """Keeper._tree_sync, tras set_who: sin el permiso del gate anterior, la ventana en el reloj del núcleo (calculada una
     vez), las autorizaciones caducadas fuera y las raíces lo último; todo otra vez con un conjunto nuevo."""
 
     def setUp(self):
@@ -547,8 +547,8 @@ class TheGateKeepsN2InStep(unittest.TestCase):
         self.k = k
         self.sec = self.new_sec()
         k.sec = self.sec
-        self.roots = [(1, 2, bpflsm.N2_TREE)]
-        p = mock.patch.object(selfprotect, "n2_roots", lambda: list(self.roots))
+        self.roots = [(1, 2, bpflsm.TREE_ROOT)]
+        p = mock.patch.object(selfprotect, "tree_roots", lambda: list(self.roots))
         p.start()
         self.addCleanup(p.stop)
 
@@ -562,7 +562,7 @@ class TheGateKeepsN2InStep(unittest.TestCase):
     def sync(self, wall=1000.0, mono=50 * SEC):
         with mock.patch.object(selfprotect.time, "time", lambda: wall), \
                 mock.patch.object(selfprotect.time, "monotonic_ns", lambda: mono):
-            self.k._n2_sync()
+            self.k._tree_sync()
 
     def test_the_first_time_and_then_only_what_changes(self):
         self.sync()
@@ -571,7 +571,7 @@ class TheGateKeepsN2InStep(unittest.TestCase):
         self.sec.reset_mock()
         self.sync()
         self.assertEqual([c[0] for c in self.sec.method_calls], ["allow_expire"])
-        self.roots.append((3, 4, bpflsm.N2_UNITS))
+        self.roots.append((3, 4, bpflsm.TREE_UNITS))
         self.sync()
         self.sec.set_roots.assert_called_once_with(self.roots)
 
@@ -596,7 +596,7 @@ class TheGateKeepsN2InStep(unittest.TestCase):
         self.sync()
         self.assertEqual([c[0] for c in other.method_calls], ["left_clear", "window_until", "allow_expire", "set_roots"])
 
-    def test_a_set_without_n2_or_errors(self):
+    def test_a_set_without_the_trees_or_errors(self):
         self.sec.fds = {}
         self.sync()
         self.assertEqual(self.sec.method_calls, [])
@@ -607,11 +607,11 @@ class TheGateKeepsN2InStep(unittest.TestCase):
         self.assertEqual([c[0] for c in self.sec.method_calls], ["left_clear", "left_clear"], "se reintenta")
 
     def test_it_runs_after_the_gate_is_in_who(self):
-        """_sync_secrets: _n2_sync va después de set_who (con `lead` ya en este gate) y de subir el conjunto."""
+        """_sync_secrets: _tree_sync va después de set_who (con `lead` ya en este gate) y de subir el conjunto."""
         import inspect
         src = inspect.getsource(selfprotect.Keeper._sync_secrets)
-        self.assertLess(src.index("self.sec.set_who(want)"), src.index("self._n2_sync()"))
-        self.assertLess(src.index("self._mend_set(unheld"), src.index("self._n2_sync()"))
+        self.assertLess(src.index("self.sec.set_who(want)"), src.index("self._tree_sync()"))
+        self.assertLess(src.index("self._mend_set(unheld"), src.index("self._tree_sync()"))
 
 
 class APermittedExitOpensTheTrees(unittest.TestCase):
@@ -633,7 +633,7 @@ class APermittedExitOpensTheTrees(unittest.TestCase):
 
 class ASetThatWillNeverHaveRoom(unittest.TestCase):
     """_regenerate: un conjunto heredado en cuyo «ids» no cabe lo de esta versión, ni va a caber, pasa a uno nuevo con
-    todo (ficheros, retenido, episodios, anclas, los ids del backend, lo de N2 y el guardián), anotado antes de guardar
+    todo (ficheros, retenido, episodios, anclas, los ids del backend, lo de los árboles y el guardián), anotado antes de guardar
     nada, y el de antes se quita. Sin hueco: el nuevo guarda antes de que el viejo se vaya."""
     GUARD = (55, bpflsm.ROLE_GUARD, 66)
 
@@ -652,7 +652,7 @@ class ASetThatWillNeverHaveRoom(unittest.TestCase):
         new.who = {(1, bpflsm.ROLE_GATE, 2)}
         new.generation.return_value = 0
         new.set_files.side_effect = lambda *a, **kw: self.order.append("new.set_files")
-        new.carry_n2.side_effect = lambda o: self.order.append("new.carry_n2")
+        new.carry_trees.side_effect = lambda o: self.order.append("new.carry_trees")
         self.new = new
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.lock = __import__("threading").Lock()
@@ -684,7 +684,7 @@ class ASetThatWillNeverHaveRoom(unittest.TestCase):
         self.assertIs(self.k.sec, self.new)
         self.assertEqual(self.order[:2], ["intent", ("record", self.new)], "P1: anotado antes de que guarde nada")
         self.assertLess(self.order.index("new.set_files"), self.order.index("old.unpin"))
-        self.assertLess(self.order.index("new.carry_n2"), self.order.index("old.unpin"))
+        self.assertLess(self.order.index("new.carry_trees"), self.order.index("old.unpin"))
         self.new.guard_ids.assert_called_once_with({"g_denied": 31, "g_protect": 32})
         self.new.set_who.assert_called_once_with({(1, bpflsm.ROLE_GATE, 2), self.GUARD})
         self.old.close.assert_called_once()
