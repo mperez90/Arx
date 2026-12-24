@@ -1475,7 +1475,7 @@ class TheLoopSaysItIsAlive(_Env):
             def serve(self, *a, **k):
                 return None
 
-            start_follow = sync = close = check_runs = serve
+            start_follow = sync = close = loose = check_runs = serve
 
             def poll(self, *a, **k):
                 return []
@@ -1490,6 +1490,7 @@ class TheLoopSaysItIsAlive(_Env):
             g.stop.set()
         r = tl._serve(loop_once, patches=[mock.patch.object(selfprotect, "Keeper", K),
                                           mock.patch.object(gate, "WATCHDOG_PING_S", 0),
+                                          mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}),
                                           mock.patch.object(gate, "_stop_policy", lambda g, keeper: None),
                                           mock.patch.object(gate, "_limits_watch", lambda keeper, stop: None)])
         self.assertIsNone(r["err"])

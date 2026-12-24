@@ -1,0 +1,231 @@
+"""0.1.2 · cgvista4, en un Linux de verdad (el trabajo root de la CI: systemd de pid 1, docker, bpf en lsm=).
+
+Con los programas de SelfGuard cargados y el gate vivo:
+- lo normal de systemd (recargar, arrancar y parar unidades, systemd-remount-fs con /sys/fs/cgroup en /etc/fstab) deja
+  las opciones de cgroup2 como estaban;
+- un montaje nuevo de cgroup2 desde fuera de Arx (mount(2), fsopen + FSCONFIG_CMD_CREATE) no se queda;
+- si las opciones cambian (con la ventana abierta), el guardián las repone con su propio aviso del núcleo;
+- cgnames arranca su aviso de cgroups nuevos;
+- un contenedor privilegiado con el espacio de cgroups del anfitrión, y una máquina de systemd-nspawn --boot, arrancan.
+Lo que se ve se escribe en stderr (el registro de la CI). Sin root, sin systemd o sin bpf en lsm=, no corre.
+Corre con:  sudo python3 scripts/run_tests.py -k test_0112_cgvista4_root
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx import cgroupfs  # noqa: E402
+from arx.modules import bpflsm, bpfring, selfprotect  # noqa: E402
+
+FSTAB = "/etc/fstab"
+CG = "/sys/fs/cgroup"
+
+
+def _lsm_bpf() -> bool:
+    try:
+        with open("/sys/kernel/security/lsm", encoding="ascii") as f:
+            return "bpf" in f.read().split(",")
+    except OSError:
+        return False
+
+
+REAL = sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0 and \
+    os.path.isdir("/run/systemd/system") and _lsm_bpf() and os.environ.get("ARX_TESTS_AS_ROOT") == "1"
+
+
+def say(*parts) -> None:
+    print("cgvista4:", *parts, file=sys.stderr, flush=True)
+
+
+def run(*argv, timeout=120, **kw) -> subprocess.CompletedProcess:
+    r = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout, **kw)
+    say("$", " ".join(argv), "→", r.returncode, (r.stdout + r.stderr).strip()[-400:])
+    return r
+
+
+def options() -> list[str]:
+    return sorted(cgroupfs.cgroup2_options() or [])
+
+
+@unittest.skipUnless(REAL, "root en Linux con systemd y bpf en lsm=")
+class OnTheRealKernel(unittest.TestCase):
+    """SelfGuard cargado como en el gate (este proceso es el gate), y su latido."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ring, _disp = bpfring.urgent()
+        cls.sg = bpflsm.SelfGuard(ring=(cls.ring.fd, cls.ring.lost_fd) if cls.ring is not None else None)
+        cls.sg.protect({os.getpid(): bpflsm.ROLE_GUARD})
+        cls.sg.allow_systemd(True)
+        cls.sg.gate_alive()
+        cls.stop = threading.Event()
+
+        def beat():
+            while not cls.stop.wait(1.0):
+                cls.sg.gate_alive()
+        cls.beat = threading.Thread(target=beat, daemon=True)
+        cls.beat.start()
+        cls.start = options()
+        say("núcleo", os.uname().release, "· opciones de cgroup2:", ",".join(cls.start),
+            "· ganchos:", getattr(cls.sg, "cg2opts_guarded", None), "remount", getattr(cls.sg, "remount_guarded", None))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop.set()
+        cls.sg.close()
+        bpfring.close()
+        if options() != cls.start:
+            cgroupfs.restore_options(cls.start)
+
+    def setUp(self):
+        self.sg.attempts()                             # lo de antes, fuera
+        self.addCleanup(self.back)
+
+    def back(self):
+        if options() != self.start:
+            say("opciones distintas al acabar:", ",".join(options()), "· se reponen")
+            cgroupfs.restore_options(self.start)
+
+    def denied(self) -> list[dict]:
+        got = self.sg.attempts()
+        if got:
+            say("negado:", got)
+        return got
+
+    def test_what_systemd_does_normally(self):
+        run("systemctl", "daemon-reload")
+        run("systemd-run", "--wait", "-q", "true")
+        run("systemd-run", "--wait", "-q", "-p", "MemoryMax=64M", "--slice=arx-prueba.slice", "true")
+        run("systemctl", "restart", "systemd-tmpfiles-clean.timer")
+        self.assertEqual(self.denied(), [])
+        self.assertEqual(options(), self.start)
+
+    def test_remount_fs_with_the_tree_in_fstab(self):
+        """Con /sys/fs/cgroup en /etc/fstab, systemd-remount-fs vuelve a montarlo: las opciones quedan como estaban,
+        aunque la unidad acabe fallando (se escribe lo que se ve)."""
+        with open(FSTAB, encoding="utf-8") as f:
+            before = f.read()
+
+        def put_back():
+            with open(FSTAB, "w", encoding="utf-8") as f:
+                f.write(before)
+            run("systemctl", "daemon-reload")
+        self.addCleanup(put_back)
+        with open(FSTAB, "a", encoding="utf-8") as f:
+            f.write(f"\ncgroup2 {CG} cgroup2 rw,nosuid,nodev,noexec,relatime,{','.join(self.start)} 0 0\n")
+        run("systemctl", "daemon-reload")
+        r = run("systemctl", "restart", "systemd-remount-fs")
+        run("systemctl", "status", "--no-pager", "systemd-remount-fs")
+        say("systemd-remount-fs:", "bien" if r.returncode == 0 else f"acabó en {r.returncode}", "· negado:",
+            self.denied())
+        self.assertEqual(options(), self.start)
+
+    def test_a_new_mount_from_outside_does_not_stay(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(os.rmdir, d)
+        r = run("mount", "-t", "cgroup2", "none", d)
+        if r.returncode == 0:
+            run("umount", d)
+        self.assertNotEqual(r.returncode, 0, "mount(2) de cgroup2 desde fuera de Arx")
+        probe = (
+            "import ctypes, os, sys\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "fd = libc.syscall(430, b'cgroup2', 0)\n"                   # fsopen
+            "if fd < 0: sys.exit(10 + ctypes.get_errno())\n"
+            "r = libc.syscall(431, fd, 6, None, None, 0)\n"             # fsconfig(FSCONFIG_CMD_CREATE)
+            "sys.exit(0 if r == 0 else 100 + ctypes.get_errno())\n")
+        r = run("systemd-run", "--wait", "--pipe", "-q", sys.executable, "-I", "-c", probe)
+        self.assertNotEqual(r.returncode, 0, "fsopen + FSCONFIG_CMD_CREATE desde fuera de Arx")
+        self.assertEqual(options(), self.start)
+        say("negado (marca", bpflsm.CGOPTS_MARK, "):", [a for a in self.denied() if a.get("sig") == bpflsm.CGOPTS_MARK])
+
+    def test_the_guardian_puts_them_back(self):
+        """Con la ventana abierta se cambian (un remontaje que quita una); el guardián, con su aviso, las repone."""
+        drop = next((o for o in self.start if o != "nsdelegate"), None) or "nsdelegate"
+        other = [o for o in self.start if o != drop]
+        selfprotect._cgopts.update(opts=None, told=None, at=None)
+        selfprotect._cgwatch.update(watch=None, why=None)
+        self.addCleanup(lambda: (selfprotect._cgwatch.get("watch") or mock.Mock()).close())
+        said = []
+        with mock.patch.object(selfprotect.vitals, "report", said.append), \
+                mock.patch.object(selfprotect.config, "run_dir", lambda: __import__("pathlib").Path(tempfile.mkdtemp())):
+            why = selfprotect.guardian_cg_watch()
+            say("aviso del guardián:", why or "puesto", selfprotect._cgwatch.get("watch") and
+                selfprotect._cgwatch["watch"].hooks)
+            self.assertIsNone(why)
+            self.sg.unlock(time.monotonic_ns() + 10_000_000_000)
+            try:
+                r = run("mount", "-o", "remount," + ",".join(other or ["rw"]), "none", CG)
+            finally:
+                self.sg.unlock(0)
+            self.assertEqual(r.returncode, 0)
+            end = time.monotonic() + 5
+            while options() != self.start and time.monotonic() < end:
+                time.sleep(0.05)
+        say("repuestas:", options() == self.start, "· dicho:", [s.get("detail") for s in said])
+        self.assertEqual(options(), self.start)
+
+    def test_cgnames_starts_its_watch(self):
+        from arx.modules import cgnames
+        self.assertTrue(cgnames.start())
+        self.addCleanup(cgnames.stop)
+
+    def test_a_privileged_container_with_the_hosts_cgroup_namespace(self):
+        if not shutil.which("docker"):
+            self.skipTest("sin docker")
+        r = run("docker", "run", "--rm", "--privileged", "--cgroupns=host", "debian:12",
+                "sh", "-c", "mkdir -p /m && mount -t cgroup2 none /m && echo montado || echo no", timeout=300)
+        self.assertEqual(r.returncode, 0)
+        say("contenedor --privileged --cgroupns=host:", r.stdout.strip())
+        r = run("docker", "run", "--rm", "--privileged", "debian:12",
+                "sh", "-c", "mkdir -p /m && mount -t cgroup2 none /m && echo montado || echo no", timeout=300)
+        self.assertEqual(r.returncode, 0)
+        say("contenedor --privileged con su espacio de cgroups:", r.stdout.strip())
+        self.assertIn("montado", r.stdout, "en su propio espacio de cgroups es otro superbloque: pasa")
+        self.assertEqual(options(), self.start)
+
+    def test_a_systemd_nspawn_machine_boots(self):
+        if not (shutil.which("systemd-nspawn") and shutil.which("docker")):
+            self.skipTest("sin systemd-nspawn o docker")
+        d = tempfile.mkdtemp(prefix="arx-nspawn-")
+        self.addCleanup(shutil.rmtree, d, True)
+        name = os.path.basename(d)
+        r = run("docker", "run", "--name", name, "debian:12", "sh", "-c",
+                "apt-get update -qq && apt-get install -y -qq systemd systemd-sysv dbus >/dev/null", timeout=600)
+        self.addCleanup(run, "docker", "rm", "-f", name)
+        self.assertEqual(r.returncode, 0)
+        exp = subprocess.Popen(["docker", "export", name], stdout=subprocess.PIPE)
+        subprocess.run(["tar", "-x", "-C", d], stdin=exp.stdout, check=True)
+        exp.wait()
+        machine = subprocess.Popen(["systemd-nspawn", "-q", "-D", d, "-M", name, "--boot"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT)
+        self.addCleanup(lambda: machine.poll() is None and machine.kill())
+        end, up = time.monotonic() + 120, False
+        while time.monotonic() < end and machine.poll() is None:
+            if run("systemctl", "-M", name, "is-system-running", timeout=20).stdout.strip() in ("running", "degraded"):
+                up = True
+                break
+            time.sleep(2)
+        run("machinectl", "poweroff", name, timeout=60)
+        try:
+            machine.wait(60)
+        except subprocess.TimeoutExpired:
+            machine.kill()
+        say("systemd-nspawn --boot:", "arrancó" if up else "no llegó a arrancar", "· negado:", self.denied())
+        self.assertTrue(up)
+        self.assertEqual(options(), self.start)
+
+
+if __name__ == "__main__":
+    unittest.main()

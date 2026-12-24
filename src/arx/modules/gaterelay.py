@@ -35,7 +35,6 @@ import hashlib
 import importlib
 import json
 import os
-import re
 import signal
 import struct
 import sys
@@ -296,8 +295,9 @@ class Hold:
 
     def __init__(self, path: str):
         self.path = path
-        self.who = self.occ = self.files = self.hb = self.denied = None
+        self.who = self.occ = self.files = self.hb = self.denied = self.by = None
         self.offset = 0
+        self.owed: dict = {}
         self.cg_keys: list[bytes] = []
         self.guarded = False
         self.dir_fd: int | None = None
@@ -313,6 +313,7 @@ class Hold:
             self.denied = bpflsm.gate_map_fd(self.path, b"arx_denied", 0)
             if self.hb is None or self.denied is None:
                 raise OSError("gate maps")
+            self.by = bpflsm.gate_map_fd(self.path, bpflsm.BY_MAP, 0)   # sin él (un gate anterior), no se sabe la cuenta
         self.offset = bpflsm.timens_monotonic_offset_ns()
         self.guarded = all(os.path.exists(os.path.join(self.path, n)) for n in ("l_kill", "l_ptrace"))
         # pinguard: el directorio (O_PATH: el montaje de bpffs sigue aunque lo desmonten por encima) y los enlaces
@@ -371,11 +372,11 @@ class Hold:
             return getattr(e, "errno", None) != errno.ENOENT
 
     def close(self) -> None:
-        for fd in (self.who, self.occ, self.files, self.hb, self.denied, self.dir_fd, *self.links):
+        for fd in (self.who, self.occ, self.files, self.hb, self.denied, self.by, self.dir_fd, *self.links):
             if isinstance(fd, int) and fd >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd)
-        self.who = self.occ = self.files = self.hb = self.denied = self.dir_fd = None
+        self.who = self.occ = self.files = self.hb = self.denied = self.by = self.dir_fd = None
         self.links = []
 
 
@@ -502,14 +503,11 @@ class Relay:
         for h in self.holds:
             if h.denied is None:
                 continue
-            got = bpflsm.take_denials(h.denied)
+            got = bpflsm.take_denials(h.denied, h.by, h.owed)
             if got and names is None:
                 names = gate._cgroup_names()
             for d in got:
-                name = (names or {}).get(d["cgroup"]) or "?"
-                um = re.fullmatch(r"user-(\d+)\.slice", name)
-                w = {"kind": "session", "uid": int(um.group(1)), "rule": "bpf-lsm"} if um else \
-                    {"kind": "service", "unit": name, "rule": "bpf-lsm"}
+                w = gate.kernel_who((names or {}).get(d["cgroup"]) or "?", d.get("uid"))
                 who = w.get("unit") or f"uid {w.get('uid')}"
                 evs.append({"at": now, "path": None, "ino": d["ino"], "pid": None, "who": w,
                             "why": tr("{who} tried to run a file from a writable place ({zone})", who=who,

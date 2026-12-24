@@ -307,6 +307,10 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
             # rev-cierre (B5): un fichero que tumba o cuelga al programa yara es en sí una señal: sin veredicto
             unchecked = unchecked or tr("the yara program died or ran out of time on this file: without its verdict, "
                                         "this file is not declared clean")
+        elif not yh and (yara.last().get("why") == "include" or yara.stored_includes()):
+            # remate 2: reglas guardadas con include (de antes): ni el programa ni el motor propio las tienen todas
+            unchecked = unchecked or tr("a YARA rules file still uses include and its rules could not be checked: "
+                                        "import it again with  arx yara import")
     partial = total > len(head) + len(tail)
     verdict = _verdict(hits)
     reasons = [h["why"] for h in hits]

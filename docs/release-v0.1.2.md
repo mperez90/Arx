@@ -276,6 +276,22 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   that file, and `sshd-session` or `python3.12` were not on the protected list. Arx now acts on the processes it saw
   (pid, birth and program); never a process of Arx; and a program in a system directory is left without network rather
   than suspended whole.
+- **The safety brake is per actor, and an actor that uses up its quota stays contained.** The hourly quotas belonged to
+  the whole server. Now each account, service or container has its own, and one alone never counts for more than 8 of the
+  40 of the server. What an actor does past its quota goes into one single containment of its own, undone at once; with
+  unequivocal signs, an ordinary account is frozen whole for an hour, and a container when whoever acts in it runs it.
+  Never a service, root, an account that administers the server or one with an administration session open. The cap of
+  three intrusions an hour counts accounts, not repetitions, and the next one is held in a reversible way meanwhile.
+  `arx undo` lists that containment with everything it holds: release it whole, or one thing of it by its own id. What
+  you release whole is only watched for a day; anything new from the same account is contained again.
+- **An account is the same account everywhere in Arx**: in its session, its cron, its `at` jobs, its user timers and after
+  `sudo` or `su`. The gate counts that way too: many programs denied to one account, service or container make one
+  finding, they stay denied, and they never send the gate back to observing.
+- **When an update breaks several services at once, the gate keeps preventing.** It used to go back to observing on the
+  whole server until you ran `arx gate prevent`. Now it only watches the services that broke, when they are as their
+  package left them, for an hour, and then prevents again by itself; the finding names the services and the packages that
+  had just changed. A denial in the kernel (`bpf-lsm`) says which account it was, and the kernel and the gate follow the
+  same list. A gate that had gone back to observing this way in an earlier version prevents again after the update.
 - **Evidence no longer fills the disk.** One copy could be 1 GB, and the sweep after an intrusion could copy 4,000
   sparse files. A file taking more than 64 MB, or one that would take the vault over 2 GB, keeps only its hash and
   metadata in the vault. If it had to be removed, it now leaves its place without using one more byte of disk: into the
@@ -363,6 +379,10 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   and a UUID used as a token. Addresses, paths, hashes, key fingerprints and ids are never hidden: on all the evidence
   of the field pilots, nothing that was not a secret changed. The data block sent to the model carries a random name per
   request, so nothing inside it can close it. Base64 is shown decoded and filtered.
+- **What one actor causes uses at most its share of the AI**: a quarter of each daily and hourly cap, the reserve
+  included, and a third of the automatic actions. Addresses count by network (/24, /48), and everything that comes from
+  the network together uses at most half. Questions to the model, alerts and their buttons go by severity and by
+  turns.
 - **Pending ids no longer collide**: unique, matched by the full fingerprint, and the AI only runs the pending item of
   its own case. Items from before 0.1.2 whose short id was shared by two findings get their full fingerprint back from
   their own content, or from the sealed incident log.
@@ -484,6 +504,14 @@ every Arx.
   the page out is your call). A request to a recent script with a webshell signature is a webshell in use: the script
   goes to quarantine and the caller is blocked, only if the kernel saw that address really connect to the web ports;
   never a CDN, a trusted proxy (`web.trusted_proxies`), an internal or metadata address.
+- **Hosting with an account per site** (a PHP-FPM pool each, cPanel, Plesk, a service with its own user). The accounts of
+  the web and the roots it serves come from what runs and from the configuration it runs with, includes followed. In a
+  site's account, a script counts as written by the web server when a process of its unit wrote it; what you upload by
+  SFTP or FTP with that same account does not. A script with a webshell signature written by anything else of that account
+  (a scheduled task, a deployment), new or over a page that was already there, is a high alert and is not moved. Every web
+  root is gone through whole, however large, going on where the previous sweep left off.
+- **Another program reading Arx's Telegram bot** (someone else has its token) is a high alert on every channel, with how
+  to renew it. Readings now and then are added up over 7 days.
 - **A webshell can no longer get a visitor blocked.** The kernel tells which process wrote each part of the access log,
   also after rotation and through memory mappings: lines written by anything but root or the web server itself block
   nobody and raise `web_log_forged`.
@@ -528,6 +556,10 @@ every Arx.
   agents, writing a mounted disk and using another person's SSH agent are recorded; `kernel.strict: true` refuses them
   too. An SSH agent is recognised by who listens on its socket, whatever its path. Loosening any of it needs the window
   of an Arx account.
+- **What systemd does when an account logs in is recognised by what it is.** A BPF load is decided where the kernel has
+  just granted it, after its own checks of capabilities, user namespace and BPF token: what it does not grant loads
+  nothing and is not an alarm. The login uid that systemd sets when it opens an account's session is recognised because
+  systemd says which process that is, not by the name of a program.
 - **Running a program from memory is refused in the kernel.** A file with no name (a memfd, an `O_TMPFILE`, a deleted
   file of /dev/shm) can no longer be executed, nor mapped as code the way `ld.so /proc/self/fd/N` does it, nor can a
   process rewrite its own code through `/proc/self/mem`, from a service or a session that does not administer, on any

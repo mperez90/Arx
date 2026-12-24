@@ -52,7 +52,7 @@ def toy_btf() -> bytes:
     u64 = b.add("unsigned long", 1, 0, 8, struct.pack("<I", 64))           # 1
     ptr = b.add("", 2, 0, u64)                                             # 2: un puntero cualquiera
     b.struct_("super_block", 128, [("s_dev", u64, 16 * 8), ("s_magic", u64, 96 * 8)])
-    b.struct_("inode", 256, [("i_mode", u64, 0), ("i_sb", ptr, 40 * 8), ("i_ino", u64, 64 * 8)])
+    b.struct_("inode", 256, [("i_mode", u64, 0), ("i_uid", u64, 4 * 8), ("i_sb", ptr, 40 * 8), ("i_ino", u64, 64 * 8)])
     anon = b.struct_("", 16, [("f_llist", u64, 0), ("f_inode", ptr, 8 * 8)], kind=5)   # union anónima
     b.struct_("file", 200, [("f_lock", u64, 0), ("", anon, 32 * 8)])     # f_inode = 32 + 8 = 40
     tdef = b.add("file_t", 8, 0, 0)                                        # typedef sin destino (ruido)
@@ -68,7 +68,7 @@ class BTFParse(unittest.TestCase):
         off = bpflsm.offsets(bpflsm.BTF(toy_btf()))
         self.assertEqual((off["walk"], off["btrfs"]), (None, None))     # sin lo de subir por directorios
         self.assertEqual({k: v for k, v in off.items() if k not in ("hook", "walk", "btrfs")},
-                         {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "s_dev": 16})
+                         {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "i_uid": 4, "s_magic": 96, "s_dev": 16})
         self.assertGreater(off["hook"], 0)
 
     def test_the_size_of_a_struct_or_a_union(self):

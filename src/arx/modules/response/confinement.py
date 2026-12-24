@@ -442,7 +442,7 @@ def release_all_confinements() -> int:
             if isinstance(revert, dict) and revert.get("tool") == "confine":
                 _release_confinement(revert)
                 n += 1
-            elif isinstance(revert, dict) and revert.get("tool") == "sigstop":
+            elif isinstance(revert, dict) and revert.get("tool") in ("sigstop", "acct_freeze", "ctr_freeze"):
                 # tercera ronda (O-N3): lo retenido, igual: sin Arx nadie lo soltaría (las celdas solo se descongelan
                 # escribiendo a mano en cgroup.freeze, y parar la zona lo mata). Vuelve a su cgroup y sigue
                 try:

@@ -403,7 +403,7 @@ class InTheGate(unittest.TestCase):
             def serve(self, *a, **k):
                 return None
 
-            start_follow = sync = close = serve
+            start_follow = sync = close = loose = serve
 
             def poll(self):
                 return []

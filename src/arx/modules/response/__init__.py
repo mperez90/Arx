@@ -26,7 +26,8 @@ ninguna):
     hallazgos críticos tienen un cupo aparte: agotar el freno a propósito no debe dejar sin
     respuesta a un reverse shell. El bloqueo de un origen de red tiene cupos propios que no
     gastan ese techo (H3, campo de rc3): uno grande para lo que no se falsifica y otro para lo
-    que solo tiene SYN.
+    que solo tiene SYN. Los cupos de lo local son de cada actor (una cuenta, un servicio, un contenedor): quien
+    agota el suyo sigue contenido, en una sola contención que se deshace de una vez, y no gasta el de los demás.
 
 Nota de honestidad: la EJECUCIÓN real de acciones de sistema requiere Linux + root en el
 host destino. Fuera de eso se decide y se registra el plan, nunca se finge hecho.
@@ -47,7 +48,7 @@ fachada; entre submódulos se nombran por su módulo.
   identity        C2, origen y sesiones (logind)     freezer    el congelador y sus celdas
   confinement     sin red por systemd y cgroups      actuators  las acciones y su reversión
   tier2           lo que decide una persona          tier1      la ejecución de lo automático
-  decide          handle(): una huella a la vez
+  actors          quién lo provoca, su cupo y su contención  decide  handle(): una huella a la vez
 
 Todos los submódulos se cargan al importar el paquete: el vigía del DNS lo precarga al arrancar y el gate lo importa la
 primera vez que para un proceso. El orden en que se cargan lo dan la importación de abajo y las importaciones entre
@@ -57,11 +58,11 @@ import importlib
 import sys
 import types
 
-from arx.modules.response import (_base, accounts_lock, actuators, blocking, confinement, decide, findings_store,
+from arx.modules.response import (_base, accounts_lock, actors, actuators, blocking, confinement, decide, findings_store,
                                   freezer, identity, intents, netmem, nft, policy, quarantine, tier1, tier2, vault)
 
 _PARTS = (_base, policy, findings_store, blocking, intents, netmem, nft, vault, quarantine, accounts_lock, identity,
-          freezer, confinement, actuators, tier2, tier1, decide)
+          freezer, confinement, actuators, tier2, tier1, actors, decide)
 
 if "_HOLDERS" in globals():   # importlib.reload(response): los submódulos también vuelven a cargarse
     _PARTS = tuple(importlib.reload(m) for m in _PARTS)

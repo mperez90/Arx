@@ -16,7 +16,7 @@ from unittest import mock  # noqa: E402
 sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"),
                 os.path.dirname(os.path.abspath(__file__))]
 
-from arx.modules import bpflsm as b, kguard as k, kshield as s, modguard as m, unithome as u  # noqa: E402
+from arx.modules import bpfgrant, bpflsm as b, kguard as k, kshield as s, modguard as m, unithome as u  # noqa: E402
 from test_0112_gaterelay import ByteVM  # noqa: E402
 from test_0112_kexec_ventana import IDENT, OFF as MOFF, START, UNSET  # noqa: E402
 from test_0112_memoria_nucleo import (ADMIN, BOFF, DENIED, FDS as KFDS, IDS, KLOG, KOFF, KPROBE, LOADS,  # noqa: E402
@@ -397,10 +397,21 @@ class LoadingPrograms(unittest.TestCase):
                 ker.put(0xA004, 4, 12)
                 ker.ask(m.BPF_PROG_LOAD, 0).ask(0xA000, 1)
                 ker.run(m.bpf_program(BOFF, IDS, PROCS, DENIED, 3, MAPS, LOADS, 6, None, 7, homes=ON))
+            self.assertEqual({struct.unpack_from("<I", key, 4)[0]: struct.unpack_from("<I", v, 40)[0]
+                              for key, v in ker.tables[LOADS].items()}, {8: KPROBE, 0: XDP}, order)
+
+    def test_where_the_kernel_has_granted_it(self):
+        for t, arx, who, want in ((KPROBE, False, KNOWN, (0, 0)), (KPROBE, False, STRAY, (-b.EPERM, 8)),
+                                  (KPROBE, True, STRAY, (0, 0)), (XDP, False, STRAY, (0, 0)), (KPROBE, False, {}, (-b.EPERM, 8)),
+                                  (KPROBE, False, {**STRAY, "units": False}, (0, 0))):
+            ker = kernel(**who)
+            ker.tables[PROCS] = {b.ident_key(77, START): b"\1\0\0\0"} if arx else {}
+            ker.put(0xA000, 4, t)
+            ker.put(0xA004, 4, 12)
+            how = {"arg": 0, "asks": False, "asked_fd": None}
+            rc = ker.ask(0xA000, 0).run(bpfgrant.program(BOFF, how, 3, MAPS, LOADS, 6, 7, ON, PROCS))
             (v,) = ker.tables[LOADS].values()
-            self.assertEqual(struct.unpack_from("<QQ", v, 40)[:1] + (struct.unpack_from("<Q", v, 48)[0],),
-                             (struct.unpack_from("<Q", v, 40)[0], 8), order)
-            self.assertEqual(struct.unpack_from("<I", v, 40)[0], KPROBE, order)
+            self.assertEqual((rc, struct.unpack_from("<Q", v, 48)[0]), want, (t, arx, who))
 
 
 class LoadingModules(unittest.TestCase):

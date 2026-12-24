@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import (bindtrace, bpflsm, doctor, execscript, kbrake, kguard, kshield, modguard,  # noqa: E402
+from arx.modules import (bindtrace, bpfgrant, bpflsm, doctor, execscript, kbrake, kguard, kshield, modguard,  # noqa: E402
                          ownmark, piprun, readerlog, selfprotect, smbprobe, sysctlguard, unithome, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
@@ -232,10 +232,27 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     # bpflsm
     off, m = AnyOff(extra), AnyFds()
     run("gate tmpfs", lambda: bpflsm.program(off, 3, 4, 5))
+    run("gate tmpfs, por cuenta", lambda: bpflsm.program(off, 3, 4, 5, 6, by_fd=7))
+    btrfs = {"btrfs_vfs_inode": 64, "btrfs_root": 8, "btrfs_anon_dev": 16}
+    known = {k: 8 for k in ("file", "f_inode", "i_sb", "i_ino", "i_uid", "s_magic", "s_dev")}
+    known["walk"] = {"f_path": 16, "path_dentry": 8, "d_parent": 24, "d_inode": 48}
+    for loop in (bpflsm.ZONE_LOOP_DEPTH, 0):
+        for bt in (None, btrfs):
+            for by in (None, 7):
+                run(f"gate, por carpeta loop={loop} btrfs={bt is not None} por cuenta={by is not None}",
+                    lambda lo=loop, b_=bt, y=by: bpflsm.program({**known, "btrfs": b_}, 3, 4, 5, 6, 8, 9, 10, loop=lo, by_fd=y))
     for build in (bpflsm.cgfile_program, bpflsm.mkdir_program, bpflsm.setattr_program):
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
     for arg in (0, 1):
         run(f"mount_program arg={arg}", lambda a=arg: bpflsm.mount_program(off, 3, 4, 5, 6, 7, 8, a))
+    for dev, ring in ((None, None), (27, None), (27, (5, 6))):   # rev-cgvista3 (3b): el remontaje de cgroup2
+        run(f"remount_program dev={dev} ring={bool(ring)}",
+            lambda d=dev, r=ring: bpflsm.remount_program(off, 3, 4, 5, 0, d, r))
+    for ring in (None, (5, 6)):   # cgvista4: un montaje nuevo de cgroup2 (tras get_tree y por mount(2)) y el aviso
+        run(f"cg2opts_program ring={bool(ring)}", lambda r=ring: bpflsm.cg2opts_program(off, 3, 4, 5, 0, 27, r))
+    run("newcg2_program", lambda: bpflsm.newcg2_program(off, 3, 4, 5, 2, 3))
+    for hook in (bpflsm.CG2_HOOK_MOUNT, bpflsm.CG2_HOOK_REMOUNT):
+        run(f"cg2watch_program hook={hook}", lambda h=hook: bpflsm.cg2watch_program(off, 0, 27, (5, 6), h))
     run("arxfile", lambda: bpflsm.arxfile_program(off, 3, 4, 5))
     for exes in (None, 7):
         run(f"devfile exes={exes}", lambda e=exes: bpflsm.devfile_program(off, 3, 4, 5, 6, e))
@@ -273,13 +290,23 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
             lambda u=unit: modguard.kexec_mem_program(AnyOff({"arg": AnyOff(), "ident": AnyOff(), "unit": u}), 3, 4, 5))
     who = AnyOff({"ctime_nsec_w": 4, **extra})
     for name, fields in (("sin quién", None), ("con quién", who), ("ctime en 8", AnyOff({"ctime_nsec_w": 8, **extra}))):
+        known = AnyOff({**koff, "who": fields})
         run(f"modguard bpf con cargas, {name}",
-            lambda w=fields: modguard.bpf_program(AnyOff({**koff, "who": w}), 3, 4, 5, 6, AnyFds(), 7, 8))
-        for task_btf in (True, False):
-            for homes in (None, UNITS):
+            lambda o=known: modguard.bpf_program(o, 3, 4, 5, 6, AnyFds(), 7, 8))
+        full = AnyOff({**koff, "ident": AnyOff(), "who": fields})
+        for homes in (None, UNITS):
+            for task_btf in (True, False):
                 run(f"modguard bpf entero, {name} btf={task_btf} unidades={homes is not None}",
-                    lambda w=fields, t=task_btf, h=homes: modguard.bpf_program(
-                        AnyOff({**koff, "ident": AnyOff(), "who": w}), 3, 4, 5, 6, AnyFds(), 7, 8, 9, 10, 11, t, 12, h))
+                    lambda o=full, t=task_btf, h=homes: modguard.bpf_program(
+                        o, 3, 4, 5, 6, AnyFds(), 7, 8, 9, 10, 11, t, 12, h))
+            for asks, asked in ((False, None), (True, 9), (True, None)):       # bpfgrant: el gancho de la carga concedida
+                g = {"arg": 1, "asks": asks, "asked_fd": asked}
+                how = f"asks={asks} asked={asked} unidades={homes is not None}, {name}"
+                run(f"bpfgrant {how}", lambda g_=g, o=full, h=homes: bpfgrant.program(o, g_, 6, AnyFds(), 7, 8, 10, h, 4))
+                for hold in (None, 9):
+                    run(f"modguard bpf con bpfgrant hold={hold} {how}",
+                        lambda g_=g, o=full, h=homes, x=hold: modguard.bpf_program(
+                            o, 3, 4, 5, 6, AnyFds(), 7, 8, x, 10, 11, True, 12, h, g_))
     run("bindtrace", lambda: bindtrace.program(koff, 3))
     # 0.1.2 · bpf_nulos: lo que el barrido aún no veía. La subida por las zonas del gate, cada variante
     for bt in (None, AnyOff(extra)):
