@@ -5457,6 +5457,8 @@ ES = {
         "  configuración  el gate hace cumplir lo que avaló una cuenta; config.json dice otra cosa en {keys} (el guardián y las órdenes leen el disco): aválalo con  sudo arx protect adopt  o déjalo como estaba",
     "  Arx's gate has not sealed yet what was just written to the accounts: it is not restarted now (it takes the new mode within 15 s; a new backend, the next time it starts).":
         "  el gate de Arx aún no ha sellado lo que se acaba de escribir de las cuentas: no se reinicia ahora (toma el modo nuevo en 15 s; un backend nuevo, la próxima vez que arranque).",
+    "  Arx's gate already holds active an account that accounts.json still shows pending (its code was checked; the command that activated it did not finish): the file is brought up to date and the gate is restarted.":
+        "  el gate de Arx ya tiene activa una cuenta que accounts.json aún dice pendiente (su código se comprobó; la orden que la activaba no terminó): se pone al día el fichero y se reinicia el gate.",
     'off (arx protect on)':
         'apagada (arx protect on)',
     'self-protection: nobody, not even root, stops, kills or traces Arx without the word':
