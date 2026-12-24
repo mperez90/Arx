@@ -10073,10 +10073,14 @@ ES = {
         "habla con {n} destinos además de su servidor SSH (reenvía)",
     "an SSH client (by its protocol on the wire) that tunnels: {what}":
         "un cliente SSH (por su protocolo en el cable) que hace de túnel: {what}",
-    "a short-lived process (pid {pid}) wrote into the web server's access log {path} and exited before it could be identified":
-        "un proceso efímero (pid {pid}) escribió en el registro de acceso del servidor web {path} y salió antes de poder identificarlo",
-    "only the web server writes its access log; nothing from that part of the log is acted upon":
-        "solo el servidor web escribe su registro de acceso; nada de ese tramo del registro se usa para actuar",
+    "{comm} ({exe}, pid {pid}, account {user}) opened or wrote the web server's access log {path} and exited before Arx could check it":
+        "{comm} ({exe}, pid {pid}, cuenta {user}) abrió o escribió el registro de acceso del servidor web {path} y salió antes de que Arx pudiera comprobarlo",
+    "a process that already exited (pid {pid}) opened or wrote the web server's access log {path} and could not be identified":
+        "un proceso que ya salió (pid {pid}) abrió o escribió el registro de acceso del servidor web {path} y no se pudo identificar",
+    " · it has been happening for {m} min":
+        " · lleva {m} min así",
+    "only the web server writes its access log; while this is not explained, blocks from that part of the log are limited to what the kernel saw from each address":
+        "solo el servidor web escribe su registro de acceso; mientras esto no tenga explicación, los bloqueos de ese tramo del registro se limitan a lo que el núcleo vio de cada dirección",
     "{exe} (pid {pid}, account {user}) wrote into the web server's access log {path}":
         "{exe} (pid {pid}, cuenta {user}) escribió en el registro de acceso del servidor web {path}",
     "only the web server writes its access log; someone else writing in it is making up lines (to get a visitor blocked or to hide its own requests). Nothing from that part of the log is acted upon":
@@ -11170,6 +11174,12 @@ ES = {
         'el programa yara murió por una señal',
     'the yara program died or ran out of time on this file: without its verdict, this file is not declared clean':
         'el programa yara murió o se quedó sin tiempo con este fichero: sin su veredicto, no se da por limpio',
+    '{n} account and domain pairs were pushed out of the DNS tunnel window in {m} min (the window holds {cap}): someone may be asking for many domains to make room':
+        '{n} pares de cuenta y dominio salieron de la ventana del detector de túneles DNS en {m} min (caben {cap}): alguien puede estar preguntando por muchos dominios para hacer sitio',
+    'the pairs that say least go first, so a tunnel keeps its count; so many at once is unusual':
+        'salen primero los pares que menos dicen, así que un túnel conserva su cuenta; tantos de golpe no es lo normal',
+    ' · it has been writing into it for {m} min: blocks from this log stay off while it does':
+        ' · lleva {m} min escribiendo en él: los bloqueos por este registro no actúan mientras siga',
     "{c} no longer acts as the account {name}":
         "{c} ya no actúa como la cuenta {name}",
     "{c} no longer acts as the account {name}.":
