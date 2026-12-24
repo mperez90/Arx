@@ -858,7 +858,7 @@ class TheStopAnchor(t._Clean):
                 "at": time.time() if at is None else at, "digest": selfprotect.stop_digest(head, boot) if head else None,
                 "set": where or self.SET}
 
-    def check(self, anchors, mark=True, registered=(), arx=None):
+    def check(self, anchors, mark=True, registered=(), arx=None, recorded=None):
         from arx.modules import bpflsm, response
         self.asked, self.recorded = [], []
         os.makedirs(os.path.join(self.d, "run"), exist_ok=True)
@@ -871,6 +871,9 @@ class TheStopAnchor(t._Clean):
         with mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(anchors)), \
                 mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.SET, self.OTHER]), \
                 mock.patch.object(selfprotect, "_guard_registered", lambda path: path in registered), \
+                mock.patch.object(selfprotect, "gate_record", lambda: {"name": "x"}), \
+                mock.patch.object(selfprotect, "recorded_set_ok",
+                                  lambda path, rec: None if path in (recorded or (self.SET,)) else "not the recorded set"), \
                 mock.patch.object(selfprotect, "_arx_sets",
                                   lambda sets: [p for p in sets if p in (arx or (self.SET, self.OTHER))]), \
                 mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
@@ -926,7 +929,10 @@ class TheStopAnchor(t._Clean):
         # del que tiene su gate, o de uno donde el guardián está registrado, sí
         own_seen = self.anchor(7, head, kind=bpflsm.ANCHOR_STOP_SEEN)
         self.assertEqual(self.check([self.anchor(7, head), own_seen], mark=False), 0)
-        self.assertEqual(self.check([self.anchor(7, head), other_seen], mark=False, registered=(self.OTHER,)), 0)
+        self.assertEqual(self.check([self.anchor(7, head), other_seen], mark=False, registered=(self.OTHER,),
+                                    recorded=(self.SET, self.OTHER)), 0)
+        # P1 de rev-pinancla (p6a): uno donde el guardián está registrado pero que no es el que anotó el gate, no
+        self.assertEqual(self.check([self.anchor(7, head), other_seen], mark=False, registered=(self.OTHER,)), 1)
 
     def test_only_the_anchors_of_a_set_of_arx(self):
         fake = self.anchor(8, None, at=time.time() + 60, where=self.OTHER)
