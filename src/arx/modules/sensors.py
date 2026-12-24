@@ -75,7 +75,8 @@ def available() -> dict:
 
 def audit_status() -> str | None:
     """«ok», «no-daemon» (el núcleo contesta pero no hay daemon registrado: pid 0, aún no arrancó o está parado),
-    «unreachable» (el núcleo no deja: un LXC sin privilegios, o la auditoría desactivada) o None si no se puede saber."""
+    «off» (el núcleo contesta con la auditoría apagada: enabled 0, p. ej. tras un arranque en el que auditd no
+    arrancó), «unreachable» (el núcleo no deja: un LXC sin privilegios) o None si no se puede saber."""
     if not (runcmd.tool("auditctl") and runcmd.tool("ausearch")):
         return "unreachable"
     if not _is_root():
@@ -85,10 +86,20 @@ def audit_status() -> str | None:
                            env={"LC_ALL": "C", "LANG": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if r.returncode != 0 or "enabled 0" in r.stdout:
+    if r.returncode != 0:
         return "unreachable"
+    if re.search(r"^enabled 0$", r.stdout, re.M):
+        # rev auditreglas: apagada no es inalcanzable. Tras un arranque en el que auditd no arrancó (sus reglas no
+        # cargaron) el núcleo dice enabled 0: darlo por un contenedor apagaba la vigilancia que lo dice y lo repone
+        return "off"
     # laboratorio de campo, LXC: la auditoría del host contestaba «enabled 1 … pid 0»: sin daemon, ni un evento
     return "no-daemon" if re.search(r"^pid 0$", r.stdout, re.M) else "ok"
+
+
+def audit_watch_applies(status: str | None) -> bool:
+    """¿Vigila el guardián auditd y sus reglas con este estado al arrancar? Solo no, si el núcleo no deja (un LXC sin
+    privilegios). Sin daemon todavía o con la auditoría apagada (tras un arranque fallido), sí: lo dice y lo repone."""
+    return status != "unreachable"
 
 
 def audit_working() -> bool | None:

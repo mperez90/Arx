@@ -11701,4 +11701,6 @@ ES = {
         " · {k} regla(s) no cargan, pero -i deja arrancar a auditd (la primera: {path}, línea {n}: {why})",
     "fix or remove that line (Arx does not touch other rules), then:  sudo augenrules --load":
         "corrige o quita esa línea (Arx no toca las reglas ajenas) y después:  sudo augenrules --load",
+    "  ⚠ the kernel's audit is off now (auditd did not start?): Arx says why and, if it was its own rules, starts it again":
+        "  ⚠ la auditoría del núcleo está apagada ahora (¿no arrancó auditd?): Arx dice por qué y, si fueron sus propias reglas, lo vuelve a arrancar",
 }
