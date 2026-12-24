@@ -3598,9 +3598,12 @@ def find_tools(names) -> list[str]:
     reescribirlas (procid.trusted_file): una copia en /tmp con el mismo nombre no cuenta."""
     from arx.modules import procid
     out: list[str] = []
+    dirs = dict.fromkeys(os.path.realpath(d) for d in TOOL_DIRS)     # /bin es /usr/bin: una vez
     for name in names:
-        for d in TOOL_DIRS:
+        for d in dirs:
             p = os.path.join(d, name)
+            if not os.path.lexists(p):      # casi ninguno está en casi ningún sitio, y esto cuesta diez veces menos
+                continue
             try:
                 real = os.path.realpath(p)
             except OSError:

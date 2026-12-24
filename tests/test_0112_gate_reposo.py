@@ -1,0 +1,328 @@
+"""0.1.2 · lo que cuesta Arx en reposo: el gate le pregunta a systemd lo justo para saber que nada ha cambiado, relee la
+base de paquetes y recorre los descendientes de Arx solo si cambiaron, y el guardián prueba los puertos por trozos.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from arx import sdbus  # noqa: E402
+from arx.modules import arxprog, kshield, pkgseal, rootcheck, rpmdb, selfprotect, vitals  # noqa: E402
+from test_0112_cuentas_sdbus import FakeSystemd, _Fake  # noqa: E402
+
+GUARD, GATE = "arx.service", "arx-gate.service"
+UNIT, SERVICE = "org.freedesktop.systemd1.Unit", "org.freedesktop.systemd1.Service"
+
+
+class LooseProperties(_Fake):
+    """sdbus.ask: varias propiedades sueltas, en una ida y vuelta."""
+
+    def ask(self, *names):
+        return sdbus.ask([(sdbus.unit_path(GUARD), iface, name) for iface, name in names], self.path)
+
+    def test_in_the_order_asked_and_none_for_what_it_does_not_have(self):
+        self.assertEqual(self.ask((SERVICE, "MainPID"), (UNIT, "NoExiste"), (UNIT, "ActiveState")), [4242, None, "active"])
+        self.assertEqual(self.sd.calls, [(sdbus.unit_path(GUARD), SERVICE, "MainPID"), (sdbus.unit_path(GUARD), UNIT, "NoExiste"),
+                                         (sdbus.unit_path(GUARD), UNIT, "ActiveState")])
+
+    def test_nobody_answers(self):
+        self.assertIsNone(sdbus.ask([(sdbus.unit_path(GUARD), UNIT, "ActiveState")], self.path + "-no"))
+
+    def test_a_reply_of_another_shape_is_not_a_value(self):
+        with mock.patch.object(FakeSystemd, "one", classmethod(lambda cls, f, v: cls.reply(f, {}))):
+            self.assertIsNone(self.ask((SERVICE, "MainPID")))
+
+    def test_a_signal_on_the_way_is_noted_if_it_names_what_is_followed(self):
+        self.addCleanup(sdbus._heard.update, dict(sdbus._heard))
+        sdbus.follow([GUARD, GATE])
+        for signal, want in ((FakeSystemd.signal(sdbus.unit_path("cron.service"), "PropertiesChanged"), False),
+                             (FakeSystemd.signal(sdbus.unit_path("arx-gate.servicex"), "PropertiesChanged"), False),
+                             (FakeSystemd.signal(sdbus.unit_path(GATE), "PropertiesChanged"), True),
+                             (FakeSystemd.signal(sdbus.MANAGER[0], "UnitNew", "(so)", (GUARD, sdbus.unit_path(GUARD))), True),
+                             (FakeSystemd.signal(sdbus.MANAGER[0], "Reloading"), True)):
+            sdbus.heard()
+            self.sd.first = [signal]
+            self.assertEqual(self.ask((SERVICE, "MainPID")), [4242])
+            self.assertEqual((sdbus.heard(), sdbus.heard()), (want, False), signal)
+
+    def test_what_a_cut_connection_carried_may_have_been_ours(self):
+        sdbus.heard()
+        sdbus.forget_connection()
+        self.assertTrue(sdbus.heard())
+
+
+class TheBeginRace(_Fake):
+    drop = 1
+
+    def test_it_is_asked_again(self):
+        self.assertEqual(sdbus.ask([(sdbus.unit_path(GUARD), SERVICE, "MainPID")], self.path), [4242])
+
+
+class _Units(unittest.TestCase):
+    """El hilo de las unidades, vuelta a vuelta, con un systemd que cuenta lo que se le pregunta."""
+
+    def setUp(self):
+        self.now, self.full, self.light, self.answers = 1000.0, [], [], True
+        self.state = {u: {"ActiveState": "active", "MainPID": pid, "changed": 5} for u, pid in ((GUARD, 500), (GATE, 600))}
+        self.read, self.units = 7, (GUARD, GATE)
+        for p in (mock.patch.dict(selfprotect._unit_cache, {"on": True, "data": {}, "at": {}}),
+                  mock.patch.dict(selfprotect._unit_full, {"at": -1e18, "units": (), "marks": None}),
+                  mock.patch.dict(sdbus._heard, {"words": (), "any": False}),
+                  mock.patch.object(selfprotect, "_followed_units", lambda: self.units),
+                  mock.patch.object(selfprotect, "_read_unit_code", lambda unit, shown: [f"code {self.read}"]),
+                  mock.patch.object(arxprog, "verify_pending", lambda: None),
+                  mock.patch.object(selfprotect.time, "monotonic", lambda: self.now),
+                  mock.patch.object(sdbus, "ask", self.ask), mock.patch.object(sdbus, "show_many", self.show_many)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def ask(self, questions):
+        self.light.append(len(questions))
+        if not self.answers:
+            return None
+        of = {sdbus.unit_path(u): d for u, d in self.state.items()}
+        return [7 if obj == sdbus.MANAGER[0] else of[obj]["changed" if name.startswith("StateChange") else name]
+                for obj, _iface, name in questions]
+
+    def show_many(self, units, props):
+        self.full.append(units)
+        return {u: {"ActiveState": self.state[u]["ActiveState"], "MainPID": str(self.state[u]["MainPID"])} for u in units} \
+            if self.answers else None
+
+    def turns(self, n=1):
+        for _ in range(n):
+            self.now += selfprotect.UNIT_CACHE_S
+            selfprotect._keep_units()
+
+    def pid(self, unit=GUARD):
+        return selfprotect._systemd_main(unit)
+
+
+class WhatIsAskedInRest(_Units):
+    def test_a_minute_with_nothing_new(self):
+        """Lo que cuesta: en un minuto, 30 idas y vueltas de cinco propiedades y una lectura entera. Si esto sube, sube la
+        CPU de Arx en todos los servidores, y también la de systemd."""
+        self.turns()
+        self.full.clear(), self.light.clear()
+        self.turns(30)
+        self.assertEqual((len(self.light), sum(self.light), len(self.full)), (30, 150, 1))
+        self.assertEqual((self.pid(), self.pid(GATE), selfprotect.unit_cache_stale()), (500, 600, []))
+
+    def test_every_change_is_there_on_the_next_turn(self):
+        for change in (lambda: self.state[GUARD].update(MainPID=501), lambda: self.state[GATE].update(changed=6, ActiveState="failed")):
+            self.turns(2)
+            self.full.clear()
+            change()
+            self.turns()
+            self.assertEqual(self.full, [self.units])
+            for unit in self.units:
+                self.assertEqual((self.pid(unit), selfprotect._systemd_show(unit, ("ActiveState",))["ActiveState"]),
+                                 (self.state[unit]["MainPID"], self.state[unit]["ActiveState"]))
+            self.turns(3)
+            self.assertEqual(len(self.full), 1)
+
+    def test_a_signal_that_names_them_is_enough(self):
+        self.turns(2)
+        self.full.clear()
+        sdbus._heard["any"] = True
+        self.turns(3)
+        self.assertEqual(len(self.full), 1)
+
+    def test_while_a_unit_is_changing_it_is_read_whole(self):
+        self.state[GUARD]["ActiveState"] = "deactivating"      # su ControlPID cambia sin que cambie el estado
+        self.turns(3)
+        self.assertEqual(len(self.full), 3)
+
+    def test_the_followed_units_are_others(self):
+        self.turns(2)
+        self.full.clear()
+        self.state["arx-dnsearly.service"], self.units = {"ActiveState": "active", "MainPID": 700, "changed": 5}, (*self.units, "arx-dnsearly.service")
+        self.turns(2)
+        self.assertEqual(self.full, [self.units])
+        self.assertIn(sdbus.unit_path("arx-dnsearly.service").encode() + b"\0", sdbus._heard["words"])
+
+    def test_without_an_answer_what_there_is_runs_out(self):
+        self.turns(2)
+        self.answers = False
+        self.turns(3)
+        self.assertEqual((selfprotect.unit_cache_stale(), self.pid()), ([GUARD, GATE], None))
+        self.state[GUARD]["MainPID"], self.answers = 502, True
+        self.turns()
+        self.assertEqual((selfprotect.unit_cache_stale(), self.pid()), ([], 502))
+
+    def test_a_change_that_could_not_be_read_whole_is_read_later(self):
+        self.turns(2)
+        self.state[GUARD]["MainPID"] = 503
+        with mock.patch.object(sdbus, "show_many", lambda units, props: None):
+            self.turns()
+        self.assertEqual(self.pid(), 500)
+        self.turns()
+        self.assertEqual(self.pid(), 503)
+
+    def test_their_files_are_looked_at_on_every_turn(self):
+        self.turns(2)
+        self.read = 8
+        self.turns()
+        self.assertEqual(selfprotect._unit_code(GUARD), ["code 8"])
+
+
+class WhatTheGateReadsAgain(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.status = os.path.join(d.name, "status")
+        self.addCleanup(vitals._kubelet_here.update, sig=None, ok=False)
+        vitals._kubelet_here.update(sig=None, ok=False)
+
+    def write(self, *names):
+        with open(self.status, "w") as f:
+            for name in names:
+                f.write(f"Package: {name}\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1\n\n")
+        os.utime(self.status, (1000, 1000 + len(names)))
+
+    def test_the_package_database_only_when_it_changes(self):
+        reads = []
+        real = pkgseal.read_status
+        with mock.patch.object(pkgseal, "read_status", lambda path: reads.append(path) or real(path)), \
+                mock.patch("arx.modules.statsig.settled", return_value=True):
+            for names, want in ((("sshd",), False), (("sshd", "kubelet"), True), (("sshd", "otro", "mas"), False)):
+                self.write(*names)
+                self.assertEqual([vitals.kubelet_installed(self.status) for _ in range(5)], [want] * 5)
+        self.assertEqual(len(reads), 3)
+
+    def test_the_one_of_rpm_too(self):
+        asked, gen = [], ["a"]
+        db = mock.Mock(header_of=lambda name: asked.append(name) or "cabecera")
+        with mock.patch.object(rpmdb, "db", lambda: db), mock.patch.object(rpmdb, "generation", lambda: gen[0]):
+            for g, n in (("a", 1), ("b", 2), (None, 5)):         # None: rpm está escribiendo, y cada vez se mira
+                gen[0] = g
+                self.assertEqual([vitals.kubelet_installed("/no/existe") for _ in range(3)], [True] * 3)
+                self.assertEqual(len(asked), n)
+
+    def test_the_descendants_of_arx_only_if_somebody_was_born(self):
+        k = selfprotect.Keeper({})
+        walks, last, now, mains, alive = [], ["77"], [100.0], {GUARD: 500, GATE: 600}, {500, 501, 600}
+        with mock.patch.object(selfprotect, "arx_procs", lambda: walks.append(1) or {500: 1, 501: 4, 600: 2}), \
+                mock.patch.object(selfprotect, "_last_pid", lambda: last[0]), \
+                mock.patch.object(selfprotect, "_main_pid", mains.get), \
+                mock.patch.object(selfprotect, "_stat", lambda p: (1, 1) if p in alive else None), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: now[0]):
+            for change, n in ((lambda: None, 1), (lambda: None, 1), (lambda: last.__setitem__(0, "78"), 2),
+                              (lambda: mains.update({GUARD: 900}), 3), (lambda: now.__setitem__(0, 111.0), 4),
+                              (lambda: selfprotect._ambiguous.update({GATE: [1, 2]}), 5), (lambda: last.__setitem__(0, None), 6),
+                              (lambda: None, 7)):
+                change()
+                self.assertEqual((k._arx_procs(), len(walks)), ({500: 1, 501: 4, 600: 2}, n))
+            selfprotect._ambiguous.clear()
+            last[0] = "79"
+            k._arx_procs()
+            alive.discard(501)                               # terminó: sin recorrer nada, ya no está
+            self.assertEqual((k._arx_procs(), len(walks)), ({500: 1, 600: 2}, 8))
+
+    def test_the_last_pid(self):
+        with open(self.status, "w") as f:
+            f.write("0.10 0.05 0.01 2/345 6789\n")
+        self.assertEqual(selfprotect._last_pid(self.status), "6789")
+        self.assertIsNone(selfprotect._last_pid(self.status + "-no"))
+
+    def test_a_tool_is_resolved_only_where_it_is(self):
+        d = os.path.realpath(os.path.dirname(self.status))
+        os.makedirs(f"{d}/usr/bin")
+        os.symlink("usr/bin", f"{d}/bin")
+        for path in ("usr/bin/lvm", "usr/bin/fsck"):
+            with open(f"{d}/{path}", "w"):
+                pass
+        os.symlink("lvm", f"{d}/usr/bin/swapon")
+        seen, real = [], os.path.realpath
+        from arx.modules import procid
+        with mock.patch.object(kshield, "TOOL_DIRS", (f"{d}/usr/bin", f"{d}/bin", f"{d}/no")), \
+                mock.patch.object(procid, "trusted_file", lambda p: None if p.endswith("fsck") else os.stat(p)), \
+                mock.patch.object(kshield.os.path, "realpath", lambda p: seen.append(p) or real(p)):
+            self.assertEqual(kshield.find_tools(("lvm", "swapon", "fsck", "blkid")), [f"{d}/usr/bin/lvm"])
+        self.assertEqual(seen[3:], [f"{d}/usr/bin/{n}" for n in ("lvm", "swapon", "fsck")])
+
+
+class ThePortsInPieces(unittest.TestCase):
+    """La pasada por todos los puertos, repartida entre barridos."""
+
+    def setUp(self):
+        p = mock.patch.dict(rootcheck._state, {"ports_left": [], "ports_doubt": [], "ports_at": 0.0})
+        p.start()
+        self.addCleanup(p.stop)
+        self.now, self.tried, self.taken, self.listed = 100.0, [], set(), {"tcp": {22}, "udp": set()}
+        for p in (mock.patch.object(rootcheck, "_listed_ports", lambda root: self.listed),
+                  mock.patch.object(rootcheck, "_binder", lambda proto, port: None),
+                  mock.patch.dict(rootcheck._probe, {"active": False, "until": 0.0})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def busy(self, proto, port):
+        self.assertTrue(rootcheck._probe["active"])
+        self.tried.append((proto, port))
+        self.now += 0.0001
+        return (proto, port) in self.taken
+
+    def piece(self, wait=15.0):
+        self.now += wait
+        return rootcheck.ports_slice("/proc", self.busy, lambda: self.now)
+
+    def test_every_port_once_and_never_long(self):
+        self.assertEqual(self.piece(), [])
+        self.assertEqual(self.tried, [])                    # sin pasada empezada no se prueba nada
+        rootcheck.start_ports()
+        pieces = 0
+        while rootcheck._state["ports_left"]:
+            t = self.now + 15.0
+            self.assertEqual(self.piece(), [])
+            self.assertLess(self.now - t, rootcheck.PORTS_SLICE_S * 1.5)
+            pieces += 1
+        self.assertEqual(sorted(self.tried), [("tcp", p) for p in range(1, 65536) if p != 22] + [("udp", p) for p in range(1, 65536)])
+        self.assertGreater(pieces, 50)
+        self.assertNotEqual(self.tried[:300], [("tcp", p) for p in range(1, 301)])
+        self.assertFalse(rootcheck._probe["active"])
+
+    def test_a_pass_is_not_started_over_another(self):
+        rootcheck.start_ports()
+        self.piece()
+        left = len(rootcheck._state["ports_left"])
+        rootcheck.start_ports()
+        self.assertEqual(len(rootcheck._state["ports_left"]), left)
+
+    def test_what_nobody_lists_is_told_when_it_is_still_there(self):
+        rootcheck._state["ports_left"] = [("tcp", 256)]
+        self.taken = {("tcp", 300), ("tcp", 301), ("tcp", 302)}
+        self.assertEqual(self.piece(), [])
+        self.assertEqual(rootcheck._state["ports_doubt"], [("tcp", 300), ("tcp", 301), ("tcp", 302)])
+        self.assertEqual(self.piece(0.5), [])               # aún no: podía estar abriéndose
+        self.listed = {"tcp": {22, 301}, "udp": set()}      # uno ya sale en la lista, otro se cerró
+        self.taken.discard(("tcp", 302))
+        out = self.piece()
+        self.assertEqual([(f["kind"], f["sev"], f["target"]) for f in out], [("rootkit_port", "crit", {"proto": "tcp", "port": 300})])
+        self.assertEqual(self.piece(), [])
+
+    def test_without_the_list_it_waits(self):
+        rootcheck._state.update(ports_left=[("tcp", 256)], ports_doubt=[("tcp", 99)])
+        self.listed = None
+        self.assertEqual((self.piece(), self.tried), ([], []))
+        self.assertEqual((rootcheck._state["ports_left"], rootcheck._state["ports_doubt"]), ([("tcp", 256)], [("tcp", 99)]))
+
+    def test_the_sweep_does_a_piece(self):
+        with mock.patch.multiple(rootcheck, check_taint=list, check_hooks=list, check_bpf=lambda **k: [], check_kernel_text=list,
+                                 check_files=list, check_ports=mock.Mock(side_effect=AssertionError("entera, no"))), \
+                mock.patch.dict(rootcheck._state, {"medium_at": 1e9, "deep_next": 50.0, "runs": {"light": 0, "medium": 0, "deep": 0}}), \
+                mock.patch.object(rootcheck, "ports_slice", mock.Mock(return_value=["f"])) as piece:
+            self.assertEqual(rootcheck.sweep(now=60.0), ["f"])
+            self.assertEqual((len(rootcheck._state["ports_left"]), piece.call_count), (512, 1))
+            self.assertEqual(rootcheck.sweep(now=61.0), ["f"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -30,6 +30,7 @@ elementos de cero bytes, un bucle sin fin), nada se lee fuera del mensaje y el a
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import socket
 import struct
@@ -44,6 +45,7 @@ TRIES = 3
 AUTH_MAX = 512
 REPLY_MAX = 1 << 20
 MAX_DEPTH = 64
+SIGNAL = 4                     # el tipo de mensaje de una señal
 _ALIGN = {"y": 1, "b": 4, "n": 2, "q": 2, "i": 4, "u": 4, "x": 8, "t": 8, "d": 8, "s": 4, "o": 4, "g": 1, "h": 4,
           "a": 4, "(": 8, "{": 8, "v": 1}
 _FIXED = {"y": ("<B", 1), "b": ("<I", 4), "n": ("<h", 2), "q": ("<H", 2), "i": ("<i", 4), "u": ("<I", 4),
@@ -237,6 +239,21 @@ def _message(serial: int, path: str, iface: str, member: str, sig: str, args: li
     return bytes(h.b) + bytes(body.b)
 
 
+# lo que quien sigue unas unidades quiere saber de las señales que pasan por la conexión (follow, heard)
+_heard: dict = {"words": (), "any": False}
+
+
+def follow(units) -> None:
+    """Desde ahora se apunta si pasa una señal que nombra a una de esas unidades, o que systemd vuelve a leerlas todas."""
+    _heard["words"] = (b"\0Reloading\0", *(unit_path(u).encode() + b"\0" for u in units))
+
+
+def heard() -> bool:
+    """¿Pasó alguna desde la última vez que se preguntó, o se cortó la conexión por la que llegan?"""
+    got, _heard["any"] = _heard["any"], False
+    return got
+
+
 def _left(deadline: float) -> float:
     left = deadline - time.monotonic()
     if left <= 0:
@@ -255,6 +272,10 @@ def _recv_message(s: socket.socket, deadline: float) -> tuple[int, dict, bytes]:
     if rest_len > REPLY_MAX:
         raise Error("too big")
     data = head + _recv_exact(s, rest_len, deadline)
+    if mtype == SIGNAL:                 # systemd manda a cada conexión las de todas las unidades: no se interpretan
+        if any(word in data for word in _heard["words"]):
+            _heard["any"] = True
+        return mtype, {}, b""
     r = _Reader(data, 12)
     fields = dict(r.read("a(yv)"))
     r.align(8)
@@ -648,6 +669,7 @@ _live_lock = threading.Lock()
 
 def _drop_live() -> None:
     s, _live["s"] = _live["s"], None
+    _heard["any"] = True               # lo que hubiera en camino por ella ya no llega
     if s is not None:
         try:
             s.close()
@@ -701,7 +723,7 @@ def _session(path: str, deadline: float):
 
 def _get_all(s: socket.socket, serial: int, path: str, iface: str, deadline: float) -> dict:
     s.settimeout(min(TIMEOUT_S, _left(deadline)))
-    s.sendall(_message(serial, path, "org.freedesktop.DBus.Properties", "GetAll", "s", [iface]))
+    s.sendall(_message(serial, path, PROPERTIES, "GetAll", "s", [iface]))
     while True:
         mtype, fields, body = _recv_message(s, deadline)   # el plazo es de la consulta: un río de señales no la alarga
         if fields.get(5) != serial:
@@ -766,14 +788,12 @@ def _show_once(units: tuple[str, ...], props: tuple[str, ...], path: str, deadli
     return out
 
 
-def show_many(units, props: tuple[str, ...], path: str = PRIVATE) -> dict | None:
-    """{unidad: {propiedad: texto}} de varias unidades por una sola conexión (la caché del gate); None si no se pudo.
-    Todo dentro de DEADLINE_S, con los reintentos."""
-    units = tuple(units)
+def _tries(once):
+    """Lo que devuelva `once(deadline)`, con sus intentos y todo dentro de DEADLINE_S; None si no se pudo."""
     deadline = time.monotonic() + DEADLINE_S
     for _ in range(TRIES):
         try:
-            return _show_once(units, props, path, deadline)
+            return once(deadline)
         except (TimeoutError, socket.timeout, Closed, ConnectionError):
             if time.monotonic() >= deadline:
                 return None
@@ -783,30 +803,62 @@ def show_many(units, props: tuple[str, ...], path: str = PRIVATE) -> dict | None
     return None
 
 
+def show_many(units, props: tuple[str, ...], path: str = PRIVATE) -> dict | None:
+    """{unidad: {propiedad: texto}} de varias unidades por una sola conexión (la caché del gate); None si no se pudo."""
+    units = tuple(units)
+    return _tries(lambda deadline: _show_once(units, props, path, deadline))
+
+
+PROPERTIES = "org.freedesktop.DBus.Properties"
+
+
+@functools.lru_cache(maxsize=64)
+def _get_message(obj: str, iface: str, name: str) -> bytes:
+    return _message(0, obj, PROPERTIES, "Get", "ss", [iface, name])
+
+
+def ask(questions, path: str = PRIVATE) -> list | None:
+    """El valor de unas propiedades sueltas, [(objeto, interfaz, propiedad)], en una sola ida y vuelta: en ese orden, None
+    la que systemd no tenga. None si no se pudo preguntar. Pedirle a systemd una unidad entera son cientos de propiedades,
+    y algunas las calcula en ese momento; tres sueltas no cuestan nada, ni aquí ni allí."""
+    questions = tuple(questions)
+
+    def once(deadline: float) -> list:
+        with _session(path, deadline) as (s, nxt):
+            serials = [nxt() for _ in questions]
+            s.settimeout(min(TIMEOUT_S, _left(deadline)))
+            s.sendall(b"".join(m[:8] + struct.pack("<I", n) + m[12:]
+                               for n, m in zip(serials, (_get_message(*q) for q in questions))))
+            got: dict = {}
+            while len(got) < len(serials):
+                mtype, fields, body = _recv_message(s, deadline)
+                n = fields.get(5)
+                if n not in serials:
+                    continue                # una señal u otra cosa: no es nuestra respuesta
+                if mtype != 3 and (mtype != 2 or fields.get(8) != "v"):
+                    raise Error("reply")
+                got[n] = None if mtype == 3 else _Reader(body).read("v")
+            return [got[n] for n in serials]
+    return _tries(once)
+
+
 def show_raw(units, props: tuple[str, ...], iface: str = "org.freedesktop.systemd1.Unit",
              path: str = PRIVATE) -> dict | None:
     """{unidad: {propiedad: valor tal cual}} de una interfaz de systemd (p. ej. Socket: `Listen`, a(ss)), por una sola
     conexión; una unidad sin esa interfaz (o que no existe) no sale. None si no se pudo preguntar."""
     units = tuple(units)
-    deadline = time.monotonic() + DEADLINE_S
-    for _ in range(TRIES):
-        try:
-            out = {}
-            with _session(path, deadline) as (s, nxt):
-                for unit in units:
-                    try:
-                        got = _get_all(s, nxt(), unit_path(unit), iface, deadline)
-                    except Refused:
-                        continue
-                    out[unit] = {p: got[p] for p in props if p in got}
-            return out
-        except (TimeoutError, socket.timeout, Closed, ConnectionError):
-            if time.monotonic() >= deadline:
-                return None
-            continue
-        except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error, RecursionError, Error):
-            return None
-    return None
+
+    def once(deadline: float) -> dict:
+        out = {}
+        with _session(path, deadline) as (s, nxt):
+            for unit in units:
+                try:
+                    got = _get_all(s, nxt(), unit_path(unit), iface, deadline)
+                except Refused:
+                    continue
+                out[unit] = {p: got[p] for p in props if p in got}
+        return out
+    return _tries(once)
 
 
 MANAGER = ("/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager")
@@ -830,17 +882,7 @@ def _call_once(path: str, deadline: float, obj: str, iface: str, member: str, si
 
 def _call(obj: str, iface: str, member: str, sig: str, args: list, reply: str, path: str = PRIVATE):
     """Una llamada a systemd con el mismo plazo total y los mismos reintentos que `show_many`; None si no se pudo."""
-    deadline = time.monotonic() + DEADLINE_S
-    for _ in range(TRIES):
-        try:
-            return _call_once(path, deadline, obj, iface, member, sig, args, reply)
-        except (TimeoutError, socket.timeout, Closed, ConnectionError):
-            if time.monotonic() >= deadline:
-                return None
-            continue
-        except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error, RecursionError, Error):
-            return None
-    return None
+    return _tries(lambda deadline: _call_once(path, deadline, obj, iface, member, sig, args, reply))
 
 
 def list_jobs(path: str = PRIVATE, ids: bool = False) -> list[tuple] | None:
@@ -857,14 +899,14 @@ def list_jobs(path: str = PRIVATE, ids: bool = False) -> list[tuple] | None:
 
 def system_state(path: str = PRIVATE) -> str | None:
     """El estado del gestor (SystemState: running, degraded, stopping…); None si no se pudo."""
-    got = _call(MANAGER[0], "org.freedesktop.DBus.Properties", "Get", "ss", [MANAGER[1], "SystemState"], "v",
+    got = _call(MANAGER[0], PROPERTIES, "Get", "ss", [MANAGER[1], "SystemState"], "v",
                 path=path)
     return got if isinstance(got, str) else None
 
 
 def manager_property(name: str, path: str = PRIVATE):
     """Una propiedad del gestor (p. ej. SoftRebootsCount); None si no se pudo o no la tiene."""
-    return _call(MANAGER[0], "org.freedesktop.DBus.Properties", "Get", "ss", [MANAGER[1], name], "v", path=path)
+    return _call(MANAGER[0], PROPERTIES, "Get", "ss", [MANAGER[1], name], "v", path=path)
 
 
 def stop_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:

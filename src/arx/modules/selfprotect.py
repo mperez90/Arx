@@ -1180,20 +1180,25 @@ def _quiet_env() -> dict:
 # El gate contesta a fanotify desde su hilo principal, y ese hilo preguntaba a systemd con `systemctl show` (quién es el
 # guardián, en qué estado está cada unidad): un hijo que espera a un permiso que solo puede dar quien espera al hijo.
 # Ahora: (1) a systemd se le pregunta por su socket privado de D-Bus (arx.sdbus), sin procesos hijos; y (2) en el gate,
-# un hilo propio (arx-gate-units) trae cada UNIT_CACHE_S lo de las dos unidades, por una sola conexión, y el resto del
-# gate lo lee de esa caché, sin esperar a nadie. Fuera del gate (la CLI, el guardián) se pregunta al momento, por D-Bus
+# un hilo propio (arx-gate-units) tiene al día cada UNIT_CACHE_S lo de las dos unidades, por una sola conexión, y el resto
+# del gate lo lee de esa caché, sin esperar a nadie. Fuera del gate (la CLI, el guardián) se pregunta al momento, por D-Bus
 # si es root y si no con `systemctl show`. El gate nunca lanza `systemctl`: sin respuesta de systemd, no sabe (y no barre).
 # Verificación de 0c8abc4: la caché caduca. Lo traído hace más de UNIT_STALE_S no se sabe (no da identidad nueva ni
-# deja barrer) y el gate avisa en alto de que no puede preguntar a systemd. Cada 2 s (antes 1: medido ≈0,3 % de un
-# núcleo); y cuando el gate no reconoce a quien debería (un guardián recién arrancado), pide traerlo ya (`refresh_soon`,
-# como mucho cada UNIT_SOON_S).
+# deja barrer) y el gate avisa en alto de que no puede preguntar a systemd. Cada 2 s; y cuando el gate no reconoce a
+# quien debería (un guardián recién arrancado), pide mirarlo ya (`refresh_soon`, como mucho cada UNIT_SOON_S).
+# Cada 2 s se preguntan solo las MARCAS (_unit_marks): cuándo cambió de estado cada unidad, su proceso principal y cuándo
+# leyó systemd los ficheros de las unidades. Con las de antes, lo que hay en la caché es lo de ahora, y se da por
+# confirmado; si alguna cambió, si una unidad está cambiando de estado, o si por la conexión pasó una señal que la nombra,
+# se pide entera. Y entera de todos modos cada UNIT_FULL_S.
 UNIT_CACHE_S = 2.0
+UNIT_FULL_S = 60.0
 UNIT_STALE_S = 5.0
 UNIT_SOON_S = 0.25
 _UNITS = ("arx.service", "arx-gate.service")
 RELAY_UNIT = "arx-gate-relay.service"        # gaterelay.UNIT (aquí sin importarlo: lo lee la caché del gate)
 _dns_known: dict = {"gate": None}   # en el gate: si el vigía del DNS está instalado según su estado sellado
 _unit_cache: dict = {"on": False, "data": {}, "at": {}}
+_unit_full: dict = {"at": -1e18, "units": (), "marks": None}   # lo último que se pidió entero, y las marcas de justo antes
 _unit_wake = threading.Event()
 
 
@@ -1222,14 +1227,52 @@ def _gate_props() -> tuple[str, ...]:
         tuple(p for p in LAUNCH_PROPS if p not in ("InactiveExitTimestampMonotonic", "ActiveEnterTimestampMonotonic"))
 
 
-def _refresh_units() -> None:
-    from arx import sdbus
+def _followed_units() -> tuple[str, ...]:
     # gatepin: el relevo de una actualización (su proceso principal), solo mientras está (su socket): preguntar por una
     # unidad transitoria que ya no existe hace que systemd intente cargarla cada vez y lo diga en el diario
-    units = _identity_units() + ((RELAY_UNIT,) if _relay_present() else ())
+    return _identity_units() + ((RELAY_UNIT,) if _relay_present() else ())
+
+
+def _unit_marks(units: tuple[str, ...]) -> tuple | None:
+    """Lo que cambia en systemd cuando cambia algo de esas unidades: cuándo cambió de estado cada una, su proceso principal,
+    y cuándo leyó sus ficheros (None si esta versión no lo dice: lo dice entonces su señal). None si no contesta."""
+    from arx import sdbus
+    got = sdbus.ask([(*sdbus.MANAGER, "UnitsLoadTimestampMonotonic"),
+                     *((sdbus.unit_path(u), iface, name) for u in units for iface, name in (
+                         ("org.freedesktop.systemd1.Unit", "StateChangeTimestampMonotonic"),
+                         ("org.freedesktop.systemd1.Service", "MainPID")))])
+    return None if got is None else tuple(got)
+
+
+def _keep_units() -> None:
+    """Un repaso del hilo: confirma lo que hay en la caché o, si cambió algo, lo pide entero."""
+    from arx import sdbus
+    units, now = _followed_units(), time.monotonic()
+    if units != _unit_full["units"]:
+        sdbus.follow(units)
+    marks = _unit_marks(units)
+    if marks is None:
+        return                                    # sin respuesta: lo que hay caduca (UNIT_STALE_S)
+    data = _unit_cache["data"]
+    if sdbus.heard() or marks != _unit_full["marks"] or units != _unit_full["units"] or now - _unit_full["at"] >= UNIT_FULL_S \
+            or any(data.get(u, {}).get("ActiveState") in TRANSIENT_STATES for u in units):
+        if _refresh_units(units):
+            _unit_full.update(at=now, units=units, marks=marks)
+        return
+    for unit in units:
+        if unit != RELAY_UNIT:
+            data[unit] = {**data[unit], "_code": _read_unit_code(unit, data[unit])}   # sus ficheros, si cambiaron en el disco
+        _unit_cache["at"][unit] = now
+    arxprog.verify_pending()
+
+
+def _refresh_units(units: tuple[str, ...] | None = None) -> bool:
+    """Lo de las unidades, entero. True si systemd contestó por todas."""
+    from arx import sdbus
+    units = _followed_units() if units is None else units
     got = sdbus.show_many(units, _gate_props())
     if got is None:
-        return
+        return False
     now = time.monotonic()
     for unit in units:
         if isinstance(got.get(unit), dict):
@@ -1238,6 +1281,7 @@ def _refresh_units() -> None:
             _unit_cache["data"][unit] = got[unit]
             _unit_cache["at"][unit] = now
     arxprog.verify_pending()                      # los intérpretes que el hilo principal dejó por comprobar
+    return all(isinstance(got.get(unit), dict) for unit in units)
 
 
 def _units_loop() -> None:
@@ -1249,10 +1293,9 @@ def _units_loop() -> None:
             time.sleep(max(0.0, UNIT_SOON_S - (time.monotonic() - last)))
         last = time.monotonic()
         try:
-            _refresh_units()
+            _keep_units()
         except Exception as _err:  # noqa: BLE001 - la caché se queda con lo último (y caduca); nunca tumba al gate
             vitals.swallowed("selfprotect._units_loop", _err)
-            pass
 
 
 def refresh_soon() -> None:
@@ -1304,10 +1347,9 @@ def start_unit_cache() -> None:
         return
     _unit_cache["on"] = True
     try:
-        _refresh_units()
+        _keep_units()
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.start_unit_cache", _err)
-        pass
     threading.Thread(target=_units_loop, name="arx-gate-units", daemon=True).start()
 
 
@@ -2468,6 +2510,19 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
             for p in _lineage(cand):
                 out.setdefault(p, child)
     return out
+
+
+PROCS_AGAIN_S = 10.0   # aunque no haya nacido ningún proceso, cada cuánto se recorren otra vez los descendientes de Arx
+
+
+def _last_pid(path: str = "/proc/loadavg") -> str | None:
+    """El último pid que dio el núcleo (a un proceso o a un hilo). Mientras sea el mismo no ha nacido nadie: los hijos de
+    Arx son los que ya se vieron, o menos. None si no se sabe."""
+    try:
+        with open(path, newline="\n") as f:
+            return f.read().split()[4]
+    except (OSError, IndexError):
+        return None
 
 
 # ── lo ajeno en los cgroups de Arx (verificación 0.1.2, S-N3; verificación final N3) ─────────────────────────────
@@ -4374,6 +4429,17 @@ class Keeper:
             self.events.append({"at": time.time(), "action": "self_cgroup_view", "missing": missing,
                                 "verified": bool(v.get("verified")), "why": v.get("why")})
 
+    def _arx_procs(self) -> dict[int, int]:
+        """arx_procs. Los descendientes se recorren (cada hilo de cada proceso, en /proc) solo si ha nacido alguien en el
+        sistema desde la vez anterior, o si el proceso principal de una unidad es otro."""
+        now, born = time.monotonic(), _last_pid()     # antes de mirar: lo que nazca entre medias se ve la vez siguiente
+        of = (born, [(_main_pid(unit), tuple(_ambiguous.get(unit) or ())) for unit, _role in PROTECTED_UNITS])
+        seen = self.__dict__.setdefault("_procs_seen", {"of": None, "at": -1e18, "procs": {}})
+        if born is None or of != seen["of"] or now - seen["at"] >= PROCS_AGAIN_S:
+            seen.update(of=of, at=now, procs=arx_procs())
+            return dict(seen["procs"])
+        return {p: role for p, role in seen["procs"].items() if _stat(p) is not None}
+
     def _identity_events(self, procs: dict[int, int]) -> None:
         """Verificación N1 y N2: un MainPID que systemd da y no es Arx, y un proceso de Arx fuera de su cgroup. Se apunta
         una vez por valor; el guardián lo convierte en un aviso crítico."""
@@ -5049,7 +5115,7 @@ class Keeper:
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.arx_procs"):
-            procs = arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
+            procs = self._arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
         with section("keeper.identity"):
             try:
                 self._identity_events(procs)
