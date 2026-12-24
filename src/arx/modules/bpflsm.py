@@ -2661,9 +2661,9 @@ def sec_prog_program(off: dict, m: dict) -> bytes:
 
 # ── los trozos comunes de los programas de los árboles de Arx (y la muerte del gate) ──
 def sec_tree_free_program(off: dict, m: dict) -> bytes:
-    """Los árboles de Arx: task_free(task). Si el que se libera es el líder de verdad (como sec_free_program, P2) del GATE registrado en
-    `who`, apunta en `left` la hora de su muerte (LEFT_AT, en bpf_ktime): los programas de los árboles niegan
-    TREE_LEFT_HOLD_NS desde ahí si no se fue con permiso (_tree_gate_down). No niega nada."""
+    """Los árboles de Arx: task_free(task). Si el que se libera es el líder de verdad (como sec_free_program) del GATE
+    registrado en `who`, apunta en `left` la hora de su muerte (LEFT_AT, en bpf_ktime): los programas de los árboles
+    niegan TREE_LEFT_HOLD_NS desde ahí si no se fue con permiso (_tree_gate_down). No niega nada."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # task
@@ -2672,7 +2672,8 @@ def sec_tree_free_program(off: dict, m: dict) -> bytes:
         ldx_w(3, 1, off["tgid"]),
         ("jne_reg", 2, 3, "out"),              # un hilo
         ldx_dw(2, 1, off["group_leader"]),
-        ("jne_reg", 2, 1, "out"),              # una tarea que no llegó a nacer (P2)
+        ("jeq_imm", 2, 0, "out"),              # puede ser nulo (el verificador no deja compararlo sin mirarlo antes)
+        ("jne_reg", 2, 1, "out"),              # una tarea que no llegó a nacer
         stx_w(10, 3, -16),
         ldx_dw(2, 1, off["start"]),
         div_imm(2, NSEC_PER_TICK),
@@ -4262,7 +4263,7 @@ class SecretGuard:
     @staticmethod
     def store_key(name: str | bytes, prefix: bool = False) -> bytes:
         """La clave de `store` (LPM_TRIE): {prefixlen en bits, name[32]}. `prefix`: lo que empieza por `name`."""
-        raw = name.encode() if isinstance(name, str) else bytes(name)
+        raw = os.fsencode(name) if isinstance(name, str) else bytes(name)   # un nombre de fichero: sus bytes
         size = TREE_NAME_MAX // 2
         if len(raw) > size:
             raise ValueError("name too long for store")
@@ -4277,7 +4278,7 @@ class SecretGuard:
     @staticmethod
     def name_key(dir_ino: int, kdev: int, name: str | bytes) -> bytes:
         """{dir_ino u64, kdev u32, pad u32, name[TREE_NAME_MAX]}: el nombre en un directorio (manifest, allow)."""
-        raw = name.encode() if isinstance(name, str) else bytes(name)
+        raw = os.fsencode(name) if isinstance(name, str) else bytes(name)   # un nombre de fichero: sus bytes
         if len(raw) >= TREE_NAME_MAX:
             raise ValueError("name too long")
         return struct.pack("<QII", int(dir_ino), int(kdev) & 0xFFFFFFFF, 0) + raw.ljust(TREE_NAME_MAX, b"\0")
