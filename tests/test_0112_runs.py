@@ -418,7 +418,7 @@ class InTheGate(unittest.TestCase):
                 turns.append(1)
 
         def once(g):
-            if len(turns) == 2:
+            if len(turns) == 3:
                 g.stop.set()
         self.assertIsNone(_serve(once, patches=[mock.patch.object(selfprotect, "Keeper", Keeper)])["err"])
         self.assertEqual(len(turns), 3)

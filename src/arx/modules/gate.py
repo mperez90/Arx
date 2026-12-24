@@ -4163,14 +4163,14 @@ def run_service(cfg: dict | None = None) -> int:
         cfg_sig = _cfg_sig()
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
         while not _take_stop_signal(g):
+            with sec("gate.check_runs"):      # antes de la vuelta: al parar, tras ella lo primero es soltar los permisos
+                keeper.check_runs()
             with sec("gate.loop_once"):
                 g.loop_once()
             if not ready["sent"]:
                 ready_tick()
             with sec("gate.bpf_poll"):
                 g.bpf_poll()
-            with sec("gate.check_runs"):
-                keeper.check_runs()
             if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
                 with sec("gate.brake_poll(thaw)"):
                     g.brake_poll(force=True)
