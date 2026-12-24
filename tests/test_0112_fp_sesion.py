@@ -322,7 +322,7 @@ class TheSessionManager(unittest.TestCase):
     def drain(self, **who):
         _got, v = load(**who)
         mg = modguard.ModGuard.__new__(modguard.ModGuard)
-        mg.loads_fd, mg.seq_fd = 7, None
+        mg.loads_fd, mg.seq_fd, mg.requests_on = 7, None, False
         store = {struct.pack("<I", 4242): v}
         with mock.patch.object(modguard.b, "map_items", lambda fd, ks, vs, limit=0: dict(store)), \
                 mock.patch.object(modguard.b, "map_take", lambda fd, k, vs: store.pop(k)):
@@ -361,7 +361,7 @@ class TheSessionManager(unittest.TestCase):
             v = bytearray(load()[1])
             struct.pack_into("<Q", v, 48, dec)
             mg = modguard.ModGuard.__new__(modguard.ModGuard)
-            mg.loads_fd = 7
+            mg.loads_fd, mg.requests_on = 7, False
             with mock.patch.object(modguard.b, "map_items", lambda fd, ks, vs, limit=0: {b"\1\0\0\0": bytes(v)}), \
                     mock.patch.object(modguard.b, "map_take", lambda fd, k, vs: bytes(v)):
                 self.assertNotIn("manager", mg.loads()[0], dec)

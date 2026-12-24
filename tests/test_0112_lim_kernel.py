@@ -967,6 +967,7 @@ class RootBeforeArming(unittest.TestCase):
         from arx.modules import gate
         text = gate.unit_text("/usr/bin/arx")
         self.assertIn("Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service", text)
+        self.assertIn("\nBefore=kdump.service kdump-tools.service\n", text)       # y que el kernel de volcado
         self.assertNotIn("Requires=", text)                               # solo orden: si no arranca, ellos sí
 
 

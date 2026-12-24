@@ -1010,7 +1010,8 @@ sudo arx undo <id|ip|cuenta>   # deshacer una (pide tu cuenta)
 ```
 
 Un solo sitio para toda acción automática: bloqueos temporales, confinamientos, cuentas que Arx bloqueó
-y ficheros en cuarentena. Deshacer es aflojar, así que siempre pide tu cuenta. No le
+y ficheros en cuarentena. También enumera, y deshace, los módulos que aprobaste no cargar a demanda (`modblock:…`,
+sección 11.5). Deshacer es aflojar, así que siempre pide tu cuenta. No le
 enseña nada a la línea base (eso es `arx accept`): deja anotada tu decisión, y si lo mismo vuelve, Arx
 lo vigila y te avisa recordándote que lo deshiciste. Un incidente con varias acciones (una reverse
 shell: su canal bloqueado y su proceso suspendido; un contenedor: su red cortada y su proceso parado)
@@ -1824,7 +1825,7 @@ resumen:
 | «… se conectó al agente de SSH de …» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; informativo desde la sesión de un administrador) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde /tmp o /dev/shm. Con `kernel.strict: true` el núcleo lo niega a una sesión que no administra | Alguien usó un agente reenviado para llegar a tus otros servidores: revisa dónde se confía en esas llaves |
 | «… intentó ejecutar un programa que solo existe en memoria…», «… con el cargador… sin execve…» o «… abrió su propia memoria para escribir…» (crítico desde un servicio o una sesión que no administra; informativo desde la sesión de un administrador) (desde 0.1.2) | Lo niega el núcleo y el proceso queda parado; el fichero de memoria que aún tenía se guarda como evidencia | Un programa que nunca tocó el disco: busca cómo entró el intruso |
 | «… un programa set-uid de root que corre para el uid … intentó cargar código…» o «… tiene una credencial de root que nunca obtuvo…» (crítico) (desde 0.1.2) | Lo niega el núcleo; el proceso queda parado (nunca sshd, systemd ni journald) y congelado con lo que lanzó | Una escalada de privilegios en marcha (PwnKit, Looney Tunables, `sudo --chroot`, DirtyCred): parchea y da la cuenta por comprometida |
-| «… pidió la memoria del núcleo por /proc/kcore», «… memoria del núcleo desde un programa BPF…» o «… abrió … de swap para leer» (crítico desde una sesión que no administra; alto o crítico desde un servicio; informativo desde la sesión de un administrador) (desde 0.1.2) | Se niega como en la sección 10.7, y se para si se negó | Alguien con root leyendo los secretos de todos los procesos: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
+| «… pidió la memoria del núcleo por /proc/kcore», «… memoria del núcleo desde un programa BPF…» o «… abrió … de swap para leer» (crítico desde una sesión que no administra; alto o crítico desde un servicio; informativo desde la sesión de un administrador, medio si se negó por falta de ventana) (desde 0.1.2) | Se niega como en la sección 10.7, y se para si se negó (la sesión de un administrador, nunca) | Alguien con root leyendo los secretos de todos los procesos: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>`; en tu sesión, con la autoprotección puesta: `sudo arx protect modules unlock --minutes 10` y repítelo |
 | «… abrió para escribir un disco montado», «… cambió las particiones de un disco montado con BLKPG» o «… abrió para escribir el dispositivo de paso directo de un disco montado» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; bajo para las herramientas de discos y las transacciones de paquetes) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal. Con `kernel.strict: true` el núcleo lo niega antes del primer byte a una sesión que no administra | Un borrador: guarda la evidencia y reconstruye. grub-install desde una actualización o un administrador ampliando un disco: nada parado |
 | «… borró N ficheros en M directorios en 20 s escribiendo poco o nada» o «… machacó ficheros del sistema con datos al azar o ceros, o los vació» (crítico; alto desde root o un servicio; medio desde una cuenta aún sin comprobar; informativo desde la sesión de un administrador) (desde 0.1.2) | Crítico: lo congeló, con lo que lanzó y su scope, también sin `--enforce`. Eso es una sesión que no administra, o root o un servicio cuando algo más lo respalda: un cebo tocado, un programa desde /tmp, /dev/shm o que cualquiera puede cambiar, o ficheros del sistema destruidos a la vez (un programa de ningún paquete solo cuenta en la sesión de una cuenta normal: restic o rclone lanzados por root, no). Root o un servicio solos (rsnapshot, `doveadm expunge`, la purga de Puppet): solo aviso. Se cuenta por proceso y también por sesión, persona y cuenta (`xargs -n39 rm` no se escapa). Borrar tu propio proyecto con `rm -rf` no cuenta, ni las carpetas compartidas (Samba, NFS, escribibles por el grupo), ni los objetos de git bajo /etc (etckeeper), las llaves de LUKS o las credenciales de systemd | Un borrador: recupera de la copia. Una herramienta de copias podando su repositorio: `sudo arx accept <id>` (acepta ese programa en esa carpeta, nunca `rm` o `find` en general) |
 | «… paró o desactivó N servicios en un minuto» (alto) (desde 0.1.2) | Avisó, con el script que lo hizo (un patrón como `'*.service'` cuenta lo que alcanza; `isolate rescue.target` o `emergency` cuentan como pararlo todo; pasar por `service`, `xargs` o `bash -c` no lo excusa) | Si no fuiste tú: así se prepara el malware para borrar o cifrar |
@@ -1832,6 +1833,11 @@ resumen:
 | «hay algo montado sobre /proc/N» (crítico) o «/proc esconde ahora los procesos de las demás cuentas» (alto) (desde 0.1.2) | Avisó | Guarda la evidencia y desmóntalo (`umount`): alguien con root está escondiendo un proceso |
 | «un programa BPF … desde una sesión de X, que no administra» (crítico si se negó) (desde 0.1.2) | El núcleo lo negó; lo que llama el programa se mira al momento | Un rootkit eBPF instalándose: trata el servidor como comprometido |
 | «… ya no es lo que instaló su paquete» (crítico) (desde 0.1.2) | Avisó (comprueba cada hora ~50 programas y bibliotecas críticos contra su paquete) | Reinstala ese paquete desde tu distribución y trata el servidor como comprometido |
+| «el núcleo impidió a … cargar un núcleo para kexec desde … sin una ventana abierta» (crítico), o «… cargar un núcleo de volcado (kdump) …» (alto) (desde 0.1.2) | El núcleo lo negó. Con kdump, el aviso dice si sigue habiendo uno de volcado cargado | Si no fuiste tú: alguien con root intentó cambiar el núcleo, trata el servidor como comprometido. Si fuiste tú, o una actualización que reinició kdump: `sudo arx protect modules unlock --minutes 10` desde esa misma sesión y repítelo; si el aviso dice que cambió la configuración o el initramfs de kdump y es tuyo, añade `--kdump` |
+| «… descargó el núcleo de volcado (kdump) desde …» o «se descargó el núcleo de volcado (kdump)» (alto; info con una ventana abierta) (desde 0.1.2) | Avisó, con quién lo descargó | Si no fuiste tú: alguien con root quitó lo que guarda el volcado de un fallo. Si fuiste tú, vuelve a cargarlo con la ventana abierta |
+| «la ventana se cerró con un núcleo para kexec aún cargado» (medio si Arx lo descargó o pediste dejarlo; alto si no pudo) (desde 0.1.2) | Lo descargó, salvo que pidieras dejarlo | Para reiniciar con él, `sudo systemctl kexec` antes de que se cierre la ventana, o ábrela con `--keep-kexec` |
+| «… hizo que el núcleo cargara X, que nunca se había cargado en este servidor» (alto si el núcleo en marcha tiene un fallo conocido en ese módulo; medio si es un protocolo poco usado; bajo lo que usan los contenedores y los túneles) (desde 0.1.2) | Avisó, con quién lo pidió, el programa y por qué vía (y a través de qué servicio, si lo pidió uno por una cuenta) | Alto: actualiza el núcleo y reinicia, y mientras tanto `sudo arx proposals`. Si es tuyo: `sudo arx accept <id>` |
+| «… pidió el módulo X, que decidiste no cargar a demanda» (alto; bajo si fue root) (desde 0.1.2) | El módulo no se cargó | Si lo necesita algo tuyo: `sudo arx undo modblock:<nombre>`. Si no, mira esa cuenta |
 | «… usa io_uring y no es de un paquete» (medio) (desde 0.1.2) | Avisó | Si es tuyo (una base de datos, un agente): `sudo arx accept <id>` |
 | «… pidió al servicio de metadatos de la nube (169.254.169.254) las credenciales de nube de la máquina» (alto; solo datos de la instancia, o un administrador: medio) | Lo apuntó como un paso de robo de credenciales en la historia de esa cuenta; con un webshell o una reverse shell en la misma historia, la cuenta se contiene. Desde una unidad de servicio o cualquier otro principal de una cuenta de sistema (un SDK, un cron de WP-CLI) es un paso débil que necesita otro grave; desde una sesión nunca se aprende en silencio. Lo que lo usó mientras la base maduraba (agentes del proveedor, servicios, imágenes) es lo normal, aprendido por quién y qué: leer el id de la instancia no autoriza a pedir credenciales | Si no es tuyo: rota las credenciales de ese rol y busca cómo entró. Si es tuyo: `sudo arx accept <id>` |
 | «Esta instancia contesta a peticiones de metadatos sin token de sesión (IMDSv1)» (medio) | Nada: es un ajuste de la instancia en la nube. Solo se dice si contesta AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack o Linode contestan sin token por diseño | Exige IMDSv2 con la orden `aws ec2 modify-instance-metadata-options` del aviso |
@@ -2632,10 +2638,13 @@ Con el LSM bpf y `kernel.guard: enforce`, el propio núcleo niega además, en la
 | Ejecutar un fichero sin nombre (memfd, `O_TMPFILE`, un borrado de /dev/shm), también con `ld.so /proc/self/fd/N`, y escribir la propia `/proc/self/mem` | **Negado** y parado | **Negado** y parado | Apuntado |
 | Un programa set-uid de root que corre para otra cuenta y carga código que puede escribir alguien que no es root (PwnKit, Looney Tunables, `sudo --chroot`) | **Negado** | **Negado** | **Negado** |
 | Una credencial de root que no dio ningún camino legítimo (DirtyCred, el `commit_creds` de un exploit) | **Negado** y parado | **Negado** (a sshd, systemd y journald no se les para nunca) | **Negado** |
-| `/proc/kcore`; BPF que escribe en otro proceso | **Negado** | **Negado** | Apuntado |
-| `/dev/mem`, `/dev/port` | **Negado** | Apuntado (negado si el núcleo no tiene `STRICT_DEVMEM`) | Apuntado |
-| Cargar BPF que lee la memoria del núcleo; leer el swap | **Negado** | **Negado** si su programa lo puede escribir alguien que no es root o vive en memoria o en un tmpfs; si no, apuntado, y negado en el host con `--enforce` y la base madura salvo lo aprendido o aceptado | Apuntado |
-| MSR, puertos de E/S, PCI, hibernar, kexec (lo que negaría el lockdown del núcleo) | Apuntado | Apuntado | Apuntado |
+| `/proc/kcore` | **Negado** | **Negado** | Con la autoprotección puesta, **negado** sin una ventana abierta; si no, apuntado |
+| BPF que escribe en otro proceso | **Negado** | **Negado** | Apuntado |
+| `/dev/mem`, `/dev/port` | **Negado** | Apuntado (negado si el núcleo no tiene `STRICT_DEVMEM`) | Con la autoprotección puesta, **negado** sin una ventana abierta; si no, apuntado |
+| Cargar BPF que lee la memoria del núcleo; leer el swap | **Negado** | **Negado** si su programa lo puede escribir alguien que no es root o vive en memoria o en un tmpfs; si no, apuntado, y negado en el host con `--enforce` y la base madura salvo lo aprendido o aceptado | Con la autoprotección puesta, el BPF **negado** sin una ventana abierta; si no, y el swap, apuntado |
+| Cargar un núcleo para kexec, o uno de volcado que no sea el del kdump de tu distribución, con la autoprotección puesta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta (`arx protect modules unlock`) |
+| Hibernar | Con la autoprotección puesta, **negado** sin una ventana abierta; si no, apuntado | Igual | Igual |
+| MSR, puertos de E/S, PCI (lo que negaría el lockdown del núcleo) | Apuntado | Apuntado | Apuntado |
 
 Los runtimes de contenedores siguen funcionando: runc ejecuta desde memoria una copia sellada de sí mismo, y esa copia
 pasa solo cuando Arx la ha verificado como runtime; un runtime en otro sitio (k3s, rke2, un snap, /opt) se encuentra
@@ -3068,6 +3077,28 @@ cómo deshacerla:
 El cambio que hace en la línea de arranque no es un aviso de integridad, una sola vez: el cambio exacto de cada fichero
 al aplicarla o deshacerla, y el `/proc/cmdline` nuevo en el arranque siguiente. Cualquier otro cambio en esas mismas
 líneas, o el mismo más adelante, sí.
+
+**Módulos que se cargan a demanda (0.1.2).** Abrir un socket de una familia poco usada o pedir un algoritmo hace que el
+núcleo cargue el módulo que lo atiende, lo pida quien lo pida. Cuando el núcleo EN MARCHA tiene un fallo conocido que se
+alcanza por uno de esos módulos, aún sin arreglar en él, y este servidor no usa el módulo, Arx propone
+`modblock:<nombre>`:
+
+- **Cómo lo sabe:** por la versión que dice el propio núcleo en marcha, comparada con la que arregló ese fallo en TU
+  distribución, con sus parches retroportados (Debian por rama del núcleo, Ubuntu por núcleo base y variante, RHEL,
+  Rocky Linux y AlmaLinux por versión menor). Propone cuando conoce la versión que lo arregla en tu distribución y el
+  núcleo en marcha no la lleva.
+- **Qué cambia:** un fichero propio de Arx, `/etc/modprobe.d/arx-modblock.conf`, le dice a modprobe que no cargue esos
+  módulos. Vale desde ese momento. La propuesta los enumera, dice qué deja de funcionar (los túneles IPsec, por
+  ejemplo) y por qué no se puede aplicar si algo de aquí los usa: cargados ahora, cargados antes en este servidor, un
+  programa instalado que los necesita (también las VPN de NetworkManager), un disco de BitLocker o de TrueCrypt, o el
+  modo FIPS.
+- **Cómo se deshace:** `sudo arx undo modblock:<nombre>`. El arreglo de verdad es la actualización del núcleo de tu
+  distribución y reiniciar: cuando el núcleo en marcha ya lo lleva, `arx proposals` dice que el bloqueo no hace falta.
+
+La puntuación de endurecimiento lo cuenta («ningún fallo conocido del núcleo al alcance de cualquier cuenta»). Y con el
+LSM bpf, si una cuenta que no es root hace que el núcleo cargue un módulo que nunca se había cargado en este servidor, el
+aviso dice quién, con qué programa y por qué vía. Si lo pidió un servicio por lo que alguien hizo con él (una VPN de
+NetworkManager, un disco de udisks, una máquina de libvirt), dice «vía» ese servicio y cómo ver quién fue.
 
 **Landlock (0.1.2).** Para cada servicio que escucha en la red y que Arx ha observado lo bastante, Arx propone
 `landlock:<unidad>`: el kernel confina ese servicio a lo que se le vio hacer (ejecutar solo sus programas, escribir
@@ -3784,7 +3815,9 @@ Un rootkit de núcleo entra como módulo (Diamorphine, Reptile, Singularity) o c
 
 ```bash
 sudo arx protect modules                       # qué hay: solo firmados, el guardián, una ventana abierta
-sudo arx protect modules unlock --minutes 10   # una sesión puede cargar módulos (firmados) un rato (pide tu cuenta)
+sudo arx protect modules unlock --minutes 10   # tu sesión puede cargar módulos (firmados) un rato (pide tu cuenta)
+sudo arx protect modules unlock --kdump        # además, da por buenos los ficheros de kdump como están ahora
+sudo arx protect modules unlock --keep-kexec   # además, el núcleo para kexec que cargues se queda al cerrarse la ventana
 sudo arx protect modules lock                  # cerrar la ventana ya
 sudo arx protect modules signed on|auto|off    # «solo firmados»: ya, lo decide Arx (por defecto) o nunca (cuenta)
 sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (observe y off piden tu cuenta)
@@ -3800,9 +3833,40 @@ sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (o
 2. **La regla de la sesión (LSM bpf).** Dos programas del núcleo anotan cada carga de un módulo o de un núcleo para
    kexec: quién, con qué cuenta, desde dónde y qué se decidió. Desde una sesión interactiva (una shell, `sudo` dentro de
    ella) se niega salvo que abras una ventana con tu cuenta; un servicio (dockerd), las cargas que pide el propio
-   núcleo y el arranque no se tocan. Editar la configuración para aflojarlo no cambia nada sin una cuenta.
+   núcleo y el arranque no se tocan. Editar la configuración para aflojarlo no cambia nada sin una cuenta. La ventana
+   vale para la sesión que la abre, y para ninguna otra: ábrela desde la misma terminal en la que vas a cargar.
+
+   **Un núcleo para kexec pide la ventana a todos (0.1.2).** Con la autoprotección puesta, cargarlo se niega igual a una
+   sesión, a un servicio, a una unidad de systemd-run o a un contenedor, con un aviso crítico que dice quién, desde
+   dónde y cómo se hace. Para reiniciar por kexec: `sudo arx protect modules unlock --minutes 10` y después
+   `sudo systemctl kexec`. Un reinicio normal y `systemctl soft-reboot` no piden nada. Si al cerrarse la ventana queda
+   cargado un núcleo para kexec que no estaba antes, Arx lo descarga y te lo dice; con `--keep-kexec` lo deja.
+
+   **El kdump de tu distribución sigue funcionando.** Arx reconoce al arrancar el núcleo de volcado que carga su
+   servicio: por el programa, la unidad y el núcleo de sus paquetes, y por el initramfs que generó su propia
+   herramienta. Lo deja cargar y lo anota con la unidad, el programa y los ficheros. En el mismo arranque puede cargar
+   otra vez ese mismo, si reinicias su servicio, y el que traiga una actualización de sus paquetes: Arx comprueba la
+   firma de la distribución y, si hace falta, reinicia él el servicio. También lo reinicia si kdump arrancó antes de que
+   Arx pudiera comprobar lo que carga. Para cargar uno distinto, abre la ventana y después `sudo systemctl restart
+   kdump` (familia RHEL) o `kdump-tools` (Debian, Ubuntu). Si cambiaste su configuración, generaste tú el initramfs
+   fuera de una ventana, o usas un kexec o un núcleo que no firma tu distribución, dalos por buenos al abrirla: `sudo
+   arx protect modules unlock --kdump`. Si no lo deja cargar, el aviso dice por qué, y `sudo arx protect modules` dice
+   en qué estado está.
+
+   **Leer la memoria del núcleo desde una sesión también pide la ventana (0.1.2).** Esa memoria guarda los secretos de
+   todo lo que corre. Con la autoprotección puesta, `/proc/kcore`, `/dev/mem` y los programas BPF que la leen (bpftrace,
+   las herramientas de bcc, trace-cmd, `perf probe`, drgn, crash) se niegan a cualquier sesión, la de un administrador
+   incluida, hasta que abras la ventana desde esa sesión: `sudo arx protect modules unlock --minutes 10`, y repite la
+   orden. El aviso lo dice con la orden exacta. Los programas de red (XDP, tc, cgroup) que no leen la memoria del núcleo no piden
+   nada, y los servicios (Falco, Cilium, Docker, systemd) siguen como estaban. **Hibernar** deja esa memoria en el
+   disco: con la autoprotección puesta también pide una ventana abierta, la abra quien la abra (`sudo arx protect
+   modules unlock --minutes 10` y después `sudo systemctl hibernate`), y al despertar Arx la cierra.
+
+   En Linux 6.3 o posterior, `arx proposals` ofrece además `sysctl:kernel.kexec_load_limit_reboot`: ningún reinicio por
+   kexec hasta el próximo arranque, donde nada lo usa.
 3. **Los programas de Arx no se pueden tomar.** Un tercer programa niega a todo lo que no es Arx un descriptor de los
-   programas, mapas o enlaces BPF de Arx por su id, el paso que haría falta para soltarlos o vaciar sus mapas.
+   programas, mapas o enlaces BPF de Arx por su id, el paso que haría falta para soltarlos o vaciar sus mapas. El núcleo
+   contesta que no existen, así que `bpftool prog list` los salta y enseña todos los demás; queda apuntado como información.
 
 Medido en Debian 13 y Rocky 9: el `modprobe` de una sesión, negado; el de un servicio y el del propio núcleo,
 permitidos; la ventana y el modo de solo observar, como se dice; otro proceso pidiendo los ids de Arx, negado. Con «solo

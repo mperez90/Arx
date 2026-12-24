@@ -1395,11 +1395,12 @@ class ModuleGuardWhileArxCreates(unittest.TestCase):
         vm.put(attr, 4, mid)
         code = modguard.bpf_program(self.OFF, self.MAPS["ids"], self.MAPS["procs"], self.MAPS["denied"],
                                     hold_fd=self.MAPS["hold"], task_btf=task_btf)
-        return "allow" if vm.run(code, ctx) == 0 else "deny", tables
+        got = vm.run(code, ctx) & 0xFFFFFFFF
+        return {0: "allow", -bpflsm.EPERM & 0xFFFFFFFF: "deny", -2 & 0xFFFFFFFF: "exit -2"}[got], tables
 
     def test_as_always_without_the_hold(self):
         self.assertEqual(self.run_prog(self.OTHER, 77)[0], "allow")                  # un mapa que no es de Arx
-        self.assertEqual(self.run_prog(self.OTHER, 77, arx_ids=(77,))[0], "deny")     # uno de Arx
+        self.assertEqual(self.run_prog(self.OTHER, 77, arx_ids=(77,))[0], "exit -2")  # uno de Arx: ENOENT
         self.assertEqual(self.run_prog(self.ARX, 77, arx_ids=(77,))[0], "allow")
 
     def test_arx_is_its_number_and_its_start(self):
@@ -1408,7 +1409,7 @@ class ModuleGuardWhileArxCreates(unittest.TestCase):
             for held, ids in ((False, (77,)), (True, ())):
                 self.assertEqual(self.run_prog(self.ARX, 77, held=held, arx_ids=ids, task_btf=task_btf)[0], "allow")
                 got, tables = self.run_prog(self.ARX, 77, held=held, arx_ids=ids, born=self.BORN + 1, task_btf=task_btf)
-                self.assertEqual(got, "deny")
+                self.assertEqual(got, "deny" if held else "exit -2")
                 self.assertIn(struct.pack("<I", self.ARX), tables["hold" if held else "denied"])
 
     def test_while_arx_creates_no_map_by_id_for_outsiders(self):

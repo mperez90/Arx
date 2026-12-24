@@ -143,7 +143,7 @@ class _MG:
 
 
 def _state(enforce, flags):
-    return struct.pack("<QQQQ", 0, int(enforce), 5, flags)
+    return struct.pack("<QQQQQ", 0, int(enforce), 5, flags, 0)
 
 
 class TheModuleGuardIsWhatTheKernelHas(unittest.TestCase):
@@ -151,6 +151,7 @@ class TheModuleGuardIsWhatTheKernelHas(unittest.TestCase):
         def elem(cmd, fd, key, val):
             if isinstance(raw, Exception):
                 raise raw
+            self.assertEqual(len(val), modguard.STATE_VALUE)       # el núcleo escribe el valor entero del mapa
             return raw
         with mock.patch.object(modguard.b, "_elem", elem):
             return modguard.ModGuard.enforced_in_kernel(_MG(raw))
