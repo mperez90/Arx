@@ -68,6 +68,10 @@ _open_lock = threading.Lock()
 SO_PEERCRED_LINUX = 17
 POLLRDHUP = 0x2000
 QUEUE_WAIT_S, QUEUE_STEP_S = 0.05, 0.001     # lo que se espera a que la cola de accept quede vacía
+# (pid, cuándo nació) de los procesos a los que no se les coge nada más → el descriptor suyo que se dejó abierto, o el hilo
+# que lo está cerrando (_let_go); y hasta cuántos
+_apart: dict = {}
+APART_MAX, SHUT_S = 32, 0.5
 
 
 def _syscall():
@@ -154,6 +158,67 @@ def _getfd(pidfd: int, fd: int) -> int:
         e = ctypes.get_errno()
         raise OSError(e, os.strerror(e))
     return int(r)
+
+
+def _is_socket(fd: int) -> bool:
+    """¿Es un socket este descriptor de Arx? Por el nombre que le da el núcleo (el de un fichero es su ruta, y empieza por
+    «/»): no se pregunta a quien lo sirva, como haría fstat."""
+    return (_readlink_fd("self", fd) or "").startswith("socket:[")
+
+
+def _born(pid: int) -> str | None:
+    """Cuándo nació ese proceso: su número puede ser luego de otro."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
+            return f.read().rpartition(")")[2].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _set_apart(who: tuple) -> str | None:
+    """Por qué no se mira a ese proceso (_let_go), o None. Por un cierre que tardaba, hasta que acabe."""
+    for k, left in list(_apart.items()):
+        if isinstance(left, threading.Thread) and not left.is_alive():
+            _apart.pop(k, None)
+    if who in _apart:
+        return "unverifiable: pidfd_getfd: another file where its socket was"
+    return "unverifiable: pidfd_getfd: too many files where sockets were" if len(_apart) >= APART_MAX else None
+
+
+def _take(pidfd: int, who: tuple, n: int) -> int | None:
+    """El descriptor `n` del proceso, si es un socket. El proceso cambia lo que tiene en ese número cuando quiere: si al
+    cogerlo es otra cosa, se suelta sin mirarla y None."""
+    if who in _apart:
+        return None
+    d = _getfd(pidfd, n)
+    if _is_socket(d):
+        return d
+    _let_go(d, who)
+    return None
+
+
+def _let_go(d: int, who: tuple) -> None:
+    """Suelta un descriptor que no era el que se buscaba. Cerrarlo tarda lo que diga quien lo preparó (un socket con
+    SO_LINGER): lo hace otro hilo, y mientras siga en ello a ese proceso no se le coge nada más. El de un FUSE que no es de
+    fiar se queda abierto: cerrarlo es una petición a su programa, sin plazo; y a ese proceso no se le vuelve a mirar."""
+    from arx.modules import fusefence
+    if not _is_socket(d) and fusefence.fd_risky(d, who[0]):
+        _apart[who] = d
+        return
+    t = threading.Thread(target=_shut, args=(d,), name="arx-peerid-close", daemon=True)
+    try:
+        t.start()
+    except RuntimeError:                  # sin sitio para otro hilo
+        _apart[who] = d
+        return
+    t.join(SHUT_S)
+    if t.is_alive():
+        _apart[who] = t
+
+
+def _shut(d: int) -> None:
+    with contextlib.suppress(OSError):    # cerrado queda, aunque diga que algo no se llegó a escribir
+        os.close(d)
 
 
 def cookie(fd: int) -> int | None:
@@ -275,6 +340,9 @@ def holds(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
     pid = pidfd_pid(pidfd)
     if pid is None or not alive(pidfd):
         return "gone"
+    who = (pid, _born(pid))
+    if why := _set_apart(who):
+        return why
     try:
         st = os.fstat(conn.fileno())
     except OSError:
@@ -289,7 +357,7 @@ def holds(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
     numbers = cands if cands is not None else range(MAX_SCAN_FDS)
     for n in numbers:
         try:
-            d = _getfd(pidfd, n)
+            d = _take(pidfd, who, n)
         except OSError as e:
             if e.errno == errno.EBADF:
                 continue
@@ -301,23 +369,30 @@ def holds(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
             if e.errno == errno.ESRCH:
                 return "gone"
             continue
+        if d is None:
+            continue
+        found = False
         try:
             try:
                 dst = os.fstat(d)
             except OSError:
                 continue
-            if not stat.S_ISSOCK(dst.st_mode) or dst.st_ino != theirs:
+            if dst.st_ino != theirs:
                 continue
             ck = cookie(d)
             if ck is None or diag_peer(theirs, ck) != mine:
                 continue
+            found = True
             if cloexec and _cloexec(pid, n) is not True:
                 return "not close-on-exec"
             if pidfd_pid(pidfd) != pid or not alive(pidfd):
                 return "gone"
             return None
         finally:
-            os.close(d)
+            if found:
+                os.close(d)
+            else:
+                _let_go(d, who)
     return "does not hold it"
 
 
@@ -477,6 +552,9 @@ def holds_by_name(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
     pid = pidfd_pid(pidfd)
     if pid is None or not alive(pidfd):
         return "gone"
+    who = (pid, _born(pid))
+    if why := _set_apart(who):
+        return why
     try:
         me = conn.getsockname()
         kind = conn.getsockopt(socket.SOL_SOCKET, SO_TYPE)
@@ -491,7 +569,7 @@ def holds_by_name(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
     numbers = cands if cands is not None else range(MAX_SCAN_FDS)
     for n in numbers:
         try:
-            d = _getfd(pidfd, n)
+            d = _take(pidfd, who, n)
         except OSError as e:
             if e.errno == errno.EBADF:
                 continue
@@ -502,10 +580,16 @@ def holds_by_name(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
             if e.errno == errno.ESRCH:
                 return "gone"
             continue
+        if d is None:
+            continue
+        got = False
         try:
             got = _named_peer(conn, d, me, kind, srv)
         finally:
-            os.close(d)
+            if got:
+                os.close(d)
+            else:
+                _let_go(d, who)
         if not got:
             continue                      # no es candidato, o es otra conexión suya al gate
         if cloexec and _cloexec(pid, n) is not True:
