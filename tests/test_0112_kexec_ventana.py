@@ -289,6 +289,17 @@ class CrashKernel(unittest.TestCase):
             self.assertEqual(decide(state=state(kdump=0), kdump=checked(window=1), **kw), (False, "verified", "kdump"))
             self.assertEqual(decide(**OPEN, **kw, **SESSION), (False, "window", "kdump"))      # quien abrió la ventana
 
+    def test_while_the_server_starts(self):
+        """Antes de poder reconocer al kdump: el de volcado, de un servicio. Uno de kexec, la ventana, como siempre."""
+        boot = {"state": state(kdump=1, flags=m.BPF_F_ENFORCE | m.BPF_F_KEXEC | m.BPF_F_KBOOT)}
+        for kw in CALLS:
+            self.assertEqual(decide(**boot, **kw), (False, "allowed", "kdump"))
+            self.assertEqual(decide(**boot, **{**kw, "flags": 0}), (True, "denied", "kexec"))
+            for who in (SESSION, {"loginuid": 1000}, {"cg": USER_CG}):
+                self.assertEqual(decide(**boot, **kw, **who), (True, "denied", "kdump"))
+        self.assertEqual(decide(m.READING_KEXEC_INITRAMFS, **boot), (True, "denied", "kexec"))
+        self.assertEqual(decide(off={**OFF, "kexec": None}, **boot), (True, "denied", "kexec"))     # no se sabe cuál es
+
     def test_the_files_the_kernel_reads_are_the_checked_ones(self):
         kw = {**CALLS[0], "state": state(kdump=1), "kdump": checked()}
         initrd = m.READING_KEXEC_INITRAMFS
@@ -408,9 +419,12 @@ class Keeper(unittest.TestCase):
         self.assertTrue(self.sync(True)[1].kwargs["kexec"])
         self.assertFalse(self.sync(False)[1].kwargs["kexec"])
 
-    def test_not_until_kdump_can_be_recognized(self):
-        with mock.patch.object(selfprotect.Keeper, "_kexec_ready", lambda self: False):
-            self.assertFalse(self.sync(True)[1].kwargs["kexec"])
+    def test_the_crash_kernel_waits_until_kdump_can_be_recognized(self):
+        for ready in (False, True):
+            with mock.patch.object(selfprotect.Keeper, "_kexec_ready", lambda self, ready=ready: ready):
+                got = self.sync(True)[1].kwargs
+                self.assertEqual((got["kexec"], got["boot"]), (True, not ready))
+                self.assertFalse(self.sync(False)[1].kwargs["boot"])
 
     def test_editing_the_configuration_does_not_loosen_it(self):
         """Los programas de la autoprotección siguen puestos hasta que una cuenta la apaga: kexec, igual."""
@@ -438,6 +452,15 @@ class Keeper(unittest.TestCase):
         key = struct.pack("<II", 1000, 7)
         self.assertEqual([c.args for c in up.call_args_list if c.args[0] == WIN], [(WIN, key, struct.pack("<Q", 5))])
         gone.assert_called_once_with(WIN, key)
+
+    def test_the_state_while_the_server_starts(self):
+        boot = m.BPF_F_ENFORCE | m.BPF_F_KEXEC | m.BPF_F_KBOOT
+        for enforce, kexec, flags in ((True, True, boot), (True, False, m.BPF_F_ENFORCE), (False, True, 0)):
+            g = m.ModGuard.__new__(m.ModGuard)
+            g.state_fd, g.win_fd, g.windows = STATE, WIN, {}
+            with mock.patch.object(b, "map_update") as up:
+                g.set(enforce, USER_CG, 0, now=1.0, kexec=kexec, boot=True)
+            self.assertEqual(struct.unpack_from("<Q", up.call_args.args[2], 24)[0], flags)
 
     def test_a_window_without_a_session_lets_nobody_load(self):
         g = m.ModGuard.__new__(m.ModGuard)
@@ -493,6 +516,26 @@ class Told(unittest.TestCase):
                 mock.patch.object(m, "unit_of", lambda cg: "kexec-load.service" if cg == 555 and not ended else ""):
             a, = g.attempts()
         return a, (m.findings([{"action": "kernel_code", **a}]) or [None])[0]
+
+    def test_a_crash_kernel_while_the_server_starts(self):
+        """La unidad de kdump: información. Otro servicio: se avisa, y se dice por qué pasó."""
+        g = m.ModGuard.__new__(m.ModGuard)
+        g.bpf_loads, g.requests_on, g.log_fd, g.denied_fd, g.seen_denied, g.off = False, False, LOG, 0, {}, OFF
+        g.unlock_until_ns, g.bpf_flags = 0, m.BPF_F_ENFORCE | m.BPF_F_KEXEC | m.BPF_F_KBOOT
+        for unit, sev in (("kdump-tools.service", "info"), ("otra.service", "high")):
+            k = Run(state=state(flags=g.bpf_flags), flags=m.KEXEC_FILE_ON_CRASH, unit=unit).reading(KERNEL)
+            k.ask(m.READING_KEXEC_IMAGE, 1).run(m.load_program("read", OFF, STATE, LOG, WIN, KDUMP, EXES))
+            with mock.patch.object(b, "map_items", lambda fd, *a, **kw: dict(k.tables[LOG])), \
+                    mock.patch.object(b, "map_delete", lambda *a: None), \
+                    mock.patch.object(b, "drain_counts", lambda *a: {}), \
+                    mock.patch.object(m, "session_uid", lambda cg: None), \
+                    mock.patch.object(m, "unit_of", lambda cg, unit=unit: unit):
+                a, = g.attempts()
+            f, = m.findings([{"action": "kernel_code", **a}])
+            self.assertEqual((a["decision"], a["boot"], f["sev"]), ("allowed", True, sev))
+            self.assertIn("estaba arrancando", f["why"])
+        f, = m.findings([{"action": "kernel_code", **{**a, "boot": False}}])
+        self.assertIn("arx protect on", f["why"])
 
     def test_a_service_that_ended_keeps_its_name(self):
         """El que carga y acaba antes de que el gate lo lea (modprobe@.service, en cada arranque): el núcleo apuntó su

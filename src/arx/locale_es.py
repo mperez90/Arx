@@ -3610,6 +3610,10 @@ ES = {
         "kexec cambia el núcleo en marcha por otro sin pasar por el firmware. Si quieres reiniciar así:  arx protect "
         "modules unlock --minutes 10  y después systemctl kexec; un reinicio normal no pide nada",
     "{who} loaded {what} from {unit}": "{who} cargó {what} desde {unit}",
+    "the crash kernel is what runs if the server panics; the server was starting, before Arx could check its kdump. From "
+    "then on another service needs a window to load one":
+        "el kernel de volcado es el que corre si el servidor falla; el servidor estaba arrancando, antes de que Arx pudiera "
+        "comprobar su kdump. Desde entonces, otro servicio necesita una ventana para cargar uno",
     "kexec swaps the running kernel for another one without going through the firmware; with self-protection on it needs "
     "a window:  arx protect on":
         "kexec cambia el núcleo en marcha por otro sin pasar por el firmware; con la autoprotección puesta pide una "
