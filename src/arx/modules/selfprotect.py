@@ -7132,6 +7132,7 @@ class Keeper:
             self._revive_followup(now)
             if dead is None:
                 self._stale_planned_stop()
+                self._lapsed_hand_back()
             return
         since = self.__dict__.setdefault("_tx_dead_since", now)
         if now - since >= TX_DEAD_S:
@@ -7158,13 +7159,29 @@ class Keeper:
             from arx.modules import service
             started += self._start_units([service.SCRUB_UNIT], "replace")
         by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
-        self._event("self_package_tx_dead", what=what, to=p.get("to"), account=p.get("by"), via=by.get("via"),
-                    via_pid=by.get("via_pid"), started=started, down=down)
+        # dicho cuando el guardián que vuelve ya lo lee (lo de antes de que arrancara no lo ve): _revive_followup
+        self.__dict__["_tx_dead_ev"] = dict(what=what, to=p.get("to"), account=p.get("by"), via=by.get("via"),
+                                            via_pid=by.get("via_pid"), started=started, down=down)
         print(tr("▸ gate: the package transaction that used the permit of {a} to {what} died before it finished "
                  "({tool}, pid {pid}); what it stopped starts again: {units}", a=p.get("by") or "?",
                  what=tr("remove Arx") if what == "remove" else tr("go back to Arx {to}", to=p.get("to") or "?"),
                  tool=by.get("via") or "?", pid=by.get("via_pid") or "?", units=", ".join(down) or "—"), flush=True)
-        self.__dict__["_revive_at"] = ((time.monotonic() if now is None else now) + REVIVE_CHECK_S, what, p.get("to"))
+        at = time.monotonic() if now is None else now
+        self.__dict__["_revive_at"] = (at + REVIVE_CHECK_S, what, p.get("to"), at + REVIVE_SAY_S)
+        self._persist_auth()
+
+    def _lapsed_hand_back(self) -> None:
+        """Un permiso de bajada que devolvió los secretos de los códigos y caducó: nadie bajó de versión con él (o la
+        transacción ya acabó). Lo devuelto sale de secrets.json ya, en la unidad de un solo uso (el gate no escribe
+        /etc/arx), sin esperar a que el guardián lo vea."""
+        p = self.permits.get("downgrade")
+        if not isinstance(p, dict) or not p.get("totp_back") or obstime.alive(p, ttl_max=PERMIT_TTL_S):
+            return
+        if p.get("used_at") and not _bound_dead(p) and isinstance((p.get("used_by") or {}).get("via_pid"), int):
+            return                                        # su transacción sigue: la acaba ella
+        from arx.modules import service
+        self.permits.pop("downgrade", None)
+        self._start_units([service.SCRUB_UNIT], "replace")
         self._persist_auth()
 
     def _stale_planned_stop(self) -> None:
@@ -7183,10 +7200,19 @@ class Keeper:
         """Tras _package_tx_dead: si el guardián no quedó en marcha (el código del disco, a medias), se dice en crítico
         una vez, con la orden exacta. El gate sigue."""
         r = self.__dict__.get("_revive_at")
-        if not r or now < r[0]:
+        if not r:
+            return
+        state = _systemd_show("arx.service", ("ActiveState",)).get("ActiveState") or ""
+        ev = self.__dict__.get("_tx_dead_ev")
+        if ev is not None and (state == "active" and now >= r[3] or now >= r[0]):
+            self.__dict__.pop("_tx_dead_ev", None)
+            self._event("self_package_tx_dead", **ev)
+            if package_half_installed():
+                # dpkg lo deja a medio instalar: nada más se instala hasta volver a instalar este, con permiso
+                self._event("self_package_half", cmd=repair_command())
+        if now < r[0]:
             return
         self.__dict__.pop("_revive_at", None)
-        state = _systemd_show("arx.service", ("ActiveState",)).get("ActiveState") or ""
         if state == "active":
             return
         cmd = repair_command()
@@ -15407,6 +15433,26 @@ def _pkg_version(v: str) -> str:
     return re.sub(r"(\d)(rc|a|b)(\d+)$", r"\1~\2\3", str(v))
 
 
+DPKG_STATUS = "/var/lib/dpkg/status"
+REVIVE_SAY_S = 15.0        # lo que se espera a que el guardián vuelto a arrancar lea lo que dice el gate
+
+
+def package_half_installed(status: str = DPKG_STATUS) -> bool:
+    """¿Deja dpkg el paquete de Arx a medio instalar (reinstreq, half-installed, half-configured)? Así lo deja una
+    transacción muerta a mitad: apt no instala nada más hasta que se vuelve a instalar ese mismo paquete."""
+    try:
+        with open(status, encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read()
+    except OSError:
+        return False
+    for block in text.split("\n\n"):
+        lines = block.split("\n")
+        if "Package: arx" in lines:
+            st = next((ln for ln in lines if ln.startswith("Status:")), "")
+            return any(w in st.split() for w in ("reinstreq", "half-installed", "half-configured", "unpacked"))
+    return False
+
+
 def repair_command(version: str | None = None) -> str:
     """La orden que vuelve a dejar instalado el Arx de ahora tras una transacción del paquete muerta a medias (dpkg la deja
     «a medio instalar» y solo la arregla volver a instalar ese mismo paquete, con el permiso de una cuenta)."""
@@ -16324,6 +16370,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("dpkg and rpm do not do that; someone may be trying to make Arx's gate give the "
                                   "permit up in the middle of the transaction"),
                         "fp_key": f"self_tamper|pkg_locks|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_package_half":   # corte 1: dpkg deja el paquete a medio instalar
+            out.append({"sev": "high", "kind": "self_permit",
+                        "detail": tr("the package of Arx is half installed after a package transaction died: the package "
+                                     "manager installs nothing else until it is installed again"),
+                        "why": tr("install it again (with the permit of an account):  {cmd}", cmd=e.get("cmd") or
+                                  repair_command()),
+                        "fp_key": f"self_permit|half|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_package_tx_broken":   # B1 (corte 1): el código del disco, a medias
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("Arx's guardian did not start again after the package transaction died ({state}):"

@@ -3228,8 +3228,9 @@ class Creds(tuple):
         return self
 
 
-def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds | None:
-    """Como `authorize`, pero devuelve además lo que hay que pasarle al gate (`.gate`). None si no se autoriza."""
+def authorize_creds(perm: str, action: str, ask=None, ask_secret=None, on_name=None) -> Creds | None:
+    """Como `authorize`, pero devuelve además lo que hay que pasarle al gate (`.gate`). None si no se autoriza.
+    `on_name(cuenta)`: lo que se dice en cuanto se sabe quién firma, antes de pedirle nada más."""
     import os
     ask = ask or _input
     ask_secret = ask_secret or config.read_word
@@ -3242,6 +3243,8 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds 
         return Creds(who, None, None, {"grant": _PRE[-1][1]}) if who else None
     if state == "rules":
         name = os.environ.get("ARX_ACCOUNT") or ask(tr("Arx account: ")).strip()
+        if on_name is not None:
+            on_name(name)
         why, r = _gate_auth(name, perm, action, ask, ask_secret)
         if why:
             print("⛔ " + why)

@@ -134,7 +134,21 @@ def check_version(c: dict) -> dict:
     if (major, minor) < (3, 10):
         return _check("version", WARN, detail + tr(" · Python older than 3.10 is not supported"),
                       tr("install Python 3.10 or newer"))
+    pkg = check_package(c)
+    if pkg["status"] != OK:   # corte 1: el paquete a medio instalar, con la orden exacta
+        return _check("version", FAIL, detail + " · " + pkg["detail"], pkg["fix"])
     return _check("version", OK, detail)
+
+
+def check_package(c: dict) -> dict:
+    """Corte 1: una transacción del paquete de Arx muerta a mitad deja a dpkg con el paquete a medio instalar, y el gestor
+    de paquetes no instala nada más hasta que se vuelve a instalar: la orden exacta."""
+    from arx.modules import selfprotect
+    if selfprotect.package_half_installed():
+        return _check("package", FAIL, tr("the package of Arx is half installed after a package transaction died: the "
+                                          "package manager installs nothing else until it is installed again"),
+                      selfprotect.repair_command())
+    return _check("package", OK, tr("the package of Arx is whole"))
 
 
 def _restart_order() -> str:
