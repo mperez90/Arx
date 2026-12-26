@@ -910,7 +910,8 @@ def pip_template(path: str, data: bytes | None = None) -> bool:
 
 def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | None = None,
           vault_read=None, skip=(), writers=None, package_wrote=None,
-          package_enabled=None, package_content=None, expected=None) -> tuple[list[dict], dict[str, dict]]:
+          package_enabled=None, package_content=None, expected=None,
+          account_template=None) -> tuple[list[dict], dict[str, dict]]:
     """(hallazgos, adopciones) del estado actual contra el sellado, fichero a fichero.
 
     `adopciones` son lo que se incorpora a la base sin alertar: piezas propias de Arx que coinciden con lo
@@ -924,7 +925,9 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
     RECORD de un virtualenv de otra cuenta) se dice en bajo.
     `expected(path, group, before, after, added, removed) -> bool` dice si el cambio es exactamente el que dejó una
     propuesta que aprobó el operador (decisión 0.1.2: `lockdown=integrity` en la línea de arranque, una sola vez); se
-    adopta sin aviso."""
+    adopta sin aviso.
+    `account_template(path, meta) -> bool` dice si un fichero de inicio que no estaba es la copia que `useradd` hace de
+    /etc/skel al crear una cuenta: se adopta (la cuenta nueva se dice por su lado)."""
     own = own or {}
     skip = set(skip)
     findings, adopt = [], {}
@@ -996,6 +999,14 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
                 pc = None
             if pc is True:
                 adopt[path] = {**a, "by_package": True}   # lo que instaló apt, dnf o pip, tal cual
+                continue
+        if b is None and a is not None and group == "user_shell_init" and account_template is not None:
+            try:
+                copied = bool(account_template(path, a))
+            except Exception:  # noqa: BLE001 - sin poder saberlo, se avisa como siempre
+                copied = False
+            if copied:
+                adopt[path] = {**a, "by_package": True}
                 continue
         f = _finding("low" if pc == "user" else change.sev, group, path, a, f"{path}: {change.summary}",
                      tr("critical file altered → possible tampering or persistence") if pc != "user" else
