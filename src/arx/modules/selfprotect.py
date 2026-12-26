@@ -5221,15 +5221,18 @@ class Keeper:
         anotado antes sigue anotado. (conjunto, None) o (None, por qué)."""
         from arx.modules import bpflsm
         unrecorded = "the set could not be recorded in the gate's sealed state"
-        name = bpflsm.new_set_name()
-        if not self._record_intent(name):
-            return None, unrecorded
         before = self.auth.get("set")
-        try:
-            with self.creating():
-                new = bpflsm.SecretGuard.create(me, name=name)
-        except OSError as e:
-            return None, f"{type(e).__name__}: {str(e)[:120]}"
+        for last in (False, True):
+            name = bpflsm.new_set_name()
+            if not self._record_intent(name):
+                return None, unrecorded
+            try:
+                with self.creating():
+                    new = bpflsm.SecretGuard.create(me, name=name)
+                break
+            except OSError as e:
+                if last or not isinstance(e, FileExistsError):      # ese nombre ya estaba: con otro, una vez
+                    return None, f"{type(e).__name__}: {str(e)[:120]}"
         if not self._record_set(new):
             with contextlib.suppress(OSError):
                 new.unpin()

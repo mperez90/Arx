@@ -452,6 +452,11 @@ class TheEpisodeMap(unittest.TestCase):
                 mock.patch("builtins.open", mock.mock_open(read_data=b"")):
             g = bpflsm.SecretGuard.create((1, 2), root=tmp, name="arx-sec-77")
             other = bpflsm.SecretGuard.create((1, 2), root=tmp)
+            before = sorted(os.listdir(tmp))
+            with mock.patch.object(bpflsm, "discard_set") as gone:
+                self.assertRaises(FileExistsError, bpflsm.SecretGuard.create, (1, 2), root=tmp, name="arx-sec-77")
+            gone.assert_not_called()                 # el que ya estaba no es suyo: no lo quita
+            self.assertEqual(sorted(os.listdir(tmp)), before)
         for made_one in (g, other):                  # lo único de verdad: el de su directorio (los demás, números)
             if made_one.dir_fd is not None:
                 self.addCleanup(os.close, made_one.dir_fd)
