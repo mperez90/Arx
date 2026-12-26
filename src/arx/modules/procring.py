@@ -30,11 +30,13 @@ import re
 import threading
 import time
 
+from arx.modules import procnames
+
 DPKG = "/usr/bin/dpkg"
 RPM = "/usr/bin/rpm"
 # W9: rpm (o dnf con librpm) escribe cada scriptlet en /var/tmp/rpm-tmp.XXXXXX y lo ejecuta con /bin/sh
 _RPM_SCRIPT = re.compile(r"^/var/tmp/rpm-tmp\.[A-Za-z0-9]{6,}$")
-_RPM_PARENT_COMMS = ("dnf", "dnf5", "yum", "dnf-automatic", "dnf-3", "microdnf", "packagekitd", "rpm")
+_RPM_PARENT_COMMS = (*procnames.RPM_FRONTENDS, "rpm")
 # Quién hace de verdad una transacción de rpm, por lo que ejecuta (el «comm» lo elige cualquiera: un script llamado
 # dnf). Los binarios propios, y dnf4/yum: un Python que corre su script de sistema.
 MANAGER_EXES = ("/usr/bin/rpm", "/usr/bin/dnf5", "/usr/libexec/packagekitd", "/usr/bin/microdnf")

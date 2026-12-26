@@ -1310,7 +1310,7 @@ def write_proxy_dropin(url: str | None) -> bool:
                 return True
             os.unlink(PROXY_DROPIN)
         else:
-            os.makedirs(os.path.dirname(PROXY_DROPIN), mode=0o755, exist_ok=True)
+            safepath.unit_folder(os.path.dirname(PROXY_DROPIN))
             if safepath.replace_file(PROXY_DROPIN, text.encode(), 0o644) != "ok":
                 return False
     except OSError:
@@ -2096,6 +2096,15 @@ def _in_package_script() -> bool:
     return bool(os.environ.get("DPKG_MAINTSCRIPT_NAME") or os.environ.get("ARX_PKG_SCRIPT"))
 
 
+def _nothing_to_hold() -> bool:
+    """¿Sin cuentas y con el guardián y el gate ya quitados? Entonces nadie puede abrir la ventana (la abre el gate) ni
+    queda nada en marcha que proteger: el paquete se puede ir."""
+    from arx import accounts
+    from arx.modules import gate, selfprotect
+    return not accounts.governed() and not any(map(os.path.lexists, (UNIT_PATH, gate.UNIT_PATH))) \
+        and all(map(selfprotect.unit_gone, ("arx.service", "arx-gate.service")))
+
+
 def _gate_holds_removal() -> bool:
     try:
         from arx.modules import upgrade_permit
@@ -2113,7 +2122,8 @@ def uninstall() -> int:
               f"sudo systemctl daemon-reload")
         return 0
     from arx.modules import selfprotect
-    if selfprotect.settings(config.load_config())["enabled"] and not selfprotect.window_open():
+    if selfprotect.settings(config.load_config())["enabled"] and not selfprotect.window_open() \
+            and not _nothing_to_hold():
         # B4: quitar Arx también pide la palabra (el prerm del paquete aborta la desinstalación con esto)
         print(tr("Arx's self-protection is on: open it first with your word (arx protect unlock, or arx protect "
                  "off), then uninstall."))
@@ -2216,7 +2226,7 @@ def uninstall() -> int:
             Path(unit).unlink()
         except OSError:
             pass
-    _seal_extra([gate.UNIT_PATH, DNSEARLY_UNIT_PATH], add=False)
+    _seal_extra([*(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH], add=False)
     for unit in selfprotect.LIMITS_UNITS.values():   # los topes que aceptó una cuenta (arx protect limits)
         try:
             os.unlink(selfprotect.dropin_limits(unit))

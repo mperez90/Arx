@@ -66,6 +66,7 @@ import time
 
 from arx import config, fswalk, obstime
 from arx.i18n import N_, tr
+from arx.modules.procnames import RPM_FRONTENDS
 from arx.redact import printable
 from arx.textio import textlines
 
@@ -103,8 +104,8 @@ GROUP_POWER = {
                   "not give the administrator's")),
 }
 POWER_GROUPS = frozenset(GROUP_POWER) | {"sudo", "wheel", "admin", "root"}
-PKG_TOOLS = frozenset({"apt", "apt-get", "aptitude", "dpkg", "dnf", "yum", "rpm", "zypper", "pacman", "snap",
-                       "flatpak", "apk", "microdnf", "tdnf", "pip", "npm", "gem"})
+PKG_TOOLS = frozenset({"apt", "apt-get", "aptitude", "dpkg", *RPM_FRONTENDS, "rpm", "zypper", "pacman", "snap",
+                       "flatpak", "apk", "tdnf", "pip", "npm", "gem"})
 SERVICE_TOOLS = frozenset({"systemctl", "service"})
 TWO_FACTOR_PAM = ("pam_google_authenticator", "pam_oath", "pam_u2f", "pam_duo", "pam_yubico", "pam_radius",
                   "pam_totp", "pam_mfa", "pam_2fa")

@@ -77,7 +77,8 @@ def mute(hours: int, now: float | None = None) -> None:
     now = time.time() if now is None else now
     from arx import obstime
     hours = max(0, min(int(hours), MUTE_MAX_H))
-    config.write_json(_mute_path(), {"at": now, "until": now + hours * 3600, "plazo": obstime.stamp(hours * 3600)})
+    config.write_json(_mute_path(), {"at": now, "until": now + hours * 3600,
+                                     **({"plazo": obstime.stamp(hours * 3600)} if hours else {})})   # con 0, ya acabó
 
 
 def muted(now: float | None = None) -> bool:

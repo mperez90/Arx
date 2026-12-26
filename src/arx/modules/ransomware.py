@@ -24,10 +24,12 @@ from __future__ import annotations
 import collections
 import ctypes
 import math
+import itertools
 import os
 import re
 import select
 import signal
+import stat
 import struct
 import threading
 import time
@@ -942,6 +944,70 @@ SLOW_MIN = 200
 SLOW_DIRS_MAX = 32
 
 
+GIT_CLEARS = {"clean", "rm"}   # las órdenes de git que borran ficheros porque alguien lo pide
+GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+GIT_PACKS_MAX = 64
+_LOOSE = re.compile(r"[0-9a-f]{38}(?:[0-9a-f]{24})?")   # SHA-1 o SHA-256, sin los dos del directorio
+
+
+def git_command(argv: list[str]) -> str:
+    """La orden de git de esa línea (`git -C /etc gc --auto` → «gc»), saltando sus opciones generales; «» si no hay."""
+    i = 1
+    while i < len(argv) and argv[i].startswith("-"):
+        i += 2 if argv[i] in GIT_VALUED else 1
+    return argv[i] if i < len(argv) else ""
+
+
+def git_objects(path: str) -> str:
+    """El almacén de objetos de un repositorio (`objects/`, con su HEAD y su config al lado) en el que está ese
+    directorio; «» si en ninguno."""
+    from arx.modules import fusefence
+    parts = path.split("/")
+    for i, name in enumerate(parts):
+        if name == "objects" and i > 1:
+            found = [fusefence.safe_stat("/".join([*parts[:i], f])) for f in ("HEAD", "config")]
+            if all(st and stat.S_ISREG(st.st_mode) for st in found):
+                return "/".join(parts[:i + 1])
+    return ""
+
+
+def git_indexes(objects: str) -> list[int]:
+    """Los índices de los packs de ese almacén, abiertos: los cierra quien los pide."""
+    from arx.modules import fusefence
+    where, fds = objects + "/pack", []
+    try:
+        names = [] if fusefence.risky(where) else sorted(n for n in os.listdir(where) if n.endswith(".idx"))
+        if len(names) > GIT_PACKS_MAX:   # los últimos escritos: lo que se borra ahora acaba de entrar en uno
+            names.sort(key=lambda n: -os.lstat(f"{where}/{n}").st_mtime)
+    except OSError:
+        names = []
+    for n in names[:GIT_PACKS_MAX]:
+        pack = fusefence.safe_stat(f"{where}/{n[:-4]}.pack")
+        fd = fusefence.safe_open(f"{where}/{n}") if pack and stat.S_ISREG(pack.st_mode) else None
+        if fd is not None:
+            fds.append(fd)
+    return fds
+
+
+def in_index(fd: int, oid: bytes) -> bool:
+    """¿Tiene ese índice de pack (versión 2: gitformat-pack(5)) ese objeto? Búsqueda binaria, sin cargarlo."""
+    try:
+        head = os.pread(fd, 8 + 1024, 0)
+        if len(head) != 1032 or head[:8] != b"\xfftOc\0\0\0\2":
+            return False
+        fan = struct.unpack(">256I", head[8:])
+        lo, hi = fan[oid[0] - 1] if oid[0] else 0, fan[oid[0]]
+        while lo < hi:
+            mid = (lo + hi) // 2
+            got = os.pread(fd, len(oid), 1032 + mid * len(oid))
+            if got == oid:
+                return True
+            lo, hi = (mid + 1, hi) if got < oid else (lo, mid)
+    except OSError:
+        pass
+    return False
+
+
 class Deletes:
     """Borrados por clave (proceso, y además su sesión o cgroup y su cuenta: `xargs -n39 rm` reparte el trabajo en
     procesos de 39) en una ventana de DELETE_WINDOW_S, con contadores O(1) en cubos de DELETE_BUCKET_S (revisión 0.1.2,
@@ -1438,13 +1504,66 @@ class Watch:
             keys = info["_keys"] = tuple(keys)
         return keys
 
+    def _git_upkeep(self, pid: int, proc, key: bytes, name: bytes | None, packs: dict) -> bool:
+        """¿Es el git de un paquete ordenando su almacén (`git gc` borra los objetos sueltos que ya están en un pack; quien
+        escribe uno, su temporal)? Se mira una vez por directorio y por proceso. Si el proceso ya no está (vive
+        milisegundos), lo dice lo borrado: un temporal de git, o un objeto que sigue en un pack. Lo que no se sepa (el
+        gestor de paquetes no contesta) cuenta como cualquier borrado."""
+        cache = self.__dict__.setdefault("_git_dirs", collections.OrderedDict())
+        objects = cache.get(key)
+        if objects is None:
+            objects = cache[key] = git_objects(self.dir_path(key) or "")
+            while len(cache) > DELETE_PATHS_MAX * 4:
+                cache.popitem(last=False)
+        if not objects:
+            return False
+        info = self._who_is(pid, proc)
+        if not info.get("exe"):
+            return self._git_spare(objects, self.dir_path(key) or "", os.fsdecode(name or b""), packs)
+        if "_git" not in info:
+            info["_git"] = self._packaged_git(pid, info["exe"])
+        return info["_git"]
+
+    @staticmethod
+    def _git_spare(objects: str, path: str, name: str, packs: dict) -> bool:
+        if name.startswith("tmp_obj_"):
+            return True
+        two = os.path.basename(path)
+        if os.path.dirname(path) != objects or not re.fullmatch("[0-9a-f]{2}", two) or not _LOOSE.fullmatch(name):
+            return False
+        if objects not in packs:
+            packs[objects] = git_indexes(objects)
+        return any(in_index(fd, bytes.fromhex(two + name)) for fd in packs[objects])
+
+    @staticmethod
+    def _packaged_git(pid: int, exe: str) -> bool:
+        if os.path.basename(exe) != "git":
+            return False
+        command = git_command(_read(f"/proc/{pid}/cmdline", 4096).split("\0"))
+        if not command or command in GIT_CLEARS:
+            return False
+        from arx.modules import exeid
+        try:
+            return bool(exeid.package(pid, exe))
+        except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: cuenta
+            return False
+
     def handle_deletes(self, data: bytes, proc=None, admins=None) -> None:
-        proc = proc or _proc
-        for mask, pid, key, _name in parse_fid(data):
+        proc, packs = proc or _proc, {}
+        try:
+            self._count_deletes(data, proc, admins, packs)
+        finally:
+            for fd in itertools.chain.from_iterable(packs.values()):
+                os.close(fd)
+
+    def _count_deletes(self, data: bytes, proc, admins, packs: dict) -> None:
+        for mask, pid, key, name in parse_fid(data):
             if mask & FAN_Q_OVERFLOW:
                 _state["delete_overflow"] = _state.get("delete_overflow", 0) + 1   # se tiraron borrados: se cuenta
                 continue
             if pid == os.getpid() or key is None or self._outside(key):
+                continue
+            if self._git_upkeep(pid, proc, key, name, packs):
                 continue
             hit = self.deletes.add(self._keys_of(pid, proc), mask, key)
             if hit:

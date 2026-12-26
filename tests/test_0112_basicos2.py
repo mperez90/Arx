@@ -1,0 +1,188 @@
+"""Basic pieces: the package scripts' build, what the baseline and the event watch cover, the names of the package managers,
+the folders of Arx's drop-ins and what the test runner closes between modules."""
+import ast
+import glob
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+os.environ["ARX_LANG"] = "es"
+_TMP = tempfile.TemporaryDirectory()
+os.environ["ARX_CONFIG_DIR"] = _TMP.name
+os.environ["ARX_STATE_DIR"] = _TMP.name
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, os.path.join(ROOT, "src"))
+
+from arx.modules import (events, exeid, integrity, pkgtx, procnames, procring, provenance, ransomware,  # noqa: E402
+                         safepath)
+
+
+def tearDownModule():
+    _TMP.cleanup()
+
+
+class TheBuildScripts(unittest.TestCase):
+    def test_no_open_heredoc_runs_anything(self):
+        """In a heredoc without quotes the shell runs what goes between backticks, also in a comment."""
+        for path in sorted(glob.glob(os.path.join(ROOT, "packaging", "*.sh"))):
+            end = None
+            with open(path, encoding="utf-8", newline="\n") as f:
+                for n, line in enumerate(f, 1):
+                    if end is None:
+                        word = line.rpartition("<<")[2].split()[:1] if "<<" in line and "<<<" not in line else []
+                        if word and word[0].isidentifier():
+                            end = word[0]
+                    elif line.rstrip("\n") == end:
+                        end = None
+                    else:
+                        self.assertNotIn("`", line.replace("\\`", ""), f"{os.path.basename(path)}:{n}")
+
+
+class Dnf5(unittest.TestCase):
+    def test_its_actions_are_in_the_baseline_and_watched(self):
+        there = {"/etc/dnf/libdnf5-plugins/*.conf": ["/etc/dnf/libdnf5-plugins/actions.conf"],
+                 "/etc/dnf/libdnf5-plugins/actions.d/*": ["/etc/dnf/libdnf5-plugins/actions.d/x.actions"]}
+        with mock.patch.object(integrity.glob, "glob", lambda p, **k: there.get(p, [])):
+            got = integrity.groups()["dnf_plugins"]
+        self.assertEqual(got, [p for v in there.values() for p in v])
+        for d in ("/etc/dnf/libdnf5-plugins", "/etc/dnf/libdnf5-plugins/actions.d"):
+            self.assertIn(d, events._WHOLE)
+
+
+class TheManagersNames(unittest.TestCase):
+    # las que ya había, cada una con su uso: la lista solo encoge
+    OWN = {"procnames.py": 1, "kguard.py": 1, "selfprotect.py": 1, "kdumpid.py": 1, "kshield.py": 1, "response/policy.py": 2}
+
+    def test_one_list(self):
+        self.assertEqual(pkgtx.MANAGER_COMMS, procnames.RPM_FRONTENDS)
+        self.assertEqual(set(procring._RPM_PARENT_COMMS), {*procnames.RPM_FRONTENDS, "rpm"})
+
+    def test_no_new_lists(self):
+        top, found = os.path.join(ROOT, "src", "arx", "modules"), {}
+        for path in glob.glob(os.path.join(top, "**", "*.py"), recursive=True):
+            with open(path, encoding="utf-8", newline="\n") as f:
+                src = f.read()
+            if '"dnf' not in src:
+                continue
+            n = sum(1 for x in ast.walk(ast.parse(src)) if isinstance(x, (ast.Tuple, ast.List, ast.Set)) and len(
+                {e.value for e in x.elts if isinstance(e, ast.Constant)} & {*procnames.RPM_FRONTENDS, "rpm"}) >= 3)
+            if n:
+                found[os.path.relpath(path, top)] = n
+        self.assertEqual(found, self.OWN)
+
+
+class TheDropinFolders(unittest.TestCase):
+    def test_same_mode_whoever_asks(self):
+        with tempfile.TemporaryDirectory() as d:
+            new, old = os.path.join(d, "arx.service.d"), os.path.join(d, "arx-gate.service.d")
+            os.mkdir(old, 0o700)
+            umask = os.umask(0o077)
+            try:
+                for p in (new, old):
+                    safepath.unit_folder(p)
+            finally:
+                os.umask(umask)
+            self.assertEqual([stat.S_IMODE(os.stat(p).st_mode) for p in (new, old)], [0o755, 0o755])
+            os.symlink(new, os.path.join(d, "x.d"))
+            with self.assertRaises(OSError):
+                safepath.unit_folder(os.path.join(d, "x.d"))
+
+
+class GitKeepsItsStore(unittest.TestCase):
+    """`git gc` deletes the loose objects it has just packed; anything else that is deleted counts as always."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.git = os.path.join(d.name, "srv", "r.git")
+        dirs = [os.path.join(self.git, "objects", f"{n:02x}") for n in range(4)]
+        out = [os.path.join(self.git, "refs", f"{n}") for n in range(4)]
+        fake = [os.path.join(d.name, "srv", "fotos", "objects", f"{n:02x}") for n in range(4)]
+        for p in dirs + out + fake:
+            os.makedirs(p)
+        for f in ("HEAD", "config"):
+            open(os.path.join(self.git, f), "w").close()
+        self.w = ransomware.Watch([os.path.join(d.name, "srv")], enforce=lambda: False)
+        self.dirs, self.out, self.fake = dirs, out, fake
+
+    def deleted(self, dirs, argv=("git", "gc", "--auto"), exe="/usr/bin/git", owner=lambda p: "git", names=(None,)):
+        self.w._dir_paths.clear()
+        self.w._dir_paths.update({p.encode(): p for p in dirs})
+        self.w._inside.clear()
+        self.w._who.clear()
+        self.w.deletes = ransomware.Deletes()
+        hits = []
+        evs = [(ransomware.FAN_DELETE, 9, dirs[i % len(dirs)].encode(), names[i % len(names)]) for i in range(120)]
+        with mock.patch.object(ransomware, "parse_fid", lambda data: evs), \
+                mock.patch.object(ransomware, "_read", lambda p, n=0: "\0".join(argv) + "\0"), \
+                mock.patch.object(ransomware, "_loginuid", lambda pid: None), \
+                mock.patch.object(exeid, "package", lambda pid, path: owner(path)), \
+                mock.patch.object(self.w, "judge_deletes", lambda *a, **k: hits.append(a)):
+            self.w.handle_deletes(b"", proc=lambda pid: {"pid": pid, "exe": exe} if exe else {"pid": pid})
+        return len(hits)
+
+    def test_the_store_of_a_repository(self):
+        for argv in (("git", "gc", "--auto"), ("/usr/lib/git-core/git", "-C", "/etc", "prune-packed"),
+                     ("git", "-c", "a.b=c", "--no-pager", "repack", "-d")):
+            self.assertEqual(self.deleted(self.dirs, argv), 0, argv)
+        self.assertEqual(dict(self.w.deletes.by), {})
+
+    def test_a_process_that_is_gone_deleted_what_a_pack_still_has(self):
+        run = lambda *a, **k: subprocess.run(["git", "--git-dir", self.git, *a], capture_output=True, check=True, **k)  # noqa: E731
+        for f in ("HEAD", "config"):
+            os.unlink(os.path.join(self.git, f))
+        run("init", "-q", "--bare")
+        ids = [run("hash-object", "-w", "--stdin", input=b"%d" % n).stdout.decode().strip() for n in range(30)]
+        run("pack-objects", "-q", os.path.join(self.git, "objects", "pack", "pack"), input="\n".join(ids).encode())
+        fds = ransomware.git_indexes(os.path.join(self.git, "objects"))
+        self.addCleanup(lambda: [os.close(fd) for fd in fds])
+        self.assertEqual(len(fds), 1)
+        self.assertTrue(all(ransomware.in_index(fds[0], bytes.fromhex(i)) for i in ids))
+        self.assertFalse(ransomware.in_index(fds[0], b"\0" * 20) or ransomware.in_index(fds[0], b"\xff" * 20))
+        dirs = [os.path.join(self.git, "objects", i[:2]) for i in ids]
+        names = [i[2:].encode() for i in ids]
+        self.assertEqual(self.deleted(dirs, exe="", names=names), 0)
+        self.assertEqual(self.deleted(dirs, exe="", names=[b"tmp_obj_Xy12"]), 0)
+        self.assertEqual(self.deleted(dirs, exe="", names=names[1:] + names[:1]), 1, "lo que ningún pack tiene")
+        os.unlink(glob.glob(os.path.join(self.git, "objects", "pack", "*.pack"))[0])
+        self.assertEqual(self.deleted(dirs, exe="", names=names), 1, "un índice sin su pack")
+
+    def test_everything_else_counts(self):
+        def no_answer(path):
+            raise provenance.NoAnswer("dpkg")
+        for name, n in (("fuera de objects/", self.deleted(self.out)),
+                        ("sin repositorio al lado", self.deleted(self.fake)),
+                        ("otro programa", self.deleted(self.dirs, ("rm", "-rf"), "/usr/bin/rm")),
+                        ("lo que alguien le pide borrar", self.deleted(self.dirs, ("git", "-C", "gc", "clean", "-fdx"))),
+                        ("con opciones delante", self.deleted(self.dirs, ("git", "-c", "alias.x=clean", "clean", "gc"))),
+                        ("un git sin paquete", self.deleted(self.dirs, owner=lambda p: None)),
+                        ("sin respuesta del gestor", self.deleted(self.dirs, owner=no_answer)),
+                        ("un proceso que ya no está", self.deleted(self.dirs, exe="", names=[b"ab" * 19]))):
+            self.assertEqual(n, 1, name)
+
+
+class TheRunner(unittest.TestCase):
+    def test_what_arx_keeps_open_is_closed_with_its_module(self):
+        code = ("import importlib.util, os, sys, tempfile\n"
+                "s = importlib.util.spec_from_file_location('rt', 'scripts/run_tests.py')\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "sys.path.insert(0, 'src')\n"
+                "from arx.modules import fsworker, gate\n"
+                "with tempfile.TemporaryDirectory() as d:\n"
+                "    m._count_fds('uno')\n"
+                "    [gate._write_events([{'a': 1}], os.path.join(d, str(n))) for n in range(5)]\n"
+                "    fsworker.call({'op': 'stat', 'path': d})\n"
+                "    had = len(gate._event_fds), len(fsworker._idle)\n"
+                "    m._count_fds(None)\n"
+                "print(had, len(gate._event_fds), len(fsworker._idle), m._FDS)\n")
+        r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "ARX_FSWORKER": "1"})
+        self.assertEqual(r.stdout.strip(), "(5, 1) 0 0 {}", r.stderr[-2000:])
+
+
+if __name__ == "__main__":
+    unittest.main()
