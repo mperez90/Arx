@@ -780,6 +780,9 @@ class RestartingTheGateWithTheWindowSaysNothingFalse(unittest.TestCase):
         now = time.time()
         out, _ = self.dropin([{"unlocked_until": now + 5}, {"last_window": 0}])
         self.assertEqual(out, [[], []])
+        # cerrada antes de su fin (arx protect lock): lo quitó igual tu ventana
+        out, _ = self.dropin([{"unlocked_until": now + 900}, {"last_window": now}])
+        self.assertEqual(out, [[], []])
 
 
 class ASetFromBeforeGetsItsProgramMap(unittest.TestCase):

@@ -20156,7 +20156,9 @@ def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool |
         return []   # el gate vivo no contesta: puede haber una ventana abierta; el barrido siguiente
     st = st if isinstance(st, dict) else {}
     if st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
-        _seen_window["at"] = max(_seen_window["at"], float(st["unlocked_until"]))
+        # la hora en que se vio abierta, no la de su fin: cerrada antes de tiempo (protect lock), ese fin aún no ha llegado
+        # y lo que quitó tu ventana se daba por quitado sin la palabra
+        _seen_window["at"] = time.time()
         _dropin_doubt.clear()
         return []   # la ventana de tu palabra: se vuelve a poner al cerrarse
     ok = write_dropin() if not present else bool(_dropin_doubt.get("ok", True))
