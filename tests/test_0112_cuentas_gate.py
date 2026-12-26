@@ -600,6 +600,37 @@ class TurningItOff(_Gate):
         self.assertEqual(selfprotect.keep_dropin(self.cfg), [])
         self.assertEqual(self.wrote, [])
 
+    def _sweep_with(self, answers):
+        """Un barrido que empezó antes de la orden: su primera respuesta del gate (`before`) ya es vieja, y las que pide
+        al ir a reponer son `answers`."""
+        before, seq = self.ask({"op": "status"}), list(answers)
+        selfprotect.keep_dropin(self.cfg)
+        self.wrote.clear()
+        removed = []
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: seq.pop(0)), \
+                mock.patch.object(selfprotect, "gate_trusted", lambda st: True), \
+                mock.patch.object(selfprotect, "remove_dropin", lambda: removed.append(1) or True):
+            out = selfprotect._keep_dropin(self.cfg, before, wait=False)
+        self.assertEqual(seq, [])
+        return out, len(self.wrote), len(removed)
+
+    def test_a_sweep_that_began_before_the_order_asks_again_before_putting_it_back(self):
+        off = {"off_vouched": True}
+        self.assertEqual(self._sweep_with([off]), ([], 0, 0))
+        window = {"unlocked_until": time.time() + 60}
+        self.assertEqual(self._sweep_with([window]), ([], 0, 0))
+
+    def test_an_order_that_arrives_while_it_is_put_back_takes_it_away_again(self):
+        on = {"unlocked_until": 0}
+        self.assertEqual(self._sweep_with([on, {"off_vouched": True}]), ([], 1, 1))
+        self.assertEqual(self._sweep_with([on, {"unlocked_until": time.time() + 60}]), ([], 1, 1))
+
+    def test_removed_with_no_order_it_is_put_back_and_said(self):
+        on = {"unlocked_until": 0}
+        selfprotect._seen_window["at"] = 0.0
+        out, wrote, removed = self._sweep_with([on, on])
+        self.assertEqual(([f["kind"] for f in out], wrote, removed), (["self_tamper"], 1, 0))
+
     def test_the_guard_that_started_with_it_on_leaves_when_asked(self):
         policy = selfprotect.StopPolicy(self.cfg, ask=self.ask)
         with mock.patch.object(selfprotect, "shutting_down", lambda: False), \

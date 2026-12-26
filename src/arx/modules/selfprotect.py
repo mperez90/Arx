@@ -16675,7 +16675,8 @@ def _retire_own(path: str) -> None:
         vitals.swallowed("selfprotect._retire_own", _err)
 
 
-def write_dropin() -> bool:
+def _put_dropins() -> bool:
+    """Los drop-ins que tocan, escritos; systemd no los tiene en vigor hasta que relee sus unidades (write_dropin)."""
     try:
         from arx.modules import safepath
         for path, text in _dropins_wanted().items():
@@ -16684,7 +16685,21 @@ def write_dropin() -> bool:
                 return False
     except OSError:
         return False
-    return _daemon_reload()
+    return True
+
+
+def write_dropin() -> bool:
+    return _put_dropins() and _daemon_reload()
+
+
+def _restart_for_on(unit: str) -> None:
+    """`arx protect on`: reinicia `unit` con los drop-ins ya escritos y aún sin leer por systemd. Si algo se los hizo
+    leer entretanto, systemd niega el reinicio: se quitan, se reinicia y se vuelven a escribir."""
+    r = runcmd.run(["systemctl", "try-restart", unit], capture_output=True, timeout=120)
+    if getattr(r, "returncode", 0) != 0 and stop_refused((unit,))[0] is True:
+        remove_dropin()
+        runcmd.run(["systemctl", "try-restart", unit], capture_output=True, timeout=120)
+        _put_dropins()
 
 
 def remove_dropin() -> bool:
@@ -18799,11 +18814,14 @@ def run(args) -> int:
             # quede registrado se puede comprobar (sin conjunto, _wait_guard_registered no tenía nada que esperar y el
             # gate se reiniciaba con el suyo recién hecho y el guardián nuevo sin registrar: visto en el lab de rpm)
             _wait_gate_set()
-            runcmd.run(["systemctl", "try-restart", "arx.service"], capture_output=True, timeout=120)
+            # escritos antes de reiniciarlo: el guardián que arranca con la protección puesta los busca en su primer
+            # barrido, y sin ellos avisaba de que alguien los había quitado
+            _put_dropins()
+            _restart_for_on("arx.service")
             # relevo: el gate no se reinicia hasta tener registrado al guardián nuevo en su conjunto (si no, el conjunto
             # se quedaba con el gate y el guardián de antes, ya muertos, y el gate nuevo lo esperaba hasta reiniciar)
             _wait_guard_registered()
-            runcmd.run(["systemctl", "try-restart", "arx-gate.service"], capture_output=True, timeout=120)
+            _restart_for_on("arx-gate.service")
         ok = write_dropin()
         if not ok:
             print(tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
@@ -21198,6 +21216,8 @@ def _keep_unit_files() -> tuple[list[str], list[str]]:
         masked = load == "masked" or state.startswith("masked")
         if not masked and state != "disabled":
             continue
+        if _let_go(ask_gate({"op": "status"})):
+            break       # lo cambió una cuenta con su orden, llegada con el barrido ya empezado
         ok = True
         if masked:
             ok = _systemctl_ok("unmask", unit) and (state != "masked-runtime" or _systemctl_ok("unmask", "--runtime",
@@ -21287,6 +21307,8 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
         for path in foreign_dropins(unit, accepted, proxy=proxy):
             if blind and unit == "arx.service" and path == service_proxy_dropin():
                 continue    # a ciegas no se sabe qué proxy avala el gate: se juzga cuando conteste
+            if _let_go(ask_gate({"op": "status"})):
+                return []   # lo puso una cuenta con su orden, llegada con el barrido ya empezado
             if _only_proxy(path):
                 proxies.append(path)
             try:
@@ -21351,6 +21373,32 @@ _seen_window: dict = {"at": 0.0}   # gate-vuelve: la última ventana que el guar
 _dropin_doubt: dict = {}           # el drop-in, repuesto sin saber aún si lo quitó una ventana (el gate que vuelve)
 
 
+def _let_go(st: dict | None) -> bool:
+    """¿Dice el gate que una cuenta tiene abierta una ventana o apagó la autoprotección? Entonces los drop-ins no van."""
+    if not isinstance(st, dict):
+        return False
+    if st.get("off_vouched") is True and gate_trusted(st):
+        return True
+    return bool(st.get("unlocked_until")) and float(st["unlocked_until"]) > time.time()
+
+
+def _put_back(st: dict | None) -> tuple[bool | None, dict | None]:
+    """Repone los drop-ins que faltan: (None, la respuesta) si los quitó una cuenta con su orden. Lo que el gate dijo
+    al empezar el barrido puede ser de antes de esa orden, así que se le pregunta otra vez aquí; y también después de
+    escribirlos, porque la orden guarda primero su cambio y los quita después: si el cambio llegó mientras se escribían,
+    se quitan de nuevo."""
+    now = ask_gate({"op": "status"})
+    st = now if isinstance(now, dict) else st
+    if _let_go(st):
+        return None, st
+    ok = write_dropin()
+    after = ask_gate({"op": "status"})
+    if _let_go(after):
+        remove_dropin()
+        return None, after
+    return ok, st
+
+
 def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:
     if not settings(cfg_at_start)["enabled"]:
         return []
@@ -21369,7 +21417,16 @@ def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool |
         _seen_window["at"] = time.time()
         _dropin_doubt.clear()
         return []   # la ventana de tu palabra: se vuelve a poner al cerrarse
-    ok = write_dropin() if not present else bool(_dropin_doubt.get("ok", True))
+    if present:
+        ok = bool(_dropin_doubt.get("ok", True))
+    else:
+        ok, said = _put_back(st)
+        st = said if isinstance(said, dict) else st
+        if ok is None:
+            if not st.get("off_vouched"):
+                _seen_window["at"] = time.time()
+            _dropin_doubt.clear()
+            return []
     if st.get("window_known") is False:
         # gate-vuelve: repuesto ya; si lo quitó una ventana se sabe cuando el gate que vuelve lea su conjunto
         _dropin_doubt.setdefault("at", time.time())
