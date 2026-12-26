@@ -64,7 +64,8 @@ def loaded(got) -> dict:
     for pkg, b in (got.items() if isinstance(got, dict) else ()):
         if isinstance(b, dict) and all(isinstance(b.get(k), int) for k in ("at", "last", "of", "from", "full", "ver")) and \
                 isinstance(b.get("did"), dict) and isinstance(b.get("rest"), list) and isinstance(b.get("new"), dict) and \
-                all(isinstance(v, list) and len(v) == 3 for v in b["new"].values()):
+                all(isinstance(v, int) for v in b["did"].values()) and all(isinstance(r, str) for r in b["rest"]) and \
+                all(isinstance(v, list) and list(map(type, v)) == [int, int, str] for v in b["new"].values()):
             out[pkg] = b
     return out
 
@@ -213,7 +214,7 @@ class Disk:
         juzgar ninguna, y una sola vez con cada una."""
         up = {"base": None, "full": False, "changed": 0, "others": False, "own": _PACKAGE.match(pkg + "/") is not None}
         did = {r: int(bool(x["old"])) for r, x in done.items() if not x["old"] or changed(x["old"], x["st"])}
-        if not pkg or not did or webroots.UPLOAD_DIRS.search(pkg + "/x"):
+        if not did or webroots.UPLOAD_DIRS.search(pkg + "/x"):
             return up
         times = [done[r]["st"].st_ctime_ns for r in did]
         lo, hi = min(times), max(times)
@@ -221,6 +222,8 @@ class Disk:
             core = self._base(CORE, lo, hi, 0, 0)
             core["did"].update((r, 1) for r, old in did.items() if old and len(core["did"]) < DID_MAX)
             core["ver"] = max([core["ver"], *(done[r]["st"].st_ctime_ns for r, old in did.items() if old and _VERSION.search(r))])
+        if not pkg:
+            return up       # los de la propia raíz son de la aplicación, pero entre ellos no forman un paquete
         b = self.s["base"].get(pkg)
         if b and (b["full"] == 2 and hi > b["last"] and not (set(did) <= set(b["rest"]) and hi <= b["last"] + GAP_NS) or
                   b["full"] == 1 and lo > b["last"] + AFTER_NS):
@@ -260,6 +263,21 @@ class Disk:
             b.update(full=1, last=max([b["last"], last, *(st.st_ctime_ns for r, st in files if r in fresh)]))
         up["rest"] = [r for r in known if r not in now]
         return up
+
+    def unread(self, pkg: str) -> bool:
+        """¿Ha cambiado ya en el disco casi todo ese paquete, y queda parte por leer?"""
+        b, known = self.s["base"][pkg], self.known(pkg)
+        did, left = {r for r, old in b["did"].items() if old}, 0
+        self.looks[0] -= len(known) // 2
+        for r in known:
+            try:
+                if not changed(self.s["pages"][r], os.lstat(self.top + r)):
+                    continue
+                left += 1
+            except OSError:
+                pass
+            did.add(r)
+        return left > 0 and len(did) >= WHOLE * b["of"]
 
     def settle(self, pkg: str, up: dict, quiet: bool) -> None:
         """Tras el juicio: un paquete entero que ya no se mueve queda cerrado, y lo que llegue después se juzga aparte."""
@@ -340,16 +358,27 @@ def under_way(up: dict, same: int) -> bool:
     return not up["full"] and up["changed"] >= 3 and alone(up, same)
 
 
-def unfinished(s: dict, now: float):
-    """(qué, su entrada) de lo que se avisó como parte de un paquete a medias que no llegó a completarse."""
+def _told_halfway(b: dict) -> list[tuple]:
+    return [] if b["full"] else [(w, e) for w, e in b["new"].items() if e[1] == 2]
+
+
+def unfinished(s: dict, now: float, waiting, unread):
+    """(qué, su entrada) de lo que se avisó como parte de un paquete a medias que no llegó a completarse. Mientras quede por
+    leer no se sabe: `waiting(paquete)`, si tiene ficheros esperando; `unread(paquete)`, si en el disco ya está casi entero."""
     at = int(now * 10**9)
-    for b in s["base"].values():
-        if not b["full"] and (at - b["last"] > GAP_NS or at - b["at"] > SPAN_NS):
-            yield from ((w, e) for w, e in b["new"].items() if e[1] == 2)
+    for pkg, b in list(s["base"].items()):
+        long = at - b["at"] > SPAN_NS
+        if not (at - b["last"] > GAP_NS or long) or not (told := _told_halfway(b)):
+            continue
+        if not long and waiting(pkg) or at - b["at"] <= LONG_NS and unread(pkg):
+            continue
+        yield from told
 
 
-def prune(s: dict) -> None:
-    """Los paquetes que dejaron de cambiar hace rato ya no hacen falta."""
-    now = time.time_ns()
-    for k in [k for k, b in s["base"].items() if abs(now - b["last"]) > SPAN_NS]:
+def prune(s: dict, now: float | None = None) -> bool:
+    """Los paquetes que dejaron de cambiar hace rato ya no hacen falta, salvo que quede por decir cómo acabó uno."""
+    at = time.time_ns() if now is None else int(now * 10**9)
+    old = [k for k, b in s["base"].items() if abs(at - b["last"]) > (LONG_NS if _told_halfway(b) else SPAN_NS)]
+    for k in old:
         s["base"].pop(k)
+    return bool(old)

@@ -687,15 +687,22 @@ def _judge_read(its: dict, looks: list, now: float) -> list[dict]:
     spread: dict = {}
     disks: dict[str, webdeploy.Disk] = {}
     _read[:] = [b for b in _read if b["key"][0] in its]
-    for b in _read:         # primero se apunta todo lo que cambió: lo que explica una tanda puede estar en otra
+    for b in list(_read):   # primero se apunta todo lo que cambió: lo que explica una tanda puede estar en otra
         root, pkg = b["key"]
         s = its[root]
         if b["up"] is None:
             if disks and time.thread_time() >= limit:
                 break
             disk = disks.get(root) or disks.setdefault(root, webdeploy.Disk(root, s, looks, _text))
-            b["up"] = disk.track(pkg, b["done"])
             _state["dirty"] = True
+            try:
+                b["up"] = disk.track(pkg, b["done"])
+            except Exception as _err:  # noqa: BLE001 - se deja esa tanda y lo que se sabía de su paquete: la vuelta la encontrará
+                vitals.swallowed("webpages._judge_read", _err)
+                _read.remove(b)
+                for k in (pkg, webdeploy.CORE):
+                    s["base"].pop(k, None)
+                continue
         for rel, x in b["done"].items():
             if x["who"] == "web":
                 for h in _hosts(x):
@@ -714,11 +721,18 @@ def _judge_read(its: dict, looks: list, now: float) -> list[dict]:
     return out
 
 
-def _left_over(root: str, s: dict, budget: list, now: float) -> list[dict]:
+def _left_over(root: str, s: dict, budget: list, looks: list, now: float) -> list[dict]:
     """Lo que se avisó a la espera de una actualización que no llegó, si sigue ahí."""
     from arx.i18n import tr
     out: list[dict] = []
-    for what, e in webdeploy.unfinished(s, now):
+    queued = {k[1] for k in (*_pending, *(b["key"] for b in _read)) if k[0] == root}
+    disk: list = []
+
+    def unread(pkg: str) -> bool:
+        if not disk:
+            disk.append(webdeploy.Disk(root, s, looks, _text))
+        return disk[0].unread(pkg)
+    for what, e in webdeploy.unfinished(s, now, queued.__contains__, unread):
         if _spent(budget):
             break
         e[1], _state["dirty"] = 1, True
@@ -777,7 +791,11 @@ def sweep(sets: dict, now: float | None = None, roots: list[str] | None = None, 
     accepted = set(sets.get("web_page_modified") or ())
     for r in roots:
         if its[r]["base"]:
-            out += _left_over(r, its[r], budget, now)
+            try:
+                out += _left_over(r, its[r], budget, looks, now)
+                _state["dirty"] |= webdeploy.prune(its[r], now)
+            except Exception as _err:  # noqa: BLE001 - lo pendiente de un paquete no calla lo demás
+                vitals.swallowed("webpages._left_over", _err)
     if not _read:
         _gather(its, budget, now)
     if _read:

@@ -389,7 +389,8 @@ def slow_laps(now: float | None = None) -> list[tuple[str, int]]:
     out = []
     for root, lap in (config.read_json(_laps_path(), {}) or {}).items():
         if isinstance(lap, dict):
-            running = now - lap["start"] / 1e9 if lap.get("top") is not None and lap.get("start") else 0
+            busy = lap.get("top") is not None and lap.get("start") and root not in (lap.get("gone") or {})
+            running = now - lap["start"] / 1e9 if busy else 0
             took = int(max(running, lap.get("took") or 0))
             if took > LAP_SAY_S:
                 out.append((root, took))
@@ -635,6 +636,31 @@ class _Sweep:
         return share - budget[0]
 
 
+def _missing(was: dict, laps: dict, web_roots: list[str], now: float) -> tuple[list[str], dict]:
+    """Las raíces conocidas que ya no están en la lista: (las que no existen, las que han vuelto y aún no están en ella). Se
+    recuerdan el mismo tiempo que una vacía, y al volver se comparan con lo que se sabía. De una que existe y ya no se sirve,
+    nada."""
+    away, back = [], {}
+    if sum(len(s.get("dirs") or {}) for s in was.values() if isinstance(s, dict)) >= DIRS_ALL * 0.9:
+        return away, back       # el sitio, para las que se sirven
+    for root, s in was.items():
+        if root in web_roots or not isinstance(s, dict) or not s.get("dirs"):
+            continue
+        lap = laps.get(root)
+        since = _gone(lap).get(root)
+        if not os.path.isdir(root):
+            away.append(root)
+        elif since is not None and 0 <= now - since < webwalk.AWAY_S:
+            back[root] = (s, lap)
+    return away, back
+
+
+def _gone(lap) -> dict:
+    """Desde cuándo falta cada directorio de esa vuelta."""
+    gone = lap.get("gone") if isinstance(lap, dict) else None
+    return {d: t for d, t in gone.items() if isinstance(t, (int, float))} if isinstance(gone, dict) else {}
+
+
 @serialized("webroots", soft=True)
 def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites=None) -> list[dict]:
     """Hallazgos de scripts nuevos escritos por el servidor web. La primera vuelta de cada raíz solo siembra."""
@@ -645,14 +671,17 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites
         uids = named_uids()
         sites = webworkers.site_uids() if sites is None else sites
     was, laps = state(), _laps_now()
+    gone = {r: g for r, lap in laps.items() if (g := _gone(lap))}
+    away, back = _missing(was, laps, web_roots, time.time())
+    web_roots = [*web_roots, *away]
     _kept.update(sig=None, state=None)   # lo que sigue lo cambia: si algo falla, se vuelve a leer del disco
     sweep = _Sweep(set(uids), frozenset(sites or ()) - set(uids))
     total, all_sites = sum(len(s.get("dirs") or {}) for s in was.values() if isinstance(s, dict)), []
     for root in _by_turns(web_roots):
         prev = was.get(root) if isinstance(was.get(root), dict) else {}
-        lap = laps.get(root) if isinstance(laps.get(root), dict) else {}
+        lap = {**laps[root], "gone": dict(gone.get(root, {}))} if isinstance(laps.get(root), dict) else {}
         n = len(prev.get("dirs") or {})
-        all_sites.append(_Site(root, prev, dict(lap), min(DIRS_MAX, n + DIRS_ALL - total) - n,
+        all_sites.append(_Site(root, prev, lap, min(DIRS_MAX, n + DIRS_ALL - total) - n,
                                max(1000, FILES_LOOSE // len(web_roots))))
     sweep.waited({s.root: s for s in all_sites})
     left, todo, i = SWEEP_LOOKS, list(all_sites), 0
@@ -665,15 +694,18 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites
             i = 0
         todo = [s for s in todo[i:] + todo[:i] if not s.done]   # a quien no le llegó, el primero la vez siguiente
     _turn[0] = todo[0].root if todo else ""
-    if set(was) != set(web_roots) or any(s.dirty or s.walk.changed for s in all_sites):
-        now = {s.root: {"dirs": s.dirs, "files": s.files, "seeded": s.seeded} for s in all_sites}
+    if set(was) != {*web_roots, *back} or any(s.dirty or s.walk.changed for s in all_sites):
+        now = {s.root: {"dirs": s.dirs, "files": s.files, "seeded": s.seeded}
+               for s in sorted(all_sites, key=lambda s: s.root in away)}      # las que se sirven, primero
+        now.update((r, s) for r, (s, _lap) in back.items())
         config.write_json(_state_path(), now, soft=True)
         was = now
     path = _state_path()
     _kept.update(sig=(str(path), config._file_sig(path)), state=was)
-    _laps["laps"] = {s.root: s.lap for s in all_sites}
-    # en el disco, solo si alguna no cabe en un barrido: por dónde va, para seguir ahí tras un reinicio
-    if todo or any(isinstance(v, dict) and v.get("top") is not None for v in laps.values()):
+    _laps["laps"] = {**{s.root: s.lap for s in all_sites}, **{r: lap for r, (_s, lap) in back.items()}}
+    # en el disco, solo si alguna no cabe en un barrido (por dónde va, para seguir ahí tras un reinicio) o si cambió lo que falta
+    if todo or gone != {r: g for r, lap in _laps["laps"].items() if (g := _gone(lap))} or any(
+            isinstance(v, dict) and v.get("top") is not None for v in laps.values()):
         config.write_json(_laps["path"], _laps["laps"], soft=True)
     _signed_save()
     return sweep.out

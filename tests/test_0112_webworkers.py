@@ -1141,6 +1141,46 @@ class AWholeLap(Base):
                 self.assertEqual(self.scan() + self.scan(), [])
                 self.assertFalse(webroots._laps["laps"][self.root].get("gone"))
 
+    def test_a_root_out_of_the_list_while_it_does_not_exist_is_compared_when_it_comes_back(self):
+        self.patch(webroots, "DIRS_MAX", 200)
+        self.patch(webroots, "SWEEP_LOOKS", 10000)
+        other, away = self.d + "/otra", self.root + ".otro"
+        os.makedirs(other)
+
+        def scan(listed=None):
+            return [f["target"]["path"] for f in webroots.scan([r for r in (self.root, other) if os.path.isdir(r)]
+                                                               if listed is None else listed, {ME})]
+        scan(), scan()
+        known = set(webroots.state()[self.root]["files"])
+        os.rename(self.root, away)
+        for _i in range(3):
+            self.assertEqual(scan(), [])
+            self.assertEqual(set(webroots.state()[self.root]["files"]), known)
+        since = webroots._laps["laps"][self.root]["gone"][self.root]
+        webroots._laps.update(path=None, laps={})             # un reinicio no empieza la cuenta de nuevo
+        scan()
+        self.assertEqual(webroots._laps["laps"][self.root]["gone"][self.root], since)
+        with mock.patch.object(webroots.config, "write_json") as wrote:
+            scan()
+        self.assertEqual(wrote.call_count, 0)
+        new = away + "/a/n000/nuevo.php"
+        with open(new, "wb") as f:
+            f.write(PLAIN)
+        os.rename(away, self.root)
+        self.assertEqual(scan([other]), [])                   # ha vuelto, y la lista aún no lo dice
+        self.assertEqual(scan() + scan(), [self.root + "/a/n000/nuevo.php"])
+        self.assertEqual(webroots.config.read_json(webroots._laps_path(), {})[self.root].get("gone"), {})
+        scan([other])
+        self.assertNotIn(self.root, webroots.state())         # existe y ya no se sirve
+        scan(), scan()
+        shutil.rmtree(self.root)
+        scan()
+        self.assertIn(self.root, webroots.state())
+        later = time.time() + webwalk.AWAY_S + 1
+        self.patch(webwalk.time, "time", lambda: later)
+        scan(), scan()
+        self.assertNotIn(self.root, webroots.state())
+
     def test_a_directory_is_forgotten_when_it_is_gone_not_when_it_cannot_be_looked_at(self):
         self.patch(webroots, "DIRS_MAX", 200)
         self.lap(), self.lap()

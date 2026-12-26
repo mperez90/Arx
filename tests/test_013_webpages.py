@@ -254,6 +254,99 @@ class Pages(Base):
         self.assertEqual(self.told(self.sweep(700)), [("high", "api.tres.net")])
         self.assertEqual(self.sweep(60), [])
 
+    def large(self, n, restart=False):
+        """Una actualización de n ficheros: primero llegan cinco y, al minuto, los demás."""
+        for i in range(n):
+            self.write(f"{PKG}/{i % 40}/{i}.js", "1")
+        self.write("index.html", PAGE)
+        time.sleep(0.02)
+        self.now = time.time()
+        with mock.patch.object(webpages, "READS", 10 ** 6), mock.patch.object(webpages, "CPU_S", 60):
+            for _i in range(200):
+                self.sweep(1)
+                if len(webpages._state["roots"][self.root]["pages"]) > n and not webpages._walks:
+                    break
+        self.assertTrue(webpages._state["roots"][self.root]["seeded"])
+        self.now, got = time.time(), []
+        for i in range(n):
+            if i == 5:
+                got += self.sweep(60)
+            self.change(f"{PKG}/{i % 40}/{i}.js", HOST if i == 0 else "2", "web")
+        with mock.patch.object(webpages, "CPU_S", 60):
+            for i in range(60):
+                got += self.sweep(60)
+                if restart and i == 4:
+                    webpages._state["dirty"] = True
+                    webpages._save(self.now + 9999)
+                    webpages.reset()
+                    self.now += 900
+        return self.told(got)
+
+    def test_an_update_that_takes_long_to_read_is_not_an_unfinished_one(self):
+        whole = [("med", "api.tres.net"), ("info", "api.tres.net")]
+        for n in (3000, 6000):
+            with self.subTest(files=n):
+                self.clean()
+                shutil.rmtree(self.root)
+                if os.path.exists(webpages._path()):
+                    os.unlink(webpages._path())
+                self.assertEqual(self.large(n), whole)
+
+    def test_an_update_that_takes_long_to_read_goes_on_after_a_restart(self):
+        with mock.patch.object(webworkers, "writer_of", return_value="web"):
+            self.assertEqual(self.large(3000, restart=True), [("med", "api.tres.net"), ("info", "api.tres.net")])
+
+    def test_what_waits_to_be_read_does_not_hold_the_notice_for_ever(self):
+        self.package()
+        for i in range(3):
+            self.change(f"{PKG}/js/{i}.js", HOST if i == 0 else "var a=2", "web")
+        got = self.sweep(60)
+        with mock.patch.object(webpages, "_gather"):
+            self.change(f"{PKG}/js/5.js", "var a=2", "web")
+            self.assertEqual(self.sweep(700), [])
+            got += self.sweep(3000)
+        self.assertEqual([f["sev"] for f in got], ["med", "high"])
+
+    def test_the_version_in_the_top_folder_counts_as_the_rest(self):
+        self.write("version.php", "<?php //1")
+        for i in range(40):
+            self.write(f"lib/{i}.php", "<?php //1")
+            self.write(f"lib/{i}.js", "1")
+        self.seed()
+        self.change("version.php", "<?php //2", "web")
+        for i in range(20):
+            self.change(f"lib/{i}.php", "<?php //2", "web")
+            self.change(f"lib/{i}.js", HOST if i == 0 else "2", "web")
+        got = self.sweep(400) + self.sweep(60) + self.sweep(900)
+        self.assertEqual({f["sev"] for f in got}, {"info"})
+        self.assertIn("api.tres.net", [f["item"] for f in got])
+
+    def test_a_batch_that_cannot_be_understood_does_not_stop_the_others(self):
+        self.package()
+        real = webdeploy.Disk.track
+
+        def track(disk, pkg, done):
+            if pkg == "/" + PKG:
+                raise ValueError(pkg)
+            return real(disk, pkg, done)
+        self.change(f"{PKG}/js/1.js", "var a=2", "web")
+        self.change("otra.html", "<script src='https://cdn.dos.net/b.js'></script>", "web")
+        with mock.patch.object(webdeploy.Disk, "track", track):
+            got = self.sweep(60) + self.sweep(60)
+        self.assertEqual(([f["item"] for f in got], webpages._read), (["cdn.dos.net"], []))
+        self.change("mas.html", "<script src='https://cdn.tres.net/b.js'></script>", "web")
+        with mock.patch.object(webpages, "_left_over", side_effect=ValueError):
+            self.assertEqual([f["item"] for f in self.sweep(60)], ["cdn.tres.net"])
+
+    def test_packages_that_stopped_changing_are_dropped(self):
+        self.package()
+        self.change(f"{PKG}/js/1.js", "var a=2", "web")
+        self.sweep(60)
+        s = webpages._state["roots"][self.root]
+        self.assertTrue(s["base"])
+        self.sweep(2 * webdeploy.SPAN_NS // 10**9)
+        self.assertEqual(s["base"], {})
+
     def test_an_unfinished_update_that_was_undone_is_not_told_again(self):
         self.package()
         for i in range(3):
@@ -428,7 +521,8 @@ class Pages(Base):
         s["pages"] = {p: e[:5] for p, e in s["pages"].items()}
         for k in ("base", "apart", "made"):
             s.pop(k)
-        s["base"] = {"x": {"at": "?"}}
+        whole = {"at": 1, "last": 1, "of": 9, "from": 0, "full": 0, "ver": 0, "did": {}, "rest": [], "new": {}}
+        s["base"] = {"x": {"at": "?"}, "y": {**whole, "new": {"x.net": [1, 2, None]}}, "z": {**whole, "did": {"/a": None}}}
         webpages.config.write_json(path, got)
         webpages.reset()
         self.assertEqual(self.sweep(400), [])
