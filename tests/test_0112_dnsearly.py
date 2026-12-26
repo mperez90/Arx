@@ -325,6 +325,26 @@ class Listening(unittest.TestCase):
             self.assertTrue(w.new_code())
         self.assertEqual(w.restart, "code-late")
 
+    def test_new_python_is_new_code(self):
+        before = dnsearly.code_id()
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("python3.12", "python3.13"):
+                open(os.path.join(d, name), "w").close()
+            ids = []
+            for name in ("python3.12", "python3.13"):
+                with mock.patch.object(dnsearly.sys, "executable", os.path.join(d, name)):
+                    ids.append(dnsearly.code_id())
+        self.assertEqual(len({before, *ids}), 3)
+
+    def test_new_code_waits_for_the_packages(self):
+        w = self._watch()
+        w.code = "antes"
+        with mock.patch.object(dnsearly, "guard_watching", lambda now=None: True), \
+                mock.patch.object(dnsearly, "_packages_moving", lambda: self.moving):
+            for self.moving, want in ((True, False), (False, True)):
+                self.clock.t += dnsearly.CODE_EVERY_S
+                self.assertEqual(w.new_code(), want, self.moving)
+
     def _saved_after(self, w):
         w.persist(force=True)
         return self._saved()

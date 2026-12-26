@@ -13,6 +13,9 @@ Aquí se mira por el propio fichero (el descriptor de /proc/<pid>/exe, no su rut
   · IMAGE: el que trae la imagen de su contenedor, sin tocar (no está en la capa escribible, ni en un montaje);
   · OTHER: ninguna de ellas. Lo que se sepa de esa ruta no dice nada de lo que corre;
   · None: no se sabe (el proceso ya no está o hizo otro exec, el gestor de paquetes a medias).
+
+`replaced` contesta lo mismo de un fichero abierto (un ejecutable o una biblioteca) que se borró y tiene otro en su sitio,
+para quien ya sabe que es así: arxprog y procid. Aquí se le pregunta al gestor, y en ningún otro sitio.
 """
 from __future__ import annotations
 
@@ -20,13 +23,18 @@ import collections
 import os
 import stat
 import threading
+import time
 
 from arx.i18n import tr
 from arx.modules import statsig
 
 SAME, COPY, UPDATED, IMAGE, OTHER = "same", "copy", "updated", "image", "other"
+FOREIGN = "foreign"           # solo en `replaced`: esa ruta no es de ningún paquete
 KEEP = 256
+AGAIN_S = 600.0               # un «no» de `replaced` se vuelve a preguntar: el gestor puede apuntarlo más tarde
 _sums: collections.OrderedDict = collections.OrderedDict()
+_replaced: collections.OrderedDict = collections.OrderedDict()   # clave de `replaced` → (respuesta, cuándo)
+_unasked: collections.OrderedDict = collections.OrderedDict()    # las que falta preguntar: {clave: (enlace, ruta, comienzo)}
 _lock = threading.Lock()
 
 
@@ -127,20 +135,84 @@ def _sum(path: str, st: os.stat_result) -> str | None:
 def _updated(pid: int, link: str, path: str) -> str | None:
     """El fichero que corre se borró. UPDATED si fue al actualizar su paquete después de que el proceso empezara; None si
     hay una transacción a medias o el gestor no contesta; OTHER si no."""
-    from arx.modules import pkgtx, procid, provenance
+    from arx.modules import procid
     started = procid.started_at(pid)
     if started is None or not procid._replaced_ok(link, path, started, in_sysdir=False):
         return OTHER
+    got = _by_manager(path, started)
+    return OTHER if got == FOREIGN else got
+
+
+def _by_manager(path: str, started: float) -> str | None:
+    """¿Cambió el paquete de esa ruta después de ese instante? UPDATED u OTHER; FOREIGN: no es de ningún paquete; None: el
+    gestor no contesta o tiene una transacción a medias."""
+    from arx.modules import pkgtx, provenance
     try:
         pkg = provenance.package_of(path)
         if not pkg:
-            return OTHER
+            return FOREIGN
         changed = changed_since(pkg, started)
     except provenance.NoAnswer:
         return None
     if not changed and pkgtx.open_now():
         return None
     return UPDATED if changed else OTHER
+
+
+def replaced(link: str, path: str, started: float | None, ask: bool = True) -> str | None:
+    """Lo que hay abierto por ese enlace de /proc se borró y en su ruta hay otro (procid._replaced_ok): ¿fue su paquete?
+    UPDATED: cambió después de que el proceso empezara; COPY: no cambió de versión y lo de ahora es igual (una
+    reinstalación); FOREIGN: no es de ningún paquete; OTHER: el paquete no cambió y lo de ahora es distinto; None: no se sabe
+    (sin base de paquetes, sin respuesta, una transacción a medias).
+
+    Se guarda por fichero. Con `ask` a False no se pregunta a nadie: lo guardado o None, y queda para ask_pending."""
+    from arx.modules import fusefence
+    runs, found = fusefence.safe_stat(link), fusefence.safe_stat(path)
+    if runs is None or found is None or started is None:
+        return None
+    key = (runs.st_dev, runs.st_ino, int(started), path, statsig.sig(found))
+    now = time.monotonic()
+    with _lock:
+        got, at = _replaced.get(key, (None, float("-inf")))
+        if got in (UPDATED, COPY) or now - at < AGAIN_S:
+            return got
+        if not ask:
+            _unasked[key] = (link, path, started)
+            while len(_unasked) > KEEP:
+                _unasked.popitem(last=False)
+            return got                       # lo de antes, mientras se repasa
+    got = _ask_replaced(link, runs, path, found, started)
+    if got is not None:
+        with _lock:
+            _replaced[key] = (got, now)
+            _replaced.move_to_end(key)
+            while len(_replaced) > KEEP:
+                _replaced.popitem(last=False)
+    return got
+
+
+def _ask_replaced(link: str, runs: os.stat_result, path: str, found: os.stat_result, started: float) -> str | None:
+    from arx.modules import pkgdb
+    if pkgdb.backend() == "none":
+        return None
+    got = _by_manager(path, started)
+    if got != OTHER:
+        return got
+    if not (stat.S_ISREG(runs.st_mode) and stat.S_ISREG(found.st_mode)) or runs.st_size != found.st_size:
+        return OTHER
+    mine, now = _sum(link, runs), _sum(path, found)
+    return None if mine is None or now is None else COPY if mine == now else OTHER
+
+
+def ask_pending() -> bool:
+    """Lo que `replaced` dejó sin preguntar (en el gate, en su hilo de las unidades). True si algo quedó sabido."""
+    with _lock:
+        todo = list(_unasked.values())
+        _unasked.clear()
+    done = False
+    for link, path, started in todo:
+        done = replaced(link, path, started) is not None or done
+    return done
 
 
 def changed_since(pkg: str, at: float) -> bool:

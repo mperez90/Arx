@@ -13,7 +13,8 @@ núcleo de cada uno y no con sus nombres:
   · lo que ve: el intérprete, el programa y la biblioteca de Python salen de los mismos ficheros que ve quien pregunta.
 
 Cada función da None si vale o, si no, por qué (corto, para el aviso). GONE: el proceso ya no está. PENDING: aún no se
-sabe (el paquete se comprueba en otro hilo). REPLACED: su intérprete se sustituyó después de arrancar.
+sabe (el paquete se comprueba en otro hilo). REPLACED: su intérprete se sustituyó después de arrancar (replaced_why dice
+si fue su paquete).
 """
 from __future__ import annotations
 
@@ -168,6 +169,30 @@ def interpreter_why(pid: int, defer: bool = False, strict: bool = False) -> str 
     now = procid.system_file(path)
     if now is None or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
         return f"interpreter: {path} is not the system's"
+    return _package_verdict(path, now, strict, defer)
+
+
+def replaced_why(pid: int, defer: bool = False) -> str | None:
+    """De un proceso cuyo intérprete se sustituyó en marcha (REPLACED): None si lo sustituyó su paquete y el de ahora es el
+    del paquete; si no, por qué no. En un sistema sin base de paquetes que Arx lea no hay a quién preguntar: None."""
+    from arx.modules import exeid, pkgdb, procid
+    link = procid.running_exe(pid)
+    if link is None:
+        return GONE
+    if pkgdb.backend() == "none":
+        return None
+    path = link.removesuffix(" (deleted)")
+    by = exeid.replaced(f"{PROC}/{pid}/exe", path, procid.started_at(pid), ask=not defer)
+    if by is None:
+        return PENDING
+    if by not in (exeid.UPDATED, exeid.COPY):
+        return f"interpreter: {path} was replaced, and not by its package"
+    now = procid.system_file(path)
+    return f"interpreter: {path} was removed" if now is None else _package_verdict(path, now, False, defer)
+
+
+def _package_verdict(path: str, now, strict: bool, defer: bool) -> str | None:
+    """package_why, guardado por fichero."""
     key = (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns, strict)
     with _lock:
         why, at = _verdicts.get(key, (PENDING, float("-inf")))
@@ -223,7 +248,8 @@ def verify_pending() -> bool:
     with _lock:
         todo = dict(_todo)
         _todo.clear()
-    done = False
+    from arx.modules import exeid
+    done = exeid.ask_pending()
     for key, path in todo.items():
         done = _judge(key, path) != PENDING or done
     return done

@@ -11480,8 +11480,8 @@ ES = {
         "alguien intentó parar el vigía de DNS de Arx sin una cuenta de Arx ({n} vez/veces): sigue escuchando",
     "stopping what Arx watches is what an intruder does first; to stop it on purpose: arx protect unlock (with an account)":
         "parar lo que vigila Arx es lo primero que hace un intruso; para pararlo a propósito: arx protect unlock (con una cuenta)",
-    "DNS watch: new Arx code installed; restarting while the guard watches DNS":
-        "vigía de DNS: hay código nuevo de Arx instalado; se reinicia mientras el guardián mira el DNS",
+    "DNS watch: new Arx or Python code installed; restarting while the guard watches DNS":
+        "vigía de DNS: hay código nuevo de Arx o de Python instalado; se reinicia mientras el guardián mira el DNS",
     "Arx's DNS watch ({unit}) has not written anything for {age}":
         "el vigía de DNS de Arx ({unit}) no ha escrito nada en {age}",
     "it is what lets Arx judge a connection opened at boot with the DNS answers of that moment":
@@ -13257,6 +13257,10 @@ ES = {
     "--accept-lockout":
         "Para bloquearla igualmente (si nadie más puede entrar, solo se entrará por la consola de tu proveedor):  "
         "sudo arx authorize {pid} --accept-lockout",
+    "{unit} (process {pid}) still runs the Python from before its package was updated: Arx renews it by itself":
+        "{unit} (proceso {pid}) sigue con el Python de antes de actualizarse su paquete: Arx lo renueva solo",
+    "until then Arx's gate gives that process nothing. Nothing to do: it takes a moment if the guard is watching DNS, and 16 minutes at most":
+        "hasta entonces el gate de Arx no le da nada a ese proceso. No hay que hacer nada: es un momento si el guardián mira el DNS, y 16 minutos como mucho",
     "Arx's gate does not take process {pid} as {unit}: {why}":
         "el gate de Arx no toma el proceso {pid} como {unit}: {why}",
     "a process of Arx runs Arx's own program with the system's Python and nothing else, started by a unit whose settings do not change what it runs. If you changed the unit, keep only limits, priorities, order, restarts, isolation or a proxy; if it was not you, look at:  systemctl cat {unit}":
