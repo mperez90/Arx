@@ -2296,7 +2296,9 @@ class Prepared:
     def __init__(self, path: Path, tmp: Path, raw: bytes):
         self.path, self.tmp, self.raw = path, tmp, raw
 
-    def commit(self) -> None:
+    def commit(self, sync: bool = True) -> None:
+        """`sync=False`: sin el fsync del directorio. Tras un corte puede volver el fichero de antes: solo para quien sabe
+        seguir desde él y sincroniza el directorio antes de lo que ya no se podría rehacer."""
         key = str(self.path)
         with _write_lock(key):
             try:
@@ -2305,7 +2307,8 @@ class Prepared:
                 _drop_temp(self.tmp)
                 raise about(e, self.path)
             try:
-                _fsync_dir(self.path.parent)
+                if sync:
+                    _fsync_dir(self.path.parent)
             except OSError as e:
                 _last_written.pop(key, None)
                 raise not_durable(key, e) from e

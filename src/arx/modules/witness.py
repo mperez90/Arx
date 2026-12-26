@@ -177,6 +177,22 @@ def rekey_ready(cfg: dict | None = None) -> bool:
     return all((st.get(t["url"]) or {}).get("rekey") is True for t in targets)
 
 
+def fs_anchor(url: str, head: dict) -> dict | None:
+    """0.1.3 (fsseal): con qué comprueba ese testigo los sellos por línea, por el canal fijado, si los conoce («fs1») y
+    aún no dijo que tiene los de este árbol. None si no toca."""
+    tst = _target_state(url)
+    if not head.get("fs_tree") or tst.get("fs1") is not True or tst.get("wfs") == head["fs_tree"]:
+        return None
+    anc = logchain.anchor()
+    fs = anc.get("fs")
+    return {**fs, "id": anc["id"]} if fs and anc.get("id") == head.get("id") else None
+
+
+def _plain_anchor(anc: dict) -> dict:
+    """El ancla sin las llaves por línea: van aparte (fs_anchor), cuando el testigo dice que las conoce."""
+    return {k: v for k, v in anc.items() if k != "fs"}
+
+
 def _caps(resp: dict) -> set:
     c = resp.get("caps") if isinstance(resp, dict) else None
     return {x for x in c if isinstance(x, str)} if isinstance(c, list) else set()
@@ -478,13 +494,15 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         if _target_state(url).get("gap_ok"):
             extra["gap_ok"] = True   # lo que el testigo pidió ya no está aquí (recortado antes de salir): que lo anote
         if head.get("id") and head.get("id") != cur.get("id") and cur.get("id"):
-            extra["anchor"] = logchain.anchor()   # la cadena empezó de nuevo aquí: el testigo lo avisa y sigue
+            extra["anchor"] = _plain_anchor(logchain.anchor())   # la cadena empezó de nuevo aquí: el testigo lo avisa y sigue
         elif (ra := rekey_anchor(url, head)) is not None:
             extra["anchor"] = ra
         elif extra.get("gap_ok") and lines:
             rs = _resync(path, lines, _target_state(url).get("wkep"))
             if rs:
                 extra["resync"] = rs   # N1: con qué cabeza y pasos sigue la llave tras el hueco
+        if (fs := fs_anchor(url, head)) is not None:
+            extra["fs"] = fs
         tst = _target_state(url)
         if batches == 0 and _SOURCE[0] == "service" and int(tst.get("skel_next") or 0) < int(tst.get("skel_total") or 0):
             nxt = int(tst.get("skel_next") or 0)   # revisión C1: la siguiente página del esqueleto de certificados
@@ -539,6 +557,9 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
                 values["skel_next"] = resp["skel_next"]
             values["kd2"] = "kd2" in _caps(resp)   # T3: lo que sabe derivar este testigo
             values["rekey"] = "rekey" in _caps(resp)   # gatesign: y si sigue una llave sustituida
+            values["fs1"] = "fs1" in _caps(resp)   # 0.1.3: y si comprueba los sellos por línea
+            if isinstance(ack.get("fs"), str):
+                values["wfs"] = ack["fs"][:16]
             if isinstance(ack.get("rekey_ep"), int):
                 values["wrekey"] = ack["rekey_ep"]
             if resp.get("_peer"):
@@ -593,7 +614,7 @@ def rekey_anchor(url: str, head: dict) -> dict | None:
         return None
     anc = logchain.anchor()
     if anc.get("id") == head.get("id") and type(anc.get("ep")) is int and anc["ep"] >= head["rekey_ep"]:
-        return {**anc, "rekey": True}
+        return {**_plain_anchor(anc), "rekey": True}
     return None
 
 
@@ -899,6 +920,7 @@ def pair(url: str, pin: str, code: str, name: str | None = None, wkey: str | Non
         sec = secret()
         pub = public_hex(sec)
         anchor = logchain.anchor()
+    anchor = _plain_anchor(anchor)
     body = {"code": str(code).strip(), "pub": pub, "host": socket.gethostname()[:128], "version": __version__,
             "anchor": anchor, "interval": settings()["interval_s"], "boot_id": _boot_id()}
     # 0.1.2 · lim-confianza (L3-2): la pública con la que empezó el sello público y los certificados de época: con

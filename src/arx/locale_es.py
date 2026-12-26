@@ -9968,6 +9968,60 @@ ES = {
         'la retención del registro de incidentes borró {removed} aunque tenía menos de {d} días: alguien puede estar llenando el registro para empujar fuera las pruebas',
     'the incident log retention removed the oldest set-aside file(s): {removed}':
         'la retención del registro de incidentes borró el/los apartado(s) más viejo(s): {removed}',
+    'the per-line seal does not match (the line is not the one Arx wrote)':
+        'el sello de la línea no coincide (la línea no es la que escribió Arx)',
+    'the per-line seal is not readable':
+        'el sello de la línea no se puede leer',
+    'the lines bound without a per-line seal are not the ones there are':
+        'las líneas sin sello propio que se ataron no son las que hay',
+    'the retention of the log does not say why it removed a file':
+        'la retención del registro no dice por qué borró un fichero',
+    'the retention of the log used a rule that is not the sealed one':
+        'la retención del registro usó una regla que no es la sellada',
+    'part of the per-line seal is missing':
+        'falta parte del sello de la línea',
+    'the per-line keys were replaced without the line that says so':
+        'las llaves por línea se cambiaron sin la línea que lo dice',
+    'the per-line keys do not follow (from {a} to {b})':
+        'las llaves por línea no son seguidas (de {a} a {b})',
+    'the binding of the lines without a per-line seal does not match':
+        'el sello que ata las líneas sin sello propio no coincide',
+    'the retention of the log removed {name}, which its rule keeps':
+        'la retención del registro borró {name}, que su regla guarda',
+    '{n} line(s) without a per-line seal are not bound to the chain':
+        '{n} línea(s) sin sello propio no están atadas a la cadena',
+    '{n} sealed line(s) are missing':
+        'faltan {n} línea(s) selladas',
+    'the retention rule of the log is not readable':
+        'la regla de retención del registro no se puede leer',
+    'the incident log keeps {files} set-aside file(s) whole, {mb} MiB of compacted ones, {days} day(s) (0 = no age limit)':
+        'el registro de incidentes guarda {files} apartado(s) enteros, {mb} MiB de compactados, {days} día(s) (0 = sin límite de edad)',
+    'the incident log now keeps less: {files} set-aside file(s) whole, {mb} MiB of compacted ones, {days} day(s) (0 = no age limit). What is less than {d} days old stays under the rule before. If you did not change it, check who edited the Arx configuration':
+        'el registro de incidentes guarda ahora menos: {files} apartado(s) enteros, {mb} MiB de compactados, {days} día(s) (0 = sin límite de edad). Lo que tiene menos de {d} días sigue con la regla de antes. Si no lo cambiaste tú, mira quién editó la configuración de Arx',
+    'the file with the per-line keys of the incident log disappeared or was changed':
+        'el fichero con las llaves por línea del registro de incidentes desapareció o se cambió',
+    'the last {n} line(s) of the incident log are missing: Arx had sealed and written up to line {b}, and the log and its state end at line {a}':
+        'faltan las últimas {n} línea(s) del registro de incidentes: Arx había sellado y escrito hasta la línea {b}, y el registro y su estado acaban en la línea {a}',
+    '{n} line(s) were sealed and did not reach the incident log (the write was cut: a power failure, a stop or a full disk); the log goes on with the next key':
+        '{n} línea(s) se sellaron y no llegaron al registro de incidentes (la escritura se cortó: un corte de luz, una parada o el disco lleno); el registro sigue con la llave siguiente',
+    'the incident log has lines without a per-line seal that do not follow the last one Arx sealed':
+        'el registro de incidentes tiene líneas sin sello propio que no siguen a la última que selló Arx',
+    '{n} line(s) of the incident log were written by an earlier version of Arx, without a per-line seal: this line binds them to the chain':
+        '{n} línea(s) del registro de incidentes las escribió una versión anterior de Arx, sin sello propio: esta línea las ata a la cadena',
+    'the last {n} line(s) Arx sealed and wrote are not in the log':
+        'las últimas {n} línea(s) que Arx selló y escribió no están en el registro',
+    '  lines with their own seal: from {seq} on · checked with the anchor {ok}':
+        '  líneas con sello propio: desde la {seq} · comprobadas con el ancla {ok}',
+    '  ⓘ line {seq} says that {n} line(s) before it were sealed and never written (a write that was cut)':
+        '  ⓘ la línea {seq} dice que {n} línea(s) anteriores se sellaron y no se escribieron (una escritura cortada)',
+    'days a set-aside incident log file is kept; 0 removes none because of its age':
+        'días que se guarda un fichero apartado del registro de incidentes; 0 no borra ninguno por su edad',
+    'log retention rule':
+        'regla de retención del registro',
+    'log seal':
+        'sello del registro',
+    'The same anchor with the key of every line (long: for a password manager). It also checks each line on its own:':
+        'La misma ancla con la llave de cada línea (larga: para un gestor de contraseñas). Comprueba además cada línea por separado:',
     'the anchor is older than the oldest log file kept: the seals are checked with the local key only':
         'el ancla es anterior al fichero más viejo que se guarda: los sellos se comprueban solo con la llave local',
     "the oldest log file kept continues {name}, which Arx's retention never removed: something else deleted it":

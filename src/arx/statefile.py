@@ -242,6 +242,7 @@ _ENTRIES = (
     StateFile("logchain.json", "logchain"),
     StateFile("logchain.key", "logchain", shape="bin", kernel_guarded=True),
     StateFile("logchain.sign", "logchain", shape="bin", kernel_guarded=True),
+    StateFile("logchain.tree", "logchain", shape="bin", kernel_guarded=True),     # 0.1.3 (fsseal)
     StateFile("maintainers.pinned", "selfprotect", shape="bin"),
     StateFile("maturation-hwm.json", "baseline", run_overlay=True, lock="baseline_hwm"),
     StateFile("memory-restarts.json", "vitals"),   # reinicios por memoria (sobreviven al reinicio)
@@ -399,15 +400,15 @@ _GUARDED = tuple(e for e in _ENTRIES if e.kernel_guarded)
 # (gate-totp.json.locked-arx-sec-<ns>: bpflsm.PIN_PREFIX) y sus escrituras a medio hacer, las del gate y tpmseal
 # (.<nombre>.<pid>.tmp y .old) y las de config.write_json (.<nombre>.<pid>.<8 hex>.tmp)
 # 0.1.2 (gatesign): y las llaves de Arx que tiene el gate (witness.key, node.key, node.x25519, logchain.key,
-# logchain.sign) con sus escrituras a medio hacer: las de ahora (.<nombre>.<16 hex>.tmp de gatesign._create_hex y
+# logchain.sign, logchain.tree) con sus escrituras a medio hacer: las de ahora (.<nombre>.<16 hex>.tmp de gatesign._create_hex y
 # .<nombre>.<16 hex>.new de logchain._key_file_new), las de antes (.<nombre>.<pid>.tmp) y el temporal de un gate
 # anterior ya reclamado para ponerlo a ceros (.arx-orphan.<16 hex>). KEY_TEMP es también lo que el gate quita al
 # arrancar (gatesign._drop_orphans): un solo patrón para los dos
-KEY_TEMP_RE = (r"\.(?:witness\.key|node\.key|node\.x25519|logchain\.(?:key|sign))\.(?:[0-9a-f]{16}|[0-9]+)"
+KEY_TEMP_RE = (r"\.(?:witness\.key|node\.key|node\.x25519|logchain\.(?:key|sign|tree))\.(?:[0-9a-f]{16}|[0-9]+)"
                r"\.(?:tmp|new)|\.arx-orphan\.[0-9a-f]{16}")
 KEY_TEMP = re.compile(r"^(?:" + KEY_TEMP_RE + r")$")
 _GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-arx-sec-\d+)?|tpm-auth\.key|witness\.key|node\.key|"
-                           r"node\.x25519|logchain\.(?:key|sign)|"
+                           r"node\.x25519|logchain\.(?:key|sign|tree)|"
                            r"\.(?:gate-totp\.json|tpm-auth\.key|witness\.key|node\.key|node\.x25519)\.\d+"
                            r"(?:\.[0-9a-f]{8})?"
                            r"\.(?:tmp|old)|" + KEY_TEMP_RE + r")$")

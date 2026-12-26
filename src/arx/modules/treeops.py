@@ -41,8 +41,8 @@ TMP_NAME = ".arx-tmp"
 # órdenes (gate_state.json, witness_state.json y witness_pause.json, logchain.json, logchain-keysteps.json) no es de
 # esta clase: lo juzgan sus sellos y su cadena
 STORE_PREFIXES = ("gate-auth.json", "gate-totp.", "gate-seen.json", ".gate-", "gate_events", "gate_files.jsonl",
-                  "incidents", "logchain-certs", "logchain.key", "logchain.sign", "node.key", "node.x25519",
-                  "witness.key")
+                  "incidents", "logchain-certs", "logchain.key", "logchain.sign", "logchain.tree",
+                  "node.key", "node.x25519", "witness.key")
 STORE_SUFFIXES = (".tpmkey",)
 
 
