@@ -133,7 +133,7 @@ exit 0
                      and os.path.exists("/bin/bash"), "dpkg-guard lee /proc y dpkg-deb (Linux)")
 class DpkgGuardTimeout(unittest.TestCase):
     """05-A10: dpkg-guard corre antes de cada dpkg. Un Arx que no contesta no puede colgar dpkg: pasado el tope, no
-    estorba (y lo dice). Un «negado» (3) sigue parando. La copia del guardián cambia solo la ruta de /usr/bin/arx y el
+    estorba (y lo dice). Un «negado» (3) sigue parando. La copia del guardián cambia solo las rutas de Arx y el
     tope (20 s → 1 s); el padre «dpkg» es un bash con ese argv[0] y los argumentos de verdad."""
 
     def setUp(self):
@@ -150,6 +150,7 @@ class DpkgGuardTimeout(unittest.TestCase):
         self.assertIn("dpkg-query -W -f='${Version}' arx", guard)
         with open(self.guard, "w") as f:
             f.write(guard.replace("/usr/bin/arx", arx).replace("/etc/arx", self.etc)
+                    .replace("/var/lib/arx", os.path.join(self.d, "var-arx")).replace("/usr/lib/arx", os.path.join(self.d, "lib-arx"))
                     .replace("GUARD_TIMEOUT=20", "GUARD_TIMEOUT=1")
                     .replace("dpkg-query -W -f='${Version}' arx", "echo 0.0.5"))     # el Arx instalado: 0.0.5
         self.deb = self.build("old", "0.0.1")

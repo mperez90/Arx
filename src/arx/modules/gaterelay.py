@@ -62,7 +62,8 @@ PRELOAD = ("arx.config", "arx.i18n", "arx.locale_es", "arx.runcmd", "arx.modules
            "arx.modules.bpflsm", "arx.modules.selfprotect", "arx.modules.gate", "arx.modules.provenance",
            "arx.modules.pkgdb", "arx.modules.pkgseal", "arx.modules.aptchain", "arx.modules.fsworker",
            "arx.modules.statsig", "arx.modules.upgrade_permit", "arx.modules.service", "arx.modules.rpmtrust",
-           "arx.modules.rpmdb", "arx.modules.arxprog", "arx.modules.unitcheck", "arx.modules.procid")
+           "arx.modules.rpmdb", "arx.modules.arxprog", "arx.modules.unitcheck", "arx.modules.procid",
+           "arx.modules.exeid", "arx.modules.pkgtx", "arx.modules.procsig")
 
 
 def read_state(path: str = STATE) -> dict:
@@ -166,7 +167,7 @@ def runs_arx(pid: int) -> str | None:
     why = arxprog.why_not(pid, strict=True)
     if why == arxprog.PENDING:
         return "no proof: the package of its interpreter is not verified yet"
-    if why == arxprog.REPLACED:
+    if why in (arxprog.REPLACED, arxprog.REMOVED):
         return "no proof: its interpreter was replaced after it started"
     return why
 

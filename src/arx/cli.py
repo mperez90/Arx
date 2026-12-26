@@ -180,9 +180,8 @@ def cmd_accept(args: argparse.Namespace) -> int:
         ok, msg = selfnet.accept_egress(None)
         print(msg)
         return 0 if ok else 1
-    st = response.load_findings()
     if args.fp is None:
-        open_ = [(fp, e) for fp, e in st.items() if e.get("set")]
+        open_ = list(response.acceptable_findings().items())
         if not open_:
             print(tr("No baseline findings waiting to be accepted."))
             return 0
@@ -192,6 +191,7 @@ def cmd_accept(args: argparse.Namespace) -> int:
                      fp=fp, detail=e.get('detail'), seen=e.get('seen'), v=e.get('last_seen', '')[:16]))
         print(tr("\nAccept one with:  arx accept <id>"))
         return 0
+    st = response.load_findings()
     egress = st.get(args.fp) if isinstance(st.get(args.fp), dict) else {}
     if egress.get("set") == "egress_hosts":
         # M1: un servidor de salida del sistema entre los que Arx nunca corta: lo anota el gate en su estado sellado,
