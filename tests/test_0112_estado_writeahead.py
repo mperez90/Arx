@@ -56,6 +56,7 @@ class Base(unittest.TestCase):
         config._overlay.clear()
         config._unwritable_paths.clear()
         config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        self.addCleanup(config.forget_failures)   # lo apuntado aquí no pasa a la prueba siguiente
         self.addCleanup(config._overlay.clear)
         config.degrade_when_unwritable(False)
         self.addCleanup(config.degrade_when_unwritable, False)
