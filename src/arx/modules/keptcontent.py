@@ -19,7 +19,9 @@ paquete), «disk» (lo mismo, pero ya se dijo), «wait» (se está cambiando) y 
 mismo, distinto de lo comprobado, y el sistema de ficheros no apuntó ningún cambio. Una escritura normal cambia el ctime,
 y leer con O_DIRECT lleva antes al disco lo que esté pendiente: nunca es «memory».
 
-Todo corre en el hilo de privcontent, detrás de lo suyo: un disco lento no para al guardián.
+Corre en su propio hilo, y cede el paso a privcontent. Cada lectura dice dónde está: si una no vuelve (un NFS sin
+servidor), otro hilo sigue con todo lo que no depende de ella, y lo que queda sin comprobar se cuenta y se repite. Si el
+disco da errores, lo que hay en la memoria no se toca: puede ser la única copia.
 """
 from __future__ import annotations
 
@@ -42,19 +44,28 @@ from arx.modules import privcontent as pc, statsig, vitals
 from arx.textio import textlines
 
 ROUND_S = 290.0            # lo más que pasa una biblioteca sin leerse
-PROGRAMS_S = 1200.0        # y un programa de un servicio (dockerd solo, 65 MB)
+PROGRAMS_S = 1200.0        # y un programa de un servicio (dockerd solo, 65 MB); los que dejan entrar, en ROUND_S
 LIST_S = 240.0             # cada cuánto se mira qué tienen cargado los procesos de root: lo nuevo se lee en el acto
-UNITS_S = 1800.0           # y qué ejecutan systemd, cron y los paquetes
+UNITS_S = 1800.0           # y qué ejecutan systemd, cron y los paquetes, si no cambia nada; si cambia, en ese barrido
 BLOCK = 64 << 10
 FIRST_BYTES = 8 << 20      # lo mínimo por barrido, para que la primera vuelta (que resume entero cada fichero) no se alargue
 GAP_S = 30.0               # lo que puede tardar el barrido siguiente
 FILE_COST = 64 << 10       # lo que cuesta abrir uno, en bytes leídos
-SWEEP_BYTES = 128 << 20    # y nunca más de esto en un barrido
-ACCOUNT_MAX = 4 << 20
+SWEEP_BYTES = 128 << 20    # y nunca más de esto en un barrido; un cuarto se guarda para los turnos largos
+ACCOUNT_MAX = 32 << 20     # lo que se guarda entero para enseñar qué cambia; lo mayor, por resumen, como una biblioteca
 ACCOUNTS_MAX = 2048
 FILES_MAX = 16384
 AGAIN_S = 2.0              # tras un programa que da poderes: las cuentas, como mucho cada tanto…
 LIBS_AGAIN_S = 10.0        # …y sus bibliotecas; lo que no toca aún se hace al cumplirse, no se salta
+RETRY_S = 30.0             # lo que no se pudo comprobar se repite en el barrido siguiente, y cada vez más espaciado…
+RETRY_MAX_S = 960.0        # …hasta esto
+VIAS_MAX = 16              # procesos por los que se puede llegar a un fichero de otra raíz
+STEP_S = 20.0              # sin avanzar en una lectura: sigue otro hilo
+ASK_STEP_S = 75.0          # y en una pregunta al gestor de paquetes, que ya tiene sus plazos
+SLOW_S = 10.0              # si contesta tan tarde, se deja de preguntar un rato
+SLOW_OFF_S = 300.0
+TRAPPED_MAX = 4            # hilos esperando a la vez; con 8 en todo Arx, hangguard lo reinicia
+ASKED_MAX = 32
 LINES_MAX = 20
 SINCE_MAX = 8
 
@@ -74,38 +85,84 @@ PKG_HOOKS = "/var/lib/dpkg/info"
 HOOK_ENDS = (".preinst", ".postinst", ".prerm", ".postrm", ".config")
 LIB_GLOBS = ("/lib/ld-*.so*", "/lib64/ld-*.so*", "/lib/*/ld-*.so*", "/usr/libexec/sudo/*.so", "/usr/lib/sudo/*.so")
 LD_CACHE = "/etc/ld.so.cache"
+AUTH_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/lib/openssh",
+             "/usr/libexec", "/usr/libexec/openssh", "/usr/libexec/sssd", "/usr/lib/sssd", "/usr/lib/systemd",
+             "/lib/systemd", "/usr/lib/polkit-1", "/usr/lib/cockpit", "/usr/lib/gdm3")
 
 ACCOUNT, LIBRARY, RUN = "account", "library", "run"
 # donde solo root pone directorios: se abre sin mirar antes si hay un FUSE de un usuario en el camino
 ROOTS_OWN = ("/etc/", "/usr/", "/lib", "/bin/", "/sbin/", "/run/systemd/", "/var/lib/dpkg/", "/var/spool/cron/")
 
 _lock = threading.RLock()
+_cond = threading.Condition(_lock)
 _known: dict[str, dict] = {}       # quién es (ruta, o el objeto cargado) → lo comprobado de su versión
 _by_id: dict[tuple, dict] = {}     # (dev, ino) → lo mismo, para quien pregunta con un `stat`
-_files: dict[str, dict] = {}       # lo que va por turnos: {path, kind, via: (pid, rango) | None, pids, at, size, round}
+_files: dict[str, dict] = {}       # lo que va por turnos: {path, kind, via: (pid, rango) | None, vias, pids, at, size, round}
 _loaded: dict[int, tuple] = {}     # proceso de root → (cuándo nació y cuánto ocupa, lo que tiene cargado)
-_twins: dict[tuple, float] = {}    # el mismo fichero visto desde varios contenedores se lee una vez por vuelta
 _programs: dict[str, tuple] = {}   # programa → (su versión, la de ld.so.cache, sus bibliotecas)
+_elfs: dict[str, tuple] = {}       # programa o biblioteca → (su versión, lo que pide al cargarse)
 _ran: dict[str, set] = {}          # programas ejecutados con las bibliotecas por mirar → sus procesos
 _told: dict[str, tuple] = {}       # ruta → el contenido que ya se avisó
 _libs_at: dict[str, float] = {}
+_asked: list[dict] = []            # avisos ya enviados de los que falta buscar quién entró entre tanto
 _when: dict = {}
 _admins: set[int] = {0}
 _state: dict = {}
+_worker: dict = {"thread": None, "gen": 0, "asking": None}
+_step: dict = {"name": None, "path": None, "dev": None, "at": None, "limit": STEP_S}   # dónde está el hilo, y desde cuándo
+_trapped: list[dict] = []          # los hilos que no han vuelto, y de qué
+_mine = threading.local()          # de cada hilo: su número, su sitio para leer, y si lo último que abrió no existe
 
 
 def _zero() -> None:
-    _when.update(sweep=None, turn=None, listed=None, units=None, accounts_at=None, accounts=False, sig=None)
+    _when.update(sweep=None, turn=None, listed=None, units=None, slow=None, accounts_at=None, accounts=False, sig=None)
     _state.clear()
     _state.update(sweeps=0, bytes=0, last_bytes=0, checks=0, ok=0, memory=0, package=0, disk=0, wait=0, unread=0,
-                  silent=0, cleaned=0, account_paths=[], units=[], late=0, last_ms=None)
+                  silent=0, cleaned=0, account_paths=[], units=[], said={}, late=0, last_ms=None, omitted=0,
+                  pending_accounts=[], replaced=0)
 
 
 _zero()
 
 
+# ── por dónde va ─────────────────────────────────────────────────────────────
+class _Replaced(BaseException):
+    """Este hilo volvió de una espera larga y ya hay otro en su lugar: lo suyo termina aquí."""
+
+
+def _beat(name: str | None = None, path: str | None = None, dev: str | None = None,
+          limit: float | None = None) -> None:
+    """El hilo propio dice por dónde va; sin argumentos, que avanza. Nunca con `_lock` cogido."""
+    gen = getattr(_mine, "gen", None)
+    if gen is None:
+        return
+    if gen != _worker["gen"]:
+        raise _Replaced
+    if name is not None:
+        _step.update(name=name, path=path, dev=dev, limit=limit or STEP_S)
+    _step["at"] = time.monotonic()
+
+
+def _place() -> dict:
+    """Por dónde va, para volver a decirlo después de otra cosa."""
+    return {k: _step[k] for k in ("name", "path", "dev", "limit")}
+
+
+def _blocked(name: str, path: str | None = None, dev: str | None = None) -> bool:
+    """¿Espera ya un hilo por eso mismo, o por algo del mismo sistema de ficheros de red?"""
+    if not _trapped:
+        return False
+    from arx.modules import fusefence
+    with _lock:
+        _trapped[:] = [t for t in _trapped if t["thread"].is_alive()]
+        held = list(_trapped)
+    return any(t["name"] == name or (dev is not None and t["dev"] == dev)
+               or (path is not None and t["point"] is not None and fusefence.under(path, t["point"])) for t in held)
+
+
 # ── leer ─────────────────────────────────────────────────────────────────────
 def _count(n: int) -> None:
+    _beat()
     _state["bytes"] += n
     _state["last_bytes"] += n
 
@@ -129,9 +186,25 @@ def from_cache(fd: int, limit: int) -> bytes | None:
 
 
 def from_disk(fd: int, size: int) -> bytes | None:
-    """El fichero entero, del disco (O_DIRECT); None donde el sistema de ficheros no lo garantiza."""
+    """El fichero entero, del disco (O_DIRECT); None donde el sistema de ficheros no lo garantiza. pc.DiskError."""
     parts: list[bytes] = []
-    return b"".join(parts) if pc.disk_read(fd, size, lambda b: parts.append(bytes(b))) else None
+    return b"".join(parts) if _disk(fd, size, lambda b: parts.append(bytes(b))) else None
+
+
+def _disk(fd: int, size: int, sink) -> bool:
+    def one(data) -> None:
+        _aside()
+        sink(data)
+    _beat()
+    read = pc.disk_read(fd, size, one)
+    if read is None:
+        raise pc.DiskError(errno.EIO, os.strerror(errno.EIO))
+    return read
+
+
+def _disk_sha(fd: int, size: int) -> str | None:
+    h = hashlib.sha256()
+    return h.hexdigest() if _disk(fd, size, h.update) else None
 
 
 def _fast(data) -> int | bytes:
@@ -140,14 +213,17 @@ def _fast(data) -> int | bytes:
 
 
 _KEYED = sys.hash_info.algorithm.startswith("siphash") and bool(sys.flags.hash_randomization)
-_buffer = mmap.mmap(-1, BLOCK)   # del hilo: leer siempre en el mismo sitio cuesta un tercio que pedir memoria cada vez
 
 
 def _block(fd: int, i: int) -> memoryview:
-    """El trozo `i` como lo da la caché; vale hasta el siguiente."""
-    n = os.preadv(fd, [_buffer], i * BLOCK)
+    """El trozo `i` como lo da la caché; vale hasta el siguiente. Leer siempre en el mismo sitio cuesta un tercio que
+    pedir memoria cada vez."""
+    buf = getattr(_mine, "buffer", None)
+    if buf is None:
+        buf = _mine.buffer = mmap.mmap(-1, BLOCK)
+    n = os.preadv(fd, [buf], i * BLOCK)
     _count(n)
-    return memoryview(_buffer)[:n].toreadonly()
+    return memoryview(buf)[:n].toreadonly()
 
 
 def _in_cache(fd: int, size: int) -> list[bool] | None:
@@ -169,6 +245,7 @@ def _same_blocks(fd: int, size: int, blocks: list) -> bool | None:
     there = _in_cache(fd, size)
     try:
         for i, want in enumerate(blocks):
+            _aside()
             if (there is None or there[i]) and _fast(_block(fd, i)) != want:
                 return False
     except OSError:
@@ -193,23 +270,43 @@ def _put_back(fd: int, there: list[bool] | None) -> None:
 
 
 def _open(item: dict) -> int | None:
+    """None si no se pudo; `_mine.missing` dice si es que no existe."""
     from arx.modules import fusefence
-    path = item["path"]
+    path, dev = item["path"], item.get("dev")
+    _mine.missing = False
     if item.get("via"):
-        pid, rng = item["via"]
-        return fusefence.safe_open(f"/proc/{pid}/map_files/{rng}")
+        _mine.missing = True
+        for pid, rng in item.get("vias") or [item["via"]]:   # el mismo fichero, por cualquiera de los que lo tienen
+            if _blocked(f"pid:{pid}", dev=dev):
+                _mine.missing = False
+                continue
+            _beat(f"pid:{pid}", dev=dev)
+            fd = fusefence.safe_open(f"/proc/{pid}/map_files/{rng}")
+            if fd is not None:
+                return fd
+            _mine.missing = _mine.missing and fusefence.last_why() == "missing"
+        return None
+    if _blocked(path, path):
+        return None
+    _beat(path, path)
     if path.startswith(ROOTS_OWN):
         try:
             return os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
         except OSError as e:
             if e.errno != errno.ELOOP:
+                _mine.missing = e.errno in (errno.ENOENT, errno.ENOTDIR)
                 return None
-    return fusefence.safe_open(path)   # un enlace, o el directorio de una cuenta: sin esperar al demonio de un FUSE suyo
+    fd = fusefence.safe_open(path)   # un enlace, o el directorio de una cuenta: sin esperar al demonio de un FUSE suyo
+    _mine.missing = fd is None and fusefence.last_why() == "missing"
+    return fd
 
 
 def _regular(path: str) -> tuple[str, os.stat_result] | None:
     """(la ruta sin enlaces, su stat) si es un fichero normal; con el mismo cuidado que `_open`."""
     from arx.modules import fusefence
+    if _blocked(path, path):
+        return None
+    _beat(path, path)
     try:
         st = os.lstat(path) if path.startswith(ROOTS_OWN) else None
     except (OSError, ValueError):
@@ -225,7 +322,11 @@ def _look(fd: int, small: bool) -> tuple[dict | None, bytes | None, list | None]
     sola lectura."""
     if small:
         data = from_cache(fd, ACCOUNT_MAX)
-        return (None, None, None) if data is None else ({"sha256": hashlib.sha256(data).hexdigest()}, data, None)
+        if data is None:
+            return None, None, None
+        view = memoryview(data)
+        return ({"sha256": hashlib.sha256(data).hexdigest()}, data,
+                [_fast(view[at:at + BLOCK]) for at in range(0, len(data), BLOCK)] if len(data) > BLOCK else None)
     sha, md5, blocks = hashlib.sha256(), hashlib.new("md5", usedforsecurity=False), []
     size = os.fstat(fd).st_size
     if size > pc.MAX_BYTES:
@@ -233,6 +334,7 @@ def _look(fd: int, small: bool) -> tuple[dict | None, bytes | None, list | None]
     there = _in_cache(fd, size)
     try:
         for i in range((size + BLOCK - 1) // BLOCK):
+            _aside()
             data = _block(fd, i)
             sha.update(data)
             md5.update(data)
@@ -243,19 +345,42 @@ def _look(fd: int, small: bool) -> tuple[dict | None, bytes | None, list | None]
     return {"sha256": sha.hexdigest(), "md5": md5.hexdigest()}, None, blocks
 
 
-def _keep(key: str, st: os.stat_result, stamp: str | None, sha: str, how: str, blocks: list | None) -> None:
+def _keep(key: str, st: os.stat_result, stamp: str | None, sha: str, how: str, blocks: list | None,
+          gen=None) -> None:
     now = time.time()
     # escrito hace un instante: quien lo tuviera abierto en memoria (mmap) puede cambiarlo aún con la misma fecha
     rec = {"stamp": stamp, "sha256": sha, "how": how, "good_at": now, "blocks": blocks,
            "fresh": now - st.st_ctime < pc.CHANGED_S, "id": (st.st_dev, st.st_ino)}
     if how == "package":
         from arx.modules import pkgdb
-        rec["gen"] = pkgdb.generation()
+        rec["gen"] = pkgdb.generation() if gen is None else gen
     with _lock:
         old = _known.get(key)
         if old is not None and _by_id.get(old["id"]) is old:
             del _by_id[old["id"]]
         _known[key] = _by_id[rec["id"]] = rec
+
+
+def _forget(key: str) -> None:
+    with _lock:
+        rec = _known.pop(key, None)
+        if rec is not None and _by_id.get(rec["id"]) is rec:
+            del _by_id[rec["id"]]
+
+
+def _ref(path: str, st: os.stat_result) -> tuple[str | None, set | None] | None:
+    """Lo que dice de ese fichero su paquete; None si ahora no hay quien conteste a tiempo."""
+    now = time.monotonic()
+    if _blocked("owners") or (_when["slow"] is not None and now - _when["slow"] < SLOW_OFF_S):
+        return None
+    step = _place()
+    _beat("owners", limit=ASK_STEP_S)
+    out = pc._reference(path, st)
+    _beat(**step)
+    if time.monotonic() - now > SLOW_S:
+        _when["slow"] = time.monotonic()
+        return None
+    return out
 
 
 def _still(rec: dict, st: os.stat_result) -> None:
@@ -267,7 +392,7 @@ def _still(rec: dict, st: os.stat_result) -> None:
 def judge(fd: int, key: str, path: str, kind: str) -> dict:
     """{verdict, path, sha256, package, want, clean, lines} de lo que da ahora la caché de ese fichero abierto."""
     st = os.fstat(fd)
-    stamp, known, small = statsig.stamp(st), _known.get(key), kind == ACCOUNT
+    stamp, known, small = statsig.stamp(st), _known.get(key), kind == ACCOUNT and st.st_size <= ACCOUNT_MAX
     same = known is not None and stamp is not None and known["stamp"] == stamp
     out = {"path": path, "kind": kind, "since": known["good_at"] if known else None}
     _state["checks"] += 1
@@ -290,26 +415,43 @@ def judge(fd: int, key: str, path: str, kind: str) -> dict:
         if same and (small or known["blocks"] is not None):
             _still(known, st)
         else:
-            _keep(key, st, stamp, sha, known["how"], blocks)
+            _keep(key, st, stamp, sha, known["how"], blocks, known.get("gen"))   # con la base de paquetes de entonces
         return {**out, "verdict": "ok"}
-    pkg, want = pc._reference(path, st) if kind == LIBRARY else (None, None)
+    if not pc._unchanged(fd, st):   # se escribió entre su `stat` y la lectura: lo leído no es de esa versión
+        return {**out, "verdict": "wait"}
+    ref = _ref(path, st) if kind == LIBRARY else (None, None)
+    pkg, want = ref or (None, None)
     out["package"] = pkg
     if want and any(got.get(algo) == value for algo, value in want):
         _keep(key, st, stamp, sha, "package", blocks)
         return {**out, "verdict": "ok"}
-    disk_data = from_disk(fd, st.st_size) if small else None
-    disk = (hashlib.sha256(disk_data).hexdigest() if disk_data is not None else None) if small \
-        else pc.disk_digest(fd, st.st_size)
+    disk_data = None
+    try:
+        if small:
+            disk_data = from_disk(fd, st.st_size)
+            disk = hashlib.sha256(disk_data).hexdigest() if disk_data is not None else None
+        else:
+            disk = _disk_sha(fd, st.st_size)
+    except pc.DiskError:   # no se sabe qué hay en el disco, y lo de la caché puede ser la única copia: no se toca
+        if not pc._unchanged(fd, st):
+            return {**out, "verdict": "wait"}
+        if same and not known["fresh"]:   # esto no depende del disco: la misma versión tenía otro contenido
+            return {**out, "verdict": "memory", "want": known["sha256"], "clean": False, "kept": True}
+        return {**out, "verdict": "unread"}
     if disk is not None and disk != sha:
         # dos lecturas de instantes distintos: solo cuenta si nadie lo está escribiendo
         again = _look(fd, small)[0]
         if stamp is None or again is None or again["sha256"] != sha or not pc._unchanged(fd, st):
             return {**out, "verdict": "wait"}
+        # lo que da el disco es lo comprobado: no se pierde nada. Si no, solo si no se perdió ninguna escritura
+        if not (same and disk == known["sha256"]) and pc.write_failed(fd, st):
+            return {**out, "verdict": "memory", "want": disk, "clean": False, "kept": True, "lost": not same,
+                    "lines": changes(path, disk_data, data)}
         pc.evict(fd, st.st_size)
         now = _look(fd, small)[0]
         return {**out, "verdict": "memory", "want": disk, "clean": bool(now) and now["sha256"] == disk,
                 "lines": changes(path, disk_data, data)}
-    if disk is None:   # sin O_DIRECT: fuera de la caché y otra lectura, que si no quedó nada en ella es la del disco
+    if disk is None and not pc.write_failed(fd, st):   # sin O_DIRECT: fuera de la caché y otra lectura, que si no quedó nada en ella es la del disco
         gone = pc.evict(fd, st.st_size)
         again, there, _b = _look(fd, small)
         if again is None or not pc._unchanged(fd, st):
@@ -326,7 +468,7 @@ def judge(fd: int, key: str, path: str, kind: str) -> dict:
             return {**out, "verdict": "memory", "want": known["sha256"], "clean": False}
         _keep(key, st, stamp, sha, "disk", blocks)
         return {**out, "verdict": "silent", "want": known["sha256"]}
-    if want and pc._changing(st):
+    if ref is None or (want and pc._changing(st)):
         return {**out, "verdict": "wait"}
     _keep(key, st, stamp, sha, "disk" if disk is not None else "seen", blocks)
     if not want:
@@ -356,6 +498,7 @@ def _rows(data: bytes) -> dict[str, list[str]]:
 
 _FIELDS = {"passwd": {2: "uid", 3: "gid", 5: "home", 6: "shell"}, "group": {2: "gid", 3: "members"},
            "gshadow": {2: "administrators", 3: "members"}, "shadow": {}}
+_TABLES = {f"/etc/{name}": name for name in _FIELDS}   # por su ruta: /etc/pam.d/passwd es otra cosa
 
 
 def _account_changes(name: str, disk: bytes, seen: bytes) -> list[str]:
@@ -405,16 +548,15 @@ def changes(path: str, disk: bytes | None, seen: bytes | None) -> list[str]:
     if disk is None or seen is None:
         return []
     from arx import redact
-    name = os.path.basename(path)
-    if name in _FIELDS:
-        out = _account_changes(name, disk, seen)
+    if path in _TABLES:
+        out = _account_changes(_TABLES[path], disk, seen)
     elif path == LD_CACHE:
         a, b = ld_cache(disk), ld_cache(seen)
         out = [f"{n}: {', '.join(a.get(n) or ['-'])} → {', '.join(b.get(n) or ['-'])}"
                for n in dict.fromkeys((*a, *b)) if a.get(n) != b.get(n)]
     else:
         old, new = (textlines(x.decode("utf-8", "replace")) for x in (disk, seen))
-        if name.startswith("authorized_keys"):
+        if os.path.basename(path).startswith("authorized_keys"):
             old, new = [_key_line(x) for x in old], [_key_line(x) for x in new]
         out = [x for x in difflib.unified_diff(old, new, lineterm="", n=0) if not x.startswith(("---", "+++", "@@"))]
     out = ["".join(c if c.isprintable() else "?" for c in redact.scrub(x))[:200] for x in out]
@@ -423,7 +565,7 @@ def changes(path: str, disk: bytes | None, seen: bytes | None) -> list[str]:
 
 def _since(at: float | None) -> list[str]:
     """Quién entró o se hizo root desde la última vez que el fichero estaba bien."""
-    from arx.modules import privwatch, users
+    from arx.modules import users
     at = at if at is not None else time.time() - 86400
     out: list[tuple[float, str]] = []
     for source in (lambda: users.journal_logins(1), users.wtmp_logins):
@@ -438,15 +580,51 @@ def _since(at: float | None) -> list[str]:
                     out.append((r["t"], tr("{user} logged in from {origin}", user=user, origin=r["origin"])))
         if out:
             break
+    return _told_since([*out, *_became_root(at)])
+
+
+def _became_root(at: float) -> list[tuple[float, str]]:
+    """Lo que ya sabe Arx, sin preguntar a nadie."""
+    from arx.modules import privwatch
     with privwatch._lock:
         why = list(privwatch._why.values())
-    for r in why:
-        if r.get("at", 0) >= at - 1 and r.get("uid"):
-            out.append((r["at"], tr("{user} became root with {exe}", user=r.get("user") or r["uid"],
-                                    exe=r.get("exe") or "?")))
-    out.sort()
-    told = [f"{time.strftime('%H:%M:%S', time.localtime(t))} {what}" for t, what in out]
+    return [(r["at"], tr("{user} became root with {exe}", user=r.get("user") or r["uid"], exe=r.get("exe") or "?"))
+            for r in why if r.get("at", 0) >= at - 1 and r.get("uid")]
+
+
+def _told_since(rows: list[tuple[float, str]]) -> list[str]:
+    told = [f"{time.strftime('%H:%M:%S', time.localtime(t))} {what}" for t, what in sorted(rows)]
     return list(dict.fromkeys(told))[-SINCE_MAX:]
+
+
+def _tell_since() -> None:
+    """De lo ya avisado, quién entró entre tanto: el diario y wtmp pueden tardar minutos, y el aviso no los espera."""
+    from arx.modules import privwatch
+    while True:
+        with _lock:
+            if not _asked:
+                return
+            got = _asked.pop(0)
+        try:
+            who = _since(got["since"])
+            if set(who) - set(got["who"]):
+                more = finding({**got, "who": who})
+                privwatch._push({**more, "fp_key": more["fp_key"] + "|who"})
+        except Exception as _err:  # noqa: BLE001 - el aviso ya salió; el siguiente, igual
+            vitals.swallowed("keptcontent._tell_since", _err)
+
+
+def _ask_since() -> None:
+    with _lock:
+        t = _worker["asking"]
+        if not _asked or (t is not None and t.is_alive()):
+            return
+        t = _worker["asking"] = threading.Thread(target=_tell_since, name="arx-keptcontent-who", daemon=True)
+        try:
+            t.start()
+        except RuntimeError as _err:   # sin hilos libres: con el siguiente barrido
+            _worker["asking"] = None
+            vitals.swallowed("keptcontent._ask_since", _err)
 
 
 def finding(got: dict) -> dict:
@@ -455,21 +633,26 @@ def finding(got: dict) -> dict:
         return pc.finding(got)
     target = {"path": path, "package": got.get("package"), "sha256": got.get("sha256"), "how": verdict,
               "expected": got.get("want")}
+    lost = pc.lost_words(path) if got.get("lost") else None
     if verdict == "silent":
         detail = tr("{path} changed on the disk and the file system recorded no change", path=path)
     else:
-        detail = tr("what the kernel gives to whoever reads {path} is not what is on the disk, and the file system "
-                    "recorded no change", path=path)
+        detail = lost[0] if lost else \
+            tr("what the kernel gives to whoever reads {path} is not what is on the disk, and the file system "
+               "recorded no change", path=path)
         target["cleaned"] = bool(got.get("clean"))
     if got.get("lines"):
         detail += tr(" · what changes: {lines}", lines=" | ".join(got["lines"]))
         target["lines"] = got["lines"]
-    if verdict == "memory":
+    if verdict == "memory" and not lost:
         if got.get("clean"):
             detail += tr(" · Arx dropped it from memory and the kernel reads the one on the disk again")
+        elif got.get("kept"):
+            detail += tr(" · the disk gives errors, and Arx leaves in memory what there is")
         else:
-            held = ", ".join(map(str, got.get("held") or [])) or "?"
-            detail += tr(" · it is still in memory because a process has it loaded (pid {pids})", pids=held)
+            held = ", ".join(map(str, got.get("held") or []))
+            detail += tr(" · it is still in memory because a process has it loaded (pid {pids})", pids=held) if held \
+                else tr(" · it is still in memory")
     if kind == ACCOUNT:
         who = got.get("who") or []
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(got["since"])) if got.get("since") else None
@@ -477,7 +660,7 @@ def finding(got: dict) -> dict:
         if who:
             detail += tr(" · since it was last right ({when}): {who}", when=when or "?", who="; ".join(who))
         elif when:
-            detail += tr(" · nobody logged in or became root since it was last right ({when})", when=when)
+            detail += tr(" · it was last right on {when}", when=when)
         why = tr("this file decides who gets in or who is root, and nobody changes it that way for a good reason. The "
                  "sessions opened meanwhile may not be who they say: end the ones you do not know, update the kernel "
                  "and reboot, and review what they did")
@@ -488,27 +671,25 @@ def finding(got: dict) -> dict:
     else:
         why = tr("root runs this file or what it says, and nobody changes it that way for a good reason: only a kernel "
                  "bug allows it. Update the kernel and reboot, and check what ran as root meanwhile")
+    if lost:
+        why = lost[1]
     return {"kind": "system_binary_modified", "sev": "crit", "detail": detail, "why": why, "target": target,
             "fp_key": f"system_binary_modified|{path}|memory"}
 
 
 def _check(key: str, item: dict) -> dict | None:
-    """Comprueba uno; None si ya no está."""
+    """Comprueba uno; None si ya no está. Uno que está y no se pudo abrir es «unread»."""
+    path, kind = item["path"], item["kind"]
     fd = _open(item)
     if fd is None:
-        return None
-    path, kind = item["path"], item["kind"]
+        if _mine.missing:
+            return None
+        _state["unread"] += 1
+        return {"path": path, "kind": kind, "verdict": "unread"}
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None
-        if item.get("via"):   # de otra raíz: el mismo, desde cada contenedor
-            twin, now = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns), time.monotonic()
-            if now - _twins.get(twin, -ROUND_S) < ROUND_S / 2:
-                return {"path": path, "kind": kind, "verdict": "ok"}
-            _twins[twin] = now
-        elif kind != ACCOUNT and st.st_mode & (stat.S_ISUID | stat.S_ISGID):
-            return {"path": path, "kind": kind, "verdict": "ok"}   # lo lee privcontent, en cada ejecución
         got = judge(fd, key, path, kind)
     finally:
         os.close(fd)
@@ -524,10 +705,13 @@ def _check(key: str, item: dict) -> dict | None:
     _state["cleaned"] += bool(got.get("clean"))
     if verdict == "memory" and not got.get("clean"):
         got["held"] = sorted(item.get("pids") or ())[:5]
-    if kind == ACCOUNT:
-        got["who"] = _since(got["since"])
     from arx.modules import privwatch
+    if kind == ACCOUNT:
+        got["who"] = _told_since(_became_root(got["since"] if got["since"] is not None else time.time() - 86400))
     privwatch._push(finding(got))
+    if kind == ACCOUNT:   # el aviso, ya; quién entró entre tanto, aparte
+        with _lock:
+            _asked[:] = [a for a in _asked if a["path"] != path][-ASKED_MAX + 1:] + [got]
     return got
 
 
@@ -568,18 +752,49 @@ def _account_sig() -> tuple:
 
 
 def check_accounts() -> None:
-    sig = _account_sig()
-    if sig != _when["sig"] or not _state["account_paths"]:
-        _state["account_paths"], _when["sig"] = account_paths(), sig
-    for path in _state["account_paths"]:
+    nested, _mine.accounts = getattr(_mine, "accounts", False), True
+    try:
+        _check_accounts()
+    finally:
+        _mine.accounts = nested
+
+
+def _check_accounts() -> None:
+    try:
+        sig = _account_sig()
+        if (sig != _when["sig"] or not _state["account_paths"]) and not _blocked("accounts"):
+            _beat("accounts")
+            _state["account_paths"], _when["sig"] = account_paths(), sig
+    except Exception as _err:  # noqa: BLE001 - la lista de antes sigue valiendo, y la próxima vez se intenta otra vez
+        vitals.swallowed("keptcontent.account_paths", _err)
+    pending = []
+    for path in _state["account_paths"] or [*ACCOUNT_FILES, *(p for d in ACCOUNT_DIRS for p in _list_dir(d))]:
         try:
             got = _check(path, {"path": path, "kind": ACCOUNT})
             if got is None:
-                _known.pop(path, None)
+                _forget(path)
             elif got["verdict"] == "wait":   # se estaba escribiendo: otra vez en cuanto se asiente
                 _when["accounts"] = True
+            if got is not None and got["verdict"] in ("wait", "unread"):
+                pending.append(path)
         except Exception as _err:  # noqa: BLE001 - uno que falle no deja sin comprobar los demás
+            pending.append(path)
             vitals.swallowed("keptcontent.check_accounts", _err)
+    _state["pending_accounts"] = pending
+
+
+def _aside() -> None:
+    """Entre dos trozos de un fichero largo: las cuentas, si les toca, no esperan a que acabe."""
+    if getattr(_mine, "gen", None) is None or getattr(_mine, "accounts", False):
+        return
+    due, now = _accounts_due(), time.monotonic()
+    if due is None or due > now:
+        return
+    step = _place()
+    with _lock:
+        _when["accounts"], _when["accounts_at"] = False, now
+    check_accounts()
+    _beat(**step)
 
 
 def ld_cache(data: bytes) -> dict[str, list[str]]:
@@ -655,48 +870,98 @@ def _cache_now() -> tuple[str | None, dict[str, list[str]]]:
     return stamp, table
 
 
-def needs(path: str) -> list[str]:
-    """Las bibliotecas que carga ese programa al arrancar (y las de ellas), y su cargador."""
-    ld_stamp, table = _cache_now()
-    st = pc._stat_at(path)
-    if st is None:
-        return []
-    mark = (statsig.stamp(st), ld_stamp)
-    hit = _programs.get(path)
-    if hit is not None and None not in mark and hit[0] == mark:
+def _elf(path: str, stamp) -> tuple[str | None, list[str], list[str]] | None:
+    """Lo que pide ese fichero al cargarse; de una versión ya leída, sin abrirlo."""
+    hit = _elfs.get(path)
+    if hit is not None and stamp is not None and hit[0] == stamp:
         return hit[1]
-    found, todo = {}, [path]
-    while todo and len(found) < 512:
-        cur = todo.pop()
-        fd = _open({"path": cur})
-        if fd is None:
+    fd = _open({"path": path})
+    if fd is None:
+        return None
+    try:
+        out = elf_needs(lambda at, n: os.pread(fd, n, at))
+    except (ValueError, struct.error, OverflowError):
+        out = None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    _elfs[path] = stamp, out
+    while len(_elfs) > 4096:
+        _elfs.pop(next(iter(_elfs)))
+    return out
+
+
+def needs(*paths: str) -> list[str]:
+    """Las bibliotecas que cargan esos programas al arrancar (y las de ellas), y su cargador. Cada una se mira una vez
+    aunque la pidan todos."""
+    ld_stamp, table = _cache_now()
+    todo, mark = [], None
+    for path in dict.fromkeys(paths):
+        if _blocked(path, path):
             continue
-        try:
-            interp, names, dirs = elf_needs(lambda at, n: os.pread(fd, n, at))
-        except (ValueError, struct.error, OSError, OverflowError):
+        _beat(path, path)
+        st = pc._stat_at(path)
+        if st is not None:
+            todo.append((path, statsig.stamp(st)))
+    if len(paths) == 1 and todo:   # el de un programa suelto se pregunta cada vez que se ejecuta
+        mark = todo[0][1], ld_stamp
+        hit = _programs.get(paths[0])
+        if hit is not None and None not in mark and hit[0] == mark:
+            return hit[1]
+    found, tried = {}, set()
+    while todo and len(found) < FILES_MAX:
+        cur, stamp = todo.pop()
+        elf = _elf(cur, stamp)
+        if elf is None:
             continue
-        finally:
-            os.close(fd)
+        interp, names, dirs = elf
         here = os.path.dirname(cur)
         for name in ([interp] if interp else []) + names:
             tries = [name] if name.startswith("/") else \
                 [os.path.join(d.replace("${ORIGIN}", here).replace("$ORIGIN", here), name) for d in dirs] + \
                 table.get(name, [])
             for lib in tries:
+                if lib in tried:
+                    continue
+                tried.add(lib)
                 there = _regular(lib)
                 if there is not None and there[0] not in found:
                     found[there[0]] = True
-                    todo.append(there[0])
-    _programs[path] = (mark, list(found))
-    while len(_programs) > 1024:
-        _programs.pop(next(iter(_programs)))
+                    todo.append((there[0], statsig.stamp(there[1])))
+    if mark is not None:
+        _programs[paths[0]] = mark, list(found)
+        while len(_programs) > 1024:
+            _programs.pop(next(iter(_programs)))
     return list(found)
+
+
+def _lets_in(path: str) -> bool:
+    """¿Es de los que comprueban quién entra? A esos les toca el turno corto."""
+    from arx.modules import memint
+    return os.path.basename(path) in memint.AUTH_NAMES
+
+
+def _ctime(path: str) -> int | None:
+    try:
+        return os.stat(path).st_ctime_ns
+    except OSError:
+        return None
+
+
+def _say_dirs() -> list[str]:
+    units = list(dict.fromkeys(os.path.realpath(d) for d in UNIT_DIRS))
+    return [*units, *(d for u in units for d in sorted(glob.glob(glob.escape(u) + "/*.d"))),
+            *(d for d in ACCOUNT_DIRS if "cron" in d)]
 
 
 def loaded(pid: int) -> dict[str, dict]:
     """Lo que ese proceso tiene cargado como código, de sus ficheros: {quién es: {path, kind, via, pids, round}}."""
     from arx.modules import fusefence, memint, proctable
     out: dict[str, dict] = {}
+    if _blocked(f"pid:{pid}"):
+        return out
+    _beat(f"pid:{pid}")
     try:
         maps = memint.mappings(pid)
         root = fusefence.proc_stat(f"/proc/{pid}/root")
@@ -709,11 +974,21 @@ def loaded(pid: int) -> dict[str, dict]:
         if m.key is None or "x" not in m.perms or not m.path.startswith("/"):
             continue
         gone = m.path.endswith(" (deleted)")
-        path, turn = m.path.removesuffix(" (deleted)"), PROGRAMS_S if m.path == exe else ROUND_S
+        path = m.path.removesuffix(" (deleted)")
+        turn = PROGRAMS_S if m.path == exe and not _lets_in(path) else ROUND_S
         if other or gone:
+            via, dev = (pid, f"{m.lo:x}-{m.hi:x}"), str(m.key[0])
             key = f"{m.key[0]}:{m.key[1]}|{path}"
-            out.setdefault(key, {"path": path, "kind": LIBRARY, "via": (pid, f"{m.lo:x}-{m.hi:x}"), "pids": {pid},
-                                 "round": turn})
+            if key in out or _blocked(f"pid:{pid}", dev=dev):
+                continue
+            _beat(f"pid:{pid}", dev=dev)
+            try:   # el mismo fichero de la misma imagen tiene en cada contenedor otro dispositivo: se lee una vez
+                st = fusefence.proc_stat(f"/proc/{pid}/map_files/{via[1]}")
+                key, size = f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}|{path}", st.st_size
+            except OSError:
+                size = 0
+            out.setdefault(key, {"path": path, "kind": LIBRARY, "via": via, "dev": dev, "pids": {pid}, "round": turn,
+                                 "size": size})
         else:
             out.setdefault(path, {"path": path, "kind": LIBRARY, "via": None, "pids": {pid}, "round": turn})
     return out
@@ -746,14 +1021,18 @@ def _words(path: str, unit: bool) -> list[str]:
 def run_paths() -> list[str]:
     """Lo que systemd, cron y los paquetes ejecutan como root, y los ficheros que lo dicen."""
     from arx.modules import integrity
+    dirs = _say_dirs()
+    said_at = {d: _ctime(d) for d in dirs}   # antes de leer: lo que cambie mientras tanto se ve en el barrido siguiente
     groups = integrity.groups()
     units = [p for d in UNIT_DIRS for p in _list_dir(d) if p.endswith(".service")]
+    units += [p for d in dirs if d.endswith(".d") and "/systemd/" in d for p in _list_dir(d) if p.endswith(".conf")]
     said = [p for g in RUN_GROUPS for p in groups.get(g) or ()]
     hooks = [p for p in _list_dir(PKG_HOOKS) if p.endswith(HOOK_ENDS)]
-    programs = [w for p in dict.fromkeys(os.path.realpath(u) for u in (*units, *(groups.get("systemd") or ())))
-                for w in _words(p, True)]
+    says = list(dict.fromkeys(os.path.realpath(u) for u in (*units, *(groups.get("systemd") or ()))))
     crons = [p for d in ACCOUNT_DIRS if "cron" in d for p in _list_dir(d)] + ["/etc/crontab", "/etc/anacrontab"]
-    programs += [w for p in crons for w in _words(p, False)]
+    said_at.update({p: _ctime(p) for p in (*says, *crons)})
+    programs = [w for p in says for w in _words(p, True)] + [w for p in crons for w in _words(p, False)]
+    _state["saying"] = said_at
     out: dict[str, None] = {}
     said_there = {*units, *said}
     for p in dict.fromkeys((*units, *said, *programs)):
@@ -781,13 +1060,53 @@ def _starts(path: str, magic: bytes) -> bool:
         os.close(fd)
 
 
+def _units_changed() -> bool:
+    """¿Hay una unidad o una tarea nueva o distinta desde la última lista?"""
+    return any(_ctime(p) != at for p, at in _state["said"].items())
+
+
+def _units(now: float) -> None:
+    """Lo que root ejecuta aunque ahora no esté en marcha. La lista de antes vale hasta que esta esté entera."""
+    from arx.modules import integrity, kcover, memint
+    if _blocked("units"):
+        return
+    _beat("units")
+    paths = run_paths()
+    doors = [t[0] for d in AUTH_DIRS for name in memint.AUTH_NAMES
+             if (t := _regular(f"{d}/{name}")) is not None]
+    programs = [p for p in paths if not p.startswith(PKG_HOOKS) and _starts(p, b"\x7fELF")]
+    elfs = {*programs, *doors}
+    rows = [(p, LIBRARY if p in elfs else RUN,
+             PROGRAMS_S if (p in elfs or p.startswith(PKG_HOOKS)) and not _lets_in(p) else ROUND_S)
+            for p in dict.fromkeys((*doors, *paths))]
+    privileged = [p for p in kcover.privileged_paths(_state.get("sets") or {}) if p.startswith("/")]
+    _beat("units")
+    _, table = _cache_now()
+    nss = [p for name, ps in table.items() if name.startswith("libnss_") for p in ps]
+    fixed = [*integrity._pam_modules(), *nss, *(p for g in LIB_GLOBS for p in glob.glob(g))]
+    libs = {os.path.realpath(p) for p in fixed}
+    libs.update(needs(*doors, *programs, *privileged, *sorted(libs)))
+    # en este orden entran en la lista si no caben todos: lo que deja entrar y sus bibliotecas, delante
+    _state["units"] = [*(x for x in rows if x[2] == ROUND_S), *((p, LIBRARY, ROUND_S) for p in sorted(libs)),
+                       *(x for x in rows if x[2] != ROUND_S)]
+    _state["said"], _when["units"] = _state.get("saying") or {}, now
+
+
 def refresh(now: float) -> None:
     """La lista de lo que va por turnos."""
-    from arx.modules import fusefence, integrity, kcover, proctable
+    from arx.modules import fusefence, proctable
     want: dict[str, dict] = {}
-
     again = _when["units"] is None or now - _when["units"] >= UNITS_S
     first = not _files
+    if again or _units_changed():   # una unidad nueva no cambia lo que tienen cargado los procesos
+        try:
+            _units(now)
+        except Exception as _err:  # noqa: BLE001 - con la lista de antes; en el barrido siguiente se intenta otra vez
+            _when["listed"] = None
+            vitals.swallowed("keptcontent._units", _err)
+    for path, kind, turn in _state["units"]:
+        have = want.setdefault(path, {"path": path, "kind": kind, "via": None, "pids": set(), "round": turn})
+        have["round"] = min(have["round"], turn)
     alive = set(proctable.pids())
     for pid in [p for p in _loaded if again or p not in alive]:
         del _loaded[pid]
@@ -803,58 +1122,45 @@ def refresh(now: float) -> None:
         if size[1] == "0":   # un hilo del núcleo
             continue
         if _loaded.get(pid, (None,))[0] != size:
-            _loaded[pid] = size, loaded(pid)
+            _loaded[pid] = None if _trapped else size, loaded(pid)   # con algo sin contestar puede faltar: no se guarda
         for key, item in _loaded[pid][1].items():
             have = want.get(key)
             if have is None:
-                want[key] = {**item, "pids": {pid}}
+                want[key] = {**item, "pids": {pid}, "vias": [item["via"]] if item["via"] else []}
             else:
                 have["pids"].add(pid)
                 have["round"] = min(have["round"], item["round"])
-    if again:
-        _when["units"] = now
-        paths = run_paths()
-        programs = [p for p in paths if not p.startswith(PKG_HOOKS) and _starts(p, b"\x7fELF")]
-        elfs = set(programs)
-        _state["units"] = [(p, LIBRARY if p in elfs else RUN, PROGRAMS_S if p in elfs or p.startswith(PKG_HOOKS) else ROUND_S)
-                           for p in paths]
-        privileged = [p for p in kcover.privileged_paths(_state.get("sets") or {}) if p.startswith("/")]
-        _, table = _cache_now()
-        nss = [p for name, ps in table.items() if name.startswith("libnss_") for p in ps]
-        fixed = [*integrity._pam_modules(), *nss, *(p for g in LIB_GLOBS for p in glob.glob(g))]
-        libs = {os.path.realpath(p) for p in fixed}
-        for p in (*programs, *privileged, *sorted(libs)):
-            libs.update(needs(p))
-        _state["units"] += [(p, LIBRARY, ROUND_S) for p in sorted(libs)]
-    for path, kind, turn in _state["units"]:
-        have = want.setdefault(path, {"path": path, "kind": kind, "via": None, "pids": set(), "round": turn})
-        have["round"] = min(have["round"], turn)
+                if item["via"] and len(have["vias"]) < VIAS_MAX:
+                    have["vias"].append(item["via"])
     accounts = set(_state["account_paths"])
-    with _lock:
-        for key in list(_files):
-            if key not in want:
-                _files.pop(key)
-                _told.pop(key, None)
-                if key not in accounts:
-                    rec = _known.pop(key, None)
-                    if rec is not None and _by_id.get(rec["id"]) is rec:
-                        del _by_id[rec["id"]]
-        for key, item in want.items():
-            if key in accounts or (key not in _files and len(_files) >= FILES_MAX):
+    keys = [k for k in want if k not in accounts]
+    sizes: dict[str, int] = {}
+    for key in keys[:FILES_MAX]:   # sin `_lock`: un disco puede tardar
+        item, old = want[key], _files.get(key)
+        if old is not None:
+            sizes[key] = old["size"]
+        elif item["via"]:
+            sizes[key] = item.get("size", 0)
+        elif not _blocked(key, key):
+            _beat(key, key)
+            try:
+                sizes[key] = (os.stat(key) if key.startswith(ROOTS_OWN) else fusefence.proc_stat(key)).st_size
+            except OSError:
                 continue
-            old = _files.get(key)
-            if old is None:
-                try:
-                    size = fusefence.proc_stat(f"/proc/{item['via'][0]}/map_files/{item['via'][1]}").st_size \
-                        if item["via"] else os.stat(key).st_size if key.startswith(ROOTS_OWN) else \
-                        fusefence.proc_stat(key).st_size
-                except OSError:
-                    continue
+    with _lock:
+        _state["omitted"] = max(0, len(keys) - FILES_MAX)
+        for key in [k for k in _files if k not in sizes]:
+            _files.pop(key)
+            _told.pop(key, None)
+        for key, size in sizes.items():
+            item, old = want[key], _files.get(key)
             # lo que aparece después se lee en el acto; lo del principio se reparte en su vuelta
             born = old["born"] if old else now if first else now - item["round"]
-            _files[key] = {**item, "at": old["at"] if old else None, "born": born, "size": old["size"] if old else size}
-    for twin in [t for t, at in _twins.items() if now - at > ROUND_S * 2]:
-        del _twins[twin]
+            _files[key] = {**item, "at": old["at"] if old else None, "born": born, "size": size,
+                           **({k: old[k] for k in ("again", "tries") if k in old} if old else {})}
+        # de lo que ya no está en ninguna lista no se guarda nada
+        for key in [k for k in _known if k not in _files and k not in accounts]:
+            _forget(key)
 
 
 # ── los turnos ───────────────────────────────────────────────────────────────
@@ -863,22 +1169,31 @@ def _batch(now: float, gap: float) -> list[str]:
     (los leyó una racha de programas) se adelanta: de cada tramo de la cola, la parte que cabe en el tiempo que le queda.
     Y como el próximo barrido puede tardar GAP_S aunque este haya venido seguido, lo que vencería antes se lee ya."""
     ahead, turns, out, all_used = max(gap, GAP_S), {}, [], 0
+    kept = SWEEP_BYTES // 4   # cuatro grupos: aunque los otros no quepan, cada uno avanza
     with _lock:
         for key, f in _files.items():
-            turns.setdefault(f["round"], []).append(((f["born"] if f["at"] is None else f["at"]) + f["round"], key))
-        for _round, order in sorted(turns.items()):   # primero lo que menos puede esperar
+            again = f.get("again")
+            if again is not None and again > now + GAP_S / 3:   # no se pudo comprobar hace poco
+                continue
+            due = (f["born"] if f["at"] is None else f["at"]) + f["round"]
+            group = f["round"], f["via"] is not None   # y los de los contenedores no retrasan los del equipo
+            turns.setdefault(group, []).append((due if again is None else min(due, now), key))
+        plan = []
+        for _group, order in sorted(turns.items()):   # primero lo que menos puede esperar
             order.sort()
             need, total = 0.0, 0
             for due, key in order:
                 total += _files[key]["size"] + FILE_COST
                 left = due - now - ahead
                 need = max(need, total if left <= 0 else total * gap / (left + gap))
-            used = 0
+            plan.append((need, order))
+        for i, (need, order) in enumerate(plan):
+            used, room = 0, SWEEP_BYTES - all_used - sum(min(n, kept) for n, _o in plan[i + 1:])
             for _due, key in order:
                 f = _files[key]
                 cost = f["size"] + FILE_COST
                 # uno grande entra si la mayor parte cabe; si no, espera a que le toque más (al vencer, `need` lo cubre)
-                if all_used >= SWEEP_BYTES or (used + cost / 2 > need and (f["at"] is not None or all_used >= FIRST_BYTES)):
+                if used >= room or (used + cost / 2 > need and (f["at"] is not None or all_used >= FIRST_BYTES)):
                     break
                 out.append(key)
                 used += cost
@@ -890,7 +1205,8 @@ def _owners(items: list[dict]) -> None:
     """De qué paquete es cada uno de los que no se conocen, en una sola pregunta."""
     from arx.modules import pkgdb
     paths = [i["path"] for i in items if i["kind"] == LIBRARY and not i["via"] and i["path"] not in _known]
-    if paths:
+    if paths and not _blocked("owners") and (_when["slow"] is None or time.monotonic() - _when["slow"] >= SLOW_OFF_S):
+        _beat("owners", limit=ASK_STEP_S)
         try:
             pkgdb.owners(paths)
         except Exception as _err:  # noqa: BLE001 - sin respuesta ahora, cada uno preguntará por el suyo
@@ -900,24 +1216,34 @@ def _owners(items: list[dict]) -> None:
 def _turn(keys: list[str], busy) -> list[str]:
     """Comprueba esos; devuelve los que quedan si hay algo más urgente (`busy`)."""
     _owners([_files[k] for k in keys if k in _files])
+    done = False
     for i, key in enumerate(keys):
-        if busy():
+        if done and busy():   # al menos uno por llamada: con ejecuciones sin parar, también se avanza
             return keys[i:]
         item = _files.get(key)
         if item is None:
             continue
+        done, got = True, {"verdict": "unread"}
         try:
             got = _check(key, item)
-            if got is None and item["via"]:
-                _files.pop(key, None)   # el proceso ya no está; si otro lo tiene cargado, vuelve con la lista
-                _loaded.pop(item["via"][0], None)
-                continue
         except Exception as _err:  # noqa: BLE001 - uno que falle no deja sin comprobar los demás
             vitals.swallowed("keptcontent._turn", _err)
-        rec = _known.get(key)
-        item["at"] = time.monotonic()
-        if rec is not None and rec["blocks"] is not None:
-            item["size"] = len(rec["blocks"]) * BLOCK
+        now = time.monotonic()
+        if got is None and item["via"]:   # ya no lo tiene cargado ninguno de esos; si otro sí, vuelve con la lista
+            with _lock:
+                _files.pop(key, None)
+                for pid, _rng in item.get("vias") or [item["via"]]:
+                    _loaded.pop(pid, None)
+        elif got is not None and got["verdict"] in ("wait", "unread"):   # sin comprobar: no cuenta como su turno
+            item["tries"] = item.get("tries", 0) + 1
+            item["again"] = now + min(RETRY_S * 2 ** (min(item["tries"], 9) - 1), RETRY_MAX_S)
+        else:
+            item["at"] = now
+            item.pop("again", None)
+            item.pop("tries", None)
+            rec = _known.get(key)
+            if rec is not None and rec["blocks"] is not None:
+                item["size"] = len(rec["blocks"]) * BLOCK
     return []
 
 
@@ -926,6 +1252,7 @@ def _ran_libs(now: float, busy) -> None:
     with _lock:
         programs = {p: set(pids) for p, pids in _ran.items()}
         _ran.clear()
+    done = False
     for i, (program, pids) in enumerate(programs.items()):
         items = {p: {"path": p, "kind": LIBRARY, "via": None, "pids": set()} for p in needs(program)}
         for pid in pids:
@@ -933,7 +1260,7 @@ def _ran_libs(now: float, busy) -> None:
                 items.setdefault(key, item)["pids"].add(pid)
         items.pop(program, None)
         for key, item in items.items():
-            if busy():
+            if done and busy():
                 with _lock:
                     _when["libs"] = None
                     for p in list(programs)[i:]:
@@ -942,25 +1269,29 @@ def _ran_libs(now: float, busy) -> None:
             last = _libs_at.get(key)
             if last is not None and now - last < LIBS_AGAIN_S:
                 continue
-            _libs_at[key] = now
+            _libs_at[key], done, got = now, True, None
             try:
-                _check(key, item)
+                got = _check(key, item)
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("keptcontent._ran_libs", _err)
-            if key in _files:
-                _files[key]["at"] = now
+            turn = _files.get(key)
+            if turn is not None and got is not None and got["verdict"] not in ("wait", "unread"):
+                turn["at"] = now
+                turn.pop("again", None)
+                turn.pop("tries", None)
     for key in [k for k, at in _libs_at.items() if now - at > LIBS_AGAIN_S * 6]:
         del _libs_at[key]
 
 
 def ran(path: str, runs: list[dict]) -> None:
     """De privcontent: se ejecutó ese programa, que da poderes, y ya se comprobó."""
-    with _lock:
+    with _cond:
         _when["accounts"] = True
         if len(_ran) < 256:
             pids = _ran.setdefault(path, set())
             if len(pids) < 16:
                 pids.update(r["pid"] for r in runs[-4:])
+        _cond.notify_all()
 
 
 def _accounts_due() -> float | None:
@@ -984,10 +1315,10 @@ def next_due() -> float | None:
 
 
 def work(busy=lambda: False) -> None:
-    """En el hilo de privcontent, con su cola vacía: lo que toque ahora."""
+    """Lo que toque ahora; `busy`: si hay algo más urgente, de cada cosa una."""
     try:
         _work(busy)
-    except Exception as _err:  # noqa: BLE001 - lo de privcontent no se para por esto
+    except Exception as _err:  # noqa: BLE001 - lo siguiente no se para por esto
         vitals.swallowed("keptcontent.work", _err)
         with _lock:
             _when["left"] = []
@@ -1016,7 +1347,7 @@ def _work(busy) -> None:
         _ran_libs(now, busy)
     left = _when.get("left") or []
     if swept is not None:
-        if _when["listed"] is None or now - _when["listed"] >= LIST_S:
+        if _when["listed"] is None or now - _when["listed"] >= LIST_S or _units_changed():
             _when["listed"] = now
             refresh(now)
         gap = 0.0 if _when["turn"] is None else now - _when["turn"]   # el primero empieza la vuelta: lo mínimo
@@ -1026,6 +1357,58 @@ def _work(busy) -> None:
     if swept is not None:
         _state["last_ms"] = round((time.thread_time() - _state["cpu0"]) * 1e3, 3)
         _state["cpu_ms"] = round(_state.get("cpu_ms", 0) + _state["last_ms"], 3)
+
+
+def _loop(gen: int) -> None:
+    _mine.gen = gen
+    while gen == _worker["gen"]:
+        try:
+            with _cond:
+                while gen == _worker["gen"]:
+                    due, now = next_due(), time.monotonic()
+                    if due is not None and due <= now:
+                        _step.update(name=None, path=None, dev=None, limit=STEP_S, at=now)
+                        break
+                    _step["at"] = None   # sin nada que hacer
+                    _cond.wait(None if due is None else due - now)
+            work(pc._urgent)
+            _ask_since()
+            if pc._urgent():   # los programas que se están ejecutando, delante
+                time.sleep(0.05)
+        except _Replaced:
+            return
+        except Exception as _err:  # noqa: BLE001 - se cuenta, y sigue
+            vitals.swallowed("keptcontent._loop", _err)
+            time.sleep(1.0)
+
+
+def wake() -> None:
+    """Que trabaje el hilo. Si lleva demasiado en una sola lectura, otro toma su lugar y deja aparte eso mismo."""
+    from arx.modules import fusefence
+    with _cond:
+        t, at = _worker["thread"], _step["at"]
+        alive = t is not None and t.is_alive()
+        stuck = alive and at is not None and time.monotonic() - at > _step["limit"]
+        seen = dict(_step)
+    where = fusefence.mount_for(seen["path"]) if stuck and seen["path"] else None
+    with _cond:
+        _trapped[:] = [x for x in _trapped if x["thread"].is_alive()]
+        if stuck and _step == seen and len(_trapped) < TRAPPED_MAX:
+            _trapped.append({"thread": t, "name": seen["name"], "dev": seen["dev"],
+                             "point": where["point"] if fusefence.markable(where) else None})
+            _state["replaced"] += 1
+            alive = False
+        if not alive:
+            _worker["gen"] += 1
+            _step.update(name=None, path=None, dev=None, limit=STEP_S, at=time.monotonic())
+            t = _worker["thread"] = threading.Thread(target=_loop, args=(_worker["gen"],), name="arx-keptcontent",
+                                                     daemon=True)
+            try:
+                t.start()
+            except RuntimeError as _err:   # sin hilos libres: con el siguiente barrido
+                _worker["thread"], _step["at"] = None, None
+                vitals.swallowed("keptcontent.wake", _err)
+        _cond.notify_all()
 
 
 def sweep(sets: dict | None = None, now: float | None = None, admins=None) -> list[dict]:
@@ -1043,7 +1426,7 @@ def sweep(sets: dict | None = None, now: float | None = None, admins=None) -> li
         if _when["sweep"] is not None:
             _state["late"] += 1   # el anterior aún no ha empezado
         _when["sweep"] = time.monotonic() if now is None else now
-    pc.wake()
+    wake()
     return []
 
 
@@ -1056,7 +1439,10 @@ def status() -> dict:
             return round(max((now - f["at"] for f in _files.values() if f["at"] is not None
                               and (f["round"] > ROUND_S) is slow), default=0.0), 1)
         return {**{k: _state.get(k) for k in ("sweeps", "bytes", "last_bytes", "checks", "ok", "memory", "package", "disk",
-                                              "wait", "unread", "silent", "cleaned", "late", "last_ms", "cpu_ms")},
+                                              "wait", "unread", "silent", "cleaned", "late", "last_ms", "cpu_ms", "omitted",
+                                              "replaced")},
+                "pending": sum("again" in f for f in _files.values()) + len(_state["pending_accounts"]),
+                "waiting_for": sorted({t["point"] or t["name"] or "?" for t in _trapped if t["thread"].is_alive()}),
                 "accounts": len(_state["account_paths"]), "files": len(_files),
                 "size": sum(f["size"] for f in _files.values()), "unseen": sum(a is None for a in ages),
                 "oldest_s": oldest(False), "oldest_program_s": oldest(True)}
@@ -1065,7 +1451,7 @@ def status() -> dict:
 def reset() -> None:
     """Para las pruebas: todo a cero."""
     with _lock:
-        for kept in (_known, _by_id, _files, _loaded, _twins, _programs, _ran, _told, _libs_at, _when):
+        for kept in (_known, _by_id, _files, _loaded, _programs, _elfs, _ran, _told, _libs_at, _asked, _trapped, _when):
             kept.clear()
         _admins.clear()
         _admins.add(0)

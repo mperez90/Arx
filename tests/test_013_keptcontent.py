@@ -43,12 +43,14 @@ class Base(unittest.TestCase):
         kc.reset()
         self.addCleanup(kc.reset)
         self.cache, self.disk, self.pkg = {}, {}, {}     # ruta → contenido, si no es el del fichero
-        self.direct, self.held, self.busy, self.pushed, self.reads = True, False, False, [], 0
+        self.direct, self.held, self.busy, self.pushed, self.reads, self.evicted = True, False, False, [], 0, 0
         self.ahead = 3600.0
+        self.fails = self.lost = False      # el disco da un error al leer; falló al escribir
         self.names = {}
         for target, name, new in (
                 (kc.os, "preadv", self._preadv), (kc.os, "pread", self._pread), (pc, "disk_read", self._disk),
-                (pc, "evict", self._evict), (pc, "resident", lambda fd, size: None), (pc, "wake", lambda: None),
+                (pc, "evict", self._evict), (pc, "resident", lambda fd, size: None), (kc, "wake", lambda: None),
+                (pc, "write_failed", lambda fd, st: self.lost),
                 (pc, "_here", lambda path, st: True), (kc, "_since", lambda at: []),
                 (kc.time, "time", lambda: self.real() + self.ahead),
                 (statsig, "_clock", lambda: int((self.real() + self.ahead) * 1e9)),
@@ -62,6 +64,15 @@ class Base(unittest.TestCase):
             self.addCleanup(p.stop)
 
     real = staticmethod(time.time)
+    wake = staticmethod(kc.wake)
+
+    def stop_thread(self):
+        with kc._cond:
+            t = kc._worker["thread"]
+            kc._worker["gen"] += 1
+            kc._cond.notify_all()
+        t.join(10)
+
     _os_pread = staticmethod(os.pread)
 
     def _name(self, fd):
@@ -85,12 +96,15 @@ class Base(unittest.TestCase):
         return self.disk[path] if path in self.disk else self._os_pread(fd, 1 << 26, 0)
 
     def _disk(self, fd, size, sink):
+        if self.fails:
+            return None
         if not self.direct:
             return False
         sink(memoryview(self._on_disk(fd)))
         return True
 
     def _evict(self, fd, size):
+        self.evicted += 1
         if self.held:
             return False
         self.cache.pop(self._name(fd), None)
@@ -283,6 +297,301 @@ def elf(needed=(), runpath=None, interp=None):
     return head + ph + body
 
 
+class Steady(Base):
+    """Lo que no se pudo comprobar no se juzga, no se toca y se repite."""
+    DATA = bytes(range(256)) * 1024
+
+    def writes_during_the_read(self, path, data):
+        done = []
+
+        def look(fd, small, look=kc._look):
+            if not done:
+                done.append(1)
+                time.sleep(0.02)
+                with open(path, "r+b") as f:
+                    f.write(data)
+            return look(fd, small)
+        return mock.patch.object(kc, "_look", look)
+
+    def test_a_write_in_place_during_the_reading_waits(self):
+        for kind, name in ((kc.ACCOUNT, "passwd"), (kc.LIBRARY, "libx.so"), (kc.LIBRARY, "big.so")):
+            data = PASSWD if name == "passwd" else self.DATA
+            for known in (False, True):
+                path = self.file(f"{name}{known}", data)
+                if known:
+                    self.assertEqual(self.look(path, kind)["verdict"], "ok")
+                with self.writes_during_the_read(path, b"R" * 40), \
+                        mock.patch.object(kc, "_same_blocks", lambda *_a: False):
+                    self.assertEqual(self.look(path, kind)["verdict"], "wait", (name, known))
+                self.assertEqual(self.look(path, kind)["verdict"], "ok")
+        self.assertEqual((self.pushed, self.evicted), ([], 0))
+
+    def test_a_disk_error_is_not_a_difference_and_nothing_is_dropped(self):
+        for kind in (kc.ACCOUNT, kc.LIBRARY):
+            path = self.file(f"f{kind}", self.DATA)
+            self.fails = True
+            self.assertEqual(self.look(path, kind)["verdict"], "unread")
+            self.assertNotIn(path, kc._known)
+            self.fails = False
+            self.assertEqual(self.look(path, kind)["verdict"], "ok")
+        self.assertEqual((self.pushed, self.evicted), ([], 0))
+
+    def test_what_a_failed_write_left_in_memory_stays_there(self):
+        for direct in (True, False):
+            self.direct, self.lost = direct, True
+            path = self.file(f"passwd{direct}", PASSWD)
+            self.disk[path] = PASSWD.replace(b"ana", b"eva")
+            got = self.look(path)
+            self.assertEqual(got["verdict"], "memory" if direct else "ok")
+        self.assertEqual(self.evicted, 0)
+        (f,) = self.pushed
+        self.assertIn("ha dado errores", f["detail"])
+        self.assertNotIn("núcleo lo permite", f["why"])
+        self.assertIn("reinici", f["why"])
+
+    def test_what_could_not_be_checked_is_repeated_and_counted(self):
+        path = self.file("libx.so", self.DATA)
+        kc._files["a"] = {"path": path, "kind": kc.LIBRARY, "via": None, "pids": set(), "at": None, "born": 0.0,
+                          "size": 1, "round": kc.ROUND_S}
+        self.fails, now, gaps = True, time.monotonic(), []
+        for _ in range(7):
+            kc._turn(["a"], lambda: False)
+            gaps.append(round(kc._files["a"]["again"] - time.monotonic()))
+        self.assertEqual(gaps, [30, 60, 120, 240, 480, 960, 960])
+        self.assertIsNone(kc._files["a"]["at"])
+        self.assertEqual(kc.status()["pending"], 1)
+        self.assertEqual(kc._batch(now + 100, 30.0), [])
+        self.assertEqual(kc._batch(now + 990, 30.0), ["a"])
+        self.fails = False
+        kc._turn(["a"], lambda: False)
+        self.assertEqual((kc.status()["pending"], "again" in kc._files["a"]), (0, False))
+
+    def test_one_that_cannot_be_opened_is_not_one_that_is_gone(self):
+        path = self.file("sudoers", b"root ALL=(ALL) ALL\n")
+        with mock.patch.object(kc, "account_paths", lambda: [path]):
+            kc.check_accounts()
+            with mock.patch.object(kc, "_regular", lambda p: None), \
+                    mock.patch("arx.modules.fusefence.safe_open", lambda *_a, **_k: None), \
+                    mock.patch("arx.modules.fusefence.last_why", lambda: "fuse"):
+                kc.check_accounts()
+        self.assertIn(path, kc._known)
+        self.assertEqual((kc._state["unread"], kc.status()["pending"]), (1, 1))
+
+    def test_another_date_keeps_the_package_generation(self):
+        path = self.file("libx.so", self.DATA)
+        self.pkg[path] = {("sha256", sha(self.DATA))}
+        self.look(path, kc.LIBRARY)
+        with mock.patch.object(pkgdb, "generation", lambda: "g2"):
+            os.utime(path, (1, 1))
+            self.assertEqual(self.look(path, kc.LIBRARY)["verdict"], "ok")
+            self.assertEqual(kc._known[path]["gen"], "g1")
+            self.assertFalse(kc.packaged(os.stat(path)))
+
+    def test_the_list_of_accounts_survives_a_failure(self):
+        path = self.file("passwd", PASSWD)
+        with mock.patch.object(kc, "account_paths", lambda: [path]):
+            kc.check_accounts()
+        with mock.patch.object(kc, "_account_sig", lambda: "otra"), \
+                mock.patch.object(kc, "account_paths", side_effect=RuntimeError("x")):
+            before = kc._state["checks"]
+            kc.check_accounts()
+            self.assertEqual(kc._state["checks"], before + 1)
+        with mock.patch.object(kc, "_account_sig", lambda: "otra"), \
+                mock.patch.object(kc, "account_paths", lambda: []) as _again:
+            kc.check_accounts()
+            self.assertEqual(kc._when["sig"], "otra", "la vez siguiente se pregunta otra vez")
+
+    def test_the_account_tables_go_by_their_whole_path(self):
+        a, b = b"root:x:0:0:r:/root:/bin/sh\n", b"root:x:0:0:r:/root:/bin/zsh\n"
+        self.assertIn("root", " ".join(kc.changes("/etc/passwd", a, b)))
+        self.assertNotEqual(kc.changes("/etc/passwd", a, b), kc.changes("/etc/pam.d/passwd", a, b))
+
+
+class OwnThread(Base):
+    def setUp(self):
+        super().setUp()
+        for name, new in (("refresh", lambda now: None), ("STEP_S", 0.2), ("_ask_since", lambda: None)):
+            p = mock.patch.object(kc, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_reading_that_does_not_come_back_does_not_stop_the_rest(self):
+        good, bad = self.file("passwd", PASSWD), self.file("lejos", b"x\n")
+        release, inside, seen = threading.Event(), threading.Event(), []
+        real = kc.judge
+
+        def judge(fd, key, path, kind):
+            if path == bad:
+                inside.set()
+                release.wait(20)
+            else:
+                seen.append(path)
+            return real(fd, key, path, kind)
+        with mock.patch.object(kc, "judge", judge), mock.patch.object(kc, "account_paths", lambda: [bad, good]):
+            kc._when["accounts"] = True
+            self.wake()
+            first = kc._worker["thread"]
+            self.addCleanup(self.stop_thread)
+            self.addCleanup(release.set)
+            self.assertTrue(inside.wait(10))
+            until = time.monotonic() + 10
+            while good not in seen and time.monotonic() < until:
+                time.sleep(0.1)
+                kc._when["accounts"] = True
+                self.wake()
+            self.assertIn(good, seen)
+            self.assertIsNot(kc._worker["thread"], first)
+            got = kc.status()
+            self.assertEqual((got["replaced"], got["waiting_for"], got["pending"]), (1, [bad], 1))
+            release.set()
+            first.join(10)
+            self.assertFalse(first.is_alive(), "el que esperaba, al volver, termina")
+            self.assertEqual(kc.status()["waiting_for"], [])
+
+    def test_a_slow_answer_about_packages_is_not_waited_for_again(self):
+        path = self.file("libx.so", b"x" * 100)
+        clock = [0.0]
+
+        def slow(p, st):
+            clock[0] += kc.SLOW_S + 1
+            return "demo", {("sha256", "0" * 64)}
+        with mock.patch.object(kc.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(pc, "_reference", side_effect=slow) as asked:
+            self.assertEqual(self.look(path, kc.LIBRARY)["verdict"], "wait")
+            self.assertEqual(self.look(path, kc.LIBRARY)["verdict"], "wait")
+            self.assertEqual(asked.call_count, 1)
+            clock[0] += kc.SLOW_OFF_S
+            self.look(path, kc.LIBRARY)
+            self.assertEqual(asked.call_count, 2)
+        self.assertEqual(self.pushed, [])
+
+
+class TheList(Base):
+    """refresh: qué entra, en qué orden y qué se olvida."""
+    def setUp(self):
+        super().setUp()
+        self.units, self.dirs, self.pids = [], [], {}
+        p = mock.patch.multiple(kc, _units=self.set_units, _units_changed=lambda: self.changed,
+                                loaded=lambda pid: self.pids[pid])
+        self.changed, self.lists = False, 0
+        p.start()
+        self.addCleanup(p.stop)
+        for name, new in ((("arx.modules.proctable.pids"), lambda: list(self.pids)),):
+            q = mock.patch(name, new)
+            q.start()
+            self.addCleanup(q.stop)
+
+    def set_units(self, now):
+        self.lists += 1
+        kc._state["units"], kc._when["units"] = list(self.units), now
+
+    def test_a_new_unit_enters_with_the_next_sweep(self):
+        a, b = self.file("a", b"#!/bin/sh\n"), self.file("b", b"#!/bin/sh\n")
+        self.units = [(a, kc.RUN, kc.ROUND_S)]
+        kc.refresh(100.0)
+        self.units.append((b, kc.RUN, kc.ROUND_S))
+        kc.refresh(130.0)
+        self.assertEqual((list(kc._files), self.lists), ([a], 1))
+        self.changed = True
+        kc.refresh(160.0)
+        self.assertEqual(sorted(kc._files), [a, b])
+        self.assertIn(b, kc._batch(160.0, 30.0), "lo nuevo se lee en ese barrido")
+
+    def test_a_list_that_fails_keeps_the_last_and_is_tried_again(self):
+        a = self.file("a", b"x")
+        self.units = [(a, kc.RUN, kc.ROUND_S)]
+        kc.refresh(100.0)
+        with mock.patch.object(kc, "_units", side_effect=RuntimeError("x")) as tried:
+            kc.refresh(100.0 + kc.UNITS_S)
+            kc.refresh(130.0 + kc.UNITS_S)
+            self.assertEqual(tried.call_count, 2)
+        self.assertEqual(list(kc._files), [a])
+
+    def test_what_does_not_fit_is_counted_and_the_units_go_first(self):
+        self.units = [(self.file(f"u{i}", b"x"), kc.RUN, kc.ROUND_S) for i in range(6)]
+        with mock.patch.object(kc, "FILES_MAX", 4):
+            kc.refresh(100.0)
+        self.assertEqual(list(kc._files), [u[0] for u in self.units[:4]])
+        self.assertEqual(kc.status()["omitted"], 2)
+
+    def test_what_leaves_every_list_is_forgotten(self):
+        a, b = self.file("a", b"x"), self.file("b", b"y")
+        self.units = [(a, kc.RUN, kc.ROUND_S), (b, kc.RUN, kc.ROUND_S)]
+        kc.refresh(100.0)
+        kc._turn([a, b], lambda: False)
+        self.assertEqual((len(kc._known), len(kc._by_id)), (2, 2))
+        self.units.pop()
+        self.changed = True
+        kc.refresh(130.0)
+        self.assertEqual((list(kc._known), len(kc._by_id)), ([a], 1))
+
+
+class TwoHundredContainers(Base):
+    def test_the_same_image_counts_once_and_nobody_is_left_without_a_turn(self):
+        maps = {}
+        root = os.stat("/")
+
+        def loaded(pid):   # el mismo fichero de la imagen, con otro dispositivo en cada contenedor
+            out = {}
+            for i in range(40):
+                out[f"{i}:4194304:1:1|/usr/lib/l{i}.so"] = {
+                    "path": f"/usr/lib/l{i}.so", "kind": kc.LIBRARY, "via": (pid, "1-2"), "dev": str(pid), "pids": {pid},
+                    "round": kc.ROUND_S, "size": 4 << 20}
+            maps[pid] = out
+            return out
+        self.assertTrue(root)
+        import io
+        stat_line = "1 (x) " + " ".join(["0"] * 19 + ["5", "9"])
+        with mock.patch("arx.modules.proctable.pids", lambda: range(1, 201)), mock.patch.object(kc, "loaded", loaded), \
+                mock.patch.object(kc, "_units", lambda now: kc._when.update(units=now)), \
+                mock.patch.object(kc, "_units_changed", lambda: False), \
+                mock.patch.object(kc.os, "stat", lambda *_a, **_k: mock.Mock(st_uid=0)), \
+                mock.patch.object(kc, "open", lambda *_a, **_k: io.StringIO(stat_line), create=True):
+            kc.refresh(0.0)
+        self.assertEqual((len(maps), len(kc._files), kc._state["omitted"]), (200, 40, 0))
+        self.assertTrue(all(len(f["vias"]) == kc.VIAS_MAX for f in kc._files.values()))
+
+    def test_the_long_turns_advance_when_the_short_ones_do_not_fit(self):
+        def add(name, n, size, turn):
+            kc._files.update({f"/{name}{i}": {"path": f"/{name}{i}", "kind": kc.LIBRARY, "via": None, "pids": set(),
+                                              "at": None, "born": 0.0, "size": size, "round": turn} for i in range(n)})
+        add("l", 8000, 1 << 20, kc.ROUND_S)      # 8 GB cada cinco minutos: no caben
+        add("p", 60, 30 << 20, kc.PROGRAMS_S)    # 1,8 GB de programas
+        now, last = 0.0, {}
+        while now < 7200:
+            keys = kc._batch(now, 30.0 if now else 0.0)
+            self.assertLessEqual(sum(kc._files[k]["size"] for k in keys), kc.SWEEP_BYTES + (32 << 20))
+            for k in keys:
+                last.setdefault(k, now)
+                kc._files[k]["at"] = now
+            now += 30.0
+        self.assertEqual(len(last), len(kc._files), "todos tienen su turno")
+        self.assertLessEqual(max(at for k, at in last.items() if k.startswith("/p")), 2 * kc.PROGRAMS_S)
+
+    def test_the_containers_do_not_delay_the_files_of_the_host(self):
+        def add(name, n, size, turn, via):
+            kc._files.update({f"/{name}{i}": {"path": f"/{name}{i}", "kind": kc.LIBRARY, "via": via, "pids": set(),
+                                              "at": 0.0, "born": 0.0, "size": size, "round": turn} for i in range(n)})
+        add("l", 1100, 1 << 17, kc.ROUND_S, None)
+        add("p", 40, 7 << 20, kc.PROGRAMS_S, None)
+        add("c", 200 * 20, 1 << 20, kc.ROUND_S, (7, "1-2"))      # doscientas imágenes distintas
+        add("d", 200, 20 << 20, kc.PROGRAMS_S, (7, "1-2"))
+        now, worst, seen = 30.0, {}, set()
+        while now < 7200:
+            for k in kc._batch(now, 30.0):
+                worst[k[1]] = max(worst.get(k[1], 0), now - kc._files[k]["at"])
+                kc._files[k]["at"] = now
+                seen.add(k)
+            now += 30.0
+        self.assertEqual(len(seen), len(kc._files))
+        self.assertLessEqual(worst["l"], 300)
+        self.assertLessEqual(worst["p"], 1230)
+
+    def test_who_lets_people_in_goes_every_five_minutes(self):
+        for path, short in (("/usr/sbin/sshd", True), ("/bin/login", True), ("/usr/bin/dockerd", False)):
+            self.assertIs(kc._lets_in(path), short, path)
+
+
 class WhatItReads(Base):
     def test_the_loader_cache_in_its_two_formats(self):
         rows = [("libc.so.6", "/lib/libc.so.6"), ("libpam.so.0", "/lib/libpam.so.0"), ("libc.so.6", "/lib32/libc.so.6")]
@@ -307,6 +616,24 @@ class WhatItReads(Base):
             self.assertEqual(sorted(kc.needs(os.path.join(d, "prog"))), sorted(map(os.path.realpath, (liba, libb, mine))))
             self.assertEqual(kc.needs(self.file("texto", b"#!/bin/sh\n")), [])
         self.assertTrue(prog)
+
+    def test_what_several_need_is_read_once_and_an_update_again(self):
+        libb = self.file("libb.so", elf())
+        liba = self.file("liba.so", elf(["libb.so"]))
+        progs = [self.file(f"prog{i}", elf(["liba.so"])) for i in range(20)]
+        table = self.file("ld.so.cache", cache_file([("liba.so", liba), ("libb.so", libb)]))
+        real, read = kc.elf_needs, []
+        with mock.patch.object(kc, "LD_CACHE", table), \
+                mock.patch.object(kc, "elf_needs", lambda f: read.append(1) or real(f)), \
+                mock.patch.object(kc.statsig, "stamp", lambda st: (st.st_ino, st.st_size, st.st_mtime_ns)):
+            both = sorted(map(os.path.realpath, (liba, libb)))
+            self.assertEqual(sorted(kc.needs(*progs)), both)
+            self.assertEqual(len(read), 22)
+            self.assertEqual(sorted(kc.needs(*progs)), both)
+            self.assertEqual(len(read), 22, "las mismas versiones no se vuelven a leer")
+            self.file("liba.so", elf(["libno.so", "libno2.so"]))
+            self.assertEqual(kc.needs(*progs), [os.path.realpath(liba)])
+            self.assertEqual(len(read), 23)
 
     def test_the_loader_is_one_of_them(self):
         ld = self.file("ld.so", elf())
@@ -388,8 +715,8 @@ class Turns(Base):
         path = self.file("libx.so", b"x" * 100)
         kc._files.update({k: {"path": path, "kind": kc.LIBRARY, "via": None, "pids": set(), "at": None, "size": 1,
                               "round": 1.0} for k in ("a", "b", "c")})
-        calls = iter([False, True])
-        self.assertEqual(kc._turn(["a", "b", "c"], lambda: next(calls)), ["b", "c"])
+        self.assertEqual(kc._turn(["a", "b", "c"], lambda: True), ["b", "c"])
+        self.assertIsNotNone(kc._files["a"]["at"], "uno por llamada, aunque siempre haya algo urgente")
 
     def test_a_program_that_gives_powers_brings_its_libraries_and_the_accounts(self):
         lib = self.file("libx.so", b"x" * 100)
@@ -418,9 +745,8 @@ class Turns(Base):
         with mock.patch.object(kc, "check_accounts", done.set), mock.patch.object(kc, "refresh", lambda now: None):
             with kc._lock:
                 kc._when["sweep"] = time.monotonic()
-            with pc._cond:
-                pc._cond.notify()
-            pc._start()
+            self.wake()
+            self.addCleanup(self.stop_thread)
             self.assertTrue(done.wait(10))
 
 

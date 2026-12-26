@@ -221,6 +221,17 @@ class KeptContentBudget(unittest.TestCase):
         self.assertLess(sum(late) / len(late), 24 * self.MB)
         self.assertLess(max(read), 40 * self.MB)
 
+    def test_a_sweep_has_a_limit_however_many_there_are(self):
+        for via, turn in ((None, keptcontent.ROUND_S), (None, keptcontent.PROGRAMS_S), ((7, "1-2"), keptcontent.ROUND_S),
+                          ((7, "1-2"), keptcontent.PROGRAMS_S)):
+            before = set(keptcontent._files)
+            self._files(3000, self.MB, turn)
+            for k in set(keptcontent._files) - before:
+                keptcontent._files[k]["via"] = via
+        for now in (300.0, 1300.0, 9000.0):
+            read = sum(keptcontent._files[k]["size"] for k in keptcontent._batch(now, 30.0))
+            self.assertLessEqual(read, keptcontent.SWEEP_BYTES + 4 * self.MB)
+
     def test_what_the_accounts_cost_is_their_size(self):
         with tempfile.TemporaryDirectory() as d:
             paths = []
