@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Autoprotección en un host de verdad (no en un contenedor: ahí el núcleo conoce al gate por otro número y no guarda lo
+# mismo). Instala el .deb de este árbol, activa la autoprotección, reinicia el gate y comprueba que los secretos de los
+# códigos siguen guardados en el núcleo, que Arx no se niega nada a sí mismo y que el registro queda sellado.
+#   sudo CI=1 bash lab/protect-host-lab.sh          (o ARX_LAB_HOST=yes)
+# Deja el host sin Arx: solo en uno de usar y tirar, y nunca donde Arx ya está instalado.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+[ "$(id -u)" = 0 ] || exec sudo CI="${CI:-}" ARX_LAB_HOST="${ARX_LAB_HOST:-}" bash "$0" "$@"
+if [ -z "${CI:-}" ] && [ "${ARX_LAB_HOST:-}" != yes ]; then
+    echo "instala y quita Arx en ESTE host: solo con CI=1 o ARX_LAB_HOST=yes" >&2; exit 2
+fi
+if [ -e /etc/arx ] || [ -e /var/lib/arx ] || dpkg -s arx >/dev/null 2>&1; then
+    echo "aquí ya hay un Arx: este laboratorio no lo toca" >&2; exit 2
+fi
+PASS=0; FAIL=0
+step() { printf '\n══ %s ══\n' "$*"; }
+pass() { echo "  [OK] $*"; PASS=$((PASS + 1)); }
+fail() { echo "  [FAIL] $*"; FAIL=$((FAIL + 1)); }
+check() { local n=$1; shift; if "$@"; then pass "$n"; else fail "$n"; fi; }
+wait_for() { local n=$1 i; shift; for ((i = 0; i < n; i++)); do "$@" && return 0; sleep 1; done; return 1; }
+apy() { python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+$1" "${@:2}"; }
+
+export ARX_LAB_ACCT=labadmin; ARX_LAB_KEY="lab $(head -c 18 /dev/urandom | base64 | tr -d '/+')"; export ARX_LAB_KEY
+WORK=$(mktemp -d); rm -f /var/tmp/arxlab-lastwin "/root/lab-totp-$ARX_LAB_ACCT"
+acct() { bash lab/gatepin/acct.sh "$@"; }
+cleanup() {
+    [ -e /etc/systemd/system/arx.service.d/50-arx-protect.conf ] && acct protect off >/dev/null 2>&1
+    systemctl disable --now arx arx-gate >/dev/null 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
+    rm -rf /etc/arx /var/lib/arx /run/arx "$WORK"
+    rm -f /var/tmp/arxlab-lastwin "/root/lab-totp-$ARX_LAB_ACCT"
+    nft delete table inet arx 2>/dev/null; systemctl daemon-reload
+}
+trap cleanup EXIT
+
+step "el paquete de este árbol, instalado y con la autoprotección"
+# testigo: sin el LSM bpf no hay nada que comprobar, y se dice como fallo
+check "el núcleo tiene el LSM bpf" grep -qw bpf /sys/kernel/security/lsm
+dpkg -s nftables auditd >/dev/null 2>&1 || { apt-get update -qq; DEBIAN_FRONTEND=noninteractive \
+    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd; } >/dev/null 2>&1
+packaging/build-deb.sh >/dev/null 2>&1
+check "arx instalado" env DEBIAN_FRONTEND=noninteractive dpkg -i ./dist/arx_all.deb >"$WORK/dpkg" 2>&1
+(umask 077; cat > "$WORK/answers.json" <<J
+{"lang": "en", "admin_name": "$ARX_LAB_ACCT", "admin_key": "$ARX_LAB_KEY", "require_key": false, "baseline_days": 1,
+ "tier": "core", "min_sev": "high", "ip_response": "block"}
+J
+)
+check "arx setup desatendido" bash -c "arx setup --answers '$WORK/answers.json' >/dev/null 2>&1"
+rm -f "$WORK/answers.json"
+{ arx recon; arx learn; arx learn; arx learn --seal; arx canaries plant; } >/dev/null 2>&1
+check "arx service install --enforce" bash -c "arx service install --enforce >'$WORK/svc' 2>&1"
+check "arx gate on" bash -c "bash lab/gatepin/acct.sh gate on >'$WORK/gate' 2>&1"
+answers() { apy "from arx.modules import selfprotect as s
+sys.exit(0 if s.ask_gate({'op': 'status'}) else 1)"; }
+check "el gate contesta" wait_for 30 answers
+check "arx protect on" bash -c "arx protect on >'$WORK/protect' 2>&1"
+[ "$FAIL" = 0 ] || tail -n 5 "$WORK"/{dpkg,svc,gate,protect} 2>/dev/null
+
+guarded() { apy "from arx.modules import selfprotect as s
+r = s.ask_gate({'op': 'status'}) or {}
+sys.exit(0 if r.get('secrets') == 'kernel' and r.get('secrets_pinned') else 1)"; }
+pinned() { [ -n "$(find /sys/fs/bpf -maxdepth 1 -name 'arx-sec-[0-9]*' -print -quit)" ]; }
+check "los secretos de los códigos están guardados en el núcleo y fijados" wait_for 60 guarded
+
+step "un reinicio del gate"
+G0=$(systemctl show -p MainPID --value arx-gate)
+systemctl restart arx-gate 2>/dev/null
+# testigo: abajo, con la cuenta, el gate sí cambia de proceso
+check "con la autoprotección puesta, systemctl restart arx-gate se niega" \
+    test "$(systemctl show -p MainPID --value arx-gate)" = "$G0"
+acct protect off >"$WORK/off" 2>&1 && pass "arx protect off con la cuenta" || { fail "arx protect off con la cuenta"; tail -n 5 "$WORK/off"; }
+T0=$(date +%s)
+systemctl restart arx-gate
+check "y puesta otra vez" bash -c "arx protect on >'$WORK/protect' 2>&1"
+renewed() { local p; p=$(systemctl show -p MainPID --value arx-gate); [ "$p" != 0 ] && [ "$p" != "$G0" ]; }
+check "el gate es otro proceso" wait_for 30 renewed
+check "siguen guardados y fijados" wait_for 60 guarded
+check "el conjunto está fijado con el prefijo arx-sec-" pinned
+guarded && pinned || { ls /sys/fs/bpf /sys/fs/bpf/arx* 2>&1; arx protect 2>&1 | head -20; journalctl -u arx-gate --since "@$T0" -o cat | tail -20; }
+
+# testigo de lo que sigue: a otro sí se le niega, y queda apuntado
+GUARD=$(systemctl show -p MainPID --value arx)
+bash -c 'echo $$ > "$1"; kill -9 "$2"' _ "$WORK/killer" "$GUARD" 2>/dev/null
+KILLER=$(cat "$WORK/killer")
+denials() {   # denials witness|rest: las negativas desde el reinicio, la del testigo o las demás
+    apy "import json
+from arx import config
+killer, t0, want = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
+got = []
+for line in (config.state_dir() / 'gate_events.jsonl').read_text(errors='replace').splitlines():
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if e.get('action') == 'self_denied' and float(e.get('at') or 0) >= t0:
+        got.append(e)
+for e in got:
+    # systemd (pid 1) reaplica los topes de las unidades en cada daemon-reload y se le niega: no es Arx
+    if e.get('sender') == killer if want == 'witness' else e.get('sender') not in (killer, 1):
+        print({k: e.get(k) for k in ('sender', 'comm', 'exe', 'sig', 'n', 'file')})" "$KILLER" "$T0" "$1"
+}
+seen() { denials witness | grep -q .; }
+check "matar al guardián se niega y queda apuntado" wait_for 90 seen
+check "y el guardián es el mismo" test "$(systemctl show -p MainPID --value arx)" = "$GUARD"
+sleep 45   # un barrido entero del guardián con el gate nuevo
+REST=$(denials rest) || REST="no se pudo leer"
+# testigo: la negativa de arriba se leyó del mismo registro con la misma función
+if [ -z "$REST" ]; then pass "ninguna otra negativa: a Arx no se le niega nada"; else
+    fail "ninguna otra negativa: a Arx no se le niega nada"; echo "      guardián $GUARD"; head -10 <<<"$REST"; fi
+
+step "lo que dice arx doctor, y el registro"
+arx doctor --json > "$WORK/doctor.json" 2>/dev/null
+doctor_ok() { python3 - "$WORK/doctor.json" "$1" <<'P'
+import json, sys
+d = json.load(open(sys.argv[1]))
+c = next((x for x in d["checks"] if x["id"] == sys.argv[2]), None)
+if c is None or c["status"] != "ok":
+    print("     ", c)
+    sys.exit(1)
+P
+}
+check "arx doctor: gate_secrets bien" doctor_ok gate_secrets
+check "arx doctor: self bien" doctor_ok self
+sealed() { python3 - "$T0" <<'P'
+import datetime, json, sys
+t0, new, bad = float(sys.argv[1]), 0, []
+for line in open("/var/lib/arx/incidents.jsonl", encoding="utf-8", errors="replace"):
+    e = json.loads(line)
+    at = datetime.datetime.fromisoformat(str(e["at"]).replace("Z", "+00:00"))
+    if (at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)).timestamp() < t0:
+        continue
+    new += 1
+    if "seq" not in (e.get("logchain") or {}):
+        bad.append(line[:300])
+print(f"      {new} líneas nuevas, {len(bad)} sin sellar", *bad[:5], sep="\n      ")
+sys.exit(0 if new and not bad else 1)
+P
+}
+check "el guardián aprende de al menos un servicio de los que corren" wait_for 180 python3 lab/systemd/learning.py services
+# testigo: lo que aprende sale de ese mismo árbol, y arx doctor contestó con sus comprobaciones
+check "ni arx doctor ni el registro dicen que no se puede leer el árbol de cgroups" python3 lab/systemd/learning.py tree
+check "las líneas nuevas del registro quedan selladas" sealed
+arx log verify > "$WORK/verify" 2>&1; RC=$?
+if [ "$RC" = 0 ]; then pass "arx log verify"; else fail "arx log verify (código $RC)"; tail -n 8 "$WORK/verify"; fi
+
+step "resultado"
+check "se quita con la cuenta" bash -c "bash lab/gatepin/acct.sh protect off >'$WORK/off' 2>&1" || true
+[ -e /etc/systemd/system/arx.service.d/50-arx-protect.conf ] && tail -n 5 "$WORK/off"
+echo "$PASS pasan · $FAIL fallan"
+[ "$FAIL" = 0 ]

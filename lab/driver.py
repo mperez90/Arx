@@ -273,6 +273,14 @@ def net_revsh_verify(ip):
     return 0 if all(score) else 1
 
 
+def _set_config(key, value):
+    """Una clave, como la deja una orden oficial: sobre lo que hay en el disco."""
+    from arx.modules import config_cli
+    done, why = config_cli.official_save({**(config.load_config_disk() or {}), key: value}, key, asked=True)
+    if not done:
+        raise SystemExit(f"{key} {value}: {why}")
+
+
 def net_tarpit(ip):
     """Tarpit (Core): con política ip_response='tarpit', un escaneo no se bloquea entero. Desde 0.1.2 (lim-red, L2-9)
     va al set de escaneo, que corta lo nuevo hacia los puertos NO públicos y deja pasar lo de los públicos (un SYN se
@@ -280,18 +288,20 @@ def net_tarpit(ip):
     reaparición tras bloqueo. Reutiliza el escaneo real del L1.
     """
     _slate(keep_scan=True)  # la pista la acaba de llenar el escaneo: es lo que se va a medir
-    cfg = config.load_config()
-    cfg["ip_response"] = "tarpit"       # política Core: estrangular, no bloquear
-    config.save_config(cfg)
+    # el sshd de la víctima, puerto público declarado: el freno lo deja pasar (el control de docker-lab.sh). Sin
+    # declararlo, un puerto solo es público tras recibir conexiones de varias redes de Internet, y aquí no las hay
+    _set_config("public_ports", [22])
+    _set_config("ip_response", "tarpit")   # política Core: estrangular, no bloquear
     sweep()
     tarpitted = ip in _nft_set("scan_block4")
     not_blocked = ip not in _nft_set("block_ipv4")
     throttled = "@pub_ports" in sh(["nft", "list", "chain", "inet", "arx", "input"]).stdout
-    ok = tarpitted and not_blocked and throttled
+    public = "22" in _nft_set("pub_ports").partition("elements")[2]
+    ok = tarpitted and not_blocked and throttled and public
     print(f"[{'PASS' if ok else 'FAIL'}] tarpit (Core): en el set de escaneo={tarpitted} · "
-          f"NO bloqueada={not_blocked} · reglas con paso a lo público activas={throttled}")
-    cfg["ip_response"] = "block"        # restaurar el modo por defecto
-    config.save_config(cfg)
+          f"NO bloqueada={not_blocked} · reglas con paso a lo público activas={throttled} · "
+          f"el 22 es público={public}")
+    _set_config("ip_response", "block")    # restaurar el modo por defecto
     return 0 if ok else 1  # docker-lab.sh mide el efecto desde el atacante y luego libera
 
 
@@ -550,6 +560,10 @@ def uid0():
         return 1
     crit, tier2 = pair[0]["sev"] == "crit", pair[1]["tier"] == 2
     item = response.authorize_pending(pair[1]["pending_id"])
+    from arx.modules.response import accounts_lock
+    for o in accounts_lock._LOCKOUT.get("toor") or []:   # con quién se cuenta para entrar si se bloquea
+        print(f"    {o['user']}: {o['state']} · administra: {o['admin'].get('state')} {o['admin'].get('why') or ''} · "
+              + " · ".join(f"{w['via']} {w['state']} {w.get('why') or ''}".strip() for w in o["ways"]))
     alias_locked = sh(["passwd", "-S", "toor"]).stdout.split()[1] == "L"
     root_ok = sh(["passwd", "-S", "root"]).stdout.split()[1] == "P"
     arx_alive = os.getuid() == 0 and sh(["id", "-u"]).stdout.strip() == "0"

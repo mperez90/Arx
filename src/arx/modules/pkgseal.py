@@ -1002,6 +1002,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     lists = _lists_sig()
     relook = lists != store.get("lists")    # M2: con índices nuevos, lo «local» se vuelve a mirar (una versión que
     store["lists"] = lists                  # hoy no sirve nadie puede servirla mañana un repositorio firmado)
+    began = _first_sealed(pkgs)
     for key, s in inst.items():
         data, _p = aptchain.installed_md5sums(s["name"], s["arch"])
         md5d, cfd = _digest(data), _conf_digest(s["conffiles"])
@@ -1015,7 +1016,9 @@ def update(record=None, now: float | None = None, download: bool = True, status_
             else:
                 todo.append(key)
         elif rec.get("ver") == s["version"] and rec.get("md5") == md5d and rec.get("cf") == cfd:
-            if rec.get("lvl") == "tofu" and not rec.get("first"):   # sellado al instalar Arx por una versión anterior
+            if not rec.get("first") and (rec.get("lvl") == "tofu" or (rec.get("lvl") == "local" and rec.get("at") == began
+                                         and not any(rec.get(k) for k in ("bad", "changed", "txn", "prev")))):
+                # del primer sello, hecho por una versión que no lo anotaba
                 rec = pkgs[key] = {**rec, "first": True}
             if (rec.get("bad") or {}).get("kind") == "tamper":   # se volvió a dejar como estaba: lo dicho, dicho está
                 rec = dict(rec)
@@ -1829,6 +1832,15 @@ def manifest_ok(pkg: str, md5sums_path: str | None = None) -> bool | None:
     if st is not None and st["version"] == rec.get("ver"):
         return False   # la misma versión con otro manifiesto: no se juzga con él (la pasada dirá si es firmado)
     return None
+
+
+FIRST_SEAL_MIN = 20   # el primer sello anota de golpe todo el sistema, con la misma hora
+
+
+def _first_sealed(pkgs: dict) -> int | None:
+    """La hora del primer sello en un registro que no lo anotaba: la más antigua, si la comparten muchos paquetes."""
+    ats = [r.get("at") for r in pkgs.values() if isinstance(r, dict) and isinstance(r.get("at"), int)]
+    return min(ats) if ats and ats.count(min(ats)) >= FIRST_SEAL_MIN else None
 
 
 def from_the_start(pkg: str) -> bool:
