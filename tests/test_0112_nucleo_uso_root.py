@@ -36,7 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "src")
 sys.path[:0] = [SRC, HERE]
 
-from arx.modules import execfanwatch, fanfd, gate, peerid, privcontent, privwatch, statsig  # noqa: E402
+from arx.modules import execfanwatch, fanfd, gate, peerid, privcontent, privgate, privwatch, statsig  # noqa: E402
 
 USER = "arxlimk"
 READY = "import time; print('ya', flush=True); time.sleep(60)"
@@ -398,6 +398,10 @@ class AProgramInMemoryAndOnItsDisk(unittest.TestCase):
             else:
                 self.addCleanup(vars(subprocess).pop, name, None)
         gate._no_gil_holding_spawn()
+        # aquí se mira el contenido, no lo que tarda el disco
+        m = mock.patch.object(privgate, "DEADLINE_S", 60.0)
+        m.start()
+        self.addCleanup(m.stop)
         time.sleep(2.2)                                      # su firma ya distingue esta versión de otra (statsig)
         with mock.patch.object(gate, "_state_path", lambda: os.path.join(os.path.dirname(self.image), "gate.json")):
             g = gate.Gate({}, mode="prevent")
