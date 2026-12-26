@@ -870,6 +870,7 @@ def state_key_commit(name: str) -> None:
     """El estado ya está escrito (con su fsync): la llave recién creada pasa a ser la suya. Sin llave nueva, nada; y
     solo la que creó este proceso, o una que no tiene a quién sustituir (la de un estado escrito con el corte antes de
     pasarla: state_open)."""
+    from arx import config
     if not _fresh.get(name) and _key_path(name).exists():
         return
     new = _new_key_path(name)
@@ -878,6 +879,7 @@ def state_key_commit(name: str) -> None:
     except FileNotFoundError:
         _fresh.pop(name, None)
         return
+    config._may_replace(new)   # el gate que aún no consta en el conjunto espera a la escritura siguiente (NotYet)
     os.replace(new, _key_path(name))
     with contextlib.suppress(OSError):
         _fsync_path(_key_path(name).parent, directory=True)

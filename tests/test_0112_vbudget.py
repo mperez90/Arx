@@ -308,6 +308,23 @@ class Sealed(unittest.TestCase):
             vbudget.save(lr)
             self.assertEqual((key.exists(), new.exists(), tpmseal.key_pending(vbudget.SEAL)), (True, False, False))
 
+    def test_the_name_of_the_key_waits_for_the_gate_to_be_registered(self):
+        from arx import config
+        with tempfile.TemporaryDirectory() as d, mock.patch("arx.config.state_dir", return_value=pathlib.Path(d)), \
+                mock.patch("arx.config.standing_state_dir", return_value=pathlib.Path(d)):
+            lr = learner()
+            lr.plan([T], {}, 200)
+            key, new = tpmseal._key_path(vbudget.SEAL), tpmseal._new_key_path(vbudget.SEAL)
+            closed = [True]
+            config.hold_writes(lambda: closed[0])
+            self.addCleanup(config.hold_writes, None)
+            with self.assertRaises(config.NotYet):
+                vbudget.save(lr)
+            self.assertEqual((key.exists(), new.exists(), lr.dirty), (False, True, True))   # se repite en la siguiente
+            closed[0] = False
+            vbudget.save(lr)
+            self.assertEqual((key.exists(), new.exists()), (True, False))
+
 
 class Status(unittest.TestCase):
     def test_doctor_says_where_each_tree_is(self):
