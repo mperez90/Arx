@@ -32,7 +32,7 @@ from _fulldisk import FullDisk  # noqa: E402
 
 from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
-from arx.modules import response, selfprotect  # noqa: E402
+from arx.modules import nftnl, response, selfprotect  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 DEAD_PID = 4_194_000 + 777   # por encima de pid_max por defecto (4194304 en 64 bits): nunca un proceso vivo
@@ -81,6 +81,7 @@ class Base(unittest.TestCase):
         self.patch(response, "_nft_available", lambda: True)
         self.patch(response, "_nft_setup", lambda: True)
         self.patch(response, "_never_block_ips", lambda: set())
+        self.patch(nftnl, "set_elements", lambda *a, **k: None)   # como root, el núcleo de la máquina contestaría
 
     def patch(self, obj, name, value):
         p = mock.patch.object(obj, name, value)
