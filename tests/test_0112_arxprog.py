@@ -174,6 +174,44 @@ class Interpreter(unittest.TestCase):
         self.replaced = True
         self.assertEqual(arxprog.interpreter_why(501), arxprog.REPLACED)
 
+    def test_removed_while_running(self):
+        """Ya no está en su ruta: lo dice el gestor, que apuntó cuándo se quitó su paquete."""
+        from arx.modules import exeid
+        self.link[501] = self.SYS + " (deleted)"
+        del self.file[self.SYS]
+        with mock.patch.object(procid, "_removed_ok", lambda link, path: True):
+            self.assertEqual(arxprog.interpreter_why(501), arxprog.REMOVED)
+        for got, want in ((exeid.REMOVED, None), (None, arxprog.PENDING),
+                          (exeid.OTHER, f"interpreter: {self.SYS} was removed, and not by its package")):
+            with mock.patch.object(exeid, "replaced", lambda *a, got=got, **k: got):
+                self.assertEqual(arxprog.replaced_why(501), want, got)
+
+    def test_who_replaced_it(self):
+        from arx.modules import exeid
+        self.link[501], self.asks = self.SYS + " (deleted)", []
+
+        def by(link, path, started, ask=True):
+            self.asks.append((link, path, ask))
+            return self.by
+        with mock.patch.object(exeid, "replaced", by):
+            for self.by, want in ((exeid.UPDATED, None), (exeid.COPY, None), (None, arxprog.PENDING),
+                                  (exeid.OTHER, f"interpreter: {self.SYS} was replaced, and not by its package"),
+                                  (exeid.FOREIGN, f"interpreter: {self.SYS} was replaced, and not by its package")):
+                self.assertEqual(arxprog.replaced_why(501), want, self.by)
+            self.by = exeid.UPDATED
+            self.forget()
+            self.state = "modified"                                              # el de ahora no es el del paquete
+            self.assertIn("is not as its package installed it", arxprog.replaced_why(501))
+            self.assertEqual(self.asks[-1], (f"{arxprog.PROC}/501/exe", self.SYS, True))
+            arxprog.replaced_why(501, defer=True)
+            self.assertIs(self.asks[-1][2], False)
+            del self.file[self.SYS]
+            self.assertIn("was removed", arxprog.replaced_why(501))
+            self.assertEqual(arxprog.replaced_why(999), arxprog.GONE)
+            self.kind, n = "none", len(self.asks)                               # no hay a quién preguntar
+            self.assertIsNone(arxprog.replaced_why(501))
+            self.assertEqual(len(self.asks), n)
+
     def test_what_its_package_says(self):
         for state, origin, want in (("modified", "archive", "is not as its package installed it"),
                                     ("foreign", "archive", "is not from a package"), (None, "archive", arxprog.PENDING),

@@ -2465,14 +2465,27 @@ def _unit_code(unit: str) -> list[str]:
     return _read_unit_code(unit, _systemd_show(unit, ("FragmentPath", "DropInPaths")))
 
 
+# el intérprete lo sustituyó su paquete con el proceso en marcha y nadie lo había comprobado antes: renovar la unidad basta
+REPLACED_LATE = "interpreter: it was replaced after the process started"
+# lo que se espera a que se renueve sola: el vigía del DNS se va en cuanto el guardián mira el DNS, como mucho a los
+# dnsearly.NEW_CODE_MAX_S. Las otras dos no lo hacen: su sustituido está en un conjunto fijado (_registered)
+RENEW_S = {"arx-dnsearly.service": 960.0}
+RENEW_KILL_S = 60.0            # y lo que tarda systemd en relevar al que termina el gate
+UNSURE_SAY_S = 1800.0          # sin que el gestor de paquetes conteste de quién es su Python, desde cuándo se dice
+
+
 def _refusal(pid: int, unit: str) -> str | None:
     """Por qué ese proceso, que lleva la orden de la unidad, no es Arx; None si lo es. arxprog.PENDING: aún no se sabe."""
     known = None
     why = arxprog.why_not(pid, defer=_unit_cache["on"])
-    if why == arxprog.REPLACED:                # Python se actualizó con él en marcha: vale el que ya estaba comprobado
+    if why in (arxprog.REPLACED, arxprog.REMOVED):     # Python se actualizó con él en marcha: vale el que ya estaba comprobado
         known = _registered(pid, unit)
-        if not known and _kernel_sets():
-            return "interpreter: it was replaced after the process started"
+        if not known:
+            by = arxprog.replaced_why(pid, defer=_unit_cache["on"])
+            if by is not None:
+                return by
+            if _kernel_sets():
+                return REPLACED_LATE
     elif why is not None:
         return why
     code = _unit_code(unit)
@@ -3290,8 +3303,11 @@ def maybe_arx(pid) -> bool:
             named = _systemd_main(unit) == pid
             if not named and _boot_clock() - st[1] / _clk_tck() >= MAYBE_S:
                 return False
-            why = arxprog.why_not(pid, defer=_unit_cache["on"])
-            return why in (None, arxprog.PENDING) or named and why == arxprog.REPLACED
+            defer = _unit_cache["on"]
+            why = arxprog.why_not(pid, defer=defer)
+            if named and why in (arxprog.REPLACED, arxprog.REMOVED):
+                why = arxprog.replaced_why(pid, defer=defer)
+            return why in (None, arxprog.PENDING)
     return False
 
 
@@ -7389,6 +7405,26 @@ class Keeper:
             disp.on(bpfring.KIND_CG2_OPTIONS, self._cg_urgent)
         return ring
 
+    def _renewing(self, unit: str, pid: int, start: int) -> bool:
+        """El proceso principal de esa unidad corre el Python de antes de actualizarse su paquete: ¿se está renovando? Se
+        dice una vez; si no se renueva solo en su plazo, se termina ese proceso una vez y systemd lanza otro. False: ni así."""
+        limit = RENEW_S.get(unit)
+        if limit is None or not in_unit_cgroup(_proc_cgroup(pid), unit):
+            return False
+        from arx.modules import procsig
+        now, late = time.monotonic(), self.__dict__.setdefault("_late", {})
+        for old in [k for k in late if k[0] == unit and k != (unit, pid, start)]:
+            del late[old]                                  # el de antes: ya se renovó
+        if (unit, pid, start) not in late:
+            self._event("self_identity_renewed", unit=unit, pid=pid)
+        since, ended = late.setdefault((unit, pid, start), (now, None))
+        if ended is not None:
+            return now - ended < RENEW_KILL_S
+        if now - since >= limit:
+            late[(unit, pid, start)] = (since, now)
+            procsig.send(pid, signal.SIGKILL, birth=start)
+        return True
+
     def _identity_events(self, procs: dict[int, int]) -> None:
         """Verificación N1 y N2: un MainPID que systemd da y no es Arx, y un proceso de Arx fuera de su cgroup. Se apunta
         una vez por valor; el guardián lo convierte en un aviso crítico."""
@@ -7419,15 +7455,28 @@ class Keeper:
                     self.events.append({"at": time.time(), "action": "self_identity_ambiguous", "unit": unit,
                                         "pids": list(cands)[:8], "what": what, "early": _doubt.get(unit) == "early"})
         # lo que lleva la orden de una unidad de Arx y no pasa la comprobación, o el proceso principal que no la lleva
+        waits = {(unit, pid) for unit, items in list(_refused.items()) for pid, why in list(items.items())
+                 if why == arxprog.PENDING and _systemd_main(unit) == pid}
+        unsure = self.__dict__.setdefault("_unsure", {})       # {(unidad, pid): desde cuándo no se sabe}
+        for old in unsure.keys() - waits:
+            del unsure[old]
+        for unit, pid in waits:
+            since, key = unsure.setdefault((unit, pid), time.monotonic()), ("unsure", unit, pid)
+            if time.monotonic() - since >= UNSURE_SAY_S and key not in told:
+                told.add(key)
+                self._event("self_identity_unsure", unit=unit, pid=pid, minutes=int(UNSURE_SAY_S // 60))
         for unit, items in list(_refused.items()):
             for pid, why in list(items.items()):
                 key = ("refused", unit, pid, why)
-                if why == arxprog.PENDING or key in told or _stat(pid) is None:
+                if why == arxprog.PENDING or key in told:
+                    continue
+                st, main = _stat(pid), _systemd_main(unit) == pid
+                if st is None or main and why == REPLACED_LATE and self._renewing(unit, pid, st[1]):
                     continue
                 told.add(key)
                 with self.lock:
                     self.events.append({"at": time.time(), "action": "self_identity_refused", "unit": unit, "pid": pid,
-                                        "why": why, "main": _systemd_main(unit) == pid})
+                                        "why": why, "main": main, "start": st[1]})
         # verificación de 0c8abc4, punto 1: sin noticias de systemd desde hace más de UNIT_STALE_S, el gate no sabe quién
         # es Arx (no da identidad nueva ni barre). Un aviso por episodio; se olvida cuando vuelve a contestar
         stale = units_unanswered()
@@ -17453,6 +17502,11 @@ def _tree_mark() -> int:
     return bpflsm.TREE_MARK
 
 
+def _ended(e: dict) -> bool:
+    """¿Terminó ya el proceso de ese aviso? (o su número es ahora de otro). Sin su comienzo no se puede decir."""
+    return isinstance(e.get("start"), int) and (_stat(int(e.get("pid") or 0)) or (0, None))[1] != e["start"]
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     from arx import accounts
@@ -18459,6 +18513,24 @@ def findings(events: list[dict]) -> list[dict]:
                                   "Arx's and stop it"),
                         "target": {"pids": e.get("pids")},
                         "fp_key": f"self_tamper|ambiguous|{e.get('unit')}|{','.join(map(str, e.get('pids') or []))}"})
+        elif a == "self_identity_renewed":
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("{unit} (process {pid}) still runs the Python from before its package was updated: Arx "
+                                     "renews it by itself", unit=e.get("unit") or "?", pid=e.get("pid")),
+                        "why": tr("until then Arx's gate gives that process nothing. Nothing to do: it takes a moment if the "
+                                  "guard is watching DNS, and 16 minutes at most"),
+                        "fp_key": f"self_tamper|renewed|{e.get('unit')}|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_identity_unsure":
+            out.append({"sev": "med", "kind": "self_tamper",
+                        "detail": tr("Arx's gate has not been able to check process {pid} of {unit} for {n} minutes: the package "
+                                     "manager does not say whose its Python is", pid=e.get("pid"), unit=e.get("unit") or "?",
+                                     n=e.get("minutes") or 0),
+                        "why": tr("until it answers, the gate gives that process nothing. It is usually an update that stopped "
+                                  "halfway: look at whether dpkg, apt, dnf or rpm is still running, and finish it"),
+                        "target": {"pid": e.get("pid")},
+                        "fp_key": f"self_tamper|unsure|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_identity_refused" and e.get("why") == REPLACED_LATE and _ended(e):
+            continue                         # se renovó entre apuntarlo y contarlo: el que corre ahora se comprueba aparte
         elif a == "self_identity_refused":
             out.append({"sev": "crit" if e.get("main") else "high", "kind": "self_tamper",
                         "detail": tr("Arx's gate does not take process {pid} as {unit}: {why}", pid=e.get("pid"),
@@ -22042,18 +22114,25 @@ def _drop_left_over() -> None:
 
 def dropin_after_install() -> None:
     """Al acabar una instalación, con el gate ya en marcha: los drop-ins que ella puso sin poder preguntarle se quitan si una
-    cuenta tiene apagada la autoprotección, sin esperar al guardián. Si el gate aún no lo sabe, se le da SETTLE_TRIES × SETTLE_S."""
+    cuenta tiene apagada la autoprotección, sin esperar al guardián. Si el gate aún no lo sabe, se le vuelve a preguntar
+    SETTLE_TRIES veces, y entre todas SETTLE_TOTAL_S como mucho: la instalación no espera más a un gate que no contesta
+    (el guardián lo hace en su primer barrido)."""
     if not any(os.path.lexists(p) for p in dropins()):
         return
+    until = time.monotonic() + SETTLE_TOTAL_S
     for n in range(SETTLE_TRIES):
-        st = ask_gate({"op": "status"})
+        if n:
+            time.sleep(SETTLE_S)
+        left = until - time.monotonic()
+        if left <= 0:
+            return
+        st = ask_gate({"op": "status"}, timeout=min(3.0, left))
         if isinstance(st, dict) and st.get("off_vouched") is not None:
-            break
-        time.sleep(SETTLE_S if n < SETTLE_TRIES - 1 else 0)
-    _drop_left_over()
+            _drop_left_over()
+            return
 
 
-SETTLE_TRIES, SETTLE_S = 10, 0.5
+SETTLE_TRIES, SETTLE_S, SETTLE_TOTAL_S = 10, 0.5, 8.0
 
 
 def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:

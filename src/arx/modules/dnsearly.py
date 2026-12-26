@@ -575,10 +575,10 @@ def tcp_cookies() -> set[int] | None:
 
 
 def code_id(argv0: str | None = None) -> str:
-    """Qué código corre (el fichero que lanzó Arx y la unidad): si cambia, hay otra versión instalada."""
+    """Qué código corre (el fichero que lanzó Arx, la unidad y el intérprete): si cambia, hay otra versión instalada."""
     argv0 = argv0 if argv0 is not None else (sys.argv[0] if sys.argv else "")
     parts = []
-    for path in (os.path.realpath(argv0) if argv0 else "", UNIT_PATH):
+    for path in (os.path.realpath(argv0) if argv0 else "", UNIT_PATH, _python()):
         try:
             st = os.stat(path)
             parts.append(f"{path}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}")
@@ -588,6 +588,20 @@ def code_id(argv0: str | None = None) -> str:
     if snap:
         parts.append(os.path.realpath(f"/snap/{snap}/current"))
     return "|".join(parts)
+
+
+def _python() -> str:
+    return os.path.realpath(sys.executable) if sys.executable else ""
+
+
+def _packages_moving() -> bool:
+    """¿Hay una operación de paquetes a medias? Un Python a medio instalar no arranca."""
+    from arx.modules import pkgtx
+    try:
+        return pkgtx.open_now()
+    except Exception as e:  # noqa: BLE001 - sin saberlo, como si no
+        vitals.swallowed("dnsearly._packages_moving", e)
+        return False
 
 
 def guard_watching(now: float | None = None) -> bool:
@@ -900,7 +914,7 @@ class Watch:
 
     def new_code(self) -> bool:
         """¿Hay otro código instalado y el guardián mira el DNS? Entonces este proceso se va (systemd lo vuelve a
-        arrancar con el nuevo) sin dejar el DNS sin mirar."""
+        arrancar con el nuevo) sin dejar el DNS sin mirar, y sin una operación de paquetes a medias."""
         now = self.now()
         if now - self.code_at < CODE_EVERY_S:
             return False
@@ -912,7 +926,7 @@ class Watch:
             self.new_code_since = now
             self.dirty = True
         try:
-            if guard_watching(now):
+            if guard_watching(now) and not _packages_moving():
                 return True
         except Exception:  # noqa: BLE001
             pass
@@ -944,6 +958,7 @@ def _close_quiet(s) -> None:
 PRELOAD = ("fcntl", "termios", "arx.sdbus", "arx.config", "arx.i18n", "arx.locale_es", "arx.accounts", "arx.modules.dnswatch",
            "arx.modules.netcover", "arx.modules.dnstunnel", "arx.modules.dnsowner", "arx.modules.selfnet", "arx.modules.flowwatch",
            "arx.modules.selfprotect", "arx.modules.upgrade_permit", "arx.modules.gate", "arx.modules.pkgdb",
+           "arx.modules.pkgtx", "arx.modules.exeid",
            "arx.modules.fsworker", "arx.modules.safepath", "arx.modules.response")
 
 
@@ -1148,7 +1163,7 @@ def run_service(cfg: dict | None = None) -> int:
                 gate._sd_notify("WATCHDOG=1")
             if w.new_code():
                 w.restart = w.restart or "code"
-                print(tr("DNS watch: new Arx code installed; restarting while the guard watches DNS"), flush=True)
+                print(tr("DNS watch: new Arx or Python code installed; restarting while the guard watches DNS"), flush=True)
                 return 0
     finally:   # salir por la parada lo hace `leaving`, desde el hilo que la decide
         ho.close()

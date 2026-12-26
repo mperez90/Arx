@@ -10,7 +10,7 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import egressbook, execwatch, noexec, safepath, webapps, webbook, webinproc  # noqa: E402
+from arx.modules import egressbook, execwatch, noexec, safepath, webapps, webbook, webinproc, webworkers  # noqa: E402
 
 NOW = 1_766_600_000.0
 
@@ -107,6 +107,20 @@ class InProcess(Base):
         got = webinproc.sweep({}, NOW, [self.app("java", maps, "java\0-jar\0a.jar\0", 51)])
         self.assertEqual([(f["sev"], f["item"]) for f in got], [("med", "tienda.service|agent|libinstrument.so")])
         self.assertEqual(webinproc.sweep({"web_memory_code": [got[0]["item"]]}, NOW + 2 * 86400, [a]), [])
+
+    def test_the_node_debugger_asked_for_at_start_is_normal(self):
+        listening = {pid: {9229, 3000} for pid in (50, 51, 52)}
+        listening[53] = {3000}
+        with mock.patch.dict(webworkers._listening, {"any": listening}):
+            for pid, cmdline in ((50, "node\0--inspect\0server.js\0"), (52, "node\0--inspect-port=0.0.0.0:9229\0server.js\0"),
+                                 (53, "node\0server.js\0")):
+                self.assertEqual(webinproc.sweep({}, NOW, [self.app(cmdline=cmdline, pid=pid)]), [], cmdline)
+            got = webinproc.sweep({}, NOW, [self.app(pid=51)])
+            self.assertEqual([(f["sev"], f["item"]) for f in got], [("med", "tienda.service|inspector|*")])
+            self.assertIn("9229", got[0]["detail"])
+            self.assertEqual(webinproc.sweep({"web_memory_code": [got[0]["item"]]}, NOW + 2 * 86400, [self.app(pid=51)]), [])
+            python = {**self.app(pid=51), "runtime": "python", "start": "78"}      # el mismo puerto en otro programa
+            self.assertEqual(webinproc.sweep({}, NOW, [python]), [])
 
     def test_one_new_thing_alone_says_nothing_and_two_do(self):
         a = self.app()

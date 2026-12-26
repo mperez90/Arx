@@ -167,6 +167,69 @@ class WhatAProcessRuns(_Procs):
         os.unlink(self.path)                                       # actualizado a uno que ya no lo trae
         self.assertEqual(exeid.of(7), exeid.UPDATED)
 
+    def ask(self, old, ask=True):
+        return exeid.replaced(old, self.path, self.started, ask=ask)
+
+    def test_a_file_replaced_while_it_was_open(self):
+        for cache in (exeid._replaced, exeid._unasked):
+            cache.clear()
+            self.addCleanup(cache.clear)
+        self.kind, now = "dpkg", [5000.0]
+        for p in (mock.patch.object(exeid.time, "monotonic", lambda: now[0]), mock.patch.object(pkgdb, "backend", lambda: self.kind)):
+            p.start()
+            self.addCleanup(p.stop)
+        old = self.file("viejo.so", "v" * 90)
+        self.pkg = provenance.NoAnswer
+        self.assertIsNone(self.ask(old))                           # sin respuesta no se guarda nada
+        self.pkg, self.changed = "paquete", False
+        self.assertEqual(self.ask(old), exeid.OTHER)
+        self.changed = True                                        # el gestor lo apunta más tarde
+        self.assertEqual(self.ask(old), exeid.OTHER)
+        now[0] += exeid.AGAIN_S
+        self.assertEqual(self.ask(old, ask=False), exeid.OTHER)    # lo de antes, y queda para preguntarlo
+        self.assertTrue(exeid.ask_pending())
+        self.assertFalse(exeid.ask_pending())
+        self.changed, now[0] = False, now[0] + 9 * exeid.AGAIN_S
+        self.assertEqual(self.ask(old, ask=False), exeid.UPDATED)  # fue su paquete: ya no cambia
+        self.pkg = None
+        self.assertEqual(self.ask(self.file("otro.so", "o" * 90)), exeid.FOREIGN)
+        self.pkg = "paquete"
+        self.assertEqual(self.ask(self.file("igual.so")), exeid.COPY)      # la misma versión, instalada otra vez
+        self.assertEqual(self.ask(self.file("mismo-tamaño.so", "z" * 100)), exeid.OTHER)
+        self.assertIsNone(self.ask(self.path + ".no"))
+        self.kind = "none"
+        self.assertIsNone(self.ask(self.file("sin-base.so", "s" * 90)))
+
+    def test_a_file_that_is_no_longer_there(self):
+        for cache in (exeid._replaced, exeid._unasked):
+            cache.clear()
+            self.addCleanup(cache.clear)
+        old, taken = self.file("quitado", "q" * 90), [False]
+        os.unlink(self.path)
+        with mock.patch.object(pkgdb, "backend", lambda: "dpkg"), mock.patch.object(fusefence, "last_why", lambda: self.why), \
+                mock.patch.object(pkgtx, "removed_since", lambda name, at: taken[0] and name == os.path.basename(self.path)):
+            self.why, taken[0] = "risky", True                     # no se pudo mirar: no es que falte
+            self.assertIsNone(self.ask(old))
+            self.why, taken[0], self.open = "missing", False, True
+            self.assertIsNone(self.ask(old))                       # con una transacción a medias no se sabe
+            self.open = False
+            self.assertIsNone(self.ask(old, ask=False))
+            taken[0] = True
+            self.assertTrue(exeid.ask_pending())
+            self.assertEqual(self.ask(old, ask=False), exeid.REMOVED)
+            exeid._replaced.clear()
+            taken[0] = False
+            self.assertEqual(self.ask(old), exeid.OTHER)
+
+    def test_born_while_rpm_was_writing_its_package(self):
+        """rpm fecha la instalación antes de escribir los ficheros."""
+        written = os.stat(self.path).st_ctime
+        with mock.patch.object(pkgdb, "backend", lambda: self.kind), mock.patch.object(pkgdb, "installed_at", lambda p: self.at):
+            for self.kind, self.at, born, want in (("rpm", written - 9, written - 5, True), ("rpm", written - 9, written + 5, False),
+                                                   ("rpm", written - 9999, written - 5, False), ("dpkg", written - 9, written - 5, False),
+                                                   ("rpm", None, written - 5, False)):
+                self.assertIs(exeid._written_then("p", self.path, born), want, (self.kind, self.at, born))
+
     def test_whether_the_package_changed(self):
         self.assertTrue(exeid.changed_since("p", T0))
         for at, want in ((T0 + 9, True), (T0 + 5, False), (None, False)):                        # el registro ya no lo dice
@@ -373,6 +436,28 @@ class WhetherAPackageChanged(unittest.TestCase):
               {"t0": 300.0, "t1": None, "ver": "1-2", "kind": "reinstall"}]
         with mock.patch.object(pkgtx, "windows", lambda: {"x": ws}):
             self.assertEqual([pkgtx.changed_since("x", t) for t in (50.0, 150.0, 250.0, 350.0)], [True, True, False, None])
+
+    def test_when_the_package_of_a_program_was_removed(self):
+        log = pkgtx._parse("""2023-11-14 10:00:00 install python3.12-minimal:amd64 <none> 3.12.3
+2023-11-14 10:00:01 status unpacked python3.12-minimal:amd64 3.12.3
+2023-11-14 11:00:00 upgrade python3-minimal:amd64 3.12.3 3.14.1
+2023-11-14 11:00:01 status unpacked python3-minimal:amd64 3.14.1
+2023-11-14 11:30:00 remove python3.12-venv:amd64 3.12.3 <none>
+2023-11-14 11:30:01 status not-installed python3.12-venv:amd64 <none>
+2023-11-14 12:00:00 remove python3.12-minimal:amd64 3.12.3 <none>
+2023-11-14 12:00:03 status not-installed python3.12-minimal:amd64 <none>
+""".split("\n"))
+        t = {name: [w["t1"] for w in ws][-1] for name, ws in log.items()}["python3.12-minimal"]
+        with mock.patch.object(pkgtx, "windows", lambda: self.found), mock.patch.object(pkgdb, "backend", lambda: self.kind):
+            self.found, self.kind = log, "dpkg"
+            self.assertEqual([pkgtx.removed_since("python3.12", at) for at in (t - 7200, t - 1, t)], [True, True, False])
+            self.assertFalse(pkgtx.removed_since("python3.14", t - 7200))
+            self.found = {"python3": [{"t0": 90.0, "t1": 95.0, "ver": "3.14.1-1", "kind": "upgrade"}]}
+            self.assertFalse(pkgtx.removed_since("python3.13", 50.0))      # en dpkg, cada versión es un paquete
+            self.kind = "rpm"
+            self.assertEqual([pkgtx.removed_since("python3.13", at) for at in (50.0, 95.0)], [True, False])
+            self.found["python3"][0]["kind"] = "reinstall"
+            self.assertFalse(pkgtx.removed_since("python3.13", 50.0))
 
     def test_when_it_was_installed(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(pkgdb, "INFO_DIR", d), \

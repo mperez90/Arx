@@ -579,7 +579,7 @@ def check_baseline(c: dict) -> dict:
         status, fix = WARN, tr("sudo arx learn --seal  (it backs the files up again)")
 
     pending = meta.get("integrity_pending") or []
-    waiting = [f for f in response.load_findings().values() if f.get("set")]
+    waiting = response.acceptable_findings()
     if pending:
         parts.append(tr("{n} group(s) waiting for your decision after the migration: {names}", n=len(pending),
                         names=", ".join(pending[:4])))

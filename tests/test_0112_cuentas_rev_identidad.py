@@ -16,6 +16,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import shutil  # noqa: E402
+import signal  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -24,7 +25,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import arxprog, bpflsm, selfprotect  # noqa: E402
+from arx.modules import arxprog, bpflsm, procsig, selfprotect  # noqa: E402
 
 GUARD_ARGV = ["/usr/bin/python3.12", "/usr/lib/arx/arx.pyz", "guard", "--enforce"]
 GATE_ARGV = ["/usr/bin/python3.12", "/usr/lib/arx/arx.pyz", "gate", "run"]
@@ -46,6 +47,7 @@ class FakeProcs:
         self.cgroup = {}
         self.age, self.threads, self.comm = {}, {}, {}   # por defecto: viejo, un hilo, sin nombre
         self.why = {}             # pid → por qué no corre solo el programa de Arx (arxprog.why_not)
+        self.replaced = {}        # pid → qué dice el gestor de su intérprete sustituido (arxprog.replaced_why)
         self.code = {}            # unidad → lo que en ella decide qué código corre y Arx no puso
 
     def add(self, pid, ppid, exe="/usr/bin/python3.12", argv=GUARD_ARGV, start=None):
@@ -68,6 +70,7 @@ class FakeProcs:
                                   lambda unit: (self.started.get(unit), self.active.get(unit), self.types.get(unit, ""))),
                 mock.patch.object(selfprotect, "_launch_anchor", lambda unit: self.anchor.get(unit)),
                 mock.patch.object(arxprog, "why_not", lambda pid, defer=False, strict=False: self.why.get(pid)),
+                mock.patch.object(arxprog, "replaced_why", lambda pid, defer=False: self.replaced.get(pid)),
                 mock.patch.object(arxprog, "image", lambda pid: tuple(map(str, self.procs[pid][1:])) if pid in self.procs else None),
                 mock.patch.object(selfprotect, "_unit_code", lambda unit: list(self.code.get(unit, []))),
                 mock.patch.object(selfprotect, "_children", children),
@@ -108,12 +111,111 @@ class TheProgramItRuns(_Base):
             with mock.patch.object(selfprotect, "_registered", return_value=registered), \
                     mock.patch.object(selfprotect, "_kernel_sets", return_value=sets):
                 self.assertIs(selfprotect._refusal(600, "arx-gate.service") is None, ok, (registered, sets))
+        with mock.patch.object(selfprotect, "_kernel_sets", return_value=True), \
+                mock.patch.object(selfprotect, "_registered", return_value=False) as known:
+            self.assertEqual(selfprotect._refusal(600, "arx-gate.service"), selfprotect.REPLACED_LATE)
+            for by in (arxprog.PENDING, "interpreter: /usr/bin/python3.12 was replaced, and not by its package"):
+                self.f.replaced[600] = by
+                self.assertEqual(selfprotect._refusal(600, "arx-gate.service"), by)
+            known.return_value = True
+            self.assertIsNone(selfprotect._refusal(600, "arx-gate.service"))
+
+    def test_python_removed_while_it_ran(self):
+        """Subir la distribución deja otro Python y retira el de antes: igual que uno actualizado."""
+        self.f.why[600] = arxprog.REMOVED
+        with mock.patch.object(selfprotect, "_kernel_sets", return_value=True), \
+                mock.patch.object(selfprotect, "_registered", return_value=True) as known:
+            self.assertIsNone(selfprotect._refusal(600, "arx-gate.service"))
+            known.return_value = False
+            self.assertEqual(selfprotect._refusal(600, "arx-gate.service"), selfprotect.REPLACED_LATE)
+            self.f.replaced[600] = "interpreter: /usr/bin/python3.12 was removed, and not by its package"
+            self.assertEqual(selfprotect._refusal(600, "arx-gate.service"), self.f.replaced[600])
 
     def test_the_main_process_that_now_runs_something_else(self):
         """El mismo proceso, otro programa: lo que se recordaba de él ya no vale."""
         self.assertEqual(selfprotect._main_pid("arx-gate.service"), 600)
         self.f.procs[600] = (1, 4000, "/usr/bin/bash", ["bash"])
         self.assertNotEqual(selfprotect._main_pid("arx-gate.service"), 600)
+
+
+class APythonFromBeforeItsUpdate(_Base):
+    """El vigía del DNS no está en ningún conjunto del núcleo: si su Python lo actualizó su paquete, se renueva la unidad."""
+    WATCH = "arx-dnsearly.service"
+
+    def setUp(self):
+        super().setUp()
+        self.f.add(700, 1, argv=["/usr/bin/python3.12", "/usr/lib/arx/arx.pyz", "dnswatch"], start=6000)
+        self.f.main[self.WATCH], self.f.cgroup[700] = 700, f"/arx.slice/{self.WATCH}"
+        self.k, self.now, self.ended = selfprotect.Keeper({}), [1000.0], []
+
+        def send(pid, sig, birth=None):
+            self.ended.append((pid, sig, birth))
+            return True
+        for p in (mock.patch.object(selfprotect.time, "monotonic", lambda: self.now[0]),
+                  mock.patch.object(procsig, "send", send)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.k.events.clear()
+
+    def look(self, why=selfprotect.REPLACED_LATE, pid=700):
+        with mock.patch.dict(selfprotect._refused, {self.WATCH: {pid: why}}, clear=True):
+            self.k._identity_events({})
+        out, self.k.events[:] = list(self.k.events), []
+        return [e["action"] for e in out], out
+
+    def test_it_is_said_once_and_its_own_renewal_is_enough(self):
+        actions, events = self.look()
+        self.assertEqual(actions, ["self_identity_renewed"])
+        self.assertEqual([(f["sev"], f["kind"]) for f in selfprotect.findings(events)], [("info", "self_tamper")])
+        self.now[0] += selfprotect.RENEW_S[self.WATCH] - 1
+        self.assertEqual(self.look()[0], [])
+        del self.f.procs[700]                                     # se fue; el nuevo corre el Python de ahora
+        self.now[0] += 2
+        self.assertEqual((self.look()[0], self.ended), ([], []))
+
+    def test_the_gate_ends_it_once_and_then_it_is_a_warning(self):
+        self.look()
+        self.now[0] += selfprotect.RENEW_S[self.WATCH]
+        self.assertEqual((self.look()[0], self.ended), ([], [(700, signal.SIGKILL, 6000)]))
+        self.now[0] += selfprotect.RENEW_KILL_S - 1
+        self.assertEqual(self.look()[0], [])
+        self.now[0] += 1
+        actions, events = self.look()
+        self.assertEqual((actions, len(self.ended)), (["self_identity_refused"], 1))
+        self.assertEqual([f["sev"] for f in selfprotect.findings(events)], ["crit"])
+        self.assertEqual(self.look()[0], [])
+        self.f.procs[700] = (1, 6001, *self.f.procs[700][2:])     # el aviso sale cuando ese proceso ya no está
+        self.assertEqual(selfprotect.findings(events), [])
+
+    def test_a_manager_that_never_says_is_said_once(self):
+        self.assertEqual(self.look(arxprog.PENDING)[0], [])
+        self.now[0] += selfprotect.UNSURE_SAY_S - 1
+        self.assertEqual(self.look(arxprog.PENDING)[0], [])
+        self.now[0] += 1
+        actions, events = self.look(arxprog.PENDING)
+        self.assertEqual(actions, ["self_identity_unsure"])
+        got = selfprotect.findings(events)
+        self.assertEqual([(f["sev"], f["kind"]) for f in got], [("med", "self_tamper")])
+        self.assertIn("30", got[0]["detail"])
+        self.assertEqual(self.look(arxprog.PENDING)[0], [])
+        self.look()                                               # contestó: la espera empieza de nuevo si vuelve a callar
+        self.assertEqual(self.k._unsure, {})
+
+    def test_not_what_its_package_did_not_do_nor_another_unit_nor_another_process(self):
+        self.assertEqual(self.look("interpreter: /usr/bin/python3.12 was replaced, and not by its package")[0],
+                         ["self_identity_refused"])
+        self.f.cgroup[700] = "/user.slice"
+        self.assertEqual(self.look()[0], ["self_identity_refused"])
+        self.f.cgroup[710] = f"/arx.slice/{self.WATCH}"
+        self.f.add(710, 1)
+        self.assertEqual(self.look(pid=710)[0], ["self_identity_refused"])
+        with mock.patch.dict(selfprotect._refused, {"arx-gate.service": {600: selfprotect.REPLACED_LATE}}, clear=True):
+            self.k._identity_events({})
+        self.assertEqual([e["action"] for e in self.k.events], ["self_identity_refused"])
+
+    def test_another_reason_is_said_even_if_the_process_ended(self):
+        e = {"action": "self_identity_refused", "unit": self.WATCH, "pid": 700, "why": "traced by 7", "main": True, "start": 1}
+        self.assertEqual([f["sev"] for f in selfprotect.findings([e])], ["crit"])
 
 
 class TheServiceIsItsMainPidAndItsChildren(_Base):

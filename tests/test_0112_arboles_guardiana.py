@@ -48,6 +48,7 @@ OUTSIDE = {
     ("arx/modules/selfprotect.py", "valid_mark", "os.unlink", "SHUTDOWN_MARK"): "/run/arx",
     ("arx/modules/selfprotect.py", "gate_places", "os.unlink", "SHUTDOWN_MARK"): "/run/arx",
     ("arx/modules/selfprotect.py", "_cg_rmdir", "os.rmdir", "name"): "cgroups de dentro de las unidades de Arx",
+    ("arx/modules/sensors.py", "_drop_arx_from_built_rules", "os.unlink", "path"): "/etc/audit",
     ("arx/modules/sensors.py", "remove_audit_rules_file", "os.unlink", "ARX_AUDIT_RULES"): "/etc/audit/rules.d",
     ("arx/modules/sensors.py", "_cursor_dir", ".unlink", "run / 'journal-sshd.cursor'"): "/run/arx",
     ("arx/modules/sensors.py", "_cursor_dir", ".unlink", "run / 'journal-sshd.fresh'"): "/run/arx",

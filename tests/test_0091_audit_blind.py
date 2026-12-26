@@ -223,6 +223,34 @@ class FirstTimeRulesTests(unittest.TestCase):
         self.kernel.clear()                                         # auditctl -D
         self.assertGreater(self.install(homes=("/home/art/.ssh",)), 0)
 
+    def test_the_rule_of_a_folder_that_went_and_came_back_is_not_a_removal(self):
+        from arx.modules import auditrules, auditwake
+        self.addCleanup(auditwake.take_folders_gone)
+        loads = mock.patch.object(auditrules, "rule_problem", lambda r: None)   # aquí la carpeta no existe de verdad
+        loads.start()
+        self.addCleanup(loads.stop)
+        home, rule = ("/home/art/.ssh",), "-w /home/art/.ssh -p wa -k arx_cfg"
+        self.install(homes=home)
+        self.assertIn(rule, self.kernel)
+        self.kernel.discard(rule)                           # la carpeta se borra: el núcleo quita su regla
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(self.install(homes=home), 0)       # y vuelve
+        self.kernel.discard(rule)                           # se fue y volvió entre dos comprobaciones: lo dice el núcleo
+        auditwake._state["folders_gone"] = {"/home/art/.ssh"}
+        self.assertNotIn("set", {type(v).__name__ for v in auditwake.status().values()})     # se publica como JSON
+        self.assertEqual(self.install(homes=home), 0)
+        self.kernel.discard(rule)                           # quitada con la carpeta en su sitio: cuenta
+        self.assertEqual(self.install(homes=home), 1)
+
+    def test_only_what_the_kernel_removed_by_itself_is_a_folder_that_went(self):
+        from arx.modules import auditwake
+        data = (b'type=CONFIG_CHANGE msg=audit(1798309149.462:41053): op=remove_rule dir="/etc/ppp" key="arx_cfg" list=4 res=1\n'
+                b'type=CONFIG_CHANGE msg=audit(1798309149.463:41054): op=remove_rule dir=2F686F6D652F61206F key="arx_cfg" list=4 res=1\n'
+                b'type=CONFIG_CHANGE msg=audit(1798309150.1:41055): auid=1000 ses=3 subj=unconfined op=remove_rule '
+                b'dir="/etc/pam.d" key="arx_cfg" list=4 res=1\n'
+                b'type=CONFIG_CHANGE msg=audit(1798309150.2:41056): op=remove_rule dir="/etc/otra" key="suya" list=4 res=1\n')
+        self.assertEqual(auditwake._folders_gone(data), {"/etc/ppp", "/home/a o"})
+
 
 class UnloadableRulesTests(unittest.TestCase):
     """rc3 en Rocky 9 (aarch64): `-S chmod` de 64 bits no existe ahí y el auditctl de Rocky 9 no conoce fchmodat2.
