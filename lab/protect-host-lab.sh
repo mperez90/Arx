@@ -17,7 +17,7 @@ PASS=0; FAIL=0
 step() { printf '\n══ %s ══\n' "$*"; }
 pass() { echo "  [OK] $*"; PASS=$((PASS + 1)); }
 fail() { echo "  [FAIL] $*"; FAIL=$((FAIL + 1)); }
-check() { local n=$1; shift; if "$@"; then pass "$n"; else fail "$n"; fi; }
+check() { local n=$1; shift; if "$@"; then pass "$n"; else fail "$n"; return 1; fi; }
 wait_for() { local n=$1 i; shift; for ((i = 0; i < n; i++)); do "$@" && return 0; sleep 1; done; return 1; }
 apy() { python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
 $1" "${@:2}"; }
@@ -72,8 +72,11 @@ check "con la autoprotección puesta, systemctl restart arx-gate se niega" \
     test "$(systemctl show -p MainPID --value arx-gate)" = "$G0"
 acct protect off >"$WORK/off" 2>&1 && pass "arx protect off con la cuenta" || { fail "arx protect off con la cuenta"; tail -n 5 "$WORK/off"; }
 T0=$(date +%s)
-systemctl restart arx-gate
-check "y puesta otra vez" bash -c "arx protect on >'$WORK/protect' 2>&1"
+systemctl restart arx-gate; RC=$?; T1=$(date +%s)
+check "y puesta otra vez" bash -c "arx protect on >'$WORK/protect' 2>&1" || {
+    echo "      reinicio del gate: código $RC, $((T1 - T0)) s; arx protect on: $(($(date +%s) - T1)) s"
+    tail -n 12 "$WORK/protect"; systemctl --no-pager -n 0 status arx-gate arx | head -30
+    journalctl -u arx-gate -u arx --since "@$T0" -o short-precise --no-pager | tail -60; }
 renewed() { local p; p=$(systemctl show -p MainPID --value arx-gate); [ "$p" != 0 ] && [ "$p" != "$G0" ]; }
 check "el gate es otro proceso" wait_for 30 renewed
 check "siguen guardados y fijados" wait_for 60 guarded
