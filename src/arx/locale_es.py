@@ -2757,6 +2757,10 @@ ES = {
         'no hay línea base: Arx no sabe qué es normal aquí',
     'sudo arx learn  (a few times, over days)  then  sudo arx learn --seal':
         'sudo arx learn  (varias veces, durante días)  y luego  sudo arx learn --seal',
+    'still learning ({pct} %, {n} samples): it seals itself when it is mature (missing: {missing})':
+        'sigue aprendiendo ({pct} %, {n} muestras): se sella sola cuando esté madura (falta: {missing})',
+    'nothing to do: until then Arx acts on what is unequivocal and does not compare with what is normal':
+        'no hay que hacer nada: hasta entonces Arx actúa ante lo inequívoco y no compara con lo normal',
     'the baseline is not sealed ({n} samples): nothing is being compared yet':
         'la línea base no está sellada ({n} muestras): aún no se compara nada',
     'sealed · {n} samples':
@@ -3323,6 +3327,7 @@ ES = {
         'la ruta pasa por un enlace que controla otro: no se restauró',
     'the path goes through a link someone else controls':
         'la ruta pasa por un enlace que controla otro',
+    ' · it had been stopped on the spot: released, it goes on': ' · se había parado en el acto: suelto, sigue',
     'you reverted this same behavior on {at}: watching it, not acting again on my own. To have Arx act again:  arx ai decisions --forget {bfp}':
         'revertiste este mismo comportamiento el {at}: lo vigilo y no vuelvo a actuar por mi cuenta. Para que Arx vuelva a actuar:  arx ai decisions --forget {bfp}',
     '{what} is suspended or loses its network; {unit} keeps running':

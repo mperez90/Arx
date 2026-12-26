@@ -375,7 +375,11 @@ class TheGateUnitOfThisVersionBeforeItsGateStarts(unittest.TestCase):
         self.addCleanup(env.stop)
         os.makedirs(d / "s")
         for p in (mock.patch.object(service, "UNIT_PATH", str(self.paths["unit"])),
-                  mock.patch.object(gate, "UNIT_PATH", str(self.paths["gate"]))):
+                  mock.patch.object(gate, "UNIT_PATH", str(self.paths["gate"])),
+                  # las demás (las que esta versión trae y 0.1.1.1 no tenía), también en la carpeta de la prueba
+                  *(mock.patch.object(service, k, str(d / os.path.basename(getattr(service, k))))
+                    for k in ("EARLY_UNIT_PATH", "DOWN_UNIT_PATH", "REVIVE_UNIT_PATH", "REVIVE_TIMER_PATH", "SCRUB_UNIT_PATH",
+                              "TXWATCH_UNIT_PATH", "TXWATCH_TIMER_PATH"))):
             p.start()
             self.addCleanup(p.stop)
         self.paths["unit"].write_text(service.unit_text(EXEC, True))

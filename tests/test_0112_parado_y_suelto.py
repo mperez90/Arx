@@ -1,0 +1,94 @@
+"""Arx · 0.1.2 · lo que un vigilante para en el acto queda apuntado con lo que lo suelta, o sigue.
+Corre con:  python3 scripts/run_tests.py
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"  # los textos de estas pruebas fijan el catálogo
+
+import signal  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+from _core_fixture import _isolate, setUpModule, tearDownModule  # noqa: E402,F401
+import _fakeproc  # noqa: E402
+from arx.modules import execwatch, kbrake, privwatch, response  # noqa: E402
+from arx.modules.response import _base, blocking, confinement, freezer  # noqa: E402
+
+PID, BIRTH, CHILD = 41410, 777001, 41411
+SCOPE = {"scope": f"arxconfine-{PID}.scope", "path": f"arxconfine.slice/arxconfine-{PID}.scope", "set": "confined2", "pid": PID}
+
+
+@_fakeproc.isolated
+class StoppedOnTheSpot(unittest.TestCase):
+    def setUp(self):
+        _isolate(self)
+        self.sent, self.thawed = [], []
+        alive = {(PID, BIRTH): "/usr/bin/sudo", (CHILD, BIRTH + 1): "/usr/bin/python3"}
+
+        def sig(pid, s, **kw):
+            self.sent.append((pid, s))
+            return True
+        for p in (mock.patch.object(execwatch, "exe_now_if_same_birth", lambda pid, start: alive.get((pid, start))),
+                  mock.patch.object(execwatch, "same_process", lambda pid, exe, start: alive.get((pid, start)) == exe),
+                  mock.patch.object(_base, "_signal", sig),
+                  mock.patch.object(_base, "_is_linux_root", lambda: True),
+                  mock.patch.object(freezer, "_freeze_cgroup", lambda path, on: self.thawed.append((path, on)) or True),
+                  mock.patch.object(confinement, "_nft_cgroup", lambda *a, **k: True),
+                  mock.patch.object(confinement, "_cgroup_of", lambda pid: SCOPE["path"]),
+                  mock.patch.object(kbrake, "request_thaw", lambda pids: True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(privwatch._marked.clear)
+        self.addCleanup(privwatch._inherited.clear)
+
+    def finding(self, **target):
+        return {"kind": "uid_elevation", "sev": "crit", "detail": "una prueba", "harm": ["root"],
+                "fp_key": f"uid_elevation|none|/usr/bin/sudo|ana|{PID}",
+                "target": {"pid": PID, "start": BIRTH, "exe": "/usr/bin/sudo", "user": "ana", "uid": 1001, "stopped": True,
+                           "family": [{"pid": CHILD, "start": BIRTH + 1, "exe": "/usr/bin/python3"}],
+                           "scope": dict(SCOPE), "scope_frozen": True, **target}}
+
+    def resumed(self):
+        return sorted(p for p, s in self.sent if s == signal.SIGCONT)
+
+    def test_what_you_reverted_goes_on_with_its_family(self):
+        privwatch._marked.update({PID: {"pid": PID, "birth": BIRTH, "root": (PID, BIRTH)},
+                                  CHILD: {"pid": CHILD, "birth": BIRTH + 1, "root": (PID, BIRTH)},
+                                  999: {"pid": 999, "birth": 5, "root": (999, 5)}})
+        with mock.patch.object(blocking, "_reverted_by_you", lambda f: {"at": "2026-12-26T01:29:15"}):
+            out = response.handle(self.finding(), enforce=True, cfg={})
+        self.assertEqual(out["tier"], 0)
+        self.assertIn("se había parado en el acto: suelto, sigue", out["status"])
+        self.assertEqual(self.resumed(), [PID, CHILD])
+        self.assertEqual(self.thawed, [(SCOPE["path"], False)])
+        self.assertEqual(sorted(privwatch._marked), [999])       # lo que lance desde ahora no se para por venir de él
+
+    def test_what_is_contained_stays_and_can_be_undone(self):
+        out = response.handle(self.finding(), enforce=True, cfg={})
+        self.assertEqual(out["tier"], 1)
+        self.assertEqual(self.resumed(), [])
+        self.assertEqual(out["revert"]["stopped"], [PID, CHILD])
+        again = response.handle(self.finding(), enforce=True, cfg={})   # el barrido siguiente: ya está en vigor
+        self.assertEqual((again["tier"], self.resumed()), (1, []))
+
+    def test_what_nobody_stopped_is_not_touched(self):
+        with mock.patch.object(blocking, "_reverted_by_you", lambda f: {"at": "2026-12-26T01:29:15"}):
+            out = response.handle(self.finding(stopped=False, scope_frozen=False), enforce=True, cfg={})
+        self.assertEqual((out["tier"], self.sent, self.thawed), (0, [], []))
+        self.assertNotIn("suelto", out["status"])
+
+    def test_what_another_containment_holds_is_not_let_go(self):
+        response.handle(self.finding(), enforce=True, cfg={})
+        self.sent.clear()
+        with mock.patch.object(blocking, "_reverted_by_you", lambda f: {"at": "2026-12-26T01:29:15"}):
+            response.handle({**self.finding(), "fp_key": "otra"}, enforce=True, cfg={})
+        self.assertEqual(self.resumed(), [])
+
+    def test_the_mark_of_another_process_with_that_number_stays(self):
+        privwatch._marked[PID] = {"pid": PID, "birth": BIRTH + 9, "root": (PID, BIRTH + 9)}
+        privwatch.forgive(PID, BIRTH)
+        self.assertIn(PID, privwatch._marked)
+
+
+if __name__ == "__main__":
+    unittest.main()
