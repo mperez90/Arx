@@ -2594,11 +2594,24 @@ def known_main(unit: str) -> int | None:
         return next((p for (p, t), (u, _img) in _ident_known.items() if u == unit and (p, t) in known), None)
 
 
+def _gone(pid: int) -> bool:
+    """¿Ya no existe ese proceso? Lo dice el núcleo, no la falta de su /proc/<pid>, que se puede tapar con un montaje."""
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _finishing(unit: str, pid: int) -> bool:
     """¿Es el proceso principal que ya se aceptó de esa unidad (el mismo: pid y comienzo), que está terminando? Ya no
     tiene programa (su memoria se soltó), así que no se reconoce como Arx, y systemd lo nombra hasta que lo recoge."""
     st = _stat(pid)
-    if st is None or not any((p, t) == (pid, st[1]) for p, t, _img in list(_mains_seen.get(unit, ()))):
+    if st is None:
+        return _gone(pid)                          # terminó entre la respuesta de systemd y ahora: no nombra a nadie
+    if not any((p, t) == (pid, st[1]) for p, t, _img in list(_mains_seen.get(unit, ()))):
         return False
     try:
         os.readlink(f"/proc/{int(pid)}/exe")
