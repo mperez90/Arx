@@ -383,20 +383,45 @@ class Audit(Node):
         self.assertEqual(out[0]["item"], "jobs|alice|job shop/a + jobs|alice|job shop/b")
 
     def test_two_rotations_between_readings(self):
-        with open(os.path.join(self.d, "audit-2025-01-01T00-00-00.000.log"), "w") as f:
-            f.write(event(9, "alice", "jobs", name="old"))
-        os.utime(f.name, (1000, 1000))
-        self.write(event(8, "alice", "jobs", name="before"))
+        for dated in (True, False):          # la fecha, en el nombre (la API) o solo en el fichero (otro que lo rote)
+            with self.subTest(dated=dated):
+                kubenode.reset()
+                shutil.rmtree(self.d, ignore_errors=True)
+                os.makedirs(os.environ["ARX_STATE_DIR"])
+                (config.state_dir() / kubenode.STATE).unlink(missing_ok=True)
+                with open(os.path.join(self.d, "audit-2025-01-01T00-00-00.000.log" if dated else "audit.log.9"), "w") as f:
+                    f.write(event(9, "alice", "jobs", name="old"))
+                os.utime(f.name, (1000, 1000))
+                self.write(event(8, "alice", "jobs", name="before"))
+                self.changes()
+                at = time.time()
+                for n, name in enumerate("ab"):
+                    self.write(event(n, "alice", "jobs", name=name))
+                    to = os.path.join(self.d, f"audit-{self.stamp(at + n + 1)}.log" if dated else f"audit.log.{2 - n}")
+                    os.rename(self.log, to)
+                    os.utime(to, (at + n + 1, at + n + 1))
+                self.write(event(3, "alice", "jobs", name="c"))
+                with mock.patch.object(kubenode, "AUDIT_MAX", 700):      # no cabe todo: el resto, en las siguientes
+                    got = [f["item"] for _ in range(6) for f in self.changes()[0]]
+                self.assertEqual(sorted(x for i in got for x in i.split(" + ")), [f"jobs|alice|job shop/{x}" for x in "abc"])
+
+    @staticmethod
+    def stamp(at):
+        return time.strftime("%Y-%m-%dT%H-%M-%S", time.gmtime(at)) + ".000"
+
+    def test_the_number_of_a_deleted_file_used_again(self):
         self.changes()
-        for n, name in enumerate("ab"):
-            self.write(event(n, "alice", "jobs", name=name))
-            to = os.path.join(self.d, f"audit-2026-01-0{n + 1}T00-00-00.000.log")
-            os.rename(self.log, to)
-            os.utime(to, (2000 + n, 2000 + n))
-        self.write(event(3, "alice", "jobs", name="c"))
-        with mock.patch.object(kubenode, "AUDIT_MAX", 700):      # no cabe todo: el resto, en las siguientes
-            got = [f["item"] for _ in range(6) for f in self.changes()[0]]
-        self.assertEqual(sorted(x for i in got for x in i.split(" + ")), [f"jobs|alice|job shop/{x}" for x in "abc"])
+        self.write(event(1, "alice", "jobs", name="a"))
+        self.assertEqual(len(self.changes()[0]), 1)
+        self.write(event(2, "alice", "jobs", name="b"))
+        with open(self.log, "rb") as f:
+            whole = gzip.compress(f.read())
+        with open(os.path.join(self.d, f"audit-{self.stamp(time.time() + 1)}.log.gz"), "wb") as f:
+            f.write(whole)
+        os.truncate(self.log, 0)                 # el nuevo, con el mismo número que tenía el que se leía
+        self.write(event(3, "alice", "jobs", name="c"), event(4, "alice", "jobs", name="d"))
+        out = [f["item"] for _ in range(3) for f in self.changes()[0]]
+        self.assertEqual(out, ["jobs|alice|job shop/b + jobs|alice|job shop/c + jobs|alice|job shop/d"])
 
     def test_a_rotation_that_is_compressed(self):
         self.write(event(8, "alice", "jobs", name="before"))
@@ -408,8 +433,7 @@ class Audit(Node):
             self.write(event(n, "alice", "jobs", name=name))
             with open(self.log, "rb") as f:
                 body = f.read()
-            stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.gmtime(state["at"] + n))
-            with gzip.open(os.path.join(self.d, f"audit-{stamp}.000.log.gz"), "wb") as f:
+            with gzip.open(os.path.join(self.d, f"audit-{self.stamp(state['at'] + n)}.log.gz"), "wb") as f:
                 f.write(body)
             os.remove(self.log)
             if n == 1:
@@ -424,7 +448,7 @@ class Audit(Node):
         self.changes()
         self.write(event(1, "alice", "jobs", name="a"))
         state = config.read_json(config.state_dir() / kubenode.STATE, {})
-        to = os.path.join(self.d, f"audit-{time.strftime('%Y-%m-%dT%H-%M-%S', time.gmtime(state['at'] + 1))}.000.log.gz")
+        to = os.path.join(self.d, f"audit-{self.stamp(state['at'] + 1)}.log.gz")
         with open(self.log, "rb") as f:
             whole = gzip.compress(f.read())
         os.remove(self.log)

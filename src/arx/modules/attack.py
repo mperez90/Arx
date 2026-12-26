@@ -61,6 +61,7 @@ NAMES = {
     "T1136.001": "Create Account: Local Account",
     "T1195.001": "Supply Chain Compromise: Compromise Software Dependencies and Development Tools",
     "T1195.002": "Supply Chain Compromise: Compromise Software Supply Chain",
+    "T1204.003": "User Execution: Malicious Image",
     "T1205": "Traffic Signaling",
     "T1219": "Remote Access Tools",
     "T1485": "Data Destruction",

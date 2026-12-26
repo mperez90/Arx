@@ -24,7 +24,7 @@ import threading
 import time
 import zlib
 
-from arx import config, redact
+from arx import config, redact, statelock
 from arx.i18n import tr
 from arx.modules import containers, fanfd, filewatch, fusefence, vitals
 from arx.textio import textlines
@@ -634,9 +634,10 @@ _K3S = ("system:k3s-supervisor", ("127.0.0.1", "::1"), re.compile(
 _TURNED = re.compile(r"-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d)(\.\d+)?")
 
 
+@statelock.serialized("kube-audit")
 def _follow(path: str) -> list[bytes]:
     """Lo escrito desde la última vez; la primera, nada (empieza por el final). Si el registro ha rotado, antes acaba el
-    apartado, que está en el mismo directorio con el mismo número de fichero, y lee los que se apartaron después de él."""
+    que se estaba leyendo y lee los que se apartaron después de él, que siguen en el mismo directorio."""
     st = config.state_dir() / STATE
     old = config.read_json(st, {})
     fd = fusefence.safe_open(path, os.O_RDONLY | os.O_NONBLOCK, follow=True)
@@ -648,17 +649,17 @@ def _follow(path: str) -> list[bytes]:
     try:
         if ino is None:
             off = info.st_size
-        elif ino != info.st_ino:
-            for part, number, at in _apart(path, ino, off, info.st_ino, old.get("at")):
+        elif ino != info.st_ino or off != info.st_size:
+            apart = _apart(path, ino, off, info.st_ino, float(old.get("at") or now))
+            for part, number, at in apart:
                 lines, moved, done = _rotated(part, at, left)
                 out += lines
                 left -= moved - at
                 if not done or left <= 0:       # lo demás, en el siguiente
                     config.write_json(st, {"ino": number, "off": moved, "at": _turned(os.path.basename(part), now)})
                     return out
-            off = 0
-        elif off > info.st_size:
-            off = 0
+            if apart or ino != info.st_ino or off > info.st_size:
+                off, old = 0, {}
         lines, off = _read_lines(fd, off, max(left, 1 << 16))
         out += lines
     finally:
@@ -677,10 +678,10 @@ def _turned(name: str, mtime: float) -> float:
         return mtime
 
 
-def _apart(path: str, ino: int, off: int, current: int, at: float | None) -> list[tuple[str, int, int]]:
+def _apart(path: str, ino: int, off: int, current: int, at: float) -> list[tuple[str, int, int]]:
     """[(fichero apartado, su número, desde dónde)], del más antiguo al último: el que se estaba leyendo y los posteriores.
-    Comprimido es otro fichero, con otro número: entonces el que se leía es el primero que se apartó después de `at`, la
-    última vez que se avanzó en él."""
+    Manda cuándo se apartó cada uno, si lo dice su nombre: el primero después de `at` (la última vez que se avanzó) es el que
+    se leía. El número de fichero no basta: comprimido es otro, y el de uno borrado lo puede estrenar el siguiente."""
     folder, name = os.path.split(path)
     stem, ext = os.path.splitext(name)
     later = re.compile(rf"(?:{re.escape(stem)}-\d[\dT.:-]*{re.escape(ext)}|{re.escape(name)}[.-]\d+)(?:\.gz)?")
@@ -688,20 +689,16 @@ def _apart(path: str, ino: int, off: int, current: int, at: float | None) -> lis
         names = sorted(os.listdir(folder), reverse=True)[:256]
     except OSError:
         return []
-    seen, mine = [], None
+    rows = []
     for n in names:
         s = fusefence.safe_stat(os.path.join(folder, n), follow=False)
-        if s is None or not stat.S_ISREG(s.st_mode) or s.st_ino == current:
+        if s is None or not stat.S_ISREG(s.st_mode) or s.st_ino == current or not (s.st_ino == ino or later.fullmatch(n)):
             continue
-        if s.st_ino == ino:
-            mine = (s.st_mtime_ns, n, ino)
-        elif later.fullmatch(n):
-            seen.append((s.st_mtime_ns, n, s.st_ino))
-    if mine is None:
-        after = sorted((_turned(n, t / 1e9), n, i) for t, n, i in seen)
-        after = [(n, i) for t, n, i in after if at is not None and t >= at]     # sin `at` no se sabe cuáles se habían leído ya
-        return [(os.path.join(folder, n), i, 0 if k else off) for k, (n, i) in enumerate(after)]
-    return [(os.path.join(folder, n), i, off if i == ino else 0) for _t, n, i in sorted([mine, *(x for x in seen if x > mine)])]
+        when = _turned(n, s.st_mtime)
+        if when >= at or s.st_ino == ino:
+            rows.append((when, n, s.st_ino, bool(_TURNED.search(n))))
+    rows.sort()
+    return [(os.path.join(folder, n), i, off if (k == 0 if dated else i == ino) else 0) for k, (_t, n, i, dated) in enumerate(rows)]
 
 
 def _rotated(path: str, off: int, left: int) -> tuple[list[bytes], int, bool]:
