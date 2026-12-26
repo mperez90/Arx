@@ -59,7 +59,7 @@ from datetime import datetime, timedelta, timezone
 from arx import config, redact, runcmd
 from arx.ai import dossier as dos
 from arx.ai import privacy as priv
-from arx.ai import GUESTS_RULE, tools, usage
+from arx.ai import GUESTS_RULE, structured, tools, usage
 from arx.ai import verdict as ver
 from arx.i18n import lang, tr
 from arx.textio import textlines
@@ -533,6 +533,24 @@ def _request(d: dos.Dossier, steps_left: int, anon: priv.Anonymizer, fence: str 
         "This is your last step: give your final answer now (next=final). ")
 
 
+# lo que da un pendiente por bueno o por acabado: se confirma con un segundo juicio sin el texto de terceros
+CLOSES = ("accept", "dismiss")
+
+
+def _structured_opinion(d: dos.Dossier, ids: list[str], eng, anon: priv.Anonymizer, schema: dict) -> dict | None:
+    """El segundo juicio, solo con lo estructurado (ai.structured): una respuesta, sin herramientas, del mismo modelo."""
+    from arx import engine
+    fence = redact.nonce()
+    text = redact.untrusted("telemetry", anon.text(dos.render(structured.view(d))), fence)
+    try:
+        obj, _prov, _how = eng.ask_json(
+            [{"role": "user", "content": f"{text}\n\nOptions: {', '.join(ids)}.\n{structured.REQUEST}"}],
+            redact.fenced(system_prompt(), fence), schema, name="step")
+    except engine.ProviderError:
+        return None
+    return clean(obj, ids) if isinstance(obj, dict) and obj.get("next") == "final" else None
+
+
 def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: datetime | None = None,
                 login_of=session_login) -> dict | None:
     """Analiza un pendiente con el modelo y decide (no ejecuta nada). None si no hay modelo o no contestó bien."""
@@ -590,11 +608,26 @@ def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: da
         return None
     cert = ver.certainty(v, str(c.get("kind") or ""), c.get("sev"), d)
     dec = decide(c, v, cert, opts, cfg, prov, now, d)
+    blind = None
+    if dec["option"] in CLOSES and structured.has_foreign_text(d):
+        second = _structured_opinion(d, ids, eng, anon, schema)
+        steps_used += 1
+        agree = second is not None and second["option"] == v["option"] and \
+            structured.RANK[second["verdict"]] <= structured.RANK[v["verdict"]]
+        blind = {"agree": agree if second else None, **({"verdict": second["verdict"], "option": second["option"]}
+                                                       if second else {})}
+        if not agree:
+            why = structured.unconfirmed() if second is None else \
+                tr("two judgements did not agree: with all the text it chose «{a}» ({va}), with only the measured data it "
+                   "chose «{b}» ({vb}); it is up to you", a=v["option"], va=tr(v["verdict"]), b=second["option"],
+                   vb=tr(second["verdict"]))
+            dec = {**dec, "option": "leave", "why_not": why}
     return {"cid": c["cid"], "case": c, "verdict": v, "certainty": dec["certainty"], "certainty_parts": cert,
             "options": opts, "human_options": human, "decision": dec["option"], "recommended": dec["recommended"],
             "why_not": dec["why_not"], "provenance": {"ok": (prov or {}).get("ok"), "why": (prov or {}).get("why")},
             "author": author_facts(prov),
-            "model": f"{prov_name}/{model}" if prov_name else None, "steps": steps_used, "dossier": d.to_dict()}
+            "model": f"{prov_name}/{model}" if prov_name else None, "steps": steps_used, "dossier": d.to_dict(),
+            **({"blind": blind} if blind else {})}
 
 
 def _owner_only_reason(c: dict) -> str | None:

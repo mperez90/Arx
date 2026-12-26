@@ -3039,10 +3039,13 @@ class SlowLayer:
                 except Exception as e:  # noqa: BLE001 - una ejecución que falla se dice, no tumba el aviso
                     done = tr("the AI operator could not act ({name})", name=type(e).__name__)
                 lines.append(operator.lines(j, done, o.get("status")))
+                said = j.get("summary", "")
+                if (j.get("blind") or {}).get("why"):   # la ficha también dice, lo primero, que no coincidieron
+                    said = j["blind"]["why"] + "\n" + said
                 response.record({"kind": "ai_verdict", "sev": f.get("sev"), "detail": f.get("detail"),
                                  "fp": o.get("fp"), "model": {"provider": j.get("model"), "verdict": j["verdict"],
                                                               "confidence": j["certainty"],
-                                                              "analysis": j.get("summary", "")[:explain.MAX_ANALYSIS],
+                                                              "analysis": said[:explain.MAX_ANALYSIS],
                                                               "action": j["decided"], "shadow": j["shadow"],
                                                               "executed": executed}})
             assessment = "\n\n".join(lines + ([assessment] if assessment else []))   # 02-H1: lo que quedó fuera

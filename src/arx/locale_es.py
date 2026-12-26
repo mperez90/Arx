@@ -5501,6 +5501,16 @@ ES = {
         'No hay ningún fichero de reglas llamado {n}.',
     '  ✓ {f}: {n} rule(s)':
         '  ✓ {f}: {n} regla(s)',
+    'two judgements did not agree: with all the text it was «{a}», with only the measured data it is «{b}»; the more '
+    'cautious one stands and it is up to you':
+        'los dos juicios no coincidieron: con todo el texto salió «{a}» y solo con los datos medidos sale «{b}»; vale el '
+        'más prudente y decides tú',
+    'the judgement rests on text that others can write and could not be repeated without it: it is up to you':
+        'el juicio se apoya en texto que otros pueden escribir y no se pudo repetir sin él: decides tú',
+    'two judgements did not agree: with all the text it chose «{a}» ({va}), with only the measured data it chose «{b}» '
+    '({vb}); it is up to you':
+        'los dos juicios no coincidieron: con todo el texto eligió «{a}» ({va}) y solo con los datos medidos eligió '
+        '«{b}» ({vb}); decides tú',
     'the second model does not agree ({v}, {a}): only what can be undone goes ahead':
         'el segundo modelo no está de acuerdo ({v}, {a}): solo sigue lo que se puede deshacer',
     'the second model does not agree ({v}, {a}): asking you':
