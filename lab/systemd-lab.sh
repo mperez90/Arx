@@ -13,10 +13,11 @@ step "journald: lo que dice el servicio se puede leer al momento"
 check "el arranque aparece en el journal" wait_for 15 bash -c "docker exec $VIC sh -c 'journalctl --no-pager -q \
     _SYSTEMD_INVOCATION_ID=\$(systemctl show -p InvocationID --value arx)' | grep -q 'on guard'"
 
-step "tras su primer barrido, el servicio aprende de los servicios que corren aquí"
-# por condición: el primer barrido entero acaba cuando acaba; como mucho, 180 s
-check "aprende de al menos uno de los que corren" wait_for 180 v python3 /src/lab/systemd/learning.py services
-# testigo: lo que aprende sale de ese mismo árbol, y arx doctor contestó con sus comprobaciones
+step "tras su primer barrido, el servicio lee el árbol de cgroups"
+# por condición: el primer barrido entero acaba cuando acaba; como mucho, 180 s. (Qué servicios aprende lo comprueba
+# protect-host-lab: en un contenedor que comparte el árbol del host los perfiles no se llevan, y es a propósito.)
+check "el servicio acaba su primer barrido" wait_for 180 v python3 /src/lab/systemd/learning.py swept
+# testigo: el barrido ya acabó (la comprobación de antes), y arx doctor contestó con sus comprobaciones
 check "ni arx doctor ni el registro dicen que no se puede leer el árbol de cgroups" v python3 /src/lab/systemd/learning.py tree
 
 step "Restart=always: morir no deja el host sin guardia"
