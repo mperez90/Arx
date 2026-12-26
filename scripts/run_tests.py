@@ -173,7 +173,8 @@ def _count_fds(module: str | None) -> None:
         return
     if _FDS_NOW["module"] is not None:
         gc.collect()                      # lo que solo sujeta un ciclo no se ha quedado
-        now = _open_fds()
+        gc.freeze()                       # lo que queda vivo no se vuelve a recorrer: sin esto, cada cambio de módulo
+        now = _open_fds()                 # recorre todo lo cargado hasta ahí (segundos por módulo al final de la suite)
         if (left := len(now) - len(_FDS_NOW["had"])) > 0:
             _FDS[_FDS_NOW["module"]] = left
             new = collections.Counter(re.sub(r"\d+", "N", v) for k, v in now.items() if v and k not in _FDS_NOW["had"])
