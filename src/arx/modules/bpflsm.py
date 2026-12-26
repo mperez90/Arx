@@ -3934,10 +3934,13 @@ def set_dir_fd(path: str) -> int | None:
 
 def pin_root_ok(root: str | None = None) -> bool | None:
     """pinroot: ¿es `root` un bpffs? Montado encima otra cosa (o movido su bpffs) un directorio con el prefijo ahí no es
-    un conjunto: lo de un tmpfs o un enlace simbólico no lo guarda nadie. None fuera de Linux (no se puede preguntar)."""
+    un conjunto: lo de un tmpfs o un enlace simbólico no lo guarda nadie. None fuera de Linux (no se puede preguntar).
+    Con O_PATH: qué sistema de ficheros es se sabe sin poder leer el directorio (systemd lo monta 0700), así que quien no
+    es root ve lo mismo que root y no un sitio «tapado»."""
     from arx import cgroupfs
     try:
-        fd = os.open(root or pin_root(), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(root or pin_root(),
+                     (getattr(os, "O_PATH", 0) or os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
     except OSError:
         return False
     try:
