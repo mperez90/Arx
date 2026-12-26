@@ -31,6 +31,7 @@ from arx.textio import textlines
 GROUP = 9
 COPY_RANGE = 512
 NFULA_UID = 11
+NFULA_INDEV, NFULA_HWADDR = 4, 8     # por qué interfaz entró, y la MAC de quien lo mandó
 READ_EVERY_S = 60.0
 _stop = threading.Event()
 _state = {"mode": "off", "error": None, "epoch": None, "cgroup": None, "events": 0, "last_read": float("-inf"),
@@ -38,8 +39,10 @@ _state = {"mode": "off", "error": None, "epoch": None, "cgroup": None, "events":
 
 
 # ── NFLOG ────────────────────────────────────────────────────────────────────
-def packets(data: bytes) -> list[tuple[str, int | None, bytes]]:
-    """(prefijo, uid, paquete) de cada mensaje NFLOG de un datagrama."""
+def packets(data: bytes) -> list[tuple]:
+    """(prefijo, uid, paquete) de cada mensaje NFLOG de un datagrama. En las consultas de los contenedores, que no llevan cuenta,
+    (índice de la interfaz, MAC) en vez del uid."""
+    from arx.modules.dnsowner import PREFIX_BOX
     out, off = [], 0
     while off + 16 <= len(data):
         length, mtype = struct.unpack_from("=IH", data, off)
@@ -47,6 +50,7 @@ def packets(data: bytes) -> list[tuple[str, int | None, bytes]]:
             break
         if mtype == (dnswatch.NFNL_SUBSYS_ULOG << 8) | dnswatch.NFULNL_MSG_PACKET:
             prefix, uid, payload, a = "", None, b"", off + 20
+            iif = mac = None
             while a + 4 <= off + length:
                 alen, atype = struct.unpack_from("=HH", data, a)
                 if alen < 4:
@@ -58,9 +62,13 @@ def packets(data: bytes) -> list[tuple[str, int | None, bytes]]:
                     uid = struct.unpack("!I", body[:4])[0]
                 elif t == dnswatch.NFULA_PAYLOAD:
                     payload = bytes(body)
+                elif t == NFULA_INDEV and len(body) >= 4:
+                    iif = struct.unpack("!I", body[:4])[0]
+                elif t == NFULA_HWADDR and len(body) >= 10 and body[:2] == b"\0\6":
+                    mac = body[4:10].hex(":")
                 a += (alen + 3) & ~3
             if prefix and payload:
-                out.append((prefix, uid, payload))
+                out.append((prefix, (iif, mac) if prefix == PREFIX_BOX else uid, payload))
         off += (length + 3) & ~3
     return out
 
@@ -252,20 +260,24 @@ def ssh_wire_pids(now: float | None = None) -> set[int]:
 
 
 
-def dispatch(items: list[tuple[str, int | None, bytes]], now: float | None = None) -> bool:
+def dispatch(items: list[tuple], now: float | None = None) -> bool:
     """Reparte lo leído. True si algo merece despertar al barrido (credenciales de la nube pedidas)."""
-    from arx.modules import dnstunnel, imds
+    from arx.modules import dnsowner, dnstunnel, imds
     urgent = False
     for prefix, uid, payload in items:
         try:
             if prefix.startswith("arximd"):
                 urgent = imds.urgent(imds.note(prefix, uid, payload, now)) or urgent
             elif prefix == dnstunnel.PREFIX_Q:
-                dnstunnel.note_query(uid, payload, now)
+                dnsowner.note(uid, payload, now)
             elif prefix == dnstunnel.PREFIX_M:   # un resolutor o el correo (ronda 3, S-N5)
-                dnstunnel.note_query(uid, payload, now, quiet=True)
+                dnsowner.note(uid, payload, now, quiet=True)
             elif prefix == dnstunnel.PREFIX_R:
-                dnstunnel.note_response(payload, now)
+                dnsowner.note_response(payload, now)
+            elif prefix == dnsowner.PREFIX_BOX:   # 0.1.3: las de los contenedores
+                dnsowner.note_box(*uid, payload, now)
+            elif prefix == dnsowner.PREFIX_BOX_R:
+                dnsowner.note_answer(payload)
             elif prefix == SSH_PREFIX:   # 0.1.2 · lim-red (L2-5)
                 note_ssh_wire(uid, payload, now)
             elif prefix == SSH_PREFIX_R:   # revisión #10: la cadena del servidor
@@ -296,7 +308,7 @@ def _subscribe() -> socket.socket:
 
 
 def _listen(sock: socket.socket) -> None:
-    from arx.modules import beacon, dnstunnel
+    from arx.modules import beacon, dnsowner, dnstunnel, volume
     while not _stop.is_set():
         # la primera vuelta, en cuanto arranca (last_read empieza en -inf: con el host recién arrancado, el reloj
         # monotónico va por debajo de READ_EVERY_S y el primer muestreo esperaba hasta un minuto)
@@ -308,15 +320,17 @@ def _listen(sock: socket.socket) -> None:
                 except Exception:  # noqa: BLE001 - una lectura fallida no para la escucha
                     pass
             try:
-                from arx.modules import volume
                 volume.read_kernel()
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("netcover._listen.volume", _err)
             try:   # 0.1.3: y lo de los contenedores con su propia red
-                from arx.modules import volume
                 volume.read_boxes(_nft_text)
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("netcover._listen.boxes", _err)
+            try:   # 0.1.3: qué cuentas y qué contenedores preguntan al DNS por otros
+                dnsowner.look()
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.dnsowner", _err)
             try:   # 0.1.3: con quién se habla por UDP
                 from arx.modules import udpwatch
                 udpwatch.read_kernel()
@@ -343,6 +357,13 @@ def _listen(sock: socket.socket) -> None:
             dnstunnel.heartbeat()   # el tramo en que se mira el DNS sigue abierto (y se guarda cada 10 s)
         except Exception:  # noqa: BLE001
             pass
+        try:   # 0.1.3: de quién eran las consultas que mandó un resolutor
+            if dnsowner.arrived():   # un contenedor recién arrancado no espera al minuto
+                volume.sync_boxes(_nft_text)
+                dnsowner.look()
+            dnsowner.settle()
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("netcover._listen.settle", _err)
         try:   # 0.1.2 · lim-red (L2-3): los avisos del registro web, cada segundo (quien escribió aún vive)
             from arx.modules import weblog
             if weblog._state["fd"] >= 0:
@@ -493,6 +514,8 @@ def install() -> dict:
     got["volume"] = _nft_text(volume.rules_text(_known(), cgroup_key=cg)) or \
         (cg and _nft_text(volume.rules_text(_known(), cgroup_key=False)))
     got["boxes"] = _nft_text(volume.box_rules_text(_known()))   # 0.1.3: y lo que mandan los contenedores con su propia red
+    from arx.modules import dnsowner   # 0.1.3: y lo que preguntan al DNS
+    got["dnsbox"] = _nft_text(dnsowner.rules_text(_known(), GROUP))
     from arx.modules import udpwatch   # 0.1.3: el UDP que no es DNS, hora ni HTTP/3 (detrás de `boxes`, que pone sus interfaces)
     got["udp"] = _nft_text(udpwatch.rules_text(_known(), cgroup_key=cg)) or \
         (cg and _nft_text(udpwatch.rules_text(_known(), cgroup_key=False)))

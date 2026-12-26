@@ -32,25 +32,27 @@ NDA_LLADDR, NDA_MASTER = 2, 9
 NETNSA_NSID, NETNSA_PID = 1, 2
 AF_BRIDGE = 7
 CABLES = frozenset(("veth", "netkit"))
+LOST_S = 30.0                 # lo que puede tardar en verse el proceso de un contenedor que arranca
 KEEP_S = 1800                 # lo que se recuerda dónde estaba una dirección: lo que duran sus bytes en el conjunto del núcleo
 PLACES_MAX = 8192
 PORT_MAX = 256                # direcciones que se apuntan de un contenedor: usa una, y lo de más no quita el sitio a los demás
 MOVES_MAX = 4096
 SET = "box_addresses"
-RTMGRP_NEIGH = 4
+RTMGRP_LINK, RTMGRP_NEIGH, RTM_NEWLINK = 1, 4, 16
 # las que pasan de una máquina a otra por diseño: VRRP (también la de Keepalived) y HSRP
 _SHARED = re.compile(r"^(00:00:5e:00:0[12]|00:00:0c:07:ac|00:00:0c:9f:f[0-9a-f]):")
 _COMPOSED = re.compile(r"^br-[0-9a-f]{12}$")   # una red de Docker con nombre propio: el suyo cambia al volver a crearla
 # los puentes que solo tienen contenedores: se cuentan también vacíos, para no perder el primer minuto del primero
 _THEIRS = re.compile(r"^(docker\d+|podman\d+|cni\d+|(lxc|lxd|incus)br\d+|br-[0-9a-f]{12})$")
 
-_state: dict = {"links": {}, "places": {}, "who": {}, "last": {}, "lost": frozenset(), "crowd": {}, "sock": None}
+_state: dict = {"links": {}, "places": {}, "who": {}, "last": {}, "lost": {}, "crowd": {}, "sock": None, "news": None}
 
 
 def reset() -> None:
-    if _state["sock"] is not None:
-        _state["sock"].close()
-    _state.update(links={}, places={}, who={}, last={}, lost=frozenset(), crowd={}, sock=None)
+    for k in ("sock", "news"):
+        if _state[k] is not None:
+            _state[k].close()
+    _state.update(links={}, places={}, who={}, last={}, lost={}, crowd={}, sock=None, news=None)
 
 
 # ── netlink ──────────────────────────────────────────────────────────────────
@@ -86,18 +88,28 @@ def _neighbour(typ: int, msg: bytes) -> tuple[int, str, int] | None:
 def moves() -> list[tuple[int, str, int]]:
     """Lo mismo, de cada dirección que apareció o cambió de puerto desde la vez anterior: la tabla solo enseña el último, y quien usa
     un momento la de otro ya no estaría cuando se mira."""
-    out: list[tuple[int, str, int]] = []
-    s = _state["sock"]
+    return [n for typ, body in _told("sock", RTMGRP_NEIGH) if (n := _neighbour(typ, body))]
+
+
+def link_came() -> bool:
+    """¿Ha aparecido o cambiado algún enlace de red desde la vez anterior? También el de un contenedor que ya se fue."""
+    return any(typ in (RTM_NEWLINK, 0) for typ, _body in _told("news", RTMGRP_LINK))
+
+
+def _told(which: str, group: int) -> list[tuple[int, bytes]]:
+    """[(tipo, cuerpo)] de lo que el núcleo dijo a ese grupo desde la vez anterior. Tipo 0: hubo más de lo que cabía."""
+    out: list[tuple[int, bytes]] = []
+    s = _state[which]
     if s is None:
         s = socket.socket(nethooks._AF_NETLINK, socket.SOCK_RAW | getattr(socket, "SOCK_CLOEXEC", 0), nethooks.NETLINK_ROUTE)
         try:
             s.setblocking(False)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
-            s.bind((0, RTMGRP_NEIGH))
+            s.bind((0, group))
         except OSError:
             s.close()
             raise
-        _state["sock"] = s
+        _state[which] = s
     for _ in range(MOVES_MAX):
         try:
             data, off = s.recv(1 << 16), 0
@@ -105,16 +117,16 @@ def moves() -> list[tuple[int, str, int]]:
             break
         except OSError as err:
             if err.errno == errno.ENOBUFS:           # hubo más de los que caben: los que quedan
+                out.append((0, b""))
                 continue
-            _state["sock"] = None
+            _state[which] = None
             s.close()
             raise
         while off + 16 <= len(data):
             size, typ = struct.unpack_from("=IH", data, off)
             if size < 16:
                 break
-            if n := _neighbour(typ, data[off + 16:off + size]):
-                out.append(n)
+            out.append((typ, data[off + 16:off + size]))
             off += (size + 3) & ~3
     return out
 
@@ -147,11 +159,11 @@ def _there(ns: str, pid: int) -> bool:
         return False
 
 
-def _name_spaces(wanted: set[int]) -> None:
+def _name_spaces(wanted: set[int], at: float) -> None:
     """Apunta de quién es cada espacio de red de `wanted`. Lo que ya se sabe de uno que sigue vivo no cambia; si alguno se fue se
     vuelven a mirar todos, que el núcleo da su número al siguiente."""
     from arx.modules import flowwatch
-    known = _state["who"]
+    known, lost = _state["who"], _state["lost"]
     gone = [ns for ns, (_n, pid, *_w) in known.items() if not _there(ns, pid)]
     for ns in gone:
         known.pop(ns)
@@ -169,9 +181,9 @@ def _name_spaces(wanted: set[int]) -> None:
             except OSError:                                          # se fue entre medias
                 continue
         left = frozenset(wanted - {n for n, *_ in known.values()})
-        if left <= _state["lost"]:                                   # ninguno, o los de siempre: sin un proceso dentro
+        if all(at - lost.get(n, at) >= LOST_S for n in left):        # ninguno, o los de siempre: sin un proceso dentro
             break
-    _state["lost"] = left
+    _state["lost"] = {n: lost.get(n, at) for n in left}
 
 
 def look(now: float | None = None) -> list[str]:
@@ -181,7 +193,7 @@ def look(now: float | None = None) -> list[str]:
     cables = {i: ln for i, ln in here.items() if _cable(ln)}
     _state["links"] = here
     if cables:
-        _name_spaces({ln["nsid"] for ln in cables.values()})
+        _name_spaces({ln["nsid"] for ln in cables.values()}, now)
     places = _state["places"]
     for k, ports in list(places.items()):
         for port in [p for p, at in ports.items() if p not in here or now - at > KEEP_S]:

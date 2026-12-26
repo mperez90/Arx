@@ -4771,13 +4771,16 @@ class Keeper:
         self.fg = None                          # el gate: los interruptores del núcleo, puestos (ftguard.Guard)
         self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
         self.bt_why: str | None = None
+        self.da = None                          # 0.1.3: quién pide cada nombre a un resolutor local (dnsasked)
+        self.da_why: str | None = None
+        self.da_over = 0                        # consultas de contenedores que pasaron del límite del guardián
         self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
         self.privileged: dict = {}              # ruta → (firma, sha256) de lo que da poderes, del guardián (privcontent)
         self.zfs_devices: list[str] | None = None   # gatefix3: los discos de ZFS, del guardián (el gate no lanza zpool)
         self.kc_why: str | None = None
         self.kc_failed = False                  # se intentó cargar y no pudo (no es «apagado» ni «sin LSM bpf»)
         self.kc_thread = None
-        self.retry = {k: Backoff() for k in ("bindtrace", "modguard", "kcover", "lineage", "kdump", "readers")}
+        self.retry = {k: Backoff() for k in ("bindtrace", "dnsasked", "modguard", "kcover", "lineage", "kdump", "readers")}
         self.rl = None                          # 0.1.2: quién abre lo que solo lee el gate (readerlog)
         self.rl_why: str | None = None
         self.kc_sync_lock = threading.Lock()
@@ -7599,6 +7602,8 @@ class Keeper:
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.binds"):       # Z2: después del guardián de módulos (sus mapas nacen guardados)
             self._sync_binds()
+        with section("keeper.dns"):
+            self._sync_dns()
         with section("keeper.lineage"):
             self._sync_lineage()
         with section("keeper.watch"), self.state_lock:
@@ -8053,6 +8058,43 @@ class Keeper:
             self.retry["bindtrace"].failed()
             self.bt_why = f"{type(e).__name__}: {str(e)[:300]}"
             print(tr("⚠ gate: the bind trace could not load ({e})", e=self.bt_why), flush=True)
+
+    def _sync_dns(self) -> None:
+        """Quién pide cada nombre a un resolutor local, y lo que preguntan los contenedores que el host no ve pasar (solo apunta,
+        nunca niega): lo lee el guardián (`dnsowner`)."""
+        from arx.modules import dnsasked
+        if not dnsasked.settings(self.cfg)["enabled"]:
+            if self.da is not None:
+                self.da.close()
+                self.da = None
+            self.da_why = tr("off in the configuration ({key})", key="network.dns_asked")
+            return
+        if self.da is not None or not self.retry["dnsasked"].ready():
+            return
+        try:
+            with self.creating():
+                self.da = dnsasked.Asked()
+            self.retry["dnsasked"].ok()
+            self.da_why = None
+            self._announce(tr("▸ gate: who asks the local DNS resolver for each name, noted in the kernel"))
+        except (OSError, ValueError) as e:
+            self.retry["dnsasked"].failed()
+            self.da_why = f"{type(e).__name__}: {str(e)[:300]}"
+            print(tr("⚠ gate: who asks the local DNS resolver cannot be noted ({e})", e=self.da_why), flush=True)
+
+    def _dns_asked(self, req: dict) -> dict:
+        da = self.da
+        if da is None:
+            return {"ok": False, "why": self.da_why}
+        try:
+            boxes = req.get("boxes")
+            if isinstance(boxes, list):
+                self.da_over = int(req.get("over") or 0)
+                with self.creating():
+                    da.watch([str(x) for x in boxes])
+            return da.take(int(req.get("since") or 0))
+        except (TypeError, ValueError):
+            return {"ok": False, "why": "bad request"}
 
     def _session_maps(self):
         """Los mapas de quién administra (kguard.SessionMaps), compartidos por kguard y por la carga de BPF de modguard;
@@ -9397,6 +9439,7 @@ class Keeper:
         """Los descriptores de los objetos BPF de Arx en este proceso (los que el guardián de módulos no da por id)."""
         fds = (self.mg.own_fds() if self.mg is not None else []) + (list(self.sg.fds) if self.sg is not None else []) \
             + (self.bt.own_fds() if self.bt is not None else []) + \
+            (self.da.own_fds() if getattr(self, "da", None) is not None else []) + \
             (self.kc.own_fds() if self.kc is not None else []) + \
             (self.lin.own_fds() if getattr(self, "lin", None) is not None else []) + \
             (self.rl.own_fds() if getattr(self, "rl", None) is not None else []) + \
@@ -10284,6 +10327,8 @@ class Keeper:
             reply = self._memory_restart_check(req, pid)
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
+        elif op == "dns_asked" and is_service(pid):   # quién pidió cada nombre (dnsowner)
+            reply = self._dns_asked(req)
         elif op == "unlock":
             reply = self._unlock(str(req.get("word") or ""), req.get("minutes"), pid)
         elif op == "work_open" and self.accts.get("accounts"):
@@ -10437,6 +10482,8 @@ class Keeper:
                      "modguard_requests_why": self.mg.requests_why if self.mg is not None else self.mg_why,
                      "kernel_reads": self._unread(),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
+                     "dnsasked": {**self.da.status(), "over": self.da_over} if self.da is not None else None,
+                     "dnsasked_why": self.da_why,
                      "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
                      "kcover_failed": bool(self.kc_failed and self.kc is None),
                      "kcover_degraded": kguard_degraded(self.kc),
@@ -17582,6 +17629,8 @@ def modules_cmd(cfg: dict, args) -> int:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["window"]))))
         print(tr("  port binds     {v}", v=tr("traced: a listener that closes at once still has an owner") if st["binds"]
                  else tr("not traced: {why}", why=st["binds_why"] or tr("the gate is not running"))))
+        from arx.modules import dnsasked   # 0.1.3
+        print(tr("  DNS askers     {v}", v=dnsasked.told(st.get("dns"), st.get("dns_why"))))
         from arx.modules import kguard   # 0.1.2 · cobertura-kernel
         kc = st.get("kcover")
         enf = st.get("kcover_enforcing") or []
