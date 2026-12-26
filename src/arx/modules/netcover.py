@@ -36,7 +36,7 @@ NFULA_INDEV, NFULA_HWADDR = 4, 8     # por qué interfaz entró, y la MAC de qui
 READ_EVERY_S = 60.0
 _stop = threading.Event()
 _state = {"mode": "off", "error": None, "epoch": None, "cgroup": None, "events": 0, "last_read": float("-inf"),
-          "wake": None, "imds": False, "dns": False, "beacon": False}
+          "wake": None, "imds": False, "dns": False, "beacon": False, "tls": None}
 
 
 # ── NFLOG ────────────────────────────────────────────────────────────────────
@@ -620,7 +620,8 @@ def start(wake=None) -> str:
     except (OSError, AttributeError) as e:
         _state.update(mode="unavailable", error=type(e).__name__)
         return tr("not available here")
-    _state.update(mode="on", error=None, wake=wake, imds=got["imds"], dns=got["dns"], beacon=got["beacon"])
+    _state.update(mode="on", error=None, wake=wake, imds=got["imds"], dns=got["dns"], beacon=got["beacon"],
+                  tls=got.get("tls"))
     dnstunnel.set_listening(bool(got["dns"]))
     beacon._state["mode"] = "on" if got["beacon"] else "unavailable"
     _stop.clear()
@@ -643,7 +644,7 @@ def _recheck_rules() -> None:
     """Una tabla recreada (un `nft flush ruleset`, un reinicio de nftables) se lleva las reglas: se vuelven a poner."""
     from arx.modules import response
     if _state["mode"] == "on" and _state["epoch"] != response.tracking_epoch():
-        install()
+        _state["tls"] = install().get("tls")
     elif _state["mode"] == "on" and _state["dns"]:
         _dns_quiet_sync()
     if _state["mode"] == "on":   # 0.1.2: la regla del vigía del DNS, si él dice que falta (vuelve en este barrido)
@@ -1033,6 +1034,15 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     from arx.modules import weblog   # 0.1.2 · lim-red (L2-3): alguien que no es el servidor escribió en su registro
     out += _quiet(lambda: weblog.findings(now), [])
     return out
+
+
+def rules_problem(watch) -> str:
+    """Lo que falta de estas reglas, por lo que publicó el guardián; "" si nada, o si no lo dijo."""
+    from arx.i18n import tr
+    cover = watch.get("net_cover") if isinstance(watch, dict) else None
+    if not isinstance(cover, dict) or cover.get("mode") != "on" or cover.get("tls") is not False:
+        return ""
+    return tr("the nftables rules that read the name each encrypted connection calls did not load: what is sent is counted by address")
 
 
 def status() -> dict:

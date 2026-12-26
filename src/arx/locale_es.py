@@ -16291,6 +16291,8 @@ ES = {
         'rehacer lo que arranca el servidor es decisión tuya, y tiene que ser antes de que reinicie',
     'a hook or a module of yours is accepted once (arx accept)':
         'un gancho o un módulo tuyo se acepta una vez (arx accept)',
+    'the nftables rules that read the name each encrypted connection calls did not load: what is sent is counted by address':
+        'no se han cargado las reglas de nftables que leen a qué nombre llama cada conexión cifrada: lo que se envía se cuenta por dirección',
     'what Arx cannot open it compares whole':
         'lo que Arx no puede abrir lo compara entero',
 }

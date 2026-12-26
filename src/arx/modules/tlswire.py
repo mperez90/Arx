@@ -16,6 +16,7 @@ el protocolo y la forma del saludo, en memoria y FLOW_TTL_S como mucho."""
 from __future__ import annotations
 
 import collections
+import itertools
 import os
 import socket
 import struct
@@ -58,7 +59,8 @@ atlassian.net zendesk.com ngrok.io ngrok.app ngrok-free.app ngrok.dev devtunnels
 """.split())
 
 _lock = threading.Lock()
-_flows: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()     # (sport, dst, dport) → (nombre, estado, cuándo)
+_flows: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()     # (dirección, sport, dst, dport) → (nombre, estado, cuándo)
+_boxed: dict[tuple, dict] = {}                                                  # (sport, dst, dport) → las de los contenedores con eso
 _pending: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()    # saludos a medias
 _odd: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()       # (quién, qué) → (cuándo, dirección, nombre)
 _state: dict = {"hellos": 0, "quic": 0, "cut": 0, "last": None, "boxes": None}
@@ -207,7 +209,7 @@ def note_packet(prefix: str, who, packet: bytes, now: float | None = None) -> tl
             hello, whole = tlshello.read(data), True
             _pending.pop(key, None)
         else:
-            raw = _joined(key, [(seq, data)], now, base=None if not first else seq)
+            raw = _joined(key, [(seq, data)], now)
             hello, whole = tlshello.read(raw), tlshello.whole(raw) and len(raw) > 5
     if hello is None:
         if whole:
@@ -223,7 +225,7 @@ def note_packet(prefix: str, who, packet: bytes, now: float | None = None) -> tl
     return hello
 
 
-def _joined(key: tuple, pieces: list[tuple[int, bytes]], now: float, base: int | None = 0) -> bytes:
+def _joined(key: tuple, pieces: list[tuple[int, bytes]], now: float) -> bytes:
     """Los trozos de esa conexión, juntos por su posición. En TCP la posición es el número de secuencia, contado desde el menor."""
     entry = _pending.get(key)
     if entry is None:
@@ -299,6 +301,9 @@ def agreed(name: str, ip: str, ech: bool = False, now: float | None = None) -> t
     names = dnstunnel.names_of(ip, now)
     if name and (name in names or dnswatch.registrable(name) in names):   # con un escritorio solo se guarda el dominio
         return name, "asked"
+    before = dnstunnel.gave(ip, name, now) if names and name else False
+    if before is not False:                   # con muchos nombres en una dirección, los que ya no caben en la lista
+        return name, "asked" if before else "unknown"
     if names:
         same = [n for n in names if name and dnswatch.registrable(n) == dnswatch.registrable(name)]
         return (same or names)[-1], "ech" if ech and name else "other" if name else "none"
@@ -321,8 +326,17 @@ def _note(who, flow: tuple, hello: tlshello.Hello, boxed: bool, quic: bool, now:
         key = (src if boxed else "", sport, dst, dport)
         _flows.pop(key, None)
         _flows[key] = (keep, state, now)
+        if boxed:
+            same = _boxed.setdefault(key[1:], {})
+            same.pop(key, None)
+            same[key] = None
         while len(_flows) > FLOWS_MAX:
-            _flows.popitem(last=False)
+            old, _x = _flows.popitem(last=False)
+            if old[0]:
+                same = _boxed.get(old[1:], {})
+                same.pop(old, None)
+                if not same:
+                    _boxed.pop(old[1:], None)
         if state not in ("asked", "unknown"):
             _odd.pop((str(who), state), None)
             _odd[(str(who), state)] = (now, dst, said)
@@ -404,10 +418,11 @@ def _by_flow(who, sport: int, dst: str, dport: int, now: float) -> tuple | None:
     if not isinstance(who, tuple):
         return name_of(sport, dst, dport, now=now, seen=True)
     with _lock:                               # de un contenedor el set no lleva su dirección: vale si solo hay una conexión así
-        hits = [(*v[:2], k) for k, v in reversed(_flows.items()) if k[0] and k[1:] == (sport, dst, dport)][:2]
-        for *said, k in hits:
-            _flows[k] = (*said, now)
-    return hits[0][:2] if hits and len({h[0] for h in hits}) == 1 else None
+        those = reversed(_boxed.get((sport, dst, dport), {}))
+        hits = [(k, _flows[k]) for k in itertools.islice((k for k in those if k in _flows), 2)]
+        for k, v in hits:
+            _flows[k] = (*v[:2], now)
+    return hits[0][1][:2] if len({v[0] for _k, v in hits}) == 1 else None
 
 
 def status() -> dict:

@@ -34,11 +34,14 @@ class Known(unittest.TestCase):
         for host, key in (("region1.v2.argotunnel.com", "cloudflared"), ("ARGOTUNNEL.com.", "cloudflared"), ("connect.eu.ngrok.com", "ngrok"),
                           ("global.rel.tunnels.api.visualstudio.com", "vscode-tunnel"), ("relay-0a.net.anydesk.com", "anydesk"),
                           ("rs-ny.rustdesk.com", "rustdesk"), ("router15.teamviewer.com", "teamviewer"), ("derp3.tailscale.com", "tailscale"),
-                          ("nyc1.tmate.io", "tmate")):
+                          ("ssh.tmate.io", "tmate"),
+                          ("api.playit.gg", "playit"), ("a.pinggy.io", "ssh-relay")):
             self.assertEqual(remoteaccess.tool_of(host), key, host)
         for host in ("", None, "www.cloudflare.com", "ngrok.com", "www.ngrok.com", "pkgs.tailscale.com", "notargotunnel.com", "github.com",
-                     "www.teamviewer.com", "argotunnel.com.example"):
+                     "www.teamviewer.com", "argotunnel.com.example", "tmate.io", "playit.gg", "sshx.io", "pinggy.io"):
             self.assertIsNone(remoteaccess.tool_of(host), host)
+        for host, port, key in (("bore.pub", 7835, "bore"), ("bore.pub", 443, None), ("serveo.net", 22, "ssh-relay"), ("localhost.run", 443, None)):
+            self.assertEqual(remoteaccess.tool_of(host, port), key, (host, port))
 
     def test_each_one_can_be_told_by_something(self):
         for key, tool in remoteaccess.TOOLS.items():
@@ -58,7 +61,9 @@ class Contents(unittest.TestCase):
         self.f.truncate()
         self.f.write(data)
         self.f.flush()
-        return remoteaccess.contents(self.f.fileno())
+        got = remoteaccess.contents(self.f.fileno())
+        self.own = got.own if got else None
+        return got.tool if got else None
 
     @staticmethod
     def go(path: str, *deps) -> bytes:
@@ -68,9 +73,11 @@ class Contents(unittest.TestCase):
     def test_by_its_go_modules(self):
         elf = b"\x7fELF" + bytes(2000)
         self.assertEqual(self.of(elf + self.go("github.com/cloudflare/cloudflared/cmd/cloudflared")), "cloudflared")      # así es el de su paquete
+        self.assertIs(self.own, True)
         self.assertEqual(self.of(elf + self.go("tailscale.com/cmd/tailscaled")), "tailscale")
         self.assertIsNone(self.of(elf + self.go("tailscale.com/cmd/tailscale")))                                          # solo manda órdenes
         self.assertEqual(self.of(elf + self.go("command-line-arguments", "golang.org/x/net", "github.com/jpillora/chisel")), "chisel")
+        self.assertIs(self.own, False)                                            # la lleva dentro, pero es otro
         self.assertIsNone(self.of(elf + self.go("example.com/web", "golang.org/x/net")))
         self.assertIsNone(self.of(self.go("github.com/jpillora/chisel")))        # no es un programa
 
@@ -86,6 +93,16 @@ class Contents(unittest.TestCase):
         one, two = remoteaccess.TOOLS["tmate"].marks[0]
         self.assertIsNone(self.of(b"\x7fELF" + one))
         self.assertEqual(self.of(b"\x7fELF" + one + bytes(2 << 20) + two), "tmate")
+
+    def test_with_a_hole_as_big_as_you_like(self):
+        with open(self.f.name, "r+b") as f:
+            f.write(b"\x7fELF")
+            f.truncate(1 << 38)
+            f.seek(0, 2)
+            f.write(remoteaccess.TOOLS["bore"].marks[0][0])
+        if os.stat(self.f.name).st_blocks > 1 << 16 or not hasattr(os, "SEEK_DATA"):
+            self.skipTest("aquí no se guardan los huecos sin escribir")
+        self.assertEqual(remoteaccess.contents(self.f.fileno()), ("bore", True))
 
     def test_what_is_not_well_written(self):
         for tail in (b"", b"path\t", b"path\t\xff\xfe\n", b"path", b"dep\n\t\t\n" * 9000):
@@ -226,7 +243,7 @@ class Scan(unittest.TestCase):
     def test_a_call_of_one_that_is_normal_here(self):
         """Llamó y cerró al arrancar o al parar: si ese servicio ya es normal aquí, no es nuevo."""
         hit = {"who": 0, "box": False, "src": HERE, "sport": 40100, "dst": OUT, "dport": 443, "quic": False, "at": NOW, "said": "",
-               "name": "nyc1.tmate.io"}
+               "name": "ssh.tmate.io", "state": "asked"}
         remoteaccess._watch(hit)
         self.passes()
         self.assertEqual([f["sev"] for f in remoteaccess.findings([])], ["med"])
@@ -235,7 +252,7 @@ class Scan(unittest.TestCase):
 
     def test_one_that_already_hung_up(self):
         hit = {"who": 33, "box": False, "src": HERE, "sport": 40100, "dst": OUT, "dport": 443, "quic": False, "at": NOW, "said": "",
-               "name": "nyc1.tmate.io"}
+               "name": "ssh.tmate.io", "state": "asked"}
         remoteaccess._watch(hit)
         remoteaccess._watch({**hit, "name": "www.python.org"})
         self.assertEqual(len(remoteaccess._hits), 1)
@@ -245,6 +262,67 @@ class Scan(unittest.TestCase):
         found = remoteaccess.findings([])
         self.assertEqual({(f["target"]["principal"], f["sev"]) for f in found}, {("uid:www-data", "high"), ("image:app", "med")})
 
+    def test_a_program_that_carries_a_library_goes_by_its_own_name(self):
+        self.program(10, "unit:web.service", "/opt/web/server", 1, remoteaccess.Is("chisel", False))
+        self.program(11, "unit:web.service", "/opt/web/other", 2, remoteaccess.Is("frp"))
+        self.program(12, "unit:web.service", "/opt/web/third", 3, remoteaccess.Is("frp", False))
+        self.program(13, "unit:web.service", "/opt/web/fourth", 4, remoteaccess.Is("chisel"))
+        self.shipped.update(dict.fromkeys(range(10, 14), False))
+        with mock.patch.object(remoteaccess, "_main", lambda o: True):
+            self.passes()
+            self.assertEqual({f["target"]["pid"]: f["sev"] for f in remoteaccess.findings([])}, {11: "high", 13: "high"})
+        remoteaccess.reset()
+        self.here[:] = self.here[:1]
+        with mock.patch.object(remoteaccess, "_main", lambda o: True):
+            self.passes()
+            self.assertEqual([(f["target"]["pid"], f["sev"]) for f in remoteaccess.findings([])], [(10, "med")])
+
+    def test_an_address_of_many(self):
+        """Por otro nombre de la misma dirección no se sabe a quién llama este."""
+        self.program(10, "unit:app.service", "/usr/bin/node", 1)
+        self.names[OUT] = ["region1.v2.argotunnel.com", "www.python.org"]
+        self.passes()
+        self.assertEqual(remoteaccess.findings([]), [])
+        hit = {"who": 0, "box": False, "src": HERE, "sport": 40100, "dst": OUT, "dport": 443, "quic": False, "at": NOW, "said": "a.example",
+               "name": "region1.v2.argotunnel.com", "state": "other"}
+        remoteaccess._watch(hit)
+        self.assertEqual(remoteaccess._hits, type(remoteaccess._hits)())
+        remoteaccess._watch({**hit, "state": "unknown"})
+        self.assertEqual(len(remoteaccess._hits), 1)
+
+    def test_the_first_time_waits_for_all_of_them(self):
+        """Lo que ya estaba se da por normal entero, cuando se sabe qué es todo."""
+        for i in range(10, 16):
+            self.program(i, f"unit:t{i}.service", f"/opt/t{i}/chisel", i, remoteaccess.LATER if i > 11 else "chisel")
+            self.shipped[i] = False
+        self.names[OUT] = ["ssh.tmate.io"]
+        with mock.patch.object(remoteaccess, "_main", lambda o: True):
+            self.passes()
+            self.assertEqual((remoteaccess.findings(None), self.kept), ([], []))
+            self.tool.update(dict.fromkeys(range(10, 16), "chisel"))
+            remoteaccess.scan(NOW + 120)
+            self.assertEqual(remoteaccess.findings(None), [])
+            self.assertEqual(len(self.kept), 6)
+            self.assertEqual(remoteaccess.findings(self.kept), [])
+
+    def test_one_that_is_never_read_does_not_hold_the_rest(self):
+        self.program(10, "unit:a.service", "/opt/a/x", 1, remoteaccess.LATER)
+        self.names[OUT] = ["ssh.tmate.io"]
+        self.shipped[10] = False
+        with mock.patch.object(remoteaccess, "_main", lambda o: True):
+            self.passes()
+            self.assertEqual(remoteaccess.findings([]), [])
+            self.passes(remoteaccess.WAIT_PASSES)
+            self.assertEqual([f["target"]["tool"] for f in remoteaccess.findings([])], ["tmate"])
+            self.assertEqual(remoteaccess.findings(None), [])
+            self.assertEqual(len(self.kept), 1)
+
+    def test_an_update_is_the_same_program(self):
+        for a, b in (("/opt/ngrok-3.1.0/ngrok", "/opt/ngrok-3.12.1/ngrok"), ("/snap/ngrok/132/ngrok", "/snap/ngrok/140/ngrok"),
+                     ("/home/ana/.x/Stable-0f3a9c1d22/code", "/home/ana/.x/Stable-77aa9c1d2e/code")):
+            self.assertEqual(remoteaccess._steady(a), remoteaccess._steady(b))
+        self.assertNotEqual(remoteaccess._steady("/opt/a/ngrok"), remoteaccess._steady("/opt/b/ngrok"))
+
     def test_nothing_without_root(self):
         self.program(10, "unit:web.service", "/tmp/x/agent", 1, "chisel")
         with mock.patch.object(os, "geteuid", lambda: 1000):
@@ -253,30 +331,86 @@ class Scan(unittest.TestCase):
 
 
 class Program(unittest.TestCase):
-    def test_read_once(self):
+    """Se pide leer, y lo lee otro hilo: aquí, cuando la prueba dice."""
+
+    def setUp(self):
         from arx.modules import fusefence, statsig
         remoteaccess.reset()
         self.addCleanup(remoteaccess.reset)
-        reads = []
-        f = tempfile.NamedTemporaryFile()
-        self.addCleanup(f.close)
-        with mock.patch.object(fusefence, "stat_proc_exe", lambda pid: os.stat(f.name)), \
-                mock.patch.object(fusefence, "safe_open", lambda path: os.open(f.name, os.O_RDONLY)), \
-                mock.patch.object(rawsock, "_as_shipped", lambda o: False), mock.patch.object(statsig, "sig", lambda st: (st.st_dev, st.st_ino)), \
-                mock.patch.object(remoteaccess, "contents", lambda fd: reads.append(fd) or "frp"):
-            self.assertIsNone(remoteaccess._program({"pid": 1, "exe": "/opt/a"}, [0]))      # queda para la siguiente
-            budget = [3]
-            for _ in range(3):
-                self.assertEqual(remoteaccess._program({"pid": 1, "exe": "/opt/a"}, budget), "frp")
-        self.assertEqual((len(reads), budget), (1, [2]))
+        self.f = tempfile.NamedTemporaryFile()
+        self.addCleanup(self.f.close)
+        self.write(b"\x7fELF" + bytes(5 << 20) + remoteaccess.TOOLS["bore"].marks[0][0])
+        self.ship, self.opened, self.sig = False, [], lambda st: (st.st_dev, st.st_ino, st.st_mtime_ns)
+        for target, name, new in ((fusefence, "stat_proc_exe", lambda pid: os.stat(self.f.name)), (fusefence, "safe_open", self.open),
+                                  (rawsock, "_as_shipped", lambda o: self.ship), (statsig, "sig", lambda st: self.sig(st)),
+                                  (remoteaccess, "_start", lambda: None)):
+            p = mock.patch.object(target, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def write(self, data):
+        self.f.seek(0)
+        self.f.truncate()
+        self.f.write(data)
+        self.f.flush()
+
+    def open(self, path):
+        self.opened.append(path)
+        return os.open(self.f.name, os.O_RDONLY)
+
+    def ask(self, pid=1, budget=None):
+        return remoteaccess._program({"pid": pid, "born": 5, "exe": "/opt/a"}, budget or [3])
+
+    def test_read_once_and_elsewhere(self):
+        budget = [1]
+        for pid in (1, 2, 3):
+            self.assertIs(self.ask(pid, budget), remoteaccess.LATER)
+        self.assertEqual((budget, self.opened, len(remoteaccess._jobs)), ([0], [], 1))       # quien pregunta no lee
+        remoteaccess._work()
+        self.assertEqual([self.ask(pid) for pid in (1, 2, 3)], [("bore", True)] * 3)
+        self.assertEqual((len(self.opened), len(remoteaccess._jobs), remoteaccess._state["reading"]), (1, 0, False))
+
+    def test_a_long_one_goes_on_where_it_was(self):
+        with mock.patch.object(remoteaccess, "TURN_S", 0):
+            self.ask()
+            (file, job), = remoteaccess._jobs.items()
+            self.assertFalse(remoteaccess._turn(file, job))
+            self.assertIs(self.ask(), remoteaccess.LATER)                  # a medias no se sabe nada
+            self.assertGreater(job["look"].at, 0)
+            remoteaccess._work()
+        self.assertEqual(self.ask(), ("bore", True))
+        self.assertGreater(len(self.opened), 2)
+
+    def test_one_that_changes_while_it_is_read(self):
+        n = iter(range(99))
+        self.sig = lambda st: next(n)
+        self.ask()
+        remoteaccess._work()
+        self.assertEqual(self.ask(), ("bore", True))                       # lo que se vio, se vio
+        self.assertIs(self.ask(2), remoteaccess.LATER)
+        remoteaccess.reset()
+        self.write(b"\x7fELF" + bytes(100))
+        self.ask()
+        remoteaccess._work()
+        self.assertIs(self.ask(), remoteaccess.LATER)                      # que no lleve nada no vale si ya es otro
+
+    def test_one_that_cannot_be_read(self):
+        with mock.patch.object(remoteaccess._Look, "step", side_effect=OSError):
+            self.ask()
+            remoteaccess._work()
+        self.assertEqual((len(remoteaccess._jobs), remoteaccess._state["reading"]), (0, False))
+        self.assertIs(self.ask(), remoteaccess.LATER)
+
+    def test_without_room_for_a_thread(self):
+        with mock.patch.object(remoteaccess, "_start", side_effect=RuntimeError):
+            self.assertIs(self.ask(), remoteaccess.LATER)
+        self.assertFalse(remoteaccess._state["reading"])
 
     def test_the_one_of_a_package_is_not_read(self):
-        from arx.modules import fusefence
-        remoteaccess.reset()
-        with mock.patch.object(fusefence, "stat_proc_exe", lambda pid: os.stat(__file__)), \
-                mock.patch.object(rawsock, "_as_shipped", lambda o: True), mock.patch.object(remoteaccess, "contents", side_effect=AssertionError):
-            self.assertEqual(remoteaccess._program({"pid": 1, "exe": "/usr/sbin/tailscaled"}, [3]), "tailscale")
-            self.assertIsNone(remoteaccess._program({"pid": 1, "exe": "/usr/bin/nginx"}, [3]))
+        self.ship = True
+        for exe, got in (("/usr/sbin/tailscaled", ("tailscale", True)), ("/usr/bin/nginx", None)):
+            self.assertEqual(remoteaccess._program({"pid": 1, "born": 5, "exe": exe}, [3]), got)
+        self.assertEqual(len(remoteaccess._jobs), 0)
 
 
 class Registered(unittest.TestCase):

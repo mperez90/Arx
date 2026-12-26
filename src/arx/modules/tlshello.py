@@ -19,6 +19,7 @@ ALPN_MAX = 16
 LIST_MAX = 512           # cifrados o firmas que se apuntan
 NAME_MAX = 253
 FRAMES_MAX = 256         # tramas de un paquete de QUIC
+PACKETS_MAX = 4          # los que se miran de un datagrama
 QUIC_MAX = 2048          # lo que se descifra de un paquete: el primero no pasa de lo que cabe en un cable
 
 _LABEL = frozenset(b"abcdefghijklmnopqrstuvwxyz0123456789-_")
@@ -282,21 +283,40 @@ def _varint(data: bytes, at: int) -> tuple[int, int]:
 
 
 def quic_open(packet: bytes) -> tuple[bytes, list[tuple[int, bytes]]] | None:
-    """(identificador de la conexión, [(posición, trozo del saludo)]) del primer paquete de QUIC de un cliente. None si no lo es.
+    """(identificador de la conexión, [(posición, trozo del saludo)]) del datagrama con el que un cliente de QUIC empieza. None si no lo es.
 
-    No comprueba el sello del final: la clave la puede calcular cualquiera, así que no dice nada de quién lo escribió."""
+    Un datagrama puede llevar varios paquetes seguidos, y el saludo ir repartido en ellos. No comprueba el sello del final: la clave la
+    puede calcular cualquiera, así que no dice nada de quién lo escribió."""
+    who, out, at = None, [], 0
+    for _ in range(PACKETS_MAX):
+        got = _initial(packet, at, who)
+        if got is None:
+            break
+        who, pieces, at = got
+        if pieces is not None:
+            out.append(pieces)
+    return (who[1], [p for pieces in out for p in pieces]) if out else None
+
+
+def _initial(packet: bytes, start: int, who: tuple | None) -> tuple | None:
+    """((versión, identificador), trozos, dónde acaba) del paquete que empieza ahí: sin trozos, None, si no es de los primeros. None si no
+    es de esa conexión o no está entero."""
     try:
-        head, at = _take(packet, 0, 5)
+        head, at = _take(packet, start, 5)
         version = int.from_bytes(head[1:], "big")
-        if head[0] & 0xC0 != 0xC0 or version not in _QUIC or head[0] >> 4 & 3 != _QUIC[version][2]:
+        if head[0] & 0xC0 != 0xC0 or version not in _QUIC:
             return None
+        kind = (head[0] >> 4) - _QUIC[version][2] & 3
         dcid, at = _vec(packet, at, 1)
         scid, at = _vec(packet, at, 1)
-        if len(dcid) > 20 or len(scid) > 20:
+        if len(dcid) > 20 or len(scid) > 20 or kind == 3 or who not in (None, (version, dcid)):
             return None
+        if kind == 0:
+            size, at = _varint(packet, at)
+            _token, at = _take(packet, at, size)
         size, at = _varint(packet, at)
-        _token, at = _take(packet, at, size)
-        size, at = _varint(packet, at)
+        if kind:
+            return (version, dcid), None, at + size
         key, iv, hp = quic_keys(version, dcid)
         sample, _ = _take(packet, at + 4, 16)
     except _Short:
@@ -312,7 +332,7 @@ def quic_open(packet: bytes) -> tuple[bytes, list[tuple[int, bytes]]] | None:
     w = _expand(key)
     pad = b"".join(_block(w, nonce + struct.pack("!I", i + 2)) for i in range((len(data) + 15) // 16))
     plain = (int.from_bytes(data, "big") ^ int.from_bytes(pad[:len(data)], "big")).to_bytes(len(data), "big")
-    return dcid, _crypto(plain)
+    return (version, dcid), _crypto(plain), at + size
 
 
 def _crypto(plain: bytes) -> list[tuple[int, bytes]]:

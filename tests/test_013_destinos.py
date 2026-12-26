@@ -184,6 +184,20 @@ class Quic(unittest.TestCase):
             _dcid, pieces = tlshello.quic_open(initial(plain, version=version, token=b"t" * 30, scid=b"abcd"))
             self.assertEqual(tlshello.parse(tlshello.join(dict(pieces)), quic=True).name, "cdn.example")
 
+    def test_several_packets_in_one_datagram(self):
+        msg = hello(sni(b"uno.example"))
+        a, b = initial(crypto(0, msg[:20])), initial(crypto(20, msg[20:]), number=3)
+        rtt = bytes([0xD0]) + a[1:14] + b"\0" + b"\x40\x20" + bytes(32)      # de otra clase: se salta por su longitud
+        for data in (a + b, b + a, a + rtt + b, a + b + bytes(300)):
+            who, pieces = tlshello.quic_open(data)
+            self.assertEqual((who, sorted(pieces)), (DCID, [(0, msg[:20]), (20, msg[20:])]))
+        other = initial(crypto(20, msg[20:]), dcid=b"otro")
+        for tail in (other, b"\x40" + bytes(200), a[:30], b * 9):
+            got = tlshello.quic_open(a + tail)[1]
+            self.assertEqual(got[0], (0, msg[:20]))
+            self.assertLessEqual(len(got), tlshello.PACKETS_MAX)
+        self.assertEqual(len(tlshello.quic_open(a + other)[1]), 1)
+
     def test_broken(self):
         good, rng = initial(crypto(0, hello(sni(b"a.example"))) + bytes(1000)), random.Random(3)
         for n in (*range(0, 60), 100, 700):
@@ -206,7 +220,7 @@ class Wire(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
-        for d in (tlswire._flows, tlswire._pending, tlswire._odd, dnstunnel._names):
+        for d in (tlswire._flows, tlswire._boxed, tlswire._pending, tlswire._odd, dnstunnel._names, dnstunnel._past):
             d.clear()
             self.addCleanup(d.clear)
         self.said: list = []
@@ -310,6 +324,16 @@ class Wire(unittest.TestCase):
             tlswire.note_packet(tlswire.PREFIX_MORE, 33, ip(b"\x16" * 1400, sport=1999, seq=rng.randrange(1 << 32)), NOW)
         self.assertLessEqual(max(len(e["pieces"]) for e in tlswire._pending.values()), tlswire.PIECES_MAX)
 
+    def test_two_containers_with_the_same_ports(self):
+        for n in range(tlswire.FLOWS_MAX + 9):
+            tlswire._note(("veth", n), (f"10.{n >> 8}.{n & 255}.1", 40000 + (n > 20), S3, 443), tlshello.read(client()), True, False, NOW)
+        self.assertEqual(sum(map(len, tlswire._boxed.values())), len(tlswire._flows))        # el índice pierde lo mismo que la tabla
+        self.assertEqual(tlswire._by_flow(("veth", 1), 40001, S3, 443, NOW), ("bucket.s3.amazonaws.com", "asked"))
+        self.asked[S3] = ["bucket.s3.amazonaws.com", "otro.s3.amazonaws.com"]
+        tlswire._note(("veth", 1), ("10.0.0.9", 40001, S3, 443), tlshello.read(client("otro.s3.amazonaws.com")), True, False, NOW)
+        self.assertIsNone(tlswire._by_flow(("veth", 1), 40001, S3, 443, NOW))
+        self.assertIsNone(tlswire._by_flow(("veth", 1), 40009, S3, 443, NOW))
+
     def test_how_much_each_connection_sent(self):
         tlswire.note_packet(tlswire.PREFIX, 33, ip(client()), NOW)
         self.addCleanup(tlswire._state.update, {"last": None, "boxes": None})
@@ -363,8 +387,10 @@ class Rules(unittest.TestCase):
 class Asked(unittest.TestCase):
     def setUp(self):
         reset(self)
-        dnstunnel._names.clear()
-        self.addCleanup(dnstunnel._names.clear)
+        for d in (dnstunnel._names, dnstunnel._past):
+            d.clear()
+            self.addCleanup(d.clear)
+        self.addCleanup(dnstunnel._state.update, past_lost=dnstunnel._state["past_lost"])
         p = mock.patch.object(dnstunnel, "was_asked", lambda packet, now, asked: self.ours)
         p.start()
         self.addCleanup(p.stop)
@@ -391,6 +417,35 @@ class Asked(unittest.TestCase):
         for i in range(50):
             dnstunnel._name_at(S3, f"n{i}.example", NOW)
         self.assertEqual(len(dnstunnel.names_of(S3, NOW)), dnstunnel.NAMES_PER_IP)
+
+    def test_one_that_was_asked_among_many(self):
+        """En una dirección compartida se pregunta por más nombres de los que se guardan: el primero sigue siendo uno que se pidió."""
+        for i in range(dnstunnel.NAMES_PER_IP + 1):
+            dnstunnel._name_at(S3, f"n{i}.example", NOW + i)
+        self.assertNotIn("n0.example", dnstunnel.names_of(S3, NOW + 60))
+        self.assertEqual(tlswire.agreed("n0.example", S3, now=NOW + 60), ("n0.example", "asked"))
+        self.assertEqual(tlswire.agreed("otro.example", S3, now=NOW + 60)[1], "other")
+        self.assertEqual(tlswire.agreed("n0.example", S3, now=NOW + 86400 + 2)[1], "other")
+        with mock.patch.object(dnstunnel, "PAST_MAX", 0):                  # ni de eso queda sitio: no se sabe
+            dnstunnel._name_at(S3, "n99.example", NOW + 60)
+            self.assertEqual(tlswire.agreed("otro.example", S3, now=NOW + 61), ("otro.example", "unknown"))
+            dnstunnel._name_at("52.95.110.2", "uno.example", NOW + 60)
+            self.assertEqual(tlswire.agreed("otro.example", "52.95.110.2", now=NOW + 61), ("uno.example", "other"))
+
+
+class Loaded(unittest.TestCase):
+    def test_rules_that_did_not_load_are_said(self):
+        from arx.modules import doctor, guard, vitals
+        for tls, mode, said in ((False, "on", True), (True, "on", False), (None, "on", False), (False, "unavailable", False)):
+            watch = {"vitals": {"at": 1}, "net_cover": {"mode": mode, "tls": tls}}
+            self.assertEqual(bool(netcover.rules_problem(watch)), said, (tls, mode))
+            with mock.patch.object(guard, "watch_status", lambda w=watch: w), mock.patch.object(vitals, "problems", lambda v: ([], [])), \
+                    mock.patch.object(vitals, "with_live_memory", lambda v: v), mock.patch.object(vitals, "silenced_note", lambda *a: ""), \
+                    mock.patch.object(vitals, "summary", lambda *a: ""), mock.patch.object(doctor, "_net_watch_problems", lambda w: []):
+                got = doctor.check_vitals({})
+            self.assertEqual((got["status"], "nftables" in got["detail"]), (doctor.WARN if said else doctor.OK, said))
+        for old in ({}, None, {"net_cover": None}):
+            self.assertEqual(netcover.rules_problem(old), "")
 
 
 class ByName(unittest.TestCase):
@@ -436,6 +491,13 @@ class ByName(unittest.TestCase):
         self.assertEqual({f["kind"] for f in found}, {"egress_volume"})
         self.assertIn("otro-sitio.s3.amazonaws.com", found[0]["detail"])
         self.assertEqual({f["target"].get("principal") for f in found}, {"unit:restic.service"})
+
+    def test_a_new_name_among_many(self):
+        """Con tantos nombres de siempre como caben en un dominio, uno nuevo también se juzga."""
+        own = {(0, 8, f"copias{i}.s3.amazonaws.com"): GB for i in range(volume.HOSTS_EACH)}
+        self.usual(own)
+        found = self.day(12, {**own, (0, 8, "otro-sitio.s3.amazonaws.com"): 3 * GB})
+        self.assertIn("otro-sitio.s3.amazonaws.com", " ".join(f["detail"] for f in found))
 
     def test_a_new_name_with_little_is_not(self):
         own = {(0, 8, "copias.s3.amazonaws.com"): 20 * GB}

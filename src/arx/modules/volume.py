@@ -445,10 +445,12 @@ def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
             if zone := tlswire.zone_of(host):
                 crowd.setdefault((who, zone), []).append(pair)
         for pairs in crowd.values():      # de cada actor en cada dominio, los que más mandaron
-            pairs.sort(key=lambda p: (int(table[p].get("max") or 0), sum(table[p].get("h", {}).values())), reverse=True)
-            for pair in pairs[HOSTS_EACH:]:
-                table.pop(pair)
-                who_is.pop(pair, None)
+            pairs.sort(key=lambda p: max(int(table[p].get("max") or 0), sum(table[p].get("h", {}).values())), reverse=True)
+            # los que aún no tienen un día juzgado van aparte: con poco todavía, los de siempre no les dejarían sumar
+            for some in ([p for p in pairs if table[p].get("max")], [p for p in pairs if not table[p].get("max")]):
+                for pair in some[HOSTS_EACH:]:
+                    table.pop(pair)
+                    who_is.pop(pair, None)
         for pair in [p for p, e in table.items() if p not in who_is and now - float(e.get("last") or 0) > egressbook.USE_KEEP_S]:
             table.pop(pair)
         # sin sitio, sale antes lo que nunca mandó bastante para mover su umbral

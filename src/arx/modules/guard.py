@@ -2648,7 +2648,7 @@ def _auditwake_status() -> dict:
 def persist_watch_status() -> dict:
     """Solo desde el bucle del guardián: jamás escribir disco antes de un FAN_ALLOW."""
     _quietly(filewatch.refresh, None)  # arx-gate retiene las aperturas sensibles; si no está, notificación
-    from arx.modules import execfanwatch, netnew
+    from arx.modules import execfanwatch, netcover, netnew
     _quietly(execfanwatch.refresh, None)
     state = {"process": execwatch.status(), "sensitive_files": filewatch.status(),
              "config_events": events.status(_events[0]), "audit_events": _quietly(_auditwake_status, {}),
@@ -2657,6 +2657,7 @@ def persist_watch_status() -> dict:
              "conn_watch": {k: v for k, v in netnew.status().items() if k not in ("beat", "last")},
              "dns_watch": dnswatch.status(),
              "journal": sensors.follow_status(),
+             "net_cover": {k: netcover._state[k] for k in ("mode", "tls")},
              "vitals": vitals.status(),
              "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     config.write_json(_watch_path(), state, soft=True)
