@@ -766,7 +766,8 @@ def remove_auto_timer(left: list[str] | None = None) -> None:
         systemctl("disable", "--now", "arx-learn.timer", check=False)
         for p in (AUTO_TIMER_PATH, AUTO_SERVICE_PATH):
             _taken(p, [] if left is None else left)
-        _seal_extra([AUTO_SERVICE_PATH, AUTO_TIMER_PATH], add=False)
+        # la que no se pudo quitar sigue siendo de Arx: olvidarla la haría pasar luego por ajena
+        _seal_extra([p for p in (AUTO_SERVICE_PATH, AUTO_TIMER_PATH) if not os.path.lexists(p)], add=False)
         systemctl("daemon-reload", check=False)
 
 

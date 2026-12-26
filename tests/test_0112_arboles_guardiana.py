@@ -22,6 +22,7 @@ KINDS = {("os", "unlink"), ("os", "remove"), ("os", "rmdir"), ("os", "removedirs
 OUTSIDE = {
     ("arx/modules/contain.py", "_apply_one", "os.unlink", "p"): "las sesiones de sudo del sistema",
     ("arx/modules/service.py", "dead_package_marks", "os.unlink", "m"): "/run/arx",
+    ("arx/modules/pkgopened.py", "after", "os.unlink", "p"): "/run/arx",
     ("arx/modules/response/actuators.py", "_write_over", "os.unlink", "tmp"): "los ficheros del sistema que se devuelven",
     ("arx/modules/doors.py", "_revoked", "os.unlink", "tmp"): "un temporal de tempfile, fuera de Arx",
     ("arx/modules/gate.py", "_say_window_lost", "os.unlink", "WINDOW_LOST"): "/run/arx",

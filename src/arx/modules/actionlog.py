@@ -2995,17 +2995,20 @@ def remove(segs: list[dict], how: str, to: str | None = None, by: str = "root", 
         st["segs"] = keep
         st["removed"] = ((st.get("removed") or []) + gone)[-REMOVED_KEEP:]
         config.write_json(_chain_path(), st)
-        if gone:
-            append([{"kind": "actions_removed", "when": when(now), "how": how, "by": by, **sizes,
+        lined = True
+        if gone:   # [] con algo que escribir: la cadena o su llave no se pudieron leer (append); queda en el incidente
+            lined = append([{"kind": "actions_removed", "when": when(now), "how": how, "by": by, **sizes,
                      **({"checked": checked} if how != "size_cap" else {}),
-                     **({"to": to} if to else {}), "segments": gone}], now)
+                     **({"to": to} if to else {}), "segments": gone}], now) != []
     if gone:
         unchecked = how != "size_cap" and not checked
         _rec({"kind": "actions_removed", "sev": "high" if unchecked else "med" if how == "size_cap" else "info",
               "chain": st.get("id"),
               "fp_key": "actions_removed|" + ",".join(sorted(g["name"] for g in gone))[:300],
               "detail": tr("account action log: {n} day(s) removed ({how})", n=len(gone), how=how) +
-              ("; " + tr("without an authorization of an Arx account checked by the gate") if unchecked else ""),
+              ("; " + tr("without an authorization of an Arx account checked by the gate") if unchecked else "") +
+              ("" if lined else "; " + tr("its line could not be written in the action log")),
+              **({} if lined else {"unlined": True}),
               "segments": [{k: g.get(k) for k in ("name", "first", "last", "sha256", "bytes")} for g in gone],
               "how": how, "by": by, **sizes})
     return {"removed": gone}

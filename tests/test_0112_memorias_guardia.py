@@ -99,6 +99,7 @@ REVIEWED = {
     "modules.selfprotect:_identity_seen": STATE,
     "modules.selfprotect:_jobs_seen": STATE,
     "modules.selfprotect:_main_cache": KEYED,
+    "modules.selfprotect:_mains_seen": STATE,
     "modules.selfprotect:_memory": STATE,
     "modules.selfprotect:_probe_pids": STATE,
     "modules.selfprotect:_unit_cache": KEYED,

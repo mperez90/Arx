@@ -383,8 +383,28 @@ class TheCommandSide(_Dirs):
             left = []
             service._taken(baseline._auto_path(), left)
         self.assertIn(baseline._auto_path().name, out.getvalue())
+        self.assertIn("está parado", out.getvalue())
         self.assertEqual(len(left), 1)
         self.assertTrue(baseline._auto_path().exists())
+
+    def test_only_the_units_that_went_are_forgotten(self):
+        from arx.modules import service
+        stays, goes = self.d / "arx-learn.timer", self.d / "arx-learn.service"
+        stays.write_text("[Timer]")
+        goes.write_text("[Service]")
+        forgot, left = [], []
+
+        def taken(path, left, rmdir=False):
+            left.append(str(path)) if path == str(stays) else os.unlink(path)
+        with mock.patch.object(service, "AUTO_TIMER_PATH", str(stays)), \
+                mock.patch.object(service, "AUTO_SERVICE_PATH", str(goes)), \
+                mock.patch.object(service, "_systemd_available", lambda: True), \
+                mock.patch.object(service, "_is_root", lambda: True), \
+                mock.patch.object(service, "systemctl", lambda *a, **k: None), \
+                mock.patch.object(service, "_taken", taken), \
+                mock.patch.object(service, "_seal_extra", lambda paths, add: forgot.append((list(paths), add))):
+            service.remove_auto_timer(left)
+        self.assertEqual((left, forgot), ([str(stays)], [([str(goes)], False)]))
 
     def test_what_is_not_there_or_has_others_files_is_not_left(self):
         from arx.modules import service

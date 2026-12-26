@@ -15637,8 +15637,9 @@ ES = {
         '⚠ Arx ya no está en marcha, pero esto no se pudo quitar:',
     '  Remove it by hand, and then:  sudo systemctl daemon-reload':
         '  Quítalo a mano y después:  sudo systemctl daemon-reload',
-    '⚠ Auto-learn goes on, because this could not be removed:':
-        '⚠ El aprendizaje automático sigue, porque esto no se pudo quitar:',
+    '⚠ Auto-learn is stopped (the baseline was NOT sealed), but this could not be removed:':
+        '⚠ El aprendizaje automático está parado (la línea base NO se selló), pero esto no se pudo quitar:',
+    "its line could not be written in the action log": "su línea no se pudo escribir en el registro de acciones",
     "Arx's gate never lets an order do that there":
         'el gate de Arx nunca deja a una orden hacer eso ahí',
     "Arx's gate is still checking the program that asks: run the same order again in a minute":

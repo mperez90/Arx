@@ -1176,7 +1176,7 @@ def auto_cancel() -> int:
     except OSError as e:
         left.append(f"{_auto_path()} ({e.strerror or type(e).__name__})")
     if left:
-        print(tr("⚠ Auto-learn goes on, because this could not be removed:"))
+        print(tr("⚠ Auto-learn is stopped (the baseline was NOT sealed), but this could not be removed:"))
         for x in left:
             print(f"  {x}")
         return 1
