@@ -103,10 +103,9 @@ def setUpModule():
     """El estado que se escriba, en un directorio de la prueba."""
     tmp = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(tmp.cleanup)
-    # a mano: un `stopall` de una prueba quitaría el parche del módulo antes de tiempo
-    before = os.environ.get("ARX_STATE_DIR")
-    unittest.addModuleCleanup(lambda: os.environ.pop("ARX_STATE_DIR", None) if before is None else os.environ.update(ARX_STATE_DIR=before))
-    os.environ["ARX_STATE_DIR"] = tmp.name
+    env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": tmp.name})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 class Hello(unittest.TestCase):
@@ -235,6 +234,7 @@ class Wire(unittest.TestCase):
             self.addCleanup(d.clear)
         self.said: list = []
         self.asked: dict = {}
+        self.desktop_uids = tlswire.desktop_uids   # la de verdad, para su propia prueba
         for target, name, new in ((tlswire, "_watchers", [self.said.append]), (tlswire, "desktop_uids", lambda *a, **k: self.desk),
                                   (dnstunnel, "names_of", lambda ip, now=None: self.asked.get(ip, []))):
             p = mock.patch.object(target, name, new)
@@ -317,10 +317,9 @@ class Wire(unittest.TestCase):
         for name, text in (("1", "UID=1000\nTYPE=wayland\nCLASS=user\n"), ("2", "UID=0\nTYPE=tty\n"), ("3", "UID=120\nTYPE=x11\nCLASS=greeter\n")):
             with open(os.path.join(self.root, name), "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
-        mock.patch.stopall()
         tlswire._desktop[0] = (-1e9, frozenset())
         self.addCleanup(tlswire._desktop.__setitem__, 0, (-1e9, frozenset()))
-        self.assertEqual(tlswire.desktop_uids(5.0, self.root), frozenset({1000}))
+        self.assertEqual(self.desktop_uids(5.0, self.root), frozenset({1000}))
 
     def test_packets_that_are_not_what_they_say(self):
         rng = random.Random(5)
