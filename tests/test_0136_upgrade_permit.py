@@ -80,19 +80,46 @@ class WhatIsSealed(unittest.TestCase):
                 self.assertFalse(up.check("upgrade", "0.0.9")[0])
         self.assertEqual(set(self.records), {"upgrade_refused"})
 
-    def test_the_sealed_log_counts_and_is_not_read_again_while_it_does_not_change(self):
+    def test_once_the_sealed_log_says_yes_it_is_not_read_again(self):
         from arx.modules import logchain
         self.put("incidents.jsonl", "")
-        with mock.patch.object(logchain, "records", return_value=[{"kind": "account_created"}]), \
-                mock.patch.object(accounts, "governed_traces", wraps=accounts.governed_traces) as read:
+        with mock.patch.object(logchain.Follower, "records", return_value=[{"kind": "account_created"}]) as read:
             self.assertTrue(up._sealed_traces())
+            self.put("incidents.jsonl", "{}\n")
             self.assertTrue(up._sealed_traces())
             self.assertEqual(read.call_count, 1)
             self.assertFalse(up.check("remove")[0])
 
+    def test_of_a_log_that_grows_only_what_was_added_is_read(self):
+        from arx.modules import logchain, response
+        for n in range(5):
+            response.record({"kind": "x", "sev": "low", "detail": str(n)})
+        read = []
+        with mock.patch.object(logchain, "parse", lambda raw, _p=logchain.parse: read.append(raw) or _p(raw)):
+            self.assertFalse(up._sealed_traces())
+            self.assertGreaterEqual(len(read), 5)
+            read.clear()
+            self.assertFalse(up._sealed_traces())
+            self.assertLessEqual(len(read), 1)      # la primera línea, que dice qué fichero va delante
+        response.record({"kind": "account_created", "sev": "med", "detail": "ana"})
+        self.assertTrue(up._sealed_traces())
+
+    def test_a_gate_that_answers_without_accounts_is_not_a_silent_one(self):
+        self.put("gate-auth.json", {"governs": True})
+        with mock.patch.object(selfprotect, "ask_relaying", lambda *a, **k: {"ok": True, "accounts": False, "permit": None}):
+            ok, msg = up.check("remove")
+            self.assertFalse(ok)
+            self.assertIn("sudo arx setup", msg)
+            self.assertNotIn("no contesta", msg)
+            with mock.patch.object(accounts, "exist", lambda: True):
+                ok, msg = up.check("remove")
+        self.assertFalse(ok)
+        self.assertIn("systemctl restart arx-gate", msg)
+        self.assertNotIn("no contesta", msg)
+
     def test_a_log_that_cannot_be_read_does_not_hold_a_server_without_accounts(self):
         from arx.modules import logchain
-        with mock.patch.object(logchain, "records", side_effect=OSError("gone")):
+        with mock.patch.object(logchain.Follower, "records", side_effect=OSError("gone")):
             self.assertEqual(up.check("remove"), (True, ""))
 
     def test_an_uninstall_under_way_already_had_its_permit(self):

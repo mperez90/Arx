@@ -26,6 +26,7 @@ para una cuenta de administración la evidencia exigida es mayor; como mucho MAX
 """
 from __future__ import annotations
 
+import itertools
 import os
 import pwd
 import re
@@ -757,11 +758,34 @@ def _when(value) -> datetime | None:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
+def _keep_steps(signals: list[dict], most: int = MAX_SIGNALS) -> list[dict]:
+    """Los pasos que se guardan de una historia cuando no caben todos: por turnos entre tácticas, primero los de más
+    puntos y, a igualdad, desde los dos extremos (el primero, el último, el segundo…). El mismo conjunto da siempre el
+    mismo resultado, y también al volver a juntarlo con los que quedaron fuera (cada barrido repite lo pendiente): una
+    historia que no cambia no se registra otra vez, y muchos pasos pequeños no sacan de ella a uno grave."""
+    if len(signals) <= most:
+        return signals
+    turns: dict[str, list[dict]] = {}
+    for sig in sorted(signals, key=lambda s: (-points(s), str(s.get("at") or ""), str(s.get("fp") or ""))):
+        turns.setdefault(tactic_of(sig), []).append(sig)
+    for tactic, sigs in turns.items():
+        ordered: list[dict] = []
+        for _p, group in itertools.groupby(sigs, key=points):
+            same = list(group)
+            half = (len(same) + 1) // 2
+            first, last = same[:half], same[half:][::-1]
+            ordered += [s for pair in itertools.zip_longest(first, last) for s in pair if s is not None]
+        turns[tactic] = ordered
+    kept = {id(s) for s in itertools.islice(
+        (s for turn in itertools.zip_longest(*turns.values()) for s in turn if s is not None), most)}
+    return [s for s in signals if id(s) in kept]
+
+
 def _prune(d: dict, now: datetime) -> None:
     cut = (now - timedelta(seconds=WINDOW_S)).isoformat()
     for user in list(d["actors"]):
         a = d["actors"][user]
-        a["signals"] = [s for s in a.get("signals") or [] if s.get("at", "") >= cut][-MAX_SIGNALS:]
+        a["signals"] = _keep_steps([s for s in a.get("signals") or [] if s.get("at", "") >= cut])
         a["history"] = [s for s in a.get("history") or [] if s.get("at", "") >= cut][-MAX_SIGNALS:]
         if a.get("contained_at") and a["contained_at"] < cut:
             a.pop("contained_at")          # pasada la ventana, otra intrusión de la misma cuenta se vuelve a contener

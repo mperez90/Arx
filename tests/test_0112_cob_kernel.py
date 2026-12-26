@@ -1634,6 +1634,63 @@ class Wipers(unittest.TestCase):
         only = [keys[0], keys[2]]
         self.assertIsNone(self.judge(w, only, info, "nonadmin"))
 
+    def _deleting(self, w, dirs, info, n, pid=5):
+        """`n` borrados de `pid` en `dirs`, contados como los cuenta el vigía; lo que llega al juicio."""
+        keys = []
+        for d_ in dirs:
+            keys.append(d_.encode())
+            w._dir_paths[d_.encode()] = d_
+        judged = []
+        evs = [(ransomware.FAN_DELETE, pid, keys[i % len(keys)], b"f%d" % i) for i in range(n)]
+        with mock.patch.object(ransomware, "parse_fid", lambda data: evs), \
+                mock.patch.object(ransomware, "_loginuid", lambda p_: 1002), \
+                mock.patch.object(w, "judge_deletes", lambda *a, **k: judged.append((a, k))):
+            w.handle_deletes(b"", proc=lambda p_: dict(info))
+        return judged
+
+    def test_what_a_package_manager_removes_from_the_system_is_not_its_session(self):
+        from arx.modules import procring
+        etc = ["/etc/init.d", "/etc/logrotate.d", "/usr/lib/systemd/system"]
+        scope = "/user.slice/user-1002.slice/session-7.scope"
+        root = {"pid": 5, "exe": "/usr/bin/rm", "uid": 0, "uids": [0], "start": 3, "ppid": 4, "cgroup": scope}
+        for under, times in ((True, 0), (False, 1)):
+            with self.subTest(under=under), mock.patch.object(procring, "under_manager", return_value=under) as asked:
+                w = ransomware.Watch(["/home"], enforce=lambda: False)
+                self.assertEqual(len(self._deleting(w, etc, root, 60)), times)
+                self.assertEqual(asked.call_count, 1)   # una vez por proceso
+                self.assertEqual(f"c:{scope}" in w.deletes.by, not under)
+        # fuera de los directorios del sistema cuenta como siempre, y lo de otra cuenta que root también
+        with mock.patch.object(procring, "under_manager", return_value=True):
+            w = ransomware.Watch(["/home"], enforce=lambda: False)
+            self.assertEqual(len(self._deleting(w, ["/home/a/x", "/home/b/x", "/home/c/x"], root, 60)), 1)
+            w = ransomware.Watch(["/home"], enforce=lambda: False)
+            self.assertEqual(len(self._deleting(w, etc, {**root, "uid": 1002}, 60)), 1)
+
+    def test_a_process_that_already_ended_is_judged_by_what_was_read_while_it_lived(self):
+        w, _dirs, keys = self._watch()
+        scope = "/user.slice/user-1002.slice/session-7.scope"
+        seen = {"pid": 5, "exe": "/usr/bin/rm", "uid": 0, "uids": [0], "start": 3, "ppid": 4, "cgroup": scope,
+                "loginuid": 1002, "_keys": ("p:5",)}
+        for now in ({"pid": 5}, {"pid": 5, "exe": "/usr/bin/otro", "start": 9, "uid": 0, "uids": [0], "cgroup": "/x"}):
+            w._who[5] = (w.tracker.now(), dict(seen))
+            asked = []
+            with mock.patch.object(response, "_is_own_process", return_value=False), \
+                    mock.patch.object(ransomware, "_session_class", lambda *a: asked.append(a) or "admin"), \
+                    mock.patch.object(ransomware, "canary_touched", return_value=False):
+                f = w.judge_deletes(5, set(keys), proc=lambda p_, now=now: dict(now), via="p:5")
+            self.assertEqual((f["sev"], f["target"]["exe"], f["target"]["start"]), ("info", "/usr/bin/rm", 3))
+            self.assertEqual(asked, [(1002, 5, scope)])
+            self.assertNotIn("_keys", f["target"])
+
+    def test_the_session_of_a_process_that_ended_is_the_one_it_had(self):
+        scope = "user.slice/user-1002.slice/session-7.scope"
+        with mock.patch.object(privwatch, "_is_admin", return_value=False), \
+                mock.patch.object(privwatch, "_cgroup", return_value="system.slice/otro.service"), \
+                mock.patch.dict(privwatch._admin_scopes, {scope: {"uid": 1002, "at": 0.0}}, clear=True):
+            self.assertEqual(privwatch.session_class(5, 1002, cgroup=scope), "admin")
+            self.assertEqual(privwatch.session_class(5, 1002, cgroup=f"/{scope}"), "admin")
+            self.assertEqual(privwatch.session_class(5, 1002), "nonadmin")
+
     def test_a_program_of_no_package_does_not_corroborate_for_root_services_or_containers(self):
         """Tercera ronda (O3): restic, rclone o kopia sueltos en /usr/local/bin (de root), o el busybox de una imagen,
         no corroboran para root, un servicio o un contenedor; un sitio temporal o que cualquiera puede cambiar, sí."""

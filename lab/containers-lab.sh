@@ -91,6 +91,14 @@ for line in open(sys.argv[1], errors="replace") if os.path.exists(sys.argv[1]) e
         continue
     d = str(e.get("detail") or "")
     if e.get("kind") == "incident" and e.get("sev") in ("high", "crit") and not planted.search(d):
+        if "already running as root when Arx arrived" in d:   # 0.1.3: junta varios; es del host si lo son todos los que nombra
+            named = re.findall(r"running since [^;]*?, pid (\d+)\)", d)
+            if named and all(p in host for p in named) and " more: arx learn" not in d:
+                print("    del host, anterior al lab:", d)
+            else:
+                n += 1
+                print("    FP:", d)
+            continue
         if (m := re.search(r"\(pid (\d+)\)", d)) and m.group(1) in host:
             print("    del host, anterior al lab:", d[:140])
             continue
