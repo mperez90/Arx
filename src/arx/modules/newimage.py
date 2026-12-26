@@ -22,6 +22,7 @@ import time
 
 from arx import redact
 from arx.i18n import tr
+from arx.memo import UNKNOWN, Memo
 from arx.modules import containers, vitals
 
 SET = "image_repos"
@@ -47,13 +48,13 @@ _OTHER = frozenset({"exec", "build", "buildx", "logs", "ps", "ls", "list", "pull
 _clients: collections.deque = collections.deque(maxlen=MAX)
 _lock = threading.Lock()
 _rate = {"t": 0.0, "n": 0}
-_local_cache: dict = {}          # fichero de dockerd → (firma, {repositorio: {id: ¿vino de un registro?}})
+_local = Memo(3600, size=16)     # (fichero de dockerd, firma) → {repositorio: {id: ¿vino de un registro?}}
 
 
 def reset() -> None:
     with _lock:
         _clients.clear()
-    _local_cache.clear()
+    _local.clear()
     _rate.update(t=0.0, n=0)
 
 
@@ -138,6 +139,18 @@ def starter(repo: str, started: int | None) -> dict | None:
 
 
 # ── de dónde salió la imagen ─────────────────────────────────────────────────
+def _table_of(path: str):
+    raw = containers._json_file(path)
+    if not isinstance(raw, dict):
+        return UNKNOWN
+    table: dict = {}
+    for name, refs in (raw.get("Repositories") or {}).items():
+        ids = table.setdefault(containers.repository(name), {})
+        for ref, image in refs.items() if isinstance(refs, dict) else ():
+            ids[str(image)[:19]] = ids.get(str(image)[:19], False) or "@sha256:" in str(ref)
+    return table
+
+
 def _tables() -> list[dict]:
     """Lo que dockerd guarda de cada repositorio: {repositorio: {id de imagen: ¿vino de un registro?}}, por almacén."""
     from arx.modules import statsig
@@ -152,16 +165,9 @@ def _tables() -> list[dict]:
             sig = statsig.sig(os.stat(path))
         except OSError:
             continue
-        hit = _local_cache.get(path)
-        if not hit or hit[0] != sig:
-            table: dict = {}
-            raw = containers._json_file(path)
-            for name, refs in ((raw or {}).get("Repositories") or {}).items() if isinstance(raw, dict) else ():
-                ids = table.setdefault(containers.repository(name), {})
-                for ref, image in refs.items() if isinstance(refs, dict) else ():
-                    ids[str(image)[:19]] = ids.get(str(image)[:19], False) or "@sha256:" in str(ref)
-            hit = _local_cache[path] = (sig, table)
-        out.append(hit[1])
+        table = _local.get((path, sig), lambda path=path: _table_of(path))
+        if table is not None:
+            out.append(table)
     return out
 
 
