@@ -1679,12 +1679,20 @@ def cg_tree_why() -> str | None:
     return _cgroot.get("kind") or _cgroot.get("why") or "?"
 
 
+def _cg_unlisted() -> str | None:
+    """Por qué no se puede listar la raíz del árbol, abierta y todo; None si se lista (de ahí salen los servicios)."""
+    try:
+        return None if _cg_list(CGROUP_ROOT) else "root: empty"
+    except OSError as e:
+        return f"root: {e.strerror or e}"
+
+
 def cg_tree_findings() -> list[dict]:
     """En cada barrido del guardián: sin raíz del árbol de cgroups, se dice (una vez por motivo); lo que lee de él
     (contenedores, perfiles, procesos escondidos, mantenimiento, presión, confinamientos) no se mira por la ruta."""
     if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return []
-    why = cg_tree_why()
+    why = cg_tree_why() or _cg_unlisted()
     if why is None or _cgroot.get("told") == why:
         _cgroot["told"] = why
         return []

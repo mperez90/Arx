@@ -544,20 +544,23 @@ _NL_EGRESS = re.compile(r"^(?:seen|denied|novel)[46]$")
 
 def _live_cgroups(fresh: bool = False) -> dict[int, str]:
     """{id: ruta} de los cgroups de nivel 2, y de los servicios de niveles más hondos, que existen ahora (una vez por barrido).
+    Vacío si el árbol no se puede leer (sin raíz, o sin poder listarla: lo dice selfprotect.cg_tree_findings).
     `fresh`: sin la memoria del barrido. Para decidir quién ha MUERTO no vale un mapa tomado al empezar: un servicio que se
     reinició después, y ya se fijó, parecería muerto."""
-    def read() -> dict[int, str]:
+    def read() -> dict[int, str] | None:
         from arx.modules import selfprotect
         out: dict[int, str] = {}
         with selfprotect._cg_view(CGROUP_ROOT, ns=True) as (r, base, _real):   # la copia del árbol, no la ruta
             if r is None:
-                return out
+                return None
             todo = [("", 0)]
             while todo:
                 rel, depth = todo.pop()
                 try:
                     found = r.entries(selfprotect._rel(base, rel))
                 except OSError:
+                    if not rel:
+                        return None   # la raíz misma: no se sabe nada de lo que corre
                     continue  # el slice desapareció entre medias
                 for name, isdir, ino in found:
                     if not isdir:
@@ -569,7 +572,7 @@ def _live_cgroups(fresh: bool = False) -> dict[int, str]:
                     if not depth or (name.endswith(".slice") and depth + 1 < LEVEL_MAX and not _NOT_SERVICES.match(sub)):
                         todo.append((sub, depth + 1))
         return out
-    return read() if fresh else sweepcache.memo(("cgroup", "names"), read) or {}
+    return (read() if fresh else sweepcache.memo(("cgroup", "names"), read)) or {}
 
 
 # W4 (0.1.0): el núcleo corta desde el primer paquete, pero el aviso esperaba al barrido (hasta 30 s). Un vigía mira cada
