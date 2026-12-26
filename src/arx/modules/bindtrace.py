@@ -17,9 +17,11 @@ con puerto 0, que no se apunta).
 """
 from __future__ import annotations
 
+import collections
 import os
 import socket
 import struct
+import threading
 import time
 
 from arx.i18n import tr
@@ -31,6 +33,8 @@ SOCK_STREAM, SOCK_DGRAM = 1, 2
 PROTO = {"tcp": SOCK_STREAM, "udp": SOCK_DGRAM}
 MAX_BINDS = 8192
 VALUE = 56            # ktime, pid_tgid, uid_gid, cgroup de 2º nivel, familia, comm[16]
+BRIEF_MAX = 256       # los oyentes que se abrieron y se cerraron y que nadie ha mirado todavía
+TOO_SHORT_NS = 10**6
 FRESH_S = 30.0        # un bind de hace más de esto no explica un oyente que se acaba de ver
 
 
@@ -155,6 +159,67 @@ class BindTrace:
             except OSError:
                 pass
         self.fds = []
+
+
+class Listens:
+    """Quién puso cada socket a la escucha, por su inodo, y los que ya se cerraron (lo cuenta origin, con cada cambio de
+    estado): el otro lado del mismo libro, sin gate ni LSM bpf."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.by_inode: collections.OrderedDict[int, dict] = collections.OrderedDict()
+        self.brief: collections.deque[dict] = collections.deque(maxlen=BRIEF_MAX)
+        self.lost_brief = 0
+
+    def note(self, rec: dict) -> None:
+        with self.lock:
+            if rec["listening"]:
+                self.by_inode.pop(rec["inode"], None)
+                while len(self.by_inode) >= MAX_BINDS:
+                    self.by_inode.popitem(last=False)
+                self.by_inode[rec["inode"]] = rec
+                return
+            opened = self.by_inode.pop(rec["inode"], None)
+            # uno que no llegó a aceptar nada (el puerto estaba ocupado) se cierra en el acto
+            if opened is None or rec["ktime"] - opened["ktime"] < TOO_SHORT_NS:
+                return
+            if len(self.brief) == BRIEF_MAX:
+                self.lost_brief += 1
+            self.brief.append({**opened, "closed": rec["ktime"], "port": opened["port"] or rec["port"]})
+
+    def opener(self, inode: int, now_ns: int | None = None) -> dict | None:
+        """Quién puso ese socket a la escucha, con lo mismo que da `BindTrace.owner`; None si no consta."""
+        with self.lock:
+            rec = self.by_inode.get(int(inode or 0))
+        return _seen(rec, now_ns) if rec else None
+
+    def on_port(self, port: int) -> dict | None:
+        """El último que se puso a la escucha en ese puerto y sigue sin cerrarse."""
+        with self.lock:
+            rec = next((r for r in reversed(self.by_inode.values()) if r["port"] == int(port)), None)
+        return _seen(rec) if rec else None
+
+    def closed(self) -> list[dict]:
+        """Los que se han cerrado desde la última vez que se preguntó, con lo que duraron."""
+        with self.lock:
+            out = list(self.brief)
+            self.brief.clear()
+        return [{**_seen(r), "proto": "tcp", "port": r["port"], "addr": r["addr"], "inode": r["inode"],
+                 "lasted_s": round((r["closed"] - r["ktime"]) / 1e9, 3)} for r in out]
+
+    def clear(self) -> None:
+        with self.lock:
+            self.by_inode.clear()
+            self.brief.clear()
+
+
+def _seen(rec: dict, now_ns: int | None = None) -> dict:
+    now_ns = time.monotonic_ns() if now_ns is None else now_ns
+    return {"ago_s": round(max(0, now_ns - rec["ktime"]) / 1e9, 3),
+            **{k: rec[k] for k in ("pid", "start", "uid", "cg2", "family", "comm")}}
+
+
+LISTENS = Listens()
 
 
 def describe(rec: dict, proc: str = "/proc") -> dict:

@@ -28,6 +28,7 @@ def fake_ring(size=64):
     r.cons = bytearray(16)
     r.prod = bytearray(16 + 2 * size)
     r.lost_n = 0
+    r.reading = threading.Lock()
     r.lost = lambda: r.lost_n
     return r
 
@@ -113,6 +114,8 @@ class TheDispatch(unittest.TestCase):
 
         def dispatch():
             calls.append(1)
+            if len(calls) == 2:
+                d.stop_ev.set()
             if len(calls) == 1:
                 raise ValueError("un registro roto")
         d.dispatch = dispatch

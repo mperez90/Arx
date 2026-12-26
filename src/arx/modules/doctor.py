@@ -243,9 +243,44 @@ def _baseline_sealed() -> bool:
     return bool(base and (base.get("meta") or {}).get("sealed"))
 
 
+def _origin_notes(st: dict | None) -> tuple[str, int]:
+    """(lo que el núcleo no cuenta aquí y por dónde va entonces, cuántos apuntes no cupieron)."""
+    if not isinstance(st, dict):
+        return "", 0
+    names = {"exec": tr("the arguments of very short programs"), "fork": tr("the parent of a process that has ended"),
+             "listen": tr("who opens a port"), "files": tr("who holds a port"), "closed": tr("calls to closed ports")}
+    works = ("on", "tracepoint", "fentry", "kprobe")
+    missing: dict[str, list[str]] = {}
+    for part, name in names.items():
+        if st.get(part, "on") not in works:
+            missing.setdefault(str(st[part]), []).append(name)
+    return "".join(tr(" · without the kernel's help ({why}): {what}", why=why, what=", ".join(what))
+                   for why, what in missing.items()), int(st.get("lost") or 0)
+
+
+def _authors_note(st: dict | None) -> tuple[str, str]:
+    """(quién dice quién cambió cada fichero, y el estado de eso)."""
+    mode = st.get("mode") if isinstance(st, dict) else None
+    if not mode or mode == "off":
+        return "", OK
+    if mode == "auditd":
+        return tr(" · who changes files: auditd"), OK
+    if mode not in ("on", "swept"):
+        return tr(" · who changes files is not known: neither auditd nor fanotify ({why})", why=mode), WARN
+    note, status = tr(" · who changes files: fanotify, {n} folder(s)", n=st.get("dirs", 0)), OK
+    if st.get("unmarked"):
+        note += tr(" · {n} folder(s) could not be watched", n=st["unmarked"])
+    if st.get("overflow") or st.get("dropped"):
+        note += tr(" · changes that came too fast to note who made them: {n} in Arx, {o} overflow(s) in the kernel",
+                   n=st.get("dropped") or 0, o=st.get("overflow") or 0)
+        status = WARN
+    return note, status
+
+
 def check_exec_watch(c: dict) -> dict:
     from arx.modules import guard
-    process = (guard.watch_status().get("process") or {})
+    w = guard.watch_status()
+    process = (w.get("process") or {})
     if not process:
         return _check("exec_watch", WARN, tr("the guard has not reported its process watch yet"), _not_reported_fix())
     capture = process.get("capture") or {}
@@ -266,12 +301,19 @@ def check_exec_watch(c: dict) -> dict:
                  "run Arx on the host, as root")
     elif status == WARN:
         fix = tr("partial coverage: see which marks failed with  journalctl -u arx | grep -i fanotify")
+    note, lost = _origin_notes(w.get("origin"))
+    detail += note
+    if lost:
+        detail += tr(" · {n} program(s) or port(s) not noted in detail: too many at once", n=lost)
+        status, fix = _worst(status, WARN), fix or tr("Arx still saw them, with fewer details; if the number keeps "
+                                                      "growing, see what starts so many programs:  arx status")
     return _check("exec_watch", status, detail, fix)
 
 
 def check_file_watch(c: dict) -> dict:
     from arx.modules import guard
-    files = (guard.watch_status().get("sensitive_files") or {})
+    w = guard.watch_status()
+    files = (w.get("sensitive_files") or {})
     if not files:
         return _check("file_watch", WARN, tr("the guard has not reported its sensitive-file watch yet"),
                       _not_reported_fix())
@@ -283,6 +325,12 @@ def check_file_watch(c: dict) -> dict:
         detail += tr(" · {n} mark(s) failed", n=len(failed))
         status = _worst(status, WARN)
     fix = "" if status == OK else tr("fanotify could not watch everything: run Arx as root on the host, not in a container")
+    note, how = _authors_note(w.get("authors"))
+    detail += note
+    if how != OK and not fix:
+        from arx.modules import pkgdb
+        fix = "sudo dnf install audit" if pkgdb.backend() == "rpm" else "sudo apt-get install auditd"
+    status = _worst(status, how)
     return _check("file_watch", status, detail, fix)
 
 
@@ -941,6 +989,10 @@ def check_host(c: dict) -> dict:
     enforce = bool(guard.mode_seen())
     if not has_nft:
         parts.append(tr("nftables not available"))
+        from arx.modules import flowwatch
+        if (closes := flowwatch.can_close()) is not None:
+            parts.append(tr("Arx closes the open connections of an address in the kernel") if closes else
+                         tr("this kernel cannot close the open connections of an address (CONFIG_INET_DIAG_DESTROY)"))
         if enforce:
             statuses.append(FAIL)
             fixes.append(tr("sudo apt-get install nftables  (without it --enforce cannot contain anything)"))

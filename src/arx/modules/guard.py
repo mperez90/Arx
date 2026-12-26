@@ -41,7 +41,7 @@ from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, cnsilence, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, vitals, webroots)
-from arx.modules import fusefence, hangguard, pymods
+from arx.modules import authorwatch, fusefence, hangguard, origin, pymods
 from arx.textio import textlines   # 0.1.2 · límites (L4-7, L4-8)
 from arx.statelock import serialized
 from arx.modules import treeops
@@ -402,6 +402,12 @@ AUTHOR_REWAIT_S = 30.0   # una ruta espera a su autor una vez cada tanto: reescr
 _author_waited: dict[str, float] = {}   # ruta → cuándo se aplazó por última vez
 
 
+def _name_author(f: dict, ws: list[dict]) -> None:
+    if ws:
+        f["by"] = ws[-3:]
+        f["detail"] += f" — {integrity.who(ws[-1])}"
+
+
 def _await_authors(found: list[dict], sealed: dict) -> None:
     """Un cambio recién hecho se ve por inotify antes de que su evento de auditd se pueda leer (el último evento se
     aplaza AUDIT_YOUNG_S por si está a medio escribir). Piloto D: el apt hook salía sin autor a los 3 s. Si auditd
@@ -412,6 +418,13 @@ def _await_authors(found: list[dict], sealed: dict) -> None:
     Revisión 0.1.2, 04-B9: antes el barrido DORMÍA aquí hasta 3 s (y con él todo lo demás que tenía que ver, una fuerza
     bruta incluida). Ahora lo que espera se aplaza un barrido (`postponed`, como lo que espera a dpkg) y el resto sigue."""
     w = sensors._audit_watch
+    if found and authorwatch.running():     # sin auditd: lo que vio fanotify se lee ya, sin esperar a nada
+        sensors.poll_writers()
+        for f in found:
+            path = (f.get("target") or {}).get("path")
+            if f.get("kind") == "integrity" and not f.get("by") and path and os.path.lexists(path):
+                _name_author(f, sensors.authors_of(path, (sealed.get(path) or {}).get("at") or os.lstat(path).st_mtime - 120))
+        return
     if not found or not w.get("seen") or w.get("disabled"):
         return
     now, fresh, waited = time.time(), [], []
@@ -431,10 +444,7 @@ def _await_authors(found: list[dict], sealed: dict) -> None:
     if waited:   # ya esperaron un barrido: su evento, si lo hay, ya se puede leer
         sensors.poll_writers()
         for f, path, _, since, key in waited:
-            ws = sensors.authors_of(path, since)
-            if ws:
-                f["by"] = ws[-3:]
-                f["detail"] += f" — {integrity.who(ws[-1])}"
+            _name_author(f, sensors.authors_of(path, since))
     if not fresh:
         return
     wait = min(AUTHOR_WAIT_S, max(0.0, max(c for _, _, c, _, _ in fresh) + sensors.AUDIT_YOUNG_S + 0.3 - now))
@@ -2094,7 +2104,9 @@ def _sensor_counters() -> dict[str, int]:
     p = execwatch.status()
     cap = p.get("capture") or {}
     return {"netlink_lost": int(p.get("lost") or 0), "exec_overflow": int(cap.get("overflow") or 0),
-            "exec_dropped": int(cap.get("dropped") or 0), "file_overflow": int(filewatch.status().get("overflow") or 0)}
+            "exec_dropped": int(cap.get("dropped") or 0), "file_overflow": int(filewatch.status().get("overflow") or 0),
+            "origin_lost": int((origin.status() or {}).get("lost") or 0),
+            "author_overflow": sum(authorwatch.status()[k] for k in ("overflow", "dropped"))}
 
 
 def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
@@ -2124,6 +2136,9 @@ def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
             f["target"]["bind"] = r["bind"]
             f["detail"] += " · " + tr("owner from the kernel's bind record ({ago} s before)",
                                       ago=r["bind"].get("ago_s", "?"))
+            if r["bind"].get("lasted_s") is not None:
+                f["detail"] += " · " + tr("it was open for {n} s", n=r["bind"]["lasted_s"])
+        portwatch.say_opener(f, r.get("opened_by"))
         box = r.get("container")
         unit = str(r.get("cgroup") or "")
         if isinstance(box, dict):
@@ -2133,6 +2148,10 @@ def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
                 _quietly(lambda: provenance.package_of(str(r.get("exe") or "")), None):
             f["provenance"] = {"verified": True, "reason": tr("a packaged program started by its service ({unit})",
                                                               unit=unit.rsplit("/", 1)[-1])}
+        elif r.get("fleeting"):
+            # un puerto que eligió el núcleo, abierto un momento: así espera también una respuesta mucho programa normal.
+            # Se avisa una vez por programa, y bloquear ese número no serviría: el siguiente será otro
+            f["sev"], f["fp_key"], f["target"]["fleeting"] = "med", f"listen_ports|fleeting|{r.get('exe')}", True
         else:
             f["provenance"] = {"verified": False, "reason": tr("it closed before it could be checked")}
         out.append(f)
@@ -2664,10 +2683,12 @@ def persist_watch_status() -> dict:
     _quietly(filewatch.refresh, None)  # arx-gate retiene las aperturas sensibles; si no está, notificación
     from arx.modules import execfanwatch, netnew
     _quietly(execfanwatch.refresh, None)
+    _quietly(authorwatch.refresh, None)
     state = {"process": execwatch.status(), "sensitive_files": filewatch.status(),
              "config_events": events.status(_events[0]), "audit_events": _quietly(_auditwake_status, {}),
              # revisión 0.1.2 (04-A2): los vigías que antes no salían aquí, y la salud del guardián (vitals)
              "ports_watch": {k: v for k, v in portwatch.status().items() if k != "beat"},
+             "origin": origin.status(), "authors": authorwatch.status(),
              "conn_watch": {k: v for k, v in netnew.status().items() if k not in ("beat", "last")},
              "dns_watch": dnswatch.status(),
              "journal": sensors.follow_status(),
@@ -3559,6 +3580,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _quietly(_own_cgroup_mount, None)
         from arx.modules import selfprotect as _sp
         _quietly(_sp.guardian_cg_watch, None)   # cgvista4: lo primero, las opciones de cgroup2; después, su aviso
+        _quietly(origin.start, False)           # 0.1.3 (19a): lo que se ejecuta y quién abre cada puerto, desde el núcleo
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado

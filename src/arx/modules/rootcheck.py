@@ -726,8 +726,11 @@ def _binder(proto: str, port: int) -> dict | None:
         r = selfprotect.ask_gate({"op": "bind_owner", "proto": proto, "port": int(port), "any_age": True},
                                  timeout=1.0) or {}
     except Exception:  # noqa: BLE001
-        return None
+        r = {}
     owner = r.get("owner") if r.get("ok") else None
+    if owner is None and proto == "tcp":     # sin gate, o sin LSM bpf: quién lo puso a la escucha (origin)
+        from arx.modules import bindtrace, portwatch
+        owner = portwatch._opened(bindtrace.LISTENS.on_port(port))
     if not isinstance(owner, dict) or owner.get("arx"):
         return None
     return {k: owner.get(k) for k in ("pid", "comm", "uid", "ago_s", "exe", "unit", "user", "alive") if k in owner}

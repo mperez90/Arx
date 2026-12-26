@@ -881,6 +881,10 @@ def enrich(finding: dict) -> dict:
         bad = next((r for r in results if not r["verified"]), None)
         f["provenance"] = {**(bad or results[0]), "pids": pids}
         f["why"] = f"{f.get('why', '')} · {f['provenance']['reason']}"
+        if target.get("proto", "tcp") == "tcp":
+            from arx.modules import portwatch
+            f["target"] = dict(target)
+            portwatch.say_opener(f, portwatch.opener_of(int(target["port"]), pids))
         return f
     if kind in ("executables", "processes"):
         exe = str(target.get("exe") or target.get("process") or "")

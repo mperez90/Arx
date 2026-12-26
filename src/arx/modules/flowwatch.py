@@ -21,6 +21,7 @@ FLOWS_MAX flujos, BEATS_MAX minutos cada uno.
 from __future__ import annotations
 
 import collections
+import errno
 import ipaddress
 import os
 import re
@@ -270,6 +271,44 @@ def close(socks: list[dict], timeout: float = 3.0) -> int:
     except (OSError, AttributeError, ValueError):
         _state["errors"] += 1
     return cut
+
+
+def cut_peer(ip: str, port: int | None = None, uid: int | None = None) -> tuple[int, int]:
+    """Cierra las conexiones TCP abiertas con esa dirección (con ese puerto suyo y de esa cuenta, si se dan). Devuelve cuántas
+    se han cerrado y cuántas siguen, esto último mirándolo otra vez en el núcleo; lo que no se puede mirar cuenta como abierto."""
+    from arx.modules import selfnet
+    peer = selfnet.canon(ip)
+
+    def still() -> list[dict] | None:
+        now = dump_tcp(states=TCP_OPEN)
+        return None if now is None else [{**k, "proto": "tcp"} for k in now if selfnet.canon(k["dst"]) == peer
+                                         and port in (None, k["dport"]) and uid in (None, k["uid"])]
+    socks = still()
+    if not socks:
+        return 0, int(socks is None)
+    close(socks)
+    mine = {k["cookie"] for k in socks}
+    after = still()
+    left = len(socks) if after is None else sum(k["cookie"] in mine for k in after)
+    return len(socks) - left, left
+
+
+def can_close() -> bool | None:
+    """Si este núcleo sabe cerrar un socket ajeno (INET_DIAG_DESTROY): se le pide cerrar uno que no existe y se mira si lo ha
+    buscado. None si no se ha podido preguntar."""
+    ghost = {"family": socket.AF_INET, "proto": "tcp", "sport": 1, "dport": 1, "src": "127.0.0.1", "dst": "127.0.0.1",
+             "cookie": 1}
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as s:
+            s.settimeout(3.0)
+            s.send(_destroy(ghost))
+            data = s.recv(1 << 16)
+    except (OSError, AttributeError):
+        return None
+    if len(data) < 20 or struct.unpack_from("=H", data, 4)[0] != NLMSG_ERROR:
+        return None
+    err = -struct.unpack_from("=i", data, 16)[0]
+    return True if err == errno.ENOENT else False if err in (errno.EINVAL, errno.EOPNOTSUPP) else None
 
 
 # ── la serie de cada flujo ───────────────────────────────────────────────────

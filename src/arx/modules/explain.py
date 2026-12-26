@@ -42,7 +42,15 @@ def safe_telegram(text) -> str:
 
 # ── evidencia por tipo (se construye al registrar, desde el hallazgo) ─────────
 def _author(w: dict) -> dict:
-    return {k: w.get(k) for k in ("exe", "pid", "uid", "auid", "ses", "at") if w.get(k) is not None}
+    return {k: w.get(k) for k in ("exe", "pid", "uid", "auid", "ses", "at", "gone", "or_exe") if w.get(k) is not None}
+
+
+def _author_exe(w: dict) -> str:
+    """El programa de un autor, y lo que no se sabe de él."""
+    exe = str(w.get("exe") or "?")
+    if exe == "?" and w.get("gone"):
+        return tr("a process that had already ended")
+    return tr("{exe} or {before}", exe=exe, before=w["or_exe"]) if w.get("or_exe") else exe
 
 
 def evidence_of(finding: dict) -> dict:
@@ -289,7 +297,7 @@ def alert_text(incident: dict, channel: str = "telegram", limit: int = ALERT_LIM
                                                                                               MAX_DIFF_LINES_ALERT)))
     if ev.get("by"):
         w = ev["by"][-1]
-        blocks.append(tr("Who: {exe} (pid {pid}, uid {uid})", exe=san(w.get("exe", "?")),
+        blocks.append(tr("Who: {exe} (pid {pid}, uid {uid})", exe=san(_author_exe(w)),
                          pid=w.get("pid", "?"), uid=w.get("uid", "?")))
     rep = (incident.get("target") or {}).get("reputation") if isinstance(incident.get("target"), dict) else None
     if isinstance(rep, dict):   # W11: lo que AbuseIPDB sabe de esa IP (si tienes clave)
@@ -308,7 +316,7 @@ def alert_text(incident: dict, channel: str = "telegram", limit: int = ALERT_LIM
     short = [head]
     if ev.get("by"):
         w = ev["by"][-1]
-        short.append(tr("Who: {exe} (pid {pid}, uid {uid})", exe=san(w.get("exe", "?")), pid=w.get("pid", "?"),
+        short.append(tr("Who: {exe} (pid {pid}, uid {uid})", exe=san(_author_exe(w)), pid=w.get("pid", "?"),
                         uid=w.get("uid", "?")))
     if incident.get("why"):
         short.append(tr("Why it matters: {why}", why=san(incident["why"])))
@@ -573,7 +581,7 @@ def render(incident: dict, incidents: list[dict], color: bool = False) -> str:
             out.append(tr("    … and {n} more changes in between", n=hidden))
     if ev.get("by"):
         for w in ev["by"]:
-            out.append(tr("  who: {exe} (pid {pid}, uid {uid})", exe=paint("path", str(w.get("exe", "?"))),
+            out.append(tr("  who: {exe} (pid {pid}, uid {uid})", exe=paint("path", _author_exe(w)),
                           pid=w.get("pid", "?"), uid=w.get("uid", "?")))
     for key in ("origin", "method", "fingerprint", "exe", "dest", "port", "service", "provenance"):
         if ev.get(key) is not None:
