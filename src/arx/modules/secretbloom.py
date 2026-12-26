@@ -7,17 +7,19 @@ Docker, un docker-compose, las variables de una unidad), Arx la conoce: al apren
 valores cuyo nombre dice que son secretos y guarda de cada uno solo su HMAC (con una llave local) en un filtro de Bloom.
 Antes de que un texto vaya al modelo o a un registro, cada palabra que casa con el filtro se oculta.
 
-  · Del secreto no se guarda nada: el filtro son bits (HMAC-SHA256 con una llave de secrets.json, K índices por valor);
+  · Del secreto no se guarda nada: el filtro son bits (HMAC-SHA256 con una llave propia, secret-bloom.key, K índices por valor);
     sin la llave no se puede ni probar un candidato contra él.
   · Falsos positivos: con M_BITS y K, y lleno (MAX_VALUES), uno de cada doscientos millones de palabras al azar.
-  · No tapa evidencia: no entran direcciones, dominios, rutas, nombres de cuentas ni palabras de configuración (`_keep`), y
-    de un fichero que no es de root solo lo que tiene mezcla de contraseña.
+  · No tapa evidencia: no entran direcciones, dominios, rutas, los nombres de lo que hay en el servidor (cuentas,
+    procesos, unidades, paquetes) ni palabras de configuración (`_keep`). Si el nombre de la clave solo lo sugiere
+    (`SESSION_COOKIE`), o el fichero no es de root, solo lo que tiene mezcla de contraseña.
   · Coste: casar es O(1) por palabra (K bits); aprender, una pasada acotada (MAX_FILES, MAX_FILE_BYTES, PASS_S) cada
     EVERY_S, en su hilo, y cada fichero leído por fsworker.
 """
 from __future__ import annotations
 
 import base64
+import glob
 import hmac
 import json
 import os
@@ -30,12 +32,13 @@ import time
 
 from arx import config, memo
 
-FILTER = "secret-bloom.bin"
+FILTER, KEY_FILE = "secret-bloom.bin", "secret-bloom.key"
+KEY_LEN = 32
 MAGIC = b"ARXB"
 M_BITS = 1 << 21                 # 256 KiB de bits
 K = 7
 MIN_LEN = 8                      # una palabra común no es un secreto que guardar
-MAX_FILES = 2000
+MAX_FILES = 8000                 # de cada tipo
 MAX_FILE_BYTES = 256 * 1024
 MAX_DEPTH = 4                    # carpetas que abarca un `**`
 MAX_VALUES = 20_000              # en todo el filtro; los de root, primero
@@ -44,6 +47,7 @@ PER_OWNER = 2000                 # de los ficheros de una cuenta que no es root
 PASS_S = 120.0                   # lo que dura una pasada, como mucho
 EVERY_S = 6 * 3600
 RETRY_S = 3600
+UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
 # los sitios donde un servidor guarda contraseñas y llaves en claro (globs; ~ son las casas de las cuentas y la de root)
 SOURCES = {
     "ini": ("/etc/mysql/debian.cnf", "/etc/mysql/*.cnf", "/etc/mysql/*/*.cnf", "~/.my.cnf", "~/.aws/credentials",
@@ -51,7 +55,7 @@ SOURCES = {
     "chap": ("/etc/ppp/chap-secrets", "/etc/ppp/pap-secrets"),
     "pgpass": ("~/.pgpass",),
     "docker": ("~/.docker/config.json",),
-    "env": ("/srv/**/.env", "/var/www/**/.env", "/opt/**/.env", "~/**/.env", "/etc/default/*", "/etc/environment"),
+    "env": ("/etc/environment", "/etc/default/*", "/srv/**/.env", "/var/www/**/.env", "/opt/**/.env", "~/**/.env"),
     "php": ("/var/www/**/wp-config.php", "/srv/**/wp-config.php", "/var/www/**/config.php"),
     "compose": ("/srv/**/docker-compose*.y*ml", "/opt/**/docker-compose*.y*ml", "~/**/docker-compose*.y*ml",
                 "/srv/**/compose.y*ml", "/opt/**/compose.y*ml"),
@@ -69,16 +73,29 @@ def _path() -> str:
 
 
 def _key(create: bool = False) -> bytes | None:
-    """La llave del HMAC: en secrets.json (como las demás llaves locales). Solo quien construye el filtro la crea."""
-    sec = config.load_secrets()
-    k = sec.get("bloom_key")
-    if not isinstance(k, str) or not re.fullmatch(r"[0-9a-f]{64}", k):
-        if not create:
-            return None
-        k = secrets.token_hex(32)
-        sec["bloom_key"] = k
-        config.save_secrets(sec)
-    return bytes.fromhex(k)
+    """La llave del HMAC: un fichero propio del directorio de estado (0600). Solo quien construye el filtro la crea."""
+    path = config.state_dir() / KEY_FILE
+    key = _read_key(path)
+    if key is None and create:
+        with config.locked("secret-bloom"):
+            key = _read_key(path)
+            if key is None:
+                key = secrets.token_bytes(KEY_LEN)
+                config.write_file(path, key, 0o600)
+    return key
+
+
+def _read_key(path) -> bytes | None:
+    """La llave guardada; None si no está o quedó a medio escribir."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None
+    try:
+        raw = os.read(fd, 2 * KEY_LEN)
+    finally:
+        os.close(fd)
+    return raw if len(raw) == KEY_LEN else None
 
 
 class Bloom:
@@ -110,9 +127,14 @@ class Bloom:
         return cls(key, bytearray(raw[20:]), count)
 
 
-def _secretish(name: str) -> bool:
+def _strength(name: str) -> int:
+    """2 si ese nombre dice que lo que lleva es un secreto, 1 si solo lo sugiere, 0 si no."""
     from arx import redact
-    return redact._strength(redact._name_parts(name)) >= 1
+    return redact._strength(redact._name_parts(name))
+
+
+def _secretish(name: str) -> bool:
+    return _strength(name) >= 1
 
 
 def _clean(value: str) -> str | None:
@@ -125,16 +147,17 @@ def _clean(value: str) -> str | None:
     return v
 
 
-def values_in(kind: str, text: str) -> list[str]:
-    """Los valores secretos de un fichero de ese tipo (por el nombre de su clave, o por su sitio)."""
-    out = []
+def values_in(kind: str, text: str) -> list[tuple[str, int]]:
+    """Los valores secretos de un fichero de ese tipo (por el nombre de su clave, o por su sitio), cada uno con lo
+    seguro que es que lo sea (`_strength`; por su sitio, 2)."""
+    out: list[tuple[str, int]] = []
     if kind == "pgpass":
         for line in text.split("\n"):
             parts = line.split(":")
             if len(parts) >= 5 and not line.lstrip().startswith("#"):
                 v = _clean(":".join(parts[4:]))
                 if v:
-                    out.append(v)
+                    out.append((v, 2))
         return out
     if kind == "docker":
         try:
@@ -148,32 +171,32 @@ def values_in(kind: str, text: str) -> list[str]:
                 continue
             v = _clean(user_pw.partition(":")[2])
             if v:
-                out.append(v)
+                out.append((v, 2))
         return out
     if kind == "php":
         for name, value in _PHP.findall(text):
-            if _secretish(name) and (v := _clean(value)):
-                out.append(v)
+            if (sure := _strength(name)) and (v := _clean(value)):
+                out.append((v, sure))
         return out
     if kind == "unit":
         for m in _UNIT_ENV.finditer(text):
             for item in re.findall(r"""("[^"]*"|\S+)""", m.group(1)):
                 name, _, value = item.strip('"').partition("=")
-                if _secretish(name) and (v := _clean(value)):
-                    out.append(v)
+                if (sure := _strength(name)) and (v := _clean(value)):
+                    out.append((v, sure))
         return out
     if kind == "chap":   # cliente servidor secreto [direcciones]
         for line in text.split("\n"):
             parts = re.findall(r"""("[^"]*"|\S+)""", line)
             if len(parts) >= 3 and not parts[0].startswith("#") and (v := _clean(parts[2])):
-                out.append(v)
+                out.append((v, 2))
         return out
     for line in text.split("\n"):
         if line.lstrip().startswith(("#", ";", "[")):
             continue
         m = _ASSIGN.match(line)
-        if m and _secretish(m.group(1)) and (v := _clean(m.group(2))):
-            out.append(v)
+        if m and (sure := _strength(m.group(1))) and (v := _clean(m.group(2))):
+            out.append((v, sure))
     return out
 
 
@@ -184,7 +207,21 @@ _HEX = re.compile(r"^(?:0x)?[0-9A-Fa-f]+$")
 _COMMON = frozenset("""administrator anonymous authenticated caching_sha2_password cleartext database debian-sys-maint
     default_password development disabled elasticsearch encrypted environment grafana homeassistant interactive localhost
     localdomain mariadb mongodb mysql_native_password nextcloud optional password passwords postgres postgresql production
-    rabbitmq required scram-sha-256 sha512_crypt sha256_password staging superuser unix_socket username wordpress""".split())
+    rabbitmq required scram-sha-256 sha512_crypt sha256_password staging superuser unix_socket username wordpress
+    access account admin administrador administradora administracion alloweduser aplicacion application apache authentication
+    authorization backup basedatos cache celery changeme client cliente clientes community compose config configuracion
+    configuration connection container contrasena contraseña cookie cookies cpanel credentials customer customers default
+    defecto demo deploy desarrollo directory django docker drupal email empresa enabled entorno example ejemplo external
+    fastapi filesystem flask frontend backend gateway gitlab github guest hostname identity informix integration internal
+    internet interno invitado jenkins joomla kafka kerberos keycloak kibana kubernetes laravel library localuser logging
+    magento manager master memcache memcached memory metrics minio monitor monitoring mosquitto mysql network nginx nodejs
+    nothing notification oauth opensearch openssl operator oracle owner persistent plaintext platform portal prestashop
+    primary private privado produccion project prometheus proyecto public publico pruebas prueba readonly readwrite redis
+    register registry replica replication replicator root sample samesite sandbox secondary secret secreto secure security
+    seguridad server service services servicio servicios servidor session sessions sesion shared sistema sqlite sqlserver
+    storage strict symfony system systemd temporal temporary test tester testing tienda token tokens tomcat traefik
+    unknown update user users usuario usuarios vault virtual visitor webmaster webserver website windows worker workers
+    zabbix""".split())
 _CLASSES = (re.compile("[a-z]"), re.compile("[A-Z]"), re.compile("[0-9]"), re.compile("[^A-Za-z0-9]"))
 
 
@@ -196,10 +233,53 @@ def _accounts() -> set[str]:
         return set()
 
 
-def _keep(value: str, text: str, path: str, owned_by_root: bool, names: set[str]) -> bool:
-    """Si ese valor entra en el filtro: taparlo no puede quitar de un aviso una dirección, un nombre ni una palabra."""
+def _names() -> set[str]:
+    """Cómo se llama lo que hay en el servidor: cuentas, procesos, unidades y paquetes. Un aviso los tiene que decir."""
+    from arx.modules import pkgdb, proctable
+    out = _accounts()
+    for pid in proctable.pids():
+        try:
+            with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
+                out.add(f.read(64).strip().lower())
+        except OSError:
+            continue
+    for d in UNIT_DIRS:
+        try:
+            units = os.listdir(d)
+        except OSError:
+            continue
+        for u in units:
+            stem = u.rpartition(".")[0] or u
+            out.update((u.lower(), stem.lower(), stem.partition("@")[0].lower()))
+    try:
+        for p in pkgdb.installed_versions():
+            out.update((p.lower(), p.partition(":")[0].lower()))
+    except Exception:  # noqa: BLE001 - el gestor no contesta: valen los demás nombres
+        pass
+    out.discard("")
+    return out
+
+
+def _common(low: str) -> bool:
+    """¿Son solo palabras corrientes? También con un número detrás, repetidas o unidas (`production1`, `testtest`)."""
+    words = [w for w in re.split(r"[\W\d_]+", low) if w]
+    return bool(words) and all(w in _COMMON or len(w) % 2 == 0 and w[:len(w) // 2] * 2 == w and w[:len(w) // 2] in _COMMON
+                               for w in words) and len(re.findall(r"\d", low)) <= 4
+
+
+def _mixed(value: str) -> bool:
+    """¿Tiene la mezcla de una contraseña?"""
+    classes = sum(1 for c in _CLASSES if c.search(value))
+    return classes >= 3 or classes == 2 and len(value) >= 12 and bool(re.search("[0-9]", value))
+
+
+def _keep(value: str, text: str, path: str, owned_by_root: bool, names: set[str], strength: int = 2) -> bool:
+    """Si ese valor entra en el filtro: taparlo no puede quitar de un aviso una dirección, un nombre ni una palabra.
+    `strength`: lo seguro que deja el nombre de su clave que es un secreto (`_strength`)."""
     low = value.lower()
-    if _EVIDENCE.match(value) or "/" in value and value.startswith(("/", "./", "~/")) or low in _COMMON or low in names:
+    if _EVIDENCE.match(value) or "/" in value and value.startswith(("/", "./", "~/")) or _common(low):
+        return False
+    if low in names and not _mixed(value):
         return False
     if low in (p.lower() for p in path.split("/")):
         return False
@@ -207,25 +287,25 @@ def _keep(value: str, text: str, path: str, owned_by_root: bool, names: set[str]
         m = _ASSIGN.match(line) if value in line else None
         if m and not _secretish(m.group(1)) and _clean(m.group(2)) == value:
             return False
-    if owned_by_root:
-        return True
-    if _HEX.match(value):
+    if not owned_by_root and _HEX.match(value):
         return False                # una huella, un identificador: de root se cree; de una cuenta, no
-    classes = sum(1 for c in _CLASSES if c.search(value))
-    return classes >= 3 or classes == 2 and len(value) >= 12 and bool(re.search("[0-9]", value))
+    return owned_by_root and strength >= 2 or _mixed(value)
 
 
 def _homes() -> list[str]:
+    """La de root y las de las cuentas; con `.cut` si no están todas."""
     from arx.modules import fsworker
-    return ["/root", *(fsworker.glob("/home/*", 512) or ())]
+    found = fsworker.glob_all("/home/*")
+    out = fsworker.Hits(["/root", *(found or ())])
+    out.cut = fsworker.was_cut(found)
+    return out
 
 
-def _patterns(patterns) -> list[str]:
+def _patterns(patterns, homes: list[str]) -> list[str]:
     """Los patrones sin `~` ni `**`: uno por casa y uno por profundidad."""
     out = []
-    homes = _homes() if any(p.startswith("~") for p in patterns) else []
     for pat in patterns:
-        for p in [h + pat[1:] for h in homes] if pat.startswith("~") else [pat]:
+        for p in [glob.escape(h) + pat[1:] for h in homes] if pat.startswith("~") else [pat]:
             head, deep, tail = p.partition("/**/")
             out += [head + "/*" * n + "/" + tail for n in range(MAX_DEPTH + 1)] if deep else [p]
     return out
@@ -235,14 +315,13 @@ def _files(patterns, root: str, stop: float) -> tuple[list[str], bool]:
     """(los ficheros que casan, si se miró todo)."""
     from arx.modules import fsworker
     found: dict[str, None] = {}
-    whole = True
-    for p in _patterns(patterns):
-        hits = fsworker.glob(root + p, 1024) if time.monotonic() < stop else None
-        if hits is None:
-            whole = False
-            continue
-        found.update(dict.fromkeys(hits))
-        if len(found) >= MAX_FILES:
+    homes = _homes() if any(p.startswith("~") for p in patterns) else []
+    whole = not getattr(homes, "cut", False)
+    for p in _patterns(patterns, homes):
+        hits = fsworker.glob_all(root + p, MAX_FILES + 1, until=stop)
+        whole = whole and not fsworker.was_cut(hits)
+        found.update(dict.fromkeys(hits or ()))
+        if len(found) > MAX_FILES:
             return list(found)[:MAX_FILES], False
     return list(found), whole
 
@@ -252,7 +331,7 @@ def harvest(root: str = "") -> tuple[set[str], dict]:
     «partial» si no dio tiempo a todo."""
     from arx.modules import fsworker
     stop = time.monotonic() + PASS_S
-    names = _accounts()
+    names = _names()
     mine: list[str] = []
     others: list[str] = []
     per_owner: dict[int, int] = {}
@@ -269,8 +348,10 @@ def harvest(root: str = "") -> tuple[set[str], dict]:
                 continue
             uid = st.get("uid")
             text = data.decode("utf-8", "replace")
-            vals = [v for v in dict.fromkeys(values_in(kind, text)[:PER_FILE])
-                    if _keep(v, text, f[len(root):], uid == 0, names)]
+            sure: dict[str, int] = {}
+            for v, n in values_in(kind, text)[:PER_FILE]:
+                sure[v] = max(n, sure.get(v, 0))
+            vals = [v for v, n in sure.items() if _keep(v, text, f[len(root):], uid == 0, names, n)]
             if uid != 0:
                 vals = vals[:max(0, PER_OWNER - per_owner.get(uid, 0))]
                 per_owner[uid] = per_owner.get(uid, 0) + len(vals)
@@ -282,9 +363,16 @@ def harvest(root: str = "") -> tuple[set[str], dict]:
     return set(list(dict.fromkeys(mine + others))[:MAX_VALUES]), stats
 
 
-def build(root: str = "", key: bytes | None = None) -> tuple[Bloom, dict]:
-    bloom = Bloom(key or _key(create=True))
+def build(root: str = "", key: bytes | None = None, before: Bloom | None = None) -> tuple[Bloom, dict]:
+    """(el filtro de una pasada, sus cuentas). Si quedó a medias, encima de lo que ya sabía el de antes (`before`),
+    mientras quepa: lleno, se empieza otra vez con lo de esta pasada."""
+    key = key or _key(create=True)
     vals, stats = harvest(root)
+    bloom = Bloom(key)
+    if before is not None and before.key == key and stats.get("partial"):
+        fresh = [v for v in vals if v not in before]
+        if before.count + len(fresh) <= MAX_VALUES:
+            bloom, vals = Bloom(key, bytearray(before.bits), before.count), fresh
     for v in sorted(vals):
         bloom.add(v)
     return bloom, stats
@@ -292,11 +380,7 @@ def build(root: str = "", key: bytes | None = None) -> tuple[Bloom, dict]:
 
 def update(root: str = "") -> dict:
     """El filtro de ahora. {«count», tipos…}. Si la pasada quedó a medias, lo que ya sabía el de antes se queda."""
-    bloom, stats = build(root)
-    old = load() if stats.get("partial") else None
-    if old is not None and old.count + bloom.count <= MAX_VALUES:
-        bloom.bits = bytearray(a | b for a, b in zip(bloom.bits, old.bits))
-        bloom.count = max(bloom.count, old.count)
+    bloom, stats = build(root, before=load())
     config.write_file(_path(), bloom.dumps(), 0o600)
     return {"count": bloom.count, **stats}
 
@@ -312,6 +396,8 @@ def due(now: float | None = None) -> bool:
         return False
     try:
         age = (time.time() if now is None else now) - os.stat(_path()).st_mtime
+        if _key() is None:
+            return True             # sin su llave, el filtro no sirve
     except OSError:
         return True
     return not 0 <= age < EVERY_S

@@ -5501,6 +5501,10 @@ ES = {
         'No hay ningún fichero de reglas llamado {n}.',
     '  ✓ {f}: {n} rule(s)':
         '  ✓ {f}: {n} regla(s)',
+    'two judgements did not agree on what to do: with only the measured data the case has to be stopped or asked about, '
+    'and with all the text it did not; the more cautious one stands and it is up to you':
+        'los dos juicios no coincidieron en qué hacer: solo con los datos medidos el caso se frena o se pregunta, y con '
+        'todo el texto no; vale el más prudente y decides tú',
     'two judgements did not agree: with all the text it was «{a}», with only the measured data it is «{b}»; the more '
     'cautious one stands and it is up to you':
         'los dos juicios no coincidieron: con todo el texto salió «{a}» y solo con los datos medidos sale «{b}»; vale el '

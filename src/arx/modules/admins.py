@@ -342,15 +342,17 @@ def _sudoedit_root(args: list[str]) -> bool:
     from arx.modules import fsworker
     if not args:
         return True
+    more = False
     for a in args:
         hits = fsworker.glob(a, 256) if _WILDCARD.search(a) and a.startswith("/") else []
         if hits is None:
             return _unsure()
+        more = more or fsworker.was_cut(hits)
         cands = [a] + hits
         for c in cands:
             if any(fnmatch.fnmatchcase(c, pat) or fnmatch.fnmatchcase(pat, c) for pat in ROOT_FILES):
                 return True
-    return False
+    return _unsure() if more else False      # más ficheros de los que se miran: no se sabe
 
 
 def grant_is_root(cmd: str, *, noexec: bool = False, setenv: bool = False, env_keep: frozenset = frozenset(),
@@ -374,8 +376,10 @@ def grant_is_root(cmd: str, *, noexec: bool = False, setenv: bool = False, env_k
         hits = fsworker.glob(pat, 256)   # revisión L4 (A1): la carpeta puede ser de un usuario (o su FUSE)
         if hits is None:
             return _unsure()
-        return any(grant_is_root(" ".join([h, *args]), noexec=noexec, setenv=setenv, env_keep=env_keep,
-                                 _depth=_depth + 1) for h in hits) or (not hits and _others_can_write(os.path.dirname(pat)))
+        if any(grant_is_root(" ".join([h, *args]), noexec=noexec, setenv=setenv, env_keep=env_keep,
+                             _depth=_depth + 1) for h in hits) or (not hits and _others_can_write(os.path.dirname(pat))):
+            return True
+        return _unsure() if fsworker.was_cut(hits) else False      # más órdenes de las que se miran: no se sabe
     name = _program_name(first)
     if name == "sudoedit":
         return _sudoedit_root(args)

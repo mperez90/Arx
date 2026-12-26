@@ -362,13 +362,16 @@ def _segments(text: str) -> str:
     """`_segment` en cada trozo. Una clave entre comillas puede llevar dentro lo que separa trozos (`-p 'a;b c'`): si el
     trozo acaba con sus comillas abiertas, lo que sigue hasta que se cierran es la misma clave."""
     out, pos = [], 0
+    seg_end, state = 0, [0, ""]
     while pos < len(text):
-        m = _SEGMENT.search(text, pos)
-        if m is None:
-            break
-        got, quote = _segment(m.group(0))
-        out += [text[pos:m.start()], got]
-        pos = m.end()
+        if pos >= seg_end:
+            m = _SEGMENT.search(text, pos)
+            if m is None:
+                break
+            out.append(text[pos:m.start()])
+            pos, seg_end = m.span()
+        got, quote, pos = _segment(text, pos, seg_end, state)
+        out.append(got)
         if quote:
             nl = text.find("\n", pos)
             end = text.find(quote, pos, nl if nl != -1 else len(text))
@@ -376,6 +379,36 @@ def _segments(text: str) -> str:
                 pos = end + 1
     out.append(text[pos:])
     return "".join(out)
+
+
+_QUOTES = re.compile(r"\\.|(?<![A-Za-z0-9])'|'(?![A-Za-z])|[\"\n]", re.S)
+_QUOTE_ENDS = frozenset(" \t,;:}])\r\n")
+
+
+def _open_quote(text: str, to: int, state: list) -> str:
+    """Las comillas de la línea que siguen abiertas en `to` (o nada). `state`: hasta dónde se contó, y con qué."""
+    for m in _QUOTES.finditer(text, state[0], to):
+        c = m.group(0)
+        if c == "\n":
+            state[1] = ""
+        elif len(c) == 1 and state[1] in ("", c):
+            state[1] = "" if state[1] else c
+    state[0] = max(state[0], to)
+    return state[1]
+
+
+def _order_end(text: str, at: int, end: int, outer: str) -> int:
+    """Dónde acaba una orden que va dentro de unas comillas (`outer`) ya abiertas en `at`: donde se cierran. Si se
+    cierran pegadas a otra cosa, el intérprete lo junta: hasta `end`."""
+    inner = ""
+    for m in _QUOTES.finditer(text, at, end):
+        c = m.group(0)
+        if len(c) > 1:
+            continue
+        if c == outer:
+            return m.start() if text[m.end():m.end() + 1] in _QUOTE_ENDS or m.end() == len(text) else end
+        inner = "" if inner == c else inner or c
+    return end
 
 
 def _positional(cmd: str, words: list[str]) -> list[int]:
@@ -405,24 +438,28 @@ def _positional(cmd: str, words: list[str]) -> list[int]:
     return got
 
 
-def _segment(seg: str) -> tuple[str, str]:
-    """Las opciones de clave de las herramientas de siempre, en un trozo de línea de órdenes cuyo PRIMER programa es
-    esa herramienta (no una ruta que la nombra: `find /var/lib/mysql -perm …`)."""
-    allt = [(t.start(), t.end(), t.group(0)) for t in _TOKEN.finditer(seg)]
-    start = None
-    for k, (_a, _b, t) in enumerate(allt):
-        base = t.strip("\"'`($").rsplit("/", 1)[-1]
-        prev = allt[k - 1][2].strip("\"'`($").rsplit("/", 1)[-1] if k else ""
+def _segment(text: str, pos: int, end: int, state: list) -> tuple[str, str, int]:
+    """Las opciones de clave de las herramientas de siempre, en un trozo de línea de órdenes (`text[pos:end]`) cuyo
+    PRIMER programa es esa herramienta (no una ruta que la nombra: `find /var/lib/mysql -perm …`). (el trozo ya
+    tapado, las comillas que deja abiertas, hasta dónde llegó: una orden escrita entre comillas acaba con ellas)."""
+    cmd, prev, tool = "", "", 0
+    for m in _TOKEN.finditer(text, pos, end):
+        base = m.group(0).strip("\"'`($[{").rsplit("/", 1)[-1]
         if base in _ALL_TOOLS and prev not in _PATH_UTILS:
-            start, cmd = k, base
+            cmd, tool = base, m.end()
             break
-    if start is None:
-        return seg, ""
-    toks = allt[start + 1:]
+        prev = base
+    if not cmd:
+        return text[pos:end], "", end
+    outer = _open_quote(text, tool, state)
+    if outer:
+        end = _order_end(text, tool, end, outer)
+    seg = text[pos:end]
+    at = tool - pos
+    toks = [(t.start(), t.end(), t.group(0)) for t in _TOKEN.finditer(seg, at)]
     out = {}   # índice del token (en toks) → texto nuevo
     if cmd == "expect":   # revisión L4 (M10): lo que un guion de expect «envía» (send clave\r) es la clave
-        at = allt[start][1]
-        return seg[:at] + re.sub(r"(\bsend\s{1,64})(?![\$\[])([^\s\\\"']{1,1024})", lambda mm: mm.group(1) + redacted(), seg[at:]), ""
+        return seg[:at] + re.sub(r"(\bsend\s{1,64})(?![\$\[])([^\s\\\"']{1,1024})", lambda mm: mm.group(1) + redacted(), seg[at:]), "", end
 
     open_quote = ""
 
@@ -439,7 +476,18 @@ def _segment(seg: str) -> tuple[str, str]:
                 return
         open_quote = q
 
+    def opens(k, value):
+        """El trozo acaba justo tras abrir las comillas (`-p';clave'`): la clave empieza por lo que separa trozos."""
+        nonlocal open_quote
+        if value not in ("'", '"') or k != len(toks) - 1 or toks[k][1] != len(seg):
+            return False
+        out[k] = toks[k][2] + redacted() + value
+        open_quote = value
+        return True
+
     def nxt(k):
+        if k + 1 < len(toks) and opens(k + 1, toks[k + 1][2]):
+            return
         if k + 1 < len(toks) and not toks[k + 1][2].startswith("-"):
             v = toks[k + 1][2]
             out[k + 1] = _redact_value(v) if _value_ok(v, False) else v
@@ -448,7 +496,7 @@ def _segment(seg: str) -> tuple[str, str]:
 
     def attached(k, flag):
         rest = toks[k][2][len(flag):]
-        if rest and _value_ok(rest, False):
+        if not opens(k, rest) and rest and _value_ok(rest, False):
             out[k] = flag + _redact_value(rest)
             quoted(k, rest)
 
@@ -587,14 +635,14 @@ def _segment(seg: str) -> tuple[str, str]:
                 out[k] = t[:len(t) - len(val)] + _redact_value(val)
                 quoted(k, val)
     if not out:
-        return seg, ""
+        return seg, "", end
     parts, last = [], 0
     for k, (a, b, _t) in enumerate(toks):
         if k in out:
             parts += [seg[last:a], out[k]]
             last = b
     parts.append(seg[last:])
-    return "".join(parts), open_quote
+    return "".join(parts), open_quote, end
 
 
 def _next_word(toks: list, k: int) -> str:
@@ -1020,7 +1068,8 @@ def _contextual(text: str) -> str:
 # lo que una orden pasa por la entrada estándar a una herramienta que lee de ahí una clave
 # Revisión L4: los argumentos van SEPARADOS por blancos (antes, «a{n}x» se podía repartir entre las 8 repeticiones de
 # todas las formas: retroceso exponencial); y más herramientas que leen una clave de la entrada (M10)
-_STDIN_ARG = r"(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|[^\s|;&\"']{1,200})"
+# 0.1.3: entre comillas cabe un salto de línea (`printf 'CLAVE\\nCLAVE\\n' | passwd bob`, con los saltos escritos)
+_STDIN_ARG = r"(?:\"[^\"]{0,4096}\"|'[^']{0,4096}'|[^\s|;&\"']{1,200})"
 _STDIN_READERS = (r"\bsudo\s{1,64}(?:-[A-Za-z]{1,32}\s{1,64}){0,16}(?:-[A-Za-z]{0,32}S|--stdin)\b|--password-stdin|"
                   r"-pass(?:in)?\s{1,64}(?:stdin|fd:0|file:/dev/stdin)|--with-token|"
                   r"--passphrase-fd[ =]0\b|--passphrase-file[ =](?:-|/dev/stdin)(?!\S)|\bsaslpasswd2?\b|\bmkpasswd\b|"
@@ -1041,10 +1090,10 @@ _SU_SECRET = re.compile(r"\b(echo|printf|yes)\s{1,64}(?:-[enE]{1,8}\s{1,64})?([^
 _SU_HERESTR = re.compile(r"(" + _SU + r"[^;&|\n<]{0,200}<<<\s{0,64})([^\s|;&]{1,200})")
 _HERESTR_SECRET = re.compile(
     r"((?:" + _STDIN_READERS + r")[^;&|\n<]{0,200}<<<\s{0,64})"
-    r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|[^\s|;&\"']{1,200})")
+    r"(\"[^\"]{1,4096}\"|'[^']{1,4096}'|[^\s|;&\"']{1,200})")
 
 
-_ARG = re.compile(r"\"[^\"\n]{0,4096}\"|'[^'\n]{0,4096}'|[^\s\"']{1,4096}")
+_ARG = re.compile(r"\"[^\"]{0,4096}\"|'[^']{0,4096}'|[^\s\"']{1,4096}")
 
 
 def _stdin_secrets(text: str) -> str:
@@ -1073,7 +1122,7 @@ def _stdin_secrets(text: str) -> str:
 
 _SU_WORD = re.compile(_SU)
 _STDIN_HINT = ("stdin", "sudo", "kinit", "token", "cryptsetup", "pass", "wg ", "vault", "obscure", "doveadm", "ssh-add",
-               "secret", "su ", "su\n")
+               "secret")
 _STDIN_READER = re.compile(_STDIN_READERS)
 _HEREDOC = re.compile(r"(?<!<)<<-?[ \t]{0,64}([\"']?)([A-Za-z_]\w{0,63})\1(?![\w<])")
 HEREDOC_LINES = 200
@@ -1135,7 +1184,8 @@ def _structural(text: str, decode_urls: bool = True) -> str:
         text = _COOKIE.sub(lambda m: m.group(1) + red, text)
     _tick()
     # L4-1: lo que se le pasa por la entrada a quien lee de ahí una clave (antes de tocar las opciones que lo dicen)
-    if ("echo" in low or "printf" in low or "yes " in low or "<<" in text) and any(t in low for t in _STDIN_HINT):
+    if ("echo" in low or "printf" in low or "yes " in low or "<<" in text) \
+            and (any(t in low for t in _STDIN_HINT) or _SU_WORD.search(text)):
         text = _stdin_secrets(text)
     _tick()
     if "://" in text:
@@ -1488,7 +1538,22 @@ def _quick_lines(text: str, lines: list[str], starts: list[int]) -> bytearray:
             j -= 1
         if j >= 0 and (piped or lines[j].rstrip().endswith("|") or rd[j].rstrip().endswith("|")):
             cover[j] = 1
+        _quoted_lines(lines, i if j < 0 or not cover[j] else j, i, cover)
     return cover
+
+
+def _quoted_lines(lines: list[str], first: int, last: int, cover: bytearray) -> None:
+    """Las líneas de un texto entre comillas que se cierra en `first` (hacia atrás) o que se abre en `last` (hacia
+    delante): lo que una orden pasa a otra puede ir en varias. Como mucho HEREDOC_LINES."""
+    for at, step in ((first, -1), (last, 1)):
+        for q in "\"'":
+            if lines[at].count(q) % 2 == 0:
+                continue
+            for j in range(at + step, max(-1, at - HEREDOC_LINES) if step < 0 else min(len(lines), at + HEREDOC_LINES), step):
+                if q in lines[j]:
+                    for k in range(min(at, j), max(at, j) + 1):
+                        cover[k] = 1
+                    break
 
 
 EVIDENCE_KEY = "redact-evidence.key"
@@ -1626,6 +1691,9 @@ def _blob(m: re.Match) -> str:
     if tok.startswith(("/", "~")) or re.match(r"^[a-z][a-z0-9_.-]{1,15}/", core) or not (
             any(c.isupper() for c in core) and any(c.islower() for c in core) and any(c.isdigit() for c in core)):
         return tok   # una ruta (también relativa: tmp/…), o algo sin la mezcla de una llave aleatoria
+    parts = core.split("_")
+    if len(parts) > 3 and sum(len(_RUNS.findall(p)) <= 2 for p in parts) * 2 > len(parts):
+        return tok   # un nombre hecho de partes (`Samsung_SSD_970_EVO_1TB_…`)
     before = m.string[max(0, m.start() - 40):m.start()]
     if _EVIDENCE_BEFORE.search(before) or _SRI.match(tok) or core.startswith("AAAA") or _WALLET.match(core):
         return tok   # una huella, una llave pública o una cartera: evidencia, no secreto
@@ -1644,10 +1712,13 @@ def _blob(m: re.Match) -> str:
 _LOOSE = re.compile(r"(?<![^\s\"'`=:,;()\[\]{}<>|])[A-Za-z0-9!#$%^&*@~+_?-]{10,64}={0,2}(?=[\s\"'`,;()\[\]{}<>|]|[.:](?:\s|$)|$)")
 _RUNS = re.compile(r"[A-Z]?[a-z]+|[A-Z]+|[0-9]+|[^A-Za-z0-9]+")
 LOOSE_RUN = 2.5     # caracteres por racha, como mucho
-_STRONG_SIGN = re.compile(r"[!#$%^&*~?]")
+_STRONG_SIGN = re.compile(r"[!#$%^&*?]")     # «~» no: es de las versiones de los paquetes
 # un número hexadecimal (el identificador de una llave), una palabra larga dentro (`1H-kblockd`), un texto URL-codificado o
-# una clase de una expresión regular: no es una clave
-_LOOSE_NOT = re.compile(r"^(?:0x)?[0-9A-Fa-f]+$|[a-z]{7}|%[0-9A-Fa-f]{2}|A-Z|a-z|0-9")
+# una clase de una expresión regular: no es una clave. Tampoco un nombre hecho de partes (`Samsung_SSD_970_EVO_1TB`), una
+# edición de un sistema (`Win10Pro22H2x64`), un fichero temporal ni el identificador de un enlace (`?id=`)
+_LOOSE_NOT = re.compile(r"^(?:0x)?[0-9A-Fa-f]+$|[a-z]{7}|%[0-9A-Fa-f]{2}|A-Z|a-z|0-9|_[^_]*_|"
+                        r"\d\dH[12]|x(?:64|86)$|^(?i:te?mp)")
+_LINK_ID = re.compile(r"(?i)[?&](?:id|thread|v)=$")
 
 
 def _loose(m: re.Match) -> str:
@@ -1659,7 +1730,8 @@ def _loose(m: re.Match) -> str:
         return tok
     if len(core) / len(_RUNS.findall(core)) > LOOSE_RUN or not _looks_random(core) or _UUID.match(core):
         return tok
-    if _EVIDENCE_BEFORE.search(m.string[max(0, m.start() - 40):m.start()]) or _WALLET.match(core):
+    before = m.string[max(0, m.start() - 40):m.start()]
+    if _EVIDENCE_BEFORE.search(before) or _LINK_ID.search(before) or _WALLET.match(core):
         return tok
     return redacted()
 

@@ -74,6 +74,28 @@ class Harvest(unittest.TestCase):
         self.assertFalse(self.keep("nextcloud2", path="/srv/nextcloud2/.env"))
         self.assertTrue(self.keep("caballobateria"))
 
+    def test_ordinary_words_and_what_the_server_calls_things(self):
+        for v in ("production1", "administrador", "testtest", "servidor-pruebas", "Internet2024"):
+            self.assertFalse(self.keep(v), v)
+        for v in ("fail2ban", "containerd", "copias-web"):
+            self.assertFalse(self.keep(v, names={v}), v)
+        self.assertTrue(self.keep("Copias-web.2024", names={"copias-web.2024"}))     # con mezcla, es una contraseña
+
+    def test_names_of_what_runs_and_what_is_installed(self):
+        units = os.path.join(self.root, "etc/systemd/system")
+        with mock.patch.object(secretbloom, "UNIT_DIRS", (units,)), \
+                mock.patch("arx.modules.pkgdb.installed_versions", return_value={"libexample2:amd64": "1"}), \
+                mock.patch.object(secretbloom, "_accounts", return_value={"copias"}):
+            names = secretbloom._names()
+        self.assertTrue({"copias", "worker", "worker.service", "libexample2"} <= names, names)
+
+    def test_a_key_name_that_says_little_needs_a_mix(self):
+        weak = [n for n in ("DB_PASSWORD", "SESSION_KEY", "AUTH", "CREDENTIALS", "SSH_KEY") if secretbloom._strength(n) == 1]
+        self.assertTrue(weak)
+        self.assertEqual(secretbloom._strength("DB_PASSWORD"), 2)
+        self.assertFalse(secretbloom._keep("caballobateria", "", "/srv/app/.env", True, set(), 1))
+        self.assertTrue(secretbloom._keep("Caballo9bateria", "", "/srv/app/.env", True, set(), 1))
+
     def test_a_file_of_an_account_needs_a_password_mix(self):
         digest = "9f86d081884c7d659a2feaa0c55ad015"
         self.assertTrue(self.keep(digest))

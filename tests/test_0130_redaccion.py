@@ -7,9 +7,11 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import json  # noqa: E402
 import random  # noqa: E402
 import string  # noqa: E402
 import sys  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -56,7 +58,12 @@ passwd bob <<< {}
 su - bob <<< {}
 sh -c "echo {} | sudo -S id"
 /bin/echo {} | /usr/bin/passwd bob
-yes {} | passwd bob""".split("\n")
+yes {} | passwd bob
+echo {} | su
+echo {} | su -""".split("\n")
+MANY_LINES = ("printf 'uno\n{}\n' | passwd bob", "printf '%s\n' {} | sudo -S id", 'echo "bob:{}\nana:{}" | chpasswd',
+              "printf '{}\n{}\n' |\n passwd bob", "chpasswd <<< 'bob:{}\nana:{}'")
+JSON = '{"cmd": "rclone obscure {}", "n": 1}', '{"a": "redis-cli auth {}", "b": "id"}', '{"a": "sudo rclone obscure {}"}'
 HEREDOC = "chpasswd <<EOF\nbob:{0}\nroot:{0}\nEOF\nls -la /srv", "cat <<'EOF' | chpasswd\nbob:{0}\nEOF\nls -la /srv"
 PLAIN = """passwd bob
 passwd -l bob
@@ -83,7 +90,10 @@ export GPG_KEY=0x7EA0A9C3F273FCD8
 2026-12-24T10:22:01Z
 ^[A-Za-z0-9_]{8}$ x86_64-pc-linux-gnu session-c12.scope user@1000.service dev-sda1.device
 /unlock bob 493021
-/accept 9a3f7c21 493021""".split("\n")
+/accept 9a3f7c21 493021
+openssh-server 1:9.2p1-2+deb12u5 libssl3 3.0.15-1~deb12u1 1:2023c-5~deb12u1
+Samsung_SSD_970_EVO_1TB_S5H9NX0M Win10Pro22H2x64 tmpaB3xK9qL
+https://x.example/i?id=aB3xK9qLm2Zt https://x.example/i?thread=aB3xK9qLm2Zt""".split("\n")
 
 
 class ByTheTool(unittest.TestCase):
@@ -113,6 +123,27 @@ class ByTheTool(unittest.TestCase):
         self.assertTrue(got.startswith("rabbitmqctl add_user bob ") and got.endswith("&& systemctl restart nginx"), got)
         got = self.hidden(f"echo {KEY} | passwd bob; id")
         self.assertTrue(got.endswith("| passwd bob; id"), got)
+
+    def test_a_key_after_a_real_line_break(self):
+        for c in MANY_LINES:
+            with self.subTest(c):
+                self.hidden(c.replace("{}", KEY))
+                got = redact.covered("uno\n" + c.replace("{}", KEY) + "\ndos\ntres\n")
+                self.assertNotIn(KEY, got)
+                self.assertTrue(got.startswith("uno\n") and "\ntres\n" in got, got)
+
+    def test_a_command_inside_json_keeps_its_shape(self):
+        for c in JSON:
+            with self.subTest(c):
+                got = self.hidden(c.replace("{}", KEY))
+                self.assertEqual(json.loads(got).keys(), json.loads(c).keys())
+
+    def test_a_long_text_is_quick(self):
+        for t in ("it's mysql ", "mysql \"", "echo 'a\n' | ", "echo '"):
+            t0 = time.perf_counter()
+            redact.scrub(t * 5000)
+            redact.covered(t * 5000)
+            self.assertLess(time.perf_counter() - t0, 2, t)
 
     def test_a_command_without_a_key_is_left_alone(self):
         for c in PLAIN:

@@ -31,6 +31,10 @@ def _facts(messages):
     return fake_model._BLOCK.findall("".join(str(m["content"]) for m in messages))
 
 
+def engine_actions():
+    return sorted(structured._STANCE)
+
+
 def _dossier(*facts):
     d = dossier.Dossier()
     for name, value, trust in facts:
@@ -107,6 +111,29 @@ class View(unittest.TestCase):
             structured.ours(text)
         self.assertLess(time.process_time() - t0, 0.5)
 
+    def test_a_long_list_is_quick(self):
+        ips = [f"203.0.{i // 250}.{i % 250}" for i in range(400)]
+        text = "puertos: " + ", ".join(ips)
+        structured.ours(text)                       # el catálogo se prepara una vez
+        for tail in ("", " y otra cosa", " 203.0.113", ":"):
+            t0 = time.perf_counter()
+            structured.ours(text + tail)
+            self.assertLess(time.perf_counter() - t0, 0.05, tail)
+
+    def test_an_address_with_an_interface_is_text(self):
+        self.assertTrue(structured._address("fe80::1"))
+        self.assertFalse(structured._address("fe80::1%eth0"))
+        self.assertTrue(structured._is_data("198.51.100.4:22"))
+        self.assertFalse(structured._is_data("fe80::1%nota"))
+
+    def test_what_a_container_or_a_unit_is_called_is_text(self):
+        for name, value in (("target.image", "tienda/web:1"), ("target.unit", "tienda-web.service"),
+                            ("target.cgroup", "/system.slice/tienda-web.service"), ("target.volume", "datos-web")):
+            d = _dossier((name, value, "kernel"))
+            self.assertTrue(structured.has_foreign_text(d), name)
+            self.assertNotIn("tienda", dossier.render(structured.view(d)), name)
+        self.assertFalse(structured.has_foreign_text(_dossier(("target.unit", "ssh.service", "kernel"))))
+
     def test_a_path_only_says_where_it_is(self):
         for path, place in (("/usr/bin/python3", "/usr/bin"), ("/tmp/a", "/tmp"), ("/tmpx/a", "another place"),
                             ("/usr/bin/../../tmp/a", "another place"), ("/home/marta/a", "/home")):
@@ -179,8 +206,29 @@ class WhenTheyDoNotAgree(_Op):
                           (v("benign", "none"), v("benign", "release"), False),
                           (v("suspicion", "keep"), v("suspicion", "contain"), True),
                           (v("suspicion", "keep"), v("suspicion", "keep"), False),
-                          (v("threat", "none"), v("suspicion", "escalate"), False)):
+                          (v("threat", "none"), v("suspicion", "escalate"), True)):
             self.assertIs(structured.differ(a, b), out, (a, b))
+
+    def test_every_pair_of_judgements(self):
+        """Los cuatro veredictos por las diez acciones, en los dos lados: gana lo que frena y el veredicto más grave."""
+        grave = ("benign", "unknown", "suspicion", "threat")
+        force = {"release": 0, "none": 1, "keep": 1}
+        actions = engine_actions()
+        self.assertEqual(len(actions), 10)
+        both = [{"verdict": v, "action": a} for v in grave for a in actions]
+        for a in both:
+            for b in both:
+                fa, fb = force.get(a["action"], 2), force.get(b["action"], 2)
+                ga, gb = grave.index(a["verdict"]), grave.index(b["verdict"])
+                self.assertIs(structured.differ(a, b), fb > fa or gb > ga, (a, b))
+                out = structured.stands(a, b)
+                self.assertEqual(grave.index(out["verdict"]), max(ga, gb), (a, b))
+                left = force.get(out["action"], 2)
+                if out["verdict"] == "benign":
+                    self.assertEqual(left, max(fa, fb), (a, b))
+                else:       # soltar es solo de lo que está bien: si nadie frena, se pregunta
+                    self.assertEqual(left, max(fa, fb) or 2, (a, b))
+                    self.assertNotEqual(out["action"], "release")
 
 
 class WhenItCannotBeAsked(_Op):
@@ -189,8 +237,12 @@ class WhenItCannotBeAsked(_Op):
         self.assertIsNone(j["blind"]["agree"])
         self.assertLessEqual(j["certainty"], structured.UNCONFIRMED_CEILING)
         self.assertEqual((j["decided"], j["execute"]), ("escalate", False))
-        _j, again = self.judge([final("benign", 95, "none", ["F1"])] * 2, detail=WRITTEN, **kw)
-        self.assertEqual(len(again.calls), 2, "lo que quedó sin confirmar no se reutiliza")
+        script = [final("benign", 95, "none", ["F1"])] * 2
+        _j, again = self.judge(list(script), detail=WRITTEN, **kw)
+        self.assertEqual(len(again.calls), 0, "durante una hora, el mismo caso no lo repite")
+        with mock.patch.object(operator, "UNCONFIRMED_S", 0):      # pasada la hora
+            _j, again = self.judge(list(script), detail=WRITTEN, **kw)
+        self.assertEqual(len(again.calls), 2, "lo que quedó sin confirmar se vuelve a preguntar")
         return eng
 
     def test_the_provider_does_not_answer(self):

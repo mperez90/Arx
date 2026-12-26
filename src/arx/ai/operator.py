@@ -31,6 +31,7 @@ from arx.statelock import serialized
 
 STEPS = {"crit": 8, "high": 8, "med": 6, "low": 4, "info": 2}
 REUSE_S = 24 * 3600
+UNCONFIRMED_S = 3600     # lo que se recuerda un segundo juicio que no se pudo hacer: el mismo caso no lo repite cada vez
 # Revisión 0.1.2, 02-H1: pasos del operador (consultas al modelo) por hora en este proceso. Sin tope, cientos de
 # incidentes graves distintos tenían el hilo del modelo horas ocupado y la clave gastando; el tope diario de
 # `ai.usage` frena el dinero, este frena la ráfaga. Lo crítico tiene su reserva (el último 20 %), como en el diario.
@@ -215,9 +216,7 @@ def _settle(v: dict, blind: dict | None) -> tuple[dict, dict]:
         return v, {"asked": True, "agree": True, "verdict": blind["verdict"], "action": blind["action"]}
     info = {"asked": True, "agree": False, "verdict": blind["verdict"], "action": blind["action"],
             "first": {"verdict": v["verdict"], "action": v["action"]}, "why": structured.disagreement(v, blind)}
-    if blind["action"] == "release" and blind["verdict"] != "benign":
-        blind = {**blind, "action": "escalate"}
-    return {**blind, "model": v.get("model")}, info
+    return {**structured.stands(v, blind), "model": v.get("model")}, info
 
 
 def _to_a_person(dec: dict, v: dict, blind: dict | None, level: int) -> dict:
@@ -317,8 +316,11 @@ def _cache_path():
 def _cached(bfp: str, key: str, now: float):
     """La entrada guardada del MISMO comportamiento con los mismos hechos de fiar ({verdict, t, id}), o None."""
     hit = (config.read_json(_cache_path(), {}) or {}).get(bfp)
-    if hit and hit.get("key") == key and now - float(hit.get("t", 0)) < REUSE_S:
-        return hit
+    if hit and hit.get("key") == key:
+        known = hit.get("verdict") if isinstance(hit.get("verdict"), dict) else {}
+        unconfirmed = (known.get("blind") or {"agree": True}).get("agree") is None
+        if now - float(hit.get("t", 0)) < (UNCONFIRMED_S if unconfirmed else REUSE_S):
+            return hit
     return None
 
 
@@ -575,13 +577,11 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
         # la certeza se calcula con ESTE expediente (sus ids F…) y se guarda con el veredicto: al reutilizarlo no se
         # vuelven a resolver ids de otro expediente (revisión de la fase 2)
         cert = ver.certainty(v, kind, sev, d)
-        if blind is not None and blind["agree"] is None:   # sin confirmar: ni pesa como los demás ni se reutiliza
-            if v["verdict"] == "benign":
-                cert = {**cert, "value": min(cert["value"], structured.UNCONFIRMED_CEILING),
-                        "ceiling": min(cert["ceiling"], structured.UNCONFIRMED_CEILING)}
-        else:
-            _remember(bfp, key, {"verdict": v, "cert": cert, **({"blind": blind} if blind else {})}, now,
-                      outcome.get("fp"))
+        if blind is not None and blind["agree"] is None and v["verdict"] == "benign":
+            # sin confirmar: no pesa como los demás, y solo se reutiliza un rato (UNCONFIRMED_S)
+            cert = {**cert, "value": min(cert["value"], structured.UNCONFIRMED_CEILING),
+                    "ceiling": min(cert["ceiling"], structured.UNCONFIRMED_CEILING)}
+        _remember(bfp, key, {"verdict": v, "cert": cert, **({"blind": blind} if blind else {})}, now, outcome.get("fp"))
         if crit_key:
             with _crit_lock:
                 _crit_seen.setdefault(crit_key, []).append((time.monotonic(), outcome.get("fp")))
