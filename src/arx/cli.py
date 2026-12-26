@@ -318,10 +318,16 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
     def notice(signer: str) -> None:   # alta12: quién se queda fuera, en cuanto se sabe quién firma y antes de firmar
         if args.to and (text := up.downgrade_notice(args.to, signer=signer)):
             print(text)
+    started = False
+    if args.remove and accounts.gate_state() == "silent":
+        from arx.modules import gate
+        started = gate.bring_back()   # con el servicio ya quitado a mano, nadie podía comprobar la cuenta ni dar el permiso
     # verificación S5/C7: quien firma ve si permite quitar Arx o a qué versión volver, y el gate lo compara
     creds = accounts.authorize_creds("configure", "authorize-upgrade --remove" if args.remove
                                      else f"authorize-upgrade --to {args.to}", on_name=notice)
     if creds is None:
+        if started:
+            print(tr("ℹ Arx's gate, started for this, is still running: repeat the command to go on removing Arx"))
         return 1
     ok, msg = up.issue("remove" if args.remove else "downgrade", args.to, creds)
     print(msg if ok else "⚠ " + msg)

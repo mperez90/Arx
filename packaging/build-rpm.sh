@@ -197,7 +197,7 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
       mkdir -p /run/arx
       : > "\$MARK"
       : > /run/arx/planned-stop
-      # la autoprotección niega `systemctl stop` y su drop-in no se quita nunca: arx_stop_unit para por un conflicto
+      # la autoprotección niega systemctl stop y su drop-in no se quita nunca: arx_stop_unit para por un conflicto
       if ! arx_stop_unit arx.service; then
         rm -f "\$MARK"
         refuse "arx: Arx's guardian did not stop for this upgrade and keeps running: nothing was replaced"
