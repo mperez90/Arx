@@ -538,6 +538,7 @@ BPF_F_ENFORCE, BPF_F_KEXEC, BPF_F_KMEM, BPF_F_UNITS = 2, 4, 8, 16
 # raw_tracepoint (y el que escribe), tracing, struct_ops, ext (hereda lo de aquel al que se engancha), lsm y syscall. Los
 # de red y los de cgroup, no: si piden bpf_probe_read_kernel lo ve kshield
 KMEM_TYPES = (2, 5, 7, 17, 24, 26, 27, 28, 29, 31)
+NET_TYPES = (3, 4, 6, 8, 13, 14, 16)      # sched_cls, sched_act, xdp, cgroup_skb, sock_ops, sk_skb y sk_msg
 LV = -296                # el valor del registro de una carga, en la pila: [LV, LV+152) (debajo de lo de kguard.classify)
 # Lo que hace falta para cargar un programa que haga algo (cap_sys_admin, cap_bpf, cap_perfmon) o para engancharlo a la red
 # (cap_net_admin). Sin ninguna, el núcleo solo contesta si esa clase de programa existe
@@ -707,28 +708,34 @@ def _kmem_branch(off: dict, state_fd: int, win_fd: int | None, homes: dict | Non
                  procs_fd: int | None = None, blind: bool = False) -> list:
     """0.1.2: con la autoprotección puesta (BPF_F_KMEM), un programa que puede leer la memoria del núcleo (KMEM_TYPES)
     pide la ventana a cualquier sesión, administre o no. Sesión es también lo que nació de un inicio de sesión o corre en
-    user.slice aunque su clase sea la de un servicio. Con BPF_F_UNITS, a lo que arrancó systemd desde una unidad que Arx no
-    conoce se le niega. `blind`: el tipo puede faltar (0, bpfgrant) y cuenta como de esos. r9 = la clase; deja la decisión
-    en r7 y va a «lrec», o sigue."""
-    from arx.modules import kguard, unithome
+    user.slice aunque su clase sea la de un servicio. Con BPF_F_UNITS, se le niega a lo que arrancó systemd desde una unidad
+    que Arx no conoce, y a lo que viene de un programa sin comprobar (unitchain); lo que aún no se sabe espera al gate. Uno de
+    red (NET_TYPES) no se niega aquí, pero espera también: si lee la memoria del núcleo, el verificador lo pregunta a media
+    carga y entonces ya tiene que saberse. `blind`: el tipo puede faltar (0, bpfgrant) y cuenta como de los que leen. r9 = la
+    clase; deja la decisión en r7 y va a «lrec», o sigue."""
+    from arx.modules import kguard, unitchain, unithome
+    chain = bool(homes) and "uprogs" in homes
     service = [("ja", "kmno")] if not homes else [
         b.ldx_dw(2, 8, 24), b.and_imm(2, BPF_F_UNITS), ("jeq_imm", 2, 0, "kmno"),
         *(_is_arx(off, procs_fd, "kmno", True) if procs_fd is not None else []),
-        *unithome.placed(off, homes, LV - 24, "kmno", "kmstray", "ul", start="start"),
-        "kmstray", b.mov_imm(7, 8), ("ja", "lrec")]
+        *unithome.placed(off, homes, LV - 32, "kmno", "kmstray", "ul", start="start", chain=chain, wait="kmwait" if chain else None),
+        *(["kmwait", *unitchain.wait_exit()] if chain else []),
+        "kmstray", ("jeq_imm", 7, 1, "kmno"), b.mov_imm(7, 8), ("ja", "lrec")]
     return [b.st_w(10, -16, 0),
             b.ld_map_fd(1, state_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "kmno"),
             b.mov_reg(8, 0),
             b.ldx_dw(2, 8, 24), b.and_imm(2, BPF_F_KMEM), ("jeq_imm", 2, 0, "kmno"),
             b.ldx_dw(1, 10, LV + 40), kbrake_lsh(1, 32), b.rsh_imm(1, 32),
-            *[("jeq_imm", 1, t, "kmtype") for t in (*KMEM_TYPES, *([0] if blind else []))], ("ja", "kmno"),
+            b.mov_imm(7, 0), *[("jeq_imm", 1, t, "kmtype") for t in (*KMEM_TYPES, *([0] if blind else []))],
+            *([*[("jeq_imm", 1, t, "kmnet") for t in NET_TYPES], ("ja", "kmno"), "kmnet", b.mov_imm(7, 1)] if chain else
+              [("ja", "kmno")]),
             "kmtype",
             ("jne_imm", 9, kguard.CLS_SERVICE, "kmsess"),
             b.ldx_dw(2, 10, LV + 24), b.mov_imm(3, -1), b.rsh_imm(3, 32), ("jne_reg", 2, 3, "kmsess"),
             b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP), b.ldx_dw(1, 8, 16), ("jeq_reg", 0, 1, "kmsess"),
             *service,
-            "kmsess",
+            "kmsess", ("jeq_imm", 7, 1, "kmno"),
             *_own_window(off, win_fd, LV - 8, 8, "kmwin", "kmdeny"),
             "kmwin", b.mov_imm(7, 7), ("ja", "lrec"),
             "kmdeny", b.mov_imm(7, 6), ("jne_imm", 9, kguard.CLS_NONADMIN, "lrec"), b.mov_imm(7, 1), ("ja", "lrec"),

@@ -93,14 +93,16 @@ def _script_of(text: str) -> str | None:
     return got.pop() if len(got) == 1 else None
 
 
-def packages(paths) -> dict[str, tuple[bool | None, str]]:
-    """{ruta: (¿es de un paquete comprobado, y está como lo instaló?, por qué no)}. None: aún no se sabe."""
+def packages(paths, fresh: bool = False) -> dict[str, tuple[bool | None, str]]:
+    """{ruta: (¿es de un paquete comprobado, y está como lo instaló?, por qué no)}. None: aún no se sabe. `fresh`: se lee el
+    fichero ahora, no vale lo que se supiera; y con dpkg a medias, un sí es un sí."""
     from arx.modules import kdumpid, pkgdb, pkgseal, provenance
+    intact = provenance._intact_uncached if fresh else provenance.intact
     paths = list(dict.fromkeys(paths))
     if not paths:
         return {}
     dpkg = pkgdb.backend() == "dpkg"
-    if dpkg and pkgseal.dpkg_busy():            # una transacción a medias: la base aún no dice lo que ya está en el disco
+    if dpkg and not fresh and pkgseal.dpkg_busy():            # una transacción a medias: la base aún no dice lo que ya está en el disco
         return {p: (None, "pending") for p in paths}
     try:
         owners = pkgdb.owners(paths)
@@ -109,7 +111,7 @@ def packages(paths) -> dict[str, tuple[bool | None, str]]:
     out, of = {}, {}
     for p in paths:
         pkg = owners.get(p)
-        if pkg and (provenance.intact(p, pkg) is True or kdumpid._conffile_ok(p, pkg)):
+        if pkg and (intact(p, pkg) is True or kdumpid._conffile_ok(p, pkg)):
             of.setdefault(pkg, []).append(p)
         else:
             out[p] = (False, "changed" if pkg else "unpackaged")
@@ -261,6 +263,21 @@ class Units:
         self._wake()
         return {"unit": u.name, "unit_why": u.why if u.ok is not True else "late" if fine else "before",
                 "unit_file": u.file if u.ok is not True else ""}
+
+    def standing(self, cg_id: int, launch: int, ask: bool = True) -> bool | None:
+        """¿Se conoce la unidad de ese cgroup, para lo que systemd arrancó en ese instante? None: aún se está mirando (con
+        `ask`, ya)."""
+        u, now = self.units.get(self.names.get(cg_id, "")), self.homes.known_as(cg_id)
+        if now is not None and (launch <= now[0] or launch >= now[1]):
+            return True
+        if u is not None and u.ok is not None and u.mark is None:
+            return False
+        if not ask:
+            return None
+        with self.lock:
+            self.news.append(("asked", u.name if u is not None else "", False))
+        self._wake()
+        return None
 
     def status(self) -> dict:
         """Cuántas unidades en marcha se conocen y cuáles no: [(unidad, por qué, su fichero)]."""

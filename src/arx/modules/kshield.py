@@ -147,7 +147,7 @@ PX_EXEMPT = 1 << 8
 PX_LOCK, PX_USER, PX_UNIT = 1 << 9, 1 << 10, 1 << 11
 C_UNIT = 1 << 4
 LOCK_UNITS = 4            # en ¿puesta?: las unidades conocidas ya están dichas
-UH = -496                 # lo de unithome.placed: [-496, -480)
+UH = -504                 # lo de unithome.placed: [-504, -480)
 LOCK_VALUE = 40           # ¿puesta?, la ventana más larga (hasta), sesión que la abrió (loginuid|ses<<32), hasta, user.slice
 PV = -480                 # (cred nueva, identidad) pendiente de un setuid: [-480, -464) (solo en setuid, sin suidmap)
 
@@ -765,11 +765,21 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
 
 
 def _unplaced(off: dict, fds: dict) -> list:
-    """Con LOCK_UNITS en el mapa del cerrojo (r8), r7 |= PX_UNIT si quien llama no viene de una unidad conocida."""
-    from arx.modules import unithome
+    """Con LOCK_UNITS en el mapa del cerrojo (r8), r7 |= PX_UNIT si quien llama no viene de una unidad conocida; para leer la
+    memoria del núcleo, tampoco si su cadena ha ejecutado algo sin comprobar (unitchain). Abrir /proc/kcore o /dev/mem espera
+    a que el gate lo decida; a media verificación de un programa BPF (BPF_READ_KERNEL) no se puede: lo hizo ya su carga."""
+    from arx.modules import unitchain, unithome
     if "units" not in fds or off.get("group_leader") is None or off.get("start_boottime") is None:
         return []
-    return [b.ldx_dw(1, 8, 0), b.and_imm(1, LOCK_UNITS), ("jeq_imm", 1, 0, "ml_unit"),
+    lv = off.get("lockdown") or {}
+    reads = [lv[n] for n in ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL") if n in lv]
+    opens = [("jeq_imm", 1, lv[n], "ml_opens") for n in ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM") if n in lv]
+    follow = [] if "uprogs" not in fds else [
+        b.ldx_dw(1, 10, _v("O_A")), *[("jeq_imm", 1, v, "ml_reads") for v in reads], ("ja", "ml_placed"),
+        "ml_reads", *unithome.placed(off, fds, UH, "ml_unit", "ml_stray", "ur", chain=True, wait="ml_wait",
+                                     unless=[b.ldx_dw(1, 10, _v("O_A")), *opens, ("ja", "ml_stray"), "ml_opens"]),
+        "ml_wait", *unitchain.wait_exit(), "ml_placed"]
+    return [b.ldx_dw(1, 8, 0), b.and_imm(1, LOCK_UNITS), ("jeq_imm", 1, 0, "ml_unit"), *follow,
             *unithome.placed(off, fds, UH, "ml_unit", "ml_stray", "uh"),
             "ml_stray", _or_imm(7, PX_UNIT), "ml_unit"]
 
@@ -3418,8 +3428,8 @@ class Lineage:
             self.why["scripts"] = str(e)[:300]
 
     def _load_homes(self) -> None:
-        """0.1.2: en qué unidad de systemd empezó cada proceso (unithome). Sin ello el resto del linaje sigue, y lo que
-        arranca systemd cuenta todo como un servicio."""
+        """0.1.2: en qué unidad de systemd empezó cada proceso (unithome) y qué ha ejecutado su cadena (unitchain). Sin lo
+        primero el resto del linaje sigue, y lo que arranca systemd cuenta todo como un servicio."""
         from arx.modules import unithome
         self.homes = None
         if self.nested:
@@ -3429,7 +3439,16 @@ class Lineage:
             off = unithome.offsets(self._btf())
             if off is None:
                 raise b.BpfError(0, tr("this kernel's BTF lacks what telling the unit of each process needs"))
-            self.homes = unithome.Homes(off, self.store)
+            if off["chain"] is None:
+                self.why["chain"] = tr("this kernel's BTF lacks what telling which programs a service runs needs")
+            elif "bpf" not in b.lsm_list():
+                self.why["chain"] = tr("the kernel's bpf LSM is off")
+            else:
+                try:
+                    self.homes = unithome.Homes(off, self.store, chain=True)
+                except (OSError, ValueError) as e:           # este núcleo no lo acepta: cuenta la unidad, sin más
+                    self.why["chain"] = str(e)[:300]
+            self.homes = self.homes or unithome.Homes(off, self.store)
             self.loaded["homes"] = True
         except (OSError, ValueError) as e:
             self.why["homes"] = str(e)[:300]
