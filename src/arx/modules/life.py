@@ -16,6 +16,8 @@ Sin gate (la protección apagada, un contenedor) la vida es la del guardián, co
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import os
 import re
@@ -26,6 +28,8 @@ from arx import config, ed25519
 from arx.i18n import tr
 
 STATE = "life.json"
+UNSAID = "life-unsaid.json"     # en /run: el adiós que no llegó al disco, para la vida siguiente y arx doctor
+UNSAID_S = 7 * 86400           # cuánto lo dice arx doctor
 CTX = "arx-life-v1"
 ALERTS_CTX = "arx-alerts-v1"
 MARK, BYE = "arx-mark-v1", "arx-bye-v1"
@@ -74,17 +78,31 @@ class Life:
         self.k: dict[str, int] = {}
         self.lock = threading.Lock()
         self.saved = False
+        self.why_not = ""                      # por qué no se pudo guardar
         self.oom = False
         self._seal, self._disk = seal, pub_of_disk
         self._synced = None
         self.guard: dict | None = None         # el guardián al que sirve (gate): quién es y cuántos se fueron sin decirlo
+        self._dev = _dev()
         d = read()
         self.n = (d["n"] if _int(d.get("n")) and d["n"] >= 0 else 0) + 1
         self.byes = [b for b in d.get("byes") or [] if self._mine(b)][-BYES_MAX:]
         self.kills = memory_kills()
         if d.get("boot") == self.boot and not any(b["bye"]["n"] == self.n - 1 for b in self.byes):
             self.oom = _grew(d.get("kills"), self.kills)
-        self.save()
+        self.unsaid = _unsaid(d.get("unsaid"))
+        left = _unsaid(_read_note())
+        if left["n"] and left["n"] != self.unsaid["n"]:
+            self.unsaid = {**left, "count": self.unsaid["count"] + left["count"]}
+        if self.save():
+            _drop_note()
+
+    def _here(self) -> bool:
+        """¿El directorio de estado sigue siendo el de cuando empezó esta vida (no se desmontó)?"""
+        try:
+            return not config.places_away() if config.places_known() else _dev() == self._dev is not None
+        except OSError:
+            return False
 
     def _mine(self, b) -> bool:
         """Un adiós del disco solo vale si lo guardó este Arx (sellado con su llave de disco)."""
@@ -98,21 +116,25 @@ class Life:
         except (ValueError, TypeError):
             return False
 
-    def save(self) -> bool:
+    def save(self, last: bool = False) -> bool:
         """El número de vida, en el disco. False si no cabe: se intenta otra vez con cada marca. Si ya hay otra vida
-        después de esta (el gate que toma el relevo del guardián), solo se añade su adiós."""
+        después de esta (el gate que toma el relevo del guardián), solo se añade su adiós. `last`: lo último de esta
+        vida, que se escribe también con el disco en reposo por un apagado mientras su directorio siga siendo el suyo."""
+        if last and not self._here():
+            self.saved, self.why_not = False, "ENOENT"
+            return False
         out = {"n": self.n, "pid": os.getpid(), "boot": self.boot, "pub": self.pub, "byes": self.byes,
-               "kills": self.kills}
+               "kills": self.kills, "started": self.started, "unsaid": self.unsaid}
         d = read()
         if _int(d.get("n")) and d["n"] > self.n:
             mine = [b for b in self.byes if b["bye"]["n"] == self.n]
             rest = [b for b in d.get("byes") or [] if self._mine(b) and b["bye"]["n"] != self.n]
             out = {**d, "byes": sorted([*rest, *mine], key=lambda b: b["bye"]["n"])[-BYES_MAX:]}
         try:
-            config.write_json(config.state_dir() / STATE, out)
+            config.write_json(config.state_dir() / STATE, out, despite_rest=last)
             self.saved = True
-        except OSError:
-            self.saved = False
+        except OSError as err:
+            self.saved, self.why_not = False, _name(err)
         return self.saved
 
     def _log(self) -> dict:
@@ -192,7 +214,7 @@ class Life:
                 "at": int(now), "until": until_of(why, until, now), "log": self._log(), "st": clean_st(st)}
 
     def farewell(self, why: str, until: float | None = None, st: dict | None = None, now: float | None = None) -> bool:
-        """El adiós de esta vida, firmado y en el disco."""
+        """El adiós de esta vida, firmado y en el disco. Si no llega al disco, queda apuntado (_leave_note)."""
         if why not in WHYS or self._seal is None:
             return False
         with self.lock:
@@ -201,7 +223,17 @@ class Life:
             self.byes = [x for x in self.byes if x["bye"]["n"] != self.n]
             self.byes = [*self.byes, {"bye": b, "sig": sig, "seal": self._seal(canonical({"life": b, "sig": sig}))}]
             self.byes = self.byes[-BYES_MAX:]
-            return self.save()
+            done = self.save(last=True)
+        if done:
+            _drop_note(self.n)
+        else:
+            self.not_said(why, self.why_not)
+        return done
+
+    def not_said(self, why: str | None, err: BaseException | str) -> None:
+        """Esta vida se va sin su adiós en el disco: apuntado para la siguiente y para arx doctor."""
+        _leave_note({"n": self.n, "count": 1, "why": why or "", "at": int(time.time()),
+                     "e": err if isinstance(err, str) else _name(err)})
 
 
 def until_of(why: str, until: float | None = None, now: float | None = None) -> int:
@@ -222,6 +254,74 @@ def _fsync(path) -> None:
         pass
     finally:
         os.close(fd)
+
+
+def _name(err: BaseException) -> str:
+    code = None if isinstance(err, config.NotYet) else errno.errorcode.get(getattr(err, "errno", None) or 0)
+    return code or type(err).__name__
+
+
+def _dev() -> int | None:
+    d = config.existing_state_dir()
+    try:
+        return None if d is None else os.stat(d).st_dev
+    except OSError:
+        return None
+
+
+def _unsaid(d) -> dict:
+    """Los adioses que no llegaron al disco: cuántos, y del último de qué vida, por qué se iba, qué falló y cuándo."""
+    d = d if isinstance(d, dict) else {}
+    num = {k: d[k] if _int(d.get(k)) and d[k] > 0 else 0 for k in ("n", "count", "at")}
+    return {**num, "why": d["why"] if d.get("why") in WHYS else "",
+            "e": d["e"] if isinstance(d.get("e"), str) and re.match(r"[A-Za-z]{1,32}\Z", d["e"]) else ""}
+
+
+def _read_note() -> dict:
+    d = config.run_dir()
+    got = config.read_json(d / UNSAID, {}) if d is not None else {}
+    return got if isinstance(got, dict) else {}
+
+
+def _leave_note(note: dict) -> None:
+    """El adiós que no llegó al disco: al diario y a /run, de donde lo recoge la vida siguiente."""
+    from arx.modules import vitals
+    print(tr("⚠ life: why Arx stops could not be saved on the disk ({e}): the one that comes next will not be able to say "
+             "it", e=note["e"]), flush=True)
+    try:
+        d = config.run_dir()
+        if d is not None:
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            config.write_json(d / UNSAID, note, despite_rest=True)
+    except OSError as err:
+        vitals.counted("life._leave_note", err)
+
+
+def _drop_note(n: int | None = None) -> None:
+    """La nota ya no hace falta: su cuenta está en el disco, o el adiós de esa vida (`n`) llegó después."""
+    d = config.run_dir()
+    if d is None or (n is not None and _read_note().get("n") != n):
+        return
+    with contextlib.suppress(OSError):
+        os.unlink(d / UNSAID)
+
+
+def unsaid(now: float | None = None) -> dict | None:
+    """Para arx doctor: {count, why, e, at} si hace poco un adiós no llegó al disco, o si el Arx de antes acabó sin dejar
+    ninguno (e: «»); None si no."""
+    now = time.time() if now is None else now
+    d = read()
+    got, note = _unsaid(d.get("unsaid")), _unsaid(_read_note())
+    if note["n"] and note["n"] != got["n"]:
+        got = {**note, "count": got["count"] + note["count"]}
+    if got["n"] and now - got["at"] < UNSAID_S:
+        return got
+    n, since = d.get("n"), d.get("started")
+    if _int(n) and n > 1 and _int(since) and now - since < UNSAID_S and \
+            not any(isinstance(b, dict) and isinstance(b.get("bye"), dict) and b["bye"].get("n") == n - 1
+                    for b in d.get("byes") or []):
+        return {"n": n - 1, "count": got["count"], "why": "", "e": "", "at": since}
+    return None
 
 
 def read() -> dict:

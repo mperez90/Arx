@@ -29,6 +29,7 @@ OUTSIDE = {
     ("arx/modules/kdoors.py", "_write", "os.unlink", "DROPIN"): "/etc/modprobe.d",
     ("arx/modules/selfprotect.py", "clear_window_stop", "os.unlink", "p"): "/run/arx",
     ("arx/modules/service.py", "report_unsaid", "os.unlink", "UNSAID"): "/run/arx",
+    ("arx/modules/life.py", "_drop_note", "os.unlink", "d / UNSAID"): "/run/arx",
     ("arx/modules/bpflsm.py", "replace_pin", "os.unlink", "tmp"): "bpffs",
     ("arx/modules/aptchain.py", "apt_download", "shutil.rmtree", "tmp"): "/var/tmp: el directorio propio de _apt",
     ("arx/config.py", "RestSpool._drop.do", "os.unlink", "p"): "/run/arx, y dentro de treeops.remove",

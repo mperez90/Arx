@@ -142,6 +142,70 @@ class OnDisk(OwnDir):
         self.assertIn(me.pub.encode(), raw)
         self.assertNotIn(me._seed.hex(), repr(me.__dict__.get("pub")) + repr(me))
 
+    def test_the_last_one_is_written_with_the_disk_at_rest(self):
+        me = life.local()
+        config.disk_rest(True)
+        self.addCleanup(config.disk_rest, False)
+        self.assertFalse(me.save())
+        self.assertEqual(me.why_not, "EROFS")
+        self.assertTrue(me.farewell("reboot"))
+        self.assertEqual([b["bye"]["why"] for b in life.read()["byes"]], ["reboot"])
+        self.assertIsNone(life.unsaid())
+
+    def test_with_its_directory_gone_it_is_noted_and_the_next_one_counts_it(self):
+        me = life.local()
+        with mock.patch.object(me, "_here", lambda: False):
+            said = quiet_out(me.farewell, "reboot")
+        self.assertFalse(said[0])
+        self.assertIn("ENOENT", said[1])
+        self.assertEqual(life.read()["byes"], [])
+        got = life.unsaid()
+        self.assertEqual((got["count"], got["why"], got["e"]), (1, "reboot", "ENOENT"))
+        self.start_arx()
+        nxt = life.local()
+        self.assertEqual((nxt.unsaid["n"], nxt.unsaid["count"]), (me.n, 1))
+        self.assertEqual(life._read_note(), {})                   # ya está en el disco
+        self.assertEqual(life.unsaid()["count"], 1)
+        with mock.patch.object(config, "write_json", side_effect=OSError(28, "x")):
+            quiet_out(nxt.farewell, "package")
+        self.start_arx()
+        self.assertEqual(life.local().unsaid["count"], 1)         # sin poder dejar ni la nota no se cuenta
+
+    def test_the_ones_that_could_not_be_saved_add_up_and_expire(self):
+        for _ in range(2):
+            me = life.local()
+            with mock.patch.object(me, "_here", lambda: False):
+                quiet_out(me.farewell, "reboot")
+            self.start_arx()
+        life.local()
+        self.assertEqual(life.unsaid()["count"], 2)
+        self.assertIsNone(life.unsaid(time.time() + life.UNSAID_S + 60))
+
+    def test_a_goodbye_that_gets_there_later_takes_the_note_away(self):
+        me = life.local()
+        with mock.patch.object(me, "_here", lambda: False):
+            quiet_out(me.farewell, "reboot")
+        self.assertEqual(life.unsaid()["e"], "ENOENT")
+        self.assertTrue(me.farewell("reboot"))
+        self.assertIsNone(life.unsaid())
+
+    def test_the_one_before_that_left_nothing_is_told(self):
+        self.assertIsNone(life.unsaid())
+        life.local()
+        self.assertIsNone(life.unsaid())                          # la primera no tiene otra antes
+        self.start_arx()
+        life.local().farewell("package")
+        got = life.unsaid()
+        self.assertEqual((got["n"], got["e"]), (1, ""))
+        self.start_arx()
+        life.local()
+        self.assertIsNone(life.unsaid())
+
+    def test_what_the_disk_says_of_them_is_read_with_care(self):
+        for raw in (None, [], {"n": "1"}, {"n": -1, "count": True}, {"n": 1, "e": "a b\n", "why": "raro"}):
+            got = life._unsaid(raw)
+            self.assertEqual((got["count"], got["e"], got["why"]), (0, "", ""))
+
     def test_each_process_has_its_number_and_its_key(self):
         a = life.local()
         self.start_arx()
@@ -885,6 +949,115 @@ class TheGate(gs._Signed):
         self.assertEqual(got.n, me.n + 1)
         self.assertEqual([b["bye"]["why"] for b in got.byes], ["reboot"])
 
+    def protect(self, on):
+        """La autoprotección de la configuración que rige."""
+        p = mock.patch.object(self.k, "protected_now", lambda: on)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def whys(self):
+        return [b["bye"]["why"] for b in life.read()["byes"]]
+
+    def test_the_goodbye_is_on_the_disk_before_the_gate_leaves_its_set(self):
+        """Con lo que hay en un reinicio: el disco en reposo, y los árboles de Arx cerrados al gate en cuanto deja su
+        registro."""
+        self.k.signer.life()
+        self.k.signer.seed(gatesign.NODE)
+        self.k.sec = mock.Mock()
+        config.hold_writes(lambda: self.k.sec is None)
+        self.addCleanup(config.hold_writes, None)
+        config.disk_rest(True)
+        self.addCleanup(config.disk_rest, False)
+        seen = []
+        with mock.patch.object(self.k, "_leave_held", lambda sec, why: seen.append(self.whys())), \
+                mock.patch.object(self.k.signer, "vouched", lambda b, add: b.get("why") == "shutdown"), \
+                mock.patch.object(life, "shutdown_kind", lambda: "reboot"):
+            self.k.leave_secrets()
+            self.assertRaises(config.NotYet, config.write_json, config.state_dir() / life.STATE, {}, despite_rest=True)
+        self.assertEqual(seen, [["reboot"]])
+
+    def test_a_gate_still_without_its_place_notes_it(self):
+        self.k.signer.life()
+        config.hold_writes(lambda: True)
+        self.addCleanup(config.hold_writes, None)
+        self.exits("package")
+        quiet_out(self.k.signer.stop, 0)
+        self.assertEqual(self.whys(), [])
+        self.assertEqual((life.unsaid()["why"], life.unsaid()["e"]), ("package", "NotYet"))
+
+    def test_the_restart_of_protect_on(self):
+        s = self.k.signer
+        self.marks(False, False)
+        self.exits(None)
+        self.protect(False)
+        s.note_held()
+        s.life()
+        self.assertIsNone(s._leaving_why("off"))
+        self.protect(True)
+        self.assertEqual(s._leaving_why("off"), ("restart", None))    # el guardián
+        s.stop(0)
+        self.assertEqual(self.whys(), ["restart"])                    # y el gate
+
+    def test_only_the_gate_that_saw_it_go_on_and_for_a_while(self):
+        s = self.k.signer
+        self.marks(False, False)
+        self.exits(None)
+        self.protect(True)
+        s.note_held()                                                 # arrancó con ella
+        self.assertIsNone(s._leaving_why("off"))
+        self.protect(False)
+        s.note_held()
+        self.protect(True)
+        s.see_protection()
+        s._on_at -= gatesign.ON_RESTART_S + 1
+        self.assertIsNone(s._leaving_why("off"))
+        s.life()
+        s.stop(0)
+        self.assertEqual(self.whys(), [])
+
+    def test_the_restart_of_service_install(self):
+        """arx service install, service restart y update reinician con la protección apagada o con una ventana."""
+        for why in ("off", "window"):
+            with self.subTest(why):
+                self.k.unlocked_until = float(int(time.time()) + 300) if why == "window" else 0.0
+                s = gatesign.Signer(self.k)
+                self.addCleanup(s.close)
+                s.life()
+                with mock.patch.object(self.k, "protected_now", lambda: why == "window"):
+                    s.stop(0)
+                self.assertEqual(self.whys()[-1], why)
+
+    def test_the_restart_of_an_upgrade(self):
+        s = self.k.signer
+        s.life()
+        with mock.patch.object(self.k, "_exit_reason", lambda: None), \
+                mock.patch.object(selfprotect, "package_transaction", lambda *a, **k: None):
+            self.k.package_stop_until = time.monotonic() + 60         # anunciada, y la transacción ya acabó
+            s.stop(0)
+        self.assertEqual(self.whys(), ["package"])
+
+    def test_the_restart_of_the_guardian_for_its_memory(self):
+        self.marks(False, False)
+        s = self.k.signer
+        with mock.patch.object(s, "vouched", lambda b, add: b.get("why") == "memory"):
+            self.assertEqual(s._leaving_why("memory"), ("memory", None))
+        with mock.patch.object(s, "vouched", lambda b, add: False):
+            self.assertIsNone(s._leaving_why("memory"))
+
+    def test_the_restart_of_the_gate_for_its_configuration(self):
+        for accounts, want in (({}, []), ({"mperez": {}}, ["restart"])):
+            s = gatesign.Signer(self.k)
+            self.addCleanup(s.close)
+            s.life()
+            with mock.patch.object(self.k, "_exit_reason", lambda: None), \
+                    mock.patch.object(s, "_upgrade_stop", lambda k: False), \
+                    mock.patch.object(s, "vouched", lambda b, add: False), \
+                    mock.patch.object(self.k, "accts", {"accounts": accounts}):
+                s.stop(0, own=True)
+                self.assertEqual(self.whys(), want)
+                s.stop(0)                                             # ya dicho: no se repite
+                self.assertEqual(self.whys(), want)
+
     def test_a_gate_that_ends_without_an_accepted_reason_leaves_no_goodbye(self):
         me = self.k.signer.life()
         with mock.patch.object(self.k.signer, "vouched", lambda b, add: False), \
@@ -966,6 +1139,13 @@ class ForThePerson(OwnDir):
         self.heard()
         self.assertEqual(check(), doctor.WARN)                    # sin canal
         self.heard(alerts=True)
+        self.assertEqual(check(), doctor.OK)
+        me = life.local()
+        with mock.patch.object(me, "_here", lambda: False):
+            quiet_out(me.farewell, "reboot")
+        self.assertEqual(check(), doctor.WARN)                    # un adiós que no llegó al disco
+        self.assertIn("ENOENT", doctor.check_life({})["detail"])
+        me.farewell("reboot")
         self.assertEqual(check(), doctor.OK)
         self.heard(alerts=True, at=time.time() - 9000)
         self.assertEqual(check(), doctor.WARN)

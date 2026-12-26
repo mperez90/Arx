@@ -16368,6 +16368,18 @@ ES = {
         'el relevo de la red todavía no ha oído a este servidor ({e})',
     'check that this server can reach the internet over https; Arx retries by itself':
         'comprueba que este servidor sale a internet por https; Arx lo reintenta solo',
+    'Arx stopped for {why} and could not save it on the disk ({e}, {a}; {n} so far): outside it looks like a stop without '
+    'notice':
+        'Arx paró por {why} y no pudo guardarlo en el disco ({e}, {a}; {n} hasta ahora): desde fuera parece una parada sin '
+        'anunciar',
+    'check the disk where Arx keeps its state:  df -h /var/lib/arx':
+        'mira el disco donde Arx guarda su estado:  df -h /var/lib/arx',
+    'the Arx before this one ended without saying why (this one started {a})':
+        'el Arx anterior acabó sin decir por qué (este arrancó el {a})',
+    'if it was not a power cut or a stop you know about, look at it:  journalctl -u arx -u arx-gate':
+        'si no fue un corte de luz ni una parada que conozcas, míralo:  journalctl -u arx -u arx-gate',
+    '⚠ life: why Arx stops could not be saved on the disk ({e}): the one that comes next will not be able to say it':
+        '⚠ vida: por qué se para Arx no se pudo guardar en el disco ({e}): el que venga después no podrá decirlo',
     'the network relay follows this server, but it has no way to tell you if it goes silent':
         'el relevo de la red sigue a este servidor, pero no tiene por dónde avisarte si calla',
     'sudo arx witness alerts <https URL> | telegram':

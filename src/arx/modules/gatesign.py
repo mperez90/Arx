@@ -75,6 +75,7 @@ STARTED_TOL_S = 2.0          # a heartbeat's process start, against the one the 
 STOP_OK_S = 10.0             # the gate trusts a ControlPID it asked systemd about for this long
 TIMEOUT_S = 3.0
 SAY_S = 2.0            # el guardián que se va no espera más al gate
+ON_RESTART_S = 600     # `arx protect on` reinicia Arx al ponerla: hasta cuándo, desde que se puso, se le espera
 LEFT_S = 120           # dijo que se iba y sigue: la parada no llegó a ser
 REPLY_MAX = 4 << 20          # a sealed answer (a heartbeat's signature, a batch of seals) fits in this
 SEEN_CTX = "arx-witness-seen-v1"
@@ -439,6 +440,10 @@ class Signer:
         self._life = None                                  # la llave de vida de este gate (life.Life), solo en memoria
         # por qué dijo el guardián que se iba, si el gate lo avala: {id del guardián, why, until, at}
         self._left: dict | None = None
+        # con la autoprotección apagada arrancó este gate (note_held), y desde cuándo la ve puesta (see_protection)
+        self.began_off = False
+        self._on_at: float | None = None
+        self._said = False                                 # su adiós ya está en el disco
         _SIGNER[0] = self
         from arx.modules import logchain
         logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
@@ -697,6 +702,7 @@ class Signer:
         """The gate starts: what is already there is now the gate's (its public halves recorded, nothing created). From
         here, after its first turn, the gate knows whether it waits for a set (waiting_for_set)."""
         self.starting = False
+        self.began_off = self._protected() is False
         for name in (WITNESS, NODE, X25519):
             if os.path.exists(config.state_dir() / FILES[name]):
                 try:
@@ -759,9 +765,10 @@ class Signer:
         return any(self._grant_ok(req, pid, use) is not None for use in uses)
 
     # the answers
-    def stop(self, wait: float = STOP_DRAIN_S) -> bool:
+    def stop(self, wait: float = STOP_DRAIN_S, own: bool = False) -> bool:
         """El gate se va: desde aquí contesta «leaving» (quien pide espera al gate siguiente) y espera, hasta `wait`, a
-        que acaben las que está contestando. True si acabaron."""
+        que acaben las que está contestando. True si acabaron. `own`: es él quien vuelve a arrancar, por un cambio de su
+        configuración."""
         import time as _time
         deadline = _time.monotonic() + max(0.0, wait)
         with self._flight:
@@ -769,7 +776,7 @@ class Signer:
             while self._busy and _time.monotonic() < deadline:
                 self._flight.wait(max(0.0, deadline - _time.monotonic()))
             done = self._busy == 0
-        self._farewell()
+        self._farewell(own)
         return done
 
     # la llave de vida (life.py)
@@ -780,6 +787,30 @@ class Signer:
             if self._life is None:
                 self._life = life.Life(lambda b: ed25519.sign(self.seed(NODE), b).hex(), lambda: self.pub(NODE))
             return self._life
+
+    def _protected(self) -> bool | None:
+        ask = getattr(self.keeper, "protected_now", None)
+        return bool(ask()) if callable(ask) else None
+
+    def see_protection(self) -> None:
+        """Cada vuelta del gate: desde cuándo ve puesta la autoprotección, si arrancó sin ella."""
+        if not self.began_off:
+            return
+        if not self._protected():
+            self._on_at = None
+        elif self._on_at is None:
+            self._on_at = time.monotonic()
+
+    def _just_on(self) -> bool:
+        """¿Se acaba de poner la autoprotección con este gate en marcha? `arx protect on` lo reinicia entonces, y al
+        guardián, para que arranquen con ella: hasta ese reinicio la parada de este gate sigue siendo la de uno sin
+        autoprotección. Lo sabe el gate por sí mismo (cómo arrancó y lo que ve en la configuración que rige)."""
+        self.see_protection()
+        return self._on_at is not None and time.monotonic() - self._on_at < ON_RESTART_S
+
+    def _own_restart(self, k) -> bool:
+        """El gate vuelve a arrancar por la configuración que rige: vale como motivo si la avaló una cuenta."""
+        return bool((getattr(k, "accts", None) or {}).get("accounts"))
 
     def _life_st(self) -> dict:
         from arx.modules import selfprotect
@@ -810,6 +841,8 @@ class Signer:
             return "window", float(k.unlocked_until)
         if said in ("off", "unlocked") and not selfprotect.settings(getattr(k, "cfg", None))["enabled"]:
             return "off", None
+        if said == "off" and self._just_on():
+            return "restart", None
         return None
 
     def _going(self, k) -> bool:
@@ -842,13 +875,13 @@ class Signer:
         left = got or (self._left and (self._left["why"], self._left["until"]))
         return me.mark(ask, self._life_st(), {"why": left[0], "until": left[1]} if left else None)
 
-    def _farewell(self) -> None:
+    def _farewell(self, own: bool = False) -> None:
         """El gate se va: si su salida es una de las aceptadas, el adiós queda firmado en el disco."""
         k = self.keeper
-        if k is None or self._life is None:
+        if k is None or self._life is None or self._said:
             return
+        why = until = None
         try:
-            why = until = None
             left = (self._left or {}).get("why")
             if self.vouched({"why": "shutdown"}, {}):
                 from arx.modules import life
@@ -859,11 +892,16 @@ class Signer:
                 why = k._exit_reason()
                 if why == "window":
                     until = float(k.unlocked_until)
+                elif why is None and self._upgrade_stop(k):
+                    why = "package"          # la que el guardián anunció, aunque su transacción ya haya acabado
+                elif why is None and (self._just_on() or (own and self._own_restart(k))):
+                    why = "restart"
             if why:
-                self._life.farewell(why, until, self._life_st())
+                self._said = self._life.farewell(why, until, self._life_st())
         except Exception as err:  # noqa: BLE001 - irse no espera a esto; sin adiós, el testigo lo dice
             from arx.modules import vitals
             vitals.swallowed("gatesign.Signer._farewell", err)
+            self._life.not_said(why, err)
 
     def answer(self, op: str, req: dict, pid) -> dict:
         with self._flight:

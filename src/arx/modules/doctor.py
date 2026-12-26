@@ -1554,7 +1554,7 @@ def check_life(c: dict) -> dict:
     own = bool(witness.status()["targets"])
     if not st["enabled"]:
         if own:
-            return _check("life", OK, tr("your witness follows this server; the network relay is off"))
+            return _life_unsaid() or _check("life", OK, tr("your witness follows this server; the network relay is off"))
         return _check("life", WARN, tr("nobody outside notices if this server goes silent"),
                       tr("sudo arx config set log.public_anchor true  (or pair a witness: arx witness add)"))
     got = st["life"]
@@ -1567,7 +1567,25 @@ def check_life(c: dict) -> dict:
     if not got.get("alerts") and not own:
         return _check("life", WARN, tr("the network relay follows this server, but it has no way to tell you if it goes "
                                        "silent"), tr("sudo arx witness alerts <https URL> | telegram"))
-    return _check("life", OK, tr("this server is followed from outside, and you are told if it goes silent"))
+    return _life_unsaid() or \
+        _check("life", OK, tr("this server is followed from outside, and you are told if it goes silent"))
+
+
+def _life_unsaid() -> dict | None:
+    """El Arx de antes acabó sin dejar en el disco por qué: quien sigue a este servidor lo verá como una parada sin
+    anunciar."""
+    from arx.modules import life
+    got = life.unsaid()
+    if got is None:
+        return None
+    if got["e"]:
+        return _check("life", WARN, tr("Arx stopped for {why} and could not save it on the disk ({e}, {a}; {n} so far): "
+                                       "outside it looks like a stop without notice", why=life.why_words(got["why"] or "stop"),
+                                       e=got["e"], a=life.clock(got["at"]), n=got["count"]),
+                      tr("check the disk where Arx keeps its state:  df -h /var/lib/arx"))
+    return _check("life", WARN, tr("the Arx before this one ended without saying why (this one started {a})",
+                                   a=life.clock(got["at"])),
+                  tr("if it was not a power cut or a stop you know about, look at it:  journalctl -u arx -u arx-gate"))
 
 
 def check_blocks(c: dict) -> dict:
