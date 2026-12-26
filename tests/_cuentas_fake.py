@@ -20,7 +20,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx import accounts, config, ed25519, obstime, sshsig, totp  # noqa: E402
-from arx.modules import selfprotect  # noqa: E402
+from arx.modules import bpflsm, gate, selfprotect  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 KEY = "una frase larga de verdad"
@@ -137,11 +137,16 @@ class _Gate(unittest.TestCase):
         prepared = mock.patch.dict(selfprotect._PREPARED, {}, clear=True)
         prepared.start()
         self.addCleanup(prepared.stop)
-        for p in (mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
+        # ni lo que haya fijado en el bpffs de esta máquina (otra prueba como root, un Arx instalado)
+        for p in (mock.patch.object(bpflsm, "PIN_ROOT", os.path.join(self.tmp, "bpf")),
+                  mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
                   mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text)),
                   mock.patch.object(accounts, "_now", lambda: self.now + self.wall),
                   mock.patch.object(obstime, "_readings", lambda: (self.now + self.wall, self.now - born, "arranque")),
                   mock.patch.object(selfprotect, "ask_gate", self.ask),
+                  # el Arx instalado en esta máquina no cuenta: con él, el gate de la prueba, que no es el proceso del
+                  # gate (config.set_in_force), se preguntaría a sí mismo
+                  mock.patch.object(gate, "UNIT_PATH", os.path.join(self.tmp, "arx-gate.service")),
                   # un gate que no contesta aquí es uno parado por la prueba: la orden no espera a que vuelva
                   mock.patch.object(accounts, "ANNOUNCE_WAIT_S", 0.0),
                   mock.patch.object(selfprotect, "_procs_of",
@@ -187,7 +192,8 @@ class _Gate(unittest.TestCase):
             b.close()
 
     def _serve(self, b, pid):
-        with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
             self.k._handle(b)
 
     def day(self, ago=0):

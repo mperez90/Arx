@@ -386,7 +386,8 @@ def rule_handles(present: str, pred) -> list[tuple[str, str, str]]:
 def unified_cgroups(root: str = "/sys/fs/cgroup") -> bool:
     """¿Jerarquía cgroup v2 unificada con systemd? En un sistema híbrido (cgroup v1, p. ej. Ubuntu 20.04 con un núcleo
     HWE) todos los sockets están en la raíz de v2 y `socket cgroupv2 level 2` no casa: la regla no registraría nada."""
-    return os.path.exists(os.path.join(root, "cgroup.controllers")) and os.path.isdir(os.path.join(root, "system.slice"))
+    from arx.modules import selfprotect
+    return selfprotect.cg_is_unified(root)
 
 
 def _dns_quiet_sync(force: bool = False) -> None:
@@ -503,7 +504,7 @@ def start(wake=None) -> str:
     from arx.modules import cgnames   # 0.1.2 · egreso: de qué servicio es cada cgroup, aunque ya haya terminado
     if got["cgroup"]:
         _quiet(lambda: cgnames.start(_nested), False)
-    threading.Thread(target=_listen, args=(sock,), name="arx-netcover", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(_listen, sock), name="arx-netcover", daemon=True).start()
     from arx.modules import webrce
     web = _quiet(webrce.start, False)   # los scripts que escribe el servidor web (fanotify)
     from arx.modules import weblog   # 0.1.2 · lim-red (L2-3): quién escribe de verdad el registro de acceso

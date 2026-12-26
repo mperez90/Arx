@@ -8,7 +8,7 @@ import re
 import sys
 import time
 
-from arx import config, kinds
+from arx import config, kinds, memo
 from arx.i18n import N_, tr
 from arx.modules import admins, procid, recon, selfnet, vitals
 from arx.redact import printable
@@ -183,6 +183,12 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "action": tr("log and alert (sustained CPU only)"), "reversible": True,
                 "why": tr("CPU alone does not prove mining: a heavy program of yours looks the same. If it is yours: "
                           "arx accept")}
+    if kind == "webshell_file" and (finding.get("target") or {}).get("writer") == "unknown":
+        return {"tier": 0, "action": tr("log and alert: it was not seen who wrote it, so it is not moved"),
+                "reversible": True, "why": tr("the account of the site also uploads its pages")}
+    if kind == "webshell_file" and (finding.get("target") or {}).get("writer") == "other":
+        return {"tier": 0, "action": tr("log and alert: the web server did not write it, so it is not moved"),
+                "reversible": True, "why": tr("a scheduled task or a deployment of that account does the same")}
     if kind == "webshell_file" and finding.get("sev") in ("info", "low"):
         return {"tier": 0, "action": tr("log and alert (new script from the web server)"), "reversible": True,
                 "why": tr("installing a plugin from the panel looks the same: no signature and not in an upload "
@@ -268,7 +274,7 @@ def ssh_ports() -> set[int]:
 
 _LISTEN_RE = re.compile(r"^Listen=(?:\S*:)?(\d{1,5}) \(Stream\)\s*$", re.M)
 _LISTEN_PORT_RE = re.compile(r"(?:^|:)(\d{1,5})$")
-_ssh_socket_cache: dict = {"at": None, "v": frozenset()}
+_ssh_socket_cache = memo.Memo(ttl=10.0, retry=1.0, retry_max=10.0, size=1)   # = SSHD_LISTEN_TTL_S
 
 
 def _ssh_socket_ports_dbus() -> set[int] | None:
@@ -298,16 +304,15 @@ def _ssh_socket_ports() -> set[int]:
     """Revisión S9: con ssh.socket (Ubuntu ≥ 22.10) quien escucha es el PID 1 y el puerto lo dice la unidad de socket
     (`ListenStream=`), que puede no coincidir con sshd_config. Lo que systemd dice que escucha para ssh.socket o
     sshd.socket: por D-Bus (sin procesos) y, si no se puede, con `systemctl show`."""
-    now = time.monotonic()
-    at = _ssh_socket_cache["at"]
-    if at is not None and 0 <= now - at < SSHD_LISTEN_TTL_S:
-        return set(_ssh_socket_cache["v"])
-    ports = _ssh_socket_ports_dbus()
-    if ports is None:
-        out = recon._run(["systemctl", "show", "-p", "Listen", "ssh.socket", "sshd.socket"]) or ""
-        ports = {int(p) for p in _LISTEN_RE.findall(out) if 0 < int(p) < 65536}
-    _ssh_socket_cache.update(at=now, v=frozenset(ports))
-    return ports
+    def ask():
+        ports = _ssh_socket_ports_dbus()
+        if ports is not None:
+            return frozenset(ports)
+        out = recon._run(["systemctl", "show", "-p", "Listen", "ssh.socket", "sshd.socket"])
+        if out is None:
+            return memo.UNKNOWN          # ni D-Bus ni systemctl: nada que recordar, se vuelve a preguntar al poco
+        return frozenset(int(p) for p in _LISTEN_RE.findall(out) if 0 < int(p) < 65536)
+    return set(_ssh_socket_cache.get(None, ask, frozenset()))
 
 
 _SSHD_LISTENER_RE = re.compile(r'\("(sshd|sshd-session)",pid=(\d+),')

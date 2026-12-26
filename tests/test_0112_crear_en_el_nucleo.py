@@ -19,7 +19,8 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 from arx.modules import bpflsm, kshield, piprun, selfprotect, webopen  # noqa: E402
 
-CALLS = {("modules/bpflsm.py", "map_create"), ("modules/bpflsm.py", "prog_load"), ("modules/bpflsm.py", "attach"),
+CALLS = {("modules/bpflsm.py", "map_create"), ("modules/bpflsm.py", "prog_load"), ("modules/bpflsm.py", "_prog_load"),
+         ("modules/bpflsm.py", "attach"),
          ("modules/kshield.py", "_raw_load"), ("modules/kshield.py", "_raw_attach"), ("modules/ownmark.py", "_link"),
          ("modules/sysctlguard.py", "load"), ("modules/sysctlguard.py", "attach")}
 ONLY_OF_ITS_MODULE = {"attach", "_link", "load"}     # nombres de muchos: cuentan solo si se sabe de qué módulo son
@@ -34,12 +35,15 @@ OF_THE_GATE = {
 NOT_BUILDING = {"selfprotect.Keeper._mine"}          # se le pregunta a la clase, sin construirla
 WHERE_THE_GATE_STARTS = {"modules/gate.py", "modules/gaterelay.py"}
 BY_THE_CALLER = {("modules/ownmark.py", "start"), ("modules/ownmark.py", "Grants"), ("modules/smbprobe.py", "_attach"),
-                 ("modules/smbprobe.py", "_hook_ptrace"), ("modules/smbprobe.py", "_hook_task_free")}
+                 ("modules/bpflsm.py", "set_shape_why"),         # pinroot: selfprotect._set_shape_why, dentro
+                 ("modules/smbprobe.py", "_hook_ptrace"), ("modules/smbprobe.py", "_hook_task_free"),
+                 ("modules/bpflsm.py", "Cg2Watch"), ("modules/bpfring.py", "Ring"), ("modules/bpfring.py", "urgent")}
+THROUGH = {("modules/ownmark.py", "start"), ("modules/bpfring.py", "urgent")}     # no crean ellas: lo que llaman
 # las órdenes de bpf(2) que no crean nada; cualquier otra cuenta como creación
 LOOKING = {"BPF_MAP_LOOKUP_ELEM", "BPF_MAP_UPDATE_ELEM", "BPF_MAP_DELETE_ELEM", "BPF_MAP_GET_NEXT_KEY", "BPF_MAP_FREEZE",
            "BPF_OBJ_PIN", "BPF_OBJ_GET", "BPF_OBJ_GET_INFO_BY_FD", "BPF_PROG_GET_NEXT_ID", "BPF_PROG_GET_FD_BY_ID",
            "BPF_MAP_GET_FD_BY_ID", "BPF_LINK_GET_FD_BY_ID", "BPF_PROG_QUERY", "BPF_TASK_FD_QUERY",
-           "BPF_MAP_LOOKUP_AND_DELETE_ELEM", "BPF_PROG_DETACH", "BPF_LINK_DETACH"}
+           "BPF_LINK_GET_NEXT_ID", "BPF_MAP_LOOKUP_AND_DELETE_ELEM", "BPF_PROG_DETACH", "BPF_LINK_DETACH"}
 SYSCALLS = {"_sys", "_bpf", "_elem"}
 # quien conoce el número de bpf(2): por aquí pasa toda petición al núcleo
 NUMBER = {("modules/bpflsm.py", ""), ("modules/bpflsm.py", "_sys"), ("modules/bpflsm.py", "next_id"),
@@ -141,7 +145,7 @@ class WhereItIsCreated(unittest.TestCase):
         makers = {(m.rel, where[0] if where else "") for m in self.modules for where, what, first, _in in m.calls
                   if creates(what, first)}
         built = {what for m in self.modules for _w, what, _f, _i in m.calls}
-        self.assertEqual((CALLS | BY_THE_CALLER) - makers - {("modules/ownmark.py", "start")}, set())
+        self.assertEqual((CALLS | BY_THE_CALLER) - makers - THROUGH, set())
         self.assertEqual(OF_THE_GATE - built, set())
         self.assertEqual({n for m in self.modules for n in m.numbers}, NUMBER)
 
@@ -157,7 +161,7 @@ class WhereItIsCreated(unittest.TestCase):
                      for where, what, _first, inside in m.calls if what == target]
             self.assertTrue(calls, target)
             for top, inside in calls:
-                self.assertTrue(inside or top in BY_THE_CALLER, (target, top))
+                self.assertTrue(inside or top in BY_THE_CALLER | OF_THE_GATE, (target, top))
 
 
 class HowItIsRead(unittest.TestCase):
@@ -220,7 +224,7 @@ class WhatTheGuardianLoads(unittest.TestCase):
 
     def test_who_opens_a_web_log(self):
         with mock.patch.dict(webopen._state, {"mode": None}):
-            self.assertEqual(self.order(webopen), ["[", "map", "map", "prog", "link", "]"])
+            self.assertEqual(self.order(webopen), ["[", "map", "map", "map", "prog", "link", "]"])
 
 
 if __name__ == "__main__":

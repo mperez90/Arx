@@ -14,7 +14,7 @@ from arx import config, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import procsig, vitals
 from arx.modules.response import _base, accounts_lock, blocking, confinement, freezer, intents, netmem, nft, policy, quarantine, tier1
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 
 
 def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
@@ -67,7 +67,9 @@ def _keep_script(path: str, pid=None, root_hint: str | None = None) -> str:
         return tr("its root is unknown (the process already ended outside the host's view): no copy")
     got = safepath.open_in_root(root, path) if root else safepath.open_regular(path)
     if got is None:
-        gone = not os.path.lexists(f"{root}{path}" if root else path)
+        from arx.modules import fusefence
+        gone = fusefence.safe_stat(f"{root}{path}" if root else path, follow=False) is None \
+            and fusefence.last_why() == "missing"
         return tr("the script is already gone: no copy") if gone else tr("not a regular file: no copy")
     fd, _st = got
     try:
@@ -855,6 +857,28 @@ class _CtrFreeze(Actuator):
         return got, rv
 
 
+class _AcctFreeze(Actuator):
+    """Las sesiones abiertas de una cuenta, congeladas (response.actors)."""
+    tool = "acct_freeze"
+
+    def _scopes(self, rv) -> list[str]:
+        return [p for p in rv.get("scopes") or [] if isinstance(p, str) and os.path.isdir(f"{freezer._cgfs()}/{p}")]
+
+    def revert(self, rv):
+        uid, name = rv.get("uid"), str(rv.get("user") or rv.get("uid"))
+        if not isinstance(uid, int) or isinstance(uid, bool):
+            return None
+        live = self._scopes(rv)
+        if not live:
+            return tr("the sessions of account {name} had already ended", name=name)
+        done = [freezer._freeze_scope(p, uid, False) for p in live]
+        return tr("account {name} released: its sessions run again", name=name) if all(done) else None
+
+    def applied(self, b, rv, view=None):
+        held = [p for p in self._scopes(rv) if freezer._cgroup_frozen(p)]
+        return bool(held), {**rv, "scopes": held} if held else rv
+
+
 class _PkgRollback(Actuator):
     tool = "pkg_rollback"
     persistent = True
@@ -1553,7 +1577,7 @@ class _CtrState(Actuator):
 
 REGISTRY = MappingProxyType({a.tool: a for a in (*(_NftElement(t, **_NFT_PROPS.get(t, {})) for t in NFT_TOOLS), _Ufw(),
                                                   _UfwIp(), _UfwLimit(), _NftExfil(), _CpuQuota(), _Sigstop(), _Confine(),
-                                                  _CtrFreeze(), _PkgRollback(), _Usermod(), _UserFreeze(), _Gpasswd(),
+                                                  _CtrFreeze(), _AcctFreeze(), _PkgRollback(), _Usermod(), _UserFreeze(), _Gpasswd(),
                                                   _Linger(), _UnitFreeze(), _UnitStop(), _FileRestore(), _KeyLine(),
                                                   _UnitState(), _PkgRevert(), _GpasswdBack(), _AccountEntry(),
                                                   _PortStop(), _CtrState())})
@@ -1639,7 +1663,8 @@ def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
         return tr("could not move it to quarantine"), None
     if getattr(q, "how", "moved") == "copy":
         return tr("copy kept in quarantine: {q}", q=os.path.basename(q)), None
-    blocking._note_action(finding={"kind": "webshell_file", "target": target})  # el freno cuenta también lo que se mueve
+    # el freno cuenta también lo que se mueve, a cargo de quien lo escribió (el fichero ya no está para preguntárselo)
+    blocking._note_action(finding={"kind": "webshell_file", "target": {**target, "uid": target.get("uid", _st.st_uid)}})
     if getattr(q, "how", "moved") in ("neutralized", "renamed"):
         return quarantine.kept_text(q, path), None
     return tr("script moved to quarantine: {q} (arx restore puts it back)", q=os.path.basename(q)), None
@@ -1841,10 +1866,14 @@ def _throttle(cgroup: str, finding: dict) -> tuple[str, dict | None]:
                   unit=unit), None
     if not _UNIT_NAME_RE.match(unit):
         return tr("the source of the flood is not a unit Arx can limit: observed only"), None
-    try:
-        with open(f"/sys/fs/cgroup/{cgroup}/cpu.max", newline="\n") as f:
-            if not f.read().startswith("max"):  # ya tenía un límite propio (un contenedor con --cpus): no se pisa
-                return tr("{unit} already has its own CPU limit: not touched", unit=unit), None
+    from arx.modules import selfprotect
+    try:   # desde la copia del árbol: un cpu.max tapado no hace pasar la fuente por limitada
+        if not selfprotect._cg_text(f"{selfprotect.CGROUP_ROOT}/{cgroup}/cpu.max").startswith("max"):
+            # ya tenía un límite propio (un contenedor con --cpus): no se pisa
+            return tr("{unit} already has its own CPU limit: not touched", unit=unit), None
+    except selfprotect.NoTree:
+        return tr("the cgroup tree could not be opened ({why}): {unit} is not slowed down",
+                  why=selfprotect.cg_tree_why() or "?", unit=unit), None
     except OSError:
         pass  # sin controlador de CPU aún en ese subárbol: systemd lo activa
     revert = {"tool": "cpuquota", "unit": unit, "cgroup": cgroup}
@@ -1903,8 +1932,7 @@ def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str,
         # de /proc/sys (ReadWritePaths= anidado, como sig_enforce); con una unidad anterior, o si el núcleo lo niega, se
         # dice como propuesta, con la orden.
         try:
-            with open(SYNCOOKIES, "w") as f:
-                f.write("1\n")
+            kernel_set(SYNCOOKIES, 1)
         except OSError as e:
             return tr("could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and "
                       "net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)", e=type(e).__name__), None

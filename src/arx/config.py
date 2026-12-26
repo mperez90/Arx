@@ -426,13 +426,8 @@ def keep_copy(path) -> Path | None:
     path = Path(path)
     aside = path.with_name(f"{path.name}.corrupt-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
     try:
-        with open(path, "rb") as src:
-            fd = os.open(aside, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
-            with os.fdopen(fd, "wb") as dst:
-                for chunk in iter(lambda: src.read(1 << 20), b""):
-                    dst.write(chunk)
-                dst.flush()
-                os.fsync(dst.fileno())
+        if not create_once(aside, path.read_bytes()):
+            return None
     except OSError:
         return None
     _trim_corrupt(path)
@@ -455,8 +450,10 @@ def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
             os.replace(path, aside)
             moved = True
             _fsync_dir(path.parent)
-    except OSError:
-        moved = False
+    except OSError as err:
+        if moved:   # apartado está; tras un corte puede volver a su sitio, y se aparta otra vez
+            from arx.modules import vitals
+            vitals.swallowed("config._recover_corrupt", err)
     if not moved:
         try:   # otro lo apartó o lo reescribió ya: lo de ahora, si es legible
             return _parse_for(path, *_read_bounded(path))
@@ -488,12 +485,7 @@ def _leave_marker(ev: dict) -> None:
     """La CLI no vive para avisar: deja el evento en el directorio de estado; el guardián lo recoge."""
     try:
         sdir = state_dir()
-        name = f"{CORRUPT_MARKER_PREFIX}{int(ev['at'] * 1000)}-{secrets.token_hex(3)}.json"
-        tmp = sdir / f".{name}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(ev, f)
-        os.replace(tmp, sdir / name)
+        write_file(sdir / f"{CORRUPT_MARKER_PREFIX}{int(ev['at'] * 1000)}-{secrets.token_hex(3)}.json", json.dumps(ev))
     except (OSError, SystemExit):
         pass
 
@@ -1332,18 +1324,12 @@ def publish_places(soft: int | None = None) -> bool:
     ref = _places["ref"]
     if d is None or not ref:
         return False
-    tmp = d / f".{PLACES_FILE}.{os.getpid()}.{secrets.token_hex(4)}"
     try:
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"places": ref, "mounts": _places["mounts"], "expected": _places.get("expected") or [],
-                       "root": _root_id(), "soft": soft}, f)
-        os.replace(tmp, d / PLACES_FILE)
+        write_file(d / PLACES_FILE, json.dumps({"places": ref, "mounts": _places["mounts"], "expected": _places.get("expected") or [],
+                                                "root": _root_id(), "soft": soft}))
         return True
     except OSError:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
         return False
 
 
@@ -1444,12 +1430,7 @@ class RestSpool:
                 return False
             try:
                 p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-                             | getattr(os, "O_CLOEXEC", 0), 0o600)
-                try:
-                    os.write(fd, line)
-                finally:
-                    os.close(fd)
+                append_line(p, line)
             except OSError:
                 return False
             self._size[key] = size + len(line)
@@ -1533,18 +1514,12 @@ class RestSpool:
                         for x in items)
 
     def _write(self, p: Path, data: bytes) -> bool:
-        tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}")
         try:
             p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-            os.replace(tmp, p)
+            write_file(p, data)
             self._size[str(p)] = len(data)
             return True
         except OSError:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
             return False
 
     def give_back(self, items: list, cap: bool = False) -> bool:
@@ -1643,7 +1618,7 @@ WRITE_FAILURES_MAX = 64
 WRITE_TELL_AGAIN_S = 3600
 
 
-def _note_soft_failure(path: Path, err: OSError) -> None:
+def _note_soft_failure(path: Path, err: OSError, waits: bool = True) -> None:
     """M5 (revisión): un fallo de escritura que no es «disco lleno» (EIO de un disco que falla, EPERM de un chattr +i)
     también lo ve vitals (`write_failures`), con su antigüedad; se dice al empezar y otra vez cada hora mientras siga, y
     se olvida en cuanto ese fichero se escribe bien."""
@@ -1655,15 +1630,18 @@ def _note_soft_failure(path: Path, err: OSError) -> None:
             if len(_write_failures) >= WRITE_FAILURES_MAX:
                 _write_failures.pop(next(iter(_write_failures)))
             e = _write_failures[key] = {"since": now, "fails": 0, "told": None}
-        e.update(errno=code, last=now, fails=int(e["fails"]) + 1)
+        e.update(errno=code, last=now, fails=int(e["fails"]) + 1, waits=waits)
         tell = e["told"] is None or now - float(e["told"]) >= WRITE_TELL_AGAIN_S
         if tell:
             e["told"] = now
     if tell:
         from arx.i18n import tr
         name = errno.errorcode.get(code or 0, type(err).__name__)
-        print(tr("  ⚠ {path} could not be written ({err}): it waits in memory and is written on the next turn",
-                 path=path.name, err=name), flush=True)
+        if waits:
+            print(tr("  ⚠ {path} could not be written ({err}): it waits in memory and is written on the next turn",
+                     path=path.name, err=name), flush=True)
+        else:
+            print(tr("  ⚠ {path} is not safe on the disk ({err})", path=path.name, err=name), flush=True)
 
 
 def write_failures() -> dict[str, dict]:
@@ -1816,16 +1794,7 @@ def _run_mirror(key: str, raw: bytes, sig: tuple | None) -> bool:
         if used + len(raw) > RUN_OVERLAY_MAX_BYTES:
             return False
         head = json.dumps({"path": key, "sig": list(sig) if sig is not None else None}).encode() + b"\n"
-        tmp = f.with_name(f".{f.name}.{os.getpid()}.{secrets.token_hex(4)}")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(head + raw)
-            os.replace(tmp, f)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
+        write_file(f, head + raw)
     except OSError:
         return False
     return True
@@ -1949,16 +1918,207 @@ def has_overlay(path) -> bool:
 def _fsync_dir(directory: Path) -> None:
     """El nombre nuevo, en disco: tras `os.replace`, sin esto un corte puede devolver el fichero anterior (o ninguno)
     aunque los datos ya estuvieran escritos. POSIX solo garantiza el renombrado con el fsync del directorio; ext4 y XFS
-    lo cumplen así; btrfs registra el renombrado en el fsync del propio fichero y acepta también el del directorio. Donde
-    un sistema de ficheros no lo admita (EINVAL en alguno de red o FUSE) no es un error de Arx."""
+    lo cumplen así; btrfs registra el renombrado en el fsync del propio fichero y acepta también el del directorio. Lanza si
+    no se pudo: quien lo pidió no puede decir que está guardado. Donde un sistema de ficheros no lo admita (EINVAL en alguno
+    de red o FUSE) no es un fallo."""
+    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
     try:
-        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
-    except OSError:
-        return
+        sync_dirfd(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_dirfd(fd: int) -> None:
     try:
         os.fsync(fd)
-    except OSError:
-        pass
+    except OSError as e:
+        if e.errno != errno.EINVAL:
+            raise
+
+
+_secret_lock = threading.Lock()
+
+
+class NotDurable(OSError):
+    """El fichero ya es el nuevo, pero su nombre no se pudo llevar al disco: un corte puede devolver el de antes. Ya está dicho
+    (`note_unwritable`): quien tenga otra cosa que cuadra con lo nuevo sigue adelante; deshacerla la descuadraría."""
+
+
+def write_all(fd: int, data: bytes) -> None:
+    """Todo `data`: `os.write` puede quedarse corto sin lanzar (el disco se llena a mitad), y lo dice la escritura siguiente."""
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def about(err: OSError, path) -> OSError:
+    """El mismo error, con el nombre del fichero que se quería escribir y no el de su temporal: es lo que lee una persona."""
+    err.filename, err.filename2 = str(path), None
+    return err
+
+
+def say_unwritten(path, err: OSError) -> None:
+    """Lo que no quedó seguro en el disco y quien escribe no puede devolver como fallo: lo dice el guardián (vitals)."""
+    if not note_unwritable(path, err):
+        _note_soft_failure(Path(path), err, waits=False)
+
+
+def not_durable(path, err: OSError) -> NotDurable:
+    return NotDurable(err.errno, f"written, but not yet safe on the disk: {os.strerror(err.errno or 0)}", str(path))
+
+
+def _settle_name(path: Path) -> None:
+    """El nombre que se acaba de poner, en el disco. Si no se pudo, `NotDurable`, y lo dice el guardián."""
+    try:
+        _fsync_dir(path.parent)
+    except OSError as e:
+        say_unwritten(path, e)
+        raise not_durable(path, e) from e
+
+
+def _whole_temp(path: Path, data: bytes | str, mode: int) -> Path:
+    """Un temporal junto a `path` con todo `data` ya en el disco. Si algo falla lanza y no queda nada de él."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        try:
+            write_all(fd, data.encode("utf-8") if isinstance(data, str) else data)
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except BaseException as e:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        if isinstance(e, OSError):
+            about(e, path)
+        raise
+    return tmp
+
+
+@contextlib.contextmanager
+def writing(path, mode: int = 0o600):
+    """Como `write_file`, para lo que llega por trozos (una descarga): da el fichero temporal abierto y, al salir del bloque,
+    lo lleva al disco y lo pone en su sitio. Si el bloque lanza, `path` sigue como estaba y del temporal no queda nada."""
+    path = Path(path)
+    tmp = _whole_temp(path, b"", mode)
+    try:
+        with open(tmp, "r+b") as f:
+            yield f
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    _settle_name(path)
+    _note_written(path)
+
+
+def write_file(path, data: bytes | str, mode: int = 0o600) -> None:
+    """Lo que Arx guarda y no es JSON (una firma, una caché, un cursor, una lista para nft), como `write_json`: temporal en el
+    mismo directorio → fsync → rename → fsync del directorio. Nunca hay un instante con medio contenido; si algo falla lanza, y
+    lo de antes sigue entero (con `NotDurable`, el fichero ya es el nuevo)."""
+    path = Path(path)
+    tmp = _whole_temp(path, data, mode)
+    try:
+        os.replace(tmp, path)
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise about(e, path)
+    _settle_name(path)
+    _note_written(path)
+
+
+def create_once(path, data: bytes | str, mode: int = 0o600) -> bool:
+    """Lo que se crea una sola vez (un secreto propio): entero o nada, y sin pisar el que otro proceso acabe de dejar (False:
+    vale el suyo)."""
+    path = Path(path)
+    tmp = _whole_temp(path, data, mode)
+    try:
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return False
+        except OSError as e:
+            if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK):
+                raise about(e, path)
+            if not _first(tmp, path):   # un sistema de ficheros sin enlaces duros
+                return False
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+    _settle_name(path)
+    return True
+
+
+def _first(tmp: Path, path: Path) -> bool:
+    """`tmp` pasa a ser `path` si no hay nada con ese nombre. Mirar y poner, de uno en uno: con el cerrojo del directorio, que en ese
+    sistema de ficheros toman todos los procesos de Arx que crean algo ahí."""
+    fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        if fcntl is not None:
+            _acquire(fd, WRITE_LOCK_WAIT_S, path.name)
+        if os.path.lexists(path):
+            return False
+        os.replace(tmp, path)
+        return True
+    finally:
+        os.close(fd)
+
+
+def secret_once(path, size: int = 32, text: bool = True) -> bytes:
+    """Un secreto propio de este host: se crea una vez (0600) y no sale de él. En hexadecimal si `text`, o en bruto. Si lo que
+    hay no lo tiene entero, no hay nada que salvar: con medio secreto no se firma ni se cifra. Se aparta, se dice
+    (`state_corrupt`) y se crea otro. Lanza el OSError si no se pudo leer o dejar en el disco."""
+    path = Path(path)
+    with _secret_lock:
+        for _ in range(3):
+            try:
+                with open(path, "rb") as f:
+                    st, raw = os.fstat(f.fileno()), f.read(4096)
+            except FileNotFoundError:
+                fresh = secrets.token_bytes(size)
+                if create_once(path, fresh.hex() + "\n" if text else fresh):
+                    return fresh
+                continue                       # otro proceso lo creó a la vez: vale el suyo
+            try:
+                got = bytes.fromhex(raw.decode("ascii").strip()) if text else raw
+            except ValueError:
+                got = b""
+            if len(got) == size:
+                return got
+            now = os.stat(path)
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                continue                       # otro proceso lo cambió entre medias
+            aside = path.with_name(f"{path.name}.corrupt-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+            os.replace(path, aside)
+            _trim_corrupt(path)
+            ev = {"path": str(path), "aside": str(aside), "size": len(raw), "restored": False, "at": time.time(), "fail_closed": False}
+            _note_corrupt(ev)
+            if not _degrade[0]:
+                _leave_marker(ev)
+    raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN), str(path))
+
+
+def append_line(path, line: bytes | str, mode: int = 0o600, sync: bool = False) -> None:
+    """Una línea más (o varias) en un registro, enteras: si no caben, el fichero vuelve a lo que medía (media línea se comería la
+    siguiente) y lanza. Con `sync`, además quedan en el disco antes de volver."""
+    raw = (line.encode("utf-8", "backslashreplace") if isinstance(line, str) else line).rstrip(b"\n") + b"\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), mode)
+    try:
+        size, done = os.fstat(fd).st_size, 0
+        try:
+            while done < len(raw):
+                done += os.write(fd, raw[done:])
+            if sync:
+                os.fsync(fd)
+        except OSError:
+            if done and os.fstat(fd).st_size == size + done:   # si otro escribió detrás, no se le quita lo suyo
+                os.ftruncate(fd, size)
+            raise
     finally:
         os.close(fd)
 
@@ -1993,11 +2153,17 @@ def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False)
     if isinstance(data, dict) and IN_FORCE_MARK in data:
         raise InForceNotSavable(f"config.write_json: {path.name}: this is the configuration in force (load_config); "
                                 "edit what is on disk instead (load_config_disk)")
+    unsafe = None
     with _write_lock(str(path)):
         with (rest_exempt() if despite_rest else contextlib.nullcontext()):
-            ok, wrote = _write_json_locked(path, data, soft, despite_rest)
+            try:
+                ok, wrote = _write_json_locked(path, data, soft, despite_rest)
+            except NotDurable as e:   # el fichero ya es otro: quien lo vigila lo tiene que saber, aunque no se dé por guardado
+                ok, wrote, unsafe = False, True, e
     if wrote:
         _notify_written(path)
+    if unsafe is not None:
+        raise unsafe
     return ok
 
 
@@ -2093,7 +2259,6 @@ def serialized(data) -> bytes:
 
 def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False) -> tuple[bool, bool]:
     """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora)."""
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
     # estado escrito en cada barrido); sin ella, el de C en todas las versiones. `jq .` lo lee igual
     raw = serialized(data)
@@ -2112,12 +2277,8 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
             _forget_overlay(key)
         return True, False
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        tmp = _whole_temp(path, raw, 0o600)
         try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
             first = False
             if path.name in BACKUP_NAMES:
                 # 0.1.2 (verificación, accounts.json): la primera escritura también deja copia (tras `account init`
@@ -2141,11 +2302,25 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
             _note_soft_failure(path, e)
             return False, False
         raise
-    _fsync_dir(path.parent)
     if first:
         _copy_backup(path)
     if path.name == "accounts.json":
         _remember_accounts(data)
+    try:
+        _fsync_dir(path.parent)
+    except OSError as e:
+        # no se da por guardado ni por escrito: se vuelve a escribir entero la vez siguiente, aunque sea lo mismo
+        _last_written.pop(key, None)
+        if path.name in ANNOUNCED_NAMES:
+            _written_raw[key] = (raw, time.monotonic())
+        waits = soft and _degrade[0]
+        if waits:
+            _remember_unwritten(key, raw, path)
+        if not note_unwritable(path, e):
+            _note_soft_failure(path, e, waits=bool(waits))
+        if waits:
+            return False, True
+        raise not_durable(key, e) from e
     _note_written(path)
     if _overlay:
         _forget_overlay(key)
@@ -2510,6 +2685,15 @@ def config_after_places(load=None, fallback=None):
 CREDENTIAL_KEYS = ("auth_word", "accounts_since")
 
 
+_config_before: dict = {"v": None}   # config.json justo antes de la última escritura de este proceso
+
+
+def config_before() -> dict | None:
+    """config.json tal como estaba justo antes de que este proceso lo escribiera la última vez (save_config)."""
+    v = _config_before["v"]
+    return dict(v) if isinstance(v, dict) else None
+
+
 def save_config(d: dict) -> None:
     """Tras cambiar algo que da o quita acceso, se escribe dos veces: así el `.bak` ya es la versión nueva, y un
     fichero dañado justo después no devuelve la palabra o el modo de antes (revisión G2)."""
@@ -2523,6 +2707,7 @@ def save_config(d: dict) -> None:
         return not selfprotect.config_suspicious(read_json(path, {}), d)
     with write_lock_or("config", hardens):   # escribir y anunciarlo al gate (el observador de write_json), en orden
         before = read_json(path, {}) if path.exists() else {}
+        _config_before["v"] = before if isinstance(before, dict) else {}   # para anunciar qué cambió en las listas
         write_json(path, d)
         if any((before or {}).get(k) != d.get(k) for k in CREDENTIAL_KEYS):
             _copy_backup(path)
@@ -2530,24 +2715,11 @@ def save_config(d: dict) -> None:
 
 def _copy_backup(path: Path) -> None:
     """El `.bak` como copia aparte (no un enlace al mismo inodo: una edición en el sitio dañaría los dos)."""
+    bak = Path(path).with_name(Path(path).name + ".bak")
     try:
-        raw = Path(path).read_bytes()
-        bak = Path(path).with_name(Path(path).name + ".bak")
-        tmp = bak.with_name(f".{bak.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, bak)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
-        _fsync_dir(bak.parent)
-    except OSError:
-        pass
+        write_file(bak, Path(path).read_bytes())
+    except OSError as e:
+        say_unwritten(bak, e)
 
 
 def load_secrets() -> dict:
@@ -2661,8 +2833,16 @@ def verify_word(word: str, stored: dict) -> bool:
 
 # ── claves de API ─────────────────────────────────────────────────────────────
 def get_api_key(provider: str) -> str | None:
+    """La llave del proveedor: la del entorno, o la de secrets.json si es la que avaló una cuenta (si no, ninguna)."""
     env = os.environ.get(f"ARX_{provider.upper()}_API_KEY")
-    return env if env else load_secrets().get(provider)
+    if env:
+        return env
+    v = load_secrets().get(provider)
+    if isinstance(v, str) and v:
+        from arx.modules import selfprotect
+        if not selfprotect.dest_secret_ok(f"ai.{provider}", v):
+            return None
+    return v
 
 
 def redact(key: str | None) -> str:

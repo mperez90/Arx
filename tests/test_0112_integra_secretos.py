@@ -312,6 +312,7 @@ class TheCheckWithoutAStateLooksAtWhatWasThere(unittest.TestCase):
         k._auth_recheck = {}
         k._auth_recheck_at = 0.0
         k.auth_seal, k.sec, k.started = "unavailable", None, 0.0
+        k._state_was_here = False
         k.state_lock = threading.RLock()
         k._after_waiting = lambda verdict, d, now: None
         for before, want in ((True, "gone"), (False, "empty")):
@@ -396,7 +397,7 @@ class TheGateLoopAndTheTPM(unittest.TestCase):
         antes del primer ready_tick (su keeper.sync puede esperar al TPM)."""
         import inspect
         from arx.modules import gate
-        src = inspect.getsource(gate.run_service)
+        src = inspect.getsource(gate._run_service)
         body = src[src.index("def ready_tick"):]
         budget = body.index("tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)")
         first = body.index("\n        ready_tick()\n")

@@ -28,6 +28,7 @@ API compartida: available(), seal(name, data[, pcrs]), unseal(name, blob). Solo 
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -64,9 +65,50 @@ def _mark_busy() -> None:
     _busy["until"] = _time.monotonic() + BUSY_TTL_S
 
 
+# gate-vuelve (5): desde cuándo espera este proceso al TPM (un comando en curso, o abriendo el dispositivo): el gate no
+# cuenta ese tiempo en su plazo de READY (un TPM lento tarda segundos por comando) y se lo dice a systemd
+_waits: dict = {"n": 0, "since": None}
+_waits_lock = threading.Lock()
+
+
+def _wait_begin() -> None:
+    import time as _time
+    with _waits_lock:
+        if _waits["n"] == 0:
+            _waits["since"] = _time.monotonic()
+        _waits["n"] += 1
+
+
+def _wait_end() -> None:
+    with _waits_lock:
+        _waits["n"] = max(0, _waits["n"] - 1)
+        if _waits["n"] == 0:
+            _waits["since"] = None
+
+
+def waiting_since() -> float | None:
+    """Desde cuándo (reloj monotónico) este proceso espera al TPM; None si no lo espera."""
+    return _waits["since"]
+
+
+@contextlib.contextmanager
+def waiting():
+    _wait_begin()
+    try:
+        yield
+    finally:
+        _wait_end()
+
+
 class SealUnavailable(ValueError):
     """Cuarta revisión de L3 (A1): el TPM no pudo AHORA (ocupado, en autoprueba, sin memoria, sin respuesta, el
     dispositivo no está): hay que reintentar; nada se da por perdido ni se rota."""
+    expected = True        # una situación conocida, que se reintenta y se dice: no un error del código (vitals)
+
+
+class SealDenied(SealUnavailable):
+    """Lab de pinroot: el núcleo niega a este proceso leer el valor de autorización (tpm-auth.key lo guarda un conjunto
+    que no es suyo: el de un gate que se fue sin pasarlo). No es el TPM: no se da por ocupado, y se dice así."""
 
 
 class SealGone(ValueError):
@@ -118,6 +160,8 @@ def seal(name: str, data: bytes, pcrs: str | None = None, require_tpm: bool = Fa
             raise SealUnavailable("the TPM did not answer a moment ago: it is asked again shortly")
         try:
             return _seal_tpm(name, bytes(data), [int(x) for x in pcrs.split("+")] if pcrs else [])
+        except SealDenied:
+            raise                # el núcleo, no el TPM: ni ocupado ni otro mensaje
         except (OSError, TPMError, ValueError) as e:
             if not isinstance(e, TPMError) or not e.definitive:
                 _mark_busy()
@@ -154,7 +198,7 @@ def unseal(name: str, blob: bytes, auth: bytes | None = None) -> bytes:
         raise SealUnavailable("the TPM did not answer a moment ago: it is asked again shortly")
     try:
         return _unseal_tpm(name, body, auth=auth)
-    except SealGone:
+    except (SealGone, SealDenied):
         raise
     except SealUnavailable:
         _mark_busy()
@@ -399,26 +443,34 @@ class _Tpm:
         import errno
         import time as _time
         delay, waited = RETRY_FIRST_S, 0.0
-        while True:
-            try:
-                self.fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
-                return self
-            except OSError as e:   # A1: /dev/tpm0 es exclusivo: ocupado un momento no es «no hay TPM»
-                if e.errno != errno.EBUSY or waited >= retry_budget():
-                    raise
-            _time.sleep(delay)
-            waited += delay
-            delay = min(delay * 2, 1.0)
+        _wait_begin()
+        try:
+            while True:
+                try:
+                    self.fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+                    return self
+                except OSError as e:   # A1: /dev/tpm0 es exclusivo: ocupado un momento no es «no hay TPM»
+                    if e.errno != errno.EBUSY or waited >= retry_budget():
+                        raise
+                _time.sleep(delay)
+                waited += delay
+                delay = min(delay * 2, 1.0)
+        except BaseException:
+            _wait_end()
+            raise
 
     def __exit__(self, *exc):
-        for h in reversed(self.loaded):
-            try:
-                self.flush(h)
-            except (OSError, TPMError):
-                pass
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
+        try:
+            for h in reversed(self.loaded):
+                try:
+                    self.flush(h)
+                except (OSError, TPMError):
+                    pass
+            if self.fd >= 0:
+                os.close(self.fd)
+                self.fd = -1
+        finally:
+            _wait_end()
 
     def _raw(self, cmd: bytes) -> bytes:
         os.write(self.fd, cmd)
@@ -573,19 +625,11 @@ def _auth_value(create: bool) -> bytes | None:
         if not create:
             return None
     except OSError as e:   # el LSM lo niega (no somos Arx todavía para el gate) o no se puede leer: pasajero
+        if e.errno in (errno.EPERM, errno.EACCES):
+            raise SealDenied(f"the kernel keeps the TPM authorization value for another set ({e})"[:200]) from None
         raise SealUnavailable(f"cannot read the TPM authorization value ({e})"[:200]) from None
-    v = secrets.token_bytes(32)
-    tmp = p.with_name(f".{AUTH_FILE}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(v)
-    try:
-        os.link(tmp, p)        # sin pisar uno que otro proceso acabe de crear
-    except FileExistsError:
-        os.unlink(tmp)
-        return _auth_value(create=False)
-    os.unlink(tmp)
-    return v
+    from arx import config
+    return config.secret_once(p, text=False)   # sin pisar uno que otro proceso acabe de crear
 
 
 def _stream(key: bytes, n: int) -> bytes:
@@ -688,7 +732,7 @@ class NVCounter:
         self._lock = threading.Lock()
 
     def _raw(self, cmd: bytes) -> bytes:
-        with self._lock:
+        with self._lock, waiting():
             fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
             try:
                 os.write(fd, cmd)
@@ -878,14 +922,8 @@ def _state_key(name: str, create: bool) -> tuple[bytes | None, str]:
         return None, "unavailable"
     # U5: una llave nueva nace «sin estrenar» (state_key_commit la pasa a la suya al escribirse el estado); la que
     # sustituye a una que ya no abre (lost), en su sitio: la de antes ya era un rastro
-    dest = p if lost else _new_key_path(name)
-    tmp = dest.with_name(dest.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(blob)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, dest)
+    from arx import config
+    config.write_file(p if lost else _new_key_path(name), blob)
     if not lost:
         _fresh[name] = True
     got = (key, sealed_kind(blob) or "plain")
@@ -995,6 +1033,19 @@ def state_missing(name: str) -> str:
     return "previous" if seen > 0 else "empty"
 
 
+def _state_mac(key: bytes, body: dict, seal_: dict) -> str:
+    return hmac.new(key, _canonical(body) + json.dumps({k: v for k, v in seal_.items() if k != "mac"},
+                                                       sort_keys=True).encode(), hashlib.sha256).hexdigest()
+
+
+def state_signed(name: str, obj) -> bool:
+    """¿Lleva ese estado un sello que casa con su llave, del TPM o en claro sin él? «plain» lo dice state_open también de uno
+    sin sello: para tomar algo que afloja, eso no basta."""
+    seal_ = obj.get("tpm") if isinstance(obj, dict) else None
+    key = _state_key(name, create=False)[0] if isinstance(seal_, dict) else None
+    return key is not None and hmac.compare_digest(str(seal_.get("mac") or ""), _state_mac(key, obj, seal_))
+
+
 def can_verify(name: str) -> bool:
     """¿Hay con qué comprobar un estado sellado con `name` (su llave, del TPM o en claro sin él)? Sin ella, state_open
     da «plain» también a lo que no ha comprobado."""
@@ -1033,9 +1084,7 @@ def state_open(name: str, obj: dict) -> tuple[str, dict]:
     if key is None:
         # un estado sellado con el TPM cuya llave ya no está (el .tpmkey borrado) tampoco se puede comprobar
         return ("key_lost" if kind == "lost" or seal_.get("kind") == "tpm2" else "plain"), body
-    want = hmac.new(key, _canonical(body) + json.dumps({k: v for k, v in seal_.items() if k != "mac"},
-                                                      sort_keys=True).encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(str(seal_.get("mac") or ""), want):
+    if not hmac.compare_digest(str(seal_.get("mac") or ""), _state_mac(key, body, seal_)):
         return "forged", body
     nv = seal_.get("nv")
     if kind == "tpm2" and isinstance(nv, int):

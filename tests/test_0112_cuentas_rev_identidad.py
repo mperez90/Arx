@@ -424,7 +424,7 @@ class _SweepBase(_Base):
                   mock.patch.object(selfprotect, "_comm", lambda pid: self.comm.get(pid)),
                   mock.patch.object(selfprotect, "_kill", self.killed.append),
                   mock.patch.object(selfprotect, "_cgroup_kill", lambda d: self.cgkill.append(d) or True),
-                  mock.patch.object(selfprotect.os, "rmdir", self.removed.append)):
+                  mock.patch.object(selfprotect, "_cg_rmdir", self.removed.append)):
             p.start()
             self.addCleanup(p.stop)
         self.k = selfprotect.Keeper({"protect": {"enabled": True}})
@@ -469,6 +469,19 @@ class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_SweepBase):
         self.unit["arx.service"]["ActiveState"] = "active"      # aunque ya diga «active», es su MainPID
         self.sweep()
         self.assertEqual(self.killed, [])
+
+    def test_a_guardian_systemd_started_while_the_old_one_lives_waits_and_is_not_killed(self):
+        """systemd gave up stopping the guardian (it refused) and started another one: the old one still does the work
+        and the new one, systemd's main process now, waits (standby). It is Arx's: not killed; what is not Arx is."""
+        self.sweep()                                         # el guardián aceptado: 500 (y así queda, vivo)
+        self.f.add(960, 1, argv=GUARD_ARGV, start=90000)
+        self.f.add(961, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.tree["arx.service"]["/cg/arx.service"] += [960, 961]
+        self.unit["arx.service"]["MainPID"] = "960"          # systemd ya nombra al nuevo
+        self.f.main["arx.service"] = 960
+        self.sweep()
+        self.assertNotIn(960, self.killed)
+        self.assertIn(961, self.killed)
 
     def test_a_subcgroup_with_the_guardian_inside_is_not_killed_whole(self):
         self.f.add(779, 4242, exe="/usr/bin/bash", argv=["bash"])

@@ -234,6 +234,7 @@ class WhatIsRead(unittest.TestCase):
         k.table = {struct.pack("<I", OUT): struct.pack("<Q", 2)}
         mg = modguard.ModGuard.__new__(modguard.ModGuard)
         mg.log_fd, mg.denied_fd, mg.seen_denied, mg.bpf_loads = 6, 7, {}, False
+        mg.requests_on = False
         with mock.patch.object(bpflsm, "map_items",
                                lambda fd, ks, vs, limit=0: dict(k.table) if fd == 7 else {}):
             self.assertEqual([(a["pid"], a["n"], a["kind"]) for a in mg.attempts()], [(OUT, 2, "arx_bpf")])
@@ -278,8 +279,8 @@ class ASetOfTheSchemaBefore(unittest.TestCase):
     def adopted(self, schema):
         g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-77", {"occupied": 7, "tries": 8}, {}, False)
         g.schema, done = schema, []
-        with mock.patch.object(g, "mend", lambda links, btf_path=None: done.append(sorted(links))), \
-                mock.patch.object(g, "_new_maps", lambda: None), \
+        with mock.patch.object(g, "_new_maps", lambda: done.append("maps")), \
+                mock.patch.object(g, "mend", lambda links, btf_path=None: done.append(sorted(links))), \
                 mock.patch.object(bpflsm, "map_update", lambda fd, k, v: done.append((fd, struct.unpack("<I", v)[0]))):
             self.assertTrue(g.upgrade_programs())
         return g.schema, done
@@ -287,7 +288,8 @@ class ASetOfTheSchemaBefore(unittest.TestCase):
     def test_it_gets_the_programs_and_the_number(self):
         schema, done = self.adopted(3)
         self.assertEqual(schema, bpflsm.SET_SCHEMA)
-        self.assertEqual(done, [sorted(bpflsm.SEC_LINKS), (7, bpflsm.SET_SCHEMA)])
+        self.assertEqual(done, ["maps", sorted(bpflsm.SEC_LINKS), (7, bpflsm.SET_SCHEMA)],
+                         "los mapas que faltan, antes que los programas que los usan")
 
     def test_one_of_now_is_left_as_it_is(self):
         self.assertEqual(self.adopted(bpflsm.SET_SCHEMA), (bpflsm.SET_SCHEMA, []))

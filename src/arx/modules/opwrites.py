@@ -37,6 +37,8 @@ import stat as statmod
 import threading
 import time
 
+from arx.modules import opener
+
 KEEP_S = 900 + 60       # lo confirmado cuenta lo que dura «recién escrito» (execwatch.FRESH_SCRIPT_S) y un margen
 AUTHORED_MAX = 256       # cada inodo confirmado lleva su marca (un descriptor en el gate) mientras cuenta
 PENDING_MAX = 256
@@ -105,6 +107,21 @@ def _unit_texts(roots=UNIT_DIRS, limit: int = 4096):
                     continue
 
 
+def _real_dir(d: str) -> str | None:
+    """La carpeta de verdad en `d` (sus enlaces, resueltos), o None. Las de los scripts pueden estar en la casa de una
+    cuenta: se resuelven sin entrar en lo que sirva ella (fusefence.safe_open)."""
+    from arx.modules import fusefence
+    fd = fusefence.safe_open(d, getattr(os, "O_PATH", 0) | os.O_DIRECTORY)
+    if fd is None:
+        return None
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}") if hasattr(os, "O_PATH") else os.path.realpath(d)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def script_dirs(now: float | None = None, roots=UNIT_DIRS, always=ALWAYS_DIRS) -> list[str]:
     """Las carpetas donde viven los scripts de los servicios del administrador: la de cada ruta absoluta de sus líneas
     Exec* y su WorkingDirectory (unidades de /etc, /run y /usr/local), y /usr/local/bin y /usr/local/sbin. Sin las del
@@ -116,11 +133,8 @@ def script_dirs(now: float | None = None, roots=UNIT_DIRS, always=ALWAYS_DIRS) -
     seen: set[str] = set()
 
     def add(d: str) -> None:
-        try:
-            real = os.path.realpath(d)
-        except (OSError, ValueError):
-            return
-        if real in seen or len(found) >= DIRS_MAX or _system_path(real) or not os.path.isdir(real):
+        real = _real_dir(d)
+        if real is None or real in seen or len(found) >= DIRS_MAX or _system_path(real):
             return
         seen.add(real)
         found.append(real)
@@ -134,7 +148,7 @@ def script_dirs(now: float | None = None, roots=UNIT_DIRS, always=ALWAYS_DIRS) -
                 if not tok.startswith("/") or "%" in tok or "$" in tok:
                     continue
                 tok = os.path.normpath(tok)
-                add(tok if m.group(1) == "WorkingDirectory" or os.path.isdir(tok) else os.path.dirname(tok))
+                add(tok if m.group(1) == "WorkingDirectory" or _real_dir(tok) else os.path.dirname(tok))
     if roots is UNIT_DIRS:
         _dirs_cache[:] = [now, list(found)]
     return found
@@ -163,102 +177,27 @@ _OPEN_CALLS = {
     "aarch64": {56: ("open", 0, 1, 2)},
     "riscv64": {56: ("open", 0, 1, 2)},
 }
-AT_FDCWD_U32 = 0xFFFFFF9C
 
 
 def _calls() -> dict:
     return _OPEN_CALLS.get(os.uname().machine, {})
 
 
-RUNNING = "running"
-SETTLE_S = 0.004        # = gate.INTENT_SETTLE_S: quien abre aún no duerme en la espera del permiso (otro núcleo)
+SETTLE_S = 0.004        # = opener.SETTLE_S: quien abre aún no duerme en la espera del permiso (otro núcleo)
 
 
-def _syscall(path: str):
-    """[nr, a0…a5] de la llamada en la que duerme el hilo; RUNNING si no duerme en una (aún, o ya no); None si no se
-    puede leer."""
-    try:
-        with open(path, "rb") as f:
-            parts = f.read(512).split()
-    except OSError:
-        return None
-    if len(parts) < 7:
-        return RUNNING
-    try:
-        return [int(parts[0])] + [int(p, 16) for p in parts[1:7]]
-    except ValueError:
-        return None
-
-
-def _mem_string(pid: int, tid: int, addr: int, proc: str) -> str | None:
-    try:
-        fd = os.open(f"{proc}/{pid}/task/{tid}/mem", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-    except OSError:
-        return None
-    try:
-        data = os.pread(fd, 4096, addr)
-    except (OSError, OverflowError, ValueError):
-        return None
-    finally:
-        os.close(fd)
-    end = data.find(b"\0")
-    if end <= 0:
-        return None
-    return os.fsdecode(data[:end])
-
-
-def _resolves_to(pid: int, dirfd: int | None, name: str, key: tuple[int, int], proc: str) -> bool:
-    d32 = None if dirfd is None else dirfd & 0xFFFFFFFF   # el kernel lee el dirfd como int
-    if name.startswith("/") or d32 is None or d32 == AT_FDCWD_U32:
-        start = f"{proc}/{pid}/cwd"
-    elif d32 < 1 << 31:
-        start = f"{proc}/{pid}/fd/{d32}"
-    else:
-        return False
-    # como lo resuelve él: sus enlaces absolutos empiezan en su raíz, no en la de Arx
-    from arx.modules import safepath
-    got = safepath.stat_as(f"{proc}/{pid}/root", name, start)
-    return got is not None and (got[0].st_dev, got[0].st_ino) == key
-
-
-def open_mode(pid: int, key: tuple[int, int], proc: str = "/proc", calls: dict | None = None,
-              settle_s: float = SETTLE_S) -> str | None:
-    """mode_of de la apertura que el proceso, retenido, está pidiendo sobre ese inodo; None si no se puede saber con
-    exactitud (ningún hilo, o más de uno, abriendo ese
-    mismo inodo, o una llamada que no nombra una ruta)."""
+def open_mode(pid: int, proc: str = "/proc", calls: dict | None = None, settle_s: float = SETTLE_S) -> str | None:
+    """mode_of de la apertura que el proceso, retenido, está pidiendo, por la llamada del hilo que espera al gate
+    (opener.waiting); None si no se puede saber con exactitud (varios hilos que esperan y piden cosas distintas, o una
+    llamada que no dice sus flags)."""
     calls = _calls() if calls is None else calls
-    if not calls:
-        return None
-    deadline = time.monotonic() + settle_s
-    while True:
-        modes, running = _open_modes(pid, key, proc, calls)
-        if modes or not running or time.monotonic() >= deadline:
-            return modes[0] if modes is not None and len(modes) == 1 else None
-        time.sleep(0.0002)
-
-
-def _open_modes(pid: int, key: tuple[int, int], proc: str, calls: dict) -> tuple[list[str] | None, bool]:
-    """(los modos de los hilos que abren ese inodo, ¿algún hilo aún no duerme en su llamada?)."""
-    try:
-        tids = os.listdir(f"{proc}/{pid}/task")
-    except OSError:
-        return None, False
-    if len(tids) > 64:
-        return None, False
-    modes, running = [], False
-    for tid in tids:
-        sc = _syscall(f"{proc}/{pid}/task/{tid}/syscall")
-        if sc is RUNNING:
-            running = True
-            continue
-        if sc is None or sc[0] not in calls:
-            continue
-        kind, dir_i, path_i, flags_i = calls[sc[0]]
-        name = _mem_string(pid, int(tid), sc[1 + path_i], proc)
-        if not name or not _resolves_to(pid, sc[1 + dir_i] if dir_i is not None else None, name, key, proc):
-            continue
-        modes.append(mode_of(kind, sc[1 + flags_i] if flags_i is not None else 0))
-    return modes, running
+    modes = set()
+    for call in opener.waiting(pid, proc, settle_s) or ():
+        if call[0] not in calls:
+            return None
+        kind, _dir_i, _path_i, flags_i = calls[call[0]]
+        modes.add(mode_of(kind, call[1 + flags_i] if flags_i is not None else 0))
+    return modes.pop() if len(modes) == 1 else None
 
 
 def mode_of(kind: str, flags: int) -> str:
@@ -292,7 +231,7 @@ def plainly_reading(pid: int, proc: str = "/proc", calls: dict | None = None) ->
     """El hilo principal está en una apertura solo para leer: no queda nada pendiente (lo que solo puede evitar que algo
     cuente, nunca hacer que cuente), sin leer más."""
     calls = _calls() if calls is None else calls
-    sc = _syscall(f"{proc}/{pid}/syscall")
+    sc = opener.syscall(f"{proc}/{pid}/syscall")
     if not isinstance(sc, list) or sc[0] not in calls:
         return False
     kind, _dir_i, _path_i, flags_i = calls[sc[0]]
@@ -385,7 +324,8 @@ class Tracker:
         """Las abiertas ahora, por su reloj desde el arranque (b_since, b_until) si lo traen."""
         ws = list(getattr(self.keeper, "windows", None) or []) if self.keeper is not None else []
         nb = boot_now()
-        return [w for w in ws if isinstance(w, dict) and (
+        # 0.1.3: a work window of an operator says who did it; what it writes is looked at and stopped as always
+        return [w for w in ws if isinstance(w, dict) and w.get("kind") != "work" and (
             w["b_since"] <= nb < w["b_until"] if isinstance(w.get("b_until"), (int, float))
             and isinstance(w.get("b_since"), (int, float)) else w.get("since", 0) <= now < w.get("until", 0))]
 
@@ -394,6 +334,10 @@ class Tracker:
 
     def active(self) -> bool:
         return bool(self.marked or self.inode_fds)
+
+    def due(self) -> bool:
+        """¿Tiene `sync` algo que hacer? Con una ventana abierta, o con marcas o contenidos que ya pueden caducar."""
+        return bool(self.marked or self.pending or self.authored or self.windows(time.time()))
 
     def recent(self) -> bool:
         """Con marcas, o quitadas hace nada: un evento puede venir de ellas."""
@@ -405,16 +349,18 @@ class Tracker:
         confirmado caduca a los KEEP_S."""
         now = time.time() if now is None else now
         open_now = bool(self.windows(now))
-        dirs = script_dirs() if open_now else []   # fuera del cerrojo: lee las unidades
+        # fuera del cerrojo (el bucle del gate lo espera): lee las unidades y abre las carpetas
+        dirs = script_dirs() if open_now else []
+        held = self._opened([d for d in dirs if d not in self.marked] if open_now else list(self.marked))
         self.not_session = {}   # una ventana nueva (o cerrada): nadie queda descartado de antes
         with self.lock:
             if open_now:
-                for d in dirs:
-                    if d not in self.marked and self._mark_dir(FAN_MARK_ADD, d):
+                for d, fd in held:
+                    if d not in self.marked and self._mark_dir(FAN_MARK_ADD, d, fd):
                         self.marked.append(d)
             else:
-                for d in self.marked:
-                    self._mark_dir(FAN_MARK_REMOVE, d)
+                for d, fd in held:
+                    self._mark_dir(FAN_MARK_REMOVE, d, fd)
                 if self.marked:
                     self.unmarked_at = time.monotonic()
                 self.marked = []
@@ -424,19 +370,36 @@ class Tracker:
                 self.authored.pop(key, None)
                 self._unmark_inode(key)
 
-    def _mark_dir(self, how: int, d: str) -> bool:
-        """La ruta, en los bytes del sistema de ficheros. Una que falla, sea por lo que sea, no para las demás: se cuenta
-        y sale en el estado del gate."""
+    def _opened(self, dirs: list[str]) -> list[tuple[str, int]]:
+        """Cada carpeta con su descriptor, sin entrar en lo que sirve el sistema de ficheros de un usuario
+        (fusefence.safe_open). La que no se puede abrir se cuenta y sale en el estado; la que ya no está, no."""
+        from arx.modules import fusefence
+        out = []
+        for d in dirs:
+            fd = fusefence.safe_open(d, os.O_RDONLY | os.O_DIRECTORY)
+            if fd is not None:
+                out.append((d, fd))
+            elif fusefence.last_why() != "missing":
+                self._failed(d, fusefence.last_why() or "error")
+        return out
+
+    def _mark_dir(self, how: int, d: str, fd: int) -> bool:
+        """Por su descriptor, que se cierra aquí: con el cerrojo cogido no se resuelve ninguna ruta."""
         try:
-            return self.libc.fanotify_mark(self.fd, how | FAN_MARK_ONLYDIR, DIR_MASK, -100, os.fsencode(d)) == 0
-        except Exception as _err:  # noqa: BLE001
+            return self.libc.fanotify_mark(self.fd, how | FAN_MARK_ONLYDIR, DIR_MASK, fd, None) == 0
+        except Exception as _err:  # noqa: BLE001 - una que falla no para las demás
             from arx.modules import vitals
             vitals.swallowed("opwrites.Tracker._mark_dir", _err)
-            self.counts["path_errors"] += 1
-            line = f"{d}: {type(_err).__name__}"
-            if len(self.failed) < 20 and line not in self.failed:
-                self.failed.append(line)
+            self._failed(d, type(_err).__name__)
             return False
+        finally:
+            os.close(fd)
+
+    def _failed(self, d: str, why: str) -> None:
+        self.counts["path_errors"] += 1
+        line = f"{d}: {why}"
+        if len(self.failed) < 20 and line not in self.failed:
+            self.failed.append(line)
 
     def _mark_inode(self, efd: int, key: tuple[int, int]) -> bool:
         if key in self.inode_fds:
@@ -515,7 +478,7 @@ class Tracker:
         try:
             again = audit_ids(pid, proc)
             if time.monotonic() - t0 <= OPEN_BUDGET_S:
-                mode = open_mode(pid, key, proc)
+                mode = open_mode(pid, proc)
         finally:
             alive = _still_there(pidfd)
         win = self._window_of(ident, now)

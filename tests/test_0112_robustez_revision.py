@@ -721,6 +721,12 @@ SOFT_CALLS = {
     "modules/vitals.py:memory_restart_done",
     # revisión A6: las credenciales de privwatch al parar; sin disco, el arranque siguiente hace su foto como antes
     "modules/privwatch.py:save_exit",
+    # la tabla del cortafuegos: con qué puertos y con qué texto quedó entera; sin disco se compara como tras un arranque
+    "modules/tablestate.py:pinned", "modules/tablestate.py:_remember",
+    # las opciones de cgroup2 de este arranque (en /run); sin sitio, la base es la que ve el guardián al arrancar
+    "modules/selfprotect.py:_cg2_base",
+    # los mínimos del núcleo que se repusieron, para contarlos; sin disco se reponen igual
+    "modules/sysctls.py:keep", "modules/sysctls.py:_told",
     # 0.1.2 · lim-red (L2-8, L2-2): memorias de red guardadas para el reinicio; sin disco se pierden como antes
     "modules/response.py:save_net_memory", "modules/netnew.py:save_memory", "modules/dnstunnel.py:save_long",
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",
@@ -730,7 +736,7 @@ SOFT_CALLS = {
     "modules/response.py:remind_decisions", "modules/response.py:_never_block_ips",
     "modules/response.py:note_own_write", "modules/response.py:_save_pending",
     "modules/guard.py:_spend_budget", "modules/guard.py:persist_watch_status", "modules/guard.py:_ai_notices",
-    "modules/guard.py:_ai_health_notices", "modules/guard.py:_daily_report", "modules/guard.py:run",
+    "modules/guard.py:_ai_health_notices", "modules/guard.py:_daily_report", "modules/guard.py:_say_mode",
     "modules/guard.py:_start_learning",
     "modules/sensors.py:_tail_new", "modules/sensors.py:_writers_save", "modules/sensors.py:_win_write",
     "modules/sensors.py:_log_vanished", "modules/sensors.py:_audit_save",
@@ -741,7 +747,10 @@ SOFT_CALLS = {
     "modules/pkgtx.py:save_deferred", "modules/pkgtx.py:note_rpm_ops", "modules/profile.py:_save",
     "modules/ransomware.py:flush_touched", "modules/rootcheck.py:_kcore_mark", "modules/selfprofile.py:_run",
     "modules/tamper.py:journald_storage", "modules/trust.py:assess", "modules/trust.py:note_concerns",
-    "modules/webroots.py:scan", "modules/witness.py:_update_target", "modules/witness.py:beat_once",
+    "modules/webroots.py:scan",
+    # 0.1.2 · las firmas que ya se conocían en cada script; sin disco, sigue lo de memoria
+    "modules/webroots.py:_signed_save",
+    "modules/witness.py:_update_target", "modules/witness.py:beat_once",
     "notify.py:defer_findings", "notify.py:_record_results", "notify.py:take_deferred",
     "telemetry.py:due", "telemetry.py:send", "export/prom.py:deliver", "export/runner.py:update_state",
     "modules/baseline.py:_maturation_hwm", "modules/baseline.py:auto_start",

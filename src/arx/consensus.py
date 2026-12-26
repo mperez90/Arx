@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 from datetime import datetime, timezone
 
 from arx import ed25519
@@ -66,21 +65,11 @@ def _key_path():
 
 
 def node_secret() -> bytes:
-    """La llave del nodo: se crea una vez (0600) y nunca sale del host."""
-    path = _key_path()
-    try:
-        with open(path, encoding="ascii", newline="\n") as f:
-            return bytes.fromhex(f.read().strip())
-    except FileNotFoundError:
-        pass
-    secret = os.urandom(32)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:  # otro hilo la creó a la vez: vale la suya
-        return node_secret()
-    with os.fdopen(fd, "w") as f:
-        f.write(secret.hex() + "\n")
-    return secret
+    """La llave del nodo: se crea una vez (0600) y nunca sale del host. Si la tiene el gate, solo la lee él."""
+    from arx import config
+    from arx.modules import gatesign
+    gatesign.only_here()
+    return config.secret_once(_key_path())
 
 
 def _gate_holds() -> bool:

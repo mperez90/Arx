@@ -32,6 +32,7 @@ por su socket, que sí puede preguntar a sudo (Accounts; revisión 0.1.2, gatefi
 from __future__ import annotations
 
 import ctypes
+import functools
 import os
 import re
 import select
@@ -41,7 +42,7 @@ import struct
 import threading
 import time
 
-from arx import runcmd
+from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
 from arx.modules import statsig
@@ -697,27 +698,37 @@ def fcap_setid(raw: bytes | None) -> bool:
     return bool(perm_lo & ((1 << CAP_SETUID) | (1 << CAP_SETGID)))
 
 
-def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
-    """El s_dev del superbloque donde vive `path` (MKDEV del núcleo: mayor << 20 | menor), de /proc/self/mountinfo: en
-    btrfs, stat() da el dispositivo del subvolumen y no el del superbloque."""
-    if mountinfo is None:
-        try:
-            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
-                mountinfo = f.read()
-        except OSError:
-            mountinfo = ""
-    best, dev = -1, None
+def own_mountinfo() -> str:
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+@functools.lru_cache(maxsize=2)
+def _mounted(mountinfo: str) -> tuple[tuple[str, int], ...]:
+    """(dónde, s_dev) de cada línea. El mismo texto se pregunta por cada fichero: se interpreta una vez."""
+    out = []
     for line in textlines(mountinfo):
         parts = line.split()
         if len(parts) < 5 or ":" not in parts[2]:
             continue
-        mp = parts[4].replace("\\040", " ")
+        try:
+            ma, mi = (int(x) for x in parts[2].split(":"))
+        except ValueError:
+            continue
+        out.append((parts[4].replace("\\040", " "), kernel_dev(ma, mi)))
+    return tuple(out)
+
+
+def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
+    """El s_dev del superbloque donde vive `path` (MKDEV del núcleo: mayor << 20 | menor), de /proc/self/mountinfo: en
+    btrfs, stat() da el dispositivo del subvolumen y no el del superbloque."""
+    best, dev = -1, None
+    for mp, on in _mounted(own_mountinfo() if mountinfo is None else mountinfo):
         if (path == mp or path.startswith(mp.rstrip("/") + "/")) and len(mp) >= best:   # (el de encima, el último)
-            try:
-                ma, mi = (int(x) for x in parts[2].split(":"))
-            except ValueError:
-                continue
-            best, dev = len(mp), kernel_dev(ma, mi)
+            best, dev = len(mp), on
     if dev is None:
         try:
             st = os.stat(path)
@@ -727,9 +738,11 @@ def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
     return dev
 
 
-def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
+def fcap_keys(paths, getxattr=None, mountinfo: str | None = None, seen: dict | None = None) -> set[bytes]:
     """Las claves del mapa `fcaps`, comprobadas aquí (en el gate) y no creídas: ruta absoluta, fichero regular de root
-    que ni el grupo ni otros pueden escribir, y con cap_setuid o cap_setgid en su atributo ahora mismo."""
+    que ni el grupo ni otros pueden escribir, y con cap_setuid o cap_setgid en su atributo ahora mismo. `seen` ({ruta: (cómo
+    estaba, su clave)}, de quien pregunta cada segundo): el que sigue igual, con su mismo ctime, no se comprueba otra vez; los
+    atributos y los permisos no cambian sin él."""
     getxattr = getxattr or getattr(os, "getxattr", None)
     out = set()
     if getxattr is None:
@@ -739,6 +752,10 @@ def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
             continue
         try:
             st = os.stat(p)
+            same = statsig.sig(st)           # recién cambiado no es igual a nada: se comprueba hasta que se asienta
+            if seen is not None and p in seen and seen[p][0] == same:
+                out.add(seen[p][1])
+                continue
             if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
                 continue
             if not fcap_setid(getxattr(p, "security.capability")):
@@ -748,6 +765,10 @@ def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
         key = _ks.exe_key_of(p, mountinfo)   # L1-7: (inodo, s_dev, ctime), la misma que calcula el núcleo
         if key is not None:
             out.add(key)
+            if seen is not None:
+                if len(seen) > 2 * FCAPS_MAX:
+                    seen.clear()
+                seen[p] = (same, key)
     return out
 
 
@@ -898,14 +919,15 @@ class Accounts:
         return tuple((p, statsig.settling_at(p)) for p in self.SOURCES)
 
     def slices(self) -> dict[int, int]:
-        """{uid: id del cgroup de su user-<uid>.slice} de las sesiones de ahora."""
+        """{uid: id del cgroup de su user-<uid>.slice} de las sesiones de ahora, desde la copia del árbol
+        (selfprotect._cg_entries): un montaje encima de user.slice no decide qué id va al núcleo."""
+        from arx.modules import selfprotect
         out = {}
         try:
-            with os.scandir(os.path.join(self.root, "user.slice")) as it:
-                for e in it:
-                    m = re.fullmatch(r"user-(\d+)\.slice", e.name)
-                    if m and e.is_dir(follow_symlinks=False):
-                        out[int(m.group(1))] = e.inode()
+            for name, isdir, ino in selfprotect._cg_entries(os.path.join(self.root, "user.slice")):
+                m = re.fullmatch(r"user-(\d+)\.slice", name)
+                if m and isdir:
+                    out[int(m.group(1))] = ino
         except OSError:
             pass
         return out
@@ -1731,7 +1753,7 @@ def _btrfs_devices(sys_root: str) -> list[str]:
     return out
 
 
-_zfs_cache: dict = {"at": -1e9, "devs": []}
+_zfs_cache = memo.Memo(ttl=300.0, retry=5.0, retry_max=120.0, size=1, stale=True)   # los discos de ZFS
 
 
 def zfs_mounted(mountinfo: str | None = None) -> bool:
@@ -1744,19 +1766,15 @@ def _zfs_devices() -> list[str]:
     """Los discos de los pools de ZFS (`zpool status -P`), como mucho cada 5 minutos. Solo en el guardián (y la línea
     de órdenes): el gate los recibe de él (gatefix3)."""
     import subprocess
-    now = time.monotonic()
-    if now - _zfs_cache["at"] < 300:
-        return list(_zfs_cache["devs"])
-    _zfs_cache["at"] = now
-    devs = []
-    if runcmd.tool("zpool"):
+    def ask():
+        if not runcmd.tool("zpool"):
+            return ()
         try:
             r = runcmd.run(["zpool", "status", "-P", "-L"], capture_output=True, text=True, timeout=5)
-            devs = re.findall(r"^\s+(/dev/\S+)", r.stdout, re.M)
         except (OSError, subprocess.TimeoutExpired):
-            devs = []
-    _zfs_cache["devs"] = devs
-    return list(devs)
+            return memo.UNKNOWN      # sin respuesta: lo de antes sigue valiendo y se vuelve a preguntar al poco
+        return tuple(re.findall(r"^\s+(/dev/\S+)", r.stdout, re.M))
+    return list(_zfs_cache.get(None, ask, ()) or ())
 
 
 def _read(path: str, limit: int = 65536) -> str:
@@ -1961,7 +1979,9 @@ def package_transaction(pid: int, proc: str = "/proc", depth: int = 16, paths=MA
     cada antepasado (mismo dispositivo e inodo que el gestor de paquetes del sistema) y, en los que son Python o Perl
     (dnf, unattended-upgrades), por su script, que tiene que ser el del sistema y estar donde va el script (no detrás
     de un -c). Lo de un paquete no se para nunca (grub-install a mitad de escribir el arranque dejaría el servidor sin
-    arrancar: O6/S10)."""
+    arrancar: O6/S10). Lo que corre y la ruta de su script los elige cada proceso: se miran sin esperar a nadie
+    (fusefence.is_one_of)."""
+    from arx.modules import fusefence
     ids = _file_ids(paths)
     if not ids:
         return False
@@ -1972,10 +1992,9 @@ def package_transaction(pid: int, proc: str = "/proc", depth: int = 16, paths=MA
             ppid = int(raw.rsplit(")", 1)[1].split()[1])
         except (IndexError, ValueError):
             return False
+        if fusefence.is_one_of(f"{proc}/{p}/exe", ids):
+            return True
         try:
-            st = os.stat(f"{proc}/{p}/exe")
-            if (st.st_dev, st.st_ino) in ids:
-                return True
             exe = os.path.basename(os.readlink(f"{proc}/{p}/exe").removesuffix(" (deleted)"))
         except OSError:
             exe = ""
@@ -1983,7 +2002,7 @@ def package_transaction(pid: int, proc: str = "/proc", depth: int = 16, paths=MA
             argv = _read(f"{proc}/{p}/cmdline", 1024).split("\0")
             script = argv[1] if len(argv) > 1 and not argv[1].startswith("-") else \
                 (argv[2] if len(argv) > 2 and argv[1] in _PY_FLAGS else None)
-            if script and script.startswith("/") and _file_ids([script]) & ids:
+            if script and script.startswith("/") and fusefence.is_one_of(script, ids):
                 return True
         if ppid <= 1:
             return False

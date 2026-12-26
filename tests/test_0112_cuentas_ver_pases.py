@@ -12,6 +12,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import argparse  # noqa: E402
 import sys  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -62,8 +63,11 @@ class S5_ConfigPassesNameTheirKey(_Gate):
     def test_protect_off_and_modules_write_their_own_keys(self):
         self.assertEqual(selfprotect.config_outside_op("protect-off", {"protect": {"enabled": True}},
                                                        {"protect": {"enabled": False}}), [])
-        self.assertEqual(selfprotect.config_outside_op("protect-modules-guard-observe", {"modules": {"guard": "enforce"}},
+        # la acción de verdad: «protect modules guard» (accounts._slug), exacta
+        self.assertEqual(selfprotect.config_outside_op("protect-modules-guard", {"modules": {"guard": "enforce"}},
                                                        {"modules": {"guard": "observe"}}), [])
+        self.assertEqual(selfprotect.config_outside_op("protect-modules-guard", {"modules": {"signed_only": "auto"}},
+                                                       {"modules": {"signed_only": "off"}}), ["modules.signed_only"])
         self.assertEqual(selfprotect.config_outside_op("protect-off", {}, {"channels": {"loosen": "code"}}),
                          ["channels.loosen"])
 
@@ -136,6 +140,8 @@ class LabSystemd_UninstallingKeepsThePermit(unittest.TestCase):
         import shutil
         import tempfile
 
+        from _stopped import units_stopped
+
         from arx.modules import maintenance, profile, response, service, upgrade_permit
         calls = []
         d = tempfile.mkdtemp()
@@ -149,6 +155,7 @@ class LabSystemd_UninstallingKeepsThePermit(unittest.TestCase):
                 mock.patch.object(profile, "release_all", lambda: None), \
                 mock.patch.object(response, "release_all_confinements", lambda: 0), \
                 mock.patch.object(upgrade_permit, "_gate_permit", lambda what, to=None: (True, permit)), \
+                units_stopped(), \
                 mock.patch.object(runcmd, "tool", lambda c: None), mock.patch("sys.stdout"):
             service.uninstall()
         return calls
@@ -205,7 +212,7 @@ class C7_TheUpgradePermitSaysWhatItAllows(_Gate):
 
         class Creds(tuple):
             gate = {"grant": "x"}
-        args = mock.Mock(remove=True, to=None, check=None)
+        args = argparse.Namespace(remove=True, to=None, check=None)
         with mock.patch.object(cli, "_is_root", lambda: True), \
                 mock.patch.object(accounts, "governed", lambda: True), \
                 mock.patch.object(accounts, "authorize_creds",

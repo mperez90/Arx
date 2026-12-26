@@ -31,7 +31,7 @@ API = "https://api.telegram.org"
 POLL_S = 25
 MAX_FAILS = 5
 LOCKOUT_S = 900
-MAX_MUTE_H = 72
+MAX_MUTE_H = notify.MUTE_MAX_H
 HELP = (N_("Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n"
            "/users · /user <account> · /explain <account> · /window [close <id>]\n"
            "/revert <account>: what reverting what it did would do · /revert <account> <fingerprint> <code>: do it\n"
@@ -58,7 +58,8 @@ _MODES = {"observe": False, "protect": True, "observar": False, "proteger": True
 
 
 class Conflict(Exception):
-    """Otro programa está leyendo los mensajes de este bot."""
+    """Otro programa está leyendo los mensajes de este bot. `webhook`: los desvía a una dirección suya."""
+    webhook = False
 
 
 def _state_path():
@@ -284,7 +285,12 @@ def _post(url: str, payload: dict, timeout: int = 15) -> dict:
             return json.loads(r.read().decode() or "{}")
     except urllib.error.HTTPError as e:
         if e.code == 409:
-            raise Conflict() from e
+            c = Conflict()
+            try:
+                c.webhook = b"webhook" in e.read(2048).lower()
+            except Exception:  # noqa: BLE001 - la explicación es un extra
+                pass
+            raise c from e
         raise
 
 
@@ -293,13 +299,16 @@ def enabled(cfg: dict | None = None) -> bool:
     cfg = cfg if cfg is not None else config.load_config()
     n = cfg.get("notify") or {}
     sec = config.load_secrets()
+    from arx import notify
+    # S6: con el token que avaló una cuenta (si no, el lector no llama a la API con uno vacío)
     return bool(n.get("telegram_interactive") and n.get("telegram_chat_id")
-                and sec.get("telegram_bot_token") and (sec.get("telegram_totp") or accounts.exist()))
+                and (sec.get("telegram_totp") or accounts.exist()) and notify.bot_token())
 
 
 def _api(cfg: dict, method: str, payload: dict, post=_post, timeout: int = 15) -> dict:
     base = (cfg.get("notify") or {}).get("telegram_api") or API
-    token = config.load_secrets().get("telegram_bot_token", "")
+    from arx import notify
+    token = notify.bot_token() or ""
     return post(f"{base}/bot{token}/{method}", payload, timeout=timeout)
 
 
@@ -789,7 +798,8 @@ def _awaiting(now: float | None = None) -> str | None:
     """El testigo de un botón que espera tu código (si aún está a tiempo)."""
     now = time.time() if now is None else now
     w = _load().get("await") or {}
-    if not isinstance(w, dict) or w.get("until", 0) < now or w.get("who") not in (None, _who_id()):
+    alive = isinstance(w, dict) and obstime.alive(w, ttl_max=AWAIT_CODE_S, now=now)   # C2-2: la pared no lo alarga
+    if not alive or w.get("who") not in (None, _who_id()):
         return None   # T1: el código lo manda quien tocó el botón, no otro del grupo
     return w.get("token")
 
@@ -798,7 +808,9 @@ def _set_awaiting(token: str | None, now: float | None = None) -> None:
     now = time.time() if now is None else now
     st = _load()
     if token:
-        st["await"] = {"token": token, "until": now + AWAIT_CODE_S, **({"who": w} if (w := _who_id()) else {})}
+        st["await"] = {"token": token, "at": now, "until": now + AWAIT_CODE_S,
+                       "plazo": obstime.stamp(AWAIT_CODE_S),
+                       **({"who": w} if (w := _who_id()) else {})}
     else:
         st.pop("await", None)
     _save(st)
@@ -945,6 +957,97 @@ def effective_enforce(started_with: bool | None) -> bool:
     return bool(started_with)
 
 
+# ── el bot, leído por otro ───────────────────────────────────────────────────
+# Telegram deja leer los mensajes de un bot a un solo programa y corta al otro con un 409. Un corte suelto puede ser de
+# Arx mismo (la conexión de antes, que Telegram aún tenía abierta): cuentan CONFLICTS en CONFLICT_WINDOW_S, o tantos en
+# CONFLICT_WEEK_S que llegaron con la conexión bien (en el estado: un reinicio no los olvida); un webhook puesto en el bot, a la primera (Arx no usa ninguno). El aviso sale
+# por todos los canales, y `arx doctor` lo dice mientras el token sea el mismo (SHARED_KEEP_S desde el último).
+CONFLICTS = 3
+CONFLICT_WINDOW_S = 600
+CONFLICT_DAY_S = 86400
+CONFLICT_WEEK_S = 7 * 86400
+START_GRACE_S = 90
+SHARED_KEEP_S = 7 * 86400
+_read_by_other: dict = {"at": [], "clean": [], "webhook": False, "started": None, "ok": False, "token": None}
+
+
+def _token_mark() -> str:
+    """Una huella corta del token, para saber si ya se cambió (nunca el token)."""
+    return hashlib.sha256(b"arx-bot:" + str(config.load_secrets().get("telegram_bot_token") or "").encode()).hexdigest()[:10]
+
+
+def _seen_at(wall: float) -> dict:
+    """Cuándo se vio algo: con la pared («last», para contarlo) y con el tiempo observado, que la pared no mueve."""
+    return {"last": wall, "seen": obstime.mark()}
+
+
+def _ago(m: dict, wall: float) -> float:
+    """Los segundos desde _seen_at(): los observados; sin marca de esta época, los de la pared."""
+    e = obstime.elapsed(m.get("seen"))
+    return wall - float(m.get("last") or 0) if e is None else e
+
+
+def note_poll(outcome: str, now: float | None = None, webhook: bool = False, wall: float | None = None) -> bool:
+    """Cómo acabó una lectura («ok», «conflict» o «error»). True si con esta ya está claro que otro lee el bot."""
+    wall = (time.time() if now is None else now) if wall is None else wall
+    now = time.monotonic() if now is None else now
+    r, mark = _read_by_other, _token_mark()
+    if r["token"] != mark:   # un token nuevo empieza de cero
+        kept = _load().get("polls_cut")
+        kept = kept.get("at") if isinstance(kept, dict) and kept.get("token") == mark else None
+        r.update(at=[], clean=[m for m in kept or [] if isinstance(m, dict)], webhook=False, started=now, ok=False,
+                 token=mark)
+    if outcome != "conflict":
+        r["ok"] = outcome == "ok"
+        return False
+    r["at"] = [t for t in r["at"] if now - t < CONFLICT_WINDOW_S] + [now]
+    if r["ok"] and now - r["started"] > START_GRACE_S:   # la lectura anterior fue bien: no es la de Arx, a medias
+        r["clean"] = [m for m in r["clean"] if 0 <= _ago(m, wall) < CONFLICT_WEEK_S][-CONFLICTS:] + [_seen_at(wall)]
+        _save_quiet({**_load(), "polls_cut": {"token": mark, "at": r["clean"]}})
+    r["webhook"] = r["webhook"] or webhook
+    return webhook or len(r["at"]) >= CONFLICTS or len(r["clean"]) >= CONFLICTS
+
+
+def shared_token(now: float | None = None) -> dict | None:
+    """{since, webhook} si otro lee los mensajes del bot con el token que hay ahora; None si no, o si ya se cambió."""
+    st = _load().get("read_by_other")
+    now = time.time() if now is None else now
+    return st if isinstance(st, dict) and st.get("token") == _token_mark() \
+        and _ago(st, now) < SHARED_KEEP_S else None
+
+
+def _note_shared(webhook: bool, now: float | None = None) -> None:
+    st = _load()
+    old = st.get("read_by_other") if isinstance(st.get("read_by_other"), dict) else {}
+    mark, now = _token_mark(), time.time() if now is None else now
+    since = old.get("since") if old.get("token") == mark else now
+    st["read_by_other"] = {"token": mark, "since": since, **_seen_at(now),
+                           "webhook": webhook or bool(old.get("webhook") and old.get("token") == mark)}
+    _save(st)
+
+
+def renew_text() -> str:
+    return tr("in Telegram, open @BotFather, send /revoke, choose this bot and paste the new token into  sudo arx setup  "
+              "(step 6). Until then, do not send codes in this chat. If you run another Arx with this same bot, give "
+              "each server its own")
+
+
+def findings(now: float | None = None) -> list[dict]:
+    """Para el barrido: otro programa lee los mensajes del bot. Un aviso por día mientras siga."""
+    now = time.time() if now is None else now
+    st = shared_token(now)
+    if st is None or _ago(st, now) > CONFLICT_DAY_S:
+        return []
+    return [{"kind": "bot_token_shared", "sev": "high",
+             "detail": tr("another program is reading the messages of Arx's Telegram bot: someone else has its token")
+             if not st.get("webhook") else
+             tr("someone redirected the messages of Arx's Telegram bot to an address of theirs: they have its token"),
+             "why": tr("whoever has the token reads what you write to the bot, codes included, before Arx does. Renew "
+                       "it: {how}", how=renew_text()),
+             "target": {"channel": "telegram", "webhook": bool(st.get("webhook"))},
+             "fp_key": f"bot_token_shared|{st['token']}|{int(now // CONFLICT_DAY_S)}"}]
+
+
 # ── bucle ────────────────────────────────────────────────────────────────────
 def poll_once(cfg: dict, post=_post, now: float | None = None, timeout: int = POLL_S) -> int:
     """Una ronda de long-polling. Devuelve cuántos mensajes atendió."""
@@ -1013,7 +1116,13 @@ def loop(cfg: dict) -> None:
         try:
             poll_once(cfg)
             fails = 0
-        except Conflict:
+            note_poll("ok")
+        except Conflict as c:
+            if note_poll("conflict", webhook=c.webhook):
+                try:
+                    _note_shared(c.webhook)
+                except OSError:
+                    pass   # sin disco: se vuelve a apuntar en el conflicto siguiente
             if not warned:
                 print(tr("  ⚠ Another program is reading this bot's messages: Telegram stays for "
                          "outgoing alerts only."))
@@ -1021,6 +1130,7 @@ def loop(cfg: dict) -> None:
             time.sleep(60)
         except Exception:
             fails += 1
+            note_poll("error")
             time.sleep(min(300, 15 * 2 ** min(fails - 1, 5)))
 
 

@@ -4,9 +4,8 @@ Hasta 0.0.9 todo iba por sondeo cada 30 s: un cambio en sudoers, cron o systemd 
 Aquí, inotify vigila los DIRECTORIOS de lo que vigila la integridad (nunca menos que el barrido) y el estado de dpkg;
 ante un cambio llama a `on_event(motivo)`, y guard adelanta el barrido. El barrido sigue: es la red de seguridad.
 
-Fuentes (`available()`): inotify (integridad), dpkg (fin de una transacción, por inotify en /var/lib/dpkg) y sdbus
-(señales de systemd por D-Bus: aún no, se dice). Sin inotify, o si una vigilancia no se pudo poner, se dice
-(`status`) y guard no alarga el barrido: degradar es volver al sondeo, nunca quedarse ciego.
+Fuentes (`available()`): inotify (integridad) y dpkg (fin de una transacción, por inotify en /var/lib/dpkg). Sin inotify,
+o si una vigilancia no se pudo poner, se dice (`status`) y guard no alarga el barrido: el sondeo de siempre lo mira todo.
 
 Cuidado con el ruido: en un directorio compartido (/etc, ~/.ssh) solo cuentan los nombres vigilados; en uno propio de
 la configuración (sudoers.d, cron.d, las unidades de systemd) cuenta cualquiera. Un directorio que aún no existe se
@@ -23,6 +22,8 @@ import sys
 import threading
 import time
 from typing import Callable
+
+from arx.modules import vitals
 
 LATENCY_BUDGET_S = 5.0   # de un cambio a la acción, como mucho (plan maestro §2)
 BACKUP_SWEEP_S = 300     # el barrido, como red de seguridad, cuando los eventos cubren la vía rápida (M5.3)
@@ -61,7 +62,9 @@ _WHOLE = ("/etc/sudoers.d", "/etc/cron.d", "/var/spool/cron/crontabs", "/etc/cro
           # W9: RHEL, Fedora, Amazon Linux
           "/etc/yum.repos.d", "/etc/pki/rpm-gpg", "/etc/dnf/plugins", "/var/spool/cron",
           # W12: las reglas y los plugins de auditd
-          "/etc/audit/rules.d", "/etc/audit/plugins.d")
+          "/etc/audit/rules.d", "/etc/audit/plugins.d",
+          # 0.1.2: los parámetros del núcleo en el próximo arranque
+          "/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d")
 
 
 def _libc():
@@ -232,7 +235,7 @@ class _Watcher:
             if self.fd is None:
                 self.failed = ["inotify_init1"]
         self.arm()
-        self.thread = threading.Thread(target=self._loop, name="arx-events", daemon=True)
+        self.thread = threading.Thread(target=vitals.keep, args=(self._loop,), name="arx-events", daemon=True)
         self.thread.start()
 
     def _read(self) -> tuple[list[str], bool]:

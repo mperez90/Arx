@@ -29,8 +29,9 @@ import secrets
 import stat
 import time
 
-from arx import __version__, config, runcmd
+from arx import __version__, config, obstime, runcmd
 from arx.i18n import tr
+from arx.modules import fusefence
 
 TTL_S = 15 * 60
 WHATS = ("remove", "downgrade")
@@ -85,18 +86,38 @@ def _key() -> bytes:
 
 
 def _mac(p: dict) -> str:
-    body = json.dumps({k: p.get(k) for k in ("what", "to", "until", "by")}, sort_keys=True).encode()
+    # C2-2: con su plazo en los relojes que no mueve la pared, también firmado (si no, se alargaría a mano)
+    keys = ("what", "to", "until", "by", *(("plazo",) if "plazo" in p else ()))
+    body = json.dumps({k: p.get(k) for k in keys}, sort_keys=True).encode()
     return hmac.new(_key(), body, hashlib.sha256).hexdigest()
 
 
 def _file_permit(now: float) -> dict | None:
+    """El permiso del fichero, si sigue: solo con su plazo en los relojes que no mueve la pared («plazo», en la MAC).
+    Uno sin él (de una versión anterior) o ya acabado no vale, y el fichero se quita."""
     try:   # revisión rc14 (pista D, B5): un fichero dañado no puede hacer fallar la comprobación
         p = config.read_json(_path(), {}) or {}
-        if not isinstance(p, dict) or not p.get("mac") or float(p.get("until") or 0) <= now:
+        if not isinstance(p, dict) or not p:
+            return None
+        if not obstime.alive_marked(p, ttl_max=TTL_S, now=now):
+            _drop_file()
+            return None
+        if not p.get("mac"):
             return None
         return p if hmac.compare_digest(str(p["mac"]), _mac(p)) else None
     except (TypeError, ValueError, OSError):
         return None
+
+
+def _drop_file() -> None:
+    """Un permiso que ya no vale, fuera del estado (sin él, ni otra versión ni otra hora lo vuelven a leer)."""
+    try:
+        os.unlink(_path())
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        from arx.modules import vitals
+        vitals.swallowed("upgrade_permit._drop_file", e)
 
 
 # ── conceder ─────────────────────────────────────────────────────────────────
@@ -142,7 +163,8 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
             extra += tr(" The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that "
                         "version.", n=n)
     else:
-        p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name}
+        p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name,
+             "plazo": obstime.stamp(TTL_S)}
         p["mac"] = _mac(p)
         config.write_json(_path(), p)
         if what == "downgrade" and selfprotect.totp_back_for(to):
@@ -250,7 +272,9 @@ def permitted(what: str, to: str | None = None, now: float | None = None, ask=No
     if ruled:       # 01-H3: donde el gate conoce cuentas, él dice si hay permiso (aunque en disco ya no haya cuentas)
         return p
     if accounts.gate_was_ruling() or accounts.governs_mark():
-        return None   # revisión S4: el gate mandaba y calla (lo pararon): sin él no hay permiso, se borre lo que se borre
+        # revisión S4: el gate mandaba y calla (lo pararon): sin él no hay permiso, se borre lo que se borre. B1: salvo
+        # el permiso con el que se fue, sellado por él, y solo para la transacción que lo usó
+        return left_permit(what, to, now)
     if not accounts.exist():
         return {}
     p = _file_permit(now)
@@ -259,6 +283,71 @@ def permitted(what: str, to: str | None = None, now: float | None = None, ask=No
     if what == "remove" or (to and p.get("to") and same_version(p["to"], to)):
         return p
     return None
+
+
+
+
+def _in_transaction(pid, root, born) -> bool:
+    """¿Es `pid` (o uno de sus padres) el proceso `root` nacido en `born`? (la transacción de un gestor de paquetes)"""
+    from arx.modules import selfprotect
+    if not (isinstance(root, int) and isinstance(born, int)) or root <= 1:
+        return False
+    st = selfprotect._stat(root)
+    if not st or st[1] != born:
+        return False
+    for _ in range(ASK_DEPTH):
+        if pid == root:
+            return True
+        st = selfprotect._stat(pid) if isinstance(pid, int) else None
+        if not st or st[0] <= 1:
+            return False
+        pid = st[0]
+    return False
+
+
+def left_permit(what: str, to: str | None, now: float) -> dict | None:
+    """B1: sin gate, el permiso con el que el gate se fue (lo selló al irse, GateStopPolicy._note_left), si es para
+    esto, sigue vigente, el gate de verdad no está y quien pregunta es de la misma transacción que lo usó (un hijo de su
+    gestor de paquetes): el preinst (o el %pre) de la versión anterior, que pregunta al Arx instalado después de que
+    su prerm apartara al gate. Para cualquier otro, nada (como siempre sin gate: negado)."""
+    from arx.modules import selfprotect
+    try:
+        verdict, body = selfprotect._state_at_start()
+        mark = body.get("reseal") if verdict in ("ok", "plain") else None
+        left = mark.get("left") if isinstance(mark, dict) else None
+        if not isinstance(left, dict) or left.get("what") != what or now >= float(left.get("until") or 0):
+            return None
+        if what == "downgrade" and not (to and left.get("to") and same_version(str(left["to"]), str(to))):
+            return None
+        via = left.get("via") if isinstance(left.get("via"), list) and len(left["via"]) == 2 else [None, None]
+        if not _in_transaction(os.getpid(), via[0], via[1]) or not selfprotect.gate_absent():
+            return None
+    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no hay permiso
+        return None
+    return {"what": what, "to": left.get("to"), "by": left.get("by"), "used_at": left.get("at"), "gate": True,
+            "left": True}
+
+
+def refused_here() -> bool:
+    """B1: ¿el prerm de esta misma transacción no consiguió apartar a Arx (el gate no se fue)? Entonces la versión
+    anterior no se instala (dpkg sigue tras un prerm que falla si el de la nueva acepta «failed-upgrade»: su preinst,
+    que pregunta aquí, es quien lo para). Lo dice el gate, que lo anotó en su conjunto (mark_refused): ningún fichero
+    que se escriba sin él. Sin respuesta de un gate que sigue vivo, se niega; sin gate, no hay nada que negar."""
+    from arx.modules import selfprotect
+    st = selfprotect.ask_gate({"op": "status"}, timeout=5.0)
+    if not isinstance(st, dict):
+        return not selfprotect.gate_absent()
+    got = st.get("downgrade_refused")
+    if not (isinstance(got, list) and len(got) == 2):
+        return False
+    return _in_transaction(os.getpid(), got[0], got[1])
+
+
+def mark_refused() -> bool:
+    """B1: el prerm de esta transacción no apartó a Arx: que lo anote el gate (selfprotect.Keeper._downgrade_refused)."""
+    from arx.modules import selfprotect
+    r = selfprotect.ask_gate({"op": "downgrade_refused"}, timeout=5.0)
+    return bool(isinstance(r, dict) and r.get("ok"))
 
 
 def genuine(path: str | None, version: str | None) -> tuple[bool, str]:
@@ -280,14 +369,17 @@ def genuine(path: str | None, version: str | None) -> tuple[bool, str]:
 
 
 def check(what: str, to: str | None = None, now: float | None = None,
-          background: bool = False, path: str | None = None, ask=None) -> tuple[bool, str]:
+          background: bool = False, path: str | None = None, ask=None, quiet: bool = False) -> tuple[bool, str]:
     """Para los scripts del paquete. «upgrade» a una versión menor cuenta como bajar de versión. Con cuentas, lo que no
     se entiende (una versión vacía o rara) se niega: falla cerrado (revisión rc14, pista D).
 
     `background` (el CLI `--check`, lo que llaman dpkg-guard y los scripts del paquete): el aviso sale aparte y la
     decisión vuelve enseguida. Revisión 0.1.2, S-H3: el aviso iba antes del «negado», con 20 s de presupuesto, y el
     paquete da 20 s a toda la consulta; con un webhook que acepta y no contesta (o un DNS lento, o la salida retenida),
-    el tope se agotaba y el «no contesta» dejaba bajar de versión sin permiso."""
+    el tope se agotaba y el «no contesta» dejaba bajar de versión sin permiso.
+
+    `quiet`: la misma pregunta otra vez (el guardián o el vigía del DNS, que vuelven a decidir cada segundo mientras
+    systemd espera a que paren): la negativa ya se apuntó y se avisó la primera vez; ahora solo se decide."""
     from arx import accounts
     try:
         if what == "upgrade":
@@ -309,9 +401,9 @@ def check(what: str, to: str | None = None, now: float | None = None,
                 _say("🚨 Arx: " + detail + ".", background)
                 if not accounts.governed():
                     return _root_permit(to, now, background)
-                return _check("downgrade", to, now, background, unsigned=True, ask=ask)
+                return _check("downgrade", to, now, background, unsigned=True, ask=ask, quiet=quiet)
             what = "downgrade"
-        return _check(what, to, now, background, ask=ask)
+        return _check(what, to, now, background, ask=ask, quiet=quiet)
     except Exception as e:  # noqa: BLE001 - un fallo de Arx aquí niega (3), no deja pasar
         return False, tr("arx: the permit could not be checked ({name}): refused", name=type(e).__name__)
 
@@ -341,7 +433,7 @@ def _root_permit(to: str, now: float | None, background: bool) -> tuple[bool, st
 def issue_root_unsigned(to: str, now: float | None = None) -> tuple[bool, str]:
     """Sin cuentas: root permite instalar ESA versión no firmada (revisión M5)."""
     now = time.time() if now is None else now
-    p = {"what": "upgrade_unsigned", "to": to, "until": now + TTL_S, "by": "root"}
+    p = {"what": "upgrade_unsigned", "to": to, "until": now + TTL_S, "by": "root", "plazo": obstime.stamp(TTL_S)}
     p["mac"] = _mac(p)
     config.write_json(_path(), p)
     detail = tr("root allowed installing Arx {to}, which the maintainer did not sign, for 15 min", to=to)
@@ -351,9 +443,12 @@ def issue_root_unsigned(to: str, now: float | None = None) -> tuple[bool, str]:
 
 
 def _check(what: str, to: str | None, now: float | None, background: bool = False,
-           unsigned: bool = False, ask=None) -> tuple[bool, str]:
+           unsigned: bool = False, ask=None, quiet: bool = False) -> tuple[bool, str]:
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
+    if what == "downgrade" and refused_here():
+        return False, tr("arx: Arx did not get out of the way for this downgrade (the reason is above): nothing was "
+                         "replaced")
     p = permitted(what, to, now, ask) if ask is not None else permitted(what, to, now)
     # el uso lo anota y lo avisa el gate, con quién preguntó. «counted»: esta pregunta es ese uso (la del paquete), y se
     # avisa además desde aquí, porque quitar Arx para al guardián enseguida y lo del gate podría no llegar a salir. La de
@@ -380,8 +475,9 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
               if unsigned else tr("someone tried to install Arx {to} again without a permit", to=to)
               if to and same_version(to, __version__) else tr("someone tried to take Arx back to {to} without a permit",
                                                               to=to))
-    _record("upgrade_refused", "high", detail, what=what, to=to)
-    _say("🚨 Arx: " + detail + ".", background)
+    if not quiet:
+        _record("upgrade_refused", "high", detail, what=what, to=to)
+        _say("🚨 Arx: " + detail + ".", background)
     from arx import accounts
     if accounts.gate_silent():
         return False, tr("arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it "
@@ -578,7 +674,7 @@ def _real_manager(proc: str, pid: str, argv: list[str], idents: set | None = Non
     no por el nombre en sus argumentos (cualquiera se llama dpkg)."""
     idents = _manager_idents() if idents is None else idents
     try:
-        st = os.stat(f"{proc}/{pid}/exe")
+        st = fusefence.proc_stat(f"{proc}/{pid}/exe")
     except OSError:
         return False
     if (st.st_dev, st.st_ino) in idents:
@@ -593,7 +689,7 @@ def _real_manager(proc: str, pid: str, argv: list[str], idents: set | None = Non
     if not script:
         return False
     try:
-        s2 = os.stat(script)
+        s2 = fusefence.proc_stat(script)
     except OSError:
         return False
     return (s2.st_dev, s2.st_ino) in idents
@@ -675,14 +771,15 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, wit
             continue
         cwd = None
         for a in argv[1:]:
-            if selfprotect._PKG_FILE.fullmatch(os.path.basename(a)):
+            if selfprotect._PKG_EXT.search(a):
                 if not a.startswith("/"):
                     try:
                         cwd = cwd or os.readlink(f"{proc}/{p}/cwd")
                     except OSError:
                         continue
                     a = os.path.join(cwd, a)
-                paths.add(a)
+                if selfprotect.arx_package_file(a):      # por lo que dice dentro, no por el nombre del fichero
+                    paths.add(a)
         try:
             fds = os.listdir(f"{proc}/{p}/fd")
         except OSError:
@@ -692,7 +789,7 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, wit
                 t = os.readlink(f"{proc}/{p}/fd/{fd}")
             except OSError:
                 continue
-            if t.startswith("/") and selfprotect._PKG_FILE.fullmatch(os.path.basename(t)):
+            if t.startswith("/") and selfprotect.arx_package_file(t):
                 paths.add(t)
     if strict and len(paths) > MAX_PACKAGES:
         raise ValueError("too many packages")

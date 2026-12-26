@@ -301,27 +301,37 @@ def conffile_intact(path: str, pkg: str) -> bool | None:
     return None
 
 
-def _intact_uncached(path: str, pkg: str) -> bool | None:
+def expected_digests(path: str, pkg: str) -> set[tuple[str, str]] | None:
+    """{(algoritmo, resumen)} que el paquete dice de ese fichero, para quien ya tiene su contenido leído (privcontent);
+    None si no lo dice o no se puede probar (las mismas condiciones que `intact`)."""
     if pkgdb.backend() == "rpm":
         from arx.modules import rpmtrust
-        return rpmtrust.intact(path, pkg, _variants)
-    wanted = {p.lstrip("/") for p in _variants(path)}
+        return rpmtrust.expected_digests(path, pkg, _variants)
+    from arx.modules import aptchain
+    wanted = [p.lstrip("/") for p in _variants(path)]
     for s in _md5sums_files(pkg):
         if os.path.isfile(s) and _sealed_manifest(pkg, s) is False:
             return None   # 0.1.2 (L3-1): reescrito o fabricado: con él no se prueba nada
         try:
             with open(s, encoding="utf-8", errors="replace", newline="\n") as f:
-                from arx.modules import aptchain
                 parsed = aptchain.parse_md5sums(f.read())   # revisión A2: el único lector, estricto
         except OSError:
             continue
         if parsed is None:
             return None
-        for rel in wanted:
-            if rel in parsed:
-                current = _md5_file(path)
-                return None if current is None else current == parsed[rel]
+        found = {("md5", parsed[rel]) for rel in wanted if rel in parsed}
+        if found:
+            return found
     return None
+
+
+def _intact_uncached(path: str, pkg: str) -> bool | None:
+    if pkgdb.backend() == "rpm":
+        from arx.modules import rpmtrust
+        return rpmtrust.intact(path, pkg, _variants)
+    want = expected_digests(path, pkg)
+    current = _md5_file(path) if want else None
+    return None if current is None else ("md5", current) in want
 
 
 def _trusted_yes_urls() -> list[str]:
@@ -748,6 +758,12 @@ def set_batch_logins(users) -> None:
     _batch_logins = frozenset(u for u in users or () if isinstance(u, str) and u)
 
 
+def _from_web_server(pid: int) -> bool:
+    """¿Corre en la unidad de un servidor web o de PHP, con la cuenta que sea (un pool por sitio)?"""
+    from arx.modules import response, webworkers
+    return webworkers.serves(response._cgroup_of(pid))
+
+
 def harm_signals(exe: str, pids: list[int], finding: dict, births: dict | None = None) -> list[str]:
     """Lo que hace pensar en daño local, más allá de la red: con cualquiera de estas, se suspende.
 
@@ -770,7 +786,7 @@ def harm_signals(exe: str, pids: list[int], finding: dict, births: dict | None =
     for p in live:
         parent = _ppid(p)
         pexe = os.path.basename((_exe(parent) or "").removesuffix(" (deleted)")) if parent else ""
-        if _user_of(p) in _NET_USERS or _NET_PARENT_RE.match(pexe):
+        if _user_of(p) in _NET_USERS or _NET_PARENT_RE.match(pexe) or _from_web_server(p):
             signals.append(tr("started by a network service (webshell pattern)"))
             break
     flagged = {str(e.get("item", "")).partition("@")[0]

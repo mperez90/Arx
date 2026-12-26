@@ -1160,8 +1160,14 @@ as medium and not sent. A stop for a system shutdown is recorded as low; if the 
 happen (it was cancelled) and the system keeps running in the same boot, you are told in critical:
 when Arx comes back, or 10 minutes later if it is still stopped.
 
-The other `service` actions (`restore`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
-`refresh-maintenance`) are run by systemd and the package. You do not need to run them by hand.
+Arx writes its units whole: the new one is on the disk, in its place, or the old one stays as it was and the
+command says so and ends with an error. If a unit is found empty or cut short (a disk that filled up, a power
+cut), Arx writes it again and tells you: the guard while it runs, `arx-firewall` when the server starts, and
+the timer that brings the guard back.
+
+The other `service` actions (`restore`, `mend`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
+`refresh-maintenance`) are run by systemd and the package. You do not need to run them by hand, except
+`refresh-maintenance` when an update says that the units are not up to date.
 
 ---
 
@@ -1210,6 +1216,7 @@ sudo arx status --json     # the same, for scripts
 | `T1 blocks` | automatic blocks in force. `⚠ SAFETY BRAKE active` means Arx stopped acting automatically for now (see [10.3](#103-guardrails)) |
 | `mode` | `observe (the unequivocal is still contained)`, `protect (--enforce)`, `observe only` (nothing automatic, from `"observe_only": true`) or `has not run yet` |
 | `process watch`, `capture stats` | the kernel process watcher and short-lived process capture. `dropped` or `overflow` above 0 mean events were lost |
+| `web roots` | only when going through a whole web root takes more than an hour: how long. New scripts are seen as they are written; this is the check behind it, which goes on where it left off |
 | `sensitive files` | the fanotify watch on shadow, keys and credentials: `full`, `partial`, `degraded` or `unavailable` |
 | `guard health` | the guard's own health: the live sensors it watches, detectors or sweeps that fail, and the room left for its state (see [11.8](#118-arx-doctor-is-arx-really-protecting-this-server)) |
 | `alerts` | configured channels |
@@ -1280,11 +1287,17 @@ sudo arx undo <id|ip|account>  # undo one (asks for your account)
 ```
 
 One place for every automatic action: temporary blocks, confinements, accounts Arx locked and files in
-quarantine. Undoing is loosening, so it always asks for your account. It does not teach the
+quarantine. It also lists, and undoes, the modules you approved not to load on demand (`modblock:…`, section 11.5).
+Undoing is loosening, so it always asks for your account. It does not teach the
 baseline anything (that is `arx accept`): it leaves your decision on record, and if the same thing comes
 back, Arx watches it and tells you, reminding you that you undid it. An incident with several actions
 (a reverse shell: its channel blocked and its process suspended; a container: its network cut and its
 process stopped) is listed once and undone whole. The specific commands below still work.
+
+The containment of an account, a service or a container ([10.3](#103-guardrails)) is listed with everything it holds,
+each thing with its own id. `sudo arx undo <its id>` releases it whole; `sudo arx undo <id of one thing>` releases only
+that. Releasing it whole is not a verdict on each thing in it: for one day Arx only watches those same things (with
+clear signs of an attack, only in those same processes), and anything new from the same account is contained again.
 
 #### `arx blocks`: what an intrusion left blocked with no time limit
 
@@ -1436,7 +1449,7 @@ sudo arx ai level high=3 med=2       # autonomy per severity (raising it asks fo
 sudo arx ai shadow off               # let it act within its levels (asks for your account); `on` to go back
 sudo arx ai history                  # what it judged, what it proposed, what it decided
 sudo arx ai label <id> tp|fp|unsure  # your label: precision is measured with them
-sudo arx ai decisions                # what you reverted and Arx remembers (--forget to let it act again)
+sudo arx ai decisions                # what you reverted or released and Arx remembers (--forget to let it act again)
 sudo arx ai spend                    # queries, tokens and cost of the last 7 days
 sudo arx ai learned                  # what you confirmed as normal (add <fp> asks for your account; --forget)
 sudo arx ai key set kimi             # your API key (asked without echo) for openai, anthropic or kimi (Moonshot)
@@ -1530,7 +1543,12 @@ critical incident's second opinion may. On top of that, at most `ai.serious_per_
 of one batch go to the operator (the most severe first; verdicts it can reuse do not count; the rest are alerted
 without it, with Arx's usual response, and the alert says which cap it was), at most `ai.steps_per_hour` (60) operator
 queries an hour (30% for low and medium) and three judgements per kind of critical incident and account per hour
-(the next ones go to you citing the earlier incident, without the model; the deterministic defense acts as usual). A
+(the next ones go to you citing the earlier incident, without the model; the deterministic defense acts as usual).
+What one single actor causes (an account, a service, a container, an address) uses at most a quarter of each cap, the
+reserve included, and a third of the operator's automatic actions. Addresses count by network (/24 in IPv4, /48 in
+IPv6), and everything that comes from the network together uses at most half: the rest is for what happens inside the
+server. The questions and the alerts are put in order of
+severity and by turns, so the noise of one does not take the place of the others. A
 verdict is only reused for the same behavior, and the alert says so. With a cap reached, a verdict already given is
 still reused. When the 30% for low and medium is spent, a low-severity entry says so: serious and critical incidents
 still go to the model. Someone provoking alerts to spend your key meets these limits; the unusual-spend notice says so.
@@ -2128,6 +2146,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… went from account X to root with no reason the system gives" (critical) (since 0.1.2) | Froze that process at the instant the kernel reported the change (under a millisecond), what it launched and its scope, also without `--enforce`; the account's story counts it as X's (it does not become "root's"), so with one more sign X is contained | A local exploit: treat the server as compromised (`arx explain <id>`). `sudo arx undo <id>` releases it |
 | "… asked to become root with setuid()…" or "… took group shadow/disk/docker…" (critical) (since 0.1.2) | The kernel refused it (from a service or a session that does not administer) and Arx stopped the process. A program whose file capability was learned in the baseline (SSSD's `selinux_child`) is let through and only recorded | A program with a capability it should not have (`getcap -r /`): remove it with `setcap -r` |
 | "… ran sudo with --chroot (-R) without being an administrator" (critical) (since 0.1.2) | Froze that sudo and what it launched | The CVE-2025-32463 exploit: update sudo to 1.9.17p1 or later |
+| "… is not the program that was checked: the content the kernel runs changed…" (critical), and "account … ran …, and its content is not the one that was checked" (critical) (since 0.1.2) | The process of the account that ran it is stopped and frozen with what it launched (root and administrators get the alert and are not stopped), and the file is dropped from memory: the alert says if the kernel reads the one on the disk again. In `prevent` mode, while it does not match, the gate refuses it to every account, root included | Update the kernel and reboot, and compare the program with its package (`dpkg -V`, `rpm -V`; reinstall it if it does not match). If the alert says which processes keep it in memory, end them and it runs again. `sudo arx undo <id>` releases the process. Whoever ran it may not be who changed it |
 | "… gave root to an account and it is a set-uid program that no package installed …" (high) (since 0.1.2) | Alerted, nothing stopped: a set-uid root program outside the system folders (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) that only root can change is let through and checked against its package | Yours: `sudo arx accept <id>`. If you did not install it, someone with root planted a backdoor |
 | "… opened the memory of sshd/sudo/ssh-agent…" or "… attached to …" (critical from a service whose program is in no package or runs from a temp path; high from a packaged service or a session that does not administer; info from an administrator's session; medium from an account not yet checked) (since 0.1.2) | Critical: suspended the reader (ended it instead if it left its victim stopped, so sshd keeps serving). High (an EDR, KernelCare, CRIU): alert only. The kernel refuses it only with `kernel.strict: true` | Someone stealing passwords or keys from memory: find how they got root. A tool of yours: `sudo arx accept <id>` |
 | "… connected to the SSH agent of …" (high; critical from a service whose program is in no package or runs from a temp path; info from an administrator's session) (since 0.1.2) | Recorded; stopped if it was a service whose program is in no package or runs from /tmp or /dev/shm. With `kernel.strict: true` the kernel refuses it to a session that does not administer | Someone used a forwarded agent to reach your other servers: check where those keys are trusted |
@@ -2140,7 +2159,14 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… set the dates of … by hand (touch -r/-d)" (medium), or "its dates were forged" added to another alert (one level up, at most high) when touch was seen on that same file (since 0.1.2) | Alerted. A new file merely modified before it was created (copied with `tar`, `rsync -a`, `cp -p`) gets one line of text, nothing more | A planted file hiding among its neighbours: look at what else that account did |
 | "something is mounted over /proc/N" (critical) or "/proc now hides the processes of other accounts" (high) (since 0.1.2) | Alerted | Keep the evidence, then `umount` it: someone with root is hiding a process |
 | "a BPF program … from a session of X, who does not administer" (critical if refused) (since 0.1.2) | The kernel refused it; what the program calls is checked at once | An eBPF rootkit being installed: treat the server as compromised |
+| "… runs of programs that give root or part of it went ahead before Arx could compare them…" (medium) (since 0.1.2) | Compared just the same while they run; the alert says how many and from which accounts | Look at what is using the disk or the processor. If it repeats, `arx doctor` says it |
+| "Arx denied … runs of programs that give root or part of it: the account asked for more…" (medium) (since 0.1.2) | Those runs were refused; the account's processes keep running | Look at what that account runs: nothing normal starts `sudo` or `su` that fast |
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
+| "the kernel refused … loading a kernel for kexec from … without an open window" (critical), or "… loading a crash kernel (kdump) …" (high) (since 0.1.2) | The kernel refused it. For kdump, the alert says whether a crash kernel is still loaded | Not yours: someone with root tried to swap the kernel, treat the server as compromised. Yours, or an update that restarted kdump: `sudo arx protect modules unlock --minutes 10` from that same session and do it again; if the alert says kdump's configuration or initramfs changed and it was you, add `--kdump` |
+| "… unloaded the crash kernel (kdump) from …" or "the crash kernel (kdump) was unloaded" (high; info with a window open) (since 0.1.2) | Alerted, with who unloaded it | Not yours: someone with root removed what saves the dump of a crash. Yours: load it again with the window open |
+| "the window closed with a kernel for kexec still loaded" (medium if Arx unloaded it or you asked to keep it; high if it could not) (since 0.1.2) | Unloaded it, unless you asked to keep it | To reboot with it, `sudo systemctl kexec` before the window closes, or open it with `--keep-kexec` |
+| "… made the kernel load X, never loaded on this server before" (high if the running kernel has a known flaw in that module; medium for a rare protocol; low for what containers and tunnels use) (since 0.1.2) | Alerted, with who asked, the program and through what (and via which service, if one asked for an account) | High: update the kernel and reboot, and meanwhile `sudo arx proposals`. Yours: `sudo arx accept <id>` |
+| "… asked for the module X, which you chose not to load on demand" (high; low if it was root) (since 0.1.2) | The module did not load | Something of yours needs it: `sudo arx undo modblock:<name>`. If not, look at that account |
 | "… uses io_uring and is not from a package" (medium) (since 0.1.2) | Alerted | Yours (a database, an agent): `sudo arx accept <id>` |
 | "… asked the cloud metadata service (169.254.169.254) for the machine's cloud credentials" (high; instance data only, or an administrator: medium) | Recorded it as a credential-access step in that account's story; with a webshell or a reverse shell in the same story, the account is contained. From a service unit or any other principal of a system account (an SDK, a WP-CLI cron job) it is a weak step that needs another serious one; from a login session it is never learned in silence. What used it while the baseline matured (provider agents, services, images) is normal, learned by who and what: reading the instance id does not authorise asking for credentials | Not yours: rotate that role's credentials and look for how it got in. Yours: `sudo arx accept <id>` |
 | "This instance answers metadata requests without a session token (IMDSv1)" (medium) | Nothing: it is a setting of the cloud instance. Only said when the answer comes from AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack or Linode answer without a token by design | Require IMDSv2 with the `aws ec2 modify-instance-metadata-options` command in the alert |
@@ -2162,7 +2188,9 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "Inside container … someone ran nsenter/mount/docker…" (high) | Alerted | An escape attempt unless the image does it by design (`arx accept <id>`) |
 | "A process of container … is outside it, in the host's mount namespace / root / cgroups" (critical with drift: something dropped in that container, a cgroup `release_agent`, or a process that moved itself out of the container's cgroup; high without it) | Critical: with `--enforce`, kept a copy and froze the whole container (Kubernetes: no network and the process suspended). High: alerted only, because storage and network drivers (Longhorn, OpenEBS, Cilium, NVIDIA) enter the host with what came in their image | Critical: treat the host as compromised. High and a driver of yours: `sudo arx accept <id>` (by image repository) |
 | "… in container … is talking to the host's docker.sock" (high) | Alerted | Not Portainer, Traefik or a tool of yours: stop that container |
-| "The web server wrote a new script …" with a webshell signature (critical) | Moved it to quarantine, also without `--enforce` | `sudo arx restore <id>` only if it was yours |
+| "The web server wrote a new script …" with a webshell signature (critical) | Moved it to quarantine, also without `--enforce`. With an account per site (a PHP-FPM pool each, cPanel, Plesk), what counts is that the web process wrote it; what you upload by SFTP or FTP with that same account does not | `sudo arx restore <id>` only if it was yours |
+| "A new script with the signature of a webshell appeared …", or "a script that was already in … now carries the signature of a webshell" (high) | Alerted, nothing moved: it belongs to a site's account, and what wrote it was neither the web server nor someone who logged in (a scheduled task, a deployment), or it was not seen who wrote it. Logging in is SSH, SFTP, FTP, the console or a desktop; `su`, cron or a timer is not | Not yours: take it out, change the site's passwords and look at what that account has scheduled (crontab, `at`, timers) |
+| "A new script appeared …, and it was not seen who wrote it" (low; high in an upload directory) | Alerted, nothing moved: it is only said when some notice of what was being written there was lost | A deployment of yours: `sudo arx accept <id>`. Otherwise take it out |
 | "The web server injected webshell code into an existing script" (critical) | Alerted; the quarantine waits for you (it would take that page down) | `sudo arx authorize <id>`, then restore the page from your deployment |
 | "The web server rewrote an existing script" (medium), or "rewrote N scripts (an update from the panel?)" (low) | Alerted | An update: `sudo arx accept <id>`. Otherwise compare the page with your deployment |
 | "… called …php: a script the web server itself wrote N min ago" (critical when that script carries a webshell signature; high otherwise, also in an upload directory: a plugin just installed from the panel looks the same. A `.user.ini` or `.htaccess` only has a signature when `auto_prepend_file` points into the uploads, a temporary directory or outside the web root, or when a handler turns `.jpg`, `.png`, `.txt`… into PHP or CGI; Wordfence, NinjaFirewall, cPanel MultiPHP and WordPress permalinks do not) | Critical: moved the script to quarantine and blocked the caller (temporary) when the answer was 2xx and the kernel saw that address really connect to the web ports (conntrack: an established connection, two when the access log can be written by the web account, as with nginx on Debian, Ubuntu or RHEL after logrotate; a forged SYN is not enough). Never an own, internal, cloud-metadata or CDN address, nor a proxy the web server trusts (`set_real_ip_from`, `RemoteIPTrustedProxy`) or listed in `web.trusted_proxies` in the configuration. An address that brings a large share of the traffic is only mentioned. The same rules decide whether an HTTP brute force is blocked | Critical: treat the site as compromised and find how the script got there. High: check that script; a plugin of yours: `sudo arx accept <id>` |
@@ -2231,8 +2259,10 @@ tool for creating bots is itself a bot called **@BotFather**.
    screenshots or tickets. Copy it: you will paste it into Arx in the next step.
 
 Use one bot per server, created only for Arx. Do not reuse a bot that another program already uses:
-two programs cannot read the same bot's messages (Arx would warn that "another program is reading this
-bot's messages" and keep Telegram for outgoing alerts only).
+two programs cannot read the same bot's messages. If another one reads them, someone else has the token: Arx raises a
+high alert on every channel (`another program is reading the messages of Arx's Telegram bot`), and `arx doctor` keeps
+saying it. Readings now and then count too: Arx adds up those of the last 7 days, also across restarts. **Renew the token:** in Telegram, open @BotFather, send `/revoke`, choose the bot and paste the new token into
+`sudo arx setup` (step 6). Until then, do not send codes in that chat.
 
 ### 9.3 Step 3: connect the bot to Arx
 
@@ -2740,15 +2770,28 @@ not count, and gives the exact order to lock it anyway: `sudo arx authorize <id>
   never the other sessions of the same account. A process an administrator started with `sudo -u <account>` keeps the
   administrator's login uid, so the administrator's address is never taken as the origin of that account's intrusion:
   Arx leaves the origin unknown rather than block whoever ran `sudo`.
-- The safety brake caps automatic actions per hour at three levels, and past the cap Arx only observes:
-  - per origin: at most 3 for the same unit, program or account (not for an attacker's IP: cutting it again
-    adds no risk, and every step of an attack from one IP is contained);
-  - per kind of action: 20 for the network (IPs, ports), 10 for processes, 6 for services, 6 for the rest;
-  - in total: 40.
+- The safety brake caps automatic actions per hour. Each actor (an account, a service, a container) has its own quota,
+  so what one spends the others do not pay:
+  - per actor and kind of action: 10 on processes, 20 on ports, 6 on services, 6 on the rest, and at most 3 of a kind
+    on the same unit or program;
+  - in total: 40 on the whole server, and one single actor never counts for more than 8 of them. Past the total, Arx
+    only observes;
+  - what comes from the network (blocking an address) has quotas of its own and never spends these;
+  - what Arx cannot attribute to anyone is contained by what it does know (the parent process, the file, the kind of
+    finding), and all of it together counts as one actor.
 
-  Critical findings keep a small reserve at every level, and the brake re-arms by itself. Because each
-  kind has its own share, an attacker who makes noise from many IPs cannot use it up to blind the
-  containment of processes.
+  Critical findings keep a small reserve at every level, and the brake re-arms by itself.
+
+  **An actor that uses up its quota stays contained.** What it does next goes into one single containment of its own,
+  which grows with it and is undone at once (`arx undo <id>`): its flagged processes held or without network. If the
+  signs are unequivocal (a miner, a reverse shell, a memory-only program…), an ordinary account is also frozen whole
+  for 60 minutes: its sessions, what it has in cron, everything it runs. A Docker, Podman or nerdctl container is frozen
+  whole when whoever acts in it is the account that runs it. Never frozen whole: a service (only its flagged processes
+  stop; the service goes on), root, an account that administers the server or that has an administration session open,
+  a system account, the session Arx itself runs in, and what you marked `out_of_bounds`. If you already released it
+  today, the same signs do not freeze it again; a new one does ([7.4](#74-arx-undo-undo-anything-arx-did-on-its-own)).
+  Who the actor is comes from the kernel: an account's slice of cgroups, the container, the login session (it survives
+  `sudo` and `su`, and owns that account's cron jobs), the account of the process or its unit.
 - Slowing down a flood has its own hourly limit, so an attacker cannot use up the safety brake with
   cheap actions first.
 - An account cannot be locked if that would leave nobody able to administer the server.
@@ -2866,6 +2909,28 @@ kernel never reported (credentials written in memory) is found every minute. A s
 folders (Oracle, SAP, PBS in /opt) that only root can change is a reason too, checked against its package afterwards:
 if no package installed it, you get a high alert and nothing is stopped.
 
+A set-uid program is the reason of the root it gets **while the kernel loads it**, and of nothing else. Arx reads that
+from the order of the kernel's own notices: the change of credentials and, right after it, the end of the load. A
+program loaded without its privileges (`no_new_privs`, a traced process, a `nosuid` mount) is no reason for a root that
+comes later, and neither is one that does anything else before its load ends.
+
+**A program that gives privileges is a reason only while it is the one that was checked.** Every time someone runs a
+set-uid or set-gid program, or one with file capabilities, learned or not, Arx reads its content the way the kernel
+does and compares it with the content it checked for that file: the one its package installed (the sealed manifest or
+the signed rpm header) or the one on the disk. The date and the size are never taken as proof. It is compared when the
+program is run and again when its process becomes root for good. If it is another, the alert is critical, the process of
+an account that does not administer is stopped, and Arx drops the file from the kernel's memory, so that the next run
+reads the disk again.
+
+With the gate in `prevent` mode, what the kernel has in memory when the program is run is compared first, for every
+account, root included. If it is another content, Arx drops it from memory and reads it again: if it matches, it runs;
+if not, nobody runs that program until it matches (end the processes that have it loaded or reboot, and reinstall its
+package if it still does not match). It is done in a thread of its own: nothing else in the server waits for it. A
+package update is not an alert: the new version is checked against its package before it counts. Each account has a
+quota of what is read again for it (32 MiB per second, 128 MiB at once), far above any normal use; past it, its runs
+wait for their turn, at most one second, and then are refused. If the server is too busy to compare in that second, the
+program runs, it is compared while it runs, and `arx doctor` says how many and from which accounts when it repeats.
+
 **What the kernel refuses and what it only records.** With the bpf LSM (section 10.5) and `kernel.guard: enforce` (the
 default):
 
@@ -2873,7 +2938,7 @@ default):
 |---|---|---|---|
 | Becoming root with an abused capability (`setuid`) | **Refused** and stopped | **Refused** and stopped | Recorded (info) |
 | Taking a sensitive group (0, disk, docker, shadow, sudo, wheel, adm) with `setgid`/`setgroups`, from the host's user namespace | **Refused** and stopped | Recorded | Recorded (info) |
-| Loading a BPF program (modguard) | **Refused** | Recorded | Recorded |
+| Loading a BPF program, with what the kernel asks for to load it (modguard) | **Refused** | Recorded | Recorded |
 | Opening the memory of sshd, sudo or a key agent | Recorded (high) | Recorded (high if its program is from a package; critical, and the reader is suspended, if not) | Recorded (info) |
 | Writing a mounted disk, BLKPG, its pass-through device | Recorded (high) | Recorded; stopped only from a temp path or a program in no package | Recorded (info) |
 | Connecting to another person's SSH agent | Recorded (high) | Recorded; stopped only from a temp path or a program in no package | Recorded (info) |
@@ -2928,7 +2993,8 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | `/proc/kcore`; BPF writing into another process | **Refused** | **Refused** | Recorded |
 | `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | Recorded |
 | Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted | Recorded |
-| MSR, I/O ports, PCI, hibernation, kexec (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
+| Loading a kernel for kexec, or a crash kernel other than your distribution's kdump, with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
+| MSR, I/O ports, PCI, hibernation (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
 
 Container runtimes keep working: runc runs a sealed copy of itself from memory, and that copy is let through only once
 Arx has verified it as a runtime; a runtime in another place (k3s, rke2, a snap, /opt) is found next to the running
@@ -3354,6 +3420,26 @@ The change to the boot line it makes is not an integrity alert, once: the exact 
 undo it, and the new `/proc/cmdline` on the next boot. Any other change to the same lines, or the same change later,
 is.
 
+**Modules loaded on demand (0.1.2).** Opening a socket of a rare family or asking for an algorithm makes the kernel load
+the module that serves it, whoever asks. When the RUNNING kernel has a known flaw that is reached through one of those
+modules, not fixed yet in it, and this server does not use the module, Arx proposes `modblock:<name>`:
+
+- **How it knows:** by the version the running kernel itself reports, compared with the one in which YOUR distribution
+  fixed that flaw, with its backports (Debian by kernel branch, Ubuntu by base kernel and flavour, RHEL, Rocky Linux and
+  AlmaLinux by minor release). It proposes when it knows the version that fixes the flaw in your distribution and the
+  running kernel does not have it.
+- **What changes:** Arx's own file `/etc/modprobe.d/arx-modblock.conf` tells modprobe not to load those modules. It works
+  at once. The proposal lists them, says what stops working (IPsec tunnels, for example) and why it cannot be applied
+  when something here uses them: loaded now, loaded before on this server, a program that needs them is installed
+  (NetworkManager's VPNs too), a BitLocker or TrueCrypt disk, or FIPS mode.
+- **How to undo it:** `sudo arx undo modblock:<name>`. The real fix is your distribution's kernel update and a reboot:
+  once the running kernel has it, `arx proposals` says the block is no longer needed.
+
+The hardening score counts it («no known kernel flaw within any account's reach»). And with the bpf LSM, if an account
+other than root makes the kernel load a module never loaded on this server before, the alert says who, with which
+program and through what. If a service asked for it because of what someone did with it (a NetworkManager VPN, a udisks
+disk, a libvirt machine), it says "via" that service and how to see who it was.
+
 **Landlock (0.1.2).** For each service that listens on the network and that Arx has observed long enough, Arx
 proposes `landlock:<unit>`: the kernel confines that service to what it was seen doing (run only its own programs,
 write only in its own directories, listen and connect only on its learned ports from Linux 6.7). A webshell or an
@@ -3473,7 +3559,8 @@ mode, any domain made permissive, how many profiles enforce, and whether the pol
 the host (clock, disk, nftables, cgroup v2, and each program Arx uses that is only outside the system folders,
 such as a docker from snap or a zfs built by hand, with what Arx does not do because of it; a file the system proxy
 or language would come from that is not only root's; and whether only root can write in /usr/local), and that the key of Arx's repository on this server is the one of this
-version (`repo_keys`). Each problem comes with the one command that fixes it. Exit code: 0 everything
+version (`repo_keys`), and whether the programs that give root are compared in time, or one of them still holds another
+content (`privileged`). Each problem comes with the one command that fixes it. Exit code: 0 everything
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 
 **The `vitals` line is the guard's own health** (since 0.1.2): a sensor thread that died or hung, a detector that
@@ -3714,9 +3801,23 @@ week ends, what nobody accepted is denied. A malicious hash is always denied. In
 server; a unit of a system that runs inside it (LXC, nspawn) is written with the path of its cgroup, for example
 `--unit lxc.payload.web/system.slice/app.service`. **Administrators' sessions (root, sudo,
 wheel) are never in the way.** A denial is a high finding ("blocked before it ran"), with the service or the account
-that tried; in observe mode, a low one ("the gate would have blocked"). For an account it is also a step of its
+that tried; in observe mode, a low one ("the gate would have blocked"). Many different programs denied to the same one
+in a few minutes make one single finding, and the gate goes on denying them: one account, service or container alone, or
+several ordinary accounts, never sends the gate back to observing. For an account it is also a step of its
 story (section 10.1): right after a login from a new place, with a key just added, it confirms an intrusion and the
 account is contained.
+
+When something general breaks several services at once (an update, a setting of the whole server), the gate watches those
+services for an hour instead of stopping them, and everything else stays as it was. It takes four services of the system
+denied within ten minutes, at least three of them exactly as their signed package left them, and only for what root or a
+system account runs. You get a high finding with the services, the time it ends and the packages that had just changed. A
+service whose unit somebody created or changed in the last hour, and not its package, stays denied and makes the finding
+critical. When the hour ends the gate prevents again by itself and tells you what ran meanwhile, so that you can allow
+what they need for good (`sudo arx gate allow <path> --unit <unit>`). A gate that restarts meanwhile prevents until the
+guard has said again whose each of those services is; after a reboot of the server it simply prevents. `sudo arx gate`
+lists the services it is only watching, and `sudo arx gate prevent` ends it at once: the gate does not go back to only
+watching those services by itself until a week goes by with nothing of theirs denied. A known malicious hash never runs,
+not even then.
 
 Why it cannot hang your server: it **never marks system binaries** (an exec from `/usr/bin` never waits for Arx,
 whatever happens to the gate); it runs **without a CPU cap** and with the highest weight; and systemd watches it
@@ -4048,7 +4149,9 @@ arrives as a module (Diamorphine, Reptile, Singularity) or by swapping the whole
 
 ```bash
 sudo arx protect modules                       # what is on: only signed, the guard, an open window
-sudo arx protect modules unlock --minutes 10   # a session may load (signed) modules for a while (asks for your account)
+sudo arx protect modules unlock --minutes 10   # your session may load (signed) modules for a while (asks for your account)
+sudo arx protect modules unlock --kdump        # also accept kdump's files as they are now
+sudo arx protect modules unlock --keep-kexec   # also keep the kexec kernel you load when the window closes
 sudo arx protect modules lock                  # close the window now
 sudo arx protect modules signed on|auto|off    # «only signed»: on now, Arx decides (default), or never (account)
 sudo arx protect modules guard enforce|observe|off   # the session rule (observe and off ask for your account)
@@ -4064,7 +4167,27 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
 2. **The session rule (bpf LSM).** Two kernel programs record every load of a module or a kexec kernel: who, which
    account, from where, and what was decided. From an interactive session (a shell, `sudo` inside it) it is refused
    unless you opened a window with your account; a service (dockerd), the loads the kernel itself asks for and the boot
-   are not touched. Editing the configuration to loosen it changes nothing without an account.
+   are not touched. Editing the configuration to loosen it changes nothing without an account. The window is good for the
+   session that opens it and no other: open it from the terminal you are going to load from.
+
+   **A kernel for kexec needs the window from everyone (0.1.2).** With self-protection on, loading one is refused to a
+   session, a service, a systemd-run unit or a container alike, with a critical alert that says who, from where and how
+   to do it. To restart through kexec: `sudo arx protect modules unlock --minutes 10`, then `sudo systemctl kexec`. A
+   normal reboot and `systemctl soft-reboot` need nothing. If a kexec kernel that was not there before is still loaded
+   when the window closes, Arx unloads it and says so; with `--keep-kexec` it stays.
+
+   **Your distribution's kdump keeps working.** At boot Arx recognizes the crash kernel its service loads: by the
+   program, the unit and the kernel of their packages, and by the initramfs its own tool generated. It lets it load and
+   records it with the unit, the program and the files. In the same boot it can load that same one again, if you restart
+   its service, and the one an update of its packages brings: Arx verifies the distribution's signature and, if needed,
+   restarts the service itself. It also restarts it if kdump started before Arx could check what it loads. To load a
+   different one, open the window and then `sudo systemctl restart kdump` (RHEL family) or `kdump-tools` (Debian,
+   Ubuntu). If you changed its configuration, generated the initramfs yourself outside a window, or use a kexec or a
+   kernel your distribution does not sign, accept them when you open it: `sudo arx protect modules unlock --kdump`. If
+   it does not let it load, the alert says why, and `sudo arx protect modules` says how it stands.
+
+   On Linux 6.3 or later `arx proposals` also offers `sysctl:kernel.kexec_load_limit_reboot`: no restart through kexec at
+   all until the next reboot, where nothing uses it.
 3. **Arx's own programs can't be taken.** A third program refuses anything that is not Arx a descriptor of Arx's BPF
    programs, maps or links by their id, the step needed to detach them or empty their maps.
 
@@ -4447,7 +4570,7 @@ hours and `/mute`, only critical ones.
 **The bot does not answer commands.** Control from the chat must be enabled (`arx setup`, step 6, "y"),
 Arx must be guarding (`systemctl status arx`), and you must write from the chat Arx detected. If the
 journal says "Another program is reading this bot's messages", another program uses the same bot
-token: create a bot only for Arx (section 9.2).
+token: renew it, and give Arx a bot of its own (section 9.2).
 
 **Every code is rejected.** Set your phone's clock to automatic, and the server's clock too
 (`timedatectl`). Each code works once: wait for the next one. After 3 wrong codes in a row, Arx makes you wait (30 s,
@@ -4469,8 +4592,9 @@ confined it. It keeps running. `sudo arx accept <id>` gives it back its network.
 **Something is blocked and I don't want to wait 60 minutes.** `sudo arx unblock <ip|id>`, then
 `sudo arx accept <id>` so it is not blocked again.
 
-**`⚠ SAFETY BRAKE active`.** 40 automatic actions in the last hour. Arx only alerts for now. Review
-`sudo arx status` and the incidents; it re-arms by itself.
+**`⚠ SAFETY BRAKE active`.** 40 automatic actions in the last hour, from several actors. Arx only alerts for now. Review
+`sudo arx status` and the incidents; it re-arms by itself. A line «hourly quota used up: actions on processes of account
+…» is different: that account alone used up its share, and it stays contained ([10.3](#103-guardrails)).
 
 **"Arx is losing events".** Something is flooding the server with new programs. The alert names
 who. If it is yours (a big build, a test), it is harmless; with `--enforce`, an unprivileged source
@@ -4554,7 +4678,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 `arx intel`, `arx vaccines`, `arx proposals`, `arx telemetry`).
 
 **Internal:** `witness serve` and `console serve` (foreground) are started by their systemd units; `remote serve` is
-the forced command of `arx remote`. `service stopped`, `service down`, `service shutdown-check` and
+the forced command of `arx remote`. `service stopped`, `service down`, `service shutdown-check`, `service mend` and
 `service refresh-maintenance` are run by the systemd units and the package upgrade. `gate relay` is started by the
 guardian during a package upgrade: it keeps the gate's protection in the kernel and hands it to the new gate. Not for
 manual use.

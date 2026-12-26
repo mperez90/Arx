@@ -33,7 +33,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import fanfd, statsig
+from arx.modules import fanfd, statsig, vitals
 from arx.textio import textlines
 from arx.statelock import serialized
 
@@ -1292,8 +1292,9 @@ class Watch:
             return cache[cgroup]
         m = _TRANSIENT.search(cgroup)
         unit = m.group(0).strip("/").rsplit("/", 1)[-1] if m else ""
+        from arx.modules import selfprotect
         try:
-            born = os.stat(f"/sys/fs/cgroup/{cgroup}").st_ctime
+            born = selfprotect._cg_stat(f"{selfprotect.CGROUP_ROOT}/{cgroup}").st_ctime
         except OSError:
             born = None
         try:
@@ -1847,6 +1848,52 @@ class Watch:
         if self.wake:
             self.wake("ransomware")
 
+    def _round(self, libc, poll) -> None:
+        """Una vuelta: espera a que haya algo, vuelve a marcar cuando toca y mira lo que llegó."""
+        try:
+            ready = poll.poll(POLL_MS)
+        except OSError:
+            _state["errors"] += 1
+            time.sleep(0.1)
+            return
+        now = time.monotonic()
+        if now - self._marked_at >= MARK_EVERY_S:
+            self._marked_at = now
+            self.mark(libc)   # montajes nuevos (un disco de datos que se monta después)
+        if now - self._canary_at >= CANARY_CHECK_S:
+            self._canary_at = now
+            if self._canaries_moved():
+                self.mark_canaries(libc)
+        if not ready:
+            return
+        if self.del_fd >= 0 and any(fd == self.del_fd for fd, _ev in ready):
+            try:
+                from arx.modules import privwatch
+                self.handle_deletes(os.read(self.del_fd, 65536), admins=privwatch._state.get("admins"))
+            except BlockingIOError:
+                pass
+            except Exception:  # noqa: BLE001 - un evento raro no para el vigía
+                _state["errors"] += 1
+            if not any(fd == self.fd for fd, _ev in ready):
+                return
+        try:
+            data = os.read(self.fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            _state["errors"] += 1
+            time.sleep(0.1)
+            return
+        for mask, efd, pid in parse(data):
+            if mask & FAN_Q_OVERFLOW:
+                _state["overflow"] += 1
+                _watch.update(since=None)   # se tiraron escrituras: ninguna raíz se da por quieta
+            if efd >= 0:
+                try:
+                    self.handle(efd, pid, mask)
+                except Exception:  # noqa: BLE001 - un evento raro no para el vigía
+                    _state["errors"] += 1
+
     def run(self, libc) -> None:
         try:
             self.mark(libc)
@@ -1857,53 +1904,19 @@ class Watch:
             poll.register(self.fd, select.POLLIN)
             if self.del_fd >= 0:
                 poll.register(self.del_fd, select.POLLIN)
-            marked_at = canary_at = time.monotonic()
+            self._marked_at = self._canary_at = time.monotonic()
             if self._canaries_moved():
                 self.mark_canaries(libc)
             while not _stop.is_set():
                 try:
-                    ready = poll.poll(POLL_MS)
-                except OSError:
+                    self._round(libc, poll)
+                except Exception as err:  # noqa: BLE001 - una vuelta rara no para el vigía
                     _state["errors"] += 1
+                    vitals.swallowed("ransomware.run", err)
                     time.sleep(0.1)
-                    continue
-                now = time.monotonic()
-                if now - marked_at >= MARK_EVERY_S:
-                    self.mark(libc)   # montajes nuevos (un disco de datos que se monta después)
-                    marked_at = now
-                if now - canary_at >= CANARY_CHECK_S:
-                    canary_at = now
-                    if self._canaries_moved():
-                        self.mark_canaries(libc)
-                if not ready:
-                    continue
-                if self.del_fd >= 0 and any(fd == self.del_fd for fd, _ev in ready):
-                    try:
-                        from arx.modules import privwatch
-                        self.handle_deletes(os.read(self.del_fd, 65536), admins=privwatch._state.get("admins"))
-                    except BlockingIOError:
-                        pass
-                    except Exception:  # noqa: BLE001 - un evento raro no para el vigía
-                        _state["errors"] += 1
-                    if not any(fd == self.fd for fd, _ev in ready):
-                        continue
-                try:
-                    data = os.read(self.fd, 65536)
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    _state["errors"] += 1
-                    time.sleep(0.1)
-                    continue
-                for mask, efd, pid in parse(data):
-                    if mask & FAN_Q_OVERFLOW:
-                        _state["overflow"] += 1
-                        _watch.update(since=None)   # se tiraron escrituras: ninguna raíz se da por quieta
-                    if efd >= 0:
-                        try:
-                            self.handle(efd, pid, mask)
-                        except Exception:  # noqa: BLE001 - un evento raro no para el vigía
-                            _state["errors"] += 1
+        except Exception:   # no llegó a empezar: lo cuenta vitals.thread_died
+            _state["mode"] = "failed"
+            raise
         finally:
             _state["mode"] = "off" if _stop.is_set() else _state["mode"]
             fanfd.retire(self.fd)

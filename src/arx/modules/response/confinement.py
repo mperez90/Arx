@@ -5,14 +5,17 @@ import ipaddress
 import os
 import re
 import signal
+import stat
 import subprocess
 import time
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import procid, recon, vitals
+from arx.modules import procid, recon, safepath, vitals
 from arx.modules.response import _base, actuators, blocking, freezer, intents, nft, policy
 from arx.textio import textlines
+
+CGROUP_FS = "/sys/fs/cgroup"
 
 
 # ── confinamiento (decisión E): el programa sigue, pero no sale a la red ──────
@@ -69,11 +72,9 @@ def _pin_confinement(name: str, path: str, set_name: str) -> None:
         os.makedirs(d, exist_ok=True)
         # B98 (rc10, Rocky 9 con systemd 252): sin esto, el guardián avisaba en alto de su propio drop-in como «unidad
         # nueva» (persistencia) justo después de confinar
-        integrity.register_own(target, text)
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(text)
-    except OSError:
-        integrity.forget_own(target)
+        integrity.place_own(target, text)
+    except OSError as e:
+        config.say_unwritten(target, e)
         return
     runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
 
@@ -137,10 +138,7 @@ def _strip_arx_nftset(name: str) -> bool:
         else:
             # sin el «NFTSet=» vacío que deja set-property al principio: ese vaciaría también lo del administrador
             body = [ln for ln in keep if ln.strip() != "NFTSet="]
-            tmp = path + ".arx-tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(body) + "\n")
-            os.replace(tmp, path)
+            safepath.put(path, "\n".join(body) + "\n", 0o644)
     except OSError:
         return False
     return True
@@ -163,18 +161,21 @@ def _pin_ssh_live(levels: set[int]) -> None:
                                  capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return
-    ports = "{ " + ", ".join(str(p) for p in sorted(policy.ssh_ports())) + " }"
+    from arx.modules import tablestate
+    ports = sorted(policy.ssh_ports())
     for level in sorted(levels):
-        set_name = _CONFINE_SETS.get(level)
-        if not set_name or f"{_SSH_LIVE_MARK}-{level}" in listing:
+        if level not in _CONFINE_SETS or f"{_SSH_LIVE_MARK}-{level}" in listing:
             continue
-        r = runcmd.run(["nft", "insert", "rule", "inet", "arx", "output", "tcp", "sport", ports,
-                            "socket", "cgroupv2", "level", str(level), f"@{set_name}", "accept",
-                            "comment", f"{_SSH_LIVE_MARK}-{level}"], capture_output=True, text=True, timeout=15)
+        tablestate.pinned(ports)   # antes: si no, se tomaría por una regla de otro
+        rule = ["nft", "insert", "rule", "inet", "arx", "output", *ssh_live_rule(level, ports)]
+        r = runcmd.run([*rule, "comment", f"{_SSH_LIVE_MARK}-{level}"], capture_output=True, text=True, timeout=15)
         if r.returncode != 0:  # un nft viejo sin `comment`: la regla importa más que su etiqueta
-            runcmd.run(["nft", "insert", "rule", "inet", "arx", "output", "tcp", "sport", ports,
-                            "socket", "cgroupv2", "level", str(level), f"@{set_name}", "accept"],
-                           capture_output=True, text=True, timeout=15)
+            runcmd.run(rule, capture_output=True, text=True, timeout=15)
+
+
+def ssh_live_rule(level: int, ports: list[int]) -> list[str]:
+    return ["tcp", "sport", "{ " + ", ".join(map(str, ports)) + " }", "socket", "cgroupv2", "level", str(level),
+            f"@{_CONFINE_SETS[level]}", "accept"]
 
 
 def _unpin_ssh_live() -> None:
@@ -260,7 +261,8 @@ _UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/generator", "/run/systemd/gen
 
 def _ssh_templates() -> list[str]:
     """Las plantillas de sshd por conexión de este host (socket con Accept=yes; el generador de ssh de systemd)."""
-    return [t for t in _SSH_TEMPLATES if os.path.isdir(f"/sys/fs/cgroup/system.slice/system-{t}.slice")
+    from arx.modules import selfprotect
+    return [t for t in _SSH_TEMPLATES if selfprotect._cg_isdir(f"{CGROUP_FS}/system.slice/system-{t}.slice")
             or any(os.path.exists(os.path.join(d, f"{t}@.service")) for d in _UNIT_DIRS)]
 
 
@@ -280,9 +282,8 @@ def _confine_ssh_instances(allow: list) -> list[dict]:
         d = os.path.join(_SYSTEMD_DIR, f"{t}@.service.d")
         try:
             os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, _ALLOW_DROPIN), "w", encoding="utf-8") as f:
-                f.write("# Arx: connections without outbound network, except what they need to authenticate.\n"
-                        "[Service]\n" + "\n".join(lines) + "\n")
+            safepath.put(os.path.join(d, _ALLOW_DROPIN), "# Arx: connections without outbound network, except what they need "
+                         "to authenticate.\n[Service]\n" + "\n".join(lines) + "\n", 0o644)
         except OSError:
             continue
         for name, elements in _allow_elements(path, allow).items():  # ya, si el slice existe
@@ -341,9 +342,19 @@ def _ensure_allow_sets(level: int) -> bool:
                                  timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return False
+    for argv in allow_cmds(level, listing):
+        try:
+            if runcmd.run(argv, capture_output=True, text=True, timeout=15).returncode != 0:
+                return False
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return True
+
+
+def allow_cmds(level: int, listing: str) -> list[list[str]]:
+    cmds = []
     for fam, addr in ((4, "ip"), (6, "ip6")):
         name = _allow_set(level, fam)
-        cmds = []
         if f"set {name} " not in listing:
             cmds.append(["nft", "add", "set", "inet", "arx", name, "{", "typeof", "socket", "cgroupv2", "level",
                          str(level), ".", "meta", "l4proto", ".", addr, "daddr", ".", "th", "dport;", "}"])
@@ -351,13 +362,7 @@ def _ensure_allow_sets(level: int) -> bool:
             cmds.append(["nft", "insert", "rule", "inet", "arx", "output", "ct", "direction", "original", "socket",
                          "cgroupv2", "level", str(level), ".", "meta", "l4proto", ".", addr, "daddr", ".", "th",
                          "dport", f"@{name}", "accept"])
-        for argv in cmds:
-            try:
-                if runcmd.run(argv, capture_output=True, text=True, timeout=15).returncode != 0:
-                    return False
-            except (OSError, subprocess.TimeoutExpired):
-                return False
-    return True
+    return cmds
 
 
 def _allow_elements(path: str, allow: list) -> dict[str, str]:
@@ -383,9 +388,8 @@ def _pin_allow(unit: str, path: str, allow: list) -> bool:
     d = os.path.join(_SYSTEMD_DIR, f"{unit}.d")
     try:
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, _ALLOW_DROPIN), "w", encoding="utf-8") as f:
-            f.write("# Arx: what this service needs to keep authenticating while confined.\n[Service]\n"
-                    + "\n".join(lines) + "\n")
+        safepath.put(os.path.join(d, _ALLOW_DROPIN), "# Arx: what this service needs to keep authenticating while confined.\n"
+                     "[Service]\n" + "\n".join(lines) + "\n", 0o644)
     except OSError:
         return False
     runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
@@ -438,7 +442,7 @@ def release_all_confinements() -> int:
             if isinstance(revert, dict) and revert.get("tool") == "confine":
                 _release_confinement(revert)
                 n += 1
-            elif isinstance(revert, dict) and revert.get("tool") == "sigstop":
+            elif isinstance(revert, dict) and revert.get("tool") in ("sigstop", "acct_freeze", "ctr_freeze"):
                 # tercera ronda (O-N3): lo retenido, igual: sin Arx nadie lo soltaría (las celdas solo se descongelan
                 # escribiendo a mano en cgroup.freeze, y parar la zona lo mata). Vuelve a su cgroup y sigue
                 try:
@@ -474,8 +478,10 @@ def _nft_setup_confine() -> bool:
     if not nft._nft_setup():
         return False
     listing = nft._table_listing()
-    if listing is None:
-        return False
+    return listing is not None and nft._run_nft_cmds(confine_cmds(listing))
+
+
+def confine_cmds(listing: str) -> list[list[str]]:
     cmds = []
     for level, name in _CONFINE_SETS.items():
         if f"set {name} " not in listing:
@@ -488,12 +494,13 @@ def _nft_setup_confine() -> bool:
                      ["nft", "add", "rule", "inet", "arx", "output", "ct", "direction", "original",
                       "socket", "cgroupv2", "level", str(level), f"@{name}", "meta", "l4proto",
                       "{", "tcp,", "udp", "}", "th", "dport", "53", "drop"]]
-    return nft._run_nft_cmds(cmds)
+    return cmds
 
 
 def _can_confine() -> bool:
+    from arx.modules import selfprotect
     return (_base._is_linux_root() and nft._nft_available() and bool(runcmd.tool("busctl"))
-            and os.path.exists("/sys/fs/cgroup/cgroup.controllers") and _nft_setup_confine())
+            and selfprotect.cg_is_unified(CGROUP_FS) and _nft_setup_confine())
 
 
 def _cgroup_of(pid: int) -> str | None:
@@ -867,6 +874,7 @@ def _merge_into(fp, tool: str, exe: str, part: dict) -> bool:
 def _restore_confinements(report: dict | None = None) -> int:
     """Tras un reinicio o un `flush`, los confinamientos vuelven: no caducan. En `report["failed"]` cuenta lo que no
     se pudo comprobar o reponer (entonces no se da el estado por bueno)."""
+    from arx.modules import selfprotect
     restored = 0
     report = report if report is not None else {}
     report.setdefault("failed", 0)
@@ -881,7 +889,13 @@ def _restore_confinements(report: dict | None = None) -> int:
                     or not _CGROUP_PATH_RE.match(path) or ".." in path:
                 continue   # 03-H13: lo que va a nft, validado también al reponer (el registro se puede editar)
             asked.add((path, set_name))
-            if not os.path.isdir(f"/sys/fs/cgroup/{path}"):
+            try:   # desde la copia del árbol: un cgroup tapado por un montaje no se queda sin su confinamiento
+                if not stat.S_ISDIR(selfprotect._cg_stat(f"{CGROUP_FS}/{path}").st_mode):
+                    continue
+            except selfprotect.NoTree:
+                report["failed"] += 1   # sin poder mirarlo no se da por parado (cg_tree_findings lo dice)
+                continue
+            except OSError:
                 continue  # el servicio está parado o el proceso ya no existe
             try:
                 there = runcmd.run(["nft", "get", "element", "inet", "arx", set_name,
@@ -898,8 +912,8 @@ def _restore_confinements(report: dict | None = None) -> int:
                 if entry.get("unit") and isinstance(entry.get("allow"), list):
                     _pin_allow(str(entry["unit"]), path, _valid_allow(entry["allow"]))
         for e in revert.get("templates") or []:  # las conexiones por instancia: el slice, si ya existe
-            if isinstance(e, dict) and e.get("template") in _SSH_TEMPLATES and os.path.isdir(
-                    f"/sys/fs/cgroup/system.slice/system-{e['template']}.slice"):
+            if isinstance(e, dict) and e.get("template") in _SSH_TEMPLATES and selfprotect._cg_isdir(
+                    f"{CGROUP_FS}/system.slice/system-{e['template']}.slice"):
                 path = f"system.slice/system-{e['template']}.slice"
                 for name, elements in _allow_elements(path, _valid_allow(e.get("allow"))).items():
                     runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {elements} }}"],

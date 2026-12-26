@@ -224,6 +224,7 @@ class GuardResilienceTests(unittest.TestCase):
              mock.patch.object(self.r, "restore_kernel_blocks", side_effect=OSError("x")), \
              mock.patch.object(self.r, "ensure_nft_tracking", lambda: False), \
              mock.patch.object(self.b, "snapshot", lambda: {"sets": {}, "gauges": {}}), \
+             mock.patch("arx.modules.nethooks.findings", lambda *a: []), \
              mock.patch.object(self.s, "collect_events",
                                lambda: [{"sev": "high", "kind": "gauge", "detail": "sigue viendo", "why": "w"}]), \
              mock.patch("sys.stdout"):

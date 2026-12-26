@@ -63,10 +63,10 @@ import threading
 import time
 import weakref
 
-from arx import runcmd
+from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import statsig, vitals
+from arx.modules import fusefence, statsig, vitals
 from arx.textio import textlines
 
 # ── lo que se suma a kguard ───────────────────────────────────────────────────
@@ -825,7 +825,7 @@ def track_exec_program(off: dict, fds: dict) -> bytes:
         b.ldx_w(3, 2, off["i_uid"]), ("jeq_imm", 3, 0, "grant"),
         # revisión de L1 (#16): en un montaje idmapped el núcleo eleva por el dueño traducido, no por el crudo: el
         # set-uid que el núcleo aplicó vale
-        b.ldx_dw(9, 7, off["bprm_file"]), *_idmapped(off, 9, "grant", "ti"),
+        b.ldx_dw(9, 7, off["bprm_file"]), ("jeq_imm", 9, 0, "try_exe"), *_idmapped(off, 9, "grant", "ti"),
         "try_exe",
         *([b.ldx_dw(2, 7, exe), ("jeq_imm", 2, 0, "out"),
            b.ldx_dw(2, 2, off["f_inode"]), ("jeq_imm", 2, 0, "out"),
@@ -1077,12 +1077,14 @@ def _btrfs_devs(mountinfo: str | None = None) -> set:
 
 def pod_levels(root: str = "/sys/fs/cgroup") -> dict:
     """{id de cgroup: nivel}: los cgroups de nivel 2 que agrupan pods de Kubernetes (las clases de QoS, con el driver de
-    systemd o con cgroupfs): lo que cuenta en ellos es el pod (nivel 3), no la clase entera."""
+    systemd o con cgroupfs): lo que cuenta en ellos es el pod (nivel 3), no la clase entera. Lo pide el gate para el
+    núcleo: desde la raíz abierta del árbol (selfprotect._cg_stat)."""
+    from arx.modules import selfprotect
     out = {}
     for rel in ("kubepods.slice/kubepods-burstable.slice", "kubepods.slice/kubepods-besteffort.slice",
                 "kubepods/burstable", "kubepods/besteffort"):
         try:
-            out[os.stat(os.path.join(root, rel)).st_ino] = 3
+            out[selfprotect._cg_stat(os.path.join(root, rel), ns=False).st_ino] = 3
         except OSError:
             continue
     return out
@@ -1092,11 +1094,11 @@ def deep_levels(root: str = "/sys/fs/cgroup") -> dict:
     """{id de cgroup de nivel 2: nivel}: los que agrupan servicios o pods, para que cuente el de debajo. Un servicio dentro
     de un slice de nivel 2 (las instancias de una plantilla, system.slice/system-x.slice/x@1.service, o Slice=: como lo
     reconoce el gate, unitpath) y los pods de Kubernetes (pod_levels)."""
-    from arx.modules import unitpath
+    from arx.modules import selfprotect, unitpath
     out = {}
     for path, _unit in unitpath.running(root, (3,)):
         try:
-            out[os.stat(os.path.join(root, path.rsplit("/", 1)[0])).st_ino] = 3
+            out[selfprotect._cg_stat(os.path.join(root, path.rsplit("/", 1)[0]), ns=False).st_ino] = 3
         except OSError:
             continue
     out.update(pod_levels(root))
@@ -1203,7 +1205,8 @@ def _vt_candidate(off: dict, fds: dict, kind: str, arg: int, p: str, miss: str) 
             b.ldx_dw(2, 1, off["i_size"]), ("jeq_imm", 2, 0, miss)]
     if off.get("i_generation") is not None and fds.get("vcreated") is not None:
         out += [*_vt_fresh(off, fds, miss, f"{p}old", f"{p}f"),
-                f"{p}old", b.ldx_dw(1, 7, off["d_inode"]), *_vt_created_key(off, miss)]
+                # otra carga de d_inode: para el verificador (6.17+, 6.12.119+), otro puntero que puede ser nulo
+                f"{p}old", b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, miss), *_vt_created_key(off, miss)]
         if kind in ("path", "file") and fds.get("vwritten") is not None:
             out += [*_vt_counted(fds, miss, f"{p}nc"), f"{p}nc"]   # truncar lo ya contado al escribirlo: no otra vez
     return out + _vt_walk(off, fds, p, "hit", miss)
@@ -2671,17 +2674,7 @@ ESC_VALUE = 32            # ktime, cgroup de origen, raíz (ino), n
 
 def _raw_load(insns: bytes, name: bytes) -> int:
     """Un programa BPF_PROG_TYPE_RAW_TRACEPOINT (4.17+): no depende del LSM bpf."""
-    ibuf = ctypes.create_string_buffer(insns, len(insns))
-    lic = ctypes.create_string_buffer(b"GPL")
-    log = ctypes.create_string_buffer(1 << 16)
-    a = bytearray(b._attr([(0, "I", BPF_PROG_TYPE_RAW_TRACEPOINT), (4, "I", len(insns) // 8),
-                           (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic)), (24, "I", 1),
-                           (28, "I", 1 << 16), (32, "Q", ctypes.addressof(log))]))
-    a[48:48 + 16] = name[:15].ljust(16, b"\0")
-    try:
-        return b._sys(b.BPF_PROG_LOAD, bytes(a))
-    except b.BpfError as e:
-        raise b.BpfError(e.errno, f"{e.strerror}: {log.value.decode('ascii', 'replace')[-1500:]}") from None
+    return b.prog_load(insns, 0, name, 0, BPF_PROG_TYPE_RAW_TRACEPOINT, 0, lic=b"GPL")[0]
 
 
 def _raw_attach(prog_fd: int, tp: str) -> int:
@@ -3066,7 +3059,7 @@ def seed_containers(lin: "Lineage", proc: str = "/proc") -> int:
         if pid <= 2 or n >= MARKS_MAX // 2:
             continue
         try:
-            st = os.stat(f"{proc}/{pid}/root")
+            st = fusefence.proc_stat(f"{proc}/{pid}/root")
         except OSError:
             continue
         if (st.st_ino, st.st_dev) == (host.st_ino, host.st_dev):
@@ -3637,16 +3630,36 @@ TOOL_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib/systemd", "/lib
              "/usr/libexec/udisks2", "/usr/lib/udisks2", "/usr/libexec/fwupd", "/usr/lib/fwupd")
 
 
+_names: dict = {}              # directorio → (su firma, lo que tiene)
+
+
+def _names_in(d: str) -> frozenset:
+    """Los nombres que hay en un directorio, leídos otra vez solo si cambió."""
+    sig = statsig.settling_at(d)
+    if sig is None:
+        return frozenset()
+    hit = _names.get(d)
+    if hit is None or hit[0] != sig:
+        try:
+            hit = (sig, frozenset(os.listdir(d)))
+        except OSError:
+            return frozenset()
+        _names[d] = hit
+    return hit[1]
+
+
 def find_tools(names) -> list[str]:
     """Las rutas reales de esos programas en los directorios del sistema, solo si root las puso ahí y nadie más puede
     reescribirlas (procid.trusted_file): una copia en /tmp con el mismo nombre no cuenta."""
     from arx.modules import procid
     out: list[str] = []
+    dirs = [(d, _names_in(d)) for d in dict.fromkeys(os.path.realpath(d) for d in TOOL_DIRS)]     # /bin es /usr/bin: una vez
     for name in names:
-        for d in TOOL_DIRS:
-            p = os.path.join(d, name)
+        for d, there in dirs:
+            if name not in there:
+                continue
             try:
-                real = os.path.realpath(p)
+                real = os.path.realpath(os.path.join(d, name))
             except OSError:
                 continue
             if real in out or not os.path.isfile(real):
@@ -3656,7 +3669,7 @@ def find_tools(names) -> list[str]:
     return out
 
 
-_verified_cache: dict = {"key": None, "set": frozenset()}
+_verified_memo = memo.Memo(ttl=86400.0, retry=2.0, retry_max=120.0, size=64)   # por generación de paquetes
 
 
 def _dpkg_owners(paths, info: str = "/var/lib/dpkg/info") -> dict[str, str]:
@@ -3684,8 +3697,9 @@ def _dpkg_owners(paths, info: str = "/var/lib/dpkg/info") -> dict[str, str]:
 
 def verified_files(paths) -> frozenset:
     """Verificación de 5e578fe: las rutas que son ficheros de un paquete y están como las instaló (el md5 de dpkg o los
-    resúmenes de rpm), sin lanzar procesos. En caché por la generación de la base de paquetes. Lo que no se puede
-    probar no cuenta."""
+    resúmenes de rpm), sin lanzar procesos. Recordado por la generación de la base de paquetes y la identidad de cada
+    fichero, solo si se supo de todos: si el gestor de paquetes no contesta o un resumen no se puede leer, lo probado
+    vale ahora y se vuelve a preguntar al poco (memo), no hasta el cambio de paquetes siguiente."""
     from arx.modules import pkgdb, provenance
     paths = sorted({p for p in paths if isinstance(p, str) and p.startswith("/")})
     if not paths:
@@ -3694,30 +3708,35 @@ def verified_files(paths) -> frozenset:
         backend, gen = pkgdb.backend(), pkgdb.generation()
     except Exception:  # noqa: BLE001
         return frozenset()
-    key = (backend, gen, tuple(paths), tuple(_sig(p) for p in paths))
-    if gen is not None and key == _verified_cache["key"]:
-        return _verified_cache["set"]
-    out = set()
-    try:
-        owners = _dpkg_owners(paths) if backend == "dpkg" else \
-            {p: o for p, o in pkgdb.owners(paths).items() if o} if backend == "rpm" else {}
-    except Exception:  # noqa: BLE001 - sin respuesta: nada de serie
-        owners = {}
-    for p, pkg in owners.items():
+
+    def check():
+        out, sure = set(), True
         try:
-            if provenance._intact_uncached(p, pkg) is True:
+            owners = _dpkg_owners(paths) if backend == "dpkg" else \
+                {p: o for p, o in pkgdb.owners(paths).items() if o} if backend == "rpm" else {}
+        except Exception:  # noqa: BLE001 - sin respuesta: nada de serie por ahora, y se vuelve a preguntar
+            return memo.Partial(frozenset())
+        for p, pkg in owners.items():
+            try:
+                ok = provenance._intact_uncached(p, pkg)
+            except Exception:  # noqa: BLE001
+                ok = None
+            if ok is True:
                 out.add(p)
-        except Exception:  # noqa: BLE001
-            continue
-    _verified_cache.update(key=key, set=frozenset(out))
-    return frozenset(out)
+            elif ok is None:
+                sure = False
+        return frozenset(out) if sure else memo.Partial(frozenset(out))
+    if gen is None:
+        got = check()
+        return got.value if isinstance(got, memo.Partial) else got
+    return _verified_memo.get((backend, gen, tuple(paths), tuple(_sig(p) for p in paths)), check, frozenset())
 
 
 def _sig(path: str):
     return statsig.settling_at(path)
 
 
-def exempt_paths(learned: dict | None = None) -> dict[str, int]:
+def exempt_paths(learned: dict | None = None, comms: dict[str, str] | None = None) -> dict[str, int]:
     """{ruta: bits X_*} de lo que se exceptúa: los runtimes de contenedores, los agentes de claves, las herramientas
     de disco para leer el swap y los agentes de eBPF de serie, más lo aprendido (ruta → bits) que pase el mismo filtro.
     Verificación de 5e578fe: de serie, por su nombre, SOLO ficheros de un paquete y como los instaló (python3 copiado
@@ -3729,7 +3748,7 @@ def exempt_paths(learned: dict | None = None) -> dict[str, int]:
                        (X_KCORE, KCORE_TOOLS), (X_PKGMGR, PKG_TOOLS)):
         for p in find_tools(names):
             named[p] = named.get(p, 0) | bit
-    engine = engine_runtimes()   # revisión de L1 (#3): los runtimes que no viven en los directorios de siempre
+    engine = engine_runtimes(comms=comms)   # revisión de L1 (#3): los runtimes que no viven en los directorios de siempre
     for p in engine:
         named[p] = named.get(p, 0) | X_RUNTIME
     ok = verified_files(named) | engine_owned(engine)
@@ -3755,7 +3774,7 @@ def self_clone_of(pid: int, proc: str = "/proc", ino: int | None = None,
     sin fichero: lo que se ejecuta ya existe como fichero)."""
     from arx.modules import exeid, procid
     try:
-        exe = os.path.realpath(f"{proc}/{pid}/exe")
+        exe = os.readlink(f"{proc}/{pid}/exe")
         fds = [f"{proc}/{pid}/fd/{n}" for n in os.listdir(f"{proc}/{pid}/fd") if n.isdigit()][:256]
     except OSError:
         return None
@@ -3771,7 +3790,7 @@ def self_clone_of(pid: int, proc: str = "/proc", ino: int | None = None,
         try:
             if not os.readlink(fd).startswith("/memfd:"):
                 continue
-            fst = os.stat(fd)
+            fst = fusefence.proc_stat(fd)
         except OSError:
             continue
         if ino is not None:
@@ -3787,7 +3806,7 @@ def self_clone_of(pid: int, proc: str = "/proc", ino: int | None = None,
     def digest(path):
         h = hashlib.sha256()
         try:
-            with open(path, "rb") as f:
+            with fusefence.proc_open(path) as f:
                 for chunk in iter(lambda: f.read(1 << 20), b""):
                     h.update(chunk)
         except OSError:
@@ -3870,7 +3889,7 @@ def running_engines(proc: str = "/proc") -> set[str]:
                 comm = f.read().strip()
             if comm not in want or comm in out:
                 continue
-            exe = os.path.realpath(f"{proc}/{pid}/exe")
+            exe = os.readlink(f"{proc}/{pid}/exe")
         except OSError:
             continue
         if procid.trusted_file(exe) is not None and not exeid.another(int(pid), exe, proc):
@@ -3890,23 +3909,33 @@ def engine_owned(paths, proc: str = "/proc") -> frozenset:
                      and _trusted_chain(p))
 
 
-def engine_runtimes(proc: str = "/proc") -> list[str]:
+def _comms(proc: str = "/proc") -> dict[str, str]:
+    """{pid: su nombre} de todo lo que corre."""
+    out = {}
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        try:
+            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
+                out[pid] = f.read().strip()
+        except OSError:
+            continue
+    return out
+
+
+def engine_runtimes(proc: str = "/proc", comms: dict[str, str] | None = None) -> list[str]:
     """Los runc/crun/youki/runsc de este host que no están en TOOL_DIRS: los que hay junto al ejecutable de un motor de
     contenedores en marcha, los que nombra la configuración de containerd/dockerd/cri-o y los de los sitios de k3s,
     rke2, el snap de docker y microk8s. Solo ficheros de root que nadie más puede reescribir (procid.trusted_file)."""
     import glob
     from arx.modules import procid
     cand: list[str] = []
-    try:
-        pids = [p for p in os.listdir(proc) if p.isdigit()]
-    except OSError:
-        pids = []
-    for pid in pids:
+    for pid, comm in (_comms(proc) if comms is None else comms).items():
+        if comm not in ENGINE_COMMS and not comm.startswith("containerd-shim"):
+            continue
         try:
-            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
-                comm = f.read().strip()
-            if comm not in ENGINE_COMMS and not comm.startswith("containerd-shim"):
-                continue
             exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
         except OSError:
             continue
@@ -3939,21 +3968,16 @@ INNER_MAX = 8
 INNER_MAX_BYTES = 64 << 20
 
 
-def inner_runtimes(proc: str = "/proc") -> list[str]:
+def inner_runtimes(proc: str = "/proc", comms: dict[str, str] | None = None) -> list[str]:
     """Docker-in-Docker: los runc/crun que hay en la raíz de un motor de contenedores que corre DENTRO de un contenedor
     (su espacio de pids no es el inicial). Su runc se ejecutará desde un memfd sellado; su resumen entra en `hashes`. Es
     un fichero en el disco de ese contenedor (lo ve la vigilancia de drift): no abre una vía «sin fichero»."""
     from arx.modules import safepath
     out: list[str] = []
-    try:
-        pids = [p for p in os.listdir(proc) if p.isdigit()]
-    except OSError:
-        return out
-    for pid in pids:
+    for pid, comm in (_comms(proc) if comms is None else comms).items():
+        if comm not in ENGINES:
+            continue
         try:
-            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
-                if f.read().strip() not in ENGINES:
-                    continue
             with open(f"{proc}/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
                 nspid = next((ln.split()[1:] for ln in f if ln.startswith("NSpid:")), [])
         except OSError:
@@ -4003,7 +4027,7 @@ def _on_root_mount(pid: int, path: str, proc: str = "/proc") -> bool:
     return "/" in points and not any(p != "/" and (path == p or path.startswith(p.rstrip("/") + "/")) for p in points)
 
 
-def inner_runtime_verdicts(proc: str = "/proc", upper_root: str = "") -> list[dict]:
+def inner_runtime_verdicts(proc: str = "/proc", upper_root: str = "", comms: dict[str, str] | None = None) -> list[dict]:
     """Revisión de L1 (punto 5d): Docker dentro de un contenedor (DinD) en núcleos sin bpf_ima_file_hash. Su runc
     interior se VERIFICA en espacio de usuario: vale si es el que trae su imagen (la raíz de ese contenedor es un overlay
     y el fichero no está en su capa escribible: nadie lo ha tocado desde que se descargó la imagen, cuyas capas van por
@@ -4013,7 +4037,7 @@ def inner_runtime_verdicts(proc: str = "/proc", upper_root: str = "") -> list[di
     [{path, pid, key, verified, why}]"""
     from arx.modules import safepath
     out: list[dict] = []
-    for full in inner_runtimes(proc):
+    for full in inner_runtimes(proc, comms):
         head, _, rel = full[len(proc) + 1:].partition("/root")
         pid = int(head)
         got = safepath.stat_as(f"{proc}/{pid}/root", rel)
@@ -4224,7 +4248,10 @@ class ShieldMaps:
     def refresh(self, learned: dict | None = None, mountinfo: str | None = None, suid_pairs=None) -> dict[str, int]:
         """Pone al día las excepciones (claves recalculadas: un fichero retocado deja de valer), los resúmenes de los
         runtimes, los dispositivos de swap y la identidad de Arx. Devuelve las rutas exceptuadas con sus bits."""
-        paths = exempt_paths(learned)
+        from arx.modules import kguard
+        mountinfo = kguard.own_mountinfo() if mountinfo is None else mountinfo      # una vez para todos los ficheros
+        comms = _comms()
+        paths = exempt_paths(learned, comms)
         keys = {}
         for p, bits in paths.items():
             k = exe_key_of(p, mountinfo)
@@ -4232,7 +4259,7 @@ class ShieldMaps:
                 keys[k] = keys.get(k, 0) | bits
         # revisión de L1 (punto 5d): el runc de un Docker dentro de un contenedor, por su inodo y solo si es el de su
         # imagen; nunca por su contenido (antes su resumen entraba en `hashes`, que vale en todo el host)
-        inner = inner_runtime_verdicts()
+        inner = inner_runtime_verdicts(comms=comms)
         for v in inner:
             if v["verified"]:
                 keys[v["key"]] = keys.get(v["key"], 0) | X_RUNTIME
@@ -4265,7 +4292,20 @@ class ShieldMaps:
         paths = getattr(self, "_runtime_paths", None)
         if not paths:
             return False
-        return tuple((p, exe_key_of(p, mountinfo)) for p in paths) != getattr(self, "_rt_sig", None)
+        from arx.modules import kguard, statsig
+        seen = []
+        for p in paths:
+            try:
+                seen.append((p, statsig.sig(os.stat(p))))
+            except OSError:
+                seen.append((p, None))
+        want = getattr(self, "_rt_sig", None)
+        if getattr(self, "_rt_same", None) == (seen, want):
+            return False                     # nada cambió desde que se vio que eran los mismos
+        mountinfo = kguard.own_mountinfo() if mountinfo is None else mountinfo
+        got = tuple((p, exe_key_of(p, mountinfo)) for p in paths) != want
+        self._rt_same = None if got else (seen, want)
+        return got
 
     def learn_runtime(self, path: str) -> bool:
         """Un runtime que se reejecutó desde su copia sellada (self_clone): por su ruta y su clave, para que el gate lo

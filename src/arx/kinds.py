@@ -60,7 +60,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                      N_("a service in its first week ran something that not only root could put there; it is blocked after that "
                         "week unless you accept it")),
     "gate_avalanche": (0, N_("log and alert"), True,
-                       N_("too many denials in a minute: the gate went back to observing so it breaks nothing")),
+                       N_("something general (an update, a setting) broke several services at once: for an hour the gate watches "
+                          "them instead of stopping them, and then it prevents again by itself")),
     "integrity": (2, N_("revert the critical file to a known good copy"), True,
                   N_("altering credentials or system files is sensitive → needs your word")),
     "listen_ports": (1, N_("block the port in the firewall (temporary, auto-expires)"), True,
@@ -69,6 +70,18 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                     N_("suspending is reversible (SIGCONT); it does not destroy evidence")),
     "processes": (1, N_("suspend the process (SIGSTOP) for analysis"), True,
                   N_("suspending is reversible (SIGCONT); it does not destroy evidence")),
+    # M1: la siembra de un gate que arrancó sin su estado sellado: sin confirmar, no intocable, alto
+    "egress_unconfirmed": (0, N_("log it; look at them, and if they are all yours:  arx accept --egress-seen"), True,
+                           N_("without its sealed state Arx cannot know they were there before: anyone with root may "
+                              "have put them")),
+    # M1: la siembra única de los servidores de salida del sistema, al actualizar: se dice, nadie la aceptó
+    "egress_seeded": (0, N_("log it; look at them, and if they are all yours:  arx accept --egress-seen"), True,
+                      N_("they were in the system's files when Arx was updated: Arx took them once, without an account "
+                         "accepting them")),
+    # un espejo de paquetes o un proxy nuevo que declara el sistema: Arx no lo toma por uno de sus destinos hasta aceptarlo
+    "egress_hosts": (0, N_("log it; if it is yours, accept it and Arx never cuts it:  arx accept"),
+                     True, N_("the system declares it in a file root writes without an account: Arx does not take it "
+                              "as one of its own destinations until you accept it")),
     "login_users": (2, N_("lock all access for the account and close its sessions (it does not "
                           "unlock on its own)"), False,
                     N_("a new connected account may be a legitimate admin → needs your word or the "
@@ -87,6 +100,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "kernel_module_new": (0, N_("log and alert"), True,
                           N_("a module inside the kernel cannot be contained from user space; an unsigned one means "
                              "reinstalling the server")),
+    "kernel_module_request": (0, N_("log and alert"), True,
+                              N_("the module did not load; who asked for it is what deserves a look")),
     "kernel_module_hidden": (0, N_("log and alert"), True,
                              N_("a hidden kernel module means the kernel is compromised: reinstall the server")),
     **{k: (0, N_("log and alert"), True,
@@ -99,6 +114,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                               "freezer does not go through the kill() a rootkit hooks)"), True,
                         N_("a hidden process is unequivocal; freezing it is reversible, and the kernel still has to be "
                            "treated as compromised (reinstall from a trusted image)")),
+    "rootkit_cgroups_unseen": (0, N_("log and alert"), True,
+                               N_("without a checked copy of the cgroup tree, hidden processes are not looked for")),
     "sgid_new": (2, N_("remove its SGID bit (chmod g-s); the file stays as evidence"), True,
                  N_("it may come from a package → needs your word")),
     "file_caps_new": (2, N_("remove its capabilities (setcap -r); the file stays as evidence"), True,
@@ -128,6 +145,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                         N_("without its key, a bait's echo cannot be opened: plant new ones with a new key")),
     "canary_echo_flooded": (0, N_("log and alert outside the host, with the bait's story"), True,
                             N_("the bait is in use: someone flooded the relay after its first uses")),
+    "bot_token_shared": (0, N_("log and alert on every channel; renew the bot's token"), True,
+                         N_("only you can give the bot a new token; until then, whoever has it reads the chat")),
     "canary_key_read": (0, N_("log and alert; with the key on disk, rotate the echo baits with a new key"), True,
                         N_("whoever read it knows which files are baits")),
     "intel_ip": (1, N_("block the IP in the firewall (temporary, auto-expires)"), True,
@@ -141,6 +160,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                            N_("the password worked after a burst of failures: change it; the block buys time")),
     "service_login_new": (0, N_("log and alert"), True,
                           N_("a new place for a known account can be travel or a stolen password: you know which")),
+    "run0_session": (0, N_("log who asked for it"), True,
+                     N_("run0 is systemd's own way to open a session of another account, like sudo")),
     "auth_bruteforce": (1, N_("block the source IP in the firewall (temporary, auto-expires)"), True,
                         N_("stops the brute force without touching the attacked account (that is "
                            "Tier 2)")),
@@ -209,6 +230,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "system_binary_modified": (0, N_("log and alert"), True,
                                N_("reinstall the package from your distribution and treat the server as compromised: "
                                   "Arx does not replace system binaries on its own")),
+    "privileged_unchecked": (0, N_("log and alert"), True,
+                             N_("the account's processes keep running; look at what it runs so often, and at the load of "
+                                "the server")),
     "bpf_load": (0, N_("log and alert (the kernel already refused it if it came from a session without "
                        "administration)"), True, N_("what the program does (its helpers) is checked at once")),
     "io_uring_use": (0, N_("log and alert"), True,
@@ -274,6 +298,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.2 · egreso: el corte de los servicios vigilados faltó un momento (alguien vació el firewall, o un arranque)
     "table_emptied": (0, N_("log and alert: the cut of the watched services was already put back"), True,
                       N_("reloading the host firewall does it too: if it was not you, look at who did it")),
+    "nft_table_changed": (0, N_("log and alert: the table was already written again"), True,
+                          N_("it takes root to change that table: if it was not you, look at who did it")),
     "cut_late": (0, N_("log and alert: the cut was already put in place"), True,
                  N_("the service is running as usual, now with its cut: look at why its list did not load before it started")),
     # 0.1.2 · egreso: una cuenta que abre más destinos de los que se anotan por cuenta
@@ -418,16 +444,17 @@ _RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_un
 
 # tipos de hallazgo sin plan propio (reciben el de por defecto)
 _NO_PLAN = (
-    "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing", "auditd",
-    "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "dns_window_flushed",
-    "export_test",
-    "falco", "flow_overflow", "gate_dirs_capped", "gate_zone_deep", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident",
+    "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing",
+    "audit_rules_unfit", "auditd", "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec",
+    "container_image", "dns_window_flushed", "export_test",
+    "falco", "flow_overflow", "gate_dirs_capped", "gate_events_dropped", "gate_gave_up", "gate_rounds_stuck",
+    "gate_thread_late", "gate_writer_stuck", "gate_zone_deep", "hot_stop", "incident",
     "incident_group",
     "integrity_watch_added", "intrusion",
-    "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "landlock_healed", "landlock_stale",
+    "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "kubelet_stale", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
     "log_gate_late", "log_queue_overflow", "log_rekey", "log_rotated", "log_unsealed_bound", "maintainers_tampered", "manifest_mismatch", "manifest_tamper",
-    "modules_signed", "own_memory", "pkg_distro_changed", "pkg_distro_mixed", "pkg_distro_unknown", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
+    "modules_signed", "own_memory", "pkg_distro_changed", "pkg_distro_mixed", "pkg_distro_unknown", "pkg_index_unsupported", "pkg_key_revoked", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
     "privileged_files", "python_module_new", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
     "self_secrets_read", "self_state_unsaved", "self_unsigned_build", "self_writes_untaken", "sensitive_denied",
@@ -441,7 +468,7 @@ _NO_PLAN = (
 
 # tipos de línea del registro de incidentes que no son hallazgos (record)
 EVENT_KINDS: frozenset[str] = frozenset({
-    "accepted", "account_kept_locked",
+    "accepted", "account_kept_locked", "actor_frozen",
     # 0.1.3 (F2): the per-account action log (its own lines and what it leaves in the incident log)
     "action", "actions_anchor", "actions_chain_cont", "actions_chain_start", "actions_compacted", "actions_expired",
     "actions_gap", "actions_lost", "actions_removed", "actions_retention", "actions_size_warning",

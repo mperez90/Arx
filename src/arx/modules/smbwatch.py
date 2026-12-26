@@ -44,6 +44,7 @@ import re
 import subprocess
 import time
 
+from arx import obstime
 from arx import config, runcmd
 from arx.i18n import N_, tr
 from arx.textio import textlines
@@ -541,7 +542,7 @@ def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=
     from arx.modules import authsvc, ctdump, recon, response
     if not served() or not (response._is_linux_root() and response._nft_available()):
         return []
-    now = time.time() if now is None else now
+    now = obstime.steady() if now is None else now   # C2-4: ventanas de recuento sin saltos de la pared
     metered = bool((ensure_fn or ensure)())
     out = _fill_check(now, read) if metered else []
     by_ct = not metered or now < _state["full_until"]
@@ -911,21 +912,9 @@ def restored(text: str, old) -> str:
 def _write(path: str, text: str) -> None:
     """Escritura atómica con los permisos de siempre; lo que escribe Arx por una propuesta aprobada no es un cambio
     ajeno para la vigilancia de integridad (como el drop-in de sshd)."""
-    tmp = f"{path}.arx-new"
+    from arx.modules import integrity
     st = os.stat(path)
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.chmod(tmp, st.st_mode & 0o7777)
-    try:
-        os.chown(tmp, st.st_uid, st.st_gid)
-    except OSError:
-        pass
-    try:
-        from arx.modules import integrity
-        integrity.register_own(path, text)
-    except Exception:  # noqa: BLE001 - sin poder anotarlo, la vigilancia lo dirá
-        pass
-    os.replace(tmp, path)
+    integrity.place_own(path, text, st.st_mode & 0o7777, (st.st_uid, st.st_gid) if os.geteuid() == 0 else None)
 
 
 def _check(conf: str, run=None) -> bool:

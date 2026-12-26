@@ -171,14 +171,19 @@ class WhatSystemdSays(unittest.TestCase):
         self.assertEqual(len(self.asked), 2)
 
     def test_the_id_is_the_directory_s(self):
-        root = os.path.realpath(tempfile.mkdtemp(prefix="cg"))
-        self.addCleanup(shutil.rmtree, root, True)
-        os.makedirs(f"{root}/arx.slice/a")
-        os.makedirs(f"{root}/unified/arx.slice/b")
+        from arx import cgroupfs
         mock.patch.stopall()
-        with mock.patch.object(selfprotect, "CGROUP_ROOT", root):
-            self.assertEqual([selfprotect._cgroup_id(f"/arx.slice/{n}") for n in "abc"],
-                             [os.stat(f"{root}/arx.slice/a").st_ino, os.stat(f"{root}/unified/arx.slice/b").st_ino, None])
+        for sub in ("", "/unified"):                    # en un híbrido, la raíz es la de unified/
+            root = os.path.realpath(tempfile.mkdtemp(prefix="cg"))
+            self.addCleanup(shutil.rmtree, root, True)
+            os.makedirs(f"{root}{sub}/arx.slice/a")
+            with mock.patch.object(cgroupfs, "mnt_id", lambda fd: 1):
+                r = cgroupfs.Root(root + sub, magic=None)
+                self.addCleanup(r.close)
+                with mock.patch.object(selfprotect, "CGROUP_ROOT", root), \
+                        mock.patch.object(selfprotect, "_cg_root", lambda r=r: r):
+                    self.assertEqual([selfprotect._cgroup_id(f"/arx.slice/{n}") for n in "ab"],
+                                     [os.stat(f"{root}{sub}/arx.slice/a").st_ino, None], sub)
 
     def test_without_an_answer_what_was_known_stays_and_what_is_new_is_not_taken(self):
         self.shown.clear()

@@ -209,7 +209,7 @@ class NobodyLoadsElsewhere(unittest.TestCase):
     """Quién usa bpf(2) en src/arx: solo bpflsm._sys puede cargar un programa."""
     # función → qué hace con el número de bpf(2) (ninguna, salvo _sys, da BPF_PROG_LOAD)
     KNOWN = {("bpflsm.py", "_sys"), ("bpflsm.py", "next_id"), ("bpflsm.py", "available"), ("rootcheck.py", "_bpf"),
-             ("selfprotect.py", "probe_outsider"), ("uprobes.py", "_bpf")}
+             ("selfprotect.py", "probe_outsider"), ("selfprotect.py", "probe"), ("uprobes.py", "_bpf")}
 
     @classmethod
     def setUpClass(cls):
@@ -230,7 +230,8 @@ class NobodyLoadsElsewhere(unittest.TestCase):
         self.assertEqual(got, self.KNOWN)
 
     def test_the_command_that_loads(self):
-        """BPF_PROG_LOAD (5) solo en prog_load y en _raw_load, y las dos por bpflsm._sys."""
+        """BPF_PROG_LOAD (5) solo en _prog_load, por bpflsm._sys. A ese solo lo llama prog_load, que lleva la cuenta de lo
+        sellado (y _raw_load, por prog_load)."""
         users = set()
         for name, tree in self.trees:
             for fn in ast.walk(tree):
@@ -243,7 +244,18 @@ class NobodyLoadsElsewhere(unittest.TestCase):
                         what = a.value if isinstance(a, ast.Constant) else getattr(a, "attr", getattr(a, "id", None))
                         if what in (5, "BPF_PROG_LOAD"):
                             users.add((name, fn.name, getattr(c.func, "attr", getattr(c.func, "id", ""))))
-        self.assertEqual(users, {("bpflsm.py", "prog_load", "_sys"), ("kshield.py", "_raw_load", "_sys")})
+        self.assertEqual(users, {("bpflsm.py", "_prog_load", "_sys")})
+        callers = set()
+        for name, tree in self.trees:
+            for fn in ast.walk(tree):
+                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for c in ast.walk(fn):
+                        f = c.func if isinstance(c, ast.Call) else None
+                        if (isinstance(f, ast.Name) and f.id == "_prog_load") or \
+                                (isinstance(f, ast.Attribute) and f.attr == "_prog_load" and
+                                 not (isinstance(f.value, ast.Name) and f.value.id == "self")):
+                            callers.add((name, fn.name))          # el de bpflsm (kshield tiene un método suyo)
+        self.assertEqual(callers, {("bpflsm.py", "prog_load")})
 
 
 class TheGuard(Kernel):
@@ -373,6 +385,16 @@ class ItIsTold(unittest.TestCase):
         self.assertNotIn("ftrace_enabled", out(self.GOOD))
 
 
+class TheGuardianReadsThemAll(unittest.TestCase):
+    def test_in_one_go(self):
+        from arx.modules import gatebreak
+        with mock.patch.object(gate, "read_events", lambda: ["e"]), mock.patch.object(gate, "findings", lambda evs: [("gate", evs)]), \
+                mock.patch.object(gatebreak, "answer") as answer, mock.patch.object(gate, "health_findings", lambda: ["health"]), \
+                mock.patch.object(ftguard, "local_findings", lambda: ["switches"]):
+            self.assertEqual(guard._gate_findings(), [("gate", ["e"]), "health", "switches"])
+        answer.assert_called_once_with(["e"])
+
+
 class TheGateStarts(Kernel):
     """El orden al arrancar: los interruptores antes de los grupos de fanotify; y sin ellos el gate sigue."""
 
@@ -402,7 +424,7 @@ class TheGateStarts(Kernel):
                 mock.patch.object(gate, "_update_state", lambda fn, wait=0: True), \
                 mock.patch.object(gate, "_sd_notify", lambda m: None), \
                 mock.patch.object(gate, "keeps_verifier", lambda: True), \
-                mock.patch.object(gate, "_verifier_only", lambda cfg, fg=None: seen.update(fg=fg) or 0), \
+                mock.patch.object(gate, "_verifier_only", lambda cfg, fg=None, opens="off": seen.update(fg=fg) or 0), \
                 mock.patch.object(ftguard.Guard, "start", start), mock.patch.object(gate.Gate, "open", opened):
             self.assertEqual(gate.run_service({"gate": {"mode": "observe"}, "protect": {"enabled": True}}), 0)
         return order, seen["fg"], out.getvalue()
@@ -485,7 +507,7 @@ class TheKeeper(Kernel):
         loads = []
 
         class SelfGuard:
-            def __init__(self):
+            def __init__(self, ring=None):
                 loads.append(1)
                 raise OSError(errno.EINVAL, "x")
         names = ("_remember_dns_watch", "_identity_events", "_sweep_foreign", "_audit_units", "_sync_modules",

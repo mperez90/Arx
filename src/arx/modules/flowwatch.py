@@ -521,7 +521,7 @@ def _overflow_findings(now: float) -> list[dict]:
     told = _state.setdefault("told_over", {})
     for uid, n in list(_overflow.items()):
         _overflow.pop(uid, None)
-        if uid in told and now - told[uid] < 86400:
+        if uid in told and 0 <= now - told[uid] < 86400:
             continue
         told[uid] = now
         try:
@@ -549,7 +549,7 @@ def foreign_mark_findings(now: float | None = None) -> list[dict]:
     from arx.modules import ownmark
     out += ownmark.findings()
     n = ownmark.new_drops()
-    if n and not ("dropped" in told and now - told["dropped"] < 3600):
+    if n and not ("dropped" in told and 0 <= now - told["dropped"] < 3600):
         told["dropped"] = now
         out.append({"sev": "high", "kind": "own_mark_foreign",
                     "detail": tr("the kernel dropped {n} packet(s) with Arx's own mark from a socket Arx did not open, "
@@ -565,7 +565,7 @@ def foreign_mark_findings(now: float | None = None) -> list[dict]:
         if pid is None:
             exe = _cgroup_path(e.get("cgroup")) or "?"   # sin dueño vivo, su cgroup dice de qué servicio era
         key = f"{e.get('uid')}|{exe}"
-        if key in told and now - told[key] < 3600:
+        if key in told and 0 <= now - told[key] < 3600:
             continue
         told[key] = now
         out.append({"sev": "high", "kind": "own_mark_foreign",
@@ -641,32 +641,10 @@ _cg_paths: dict[int, str] = {}
 
 
 def _cgroup_path(cg_id, root: str = "/sys/fs/cgroup", depth: int = 7) -> str | None:
-    """La ruta de un cgroup v2 por su id (el inodo de su directorio), con caché. Solo para los candidatos."""
-    if not isinstance(cg_id, int) or cg_id <= 1:
-        return None
-    hit = _cg_paths.get(cg_id)
-    if hit and os.path.isdir(os.path.join(root, hit)):
-        return hit
-    todo, seen = [("", 0)], 0
-    while todo and seen < 20000:
-        rel, d = todo.pop()
-        try:
-            with os.scandir(os.path.join(root, rel) if rel else root) as it:
-                for e in it:
-                    if not e.is_dir(follow_symlinks=False):
-                        continue
-                    seen += 1
-                    sub = f"{rel}/{e.name}" if rel else e.name
-                    if e.inode() == cg_id:
-                        if len(_cg_paths) > 512:
-                            _cg_paths.clear()
-                        _cg_paths[cg_id] = sub
-                        return sub
-                    if d + 1 < depth:
-                        todo.append((sub, d + 1))
-        except OSError:
-            continue
-    return None
+    """La ruta de un cgroup v2 por su id (el inodo de su directorio), con caché. Solo para los candidatos. Desde la copia
+    del árbol (selfprotect.cg_path_of_id)."""
+    from arx.modules import selfprotect
+    return selfprotect.cg_path_of_id(cg_id, root, depth, _cg_paths)
 
 
 def _owner_pids(inodes: set, proc: str = "/proc") -> dict[int, int]:
@@ -1265,7 +1243,7 @@ def command_findings(learning: bool, known=(), now: float | None = None, sealed_
         if learning and not high and not unpackaged:
             learn.append(item)
             continue
-        if item in told and now - told[item] < beacon.TELL_EVERY_S:
+        if item in told and 0 <= now - told[item] < beacon.TELL_EVERY_S:
             continue
         told[item] = now
         why = [x for x, on in ((tr("an address nobody looked up by DNS"), literal),

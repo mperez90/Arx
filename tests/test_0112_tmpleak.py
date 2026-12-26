@@ -26,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
 
+import _event_files  # noqa: E402
 from arx import config  # noqa: E402
 
 
@@ -154,7 +155,7 @@ class _Exit(BaseException):
         self.code, self.seen = code, seen
 
 
-def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None, patches=(), after=None):
+def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None, patches=(), after=None, warm=True):
     """gate.run_service con dobles. Devuelve {"err", "calls", "released", "back", "out"}: la excepción con la que
     salió (o None), lo que llamó, cuándo soltó los grupos y cuándo volvió (monotónico) y lo que dijo."""
     r = {"calls": [], "released": None, "err": None, "out": io.StringIO()}
@@ -167,13 +168,16 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
         def serve(self, *a, **k):
             return None
 
-        start_follow = sync = close = check_runs = serve
+        start_follow = sync = close = loose = check_runs = serve
 
         def poll(self, *a, **k):
             return []
 
         def accept_ok(self):
             return False
+
+        def guard_said(self):
+            return {}
 
         def config_in_force(self, current):   # como el de verdad sin cuentas: lee la configuración (y puede fallar)
             return config.load_config() or current
@@ -185,7 +189,7 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
         def sync(self, *a, **k):
             return None
 
-        lookup = sync
+        lookup = due = sync
 
     def nothing(*a, **k):
         return 0
@@ -202,6 +206,15 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
     def notify(m):
         calls.append(m)
 
+    def warm_up(g):
+        """La primera vuelta: hasta que el hilo de los repasos termina el primero (y el gate se da por listo)."""
+        if warm and not getattr(g, "warm", False):
+            g.warm = True
+            if g.rounds.thread.is_alive():
+                g.rounds.first.wait(5)
+            return
+        loop_once(g)
+
     ps = [mock.patch.object(gate, "_libc", lambda: None),
           mock.patch.object(gate, "_watch_stop", lambda g, exit_=None: True),   # el de verdad sale con os._exit
           mock.patch.object(gate, "_leave_if_final", lambda g: False),
@@ -215,7 +228,7 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
           mock.patch.object(gate.Gate, "brake_sync", nothing),
           mock.patch.object(gate.Gate, "brake_poll", nothing),
           mock.patch.object(gate.Gate, "bpf_poll", nothing),
-          mock.patch.object(gate.Gate, "loop_once", loop_once),
+          mock.patch.object(gate.Gate, "loop_once", warm_up),
           mock.patch.object(selfprotect, "Keeper", Keeper),
           mock.patch.object(selfprotect, "start_unit_cache", nothing),
           mock.patch.object(selfprotect, "lock_memory", nothing),
@@ -230,7 +243,7 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
           mock.patch.object(gate, "_no_core_dumps", nothing),
           mock.patch.object(gate, "_forbid_processes", nothing),
           mock.patch.object(gate, "_seccomp_no_processes", lambda netlink=None: True),
-          mock.patch.object(gate, "effective_mode", mode or (lambda cfg=None: "observe")),
+          mock.patch.object(gate, "effective_mode", mode or (lambda *a: "observe")),
           mock.patch.object(gate.sys, "setswitchinterval", nothing),
           mock.patch.object(gate.sys, "platform", "linux"),   # run_service se niega fuera de Linux; con dobles, igual
           *patches]
@@ -258,6 +271,7 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
             p.stop()
         if old_io is not None:
             signal.signal(signal.SIGIO, old_io)
+        _event_files.close()
     r["out"] = r["out"].getvalue()
     return r
 
@@ -661,7 +675,7 @@ class NothingIsLostOnTheWayOut(_Env):
             mode["v"] = "off"                # apagado el bloqueo previo: salir para volver a empezar
         sig = itertools.count()
         r = _serve(loop_once, writes=writes, status=lambda g: None, release_hook=lambda g: let_go.set(),
-                   mode=lambda cfg=None: mode["v"], after=let_go.set,
+                   mode=lambda *a: mode["v"], after=let_go.set,
                    patches=[mock.patch.object(gate, "REMARK_EVERY_S", 0),
                             mock.patch.object(gate, "_cfg_sig", lambda: next(sig)),
                             mock.patch.object(gate.os, "_exit", exit_)])
@@ -848,7 +862,7 @@ class AStuckWriterIsSaid(_Env):
             def serve(self, *a, **k):
                 return None
 
-            start_follow = sync = close = check_runs = serve
+            start_follow = sync = close = loose = check_runs = serve
 
             def poll(self, *a, **k):
                 return []
@@ -883,8 +897,8 @@ class TheReloadSaysWhatFailed(_Env):
     def test_a_failing_pass_is_not_said_as_the_config(self):
         r = self._run([mock.patch.object(gate.Gate, "mark_zones", side_effect=OSError(errno.EIO, "zones"))])
         self.assertNotIn("no pudo volver a leer su configuración", r["out"])
-        self.assertIsInstance(r["err"], OSError)
-        self.assertEqual(str(r["err"]), "[Errno 5] zones")
+        self.assertIsNone(r["err"])                     # y no para al gate: se cuenta, y se intenta en el siguiente
+        self.assertIn("gaterounds.Rounds._do", json.dumps(vitals.silenced_status(50)))
 
 
 sys.path.insert(0, HERE)
@@ -1284,6 +1298,22 @@ class AnEventsPidThatIsAnotherProcess(unittest.TestCase):
                 self.assertEqual(execwatch.script_root(4194500, 100), "host")
             with self.births(100, 200):                  # reutilizado mientras se miraba
                 self.assertEqual(execwatch.script_root(4194500, 100), "unknown")
+
+    def test_with_another_mount_namespace_its_root_is_not_asked(self):
+        from arx.modules import fsworker
+        asked = []
+        with mock.patch.object(execwatch.os, "readlink", lambda p: "mnt:[2]" if "4194500" in p else "mnt:[1]"), \
+                mock.patch.object(fsworker, "stat", lambda p: asked.append(p)):
+            with self.births(100):
+                self.assertEqual(execwatch.script_root(4194500, 100), "own")
+            with self.births(100, 200):
+                self.assertEqual(execwatch.script_root(4194500, 100), "unknown")
+        self.assertEqual(asked, [])
+        with mock.patch.object(execwatch.os, "readlink", lambda p: "mnt:[1]"), self.births(100):
+            with mock.patch.object(fsworker, "stat", lambda p: None):          # el mismo, y su raíz no se sabe
+                self.assertEqual(execwatch.script_root(4194500, 100), "unknown")
+            with mock.patch.object(fsworker, "stat", lambda p: {"dev": 1, "ino": 1}):       # un chroot
+                self.assertEqual(execwatch.script_root(4194500, 100), "own")
 
     def test_its_input_only_from_the_same_process(self):
         ev = self.ev(argv=["bash"], parent_title="sh -c curl x | bash")

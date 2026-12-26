@@ -39,7 +39,13 @@ NOBODY = 65534
 # rev-cierre (B2): un uid propio por análisis, de un rango que no reparte nadie: por encima de los de systemd-nspawn
 # (524288-1879048191) y por debajo de 2^31 (hay programas que leen el uid con signo)
 UID_LO, UID_HI = 1879048192, 2147483646
-CLONE_NEWNET, CLONE_NEWIPC, CLONE_THREAD = 0x40000000, 0x08000000, 0x00010000
+CLONE_NEWNET, CLONE_NEWIPC, CLONE_NEWNS, CLONE_THREAD = 0x40000000, 0x08000000, 0x00020000, 0x00010000
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_REMOUNT, MS_BIND, MS_REC, MS_PRIVATE = 1, 2, 4, 32, 4096, 16384, 1 << 18
+# rev-cierre (B7): la raíz del hijo. Los programas del sistema (para ejecutar yara y cargar sus bibliotecas), de solo
+# lectura; de /etc, solo lo que lee el cargador
+SYSTEM_DIRS = ("usr", "bin", "sbin", "lib", "lib32", "lib64", "libx32")
+LOADER_FILES = ("/etc/ld.so.cache", "/etc/ld.so.preload")
+LOADER_MAX = 16 * 1024 * 1024
 PR_SET_PDEATHSIG, PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 1, 38, 22, 2
 _last: dict = {"engine": None, "why": None}
 
@@ -62,9 +68,10 @@ def _strip_comments(text: str) -> str:
         elif ch == "/" and i + 1 < n and text[i + 1] == "/":
             while i < n and text[i] != "\n":
                 i += 1
-        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":   # un comentario separa como un espacio («rule/**/x»)
             end = text.find("*/", i + 2)
             i = n if end < 0 else end + 2
+            out.append(" ")
         else:
             out.append(ch)
             i += 1
@@ -426,8 +433,57 @@ def rules_dir():
     return config.config_dir() / "yara"
 
 
+INCLUDE_RE = re.compile(r'^[ \t]*include[ \t]+"((?:[^"\\\n]|\\.)*)"[ \t]*$', re.M)
+INCLUDE_DEPTH = 8
+
+
+def includes(text: str) -> list[str]:
+    """Los ficheros que incluye (include "…"), fuera de comentarios."""
+    return INCLUDE_RE.findall(_strip_comments(text))
+
+
+def stored_includes() -> list[str]:
+    """Los ficheros de reglas guardados que aún usan include (los guardó una versión de antes): ni el hijo de yara ni
+    el motor propio tienen lo incluido."""
+    out = []
+    for f in files():
+        try:
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
+                if includes(fh.read(MAX_RULES_BYTES)):
+                    out.append(f)
+        except OSError:
+            continue
+    return out
+
+
+def _inline(path: str, text: str, seen: tuple = (), depth: int = 0) -> str:
+    """rev-cierre (yara, remate 2): cada `include "…"` sustituido por su fichero (relativo al que lo incluye), con su
+    propio contenido incluido también: lo guardado no depende de otros ficheros (el hijo de yara solo ve sus reglas, y
+    el motor propio, lo que se guarda). YaraError si no se puede leer, si se repite en círculo o si crece de más."""
+    if depth > INCLUDE_DEPTH:
+        raise YaraError(tr("too many nested includes"))
+    real = os.path.realpath(path)
+    seen = (*seen, real)
+
+    def one(m: re.Match) -> str:
+        target = os.path.join(os.path.dirname(real), m.group(1).replace('\\"', '"'))
+        if os.path.realpath(target) in seen:
+            raise YaraError(tr("include \"{f}\" includes itself again", f=m.group(1)))
+        try:
+            with open(target, encoding="utf-8", errors="replace", newline="\n") as fh:
+                inner = fh.read(MAX_RULES_BYTES + 1)
+        except OSError as e:
+            raise YaraError(tr("include \"{f}\" cannot be read ({e})", f=m.group(1),
+                               e=e.strerror or type(e).__name__)) from None
+        return f"// include \"{m.group(1)}\" (Arx: inlined)\n" + _inline(target, inner, seen, depth + 1) + "\n"
+    out = INCLUDE_RE.sub(one, text) if includes(text) else text
+    if len(out) > MAX_RULES_BYTES:
+        raise YaraError(tr("the rules file is too big"))
+    return out
+
+
 def import_path(path: str) -> list[tuple[str, str | None, int]]:
-    """[(fichero, motivo si se rechazó o None, nº de reglas)]."""
+    """[(fichero, motivo si se rechazó o None, nº de reglas)]. Sus `include "…"` van dentro del fichero guardado."""
     files = [path] if os.path.isfile(path) else sorted(
         os.path.join(r, f) for r, _d, fs in fswalk.tree(path) for f in fs if f.endswith((".yar", ".yara")))
     d = rules_dir()
@@ -436,16 +492,14 @@ def import_path(path: str) -> list[tuple[str, str | None, int]]:
     for f in files:
         try:
             with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
-                text = fh.read()
+                text = _inline(f, fh.read())
             rules = parse(text)
         except (OSError, YaraError) as e:
             out.append((f, str(e), 0))
             continue
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(f))[:64]
         dest = d / (name if name.endswith((".yar", ".yara")) else name + ".yar")
-        with open(dest, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(dest, 0o600)
+        config.write_file(dest, text)
         out.append((f, None, len(rules)))
     return out
 
@@ -485,18 +539,86 @@ def remove(name: str) -> bool:
 
 
 # ── en el análisis ───────────────────────────────────────────────────────────
-def _memfd(name: str, data: bytes) -> int:
-    """Un fichero en memoria con esos bytes (heredable: el hijo lo abre por /proc/self/fd/N)."""
-    fd = os.memfd_create(name, 0)
+def _mountpoint() -> str | None:
+    """Donde el hijo monta su raíz, en SU espacio de montajes (fuera de él, una carpeta vacía de root): None si no se
+    puede tener tal cual (otro dueño, un enlace)."""
+    import stat as _stat
+    from pathlib import Path
+    path = (config.run_dir() or Path("/run/arx")) / "yara-root"
     try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.lseek(fd, 0, os.SEEK_SET)
+        os.makedirs(path, 0o700, exist_ok=True)
+        st = os.lstat(path)
     except OSError:
-        os.close(fd)
-        raise
-    return fd
+        return None
+    if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        return None
+    return str(path)
+
+
+def root_plan(exe: str, rules: list[bytes], data: bytes) -> dict:
+    """rev-cierre (B7): lo que verá el hijo como su raíz, preparado en el padre: una tmpfs que acaba de solo lectura con
+    /usr y las bibliotecas montados de solo lectura (y la carpeta de yara si vive fuera), lo que lee el cargador de
+    /etc, las reglas (/rN.yar) y el fichero que analiza (/target). Nada más: ni /etc, ni /home, ni /proc, ni /tmp."""
+    import stat as _stat
+    entries: list[tuple[str, str, object]] = []
+    for name in SYSTEM_DIRS:
+        p = "/" + name
+        try:
+            st = os.lstat(p)
+            if _stat.S_ISLNK(st.st_mode):
+                entries.append(("link", p, os.readlink(p)))
+            elif _stat.S_ISDIR(st.st_mode):
+                entries.append(("dir", p, None))
+        except OSError:
+            continue
+    real = os.path.realpath(exe)
+    if not any(k == "dir" and real.startswith(p + "/") for k, p, _x in entries):
+        prefix = os.path.dirname(os.path.dirname(real))     # /opt/yara/bin/yara → /opt/yara (con su lib)
+        if prefix not in ("", "/"):
+            entries.append(("dir", prefix, None))
+    for f in LOADER_FILES:
+        try:
+            with open(f, "rb") as fh:
+                entries.append(("file", f, fh.read(LOADER_MAX)))
+        except OSError:
+            continue
+    names = []
+    for i, text in enumerate(rules):
+        entries.append(("file", f"/r{i}.yar", text))
+        names.append(f"/r{i}.yar")
+    entries.append(("file", "/target", data))
+    size = sum(len(x) for k, _p, x in entries if k == "file") + (1 << 20)
+    return {"entries": entries, "size": size, "rules": names, "target": "/target"}
+
+
+def _build_root(plan: dict, libc, mnt: str) -> None:
+    """En el hijo (aún root, ya en su espacio de montajes privado): monta y llena su raíz, la deja de solo lectura y
+    entra en ella. OSError si algo falla."""
+    def mount(src, dst, fstype, flags, data=None):
+        if libc.mount(src, os.fsencode(dst), fstype, flags, data) != 0:
+            raise OSError(f"mount {dst}")
+    mount(b"arx-yara", mnt, b"tmpfs", MS_NOSUID | MS_NODEV,
+          f"size={plan['size']},nr_inodes=4096,mode=0755".encode())
+    for kind, path, extra in plan["entries"]:
+        dst = mnt + path
+        if kind == "link":
+            os.symlink(extra, dst)
+        elif kind == "dir":
+            os.makedirs(dst, 0o755, exist_ok=True)
+            mount(os.fsencode(path), dst, None, MS_BIND | MS_REC)
+            mount(None, dst, None, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV)
+        else:
+            os.makedirs(os.path.dirname(dst), 0o755, exist_ok=True)
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o444)
+            try:
+                view = memoryview(extra)
+                while view:
+                    view = view[os.write(fd, view):]
+            finally:
+                os.close(fd)
+    mount(None, mnt, None, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV)
+    os.chroot(mnt)
+    os.chdir("/")
 
 
 _LIBC: list = []   # la libc, cargada en el padre: el hijo, entre fork y exec, solo llama
@@ -579,6 +701,17 @@ DENY = {"x86_64": (41, 53, 101, 310, 311, 57, 58, 29, 30, 31, 67, 64, 65, 66, 22
                    425, 426, 427, 321),
         "aarch64": (198, 199, 117, 270, 271, 194, 195, 196, 197, 190, 191, 192, 193, 186, 187, 188, 189, 97, 268,
                     425, 426, 427, 280)}
+# rev-cierre (B7): nada que cree, borre, renombre o cambie un fichero por su ruta, en ninguna parte (también si una
+# carpeta montada quedase escribible): crear, enlazar, borrar, renombrar, truncar, permisos, dueño, fechas y atributos
+WRITE_DENY = {"x86_64": (85, 83, 258, 133, 259, 84, 86, 265, 88, 266, 87, 263, 82, 264, 316, 76, 77, 285, 90, 91,
+                         268, 452, 92, 93, 94, 260, 132, 235, 261, 280, 188, 189, 190, 197, 198, 199, 463, 466, 303,
+                         304, 161, 165, 166, 155),
+              "aarch64": (34, 33, 35, 36, 37, 38, 276, 45, 46, 47, 52, 53, 452, 54, 55, 88, 5, 6, 7, 14, 15, 16, 463,
+                          466, 264, 265, 51, 40, 39, 41)}
+# abrir: solo para leer (open lleva las banderas en el segundo argumento; openat, en el tercero)
+OPEN_FLAGS_ARG = {"x86_64": {2: 1, 257: 2}, "aarch64": {56: 2}}
+OPEN_WRITE_FLAGS = 0o1 | 0o2 | 0o100 | 0o1000      # O_WRONLY, O_RDWR, O_CREAT, O_TRUNC (O_TMPFILE lleva una de las dos)
+OPENAT2_NR = 437                                  # sus banderas van en una estructura: ENOSYS, y glibc usa openat
 CLONE_NR = {"x86_64": 56, "aarch64": 220}
 CLONE3_NR = 435
 SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO = 0x7FFF0000, 0x00050000
@@ -587,8 +720,8 @@ EPERM, ENOSYS = 1, 38
 
 def seccomp_filter() -> bytes:
     """El filtro (BPF clásico) para el hijo: por arquitectura (x86_64 y aarch64; x32 y cualquier otra, todo negado con
-    EPERM), lo de DENY con EPERM, clone solo con CLONE_THREAD (los hilos de yara) y clone3 con ENOSYS (glibc vuelve a
-    clone y el filtro mira sus banderas). Lo demás se deja."""
+    EPERM), lo de DENY y WRITE_DENY con EPERM, abrir solo para leer, clone solo con CLONE_THREAD (los hilos de yara) y
+    clone3 y openat2 con ENOSYS (glibc vuelve a clone y a openat, cuyas banderas mira el filtro). Lo demás se deja."""
     prog: list = []
 
     def ins(code, k, jt=None, jf=None):
@@ -603,14 +736,21 @@ def seccomp_filter() -> bytes:
         ins(LD, 0)                                                   # seccomp_data.nr
         if arch == "x86_64":
             ins(JGE, 0x40000000, "eperm", None)                      # x32
-        for nr in DENY[arch]:
+        for nr in DENY[arch] + WRITE_DENY[arch]:
             ins(JEQ, nr, "eperm", None)
         ins(JEQ, CLONE3_NR, "enosys", None)
+        ins(JEQ, OPENAT2_NR, "enosys", None)
         ins(JEQ, CLONE_NR[arch], "clone", None)
+        for nr, arg in OPEN_FLAGS_ARG[arch].items():
+            ins(JEQ, nr, f"open{arg}", None)
         ins(RET, SECCOMP_RET_ALLOW)
     prog.append("clone")
     ins(LD, 16)                                                      # args[0], la parte baja: las banderas
     ins(JSET, CLONE_THREAD, "allow", "eperm")
+    for arg in (1, 2):
+        prog.append(f"open{arg}")
+        ins(LD, 16 + 8 * arg)                                        # args[arg], la parte baja: las banderas
+        ins(JSET, OPEN_WRITE_FLAGS, "eperm", "allow")
     prog.append("allow")
     ins(RET, SECCOMP_RET_ALLOW)
     prog.append("eperm")
@@ -641,31 +781,56 @@ def seccomp_filter() -> bytes:
     return bytes(out)
 
 
-def _child(uid: int, parent: int, fprog: int):
+def _child(uid: int, parent: int, fprog: int, plan: dict | None = None, mnt: str | None = None):
     """El hijo, antes de ejecutar yara, como función para preexec_fn (todo preparado en el padre; aquí solo llamadas):
-    sin red ni IPC (espacios propios, vacíos); límites de CPU, memoria, ficheros y procesos; sin poder ganar
-    privilegios; con el uid y el gid propios de este análisis (los tres de cada uno, comprobados); que muera si muere
-    Arx (PR_SET_PDEATHSIG, después de cambiar de credenciales, que lo borra, y comprobando que Arx sigue siendo el
-    padre); y el filtro de llamadas. Si algo de esto falla, el hijo sale con 97 y no ejecuta nada."""
+    sin red ni IPC (espacios propios, vacíos); en su propio espacio de montajes, con su raíz (B7: _build_root, de solo
+    lectura: los programas del sistema, las reglas y el fichero que analiza); límites de CPU, memoria, ficheros y
+    procesos; sin poder ganar privilegios; con el uid y el gid propios de este análisis (los tres de cada uno,
+    comprobados); que muera si muere Arx (PR_SET_PDEATHSIG, después de cambiar de credenciales, que lo borra, y
+    comprobando que Arx sigue siendo el padre); y el filtro de llamadas. Si algo de esto falla, el hijo sale con 97 y
+    no ejecuta nada."""
+    import ctypes
+    filt = ctypes.c_void_p(fprog)   # un puntero entero (64 bits): sin el tipo, ctypes lo pasaría como int y lo cortaría
+
+    def fail(step: str) -> None:
+        """Sale con 97 diciendo en qué paso (y su errno) por la salida de errores: lo lee _launch (last_text)."""
+        try:
+            err = ctypes.get_errno()
+            os.write(2, f"arx-yara-child: {step} ({os.strerror(err) if err else '-'})\n".encode())
+        finally:
+            os._exit(97)
+
     def run() -> None:
         libc = _LIBC[0] if _LIBC else None
-        if libc is None or libc.unshare(CLONE_NEWNET | CLONE_NEWIPC) != 0:
-            os._exit(97)
+        if libc is None or plan is None or mnt is None:
+            fail("prepare")
+        if libc.unshare(CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWNS) != 0:
+            fail("unshare")
+        # que nada de lo que se monta aquí se propague fuera (systemd deja / compartido)
+        if libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None) != 0:
+            fail("mount private")
+        try:
+            _build_root(plan, libc, mnt)
+        except OSError as e:
+            fail(str(e)[:80])
         for lim, val in ((resource.RLIMIT_CPU, YARA_CPU_S), (resource.RLIMIT_AS, YARA_MEM_MB * 1024 * 1024),
                          (resource.RLIMIT_FSIZE, 0), (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NPROC, YARA_NPROC)):
             resource.setrlimit(lim, (val, val))
         if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-            os._exit(97)
+            fail("no_new_privs")
         os.setgroups([])
         os.setresgid(uid, uid, uid)
         os.setresuid(uid, uid, uid)
         if os.getresuid() != (uid, uid, uid) or os.getresgid() != (uid, uid, uid):
-            os._exit(97)
+            fail("credentials")
         if libc.prctl(PR_SET_PDEATHSIG, 9, 0, 0, 0) != 0 or os.getppid() != parent:
-            os._exit(97)
-        if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, fprog, 0, 0) != 0:
-            os._exit(97)
+            fail("pdeathsig")
+        if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, filt, 0, 0) != 0:
+            fail("seccomp")
     return run
+
+
+_child_said: list = []   # el paso en que el hijo no pudo encerrarse (lo que escribió antes de salir con 97)
 
 
 def _launch(argv: list, pass_fds: tuple, preexec) -> tuple[int | None, str]:
@@ -680,7 +845,7 @@ def _launch(argv: list, pass_fds: tuple, preexec) -> tuple[int | None, str]:
     proc = subprocess.Popen(argv, executable=exe, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, pass_fds=pass_fds, preexec_fn=preexec, start_new_session=True)
     end = time.monotonic() + YARA_TIMEOUT_S
-    out = bytearray()
+    out, err = bytearray(), bytearray()
     timed_out = False
     sel = selectors.DefaultSelector()
     try:
@@ -697,6 +862,8 @@ def _launch(argv: list, pass_fds: tuple, preexec) -> tuple[int | None, str]:
                     sel.unregister(key.fileobj)
                 elif key.fileobj is proc.stdout and len(out) < YARA_OUT_MAX:
                     out += chunk[:YARA_OUT_MAX - len(out)]
+                elif key.fileobj is proc.stderr and len(err) < 4096:
+                    err += chunk[:4096 - len(err)]
         while not timed_out:   # cerró su salida: que termine, sin recogerlo aún
             if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
                 break
@@ -713,58 +880,66 @@ def _launch(argv: list, pass_fds: tuple, preexec) -> tuple[int | None, str]:
         rc = proc.wait()
         for f in (proc.stdout, proc.stderr):
             f.close()
+    _child_said[:] = [line[len("arx-yara-child: "):][:120] for line in textlines(err.decode("utf-8", "replace"))
+                      if line.startswith("arx-yara-child: ")][:1]
     return (None if timed_out else rc), out.decode("utf-8", "replace")
+
+
+def rule_names(text: bytes) -> set[str]:
+    """Los nombres de las reglas de un fichero, sin sus comentarios (lo que yara puede decir que casó)."""
+    return {m.group(1) for m in _RULE_RE.finditer(_strip_comments(text.decode("utf-8", "replace")))}
 
 
 def _system_yara(data: bytes) -> list[dict] | None:
     """Con el programa yara instalado, él decide (todo YARA), sobre los MISMOS bytes que leyó y comprobó Arx
-    (rev-caza-012c, Y1): en un fichero en memoria que el hijo hereda (/proc/self/fd/N); las reglas también así (nobody
-    no lee el estado de Arx); un solo proceso y un solo plazo para todas; y sin privilegios (_unprivileged). None si
-    no está, si no se puede bajar de privilegios o si falla: entonces juzga el motor propio, y se dice (last())."""
+    (rev-caza-012c, Y1): copiados a la raíz propia del hijo (B7), con las reglas (nobody no lee el estado de Arx), y lo
+    único que ve de este sistema son sus programas; un solo proceso y un solo plazo para todas; y sin privilegios. De
+    lo que dice, solo cuenta una regla que esté en su fichero. None si no está, si no se puede bajar de privilegios o
+    si falla: entonces juzga el motor propio, y se dice (last())."""
     exe = runcmd.tool("yara")   # el del sistema (SYSTEM_PATH), nunca el primero del PATH del proceso
     fs = files()
-    _last.update(engine="own", why=None)
+    _last.update(engine="own", why=None, step=None)
+    _child_said.clear()
     if not exe or not fs:
         return None
     arch = os.uname().machine
-    if not hasattr(os, "memfd_create") or not hasattr(os, "setresuid") or os.geteuid() != 0 or arch not in AUDIT_ARCH:
+    if not hasattr(os, "setresuid") or os.geteuid() != 0 or arch not in AUDIT_ARCH:
         _last["why"] = "unprivileged"   # sin root no se puede pasar a otro uid (ni dejar la red): el motor propio
         return None
-    uid = free_uid()
-    if uid is None:
+    uid, mnt = free_uid(), _mountpoint()
+    if uid is None or mnt is None:
         _last["why"] = "unprivileged"
         return None
     import ctypes
     flt = seccomp_filter()
     fbuf = ctypes.create_string_buffer(flt, len(flt))
     fprog = ctypes.create_string_buffer(struct.pack("<HxxxxxxQ", len(flt) // 8, ctypes.addressof(fbuf)), 16)
-    fds: list[int] = []
     try:
         _libc()   # en el padre, antes del fork
+        texts = []
         for f in fs:
             with open(f, "rb") as fh:
-                fds.append(_memfd("arx-yara-rules", fh.read(MAX_RULES_BYTES + 1)[:MAX_RULES_BYTES]))
-        target = _memfd("arx-yara-target", data)
-        fds.append(target)
+                texts.append(fh.read(MAX_RULES_BYTES + 1)[:MAX_RULES_BYTES])
+        names = [rule_names(t) for t in texts]
+        if any(includes(t.decode("utf-8", "replace")) for t in texts):
+            # guardado por una versión de antes, sin sus include dentro: en la raíz del hijo no están, y el motor
+            # propio no tiene sus reglas: sin veredicto («include»), nunca «limpio» (arx yara import lo arregla)
+            _last["why"] = "include"
+            return None
+        plan = root_plan(exe, texts, data)
         # cada fichero de reglas en su espacio de nombres (n0, n1…): dos reglas con el mismo nombre no chocan, y la
         # salida dice de qué fichero es cada una
-        argv = [exe, "--no-warnings", "--print-namespace", *(f"n{i}:/proc/self/fd/{fd}" for i, fd in enumerate(fds[:-1])),
-                f"/proc/self/fd/{target}"]
-        rc, out = _launch(argv, tuple(fds), _child(uid, os.getpid(), ctypes.addressof(fprog)))
+        argv = [exe, "--no-warnings", "--print-namespace", *(f"n{i}:{p}" for i, p in enumerate(plan["rules"])),
+                plan["target"]]
+        rc, out = _launch(argv, (), _child(uid, os.getpid(), ctypes.addressof(fprog), plan, mnt))
     except (OSError, subprocess.SubprocessError):
         _last["why"] = "failed"
         return None
-    finally:
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
     if rc is None:
         _last["why"] = "timeout"     # rev-cierre (B5): el fichero lo colgó: sin veredicto, salvo coincidencias propias
         return None
     if rc == 97:
-        _last["why"] = "unprivileged"
+        _last.update(why="unprivileged", step=_child_said[0] if _child_said else None)
         return None
     if rc < 0:
         _last["why"] = "killed"      # B5: muerto por una señal (también la de su tope de CPU o de memoria)
@@ -776,11 +951,40 @@ def _system_yara(data: bytes) -> list[dict] | None:
     for line in textlines(out):
         ns, _, name = line.split(" ", 1)[0].partition(":")
         idx = int(ns[1:]) if ns[:1] == "n" and ns[1:].isdigit() else -1
-        if name and 0 <= idx < len(fs):
-            hits.append({"rule": f"yara:{name}", "sev": "malicious",
-                         "why": tr("YARA rule {n} ({f})", n=name, f=os.path.basename(fs[idx]))})
+        if not (name and 0 <= idx < len(fs)):
+            continue
+        if name not in names[idx]:   # una regla que yara dice y Arx no ve en su fichero: no se tira en silencio
+            _last["why"] = "unmatched"
+            return None
+        hits.append({"rule": f"yara:{name}", "sev": "malicious",
+                     "why": tr("YARA rule {n} ({f})", n=name, f=os.path.basename(fs[idx]))})
     _last.update(engine="system", why=None)
     return hits
+
+
+def confinement_problem() -> str | None:
+    """Por qué el programa yara no podría correr encerrado aquí (lo que comprueba _system_yara antes de lanzarlo, y que
+    este contexto deje crear los espacios de nombres y montar), o None. Para doctor: con qué motor se juzga."""
+    if not hasattr(os, "setresuid") or os.geteuid() != 0:
+        return tr("it needs root")
+    if os.uname().machine not in AUDIT_ARCH:
+        return tr("this architecture has no call filter for it ({arch})", arch=os.uname().machine)
+    if free_uid() is None:
+        return tr("no free uid for the analysis")
+    mnt = _mountpoint()
+    if mnt is None:
+        return tr("its mount point is not a folder of root only")
+    unshare = runcmd.tool("unshare")
+    if unshare:
+        try:
+            r = runcmd.run([unshare, "--mount", "--net", "--ipc", "--propagation", "private", "mount", "-t", "tmpfs",
+                            "-o", "size=4k", "arx-yara-probe", mnt], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as e:
+            return tr("its namespaces could not be tried ({e})", e=type(e).__name__)
+        if r.returncode != 0:
+            return tr("this context does not let it create its namespaces or mount ({err})",
+                      err=str(r.stderr or "").strip()[:120] or r.returncode)
+    return None
 
 
 def last() -> dict:
@@ -794,8 +998,12 @@ def last_text() -> str | None:
     if _last.get("engine") == "own":
         why = {"unprivileged": tr("the yara program could not run without privileges"),
                "failed": tr("the yara program failed"),
+               "unmatched": tr("the yara program named a rule Arx does not find in its file"),
+               "include": tr("a rules file still uses include: import it again with  arx yara import"),
                "timeout": tr("the yara program ran out of time"),
                "killed": tr("the yara program was killed by a signal")}.get(_last.get("why") or "")
+        if why and _last.get("step"):   # en qué paso del encierro no pudo
+            why = f"{why}: {_last['step']}"
         return tr("Arx's own engine ({why})", why=why) if why else tr("Arx's own engine")
     return None
 

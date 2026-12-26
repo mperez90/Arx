@@ -8,7 +8,9 @@ mismas que instala Arx) y ejecuta cada comprobación con `systemd-run` y esas pr
   N2. abortar por fusectl la conexión FUSE de una cuenta que no contesta (antes: /sys de solo lectura, fallaba);
   N3. tapar un fichero de un sistema de ficheros de solo lectura: lo tapado lo ve TODO el sistema, no solo el servicio,
       y destaparlo lo devuelve también fuera;
-  N1. un fichero disperso de 200 GiB en /tmp no deja /tmp fuera para Arx.
+  N1. un fichero disperso de 200 GiB en /tmp no deja /tmp fuera para Arx;
+  Y.  el programa yara, encerrado como lo lanza arx scan, juzga también dentro de la unidad (sus espacios de nombres,
+      su raíz propia y su filtro de llamadas no los niegan las propiedades del servicio).
 
 Uso:  sudo python3 lab/lim-varios/unit_lab.py /ruta/al/repo
 Debe salir:  ── N pasan, 0 fallan
@@ -140,6 +142,26 @@ def main() -> int:
     check("y /tmp se sigue leyendo (no queda «colgado»)", got.get("risky") is None and got.get("open") is True)
     for p in (big, other):
         os.unlink(p)
+
+    print("Y · el programa yara, encerrado (espacios propios, su raíz, su filtro), también dentro de la unidad")
+    if not shutil.which("yara"):
+        check("el programa yara está instalado (sin él no se prueba)", False)
+    else:
+        conf = os.path.join(WORK, "config")
+        os.makedirs(conf, exist_ok=True)
+        rules = os.path.join(WORK, "lab.yar")
+        with open(rules, "w") as f:
+            f.write('rule LabUnidad { strings: $a = "cadena-del-lab-de-la-unidad" condition: $a }\n')
+        got = in_unit(f"os.environ['ARX_CONFIG_DIR']={conf!r}\n"
+                      "from arx.modules import yara\n"
+                      f"yara.import_path({rules!r})\n"
+                      "hits = yara._system_yara(b'hola cadena-del-lab-de-la-unidad adios')\n"
+                      "print(json.dumps({'hits': [h['rule'] for h in hits or []], 'last': yara.last(), "
+                      "'why': yara.confinement_problem()}))\n")
+        check("dentro de arx.service juzga el programa yara (no el motor propio)",
+              got.get("hits") == ["yara:LabUnidad"] and (got.get("last") or {}).get("engine") == "system",
+              str(got)[:200])
+        check("y doctor lo ve igual (nada impide su encierro ahí)", got.get("why") is None, str(got.get("why")))
 
     ok, bad = sum(results), len(results) - sum(results)
     print(f"── {ok} pasan, {bad} fallan", flush=True)

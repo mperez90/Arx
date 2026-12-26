@@ -46,6 +46,7 @@ import re
 import stat
 import time
 
+from arx import obstime
 from arx import config
 from arx.i18n import tr
 from arx.modules import statsig
@@ -696,7 +697,7 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
     """Fuerza bruta y accesos con éxito desde orígenes nuevos. `learning`: la base aún madura (se aprende sin avisar);
     `known`: los «servicio|cuenta@red» que la base ya acepta (arx accept)."""
     from arx.modules import recon
-    now = time.time() if now is None else now
+    now = obstime.steady() if now is None else now   # C2-4: ventanas de recuento sin saltos de la pared
     sources = SOURCES if sources is None else sources
     if learning is None or known is None:
         learning, known = _base_state()
@@ -884,14 +885,14 @@ SMB_OK_S = 86400
 
 def accepted_smb(now: float | None = None) -> set[str]:
     """Las IP con un inicio de sesión aceptado en Samba en las últimas 24 h (si Samba escribe sus inicios de sesión)."""
-    now = time.time() if now is None else now
+    now = obstime.steady() if now is None else now   # C2-4: ventanas de recuento sin saltos de la pared
     ok = (config.read_json(_origins_path(), {}) or {}).get("@smb_ok") or {}
     return {ip for ip, t in ok.items() if isinstance(t, (int, float)) and now - t <= SMB_OK_S}
 
 
 def fired_ips(service: str, now: float | None = None) -> set[str]:
     """Las IP de las que ya se avisó por fuerza bruta contra ese servicio en la ventana actual (por los registros)."""
-    now = time.time() if now is None else now
+    now = obstime.steady() if now is None else now   # C2-4: ventanas de recuento sin saltos de la pared
     win = config.read_json(_window_path(), {}) or {}
     return {k.split("|", 1)[1] for k, v in win.items() if k.startswith(f"{service}|") and isinstance(v, dict)
             and v.get("fired") and now - float(v.get("start", v.get("t", 0)) or 0) <= WINDOW_S}

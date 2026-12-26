@@ -64,8 +64,12 @@ def settings(cfg: dict | None = None) -> dict:
 
 
 def key() -> str | None:
+    """La llave de AbuseIPDB, si es la que avaló una cuenta (selfprotect.dest_secret_ok); si no, ninguna."""
     v = config.load_secrets().get(SECRET)
-    return v if isinstance(v, str) and v else None
+    if not (isinstance(v, str) and v):
+        return None
+    from arx.modules import selfprotect
+    return v if selfprotect.dest_secret_ok("intel.abuseipdb", v) else None
 
 
 def public_ip(ip) -> str | None:
@@ -171,7 +175,8 @@ def _skip(st: dict, ip: str, now: float) -> bool:
 def cached(ip: str, now: float | None = None) -> dict | None:
     now = time.time() if now is None else now
     e = _load()["cache"].get(ip)
-    return e if isinstance(e, dict) and now - e.get("at", 0) < CACHE_TTL_S else None
+    # C2-5: una respuesta guardada «del futuro» (la pared atrás) no vale: se vuelve a preguntar
+    return e if isinstance(e, dict) and 0 <= now - e.get("at", 0) < CACHE_TTL_S else None
 
 
 def _http(method: str, path: str, params: dict) -> dict:

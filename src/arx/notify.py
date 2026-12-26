@@ -47,10 +47,19 @@ def settings(cfg: dict | None = None) -> dict:
     return cfg.get("notify") or {}
 
 
+def bot_token() -> str | None:
+    """El token del bot de Telegram, si es el que avaló una cuenta (selfprotect.dest_secret_ok); si no, ninguno."""
+    v = config.load_secrets().get("telegram_bot_token")
+    if not (isinstance(v, str) and v):
+        return None
+    from arx.modules import selfprotect
+    return v if selfprotect.dest_secret_ok("notify.telegram_bot_token", v) else None
+
+
 def channels(cfg: dict | None = None) -> list[str]:
     n = settings(cfg)
     out = []
-    if n.get("telegram_chat_id") and config.load_secrets().get("telegram_bot_token"):
+    if n.get("telegram_chat_id") and bot_token():
         out.append("telegram")
     if n.get("webhook_url"):
         out.append("webhook")
@@ -61,14 +70,21 @@ def _mute_path():
     return config.state_dir() / "notify_mute.json"
 
 
+MUTE_MAX_H = 72   # lo más que se callan los avisos que no son críticos de una vez (/mute)
+
+
 def mute(hours: int, now: float | None = None) -> None:
     now = time.time() if now is None else now
-    config.write_json(_mute_path(), {"until": now + hours * 3600})
+    from arx import obstime
+    hours = max(0, min(int(hours), MUTE_MAX_H))
+    config.write_json(_mute_path(), {"at": now, "until": now + hours * 3600, "plazo": obstime.stamp(hours * 3600)})
 
 
 def muted(now: float | None = None) -> bool:
     now = time.time() if now is None else now
-    return now < config.read_json(_mute_path(), {}).get("until", 0)
+    from arx import obstime
+    # C2-2: un silencio de los avisos dura lo que se pidió, aunque se mueva la pared, y nunca más de MUTE_MAX_H
+    return obstime.alive(config.read_json(_mute_path(), {}) or {}, ttl_max=MUTE_MAX_H * 3600, now=now)
 
 
 RETRY_WAITS = (2, 5)  # VPS real: un «Connection reset by peer» suelto perdía la alerta (B42)
@@ -152,7 +168,9 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
             channel_deadline = now + max(0.0, deadline - now) / (len(pending) - index)
         try:
             if ch == "telegram":
-                token = config.load_secrets()["telegram_bot_token"]
+                token = bot_token()
+                if not token:
+                    raise KeyError("telegram_bot_token")
                 url = f"{n.get('telegram_api') or 'https://api.telegram.org'}/bot{token}/sendMessage"
                 from arx.modules import telegram as _tg   # el chat en vigor: el de un grupo que pasó a supergrupo
                 body = {"chat_id": _tg.chat_id({"notify": n}) or n["telegram_chat_id"], "text": f"🛡 Arx · {host}\n{text}",
@@ -295,8 +313,12 @@ def defer_findings(items: list) -> None:
     cur = config.read_json(_deferred_path(), []) or []
     for f, o in items:
         cur.append({"at": o.get("at") or "", "sev": f.get("sev"), "detail": redact.cut(f.get("detail", ""), 200),
-                    "fp": o.get("fp")})
-    config.write_json(_deferred_path(), cur[-200:], soft=True)
+                    "fp": o.get("fp"), **({"who": o["actor"]} if o.get("actor") else {})})
+    if len(cur) > 200:   # lo que sobra es de quien más ruido hizo, no lo más antiguo
+        from arx.modules import explain
+        keep = {id(e) for e in explain.fair_order(cur[::-1], lambda e: e.get("sev"), lambda e: e.get("who") or id(e))[:200]}
+        cur = [e for e in cur if id(e) in keep]
+    config.write_json(_deferred_path(), cur, soft=True)
 
 
 @serialized("notify_deferred", soft=True)

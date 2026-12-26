@@ -1,0 +1,526 @@
+"""0.1.2 · núcleos: cada programa que Arx carga en el núcleo entra y se engancha en ESTE núcleo.
+
+La CI lo corre como root en varios núcleos recientes (scripts/ci-root-vm.sh y .github/workflows/kernels.yml). Cada cargador
+se construye entero, como lo construye Arx, y lo que se le pide al núcleo se compara con la lista de sus programas, que
+sale de las tablas del propio módulo. Falla, con el motivo del núcleo y el registro del verificador, si un programa no
+entra, si no se engancha, si no se llegó a pedir (el núcleo no tiene su gancho) o si entró una variante de reserva porque
+rechazó la primera. Lo que solo tienen los núcleos desde una versión está en SINCE, con su porqué.
+
+La lista de cargadores (COVERED) la comprueba una guardiana que lee el código, también sin root."""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import collections  # noqa: E402
+import contextlib  # noqa: E402
+import importlib  # noqa: E402
+import inspect  # noqa: E402
+import pathlib  # noqa: E402
+import platform  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
+
+import test_0112_crear_en_el_nucleo as made  # noqa: E402
+from arx import cgroupfs, config  # noqa: E402
+from arx.modules import (bindtrace, bpflsm, kbrake, kguard, kshield, modguard, ownmark, piprun, readerlog,  # noqa: E402
+                         smbprobe, sysctlguard, webopen)
+
+PINS = "/sys/fs/bpf/arx-load-test"
+CGROUP2 = next((p for p in ("/sys/fs/cgroup/unified", "/sys/fs/cgroup") if os.path.isdir(p)), None)     # híbrido o solo él
+LOG_SHOWN = 6000                     # del registro del verificador, lo último: ahí está el motivo
+
+# (fichero, lo que carga) → la prueba que lo construye
+COVERED = {
+    ("modules/bpflsm.py", "Enforcer"): "test_enforcer",
+    ("modules/bpflsm.py", "SelfGuard"): "test_self_guard",
+    ("modules/bpflsm.py", "SecretGuard"): "test_secret_guard",
+    ("modules/bpflsm.py", "Cg2Watch"): "test_cg2_watch",
+    ("modules/bpflsm.py", "set_shape_why"): "test_secret_guard",   # los mismos SEC_PROGRAMS, para comparar sus tags
+    ("modules/kshield.py", "Lineage"): "test_lineage_and_cover",
+    ("modules/execscript.py", "Scripts"): "test_lineage_and_cover",
+    ("modules/kguard.py", "KernelCover"): "test_lineage_and_cover",
+    ("modules/kshield.py", "ValuableBrake"): "test_tree_brake",
+    ("modules/modguard.py", "ModGuard"): "test_module_guard",
+    ("modules/kbrake.py", "Brake"): "test_brake",
+    ("modules/bindtrace.py", "BindTrace"): "test_bind_trace",
+    ("modules/readerlog.py", "ReaderLog"): "test_reader_log",
+    ("modules/ownmark.py", "Grants"): "test_own_mark",
+    ("modules/sysctlguard.py", "SysctlGuard"): "test_sysctl_guard",
+    ("modules/webopen.py", "start"): "test_web_open",
+    ("modules/piprun.py", "start"): "test_pip_run",
+    ("modules/smbprobe.py", "_attach"): "test_smb_probe",
+    ("modules/smbprobe.py", "_hook_ptrace"): "test_smb_probe",
+    ("modules/smbprobe.py", "_hook_task_free"): "test_smb_probe",
+}
+# programa → (el núcleo que lo trae seguro, por qué uno más viejo no lo tiene o no toma su primera variante)
+SINCE = {
+    "arx_kc_setgroups": ((6, 0), "el gancho task_fix_setgroups; antes, arx_kc_sgroups_f en su lugar"),
+    "arx_kc_userns": ((6, 1), "el gancho userns_create"),
+    "arx_vt_ftruncate": ((6, 2), "el gancho file_truncate"),
+    "arx_brk_ftruncate": ((6, 2), "el gancho file_truncate"),
+    "arx_self_tpmf": ((6, 2), "el gancho file_truncate"),
+    "arx_vt_ioctl32": ((6, 8), "el gancho file_ioctl_compat"),
+    "arx_sec_ioctl32": ((6, 8), "el gancho file_ioctl_compat"),
+}
+
+
+def running() -> tuple[int, int]:
+    return tuple(int(n) for n in platform.release().split("-")[0].split(".")[:2])
+
+
+def older(name: str, kernel: tuple[int, int] | None = None) -> bool:
+    """¿Es ese programa de los que este núcleo puede no tener, por viejo?"""
+    since = {n[:15]: v for n, (v, _why) in SINCE.items()}.get(name[:15])
+    return since is not None and (kernel or running()) < since
+
+
+def unexpected(why: dict, *heads: str) -> dict:
+    """De lo que el propio cargador dice que le falta, lo que en este núcleo no tiene que faltar."""
+    return {k: v for k, v in why.items() if not any(older(h + k) for h in heads)}
+
+
+def _ready() -> bool:
+    if not sys.platform.startswith("linux") or os.geteuid() != 0 or not os.path.exists(bpflsm.BTF_PATH):
+        return False
+    return "bpf" in bpflsm.lsm_list()
+
+
+class Asked:
+    """Un programa pedido al núcleo: su nombre, cuántas instrucciones, si entró y, si no, el motivo y el registro."""
+
+    def __init__(self, name: str, insns: int, error=None):
+        self.name, self.insns, self.error, self.attached = name, insns, error, False
+
+
+class Watch:
+    """Lo que se le pide al núcleo mientras se construye un cargador, y qué contestó."""
+
+    def __init__(self):
+        self.asked: list[Asked] = []
+        self.by_fd: dict[int, Asked] = {}
+
+    def loading(self, real):
+        sig = inspect.signature(real)
+
+        def load(*args, **kw):
+            given = sig.bind(*args, **kw)
+            given.apply_defaults()
+            one = Asked(bytes(given.arguments["name"])[:15].decode(), len(given.arguments["insns"]) // 8)
+            self.asked.append(one)
+            try:
+                got = real(*args, **kw)
+            except bpflsm.BpfError as e:
+                one.error = e
+                raise
+            self.by_fd[got[0] if isinstance(got, tuple) else got] = one
+            return got
+        return load
+
+    def attaching(self, real, at: int = 0):
+        def hook(*args):
+            one = self.by_fd.get(args[at])
+            try:
+                link = real(*args)
+            except OSError as e:
+                if one is not None:
+                    one.error = e
+                raise
+            if one is not None:
+                one.attached = True
+            return link
+        return hook
+
+    @contextlib.contextmanager
+    def on(self):
+        with contextlib.ExitStack() as st:
+            # (_raw_load pide por prog_load)
+            for mod, name, how in ((bpflsm, "prog_load", self.loading), (bpflsm, "attach", self.attaching),
+                                   (kshield, "_raw_attach", self.attaching), (ownmark, "_link", self.attaching),
+                                   (sysctlguard, "attach", lambda real: self.attaching(real, at=1))):
+                st.enter_context(mock.patch.object(mod, name, how(getattr(mod, name))))
+            yield self
+
+    def wrong(self, want, kernel: tuple[int, int] | None = None) -> list[str]:
+        """Lo que no es como tiene que ser en ese núcleo (el que corre), programa a programa."""
+        want = collections.Counter(n[:15] for n in want)
+        out = [f"{n}: se cargó y no está en la lista de esta prueba" for n in
+               sorted({a.name for a in self.asked} - set(want))]
+        for name, n in sorted(want.items()):
+            tries = [a for a in self.asked if a.name == name]
+            for a in tries:
+                if a.error is not None and not older(name, kernel):
+                    log = getattr(a.error, "verifier_log", "")[-LOG_SHOWN:]
+                    out.append(f"{name} ({a.insns} instrucciones): el núcleo no lo aceptó: {a.error}\n{log}")
+            good = sum(a.attached for a in tries)
+            if good < n and (tries or not older(name, kernel)):
+                out.append(f"{name}: " + ("no se pidió al núcleo" if not tries else
+                                          f"enganchados {good} de {n}, con {len(tries)} intentos"))
+        return out
+
+
+class TheReport(unittest.TestCase):
+    """Watch, con un núcleo de mentira: qué cuenta como mal y que el motivo sale entero."""
+
+    def run_with(self, want, refuse=(), detach=(), names=("arx_one", "arx_two"), kernel=(6, 12)):
+        w = Watch()
+        fds = iter(range(1000, 2000))
+        given = {}
+
+        def prog_load(insns, attach_btf_id, name=b"arx_gate_tmpfs", flags=0, prog_type=None, attach_type=None):
+            if name.decode() in refuse:
+                raise bpflsm.verifier_error(bpflsm.BpfError(13, "Permission denied"),
+                                            b"0: R1=ctx()\nR2 invalid mem access 'untrusted_ptr_or_null_'\n"
+                                            b"processed 3 insns (limit 1000000)\n")
+            fd = next(fds)
+            given[fd] = name.decode()
+            return fd, ""
+
+        def attach(fd):
+            if given[fd] in detach:
+                raise bpflsm.BpfError(22, "Invalid argument")
+            return next(fds)
+        with mock.patch.object(bpflsm, "prog_load", prog_load), mock.patch.object(bpflsm, "attach", attach), w.on():
+            for n in names:
+                with contextlib.suppress(bpflsm.BpfError):
+                    bpflsm.attach(bpflsm.prog_load(b"\0" * 16, 7, n.encode())[0])
+        return w.wrong(want, kernel)
+
+    def test_all_in(self):
+        self.assertEqual(self.run_with(["arx_one", "arx_two"]), [])
+
+    def test_refused_says_why(self):
+        got = self.run_with(["arx_one", "arx_two"], refuse=("arx_two",))
+        self.assertEqual(len(got), 2, got)
+        self.assertIn("arx_two (2 instrucciones)", got[0])
+        self.assertIn("R2 invalid mem access 'untrusted_ptr_or_null_'", got[0].split("\n", 1)[0])
+        self.assertIn("0: R1=ctx()", got[0].split("\n", 1)[1])
+        self.assertIn("enganchados 0 de 1", got[1])
+
+    def test_refused_first_and_then_in_is_said_too(self):
+        with mock.patch.object(bpflsm, "verifier_error", side_effect=[bpflsm.BpfError(13, "una vez")]):
+            seen = []
+
+            def once(name):
+                seen.append(name)
+                return len(seen) == 1
+            refuse = mock.MagicMock(__contains__=lambda _s, n: once(n))
+            got = self.run_with(["arx_one"], refuse=refuse, names=("arx_one", "arx_one"))
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("una vez", got[0])
+        for kernel, n in (((6, 0), 0), ((6, 1), 1)):
+            with self.subTest(kernel=kernel), mock.patch.dict(SINCE, {"arx_one": ((6, 1), "su porqué")}), \
+                    mock.patch.object(bpflsm, "verifier_error", side_effect=[bpflsm.BpfError(13, "una vez")]):
+                seen.clear()
+                got = self.run_with(["arx_one"], refuse=refuse, names=("arx_one", "arx_one"), kernel=kernel)
+                self.assertEqual(len(got), n, got)
+
+    def test_in_but_not_attached(self):
+        got = self.run_with(["arx_one", "arx_two"], detach=("arx_one",))
+        self.assertEqual(len(got), 2, got)
+        self.assertIn("Invalid argument", got[0])
+        self.assertIn("arx_one: enganchados 0 de 1", got[1])
+
+    def test_not_asked_and_not_listed(self):
+        self.assertEqual(self.run_with(["arx_one", "arx_three"]),
+                         ["arx_two: se cargó y no está en la lista de esta prueba", "arx_three: no se pidió al núcleo"])
+        self.assertEqual(self.run_with(["arx_one", "arx_one", "arx_two"]),
+                         ["arx_one: enganchados 1 de 2, con 1 intentos"])
+
+    def test_what_an_older_kernel_does_not_have(self):
+        with mock.patch.dict(SINCE, {"arx_three": ((6, 1), "su gancho"), "arx_two": ((6, 1), "su gancho")}):
+            want = ["arx_one", "arx_two", "arx_three"]
+            self.assertEqual(self.run_with(want, kernel=(5, 15)), [])                  # tenerlo tampoco es un fallo
+            self.assertEqual(self.run_with(want, kernel=(6, 1)), ["arx_three: no se pidió al núcleo"])
+            self.assertEqual(len(self.run_with(want, refuse=("arx_two",), kernel=(5, 15))), 1)      # ni una variante
+            with mock.patch(f"{__name__}.running", lambda: (5, 15)):
+                self.assertEqual(unexpected({"two": "x", "four": "y"}, "arx_"), {"four": "y"})
+
+
+class TheList(unittest.TestCase):
+    """Todo lo que carga programas en el código está en COVERED, y cada uno con una prueba que existe."""
+
+    def loaders(self):
+        out = set()
+        for rel, text in made.sources():
+            m = made.Module(rel, text)
+            for where, what, first, _inside in m.calls:
+                top = (rel, where[0] if where else "")
+                if (what[1] in ("prog_load", "_raw_load") or first == "BPF_PROG_LOAD") and top not in made.CALLS:
+                    out.add(top)
+        return out
+
+    def test_every_loader_is_here(self):
+        self.assertEqual(self.loaders(), set(COVERED))
+
+    def test_each_has_its_test(self):
+        for name in set(COVERED.values()):
+            self.assertTrue(callable(getattr(EveryProgram, name, None)), name)
+        self.assertEqual({n for n in dir(EveryProgram) if n.startswith("test_")}, set(COVERED.values()))
+
+
+class TheCi(unittest.TestCase):
+    """Dónde corre: en cada imagen de la matriz, que el guion conoce, con su suma; y la release lo espera."""
+
+    @classmethod
+    def setUpClass(cls):
+        def read(rel):
+            with open(os.path.join(HERE, "..", rel), encoding="utf-8", newline="\n") as f:
+                return f.read()
+        cls.ci, cls.kernels, cls.vm = (read(p) for p in (".github/workflows/ci.yml", ".github/workflows/kernels.yml",
+                                                         "scripts/ci-root-vm.sh"))
+
+    def images(self):
+        return re.search(r"(?m)^        image: \[([^]]+)\]$", self.kernels)[1].split(", ")
+
+    def test_every_image_is_known_and_has_its_sum(self):
+        cases = self.vm.split("\ncase $image in\n", 1)[1].split("\nesac\n", 1)[0].split(";;")
+        known = {}
+        for c in cases[:-1]:
+            names, body = c.split(")\n", 1)
+            known.update({n.strip(): body for n in names.split("|") if n.strip() != "*"})
+        self.assertIn("ubuntu-22.04-hybrid", known)
+        self.assertEqual(sorted(self.images()), sorted(known))
+        self.assertLessEqual({"debian-13", "debian-sid", "ubuntu-26.04", "fedora"}, set(known))
+        for name, body in known.items():
+            kind, digest = re.search(r"SUM=(sha\d+):([0-9a-f]+)\n", body).groups()
+            self.assertEqual(len(digest) * 4, int(kind[3:]), name)
+            self.assertNotRegex(body, r"latest|current|http:")
+        self.assertIn('sum" -c --quiet -', self.vm)
+
+    def test_the_newest_kernel_is_the_one_that_runs(self):
+        update = self.vm.index("full-upgrade")
+        reboot = self.vm.index("systemctl reboot")
+        witness = self.vm.index("sort -V | tail -1")
+        self.assertLess(update, reboot)
+        self.assertLess(reboot, witness)
+        self.assertLess(witness, self.vm.index("scripts/run_tests.py $args"))
+
+    def test_the_flow(self):
+        self.assertRegex(self.kernels, r'ci-root-vm\.sh "\$IMAGE" "\$RUNNER_TEMP/kernel-vm" -v -k \'test_0112_nucleo_carga_root\.\*\'')
+        self.assertIn("fail-fast: false", self.kernels)
+        self.assertRegex(self.kernels, r"(?m)^  schedule:\n    - cron: ")
+        paths = re.findall(r"(?m)^      - (\S+)$", self.kernels.split("    paths:\n", 1)[1].split("\n\n", 1)[0])
+        self.assertLessEqual({f"src/arx/{rel}" for rel, _what in COVERED}, set(paths))      # lo que toca un cargador
+        for rel in paths:
+            self.assertTrue(os.path.isfile(os.path.join(HERE, "..", rel)), rel)
+        chosen = re.findall(r" -k '([^']+)'", self.kernels)
+        self.assertIn("test_0112_nucleo_uso_root.*", chosen)
+        self.assertLessEqual({f"src/arx/modules/{m}.py" for m in ("peerid", "privcontent", "privgate", "privwatch")}, set(paths))
+        for one in chosen:                   # cada una existe: un nombre viejo no correría nada
+            name, _, rest = one.partition(".")
+            self.assertTrue(os.path.isfile(os.path.join(HERE, name + ".py")), one)
+            if rest != "*":
+                cls, _, test = rest.partition(".")
+                klass = getattr(importlib.import_module(name), cls)
+                self.assertTrue(test == "*" or callable(getattr(klass, test)), one)
+        when = self.ci.split("\n  kernels:\n", 1)[1].split("\n    uses:", 1)[0]
+        for where in ("github.ref_type == 'tag'", "startsWith(github.ref_name, 'release/')", "== 'workflow_dispatch'"):
+            self.assertIn(where, when)
+        self.assertIn("    uses: ./.github/workflows/kernels.yml\n", self.ci)
+        self.assertRegex(self.ci, r'ci-root-vm\.sh debian-13 "\$RUNNER_TEMP/root-vm"')
+        for job in ("release", "repos"):
+            needs = re.search(r"(?m)^    needs: \[(.*)\]$", self.ci.split(f"\n  {job}:\n", 1)[1])[1].split(", ")
+            self.assertIn("kernels", needs, job)
+            self.assertIn("root", needs, job)
+        self.assertIn("needs.kernels.result == 'success'", self.ci)
+
+
+@unittest.skipUnless(_ready(), "pide root y el LSM bpf activo")
+class EveryProgram(unittest.TestCase):
+    """Cada cargador, entero, en este núcleo."""
+
+    @contextlib.contextmanager
+    def every(self, *want):
+        """Lo que se cargue dentro es exactamente `want`, y todo entró a la primera y se enganchó."""
+        w = Watch()
+        error = None
+        with w.on():
+            try:
+                yield w
+            except (OSError, ValueError, AssertionError) as e:
+                error = e
+        wrong = w.wrong(want)
+        if error is not None:
+            wrong.append(f"{type(error).__name__}: {str(error)[:600]}")
+        if wrong:
+            self.fail(f"Linux {platform.release()} ({platform.machine()}):\n" + "\n\n".join(wrong))
+        print(f"núcleo {platform.release()}: {', '.join(sorted({a.name for a in w.asked}))}", file=sys.stderr)
+
+    def closing(self, thing):
+        self.addCleanup(thing.close)
+        return thing
+
+    def test_enforcer(self):
+        """La subida por las carpetas, en el bucle más hondo que se pide; y con lo que mira de más en un disco btrfs, lo
+        tenga este núcleo dentro o en un módulo (lo lee con probe_read_kernel: al verificador le da igual dónde esté)."""
+        here = bpflsm.offsets
+        for btrfs in (None, {"btrfs_vfs_inode": 376, "btrfs_root": 0, "btrfs_anon_dev": 864}):
+            with self.subTest(btrfs=bool(btrfs)), self.every("arx_gate_tmpfs"), \
+                    mock.patch.object(bpflsm, "offsets", lambda btf, x=btrfs: {**here(btf), "btrfs": x}):
+                en = self.closing(bpflsm.Enforcer())
+                self.assertEqual((en.walk_mode, en.walk_depth), ("loop", bpflsm.zone_depths(en.off, en.zsub_fd)[0]))
+
+    def test_self_guard(self):
+        want = ["arx_self_kill", "arx_self_trace", "arx_self_cgf", "arx_self_own", "arx_self_tpm", "arx_self_tpmw",
+                "arx_self_mkdir", "arx_self_attr", *(f"arx_self_{k[:6]}" for k in bpflsm.MOUNT_HOOKS),
+                "arx_self_remnt",          # rev-cgvista3 (3b): el remontaje del superbloque de cgroup2 (sb_remount)
+                "arx_self_cg2op",          # cgvista4: un montaje nuevo de cgroup2, tras get_tree (sb_set_mnt_opts)
+                "arx_self_cg2mn",          # cgvista4: y por mount(2), antes (sb_mount con el tipo «cgroup2»)
+                *(n.decode() for _h, _p, n in bpflsm.TRUNCATE_PROGRAMS),
+                *(n.decode() for _h, _b, n in bpflsm.STRICT_WRITE_PROGRAMS)]
+        with self.every(*want):
+            sg = self.closing(bpflsm.SelfGuard())
+            sg.strict_writes(True)
+            self.addCleanup(sg.strict_writes, False)
+
+    def test_cg2_watch(self):
+        """cgvista4: el aviso del guardián, en los mismos ganchos de cgroup2 que el gate, a su ringbuf urgente."""
+        from arx.modules import bpfring
+        ring, _disp = bpfring.urgent()
+        self.assertIsNotNone(ring, bpfring.why())
+        self.addCleanup(bpfring.close)
+        with self.every("arx_cg2_watch", "arx_cg2_watch"):
+            w = self.closing(bpflsm.Cg2Watch((ring.fd, ring.lost_fd)))
+            self.assertEqual(w.hooks, ["sb_set_mnt_opts", "sb_remount"])
+
+    def test_secret_guard(self):
+        me = (os.getpid(), kshield.start_ticks(os.getpid()))
+        with self.every(*(k.decode() for _h, _l, _b, k in bpflsm.SEC_PROGRAMS)):
+            self.closing(bpflsm.SecretGuard.create(me, pin=False))
+
+    def test_lineage_and_cover(self):
+        clear = kshield.PinStore(base=PINS, create=False).clear
+        clear()
+        self.addCleanup(clear)
+        store = kshield.PinStore(base=PINS)
+        self.assertTrue(store.ok, "sin bpffs en /sys/fs/bpf")
+        hooks = [f"arx_kc_{h}" for h in kguard.HOOKS]
+        if older("arx_kc_setgroups"):
+            hooks[hooks.index("arx_kc_setgroups")] = "arx_kc_sgroups_f"
+        want = ["arx_ks_fork", "arx_ks_exit", "arx_ks_exec", "arx_scr_check", "arx_scr_fork", "arx_scr_exec",
+                "arx_scr_free", *hooks, "arx_ks_trk_exec", "arx_ks_trk_setuid",
+                "arx_ks_trkcomm", "arx_ks_agent_listen", "arx_ks_agent_accept", "arx_ks_agent_free",
+                *(f"arx_ks_{n}" for n in kshield.PIN_GUARD)]
+        with self.every(*want):
+            lin = self.closing(kshield.Lineage(store=store))
+            kc = self.closing(kguard.KernelCover(lineage=lin))
+            kc.shield.refresh()              # quién es Arx: aquí, este proceso; sin él, la guarda de lo clavado espera
+            kc.retry_pin_guard()
+            self.assertEqual((lin.why, unexpected(kc.why, "arx_kc_", "arx_ks_")), ({}, {}))
+            self.assertEqual(kc.verify()["bad"], [])
+
+    def test_tree_brake(self):
+        want = [*(f"arx_{n}" for n in kshield.VALUABLE_HOOKS), "arx_vt_mkdir", "arx_vt_mkwrite", "arx_vt_kill",
+                "arx_vt_ptrace"]
+        with open(bpflsm.BTF_PATH, "rb") as f:
+            off = kguard.offsets(bpflsm.BTF(f.read()))
+        with self.every(*want):
+            sh = kshield.ShieldMaps()
+            self.addCleanup(bpflsm.close_fds, sh.fds)
+            vb = self.closing(kshield.ValuableBrake(off, sh.fds_dict()["arxid"], sh.fds_dict().get("exempt")))
+            self.assertEqual((unexpected(vb.why, "arx_"), vb.__dict__.get("plain", {})), ({}, {}))
+
+    def test_module_guard(self):
+        want = ("arx_mod_read", "arx_mod_load", "arx_mod_grant", "arx_mod_bpf", "arx_mod_kexmem", "arx_mod_request")
+        with self.every(*want):
+            maps = kguard.SessionMaps()
+            self.addCleanup(bpflsm.close_fds, maps.fds)
+            mg = self.closing(modguard.ModGuard(maps=maps))
+            self.assertEqual((mg.bpf_loads, mg.who_why, mg.kdump_why, mg.requests_why), (True, None, None, None))
+            self.assertIsNotNone(mg.grant)
+        me = {(os.getpid(), kshield.start_ticks(os.getpid()))}
+        mg.close()
+        with self.every(*want[:4]):                                         # el de los primeros segundos: lo que decide
+            self.closing(modguard.ModGuard(maps=maps, provisional=me))
+
+    def test_brake(self):
+        with self.every(*(f"arx_brk_{h}" for h in kbrake.HOOKS)):
+            br = self.closing(kbrake.Brake())
+            for hook, fd in zip(br.hooks, br.progs):
+                if hook not in br.links:     # el de cada escritura se engancha solo con alguien congelado
+                    os.close(bpflsm.attach(fd))
+
+    def test_bind_trace(self):
+        with self.every("arx_bind"):
+            self.closing(bindtrace.BindTrace())
+
+    def test_reader_log(self):
+        sg = self.closing(bpflsm.SelfGuard())
+        lin = self.closing(kshield.Lineage())
+        self.assertIsNotNone(lin.scripts, lin.why)
+        with self.every("arx_who_open"):
+            rl = self.closing(readerlog.ReaderLog(sg.protect_fd, scripts=lin.scripts))
+            self.assertTrue(rl.attach("prueba"))
+            self.assertIsNotNone(rl.ring_fd)
+
+    def test_own_mark(self):
+        cg = tempfile.mkdtemp(prefix="arx-load-", dir=CGROUP2)
+        self.addCleanup(os.rmdir, cg)
+        with self.every(*(n.decode() for n in ownmark.NAMES.values())):
+            self.closing(ownmark.Grants(cg, 0x41525800))
+
+    def test_sysctl_guard(self):
+        """En un cgroup vacío (decide sobre lo que haya en él): con sus propios mapas y después con los de un conjunto."""
+        cg = tempfile.mkdtemp(prefix="arx-load-", dir=CGROUP2)
+        self.addCleanup(os.rmdir, cg)
+        root = cgroupfs.Root(cg, magic=None)
+        self.addCleanup(root.close)
+        sec = self.closing(bpflsm.SecretGuard.create((os.getpid(), kshield.start_ticks(os.getpid())), pin=False))
+        g = sysctlguard.SysctlGuard(root=lambda: root)
+        self.addCleanup(g.leave)
+        with self.every("arx_sysctl", "arx_sysctl", "arx_reference") as w:
+            g.round()
+            self.assertEqual((g.state, g.why), ("on", None))
+            g.round(True, sec)
+            self.assertEqual((g.state, g.why, g.sec is sec, g._known is sec), ("on", None, True, True))
+            for a in w.asked:                # el de referencia solo se carga: se mira cómo queda
+                a.attached |= a.name == "arx_reference"
+
+    def test_web_open(self):
+        with mock.patch.dict(webopen._state), self.every("arx_web_open"):
+            self.assertTrue(webopen.start(), webopen._state["why"])
+            bpflsm.close_fds([webopen._state[k] for k in ("prog", "dirs", "openers")], [webopen._state["link"]])
+
+    def test_pip_run(self):
+        with mock.patch.dict(piprun._kernel, mode="off", tries=0, fds={}), self.every("arx_py_exec"):
+            self.assertTrue(piprun.start(), piprun.blind())
+            piprun.stop()
+
+    def test_smb_probe(self):
+        """Las sondas, en una copia de la libc que nadie más carga (no salta ninguna), con un proceso cualquiera como si
+        fuera el smbd principal: los programas y sus enganches son los de siempre."""
+        tmp = tempfile.mkdtemp(prefix="arx-load-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open("/proc/self/maps", encoding="utf-8", newline="\n") as f:
+            libc = next(ln.split()[-1] for ln in f if ln.rstrip().endswith("/libc.so.6"))
+        lib = shutil.copy(libc, os.path.join(tmp, "copia.so"))
+        off = smbprobe.elf_symbol_offset(lib, "getpid")
+        self.assertIsNotNone(off)
+        p = subprocess.Popen(["sleep", "120"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.addCleanup(smbprobe._close)
+        with mock.patch.object(smbprobe, "locate", return_value=(lib, off, os.stat(lib).st_ino, lib)), \
+                mock.patch.object(smbprobe, "samba_version", return_value=smbprobe.LAYOUT_KNOWN[1]), \
+                mock.patch.object(smbprobe, "seccomp_test", return_value=("ok", {})), \
+                mock.patch.object(config, "state_dir", return_value=pathlib.Path(tmp)), \
+                mock.patch.object(config, "run_dir", return_value=pathlib.Path(tmp)), \
+                self.every("arx_smb_ptrace", "arx_smb_free", "arx_smb_peer", "arx_smb_fail") as w:
+            on = smbprobe._attach(p.pid, smbprobe.RC_OFF[platform.machine()])
+            live = smbprobe._live
+            for a in w.asked:                # las dos sondas se enganchan por perf, no por un enlace de BPF
+                a.attached |= on and a.name in ("arx_smb_fail", *(("arx_smb_peer",) if live["eperf"] is not None else ()))
+            self.assertEqual((on, live["mode"], live["hook_why"], live["free_why"]), (True, "address", None, None),
+                             live.get("hook_detail"))
+
+
+if __name__ == "__main__":
+    unittest.main()

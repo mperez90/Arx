@@ -10,11 +10,11 @@ import subprocess
 import time
 from datetime import datetime, timedelta
 
-from arx import config, runcmd, statefile
+from arx import config, memo, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import admins, procsig, selfnet, statsig, vitals
 from arx.redact import printable
-from arx.modules.response import _base, actuators, blocking, confinement, findings_store, identity, intents, nft, policy, tier1, tier2
+from arx.modules.response import _base, actors, actuators, blocking, confinement, findings_store, identity, intents, nft, policy, tier1, tier2
 from arx.textio import textlines
 
 
@@ -102,6 +102,7 @@ def sweep_orphans() -> list[dict]:
         runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
     out += _sweep_ufw()
     out += _sweep_exfil()
+    out += actors.sweep_frozen_accounts()
     for o in out:
         _base.record({"kind": "orphan_released", "sev": "high", "detail": tr(
             "something Arx had left in the system without a record was removed ({what}: {who}); if it was needed, "
@@ -220,7 +221,7 @@ def _shadow_state(user: str) -> tuple[bool, str] | None:
 
 _ADMIN_SOURCES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d")
 _ADMIN_MAX_AGE_S = 600
-_admin_cache: dict = {}
+_admin_cache = memo.Memo(ttl=_ADMIN_MAX_AGE_S, retry=2.0, retry_max=60.0, size=8)   # por la firma de las fuentes
 
 
 def _admin_signature() -> tuple:
@@ -236,17 +237,28 @@ def _admin_signature() -> tuple:
     return tuple(out)
 
 
+def _admin_census() -> tuple[frozenset, frozenset] | None:
+    """(las que administran, las que no se pudo saber), recordado mientras passwd, group y sudoers no cambien (10 min
+    como mucho) y solo si se supo de todas: en el señuelo (rc9) eran ~5 `sudo -l -U` por minuto, uno por cuenta y por
+    cada señal de una intrusión. Un sudo que no contesta no deja a nadie como «no administra»: se vuelve a preguntar al
+    poco. None: no se pudo saber nada."""
+    def ask():
+        got = _admin_accounts_now()
+        unsure = frozenset(getattr(got, "unsure", ()) or ())
+        res = (frozenset(got), unsure)
+        return memo.Partial(res) if unsure else res
+    return _admin_cache.get(_admin_signature(), ask, None)
+
+
 def _admin_accounts() -> set[str]:
-    """Cuentas con administración: uid 0, grupos de admin y lo que conceda sudoers. Se recuerda mientras passwd, group
-    y sudoers no cambien (10 min como mucho): en el señuelo (rc9) eran ~5 `sudo -l -U` por minuto, uno por cuenta y
-    por cada señal de una intrusión."""
-    sig, now = _admin_signature(), time.monotonic()
-    hit = _admin_cache.get("v")
-    if hit and hit[0] == sig and 0 <= now - hit[1] < _ADMIN_MAX_AGE_S:
-        return set(hit[2])
-    admins = _admin_accounts_now()
-    _admin_cache["v"] = (sig, now, frozenset(admins))
-    return admins
+    """Las cuentas con administración: uid 0, grupos de admin y lo que conceda sudoers. Las que no se pudo saber
+    cuentan como si administraran (se exige más). Sin saber nada, lanza (como quien pregunta a sudo y no contesta)."""
+    census = _admin_census()
+    if census is None:
+        raise OSError("the accounts with administration could not be read")
+    out = admins.Census(census[0] | census[1])
+    out.unsure = census[1]
+    return out
 
 
 def _admin_accounts_now() -> set[str]:
@@ -275,10 +287,12 @@ def _leaves_no_admin(user: str) -> bool:
         return True
     if user not in names:
         return False
+    # de respaldo solo cuenta una cuenta que se SABE que administra: una dudosa nunca deja bloquear a la última segura
+    known = set(names) - set(getattr(names, "unsure", ()) or ())
     from arx.modules import doors
     since = hint.get("since") or time.time()
     try:
-        others = doors.admins_with_door(exclude={user}, since=since, fresh=bool(hint.get("fresh")), names=names,
+        others = doors.admins_with_door(exclude={user}, since=since, fresh=bool(hint.get("fresh")), names=known,
                                         **doors.context(since))
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("response._leaves_no_admin", _err)
@@ -807,6 +821,8 @@ def unlock_account(user: str) -> str | None:
         tier2._save_pending([p for p in tier2._load_pending() if not (
             p.get("kind") == "login_users"
             and str((p.get("target") or {}).get("user", "")).partition("@")[0] == user)])
+    if _base._is_linux_root():
+        actors.thaw_account(user)   # si además estaba congelada entera, puede volver a entrar ya
     # B100 (señuelo, 11-dic): la prueba que tenía la cuenta queda juzgada; fuera del bloqueo del estado (ver intrusion)
     try:
         from arx.modules import intrusion

@@ -386,6 +386,31 @@ class Keeper(unittest.TestCase):
                 os.unlink(os.path.join(d, "5"))
                 self.assertFalse(selfprotect._session_alive(w))
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "sin tuberías con nombre")
+    def test_only_the_files_of_a_session_are_read(self):
+        """logind deja, junto a cada ficha, una tubería que él tiene abierta: leerla no acabaría."""
+        import threading
+        from arx.modules import selfprotect
+        with tempfile.TemporaryDirectory() as d:
+            for name, ses in (("1", 3), ("2", 7)):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(f"UID=1000\nAUDIT={ses}\nSTATE=active\n")
+            for name in ("1.ref", "17", "enlace"):                  # la suya, una con nombre de ficha y un enlace a ella
+                if name == "enlace":
+                    os.symlink("2", os.path.join(d, name))
+                    continue
+                os.mkfifo(os.path.join(d, name))
+                fd = os.open(os.path.join(d, name), os.O_RDWR | os.O_NONBLOCK)
+                self.addCleanup(os.close, fd)
+            got = []
+            with mock.patch.object(selfprotect, "LOGIND_SESSIONS", d):
+                t = threading.Thread(target=lambda: got.extend((
+                    selfprotect._session_anchor(os.getpid(), 7), selfprotect._session_anchor(os.getpid(), 8),
+                    selfprotect._session_alive({"logind": "17"}), selfprotect._session_alive({"logind": "enlace"}))), daemon=True)
+                t.start()
+                t.join(5)
+            self.assertEqual(got, [{"logind": "2"}, {}, False, False])
+
 
 class SessionWindows(unittest.TestCase):
     """Al acabar la sesión que abrió una ventana de cuenta acaba la ventana: para el freno, para opwrites y, si es la
@@ -441,7 +466,8 @@ class SessionWindows(unittest.TestCase):
         import threading
         from arx import config
         from arx.modules import selfprotect
-        k = types.SimpleNamespace(lock=threading.Lock(), events=[], mod_unlocked_until=0.0, word={})
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.events, k.mod_unlocked_until, k.word = threading.Lock(), [], 0.0, {}
         k._grant = lambda g, pid, use=None: {"full": True, "perm": "maintain", "account": "ana"}
         k._sync_modules = lambda procs=None: None
         with mock.patch.object(selfprotect, "_session_of", return_value=(1000, 7)), \

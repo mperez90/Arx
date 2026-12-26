@@ -331,6 +331,9 @@ class InTheKeeper(unittest.TestCase):
         class SelfGuard:
             tpm_guarded = False
 
+            def __init__(self, ring=None):
+                pass
+
             def gate_alive(self):
                 asked.append("alive")
 
@@ -403,7 +406,7 @@ class InTheGate(unittest.TestCase):
             def serve(self, *a, **k):
                 return None
 
-            start_follow = sync = close = serve
+            start_follow = sync = close = loose = serve
 
             def poll(self):
                 return []

@@ -8,10 +8,12 @@ comprueba tests/test_0112_gatepin9.py con el resumen de su código).
 from __future__ import annotations
 
 from arx.modules.bpflsm import (  # noqa: F401
-    BPF_ANY, EPERM, FMODE_WRITE_BIT, HELPER_COMM, HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_UID_GID, IDS_ANY_FD,
-    MAPW_MARK, PIN_MARK, PTRACE_MARK, PTRACE_MODE_ATTACH, RELAY_OK_SIGNALS, ROLE_GATE, ROLE_GUARD, ROLE_RELAY,
-    SECRET_MARK, _sec_pinned, _sec_target_relay, _sec_vacant, _sec_who, add_imm, and_imm, assemble, atomic_add_dw, call,
-    exit_, ld_map_fd, ldx_dw, ldx_w, mov_imm, mov_reg, st_dw, st_w, stx_dw, stx_w)
+    BPF_ANY, EPERM, FMODE_WRITE_BIT, HELPER_COMM, HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_PID_TGID, HELPER_UID_GID,
+    IDS_ANY_FD, MAPW_MARK, NSEC_PER_TICK, PIN_MARK, PTRACE_MARK, PTRACE_MODE_ATTACH, RELAY_OK_SIGNALS, ROLE_GATE,
+    ROLE_GUARD, ROLE_RELAY, SECRET_MARK, _sec_pinned, _sec_target_relay, _sec_vacant, _sec_who, add_imm, and_imm,
+    assemble, atomic_add_dw, call, div_imm, exit_, ld_map_fd, ldx_dw, ldx_w, mov_imm, mov_reg, rsh_imm, st_dw, st_w,
+    stx_dw, stx_w)
+from arx.modules.bpflsm import _sec_tail as _sec_tail_4  # la cola del esquema 4 (la de ahora)
 
 
 def _sec_tail(tries_fd: int) -> list:
@@ -447,6 +449,25 @@ def _v_map_f811ca94(off: dict, m: dict) -> bytes:
     ])
 
 
+def _sec_target_relay_3(off: dict, who_fd: int, task_reg: int, no: str) -> list:
+    """El relevo, como lo miraban los programas hasta 77904260: el comienzo del group_leader, sin comparar el puntero
+    con 0 (Linux lo da por no nulo; los de ahora lo miran, por si deja de darlo)."""
+    return [
+        ldx_w(8, task_reg, off["tgid"]),
+        stx_w(10, 8, -16),
+        st_w(10, -12, ROLE_RELAY),
+        ldx_dw(2, task_reg, off["group_leader"]),
+        ldx_dw(3, 2, off["start"]),
+        div_imm(3, NSEC_PER_TICK),
+        stx_dw(10, 3, -8),
+        ld_map_fd(1, who_fd), mov_reg(2, 10), add_imm(2, -16),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, no),
+        call(HELPER_PID_TGID), rsh_imm(0, 32),
+        ("jeq_reg", 0, 8, no),                 # él mismo
+    ]
+
+
 def _v_kill_21fb7237(off: dict, m: dict) -> bytes:
     """El kill del esquema 3 (variante 21fb7237)."""
     return assemble([
@@ -454,7 +475,7 @@ def _v_kill_21fb7237(off: dict, m: dict) -> bytes:
         ldx_w(7, 6, 16),                       # la señal (tercer argumento)
         *[("jeq_imm", 7, sig, "allow") for sig in RELAY_OK_SIGNALS],
         ldx_dw(1, 6, 0),                       # el destino
-        *_sec_target_relay(off, m["who"], 1, "allow"),
+        *_sec_target_relay_3(off, m["who"], 1, "allow"),
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
         *_sec_tail(m["tries"]),
     ])
@@ -468,28 +489,140 @@ def _v_ptrace_a2d824ca(off: dict, m: dict) -> bytes:
         and_imm(2, PTRACE_MODE_ATTACH),
         ("jeq_imm", 2, 0, "allow"),
         ldx_dw(1, 6, 0),                       # el destino
-        *_sec_target_relay(off, m["who"], 1, "allow"),
+        *_sec_target_relay_3(off, m["who"], 1, "allow"),
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
         mov_imm(7, PTRACE_MARK),
         *_sec_tail(m["tries"]),
     ])
 
 
+def _v_free_2c8f2019(off: dict, m: dict) -> bytes:
+    """pinroot (dev 0.1.2, antes de P2): task_free sin mirar el líder de la tarea."""
+    out = [
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),
+        ("jeq_imm", 1, 0, "out"),
+        ldx_w(2, 1, off["pid"]),
+        ldx_w(3, 1, off["tgid"]),
+        ("jne_reg", 2, 3, "out"),
+        stx_w(10, 3, -16),
+        ldx_dw(2, 1, off["start"]),
+        div_imm(2, NSEC_PER_TICK),
+        stx_dw(10, 2, -8),
+        st_dw(10, -24, 1),
+    ]
+    for role in (ROLE_GATE, ROLE_GUARD, ROLE_RELAY):
+        nxt = f"free_next{role}"
+        out += [st_w(10, -12, role), ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16),
+                call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, nxt),
+                ld_map_fd(1, m["gone"]), mov_reg(2, 10), add_imm(2, -16), mov_reg(3, 10), add_imm(3, -24),
+                mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE),
+                nxt]
+    return assemble(out + ["out", mov_imm(0, 0), exit_()])
+
+
+def _v_free_238f02b5(off: dict, m: dict) -> bytes:
+    """pinroot (dev 0.1.2, con P2 y antes de mirar si el líder es nulo): task_free."""
+    out = [
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),
+        ("jeq_imm", 1, 0, "out"),
+        ldx_w(2, 1, off["pid"]),
+        ldx_w(3, 1, off["tgid"]),
+        ("jne_reg", 2, 3, "out"),
+        ldx_dw(2, 1, off["group_leader"]),
+        ("jne_reg", 2, 1, "out"),
+        stx_w(10, 3, -16),
+        ldx_dw(2, 1, off["start"]),
+        div_imm(2, NSEC_PER_TICK),
+        stx_dw(10, 2, -8),
+        st_dw(10, -24, 1),
+    ]
+    for role in (ROLE_GATE, ROLE_GUARD, ROLE_RELAY):
+        nxt = f"free_next{role}"
+        out += [st_w(10, -12, role), ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16),
+                call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, nxt),
+                ld_map_fd(1, m["gone"]), mov_reg(2, 10), add_imm(2, -16), mov_reg(3, 10), add_imm(3, -24),
+                mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE),
+                nxt]
+    return assemble(out + ["out", mov_imm(0, 0), exit_()])
+
+
+def _v_open_0f8ed0e5(off: dict, m: dict) -> bytes:
+    """El open del esquema 4 hasta 77904260 (variante 0f8ed0e5): file->f_inode sin comparar con 0."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_dw(2, 1, off["f_inode"]),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_w(9, 3, off["s_dev"]),
+        stx_w(10, 9, -32),
+        ldx_w(4, 2, off["i_generation"]),
+        stx_w(10, 4, -28),
+        ld_map_fd(1, m["files"]),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "listed"),
+        st_w(10, -28, 0),
+        ld_map_fd(1, m["files"]),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        "listed",
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_RELAY), "allow"),
+        mov_imm(7, SECRET_MARK),
+        *_sec_tail_4(m["tries"]),
+    ])
+
+
+def _v_kill_b5114a90(off: dict, m: dict) -> bytes:
+    """El kill del esquema 4 hasta 77904260 (variante b5114a90)."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_w(7, 6, 16),                       # la señal (tercer argumento)
+        *[("jeq_imm", 7, sig, "allow") for sig in RELAY_OK_SIGNALS],
+        ldx_dw(1, 6, 0),                       # el destino
+        *_sec_target_relay_3(off, m["who"], 1, "allow"),
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
+        *_sec_tail_4(m["tries"]),
+    ])
+
+
+def _v_ptrace_7340bf5a(off: dict, m: dict) -> bytes:
+    """El ptrace del esquema 4 hasta 77904260 (variante 7340bf5a)."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 8),                       # mode
+        and_imm(2, PTRACE_MODE_ATTACH),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(1, 6, 0),                       # el destino
+        *_sec_target_relay_3(off, m["who"], 1, "allow"),
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
+        mov_imm(7, PTRACE_MARK),
+        *_sec_tail_4(m["tries"]),
+    ])
+
 OLD_BUILDS = {
-    "l_ptrace": (_v_ptrace_a2d824ca,),
-    "l_kill": (_v_kill_21fb7237,),
-    "l_ioctl": (_v_open_ce9c4381, _v_open_24807a19,),
-    "l_lock": (_v_open_ce9c4381, _v_open_24807a19,),
+    "l_free": (_v_free_2c8f2019, _v_free_238f02b5,),
+    "l_ptrace": (_v_ptrace_a2d824ca, _v_ptrace_7340bf5a,),
+    "l_kill": (_v_kill_21fb7237, _v_kill_b5114a90,),
+    "l_ioctl": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5,),
+    "l_ioctl32": (_v_open_24807a19, _v_open_0f8ed0e5,),
+    "l_lock": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5,),
     "l_map": (_v_map_047bf4da, _v_map_25536b52, _v_map_3ff39c5a, _v_map_7a8e1e6b, _v_map_97b756e2, _v_map_f811ca94,),
-    "l_open": (_v_open_ce9c4381, _v_open_c5c46f5e, _v_open_24807a19,),
+    "l_open": (_v_open_ce9c4381, _v_open_c5c46f5e, _v_open_24807a19, _v_open_0f8ed0e5,),
     "l_rename": (_v_pin_1054d671, _v_pin_40243182, _v_pin_c7b24251, _v_rename_082b6510,),
     "l_umount": (_v_umount_1d745d7d, _v_umount_a7892f18,),
     "l_unlink": (_v_pin_40243182, _v_pin_c7b24251, _v_pin_1054d671,),
 }
 # resumen (sha1, 8) del código de cada uno con DIGEST_OFF/DIGEST_MAPS: lo comprueban las pruebas
-DIGEST_OFF = {'group_leader': 1, 'start': 2, 'f_inode': 3, 'i_ino': 4, 'i_sb': 5, 's_dev': 6, 'd_inode': 7, 'mnt_sb': 8, 'map_id': 9, 'i_generation': 10, 'tgid': 11}
-DIGEST_MAPS = {'who': 3, 'files': 4, 'pins': 5, 'ids': 6, 'occupied': 7, 'tries': 8, 'episode': 9}
+DIGEST_OFF = {'group_leader': 1, 'start': 2, 'f_inode': 3, 'i_ino': 4, 'i_sb': 5, 's_dev': 6, 'd_inode': 7, 'mnt_sb': 8, 'map_id': 9, 'i_generation': 10, 'tgid': 11, 'pid': 12}
+DIGEST_MAPS = {'who': 3, 'files': 4, 'pins': 5, 'ids': 6, 'occupied': 7, 'tries': 8, 'episode': 9, 'gone': 10}
 DIGESTS = {
+    "_v_free_2c8f2019": "2c8f2019",
+    "_v_free_238f02b5": "238f02b5",
     "_v_open_24807a19": "24807a19",
     "_v_rename_082b6510": "082b6510",
     "_v_umount_a7892f18": "a7892f18",
@@ -507,4 +640,7 @@ DIGESTS = {
     "_v_pin_40243182": "40243182",
     "_v_pin_c7b24251": "c7b24251",
     "_v_umount_1d745d7d": "1d745d7d",
+    "_v_open_0f8ed0e5": "0f8ed0e5",
+    "_v_kill_b5114a90": "b5114a90",
+    "_v_ptrace_7340bf5a": "7340bf5a",
 }

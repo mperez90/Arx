@@ -1350,13 +1350,7 @@ def _evidence_key() -> bytes | None:
             if key is not None and len(key) >= EVIDENCE_KEY_LEN:
                 return key[:EVIDENCE_KEY_LEN]
             key = secrets.token_bytes(EVIDENCE_KEY_LEN)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-                os.write(fd, key)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            config.write_file(path, key)
             return key
     except (OSError, config.LockTimeout) as e:
         vitals.swallowed("redact._evidence_key", e)

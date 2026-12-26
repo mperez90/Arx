@@ -1,0 +1,79 @@
+name: kernels
+
+# Cada programa que Arx carga en el núcleo entra y se engancha en los núcleos de ahora y en los más viejos que admite: el
+# último de cada distribución, no el de su imagen (scripts/ci-root-vm.sh actualiza y reinicia). Un programa que un núcleo no
+# acepta sale con el motivo del núcleo y el registro de su verificador. Y lo que Arx le pregunta al núcleo mientras trabaja
+# (el conector de procesos, el contenido de un programa y el de su disco, los descriptores de otro proceso) contesta igual
+# en todos; también con el árbol de cgroups híbrido, el de una Ubuntu 22.04 que arranca así.
+#
+# Corre donde se decide una versión (ci.yml lo llama en las ramas de versión, la principal y las etiquetas, y la release y
+# los repositorios lo esperan), en una rama de trabajo solo si toca algo de esto, y cada semana, porque un
+# núcleo nuevo llega sin que aquí cambie nada.
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 5 * * 1"
+  push:
+    branches: ["feat/**"]
+    paths:
+      - src/arx/modules/bindtrace.py
+      - src/arx/modules/bpfgrant.py
+      - src/arx/modules/bpflsm.py
+      - src/arx/modules/execscript.py
+      - src/arx/modules/kbrake.py
+      - src/arx/modules/kguard.py
+      - src/arx/modules/kshield.py
+      - src/arx/modules/modguard.py
+      - src/arx/modules/ownmark.py
+      - src/arx/modules/peerid.py
+      - src/arx/modules/piprun.py
+      - src/arx/modules/privcontent.py
+      - src/arx/modules/privgate.py
+      - src/arx/modules/privwatch.py
+      - src/arx/modules/readerlog.py
+      - src/arx/modules/smbprobe.py
+      - src/arx/modules/sysctlguard.py
+      - src/arx/modules/webopen.py
+      - tests/test_0112_nucleo_carga_root.py
+      - tests/test_0112_nucleo_uso_root.py
+      - scripts/ci-root-vm.sh
+      - .github/workflows/kernels.yml
+
+concurrency:
+  group: kernels-${{ github.event_name == 'push' && startsWith(github.ref_name, 'feat/') && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [debian-13, debian-sid, debian-12, ubuntu-26.04, ubuntu-22.04, ubuntu-22.04-hybrid, fedora, rocky-10]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -q openssh-client qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
+      - name: Every program, and what Arx asks the kernel, in a VM with the newest one
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          bash scripts/ci-root-vm.sh "$IMAGE" "$RUNNER_TEMP/kernel-vm" -v -k 'test_0112_nucleo_carga_root.*' \
+            -k 'test_0112_nucleo_uso_root.*' \
+            -k 'test_0112_cob_kernel_root.Connector.*' \
+            -k 'test_0112_lim_kernel_root.Shield.test_forged_root_credential_refused' \
+            -k 'test_0112_lim_kernel_root.Shield.test_legitimate_credential_paths_are_quiet' \
+            -k 'test_0112_lim_varios_fuse.ThoseOfTheKernel.*' \
+            -k 'test_0112_limred_ownmark.OwnSocketsAreMarked.test_the_kernel_keeps_the_mark_on_the_socket' \
+            -k 'test_0112_peerid.OnARealKernel.*' \
+            -k 'test_0112_peerid.TheThreadThatTakes.*' \
+            -k 'test_0112_privcontent.Disk.*' \
+            -k 'test_0112_privgate.Cache.*' \
+            -k 'test_0112_zonewalk.InTheKernel.*'

@@ -403,6 +403,8 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
         out = os.open(q, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             size = _copy_sparse(fd, out, st.st_size, digest, limit=cap)
+            os.fsync(out)          # la copia, en el disco antes de quitar el original
+            config._fsync_dir(q.parent)
         except _TooBig:
             os.close(out)
             os.unlink(q)
@@ -994,6 +996,12 @@ def restore_done(done) -> bool:
     return i18n.starts(done, "restored")
 
 
+def _not_restored(dest: str, e: OSError) -> str:
+    from arx.modules import safepath
+    return tr("could not restore {dest} ({strerror})", dest=printable(dest), strerror=tr(
+        "the path goes through a link someone else controls") if isinstance(e, safepath.UnsafePath) else e.strerror)
+
+
 def restore_quarantined(qid: str) -> str | None:
     """Devuelve un fichero de la cuarentena a su sitio (la palabra la verifica el llamador).
 
@@ -1038,15 +1046,11 @@ def restore_quarantined(qid: str) -> str | None:
                 with open(q, "rb") as src:
                     # sin seguir enlaces y con el modo sobre el propio descriptor: el directorio puede ser de
                     # www-data. Vuelve con su dueño y su etiqueta de entonces (W9)
-                    ok = safepath.write_file(dest, src, mode, exclusive=True, owner=vault._restore_owner(dest, meta),
-                                             label=vault._restore_label(dest, meta, mode), caps=_caps_bytes(meta))
-                if not ok:
-                    return tr("could not restore {dest} ({strerror})", dest=printable(dest),
-                              strerror=tr("the path goes through a link someone else controls"))
-                os.unlink(q)
+                    safepath.create(dest, src, mode, owner=vault._restore_owner(dest, meta),
+                                    label=vault._restore_label(dest, meta, mode), caps=_caps_bytes(meta))
+                os.unlink(q)   # solo cuando lo devuelto ya está entero en el disco
             except OSError as e:
-                return tr("could not restore {dest} ({strerror})",
-                          dest=printable(dest), strerror=e.strerror)
+                return _not_restored(dest, e)
         del manifest[q]
         config.write_json(vault._vault_manifest_path(), manifest)
     done = tr("restored to {dest}", dest=printable(dest))
@@ -1091,11 +1095,8 @@ def _move_back(dest: str, meta: dict) -> str | None:
                                                                                     int(meta["copy_ino"])):
                     return gone
                 with os.fdopen(os.dup(cfd), "rb") as fh:
-                    ok = safepath.write_file(dest, fh, mode, exclusive=True, owner=vault._restore_owner(dest, meta),
-                                             label=vault._restore_label(dest, meta, mode), caps=_caps_bytes(meta))
-                if not ok:
-                    return tr("could not restore {dest} ({strerror})", dest=printable(dest),
-                              strerror=tr("the path goes through a link someone else controls"))
+                    safepath.create(dest, fh, mode, owner=vault._restore_owner(dest, meta),
+                                    label=vault._restore_label(dest, meta, mode), caps=_caps_bytes(meta))
                 hit = safepath.open_parent(dest)
                 if hit is not None:
                     dfd, dname = hit
@@ -1124,7 +1125,7 @@ def _move_back(dest: str, meta: dict) -> str | None:
         if not safepath.move_back(sdir, sname, dest, expect):
             return gone
     except OSError as e:
-        return tr("could not restore {dest} ({strerror})", dest=printable(dest), strerror=e.strerror)
+        return _not_restored(dest, e)
     finally:
         os.close(sdir)
     _drop_empty_quarantine(src)

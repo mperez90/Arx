@@ -86,7 +86,10 @@ def _cpus(path: str = "/sys/devices/system/cpu/possible") -> int:
 
 
 def _open_cgroup(cgroup_dir: str) -> int:
-    return os.open(cgroup_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    """El cgroup donde se engancha, abierto desde la copia del árbol (selfprotect._cg_opendir): un montaje encima de la
+    ruta no lo cambia por otro."""
+    from arx.modules import selfprotect
+    return selfprotect._cg_opendir(cgroup_dir)
 
 
 def _query(cg_fd: int, kind: int, room: int = 64) -> list[int]:
@@ -184,9 +187,10 @@ class LinkHold:
     def take(self, ids, cgroup_dir: str, theirs) -> bool:
         """Los enlaces `ids` (los del guardián: `theirs`, los que tiene abiertos) en lugar de los de antes. Primero se
         sujetan los nuevos y después se sueltan los otros. True si se sujetan todos."""
+        from arx.modules import selfprotect
         want = [int(i) for i in list(ids)[:4] if isinstance(i, int) and i > 0]
         try:
-            inode = os.stat(cgroup_dir).st_ino
+            inode = selfprotect._cg_stat(cgroup_dir).st_ino
         except OSError:
             return False
         got: dict[int, list[int]] = {}

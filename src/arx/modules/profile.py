@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import cutchain, nftnl, pkgdb, statsig, sweepcache
+from arx.modules import cutchain, nftnl, pkgdb, statsig, sweepcache, vitals
 from arx.modules.maintenance import NoAnswer
 from arx.textio import textlines
 
@@ -132,9 +132,10 @@ def _package_transaction(pid, unit: str) -> bool:
             return True
         st = execwatch._stat(cur)
         cur = st[0] if st else None
-    try:
-        with open(f"/sys/fs/cgroup/{unit}/cgroup.procs", newline="\n") as f:
-            pids = [int(x) for x in f.read().split()[:64] if x.isdigit()]
+    from arx.modules import selfprotect
+    try:   # desde la copia del árbol: un cgroup.procs tapado no hace pasar a nadie por una transacción de paquetes
+        pids = [int(x) for x in selfprotect._cg_text(f"{CGROUP_ROOT}/{unit}/cgroup.procs", 1 << 16).split()[:64]
+                if x.isdigit()]
     except OSError:
         return False
     return any(procring.package_manager(p) for p in pids)
@@ -545,23 +546,27 @@ def _live_cgroups(fresh: bool = False) -> dict[int, str]:
     `fresh`: sin la memoria del barrido. Para decidir quién ha MUERTO no vale un mapa tomado al empezar: un servicio que se
     reinició después, y ya se fijó, parecería muerto."""
     def read() -> dict[int, str]:
+        from arx.modules import selfprotect
         out: dict[int, str] = {}
-        todo = [("", 0)]
-        while todo:
-            rel, depth = todo.pop()
-            try:
-                with os.scandir(f"{CGROUP_ROOT}/{rel}" if rel else CGROUP_ROOT) as it:
-                    for e in it:
-                        if not e.is_dir(follow_symlinks=False):
-                            continue
-                        sub = f"{rel}/{e.name}" if rel else e.name
-                        if depth:
-                            out[e.stat(follow_symlinks=False).st_ino] = sub
-                        # el nivel 2, de todo; más abajo, solo por los slices del sistema (sin sesiones ni contenedores)
-                        if not depth or (e.name.endswith(".slice") and depth + 1 < LEVEL_MAX and not _NOT_SERVICES.match(sub)):
-                            todo.append((sub, depth + 1))
-            except OSError:
-                continue  # el slice desapareció entre medias
+        with selfprotect._cg_view(CGROUP_ROOT, ns=True) as (r, base, _real):   # la copia del árbol, no la ruta
+            if r is None:
+                return out
+            todo = [("", 0)]
+            while todo:
+                rel, depth = todo.pop()
+                try:
+                    found = r.entries(selfprotect._rel(base, rel))
+                except OSError:
+                    continue  # el slice desapareció entre medias
+                for name, isdir, ino in found:
+                    if not isdir:
+                        continue
+                    sub = f"{rel}/{name}" if rel else name
+                    if depth:
+                        out[ino] = sub
+                    # el nivel 2, de todo; más abajo, solo por los slices del sistema (sin sesiones ni contenedores)
+                    if not depth or (name.endswith(".slice") and depth + 1 < LEVEL_MAX and not _NOT_SERVICES.match(sub)):
+                        todo.append((sub, depth + 1))
         return out
     return read() if fresh else sweepcache.memo(("cgroup", "names"), read) or {}
 
@@ -632,7 +637,7 @@ def egress_watch_start(wake) -> bool:
                 wait = EGRESS_SLOW_S if len(cur) > EGRESS_SLOW_OVER else EGRESS_WATCH_S
         _egress["mode"] = "off"
 
-    threading.Thread(target=loop, name="arx-egress", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(loop,), name="arx-egress", daemon=True).start()
     return True
 
 
@@ -768,8 +773,7 @@ def _observe_pin(items: list) -> None:
         return
     os.makedirs(_files_dir(), mode=0o700, exist_ok=True)
     file = str(_files_dir() / "observe.nft")
-    with open(file, "w", encoding="utf-8") as f:
-        f.write("".join(nft_text(path, s, "watched_obs") for path, s, _ in items))
+    config.write_file(file, "".join(nft_text(path, s, "watched_obs") for path, s, _ in items))
     if _nft("-f", file):
         for path, s, cid in items:
             _obs_pinned[path] = (cid, _lists(s))
@@ -925,13 +929,15 @@ def _net_of(ip: str) -> str:
 
 # ── sujetos ──────────────────────────────────────────────────────────────────
 def _cgroup_exists(path: str) -> bool:
-    return os.path.isdir(f"/sys/fs/cgroup/{path}")
+    from arx.modules import selfprotect
+    return selfprotect._cg_isdir(f"{CGROUP_ROOT}/{path}")
 
 
 def _cgroup_id(path: str) -> str | None:
     """El número con el que nft muestra el cgroup cuando ya no existe (su inodo en cgroup v2)."""
+    from arx.modules import selfprotect
     try:
-        return str(os.stat(f"/sys/fs/cgroup/{path}").st_ino)
+        return str(selfprotect._cg_stat(f"{CGROUP_ROOT}/{path}").st_ino)
     except OSError:
         return None
 
@@ -975,22 +981,7 @@ def _warm_unit_owners(units: list[str]) -> None:
 def _host_seed() -> bytes:
     """Secreto propio de este host (0600): con el código a la vista, la ventana de cada servicio sigue
     sin poder calcularse desde fuera, y no cambia aunque se borre el estado para volver a sortearla."""
-    path = config.state_dir() / "profile.seed"
-    try:
-        with open(path, "rb") as f:
-            seed = f.read(64)
-        if len(seed) == 32:
-            return seed
-    except FileNotFoundError:
-        pass
-    seed = os.urandom(32)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return _host_seed()
-    with os.fdopen(fd, "wb") as f:
-        f.write(seed)
-    return seed
+    return config.secret_once(config.state_dir() / "profile.seed", text=False)
 
 
 def _share(unit: str, what: str) -> float:
@@ -1770,14 +1761,12 @@ def _pin(path: str, s: dict) -> bool:
     os.makedirs(_files_dir(), mode=0o700, exist_ok=True)
     file = str(_files_dir() / f"{unit}.nft")
     cutchain.write()
-    cutchain.replace(file, nft_text(path, s))
+    config.write_file(file, nft_text(path, s))
     d = os.path.join(SYSTEMD_DIR, f"{unit}.d")
     os.makedirs(d, exist_ok=True)
     text = dropin_text(file)
-    with open(os.path.join(d, DROPIN), "w", encoding="utf-8") as f:
-        f.write(text)
     from arx.modules import integrity
-    integrity.register_own(os.path.join(d, DROPIN), text)  # B73: lo escribió Arx, no es un intruso
+    integrity.place_own(os.path.join(d, DROPIN), text)  # B73: lo escribió Arx, no es un intruso
     loaded = _nft("-f", file)
     if loaded:   # primero lo permitido y luego fuera lo que sobra: lo que sigue valiendo no se corta ni un instante
         _drop_leftover(path, s)
@@ -2668,9 +2657,9 @@ def _started_after(path: str, when) -> bool:
 
 
 def _cgroup_pids(path: str) -> list[int]:
+    from arx.modules import selfprotect
     try:
-        with open(f"/sys/fs/cgroup/{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
-            return [int(x) for x in f.read().split()]
+        return [int(x) for x in selfprotect._cg_text(f"{CGROUP_ROOT}/{path}/cgroup.procs", 1 << 20).split()]
     except (OSError, ValueError):
         return []
 

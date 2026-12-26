@@ -26,9 +26,13 @@ class FakeSet:
     def __init__(self):
         self.files, self.path, self.schema, self.calls = set(), "/sys/fs/bpf/arx-sec-1", bpflsm.SET_SCHEMA, []
 
-    def set_files(self, files):
+    def generation(self):
+        return 0
+
+    def set_files(self, files, gen=None):
         self.calls.append(set(files))
         self.files = {(int(f[0]), int(f[1]), int(f[2]) if len(f) > 2 else 0) for f in files}
+        return True
 
     def add_file(self, kdev, ino, gen=0):
         self.set_files(self.files | {(kdev, ino, gen)})
@@ -281,9 +285,10 @@ class TheOriginsComeFromWhoKnowsThem(_Gate):
         self.addCleanup(lambda: provenance._told.update(saved))
         self._forget()
         marks = {k: list(v) for k, v in self.REC["marks"].items()}
-        p = mock.patch.object(provenance, "_pkg_mark", lambda pkg: marks.get(pkg))
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (mock.patch.object(provenance, "_pkg_mark", lambda pkg: marks.get(pkg)),
+                  mock.patch.object(bpflsm, "PIN_ROOT", os.path.dirname(self.SET))):     # su conjunto es de mentira
+            p.start()
+            self.addCleanup(p.stop)
 
     @staticmethod
     def _forget():
@@ -390,12 +395,14 @@ class ReadyOnceItHasItsSet(_Gate):
         return k
 
     def test_waiting_for_a_set_someone_alive_holds(self):
+        """pinroot (N3): alguien de Arx vivo y comprobado que se lo pasaría (el guardián o el relevo); otro vivo
+        cualquiera en «who» no hace esperar."""
         with mock.patch.object(selfprotect, "_secret_sets_quiet", lambda: ["/s/arx-sec-1"]), \
-                mock.patch.object(selfprotect, "_set_held_alive", lambda p: True):
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "arx"):
             self.assertTrue(self._k().ready_pending())
         with mock.patch.object(selfprotect, "_secret_sets_quiet", lambda: ["/s/arx-sec-1"]), \
-                mock.patch.object(selfprotect, "_set_held_alive", lambda p: False):
-            self.assertFalse(self._k().ready_pending(), "sin nadie vivo que se lo pase: no espera")
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "other"):
+            self.assertFalse(self._k().ready_pending(), "sin nadie de Arx vivo que se lo pase: no espera")
         self.assertFalse(self._k(state="off").ready_pending())
 
     def test_with_its_set_until_the_state_is_checked(self):
@@ -428,7 +435,7 @@ class ReadyOnceItHasItsSet(_Gate):
             def serve(self, *a, **k):
                 return None
 
-            start_follow = close = serve
+            start_follow = close = loose = serve
 
             def sync(self, *a, **k):
                 order.append("sync")

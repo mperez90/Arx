@@ -15,7 +15,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import arxprog, binfmt, procid, selfprotect, service  # noqa: E402
+from arx.modules import arxprog, binfmt, dnsearly, gate, procid, selfprotect, service  # noqa: E402
 
 ELF = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x03\0\x3e\0"            # x86_64
 QEMU = ("enabled\ninterpreter /usr/libexec/qemu-binfmt/aarch64-binfmt-P\nflags: POCF\noffset 0\n"
@@ -125,7 +125,29 @@ class WhereItIsRead(_Rules):
         with mock.patch.object(binfmt.shutil, "which", lambda n, path=None: {"python3": self.paths[1]}.get(n)):
             got = STARTERS()
         self.assertIn(self.paths[1], got)
+        self.assertIn(sys.executable, got)                       # el de quien pregunta
         self.assertEqual(len(got), len(set(got)))
+
+    def file(self, name, text):
+        p = os.path.join(self.sys, name)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def test_the_interpreter_its_units_name(self):
+        """El que dicen las órdenes instaladas y la primera línea de su script, no solo el `python3` de siempre."""
+        own, other, ruby = self.file("python3.13", ""), self.file("python3.14", ""), self.file("sh2", "")
+        script = self.file("arx-x", f"#!{other} -I\nx\n")
+        units = [self.file("a.service", f"[Service]\nExecStart=-{own} -I /x.pyz guard\nExecStopPost=/usr/bin/env sh2 x\n"),
+                 self.file("b.service", f"[Service]\nExecStart={script} gate run\nExecStart=\n"), self.sys + "/none"]
+        which = {"sh2": ruby}
+        with mock.patch.object(binfmt.shutil, "which", lambda n, path=None: which.get(n)), \
+                mock.patch.object(service, "UNIT_PATH", units[0]), mock.patch.object(gate, "UNIT_PATH", units[1]), \
+                mock.patch.object(dnsearly, "UNIT_PATH", units[2]):
+            got = STARTERS()
+        for p in (own, script, other, ruby):
+            self.assertIn(p, got)
+        self.assertNotIn("python3", got)
 
 
 LISTED, STARTERS = binfmt._listed, binfmt.starters

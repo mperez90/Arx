@@ -25,6 +25,18 @@ from arx import accounts, config, runcmd, totp
 from arx.i18n import tr
 
 
+def _say_strict() -> None:
+    """Tras la salida con las 12 palabras: si el gate rige lo más estricto (su configuración sin avalar porque su estado
+    no se pudo creer), lo crítico pide una llave; se dice aquí mismo, con cómo salir de ahí."""
+    try:
+        from arx.modules import selfprotect
+        st = selfprotect.ask_gate({"op": "status"}, timeout=3.0) or {}
+    except Exception:  # noqa: BLE001 - sin gate, nada que decir
+        return
+    if st.get("config_unknown"):
+        print("⚠ " + tr("Arx's configuration is {note}", note=selfprotect.strict_note()))
+
+
 def register(sub) -> None:
     p = sub.add_parser("account", help=tr("the Arx accounts: superadmin, admins and subadmins"))
     s = p.add_subparsers(dest="account_cmd")
@@ -384,7 +396,9 @@ def run(args: argparse.Namespace) -> int:
             return 1
         print(tr("✓ Recovered: new key. Now a new authenticator entry and new recovery words (the old ones stop "
                  "working)."))
-        return _finish_enrollment(args.name, secret, seed)
+        rc = _finish_enrollment(args.name, secret, seed)
+        _say_strict()
+        return rc
     if cmd == "accept":
         actor = _actor()
         if not actor:

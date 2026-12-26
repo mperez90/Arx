@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import config, sdbus  # noqa: E402
 from arx.modules import dnsearly, gate, selfprotect, service, vitals  # noqa: E402
+from _stopped import units_stopped  # noqa: E402
 
 REAL = [("reboot.target", "start"), ("systemd-reboot.service", "start"), ("shutdown.target", "start")]
 LINUX = sys.platform.startswith("linux")
@@ -143,17 +144,25 @@ class TheWatchLeavesWithinItsTime(unittest.TestCase):
 
 # ── quién contesta en el socket privado de systemd ───────────────────────────
 class WhoAnswers(_Clean):
-    def check(self, peer=77, held=True, vfs=(5, 9), published=None, unique=True, elsewhere=False):
+    def check(self, peer=77, held=True, vfs=(5, 9), published=None, unique=True, elsewhere=False, exact=None):
         s = mock.Mock()
         self.asked = []
         with mock.patch.object(sdbus, "_peer_inode", lambda sock, timeout=0: peer), \
                 mock.patch.object(sdbus, "_pid1_holds", lambda ino, proc="/proc": held), \
+                mock.patch.object(sdbus, "_pid1_exact", lambda sock: exact), \
                 mock.patch.object(sdbus, "_vfs_of", lambda ino, timeout=0: vfs), \
                 mock.patch.object(sdbus, "_unique_listener", lambda v, proc="/proc", timeout=0:
                                   self.asked.append(v) or unique), \
                 mock.patch.object(sdbus, "_held_elsewhere", lambda ino, proc="/proc": elsewhere), \
                 mock.patch.object(sdbus, "published", lambda path=None: published):
             return sdbus._check_peer(s)
+
+    def test_the_exact_check_decides_when_it_can(self):
+        """V1 (peerid): el número de inodo de /proc solo propone; el descriptor de PID 1, exacto, decide si se puede."""
+        with self.assertRaises(sdbus.Foreign):
+            self.check(held=True, exact=False)
+        self.assertIsNone(self.check(held=True, exact=True))
+        self.assertIsNone(self.check(held=True, exact=None), "sin con qué saberlo, lo de /proc")
 
     def test_one_of_pid_1s_sockets_is_systemd_and_its_identity_is_kept(self):
         self.assertIsNone(self.check())
@@ -485,6 +494,7 @@ class _Gate(_Clean):
         a.sendall(b'{"op": "shutdown"}\n')
         states = units or {}
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [7] if unit == "arx.service" else []), \
                 mock.patch.object(selfprotect, "shutting_down", lambda: down), \
                 mock.patch.object(selfprotect, "_unit_state", lambda u: states.get(u, "inactive")), \
@@ -905,6 +915,7 @@ class UninstallingForgetsTheWatch(_Gate):
                                   {"ok": True}), \
                 mock.patch.object(service, "_gate_holds_removal", lambda: False), \
                 mock.patch.object(service, "DNSEARLY_UNIT_PATH", self.unit), \
+                units_stopped(), \
                 mock.patch.object(service.maintenance, "stop_all", side_effect=Enough):
             with self.assertRaises(Enough):
                 service.uninstall()
@@ -970,7 +981,8 @@ class ACodeSpentWhileTheDiskRests(_Clean):
         self.addCleanup(b.close)
         a.sendall((json.dumps({"op": "authorize", "account": "mperez", "key": "una frase larga de verdad",
                                "code": code, "perm": "read"}) + "\n").encode())
-        with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
             k._handle(b)
         return json.loads(a.recv(65536).decode())
 

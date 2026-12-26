@@ -19,6 +19,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import baseline, containers, execwatch, guard, response, sensors  # noqa: E402
+from arx.modules.response import freezer  # noqa: E402
+import _fakecgroup  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 H = "d" * 64
@@ -82,6 +84,26 @@ class Layers(_FakeProc):
         self.assertIsNone(upper)
         self.assertEqual(image, f"podman:{K[:12]}")
         self.assertIsNone(containers.drifted("/usr/bin/node", upper))
+
+    def test_what_is_seen_while_it_starts_is_not_remembered(self):
+        """Quien arranca un contenedor entra en su cgroup antes que en su raíz: entonces aún no se ven sus capas."""
+        from arx.modules import fusefence
+        self.ps(13, "/usr/bin/crun", overlay=False)
+        root, box = os.path.join(self.proc, "13", "root"), {"runtime": "podman", "id": K}
+        os.symlink("/", root)
+        self.assertEqual(containers.layers(13, box), (None, f"podman:{K[:12]}"))
+        self.ps(14, "/usr/bin/node")
+        upper, image = containers.layers(14, box)
+        self.assertEqual(upper, self.upper)
+        self.assertEqual(containers.layers(13, box), (upper, image))
+        for there, why, kept in ((self.tmp, None, 1), (None, "missing", 0), (None, "risky", 1)):
+            containers._upper_cache.clear()
+            os.unlink(root) if os.path.islink(root) else None
+            if there:
+                os.symlink(there, root)
+            with mock.patch.object(fusefence, "safe_stat", lambda p, w=why: fusefence._no(w)) if why else mock.MagicMock():
+                self.assertEqual(containers.layers(13, box)[0], None)
+            self.assertEqual(len(containers._upper_cache), kept, (there, why))
 
     def test_docker_image_id_and_mount_id_when_the_mount_does_not_say(self):
         mount = "f" * 64
@@ -302,9 +324,10 @@ class Freeze(unittest.TestCase):
     def setUp(self):
         self.fs = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.fs, True)
-        p = mock.patch.object(response, "CGROUP_FS", self.fs)
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (mock.patch.object(response, "CGROUP_FS", self.fs),
+                  mock.patch.object(freezer, "kernel_set", _fakecgroup.kernel_set)):
+            p.start()
+            self.addCleanup(p.stop)
 
     def _cg(self, path):
         os.makedirs(os.path.join(self.fs, path), exist_ok=True)

@@ -87,7 +87,7 @@ GROUPS_0_1_0 = ("systemd_user", "motd", "pam", "pam_modules", "udev", "kmod_conf
 # 0.1.2 · cobertura-red (revisión 0.1.2, 06-H9): persistencias que ningún grupo veía. Como en 0.1.0, cada lugar va en
 # un grupo NUEVO: lo que ya hubiera al actualizar se adopta una vez y se dice (no sale como «nuevo»).
 GROUPS_0_1_2 = ("sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", "polkit", "boot", "boot_menu", "fstab",
-                "gitconfig", "net_ifupdown")
+                "gitconfig", "net_ifupdown", "sysctl_conf")
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
                *GROUPS_0_1_0, *GROUPS_0_1_2)
@@ -462,6 +462,7 @@ def _git_includes(files: list[str]) -> list[str]:
 
 
 def _groups_0_1_2() -> dict[str, list[str]]:
+    from arx.modules import sysctls
     homes = [h for _u, h in _account_homes()]
     service = _service_homes()
     py = _py_site_dirs()
@@ -509,6 +510,8 @@ def _groups_0_1_2() -> dict[str, list[str]]:
         # entradas BLS (`grubby --args`) y grubenv (kernelopts en RHEL 8)
         "boot_menu": ["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg", *glob.glob("/boot/loader/entries/*.conf"),
                       "/boot/grub/grubenv", "/boot/grub2/grubenv", *glob.glob("/boot/efi/EFI/*/grubenv")],
+        # los parámetros del núcleo en el próximo arranque: cuenta lo que deje más débil una clave que protege o que Arx necesita
+        "sysctl_conf": [*(p for d in sysctls.CONF_DIRS if os.path.realpath(d) == d for p in glob.glob(f"{d}/*.conf")), sysctls.CONF_LAST],
         # montajes: quitar noexec/nosuid de /tmp, o tapar /proc/<pid> con un bind (T1564.013)
         "fstab": ["/etc/fstab"],
         # core.hooksPath o core.fsmonitor: código que corre en cada git de quien lo usa (root incluido)
@@ -759,6 +762,30 @@ def register_own(path: str, content: str | bytes) -> None:
     data = own_artifacts()
     data[path] = hashlib.sha256(raw).hexdigest()
     config.write_json(_own_path(), data)
+
+
+def place_own(path: str, text: str, mode: int = 0o644, owner: tuple[int, int] | None = None) -> None:
+    """Pone en el sistema un fichero de Arx, entero (`safepath.put`), y anota antes su huella: el aviso inmediato ya lo ve como de
+    Arx. Si no se pudo, lanza, y el que había sigue en su sitio con la suya."""
+    from arx.modules import safepath
+    before = own_artifacts().get(path)
+    try:
+        register_own(path, text)
+        safepath.put(path, text, mode, owner)
+    except OSError:
+        try:
+            with open(path, "rb") as f:
+                now = f.read(len(text.encode()) + 1)
+        except OSError:
+            now = None
+        if now != text.encode():
+            data = own_artifacts()
+            data.pop(path, None)
+            try:
+                config.write_json(_own_path(), {**data, path: before} if before else data)
+            except OSError as e:
+                config.say_unwritten(_own_path(), e)
+        raise
 
 
 def forget_own(path: str) -> None:

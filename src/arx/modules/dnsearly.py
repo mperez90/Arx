@@ -19,6 +19,7 @@ mensajes que el núcleo tiró cierran el tramo y abren otro.
 from __future__ import annotations
 
 import collections
+import contextlib
 import errno
 import os
 import select
@@ -35,6 +36,9 @@ from arx.modules import vitals
 from arx.textio import textread
 
 GROUP = 10
+# las reglas registran en los dos grupos; cada vigía escucha en uno. En un relevo el nuevo escucha en el que está libre
+# antes de que el viejo suelte el suyo: sin un instante en que no escuche nadie
+GROUPS = (10, 11)
 PREFIX = "arxdnse:"        # las respuestas que llegan
 PREFIX_Q = "arxdnseq:"     # las consultas que salen (una respuesta solo se adopta si contesta a una de ellas)
 COPY_RANGE = 512
@@ -44,6 +48,9 @@ UNIT = "arx-dnsearly.service"
 EXIT_BUDGET_S = 7.0    # una salida aceptada, por debajo de su TimeoutStopSec (10 s)
 STOP_DEADLINE_S = 9.0  # del SIGTERM a haber salido, decidir incluido: por debajo de su TimeoutStopSec (10 s)
 UNIT_PATH = "/etc/systemd/system/arx-dnsearly.service"
+# B1: la bajada a una versión que no lo conoce lo deshabilita (fallaría en cada arranque); la marca, en el estado, para
+# volver a habilitarlo a la vuelta (service.refresh_maintenance) si lo estaba
+REENABLE_MARK = "dnsearly-reenable"
 STORE = "dns_early.json"
 FORMAT = 1
 NFULA_CFG_QTHRESH = 5            # cada respuesta, al momento (sin esperar a juntar 100 o a que pase un segundo)
@@ -79,6 +86,10 @@ RATE_EACH = "100/second burst 200 packets"     # y con cgroup, uno por cgroup de
 
 
 # ── la regla ─────────────────────────────────────────────────────────────────
+def _logs(prefix: str) -> str:
+    return " ".join(f'log prefix "{prefix}" group {g}' for g in GROUPS)
+
+
 def rules_text(present: str, cgroup_key: bool = True) -> str:
     """Lo que falta en la tabla (idempotente; `present` con handles), a su grupo y con un límite por cgroup del socket
     (5.13+) o común: las consultas DNS (UDP y TCP/53) que salen y sus respuestas, solo las de una conversación que
@@ -86,9 +97,10 @@ def rules_text(present: str, cgroup_key: bool = True) -> str:
     from arx.modules.netcover import rule_handles
     resp = rule_handles(present, lambda t: f'"{PREFIX}"' in t)
     asks = rule_handles(present, lambda t: f'"{PREFIX_Q}"' in t)
-    ok = (len(resp) == 2 and all(f"group {GROUP}" in t and (f"@{RL_SET} " in t) == bool(cgroup_key)
+    groups = lambda t: all(f"group {g}" in t for g in GROUPS)   # noqa: E731
+    ok = (len(resp) == 2 and all(groups(t) and (f"@{RL_SET} " in t) == bool(cgroup_key)
                                  and "ct direction reply" in t for _c, _h, t in resp)
-          and len(asks) == 2 and all(f"group {GROUP}" in t and (f"@{RLQ_SET} " in t) == bool(cgroup_key)
+          and len(asks) == 2 and all(groups(t) and (f"@{RLQ_SET} " in t) == bool(cgroup_key)
                                      for _c, _h, t in asks))
     lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in resp + asks]
     for name in (RL_SET, RLQ_SET):
@@ -100,10 +112,10 @@ def rules_text(present: str, cgroup_key: bool = True) -> str:
             return (f"update @{rl_set} {{ socket cgroupv2 level 2 limit rate {RATE_EACH} }}" if cgroup_key
                     else f"limit rate {RATE}")
         for match in ("udp dport 53", "tcp dport 53 tcp flags & psh == psh"):
-            lines.append(f"add rule inet arx output {match} {lim(RLQ_SET)} log prefix \"{PREFIX_Q}\" group {GROUP}")
+            lines.append(f"add rule inet arx output {match} {lim(RLQ_SET)} " + _logs(PREFIX_Q))
         for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):
             lines.append(f"add rule inet arx input ct state established ct direction reply {match} {lim(RL_SET)} "
-                         f"log prefix \"{PREFIX}\" group {GROUP}")
+                         + _logs(PREFIX))
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -120,8 +132,201 @@ def ensure_rules() -> bool:
     return ok
 
 
+# ── el cerrojo del vigía y el relevo entre dos instancias ─────────────────────
+# Un vigía que negó su parada queda vivo en su cgroup con la unidad «failed» (systemd no puede matarlo: lo guarda el
+# núcleo). Para volver a un estado sano sin un segundo vigía ni un hueco, la instancia que arranca systemd (tras
+# reset-failed y start, desde el prerm que falló o desde el guardián) toma el cerrojo; si lo tiene uno vivo, le pide el
+# relevo por él. El viejo comprueba que quien lo pide es el vigía de Arx que systemd tiene ahora por la unidad (su
+# proceso principal, en el cgroup de la unidad, con el programa de Arx), suelta el grupo de NFLOG con lo visto ya
+# guardado, y se va cuando el nuevo lo dice escuchando; si el nuevo no llega a escuchar, vuelve a escuchar él.
+# El cerrojo es un socket Unix abstracto (el vigía no escribe fuera de su estado): se suelta solo al morir el proceso.
+HANDOVER_ADDR = "\0arx-dnsearly"
+HANDOVER_WAIT_S = 10.0       # lo que el viejo espera a que el nuevo escuche, y el nuevo a que el viejo suelte
+HANDOVER_RETRY_S = 1.0       # si aceptar o mirar a quien lo pide falla, lo que se espera antes de seguir
+HANDOVER_LOCK_S = 15.0       # lo que el nuevo espera a que el viejo se vaya del todo (y deje el cerrojo)
+
+
+def _line(conn) -> bytes:
+    """Una línea del otro lado del relevo (como mucho 64 bytes); b"" si se cortó."""
+    got = b""
+    while not got.endswith(b"\n") and len(got) < 64:
+        part = conn.recv(64 - len(got))
+        if not part:
+            break
+        got += part
+    return got
+
+
+def _peer_pid(conn) -> int | None:
+    try:
+        raw = conn.getsockopt(socket.SOL_SOCKET, getattr(socket, "SO_PEERCRED", 17), struct.calcsize("3i"))
+        pid = struct.unpack("3i", raw)[0]
+    except (OSError, struct.error):
+        return None
+    return pid if pid > 0 else None
+
+
+def is_dns_watch(pid: int | None, main: bool = False) -> bool:
+    """¿Es `pid` un vigía del DNS de Arx: en el cgroup de su unidad, con el programa de Arx y «dns-watch»? Con `main`,
+    además el proceso principal que systemd tiene ahora por la unidad (el que acaba de arrancar)."""
+    from arx.modules import selfprotect
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    argv = selfprotect._arx_argv(pid)
+    if argv is None and selfprotect._capless():
+        # otro vigía no se deja volcar: sin CAP_SYS_PTRACE su ejecutable no se lee. Su orden, sí; lo que lo prueba es su
+        # cgroup (el que systemd le dio a la unidad) y, con `main`, que systemd lo tiene por principal
+        argv = selfprotect._cmdline_argv(pid)
+    if not argv or "dns-watch" not in argv:
+        return False
+    cg = selfprotect._proc_cgroup(pid)
+    if cg is None or cg not in {selfprotect.systemd_unit_cgroup(UNIT), selfprotect._unit_cgroup(UNIT),
+                                selfprotect._unit_cgroup(UNIT, selfprotect.LEGACY_CGROUP)}:
+        return False
+    return not main or selfprotect._systemd_main(UNIT) == pid
+
+
+def _take_over(w: "Watch", took: socket.socket) -> "Watch":
+    """El nuevo, con el viejo listo. Con las reglas en los dos grupos, escucha en el que está libre ANTES de que el viejo
+    suelte el suyo (sin un instante en que no escuche nadie); si no, le pide que lo suelte primero. Lo que el viejo guardó
+    al soltarlo se lee otra vez, y el grupo de este pasa a ese estado con lo que ya le haya llegado esperando en él."""
+    try:
+        if rules_dual() and w.bind(GROUPS):
+            took.sendall(b"bound\n")
+            _line(took)                        # «released», o el corte: el viejo ya soltó o ya no está
+        else:
+            took.sendall(b"release\n")
+            if _line(took).startswith(b"released"):
+                w.retry_at = float("-inf")
+                w.bind(GROUPS)
+            with contextlib.suppress(OSError):
+                took.sendall(b"bound\n" if w.sock is not None else b"failed\n")
+    except OSError:
+        if w.sock is None:
+            w.bind(GROUPS)
+    finally:
+        _close_quiet(took)
+    sock, group, changes = w.sock, w.group, w.changes
+    w.sock = w.changes = None
+    fresh = Watch()
+    fresh.sock, fresh.group, fresh.changes = sock, group, changes
+    return fresh
+
+
+class Handover:
+    """El cerrojo de este vigía y, para el viejo, quién le pide el relevo."""
+
+    def __init__(self, addr: str | None = None):
+        self.addr = addr or HANDOVER_ADDR
+        self.sock: socket.socket | None = None
+        self.conn: socket.socket | None = None
+        self.asked = threading.Event()
+        self.refused: collections.deque = collections.deque(maxlen=16)   # los pid de los últimos que no eran quien toca
+
+    def lock(self) -> bool:
+        """True si el cerrojo es de este proceso (y queda escuchando quien pida el relevo)."""
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.bind(self.addr)
+            s.listen(2)
+        except OSError:
+            s.close()
+            return False
+        self.sock = s
+        threading.Thread(target=vitals.keep, args=(self._serve,), name="arx-dnse-handover", daemon=True).start()
+        return True
+
+    def _serve(self) -> None:
+        """Atiende a quien pide el relevo mientras el cerrojo sea de este. Lo que falle con uno (también al aceptarlo, sin
+        descriptores libres) se cuenta y se sigue con el siguiente: sin este hilo, el nuevo esperaría a que este muera."""
+        while (sock := self.sock) is not None:
+            conn = None
+            try:
+                conn, _a = sock.accept()
+                pid = _peer_pid(conn)
+                conn.settimeout(HANDOVER_WAIT_S)
+                if self._asks(conn, pid):
+                    self.conn = conn
+                    self.asked.set()
+                    continue
+                self.refused.append(pid)
+            except Exception as err:  # noqa: BLE001 - uno que falla no deja sin relevo a los demás
+                if self.sock is None:
+                    return                     # lo cerró release(): se acabó
+                vitals.counted("dnsearly.handover", err)
+                time.sleep(HANDOVER_RETRY_S)
+            _close_quiet(conn)
+
+    def _asks(self, conn: socket.socket, pid: int | None) -> bool:
+        try:
+            # primero quién es: a otro no se le espera (quien calla ocuparía este hilo HANDOVER_WAIT_S)
+            return is_dns_watch(pid, main=True) and conn.recv(32).startswith(b"handover") and not self.asked.is_set()
+        except OSError:
+            return False
+
+    def give(self, release, rebind) -> bool:
+        """El viejo, pedido el relevo. Con las reglas en los dos grupos, el nuevo ya escucha en el otro («bound») y este
+        suelta el suyo con lo visto guardado (`release()`): True, este se va. Con un solo grupo, el nuevo pide antes que
+        lo suelte («release»): si después dice que escucha, True; si no, `rebind()` (True si el grupo volvió a este) y
+        este sigue salvo que otro lo tenga ya. Si el nuevo se corta antes de nada, este no soltó nada: False."""
+        conn = self.conn
+        left = False
+        try:
+            conn.sendall(b"ready\n")
+            got = _line(conn)
+            if got.startswith(b"bound"):
+                release()
+                left = True
+                with contextlib.suppress(OSError):
+                    conn.sendall(b"released\n")
+            elif got.startswith(b"release"):
+                release()
+                conn.sendall(b"released\n")
+                left = _line(conn).startswith(b"bound") or not rebind()
+        except OSError:
+            pass
+        _close_quiet(conn)
+        self.conn = None
+        self.asked.clear()
+        return left
+
+    def take(self) -> socket.socket | None:
+        """El nuevo, sin el cerrojo: pide el relevo a quien lo tiene, si es el vigía de Arx. El socket, con el viejo
+        listo (aún escuchando), o None si no hay relevo."""
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(HANDOVER_WAIT_S)
+        try:
+            s.connect(self.addr)
+            holder = _peer_pid(s)
+            if not is_dns_watch(holder):
+                self.refused.append(holder)
+                raise OSError(errno.EPERM, "not Arx's DNS watch")
+            s.sendall(b"handover\n")
+            if not _line(s).startswith(b"ready"):
+                raise OSError(errno.EPROTO, "not ready")
+        except OSError:
+            _close_quiet(s)
+            return None
+        return s
+
+    def lock_wait(self, budget: float = HANDOVER_LOCK_S) -> bool:
+        end = time.monotonic() + budget
+        for _ in range(max(1, int(budget / 0.1)) + 1):   # también por vueltas: un reloj que no avanza no lo alarga
+            if self.lock():
+                return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.1)
+        return False
+
+    def close(self) -> None:
+        s, self.sock = self.sock, None
+        _close_quiet(s)
+        _close_quiet(self.conn)
+
+
 # ── netlink: el grupo de NFLOG y la regla vista desde el núcleo ──────────────
-def _subscribe() -> socket.socket:
+def _subscribe(group: int = GROUP) -> socket.socket:
     """El grupo de NFLOG de este proceso, con ACK (si es de otro programa, lanza) y entregando cada mensaje al momento."""
     from arx.modules import dnswatch
     sock = dnswatch._new_socket()
@@ -130,8 +335,8 @@ def _subscribe() -> socket.socket:
         attr = dnswatch._attr
         for fam in (socket.AF_INET, socket.AF_INET6):
             dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
-        dnswatch.bind_and_mode(sock, GROUP, struct.pack("!IBB", COPY_RANGE, dnswatch.COPY_PACKET, 0))
-        dnswatch._config_checked(sock, socket.AF_UNSPEC, GROUP, attr(NFULA_CFG_QTHRESH, struct.pack("!I", 1)))
+        dnswatch.bind_and_mode(sock, group, struct.pack("!IBB", COPY_RANGE, dnswatch.COPY_PACKET, 0))
+        dnswatch._config_checked(sock, socket.AF_UNSPEC, group, attr(NFULA_CFG_QTHRESH, struct.pack("!I", 1)))
         sock.setblocking(False)
     except BaseException:
         sock.close()
@@ -217,6 +422,23 @@ def _rule_handles(chain: bytes, needle: bytes) -> list[int] | None:
         if h and len(h) >= 8:
             mine.append(struct.unpack("!Q", h[:8])[0])
     return sorted(mine)
+
+
+def rules_dual() -> bool:
+    """¿Registran las reglas de este vigía en los dos grupos (cada una lleva su prefijo una vez por grupo)? Sin eso, un
+    relevo no puede escuchar en el otro grupo antes de soltar este."""
+    try:
+        for chain, needle in ((b"input", PREFIX.encode() + b"\0"), (b"output", PREFIX_Q.encode() + b"\0")):
+            rules = _nft_request(NFT_MSG_GETRULE, _nla(NFTA_RULE_TABLE, b"arx\0") + _nla(NFTA_RULE_CHAIN, chain + b"\0"),
+                                 dump=True)
+            if isinstance(rules, int):
+                return False
+            mine = [body for typ, body in rules if typ == NFT_MSG_NEWRULE and needle in body]
+            if len(mine) != 2 or any(body.count(needle) < len(GROUPS) for body in mine):
+                return False
+    except OSError:
+        return False
+    return True
 
 
 def rule_identity() -> tuple | None:
@@ -344,6 +566,7 @@ class Watch:
         self.spans: list[list[float]] = []
         self.span: list[float] | None = None
         self.sock = None
+        self.group: int | None = None
         self.changes = None
         self.ident = None
         self.rule_ok: float | None = None
@@ -398,17 +621,22 @@ class Watch:
             self.first_of_boot = True
 
     # ── escuchar ─────────────────────────────────────────────────────────────
-    def bind(self) -> bool:
+    def bind(self, groups: tuple = (GROUP,)) -> bool:
+        """El grupo de NFLOG: el primero de `groups` que esté libre (en un relevo, el que no tiene el vigía viejo)."""
         if self.sock is not None:
             return True
         if self.now() < self.retry_at:
             return False
-        try:
-            self.sock = _subscribe()
-            self.bound_error = None
-        except OSError as e:
-            self.sock = None
-            self.bound_error = f"{type(e).__name__}: {e.strerror or e}"[:160]
+        err = None
+        for g in groups:
+            try:
+                self.sock = _subscribe(g)
+                self.group, self.bound_error = g, None
+                break
+            except OSError as e:
+                err = e
+        if self.sock is None:
+            self.bound_error = f"{type(err).__name__}: {err.strerror or err}"[:160]
             self.retry_at = self.now() + RETRY_S
             self.dirty = True
             return False
@@ -772,12 +1000,25 @@ def run_service(cfg: dict | None = None) -> int:
             vitals.swallowed("dnsearly.run_service.leaving", _err)
     policy = selfprotect.StopPolicy(cfg, record=refused, shutdown=shutting_down, live_settings=True,
                                     unit=UNIT, on_leave=leaving, exit_budget=EXIT_BUDGET_S,
-                                    stop_deadline=STOP_DEADLINE_S)
+                                    stop_deadline=STOP_DEADLINE_S, gate_vouches=True)
     policy.install()
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     last_dog = float("-inf")
+    ho = Handover()
+    handed = [False]
     try:
-        w.bind()
+        if not ho.lock():
+            # otro vigía vivo tiene el cerrojo (uno que negó su parada y quedó en su cgroup): el relevo
+            took = ho.take()
+            if took is not None:
+                w = _take_over(w, took)
+                print(tr("DNS watch: took over from the instance that was still running"), flush=True)
+            else:
+                w.bind()
+            if not ho.lock_wait():
+                print(tr("⚠ DNS watch: another process holds its lock and is not Arx's DNS watch"), flush=True)
+        else:
+            w.bind()
         if w.sock is not None:
             w.check_rule()
         w.persist(force=True)
@@ -785,6 +1026,22 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("DNS watch: {state}", state=tr("listening") if w.span is not None else
                  (w.bound_error or tr("waiting for its rule in the inet arx table"))), flush=True)
         while True:
+            if ho.asked.is_set():
+                # el vigía que systemd arrancó por esta unidad pide el relevo: lo visto, guardado; el grupo, suyo
+                def release():
+                    with stepping:
+                        w._drain_answers()
+                        w.close()
+                        w.persist(force=True)
+
+                def rebind():
+                    with stepping:
+                        w.retry_at = float("-inf")
+                        return w.bind(GROUPS)
+                if ho.give(release, rebind):
+                    print(tr("DNS watch: handed over to the new instance"), flush=True)
+                    handed[0] = True     # el estado ya es del nuevo: este no lo vuelve a escribir al salir
+                    return 0
             with stepping:
                 w.step()
             policy.poll()   # R7b: un SIGTERM apuntado sin el hilo que decide (o el hilo, vivo otra vez)
@@ -829,9 +1086,11 @@ def run_service(cfg: dict | None = None) -> int:
                 print(tr("DNS watch: new Arx code installed; restarting while the guard watches DNS"), flush=True)
                 return 0
     finally:   # salir por la parada lo hace `leaving`, desde el hilo que la decide
-        w._drain_answers()
-        w.close()
-        w.persist(force=True)
+        ho.close()
+        if not handed[0]:
+            w._drain_answers()
+            w.close()
+            w.persist(force=True)
 
 
 # ── lo que lee el guardián ───────────────────────────────────────────────────
@@ -982,6 +1241,37 @@ def installed(ask: bool = True) -> bool:
     return bool(st.get("dnsearly"))
 
 
+HEAL_EVERY_S = 60.0
+_healed: dict = {"at": float("-inf")}
+
+
+def heal_failed(now: float | None = None, run=None) -> bool:
+    """En el guardián: la unidad del vigía «failed» con su proceso aún vivo en su cgroup (negó una parada que systemd no
+    pudo forzar): reset-failed y start, y la instancia nueva toma el relevo de la vieja (Handover). Como mucho una vez
+    por HEAL_EVERY_S. True si lo intentó."""
+    from arx import runcmd
+    from arx.modules import selfprotect
+    now = time.monotonic() if now is None else now
+    if now - _healed["at"] < HEAL_EVERY_S:
+        return False
+    try:
+        state = str(selfprotect._systemd_show(UNIT, ("ActiveState",)).get("ActiveState") or "")
+        alive = state == "failed" and bool(selfprotect._cgroup_members(UNIT))
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, nada
+        vitals.swallowed("dnsearly.heal_failed", _err)
+        return False
+    if not alive:
+        return False
+    _healed["at"] = now
+    run = run or runcmd.run
+    for args in (["systemctl", "reset-failed", UNIT], ["systemctl", "start", "--no-block", UNIT]):
+        try:
+            run(args, capture_output=True, timeout=20)
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("dnsearly.heal_failed", _err)
+    return True
+
+
 def findings(now: float | None = None) -> list[dict]:
     """Para el guardián: alguien intentó parar el vigía sin una cuenta, el vigía instalado no se mueve, o falta su
     unidad."""
@@ -997,6 +1287,7 @@ def findings(now: float | None = None) -> list[dict]:
                  "why": tr("without it the DNS watch does not start at the next boot; to put it back:  sudo arx service "
                            "refresh-maintenance"),
                  "fp_key": f"self_tamper|dnsearly|unit|{int(now) // 3600}"}]
+    heal_failed(now)
     data = store()
     out = []
     refused = data["refused"] if data and data["same_boot"] else 0
@@ -1010,7 +1301,7 @@ def findings(now: float | None = None) -> list[dict]:
                               "protect unlock (with an account)"),
                     "fp_key": f"self_tamper|dnsearly|{refused}"})
     at = data["at"] if data and data["same_boot"] else None
-    if at is None or now - at > DOWN_S:
+    if at is None or not 0 <= now - at <= DOWN_S:   # C2-3: un latido «del futuro» no lo calla
         from arx.modules import selfprotect
         st = selfprotect.ask_gate({"op": "status"}, timeout=1.5) or {}
         if not (st.get("unlocked_until") and float(st["unlocked_until"]) > now):
@@ -1053,7 +1344,9 @@ TimeoutStartSec=20
 WatchdogSec=60s
 TimeoutStopSec=10s
 OOMScoreAdjust=-900
-MemoryMax=128M
+# Room for two while one hands over to the other (the new one starts before the old one leaves).
+MemoryHigh=192M
+MemoryMax=256M
 TasksMax=8
 # It listens to netlink and writes its own state file; nothing else.
 ProtectSystem=strict
@@ -1084,21 +1377,21 @@ WantedBy=sysinit.target
 def install_unit(exec_start: str, start: bool = True) -> bool:
     """Escribe (y sella) la unidad si falta o cambió; con `start`, la habilita y la arranca (con su regla ya puesta).
     Solo root con systemd. Un fallo aquí nunca impide lo demás."""
-    from pathlib import Path
-
     from arx.modules import service
     if not (service._systemd_available() and service._is_root()):
         return False
     text = unit_text(exec_start)
     try:
-        current = textread(Path(UNIT_PATH))
+        current = textread(UNIT_PATH)
     except OSError:
         current = None
     try:
         if current != text:
-            Path(UNIT_PATH).write_text(text)
-            os.chmod(UNIT_PATH, 0o644)
-            service._seal_extra([UNIT_PATH], add=True)
+            done, failed = service.place_units({UNIT_PATH: text})
+            if failed:
+                service.say_not_written(failed)
+                return False
+            service._seal_extra(done, add=True)
         if start:
             try:
                 ensure_rules()

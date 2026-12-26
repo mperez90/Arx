@@ -10,7 +10,7 @@ import time
 from arx import config
 from arx.i18n import tr
 from arx.modules import vitals
-from arx.modules.response import _base, accounts_lock, actuators, blocking, confinement, findings_store, netmem, policy, tier1, tier2
+from arx.modules.response import _base, accounts_lock, actors, actuators, blocking, confinement, findings_store, netmem, policy, tier1, tier2
 
 
 # Revisión independiente (baja): la hora de la decisión viaja a las acciones (lo que ya estaba bloqueado se mide con
@@ -118,6 +118,7 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         with _reserve_fp(policy.fingerprint(finding)):
             return _handle(finding, enforce, authorized, cfg, now)
     finally:
+        finding.pop("_actor", None)   # quién lo provocó se supo para esta decisión (outcome lleva su clave)
         _decision.now, _decision.blocks, _decision.blocks_read = prev, prev_blocks, prev_read
 
 
@@ -228,6 +229,11 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                     more, revert = actuators._contain_process(finding.get("target") or {}, finding)
                 if revert:
                     status += f" · {more}"
+        elif tier == 1 and (blk := actors.actor_covering(finding, now)):
+            status = tr("already contained together with the rest of {who} ({blk})",
+                        who=actors.actor_key_text(blk.get("actor")), blk=blocking._until(blk))
+            if enforce:
+                actors.join_covering(blk, finding)
         elif tier in (1, 2) and (exc := blocking._learned_exception(finding)):
             # E6: lo confirmaste tú como normal. Queda en el registro, sin acción ni aviso, hasta que caduque
             outcome["tier"] = 0
@@ -242,6 +248,12 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             status = tr("you reverted this same behavior on {at}: watching it, not acting again on my own. To have "
                         "Arx act again:  arx ai decisions --forget {bfp}", at=str(rev.get("at"))[:16],
                         bfp=finding.get("bfp"))
+        elif tier == 1 and (rev := actors.released_by_you(finding)):
+            outcome["tier"] = 0
+            outcome["released_before"] = rev.get("at")
+            status = tr("you released this on {at}, together with other things of {who}: only watching it until {until} "
+                        "UTC. Anything new is contained as always", who=actors.actor_key_text(actors.actor_key(finding)),
+                        at=str(rev.get("at"))[:16].replace("T", " "), until=str(rev.get("expires"))[:16].replace("T", " "))
         elif tier == 1 and enforce and finding.get("kind") in _base.NET_ORIGIN_KINDS \
                 and (finding.get("target") or {}).get("ip") \
                 and (entry.get("blocked_before") or netmem.repeat_ttl((finding.get("target") or {})["ip"], now) > _base.DEFAULT_TTL_MIN) \
@@ -268,18 +280,20 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 outcome["pending_id"] = pid
                 status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "
                             "or accept: arx accept {fp}", pid=pid, fp=fp) + f" · {status}"
-        elif tier == 1 and entry.get("blocked_before") and enforce and policy._hold_worthy(finding, {"tool": "sigstop"}) \
-                and not blocking.breaker_tripped(now, finding.get("sev"), finding):
+        elif tier == 1 and entry.get("blocked_before") and enforce and policy._hold_worthy(finding, {"tool": "sigstop"}):
             # Volvió tras caducar su bloqueo y sigue con señales claras de daño (en pruebas, el bot siguió
             # así). Con la retención no hay bucle de bloquear y soltar: se suspende otra vez y queda retenido hasta que
             # decidas; la decisión de terminarlo queda pendiente. También lo que se escapó con una versión anterior.
             pid = tier2._add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",
                                                       action=plan['action'])})
             outcome["pending_id"] = pid
-            with config.released():   # 04-M2
-                done, revert = tier1._execute_tier1(finding, cfg)
+            full = (blocking.brake_state(now, finding.get("sev"), finding) or {}).get("quota") == "total"
+            with config.released():   # 04-M2: con el techo del servidor lleno, en la contención de su actor
+                done, revert = (actors.contain_actor(finding, cfg, now) or ("", None)) if full else \
+                    tier1._execute_tier1(finding, cfg)
             if revert:
-                blocking._note_action(now, finding=finding)
+                if not full:
+                    blocking._note_action(now, finding=finding)
                 for b in (blocks := blocking._load_blocks()):
                     if b.get("fp") == fp and b.get("revert") == revert:   # retenido ya: no espera a otra hora
                         b["expires_at"], b["held_at"] = None, _base._iso(now)
@@ -291,7 +305,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             else:
                 outcome["tier"] = 2
                 status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "
-                            "or accept: arx accept {fp}", pid=pid, fp=fp) + f" · {done}"
+                            "or accept: arx accept {fp}", pid=pid, fp=fp) + (f" · {done}" if done else "")
         elif tier == 1 and entry.get("blocked_before"):
             outcome["tier"] = 2
             pid = tier2._add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",
@@ -310,9 +324,22 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 and (brk := blocking.brake_state(now, finding.get("sev"), finding)) \
                 and not (finding.get("target") or {}).get("stopped"):
             # lo que el vigilante ya congeló se registra igual: si no, quedaría congelado sin forma de soltarlo. H3: el
-            # texto dice qué cupo se agotó (antes nombraba la IP, como si ella lo hubiera gastado)
-            status = tr("SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only",
-                        quota=blocking.quota_text(brk), n=brk["n"], limit=brk["limit"])
+            # texto dice qué cupo se agotó (antes nombraba la IP, como si ella lo hubiera gastado). El de un actor no
+            # deja de contenerlo: lo que siga haciendo va a una sola contención suya. Con el techo del servidor lleno,
+            # igual, pero solo con señales inequívocas de ataque: los que ya lo gastaron no dejan suelto al siguiente
+            over = None
+            if brk["quota"] in ("actor", "origin", "unknown") or (brk["quota"] == "total" and actors.clear_harm(finding)):
+                with config.released():   # 04-M2
+                    over = actors.contain_actor(finding, cfg, now)
+            if over:
+                status, revert = over
+                status = tr("{quota}: {n} of {limit}", quota=blocking.quota_text(brk), n=brk["n"],
+                            limit=brk["limit"]) + f" · {status}"
+                if revert:
+                    outcome["revert"] = revert
+            else:
+                status = tr("SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only",
+                            quota=blocking.quota_text(brk), n=brk["n"], limit=brk["limit"])
         elif tier == 1:
             with config.released():   # 04-M2: nft, systemctl o usermod, sin que la CLI y Telegram esperen detrás
                 if finding.get("kind") in _base.NET_ORIGIN_KINDS and (finding.get("target") or {}).get("ip"):
@@ -350,6 +377,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             outcome["pending_id"] = pid
             status = tr("PENDING (id {pid}): authorize with: arx authorize {pid}", pid=pid)
         outcome["status"] = status
+        if outcome["new"] or "_actor" in finding:   # quién lo provocó: el gasto de la IA y los avisos se reparten por él
+            outcome["actor"] = actors.actor_spender(finding)
         rv = outcome.get("revert") if isinstance(outcome.get("revert"), dict) else {}
         if rv.get("existing") and finding.get("kind") in ALREADY_BLOCKED_MED and outcome.get("sev") == "high":
             # H19 (campo rc3): el escaneo o la fuerza bruta de una IP que ya estaba bloqueada (unos 130 altos al día en

@@ -21,10 +21,10 @@ import test_0112_vtrees as vt  # noqa: E402
 
 from arx.modules import bpflsm  # noqa: E402
 
-PROTECT, DENIED, ZONES, ZROOTS, ZSUB, ZDEEP = 40, 41, 42, 44, 45, 46
-vt.KEY.update({PROTECT: 8, DENIED: 8, ZONES: 4, ZROOTS: 16, ZSUB: 16, ZDEEP: 8})
-vt.VALUE.update({PROTECT: 4, DENIED: 16, ZONES: 4, ZROOTS: 8, ZSUB: 8, ZDEEP: 16})
-OFF = {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "s_dev": 16, "hook": 1,
+PROTECT, DENIED, ZONES, ZROOTS, ZSUB, ZDEEP, BY = 40, 41, 42, 44, 45, 46, 47
+vt.KEY.update({PROTECT: 8, DENIED: 8, ZONES: 4, ZROOTS: 16, ZSUB: 16, ZDEEP: 8, BY: 16})
+vt.VALUE.update({PROTECT: 4, DENIED: 16, ZONES: 4, ZROOTS: 8, ZSUB: 8, ZDEEP: 16, BY: 24})
+OFF = {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "i_uid": 4, "s_magic": 96, "s_dev": 16, "hook": 1,
        "walk": {"f_path": 16, "path_dentry": 8, "d_parent": 24, "d_inode": 48}, "btrfs": None}
 BTRFS = {"btrfs_vfs_inode": 64, "btrfs_root": 8, "btrfs_anon_dev": 16}
 DEV, OTHER, SHM = 9, 11, 25
@@ -34,7 +34,7 @@ UNIT = 77
 class Disk:
     """Un sistema de ficheros de directorios en memoria y el programa del gate, para ejecutar desde cualquier sitio."""
 
-    def __init__(self, off=OFF, walk=True, zsub=True, dev=DEV, magic=0xEF53, loop=True):
+    def __init__(self, off=OFF, walk=True, zsub=True, dev=DEV, magic=0xEF53, loop=bpflsm.ZONE_LOOP_DEPTH):
         self.vm = vt.VM()
         self.vm.cgs = {bpflsm.UNIT_LEVELS[0]: UNIT}
         self.off = off
@@ -46,7 +46,7 @@ class Disk:
         self.vm.update(PROTECT, struct.pack("<Q", UNIT), struct.pack("<I", 1))
         self.vm.maps.setdefault(ZDEEP, {})
         self.code = bpflsm.program(off, PROTECT, DENIED, ZONES, None, ZROOTS if walk else None,
-                                   ZSUB if walk and zsub else None, ZDEEP if walk else None, loop=loop)
+                                   ZSUB if walk and zsub else None, ZDEEP if walk else None, loop=loop, by_fd=BY)
 
     def dir(self, parent, ino=None, sub=None):
         vm, w = self.vm, self.off["walk"]
@@ -102,6 +102,23 @@ class Walk(unittest.TestCase):
         self.assertEqual(d[0], 4)                                  # contado, con el último inodo
         self.assertGreater(d[1], 0)
 
+    def test_what_is_denied_by_its_folder_also_says_whose_it_is(self):
+        """La subida gasta los registros y la pila que usa la cuenta de lo negado: con las dos, cada una con lo suyo."""
+        for off in (OFF, {**OFF, "btrfs": BTRFS}):
+            for loop in (bpflsm.ZONE_LOOP_DEPTH, 0):
+                disk = Disk(off, loop=loop)
+                tmp = disk.dir(disk.root)
+                disk.zone_root(tmp)
+                for uid, depth in ((33, 0), (33, 20), (0, 1100 if loop else bpflsm.ZONE_DEPTH + 3)):
+                    disk.vm.uid = uid
+                    self.assertEqual(disk.run(disk.path(tmp, depth)), -bpflsm.EPERM)
+                    last = struct.unpack("<QQ", disk.vm.value(DENIED, struct.pack("<Q", UNIT)))[1]
+                    n, ino, owner = struct.unpack("<QQQ", disk.vm.value(BY, struct.pack("<QII", UNIT, uid, 0)))
+                    self.assertEqual((n, ino, owner), (2 if depth == 20 else 1, last, 0))
+                    self.assertEqual(ino, disk.ino - 1)                    # el del fichero, no el de donde acabó la subida
+                self.assertEqual(len(disk.vm.maps[BY]), 2)
+                self.assertEqual(disk.run(disk.dir(disk.root)), 0)
+
     def test_the_rest_of_the_disk_and_others_go(self):
         disk = Disk()
         disk.zone_root(disk.dir(disk.root))
@@ -126,7 +143,7 @@ class Walk(unittest.TestCase):
         self.assertEqual(other.run(other.path(other.root, 1100)), 0)
 
     def test_unrolled_where_the_kernel_has_no_bounded_loops(self):
-        disk = Disk(loop=False)
+        disk = Disk(loop=0)
         tmp = disk.dir(disk.root)
         disk.zone_root(tmp)
         self.assertEqual(disk.run(disk.path(tmp, 5)), -bpflsm.EPERM)
@@ -216,65 +233,100 @@ class Roots(unittest.TestCase):
         return e, maps
 
     def test_each_root_goes_with_its_disk(self):
-        from arx.modules import kshield
         e, maps = self.enforcer()
-        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b, \
-                mock.patch.object(kshield, "subvol_dev", return_value=0):
-            self.assertEqual(e.set_roots([a, b, "/nonexistent/x"]), {"/nonexistent/x": mock.ANY})
-            inos = {os.stat(a).st_ino, os.stat(b).st_ino}
-        self.assertEqual({struct.unpack("<QQ", k)[0] for k in maps[ZROOTS]}, inos)
+        roots = {"/tmp": (21, DEV, 0), "/var/tmp": (22, DEV, 0), "/nonexistent/x": "No such file or directory"}
+        self.assertEqual(e.set_roots(roots), {"/nonexistent/x": "No such file or directory"})
+        self.assertEqual({struct.unpack("<QQ", k) for k in maps[ZROOTS]}, {(21, DEV), (22, DEV)})
         self.assertEqual(maps[ZONES], {struct.pack("<I", DEV): struct.pack("<I", bpflsm.ZONE_ROOTS)})
         e.set_zones([os.makedev(0, SHM)])                              # y los tmpfs, aparte
         self.assertEqual(maps[ZONES][struct.pack("<I", SHM)], struct.pack("<I", bpflsm.ZONE_TMPFS))
         self.assertIn(struct.pack("<I", DEV), maps[ZONES])
-        e.set_roots([])
+        e.set_roots({})
         self.assertEqual((maps[ZROOTS], list(maps[ZONES])), ({}, [struct.pack("<I", SHM)]))
 
-    def test_on_btrfs_without_its_btf_the_kernel_does_not_take_it(self):
-        from arx.modules import kshield
+    def test_every_root_is_in_the_map_or_in_the_list(self):
         e, maps = self.enforcer()
-        with tempfile.TemporaryDirectory() as a, mock.patch.object(kshield, "subvol_dev", return_value=41):
-            self.assertEqual(e.set_roots([a]), {a: "btrfs"})
-            self.assertEqual(maps[ZROOTS], {})
-            e2, maps2 = self.enforcer(btrfs=BTRFS)
-            self.assertEqual(e2.set_roots([a]), {})
+        roots = {"/no": "No such file or directory", **{f"/z{i}": (100 + i, DEV, 0) for i in range(bpflsm.ZONE_ROOTS_MAX + 2)}}
+        out = e.set_roots(roots)
+        self.assertEqual(len(maps[ZROOTS]), bpflsm.ZONE_ROOTS_MAX)
+        self.assertEqual(out, {"/no": "No such file or directory", "/z64": "full", "/z65": "full"})
+
+    def test_on_btrfs_without_its_btf_the_kernel_does_not_take_it(self):
+        e, maps = self.enforcer()
+        self.assertEqual(e.set_roots({"/tmp": (21, DEV, 41)}), {"/tmp": "btrfs"})
+        self.assertEqual(maps[ZROOTS], {})
+        e2, maps2 = self.enforcer(btrfs=BTRFS)
+        self.assertEqual(e2.set_roots({"/tmp": (21, DEV, 41)}), {})
         (v,) = maps2[ZROOTS].values()
         self.assertEqual(struct.unpack("<II", v), (1, 41))
 
     def test_roots_of_several_subvolumes_with_one_key(self):
-        from arx.modules import kshield
         e, maps = self.enforcer(btrfs=BTRFS)
-        with tempfile.TemporaryDirectory() as a:
-            with mock.patch.object(kshield, "subvol_dev", side_effect=[41, 42]), \
-                    mock.patch.object(os, "fstat", return_value=os.stat_result((0o40755, 256, 1, 1, 0, 0, 0, 0, 0, 0))):
-                e.set_roots([a, a + "/."])
+        e.set_roots({"/tmp": (256, DEV, 41), "/var/tmp": (256, DEV, 42)})
         (k, v), = maps[ZROOTS].items()
         self.assertEqual(struct.unpack("<II", v), (1, bpflsm.ZONE_MANY))
         self.assertEqual({struct.unpack("<QQ", x)[1] >> 32 for x in maps[ZSUB]}, {41, 42})
 
+    def test_the_key_of_an_open_folder(self):
+        with tempfile.TemporaryDirectory() as a:
+            fd = os.open(a, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            st = os.fstat(fd)
+            for fstype, sub in (("ext4", 0), ("btrfs", bpflsm.kernel_dev(st.st_dev))):
+                with mock.patch.object(bpflsm, "kernel_dev_of", return_value=DEV), \
+                        mock.patch("arx.modules.fusefence.mount_of_fd", lambda f, pid=None: {"fstype": fstype}):
+                    self.assertEqual(bpflsm.root_key(fd), (st.st_ino, DEV, sub), fstype)
+
     def test_the_loop_first_and_unrolled_if_the_verifier_refuses_it(self):
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
         e.off, e.protect_fd, e.denied_fd, e.zones_fd, e.hb_fd = OFF, PROTECT, DENIED, ZONES, -1
-        e.zroots_fd, e.zsub_fd, e.zdeep_fd = ZROOTS, ZSUB, ZDEEP
-        sizes = []
+        e.zroots_fd, e.zsub_fd, e.zdeep_fd, e.by_fd = ZROOTS, ZSUB, ZDEEP, BY
+        sizes, by = [], []
 
         def load(code, hook):
+            by.append(bpflsm.ld_map_fd(1, BY) in code)      # lo negado, también por cuenta
             sizes.append(len(code))
-            if len(sizes) == 1:
+            if len(sizes) <= refused:
                 raise bpflsm.BpfError(7, "back-edge")
             return 5, ""
+        loops = bpflsm.zone_depths(OFF, ZSUB)
+        for refused, mode, depth in ((0, "loop", 1024), (1, "loop", 512), (len(loops), "unrolled", bpflsm.ZONE_DEPTH)):
+            sizes.clear()
+            with mock.patch.object(bpflsm, "prog_load", side_effect=load):
+                self.assertEqual(e._load(), (5, ""))
+            self.assertEqual((e.walk_mode, e.walk_depth, len(sizes)), (mode, depth, refused + 1))
+        self.assertLess(sizes[0], sizes[-1])                       # el último, desenrollado
+        e.zroots_fd = -1
+        refused = 0
         with mock.patch.object(bpflsm, "prog_load", side_effect=load):
-            self.assertEqual(e._load(), (5, ""))
-        self.assertEqual((e.walk_mode, len(sizes)), ("unrolled", 2))
-        self.assertLess(sizes[0], sizes[1])
-        with mock.patch.object(bpflsm, "prog_load", return_value=(6, "")):
             e._load()
-        self.assertEqual(e.walk_mode, "loop")
+        self.assertEqual(set(by), {True})
+
+    def test_the_loop_asked_for_is_one_the_verifier_can_follow_whole(self):
+        """El verificador guarda un salto por decidir por cada condición de cada nivel del bucle, 8192 como mucho."""
+        for off, zsub, deepest in ((OFF, ZSUB, 1024), ({**OFF, "btrfs": BTRFS}, None, 512), ({**OFF, "btrfs": BTRFS}, ZSUB, 512)):
+            got = bpflsm.zone_depths(off, zsub)
+            self.assertEqual((got[0], got[-1]), (deepest, bpflsm.ZONE_LOOP_LEAST))
+            whole, less = (bpflsm.program(off, PROTECT, DENIED, ZONES, None, ZROOTS, zsub, ZDEEP, loop=n) for n in (4, 0))
+            body = bpflsm._zone_walk(off, ZROOTS, zsub, ZDEEP, loop=4)
+            first, last = body.index("zw_loop"), next(i for i, x in enumerate(body) if isinstance(x, tuple) and x[0] == "jgt_imm")
+            each = sum(1 for x in body[first:last] if isinstance(x, tuple) and x[0] != "ja")
+            self.assertLess(deepest * each, bpflsm.JMP_SEQ)
+            self.assertLess(len(whole), len(less))
+
+    def test_on_btrfs_past_its_loop_it_is_inside_and_said(self):
+        off = {**OFF, "btrfs": BTRFS}
+        disk = Disk(off, loop=bpflsm.zone_depths(off, ZSUB)[0])
+        disk.zone_root(disk.dir(disk.root))
+        self.assertEqual(disk.run(disk.path(disk.root, 500)), 0)
+        self.assertEqual(disk.vm.maps[ZDEEP], {})
+        self.assertEqual(disk.run(disk.path(disk.root, 520)), -bpflsm.EPERM)
+        self.assertEqual(len(disk.vm.maps[ZDEEP]), 1)
 
     def test_without_the_walk_nothing_goes_to_the_kernel(self):
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
         e.zroots_fd = -1
-        self.assertEqual(e.set_roots(["/tmp"]), {"/tmp": "walk"})
+        self.assertEqual(e.set_roots({"/tmp": (1, 2, 0)}), {"/tmp": "walk"})
         self.assertFalse(e.walking)
 
 
@@ -287,7 +339,7 @@ class Offsets(unittest.TestCase):
         u64 = b.add("unsigned long", 1, 0, 8, struct.pack("<I", 64))
         ptr = b.add("", 2, 0, u64)
         b.struct_("super_block", 128, [("s_dev", u64, 16 * 8), ("s_magic", u64, 96 * 8)])
-        b.struct_("inode", 256, [("i_sb", ptr, 40 * 8), ("i_ino", u64, 64 * 8)])
+        b.struct_("inode", 256, [("i_uid", u64, 4 * 8), ("i_sb", ptr, 40 * 8), ("i_ino", u64, 64 * 8)])
         pth = b.struct_("path", 16, [("mnt", ptr, 0), ("dentry", ptr, 8 * 8)])
         b.struct_("file", 200, [("f_path", pth, 16 * 8), ("f_inode", ptr, 40 * 8)])
         b.struct_("dentry", 200, [("d_parent", ptr, 24 * 8), ("d_inode", ptr, 48 * 8)])
@@ -472,15 +524,15 @@ class Deep(unittest.TestCase):
             g = gate.Gate.__new__(gate.Gate)
             here = bpflsm.kernel_dev(os.stat(top).st_dev)
             g.bpf = mock.Mock(denials=lambda: [], deep=lambda: [{"ino": ino, "dev": here, "uid": os.getuid(), "n": 2}],
-                              walk_mode="loop")
-            g.queue, g.written, g.tops, g.mode = __import__("collections").deque(), mock.Mock(), [top], "prevent"
+                              walk_mode="loop", walk_depth=1024)
+            g.queue, g.written, g.mode = __import__("collections").deque(), mock.Mock(), "prevent"
+            g.top_ids = {top: (1, 2, 0), "/no": "No such file or directory"}
             g.bpf_denied, g.counts = 0, __import__("collections").Counter()
             g.bpf_polled, g.bpf_beat_why = 0.0, None
             with mock.patch.object(gate, "_deep_path", side_effect=AssertionError("no en el bucle")):
                 g.bpf_poll()
             (e,) = list(g.queue)
-            self.assertEqual((e["action"], e["depth"], e["n"], e["uid"]), ("zone_deep", bpflsm.ZONE_LOOP_DEPTH, 2,
-                                                                            os.getuid()))
+            self.assertEqual((e["action"], e["depth"], e["n"], e["uid"]), ("zone_deep", 1024, 2, os.getuid()))
             self.assertNotIn("path", e)
             gate._deep_seen.update(at=-1e9, paths={})
             (e,) = gate._kernel_paths([e])
@@ -540,7 +592,7 @@ def gate_with(libc, tops, cap=None):
     g.libc, g.fd, g.dirwatch_fd = libc, 50, 51
     g.tops, g.zones, g.failed, g.counts = list(tops), {}, [], __import__("collections").Counter()
     g.queue, g.dir_marks, g.dir_handles, g.top_fds, g.unlimited = __import__("collections").deque(), 0, {}, {}, False
-    g.dirs_capped, g.dirs_capped_at = None, 0.0
+    g.dirs_capped, g.dirs_capped_at, g.top_ids, g.top_paths = None, 0.0, {}, []
     if cap is not None:
         g.dir_cap = lambda: cap
     return g
@@ -554,17 +606,19 @@ class Marks(unittest.TestCase):
         for rel in spec:
             os.makedirs(os.path.join(d, rel), exist_ok=True)
 
-    def test_wide_and_shared_between_roots(self):
-        from arx.modules import gate
-        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
-            self.tree(a, ["x/y/z/w", "x2"])
-            self.tree(b, ["p"])
-            dirs, owners, total = gate._subdirs_wide([a, b], 5, scan=100)
-            self.assertEqual(dirs[:2], [a, b])                         # las dos raíces primero
-            self.assertIn(os.path.join(b, "p"), dirs)                  # y el primer nivel de la otra, antes de bajar
-            self.assertNotIn(os.path.join(a, "x", "y"), dirs)
-            self.assertEqual(total, 8)                                 # todos, aunque no se marquen
-            self.assertEqual(sum(owners.values()), 6)                  # de quién es cada uno (las raíces no)
+    def test_a_folder_deeper_than_what_the_kernel_climbs_has_its_mark_too(self):
+        """Las marcas no dependen de que el núcleo decida la zona: el que está más hondo de lo que sube el núcleo (que lo
+        cuenta como dentro, y lo dice) tiene además la suya."""
+        with tempfile.TemporaryDirectory() as a:
+            a = os.path.realpath(a)
+            deep = os.path.join(a, *("d" for _ in range(bpflsm.ZONE_DEPTH + 8)))
+            os.makedirs(deep)
+            g = gate_with(FakeLibc(), [a])
+            g.bpf = mock.Mock(walking=True, walk_depth=bpflsm.ZONE_DEPTH, roots={a: b""})
+            asked = []
+            g._mark = lambda flags, mask, path, fd: asked.append(path) or True
+            self.assertEqual(g._walk_dirs(), bpflsm.ZONE_DEPTH + 9)
+            self.assertIn(deep, asked)
 
     def test_moved_out_is_unmarked_and_the_cap_is_said(self):
         libc = FakeLibc()
@@ -572,7 +626,7 @@ class Marks(unittest.TestCase):
             self.tree(a, ["d1", "d2", "d3"])
             g = gate_with(libc, [a], cap=10)
             unmarked = []
-            g._unmark_handle = lambda h: unmarked.append(h)
+            g._unmark_handle, g._still_inside = unmarked.append, lambda h: False
             self.assertEqual(g._walk_dirs(), 4)
             self.assertEqual(len(g.dir_handles), 4)
             os.rename(os.path.join(a, "d1"), os.path.join(home, "d1"))   # mv /tmp/d1 ~/d1
@@ -612,6 +666,9 @@ class Marks(unittest.TestCase):
         over = struct.pack("<IBBHQii", 24, 3, 0, 24, gate.FAN_Q_OVERFLOW, -1, 0)
         self.assertEqual(list(gate._dfid_names(over)), [(None, None)])
         self.assertEqual(list(gate._dfid_names(b"\x05" + bytes(30))), [(None, None)])
+        for mask, want in ((gate.FAN_CREATE | gate.FAN_ONDIR, [(None, None)]), (0x80 | gate.FAN_ONDIR, [(None, None)]),
+                           (gate.FAN_CREATE, []), (gate.FAN_ONDIR, [])):        # una carpeta creada o traída, sin su nombre
+            self.assertEqual(list(gate._dfid_names(struct.pack("<IBBHQii", 24, 3, 0, 24, mask, -1, 0))), want, mask)
         libc = FakeLibc()
         g = gate_with(libc, ["/nonexistent"])
         g._open_handle = lambda h: -1
@@ -658,18 +715,15 @@ class Marks(unittest.TestCase):
         self.assertFalse(g._walk_due(1000.0))
 
 
-    def test_the_roots_are_opened_for_open_by_handle_at(self):
+    def test_the_roots_are_opened_to_read(self):
         """open_by_handle_at toma su mount_fd con fdget: un descriptor O_PATH da EBADF (el lab de Debian 13 lo vio: lo
         movido fuera no se desmarcaba)."""
         with tempfile.TemporaryDirectory() as a:
-            g = gate_with(FakeLibc(), [a])
-            flags = []
-            real = os.open
-            with mock.patch.object(os, "open", side_effect=lambda p, f, *x, **k: flags.append(f) or real(p, f, *x, **k)):
-                (fd,) = g._top_fds()
-            os.close(fd)
-            self.assertFalse(flags[0] & getattr(os, "O_PATH", 0x200000))
-            self.assertTrue(flags[0] & os.O_DIRECTORY)
+            g = gate_with(FakeLibc(), [a, a + "/no"])
+            (fd,) = g._open_tops().values()
+            self.addCleanup(os.close, fd)
+            self.assertEqual(os.listdir(fd), [])
+            self.assertEqual({t: isinstance(k, str) for t, k in g.top_ids.items()}, {a: False, a + "/no": True})
 
 def gate_mod():
     from arx.modules import gate
@@ -695,6 +749,8 @@ class Cover(unittest.TestCase):
              "cap": 20000}
         self.assertIn("en el núcleo", gate.cover_short(k))
         self.assertEqual(len(gate.cover_lines(k)), 1)
+        self.assertNotIn("hacia arriba", gate.cover_lines(k)[0])       # (el estado de un gate que no lo decía)
+        self.assertIn("mira 512 carpetas hacia arriba", gate.cover_lines({**k, "levels": 512})[0])
         f = {"kernel": False, "kernel_roots": [], "tops": ["/tmp", "/var/tmp"], "marks": 30, "cap": 4000,
              "capped": {"seen": 9000, "uid": 0, "n": 8000}}
         self.assertIn("30 de como mucho 4000", gate.cover_short(f))
@@ -719,8 +775,11 @@ class Cover(unittest.TestCase):
         from arx.modules import gate
         g = gate.Gate.__new__(gate.Gate)
         g.cfg = {"gate": {"mode": "prevent", "backend": "bpf-lsm"}}
-        g.policy, g.mode, g.root, g.bpf_why, g.zones = gate.Policy(g.cfg), "prevent", "", None, {}
-        g.tops, g.apart, g.keeper = ["/tmp", "/var/tmp"], mock.Mock(held=lambda *a: set()), None
+        g.policy, g.mode, g.root, g.bpf_why = gate.Policy(g.cfg), "prevent", "", None
+        g.zones = {1: {"path": "/dev/shm", "fs": "tmpfs"}, 2: {"path": "/var/tmp/x", "kind": "dir"}}
+        g.tops, g.top_ids = ["/tmp", "/var/tmp"], {"/tmp": (2, 1, 0), "/var/tmp": (3, 1, 41)}
+        g.apart, g.keeper = mock.Mock(**{"held.return_value": set()}), None
+        g.breaks = mock.Mock(**{"units.return_value": frozenset()})
         got = []
         g.bpf = mock.Mock(set_roots=lambda tops: got.append(tops) or {"/var/tmp": "btrfs"})
         g._kernel_users = lambda: []
@@ -729,7 +788,10 @@ class Cover(unittest.TestCase):
                 mock.patch.object(gate, "user_cgroups", lambda users: {}), \
                 mock.patch.object(gate.unitpath, "running", lambda *a: []):
             g.bpf_sync()
-        self.assertEqual((got, g.bpf_roots_out), ([["/tmp", "/var/tmp"]], {"/var/tmp": "btrfs"}))
+        self.assertEqual((got, g.bpf_roots_out), ([g.top_ids], {"/var/tmp": "btrfs"}))
+        # lo que un servicio de otro slice aprendió en una de ellas lo decide fanotify, como lo de los tmpfs
+        self.assertEqual(g.apart.held.call_args.args[1], ["/dev/shm", "/tmp", "/var/tmp"])
+
 
 if __name__ == "__main__":
     unittest.main()

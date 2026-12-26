@@ -152,7 +152,9 @@ def _from_bind(bound: dict) -> dict:
     info = {"pid": bound["pid"], "exe": str(bound.get("exe") or f"[{bound.get('comm') or '?'}]")[:300],
             "bind": {k: bound.get(k) for k in ("comm", "ago_s", "alive", "unit", "user", "family") if k in bound}}
     if bound.get("unit"):
-        slice_ = "arx.slice" if os.path.isdir(f"/sys/fs/cgroup/arx.slice/{bound['unit']}") else "system.slice"
+        from arx.modules import selfprotect
+        slice_ = "arx.slice" if selfprotect._cg_isdir(f"{selfprotect.CGROUP_ROOT}/arx.slice/{bound['unit']}") \
+            else "system.slice"
         info["cgroup"] = f"/{slice_}/{bound['unit']}"
     elif bound.get("session_uid") is not None:
         info["cgroup"] = f"/user.slice/user-{int(bound['session_uid'])}.slice"

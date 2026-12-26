@@ -21,15 +21,18 @@ import time
 from arx import redact
 from arx import config
 from arx.export import formats, schema
-from arx.export.transports import JsonFile, Permanent, Syslog, post, send_mail, signature
+from arx.export.transports import JsonFile, Permanent, Syslog, Transient, post, send_mail, signature
+from arx.i18n import tr
 
 TYPES = ("json", "syslog", "cef", "webhook", "slack", "discord", "teams", "smtp", "prometheus", "crowdsec")
 CHAT_TYPES = ("slack", "discord", "teams")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 DEFAULT_MIN_SEV = {"json": "info", "syslog": "info", "cef": "info", "webhook": "med", "slack": "high",
                    "discord": "high", "teams": "high", "smtp": "high", "prometheus": "info", "crowdsec": "high"}
-SECRET_FIELDS = {"webhook": ("url", "hmac"), "slack": ("url",), "discord": ("url",), "teams": ("url",),
-                 "smtp": ("password",), "crowdsec": ("password",)}
+SECRET_FIELDS = {"webhook": ("url", "hmac", "proxy"), "slack": ("url", "proxy"), "discord": ("url", "proxy"),
+                 "teams": ("url", "proxy"), "smtp": ("password",), "crowdsec": ("password", "proxy")}
+UNVOUCHED_RETRY_S = 60.0     # un secreto sin avalar: se vuelve a mirar al poco (arx protect adopt)
+PROXY_TYPES = tuple(t for t, fields in SECRET_FIELDS.items() if "proxy" in fields)
 MIN_INTERVAL_S = {"slack": 2.0, "discord": 2.0, "teams": 2.0, "webhook": 0.0, "smtp": 0.0}
 DIGEST_S = 300.0               # correo: lo alto espera hasta 5 min a juntarse con lo que venga; lo crítico, nada
 
@@ -39,8 +42,17 @@ def secret_key(name: str, field: str) -> str:
 
 
 def secret(name: str, field: str) -> str | None:
+    """El secreto de ese destino, si lo tiene. Si el que hay no lo avaló una cuenta (selfprotect.dest_secret_ok), Transient:
+    ni se usa ni se manda sin él (sin su firma, sin su proxy); lo pendiente espera a que una lo acepte."""
     v = config.load_secrets().get(secret_key(name, field))
-    return v if isinstance(v, str) and v else None
+    if not (isinstance(v, str) and v):
+        return None
+    from arx.modules import selfprotect
+    entry = f"export.{name}.{field}"
+    if not selfprotect.dest_secret_ok(entry, v):
+        raise Transient(tr("{entry} in secrets.json is not vouched by an Arx account: nothing is sent to {n} until it is",
+                           entry=entry, n=name), retry_after=UNVOUCHED_RETRY_S)
+    return v
 
 
 def validate(spec: dict) -> list[str]:
@@ -119,6 +131,8 @@ class Sink:
         self.spec = spec
         self.name = spec["name"]
         self.type = spec["type"]
+        # el proxy guardado con los secretos (el que lleva usuario y clave, por --proxy-stdin) o el de la config
+        self.proxy = (secret(self.name, "proxy") or spec.get("proxy")) if self.type in PROXY_TYPES else None
 
     def deliver(self, events: list[dict]) -> None:
         raise NotImplementedError
@@ -207,7 +221,7 @@ class WebhookSink(Sink):
             headers = {"X-Arx-Event": str(e.get("id") or "test"), "X-Arx-Schema": schema.SCHEMA}
             if key:
                 headers["X-Arx-Signature"] = signature(key.encode(), body)
-            post(self.url, body, headers, self.spec.get("ca"), self.spec.get("pin"), self.spec.get("proxy"))
+            post(self.url, body, headers, self.spec.get("ca"), self.spec.get("pin"), self.proxy)
 
 
 class ChatSink(Sink):
@@ -225,7 +239,7 @@ class ChatSink(Sink):
         shown = sorted(worst[:10], key=lambda e: e.get("seq") or 0)
         payload = self.render(shown, extra=len(events) - len(shown))
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8", "backslashreplace")
-        post(self.url, body, None, self.spec.get("ca"), self.spec.get("pin"), self.spec.get("proxy"))
+        post(self.url, body, None, self.spec.get("ca"), self.spec.get("pin"), self.proxy)
 
 
 class SmtpSink(Sink):
@@ -274,7 +288,7 @@ class CrowdsecSink(Sink):
         body = json.dumps({"machine_id": self.spec["machine_id"], "password": secret(self.name, "password") or "",
                            "scenarios": [f"arx/{k}" for k in self.KINDS]}).encode()
         _status, data = post(f"{self.lapi}/v1/watchers/login", body, None, self.spec.get("ca"), self.spec.get("pin"),
-                             self.spec.get("proxy"), want_body=True)
+                             self.proxy, want_body=True)
         try:
             self.token = json.loads(data or b"{}")["token"]
         except (ValueError, KeyError, TypeError) as e:
@@ -322,7 +336,7 @@ class CrowdsecSink(Sink):
         token = self._login()
         try:
             post(f"{self.lapi}/v1/alerts", json.dumps(alerts).encode(), {"Authorization": f"Bearer {token}"},
-                 self.spec.get("ca"), self.spec.get("pin"), self.spec.get("proxy"))
+                 self.spec.get("ca"), self.spec.get("pin"), self.proxy)
         except Permanent:
             self.token = None   # un 401 por token caducado: el siguiente intento entra de nuevo
             raise

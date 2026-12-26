@@ -136,6 +136,12 @@ class TheArguments(_Seen):
             for _ in range(piprun.TRIES + 2):
                 self.assertFalse(piprun.start())
         self.assertEqual((len(asked), piprun.blind()), (piprun.TRIES, "BTF"))
+        for error, why in ((KeyError("task_struct"), "'task_struct'"), (AssertionError(), "AssertionError")):
+            piprun.reset()
+            with mock.patch.object(piprun.sys, "platform", "linux"), \
+                    mock.patch.object(piprun, "offsets", mock.Mock(side_effect=error)):
+                self.assertFalse(piprun.start())
+            self.assertEqual(piprun.blind(), why)
         closed = []
         piprun.reset()
         with mock.patch.object(piprun.sys, "platform", "linux"), mock.patch.object(piprun, "offsets", lambda: OFF), \
@@ -228,8 +234,11 @@ class WhatRan(_Seen):
             execfanwatch._note_shell(fd, 7)
         self.assertIn((7, exe), piprun._asked)
         with open(execwatch.__file__, encoding="utf-8", newline="\n") as f:
-            listen = f.read().split("def _listen(", 1)[1].split("\ndef ", 1)[0]
-        self.assertIn("piprun.on_exec(pid)", listen)
+            code = f.read()
+        body = {name: code.split(f"def {name}(", 1)[1].split("\ndef ", 1)[0] for name in ("_listen", "_on_exec", "_judge")}
+        self.assertIn("piprun.on_exec(pid)", body["_on_exec"])
+        for reader in ("_listen", "_judge"):             # lo que cuenta el núcleo y lo que se mira cuando no lo contó
+            self.assertIn("_on_exec(pid, root, enforce", body[reader], reader)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,28 @@
+#!/bin/sh
+set -e
+MARK=/run/arx/package-upgrade-active
+# Actualiza el slice. Si el guardián corría, preinst ya lo detuvo antes de reemplazar
+# el zipapp; aquí vuelve a arrancar con un único archive coherente.
+if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
+  arx service refresh-maintenance >/dev/null 2>&1 || true
+  if [ -f "$MARK" ]; then
+    # Si no arranca, la marca se queda: `dpkg --configure -a` (o la siguiente actualización) lo reintenta.
+    if ! systemctl start arx.service; then
+      echo "arx: arx.service did not start after the upgrade; fix it and run: dpkg --configure -a" >&2
+      exit 1
+    fi
+    rm -f "$MARK"
+  fi
+fi
+cat <<'MSG'
+
+Arx installed. To put it on guard:
+  sudo arx setup            # language, LLM model, authorization word, license
+  sudo arx recon            # map the server
+  sudo arx learn            # learn what is normal (repeat over a few days)
+  sudo arx learn --seal     # seal the baseline
+  sudo arx service install  # 24/7 defense in observe mode (systemd)
+  sudo arx notify test      # check that alerts reach you
+
+MSG
+exit 0
