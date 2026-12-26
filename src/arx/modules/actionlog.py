@@ -47,6 +47,7 @@ import hmac
 import collections
 import io
 import json
+import marshal
 import os
 import pwd
 import re
@@ -1108,9 +1109,18 @@ def load_state() -> dict:
     return st
 
 
+def _print_of(st: dict):
+    """What tells one state from another. Binary, without references: the text form of a whole state costs thirty times
+    more, and here it is only compared. What it cannot hold (it is not plain data) goes by the text."""
+    try:
+        return marshal.dumps(st, 2)
+    except ValueError:
+        return json.dumps(st, sort_keys=True, ensure_ascii=False, default=str)
+
+
 def _save_state(st: dict) -> None:
     """Written only when it changed (a sweep with nothing new writes nothing)."""
-    raw = json.dumps(st, sort_keys=True, ensure_ascii=False, default=str)
+    raw = _print_of(st)
     path = _state_path()
     if raw == _st_cache.get("raw") and _file_sig(path) == _st_cache["sig"] and _st_cache["sig"] is not None:
         return
@@ -1961,8 +1971,8 @@ def _from_files(st: dict, now: float, out: list, now_files: dict | None = None, 
         b = seen.get(path)
         group = (s or b or {}).get("g") or "?"
         if group in SKIP_GROUPS and init:
-            if s is not None:
-                seen[path] = {**_seen_of(s, path), "t": now}
+            if s is not None and (b is None or any(b.get(k) != s.get(k) for k in _SAME)):
+                seen[path] = {**_seen_of(s, path), "t": now}   # (igual que estaba: el estado no cambia por mirarlo)
             continue
         if b is not None and s is not None and all(b.get(k) == s.get(k) for k in _SAME):
             continue

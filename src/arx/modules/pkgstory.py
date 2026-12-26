@@ -15,6 +15,7 @@ Quitar un paquete es otro incidente, con lo que se fue con él: los ficheros vig
 cada uno mientras está) y sus puertos."""
 from __future__ import annotations
 
+import bisect
 import hashlib
 import os
 import re
@@ -87,16 +88,37 @@ def _load() -> dict:
 def clear() -> None:
     _state.clear()
     _state.update(data=None, said={})
+    _runs_mem.clear()
 
 
 # ── la instalación en curso ──────────────────────────────────────────────────
 def _runs(now: float, gone: bool) -> list[dict]:
-    """Las tandas recientes de acciones que ponen (o que quitan) paquetes, enteras: la clave de una no cambia mientras
+    """Las tandas recientes (_all_runs). El reparto de las acciones en tandas solo depende de lo que dicen los registros
+    de paquetes y de si hay un gestor en marcha: se hace una vez mientras sigan iguales."""
+    from arx.modules import pkgtx
+    wins, log = pkgtx.windows(), _apt_log()
+    kept = _runs_mem.get(gone)
+    if kept is not None and kept["wins"] is wins and (kept["log"] is log or not kept["log"] and not log) and \
+            (kept["open"] is None or kept["ended"] == pkgtx._end(kept["open"])):
+        runs = kept["runs"]
+    else:
+        opened = next((w for ws in wins.values() for w in ws if w["t1"] is None), None)
+        ended = None if opened is None else pkgtx._end(opened)
+        runs = _all_runs(wins, log, gone)
+        _runs_mem[gone] = {"wins": wins, "log": log, "open": opened, "ended": ended, "runs": runs}
+    return [dict(r) for r in runs if r["packages"] and (r["t1"] is None or now - r["t1"] < RUN_RECENT_S)]
+
+
+_runs_mem: dict = {}
+
+
+def _all_runs(wins: dict, log: list[dict], gone: bool) -> list[dict]:
+    """Las tandas de acciones que ponen (o que quitan) paquetes, enteras: la clave de una no cambia mientras
     se la mira. Otra persona, o un paquete que entre medias hizo el camino contrario, empieza otra tanda.
     `quiet`: desde cuándo no se sabe de ella; `later`: los que se volvieron a poner (o a quitar) después."""
     from arx.modules import pkgtx
     acts, other = [], {}
-    for name, ws in pkgtx.windows().items():
+    for name, ws in wins.items():
         for w in ws:
             begin = w["t1"] if "pid" in w else w["t0"]   # (en rpm la ventana empieza antes de la operación, por si acaso)
             if (w["kind"] in _GONE) == gone:
@@ -105,7 +127,8 @@ def _runs(now: float, gone: bool) -> list[dict]:
                 other.setdefault(name, []).append(begin)
     runs: list[dict] = []
     at: dict[str, float] = {}   # la última vez de cada paquete
-    log = None   # lo que anotó apt, leído una vez
+    starts = [e["start"] for e in log]
+    starts = starts if all(a <= b for a, b in zip(starts, starts[1:])) else None
     for begin, end, name, w in sorted(acts, key=lambda a: a[0]):
         puts = gone or w["kind"] in pkgtx._PUTS
         last = runs[-1] if runs else None
@@ -114,9 +137,7 @@ def _runs(now: float, gone: bool) -> list[dict]:
             continue
         # configurar o disparar algo de lo que se acaba de poner sigue siendo la misma instalación
         gap = RUN_GAP_S if puts else PORT_AFTER_S
-        if puts and log is None and "pid" not in w:
-            log = _apt_log()
-        who = _who(w, begin, log or []) if puts else None
+        who = _who(w, begin, log, starts) if puts else None
         if last is None or last["t1"] is not None and begin - last["t1"] > gap or \
                 puts and mine and any(at[name] < t <= begin for t in other.get(name, ())) or \
                 who is not None and last["who"] not in (None, who):
@@ -136,15 +157,19 @@ def _runs(now: float, gone: bool) -> list[dict]:
             # (una acción que se quedó a medias no cuenta como hecha y deshecha)
             if w["t1"] is not None and not w.get("cut") and any(t >= begin for t in other.get(name, ())):
                 last["later"].add(name)
-    return [r for r in runs if r["packages"] and (r["t1"] is None or now - r["t1"] < RUN_RECENT_S)]
+    return runs
 
 
-def _who(w: dict, at: float, log: list[dict]) -> str | None:
+def _who(w: dict, at: float, log: list[dict], starts: list[float] | None = None) -> str | None:
     """Quién pidió una acción: el usuario de la sesión (rpm) o el que anotó apt; "" si apt anotó que nadie con sudo, None
-    si no consta."""
+    si no consta. `starts`: los comienzos de `log`, si van en orden (se busca por la mitad)."""
     if "pid" in w:
         return str(w["auid"]) if w.get("auid") is not None else None
-    last = next((e for e in reversed(log) if e["start"] <= at), None)
+    if starts is not None:
+        i = bisect.bisect_right(starts, at)
+        last = log[i - 1] if i else None
+    else:
+        last = next((e for e in reversed(log) if e["start"] <= at), None)
     return last["by"] or "" if last and (last["end"] is None or at <= last["end"] + 2) else None
 
 

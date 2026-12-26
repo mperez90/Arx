@@ -1233,8 +1233,44 @@ def _raw_away() -> list[str]:
     if not ref:
         return []
     table = mount_table()
-    return [path for path, want in ref.items() if isinstance(want, dict) and
-            (not _same_place(_fs_id(path), want) or inner_foreign(path, table))]
+    away = []
+    for path, want in ref.items():
+        if not isinstance(want, dict):
+            continue
+        route = _route(path) if table is not None else None   # (después de la tabla: lo que cambie entre medias se ve luego)
+        seen = _in_place.get(path)
+        if route is not None and seen is not None and seen[0] is table and seen[1] is want and seen[2] == route:
+            continue
+        _in_place.pop(path, None)
+        if not _same_place(_fs_id(path), want) or inner_foreign(path, table):
+            away.append(path)
+        elif route is not None:
+            _in_place[path] = (table, want, route)
+    return away
+
+
+# lo que ya se juzgó «en su sitio»: por directorio, la tabla de montajes con la que se miró, lo que se recordaba de él y
+# los directorios por los que se llega. Con los tres iguales, la respuesta es la misma; con cualquiera distinto (o que no
+# se pueda leer) se juzga entero. «Fuera de su sitio» no se guarda nunca.
+_in_place: dict = {}
+
+
+def _route(path) -> tuple | None:
+    """Los directorios por los que se llega a `path`, de la raíz a él: (dispositivo, inodo) de cada uno. None si alguno
+    falta, es un enlace o no se puede mirar."""
+    p, out = os.path.normpath(os.path.abspath(str(path))), []
+    while True:
+        try:
+            st = os.lstat(p)
+        except (OSError, ValueError):
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        out.append((st.st_dev, st.st_ino))
+        parent = os.path.dirname(p)
+        if parent == p:
+            return tuple(out)
+        p = parent
 
 
 # lo montado dentro de un directorio de Arx que /etc/fstab declara ahí (fstab_matches: su origen y su tipo): es de este
