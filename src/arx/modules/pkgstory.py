@@ -310,9 +310,19 @@ def _port(target: dict, packages) -> tuple[str, dict]:
     return _worst(out), {"exes": sorted(exes), "units": sorted(units)}
 
 
+_INTERPRETER = re.compile(r"^(?:python|perl|ruby|php|node|java|lua|tclsh|wish|guile|gawk|mawk|busybox|(?:ba|da|z|k|mk|c|tc|fi)?sh)"
+                          r"[0-9.\-a-z]*$")
+
+
 def _harm(exe: str, f: dict) -> bool:
+    """Las señales de daño del programa. Los procesos que un servicio saca de sí mismo (los de postgres) no los lanzó
+    un servicio de red ajeno: se juzga al primero. En un intérprete, el mismo ejecutable no dice qué se ejecuta."""
     from arx.modules import provenance, response
-    return bool(provenance.harm_signals(exe, response._pids_for_exe(exe), f))
+    pids = response._pids_for_exe(exe)
+    if not _INTERPRETER.match(os.path.basename(exe)):
+        same = set(pids)
+        pids = [p for p in pids if provenance._ppid(p) not in same]
+    return bool(provenance.harm_signals(exe, pids, f))
 
 
 def _item(f: dict, run: dict, now: float, base: dict) -> tuple[str, dict]:

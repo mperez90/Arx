@@ -19,6 +19,9 @@ NEW = {"/etc/passwd": "redis:x:111:112::/var/lib/redis:/usr/sbin/nologin\n", "/e
        "/etc/shadow": "redis:!:1::::::\n", "/etc/gshadow": "redis:!::\n"}
 
 
+HARM = pkgstory._harm
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -410,6 +413,17 @@ class Story(World):
             self.assertEqual(self.sweep(f), [])
         self.assertEqual(self.accepted, [])   # es de otro paquete: no pasa a la base
 
+    def test_the_processes_a_service_starts_from_itself(self):
+        from arx.modules import provenance, response
+        judged = []
+        self.patch(response, "_pids_for_exe", lambda exe: [100, 101, 102])
+        self.patch(provenance, "_ppid", lambda p: {100: 1, 101: 100, 102: 77}[p])
+        self.patch(provenance, "harm_signals", lambda exe, pids, f: judged.append(pids) or [])
+        for exe, pids in (("/usr/lib/postgresql/16/bin/postgres", [100, 102]),     # el que lanzó otro se juzga
+                          ("/usr/bin/python3.12", [100, 101, 102]), ("/bin/bash", [100, 101, 102])):
+            HARM(exe, {})
+            self.assertEqual(judged.pop(), pids, exe)
+
     def test_the_account(self):
         self.windows, windows = {}, self.windows
         pkgaccounts.advance()
@@ -715,10 +729,10 @@ class AccountTool(Base):
     """Qué escrituras de las cuentas atribuye `pkgtx` al script de un paquete."""
 
     def judge(self, exe="/usr/sbin/useradd", files=("/etc/passwd", "/etc/passwd.12"), lineage=True, signed=True,
-              tool=True, **window):
+              tool=True, settling=False, **window):
         w = {"t0": 90.0, "t1": 110.0, "ver": "1", "kind": "configure", **window}
         checker = mock.Mock(**{"dpkg_ok.return_value": True, "tool.return_value": tool, "owner.return_value": None,
-                               "signed.return_value": signed})
+                               "signed.return_value": signed, "was_signed.return_value": signed, "settling.return_value": settling})
         sc = {"success": "yes", "exe": exe, "uid": "0", "euid": "0", "auid": "1000", "ses": "3", "pid": "77"}
         with mock.patch.object(pkgtx, "facts", lambda r: {"sc": sc, "paths": [], "at": 100.0}), \
                 mock.patch.object(pkgtx, "_files", lambda f: list(files)), \
@@ -759,6 +773,54 @@ class AccountTool(Base):
         with mock.patch.object(pkgseal, "load", lambda: {"pkgs": {"p:arm64": good}}), \
                 mock.patch.object(pkgseal, "bound", lambda s=None: "tampered"):
             self.assertFalse(pkgtx.Checker().was_signed("p", w))
+
+    def test_a_signature_apt_does_not_see_yet(self):
+        self.assertEqual(self.judge(signed=False, settling=True)[0], "pending")
+        self.assertEqual(self.judge(signed=False)[0], "unexplained")
+        self.assertEqual(self.judge(signed=False, settling=True, kind="purge")[0], "unexplained")
+        from arx.modules import pkgseal
+        w = {"t0": 90.0, "t1": 110.0, "ver": "1", "kind": "configure", "arch": "arm64"}
+        for name, now, listed, origin, over, want in (
+                ("recién puesto", 112.0, True, None, {}, True), ("pasó el rato", 141.0, True, None, {}, False),
+                ("nadie lo sirve", 112.0, False, None, {}, False), ("no se sabe", 112.0, None, None, {}, False),
+                ("no es el firmado", 112.0, True, "mismatch", {}, False), ("suelto", 112.0, True, "local", {}, False),
+                ("abierta", 112.0, True, None, {"t1": None}, False), ("sin arquitectura", 112.0, True, None, {"arch": ""}, False),
+                ("reloj atrás", 100.0, True, None, {}, False)):
+            with self.subTest(name), mock.patch.object(pkgtx.time, "time", lambda n=now: n), \
+                    mock.patch.object(pkgtx.pkgdb, "backend", lambda: "dpkg"), \
+                    mock.patch.object(pkgseal, "origin", lambda p, o=origin: o), \
+                    mock.patch.object(users, "_in_lists", lambda st, r=listed: r):
+                self.assertIs(pkgtx.Checker().settling("p", {**w, **over}), want)
+
+    def test_the_log_says_the_architecture(self):
+        ws = pkgtx._parse(["2026-12-26 16:00:00 startup packages configure",
+                           "2026-12-26 16:00:00 configure redis-tools:arm64 1 <none>"])
+        self.assertEqual(ws["redis-tools"][0]["arch"], "arm64")
+
+    def test_apt_while_dpkg_writes(self):
+        from arx.modules import pkgseal, provenance
+        table = ("p:\n  Installed: {i}\n  Candidate: 1\n  Version table:\n {m} 1 500\n"
+                 "        500 http://ports.ubuntu.com/ubuntu-ports noble/main arm64 Packages\n")
+        gone, here = table.format(i="(none)", m="   "), table.format(i="1", m="***")
+        local = here.replace("500 http://ports.ubuntu.com/ubuntu-ports noble/main arm64 Packages", "100 /var/lib/dpkg/status")
+        journal = os.path.join(self.tmp.name, "updates")
+        os.makedirs(journal)
+        with mock.patch.object(provenance, "DPKG_JOURNAL", journal), mock.patch.object(pkgseal, "origin", lambda p: None), \
+                mock.patch.object(provenance.pkgdb, "backend", lambda: "dpkg"), \
+                mock.patch.object(provenance.pkgdb, "NO_PROCESSES", False), \
+                mock.patch.object(provenance, "_from_the_start", lambda p: False), \
+                mock.patch.object(provenance, "_trusted_yes_urls", lambda: []), \
+                mock.patch.object(provenance, "_cached", lambda k, fn: fn()), \
+                mock.patch.object(provenance, "_q", lambda *a, **k: out):
+            out = gone
+            self.assertFalse(provenance.signed_origin("p", installed_only=True)[0])
+            Path(journal, "0001").write_text("")
+            with self.assertRaises(provenance.NoAnswer):
+                provenance.signed_origin("p", installed_only=True)
+            out = here
+            self.assertTrue(provenance.signed_origin("p", installed_only=True)[0])
+            out = local
+            self.assertFalse(provenance.signed_origin("p", installed_only=True)[0])
 
     def test_the_open_transaction_waits(self):
         self.assertNotIn(self.judge(t1=None)[0], ("explained", "unexplained"))

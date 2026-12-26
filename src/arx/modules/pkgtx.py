@@ -66,6 +66,7 @@ _UNSET = ("4294967295", "-1", "unset")
 
 # Cada acción de dpkg.log y la línea de estado que la termina (la de `upgrade` es la de la versión NUEVA: la vieja
 # también sale como «unpacked» a mitad de camino).
+SETTLE_S = 30.0            # lo que apt puede tardar en ver lo que dpkg acaba de instalar
 _TRIGGERS = ("triggers-awaited", "triggers-pending")   # su guion acabó; lo que falta son los disparadores de otro
 _ENDS = {"install": ("unpacked",), "upgrade": ("unpacked",), "configure": ("installed", *_TRIGGERS),
          "trigproc": ("installed", *_TRIGGERS), "remove": ("config-files", "not-installed"), "purge": ("not-installed",)}
@@ -215,7 +216,7 @@ def _parse(lines: list[str]) -> dict[str, list[dict]]:
             ver = parts[5] if puts else parts[4]
             out.setdefault(name, []).append({"t0": t, "t1": None, "ver": ver, "kind": kind,
                                              **({"old": parts[4]} if puts else {}),
-                                             **({"arch": parts[3].partition(":")[2]} if kind in _QUITS else {})})
+                                             **({"arch": parts[3].partition(":")[2]} if kind in ("configure", *_QUITS) else {})})
             left.append(out[name][-1])
         elif kind == "status" and len(parts) >= 6:
             t = at
@@ -673,6 +674,18 @@ class Checker:
         except Exception:  # noqa: BLE001 - sin saberlo, no se explica nada
             return False
 
+    def settling(self, pkg: str, window: dict) -> bool:
+        """apt aún no da por firmado un paquete recién configurado, y un repositorio firmado sirve justo esa versión: se
+        pregunta otra vez en el barrido siguiente, un rato como mucho. Lo que las listas no sirven no espera."""
+        if not window.get("arch") or window["t1"] is None or not 0 <= time.time() - window["t1"] < SETTLE_S:
+            return False
+        try:
+            from arx.modules import pkgseal, users
+            return pkgdb.backend() != "rpm" and pkgseal.origin(pkg) not in ("mismatch", "local") and users._in_lists(
+                {"name": pkg, "version": window["ver"], "arch": window["arch"]}) is True
+        except Exception:  # noqa: BLE001 - sin saberlo, no se espera
+            return False
+
     def tool(self, exe: str) -> bool:
         """¿Es `exe` un binario de un paquete firmado, sin alterar? (un hijo de un script de mantenimiento)"""
         if exe not in self._tool:
@@ -819,7 +832,9 @@ def _account_windows(lineage: dict, at: float, checker: Checker) -> tuple[dict, 
             return {}, False
         if w["t1"] is None:
             return {}, True
-        return ({name: w}, False) if _from_signed(name, w, checker) else ({}, False)
+        if _from_signed(name, w, checker):
+            return {name: w}, False
+        return {}, w["kind"] not in _QUITS and checker.settling(name, w)
     manager = lineage.get("manager")
     mine = {name: w for name, ws in windows().items() for w in ws
             if manager and w.get("pid") == int(manager) and w["t0"] <= at < w["t1"] + 1.0}
