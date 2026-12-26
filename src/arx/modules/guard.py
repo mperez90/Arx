@@ -177,6 +177,8 @@ def learning_keeps(finding: dict) -> bool:
         return True
     if kind == "kernel_module_new":   # fuera de árbol o sin firmar: un rootkit es exactamente esto
         return finding.get("sev") == "crit"
+    if finding.get("set") == "boot_content":   # 0.1.3 (A06): lo que arranca el servidor y nadie rehízo
+        return finding.get("sev") in ("crit", "high")
     if kind == "local_auth_failure":  # una cuenta fuera de sudoers intentando ser root
         return bool((finding.get("target") or {}).get("denied"))
     return False
@@ -1830,6 +1832,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     from arx.modules import pkgseal   # 0.1.2 · lim-confianza (L3-1, L3-4): manifiestos y llaves de los repositorios
     findings += _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), [])
+    from arx.modules import bootcheck   # 0.1.3 (A06): lo que arranca el servidor
+    findings += _quietly(lambda: bootcheck.findings(known=sets.get("boot_content") or ()), [])
     from arx.modules import trusttime   # L3-4: un reloj por detrás de una hora firmada ya vista
     findings += _quietly(trusttime.findings, [])
     from arx import relsig   # revisión A5: las llaves del mantenedor, fijadas; cambiadas sin rotación firmada
@@ -3756,6 +3760,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 from arx.modules import pkgseal
                 if _quietly(pkgseal.due, False):
                     _spawn(pkgseal.update_safely, "arx-pkgseal")
+                from arx.modules import bootcheck   # 0.1.3 (A06): lo que arranca el servidor, tras cada cambio
+                if _quietly(bootcheck.due, False):
+                    _spawn(bootcheck.update_safely, "arx-bootcheck", _wakeup)
                 from arx.modules import extanchor   # L3-2: la pública del sello del registro, fuera desde el minuto 1
                 if _quietly(lambda: extanchor.due(cfg_now), False):
                     _spawn(extanchor.publish_safely, "arx-extanchor")

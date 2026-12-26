@@ -73,6 +73,9 @@ def _in_arx_service() -> bool:
     return False
 
 
+_own_lock = threading.Lock()
+
+
 def _is_heavy(argv: list[str]) -> bool:
     return bool(argv) and os.path.basename(str(argv[0])) in _HEAVY
 
@@ -300,12 +303,13 @@ def _launcher_env() -> dict:
     return {k: v for k, v in os.environ.items() if k not in _NOTIFY_KEYS}
 
 
-def Popen(argv: list[str], cwd: str | None = None, env: dict | None = None,
+def Popen(argv: list[str], cwd: str | None = None, env: dict | None = None, heavy: bool = False,
           **kwargs) -> MaintenanceProcess:
-    """Popen sin shell; en el daemon, el argv pesado va detrás de systemd-run."""
+    """Popen sin shell; en el daemon, el argv pesado va detrás de systemd-run. `heavy`: un trabajo largo del propio Arx,
+    con el mismo aislamiento y su propio turno."""
     if kwargs.get("shell"):
         raise ValueError("maintenance helpers never use a shell")
-    isolated = _in_arx_service() and _is_heavy(argv)
+    isolated = _in_arx_service() and (heavy or _is_heavy(argv))
     # el programa, por su ruta en SYSTEM_PATH y con el entorno mínimo (runcmd.prepare): también tras systemd-run, que
     # buscaría un nombre suelto en su propio PATH
     from arx import runcmd
@@ -316,7 +320,7 @@ def Popen(argv: list[str], cwd: str | None = None, env: dict | None = None,
         launch, scope = list(argv), None
         if exe is not None:
             kwargs["executable"] = exe
-    lock = _slot(argv)
+    lock = _own_lock if heavy else _slot(argv)
     if isolated:
         if not lock.acquire(timeout=LOCK_WAIT_S):
             raise SlotBusy("another APT/dpkg helper still owns the maintenance slot")
@@ -349,7 +353,8 @@ def _tell(raw: subprocess.Popen, scope: str) -> None:
 
 def run(argv: list[str], input=None, capture_output: bool = False,
         timeout: float | None = None, check: bool = False,
-        cwd: str | None = None, env: dict | None = None, **kwargs) -> subprocess.CompletedProcess:
+        cwd: str | None = None, env: dict | None = None, heavy: bool = False,
+        **kwargs) -> subprocess.CompletedProcess:
     """CompletedProcess con el argv original y timeout que detiene también el scope. R6 (revisión de detección): en
     modo texto, la salida se lee en bytes y se decodifica sin convertir un «\r» suelto en «\n» (como runcmd)."""
     text = runcmd._text_mode(kwargs)
@@ -360,7 +365,7 @@ def run(argv: list[str], input=None, capture_output: bool = False,
         kwargs.setdefault("stderr", subprocess.PIPE)
     if input is not None:
         kwargs.setdefault("stdin", subprocess.PIPE)
-    proc = Popen(argv, cwd=cwd, env=env, **kwargs)
+    proc = Popen(argv, cwd=cwd, env=env, **({"heavy": True} if heavy else {}), **kwargs)
     try:
         stdout, stderr = proc.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired:

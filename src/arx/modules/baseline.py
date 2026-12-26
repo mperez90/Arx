@@ -978,7 +978,7 @@ def accept(key: str, item: str) -> bool:
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
                    "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
-                   "service_logins", "pkg_trust", "kernel_exempt", "suid_pairs", "root_unexplained", "secret_readers",
+                   "service_logins", "pkg_trust", "boot_content", "kernel_exempt", "suid_pairs", "root_unexplained", "secret_readers",
                    "python_modules", "process_code", "auth_libraries", "ca_roots", "local_network", *GROUPED_SETS,
                    *COB_RED_SETS) and b:
             b.setdefault("sets", {}).setdefault(key, {})

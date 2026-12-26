@@ -170,6 +170,8 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "exfiltration": ("T1041",),
     "kernel_module_new": ("T1547.006",),
     "kernel_module_request": ("T1068",),
+    "boot_content_foreign": ("T1542",), "boot_content_new": ("T1542",), "boot_unreadable": ("T1542",),   # 0.1.3 (A06)
+    "boot_seal_tampered": ("T1685",),
     "kernel_module_hidden": ("T1014", "T1547.006"),
     "rootkit_taint": ("T1014", "T1547.006"),
     "rootkit_hook": ("T1014",),
