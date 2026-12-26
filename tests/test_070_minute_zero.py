@@ -52,7 +52,7 @@ class WhatActsWithoutEnforce(unittest.TestCase):
         self.assertFalse(response.unequivocal(f))
 
 
-class WhatIsSaidWhileLearning(unittest.TestCase):
+class WhatIsSaidWhileLearning(Isolated):   # un barrido lee el estado: el suyo, no el que dejó otra prueba
     def test_attacks_are_said_and_novelties_are_learned(self):
         keep = [{"kind": "auth_bruteforce", "sev": "high"}, {"kind": "log_tamper", "sev": "high"},
                 {"kind": "kernel_module_hidden", "sev": "crit"}, {"kind": "kernel_module_new", "sev": "crit"},
