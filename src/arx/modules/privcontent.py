@@ -217,6 +217,10 @@ _failed: collections.OrderedDict = collections.OrderedDict()   # versiones de fi
 FAILED_MAX = 1024
 _DISK_ERROR = re.compile(r"(?i)\b(?:I/O|writeback|offline|timeout|medium|target|allocation|nexus|protection) error\b"
                          r"|\berrs: wr |\blost (?:a?sync )?page write|\bI/O failure\b")
+# lo que falla sin que se pierda nada escrito: leer, y pedirle al disco que olvide o ponga a cero (muchos discos virtuales
+# no lo admiten). btrfs repite sus cuentas en cada montaje, también a cero
+_NOT_A_WRITE = re.compile(r"(?i)\bop 0x[0-9a-f]+:\((?!(?:WRITE|FLUSH|ZONE_APPEND)\))|\bpage read\b"
+                          r"|\berrs: wr 0, rd \d+, flush 0\b")
 _kmsg_lock = threading.Lock()
 _kmsg: dict = {"fd": None, "bad": set()}
 
@@ -252,7 +256,7 @@ def _bad_devices() -> set:
                 text = text.partition("\n")[0]
                 # lo que escribe un programa en ese registro lleva otro origen (8 en adelante)
                 if head.partition(",")[0].isdigit() and int(head.partition(",")[0]) < 8 and _DISK_ERROR.search(text) \
-                        and len(_kmsg["bad"]) < 8192:
+                        and not _NOT_A_WRITE.search(text) and len(_kmsg["bad"]) < 8192:
                     _kmsg["bad"].update(re.findall(r"[\w!-]+", text))
         except OSError:   # sin ese registro, lo que digan el fichero y fsync
             pass

@@ -193,6 +193,7 @@ def from_disk(fd: int, size: int) -> bytes | None:
 
 def _disk(fd: int, size: int, sink) -> bool:
     def one(data) -> None:
+        _beat()   # cada trozo que llega es avanzar: un disco lento no es uno que no contesta
         _aside()
         sink(data)
     _beat()
@@ -877,12 +878,14 @@ def _elf(path: str, stamp) -> tuple[str | None, list[str], list[str]] | None:
         return hit[1]
     fd = _open({"path": path})
     if fd is None:
+        _mine.unread = True
         return None
     try:
         out = elf_needs(lambda at, n: os.pread(fd, n, at))
     except (ValueError, struct.error, OverflowError):
         out = None
     except OSError:
+        _mine.unread = True
         return None
     finally:
         os.close(fd)
@@ -910,6 +913,7 @@ def needs(*paths: str) -> list[str]:
         if hit is not None and None not in mark and hit[0] == mark:
             return hit[1]
     found, tried = {}, set()
+    _mine.unread = False
     while todo and len(found) < FILES_MAX:
         cur, stamp = todo.pop()
         elf = _elf(cur, stamp)
@@ -929,7 +933,7 @@ def needs(*paths: str) -> list[str]:
                 if there is not None and there[0] not in found:
                     found[there[0]] = True
                     todo.append((there[0], statsig.stamp(there[1])))
-    if mark is not None:
+    if mark is not None and not _mine.unread:   # con algo sin leer puede faltar alguna: no se guarda
         _programs[paths[0]] = mark, list(found)
         while len(_programs) > 1024:
             _programs.pop(next(iter(_programs)))
@@ -957,7 +961,7 @@ def _say_dirs() -> list[str]:
 
 def loaded(pid: int) -> dict[str, dict]:
     """Lo que ese proceso tiene cargado como código, de sus ficheros: {quién es: {path, kind, via, pids, round}}."""
-    from arx.modules import fusefence, memint, proctable
+    from arx.modules import containers, fusefence, memint, proctable
     out: dict[str, dict] = {}
     if _blocked(f"pid:{pid}"):
         return out
@@ -970,6 +974,7 @@ def loaded(pid: int) -> dict[str, dict]:
         return out
     exe = proctable.exe_link(pid)
     other = (root.st_dev, root.st_ino) != (host.st_dev, host.st_ino)
+    layered = other and bool(containers._root_overlay(pid))
     for m in maps:
         if m.key is None or "x" not in m.perms or not m.path.startswith("/"):
             continue
@@ -982,9 +987,11 @@ def loaded(pid: int) -> dict[str, dict]:
             if key in out or _blocked(f"pid:{pid}", dev=dev):
                 continue
             _beat(f"pid:{pid}", dev=dev)
-            try:   # el mismo fichero de la misma imagen tiene en cada contenedor otro dispositivo: se lee una vez
+            try:   # en overlay, el mismo fichero de la imagen tiene en cada contenedor otro dispositivo y una sola
+                # caché: se lee una vez. Donde cada contenedor tiene su copia (btrfs, devicemapper), cada una la suya
                 st = fusefence.proc_stat(f"/proc/{pid}/map_files/{via[1]}")
-                key, size = f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}|{path}", st.st_size
+                key = f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}|{path}"
+                key, size = key if layered else f"{st.st_dev}:{key}", st.st_size
             except OSError:
                 size = 0
             out.setdefault(key, {"path": path, "kind": LIBRARY, "via": via, "dev": dev, "pids": {pid}, "round": turn,
@@ -1062,6 +1069,9 @@ def _starts(path: str, magic: bytes) -> bool:
 
 def _units_changed() -> bool:
     """¿Hay una unidad o una tarea nueva o distinta desde la última lista?"""
+    if _blocked("units"):
+        return False
+    _beat("units")
     return any(_ctime(p) != at for p, at in _state["said"].items())
 
 
@@ -1438,11 +1448,15 @@ def status() -> dict:
         def oldest(slow: bool) -> float:
             return round(max((now - f["at"] for f in _files.values() if f["at"] is not None
                               and (f["round"] > ROUND_S) is slow), default=0.0), 1)
+        t, at = _worker["thread"], _step["at"]
         return {**{k: _state.get(k) for k in ("sweeps", "bytes", "last_bytes", "checks", "ok", "memory", "package", "disk",
                                               "wait", "unread", "silent", "cleaned", "late", "last_ms", "cpu_ms", "omitted",
                                               "replaced")},
                 "pending": sum("again" in f for f in _files.values()) + len(_state["pending_accounts"]),
                 "waiting_for": sorted({t["point"] or t["name"] or "?" for t in _trapped if t["thread"].is_alive()}),
+                # con todos los huecos ocupados no hay otro hilo que siga: hasta que conteste algo, no se comprueba nada
+                "stalled": t is not None and t.is_alive() and at is not None and now - at > _step["limit"]
+                and sum(x["thread"].is_alive() for x in _trapped) >= TRAPPED_MAX,
                 "accounts": len(_state["account_paths"]), "files": len(_files),
                 "size": sum(f["size"] for f in _files.values()), "unseen": sum(a is None for a in ages),
                 "oldest_s": oldest(False), "oldest_program_s": oldest(True)}

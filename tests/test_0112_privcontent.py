@@ -290,6 +290,24 @@ class DiskErrors(Base):
             bad = pc._bad_devices()
         self.assertEqual(bad & {"dm-3", "sdb", "sdc", "sdd"}, {"dm-3", "sdb"})
 
+    def test_only_a_write_that_failed_counts_against_a_disk(self):
+        def named(row):
+            with mock.patch.dict(pc._kmsg, fd=99, bad=set()), \
+                    mock.patch.object(pc.os, "read", side_effect=[row.encode(), BlockingIOError(errno.EAGAIN, "x")]):
+                return "sda" in pc._bad_devices()
+        for text in ("critical target error, dev sda, sector 9 op 0x9:(WRITE_ZEROES) flags 0x0 phys_seg 0 prio class 0",
+                     "critical target error, dev sda, sector 9 op 0x3:(DISCARD) flags 0x800 phys_seg 1 prio class 0",
+                     "I/O error, dev sda, sector 9 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 0",
+                     "Buffer I/O error on dev sda, logical block 7, async page read",
+                     "BTRFS info (device sda): bdev /dev/sda errs: wr 0, rd 4, flush 0, corrupt 1, gen 0"):
+            self.assertFalse(named(f"3,1,1,-;{text}\n"), text)
+        for text in ("I/O error, dev sda, sector 9 op 0x1:(WRITE) flags 0x0",
+                     "critical medium error, dev sda, sector 9 op 0x2:(FLUSH) flags 0x0",
+                     "blk_update_request: I/O error, dev sda, sector 9",
+                     "BTRFS error (device sda): bdev /dev/sda errs: wr 2, rd 0, flush 0, corrupt 0, gen 0",
+                     "BTRFS error (device sda): bdev /dev/sda errs: wr 0, rd 0, flush 1, corrupt 0, gen 0"):
+            self.assertTrue(named(f"3,1,1,-;{text}\n"), text)
+
 
 class Runs(Base):
     def test_runs_waiting_for_the_same_file_share_the_next_digest(self):

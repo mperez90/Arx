@@ -448,6 +448,36 @@ class OwnThread(Base):
             self.assertFalse(first.is_alive(), "el que esperaba, al volver, termina")
             self.assertEqual(kc.status()["waiting_for"], [])
 
+    def test_a_slow_disk_that_keeps_answering_is_waited_for(self):
+        path = self.file("passwd", PASSWD)
+
+        def slow(fd, size, sink):
+            for at in range(0, size, 8):
+                time.sleep(0.05)
+                sink(memoryview(os.pread(fd, 8, at)))
+            return True
+        with mock.patch.object(pc, "disk_read", slow), mock.patch.object(kc, "account_paths", lambda: [path]):
+            kc._when["accounts"] = True
+            self.wake()
+            self.addCleanup(self.stop_thread)
+            until = time.monotonic() + 10
+            while not kc._state["ok"] and time.monotonic() < until:
+                time.sleep(0.1)
+                self.wake()
+        self.assertEqual((kc._state["ok"], kc._state["replaced"]), (1, 0))
+
+    def test_it_says_that_nothing_goes_on(self):
+        alive, done = mock.Mock(**{"is_alive.return_value": True}), mock.Mock(**{"is_alive.return_value": False})
+        with mock.patch.dict(kc._worker, thread=alive), \
+                mock.patch.dict(kc._step, name="x", at=time.monotonic() - 5):
+            for held, want in (([alive] * kc.TRAPPED_MAX, True), ([alive, done] * 2, False)):
+                kc._trapped[:] = [{"thread": t, "name": "x", "dev": None, "point": None} for t in held]
+                self.assertIs(kc.status()["stalled"], want)
+            kc._trapped[:] = [{"thread": alive, "name": "x", "dev": None, "point": None}] * kc.TRAPPED_MAX
+            kc._step["at"] = None
+            self.assertIs(kc.status()["stalled"], False)
+        kc._trapped.clear()
+
     def test_a_slow_answer_about_packages_is_not_waited_for_again(self):
         path = self.file("libx.so", b"x" * 100)
         clock = [0.0]
@@ -464,6 +494,14 @@ class OwnThread(Base):
             self.look(path, kc.LIBRARY)
             self.assertEqual(asked.call_count, 2)
         self.assertEqual(self.pushed, [])
+
+
+class UnitsAside(Base):
+    def test_a_unit_that_does_not_answer_is_left_aside(self):
+        kc._state["said"] = {"/etc/systemd/system/x.service": 1}
+        self.assertTrue(kc._units_changed())
+        kc._trapped[:] = [{"thread": threading.current_thread(), "name": "units", "dev": None, "point": None}]
+        self.assertFalse(kc._units_changed())
 
 
 class TheList(Base):
@@ -616,6 +654,30 @@ class WhatItReads(Base):
             self.assertEqual(sorted(kc.needs(os.path.join(d, "prog"))), sorted(map(os.path.realpath, (liba, libb, mine))))
             self.assertEqual(kc.needs(self.file("texto", b"#!/bin/sh\n")), [])
         self.assertTrue(prog)
+
+    def test_what_could_not_be_opened_is_asked_again(self):
+        liba = self.file("liba.so", elf())
+        prog = os.path.realpath(self.file("prog", elf(["liba.so"])))
+        table = self.file("ld.so.cache", cache_file([("liba.so", liba)]))
+        real = kc._open
+        with mock.patch.object(kc, "LD_CACHE", table):
+            with mock.patch.object(kc, "_open", lambda i: None if i["path"] == prog else real(i)):
+                self.assertEqual(kc.needs(prog), [])
+            self.assertEqual(kc.needs(prog), [os.path.realpath(liba)])
+
+    def test_a_copy_per_container_is_not_the_same_file(self):
+        def keys(over):
+            out = set()
+            for dev in (7, 8):
+                m = mock.Mock(key=(dev, 5), perms="r-xp", path="/usr/lib/l.so", lo=1, hi=2)
+                there = mock.Mock(st_dev=dev, st_ino=5, st_size=9, st_mtime_ns=1, st_ctime_ns=1)
+                with mock.patch("arx.modules.memint.mappings", lambda pid, m=m: [m]), \
+                        mock.patch("arx.modules.proctable.exe_link", lambda pid: "/usr/bin/x"), \
+                        mock.patch("arx.modules.fusefence.proc_stat", lambda p, there=there: there), \
+                        mock.patch("arx.modules.containers._root_overlay", lambda pid: over):
+                    out |= set(kc.loaded(dev))
+            return out
+        self.assertEqual((len(keys({"upperdir": "/u"})), len(keys({}))), (1, 2))
 
     def test_what_several_need_is_read_once_and_an_update_again(self):
         libb = self.file("libb.so", elf())
