@@ -401,6 +401,18 @@ class Program(unittest.TestCase):
         self.assertEqual((len(remoteaccess._jobs), remoteaccess._state["reading"]), (0, False))
         self.assertIs(self.ask(), remoteaccess.LATER)
 
+    def test_a_turn_that_fails_is_taken_again(self):
+        turn, fails = remoteaccess._next, iter([MemoryError()])
+
+        def one():
+            for e in fails:
+                raise e
+            return turn()
+        self.ask()
+        with mock.patch.object(remoteaccess, "_next", one), mock.patch.object(remoteaccess, "TURN_S", 0.01):
+            remoteaccess._work()
+        self.assertEqual((self.ask(), remoteaccess._state["reading"]), (("bore", True), False))
+
     def test_without_room_for_a_thread(self):
         with mock.patch.object(remoteaccess, "_start", side_effect=RuntimeError):
             self.assertIs(self.ask(), remoteaccess.LATER)

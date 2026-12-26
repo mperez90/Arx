@@ -333,21 +333,33 @@ def _work() -> None:
     """Lee lo que esté pedido, por turnos, y termina."""
     from arx.modules import vitals
     while True:
-        with _lock:
-            file, job = next(iter(_jobs.items()), (None, None))
-            if job is None:
-                _state["reading"] = False
-                return
         try:
-            done = _turn(file, job)
-        except Exception as e:  # noqa: BLE001 - uno que no se deja leer no deja sin leer a los demás
-            vitals.swallowed("remoteaccess.read", e)
-            done = True
-        with _lock:
-            if _jobs.get(file) is job:
-                _jobs.move_to_end(file)
-                if done:
-                    del _jobs[file]
+            if not _next():
+                return
+        except Exception as e:  # noqa: BLE001 - lo pedido sigue apuntado: se vuelve a él
+            vitals.swallowed("remoteaccess.work", e)
+            time.sleep(TURN_S)
+
+
+def _next() -> bool:
+    """El turno del primero que espera. ¿Había alguno? Sin ninguno, el hilo se da por terminado con el candado tomado."""
+    from arx.modules import vitals
+    with _lock:
+        file, job = next(iter(_jobs.items()), (None, None))
+        if job is None:
+            _state["reading"] = False
+            return False
+    try:
+        done = _turn(file, job)
+    except Exception as e:  # noqa: BLE001 - uno que no se deja leer no deja sin leer a los demás
+        vitals.swallowed("remoteaccess.read", e)
+        done = True
+    with _lock:
+        if _jobs.get(file) is job:
+            _jobs.move_to_end(file)
+            if done:
+                del _jobs[file]
+    return True
 
 
 def _turn(file: tuple, job: dict) -> bool:
