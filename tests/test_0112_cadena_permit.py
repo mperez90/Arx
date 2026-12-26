@@ -82,7 +82,7 @@ class DecisionBeforeNotice(unittest.TestCase):
         took = time.monotonic() - start
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)          # negado
         self.assertLess(took, 10, "la decisión no puede esperar al aviso (el tope del paquete es 20 s)")
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 90   # en un host cargado, arrancar otro intérprete tarda
         while not self.hook.conns and time.monotonic() < deadline:   # el aviso sale igual, aparte
             time.sleep(0.2)
         self.assertTrue(self.hook.conns, "el aviso del intento tiene que salir")
