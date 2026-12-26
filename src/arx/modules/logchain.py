@@ -2029,11 +2029,30 @@ def _mac_ok_now(obj: dict) -> bool:
     return hmac.compare_digest(str(chain.get("mac") or ""), mac_of(k[1], obj))
 
 
-def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024) -> list[dict]:
+def _resume(files: list[Path], upto: dict) -> tuple[int, int]:
+    """(fichero, posición) por donde sigue `records` con lo que apuntó la vez anterior: el mismo fichero (también si se
+    apartó con otro nombre) con la misma última línea en su sitio. (0, 0): desde el principio."""
+    for i, f in enumerate(files):
+        try:
+            with open(f, "rb") as fh:
+                if os.fstat(fh.fileno()).st_ino != upto.get("ino"):
+                    continue
+                fh.seek(upto["at"])
+                if hashlib.sha256(fh.read(upto["off"] - upto["at"])).hexdigest() == upto["line"]:
+                    return i, upto["off"]
+        except (OSError, KeyError):
+            continue
+    return 0, 0
+
+
+def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024, upto: dict | None = None) -> list[dict]:
     """Revisión de L3 (R1): TODAS las líneas selladas de esos tipos, en orden (apartados y actual), de las que siguen la
     cadena: cada una enlaza con la anterior (`prev`) salvo donde la compactación quitó líneas (salta el seq) y, en la
     época de la llave de ahora, con su sello comprobado. Para anclas que no pueden ser «la última línea»: quien las usa
-    decide con todas (la primera fijación, cada rotación firmada, el máximo de las horas)."""
+    decide con todas (la primera fijación, cada rotación firmada, el máximo de las horas).
+
+    `upto`: un dict de quien pregunta a menudo, vacío la primera vez. Aquí se apunta hasta dónde se leyó, y la siguiente
+    llamada con él solo da lo añadido desde entonces."""
     path = Path(path)
     out: list[dict] = []
     needles = [json.dumps(k).encode() for k in kinds]
@@ -2046,13 +2065,26 @@ def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024) -> list
         gate_ep = None
     prev_seq, prev_head = None, None
     scanned = 0
-    for f in [*rotated_files(path), path]:
+    current = _ino(path)
+    files, first, start = [*rotated_files(path), path], 0, 0
+    if upto:
+        first, start = _resume(files, upto)
+        if start:
+            prev_seq, prev_head = upto["seq"], upto["head"]
+    mark: dict = {}               # hasta la última línea acabada, y con qué seguiría la cadena
+    for f in files[first:]:
         try:
-            for _n, raw in lines_of(f):
+            for ino, at, off, line in _lines_at(f, start):
+                raw = line.rstrip(b"\n")
                 scanned += len(raw) + 1
                 if scanned > max_bytes * 4:
-                    return out
+                    break
                 obj = parse(raw)
+                if upto is not None and line.endswith(b"\n"):
+                    c = (obj or {}).get(FIELD) if isinstance(obj, dict) else None
+                    tied = isinstance(c, dict) and isinstance(c.get("seq"), int)
+                    mark = {"ino": ino, "at": at, "off": off, "line": hashlib.sha256(line).hexdigest(),
+                            "seq": c["seq"] if tied else prev_seq, "head": head_of(obj) if tied else prev_head}
                 chain = (obj or {}).get(FIELD) if isinstance(obj, dict) else None
                 if not isinstance(chain, dict) or not isinstance(chain.get("seq"), int):
                     continue
@@ -2070,12 +2102,41 @@ def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024) -> list
                     ask.append(obj)
                 out.append(obj)
         except OSError:
+            current = -1          # uno sin leer: la siguiente, desde el principio
             continue
+        finally:
+            start = 0
+        if scanned > max_bytes * 4:
+            break
     if ask:
         from arx.modules import gatesign
         bad = {id(o) for o, ok in zip(ask, gatesign.lc_check(ask)) if ok is False}
         out = [o for o in out if id(o) not in bad]
+    if upto is not None:
+        # apartado mientras se leía: entre los apartados y el actual pudo quedar uno sin leer; la siguiente, entera
+        if current != _ino(path):
+            upto.clear()
+        elif mark:
+            upto.clear()
+            upto.update(mark)
     return out
+
+
+def _ino(path: Path) -> int | None:
+    try:
+        return os.stat(path).st_ino
+    except OSError:
+        return None
+
+
+def _lines_at(path: Path, start: int = 0):
+    """(inodo, dónde empieza, dónde acaba, la línea con su fin) desde `start`, sin cargar el fichero entero."""
+    with open(path, "rb") as f:
+        ino, at = os.fstat(f.fileno()).st_ino, start
+        f.seek(start)
+        for line in f:
+            yield ino, at, at + len(line), line
+            at += len(line)
 
 
 def last_record(path: Path, kind: str, max_bytes: int = 64 * 1024 * 1024) -> dict | None:

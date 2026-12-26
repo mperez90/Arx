@@ -267,29 +267,28 @@ def governed() -> bool:
     return accounts.governed() or _sealed_traces()
 
 
-_traces: dict = {}      # (dónde, tamaño y hora de lo que se mira) → si hay huellas: quien pregunta cada segundo no relee
+_traces: dict = {}      # del registro sellado: hasta dónde se leyó y si ya salió un evento de cuentas (quien pregunta cada
+#                         segundo solo lee lo añadido, y lo que ya dijo que sí no se vuelve a leer)
 
 
 def _sealed_traces() -> bool:
     """¿Dice el estado del gate (su foto, la configuración que tenía por buena) o el registro sellado que aquí hubo
     cuentas? Sin poder leer el registro no se da por que sí: un Arx roto en un servidor sin cuentas se tiene que poder
     quitar. Un borrado de Arx a medias ya comprobó su permiso al empezar (uninstall._permit)."""
-    from arx import accounts, config
-    from arx.modules import response, uninstall
+    from arx import accounts
+    from arx.modules import logchain, response, uninstall, vitals
     if uninstall._unfinished_by() is not None:
         return False
-    key: list = []
-    for p in (str(config.state_dir() / accounts.GATE_STATE), str(response._incidents_path())):
-        try:
-            st = os.stat(p)
-            key.append((p, st.st_ino, st.st_size, st.st_mtime_ns))
-        except OSError:
-            key.append((p,))
-    if tuple(key) not in _traces:
-        found = accounts.governed_traces(scope="accounts")
+    path = response._incidents_path()
+    if _traces.get("path") != str(path):
         _traces.clear()
-        _traces[tuple(key)] = any(t in accounts.ACCOUNT_TRACES for t in found)
-    return _traces[tuple(key)]
+        _traces.update(path=str(path), upto={}, yes=False)
+    if not _traces["yes"]:
+        try:
+            _traces["yes"] = bool(logchain.records(path, accounts.LOG_ACCOUNT_KINDS, upto=_traces["upto"]))
+        except Exception as e:  # noqa: BLE001 - ver arriba
+            vitals.swallowed("upgrade_permit._sealed_traces", e)
+    return _traces["yes"] or any(t in accounts.ACCOUNT_TRACES for t in accounts.governed_traces(scope="state"))
 
 
 def permitted(what: str, to: str | None = None, now: float | None = None, ask=None) -> dict | None:
@@ -507,12 +506,28 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
         _record("upgrade_refused", "high", detail, what=what, to=to)
         _say("🚨 Arx: " + detail + ".", background)
     from arx import accounts
-    if accounts.gate_silent() or not accounts.governed():
+    silent = accounts.gate_silent() or not accounts.governed()
+    if silent and _gate_without_accounts(what, to, ask):
+        if accounts.exist():
+            return False, tr("arx: {d}. Arx's gate answers, but it has not taken this server's accounts, and without them "
+                             "nobody gives a permit: start it again (sudo systemctl restart arx-gate) and ask for the "
+                             "permit again", d=detail)
+        return False, tr("arx: {d}. Arx's gate answers, but it has no accounts and this server had them, and without them "
+                         "nobody gives a permit. Get them back with  sudo arx setup  (it asks for the 12 words of the "
+                         "superadmin, or says how to start over) and ask for the permit again", d=detail)
+    if silent:
         return False, tr("arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it "
                          "({cmd}) and ask for the permit again", d=detail, cmd=accounts.gate_fix())
     how = "--remove" if what == "remove" else f"--to {to}"
     return False, tr("arx: {d}. An account with «configure» allows it for 15 min:  sudo arx authorize-upgrade {how}",
                      d=detail, how=how)
+
+
+def _gate_without_accounts(what: str, to: str | None, ask=None) -> bool:
+    """¿Contesta el gate, y lo que dice es que no tiene cuentas? (no es que calle: arrancarlo no lo arregla)"""
+    from arx.modules import selfprotect
+    r = (ask or selfprotect.ask_relaying)({"op": "permit_check", "what": what, "to": to})
+    return isinstance(r, dict) and r.get("accounts") is False
 
 
 def _record(kind: str, sev: str, detail: str, **extra) -> None:

@@ -8612,6 +8612,16 @@ ES = {
         'puede que alguien lo parara, o que dejara de contestar. Arreglo:  {cmd}  (mientras, lo que afloja se niega)',
     "arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it ({cmd}) and ask for the permit again":
         'arx: {d}. El gate de Arx no contesta, y es él quien guarda los permisos: arréglalo ({cmd}) y vuelve a pedir el permiso',
+    "arx: {d}. Arx's gate answers, but it has not taken this server's accounts, and without them nobody gives a permit: "
+    "start it again (sudo systemctl restart arx-gate) and ask for the permit again":
+        "arx: {d}. El gate de Arx contesta, pero no ha tomado las cuentas de este servidor, y sin ellas nadie da un "
+        "permiso: vuelve a arrancarlo (sudo systemctl restart arx-gate) y pide otra vez el permiso",
+    "arx: {d}. Arx's gate answers, but it has no accounts and this server had them, and without them nobody gives a "
+    "permit. Get them back with  sudo arx setup  (it asks for the 12 words of the superadmin, or says how to start over) "
+    "and ask for the permit again":
+        "arx: {d}. El gate de Arx contesta, pero no tiene cuentas y este servidor las tuvo, y sin ellas nadie da un "
+        "permiso. Recupéralas con  sudo arx setup  (pide las 12 palabras del superadmin, o dice cómo empezar de nuevo) y "
+        "pide otra vez el permiso",
     "Arx's gate is not answering: the maintenance pause it has not seen is ignored until it is back ({cmd})":
         'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva ({cmd})',
     "Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} (pids {pids})":

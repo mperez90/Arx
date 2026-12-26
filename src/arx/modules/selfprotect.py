@@ -21113,18 +21113,25 @@ def _drop_left_over() -> None:
 
 def dropin_after_install() -> None:
     """Al acabar una instalación, con el gate ya en marcha: los drop-ins que ella puso sin poder preguntarle se quitan si una
-    cuenta tiene apagada la autoprotección, sin esperar al guardián. Si el gate aún no lo sabe, se le da SETTLE_TRIES × SETTLE_S."""
+    cuenta tiene apagada la autoprotección, sin esperar al guardián. Si el gate aún no lo sabe, se le vuelve a preguntar
+    SETTLE_TRIES veces, y entre todas SETTLE_TOTAL_S como mucho: la instalación no espera más a un gate que no contesta
+    (el guardián lo hace en su primer barrido)."""
     if not any(os.path.lexists(p) for p in dropins()):
         return
+    until = time.monotonic() + SETTLE_TOTAL_S
     for n in range(SETTLE_TRIES):
-        st = ask_gate({"op": "status"})
+        if n:
+            time.sleep(SETTLE_S)
+        left = until - time.monotonic()
+        if left <= 0:
+            return
+        st = ask_gate({"op": "status"}, timeout=min(3.0, left))
         if isinstance(st, dict) and st.get("off_vouched") is not None:
-            break
-        time.sleep(SETTLE_S if n < SETTLE_TRIES - 1 else 0)
-    _drop_left_over()
+            _drop_left_over()
+            return
 
 
-SETTLE_TRIES, SETTLE_S = 10, 0.5
+SETTLE_TRIES, SETTLE_S, SETTLE_TOTAL_S = 10, 0.5, 8.0
 
 
 def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:
