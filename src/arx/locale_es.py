@@ -16045,8 +16045,8 @@ ES = {
         '{file} (un fichero de {pkg} con otro nombre)',
     '{file} (from package {pkg}, which no repository signs)':
         '{file} (del paquete {pkg}, que ningún repositorio firma)',
-    '{file} (made on this server, and it is not the one its recipe gives)':
-        '{file} (hecho en este servidor, y no es el que da su receta)',
+    '{file} (made on this server, and its recipe could not confirm it)':
+        '{file} (hecho en este servidor, y su receta no ha podido confirmarlo)',
     '{file} (of no package)':
         '{file} (de ningún paquete)',
     'and {n} more':

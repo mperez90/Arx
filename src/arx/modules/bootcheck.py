@@ -265,7 +265,7 @@ def says(item: dict) -> str:
     if v == "own" and pkg:
         return tr("{file} (from package {pkg}, which no repository signs)", file=name, pkg=pkg)
     if v == "opaque":
-        return tr("{file} (made on this server, and it is not the one its recipe gives)", file=name)
+        return tr("{file} (made on this server, and its recipe could not confirm it)", file=name)
     return tr("{file} (of no package)", file=name)
 
 

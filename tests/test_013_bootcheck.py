@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -84,6 +85,27 @@ class Lector(unittest.TestCase):
     def test_enlaces_duros(self):
         got = read(cpio([("a", 0o100755, b"", (7, 2)), ("b", 0o100755, b"#!/bin/sh\n", (7, 2))]))
         self.assertEqual({m.sha256 for m in got}, {hashlib.sha256(b"#!/bin/sh\n").hexdigest()})
+
+    def test_grub_se_rehace_con_una_herramienta_que_sincroniza_su_salida(self):
+        image = b"MZ".ljust(0x3C, b"\0") + (0x40).to_bytes(4, "little") + b"PE\0\0" + (0xAA64).to_bytes(2, "little")
+        with tempfile.TemporaryDirectory() as top:
+            os.makedirs(f"{top}/usr/lib/grub/arm64-efi")
+            for name, data in (("core.efi", image), ("other.efi", image + b"x")):
+                with open(f"{top}/{name}", "wb") as f:
+                    f.write(data)
+            tool = f"{top}/mkimage"
+            with open(tool, "w", encoding="utf-8") as f:
+                f.write(f"#!{sys.executable}\nimport os, sys\nconf = sys.argv[sys.argv.index('-c') + 1]\n"
+                        "whole = os.fstat(os.open(conf, 0)).st_size == 4\n"
+                        f"os.write(1, open({top + '/core.efi'!r}, 'rb').read() if whole else b'')\n"
+                        "os.fsync(1)\n")
+            os.chmod(tool, 0o755)
+            with mock.patch.object(bootscan.bootimg, "pe_sections", lambda d: {".text": d}), \
+                    mock.patch.object(bootscan.bootimg, "grub_modules",
+                                      lambda d: [("prefix", b"/boot/grub\0"), ("config", b"set\n\0")]):
+                got = [bootscan._remade(bootscan.Tree(top), types.SimpleNamespace(path=f"/{n}"),
+                                        {"grub-mkimage": tool}) for n in ("core.efi", "other.efi")]
+        self.assertEqual(got, [True, False])
 
     def test_lo_que_no_se_puede_leer(self):
         body = cpio(self.FILES)

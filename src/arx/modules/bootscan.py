@@ -21,6 +21,7 @@ import re
 import stat as stat_
 import subprocess
 import sys
+import tempfile
 
 from arx import runcmd
 from arx.modules import bootimg
@@ -827,28 +828,25 @@ def _remade(tree: Tree, img: _Image, tools: dict) -> bool:
     if not plat or prefix is None or None in names:
         return False
     argv = ["-p", os.fsdecode(prefix)]
-    read_fd = None
     config = next((b.rstrip(b"\0") for k, b in parts if k == "config"), None)
-    if config is not None:
-        if len(config) > 60000:
-            return False
-        read_fd, write_fd = os.pipe()
-        os.write(write_fd, config)
-        os.close(write_fd)
-        argv += ["-c", f"/dev/fd/{read_fd}"]
     if any(k == "disable_shim_lock" for k, _b in parts):
         argv.append("--disable-shim-lock")
     try:
-        with tree.folder(f"/usr/lib/grub/{plat}") as mods:
-            got = runcmd.run([mk, "-O", plat, "-d", mods, *argv, *names], timeout=120, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, pass_fds=() if read_fd is None else (read_fd,),
+        # ficheros y no tuberías: mira el tamaño de la configuración, y desde la 2.12 sincroniza lo que escribe
+        with tree.folder(f"/usr/lib/grub/{plat}") as mods, tempfile.TemporaryFile(prefix="arx-boot-") as conf, \
+                tempfile.TemporaryFile(prefix="arx-boot-") as out:
+            if config is not None:
+                conf.write(config)
+                conf.flush()
+                argv += ["-c", f"/dev/fd/{conf.fileno()}"]
+            got = runcmd.run([mk, "-O", plat, "-d", mods, *argv, *names], timeout=120, stdout=out,
+                             stderr=subprocess.DEVNULL, pass_fds=(conf.fileno(),),
                              env={"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"})
+            out.seek(0)
+            remade = out.read()
     except (OSError, subprocess.SubprocessError):
         return False
-    finally:
-        if read_fd is not None:
-            os.close(read_fd)
-    new = bootimg.pe_sections(got.stdout) if got.returncode == 0 else None
+    new = bootimg.pe_sections(remade) if got.returncode == 0 else None
     return bool(new) and all(new.get(n) == mine.get(n) for n in {*new, *mine} - {".sbat"})
 
 
