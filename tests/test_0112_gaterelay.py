@@ -2597,6 +2597,7 @@ class RevGatepin8(unittest.TestCase):
         k.totp_inode, k.totp_wait = None, False
         k._me = lambda: (1, 2)
         k._registered = lambda: True
+        k._sight_check = lambda: None      # lo que haya en /sys/fs/bpf donde corre la prueba no es de esto
         with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None):
             k._sync_secrets()
         k.sec.upgrade_programs.assert_called_once()
