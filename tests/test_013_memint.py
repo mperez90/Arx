@@ -767,6 +767,23 @@ class TheTurns(Case):
 
 @unittest.skipUnless(sys.platform == "linux" and os.path.exists("/proc/self/pagemap"), "solo en Linux")
 class OnLinux(Case):
+    @staticmethod
+    def where(found) -> str:
+        """Cada diferencia con lo que hay de verdad: el valor del hueco, su tramo, los de su objeto y los de libc."""
+        with memint.Proc(os.getpid()) as p:
+            out = []
+            for d in found:
+                for o in (o for o in p.objs if o.path == d["object"]):
+                    raw = p.mem(o.base + d["at"], 8) if d["what"] == "slot" else b""
+                    v = int.from_bytes(raw, "little")
+                    m = p.map_at(v) if raw else None
+                    out.append(f"{d['what']} {o.name} base={o.base:x} at={d['at']:x} {d['symbol']} = {v:x} in "
+                               f"{m and (f'{m.lo:x}-{m.hi:x}', m.perms, m.off, m.key, m.path)}")
+            names = {d["object"] for d in found}
+            out += [f"{m.lo:x}-{m.hi:x} {m.perms} {m.off:x} {m.key} {m.path}" for m in p.maps
+                    if m.path in names or "/libc." in m.path or not m.key]
+        return "\n" + "\n".join(out)
+
     def test_this_interpreter_is_as_its_files_say(self):
         objs = []
         try:
@@ -775,7 +792,7 @@ class OnLinux(Case):
             self.skipTest("map_files necesita permisos")
         if not objs:
             self.skipTest("map_files necesita permisos")
-        self.assertEqual(found, [])
+        self.assertEqual(found, [], self.where(found) if found else None)
         self.assertTrue(any(o.name.startswith("libc.") for o in objs), [o.path for o in objs])
         t = time.thread_time()
         memint.examine(os.getpid())
