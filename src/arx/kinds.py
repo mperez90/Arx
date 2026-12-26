@@ -440,7 +440,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",
     "block_untouchable", "boot_restore", "c2_not_cut", "canary_echo_error", "canary_echo_received", "clock_jump",
     "cobred_window_closed", "config_changed", "confinement_lifted", "confinement_restored",
-    "console_action_refused", "console_actions", "containment_extended", "containment_extension_undone",
+    "console_action_refused", "console_actions", "contained_late", "containment_extended", "containment_extension_undone",
     "crowdsec_off", "crowdsec_on",
     "decided_alone", "detector_failed", "detector_recovered", "disk_full", "disk_low", "disk_recovered",
     "state_write_failed", "self_rpm_sealed",

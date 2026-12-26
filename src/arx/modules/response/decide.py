@@ -376,15 +376,18 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             pid = tier2._add_pending(finding, plan)
             outcome["pending_id"] = pid
             status = tr("PENDING (id {pid}): authorize with: arx authorize {pid}", pid=pid)
-        if not outcome.get("revert") and not authorized and (outcome["tier"] != 1 or outcome.get("would_act")) \
-                and actuators.stopped_unheld(finding):
-            # lo paró un vigilante en el acto: o queda apuntado con lo que lo suelta (espera tu decisión), o sigue
+        if not outcome.get("revert") and not authorized and actuators.stopped_unheld(finding):
+            # lo paró un vigilante en el acto: o queda apuntado con lo que lo suelta (se contiene o espera tu decisión), o sigue
+            acting = outcome["tier"] == 1 and not outcome.get("would_act")
             with config.released():
-                if outcome.get("pending_id"):
+                if outcome.get("pending_id") or acting and not actuators._spared(finding["target"].get("pid")):
                     more, revert = actuators._contain_process(finding["target"], finding)
                     if revert:
                         outcome["revert"] = revert
                         status += f" · {more}"
+                    else:
+                        actuators.owe(finding)
+                        status += tr(" · it stays stopped: Arx writes it down as soon as it can, with what releases it")
                 elif actuators.let_go(finding):
                     status += tr(" · it had been stopped on the spot: released, it goes on")
         outcome["status"] = status

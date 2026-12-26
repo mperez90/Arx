@@ -2759,6 +2759,10 @@ ES = {
         'sudo arx learn  (varias veces, durante días)  y luego  sudo arx learn --seal',
     'still learning ({pct} %, {n} samples): it seals itself when it is mature (missing: {missing})':
         'sigue aprendiendo ({pct} %, {n} muestras): se sella sola cuando esté madura (falta: {missing})',
+    'still learning after {d} days and it does not seal itself (missing: {missing}): nothing is being compared yet':
+        'sigue aprendiendo después de {d} días y no se sella sola (falta: {missing}): todavía no se compara nada',
+    'if the server already does what it normally does:  sudo arx learn --seal':
+        'si el servidor ya hace lo que hace normalmente:  sudo arx learn --seal',
     'nothing to do: until then Arx acts on what is unequivocal and does not compare with what is normal':
         'no hay que hacer nada: hasta entonces Arx actúa ante lo inequívoco y no compara con lo normal',
     'the baseline is not sealed ({n} samples): nothing is being compared yet':
@@ -3328,6 +3332,8 @@ ES = {
     'the path goes through a link someone else controls':
         'la ruta pasa por un enlace que controla otro',
     ' · it had been stopped on the spot: released, it goes on': ' · se había parado en el acto: suelto, sigue',
+    ' · it stays stopped: Arx writes it down as soon as it can, with what releases it':
+        ' · sigue parado: Arx lo apunta en cuanto pueda, con lo que lo suelta',
     'you reverted this same behavior on {at}: watching it, not acting again on my own. To have Arx act again:  arx ai decisions --forget {bfp}':
         'revertiste este mismo comportamiento el {at}: lo vigilo y no vuelvo a actuar por mi cuenta. Para que Arx vuelva a actuar:  arx ai decisions --forget {bfp}',
     '{what} is suspended or loses its network; {unit} keeps running':
