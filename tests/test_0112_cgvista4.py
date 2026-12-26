@@ -25,7 +25,7 @@ from test_0112_lanzamiento_setattr import run_prog  # noqa: E402
 from test_0112_setlinks import ByteVM  # noqa: E402
 from test_060_bpflsm import BTFBuilder  # noqa: E402
 
-from arx import cgroupfs  # noqa: E402
+from arx import cgroupfs, tpmseal  # noqa: E402
 from arx.modules import bpflsm, bpfring, selfprotect  # noqa: E402
 
 OFF = {"s_magic": 96, "s_dev": 16, "nsproxy": 100, "cgroup_ns": 40, "cgns_inum": 8}
@@ -447,6 +447,13 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
+        self.state = tempfile.mkdtemp()                 # la llave de la base y el arranque en que se apuntó
+        self.addCleanup(shutil.rmtree, self.state, True)
+        ps = [mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.state})]
+        ps += [mock.patch.dict(known, {}, clear=True) for known in (tpmseal._keys, tpmseal._fresh)]
+        for p in ps:
+            p.start()
+            self.addCleanup(p.stop)
         selfprotect._cgopts.update(opts=None, told=None, at=None)
         self.addCleanup(selfprotect._cgopts.update, {"opts": None, "told": None, "at": None})
         selfprotect._cgwatch.update(watch=None, why=None)

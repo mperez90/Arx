@@ -67,7 +67,7 @@ class Base(unittest.TestCase):
 
     def fresh(self, pid=300):
         """Como si ese proceso no hubiera hecho nada aún."""
-        for d in (privwatch._why, privwatch._await, privwatch._plain, privwatch._marked):
+        for d in (privwatch._why, privwatch._await, privwatch._plain, privwatch._marked, privwatch._ahead):
             d.clear()
         privwatch._creds[pid] = (ME,) * 4
         privwatch.take()
@@ -191,16 +191,45 @@ class ReadLate(Base):
         self.assertEqual((self.why(), privwatch.take()), ("suid", []))
 
     def test_and_runs_another_program_first(self):
-        """Un exec no conserva un 0 que ni el real ni el efectivo tenían: el que venga después es nuevo."""
-        for new in ((0, 0), (ME, 0)):
-            with self.subTest(new):
+        """Un exec no conserva un 0 que ni el real ni el efectivo tenían: el que venga después es nuevo, también si al
+        terminar el exec ya se lee."""
+        for new, then in (((0, 0), None), ((ME, 0), None), ((0, 0), (ME,) * 4), ((ME, 0), (ME,) * 4)):
+            with self.subTest(new=new, then=then):
                 self.fresh()
-                self.dropped(self.ROOT if new[0] == 0 else (ME, 0, 0, 0))
+                read = self.ROOT if new[0] == 0 else (ME, 0, 0, 0)
+                self.dropped(read)
+                self.runs(300, self.bash, uids=then or read)
                 privwatch.on_exec(300)
-                self.assertEqual(privwatch._creds[300], (ME,) * 4)
+                self.assertEqual(privwatch._creds[300], then or read)
+                self.runs(300, self.bash, uids=read)
                 self.assertIsNotNone(self.uid(real=new[0]))
                 f, = privwatch.take()
                 self.assertEqual((f["kind"], f["target"]["pid"], f["target"]["user"]), ("uid_elevation", 300, "test"))
+
+    def test_the_exec_of_another_thread_that_is_still_root(self):
+        """El que bajó no es el que hace el exec: el proceso sigue siendo root, y el 0 que use después ya lo tenía."""
+        self.dropped((ME, 0, 0, 0))
+        self.runs(300, self.bash, uids=self.ROOT)
+        privwatch.on_exec(300)
+        self.assertEqual(privwatch._creds[300], self.ROOT)
+        self.runs(300, self.bash, uids=(ME, 0, 0, 0))
+        self.assertIsNone(self.uid())                                  # baja el real
+        self.runs(300, self.bash, uids=(ME, ME, 0, ME))
+        self.assertIsNone(privwatch.on_uid(300, ME, ME, 1001 * MS))    # y el efectivo, guardando el 0
+        self.runs(300, self.bash, uids=(ME, 0, 0, 0))
+        self.assertIsNone(self.uid(ts=1002 * MS))                      # y vuelve a él
+        self.assertEqual((privwatch.take(), dict(privwatch._ahead)), ([], {}))
+
+    def test_what_was_read_at_the_exec_goes_with_the_process(self):
+        self.dropped(self.ROOT)
+        privwatch.on_exec(300)
+        self.assertEqual(list(privwatch._ahead), [300])
+        privwatch.on_exit(300)
+        self.assertEqual(dict(privwatch._ahead), {})
+        self.dropped(self.ROOT)
+        privwatch.on_exec(300)
+        privwatch.resync(proc=self.p.root)
+        self.assertEqual(dict(privwatch._ahead), {})
 
     def test_a_daemon_that_kept_its_0_goes_back_to_it(self):
         for real in (ME, 0):

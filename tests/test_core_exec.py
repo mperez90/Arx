@@ -180,6 +180,22 @@ class ExecFanWatchTests(unittest.TestCase):
             self.assertFalse(self.x.subprocess._USE_POSIX_SPAWN)
         libc.fanotify_init.assert_called_once()
 
+    def test_the_switch_is_the_one_this_python_reads(self):
+        """No es una opción pública de subprocess: en cada versión de Python, sin ella no se usa posix_spawn, y con ella sí."""
+        from arx.modules import gate
+        sp = self.x.subprocess
+
+        def spawned():
+            with mock.patch.object(sp.os, "posix_spawn", wraps=os.posix_spawn) as spawn:
+                self.assertEqual(sp.Popen([sys.executable, "-c", ""], close_fds=False).wait(60), 0)
+            return spawn.called
+
+        for off in (self.x._disable_gil_holding_spawn, gate._no_gil_holding_spawn):
+            with self.subTest(off=off.__name__), mock.patch.object(sp, "_USE_POSIX_SPAWN", True):
+                self.assertTrue(spawned())
+                off()
+                self.assertFalse(spawned())
+
     def test_by_default_it_only_notifies_and_never_holds_an_exec(self):
         """field-diag 46790517308: el permiso colgaba ubuntu-24.04 x64. Por defecto, notificación: ni retiene exec,
         ni watchdog que libere nada, ni renuncia a posix_spawn/vfork (lanzar un auxiliar vuelve a ser barato)."""
