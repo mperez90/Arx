@@ -8662,7 +8662,7 @@ class Keeper:
         from arx.modules import coreguard, modguard
         core, now = self._core(), time.monotonic()
         window = _window_left(self, "unlock") > 0 or _window_left(self, "mod_unlock") > 0
-        core.disks(now, self._clear_places(), self._zfs_now())
+        core.disks(now, self._own_places(), self._zfs_now())
         self._disk_week(core, now)
         if core.due(now, window):
             had = (self.auth.get("host") or {}).get("core")
@@ -8689,11 +8689,12 @@ class Keeper:
         if added:
             self._event("self_host_core", added=added, later=False)
 
-    def _clear_places(self) -> tuple[str, ...]:
-        """Los directorios de Arx, si lo que guardan no lo sella el TPM de esta máquina."""
-        if getattr(self, "_totp_key", None) is not None or getattr(self, "_totp_key_retry", False):
-            return ()
-        return tuple(str(p) for p in (config.existing_state_dir(), config.existing_config_dir()) if p is not None)
+    @staticmethod
+    def _own_places() -> tuple[str, ...]:
+        """Los directorios de Arx: su estado, su configuración y su programa. Con el TPM también: sella lo que se lee de ellos,
+        no lo que se escribe."""
+        found = (config.existing_state_dir(), config.existing_config_dir(), os.path.dirname(arxprog.PACKAGED))
+        return tuple(str(p) for p in found if p is not None)
 
     def _keep_core(self, base: dict, had: dict | None) -> bool:
         """Guarda la base de coreguard con lo de este servidor, si sigue siendo `had` lo que había."""

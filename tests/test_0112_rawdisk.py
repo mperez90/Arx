@@ -630,17 +630,14 @@ class InTheKeeper(unittest.TestCase):
         core.kept.assert_not_called()
         self.assertEqual(self.k.events, [])
 
-    def test_where_its_secrets_are_in_the_clear(self):
+    def test_where_its_own_files_are(self):
         k = self.k
-        self.assertEqual(k._clear_places(), ("/var/lib/arx",))
-        k._totp_key_retry = True                            # el TPM aún no contestó: no están en claro
-        self.assertEqual(k._clear_places(), ())
-        k._totp_key_retry, k._totp_key = False, b"k" * 32
-        self.assertEqual(k._clear_places(), ())
+        for k._totp_key_retry, k._totp_key in ((False, None), (True, None), (False, b"k" * 32)):       # con el TPM, también
+            self.assertEqual(k._own_places(), ("/var/lib/arx", "/usr/lib/arx"))
         with mock.patch.object(cg.CoreGuard, "disks") as disks:
             k.zfs_devices, k.zfs_at = ["/dev/sdb"], selfprotect.time.monotonic()
             k._sync_core()
-        self.assertEqual(disks.call_args[0][1:], ((), ["/dev/sdb"]))
+        self.assertEqual(disks.call_args[0][1:], (("/var/lib/arx", "/usr/lib/arx"), ["/dev/sdb"]))
 
     def test_what_goes_in_the_event(self):
         k = self.k

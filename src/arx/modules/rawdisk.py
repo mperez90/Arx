@@ -1,11 +1,10 @@
 """Arx · rawdisk: leer un disco en crudo, por su dispositivo y no por sus ficheros.
 
-Quien lee así el disco donde está el estado de Arx lee también lo que guarda, aunque no pueda abrir sus ficheros; y el de un
+Quien abre así el disco donde está el estado de Arx lee y cambia lo que guarda, aunque no pueda abrir sus ficheros; y el de un
 fichero o una partición de swap da la memoria que se escribió en él. Con la autoprotección puesta, abrir esos dispositivos pide
 una ventana (coreguard, código DISK). Aquí está de qué dispositivos se trata y quién los lee en este servidor:
 
-  · el del sistema de ficheros del estado y la configuración de Arx, si sus secretos no están sellados con un TPM; el de cada
-    fichero de swap; el disco de cada partición de swap, y el de la imagen de la hibernación;
+  · el del sistema de ficheros del estado, la configuración y el programa de Arx; el de cada fichero de swap; el disco de cada partición de swap, y el de la imagen de la hibernación;
   · lo que hay debajo (el disco entero de una partición, los de un RAID, un LVM o un btrfs, el de un cifrado ya abierto) y lo que
     da lo mismo por otro nombre: una instantánea, un loop, el SCSI o el NVMe genérico de ese disco.
 
