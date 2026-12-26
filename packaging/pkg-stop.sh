@@ -147,6 +147,28 @@ arx_leave_for_downgrade() {
   fi
   arx_finish_downgrade || { arx_refuse_downgrade "arx: nothing was replaced"; return 1; }
 }
+arx_downgrade_units="/etc/systemd/system/arx-dnsearly.service /etc/systemd/system/arx.slice /etc/systemd/system/arx-txwatch.timer /etc/systemd/system/arx-txwatch.service /etc/systemd/system/arx-codes-scrub.service"
+# arx_unseal_units: what this script took out of the system also leaves the list of the units Arx sealed as its own. The
+# older version would report each one as removed by someone, and this version, when it comes back, would do the same
+# instead of writing it again. Whole or not at all: a new file, and then its name
+arx_unseal_units() {
+  arx_py=$(command -v python3 || true)
+  [ -n "$arx_py" ] && [ -f /var/lib/arx/self.json ] || return 0
+  "$arx_py" -I -S -c '
+import json, os, sys
+p = "/var/lib/arx/self.json"
+with open(p, encoding="utf-8") as f:
+    had, st = json.load(f), os.fstat(f.fileno())
+now = {k: v for k, v in had.items() if k not in sys.argv[1:] or os.path.lexists(k)}
+if now != had:
+    t = p + ".unseal"
+    with os.fdopen(os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, st.st_mode & 0o777), "w") as f:
+        json.dump(now, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(t, p)
+' $arx_downgrade_units 2>/dev/null || true
+}
 # arx_finish_downgrade: what follows the gate leaving; idempotent, so the old postrm («upgrade <older>») finishes it when
 # the prerm was cut halfway. With the gate still running nothing is touched (its drop-in stays while it lives).
 arx_finish_downgrade() {
@@ -173,8 +195,8 @@ arx_finish_downgrade() {
   # what the older version does not know stays out of the system: its purge would leave it (this version, when it comes
   # back, writes it again). The DNS watch's unit, Arx's own slice and the drop-in folders left empty
   systemctl disable --now arx-txwatch.timer 2>/dev/null || true
-  rm -f /etc/systemd/system/arx-dnsearly.service /etc/systemd/system/arx.slice /etc/systemd/system/arx-txwatch.timer \
-    /etc/systemd/system/arx-txwatch.service /etc/systemd/system/arx-codes-scrub.service
+  rm -f $arx_downgrade_units
+  arx_unseal_units
   for arx_d in /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d \
       /etc/systemd/system/arx.service.d /etc/systemd/system/arx.slice.d; do
     rmdir "$arx_d" 2>/dev/null || true

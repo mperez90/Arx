@@ -22,7 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from arx import __version__, config, redact, runcmd
@@ -489,6 +489,9 @@ def check_maintenance(c: dict) -> dict:
 
 
 # ── 7. baseline ──────────────────────────────────────────────────────────────
+LEARN_LATE_X = 4   # aprendiendo más de cuatro veces lo previsto (12 días con los 3 de serie): no se va a sellar sola
+
+
 def check_baseline(c: dict) -> dict:
     from arx.modules import baseline, response, service
     base = baseline.load()
@@ -498,6 +501,14 @@ def check_baseline(c: dict) -> dict:
     meta = base.get("meta") or {}
     if not meta.get("sealed") and os.path.exists(service.AUTO_TIMER_PATH):   # recién instalado: aprende y se sella solo
         mt = baseline.maturity(base)
+        auto = baseline.auto_state()
+        since = _parse_iso(auto.get("started_at"))
+        days = (c.get("now") or datetime.now(timezone.utc)) - since if since else timedelta(0)
+        if days > timedelta(days=LEARN_LATE_X * int(auto.get("days") or baseline.AUTO_DAYS_DEFAULT)):   # no madura: hace falta alguien
+            return _check("baseline", FAIL, tr("still learning after {d} days and it does not seal itself (missing: {missing}): "
+                                               "nothing is being compared yet", d=days.days,
+                                               missing="; ".join(mt.get("missing") or []) or "—"),
+                          tr("if the server already does what it normally does:  sudo arx learn --seal"))
         return _check("baseline", WARN, tr("still learning ({pct} %, {n} samples): it seals itself when it is mature "
                                            "(missing: {missing})", pct=mt["pct"], n=meta.get("samples", 0),
                                            missing="; ".join(mt.get("missing") or []) or "—"),

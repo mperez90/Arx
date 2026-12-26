@@ -1015,15 +1015,51 @@ def _install_dnsearly(exec_start: str) -> bool:
         return False
 
 
-def _enable_new(paths: list[str]) -> None:
-    """Lo que `service install` habilita, para las unidades que esta actualización escribió por primera vez aquí."""
-    enable = [(p, now) for p, now in ((EARLY_UNIT_PATH, ()), (REVIVE_TIMER_PATH, ("--now",)),
-                                      (TXWATCH_TIMER_PATH, ("--now",))) if p in paths]
-    if not enable:
-        return
-    systemctl("daemon-reload", check=False, timeout=20)
-    for path, now in enable:
-        systemctl("enable", *now, os.path.basename(path), check=False, timeout=20)
+UNITS_OWED = "units-owed.json"
+
+
+def _to_enable() -> dict[str, tuple[str, ...]]:
+    """Las unidades que `service install` habilita además de la del guardián, y cómo."""
+    return {EARLY_UNIT_PATH: (), REVIVE_TIMER_PATH: ("--now",), TXWATCH_TIMER_PATH: ("--now",)}
+
+
+@serialized("self_seal")
+def _owe_enable(paths: list[str]) -> None:
+    """Las que esta actualización va a escribir por primera vez aquí y hay que habilitar: apuntadas antes de escribirlas. Un
+    corte en cualquier punto, o un systemd que no contesta, no las deja escritas y sin habilitar: se intenta otra vez."""
+    owed = sorted({*_owed_units(), *(p for p in paths if p in _to_enable())})
+    if owed:
+        config.write_json(config.state_dir() / UNITS_OWED, owed)
+
+
+def _owed_units() -> list[str]:
+    owed = config.read_json(config.state_dir() / UNITS_OWED, []) or []
+    return [p for p in owed if p in _to_enable()] if isinstance(owed, list) else []
+
+
+@serialized("self_seal")
+def enable_owed() -> bool:
+    """Habilita lo apuntado; lo que no se pueda ahora sigue apuntado (lo reintenta el guardián). ¿No queda nada?"""
+    path = config.state_dir() / UNITS_OWED
+    if not os.path.exists(path):
+        return True
+    noted, sealed = _owed_units(), sealed_units()
+    # la que aún no está en su sitio la escribe la actualización: hasta entonces, apuntada. Si ya se selló y no está, la
+    # quitó alguien, y eso lo dice `self_check`
+    owed = [p for p in noted if os.path.exists(p) or p not in sealed]
+    if owed:
+        systemctl("daemon-reload", check=False, timeout=20)
+    left = []
+    for p in owed:
+        if not os.path.exists(p) or systemctl("enable", *_to_enable()[p], os.path.basename(p), check=False,
+                                              timeout=20).returncode != 0:
+            left.append(p)
+    with contextlib.suppress(OSError):
+        if not left:
+            path.unlink()
+        elif left != noted:
+            config.write_json(path, left)
+    return not left
 
 
 @serialized("self_seal")
@@ -1036,10 +1072,14 @@ def refresh_maintenance() -> int:
         return 0
     sealed = sealed_units()
     exe = (_own_command(sealed) or (_default_exec(),))[0]
-    done, failed = place_units({**_slice_texts(), **_units_to_refresh(sealed)})
+    texts, failed = _units_to_refresh(sealed), []
+    try:
+        _owe_enable([p for p in texts if p not in sealed])
+    except OSError as e:   # sin sitio ni para apuntarlo: las nuevas, cuando lo haya (con la misma orden)
+        texts, failed = {p: t for p, t in texts.items() if p in sealed}, [(str(config.state_dir() / UNITS_OWED), e)]
+    failed += place_units({**_slice_texts(), **texts})[1]
     say_not_written(failed)   # lo que no cupo sigue como estaba: lo demás se hace igual y la orden acaba con error
-    whole = not failed
-    _enable_new([p for p in done if p not in sealed])
+    whole = enable_owed() and not failed
     _persist_audit_rules()  # 0.1.0: las instalaciones anteriores lo reciben con la actualización
     from arx.modules import dnsearly
     reenable = config.state_dir() / dnsearly.REENABLE_MARK
@@ -1403,7 +1443,10 @@ def _seal_units() -> None:
 
 
 def mended_findings() -> list[dict]:
-    """En el guardián, antes de comprobar lo demás: las unidades de Arx que alguien (o un disco lleno) dejó vacías o a medias."""
+    """En el guardián, antes de comprobar lo demás: las unidades de Arx que alguien (o un disco lleno) dejó vacías o a medias. Y
+    lo que una actualización dejó por habilitar."""
+    if _systemd_available() and _is_root():
+        enable_owed()
     return [{**_tamper(tr("Arx's unit {path} was empty or cut short: written again, whole", path=path), f"unit|{path}|cut"),
              "sev": "high", "why": tr("a disk that filled up or a power cut while it was being written leaves it like that; if "
                                       "neither happened, someone with root emptied it: Arx would not have started at the next boot")}

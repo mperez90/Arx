@@ -12,7 +12,7 @@ from unittest import mock  # noqa: E402
 from _core_fixture import _isolate, setUpModule, tearDownModule  # noqa: E402,F401
 import _fakeproc  # noqa: E402
 from arx.modules import execwatch, explain, kbrake, privwatch, response  # noqa: E402
-from arx.modules.response import _base, blocking, confinement, freezer  # noqa: E402
+from arx.modules.response import _base, actuators, blocking, confinement, freezer, intents  # noqa: E402
 
 PID, BIRTH, CHILD = 41410, 777001, 41411
 SCOPE = {"scope": f"arxconfine-{PID}.scope", "path": f"arxconfine.slice/arxconfine-{PID}.scope", "set": "confined2", "pid": PID}
@@ -23,7 +23,7 @@ class StoppedOnTheSpot(unittest.TestCase):
     def setUp(self):
         _isolate(self)
         self.sent, self.thawed = [], []
-        alive = {(PID, BIRTH): "/usr/bin/sudo", (CHILD, BIRTH + 1): "/usr/bin/python3"}
+        alive = self.alive = {(PID, BIRTH): "/usr/bin/sudo", (CHILD, BIRTH + 1): "/usr/bin/python3"}
 
         def sig(pid, s, **kw):
             self.sent.append((pid, s))
@@ -94,6 +94,54 @@ class StoppedOnTheSpot(unittest.TestCase):
         with mock.patch.object(blocking, "_reverted_by_you", lambda f: {"at": "2026-12-26T01:29:15"}):
             response.handle({**self.finding(), "fp_key": "otra"}, enforce=True, cfg={})
         self.assertEqual(self.resumed(), [])
+
+    def held_by_another(self, **revert):
+        blocking._save_blocks([{"fp": "otra", "expires_at": None, "revert": {
+            "tool": "confine", "exe": "/usr/bin/python3", "pid_only": True, "units": [], "scopes": [], "stopped": [],
+            "stopped_exes": {}, "frozen_cgroups": [], **revert}}])
+
+    def let_go(self, **target):
+        with mock.patch.object(blocking, "_reverted_by_you", lambda f: {"at": "2026-12-26T01:29:15"}):
+            return response.handle(self.finding(**target), enforce=True, cfg={})
+
+    def test_a_child_that_another_containment_holds_stays_and_the_rest_goes_on(self):
+        self.held_by_another(stopped=[CHILD], stopped_exes={str(CHILD): "/usr/bin/python3"})
+        self.let_go()
+        self.assertEqual(self.resumed(), [PID])
+        self.assertEqual([b["fp"] for b in blocking._load_blocks()], ["otra"])
+
+    def test_the_scope_that_another_containment_holds_stays_frozen(self):
+        self.held_by_another(scopes=[SCOPE], frozen_cgroups=[SCOPE["path"]])
+        self.let_go()
+        self.assertEqual((self.resumed(), self.thawed), ([], []))
+
+    def test_a_containment_of_a_process_that_had_that_number_does_not_hold_this_one(self):
+        self.held_by_another(stopped=[PID], exe="/usr/bin/otro")
+        self.let_go()
+        self.assertEqual(self.resumed(), [PID, CHILD])
+
+    def test_what_it_launched_goes_on_although_it_already_exited(self):
+        self.alive.pop((PID, BIRTH))
+        self.let_go()
+        self.assertEqual((self.resumed(), self.thawed), ([CHILD], [(SCOPE["path"], False)]))
+
+    def test_what_it_launched_is_contained_although_it_already_exited(self):
+        self.alive.pop((PID, BIRTH))
+        out = response.handle(self.finding(), enforce=True, cfg={})
+        self.assertEqual((out["tier"], out["revert"]["stopped"], self.resumed()), (1, [CHILD], []))
+
+    def test_what_could_not_be_written_down_stays_stopped_and_is_written_down_later(self):
+        self.addCleanup(actuators._owed.clear)
+        with mock.patch.object(intents, "_write_intent", lambda *a: None):
+            out = response.handle(self.finding(), enforce=True, cfg={})
+            self.assertIn("sigue parado", out["status"])
+            self.assertEqual(response.contain_owed(), [])
+        self.assertEqual((self.resumed(), blocking._load_blocks()), ([], []))
+        self.assertEqual(len(response.contain_owed()), 1)
+        self.assertEqual([b["fp"] for b in blocking._load_blocks()], [out["fp"]])
+        self.assertEqual((response.contain_owed(), actuators._owed), ([], {}))
+        self.assertTrue(blocking.undo(out["fp"])[0])
+        self.assertEqual(self.resumed(), [PID, CHILD])
 
     def test_the_mark_of_another_process_with_that_number_stays(self):
         privwatch._marked[PID] = {"pid": PID, "birth": BIRTH + 9, "root": (PID, BIRTH + 9)}
