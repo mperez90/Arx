@@ -444,6 +444,27 @@ class Audit(Node):
             got = [f["item"] for _ in range(6) for f in self.changes()[0]]
         self.assertEqual(sorted(x for i in got for x in i.split(" + ")), [f"jobs|alice|job shop/{x}" for x in "abc"])
 
+    def test_the_number_used_again_by_an_older_one(self):
+        self.changes()
+        self.write(event(1, "alice", "jobs", name="a"))
+        self.assertEqual(len(self.changes()[0]), 1)
+        state = config.read_json(config.state_dir() / kubenode.STATE, {})
+        self.write(event(2, "alice", "jobs", name="b"))
+        with open(self.log, "rb") as f:
+            whole = gzip.compress(f.read())
+        with open(os.path.join(self.d, f"audit-{self.stamp(state['at'] + 1)}.log.gz"), "wb") as f:
+            f.write(whole)
+        os.rename(self.log, os.path.join(self.d, "audit-2025-01-01T00-00-00.000.log"))       # uno de hace un año, con ese número
+        self.write(event(3, "alice", "jobs", name="c"))
+        self.assertEqual([f["item"] for f in self.changes()[0]], ["jobs|alice|job shop/b + jobs|alice|job shop/c"])
+
+    def test_a_clock_set_back(self):
+        self.changes()
+        self.write(event(1, "alice", "jobs", name="a"))
+        os.rename(self.log, os.path.join(self.d, f"audit-{self.stamp(time.time() - 3600)}.log"))
+        self.write(event(2, "alice", "jobs", name="b"))
+        self.assertEqual([f["item"] for f in self.changes()[0]], ["jobs|alice|job shop/a + jobs|alice|job shop/b"])
+
     def test_one_half_compressed_waits(self):
         self.changes()
         self.write(event(1, "alice", "jobs", name="a"))

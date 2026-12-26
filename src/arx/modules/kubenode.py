@@ -694,10 +694,8 @@ def _apart(path: str, ino: int, off: int, current: int, at: float) -> list[tuple
         s = fusefence.safe_stat(os.path.join(folder, n), follow=False)
         if s is None or not stat.S_ISREG(s.st_mode) or s.st_ino == current or not (s.st_ino == ino or later.fullmatch(n)):
             continue
-        when = _turned(n, s.st_mtime)
-        if when >= at or s.st_ino == ino:
-            rows.append((when, n, s.st_ino, bool(_TURNED.search(n))))
-    rows.sort()
+        rows.append((_turned(n, s.st_mtime), n, s.st_ino, bool(_TURNED.search(n))))
+    rows = sorted(r for r in rows if r[0] >= at or r[2] == ino and not r[3]) or [r for r in rows if r[2] == ino]    # el reloj atrás
     return [(os.path.join(folder, n), i, off if (k == 0 if dated else i == ino) else 0) for k, (_t, n, i, dated) in enumerate(rows)]
 
 
