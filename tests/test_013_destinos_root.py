@@ -223,9 +223,11 @@ class WhoKeepsIt(unittest.TestCase):
                     door = {**mine[1], "proto": "tcp", "box": None}
                     with mock.patch.object(remoteaccess, "_here", lambda: [out, door]), \
                             mock.patch.object(remoteaccess, "_doors", lambda: {port}):
-                        now = time.time()
-                        for i in range(3):
+                        now, until = time.time(), time.monotonic() + 30
+                        for i in range(4):
                             remoteaccess.scan(now + 60 * i)
+                            while remoteaccess._state["reading"] and time.monotonic() < until:
+                                time.sleep(0.05)       # qué programa es lo lee otro hilo
                     found = [f for f in remoteaccess.findings([]) if f["target"].get("pid") == p.pid]
                     self.assertEqual([f["kind"] for f in found], ["remote_access"], remoteaccess._state)
                 finally:
