@@ -1632,7 +1632,8 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
 #   · file_open: abrir (para lo que sea) un fichero de `files` (inodo y dispositivo) solo lo puede el GATE registrado;
 #   · inode_unlink e inode_rename: quitar o mover lo fijado (`pins`: cada fichero del conjunto y su directorio) solo el
 #     gate registrado, o nadie registrado (vacante);
-#   · sb_umount: desmontar el bpffs que lo guarda (`pins`, inodo 0), lo mismo;
+#   · sb_umount: desmontar el bpffs que lo guarda (`pins`, inodo 0), lo mismo; la copia de ese montaje en el espacio de
+#     montajes de un servicio, si quitarla no llega a ningún otro, se deja (systemd la quita al darle un /sys nuevo);
 #   · bpf_map: un descriptor PARA ESCRIBIR en uno de sus mapas (`ids`) solo el gate o el guardián registrados (vacante,
 #     nadie: solo se descarta).
 #     Para leer, cualquiera (bpftool sigue listando). Lo que manda va siempre en las CLAVES (un iterador de mapas puede
@@ -1710,6 +1711,11 @@ LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
 ROOT_NAME_HOOKS = ("mkdir", "symlink", "create", "link", "renin")
 ROOT_MOUNT_HOOKS = ("mount", "mvmount")
+# El montaje de bpffs del servidor, en `pins`: su mnt_id es el valor de la clave (inodo 0, dispositivo), y cuenta solo si
+# está también la clave (mnt_id, dispositivo, PIN_MOUNT), que solo escribe quien puede escribir en el mapa. Sin saberlo,
+# MOUNT_UNKNOWN: ninguna copia se quita
+PIN_MOUNT = 1
+MOUNT_UNKNOWN = 1
 
 
 def sec_offsets(btf: BTF) -> dict | None:
@@ -1733,13 +1739,17 @@ def sec_offsets(btf: BTF) -> dict | None:
             for h in hooks:
                 out[h] = None
     out.update(extra)
+    # sec_umount_program: struct mount (el argumento es su miembro mnt). Sin alguno, niega para cualquier copia
+    mount = {"m_mnt": btf.member("mount", "mnt"), "m_id": btf.member("mount", "mnt_id"),
+             "m_group": btf.member("mount", "mnt_group_id"), "m_parent": btf.member("mount", "mnt_parent")}
+    out.update(mount)
     prog = {"p_type": btf.member("bpf_prog", "type"), "p_len": btf.member("bpf_prog", "len"),
             "p_insns": btf.member("bpf_prog", "insnsi"), "p_aux": btf.member("bpf_prog", "aux"),
             "a_id": btf.member("bpf_prog_aux", "id"), "a_dst": btf.member("bpf_prog_aux", "saved_dst_prog_type")}
     if None in prog.values():
         out["prog"] = None
-    return {**out, **prog} if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS and k not in extra) \
-        else None
+    return {**out, **prog} if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS and k not in extra and
+                             k not in mount) else None
 
 
 def _sec_who(off: dict, who_fd: int, roles: tuple, yes: str) -> list:
@@ -2544,8 +2554,36 @@ def sec_rename_program(off: dict, m: dict) -> bytes:
     ])
 
 
+def _sec_mount_copy(off: dict, m: dict) -> list:
+    """Con el valor de la clave del bpffs en r0 y esa clave en [r10-40], salta a «allow» si lo que se quita es otro
+    montaje del mismo bpffs y quitarlo no llega a ninguno más: su mnt_id no es el del servidor y su padre no está en
+    ningún grupo de propagación. Lo que no se pueda leer, sigue. Gasta r7, r8 y [r10-24, r10-8)."""
+    need = [off.get(k) for k in ("m_mnt", "m_id", "m_group", "m_parent")]
+    if None in need:
+        return []
+    m_mnt, m_id, m_group, m_parent = need
+
+    def read(at: int, size: int, reg: int, delta: int) -> list:
+        return [mov_reg(1, 10), add_imm(1, at), mov_imm(2, size), mov_reg(3, reg), add_imm(3, delta),
+                call(HELPER_PROBE_READ_KERNEL), ("jne_imm", 0, 0, "guarded")]
+    return [
+        ldx_w(7, 0, 0),                        # el mnt_id del servidor…
+        stx_dw(10, 7, -40), st_w(10, -28, PIN_MOUNT),
+        ld_map_fd(1, m["pins"]), mov_reg(2, 10), add_imm(2, -40), call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "guarded"),          # …si está también en una clave
+        ldx_dw(8, 6, 0),                       # vfsmount: el miembro mnt de struct mount
+        *read(-12, 4, 8, m_id - m_mnt),
+        ldx_w(1, 10, -12), ("jeq_reg", 1, 7, "guarded"),
+        *read(-24, 8, 8, m_parent - m_mnt),
+        ldx_dw(8, 10, -24), ("jeq_imm", 8, 0, "guarded"),
+        *read(-12, 4, 8, m_group),
+        ldx_w(1, 10, -12), ("jeq_imm", 1, 0, "allow"),
+    ]
+
+
 def sec_umount_program(off: dict, m: dict) -> bytes:
-    """sb_umount: el bpffs que guarda el conjunto (en `pins` con inodo 0) no se desmonta, salvo el gate o vacante."""
+    """sb_umount: el bpffs que guarda el conjunto (en `pins` con inodo 0) no se desmonta, salvo el gate o vacante. Una
+    copia de ese montaje en otro espacio de montajes, que se quita solo ahí, sí (_sec_mount_copy)."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # vfsmount
@@ -2559,8 +2597,11 @@ def sec_umount_program(off: dict, m: dict) -> bytes:
         mov_reg(2, 10), add_imm(2, -40),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
+        *_sec_mount_copy(off, m),
+        "guarded",
         *_sec_who(off, m["who"], (ROLE_GATE,), "allow"),
         *_sec_vacant(m["occupied"], "allow"),
+        mov_imm(8, 0),
         mov_imm(7, PIN_MARK),
         *_sec_tail(m["tries"]),
     ])
@@ -3898,6 +3939,25 @@ def sec_programs_loaded(limit: int = 8192) -> list[list[int]] | None:
     return out
 
 
+def bpffs_mount_id(root: str, st_dev: int, mountinfo: str = "/proc/1/mountinfo") -> int:
+    """El mnt_id del montaje de bpffs con ese dispositivo en `root`, entre los del servidor (los del proceso 1).
+    MOUNT_UNKNOWN si no se puede leer, si no está o si hay más de uno (no se sabe cuál se quitaría)."""
+    root, dev = os.path.normpath(root), f"{os.major(st_dev)}:{os.minor(st_dev)}"
+    try:
+        with open(mountinfo, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return MOUNT_UNKNOWN
+    found = set()
+    for line in lines:
+        left, _, right = line.partition(" - ")
+        parts = left.split(" ")
+        if len(parts) > 4 and right.split(" ")[0] == "bpf" and parts[2] == dev and \
+                parts[4].replace("\\040", " ") == root and parts[0].isdigit():
+            found.add(int(parts[0]))
+    return found.pop() if len(found) == 1 else MOUNT_UNKNOWN
+
+
 def pin_root_covered(root: str | None = None, mountinfo: str = "/proc/self/mountinfo", visible=None) -> bool:
     """P3: ¿hay un bpffs montado en `root` que no es lo que se ve ahí? Dos maneras: lo que se ve en `root` no es un bpffs
     (otra cosa montada encima, en ese sitio o en un padre), o algo montado ENCIMA de un bpffs en ese mismo sitio (su
@@ -4195,6 +4255,7 @@ class SecretGuard:
         g.who = {(me[0], ROLE_GATE, me[1])}
         g.schema = SET_SCHEMA
         g.dir_fd = set_dir_fd(path) if path else None
+        g.hold_mount()
         return g
 
     @classmethod
@@ -4239,7 +4300,33 @@ class SecretGuard:
             off = None
         g.dir_fd = set_dir_fd(path)
         g.unheld = g.hold_links(off)
+        g.hold_mount()
         return g
+
+    def hold_mount(self, mountinfo: str = "/proc/1/mountinfo") -> int | None:
+        """En `pins`, cuál es el montaje de bpffs del servidor (bpffs_mount_id), si no es el que ya dice. Al cambiar,
+        primero la clave nueva, luego el valor y al final fuera la clave de antes: en ningún momento deja de haber uno.
+        Lo que falle deja lo que había. Devuelve el mnt_id, o None si no se pudo."""
+        fd = self.fds.get("pins")
+        if fd is None or not self.path:
+            return None
+        try:
+            st_dev = os.stat(self.path).st_dev
+            kdev, mid = kernel_dev(st_dev), bpffs_mount_id(os.path.dirname(self.path), st_dev, mountinfo)
+            items = map_items(fd, 16, 4, MAX_PINS)
+            whole, mine = file_key(kdev, 0), file_key(kdev, mid, PIN_MOUNT)
+            if whole not in items:
+                return None                    # lo que se ve en esa ruta no es el bpffs del conjunto
+            if mid != MOUNT_UNKNOWN and mine not in items:
+                map_update(fd, mine, struct.pack("<I", 1))
+            if items[whole] != struct.pack("<I", mid):
+                map_update(fd, whole, struct.pack("<I", mid))
+            for key in items:
+                if key[12:] == struct.pack("<I", PIN_MOUNT) and (key != mine or mid == MOUNT_UNKNOWN):
+                    map_delete(fd, key)
+        except (OSError, BpfError):
+            return None
+        return mid
 
     def upgrade_programs(self, btf_path: str = BTF_PATH) -> bool:
         """rev-gatepin8 (G1): el gate registrado que adopta un conjunto de esquema menor pone los programas de ahora en

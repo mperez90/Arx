@@ -399,10 +399,11 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
     conjunto de antes se daría por actualizado y se quedaría con lo de antes: esta huella lo para. Al cambiarlos: el
     esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
-    PRINTS = {7: "e71284733314674c"}   # 6 es el de sysctlguard (la release)
+    PRINTS = {7: "77adee1e800aedee"}   # 6 es el de sysctlguard (la release)
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
-           "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23}
+           "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23,
+           "m_mnt": 24, "m_id": 25, "m_group": 26, "m_parent": 27}
 
     def fingerprint(self):
         import hashlib

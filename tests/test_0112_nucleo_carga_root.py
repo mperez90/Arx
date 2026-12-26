@@ -314,6 +314,43 @@ class ThePinnedSet(unittest.TestCase):
             g.unpin()
         self.assertNotIn(name, [os.path.basename(p) for p in bpflsm.secret_sets()])
 
+    def test_the_copy_of_its_mount_in_another_namespace(self):
+        """Quitar la copia del bpffs en el espacio de montajes de un proceso se deja y no llega al del servidor; quitar el
+        del servidor, desde ahí o desde fuera, se niega y se apunta. Esta prueba es el gate; los demás no están."""
+        mounted = bpflsm.bpffs_mount_id(bpflsm.pin_root(), os.stat(bpflsm.pin_root()).st_dev)
+        self.assertNotEqual(mounted, bpflsm.MOUNT_UNKNOWN)
+        g = bpflsm.SecretGuard.create((os.getpid(), kshield.start_ticks(os.getpid())), name=bpflsm.new_set_name())
+        umount, seen = ["umount", bpflsm.pin_root()], {}
+
+        def run(*cmd):
+            got = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            noted = [a for a in bpflsm.drain_tries(g.fds["tries"], seen)[0] if a["sig"] == bpflsm.PIN_MARK]
+            self.assertTrue(os.path.isfile(os.path.join(g.path, "who")), f"{cmd}: el conjunto sigue fijado")
+            return got.returncode, noted, got.stderr
+        try:
+            whole = bpflsm.file_key(bpflsm.kernel_dev(os.stat(g.path).st_dev), 0)
+            pins = bpflsm.map_items(g.fds["pins"], 16, 4, bpflsm.MAX_PINS)
+            self.assertEqual(pins[whole], struct.pack("<I", mounted))
+            for how in ("slave", "private"):
+                code, noted, err = run("unshare", "-m", "--propagation", how, *umount)
+                self.assertEqual((code, noted), (0, []), (how, err))
+            # systemd con PrivateNetwork=yes: un /sys nuevo, sin el heredado
+            code, noted, err = run("systemd-run", "--quiet", "--wait", "-p", "PrivateNetwork=yes", "true")
+            self.assertEqual((code, noted), (0, []), err)
+            for cmd in (umount, ["unshare", "-m", "--propagation", "unchanged", *umount]):
+                code, noted, err = run(*cmd)
+                self.assertNotEqual(code, 0, cmd)
+                self.assertTrue(noted, (cmd, err))
+            # testigo: sin saber cuál es el del servidor, tampoco se quita la copia; el repaso del gate lo vuelve a poner
+            bpflsm.map_update(g.fds["pins"], whole, struct.pack("<I", bpflsm.MOUNT_UNKNOWN))
+            code, noted, err = run("unshare", "-m", "--propagation", "slave", *umount)
+            self.assertNotEqual(code, 0)
+            self.assertTrue(noted, err)
+            self.assertEqual(g.hold_mount(), mounted)
+            self.assertEqual(run("unshare", "-m", "--propagation", "slave", *umount)[:2], (0, []))
+        finally:
+            g.unpin()
+
 
 class TheList(unittest.TestCase):
     """Todo lo que carga programas en el código está en COVERED, y cada uno con una prueba que existe."""

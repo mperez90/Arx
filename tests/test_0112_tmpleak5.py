@@ -448,6 +448,7 @@ class TheEpisodeMap(unittest.TestCase):
                 mock.patch.object(bpflsm, "sec_offsets", lambda btf: collections.defaultdict(lambda: 1)), \
                 mock.patch.object(bpflsm, "BTF", lambda data: None), \
                 mock.patch.object(bpflsm, "kernel_dev", lambda d: d), \
+                mock.patch.object(bpflsm.SecretGuard, "hold_mount", lambda self: None), \
                 mock.patch("builtins.open", mock.mock_open(read_data=b"")):
             g = bpflsm.SecretGuard.create((1, 2), root=tmp, name="arx-sec-77")
             other = bpflsm.SecretGuard.create((1, 2), root=tmp)

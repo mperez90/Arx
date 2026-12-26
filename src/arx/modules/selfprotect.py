@@ -5049,6 +5049,9 @@ class Keeper:
         if now < getattr(self, "_sight_next", 0.0):
             return
         self._sight_next = now + SIGHT_EVERY_S
+        hold = getattr(self.sec, "hold_mount", None)
+        if callable(hold):
+            hold()                             # cuál es el montaje del servidor, si se volvió a montar
         told = self.__dict__.setdefault("_sight_said", {})
         try:
             covered = bpflsm.pin_root_covered()
