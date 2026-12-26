@@ -4744,6 +4744,7 @@ class Keeper:
             self._persist_auth()         # W2: lo del disco, sellado de nuevo (y la marca, gastada; Y3: o quitada)
         elif self.accts.get("accounts"):
             self._persist_if_changed()   # U1/U4: lo de este arranque, sellado para el siguiente
+        self._note_start_accounts()
         self.sg = None
         self.runs = ftguard.Runs()             # ¿corren los programas de Arx? (check_runs)
         self.to_say: list[str] = []            # lo que se dirá cuando se haya comprobado (_announce)
@@ -6431,6 +6432,16 @@ class Keeper:
         self.totp_inode = _totp_ident()
         self.totp_wait = False
         self.totp_wait_why = None
+        self._note_start_accounts()
+
+    def _note_start_accounts(self) -> None:
+        """La huella de las cuentas con las que arrancó este gate, en cuanto las tiene enteras (con sus secretos y el
+        estado comprobado). El guardián compara con ella las que conocía del gate de antes: lo que cambie después lo
+        cambia una cuenta, y no es haber vuelto con otras."""
+        if "_accounts_start" in self.__dict__ or getattr(self, "totp_wait", False) or \
+                getattr(self, "_auth_recheck", None) is not None:
+            return
+        self._accounts_start = _accounts_print(self.accts)
 
     def _totp_handed_back(self) -> bool:
         p = self.permits.get("downgrade")
@@ -10380,6 +10391,7 @@ class Keeper:
                      "unit_limits": dict(self.auth.get("unit_limits") or {}),
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "accounts_body": _accounts_body(self.accts),
+                     **({"accounts_start": self._accounts_start} if "_accounts_start" in self.__dict__ else {}),
                      **({"resealed": self._resealed()} if not getattr(self, "_return_seen", False) and
                         ((self.sealed or {}).get("reseal") or (self.sealed or {}).get("returned")) else {}),
                      "trusted": getattr(self, "trusted", None),
@@ -11187,6 +11199,7 @@ class Keeper:
         self._tidy_fails()             # la lista de equipos ya se sabe
         self._vouch_seeds()            # S1: y las semillas de secrets.json, con el estado ya comprobado
         self._totp_missing()
+        self._note_start_accounts()
         self._persist_auth()
         if getattr(self, "_auth_nv", None) is not None:
             tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
@@ -16037,7 +16050,14 @@ def _renew_while_off(timeout: float = RENEW_WAIT_S, sleep=time.sleep) -> bool:
     for unit in _UNITS:
         if _started_protected(unit) is not True:
             continue
-        if _try_restart(unit) is None:
+        rc = _try_restart(unit)
+        if rc and stop_refused((unit,))[0] is True:
+            remove_dropin()     # un guardián a medio barrido los repuso cuando ya estaba apagada
+            rc = _try_restart(unit)
+        if rc is None:
+            return False
+        if rc:
+            print(tr("⚠ systemd did not restart {unit}: look at  systemctl status {unit}", unit=unit))
             return False
         deadline = time.monotonic() + timeout
         while _started_protected(unit) is not False:
@@ -18233,6 +18253,25 @@ _gate_seen: dict = {"started": None, "accounts": None, "tainted": False, "down":
 GATE_SEEN = "gate-seen.json"
 
 
+_seen_lock = threading.RLock()     # lo que se sabe del gate: el barrido y el hilo que se entera de un cambio de cuentas
+_seen_early: list = []             # los hallazgos de ese hilo, para el barrido
+
+
+def _other_accounts(known, st: dict) -> bool:
+    """¿Tiene el gate otras cuentas que las que se le conocían? Las de ahora, o aquellas con las que arrancó: desde
+    entonces solo las cambia quien puede, a través de él."""
+    return st.get("accounts") != known and not ("accounts_start" in st and st["accounts_start"] == known)
+
+
+def follow_accounts() -> None:
+    """Del hilo que lee lo que anota el gate: las cuentas acaban de cambiar. Se apunta ya cuáles tiene, sin esperar al
+    barrido (el primero dura): si el gate se reinicia enseguida, el nuevo arranca con unas que ya se le conocen."""
+    with _seen_lock:
+        st = ask_gate({"op": "status"})
+        if isinstance(st, dict) and st.get("started") and not st.get("totp_wait"):
+            _seen_early.extend(gate_restart_findings(st))
+
+
 def _load_seen() -> dict | None:
     d = config.read_json(config.state_dir() / GATE_SEEN, {})
     return d if isinstance(d, dict) and d.get("started") else None
@@ -18485,9 +18524,9 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
                             "why": tr("anything written by hand before this version came in with them. If one of them "
                                       "is not yours, remove it:  sudo arx account remove <name>"),
                             "fp_key": f"self_accounts|migrated|{st.get('accounts')}"})
-        elif saved.get("started") != st.get("started") and saved.get("accounts") != st.get("accounts"):
+        elif saved.get("started") != st.get("started") and _other_accounts(saved.get("accounts"), st):
             out.append(_permitted_return_finding(st) if _permitted_return(st) else _restart_finding(st))
-    elif prev_started != st.get("started") and prev_accounts != st.get("accounts"):
+    elif prev_started != st.get("started") and _other_accounts(prev_accounts, st):
         if _permitted_return(st):
             out.append(_permitted_return_finding(st))
         else:
@@ -20122,7 +20161,7 @@ def gate_trusted(st: dict) -> bool:
         if saved is None:
             return True            # nunca lo vio: el primer barrido avisa de qué cuentas tomó
         started, acc = saved.get("started"), saved.get("accounts")
-    return st.get("started") == started or st.get("accounts") == acc
+    return st.get("started") == started or not _other_accounts(acc, st)
 
 
 def followed_window(st: dict | None) -> bool:
@@ -20363,11 +20402,16 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     """En cada barrido del guardián: con la protección puesta (según la configuración con la que ARRANCÓ: cambiarla en
     disco no la quita) y sin ventana abierta, el drop-in está; si alguien lo quitó, vuelve y se avisa. 0.1.2: y si el
     gate se reinició con otras cuentas, también se avisa."""
+    early: list = []
     try:     # con o sin autoprotección: el gate es quien comprueba las cuentas
-        st = ask_gate({"op": "status"})
-        extra = gate_restart_findings(st) + gate_health_findings(st)
+        with _seen_lock:
+            early, _seen_early[:] = list(_seen_early), []
+            st = ask_gate({"op": "status"})
+            extra = gate_restart_findings(st)
+        extra += gate_health_findings(st)
     except Exception:  # noqa: BLE001 - mirar al gate nunca rompe el barrido
         st, extra = None, []
+    extra = early + extra
     try:     # 0.1.2 (gatepin): el relevo de una actualización
         extra += relay_findings()
     except Exception as _err:  # noqa: BLE001
@@ -20391,6 +20435,7 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     if isinstance(st, dict) and st.get("off_vouched") is True and gate_trusted(st):
         cfg_at_start = {}   # la apagó una cuenta (arx protect off) después de arrancar: nada que reponer
         _dropin_doubt.clear()
+        _take_back()
     wait = _window_unknown(st)   # una vez por barrido: si el gate vivo calla, se le espera como mucho dos
     try:     # las unidades de Arx, como Arx las declara: sin drop-ins ajenos, habilitadas y sin máscara
         extra += keep_units(cfg_at_start, st, wait=wait)
@@ -20682,6 +20727,7 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
 
 _seen_window: dict = {"at": 0.0}   # gate-vuelve: la última ventana que el guardián vio abierta (sigue tras reiniciar el gate)
 _dropin_doubt: dict = {}           # el drop-in, repuesto sin saber aún si lo quitó una ventana (el gate que vuelve)
+_dropin_put: dict = {}             # los drop-ins que repuso este guardián, por si resulta que los quitó una cuenta
 
 
 def _let_go(st: dict | None) -> bool:
@@ -20701,11 +20747,25 @@ def _put_back(st: dict | None) -> tuple[bool | None, dict | None]:
     if _let_go(st):
         return None, st
     ok = write_dropin()
+    _dropin_put["at"] = time.time()
     after = ask_gate({"op": "status"})
     if _let_go(after):
         remove_dropin()
+        _dropin_put.clear()
         return None, after
     return ok, st
+
+
+def _take_back() -> None:
+    """Una cuenta apagó la autoprotección mientras este guardián reponía los drop-ins (el gate se reiniciaba y no lo
+    sabía decir): los suyos se quitan. Se pregunta antes y después, por si entretanto se vuelve a encender."""
+    if not _dropin_put or not _let_go(ask_gate({"op": "status"})):
+        return
+    _dropin_put.clear()
+    remove_dropin()
+    after = ask_gate({"op": "status"})
+    if isinstance(after, dict) and not _let_go(after) and settings(config.load_config())["enabled"]:
+        write_dropin()
 
 
 def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:

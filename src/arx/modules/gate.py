@@ -3818,6 +3818,8 @@ SESSION_EXEC_GAP_S = 30.0
 WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "pending"', b'"action": "bait"',
                 b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "break_ask"', b'"action": "break_open"',
                 b'"action": "secrets_wait"', b'"action": "gate_gave_up"', b'"action": "kernel_switch"')
+# y con estas, solo se apunta qué cuentas tiene el gate (selfprotect.follow_accounts), sin barrer
+ACCOUNT_ACTIONS = (b'"action": "self_account_activated"', b'"action": "self_accounts_adopted"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
@@ -3876,6 +3878,12 @@ def wake_watch_start(wake) -> bool:
             except OSError:
                 continue
             off = size
+            if any(a in chunk for a in ACCOUNT_ACTIONS):
+                try:
+                    from arx.modules import selfprotect
+                    selfprotect.follow_accounts()
+                except Exception as _err:  # noqa: BLE001 - lo verá el barrido
+                    vitals.swallowed("gate.wake_watch_start.loop", _err)
             if any(a in chunk for a in WAKE_ACTIONS):
                 _wake_state["wakes"] += 1
                 try:
