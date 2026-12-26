@@ -41,6 +41,15 @@ TAG = {"NAME": 1000, "VERSION": 1001, "RELEASE": 1002, "EPOCH": 1003, "INSTALLTI
        "FILEVERIFYFLAGS": 1045, "LONGFILESIZES": 5008, "PROVIDENAME": 1047, "PROVIDEVERSION": 1113}
 # FILEVERIFYFLAGS (rpmvf.h): lo que `rpm -V` comprueba de cada fichero; `%verify(not md5 size mtime)` los quita
 VERIFY_DIGEST, VERIFY_SIZE, VERIFY_LINKTO = 1 << 0, 1 << 1, 1 << 2
+# lo que rpm ejecuta de un paquete instalado (rpmtag.h): los guiones de instalar, quitar y transacción, el de comprobar,
+# sus intérpretes y opciones, y los disparadores (por paquete, por fichero y por transacción) con sus condiciones
+SCRIPT_TAGS = frozenset((
+    1023, 1024, 1025, 1026, 1079, 1085, 1086, 1087, 1088, 1091,          # PREIN…POSTUN, VERIFYSCRIPT y sus *PROG
+    1065, 1066, 1067, 1068, 1069, 1092,                                  # TRIGGERSCRIPTS, NAME, VERSION, FLAGS, INDEX, PROG
+    1151, 1152, 1153, 1154,                                              # PRETRANS, POSTTRANS y sus *PROG
+    5103, 5104, 5105, 5106, 5107, 5108,                                  # PREUNTRANS, POSTUNTRANS, *PROG y *FLAGS
+    5020, 5021, 5022, 5023, 5024, 5025, 5026, 5027,                      # *FLAGS de cada guion, TRIGGERSCRIPTFLAGS
+    *range(5066, 5090)))                                                 # FILETRIGGER* y TRANSFILETRIGGER*
 NULL, CHAR, INT8, INT16, INT32, INT64, STRING, BIN, STRING_ARRAY, I18NSTRING = range(10)
 FILE_CONFIG, FILE_DOC, FILE_GHOST = 1, 2, 64
 DIGEST_ALGOS = {1: "md5", 2: "sha1", 8: "sha256", 9: "sha384", 10: "sha512", 11: "sha224"}
@@ -238,6 +247,44 @@ class Header:
         if not 1 <= ril <= il:
             return None
         return HEADER_MAGIC + struct.pack(">ii", ril, rdl) + blob[8:8 + ril * 16] + blob[self._data:self._data + rdl]
+
+    def scripts_digest(self) -> tuple[str, bool]:
+        """(resumen de todo lo que rpm ejecuta de esta cabecera, ¿hay alguna de esas etiquetas fuera de la parte
+        firmada?). Se cuentan todas las entradas del índice, también las repetidas: rpm y Arx no tienen por qué quedarse
+        con la misma."""
+        import hashlib
+        blob = self._blob
+        il, dl = struct.unpack_from(">ii", blob, 0)
+        region = self.signed_region()
+        ril = struct.unpack_from(">i", region, 8)[0] if region else 0
+        h, outside, rows = hashlib.sha256(), False, []
+        for i in range(il):
+            tag, typ, off, count = struct.unpack_from(">iiii", blob, 8 + i * 16)
+            if tag in SCRIPT_TAGS:
+                rows.append((tag, typ, off, count))
+                outside = outside or (region is not None and i >= ril)
+        for tag, typ, off, count in sorted(rows):
+            h.update(struct.pack(">iii", tag, typ, count))
+            h.update(self._bytes(typ, off, count))
+        return h.hexdigest()[:24], outside
+
+    def _bytes(self, typ: int, off: int, count: int) -> bytes:
+        """Los bytes de una entrada, tal como están en la cabecera."""
+        base, end = self._data + off, len(self._blob)
+        if off < 0 or count < 0 or base > end:
+            raise HeaderError("entry out of bounds")
+        if typ in (STRING, I18NSTRING, STRING_ARRAY):
+            pos = base
+            for _ in range(1 if typ == STRING else count):
+                nul = self._blob.find(b"\0", pos, end)
+                if nul < 0:
+                    raise HeaderError("unterminated string")
+                pos = nul + 1
+            return self._blob[base:pos]
+        size = {CHAR: 1, INT8: 1, INT16: 2, INT32: 4, INT64: 8, BIN: 1}.get(typ, 0) * count
+        if base + size > end:
+            raise HeaderError("entry out of bounds")
+        return self._blob[base:base + size]
 
     def scripts(self) -> dict[str, str]:
         out = {}

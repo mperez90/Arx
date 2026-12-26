@@ -12,9 +12,17 @@
 #   (colgado, un disco que no responde) no puede dejar colgado a dpkg. Pasado el tope, la regla es la de siempre: si
 #   no contesta, no estorba; se avisa por stderr y al registro del sistema.
 [ -x /usr/bin/arx ] || exit 0
-case "${DPKG_HOOK_ACTION:-}" in remove|configure|triggers|trigproc) exit 0 ;; esac
 GUARD_TIMEOUT=20
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 $GUARD_TIMEOUT"
+# 0.1.3: los guiones de los paquetes instalados (prerm, postrm…) son lo que dpkg va a ejecutar ahora. Si alguno es
+# posterior a la última vez que Arx los miró, se le pregunta: avisa del que ya no es el del paquete. Nunca para a dpkg.
+SCRIPTS_STAMP=/run/arx/pkg-scripts.stamp
+if [ -f "$SCRIPTS_STAMP" ] && [ -n "$(find /var/lib/dpkg/info -maxdepth 1 -cnewer "$SCRIPTS_STAMP" \( -name '*.preinst' \
+    -o -name '*.postinst' -o -name '*.prerm' -o -name '*.postrm' -o -name '*.config' -o -name '*.triggers' \) \
+    -print 2>/dev/null | head -n 1)" ]; then
+  $T /usr/bin/arx authorize-upgrade --check scripts </dev/null || true
+fi
+case "${DPKG_HOOK_ACTION:-}" in remove|configure|triggers|trigproc) exit 0 ;; esac
 # Con cuentas (revisión 0.1.2, S-H3), un tope agotado es «negado»: la lentitud se puede provocar (un DNS lento, la
 # salida retenida) y «no estorba» solo vale para un Arx roto o ausente. Arx decide antes de avisar, así que el tope solo
 # se agota si Arx de verdad no contesta: se arregla Arx (systemctl status arx) y se repite.

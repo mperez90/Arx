@@ -56,6 +56,11 @@ gzip -9n -c "$ROOT/packaging/arx.1" > "$TOP/stage/arx.1.gz"
 # 0.1.2: unix_diag en cada arranque (el gate comprueba con él quién tiene el otro extremo de sus conexiones), como el .deb
 printf '%s\n' "# Arx: the gate checks who holds the other end of each of its connections (sock_diag of unix sockets)" \
   "unix_diag" > "$TOP/stage/arx-modules.conf"
+# 0.1.3: dnf y yum preguntan a Arx antes de instalar un paquete de Arx. El complemento, donde lo busca el dnf de cada
+# versión (EL9, con python3.9; EL10, con 3.12); el dnf5 de Fedora, por sus acciones (libdnf5-plugin-actions)
+install -m 0755 "$ROOT/packaging/rpm-guard" "$TOP/stage/rpm-guard"
+install -m 0644 "$ROOT/packaging/dnf-arx.py" "$TOP/stage/dnf-arx.py"
+install -m 0644 "$ROOT/packaging/dnf5-arx.actions" "$TOP/stage/arx.actions"
 cat > "$TOP/stage/arx" <<'EOF'
 #!/bin/sh
 # El primer Python ≥ 3.10 que haya: en EL9 el de sistema (python3) es 3.9 y Arx corre con python3.11 o 3.12.
@@ -84,7 +89,12 @@ BuildArch:      noarch
 Requires:       (python3.11 or python3.12 or python3.13 or python3 >= 3.10)
 Requires:       audit
 Recommends:     nftables
+Recommends:     (libdnf5-plugin-actions if libdnf5)
 %global __requires_exclude ^/usr/bin/env\$
+# el complemento de dnf va en la carpeta de cada python que lo puede leer: no ata el paquete a ninguno ni se compila
+%global __requires_exclude_from ^/usr/lib/python3
+%global __provides_exclude_from ^/usr/lib/python3
+%global __brp_python_bytecompile %{nil}
 %global _build_id_links none
 
 %description
@@ -103,8 +113,16 @@ install -D -m 0644 $TOP/stage/maintainers %{buildroot}/usr/lib/arx/keys/maintain
 install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/maintainers.sig
 install -D -m 0644 $TOP/stage/50-arx.conf %{buildroot}/etc/needrestart/conf.d/50-arx.conf
 install -D -m 0644 $TOP/stage/arx-modules.conf %{buildroot}/usr/lib/modules-load.d/arx.conf
+install -D -m 0755 $TOP/stage/rpm-guard %{buildroot}/usr/lib/arx/rpm-guard
+install -D -m 0644 $TOP/stage/dnf-arx.py %{buildroot}/usr/lib/python3.9/site-packages/dnf-plugins/arx.py
+install -D -m 0644 $TOP/stage/dnf-arx.py %{buildroot}/usr/lib/python3.12/site-packages/dnf-plugins/arx.py
+install -D -m 0644 $TOP/stage/arx.actions %{buildroot}/etc/dnf/libdnf5-plugins/actions.d/arx.actions
 
 %files
+/usr/lib/arx/rpm-guard
+/usr/lib/python3.9/site-packages/dnf-plugins/arx.py
+/usr/lib/python3.12/site-packages/dnf-plugins/arx.py
+/etc/dnf/libdnf5-plugins/actions.d/arx.actions
 /usr/lib/arx/arx.pyz
 /usr/bin/arx
 /usr/share/man/man1/arx.1.gz
@@ -359,11 +377,15 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
 fi
 exit 0
 
-%triggerprein -- arx < %{version}-%{release}
+%triggerprein -- arx <= %{version}-%{release}
 # B1 (0.1.2): una versión anterior de Arx se instala encima de esta (una bajada). Su %pre no sabe parar una unidad que
 # niega la parada a mano, y el %preun de esta corre después de él: aquí, antes que nada, la salida en orden si el permiso de
 # una cuenta para esa versión vale (la versión, del paquete que tiene abierto este rpm); sin él, nada se toca y se niega
-[ -d /run/systemd/system ] || exit 0
+# 0.1.3: también para la misma versión, que se pregunta igual que en el .deb y no se va; y sin systemd, solo la pregunta.
+# En una subida rpm llama a este mismo guion del paquete nuevo: no es una bajada, y no hay nada que preguntar
+OLD=\$(rpm -q --qf '%%{VERSION}-%%{RELEASE}\\n' arx 2>/dev/null | tail -n 1) || OLD=""
+CMP=\$(rpm --eval "%%{lua: print(rpm.vercmp('$RPMVER-$RELEASE', '\$OLD'))}" 2>/dev/null) || CMP=""
+[ -n "\$OLD" ] && [ "\$CMP" = 1 ] && exit 0
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
 @ARX_PKG_STOP@
@@ -372,6 +394,8 @@ if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
   echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; rc=3
 fi
 [ "\$rc" = 3 ] && exit 1
+[ -d /run/systemd/system ] || exit 0
+[ "\$to" = "$RPMVER-$RELEASE" ] && exit 0
 arx_leave_for_downgrade "\$to" || exit 1
 exit 0
 

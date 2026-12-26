@@ -14,6 +14,8 @@ Dos piezas, como debsums --generate=keep y los registros de transparencia, pero 
 Lo que se dice (hallazgos persistentes, en cada barrido mientras dure):
   · manifest_mismatch (crit): la distribución firmó otro contenido para esa versión (un paquete fabricado o un
     manifiesto editado);
+  · pkg_script_changed: los guiones instalados (los que dpkg o rpm ejecutan como root en la próxima transacción) no
+    son los del paquete firmado (crit), o cambiaron sin que se reinstalara el paquete (high; ver pkgscripts);
   · manifest_tamper (crit): el manifiesto cambió sin que cambiara la versión y no es una reinstalación del .deb firmado;
   · repo_key_untrusted (high, L3-4): una llave nueva en los llaveros de apt que no trajo un paquete verificado; Arx no
     la usa para verificar;
@@ -38,6 +40,7 @@ import time
 
 from arx import archivekeys, config
 from arx.i18n import tr
+from arx.modules import pkgscripts
 from arx.textio import textlines
 
 STATUS = "/var/lib/dpkg/status"
@@ -295,7 +298,10 @@ def pinned_fprs(store: dict | None = None) -> set[str]:
 
 
 # ── /var/lib/dpkg/status ────────────────────────────────────────────────────
-def read_status(path: str | None = None) -> dict:
+_LIVE = ("installed", "unpacked", "half-configured", "triggers-awaited", "triggers-pending")
+
+
+def read_status(path: str | None = None, states: tuple = _LIVE) -> dict:
     """{«nombre:arq»: {name, arch, version, conffiles: {ruta: md5}}} de lo instalado (Status: install ok installed,
     o a medio configurar: el fichero ya está en el disco)."""
     try:
@@ -316,8 +322,7 @@ def read_status(path: str | None = None) -> dict:
                 key = k.strip().lower()
                 f[key] = v.strip()
         st = f.get("status", "").split()
-        if not f.get("package") or len(st) < 3 or st[2] not in ("installed", "unpacked", "half-configured",
-                                                                 "triggers-awaited", "triggers-pending"):
+        if not f.get("package") or len(st) < 3 or st[2] not in states:
             continue
         conf = {}
         for line in textlines(f.get("conffiles", "")):
@@ -794,6 +799,149 @@ def _apt_insecure() -> list[dict]:
 
 
 # ── el paso ─────────────────────────────────────────────────────────────────
+def packages(store: dict) -> dict:
+    """Los registros de los paquetes de un sello (sin el de los guiones que no son de ninguno instalado con dpkg)."""
+    return {k: r for k, r in (store.get("pkgs") or {}).items() if k != pkgscripts.SEAL_KEY and isinstance(r, dict)}
+
+
+_deb_scripts: dict = {}     # (nombre, arquitectura) → los guiones del .deb firmado que se comparó en esta pasada
+
+
+def _compare(m: dict, data: bytes | None, s: dict) -> str:
+    """aptchain.compare, y de paso los guiones que trae ese mismo .deb (los juzga _judge_scripts)."""
+    from arx.modules import aptchain
+    if isinstance(m.get("scripts"), dict):
+        _deb_scripts[(s["name"], s["arch"])] = m["scripts"]
+    return aptchain.compare(m, data, s["conffiles"])
+
+
+def _judge_scripts(rec: dict, cur: dict | None, deb: dict | None, lvl: str | None, now: float) -> None:
+    """Los guiones instalados contra los del .deb firmado (la prueba) o, sin él, contra los sellados. Los que cuadran con
+    lo firmado se sellan; una versión que solo conoce Launchpad no da por bueno un cambio (como el manifiesto, T5)."""
+    if cur is None:
+        return
+    changed = pkgscripts.differ(rec.get("scr") or {}, cur)
+    if deb is not None and not (lvl == "launchpad" and changed):
+        wrong = pkgscripts.differ(deb, cur)
+        if not wrong:
+            rec["scr"] = cur
+            rec.pop("scr_bad", None)
+            return
+        rec["scr_bad"] = {"names": wrong, "proved": True, "st": pkgscripts.state_of(cur), "at": int(now)}
+    elif changed:
+        rec["scr_bad"] = {"names": changed, "st": pkgscripts.state_of(cur), "at": int(now)}
+
+
+def _scripts_step(pkgs: dict, inst: dict, todo: list, gone: dict, status_path: str | None) -> dict:
+    """Lee los guiones instalados, sella los de lo nuevo y pone el primero en la cola lo que cambió sin cambiar de
+    versión. Devuelve {clave: guiones de ahora}. Los de un paquete quitado sin purgar (dpkg corre su `postrm` al
+    purgarlo) se comparan con los que tenía instalado."""
+    from arx.modules import aptchain
+    here = pkgscripts.present(aptchain.DPKG_INFO)
+    out = {}
+    for key, s in inst.items():
+        cur = out[key] = pkgscripts.installed(s["name"], s["arch"], here)
+        rec = pkgs[key]
+        bad = rec.get("scr_bad") or {}
+        if not isinstance(rec.get("scr"), dict):
+            pkgs[key] = {**rec, "scr": cur}
+        elif rec["scr"] != cur:
+            if key not in todo:
+                todo.insert(0, key)
+        elif bad and not (bad.get("proved") and bad.get("st") == pkgscripts.state_of(cur)):
+            pkgs[key] = {k: v for k, v in rec.items() if k != "scr_bad"}      # volvió a como estaba
+    old = (gone.get(pkgscripts.SEAL_KEY) or {}).get("rc") or {}
+    rc = {}
+    for key, s in read_status(status_path, ("config-files",)).items():
+        cur = pkgscripts.installed(s["name"], s["arch"], here)
+        was = old.get(key) or {}
+        base = was.get("scr") if was.get("ver") == s["version"] else (gone.get(key) or {}).get("scr")
+        if not cur:
+            continue
+        if not isinstance(base, dict):
+            rc[key] = {"ver": s["version"], "scr": cur}
+            continue
+        names = [n for n in cur if base.get(n) != cur[n]]
+        rc[key] = {"ver": s["version"], "scr": base,
+                   **({"scr_bad": {"names": sorted(names), "st": pkgscripts.state_of(cur)}} if names else {})}
+    if rc:
+        pkgs[pkgscripts.SEAL_KEY] = {"ver": "", "lvl": "scripts", "rc": rc}
+    return out
+
+
+def _rpm_scripts_step(pkgs: dict, before: dict, certs: list) -> None:
+    got = pkgscripts.rpm_sweep(before.get("rpm") or {}, certs)
+    if got is None:             # la base no contestó: se queda lo de antes
+        if before:
+            pkgs[pkgscripts.SEAL_KEY] = before
+        return
+    now, bad = got
+    pkgs[pkgscripts.SEAL_KEY] = {"ver": "", "lvl": "scripts", "rpm": now, **({"rpm_bad": bad} if bad else {})}
+
+
+def _scr_item(key: str, rec: dict) -> str:
+    return f"scripts|{key}|{rec.get('ver')}|{(rec.get('scr_bad') or {}).get('st')}"
+
+
+def script_finding(key: str, ver, names: list, proved: bool, item: str) -> dict:
+    what = ", ".join(names)[:120]
+    if proved:
+        detail = tr("package {pkg} {ver}: its installed scripts ({names}) are not the ones in the package the "
+                    "distribution signed", pkg=key, ver=ver, names=what)
+    else:
+        detail = tr("package {pkg} {ver}: its installed scripts ({names}) changed without the package being installed "
+                    "again", pkg=key, ver=ver, names=what)
+    return {"sev": "crit" if proved else "high", "kind": "pkg_script_changed", "set": "pkg_trust", "item": item,
+            "detail": detail,
+            "why": tr("the package manager runs them as root the next time it upgrades, removes or configures that "
+                      "package. Before that, put the originals back with  apt-get download  and  dpkg-deb -e  (or  dnf "
+                      "reinstall ); if you edited them yourself:  sudo arx accept"),
+            "target": {"package": key, "version": ver}, "fp_key": f"pkg_script_changed|{key}"}
+
+
+def _script_findings(store: dict, known: set) -> list[dict]:
+    pkgs = store.get("pkgs") or {}
+    extra = pkgs.get(pkgscripts.SEAL_KEY) or {}
+    out = []
+    for key, rec in [*packages(store).items(), *(extra.get("rc") or {}).items()]:
+        bad = rec.get("scr_bad")
+        if bad and _scr_item(key, rec) not in known:
+            out.append(script_finding(key, rec.get("ver"), bad.get("names") or [], bool(bad.get("proved")),
+                                      _scr_item(key, rec)))
+    for b in extra.get("rpm_bad") or []:
+        item = f"scripts|{b.get('nevra')}|{b.get('why')}|{b.get('d')}"
+        if item not in known:
+            out.append(script_finding(b.get("nevra"), "", [tr("rpm scriptlets and triggers")],
+                                      b.get("why") != "changed", item))
+    return out
+
+
+def scripts_before_transaction(info: str | None = None) -> list[dict]:
+    """Lo que pregunta el gancho de dpkg antes de cada operación: los guiones que ya no son los sellados, de los paquetes
+    que siguen en la versión sellada. No comprueba firmas (dpkg espera): eso, la próxima pasada. No decide nada."""
+    from arx.modules import aptchain
+    store = load()
+    if bound(store) == "tampered":
+        return []
+    if STATUS == _REAL_STATUS and dpkg_busy(locks=()) == "updates":
+        return []     # una transacción cortada: los guiones ya son los nuevos y status aún no lo dice
+    here = pkgscripts.present(info or aptchain.DPKG_INFO)
+    known, out = _accepted(), []
+    rc = ((store.get("pkgs") or {}).get(pkgscripts.SEAL_KEY) or {}).get("rc") or {}
+    for states, recs in ((_LIVE, packages(store)), (("config-files",), rc)):
+        for key, s in read_status(None, states).items():
+            rec = recs.get(key) or {}
+            if rec.get("ver") != s["version"] or not isinstance(rec.get("scr"), dict):
+                continue
+            cur = pkgscripts.installed(s["name"], s["arch"], here)
+            names = pkgscripts.differ(rec["scr"], cur) if states is _LIVE else \
+                [n for n in cur if rec["scr"].get(n) != cur[n]]
+            item = _scr_item(key, {"ver": s["version"], "scr_bad": {"st": pkgscripts.state_of(cur)}})
+            if names and item not in known:
+                out.append(script_finding(key, s["version"], names, False, item))
+    return out
+
+
 def _record_for(store: dict, pkg: str) -> dict | None:
     pkgs = store.get("pkgs") or {}
     if pkg in pkgs:
@@ -854,7 +1002,8 @@ def due(now: float | None = None) -> bool:
         gen = None
     cap = _deferred_cap()
     capped = cap is not None and time.time() >= cap
-    if not (_last[1] != gen or not _last[0] or now - _last[0] >= EVERY_S or capped):
+    capped_or = capped or _scripts_moved(now)
+    if not (_last[1] != gen or not _last[0] or now - _last[0] >= EVERY_S or capped_or):
         return False
     if _backend() == "dpkg" and dpkg_busy():
         if cap is not None:
@@ -867,6 +1016,58 @@ def due(now: float | None = None) -> bool:
         _busy_wall[0] = 0.0
     _busy_since[0] = 0.0
     return True
+
+
+SCRIPTS_LOOK_S = 60.0
+SCRIPTS_STAMP, SCRIPTS_SAID = "pkg-scripts.stamp", "pkg-scripts.said"
+_scr_look: list = [0.0, None, False]    # última mirada, la firma de los guiones en la última pasada, ¿han cambiado?
+
+
+def _scripts_moved(now: float) -> bool:
+    """¿Ha cambiado algún guion de dpkg desde la última pasada? Como mucho una mirada por minuto (un listado y un stat por
+    guion): editar uno en el sitio no mueve la base."""
+    if _backend() != "dpkg" or _scr_look[1] is None:
+        return False
+    if now - _scr_look[0] >= SCRIPTS_LOOK_S:
+        from arx.modules import aptchain
+        _scr_look[0] = now
+        _scr_look[2] = pkgscripts.signature(aptchain.DPKG_INFO) != _scr_look[1]
+    return _scr_look[2]
+
+
+def _scripts_stamp(started_ns: int) -> None:
+    """La hora de la última mirada, para el gancho de dpkg (packaging/dpkg-guard): solo pregunta a Arx si hay un guion
+    posterior."""
+    base = config.run_dir()
+    if base is None:
+        return
+    try:
+        path = base / SCRIPTS_STAMP
+        config.write_file(path, "")
+        os.utime(path, ns=(started_ns, started_ns))
+    except Exception:  # noqa: BLE001 - sin la marca, el gancho pregunta siempre
+        pass
+
+
+def hook_scripts() -> list[dict]:
+    """El gancho de dpkg: lo que hay que decir ahora de los guiones que están a punto de correr (una vez cada cosa)."""
+    started = time.time_ns()
+    found = scripts_before_transaction()
+    if not found:
+        _scripts_stamp(started)
+        return []
+    base = config.run_dir()
+    said_path = base / SCRIPTS_SAID if base is not None else None
+    try:
+        said = json.loads(said_path.read_bytes()) if said_path is not None else []
+        said = said if isinstance(said, list) else []
+    except (OSError, ValueError):
+        said = []
+    new = [f for f in found if f["item"] not in said]
+    if new and said_path is not None:
+        with contextlib.suppress(Exception):
+            config.write_file(said_path, json.dumps((said + [f["item"] for f in new])[-500:]))
+    return new
 
 
 def _deferred_cap() -> float | None:
@@ -889,7 +1090,12 @@ def update_safely(record=None, wait: float = 0.0) -> bool:
         _last[1] = pkgdb.generation()
         _last[0] = time.monotonic()
         _unsaid[0] = 0.0
+        from arx.modules import aptchain
+        started = time.time_ns()
+        _scr_look[:] = [_last[0], pkgscripts.signature(aptchain.DPKG_INFO) if _backend() == "dpkg" else None, False]
         res = update(record=record)
+        if _scr_look[1] is not None and not res.get("unsaid"):
+            _scripts_stamp(started)
         if res.get("left"):     # una transacción grande: lo que quedó, en un minuto (no en seis horas)
             _last[0] = time.monotonic() - EVERY_S + 60
     except Exception:  # noqa: BLE001 - un fallo aquí no tumba al guardián; lo dice vitals por el hilo
@@ -1033,16 +1239,19 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                          "prev": rec.get("ver"), "prev_lvl": rec.get("lvl"), "txn": True,
                          **({"prev_files": rec["files"]} if rec.get("files") else {})}
             todo.insert(0, key)
-    for gone in [k for k in pkgs if k not in inst]:
-        del pkgs[gone]
+    removed = {k: pkgs.pop(k) for k in [k for k in pkgs if k not in inst]}
+    scr_now = _scripts_step(pkgs, inst, todo, removed, status_path) if _backend() == "dpkg" else {}
+    _deb_scripts.clear()
     # 3) verificar (lo cambiado primero, luego lo sensible)
     prio = {n: i for i, n in enumerate(PRIORITY)}
+
+    moved = {k for k, cur in scr_now.items() if pkgs[k].get("scr") != cur}   # guiones cambiados
 
     def order(k):
         """Lo cambiado primero; luego lo que ya tiene su .deb a mano (no cuesta descarga), lo sensible y lo que hace
         más que no se intenta (así lo que no se puede verificar no deja sin turno al resto)."""
         r, s = pkgs[k], inst[k]
-        hot = 0 if (r.get("changed") or r.get("lvl") == "pending") else 1
+        hot = 0 if (r.get("changed") or r.get("lvl") == "pending" or k in moved) else 1
         local = 0 if aptchain.local_debs(s["name"], s["version"], s["arch"]) else 1
         return (hot, local, prio.get(k.split(":", 1)[0], len(prio)), r.get("tried") or 0)
     if relook or first or state == "tampered":
@@ -1060,13 +1269,15 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     todo.sort(key=order)
     # revisión de L3 (R2): lo de una transacción con su .deb a mano (el depósito o la caché de apt) se verifica entero,
     # sin el tope por pasada (no cuesta descarga); el tope es para lo que hay que bajar
-    hot_local = [k for k in todo if (pkgs[k].get("txn") or pkgs[k].get("changed"))
+    hot_local = [k for k in todo if (pkgs[k].get("txn") or pkgs[k].get("changed") or k in moved)
                  and aptchain.local_debs(inst[k]["name"], inst[k]["version"], inst[k]["arch"])]
     rest = [k for k in todo if k not in set(hot_local)]
-    left = sum(1 for k in rest[VERIFY_PER_RUN:] if pkgs[k].get("txn") or pkgs[k].get("changed"))
+    left = sum(1 for k in rest[VERIFY_PER_RUN:] if pkgs[k].get("txn") or pkgs[k].get("changed") or k in moved)
     todo = hot_local + rest[:VERIFY_PER_RUN]
     _revocations(store, anchors, now)   # rev-firmas (H1): una llave fijada revocada no verifica nada nuevo
     certs = anchor_certs(store, set(anchors))   # las de esta pasada (ya atadas: fijadas, selladas o aceptadas)
+    if _backend() == "rpm":
+        _rpm_scripts_step(pkgs, removed.get(pkgscripts.SEAL_KEY) or {}, certs)
     _snap_certs[0] = certs
     _snap_left[0] = SNAPSHOT_PER_RUN
     _apt_left[0] = APT_PER_RUN
@@ -1174,13 +1385,15 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                 rec["bad"] = {"kind": "unverified", "md5": rec.get("md5"), "at": int(now),
                               **({"nospace": True} if aptchain.deb_filename(s["name"], s["version"], s["arch"])
                                  in _skipped() else {})}
+        _judge_scripts(rec, scr_now.get(key), _deb_scripts.pop((s["name"], s["arch"]), None), lvl, now)
         pkgs[key] = rec
     # H6: si dpkg empezó otra transacción mientras se verificaba (la base cambió o está a medias), un manifiesto
     # «cambiado sin cambiar de versión» de esta pasada puede ser solo lo que dpkg aún no terminó: no se dice todavía;
     # la pasada se repite en cuanto dpkg acabe (con `left`, en un minuto)
     deferred = [k for k in todo if (pkgs[k].get("bad") or {}).get("kind") == "tamper"
                 and (pkgs[k].get("bad") or {}).get("at") == int(now)
-                and (before_recs[k].get("bad") or {}).get("kind") != "tamper"]
+                and (before_recs[k].get("bad") or {}).get("kind") != "tamper"
+                or (pkgs[k].get("scr_bad") or {}).get("at") == int(now) and not before_recs[k].get("scr_bad")]
     redeferred: set = set()
     if deferred and _unsettled(gen0, status_path):
         # A2 (revisión): cada paquete se aplaza como mucho BUSY_MAX_S desde la primera vez (dpkg «a medias» para siempre
@@ -1192,7 +1405,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                 redeferred.add(k)
                 left += 1
             else:
-                pkgs[k] = {**pkgs[k], "bad": {**pkgs[k]["bad"], "busy": True}}
+                pkgs[k] = {**pkgs[k], **({"bad": {**pkgs[k]["bad"], "busy": True}} if pkgs[k].get("bad") else {})}
                 pkgs[k].pop("deferred_since", None)
     for k in todo:   # juzgado (o sin nada que aplazar): el plazo empieza de nuevo la próxima vez
         if "deferred_since" in pkgs[k] and k not in redeferred:
@@ -1206,6 +1419,8 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                 rec["md5"] = bad["md5"]
             rec["lvl"] = "accepted"
             pkgs[key] = rec
+        if rec.get("scr_bad") and key in scr_now and _scr_item(key, rec) in accepted:
+            pkgs[key] = {**{k: v for k, v in rec.items() if k != "scr_bad"}, "scr": scr_now[key]}
     store["pkgs"] = pkgs
     store["budget"] = budget
     if left == 0:   # una pasada completa: nada de una transacción quedó para luego (KEYRING_WAIT_PASSES)
@@ -1225,16 +1440,16 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         store["sealed_at"] = int(now)
         if not _may_write("pkgseal", hashlib.sha256(config.serialized(store)).hexdigest()):
             # el gate no tomó la huella: ni registro ni fichero (el registro nombraría una raíz que el disco no tiene)
-            return {"pkgs": len(pkgs), "unsaid": True}
+            return {"pkgs": len(packages(store)), "unsaid": True}
         from arx.modules import response
         entry = {"kind": "pkg_manifest_sealed", "sev": "info", "root": store["root"], "prev": old_root,
                  "anchors": sorted(anchors), "distro": sealed_distro, "revoked": sealed_revoked,
                  "revoked_subs": sealed_subs,
-                 "packages": len(pkgs),
+                 "packages": len(packages(store)),
                  "signed": sum(1 for r in pkgs.values() if r.get("lvl") == "signed"),
                  "fp_key": "pkg_manifest_sealed",
                  "detail": tr("package manifests sealed: {n} packages, {s} verified against the distribution's "
-                              "signature", n=len(pkgs), s=sum(1 for r in pkgs.values() if r.get("lvl") == "signed"))
+                              "signature", n=len(packages(store)), s=sum(1 for r in pkgs.values() if r.get("lvl") == "signed"))
                  + ("; " + "; ".join(events) if events else "")}
         _remember_seal(entry)
         response.record(entry)
@@ -1254,7 +1469,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         snapshot.clear()
     except Exception:  # noqa: BLE001
         pass
-    return {"packages": len(pkgs), "verified": verified, "mismatch": mismatched, "anchors": len(anchors),
+    return {"packages": len(packages(store)), "verified": verified, "mismatch": mismatched, "anchors": len(anchors),
             "untrusted_keys": len(untrusted), "left": left}
 
 
@@ -1409,7 +1624,7 @@ def _from_snapshot(s: dict, download: bool, budget: list[int], seen: dict | None
     try:
         m = aptchain.deb_manifest(path)
         if m and m["sha256"] == sha:
-            lvl = aptchain.compare(m, data, s["conffiles"])
+            lvl = _compare(m, data, s)
             return ("launchpad" if launchpad and lvl == "signed" else lvl), sha
     finally:
         try:
@@ -1459,7 +1674,7 @@ def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
         if m and m["sha256"] in shas:
             if str(deb).startswith(str(spool_dir())):
                 _used_debs.add(str(deb))   # M3: ya cumplió; sale del depósito en esta pasada
-            return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
+            return _compare(m, data, s), m["sha256"]
     if not download:
         return "unavailable", None
     tmpdir = config.state_dir() / "pkgdebs-dl"
@@ -1484,7 +1699,7 @@ def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
                 m = aptchain.deb_manifest(got)
                 if m and m["sha256"] == r["sha256"]:
                     _nodeb.pop(s["name"], None)
-                    return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
+                    return _compare(m, data, s), m["sha256"]
             finally:
                 try:
                     os.unlink(got)
@@ -1626,7 +1841,7 @@ def _self_by_sums(s: dict, data, download: bool, budget: list[int]) -> tuple[str
         if _sha256_of(str(deb)) in wanted:
             m = aptchain.deb_manifest(deb)
             if same(m):
-                return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
+                return _compare(m, data, s), m["sha256"]
     if not download or not names:
         return "unavailable", None
     tmpdir = config.state_dir() / "pkgdebs-dl"
@@ -1648,7 +1863,7 @@ def _self_by_sums(s: dict, data, download: bool, budget: list[int]) -> tuple[str
                     out.write(chunk)
             budget[1] -= n
             if _sha256_of(dest) == sums[name] and same(m := aptchain.deb_manifest(dest)):
-                return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
+                return _compare(m, data, s), m["sha256"]
         except Exception:  # noqa: BLE001 - sin red: se intenta en la pasada siguiente
             pass
         finally:
@@ -1687,7 +1902,7 @@ def _verify_self(s: dict, download: bool, budget: list[int], rec: dict) -> tuple
                 if str(deb).startswith(str(spool_dir())):
                     _used_debs.add(str(deb))
                 rec["self"] = {"ver": s["version"], "at": int(time.time()), "status": "found"}
-                return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
+                return _compare(m, data, s), m["sha256"]
     if not asked:
         status, st = _self_statement(s["version"], download, rec)
     if status != "found" and not keys:   # S3: con llave del mantenedor fijada, manda su declaración
@@ -1711,7 +1926,7 @@ def _verify_self(s: dict, download: bool, budget: list[int], rec: dict) -> tuple
         return "unavailable", None
     try:
         m = aptchain.deb_manifest(got)
-        return (aptchain.compare(m, data, s["conffiles"]), m["sha256"]) if m else ("unavailable", None)
+        return (_compare(m, data, s), m["sha256"]) if m else ("unavailable", None)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(got)
@@ -1898,8 +2113,9 @@ def findings(known=None) -> list[dict]:
                                      "the signature"),
                         "why": tr("only root can rewrite Arx's state, and only Arx writes it"),
                         "target": {"file": str(_path())}, "fp_key": "pkg_seal_tampered"})
+    out += _script_findings(store, known)
     pending_old = []
-    for key, rec in (store.get("pkgs") or {}).items():
+    for key, rec in packages(store).items():
         if rec.get("lvl") == "pending" and not rec.get("bad") and not rec.get("idx") \
                 and isinstance(rec.get("at"), (int, float)) and time.time() - rec["at"] > PENDING_MAX_S:
             pending_old.append(key)

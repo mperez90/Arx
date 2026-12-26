@@ -256,12 +256,22 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
     """rc14: bajar de versión o quitar Arx, con el permiso de una cuenta («configure»), 15 min. `--check` es para los
     scripts del paquete (sin preguntas: sale 0 si se puede)."""
     from arx import accounts
+    from arx.modules import pkgopened
     from arx.modules import upgrade_permit as up
     if not _is_root():
         print(tr("This needs root:  sudo arx authorize-upgrade …"))
         return 1
     if getattr(args, "mark_refused", False):
         return 0 if up.mark_refused() else 1   # B1: que el gate anote la transacción cuya bajada no apartó a Arx
+    if args.check == "scripts":
+        # 0.1.3: el gancho de dpkg, cuando hay guiones de paquetes posteriores a la última mirada. Avisa y no decide
+        import sys
+        from arx.modules import pkgseal
+        for f in pkgseal.hook_scripts():
+            up._record(f["kind"], f["sev"], f["detail"], target=f["target"])
+            up._say("⚠ Arx: " + f["detail"] + ". " + f["why"], True)
+            print("arx: " + f["detail"], file=sys.stderr)
+        return 0
     if args.check == "stop":
         # 0.1.2: lo que decidiría el guardián en marcha si el paquete que se instala ahora le pidiera parar (el preinst
         # y el %pre lo preguntan antes de parar nada). 3 = lo negaría; 1 = no se pudo saber (el paquete sigue y el
@@ -299,8 +309,26 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
             return 0
     if args.check:
         import sys
-        ok, msg = up.check(args.check, args.to, background=True,   # S-H3: decide antes de avisar
-                           path=getattr(args, "file", None))       # L3-5: y si es el que firmó el mantenedor
+        path, snap = getattr(args, "file", None), None
+        if args.check == "opened":      # el prerm: lo que dpkg ha sacado del paquete, contra lo que dejó pasar el gancho
+            ok, msg = pkgopened.control(path or "/var/lib/dpkg/tmp.ci")
+        elif args.check == "after":     # el postinst: solo registra y avisa
+            from arx import __version__
+            for line in pkgopened.after(version=__version__):
+                print("arx: " + line, file=sys.stderr)
+            return 0
+        else:
+            if args.check == "upgrade" and path and (snap := up.snapshot(path)) is not None:
+                # la versión y la firma, de una sola lectura del fichero: lo que se apunta es lo que se miró
+                path = snap.path
+                args.to = up._package_version(path) or args.to
+            ok, msg = up.check(args.check, args.to, background=True,   # S-H3: decide antes de avisar
+                               path=path)                              # L3-5: y si es el que firmó el mantenedor
+            if ok and snap is not None and snap.kind == "deb":
+                try:
+                    pkgopened.approve(snap, args.to)
+                except Exception:  # noqa: BLE001 - sin apuntarlo, el prerm lo vuelve a decidir
+                    pass
         if msg:
             print(msg, file=sys.stderr)
         return 0 if ok else 3   # 3 = negado: lo único que hace abortar al paquete (un Arx roto no bloquea quitarlo)
@@ -1330,7 +1358,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aup.add_argument("--to", default=None, help=tr("the exact older version to go back to, or the installed one to "
                                                       "install it again"))
     p_aup.add_argument("--remove", action="store_true", help=tr("allow removing Arx"))
-    p_aup.add_argument("--check", choices=["upgrade", "remove", "stop"], default=None,
+    p_aup.add_argument("--check", choices=["upgrade", "remove", "stop", "scripts", "opened", "after"], default=None,
                        help=tr("for the package scripts: exit 0 if it is allowed"))
     p_aup.add_argument("--file", default=None, help=argparse.SUPPRESS)   # L3-5: el paquete que se va a instalar
     p_aup.add_argument("--mark-refused", action="store_true", help=argparse.SUPPRESS)   # B1: el prerm de una bajada

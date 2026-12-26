@@ -556,7 +556,7 @@ class Snap:
 
     def __init__(self, orig: str, data: bytes):
         self.orig = orig
-        self.kind = "deb" if orig.endswith(".deb") else "rpm"
+        self.kind = "deb" if orig.endswith(".deb") or data[:8] == b"!<arch>\n" else "rpm"
         self.sha256 = hashlib.sha256(data).hexdigest()
         self.fd = None
         if hasattr(os, "memfd_create"):
@@ -767,7 +767,7 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, wit
                 argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
         except OSError:
             continue
-        if not argv or not {os.path.basename(a) for a in argv[:2]} & set(selfprotect.PKG_TOOLS):
+        if not argv or not selfprotect._named_manager(argv):
             continue
         idents = _manager_idents() if idents is None else idents
         if not _real_manager(proc, p, argv, idents):

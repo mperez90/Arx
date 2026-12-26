@@ -1146,7 +1146,7 @@ def check_packages(c: dict) -> dict:
     fuentes de apt/dnf que Arx no reconoce."""
     from arx.modules import pkgseal
     st = pkgseal.load()
-    pkgs = st.get("pkgs") or {}
+    pkgs = pkgseal.packages(st)
     if not st.get("sealed"):
         return _check("packages", OK, tr("package manifests not sealed yet (the guard does it in the background)"))
     levels: dict[str, int] = {}

@@ -56,7 +56,7 @@ def rpm_trigger() -> str:
                           check=True).stdout
     from _pkg_scripts import inline
     spec = inline(spec)
-    head = "\n%triggerprein -- arx < %{version}-%{release}\n"
+    head = "\n%triggerprein -- arx <= %{version}-%{release}\n"
     assert spec.count(head) == 1
     return "#!/bin/sh\n" + spec.split(head, 1)[1].split("\n%postun\n", 1)[0] + "\n"
 

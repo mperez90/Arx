@@ -1,0 +1,2 @@
+# Arx: before dnf5 installs an Arx package, ask the installed Arx. Only a refusal stops the transaction.
+pre_transaction:arx:in:enabled=host-only raise_error=1:/usr/lib/arx/rpm-guard ${pkg.version}-${pkg.release}

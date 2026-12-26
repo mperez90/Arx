@@ -7897,6 +7897,12 @@ ES = {
         '{by} permitió quitar Arx durante 15 min',
     '{by} allowed going back to Arx {to} for 15 min':
         '{by} permitió volver a Arx {to} durante 15 min',
+    'the Arx package that dpkg opened is not the one that was checked ({to}): refused':
+        'el paquete de Arx que abrió dpkg no es el que se comprobó ({to}): negado',
+    'the files of an Arx package were not the ones that were checked ({files}): the change was undone':
+        'los ficheros de un paquete de Arx no eran los que se comprobaron ({files}): el cambio se deshizo',
+    'the Arx package that was installed has files that the checked one did not ({files})':
+        'el paquete de Arx que se instaló tiene ficheros que el comprobado no traía ({files})',
     'someone tried to remove Arx without a permit':
         'alguien intentó quitar Arx sin permiso',
     'someone tried to take Arx back to {to} without a permit':
@@ -15450,4 +15456,12 @@ ES = {
         'reinicia el servicio: si fue la operación de paquetes, no volverá',
     'a library or a PAM module inside a service that checks passwords sees them all and decides who gets in: if you installed it yourself, accept it; if not, keep a copy, reinstall the package of the service (and libpam) and change the passwords used since then':
         'una biblioteca o un módulo PAM dentro de un servicio que comprueba contraseñas las ve todas y decide quién entra: si la instalaste tú, acéptala; si no, guarda una copia, reinstala el paquete del servicio (y libpam) y cambia las contraseñas usadas desde entonces',
+    'package {pkg} {ver}: its installed scripts ({names}) are not the ones in the package the distribution signed':
+        'paquete {pkg} {ver}: sus guiones instalados ({names}) no son los del paquete que firmó la distribución',
+    'package {pkg} {ver}: its installed scripts ({names}) changed without the package being installed again':
+        'paquete {pkg} {ver}: sus guiones instalados ({names}) cambiaron sin que se reinstalara el paquete',
+    'the package manager runs them as root the next time it upgrades, removes or configures that package. Before that, put the originals back with  apt-get download  and  dpkg-deb -e  (or  dnf reinstall ); if you edited them yourself:  sudo arx accept':
+        'el gestor de paquetes los ejecuta como root la próxima vez que actualice, quite o configure ese paquete. Antes de eso, recupera los originales con  apt-get download  y  dpkg-deb -e  (o  dnf reinstall ); si los editaste tú:  sudo arx accept',
+    'rpm scriptlets and triggers':
+        'guiones y disparadores de rpm',
 }

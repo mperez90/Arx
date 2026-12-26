@@ -276,6 +276,7 @@ def dpkg_check(disk: Disk) -> dict | None:
     info = disk.listdir("/var/lib/dpkg/info")
     if not info:
         return None
+    from arx.modules import pkgdb
     conf = _dpkg_conffiles(disk)
     div = _diversions(disk)
     owned: set[str] = {disk.canon(to) for to, _by in div.values()}

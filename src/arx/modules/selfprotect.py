@@ -15281,6 +15281,15 @@ def _holds_arx_package(proc: str, pid: str) -> bool:
     return False
 
 
+def _named_manager(argv: list[str]) -> bool:
+    """¿Esa orden se llama como un gestor de paquetes? dnf y yum, en las de Red Hat, son `python3 -s /usr/bin/dnf …`: el
+    programa va tras las opciones del intérprete."""
+    names = {os.path.basename(a) for a in argv[:2]}
+    if argv and os.path.basename(argv[0]).startswith(("python", "platform-python")):
+        names.add(os.path.basename(next((a for a in argv[1:] if not a.startswith("-")), "")))
+    return bool(names & set(PKG_TOOLS))
+
+
 def _is_arx_manager(proc: str, p: str) -> bool:
     """¿Ese proceso es un gestor de paquetes (por su orden) que instala, actualiza o quita Arx?"""
     try:
@@ -15290,10 +15299,7 @@ def _is_arx_manager(proc: str, p: str) -> bool:
         return False
     if not argv:
         return False
-    names = {os.path.basename(a) for a in argv[:2]}
-    if os.path.basename(argv[0]).startswith(("python", "platform-python")):
-        names.add(os.path.basename(next((a for a in argv[1:] if not a.startswith("-")), "")))
-    if not names & set(PKG_TOOLS):
+    if not _named_manager(argv):
         return False
     return any(re.search(r"(?:^|[/_\s])arx(?:[_.:=\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p)
 
@@ -15371,11 +15377,7 @@ def package_manager(proc: str = "/proc", strict: bool = False) -> int | None:
             continue
         if not argv:
             continue
-        names = {os.path.basename(a) for a in argv[:2]}
-        if os.path.basename(argv[0]).startswith(("python", "platform-python")):
-            # dnf y yum en las de Red Hat: `python3 -s /usr/bin/dnf …` (el programa, tras las opciones del intérprete)
-            names.add(os.path.basename(next((a for a in argv[1:] if not a.startswith("-")), "")))
-        if not names & set(PKG_TOOLS):
+        if not _named_manager(argv):
             continue
         # «arx:amd64»: apt le da a dpkg el paquete con su arquitectura (--remove, --purge)
         if any(re.search(r"(?:^|[/_\s])arx(?:[_.:=\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p):

@@ -298,6 +298,11 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
   fi
 fi
 rm -f /run/arx/package-transaction
+# 0.1.3: lo que haya que decir de los ficheros que puso dpkg (los que se deshicieron, o alguno de más)
+if [ -e /run/arx/package-opened.json ] || [ -e /run/arx/package-mismatch ]; then
+  A=""; command -v timeout >/dev/null 2>&1 && A="timeout -k 5 20"
+  $A /usr/bin/arx authorize-upgrade --check after || true
+fi
 # 0.1.2: en una actualización de un Arx ya configurado, una línea (de qué versión a cuál) y lo que quede pendiente;
 # la guía de instalación, solo cuando aún no está configurado
 NEW=$(/usr/bin/arx --version 2>/dev/null | sed -n 's/^Arx //p')
@@ -338,11 +343,29 @@ late() {   # 124/137: el tope; con cuentas, «negado»
   if governed; then echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; return 0; fi
   return 1
 }
-# O-N1: a una versión mayor que esta (@ARX_DEB_VERSION@) no se pregunta
+# 0.1.3: lo que dpkg ha sacado del paquete (tmp.ci), contra lo que dejó pasar el gancho, y se deja apuntado qué ficheros
+# trae, para el postrm. Si se niega, no se prueba con el prerm del paquete nuevo: es parte de lo que se niega.
+CI="${DPKG_ADMINDIR:-/var/lib/dpkg}/tmp.ci"
+refused() { rm -f "$CI/prerm"; exit 1; }
+if [ "$1" = "upgrade" ] && [ -n "$2" ]; then
+  rm -f /run/arx/package-files /run/arx/package-mismatch
+  if [ -d "$CI" ]; then
+    rc=0; $T arx authorize-upgrade --check opened --file "$CI" || rc=$?
+    if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+      if ! dpkg --compare-versions "$2" gt "@ARX_DEB_VERSION@" 2>/dev/null; then
+        if late; then rc=3; fi
+      elif grep -qsE '^[[:space:]]*(sk-|ssh-|ecdsa-)' /usr/lib/arx/keys/maintainers /var/lib/arx/maintainers.pinned; then
+        echo "arx: the package check did not answer in 20 s and a newer Arx has to be one its maintainer signed: refused (fix Arx: systemctl status arx)" >&2; rc=3
+      fi
+    fi
+    if [ "$rc" = 3 ]; then refused; fi
+  fi
+fi
+# O-N1: a una versión mayor que esta (@ARX_DEB_VERSION@) no se pregunta por el permiso
 if [ "$1" = "upgrade" ] && [ -n "$2" ] && ! dpkg --compare-versions "$2" gt "@ARX_DEB_VERSION@" 2>/dev/null; then
   rc=0; $T arx authorize-upgrade --check upgrade --to "$2" || rc=$?
   { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && late && rc=3
-  [ "$rc" = 3 ] && exit 1
+  [ "$rc" = 3 ] && refused
   # B1: una bajada autorizada. El preinst de la versión anterior no sabe parar una unidad que niega la parada a mano: el
   # gate se va aquí (lo decide él, con el permiso que acaba de usar esta transacción) y, ya fuera, sus drop-ins
   if [ -d /run/systemd/system ] && dpkg --compare-versions "$2" lt "@ARX_DEB_VERSION@" 2>/dev/null; then
@@ -403,7 +426,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
 fi
 exit 0
 EOF
-sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/prerm"
+sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/g" "$PKG/DEBIAN/prerm"
 rm -f "$PKG/DEBIAN/prerm.bak"
 python3 - "$PKG/DEBIAN/prerm" "$ROOT/packaging/pkg-stop.sh" <<'PY'
 import sys
@@ -426,6 +449,31 @@ set -e
 # así que se vuelve a arrancar el Arx que corría. Al venir de ≤0.0.8, su postinst abort-upgrade no lo haría.
 @ARX_PKG_STOP@
 case "$1" in abort-upgrade|abort-install) rm -f /run/arx/package-transaction /run/arx/planned-stop ;; esac
+# 0.1.3: los ficheros nuevos ya están en su sitio y dpkg aún puede deshacer: tienen que ser los del paquete que se dejó
+# pasar (la lista la dejó el prerm). Uno que no: se sale con error, y dpkg repone los de antes. Un fichero desviado
+# (dpkg-divert) se mira donde está. El postrm del paquete nuevo, que dpkg prueba después, es este mismo.
+SUMS=/run/arx/package-files
+if { [ "$1" = "upgrade" ] || [ "$1" = "failed-upgrade" ]; } && [ -s "$SUMS" ] && command -v sha256sum >/dev/null 2>&1; then
+  bad=""
+  [ -f /usr/bin/arx ] || bad="usr/bin/arx"
+  for f in $(cd / && sha256sum -c --ignore-missing --quiet "$SUMS" 2>/dev/null | sed -n 's/: FAILED.*$//p'); do
+    real=$(dpkg-divert --truename "/$f" 2>/dev/null) || real=""
+    [ -n "$real" ] || real="/$f"
+    want=$(awk -v f="$f" '$2 == f {print $1}' "$SUMS")
+    [ "$real" != "/$f" ] && { [ ! -e "$real" ] || [ "$(sha256sum < "$real" | cut -d' ' -f1)" = "$want" ]; } && continue
+    bad="$bad $f"
+  done
+  if [ -n "$bad" ]; then
+    printf '%s\n' $bad > /run/arx/package-mismatch
+    msg="arx: the files dpkg unpacked are not the ones of the package that was checked:$bad. The change is undone"
+    echo "$msg" >&2
+    command -v logger >/dev/null 2>&1 && logger -t arx -p auth.crit "$msg" 2>/dev/null || true
+    CI="${DPKG_ADMINDIR:-/var/lib/dpkg}/tmp.ci"
+    [ "$1" = "upgrade" ] && [ -d "$CI" ] && cp -- "$0" "$CI/postrm" 2>/dev/null
+    exit 1
+  fi
+  rm -f "$SUMS"
+fi
 # B1: tras desempaquetar una versión anterior (este postrm es el de la versión que se va, con «upgrade <anterior>»): lo que
 # el prerm empezó (el gate ya fuera), terminado aunque se cortara a mitad
 if [ "$1" = "upgrade" ] && [ -n "$2" ] && [ -d /run/systemd/system ] && \

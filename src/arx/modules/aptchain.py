@@ -646,9 +646,10 @@ class _Member(io.RawIOBase):
 
 def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:
     """Lo que trae un .deb, leído UNA vez (revisión C3): {sha256, package, version, architecture, md5sums_raw (los bytes
-    del md5sums de control.tar, o None), md5sums: {ruta: md5}, conffiles: {ruta: md5}, conffile_names}. Todo lo
+    del md5sums de control.tar, o None), md5sums: {ruta: md5}, conffiles: {ruta: md5}, conffile_names, scripts: {guion: sha256}}. Todo lo
     devuelto sale de los mismos bytes que dan el sha256: quien lo compara con el firmado sabe que habla de eso. None si
     no se entiende."""
+    from arx.modules import pkgscripts
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
     except OSError:
@@ -689,7 +690,7 @@ def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:
                     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as t:
                         for m in t.getmembers():
                             nm = m.name.lstrip("./")
-                            if m.isfile() and nm in ("control", "md5sums", "conffiles"):
+                            if m.isfile() and nm in ("control", "md5sums", "conffiles", *pkgscripts.NAMES):
                                 f = t.extractfile(m)
                                 files[nm] = f.read(MAX_CONTROL) if f else b""
                     if "md5sums" in files:
@@ -721,6 +722,7 @@ def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:
             out["md5sums"] = md5
             out["md5sums_raw"] = files.get("md5sums")
             out["conffile_names"] = conf
+            out["scripts"] = {k: hashlib.sha256(files[k]).hexdigest() for k in pkgscripts.NAMES if k in files}
             return out
     except (OSError, EOFError, lzma.LZMAError, tarfile.TarError, ValueError, UnicodeDecodeError):
         return None

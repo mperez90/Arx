@@ -1755,7 +1755,7 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
     try:
         from arx.modules import pkgseal
         store = pkgseal.load()
-        registered = bool(store.get("pkgs"))
+        registered = bool(pkgseal.packages(store))
     except Exception:  # noqa: BLE001
         pkgseal, store, registered = None, {}, False
     why = None

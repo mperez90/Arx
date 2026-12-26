@@ -1,0 +1,45 @@
+#!/bin/sh
+# Arx (0.1.3): lo que preguntan dnf y yum antes de instalar un paquete de Arx (el complemento dnf-arx.py y, en dnf5, sus
+# acciones), con el mismo juicio que packaging/dpkg-guard. Uso: rpm-guard VERSIÓN-LANZAMIENTO [FICHERO]
+# Sale 1 solo si Arx lo niega: uno anterior (o el mismo) sin el permiso de una cuenta, o uno mayor que el mantenedor no
+# firmó. Si Arx falta o está roto, no estorba. Un tope agotado es «negado» donde lo sería la respuesta.
+[ -x /usr/bin/arx ] || exit 0
+v=${1:-}; file=${2:-}
+v=${v#0:}
+[ -n "$v" ] || exit 0
+GUARD_TIMEOUT=20
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 $GUARD_TIMEOUT"
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json \
+  || grep -qs '"governs": *true' /var/lib/arx/gate-auth.json; }
+enforced() { grep -qsE '^[[:space:]]*(sk-|ssh-|ecdsa-)' /usr/lib/arx/keys/maintainers /var/lib/arx/maintainers.pinned; }
+higher=0
+cur=$($T rpm -q --qf '%{VERSION}-%{RELEASE}\n' arx 2>/dev/null | tail -n 1) || cur=""
+case "$v$cur" in *[!A-Za-z0-9.+~^_-]*) ;; *)
+  lua="%{lua: print(rpm.vercmp('$v', '$cur'))}"
+  [ -n "$cur" ] && cmp=$(rpm --eval "$lua" 2>/dev/null) && [ "$cmp" = 1 ] && higher=1 ;;
+esac
+if [ -z "$file" ]; then
+  # dnf5 no dice dónde está el fichero: el que ha bajado, por su nombre. Uno mayor sin fichero lo juzga el guardián al parar
+  file=$(find /var/cache/libdnf5 /var/lib/dnf /var/cache/dnf -type f -name "arx-$v.noarch.rpm" 2>/dev/null | head -n 1)
+  [ -z "$file" ] && [ "$higher" = 1 ] && exit 0
+fi
+rc=0
+if [ -n "$file" ]; then
+  $T /usr/bin/arx authorize-upgrade --check upgrade --to "$v" --file "$file" >&2 || rc=$?
+else
+  $T /usr/bin/arx authorize-upgrade --check upgrade --to "$v" >&2 || rc=$?
+fi
+if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+  if { [ "$higher" = 0 ] && governed; } || { [ "$higher" = 1 ] && enforced; }; then
+    msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s: refused (fix Arx: systemctl status arx)"; rc=3
+  else
+    msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s; not blocking the package manager"
+  fi
+  echo "$msg" >&2
+  command -v logger >/dev/null 2>&1 && logger -t arx-rpm-guard -p auth.warning "$msg" 2>/dev/null
+fi
+if [ "$rc" = 3 ]; then
+  echo "arx: not installing that Arx without a permit (an older one, or one the maintainer did not sign): sudo arx authorize-upgrade --to <version>" >&2
+  exit 1
+fi
+exit 0

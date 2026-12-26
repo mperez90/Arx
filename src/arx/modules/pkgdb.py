@@ -313,11 +313,12 @@ def diversions() -> dict[str, tuple[str, str]]:
         with open(DIVERSIONS, "rb") as f:
             found = parse_diversions(f.read().decode("utf-8", "surrogateescape"))
     except FileNotFoundError:
-        found = {}
+        return {}
     except OSError as e:
         raise NoAnswer(f"{DIVERSIONS}: {e.strerror}") from e
-    with _lock:
-        _div_cache.update(sig=None if statsig.racy(sig) else sig, map=found)
+    if sig[1] is not None and not statsig.racy(sig):
+        with _lock:
+            _div_cache.update(sig=sig, map=found)
     return found
 
 

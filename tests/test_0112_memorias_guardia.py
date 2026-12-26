@@ -71,6 +71,7 @@ REVIEWED = {
     "modules.netguard:_cache": KEYED,
     "modules.opwrites:_dirs_cache": KEYED,
     "modules.outscan:_dnat_cache": KEYED,
+    "modules.pkgdb:_div_cache": KEYED,
     "modules.pkgdb:_owner_cache": KEYED,
     "modules.pkgtx:_watched_cache": KEYED,
     "modules.pkgtx:_windows_cache": KEYED,

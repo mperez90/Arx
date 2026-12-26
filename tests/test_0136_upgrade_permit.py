@@ -197,6 +197,12 @@ class Guardian(Permits):
         with mock.patch.object(up, "_real_manager", lambda *a, **k: True):
             self.assertEqual(up.transaction_targets(proc, run=run), ["0.0.9.2"])
         self.assertEqual(seen[0][:2], ["dpkg-deb", "-f"])
+        # dnf con las opciones de su intérprete delante, y el paquete solo entre lo que tiene abierto
+        with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
+            f.write(b"\0".join([b"/usr/bin/python3", b"-s", b"/usr/bin/dnf", b"downgrade", b"arx"]) + b"\0")
+        os.symlink(deb, os.path.join(proc, "42", "fd", "21"))
+        with mock.patch.object(up, "_real_manager", lambda *a, **k: True):
+            self.assertEqual(up.transaction_targets(proc, run=run), ["0.0.9.2"])
 
 
 class PackageScripts(unittest.TestCase):
