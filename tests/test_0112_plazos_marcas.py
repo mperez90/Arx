@@ -56,6 +56,13 @@ class APermitNeedsItsDeadline(_Dirs):
             self.assertIsNone(self.up._file_permit(now))
         self.assertFalse(self.up._path().exists())
 
+    def test_one_just_given_is_good_whatever_the_fraction_of_a_second(self):
+        for boot in (1000.0004, 1000.0005, 1000.0006, 1000.0009, 561979.198501):
+            self.boot = boot
+            with self.subTest(boot=boot):
+                self.assertTrue(obstime.alive({"plazo": obstime.stamp(1800)}, ttl_max=1800))
+                self.assertFalse(obstime.alive({"plazo": obstime.stamp(1801)}, ttl_max=1800))
+
     def test_one_with_it_lasts_what_was_given_and_then_goes(self):
         self.write({"what": "downgrade", "to": "0.1.1", "until": self.wall + self.up.TTL_S, "by": "ana",
                     "plazo": obstime.stamp(self.up.TTL_S)})
