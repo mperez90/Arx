@@ -373,8 +373,6 @@ def add(steps: list[dict], now: datetime | float | None = None, nets: list[tuple
                 d["seq"] += 1
                 lines.append({"kind": "risk_step", "sev": "info", "book": d["seq"], "subject": row[0], "t": at,
                               "cls": row[2], "step": row[3], "level": row[4], "fp": row[5],
-                              "detail": tr("90-day record: {who}, a step of {what} ({step})", who=row[0],
-                                           what=tr(CLASS_NAMES[row[2]]), step=row[3]),
                               **({"refs": _refs(row[6])} if row[6] else {})})
         usual = _usual_nets() if nets else frozenset()
         soft = [_put_net(d, f, int(t), fp, usual) for f, fp in nets]
@@ -385,11 +383,14 @@ def add(steps: list[dict], now: datetime | float | None = None, nets: list[tuple
     return len(lines)
 
 
-def _write_down(lines: list[dict]) -> None:
+def _write_down(lines: list[dict], text: str = "") -> None:
+    """The lines of the book in the incident log, each with its text (`text`, or that of its step)."""
     from arx.modules import response
     for line in lines:
         try:
-            response.record(line)
+            response.record({**line, "detail": text or tr(
+                "90-day record: {who}, a step of {what} ({step})", who=line["subject"],
+                what=tr(CLASS_NAMES[line["cls"]]), step=line["step"])})
         except Exception as e:  # noqa: BLE001 - the step is in the sealed book; the log is its second copy
             vitals.swallowed("riskbook._write_down", e)
 
@@ -427,9 +428,9 @@ def _forget(subject: str | None, fps: list[str], by: str, now) -> list[str]:
         seq = d["seq"]
     if gone:
         _write_down([{"kind": "risk_forgot", "sev": "info", "book": seq, "by": by,
-                      "detail": tr("90-day record: {who}, steps that no longer count: {n}", n=len(gone),
-                                   who=", ".join(sorted({s for s, _h in gone})[:5])),
-                      **({"subject": subject} if subject else {}), "fps": sorted({h for _s, h in gone})}])
+                      **({"subject": subject} if subject else {}), "fps": sorted({h for _s, h in gone})}],
+                    tr("90-day record: {who}, steps that no longer count: {n}", n=len(gone),
+                       who=", ".join(sorted({s for s, _h in gone})[:5])))
     return sorted({s for s, _h in gone})
 
 
