@@ -185,6 +185,50 @@ class MovingInTheTrees(_Scene, unittest.TestCase):
                          "quitar de en medio el directorio entero se lleva las de Arx")
         self.assertEqual(self.rename(vm, self.build(vm, "tmp/otro", base=self.root), self.units), "deny")
 
+    def pass_for(self, vm, name, src, op=bpflsm.ALLOW_REPLACE, until=None, pid=None):
+        """La autorización de una vez: ese proceso, ese nombre del directorio de unidades y ese inodo de origen."""
+        dent = self.build(vm, name, base=self.units)
+        ino = vm.get(vm.get(self.parent(vm, dent) + OFF["d_inode"], 8) + OFF["i_ino"], 8)
+        key = (struct.pack("<IIQ", self.OUTSIDER if pid is None else pid, op, self.TICKS) + struct.pack("<QII", ino, DEV, 0)
+               + name.encode().ljust(bpflsm.TREE_NAME_MAX, b"\0"))
+        src_ino = vm.get(vm.get(src + OFF["d_inode"], 8) + OFF["i_ino"], 8)
+        vm.tables["allow"][key] = struct.pack("<QQ", self.NOW + SEC if until is None else until, src_ino)
+        return dent
+
+    def test_a_unit_with_its_authorization_once(self):
+        for made in (True, False):                           # encima de la que hay, y una que aún no está
+            vm = self.scene()
+            src = self.build(vm, ".arx-x.service.1.ab.tmp", base=self.units)
+            dst = self.pass_for(vm, "arx-x.service", src)
+            if not made:
+                dst = self.new(vm, "arx-x.service", base=self.units)
+            self.assertEqual(self.rename(vm, src, dst), "allow")
+            self.assertEqual(vm.tables["allow"], {}, "gastada")
+            self.assertEqual(self.rename(vm, src, dst), "deny", "y una segunda vez, no")
+
+    def test_an_authorization_is_only_for_what_it_says(self):
+        def other_file(vm, src):
+            return self.build(vm, "otra", base=self.units), {}
+        cases = {"otro fichero de origen": (other_file, {}), "la de quitar": (None, {"op": bpflsm.ALLOW_REMOVE}),
+                 "caducada": (None, {"until": self.NOW - 1}), "otro proceso": (None, {"pid": self.OUTSIDER + 1})}
+        for why, (other, kw) in cases.items():
+            with self.subTest(why):
+                vm = self.scene()
+                src = self.build(vm, ".arx-x.service.1.ab.tmp", base=self.units)
+                dst = self.pass_for(vm, "arx-x.service", src, **kw)
+                if other:
+                    src, _ = other(vm, src)
+                self.assertEqual(self.rename(vm, src, dst), "deny")
+        vm = self.scene()
+        src = self.build(vm, ".arx-x.service.1.ab.tmp", base=self.units)
+        dst = self.pass_for(vm, "arx-x.service", src)
+        self.assertEqual(self.rename(vm, src, dst, flags=bpflsm.RENAME_EXCHANGE), "deny", "un intercambio no es poner")
+
+    def test_a_unit_of_another_program_whose_name_begins_the_same(self):
+        vm = self.scene()
+        self.assertEqual(self.rename(vm, self.build(vm, "x.tmp", base=self.units),
+                                     self.build(vm, "arxiv.service", base=self.units)), "allow")
+
     def test_who_always_passes(self):
         for who in ((self.GUARD, bpflsm.ROLE_GUARD), (self.RELAY, bpflsm.ROLE_RELAY)):
             vm = self.scene(pid=who[0], who=[who])

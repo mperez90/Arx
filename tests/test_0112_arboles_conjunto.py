@@ -29,7 +29,7 @@ from test_0112_pinroot import VM, _step  # noqa: E402
 
 OFF = {"group_leader": 400, "start": 500, "tgid": 84, "pid": 80, "real_parent": 600, "i_ino": 64, "i_sb": 40,
        "s_dev": 16, "d_name": 32, "qstr_name": 8}
-MAPS = {"who": 3, "lead": 9, "gone": 10, "left": 12, "roots": 13, "store": 14, "tx": 15, "manifest": 16, "allow": 17,
+MAPS = {"who": 3, "lead": 9, "gone": 10, "left": 12, "roots": 13, "store": 14, "tx": 15, "allow": 17,
         "code": 19}
 KEYS = {n: bpflsm.SEC_MAP_SPECS[n][0] for n in MAPS}
 SEC = 1_000_000_000
@@ -394,7 +394,7 @@ class WhatTheGateWritesForTheTrees(_Maps, unittest.TestCase):
         self.assertFalse(g.allow_once(1, 2, 3, 4, "x", 5))
         self.assertEqual(g.allow_expire(10), 0)
         self.assertFalse(g.set_store({}))
-        self.assertFalse(g.set_manifest([]))
+        self.assertFalse(g.add_code(b"x" * 24, bpflsm.CODE_OWN))
 
     def test_the_mark_of_a_permitted_exit_and_the_new_gate(self):
         g = self.guard()
@@ -423,21 +423,47 @@ class WhatTheGateWritesForTheTrees(_Maps, unittest.TestCase):
         with self.assertRaises(ValueError):
             bpflsm.SecretGuard.store_key("x" * (bpflsm.TREE_NAME_MAX // 2 + 1))
 
+    @staticmethod
+    def codes(*inos):
+        return {bpflsm.file_key(i, 2, 3): bpflsm.CODE_OWN for i in inos}
+
+    def orders(self):
+        """Lo que se pone y se quita, en su orden."""
+        order, put, drop = [], bpflsm.map_update, bpflsm.map_delete
+        return order, mock.patch.multiple(
+            bpflsm, map_update=lambda fd, k, v: (order.append(("put", bytes(k))), put(fd, k, v))[1],
+            map_delete=lambda fd, k: (order.append(("drop", bytes(k))), drop(fd, k))[1])
+
     def test_exactly_what_is_asked_new_before_old_goes(self):
         g = self.guard()
-        order = []
-        real_update, real_delete = bpflsm.map_update, bpflsm.map_delete
-        with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: (order.append("put"), real_update(fd, k, v))), \
-                mock.patch.object(bpflsm, "map_delete", lambda fd, k: (order.append("drop"), real_delete(fd, k))):
-            g.set_manifest([(1, 2, "a"), (1, 2, "b")])
-            order.clear()
-            g.set_manifest([(1, 2, "b"), (1, 2, "c")])
-        self.assertEqual(order, ["put", "drop"], "lo nuevo entra antes de que salga lo de más")
-        self.assertEqual(set(self.store[g.fds["manifest"]]), {g.name_key(1, 2, "b"), g.name_key(1, 2, "c")})
+        g.set_code(self.codes(1, 2))
+        order, watch = self.orders()
+        with watch:
+            g.set_code(self.codes(2, 3))
+        self.assertEqual([o for o, _k in order], ["put", "drop"], "lo nuevo entra antes de que salga lo de más")
+        self.assertEqual(set(self.store[g.fds["code"]]), set(self.codes(2, 3)))
         with self.assertRaises(OSError) as got:
-            g.set_manifest([(1, 2, str(i)) for i in range(bpflsm.TREE_MAX_MANIFEST + 1)])
+            g.set_code(self.codes(*range(bpflsm.TREE_MAX_CODE + 1)))
         self.assertEqual(got.exception.errno, errno.ENOSPC)
-        self.assertEqual(len(self.store[g.fds["manifest"]]), 2, "si no cabe, no cambia nada")
+        self.assertEqual(len(self.store[g.fds["code"]]), 2, "si no cabe, no cambia nada")
+
+    def test_old_and_new_that_do_not_fit_together(self):
+        """Con el mapa casi lleno sale antes solo lo que estorba, y lo que está en los dos no falta en ningún momento."""
+        g = self.guard()
+        with mock.patch.object(bpflsm, "TREE_MAX_CODE", 5):
+            g.set_code(self.codes(1, 2, 3, 4, 5))
+            order, watch = self.orders()
+            with watch:
+                g.set_code(self.codes(1, 2, 6, 7))
+        self.assertEqual([o for o, _k in order], ["drop", "drop", "put", "put", "drop"])
+        self.assertFalse({k for o, k in order if o == "drop"} & set(self.codes(1, 2)), "lo que sigue no sale")
+        self.assertEqual(set(self.store[g.fds["code"]]), set(self.codes(1, 2, 6, 7)))
+
+    def test_one_more_without_touching_the_rest(self):
+        g = self.guard()
+        g.set_code(self.codes(1))
+        self.assertTrue(g.add_code(bpflsm.file_key(9, 2, 3), bpflsm.CODE_OWN))
+        self.assertEqual(set(self.store[g.fds["code"]]), set(self.codes(1, 9)))
 
     def test_authorizations_once_and_their_expiry(self):
         g = self.guard()
@@ -461,7 +487,6 @@ class WhatTheGateWritesForTheTrees(_Maps, unittest.TestCase):
     def test_what_moves_to_another_set(self):
         old, new = self.guard(), self.guard(base=80, path="/sys/fs/bpf/arx-sec-6")
         old.set_roots([(1, 2, bpflsm.TREE_ROOT)])
-        old.set_manifest([(1, 2, "a")])
         old.set_store({("secrets.json", False): 1})
         old.set_tx([(5, 6)])
         old.set_code({bpflsm.file_key(1, 2, 3): bpflsm.CODE_OWN})
@@ -473,7 +498,7 @@ class WhatTheGateWritesForTheTrees(_Maps, unittest.TestCase):
         real = bpflsm.map_update
         with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: (order.append(fd), real(fd, k, v))):
             new.carry_trees(old)
-        for name in ("roots", "manifest", "store", "code", "tx", "allow"):
+        for name in ("roots", "store", "code", "tx", "allow"):
             self.assertEqual(self.store[new.fds[name]], self.store[old.fds[name]], name)
         self.assertEqual(self.store[new.fds["left"]], {struct.pack("<I", bpflsm.LEFT_WINDOW): struct.pack("<Q", 500)},
                          "la ventana sí; ni la muerte ni el permiso del de antes")

@@ -10,6 +10,7 @@ modo OBSERVAR; las acciones Tier 1 automáticas exigen `--enforce` explícito.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -628,9 +629,10 @@ def place_units(texts: dict[str, str]) -> tuple[list[str], list[tuple[str, OSErr
             failed.append((unit, e))
     try:
         config.write_json(path, {**sealed, **{p: _sha(p) for p in done}})
-        treeops.remove(coming, missing_ok=False)
     except OSError as e:
-        failed.append((str(path), e))
+        return done, [*failed, (str(path), e)]
+    with contextlib.suppress(OSError):   # ya sellado: si se queda, dice lo mismo que el sello
+        treeops.remove(coming)
     return done, failed
 
 
@@ -759,14 +761,11 @@ def _refresh_auto_timer() -> bool:
     return True
 
 
-def remove_auto_timer() -> None:
+def remove_auto_timer(left: list[str] | None = None) -> None:
     if _systemd_available() and _is_root():
         systemctl("disable", "--now", "arx-learn.timer", check=False)
         for p in (AUTO_TIMER_PATH, AUTO_SERVICE_PATH):
-            try:
-                treeops.remove(p, missing_ok=False)
-            except OSError:
-                pass
+            _taken(p, [] if left is None else left)
         _seal_extra([AUTO_SERVICE_PATH, AUTO_TIMER_PATH], add=False)
         systemctl("daemon-reload", check=False)
 
@@ -2081,6 +2080,22 @@ UNINSTALL_PROTECTED = 3
 UNINSTALL_STILL_RUNNING = 4   # 0.1.2: el guardián (o el vigía del DNS) negó la parada y sigue: no se quitó nada
 
 
+def needs_account() -> bool:
+    """¿Pide una cuenta volver a escribir las unidades instaladas? Sí, salvo desde el paquete: ahí lo decide el gate."""
+    from arx.modules import upgrade_permit
+    return _is_root() and os.path.exists(UNIT_PATH) and not _in_package_script() \
+        and upgrade_permit.asking_manager(os.getpid()) is None
+
+
+def _taken(path, left: list[str], rmdir: bool = False) -> None:
+    """Quita algo de Arx; si no se pudo, a la lista de lo que queda."""
+    try:
+        (treeops.rmdir if rmdir else treeops.remove)(path, missing_ok=True)
+    except OSError as e:
+        if e.errno != errno.ENOTEMPTY:   # un directorio con drop-ins de otros se queda
+            left.append(f"{path} ({e.strerror or type(e).__name__})")
+
+
 def _in_package_script() -> bool:
     """¿Lo lanza el script del paquete? dpkg exporta DPKG_MAINTSCRIPT_NAME; el scriptlet rpm pone ARX_PKG_SCRIPT."""
     return bool(os.environ.get("DPKG_MAINTSCRIPT_NAME") or os.environ.get("ARX_PKG_SCRIPT"))
@@ -2141,10 +2156,8 @@ def uninstall() -> int:
                  "unlock", units=", ".join(alive)))
         return UNINSTALL_STILL_RUNNING
     # y el gate, todavía en marcha, deja de recordarlo (si no, una instalación posterior sin vigía lo echaría en falta)
-    try:
-        treeops.remove(Path(DNSEARLY_UNIT_PATH), missing_ok=False)
-    except OSError:
-        pass
+    left: list[str] = []      # lo de Arx que no se pudo quitar
+    _taken(DNSEARLY_UNIT_PATH, left)
     _seal_extra([DNSEARLY_UNIT_PATH], add=False)
     selfprotect.ask_gate({"op": "forget_dns_watch"})
     # el proceso de permisos (W5): sin Arx nadie lo gestionaría, y retendría aperturas y execs por su cuenta. Salvo
@@ -2202,29 +2215,17 @@ def uninstall() -> int:
             print(tr("  could not run nft ({e}): remove Arx's table by hand with  sudo nft delete table inet arx", e=e))
     from arx.modules import gate
     for unit in (*_units(), *(() if keep_gate else (gate.UNIT_PATH,)), DNSEARLY_UNIT_PATH):
-        try:
-            treeops.remove(Path(unit), missing_ok=False)
-        except OSError:
-            pass
+        _taken(unit, left)
     _seal_extra([gate.UNIT_PATH, DNSEARLY_UNIT_PATH], add=False)
     for unit in selfprotect.LIMITS_UNITS.values():   # los topes que aceptó una cuenta (arx protect limits)
-        try:
-            treeops.remove(selfprotect.dropin_limits(unit), missing_ok=False)
-        except OSError:
-            pass
+        _taken(selfprotect.dropin_limits(unit), left)
     # y los de sus slices, y el drop-in de su proxy: sin ellos, sus directorios vacíos tampoco quedan
     for path in (PROXY_DROPIN, *(os.path.join(f"{s}.d", selfprotect.LIMITS_DROPIN_NAME)
                                  for s in (SLICE_PATH, MAINTENANCE_SLICE_PATH))):
-        try:
-            treeops.remove(path, missing_ok=False)
-        except OSError:
-            pass
-    remove_auto_timer()   # el temporizador de learn --auto apuntaría cada hora a un programa que ya no está
+        _taken(path, left)
+    remove_auto_timer(left)   # el temporizador de learn --auto apuntaría cada hora a un programa que ya no está
     for d in (*DROPIN_DIRS, *(() if keep_gate else (gate.UNIT_PATH + ".d",))):   # sin sus drop-ins, sus directorios
-        try:                                                                       # vacíos tampoco quedan
-            treeops.rmdir(d)
-        except OSError:
-            pass
+        _taken(d, left, rmdir=True)                                                # vacíos tampoco quedan
     try:   # lo que vio el vigía del DNS es de esta instalación: una posterior empieza de cero
         treeops.remove(config.state_dir() / 'dns_early.json', missing_ok=False)
     except OSError:
@@ -2237,6 +2238,13 @@ def uninstall() -> int:
     systemctl("reset-failed", *UNIT_PATTERNS, *(() if keep_gate else ("arx-gate.service",)), check=False)
     if not keep_gate:
         _stop_empty_slices()
+    left = list(dict.fromkeys(left))
+    if left:
+        print(tr("⚠ Arx no longer runs, but this could not be removed:"))
+        for what in left:
+            print(f"  {what}")
+        print(tr("  Remove it by hand, and then:  sudo systemctl daemon-reload"))
+        return 1
     print(tr("✓ Arx service removed."))
     return 0
 

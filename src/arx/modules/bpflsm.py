@@ -622,7 +622,7 @@ TREE_LEFT_HOLD_NS = 120 * 1_000_000_000        # D1: tras una salida sin permiso
 TREE_TX_DEPTH = 16                             # la transacción verificada: current y hasta tantos antecesores
 TREE_NAME_MAX = 64                             # bytes del nombre en las claves (d_name, con el NUL)
 TREE_NAME_KEY = 16 + TREE_NAME_MAX               # {dir_ino u64, kdev u32, pad u32, name[TREE_NAME_MAX]}
-TREE_MAX_STORE, TREE_MAX_TX, TREE_MAX_MANIFEST, TREE_MAX_ALLOW = 64, 32, 4096, 256
+TREE_MAX_STORE, TREE_MAX_TX, TREE_MAX_ALLOW = 64, 32, 256
 TREE_MAX_CODE = 4096          # los ficheros con el código que corre Arx (el suyo, Python y sus bibliotecas)
 
 
@@ -2990,7 +2990,7 @@ def _tree_trusted(off: dict, m: dict, yes: str) -> list:
 
 def _tree_name_key(off: dict, dir_reg: int, dentry_reg: int, at: int) -> list:
     """Los árboles de Arx: en [r10+at, r10+at+TREE_NAME_KEY) la clave {inodo del directorio, su dispositivo, 0, nombre} del dentry nuevo
-    o quitado en ese directorio (para `manifest` y `allow`). `dir_reg`: el inode del directorio; `dentry_reg`: el dentry.
+    o quitado en ese directorio (para `allow`). `dir_reg`: el inode del directorio; `dentry_reg`: el dentry.
     Usa r0-r5; los dos registros de entrada, en r6-r9 (no se tocan)."""
     out = [st_dw(10, at + 16 + i, 0) for i in range(0, TREE_NAME_MAX, 8)]
     return out + [
@@ -3002,24 +3002,35 @@ def _tree_name_key(off: dict, dir_reg: int, dentry_reg: int, at: int) -> list:
         mov_reg(1, 10), add_imm(1, at + 16), mov_imm(2, TREE_NAME_MAX), call(HELPER_PROBE_READ_KERNEL_STR)]
 
 
-def _tree_allowed_once(m: dict, at: int, yes: str) -> list:
+# lo que autoriza una entrada de `allow` (en el campo del rol de su clave): quitar ese nombre, o ponerle encima un fichero
+# concreto (por su inodo). La de una cosa no vale para la otra
+ALLOW_REMOVE, ALLOW_REPLACE = 0, 1
+
+
+def _tree_allowed_once(off: dict, m: dict, at: int, yes: str, op: int = ALLOW_REMOVE, src_reg: int | None = None) -> list:
     """Los árboles de Arx: con la clave de nombre ya en [r10+at+16, …) (_tree_name_key en at + 16) y el tgid y comienzo de current en
-    [r10-16]/[r10-8] (los de _sec_who o _tree_trusted), mira en `allow` una autorización de una sola vez para quitarlo:
-    si está y no ha caducado, la gasta (la quita) y salta a `yes`. Usa r0-r3 y [r10+at, r10+at+16)."""
-    return [ldx_dw(1, 10, -16), stx_dw(10, 1, at),          # {tgid, rol} — el rol de _sec_who no importa: a 0
-            st_w(10, at + 4, 0), ldx_dw(1, 10, -8), stx_dw(10, 1, at + 8),
+    [r10-16]/[r10-8] (los de _sec_who o _tree_trusted), mira en `allow` una autorización de una sola vez para `op`:
+    si está, no ha caducado y (con `src_reg`, el dentry de lo que se mueve) es para ese mismo inodo, la gasta (la quita)
+    y salta a `yes`; solo quien consigue quitarla la usa. Usa r0-r3, [r10+at, r10+at+16) y [r10-64, r10-56)."""
+    same = [] if src_reg is None else [
+        ldx_dw(2, 0, 8), ldx_dw(1, src_reg, off["d_inode"]), ("jeq_imm", 1, 0, "tree_noallow"),
+        ldx_dw(1, 1, off["i_ino"]), ("jne_reg", 1, 2, "tree_noallow")]
+    return [ldx_dw(1, 10, -16), stx_dw(10, 1, at),          # {tgid, rol} — el rol de _sec_who no importa: va la operación
+            st_w(10, at + 4, op), ldx_dw(1, 10, -8), stx_dw(10, 1, at + 8),
             ld_map_fd(1, m["allow"]), mov_reg(2, 10), add_imm(2, at), call(HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "tree_noallow"),
+            *same,
             ldx_dw(1, 0, 0), stx_dw(10, 1, -64),
             call(HELPER_KTIME), ldx_dw(1, 10, -64), ("jgt_reg", 0, 1, "tree_noallow"),   # ahora > hasta: caducada
             ld_map_fd(1, m["allow"]), mov_reg(2, 10), add_imm(2, at), call(HELPER_MAP_DELETE),
-            ("ja", yes),
+            ("jeq_imm", 0, 0, yes),                          # ya no estaba: la gastó otro hilo
             "tree_noallow"]
 
 # ── los árboles de Arx: quitar lo que hay dentro ──────────────────────────────────────────────────────────────────────
 TREE_DEPTH = 16              # niveles de directorio que se suben buscando una raíz (lo de Arx está a menos)
 TREE_MARK = 234              # 234 = quitar, vaciar o mover lo de los árboles de Arx (235-243: ftguard, tpm y cgroup2)
-TREE_UNIT_PREFIX = 0x787261  # «arx»: los tres primeros bytes de un nombre, leídos como u32 (little-endian)
+# «arx.» y «arx-»: los cuatro primeros bytes de un nombre, leídos como u32 (little-endian)
+TREE_UNIT_PREFIXES = tuple(int.from_bytes(x, "little") for x in (b"arx.", b"arx-"))
 _TREE_PREV = -104            # el dentry anterior de la subida: el hijo directo de un directorio de unidades
 _TREE_NAMEP, _TREE_NAME4 = -120, -112
 _TREE_AT = -208              # la clave de la autorización de una vez: [r10-208, r10-112)
@@ -3036,7 +3047,7 @@ def _tree_walk(off: dict, start_reg: int, protected: str, out: str, tmp: str | N
     """Desde el dentry de `start_reg`, sube por d_parent hasta TREE_DEPTH niveles buscando una raíz de las de r8 (por
     inodo y, si casa, por dispositivo): TREE_ROOT → `protected`; TREE_TMP → `protected` si es el propio temporal y `out`
     si se llega desde dentro (lo que se borra ahí solo puede ser un temporal); TREE_UNITS → `out` si es el propio
-    directorio, y si no, `protected` solo si el nombre de lo que está directamente dentro empieza por «arx». Sin raíz,
+    directorio, y si no, `protected` solo si el nombre de lo que está directamente dentro empieza por «arx.» o «arx-». Sin raíz,
     `out`: fuera de los árboles, sin negar nada. Todo puntero que el núcleo da por anulable (d_inode, i_sb, d_parent, el
     nombre) se comprueba antes de usarse. `tmp`: adónde va lo de dentro de un temporal (si no, a `out`); `tag`: el
     prefijo de sus etiquetas (dos subidas en un programa); `units_self`: adónde va el propio directorio de unidades (si
@@ -3070,8 +3081,8 @@ def _tree_walk(off: dict, start_reg: int, protected: str, out: str, tmp: str | N
                    st_w(10, _TREE_NAME4, 0),
                    mov_reg(1, 10), add_imm(1, _TREE_NAME4), mov_imm(2, 4), call(HELPER_PROBE_READ_KERNEL),
                    ("jne_imm", 0, 0, out),
-                   ldx_w(1, 10, _TREE_NAME4), and_imm(1, 0xFFFFFF),
-                   ("jeq_imm", 1, TREE_UNIT_PREFIX, protected),
+                   ldx_w(1, 10, _TREE_NAME4),
+                   *[("jeq_imm", 1, x, protected) for x in TREE_UNIT_PREFIXES],
                    ("ja", out)]
 
 
@@ -3090,7 +3101,7 @@ def tree_unlink_program(off: dict, m: dict) -> bytes:
         *_tree_trusted(off, m, "allow"),
         ldx_dw(9, 6, 0), ("jeq_imm", 9, 0, "tree_deny"),            # el directorio
         *_tree_name_key(off, 9, 7, _TREE_AT + 16),
-        *_tree_allowed_once(m, _TREE_AT, "allow"),
+        *_tree_allowed_once(off, m, _TREE_AT, "allow"),
         "tree_deny",
         call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, -16),   # quien (también si se negó antes de mirarlo)
         mov_imm(8, 0), ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "tree_target"), ldx_dw(8, 1, off["i_ino"]),
@@ -3102,6 +3113,7 @@ def tree_unlink_program(off: dict, m: dict) -> bytes:
 
 RENAME_EXCHANGE = 2
 _TREE_SRC = -128             # de dónde sale lo que se mueve: 0 fuera, 1 un temporal, 2 de un árbol
+_TREE_OVER = -216            # 1: lo que se mueve se pone encima de algo de un árbol, sin intercambio (r7: el destino)
 _TREE_STORE = -168           # la clave de `store`: {prefixlen u32, name[32]}, en [r10-168, r10-132)
 _TREE_TAIL = -176            # la longitud del nombre (qstr.len), y después sus 8 últimos bytes en _TREE_NAME4
 
@@ -3157,11 +3169,12 @@ def tree_rename_program(off: dict, m: dict) -> bytes:
     """inode_rename (old_dir, old_dentry, new_dir, new_dentry, flags): en los árboles de Arx solo se reemplaza con un
     temporal de su .arx-tmp, y nunca lo que no tiene copia sellada (clase a: `store`). Mover lo que está (dentro del
     mismo árbol o fuera), meter algo de fuera, entrar en un .arx-tmp o un intercambio (RENAME_EXCHANGE) con algo de un
-    árbol: solo quien pasa siempre (_tree_trusted). Fuera de los árboles, nada."""
+    árbol: solo quien pasa siempre (_tree_trusted), o poner un fichero con la autorización de una vez que dejó el gate
+    para ESE nombre, ESE proceso y ESE inodo (una unidad de Arx, que no tiene .arx-tmp). Fuera de los árboles, nada."""
     return assemble([
         mov_reg(6, 1),
         *_tree_roots_ptr(m, "allow"),
-        st_dw(10, _TREE_SRC, 0),
+        st_dw(10, _TREE_SRC, 0), st_dw(10, _TREE_OVER, 0),
         ldx_dw(7, 6, 8), ("jeq_imm", 7, 0, "tr_dst"),             # lo que se mueve
         *_tree_walk(off, 7, "tr_src_prot", "tr_dst", tmp="tr_src_tmp", tag="ts", units_self="tr_src_prot"),
         "tr_src_tmp", st_dw(10, _TREE_SRC, 1), ("ja", "tr_dst"),
@@ -3175,12 +3188,18 @@ def tree_rename_program(off: dict, m: dict) -> bytes:
         ldx_dw(1, 10, _TREE_SRC), ("jeq_imm", 1, 1, "allow"), ("ja", "tree_prot"),
         "tr_dst_prot",
         ldx_dw(1, 6, 32), and_imm(1, RENAME_EXCHANGE), ("jne_imm", 1, 0, "tree_prot"),
+        st_dw(10, _TREE_OVER, 1),
         ldx_dw(1, 10, _TREE_SRC), ("jne_imm", 1, 1, "tree_prot"),   # solo un temporal reemplaza
         ldx_dw(1, 6, 16),                                             # el directorio de destino
         *_tree_class_a(off, m, 7, "tree_prot", "allow"),
         "tree_prot",
         *_tree_gate_down(m, "tree_deny", "allow"),
         *_tree_trusted(off, m, "allow"),
+        ldx_dw(1, 10, _TREE_OVER), ("jeq_imm", 1, 0, "tree_deny"),
+        ldx_dw(8, 6, 8), ("jeq_imm", 8, 0, "tree_deny"),            # lo que se mueve
+        ldx_dw(9, 6, 16), ("jeq_imm", 9, 0, "tree_deny"),           # el directorio de destino
+        *_tree_name_key(off, 9, 7, _TREE_AT + 16),
+        *_tree_allowed_once(off, m, _TREE_AT, "allow", op=ALLOW_REPLACE, src_reg=8),
         "tree_deny",
         call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, -16),
         mov_imm(8, 0), ldx_dw(1, 6, 8), ("jeq_imm", 1, 0, "tree_target"), ldx_dw(1, 1, off["d_inode"]),
@@ -3800,13 +3819,13 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  # los árboles de Arx (sus ficheros, guardados por programas del conjunto): TREE_MAPS
                  "roots": (4, TREE_ROOT_SIZE * TREE_MAX_ROOTS, 1, b"arx_sec_roots"), "left": (4, 8, 4, b"arx_sec_left"),
                  "store": (4 + TREE_NAME_MAX // 2, 4, TREE_MAX_STORE, b"arx_sec_store"),
-                 "tx": (16, 4, TREE_MAX_TX, b"arx_sec_tx"), "manifest": (TREE_NAME_KEY, 4, TREE_MAX_MANIFEST, b"arx_sec_manif"),
-                 "allow": (16 + TREE_NAME_KEY, 8, TREE_MAX_ALLOW, b"arx_sec_allow"),
+                 "tx": (16, 4, TREE_MAX_TX, b"arx_sec_tx"),
+                 "allow": (16 + TREE_NAME_KEY, 16, TREE_MAX_ALLOW, b"arx_sec_allow"),
                  "code": (16, 4, TREE_MAX_CODE, b"arx_sec_code")}
 # el tipo y los flags de los que no son HASH (las 4-tuplas de arriba se desempaquetan en muchos sitios)
 SEC_MAP_KINDS = {"roots": (BPF_MAP_TYPE_ARRAY, 0), "store": (BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC)}
 SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs", "lead", "progs",
-                   "roots", "store", "tx", "manifest", "code")
+                   "roots", "store", "tx", "code")
 # ni para leer a quien no esté registrado (IDS_ANY_FD): `gone` lo escribe un programa (sec_free); `left` (los árboles), el
 # programa de task_free y el gate: con un descriptor, root se daría «se fue con permiso» y abriría los árboles
 SEC_ANY_FD = ("gone", "left")
@@ -3817,7 +3836,7 @@ SEC_ANY_FD = ("gone", "left")
 # sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
 # los de los programas de los árboles de Arx (claves tree_<x>). Si el núcleo no da alguno al crear el conjunto, el
 # conjunto se hace sin ellos y sin esos programas (tree_ready): los árboles nunca dejan sin guardar los secretos de los códigos
-TREE_MAPS = ("roots", "left", "store", "tx", "manifest", "allow", "code")
+TREE_MAPS = ("roots", "left", "store", "tx", "allow", "code")
 # Desde SYSCTL_SCHEMA: `knobs`, lo que el gate les dice a estos programas (KNOB_SYSRQ: la base de kernel.sysrq y hasta cuándo
 # vale una ventana, en el CLOCK_MONOTONIC del núcleo), y `judged`, lo que sec_prog_program le contesta. Desde ROOT_SCHEMA
 # (pinroot), `lead` y `gone`. Desde TREE_SCHEMA, los de los árboles de Arx. `progs` (gate-vuelve) no lo usa ningún
@@ -4819,10 +4838,10 @@ class SecretGuard:
 
     def carry_trees(self, other) -> None:
         """Lo que otro conjunto de este gate da a los programas de los árboles (el de antes, al volver a hacerlo o al
-        fijarlo), aquí igual: store, manifest, code, la transacción, las autorizaciones de una vez y la ventana; las raíces,
+        fijarlo), aquí igual: store, code, la transacción, las autorizaciones de una vez y la ventana; las raíces,
         lo último (lo que encienden ya tiene con qué decidir). Sin los mapas en alguno de los dos, nada."""
         theirs = getattr(other, "fds", None) or {}
-        for name in ("store", "manifest", "code", "tx", "allow"):
+        for name in ("store", "code", "tx", "allow"):
             if name in self.fds and name in theirs:
                 ks, vs, n, _k = SEC_MAP_SPECS[name]
                 for k, v in map_items(theirs[name], ks, vs, n).items():
@@ -4864,17 +4883,12 @@ class SecretGuard:
 
     @staticmethod
     def name_key(dir_ino: int, kdev: int, name: str | bytes) -> bytes:
-        """{dir_ino u64, kdev u32, pad u32, name[TREE_NAME_MAX]}: el nombre en un directorio (manifest, allow)."""
+        """{dir_ino u64, kdev u32, pad u32, name[TREE_NAME_MAX]}: el nombre en un directorio (allow). El programa lee
+        como mucho TREE_NAME_MAX - 1 bytes de un nombre: uno de ese largo podría ser otro más largo, y no se autoriza."""
         raw = os.fsencode(name) if isinstance(name, str) else bytes(name)   # un nombre de fichero: sus bytes
-        if len(raw) >= TREE_NAME_MAX:
+        if len(raw) >= TREE_NAME_MAX - 1:
             raise ValueError("name too long")
         return struct.pack("<QII", int(dir_ino), int(kdev) & 0xFFFFFFFF, 0) + raw.ljust(TREE_NAME_MAX, b"\0")
-
-    def set_manifest(self, entries) -> bool:
-        """`manifest`: exactamente {(inodo del directorio, dispositivo, nombre)} permitidos (las rutas del paquete
-        verificado y sus temporales). Si no caben, no cambia nada y lanza ENOSPC."""
-        return self._set_exactly("manifest", {self.name_key(*e): struct.pack("<I", 1) for e in entries},
-                                 TREE_MAX_MANIFEST)
 
     def _set_exactly(self, name: str, want: dict, cap: int) -> bool:
         fd = self.fds.get(name)
@@ -4884,10 +4898,16 @@ class SecretGuard:
             raise OSError(errno.ENOSPC, f"{name}: at most {cap}")
         ks, vs = SEC_MAP_SPECS[name][0], SEC_MAP_SPECS[name][1]
         have = map_items(fd, ks, vs, cap)
-        for k, v in want.items():                 # primero lo nuevo, después se quita lo de más
+        extra = [k for k in have if k not in want]
+        # primero lo nuevo, después se quita lo de más. Si no caben las dos cosas, antes se quita solo lo de más que
+        # estorba: lo que está en los dos no deja de estar en ningún momento
+        room = max(0, len(have) + sum(1 for k in want if k not in have) - cap)
+        for k in extra[:room]:
+            map_delete(fd, k)
+        for k, v in want.items():
             if have.get(k) != v:
                 map_update(fd, k, v)
-        for k in [k for k in have if k not in want]:
+        for k in extra[room:]:
             map_delete(fd, k)
         return True
 
@@ -4901,24 +4921,35 @@ class SecretGuard:
         ENOSPC."""
         return self._set_exactly("code", {k: struct.pack("<I", int(v)) for k, v in dict(entries).items()}, TREE_MAX_CODE)
 
-    @staticmethod
-    def allow_key(tgid: int, start: int, dir_ino: int, kdev: int, name: str | bytes) -> bytes:
-        return who_key(tgid, 0, start) + SecretGuard.name_key(dir_ino, kdev, name)
+    def add_code(self, key: bytes, kind: int) -> bool:
+        """Uno más en `code`, sin tocar los demás (el temporal que el gate está a punto de comprobar)."""
+        fd = self.fds.get("code")
+        if fd is None:
+            return False
+        map_update(fd, key, struct.pack("<I", int(kind)))
+        return True
 
-    def allow_once(self, tgid: int, start: int, dir_ino: int, kdev: int, name: str | bytes, until_ns: int) -> bool:
+    @staticmethod
+    def allow_key(tgid: int, start: int, dir_ino: int, kdev: int, name: str | bytes, op: int = ALLOW_REMOVE) -> bytes:
+        return who_key(tgid, op, start) + SecretGuard.name_key(dir_ino, kdev, name)
+
+    def allow_once(self, tgid: int, start: int, dir_ino: int, kdev: int, name: str | bytes, until_ns: int,
+                   src_ino: int | None = None) -> bool:
         """Una autorización de una sola vez (el programa la gasta al usarla) para que ese proceso quite ese nombre de ese
-        directorio antes de `until_ns` (ktime): la orden que el gate no puede hacer por ella (ProtectSystem)."""
+        directorio antes de `until_ns` (ktime), o con `src_ino` para que le ponga encima el fichero de ese inodo: la orden
+        que el gate no puede hacer por ella (ProtectSystem)."""
         fd = self.fds.get("allow")
         if fd is None:
             return False
-        map_update(fd, self.allow_key(tgid, start, dir_ino, kdev, name), struct.pack("<Q", int(until_ns)))
+        op = ALLOW_REMOVE if src_ino is None else ALLOW_REPLACE
+        map_update(fd, self.allow_key(tgid, start, dir_ino, kdev, name, op), struct.pack("<QQ", int(until_ns), int(src_ino or 0)))
         return True
 
-    def allow_drop(self, tgid: int, start: int, dir_ino: int, kdev: int, name: str | bytes) -> None:
+    def allow_drop(self, tgid: int, start: int, dir_ino: int, kdev: int, name: str | bytes, op: int = ALLOW_REMOVE) -> None:
         fd = self.fds.get("allow")
         if fd is not None:
             try:
-                map_delete(fd, self.allow_key(tgid, start, dir_ino, kdev, name))
+                map_delete(fd, self.allow_key(tgid, start, dir_ino, kdev, name, op))
             except OSError:
                 pass
 
@@ -4929,7 +4960,7 @@ class SecretGuard:
             return 0
         gone = 0
         ks = SEC_MAP_SPECS["allow"][0]
-        for k, v in map_items(fd, ks, 8, TREE_MAX_ALLOW).items():
+        for k, v in map_items(fd, ks, SEC_MAP_SPECS["allow"][1], TREE_MAX_ALLOW).items():
             if struct.unpack("<Q", v[:8])[0] <= int(now_ns):
                 try:
                     map_delete(fd, k)

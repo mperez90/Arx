@@ -2,8 +2,8 @@
 
 Con los programas de los árboles cargados, el núcleo niega quitar nada de los árboles de Arx y de sus unidades salvo al
 gate, al guardián y a la transacción del paquete. Una orden de Arx (el CLI, como root) que borra algo suyo lo pide al
-gate con su pase: el gate le deja en el núcleo una autorización de una vez para ese nombre, en ese directorio y para
-ese proceso, y la orden lo vuelve a intentar. Lo que no tiene copia sellada (el almacén del gate y el registro) no se quita así nunca.
+gate con su pase ANTES de tocar nada: el gate le deja en el núcleo una autorización de una vez para ese nombre, en ese directorio y para
+ese proceso. Lo que no tiene copia sellada (el almacén del gate y el registro) no se quita así nunca.
 Corre con:  python -m unittest discover -s tests
 """
 import os
@@ -11,6 +11,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import errno  # noqa: E402
+import hashlib  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
@@ -21,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, config  # noqa: E402
-from arx.modules import bpflsm, selfprotect, treeops  # noqa: E402
+from arx.modules import arxprog, bpflsm, pause, safepath, selfprotect, treeops  # noqa: E402
 from _cuentas_fake import CLI, GUARD, KEY, _Gate  # noqa: E402
 import _fakeproc  # noqa: E402,F401  (pids inventados: su /proc, simulado)
 
@@ -132,6 +133,124 @@ class RemovingThroughTheGate(_Gate):
         self.assertEqual(self.ask_remove(self.f, grant=accounts._GATE["grant"])["why"], "set")
 
 
+    def test_an_order_of_arx_is_told_no_without_an_alarm(self):
+        self.gate()
+        with mock.patch.object(selfprotect, "_is_arx_order", lambda k, pid: None):
+            self.assertEqual(self.ask_remove(self.f)["why"], "grant")
+        found = selfprotect.findings([e for e in self.k.events if e["action"] == "self_tree_refused"])
+        self.assertEqual([(f["sev"], f["kind"]) for f in found], [("info", "self_refused")])
+
+    def test_still_unknown_says_wait_and_leaves_no_event(self):
+        self.gate()
+        with mock.patch.object(selfprotect, "_is_arx_order", lambda k, pid: arxprog.PENDING):
+            self.assertEqual(self.ask_remove(self.f)["why"], "wait")
+        self.assertNotIn("self_tree_refused", self.events())
+
+    def test_ending_the_pause_asks_no_account_of_an_order_of_arx(self):
+        self.gate()
+        pause = Path(os.path.realpath(config.state_dir())) / "pause.json"
+        pause.write_text("{}")
+        self.assertEqual(self.ask_remove(pause)["why"], "grant")      # cualquier otro proceso de root
+        with mock.patch.object(selfprotect, "_is_arx_order", lambda k, pid: None):
+            self.assertTrue(self.ask_remove(pause)["ok"])
+            self.assertEqual(self.ask_remove(pause, what="rmdir")["why"], "grant")
+        self.assertEqual([a[4] for a in self.allowed], ["pause.json"])
+
+    def test_the_timer_of_learn_retires_itself_without_an_account(self):
+        from arx.modules import baseline, service
+        self.gate()
+        f = Path(os.path.realpath(config.state_dir())) / baseline._auto_path().name
+        f.write_text("{}")
+        with mock.patch.object(selfprotect, "_is_arx_order", lambda k, pid: None):
+            self.assertTrue(self.ask_remove(f)["ok"])
+        for path in (service.AUTO_TIMER_PATH, service.AUTO_SERVICE_PATH):
+            self.assertIn(treeops._real(path), selfprotect._no_account_paths())
+        self.assertNotIn(treeops._real(service.UNIT_PATH), selfprotect._no_account_paths())
+
+    def test_the_package_orders_only_from_a_real_package_manager(self):
+        from arx.modules import upgrade_permit
+        self.gate()
+        for args, manager, ok in ((["service", "refresh-maintenance"], 900, True), (["migrate-state"], 900, True),
+                                  (["service", "refresh-maintenance"], None, False), (["undo", "1"], 900, False)):
+            with self.subTest(args=args, manager=manager), \
+                    mock.patch.object(selfprotect, "_is_arx_order", lambda k, pid: None), \
+                    mock.patch.object(selfprotect, "_exe_argv", lambda pid: ("/usr/bin/python3", ["arx"])), \
+                    mock.patch.object(arxprog, "arx_args", lambda argv, a=args: a), \
+                    mock.patch.object(upgrade_permit, "asking_manager", lambda pid, m=manager: m):
+                self.assertEqual(self.ask_remove(self.f)["ok"], ok)
+
+    def test_a_name_the_kernel_cannot_hold_is_never_authorized(self):
+        self.gate()
+        self.assertTrue(self.login("mperez", KEY))
+        for n, ok in ((62, True), (63, False)):
+            with self.subTest(n=n):
+                f = self.f.parent / ("x" * n)
+                f.write_text("x")
+                self.assertEqual(self.ask_remove(f, grant=accounts._GATE["grant"])["ok"], ok)
+
+
+class PuttingAUnitThroughTheGate(_Gate):
+    """tree_replace: la unidad de Arx que pone una orden de Arx, por ese nombre y ese contenido."""
+
+    def setUp(self):
+        super().setUp()
+        real, born = selfprotect._stat, {CLI: (1, 777)}
+        self.units = Path(os.path.realpath(self.tmp)) / "system"
+        self.units.mkdir()
+        self.dst, self.new = self.units / "arx.service", self.units / ".arx.service.1.tmp"
+        self.new.write_text("[Unit]")
+        self.sha = hashlib.sha256(b"[Unit]").hexdigest()
+        self.allowed, self.code = [], []
+        for p in (mock.patch.object(selfprotect, "_stat", lambda pid: born.get(pid) or real(pid)),
+                  mock.patch.object(treeops, "UNIT_DIRS", (str(self.units),)),
+                  mock.patch.object(bpflsm, "kernel_dev_of", lambda fd, *a, **k: 42),
+                  mock.patch.object(bpflsm, "file_generation", lambda fd: 7),
+                  mock.patch.object(selfprotect, "_no_writer", lambda fd: True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.start()
+        self.k._tree_allow = lambda: (lambda *a: self.allowed.append(a))
+        self.k.sec = mock.Mock(add_code=lambda key, kind: self.code.append((key, kind)))
+
+    def put(self, grant=None, **over):
+        return self.ask({"op": "tree_replace", "path": str(self.dst), "tmp": str(self.new), "sha256": self.sha,
+                         "grant": grant, **over})
+
+    def test_with_a_pass_that_name_and_that_inode_once(self):
+        self.assertTrue(self.login("mperez", KEY))
+        self.assertEqual(self.put(accounts._GATE["grant"]), {"ok": True})
+        (pid, born, ino, kdev, name, _until, src), = self.allowed
+        self.assertEqual((pid, born, ino, kdev, name, src), (CLI, 777, os.stat(self.units).st_ino, 42, "arx.service",
+                                                             os.stat(self.new).st_ino))
+        self.assertEqual([k for _key, k in self.code], [bpflsm.CODE_OWN])
+        self.assertEqual(list(self.k._coming_code()), [self.code[0][0]])   # y la lista siguiente no lo quita
+        found = selfprotect.findings([e for e in self.k.events if e["action"] == "self_tree_written"])
+        self.assertEqual([(f["sev"], f["kind"]) for f in found], [("info", "self_authorized")])
+
+    def test_without_a_pass_nothing(self):
+        self.assertEqual(self.put()["why"], "grant")
+        self.assertEqual((self.allowed, self.code), ([], []))
+
+    def test_only_what_the_order_said_and_only_a_closed_file_of_its_own(self):
+        self.assertTrue(self.login("mperez", KEY))
+        g = accounts._GATE["grant"]
+        link, twice, other = self.units / ".l.tmp", self.units / ".h.tmp", Path(self.tmp) / "fuera"
+        link.symlink_to(self.new)
+        other.write_text("[Unit]")
+        (self.units / ".b.tmp").write_text("[Unit]")
+        os.link(self.units / ".b.tmp", twice)
+        big = self.units / ".g.tmp"
+        big.write_bytes(b"x" * (selfprotect.UNIT_MAX + 1))
+        for over in ({"sha256": "0" * 64}, {"tmp": str(link)}, {"tmp": str(twice)}, {"tmp": str(other)}, {"tmp": None},
+                     {"tmp": str(big), "sha256": hashlib.sha256(big.read_bytes()).hexdigest()},
+                     {"path": str(self.units / "nginx.service")}, {"path": str(config.config_dir() / "config.json")}):
+            with self.subTest(over=over):
+                self.assertEqual(self.put(g, **over)["why"], "path")
+        with mock.patch.object(selfprotect, "_no_writer", lambda fd: False):
+            self.assertEqual(self.put(g)["why"], "path")
+        self.assertEqual(self.allowed, [])
+
+
 class _Dirs(unittest.TestCase):
     def setUp(self):
         import tempfile
@@ -147,51 +266,133 @@ class _Dirs(unittest.TestCase):
 
 
 class TheCommandSide(_Dirs):
-    """treeops.remove: directo; si el núcleo lo niega en un sitio de Arx, la autorización del gate y otra vez."""
+    """treeops.remove: la autorización se pide antes de tocar nada; si el gate dice que no, no se toca."""
 
-    def denied_once(self):
-        real, n = os.unlink, []
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(treeops, "_direct", lambda: False)
+        p.start()
+        self.addCleanup(p.stop)
 
-        def unlink(p, *a, **k):
-            n.append(p)
-            if len(n) == 1:
-                raise PermissionError(errno.EPERM, "Operation not permitted")
-            return real(p, *a, **k)
-        return unlink, n
-
-    def test_direct_when_the_kernel_lets_it(self):
-        with mock.patch.object(treeops, "_ask_gate", lambda *a: self.fail("no hace falta el gate")):
+    def test_direct_when_nobody_has_to_be_asked(self):
+        with mock.patch.object(treeops, "_direct", lambda: True), \
+                mock.patch.object(treeops, "_ask_gate", lambda *a: self.fail("no hace falta el gate")):
             self.assertTrue(treeops.remove(self.f))
-        self.assertFalse(self.f.exists())
-        self.assertFalse(treeops.remove(self.f))                 # ya no estaba
+            self.assertFalse(self.f.exists())
+            self.assertFalse(treeops.remove(self.f))                 # ya no estaba
 
-    def test_denied_it_asks_the_gate_and_tries_once_more(self):
-        unlink, n = self.denied_once()
+    def test_it_asks_before_touching(self):
         asked = []
-        with mock.patch.object(treeops.os, "unlink", unlink), \
-                mock.patch.object(treeops, "_ask_gate", lambda op, p: asked.append((op, p)) or True):
+        with mock.patch.object(treeops, "_ask_gate", lambda req: asked.append((req, self.f.exists()))):
             self.assertTrue(treeops.remove(self.f))
-        self.assertEqual(asked, [("unlink", os.path.realpath(self.f))])
-        self.assertEqual(len(n), 2)
-        self.assertFalse(self.f.exists())
+            self.assertFalse(treeops.remove(self.f))                 # lo que no está no se pide
+        self.assertEqual(asked, [({"op": "tree_remove", "what": "unlink", "path": os.path.realpath(self.f.parent) +
+                                   "/pause.json"}, True)])
 
-    def test_the_gate_saying_no_leaves_it_in_place_with_the_error_of_always(self):
-        unlink, n = self.denied_once()
-        with mock.patch.object(treeops.os, "unlink", unlink), mock.patch.object(treeops, "_ask_gate", lambda *a: False):
-            with self.assertRaises(PermissionError) as e:
-                treeops.remove(self.f)
-        self.assertEqual(e.exception.errno, errno.EPERM)
-        self.assertEqual(len(n), 1)
+    def test_refused_it_does_not_try_and_says_how_to_go_on(self):
+        for why, says in (("grant", "arx protect unlock"), ("path", ""), ("wait", "")):
+            with self.subTest(why=why), mock.patch.object(treeops, "_ask_gate", lambda req, w=why: w), \
+                    mock.patch.object(treeops.os, "unlink", lambda *a, **k: self.fail("no se prueba")):
+                with self.assertRaises(PermissionError) as e:
+                    treeops.remove(self.f)
+                self.assertEqual(e.exception.errno, errno.EPERM)
+                self.assertIn(says, e.exception.strerror)
         self.assertTrue(self.f.exists())
 
-    def test_outside_the_places_of_arx_the_error_is_the_callers(self):
+    def test_the_wait_is_bounded_and_the_rest_goes_to_the_kernel(self):
+        answers = [{"ok": False, "why": "wait"}, {"ok": True}]
+        with mock.patch.object(selfprotect, "ask_gate", lambda req: answers.pop(0)), \
+                mock.patch.object(treeops.time, "sleep", lambda s: None):
+            self.assertIsNone(treeops._ask_gate({}))
+        with mock.patch.object(selfprotect, "ask_gate", lambda req: {"ok": False, "why": "wait"}), \
+                mock.patch.object(treeops, "WAIT_S", 0.0):
+            self.assertEqual(treeops._ask_gate({}), "wait")
+        for r in (None, {"ok": False, "why": "set"}, {"ok": False, "why": "op"}):
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, r=r: r):
+                self.assertIsNone(treeops._ask_gate({}))
+
+    def test_outside_the_places_of_arx_nothing_is_asked(self):
         other = self.d / "otro"
         other.write_text("x")
-        unlink, _n = self.denied_once()
-        with mock.patch.object(treeops.os, "unlink", unlink), \
-                mock.patch.object(treeops, "_ask_gate", lambda *a: self.fail("fuera de Arx no se pide")):
+        with mock.patch.object(treeops, "_ask_gate", lambda *a: self.fail("fuera de Arx no se pide")):
+            self.assertTrue(treeops.remove(other))
+
+    def test_a_directory_with_something_inside_asks_nothing(self):
+        with mock.patch.object(treeops, "_ask_gate", lambda *a: self.fail("no se va a quitar")):
+            with self.assertRaises(OSError) as e:
+                treeops.rmdir(self.f.parent)
+        self.assertEqual(e.exception.errno, errno.ENOTEMPTY)
+
+    def test_a_unit_is_authorized_by_its_name_and_its_content(self):
+        units = Path(os.path.realpath(self.d)) / "system"
+        (units / "arx.service.d").mkdir(parents=True)
+        asked = []
+        with mock.patch.object(treeops, "UNIT_DIRS", (str(units),)), \
+                mock.patch.object(treeops, "_ask_gate", lambda req: asked.append(req)):
+            for path in (units / "arx.service", units / "arx.service.d" / "60-x.conf"):
+                with self.subTest(path=path):
+                    safepath.put(str(path), "[Unit]", 0o644)
+                    self.assertEqual(path.read_text(), "[Unit]")
+                    req = asked.pop()
+                    self.assertEqual((req["op"], req["path"], req["sha256"]),
+                                     ("tree_replace", str(path), hashlib.sha256(b"[Unit]").hexdigest()))
+                    self.assertEqual(os.path.dirname(req["tmp"]), str(units))
+            safepath.put(str(units / "nginx.service"), "[Unit]", 0o644)
+            self.assertEqual(asked, [])
+        with mock.patch.object(treeops, "UNIT_DIRS", (str(units),)), \
+                mock.patch.object(treeops, "_ask_gate", lambda req: "grant"):
             with self.assertRaises(PermissionError):
-                treeops.remove(other)
+                safepath.put(str(units / "arx.service"), "otra", 0o644)
+        self.assertEqual((units / "arx.service").read_text(), "[Unit]")
+        self.assertEqual(sorted(os.listdir(units)), ["arx.service", "arx.service.d", "nginx.service"])
+
+    def test_the_pause_goes_on_if_it_could_not_be_removed(self):
+        with mock.patch.object(pause, "_record", lambda *a, **k: self.fail("no ha terminado")), \
+                mock.patch.object(pause, "_notify", lambda *a, **k: self.fail("no ha terminado")), \
+                mock.patch.object(treeops, "_ask_gate", lambda req: "grant"):
+            config.write_json(pause._path(), {"until": time.time() - 5, "at": 1, "by": "x"})
+            self.assertIsNone(pause.active())
+            with mock.patch.object(pause, "active", lambda now=None: {"until": 1}):
+                ok, text = pause.end("x")
+        self.assertFalse(ok)
+        self.assertIn("pause.json", text)
+
+    def test_learn_and_uninstall_say_what_they_could_not_remove(self):
+        import contextlib
+        import io
+        from arx.modules import baseline, service
+        out = io.StringIO()
+        config.write_json(baseline._auto_path(), {"started": 1})
+        with mock.patch.object(treeops, "_ask_gate", lambda req: "grant"), contextlib.redirect_stdout(out):
+            self.assertEqual(baseline.auto_cancel(), 1)
+            left = []
+            service._taken(baseline._auto_path(), left)
+        self.assertIn(baseline._auto_path().name, out.getvalue())
+        self.assertEqual(len(left), 1)
+        self.assertTrue(baseline._auto_path().exists())
+
+    def test_what_is_not_there_or_has_others_files_is_not_left(self):
+        from arx.modules import service
+        left, d = [], self.d / "x.d"
+        d.mkdir()
+        (d / "otro.conf").write_text("")
+        service._taken(self.d / "nada", left)
+        service._taken(d, left, rmdir=True)
+        self.assertEqual(left, [])
+
+    def test_the_orders_that_write_units_ask_for_an_account_first(self):
+        import argparse
+        from arx import cli
+        from arx.modules import baseline, service
+        asked = []
+        no = mock.patch.object(cli, "_account_ok", lambda perm, what: asked.append((perm, what)) or False)
+        with no, mock.patch.object(service, "needs_account", lambda: True), \
+                mock.patch.object(service, "run", lambda *a, **k: self.fail("sin cuenta")), \
+                mock.patch.object(baseline, "auto_start", lambda **k: self.fail("sin cuenta")), \
+                mock.patch.object(baseline, "load", lambda: None):
+            self.assertEqual(cli.cmd_learn(argparse.Namespace(auto=True, days=None, status=False)), 1)
+            self.assertEqual(cli.cmd_service(argparse.Namespace(saction="refresh-maintenance")), 1)
+        self.assertEqual(asked, [("configure", "learn --auto"), ("configure", "service refresh-maintenance")])
 
     def test_a_whole_directory_from_the_bottom_up(self):
         d = self.d / "c" / "sigma"

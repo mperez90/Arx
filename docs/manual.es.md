@@ -1194,7 +1194,8 @@ temporizador que hace volver al guardián.
 
 El resto de acciones de `service` (`restore`, `mend`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
 `refresh-maintenance`) las ejecutan systemd y el paquete. No hace falta ejecutarlas a mano, salvo
-`refresh-maintenance` cuando una actualización diga que las unidades no están al día.
+`refresh-maintenance` cuando una actualización diga que las unidades no están al día (las escribe, así que pide una
+cuenta con `configure`).
 
 ---
 
@@ -1520,13 +1521,13 @@ lo justifica: 95 % o más en al menos 30 casos etiquetados (`arx ai label`; los 
 hecho también etiquetan), o 14 días sin un solo desacuerdo, al menos 5 decisiones y al menos 10 casos que
 confirmaste (el silencio no prueba nada). Arx te avisa, con un botón **Volver a la sombra**. Fuera de la sombra se
 sigue midiendo: dos desacuerdos, o menos del 90 % con al menos 5 casos etiquetados, y vuelve sola, te avisa y empieza
-a medir de cero. Si lo devuelves (el botón o `arx ai shadow on`), ya no sale solo; `"ai": {"shadow_auto":
-false}` en `/etc/arx/config.json` lo deja ahí desde el principio. Si deshaces algo, Arx recuerda ese comportamiento
+a medir de cero. Si lo devuelves (el botón o `arx ai shadow on`), ya no sale solo; `sudo arx config set
+ai.shadow_auto false` lo deja ahí desde el principio. Si deshaces algo, Arx recuerda ese comportamiento
 y no vuelve a actuar sobre él por su cuenta.
 
 **El modelo adecuado para cada decisión.** Clasificar lo leve usa un modelo rápido y económico; lo alto, el más
 capaz; lo crítico también, razonando todo lo que haga falta. Con Kimi, `arx setup` pone `kimi-k3.1-pro-highspeed`
-para lo primero y `kimi-k3.1-pro` para lo demás. Se cambian en `/etc/arx/config.json`:
+para lo primero y `kimi-k3.1-pro` para lo demás. Están en `/etc/arx/config.json` ([cómo editarlo](#711-arx-config-toda-la-configuración-desde-la-consola)):
 
 ```json
 "ai": {"models": {"triage": {"kimi": "kimi-k3.1-pro-highspeed"}, "decision": {"kimi": "kimi-k3.1-pro"},
@@ -1651,7 +1652,7 @@ Guarda también copias fuera del servidor.
 
 ### 7.11 `arx config`: toda la configuración desde la consola
 
-Todo lo que hace Arx se ajusta con un comando: nunca hace falta editar `/etc/arx/config.json` a mano.
+No hace falta editar `/etc/arx/config.json` a mano: lo que quizá quieras cambiar tiene su comando.
 
 ```bash
 sudo arx config                        # lo que cambiaste respecto a los valores por defecto
@@ -1674,6 +1675,16 @@ sudo arx config show --all --json      # todo, para scripts
   cuentas (`arx account`) y las alertas (`arx setup`), los niveles de la IA (`arx ai level`), el modo sombra (`arx ai shadow`), la
   autoprotección (`arx protect`), unirse a la red de Arx (`arx network join|leave`), el programa de mejora
   (`arx telemetry`), la consola, los testigos y las exportaciones. `arx config keys` los lista con su comando.
+- **Lo que no tiene clave.** Unos pocos ajustes (dentro de `notify`, los umbrales de `flood`, los modelos de cada decisión, los
+  canales de vacunas) solo están en `/etc/arx/config.json`. Con la autoprotección encendida, nadie edita ese fichero sin una
+  cuenta: abre la ventana, edítalo, haz tuyo el cambio y reinicia el servicio:
+
+  ```bash
+  sudo arx protect unlock          # tu cuenta; 5 minutos, o --minutes N
+  sudoedit /etc/arx/config.json
+  sudo arx protect adopt           # enseña lo que cambió y lo hace tuyo
+  sudo systemctl restart arx
+  ```
 - **Los secretos** (tokens, claves) nunca pasan por `arx config`.
 
 Las claves:
@@ -2609,9 +2620,9 @@ hay), Arx envía un mensaje con, en este orden: lo que espera tu decisión; lo q
 agrupados, lo adoptado mientras maduraba la línea base o con una actualización de paquete); la salud de
 Arx (auditd, vigilancia de procesos, ficheros sensibles, veredictos válidos del modelo) y su propio
 consumo; lo retenido en las horas de silencio; y el informe de 7 días. Para desactivarlo, pon
-`"daily_report": false` dentro de `"notify"` en `/etc/arx/config.json`.
+`"daily_report": false` dentro de `"notify"` en `/etc/arx/config.json` ([cómo editarlo](#711-arx-config-toda-la-configuración-desde-la-consola)).
 
-**Horas de silencio.** Para que no te despierte, pon dentro de `"notify"` en `/etc/arx/config.json`:
+**Horas de silencio.** Para que no te despierte, pon dentro de `"notify"`, en el mismo fichero:
 
 ```json
 "quiet_hours": "22:00-07:00"
@@ -2623,7 +2634,8 @@ momento.**
 
 **`/callar`** es distinto: durante las horas que le digas, las alertas no críticas no se envían.
 
-Tras editar `config.json`, reinicia el servicio: `sudo systemctl restart arx`.
+Para editar `config.json`: antes, `sudo arx protect unlock`; después, `sudo arx protect adopt` y `sudo systemctl restart
+arx` (sección 7.11).
 
 ### 9.10 Seguridad del chat
 
@@ -2645,8 +2657,8 @@ Tras editar `config.json`, reinicia el servicio: `sudo systemctl restart arx`.
   **n** a «¿Conservas la clave que ya está en tu app de autenticación?» en `arx setup` y añade la clave nueva al móvil
   nuevo.
 - **Solo alertas, sin control:** `sudo arx setup` y responde **n** a «¿Gobernar Arx desde ese chat?».
-- **Quitar Telegram:** edita `/etc/arx/config.json` y quita `telegram_chat_id` de `"notify"`, y
-  después `sudo systemctl restart arx`. El bot puedes borrarlo en BotFather con `/deletebot`.
+- **Quitar Telegram:** `sudo arx protect unlock`, quita `telegram_chat_id` de `"notify"` en `/etc/arx/config.json`, y
+  después `sudo arx protect adopt` y `sudo systemctl restart arx`. El bot puedes borrarlo en BotFather con `/deletebot`.
 
 ### 9.12 Webhook (Slack, Discord, n8n…)
 
@@ -2710,13 +2722,13 @@ bloquea, porque pararía el servicio: se terminan sus procesos implicados. Nunca
 administración hacen falta tres clases con ejecución, o una señal inequívoca más otra clase; como mucho 3 contenciones
 por hora. Lo que aún espera tu decisión con señales fuertes de una cuenta normal o de servicio (terminar un programa
 retenido, quitar su persistencia, un bit setuid que plantó) se ejecuta solo a los 60 segundos sin respuesta. Para
-volver a que todo te espere, pon en `/etc/arx/config.json`:
+volver a que todo te espere:
 
-```json
-"autonomy": {"mode": "assisted"}
+```bash
+sudo arx config set autonomy.mode assisted
 ```
 
-(`"decide_after_s"` cambia los 60 segundos). No necesita `--enforce`; con `"observe_only": true`, Arx solo dice lo
+(`autonomy.decide_after_s` cambia los 60 segundos). No necesita `--enforce`; con `"observe_only": true`, Arx solo dice lo
 que habría hecho.
 
 ### 10.2 El operador IA y las cuentas
@@ -2889,7 +2901,8 @@ a 22 en un minuto. Un cliente legítimo desde otra dirección tuvo todas sus res
 durante las tres.
 
 Umbrales en `/etc/arx/config.json`: `"flood": {"new_per_s": 100, "burst": 200, "concurrent": 300,
-"throttle_per_s": 5, "http_rps": 20, "allow": ["203.0.113.0/24"]}`; `"enabled": false` lo apaga.
+"throttle_per_s": 5, "http_rps": 20, "allow": ["203.0.113.0/24"]}`. `flood.enabled` y `flood.allow`
+se cambian con `sudo arx config set`; los demás, como dice la sección 7.11.
 
 ---
 
@@ -3348,6 +3361,7 @@ vigente antes de aplicar nada (Arx te lo dice una vez).
 
 `"vaccines_decoy": false` en `/etc/arx/config.json` apaga el segundo; `"network": {"feed": false}`, el tercero;
 `"vaccines_enabled": false`, todos. Los canales se abren con la versión que lleva la clave pública de ASL.
+La sección 7.11 dice cómo editar ese fichero.
 
 ### 11.4.1 `arx network` (la red de Arx: jurado de pares)
 
@@ -4621,8 +4635,7 @@ BotFather con `/deletebot` si ya no lo necesitas.
 Sin root, la configuración y el estado van a `~/.arx/` y `~/.arx/state/`.
 
 Los ajustes que quizá quieras editar a mano están bajo `"notify"` en `/etc/arx/config.json`
-(`quiet_hours`, `daily_report`, `min_sev`). Reinicia el servicio después de editar: `sudo systemctl
-restart arx`.
+(`quiet_hours`, `daily_report`, `min_sev`). La sección 7.11 dice cómo.
 
 ### 15.2 Variables de entorno
 

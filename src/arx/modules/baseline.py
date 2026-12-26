@@ -1168,11 +1168,17 @@ def auto_start(days: int | None = None) -> int:
 
 def auto_cancel() -> int:
     from arx.modules import service
-    service.remove_auto_timer()
+    left: list[str] = []
+    service.remove_auto_timer(left)
     try:
-        treeops.remove(_auto_path(), missing_ok=False)
-    except OSError:
-        pass
+        treeops.remove(_auto_path())
+    except OSError as e:
+        left.append(f"{_auto_path()} ({e.strerror or type(e).__name__})")
+    if left:
+        print(tr("⚠ Auto-learn goes on, because this could not be removed:"))
+        for x in left:
+            print(f"  {x}")
+        return 1
     print(tr("Auto-learn cancelled (the baseline was NOT sealed)."))
     return 0
 

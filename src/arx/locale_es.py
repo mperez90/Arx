@@ -15503,4 +15503,28 @@ ES = {
         'reinicia el servicio: si fue la operación de paquetes, no volverá',
     'a library or a PAM module inside a service that checks passwords sees them all and decides who gets in: if you installed it yourself, accept it; if not, keep a copy, reinstall the package of the service (and libpam) and change the passwords used since then':
         'una biblioteca o un módulo PAM dentro de un servicio que comprueba contraseñas las ve todas y decide quién entra: si la instalaste tú, acéptala; si no, guarda una copia, reinstala el paquete del servicio (y libpam) y cambia las contraseñas usadas desde entonces',
+    '⚠ The maintenance pause goes on: pause.json could not be removed ({err}).':
+        '⚠ La pausa de mantenimiento sigue: no se pudo quitar pause.json ({err}).',
+    "{who} wrote {path}, one of Arx's units, with the gate's authorization":
+        '{who} escribió {path}, una de las unidades de Arx, con la autorización del gate',
+    "Arx's gate could not tell the kernel all it guards of Arx's files ({err}): it tries again by itself every round":
+        'el gate de Arx no pudo decirle al núcleo todo lo que guarda de los ficheros de Arx ({err}): lo vuelve a intentar solo en cada vuelta',
+    'an Arx command (pid {pid}) needed an Arx account to change {path}: nothing was changed':
+        'una orden de Arx (pid {pid}) necesitaba una cuenta de Arx para cambiar {path}: no se cambió nada',
+    '⚠ The window is open for {m} min, but the systemd drop-in that keeps Arx from being stopped could not be removed: run the same order again':
+        '⚠ La ventana está abierta {m} min, pero no se pudo quitar el añadido de systemd que impide parar Arx: repite la misma orden',
+    '⚠ Self-protection is off, but the systemd drop-in that keeps Arx from being stopped could not be removed: run the same order again':
+        '⚠ La autoprotección está apagada, pero no se pudo quitar el añadido de systemd que impide parar Arx: repite la misma orden',
+    '⚠ Arx no longer runs, but this could not be removed:':
+        '⚠ Arx ya no está en marcha, pero esto no se pudo quitar:',
+    '  Remove it by hand, and then:  sudo systemctl daemon-reload':
+        '  Quítalo a mano y después:  sudo systemctl daemon-reload',
+    '⚠ Auto-learn goes on, because this could not be removed:':
+        '⚠ El aprendizaje automático sigue, porque esto no se pudo quitar:',
+    "Arx's gate never lets an order do that there":
+        'el gate de Arx nunca deja a una orden hacer eso ahí',
+    "Arx's gate is still checking the program that asks: run the same order again in a minute":
+        'el gate de Arx aún está comprobando el programa que lo pide: repite la misma orden dentro de un minuto',
+    "Arx's gate did not authorize it: it needs an Arx account (run it again and authorize it, or open the window first:  sudo arx protect unlock)":
+        'el gate de Arx no lo autorizó: hace falta una cuenta de Arx (repítela y autorízala, o abre antes la ventana:  sudo arx protect unlock)',
 }

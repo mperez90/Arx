@@ -7,23 +7,29 @@ rename encima), no lo quita. Los temporales de un árbol nacen en su `.arx-tmp` 
 nada, y ahí no entra nada de fuera (ni por rename ni por link), así que lo que se borra ahí solo puede ser un temporal.
 
 Todo borrado de Arx en esos sitios pasa por `remove`/`rmdir`/`rmtree` (lo exige la guardiana de
-tests/test_0112_arboles_guardiana.py): directo si el núcleo lo deja (el gate, el guardián, sin sus programas
-cargados). Si lo niega (EPERM), la orden se lo pide al gate (op «tree_remove») con su pase: el gate, si vale, le
-deja en el núcleo una autorización de una vez para ESE nombre en ESE directorio y para ESE proceso, y la orden lo
-vuelve a intentar. (El gate no escribe fuera de /var/lib/arx: no borra por nadie.)
+tests/test_0112_arboles_guardiana.py), y toda unidad de Arx que se escribe, por `safepath.put`. El gate, el guardián y
+quien no tiene gate lo hacen directamente. Una orden se lo pide ANTES al gate (op «tree_remove» o «tree_replace», con su
+pase) y no toca nada si dice que no: el gate, si vale, le deja en el núcleo una autorización de una vez para ESE nombre
+en ESE directorio, ESE proceso y, si lo reemplaza, ESE contenido. (El gate no escribe fuera de /var/lib/arx: no borra ni
+escribe por nadie.)
 """
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
+import stat
+import time
 from pathlib import Path
 
 from arx import config
+from arx.i18n import tr
 
 PKG_DIR = "/usr/lib/arx"
 UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/etc/systemd/system.control",
              "/run/systemd/system.control")
-UNIT_PREFIX = "arx"
+UNIT_PREFIXES = ("arx.", "arx-")     # los mismos que el programa del núcleo (bpflsm.TREE_UNIT_PREFIXES)
+WAIT_S = 15.0        # el gate aún comprueba a quien pregunta: lo que espera la orden, como mucho
 TMP_NAME = ".arx-tmp"
 # clase (a): lo que no tiene copia sellada (el almacén del gate, el registro y las llaves): en el estado, por el
 # principio del nombre. Nadie lo quita, lo reemplaza ni lo vacía por una orden; solo el gate y el guardián. El registro
@@ -58,15 +64,20 @@ def tree_of(path) -> str | None:
     return None
 
 
+def unit_dir(path) -> bool:
+    """¿Es un directorio de unidades de systemd?"""
+    return os.path.realpath(str(path)) in {os.path.realpath(d) for d in UNIT_DIRS}
+
+
 def unit_path(path) -> bool:
     """¿Es una unidad de Arx o algo de su directorio de drop-ins, en un directorio de unidades de systemd?"""
     p = _real(path)
     dirs = {os.path.realpath(d) for d in UNIT_DIRS}
     parent, name = os.path.split(p)
     if parent in dirs:
-        return name.startswith(UNIT_PREFIX)
+        return name.startswith(UNIT_PREFIXES)
     grand, dname = os.path.split(parent)
-    return grand in dirs and dname.startswith(UNIT_PREFIX) and dname.endswith(".d")
+    return grand in dirs and dname.startswith(UNIT_PREFIXES) and dname.endswith(".d")
 
 
 def protected(path) -> bool:
@@ -110,27 +121,90 @@ def in_tmp(path) -> bool:
     return root is not None and os.path.dirname(p) == os.path.join(root, TMP_NAME)
 
 
-def _ask_gate(op: str, path: str) -> bool:
-    """¿Deja el gate borrar eso a este proceso? (una autorización de una vez en el núcleo)"""
+class Refused(PermissionError):
+    """El gate no lo autorizó, y no se ha tocado nada. Lleva el porqué y cómo seguir."""
+
+    def __init__(self, path: str, why: str | None):
+        text = {"path": tr("Arx's gate never lets an order do that there"),
+                "wait": tr("Arx's gate is still checking the program that asks: run the same order again in a minute")}.get(
+            str(why), tr("Arx's gate did not authorize it: it needs an Arx account (run it again and authorize it, or open "
+                         "the window first:  sudo arx protect unlock)"))
+        super().__init__(errno.EPERM, text, path)
+        self.why = why
+
+
+_known = [0]      # el proceso (su pid) al que el gate ya dio por el guardián: el núcleo le deja sin pedir nada
+
+
+def _direct() -> bool:
+    """¿Lo hace este proceso sin pedírselo a nadie? El gate y su relevo (no se preguntan a sí mismos), quien no es root,
+    donde no hay gate y el guardián que el gate ya tiene en sus mapas."""
+    from arx.modules import selfprotect
+    if not hasattr(os, "geteuid") or os.geteuid() != 0 or not os.path.exists(selfprotect.SOCK) or _known[0] == os.getpid():
+        return True
+    if any(map(selfprotect.in_own_unit, ("arx-gate.service", "arx-gate-relay.service"))):
+        return True
+    if selfprotect.known_to_gate(0.0) is True:   # None fuera del guardián, sin preguntar nada
+        _known[0] = os.getpid()
+        return True
+    return False
+
+
+def may_tidy() -> bool:
+    """¿Puede este proceso ordenar el estado (rotar un registro, quitar lo recogido) sin que nadie se lo pida? El guardián;
+    una orden de root solo donde nada lo guarda (ni gate ni programas clavados). Quien no es root no llega al de verdad."""
+    from arx import config
+    if config.in_service() or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return True
+    from arx.modules import bpflsm, selfprotect
+    if os.path.exists(selfprotect.SOCK):
+        return False
+    try:
+        return not any(n.startswith(bpflsm.PIN_PREFIX) for n in os.listdir(bpflsm.PIN_ROOT))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def _ask_gate(req: dict) -> str | None:
+    """La autorización del gate para `req`: None si la hay o si no hace falta (nadie lo guarda); si no, por qué no."""
     from arx import accounts
     from arx.modules import selfprotect
-    r = selfprotect.ask_gate({"op": "tree_remove", "what": op, "path": path,
-                              "grant": (accounts._GATE or {}).get("grant")}) or {}
-    return bool(r.get("ok"))
+    req = {**req, "grant": (accounts._GATE or {}).get("grant")}
+    until = time.monotonic() + WAIT_S
+    while True:
+        r = selfprotect.ask_gate(req)
+        why = None if not isinstance(r, dict) or r.get("ok") else str(r.get("why"))
+        if why != "wait" or time.monotonic() >= until:
+            return why if why in ("grant", "path", "wait") else None   # «set», «op»: nada lo guarda en el núcleo
+        time.sleep(0.5)
 
 
-def _again(fn, p: str, op: str, denied: OSError) -> bool:
-    """Lo que el núcleo negó: con la autorización del gate, una vez más. Sin ella, el error de siempre (EPERM)."""
-    if not _ask_gate(op, _real(p)):
-        raise denied
-    fn(p)
-    return True
+def _ask_first(what: str, p: str) -> None:
+    """Antes de borrar `p`: la autorización, si hace falta. Lanza Refused, sin haberlo tocado, si el gate dice que no."""
+    if not protected(p) or in_tmp(p) or not os.path.lexists(p) or _direct():
+        return
+    why = _ask_gate({"op": "tree_remove", "what": what, "path": _real(p)})
+    if why:
+        raise Refused(p, why)
+
+
+def before_replace(path: str, tmp: str, data: bytes) -> None:
+    """Justo antes de poner el temporal `tmp` (ya escrito y cerrado) como la unidad de Arx `path`: la autorización para
+    ese nombre y ese contenido. Lanza Refused si el gate dice que no."""
+    if _direct():
+        return
+    why = _ask_gate({"op": "tree_replace", "path": _real(path), "tmp": _real(tmp), "sha256": hashlib.sha256(data).hexdigest()})
+    if why:
+        raise Refused(path, why)
 
 
 def remove(path, missing_ok: bool = True) -> bool:
-    """Borra un fichero (o un enlace) de un sitio de Arx. True si se borró; False si no estaba (con `missing_ok`) o el
-    gate no lo hizo. Lo que el núcleo niega a este proceso se le pide al gate."""
+    """Borra un fichero (o un enlace) de un sitio de Arx. True si se borró; False si no estaba (con `missing_ok`). Si el
+    gate no lo autoriza, Refused."""
     p = str(path)
+    _ask_first("unlink", p)
     try:
         os.unlink(p)
         return True
@@ -138,17 +212,15 @@ def remove(path, missing_ok: bool = True) -> bool:
         if missing_ok:
             return False
         raise
-    except PermissionError as e:
-        if e.errno != errno.EPERM or not protected(p):
-            raise
-        denied = e
-    return _again(os.unlink, p, "unlink", denied)
 
 
 def rmdir(path, missing_ok: bool = False) -> bool:
     """Quita un directorio vacío de un sitio de Arx (como `remove`; como os.rmdir, falla si no está, salvo con
     `missing_ok`)."""
     p = str(path)
+    if not _empty(p):   # uno con algo dentro falla igual, y su autorización se quedaría sin gastar
+        raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), p)
+    _ask_first("rmdir", p)
     try:
         os.rmdir(p)
         return True
@@ -156,11 +228,16 @@ def rmdir(path, missing_ok: bool = False) -> bool:
         if missing_ok:
             return False
         raise
-    except PermissionError as e:
-        if e.errno != errno.EPERM or not protected(p):
-            raise
-        denied = e
-    return _again(os.rmdir, p, "rmdir", denied)
+
+
+def _empty(p: str) -> bool:
+    try:
+        if not stat.S_ISDIR(os.lstat(p).st_mode):
+            return True      # lo que falle, lo dice rmdir
+        with os.scandir(p) as it:
+            return next(it, None) is None
+    except OSError:
+        return True
 
 
 def rmtree(path, ignore_errors: bool = False) -> bool:

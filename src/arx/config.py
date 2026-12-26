@@ -523,6 +523,8 @@ def take_corrupt_markers() -> list[dict]:
     """Los eventos que dejaron otros procesos (la CLI); se borran al recogerlos."""
     from arx.modules import treeops
     out = []
+    if not treeops.may_tidy():   # los recoge el guardián; una orden que los leyera los contaría sin poder quitarlos
+        return out
     try:
         sdir = state_dir()
         names = [n for n in os.listdir(sdir) if n.startswith(CORRUPT_MARKER_PREFIX) and n.endswith(".json")]
@@ -544,6 +546,8 @@ def take_corrupt_markers() -> list[dict]:
 def _trim_corrupt(path: Path) -> None:
     """Las copias corruptas de un fichero, acotadas: un fallo que se repite no llena el disco."""
     from arx.modules import treeops
+    if not treeops.may_tidy():   # las recorta el guardián
+        return
     try:
         olds = sorted(p for p in path.parent.iterdir() if p.name.startswith(path.name + ".corrupt-"))
     except OSError:

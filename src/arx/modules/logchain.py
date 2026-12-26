@@ -1943,7 +1943,8 @@ def _may_rotate() -> bool:
     árboles de Arx protegidos, el núcleo solo deja reemplazar el registro al guardián: una orden de root que alarga el
     registro no lo aparta (lo hará el guardián en su escritura siguiente). Quien no es root no escribe en el estado de
     verdad (en las pruebas, sí: allí no hay núcleo que lo niegue)."""
-    return config.in_service() or os.geteuid() != 0
+    from arx.modules import treeops
+    return treeops.may_tidy()
 
 
 def _rotation_due(st: dict, size: int, now: float) -> bool:

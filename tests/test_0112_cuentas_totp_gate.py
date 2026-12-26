@@ -341,8 +341,8 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
            "s_magic": 18, "d_name": 19, "qstr_name": 20, "p_dentry": 21, "d_parent": 22, "pid": 23,
            "real_parent": 24, "f_path": 25, "f_mode": 26, "ia_valid": 27, "setattr_dentry": 1}                     # y los árboles
     MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "knobs": 9, "judged": 10, "lead": 11,
-            "gone": 12, "left": 13, "roots": 14, "store": 15, "tx": 16, "manifest": 17, "allow": 18,
-            "code": 19}   # y los árboles
+            "gone": 12, "left": 13, "roots": 14, "store": 15, "tx": 16, "allow": 17,
+            "code": 18}   # y los árboles
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
@@ -884,7 +884,7 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
                                                        "knobs", "lead", "progs",                          # pinroot
-                                                       "roots", "store", "tx", "manifest", "code"})   # los árboles de Arx
+                                                       "roots", "store", "tx", "code"})   # los árboles de Arx
         self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG),
                          {"tries", "judged", "gone", "left", "allow"},
                          "los que escriben sus programas")

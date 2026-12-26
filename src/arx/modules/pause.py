@@ -104,9 +104,9 @@ def active(now: float | None = None) -> dict | None:
         if not p.get("until") or _live(p, now):
             return p if p.get("until") else None
         try:
-            treeops.remove(_path(), missing_ok=False)
+            treeops.remove(_path())
         except OSError:
-            pass
+            return None   # ya no vale; quien la quite lo registra y lo avisa
     _record("arx_resumed", "info", tr("maintenance pause over: Arx acts again as before"), by="plazo",
             paused_by=p.get("by"))
     _notify(tr("▶ Arx: the maintenance pause is over; it acts again as before."))
@@ -139,9 +139,10 @@ def end(by: str, now: float | None = None) -> tuple[bool, str]:
         return False, tr("Arx is not paused.")
     with _lock, config.locked("pause"):
         try:
-            treeops.remove(_path(), missing_ok=False)
-        except OSError:
-            pass
+            treeops.remove(_path())
+        except OSError as e:
+            return False, tr("⚠ The maintenance pause goes on: pause.json could not be removed ({err}).",
+                             err=e.strerror or type(e).__name__)
     _record("arx_resumed", "info", tr("maintenance pause ended early by {by}", by=by), by=by)
     _notify(tr("▶ Arx: {by} ended the maintenance pause; it acts again as before.", by=by))
     return True, tr("▶ Pause over: Arx acts again as before.")

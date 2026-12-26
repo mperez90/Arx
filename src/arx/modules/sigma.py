@@ -446,7 +446,7 @@ def import_path(path: str) -> list[tuple[str, str | None]]:
         except (OSError, ValueError) as e:
             out.append((f, str(e)))
             continue
-        name = re.sub(r"[^A-Za-z0-9_.-]", "_", rule.id)[:64] + ".yml"
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", rule.id)[:58] + ".yml"   # cabe en la clave del núcleo (treeops)
         config.write_file(d / name, text)
         out.append((f, None))
     return out

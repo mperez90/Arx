@@ -213,7 +213,7 @@ class RemovingInTheTrees(_Tree, unittest.TestCase):
             vm = self.scene(pid=who[0], who=[who])
             f = self.build(vm, "baseline.json", base=self.state)
             self.assertEqual(self.unlink(vm, f), "allow", who)
-        vm = self.scene(left={struct.pack("<I", bpflsm.LEFT_WINDOW): struct.pack("<Q", self.NOW + SEC)})
+        vm = self.scene(left={struct.pack("<I", bpflsm.LEFT_WINDOW): struct.pack("<QQ", self.NOW + SEC, 0)})
         self.assertEqual(self.unlink(vm, self.build(vm, "baseline.json", base=self.state)), "allow", "la ventana")
 
     def test_the_one_time_authorization_of_the_gate(self):

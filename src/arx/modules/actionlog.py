@@ -454,7 +454,7 @@ def _file_sha(path: Path) -> tuple[str, int] | None:
 
 def _rotation_due(st: dict, size: int, now: float) -> bool:
     live = st.get("live") or {}
-    if not size or not live:
+    if not size or not live or not treeops.may_tidy():   # an order closes no day: the guardian does, in its next round
         return False
     return size >= ROTATE_BYTES or _day(float(live.get("t0") or now)) != _day(now)
 
@@ -493,6 +493,8 @@ def append(entries: list[dict], now: float | None = None) -> list[dict]:
         st, k = load_chain(), _key()
         lines: list[bytes] = []
         if not st.get("id") or k is None:
+            if not treeops.may_tidy() and live_path().exists() and live_path().stat().st_size:
+                return []   # what is there is set aside, and the new chain started, by the guardian: never by an order
             prior = st if st.get("id") else None
             known = last_known_chain()   # what the incident log (and the witness) says existed: not the state file
             st, k = _genesis(now)
