@@ -26,7 +26,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import (attack, intrusion, kcover, kexec, kguard, modguard, privwatch, ransomware,  # noqa: E402
+from arx.modules import (attack, execfanwatch, intrusion, kcover, kexec, kguard, modguard, privwatch, ransomware,  # noqa: E402
                          response)
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
@@ -102,7 +102,8 @@ class Elevation(unittest.TestCase):
         privwatch._state["since"] = 100
         privwatch.set_admins({0}, nonadmins={1000, 1001, 1500})
         for m in (mock.patch.object(privwatch, "_own", lambda pid: False),
-                  mock.patch.object(privwatch, "_name", lambda uid: {1000: "test", 1500: "oracle"}.get(uid))):
+                  mock.patch.object(privwatch, "_name", lambda uid: {1000: "test", 1500: "oracle"}.get(uid)),
+                  mock.patch.object(execfanwatch, "missed", lambda *a: False)):    # no falta el aviso de ningún exec
             m.start()
             self.addCleanup(m.stop)
         self.exploit = os.path.join(self.p.root, "exploit")
