@@ -277,6 +277,21 @@ class TheLogIsSealedByTheGate(_Signed):
             logchain.append_unsealed(self.path, {"kind": "account_authorized", "sev": "info"}, "cli")
             self.assertFalse(logchain.verify(self.path)["ok"])   # con la llave aquí, como siempre
 
+    def test_what_a_command_writes_says_who_seals_it(self):
+        """El gate solo sella lo del guardián: la línea de una orden lo dice así, y se ata igual."""
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        self.pid = CLI
+        self.assertEqual(logchain.record(self.path, {"kind": "account_authorized", "sev": "info"}), {})
+        raw = self.path.read_bytes()
+        self.assertIn(b"written by a command of Arx", raw)
+        self.assertNotIn(b"Unavailable", raw)
+        self.assertEqual(logchain.verify(self.path)["waiting"], 1)
+        self.pid = GUARD
+        with mock.patch.object(config, "_degrade", [True]):
+            logchain.tick(path=self.path)
+        rep = logchain.verify(self.path)
+        self.assertEqual((rep["ok"], rep["waiting"]), (True, 0))
+
     def test_only_the_guardian_or_the_stop_of_its_unit_move_the_keys(self):
         logchain.append(self.path, {"kind": "incident", "sev": "low"})
         ep = logchain._gate_state(fresh=True)["ep"]

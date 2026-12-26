@@ -1532,6 +1532,14 @@ def record(path: Path, entry: dict) -> dict:
     return _record_one(path, entry)
 
 
+def _why_unsealed(e: Exception) -> str:
+    """Lo que dice la línea sin sellar. Que el gate solo selle lo del guardián es lo previsto, no un fallo: la línea de
+    una orden de Arx la ata el guardián con la siguiente suya, y así se dice (sin el nombre de una excepción)."""
+    if type(e).__name__ == "Unavailable" and getattr(e, "why", None) == "who" and not config.in_service():
+        return "written by a command of Arx: the guardian seals it with its next line"
+    return f"{type(e).__name__}: {e}"
+
+
 def _record_one(path: Path, entry: dict) -> dict:
     service = config.in_service()
     try:
@@ -1557,7 +1565,7 @@ def _record_one(path: Path, entry: dict) -> dict:
         _enqueue(entry)
         return {"queued": True}
     try:
-        append_unsealed(path, entry, f"{type(first).__name__}: {first}")
+        append_unsealed(path, entry, _why_unsealed(first))
         return {}
     except OSError as e:
         # H17 (campo rc3): en el servicio, un incidente que no se pudo escribir por lo que sea (el disco lleno, o el
