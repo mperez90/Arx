@@ -459,7 +459,10 @@ def generated(path: str, data: bytes | None, live) -> bool:
             return data[:4] == b"\xb0\x07\xf4\x57"
         return all(not ln or _MODLIST.match(ln) for ln in _lines(data))
     if path == "conf/modules":
-        return all(_MODLIST.match(ln) or not ln.strip() or re.match(r"^[\w-]+( [\w.=,:-]+)*$", ln) for ln in _lines(data))
+        # «módulo opciones»: initramfs-tools deja un espacio detrás del que no lleva opciones
+        conf = {" ".join(ln.split()) for ln in _lines(live("/etc/initramfs-tools/modules") or b"")}
+        return all(_MODLIST.match(ln) or re.match(r"^([\w-]+( [\w.=,:-]+)*)?$", ln.strip()) or " ".join(ln.split()) in conf
+                   for ln in _lines(data))
     if re.fullmatch(r"(etc|(usr/)?lib)/modprobe\.d/[\w.+-]+", path):
         return all(_HARMLESS_PROBE.match(ln) for ln in _lines(data))
     if path == "etc/ld.so.cache":

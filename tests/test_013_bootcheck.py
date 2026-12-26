@@ -370,7 +370,8 @@ class Caso(unittest.TestCase):
     # -- el sello, entre dos arranques de Arx
 
     def real_log(self):
-        for obj, name, new in ((response, "record", REC), (logchain, "last_record", LAST)):
+        for obj, name, new in ((response, "record", REC), (logchain, "last_record", LAST),
+                               (logchain, "_held", lambda: False), (logchain, "_may_move_keys", lambda: True)):
             p = mock.patch.object(obj, name, new)
             p.start()
             self.addCleanup(p.stop)
@@ -561,6 +562,13 @@ class Caso(unittest.TestCase):
                 dev[0], count[0] = mounted, wrote
                 seen.append(not bootcheck._current(float(now))[1])
         self.assertEqual(seen, [True, False, True, False, True, False, False, True, True])
+
+    def test_los_modulos_que_pide_el_administrador(self):
+        live = {"/etc/initramfs-tools/modules": b"# nota\nraro ruta=/a/b\n"}.get
+        for ok in (b"dm-writeboost \n", b"bonding mode=4\n\n", b"raro  ruta=/a/b \n"):
+            self.assertTrue(bootscan.generated("conf/modules", ok, live), ok)
+        for no in (b"otro ruta=/a/b\n", b"dm-writeboost;sh \n", b"$(sh)\n"):
+            self.assertFalse(bootscan.generated("conf/modules", no, live), no)
 
     def test_openssl_cnf_que_se_repite_a_si_mismo(self):
         lines = b"a0 = " + b"x" * 100 + b"\n" + b"".join(b"a%d = $a%d$a%d$a%d$a%d\n" % (n, *(n - 1,) * 4) for n in range(1, 30))
