@@ -168,6 +168,13 @@ class Barrido(Base):
             out = self.scan(1000, learning=None, vpn=[VPN.format(ip=IP)] * 25)
         self.assertEqual([response.classify(f)["tier"] for f in out], [0])
 
+    def test_volver_a_sellar_no_olvida_quien_entra(self):
+        from arx.modules import authsvc, baseline
+        for meta, unknown in (({}, True), ({"logins_known": True}, False)):
+            with self.subTest(meta), mock.patch.object(authsvc, "_base_state", lambda: (True, set())), \
+                    mock.patch.object(baseline, "load", lambda m=meta: {"meta": m}):
+                self.assertIs(authsvc.logins_unknown(), unknown)
+
     def test_mysql_con_nombres(self):
         out = self.scan(1000, mysql=[MARIA.format(u="root", ip="host.example.org")] * 20)
         self.assertNotIn("ip", out[0]["target"])
@@ -276,8 +283,10 @@ class Formularios(Base):
         self.assertEqual([response.classify(f)["tier"] for f in out], [0])
 
     def test_wordpress_que_deja_entrar(self):
-        self.post(60, status=302, size=0)   # una prueba automática del sitio, que entra bien cada vez
-        self.assertEqual(authlogs.forms_sweep(1030, set()), [])
+        self.post(60, status=302, size=0)   # una prueba automática del sitio, que entra bien cada vez: se dice, sin bloquear
+        self.assertEqual([(f["sev"], response.classify(f)["tier"]) for f in authlogs.forms_sweep(1030, set())], [("med", 0)])
+        self.post(1, size=4000, now=1040)
+        self.assertEqual(authlogs.forms_sweep(1060, set()), [])
 
     def test_una_ruta_que_no_es_claramente_de_acceso(self):
         self.post(60, "/api/users", 422, 90)            # un alta que no pasa la validación

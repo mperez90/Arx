@@ -923,6 +923,12 @@ def fired_ips(service: str, now: float | None = None) -> set[str]:
             and v.get("fired") and now - float(v.get("start", v.get("t", 0)) or 0) <= WINDOW_S}
 
 
+def logins_unknown() -> bool:
+    """¿Está Arx aún aprendiendo quién entra en este servidor? Una sola vez: volver a sellar no lo olvida."""
+    from arx.modules import baseline
+    return _base_state()[0] and not ((baseline.load() or {}).get("meta") or {}).get("logins_known")
+
+
 def _base_state() -> tuple[bool, set]:
     from arx.modules import baseline
     base = baseline.load() or {}

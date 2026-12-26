@@ -247,14 +247,19 @@ def _replay(d: dict, r: dict, at: float) -> None:
 # `at` is the last date the book believed, to the day. A date far from it (the clock was moved, a machine without its own
 # clock, a server that was off for months) orders nothing out until it has held for a day of time seen running.
 def _clock(d: dict, now: float) -> float:
-    """The date to measure ages with: this one, or the last believed while this one has yet to hold."""
+    """The date to measure ages with: this one or, while it has yet to hold, the earlier of it and the last believed, so
+    that no step expires (nor is born expired) because of a date that is wrong."""
+    return min(now, float(d["at"])) if _jumping(d, now) else now
+
+
+def _jumping(d: dict, now: float) -> bool:
     at = d.get("at")
-    return now if type(at) is not int or abs(now - at) <= JUMP_S else float(at)
+    return type(at) is int and abs(now - at) > JUMP_S
 
 
 def _tick(d: dict, now: float) -> bool:
     """The date moves on in the book. True if that is something to keep."""
-    if _clock(d, now) != now:
+    if _jumping(d, now):
         jump = d.get("jump")
         since = jump.get("since") if isinstance(jump, dict) else None
         held = obstime.elapsed(since)
@@ -346,7 +351,14 @@ def _put(d: dict, subject: str, t: int, cls: str, kind: str, sev, fp: str, refs=
     for s in steps:
         if s["h"] == fp:
             stronger = sev > s["s"]
-            s.update(t=min(s["t"], t), l=max(s["l"], t), s=max(s["s"], sev), r=_refs(list(dict.fromkeys(s["r"] + refs))))
+            kept = s["r"]
+            if cls == "access" and abs(t - s["t"]) > SAME_SESSION_S:
+                # an access is new once: its session is that of the first time, not that of every day it is used again
+                if t < s["t"]:
+                    kept = [r for r in kept if not r.startswith("s")]
+                else:
+                    refs = [r for r in refs if not r.startswith("s")]
+            s.update(t=min(s["t"], t), l=max(s["l"], t), s=max(s["s"], sev), r=_refs(list(dict.fromkeys(kept + refs))))
             return stronger
     same = [s for s in steps if s["c"] == cls and s["t"] // 86400 == t // 86400]
     if len(same) >= DAY_MAX and sev <= max(s["s"] for s in same):
@@ -575,8 +587,7 @@ def _own_work(s: dict, steps: list[dict]) -> bool:
     for a in steps:
         if a["c"] == "access":
             its = {r for r in a["r"] if r.startswith("s")}
-            if mine & its or not (mine and its) and any(
-                    0 <= s[x] - a[y] <= SAME_SESSION_S for x in ("t", "l") for y in ("t", "l")):
+            if mine & its or not (mine and its) and any(0 <= s[x] - a["t"] <= SAME_SESSION_S for x in ("t", "l")):
                 return False
     return True
 
