@@ -8671,6 +8671,26 @@ ES = {
         '  memoria del gate sin bloquear',
     "  code secrets   in the gate's file (self-protection is off:  arx protect on)":
         '  secretos TOTP   en el fichero del gate (la autoprotección está apagada:  arx protect on)',
+    "  code secrets   guarded in the kernel for a gate that is gone and nobody can hand them over: no account code can be checked. Way out: restart the server (keeps every code), or each account makes its code again:  sudo arx account recover <name>":
+        '  secretos TOTP   guardados en el núcleo para un gate que ya no está, y nadie puede pasarlos: no se puede comprobar el código de ninguna cuenta. Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código:  sudo arx account recover <nombre>',
+    "⚠ Arx: the set that guards the code secrets{where}: could not {what} ({e})":
+        "⚠ Arx: el conjunto que guarda los secretos de los códigos{where}: no se pudo {what} ({e})",
+    "leave it to the guardian":
+        "dejárselo al guardián",
+    "remove it":
+        "quitarlo",
+    "note that this gate left it":
+        "apuntar que este gate lo dejó",
+    "leave it vacant":
+        "dejarlo vacante",
+    "leave it":
+        "dejarlo",
+    "read who holds it":
+        "leer quién lo sujeta",
+    "discard the vacant one":
+        "quitar el que quedó vacante",
+    "hand it over to the gate":
+        "pasárselo al gate",
     "  code secrets   in the gate's file (the kernel guard needs the bpf LSM:  arx doctor)":
         '  secretos TOTP   en el fichero del gate (la guarda del núcleo necesita el LSM bpf:  arx doctor)',
     # 0.1.2 · cobertura-kernel

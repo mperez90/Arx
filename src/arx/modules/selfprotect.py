@@ -5336,8 +5336,10 @@ class Keeper:
             return
         fds = getattr(sec, "fds", None)
         if isinstance(fds, dict) and fds.get("who") is not None:
-            with contextlib.suppress(OSError):   # lo que hay ahora en el núcleo (otro pudo quitarse ya)
+            try:        # lo que hay ahora en el núcleo (otro pudo quitarse ya)
                 sec.who = {struct.unpack("<IIQ", k) for k in bpflsm.map_items(fds["who"], 16, 4, bpflsm.MAX_WHO)}
+            except OSError as e:
+                set_trouble(tr("read who holds it"), e)
         keep = {e for e in sec.who if e[1] != bpflsm.ROLE_GUARD}   # un guardián de antes, ya muerto, fuera
         sec.set_who(keep | {guard})
 
@@ -5522,11 +5524,13 @@ class Keeper:
                 # lo pasa a este gate). Vacante solo queda tras una salida con permiso, sin guardián o sin relevo: el
                 # backend que quedara fijado ya no niega (quien se fue el último lo quitó o lo soltó). Se descarta
                 kept = os.path.exists(os.path.join(p, "g_link"))
-                with contextlib.suppress(OSError):
+                try:
                     bpflsm.discard_set(p)
                     if kept:
                         print(tr("▸ gate: a set nobody was holding was discarded, with the previous gate's backend"),
                               flush=True)
+                except OSError as e:
+                    set_trouble(tr("discard the vacant one"), e, p)
         _drop_unlocked()
         self._load_held()
         self._record_set()
@@ -6433,11 +6437,27 @@ class Keeper:
         p = self.permits.get("downgrade")
         return isinstance(p, dict) and bool(p.get("totp_back")) and obstime.alive(p, ttl_max=PERMIT_TTL_S)
 
+    def protected_now(self) -> bool:
+        """¿Está puesta la autoprotección en la configuración que rige? Con cuentas y su configuración avalada, esa misma
+        (es la que config_in_force pone en vigor en el repaso siguiente); si no, la del último repaso (también un gate
+        que falló antes de tener la suya)."""
+        held = (getattr(self, "files", None) or {}).get("config")
+        if (getattr(self, "accts", None) or {}).get("accounts") and isinstance(held, dict) and not _unknown(held) \
+                and "config" not in (getattr(self, "_strict_files", None) or {}):
+            return bool(settings(held)["enabled"])
+        return bool(settings(getattr(self, "cfg", None))["enabled"])
+
+    def cfg_behind(self) -> bool:
+        """¿Cambió una cuenta la autoprotección después del último repaso? El bucle del gate no espera al siguiente."""
+        return self.protected_now() != bool(settings(getattr(self, "cfg", None))["enabled"])
+
     def _exit_reason(self) -> str | None:
         """Por qué se va el gate, si es una salida aceptada para el conjunto: quitar Arx con permiso o la protección
         apagada (se quita entero), la ventana de una cuenta o una transacción del paquete de Arx (deja su registro)."""
         now = time.time()
-        if not settings(getattr(self, "cfg", None))["enabled"]:   # un gate que falló antes de tener su configuración
+        # lo avalado ahora, no lo del último repaso: parado justo después de `arx protect off`, el conjunto se quedaba
+        # ocupado por este gate, ya muerto, y el siguiente no podía leer los secretos hasta reiniciar el servidor
+        if not self.protected_now():
             return "off"
         for what in ("remove", "downgrade"):     # un Arx anterior no sabe de conjuntos fijados: se quita entero
             p = self.permits.get(what)
@@ -6499,11 +6519,15 @@ class Keeper:
             self._leave_held(sec, reason or self._exit_reason())
 
     def _leave_held(self, sec, reason: str | None) -> None:
+        doing = tr("leave it to the guardian")
         try:
             if reason not in ("off", "remove"):
-                with contextlib.suppress(OSError):
+                try:
                     self._leave_to_guard(sec)
+                except OSError as e:
+                    set_trouble(doing, e)
             if reason in ("off", "remove"):
+                doing = tr("remove it")
                 sec.unpin()             # quitar Arx con permiso o la protección apagada: el conjunto se quita entero
             if reason == "remove" and self._totp_handed_back():
                 # bajando a un Arx que los lee de secrets.json: lo devuelto, ya allí, sale del fichero. Después de quitar
@@ -6514,11 +6538,17 @@ class Keeper:
                 from arx.modules import bpflsm
                 put = getattr(sec, "anchor_put", None)
                 if put is not None:
-                    with contextlib.suppress(OSError):   # aún registrado: lo que este gate intente ya sin registro, suyo
+                    try:       # aún registrado: lo que este gate intente ya sin registro, suyo
                         put(bpflsm.ANCHOR_GATE_LEFT, me[0], me[1], _boot_clock(), bytes(32), only=True)
-                sec.vacate((me[0], bpflsm.ROLE_GATE, me[1]))
-        except OSError:
-            pass
+                    except OSError as e:
+                        set_trouble(tr("note that this gate left it"), e)
+                doing = tr("leave it vacant")
+                if sec.vacate((me[0], bpflsm.ROLE_GATE, me[1])) is False:
+                    fds = getattr(sec, "fds", None) or {}
+                    if fds.get("who") is not None and fds.get("occupied") is not None:
+                        vacate_if_dead(fds["who"], fds["occupied"])
+        except OSError as e:
+            set_trouble(doing, e)
         finally:
             sec.close()
         self.sec_state = "off"
@@ -13211,8 +13241,11 @@ class Keeper:
         # con otra época del contador, soltar los programas) puede pasar del tope de la parada (gate._watch_stop sale
         # sin ello) y el registro de este gate se quedaba: con la ventana y el guardián ido también, nadie vivo lo
         # sujetaba y el gate siguiente lo esperaba hasta reiniciar el servidor
-        with part("secrets"), contextlib.suppress(Exception):
-            self.leave_secrets()             # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
+        with part("secrets"):
+            try:
+                self.leave_secrets()         # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
+            except Exception as _err:  # noqa: BLE001 - lo demás se cierra igual
+                set_trouble(tr("leave it"), _err)
         if (kd := self.__dict__.pop("kd", None)) is not None:
             kd.stop()                        # nadie se queda esperando a quien ya no comprueba
         if (cg := _sysctl_guard(self)) is not None:
@@ -17963,7 +17996,11 @@ def run(args) -> int:
             print(line)
         if gst.get("totp_held") or gst.get("totp_wait"):
             # verificación de 0c8abc4, puntos 2 y 4: lo que es verdad, también con la autoprotección apagada
-            if not st["enabled"]:
+            if gst.get("totp_wait") and gst.get("totp_wait_why") not in ("tpm", "sealed") and secrets_orphaned():
+                print(tr("  code secrets   guarded in the kernel for a gate that is gone and nobody can hand them over: "
+                         "no account code can be checked. Way out: restart the server (keeps every code), or each "
+                         "account makes its code again:  sudo arx account recover <name>"))
+            elif not st["enabled"]:
                 print(tr("  code secrets   in the gate's file (self-protection is off:  arx protect on)"))
             elif gst.get("totp_wait") and gst.get("totp_wait_why") == "tpm":
                 print(tr("  code secrets   their key waits for the TPM, which did not answer (busy or still starting): the "
@@ -18490,6 +18527,58 @@ def _who_alive(key: bytes) -> bool:
     return bool(st and st[1] == start)
 
 
+def _who_dead(key: bytes) -> bool:
+    """¿Ya no existe el proceso de esa clave de «who»? Solo con certeza (no hay ese pid, o empezó en otro momento): sin
+    poder leerlo, no."""
+    try:
+        tgid, _role, start = struct.unpack("<IIQ", key)
+    except struct.error:
+        return False
+    st = _stat(tgid)
+    if st:
+        return st[1] != start
+    try:
+        os.stat(f"/proc/{tgid}")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def vacate_if_dead(who_fd: int, occ_fd: int) -> bool:
+    """Tras una salida aceptada: si de los registrados que quedan en el núcleo no vive ninguno, fuera sus registros y el
+    conjunto, vacante. Uno muerto no sujeta nada ni puede pasárselo a nadie. ¿Quedó vacante?"""
+    from arx.modules import bpflsm
+    left = list(bpflsm.map_items(who_fd, 16, 4, bpflsm.MAX_WHO))
+    if not all(_who_dead(k) for k in left):
+        return False
+    for k in left:
+        bpflsm.map_delete(who_fd, k)
+    if bpflsm.map_items(who_fd, 16, 4, bpflsm.MAX_WHO):
+        return False                     # alguien se registró mientras tanto
+    bpflsm.make_vacant(occ_fd)
+    return True
+
+
+_set_troubles: dict = {}
+
+
+def set_trouble(what: str, err: BaseException, path: str = "") -> None:
+    """Algo del conjunto que guarda los secretos de los códigos no se pudo hacer: se cuenta y su motivo queda en el
+    registro de la unidad, una vez por motivo (el relevo lo intenta cada 2 s)."""
+    vitals.counted("selfprotect.secrets set", err)
+    text = f"{type(err).__name__}: {str(err)[:160]}"
+    if _set_troubles.get((what, path)) == text:
+        return
+    if len(_set_troubles) >= 64:
+        _set_troubles.clear()
+    _set_troubles[(what, path)] = text
+    with contextlib.suppress(OSError, ValueError):       # sin salida donde escribirlo, queda la cuenta
+        print(tr("⚠ Arx: the set that guards the code secrets{where}: could not {what} ({e})",
+                 where=f" ({os.path.basename(path)})" if path else "", what=what, e=text), flush=True)
+
+
 def _set_held_alive(path: str) -> bool:
     """¿Lo sujeta alguien vivo registrado? (leer «who» lo deja el núcleo a todos)"""
     from arx.modules import bpflsm
@@ -18774,12 +18863,18 @@ def _try_handover_locked(st: dict) -> str | None:
     tampered = _gate_tampered(gate)
     if tampered:
         return tampered
+    failed: list[str] = []
+
+    def trouble(path, err):
+        failed.append(f"{os.path.basename(path)}: {type(err).__name__}: {str(err)[:120]}")
+        set_trouble(tr("hand it over to the gate"), err, path)
     for path in bpflsm.secret_sets():
         if not _guard_registered(path):
             continue    # sin registrar, el núcleo le niega «who» para escribir, y lo apunta como un intento ajeno
         try:
             who = bpflsm.obj_get(os.path.join(path, "who"))   # para escribir: solo si el guardián está registrado
-        except OSError:
+        except OSError as e:
+            trouble(path, e)
             continue
         try:
             if probe_outsider(path):           # revisión gatepin (H1/H2): solo un conjunto que el núcleo guarda
@@ -18791,7 +18886,8 @@ def _try_handover_locked(st: dict) -> str | None:
             # sus sondas no son intentos; y (rev-gatepin15, Q1) lo que el guardián sabe del origen de los paquetes del
             # TPM: el gate lo toma de aquí, no de su estado del disco sin comprobar
             r = hand_set(path, who, gate, extra={"probes": list(_probe_pids), **_handover_origins()})
-        except OSError:
+        except OSError as e:
+            trouble(path, e)
             continue
         finally:
             os.close(who)
@@ -18800,7 +18896,7 @@ def _try_handover_locked(st: dict) -> str | None:
     held = _relay_holding()
     if held is not None:
         return "relay: " + str(held.get("why") or "waiting")
-    return "no-set"
+    return "no-set" + (f" ({'; '.join(failed)[:300]})" if failed else "")
 
 
 def set_ids(path: str) -> dict:
@@ -19343,16 +19439,19 @@ def guardian_leave_secrets(why: str | None = None) -> None:
         # totp-gate, paso 7: quedaba `who` vacío y el conjunto ocupado, y el gate nuevo esperaba para siempre)
         try:
             who = bpflsm.obj_get(os.path.join(path, "who"))
-        except OSError:
+        except OSError as e:
+            set_trouble(tr("leave it"), e, path)
             continue
         try:
             occ = bpflsm.obj_get(os.path.join(path, "occupied"))
-        except OSError:
+        except OSError as e:
+            set_trouble(tr("leave it"), e, path)
             os.close(who)
             continue
         held.append((path, who, occ))
     try:
         relay: dict[str, int] = {}
+        relayed: set[str] = set()
         if why == "package":
             skip = _relay_unwanted()
             for path, who, _occ in held:
@@ -19362,7 +19461,8 @@ def guardian_leave_secrets(why: str | None = None) -> None:
                     continue
                 try:
                     others = [k for k in bpflsm.map_items(who, 16, 4, bpflsm.MAX_WHO) if k != mine and _who_alive(k)]
-                except OSError:
+                except OSError as e:
+                    set_trouble(tr("read who holds it"), e, path)
                     others = []
                 if others:
                     continue        # alguien más VIVO sigue registrado: no se queda vacante
@@ -19374,17 +19474,19 @@ def guardian_leave_secrets(why: str | None = None) -> None:
                     relay[path] = who
             if relay:
                 fail = skip or _start_relay(relay)
-                if fail is not None:
+                if fail is None:
+                    relayed = set(relay)
+                else:
                     for path in relay:
                         _release_gate_backend(path)
                     _relay_failed(sorted(relay), fail)
         for path, who, occ in held:
             try:
                 bpflsm.map_delete(who, mine)
-                if not bpflsm.map_items(who, 16, 4, bpflsm.MAX_WHO):
-                    bpflsm.map_delete(occ, struct.pack("<I", 0))
-            except OSError:
-                pass
+                if path not in relayed:      # el relevo acaba de registrarse: es quien lo sujeta
+                    vacate_if_dead(who, occ)
+            except OSError as e:
+                set_trouble(tr("leave it vacant"), e, path)
     finally:
         for _path, who, occ in held:
             os.close(who)
