@@ -2639,6 +2639,11 @@ Arx (auditd, vigilancia de procesos, ficheros sensibles, veredictos válidos del
 consumo; lo retenido en las horas de silencio; y el informe de 7 días. Para desactivarlo, pon
 `"daily_report": false` dentro de `"notify"` en `/etc/arx/config.json` ([cómo editarlo](#711-arx-config-toda-la-configuración-desde-la-consola)).
 
+Un escaneo o una fuerza bruta desde internet que Arx ya bloqueó solo no te pide nada: los tres primeros
+de cada día avisan uno a uno y los demás se cuentan en el resumen del día. Lo crítico, lo que viene de tu
+propia red o de una dirección que también usa tu gente y lo que no se pudo bloquear avisa siempre. Con
+`"min_sev": "med"`, o con el resumen del día desactivado, avisa cada uno.
+
 **Horas de silencio.** Para que no te despierte, pon dentro de `"notify"`, en el mismo fichero:
 
 ```json

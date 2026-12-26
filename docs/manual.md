@@ -2619,6 +2619,11 @@ health (auditd, process watch, sensitive files, the model's valid verdicts) and 
 what was held during quiet hours; and the 7-day report. To turn it off, set `"daily_report": false`
 inside `"notify"` in `/etc/arx/config.json` ([how to edit it](#711-arx-config-every-setting-from-the-console)).
 
+A scan or a brute force from the internet that Arx has already blocked by itself needs nothing from you: the
+first three of each day are alerted one by one, and the rest are counted in the daily summary. What is
+critical, what comes from your own network or from an address your people also use, and what could not be
+blocked is always alerted. With `"min_sev": "med"`, or with the daily summary off, each one is alerted.
+
 **Quiet hours.** To not be woken up, set inside `"notify"` in the same file:
 
 ```json

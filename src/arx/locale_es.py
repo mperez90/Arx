@@ -2644,6 +2644,10 @@ ES = {
         'Consumo de Arx: {rss} MiB RSS · {cpu} s CPU total',
     'Deferred during quiet hours: {d}': 'Diferido en horas de silencio: {d}',
     # ── M7: resumen del día ──
+    'The attacks from the internet that Arx blocks by itself for the rest of today go in the daily summary.':
+        'Los ataques desde internet que Arx bloquea solo durante el resto de hoy van en el resumen diario.',
+    'Attacks from the internet that Arx blocked by itself: {n}, from {ips} address(es).':
+        'Ataques desde internet que Arx bloqueó solo: {n}, desde {ips} dirección(es).',
     'Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.':
         'Hoy: {groups} incidente(s) agrupado(s); adoptados {mat} durante la maduración, {pkg} por actualización.',
     '⚠ Baseline sealed immature ({pct} %): keep learning or arx learn --auto':

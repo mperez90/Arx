@@ -2813,6 +2813,7 @@ class SlowLayer:
         self.queue: list[tuple[dict, dict]] = []
         self.last_llm: float | None = None  # monotonic() cuenta desde el arranque: no usar 0
         self.min_interval = int(cfg.get("llm_min_interval_s", LLM_MIN_INTERVAL_S))
+        self._settled = [0, 0]   # (día, ataques de internet ya bloqueados de los que se avisó hoy)
         self._open_groups: dict = {}  # M2: (causa, clave) → {sev, at} abiertos 5 min (no re-avisar si no sube)
         self._jobs: queue.Queue = queue.Queue(maxsize=self.MAX_PENDING)
         self._done: queue.Queue = queue.Queue()
@@ -2860,6 +2861,27 @@ class SlowLayer:
         pend = notify.take_deferred()
         if pend:
             notify.send(explain.quiet_digest(pend, channel=self._chan()), self.cfg)
+
+    SETTLED_PER_DAY = 3   # HTV-B127: unos 130 al día en un servidor abierto a internet, todos ya bloqueados
+
+    def _only_in_summary(self, g: dict, now: float | None = None) -> bool:
+        """Un ataque de red desde internet que Arx ya bloqueó no pide nada a nadie: los primeros de cada día avisan y los
+        demás van en el resumen diario (y en `arx status`). Nunca lo crítico, lo de la red propia, lo de un origen donde
+        también entra gente de aquí ni lo que no quedó bloqueado; ni si no hay resumen o se pidió avisar de más."""
+        from arx.ai import operator
+        from arx.modules.response import netmem
+        if g["sev"] == "crit" or notify.min_sev(self.cfg) != "high" \
+                or (self.cfg.get("notify") or {}).get("daily_report") is False or not operator.settled(g):
+            return False
+        for f, _o in g["members"]:
+            t = f.get("target") if isinstance(f.get("target"), dict) else {}
+            if f.get("kind") == "flood" or t.get("known") or not netmem._public_net(t.get("ip")):
+                return False
+        day = int((time.time() if now is None else now) // 86400)
+        if self._settled[0] != day:
+            self._settled = [day, 0]
+        self._settled[1] += 1
+        return self._settled[1] > self.SETTLED_PER_DAY
 
     # ── el hilo del modelo ───────────────────────────────────────────────────
     LOW_INCIDENTS_PER_BATCH = 5   # lo leve que se juzga por lote; el resto se queda con la capa determinista
@@ -3097,13 +3119,17 @@ class SlowLayer:
             san = explain.safe_telegram if chan == "telegram" else explain.safe_term
             self._open_groups = {k: v for k, v in self._open_groups.items()
                                  if now_m - v["at"] <= 300}  # HZ#M2-6: podar los cerrados (>5 min)
-            fresh, late = [], []  # HZ#M2-4: un grupo queda abierto 5 min; si no sube severidad ni entra un crit, línea
+            fresh, late, last_today = [], [], False  # HZ#M2-4: un grupo queda abierto 5 min; si no sube severidad ni entra un crit, línea
             for g in groups:
                 gk = (g["cause"], str(g["key"]))
                 prev = self._open_groups.get(gk)
                 rose = bool(prev and explain._SEV_ORDER.get(g["sev"], 9) < explain._SEV_ORDER.get(prev["sev"], 9))
                 again = any(o.get("renotify") for _f, o in g["members"])  # subió de gravedad o cerró su ventana: se dice
                 if not prev or now_m - prev["at"] > 300 or rose or g["sev"] == "crit" or again:
+                    before = self._settled[1]
+                    if not again and self._only_in_summary(g):
+                        continue
+                    last_today = last_today or before < self._settled[1] == self.SETTLED_PER_DAY
                     fresh.append(g)
                     self._open_groups[gk] = {"sev": g["sev"], "at": now_m}
                 else:
@@ -3112,6 +3138,9 @@ class SlowLayer:
             if fresh:
                 _quietly(lambda: intel.annotate([f for g in fresh for f, _o in g["members"]]), None)
                 parts.append(explain.batch_alert(fresh, assessment, channel=chan))
+                if last_today:
+                    parts.append(tr("The attacks from the internet that Arx blocks by itself for the rest of today go in "
+                                    "the daily summary."))
             for g in late:  # ya avisado y sin subir: una sola línea, no una alerta completa (título desinfectado)
                 parts.append(tr("+{n} in «{title}» (already alerted)", n=len(g["members"]),
                                 title=san(str(g.get("title", "")))))
