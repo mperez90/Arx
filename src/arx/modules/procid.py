@@ -255,21 +255,26 @@ def _replaced_ok(link: str, path: str, started: float | None, in_sysdir: bool = 
     lo que corre (el inodo borrado, por `link`: /proc/<pid>/exe o /proc/<pid>/map_files/…) es de root y nadie más lo
     escribe, está en el mismo sistema de ficheros que el directorio de hoy de esa ruta (no un contenedor), la ruta existe
     hoy como fichero de fiar con el mismo nombre y el proceso arrancó antes que ese fichero nuevo."""
+    new = system_file(path) if in_sysdir else trusted_file(path)
+    return new is not None and _ours_then(link, path) and started is not None and started < new.st_ctime
+
+
+def _removed_ok(link: str, path: str) -> bool:
+    """Lo mismo, cuando en esa ruta ya no hay nada: su paquete se quitó con el proceso en marcha (lo dice exeid.replaced)."""
+    from arx.modules import fusefence
+    return _ours_then(link, path) and fusefence.safe_stat(path) is None and fusefence.last_why() == "missing"
+
+
+def _ours_then(link: str, path: str) -> bool:
+    """¿Es de root, sin que nadie más lo escriba, y del sistema de ficheros del directorio de esa ruta, lo que corre?"""
     from arx.modules import fusefence
     old = fusefence.safe_stat(link)
-    if old is None:
-        return False
-    if not stat.S_ISREG(old.st_mode) or old.st_uid not in TRUSTED_UIDS or old.st_mode & 0o022:
-        return False
-    new = system_file(path) if in_sysdir else trusted_file(path)
-    if new is None:
+    if old is None or not stat.S_ISREG(old.st_mode) or old.st_uid not in TRUSTED_UIDS or old.st_mode & 0o022:
         return False
     try:
-        if os.stat(os.path.dirname(path)).st_dev != old.st_dev:
-            return False
+        return os.stat(os.path.dirname(path)).st_dev == old.st_dev
     except OSError:
         return False
-    return started is not None and started < new.st_ctime
 
 
 def _user_place(path: str) -> bool:
@@ -286,7 +291,7 @@ def _user_place(path: str) -> bool:
     return dst.st_uid not in TRUSTED_UIDS or bool(dst.st_mode & 0o002 and not dst.st_mode & stat.S_ISVTX)
 
 
-def _maps_check(pid: int, started: float | None, strict: bool) -> tuple[bool, set[str]]:
+def _maps_check(pid: int, started: float | None, strict: bool, ask: bool = False) -> tuple[bool, set[str]]:
     """(¿vale?, rarezas que se aceptan) de lo ejecutable del proceso.
 
     Estricto (una sesión de sshd con la cuenta de un usuario, revisión S2): todo fichero de fiar y nada anónimo.
@@ -294,7 +299,11 @@ def _maps_check(pid: int, started: float | None, strict: bool) -> tuple[bool, se
     meter código en él, y exigir lo estricto dejaba sin verificar a un sshd o un dbus legítimos con código anónimo
     (JIT, libffi), pila ejecutable (un módulo PAM o NSS de proveedor sin noexecstack: Ubuntu 22.04, RHEL 9, Debian 12)
     o un agente de ld.so.preload en un directorio escribible por su grupo, y con ellos todas las sesiones del admin. Se
-    aceptan y se avisa; solo se rechaza lo que pudo poner un usuario sin privilegios y lo que viene de un memfd."""
+    aceptan y se avisa; solo se rechaza lo que pudo poner un usuario sin privilegios y lo que viene de un memfd.
+
+    En lo estricto, una biblioteca sustituida en marcha no vale si se sabe que no fue su paquete (exeid.replaced); con
+    `ask` se pregunta, sin él vale lo ya preguntado."""
+    from arx.modules import exeid
     try:
         with open(f"{PROC}/{pid}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
             lines = textlines(f.read(1 << 20))
@@ -327,7 +336,10 @@ def _maps_check(pid: int, started: float | None, strict: bool) -> tuple[bool, se
             deleted = path.endswith(" (deleted)")
             real = path.removesuffix(" (deleted)")
             if deleted:
-                ok = _replaced_ok(f"{PROC}/{pid}/map_files/{parts[0]}", real, started, in_sysdir=False)
+                lib = f"{PROC}/{pid}/map_files/{parts[0]}"
+                ok = _replaced_ok(lib, real, started, in_sysdir=False)
+                if ok and strict:
+                    ok = exeid.replaced(lib, real, started, ask=ask) != exeid.OTHER
                 judged[path] = ok or (not strict and not _user_place(real))
             elif strict:
                 judged[path] = trusted_file(path) is not None
@@ -384,7 +396,7 @@ def trusted_tracer(st: dict) -> bool:
     return True
 
 
-def _process_ok(pid: int, base: str, started: float | None, depth: int, path: str = "") -> bool:
+def _process_ok(pid: int, base: str, started: float | None, depth: int, path: str = "", ask: bool = False) -> bool:
     """Revisión S2 y S-N3/O-N1: el PROCESO, no solo su binario.
 
     · Con uid real y efectivo de root o de la cuenta de sistema del demonio (`systemd --user` no es systemd): vale,
@@ -413,7 +425,7 @@ def _process_ok(pid: int, base: str, started: float | None, depth: int, path: st
         parent = _status(st["ppid"])
         if parent is None or parent["uid"][0] != 0 or parent["uid"][1] != 0:
             return False
-        ok, _notes = _maps_check(pid, started, strict=True)
+        ok, _notes = _maps_check(pid, started, strict=True, ask=ask)
         return ok and protected(None, st["ppid"], verify_package=False, _depth=depth + 1) in SSHD_FAMILY
     return False
 
@@ -452,8 +464,15 @@ def _judge_pid(pid: int, interpreters: bool, verify_package: bool, depth: int) -
     started = started_at(pid)
     own_unit = _own_unit(pid, base)
     if real.endswith(" (deleted)"):
-        # O1: actualizado sin reiniciar (sin prueba de paquete: el binario de antes ya no está en la base)
-        if not _replaced_ok(f"{PROC}/{pid}/exe", path, started, in_sysdir=path.startswith(SYSTEM_DIRS) or not own_unit):
+        # O1: actualizado sin reiniciar. El binario de antes ya no está en la base, pero el gestor sabe si cambió su paquete
+        from arx.modules import exeid
+        link = f"{PROC}/{pid}/exe"
+        if not _replaced_ok(link, path, started, in_sysdir=path.startswith(SYSTEM_DIRS) or not own_unit):
+            return None
+        by = exeid.replaced(link, path, started, ask=verify_package)
+        if by == exeid.OTHER and own_unit:
+            _note_modified(path, base)           # como uno cambiado a mano (abajo): protegido igual, y aviso alto
+        elif by in (exeid.OTHER, exeid.FOREIGN) and not own_unit:
             return None
     else:
         st = trusted_file(path)
@@ -467,7 +486,7 @@ def _judge_pid(pid: int, interpreters: bool, verify_package: bool, depth: int) -
                 _note_modified(path, base)   # en su unidad: protegido igual (nunca dejar fuera) y aviso alto
             elif state == "foreign" and not own_unit:
                 return None   # de ningún paquete: solo si corre en la unidad del sistema que le toca
-    if not _process_ok(pid, base, started, depth, path):
+    if not _process_ok(pid, base, started, depth, path, ask=verify_package):
         return None
     return base
 

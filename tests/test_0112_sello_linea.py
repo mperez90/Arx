@@ -4,6 +4,7 @@ Corre con:  python3 scripts/run_tests.py
 """
 import os
 import sys
+import time
 
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -13,12 +14,12 @@ import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from arx import accounts, config  # noqa: E402
-from arx.modules import gatesign, logchain, pkgseal  # noqa: E402
+from arx.modules import gatesign, logchain, pkgseal, pkgtx, response  # noqa: E402
 from test_0112_lim_confianza_manifiestos import SSHD, make_deb  # noqa: E402
-from test_0112_pkgseal_tofu import _Base  # noqa: E402
+from test_0112_pkgseal_tofu import V, _Base  # noqa: E402
 
 
-class TheSealWaitsForItsLine(_Base):
+class _Line(_Base):
     def setUp(self):
         super().setUp()
         pkgseal._unsaid[:] = [0.0, 0]
@@ -40,6 +41,8 @@ class TheSealWaitsForItsLine(_Base):
         with mock.patch.object(logchain, "record", lambda path, entry, **k: dict(answer)):
             self.passes()
 
+
+class TheSealWaitsForItsLine(_Line):
     def test_the_file_is_the_one_of_its_line_after_a_restart(self):
         self.sshd()
         self.passes()
@@ -109,6 +112,164 @@ class TheSealWaitsForItsLine(_Base):
         self.sshd()
         self.without_seal({"queued": True})
         self.assertEqual(self.restart(), "fresh")
+
+
+class AFileWhoseLineIsNotSealed(_Line):
+    """El guardián de antes escribió el fichero y su línea quedó sin sellar (el gate estaba parado)."""
+
+    def old_guard(self, versions, bind=True):
+        """Pasadas de un guardián que escribe el fichero aunque la línea salga sin sellar."""
+        def record(path, entry, **k):
+            logchain.append_unsealed(path, entry, "gate")
+            return {"seq": 0}
+        for v in versions:
+            self.another(v)
+            with mock.patch.object(logchain, "record", record):
+                self.passes()
+        if bind:
+            logchain.append(response._incidents_path(), {"kind": "note", "sev": "info", "detail": "x"})
+
+    def kinds(self):
+        return [(k, sev) for k, sev, _i in self.findings()]
+
+    def test_it_is_to_be_confirmed_and_everything_is_verified_again(self):
+        for versions, bind in ((("1.0",), True), (("2.0", "3.0"), True), (("4.0",), False)):
+            with self.subTest(versions=versions, bind=bind):
+                if not pkgseal.load():
+                    self.sshd()
+                self.passes()
+                sealed = pkgseal.last_seal()["root"]
+                self.old_guard(versions, bind)
+                self.assertEqual(self.restart(), "tampered")
+                self.assertEqual(pkgseal.last_seal()["root"], sealed)
+                self.assertEqual(self.kinds(), [("pkg_seal_unconfirmed", "med")])
+                self.assertFalse(pkgseal.manifest_ok("tool"))
+                self.passes()
+                self.assertEqual(self.kinds(), [("pkg_seal_unconfirmed", "med")])
+                self.assertEqual(pkgseal.level("tool"), "signed")
+                with mock.patch.object(pkgseal.time, "time", lambda now=time.time() + 60: now):
+                    self.passes()
+                self.assertEqual((self.restart(), self.kinds()), ("ok", []))
+
+    def test_only_with_the_line_of_that_file(self):
+        self.sshd()
+        self.passes()
+        self.old_guard(["1.0"])
+        store = dict(pkgseal.load())
+        for change in ({"pkgs": {}}, {"anchors": {}}, {"root": "0" * 64}):
+            with self.subTest(change=change):
+                other = {**store, **change}
+                if "root" not in change:
+                    other["root"] = pkgseal.root_of(other)
+                config.write_json(pkgseal._path(), other)
+                self.assertEqual(self.restart(), "tampered")
+                self.assertEqual(self.kinds(), [("pkg_seal_tampered", "crit")])
+
+    def test_only_if_the_line_follows_the_last_sealed_one(self):
+        self.sshd()
+        self.passes()
+        self.old_guard(["1.0"])
+        old = pkgseal.load()
+        self.restart()
+        self.passes(2)                     # vuelto a sellar: la línea sin sellar queda atrás
+        self.another("2.0")
+        self.passes()
+        config.write_json(pkgseal._path(), old)
+        self.restart()
+        self.assertEqual(self.kinds(), [("pkg_seal_tampered", "crit")])
+
+
+class AnotherProcessSeals(_Line):
+    def seal_elsewhere(self, version):
+        """Otro proceso sella: este se queda con el sello que leyó antes."""
+        log = str(response._incidents_path())
+        mine = dict(pkgseal._seal_mem.get(log) or {})
+        self.another(version)
+        self.passes()
+        pkgseal._seal_mem[log] = mine
+        pkgseal._bind.update(key=None)
+
+    def test_a_reader_looks_at_the_log_again_before_saying_it(self):
+        self.sshd()
+        self.passes()
+        self.assertEqual(self.restart(), "ok")
+        for version in ("1.0", "2.0"):
+            self.seal_elsewhere(version)
+            self.assertEqual((self.findings(), pkgseal.manifest_ok("tool")), ([], True))
+            self.assertEqual(pkgseal.bound(), "ok")
+
+    def test_it_does_not_read_the_log_every_time(self):
+        self.sshd()
+        self.passes()
+        store = dict(pkgseal.load(), pkgs={})
+        store["root"] = pkgseal.root_of(store)
+        config.write_json(pkgseal._path(), store)
+        self.restart()
+        with mock.patch.object(pkgseal, "_scan_seal", side_effect=pkgseal._scan_seal) as scan:
+            for _ in range(5):
+                self.assertEqual(pkgseal.bound(), "tampered")
+        self.assertLessEqual(scan.call_count, 1)
+
+    def test_what_this_process_sealed_is_not_read_from_the_log(self):
+        self.sshd()
+        self.passes()
+        store = dict(pkgseal.load(), pkgs={})
+        store["root"] = pkgseal.root_of(store)
+        config.write_json(pkgseal._path(), store)
+        with mock.patch.object(pkgseal, "_scan_seal") as scan:
+            self.assertEqual(pkgseal.bound(), "tampered")
+        scan.assert_not_called()
+
+    def test_a_copy_read_before_sealing_is_read_again(self):
+        self.sshd()
+        self.passes()
+        real, old = pkgseal.load, pkgseal.load()
+        self.another("1.0")
+        self.passes()
+        reads = iter([old])
+        with mock.patch.object(pkgseal, "load", lambda: next(reads, None) or real()):
+            self.assertEqual(self.findings(), [])
+
+
+class TheSameVersionInstalledAgain(_Base):
+    """Un paquete propio, compilado otra vez con la misma versión."""
+
+    def window(self, kind="upgrade", closed=True, shift=0.0):
+        at = os.stat(os.path.join(self.r.d, "info", "tool.md5sums")).st_ctime + shift
+        return mock.patch.object(pkgtx, "windows", lambda: {"tool": [
+            {"t0": at - 1, "t1": at if closed else None, "kind": kind, "ver": "1.0"}]})
+
+    def build(self, content):
+        self.r.install(make_deb("tool", "1.0", "amd64", {k: content for k in SSHD}), "tool", "1.0", "amd64")
+
+    def setUp(self):
+        super().setUp()
+        self.sshd()
+        self.r.publish(make_deb("tool", "0.9", "amd64", SSHD), "tool", "0.9", "amd64")   # otra versión, la del índice
+        self.build(b"uno")
+        self.passes(2)
+        self.assertEqual((pkgseal.level("tool"), self.findings()), ("local", []))
+        self.build(b"dos")
+
+    def test_by_the_package_manager_is_not_a_warning(self):
+        with self.window():
+            self.passes()
+        self.assertEqual((self.findings(), pkgseal.level("tool"), pkgseal.manifest_ok("tool")), ([], "local", True))
+
+    def test_without_its_transaction_it_is_said(self):
+        for w in (self.window(shift=-3600.0), self.window(closed=False), self.window(kind="configure")):
+            with w:
+                self.passes()
+            self.assertEqual([k for k, _s, _i in self.findings()], ["manifest_tamper"])
+
+    def test_what_was_verified_is_compared_with_what_was_signed(self):
+        deb = make_deb("openssh-server", V, "amd64", {k: b"otro" for k in SSHD})
+        self.r.install(deb, "openssh-server", V, "amd64")
+        at = os.stat(os.path.join(self.r.d, "info", "openssh-server.md5sums")).st_ctime
+        with mock.patch.object(pkgtx, "windows", lambda: {"openssh-server": [
+                {"t0": at - 1, "t1": at, "kind": "upgrade", "ver": V}]}):
+            self.passes()
+        self.assertIn("manifest_tamper", [k for k, _s, i in self.findings() if "openssh" in i])
 
 
 if __name__ == "__main__":
