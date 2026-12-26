@@ -19,6 +19,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import signal
 import subprocess
 import time
 
@@ -31,6 +32,7 @@ IMA_DIR = "/sys/kernel/security/ima"
 CMDLINE = "/proc/cmdline"
 # lo que mide o exige el propio núcleo por la arquitectura (arranque seguro): se conserva al cargar otra política
 ARCH_FUNCS = ("KEXEC_KERNEL_CHECK", "KEXEC_INITRAMFS_CHECK", "KEXEC_CMDLINE", "MODULE_CHECK")
+SERVICE_WAIT_S = 2.0   # lo que espera al cerrojo la unidad que arranca antes que la red: si no, arx-revive lo intenta después
 NOT_FROM_HERE = (errno.EROFS, errno.EACCES, errno.EPERM)   # un proceso de Arx confinado: lo hace el servicio
 
 
@@ -157,14 +159,18 @@ def _count() -> int:
 
 def _write(text: str) -> None:
     """Las reglas, de una en una (el núcleo toma una por escritura) y en una sola apertura: las aplica juntas al cerrar, o
-    ninguna si alguna no le vale."""
-    fd = os.open(IMA_DIR + "/policy", os.O_WRONLY | os.O_CLOEXEC)
+    ninguna si alguna no le vale. Una parada del servicio espera a que estén todas: cerrar antes aplicaría solo las primeras."""
+    rules = [ln.encode("ascii") + b"\n" for ln in text.split("\n") if ln and not ln.startswith("#")]
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM, signal.SIGINT, signal.SIGHUP))
     try:
-        for ln in text.split("\n"):
-            if ln and not ln.startswith("#"):
-                os.write(fd, ln.encode("ascii") + b"\n")
+        fd = os.open(IMA_DIR + "/policy", os.O_WRONLY | os.O_CLOEXEC)
+        try:
+            for ln in rules:
+                os.write(fd, ln)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def _takes_effect(before: int) -> bool:
@@ -178,9 +184,15 @@ def _takes_effect(before: int) -> bool:
     return _count() > before
 
 
-def _load(final: bool = True) -> dict:
+def _load(final: bool = True, wait: float | None = None) -> dict:
     """El intento de este arranque, si no se ha hecho ya, y su resultado. `final` False: quien lo pide puede ser un proceso de
-    Arx confinado; si no puede abrir el fichero, el intento no se gasta y lo hace el servicio."""
+    Arx confinado; si no puede abrir el fichero, el intento no se gasta y lo hace el servicio. `wait`: la espera máxima al
+    cerrojo, que se tiene de principio a fin (lo que se apunta al acabar no espera a nadie)."""
+    with config.locked("hardening", timeout=wait):
+        return _attempt(final)
+
+
+def _attempt(final: bool) -> dict:
     from arx.modules import imapast
     if not _claim():
         return _this_boot()
@@ -219,7 +231,10 @@ def load_due() -> None:
     e = _entry()
     if not e.get("applied") or _this_boot(e) or not bootlock._linux():
         return
-    _load()
+    try:
+        _load(wait=SERVICE_WAIT_S)
+    except config.LockTimeout:
+        return   # otro proceso de Arx está cambiando algo del arranque: el intento sigue sin gastar
 
 
 # ── la propuesta ─────────────────────────────────────────────────────────────

@@ -2379,8 +2379,9 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
         _rest_if_away()
         return stopped() if action == "stopped" else down()
     if action == "revive-due":
+        due = revive_due()   # primero, si hay que reanimar
         record_programs()
-        return revive_due()
+        return due
     if action == "scrub-codes":
         return scrub_codes()
     if action == "revive-tx":

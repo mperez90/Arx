@@ -9,8 +9,10 @@ import errno  # noqa: E402
 import hashlib  # noqa: E402
 import io  # noqa: E402
 import shutil  # noqa: E402
+import signal  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -494,6 +496,47 @@ class TheRecord(Home):
     def test_without_a_yes_nothing_is_done(self):
         imaplan.load_due()
         self.assertEqual((self.writes, imaplan._entry()), ([], {}))
+
+    def test_the_service_does_not_wait_for_another_process(self):
+        imaplan._update(applied=True)
+        held, done = threading.Event(), threading.Event()
+
+        def other():
+            with config.locked("hardening"):
+                held.set()
+                done.wait(10)
+        t = threading.Thread(target=other)
+        t.start()
+        self.assertTrue(held.wait(10))
+        try:
+            with mock.patch.object(imaplan, "SERVICE_WAIT_S", 0.05):
+                imaplan.load_due()
+        finally:
+            done.set()
+            t.join()
+        self.assertEqual((self.writes, imaplan._this_boot()), ([], {}))
+        imaplan.load_due()   # arx-revive, después
+        self.assertEqual(imaplan.loaded_here(), 50.0)
+
+    def test_a_stop_waits_for_every_rule(self):
+        rules = [ln for ln in imapast.proposed_policy().split("\n") if ln and not ln.startswith("#")]
+        real, seen = os.write, []
+        old = signal.signal(signal.SIGTERM, lambda *_: seen.append(self.policy.read_text().split("\n")[:-1]))
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+
+        def write(fd, data):
+            signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+            return real(fd, data)
+        with mock.patch.object(imaplan.os, "write", write):
+            imaplan._write(imapast.proposed_policy())
+        self.assertEqual(seen, [rules])
+
+    def test_reviving_goes_before_the_record(self):
+        from arx.modules import service
+        order = []
+        self.patch(service, "revive_due", lambda: order.append("revive") or 1)
+        self.patch(service, "record_programs", lambda: order.append("record"))
+        self.assertEqual((service.run("revive-due"), order), (1, ["revive", "record"]))
 
     def test_what_the_kernel_does_not_take_is_tried_once_per_boot(self):
         from arx.modules import doctor, hardening
