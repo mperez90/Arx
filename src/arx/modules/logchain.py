@@ -2001,7 +2001,7 @@ COMPACT_KEEP_BYTES = 256 * 1024 * 1024
 COMPACT_KEEP_KINDS_FIRST = frozenset({"log_chain_restart", "log_tamper", "log_epoch", "log_rotated", "log_compacted",
                                       "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
                                       "pkg_manifest_sealed", "self_tamper", "gate_restart", "trusttime_mark"})
-COMPACT_KEEP_KINDS = COMPACT_KEEP_KINDS_FIRST | {"log_rekey", "valuable_budget_sealed", "kernel_switch"}
+COMPACT_KEEP_KINDS = COMPACT_KEEP_KINDS_FIRST | {"log_rekey", "valuable_budget_sealed", "kernel_switch", "boot_sealed"}
 _rot_backoff: dict = {"until": 0.0, "fails": 0}
 _early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
 

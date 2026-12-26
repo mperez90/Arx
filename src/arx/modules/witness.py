@@ -143,10 +143,11 @@ def _next_hseq(source: str | None = None) -> int:
 
 
 def _update_target(url: str, **values) -> dict:
+    """Lo que se sabe de ese testigo. Un valor que es una función recibe el que hay guardado y da el nuevo."""
     with config.locked("witness"):
         st = _load()
         t = dict((st.get("targets") or {}).get(url) or {})
-        t.update(values)
+        t.update({k: v(t.get(k)) if callable(v) else v for k, v in values.items()})
         st.setdefault("targets", {})[url] = t
         config.write_json(_state_path(), st, soft=True)
     return t
@@ -542,6 +543,9 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
                 values["wrekey"] = ack["rekey_ep"]
             if resp.get("_peer"):
                 values["peer"] = resp["_peer"]   # su escaneo desde fuera (rc10) no es un escaneo hostil
+            if _SOURCE[0] == "service":   # 0.1.3: qué ve desde fuera cuando hay un NAT en medio; a un latido de la CLI no se lo dice
+                from arx.modules import natmap
+                values["nat"] = natmap.clean(resp.get("outscan"), now)
             if lines:
                 values.update(offset=new_off, seq=last_seq, id=head.get("id"), ino=cur.get("ino"),
                               tail=_tail_hash(lines[-1].encode("utf-8", "surrogateescape")), gap_ok=False)
@@ -1009,10 +1013,16 @@ def remove(which: str) -> bool:
     return True
 
 
+def status_targets() -> list[dict]:
+    """Los testigos configurados, cada uno con lo último que se supo de él."""
+    seen = _load().get("targets") or {}
+    return [{**t, **(seen.get(t["url"]) or {})} for t in settings()["targets"]]
+
+
 def status() -> dict:
     s = settings()
     st = _load()
-    return {"targets": [{**t, **((st.get("targets") or {}).get(t["url"]) or {})} for t in s["targets"]],
+    return {"targets": status_targets(),
             "deadman": {"url": bool(s["deadman_url"]), **(st.get("deadman") or {})},
             "interval_s": s["interval_s"], "pause": pause_info(), "chain": logchain.head(),
             "public_key": _public_or_none()}

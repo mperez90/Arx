@@ -387,6 +387,16 @@ def _listen(sock: socket.socket) -> None:
                 rawsock.scan()
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("netcover._listen.rawsock", _err)
+            try:   # 0.1.3: y quién recibe por UDP o por ICMP sin contestar nunca
+                from arx.modules import udpwatch
+                udpwatch.mute_scan(_nft_text, cgroup_key=bool(_state["cgroup"]))
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.mute", _err)
+            try:   # 0.1.3: y a qué puertos de aquí llega el testigo a través de un NAT
+                from arx.modules import natmap
+                natmap.scan(_nft_text)
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.nat", _err)
             # 0.1.2 · lim-red (L2-1): el latido dentro de las conexiones largas (tcp_info y QUIC). Aunque las reglas de
             # latidos no carguen: su muestreo (por sock_diag) dice también cuándo apareció cada conexión
             try:
@@ -965,7 +975,10 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     from arx.modules import tunnels
     out += _quiet(lambda: tunnels.findings(sets.get(tunnels.SET), learning), [])
     from arx.modules import rawsock   # 0.1.3: un socket de paquete o crudo donde no lo había
-    out += _quiet(lambda: rawsock.findings(sets.get(rawsock.SET), learning, now), [])
+    out += _quiet(lambda: rawsock.findings(sets.get(rawsock.SET), learning, now, sets.get("net_hooks_programs") or ()), [])
+    out += _quiet(lambda: udpwatch.mute_findings(sets.get(rawsock.SET), learning, now), [])
+    from arx.modules import localnet, natmap    # 0.1.3: un puerto público que acaba aquí y antes no
+    out += _quiet(lambda: natmap.findings(sets.get(localnet.SET), learning), [])
     from arx.modules import boxnet    # 0.1.3: y un contenedor que usa la dirección de otro, o demasiadas
     out += _quiet(lambda: boxnet.findings(sets.get(boxnet.SET), learning, now), [])
     # 0.1.2 · egreso: quién abre más destinos de los que se anotan por cuenta

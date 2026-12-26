@@ -3546,8 +3546,10 @@ ES = {
         '✓ {host}: el puerto {p} ya no avisa desde fuera',
     '✓ {host}: port {p} alerts again':
         '✓ {host}: el puerto {p} vuelve a avisar',
-    'from outside: not scanned (it reaches this witness through NAT)':
-        'desde fuera: sin escanear (llega a este testigo a través de NAT)',
+    'from outside: not scanned, it is behind a NAT (if that address is yours: arx witness nat-ok {host})':
+        'desde fuera: sin escanear, está detrás de un NAT (si esa dirección es tuya: arx witness nat-ok {host})',
+    'from outside, behind a NAT: not scanned yet': 'desde fuera, detrás de un NAT: aún sin escanear',
+    'from outside, behind a NAT: {o} open · {ago} min ago': 'desde fuera, detrás de un NAT: {o} abiertos · hace {ago} min',
     'from outside: {o} open, {u} undeclared · {ago} min ago':
         'desde fuera: {o} abiertos, {u} sin declarar · hace {ago} min',
     "port {p}/tcp answers from outside, but the server does not list it among its own: a backdoor a rootkit hides "
@@ -3575,8 +3577,8 @@ ES = {
         'de directorios); Arx leyó los bloques de la carpeta directamente del disco',
     "check a server's disk from outside it (a rescue system or another machine): packages, persistence and your manifest":
         'comprueba el disco de un servidor desde fuera de él (un sistema de rescate u otra máquina): paquetes, persistencia y tu manifiesto',
-    'disk, partition or image (read-only, never mounted)':
-        'disco, partición o imagen (solo lectura, nunca se monta)',
+    'disk, partition or image (always read-only; XFS, Btrfs and FAT are mounted read-only while they are checked)':
+        'disco, partición o imagen (siempre en solo lectura; XFS, Btrfs y FAT se montan en solo lectura mientras se comprueban)',
     'the manifest the healthy server made (arx verify-disk --make-manifest)':
         'el manifiesto que hizo el servidor sano (arx verify-disk --make-manifest)',
     'on the healthy server: write the hashes of what a rootkit usually touches, to keep off the server':
@@ -3603,8 +3605,38 @@ ES = {
         '  {f}: {n} llave(s) {c}',
     '  manifest of {h} ({t}): {c} changed, {x} missing, {n} new':
         '  manifiesto de {h} ({t}): {c} cambiados, {x} faltan, {n} nuevos',
-    '  other ext file systems on this disk (not checked): at bytes {v}':
-        '  otros sistemas ext en este disco (sin comprobar): en los bytes {v}',
+    '  other file systems on this disk (not checked): at bytes {v}':
+        '  otros sistemas de ficheros en este disco (sin comprobar): en los bytes {v}',
+    '      {n} of its files could not be compared (see below what was not checked)':
+        '      {n} de sus ficheros no se han podido comparar (abajo, lo que no se ha comprobado)',
+    '  {at} was not checked: {why}': '  {at} no se ha comprobado: {why}',
+    "  read through this system's kernel (mounted read-only, now unmounted): {v}. Run this from a rescue system you "
+    "trust, not from the server itself.":
+        '  leído con el núcleo de este sistema (montado en solo lectura, ya desmontado): {v}. Pásalo desde un sistema de '
+        'rescate en el que confíes, no desde el propio servidor.',
+    'this system has no loop devices ({e})': 'este sistema no tiene dispositivos loop ({e})',
+    'no free loop device': 'no queda ningún dispositivo loop libre',
+    'it takes root on a Linux system': 'hace falta root en un sistema Linux',
+    'no private mounts here: {e}': 'aquí no se puede montar en privado: {e}',
+    'too many file systems': 'demasiados sistemas de ficheros',
+    "this system's kernel cannot read {t}: use a rescue system that can":
+        'el núcleo de este sistema no lee {t}: usa un sistema de rescate que sí',
+    'cannot mount this {t}: {e}': 'no se puede montar este {t}: {e}',
+    '{x} is not here': '{x} no está aquí',
+    'there is more than one {x} here': 'aquí hay más de un {x}',
+    '{x} is in use: check it from a rescue system, or unmount it first':
+        '{x} está en uso: compruébalo desde un sistema de rescate, o desmóntalo antes',
+    'it is {t}': 'es {t}',
+    '  what starts it   {n} images checked, {f} files inside · {c} not from their packages':
+        '  lo que lo arranca   {n} imágenes comprobadas, {f} ficheros dentro · {c} que no son de su paquete',
+    '    {at} cannot be read inside: {why}': '    {at} no se puede leer por dentro: {why}',
+    '  put in it by this server and by no package (check each one is yours):':
+        '  lo que metió en ella este servidor y ningún paquete (comprueba que cada uno es tuyo):',
+    'LVM is not active: run vgchange -ay and try again': 'LVM no está activo: ejecuta vgchange -ay y repite',
+    'the RAID is not active: run mdadm --assemble --scan and try again':
+        'el RAID no está activo: ejecuta mdadm --assemble --scan y repite',
+    'it is encrypted: open it with cryptsetup open --readonly and pass its /dev/mapper/ device':
+        'está cifrado: ábrelo con cryptsetup open --readonly y pasa su dispositivo de /dev/mapper/',
     '\n  {n} thing(s) to look at.':
         '\n  {n} cosa(s) que mirar.',
     '\n  Nothing out of place.':
@@ -3613,10 +3645,12 @@ ES = {
         '✓ manifiesto con {n} ficheros en {p} ({how}). Guárdalo fuera de este servidor: en tu ordenador o en el testigo. Compruébalo después desde un sistema de rescate: arx verify-disk /dev/sdX --manifest {p}',
     'Use: arx verify-disk <disk|partition|image> [--manifest FILE]  ·  arx verify-disk --make-manifest FILE':
         'Uso: arx verify-disk <disco|partición|imagen> [--manifest FICHERO]  ·  arx verify-disk --make-manifest FICHERO',
-    'no ext2/3/4 file system with /etc and /usr on {p}':
-        'no hay un sistema ext2/3/4 con /etc y /usr en {p}',
+    'no file system with /etc and /usr on {p}':
+        'no hay un sistema de ficheros con /etc y /usr en {p}',
     'Cannot read {d}: {e}':
         'No se puede leer {d}: {e}',
+    'Cannot make the manifest: {e}':
+        'No se puede hacer el manifiesto: {e}',
     'Cannot read the manifest: {e}':
         'No se puede leer el manifiesto: {e}',
     'read from the disk below the file system':
@@ -12401,6 +12435,65 @@ ES = {
         "hay un socket abierto que escribe sus propios paquetes ({kinds}) y ningún proceso lo enseña como suyo",
     "{who} has a socket that writes its own packets ({kinds}), and it could not be checked that {program} is the program of its package":
         "{who} tiene un socket que escribe sus propios paquetes ({kinds}), y no se pudo comprobar que {program} sea el programa de su paquete",
+    "Its filter waits for packets that carry a fixed value of no known protocol ({values}): that is how a program is woken up without "
+    "opening a port":
+        "Su filtro espera paquetes que llevan un valor fijo que no es de ningún protocolo conocido ({values}): así se despierta a un programa "
+        "sin abrir un puerto",
+    "It compares it with a fixed value of no known protocol ({values}): that is how a program is woken up without opening a port":
+        "Lo compara con un valor fijo que no es de ningún protocolo conocido ({values}): así se despierta a un programa sin abrir un puerto",
+    "Its filter is an eBPF program, and what it looks for does not show": "Su filtro es un programa eBPF, y no se ve lo que busca",
+    "What its filter looks for could not be read": "No se pudo leer lo que busca su filtro",
+    "{who} has an eBPF program that sees what arrives before any program does ({types}), loaded by {program}":
+        "{who} tiene un programa eBPF que ve lo que llega antes que ningún programa ({types}), cargado por {program}",
+    "an eBPF program that sees what arrives before any program does ({types}) is kept in {path}, with no process that has it open":
+        "un programa eBPF que ve lo que llega antes que ningún programa ({types}) está guardado en {path}, y ningún proceso lo tiene abierto",
+    "an eBPF program sees what arrives before any program does ({types}), and no process shows it as its own":
+        "un programa eBPF ve lo que llega antes que ningún programa ({types}), y ningún proceso lo enseña como suyo",
+    " (loaded by {who})": " (cargado por {who})",
+    "{who} has listened on UDP port {port} for a day: {n} packets have arrived and it has not answered any, opened by {program}":
+        "{who} lleva un día escuchando en el puerto UDP {port}: le han llegado {n} paquetes y no ha contestado a ninguno, abierto por {program}",
+    "{who} has had a socket open for a day that gets every ping this server receives, and has never sent one, opened by {program}":
+        "{who} lleva un día con un socket abierto que recibe todos los ping de este servidor, y nunca ha mandado ninguno, abierto por {program}",
+    "{who} has had a socket open for a day that gets every ping its container receives ({n}), and has never sent one, opened by {program}":
+        "{who} lleva un día con un socket abierto que recibe todos los ping de su contenedor ({n}), y nunca ha mandado ninguno, abierto por {program}",
+    "port {port} is the usual one for {use}, and that works without answering. If you put it there, arx accept; if you do not know what it is, look "
+    "at the program":
+        "el puerto {port} es el habitual para {use}, y eso funciona sin contestar. Si lo pusiste tú, arx accept; si no sabes qué es, mira el programa",
+    "receiving system logs": "recibir registros del sistema",
+    "receiving traffic statistics": "recibir estadísticas de tráfico",
+    "receiving metrics": "recibir métricas",
+    "receiving application logs": "recibir registros de aplicaciones",
+    "receiving notices from network devices": "recibir avisos de equipos de red",
+    "handing out boot files, which are answered from another port": "repartir ficheros de arranque, que se contestan desde otro puerto",
+    "a VPN, which does not answer whoever has no key": "una VPN, que no contesta a quien no tiene la clave",
+    "a service answers whoever calls it. One that only listens can be waiting for an order, or be a collector of logs or metrics, which works "
+    "like this: if it is yours, arx accept":
+        "un servicio contesta a quien lo llama. Uno que solo escucha puede estar esperando una orden, o ser un recolector de registros o "
+        "métricas, que funciona así: si es tuyo, arx accept",
+    "a collector of logs or metrics works like this: check what opened it and who sends to it":
+        "un recolector de registros o métricas funciona así: mira qué lo abrió y quién le manda",
+    "port {public} of the public address now leads to port {port} of this server":
+        "el puerto {public} de la dirección pública lleva ahora al puerto {port} de este servidor",
+    "a port of the public address now leads to port {port} of this server":
+        "un puerto de la dirección pública lleva ahora al puerto {port} de este servidor",
+    ", where {who} listens": ", donde escucha {who}",
+    "somebody added it in the router or in the provider's console, or a program here asked the router for it (UPnP). If nobody did, remove it "
+    "there and check that program; if it is yours, arx accept":
+        "alguien lo añadió en el router o en la consola del proveedor, o un programa de aquí se lo pidió al router (UPnP). Si no fue nadie, "
+        "quítalo allí y mira ese programa; si es tuyo, arx accept",
+    "remove it from the router or the provider's console if nobody here asked for it":
+        "quítalo del router o de la consola del proveedor si nadie de aquí lo pidió",
+    "behind a NAT · public ports that lead here: {ports} · looked {ago} min ago":
+        "detrás de un NAT · puertos públicos que llevan aquí: {ports} · mirado hace {ago} min",
+    "behind a NAT with no ports towards here · looked {ago} min ago": "detrás de un NAT sin puertos hacia aquí · mirado hace {ago} min",
+    "behind a NAT: the witness has not finished looking from outside yet": "detrás de un NAT: el testigo aún no ha terminado de mirar desde fuera",
+    "behind a NAT: which public ports lead here is not looked at. If the public address is yours, on the witness: arx witness nat-ok {host}":
+        "detrás de un NAT: no se mira qué puertos públicos llevan aquí. Si la dirección pública es tuya, en el testigo: arx witness nat-ok {host}",
+    "the public address of a server behind a NAT is yours: look from outside which of its ports lead to that server":
+        "la dirección pública de un servidor detrás de un NAT es tuya: mirar desde fuera qué puertos suyos llevan a ese servidor",
+    "✓ {host}: this witness looks from outside which public ports lead to it":
+        "✓ {host}: este testigo mira desde fuera qué puertos públicos llevan a él",
+    "✓ {host}: no longer looked at from outside": "✓ {host}: ya no se mira desde fuera",
     "an unknown container": "un contenedor desconocido",
     "{a} and {b} use the same network address on {net}: {mac}": "{a} y {b} usan la misma dirección de red en {net}: {mac}",
     "the interface {name}": "la interfaz {name}",
@@ -15998,4 +16091,59 @@ ES = {
         'antes, escribe el fichero de la política (nivel Metadata, y Request para roles y enlaces de rol) y crea la carpeta del registro; si la API corre como pod (kubeadm), monta los dos en /etc/kubernetes/manifests/kube-apiserver.yaml, o no arrancará; y después añade --audit-policy-file y --audit-log-path=/var/log/kubernetes/audit.log (en k3s, como kube-apiserver-arg en /etc/rancher/k3s/config.yaml)',
     'the cluster chooses the images of its pods: noted, and what each pod does is watched apart':
         'el clúster elige las imágenes de sus pods: apuntada, y lo que hace cada pod se vigila aparte',
+    # 0.1.3 (A06): lo que arranca el servidor
+    'what starts this server, sealed: {n} images':
+        'lo que arranca este servidor, sellado: {n} imágenes',
+    '{n} files inside are of no package and were learned':
+        '{n} ficheros de dentro no son de ningún paquete y quedan aprendidos',
+    'compared whole, because they cannot be read inside: {paths}':
+        'se comparan enteras, porque no se pueden leer por dentro: {paths}',
+    '{tool}, run by uid {uid}':
+        '{tool}, ejecutado por el uid {uid}',
+    '{file} (not the one from package {pkg})':
+        '{file} (no es el del paquete {pkg})',
+    '{file} (from another version of its package)':
+        '{file} (de otra versión de su paquete)',
+    '{file} (a file of {pkg} under another name)':
+        '{file} (un fichero de {pkg} con otro nombre)',
+    '{file} (from package {pkg}, which no repository signs)':
+        '{file} (del paquete {pkg}, que ningún repositorio firma)',
+    '{file} (made on this server, and its recipe could not confirm it)':
+        '{file} (hecho en este servidor, y su receta no ha podido confirmarlo)',
+    '{file} (of no package)':
+        '{file} (de ningún paquete)',
+    'and {n} more':
+        'y {n} más',
+    "{path} changed and cannot be read inside ({why}): no package update and nobody's rebuild explains it":
+        '{path} cambió y no se puede leer por dentro ({why}): no lo explica ninguna actualización de paquetes ni que alguien lo rehiciera',
+    "the links inside {path} changed, and no package update and nobody's rebuild explains it":
+        'cambiaron los enlaces de dentro de {path}, y no lo explica ninguna actualización de paquetes ni que alguien lo rehiciera',
+    '{path}, which starts this server, changed without a package update or anyone rebuilding it: {what}':
+        '{path}, que arranca este servidor, cambió sin una actualización de paquetes y sin que nadie lo rehiciera: {what}',
+    '{path}, which starts this server, has files that are not the ones of their packages: {what}':
+        '{path}, que arranca este servidor, tiene ficheros que no son los de sus paquetes: {what}',
+    '{path}, which starts this server, was rebuilt in a package update and has something new: {what}':
+        '{path}, que arranca este servidor, se rehízo en una actualización de paquetes y trae algo nuevo: {what}',
+    '{path}, which starts this server, was rebuilt ({who}) and has something new: {what}':
+        '{path}, que arranca este servidor, se rehízo ({who}) y trae algo nuevo: {what}',
+    'The same in {paths}: {cmd}':
+        'Lo mismo en {paths}: {cmd}',
+    'To make it clean, before rebooting: {cmd}':
+        'Para rehacerlo limpio, antes de reiniciar: {cmd}',
+    'it runs before anything else, Arx included. If it is yours (a hook, a module you built), accept it':
+        'corre antes que nada, también antes que Arx. Si es tuyo (un gancho, un módulo que compilaste), acéptalo',
+    'it cannot be read':
+        'no se puede leer',
+    'the record of what starts this server is not the one in the chained log (rewritten or deleted): Arx compares every image again with what its packages brought':
+        'el registro de lo que arranca este servidor no es el del registro encadenado (reescrito o borrado): Arx vuelve a comparar cada imagen con lo que trajeron sus paquetes',
+    'what starts this server':
+        'lo que arranca este servidor',
+    'log and alert, with the command that rebuilds it':
+        'registrar y avisar, con la orden que lo rehace',
+    'rebuilding what starts the server is your call, and it has to be before it restarts':
+        'rehacer lo que arranca el servidor es decisión tuya, y tiene que ser antes de que reinicie',
+    'a hook or a module of yours is accepted once (arx accept)':
+        'un gancho o un módulo tuyo se acepta una vez (arx accept)',
+    'what Arx cannot open it compares whole':
+        'lo que Arx no puede abrir lo compara entero',
 }

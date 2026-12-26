@@ -49,6 +49,7 @@ ORCHESTRATORS = {"cil_": ("cilium-agent",), "cali": ("calico-node",)}
 
 _now: dict = {"programs": None, "rules": None}     # {lo que hay: gravedad} de cada origen, o None si aún no se miró
 _ids: dict = {}                                    # {lo que hay: ids de sus programas}
+_by: dict = {}                                     # {lo que hay: quién lo cargó, y si es de un paquete}
 
 
 # ── netlink ──────────────────────────────────────────────────────────────────
@@ -211,6 +212,7 @@ def scan(told=()) -> None:
         ids.setdefault(item, set()).add(prog)
     _now["programs"] = now
     _ids.clear()
+    _by.clear()
     _ids.update(ids)
 
 
@@ -244,13 +246,31 @@ def note_rules(listing: dict | None) -> None:
 def _of_its_network(item: str, known) -> bool:
     """¿Es de la red de contenedores que ya estaba, y lo tiene abierto quien la lleva?"""
     from arx.modules import rootcheck
+    return bool(_carriers(item, known, rootcheck.bpf_held))
+
+
+def its_agents(known) -> set[str]:
+    """De quién son los procesos que llevan la red de contenedores que ya estaba."""
+    from arx.modules import rawsock, rootcheck
+    those, held = [i for i in _now.get("programs") or () if i in (known or ())], None
+    pids: set[int] = set()
+    for item in those:
+        if any(item.rsplit(" ", 1)[-1].startswith(m) for m in ORCHESTRATORS):
+            held = rootcheck.bpf_held() if held is None else held
+            pids.update(_carriers(item, known, lambda: held))
+    return {of["who"] for p in pids if (of := rawsock._owner(p)) and not rawsock._by_hand(of["who"])}
+
+
+def _carriers(item: str, known, held) -> list[int]:
+    """Los procesos que tienen abierto ese programa, si todos son de quien lleva esa red; si no, ninguno."""
+    from arx.modules import rootcheck
     name = item.rsplit(" ", 1)[-1]
     mark = next((m for m in ORCHESTRATORS if name.startswith(m)), None)
     if mark is None or not any(str(k).rsplit(" ", 1)[-1].startswith(mark) for k in known):
-        return False
-    held = rootcheck.bpf_held()
-    pids = [p for prog in _ids.get(item, ()) for p in held.get(prog, ())]
-    return bool(pids) and all(rootcheck._read(f"{rootcheck.PROC}/{p}/comm", 64).strip() in ORCHESTRATORS[mark] for p in pids)
+        return []
+    its = held()
+    pids = [p for prog in _ids.get(item, ()) for p in its.get(prog, ())]
+    return pids if all(rootcheck._read(f"{rootcheck.PROC}/{p}/comm", 64).strip() in ORCHESTRATORS[mark] for p in pids) else []
 
 
 def _finding(sev: str, items: list[str]) -> dict:
@@ -262,7 +282,7 @@ def _finding(sev: str, items: list[str]) -> dict:
 
 def findings(sets: dict, learning: bool = False) -> list[dict]:
     """Lo nuevo. Cada origen se apunta en la base la primera vez que se mira (`sets`: los conjuntos de la base)."""
-    from arx.modules import baseline
+    from arx.modules import baseline, rawsock
     out = []
     for source, now in _now.items():
         known = sets.get(f"{SET}_{source}")
@@ -275,10 +295,19 @@ def findings(sets: dict, learning: bool = False) -> list[dict]:
                 out.append({**_finding("info", sorted(fresh)), "why": tr("it was already there: Arx takes it as normal")})
             continue
         ours = [i for i in fresh if source == "programs" and _of_its_network(i, known)]
+        owners = {}
+        for i in fresh if source == "programs" else ():
+            if i not in ours:
+                owners[i] = _by[i] if i in _by else _by.setdefault(i, rawsock.loaded_by(_ids.get(i, set()) - {0}))
+        ours += [i for i, (_who, sure) in owners.items() if sure]
         baseline.update_items(f"{SET}_{source}", ours)
         if new := {i: s for i, s in fresh.items() if i not in ours}:
             items = sorted(new)
-            out.append({**_finding("high" if "high" in new.values() else "med", items), "set": f"{SET}_{source}", "item": SEP.join(items),
+            who = ", ".join(dict.fromkeys(o for i in items if (o := owners.get(i, ("", False))[0])))
+            told = _finding("high" if "high" in new.values() else "med", items)
+            if who:
+                told = {**told, "detail": told["detail"] + tr(" (loaded by {who})", who=who), "target": {**told["target"], "by": who}}
+            out.append({**told, "set": f"{SET}_{source}", "item": SEP.join(items),
                         "why": tr("what it lets through, copies or sends elsewhere is neither cut nor counted by the firewall rules, Arx's "
                                   "included. A container network, a load balancer or a flood filter does it by design: if it is yours, "
                                   "arx accept")})

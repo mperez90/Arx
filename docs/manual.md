@@ -1061,6 +1061,12 @@ SSH), include the last 30 days with `sudo arx learn --include-history`.
 `passwd`, cron, systemd units, `ld.so.preload`, the SUID binaries). If they change while Arx is
 learning, it tells you, so it does not learn an intruder as normal.
 
+**What starts the server** (since 0.1.3). Arx opens each initrd, kernel and GRUB image, also the ones of the EFI
+partition, and compares every file inside with the one of the package it came from. What initramfs-tools, dracut and
+GRUB generate is recognised by its shape or made again and compared. What your own hooks add (dropbear, cryptsetup,
+LVM, multipath, a script of yours) is learned at the seal. It looks again after each kernel or initrd change, in the
+background and with a memory limit, and its result travels to your witness (11.9) with the heartbeat.
+
 **Sealing** (`--seal`, or `--auto` when the baseline is mature) ends learning. It also:
 
 - backs up the critical files into Arx's vault, so they can be restored later;
@@ -2181,6 +2187,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "Arx denied … runs of programs that give root or part of it: the account asked for more…" (medium) (since 0.1.2) | Those runs were refused; the account's processes keep running | Look at what that account runs: nothing normal starts `sudo` or `su` that fast |
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
 | "the kernel refused … loading a kernel for kexec from … without an open window" (critical), or "… loading a crash kernel (kdump) …" (high) (since 0.1.2) | The kernel refused it. For kdump, the alert says whether a crash kernel is still loaded | Not yours: someone with root tried to swap the kernel, treat the server as compromised. Yours, or an update that restarted kdump: `sudo arx protect modules unlock --minutes 10` from that same session and do it again; if the alert says kdump's configuration or initramfs changed and it was you, add `--kdump` |
+| "…, which starts this server, changed without a package update or anyone rebuilding it: …" (critical if there is code of nobody or a file that is not the one its package brought, high for any other code, medium for data; one level less if Arx was not running at that moment), "… has files that are not the ones of their packages: …" (high), or "… was rebuilt … and has something new: …" (high if a file is not the one its package brought, medium otherwise) (since 0.1.3) | Alert only, said before you reboot. Arx opened that image (the initrd, the kernel, GRUB or a file of the EFI partition) and compared what is inside with your packages; the alert names the files and the command that makes it again from your packages | Yours (a hook you wrote, a module you built, a tool that adds itself to the initrd): `arx accept <id>`. Not yours: do not reboot; run the command the alert gives, see who changed the file with `arx explain <id>`, and treat the server as compromised. A kernel update, or `update-initramfs`, `dracut` or `update-grub` with your own hooks, gives no alert |
 | "… unloaded the crash kernel (kdump) from …" or "the crash kernel (kdump) was unloaded" (high; info with a window open) (since 0.1.2) | Alerted, with who unloaded it | Not yours: someone with root removed what saves the dump of a crash. Yours: load it again with the window open |
 | "the window closed with a kernel for kexec still loaded" (medium if Arx unloaded it or you asked to keep it; high if it could not) (since 0.1.2) | Unloaded it, unless you asked to keep it | To reboot with it, `sudo systemctl kexec` before the window closes, or open it with `--keep-kexec` |
 | "… made the kernel load X, never loaded on this server before" (high if the running kernel has a known flaw in that module; medium for a rare protocol; low for what containers and tunnels use) (since 0.1.2) | Alerted, with who asked, the program and through what (and via which service, if one asked for an account) | High: update the kernel and reboot, and meanwhile `sudo arx proposals`. Yours: `sudo arx accept <id>` |
@@ -3693,6 +3700,11 @@ witness. `arx witness agents` shows the last count. The server does not take its
 address the beat comes from is scanned, and only if the server has it on an interface. UDP ports are checked by the
 cross-view inside (section 10.5).
 
+Behind a NAT (a home or office router, a cloud public address) the open ports belong to the router, so the witness does
+not scan it unless you say the public address is yours: `arx witness nat-ok <server>` on the witness (`--remove` to
+stop). Then the server notes which of its ports each call of its witness reaches, and learns which public port leads to
+which port inside. `arx witness status` lists them, and Arx alerts (medium) when a new one appears.
+
 **Isolation from the provider.** The cloud firewall is not on the server's machine: nothing on the server can undo it.
 With the provider's token kept on the witness (never on the watched server), when a server reports a critical kernel
 rootkit through its sealed log, the witness can put a cloud firewall on it that only lets your SSH in and its beat and
@@ -4298,9 +4310,8 @@ It is not the source of truth and it touches nothing:
 
 ### 11.18 `arx verify-disk`: check the disk from outside the server
 
-To check a server whose kernel may lie, look from outside: `arx verify-disk` reads a server's disk cold, without mounting it
-and without trusting anything on it but its bytes, from a rescue system or from another machine with an image of the
-disk:
+To check a server whose kernel may lie, look from outside: `arx verify-disk` reads a server's disk cold,
+without trusting anything on it but its bytes, from a rescue system or from another machine with an image of the disk:
 
 ```bash
 sudo arx verify-disk --make-manifest /root/arx-manifest.json   # on the healthy server; then copy it off the server
@@ -4309,16 +4320,27 @@ sudo arx verify-disk /dev/sda --manifest arx-manifest.json     # and compare wit
 sudo arx verify-disk server-disk.img --json                    # an image, for machines
 ```
 
-It finds the system's ext2/3/4 file system (GPT, MBR or a bare partition; for LVM, activate it first with
-`vgchange -ay` and pass `/dev/mapper/…`) and checks:
+It finds the system's root (GPT, MBR, a bare partition, or the volume on top of them) and joins to it what the server's
+own `/etc/fstab` mounts: `/boot`, the EFI partition, `/home`, the btrfs subvolumes. It never writes to the disk:
+
+- **ext2/3/4:** read from the blocks of the disk, without mounting it.
+- **XFS, btrfs and the EFI partition:** read by the kernel of the system you run it on, mounted read-only over a
+  read-only device, without replaying the journal, in a new private folder that is always unmounted at the end. The
+  report says which ones: run it from a rescue system you trust. What is mounted or in use is not touched.
+- **LVM, RAID and encrypted disks:** activate them first (`vgchange -ay`, `mdadm --assemble --scan`,
+  `cryptsetup open --readonly`) and pass the disk or `/dev/mapper/…`.
+
+And it checks:
 
 - **Packages:** every file of every package against its database (dpkg `md5sums`, or the digests in `rpmdb.sqlite`),
   except configuration files, which their owner changes, and files another package diverted.
 - **Persistence:** `/etc/ld.so.preload`, cron (system and each account), systemd units, `authorized_keys`, `rc.local`,
   profiles, udev rules, kernel modules, PAM modules and SUID/SGID files that no package installed.
+- **What starts it:** each initrd, kernel and GRUB image, also on the EFI partition, opened and compared inside with
+  the packages. What the server itself put in it (a hook of yours) is listed apart, so you can see it is yours.
 - **Your manifest:** the reference is the manifest you kept off the server, not the package database. It holds the
-  sha256 of the system binaries, PAM, SSH and sudo settings, accounts, units and cron, made on the healthy server and,
-  when its root is ext4, read from the disk below the file system.
+  sha256 of the system binaries, PAM, SSH and sudo settings, accounts, units, cron and the images that start the
+  server, made on the healthy server and, when its root is ext4, read from the disk below the file system.
 
 Exit code: 0 nothing out of place, 1 something to look at, 2 the disk could not be read. Measured on clean Ubuntu 24.04,
 Debian 13 and Rocky 9: 30,000-65,000 package files checked in 8-17 s, nothing out of place; a changed package file, a

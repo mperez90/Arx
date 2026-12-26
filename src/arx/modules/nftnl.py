@@ -23,6 +23,8 @@ import struct
 NETLINK_NETFILTER = 12
 _AF_NETLINK = getattr(socket, "AF_NETLINK", 16)  # Linux; en otro sistema el socket falla y se usa `nft`
 NFNL_SUBSYS_NFTABLES = 10
+NFT_MSG_NEWSET = 9
+NFT_MSG_GETSET = 10
 NFT_MSG_NEWSETELEM = 12
 NFT_MSG_GETSETELEM = 13
 NFPROTO_INET = 1
@@ -34,6 +36,8 @@ NLMSG_ERROR = 2
 NLMSG_DONE = 3
 NLA_TYPE_MASK = 0x3FFF       # sin NLA_F_NESTED (0x8000) ni NLA_F_NET_BYTEORDER (0x4000)
 
+NFTA_SET_TABLE = 1
+NFTA_SET_NAME = 2
 NFTA_SET_ELEM_LIST_TABLE = 1
 NFTA_SET_ELEM_LIST_SET = 2
 NFTA_SET_ELEM_LIST_ELEMENTS = 3
@@ -194,6 +198,24 @@ def set_elements(set_name: str, table: str = "arx", family: int = NFPROTO_INET):
             continue
         return None
     return None
+
+
+def has_set(set_name: str, table: str = "arx", family: int = NFPROTO_INET) -> bool | None:
+    """¿Está ese conjunto? Sin leer lo que tiene. None si el kernel no contesta como se espera."""
+    body = struct.pack("=BBH", family, 0, 0) + _attr(NFTA_SET_TABLE, table.encode() + b"\0") + _attr(NFTA_SET_NAME, set_name.encode() + b"\0")
+    ask = struct.pack("=IHHII", 16 + len(body), (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_GETSET, NLM_F_REQUEST, 1, 0) + body
+    try:
+        with socket.socket(_AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER) as sock:
+            sock.settimeout(TIMEOUT_S)
+            sock.bind((0, 0))
+            sock.send(ask)
+            data = sock.recv(RECV_BYTES)
+        kind = struct.unpack_from("=H", data, 4)[0]
+        if kind == NLMSG_ERROR:
+            return False if struct.unpack_from("=i", data, 16)[0] == -errno.ENOENT else None
+        return True if kind == (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSET else None
+    except (OSError, ValueError, struct.error):
+        return None
 
 
 # ── contadores con nombre ────────────────────────────────────────────────────
