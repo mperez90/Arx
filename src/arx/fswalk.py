@@ -92,6 +92,7 @@ def tree(top, limit: int = TREE_MAX, followlinks: bool = False, unreadable: list
 
 
 RM_BATCH = 64           # subcarpetas que se apuntan por lectura de una carpeta al borrar (menos relecturas de una ancha)
+RM_PASSES = 1000        # vueltas que quitan ficheros de una misma carpeta y aun así no queda vacía
 RM_NAMES_MAX = 1 << 20  # bytes de nombres apuntados (y de lo que no se pudo quitar) en todo el borrado
 
 
@@ -99,7 +100,9 @@ def rmtree(top, unlink=None, rmdir=None) -> bool:
     """Como shutil.rmtree(top, ignore_errors=True), sin recursión (shutil también se llama a sí mismo en un árbol hondo)
     y con la memoria acotada sea cual sea el árbol: baja a una subcarpeta, quita sus ficheros y sube con rmdir. En
     memoria, la ruta de ahora y, por cada carpeta de ella, como mucho RM_BATCH subcarpetas por quitar y lo que no se
-    pudo quitar (RM_NAMES_MAX bytes en total: más, y se deja). Sin seguir enlaces: un enlace se quita. Para un árbol de
+    pudo quitar (RM_NAMES_MAX bytes en total: más, y se deja). Quitar mientras se lista puede saltarse entradas (POSIX no
+    dice cuáles se ven): una carpeta que no queda vacía se vuelve a listar mientras la última vuelta quitara algo, como
+    mucho RM_PASSES. Sin seguir enlaces: un enlace se quita. Para un árbol de
     Arx con la forma de otro (las copias de recovery). True si ya no está. `unlink` y `rmdir`: cómo se quita cada cosa
     (los de treeops, en los árboles de Arx: lo que el núcleo niega se le pide al gate)."""
     unlink = unlink or os.unlink
@@ -113,9 +116,11 @@ def rmtree(top, unlink=None, rmdir=None) -> bool:
         return True
     except OSError:
         return False
-    d, levels, held = top, [([], set())], 0       # por carpeta de la ruta: (subcarpetas por quitar, lo que no se pudo)
+    # por carpeta de la ruta: (subcarpetas por quitar, lo que no se pudo, [vueltas que quitaron algo y no la vaciaron])
+    d, levels, held = top, [([], set(), [0])], 0
     while levels:
-        todo, stuck = levels[-1]
+        todo, stuck, passes = levels[-1]
+        took = False
         if not todo:
             try:
                 with os.scandir(d) as it:
@@ -134,6 +139,7 @@ def rmtree(top, unlink=None, rmdir=None) -> bool:
                             continue
                         try:
                             unlink(e.path)
+                            took = True
                         except FileNotFoundError:
                             pass
                         except OSError:
@@ -147,7 +153,7 @@ def rmtree(top, unlink=None, rmdir=None) -> bool:
             name = todo.pop()
             held -= len(name)
             d = os.path.join(d, name)
-            levels.append(([], set()))
+            levels.append(([], set(), [0]))
             continue
         try:
             rmdir(d)
@@ -155,6 +161,9 @@ def rmtree(top, unlink=None, rmdir=None) -> bool:
         except FileNotFoundError:
             gone = True
         except OSError:
+            if took and passes[0] < RM_PASSES:
+                passes[0] += 1
+                continue                          # la vuelta quitó algo: lo que queda puede ser lo que no se vio
             gone = False
         held -= sum(len(n) for n in levels.pop()[1])
         if levels and not gone:

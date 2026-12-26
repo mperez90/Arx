@@ -16,6 +16,7 @@ aquí cuenta lo que dio allí: ni se salta ni depende de en qué pid tocó corre
 import ast
 import builtins
 import errno
+import functools
 import inspect
 import io
 import json
@@ -113,9 +114,10 @@ def _own_ids() -> set[int]:
 
 
 def _written_ints(test) -> set[int]:
-    """Los enteros que escriben la prueba y el setUp de su clase: entre ellos, sus pids inventados."""
+    """Los enteros que escriben la prueba y los setUp de su clase y de las de base: entre ellos, sus pids inventados."""
     out: set[int] = set()
-    for fn in (getattr(test, getattr(test, "_testMethodName", ""), None), getattr(type(test), "setUp", None)):
+    for fn in (getattr(test, getattr(test, "_testMethodName", ""), None),
+               *(c.__dict__["setUp"] for c in type(test).__mro__ if "setUp" in c.__dict__)):
         try:
             tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
         except (OSError, TypeError, SyntaxError):
@@ -184,12 +186,19 @@ def isolate(test) -> bool:
 
 
 def isolated(cls):
-    """Decorador de clase: isolate() antes de su setUp (y del de sus clases de base)."""
+    """Decorador de clase: isolate() antes de su setUp, del de sus clases de base y del de las que hereden de ella. El de
+    una que hereda sigue tras `super().setUp()`: si la prueba ya corrió en otro proceso, aquí no puede empezar ninguno."""
     orig = cls.setUp
 
-    def setUp(self, *a, **k):
+    @functools.wraps(orig)
+    def setUp(self, *a, **k):              # quien lo llama por su cuenta, sin pasar por run()
         if not isolate(self):
             orig(self, *a, **k)
-    setUp.__doc__ = orig.__doc__
     cls.setUp = setUp
+    call = cls._callSetUp
+
+    def _callSetUp(self):
+        if not isolate(self):
+            call(self)
+    cls._callSetUp = _callSetUp
     return cls

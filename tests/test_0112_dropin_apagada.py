@@ -76,5 +76,33 @@ class LeftOver(_Case):
         self.assertNotIn("dropin", " ".join(str(f.get("fp_key")) for f in out))
 
 
+class AfterInstalling(_Case):
+    def install(self, *answers):
+        left, slept = list(answers), []
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: left.pop(0) if left else None), \
+                mock.patch.object(selfprotect.time, "sleep", slept.append), \
+                mock.patch.object(selfprotect.config, "load_config", lambda: OFF):
+            selfprotect.dropin_after_install()
+        self.assertEqual(left, [])
+        return self.did, len([s for s in slept if s])
+
+    def test_nothing_there_nothing_waited(self):
+        self.assertEqual(self.install(), ([], 0))
+
+    def test_it_waits_for_a_gate_that_still_does_not_know(self):
+        self.put()
+        off = {"off_vouched": True}
+        self.assertEqual(self.install(None, {"off_vouched": None}, off, off, off), (["remove"], 2))
+
+    def test_with_the_protection_on_it_stays_and_waits_nothing(self):
+        self.put()
+        on = {"off_vouched": False}
+        self.assertEqual(self.install(on, on), ([], 0))
+
+    def test_without_a_gate_it_stays_and_the_wait_ends(self):
+        self.put()
+        self.assertEqual(self.install(), ([], selfprotect.SETTLE_TRIES - 1))
+
+
 if __name__ == "__main__":
     unittest.main()

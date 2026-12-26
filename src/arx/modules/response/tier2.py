@@ -516,7 +516,8 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
     e = findings_store.load_findings().get(fp)
     if not e or not e.get("set"):
         return None
-    if e["set"] == "gate_habit" and by == "ai":   # lo que un servicio ejecuta de un sitio escribible lo acepta una persona
+    if e["set"] in ("gate_habit", "past_root") and by == "ai":   # lo que ejecuta un servicio desde un sitio escribible, y
+        # lo que ya corría como root, lo acepta una persona
         return None
     from arx.modules import gate, trust
     accepted = (profile.accept(e["item"]) if e["set"] == "egress_profile"

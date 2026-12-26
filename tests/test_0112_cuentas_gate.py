@@ -539,6 +539,7 @@ class TurningItOff(_Gate):
     class SG:
         def __init__(self):
             self.closed = False
+            self.fds = ()
 
         def close(self):
             self.closed = True
@@ -577,9 +578,10 @@ class TurningItOff(_Gate):
         self.assertLessEqual(self.k.unlocked_until, time.time())
 
     def sync(self, cfg):
-        """Un repaso del gate con sus programas puestos."""
+        """Un repaso del gate con sus programas puestos (los de la prueba: con root, el de los módulos sería de verdad)."""
         self.k.sg = self.sg
-        self.k.sync(cfg)
+        with mock.patch.object(self.k, "_sync_modules", lambda *a, **k: None):
+            self.k.sync(cfg)
 
     def refused(self):
         return [e for e in self.k.events if e["action"] == "self_config_off_refused"]

@@ -102,7 +102,7 @@ SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio (ver 
 # la base se selle sola. Las muestras las toma el propio guardián, una por hora (antes, arx-learn.timer, y sin guardia).
 LEARN_SAMPLE_S = 3600
 LEARNING_KINDS = frozenset({
-    "canary", "log_tamper", "actions_log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
+    "past_root", "canary", "log_tamper", "actions_log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
     "table_emptied", "nft_table_changed", "cut_late",
     "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
     "uid0_account", "ptrace_attach", "gate_denied", "gate_pending", "gate_avalanche", "sigma", "log_injection", "block_decisions",
@@ -1800,6 +1800,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(fusefence.findings, [])   # L4-7: un FUSE de usuario con allow_other que root podría leer
     from arx.modules import bootlock   # decisión 0.1.2: con lockdown aprobado, un módulo sin firma antes de reiniciar
     findings += _quietly(bootlock.findings, [])
+    from arx.modules import rootpast   # 0.1.3 (A20): lo que ya corría como root, una vez tras actualizar
+    findings += _quietly(rootpast.findings, [])
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
@@ -3039,10 +3041,13 @@ class SlowLayer:
                 except Exception as e:  # noqa: BLE001 - una ejecución que falla se dice, no tumba el aviso
                     done = tr("the AI operator could not act ({name})", name=type(e).__name__)
                 lines.append(operator.lines(j, done, o.get("status")))
+                said = j.get("summary", "")
+                if (j.get("blind") or {}).get("why"):   # la ficha también dice, lo primero, que no coincidieron
+                    said = j["blind"]["why"] + "\n" + said
                 response.record({"kind": "ai_verdict", "sev": f.get("sev"), "detail": f.get("detail"),
                                  "fp": o.get("fp"), "model": {"provider": j.get("model"), "verdict": j["verdict"],
                                                               "confidence": j["certainty"],
-                                                              "analysis": j.get("summary", "")[:explain.MAX_ANALYSIS],
+                                                              "analysis": said[:explain.MAX_ANALYSIS],
                                                               "action": j["decided"], "shadow": j["shadow"],
                                                               "executed": executed}})
             assessment = "\n\n".join(lines + ([assessment] if assessment else []))   # 02-H1: lo que quedó fuera
@@ -3669,6 +3674,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         n_sinks = _quietly(lambda: len(export.start(cfg).workers), 0)
         print(tr("  export: {v}", v=tr("{n} destination(s), from the sealed log", n=n_sinks) if n_sinks
                  else tr("none (arx export add: SIEM, Slack/Discord/Teams, email, Prometheus)")))
+    if not once and response._is_linux_root():   # 0.1.3 (A20): lo que ya corría como root, una vez y en su hilo
+        from arx.modules import rootpast
+        _quietly(rootpast.start, None)
     if not once and response._is_linux_root():   # la historia de antes de esta versión, una vez y en su hilo
         threading.Thread(target=_retro_hunt, args=(cfg, protect), name="arx-retro", daemon=True).start()
     if not once and response._is_linux_root():   # gatepin: lo nuevo de un paquete del TPM, al gate sin esperar al barrido
@@ -3763,6 +3771,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 from arx.modules import bootcheck   # 0.1.3 (A06): lo que arranca el servidor, tras cada cambio
                 if _quietly(bootcheck.due, False):
                     _spawn(bootcheck.update_safely, "arx-bootcheck", _wakeup)
+                from arx.modules import secretbloom   # 0.1.3: las contraseñas que guarda el servidor, para taparlas
+                if _quietly(secretbloom.due, False):
+                    _spawn(secretbloom.update_safely, "arx-secretbloom")
                 from arx.modules import extanchor   # L3-2: la pública del sello del registro, fuera desde el minuto 1
                 if _quietly(lambda: extanchor.due(cfg_now), False):
                     _spawn(extanchor.publish_safely, "arx-extanchor")

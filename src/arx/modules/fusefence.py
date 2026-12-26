@@ -280,8 +280,9 @@ def mount_by_id(mnt_id) -> dict | None:
 
 
 def mnt_id(fd: int, proc: str | None = None) -> int | None:
-    """El número del montaje de un descriptor (/proc/self/fdinfo); None fuera de Linux."""
-    return textio.mnt_id(f"{proc or PROC}/self/fdinfo/{fd}")
+    """El número del montaje de un descriptor (textio.fd_mnt_id; con otro /proc, el que diga ese); None fuera de Linux."""
+    proc = proc or PROC
+    return textio.fd_mnt_id(fd) if proc == "/proc" else textio.mnt_id(f"{proc}/self/fdinfo/{fd}")
 
 
 def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
@@ -334,9 +335,14 @@ def _kernel_mounts() -> frozenset:
     return _kernel_ids[0]
 
 
+_lib: list = []
+
+
 def _libc():
-    import ctypes
-    return ctypes.CDLL(None, use_errno=True)
+    if not _lib:
+        import ctypes
+        _lib.append(ctypes.CDLL(None, use_errno=True))
+    return _lib[0]
 
 
 def disk_of(fd: int) -> int | None:

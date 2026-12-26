@@ -6,8 +6,10 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
+import json  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
@@ -659,6 +661,25 @@ class When(Tables):
         self.assertEqual(tablestate._state()["tag"], tablestate._tag())
         self.do("insert rule inet arx input ip saddr 192.0.2.1 accept")
         self.assertIsNotNone(self.put())
+
+    def test_a_downgrade_forgets_that_the_table_was_whole(self):
+        """Lo que hace el paquete al bajar (packaging/pkg-stop.sh): la versión anterior reescribe la tabla a su manera."""
+        path = str(config.state_dir() / tablestate.STATE)
+        with open(os.path.join(os.path.dirname(__file__), "..", "packaging", "pkg-stop.sh"), encoding="utf-8", newline="\n") as f:
+            sh = f.read().replace("/var/lib/arx/nft_table.json", path)
+        self.whole()
+        had = tablestate._state()
+        self.assertEqual(had["tag"], tablestate._tag())
+        for _again in range(2):
+            subprocess.run(["sh", "-c", sh + "\narx_forget_table"], check=True)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {k: v for k, v in had.items() if k != "tag"})
+        self.assertEqual(os.listdir(os.path.dirname(path)).count("nft_table.json.left"), 0)
+        tablestate._known[0] = None                          # al volver es otro proceso
+        self.do("insert rule inet arx output meta mark 0x1 accept")
+        self.assertIsNone(self.put())
+        self.assertEqual(tablestate.findings(), [])
+        self.assertEqual(tablestate._state()["tag"], tablestate._tag())
 
     def test_the_rules_of_another_version_that_cannot_be_changed_are_told_as_any_other(self):
         self.do("add rule inet arx forward ip saddr @block_ipv4 counter drop")

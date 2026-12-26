@@ -139,7 +139,7 @@ _NEVER_NORMALIZE = ("login_users", "login_known", "uid0_account", "suid_new", "i
 # otras máquinas, túneles, balizas, DNS por túnel…): «aceptar como normal: www-data» haciendo barridos no se propone
 _BEHAVIOR_SETS = ("outbound_sweepers", "ssh_out", "ssh_lateral", "ssh_tunnels", "beacons", "dns_tunnel", "doh_clients",
                   "imds_access", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
-                  "root_unexplained", "remote_agents", "cpu_heavy", "bulk_writers", "sensor_busy",
+                  "root_unexplained", "past_root", "remote_agents", "cpu_heavy", "bulk_writers", "sensor_busy",
                   "egress_lasting", "egress_volume", "net_tunnels", "raw_sockets", "remote_access", "box_addresses", "ca_roots", "local_network", "dep_installs", "image_repos",
                   "kube_token_readers", "kube_clients", "kube_changes", "kube_posture",
                   "data_gathering",
@@ -368,6 +368,11 @@ def all_proposals(now: datetime | None = None) -> list[dict]:
     except Exception:
         boot = []
     try:
+        from arx.modules import imaplan   # 0.1.3 (A20): que el núcleo apunte lo que se ejecuta desde el arranque
+        boot = boot + imaplan.proposals()
+    except Exception:
+        pass
+    try:
         from arx.modules import smbwatch   # campo rc3 (H4): que Samba escriba sus inicios de sesión
         smb = smbwatch.proposals()
     except Exception:
@@ -500,13 +505,13 @@ def _smb_owns(pid: str) -> bool:
 def run(action: str = "list", pid: str | None = None) -> int:
 
     if action == "list":
-        from arx.modules import bootlock, hardening, noexec
+        from arx.modules import bootlock, hardening, imaplan, noexec
         props = all_proposals()
         from arx.modules import kdoors
         from arx.modules import landlock
         from arx.modules import smbwatch
         applied = _applied() + noexec.applied() + landlock.applied() + hardening.sysctl_applied() + bootlock.applied() \
-            + smbwatch.applied() + kdoors.applied()
+            + imaplan.applied() + smbwatch.applied() + kdoors.applied()
         _print_score()
         if not props and not applied:
             print(tr("Arx has nothing to propose right now."))
@@ -525,6 +530,8 @@ def run(action: str = "list", pid: str | None = None) -> int:
         for a in applied:
             print(tr("  applied: {a}  ·  undo with:  arx proposals revert {a}", a=a))
             if a == bootlock.PID and (st := bootlock.status()):
+                print("      · " + st)
+            if a == imaplan.PID and (st := imaplan.status()):
                 print("      · " + st)
             if kdoors.owns(a) and (st := kdoors.status(a)):
                 print("      · " + st)
@@ -557,6 +564,9 @@ def _carry_out(action: str, pid: str | None, who: str) -> str:
         msg = landlock.revert(str(pid)) if action == "revert" else landlock.apply(str(pid))
     elif str(pid).startswith("sysctl:"):
         msg = hardening.revert_sysctl(str(pid)) if action == "revert" else hardening.apply_sysctl(str(pid))
+    elif str(pid) == "boot:ima-measure":   # 0.1.3 (A20): el registro del núcleo de lo que se ejecuta
+        from arx.modules import imaplan
+        msg = imaplan.revert(str(pid)) if action == "revert" else imaplan.apply(str(pid))
     elif str(pid).startswith("boot:"):   # decisión 0.1.2: el lockdown del núcleo (tras reiniciar)
         from arx.modules import bootlock
         msg = bootlock.revert(str(pid)) if action == "revert" else bootlock.apply(str(pid))

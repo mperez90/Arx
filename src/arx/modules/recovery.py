@@ -26,6 +26,7 @@ Una raíz demasiado grande para el presupuesto de copias se dice, con cuánto ha
 """
 from __future__ import annotations
 
+import calendar
 import errno
 import fcntl
 import hashlib
@@ -58,6 +59,9 @@ FILE_MAX = 512 << 20
 WALK_MAX = 200_000
 INDEX_DB = "index.db"            # el índice de una versión de copias (rel → metadatos), en el disco: no en memoria
 INDEX_BATCH = 1000              # filas del índice por escritura
+RACY_S = 60.0                   # un fichero tocado tan cerca de una versión pudo cambiar después con la misma fecha (lo
+#                                 escrito por mmap la pone al ensuciar la página, no al escribir): no basta su fecha
+RECOUNT_S = 86400               # lo que ocupan las copias, contado otra vez como mucho una vez al día si falta sitio
 THIN_FULL = 80.0
 CMD_TIMEOUT_S = 120
 SAFETY_S = 2.0                 # una versión hecha en los 2 s antes del primer fichero cifrado no cuenta
@@ -260,8 +264,7 @@ def drop(b: dict, name: str) -> bool:
     if kind == "lvm-thin":
         return _run(["lvremove", "-q", "-y", f"{b['vg']}/{name}"])[0] == 0
     if kind == "copies":
-        d = _copies_root() / _rootkey(b["root"]) / name
-        return treeops.rmtree(d, ignore_errors=True)   # la copia tiene la forma del árbol que copia: sin recursión
+        return _drop_copy(_copies_root() / _rootkey(b["root"]), name)
     return False
 
 
@@ -297,14 +300,19 @@ def fs_id(b: dict) -> str:
         return f"{b.get('kind')}|{b.get('source')}|?"
 
 
-def keep(names_at: list[tuple[str, float]], now: float) -> set[str]:
-    """Las que se quedan: las KEEP_HOURLY más recientes y la primera de cada uno de los últimos KEEP_DAILY días."""
+def keep(names_at: list[tuple[str, float]], now: float, until: dict[str, float] | None = None) -> set[str]:
+    """Las que se quedan: las KEEP_HOURLY más recientes y la primera de cada uno de los últimos KEEP_DAILY días. Una que
+    siguió valiendo sin cambios (`until`: hasta cuándo) cuenta en todos los días en que valió."""
     ordered = sorted(names_at, key=lambda x: x[1], reverse=True)
     out = {n for n, _t in ordered[:KEEP_HOURLY]}
     days: dict[str, str] = {}
     for n, t in sorted(names_at, key=lambda x: x[1]):
-        if now - t <= KEEP_DAILY * 86400:
-            days.setdefault(time.strftime("%Y%m%d", time.gmtime(t)), n)
+        end = max(t, min(float((until or {}).get(n) or 0), now))
+        t = max(t, now - KEEP_DAILY * 86400) if end > t else t
+        while t <= end:
+            if now - t <= KEEP_DAILY * 86400:
+                days.setdefault(time.strftime("%Y%m%d", time.gmtime(t)), n)
+            t = min(t + 86400, end) if t < end else end + 1
     return out | set(days.values())
 
 
@@ -375,12 +383,70 @@ def _store_bytes(base) -> int | None:
     return int(round(total))
 
 
+def _store_note(base) -> Path:
+    return Path(base).parent / f"{Path(base).name}.store.json"
+
+
+def _names(base) -> list[str]:
+    return sorted(n for n in os.listdir(base) if _name_re.match(n))
+
+
+def _taken(base, short: bool = False) -> int | None:
+    """`_store_bytes`, sin recorrer todas las versiones cada vez: lo contado se apunta, y al hacer o quitar una versión se
+    suma lo que se copió o se resta lo que solo estaba en ella. Vale mientras las versiones que hay sean las apuntadas;
+    si no, y si falta sitio (`short`) y hace un día que no se cuenta, se cuentan todas."""
+    try:
+        names = _names(base)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+    d = config.read_json(_store_note(base), {}) or {}
+    got, at = d.get("bytes"), d.get("counted")
+    if d.get("names") == names and type(got) is int and got >= 0 and isinstance(at, (int, float)) \
+            and not (short and not 0 <= time.time() - at < RECOUNT_S):
+        return got
+    total = _store_bytes(base)
+    if total is not None:
+        _note_taken(base, names, total, time.time())
+    return total
+
+
+def _note_taken(base, names: list[str], total: int, counted: float) -> None:
+    try:
+        config.write_json(_store_note(base), {"names": names, "bytes": max(0, int(total)), "counted": counted})
+    except OSError as e:
+        config.say_unwritten(_store_note(base), e)      # sin apuntar, la vez siguiente se cuentan
+
+
+def _drop_copy(base: Path, name: str) -> bool:
+    """Fuera una versión de copias, y lo que solo estaba en ella, restado de lo que ocupan."""
+    d = config.read_json(_store_note(base), {}) or {}
+    noted = isinstance(d.get("names"), list) and name in d["names"] and type(d.get("bytes")) is int
+    if noted:      # antes de empezar: si se corta a medias, las que hay no son las apuntadas y se vuelven a contar
+        rest = [n for n in d["names"] if n != name]
+        _note_taken(base, rest, d["bytes"], d.get("counted") or 0)
+    freed = 0
+
+    def last_link(f) -> None:
+        nonlocal freed
+        st = os.lstat(f)
+        freed += st.st_size if st.st_nlink == 1 else 0
+    gone = treeops.rmtree(base / name, ignore_errors=True, each=last_link)   # tiene la forma del árbol que copia
+    if noted and gone:
+        _note_taken(base, rest, d["bytes"] - freed, d.get("counted") or 0)
+    return gone
+
+
 class _Index:
     """El índice de una versión de copias (rel → metadatos): en el disco (INDEX_DB, sqlite, se pregunta fila a fila) o,
     el de una versión de antes, index.json entero."""
 
+    ROW = ("size", "mtime_ns", "mode", "uid", "gid")
+
     def __init__(self, vdir):
         self.db, self.legacy = None, None
+        self.meta: dict = {}          # de la versión: cuándo se hizo, cuántos ficheros vio y si no faltó nada
         p = Path(vdir) / INDEX_DB
         if p.is_file():
             try:
@@ -389,6 +455,13 @@ class _Index:
                 self.db.execute("PRAGMA cache_size = -2048")
             except sqlite3.Error:
                 self.db = None
+                return
+            try:
+                self.meta = dict(self.db.execute("SELECT k, v FROM v"))
+                self.ROW = (*_Index.ROW, "ctime_ns", "ino")
+            except sqlite3.Error:      # el de una versión de antes: sin eso
+                self.meta = {}
+            self.ask = f"SELECT {', '.join(self.ROW)} FROM f WHERE rel = ?"      # nombres de aquí, no de fuera
             return
         try:
             with open(Path(vdir) / "index.json", encoding="utf-8", newline="\n") as f:
@@ -399,17 +472,30 @@ class _Index:
     def get(self, rel: str) -> dict | None:
         if self.db is not None:
             try:
-                row = self.db.execute("SELECT size, mtime_ns, mode, uid, gid FROM f WHERE rel = ?",
-                                      (os.fsencode(rel),)).fetchone()
+                row = self.db.execute(self.ask, (os.fsencode(rel),)).fetchone()
             except sqlite3.Error:
                 return None
-            return dict(zip(("size", "mtime_ns", "mode", "uid", "gid"), row)) if row else None
+            return dict(zip(self.ROW, row)) if row else None
         return (self.legacy or {}).get(rel) if isinstance(self.legacy, dict) else None
+
+    def seen(self, rel: str) -> tuple[tuple | None, bool]:
+        """(tamaño, mtime, ctime, inodo) del fichero que se vio ahí al hacer la versión, y si está en ella (o se quedó
+        fuera)."""
+        key = (os.fsencode(rel),)
+        row = self.db.execute("SELECT size, mtime_ns, ctime_ns, ino FROM f WHERE rel = ?", key).fetchone()
+        if row:
+            return row, True
+        return self.db.execute("SELECT size, mtime_ns, ctime_ns, ino FROM o WHERE rel = ?", key).fetchone(), False
 
     def close(self) -> None:
         if self.db is not None:
             self.db.close()
             self.db = None
+
+
+def _i64(n: int | None) -> int | None:
+    """Un inodo de 64 bits en el entero con signo de sqlite."""
+    return n - (1 << 64) if n is not None and n >= 1 << 63 else n
 
 
 class _IndexWriter:
@@ -420,20 +506,37 @@ class _IndexWriter:
         self.db.execute("PRAGMA journal_mode = OFF")
         self.db.execute("PRAGMA synchronous = OFF")
         self.db.execute("CREATE TABLE f (rel BLOB PRIMARY KEY, size INTEGER, mtime_ns INTEGER, mode INTEGER, "
-                        "uid INTEGER, gid INTEGER) WITHOUT ROWID")
+                        "uid INTEGER, gid INTEGER, ctime_ns INTEGER, ino INTEGER) WITHOUT ROWID")
+        # lo que se vio y no está en la versión (no cabía, muy grande), y lo de la versión entera
+        self.db.execute("CREATE TABLE o (rel BLOB PRIMARY KEY, size INTEGER, mtime_ns INTEGER, ctime_ns INTEGER, "
+                        "ino INTEGER) WITHOUT ROWID")
+        self.db.execute("CREATE TABLE v (k TEXT PRIMARY KEY, v) WITHOUT ROWID")
         self.batch: list = []
+        self.left: list = []
         self.n = 0
 
     def add(self, rel: str, meta: dict) -> None:
-        self.batch.append((os.fsencode(rel), meta["size"], meta["mtime_ns"], meta["mode"], meta["uid"], meta["gid"]))
+        self.batch.append((os.fsencode(rel), meta["size"], meta["mtime_ns"], meta["mode"], meta["uid"], meta["gid"],
+                           meta.get("ctime_ns"), _i64(meta.get("ino"))))
         self.n += 1
         if len(self.batch) >= INDEX_BATCH:
             self.flush()
 
+    def out(self, rel: str, st: os.stat_result) -> None:
+        self.left.append((os.fsencode(rel), st.st_size, st.st_mtime_ns, st.st_ctime_ns, _i64(st.st_ino)))
+        if len(self.left) >= INDEX_BATCH:
+            self.flush()
+
+    def about(self, **meta) -> None:
+        self.db.executemany("INSERT OR REPLACE INTO v VALUES (?, ?)", list(meta.items()))
+
     def flush(self) -> None:
         if self.batch:
-            self.db.executemany("INSERT OR REPLACE INTO f VALUES (?, ?, ?, ?, ?, ?)", self.batch)
+            self.db.executemany("INSERT OR REPLACE INTO f VALUES (?, ?, ?, ?, ?, ?, ?, ?)", self.batch)
             self.batch.clear()
+        if self.left:
+            self.db.executemany("INSERT OR REPLACE INTO o VALUES (?, ?, ?, ?, ?)", self.left)
+            self.left.clear()
 
     def close(self) -> None:
         self.flush()
@@ -465,65 +568,184 @@ def _to_disk(path) -> None:
         os.close(fd)
 
 
-def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | None, str | None]:
-    """Una versión incremental de la raíz: lo que no cambió (tamaño y fecha) se enlaza de la anterior; lo nuevo se
-    copia (reflink si se puede), como root y 0600, con sus metadatos en el índice. Dentro del presupuesto."""
-    s = settings(cfg)
+def _mine() -> set:
+    """Una raíz que contiene las copias (/var compartido) no se copia a sí misma."""
+    try:
+        own = os.stat(_copies_root())
+        return {(own.st_dev, own.st_ino)}
+    except OSError:
+        return set()
+
+
+def _files(root: str, unreadable: _Count):
+    """(ruta, ruta dentro de la raíz, stat) de cada cosa de la raíz que no es una carpeta; None en vez del stat si no es un
+    fichero o ya no está. Memoria acotada sea cual sea el árbol: lo pendiente del recorrido, en un fichero."""
+    top = root.rstrip("/") + "/"
+    for _dir, e in fswalk.spooled(root, _spool(_copies_root()), skip=(SNAP_DIR, EVIDENCE_DIR, ".zfs"),
+                                  unreadable=unreadable, skip_ids=_mine()):
+        p = e.path
+        try:
+            st = e.stat(follow_symlinks=False)
+        except OSError:
+            st = None
+        yield p, p[len(top):] if p.startswith(top) else os.path.relpath(p, root), \
+            st if st is not None and stat.S_ISREG(st.st_mode) else None
+
+
+def _settled(ctime_ns: int, started: float, ended: float) -> bool:
+    """¿Tan lejos de cuando se hizo esa versión que otro cambio después no podría llevar la misma fecha?"""
+    lo, hi = min(started, ended), max(started, ended)      # el reloj pudo ir hacia atrás mientras se hacía
+    return not (lo - RACY_S) * 1e9 <= ctime_ns <= (hi + RACY_S) * 1e9
+
+
+def _copy_size(path: str) -> int | None:
+    """Lo que ocupa el fichero de una copia; None si no está o no es un fichero."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st.st_size if stat.S_ISREG(st.st_mode) else None
+
+
+def _when(vdir: Path, name: str, meta: dict) -> tuple[float, float] | None:
+    """Entre qué horas se leyó lo de esa versión (las de antes no lo dicen: su nombre y su índice)."""
+    try:
+        if meta:
+            return float(meta["started"]), float(meta["ended"])
+        ended = max(p.stat().st_mtime for p in (vdir / INDEX_DB, vdir / "index.json") if p.is_file())
+        return float(calendar.timegm(time.strptime(name, PREFIX + "%Y%m%dT%H%M%S"))), ended
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+
+
+def still_same(b: dict, name: str, cfg: dict | None = None) -> bool:
+    """¿Tiene ahora la raíz lo mismo que cuando se hizo esa versión (la última)? Cada fichero, con su tamaño, sus fechas
+    (la de cambio la pone el núcleo), su inodo y los mismos en total; la versión los tiene, enteros, y no le faltó nada
+    que ahora se pudiera copiar. Ante la duda, o si no se puede mirar, no: se hace otra (y take() dice lo que pase)."""
+    try:
+        return _stands(b, name, cfg)
+    except (OSError, sqlite3.Error):
+        return False
+
+
+def _stands(b: dict, name: str, cfg: dict | None) -> bool:
     base = _copies_root() / _rootkey(b["root"])
+    if _names(base)[-1:] != [name]:
+        return False
+    prev, data = _Index(base / name), f"{base / name}/data/"
+    try:
+        meta = prev.meta
+        when = _when(base / name, name, meta) if meta.get("whole") == 1 else None
+        if when is None:
+            return False
+        if meta.get("miss") is not None:       # algo no cupo: ¿cabría ahora?
+            used = _taken(base, short=True)
+            if used is None or used + meta["miss"] <= _disk_budget(base, settings(cfg)["copies_max_gb"]):
+                return False
+        walked, n, bad = 0, 0, _Count()
+        for _p, rel, st in _files(b["root"], bad):
+            walked += 1
+            if walked > WALK_MAX:
+                return False
+            if st is None:
+                continue
+            n += 1
+            if n > meta["files"] or not _settled(st.st_ctime_ns, *when):
+                return False
+            row, kept = prev.seen(rel)
+            if row != (st.st_size, st.st_mtime_ns, st.st_ctime_ns, _i64(st.st_ino)) \
+                    or kept and _copy_size(data + rel) != st.st_size:
+                return False
+        return n == meta["files"] and not bad.n
+    finally:
+        prev.close()
+
+
+def _same_bytes(sfd: int, path: str) -> bool:
+    """¿Lo que se lee del descriptor es lo de esa copia? El descriptor queda otra vez al principio."""
+    try:
+        cfd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        while True:
+            a, c = os.read(sfd, 1 << 20), os.read(cfd, 1 << 20)
+            if a != c:
+                return False
+            if not a:
+                return True
+    finally:
+        os.close(cfd)
+        os.lseek(sfd, 0, os.SEEK_SET)
+
+
+def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | None, str | None]:
+    """Una versión incremental de la raíz: lo que no cambió (tamaño, fechas e inodo; si solo cambió su ficha, lo mismo
+    dentro) se enlaza de la anterior; lo nuevo se copia (reflink si se puede), como root y 0600, con sus metadatos en el
+    índice. Dentro del presupuesto."""
+    s = settings(cfg)
+    root = b["root"]
+    base = _copies_root() / _rootkey(root)
     os.makedirs(base, mode=0o700, exist_ok=True)
     os.chmod(_copies_root(), 0o700)
-    prev_name = sorted(n for n in os.listdir(base) if _name_re.match(n))[-1:] if base.exists() else []
+    before = _names(base)
     _leftovers(base)
-    prev = _Index(base / prev_name[0]) if prev_name else None
+    started = time.time()
+    prev = _Index(base / before[-1]) if before else None
     budget = _disk_budget(base, s["copies_max_gb"])
-    used = _store_bytes(base)
+    used = _taken(base, short=prev is not None and prev.meta.get("miss") is not None)
     if used is None:
         if prev is not None:
             prev.close()
         return None, tr("what the copies already take up could not be counted: no new version")
+    when = _when(base / before[-1], before[-1], prev.meta) if prev is not None else None
     tmp = base / (name + ".part")
     treeops.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp / "data", mode=0o700)
     index = _IndexWriter(tmp / INDEX_DB)
-    new_bytes, seen, skipped, over = 0, 0, 0, False
+    new_bytes, wrote, seen, files, skipped, failed, over = 0, 0, 0, 0, 0, 0, False
+    miss: int | None = None          # lo menos que necesitaba lo que no cupo
     unreadable = _Count()            # carpetas que no se pudieron listar: la copia no se queda a medias sin decirlo
-    root = b["root"]
+    to, was = f"{tmp}/data/", f"{base / before[-1]}/data/" if before else ""
+    made = None                      # la última carpeta hecha: los ficheros de una vienen seguidos
     try:
-        own = os.stat(_copies_root())
-        mine = {(own.st_dev, own.st_ino)}   # una raíz que contiene las copias (/var compartido) no se copia a sí misma
-    except OSError:
-        mine = set()
-    try:
-        # memoria acotada sea cual sea el árbol: lo pendiente del recorrido, en un fichero; el índice, por tandas en el
-        # disco; el de la versión anterior, fila a fila
-        for dirpath, entry in fswalk.spooled(root, _spool(base.parent), skip=(SNAP_DIR, EVIDENCE_DIR, ".zfs"),
-                                             unreadable=unreadable, skip_ids=mine):
+        for p, rel, st in _files(root, unreadable):
             seen += 1
             if seen > WALK_MAX:
                 over = True          # una carpeta que no deja de llenarse tampoco deja la copia sin terminar
                 break
-            p = entry.path
-            try:
-                st = os.lstat(p)
-            except OSError:
+            if st is None:
                 continue
-            if not stat.S_ISREG(st.st_mode) or st.st_size > FILE_MAX:
-                skipped += stat.S_ISREG(st.st_mode)
+            files += 1
+            if st.st_size > FILE_MAX:
+                skipped += 1
+                index.out(rel, st)
                 continue
-            rel = os.path.relpath(p, root)
             meta = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "mode": st.st_mode & 0o7777, "uid": st.st_uid,
-                    "gid": st.st_gid}
-            dst = tmp / "data" / rel
+                    "gid": st.st_gid, "ctime_ns": st.st_ctime_ns, "ino": st.st_ino}
+            dst, row = to + rel, len(os.fsencode(rel))      # `row`: lo que ocupa en el índice
             old = prev.get(rel) if prev is not None else None
+            alike = bool(old) and old.get("size") == st.st_size and old.get("mtime_ns") == st.st_mtime_ns \
+                and _copy_size(was + rel) == st.st_size      # si la de antes no está entera, se copia de nuevo
+            known = alike and when is not None and _settled(st.st_ctime_ns, *when) and (
+                st.st_ctime_ns < when[0] * 1e9 if old.get("ctime_ns") is None
+                else (old["ctime_ns"], old["ino"]) == (st.st_ctime_ns, _i64(st.st_ino)))
             try:
-                os.makedirs(dst.parent, mode=0o700, exist_ok=True)
-                if old and old.get("size") == meta["size"] and old.get("mtime_ns") == meta["mtime_ns"]:
-                    os.link(base / prev_name[0] / "data" / rel, dst)
+                parent = os.path.dirname(dst)
+                if parent != made:
+                    os.makedirs(parent, mode=0o700, exist_ok=True)
+                    made = parent
+                if known:
+                    os.link(was + rel, dst)
                     index.add(rel, meta)
-                    new_bytes += len(os.fsencode(rel))      # lo que ocupa en el índice
+                    new_bytes += row
                     continue
-                if used + new_bytes + st.st_size + len(os.fsencode(rel)) > budget:
+                need = st.st_size + row
+                fits = used + new_bytes + need <= budget
+                if not fits and not alike:
                     skipped += 1
+                    miss = need if miss is None else min(miss, need)
+                    index.out(rel, st)
                     continue
                 sfd = fusefence.quiet(os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC))
                 try:
@@ -532,31 +754,51 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                     # camino cambiado entre medias daría otro contenido con el dueño de este (revisión de seguridad)
                     if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
                         skipped += 1
+                        failed += 1
+                        continue
+                    if alike and _same_bytes(sfd, was + rel):      # la misma fecha y otra ficha: lo que manda es lo que hay dentro
+                        os.link(was + rel, dst)
+                        index.add(rel, meta)
+                        new_bytes += row
+                        continue
+                    if not fits:
+                        skipped += 1
+                        miss = need if miss is None else min(miss, need)
+                        index.out(rel, st)
                         continue
                     dfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
                     try:
                         _reflink_or_copy(sfd, dfd)
+                        wrote += os.fstat(dfd).st_size
                     finally:
                         os.close(dfd)
                 finally:
                     os.close(sfd)
-                new_bytes += st.st_size + len(os.fsencode(rel))
+                new_bytes += need
                 index.add(rel, meta)
             except OSError:
                 skipped += 1
+                failed += 1
                 continue
+        index.about(started=started, ended=time.time(), files=files, miss=miss,
+                    whole=int(not (over or failed or unreadable.n)))
     finally:
         index.close()
         if prev is not None:
             prev.close()
+    if skipped and not index.n:      # vacía: ni es una versión ni la siguiente se compara con ella
+        treeops.rmtree(tmp, ignore_errors=True)
+        return None, tr("nothing fits the copies budget ({gb} GB)", gb=s["copies_max_gb"])
     _to_disk(tmp)          # todo lo copiado, antes de que la versión tenga su nombre: con él, se da por buena
     os.rename(tmp, base / name)
     try:
         config._fsync_dir(base)
     except OSError as e:
         config.say_unwritten(base / name, e)
-    if skipped and not index.n:
-        return None, tr("nothing fits the copies budget ({gb} GB)", gb=s["copies_max_gb"])
+    if not failed:         # un fichero a medio copiar ocupa y no se sumó: entonces, la vez siguiente se cuentan todas
+        d = config.read_json(_store_note(base), {}) or {}
+        _note_taken(base, sorted([*before, name]), used + wrote + os.stat(base / name / INDEX_DB).st_size,
+                    d.get("counted") or 0)
     why = tr("{n} file(s) left out (budget, size or count)", n=skipped) if skipped else None
     if over:
         more = tr("more than {n} files: the rest is not in this version", n=WALK_MAX)
@@ -600,20 +842,27 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
             from arx.modules import ransomware
             # un fichero que nunca se cierra (una base de datos) no avisa al cerrarse: como mucho MAX_IDLE_SKIPS horas
             # seguidas sin copia nueva (revisión de rc10)
-            if ransomware.quiet_since(root, float(last["started"])):
+            if ransomware.quiet_since(root, max(float(last["started"]), float(last.get("until") or 0))):
                 r["idle_skips"] = int(r.get("idle_skips") or 0) + 1   # nada escrito desde la anterior: la misma vale
                 r["idle_run"] = int(r.get("idle_run") or 0) + 1
                 continue
         r["idle_run"] = 0
         t0 = time.monotonic()
-        name, err = take(b, now, cfg) if b.get("kind") else (None, b.get("why"))
-        if name:
+        same = b.get("kind") == "copies" and bool(last.get("name")) and still_same(b, last["name"], cfg)
+        if same:      # todo sigue como en la última versión: esa vale, y se apunta hasta cuándo
+            last["until"] = now
+            name, err = last["name"], last.get("why")
+        else:
+            name, err = take(b, now, cfg) if b.get("kind") else (None, b.get("why"))
+        if name and not same:
             # una copia se hace fichero a fichero: vale desde que TERMINA (lo que cifraran durante el recorrido no es
             # «de antes»); una instantánea es atómica, vale desde que empieza
             at = now + (time.monotonic() - t0 if b.get("kind") == "copies" else 0.0)
-            r["versions"] = [*r.get("versions", []), {"name": name, "at": at, "started": now}][-200:]
+            r["versions"] = [*r.get("versions", []), {"name": name, "at": at, "started": now,
+                                                       **({"why": err} if err else {})}][-200:]
             r["last"] = now
-            kept = keep([(v["name"], v["at"]) for v in r["versions"]], now)
+            kept = keep([(v["name"], v["at"]) for v in r["versions"]], now,
+                        {v["name"]: v["until"] for v in r["versions"] if v.get("until")})
             for v in [v for v in r["versions"] if v["name"] not in kept]:
                 if drop(b, v["name"]):
                     r["versions"].remove(v)
@@ -989,6 +1238,7 @@ def status(roots: list[str]) -> list[dict]:
         r = d["roots"].get(root) or {}
         vs = r.get("versions") or []
         out.append({"root": root, "kind": r.get("kind"), "versions": len(vs),
-                    "last": max((v["at"] for v in vs), default=None), "error": r.get("error")})
+                    "last": max((v["at"] for v in vs), default=None), "error": r.get("error"),
+                    "checked": max(vs, key=lambda v: v["at"]).get("until") if vs else None})
     return out
 

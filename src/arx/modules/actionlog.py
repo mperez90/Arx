@@ -685,20 +685,21 @@ def _attested_cap() -> tuple[bool, int | None]:
     return True, (max(MAX_MB_MIN, min(MAX_MB_MAX, mb)) << 20) if type(mb) is int else None
 
 
+_cap_changes = logchain.Follower(("config_changed",), lambda r: r.get("key") == "actions.max_mb")
+
+
 def recorded_caps() -> list[tuple[float, int]]:
     """[(when, cap in bytes)] of each change of actions.max_mb that went through Arx's configuration (config_changed in
     the incident log, which the witness has): the cap is what those say, not what a file edited by hand says. With a
     gate that governs, a line that lowers the cap below what the gate vouches for now (the config.json an account left)
     never went through it: it does not count, and without the gate's word no lowering does."""
     try:
-        recs = logchain.records(_incidents_path(), ("config_changed",))
+        recs = _cap_changes.records(_incidents_path())
     except Exception:  # noqa: BLE001
         recs = []
     governed, vouched = _attested_cap()
     out = []
     for r in recs:
-        if r.get("key") != "actions.max_mb":
-            continue
         mb = MAX_MB if r.get("new") is None else r.get("new")
         if type(mb) is not int:
             continue
@@ -2886,6 +2887,8 @@ def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: di
     that, the administrator is told once a day. Each step is recorded in the chain and in the incident log. True if
     the reminder state changed."""
     r = {} if r is None else r
+    if stt["bytes"] < CAP_REARM * stt["max_bytes"]:      # the recorded cap only raises it: nothing in it would change this
+        return r.pop("cap_warned", None) is not None
     # a cap lowered by hand in config.json (not through arx config) takes nothing out: the one that counts is the last
     # that went through Arx's configuration, if it is higher
     total, cap = stt["bytes"], max(stt["max_bytes"], recorded_cap(now))

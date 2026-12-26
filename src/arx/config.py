@@ -767,8 +767,8 @@ def _within(p: str, roots) -> bool:
 
 
 def mnt_id(fd: int) -> int | None:
-    """El identificador del montaje de un descriptor (/proc/self/fdinfo). None si no se puede saber."""
-    return textio.mnt_id(f"/proc/self/fdinfo/{fd}")
+    """El identificador del montaje de un descriptor (textio.fd_mnt_id). None si no se puede saber."""
+    return textio.fd_mnt_id(fd)
 
 
 def _fd_in_place(fd: int, path: str) -> bool:

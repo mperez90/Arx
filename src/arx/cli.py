@@ -164,9 +164,8 @@ def cmd_service(args: argparse.Namespace) -> int:
     # rc14: quitar el servicio es apagar Arx; reinstalarlo cambia su modo: «configure». Quitarlo con el permiso de
     # desinstalación (el prerm del paquete) no vuelve a preguntar
     if args.saction == "uninstall":
-        from arx import accounts
         from arx.modules import upgrade_permit
-        if accounts.governed() and not upgrade_permit.permitted("remove") \
+        if upgrade_permit.governed() and not upgrade_permit.permitted("remove") \
                 and not _account_ok("configure", "service uninstall"):
             return 1
     if args.saction == "install" and os.path.exists("/etc/systemd/system/arx.service") \
@@ -846,8 +845,10 @@ def cmd_recover(args: argparse.Namespace) -> int:
         print(tr("Versions kept for ransomware recovery (24 hourly, one a day for 7 days):"))
         for r in rows:
             last = time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["last"])) if r.get("last") else "—"
-            print(tr("  {root}  {kind} · {n} version(s) · last {last} UTC{err}", root=printable(r["root"]),
+            print(tr("  {root}  {kind} · {n} version(s) · last {last} UTC{same}{err}", root=printable(r["root"]),
                      kind=r.get("kind") or tr("none"), n=r["versions"], last=last,
+                     same=tr(" · no changes since then (checked {at} UTC)",
+                             at=time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["checked"]))) if r.get("checked") else "",
                      err=tr(" · ⚠ {e}", e=printable(r["error"])) if r.get("error") else ""))
         print(tr("\nAfter a ransomware alert:  arx recover <id>"))
         return 0
