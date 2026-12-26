@@ -62,6 +62,14 @@ class HowItIsSetUpIsNoAlarm(unittest.TestCase):
     def test_with_anything_that_happened_it_is_high(self):
         for code in ("empty_password", "new_origin", "key_after_seal", "uid0_other", "group_new"):
             self.assertEqual(self.say("password_no_2fa", code)["sev"], "high", code)
+            self.assertEqual(self.say("keys_before", code)["sev"], "high", code)
+        self.assertEqual(self.say("keys_recent")["sev"], "high")
+
+    def test_a_key_that_was_there_when_arx_arrived_is_to_check(self):
+        both, keys, password = (self.say(*c) for c in (("keys_before", "password_no_2fa"), ("keys_before",),
+                                                       ("password_no_2fa",)))
+        self.assertEqual({f["sev"] for f in (both, keys, password)}, {"med"})
+        self.assertEqual(both["why"], f"{password['why']}. {keys['why']}")
 
 
 class FromTheSweep(unittest.TestCase):

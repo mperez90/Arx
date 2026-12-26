@@ -13885,6 +13885,8 @@ ES = {
         "tiene uid 0: es el administrador con otro nombre",
     "it is in the {group} group: {what}":
         "está en el grupo {group}: {what}",
+    "its SSH keys changed {d} day(s) ago, before Arx looked at it ({file})":
+        "sus llaves SSH cambiaron hace {d} día(s), antes de que Arx la mirase ({file})",
     "its SSH keys changed {d} day(s) ago ({file})":
         "sus llaves SSH cambiaron hace {d} día(s) ({file})",
     "it logged in from {origin}, a network Arx had not seen for it ({day})":
@@ -15383,6 +15385,8 @@ ES = {
         'la cuenta {user} ({level}) tiene lo que no encaja: {list}',
     'nothing says someone is misusing it, but it is easier to take than it should be: ask for a key or a second factor, or say it is legitimate':
         'nada dice que alguien la use mal, pero es más fácil de tomar de lo que debería: pide una llave o un segundo factor, o di que es legítima',
+    'Arx was not here yet when those keys changed, so it cannot say who did it: check that each one belongs to someone you know, or say it is legitimate':
+        'Arx aún no estaba cuando cambiaron esas llaves, así que no puede decir quién lo hizo: comprueba que cada una es de alguien que conoces, o di que es legítima',
     'signals like these are how a stolen or planted account shows: contain it, or say it is legitimate':
         'señales así son como se nota una cuenta robada o plantada: contenla, o di que es legítima',
     'Nothing to accept.':
