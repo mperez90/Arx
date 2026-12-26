@@ -16113,7 +16113,15 @@ class StopPolicy:
             if self.why_refused is None:
                 return "package"
             # sin permiso: solo la ventana de una cuenta (arx protect unlock), que ya deja parar Arx, la deja pasar
-        return "unlocked" if self._window() else None
+        return self._opened()
+
+    def _opened(self) -> str | None:
+        """Lo que una cuenta abrió, según el gate que este proceso sigue: «unlocked» con su ventana abierta (arx protect
+        unlock), «off» si apagó la autoprotección después de arrancar este proceso (arx protect off), o None."""
+        if self._window():
+            return "unlocked"
+        st = self._ask()({"op": "status"})
+        return "off" if isinstance(st, dict) and st.get("off_vouched") is True and gate_trusted(st) else None
 
     def _window(self) -> bool:
         """¿Está abierta la ventana de una cuenta (arx protect unlock), la del gate que este proceso sigue?"""
@@ -16142,7 +16150,7 @@ class StopPolicy:
             if os.environ.get("DPKG_MAINTSCRIPT_NAME") or os.environ.get("ARX_PKG_SCRIPT"):
                 # desde el script de un paquete: sí la hay, pero Arx no vio su paquete entre lo que tiene el gestor
                 why += tr(" (the package manager has no package whose contents say it is arx)")
-        return None if self._window() else why
+        return None if self._opened() else why
 
     def _ask(self):
         return self.ask or ask_gate

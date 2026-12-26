@@ -600,6 +600,19 @@ class TurningItOff(_Gate):
         self.assertEqual(selfprotect.keep_dropin(self.cfg), [])
         self.assertEqual(self.wrote, [])
 
+    def test_the_guard_that_started_with_it_on_leaves_when_asked(self):
+        policy = selfprotect.StopPolicy(self.cfg, ask=self.ask)
+        with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
+                mock.patch.object(selfprotect, "package_transaction", lambda: False):
+            self.assertIsNone(policy.decide())
+            self.assertIsNotNone(policy.package_verdict())
+            self.assertEqual(self.off(), 0, self.out.getvalue())
+            self.session_ends()
+            self.assertEqual(policy.decide(), "off")
+            self.assertIsNone(policy.package_verdict())
+            selfprotect._gate_seen["tainted"] = True             # un gate que el guardián no ha seguido no lo dice
+            self.assertIsNone(policy.decide())
+
     def test_a_window_that_ends_with_its_session_explains_the_missing_dropin(self):
         selfprotect.keep_dropin(self.cfg)
         self.wrote.clear()
