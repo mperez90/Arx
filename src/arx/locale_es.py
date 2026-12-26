@@ -14038,6 +14038,18 @@ ES = {
         "no tiene fichero instalado: se lanzó sobre la marcha, o alguien lo quitó",
     "it started with files that Arx did not know":
         "arrancó con unos ficheros que Arx no conocía",
+    "{file} changed (sha256 {old} → {new})":
+        "{file} ha cambiado (sha256 {old} → {new})",
+    "it now uses {file}, and the accepted one is {old}":
+        "ahora usa {file}, y lo aceptado es {old}",
+    "if you updated it, accept this version (sudo arx accept {id}) and start it again:  sudo systemctl restart {unit}":
+        "si lo has actualizado, acepta esta versión (sudo arx accept {id}) y arráncalo otra vez:  sudo systemctl restart {unit}",
+    "{who} did this in {unit}, and Arx will refuse it later: {what} (it is not as it was accepted: {change})":
+        "{who} hizo esto en {unit}, y Arx lo negará más adelante: {what} (no está como se aceptó: {change})",
+    "the kernel refused {who} {what}: {unit} is not as it was accepted: {change}":
+        "el núcleo negó a {who} {what}: {unit} no está como se aceptó: {change}",
+    "with self-protection on, only what was accepted, or belongs to a verified package, reads the kernel's memory or loads code into it; {order}":
+        "con la autoprotección puesta, solo lee la memoria del núcleo o carga código en él lo que se aceptó o es de un paquete comprobado; {order}",
     "its files are the known ones now:  sudo systemctl restart {unit}":
         "sus ficheros ya son los conocidos:  sudo systemctl restart {unit}",
     "Arx was still checking its files":

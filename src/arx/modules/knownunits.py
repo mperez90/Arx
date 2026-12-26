@@ -16,6 +16,7 @@ systemd los leyó así. Lo que no decide qué código corre (topes, orden, reini
 """
 from __future__ import annotations
 
+import functools
 import glob
 import hashlib
 import os
@@ -24,6 +25,7 @@ import select
 import struct
 import threading
 import time
+from collections import namedtuple
 
 from arx import sdbus
 from arx.i18n import tr
@@ -77,6 +79,10 @@ def _bytes(path: str) -> bytes | None:
     return raw if len(raw) <= FILE_MAX else None
 
 
+def sums(raw: bytes) -> tuple[str, str]:
+    return hashlib.sha256(raw).hexdigest(), hashlib.md5(raw, usedforsecurity=False).hexdigest()
+
+
 def _codeless(path: str, text: str) -> bool:
     """¿No decide qué código corre? De un montaje, tampoco qué se monta y dónde."""
     unit = os.path.dirname(path) if path.endswith(".conf") else path
@@ -124,33 +130,53 @@ def packages(paths, fresh: bool = False) -> dict[str, tuple[bool | None, str]]:
     return out
 
 
+Piece = namedtuple("Piece", "names sums asks why", defaults=("", ""))
+#                   `names`: las rutas con que se aceptó; `sums()`: (sha256, md5); `asks`: por cuál se pregunta a los paquetes,
+#                   y si por ninguna, `why` no se conoce
+
+
+def origin(pieces: dict[str, Piece], accepted: dict, coming: dict[str, str], fresh: bool = False) -> dict[str, tuple[bool | None, str]]:
+    """Lo único que decide si un fichero de un servicio se conoce, sea de su unidad o de lo que ejecuta: {clave: (¿sí?, por qué
+    no)}. Se conoce lo que se aceptó (`accepted`: {ruta: sha256, o varios}), lo que trae un .deb comprobado que se está
+    instalando (`coming`: {ruta: md5}) y lo que es de un paquete comprobado. Un origen nuevo se añade aquí."""
+    def told(one: Piece) -> bool:
+        sha, md5 = one.sums()
+        have = [accepted.get(n) or () for n in one.names]
+        return bool(sha) and any(sha == h if isinstance(h, str) else sha in h for h in have) or \
+            bool(md5) and md5 in [coming.get(n) for n in one.names]
+
+    out = {} if fresh else {k: (True, "") for k, one in pieces.items() if told(one)}
+    left = {k: one for k, one in pieces.items() if k not in out}
+    asks = list(dict.fromkeys(one.asks for one in left.values() if one.asks))
+    got = {} if not asks else packages(asks, fresh=True) if fresh else packages(asks)
+    for k, one in left.items():
+        ok, why = got[one.asks] if one.asks else (False, one.why)
+        out[k] = (True, "") if ok or fresh and told(one) else (ok, why)      # `fresh`: la suma cuesta otra lectura, al final
+    return out
+
+
 def look(paths, accepted: dict[str, str], coming: dict[str, str]) -> dict[str, tuple[bool | None, str]]:
     """{fichero de una unidad: (¿se conoce?, por qué no)}. `accepted`: {ruta: sha256}; `coming`: {ruta: md5}."""
     from arx.modules import provenance
     out: dict[str, tuple[bool | None, str]] = {}
-    ask: dict[str, list[str]] = {}                 # fichero de verdad → las rutas que lo piden
+    pieces: dict[str, Piece] = {}
     for p in dict.fromkeys(paths):
         raw = _bytes(p)
         if raw is None:
             out[p] = (False, "gone")
             continue
         real, text = os.path.realpath(p), raw.decode("utf-8", "replace")
-        sha, md5 = hashlib.sha256(raw).hexdigest(), hashlib.md5(raw, usedforsecurity=False).hexdigest()
-        if sha in (accepted.get(p), accepted.get(real)) or md5 in (coming.get(p), coming.get(real)) or \
-                _codeless(p, text) or provenance._is_arx_dropin(p, text):
+        if _codeless(p, text) or provenance._is_arx_dropin(p, text):
             out[p] = (True, "")
-        elif p.startswith(f"{RUNTIME}/transient/"):
-            out[p] = (False, "transient")
+            continue
+        one = Piece((p, real), functools.partial(sums, raw), real)
+        if p.startswith(f"{RUNTIME}/transient/"):
+            one = one._replace(asks="", why="transient")
         elif p.startswith("/run/"):
             script = _script_of(text) if p.startswith(f"{RUNTIME}/generator") else None
-            if script is None:
-                out[p] = (False, "runtime")
-            else:
-                ask.setdefault(script, []).append(p)
-        else:
-            ask.setdefault(real, []).append(p)
-    for real, got in packages(ask).items():
-        out.update({p: got for p in ask[real]})
+            one = one._replace(asks=script or "", why="runtime")
+        pieces[p] = one
+    out.update(origin(pieces, accepted, coming))
     return out
 
 
@@ -665,7 +691,7 @@ class Units:
             return True
         sig = signature(path)
         if self.executor is None or self.executor[0] != sig or not self.executor[1]:
-            self.executor = (sig, packages([path])[path][0] is True or self.coming.get(path) == _md5(path))
+            self.executor = (sig, origin({path: Piece((path,), lambda: ("", _md5(path) or ""), path)}, {}, self.coming)[path][0] is True)
         return self.executor[1]
 
     def _find_tools(self) -> None:
@@ -778,6 +804,7 @@ class Teller:
         self.dir_sig: tuple | None = None
         self.programs: dict[str, list[str]] | None = None           # {ruta: [sha256]} y {repositorio: [digest]} aceptados
         self.images: dict[str, list[str]] | None = None
+        self.latest: dict[str, str] = {}                            # {ruta: sha256} de lo último aceptado, en su orden
         self.mature = False                                         # ¿está madura la línea base?
         self.want: set[str] = set()                                 # programas de los que el gate pregunta qué .deb los trae
         self.looked: set[str] = set()                               # y los que ya se buscaron en lo guardado
@@ -789,6 +816,10 @@ class Teller:
         sets = (base or {}).get("sets") or {}
         self.programs = _pairs(sets.get("unit_programs"), " sha256:")
         self.images = _pairs(sets.get("unit_images"), " ")
+        self.latest = {}
+        for path, _, sha in (str(i).rpartition(" sha256:") for i in sets.get("unit_programs") or ()):
+            self.latest.pop(path, None)
+            self.latest[path] = sha
         self.mature = bool(((base or {}).get("meta") or {}).get("sealed")) and not baseline.in_maturation(base)
         files = (base or {}).get("integrity_files")
         self.accepted = {p: s["sha"] for p, s in (files if isinstance(files, dict) else {}).items()
@@ -951,6 +982,53 @@ def _order(code: str, unit: str) -> str:
               "If the server always needs it, install its unit in /etc/systemd/system and accept it:  sudo arx accept")
 
 
+_VERSION = re.compile(r"\d+(?:[.+~_-]\d+)*")
+
+
+def _before(path: str, sha: str, had: dict[str, str]) -> tuple[str, str] | None:
+    """(ruta, sha256) de lo último que se aceptó en el sitio de este fichero, si es otro contenido: en su misma ruta, o en la de
+    otra versión (/opt/agente-1.2/bin/agente). None: es la primera vez que se ve."""
+    shape = _VERSION.sub("#", path)
+    old = path if path in had else next((p for p in reversed(had) if _VERSION.sub("#", p) == shape), None)
+    return None if old is None or had[old] == sha else (old, had[old])
+
+
+def _updated(e: dict) -> tuple[str, str] | None:
+    """(qué cambió desde que se aceptó, qué versión es), si lo que no se conoce es otra versión de lo aceptado."""
+    from arx.modules import integrity
+    code, path, had = str(e.get("unit_why") or ""), str(e.get("unit_file") or ""), teller.accepted or {}
+    if e.get("unit_chain"):
+        path, _, sha = str(e.get("unit_item") or "").rpartition(" sha256:")
+        had = teller.latest if code != "image" else {}
+    else:
+        sha = str((integrity.state(path, "unit_files") or {}).get("sha") or "") if code in ACCEPT and path and had else ""
+    old = _before(path, sha, had) if path and sha else None
+    if old is None:
+        return None
+    return (tr("{file} changed (sha256 {old} → {new})", file=path, old=old[1][:12], new=sha[:12]) if old[0] == path else
+            tr("it now uses {file}, and the accepted one is {old}", file=path, old=old[0])), f"{path}|{sha[:16]}"
+
+
+def _of_update(e: dict, kind: str, who: str, what: str, target: dict, unit: str, change: str, version: str) -> dict:
+    """Un servicio que estaba aceptado y se actualizó: qué cambió y la orden exacta. Uno por versión, pida lo que pida."""
+    from arx.modules import response
+    would, path = bool(e.get("would")), str(e.get("unit_file") or "")
+    key = f"unit_update|{'would' if would else 'denied'}|{e.get('unit') or ''}|{version}"
+    order = tr("if you updated it, accept this version (sudo arx accept {id}) and start it again:  sudo systemctl restart {unit}",
+               id=response.fingerprint({"fp_key": key}), unit=unit)
+    return {"sev": "med" if would else "high", "kind": kind,
+            "detail": tr("{who} did this in {unit}, and Arx will refuse it later: {what} (it is not as it was accepted: {change})",
+                         who=who, unit=unit, what=what, change=change) if would else
+            tr("the kernel refused {who} {what}: {unit} is not as it was accepted: {change}", who=who, what=what, unit=unit,
+               change=change),
+            "why": tr("with self-protection on, only what was accepted, or belongs to a verified package, reads the kernel's memory or "
+                      "loads code into it; {order}", order=order),
+            **({"set": "unit_programs", "item": e["unit_item"]} if e.get("unit_chain") else {"set": "integrity", "item": path}),
+            "target": {**target, "session": "service" if would else "unit", "unit": e.get("unit") or None,
+                       **({"path": path} if path else {}), **({"would": True} if would else {})},
+            "fp_key": key}
+
+
 def _launcher(e: dict) -> str | None:
     """La cuenta desde cuya sesión se lanzó, si se vio."""
     from arx.modules import kexec, selfprotect
@@ -963,6 +1041,8 @@ def finding(e: dict, kind: str, who: str, what: str, target: dict) -> dict:
     """Lo que el núcleo negó a algo que systemd arrancó desde una unidad que Arx no conoce. `what`, detrás de «negó a X»."""
     unit, code, path = str(e.get("unit") or ""), str(e.get("unit_why") or ""), str(e.get("unit_file") or "")
     by, named = _launcher(e), unit or tr("a systemd unit")
+    if update := _updated(e):
+        return _of_update(e, kind, who, what, target, named, *update)
     if e.get("would") or e.get("unit_chain"):
         return _of_chain(e, kind, who, what, target, named)
     detail = tr("the kernel refused {who} {what}: it comes from {unit}, a systemd unit Arx does not know ({why})", who=who,
@@ -999,4 +1079,5 @@ def _of_chain(e: dict, kind: str, who: str, what: str, target: dict, unit: str) 
             **named,
             "target": {**target, "session": "unit" if not would else "service", "unit": e.get("unit") or None,
                        **({"path": path} if path else {}), **({"would": True} if would else {})},
-            "fp_key": f"{kind}|{'would' if would else 'chain'}|{path or code or unit}|{what}|{e.get('exe') or e.get('comm')}"}
+            "fp_key": f"{kind}|{'would' if would else 'chain'}|{path or code or unit}|{what}|{e.get('exe') or e.get('comm')}" +
+                      (f"|{item[-64:]}" if chain and item else "")}

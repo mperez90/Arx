@@ -1358,6 +1358,120 @@ class Notices(unittest.TestCase):
             self.assertEqual((f["sev"], f["kind"], f["target"]), ("info", "self_unit_known", {"unit": "falco.service"}))
             self.assertEqual("volvió a arrancar" in f["detail"], started)
 
+    # ── tras una actualización ──
+    def updated(self, latest=None, accepted=None, **kw):
+        teller = ku.Teller()
+        teller.latest, teller.accepted = latest or {}, accepted or {}
+        with mock.patch.object(ku, "teller", teller):
+            return modguard.findings([{**self.ROW, "action": "kernel_code", "kind": "module", "decision": "denied",
+                                       "unit_why": "unpackaged", **kw}])[0]
+
+    def chain(self, path, sha, **kw):
+        return {"unit_chain": True, "unit_file": path, "unit_item": f"{path} sha256:{sha * 64}", **kw}
+
+    def test_an_updated_program_says_what_changed_and_its_order(self):
+        from arx.modules import response
+        had = {"/opt/agent": "a" * 64}
+        f = self.updated(had, **self.chain("/opt/agent", "b"))
+        self.assertEqual((f["sev"], f["set"], f["item"]), ("high", "unit_programs", "/opt/agent sha256:" + "b" * 64))
+        for word in ("x.service", "/opt/agent", "a" * 12, "b" * 12, "no está como se aceptó"):
+            self.assertIn(word, f["detail"])
+        self.assertIn(f"sudo arx accept {response.fingerprint(f)})", f["why"])
+        self.assertIn("sudo systemctl restart x.service", f["why"])
+
+    def test_once_for_each_version(self):
+        had = {"/opt/agent": "a" * 64}
+        same = [self.updated(had, **self.chain("/opt/agent", "b", exe=exe)) for exe in ("/usr/bin/dd", "/usr/bin/kmod")]
+        same += [kguard_read(self, had, self.chain("/opt/agent", "b"))]
+        self.assertEqual(len({f["fp_key"] for f in same}), 1)                      # pida lo que pida
+        other = self.updated(had, **self.chain("/opt/agent", "c"))
+        self.assertNotEqual(other["fp_key"], same[0]["fp_key"])
+        would = self.updated(had, **self.chain("/opt/agent", "b"), **{"class": "service", "decision": "allowed", "would": True})
+        self.assertEqual((would["sev"], would["target"]["would"]), ("med", True))
+        self.assertNotEqual(would["fp_key"], same[0]["fp_key"])                    # lo que se negará no tapa lo que se niega
+
+    def test_the_folder_of_another_version(self):
+        had = {"/opt/agent-1.2.9/bin/agent": "a" * 64, "/opt/agent-1.2.10/bin/agent": "c" * 64, "/opt/other/bin/agent": "d" * 64}
+        f = self.updated(had, **self.chain("/opt/agent-1.3.0/bin/agent", "b"))
+        self.assertIn("/opt/agent-1.2.10/bin/agent", f["detail"])                  # lo último que se aceptó
+        for path in ("/opt/agent-1.3.0/bin/helper", "/opt/new/bin/agent"):         # eso no lo aceptó nadie: la primera vez
+            first = self.updated(had, **self.chain(path, "b"))
+            self.assertNotIn("se aceptó", first["detail"], path)
+            self.assertIn("|chain|", first["fp_key"])
+
+    def test_an_updated_unit_file(self):
+        from arx.modules import integrity
+        path = self.ROW["unit_file"]
+        with mock.patch.object(integrity, "state", lambda p, g: {"sha": "b" * 64}):
+            f = self.updated(accepted={path: "a" * 64})
+            self.assertEqual((f["set"], f["item"], f["target"]["session"]), ("integrity", path, "unit"))
+            self.assertIn("no está como se aceptó", f["detail"])
+            for accepted in ({}, {path: "b" * 64}):                                # nunca se aceptó, o ya es lo aceptado
+                self.assertIn("no conoce", self.updated(accepted=accepted)["detail"])
+            self.assertIn("no conoce", self.updated(accepted={path: "a" * 64}, unit_why="transient")["detail"])
+
+    def test_the_last_accepted_one(self):
+        teller = ku.Teller()
+        with mock.patch.object(teller, "send"):
+            teller.accept({"sets": {"unit_programs": {f"/opt/a sha256:{'f' * 64}": 1, f"/opt/b sha256:{'1' * 64}": 1,
+                                                      f"/opt/a sha256:{'0' * 64}": 1}}})
+        self.assertEqual(list(teller.latest.items()), [("/opt/b", "1" * 64), ("/opt/a", "0" * 64)])
+
+
+def kguard_read(case, had, row):
+    teller = ku.Teller()
+    teller.latest = had
+    with mock.patch.object(ku, "teller", teller):
+        return kguard.findings([{**case.ROW, **row, "action": "kcover", "hook": "memdev", "reason": "LOCKDOWN_KCORE", "a": 1,
+                                 "b": 0, "denied": True, "locked": True, "unit_why": "unpackaged"}])[0]
+
+
+class OnePlace(unittest.TestCase):
+    """knownunits.origin: lo único que decide si un fichero de un servicio se conoce."""
+
+    def one(self, sums=("s", "m"), asks="/a", why="", accepted=None, coming=None, says=(False, "unpackaged"), fresh=False):
+        self.read, self.asked = 0, []
+
+        def read():
+            self.read += 1
+            return sums
+
+        def packages(paths, fresh=False):
+            self.asked.append((list(paths), fresh))
+            return {p: says for p in paths}
+        with mock.patch.object(ku, "packages", packages):
+            return ku.origin({"k": ku.Piece(("/a", "/real/a"), read, asks, why)}, accepted or {}, coming or {}, fresh)["k"]
+
+    def test_what_is_known(self):
+        for fresh in (False, True):
+            for kw in ({"accepted": {"/a": "s"}}, {"accepted": {"/real/a": {"x", "s"}}}, {"coming": {"/a": "m"}},
+                       {"says": (True, "")}, {"accepted": {"/a": ["s"]}, "says": (None, "pending")}):
+                self.assertEqual(self.one(fresh=fresh, **kw), (True, ""), kw)
+            for kw, want in (({}, (False, "unpackaged")), ({"says": (None, "pending")}, (None, "pending")),
+                             ({"accepted": {"/a": "x"}, "coming": {"/a": "x"}}, (False, "unpackaged")),
+                             ({"sums": ("", ""), "accepted": {"/a": ""}, "coming": {"/a": ""}}, (False, "unpackaged")),
+                             ({"asks": "", "why": "runtime"}, (False, "runtime"))):
+                self.assertEqual(self.one(fresh=fresh, **kw), want, kw)
+
+    def test_what_it_costs(self):
+        self.one(accepted={"/a": "s"})
+        self.assertEqual((self.read, self.asked), (1, []))                         # ya aceptado: no se pregunta a los paquetes
+        self.one(says=(True, ""), fresh=True)
+        self.assertEqual((self.read, self.asked), (0, [(["/a"], True)]))           # de su paquete: no se lee otra vez
+
+    def test_nobody_decides_elsewhere(self):
+        import ast
+        import pathlib
+        src, calls = pathlib.Path(ku.__file__).parent, []
+        for name in ("knownunits.py", "unitprogs.py", "tracehooks.py", "selfprotect.py"):
+            for f in ast.walk(ast.parse((src / name).read_text(encoding="utf-8"))):
+                if isinstance(f, ast.FunctionDef):
+                    calls += [(name, f.name) for c in ast.walk(f) if isinstance(c, ast.Call)
+                              and (getattr(c.func, "id", None) or getattr(c.func, "attr", None)) == "packages"
+                              and (name == "knownunits.py" or getattr(getattr(c.func, "value", None), "id", "") == "knownunits")]
+        # _find_tools solo dice qué programas saben enseñar lo que hay cargado
+        self.assertEqual(set(calls), {("knownunits.py", "origin"), ("knownunits.py", "_find_tools")})
+
 
 if __name__ == "__main__":
     unittest.main()

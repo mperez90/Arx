@@ -111,10 +111,10 @@ def _accepted(of: dict, sets: dict) -> bool:
     from arx.modules import exeid, fusefence, knownunits
     if of["who"].startswith("image:"):
         return of["who"][6:] in knownunits._pairs(sets.get("unit_images"), " ")
-    sums = knownunits._pairs(sets.get("unit_programs"), " sha256:").get(of["exe"])
-    if not sums or not of["who"].startswith("unit:") or (st := fusefence.stat_proc_exe(of["pid"])) is None:
+    if not of["who"].startswith("unit:") or (st := fusefence.stat_proc_exe(of["pid"])) is None:
         return False
-    return exeid._sum(f"/proc/{of['pid']}/exe", st) in sums
+    one = knownunits.Piece((of["exe"],), lambda: (exeid._sum(f"/proc/{of['pid']}/exe", st) or "", ""), why="unpackaged")
+    return knownunits.origin({"": one}, knownunits._pairs(sets.get("unit_programs"), " sha256:"), {})[""][0] is True
 
 
 def _judge(prog: int, name: str, place: str, pids: list[int], pin: str | None, tag: str) -> dict:

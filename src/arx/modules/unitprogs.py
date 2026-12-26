@@ -17,6 +17,7 @@ pasa delante. Lo comprobado se apunta en el núcleo: la próxima vez no deja nud
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import re
@@ -615,10 +616,10 @@ class Programs:
             text = (raw or b"").decode("utf-8", "replace")
             if not (here := {n for n in bad if re.search(rf"(?m)^[ \t]*{re.escape(n)}[ \t]*=", text)}):
                 continue
-            sha, md5 = hashlib.sha256(raw).hexdigest(), hashlib.md5(raw, usedforsecurity=False).hexdigest()
-            if sha not in self.accepted.get(path, ()) and md5 != self.coming.get(path) and \
-                    knownunits.packages([path], fresh=True)[path][0] is not True:
-                return Verdict(False, "env", f"{sorted(here)[0]} ({path})", f"{path} sha256:{sha}")
+            sums = knownunits.sums(raw)
+            if knownunits.origin({path: knownunits.Piece((path,), lambda s=sums: s, path)}, self.accepted, self.coming,
+                                 fresh=True)[path][0] is not True:
+                return Verdict(False, "env", f"{sorted(here)[0]} ({path})", f"{path} sha256:{sums[0]}")
             bad -= here
         return Verdict(False, "env", sorted(bad)[0]) if bad else None
 
@@ -764,18 +765,16 @@ class Programs:
         if box:
             drift = containers.drifted(real, box["upper"])
             return File(True, "", real) if drift is False else File(False, "drift", real)
-        ok, why = knownunits.packages([real], fresh=True)[real]
+        sums = functools.cache(lambda: _digests(fd))
+        ok, why = knownunits.origin({real: knownunits.Piece((real,), sums, real)}, self.accepted, self.coming, fresh=True)[real]
         if ok:
-            return File(True, "", real)
-        sha, md5 = _digests(fd)
-        if sha in self.accepted.get(real, ()) or md5 == self.coming.get(real):
             return File(True, "", real)
         if ok is None:
             self.want.add(real)
             return None
         if not self.heard:                                     # puede estar aceptado: falta que lo diga el guardián
             return None
-        return File(False, why, real, f"{real} sha256:{sha}")
+        return File(False, why, real, f"{real} sha256:{sums()[0]}")
 
     # ── un contenedor ──
     def _box(self, rec: dict, pid: int | None = None) -> dict | Verdict | None:
