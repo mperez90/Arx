@@ -314,7 +314,7 @@ def _program(of: dict, budget: list) -> Is | None:
 def _ask(whose: tuple, file: tuple) -> None:
     """Que se lea ese programa, en su propio hilo: quien pregunta es el que escucha las conexiones, y no espera."""
     with _lock:
-        job = _jobs.setdefault(file, {"whose": {}, "look": _Look(), "sig": None})
+        job = _jobs.setdefault(file, {"whose": {}, "look": _Look(), "sig": None, "as": None})
         job["whose"][whose] = None
         start, _state["reading"] = not _state["reading"], True
     if start:
@@ -370,7 +370,8 @@ def _turn(file: tuple, job: dict) -> bool:
         return True
     try:
         if job["sig"] is None:
-            job["sig"] = statsig.sig(os.fstat(fd))
+            st = os.fstat(fd)
+            job["sig"], job["as"] = statsig.sig(st), (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         until = time.monotonic() + TURN_S
         while True:
             start = time.monotonic()
@@ -380,14 +381,16 @@ def _turn(file: tuple, job: dict) -> bool:
             if end >= until:
                 return False
             time.sleep(min((end - start) * (1 + (job["look"].at >> 28)), 1.0))     # la mitad del tiempo, para los demás; de uno enorme, más
-        same = job["sig"] == statsig.sig(os.fstat(fd))
+        st = os.fstat(fd)
+        same = job["sig"] == statsig.sig(st)
+        still = job["as"] == (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     finally:
         os.close(fd)
     got = job["look"].got
     with _lock:
         if same:
             _read[job["sig"]] = got
-        if got:
+        if got or still:                           # con una fecha futura su firma no vale nunca: para quien lo corre, sí
             _mine.update({whose + file: got for whose in job["whose"]})
         for kept in (_read, _mine):
             while len(kept) > KEPT_MAX:
@@ -601,7 +604,7 @@ def _bad(of: dict, tool: str, own: bool = True) -> str:
         return "name"
     if _boxed(of):
         said = of["who"].lower()
-        return "" if tool in TOOLS and any(n in said for n in (*TOOLS[tool].names, tool)) or _first(of["pid"]) else "box"
+        return "" if not own or tool in TOOLS and any(n in said for n in (*TOOLS[tool].names, tool)) or _first(of["pid"]) else "box"
     if of["who"].startswith("unit:") and of["who"][5:] not in CLOCKS:
         return "" if _main(of) else "service"
     return "account" if _of_a_service(of["uid"]) else ""

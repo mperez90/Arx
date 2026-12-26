@@ -277,6 +277,13 @@ class Scan(unittest.TestCase):
             self.passes()
             self.assertEqual([(f["target"]["pid"], f["sev"]) for f in remoteaccess.findings([])], [(10, "med")])
 
+    def test_a_library_in_a_container_of_another_thing(self):
+        """El programa del contenedor, aunque no sea su primer proceso (`docker run --init`, un guion que lo arranca)."""
+        self.program(13, "image:app", "/app/server", 4, remoteaccess.Is("chisel", False), box=13)
+        self.shipped[13] = False
+        self.passes()
+        self.assertNotIn("high", [f["sev"] for f in remoteaccess.findings([])])
+
     def test_an_address_of_many(self):
         """Por otro nombre de la misma dirección no se sabe a quién llama este."""
         self.program(10, "unit:app.service", "/usr/bin/node", 1)
@@ -390,9 +397,20 @@ class Program(unittest.TestCase):
         self.assertIs(self.ask(2), remoteaccess.LATER)
         remoteaccess.reset()
         self.write(b"\x7fELF" + bytes(100))
+        self.sig = lambda st: (self.write(b"\x7fELF" + bytes(100 + (k := next(n)))), k)
         self.ask()
         remoteaccess._work()
         self.assertIs(self.ask(), remoteaccess.LATER)                      # que no lleve nada no vale si ya es otro
+
+    def test_one_dated_in_the_future(self):
+        """Su firma no vale nunca, pero lo que corre es lo que se leyó: no se lee cada minuto."""
+        n = iter(range(99))
+        self.sig = lambda st: next(n)
+        self.write(b"\x7fELF" + bytes(100))
+        self.ask()
+        remoteaccess._work()
+        self.assertIsNone(self.ask())
+        self.assertEqual((len(self.opened), len(remoteaccess._jobs)), (1, 0))
 
     def test_one_that_cannot_be_read(self):
         with mock.patch.object(remoteaccess._Look, "step", side_effect=OSError):

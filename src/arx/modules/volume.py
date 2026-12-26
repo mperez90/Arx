@@ -23,6 +23,7 @@ sitio nuevo suena una vez, y al aceptarla se acepta ese tamaño. Es medio, sin a
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import struct
@@ -45,6 +46,7 @@ ADMIN_MIN = 10 * GB           # el suelo de la sesión de quien administra
 UNNAMED, ALL = "ip", "*"
 HOST_MIN = 100 << 20          # el suelo de un nombre nuevo en un dominio que es de muchos
 HOSTS_EACH = 32               # los nombres que se siguen de cada actor en cada uno de esos dominios
+AWAY_MAX = 2048               # y los ya conocidos que no caben ahí, que se guardan aparte por si vuelven
 SIBLINGS = 3
 NOTED = ("tunnel", "box")     # los actores que no son una cuenta: lo suyo se aprende desde que se empezó a contar
 TAG = "arx-volume-1"
@@ -404,6 +406,26 @@ def anew(e: dict, total: int, now: float) -> bool:
     return True
 
 
+def _away(pair: str) -> str:
+    return hashlib.blake2b(pair.encode("utf-8", "surrogateescape"), digest_size=8).hexdigest()
+
+
+def _set_aside(away: dict, pair: str, e: dict) -> None:
+    """Lo que ya se le conocía a un nombre que deja su sitio a otro. Su día, en tramos de seis horas: guardarlo otra vez no
+    lo hace durar más."""
+    h: dict[str, int] = {}
+    for k, n in e.get("h", {}).items():
+        k = str(int(k) // 6 * 6)
+        h[k] = h.get(k, 0) + int(n)
+    away[_away(pair)] = {**{k: v for k, v in e.items() if k not in ("seen", "over", "ip")}, "h": h}
+
+
+def _near(e: dict, now: float) -> tuple:
+    """Lo cerca que está un nombre de lo que haría hablar de él, y su día más alto."""
+    top = int(e.get("max") or 0)
+    return day(e, now) / max(HOST_MIN, FACTOR * top), top
+
+
 def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
     """Lo acumulado desde el último juicio, al cuaderno por (quién, destino) y por (quién, todo). {par: quién es}."""
     from arx.modules import beacon, egress, egressbook, tlswire
@@ -414,7 +436,7 @@ def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
     who_of: dict[tuple, tuple] = {}
     hour, who_is, top = str(int(now // 3600)), {}, {}
     with egressbook._lock:
-        table = egressbook.part("days")
+        table, away = egressbook.part("days"), egressbook.part("away")
         for (uid, cg, dst), n, host in [*((k, n, "") for k, n in acc.items()),
                                         *(((uid, cg, ip), n, name) for (uid, cg, name), (n, ip) in hosts.items())]:
             if (uid, cg) not in who_of:
@@ -427,7 +449,9 @@ def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
             name = beacon._dest_name(dst)
             dest = name if name != dst else UNNAMED
             for pair in ((f"{who}|{host}",) if host else (f"{who}|{dest}", f"{who}|{ALL}")):
-                e = table.setdefault(pair, {"first": round(now), "h": {}})
+                e = table.get(pair)
+                if e is None:
+                    e = table[pair] = (away.pop(_away(pair), None) if host else None) or {"first": round(now), "h": {}}
                 e["h"][hour] = int(e["h"].get(hour, 0)) + n
                 e["last"] = round(now)
                 if host:
@@ -444,15 +468,20 @@ def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
             who, _, host = pair.rpartition("|")
             if zone := tlswire.zone_of(host):
                 crowd.setdefault((who, zone), []).append(pair)
-        for pairs in crowd.values():      # de cada actor en cada dominio, los que más mandaron
-            pairs.sort(key=lambda p: max(int(table[p].get("max") or 0), sum(table[p].get("h", {}).values())), reverse=True)
+        for pairs in crowd.values():      # de cada actor en cada dominio, los que más cerca están de su umbral
+            pairs.sort(key=lambda p: _near(table[p], now), reverse=True)
             # los que aún no tienen un día juzgado van aparte: con poco todavía, los de siempre no les dejarían sumar
             for some in ([p for p in pairs if table[p].get("max")], [p for p in pairs if not table[p].get("max")]):
                 for pair in some[HOSTS_EACH:]:
-                    table.pop(pair)
+                    e = table.pop(pair)
                     who_is.pop(pair, None)
+                    if e.get("max"):      # conocido: si vuelve, no es nuevo
+                        _set_aside(away, pair, e)
         for pair in [p for p, e in table.items() if p not in who_is and now - float(e.get("last") or 0) > egressbook.USE_KEEP_S]:
             table.pop(pair)
+        for k in [k for k, e in away.items() if now - float(e.get("last") or 0) > egressbook.USE_KEEP_S]:
+            away.pop(k)
+        egressbook._trim(away, AWAY_MAX, lambda e: float(e.get("last") or 0))
         # sin sitio, sale antes lo que nunca mandó bastante para mover su umbral
         egressbook._trim(table, egressbook.DAYS_MAX,
                          lambda e: (int(e.get("max") or 0) * FACTOR >= (HOST_MIN if e.get("host") else DAY_MIN), float(e.get("last") or 0)))

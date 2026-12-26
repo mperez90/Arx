@@ -508,6 +508,40 @@ class ByName(unittest.TestCase):
         found = self.day(12, {**own, (0, 8, "otro-sitio.s3.amazonaws.com"): 3 * GB})
         self.assertIn("otro-sitio.s3.amazonaws.com", " ".join(f["detail"] for f in found))
 
+    def many(self, n):
+        return {(0, 8, f"{chr(97 + i % 26)}{chr(97 + i // 26)}-copias.s3.amazonaws.com"): GB for i in range(n)}
+
+    def test_more_usual_names_than_places_are_still_usual(self):
+        """Los que no caben entran y salen de los que se siguen, y siguen siendo los de siempre: tampoco tras reiniciar."""
+        own = self.many(volume.HOSTS_EACH + 8)
+        for d in range(9):
+            self.assertEqual(self.day(d, own, learning=True), [])
+        for d in range(9, 21):
+            if d == 14:
+                egressbook.save(force=True)
+                egressbook.reset()
+            self.assertEqual(self.day(d, own), [], d)
+        self.assertLessEqual(len(egressbook.part("away")), 9)
+
+    def test_one_of_many_that_sends_much_more_is_said(self):
+        """Repartido por todo el día, y sea cual sea el sitio que le tocó."""
+        own = self.many(volume.HOSTS_EACH + 8)
+        for d in range(9):
+            self.day(d, own, learning=True)
+        names = sorted(name for _uid, _cg, name in own)
+        for d, name in ((12, names[0]), (13, names[-1])):
+            found = self.day(d, {**own, (0, 8, name): 12 * GB})
+            self.assertEqual([name in f["detail"] for f in found], [True], name)
+
+    def test_what_is_set_aside_does_not_last_longer_for_it(self):
+        """Guardar y devolver un nombre muchas veces no alarga su día ni lo hace crecer."""
+        away, e = {}, {"first": 0, "max": GB, "host": 1, "last": 0, "h": {str(480000 + i): 100 for i in range(24)}}
+        for _ in range(5):
+            volume._set_aside(away, "unit:a|b", e)
+            e = away.pop(volume._away("unit:a|b"))
+        self.assertEqual(volume.day(e, 480023 * 3600), 2400)
+        self.assertEqual(volume.day(e, 480048 * 3600), 0)
+
     def test_a_new_name_with_little_is_not(self):
         own = {(0, 8, "copias.s3.amazonaws.com"): 20 * GB}
         self.usual(own)
