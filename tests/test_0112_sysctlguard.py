@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from _bpfvm import CTX, TASK, VM, HashMap  # noqa: E402
 
+from arx import obstime  # noqa: E402
 from arx.modules import bpflsm, doctor, ftguard, gate, procsys, selfprotect, sysctlguard  # noqa: E402
 
 FTRACE, JIT, SYSRQ = b"kernel/ftrace_enabled", b"net/core/bpf_jit_enable", b"kernel/sysrq"
@@ -1056,6 +1057,7 @@ class InTheKeeper(Fake):
         k = self.keeper()
         self.sync(k)
         with mock.patch.object(selfprotect.time, "time", lambda: 5000.0), \
+                mock.patch.object(obstime, "_readings", lambda: (5000.0, 100.0, "arranque")), \
                 mock.patch.object(selfprotect.time, "monotonic_ns", lambda: 7 * 10 ** 9), \
                 mock.patch.object(selfprotect.config, "load_config", dict):
             k._unlock_until(5060.0, 1, "unlock")

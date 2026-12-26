@@ -15,9 +15,9 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import config, notify, totp  # noqa: E402
+from arx import config, notify, obstime, totp  # noqa: E402
 from arx.ai import decisions, fingerprint  # noqa: E402
-from arx.modules import actions, response, telegram  # noqa: E402
+from arx.modules import actions, gate, response, telegram  # noqa: E402
 
 # ahora: lo aprendido se marca también con el reloj observado (obstime), que mide desde el de verdad; con una fecha
 # fija, a los LEARNED_TTL_DAYS de ella todo lo aprendido en la prueba ya estaría caducado
@@ -207,6 +207,9 @@ class TelegramButtons(_State):
         config.save_secrets({"telegram_bot_token": "T", "telegram_totp": self.secret})
         self.cfg = {"notify": {"telegram_chat_id": str(self.CHAT), "telegram_interactive": True}}
         config.save_config(self.cfg)
+        unit = mock.patch.object(gate, "UNIT_PATH", os.path.join(os.environ["ARX_STATE_DIR"], "arx-gate.service"))
+        unit.start()                                        # el Arx instalado en este equipo no cuenta
+        self.addCleanup(unit.stop)
         self.now = 1_800_000_000.0
         self.sent, self.updates = [], []
 
@@ -297,8 +300,10 @@ class TelegramButtons(_State):
         t = actions.issue({"action": "undo", "ref": "fp1", "detail": "d"}, now=self.now)
         self.press(t)
         telegram.poll_once(self.cfg, post=self.post, now=self.now)
-        self.now += telegram.AWAIT_CODE_S + 31
-        with mock.patch.object(response, "undo", lambda ref: (True, "deshecho")) as _u:
+        later, real = telegram.AWAIT_CODE_S + 31, obstime._readings
+        self.now += later
+        with mock.patch.object(response, "undo", lambda ref: (True, "deshecho")) as _u, \
+                mock.patch.object(obstime, "_readings", lambda: (lambda r: (r[0] + later, r[1] + later, r[2]))(real())):
             self.say(self.code())
             telegram.poll_once(self.cfg, post=self.post, now=self.now)
         self.assertNotEqual(self.replies()[-1], "deshecho")

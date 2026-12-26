@@ -476,6 +476,9 @@ class WithoutOpenat2(_Tree):
                 read()
 
     def test_without_the_mount_of_a_descriptor_it_cannot_be_checked(self):
+        p = mock.patch.object(cgroupfs, "mount_points", lambda: None)   # ni por mountinfo (en Linux, el de este equipo)
+        p.start()
+        self.addCleanup(p.stop)
         r = self.root(ids=False)
         self.assertEqual((r.how, r.checkable()), ("path", False))
         self.assertEqual(r.read("system.slice/arx.service/cgroup.procs"), b"10\n")   # se lee, pero sin comprobar
@@ -1185,7 +1188,8 @@ class TheGateAndTheGuardianGoThroughTheRoot(_Tree):
                 read()
         self.assertFalse(selfprotect._cg_exists(covered))
         self.assertEqual(selfprotect._cg_text(os.path.join(self.sl, "arx-gate.service", "cgroup.procs")), "10\n")
-        self.assertEqual(selfprotect._unit_procs("arx.service"), False)
+        with mock.patch.object(selfprotect, "CGROUP", self.sl), mock.patch.object(selfprotect, "LEGACY_CGROUP", self.sl):
+            self.assertEqual(selfprotect._unit_procs("arx.service"), False)
 
     def test_writes_by_the_writable_copy(self):
         self.real()
