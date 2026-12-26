@@ -2423,7 +2423,7 @@ def _verdicts_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -
 
 
 _MD_HEADING = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
-_MD_STRONG = re.compile(r"\*\*(?=\S)([^*\n]*[^*\s])\*\*")
+_MD_STRONG = re.compile(r"(?<![\w/*])\*\*(?=\S)([^*\n]*[^*\s])\*\*(?![\w/*])")   # «/a/**/b» es una ruta, no negrita
 _MD_CODE = re.compile(r"`([^`\n]+)`")
 
 

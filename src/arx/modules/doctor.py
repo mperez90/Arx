@@ -849,7 +849,7 @@ def _net_why(e: Exception) -> str:
     if isinstance(cause, ConnectionRefusedError):
         return tr("connection refused")
     if isinstance(cause, ssl.SSLError):
-        return tr("the secure connection could not be established")
+        return tr("no secure connection was possible")
     return tr("the connection failed")
 
 

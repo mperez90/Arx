@@ -2882,8 +2882,8 @@ ES = {
         'no contesta a tiempo',
     'connection refused':
         'conexión rechazada',
-    'the secure connection could not be established':
-        'no se pudo establecer la conexión segura',
+    'no secure connection was possible':
+        'la conexión segura no llegó a establecerse',
     'the connection failed':
         'la conexión falló',
     'collector answered {code}':
