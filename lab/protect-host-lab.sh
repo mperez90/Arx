@@ -39,7 +39,12 @@ cleanup() {
     rm -f /var/tmp/arxlab-lastwin "/root/lab-totp-$ARX_LAB_ACCT"
     nft delete table inet arx 2>/dev/null; systemctl daemon-reload
     [ ! -d "$TR" ] || { auditctl -D -k arxlab >/dev/null 2>&1; for d in "$TR"/events/syscalls/sys_exit_*/enable; do
-        [ "$(cat "$d")" = 0 ] || echo 0 > "$d"; done; rmdir "$TR"; }
+        [ "$(cat "$d")" = 0 ] || echo 0 > "$d"; done
+        for d in arxl_rename arxl_unlink; do
+            [ ! -d "$TR/events/kprobes/$d" ] || echo 0 > "$TR/events/kprobes/$d/enable"; done
+        rmdir "$TR"
+        for d in arxl_rename arxl_unlink; do
+            [ ! -d "/sys/kernel/tracing/events/kprobes/$d" ] || echo "-:kprobes/$d" >> /sys/kernel/tracing/kprobe_events; done; }
 }
 arx_pids() { cat /sys/fs/cgroup/arx.slice/cgroup.procs /sys/fs/cgroup/arx.slice/*/cgroup.procs 2>/dev/null; }
 left_running() { [ -n "$(arx_pids)" ]; }
@@ -67,6 +72,17 @@ sys.exit(0 if s.ask_gate({'op': 'status'}) else 1)"; }
 check "el gate contesta" wait_for 30 answers
 
 # lo que el núcleo niega a un hilo de Arx, con la operación, el fichero y la hora: si algo de lo que sigue falla, se enseña
+names() {   # nombre, argumentos y las funciones del núcleo que los reciben (la primera que haya)
+    local ev=$1 args=$2 f; shift 2
+    for f; do
+        grep -q " $f\$" /proc/kallsyms || continue
+        echo "p:kprobes/$ev $f $args" >> /sys/kernel/tracing/kprobe_events || continue
+        echo 'comm ~ "arx*" || comm ~ "python3*"' > "$TR/events/kprobes/$ev/filter"
+        echo 1 > "$TR/events/kprobes/$ev/enable"
+        return 0
+    done
+    echo "names: $ev no"
+}
 trace_on() {
     local c d
     mkdir "$TR" || return 1
@@ -75,6 +91,9 @@ trace_on() {
         d="$TR/events/syscalls/sys_exit_$c"
         [ -d "$d" ] && echo 'ret == -1' > "$d/filter" && echo 1 > "$d/enable"
     done
+    # y con qué ficheros: lo que el núcleo recibe en cada cambio de nombre y cada borrado de Arx (`names`)
+    names arxl_rename 'from=+0(+0($arg2)):string to=+0(+0($arg4)):string' do_renameat2 filename_renameat2
+    names arxl_unlink 'name=+0(+0($arg2)):string' do_unlinkat filename_unlinkat
     auditctl -a always,exit -F arch=b64 -S unlink,unlinkat,rmdir,rename,renameat,renameat2,truncate,ftruncate,link,linkat,open,openat \
         -F exit=-EPERM -k arxlab
 }
@@ -83,7 +102,11 @@ trace_show() {
     # los de Arx por su nombre y por su proceso: los hilos sin nombre propio salen como «python3»
     local pids
     pids=$(pgrep -d '|' -f 'arx (run|gate|protect|relay)|/usr/bin/arx')
-    grep -v '^#' "$TR/trace" | grep -iE "arx|-(${pids:-0}) " | tail -60
+    # (los de un gate que ya no está, también). De cada negativa, lo que el mismo hilo pidió justo antes
+    grep -v '^#' "$TR/trace" | grep -iE "arx|python3-|-(${pids:-0}) " | awk '
+        { t = $0; sub(/ +\[.*/, "", t) }
+        / arxl_/ { last[t] = $0; next }
+        { if (t in last) { print last[t]; delete last[t] } print }' | cut -c1-300 | tail -80
     ausearch -k arxlab -i 2>/dev/null | grep -E 'type=(SYSCALL|PATH)' | grep -v 'type=CONFIG' | cut -c1-330 | tail -60
     apy "import json, time
 from arx import config
