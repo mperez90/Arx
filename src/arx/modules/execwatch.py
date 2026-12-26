@@ -29,7 +29,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import born, cnsilence, collect, depinstall, kexec, newimage, piprun, privwatch, procring, procsig, sessexec, statsig, vitals, weblog
+from arx.modules import born, cnsilence, collect, depinstall, kexec, kubenode, newimage, piprun, privwatch, procring, procsig, sessexec, statsig, vitals, weblog
 from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
@@ -160,6 +160,7 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
         exe = os.readlink(f"{proc_root}/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
         return None
+    kubenode.note_exec(pid, exe)   # 0.1.3: en un nodo de Kubernetes, quién era ese pid
     upper, image = containers.layers(pid, box)
     volume = None
     if not containers.drifted(exe, upper):

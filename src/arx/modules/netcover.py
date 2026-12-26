@@ -606,6 +606,8 @@ def start(wake=None) -> str:
     web = _quiet(webrce.start, False)   # los scripts que escribe el servidor web (fanotify)
     from arx.modules import weblog   # 0.1.2 · lim-red (L2-3): quién escribe de verdad el registro de acceso
     _quiet(weblog.start, False)
+    from arx.modules import kubenode   # 0.1.3 (B56): quién abre el token de servicio de cada pod
+    _quiet(kubenode.start, False)
     parts = [name for name, on in (("IMDS", got["imds"]), ("DNS", got["dns"]), (tr("beacons"), got["beacon"]),
                                    (tr("web writes"), web)) if on]
     return tr("on ({parts})", parts=", ".join(parts)) if parts else tr("not available here")
@@ -986,6 +988,11 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     out += found
     for key, items in (learned or {}).items():
         _quiet(lambda key=key, items=items: _learn(key, items), None)
+    from arx.modules import kubenode   # 0.1.3 (B56): un nodo de Kubernetes
+    found, learned = _quiet(lambda: kubenode.sweep(base, sets, fresh, now), ([], {}))
+    out += found
+    for key, items in learned.items():
+        _quiet(lambda key=key, items=items: _learn(key, items), None)
     # H10 · la web
     out += _quiet(lambda: webrce.sweep(learning, sets, now), [])
     from arx.modules import webinproc, webpages
@@ -998,7 +1005,8 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
 
 
 def status() -> dict:
-    from arx.modules import beacon, dnstunnel, imds
+    from arx.modules import beacon, dnstunnel, imds, kubenode
     return {**{k: v for k, v in _state.items() if k != "wake"}, "imds_stats": imds.status(),
             "dns_stats": dnstunnel.status(), "beacon_stats": beacon.status(),
+            "kube_stats": kubenode.status(),
             "flow_stats": _quiet(lambda: __import__("arx.modules.flowwatch", fromlist=["status"]).status(), {})}

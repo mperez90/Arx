@@ -141,6 +141,7 @@ _BEHAVIOR_SETS = ("outbound_sweepers", "ssh_out", "ssh_lateral", "ssh_tunnels", 
                   "imds_access", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
                   "root_unexplained", "remote_agents", "cpu_heavy", "bulk_writers", "sensor_busy",
                   "egress_lasting", "egress_volume", "net_tunnels", "raw_sockets", "box_addresses", "ca_roots", "local_network", "dep_installs", "image_repos",
+                  "kube_token_readers", "kube_clients", "kube_changes", "kube_posture",
                   "data_gathering",
                   "learned_odd", "gate_habit",
                   "web_page_modified", "web_memory_code")

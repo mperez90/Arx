@@ -228,6 +228,7 @@ _ENTRIES = (
     StateFile("kcover-fcaps.json", "selfprotect"),
     StateFile("kcover.json", "kcover"),
     StateFile("kshield-runtimes.json", "selfprotect"),
+    StateFile("kube-audit.json", "kubenode"),
     StateFile("landlock.json", "landlock", lock="landlock"),
     StateFile("learn-auto.json", "baseline", run_overlay=True),
     StateFile("license.json", "license"),
