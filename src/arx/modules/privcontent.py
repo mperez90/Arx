@@ -378,10 +378,12 @@ def _unchanged(fd: int, st: os.stat_result) -> bool:
     return (now.st_size, now.st_mtime_ns, now.st_ctime_ns) == (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def compare(fd: int, st: os.stat_result, sha: str, limit: int = MAX_BYTES, tick=None) -> tuple[str, str | None]:
+def compare(fd: int, st: os.stat_result, sha: str, limit: int = MAX_BYTES, tick=None,
+            differs=None) -> tuple[str, str | None]:
     """El contenido de ahora de un fichero abierto (`st`, su versión comprobada) contra su resumen. («ok», él); («clean»,
     el que tenía): era otro, y fuera de la caché ya es el comprobado; («memory», el que tiene): sigue siendo otro;
-    («other», None): es otra versión del fichero, o no se puede leer."""
+    («other», None): es otra versión del fichero, o no se puede leer. `differs()`: se sabe que es otro, y falta mirar el
+    disco."""
     got = digest(fd, limit=limit, tick=tick)
     if got is None:
         return "other", None
@@ -389,6 +391,8 @@ def compare(fd: int, st: os.stat_result, sha: str, limit: int = MAX_BYTES, tick=
         return "ok", sha
     if not _unchanged(fd, st):
         return "other", None   # lo reescribieron mientras se leía, o en el servidor
+    if differs is not None:
+        differs()
     if not droppable(fd, st, sha, tick):
         return "memory", got["sha256"]   # el disco falla: puede ser la única copia, y se queda donde está
     evict(fd, st.st_size)

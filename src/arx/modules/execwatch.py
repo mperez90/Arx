@@ -272,7 +272,8 @@ def _observe(what: int, pid: int, code: int | None = None) -> None:
     milisegundos. Un fallo aquí no para el bucle."""
     try:
         if what == PROC_EVENT_EXEC:
-            procring.observe_exec(pid)
+            if not privwatch.has_reader():   # con lector propio lo alimenta él, sin esperar detrás de cada exec
+                procring.observe_exec(pid)
             kexec.observe_exec(pid)   # 0.1.2 (H7, H8): `touch -d`, `systemctl stop` en ráfaga (un readlink por exec)
             ransomware.observe_exec(pid)   # qué git borró en un almacén, aunque ya haya acabado
             weblog.observe_exec(pid)  # rev-caza-012d (W1): quién abre un registro web y sale en ms (una recarga)
@@ -282,7 +283,8 @@ def _observe(what: int, pid: int, code: int | None = None) -> None:
             newimage.quietly_observe(pid, comm)       # 0.1.3: a client of a container runtime (a set lookup)
             collect.observe_exec(pid, comm=comm)      # 0.1.3: a tool that packs, dumps or copies data
         elif what == PROC_EVENT_EXIT:
-            procring.observe_exit(pid)
+            if not privwatch.has_reader():
+                procring.observe_exit(pid)
             weblog.observe_exit(pid)
             ransomware.observe_exit(pid)
             sessexec.observe_exit(pid, code)   # 0.1.3 (F2): when a run of a session tool ended, and how
@@ -1472,7 +1474,8 @@ def _catch_up(since: float, root: str, enforce, seen: dict) -> int:
         st = _stat(pid)
         if st and st[1] >= (since - 1.0) * born.CLK_TCK:
             live.append((st[1], pid))
-    procring.lost()   # lo que se daba por vivo ya no se prueba: su salida pudo no contarse
+    if not privwatch.has_reader():
+        procring.lost()   # lo que se daba por vivo ya no se prueba: su salida pudo no contarse
     born.lost()
     _judge([pid for _start, pid in sorted(live)], root, enforce, seen)
     return len(live)
@@ -1524,12 +1527,14 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
             if e.errno in _ENOBUFS:   # el kernel tiró eventos; se cuenta y se sigue
                 ear.heard()
                 _state["lost"] += 1
-                procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
+                if not privwatch.has_reader():
+                    procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
                 born.lost()
                 continue
             fails += 1
             _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
-            procring.lost()   # lo que no se leyó tampoco se vio salir
+            if not privwatch.has_reader():
+                procring.lost()   # lo que no se leyó tampoco se vio salir
             born.lost()
             weblog.execs_lost()
             if not privwatch.has_reader():
@@ -1555,6 +1560,7 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
         # si privwatch no tiene su propio lector (lo normal: no espera detrás de los exec)
         if not privwatch.has_reader():
             privwatch.feed(data, enforce)
+            procring.feed(data, births_only=True)
         codes = parse_exit_codes(data) if sessexec.tracking() else {}
         for what, pid, ts in parse_all(data):
             code = codes.get(pid)

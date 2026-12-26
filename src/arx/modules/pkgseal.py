@@ -1345,6 +1345,10 @@ def update(record=None, now: float | None = None, download: bool = True, status_
             pkgs[key] = _another_build(s, rec, md5d, cfd, now, _bad_item(key, rec) in accepted)
             todo.insert(0, key)
     removed = {k: pkgs.pop(k) for k in [k for k in pkgs if k not in inst]}
+    if quit_ := packages({"pkgs": removed}):   # lo que se supo de ellos: su purga puede llegar mucho después
+        left = {k: r for k, r in (store.get("left") or {}).items() if k not in quit_}
+        left.update({k: {"ver": r.get("ver"), "signed": _came_signed(r)} for k, r in quit_.items()})
+        store["left"] = dict(list(left.items())[-MAX_LEFT:])
     scr_now = _scripts_step(pkgs, inst, todo, removed, status_path) if _backend() == "dpkg" else {}
     _deb_scripts.clear()
     # 3) verificar (lo cambiado primero, luego lo sensible)
@@ -2190,6 +2194,31 @@ def manifest_ok(pkg: str, md5sums_path: str | None = None) -> bool | None:
 
 
 FIRST_SEAL_MIN = 20   # el primer sello anota de golpe todo el sistema, con la misma hora
+
+
+MAX_LEFT = 512        # paquetes quitados de los que se recuerda de dónde venían
+
+
+def _came_signed(rec: dict) -> bool | None:
+    """¿Vino ese paquete de un repositorio firmado, sin nada en contra? None si aún no se había comprobado."""
+    if rec.get("bad") or rec.get("scr_bad") or rec.get("changed"):
+        return False
+    if rec.get("lvl") in ("signed", "launchpad"):
+        return True
+    if rec.get("lvl") in ("tofu", "local") and rec.get("first") and not rec.get("txn") and not rec.get("prev"):
+        return True   # ya estaba así al sellar este host (from_the_start)
+    return None if rec.get("lvl") == "pending" else False
+
+
+def was_signed(name: str, ver: str) -> bool | None:
+    """Lo mismo, de un paquete que se acaba de quitar (o se está quitando) en esa versión. None: no se sabe."""
+    store = load()
+    if bound(store) == "tampered":
+        return False
+    said = [r.get("signed") for k, r in (store.get("left") or {}).items()
+            if k.split(":", 1)[0] == name and r.get("ver") == ver and k not in (store.get("pkgs") or {})]
+    said += [_came_signed(r) for k, r in packages(store).items() if k.split(":", 1)[0] == name and r.get("ver") == ver]
+    return None if not said or None in said and False not in said else all(said)
 
 
 def _first_sealed(pkgs: dict) -> int | None:

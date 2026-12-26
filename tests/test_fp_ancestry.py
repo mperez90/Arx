@@ -329,6 +329,86 @@ class DescendantsAndTreeShape(AncestryBase):
             self.dpkg_runs_the_postinst(script=f"/var/lib/dpkg/info/sudo.{kind}")
             self.assertIsNotNone(self.ring.ancestry(CHOWN_PID, SCRIPT_PID, T0 + 0.3), kind)
 
+    # ── lo que cuentan los avisos de nacimiento, aunque el proceso ya no esté cuando se leen ──
+    def told(self, *events, **kw):
+        """Los avisos del conector, con el instante del kernel (CLOCK_MONOTONIC) que da cada hora."""
+        import struct
+        import time
+        shift = time.time() - time.monotonic()
+        data = b""
+        for what, at, *ids in events:
+            body = struct.pack("=IIIIHH", 1, 1, 0, 0, 40, 0) + struct.pack("=IIQ", what, 0, int((at - shift) * 1e9))
+            body += struct.pack("=IIIIII", *(ids + [0] * 6)[:6])
+            data += struct.pack("=IHHII", 16 + len(body), 3, 0, 0, 0) + body
+        self.ring.feed(data, **kw)
+
+    def script_told_now(self):
+        import time
+        now = time.time()
+        self.dpkg_runs_the_postinst()
+        self.ring.clear()
+        self.told((self.ring.EXEC, now, SCRIPT_PID, SCRIPT_PID))
+        return now
+
+    def test_a_helper_gone_before_it_is_read_is_known_by_its_birth(self):
+        now = self.script_told_now()
+        fork, leave = self.ring.FORK, self.ring.EXIT
+        self.told((fork, now + 1, SCRIPT_PID, SCRIPT_PID, 500001, 500001),       # adduser: /proc ya no lo tiene
+                  (self.ring.EXEC, now + 1.01, 500001, 500001),
+                  (fork, now + 1.1, 500001, 500001, 500002, 500002),             # usermod
+                  (leave, now + 1.2, 500002, 500002), (leave, now + 1.3, 500001, 500001))
+        self.assertEqual(self.ring.ancestry(500002, 500001, now + 1.15)["package"], "sudo")
+        # la hora es la del kernel, no la de la lectura: muerto el ayudante, su número no prueba nada
+        self.assertIsNone(self.ring.ancestry(500003, 500001, now + 1.31))
+
+    def test_births_outside_the_script_are_not_recorded(self):
+        now = self.script_told_now()
+        fork = self.ring.FORK
+        self.told((fork, now + 1, 600001, 600001, 600002, 600002),               # de quien no es del árbol
+                  (fork, now + 1, SCRIPT_PID, SCRIPT_PID, 600003, SCRIPT_PID))   # un hilo del script
+        self.assertEqual(len(self.ring._ring), 1)
+        self.told((self.ring.EXIT, now + 2, SCRIPT_PID, SCRIPT_PID),
+                  (fork, now + 3, SCRIPT_PID, SCRIPT_PID, 600004, 600004))       # el número, ya de otro
+        self.assertIsNone(self.ring.ancestry(600005, 600004, now + 3.1))
+
+    def test_a_number_born_again_elsewhere_is_no_longer_of_the_script(self):
+        now = self.script_told_now()
+        fork = self.ring.FORK
+        self.told((fork, now + 1, SCRIPT_PID, SCRIPT_PID, 500001, 500001))
+        self.told((fork, now + 5, 600001, 600001, 500001, 500001))
+        self.assertIsNotNone(self.ring.ancestry(500002, 500001, now + 2))
+        self.assertIsNone(self.ring.ancestry(500002, 500001, now + 5.1))
+
+    def test_who_feeds_the_ring(self):
+        """Con lector propio de privwatch, él; sin él, el hilo de los exec. Nunca los dos."""
+        from arx.modules import execwatch, privwatch
+        for reader in (True, False):
+            with mock.patch.object(privwatch, "has_reader", return_value=reader), \
+                    mock.patch.object(self.ring, "observe_exec") as ran, mock.patch.object(self.ring, "observe_exit") as left:
+                execwatch._observe(execwatch.PROC_EVENT_EXEC, 424242)
+                execwatch._observe(execwatch.PROC_EVENT_EXIT, 424242)
+            self.assertEqual((ran.called, left.called), (not reader, not reader))
+
+        class Sock:
+            turns = iter((b"uno", OSError(105, "ENOBUFS")))
+
+            def settimeout(self, t):
+                pass
+
+            def recv(self, n):
+                got = next(self.turns)
+                if isinstance(got, OSError):
+                    raise got
+                return got
+        import errno
+        seen, stop = [], iter((False, False, True))
+        with mock.patch.object(errno, "ENOBUFS", 105), mock.patch.object(privwatch, "feed"), \
+                mock.patch.object(privwatch, "lost"), mock.patch.dict(privwatch._state), \
+                mock.patch.object(self.ring, "feed", lambda data: seen.append(data)), \
+                mock.patch.object(self.ring, "lost", lambda now=None: seen.append("lost")):
+            privwatch._read_loop(Sock(), None, stop=stop.__next__)
+        self.assertEqual(seen, [b"uno", "lost"])
+
     def test_the_ring_forgets_what_is_old_and_is_bounded(self):
         self.dpkg_runs_the_postinst()
         later = self.t_script + self.ring.TTL_S + 1
