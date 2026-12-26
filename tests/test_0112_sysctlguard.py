@@ -910,7 +910,7 @@ class TheSet(Fake):
                 pass
 
             def find(self, kind, name):
-                return None if name in self.gone else 1
+                return None if name in (*self.gone, bpflsm.SETATTR_HOOK) else 1
 
             def member(self, struct_, field):
                 return None if field in self.gone else 8

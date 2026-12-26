@@ -29,7 +29,8 @@ from test_0112_pinroot import VM, _step  # noqa: E402
 
 OFF = {"group_leader": 400, "start": 500, "tgid": 84, "pid": 80, "real_parent": 600, "i_ino": 64, "i_sb": 40,
        "s_dev": 16, "d_name": 32, "qstr_name": 8}
-MAPS = {"who": 3, "lead": 9, "gone": 10, "left": 12, "roots": 13, "store": 14, "tx": 15, "manifest": 16, "allow": 17}
+MAPS = {"who": 3, "lead": 9, "gone": 10, "left": 12, "roots": 13, "store": 14, "tx": 15, "manifest": 16, "allow": 17,
+        "code": 19}
 KEYS = {n: bpflsm.SEC_MAP_SPECS[n][0] for n in MAPS}
 SEC = 1_000_000_000
 
@@ -388,7 +389,8 @@ class WhatTheGateWritesForTheTrees(_Maps, unittest.TestCase):
         self.assertFalse(g.set_roots([]))
         self.assertFalse(g.leave_mark())
         self.assertFalse(g.window_until(5))
-        self.assertFalse(g.tx_put(1, 2))
+        self.assertFalse(g.set_tx([(1, 2)]))
+        self.assertFalse(g.set_code({}))
         self.assertFalse(g.allow_once(1, 2, 3, 4, "x", 5))
         self.assertEqual(g.allow_expire(10), 0)
         self.assertFalse(g.set_store({}))
@@ -449,10 +451,11 @@ class WhatTheGateWritesForTheTrees(_Maps, unittest.TestCase):
 
     def test_the_transaction(self):
         g = self.guard()
-        g.tx_put(5000, 111)
+        g.set_tx([(5000, 111)])
         self.assertEqual(list(self.store[g.fds["tx"]]), [bpflsm.who_key(5000, 0, 111)])
-        g.tx_drop(5000, 111)
-        g.tx_drop(5000, 111)
+        g.set_tx([(6000, 222)])
+        self.assertEqual(list(self.store[g.fds["tx"]]), [bpflsm.who_key(6000, 0, 222)], "solo la de ahora")
+        g.set_tx([])
         self.assertEqual(self.store[g.fds["tx"]], {})
 
     def test_what_moves_to_another_set(self):
@@ -460,7 +463,8 @@ class WhatTheGateWritesForTheTrees(_Maps, unittest.TestCase):
         old.set_roots([(1, 2, bpflsm.TREE_ROOT)])
         old.set_manifest([(1, 2, "a")])
         old.set_store({("secrets.json", False): 1})
-        old.tx_put(5, 6)
+        old.set_tx([(5, 6)])
+        old.set_code({bpflsm.file_key(1, 2, 3): bpflsm.CODE_OWN})
         old.allow_once(1, 2, 3, 4, "x", 99)
         old.window_until(500)
         old.leave_mark(True)
@@ -469,7 +473,7 @@ class WhatTheGateWritesForTheTrees(_Maps, unittest.TestCase):
         real = bpflsm.map_update
         with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: (order.append(fd), real(fd, k, v))):
             new.carry_trees(old)
-        for name in ("roots", "manifest", "store", "tx", "allow"):
+        for name in ("roots", "manifest", "store", "code", "tx", "allow"):
             self.assertEqual(self.store[new.fds[name]], self.store[old.fds[name]], name)
         self.assertEqual(self.store[new.fds["left"]], {struct.pack("<I", bpflsm.LEFT_WINDOW): struct.pack("<Q", 500)},
                          "la ventana sí; ni la muerte ni el permiso del de antes")

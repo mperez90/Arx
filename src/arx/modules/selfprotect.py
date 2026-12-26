@@ -645,6 +645,92 @@ def tree_store() -> dict:
     return {(p, True): 1 for p in treeops.STORE_PREFIXES}
 
 
+CODE_EVERY_S = 30.0          # cada cuánto se vuelve a mirar qué ficheros son (los cambia una actualización)
+CODE_SKIP = frozenset({"test", "tests", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "site-packages",
+                       "dist-packages"})     # de la biblioteca de Python, lo que Arx no carga
+
+
+def _code_under(top: str, skip=frozenset(), ends: tuple = ()) -> list[str]:
+    """Los ficheros bajo `top`, sin las carpetas de `skip` y, con `ends`, solo los que acaban así."""
+    from arx import fswalk
+    out = []
+    for at, dirs, files in fswalk.tree(top):
+        dirs[:] = sorted(d for d in dirs if d not in skip)
+        out += [os.path.join(at, f) for f in sorted(files) if not ends or f.endswith(ends)]
+    return out
+
+
+def code_files() -> list[tuple[str, bool]]:
+    """[(ruta, ¿de Arx?)] del código que corre Arx, por orden de importancia: el suyo (su programa, sus unidades y lo que
+    las amplía), el intérprete y lo que este proceso tiene cargado, y el resto de la biblioteca de Python."""
+    from arx.modules import arxprog
+    files, dirs = arxprog.code_paths()
+    own = _code_under("/usr/lib/arx") + ["/usr/bin/arx"] + files[1:]
+    for d in dirs[1:]:
+        own += _code_under(d)
+    for d in ("/etc/systemd/system", "/run/systemd/system", "/etc/systemd/system.control", "/run/systemd/system.control",
+              "/usr/lib/systemd/system"):
+        try:
+            names = sorted(n for n in os.listdir(d) if n.startswith("arx"))
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            own += _code_under(p) if os.path.isdir(p) and not os.path.islink(p) else [p]
+    loaded = files[:1] + [p for _perms, _inode, p in arxprog._code_maps(os.getpid()) or ()]
+    for mod in list(sys.modules.values()):
+        spec = getattr(mod, "__spec__", None)
+        loaded += [p for p in (getattr(mod, "__file__", None), getattr(spec, "cached", None)) if isinstance(p, str)]
+    rest = _code_under(dirs[0], skip=CODE_SKIP, ends=(".py", ".pyc", ".so")) if dirs else []
+    # lo cargado, por su ruta real (un .so versionado se carga por su enlace)
+    return [(p, True) for p in own] + [(os.path.realpath(p), False) for p in loaded] + [(p, False) for p in rest]
+
+
+def tree_code(cache: dict) -> dict:
+    """Lo de `code`: {file_key: CODE_OWN | CODE_ANY} de code_files() (ficheros normales de la cuenta que corre Arx), hasta
+    TREE_MAX_CODE; lo que no quepa se cuenta. `cache` guarda la clave de cada fichero que sigue siendo el mismo, para no
+    abrirlo cada vez."""
+    from arx.modules import bpflsm
+    out: dict = {}
+    seen: dict = {}
+    devs = cache.setdefault("devs", {})
+    before = cache.get("files") or {}
+    left_out = 0
+    for path, own in code_files():
+        if path in seen:
+            continue
+        try:
+            st = os.lstat(path)
+        except (OSError, ValueError):
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            continue
+        same = (st.st_dev, st.st_ino, st.st_ctime_ns)
+        key = before[path][1] if path in before and before[path][0] == same else None
+        if key is None:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if st.st_dev not in devs:
+                    devs[st.st_dev] = bpflsm.kernel_dev_of(fd, st.st_dev)
+                key = bpflsm.file_key(devs[st.st_dev], st.st_ino, bpflsm.file_generation(fd))
+                same = (st.st_dev, st.st_ino, st.st_ctime_ns)
+            finally:
+                os.close(fd)
+        seen[path] = (same, key)
+        if key in out or len(out) < bpflsm.TREE_MAX_CODE:
+            out[key] = out.get(key, 0) | (bpflsm.CODE_OWN if own else bpflsm.CODE_ANY)
+        else:
+            left_out += 1
+    cache["files"] = seen
+    if left_out:
+        vitals.counted("selfprotect.tree_code", OSError(errno.ENOSPC, f"code: {left_out} left out"))
+    return out
+
+
 def _arx_sets(sets) -> list:
     """pinroot (H1, A1): de los conjuntos fijados, los de Arx (_set_shape_why: sus programas, por tag, gancho y mapas).
     Un directorio con mapas sueltos, o con programas que no son los de Arx, no aporta anclas."""
@@ -5087,7 +5173,7 @@ class Keeper:
         por primera vez, sin el permiso con que se fue el gate anterior (left_clear: una caída de este no se toma por
         una salida con permiso). La ventana de una cuenta, en el reloj del núcleo. Las autorizaciones de una sola vez
         ya caducadas, fuera. Y lo último, las raíces (tree_roots), si cambiaron: lo que las raíces encienden ya tiene
-        con qué decidir (lo que se escriba en store, manifest o tx va antes que ellas). Un conjunto sin esos mapas (de
+        con qué decidir (store, la transacción avalada y el código que corre Arx van antes que ellas). Un conjunto sin esos mapas (de
         antes, aún sin subir) no hace nada."""
         sec = self.sec
         fds = getattr(sec, "fds", None) if sec is not None else None
@@ -5115,11 +5201,37 @@ class Keeper:
             sec.allow_expire(time.monotonic_ns())
             if "store" in fds and not put.get("store"):
                 put["store"] = sec.set_store(tree_store())
+            if "tx" in fds:
+                self._sync_tx()
+            if "code" in fds and time.monotonic() >= put.get("code_next", 0.0):
+                code = tree_code(self.__dict__.setdefault("_code_cache", {}))
+                if code != put.get("code") and sec.set_code(code):
+                    put["code"] = code
+                put["code_next"] = time.monotonic() + CODE_EVERY_S
             roots = tree_roots()
             if roots != put.get("roots") and sec.set_roots(roots):
                 put["roots"] = roots
         except (OSError, ValueError) as e:
             vitals.counted("selfprotect.Keeper._tree_sync", e)
+
+    def _sync_tx(self) -> None:
+        """`tx`: el gestor de paquetes de la transacción que avaló un gate (ANCHOR_PKG_TX), mientras sea el mismo proceso.
+        Lo escribe solo si cambia respecto a lo último que este gate puso en este conjunto."""
+        from arx.modules import bpflsm
+        sec = self.sec
+        fds = getattr(sec, "fds", None)
+        if not isinstance(fds, dict) or "tx" not in fds:
+            return
+        live = set()
+        for kind, pid, ticks in (sec.anchors() or {}):
+            if kind == bpflsm.ANCHOR_PKG_TX:
+                st = _stat(pid)
+                if st is not None and st[1] == ticks:
+                    live.add((pid, ticks))
+        last = self.__dict__.get("_tx_put")
+        if last is None or last[0] is not sec or last[1] != live:
+            if sec.set_tx(sorted(live)):
+                self.__dict__["_tx_put"] = (sec, live)
 
     def _sight_check(self) -> None:
         """P3 (rev-pinancla): cada SIGHT_EVERY_S, si lo que hay en /sys/fs/bpf es lo que hay en el núcleo. Un bpffs
@@ -9617,6 +9729,7 @@ class Keeper:
             return
         try:
             put(bpflsm.ANCHOR_PKG_TX, mgr, st[1], _boot_clock(), bytes(32), only=True)
+            self._sync_tx()                    # ya: el gestor sigue en cuanto se le contesta
         except OSError as _err:
             vitals.counted("selfprotect.Keeper._note_package_tx", _err)
 
@@ -16618,7 +16731,7 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("mount cgroup2 again, which changes the options of the whole system") if e.get("sig") == bpflsm.CGOPTS_MARK \
                 else tr("make, in bpffs, something named like the sets that guard those secrets") \
                 if e.get("sig") == 246 \
-                else tr("remove, empty, move or link what is in Arx's own folders or its units") \
+                else tr("remove, empty, move, link or write over Arx's own files, its units or the code it runs") \
                 if e.get("sig") == _tree_mark() \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
             why = tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \

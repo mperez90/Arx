@@ -270,6 +270,10 @@ def and_imm(dst, imm):
     return insn(0x57, dst, 0, 0, imm)
 
 
+def and_reg(dst, src):
+    return insn(0x5F, dst, src)
+
+
 def div_imm(dst, imm):
     return insn(0x37, dst, 0, 0, imm)
 
@@ -614,6 +618,7 @@ TREE_TX_DEPTH = 16                             # la transacción verificada: cur
 TREE_NAME_MAX = 64                             # bytes del nombre en las claves (d_name, con el NUL)
 TREE_NAME_KEY = 16 + TREE_NAME_MAX               # {dir_ino u64, kdev u32, pad u32, name[TREE_NAME_MAX]}
 TREE_MAX_STORE, TREE_MAX_TX, TREE_MAX_MANIFEST, TREE_MAX_ALLOW = 64, 32, 4096, 256
+TREE_MAX_CODE = 4096          # los ficheros con el código que corre Arx (el suyo, Python y sus bibliotecas)
 
 
 def map_create(key_size: int, value_size: int, max_entries: int, name: bytes, kind: int = BPF_MAP_TYPE_HASH,
@@ -1652,12 +1657,13 @@ SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "ren
              # los árboles de Arx (sus programas se añaden con claves tree_<x>); la muerte del gate
              "tree_free": "bpf_lsm_task_free", "tree_unlink": "bpf_lsm_inode_unlink", "tree_rmdir": "bpf_lsm_inode_rmdir",
              "tree_rename": "bpf_lsm_inode_rename", "tree_ptrunc": "bpf_lsm_path_truncate",
-             "tree_ftrunc": "bpf_lsm_file_truncate", "tree_link": "bpf_lsm_inode_link"}
+             "tree_ftrunc": "bpf_lsm_file_truncate", "tree_link": "bpf_lsm_inode_link",
+             "tree_open": "bpf_lsm_file_open", "tree_setattr": "bpf_lsm_inode_setattr"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
 SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
              "l_ioctl32", "l_bpf", "l_prog", "l_rmdir", "l_mkdir", "l_symlink", "l_create", "l_link", "l_renin",
              "l_mount", "l_mvmount", "l_free", "l_tree_free", "l_tree_unlink", "l_tree_rmdir", "l_tree_rename",
-             "l_tree_ptrunc", "l_tree_ftrunc", "l_tree_link")
+             "l_tree_ptrunc", "l_tree_ftrunc", "l_tree_link", "l_tree_open", "l_tree_setattr")
 SEC_SYSCTL = "c_sysctl"     # el programa de sysctl del gate (sysctlguard), fijado en el conjunto: no tiene enlace
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
@@ -1680,7 +1686,8 @@ ROLE_RELAY = 5
 SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32", "bpf", "prog",
                       "rmdir", "mkdir", "symlink", "create", "link", "renin", "mount", "mvmount", "free",
                       "tree_free", "tree_unlink", "tree_rmdir", "tree_rename", "tree_ptrunc",
-                      "tree_ftrunc", "tree_link")   # los de los árboles: opcionales (file_truncate, desde Linux 6.2)
+                      "tree_ftrunc", "tree_link", "tree_open", "tree_setattr")   # los de los árboles (file_truncate,
+                                                                             # desde Linux 6.2)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
@@ -1732,11 +1739,17 @@ def sec_offsets(btf: BTF) -> dict | None:
     extra = {"s_magic": btf.member("super_block", "s_magic"), "d_name": btf.member("dentry", "d_name"),
              "qstr_name": btf.member("qstr", "name"), "p_dentry": btf.member("path", "dentry"),
              "d_parent": btf.member("dentry", "d_parent"), "pid": btf.member("task_struct", "pid"),
-             "real_parent": btf.member("task_struct", "real_parent"), "f_path": btf.member("file", "f_path")}
+             "real_parent": btf.member("task_struct", "real_parent"), "f_path": btf.member("file", "f_path"),
+             "f_mode": btf.member("file", "f_mode"), "ia_valid": btf.member("iattr", "ia_valid")}
+    from arx.modules import kbrake
+    # la posición del dentry en inode_setattr cambia con el núcleo (como en self_offsets); el iattr va detrás
+    params = (kbrake.func_params(btf, SETATTR_HOOK) or []) if out["tree_setattr"] is not None else []
+    extra["setattr_dentry"] = params.index("dentry") if "dentry" in params else None
     trees = tuple(h for h in SEC_HOOKS if h.startswith("tree_") and h != "tree_free")   # los de los árboles (_tree_trusted)
     need = {"s_magic": ROOT_NAME_HOOKS, "d_name": ROOT_NAME_HOOKS + trees, "qstr_name": ROOT_NAME_HOOKS + trees,
             "p_dentry": ROOT_MOUNT_HOOKS + ("tree_ptrunc", "tree_ftrunc"), "d_parent": ROOT_MOUNT_HOOKS + trees,
-            "pid": ("free", "tree_free"), "real_parent": trees, "f_path": ("tree_ftrunc",)}
+            "pid": ("free", "tree_free"), "real_parent": trees, "f_path": ("tree_ftrunc",),
+            "f_mode": ("tree_open",), "ia_valid": ("tree_setattr",), "setattr_dentry": ("tree_setattr",)}
     for k, hooks in need.items():
         if extra[k] is None:
             for h in hooks:
@@ -3189,6 +3202,59 @@ def tree_link_program(off: dict, m: dict) -> bytes:
     return tree_trunc_program(off, m, link=True)
 
 
+# Los bits de iattr.ia_valid que guarda cada fichero de `code` (su valor): el tamaño, siempre; el modo y el dueño, solo en
+# lo de Arx (un gestor de paquetes cambia el modo del fichero que acaba de sustituir, y eso es suyo)
+ATTR_MODE, ATTR_UID, ATTR_GID, ATTR_SIZE = 1, 2, 4, 8
+CODE_ANY = ATTR_SIZE
+CODE_OWN = ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_SIZE
+
+
+def tree_code_program(off: dict, m: dict, setattr: bool = False) -> bytes:
+    """file_open (file) / inode_setattr ([idmap,] dentry, iattr): los ficheros con el código que corre Arx (`code`, por
+    inodo) no se abren para escribir ni se les cambia lo que dice su valor (CODE_ANY, CODE_OWN), salvo quien pasa
+    siempre. Lo que no es una apertura para escribir ni un cambio de esos atributos (leerlos, ejecutarlos) sale lo
+    primero."""
+    if setattr:
+        at = 8 * off["setattr_dentry"]
+        head = [ldx_dw(1, 6, at + 8), ("jeq_imm", 1, 0, "allow"),
+                ldx_w(9, 1, off["ia_valid"]), and_imm(9, CODE_OWN), ("jeq_imm", 9, 0, "allow"),
+                ldx_dw(1, 6, at), ("jeq_imm", 1, 0, "allow"),
+                ldx_dw(7, 1, off["d_inode"])]
+        listed = [ldx_w(1, 0, 0), and_reg(1, 9), ("jeq_imm", 1, 0, "allow")]
+    else:
+        head = [ldx_dw(1, 6, 0), ("jeq_imm", 1, 0, "allow"),
+                ldx_w(2, 1, off["f_mode"]), and_imm(2, FMODE_WRITE_BIT), ("jeq_imm", 2, 0, "allow"),
+                ldx_dw(7, 1, off["f_inode"])]
+        listed = []
+    return assemble([
+        mov_reg(6, 1),
+        *head,
+        ("jeq_imm", 7, 0, "allow"),
+        ldx_dw(1, 7, off["i_ino"]), stx_dw(10, 1, -40),
+        ldx_dw(1, 7, off["i_sb"]), ("jeq_imm", 1, 0, "allow"),
+        ldx_w(1, 1, off["s_dev"]), stx_w(10, 1, -32),
+        ldx_w(1, 7, off["i_generation"]), stx_w(10, 1, -28),
+        ld_map_fd(1, m["code"]), mov_reg(2, 10), add_imm(2, -40), call(HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "listed"),
+        st_w(10, -28, 0),                      # un sistema de ficheros que no da la generación
+        ld_map_fd(1, m["code"]), mov_reg(2, 10), add_imm(2, -40), call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        "listed",
+        *listed,
+        *_tree_gate_down(m, "tree_deny", "allow"),
+        *_tree_trusted(off, m, "allow"),
+        "tree_deny",
+        call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, -16),
+        ldx_dw(8, 7, off["i_ino"]),
+        mov_imm(7, TREE_MARK),
+        *_sec_tail(m["tries"]),
+    ])
+
+
+def tree_setattr_program(off: dict, m: dict) -> bytes:
+    return tree_code_program(off, m, setattr=True)
+
+
 SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("unlink", "l_unlink", sec_pin_program, b"arx_sec_unlink"),
                 ("rename", "l_rename", sec_rename_program, b"arx_sec_rename2"),
@@ -3218,7 +3284,9 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("tree_rename", "l_tree_rename", tree_rename_program, b"arx_tree_rename"),
                 ("tree_ptrunc", "l_tree_ptrunc", tree_trunc_program, b"arx_tree_ptrunc"),
                 ("tree_ftrunc", "l_tree_ftrunc", tree_ftrunc_program, b"arx_tree_ftrunc"),
-                ("tree_link", "l_tree_link", tree_link_program, b"arx_tree_link"))
+                ("tree_link", "l_tree_link", tree_link_program, b"arx_tree_link"),
+                ("tree_open", "l_tree_open", tree_code_program, b"arx_tree_open"),
+                ("tree_setattr", "l_tree_setattr", tree_setattr_program, b"arx_tree_setatt"))
 def old_builds(link: str) -> tuple:
     """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
     los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""
@@ -3705,11 +3773,12 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "roots": (4, TREE_ROOT_SIZE * TREE_MAX_ROOTS, 1, b"arx_sec_roots"), "left": (4, 8, 4, b"arx_sec_left"),
                  "store": (4 + TREE_NAME_MAX // 2, 4, TREE_MAX_STORE, b"arx_sec_store"),
                  "tx": (16, 4, TREE_MAX_TX, b"arx_sec_tx"), "manifest": (TREE_NAME_KEY, 4, TREE_MAX_MANIFEST, b"arx_sec_manif"),
-                 "allow": (16 + TREE_NAME_KEY, 8, TREE_MAX_ALLOW, b"arx_sec_allow")}
+                 "allow": (16 + TREE_NAME_KEY, 8, TREE_MAX_ALLOW, b"arx_sec_allow"),
+                 "code": (16, 4, TREE_MAX_CODE, b"arx_sec_code")}
 # el tipo y los flags de los que no son HASH (las 4-tuplas de arriba se desempaquetan en muchos sitios)
 SEC_MAP_KINDS = {"roots": (BPF_MAP_TYPE_ARRAY, 0), "store": (BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC)}
 SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs", "lead", "progs",
-                   "roots", "store", "tx", "manifest")
+                   "roots", "store", "tx", "manifest", "code")
 # ni para leer a quien no esté registrado (IDS_ANY_FD): `gone` lo escribe un programa (sec_free); `left` (los árboles), el
 # programa de task_free y el gate: con un descriptor, root se daría «se fue con permiso» y abriría los árboles
 SEC_ANY_FD = ("gone", "left")
@@ -3720,7 +3789,7 @@ SEC_ANY_FD = ("gone", "left")
 # sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
 # los de los programas de los árboles de Arx (claves tree_<x>). Si el núcleo no da alguno al crear el conjunto, el
 # conjunto se hace sin ellos y sin esos programas (tree_ready): los árboles nunca dejan sin guardar los secretos de los códigos
-TREE_MAPS = ("roots", "left", "store", "tx", "manifest", "allow")
+TREE_MAPS = ("roots", "left", "store", "tx", "manifest", "allow", "code")
 # Desde SYSCTL_SCHEMA: `knobs`, lo que el gate les dice a estos programas (KNOB_SYSRQ: la base de kernel.sysrq y hasta cuándo
 # vale una ventana, en el CLOCK_MONOTONIC del núcleo), y `judged`, lo que sec_prog_program le contesta. Desde ROOT_SCHEMA
 # (pinroot), `lead` y `gone`. Desde TREE_SCHEMA, los de los árboles de Arx. `progs` (gate-vuelve) no lo usa ningún
@@ -4722,10 +4791,10 @@ class SecretGuard:
 
     def carry_trees(self, other) -> None:
         """Lo que otro conjunto de este gate da a los programas de los árboles (el de antes, al volver a hacerlo o al
-        fijarlo), aquí igual: store, manifest, la transacción, las autorizaciones de una sola vez y la ventana; las raíces,
+        fijarlo), aquí igual: store, manifest, code, la transacción, las autorizaciones de una vez y la ventana; las raíces,
         lo último (lo que encienden ya tiene con qué decidir). Sin los mapas en alguno de los dos, nada."""
         theirs = getattr(other, "fds", None) or {}
-        for name in ("store", "manifest", "tx", "allow"):
+        for name in ("store", "manifest", "code", "tx", "allow"):
             if name in self.fds and name in theirs:
                 ks, vs, n, _k = SEC_MAP_SPECS[name]
                 for k, v in map_items(theirs[name], ks, vs, n).items():
@@ -4794,22 +4863,15 @@ class SecretGuard:
             map_delete(fd, k)
         return True
 
-    def tx_put(self, tgid: int, start: int) -> bool:
-        """La transacción verificada del gestor de paquetes: ese proceso (tgid y comienzo en ticks) y sus descendientes
-        (los programas suben por real_parent hasta TREE_TX_DEPTH)."""
-        fd = self.fds.get("tx")
-        if fd is None:
-            return False
-        map_update(fd, who_key(tgid, 0, start), struct.pack("<I", 1))
-        return True
+    def set_tx(self, procs) -> bool:
+        """La transacción verificada del gestor de paquetes: exactamente esos procesos ((tgid, comienzo en ticks)) y, con
+        ellos, sus descendientes (los programas suben por real_parent hasta TREE_TX_DEPTH)."""
+        return self._set_exactly("tx", {who_key(pid, 0, ticks): struct.pack("<I", 1) for pid, ticks in procs}, TREE_MAX_TX)
 
-    def tx_drop(self, tgid: int, start: int) -> None:
-        fd = self.fds.get("tx")
-        if fd is not None:
-            try:
-                map_delete(fd, who_key(tgid, 0, start))
-            except OSError:
-                pass
+    def set_code(self, entries) -> bool:
+        """`code`: exactamente {file_key: CODE_ANY | CODE_OWN} (tree_code_program). Si no caben, no cambia nada y lanza
+        ENOSPC."""
+        return self._set_exactly("code", {k: struct.pack("<I", int(v)) for k, v in dict(entries).items()}, TREE_MAX_CODE)
 
     @staticmethod
     def allow_key(tgid: int, start: int, dir_ino: int, kdev: int, name: str | bytes) -> bytes:

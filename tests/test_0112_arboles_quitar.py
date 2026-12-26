@@ -43,6 +43,10 @@ def _run_with_and(vm, code, ctx):
             r[dst] &= imm & vm.M64
             pc += 1
             continue
+        if op == 0x5F:
+            r[dst] &= r[src]
+            pc += 1
+            continue
         if op == 0x0F:
             r[dst] = (r[dst] + r[src]) & vm.M64
             pc += 1
@@ -253,7 +257,7 @@ class AnAttemptIsSaidAsItself(unittest.TestCase):
         f = selfprotect.findings([{"at": 1.0, "action": "self_denied", "sig": bpflsm.TREE_MARK, "sender": 4242,
                                    "comm": "rm", "uid": 0, "n": 1}])
         self.assertEqual(f[0]["sev"], "crit")
-        self.assertIn("carpetas propias de Arx", f[0]["detail"])
+        self.assertIn("los ficheros de Arx, sus unidades", f[0]["detail"])
 
 
 class TheProgramInTheSet(unittest.TestCase):

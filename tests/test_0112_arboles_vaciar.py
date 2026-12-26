@@ -115,7 +115,7 @@ class TheProgramsInTheSet(unittest.TestCase):
     def test_without_f_path_in_the_btf_only_ftrunc_goes(self):
         class Btf:
             def find(self, kind, name):
-                return 7
+                return None if name == bpflsm.SETATTR_HOOK else 7
 
             def member(self, s, m):
                 return None if (s, m) == ("file", "f_path") else 8

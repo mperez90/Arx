@@ -12953,8 +12953,8 @@ ES = {
         "pasa cuando el gate arranca antes de poder saber que el conjunto es del gate anterior; si se repite, manda este "
         "informe (arx doctor --json)",
     # 0.1.2 · pinroot
-    "remove, empty, move or link what is in Arx's own folders or its units":
-        "quitar, vaciar, mover o enlazar lo que hay en las carpetas propias de Arx o en sus unidades",
+    "remove, empty, move, link or write over Arx's own files, its units or the code it runs":
+        "quitar, vaciar, mover, enlazar o sobrescribir los ficheros de Arx, sus unidades o el código que corre",
     "only Arx's gate and guardian change them, an account's window or the verified package transaction":
         "solo los cambian el gate y el guardián de Arx, la ventana de una cuenta o la transacción comprobada del paquete",
     "make, in bpffs, something named like the sets that guard those secrets":
