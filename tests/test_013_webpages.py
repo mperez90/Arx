@@ -435,6 +435,23 @@ class Pages(Base):
         self.assertEqual(webpages._state["roots"][self.root]["base"], {})
         self.assertEqual([f["sev"] for f in self.pieces(11, "web")], ["info"])
 
+    def test_a_short_batch_does_not_wait_for_a_long_one(self):
+        long = {f"wp-content/plugins/tienda/{i}.js": "a" for i in range(webpages.READS * 3)}
+        for rel in long:
+            self.write(rel, "a")
+        self.seed()
+        for rel in long:
+            self.change(rel, "b", "web")
+        self.sweep(1)
+        self.change("index.html", PAGE + "<script src='https://cdn.otra-web.net/a.js'></script>", "web")
+        self.assertEqual([f["sev"] for f in self.sweep(webpages.SETTLE_S + 1)], ["high"])
+        self.sweep(webpages.YIELD_S)        # y la larga tampoco espera para siempre
+        first = next(iter(webpages._pending.values()))
+        left = len(first["items"])
+        self.change("index.html", PAGE, "web")
+        self.sweep(webpages.SETTLE_S + 1)
+        self.assertTrue(not first["items"] or left - len(first["items"]) >= webpages.READS)
+
     def test_the_index_of_a_repository(self):
         def row(name, ver, drop=0):
             head = bytes(40) + hashlib.sha1(name, usedforsecurity=False).digest() + (1).to_bytes(2, "big")

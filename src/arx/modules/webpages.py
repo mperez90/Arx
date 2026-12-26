@@ -34,6 +34,7 @@ WIDE_MAX = 2000
 BLANK_S = 7 * 86400          # a root that is empty or cannot be listed for this long is another site
 AWAY_S = 14 * 86400          # a root nobody serves for this long is forgotten
 SETTLE_S, SETTLE_MAX_S = 45.0, 300.0
+YIELD_S = 1800.0             # a batch longer than a sweep lets the short ones go first for this long
 PENDING_MAX, PENDING_EACH = 12000, 4000
 PAGES_ROOT, PAGES_MAX = 8000, 30000
 ORIGINS_MAX = 512
@@ -658,10 +659,10 @@ def _away(its: dict, roots, now: float) -> None:
 
 def _gather(its: dict, budget: list, now: float) -> None:
     """Lee las tandas que ya se asentaron, hasta donde llega el gasto de un barrido."""
-    with _lock:
-        ready = sorted(((b["first"], k) for k, b in _pending.items()
+    with _lock:      # la que no cabe en un barrido cede el paso a las cortas, hasta que ella lleva mucho esperando
+        ready = sorted(((len(b["items"]) > READS and 0 <= now - b["first"] < YIELD_S, b["first"], k) for k, b in _pending.items()
                         if now - b["last"] >= SETTLE_S or now - b["first"] >= SETTLE_MAX_S or now < b["first"]))
-    for _first, k in ready:
+    for _long, _first, k in ready:
         s = its.get(k[0])
         if s is None:
             with _lock:
