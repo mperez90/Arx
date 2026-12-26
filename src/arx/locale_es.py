@@ -13249,6 +13249,10 @@ ES = {
         "el gate de Arx dejó de contestar antes de tomar el cambio: no se cambió nada. Arréglalo y repite la orden:  {cmd}",
     "ℹ Arx's gate was stopped and it is the one that checks the accounts: starting it for this…":
         "ℹ el gate de Arx estaba parado y es quien comprueba las cuentas: se arranca para esto…",
+    "Arx's gate did not take the change, and the file could not be put back as it was ({e}): the gate goes on with what it had. Repeat the command":
+        'el gate de Arx no tomó el cambio y el fichero no se pudo dejar como estaba ({e}): el gate sigue con lo que tenía. Repite la orden',
+    "ℹ Arx's gate, started for this, is still running: repeat the command to go on removing Arx":
+        'ℹ el gate de Arx, arrancado para esto, sigue en marcha: repite la orden para seguir quitando Arx',
     "Arx's gate did not take the change ({why}): nothing was changed":
         "el gate de Arx no tomó el cambio ({why}): no se cambió nada",
     "the accounts file":

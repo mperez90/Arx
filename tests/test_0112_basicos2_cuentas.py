@@ -71,6 +71,32 @@ class ASettingAndItsGate(_Gate):
         self.assertEqual((ok, "no-signer" in msg), (False, True))
         self.assertEqual(config.load_config_disk(), before)
 
+    def test_several_changes_that_harden_in_the_same_process(self):
+        """Arx's shell runs every command in one process: what hardens needs nobody's pass, the first time or the next."""
+        self.start()
+        cur = config.load_config_disk()
+        with accounts.unannounced():
+            config.save_config({**cur, "flood": {"enabled": False}, "autonomy": {"mode": "ask"}, "observe_only": True})
+        for key, value in (("flood.enabled", "true"), ("observe_only", "false"), ("network.share_samples", "off")):
+            ok, msg, _err = self.change(key, value)
+            self.assertTrue(ok, (key, msg))
+
+    def test_when_it_cannot_be_put_back_it_is_said(self):
+        self.start()
+        accounts._see_gate()
+        real, saves = config.save_config, []
+
+        def save(cfg):
+            saves.append(cfg)
+            if len(saves) > 1:
+                raise config.LockTimeout("ocupado")
+            real(cfg)
+        with mock.patch.object(accounts, "announce", lambda *a, **k: {"ok": False, "why": "no-signer"}), \
+                mock.patch.object(accounts, "last_announced", lambda *a, **k: {"ok": False, "why": "no-signer"}), \
+                mock.patch.object(config, "save_config", save):
+            ok, msg, _err = self.change("flood.enabled", "false")
+        self.assertEqual((ok, "ocupado" in msg, len(saves)), (False, True, 2))
+
     def test_what_another_wrote_right_after_is_not_overwritten(self):
         self.start()
         accounts._see_gate()

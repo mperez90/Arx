@@ -469,8 +469,12 @@ def _taken(cur: dict, new: dict) -> tuple[bool, str]:
             return True, ""
     if r is None or (not r.get("ok") and not _only_others_held(r, cur, new)):
         if r is None or r.get("why") != "stale":   # con «stale», lo que hay ya es de otro: no se pisa
-            with accounts.unannounced():   # el fichero de antes, sin anunciarlo: no es un cambio de quien lo pide
-                config.save_config(cur)
+            try:
+                with accounts.unannounced():   # el fichero de antes, sin anunciarlo: no es un cambio de quien lo pide
+                    config.save_config(cur)
+            except config.LockTimeout as e:
+                return False, tr("Arx's gate did not take the change, and the file could not be put back as it was ({e}): "
+                                 "the gate goes on with what it had. Repeat the command", e=e)
         if r is None:
             return False, tr("Arx's gate stopped answering before taking the change: nothing was changed. Fix it and "
                              "repeat the command:  {cmd}", cmd=accounts.gate_fix())
@@ -481,10 +485,12 @@ def _taken(cur: dict, new: dict) -> tuple[bool, str]:
 def _only_others_held(reply: dict, cur: dict, new: dict) -> bool:
     """¿Tomó el gate lo de esta orden y dejó fuera solo otras claves (lo del disco que nadie avaló, que el aviso de
     accounts._tell_held ya dijo)? Entonces lo de la orden vale y el fichero se queda como está: nada se lleva por
-    delante lo que había."""
+    delante lo que había. Lo que solo endurece no necesita el pase de nadie: que no lo haya no lo deja fuera."""
     from arx.modules import selfprotect
-    held = set(map(str, reply.get("held") or []))
-    return reply.get("why") == "grant" and bool(held) and not held & set(selfprotect.config_suspicious(cur, new))
+    if reply.get("why") != "grant":
+        return False
+    held, mine = set(map(str, reply.get("held") or [])), set(selfprotect.config_suspicious(cur, new))
+    return not mine or (bool(held) and not held & mine)
 
 
 def tree_budget(path: str, raw: str, by: str = "cli", word_ok=None) -> tuple[bool, str]:

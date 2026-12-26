@@ -977,6 +977,8 @@ def git_indexes(objects: str) -> list[int]:
     where, fds = objects + "/pack", []
     try:
         names = [] if fusefence.risky(where) else sorted(n for n in os.listdir(where) if n.endswith(".idx"))
+        if len(names) > GIT_PACKS_MAX:   # los últimos escritos: lo que se borra ahora acaba de entrar en uno
+            names.sort(key=lambda n: -os.lstat(f"{where}/{n}").st_mtime)
     except OSError:
         names = []
     for n in names[:GIT_PACKS_MAX]:
@@ -1509,16 +1511,15 @@ class Watch:
         gestor de paquetes no contesta) cuenta como cualquier borrado."""
         cache = self.__dict__.setdefault("_git_dirs", collections.OrderedDict())
         objects = cache.get(key)
-        path = self.dir_path(key) or ""
         if objects is None:
-            objects = cache[key] = git_objects(path)
+            objects = cache[key] = git_objects(self.dir_path(key) or "")
             while len(cache) > DELETE_PATHS_MAX * 4:
                 cache.popitem(last=False)
         if not objects:
             return False
         info = self._who_is(pid, proc)
         if not info.get("exe"):
-            return self._git_spare(objects, path, os.fsdecode(name or b""), packs)
+            return self._git_spare(objects, self.dir_path(key) or "", os.fsdecode(name or b""), packs)
         if "_git" not in info:
             info["_git"] = self._packaged_git(pid, info["exe"])
         return info["_git"]
