@@ -74,8 +74,9 @@ def register(sub) -> None:
                                          "with none, the channel only reads and hardens)"))
     ch.add_argument("channel", choices=list(accounts.CHANNELS))
     ch.add_argument("name", nargs="?", help=tr("the account; without it, shows the current one"))
-    ch.add_argument("--person", metavar="ID", help=tr("Telegram only: the Telegram user id of one person, who then "
-                                                       "gives orders from a group with this account of their own"))
+    ch.add_argument("--person", metavar="ID", help=tr("one person: for telegram, their Telegram user id (orders from a "
+                                                       "group); for console, the name of their passkey on the console "
+                                                       "(arx console person add)"))
     ch.add_argument("--remove", action="store_true", help=tr("undo the link"))
 
 
@@ -283,7 +284,13 @@ def run(args: argparse.Namespace) -> int:
             print(tr("No Arx accounts yet: create the superadmin first (sudo arx account init <name>)."))
             return 1
         channel = args.channel
-        if getattr(args, "person", None):
+        if getattr(args, "person", None) and args.channel == "console":   # 0.1.3 (F5): a person of the console
+            channel = f"console:{args.person}"
+            if not accounts.CONSOLE_PERSON.fullmatch(channel):
+                print(tr("--person for console is the name given with  arx console person add  (2-32: lowercase, digits, "
+                         ". - _)"))
+                return 1
+        elif getattr(args, "person", None):
             channel = f"telegram:{args.person}"
             if args.channel != "telegram" or not accounts.TG_PERSON.fullmatch(channel):
                 print(tr("--person is a Telegram user id (only digits), and only for telegram"))

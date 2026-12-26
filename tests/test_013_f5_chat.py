@@ -28,7 +28,8 @@ class ForChat(unittest.TestCase):
         self.assertIn("‹llave›", t)
 
     def test_what_is_not_an_address_stays(self):
-        for keep in ("de 10:30 a 10:52:07 UTC", "nivel Alto · miembro de sudo", "tcp 4444 all", "a/b"):
+        for keep in ("de 10:30 a 10:52:07 UTC", "nivel Alto · miembro de sudo", "tcp 4444 all", "a/b",
+                     "con  /contener bob <código>", "/revertir aprobar ab12cd"):
             self.assertEqual(redact.for_chat(keep), keep)
 
 
@@ -181,6 +182,35 @@ class TheButtons(unittest.TestCase):
             self.assertFalse(actions.execute("tok", "telegram:sec")[0])         # it needs the code
             self.assertEqual(actions.execute("tok", "telegram:sec", code_ok=True), (True, "HECHO"))
         self.assertEqual(f.call_args[0], ("ab12cd34", "abc123", "telegram:sec"))
+
+
+class TheOperatorInTheChat(unittest.TestCase):
+    WS = [{"id": "ab12cd34", "account": "ana", "until": 1_800_000_600, "reason": "impresora de /etc/cups",
+           "closed_by": None}, {"id": "ffff0000", "account": "luis", "until": 1_800_000_600, "reason": "x"}]
+
+    def _say(self, text, perm_no=None):
+        from arx import accounts
+        with mock.patch.object(telegram, "_may", side_effect=lambda p: "No." if p == perm_no else None), \
+                mock.patch.object(accounts, "channel_account", return_value="ana"), \
+                mock.patch.object(selfprotect, "ask_gate", side_effect=lambda req, **kw: {"windows": self.WS}
+                                  if req["op"] == "work_list" else {"ok": True}) as g:
+            return telegram.handle_text(text, {}, 1_800_000_000.0), g
+
+    def test_ones_own_windows_and_how_to_open_one(self):
+        out, _g = self._say("/operador")
+        self.assertIn("ab12cd34 · abierta hasta", out)
+        self.assertNotIn("ffff0000", out)
+        self.assertNotIn("/etc/cups", out)
+        self.assertIn("sudo arx window open", out)
+
+    def test_closing_only_ones_own(self):
+        out, g = self._say("/operador cerrar ab12cd34")
+        self.assertIn("ab12cd34 cerrada", out)
+        self.assertEqual(g.call_args_list[-1][0][0]["op"], "work_close")
+        out, g = self._say("/operador cerrar ffff0000")
+        self.assertIn("no es tuya", out)
+        self.assertNotIn("work_close", [c[0][0]["op"] for c in g.call_args_list])
+        self.assertEqual(self._say("/operador cerrar ab12cd34", perm_no="window")[0], "No.")
 
 
 class TheReportAfterInstalling(unittest.TestCase):

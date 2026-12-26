@@ -762,6 +762,25 @@ def chat_windows(now: float | None = None) -> str:
     return "\n".join(lines)
 
 
+def chat_mine(account: str | None, now: float | None = None) -> str:
+    """`/operator`: the work windows of the Arx account of whoever writes (open now and of the last day)."""
+    from arx.redact import for_chat
+    now = time.time() if now is None else now
+    if not account:
+        return tr("This chat is not linked to an Arx account: there is no window of yours to see.")
+    ws = [w for w in (_ask({"op": "work_list"}) or {}).get("windows") or [] if w.get("account") == account]
+    lines = [tr("▸ Arx: the work windows of {account}", account=for_chat(account))]
+    for w in ws:
+        state = tr("open until {until} UTC", until=_clock(float(w.get("until") or 0))) \
+            if float(w.get("until") or 0) > now and not w.get("closed_by") else tr("closed, the window")
+        lines.append(for_chat(f"· {w.get('id')} · {state} · {w.get('reason') or ''}"))
+    if not ws:
+        lines.append(tr("  None in the last day."))
+    lines.append(tr("A window is opened from the session it belongs to, on the server, with your code:  sudo arx "
+                    "window open --reason \"…\" --for 2h  ·  close one from here:  /operator close <id>"))
+    return "\n".join(lines)
+
+
 def chat_review(wid: str) -> str:
     """«See the list»: what a window proposes and what was said at once, by kind and numbered as on the server, with
     the witness of that exact list (accepting all of it is a request, confirmed from somewhere else)."""

@@ -4620,7 +4620,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | reputación de IP; decisiones de CrowdSec; reportar solo si lo activas (sección 11.13) |
 | `arx sigma` | `import <fichero\|carpeta>`, `list`, `test <regla> <evento.json>`, `rm <id>` | reglas Sigma importadas: avisan, nunca actúan (sección 11.14) |
 | `arx yara` | `import <fichero\|carpeta>`, `list`, `rm <fichero>` | tus reglas YARA para `arx scan` (sección 11.2) |
-| `arx console` | `init [--ui …]`, `serve [--ui …]`, `pair`, `sessions`, `code --reset`, `actions on\|off`, `status` | la consola web ligera (sección 11.15) |
+| `arx console` | `init [--ui …]`, `serve [--ui …]`, `pair`, `sessions`, `code --reset`, `passkey`, `person add\|list\|remove <nombre>`, `actions on\|off`, `status` | la consola web ligera; cada persona con su propia passkey, que decide con la cuenta de Arx ligada a `console:<nombre>` en cada servidor (sección 11.15) |
 | `arx shell` | | consola interactiva |
 
 **Sin subcomando**, `status` o `list` es lo que se hace por defecto (`arx ai`, `arx gate`, `arx protect`, `arx vulns`,
@@ -4653,6 +4653,8 @@ nuevo. No son para uso manual.
 | `/usuarios` | `/users` | las cuentas por nivel, las que pueden entrar o actuar (sección 5.1.3) |
 | `/usuario <cuenta>` | `/user` | su ficha: el nivel y por qué, las señales, lo que le da ese nivel |
 | `/explicar <cuenta>` | `/explain` | en llano, con una recomendación (con tu IA: `arx users explain`) |
+| `/revertir <cuenta> [<huella> <código>]` | `/revert` | lo que haría revertir lo que hizo; con la huella que enseñó y el código, hace lo marcado (se vuelve a calcular entonces: si cambió, se enseña otra vez). Con revert.double_approval, una segunda persona lo aprueba con `/revertir aprobar <id> <código>` (sección 5.1.6) |
+| `/operador [cerrar <id>]` | `/operator [close <id>]` | tus propias ventanas de trabajo; una ventana se abre desde su sesión en el servidor (sección 7.12) |
 | `/ventana [cerrar <id>]` | `/window [close <id>]` | las ventanas de trabajo abiertas; cerrar una solo endurece (sección 7.12) |
 | `/ayuda` | `/help` | la lista |
 

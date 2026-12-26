@@ -34,6 +34,8 @@ LOCKOUT_S = 900
 MAX_MUTE_H = 72
 HELP = (N_("Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n"
            "/users · /user <account> · /explain <account> · /window [close <id>]\n"
+           "/revert <account>: what reverting what it did would do · /revert <account> <fingerprint> <code>: do it\n"
+           "/operator: your work windows · /operator close <id>\n"
            "/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\n"
            "With your 6-digit code:\n/authorize <id> <code>\n"
            "/unlock <account> <code>\n/accept <id> <code>\n"
@@ -50,7 +52,8 @@ _ALIASES = {"/ayuda": "/help", "/estado": "/status", "/hallazgos": "/findings", 
             "/informe": "/report", "/callar": "/mute", "/autorizar": "/authorize", "/desbloquear": "/unlock",
             "/aceptar": "/accept", "/modo": "/mode", "/pausa": "/pause", "/pausar": "/pause", "/reanudar": "/resume",
             "/confirmar": "/confirm", "/contener": "/contain", "/acciones": "/actions",
-            "/usuarios": "/users", "/usuario": "/user", "/explicar": "/explain", "/ventana": "/window"}
+            "/usuarios": "/users", "/usuario": "/user", "/explicar": "/explain", "/ventana": "/window",
+            "/revertir": "/revert", "/operador": "/operator"}
 _MODES = {"observe": False, "protect": True, "observar": False, "proteger": True}
 
 
@@ -615,6 +618,26 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         return _pendientes()
     if cmd == "/report":
         return _informe()
+    if cmd == "/revert":   # 0.1.3 (F5): the marked of the plan, confirmed by its fingerprint and the code
+        from arx.modules import revert
+        if args[:1] and args[0] in ("approve", "aprobar"):
+            if len(args) != 3:
+                return tr("Usage: /revert approve <id> <code>")
+            problem = _check_code(args[2], now, "decide")
+            if problem:
+                return problem
+            response.record({"kind": "telegram_command", "detail": f"/revert approve {redact.printable(args[1])}",
+                             "by": _by()})
+            return revert.chat_approve(args[1], _by(), cfg)[1]
+        if len(args) == 1 or (len(args) == 2 and args[1].isdigit() and len(args[1]) <= 3):
+            return revert.chat_plan(args[0], int(args[1]) if len(args) == 2 else 1, cfg)
+        if len(args) != 3:
+            return tr("Usage: /revert <account> [<fingerprint> <code>]")
+        problem = _check_code(args[2], now, "decide")
+        if problem:
+            return problem
+        response.record({"kind": "telegram_command", "detail": f"/revert {redact.printable(args[0])}", "by": _by()})
+        return revert.chat_apply(args[0], args[1], _by(), cfg)[1]
     if cmd == "/users":   # 0.1.3 (F5): the accounts, by level, never a path or an address
         from arx.modules import users
         return users.chat_users()
@@ -623,6 +646,23 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         if len(args) != 1:
             return tr("Usage: {cmd} <account>", cmd=typed)
         return users.chat_user(args[0]) if cmd == "/user" else users.chat_explain(args[0])
+    if cmd == "/operator":   # 0.1.3 (decision 7): one's own work windows; opening one is from its session
+        from arx import accounts
+        from arx.modules import selfprotect, workwin
+        me = accounts.channel_account(_chan())
+        if not args:
+            return workwin.chat_mine(me)
+        if args[0] not in ("close", "cerrar") or len(args) != 2:
+            return workwin.chat_mine(me)
+        if (no := _may("window")):
+            return no
+        mine = {w.get("id") for w in (selfprotect.ask_gate({"op": "work_list"}) or {}).get("windows") or []
+                if w.get("account") == me}
+        if args[1] not in mine:
+            return tr("That work window is not yours: whoever looks after security closes it with  /window close <id>")
+        r = selfprotect.ask_gate({"op": "work_close", "id": args[1], "by": _by()}) or {}
+        return tr("✓ Work window {id} closed. Its summary goes to whoever looks after security.", id=args[1]) \
+            if r.get("ok") else tr("That work window was already closed.")
     if cmd == "/window":   # the work windows; closing one only hardens
         from arx.modules import selfprotect, workwin
         if not args:

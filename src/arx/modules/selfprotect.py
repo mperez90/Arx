@@ -7505,9 +7505,9 @@ class Keeper:
             return said
         if said in accounts.CHANNELS:
             return said if is_service_now(pid) else accounts.UNKNOWN
-        if accounts.TG_PERSON.fullmatch(said):
-            # una persona de Telegram: como Telegram, solo del guardián; y solo si ese id está ligado a esa cuenta en la
-            # foto del gate (lo liga un administrador con «configure»)
+        if accounts.TG_PERSON.fullmatch(said) or accounts.CONSOLE_PERSON.fullmatch(said):
+            # una persona de Telegram (o de la consola, 0.1.3): como Telegram, solo del guardián; y solo si ese id está
+            # ligado a esa cuenta en la foto del gate (lo liga un administrador con «configure»)
             bound = (((getattr(self, "accts", None) or {}).get("doc") or {}).get("channels") or {}).get(said)
             return said if bound == str(req.get("account") or "")[:32] and is_service_now(pid) else accounts.UNKNOWN
         if said not in self._remote_channels(str(req.get("account") or "")[:32]):

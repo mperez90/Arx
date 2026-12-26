@@ -50,6 +50,13 @@ def register(sub) -> None:
     pk.add_argument("--list", action="store_true", help=tr("the passkeys enrolled"))
     pk.add_argument("--remove", type=int, default=None, metavar="N", help=tr("remove the passkey number N"))
     s.add_parser("password", help=tr("set the console key: with the 6-digit code, the other way into the screen"))
+    pp = s.add_parser("person", help=tr("the persons of the console: each one with a passkey of their own"))
+    pps = pp.add_subparsers(dest="person_cmd")
+    ppa = pps.add_parser("add", help=tr("a one-time code for that person to add their passkey from their browser"))
+    ppa.add_argument("name")
+    pps.add_parser("list", help=tr("the persons and their passkeys"))
+    ppr = pps.add_parser("remove", help=tr("their passkeys and their sessions go"))
+    ppr.add_argument("name")
     pa = s.add_parser("actions", help=tr("on a protected server: accept actions from a console (with your word)"))
     pa.add_argument("state", choices=("on", "off"))
     pa.add_argument("--url", default=None, help=tr("which console (if this server has more than one)"))
@@ -59,7 +66,8 @@ def register(sub) -> None:
 def run(args: argparse.Namespace) -> int:
     cmd = getattr(args, "console_cmd", None) or "status"
     return {"init": _init, "serve": _serve, "pair": _pair, "sessions": _sessions, "code": _code,
-            "passkey": _passkey, "password": _password, "actions": _actions, "status": _status}[cmd](args)
+            "passkey": _passkey, "password": _password, "actions": _actions, "status": _status,
+            "person": _person}[cmd](args)
 
 
 # ── el host de la consola ────────────────────────────────────────────────────
@@ -195,6 +203,38 @@ def _sessions(args) -> int:
                                       a=time.strftime("%Y-%m-%d %H:%M", time.localtime(r["created"])),
                                       b=time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last"])),
                                       ua=printable(r.get("agent") or "")[:60]))
+    return 0
+
+
+def _person(args) -> int:
+    """0.1.3 (F5): a person of the console signs in with their own passkey (and its PIN, fingerprint or face): what they
+    do there goes with their name, and each server decides it with the Arx account linked to «console:<name>»."""
+    from arx.console.auth import PERSON_RE
+    a = _auth()
+    sub = getattr(args, "person_cmd", None) or "list"
+    if sub == "list":
+        ps = a.persons()
+        if not ps:
+            print(tr("No person yet:  arx console person add <name>"))
+        for p in ps:
+            n = sum(1 for k in a.passkeys() if k.get("person") == p)
+            print(tr("  {p}: {n} passkey(s) · on each server:  sudo arx account channel console <account> --person {p}",
+                     p=p, n=n))
+        return 0
+    if not PERSON_RE.fullmatch(args.name or ""):
+        print(tr("A person's name is 2-32 characters: lowercase, digits, . - _ (it starts with a letter)."))
+        return 1
+    if sub == "remove":
+        n = a.remove_person(args.name)
+        print(tr("✓ {p}: {n} passkey(s) and their sessions removed.", p=args.name, n=n) if n
+              else tr("{p} has no passkey here.", p=args.name))
+        return 0 if n else 1
+    code = a.enroll_code(person=args.name)
+    print(tr("For {p}: open the console screen in the browser BY NAME, choose «Add a passkey» and type this code. It "
+             "works once, for 15 minutes:", p=args.name))
+    print(f"\n    {code}\n")
+    print(tr("The passkey must ask for their PIN, fingerprint or face (user verification): that is its second factor. "
+             "Then, on each server:  sudo arx account channel console <their account> --person {p}", p=args.name))
     return 0
 
 

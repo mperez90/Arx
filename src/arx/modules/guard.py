@@ -1725,6 +1725,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += uid0 or []
     from arx.modules import users   # 0.1.3 (F1, §9-5): cada cuenta nueva y cada cambio de nivel (con las rutas del servidor)
     findings += _quietly(lambda: users.account_findings(base=base), [])
+    findings += _quietly(users.suspicious_findings, [])   # 0.1.3 (F5): signals that do not fit, once per set
     from arx.modules import actionlog   # 0.1.3 (F2): what each account did, attributed and chained
     with sec("sweep.actions"):
         findings += _quietly(lambda: actionlog.collect(cfg), [])

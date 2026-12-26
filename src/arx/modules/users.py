@@ -3274,10 +3274,75 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
         k["recalc"] = {"at": _iso(now), "why": why, "cost_s": cost, "accounts": len(accounts), "watched": len(keys)}
         config.write_json(_known_path(), k)
     from arx.modules import recon
+    # 0.1.3 (F5): what suspicious_findings looks at, from this same recalculation (no second inventory)
+    _acct["last_accounts"] = [{k: a[k] for k in ("name", "uid", "level", "signals")} for a in accounts]
     _acct.update(sig=sig, paths=keys, watch=watch, full_at=now, cost_s=cost, why=why,
                  sudo_out=ctx.get("sudo_out") if ctx_factory is None else None,
                  scan_seen=recon._suid_cache[0] if recon._suid_cache else None)
     return out
+
+
+SAID_ELSEWHERE = frozenset({"new_account"})   # its own alert says it (account_new, account_new_powerful)
+
+
+def _signals_to_say(a: dict, e: dict) -> list[str] | None:
+    """The signals of the account to say now: those a person did not take as legitimate, when they are not the set
+    said last time (and `e` remembers the set)."""
+    codes = sorted({s["code"] for s in a["signals"]} - set(e.get("signals_ok") or []) - SAID_ELSEWHERE)
+    said, e["signals_said"] = e.get("signals_said"), codes
+    return codes if codes and codes != said else None
+
+
+def suspicious_findings() -> list[dict]:
+    """For the guardian's sweep, after account_findings: each account with signals that do not fit, said once per set
+    of signals (and never those a person took as legitimate). It looks at the accounts of the last recalculation."""
+    accounts = _acct.pop("last_accounts", None)
+    if not accounts:
+        return []
+    out = []
+    with config.locked(KNOWN_LOCK):
+        k = load_known()
+        acc_k = k.get("accounts") if isinstance(k.get("accounts"), dict) else {}
+        for a in accounts:
+            e = acc_k.get(a["name"])
+            if isinstance(e, dict) and e.get("uid") == a["uid"] and (say := _signals_to_say(a, e)):
+                out.append(_suspicious_finding(a, say))
+        if _is_root():
+            config.write_json(_known_path(), k)
+    return out
+
+
+def _suspicious_finding(a: dict, codes: list[str]) -> dict:
+    """An account with signals that do not fit: «contain the account» or «it is legitimate» (with the code)."""
+    texts = [s["text"] for s in a["signals"] if s["code"] in codes][:4]
+    return {"sev": "high", "kind": "account_suspicious",
+            "detail": tr("account {user} ({level}) has what does not fit: {list}", user=a["name"],
+                         level=level_name(a["level"]), list="; ".join(texts)),
+            "why": tr("signals like these are how a stolen or planted account shows: contain it, or say it is "
+                      "legitimate"),
+            "target": {"user": a["name"], "uid": a["uid"], "level": a["level"], "signals": codes},
+            "fp_key": f"account_suspicious|{a['name']}|{a['uid']}|{','.join(codes)}"}
+
+
+def accept_signals(name: str, codes: list[str], by: str) -> tuple[bool, str]:
+    """A person (with decide and their code) says those signals of the account are legitimate: they are not said
+    again, the account is still watched, and the incident log keeps who said it."""
+    from arx.modules import response
+    codes = sorted({str(c) for c in codes if re.fullmatch(r"[a-z0-9_]{1,40}", str(c))})
+    if not _NAME_RE.match(name or "") or not codes:
+        return False, tr("Nothing to accept.")
+    with config.locked(KNOWN_LOCK):
+        k = load_known()
+        e = (k.get("accounts") or {}).get(name)
+        if not isinstance(e, dict):
+            return False, tr("There is no account {name} on this server. See them all with:  /users", name=name)
+        e["signals_ok"] = sorted(set(e.get("signals_ok") or []) | set(codes))
+        config.write_json(_known_path(), k)
+    response.record({"kind": "account_signals_accepted", "sev": "med", "account": name, "signals": codes, "by": by,
+                     "detail": tr("{by} said the signals {list} of {name} are legitimate", by=by, list=", ".join(codes),
+                                  name=name)})
+    return True, tr("✓ The signals {list} of {name} are taken as legitimate: they are not said again (Arx keeps "
+                    "watching the account).", list=", ".join(codes), name=name)
 
 
 def _new_account_finding(a: dict, win: dict, first_seen: str = "") -> dict:

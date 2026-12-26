@@ -57,7 +57,7 @@ const TX = {
     "Las acciones están apagadas en este servidor (arx console actions on, allí)."],
   more: ["Older", "Anteriores"], minSev: ["Minimum severity", "Gravedad mínima"], kind: ["Kind", "Tipo"],
   why: ["Why", "Por qué"], action: ["Response", "Respuesta"], sensors: ["Sensors", "Sensores"],
-  users: ["Accounts", "Usuarios"], windows: ["Work windows", "Ventanas"], contain: ["Contain", "Contener"],
+  person: ["{p}", "{p}"], users: ["Accounts", "Usuarios"], windows: ["Work windows", "Ventanas"], contain: ["Contain", "Contener"],
   work_close: ["Close", "Cerrar"], signals: ["Signals", "Señales"], until: ["Until", "Hasta"],
   reason: ["Reason", "Motivo"], proposed: ["Proposed", "Propuesto"], dangerous: ["Said at once", "Avisado al momento"],
   open: ["open", "abierta"], codeContain: ["Your 6-digit code (containing an account always asks for it)",
@@ -110,9 +110,11 @@ async function api(method, path, body) {
 }
 
 // ── vistas ───────────────────────────────────────────────────────────────────
+let PERSON = null;   // 0.1.3 (F5): who is in, by their passkey (what they do goes with their name)
 function nav(logged) {
   const n = clear(document.getElementById("nav"));
   if (!logged) return;
+  if (PERSON) n.append(el("span", { class: "muted" }, t("person", { p: PERSON })));
   n.append(el("button", { on: { click: () => go("#/") } }, t("fleet")),
            el("button", { on: { click: () => go("#/witness") } }, t("witness")),
            el("button", { on: { click: logout } }, t("logout")));
@@ -460,6 +462,7 @@ async function route() {
       return;
     }
     CSRF = s.data.csrf;
+    PERSON = s.data.person || null;
   }
   nav(true);
   const h = location.hash || "#/";

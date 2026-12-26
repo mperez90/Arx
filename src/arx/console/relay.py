@@ -17,6 +17,7 @@ hay que pintarlo.
 """
 from __future__ import annotations
 
+import contextvars
 import ipaddress
 import json
 import re
@@ -227,12 +228,17 @@ def _remember(url: str, results: list[dict], done_ids: list[str]) -> None:
         config.write_json(_state_path(), d)
 
 
+_CHAN = contextvars.ContextVar("console_channel", default="console")   # 0.1.3 (F5): «console:<persona>» or the console
+_PERSON_RE = re.compile(r"[a-z][a-z0-9_.-]{1,31}")
+
+
 def _check_code(code: str | None, perm: str) -> str | None:
     """Con cuentas (rc14): la cuenta ligada a la consola necesita `perm` y, si se da `code`, es SU código. Sin
-    cuentas: el código del servidor (el de Telegram), solo para lo que lo pide."""
+    cuentas: el código del servidor (el de Telegram), solo para lo que lo pide. 0.1.3 (F5): la de la persona que lo
+    pidió («console:<persona>»), con su código, nunca el de otra."""
     from arx import accounts
     if accounts.exist():
-        why, _name = accounts.channel_check("console", perm, code)
+        why, _name = accounts.channel_check(_CHAN.get(), perm, code)
         return why
     if code is None:
         return None
@@ -244,7 +250,7 @@ def _check_code(code: str | None, perm: str) -> str | None:
 
 def _by() -> str:
     from arx import accounts
-    name = accounts.channel_account("console")
+    name = accounts.channel_account(_CHAN.get())
     return f"console:{name}" if name else "console"
 
 
@@ -321,10 +327,14 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
         if aid in seen or aid in done:
             continue                                    # la misma petición dos veces: una sola ejecución
         done.append(aid)
+        person = str(a.get("person") or "")
+        tok = _CHAN.set(f"console:{person}" if _PERSON_RE.fullmatch(person) else "console")
         try:
             results.append({"id": aid, **_one(url, a, on, cfg)})
         except Exception as e:  # noqa: BLE001 - lo que no se pudo hacer, no se hizo: se dice y se sigue
             results.append({"id": aid, "ok": False, "msg": tr("not done ({name})", name=type(e).__name__)})
+        finally:
+            _CHAN.reset(tok)
     try:
         _remember(url, results, done)
     except OSError:
@@ -386,7 +396,7 @@ def _one(url: str, a: dict, on: bool, cfg: dict | None) -> dict:
                 ref = str(max(1, min(MUTE_MAX_H, int(ref))))
             except ValueError:
                 return {"ok": False, "msg": tr("say for how many hours (1-{n})", n=MUTE_MAX_H)}
-        entry = confirm.request("console", accounts.channel_account("console"), perm, [action, ref],
+        entry = confirm.request("console", accounts.channel_account(_CHAN.get()), perm, [action, ref],
                                 tr("from the console: {a} {r}", a=action, r=ref))
         if entry is None:
             return {"ok": False, "msg": _txt(confirm.not_noted(), 400)}

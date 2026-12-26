@@ -4547,7 +4547,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |
 | `arx sigma` | `import <file\|folder>`, `list`, `test <rule> <event.json>`, `rm <id>` | imported Sigma rules: they warn, never act (section 11.14) |
 | `arx yara` | `import <file\|folder>`, `list`, `rm <file>` | your YARA rules for `arx scan` (section 11.2) |
-| `arx console` | `init [--ui …]`, `serve [--ui …]`, `pair`, `sessions`, `code --reset`, `actions on\|off`, `status` | the light web console (section 11.15) |
+| `arx console` | `init [--ui …]`, `serve [--ui …]`, `pair`, `sessions`, `code --reset`, `passkey`, `person add\|list\|remove <name>`, `actions on\|off`, `status` | the light web console; each person with a passkey of their own, deciding with the Arx account linked to `console:<name>` on each server (section 11.15) |
 | `arx shell` | | interactive console |
 
 **Without a subcommand**, `status` or `list` is the default (`arx ai`, `arx gate`, `arx protect`, `arx vulns`,
@@ -4580,6 +4580,8 @@ manual use.
 | `/users` | `/usuarios` | the accounts by level, those that can log in or act (section 5.1.3) |
 | `/user <account>` | `/usuario` | its card: level and why, signals, what gives it that level |
 | `/explain <account>` | `/explicar` | in plain words, with a recommendation (with your AI: `arx users explain`) |
+| `/revert <account> [<fingerprint> <code>]` | `/revertir` | what reverting what it did would do; with the fingerprint it showed and the code, do the marked (worked out again then: if it changed, it is shown again). With revert.double_approval, a second person approves it with `/revert approve <id> <code>` (section 5.1.6) |
+| `/operator [close <id>]` | `/operador [cerrar <id>]` | your own work windows; a window is opened from its session on the server (section 7.12) |
 | `/window [close <id>]` | `/ventana [cerrar <id>]` | the work windows open now; closing one only hardens (section 7.12) |
 | `/help` | `/ayuda` | the list |
 

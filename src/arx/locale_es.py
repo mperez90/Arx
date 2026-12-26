@@ -7818,8 +7818,8 @@ ES = {
         'se escribió una pausa de mantenimiento en pause.json sin una cuenta de Arx ({by}, hasta las {t} UTC): Arx no hace caso y sigue actuando',
     '🚨 Arx: someone wrote a maintenance pause by hand, without an Arx account. Arx ignores it and keeps acting. A pause is started with  sudo arx pause  (an account with «maintain»).':
         '🚨 Arx: alguien escribió a mano una pausa de mantenimiento, sin una cuenta de Arx. Arx no hace caso y sigue actuando. Una pausa se empieza con  sudo arx pause  (una cuenta con «maintain»).',
-    'Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n/users · /user <account> · /explain <account> · /window [close <id>]\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n/contain <account>: what containing it would do · /contain <account> <code>: do it\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
-        'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/acciones [cuenta]: lo que hizo una cuenta\n/usuarios · /usuario <cuenta> · /explicar <cuenta> · /ventana [cerrar <id>]\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\n/contener <cuenta> — lo que haría contenerla · /contener <cuenta> <código> — hacerlo\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
+    'Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n/users · /user <account> · /explain <account> · /window [close <id>]\n/revert <account>: what reverting what it did would do · /revert <account> <fingerprint> <code>: do it\n/operator: your work windows · /operator close <id>\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n/contain <account>: what containing it would do · /contain <account> <code>: do it\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
+        'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/acciones [cuenta]: lo que hizo una cuenta\n/usuarios · /usuario <cuenta> · /explicar <cuenta> · /ventana [cerrar <id>]\n/revertir <cuenta>: lo que haría revertir lo que hizo · /revertir <cuenta> <huella> <código>: hacerlo\n/operador: tus ventanas de trabajo · /operador cerrar <id>\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\n/contener <cuenta> — lo que haría contenerla · /contener <cuenta> <código> — hacerlo\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
     'a channel acts as a dedicated subadmin account with just the permissions it needs, never as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide':
         'un canal actúa como una cuenta de subadmin dedicada, con los permisos justos, nunca como el superadmin ni un admin (sus códigos no se teclean en un chat). Crea una:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide',
     'This needs root:  sudo arx confirm …':
@@ -13840,4 +13840,96 @@ ES = {
         'de la plantilla de Arx (las {n} explicaciones de la IA de hoy para esta cuenta ya se usaron)',
     '📋 Arx reviewed this server after installing: {sentence} The whole report, on the server:  sudo arx report':
         '📋 Arx revisó este servidor al instalarse: {sentence} El informe entero, en el servidor:  sudo arx report',
+    '--person for console is the name given with  arx console person add  (2-32: lowercase, digits, . - _)':
+        '--person para console es el nombre que se dio con  arx console person add  (2-32: minúsculas, dígitos, . - _)',
+    'For {p}: open the console screen in the browser BY NAME, choose «Add a passkey» and type this code. It works once, for 15 minutes:':
+        'Para {p}: abre la pantalla de la consola en el navegador POR SU NOMBRE, elige «Añadir una passkey» y teclea este código. Vale una vez, durante 15 minutos:',
+    'The passkey must ask for their PIN, fingerprint or face (user verification): that is its second factor. Then, on each server:  sudo arx account channel console <their account> --person {p}':
+        'La passkey tiene que pedir su PIN, su huella o su cara (verificación de usuario): ese es su segundo factor. Después, en cada servidor:  sudo arx account channel console <su cuenta> --person {p}',
+    'the persons of the console: each one with a passkey of their own':
+        'las personas de la consola: cada una con su propia passkey',
+    'a one-time code for that person to add their passkey from their browser':
+        'un código de un solo uso para que esa persona añada su passkey desde su navegador',
+    'the persons and their passkeys':
+        'las personas y sus passkeys',
+    'their passkeys and their sessions go':
+        'se quitan sus passkeys y sus sesiones',
+    "A person's name is 2-32 characters: lowercase, digits, . - _ (it starts with a letter).":
+        'El nombre de una persona tiene de 2 a 32 caracteres: minúsculas, dígitos, . - _ (empieza por una letra).',
+    'No person yet:  arx console person add <name>':
+        'Aún no hay ninguna persona:  arx console person add <nombre>',
+    '  {p}: {n} passkey(s) · on each server:  sudo arx account channel console <account> --person {p}':
+        '  {p}: {n} passkey(s) · en cada servidor:  sudo arx account channel console <cuenta> --person {p}',
+    '✓ {p}: {n} passkey(s) and their sessions removed.':
+        '✓ {p}: quitadas {n} passkey(s) y sus sesiones.',
+    '{p} has no passkey here.':
+        '{p} no tiene ninguna passkey aquí.',
+    'one person: for telegram, their Telegram user id (orders from a group); for console, the name of their passkey on the console (arx console person add)':
+        'una persona: en telegram, su id de usuario de Telegram (órdenes desde un grupo); en console, el nombre de su passkey en la consola (arx console person add)',
+    'Usage: /revert <account> [<fingerprint> <code>]':
+        'Uso: /revertir <cuenta> [<huella> <código>]',
+    'Usage: /revert approve <id> <code>':
+        'Uso: /revertir aprobar <id> <código>',
+    '[x] is reverted with  /revert {name} {fp} <code>  (the plan is worked out again then: if it changed, it is shown again). Choosing and the rest, on the server:  arx users revert {name}':
+        '[x] se revierte con  /revertir {name} {fp} <código>  (el plan se vuelve a calcular entonces: si cambió, se enseña otra vez). Elegir y lo demás, en el servidor:  arx users revert {name}',
+    'The details and how to undo it, on the server:  arx users revert {name} --undo':
+        'El detalle y cómo deshacerlo, en el servidor:  arx users revert {name} --undo',
+    '▸ Arx: reverting what {name} did ({n} step(s); nothing has been changed):':
+        '▸ Arx: revertir lo que hizo {name} ({n} paso(s); no se ha cambiado nada):',
+    'Page {p} of {n}:  /revert {name} {next}':
+        'Página {p} de {n}:  /revertir {name} {next}',
+    'Nothing marked to revert from the chat. Choosing, on the server:  arx users revert {name}':
+        'No hay nada marcado para revertir desde el chat. Elegir, en el servidor:  arx users revert {name}',
+    'Reverted of {name}:':
+        'Revertido de {name}:',
+    'Reverted of {name} (approved by two people):':
+        'Revertido de {name} (aprobado por dos personas):',
+    'Noted: this needs a second person with decide (revert.double_approval). They approve it with  /revert approve {id} <code>  within 30 minutes.':
+        'Apuntado: esto necesita una segunda persona con decide (revert.double_approval). Lo aprueba con  /revertir aprobar {id} <código>  en 30 minutos.',
+    'No revert waiting for approval with id {id}.':
+        'No hay ninguna reversión esperando aprobación con id {id}.',
+    "The second approval is someone else's: the same person cannot give both.":
+        'La segunda aprobación es de otra persona: la misma no puede dar las dos.',
+    'The plan changed since it was shown: nothing was reverted. This is it now:':
+        'El plan cambió desde que se enseñó: no se revirtió nada. Así está ahora:',
+    'contain it, or say it is legitimate (with your code: it is kept in the log)':
+        'contenla, o di que es legítima (con tu código: queda en el registro)',
+    'account {user} ({level}) has what does not fit: {list}':
+        'la cuenta {user} ({level}) tiene lo que no encaja: {list}',
+    'signals like these are how a stolen or planted account shows: contain it, or say it is legitimate':
+        'señales así son como se nota una cuenta robada o plantada: contenla, o di que es legítima',
+    '✓ The signals {list} of {name} are taken as legitimate: they are not said again (Arx keeps watching the account).':
+        '✓ Las señales {list} de {name} se toman como legítimas: no se vuelven a decir (Arx sigue vigilando la cuenta).',
+    'Nothing to accept.':
+        'Nada que aceptar.',
+    '{by} said the signals {list} of {name} are legitimate':
+        '{by} dijo que las señales {list} de {name} son legítimas',
+    '✓ It is legitimate':
+        '✓ Es legítimo',
+    'take the signals of {user} as legitimate':
+        'tomar como legítimas las señales de {user}',
+    '⏳ Keep it longer':
+        '⏳ Guardarlo más tiempo',
+    '📦 Export or mail it':
+        '📦 Exportarlo o mandarlo',
+    'keep the account action log {days} days':
+        'guardar el registro de acciones de las cuentas {days} días',
+    'how to export or mail what reached the retention':
+        'cómo exportar o mandar lo que llegó a la retención',
+    'On the server, with your Arx account:  sudo arx users expired export  (to a file)  ·  sudo arx users expired mail --to <address>  ·  or keep them longer:  sudo arx users retention --days N':
+        'En el servidor, con tu cuenta de Arx:  sudo arx users expired export  (a un fichero)  ·  sudo arx users expired mail --to <dirección>  ·  o guardarlo más tiempo:  sudo arx users retention --days N',
+    'This chat is not linked to an Arx account: there is no window of yours to see.':
+        'Este chat no está ligado a una cuenta de Arx: no hay ninguna ventana tuya que ver.',
+    '▸ Arx: the work windows of {account}':
+        '▸ Arx: las ventanas de trabajo de {account}',
+    'open until {until} UTC':
+        'abierta hasta las {until} UTC',
+    '  None in the last day.':
+        '  Ninguna en el último día.',
+    'A window is opened from the session it belongs to, on the server, with your code:  sudo arx window open --reason "…" --for 2h  ·  close one from here:  /operator close <id>':
+        'Una ventana se abre desde la sesión a la que pertenece, en el servidor, con tu código:  sudo arx window open --reason "…" --for 2h  ·  cerrar una desde aquí:  /operador cerrar <id>',
+    'That work window is not yours: whoever looks after security closes it with  /window close <id>':
+        'Esa ventana de trabajo no es tuya: la cierra quien lleva la seguridad con  /ventana cerrar <id>',
+    'closed, the window':
+        'cerrada',
 }

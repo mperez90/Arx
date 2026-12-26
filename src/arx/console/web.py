@@ -410,6 +410,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             s = self._session()
             # 01-L6: sin sesión no se dice cuánto bloqueo queda (ni que lo hay): solo qué formas de entrar existen
             out = {"logged": bool(s), "csrf": s.get("csrf") if s else None, "methods": self.server.console.auth.methods()}
+            if s and s.get("person"):
+                out["person"] = s["person"]   # 0.1.3 (F5): who is in
             if self.server.console.behind_tls and not self._outside() and self.headers.get("X-Forwarded-For"):
                 out["proxy_host"] = True    # O11: el proxy manda «Host: 127.0.0.1»: las passkeys no funcionarán así
             return self._json(200, out)
@@ -478,7 +480,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if not _AID_RE.fullmatch(aid) or action not in ACTIONS or not relay.valid_ref(action, ref) or \
                     (code and not re.fullmatch(r"[0-9]{6}", code)):
                 return self._json(400, {"error": "bad action"})
-            ok, out = c.w.queue_action(aid, action, ref, code)
+            ok, out = c.w.queue_action(aid, action, ref, code, person=s.get("person"))
             return self._json(200 if ok else 409, {"ok": ok, "queued": out} if ok else {"ok": False, "error": out})
         return self._json(404, {"error": "not found"})
 

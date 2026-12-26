@@ -1197,11 +1197,13 @@ CHANNELS = ("telegram", "console")
 # otros a un subadmin activo (y en la foto del gate). El chat privado sigue siendo «telegram».
 TG_PERSON = re.compile(r"telegram:[1-9][0-9]{0,19}")
 TG_SERVICE_IDS = frozenset({"1087968824", "136817688", "777000"})   # el administrador anónimo, un canal, Telegram
+# 0.1.3 (F5): on the console, each person with their own passkey and their own Arx account: «console:<name>»
+CONSOLE_PERSON = re.compile(r"console:[a-z][a-z0-9_.-]{1,31}")
 
 
 def is_channel(channel: str) -> bool:
     """¿Es un canal que se liga a una cuenta (Telegram, la consola, o una persona de Telegram)?"""
-    return channel in CHANNELS or bool(TG_PERSON.fullmatch(str(channel)))
+    return channel in CHANNELS or bool(TG_PERSON.fullmatch(str(channel))) or bool(CONSOLE_PERSON.fullmatch(str(channel)))
 
 
 def person_channels(doc: dict, name: str) -> set[str]:
@@ -2732,7 +2734,8 @@ def channel_of(said) -> str:
     Telegram «telegram:<id>», la consola o un equipo de `arx remote`); lo demás, UNKNOWN. Quién puede decir cada uno lo
     decide el gate (selfprotect.Keeper._channel)."""
     c = str(said or LOCAL)[:40]
-    return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) or TG_PERSON.fullmatch(c) else UNKNOWN
+    return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) or TG_PERSON.fullmatch(c) \
+        or CONSOLE_PERSON.fullmatch(c) else UNKNOWN
 
 
 def is_telegram(channel: str) -> bool:

@@ -1201,3 +1201,123 @@ def cli(name: str, do_apply: bool = False, items: str | None = None, yes: bool =
         print(("  ✓ " if d["ok"] else "  ⚠ ") + f"{d['id']}: {printable(str(d.get('done') or ''))}")
     print(tr("\n  Undo a step:  arx undo  ·  undo all of it:  arx users revert {name} --undo", name=printable(name)))
     return 0 if all(d["ok"] for d in rep["done"]) else 1
+
+
+# ── 0.1.3 (F5): from the chat ────────────────────────────────────────────────
+# what is marked by default is what the chat may revert; choosing items, what affects other accounts or the system and
+# what could lock you out stay on the server. The plan shown has a fingerprint: when it is confirmed, the plan is
+# worked out again and it is done only if it is the same one; if not, the new one is shown.
+CHAT_PAGE = 12
+APPROVAL_TTL_S = 30 * 60
+
+
+def fingerprint(pl: dict, todo: list[dict]) -> str:
+    body = json.dumps([[i["id"], i.get("seen"), (i.get("undo") or {}).get("op")] for i in todo] + [pl.get("user")],
+                      sort_keys=True, default=str)
+    return hashlib.sha256(body.encode()).hexdigest()[:10]
+
+
+def _chat_todo(pl: dict) -> list[dict]:
+    todo, problems = chosen(pl, None)
+    return [] if problems else todo
+
+
+def chat_plan(name: str, page: int = 1, cfg: dict | None = None, pl: dict | None = None) -> str:
+    """`/revert <account> [page]`: the marked, by page, with the fingerprint to confirm it (never paths or addresses)."""
+    from arx.redact import for_chat
+    pl = pl if pl is not None else plan(name, None, cfg)
+    if pl.get("refusal"):
+        return for_chat(tr("▸ Arx: nothing of {name} is reverted: {why}", name=name, why=pl["refusal"]))
+    todo = _chat_todo(pl)
+    lines = [for_chat(tr("▸ Arx: reverting what {name} did ({n} step(s); nothing has been changed):", name=name,
+                         n=len(pl["items"])))]
+    pages = max(1, -(-len(pl["items"]) // CHAT_PAGE))
+    page = min(max(1, page), pages)
+    for i in pl["items"][(page - 1) * CHAT_PAGE:page * CHAT_PAGE]:
+        mark = "[x]" if i in todo else "[ ]"
+        lines.append(f"{mark} {i['id']} · " + for_chat(i["action"]) + f" ({i['certainty']})")
+    if pages > 1:
+        lines.append(tr("Page {p} of {n}:  /revert {name} {next}", p=page, n=pages, name=for_chat(name),
+                        next=page % pages + 1))
+    if not todo:
+        lines.append(tr("Nothing marked to revert from the chat. Choosing, on the server:  arx users revert {name}",
+                        name=for_chat(name)))
+        return "\n".join(lines)
+    lines.append(tr("[x] is reverted with  /revert {name} {fp} <code>  (the plan is worked out again then: if it "
+                    "changed, it is shown again). Choosing and the rest, on the server:  arx users revert {name}",
+                    name=for_chat(name), fp=fingerprint(pl, todo)))
+    return "\n".join(lines)
+
+
+def _approvals_path():
+    return config.state_dir() / "revert-approvals.json"
+
+
+def _needs_second(todo: list[dict], cfg: dict) -> bool:
+    return bool((cfg.get("revert") or {}).get("double_approval")) and any(
+        (i.get("undo") or {}).get("op") in ("remove", "restore_account") for i in todo)
+
+
+def _chat_done(rep: dict) -> list[str]:
+    """One line per step: what it was and, if it was not done, why (never paths or addresses)."""
+    from arx.redact import for_chat
+    return [("✓ " if d["ok"] else "⚠ ") + f"{d['id']} · " + for_chat(str(d.get("text") or "")) +
+            ("" if d["ok"] or not d.get("done") else ": " + for_chat(str(d["done"]))) for d in rep["done"]]
+
+
+def chat_apply(name: str, fp: str, by: str, cfg: dict | None = None, now: float | None = None) -> tuple[bool, str]:
+    """Revert the marked of `name` if the plan worked out now has the fingerprint `fp` (the one that was shown). With
+    revert.double_approval and a step that removes or restores an account, the first one is noted and another person
+    with decide approves it with  /revert approve <id> <code>."""
+    from arx.redact import for_chat
+    cfg = config.load_config() if cfg is None else cfg
+    now = _now() if now is None else now
+    if cfg.get("observe_only"):
+        return False, tr("Arx is in its test mode (observe_only): it applies nothing.")
+    pl = plan(name, None, cfg)
+    todo = _chat_todo(pl)
+    if pl.get("refusal") or not todo or fingerprint(pl, todo) != fp:
+        return False, tr("The plan changed since it was shown: nothing was reverted. This is it now:") + "\n" + \
+            chat_plan(name, cfg=cfg, pl=pl)
+    if _needs_second(todo, cfg):
+        aid = hashlib.sha256(f"{name}|{fp}|{by}|{now}".encode()).hexdigest()[:6]
+        with config.locked("revert-approvals"):
+            d = config.read_json(_approvals_path(), {}) or {}
+            d = {k: v for k, v in d.items() if isinstance(v, dict) and float(v.get("until") or 0) > now}
+            d[aid] = {"name": name, "fp": fp, "by": by, "until": now + APPROVAL_TTL_S}
+            config.write_json(_approvals_path(), d)
+        return True, for_chat(tr("Noted: this needs a second person with decide (revert.double_approval). They "
+                                 "approve it with  /revert approve {id} <code>  within 30 minutes.", id=aid))
+    rep = apply(pl, todo, by)
+    lines = [for_chat(tr("Reverted of {name}:", name=name))]
+    lines += _chat_done(rep)
+    lines.append(tr("The details and how to undo it, on the server:  arx users revert {name} --undo",
+                    name=for_chat(name)))
+    return all(d["ok"] for d in rep["done"]), "\n".join(lines)
+
+
+def chat_approve(aid: str, by: str, cfg: dict | None = None, now: float | None = None) -> tuple[bool, str]:
+    """The second approval: another person (never the one who asked), and the plan still the one that was shown."""
+    cfg = config.load_config() if cfg is None else cfg
+    if cfg.get("observe_only"):
+        return False, tr("Arx is in its test mode (observe_only): it applies nothing.")
+    now = _now() if now is None else now
+    with config.locked("revert-approvals"):
+        d = config.read_json(_approvals_path(), {}) or {}
+        e = d.get(aid) if isinstance(d, dict) else None
+        if not isinstance(e, dict) or float(e.get("until") or 0) <= now:
+            return False, tr("No revert waiting for approval with id {id}.", id=aid)
+        if e.get("by") == by:
+            return False, tr("The second approval is someone else's: the same person cannot give both.")
+        d.pop(aid, None)
+        config.write_json(_approvals_path(), d)
+    pl = plan(e["name"], None, cfg)
+    todo = _chat_todo(pl)
+    if not todo or fingerprint(pl, todo) != e["fp"]:
+        return False, tr("The plan changed since it was shown: nothing was reverted. This is it now:") + "\n" + \
+            chat_plan(e["name"], cfg=cfg, pl=pl)
+    from arx.redact import for_chat
+    rep = apply(pl, todo, f"{e['by']}+{by}")
+    lines = [for_chat(tr("Reverted of {name} (approved by two people):", name=e["name"]))]
+    lines += _chat_done(rep)
+    return all(x["ok"] for x in rep["done"]), "\n".join(lines)

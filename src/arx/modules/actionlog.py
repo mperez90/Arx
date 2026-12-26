@@ -2747,13 +2747,13 @@ def _rec(entry: dict) -> None:
         vitals.swallowed("actionlog._rec", _err)
 
 
-def _send(text: str, cfg: dict, notify_send=None) -> None:
+def _send(text: str, cfg: dict, notify_send=None, offers: list[dict] | None = None) -> None:
     try:
         if notify_send is not None:
             notify_send(text)
             return
         from arx import notify
-        notify.send(text, cfg)
+        notify.send(text, cfg, actions=offers)
     except Exception as _err:  # noqa: BLE001 - a channel down: the reminder is in the log and in arx status
         from arx.modules import vitals
         vitals.swallowed("actionlog._send", _err)
@@ -2805,7 +2805,12 @@ def retention_tick(cfg: dict | None = None, now: float | None = None, notify_sen
     if own_state:
         _save_state(cst)
     text = reminder_text(stt, now)
-    _send(text, cfg, notify_send)
+    # 0.1.3 (F5): in the chat, keeping it longer (configure, with the code) and how to export or mail it on the server
+    offers = [{"action": "keep_longer", "ref": str(min(RETENTION_MAX, int(stt["days"]) + 30)), "detail": text[:200]}]
+    if stt["expired"]:
+        offers += [{"action": "expired_how", "ref": "export", "detail": text[:200]},
+                   {"action": "expired_how", "ref": "mail", "detail": text[:200]}]
+    _send(text, cfg, notify_send, offers)
     kind = "actions_expired" if stt["expired"] else "actions_retention"
     _rec({"kind": kind, "sev": "info", "detail": text, "fp_key": f"{kind}|{int(now // 86400)}",
           "days": stt["days"], "expired": [k["name"] for k in stt["expired"]][:50]})

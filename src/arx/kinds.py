@@ -350,6 +350,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "account_level_changed": (0, N_("log and alert"), True,
                               N_("more or less power may be the change you made: look at it (arx users explain) and "
                                  "decide")),
+    # 0.1.3 (F5): an account with signals that do not fit: contain it, or a person says it is legitimate
+    "account_suspicious": (0, N_("log and alert"), True,
+                           N_("contain it, or say it is legitimate (with your code: it is kept in the log)")),
     # 0.1.3 (decision 7): the work window of a system operator, said when it opens and summed up when it closes
     "work_window_opened": (0, N_("log and alert"), True,
                            N_("Arx keeps watching as always; if it is not that person, contain the account")),
@@ -444,6 +447,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "actions_gap", "actions_lost", "actions_removed", "actions_retention", "actions_size_warning",
     "adopted_while_maturing", "ai_action", "ai_budget_exhausted", "arx_uninstalled",
     "account_released",   # 0.1.3 (F3): a containment undone
+    "account_signals_accepted",   # 0.1.3 (F5): a person said the signals of an account are legitimate
     "account_revert_undone",   # 0.1.3 (F4): a revert undone
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
