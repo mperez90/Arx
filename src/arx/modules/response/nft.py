@@ -1201,6 +1201,17 @@ def _nft_setup() -> bool:
     return ok
 
 
+def close_open(ip: str, port, uid: int | None = None) -> str | None:
+    """Sin nftables no hay cómo impedir un canal nuevo, pero el abierto se cierra en el núcleo (y se comprueba). None si no
+    había ninguno o si sigue abierto."""
+    from arx.modules import flowwatch
+    if not isinstance(port, int):
+        return None
+    closed, left = flowwatch.cut_peer(ip, port, uid)
+    return tr("open channel to {ip}:{port} closed in the kernel ({n} connection(s)); without nftables, nothing keeps it "
+              "from being opened again", ip=ip, port=port, n=closed) if closed and not left else None
+
+
 def setup_cmds(ruleset: str) -> list[list[str]]:
     """Lo que le falta a esa tabla para ser la de Arx: con un listado vacío, entera (`tablestate` la compara con la que hay)."""
     cmds = [] if "table inet arx" in ruleset else [["nft", "add", "table", "inet", "arx"]]

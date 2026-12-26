@@ -9,6 +9,9 @@ en el barrido el puerto sigue abierto, lo trata el camino de siempre; si ya cerr
 
 W4 (0.1.0): también UDP (sockets sin conectar, el «escuchar» de UDP). Los de clientes (DNS, NTP) usan puertos
 efímeros y quedan fuera con la misma regla que la línea base; el cliente DHCP (68, 546) también.
+0.1.3: con los programas de `origin`, el núcleo cuenta quién pone cada socket a la escucha y quién lo tiene ahora: el
+dueño sale de una pasada por el núcleo y no de recorrer /proc/*/fd, se dice quién lo abrió si ya lo tiene otro, y consta
+también el que abre y cierra entre dos vueltas.
 Sin sock_diag (núcleo sin el módulo), el vigía no arranca y todo sigue como antes; `status()` lo dice.
 """
 from __future__ import annotations
@@ -97,8 +100,34 @@ def item(host: str, port: int) -> str:
     return f"tcp {port} {recon._classify_exposure(local)}"
 
 
+def _process(pid: int) -> dict:
+    """Lo que se apunta del dueño de un socket: su programa, su cgroup y su contenedor."""
+    info = {"pid": int(pid), "exe": _link(f"{PROC_ROOT}/{pid}/exe") or "?"}
+    try:
+        with open(f"{PROC_ROOT}/{pid}/cgroup", encoding="utf-8", newline="\n") as f:
+            info["cgroup"] = f.read(512).strip().rsplit("::", 1)[-1][:200]
+    except OSError:
+        pass
+    from arx.modules import containers, exeid
+    box = containers.of_pid(int(pid))
+    if box:
+        info["container"] = box
+    elif exeid.another(int(pid), info["exe"], PROC_ROOT):
+        info["other"] = True    # lo que corre no es el fichero que hay en esa ruta: lo que se sepa de ella no vale
+    return info
+
+
 def _owner(inode: int) -> dict:
-    """El proceso que tiene ese socket, buscado en /proc/*/fd (acotado). Se busca solo para lo nuevo y desconocido."""
+    """El proceso que tiene ese socket: lo dice el núcleo de una pasada (origin) o, donde no se pueda, se busca en
+    /proc/*/fd (acotado). Se busca solo para lo nuevo y desconocido."""
+    from arx.modules import origin
+    held = origin.owners([inode])
+    if held is not None:
+        for who in held.get(inode, ()):
+            info = _process(who["pid"])
+            if _born(who["pid"]) == who["start"]:   # leído todo del mismo proceso, no de otro que heredó su pid
+                return info
+        return {}
     target = f"socket:[{inode}]"
     try:
         pids = [n for n in os.listdir(PROC_ROOT) if n.isdigit()][:FD_SCAN_MAX]
@@ -111,18 +140,14 @@ def _owner(inode: int) -> dict:
                     continue
         except OSError:
             continue
-        info = {"pid": int(pid), "exe": _link(f"{PROC_ROOT}/{pid}/exe") or "?"}
-        try:
-            with open(f"{PROC_ROOT}/{pid}/cgroup", encoding="utf-8", newline="\n") as f:
-                info["cgroup"] = f.read(512).strip().rsplit("::", 1)[-1][:200]
-        except OSError:
-            pass
-        from arx.modules import containers
-        box = containers.of_pid(int(pid))
-        if box:
-            info["container"] = box
-        return info
+        return _process(int(pid))
     return {}
+
+
+def _born(pid: int) -> int | None:
+    from arx.modules import execwatch
+    st = execwatch._stat(pid)
+    return st[1] if st else None
 
 
 def _own_probe(inode: int, uid: int) -> bool:
@@ -147,10 +172,52 @@ def _bind_owner(proto: str, port: int) -> dict | None:
     return owner if isinstance(owner, dict) and isinstance(owner.get("pid"), int) else None
 
 
+def _opened(rec: dict | None) -> dict | None:
+    """Lo que consta de quien puso un socket a la escucha (bindtrace.LISTENS), con su programa y su unidad."""
+    if not rec:
+        return None
+    from arx.modules import bindtrace, egress, origin
+    out = bindtrace.describe(rec)
+    out["exe"] = origin.program_of(rec["pid"], rec["start"], rec["ktime"])   # el de cuando lo abrió, no el de ahora
+    out["arx"] = out.get("unit") in egress.OWN_UNITS
+    return out
+
+
+def _another(opened: dict | None, owners: dict[int, str]) -> dict | None:
+    """Quien puso el socket a la escucha, si no es quien lo tiene (`owners`: pid → programa). Que systemd lo abra y se lo dé
+    a su servicio, o que un servicio se bifurque y siga con el mismo programa, es lo normal: no se dice."""
+    if not opened or opened["pid"] in owners or opened["pid"] == 1 or not opened.get("exe"):
+        return None
+    # actualizado el paquete, a uno de los dos le queda « (deleted)»: es el mismo programa
+    if opened["exe"].removesuffix(" (deleted)") in {e.removesuffix(" (deleted)") for e in owners.values()}:
+        return None
+    return {k: opened.get(k) for k in ("pid", "exe", "comm", "uid", "unit", "ago_s", "alive")}
+
+
+def opener_of(port: int, pids: list[int]) -> dict | None:
+    """Quién abrió ese puerto TCP, si no fue ninguno de los que lo tienen ahora."""
+    from arx.modules import bindtrace
+    rec = bindtrace.LISTENS.on_port(port)
+    return _another(_opened(rec), {p: str(_process(p).get("exe") or "") for p in pids}) if rec else None
+
+
+def say_opener(finding: dict, by: dict | None) -> None:
+    """Quién abrió el puerto, en el hallazgo que lo cuenta."""
+    if not isinstance(by, dict):
+        return
+    from arx import redact
+    from arx.i18n import tr
+    finding["target"]["opened_by"] = by
+    finding["detail"] = f"{finding.get('detail', '')} · " + tr(
+        "the socket was opened by another process: {exe} (pid {pid}, uid {uid})",
+        exe=redact.printable(str(by.get("exe") or f"[{by.get('comm') or '?'}]"))[:200], pid=by.get("pid", "?"),
+        uid=by.get("uid", "?"))
+
+
 def _from_bind(bound: dict) -> dict:
     """Lo del bind con los nombres de un dueño visto en /proc: el guardián lo trata igual (y sabe de dónde viene)."""
     info = {"pid": bound["pid"], "exe": str(bound.get("exe") or f"[{bound.get('comm') or '?'}]")[:300],
-            "bind": {k: bound.get(k) for k in ("comm", "ago_s", "alive", "unit", "user", "family") if k in bound}}
+            "bind": {k: bound.get(k) for k in ("comm", "ago_s", "alive", "unit", "user", "family", "lasted_s") if k in bound}}
     if bound.get("unit"):
         from arx.modules import selfprotect
         slice_ = "arx.slice" if selfprotect._cg_isdir(f"{selfprotect.CGROUP_ROOT}/arx.slice/{bound['unit']}") \
@@ -184,6 +251,10 @@ def _note_action(rec: dict, proto: str) -> None:
     from arx.modules import sessexec
     pid = rec.get("pid")
     ident = sessexec.identity(pid) if isinstance(pid, int) else None
+    if rec.get("opener_start") is not None and (ident or {}).get("start") != rec["opener_start"]:
+        from arx.modules import origin
+        ran = origin.execs_of(pid, rec["opener_start"])    # ya terminó: ese pid puede ser ahora de otro
+        ident = {"loginuid": ran[-1]["auid"], "ses": ran[-1]["ses"], "start": rec["opener_start"]} if ran else None
     cg = str(rec.get("cgroup") or "")
     unit = cg.rsplit("/", 1)[-1] if cg.endswith(".service") else None
     item = {**{k: rec.get(k) for k in ("at", "item", "host", "port", "uid", "pid", "exe", "container")},
@@ -206,11 +277,41 @@ def take() -> list[dict]:
     return out
 
 
+def _note(rec: dict, proto: str, wake) -> None:
+    with _lock:
+        _pending.append(rec)
+        del _pending[:-PENDING_MAX]
+    _note_action(rec, proto)
+    if wake:
+        wake("port")
+
+
+def _brief(gone: list[dict], seen: set, wake, now: float | None) -> None:
+    """Los que se abrieron y se cerraron entre dos vueltas. En un puerto efímero de loopback no llama nadie de fuera (así
+    se hablan entre sí las partes de un mismo programa): esos no se apuntan."""
+    from arx.modules import baseline
+    lo, hi = baseline._ephemeral_range()
+    for g in gone:
+        it, fleeting = item(g["addr"], g["port"]), lo <= g["port"] <= hi
+        if g["inode"] in seen or it in _known or (fleeting and it.endswith(" local")):
+            continue
+        who = _opened(g)
+        if who["arx"]:
+            continue
+        _note({"at": (time.time() if now is None else now), "item": it, "host": g["addr"], "port": g["port"], "uid": g["uid"],
+               "opener_start": g["start"], **({"fleeting": True} if fleeting else {}), **_from_bind(who)}, "tcp", wake)
+
+
 def poll(prev: dict | None, wake=None, now: float | None = None) -> dict:
     """Una pasada: apunta lo nuevo y desconocido respecto a `prev`. Devuelve lo de ahora (el `prev` de la siguiente)."""
+    from arx.modules import bindtrace, origin
+    origin.pump()
+    gone = bindtrace.LISTENS.closed()        # antes de preguntar: lo que se cierre después, en la vuelta siguiente
     cur = {**listening(), **listening_udp()}
     if prev is None:
         return cur
+    if gone:
+        _brief(gone, {key[-1] for key in prev}, wake, now)
     for key in cur.keys() - prev.keys():
         if len(key) == 4:  # UDP
             _proto, host, port, inode = key
@@ -224,19 +325,20 @@ def poll(prev: dict | None, wake=None, now: float | None = None) -> dict:
             continue
         rec = {"at": time.time() if now is None else now, "item": it, "host": host, "port": port,
                "uid": cur[key], **_owner(inode)}
+        opened = None if len(key) == 4 else _opened(bindtrace.LISTENS.opener(inode))
         if "pid" not in rec:
-            # el socket se cerró antes de verle dueño: quién hizo el bind, apuntado en el kernel (bindtrace, B93)
-            bound = _bind_owner("udp" if len(key) == 4 else "tcp", port)
+            # el socket se cerró antes de verle dueño: quién lo puso a la escucha o hizo el bind, apuntado en el kernel
+            # (bindtrace, B93)
+            bound = opened or _bind_owner("udp" if len(key) == 4 else "tcp", port)
             if bound and bound.get("arx"):
                 continue  # lo abrió y cerró un proceso de Arx (el kernel lo apuntó; Arx está protegido de los demás)
             if bound:
                 rec.update(_from_bind(bound))
-        with _lock:
-            _pending.append(rec)
-            del _pending[:-PENDING_MAX]
-        _note_action(rec, "udp" if len(key) == 4 else "tcp")
-        if wake:
-            wake("port")
+                if opened:
+                    rec["opener_start"] = opened["start"]
+        elif other := _another(opened, {rec["pid"]: str(rec.get("exe") or "")}):
+            rec["opened_by"] = other
+        _note(rec, "udp" if len(key) == 4 else "tcp", wake)
     return cur
 
 

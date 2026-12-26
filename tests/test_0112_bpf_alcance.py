@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import (bindtrace, bpfgrant, bpflsm, dnsasked, doctor, execscript, kbrake, kguard, kshield, modguard,  # noqa: E402
-                         ownmark, piprun, readerlog, sealedcopy, selfprotect, smbprobe, sysctlguard, webopen)
+                         origin, ownmark, piprun, readerlog, sealedcopy, selfprotect, smbprobe, sysctlguard, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
 
@@ -295,6 +295,19 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
             run(f"modguard bpf con bpfgrant asks={asks} asked={asked}, {name}",
                 lambda g_=g, o=known: modguard.bpf_program(o, 3, 4, 5, 6, AnyFds(), 7, 8, 9, grant=g_))
     run("bindtrace", lambda: bindtrace.program(koff, 3))
+    # origin: con todo, y sin cada desplazamiento del que puede prescindir
+    for gone in ((), ("auid", "ses"), ("bprm_file",)):
+        ooff = AnyOff({**extra, **dict.fromkeys(gone)})
+        run(f"origin exec sin={gone}", lambda o=ooff: origin.exec_program(o, 3, 4, 5))
+        run(f"origin fork sin={gone}", lambda o=ooff: origin.fork_program(o, 3))
+        for nsec in (("nsec",), ("shifted", "shift")):                    # con el reloj de las fechas, de una forma y de la otra
+            tk = dict.fromkeys(("seq", "sec", "to_mono", *nsec), 0xFFFF800011110040)
+            run(f"origin exec {nsec} sin={gone}", lambda o=ooff, k=tk: origin.exec_program(o, 3, 4, 5, k))
+            run(f"origin fork {nsec} sin={gone}", lambda o=ooff, k=tk: origin.fork_program(o, 3, k))
+    run("origin listen", lambda: origin.listen_program(koff, 3, 4))
+    run("origin files", lambda: origin.files_program(koff, 3))
+    for regs_at in ((0, 8), (112, 104)):
+        run(f"origin closed regs={regs_at}", lambda r=regs_at: origin.closed_program(koff, 3, 4026531840, r))
     # 0.1.2 · bpf_nulos: lo que el barrido aún no veía. La subida por las zonas del gate, cada variante
     for bt in (None, AnyOff(extra)):
         zoff = AnyOff({**extra, "walk": AnyOff(extra), "btrfs": bt})

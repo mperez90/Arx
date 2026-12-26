@@ -167,6 +167,15 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
     if finding.get("kind") == "listen_ports" and (finding.get("target") or {}).get("exposed") == "local":
         return {"tier": 0, "action": tr("log and watch (local-only port)"), "reversible": True,
                 "why": tr("not exposed to the network: a block would contain nothing")}
+    # Un puerto que eligió el núcleo y que solo estuvo abierto un momento: el siguiente será otro número.
+    if finding.get("kind") == "listen_ports" and (finding.get("target") or {}).get("fleeting"):
+        return {"tier": 0, "action": tr("log and alert (a port the kernel picked, already closed)"), "reversible": True,
+                "why": tr("the program will get another number next time: blocking this one would contain nothing")}
+    # Uno fijo, ya cerrado, de un programa de paquete, de una sesión o aceptado: un servidor que se arranca y se para.
+    if finding.get("kind") == "listen_ports" and (finding.get("target") or {}).get("brief"):
+        return {"tier": 0, "action": tr("log and alert (already closed, opened by a known kind of program)"),
+                "reversible": True,
+                "why": tr("a server someone starts and stops looks like this: blocking the port would break it")}
     # Un binario de sistema no visto al aprender es lo normal (un admin, una actualización).
     # Suspenderlo congelaría TODOS sus procesos, incluida la shell del operador (B9).
     if kind in ("executables", "processes") and finding.get("sev") == "low" and prov is None:

@@ -1397,13 +1397,14 @@ def _note_writer(records: list[str]) -> bool:
         cg = _writer_cgroup(who["pid"], who["exe"])
         if cg:
             who["cg"] = cg   # 0.1.3 (F2): with no login session, its unit or container, read now (not at the sweep)
+    from arx.modules.authorwatch import same_change
     data = _writers_load()
     for name in names:
         path = os.path.normpath(name if name.startswith("/") or not cwd else os.path.join(cwd, name))
         # solo DELETE (rm, unlink, el origen de un mv): se borró, no se escribió. Un rename sobre un fichero existente
         # trae DELETE y CREATE del mismo nombre: eso es una escritura
-        data.setdefault(path, []).append({**who, "op": "delete"} if kinds.get(name) == {"DELETE"} else
-                                         {**who, "ino": inos[name]} if name in inos else who)
+        e = {**who, "op": "delete"} if kinds.get(name) == {"DELETE"} else {**who, "ino": inos[name]} if name in inos else who
+        data[path] = [w for w in data.get(path, []) if not same_change(w, e)] + [e]
         del data[path][:-WRITERS_PER_PATH]
     return True
 
@@ -1452,10 +1453,15 @@ def authors_of(path: str, since: float | None = None) -> list[dict]:
 
     Piloto C (u24 y d13): el apt hook nuevo salía «por /usr/bin/rm», la limpieza de cuatro días antes. La escritura de
     ese día no estaba (auditd había perdido las reglas) y el último de la lista era un borrado de otra vida del fichero.
-    Sin autor seguro, ninguno: mejor «sin autoría» que un autor falso."""
+    Sin autor seguro, ninguno: mejor «sin autoría» que un autor falso. Tampoco si lo último apuntado es de otro fichero o
+    de antes de su último cambio (`origin.is_about`)."""
     ws = writers_of(path, since)
     last_delete = max((i for i, w in enumerate(ws) if _is_delete(w)), default=-1)
-    return [w for w in ws[last_delete + 1:] if not _is_delete(w)]
+    ws = ws[last_delete + 1:]
+    if ws and ws[-1].get("via") == "fanotify":
+        from arx.modules import origin
+        return ws if origin.is_about(ws[-1], path) else []
+    return ws
 
 
 def _is_delete(w: dict) -> bool:
@@ -1464,9 +1470,12 @@ def _is_delete(w: dict) -> bool:
 
 
 def poll_writers() -> None:
-    """Lee lo nuevo del log de auditd para que la autoría esté al día antes de comparar ficheros."""
+    """Lee lo nuevo del log de auditd (y, donde no hay auditd, lo que vio authorwatch) para que la autoría esté al día
+    antes de comparar ficheros."""
     try:
         _audit_poll()
+        from arx.modules import authorwatch
+        authorwatch.poll()
     except Exception as _err:  # noqa: BLE001 - sin autoría la integridad sigue funcionando
         vitals.swallowed("sensors.poll_writers", _err)
         pass
@@ -2499,6 +2508,7 @@ KEY_LATE_S = 15   # el «Accepted» de esa misma conexión llega 1-2 s después:
 # ── escaneo de puertos por conexiones (procfs) — GAP L1 ──────────────────────
 SCAN_WINDOW_S = 600
 SCAN_THRESHOLD = 8      # puertos locales distintos tocados por una misma IP
+SCAN_PORTS_KEEP = 256   # los que se recuerdan de cada una: para contar hasta el umbral y decir cuáles, sobra
 
 
 def _window_path(name: str):
@@ -4166,6 +4176,28 @@ SCAN_EVERY_S = 10
 _scan_read: dict = {"at": None, "nft": False}
 
 
+# Sin nftables, a qué puertos cerrados llama cada origen lo cuenta un programa del núcleo (origin, `tcp_send_reset`). La
+# tabla de Arx puede no estar todavía en los primeros barridos: hasta SCAN_NO_NFT seguidos sin ella no se carga.
+SCAN_NO_NFT = 3
+_scan_closed = {"without": 0}
+
+
+def _closed_ports(nft: bool) -> dict[str, set[int]]:
+    """{ip: puertos cerrados a los que ha llamado desde la última vez}, o nada si nftables ya lleva esa cuenta."""
+    from arx.modules import origin
+    if nft:
+        if _scan_closed["without"]:
+            _scan_closed["without"] = 0
+            origin.stop_closed()
+        return {}
+    _scan_closed["without"] += 1
+    if _scan_closed["without"] >= SCAN_NO_NFT or not runcmd.tool("nft"):
+        if not origin.watching("closed"):
+            origin.start(("closed",))
+        return origin.closed_ports() or {}
+    return {}
+
+
 def _witness_ips() -> set[str]:
     try:
         from arx.modules import witness
@@ -4179,7 +4211,8 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
     """Una IP que toca muchos puertos locales distintos en poco tiempo = escaneo.
 
     Primario: la pista nft del kernel (`_scan_from_nft`) — ve SYNs aunque el puerto
-    esté cerrado. Fallback (host sin nftables): ventana sobre /proc/net/tcp.
+    esté cerrado. Fallback (host sin nftables): ventana sobre /proc/net/tcp y, de los puertos
+    cerrados, los que cuenta el núcleo (`_closed_ports`).
     Nunca señala loopback ni las IPs propias del host.
     """
     now = now if now is not None else time.time()
@@ -4189,6 +4222,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
     own = recon.local_ips() | _witness_ips()   # el testigo llama desde fuera a todos los puertos (rc10, 4b)
     hits = _scan_from_nft()
     _scan_read.update(at=now, nft=hits is not None)  # sin nft (o sin tabla aún) no hay pausa: el respaldo corre cada barrido
+    closed = _closed_ports(nft=hits is not None)
     if hits is not None:
         events = []
         for ip, ports in sorted(hits.items()):
@@ -4204,7 +4238,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                 "target": {"ip": ip, "ports": len(ports)},   # 02-H3: cuántos puertos tocó, según el núcleo
             })
         return events
-    # ── fallback procfs: solo conexiones aceptadas a puertos en escucha ──
+    # ── sin nftables: las conexiones aceptadas en puertos en escucha y las que el núcleo rechazó en los cerrados ──
     # (las sesiones salientes tienen puerto local efímero y nunca cuentan)
     conns = recon.collect_connections() if conns is None else conns
     if listen_ports is None:
@@ -4214,6 +4248,8 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                 listen_ports.add(int(str(p.get("local", "")).rsplit(":", 1)[-1]))
             except (ValueError, IndexError):
                 continue
+    from arx.modules.response import netmem
+    completed = netmem._COMPLETED
     win = _prune(_win_read("scan", {}), now, SCAN_WINDOW_S)
     for c in conns:
         ip = c.get("remote_ip", "")
@@ -4223,18 +4259,28 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
         e["t"] = now
         if c["local_port"] not in e["ports"]:
             e["ports"].append(c["local_port"])
+        if c.get("state") in completed and c["local_port"] not in e.setdefault("done", []):
+            e["done"].append(c["local_port"])
+    for ip, ports in closed.items():
+        if ip in own or ipaddress.ip_address(ip).is_loopback:
+            continue
+        e = win.setdefault(ip, {"t": now, "ports": []})
+        e["t"] = now
+        e["ports"] += [p for p in sorted(ports) if p not in e["ports"]][:max(0, SCAN_PORTS_KEEP - len(e["ports"]))]
     events = []
     for ip, e in win.items():
-        if len(e["ports"]) >= SCAN_THRESHOLD and not e.get("fired"):
-            e["fired"] = True
+        sure = len(e.get("done") or ()) >= SCAN_THRESHOLD     # en tantos puertos, con la conexión completada
+        if len(e["ports"]) >= SCAN_THRESHOLD and (not e.get("fired") or (sure and not e.get("sure"))):
+            e.update(fired=True, sure=sure)
             events.append({
                 "sev": "high", "kind": "port_scan",
-                "detail": tr("scan from {ip} (≥{SCAN_THRESHOLD} accepted ports in 10 min)",
+                "detail": tr("scan from {ip} (≥{SCAN_THRESHOLD} ports in 10 min)",
                              ip=ip, SCAN_THRESHOLD=SCAN_THRESHOLD),
-                "fp_key": f"port_scan|escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos aceptados en 10 min)",
+                "fp_key": f"port_scan|escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos "
+                          f"{'aceptados' if sure else 'tocados'} en 10 min)",
                 "why": tr("reconnaissance ahead of an attack: nobody legitimate touches this many "
                           "ports"),
-                "target": {"ip": ip, "ports": len(e["ports"])},
+                "target": {"ip": ip, "ports": len(e["ports"]), "handshake" if sure else "unconfirmed": True},
             })
     _win_write("scan", win)
     return events

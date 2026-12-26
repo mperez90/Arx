@@ -859,7 +859,18 @@ def _session(w: dict) -> str:
 
 
 def who(w: dict) -> str:
-    """«por /usr/bin/sed (pid 123, uid 0, sesión 4)» a partir de un escritor visto por auditd."""
+    """«por /usr/bin/sed (pid 123, uid 0, sesión 4)» a partir de un escritor visto por auditd o por authorwatch."""
+    if w.get("exe", "?") == "?":
+        if w.get("gone") and w.get("uid", "?") == "?":
+            return tr("by a process that had already ended when Arx looked (pid {pid})", pid=w.get("pid", "?"))
+        return tr("by a process whose program is not known (pid {pid}, uid {uid}{session})", pid=w.get("pid", "?"),
+                  uid=w.get("uid", "?"), session=_session(w))
+    if w.get("or_exe"):
+        return tr("by {exe} (pid {pid}, uid {uid}{session}), or by {before}, which the same process ran until that moment",
+                  exe=w["exe"], pid=w.get("pid", "?"), uid=w.get("uid", "?"), session=_session(w), before=w["or_exe"])
+    if w.get("gone"):
+        return tr("by {exe} (pid {pid}, uid {uid}{session}; it had already ended when Arx looked)", exe=w["exe"],
+                  pid=w.get("pid", "?"), uid=w.get("uid", "?"), session=_session(w))
     return tr("by {exe} (pid {pid}, uid {uid}{session})", exe=w.get("exe", "?"), pid=w.get("pid", "?"),
               uid=w.get("uid", "?"), session=_session(w))
 
@@ -1003,7 +1014,8 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
                 adopt[path] = {**a, "by_proposal": True}   # lo que aprobó el operador (arx proposals)
                 continue
         ws = writers(path, (b or {}).get("at")) if writers else []
-        if ws and package_wrote and a is not None and all(w.get("exe") == DPKG for w in ws) and package_wrote(path):
+        if ws and package_wrote and a is not None and all(w.get("exe") == DPKG and w.get("via") != "fanotify" for w in ws) \
+                and package_wrote(path):
             adopt[path] = {**a, "by_package": True}  # una actualización de paquete firmada y verificada
             continue
         pc = None

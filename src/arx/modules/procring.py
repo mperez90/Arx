@@ -25,13 +25,14 @@ instante: desde su exec (con 2 s de margen de reloj hacia atrás) hasta su salid
 """
 from __future__ import annotations
 
+import collections
 import os
 import re
 import struct
 import threading
 import time
 
-from arx.modules import procnames
+from arx.modules import fusefence, procnames
 
 DPKG = "/usr/bin/dpkg"
 RPM = "/usr/bin/rpm"
@@ -55,12 +56,21 @@ _SCRIPT = re.compile(r"^/var/lib/dpkg/(?:info/(?P<pkg>[A-Za-z0-9][A-Za-z0-9+.:_-
 _lock = threading.Lock()
 _ring: dict = {}      # (pid, nacimiento) → entrada
 _by_pid: dict = {}    # pid → [claves], las más recientes al final
+# FP (podman sin root): el nombre de TODO lo que se ejecuta, para quien pregunte después por un proceso de vida corta
+# (un borrado en masa que se juzga en el barrido, con el proceso ya salido): pid → [(nacimiento, exe, uid, ppid, at,
+# salida)]. Un readlink y un stat por exec, en el hilo del conector
+NAMES_TTL_S = 600
+NAMES_MAX = 8192
+_names: dict = {}
+engines_run: collections.deque = collections.deque(maxlen=64)   # los motores de contenedores recién ejecutados (ransomware.meet_engines)
 
 
 def clear() -> None:
     with _lock:
         _ring.clear()
         _by_pid.clear()
+        _names.clear()
+        engines_run.clear()
 
 
 # ── lo que se lee de /proc (aparte, para poder simularlo) ────────────────────
@@ -226,16 +236,63 @@ def feed(data: bytes, births_only: bool = False) -> None:
         return
 
 
+# los motores de contenedores sin root (ransomware.engine_store_dirs): de estos se anota también qué fichero corre
+CONTAINER_ENGINES = ("podman", "buildah", "dockerd", "containerd")
+
+
+def _note_name(pid: int, ppid: int, start: int, now: float) -> None:
+    """El nombre de lo que se acaba de ejecutar (FP, podman sin root): name_of."""
+    exe = _exe(pid)
+    if not exe:
+        return
+    try:
+        uid = os.stat(f"/proc/{pid}").st_uid
+    except OSError:
+        uid = None
+    st = fusefence.stat_proc_exe(pid) if os.path.basename(exe) in CONTAINER_ENGINES else None
+    ident = [st.st_dev, st.st_ino] if st else None        # el fichero que corre, por su inodo
+    with _lock:
+        if len(_names) >= NAMES_MAX:
+            for old in [p for p, rows in _names.items() if rows and now - rows[-1][4] > NAMES_TTL_S][:NAMES_MAX // 4] \
+                    or list(_names)[:NAMES_MAX // 4]:
+                _names.pop(old, None)
+        rows = [r for r in _names.get(pid, []) if now - r[4] <= NAMES_TTL_S and r[0] != start][-3:]
+        rows.append([start, exe, uid, ppid, now, None, ident])
+        _names[pid] = rows
+        if ident:
+            engines_run.append({"pid": pid, "start": start, "exe": exe, "uid": uid, "exe_id": ident})
+
+
+def name_of(pid: int, at: float | None = None) -> dict | None:
+    """{exe, uid, ppid, start, gone, exe_id} del proceso que tenía ese número en `at`, aunque ya haya salido: lo que se vio en su
+    exec, como mucho NAMES_TTL_S atrás. Sin `at`, el último que lo tuvo (vivo, o salido hace menos de NAMES_TTL_S).
+    None si no se vio."""
+    now = time.time()
+    with _lock:
+        for start, exe, uid, ppid, born, gone, ident in reversed(_names.get(pid, [])):
+            if now - born > NAMES_TTL_S and (gone is None or now - gone > NAMES_TTL_S):
+                continue
+            if at is None or (born - SLACK_S <= at and (gone is None or at <= gone + SLACK_S)):
+                return {"exe": exe, "uid": uid, "ppid": ppid, "start": start, "gone": gone is not None,
+                        **({"exe_id": ident} if ident else {})}
+            if at is not None:
+                continue
+    return None
+
+
 def observe_exec(pid: int, now: float | None = None) -> None:
-    """Un `exec` del kernel: se guarda si es el script de mantenimiento de un paquete (hijo de dpkg) o si cuelga de uno."""
+    """Un `exec` del kernel: su nombre (name_of), y se guarda si es el script de mantenimiento de un paquete (hijo de dpkg)
+    o si cuelga de uno."""
     try:
         now = time.time() if now is None else now
         with _lock:
             born = _alive_entry(pid)
+        st = _stat(pid)
+        if st:
+            _note_name(pid, *st, now)
         if born and born["parent"]:   # ya figura desde que nació: ahora, qué programa corre
             born["exe"], born["argv"] = _exe(pid), _argv(pid)[:3]
             return
-        st = _stat(pid)
         if not st:
             return
         ppid, start = st
@@ -273,6 +330,9 @@ def observe_exit(pid: int, now: float | None = None) -> None:
     try:
         now = time.time() if now is None else now
         with _lock:
+            for row in _names.get(pid, ())[-1:]:
+                if row[5] is None:
+                    row[5] = now
             for key in _by_pid.get(pid, ()):
                 entry = _ring.get(key)
                 if entry and entry["exit"] is None:

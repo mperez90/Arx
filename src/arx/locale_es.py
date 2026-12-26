@@ -1093,8 +1093,8 @@ ES = {
         "escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos en 10 min, pista kernel)",
     "reconnaissance ahead of an attack: nobody legitimate touches this many ports":
         "reconocimiento previo a un ataque: nadie legítimo toca tantos puertos",
-    "scan from {ip} (≥{SCAN_THRESHOLD} accepted ports in 10 min)":
-        "escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos aceptados en 10 min)",
+    "scan from {ip} (≥{SCAN_THRESHOLD} ports in 10 min)":
+        "escaneo desde {ip} (≥{SCAN_THRESHOLD} puertos en 10 min)",
     "\n▸ Arx baseline":
         "\n▸ Línea base de Arx",
     "  ⚠ integrity    {n} change(s) in critical files during learning:":
@@ -11286,6 +11286,8 @@ ES = {
         "Arx no ve aquí con qué argumentos arranca cada Python ({why}): solo cuenta como visto un instalador ejecutado por su nombre (pip, uv)",
     "not loaded yet":
         "aún sin cargar",
+    "which of two programs of the same moment changed a file":
+        "cuál de dos programas del mismo momento cambió un fichero",
     "they match the list next to them (RECORD), but whoever puts files there can write that list too. Python programs of this "
     "server load from there, also the ones of root. If it was you, accept it (arx accept)":
         "casan con la lista que tienen al lado (RECORD), pero quien ponga ficheros ahí también puede escribir esa lista. De "
@@ -14111,6 +14113,12 @@ ES = {
         "arx scan como root, fuera de un contenedor que prohíba los espacios de nombres:  sudo arx scan <fichero>",
     "{n} YARA rules file(s), judged by the yara program, without privileges, network or other files":
         "{n} fichero(s) de reglas YARA, juzgados por el programa yara, sin privilegios, red ni más ficheros",
+    "  · Before, also: {files}":
+        "  · Antes, también: {files}",
+    "read {files}, which only Arx's gate opens":
+        "leer {files}, que solo abre el gate de Arx",
+    "only Arx's gate opens the secrets of the accounts' codes and the keys Arx signs with":
+        "solo el gate de Arx abre los secretos de los códigos de las cuentas y las llaves con las que firma Arx",
     # ── 0.1.3 ──
     'Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n/users · /user <account> · /explain <account> · /window [close <id>]\n/revert <account>: what reverting what it did would do · /revert <account> <fingerprint> <code>: do it\n/operator: your work windows · /operator close <id>\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n/contain <account>: what containing it would do · /contain <account> <code>: do it\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
         'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/acciones [cuenta]: lo que hizo una cuenta\n/usuarios · /usuario <cuenta> · /explicar <cuenta> · /ventana [cerrar <id>]\n/revertir <cuenta>: lo que haría revertir lo que hizo · /revertir <cuenta> <huella> <código>: hacerlo\n/operador: tus ventanas de trabajo · /operador cerrar <id>\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\n/contener <cuenta> — lo que haría contenerla · /contener <cuenta> <código> — hacerlo\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
@@ -16447,4 +16455,69 @@ ES = {
         'no se han cargado las reglas de nftables que leen a qué nombre llama cada conexión cifrada: lo que se envía se cuenta por dirección',
     'what Arx cannot open it compares whole':
         'lo que Arx no puede abrir lo compara entero',
+    # ── quién abrió el puerto, quién cambió el fichero y qué ejecutó lo muy breve ──
+    "a program that is not known":
+        "un programa que no consta",
+    "by a process whose program is not known (pid {pid}, uid {uid}{session})":
+        "por un proceso cuyo programa no consta (pid {pid}, uid {uid}{session})",
+    "IP {ip} is not blocked: it completed no connection, and anyone can send packets with another's address: alert only":
+        "la IP {ip} no se bloquea: no completó ninguna conexión, y cualquiera puede mandar paquetes con la dirección de otro: solo aviso",
+    "log and alert (already closed, opened by a known kind of program)":
+        "registrar y avisar (ya cerrado, de un programa de los habituales)",
+    "a server someone starts and stops looks like this: blocking the port would break it":
+        "así se ve un servidor que alguien arranca y para: bloquear el puerto lo rompería",
+    'a process that had already ended':
+        'un proceso que ya había terminado',
+    '{exe} or {before}':
+        '{exe} o {before}',
+    'it was open for {n} s':
+        'estuvo abierto {n} s',
+    'the arguments of very short programs':
+        'los argumentos de los programas muy breves',
+    'the parent of a process that has ended':
+        'el padre de un proceso que ya ha terminado',
+    'who opens a port':
+        'quién abre un puerto',
+    'who holds a port':
+        'quién tiene un puerto',
+    'calls to closed ports':
+        'las llamadas a puertos cerrados',
+    " · without the kernel's help ({why}): {what}":
+        ' · sin la ayuda del núcleo ({why}): {what}',
+    ' · {n} program(s) or port(s) not noted in detail: too many at once':
+        ' · {n} programa(s) o puerto(s) sin apuntar en detalle: demasiados a la vez',
+    'Arx still saw them, with fewer details; if the number keeps growing, see what starts so many programs:  arx status':
+        'Arx los vio igualmente, con menos detalle; si el número sigue creciendo, mira qué arranca tantos programas:  arx status',
+    ' · who changes files: auditd':
+        ' · quién cambia los ficheros: auditd',
+    ' · who changes files: fanotify, {n} folder(s)':
+        ' · quién cambia los ficheros: fanotify, {n} carpeta(s)',
+    ' · who changes files is not known: neither auditd nor fanotify ({why})':
+        ' · no se sabe quién cambia los ficheros: ni auditd ni fanotify ({why})',
+    ' · {n} folder(s) could not be watched':
+        ' · {n} carpeta(s) no se han podido vigilar',
+    ' · changes that came too fast to note who made them: {n} in Arx, {o} overflow(s) in the kernel':
+        ' · cambios que llegaron demasiado deprisa para apuntar quién los hizo: {n} en Arx, {o} desbordamiento(s) en el núcleo',
+    'Arx closes the open connections of an address in the kernel':
+        'Arx cierra en el núcleo las conexiones abiertas de una dirección',
+    'this kernel cannot close the open connections of an address (CONFIG_INET_DIAG_DESTROY)':
+        'este núcleo no sabe cerrar las conexiones abiertas de una dirección (CONFIG_INET_DIAG_DESTROY)',
+    'by a process that had already ended when Arx looked (pid {pid})':
+        'por un proceso que ya había terminado cuando Arx miró (pid {pid})',
+    'by {exe} (pid {pid}, uid {uid}{session}), or by {before}, which the same process ran until that moment':
+        'por {exe} (pid {pid}, uid {uid}{session}), o por {before}, que el mismo proceso ejecutaba hasta ese momento',
+    'by {exe} (pid {pid}, uid {uid}{session}; it had already ended when Arx looked)':
+        'por {exe} (pid {pid}, uid {uid}{session}; ya había terminado cuando Arx miró)',
+    'the socket was opened by another process: {exe} (pid {pid}, uid {uid})':
+        'el socket lo abrió otro proceso: {exe} (pid {pid}, uid {uid})',
+    'IP {ip} blocked in ufw; open connections of its closed: {n}. Auto-expires in {DEFAULT_TTL_MIN} min':
+        'IP {ip} bloqueada en ufw; conexiones abiertas suyas cerradas: {n}. Caduca sola en {DEFAULT_TTL_MIN} min',
+    'IP {ip} blocked in ufw with no time limit, until you decide (arx blocks); open connections of its closed: {n}':
+        'IP {ip} bloqueada en ufw sin límite de tiempo, hasta que tú decidas (arx blocks); conexiones abiertas suyas cerradas: {n}',
+    'open channel to {ip}:{port} closed in the kernel ({n} connection(s)); without nftables, nothing keeps it from being opened again':
+        'canal abierto hacia {ip}:{port} cerrado en el núcleo ({n} conexión(es)); sin nftables nada impide que se vuelva a abrir',
+    'log and alert (a port the kernel picked, already closed)':
+        'registrar y avisar (un puerto que eligió el núcleo, ya cerrado)',
+    'the program will get another number next time: blocking this one would contain nothing':
+        'el programa recibirá otro número la próxima vez: bloquear este no contendría nada',
 }

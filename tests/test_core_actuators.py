@@ -481,9 +481,22 @@ class TarpitActuatorTests(unittest.TestCase):
         """Sin nftables no hay estrangulamiento posible → se cae a bloqueo (ufw), no se finge."""
         self._patch(runcmd, "tool", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
         self._patch(self.r, "_ufw_active", lambda: True)
-        o = self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg=self.tarpit)
+        scan = self._scan("203.0.113.7")
+        scan["target"]["handshake"] = True
+        o = self.r.handle(scan, enforce=True, cfg=self.tarpit)
         self.assertTrue(any("ufw prepend deny from 203.0.113.7" in c for c in self._flat()))
         self.assertIn("ufw", o["status"])
+
+    def test_without_nft_an_address_that_completed_nothing_is_only_told(self):
+        self._patch(runcmd, "tool", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
+        self._patch(self.r, "_ufw_active", lambda: True)
+        syn = {"kind": "intel_ip", "sev": "high", "detail": "203.0.113.8", "target": {"ip": "203.0.113.8", "syn_only": True}}
+        for f in (self._scan("203.0.113.7"), syn):
+            for cfg in ({}, self.tarpit):
+                o = self.r.handle(f, enforce=True, cfg=cfg)
+                self.assertIn(f["target"]["ip"], o["status"])
+        self.assertEqual([c for c in self._flat() if "203.0.113." in c], [])
+        self.assertEqual(self.r._load_blocks(), [])
 
     def test_nft_setup_creates_tarpit_sets_and_meter_rules(self):
         from arx.modules import response
@@ -1002,6 +1015,8 @@ class FirewallOrderTests(unittest.TestCase):
         self.r = response
         self.calls = []
         self.show_added = ""
+        from arx.modules import flowwatch
+        self.cut = (0, 1)                    # las conexiones que se cerraron y las que siguen abiertas
         test = self
 
         def fake_run(argv, **kw):
@@ -1015,7 +1030,8 @@ class FirewallOrderTests(unittest.TestCase):
             return R()
         for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "_ufw_active", lambda: True),
                                  (response, "ssh_ports", lambda: {22}), (response, "_never_block_ips", lambda: set()),
-                                 (response, "_nft_setup", lambda: True), (response.subprocess, "run", fake_run)):
+                                 (response, "_nft_setup", lambda: True), (response.subprocess, "run", fake_run),
+                                 (flowwatch, "cut_peer", lambda *a: self.cut)):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -1045,6 +1061,13 @@ class FirewallOrderTests(unittest.TestCase):
         o = self.r.handle(self._ip(), enforce=True, cfg={})
         self.assertIn("ufw prepend deny from 203.0.113.7 comment arx", self.calls)   # 0.1.2 · estado: «arx» (7d)
         self.assertIn("solo para conexiones nuevas", o["status"])
+
+    def test_only_ufw_says_how_many_open_connections_were_closed(self):
+        self._tools("ufw")
+        self.cut = (2, 0)
+        o = self.r.handle(self._ip(), enforce=True, cfg={})
+        self.assertIn("conexiones abiertas suyas cerradas: 2", o["status"])
+        self.assertNotIn("solo para conexiones nuevas", o["status"])
 
     def test_only_ufw_never_overwrites_a_rule_of_the_admin(self):
         self._tools("ufw")
