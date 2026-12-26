@@ -15958,4 +15958,57 @@ ES = {
         'antes, escribe el fichero de la política (nivel Metadata, y Request para roles y enlaces de rol) y crea la carpeta del registro; si la API corre como pod (kubeadm), monta los dos en /etc/kubernetes/manifests/kube-apiserver.yaml, o no arrancará; y después añade --audit-policy-file y --audit-log-path=/var/log/kubernetes/audit.log (en k3s, como kube-apiserver-arg en /etc/rancher/k3s/config.yaml)',
     'the cluster chooses the images of its pods: noted, and what each pod does is watched apart':
         'el clúster elige las imágenes de sus pods: apuntada, y lo que hace cada pod se vigila aparte',
+    # 0.1.3 (A06): lo que arranca el servidor
+    'what starts this server, sealed: {n} images':
+        'lo que arranca este servidor, sellado: {n} imágenes',
+    '{n} files inside are of no package and were learned':
+        '{n} ficheros de dentro no son de ningún paquete y quedan aprendidos',
+    'compared whole, because they cannot be read inside: {paths}':
+        'se comparan enteras, porque no se pueden leer por dentro: {paths}',
+    '{tool}, run by uid {uid}':
+        '{tool}, ejecutado por el uid {uid}',
+    '{file} (not the one from package {pkg})':
+        '{file} (no es el del paquete {pkg})',
+    '{file} (from another version of its package)':
+        '{file} (de otra versión de su paquete)',
+    '{file} (a file of {pkg} under another name)':
+        '{file} (un fichero de {pkg} con otro nombre)',
+    '{file} (from package {pkg}, which no repository signs)':
+        '{file} (del paquete {pkg}, que ningún repositorio firma)',
+    '{file} (made on this server, and it is not the one its recipe gives)':
+        '{file} (hecho en este servidor, y no es el que da su receta)',
+    '{file} (of no package)':
+        '{file} (de ningún paquete)',
+    'and {n} more':
+        'y {n} más',
+    "{path} changed and cannot be read inside ({why}): no package update and nobody's rebuild explains it":
+        '{path} cambió y no se puede leer por dentro ({why}): no lo explica ninguna actualización de paquetes ni que alguien lo rehiciera',
+    "the links inside {path} changed, and no package update and nobody's rebuild explains it":
+        'cambiaron los enlaces de dentro de {path}, y no lo explica ninguna actualización de paquetes ni que alguien lo rehiciera',
+    '{path}, which starts this server, changed without a package update or anyone rebuilding it: {what}':
+        '{path}, que arranca este servidor, cambió sin una actualización de paquetes y sin que nadie lo rehiciera: {what}',
+    '{path}, which starts this server, has files that are not the ones of their packages: {what}':
+        '{path}, que arranca este servidor, tiene ficheros que no son los de sus paquetes: {what}',
+    '{path}, which starts this server, was rebuilt in a package update and has something new: {what}':
+        '{path}, que arranca este servidor, se rehízo en una actualización de paquetes y trae algo nuevo: {what}',
+    '{path}, which starts this server, was rebuilt ({who}) and has something new: {what}':
+        '{path}, que arranca este servidor, se rehízo ({who}) y trae algo nuevo: {what}',
+    'To make it clean, before rebooting: {cmd}':
+        'Para rehacerlo limpio, antes de reiniciar: {cmd}',
+    'it runs before anything else, Arx included. If it is yours (a hook, a module you built), accept it':
+        'corre antes que nada, también antes que Arx. Si es tuyo (un gancho, un módulo que compilaste), acéptalo',
+    'it cannot be read':
+        'no se puede leer',
+    'the record of what starts this server is not the one in the chained log (rewritten or deleted): Arx compares every image again with what its packages brought':
+        'el registro de lo que arranca este servidor no es el del registro encadenado (reescrito o borrado): Arx vuelve a comparar cada imagen con lo que trajeron sus paquetes',
+    'what starts this server':
+        'lo que arranca este servidor',
+    'log and alert, with the command that rebuilds it':
+        'registrar y avisar, con la orden que lo rehace',
+    'rebuilding what starts the server is your call, and it has to be before it restarts':
+        'rehacer lo que arranca el servidor es decisión tuya, y tiene que ser antes de que reinicie',
+    'a hook or a module of yours is accepted once (arx accept)':
+        'un gancho o un módulo tuyo se acepta una vez (arx accept)',
+    'what Arx cannot open it compares whole':
+        'lo que Arx no puede abrir lo compara entero',
 }

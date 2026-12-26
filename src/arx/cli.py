@@ -689,6 +689,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 # H19 (campo rc3): lo que Arx anota de sí mismo (cada cierre de época del sello público, unos 170 al día en el servidor
 # de pruebas, el sello de los paquetes, las vacunas) llenaba «incidentes recientes»: va aparte, contado
 INTERNAL_KINDS = {"log_epoch": N_("public seal of the log"), "pkg_manifest_sealed": N_("package seal"),
+                  "boot_sealed": N_("what starts this server"),
                   "maintainers_pinned": N_("maintainer keys"), "maintainers_rotated": N_("maintainer keys"),
                   "log_rotated": N_("log rotation"), "log_compacted": N_("log compaction"),
                   "vaccine_applied": N_("vaccines"), "valuable_budget_sealed": N_("valuable trees' budgets")}

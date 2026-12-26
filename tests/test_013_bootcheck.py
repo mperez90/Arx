@@ -1,0 +1,297 @@
+"""0.1.3 (A06): lo que arranca el servidor. El lector de cada formato, de quién es cada fichero, y qué se dice de un
+cambio según su historia."""
+import bz2
+import gzip
+import hashlib
+import json
+import lzma
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from arx import config  # noqa: E402
+from arx.modules import bootcheck, bootimg, bootscan, logchain, response, sessexec  # noqa: E402
+
+ELF = b"\x7fELF\x02\x01\x01" + b"\0" * 57
+
+
+def cpio(files, ino=1):
+    """Un archivo newc: [(nombre, modo, datos)], y [(nombre, modo, datos, (ino, enlaces))] para los enlaces duros."""
+    out = b""
+    for n, f in enumerate([*files, ("TRAILER!!!", 0, b"")]):
+        name, mode, data = f[:3]
+        i, nlink = f[3] if len(f) > 3 else (ino + n, 1)
+        raw = os.fsencode(name) + b"\0"
+        head = b"070701" + b"".join(b"%08X" % v for v in (i, mode, 0, 0, nlink, 0, len(data), 0, 0, 0, 0, len(raw), 0))
+        out += head + raw + b"\0" * (-(len(head) + len(raw)) % 4) + data + b"\0" * (-len(data) % 4)
+    return out + b"\0" * (-len(out) % 512)
+
+
+def lz4_literal(data):
+    """Un bloque lz4 solo de literales, en el formato que usa el núcleo."""
+    n = len(data)
+    token = bytes([min(n, 15) << 4])
+    if n >= 15:
+        rest = n - 15
+        token += b"\xff" * (rest // 255) + bytes([rest % 255])
+    block = token + data
+    return b"\x02\x21\x4c\x18" + len(block).to_bytes(4, "little") + block
+
+
+def zstd_raw(data):
+    """Una trama zstd con bloques sin comprimir."""
+    out = b"\x28\xb5\x2f\xfd\x00\x58"
+    parts = [data[i:i + 65536] for i in range(0, len(data), 65536)] or [b""]
+    for n, p in enumerate(parts):
+        out += ((len(p) << 3) | (n == len(parts) - 1)).to_bytes(3, "little") + p
+    return out
+
+
+def read(blob, tools=None):
+    pos = [0]
+
+    def more(n):
+        piece = blob[pos[0]:pos[0] + n]
+        pos[0] += len(piece)
+        return piece
+    return list(bootimg.members(bootimg.Src(more), tools or {}))
+
+
+class Lector(unittest.TestCase):
+    FILES = [("bin/x", 0o100755, ELF + b"cuerpo" * 900), ("etc/a", 0o100644, b"hola\n"), ("bin/y", 0o120777, b"x")]
+
+    def test_cada_compresor(self):
+        body = cpio(self.FILES)
+        for name, pack in (("nada", lambda b: b), ("gzip", gzip.compress), ("xz", lambda b: lzma.compress(b, check=1)),
+                           ("lzma", lambda b: lzma.compress(b, lzma.FORMAT_ALONE)), ("bz2", bz2.compress),
+                           ("lz4", lz4_literal), ("zstd", zstd_raw)):
+            with self.subTest(name):
+                early = cpio([("kernel/x86/microcode/GenuineIntel.bin", 0o100644, b"\1" * 700)])
+                got = {m.path: m for m in read(early + pack(body))}
+                self.assertTrue(got["kernel/x86/microcode/GenuineIntel.bin"].early)
+                self.assertEqual(got["bin/x"].sha256, hashlib.sha256(self.FILES[0][2]).hexdigest())
+                self.assertFalse(got["bin/x"].early)
+                self.assertEqual(got["bin/y"].link, "x")
+
+    def test_enlaces_duros(self):
+        got = read(cpio([("a", 0o100755, b"", (7, 2)), ("b", 0o100755, b"#!/bin/sh\n", (7, 2))]))
+        self.assertEqual({m.sha256 for m in got}, {hashlib.sha256(b"#!/bin/sh\n").hexdigest()})
+
+    def test_lo_que_no_se_puede_leer(self):
+        body = cpio(self.FILES)
+        for blob in (b"", b"otra cosa", body[:300], gzip.compress(body)[:60], body + b"cola suelta"):
+            with self.subTest(blob[:12]), self.assertRaises(bootimg.Unreadable):
+                read(blob)
+
+
+class Caso(unittest.TestCase):
+    """Un sistema con dpkg en una carpeta: un initrd hecho de sus ficheros, y Arx en otra."""
+    LIB = ELF + b"biblioteca" * 50
+    TOOL = ELF + b"herramienta" * 50
+    SCRIPT = b"#!/bin/sh\necho arrancando\n"
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp + "/raiz"
+        self.pkgs = {"libc6:arm64": {"usr/lib/libc.so.6": self.LIB}, "busybox": {"usr/bin/busybox": self.TOOL},
+                     "initramfs-tools-core": {"usr/share/initramfs-tools/init": self.SCRIPT},
+                     "linux-image-6.1": {"boot/vmlinuz-6.1": b"MZ nucleo" * 200}}
+        for pkg, files in self.pkgs.items():
+            for path, data in files.items():
+                self.put(path, data)
+            self.put(f"var/lib/dpkg/info/{pkg}.md5sums",
+                     "".join(f"{hashlib.md5(d).hexdigest()}  {p}\n" for p, d in files.items()).encode())
+            self.put(f"var/lib/dpkg/info/{pkg}.list", b"/.\n")
+        self.put("var/lib/dpkg/status", b"")
+        self.now = time.time()
+        for folder in (self.root,):
+            for base, _d, names in os.walk(folder):
+                for n in names:
+                    os.utime(f"{base}/{n}", (self.now - 9000,) * 2)
+        os.environ["ARX_STATE_DIR"] = self.tmp + "/estado"
+        self.addCleanup(os.environ.pop, "ARX_STATE_DIR", None)
+        os.makedirs(self.tmp + "/estado")
+        bootcheck._mem.update(path=None, st=None, file=None)
+        bootcheck._look.update(at=None, sigs=None, wall=None, retry=0.0, mounts=None, accepted=False, tries={})
+        sessexec.clear()
+        self.addCleanup(sessexec.clear)
+        self.windows, self.accepted, self.log = [], set(), []
+        tree = bootscan.Tree(self.root)
+        for obj, name, new in (
+                (bootscan, "Tree", lambda *a: tree), (bootcheck, "_distrusted", lambda img: []),
+                (bootcheck, "_scan", lambda skip: json.loads(json.dumps(bootscan.scan(tree, {"skip": skip})))),
+                (bootcheck, "_pkg_window", lambda a, b: any(x <= b and a <= y for x, y in self.windows)),
+                (bootcheck, "_watching", lambda at: True), (bootcheck, "_accepted_items", lambda: self.accepted),
+                (response, "record", self.log.append),
+                (logchain, "last_record", lambda *a, **k: self.log[-1] if self.log else None)):
+            p = mock.patch.object(obj, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, path, data):
+        full = f"{self.root}/{path}"
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as fh:
+            fh.write(data)
+
+    def initrd(self, *extra, without=()):
+        files = [("usr/lib/libc.so.6", 0o100755, self.LIB), ("usr/bin/busybox", 0o100755, self.TOOL),
+                 ("init", 0o100755, self.SCRIPT), ("conf/initramfs.conf", 0o100644, b"MODULES=most\nBUSYBOX=auto\n"),
+                 ("scripts/init-top/ORDER", 0o100644, b'/scripts/init-top/udev "$@"\n[ -e /conf/param.conf ] && '
+                                                      b". /conf/param.conf\n")]
+        files = [f for f in files if f[0] not in without] + list(extra)
+        self.put("boot/initrd.img-6.1", gzip.compress(cpio(files)))
+
+    def person(self):
+        now = time.time()
+        sessexec._boot_runs[(1, 1)] = {"exe": "/usr/sbin/update-initramfs", "pid": 1, "start": 1, "t": now - 5,
+                                       "loginuid": 1000, "exit": now + 5}
+
+    def test_el_primer_sello_y_nada_mas(self):
+        self.initrd()
+        self.assertEqual(bootcheck.update(), {})
+        self.assertEqual([r["kind"] for r in self.log], ["boot_sealed"])
+        self.assertEqual(sorted(self.log[0]["images"]), ["/boot/initrd.img-6.1", "/boot/vmlinuz-6.1"])
+        items = bootscan.scan(bootscan.Tree(), {})["images"]
+        self.assertEqual([i["items"] for i in items.values()], [[], []])
+        self.assertFalse(bootcheck.due())
+        self.assertEqual(bootcheck.findings(), [])
+
+    def test_lo_del_administrador_se_aprende(self):
+        self.initrd(("usr/sbin/dropbear", 0o100755, ELF + b"mio"), ("root-Xy12/.ssh/authorized_keys", 0o100600, b"k\n"))
+        self.assertEqual(bootcheck.update(), {})
+        self.assertIn("2 ficheros", self.log[0]["detail"])
+        self.initrd(("usr/sbin/dropbear", 0o100755, ELF + b"mio"), ("root-Zz99/.ssh/authorized_keys", 0o100600, b"k\n"),
+                    ("conf/arch.conf", 0o100644, b"DPKG_ARCH=arm64\n"))
+        self.assertEqual(bootcheck.update(), {})
+
+    def test_una_actualizacion_normal_no_avisa(self):
+        self.initrd()
+        bootcheck.update()
+        new = ELF + b"otra version" * 40
+        self.put("usr/lib/libc.so.6", new)
+        self.put("var/lib/dpkg/info/libc6:arm64.md5sums", f"{hashlib.md5(new).hexdigest()}  usr/lib/libc.so.6\n".encode())
+        self.windows = [(time.time() - 60, time.time() + 5)]
+        self.initrd(("usr/lib/libc.so.6", 0o100755, new), without=("usr/lib/libc.so.6",))
+        self.assertEqual(bootcheck.update(), {})
+        self.assertEqual(len(self.log), 2)
+
+    def test_un_gancho_nuevo_se_acepta_una_vez(self):
+        self.initrd()
+        bootcheck.update()
+        self.put("usr/local/bin/mio", b"#!/bin/sh\necho mio\n")
+        self.person()
+        self.initrd(("usr/local/bin/mio", 0o100755, b"#!/bin/sh\necho mio\n"))
+        (f,) = bootcheck.update().values()
+        self.assertEqual((f["sev"], f["kind"], f["set"]), ("medium", "boot_content_new", "boot_content"))
+        self.assertIn("usr/local/bin/mio", f["detail"])
+        self.assertEqual([x["item"] for x in bootcheck.findings()], [f["item"]])
+        self.accepted = {f["item"]}
+        self.assertEqual(bootcheck.findings(known=self.accepted), [])
+        self.assertTrue(bootcheck._look["accepted"])
+        self.assertEqual(bootcheck.update(), {})
+        self.accepted = set()
+        self.initrd(("usr/local/bin/mio", 0o100755, b"#!/bin/sh\necho mio\n"), ("conf/arch.conf", 0o100644, b"A=b\n"))
+        self.assertEqual(bootcheck.update(), {})
+
+    def test_sin_historia_es_grave_y_dice_como_rehacerlo(self):
+        self.initrd()
+        bootcheck.update()
+        bootcheck._look["wall"] = time.time() - 60
+        self.initrd(("scripts/init-top/otro", 0o100755, b"#!/bin/sh\n:\n"))
+        with mock.patch("arx.runcmd.tool", lambda n: "/usr/sbin/" + n if n == "update-initramfs" else None):
+            (f,) = bootcheck.update().values()
+        self.assertEqual((f["sev"], f["kind"]), ("crit", "boot_content_foreign"))
+        self.assertIn("scripts/init-top/otro", f["detail"])
+        self.assertIn("update-initramfs -u -k 6.1", f["detail"])
+        self.initrd()                          # rehecho limpio: deja de decirse
+        self.assertEqual(bootcheck.update(), {})
+
+    def test_ilegible_se_compara_entero(self):
+        self.put("boot/initrd.img-6.1", b"formato propio" * 50)
+        self.assertEqual(bootcheck.update(), {})
+        self.assertIn("se comparan enteras", self.log[0]["detail"])
+        self.person()
+        self.put("boot/initrd.img-6.1", b"formato propio 2" * 50)
+        self.assertEqual(bootcheck.update(), {})
+        sessexec.clear()
+        self.put("boot/initrd.img-6.1", b"formato propio 3" * 50)
+        self.assertEqual([f["kind"] for f in bootcheck.update().values()], ["boot_unreadable"])
+
+    def test_cuando_toca(self):
+        self.initrd()
+        with mock.patch("arx.modules.pkgtx.open_now", lambda now=None: False), \
+                mock.patch("arx.modules.bootlock._in_container", lambda: False), \
+                mock.patch.object(bootcheck, "CHECK_EVERY_S", 0):
+            self.assertFalse(bootcheck.due(), "recién escrito: se deja terminar")
+            with mock.patch.object(bootcheck, "SETTLE_S", 0):
+                self.assertTrue(bootcheck.due())
+                bootcheck.update_safely()
+                self.assertFalse(bootcheck.due())
+                os.utime(self.root + "/boot/initrd.img-6.1", (self.now - 50,) * 2)
+                self.assertTrue(bootcheck.due())
+                self.assertEqual(bootcheck.update(), {})
+                self.assertEqual(len(bootcheck._load()["images"]), 2)
+                with mock.patch("arx.modules.pkgtx.open_now", lambda now=None: True):
+                    self.put("boot/initrd.img-6.1", b"x")
+                    self.assertFalse(bootcheck.due(), "una transacción de paquetes a medias")
+
+    def test_el_estado_vale_si_es_el_del_registro(self):
+        self.initrd(("usr/sbin/mio", 0o100755, ELF + b"mio"))
+        bootcheck.update()
+        bootcheck._mem.update(path=None, st=None)
+        self.assertNotIn("tampered", bootcheck._load())
+        path = config.state_dir() / "bootcheck.json"
+        st = json.loads(path.read_text())
+        st["known"] = {}
+        path.write_text(json.dumps(st))
+        bootcheck._mem.update(path=None, st=None)
+        self.assertIn("tampered", bootcheck._load())
+        self.assertEqual(bootcheck.update(), {})      # las imágenes son las selladas: se vuelven a aprender
+        self.assertEqual([f["kind"] for f in bootcheck.findings()], ["boot_seal_tampered"])
+        self.assertEqual(len(self.log), 2)
+
+    def test_la_particion_efi_sin_montar_no_se_toca(self):
+        self.initrd()
+        self.put("boot/efi/EFI/debian/grub.cfg", b"search.fs_uuid 1234 root\nset prefix=($root)'/boot/grub'\n"
+                                                 b"configfile $prefix/grub.cfg\n")
+        t = bootscan.Tree()
+        self.assertIn("/boot/efi/EFI/debian/grub.cfg", bootscan.boot_set(t))
+        self.assertNotIn("/boot/efi/EFI/debian/grub.cfg", bootscan.boot_set(t, ("/boot/efi",)))
+        self.assertEqual(bootscan.scan(t, {})["images"]["/boot/efi/EFI/debian/grub.cfg"]["items"], [])
+
+    def test_de_otra_version_de_su_paquete(self):
+        """Un paquete que se actualizó sin rehacer el initrd: lo de dentro es de la versión anterior, y no es nada."""
+        self.initrd()
+        old = ELF + b"antigua" * 60
+        self.initrd(("usr/lib/libc.so.6", 0o100755, old), without=("usr/lib/libc.so.6",))
+        os.utime(self.root + "/boot/initrd.img-6.1", (self.now - 20000,) * 2)
+        (item,) = bootscan.scan(bootscan.Tree(), {})["images"]["/boot/initrd.img-6.1"]["items"]
+        self.assertEqual(item["v"], "old")
+
+
+class Sesiones(unittest.TestCase):
+    def test_quien_rehace_el_arranque(self):
+        sessexec.clear()
+        self.addCleanup(sessexec.clear)
+        with mock.patch.object(sessexec, "identity", lambda pid: {"start": 9, "loginuid": 1000}), \
+                mock.patch.object(sessexec, "_start", lambda pid: 9):
+            sessexec._note_boot("/usr/sbin/update-initramfs", 77)
+            self.assertIsNone(sessexec.boot_runs()[0]["exit"])
+            self.assertEqual(bootcheck.history(time.time(), time.time())[0], "tool")
+            sessexec.observe_exit(77, 0)
+            self.assertIsNotNone(sessexec.boot_runs()[0]["exit"])
+            self.assertEqual(sessexec.boot_runs(time.time() + 7200), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
