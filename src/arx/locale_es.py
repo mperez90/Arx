@@ -2876,6 +2876,16 @@ ES = {
         'colector inalcanzable ({why})',
     "check this host's outbound network; Arx works without the collector":
         'revisa la red saliente de este host; Arx funciona sin el colector',
+    'the name does not resolve':
+        'el nombre no se resuelve',
+    'no answer in time':
+        'no contesta a tiempo',
+    'connection refused':
+        'conexión rechazada',
+    'the secure connection could not be established':
+        'no se pudo establecer la conexión segura',
+    'the connection failed':
+        'la conexión falló',
     'collector answered {code}':
         'el colector contestó {code}',
     'try again later; Arx works without the collector':

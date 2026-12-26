@@ -2419,6 +2419,17 @@ def _verdicts_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -
     return verdicts
 
 
+_MD_HEADING = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
+_MD_STRONG = re.compile(r"\*\*(?=\S)([^*\n]*[^*\s])\*\*")
+_MD_CODE = re.compile(r"`([^`\n]+)`")
+
+
+def _console_text(text: str) -> str:
+    """El texto de la IA para la consola y el journal, que no pintan Markdown: sin las marcas de título, negrita y
+    código; lo que dicen se queda igual."""
+    return _MD_CODE.sub(r"\1", _MD_STRONG.sub(r"\1", _MD_HEADING.sub("", text)))
+
+
 def _print_sweep(findings: list[dict], outcomes: list[dict], verbose: bool) -> None:
     if not findings:
         print(tr("  no deviations from the baseline ✓"))
@@ -3851,7 +3862,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if not once or protect:   # una intrusión confirmada se contiene en el acto (y lo pendiente sin respuesta, al minuto)
             signals = _last_signals[0] if _last_signals[0] is not None else findings
             for rep in _quietly(functools.partial(_intrusions, signals, cfg, protect), []) or []:
-                print("\n  ⚠ " + str(rep.get("summary") or "").replace("\n", "\n  "))
+                print("\n  ⚠ " + _console_text(str(rep.get("summary") or "")).replace("\n", "\n  "))
         new = [o for o in outcomes if o.get("new")]
         if verbose or new or once:
             print(tr("\n— sweep {v} —", v=baseline._now()))
@@ -3870,9 +3881,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             print(tr("  ⚠ the analysis failed ({name}); local defense continues.",
                      name=type(e).__name__))
         if assessment:
-            print(tr("\n▸ Engine (LLM):\n  ") + assessment.replace("\n", "\n  "))
+            print(tr("\n▸ Engine (LLM):\n  ") + _console_text(assessment).replace("\n", "\n  "))
         for rep in slow.reports:
-            print("\n" + rep["summary"])
+            print("\n" + _console_text(rep["summary"]))
         if not once and response._is_linux_root():
             from arx.modules import witness
             _quietly(lambda: witness.note_sweep(enforce, interval), None)  # el latido dice cuándo barrió por última vez
