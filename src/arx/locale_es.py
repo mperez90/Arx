@@ -6978,6 +6978,12 @@ ES = {
         'convertido en permanente; sin informe: este host no está en la red de Arx o aquí no hay nada que se pueda informar (arx network status)',
     'sample too large':
         'muestra demasiado grande',
+    "⚠ {unit} did not finish restarting in {s} s: look at  systemctl status {unit}":
+        "⚠ {unit} no acabó de reiniciarse en {s} s: mira  systemctl status {unit}",
+    "⚠ {unit} has not started again in {s} s: look at  systemctl status {unit}":
+        "⚠ {unit} no ha vuelto a arrancar en {s} s: mira  systemctl status {unit}",
+    "⚠ Self-protection is still off: its processes could not be renewed.":
+        "⚠ La autoprotección sigue apagada: no se pudieron renovar sus procesos.",
     'the isolated analysis did not finish':
         'el análisis aislado no terminó',
     "   Arx network (peer jury): report the attackers this server confirms and, when drawn as a juror, judge\n   what other Arx report, with your AI and this server's own history. Nothing of this server leaves\n   it but the attacker's address, detector codes and sandbox verdicts (and, only if you allow it, the\n   attacker's binaries, encrypted for the jurors); at most {n} reviews a day.  See it:  arx network status":

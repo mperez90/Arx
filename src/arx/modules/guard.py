@@ -3687,6 +3687,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
+        if _unit:   # lo que dejó en marcha un guardián que no llegó a pararse en orden
+            from arx.modules import maintenance as _maintenance
+            _spawn(lambda: _quietly(_maintenance.stop_left, []), "arx-maint-left")
     if not once:
         _gate_admins_bg[0] = True            # 04-M6: quién administra (para el gate), en su hilo, no en el del barrido
         sensors.defer_window_writes(True)    # 04-B4: las ventanas de autenticación, a disco cada minuto como mucho
