@@ -250,6 +250,18 @@ class Quit(World):
         self.assertTrue(pkgaccounts.adopt(["mosquitto"], ["1000"], quits=True))
         self.assertEqual(list(pkgaccounts.gone()), ["mosq"])
 
+    def test_installed_again_is_born_again(self):
+        before = dict(self.files)
+        for again in range(2):
+            self.drop()
+            self.assertTrue(pkgaccounts.adopt(["redis-server"], ["1000"], quits=True))
+            self.assertEqual((list(pkgaccounts.made()), list(pkgaccounts.gone())), ([], ["redis"]))
+            self.files.update(before)
+            at = time.time()
+            self.assertTrue(pkgaccounts.adopt(["redis-server"], ["1000"]))
+            self.assertEqual((list(pkgaccounts.made()), list(pkgaccounts.gone())), (["redis"], []))
+            self.assertGreaterEqual(pkgaccounts.made()["redis"]["at"], at)
+
     def test_forgotten_when_it_is_back(self):
         before = dict(self.files)
         self.drop()
@@ -300,7 +312,7 @@ class Quit(World):
         self.assertFalse(pkgaccounts.adopt(["redis-server"], ["1000"], quits=True))
 
 
-class Story(World):
+class StoryBase(World):
     def setUp(self):
         super().setUp()
         from arx.modules import baseline, burst, provenance
@@ -336,8 +348,12 @@ class Story(World):
                 "target": {"proto": proto, "port": int(port), "exposed": exposed}}
 
     def sweep(self, *findings):
-        return pkgstory.absorb([dict(f) for f in findings], self.base)
+        out = pkgstory.absorb([dict(f) for f in findings], self.base)
+        pkgstory.told()
+        return out
 
+
+class Story(StoryBase):
     def test_one_incident(self):
         out = self.sweep(self.service(), self.listen())
         self.assertEqual([(f["kind"], f["sev"]) for f in out], [("package_installed", "low")])
@@ -590,6 +606,119 @@ class Story(World):
         self.assertEqual(pkgstory._unit("exim4.service", {"exim4-base"}), "no")
 
 
+class Runs(StoryBase):
+    """Qué acciones son la misma instalación, y cuándo y cómo se cuenta."""
+
+    def act(self, name, kind, at, took=2, **over):
+        self.windows.setdefault(name, []).append({"t0": at, "t1": at + took, "ver": "1", "kind": kind, **over})
+
+    def setUp(self):
+        super().setUp()
+        self.now = float(int(time.time()))
+        self.windows = {}
+
+    def history(self, *entries):
+        day = lambda t: time.strftime("%Y-%m-%d  %H:%M:%S", time.localtime(t))  # noqa: E731
+        path = os.path.join(self.tmp.name, "history.log")
+        Path(path).write_text("".join(
+            f"\nStart-Date: {day(a)}\nCommandline: apt-get install {name}\n" +
+            (f"Requested-By: {by} (1000)\n" if by else "") + f"Install: {name}:arm64 (1)\nEnd-Date: {day(b)}\n"
+            for a, b, name, by in entries))
+        self.patch(pkgstory, "APT_HISTORY", path)
+
+    def test_what_another_package_triggers_does_not_lengthen_it(self):
+        self.act("redis-server", "install", self.now - 100)
+        self.act("man-db", "trigproc", self.now - 90, 40)
+        self.act("mosquitto", "install", self.now - 40)
+        self.assertEqual([list(r["packages"]) for r in pkgstory.installs(self.now)], [["redis-server"], ["mosquitto"]])
+        self.assertEqual(pkgstory.installs(self.now)[0]["t1"], self.now - 98)
+
+    def test_removed_in_between_is_another_one(self):
+        self.act("redis-server", "install", self.now - 100)
+        self.act("redis-server", "remove", self.now - 95, 1, ver="<none>")
+        self.act("redis-server", "install", self.now - 90)
+        self.assertEqual(len(pkgstory.installs(self.now)), 2)
+        self.patch(pkgstory, "_installed", lambda n: True)
+        self.assertEqual([list(r["packages"]) for r in pkgstory.removals(self.now)], [["redis-server"]])
+        self.windows["redis-server"].pop()
+        self.assertEqual(pkgstory.removals(self.now), [])   # la retirada que no llegó a hacerse
+
+    def test_another_person_is_another_one(self):
+        self.history((self.now - 101, self.now - 97, "redis-server", "mpz"), (self.now - 91, self.now - 87, "nmap", "ana"))
+        self.act("redis-server", "install", self.now - 100)
+        self.act("nmap", "install", self.now - 90)
+        runs = pkgstory.installs(self.now)
+        self.assertEqual([(list(r["packages"]), pkgstory._apt_entry(r)) for r in runs],
+                         [(["redis-server"], (["mpz"], {"redis-server"})), (["nmap"], (["ana"], {"nmap"}))])
+        self.history((self.now - 101, self.now - 97, "redis-server", "mpz"), (self.now - 91, self.now - 87, "nmap", "mpz"))
+        self.assertEqual(len(pkgstory.installs(self.now)), 1)
+        self.windows = {}
+        self.act("redis-server", "install", self.now - 100, pid=1, auid="1000")
+        self.act("nmap", "install", self.now - 90, pid=2, auid="1001")
+        self.assertEqual(len(pkgstory.installs(self.now)), 2)
+
+    def test_one_that_was_cut_is_told_without_waiting_for_its_deadline(self):
+        self.act("redis-server", "install", self.now - 80, t1=None, seen=self.now - 60)
+        self.assertEqual([f["kind"] for f in self.sweep(self.service())], ["package_installed"])
+        found = pkgtx._parse([time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) + " " + text for t, text in (
+            (self.now - 90, "install redis-server:arm64 <none> 1"), (self.now - 85, "status unpacked redis-server:arm64 1"),
+            (self.now - 10, "startup archives unpack"))])
+        self.windows = found
+        self.assertEqual(pkgstory.installs(self.now)[0]["quiet"], self.now - 85)
+
+    def test_an_update_says_so(self):
+        self.act("redis-server", "upgrade", self.now - 60, ver="2", old="1")
+        self.assertIn("se actualizó redis-server 2", self.sweep(self.service())[0]["detail"])
+        self.windows, pkgstory._load()["runs"] = {}, {}
+        self.act("redis-server", "upgrade", self.now - 60, ver="2", old="2")
+        self.assertIn("se instaló redis-server 2", self.sweep(self.service())[0]["detail"])
+
+    def test_another_version_in_the_same_run_is_told(self):
+        self.act("redis-server", "install", self.now - 80)
+        self.assertEqual(len(self.sweep(self.service())), 1)
+        self.act("redis-server", "upgrade", self.now - 60, ver="2", old="1")
+        out = self.sweep()
+        self.assertEqual([f["burst"]["phase"] for f in out], ["update"])
+        self.assertIn("redis-server 2", out[0]["detail"])
+
+    def test_it_counts_as_told_once_registered(self):
+        self.act("redis-server", "install", self.now - 80)
+        first = pkgstory.absorb([self.service()], self.base)
+        pkgstory.clear()                                      # se paró antes de registrarlo
+        again = pkgstory.absorb([], self.base)
+        self.assertEqual([f["fp_key"] for f in again], [f["fp_key"] for f in first])
+        self.assertNotIn("burst", again[0])
+        pkgstory.told({again[0]["fp_key"]})                   # no se pudo registrar
+        self.assertEqual(len(pkgstory.absorb([], self.base)), 1)
+        pkgstory.told()
+        pkgstory.clear()
+        self.assertEqual(pkgstory.absorb([], self.base), [])
+
+    def test_what_waits_survives_a_sweep_that_fails(self):
+        f = {"kind": "account_new", "sev": "low", "detail": "x", "target": {"user": "redis", "uid": 111}}
+        self.act("redis-server", "install", self.now - 10)
+        self.patch(pkgaccounts, "waiting", lambda: True)
+        self.assertEqual(self.sweep(f), [])
+        with mock.patch.object(pkgstory, "_note_owners", side_effect=OSError("x")), self.assertRaises(OSError):
+            self.sweep()
+        pkgstory.clear()
+        self.assertEqual([h["f"]["kind"] for h in pkgstory._load()["held"]], ["account_new"])
+
+    def test_an_environment_file_without_an_answer_waits(self):
+        from arx.modules import provenance
+        env = os.path.join(self.tmp.name, "redis")
+        Path(env).write_text("A=1\n")
+        self.strict[env] = "no"
+        self.patch(guard, "_unit_env_files", lambda u: [env])
+
+        def owner(path):
+            if path == env:
+                raise provenance.NoAnswer("x")
+            return self.owner.get(path)
+        self.patch(provenance, "package_of", owner)
+        self.assertEqual(pkgstory._unit("redis-server.service", {"redis-server": "1"}), "pending")
+
+
 class Removed(Story):
     """Quitar un paquete: una entrada con lo que se fue con él."""
 
@@ -696,6 +825,15 @@ class Removed(Story):
         self.windows = {"redis-server": [{**self.gone["redis-server"][0], "t1": None}]}
         with mock.patch.object(pkgtx, "_end", lambda w: w["t1"]):
             self.assertEqual([f.get("postponed") for f in self.sweep(self.missing(self.conf))], [True])
+
+    def test_its_account_is_told_though_it_is_back(self):
+        now = time.time()
+        gone = {"redis": {"line": "redis:x:111:", "at": now - 55, "auids": [], "packages": ["redis-server"]}}
+        self.windows = self.gone
+        with mock.patch.object(pkgaccounts, "gone", lambda: gone), mock.patch.object(pkgstory, "SETTLE_S", 300):
+            self.assertEqual(self.sweep(), [])
+        out = self.sweep()                                    # y ya no consta como quitada
+        self.assertEqual([f["target"]["accounts"] for f in out], [["redis"]])
 
     def test_nothing_watched_nothing_said(self):
         self.windows = {"libatomic1": self.gone["redis-server"]}

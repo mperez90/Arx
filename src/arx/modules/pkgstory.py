@@ -37,6 +37,7 @@ MAX_RUNS, MAX_PORTS, MAX_HELD, MAX_NAMED = 32, 128, 64, 4
 KIND = "package_installed"
 KIND_GONE = "package_removed"
 _GONE = frozenset({"remove", "purge", "erase", "erased", "obsolete", "obsoleted"})   # las acciones que quitan
+_UPDATES = frozenset({"upgrade", "update", "downgrade"})   # y las que cambian de versión uno que ya estaba
 PIECES = ("accounts", "services", "ports", "programs")
 SEVS = ("low", "med", "high")
 SYSV_DIR = "/run/systemd/generator.late/"   # unidades que systemd saca de un guion de /etc/init.d
@@ -65,7 +66,7 @@ MANAGERS = frozenset(d + t for d in ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/
     "apt", "apt-get", "aptitude", "dpkg", "dpkg-deb", "dpkg-split", "dpkg-trigger", "dpkg-preconfigure", "rpm",
     *procnames.RPM_FRONTENDS)) | {
     "/usr/lib/apt/methods/" + t for t in ("http", "https", "gpgv", "file", "store")}
-_state: dict = {"data": None}
+_state: dict = {"data": None, "said": {}}   # `said`: lo que se acaba de contar y aún no se sabe registrado
 
 
 def _path():
@@ -84,34 +85,63 @@ def _load() -> dict:
 
 
 def clear() -> None:
-    _state["data"] = None
+    _state.clear()
+    _state.update(data=None, said={})
 
 
 # ── la instalación en curso ──────────────────────────────────────────────────
 def _runs(now: float, gone: bool) -> list[dict]:
     """Las tandas recientes de acciones que ponen (o que quitan) paquetes, enteras: la clave de una no cambia mientras
-    se la mira."""
+    se la mira. Otra persona, o un paquete que entre medias hizo el camino contrario, empieza otra tanda.
+    `quiet`: desde cuándo no se sabe de ella; `later`: los que se volvieron a poner (o a quitar) después."""
     from arx.modules import pkgtx
-    acts = []
+    acts, other = [], {}
     for name, ws in pkgtx.windows().items():
         for w in ws:
-            if (w["kind"] in _GONE) == gone:   # (en rpm la ventana empieza antes de la operación, por si acaso)
-                acts.append((w["t1"] if "pid" in w else w["t0"], pkgtx._end(w), name, w))
+            begin = w["t1"] if "pid" in w else w["t0"]   # (en rpm la ventana empieza antes de la operación, por si acaso)
+            if (w["kind"] in _GONE) == gone:
+                acts.append((begin, pkgtx._end(w), name, w))
+            elif not gone or w["kind"] in pkgtx._PUTS:
+                other.setdefault(name, []).append(begin)
     runs: list[dict] = []
+    at: dict[str, float] = {}   # la última vez de cada paquete
     for begin, end, name, w in sorted(acts, key=lambda a: a[0]):
         puts = gone or w["kind"] in pkgtx._PUTS
         last = runs[-1] if runs else None
+        mine = last is not None and name in last["packages"]
+        if not puts and not mine:   # lo que dispara en otro paquete (man-db, libc-bin) no es de esta tanda ni la alarga
+            continue
         # configurar o disparar algo de lo que se acaba de poner sigue siendo la misma instalación
-        gap = PORT_AFTER_S if last and not puts and name in last["packages"] else RUN_GAP_S
-        if last is None or last["t1"] is not None and begin - last["t1"] > gap:
-            last = {"key": ("r" if gone else "") + str(int(begin)), "t0": begin, "t1": begin, "packages": {}}
+        gap = RUN_GAP_S if puts else PORT_AFTER_S
+        who = _who(w, begin) if puts else None
+        if last is None or last["t1"] is not None and begin - last["t1"] > gap or \
+                puts and mine and any(at[name] < t <= begin for t in other.get(name, ())) or \
+                who is not None and last["who"] not in (None, who):
+            last = {"key": ("r" if gone else "") + str(int(begin)), "t0": begin, "t1": begin, "quiet": begin, "who": who,
+                    "packages": {}, "fresh": set(), "later": set()}
             runs.append(last)
         last["t1"] = None if end is None or last["t1"] is None else max(last["t1"], end)
+        last["quiet"] = max(last["quiet"], float(w.get("seen") or end or begin))
         if puts:
+            at[name] = begin
+            last["who"] = last["who"] if who is None else who
             ver = str(w.get("ver") or "")
             if ver != "<none>" or name not in last["packages"]:
                 last["packages"][name] = "" if ver == "<none>" else ver
+            if w["kind"] not in _UPDATES or w.get("old") == ver:
+                last["fresh"].add(name)
+            if any(t >= begin for t in other.get(name, ())):
+                last["later"].add(name)
     return [r for r in runs if r["packages"] and (r["t1"] is None or now - r["t1"] < RUN_RECENT_S)]
+
+
+def _who(w: dict, at: float) -> str | None:
+    """Quién pidió una acción: el usuario de la sesión (rpm) o el que anotó apt; "" si apt anotó que nadie con sudo, None
+    si no consta."""
+    if "pid" in w:
+        return str(w["auid"]) if w.get("auid") is not None else None
+    last = next((e for e in reversed(_apt_log()) if e["start"] <= at), None)
+    return last["by"] or "" if last and (last["end"] is None or at <= last["end"] + 2) else None
 
 
 def installs(now: float) -> list[dict]:
@@ -120,11 +150,11 @@ def installs(now: float) -> list[dict]:
 
 
 def removals(now: float) -> list[dict]:
-    """Las retiradas recientes, igual, con los paquetes que ya no están instalados."""
+    """Las retiradas recientes, igual, con los paquetes que ya no están instalados o que se volvieron a poner después."""
     out = []
     for r in _runs(now, True):
         if r["t1"] is not None:
-            r["packages"] = {n: v for n, v in r["packages"].items() if not _installed(n)}
+            r["packages"] = {n: v for n, v in r["packages"].items() if n in r["later"] or not _installed(n)}
         if r["packages"]:
             out.append(r)
     return out
@@ -157,36 +187,54 @@ def _apt_requester(run: dict) -> list[str]:
     return _apt_entry(run)[0]
 
 
-def _apt_entry(run: dict) -> tuple[list[str], set[str]]:
-    """(quién, qué paquetes pidió por su nombre), de lo que anotó apt de esa instalación."""
-    from arx.modules import actionlog
+def _apt_log() -> list[dict]:
+    """Lo último que anotó apt: [{start, end (None: aún en marcha), by, names (pedidos por su nombre), words}]."""
+    from arx.modules import actionlog, statsig
     try:
         with open(APT_HISTORY, "rb") as f:
+            sig = (APT_HISTORY, statsig.sig(os.fstat(f.fileno())))
+            if _state.get("apt_sig") == sig:
+                return _state["apt"]
             f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
             text = f.read().decode("utf-8", "replace")
     except OSError:
-        return [], set()
-    out, asked, start, by, names = [], set(), None, None, set()
+        return []
+    out: list[dict] = []
+    e: dict | None = None
     for line in textlines(text):
         k, _, v = line.partition(": ")
         if k == "Start-Date":
-            start, by = actionlog._local_epoch(v.replace("  ", " ").strip()), None
-            names = set()
+            start = actionlog._local_epoch(v.replace("  ", " ").strip())
+            e = None if start is None else {"start": start, "end": None, "by": None, "names": set(), "words": set()}
+            out += [e] if e else []
+        elif e is None:
+            continue
         elif k == "Requested-By" and (m := re.match(r"^(\S+) \(\d+\)", v.strip())):
-            by = m.group(1)
-        elif k == "Install" and not run["key"].startswith("r"):   # «redis-server:arm64 (7.0), libatomic1:arm64 (14.2, automatic)»
-            names = {m[1] for m in re.finditer(r"([^\s:,()]+)(?::\w+)? \(([^)]*)\)", v) if "automatic" not in m[2]}
-        elif k == "Commandline" and run["key"].startswith("r"):   # «apt-get purge -y exim4 redis-server:arm64»
-            names = {t.partition("=")[0].partition(":")[0] for t in v.split()}
-        elif k == "End-Date" and start is not None:
-            end = actionlog._local_epoch(v.replace("  ", " ").strip())
-            if end is not None and start <= run["t0"] + 2 and end >= run["t0"] - 2:
-                asked |= names
-                out += [by] if by else []
-            start = None
-    if start is not None and 0 <= run["t0"] + 2 - start < RUN_RECENT_S:   # aún en marcha
-        asked |= names
-        out += [by] if by else []
+            e["by"] = m.group(1)
+        elif k == "Install":   # «redis-server:arm64 (7.0), libatomic1:arm64 (14.2, automatic)»
+            e["names"] = {m[1] for m in re.finditer(r"([^\s:,()]+)(?::\w+)? \(([^)]*)\)", v) if "automatic" not in m[2]}
+        elif k == "Commandline":   # «apt-get purge -y exim4 redis-server:arm64»
+            e["words"] = {t.partition("=")[0].partition(":")[0] for t in v.split()}
+        elif k == "End-Date":
+            e["end"] = actionlog._local_epoch(v.replace("  ", " ").strip())
+            if e["end"] is None:
+                out.pop()
+            e = None
+    for x in out[:-1]:   # solo la última puede seguir en marcha: a las demás las cortaron
+        x["end"] = x["start"] if x["end"] is None else x["end"]
+    _state.update(apt_sig=sig, apt=out)
+    return out
+
+
+def _apt_entry(run: dict) -> tuple[list[str], set[str]]:
+    """(quién, qué paquetes pidió por su nombre), de lo que anotó apt de esa instalación."""
+    out, asked = [], set()
+    for e in _apt_log():
+        ran = 0 <= run["t0"] + 2 - e["start"] < RUN_RECENT_S if e["end"] is None else \
+            e["start"] <= run["t0"] + 2 and e["end"] >= run["t0"] - 2
+        if ran and run.get("who") in (None, e["by"] or ""):
+            asked |= e["words"] if run["key"].startswith("r") else e["names"]
+            out += [e["by"]] if e["by"] else []
     return out, asked
 
 
@@ -256,7 +304,11 @@ def _unit(unit: str, packages) -> str:
     for path in guard._unit_env_files(unit):
         path = path.lstrip("-")
         if os.path.lexists(path) and guard._pkg_file_strict(path) != "ok":
-            pkg = provenance.package_of(path)
+            try:
+                pkg = provenance.package_of(path)
+            except provenance.NoAnswer:
+                out.append("pending")
+                continue
             out.append("ok" if (provenance.conffile_intact(path, pkg) is True if pkg else _made_env(path, packages))
                        else "no")
     return _worst(out)
@@ -462,8 +514,12 @@ def _finding(run: dict, story: dict) -> dict:
     shown = names[:max(1, min(MAX_NAMED, max(asked, len(story.get("services", [])) + len(tools))))]
     what = _join([f"{p} {re.sub('^[0-9]+:', '', packages[p])}".strip() for p in shown] +
                  [""] * (len(names) - len(shown)), len(shown))
-    said = tr("{what} was installed (signed repository; {manager}, started by {who})", what=what, manager=manager,
-              who=by) if by else tr("{what} was installed (signed repository; {manager})", what=what, manager=manager)
+    if run.get("fresh", packages) & set(shown):
+        said = tr("{what} was installed (signed repository; {manager}, started by {who})", what=what, manager=manager,
+                  who=by) if by else tr("{what} was installed (signed repository; {manager})", what=what, manager=manager)
+    else:
+        said = tr("{what} was updated (signed repository; {manager}, started by {who})", what=what, manager=manager,
+                  who=by) if by else tr("{what} was updated (signed repository; {manager})", what=what, manager=manager)
     left = []
     shells = story.get("shells") or {}
     if closed := [n for n in story.get("accounts", []) if n not in shells]:
@@ -507,7 +563,8 @@ def _still(name: str, made: dict) -> bool:
 def _again(run: dict, story: dict, f: dict, now: float) -> dict | None:
     """El incidente, si dice algo que no se había dicho. Una pieza más pone al día la misma entrada sin volver a
     notificar; solo se notifica otra vez si sube la gravedad."""
-    parts = {f"{k}|{x}" for k in (*PIECES[:3], "files") for x in story.get(k, [])} | {f"p|{p}" for p in run["packages"]}
+    parts = {f"{k}|{x}" for k in (*PIECES[:3], "files") for x in story.get(k, [])} | \
+        {f"p|{p}|{v}" for p, v in run["packages"].items()}
     n = int(story.get("n") or 0) + 1
     rises = n > 1 and SEVS.index(f["sev"]) > SEVS.index(story.get("sev", "low"))
     if n > 1:
@@ -516,9 +573,21 @@ def _again(run: dict, story: dict, f: dict, now: float) -> dict | None:
         at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now))
         f["burst"] = {"n": n, "window_s": int(max(0, now - run["t0"])), "phase": "escalated" if rises else "update",
                       "changes": [{"at": at, "sev": f["sev"], "what": f["detail"][:200]}], "omitted": n - 1}
-    story.update(said=sorted(parts | set(story.get("said") or ())), n=n,
-                 sev=f["sev"] if n == 1 or rises else story["sev"])
+    _state["said"][f["fp_key"]] = (run["key"], {"said": sorted(parts | set(story.get("said") or ())), "n": n,
+                                                "sev": f["sev"] if n == 1 or rises else story["sev"]})
     return f
+
+
+def told(failed=()) -> None:
+    """Los incidentes del barrido ya están registrados (menos los `failed`): desde ahora solo se cuenta lo que añadan."""
+    said, _state["said"] = _state["said"], {}
+    d, new = _load(), False
+    for fp, (key, what) in said.items():
+        if fp not in failed and key in d["runs"]:
+            d["runs"][key].update(what)
+            new = True
+    if new:
+        config.write_json(_path(), d, soft=True)
 
 
 def _tell(run: dict, runs: list[dict], now: float) -> dict | None:
@@ -537,7 +606,7 @@ def _tell(run: dict, runs: list[dict], now: float) -> dict | None:
     story = _load()["runs"].get(run["key"])
     if not story or not any(story.get(k) for k in PIECES):
         return None
-    if not any(_exposed(p) for p in story.get("ports", [])) and now - run["t1"] < SETTLE_S:
+    if not any(_exposed(p) for p in story.get("ports", [])) and now - run["quiet"] < SETTLE_S:
         return None
     return _again(run, story, _finding(run, story), now)
 
@@ -604,7 +673,7 @@ def _no_unit(unit: str) -> bool:
 def _tell_gone(run: dict, runs: list[dict], now: float) -> dict | None:
     """El incidente de una retirada, si se llevó algo de lo que Arx vigila o quitó algo que protege."""
     from arx.modules import pkgaccounts
-    if run["t1"] is None or now - run["t1"] < SETTLE_S:
+    if run["t1"] is None:
         return None
     d = _load()
     # sus puertos, si las unidades que escuchaban ya no existen (con el paquete aún puesto a medias, siguen contando)
@@ -622,6 +691,8 @@ def _tell_gone(run: dict, runs: list[dict], now: float) -> dict | None:
     story["ports"] = story.get("ports", []) + [p for p in ports if p not in story.get("ports", [])]
     if lost:
         story["accounts"] = story.get("accounts", []) + [n for n in lost if n not in story.get("accounts", [])]
+    if now - run["quiet"] < SETTLE_S:   # (apuntado ya: si se vuelve a instalar enseguida, dejará de constar)
+        return None
     return _again(run, story, _finding_gone(run, story, guards), now)
 
 
@@ -667,6 +738,7 @@ def absorb(findings: list[dict], base: dict) -> list[dict]:
     before = repr(d)
     held = [h for h in d["held"] if isinstance(h, dict) and isinstance(h.get("f"), dict)]
     d["held"] = []
+    _state["said"] = {}
     candidates = findings + [{**h["f"], "_held": h["at"]} for h in held]
     try:
         runs, gone = installs(now), removals(now)
@@ -698,6 +770,9 @@ def absorb(findings: list[dict], base: dict) -> list[dict]:
         for key in [k for k in d["runs"] if k not in alive][:max(0, len(d["runs"]) - MAX_RUNS)]:
             del d["runs"][key]
         return out
+    except Exception:
+        d["held"] = held   # salen una sola vez: esperan al barrido siguiente
+        raise
     finally:
         if repr(d) != before:
             config.write_json(_path(), d, soft=True)

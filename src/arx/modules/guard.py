@@ -1920,18 +1920,20 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings = [f for f in findings if learning_keeps(f)]
     sweepcache.end_sweep()  # las respuestas (bloquear, cerrar una sesión) preguntan de nuevo, no leen lo del barrido
     _quietly(lambda: intel.prefetch(findings), None)  # W11: la reputación de las IP, ya, en otro hilo
-    outcomes = []
+    outcomes, failed = [], set()
     with response.findings_batch():   # 04-M3: findings.json se escribe una vez por barrido, no una por hallazgo
         for f in findings:
             try:
                 with selfprofile.section("guard:response.handle (each finding)"):
                     outcomes.append(response.handle(f, enforce=acts_on(f, enforce, protect), cfg=cfg))
             except Exception as e:  # un hallazgo hostil no puede dejar el host sin guardia
+                failed.add(f.get("fp_key"))
                 outcomes.append({"new": False, "tier": 0, "sev": f.get("sev"), "detail": f.get("detail"),
                                  "status": tr("error processing the finding ({name})",
                                               name=type(e).__name__)})
     from arx.modules import workwin   # 0.1.3 (decision 7): the class of each finding in the work window of its session
     _quietly(lambda: workwin.classify_sweep(findings, outcomes), None)
+    _quietly(lambda: pkgstory.told(failed), None)
     if scopes:  # después de registrar lo de ahora: lo que se va hoy y vuelve mañana avisa otra vez
         _quietly(lambda: response.settle_state(
             present | {response.fingerprint({"fp_key": r}) for r in burst.open_roots()}, scopes), 0)

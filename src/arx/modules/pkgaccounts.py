@@ -297,18 +297,23 @@ def adopt(packages: list[str], auids: list[str], quits: bool = False) -> bool:
         if change is None:
             return False
         new, lost = change
+        made, gone = d.setdefault("made", {}), d.setdefault("gone", {})
+        if gone and not quits:   # la que se quitó hace un momento y vuelve igual que en la referencia
+            have = _records(_read("/etc/passwd")) or {}
+            new = {**{n: m["line"] for n, m in gone.items() if ":".join(have.get(n, ())) == m["line"]}, **new}
         if lost and not quits or (set(new) | set(lost)) & set(d.get("foreign") or ()) or open_story(auids):
             return False
-        made, gone = d.setdefault("made", {}), d.setdefault("gone", {})
         if quits:   # (y la que nació y se fue antes de que la referencia llegara a tenerla)
             have = _records(_read("/etc/passwd")) or {}
             lost = {**({n: m["line"] for n, m in made.items() if n not in have} if have else {}), **lost}
         for name, line in lost.items():
             if (gone.get(name) or {}).get("line") != line:
                 gone[name] = {"line": line, "at": time.time(), "packages": packages, "auids": auids}
+            made.pop(name, None)   # si vuelve, nace en otra instalación
         for name, line in new.items():
             if (made.get(name) or {}).get("line") != line:
                 made[name] = {"line": line, "at": time.time(), "packages": packages, "auids": auids}
+            gone.pop(name, None)
         for name in sorted(made, key=lambda n: made[n]["at"])[:-MAX_MADE]:
             del made[name]
         for name in sorted(gone, key=lambda n: gone[n]["at"])[:-MAX_MADE]:

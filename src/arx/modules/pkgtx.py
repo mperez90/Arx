@@ -204,7 +204,7 @@ def _parse(lines: list[str]) -> dict[str, list[dict]]:
         if kind == "startup" and at is not None:
             for w in left:
                 if w["t1"] is None:
-                    w.update(t1=max(w["t0"], min(at, seen + DEFER_MAX_S)), cut=True)
+                    w.update(t1=max(w["t0"], min(at, seen + DEFER_MAX_S)), cut=True, seen=max(w["t0"], seen))
             left = []
         seen = seen if at is None else at
         if len(parts) < 5:
@@ -324,7 +324,7 @@ def _ops_windows() -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
     for o in _load_ops():
         out.setdefault(o["name"], []).append({"t0": o["at"] - TX_LEAD_S, "t1": o["at"], "ver": o.get("ver", ""),
-                                              "kind": o.get("op", ""), "pid": o["pid"]})
+                                              "kind": o.get("op", ""), "pid": o["pid"], "auid": o.get("auid")})
     return out
 
 

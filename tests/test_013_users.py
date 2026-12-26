@@ -289,6 +289,12 @@ class HostWidePaths(Tree):
         inv = self.inv(caps={"/usr/bin/python3": "cap_setuid"})
         self.assertEqual(inv["alice"]["level"], 2)    # no puede ejecutarlo
 
+    def test_the_installed_setuid_is_named_before_its_copies(self):
+        st = os.lstat(self.write("usr/local/bin/x", "", 0o4755))
+        inv = self.inv(suid=[("/tmp/x", st, None), ("/var/tmp/x", st, None), ("/usr/local/bin/x", st, None)])
+        paths = [p["evidence"]["paths"] for p in inv["alice"]["paths"] if p["code"] == "suid_unpackaged"]
+        self.assertEqual(paths, [["/usr/local/bin/x"], ["/tmp/x"], ["/var/tmp/x"]])
+
     def test_a_dangerous_capability_on_a_plain_program_is_high(self):
         self.write("usr/bin/tool", "", 0o755)
         inv = self.inv(caps={"/usr/bin/tool": "cap_dac_read_search,cap_net_raw"})

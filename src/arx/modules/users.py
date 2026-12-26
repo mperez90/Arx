@@ -2708,7 +2708,8 @@ def host_index(ctx: dict) -> dict:
     asked = [p for p, _st, pkg in ctx["suid"] if pkg == "?"]
     if asked and by_design is packaged_setuid:
         _claims_for(asked)   # dpkg-query no contestó: una sola pasada por los .md5sums para todas
-    for p, st, pkg in ctx["suid"]:
+    # el que está instalado, antes que sus copias en una carpeta temporal: es el primero que se nombra
+    for p, st, pkg in sorted(ctx["suid"], key=lambda s: s[0].startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/"))):
         if pkg is None and not root and _half_placed(p):
             unchecked.append((p, "?", "transaction"))
             continue

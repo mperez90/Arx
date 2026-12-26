@@ -16184,6 +16184,10 @@ ES = {
         'se instaló {what} (repositorio firmado; {manager}, lanzado por {who})',
     "{what} was installed (signed repository; {manager})":
         'se instaló {what} (repositorio firmado; {manager})',
+    "{what} was updated (signed repository; {manager}, started by {who})":
+        'se actualizó {what} (repositorio firmado; {manager}, lanzado por {who})',
+    "{what} was updated (signed repository; {manager})":
+        'se actualizó {what} (repositorio firmado; {manager})',
     "system account {names}":
         "cuenta de sistema {names}",
     "system account {names} (it cannot log in)":
