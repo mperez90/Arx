@@ -474,11 +474,12 @@ def _close(fds: list[int]) -> None:
             pass
 
 
-def told(st: dict | None, why: str | None) -> str:
+def told(st: dict | None, why: str | None, over: int = 0) -> str:
     """La línea del estado: qué se apunta, y lo que queda sin mirar."""
     from arx.i18n import tr
+    unseen = [tr("{n} DNS queries or answers over the limit were counted but not examined", n=over)] if over else []
     if not isinstance(st, dict):
-        return tr("not traced: {why}", why=why or tr("the gate is not running"))
+        return "; ".join([tr("not traced: {why}", why=why or tr("the gate is not running")), *unseen])
     whys = st.get("why") or {}
     parts = [tr("who asks the local resolver is noted") if st.get("clients") else
              tr("who asks the local resolver is not known: {why}", why=whys.get("clients") or "?")]
@@ -486,6 +487,4 @@ def told(st: dict | None, why: str | None) -> str:
         parts.append(tr("containers with DNS of their own are not seen: {why}", why=whys.get("boxes") or "?"))
     elif st.get("boxes"):
         parts.append(tr("{n} container(s) watched from inside", n=st["boxes"]))
-    if st.get("over"):
-        parts.append(tr("{n} container queries over the limit were counted but not examined", n=st["over"]))
-    return "; ".join(parts)
+    return "; ".join([*parts, *unseen])
