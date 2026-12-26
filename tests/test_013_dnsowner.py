@@ -1,4 +1,5 @@
 """De quién es cada consulta DNS: contenedores, resolutores locales y lo que no se puede saber."""
+import contextlib
 import base64
 import collections
 import os
@@ -565,6 +566,7 @@ class Containers(Base):
         text = dnsowner.rules_text(table, 9)
         self.assertIn("add rule inet arx forward iifname @box_if udp dport 53 jump dnsbox", text)
         self.assertIn('counter name dnsbox_kept log prefix "arxdnsb:" group 9', text)
+        self.assertIn('log prefix "arxdnsc:" group 9 return\nadd rule inet arx dnsboxr counter name dns_over\n', text)
         self.assertEqual(dnsowner.rules_text("table inet arx {\n}\n", 9), "")
         rules, h = {}, 10
         for line in text.splitlines():
@@ -575,7 +577,7 @@ class Containers(Base):
         done = "table inet arx {\n\tset box_if {\n\t}\n\tchain dnsbox {\n\t}\n" + "".join(
             f"\tchain {c} {{\n" + "\n".join(r) + "\n\t}\n" for c, r in rules.items()) + "}\n"
         self.assertEqual(dnsowner.rules_text(done, 9), "")
-        self.assertIn("delete rule inet arx forward handle 10", dnsowner.rules_text(done.replace("dnsbox-v1", "dnsbox-v0"), 9))
+        self.assertIn("delete rule inet arx forward handle 10", dnsowner.rules_text(done.replace("dnsbox-v2", "dnsbox-v1"), 9))
 
 
 class NewContainers(Base):
@@ -807,6 +809,38 @@ class OverTheLimit(unittest.TestCase):
             dnsowner._count()
         self.assertEqual(dnsowner.status()["over"], 105)
 
+    def test_a_table_about_to_be_made_again_is_read_first(self):
+        self.count(dns_over=100)
+        kernel = {"dns_over": (0, 160)}
+
+        def load():
+            kernel.update(dns_over=(0, 0))
+            return True
+        with mock.patch("arx.modules.nftnl.counters", lambda: dict(kernel)):
+            self.assertFalse(dnsowner.remade(lambda: False))
+            self.assertEqual(dnsowner.status()["over"], 160)
+            self.assertTrue(dnsowner.remade(load))
+            self.assertEqual(dnsowner.status()["over"], 160)
+        self.assertEqual(self.count(dns_over=500), 660)          # aunque ya lleve más que antes
+
+    def test_tablestate_says_when_it_makes_the_table(self):
+        from arx.modules import tablestate
+        view = tablestate._View(*[None] * len(tablestate._View._fields))._replace(
+            pieces={}, ways={}, table=mock.Mock(sets={}))
+        self.count(dns_over=100)
+        with mock.patch("arx.modules.nftnl.counters", lambda: {"dns_over": (0, 130)}), \
+                mock.patch("arx.modules.profile.enforced_now", lambda: {}), \
+                mock.patch.object(tablestate, "_script", lambda *_a: lambda _saved: "x\n"), \
+                mock.patch.object(tablestate, "_blocks_lock", contextlib.nullcontext), \
+                mock.patch.object(tablestate.nftrules, "_load", lambda text: True):
+            self.assertTrue(tablestate._whole(view))
+        self.assertEqual(self.count(dns_over=200), 330)
+
+    def test_counters_that_are_put_again_start_from_zero(self):
+        self.count(dns_over=100, dnsbox_seen=50, dnsbox_kept=30)
+        dnsowner.new_counters("counter dns_over {\n")
+        self.assertEqual(self.count(dns_over=110, dnsbox_seen=60, dnsbox_kept=55), 135)
+
     def test_it_reaches_the_gate_without_containers(self):
         asked = []
 
@@ -827,11 +861,21 @@ class OverTheLimit(unittest.TestCase):
 
 class Status(unittest.TestCase):
     def test_told(self):
-        text = dnsasked.told({"clients": True, "can_box": True, "boxes": 2, "why": {}, "over": 30}, None)
+        text = dnsasked.told({"clients": True, "can_box": True, "boxes": 2, "why": {}}, None, 30)
         self.assertIn("2 contenedor(es)", text)
         self.assertIn("30 consultas", text)
         self.assertIn("no se sabe quién", dnsasked.told({"clients": False, "can_box": True, "why": {"clients": "x"}}, None))
         self.assertIn("apagado", dnsasked.told(None, "apagado"))
+        self.assertNotIn("límite", dnsasked.told(None, "apagado"))
+        text = dnsasked.told(None, "apagado", 30)
+        self.assertTrue("apagado" in text and "30 consultas" in text, text)
+
+    def test_the_gate_keeps_the_count_without_its_programs(self):
+        from arx.modules import selfprotect
+        cls = next(v for v in vars(selfprotect).values() if isinstance(v, type) and "_dns_asked" in vars(v))
+        gate = mock.Mock(da=None, da_why="apagado", da_over=0)
+        self.assertEqual(cls._dns_asked(gate, {"boxes": [], "over": 7}), {"ok": False, "why": "apagado"})
+        self.assertEqual(gate.da_over, 7)
 
 
 if __name__ == "__main__":

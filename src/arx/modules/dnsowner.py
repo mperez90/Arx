@@ -32,7 +32,7 @@ from arx.textio import textlines
 
 PREFIX_BOX, PREFIX_BOX_R = "arxdnsb:", "arxdnsc:"
 PREFIX_RELAY = "arxdnsf:"   # lo que manda el servicio de un gestor de contenedores
-TAG = "arxdnsbox-v1"
+TAG = "arxdnsbox-v2"
 RL_BOX = "dns_rlbox"
 RATE_BOX = "50/second burst 200 packets"       # por contenedor
 RATE_BOXES = "300/second burst 600 packets"    # entre todos
@@ -70,6 +70,7 @@ _SERVICE = re.compile(r"(?:[\w.@-]+\.slice/){1,3}(?:[\w.@-]+\.service|run-[\w.@-
 _RELAY_MARK = re.compile(r'comment "arxdnsf (\d+)"')
 
 _lock = threading.RLock()
+_counting = threading.RLock()   # quien cuenta y quien rehace la tabla son hilos distintos
 
 
 class _Ask:
@@ -740,22 +741,55 @@ def _search_of(boxes) -> set[str]:
     return out
 
 
+COUNTED = ((SEEN, KEPT), (dnstunnel.OVER,))
+
+
 def _unseen(counts: dict[str, int]) -> int:
     return max(0, counts.get(SEEN, 0) - counts.get(KEPT, 0)) + counts.get(dnstunnel.OVER, 0)
 
 
 def _over() -> int:
-    """Las consultas que pasaron de su límite sin mirarse: las de los contenedores y las que manda este host."""
-    return _state["over"] + _unseen(_state["counts"])
+    """Lo que pasó de su límite sin mirarse, consultas y respuestas: lo de los contenedores y lo de este host."""
+    with _counting:
+        return _state["over"] + _unseen(_state["counts"])
+
+
+def _set_apart(names) -> None:
+    """Lo que llevaban esos contadores se guarda aparte: los que vengan empiezan de cero."""
+    with _counting:
+        _state["over"] += _unseen({n: _state["counts"].pop(n) for n in names if n in _state["counts"]})
+
+
+def new_counters(present: str) -> None:
+    """Antes de poner las reglas en una tabla a la que le faltan los contadores."""
+    for group in COUNTED:
+        if any(f"counter {n} " not in present for n in group):
+            _set_apart(group)
+
+
+def remade(load) -> bool:
+    """`load` pone la tabla de nuevo y dice si entró: lo que llevaban los contadores hasta ese momento no se pierde."""
+    with _counting:
+        _count()
+        if not (done := load()):
+            return done
+        for group in COUNTED:
+            _set_apart(group)
+        return done
 
 
 def _count() -> None:
+    with _counting:
+        _read_counters()
+
+
+def _read_counters() -> None:
     from arx.modules import nftnl
     got = nftnl.counters()
     if not isinstance(got, dict):
         return
     old, new = _state["counts"], {}
-    for group in ((SEEN, KEPT), (dnstunnel.OVER,)):
+    for group in COUNTED:
         had = {n: old[n] for n in group if n in old}
         now = {n: got[n][1] for n in group if n in got}
         if len(now) < len(group):
@@ -780,12 +814,13 @@ def rules_text(present: str, group: int) -> str:
     lines = [f"delete rule inet arx {c} handle {h}" for c, h, _t in old]
     if f"set {RL_BOX} " not in present:
         lines.append(f"add set inet arx {RL_BOX} {{ type ether_addr; flags dynamic, timeout; timeout 1m; size 4096; }}")
-    lines += [f"add counter inet arx {n}" for n in (SEEN, KEPT) if f"counter {n} " not in present]
+    lines += [f"add counter inet arx {n}" for n in (SEEN, KEPT, dnstunnel.OVER) if f"counter {n} " not in present]
     lines += ["add chain inet arx dnsbox", "flush chain inet arx dnsbox", "add chain inet arx dnsboxr",
               "flush chain inet arx dnsboxr",
               f"add rule inet arx dnsbox counter name {SEEN} update @{RL_BOX} {{ ether saddr limit rate {RATE_BOX} }} "
               f"limit rate {RATE_BOXES} counter name {KEPT} log prefix \"{PREFIX_BOX}\" group {group}",
-              f"add rule inet arx dnsboxr limit rate {RATE_BOXES} log prefix \"{PREFIX_BOX_R}\" group {group}"]
+              f"add rule inet arx dnsboxr limit rate {RATE_BOXES} log prefix \"{PREFIX_BOX_R}\" group {group} return",
+              f"add rule inet arx dnsboxr counter name {dnstunnel.OVER}"]
     for chain, side, port, to in (("forward", "iifname", "dport", "dnsbox"), ("input", "iifname", "dport", "dnsbox"),
                                   ("forward", "oifname", "sport", "dnsboxr"), ("output", "oifname", "sport", "dnsboxr")):
         for match in (f"udp {port} 53", f"tcp {port} 53 tcp flags & psh == psh"):

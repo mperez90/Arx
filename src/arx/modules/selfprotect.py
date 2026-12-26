@@ -8085,12 +8085,13 @@ class Keeper:
 
     def _dns_asked(self, req: dict) -> dict:
         da = self.da
-        if da is None:
-            return {"ok": False, "why": self.da_why}
         try:
             boxes = req.get("boxes")
             if isinstance(boxes, list):
                 self.da_over = int(req.get("over") or 0)
+            if da is None:                         # sin quién lo apunte: lo que no se miró se dice igual
+                return {"ok": False, "why": self.da_why}
+            if isinstance(boxes, list):
                 with self.creating():
                     da.watch([str(x) for x in boxes])
             return da.take(int(req.get("since") or 0))
@@ -10495,7 +10496,8 @@ class Keeper:
                      "modguard_requests_why": self.mg.requests_why if self.mg is not None else self.mg_why,
                      "kernel_reads": self._unread(),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
-                     "dnsasked": {**self.da.status(), "over": self.da_over} if self.da is not None else None,
+                     "dnsasked": self.da.status() if self.da is not None else None,
+                     "dnsasked_over": self.da_over,
                      "dnsasked_why": self.da_why,
                      "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
                      "kcover_failed": bool(self.kc_failed and self.kc is None),
@@ -17649,7 +17651,7 @@ def modules_cmd(cfg: dict, args) -> int:
         print(tr("  port binds     {v}", v=tr("traced: a listener that closes at once still has an owner") if st["binds"]
                  else tr("not traced: {why}", why=st["binds_why"] or tr("the gate is not running"))))
         from arx.modules import dnsasked   # 0.1.3
-        print(tr("  DNS askers     {v}", v=dnsasked.told(st.get("dns"), st.get("dns_why"))))
+        print(tr("  DNS askers     {v}", v=dnsasked.told(st.get("dns"), st.get("dns_why"), st.get("dns_over") or 0)))
         from arx.modules import kguard   # 0.1.2 · cobertura-kernel
         kc = st.get("kcover")
         enf = st.get("kcover_enforcing") or []

@@ -538,7 +538,9 @@ def install() -> dict:
     got["imds"] = ok
     quiet = dnstunnel.quiet_uids()
     dnsowner.unmarked()   # antes de que haya reglas: lo que cuenten sin las de los servicios no se da por de root
-    ok = _nft_text(dnstunnel.rules_text(_known(), GROUP, cgroup_key=cg, quiet=quiet))
+    present = _known()
+    dnsowner.new_counters(present)
+    ok = _nft_text(dnstunnel.rules_text(present, GROUP, cgroup_key=cg, quiet=quiet))
     if not ok and cg:
         ok = _nft_text(dnstunnel.rules_text(_known(), GROUP, cgroup_key=False, quiet=quiet))
     got["dns"] = ok

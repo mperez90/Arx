@@ -1855,6 +1855,7 @@ def status(cfg: dict | None) -> dict:
             "requests_why": st.get("modguard_requests_why"),
             "binds": st.get("bindtrace"), "binds_why": st.get("bindtrace_why"),
             "dns": st.get("dnsasked"), "dns_why": st.get("dnsasked_why"),
+            "dns_over": st.get("dnsasked_over"),
             "kcover": st.get("kcover"), "kcover_why": st.get("kcover_why"),
             "kcover_modes": st.get("kcover_modes") or {}, "kcover_enforcing": st.get("kcover_enforcing") or []}
 
