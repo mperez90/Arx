@@ -3603,8 +3603,31 @@ ES = {
         '  {f}: {n} llave(s) {c}',
     '  manifest of {h} ({t}): {c} changed, {x} missing, {n} new':
         '  manifiesto de {h} ({t}): {c} cambiados, {x} faltan, {n} nuevos',
-    '  other ext file systems on this disk (not checked): at bytes {v}':
-        '  otros sistemas ext en este disco (sin comprobar): en los bytes {v}',
+    '  other file systems on this disk (not checked): at bytes {v}':
+        '  otros sistemas de ficheros en este disco (sin comprobar): en los bytes {v}',
+    '  {at} was not checked: {why}': '  {at} no se ha comprobado: {why}',
+    "  read through this system's kernel (mounted read-only, now unmounted): {v}. Run this from a rescue system you "
+    "trust, not from the server itself.":
+        '  leído con el núcleo de este sistema (montado en solo lectura, ya desmontado): {v}. Pásalo desde un sistema de '
+        'rescate en el que confíes, no desde el propio servidor.',
+    'this system has no loop devices ({e})': 'este sistema no tiene dispositivos loop ({e})',
+    'no free loop device': 'no queda ningún dispositivo loop libre',
+    'it takes root on a Linux system': 'hace falta root en un sistema Linux',
+    'no private mounts here: {e}': 'aquí no se puede montar en privado: {e}',
+    'too many file systems': 'demasiados sistemas de ficheros',
+    "this system's kernel cannot read {t}: use a rescue system that can":
+        'el núcleo de este sistema no lee {t}: usa un sistema de rescate que sí',
+    'cannot mount this {t}: {e}': 'no se puede montar este {t}: {e}',
+    '{x} is not here': '{x} no está aquí',
+    'there is more than one {x} here': 'aquí hay más de un {x}',
+    '{x} is in use: check it from a rescue system, or unmount it first':
+        '{x} está en uso: compruébalo desde un sistema de rescate, o desmóntalo antes',
+    'it is {t}': 'es {t}',
+    'LVM is not active: run vgchange -ay and try again': 'LVM no está activo: ejecuta vgchange -ay y repite',
+    'the RAID is not active: run mdadm --assemble --scan and try again':
+        'el RAID no está activo: ejecuta mdadm --assemble --scan y repite',
+    'it is encrypted: open it with cryptsetup open --readonly and pass its /dev/mapper/ device':
+        'está cifrado: ábrelo con cryptsetup open --readonly y pasa su dispositivo de /dev/mapper/',
     '\n  {n} thing(s) to look at.':
         '\n  {n} cosa(s) que mirar.',
     '\n  Nothing out of place.':
@@ -3613,8 +3636,8 @@ ES = {
         '✓ manifiesto con {n} ficheros en {p} ({how}). Guárdalo fuera de este servidor: en tu ordenador o en el testigo. Compruébalo después desde un sistema de rescate: arx verify-disk /dev/sdX --manifest {p}',
     'Use: arx verify-disk <disk|partition|image> [--manifest FILE]  ·  arx verify-disk --make-manifest FILE':
         'Uso: arx verify-disk <disco|partición|imagen> [--manifest FICHERO]  ·  arx verify-disk --make-manifest FICHERO',
-    'no ext2/3/4 file system with /etc and /usr on {p}':
-        'no hay un sistema ext2/3/4 con /etc y /usr en {p}',
+    'no file system with /etc and /usr on {p}':
+        'no hay un sistema de ficheros con /etc y /usr en {p}',
     'Cannot read {d}: {e}':
         'No se puede leer {d}: {e}',
     'Cannot read the manifest: {e}':

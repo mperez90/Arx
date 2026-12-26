@@ -13,6 +13,7 @@ corre en un proceso aparte, dentro del slice de mantenimiento.
 verify-disk` le pasa la suya."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -106,7 +107,12 @@ class Tree:
         """Las cabeceras de la base de rpm, una a una; None si no hay."""
         from arx.modules import rpmdb
         path = next((d for d in (f"{d}/{rpmdb.DB_NAME}" for d in rpmdb.DB_DIRS) if self.st(d)), None)
-        return None if path is None else _rpm_rows(self.real(path))
+        return None if path is None else rpm_rows(self.real(path))
+
+    @contextlib.contextmanager
+    def folder(self, path: str):
+        """Esa carpeta, donde la pueda abrir un programa de este sistema."""
+        yield self.real(path)
 
     def files(self, top: str, limit: int) -> list[str]:
         """Los ficheros normales bajo `top`, sin seguir enlaces."""
@@ -124,7 +130,7 @@ class Tree:
         return sorted(out)
 
 
-def _rpm_rows(path: str):
+def rpm_rows(path: str):
     from arx.modules import rpmdb
     con = rpmdb._connect(path)
     try:
@@ -809,7 +815,7 @@ def _grub_part(m) -> bool:
 def _remade(tree: Tree, img: _Image, tools: dict) -> bool:
     """Rehace la imagen de GRUB con sus mismos módulos, su configuración y su prefijo, y compara lo que se ejecuta."""
     mk = tools.get("grub-mkimage") or tools.get("grub2-mkimage")
-    if not mk or tree.prefix or type(tree) is not Tree:
+    if not mk:
         return False
     data = tree.read(img.path) or b""
     mine = bootimg.pe_sections(data) or {}
@@ -820,7 +826,7 @@ def _remade(tree: Tree, img: _Image, tools: dict) -> bool:
     prefix = next((b.split(b"\0", 1)[0] for k, b in parts if k == "prefix"), None)
     if not plat or prefix is None or None in names:
         return False
-    argv = [mk, "-O", plat, "-d", f"/usr/lib/grub/{plat}", "-p", os.fsdecode(prefix)]
+    argv = ["-p", os.fsdecode(prefix)]
     read_fd = None
     config = next((b.rstrip(b"\0") for k, b in parts if k == "config"), None)
     if config is not None:
@@ -833,8 +839,10 @@ def _remade(tree: Tree, img: _Image, tools: dict) -> bool:
     if any(k == "disable_shim_lock" for k, _b in parts):
         argv.append("--disable-shim-lock")
     try:
-        got = runcmd.run([*argv, *names], timeout=120, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                         pass_fds=() if read_fd is None else (read_fd,), env={"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"})
+        with tree.folder(f"/usr/lib/grub/{plat}") as mods:
+            got = runcmd.run([mk, "-O", plat, "-d", mods, *argv, *names], timeout=120, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, pass_fds=() if read_fd is None else (read_fd,),
+                             env={"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"})
     except (OSError, subprocess.SubprocessError):
         return False
     finally:
