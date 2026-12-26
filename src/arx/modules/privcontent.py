@@ -73,7 +73,7 @@ _SHA_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _cond = threading.Condition()
 _queue: collections.OrderedDict = collections.OrderedDict()   # (dev, ino) → {fd, st, runs}
 _later: collections.OrderedDict = collections.OrderedDict()   # lo mismo, de quien pasó su cupo; `due`: cuándo le toca
-_ran: collections.OrderedDict = collections.OrderedDict()     # pid → {birth, at, path, st, applies} de su última ejecución
+_ran: collections.OrderedDict = collections.OrderedDict()     # pid → {birth, at, ns, path, st, applies, then} de lo último con poderes que ejecutó; `then`: cuándo ejecutó otra cosa
 _known: collections.OrderedDict = collections.OrderedDict()   # (dev, ino) → {stamp, sha256, path, how}: lo que da root
 _theirs: collections.OrderedDict = collections.OrderedDict()  # lo mismo, de lo que da otra cuenta
 _stuck: dict = {}                                             # (dev, ino) → ruta: cambiado en memoria y no sale de ella
@@ -464,7 +464,8 @@ def offer(fd: int, pid: int) -> bool:
         applies = path.startswith(privwatch.SYSTEM_DIRS) or (privwatch.suid_applies_fd(fd) and
                                                              privwatch._local_system_fs(pid, path, "/proc"))
         with _cond:
-            _ran[pid] = {"birth": None, "at": time.monotonic(), "path": path, "st": st, "applies": applies}
+            _ran[pid] = {"birth": None, "at": time.monotonic(), "ns": time.monotonic_ns(), "path": path, "st": st,
+                         "applies": applies, "then": None}
             _ran.move_to_end(pid)
             while len(_ran) > RAN_MAX:
                 _ran.popitem(last=False)
@@ -485,7 +486,9 @@ def _ran_other(fd: int, st: os.stat_result, pid: int) -> None:
     path = _path(fd)
     if not (st.st_uid == 0 and execfanwatch.is_loader(path) and _here(path, st)):
         with _cond:
-            _ran.pop(pid, None)
+            r = _ran.get(pid)
+            if r is not None and r["then"] is None:
+                r["then"] = time.monotonic_ns()
 
 
 def _known_path(st: os.stat_result) -> str | None:
@@ -502,7 +505,7 @@ def ran(pid: int, birth: int, exe: str, wait: float = 0.1) -> os.stat_result | N
     for again in (False, True):
         with _cond:
             r = _ran.get(pid)
-        if r is not None and r["birth"] in (None, birth) and time.monotonic() - r["at"] <= RAN_S:
+        if r is not None and r["then"] is None and r["birth"] in (None, birth) and time.monotonic() - r["at"] <= RAN_S:
             return r["st"] if r["path"] == exe else None
         if not again:
             from arx.modules import execfanwatch
@@ -510,11 +513,24 @@ def ran(pid: int, birth: int, exe: str, wait: float = 0.1) -> os.stat_result | N
     return None
 
 
+def gave(pid: int, birth: int, wait: float = 0.1) -> dict | None:
+    """Lo último con poderes que ejecutó ese proceso, también si ya ejecuta otra cosa: el apunte de `_ran`. `ns` y `then`
+    (CLOCK_MONOTONIC, el de los avisos del conector) son de cuando se leyó cada aviso, nunca antes de que se abriera el
+    fichero. Espera, como mucho `wait`, a que se haya leído lo que el núcleo ya encoló."""
+    from arx.modules import execfanwatch
+    execfanwatch.caught_up(wait, since=time.monotonic())
+    with _cond:
+        r = _ran.get(pid)
+        if r is None or r["birth"] not in (None, birth) or time.monotonic() - r["at"] > RAN_S:
+            return None
+        return dict(r)
+
+
 def ran_applies(pid: int) -> bool:
     """¿Vale en su montaje lo que da el fichero que ejecutó ese proceso? (no en uno nosuid, de la red o extraíble)"""
     with _cond:
         r = _ran.get(pid)
-    return r is not None and bool(r["applies"])
+    return r is not None and r["then"] is None and bool(r["applies"])
 
 
 def note(pid: int, birth: int, uid: int | None, ts: int, proc: str = "/proc") -> bool:
