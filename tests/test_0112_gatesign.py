@@ -52,7 +52,7 @@ class _Signed(_Gate):
         for p in (mock.patch.object(gatesign, "proc_started", lambda pid: STARTED.get(pid)),
                   mock.patch.object(gatesign, "_boot_id", lambda: BOOT),
                   mock.patch.object(selfprotect, "verified_stop_post",
-                                    lambda pid, pidfd=None, accepted=None: pid == STOP),
+                                    lambda pid, pidfd=None, accepted=None, **kw: pid == STOP),
                   mock.patch.object(config, "_degrade", [True]),      # el proceso de las pruebas hace de guardián
                   mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: GUARD
                                     if unit == "arx.service" else None),

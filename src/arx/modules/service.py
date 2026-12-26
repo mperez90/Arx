@@ -820,10 +820,13 @@ def start_if_pending() -> str:
     return "started" if ok else "failed"
 
 
+RESTART_ORDER = "sudo systemctl restart arx"
+
+
 def restart_order() -> str:
     """La orden que reinicia el servicio aquí y ahora: con la autoprotección en el núcleo, systemctl solo no lo para, y
     primero se abre su ventana (con tu cuenta). Una sola línea, para copiarla tal cual."""
-    order = "sudo systemctl restart arx"
+    order = RESTART_ORDER
     try:
         from arx.modules import selfprotect
         st = selfprotect.status(config.load_config())
@@ -948,6 +951,11 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         except OSError:
             pass
     r = systemctl("enable", "--now", "arx", check=False)
+    if r.returncode == 0 and was_active and (order := restart_order()) != RESTART_ORDER:
+        # con la autoprotección puesta, systemd no lo reinicia sin su ventana: lo escrito vale desde el reinicio
+        print(tr("✓ Unit written ({mode}). Arx goes on with the mode it had until it restarts:  {cmd}",
+                 mode="enforce" if enforce else tr("protects the unequivocal"), cmd=order))
+        return 0
     if r.returncode == 0 and was_active:
         r = systemctl("restart", "arx", check=False)
         if r.returncode == 0:

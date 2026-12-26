@@ -3190,7 +3190,7 @@ def maybe_arx(pid) -> bool:
 STOP_POST_STATES = ("stop-post", "final-sigterm", "final-sigkill", "final-watchdog")
 
 
-def verified_stop_post(pid, pidfd: int | None = None, accepted: dict | None = None) -> bool:
+def verified_stop_post(pid, pidfd: int | None = None, accepted: dict | None = None, proxy=None) -> bool:
     """0.1.2 (gatesign): ¿ese pid es el ExecStopPost de Arx de una parada de arx.service? Preguntado a systemd en el
     acto: es su ControlPID, dentro del cgroup de la unidad, que está en la fase de su ExecStopPost; la unidad no lleva
     drop-ins ni órdenes Exec* que Arx no puso (unit_foreign: su ExecStopPost es el de Arx) ni nada que decida qué código
@@ -3210,7 +3210,7 @@ def verified_stop_post(pid, pidfd: int | None = None, accepted: dict | None = No
         return False
     if not str(got.get("ExecStopPost") or "").strip():
         return False
-    dropins, execs = unit_foreign("arx.service", accepted, shown=got)
+    dropins, execs = unit_foreign("arx.service", accepted, shown=got, proxy=proxy)
     if dropins or execs:
         return False
     return _read_unit_code("arx.service", got) == [] and arxprog.arx_args(_arx_argv(pid)) == ["service", "stopped"] \
@@ -4230,15 +4230,20 @@ def _systemd_newborn(pid: int) -> bool:
     return exe == "systemd" and (_comm(pid) or "").startswith("(")
 
 
-def unit_foreign(unit: str, accepted: dict | None = None, shown: dict | None = None) -> tuple[list[str], list[str]]:
+def unit_foreign(unit: str, accepted: dict | None = None, shown: dict | None = None,
+                 proxy=None) -> tuple[list[str], list[str]]:
     """(drop-ins, órdenes Exec*) de una unidad de Arx que Arx no puso (verificación final N3). `accepted`: los topes que
     aceptó una cuenta (arx protect limits): su drop-in, con ese contenido, también es de Arx. `shown`: lo que systemd
-    acaba de decir de la unidad (si no, la caché del gate)."""
+    acaba de decir de la unidad (si no, la caché del gate). `proxy`: lo que avala el gate como proxy de Arx (uno, o los
+    de _proxy_dropin_is): su drop-in, con ese texto, también es de Arx."""
     sh = shown if isinstance(shown, dict) else _systemd_show(unit, ("DropInPaths", "ExecStart") + UNIT_EXEC_PROPS)
     own = {"arx.service": (DROPIN,), "arx-dnsearly.service": (DROPIN_DNS,),
            "arx-gate.service": (DROPIN_GATE,)}.get(unit, ())
     if own_limits_dropin(unit, accepted):
         own = (*own, dropin_limits(unit))
+    if unit == "arx.service" and service_proxy_dropin() in (sh.get("DropInPaths") or "").split() \
+            and _proxy_dropin_is(proxy):
+        own = (*own, service_proxy_dropin())
     # solo los de la unidad o de un prefijo de ella (arx.service.d, arx-.service.d): los de todo servicio (service.d,
     # p. ej. el 10-timeout-abort.conf de Fedora) no son contra Arx; si meten una orden Exec*, se ve abajo igual
     dropins = [d for d in (sh.get("DropInPaths") or "").split()
@@ -7233,6 +7238,21 @@ class Keeper:
                 self.events.append({"at": time.time(), "action": "self_foreign_spared", "unit": unit,
                                     "pids": new[:20], "n": len(new), "what": what})
 
+    def vouched_proxies(self) -> list:
+        """El proxy de Arx de la configuración avalada ahora y, durante PROXY_CHANGE_S desde que cambia, también el de
+        antes: la orden que lo cambia guarda primero la configuración y después escribe (o quita) su drop-in."""
+        cfg = self.config_in_force(self.cfg)
+        net = cfg.get("network") if isinstance(cfg, dict) else None
+        proxy = net.get("proxy") if isinstance(net, dict) else None
+        seen = self.__dict__.get("_proxy_seen")
+        now = time.monotonic()
+        if seen is None:
+            seen = (proxy, None, 0.0)
+        elif seen[0] != proxy:
+            seen = (proxy, seen[0], now + PROXY_CHANGE_S)
+        self._proxy_seen = seen
+        return [proxy, seen[1]] if now < seen[2] else [proxy]
+
     def _audit_units(self, now: float | None = None) -> None:
         """Cada UNIT_CHECK_S: drop-ins y órdenes Exec* de arx.service, arx-gate.service y arx-dnsearly.service que Arx
         no puso (verificación final N3). Un aviso por cada cosa distinta que aparece."""
@@ -7242,7 +7262,7 @@ class Keeper:
         self._units_at = now
         told = self.__dict__.setdefault("_units_told", {})
         for unit in _identity_units():
-            dropins, execs = unit_foreign(unit, self.auth.get("unit_limits"))
+            dropins, execs = unit_foreign(unit, self.auth.get("unit_limits"), proxy=self.vouched_proxies())
             sig = (tuple(dropins), tuple(execs))
             if not dropins and not execs:
                 told.pop(unit, None)
@@ -7996,9 +8016,10 @@ class Keeper:
                 self._lineage_tick()   # sin el hilo arx-kcover (sin LSM bpf), las marcas se atienden aquí
         self._close_ended_windows()
         want = settings(self.cfg)["enabled"]
-        if not want and self.sg is not None and self.unlocked_until <= time.time():
+        if not want and self.sg is not None and self.unlocked_until <= time.time() and not self._off_vouched():
             # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
-            # `arx protect off`, que abre antes la ventana con tu palabra; sin ella, la configuración no la quita
+            # `arx protect off`, que abre antes la ventana con tu palabra; sin ella, la configuración no la quita. Con
+            # cuentas, la que la apagó ya la comprobó el gate al tomar el cambio, aunque su ventana acabara con la orden
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_config_off_refused"})
             want = True
@@ -10814,7 +10835,7 @@ class Keeper:
                      "keys_full": getattr(getattr(self, "signer", None), "full", None),
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
                      # el proxy de la configuración que avala este gate (keep_units reconoce así el drop-in de Arx)
-                     "proxy": ((self.cfg.get("network") or {}).get("proxy") if isinstance(self.cfg, dict) else None),
+                     "proxy": (proxies := self.vouched_proxies())[0], "proxies": proxies,
                      # M1: los servidores de salida del sistema que Arx nunca corta, y la siembra única
                      "egress_hosts": self.egress_trusted(), "egress_seeded": self.auth.get("egress_seeded"),
                      # B1: la transacción del paquete cuya bajada se negó (upgrade_permit.refused_here)
@@ -12990,6 +13011,14 @@ class Keeper:
                 {"at": time.time(), "action": "self_state_tampered", "file": key,
                  "what": [str(x)[:60] for x in what[:12]], "by": None, "while_stopped": True})
         self._dest_baseline(strict=no_reference, persist=False)
+
+    def _off_vouched(self) -> bool:
+        """¿La configuración con la autoprotección apagada es la que avaló una cuenta ante este gate? (con el mismo
+        criterio con que la da a los demás procesos: _config_reply)."""
+        held = (getattr(self, "files", None) or {}).get("config")
+        return bool((getattr(self, "accts", None) or {}).get("accounts")) and isinstance(held, dict) \
+            and not _unknown(held) and "config" not in (getattr(self, "_strict_files", None) or {}) \
+            and not settings(held)["enabled"]
 
     def in_force_here(self, raw: dict) -> dict | None:
         """En el proceso del gate, lo que está en vigor (config.load_config): lo avalado más lo que endurece el disco.
@@ -20984,6 +21013,9 @@ def _dropin_dirs(unit: str) -> list[str]:
     return [os.path.join(root, n) for root in UNIT_DROPIN_ROOTS for n in names]
 
 
+PROXY_CHANGE_S = 60.0   # lo que puede tardar la orden que cambia el proxy en poner su drop-in tras la configuración
+
+
 def foreign_dropins(unit: str, accepted: dict | None = None, proxy=None) -> list[str]:
     """Los drop-ins de una unidad de Arx que Arx no puso: los que systemd ya leyó (unit_foreign) y los que esperan en
     sus directorios a la próxima lectura. El de los topes que aceptó una cuenta, con su contenido, es de Arx; el del
@@ -20991,7 +21023,7 @@ def foreign_dropins(unit: str, accepted: dict | None = None, proxy=None) -> list
     own = {"arx.service": DROPIN, "arx-dnsearly.service": DROPIN_DNS, "arx-gate.service": DROPIN_GATE}.get(unit)
     mine = dropin_limits(unit) if own_limits_dropin(unit, accepted) else None
     proxy_own = service_proxy_dropin() if unit == "arx.service" and _proxy_dropin_is(proxy) else None
-    found = set(unit_foreign(unit, accepted)[0])
+    found = set(unit_foreign(unit, accepted, proxy=proxy)[0])
     for d in _dropin_dirs(unit):
         try:
             names = os.listdir(d)
@@ -21027,14 +21059,17 @@ def service_proxy_dropin() -> str:
 
 
 def _proxy_dropin_is(proxy) -> bool:
-    """¿El drop-in del proxy de arx.service tiene el texto exacto que sale de ese proxy (el que avala el gate)?"""
+    """¿El drop-in del proxy de arx.service tiene el texto exacto que sale de ese proxy (el que avala el gate)? Con una
+    lista de dos (Keeper.vouched_proxies: el de ahora y el de antes de un cambio de hace nada), vale el de cualquiera, y
+    que ya no esté: systemd nombra el que se quitó hasta que vuelve a leer sus unidades."""
     from arx.modules import service
-    want = service.proxy_dropin_text(proxy if isinstance(proxy, str) else None)
-    if want is None:
-        return False
+    proxies = list(proxy) if isinstance(proxy, (list, tuple)) else [proxy]
+    wants = [t.encode() for p in proxies if (t := service.proxy_dropin_text(p if isinstance(p, str) else None))]
     try:
         with open(service.PROXY_DROPIN, "rb") as f:
-            return f.read(4096) == want.encode()
+            return f.read(4096) in wants
+    except FileNotFoundError:
+        return len(proxies) > 1
     except OSError:
         return False
 
@@ -21163,7 +21198,7 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     if unknown:
         accepted = {u: p for u in LIMITS_UNITS.values() if (p := plausible_limits(u))}
     removed, stuck, proxies = [], [], []
-    proxy = None if blind else st.get("proxy")
+    proxy = None if blind else st.get("proxies") or st.get("proxy")
     for unit in (*_identity_units(), ARX_SLICE):   # S1: también los del slice de Arx (set-property arx.slice…)
         for path in foreign_dropins(unit, accepted, proxy=proxy):
             if blind and unit == "arx.service" and path == service_proxy_dropin():

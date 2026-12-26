@@ -1015,6 +1015,8 @@ ES = {
         " (+{n} más: arx explain)",
     "a flood of connections can hide the one that matters":
         "una avalancha de conexiones puede esconder la que importa",
+    "✓ Unit written ({mode}). Arx goes on with the mode it had until it restarts:  {cmd}":
+        "✓ Unidad escrita ({mode}). Arx sigue con el modo que tenía hasta que se reinicie:  {cmd}",
     "✓ Arx was already running: restarted with the new unit ({mode}).":
         "✓ Arx ya estaba en marcha: reiniciado con la unit nueva ({mode}).",
     "Requires Linux + root with systemd. On the server:":

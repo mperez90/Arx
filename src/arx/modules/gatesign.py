@@ -716,7 +716,8 @@ class Signer:
         pidfd = k._peer_pidfd_of(pid) if k is not None and hasattr(k, "_peer_pidfd_of") else None
         accepted = (getattr(k, "auth", None) or {}).get("unit_limits") if k is not None else None
         accepted = selfprotect.clean_unit_limits(accepted) if accepted else None
-        if selfprotect.verified_stop_post(pid, pidfd, accepted):
+        proxy = k.vouched_proxies() if hasattr(k, "vouched_proxies") else None
+        if selfprotect.verified_stop_post(pid, pidfd, accepted, proxy=proxy):
             self._stops = {k2: v for k2, v in self._stops.items() if time.monotonic() - v < STOP_OK_S}
             self._stops[key] = time.monotonic()
             return STOP
