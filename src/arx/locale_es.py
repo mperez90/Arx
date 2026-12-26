@@ -16324,6 +16324,16 @@ ES = {
     'what Arx cannot open it compares whole':
         'lo que Arx no puede abrir lo compara entero',
     # ── quién abrió el puerto, quién cambió el fichero y qué ejecutó lo muy breve ──
+    "a program that is not known":
+        "un programa que no consta",
+    "by a process whose program is not known (pid {pid}, uid {uid}{session})":
+        "por un proceso cuyo programa no consta (pid {pid}, uid {uid}{session})",
+    "IP {ip} is not blocked: it completed no connection, and anyone can send packets with another's address: alert only":
+        "la IP {ip} no se bloquea: no completó ninguna conexión, y cualquiera puede mandar paquetes con la dirección de otro: solo aviso",
+    "log and alert (already closed, opened by a known kind of program)":
+        "registrar y avisar (ya cerrado, de un programa de los habituales)",
+    "a server someone starts and stops looks like this: blocking the port would break it":
+        "así se ve un servidor que alguien arranca y para: bloquear el puerto lo rompería",
     'a process that had already ended':
         'un proceso que ya había terminado',
     '{exe} or {before}':

@@ -27,6 +27,7 @@ import os
 import platform
 import select
 import socket
+import stat
 import struct
 import sys
 import threading
@@ -39,6 +40,10 @@ RING_SIZE = 1 << 20
 EXECS_MAX = 4096                    # los últimos programas ejecutados que se recuerdan
 PER_PID = 4                         # …y como mucho estos de un mismo proceso (sh → env → python)
 FORKS_MAX, FORK_LEVELS = 8192, 8     # los últimos procesos nacidos, y cuántos padres se siguen
+# a qué saltos va la fecha de un fichero: los de CLOCK_REALTIME_COARSE (5)
+CLOCK_STEP_S = time.clock_getres(5) if sys.platform.startswith("linux") else 0.01
+GAPS_MAX = 64                       # tramos con pérdidas que se recuerdan; los más viejos se juntan
+GAP_MARGIN_NS = 1_000_000           # entre la hora de un registro y el intento de guardarlo
 WANTED_MAX = 256                    # los sockets que se buscan en una pasada
 SOURCES_MAX = 4096                  # los orígenes que llaman a puertos cerrados
 PORTS, PORTS_WINDOW_NS = 16, 600 * 10**9
@@ -72,13 +77,16 @@ _PARTS = ("exec", "fork", "listen", "files", "closed")
 
 def _fresh() -> dict:
     return {"why": dict.fromkeys(_PARTS, "not loaded yet"), "fds": {}, "ring": None, "epoll": None, "disp": None,
-            "netns": 0, "closed_via": None, "closed_seen": 0, "started": False}
+            "netns": 0, "closed_via": None, "closed_seen": 0, "started": False,
+            "since": 0, "lost_seen": 0, "whole_at": 0, "gaps": [], "forgot": 0}
 
 
 _state: dict = _fresh()
 _lock = threading.RLock()
 _iter_lock = threading.Lock()
 _execs: collections.OrderedDict[int, list[bytes]] = collections.OrderedDict()
+_trimmed: dict[int, int] = {}       # pid → de cuándo es lo último suyo que se olvidó por pasar de PER_PID
+CHANGES_LOST = {"at": 0.0}          # cuándo se perdió por última vez el aviso de un cambio (lo pone authorwatch)
 
 
 # ── lo que se necesita de este núcleo ────────────────────────────────────────
@@ -473,6 +481,7 @@ def start(parts: tuple = ("exec", "fork", "listen", "files")) -> bool:
                     with _part(name) as fds:
                         if name == "exec":
                             _load_exec(off, fds)
+                            _state["since"] = _state["whole_at"] = time.monotonic_ns()
                         elif name == "fork":
                             _load_fork(off, fds)
                         elif name == "listen":
@@ -519,6 +528,7 @@ def stop() -> None:
         _state.clear()
         _state.update(_fresh())
         _execs.clear()
+        _trimmed.clear()
 
 
 # ── leer lo apuntado ─────────────────────────────────────────────────────────
@@ -536,7 +546,20 @@ def pump() -> int:
                 _note_exec(raw)
             elif kind == bpfring.KIND_LISTEN and int.from_bytes(raw[L_NETNS:L_NETNS + 4], "little") == _state["netns"]:
                 bindtrace.LISTENS.note(decode_listen(raw))
+        at = time.monotonic_ns()
+        lost = ring.lost()
+        if lost != _state["lost_seen"]:                    # se perdieron después de la última vez que cuadraba la cuenta
+            _state["lost_seen"] = lost
+            _state["gaps"].append((_state["whole_at"] - GAP_MARGIN_NS, time.monotonic_ns()))
+            while len(_state["gaps"]) > GAPS_MAX:
+                (a, _b), (_c, d) = _state["gaps"][:2]
+                _state["gaps"][:2] = [(a, d)]
+        _state["whole_at"] = at
         return len(got)
+
+
+def _when(raw: bytes) -> int:
+    return int.from_bytes(raw[8:16], "little")
 
 
 def _note_exec(raw: bytes) -> None:
@@ -544,11 +567,30 @@ def _note_exec(raw: bytes) -> None:
     had = _execs.pop(pid, None)
     if had is None:
         while len(_execs) >= EXECS_MAX:
-            _execs.popitem(last=False)
+            old, raws = _execs.popitem(last=False)
+            _trimmed.pop(old, None)
+            _state["forgot"] = max(_state["forgot"], _when(raws[-1]))
         had = []
     had.append(raw)
-    del had[:-PER_PID]
+    if len(had) > PER_PID:
+        _trimmed[pid] = _when(had[-PER_PID - 1])
+        del had[:-PER_PID]
     _execs[pid] = had
+
+
+# ── qué consta ───────────────────────────────────────────────────────────────
+# La regla, en un solo sitio: un programa se nombra si el registro lo dice, y entero desde entonces. Lo que se perdió en el
+# anillo, lo que ya se olvidó y lo que pasó antes de empezar a mirar no se deduce: quien pregunta dice «?».
+def whole(since: int, until: int) -> bool:
+    """¿Está en el registro todo lo que se ejecutó entre esos dos momentos (en ns de reloj monotónico)?"""
+    with _lock:
+        return watching("exec") and since >= _state["since"] and not any(a <= until and since <= z for a, z in _state["gaps"])
+
+
+def _ran_nothing(pid: int, since: int, until: int) -> bool:
+    """Que no haya un exec suyo apuntado en ese tramo, ¿quiere decir que no lo hubo?"""
+    with _lock:
+        return whole(since, until) and since > max(_state["forgot"], _trimmed.get(pid, 0))
 
 
 def _id(v: int) -> int | None:
@@ -610,29 +652,72 @@ def born_of(pid: int, start: int | None = None) -> dict | None:
             "auid": _id(auid), "ses": _id(ses), "ago_s": max(0, time.monotonic_ns() - ktime) / 1e9}
 
 
-def program_of(pid: int, start: int, ktime: int) -> str | None:
-    """El programa que corría ese proceso en ese momento: lo último que ejecutó hasta entonces o, si nada, el de quien lo
-    creó cuando lo creó. De los que nacieron antes que Arx se mira /proc, si desde entonces no han ejecutado otro."""
-    for _ in range(FORK_LEVELS):
-        runs = execs_of(pid, start)
-        before = [r for r in runs if r["ktime"] <= ktime]
-        if before:
+def program_of(pid: int, start: int, ktime: int, seen: tuple | None = None, levels: int = FORK_LEVELS) -> str | None:
+    """El programa que corría ese proceso en ese momento; None si no consta. Es lo último que había ejecutado; si no
+    ejecutó nada, el que corría quien lo creó cuando lo creó; o el que tiene ahora, si desde entonces no ha ejecutado otro.
+    `seen`: (su /proc/exe, cuándo se leyó), de quien ya lo tiene."""
+    if levels <= 0:
+        return None
+    runs = execs_of(pid, start)
+    before = [r for r in runs if r["ktime"] <= ktime]
+    if before:
+        if whole(before[-1]["ktime"], ktime):
             return program_path(before[-1]) or None
-        born = born_of(pid, start)
-        if born is None:
-            return None if runs else _exe_now(pid, start)
-        pid, start, ktime = born["ppid"], born["parent_start"], born["ktime"]
-    return None
+    elif (born := born_of(pid, start)) is not None and _ran_nothing(pid, born["ktime"], ktime):
+        path = program_of(born["ppid"], born["parent_start"], born["ktime"], levels=levels - 1)
+        if path:
+            return path
+    exe, at = seen or (_exe_now(pid, start), time.monotonic_ns())
+    if not exe or any(r["ktime"] > ktime for r in execs_of(pid, start)):
+        return None
+    return exe if _ran_nothing(pid, ktime, max(at, ktime)) else None
 
 
 def _exe_now(pid: int, start: int) -> str | None:
+    """El programa que tiene ahora, con lo ejecutado hasta aquí ya en el libro."""
     from arx.modules import born
     try:
         exe = os.readlink(f"/proc/{pid}/exe")
     except OSError:
         return None
     pump()
-    return exe if born._start_ticks(pid) == start and not execs_of(pid, start) else None
+    return exe if born._start_ticks(pid) == start else None
+
+
+def programs_between(pid: int, start: int, since: int, until: int, seen: tuple | None = None) -> list[str]:
+    """Los programas que corrió ese proceso en ese tramo, en orden; [] si alguno no consta."""
+    born = born_of(pid, start)
+    since = max(since, born["ktime"]) if born else since
+    until = max(since, until)
+    first = program_of(pid, start, since, seen)
+    if first is None or not whole(since, until):
+        return []
+    out = [first]
+    for r in execs_of(pid, start):
+        if since < r["ktime"] <= until:
+            out.append(program_path(r))
+    return [p for i, p in enumerate(out) if i == 0 or p != out[i - 1]] if all(out) else []
+
+
+def born_after(start: int, ktime: int) -> bool:
+    """¿Nació ese proceso (ticks desde el arranque, como en /proc) después de ese momento?"""
+    boot = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
+    return start * _TICK_NS > ktime + time.clock_gettime_ns(boot) - time.monotonic_ns()
+
+
+def is_about(w: dict, path: str) -> bool:
+    """¿Es ese apunte de quién cambió un fichero el del fichero que hay ahora ahí? Los de auditd, sí. De los de fanotify
+    pudo perderse el último: si es otro fichero, o se ha escrito después de lo apuntado, quién fue no consta."""
+    if w.get("via") != "fanotify":
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISREG(st.st_mode) and w.get("ino") != str(st.st_ino):
+        return False
+    at = float(w.get("at", 0)) + CLOCK_STEP_S
+    return min(st.st_mtime, st.st_ctime) <= at and (st.st_ctime <= at or CHANGES_LOST["at"] < float(w.get("at", 0)))
 
 
 def watching(part: str) -> bool:

@@ -860,8 +860,11 @@ def _session(w: dict) -> str:
 
 def who(w: dict) -> str:
     """«por /usr/bin/sed (pid 123, uid 0, sesión 4)» a partir de un escritor visto por auditd o por authorwatch."""
-    if w.get("gone") and w.get("exe", "?") == "?":
-        return tr("by a process that had already ended when Arx looked (pid {pid})", pid=w.get("pid", "?"))
+    if w.get("exe", "?") == "?":
+        if w.get("gone") and w.get("uid", "?") == "?":
+            return tr("by a process that had already ended when Arx looked (pid {pid})", pid=w.get("pid", "?"))
+        return tr("by a process whose program is not known (pid {pid}, uid {uid}{session})", pid=w.get("pid", "?"),
+                  uid=w.get("uid", "?"), session=_session(w))
     if w.get("or_exe"):
         return tr("by {exe} (pid {pid}, uid {uid}{session}), or by {before}, which the same process ran until that moment",
                   exe=w["exe"], pid=w.get("pid", "?"), uid=w.get("uid", "?"), session=_session(w), before=w["or_exe"])

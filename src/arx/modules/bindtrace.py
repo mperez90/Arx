@@ -193,11 +193,12 @@ class Listens:
             rec = self.by_inode.get(int(inode or 0))
         return _seen(rec, now_ns) if rec else None
 
-    def on_port(self, port: int) -> dict | None:
-        """El último que se puso a la escucha en ese puerto y sigue sin cerrarse."""
+    def on_port(self, port: int, addr: str | None = None) -> dict | None:
+        """El último que se puso a la escucha en ese puerto (y en esa dirección, si se da) y sigue sin cerrarse. Si lo
+        abrieron varios, cada uno en su dirección, sin ella no se sabe por cuál se pregunta: None."""
         with self.lock:
-            rec = next((r for r in reversed(self.by_inode.values()) if r["port"] == int(port)), None)
-        return _seen(rec) if rec else None
+            recs = [r for r in self.by_inode.values() if r["port"] == int(port) and addr in (None, r["addr"])]
+        return _seen(recs[-1]) if len({(r["pid"], r["start"]) for r in recs}) == 1 else None
 
     def closed(self) -> list[dict]:
         """Los que se han cerrado desde la última vez que se preguntó, con lo que duraron."""
@@ -216,7 +217,7 @@ class Listens:
 def _seen(rec: dict, now_ns: int | None = None) -> dict:
     now_ns = time.monotonic_ns() if now_ns is None else now_ns
     return {"ago_s": round(max(0, now_ns - rec["ktime"]) / 1e9, 3),
-            **{k: rec[k] for k in ("pid", "start", "uid", "cg2", "family", "comm")}}
+            **{k: rec[k] for k in ("ktime", "pid", "start", "uid", "cg2", "family", "comm")}}
 
 
 LISTENS = Listens()

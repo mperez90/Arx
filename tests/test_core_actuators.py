@@ -481,9 +481,22 @@ class TarpitActuatorTests(unittest.TestCase):
         """Sin nftables no hay estrangulamiento posible → se cae a bloqueo (ufw), no se finge."""
         self._patch(runcmd, "tool", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
         self._patch(self.r, "_ufw_active", lambda: True)
-        o = self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg=self.tarpit)
+        scan = self._scan("203.0.113.7")
+        scan["target"]["handshake"] = True
+        o = self.r.handle(scan, enforce=True, cfg=self.tarpit)
         self.assertTrue(any("ufw prepend deny from 203.0.113.7" in c for c in self._flat()))
         self.assertIn("ufw", o["status"])
+
+    def test_without_nft_an_address_that_completed_nothing_is_only_told(self):
+        self._patch(runcmd, "tool", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
+        self._patch(self.r, "_ufw_active", lambda: True)
+        syn = {"kind": "intel_ip", "sev": "high", "detail": "203.0.113.8", "target": {"ip": "203.0.113.8", "syn_only": True}}
+        for f in (self._scan("203.0.113.7"), syn):
+            for cfg in ({}, self.tarpit):
+                o = self.r.handle(f, enforce=True, cfg=cfg)
+                self.assertIn(f["target"]["ip"], o["status"])
+        self.assertEqual([c for c in self._flat() if "203.0.113." in c], [])
+        self.assertEqual(self.r._load_blocks(), [])
 
     def test_nft_setup_creates_tarpit_sets_and_meter_rules(self):
         from arx.modules import response

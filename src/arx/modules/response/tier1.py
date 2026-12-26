@@ -291,8 +291,11 @@ def _respond_ip(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict | 
                            ip=ip, DEFAULT_TTL_MIN=_base.DEFAULT_TTL_MIN)), revert
             return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
         # sin nft no hay tarpit posible → se sigue por la rama de bloqueo (honesto)
-    if netmem.syn_only(finding) and nft._nft_available():   # un escaneo, o una vacuna vista solo por SYN (S7)
-        return nft._scan_block(finding, ip, fam, ttl_min or _base.DEFAULT_TTL_MIN)
+    if not netmem.source_confirmed(finding):   # un escaneo, o una vacuna vista solo por SYN (S7): nunca un bloqueo pleno
+        if nft._nft_available():
+            return nft._scan_block(finding, ip, fam, ttl_min or _base.DEFAULT_TTL_MIN)
+        return tr("IP {ip} is not blocked: it completed no connection, and anyone can send packets with another's "
+                  "address: alert only", ip=ip), None
     cur = nft._already_blocked(ip, ttl_min)
     if cur is not None:
         # ya bloqueada (un reincidente, el origen de una intrusión, el mismo ataque visto otra vez): nunca se acorta

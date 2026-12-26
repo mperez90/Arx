@@ -17,7 +17,7 @@ sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "
 
 from arx.modules import (authorwatch, bindtrace, bpfring, doctor, execwatch, explain, flowwatch, integrity,  # noqa: E402
                          origin, portwatch, sensors)
-from arx.modules.response import nft, policy  # noqa: E402
+from arx.modules.response import netmem, nft, policy  # noqa: E402
 
 TICK = origin._TICK_NS
 SEC = 10**9
@@ -39,9 +39,10 @@ def an_exec(pid=100, start=50, path="/usr/bin/true", argv=("true",), ppid=10, ps
             + path.encode().ljust(origin.PATH, b"\0") + args)
 
 
-def a_listen(state=origin.TCP_LISTEN, pid=100, inode=900, port=4444, ktime=SEC, start=50, uid=33, netns=1, cg2=1):
+def a_listen(state=origin.TCP_LISTEN, pid=100, inode=900, port=4444, ktime=SEC, start=50, uid=33, netns=1, cg2=1,
+             addr=(192, 0, 2, 1)):
     raw = struct.pack("<IIQQQQQQII", bpfring.KIND_LISTEN, state, ktime, pid << 32 | pid, uid, cg2, inode, start * TICK, 2, port)
-    return raw + b"nc".ljust(16, b"\0") + bytes([192, 0, 2, 1]).ljust(16, b"\0") + struct.pack("<Q", netns)
+    return raw + b"nc".ljust(16, b"\0") + bytes(addr).ljust(16, b"\0") + struct.pack("<Q", netns)
 
 
 class FakeRing:
@@ -76,6 +77,16 @@ class WithOrigin(unittest.TestCase):
     def put(self, *raws):
         self.ring.raws += raws
         return origin.pump()
+
+    def born(self, pid, ktime, ppid=10, start=50, pstart=5, uid=0):
+        """El núcleo apuntó de quién nació `pid`; de los demás no consta."""
+        if "fork" not in origin._state["fds"]:
+            origin._state["fds"]["fork"], origin._state["why"]["fork"] = [], None
+            self.births = {}
+            patch(self, origin, "born_of", lambda p, s=None: self.births.get(p) if s in (None, (self.births.get(p) or {}).get(
+                "start")) else None)
+        self.births[pid] = {"pid": pid, "start": start, "ktime": ktime, "ppid": ppid, "parent_start": pstart, "uid": uid,
+                            "auid": None, "ses": 3, "ago_s": 0.1}
 
 
 class TheBook(WithOrigin):
@@ -122,14 +133,62 @@ class TheBook(WithOrigin):
             os.unlink(real)
             self.assertEqual(origin.program_path(e), link)
 
+    def a_child(self):
+        """El 10 ejecutó bash, creó el 100 dos segundos después, y el 100 no ejecutó nada. Qué hora es."""
+        now = time.monotonic_ns()
+        self.put(an_exec(pid=10, start=5, path="/bin/bash", ktime=now - 5 * SEC))
+        self.born(100, now - 3 * SEC)
+        return now
+
     def test_the_program_of_one_that_ran_nothing(self):
-        self.put(an_exec(pid=10, start=5, path="/bin/bash", ktime=1000), an_exec(pid=10, start=5, path="/bin/otro", ktime=9000))
-        born = {"start": 50, "ppid": 10, "parent_start": 5, "ktime": 5000}
-        with mock.patch.object(origin, "born_of", lambda pid, start=None: born if pid == 100 else None):
-            self.assertEqual(origin.program_of(100, 50, 99999), "/bin/bash")     # el que corría su padre al crearlo
-        with mock.patch.object(origin, "born_of", lambda pid, start=None: {**born, "ppid": 100, "parent_start": 50}):
-            # un libro que da vueltas acaba
-            self.assertIsNone(origin.program_of(100, 50, 1))
+        now = self.a_child()
+        self.assertEqual(origin.program_of(100, 50, now), "/bin/bash")
+        self.born(101, now - 2 * SEC, ppid=100, pstart=50)                       # y el de uno creado por ese
+        self.assertEqual(origin.program_of(101, 50, now), "/bin/bash")
+        self.born(102, now, ppid=102, pstart=50)                                 # un libro que da vueltas acaba
+        self.assertIsNone(origin.program_of(102, 50, now))
+
+    def test_what_its_creator_ran_later_is_not_its_program(self):
+        now = self.a_child()
+        self.put(an_exec(pid=10, start=5, path="/bin/otro", ktime=now - SEC))
+        self.assertEqual(origin.program_of(100, 50, now), "/bin/bash")
+        self.assertEqual(origin.program_of(10, 5, now), "/bin/otro")
+
+    def test_with_records_lost_in_between_it_is_not_known(self):
+        now = self.a_child()
+        for since, until, told in ((now - 4 * SEC, now - 3.5 * SEC, False), (now - 2 * SEC, now - SEC, False),
+                                   (now - 9 * SEC, now - 8 * SEC, True)):        # entre el exec y el fork; después; antes de todo
+            origin._state["gaps"] = [(since, until)]
+            self.assertEqual(origin.program_of(100, 50, now), "/bin/bash" if told else None)
+        self.ring.lost_n += 1                                                    # el tramo lo abre la propia lectura
+        origin._state.update(gaps=[], whole_at=now - 2 * SEC)
+        origin.pump()
+        self.assertIsNone(origin.program_of(100, 50, now))
+        self.assertEqual(origin.program_of(100, 50, now - int(2.5 * SEC)), "/bin/bash")
+
+    def test_with_records_forgotten_it_is_not_known(self):
+        now = self.a_child()
+        with mock.patch.object(origin, "EXECS_MAX", 2):
+            self.put(an_exec(pid=100, path="/bin/sed", ktime=now - 2 * SEC))
+            self.assertEqual(origin.program_of(100, 50, now), "/bin/sed")
+            self.put(an_exec(pid=200, ktime=now - SEC), an_exec(pid=201, ktime=now - SEC))   # salen el del 10 y el del 100
+        self.assertEqual(origin.execs_of(100), [])
+        self.assertIsNone(origin.program_of(100, 50, now))
+        origin._execs.clear()
+        origin._state["forgot"] = 0
+        self.put(an_exec(pid=10, start=5, path="/bin/bash", ktime=now - 5 * SEC))
+        self.assertEqual(origin.program_of(100, 50, now - 2 * SEC), "/bin/bash")
+        self.put(*[an_exec(pid=100, path=f"/bin/p{i}", ktime=now - 2 * SEC + i) for i in range(origin.PER_PID + 1)])
+        self.assertIsNone(origin.program_of(100, 50, now - 2 * SEC))             # de los suyos, el más viejo también se fue
+
+    def test_what_happened_before_looking_is_not_known(self):
+        now = self.a_child()
+        for since, told in ((now - 6 * SEC, "/bin/bash"), (now - 4 * SEC, None), (now - 2 * SEC, None)):
+            origin._state["since"] = since
+            self.assertEqual(origin.program_of(100, 50, now), told)
+        with mock.patch.object(origin, "_exe_now", return_value="/bin/bash"):    # vivo y sin ejecutar otro: es el que tiene
+            self.assertEqual(origin.program_of(100, 50, now - SEC), "/bin/bash")
+            self.assertIsNone(origin.program_of(100, 50, now - 3 * SEC))
 
     def test_how_it_is(self):
         self.ring.lost_n = 4
@@ -165,8 +224,8 @@ class TheBook(WithOrigin):
 class WhoListens(WithOrigin):
     def test_opened_and_closed(self):
         self.put(a_listen(), a_listen(inode=901, port=5555, netns=2))            # otra red: no es de este equipo
-        self.assertEqual(bindtrace.LISTENS.opener(900, 3 * SEC), {"ago_s": 2.0, "pid": 100, "start": 50, "uid": 33, "cg2": 1,
-                                                                  "family": "ipv4", "comm": "nc"})
+        self.assertEqual(bindtrace.LISTENS.opener(900, 3 * SEC), {"ago_s": 2.0, "ktime": SEC, "pid": 100, "start": 50, "uid": 33,
+                                                                  "cg2": 1, "family": "ipv4", "comm": "nc"})
         self.assertIsNone(bindtrace.LISTENS.opener(901))
         self.assertEqual(bindtrace.LISTENS.on_port(4444)["pid"], 100)
         self.put(a_listen(state=origin.TCP_CLOSE, ktime=2 * SEC, port=0))
@@ -189,11 +248,28 @@ class WhoListens(WithOrigin):
         self.assertIsNone(bindtrace.LISTENS.opener(1))
         self.assertIsNotNone(bindtrace.LISTENS.opener(3))
 
+    def test_one_port_at_two_addresses(self):
+        self.put(a_listen(), a_listen(pid=200, inode=901, addr=(192, 0, 2, 2)))
+        self.assertIsNone(bindtrace.LISTENS.on_port(4444))                       # no se sabe por cuál se pregunta
+        self.assertEqual([bindtrace.LISTENS.on_port(4444, f"192.0.2.{n}")["pid"] for n in (1, 2)], [100, 200])
+        self.put(a_listen(pid=100, inode=901, addr=(192, 0, 2, 2)))              # los dos, el mismo programa
+        self.assertEqual(bindtrace.LISTENS.on_port(4444)["pid"], 100)
+
+    def test_the_program_that_opened_it_is_the_one_of_then(self):
+        now = time.monotonic_ns()
+        self.put(an_exec(path="/bin/a", ktime=now - 3 * SEC), a_listen(ktime=now - 2 * SEC),
+                 an_exec(path="/bin/b", ktime=now - SEC))
+        with mock.patch.object(bindtrace, "describe", lambda rec: {**rec, "alive": True, "exe": "/bin/b"}):
+            self.assertEqual(portwatch._opened(bindtrace.LISTENS.opener(900))["exe"], "/bin/a")
+            origin._state["gaps"] = [(now - 3 * SEC, now)]
+            self.assertIsNone(portwatch._opened(bindtrace.LISTENS.opener(900))["exe"])
+
     def test_who_opened_it_when_another_holds_it(self):
         op = {"pid": 5, "exe": "/opt/a", "comm": "a", "uid": 0, "unit": None, "ago_s": 1, "alive": False}
         self.assertEqual(portwatch._another(op, {9: "/opt/b"}), op)
         for same, owners in ((op, {5: "/opt/b"}), (op, {9: "/opt/a"}), ({**op, "pid": 1}, {9: "/opt/b"}),
-                             ({**op, "exe": None}, {9: "/opt/b"}), (None, {9: "/opt/b"})):
+                             ({**op, "exe": None}, {9: "/opt/b"}), (None, {9: "/opt/b"}),
+                             (op, {9: "/opt/a (deleted)"}), ({**op, "exe": "/opt/a (deleted)"}, {9: "/opt/a"})):
             self.assertIsNone(portwatch._another(same, owners))
         f = {"detail": "x", "target": {}}
         portwatch.say_opener(f, op)
@@ -311,6 +387,24 @@ class TheThread(unittest.TestCase):
         self.assertEqual(d.others, {})
 
 
+    def test_a_descriptor_of_any_number(self):
+        import fcntl
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (4096 if hard == resource.RLIM_INFINITY else min(4096, hard), hard))
+        r, w = os.pipe()
+        high = fcntl.fcntl(r, fcntl.F_DUPFD, 1500)
+        self.addCleanup(lambda: [os.close(x) for x in (r, w, high)])
+        os.write(w, b"1")
+        self.assertEqual(bpfring.Dispatcher._ready([r], {high: None}), {r, high})
+        shut = os.dup(r)
+        os.close(shut)
+        with self.assertRaises(OSError) as e:                                    # uno cerrado se dice: no da vueltas
+            bpfring.Dispatcher._ready([r], {shut: None})
+        self.assertEqual(e.exception.errno, errno.EBADF)
+
+
 class ClosedPorts(unittest.TestCase):
     def setUp(self):
         self.on = False
@@ -349,6 +443,15 @@ class ClosedPorts(unittest.TestCase):
         with mock.patch.object(sensors, "_closed_ports", lambda nft: rest):
             got = sensors.detect_port_scan([], now + 60, set())
         self.assertEqual([(f["kind"], f["target"]["ip"]) for f in got], [("port_scan", "203.0.113.7")])
+        self.assertTrue(got[0]["target"]["unconfirmed"])
+        conns = [{"remote_ip": "203.0.113.7", "local_port": p, "state": "ESTABLISHED"} for p in range(1, n + 1)]
+        with mock.patch.object(sensors, "_closed_ports", lambda nft: {}):
+            self.assertEqual(sensors.detect_port_scan([{**c, "state": "SYN_RECV"} for c in conns], now + 70, set(range(1, n + 1))), [])
+            more = sensors.detect_port_scan(conns, now + 80, set(range(1, n + 1)))
+            self.assertEqual(sensors.detect_port_scan(conns, now + 90, set(range(1, n + 1))), [])
+        self.assertEqual([(f["target"].get("handshake"), f["target"].get("unconfirmed")) for f in more], [(True, None)])
+        self.assertNotEqual(more[0]["fp_key"], got[0]["fp_key"])                 # dice algo nuevo: no se calla por repetido
+        self.assertEqual([netmem.source_confirmed(f) for f in (*got, *more)], [False, True])
 
 
 class OpenConnections(unittest.TestCase):
@@ -440,8 +543,23 @@ class WhoWroteIt(WithOrigin):
         self.assertIn(self.dir, dirs)
         self.assertEqual([d for d in dirs if d.startswith(("/proc", "/sys")) or d == "/"], [])
 
+    def ended(self, path="/usr/bin/cp", ago=2 * SEC, **kw):
+        """El 4000000 ejecutó `path`, y ya no está."""
+        ktime = time.monotonic_ns() - ago
+        self.born(4000000, ktime - SEC)
+        self.put(an_exec(pid=4000000, path=path, ktime=ktime, **kw))
+
+    def write(self):
+        with open(self.path, "a") as f:
+            f.write("x")
+
+    def told(self):
+        authorwatch.poll()
+        return self.book[self.path][-1]
+
     def test_one_that_has_ended_is_told_with_what_it_ran(self):
-        self.put(an_exec(pid=4000000, path="/usr/bin/cp"))
+        self.ended()
+        self.write()
         self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000), an_event(authorwatch.FAN_CLOSE_WRITE, 4000000, b"nada"))
         self.assertEqual(authorwatch.poll(), 1)
         w = self.book[self.path][0]
@@ -462,20 +580,59 @@ class WhoWroteIt(WithOrigin):
         self.assertNotIn("?", explain._author_exe(w))
 
     def test_one_that_ran_nothing_has_the_program_of_its_creator(self):
-        born = {"pid": 4000000, "start": 50, "ktime": time.monotonic_ns(), "ppid": 10, "parent_start": 5, "uid": 0, "auid": None,
-                "ses": 3, "ago_s": 0.1}
-        with mock.patch.object(origin, "born_of", return_value=born), mock.patch.object(origin, "program_of", return_value="/bin/bash"):
-            self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
-        authorwatch.poll()
-        w = self.book[self.path][0]
+        now = time.monotonic_ns()
+        self.put(an_exec(pid=10, start=5, path="/bin/bash", ktime=now - 3 * SEC))
+        self.born(4000000, now - 2 * SEC)
+        self.write()
+        self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
+        w = self.told()
         self.assertEqual((w["exe"], w["comm"], w["auid"], w["gone"]), ("/bin/bash", "bash", "4294967295", True))
+        self.assertNotIn("_start", w)
+
+    def test_without_the_record_the_program_is_not_said(self):
+        """Falta el tramo de su creación a lo que escribió: el del creador sería una suposición."""
+        now = time.monotonic_ns()
+        for lack in ({"gaps": [(now - SEC, now)]}, {"since": now - SEC}, {"forgot": now - SEC}):
+            origin._state.update(gaps=[], since=0, forgot=0)
+            origin._execs.clear()
+            self.put(an_exec(pid=10, start=5, path="/bin/bash", ktime=now - 3 * SEC))
+            self.born(4000000, now - 2 * SEC)
+            origin._state.update(lack)
+            self.write()
+            self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
+            w = self.told()
+            self.assertEqual((w["exe"], w["uid"], w["pid"]), ("?", "0", "4000000"), lack)
+            self.assertNotIn("bash", integrity.who(w))
+
+    def test_what_it_ran_after_writing_did_not_write(self):
+        self.ended("/bin/a")
+        self.write()
+        time.sleep(origin.CLOCK_STEP_S + 0.05)
+        self.put(an_exec(pid=4000000, path="/bin/b"))
+        self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
+        w = self.told()
+        self.assertEqual((w["exe"], w["comm"], w.get("or_exe")), ("/bin/a", "a", None))
+
+    def test_the_programs_of_a_while(self):
+        now = time.monotonic_ns()
+        self.put(an_exec(path="/bin/a", ktime=now - 9 * SEC), an_exec(path="/bin/b", ktime=now - 5 * SEC))
+        self.assertEqual(origin.programs_between(100, 50, now - 6 * SEC, now), ["/bin/a", "/bin/b"])
+        self.assertEqual(origin.programs_between(100, 50, now - 4 * SEC, now), ["/bin/b"])
+        origin._state["gaps"] = [(now - 3 * SEC, now - 2 * SEC)]
+        self.assertEqual(origin.programs_between(100, 50, now - 6 * SEC, now), [])
+        self.assertEqual(origin.programs_between(100, 50, now - 6 * SEC, now - 4 * SEC), ["/bin/a", "/bin/b"])
 
     def test_the_program_at_the_moment_of_writing(self):
-        runs, tick = [(10.0, "/bin/a"), (20.0, "/bin/b")], authorwatch.TICK_S
-        for written, exe, other in ((15.0, "/bin/a", None), (25.0, "/bin/b", None), (20.0 + tick / 2, "/bin/b", "/bin/a")):
+        now, wall = time.monotonic_ns(), time.time_ns()
+        self.put(an_exec(path="/bin/a", ktime=now - 10 * SEC), an_exec(path="/bin/b", ktime=now - 5 * SEC))
+        step = int(origin.CLOCK_STEP_S * 1e9)
+        who = {"pid": "100", "exe": "/bin/b", "_start": 50, "_seen": None}
+        for ago, exe, other in ((7 * SEC, "/bin/a", None), (2 * SEC, "/bin/b", None), (5 * SEC + step // 2, "/bin/b", "/bin/a"),
+                                (12 * SEC, "?", None)):                          # y antes del primero que consta, no se sabe
             e = {"exe": "/bin/b"}
-            authorwatch._which_program(e, runs, written)
-            self.assertEqual((e["exe"], e.get("or_exe")), (exe, other), written)
+            with mock.patch.object(authorwatch.time, "monotonic_ns", return_value=now):
+                authorwatch._program_then(e, who, wall - ago, wall - ago + step, wall)
+            self.assertEqual((e["exe"], e.get("or_exe")), (exe, other), ago)
         w = {"exe": "/bin/b", "or_exe": "/bin/a", "pid": "1", "uid": "0"}
         for said in (integrity.who(w), explain._author_exe(w)):
             self.assertIn("/bin/a", said)
@@ -483,12 +640,12 @@ class WhoWroteIt(WithOrigin):
 
     def test_arx_and_its_orders_are_not_told(self):
         self.take(an_event(authorwatch.FAN_CLOSE_WRITE, os.getpid()))
-        self.put(an_exec(pid=4000000, ppid=os.getpid()))
+        self.ended(ppid=os.getpid())
         self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
         self.assertEqual((authorwatch.poll(), self.book), (0, {}))
 
     def test_a_change_is_told_once_and_the_queue_has_a_limit(self):
-        who = {"pid": "1", "exe": "/bin/a", "runs": []}
+        who = {"pid": "1", "exe": "/bin/a"}
         for _ in range(3):
             authorwatch.note(self.path, who, False)
         self.assertEqual(len(authorwatch._queue), 1)
@@ -498,6 +655,92 @@ class WhoWroteIt(WithOrigin):
         self.take(an_event(authorwatch.FAN_Q_OVERFLOW, 0))
         st = authorwatch.status()
         self.assertEqual((st["dropped"], st["overflow"]), (1, 1))
+
+    def test_the_last_one_told_may_not_be_the_last_that_wrote(self):
+        """El aviso de lo último pudo perderse: de otro fichero, o con el contenido escrito después, no es de quien consta."""
+        self.ended()
+        self.write()
+        self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
+        authorwatch.poll()
+        self.assertEqual([w["exe"] for w in sensors.authors_of(self.path)], ["/usr/bin/cp"])
+        with open(self.path + ".n", "w") as f:                                   # otro fichero en su lugar
+            f.write("y")
+        old = os.stat(self.path).st_mtime
+        os.utime(self.path + ".n", (old, old))
+        os.replace(self.path + ".n", self.path)
+        self.assertEqual(sensors.authors_of(self.path), [])
+
+    def test_one_written_again_and_not_told(self):
+        self.ended()
+        self.write()
+        self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
+        authorwatch.poll()
+        time.sleep(origin.CLOCK_STEP_S + 0.05)
+        self.write()
+        self.assertEqual(sensors.authors_of(self.path), [])
+
+    def test_a_change_of_owner_does_not_change_who_wrote(self):
+        self.ended()
+        self.write()
+        self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
+        authorwatch.poll()
+        time.sleep(origin.CLOCK_STEP_S + 0.05)
+        os.chmod(self.path, 0o600)
+        with mock.patch.dict(origin.CHANGES_LOST, at=0.0):
+            self.assertEqual([w["exe"] for w in sensors.authors_of(self.path)], ["/usr/bin/cp"])
+        with mock.patch.dict(origin.CHANGES_LOST, at=time.time()):               # se perdieron avisos: no se sabe qué más pasó
+            self.assertEqual(sensors.authors_of(self.path), [])
+
+    def audited(self, pid=4000000, at=None):
+        stamp = f"audit({time.time() if at is None else at:.3f}:77)"
+        return [f'type=SYSCALL msg={stamp}: arch=c000003e syscall=257 success=yes exit=3 ppid=10 pid={pid} auid=1000 uid=0 euid=0 '
+                f'ses=3 comm="cp" exe="/usr/bin/cp"', f'type=CWD msg={stamp}: cwd="/"',
+                f'type=PATH msg={stamp}: item=1 name="{self.path}" inode={os.stat(self.path).st_ino} nametype=NORMAL']
+
+    def test_a_change_seen_by_both_is_told_once(self):
+        """Mientras auditd arranca o para, los dos ven el mismo cambio: queda el de auditd, llegue antes o después."""
+        self.ended()
+        for first in ("audit", "here"):
+            self.book.clear()
+            self.write()
+            self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
+            for one in (first, "here" if first == "audit" else "audit"):
+                if one == "audit":
+                    self.assertTrue(sensors._note_writer(self.audited()))
+                else:
+                    authorwatch.poll()
+            self.assertEqual([(w["exe"], w["serial"]) for w in self.book[self.path]], [("/usr/bin/cp", 77)], first)
+        self.write()                                                             # otro proceso, u otro momento: es otro cambio
+        self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
+        self.assertTrue(sensors._note_writer(self.audited(pid=5)))
+        self.assertTrue(sensors._note_writer(self.audited(at=time.time() - 30)))
+        self.assertEqual(authorwatch.poll(), 0)                                  # ya estaba el 77 de hace un momento
+        self.book.clear()
+        self.assertTrue(sensors._note_writer(self.audited(at=time.time() - 30)))
+        self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
+        authorwatch.poll()
+        self.assertEqual(len(self.book[self.path]), 2)
+
+    def test_what_could_not_start_is_tried_again(self):
+        clock = [1000.0]
+        with mock.patch.object(authorwatch, "auditd_leads", return_value=False), \
+                mock.patch.object(authorwatch, "_targets", return_value=(frozenset(), (), [])), \
+                mock.patch.object(authorwatch, "_libc", side_effect=OSError("no memory")) as asked, \
+                mock.patch.object(authorwatch.time, "monotonic", lambda: clock[0]):
+            for step, times in ((0, 1), (1, 1), (authorwatch.MARK_EVERY_S, 2)):
+                clock[0] += step
+                self.assertEqual(authorwatch.refresh(), "no memory")
+                self.assertEqual(asked.call_count, times)
+
+    def test_a_number_that_is_already_of_another(self):
+        """Donde el núcleo no manda el pidfd se mira por número: el que lo tiene ahora pudo nacer después del cambio."""
+        self.ended()
+        self.write()
+        now = {"boot": "b", "pid": "4000000", "exe": "/bin/ajeno", "comm": "ajeno", "ppid": "1", "uid": "7", "_start": 10**9,
+               "_seen": ("/bin/ajeno", time.monotonic_ns()), "_by_number": True}
+        authorwatch.note(self.path, now, False)
+        w = self.told()
+        self.assertEqual((w["exe"], w["uid"]), ("/usr/bin/cp", "0"))
 
 
 class WhatDoctorSays(unittest.TestCase):

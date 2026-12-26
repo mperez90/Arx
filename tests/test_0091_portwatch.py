@@ -10,6 +10,7 @@ os.environ["ARX_LANG"] = "es"
 
 import socket
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -82,13 +83,36 @@ class ClosedListenerTests(unittest.TestCase):
                 **kw}
 
     def test_a_bind_shell_that_closed_is_high_named_and_blockable(self):
-        f = guard._closed_listeners([self._rec()], set())
+        f = guard._closed_listeners([self._rec(exe="/tmp/x")], set())
         self.assertEqual(len(f), 1)
         f = f[0]
         self.assertEqual((f["sev"], f["kind"], f["item"]), ("high", "listen_ports", "tcp 4444 all"))
-        self.assertIn("closed before the sweep, by /usr/bin/python3.12 (pid 4242, uid 1000)", f["detail"])
+        self.assertIn("closed before the sweep, by /tmp/x (pid 4242, uid 1000)", f["detail"])
         self.assertEqual(f["fp_key"], "listen_ports|nuevo en listen_ports: tcp 4444 all")  # la huella de siempre
         self.assertEqual(response.classify(f)["tier"], 1)  # con --enforce, que no vuelva a abrirse
+
+    def test_a_server_someone_starts_and_stops_is_told_once_a_day(self):
+        """Quien desarrolla arranca y para el suyo cada poco: medio, sin bloquear y con una sola huella por puerto y día."""
+        now = time.time() // 86400 * 86400 + 3600
+        with mock.patch.object(guard.time, "time", lambda: now):
+            a, b, other = (guard._closed_listeners([self._rec(**kw)], set())[0] for kw in ({}, {"pid": 4300}, {"port": 5173}))
+        self.assertEqual((a["sev"], response.classify(a)["tier"]), ("med", 0))
+        self.assertEqual(a["fp_key"], b["fp_key"])
+        self.assertNotEqual(a["fp_key"], other["fp_key"])
+        with mock.patch.object(guard.time, "time", lambda: now + 86400):
+            self.assertNotEqual(guard._closed_listeners([self._rec()], set())[0]["fp_key"], a["fp_key"])
+
+    def test_which_programs_are_that(self):
+        unit = "/system.slice/web.service"
+        for exe, cgroup, pkg, whole, sev in (
+                ("/usr/bin/python3.12", unit, "python3.12", True, "med"), ("/usr/bin/python3.12", unit, "python3.12", False, "high"),
+                ("/usr/bin/python3.12", unit, "python3.12", None, "high"), ("/opt/x", unit, None, None, "high"),
+                ("/usr/bin/python3.12 (deleted)", "/user.slice/user-1000.slice/session-3.scope", None, None, "high"),
+                ("/dev/shm/x", "/user.slice/user-1000.slice/session-3.scope", None, None, "high"),
+                ("", "/user.slice/user-1000.slice/session-3.scope", None, None, "high")):
+            with mock.patch.object(guard.provenance, "package_of", lambda p, pkg=pkg: pkg), \
+                    mock.patch.object(guard.provenance, "intact", lambda p, k=None, whole=whole: whole):
+                self.assertEqual(guard._usual_program(exe, cgroup), sev == "med", (exe, cgroup, whole))
 
     def test_what_is_still_open_goes_the_usual_way(self):
         self.assertEqual(guard._closed_listeners([self._rec()], {"tcp 4444 all"}), [])

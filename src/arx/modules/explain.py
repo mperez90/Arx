@@ -48,8 +48,8 @@ def _author(w: dict) -> dict:
 def _author_exe(w: dict) -> str:
     """El programa de un autor, y lo que no se sabe de él."""
     exe = str(w.get("exe") or "?")
-    if exe == "?" and w.get("gone"):
-        return tr("a process that had already ended")
+    if exe == "?":
+        return tr("a process that had already ended") if w.get("gone") else tr("a program that is not known")
     return tr("{exe} or {before}", exe=exe, before=w["or_exe"]) if w.get("or_exe") else exe
 
 

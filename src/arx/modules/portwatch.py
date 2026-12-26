@@ -176,10 +176,7 @@ def _opened(rec: dict | None) -> dict | None:
         return None
     from arx.modules import bindtrace, egress, origin
     out = bindtrace.describe(rec)
-    if not out.get("exe"):
-        ran = origin.execs_of(rec["pid"], rec["start"])   # ya terminó: lo último que ejecutó
-        if ran:
-            out["exe"] = origin.program_path(ran[-1])
+    out["exe"] = origin.program_of(rec["pid"], rec["start"], rec["ktime"])   # el de cuando lo abrió, no el de ahora
     out["arx"] = out.get("unit") in egress.OWN_UNITS
     return out
 
@@ -187,8 +184,10 @@ def _opened(rec: dict | None) -> dict | None:
 def _another(opened: dict | None, owners: dict[int, str]) -> dict | None:
     """Quien puso el socket a la escucha, si no es quien lo tiene (`owners`: pid → programa). Que systemd lo abra y se lo dé
     a su servicio, o que un servicio se bifurque y siga con el mismo programa, es lo normal: no se dice."""
-    if not opened or opened["pid"] in owners or opened["pid"] == 1 or not opened.get("exe") \
-            or opened["exe"] in owners.values():
+    if not opened or opened["pid"] in owners or opened["pid"] == 1 or not opened.get("exe"):
+        return None
+    # actualizado el paquete, a uno de los dos le queda « (deleted)»: es el mismo programa
+    if opened["exe"].removesuffix(" (deleted)") in {e.removesuffix(" (deleted)") for e in owners.values()}:
         return None
     return {k: opened.get(k) for k in ("pid", "exe", "comm", "uid", "unit", "ago_s", "alive")}
 

@@ -13,6 +13,7 @@ El mismo hilo atiende otros descriptores (`watch`): el anillo de origin y los av
 """
 from __future__ import annotations
 
+import errno
 import mmap
 import os
 import select
@@ -183,7 +184,7 @@ class Dispatcher:
                     self._forget_closed()
                     failed = False
                 others = dict(self.others)
-                r, _, _ = select.select([self.ring.fileno(), self.wake[0], *others], [], [])
+                r = self._ready([self.ring.fileno(), self.wake[0]], others)
                 if self.wake[0] in r:
                     if self.stop_ev.is_set():
                         return
@@ -201,6 +202,17 @@ class Dispatcher:
                 from arx.modules import vitals
                 vitals.swallowed("bpfring.loop", _err)
                 self.stop_ev.wait(RETRY_S)
+
+    @staticmethod
+    def _ready(own: list[int], others) -> set[int]:
+        """Espera hasta que alguno tenga algo que leer. Con poll, que admite descriptores de cualquier número."""
+        waiting = select.poll()
+        for fd in (*own, *others):
+            waiting.register(fd, select.POLLIN)
+        got = dict(waiting.poll())
+        if bad := [fd for fd, ev in got.items() if ev & select.POLLNVAL]:
+            raise OSError(errno.EBADF, f"closed descriptor {bad[0]}")
+        return set(got)
 
     def _forget_closed(self) -> None:
         """Uno de los otros, cerrado sin decirlo, no deja al hilo sin esperar los demás."""

@@ -7,8 +7,8 @@ escribe auditd (`sensors.writers_of`), así que lo leen los mismos: la integrida
 de confianza.
 
 Lee el hilo que ya espera los anillos (`bpfring`); sin él, cada barrido. La cola del núcleo es la acotada de siempre: si
-se desborda, el núcleo lo dice y se cuenta. De un proceso que ya no está se dice lo que apuntó `origin` al ejecutarse, y
-que ya no estaba; sin eso, solo que ya no estaba.
+se desborda, el núcleo lo dice y se cuenta. El programa es el que corría en el momento del cambio, y solo si le consta a
+`origin`; si no, se dice «?», con lo demás que se sepa del proceso.
 """
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ PER_SECOND = 500           # más que esto, y lo que quede se lee en el barrido
 SWEEP_EVENTS = 20000
 QUEUE_MAX = 4096
 GONE_RECENT_S = 60.0       # de un pid que ya no está solo vale lo que ejecutó hace poco: después puede ser de otro
-TICK_S = 0.004             # la fecha de un fichero va a saltos de este tamaño, como mucho
+SAME_S, SAME_LATE_S = 2.0, 60.0     # lo de auditd y lo de aquí: el mismo cambio, si hay esto entre los dos (o si no se supo cuándo fue)
 HOME = re.compile(r"^(/root|/home/[^/]+)(?:/(.*))?$")
 HOME_TREES = (".config/systemd/user/",)
 KERNEL_FS = ("/proc", "/sys")   # lo que hay ahí lo da el núcleo: no lo escribe ningún programa, y no admite la marca
@@ -59,7 +59,7 @@ KERNEL_FS = ("/proc", "/sys")   # lo que hay ahí lo da el núcleo: no lo escrib
 
 def _fresh() -> dict:
     return {"fd": None, "disp": None, "why": None, "pidfd": False, "dirs": {}, "handles": {}, "wanted": frozenset(),
-            "trees": (), "home": frozenset(), "marked_at": None, "overflow": 0, "dropped": 0, "unmarked": 0, "drained": 0, "drained_at": 0.0,
+            "trees": (), "home": frozenset(), "marked_at": None, "tried_at": None, "overflow": 0, "dropped": 0, "unmarked": 0, "drained": 0, "drained_at": 0.0,
             "second": [0, 0], "paused": False}
 
 
@@ -199,8 +199,8 @@ def refresh() -> str:
     if auditd_leads():
         stop()
     elif _state["fd"] is None:
-        if _state["why"] is None:
-            start()
+        if _state["tried_at"] is None or time.monotonic() - _state["tried_at"] >= MARK_EVERY_S:
+            start()                                        # lo que faltó una vez (memoria, descriptores) puede estar ahora
     elif time.monotonic() - _state["marked_at"] >= MARK_EVERY_S:
         targets = _targets()                               # sin el cerrojo: el hilo de los anillos no espera a esto
         with _lock:
@@ -224,7 +224,7 @@ def start() -> bool:
         except (OSError, AttributeError) as e:      # AttributeError: un sistema sin fanotify
             why = (str(e) or type(e).__name__)[:160]
             stop()
-            _state["why"] = why
+            _state.update(why=why, tried_at=time.monotonic())
             return False
         from arx.modules import bpfring, selfprotect
         with selfprotect.creating_bpf():
@@ -341,6 +341,7 @@ def _read(most: int) -> int:
 def _take(ev: dict, whos: dict) -> None:
     if ev["mask"] & FAN_Q_OVERFLOW:
         _state["overflow"] += 1
+        _lost_some()
         return
     if ev["pid"] == os.getpid():
         return                                             # lo que escribe Arx no tiene que contárselo
@@ -362,44 +363,79 @@ def _take(ev: dict, whos: dict) -> None:
         note(p, whos[ev["pid"]], gone)
 
 
+def _lost_some() -> None:
+    from arx.modules import origin
+    origin.CHANGES_LOST["at"] = time.time()
+
+
 def note(path: str, who: dict, gone: bool) -> None:
     """A la cola, con cuándo fue y qué fichero quedó. Lo pasa al libro de autores quien lo lee (`poll`)."""
-    e = {k: v for k, v in who.items() if k != "runs"}
-    e.update(at=time.time(), serial=None, via="fanotify")
-    if gone:
-        e["op"] = "delete"
-    else:
-        e["op"] = "write"
-        try:
-            st = os.lstat(path)
-        except OSError:
-            st = None                                      # ya no está: su borrado viene detrás
-        if st is not None and stat.S_ISREG(st.st_mode):
-            e["ino"] = str(st.st_ino)
-        if st is not None:
-            if _state["drained_at"] <= st.st_ctime <= e["at"]:
-                e["at"] = st.st_ctime
-            _which_program(e, who.get("runs") or [], st.st_ctime)
+    st = None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        pass                                               # ya no está: su borrado viene detrás
+    now = time.time_ns()
+    stamp = _folder_changed(path) if gone else st.st_ctime_ns if st is not None else 0
+    since, until = _moment(stamp, now)
+    if who.get("_by_number") and _born_after(who, until, now):
+        who = identity(int(who["pid"]), -1)                # ese número ya es de otro proceso
+    e = {k: v for k, v in who.items() if not k.startswith("_")}
+    e.update(at=stamp / 1e9 if since == stamp else now / 1e9, serial=None, via="fanotify", op="delete" if gone else "write")
+    if not gone and st is not None and stat.S_ISREG(st.st_mode):
+        e["ino"] = str(st.st_ino)
+    if since != stamp:
+        e["late"] = True                                   # `at` es cuándo se leyó
+    _program_then(e, who, since, until, now)
     last = _queue[-1] if _queue else None
     if last is not None and last[0] == path and all(last[1].get(k) == e.get(k) for k in ("pid", "op", "exe", "ino")):
         _queue[-1] = (path, e)                             # crear, escribir y cerrar son un solo cambio
         return
     if len(_queue) >= QUEUE_MAX:
         _state["dropped"] += 1
+        _lost_some()
         return
     _queue.append((path, e))
 
 
-def _which_program(e: dict, runs: list[tuple[float, str]], written: float) -> None:
-    """Un proceso puede ejecutar otro programa justo después de escribir. Con lo que apuntó `origin`: si lo hizo después,
-    escribió el de antes; si fue casi a la vez, se dicen los dos."""
-    if len(runs) < 2:
+def _folder_changed(path: str) -> int:
+    """Cuándo cambió por última vez la carpeta de lo que se borró (o la primera que quede de las de encima)."""
+    while path not in ("/", ""):
+        path = os.path.dirname(path)
+        try:
+            return os.stat(path).st_mtime_ns
+        except OSError:
+            continue
+    return 0
+
+
+def _moment(stamp: int, now: int) -> tuple[int, int]:
+    """(desde, hasta) cuándo pudo ser el cambio: su fecha, que va a saltos de reloj; o, si no es de ahora, desde que se
+    leyó lo anterior."""
+    from arx.modules import origin
+    step, drained = int(origin.CLOCK_STEP_S * 1e9), int(_state["drained_at"] * 1e9)
+    return (stamp, min(now, stamp + step)) if drained - step <= stamp <= now else (drained, now)
+
+
+def _born_after(who: dict, until: int, now: int) -> bool:
+    from arx.modules import origin
+    return who.get("_start") is not None and origin.born_after(who["_start"], time.monotonic_ns() - (now - until))
+
+
+def _program_then(e: dict, who: dict, since: int, until: int, now: int) -> None:
+    """El programa que corría ese proceso cuando hizo el cambio. Si justo entonces ejecutó otro, se dicen los dos."""
+    from arx.modules import origin
+    if who.get("_start") is None:
         return
-    before = [r for r in runs if r[0] <= written + TICK_S]
-    if before and before[-1] is not runs[-1]:
-        e["exe"] = before[-1][1]
-    if len(before) >= 2 and written - before[-1][0] < TICK_S and before[-2][1] != before[-1][1]:
-        e["or_exe"] = before[-2][1]
+    mono = time.monotonic_ns() - now
+    ran = origin.programs_between(int(who["pid"]), who["_start"], mono + since, mono + until, who.get("_seen"))
+    names = list(dict.fromkeys(reversed(ran)))
+    exe = names[0] if 1 <= len(names) <= 2 else "?"
+    if exe != e["exe"]:
+        e.update(exe=exe, comm=os.path.basename(exe)[:15])
+        e.pop("cg", None)
+    if len(names) == 2:
+        e["or_exe"] = names[1]
 
 
 # ── quién es ese proceso ─────────────────────────────────────────────────────
@@ -438,10 +474,11 @@ def _audit_id(pid: int, name: str) -> str:
 
 
 def identity(pid: int, pidfd: int | None) -> dict:
-    """Programa, cuentas, padre y sesión del proceso, como los escribe auditd. `gone`: ya no estaba al mirarlo."""
+    """Programa, cuentas, padre y sesión del proceso, como los escribe auditd. `gone`: ya no estaba al mirarlo.
+    `_start` y `_seen`: cuándo nació, y su programa y cuándo se leyó; con eso se sabe cuál corría en otro momento."""
     from arx.modules import opwrites, origin, sensors
     who = {"boot": sensors._boot_id(), "pid": str(pid), **dict.fromkeys(("exe", "comm", "ppid", "uid", "auid", "ses", "euid"), "?")}
-    mine, birth, held = {}, None, _alive(pid, pidfd)
+    mine, birth, seen, held = {}, None, None, _alive(pid, pidfd)
     if held is not None:
         birth = _birth(pid)
         try:
@@ -450,6 +487,7 @@ def identity(pid: int, pidfd: int | None) -> dict:
             mine = {"comm": st.get("Name", "?"), "ppid": st.get("PPid", "?"), "uid": uids[0], "euid": uids[1],
                     "auid": _audit_id(pid, "loginuid"), "ses": _audit_id(pid, "sessionid")}
             mine["exe"] = os.readlink(f"/proc/{pid}/exe")
+            seen = mine["exe"], time.monotonic_ns()
         except (OSError, IndexError):
             pass                                           # terminó, o está terminando: queda lo que dio tiempo a leer
         if mine.get("auid") in ("4294967295", "-1") and mine.get("exe"):
@@ -457,27 +495,36 @@ def identity(pid: int, pidfd: int | None) -> dict:
             if cg:
                 mine["cg"] = cg
         if not opwrites._still_there(held):
-            mine, birth = {}, None                         # lo leído puede ser de otro con el mismo número
+            mine, birth, seen = {}, None, None             # lo leído puede ser de otro con el mismo número
     origin.pump()
-    runs = origin.execs_of(pid, birth)
-    if birth is None:
-        now = _birth(pid)
-        runs = [r for r in runs if r["start"] != now and r["ago_s"] < GONE_RECENT_S]
-        runs = [r for r in runs if r["start"] == runs[-1]["start"]]
     who.update(mine)
     if "exe" not in mine:
         who["gone"] = True
-        born = None if runs else origin.born_of(pid, birth)
-        if born is not None and born["ago_s"] < GONE_RECENT_S and (birth is not None or born["start"] != now):
-            exe = origin.program_of(pid, born["start"], time.monotonic_ns())    # no ejecutó nada: el de quien lo creó
-            runs = [{**born, "comm": os.path.basename(exe)[:15] if exe else "?", "path": exe or "", "inode": 0}]
-        if runs:
-            r = runs[-1]
-            who.update({"exe": origin.program_path(r) or "?", "comm": r["comm"], "ppid": str(r["ppid"]), "uid": str(r["uid"]),
-                        **{k: str(4294967295 if r[k] is None else r[k]) for k in ("auid", "ses")}})
-    wall = time.time()
-    who["runs"] = [(wall - r["ago_s"], origin.program_path(r)) for r in runs]
+        last = _last_with(pid, birth)
+        if last is not None:
+            birth = last["start"]
+            exe = origin.program_of(pid, birth, time.monotonic_ns()) or "?"
+            who.update({"exe": exe, "comm": os.path.basename(exe)[:15], "ppid": str(last["ppid"]), "uid": str(last["uid"]),
+                        **{k: str(4294967295 if last[k] is None else last[k]) for k in ("auid", "ses")}})
+    who.update(_start=birth, _seen=seen, _by_number=pidfd is None)
     return who
+
+
+def _last_with(pid: int, birth: int | None) -> dict | None:
+    """Lo apuntado del último proceso que tuvo ese número: lo último que ejecutó o, si nada, su nacimiento. None si ha
+    habido otro después, si no se sabe, o si es de hace demasiado."""
+    from arx.modules import origin
+    if not origin.watching("fork"):
+        return None
+    born, now = origin.born_of(pid), _birth(pid)
+    if birth is None and born is not None and born["start"] == now:
+        return None                                        # el número ya es de otro
+    runs = origin.execs_of(pid, birth if birth is not None else born["start"] if born is not None else None)
+    last = runs[-1] if runs else born
+    if last is None or last["ago_s"] >= GONE_RECENT_S or (birth is None and last["start"] == now) or \
+            (birth is not None and last["start"] != birth):
+        return None
+    return last
 
 
 # ── al libro de autores ──────────────────────────────────────────────────────
@@ -494,10 +541,28 @@ def poll() -> int:
                 _state["disp"].watch(_state["fd"], _ready)
         got = list(_queue)
         _queue.clear()
+    told = 0
     if got:
         data = sensors._writers_load()
         for path, e in got:
+            if any(same_change(w, e) for w in data.get(path, ())):
+                continue                                   # lo contó auditd, que paraba o empezaba entonces
             data.setdefault(path, []).append(e)
             del data[path][:-sensors.WRITERS_PER_PATH]
+            told += 1
         sensors._writers_save()
-    return len(got)
+    return told
+
+
+def same_change(a: dict, b: dict) -> bool:
+    """¿Son el mismo cambio, contado por auditd y por aquí? Manda lo de auditd."""
+    if (a.get("via") == "fanotify") == (b.get("via") == "fanotify"):
+        return False
+    audit, mine = (b, a) if a.get("via") == "fanotify" else (a, b)
+    if audit.get("serial") is None or any(audit.get(k) != mine.get(k) for k in ("pid", "boot")):
+        return False
+    if (audit.get("op") == "delete") != (mine.get("op") == "delete") or \
+            (audit.get("ino") and mine.get("ino") and audit["ino"] != mine["ino"]):
+        return False
+    after = float(mine.get("at", 0)) - float(audit.get("at", 0))
+    return -SAME_S <= after <= (SAME_LATE_S if mine.get("late") else SAME_S)

@@ -422,8 +422,13 @@ def _await_authors(found: list[dict], sealed: dict) -> None:
         sensors.poll_writers()
         for f in found:
             path = (f.get("target") or {}).get("path")
-            if f.get("kind") == "integrity" and not f.get("by") and path and os.path.lexists(path):
-                _name_author(f, sensors.authors_of(path, (sealed.get(path) or {}).get("at") or os.lstat(path).st_mtime - 120))
+            if f.get("kind") != "integrity" or f.get("by") or not path:
+                continue
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue    # ya no está: un borrado nunca es el autor de nada
+            _name_author(f, sensors.authors_of(path, (sealed.get(path) or {}).get("at") or st.st_mtime - 120))
         return
     if not found or not w.get("seen") or w.get("disabled"):
         return
@@ -2109,12 +2114,26 @@ def _sensor_counters() -> dict[str, int]:
             "author_overflow": sum(authorwatch.status()[k] for k in ("overflow", "dropped"))}
 
 
+def _usual_program(exe: str, cgroup: str) -> bool:
+    """¿Es un programa que puede abrir un puerto un momento sin más? El de un paquete, tal como lo instaló; el de una
+    sesión con usuario (quien desarrolla arranca y para su servidor), o uno que alguien aceptó. Nunca uno de una carpeta
+    donde escribe cualquiera, ni uno que ya no está en el disco, ni uno que no consta."""
+    from arx.modules import execwatch
+    if not exe.startswith("/") or exe.endswith(" (deleted)") or execwatch._in_writable_zone(exe):
+        return False
+    if re.match(r"/user\.slice/user-\d+\.slice(/|$)", cgroup) or exe in _quietly(execwatch._accepted_now, set()):
+        return True
+    pkg = _quietly(lambda: provenance.package_of(exe), None)
+    return bool(pkg) and _quietly(lambda: provenance.intact(exe, pkg), None) is True
+
+
 def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
     """Lo que el vigía de puertos vio escuchar y ya no escucha en este barrido: abrió y cerró entre dos barridos.
 
     Lo que sigue abierto lo trata `baseline.compare` con la comprobación completa del proceso. De lo cerrado queda lo
     que el vigía apuntó en el momento: programa de un paquete arrancado por su servicio → se avisa sin bloquear; de un
-    contenedor → medio, sin bloquear; cualquier otra cosa → alto, y con --enforce el puerto queda bloqueado (que no
+    contenedor → medio, sin bloquear; un programa de paquete, de una sesión o aceptado (`_usual_program`) → medio, un
+    aviso por programa y puerto al día; cualquier otra cosa → alto, y con --enforce el puerto queda bloqueado (que no
     vuelva a abrirse)."""
     out, seen = [], set()
     for r in records:
@@ -2154,6 +2173,10 @@ def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
             f["sev"], f["fp_key"], f["target"]["fleeting"] = "med", f"listen_ports|fleeting|{r.get('exe')}", True
         else:
             f["provenance"] = {"verified": False, "reason": tr("it closed before it could be checked")}
+            exe = str(r.get("exe") or "")
+            if _usual_program(exe, unit):
+                f["sev"], f["target"]["brief"] = "med", True
+                f["fp_key"] = f"listen_ports|brief|{exe}|{f['target']['port']}|{int(time.time() // 86400)}"
         out.append(f)
     return out
 
