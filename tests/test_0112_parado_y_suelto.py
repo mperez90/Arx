@@ -11,7 +11,7 @@ from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, setUpModule, tearDownModule  # noqa: E402,F401
 import _fakeproc  # noqa: E402
-from arx.modules import execwatch, kbrake, privwatch, response  # noqa: E402
+from arx.modules import execwatch, explain, kbrake, privwatch, response  # noqa: E402
 from arx.modules.response import _base, blocking, confinement, freezer  # noqa: E402
 
 PID, BIRTH, CHILD = 41410, 777001, 41411
@@ -70,6 +70,17 @@ class StoppedOnTheSpot(unittest.TestCase):
         self.assertEqual(out["revert"]["stopped"], [PID, CHILD])
         again = response.handle(self.finding(), enforce=True, cfg={})   # el barrido siguiente: ya está en vigor
         self.assertEqual((again["tier"], self.resumed()), (1, []))
+
+    def test_the_alert_and_explain_say_how_to_release_it_while_it_holds(self):
+        f = self.finding()
+        out = response.handle(f, enforce=True, cfg={})
+        self.assertIn(f"  arx undo {out['fp']}", explain.alert_for([(f, out)]))
+        inc = {"kind": "incident", "fp": out["fp"], "finding_kind": f["kind"], "sev": "crit", "detail": f["detail"]}
+        self.assertIn(f"arx undo {out['fp']}", explain.render(inc, [inc]))
+        self.assertEqual(explain.render_json(inc, [inc])["actions"], [f"arx undo {out['fp']}"])
+        ok, _msg = blocking.undo(out["fp"])
+        self.assertTrue(ok)
+        self.assertNotIn("arx undo", explain.render(inc, [inc]))    # ya está suelto: no se ofrece
 
     def test_what_nobody_stopped_is_not_touched(self):
         with mock.patch.object(blocking, "_reverted_by_you", lambda f: {"at": "2026-12-26T01:29:15"}):

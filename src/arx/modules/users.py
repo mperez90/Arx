@@ -2273,17 +2273,19 @@ def _claims_for(paths: list[str]) -> dict[str, list[tuple[str, str, str]]]:
         sig = (aptchain.DPKG_INFO, os.stat(aptchain.DPKG_INFO).st_mtime_ns)
     except OSError:
         return {}
-    wanted = {rel: p for p in paths for rel in _listed_as(p)}
     memo = _claims_memo.get(sig) or {}
-    missing = {rel: p for rel, p in wanted.items() if p not in memo}
+    missing: dict[str, list[str]] = {}   # cómo puede venir → las rutas pedidas que son ese fichero (dos, si piden las dos formas)
+    for p in dict.fromkeys(paths):
+        for rel in _listed_as(p) if p not in memo else ():
+            missing.setdefault(rel, []).append(p)
     if missing:
-        found: dict[str, list] = {p: [] for p in dict.fromkeys(missing.values())}
+        found: dict[str, list] = {p: [] for asked in missing.values() for p in asked}
         for md5file in sorted(glob.glob(f"{aptchain.DPKG_INFO}/*.md5sums")):
             name = os.path.basename(md5file)[:-len(".md5sums")]
             for line in _open_lines(md5file) or ():
                 digest, _sp, fname = line.partition("  ")
-                if fname in missing:
-                    found[missing[fname]].append((name, digest.strip().lower(), md5file))
+                for p in missing.get(fname, ()):
+                    found[p].append((name, digest.strip().lower(), md5file))
         memo = {**memo, **found}
         _claims_memo.clear()
         _claims_memo[sig] = memo
