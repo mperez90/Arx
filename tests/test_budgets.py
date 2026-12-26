@@ -26,7 +26,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import baseline, integrity, pkgdb  # noqa: E402
+from arx.modules import baseline, integrity, memint, pkgdb  # noqa: E402
 import _settled  # noqa: E402
 
 # Umbrales (todos por debajo de lo medido en Lima por I: ~100 ficheros leídos y ~1000 líneas/h → objetivo 0 en reposo)
@@ -132,6 +132,49 @@ class CacheMemoryBudget(unittest.TestCase):
         with mock.patch.object(integrity, "groups", lambda: {"sudoers_d": [a]}):  # b deja de vigilarse
             integrity.snapshot(cached=True, writers=_no_writers)
         self.assertEqual(set(integrity._cache), {a}, "lo que ya no se vigila no debe quedar en la caché")
+
+
+class MemoryOfServicesBudget(unittest.TestCase):
+    """0.1.3 · memint: en reposo no abre la memoria de nadie, y lo que recuerda de los ficheros tiene tope."""
+
+    def setUp(self):
+        memint.reset()
+        self.addCleanup(memint.reset)
+
+    def test_an_idle_sweep_examines_nothing(self):
+        done = []
+        with mock.patch.object(memint.platform, "machine", lambda: "x86_64"), \
+                mock.patch.object(memint.os.path, "exists", lambda _p: True), \
+                mock.patch.object(memint, "_listeners", lambda: set(range(100, 140))), \
+                mock.patch.object(memint, "_exe", lambda pid: "/usr/sbin/nginx"), \
+                mock.patch.object(memint, "_loaded", lambda pid: 1), \
+                mock.patch.object(memint.proctable, "pids", lambda: list(range(100, 140))), \
+                mock.patch.object(memint.proctable, "stat_fields", lambda pid: ["0"] * 21), \
+                mock.patch.object(memint, "check", lambda pid, *_a: done.append(pid) or ([], True)):
+            memint.sweep({}, 0.0)
+            self.assertEqual(len(done), 40)
+            for i in range(1, 50):
+                memint.sweep({}, 5.0 * i)
+            self.assertEqual(len(done), 40, "un proceso que no ha cambiado no se vuelve a mirar hasta su repaso")
+            memint.sweep({}, memint.REVIEW_S + 1)
+            self.assertEqual(len(done), 80)
+
+    def test_what_it_remembers_is_bounded(self):
+        import types
+        cap, n = 20, [0]
+        maps = types.SimpleNamespace(rng="0-1", key=("08:01", "1"), path="/x")
+
+        def another(_path):
+            n[0] += 1
+            return types.SimpleNamespace(st_dev=1, st_ino=n[0], st_size=1, st_mtime_ns=1, st_ctime_ns=1)
+        with mock.patch.object(memint, "ELF_MAX", cap), mock.patch.object(memint.fusefence, "proc_stat", another), \
+                mock.patch.object(memint, "Elf", lambda read: object()), \
+                mock.patch.object(memint.statsig, "sig", lambda st: st), \
+                mock.patch.object(memint.statsig, "racy", lambda *_a: False):
+            proc = types.SimpleNamespace(link=lambda rng: rng, file=lambda key, rng: None)
+            for _ in range(cap * 4):
+                memint.Proc._elf(proc, maps)
+        self.assertEqual(len(memint._elfs), cap)
 
 
 if __name__ == "__main__":
