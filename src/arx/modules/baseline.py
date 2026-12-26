@@ -1231,9 +1231,14 @@ def summary(baseline: dict, show_history: bool = False) -> None:
                      n=len(earlier), who=", ".join(sorted(earlier)[:5]) + (" …" if len(earlier) > 5 else "")))
         if auto_state():
             from arx.modules import service
-            if service.auto_timer_scheduled() is False:  # B80: sin próxima muestra la base nunca madura
+            # B80: sin próxima muestra la base nunca madura. Con el guardián en marcha las toma él, cada hora: el
+            # temporizador solo hace falta sin él
+            if service.auto_timer_scheduled() is False and not service.guarding():
                 print(tr("  ⚠ auto-learn   the hourly timer has no next run: no more samples will be taken. "
-                         "Fix:  sudo systemctl restart arx-learn.timer"))
+                         "Fix:  sudo systemctl restart arx-learn.timer")
+                      if os.path.exists(service.AUTO_TIMER_PATH) else
+                      tr("  ⚠ auto-learn   the guard is not running: no more samples will be taken. "
+                         "Fix:  sudo arx service install"))
     for key, d in baseline.get("sets", {}).items():
         print(tr("  {key:<14} {n} known", key=key, n=len(d)))
     for key, g in baseline.get("gauges", {}).items():

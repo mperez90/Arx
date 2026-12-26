@@ -2602,6 +2602,8 @@ ES = {
         "  ⚠ {path} no está como lo escribió Arx: no se actualiza (ejecuta  arx learn --auto  para reescribirlo)",
     "  ⚠ auto-learn   the hourly timer has no next run: no more samples will be taken. Fix:  sudo systemctl restart arx-learn.timer":
         "  ⚠ aprendizaje  el temporizador horario no tiene próxima ejecución: no se tomarán más muestras. Arréglalo:  sudo systemctl restart arx-learn.timer",
+    "  ⚠ auto-learn   the guard is not running: no more samples will be taken. Fix:  sudo arx service install":
+        "  ⚠ aprendizaje  el guardián no está en marcha: no se tomarán más muestras. Arréglalo:  sudo arx service install",
     'Arx: auto-learn finished — the baseline is mature and sealed. Guarding now.':
         'Arx: aprendizaje automático terminado — la base está madura y sellada. Ya vigila.',
     'learn by itself: a sample every hour, seal when mature (M3)':
