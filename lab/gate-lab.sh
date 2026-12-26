@@ -232,6 +232,7 @@ sleep 1
 for i in $(seq 25); do cp -p "$SCRIPT_SHM" "/dev/shm/arxlab-storm-$i.sh"; done
 OUT=$(as_service storm /bin/sh -c 'for f in /dev/shm/arxlab-storm-*.sh; do "$f"; done')
 echo "    25 programas distintos de un servicio → $(grep -c '^ran' <<<"$OUT") corrieron, $(grep -ciE 'not permitted|permission denied' <<<"$OUT") denegados"
+# testigo: las 25 negativas se cuentan en la misma salida
 check "los 25 se deniegan" bash -c "[ \"\$(grep -ciE 'not permitted|permission denied' <<<\"\$1\")\" = 25 ] && ! grep -q '^ran' <<<\"\$1\"" _ "$OUT"
 sleep 6
 check "y lo anota como de uno solo" bash -c "grep -q '\"storm\"' '$STATE/gate_events.jsonl'"
@@ -367,6 +368,7 @@ printf '* * * * * root /dev/shm/arxlab-cron.sh\n' > /etc/cron.d/arxlab
 printf '/var/log/arxlab.log {\n  size 1\n  rotate 1\n  firstaction\n    /dev/shm/arxlab-logrotate.sh\n  endscript\n}\n' > /etc/logrotate.d/arxlab
 break_round() { echo x >> /var/log/arxlab.log; for u in motd-news e2scrub_all logrotate; do systemctl start "$u.service" 2>/dev/null; done; }
 break_round
+# testigo: la siguiente exige break_open, que el gate solo apunta tras denegar a varios servicios
 check "al principio se deniegan" bash -c "! ls /run/arxlab-ran.* 2>/dev/null | grep -q ."
 break_open() { grep -q '"break_open"' "$STATE/gate_events.jsonl"; }
 for _ in $(seq 180); do break_open && break; sleep 1; done

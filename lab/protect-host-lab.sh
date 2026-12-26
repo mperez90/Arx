@@ -98,6 +98,7 @@ check "matar al guardián se niega y queda apuntado" wait_for 90 seen
 check "y el guardián es el mismo" test "$(systemctl show -p MainPID --value arx)" = "$GUARD"
 sleep 45   # un barrido entero del guardián con el gate nuevo
 REST=$(denials rest) || REST="no se pudo leer"
+# testigo: la negativa de arriba se leyó del mismo registro con la misma función
 if [ -z "$REST" ]; then pass "ninguna otra negativa: a Arx no se le niega nada"; else
     fail "ninguna otra negativa: a Arx no se le niega nada"; echo "      guardián $GUARD"; head -10 <<<"$REST"; fi
 
