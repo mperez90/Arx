@@ -143,6 +143,34 @@ class Tokens(Node):
             self.read("/bin/cat")
             self.assertEqual(self.judge()[0][0]["item"], "image:acme/web|/bin/cat")
 
+    def outside(self, cgroup, exe="/usr/bin/restic", argv=None, **k):
+        self.read(exe, argv, cgroup=cgroup, **k)
+        return [(f["item"], f["sev"]) for f in self.judge(known=["pod:shop/api|unit:backup.service|/usr/bin/restic",
+                                                                 "pod:shop/api|unit:backup.service|/usr/bin/bash -c",
+                                                                 "pod:shop/api|user:ana|/usr/bin/restic"])[0]]
+
+    def test_the_same_service_reading_another_pod_is_the_same_habit(self):
+        unit = "0::/system.slice/backup.service\n"
+        self.assertEqual(self.outside(unit), [])
+        for args in ((unit, "/usr/bin/tar"), ("0::/system.slice/other.service\n",), ("0::/user.slice/user-1000.slice/session-3.scope\n",),
+                     (unit, "/usr/bin/bash", ["bash", "-c", "x"])):
+            got = self.outside(*args)
+            self.assertEqual([sev for _i, sev in got], ["med"], args)
+
+    def test_a_service_is_named_the_same_in_both_versions_of_the_cgroups(self):
+        self.assertEqual(self.outside("12:pids:/system.slice/backup.service\n1:name=systemd:/system.slice/backup.service\n0::/\n"), [])
+
+    def test_a_pid_seen_long_ago_is_told_without_a_name(self):
+        for at, item in ((1005.0, "pod:shop/web|/bin/cat"), (1500.0, "pod:shop/web|?")):
+            kubenode.reset()
+            kubenode._state["mode"] = "on"
+            with mock.patch.object(kubenode, "who", lambda pid: {"pid": pid, "argv": ["cat"], "nspid": "9", "start": 9 * 10**6, "cgroup": CG}), \
+                 mock.patch.object(kubenode.time, "time", lambda: 1000.0):
+                kubenode.note_exec(200, "/bin/cat")
+            self.read(None, at=at)
+            (f,), _ = self.judge(known={"pod:shop/web|/app/helper"}, now=at)
+            self.assertEqual((f["item"], f["sev"]), (item, "med"))
+
 
 class Clients(Node):
     def flow(self, src, dst, dport, rsrc=None, rsport=None):
@@ -237,6 +265,34 @@ class Kubelet(Node):
         got = self.settings('{"authorization": {"mode": "AlwaysAllow"}}', ("kubelet", "--authorization-mode=Webhook"))
         self.assertEqual(kubenode.posture(got, {}), [])
 
+    def one_binary(self, argv, **files):
+        paths = {n: os.path.join(self.d, n) for n in ("config_yaml", "unit", "kubelet", "apiserver")}
+        paths["config_yaml"] += ".yaml"
+        for n, text in files.items():
+            with open(paths[n], "w") as f:
+                f.write(text)
+        with mock.patch.object(kubenode, "BUNDLE_TEXTS", tuple(paths.values())), mock.patch.object(kubenode, "BUNDLE_DIR", self.d + "/no"), \
+             mock.patch.object(kubenode, "KUBELET_ARGS", paths["kubelet"]), mock.patch.object(kubenode, "KUBELET_CONFIGS", ()):
+            return [f["item"] for f in kubenode.posture(kubenode._settings(argv, kubenode._kubelet_args(argv)), {})]
+
+    def test_the_options_of_the_api_are_not_those_of_the_kubelet(self):
+        api = 'kube-apiserver-arg:\n  - "anonymous-auth=true"\n  - "authorization-mode=AlwaysAllow"\n'
+        shut, wide = 'kubelet-arg:\n  - "anonymous-auth=false"\n', 'kubelet-arg:\n  - "authorization-mode=AlwaysAllow"\n  - "anonymous-auth=true"\n'
+        k3s = ["k3s", "server"]
+        self.assertEqual(self.one_binary(k3s, config_yaml=api + shut), [])
+        self.assertEqual(self.one_binary(k3s, config_yaml=shut + api), [])
+        self.assertEqual(self.one_binary(k3s, config_yaml="kube-apiserver-arg:\n  - authorization-mode=Webhook\n" + wide), ["always-allow+anonymous"])
+        self.assertEqual(self.one_binary([*k3s, "--kubelet-arg=authorization-mode=AlwaysAllow", "--kubelet-arg", "anonymous-auth=true"],
+                                         config_yaml=shut), ["always-allow+anonymous"])
+        self.assertEqual(self.one_binary(k3s, unit="ExecStart=/usr/local/bin/k3s \\\n    server \\\n\t'--kubelet-arg=read-only-port=10255' \\\n"),
+                         ["read-only-port"])
+
+    def test_the_two_files_of_microk8s(self):
+        lite = ["kubelite", "--kubelet-args-file=/x"]
+        shut, wide = "--anonymous-auth=false\n--authorization-mode=Webhook\n", "--anonymous-auth=true\n--authorization-mode=AlwaysAllow\n"
+        self.assertEqual(self.one_binary(lite, kubelet=shut, apiserver=wide), [])
+        self.assertEqual(self.one_binary(lite, kubelet=wide, apiserver=shut), ["always-allow+anonymous"])
+
 
 def event(i, user, resource, verb="create", sub=None, code=201, name="x", stage="ResponseComplete", **k):
     ref = {"resource": resource, "namespace": "shop", "name": name}
@@ -276,6 +332,32 @@ class Audit(Node):
         self.write(event(2, "alice", "jobs", name="b"))
         out, _ = self.changes()
         self.assertEqual(out[0]["item"], "jobs|alice|job shop/a + jobs|alice|job shop/b")
+
+    def test_two_rotations_between_readings(self):
+        with open(os.path.join(self.d, "audit-2025-01-01T00-00-00.000.log"), "w") as f:
+            f.write(event(9, "alice", "jobs", name="old"))
+        os.utime(f.name, (1000, 1000))
+        self.write(event(8, "alice", "jobs", name="before"))
+        self.changes()
+        for n, name in enumerate("ab"):
+            self.write(event(n, "alice", "jobs", name=name))
+            to = os.path.join(self.d, f"audit-2026-01-0{n + 1}T00-00-00.000.log")
+            os.rename(self.log, to)
+            os.utime(to, (2000 + n, 2000 + n))
+        self.write(event(3, "alice", "jobs", name="c"))
+        with mock.patch.object(kubenode, "AUDIT_MAX", 700):      # no cabe todo: el resto, en las siguientes
+            got = [f["item"] for _ in range(6) for f in self.changes()[0]]
+        self.assertEqual(sorted(x for i in got for x in i.split(" + ")), [f"jobs|alice|job shop/{x}" for x in "abc"])
+
+    def test_the_same_person_and_the_same_place(self):
+        self.changes()
+        known = ["jobs|alice|job shop/a", "exec|alice|exec shop/x"]
+        for i, (args, sev) in enumerate(((("alice", "jobs"), "info"), (("bob", "jobs"), "med"), (("alice", "cronjobs"), "med"),
+                                         (("alice", "rolebindings"), "med"))):
+            self.write(event(i, *args, name=f"n{i}"))
+            self.assertEqual([f["sev"] for f in self.changes(known)[0]], [sev], args)
+        self.write(event(9, "alice", "jobs", name="b").replace('"namespace":"shop"', '"namespace":"pay"'))
+        self.assertEqual([f["sev"] for f in self.changes(known)[0]], ["med"])
 
     def test_half_a_line_waits(self):
         self.changes()

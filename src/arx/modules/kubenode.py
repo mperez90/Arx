@@ -38,12 +38,14 @@ KUBELET_CONFIGS = ("/var/lib/kubelet/config.yaml", "/etc/kubernetes/kubelet/kube
 BUNDLE_TEXTS = ("/etc/rancher/k3s/config.yaml", "/etc/systemd/system/k3s.service", "/etc/systemd/system/k3s.service.env",
                 "/var/snap/microk8s/current/args/kube-apiserver", "/var/snap/microk8s/current/args/kubelet")
 BUNDLE_DIR = "/etc/rancher/k3s/config.yaml.d"
+KUBELET_ARGS = "/var/snap/microk8s/current/args/kubelet"   # este es entero del kubelet; en los de k3s, solo sus kubelet-arg
 KUBELETS = frozenset({"kubelet", "k3s", "k0s", "kubelite"})
 KUBELET_PORTS = (10250, 10255)
 FAN_OPEN, FAN_Q_OVERFLOW = 0x20, 0x4000
 FAN_MARK_ADD, FAN_MARK_FILESYSTEM = 0x1, 0x100
 FAN_INIT = 0x1 | 0x2 | 0x20      # CLOEXEC, NONBLOCK, UNLIMITED_MARKS; clase de aviso (no de permiso)
 EVENTS_MAX, EXECS_MAX, VOLUMES_MAX = 4096, 2048, 2048
+SAME_PID_S = 10                  # más tarde, ese pid podría ser ya de otro
 YOUNG_S = 900                    # el arranque de un contenedor: lo que hace una carga nueva en ese rato es su costumbre
 FLOWS_EVERY_S = 60
 TELL_EVERY_S = 24 * 3600
@@ -221,7 +223,24 @@ def _resolved(ev: dict) -> dict:
     if ev.get("exe"):
         return ev
     hit = next((e for e in reversed(_execs) if e["pid"] == ev["pid"] and -5 <= ev["at"] - e["seen"] <= 3600), None)
-    return {**hit, "pod": ev["pod"], "at": ev["at"]} if hit else ev
+    return {**hit, "pod": ev["pod"], "at": ev["at"], "sure": ev["at"] - hit["seen"] <= SAME_PID_S} if hit else ev
+
+
+def _where(text: str) -> str:
+    """La ruta de /proc/<pid>/cgroup con la que se dice quién es: la de v2 o, si ahí no hay nada, la de systemd en v1."""
+    from arx.modules import ctrescape
+    path = ctrescape._cgroup_path(text)
+    if not path:
+        path = ctrescape._cgroup_name("\n".join(ln for ln in textlines(text) if not ln.startswith("0::")))
+    return (path or "").strip("/")
+
+
+def _elsewhere(key: str, prog: str, known) -> bool:
+    """¿Consta ya ese mismo programa del mismo servicio, tarea o imagen como lector de otra carga (una copia de seguridad, un
+    agente)? Una cuenta o una sesión no vale, ni un intérprete con la orden en la línea: eso puede ser cualquier cosa."""
+    if not key.startswith(("unit:", "cron:", "image:", "pod:")) or re.search(r" -\w$", prog) or _INTERPRETER.match(os.path.basename(prog)):
+        return False
+    return any(i.endswith(f"|{key}|{prog}") for i in known)
 
 
 def program(exe: str, argv: list[str]) -> str:
@@ -324,18 +343,24 @@ def judge_tokens(known, learning: bool, boxes: _Boxes, fresh, waiting: set[str],
         if same:
             item, where = f"{owner}|{prog}", tr("inside the pod itself")
         else:
-            key, where = imds.principal({"uid": ev.get("uid")}, ev["cgroup"], netcover.image_of)
-            item, where = f"{owner}|{_clean(key)}|{prog}", tr("from outside the pod: {who}", who=where)
+            key, where = imds.principal({"uid": ev.get("uid")}, _where(ev["cgroup"]), netcover.image_of)
+            key = _clean(key)
+            item, where = f"{owner}|{key}|{prog}", tr("from outside the pod: {who}", who=where)
         if item in known or item in learn:
             continue
         cid = str(box.get("id"))
         repo = containers.image_name(box) if box else None
         row = (boxes.rows.get(cid) or [{}])[0]
         first = not mine and boxes.starting(cid, ev.get("start")) and repo not in waiting
-        if learning or same and repo and (first or fresh(repo, row.get("image"))):
+        drift = bool(row and containers.drifted(ev["exe"], row.get("upper")))
+        if learning or same and repo and (first or fresh(repo, row.get("image"))) or \
+                not same and not drift and ev.get("sure", True) and _elsewhere(key, prog, known):
             learn.add(item)
             continue
-        drift = bool(row and containers.drifted(ev["exe"], row.get("upper")))
+        if not ev.get("sure", True):      # quien tuvo ese pid hace un rato: se avisa sin decir que fue él
+            item, prog, drift = f"{owner}|?", tr("a program that had already ended"), False
+            if item in known:
+                continue
         if _tell(item, now):
             out.append(_token_finding(item, owner, ev, where, prog, drift))
     return out, learn
@@ -468,10 +493,40 @@ def _flat(d, prefix: str = "") -> dict[str, str]:
     return out
 
 
+_KUBELET_ARG = re.compile(r"--kubelet-arg[\"']?[=\s\\]+[\"']?([\w-]+=[^\s\"']*)")
+
+
+def _kubelet_args(argv: list[str]) -> str:
+    """Una por línea, las opciones del kubelet de una distribución de un solo binario: en los mismos ficheros están las de la
+    API, que se llaman igual. En orden: si se repite una, vale la última."""
+    out = []
+    for path in _bundle_paths():
+        text = _text(path)
+        if path == KUBELET_ARGS:
+            out += textlines(text)
+        elif path.endswith(".yaml"):
+            inside = False
+            for line in textlines(text):
+                m = re.match(r"^([\w-]+)\+?:\s*(.*)$", line)
+                if m:
+                    inside, line = m.group(1) == "kubelet-arg", m.group(2)
+                if inside:
+                    out += re.findall(r"[\w-]+=[^\s\"',\]]*", line.partition(" #")[0])
+        else:
+            out += _KUBELET_ARG.findall(text)
+    return "\n".join(out + _KUBELET_ARG.findall("\n".join(argv)))
+
+
 def _settings(argv: list[str], bundle: str) -> dict[str, str]:
-    path = _option(argv, "config")
+    """Lo que manda en ese kubelet. `bundle`: sus opciones que no están en la línea de órdenes, una por línea."""
+    flags = "\n".join(argv) + "\n" + bundle
+
+    def flag(name: str) -> str | None:
+        got = re.findall(rf"^\s*(?:--?)?{name}(?:=|\s+(?!-))[\"']?([^\s\"']+)", flags, re.M)
+        return got[-1] if got else None
+    path = flag("config") if os.path.basename((argv or [""])[0].split(" ")[0]) != "k3s" else None    # ahí, el suyo
     got: dict[str, str] = {}
-    for p in (path,) if path else KUBELET_CONFIGS:
+    for p in (path,) if path and path.startswith("/") else KUBELET_CONFIGS:
         text = _text(p)
         if text.lstrip().startswith("{"):
             try:
@@ -482,11 +537,10 @@ def _settings(argv: list[str], bundle: str) -> dict[str, str]:
             got = _yaml(text)
         if got:
             break
-    flags = "\n".join(argv) + "\n" + bundle
-    for flag, key in (("anonymous-auth", "authentication.anonymous.enabled"), ("authorization-mode", "authorization.mode"),
+    for name, key in (("anonymous-auth", "authentication.anonymous.enabled"), ("authorization-mode", "authorization.mode"),
                       ("read-only-port", "readOnlyPort")):
-        if m := re.search(rf"{flag}=([\w,]+)", flags):
-            got[key] = m.group(1)   # la línea de órdenes manda sobre el fichero
+        if value := flag(name):
+            got[key] = value   # la línea de órdenes manda sobre el fichero
     return got
 
 
@@ -517,13 +571,17 @@ def _option(argv: list[str], name: str) -> str | None:
     return None
 
 
-def _bundle() -> str:
+def _bundle_paths() -> list[str]:
     paths = list(BUNDLE_TEXTS)
     try:
-        paths += [os.path.join(BUNDLE_DIR, n) for n in sorted(os.listdir(BUNDLE_DIR))[:32] if n.endswith(".yaml")]
+        paths[1:1] = [os.path.join(BUNDLE_DIR, n) for n in sorted(os.listdir(BUNDLE_DIR))[:32] if n.endswith(".yaml")]
     except OSError:
         pass
-    return "\n".join(t for p in paths if (t := _text(p)))
+    return paths
+
+
+def _bundle() -> str:
+    return "\n".join(t for p in _bundle_paths() if (t := _text(p)))
 
 
 def processes() -> dict[str, tuple[int, list[str]]]:
@@ -561,7 +619,7 @@ _OWN = re.compile(r"^system:(?:apiserver|kube-controller-manager|serviceaccount:
 
 def _follow(path: str) -> list[bytes]:
     """Lo escrito desde la última vez; la primera, nada (empieza por el final). Si el registro ha rotado, antes acaba el
-    apartado, que está en el mismo directorio con el mismo número de fichero."""
+    apartado, que está en el mismo directorio con el mismo número de fichero, y lee los que se apartaron después de él."""
     st = config.state_dir() / STATE
     old = config.read_json(st, {})
     fd = fusefence.safe_open(path, os.O_RDONLY | os.O_NONBLOCK, follow=True)
@@ -574,12 +632,13 @@ def _follow(path: str) -> list[bytes]:
         if ino is None:
             off = info.st_size
         elif ino != info.st_ino:
-            lines, moved, done = _rotated(path, ino, off, left)
-            out += lines
-            left -= moved - off
-            if not done:
-                config.write_json(st, {"ino": ino, "off": moved})
-                return out
+            for part, number, at in _apart(path, ino, off, info.st_ino):
+                lines, moved, done = _rotated(part, at, left)
+                out += lines
+                left -= moved - at
+                if not done or left <= 0:       # lo demás, en el siguiente
+                    config.write_json(st, {"ino": number, "off": moved})
+                    return out
             off = 0
         elif off > info.st_size:
             off = 0
@@ -593,26 +652,38 @@ def _follow(path: str) -> list[bytes]:
     return out
 
 
-def _rotated(path: str, ino: int, off: int, left: int) -> tuple[list[bytes], int, bool]:
-    folder = os.path.dirname(path)
+def _apart(path: str, ino: int, off: int, current: int) -> list[tuple[str, int, int]]:
+    """[(fichero apartado, su número, desde dónde)], del más antiguo al último: el que se estaba leyendo y los posteriores."""
+    folder, name = os.path.split(path)
+    stem, ext = os.path.splitext(name)
+    later = re.compile(rf"{re.escape(stem)}-\d[\dT.:-]*{re.escape(ext)}|{re.escape(name)}[.-]\d+")
     try:
         names = sorted(os.listdir(folder), reverse=True)[:256]
     except OSError:
-        return [], off, True
-    for name in names:
-        p = os.path.join(folder, name)
-        s = fusefence.safe_stat(p, follow=False)
-        if s is None or s.st_ino != ino or not stat.S_ISREG(s.st_mode):
+        return []
+    seen, mine = [], None
+    for n in names:
+        s = fusefence.safe_stat(os.path.join(folder, n), follow=False)
+        if s is None or not stat.S_ISREG(s.st_mode) or s.st_ino == current:
             continue
-        fd = fusefence.safe_open(p, os.O_RDONLY | os.O_NONBLOCK, follow=False)
-        if fd is None:
-            break
-        try:
-            lines, end = _read_lines(fd, off, left)
-        finally:
-            os.close(fd)
-        return lines, end, end >= s.st_size or end == off
-    return [], off, True
+        if s.st_ino == ino:
+            mine = (s.st_mtime_ns, n, ino)
+        elif later.fullmatch(n):
+            seen.append((s.st_mtime_ns, n, s.st_ino))
+    if mine is None:         # sin él no se sabe cuáles se habían leído ya
+        return []
+    return [(os.path.join(folder, n), i, off if i == ino else 0) for _t, n, i in sorted([mine, *(x for x in seen if x > mine)])]
+
+
+def _rotated(path: str, off: int, left: int) -> tuple[list[bytes], int, bool]:
+    fd = fusefence.safe_open(path, os.O_RDONLY | os.O_NONBLOCK, follow=False)
+    if fd is None:
+        return [], off, True
+    try:
+        lines, end = _read_lines(fd, off, left)
+        return lines, end, end >= os.fstat(fd).st_size or end == off
+    finally:
+        os.close(fd)
 
 
 def _read_lines(fd: int, off: int, limit: int) -> tuple[list[bytes], int]:
@@ -684,7 +755,10 @@ def judge_changes(changes: list[dict], known, learning: bool) -> tuple[list[dict
         nobody = user in ("system:anonymous", "system:unauthenticated")
         robot = user.startswith("system:serviceaccount:")
         admin = any(c["admin"] for c in rows)
-        sev = "high" if nobody or admin and robot else "info" if kind != "rbac" and f"{kind}|{user}" in known else "med"
+        # de una persona: si ya consta algo suyo de la misma clase en ese espacio de nombres, otro nombre no es otra cosa
+        near = {f"{kind}|{user}|{w.rpartition('/')[0]}/" if "/" in w else None for w in whats}
+        usual = f"{kind}|{user}" in known or not robot and None not in near and all(any(k.startswith(n) for k in known) for n in near)
+        sev = "high" if nobody or admin and robot else "info" if kind != "rbac" and usual else "med"
         what = ", ".join(whats[:6]) + (f" (+{len(whats) - 6})" if len(whats) > 6 else "")
         origin = next((c["from"] for c in rows if c["from"]), "?")
         if kind == "rbac":
@@ -717,8 +791,10 @@ def audit(procs: dict, bundle: str, known, known_posture, learning: bool) -> tup
             return [], set()
         return [{"sev": "info", "kind": "kube_audit_missing", "set": POSTURE, "item": "audit",
                  "detail": tr("the Kubernetes API of this node keeps no audit log, so roles, jobs and commands in pods cannot be followed"),
-                 "why": tr("start kube-apiserver with --audit-policy-file and --audit-log-path=/var/log/kubernetes/audit.log (in k3s, as "
-                           "kube-apiserver-arg in /etc/rancher/k3s/config.yaml); a policy with level Metadata is enough"),
+                 "why": tr("first write the policy file (level Metadata is enough) and create the folder of the log; if the API runs as a pod "
+                           "(kubeadm), mount both in /etc/kubernetes/manifests/kube-apiserver.yaml, or it will not start; and then add "
+                           "--audit-policy-file and --audit-log-path=/var/log/kubernetes/audit.log (in k3s, as kube-apiserver-arg in "
+                           "/etc/rancher/k3s/config.yaml)"),
                  "target": {}, "fp_key": "kube_audit_missing|audit"}], set()
     return judge_changes([c for ln in _follow(f"{PROC}/{pid}/root{path}") if (c := change_of(ln))], known, learning)
 
@@ -744,7 +820,7 @@ def sweep(base: dict, sets: dict, fresh, now: float | None = None) -> tuple[list
     if not (base.get("meta") or {}).get(SINCE):
         baseline.mark_cobred_since(SINCE)
     learning = _learning(base)
-    waiting = {r.removesuffix(newimage.LOCAL) for r in newimage.pending(base)}
+    waiting = newimage.waiting(base)
     rows = sensors.container_processes()
     boxes = _Boxes(rows)
     out: list[dict] = []
@@ -777,6 +853,7 @@ def sweep(base: dict, sets: dict, fresh, now: float | None = None) -> tuple[list
     part(CLIENTS, clients)
     procs, bundle, held = processes(), _bundle(), sets.get(POSTURE) or {}
     if "kubelet" in procs:
-        part(POSTURE, lambda: (posture(_settings(procs["kubelet"][1], bundle), held), set()))
+        argv = procs["kubelet"][1]
+        part(POSTURE, lambda: (posture(_settings(argv, _kubelet_args(argv)), held), set()))
     part(CHANGES, lambda: audit(procs, bundle, sets.get(CHANGES) or {}, held, learning))
     return out, learned

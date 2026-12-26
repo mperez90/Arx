@@ -15,7 +15,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from arx.modules import baseline, containers, ctrescape, newimage  # noqa: E402
+from arx.modules import baseline, containers, ctrescape, kubenode, newimage  # noqa: E402
 from arx.modules.response import actors  # noqa: E402
 
 T = newimage._TICK
@@ -175,6 +175,136 @@ class WhoAndWhat(Host):
                            (["docker", "compose", "-f", "a.yml", "up"], "up"), (["podman", "play", "kube", "p.yml"], "play"),
                            (["docker", "container", "run", "x"], "run"), (["docker", "compose", "pull"], None)):
             self.assertEqual(newimage.verb(argv), want, argv)
+
+
+class Names(Host):
+    """Con la ficha y la tabla de dockerd, que dan el id entero y las etiquetas de compose."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(kubenode, "KUBELET_DIRS", (os.path.join(self.d, "kubelet"),))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def card(self, n, repo, digit, labels=(), **k):
+        full = "sha256:" + str(digit) * 64
+        b = self.box(n, repo, image=full[:19], **k)
+        self.file(os.path.join(containers.DOCKER_ROOT, b["box"]["id"], "config.v2.json"), {"Image": full, "Config": {"Labels": dict(labels)}})
+        return b
+
+    def file(self, path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", newline="\n") as f:
+            json.dump(data, f)
+
+    def tags(self, **repos):
+        """nombre=(número del id, ¿vino de un registro?)"""
+        rows = {}
+        for name, (digit, pulled) in repos.items():
+            name = name.replace("__", "/").replace("_", "-")
+            full = "sha256:" + str(digit) * 64
+            rows[name] = {f"{name}:1": full} | ({f"{name}@sha256:ab": full} if pulled else {})
+        self.file(os.path.join(self.images, "repositories.json"), {"Repositories": rows})
+
+    def seen(self, *procs):
+        return [(f["item"], f["sev"]) for f in self.sweep(*procs)[0]]
+
+    def test_an_image_pushed_after_starting_is_the_same_one(self):
+        self.seal("acme/app [local]")
+        self.tags(acme__app=(1, False))
+        b = self.card(1, "acme/app", 1)
+        self.assertEqual(self.seen(b), [])
+        self.tags(acme__app=(1, True))
+        self.assertEqual(self.seen(b), [])
+        self.assertIn("acme/app", baseline.load()["sets"]["image_repos"])
+
+    def test_another_content_is_another_image(self):
+        self.seal("acme/app")
+        self.tags(acme__app=(1, True))
+        self.assertEqual(self.seen(self.card(1, "acme/app", 1)), [])
+        self.tags(acme__app=(2, False))
+        self.assertEqual(self.seen(self.card(2, "acme/app", 2)), [("acme/app [local]", "med")])
+        self.tags(other__name=(3, True))
+        self.assertEqual(self.seen(self.card(3, "other/name", 3)), [("other/name", "med")])
+
+    def test_another_name_for_a_known_image_does_not_open_the_name(self):
+        self.seal("acme/app")
+        self.tags(acme__app=(1, True), other__name=(1, False))
+        self.assertEqual(self.seen(self.card(1, "acme/app", 1), self.card(2, "other/name", 1)), [])
+        self.tags(other__name=(4, True))
+        self.assertEqual(self.seen(self.card(3, "other/name", 4)), [("other/name", "med")])
+
+    def test_the_number_of_a_build_is_not_part_of_the_name(self):
+        def row(n, digit, project):
+            return self.card(n, f"{project}-web", digit, {"com.docker.compose.project": project, "com.docker.compose.service": "web"})
+        self.seal("nginx")
+        self.tags(build_1234_web=(1, False), build_1235_web=(2, False), app_2_web=(3, True))
+        self.assertEqual(self.seen(row(1, 1, "build-1234")), [("build-#-web [local]", "med")])
+        baseline.update_items("image_repos", add=["build-#-web [local]"])
+        self.assertEqual(self.seen(row(2, 2, "build-1235")), [])
+        self.assertEqual(self.seen(row(3, 3, "app-2")), [("app-2-web", "med")])                    # de un registro
+        self.assertEqual(self.seen(self.card(4, "build-1235-web", 2)), [])                         # el mismo contenido
+        self.tags(build_1236_web=(5, False))
+        self.assertEqual(self.seen(self.card(5, "build-1236-web", 5)), [("build-1236-web [local]", "med")])      # sin compose
+
+    def test_started_by_its_id(self):
+        self.seal("acme/app")
+        self.tags(acme__app=(1, True))
+        self.assertEqual(containers.repository("1" * 12), "")
+        self.assertEqual(self.seen(self.card(1, "1" * 12, 1)), [])
+        self.powers = ["privileged"]
+        self.assertEqual(self.seen(self.card(2, "2" * 12, 2)), [("<none> [local]", "high")])
+
+    def pod(self, n, uid, digit=7, powers=("privileged",)):
+        b = self.card(n, "quay.io/cilium/cilium", digit)
+        b["box"]["cgroup"] = f"/kubepods/burstable/pod{uid}/{b['box']['id']}"
+        self.powers = list(powers)
+        return b
+
+    def test_the_image_of_a_pod_is_noted_and_kept_apart(self):
+        uid = "11111111-2222-3333-4444-555555555555"
+        os.makedirs(os.path.join(self.d, "kubelet", "pods", uid))
+        self.seal("nginx")
+        b = self.pod(1, uid)
+        self.assertEqual(self.seen(b), [("quay.io/cilium/cilium [kubernetes]", "info")])
+        self.assertEqual(self.seen(b), [])
+        self.assertEqual(newimage.waiting(baseline.load()), set())
+        mine = self.card(2, "quay.io/cilium/cilium", 8)
+        self.assertEqual(self.seen(mine), [("quay.io/cilium/cilium", "high")])      # fuera de un pod sigue siendo nueva
+
+    def test_a_cgroup_that_looks_like_a_pod_is_not_one(self):
+        uid = "11111111-2222-3333-4444-555555555555"
+        self.seal("nginx")
+        self.assertEqual(self.seen(self.pod(1, uid)), [("quay.io/cilium/cilium", "high")])
+        os.makedirs(os.path.join(self.d, "kubelet", "pods", uid))
+        self.client(50, "docker", "run", "--privileged", "quay.io/cilium/cilium:1")
+        self.assertEqual(self.seen(self.pod(2, uid, 8)), [("quay.io/cilium/cilium", "high")])      # alguien pidió esa imagen a mano
+
+    def test_who_was_known_stays_known_with_something_waiting(self):
+        self.seal("nginx", starters={"user:deploy": ago(days=30), "user:ana": ""})
+        self.client(50, "docker", "run", "acme/a")
+        self.assertEqual(self.seen(self.card(1, "acme/a", 1)), [("acme/a", "med")])
+        self.client(51, "docker", "run", "acme/b")
+        self.assertEqual(self.seen(self.card(1, "acme/a", 1), self.card(2, "acme/b", 2)), [("acme/a", "med"), ("acme/b", "med")])
+
+    def test_who_is_new_does_not_become_known_by_waiting(self):
+        self.seal("nginx", starters={"user:ana": ""})
+        self.client(50, "docker", "run", "acme/a", user="eve")
+        a = self.card(1, "acme/a", 1)
+        self.assertEqual(self.seen(a), [("acme/a", "high")])
+        b = baseline.load()
+        b["meta"]["image_starters"]["user:eve"] = ago(days=9)
+        b["meta"]["image_pending"]["acme/a"]["at"] = ago(days=9)
+        baseline.save(b)
+        self.client(51, "docker", "run", "acme/b", user="eve")
+        self.assertEqual(self.seen(a, self.card(2, "acme/b", 2)), [("acme/a", "high"), ("acme/b", "high")])
+
+    def test_a_full_list_of_what_waits_is_stable(self):
+        had = {f"r{n}": {"key": "k"} for n in range(newimage.META_MAX)}
+        fresh = {"new": {}, **{f"r{n}": {"key": "k"} for n in range(5)}}
+        once = newimage._waiting(had, fresh, [])
+        self.assertTrue(set(fresh) <= set(once) and len(once) == newimage.META_MAX)
+        self.assertEqual(newimage._waiting(once, fresh, []), once)
 
 
 if __name__ == "__main__":

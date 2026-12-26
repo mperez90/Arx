@@ -8,7 +8,10 @@ cuenta o un servicio que no había arrancado contenedores antes. No saber quién
   · Lo conocido: lo que corría mientras se aprendía. En una base anterior, una semana desde este módulo, más las imágenes que
     había en el disco ese día (el trabajo de cada mes no corre todos los días).
   · El nombre no basta: una imagen de Docker hecha o etiquetada aquí no es la del registro que se llama igual. Se apunta aparte
-    («nginx [local]») según lo que guarda dockerd de cada una.
+    («nginx [local]») según lo que guarda dockerd de cada una. El mismo contenido (el id de la imagen) no es una imagen nueva
+    aunque cambie de nombre: subirla a un registro o ponerle otra etiqueta no avisa, y su versión siguiente sí.
+  · En Kubernetes quien elige las imágenes es el clúster, no una cuenta de este servidor: queda apuntado, sin avisar. Lo que
+    hace un pod lo miran kubenode y ctrescape (con sus poderes sobre el servidor).
   · Quién: los clientes del runtime (docker, podman, compose, nerdctl, ctr) se apuntan cuando se ejecutan, por el aviso de exec
     que ya llega. Se casan con el contenedor por la imagen que nombra su orden, o por la hora. De la orden se enseña el verbo,
     la imagen y el directorio: el resto puede llevar contraseñas.
@@ -17,6 +20,7 @@ from __future__ import annotations
 
 import collections
 import os
+import re
 import threading
 import time
 
@@ -28,8 +32,10 @@ from arx.modules import containers, vitals
 SET = "image_repos"
 SINCE = "images_since"           # meta: cuándo empezó a mirarse esto con esta base
 STARTERS, PENDING = "image_starters", "image_pending"    # meta: quién arranca contenedores, y lo que espera a alguien
-LOCAL = " [local]"
-MAX, META_MAX = 64, 200
+IDS = "image_ids"                # meta: ids completos de las imágenes conocidas que han corrido
+LOCAL, KUBE = " [local]", " [kubernetes]"
+NONE = "<none>"                  # como la llama docker: una imagen sin nombre
+MAX, META_MAX, IDS_MAX = 64, 200, 400
 KEEP_S = 1800.0                  # un `compose up` que descarga imágenes grandes tarda
 NEAR_S = 120.0                   # cuánto puede tardar en nacer el contenedor desde una orden que no nombra su imagen
 OLD_DAYS = 7
@@ -97,7 +103,7 @@ def observe_exec(pid: int, comm: str, now: float | None = None) -> None:
     with _lock:
         _clients.append({"pid": pid, "start": _start(pid), "at": time.time(), "key": who[0], "who": who[1], "cwd": cwd,
                          "cmd": " ".join(x for x in (comm, group, what) if x),
-                         "images": {containers.repository(w) for w in _words(argv)}, "group": bool(group) or "compose" in comm})
+                         "images": {containers.repository(w) or w for w in _words(argv)}, "group": bool(group) or "compose" in comm})
 
 
 def _start(pid) -> int | None:
@@ -120,18 +126,30 @@ def _who(pid: int) -> tuple[str, str] | None:
     return str(a.get("key") or f"{a.get('type')}:{a.get('name')}"), actors.actor_text(a)
 
 
-def starter(repo: str, started: int | None) -> dict | None:
-    """El cliente que arrancó un contenedor de esa imagen nacido en `started` (tics desde el arranque)."""
+def _before(started: int | None) -> list[dict]:
     if started is None:
-        return None
+        return []
     with _lock:
         rows = [c for c in _clients if c["start"] is not None and c["start"] <= started + 2 * _TICK]
     rows.reverse()
-    name = repo.removesuffix(LOCAL)
-    for c in rows:
-        if name in c["images"] and started - c["start"] <= KEEP_S * _TICK:
+    return rows
+
+
+def named_by(repo: str, started: int | None, image_id: str = "") -> dict | None:
+    """El cliente cuya orden nombra esa imagen, por su repositorio o por su id."""
+    name, digest = repo.removesuffix(LOCAL), image_id.partition(":")[2]
+    for c in _before(started):
+        if started - c["start"] <= KEEP_S * _TICK and (
+                name and name in c["images"] or digest and any(_ID.match(w) and digest.startswith(w) for w in c["images"])):
             return c
-    for c in rows:       # un compose no dice la imagen: el que acababa de lanzarse, o el que seguía trabajando
+    return None
+
+
+def starter(repo: str, started: int | None, image_id: str = "") -> dict | None:
+    """El cliente que arrancó un contenedor de esa imagen nacido en `started` (tics desde el arranque)."""
+    if c := named_by(repo, started, image_id):
+        return c
+    for c in _before(started):       # un compose no dice la imagen: el que acababa de lanzarse, o el que seguía trabajando
         ago = (started - c["start"]) / _TICK
         if c["group"] and (ago <= NEAR_S or ago <= KEEP_S and _start(c["pid"]) == c["start"]):
             return c
@@ -171,17 +189,56 @@ def _tables() -> list[dict]:
     return out
 
 
+_ID = re.compile(r"^[0-9a-f]{4,64}$")
+_POD = re.compile(r"[/-]pod([0-9a-f]{32}|[0-9a-f]{8}(?:[-_][0-9a-f]{4}){3}[-_][0-9a-f]{12})(?:\.slice)?(?=/|$)")   # el corto, el estático
+_NUMBER = re.compile(r"^(?:[0-9]+|(?=[0-9a-f]*[0-9])[0-9a-f]{7,40})$")
+
+
+def _built_by_compose(repo: str, cid: str) -> str:
+    """«build-1234-web» → «build-#-web» si compose le puso ese nombre por el del proyecto y el servicio (lo dice la ficha del
+    contenedor): el proyecto se llama como su directorio, y el de una integración continua lleva el número del trabajo."""
+    labels = (containers._docker_config(cid).get("Config") or {}).get("Labels") or {}
+    project, service = (str(labels.get(f"com.docker.compose.{k}") or "") for k in ("project", "service"))
+    if not project or not service or repo not in (f"{project}-{service}", f"{project}_{service}"):
+        return repo
+    parts = re.split(r"([-_])", repo)
+    out = ["#" if _NUMBER.match(p) else p for p in parts]
+    return "".join(out) if any(p not in "#-_" for p in out) else repo
+
+
 def item_of(d: dict) -> str | None:
     """Cómo se apunta la imagen de ese proceso; None si no se sabe su nombre."""
     box = d.get("box") or {}
-    repo = containers.image_name(box)
+    repo, cid = containers.image_name(box) or "", str(box.get("id") or "")
+    if box.get("runtime") != "docker":
+        return repo or None
+    tables, digest = _tables(), (containers._docker_image_id(cid) or "").partition(":")[2]
+    if digest and (not repo or _ID.match(repo) and digest.startswith(repo)):      # arrancada por su id
+        repo = min((r for t in tables for r, ids in t.items() if r and d.get("image") in ids), default="")
+        if not repo:
+            return NONE + LOCAL
     if not repo:
         return None
-    if box.get("runtime") == "docker":
-        known = [t[repo][d["image"]] for t in _tables() if d.get("image") in t.get(repo, ())]
-        if known and not any(known):
-            return repo + LOCAL
+    known = [t[repo][d["image"]] for t in tables if d.get("image") in t.get(repo, ())]
+    if known and not any(known):
+        return _built_by_compose(repo, cid) + LOCAL
     return repo
+
+
+def _of_kubernetes(d: dict) -> bool:
+    """¿Lo arrancó el kubelet de este servidor? La ruta del cgroup la puede pedir cualquiera (`docker run --cgroup-parent`):
+    cuenta si es la de los pods, no es de un usuario y el kubelet tiene el directorio de ese pod."""
+    from arx.modules import kubenode
+    box = d["box"]
+    cgroup = str(box.get("cgroup") or "")
+    m = _POD.search(cgroup)
+    uid = m.group(1).replace("_", "-") if m else ""
+    if not uid or not cgroup.lstrip("/").startswith("kubepods") or containers.delegated(box):
+        return False
+    stores = [p for k in kubenode.KUBELET_DIRS if os.path.isdir(p := os.path.join(k, "pods"))]
+    if not stores and box.get("runtime") != "docker":
+        return True                        # un kubelet con su directorio en otro sitio
+    return any(os.path.isdir(os.path.join(p, u)) for p in stores for u in {uid, uid.replace("-", "")})
 
 
 def on_disk() -> set[str]:
@@ -205,6 +262,12 @@ def _meta(change) -> None:
             baseline.save(b)
 
 
+def waiting(base: dict) -> set[str]:
+    """Los nombres con que corren las imágenes que esperan a alguien."""
+    rows = (base.get("meta") or {}).get(PENDING) or {}
+    return {n for r in pending(base) for n in (rows[r] or {}).get("repos") or (r.removesuffix(LOCAL),)}
+
+
 def pending(base: dict) -> set[str]:
     """Las imágenes que aún esperan a que alguien las acepte."""
     known = (base.get("sets") or {}).get(SET) or {}
@@ -224,17 +287,23 @@ def _is_learning(base: dict, now=None) -> bool:
     return baseline._maturation_hwm(now or datetime.now(timezone.utc)) - since <= timedelta(days=baseline.COBRED_LEARN_DAYS)
 
 
-def _known_starters(meta: dict) -> dict[str, bool]:
-    """{quién: ¿ya arrancaba contenedores?}: mientras se aprendía o desde hace una semana, salvo que espere algo suyo."""
+def _known_starters(meta: dict, running: set[str]) -> dict[str, bool]:
+    """{quién: ¿ya arrancaba contenedores?}: mientras se aprendía o desde hace una semana, salvo que espere algo suyo de su
+    primera semana. Lo que alguien ya conocido arrancó después no lo convierte en desconocido."""
     from datetime import datetime, timedelta, timezone
 
     from arx.modules import baseline
-    waiting = {str((v or {}).get("key")) for v in (meta.get(PENDING) or {}).values()}
-    old = datetime.now(timezone.utc) - timedelta(days=OLD_DAYS)
+    week = timedelta(days=OLD_DAYS)
+    old = datetime.now(timezone.utc) - week
+    waits: dict[str, list] = {}
+    for item, v in (meta.get(PENDING) or {}).items():
+        at = baseline._parse(v["at"]) if (v or {}).get("at") else None
+        if item in running or at and at > old:
+            waits.setdefault(str((v or {}).get("key")), []).append(at)
     out = {}
     for key, stamp in (meta.get(STARTERS) or {}).items():
         at = baseline._parse(stamp) if stamp else None
-        out[key] = not stamp or bool(at and at <= old and key not in waiting)
+        out[key] = not stamp or bool(at and at <= old and not any(w is None or w < at + week for w in waits.get(key, ())))
     return out
 
 
@@ -258,38 +327,69 @@ def sweep(base: dict, procs: list[dict] | None = None) -> tuple[list[dict], set[
     elif learning and (new := sorted(set(items.values()) - set(known))):
         baseline.update_items(SET, add=new)
         known = {**known, **dict.fromkeys(new, 1)}
-    waits = dict(meta.get(PENDING) or {})
+    waits, ids = dict(meta.get(PENDING) or {}), dict.fromkeys(meta.get(IDS) or (), 1)
     done = [r for r in waits if r in known]
     with _lock:
         seen = {c["key"] for c in _clients if time.time() - c["at"] <= KEEP_S}
-    old = _known_starters(meta)
+    old = _known_starters(meta, set(items.values()))
     # quien arrancó lo que alguien aceptó ya no es un desconocido
     trust = {str(waits[r].get("key")) for r in done if waits[r].get("key")} | (seen if learning else set())
-    out, held, fresh = [], set(), {}
+    digests = {cid: containers._docker_image_id(cid) or "" for cid in items if boxes[cid][0]["box"].get("runtime") == "docker"}
+    ids_new = {digests[cid]: 1 for cid, item in items.items() if item in known and digests.get(cid)}
+    ids_new = {i: 1 for i in ids_new if i not in ids}
+    out, held, fresh, learnt = [], set(), {}, set()
     for cid, rows in boxes.items():
-        item = items.get(cid)
-        if item is None or item in known:
+        item, digest = items.get(cid), digests.get(cid, "")
+        if item is None or item in known or item in learnt:
+            continue
+        if digest and (digest in ids or digest in ids_new):      # el mismo contenido, con otro nombre
+            if not item.endswith(LOCAL) and item + LOCAL in known:
+                learnt.add(item)                                 # la hecha aquí, que ya está en su registro
+            continue
+        born = min((d["start"] for d in rows if d.get("start") is not None), default=None)
+        repo = containers.image_name(rows[0]["box"]) or item.removesuffix(LOCAL)
+        powers = ctrescape.risky(rows[0]["pid"], rows[0]["box"], PROC)
+        if _of_kubernetes(rows[0]) and not named_by(repo, born, digest):
+            if (own := item + KUBE) not in known and own not in learnt:
+                learnt.add(own)
+                out.append(_finding(own, cid, rows, {}, powers, known_starter=None, kube=True))
             continue
         held.add(rows[0]["image"])
         if item in fresh:
+            if repo not in fresh[item]["repos"]:
+                fresh[item]["repos"] = sorted([*fresh[item]["repos"], repo])[:16]
             continue
         had = waits.get(item) or {}
-        born = [d["start"] for d in rows if d.get("start") is not None]
-        by = had if had.get("key") else starter(item, min(born) if born else None) or {}
-        fresh[item] = {k: by[k] for k in ("key", "who", "cmd", "cwd") if by.get(k)}
-        out.append(_finding(item, cid, rows, fresh[item], ctrescape.risky(rows[0]["pid"], rows[0]["box"], PROC),
-                            known_starter=_is_known(by.get("key"), old, trust)))
+        by = had if had.get("key") else starter(repo, born, digest) or {}
+        fresh[item] = {k: by[k] for k in ("key", "who", "cmd", "cwd") if by.get(k)} | {"repos": [repo]}
+        if at := (had.get("at") if had else baseline._now()):
+            fresh[item]["at"] = at
+        out.append(_finding(item, cid, rows, fresh[item], powers, known_starter=_is_known(by.get("key"), old, trust)))
+    if learnt:
+        baseline.update_items(SET, add=sorted(learnt))
     add = {k: ("" if k in trust else baseline._now()) for k in seen | trust
            if k not in (meta.get(STARTERS) or {}) or k in trust and meta[STARTERS][k]}
-    if done or add or any(waits.get(r) != v for r, v in fresh.items()):
+    if done or add or ids_new or _waiting(waits, fresh, done) != waits:
         def change(b: dict) -> bool:
             m = b["meta"]
-            left = {r: v for r, v in {**(m.get(PENDING) or {}), **fresh}.items() if r not in done}
-            m[PENDING] = dict(list(left.items())[-META_MAX:])
+            m[PENDING] = _waiting(m.get(PENDING) or {}, fresh, done)
             m[STARTERS] = dict(list({**(m.get(STARTERS) or {}), **add}.items())[-META_MAX:])
+            if ids_new:
+                m[IDS] = [*(i for i in m.get(IDS) or () if i not in ids_new), *ids_new][-IDS_MAX:]
             return True
         _meta(change)
     return out, held
+
+
+def _waiting(had: dict, fresh: dict, done: list[str]) -> dict:
+    """Lo que espera a alguien. Si no cabe, se queda antes lo que corre y, de eso, lo que ya estaba: en un servidor con más
+    imágenes en espera que sitio, la lista no cambia en cada barrido."""
+    rows = {r: v for r, v in {**had, **fresh}.items() if r not in done}
+    if len(rows) <= META_MAX:
+        return rows
+    first = [r for r in rows if r in fresh and r in had] + [r for r in rows if r in fresh and r not in had]
+    keep = set((first + [r for r in reversed(rows) if r not in fresh])[:META_MAX])
+    return {r: v for r, v in rows.items() if r in keep}
 
 
 def _is_known(key: str | None, old: dict[str, bool], trust: set[str]) -> bool | None:
@@ -300,10 +400,11 @@ def _is_known(key: str | None, old: dict[str, bool], trust: set[str]) -> bool | 
     return bool(old.get(key) or key in trust)
 
 
-def _finding(item: str, cid: str, rows: list[dict], by: dict, powers: list[str], known_starter: bool | None) -> dict:
+def _finding(item: str, cid: str, rows: list[dict], by: dict, powers: list[str], known_starter: bool | None,
+             kube: bool = False) -> dict:
     from arx.modules import ctrescape
     pod = containers.pod_of(str(rows[0]["box"].get("cgroup") or ""))
-    exes = sorted({str(d.get("exe")) for d in rows})
+    exes, name = sorted({str(d.get("exe")) for d in rows}), item.removesuffix(KUBE)
     if by.get("who"):
         who = tr("started by {who} with «{cmd}»", who=by["who"], cmd=by["cmd"])
         if by.get("cwd"):
@@ -314,18 +415,21 @@ def _finding(item: str, cid: str, rows: list[dict], by: dict, powers: list[str],
         who = tr("no order that started it was seen (a program can also ask the runtime directly)")
     can = tr("on this server it can: {powers}", powers=", ".join(powers)) if powers else tr("no special power over this server")
     strong = ctrescape.strong(powers)
-    why = [tr("no container of this image had ever run here, so nothing it does is taken as normal. If it is yours: arx accept")]
-    if item.endswith(LOCAL):
+    if kube:
+        why = [tr("the cluster chooses the images of its pods: noted, and what each pod does is watched apart")]
+    else:
+        why = [tr("no container of this image had ever run here, so nothing it does is taken as normal. If it is yours: arx accept")]
+    if name.endswith(LOCAL):
         why.append(tr("it was built or tagged on this server: it is not the one a registry has with that name"))
     if known_starter is False:
         why.append(tr("whoever started it had not started containers before"))
     if strong:
         why.append(tr("with what it was given, one command inside it is enough to act on the server"))
-    return {"sev": "high" if strong or known_starter is False else "med", "kind": "container_image_new", "set": SET, "item": item,
+    return {"sev": "info" if kube else "high" if strong or known_starter is False else "med", "kind": "container_image_new", "set": SET, "item": item,
             "detail": tr("a container image never used on this server is running: {image} ({cid}); {who}; {can}; it runs {exes}",
-                         image=item, cid=cid[:12], who=who, can=can, exes=", ".join(exes[:4])),
+                         image=name, cid=cid[:12], who=who, can=can, exes=", ".join(exes[:4])),
             "why": "; ".join(why),
-            "target": {"container": rows[0]["box"], "image": item, "grants": powers, "exe": exes[0], "exes": exes[:12],
+            "target": {"container": rows[0]["box"], "image": name, "grants": powers, "exe": exes[0], "exes": exes[:12],
                        "started_by": by.get("who") or ""},
             "fp_key": f"container_image_new|{item}|{'strong' if strong else ''}"}
 

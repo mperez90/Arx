@@ -31,7 +31,8 @@ UP_MAX = 32                  # padres que se siguen para llegar al primer proces
 _digests = Memo(ttl=86400, retry=60, size=KEPT_MAX)      # (dev, ino, ctime, tamaño) → resumen
 _left = {"n": DIGESTS_PER_SWEEP, "until": float("inf")}
 _store: dict = {"kept": None, "dirty": False}
-_stats = {"by_date": 0, "by_digest": 0, "learned": 0, "undecided": 0}
+_stats = {"by_date": 0, "by_digest": 0, "learned": 0, "undecided": 0, "full": 0}
+_running: set[str] = set()   # las imágenes con algo en marcha
 
 
 def _path():
@@ -126,8 +127,10 @@ def by_date(pid: int, box: dict, exe: str) -> bool | None:
 
 
 # ── el resumen ───────────────────────────────────────────────────────────────
-def begin() -> None:
-    """Empieza un barrido: los resúmenes que se pueden calcular en él."""
+def begin(running=()) -> None:
+    """Empieza un barrido: los resúmenes que se pueden calcular en él. `running`: las imágenes que corrían en el anterior."""
+    _running.clear()
+    _running.update(running)
     _left.update(n=DIGESTS_PER_SWEEP, until=time.monotonic() + DIGEST_SECONDS)
 
 
@@ -172,12 +175,14 @@ def _keep(key: str, digest: str, box: dict) -> bool:
     if key not in kept:
         mine = key.partition("|")[0] + "|"
         if sum(1 for k in kept if k.startswith(mine)) >= KEPT_EACH:
+            _stats["full"] += 1
             return False
-        if len(kept) >= KEPT_MAX:             # se olvida lo más antiguo de la imagen que más ocupa
+        if len(kept) >= KEPT_MAX:             # se olvida lo más antiguo: de una que ya no corre o, si no la hay, de la que más ocupa
             count: dict[str, int] = {}
             for k in kept:
                 count[k.partition("|")[0]] = count.get(k.partition("|")[0], 0) + 1
-            big = max(count, key=lambda i: count[i]) + "|"
+            gone = [i for i in count if i not in _running] if _running else []
+            big = max(gone or count, key=lambda i: count[i]) + "|"
             kept.pop(next(k for k in kept if k.startswith(big)))
     kept[key] = [digest, str(box.get("id") or "")[:12]]
     _store["dirty"] = True
@@ -190,6 +195,8 @@ def by_digest(pid: int, box: dict, image: str, exe: str) -> tuple[bool | None, b
     if not digest:
         return None, done
     key = f"{image}|{exe}"
+    if _running:
+        _running.add(image)
     had = _kept().get(key)
     if had is None:
         if _keep(key, digest, box):
@@ -199,7 +206,7 @@ def by_digest(pid: int, box: dict, image: str, exe: str) -> tuple[bool | None, b
         return False, True
     if containers.fixed_image(image) or had[1] == str(box.get("id") or "")[:12]:
         return True, True
-    _keep(key, digest, box)                   # la misma etiqueta con otro contenido: una versión nueva de la imagen
+    _stats["learned"] += _keep(key, digest, box)     # la misma etiqueta con otro contenido: una versión nueva de la imagen
     return None, True
 
 
@@ -211,11 +218,12 @@ def decide(pid: int, box: dict, image: str, exe: str) -> tuple[bool | None, str 
     if late is not None:
         _stats["by_date"] += 1
         return late, "date", True
+    before = _stats["learned"]
     other, done = by_digest(pid, box, image, exe)
     if other is not None:
         _stats["by_digest"] += 1
         return other, "digest", True
-    if done:
+    if done and _stats["learned"] == before:
         _stats["undecided"] += 1
     return None, None, done
 

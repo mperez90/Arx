@@ -2133,7 +2133,7 @@ def container_processes(proc_root: str = "/proc") -> list[dict]:
 
 def _container_scan_now(proc_root: str) -> list[dict]:
     from arx.modules import boxident, containers, proctable
-    boxident.begin()
+    boxident.begin({hit[1] for hit in _drift_seen.values() if hit})
     waiting: set[tuple] = set()   # lo que este barrido no llegó a decidir: en el siguiente
     live = proc_root == "/proc"   # 0.1.2 (04-M5): pids, ejecutables y stat de la pasada única del barrido
     try:

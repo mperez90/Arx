@@ -243,6 +243,12 @@ def app(pid: int, base: str, uid: int | None, box: dict, start, host: list) -> d
             "uid": uid, "roots": tuple(where_), "box": box["id"], "name": name, "image": key, "layer": layer, "layers": where_}
 
 
+def _start(pid: int) -> str | None:
+    """Cuándo arrancó el que tiene ahora ese pid (no el de la foto del barrido)."""
+    f = (ctrescape._read(f"{webapps.PROC}/{pid}/stat") or "").rpartition(")")[2].split()
+    return f[19] if len(f) > 19 else None
+
+
 def scan(cands: list[tuple], listening: dict) -> list[dict]:
     """Las fichas de [(pid, programa, contenedor)]; `listening`, los puertos por proceso, se completa con los suyos."""
     from arx.modules import proctable
@@ -263,7 +269,7 @@ def scan(cands: list[tuple], listening: dict) -> list[dict]:
             listening.setdefault(pid, set()).update(ports)
         host = host_mounts() if host is None else host
         one = app(pid, base, webworkers._uid(pid), box, start, host)
-        if one:
+        if one and _start(pid) == start:     # si no, lo leído puede ser de otro proceso con ese pid
             each[box["id"]] = each.get(box["id"], 0) + 1
             out.append(one)
     for k in [k for k in _listen if k not in alive]:

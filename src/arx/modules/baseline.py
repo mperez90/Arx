@@ -1078,7 +1078,8 @@ def close_cobred_window(by: str) -> int:
             print(tr("No baseline yet: nothing to close."))
             return 1
         past = datetime.now(timezone.utc) - timedelta(days=COBRED_LEARN_DAYS + 1)
-        b["meta"]["cobred_since"] = b["meta"]["egress_since"] = b["meta"]["kube_since"] = past.isoformat(timespec="seconds")
+        b["meta"]["cobred_since"] = b["meta"]["egress_since"] = b["meta"]["kube_since"] = \
+            b["meta"]["images_since"] = past.isoformat(timespec="seconds")
         b["meta"].pop("cobred_listed", None)
         b["meta"].pop("egress_listed", None)
         save(b)

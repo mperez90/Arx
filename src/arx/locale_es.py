@@ -15871,8 +15871,6 @@ ES = {
         'es la cuenta de una aplicación, y no lo había hecho mientras Arx aprendía',
     'the Kubernetes API of this node keeps no audit log, so roles, jobs and commands in pods cannot be followed':
         'la API de Kubernetes de este nodo no guarda registro de auditoría: no se pueden seguir los roles, los trabajos ni las órdenes en los pods',
-    'start kube-apiserver with --audit-policy-file and --audit-log-path=/var/log/kubernetes/audit.log (in k3s, as kube-apiserver-arg in /etc/rancher/k3s/config.yaml); a policy with level Metadata is enough':
-        'arranca kube-apiserver con --audit-policy-file y --audit-log-path=/var/log/kubernetes/audit.log (en k3s, como kube-apiserver-arg en /etc/rancher/k3s/config.yaml); basta una política con nivel Metadata',
     'a program that had already ended':
         'un programa que ya había terminado',
     'if the application or your tools now read it, accept it; if not, look at who entered the pod and renew its service account':
@@ -15893,4 +15891,8 @@ ES = {
         'el fichero cambió después de crearse el contenedor, y una imagen no cambia: lo pusieron ahí después',
     'it is not the program that this image ran under that name the first time: its content is different':
         'no es el programa que esta imagen ejecutó con ese nombre la primera vez: su contenido es otro',
+    'first write the policy file (level Metadata is enough) and create the folder of the log; if the API runs as a pod (kubeadm), mount both in /etc/kubernetes/manifests/kube-apiserver.yaml, or it will not start; and then add --audit-policy-file and --audit-log-path=/var/log/kubernetes/audit.log (in k3s, as kube-apiserver-arg in /etc/rancher/k3s/config.yaml)':
+        'antes, escribe el fichero de la política (basta el nivel Metadata) y crea la carpeta del registro; si la API corre como pod (kubeadm), monta los dos en /etc/kubernetes/manifests/kube-apiserver.yaml, o no arrancará; y después añade --audit-policy-file y --audit-log-path=/var/log/kubernetes/audit.log (en k3s, como kube-apiserver-arg en /etc/rancher/k3s/config.yaml)',
+    'the cluster chooses the images of its pods: noted, and what each pod does is watched apart':
+        'el clúster elige las imágenes de sus pods: apuntada, y lo que hace cada pod se vigila aparte',
 }

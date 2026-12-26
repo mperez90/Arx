@@ -67,6 +67,7 @@ class Base(unittest.TestCase):
             os.symlink(f"socket:[{pid}7]", os.path.join(d, "fd", "5"))
             self.put(os.path.join(d, "net", "tcp"), "  sl  local_address rem_address st\n   0: 00000000:%04X 00000000:0000 0A "
                      "00000000:00000000 00:00000000 00000000 1000 0 %d7 1\n" % (port, pid))
+        self.put(os.path.join(d, "stat"), f"{pid} (x) " + " ".join(["x"] * 19 + [str(pid)]))
         self.cmd[pid] = line
 
     def bind(self, at):
@@ -126,6 +127,15 @@ class Roots(Base):
         self.assertEqual(("/vol/a/b", None), boxapps.outside("/data/b", mine, host))
         self.assertEqual(("/capa/app", "/capa"), boxapps.outside("/app", mine, host))
         self.assertEqual(("/pool/c1/app", "/pool/c1"), boxapps.outside("/app", [("0:9", "/c1", "/", "btrfs", {})], [("0:9", "/", "/pool")]))
+
+
+class SamePid(Base):
+    def test_a_pid_that_passed_to_another_process_is_left_out(self):
+        self.put(os.path.join(self.box, "srv", "app", "app.py"))
+        self.process(52, b"python3\0app.py\0", cwd="/srv/app")
+        self.assertEqual(1, len(boxapps.scan([(52, "python3", BOX)], {})))
+        self.put(os.path.join(self.proc, "52", "stat"), "52 (x) " + " ".join(["x"] * 19 + ["99"]))
+        self.assertEqual([], boxapps.scan([(52, "python3", BOX)], {}))
 
 
 class Kept(Base):

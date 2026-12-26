@@ -571,12 +571,17 @@ _repo_cache: dict[str, str | None] = {}
 _FALLBACK = re.compile(r"^(?:sha256|lower|docker|podman|containerd|crio|nerdctl|kubepods):[0-9a-f]{6,64}$")
 
 
+_BARE_ID = re.compile(r"^[0-9a-f]{12,64}$")
+
+
 def repository(name: str) -> str:
     """`registry:5000/org/app:1.2@sha256:…` → `registry:5000/org/app`; `docker.io/library/nginx:1` → `nginx`. Ronda 3
     (O-N3): una clave de reserva (`lower:<hash>`, `sha256:<id>`) no es un repositorio: «» (antes daba «lower» y todos
     los pods sin anotación compartían el principal `image:lower`)."""
     n = str(name or "").strip()
     if _FALLBACK.match(n):
+        return ""
+    if _BARE_ID.match(n):                  # «docker run 3f2a1bc4d5e6»: un id, no un nombre
         return ""
     n = n.split("@", 1)[0]
     if n.rfind(":") > n.rfind("/"):

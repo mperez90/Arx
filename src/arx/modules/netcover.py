@@ -715,7 +715,7 @@ def _image_fresh(base: dict):
     stamp = now.isoformat(timespec="seconds")
     grace = (now - timedelta(seconds=baseline.IMAGE_GRACE_S)).isoformat(timespec="seconds")
 
-    waiting = {r.removesuffix(newimage.LOCAL) for r in newimage.pending(base)}   # espera a alguien: ninguna versión tiene gracia
+    waiting = newimage.waiting(base)   # espera a alguien: ninguna versión tiene gracia
 
     def seen(table: dict, key: str) -> str:
         if key not in table:

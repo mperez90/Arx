@@ -211,6 +211,23 @@ class ByDigest(_Box):
         self.assertEqual(kept, ["sha256:aaaaaaaaaaaa|/usr/bin/node", "sha256:bbbbbbbbbbbb|/b1",
                                 "sha256:cccccccccccc|/usr/bin/node"])
 
+    def test_what_no_longer_runs_is_forgotten_first(self):
+        with mock.patch.object(boxident, "KEPT_MAX", 3):
+            for n in (0, 1):
+                self.one(10 + n, "a1", image="sha256:live", exe=f"/n{n}")
+            self.one(20, "a1", image="sha256:gone", exe="/g")
+            boxident.begin({"sha256:live"})
+            self.one(30, "a1", image="sha256:new", exe="/w")
+            self.assertEqual(sorted(boxident._kept()), ["sha256:live|/n0", "sha256:live|/n1", "sha256:new|/w"])
+            self.assertEqual(self.one(12, "b2", image="sha256:live", exe="/n0")[0], True)       # y lo que corre se sigue comparando
+
+    def test_the_counts_say_what_happened(self):
+        self.one(10, "a1")
+        self.assertEqual((boxident._stats["learned"], boxident._stats["undecided"]), (1, 0))
+        with mock.patch.object(boxident, "KEPT_EACH", 1):
+            self.one(11, "a1", exe="/usr/bin/other")
+        self.assertEqual((boxident._stats["full"], boxident._stats["learned"], boxident._stats["undecided"]), (1, 1, 1))
+
     def test_a_disk_that_cannot_be_written_does_not_stop_the_sweep(self):
         self.one(10, "v1")
         with mock.patch.object(config, "write_json", side_effect=OSError(28, "lleno")):
