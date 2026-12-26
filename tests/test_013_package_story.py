@@ -335,6 +335,37 @@ class Story(World):
         run = pkgstory.installs(now)[0]
         self.assertEqual(pkgstory._apt_entry(run), (["mpz"], {"redis-server"}))
         self.assertEqual(pkgstory._named(run, {"accounts": ["redis"]})[0], "redis-server")
+        Path(history).write_text(Path(history).read_text().partition("End-Date")[0])   # apt aún no ha terminado
+        self.assertEqual(pkgstory._apt_entry(run), (["mpz"], {"redis-server"}))
+        self.assertEqual(pkgstory._apt_entry({**run, "t0": now - 90}), ([], set()))
+
+    def test_an_environment_file_the_package_wrote(self):
+        path, inside = os.path.join(self.tmp.name, "exim4"), [True]
+        self.patch(pkgtx, "transaction", lambda p, at, pids=None: {"t0": 1} if inside[0] else None)
+        real = os.lstat
+        root = lambda p, **k: mock.Mock(st_mode=real(p).st_mode, st_uid=0, st_ctime=1.0, st_size=9)  # noqa: E731
+
+        def made(text):
+            Path(path).write_text(text)
+            os.chmod(path, 0o644)
+            with mock.patch.object(pkgstory.os, "lstat", root):
+                return pkgstory._made_env(path, {"exim4-config"})
+        good = "# nota\n\nEXIMSERVICE='-bdf -q30m'\nEX4DEF_VERSION=''\n"
+        self.assertTrue(made(good))
+        for text in ("EXIMSERVICE='-C /tmp/x'\n", "LD_AUDIT=x\n", "PATH=x\n", "PYTHONPATH=x\n", "# a\rA=/x\n", "A='b\n"):
+            self.assertFalse(made(text), text)
+        inside[0] = False
+        self.assertFalse(made(good))
+        self.assertFalse(pkgstory._made_env(path, {"exim4-config"}))   # (no es de root)
+
+    def test_a_program_named_without_its_folder(self):
+        unit, seen = "x.service", []
+        self.patch(guard, "_unit_files", lambda u: ("/usr/lib/systemd/system/" + u, []))
+        self.patch(guard, "_exec_entries", lambda u: [("kill", ["kill", "-HUP", "$MAINPID"])])
+        self.patch(pkgstory, "_file", lambda p, k: "ok")
+        self.patch(pkgstory, "_program", lambda p, k: seen.append(p) or "ok")
+        self.patch(pkgstory.shutil, "which", lambda n, path=None: "/usr/bin/" + n)
+        self.assertEqual((pkgstory._unit(unit, {"x"}), seen), ("ok", ["/usr/bin/kill"]))
 
     def test_a_program_that_is_a_link(self):
         real, link = os.path.join(self.tmp.name, "redis-check-rdb"), os.path.join(self.tmp.name, "redis-server")

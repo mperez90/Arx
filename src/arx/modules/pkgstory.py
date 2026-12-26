@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import stat
 import time
 
 from arx import config
@@ -21,6 +23,7 @@ from arx.i18n import tr
 from arx.modules import vitals
 from arx.textio import textlines
 
+UNIT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"   # donde busca systemd un nombre sin ruta
 RUN_GAP_S = 30.0        # dos acciones de paquete separadas por menos son la misma instalación
 RUN_RECENT_S = 1800.0   # cuánto después se sigue contando un servicio o un programa suyo
 PORT_AFTER_S = 600.0    # y un puerto: el servicio arranca al instalarse, o enseguida
@@ -136,6 +139,9 @@ def _apt_entry(run: dict) -> tuple[list[str], set[str]]:
                 asked |= names
                 out += [by] if by else []
             start = None
+    if start is not None and 0 <= run["t0"] + 2 - start < RUN_RECENT_S:   # aún en marcha
+        asked |= names
+        out += [by] if by else []
     return out, asked
 
 
@@ -199,13 +205,40 @@ def _unit(unit: str, packages) -> str:
         if script:   # systemd escribe esta unidad al leer el guion de arranque: solo puede ejecutar ese guion
             out.append("ok" if path == script else "no")
             continue
+        if "/" not in path:   # `ExecReload=kill …`: systemd lo busca en sus directorios, en este orden
+            path = shutil.which(path, path=UNIT_PATH) or path
         out += [_program(path, packages)] + [guard._pkg_file_strict(p) for p in guard._interp_scripts(path, argv)]
     for path in guard._unit_env_files(unit):
         path = path.lstrip("-")
         if os.path.lexists(path) and guard._pkg_file_strict(path) != "ok":
             pkg = provenance.package_of(path)
-            out.append("ok" if pkg and provenance.conffile_intact(path, pkg) is True else "no")
+            out.append("ok" if (provenance.conffile_intact(path, pkg) is True if pkg else _made_env(path, packages))
+                       else "no")
     return _worst(out)
+
+
+def _made_env(path: str, packages) -> bool:
+    """El fichero de entorno que escribe el guion del paquete al instalarse (/etc/default/exim4): de root, nacido en su
+    transacción y con valores sencillos (ni rutas ni variables que cambien qué se carga)."""
+    from arx.modules import execwatch, pkgtx
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or st.st_size > 16384 or \
+                not any(pkgtx.transaction(p, st.st_ctime) for p in packages):
+            return False
+        with open(path, encoding="utf-8", newline="") as f:
+            lines = [ln.strip() for ln in re.split(r"[\r\n]", f.read())]
+    except (OSError, ValueError):
+        return False
+    for line in lines:
+        if not line or line[0] in "#;":
+            if line.endswith("\\"):
+                return False
+            continue
+        m = re.fullmatch(r"""([A-Z][A-Z0-9_]*)=(["']?)([\w .,:+-]*)\2""", line, re.ASCII)
+        if not m or m[1] in execwatch._INJECT_ENV or m[1].startswith("LD_") or m[1] == "PATH":
+            return False
+    return True
 
 
 def _port(target: dict, packages) -> tuple[str, dict]:
