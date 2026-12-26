@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config, fswalk, memo, runcmd
 from arx.i18n import tr
-from arx.modules import fusefence
+from arx.modules import fusefence, riskbook, vitals
 from arx.textio import textlines
 
 WINDOW_S = 24 * 3600
@@ -799,11 +799,14 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
     now = now or _now()
     d = d if d is not None else load()
     seen = {s.get("fp"): s for a in d["actors"].values() for s in a.get("signals") or []}
+    steps, nets = [], []   # 0.1.3 (B48): what also goes to the 90-day book, now and not when this window forgets it
     mono = time.monotonic()
     for fp_ in [k for k, t in _unattributed.items() if mono - t > UNATTRIBUTED_TTL_S]:
         _unattributed.pop(fp_, None)
     for f in findings:
         sig = signal_of(f)
+        if f.get("kind") in riskbook.NET_KINDS:
+            nets.append((f, response.fingerprint(f)))
         if not sig or _in_container(f):
             continue
         fp = response.fingerprint(f)
@@ -815,12 +818,16 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
                 old.setdefault("finding", {})["harm"] = f.get("harm")
                 if f.get("kind") == "attack_tool" and t.get("unambiguous"):
                     old["u"] = True
+                owner = next((u for u, a in d["actors"].items() if any(x is old for x in a.get("signals") or [])), "")
+                steps += _book_step(owner, d["actors"].get(owner), sig, f, fp, old.get("at"), old.get("proc") or [],
+                                    old.get("origin"))
             continue
         if fp in _unattributed:
             continue
         user, ips = actor_of(f)
         if not user:
             _unattributed[fp] = mono
+            steps += _book_step("", None, sig, f, fp, f.get("_at") or now.isoformat(), [], None)
             continue
         # lo pendiente se anota con SU hora (la de cuando pasó), no con la de cada barrido: si no, nunca caduca
         at = _when(f.get("_at")) or now
@@ -850,11 +857,40 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
                                                              "ip", "port", "births", "start", "category",
                                                              "internal")}}})
         seen[fp] = a["signals"][-1]
+        steps += _book_step(user, a, sig, f, fp, at.isoformat(), chain, origin)
         for ip in ips + _session_origins_of(_recorded_pids(t), _uid_of(user)):
             if ip and ip not in a["ips"]:
                 a["ips"].append(ip)
     _prune(d, now)
+    try:
+        riskbook.add(steps, now, nets)
+    except Exception as e:  # noqa: BLE001 - the book of 90 days never stops the chain of 24 hours
+        vitals.swallowed("intrusion.note", e)
     return d
+
+
+def _book_step(user: str, actor: dict | None, sig: tuple[str, int], f: dict, fp: str, at, chain: list[dict],
+               origin) -> list[dict]:
+    """The step this signal leaves in the 90-day book, as a list (empty: what the AI said, what was already judged, and
+    what root did without a session or a service, which is nobody's story). What a service does is the service's,
+    whatever account it runs as."""
+    if sig[0] == AI or fp in ((actor or {}).get("cleared") or {}):
+        return []
+    from arx.modules import sensors
+    t = f.get("target") if isinstance(f.get("target"), dict) else {}
+    subject = f"user:{user}"
+    if not user or user == "root" or privilege(user) == "service":
+        pids = _recorded_pids(t)
+        unit = str(t.get("unit") or "") or (sensors._unit_of_pid(str(pids[0])) if pids else None)
+        if unit:
+            subject = f"unit:{unit if '.' in unit else unit + '.service'}"
+        elif not user or user == "root" and sig[0] != ACCESS and not any(p.get("ses") for p in chain):
+            return []
+    net = riskbook.net_of(origin) if origin else None
+    # what a decoy says is evidence of that account only with the session that read it (_canary_linked)
+    sev = min(sig[1], 2) if sig[0] == CANARY and not net else sig[1]
+    return [{"subject": subject, "at": at, "cls": sig[0], "kind": str(f.get("kind")), "sev": sev, "fp": fp,
+             **({"refs": [riskbook.digest(origin), net]} if net else {})}]
 
 
 # ── la contención ────────────────────────────────────────────────────────────
@@ -1741,6 +1777,7 @@ def human_cleared(user: str, now: datetime | None = None) -> None:
     no vuelve a contenerla, ni hoy ni cuando caduque la ventana. Lo nuevo (otra huella) sí cuenta. Se llama FUERA del
     bloqueo del estado de response (orden de bloqueos: intrusión → estado, como en el barrido)."""
     now = now or _now()
+    riskbook.forget_subject(f"user:{user}", now=now)   # 0.1.3 (B48): nor in its story of 90 days
     with _lock, config.locked("intrusion"):
         d = load()
         a = d["actors"].get(user)

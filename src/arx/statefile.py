@@ -203,6 +203,9 @@ _ENTRIES = (
     StateFile("guard_mode.json", "guard", run_overlay=True),
     StateFile("hardening.json", "hardening", lock="hardening"),
     StateFile("human_cleared.json", "response"),
+    # 0.1.3 (B48): the sealed book of steps of 90 days and its key
+    StateFile("riskbook.json", "riskbook", run_overlay=True, lock="riskbook"),
+    StateFile("riskbook.key", "riskbook", shape="bin"),
     # 0.1.3 (F2): the per-account action log, its closed days, its chain, its key, its collector and its small copies
     StateFile("contained.json", "contain"),   # 0.1.3 (F3): the containments in force and how to undo each item
     StateFile("reverted.json", "revert"),     # 0.1.3 (F4): what was reverted of each account and how to undo it

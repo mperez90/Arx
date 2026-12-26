@@ -310,6 +310,8 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
         ok, why = decisions.learn(e.get("bfp"), e.get("parts") or {}, by, detail=e.get("detail"), sev=e.get("sev"))
         if not ok:
             return False, tr("Not learned: {why}", why=why)
+        from arx.modules import riskbook
+        riskbook.forget(ref, by)
         return True, tr("Learned as normal for {d} days (only this exact behavior). See or remove it:  "
                         "arx ai learned", d=decisions.LEARNED_TTL_DAYS)
     if action == "shadow":   # P0-3: volver a la sombra endurece (el operador hace menos): sin código

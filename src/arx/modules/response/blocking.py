@@ -173,6 +173,7 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
     suelta el propio operador IA no es una decisión tuya: no se anota. De lo que reúne una contención (`also`, la de un
     actor) no has dicho nada, cosa a cosa: se recuerda un día y aparte (decisions.record_released)."""
     from arx.ai import corpus, decisions
+    from arx.modules import riskbook
     if by == "ai":
         return
     if also := [{"who": b.get("actor"), **m} for b in blocks for m in b.get("also") or []]:
@@ -181,6 +182,10 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
     for b in blocks:
         if b.get("actor"):
             continue
+        try:   # 0.1.3 (B48): what a person lifted is not a step of anybody's story
+            riskbook.forget(str(b.get("fp") or ""), by)
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("response._note_reverted", _err)
         h = b.get("bfp")
         if h and h not in seen:
             seen.add(h)

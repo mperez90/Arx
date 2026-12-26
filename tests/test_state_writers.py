@@ -46,6 +46,7 @@ APPROVED = {
     # 0.1.3: el registro de acciones de las cuentas, con las mismas reglas que el encadenado
     "modules/actionlog:append": LOG,
     "modules/actionlog:_write_key": "la llave del registro, en su sitio: avanza y la anterior no debe quedar en ningún bloque",
+    "modules/riskbook:_new_key": "la llave del libro de pasos, en su sitio y al disco antes de sellar con ella",
     "modules/actionlog:expired_cli": "lo que se exporta, donde dice quien lo pide: O_EXCL y al disco antes de quitarlo del registro",
     "modules/response/actuators:_write_over": "dentro del directorio ya abierto, y solo si lo que hay sigue siendo lo que se vio: "
                                               "temporal, fsync y rename",

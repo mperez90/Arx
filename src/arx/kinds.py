@@ -447,6 +447,12 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "actions_log_tamper": (0, N_("log and alert"), True,
                            N_("whoever hides what an account did edits its record: compare with the anchors "
                               "(arx users actions --verify)")),
+    # 0.1.3 (B48): the book of steps of 90 days, and the story its separate steps tell of a service
+    "risk_book_tamper": (0, N_("made again from the incident log, and alert"), True,
+                         N_("whoever comes back little by little gains if the earlier steps are forgotten: look at who was "
+                            "root when it changed")),
+    "slow_story": (0, N_("log and alert"), True,
+                   N_("separate steps over days need a person: look at what the service runs, or say it is legitimate")),
     # 0.1.3 (F2 review): an account went past its daily quota in the action log (a flood pushes nobody out)
     "actions_flood": (0, N_("log and alert"), True,
                       N_("a flood of small actions is how someone tries to bury an intrusion: look at what that "
@@ -571,7 +577,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "console_action_refused", "console_actions", "contained_late", "containment_extended", "containment_extension_undone",
     "crowdsec_off", "crowdsec_on",
     "decided_alone", "detector_failed", "detector_recovered", "disk_full", "disk_low", "disk_recovered",
-    "state_write_failed", "self_rpm_sealed",
+    "state_write_failed", "risk_forgot", "risk_step", "self_rpm_sealed",
     "evidence_hash_only", "evidence_moved", "evidence_neutralized", "evidence_not_neutralized",
     "evidence_overmount_lost", "export_added", "export_gap", "export_removed", "gate_reseal_prepared",
     "gate_state_sealed",

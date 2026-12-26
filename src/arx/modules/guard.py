@@ -41,7 +41,7 @@ from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, cnsilence, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, vitals, webroots)
-from arx.modules import fusefence, hangguard, pymods
+from arx.modules import fusefence, hangguard, pymods, riskbook
 from arx.textio import textlines   # 0.1.2 · límites (L4-7, L4-8)
 from arx.statelock import serialized
 from arx.modules import treeops
@@ -102,7 +102,7 @@ SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio (ver 
 # la base se selle sola. Las muestras las toma el propio guardián, una por hora (antes, arx-learn.timer, y sin guardia).
 LEARN_SAMPLE_S = 3600
 LEARNING_KINDS = frozenset({
-    "past_root", "canary", "log_tamper", "actions_log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
+    "past_root", "canary", "log_tamper", "actions_log_tamper", "risk_book_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
     "table_emptied", "nft_table_changed", "cut_late",
     "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
     "uid0_account", "ptrace_attach", "gate_denied", "gate_pending", "gate_avalanche", "sigma", "log_injection", "block_decisions",
@@ -1806,6 +1806,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
     from arx.modules import users   # 0.1.3 (F1, §9-5): cada cuenta nueva y cada cambio de nivel (con las rutas del servidor)
+    findings += _quietly(riskbook.findings, [])   # 0.1.3 (B48): the 90-day book (that of an account, in its signals)
     findings += _quietly(lambda: users.account_findings(base=base), [])
     findings += _quietly(users.suspicious_findings, [])   # 0.1.3 (F5): signals that do not fit, once per set
     from arx.modules import actionlog   # 0.1.3 (F2): what each account did, attributed and chained

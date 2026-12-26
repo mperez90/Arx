@@ -83,7 +83,7 @@ NO_TECHNIQUE: dict[str, str] = {k: why for why, names in (
         "posture privileged_files protected_modified protected_unusual recovery repo_key_untrusted "
         "repo_unauthenticated suid_scope_added update_check valuable_no_snapshot valuable_refused vuln_fixable "
         "vuln_known"),
-    (_GROUP, "account_suspicious ai_hunt ai_shadow c2_contact incident incident_group intrusion learned_odd"),
+    (_GROUP, "account_suspicious ai_hunt ai_shadow c2_contact incident incident_group intrusion learned_odd slow_story"),
     (_RULE, "falco sigma"),
 ) for k in names.split()}
 

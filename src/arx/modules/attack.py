@@ -206,6 +206,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "canary_key_read": ("T1005",),         # el registro de los señuelos, leído por otro programa
     "self_secrets_read": ("T1552",),       # los secretos de Arx
     "actions_log_tamper": ("T1685",),      # el registro de lo que hace cada cuenta
+    "risk_book_tamper": ("T1685",),        # el libro de pasos de 90 días
     "container_exec": ("T1609",),
     "kube_token_read": ("T1528", "T1552.007"), "kube_api_client": ("T1552.007", "T1613"), "kube_rbac_change": ("T1098.006",),
     "kube_job_new": ("T1053.007",), "kube_exec": ("T1609",), "kube_kubelet_open": ("T1609", "T1613"),

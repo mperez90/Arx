@@ -16261,4 +16261,26 @@ ES = {
         'un gancho o un módulo tuyo se acepta una vez (arx accept)',
     'what Arx cannot open it compares whole':
         'lo que Arx no puede abrir lo compara entero',
+    'the 90-day record of steps is gone':
+        'el registro de pasos de 90 días ha desaparecido',
+    'the 90-day record of steps does not carry the seal of Arx':
+        'el registro de pasos de 90 días no lleva el sello de Arx',
+    'the 90-day record of steps is older than what the incident log says':
+        'el registro de pasos de 90 días es anterior a lo que dice el registro de incidentes',
+    '{what}: Arx made it again from the chained incident log ({n} subjects)':
+        '{what}: Arx lo ha rehecho con el registro encadenado de incidentes ({n} sujetos)',
+    'someone who comes back little by little gains if the server forgets the earlier steps: look at who was root when it changed':
+        'a quien vuelve poco a poco le conviene que el servidor olvide los pasos anteriores: mira quién era root cuando cambió',
+    'service {unit}: separate steps that together tell one story: {list}':
+        'servicio {unit}: pasos sueltos que juntos cuentan una misma historia: {list}',
+    'each step on its own said little; the same service taking them one by one is how someone who is inside moves slowly: look at what it runs and at its files':
+        'cada paso por sí solo decía poco; que un mismo servicio los dé de uno en uno es como avanza despacio quien ya está dentro: mira qué ejecuta y sus ficheros',
+    'separate steps of the last 90 days that together tell one story: {list}':
+        'pasos sueltos de los últimos 90 días que juntos cuentan una misma historia: {list}',
+    'made again from the incident log, and alert':
+        'se rehace con el registro de incidentes, y aviso',
+    'whoever comes back little by little gains if the earlier steps are forgotten: look at who was root when it changed':
+        'a quien vuelve poco a poco le conviene que se olviden los pasos anteriores: mira quién era root cuando cambió',
+    'separate steps over days need a person: look at what the service runs, or say it is legitimate':
+        'los pasos sueltos a lo largo de días necesitan a una persona: mira qué ejecuta el servicio, o di que es legítimo',
 }
