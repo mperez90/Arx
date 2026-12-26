@@ -1830,6 +1830,7 @@ _UNITS = ("arx.service", "arx-gate.service")
 RELAY_UNIT = "arx-gate-relay.service"        # gaterelay.UNIT (aquí sin importarlo: lo lee la caché del gate)
 _dns_known: dict = {"gate": None}   # en el gate: si el vigía del DNS está instalado según su estado sellado
 _unit_cache: dict = {"on": False, "data": {}, "at": {}}
+_unit_since: dict[str, float] = {}               # desde cuándo se pregunta por cada una
 # lo último que se pidió entero (cuándo, de cuáles) y lo que había justo antes: las marcas y la última señal
 _unit_full: dict = {"at": -1e18, "units": (), "marks": None, "heard": None}
 _unit_wake = threading.Event()
@@ -1881,6 +1882,10 @@ def _keep_units() -> None:
     """Un repaso del hilo: confirma lo que hay en la caché o, si cambió algo, lo pide entero."""
     from arx import sdbus
     units, now = _followed_units(), time.monotonic()
+    for u in set(_unit_since) - set(units):
+        _unit_since.pop(u, None)
+    for u in units:
+        _unit_since.setdefault(u, now)
     if units != _unit_full["units"]:
         sdbus.follow(units)
     marks = _unit_marks(units)
@@ -1943,6 +1948,13 @@ def unit_cache_stale(now: float | None = None) -> list[str]:
         return []
     now = time.monotonic() if now is None else now
     return [u for u in _identity_units() if now - _unit_cache["at"].get(u, -1e18) > UNIT_STALE_S]
+
+
+def units_unanswered(now: float | None = None) -> list[str]:
+    """En el gate, para el aviso: de las que no se sabe nada, aquellas por las que se lleva preguntando más de UNIT_STALE_S.
+    Una que se empieza a seguir (el vigía del DNS, al volver a instalarse) aún no se ha preguntado: no es que systemd calle."""
+    now = time.monotonic() if now is None else now
+    return [u for u in unit_cache_stale(now) if now - _unit_since.setdefault(u, now) > UNIT_STALE_S]     # aunque el hilo no dé una vuelta
 
 
 _memory = {"locked": None, "why": None}
@@ -2607,20 +2619,42 @@ def _gone(pid: int) -> bool:
     return False
 
 
+PF_EXITING = 0x4               # include/linux/sched.h: el hilo ya entró en su salida
+SIGKILL_BIT = 1 << (signal.SIGKILL - 1)
+
+
+def _dying(pid: int, tid: str) -> bool:
+    """¿No va a volver ese hilo a su programa? Está saliendo, o tiene pendiente la señal con la que el núcleo termina todos los
+    hilos de un proceso. Lo dice el núcleo de cada hilo; el que está en una llamada que no se interrumpe tarda en salir."""
+    at = f"/proc/{int(pid)}/task/{tid}"
+    try:
+        with open(f"{at}/stat", "rb") as f:
+            rest = f.read().rsplit(b")", 1)[1].split()
+        if rest[0] in (b"Z", b"X") or int(rest[6]) & PF_EXITING:
+            return True
+        with open(f"{at}/status", "rb") as f:
+            return any(int(line.split()[1], 16) & SIGKILL_BIT for line in f if line.startswith(b"SigPnd:"))
+    except (FileNotFoundError, ProcessLookupError):
+        return True                                # salió mientras se miraba
+    except (OSError, ValueError, IndexError):
+        return False
+
+
 def _leaving(unit: str, pid: int, now: float) -> bool:
     """¿Está terminando ese proceso? Ya soltó su memoria: no tiene programa ni orden que mirar, y no se puede decir ni que
-    sea de Arx ni que no. Con más hilos puede ser que aún no hayan salido todos (el primero suelta la memoria antes que los
-    demás) o que solo terminara el primero y el proceso siga: el que sigue así LEAVING_S después se mira como siempre."""
+    sea de Arx ni que no. Con más hilos, termina si están terminando todos (_dying), tarden lo que tarden en salir: el
+    guardián suelta los suyos del núcleo al irse. Si no se ve así, puede que solo terminara el primero y el proceso siga: el
+    que sigue así LEAVING_S después se mira como siempre."""
     try:
         os.readlink(f"/proc/{int(pid)}/exe")
     except FileNotFoundError:
         try:
-            alone = os.listdir(f"/proc/{int(pid)}/task") == [str(int(pid))]
+            tids = os.listdir(f"/proc/{int(pid)}/task")
         except FileNotFoundError:
             return True                            # terminó mientras se miraba
         except OSError:
             return False
-        if alone:
+        if tids == [str(int(pid))] or all(_dying(pid, t) for t in tids):
             return True
         st = _stat(pid)
         who = (pid, st[1] if st else None)
@@ -2731,7 +2765,9 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
         carries = _stat(claimed) is not None and _looks_like_arx(claimed, unit)
         forged = carries and claimed not in refused                              # parece Arx, pero es de antes
         if not carries and _stat(claimed) is not None and _age(claimed) >= NEWBORN_S and not _leaving(unit, claimed, now):
-            refused[claimed] = "command: " + " ".join((_exe_argv(claimed) or ("", ["?"]))[1][:8])[:200]
+            got = _exe_argv(claimed)
+            if got is not None and got[1] or not _leaving(unit, claimed, now):      # pudo empezar a irse mientras se miraba
+                refused[claimed] = "command: " + " ".join((got or ("", ["?"]))[1][:8])[:200]
         refresh_soon()
     if forged and not _finishing(unit, claimed):
         _forged[unit] = claimed
@@ -6868,7 +6904,7 @@ class Keeper:
                                         "why": why, "main": _systemd_main(unit) == pid})
         # verificación de 0c8abc4, punto 1: sin noticias de systemd desde hace más de UNIT_STALE_S, el gate no sabe quién
         # es Arx (no da identidad nueva ni barre). Un aviso por episodio; se olvida cuando vuelve a contestar
-        stale = unit_cache_stale()
+        stale = units_unanswered()
         if stale and "systemd_stale" not in told:
             told.add("systemd_stale")
             with self.lock:
