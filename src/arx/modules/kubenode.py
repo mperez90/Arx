@@ -12,7 +12,9 @@ Lo que se ve mientras se aprende queda como habitual (`kube_*` en la base); desp
 """
 from __future__ import annotations
 
+import calendar
 import collections
+import gzip
 import json
 import os
 import re
@@ -20,6 +22,7 @@ import select
 import stat
 import threading
 import time
+import zlib
 
 from arx import config, redact
 from arx.i18n import tr
@@ -513,6 +516,8 @@ def _kubelet_args(argv: list[str]) -> str:
         elif path.endswith(".yaml"):
             inside = False
             for line in textlines(text):
+                if line.lstrip().startswith("#"):
+                    continue
                 m = re.match(r"^([\w-]+)\+?:\s*(.*)$", line)
                 if m:
                     inside, line = m.group(1) == "kubelet-arg", m.group(2)
@@ -626,6 +631,9 @@ _K3S = ("system:k3s-supervisor", ("127.0.0.1", "::1"), re.compile(
     r"^(?:cluster)?role(?:binding)? (?:kube-system/)?(?:(?:system:)?k3s-[a-z0-9-]+|clustercidrs-node|kube-apiserver-kubelet-admin|helm-kube-system-[a-z0-9-]+)$"))
 
 
+_TURNED = re.compile(r"-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d)(\.\d+)?")
+
+
 def _follow(path: str) -> list[bytes]:
     """Lo escrito desde la última vez; la primera, nada (empieza por el final). Si el registro ha rotado, antes acaba el
     apartado, que está en el mismo directorio con el mismo número de fichero, y lee los que se apartaron después de él."""
@@ -634,19 +642,19 @@ def _follow(path: str) -> list[bytes]:
     fd = fusefence.safe_open(path, os.O_RDONLY | os.O_NONBLOCK, follow=True)
     if fd is None:
         return []
-    left, out = AUDIT_MAX, []
+    left, out, now = AUDIT_MAX, [], time.time()
     info = os.fstat(fd)
     ino, off = old.get("ino"), int(old.get("off") or 0)
     try:
         if ino is None:
             off = info.st_size
         elif ino != info.st_ino:
-            for part, number, at in _apart(path, ino, off, info.st_ino):
+            for part, number, at in _apart(path, ino, off, info.st_ino, old.get("at")):
                 lines, moved, done = _rotated(part, at, left)
                 out += lines
                 left -= moved - at
                 if not done or left <= 0:       # lo demás, en el siguiente
-                    config.write_json(st, {"ino": number, "off": moved})
+                    config.write_json(st, {"ino": number, "off": moved, "at": _turned(os.path.basename(part), now)})
                     return out
             off = 0
         elif off > info.st_size:
@@ -655,17 +663,27 @@ def _follow(path: str) -> list[bytes]:
         out += lines
     finally:
         os.close(fd)
-    new = {"ino": info.st_ino, "off": off}
-    if new != old:
-        config.write_json(st, new)
+    if (info.st_ino, off) != (old.get("ino"), old.get("off")):
+        config.write_json(st, {"ino": info.st_ino, "off": off, "at": now})
     return out
 
 
-def _apart(path: str, ino: int, off: int, current: int) -> list[tuple[str, int, int]]:
-    """[(fichero apartado, su número, desde dónde)], del más antiguo al último: el que se estaba leyendo y los posteriores."""
+def _turned(name: str, mtime: float) -> float:
+    """Cuándo se apartó ese fichero: lo dice su nombre (la API lo escribe en UTC); si no, su fecha."""
+    m = _TURNED.search(name)
+    try:
+        return calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H-%M-%S")) + float(m.group(2) or 0) if m else mtime
+    except ValueError:
+        return mtime
+
+
+def _apart(path: str, ino: int, off: int, current: int, at: float | None) -> list[tuple[str, int, int]]:
+    """[(fichero apartado, su número, desde dónde)], del más antiguo al último: el que se estaba leyendo y los posteriores.
+    Comprimido es otro fichero, con otro número: entonces el que se leía es el primero que se apartó después de `at`, la
+    última vez que se avanzó en él."""
     folder, name = os.path.split(path)
     stem, ext = os.path.splitext(name)
-    later = re.compile(rf"{re.escape(stem)}-\d[\dT.:-]*{re.escape(ext)}|{re.escape(name)}[.-]\d+")
+    later = re.compile(rf"(?:{re.escape(stem)}-\d[\dT.:-]*{re.escape(ext)}|{re.escape(name)}[.-]\d+)(?:\.gz)?")
     try:
         names = sorted(os.listdir(folder), reverse=True)[:256]
     except OSError:
@@ -679,8 +697,10 @@ def _apart(path: str, ino: int, off: int, current: int) -> list[tuple[str, int, 
             mine = (s.st_mtime_ns, n, ino)
         elif later.fullmatch(n):
             seen.append((s.st_mtime_ns, n, s.st_ino))
-    if mine is None:         # sin él no se sabe cuáles se habían leído ya
-        return []
+    if mine is None:
+        after = sorted((_turned(n, t / 1e9), n, i) for t, n, i in seen)
+        after = [(n, i) for t, n, i in after if at is not None and t >= at]     # sin `at` no se sabe cuáles se habían leído ya
+        return [(os.path.join(folder, n), i, 0 if k else off) for k, (n, i) in enumerate(after)]
     return [(os.path.join(folder, n), i, off if i == ino else 0) for _t, n, i in sorted([mine, *(x for x in seen if x > mine)])]
 
 
@@ -689,17 +709,25 @@ def _rotated(path: str, off: int, left: int) -> tuple[list[bytes], int, bool]:
     if fd is None:
         return [], off, True
     try:
+        if path.endswith(".gz"):
+            with os.fdopen(os.dup(fd), "rb") as raw, gzip.GzipFile(fileobj=raw) as z:
+                lines, end = _read_lines(lambda n, pos: z.read(n) if z.seek(pos) == pos else b"", off, left)
+            return lines, end, end - off < left
         lines, end = _read_lines(fd, off, left)
         return lines, end, end >= os.fstat(fd).st_size or end == off
+    except (EOFError, zlib.error, gzip.BadGzipFile):      # a medio comprimir: en el siguiente
+        return [], off, False
     finally:
         os.close(fd)
 
 
-def _read_lines(fd: int, off: int, limit: int) -> tuple[list[bytes], int]:
-    """Las líneas enteras que interesan desde `off`, y hasta dónde se ha leído."""
+def _read_lines(src, off: int, limit: int) -> tuple[list[bytes], int]:
+    """Las líneas enteras que interesan desde `off`, y hasta dónde se ha leído. `src`: un descriptor, o (cuánto, desde
+    dónde) → bytes."""
+    read = src if callable(src) else lambda n, pos: os.pread(src, n, pos)
     out, rest, end = [], b"", off
     while end - off < limit:
-        block = os.pread(fd, 1 << 20, end + len(rest))
+        block = read(1 << 20, end + len(rest))
         if not block:
             break
         whole, nl, tail = (rest + block).rpartition(b"\n")
@@ -741,7 +769,8 @@ def change_of(line: bytes) -> dict | None:
     return {"class": kind, "user": _clean(user), "verb": verb, "from": _clean(ips[0]) if isinstance(ips, list) and ips else "",
             "what": _clean(f"{res.removesuffix('s') if kind != 'exec' else res} {ref.get('namespace') + '/' if ref.get('namespace') else ''}"
                            f"{ref.get('name') or '*'}"),
-            "admin": isinstance(role, dict) and role.get("name") == "cluster-admin"}
+            "admin": isinstance(role, dict) and role.get("name") == "cluster-admin",
+            "untold": res.endswith("bindings") and not isinstance(role, dict)}       # la política no guarda qué rol da
 
 
 _KINDS = {"rbac": "kube_rbac_change", "jobs": "kube_job_new", "exec": "kube_exec"}
@@ -774,6 +803,8 @@ def judge_changes(changes: list[dict], known, learning: bool) -> tuple[list[dict
         if kind == "rbac":
             detail = tr("{user} changed who can do what in the cluster: {what} (from {origin})", user=user, what=what, origin=origin)
             why = [tr("a role or a binding stays after whoever made it is gone; check that you know this one")]
+            if any(c["untold"] for c in rows):
+                why.append(tr("the audit log does not say which role it grants: with level Request for roles and bindings in its policy, it does"))
         elif kind == "jobs":
             detail = tr("{user} created jobs in the cluster: {what} (from {origin})", user=user, what=what, origin=origin)
             why = [tr("a job runs a container by itself, and a scheduled one does it again and again")]
@@ -801,7 +832,7 @@ def audit(procs: dict, bundle: str, known, known_posture, learning: bool) -> tup
             return [], set()
         return [{"sev": "info", "kind": "kube_audit_missing", "set": POSTURE, "item": "audit",
                  "detail": tr("the Kubernetes API of this node keeps no audit log, so roles, jobs and commands in pods cannot be followed"),
-                 "why": tr("first write the policy file (level Metadata is enough) and create the folder of the log; if the API runs as a pod "
+                 "why": tr("first write the policy file (level Metadata, and Request for roles and bindings) and create the folder of the log; if the API runs as a pod "
                            "(kubeadm), mount both in /etc/kubernetes/manifests/kube-apiserver.yaml, or it will not start; and then add "
                            "--audit-policy-file and --audit-log-path=/var/log/kubernetes/audit.log (in k3s, as kube-apiserver-arg in "
                            "/etc/rancher/k3s/config.yaml)"),

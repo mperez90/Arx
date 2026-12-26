@@ -15809,6 +15809,8 @@ ES = {
         'nunca había corrido aquí un contenedor de esta imagen, así que nada de lo que hace se da por normal. Si es tuya: arx accept',
     'it was built or tagged on this server: it is not the one a registry has with that name':
         'se construyó o se etiquetó en este servidor: no es la que un registro tiene con ese nombre',
+    'it has no name: accepting it accepts every image without one (what they can do on this server is still told apart); give it a name to follow it by itself':
+        'no tiene nombre: aceptarla acepta todas las que no lo tienen (lo que puedan hacer en este servidor se avisa aparte); ponle un nombre para seguirla por separado',
     'whoever started it had not started containers before':
         'quien la arrancó no había arrancado contenedores antes',
     'with what it was given, one command inside it is enough to act on the server':
@@ -15851,6 +15853,8 @@ ES = {
         'pon readOnlyPort: 0 en la configuración del kubelet, y reinícialo',
     'a role or a binding stays after whoever made it is gone; check that you know this one':
         'un rol o un enlace de rol se queda aunque quien lo creó ya no esté; comprueba que lo conoces',
+    'the audit log does not say which role it grants: with level Request for roles and bindings in its policy, it does':
+        'el registro de auditoría no dice qué rol da: con el nivel Request para roles y enlaces de rol en su política, sí',
     '{user} created jobs in the cluster: {what} (from {origin})':
         '{user} creó trabajos en el clúster: {what} (desde {origin})',
     '{user} entered pods of the cluster: {what} (from {origin})':
@@ -15891,8 +15895,8 @@ ES = {
         'el fichero cambió después de crearse el contenedor, y una imagen no cambia: lo pusieron ahí después',
     'it is not the program that this image ran under that name the first time: its content is different':
         'no es el programa que esta imagen ejecutó con ese nombre la primera vez: su contenido es otro',
-    'first write the policy file (level Metadata is enough) and create the folder of the log; if the API runs as a pod (kubeadm), mount both in /etc/kubernetes/manifests/kube-apiserver.yaml, or it will not start; and then add --audit-policy-file and --audit-log-path=/var/log/kubernetes/audit.log (in k3s, as kube-apiserver-arg in /etc/rancher/k3s/config.yaml)':
-        'antes, escribe el fichero de la política (basta el nivel Metadata) y crea la carpeta del registro; si la API corre como pod (kubeadm), monta los dos en /etc/kubernetes/manifests/kube-apiserver.yaml, o no arrancará; y después añade --audit-policy-file y --audit-log-path=/var/log/kubernetes/audit.log (en k3s, como kube-apiserver-arg en /etc/rancher/k3s/config.yaml)',
+    'first write the policy file (level Metadata, and Request for roles and bindings) and create the folder of the log; if the API runs as a pod (kubeadm), mount both in /etc/kubernetes/manifests/kube-apiserver.yaml, or it will not start; and then add --audit-policy-file and --audit-log-path=/var/log/kubernetes/audit.log (in k3s, as kube-apiserver-arg in /etc/rancher/k3s/config.yaml)':
+        'antes, escribe el fichero de la política (nivel Metadata, y Request para roles y enlaces de rol) y crea la carpeta del registro; si la API corre como pod (kubeadm), monta los dos en /etc/kubernetes/manifests/kube-apiserver.yaml, o no arrancará; y después añade --audit-policy-file y --audit-log-path=/var/log/kubernetes/audit.log (en k3s, como kube-apiserver-arg en /etc/rancher/k3s/config.yaml)',
     'the cluster chooses the images of its pods: noted, and what each pod does is watched apart':
         'el clúster elige las imágenes de sus pods: apuntada, y lo que hace cada pod se vigila aparte',
 }

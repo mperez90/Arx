@@ -5,18 +5,20 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import gzip  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import socket  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from arx import kinds  # noqa: E402
+from arx import config, kinds  # noqa: E402
 from arx.modules import attack, containers, ctdump, kubenode, netcover, newimage, recon, sensors  # noqa: E402
 
 UID = "11111111-2222-3333-4444-555555555555"
@@ -313,6 +315,10 @@ class Kubelet(Node):
         self.assertEqual(self.one_binary(k3s, unit="ExecStart=/usr/local/bin/k3s \\\n    server \\\n\t'--kubelet-arg=read-only-port=10255' \\\n"),
                          ["read-only-port"])
 
+    def test_a_line_commented_out_is_not_an_option(self):
+        text = 'kubelet-arg:\n#  - "authorization-mode=AlwaysAllow"\n  # - "read-only-port=10255"\n  - "max-pods=200"\n'
+        self.assertEqual(self.one_binary(["k3s", "server"], config_yaml=text), [])
+
     def test_the_two_files_of_microk8s(self):
         lite = ["kubelite", "--kubelet-args-file=/x"]
         shut, wide = "--anonymous-auth=false\n--authorization-mode=Webhook\n", "--anonymous-auth=true\n--authorization-mode=AlwaysAllow\n"
@@ -391,6 +397,49 @@ class Audit(Node):
         with mock.patch.object(kubenode, "AUDIT_MAX", 700):      # no cabe todo: el resto, en las siguientes
             got = [f["item"] for _ in range(6) for f in self.changes()[0]]
         self.assertEqual(sorted(x for i in got for x in i.split(" + ")), [f"jobs|alice|job shop/{x}" for x in "abc"])
+
+    def test_a_rotation_that_is_compressed(self):
+        self.write(event(8, "alice", "jobs", name="before"))
+        self.changes()
+        self.write(event(7, "alice", "jobs", name="read"))
+        self.assertEqual(len(self.changes()[0]), 1)
+        state = config.read_json(config.state_dir() / kubenode.STATE, {})
+        for n, name in enumerate("ab", 1):
+            self.write(event(n, "alice", "jobs", name=name))
+            with open(self.log, "rb") as f:
+                body = f.read()
+            stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.gmtime(state["at"] + n))
+            with gzip.open(os.path.join(self.d, f"audit-{stamp}.000.log.gz"), "wb") as f:
+                f.write(body)
+            os.remove(self.log)
+            if n == 1:
+                with gzip.open(os.path.join(self.d, "audit-2025-01-01T00-00-00.000.log.gz"), "wb") as f:      # de antes
+                    f.write(event(9, "alice", "jobs", name="old").encode())
+        self.write(event(3, "alice", "jobs", name="c"))
+        with mock.patch.object(kubenode, "AUDIT_MAX", 700):
+            got = [f["item"] for _ in range(6) for f in self.changes()[0]]
+        self.assertEqual(sorted(x for i in got for x in i.split(" + ")), [f"jobs|alice|job shop/{x}" for x in "abc"])
+
+    def test_one_half_compressed_waits(self):
+        self.changes()
+        self.write(event(1, "alice", "jobs", name="a"))
+        state = config.read_json(config.state_dir() / kubenode.STATE, {})
+        to = os.path.join(self.d, f"audit-{time.strftime('%Y-%m-%dT%H-%M-%S', time.gmtime(state['at'] + 1))}.000.log.gz")
+        with open(self.log, "rb") as f:
+            whole = gzip.compress(f.read())
+        os.remove(self.log)
+        self.write(event(2, "alice", "jobs", name="b"))
+        for part, want in ((whole[:-12], []), (whole, ["jobs|alice|job shop/a + jobs|alice|job shop/b"])):
+            with open(to, "wb") as f:
+                f.write(part)
+            self.assertEqual([f["item"] for f in self.changes()[0]], want)
+
+    def test_a_binding_whose_role_is_not_in_the_log_says_so(self):
+        self.changes()
+        self.write(event(1, "alice", "rolebindings"), event(2, "bob", "rolebindings", requestObject={"roleRef": {"name": "view"}}),
+                   event(3, "eve", "roles"))
+        self.assertEqual({f["target"]["user"]: "no dice qué rol da" in f["why"] for f in self.changes()[0]},
+                         {"alice": True, "bob": False, "eve": False})
 
     def test_the_same_person_and_the_same_place(self):
         self.changes()

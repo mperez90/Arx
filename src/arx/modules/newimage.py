@@ -201,6 +201,10 @@ def _built_by_compose(repo: str, cid: str) -> str:
     project, service = (str(labels.get(f"com.docker.compose.{k}") or "") for k in ("project", "service"))
     if not project or not service or repo not in (f"{project}-{service}", f"{project}_{service}"):
         return repo
+    return _unnumbered(repo)
+
+
+def _unnumbered(repo: str) -> str:
     parts = re.split(r"([-_])", repo)
     out = ["#" if _NUMBER.match(p) else p for p in parts]
     return "".join(out) if any(p not in "#-_" for p in out) else repo
@@ -233,7 +237,8 @@ def _of_kubernetes(d: dict) -> bool:
     cgroup = str(box.get("cgroup") or "")
     m = _POD.search(cgroup)
     uid = m.group(1).replace("_", "-") if m else ""
-    if not uid or not cgroup.lstrip("/").startswith("kubepods") or containers.delegated(box):
+    # con cgroups de la primera versión la ruta lleva delante su jerarquía («12:pids:/kubepods/…»)
+    if not uid or not re.match(r"(?:\d+:[^:]*:)?/*kubepods", cgroup) or containers.delegated(box):
         return False
     stores = [p for k in kubenode.KUBELET_DIRS if os.path.isdir(p := os.path.join(k, "pods"))]
     if not stores and box.get("runtime") != "docker":
@@ -242,8 +247,10 @@ def _of_kubernetes(d: dict) -> bool:
 
 
 def on_disk() -> set[str]:
-    """Los repositorios de las imágenes que hay en el disco (Docker y Podman)."""
-    out = {repo + ("" if any(ids.values()) else LOCAL) for t in _tables() for repo, ids in t.items() if repo and ids}
+    """Los repositorios de las imágenes que hay en el disco (Docker y Podman). Una hecha aquí, también como se llamará al
+    correr si la hizo compose (item_of): en el disco aún no hay contenedor que lo diga."""
+    out = {name for t in _tables() for repo, ids in t.items() if repo and ids
+           for name in ((repo,) if any(ids.values()) else (repo + LOCAL, _unnumbered(repo) + LOCAL))}
     for store in containers.PODMAN_CONTAINERS_JSON:
         images = os.path.join(os.path.dirname(store).removesuffix("-containers") + "-images", "images.json")
         for i in containers._json_file(images) or []:
@@ -343,7 +350,8 @@ def sweep(base: dict, procs: list[dict] | None = None) -> tuple[list[dict], set[
         if item is None or item in known or item in learnt:
             continue
         if digest and (digest in ids or digest in ids_new):      # el mismo contenido, con otro nombre
-            if not item.endswith(LOCAL) and item + LOCAL in known:
+            if not item.endswith(LOCAL) and item + LOCAL in known and \
+                    any(t.get(item, {}).get(rows[0]["image"]) for t in _tables()):
                 learnt.add(item)                                 # la hecha aquí, que ya está en su registro
             continue
         born = min((d["start"] for d in rows if d.get("start") is not None), default=None)
@@ -421,6 +429,9 @@ def _finding(item: str, cid: str, rows: list[dict], by: dict, powers: list[str],
         why = [tr("no container of this image had ever run here, so nothing it does is taken as normal. If it is yours: arx accept")]
     if name.endswith(LOCAL):
         why.append(tr("it was built or tagged on this server: it is not the one a registry has with that name"))
+    if name.startswith(NONE):
+        why.append(tr("it has no name: accepting it accepts every image without one (what they can do on this server is still told apart); "
+                      "give it a name to follow it by itself"))
     if known_starter is False:
         why.append(tr("whoever started it had not started containers before"))
     if strong:

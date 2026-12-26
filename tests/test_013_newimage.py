@@ -218,6 +218,21 @@ class Names(Host):
         self.assertEqual(self.seen(b), [])
         self.assertIn("acme/app", baseline.load()["sets"]["image_repos"])
 
+    def test_a_container_left_behind_by_a_new_build_does_not_open_the_name(self):
+        self.seal("acme/app [local]")
+        self.tags(acme__app=(1, False))
+        b = self.card(1, "acme/app", 1)
+        self.assertEqual(self.seen(b), [])
+        self.tags(acme__app=(2, False))                      # el nombre pasa a la compilación nueva
+        self.assertEqual(self.seen(b), [])
+        self.assertNotIn("acme/app", baseline.load()["sets"]["image_repos"])
+        self.tags(acme__app=(3, True))
+        self.assertEqual(self.seen(self.card(3, "acme/app", 3)), [("acme/app", "med")])
+
+    def test_what_is_on_disk_is_known_as_compose_will_run_it(self):
+        self.tags(app_2_web=(1, False), app_3_api=(2, True))
+        self.assertEqual(newimage.on_disk(), {"app-2-web [local]", "app-#-web [local]", "app-3-api"})
+
     def test_another_content_is_another_image(self):
         self.seal("acme/app")
         self.tags(acme__app=(1, True))
@@ -253,7 +268,9 @@ class Names(Host):
         self.assertEqual(containers.repository("1" * 12), "")
         self.assertEqual(self.seen(self.card(1, "1" * 12, 1)), [])
         self.powers = ["privileged"]
-        self.assertEqual(self.seen(self.card(2, "2" * 12, 2)), [("<none> [local]", "high")])
+        out = self.sweep(self.card(2, "2" * 12, 2))[0]
+        self.assertEqual([(f["item"], f["sev"]) for f in out], [("<none> [local]", "high")])
+        self.assertIn("no tiene nombre", out[0]["why"])
 
     def pod(self, n, uid, digit=7, powers=("privileged",)):
         b = self.card(n, "quay.io/cilium/cilium", digit)
@@ -271,6 +288,15 @@ class Names(Host):
         self.assertEqual(newimage.waiting(baseline.load()), set())
         mine = self.card(2, "quay.io/cilium/cilium", 8)
         self.assertEqual(self.seen(mine), [("quay.io/cilium/cilium", "high")])      # fuera de un pod sigue siendo nueva
+
+    def test_a_pod_in_both_versions_of_the_cgroups(self):
+        uid, cid = "11111111-2222-3333-4444-555555555555", "c" * 64
+        os.makedirs(os.path.join(self.d, "kubelet", "pods", uid))
+        for text, want in ((f"0::/kubepods.slice/kubepods-pod{uid.replace('-', '_')}.slice/cri-containerd-{cid}.scope\n", True),
+                           (f"12:pids:/kubepods/besteffort/pod{uid}/{cid}\n0::/\n", True),
+                           (f"12:pids:/mine/kubepods/pod{uid}/{cid}\n0::/\n", False)):
+            with self.subTest(text=text):
+                self.assertIs(newimage._of_kubernetes({"box": containers.identify(text)}), want)
 
     def test_a_cgroup_that_looks_like_a_pod_is_not_one(self):
         uid = "11111111-2222-3333-4444-555555555555"
