@@ -61,6 +61,7 @@ REVIEWED = {
     "modules.hangguard:_seen": STATE,
     "modules.integrity:_cache": KEYED,
     "modules.integrity:_local_cache": KEYED,
+    "modules.netroles:_seen": STATE,
     "modules.integrity:_ssh_ca_cache": KEYED,
     "modules.integrity:_systemd_cache": KEYED,
     "modules.integrity:_venv_cache": KEYED,

@@ -63,17 +63,20 @@ CAPS = {
     "beacon": _LINES,
     "beaconf4": _LINES._replace(group=Rate(3, 800)),
     "beaconf6": _LINES._replace(group=Rate(3, 800)),
+    "udp": Cap(Rate(1, 200), Rate(1, 300), Rate(2, 250), Rate(1, 150), Rate(8, 15, "minute"), 4096, 1200),
+    "udpf": Cap(Rate(1, 200), Rate(1, 300), Rate(2, 250), Rate(1, 150), Rate(8, 15, "minute"), 4096, 1200),
     "quic": Cap(Rate(1, 200), Rate(1, 300), Rate(2, 250), Rate(1, 150), Rate(8, 15, "minute"), 4096, 1200),
     "volume": Cap(Rate(2, 800), Rate(3, 1200), Rate(6, 1100), Rate(2, 400), Rate(15, 40, "minute"), 16384, 1800),
+    "volumef": Cap(Rate(2, 800), Rate(3, 1200), Rate(6, 1100), Rate(2, 400), Rate(15, 40, "minute"), 16384, 1800),
 }
 
 
 def chain(name: str, final: list[str], cgroup_key: bool, src: str | None = None) -> list[str]:
-    """Las órdenes de la cadena de un sensor: sus límites y, al final, `final` (lo que anota). `src`: «ip saddr» o
-    «ip6 saddr» en lo que se reenvía (el contenedor de origen, que no tiene uid aquí)."""
+    """Las órdenes de la cadena de un sensor: sus límites y, al final, `final` (lo que anota). `src`: «ip saddr», «ip6 saddr» o
+    «ether saddr» en lo que se reenvía (el contenedor de origen, que no tiene uid aquí)."""
     cap, ch = CAPS[name], f"cap_{name}"
     who = src or "meta skuid"
-    typ = {None: "uid", "ip saddr": "ipv4_addr", "ip6 saddr": "ipv6_addr"}[src]
+    typ = {None: "uid", "ip saddr": "ipv4_addr", "ip6 saddr": "ipv6_addr", "ether saddr": "ether_addr"}[src]
     over = f'counter name "{ch}" update @{ch}_o {{ {who} counter }} return'
     lines = [f"add counter inet arx {ch}", f"add counter inet arx {ch}_all",
              f"add set inet arx {ch}_u {{ type {typ}; flags dynamic, timeout; timeout 1m; size 4096; }}",
@@ -98,18 +101,23 @@ def present(listing: str, name: str) -> bool:
 
 # ── quién pasó de su límite ──────────────────────────────────────────────────
 _state: dict = {"at": None, "counters": {}, "who": {}, "told": {}, "full": {}}
+SINCE = {"volumef": "box", "udp": "udp", "udpf": "udp"}   # los que otra versión no tenía: su primera semana es la de siempre
 SENSORS = (*CAPS, "denied")    # lo que cuenta de más cada uno; `denied`, lo cortado a un servicio (profile.py)
 
 
 def _over_of(name: str) -> dict:
-    """{uid o dirección: conexiones de más} del set de un sensor."""
+    """{uid, dirección o contenedor: conexiones de más} del set de un sensor."""
     import ipaddress
+
+    from arx.modules import boxnet
     elems = nftnl.set_elements(f"cap_{name}_o")
     out: dict = {}
     for e in elems if isinstance(elems, list) else []:
         key, n = e.get("key") or b"", (e.get("counter") or (0, 0))[1]
         if name.startswith("beaconf"):
             who = str(ipaddress.ip_address(key[:4] if name.endswith("4") else key[:16]))
+        elif name in ("volumef", "udpf"):
+            who = boxnet.of_mac(key[:6].hex(":"))
         else:
             who = struct.unpack("=I", key[:4])[0]
         out[who] = n
@@ -147,7 +155,8 @@ def _what(names) -> str:
     from arx.i18n import tr
     text = {"new": tr("new connections"), "beacon": tr("regular connections"), "beaconf4": tr("containers' connections"),
             "beaconf6": tr("containers' connections"), "quic": tr("QUIC connections"),
-            "volume": tr("data sent by destination"), "denied": tr("cut connections"),
+            "volume": tr("data sent by destination"), "volumef": tr("data sent by destination"),
+            "udp": tr("UDP destinations"), "udpf": tr("UDP destinations"), "denied": tr("cut connections"),
             "seen": tr("what services learn")}
     return ", ".join(sorted({text.get(n, n) for n in names}))
 
@@ -189,9 +198,16 @@ def findings(learning: bool, known=(), now: float | None = None, counters=None, 
     for k in [k for k, t in told.items() if now - t > TELL_EVERY_S]:
         told.pop(k, None)
     by: dict[str, dict] = {}
+    young = {name for name, kind in SINCE.items() if egressbook.settling(kind, now)}
+    for name in young:
+        whole.pop(name, None)
+        full.pop(name, None)
     for name, table in who.items():
         for w, n in table.items():
-            who_name = egress.account(w) if isinstance(w, int) else f"container:{w}"
+            who_name = egress.account(w) if isinstance(w, int) else w if name in ("volumef", "udpf") else f"container:{w}"
+            if name in young:
+                usual(who_name, n, True, now)
+                continue
             e = by.setdefault(who_name, {"n": 0, "sensors": set()})
             e["n"] += n
             e["sensors"].add(name)
@@ -218,7 +234,9 @@ def findings(learning: bool, known=(), now: float | None = None, counters=None, 
             sorted({str(v[2]) for v in hit_full.values() if v[2]})
         told[key] = now
         out.append({
-            "sev": "info" if learning else "high", "kind": "sensor_flooded", "set": SET_KEY, "item": "*",
+            # el UDP va aparte: una red de pares llena su sitio y no tapa ninguna conexión
+            "sev": "info" if learning else "med" if {*hit, *hit_full} <= {"udp", "udpf"} else "high",
+            "kind": "sensor_flooded", "set": SET_KEY, "item": "*",
             "detail": tr("the limit of what Arx notes for the whole server was reached ({what}); who opens the most: {top}",
                          what=_what({*hit, *hit_full}), top=", ".join(top) or "?"),
             "why": tr("while it lasts, each account and service still has a few new destinations noted: look at who opens the "

@@ -35,6 +35,7 @@ NAMES = {
     "T1014": "Rootkit",
     "T1037": "Boot or Logon Initialization Scripts",
     "T1037.004": "Boot or Logon Initialization Scripts: RC Scripts",
+    "T1040": "Network Sniffing",
     "T1041": "Exfiltration Over C2 Channel",
     "T1046": "Network Service Discovery",
     "T1021": "Remote Services",
@@ -50,6 +51,7 @@ NAMES = {
     "T1078": "Valid Accounts",
     "T1082": "System Information Discovery",
     "T1090": "Proxy",
+    "T1095": "Non-Application Layer Protocol",
     "T1098": "Account Manipulation",
     "T1098.004": "Account Manipulation: SSH Authorized Keys",
     "T1105": "Ingress Tool Transfer",
@@ -76,6 +78,7 @@ NAMES = {
     "T1554": "Compromise Host Software Binary",
     "T1556": "Modify Authentication Process",
     "T1556.003": "Modify Authentication Process: Pluggable Authentication Modules",
+    "T1557": "Adversary-in-the-Middle",
     "T1561": "Disk Wipe",
     "T1563.001": "Remote Service Session Hijacking: SSH Hijacking",
     "T1564": "Hide Artifacts",
@@ -123,6 +126,9 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "flow_overflow": ("T1685",),   # 0.1.2 · lim-red (revisión #8): relleno para que el C2 no se siga
     "egress_lasting": ("T1071",),   # 0.1.2 · egreso: un destino a todas horas, sin ritmo
     "egress_volume": ("T1041", "T1030"),    # y mucho más enviado en un día de lo que ese actor le manda
+    "net_tunnel": ("T1572", "T1090"),    # 0.1.3: un túnel del núcleo hacia otra máquina
+    "box_address": ("T1557",),    # 0.1.3: un contenedor con la dirección de red de otro
+    "raw_socket": ("T1040", "T1095"),    # 0.1.3: un socket de paquete o crudo en un servicio que no lo tenía
     "learned_bad": ("T1071",),   # 0.1.2 · egreso: lo aprendido, vuelto a contrastar
     "table_emptied": ("T1686",), "nft_table_changed": ("T1686",), "cut_late": ("T1686",),   # 0.1.2 · egreso: los servicios vigilados, sin su corte
     "sensor_flooded": ("T1685",),   # 0.1.2 · egreso: más conexiones de las que se anotan por cuenta

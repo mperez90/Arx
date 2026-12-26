@@ -698,7 +698,7 @@ def _opened(f: dict) -> float:
 
 def _offer_lasting(long: list, own: set, eyes, cgroup_path, image_of, owner, now: float, beating: set) -> None:
     """A `lasting`, las conexiones largas: en qué horas mandaron datos y cuánto llevan abiertas, tengan ritmo o no."""
-    from arx.modules import beacon, egress, lasting
+    from arx.modules import beacon, egress, egressbook, lasting
     cands = []
     for key, f in long:
         open_h = (now - _opened(f)) / 3600
@@ -718,7 +718,8 @@ def _offer_lasting(long: list, own: set, eyes, cgroup_path, image_of, owner, now
         k = ("out", f["uid"], None, f["dst"], f["port"])
         cands.append({
             "who": who, "label": label, "user": None if boxed else user, "uid": f["uid"], "dest": beacon._dest_name(f["dst"]),
-            "ip": f["dst"], "port": f["port"], "hours": by_hour, "open_h": open_h, "literal": literal and not boxed,
+            "ip": f["dst"], "port": f["port"], "hours": by_hour,
+            "slots": {m * 60 // egressbook.SLOT_S for m in f["m"]}, "open_h": open_h, "literal": literal and not boxed,
             "beaconing": key in beating, "shared": False, "inode": f.get("inode"),
             "learns": eyes.learns(path) if unit else eyes.learning or (boxed and egress.young(who, now)),
             "knew": eyes.knew(path, f["dst"], f["port"]) if unit else eyes.used(k, f["dst"], f["port"])})
@@ -834,6 +835,9 @@ CLONE_NEWNET = 0x40000000
 NETNS_MAX = 64
 
 
+_spaces: dict = {"at": -1e18, "got": {}}
+
+
 def netns_targets(proc: str = "/proc", limit: int = NETNS_MAX) -> dict[str, int]:
     """{espacio de red: un pid que vive en él} de los que no son el del host."""
     try:
@@ -854,8 +858,23 @@ def netns_targets(proc: str = "/proc", limit: int = NETNS_MAX) -> dict[str, int]
     return out
 
 
+def spaces(within: float = 90.0) -> dict[str, int]:
+    """Los de `netns_targets`, de la última vez que se miró si fue hace menos de `within`: recorrer los procesos una vez por
+    minuto vale para todo lo que mira dentro de los contenedores."""
+    at, got = _spaces["at"], _spaces["got"]
+    if time.monotonic() - at > within:
+        got = netns_targets() if hasattr(os, "geteuid") and os.geteuid() == 0 else {}
+        _spaces.update(at=time.monotonic(), got=got)
+    return got
+
+
 def dump_tcp_in(pid: int, timeout: float = 5.0) -> list[dict] | None:
-    """El volcado de salida dentro del espacio de red de `pid`, desde un hilo que entra en él."""
+    """El volcado de salida dentro del espacio de red de `pid`."""
+    return in_netns(pid, lambda: dump_tcp(outbound_only=True), timeout)
+
+
+def in_netns(pid: int, fn, timeout: float = 5.0):
+    """Lo que devuelva `fn()` dentro del espacio de red de `pid`, desde un hilo que entra en él; None si no se pudo."""
     import ctypes
     got: dict = {}
 
@@ -869,7 +888,7 @@ def dump_tcp_in(pid: int, timeout: float = 5.0) -> list[dict] | None:
                     return
             finally:
                 os.close(fd)
-            got["v"] = dump_tcp(outbound_only=True)
+            got["v"] = fn()
         except Exception:  # noqa: BLE001 - un espacio que desaparece a mitad no para el muestreo
             got["v"] = None
     t = threading.Thread(target=worker, name="arx-flow-netns", daemon=True)
@@ -881,11 +900,10 @@ def dump_tcp_in(pid: int, timeout: float = 5.0) -> list[dict] | None:
 def sample(now: float | None = None) -> int:
     """Un muestreo completo (lo llama el hilo de la cobertura de red cada minuto)."""
     socks = dump_tcp(outbound_only=True)   # lo de entrada (los clientes de la web) ni se vuelca
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        for ns, pid in netns_targets().items():
-            for x in dump_tcp_in(pid) or []:
-                x.update(netns=ns, ns_pid=pid)
-                socks = (socks or []) + [x]
+    for ns, pid in spaces(0).items():
+        for x in dump_tcp_in(pid) or []:
+            x.update(netns=ns, ns_pid=pid)
+            socks = (socks or []) + [x]
     quic = []
     try:
         quic = read_quic()

@@ -12280,6 +12280,49 @@ ES = {
     "addresses with no name ({ip})": "direcciones sin nombre ({ip})",
     "{who} sent {gb} GB to {dst} in the last 24 h; its highest day was {top} GB":
         "{who} mandó {gb} GB a {dst} en las últimas 24 h; su día más alto era de {top} GB",
+    "{who} goes back to {dst}:{port} about every {h} h, {n} times in {d} days: {why}":
+        "{who} vuelve a {dst}:{port} cada {h} h más o menos, {n} veces en {d} días: {why}",
+    "something that asks for orders a few times a day looks like this, and so does the check for updates of a program. If it is yours: "
+    "arx accept":
+        "algo que pide órdenes unas veces al día es así, y también la comprobación de actualizaciones de un programa. Si es tuyo: arx "
+        "accept",
+    "a new tunnel: {what}": "un túnel nuevo: {what}",
+    "the tunnel {what} talks to a new machine: {to}": "el túnel {what} habla con una máquina nueva: {to}",
+    "it has not connected yet": "aún no se ha conectado",
+    ", in the container {name}": ", en el contenedor {name}",
+    ", held by {program}": ", abierto por {program}",
+    ", made by {unit}": ", creado por {unit}",
+    "UDP destinations": "destinos por UDP",
+    "{who} has a socket that writes its own packets ({kinds}), opened by {program}":
+        "{who} tiene un socket que escribe sus propios paquetes ({kinds}), abierto por {program}",
+    "what goes out through it is not a connection that can be counted. A sniffer or a hidden channel looks like this, and so does a "
+    "network monitor: if it is yours, arx accept":
+        "lo que sale por él no es una conexión que se pueda contar. Un programa que captura tráfico o un canal oculto se ven así, y también "
+        "un monitor de red: si es tuyo, arx accept",
+    "there is an open socket that writes its own packets ({kinds}) and no process shows it as its own":
+        "hay un socket abierto que escribe sus propios paquetes ({kinds}) y ningún proceso lo enseña como suyo",
+    "{who} has a socket that writes its own packets ({kinds}), and it could not be checked that {program} is the program of its package":
+        "{who} tiene un socket que escribe sus propios paquetes ({kinds}), y no se pudo comprobar que {program} sea el programa de su paquete",
+    "an unknown container": "un contenedor desconocido",
+    "{a} and {b} use the same network address on {net}: {mac}": "{a} y {b} usan la misma dirección de red en {net}: {mac}",
+    "the interface {name}": "la interfaz {name}",
+    "{who} uses {n} network addresses": "{who} usa {n} direcciones de red",
+    "each container has its own: with the address of another it gets what was meant for it, and what it sends looks like the other one's. "
+    "Two copies made by hand, or one that runs others inside, do it too: if it is yours, arx accept":
+        "cada contenedor tiene la suya: con la de otro recibe lo que era para él, y lo que manda parece del otro. También lo hacen dos copias "
+        "hechas a mano, o uno que tiene otros dentro: si es tuyo, arx accept",
+    "a container has one address of its own: check which of them was started or changed last":
+        "un contenedor tiene una dirección propia: mira cuál de ellos arrancó o cambió el último",
+    "few services need one: check what opened it and whether it came with an update":
+        "pocos servicios necesitan uno: mira qué lo abrió y si llegó con una actualización",
+    "the containers of the network {name}": "los contenedores de la red {name}",
+    "the tunnel {name}": "el túnel {name}",
+    "what goes through it has no account behind it, and the machine at the other end decides where it goes. A VPN, a cluster network or a "
+    "site-to-site link looks like this: if it is yours, arx accept":
+        "lo que pasa por él no tiene ninguna cuenta detrás, y adónde va lo decide la máquina del otro extremo. Una VPN, la red de un clúster "
+        "o un enlace entre sedes son así: si es tuyo, arx accept",
+    "a VPN or a link between sites is normal when somebody set it up: check who did and where it goes":
+        "una VPN o un enlace entre sedes es normal si alguien lo montó: mira quién lo hizo y adónde va",
     "{who} sent {gb} GB to {dst} in the last 24 h, where it had never sent that much":
         "{who} mandó {gb} GB a {dst} en las últimas 24 h; nunca le había mandado tanto",
     "a copy of the data leaving slowly looks like this, and so does the first run of a new backup. If it is yours: arx "
