@@ -270,6 +270,9 @@ class RootlessEngineStore(unittest.TestCase):
         vols = [os.path.join(self.graph, "volumes", n, "_data") for n in ("a", "b", "c")]
         for d in vols:
             os.makedirs(d)
+        if os.getuid() == 0:                                                   # como root: el almacén, de la cuenta
+            for d, _dirs, _files in os.walk(self.root):
+                os.chown(d, self.uid, self.uid)
         from arx.modules import secretreads
         with mock.patch.object(secretreads, "_signed", lambda p: "podman"), \
                 mock.patch("pwd.getpwuid", lambda u: SimpleNamespace(pw_dir=self.home, pw_name="ana")):
