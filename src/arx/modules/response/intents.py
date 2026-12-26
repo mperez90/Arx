@@ -13,6 +13,7 @@ from arx import config, obstime, runcmd
 from arx.i18n import tr
 from arx.modules import procsig, vitals
 from arx.modules.response import _base, actuators, blocking, confinement, nft
+from arx.modules import treeops
 
 
 # ── write-ahead (revisión 0.1.2, 03-H8) ──────────────────────────────────────────────────────────────────────────
@@ -120,7 +121,7 @@ def ensure_reserves() -> None:
         except OSError:
             with contextlib.suppress(OSError):
                 if f.exists() and f.stat().st_size < RESERVE_BYTES[kind]:
-                    f.unlink()
+                    treeops.remove(f, missing_ok=False)
 
 
 def _write_excl(d, name: str, raw: bytes, durable: bool) -> bool:
@@ -139,7 +140,7 @@ def _write_excl(d, name: str, raw: bytes, durable: bool) -> bool:
                     config._fsync_dir(d)
             except BaseException:
                 with contextlib.suppress(OSError):
-                    os.unlink(d / name)
+                    treeops.remove(d / name, missing_ok=False)
                 raise
             finally:
                 os.close(fd)
@@ -148,7 +149,7 @@ def _write_excl(d, name: str, raw: bytes, durable: bool) -> bool:
             if attempt or e.errno not in config.UNWRITABLE_ERRNOS:
                 return False
             with contextlib.suppress(OSError):
-                _reserve_path(d).unlink()   # la reserva existe para esto
+                treeops.remove(_reserve_path(d), missing_ok=False)   # la reserva existe para esto
     return False
 
 
@@ -175,7 +176,7 @@ def _drop_intent(token: str) -> None:
         return
     for d in _intent_dirs():
         with contextlib.suppress(OSError):
-            os.unlink(d / f"{token}.json")
+            treeops.remove(d / f'{token}.json', missing_ok=False)
 
 
 def _load_intents() -> list[dict]:

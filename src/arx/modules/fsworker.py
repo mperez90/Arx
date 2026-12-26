@@ -643,27 +643,43 @@ def _note(at: str, m: dict) -> None:
         pass
 
 
-def _read_exact(fd: int, n: int, deadline: float) -> bytes | None:
-    buf = b""
-    while len(buf) < n:
+class _Reply:
+    """Lo que va llegando de un trabajador, leído de una vez: un aviso del núcleo, una lectura, no una por byte."""
+    __slots__ = ("fd", "buf")
+
+    def __init__(self, fd: int):
+        self.fd, self.buf = fd, b""
+
+    def _more(self, deadline: float) -> bool:
         left = deadline - time.monotonic()
-        if left <= 0 or not select.select([fd], [], [], left)[0]:
-            return None
-        chunk = os.read(fd, n - len(buf))
-        if not chunk:
-            return None
-        buf += chunk
-    return buf
+        if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+            return False
+        chunk = os.read(self.fd, 1 << 16)
+        self.buf += chunk
+        return bool(chunk)
 
+    def exact(self, n: int, deadline: float) -> bytes | None:
+        if n > len(self.buf) + (1 << 16):   # una respuesta larga: por trozos, sin copiar lo ya leído en cada uno
+            parts, have = [self.buf], len(self.buf)
+            while have < n:
+                self.buf = b""
+                if not self._more(deadline):
+                    return None
+                parts.append(self.buf)
+                have += len(self.buf)
+            self.buf = b"".join(parts)
+        while len(self.buf) < n:
+            if not self._more(deadline):
+                return None
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
 
-def _line(fd: int, deadline: float) -> bytes | None:
-    line = b""
-    while not line.endswith(b"\n"):
-        c = _read_exact(fd, 1, deadline)
-        if c is None or len(line) > 8192:
-            return None
-        line += c
-    return line[:-1]
+    def line(self, deadline: float) -> bytes | None:
+        while (end := self.buf.find(b"\n")) < 0:
+            if len(self.buf) > 8192 or not self._more(deadline):
+                return None
+        out, self.buf = self.buf[:end], self.buf[end + 1:]
+        return out
 
 
 def _exchange(p, req: dict, deadline: float, step_s: float = DEADLINE_S):
@@ -672,11 +688,11 @@ def _exchange(p, req: dict, deadline: float, step_s: float = DEADLINE_S):
     at, mount = None, None
     hard = time.monotonic() + max(MAX_TOTAL_S, step_s)
     p.stdin.write(json.dumps(req).encode() + b"\n")
-    fd = p.stdout.fileno()
+    r = _Reply(p.stdout.fileno())
     while True:
-        tag = _read_exact(fd, 2, deadline)
+        tag = r.exact(2, deadline)
         if tag in (b"A ", b"M ", b"H "):
-            line = _line(fd, deadline)
+            line = r.line(deadline)
             if line is None:
                 return ("hung", at, mount)
             if tag == b"A ":
@@ -690,15 +706,15 @@ def _exchange(p, req: dict, deadline: float, step_s: float = DEADLINE_S):
             continue
         if tag != b"R ":
             return ("hung", at, mount)
-        hdr = _read_exact(fd, 4, deadline)
-        body = _read_exact(fd, _HDR.unpack(hdr)[0], deadline) if hdr else None
+        hdr = r.exact(4, deadline)
+        body = r.exact(_HDR.unpack(hdr)[0], deadline) if hdr else None
         if body is None:
             return ("hung", at, mount)
         head = json.loads(body)
         n = int(head.get("len") or 0)
         if n > MAX_REPLY:
             return ("hung", None, None)
-        data = _read_exact(fd, n, deadline) if n else b""
+        data = r.exact(n, deadline) if n else b""
         if data is None:
             return ("hung", at, mount)
         return head.get("meta"), data

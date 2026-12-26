@@ -50,6 +50,7 @@ import time
 from arx.i18n import tr
 from arx.modules import fusefence, statsig, vitals, webworkers
 from arx.textio import textlines
+from arx.modules import treeops
 
 CN_IDX_PROC = 1
 PROC_EVENT_FORK = 0x00000001
@@ -72,6 +73,7 @@ AWAIT_MAX = 4096
 SETTLE_NS = 2_000_000  # un exec que ya había terminado al leer su cambio: lo que tarda su aviso en estar en la cola
 OPENING_S = 2.0        # lo que puede pasar entre que se abre un programa y su exec cambia las credenciales
 LOADING_NS = 50_000_000   # lo que puede llevar cargándose un programa que se lee en un procesador
+UNREAD_NS = 5_000_000_000   # lo más que se espera a leer el aviso que dice qué programa se abrió
 AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE = 11, 12, 13, 14, 23
 AUXV_MAX = 1024
 UNSET = 0xFFFFFFFF
@@ -116,6 +118,8 @@ _await: collections.OrderedDict = collections.OrderedDict()
 _plain: dict = {}
 _fcaps: dict = {}              # tgid → (las capacidades que le dejó el exec de un programa que las lleva, hasta cuándo)
 _ended: collections.OrderedDict = collections.OrderedDict()     # tgid → instante del último exec suyo que terminó
+# (tgid, nacimiento) → un cambio cuyo exec terminó, y falta por leer el aviso que dice qué programa se abrió (_read_since)
+_unread: collections.OrderedDict = collections.OrderedDict()
 # tgid → (cuándo se leyó, lo que dejó su exec según los avisos): lo leído al terminar el exec no casaba con ello
 _ahead: collections.OrderedDict = collections.OrderedDict()
 _state: dict = {"since": None, "events": 0, "uid": 0, "gid": 0, "ptrace": 0, "elevations": 0, "stopped": 0,
@@ -176,6 +180,8 @@ def feed(data: bytes, enforce=None, idle_ns: int = 0) -> None:
                 webworkers.saw(_FOR_WEB[what], b, d, ts)
         if _await:
             overdue(enforce, idle_ns or _state["seen_ns"])
+        if _unread:
+            _read_since(enforce)
     except Exception:  # noqa: BLE001 - el hilo del conector no se cae por un aviso raro
         return
 
@@ -319,7 +325,7 @@ def _load_exit() -> dict | None:
     except (OSError, SystemExit):
         return None
     try:
-        os.unlink(path)
+        treeops.remove(path, missing_ok=False)
     except OSError:
         pass
     if not isinstance(d, dict) or not d.get("boot") or d.get("boot") != _boot_id() \
@@ -446,7 +452,7 @@ def _read_loop(sock, enforce, stop=lambda: False) -> None:
     while not stop():
         # con un exec a medias se despierta también sin avisos; tras una pérdida, no espera: hasta vaciar la cola el núcleo no
         # vuelve a avisar de otra (netlink), y al vaciarla se mira /proc otra vez
-        want = 0.0 if _state["behind"] else cnsilence.BEAT_S if not _await else \
+        want = 0.0 if _state["behind"] else cnsilence.BEAT_S if not _await and not _unread else \
             SETTLE_NS / 1e9 if any(w.get("passed") for w in list(_await.values())) else AWAIT_S
         now = time.monotonic_ns()
         try:
@@ -460,7 +466,7 @@ def _read_loop(sock, enforce, stop=lambda: False) -> None:
             if _state["behind"]:
                 _state["behind"] = False
                 lost(enforce, again=True)
-            if _await:
+            if _await or _unread:
                 feed(b"", enforce, idle_ns=now)
             try:
                 new = ear.quiet(sock)
@@ -941,18 +947,62 @@ def _late_fcaps(tgid: int, ts: int, proc: str) -> None:
         _fcaps[tgid] = (0 if (_status(tgid, proc) or {}).get("nonewprivs") else got[0] | _file_caps(tgid, proc), 0)
 
 
+def _over(pid: int, birth: int, proc: str) -> bool:
+    """¿Terminó ese proceso, con todos sus hilos? Ya no está, su pid es de otro, o solo falta que su padre lo recoja."""
+    try:
+        fields = _read(f"{proc}/{pid}/stat").rsplit(")", 1)[1].split()
+        if int(fields[19]) != birth:
+            return True
+        return fields[0] in ("Z", "X") and len(os.listdir(f"{proc}/{pid}/task")) <= 1
+    except (IndexError, ValueError, OSError):
+        return True
+
+
+def _gone(tgid: int, birth: int, exe: str, want_gid: int | None, proc: str) -> tuple[str, str, os.stat_result] | None:
+    """Un programa que da poderes puede durar menos (`exim4 -q`, `sudo -V`) que lo que tarda este hilo en tener su turno:
+    termina entre leer cuál corría y compararlo, y ya no queda con qué comparar ni a quién parar. Vale lo que da el fichero
+    de esa ruta, con lo mismo que se le pide al de uno vivo, y que su exec terminara tras el cambio: ese aviso está ya en la
+    cola (_ended_its_own). (ruta, lo que da, su fichero), o None si sigue vivo o esa ruta no da nada."""
+    if _exe_stat(tgid, proc) is not None or not _over(tgid, birth, proc):
+        return None
+    here = fusefence.safe_stat(exe)
+    given = _gives(here, want_gid)
+    if given and exe in _state["known_suid"]:
+        given = "learned"
+    elif given and not exe.startswith(SYSTEM_DIRS):
+        fd = fusefence.safe_open(exe, getattr(os, "O_PATH", os.O_RDONLY))
+        try:
+            here_too = fd is not None and suid_applies_fd(fd) and _local_system_fs(tgid, exe, proc)
+        finally:
+            if fd is not None:
+                os.close(fd)
+        given = given + "-unverified" if here_too else None
+    if not given:
+        return None
+    _queue_verify(exe)
+    return exe, given, here
+
+
 def _gave(tgid: int, birth: int, want_gid: int | None, proc: str, ts: int) -> tuple[str, str, os.stat_result | None] | None:
     """Un programa que da poderes puede poner la orden en su lugar, en su mismo proceso (doas, pkexec, newgrp,
     snap-confine), antes de que se lea el aviso del cambio (`ts`): (ruta, lo que da, su fichero) del primero que ejecutó
     después de terminar su exec anterior, si ya corre otra cosa, aunque sea otro que también los da (`doas su -`). Uno de
-    antes no vale: el cambio llegó con ese exec ya terminado. («», «unseen», None): pudo haber uno, y falta su aviso."""
-    from arx.modules import execfanwatch, privcontent
+    antes no vale: el cambio llegó con ese exec ya terminado. («», «unseen», None): pudo haber uno, y falta su aviso;
+    («», «unread», None): su aviso puede estar aún sin leer."""
+    from arx.modules import privcontent
     (runs, read), run = privcontent.gave(tgid, birth), _exe_stat(tgid, proc)
-    if run is None:
+    if run is None and not _over(tgid, birth, proc):
         return None
+    return _given_by(runs, run, _ended.get(tgid, 0), want_gid) or \
+        (("", "unread", None) if not read else ("", "unseen", None) if _may_miss(ts) else None)
+
+
+def _given_by(runs: list[dict], run, after: int, want_gid: int | None) -> tuple[str, str, os.stat_result] | None:
+    """El primero de esos programas que da poderes, abierto después de `after`, si no es lo que corre ahora (`run`; None:
+    ya terminó)."""
     for r in runs:
-        if r["ns"] <= _ended.get(tgid, 0) or \
-                (r["then"] is None and (run.st_dev, run.st_ino) == (r["st"].st_dev, r["st"].st_ino)):
+        if r["ns"] <= after or run is not None and \
+                r["then"] is None and (run.st_dev, run.st_ino) == (r["st"].st_dev, r["st"].st_ino):
             continue
         given = _gives(r["st"], want_gid)
         if given and r["path"] in _state["known_suid"]:
@@ -962,10 +1012,14 @@ def _gave(tgid: int, birth: int, want_gid: int | None, proc: str, ts: int) -> tu
         if given:
             _queue_verify(r["path"])
             return r["path"], given, r["st"]
-    if not read or execfanwatch.missed(ts / 1e9 - OPENING_S, {
-            *SYSTEM_DIRS, *(os.path.dirname(p).rstrip("/") + "/" for p in _state["known_suid"])}):
-        return "", "unseen", None
     return None
+
+
+def _may_miss(ts: int) -> bool:
+    """¿Puede faltar el aviso de que se ejecutó, hacia `ts`, un programa que da poderes?"""
+    from arx.modules import execfanwatch
+    return execfanwatch.missed(ts / 1e9 - OPENING_S, {
+        *SYSTEM_DIRS, *(os.path.dirname(p).rstrip("/") + "/" for p in _state["known_suid"])})
 
 
 _verified: dict = {}
@@ -1354,8 +1408,14 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
     origin = _origin_uid(tgid, prev if what == "uid" else _creds.get(tgid), pstat)
     want = gid if what == "gid" else None
     _late_fcaps(tgid, ts, proc)
-    reason = program_reason(tgid, exe, want) or _ran_reason(tgid, birth, exe, want, proc)
-    before = _gave(tgid, birth, want, proc, ts) if not reason and ids is not None and _exec_shape(ids, tid, tgid, want) else None
+    shape = ids is not None and _exec_shape(ids, tid, tgid, want)
+    reason = program_reason(tgid, exe, want)
+    before = _gone(tgid, birth, exe, want, proc) if not reason and (shape or ids is None) else None
+    if before and not shape:
+        reason, before = before[1], None         # se perdieron avisos: no hay orden que mirar, como con uno vivo
+    if not reason and not before:
+        reason = _ran_reason(tgid, birth, exe, want, proc)
+        before = _gave(tgid, birth, want, proc, ts) if not reason and shape else None
     runs, read = exe, _now_ns()
     if before:
         exe, reason, _file = before[0] or exe, *before[1:]
@@ -1500,6 +1560,9 @@ def on_exit(tgid: int, enforce=None) -> None:
 def _its_exec(w: dict, enforce=None) -> dict | None:
     """El cambio era del exec de ese programa: queda apuntada la razón."""
     tgid, exe, origin = w["tgid"], w["exe"], w["origin"]
+    if w["why"] == "unread":
+        _remember(_unread, (tgid, w["birth"]), w, AWAIT_MAX)
+        return None                    # cuando se lea (_read_since)
     if w["why"] == "unseen":
         return _unseen(w)
     if w["what"] == "uid" and os.path.basename(exe) in _SUDO and _sudo_chroot(_argv(tgid)):
@@ -1519,6 +1582,25 @@ def _not_in_an_exec(tgid: int, enforce=None) -> dict | None:
     if w["lost"] and (w["passed"] or _raised(tgid, w["gid"], _state["proc"]) is not False):
         return _its_exec(w, enforce)
     return _not_its_exec(w, enforce)
+
+
+def _read_since(enforce=None) -> None:
+    """Los cambios a los que les faltaba por leer el aviso de qué programa se abrió. Ya leído, dice cuál era; que no hubo
+    ninguno (una escalada), o que pudo perderse (_unseen), como si no se lee en UNREAD_NS."""
+    from arx.modules import privcontent
+    for key, w in list(_unread.items()):
+        runs, read = privcontent.gave(*key, 0, since=w["read"] / 1e9)
+        got = _given_by(runs, None, w["before"], w["gid"])
+        if got is None and not read and _now_ns() < w["read"] + UNREAD_NS:
+            continue
+        _unread.pop(key, None)
+        if got is not None:
+            w["exe"], w["why"], _file = got
+            _its_exec(w, enforce)
+        elif read and not _may_miss(w["ts"]):
+            _not_its_exec(w, enforce)
+        else:
+            _unseen(w)
 
 
 def _unseen(w: dict) -> dict | None:
@@ -2227,7 +2309,7 @@ def reset() -> None:
     """Para las pruebas: todo a cero."""
     with _lock:
         for c in (_creds, _gcreds, _why, _reported, _marked, _inherited, _admin_scopes, _sudo_root, _sudo_cmd, _await,
-                  _plain, _fcaps, _ended, _ahead):
+                  _plain, _fcaps, _ended, _ahead, _unread):
             c.clear()
         _pending.clear()
         _verify.clear()

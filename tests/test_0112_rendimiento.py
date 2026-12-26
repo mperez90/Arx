@@ -591,14 +591,18 @@ class CapsArxInstallsAndCapsAbove(StateDir):
         unit_props = {"MemoryHigh": "402653184", "MemoryMax": "536870912", "MemorySwapMax": str((1 << 64) - 1),
                       "TasksMax": "256"}
 
-        def get_all(s, serial, path, iface, deadline):   # como systemd: lo de recursos, en la interfaz de su tipo
+        def answer(path, iface):   # como systemd: lo de recursos, en la interfaz de su tipo
             kind = "Slice" if path.endswith("_2eslice") else "Service"
             if iface == "org.freedesktop.systemd1.Unit":
                 return {"Id": "x", "ActiveState": "active"}
             if iface == f"org.freedesktop.systemd1.{kind}":
                 return dict(slice_props if kind == "Slice" else unit_props)
-            raise sdbus.Refused("org.freedesktop.DBus.Error.UnknownInterface")
-        with mock.patch.object(sdbus, "_get_all", get_all), \
+            return sdbus.Refused("org.freedesktop.DBus.Error.UnknownInterface")
+
+        def fetch(s, nxt, deadline, wants):
+            got = [(answer(path, iface), names) for path, iface, names in wants]
+            return [g if isinstance(g, sdbus.Refused) else {n: g[n] for n in names if n in g} for g, names in got]
+        with mock.patch.object(sdbus, "_fetch", fetch), mock.patch.dict(sdbus._where, clear=True), \
                 mock.patch.object(sdbus, "_session", lambda path, deadline: contextlib.nullcontext((None, lambda: 1))):
             self.assertEqual(vitals._unit_caps("system.slice"), {"high": 60 * MB, "max": None, "swap_max": None,
                                                                  "pids_max": 4915})

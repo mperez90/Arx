@@ -478,10 +478,11 @@ class OnRpm(_Base):
     (rpmtrust), y las llaves que dnf importa en el primer sello quedan por mirar en medio."""
 
     def rpm(self, files, imported=()):
-        from arx.modules import repokeys, rpmtrust
+        from arx.modules import pkgscripts, repokeys, rpmtrust
         return [mock.patch.object(pkgseal, "_backend", lambda: "rpm"),
                 mock.patch.object(pkgseal, "STATUS", os.path.join(self.r.d, "no-dpkg-status")),
                 mock.patch.object(rpmtrust, "repo_key_files", files),
+                mock.patch.object(pkgscripts, "rpm_sweep", lambda *a, **k: None),   # la base de rpm del equipo no cuenta
                 mock.patch.object(rpmtrust, "unsigned_repos", lambda: []),
                 mock.patch.object(repokeys, "imported", lambda run=None: list(imported))]
 

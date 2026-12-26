@@ -24,6 +24,8 @@ fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
 step() { printf '\n▸ %s\n' "$1"; }
 arx() { python3 -m arx.cli "$@"; }
+# el testigo es otra máquina: su servidor corre en su propio cgroup, nunca en el del guardián
+apart() { if systemctl show-environment >/dev/null 2>&1; then exec systemd-run --scope --quiet --slice=user.slice "$@"; else exec "$@"; fi; }
 witness() { ARX_WITNESS_DIR="$W/witness" ARX_STATE_DIR="$W/wstate" ARX_CONFIG_DIR="$W/wcfg" python3 -m arx.cli "$@"; }
 py() { python3 -c "$1"; }
 events_have() { grep -q -- "$1" "$W/witness/events.jsonl" 2>/dev/null; }
@@ -55,7 +57,8 @@ config.write_json(config.config_dir() / 'config.json', {'auth_word': config.hash
                   'witness': {'interval_s': 15}})"
 arx learn >/dev/null; arx learn >/dev/null; arx learn --seal >/dev/null
 check "base sellada" py "from arx.modules import baseline; import sys; sys.exit(0 if baseline.load()['meta']['sealed'] else 1)"
-ARX_WITNESS_MIN_SILENT_S=20 ARX_WITNESS_MONITOR_S=2 witness witness serve --listen "127.0.0.1:$PORT" > "$W/witness.log" 2>&1 &
+( export ARX_WITNESS_MIN_SILENT_S=20 ARX_WITNESS_MONITOR_S=2 ARX_WITNESS_DIR="$W/witness" ARX_STATE_DIR="$W/wstate" \
+    ARX_CONFIG_DIR="$W/wcfg"; apart python3 -m arx.cli witness serve --listen "127.0.0.1:$PORT" ) > "$W/witness.log" 2>&1 &
 WS=$!
 check "el testigo arranca con su certificado" wait_for 30 grep -q "certificate pin" "$W/witness.log"
 PIN=$(sed -n 's/.*certificate pin \([0-9a-f]\{64\}\).*/\1/p' "$W/witness.log" | head -1)

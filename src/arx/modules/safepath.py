@@ -33,6 +33,7 @@ import re
 import stat
 import struct
 import sys
+from arx import textio
 
 MAX_LINKS = 40
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -226,15 +227,43 @@ def put(path: str, data, mode: int, owner: tuple[int, int] | None = None, label:
     error del disco), con el fichero de antes entero en su sitio, y no da por puesto lo que no llegó al disco con su nombre
     (`config.NotDurable`: el fichero ya es el nuevo).
     Devuelve si quedó con su etiqueta."""
+    try:
+        return _put(path, data, mode, owner, label)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    return _put(path, data, mode, owner, label, beside=True)   # el sitio de los temporales está en otro montaje
+
+
+def _temp_place(path: str) -> int | None:
+    """El directorio donde nace el temporal de `path`, abierto, si no es el suyo: en un árbol de Arx, su .arx-tmp (de ahí
+    solo sale por el rename); el de un drop-in de una unidad de Arx, el directorio de las unidades."""
+    from arx.modules import treeops
+    try:
+        tdir = treeops.tmp_dir(path)
+        if tdir is not None:
+            return os.open(tdir, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        if treeops.unit_path(path) and not treeops.unit_dir(os.path.dirname(path)):
+            return _parent_for(os.path.dirname(os.path.abspath(path)))[0]
+    except OSError:
+        pass
+    return None
+
+
+def _put(path: str, data, mode: int, owner, label, beside: bool = False) -> bool:
     import secrets
 
     from arx import config
     config.write_check(path)
     dfd, name = _parent_for(path)
     tmp = f".arx-restore-{secrets.token_hex(8)}"  # corto: el nombre original puede llenar los 255 bytes
+    from arx.modules import treeops
+    place = None if beside else _temp_place(path)
+    tdfd = dfd if place is None else place
+    unit = treeops.unit_path(path)
     try:
         config.write_check(path, dfd)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | NOFOLLOW, 0o600, dir_fd=dfd)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | NOFOLLOW, 0o600, dir_fd=tdfd)
         placed = False
         try:
             data, label_ok = data.encode("utf-8") if isinstance(data, str) else data, True
@@ -250,7 +279,13 @@ def put(path: str, data, mode: int, owner: tuple[int, int] | None = None, label:
                     raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)  # un directorio en su sitio: no se toca
             except FileNotFoundError:
                 pass
-            os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            if unit:   # el gate lee el temporal ya cerrado: nadie puede tenerlo abierto para escribir
+                os.close(fd)
+                fd = -1
+                parent = os.path.dirname(os.path.abspath(path))
+                where = parent if tdfd == dfd else os.path.dirname(parent)
+                treeops.before_replace(path, os.path.join(where, tmp), data)
+            os.rename(tmp, name, src_dir_fd=tdfd, dst_dir_fd=dfd)
             placed = True
             try:
                 config.sync_dirfd(dfd)
@@ -260,15 +295,18 @@ def put(path: str, data, mode: int, owner: tuple[int, int] | None = None, label:
             config._note_written(path)
             return label_ok
         finally:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
             if not placed:
                 try:
-                    os.unlink(tmp, dir_fd=dfd)
+                    os.unlink(tmp, dir_fd=tdfd)
                 except OSError:
                     pass
     except OSError as e:
         raise config.about(e, path)
     finally:
+        if tdfd != dfd:
+            os.close(tdfd)
         os.close(dfd)
 
 
@@ -386,14 +424,16 @@ def _openat2_call():
         libc = ctypes.CDLL(None, use_errno=True)
         syscall = libc.syscall
         syscall.restype = ctypes.c_long
+        number, size, hows = ctypes.c_long(nr), ctypes.c_size_t(ctypes.sizeof(OpenHow)), {}
     except (OSError, AttributeError, ImportError) as e:
         _openat2["why"] = f"no syscall(): {e}"
         return None
 
     def call(dirfd: int, rel: bytes, flags: int, resolve: int) -> int:
-        how = OpenHow(flags, 0, resolve)
-        r = syscall(ctypes.c_long(nr), ctypes.c_int(dirfd), ctypes.c_char_p(rel), ctypes.byref(how),
-                    ctypes.c_size_t(ctypes.sizeof(how)))
+        how = hows.get((flags, resolve))
+        if how is None:   # unas pocas combinaciones, y el núcleo solo las lee: se hacen una vez
+            how = hows[(flags, resolve)] = OpenHow(flags, 0, resolve)
+        r = syscall(number, ctypes.c_int(dirfd), ctypes.c_char_p(rel), ctypes.byref(how), size)
         if r < 0:
             err = ctypes.get_errno()
             raise OSError(err, os.strerror(err))
@@ -401,6 +441,11 @@ def _openat2_call():
 
     _openat2["call"] = call
     return call
+
+
+def no_openat2(e: OSError) -> None:
+    """Aquí el núcleo no tiene openat2 (o se la niegan): no se vuelve a pedir."""
+    _openat2["call"], _openat2["why"] = None, f"openat2 failed: {os.strerror(e.errno)}"
 
 
 def _path_fd(dirfd: int, rel: str, beneath: bool):
@@ -415,7 +460,7 @@ def _path_fd(dirfd: int, rel: str, beneath: bool):
         return call(dirfd, os.fsencode(rel), O_PATH | NOFOLLOW | CLOEXEC, resolve)
     except OSError as e:
         if e.errno in (errno.ENOSYS, errno.EPERM, errno.EINVAL, errno.E2BIG):
-            _openat2["call"], _openat2["why"] = None, f"openat2 failed: {os.strerror(e.errno)}"
+            no_openat2(e)
             return _WALK
         if e.errno == errno.ELOOP and not beneath:
             return _WALK   # un enlace en medio: el recorrido decide si es de los de root que se siguen
@@ -428,14 +473,7 @@ _shm_mnt: list = []
 
 
 def _mnt_id(fd: int) -> int | None:
-    try:
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
-            for line in f:
-                if line.startswith("mnt_id:"):
-                    return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
-    return None
+    return textio.mnt_id(f"/proc/self/fdinfo/{fd}")
 
 
 def _is_memfd(fd: int) -> bool:
@@ -699,7 +737,7 @@ def _reopen_checked(pfd: int, expect: tuple[int, int] | None = None,
         # programa que el núcleo negó) vive en el montaje interno de shmem, que no sale en ninguna tabla de montajes y
         # fusefence lo daría por sospechoso; su ruta es «/memfd:…», que ningún FUSE de un usuario puede tener (un punto de
         # montaje en / es de root)
-        if not _is_memfd(pfd) and _fd_fuse_risky(pfd, pid):
+        if _fd_fuse_risky(pfd, pid) and not _is_memfd(pfd):
             return None
         pst = os.fstat(pfd)
         if not stat.S_ISREG(pst.st_mode) or virtual_fd(pfd) \

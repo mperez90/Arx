@@ -222,6 +222,17 @@ class Chain(Isolated):
         self.assertFalse(r["ok"])
         self.assertTrue(any("SHA-256" in p for p in r["problems"]), r["problems"])
 
+    def test_a_day_that_cannot_be_closed_now_goes_on_in_the_same_file(self):
+        actionlog.append([self.act()], now=T0)
+        before = actionlog.live_path().stat().st_ino
+        with mock.patch.object(actionlog, "ROTATE_BYTES", 1), \
+                mock.patch.object(actionlog.os, "rename", side_effect=PermissionError(1, "EPERM")):
+            actionlog.append([self.act(command="w")], now=T0 + 1)
+        self.assertEqual(actionlog.live_path().stat().st_ino, before)
+        self.assertEqual(actionlog.load_chain().get("segs") or [], [])
+        self.assertEqual(len(self.lines()), 3)
+        self.assertTrue(actionlog.verify()["ok"])
+
     def test_the_size_rotates_too(self):
         with mock.patch.object(actionlog, "ROTATE_BYTES", 2000):
             for i in range(8):

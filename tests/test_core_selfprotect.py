@@ -852,10 +852,10 @@ class HostileHostDataTests(unittest.TestCase):
                 raise RuntimeError("boom")
             return real(f, **kw)
         from arx.modules import baseline, canaries, pressure, sensors
-        # ni el PSI del host ni sus programas de red entran: en un runner de GitHub el de disco pasa a menudo del 30 %, y algunos
-        # llevan dos programas en su interfaz
+        # ni la carga del host (su PSI y las cuentas de eventos perdidos, que son de todo el proceso) ni sus programas de red
+        # entran: en un runner de GitHub el PSI de disco pasa a menudo del 30 %, y algunos llevan dos programas en su interfaz
         with mock.patch.object(self.r, "ensure_nft_tracking", lambda: False), \
-             mock.patch.object(pressure, "psi", lambda: None), \
+             mock.patch.object(pressure, "check", lambda *a, **k: []), \
              mock.patch("arx.modules.nethooks.findings", lambda *a: []), \
              mock.patch.object(baseline, "snapshot", lambda: {}), \
              mock.patch.object(baseline, "compare", lambda b, s: [good, bad]), \
@@ -865,7 +865,7 @@ class HostileHostDataTests(unittest.TestCase):
              mock.patch.object(self.g, "_detectors_010", lambda base, snap, sets: []), \
              mock.patch.object(self.r, "handle", handle):
             findings, outcomes = self.g.sweep({}, cfg={})
-        self.assertEqual(len(outcomes), 2)
+        self.assertEqual(len(outcomes), 2, findings)
         self.assertIn("error al procesar", outcomes[0]["status"])  # high primero
         self.assertIn("observado", outcomes[1]["status"])
 

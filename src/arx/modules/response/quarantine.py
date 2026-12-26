@@ -19,6 +19,7 @@ from arx.modules import procsig
 from arx.redact import printable
 from arx.modules.response import _base, actuators, confinement, policy, vault
 from arx.statelock import serialized
+from arx.modules import treeops
 
 
 _ZEROS = bytes(1 << 20)
@@ -352,7 +353,7 @@ def _make_room(need: int, quota: int, bfp: str | None = None) -> int:
         if vault.vault_usage(fresh=True) + need <= quota:
             break
         try:
-            os.unlink(q)
+            treeops.remove(q, missing_ok=False)
         except OSError:
             continue
         manifest[q] = {**manifest[q], "hash_only": True, "rotated": _base._iso(_base._now()),
@@ -407,11 +408,11 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
             config._fsync_dir(q.parent)
         except _TooBig:
             os.close(out)
-            os.unlink(q)
+            treeops.remove(q, missing_ok=False)
             why = tr("larger than the per-file limit of the vault ({n} MiB)", n=cap >> 20)
         except OSError:
             os.close(out)
-            os.unlink(q)
+            treeops.remove(q, missing_ok=False)
             raise
     if why is not None:
         if remove:   # 0.1.2 · límites (L4-6): lo que no cabe se MUEVE sin copiar (mismo montaje), antes que dejarlo
@@ -425,7 +426,7 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
     if same:   # el mismo contenido ya está: un enlace duro en vez de otra copia (cada entrada sigue con su id)
         os.close(out)
         try:
-            os.unlink(q)
+            treeops.remove(q, missing_ok=False)
             os.link(same, q)
             meta["dedup"] = os.path.basename(same)
         except OSError:
@@ -982,7 +983,7 @@ def forget_quarantined(qid: str) -> str | None:
             return None
         meta = manifest.pop(q)
         try:
-            os.unlink(str(meta.get("moved_to") or q) if meta.get("moved") else q)   # L4-6: donde se movió
+            treeops.remove(str(meta.get('moved_to') or q) if meta.get('moved') else q, missing_ok=False)   # L4-6: donde se movió
         except OSError:
             pass
         config.write_json(vault._vault_manifest_path(), manifest)
@@ -1048,7 +1049,7 @@ def restore_quarantined(qid: str) -> str | None:
                     # www-data. Vuelve con su dueño y su etiqueta de entonces (W9)
                     safepath.create(dest, src, mode, owner=vault._restore_owner(dest, meta),
                                     label=vault._restore_label(dest, meta, mode), caps=_caps_bytes(meta))
-                os.unlink(q)   # solo cuando lo devuelto ya está entero en el disco
+                treeops.remove(q, missing_ok=False)   # solo cuando lo devuelto ya está entero en el disco
             except OSError as e:
                 return _not_restored(dest, e)
         del manifest[q]
@@ -1139,7 +1140,7 @@ def _drop_empty_quarantine(src: str) -> None:
     d = os.path.dirname(src)
     if os.path.basename(d) == QUARANTINE_DIR:
         with contextlib.suppress(OSError):
-            os.rmdir(d)
+            treeops.rmdir(d)
 
 
 def _unneutralize(dest: str, meta: dict) -> str | None:

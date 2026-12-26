@@ -248,7 +248,7 @@ class TheSlicesDropIns(unittest.TestCase):
                 mock.patch.object(selfprotect, "_identity_units", lambda: (GATE,)), \
                 mock.patch.object(selfprotect, "_dropin_dirs",
                                   lambda unit: [os.path.join(d, f"{unit}.d")]), \
-                mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None: swept.append(unit) or ([], [])), \
+                mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None, **kw: swept.append(unit) or ([], [])), \
                 mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: []), \
                 mock.patch.object(selfprotect, "_keep_unit_files", lambda: ([], [])), \
                 mock.patch.object(selfprotect, "_daemon_reload", lambda: True), \

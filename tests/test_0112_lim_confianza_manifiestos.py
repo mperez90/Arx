@@ -11,12 +11,14 @@ os.environ["ARX_LANG"] = "es"
 import gzip  # noqa: E402
 import hashlib  # noqa: E402
 import io  # noqa: E402
+import json  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tarfile  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
@@ -340,6 +342,75 @@ class AptChain(unittest.TestCase):
         self.assertIn("pkg_replaced_unsigned", self.r.kinds())
         item = next(f["item"] for f in pkgseal.findings(known=()) if f["kind"] == "pkg_replaced_unsigned")
         self.assertEqual(pkgseal.findings(known={item}), [])   # arx accept lo calla
+
+    def _with_pending_upgrade(self):
+        """dpkg estaba al sellar en una versión que el índice de hoy ya no lista (sirve la siguiente)."""
+        new = make_deb("dpkg", "1.22-2", "amd64", {"usr/bin/dpkg": b"dpkg 2\n"})
+        self.r.publish(new, "dpkg", "1.22-2", "amd64")
+        self.r.install(make_deb("dpkg", "1.22-1", "amd64", {"usr/bin/dpkg": b"dpkg 1\n"}), "dpkg", "1.22-1", "amd64")
+        self.r.update()
+        self.assertEqual(pkgseal.origin("dpkg"), "local")
+        return new
+
+    def test_pending_upgrade_from_before_the_seal_counts_as_served(self):
+        new = self._with_pending_upgrade()
+        self.assertTrue(pkgseal.from_the_start("dpkg"))
+        self.assertTrue(provenance.signed_origin("dpkg", installed_only=True)[0])
+        self.r.update()   # otra pasada no lo olvida
+        self.assertTrue(provenance.signed_origin("dpkg", installed_only=True)[0])
+        self.r.install(new, "dpkg", "1.22-2", "amd64")
+        self.r.update()
+        self.assertEqual(pkgseal.origin("dpkg"), "signed")
+
+    def test_version_not_served_installed_after_the_seal_does_not_count(self):
+        self._with_pending_upgrade()
+        self.r.install(make_deb("dpkg", "1.22-9", "amd64", {"usr/bin/dpkg": b"mine\n"}), "dpkg", "1.22-9", "amd64")
+        self.assertFalse(pkgseal.from_the_start("dpkg"))   # antes de la pasada
+        self.r.update()
+        self.assertFalse(provenance.signed_origin("dpkg", installed_only=True)[0])
+        # volver a la versión de antes tampoco: ese registro ya no es el del primer sello
+        self.r.install(make_deb("dpkg", "1.22-1", "amd64", {"usr/bin/dpkg": b"dpkg 1\n"}), "dpkg", "1.22-1", "amd64")
+        self.r.update()
+        self.assertFalse(provenance.signed_origin("dpkg", installed_only=True)[0])
+
+    def test_package_new_since_the_seal_does_not_count(self):
+        self.r.update()
+        self.r.publish(make_deb("passwd", "4.13-2", "amd64", {"usr/sbin/useradd": b"2\n"}), "passwd", "4.13-2", "amd64")
+        self.r.install(make_deb("passwd", "4.13-1", "amd64", {"usr/sbin/useradd": b"1\n"}), "passwd", "4.13-1", "amd64")
+        self.r.update()
+        self.assertFalse(pkgseal.from_the_start("passwd"))
+        self.assertFalse(provenance.signed_origin("passwd", installed_only=True)[0])
+
+    def test_same_version_with_another_manifest_does_not_count(self):
+        self._with_pending_upgrade()
+        self.r.install(make_deb("dpkg", "1.22-1", "amd64", {"usr/bin/dpkg": b"other\n"}), "dpkg", "1.22-1", "amd64")
+        self.assertFalse(pkgseal.from_the_start("dpkg"))   # antes de la pasada
+        self.r.update()
+        self.assertFalse(provenance.signed_origin("dpkg", installed_only=True)[0])
+
+    def test_a_seal_without_the_mark_gets_it_only_for_the_first_ones(self):
+        pkgs = {f"p{i}:amd64": {"ver": "1", "lvl": "tofu", "at": 100} for i in range(pkgseal.FIRST_SEAL_MIN)}
+        self.assertEqual(pkgseal._first_sealed(pkgs), 100)
+        pkgs.pop("p0:amd64")
+        self.assertIsNone(pkgseal._first_sealed(pkgs))       # pocos con esa hora: no se sabe cuál fue el primero
+        self.assertIsNone(pkgseal._first_sealed({}))
+        self._with_pending_upgrade()
+
+        def without_mark(**extra):
+            store = pkgseal.load()
+            for r in store["pkgs"].values():
+                r.pop("first", None)
+            store["pkgs"]["dpkg:amd64"].update(extra)
+            return store
+        for extra, want in (({}, True), ({"at": 1}, False), ({"txn": True}, False), ({"prev": "1.22-0"}, False)):
+            store = without_mark(**extra)
+            at = store["pkgs"]["openssh-server:amd64"]["at"] if "at" in extra else store["pkgs"]["dpkg:amd64"]["at"]
+            with mock.patch.object(pkgseal, "load", lambda s=store: s), \
+                    mock.patch.object(pkgseal, "bound", lambda s: "ok"), \
+                    mock.patch.object(pkgseal, "_first_sealed", lambda p, at=at: at):
+                pkgseal.update(record=[].append, download=False)
+            with open(os.path.join(self.r.d, "state", "pkgseal.json")) as f:
+                self.assertEqual(bool(json.load(f)["pkgs"]["dpkg:amd64"].get("first")), want, extra)
 
     def test_index_signed_by_unpinned_key_is_not_trusted(self):
         self.r.update()

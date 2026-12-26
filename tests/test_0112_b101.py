@@ -568,7 +568,7 @@ class TheUnlockLine(unittest.TestCase):
         with mock.patch.object(accounts, "authorize_creds", lambda *a, **k: types.SimpleNamespace(gate={})), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"ok": True, "session": session}), \
                 mock.patch.object(selfprotect, "gate_without_accounts", lambda: False), \
-                mock.patch.object(selfprotect, "remove_dropin", lambda: None), \
+                mock.patch.object(selfprotect, "remove_dropin", lambda: True), \
                 mock.patch.object(selfprotect, "gate_tainted", lambda: False), \
                 mock.patch.object(selfprotect.config, "load_config", lambda: {}), \
                 contextlib.redirect_stdout(out):

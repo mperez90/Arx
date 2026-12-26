@@ -57,7 +57,7 @@ run the installer once: dnf alone may not move to the new key (on Fedora it skip
 the installer switches that file to the local key file ([manual, 3.2](docs/manual.md#32-signed-repository)).
 
 When you trust what it reports, let it act on anomalies too: `sudo arx service install --enforce`. To try it with
-nothing automatic at all, set `"observe_only": true` in its configuration. On other distros, download `arx.pyz` from
+nothing automatic at all, run `sudo arx config set observe_only true`. On other distros, download `arx.pyz` from
 [Releases](https://github.com/mperez90/Arx/releases) and run it with Python 3.10 or newer.
 Each release carries a signed `SHA256SUMS` (`SHA256SUMS.asc`) and signed build provenance:
 `gh attestation verify install.sh -R mperez90/Arx`.

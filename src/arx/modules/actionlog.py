@@ -58,7 +58,7 @@ from pathlib import Path
 
 from arx import config, memo, obstime, statefile
 from arx.i18n import N_, tr
-from arx.modules import logchain, vitals
+from arx.modules import logchain, treeops, vitals
 
 FIELD = logchain.FIELD
 LIVE = "actions.jsonl"
@@ -454,7 +454,7 @@ def _file_sha(path: Path) -> tuple[str, int] | None:
 
 def _rotation_due(st: dict, size: int, now: float) -> bool:
     live = st.get("live") or {}
-    if not size or not live:
+    if not size or not live or not treeops.may_tidy():   # an order closes no day: the guardian does, in its next round
         return False
     return size >= ROTATE_BYTES or _day(float(live.get("t0") or now)) != _day(now)
 
@@ -469,7 +469,11 @@ def _rotate(st: dict, now: float) -> dict | None:
     got = _file_sha(src)
     if got is None:
         return None
-    os.rename(src, dst)
+    try:
+        os.rename(src, dst)
+    except PermissionError as e:      # an order on its own closes no day: the guardian does, in its next round
+        vitals.counted("actionlog._rotate", e)
+        return None
     seg = {"name": name, "first": live.get("first"), "last": st["seq"], "t0": live.get("t0"), "t1": live.get("t1"),
            "bytes": got[1], "sha256": got[0], "head": st["head"], "o": obstime.mark()}
     st.setdefault("segs", []).append(seg)
@@ -489,6 +493,8 @@ def append(entries: list[dict], now: float | None = None) -> list[dict]:
         st, k = load_chain(), _key()
         lines: list[bytes] = []
         if not st.get("id") or k is None:
+            if not treeops.may_tidy() and live_path().exists() and live_path().stat().st_size:
+                return []   # what is there is set aside, and the new chain started, by the guardian: never by an order
             prior = st if st.get("id") else None
             known = last_known_chain()   # what the incident log (and the witness) says existed: not the state file
             st, k = _genesis(now)
@@ -1064,8 +1070,7 @@ def vault_gc(keep: set, horizon: float) -> int:
             continue
         try:
             if e.stat().st_mtime < horizon:
-                os.unlink(e.path)
-                n += 1
+                n += bool(treeops.remove(e.path))
         except OSError:
             continue
     _vault_size[0] = None
@@ -2983,24 +2988,27 @@ def remove(segs: list[dict], how: str, to: str | None = None, by: str = "root", 
             if got is not None and got[0] != s.get("sha256"):
                 info["changed"] = got[0]
             try:
-                path.unlink()
+                treeops.remove(path, missing_ok=False)
             except FileNotFoundError:
                 info["missing"] = True
             gone.append(info)
         st["segs"] = keep
         st["removed"] = ((st.get("removed") or []) + gone)[-REMOVED_KEEP:]
         config.write_json(_chain_path(), st)
-        if gone:
-            append([{"kind": "actions_removed", "when": when(now), "how": how, "by": by, **sizes,
+        lined = True
+        if gone:   # [] con algo que escribir: la cadena o su llave no se pudieron leer (append); queda en el incidente
+            lined = append([{"kind": "actions_removed", "when": when(now), "how": how, "by": by, **sizes,
                      **({"checked": checked} if how != "size_cap" else {}),
-                     **({"to": to} if to else {}), "segments": gone}], now)
+                     **({"to": to} if to else {}), "segments": gone}], now) != []
     if gone:
         unchecked = how != "size_cap" and not checked
         _rec({"kind": "actions_removed", "sev": "high" if unchecked else "med" if how == "size_cap" else "info",
               "chain": st.get("id"),
               "fp_key": "actions_removed|" + ",".join(sorted(g["name"] for g in gone))[:300],
               "detail": tr("account action log: {n} day(s) removed ({how})", n=len(gone), how=how) +
-              ("; " + tr("without an authorization of an Arx account checked by the gate") if unchecked else ""),
+              ("; " + tr("without an authorization of an Arx account checked by the gate") if unchecked else "") +
+              ("" if lined else "; " + tr("its line could not be written in the action log")),
+              **({} if lined else {"unlined": True}),
               "segments": [{k: g.get(k) for k in ("name", "first", "last", "sha256", "bytes")} for g in gone],
               "how": how, "by": by, **sizes})
     return {"removed": gone}

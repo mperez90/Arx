@@ -205,6 +205,8 @@ _lock = threading.Lock()
 _pending: list[dict] = []
 _known: set[str] = set()          # escritores masivos que la base ya conoce («unidad|ejecutable»)
 _stop = threading.Event()
+_reader: list = [None]            # el hilo que lee el grupo
+LET_GO_S = 1.0                    # lo que el guardián que se va espera a que acabe ese hilo
 _baited: dict[int, dict] = {}      # pid → {at, dirs}: cuándo y en qué directorios abrió un cebo; 10 min de memoria
 BAIT_MEMORY_S = 600.0
 
@@ -1999,12 +2001,27 @@ def start(wake=None, enforce=None, cfg: dict | None = None) -> str:
         _state["delete_mode"] = "unavailable"
     _stop.clear()
     _state.update(mode="on", fd=w.fd)
-    threading.Thread(target=w.run, args=(libc,), name="arx-ransomware", daemon=True).start()
+    _reader[0] = threading.Thread(target=w.run, args=(libc,), name="arx-ransomware", daemon=True)
+    _reader[0].start()
     return "on"
 
 
 def stop() -> None:
     _stop.set()
+
+
+def let_go(timeout: float = LET_GO_S) -> bool:
+    """El guardián que se va: suelta el grupo y espera, con tope, a que acabe su lector. Cada aviso de fanotify trae un
+    descriptor abierto en nombre del guardián, también el de las llaves que reescribe el gate, y desde que deja su
+    registro en el núcleo ya no puede abrirlas."""
+    t = _reader[0]
+    _stop.set()
+    if t is None or not t.is_alive():
+        return True
+    if _state["mode"] == "on" and _state["fd"] >= 0:
+        fanfd.retire(_state["fd"])      # despierta al lector: lee fin de fichero
+    t.join(timeout)
+    return not t.is_alive()
 
 
 def status() -> dict:

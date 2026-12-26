@@ -44,6 +44,7 @@ from arx.modules import (authsvc, baseline, burst, canaries, cnsilence, containe
 from arx.modules import fusefence, hangguard, pymods
 from arx.textio import textlines   # 0.1.2 · límites (L4-7, L4-8)
 from arx.statelock import serialized
+from arx.modules import treeops
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -299,6 +300,23 @@ def _package_content(path: str):
     return None
 
 
+SKEL = "/etc/skel"
+
+
+def _account_template(path: str, meta: dict) -> bool:
+    """¿El fichero de inicio nuevo de una cuenta es, byte a byte, el de /etc/skel, y ese es el que trajo su paquete? Es lo
+    que copian `useradd -m` y `adduser`. Una plantilla cambiada en el host no pasa: se avisa como siempre."""
+    template = os.path.join(SKEL, os.path.basename(path))
+    pkg = pkgtx.verified_owner(template)
+    if not pkg:
+        return False
+    ok = provenance.intact(template, pkg)
+    if ok is None and pkgdb.backend() != "rpm":
+        ok = provenance.conffile_intact(template, pkg)
+    sha = (integrity.state(template, "user_shell_init") or {}).get("sha")
+    return ok is True and sha is not None and sha == meta.get("sha")
+
+
 _INSTALL_DIRS = {".wants": "wantedby", ".requires": "requiredby", ".upholds": "upheldby"}
 
 
@@ -503,7 +521,8 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
                                    package_wrote=_package_wrote, package_enabled=_package_enabled,
-                                   package_content=_package_content, expected=_proposal_change)
+                                   package_content=_package_content, expected=_proposal_change,
+                                   account_template=_account_template)
     from arx.modules import bootlock
     _quietly(bootlock.settle, None)   # lo esperado de la propuesta vale para esta comparación, no para siempre
     _quietly(lambda: _await_authors(found, files), None)
@@ -3331,7 +3350,7 @@ def _learning_step(base: dict, cfg: dict, once: bool) -> tuple[bool, dict]:
     state = baseline.auto_state()
     if state and base["meta"].get("samples") and baseline.auto_due_to_seal(base, state):
         if _quietly(lambda: baseline.run(seal=True), 1) == 0:
-            _quietly(lambda: baseline._auto_path().unlink(missing_ok=True), None)
+            _quietly(lambda: treeops.remove(baseline._auto_path()), None)
             msg = tr("Arx: the baseline is mature and sealed. From now on it also watches what is new on this "
                      "server, not only the unequivocal.")
             print(msg)
@@ -3654,7 +3673,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # 0.1.2: al irse, el guardián dice él lo que antes decía su ExecStopPost (service.goodbye)
         from arx.modules import service as _svcmod
         _goodbye = (lambda why: _svcmod.goodbye(why)) if _unit else None
-        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit, on_leave=_goodbye).install()
+        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit, on_leave=_goodbye,
+                                                  before_leave=ransomware.let_go).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
@@ -3679,7 +3699,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         import signal as _signal
         if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
                 _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
-            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit, on_leave=_goodbye).install(), None)
+            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit, on_leave=_goodbye,
+                                                  before_leave=ransomware.let_go).install(), None)
         if hangguard.in_service() and threading.current_thread() is threading.main_thread():
             _quietly(_ignore_stray_signals, None)
     if pending:

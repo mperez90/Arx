@@ -873,8 +873,15 @@ _SCRIPT_INTERPRETER_RE = re.compile(r"^(?:sh|dash|bash|zsh|ksh|mksh|ash|python[0
 # Por familia de intérprete: las letras de código en línea (también agrupadas: `bash -ec`, `perl -pe`), las opciones
 # que se llevan el argumento siguiente (`bash -O extglob`, `python3 -W ignore`, `perl -I /tmp`, `ruby -r x`) y la que
 # nombra el script (`php -f /tmp/x.php`).
+_SHELLS = ("sh", "dash", "bash", "zsh", "ksh", "mksh", "ash")
+# las opciones largas de bash y zsh (bash las admite también con un solo guion: `bash -norc /tmp/x.sh`), y las que
+# llevan su valor en el argumento siguiente
+_SHELL_LONG = frozenset({"debug", "debugger", "dump-po-strings", "dump-strings", "emulate", "help", "init-file", "login",
+                         "noediting", "noprofile", "norc", "posix", "protected", "rcfile", "restricted", "verbose",
+                         "version", "wordexp"})
+_SHELL_LONG_ARG = frozenset({"emulate", "init-file", "rcfile"})
 _FAMILIES = (
-    (("sh", "dash", "bash", "zsh", "ksh", "mksh", "ash"), "c", {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}, None),
+    (_SHELLS, "c", {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}, None),
     (("python",), "cm", {"-W", "-X", "--check-hash-based-pycs"}, None),
     (("perl",), "eE", {"-I", "-M", "-m", "-x"}, None),
     (("php",), "r", {"-c", "-d", "-z", "-t"}, "-f"),
@@ -903,10 +910,41 @@ def _family(interp: str) -> tuple[str, set, str | None]:
     return "", set(), None
 
 
+def _shell_script(args: list[str]) -> tuple[str | None, bool]:
+    """Lo mismo que _script_argument, como lo lee una shell: con `-s` las órdenes vienen por su entrada y lo demás son
+    argumentos; cada «o» de un grupo (`-eo pipefail`) se lleva uno; `-` acaba las opciones, como `--`."""
+    i, stdin = 0, False
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-", "--"):
+            i += 1
+            break
+        if not arg.startswith(("-", "+")):
+            break
+        name = arg.lstrip("-")
+        if arg.startswith("-") and name.partition("=")[0] in _SHELL_LONG:
+            i += 2 if name in _SHELL_LONG_ARG else 1
+            continue
+        if arg.startswith("--"):
+            if arg.partition("=")[0] in _INLINE_LONG:
+                return None, True
+            i += 1
+            continue
+        if arg.startswith("-"):
+            if "c" in name:
+                return None, True
+            stdin = stdin or "s" in name
+        i += 1 + arg.count("o") + arg.count("O")
+    return (args[i] if i < len(args) and not stdin else None), False
+
+
 def _script_argument(interp: str, argv: list) -> tuple[str | None, bool]:
-    """(el script que nombra la línea de órdenes, ¿es código en línea?)."""
+    """(el script que nombra la línea de órdenes, ¿es código en línea?). (None, False): lee el programa de su entrada
+    (`python3 - datos.json`), y lo demás son sus argumentos."""
     inline, takes_arg, script_flag = _family(interp)
     args = [a for a in argv if isinstance(a, str)][1:]
+    if interp in _SHELLS:
+        return _shell_script(args)
     i = 0
     while i < len(args):
         arg = args[i]
@@ -918,6 +956,8 @@ def _script_argument(interp: str, argv: list) -> tuple[str | None, bool]:
         if arg in takes_arg:   # `--rcfile=/x` lleva el valor dentro: es una opción más
             i += 2   # la opción y su valor
             continue
+        if arg == "-" or (arg == "--" and interp.startswith("php")):
+            return None, False
         if arg == "--":
             return (args[i + 1] if i + 1 < len(args) else None), False
         if arg.startswith("-") or arg.startswith("+"):

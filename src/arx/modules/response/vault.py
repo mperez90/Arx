@@ -15,6 +15,7 @@ from arx.modules import vitals
 from arx.redact import printable
 from arx.modules.response import _base, actuators, quarantine, tier2
 from arx.statelock import serialized
+from arx.modules import treeops
 
 
 # ── vault: respaldo de ficheros críticos y cuarentena ─────────────────────────
@@ -63,7 +64,7 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
                         entry.update(meta)
                     continue
                 q = _vault_dir() / f"{hashlib.sha1(os.fsencode(path)).hexdigest()[:12]}.bak"
-                tmp = q.with_name(q.name + f".{secrets.token_hex(4)}.tmp")
+                tmp = treeops.temp_for(q, q.name + f".{secrets.token_hex(4)}.tmp")
                 out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 digest = hashlib.sha256()
                 try:
@@ -72,7 +73,7 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
                     os.replace(tmp, q)
                 except BaseException:
                     with contextlib.suppress(OSError):
-                        os.unlink(tmp)
+                        treeops.remove(tmp, missing_ok=False)
                     raise
                 finally:
                     os.close(out)

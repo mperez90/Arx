@@ -32,6 +32,7 @@ from arx.i18n import tr
 from arx.modules import recon, safepath, statsig
 from arx.textio import textlines
 from arx.statelock import serialized
+from arx.modules import treeops
 
 # Severidad del desvío según qué conjunto introduce algo nuevo.
 KIND_SEV = {
@@ -906,6 +907,17 @@ GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tun
 _seal_sig: list = [None]
 
 
+def _door_seals(b: dict, marks: dict, groups: dict) -> bool:
+    """Los sellos de doors de esta base, al día; aún sin sellar son parte de lo que se aprende. True si cambió algo."""
+    from arx.modules import doors
+    learning, changed = not b["meta"].get("sealed"), False
+    if marks:   # sin llave para las marcas no se toca lo sellado
+        changed = doors.refresh_seals(b, "shadow_marks", marks, learning=learning)
+    if groups:
+        changed = doors.refresh_seals(b, "group_seal", groups, learning=learning) or changed
+    return changed
+
+
 def refresh_door_seals(force: bool = False) -> bool:
     """rc4 (puertas): los sellos que necesita doors (la marca del campo de contraseña de cada cuenta y cada línea de
     /etc/group) al día con la base: lo que cambia se sella con su fecha (como primer sellado si la base ya estaba
@@ -915,16 +927,11 @@ def refresh_door_seals(force: bool = False) -> bool:
     if not force and sig == _seal_sig[0]:
         return False
     marks, groups = doors.shadow_marks(), doors.group_lines()
-    changed = False
     with config.locked("baseline"):
         b = load()
         if not b:
             return False
-        learning = not b["meta"].get("sealed")
-        if marks:   # sin llave para las marcas no se toca lo sellado
-            changed = doors.refresh_seals(b, "shadow_marks", marks, learning=learning)
-        if groups:
-            changed = doors.refresh_seals(b, "group_seal", groups, learning=learning) or changed
+        changed = _door_seals(b, marks, groups)
         if changed:
             save(b)
     _seal_sig[0] = sig
@@ -1169,11 +1176,17 @@ def auto_start(days: int | None = None) -> int:
 
 def auto_cancel() -> int:
     from arx.modules import service
-    service.remove_auto_timer()
+    left: list[str] = []
+    service.remove_auto_timer(left)
     try:
-        _auto_path().unlink()
-    except OSError:
-        pass
+        treeops.remove(_auto_path())
+    except OSError as e:
+        left.append(f"{_auto_path()} ({e.strerror or type(e).__name__})")
+    if left:
+        print(tr("⚠ Auto-learn is stopped (the baseline was NOT sealed), but this could not be removed:"))
+        for x in left:
+            print(f"  {x}")
+        return 1
     print(tr("Auto-learn cancelled (the baseline was NOT sealed)."))
     return 0
 
@@ -1191,7 +1204,7 @@ def auto_tick() -> int:
         run(seal=True)  # madura: el sellado no interactivo es limpio
         service.remove_auto_timer()
         try:
-            _auto_path().unlink()
+            treeops.remove(_auto_path(), missing_ok=False)
         except OSError:
             pass
         cfg = config.load_config()
@@ -1309,6 +1322,13 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
                     return 1
             # sin terminal: se sella para no romper la automatización, pero queda marcado
             baseline["meta"]["sealed_immature"] = True
+        # las cuentas que hay son de lo que se acepta al sellar: sin esto las sellaba el primer barrido, ya con la base
+        # sellada, y ninguna contaba como otra puerta en una semana. Una base ya sellada no las acepta de nuevo.
+        from arx.modules import doors, vitals
+        try:
+            _door_seals(baseline, doors.shadow_marks(), doors.group_lines())
+        except Exception as _err:  # noqa: BLE001 - las sella el primer barrido
+            vitals.swallowed("baseline._door_seals", _err)
         baseline["meta"]["sealed"] = True
         baseline["meta"]["sealed_at"] = _now()  # M3: inicio del periodo de maduración tras sellar
         baseline["meta"]["late_watches"] = True  # sellada con todas las vigilancias: nada se adopta solo

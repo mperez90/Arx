@@ -1296,6 +1296,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
     FREEZER = "la copia del árbol (cg_tree_dir, /proc/self/fd/N); un árbol de prueba, donde está"
     WATCH = "inotify: solo despierta antes; lo que cuenta se lee de la copia"
     VIRTUAL = "los sistemas de ficheros virtuales, por su dispositivo: no se lee nada de dentro"
+    BASE = "la raíz de un montaje de la tabla, comprobada por su identificador; quien lee el árbol usa la copia"
     DOCTOR = "doctor: si hay cgroup2 montado (informativo)"
 
     MENTIONS = {
@@ -1326,6 +1327,8 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/exfil.py", "<module>"): CONST,
         ("modules/exfil.py", "cgroup_ino"): COPY,
         ("modules/flowwatch.py", "_cgroup_path"): COPY,
+        ("modules/fusefence.py", "<module>"): BASE,
+        ("modules/fusefence.py", "_base"): BASE,
         ("modules/gate.py", "Gate._kernel_users"): COPY,
         ("modules/gate.py", "Gate.bpf_sync"): COPY,
         ("modules/gate.py", "HeldSliceLimits.__init__"): LIMITFILES,
@@ -1345,6 +1348,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/kguard.py", "<module>"): WATCH,
         ("modules/kguard.py", "Accounts.__init__"): COPY,
         ("modules/kguard.py", "SliceWatch.__init__"): WATCH,
+        ("modules/kguard.py", "SliceWatch._add"): WATCH,
         ("modules/kshield.py", "deep_levels"): COPY,
         ("modules/kshield.py", "pod_levels"): COPY,
         ("modules/landlock.py", "_unit_pids"): COPY,
@@ -1392,6 +1396,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/selfprotect.py", "Keeper.set_kernel_state"): COPY,
         ("modules/selfprotect.py", "_arx_cgfiles"): COPY,
         ("modules/selfprotect.py", "_at_unified"): VIEW,
+        ("modules/selfprotect.py", "UnitView.look"): COPY,
         ("modules/selfprotect.py", "_cg_at"): VIEW,
         ("modules/selfprotect.py", "_cg_other_root"): OPEN,
         ("modules/selfprotect.py", "_cg_unlisted"): COPY,

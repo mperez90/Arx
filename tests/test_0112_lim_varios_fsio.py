@@ -413,7 +413,9 @@ class SafeOpenTests(unittest.TestCase):
         ids = {(st.st_dev, st.st_ino) for st in map(os.stat, (ok, payload))}
         self.assertTrue(fusefence.is_one_of(ok, ids))
         self.assertFalse(fusefence.is_one_of(self.tmp, ids))
-        self.assertFalse(fusefence.is_one_of(payload, ids))
+        # el montaje de mentira no sale en la tabla: tramo a tramo, como un montaje que no es de fiar
+        with mock.patch.object(fusefence, "_direct", lambda *a: fusefence._SLOW):
+            self.assertFalse(fusefence.is_one_of(payload, ids))
         for path, want in ((ok, True), (payload, False)):
             pfd = os.open(path, os.O_PATH)
             self.addCleanup(os.close, pfd)
@@ -524,8 +526,8 @@ class OfAnotherProcessTests(unittest.TestCase):
         again = []
         with mock.patch.object(fusefence, "PROC", self.tmp), \
                 mock.patch.object(fusefence, "invalidate", lambda: again.append(1)):
-            fusefence._cache["at"] = None
-            self.addCleanup(fusefence._cache.update, at=None)
+            fusefence._cache["now"] = {**fusefence._cache["now"], "at": None}
+            self.addCleanup(fusefence.invalidate)
             got = {(fd, pid): fusefence.mount_of_fd(fd, pid) for fd, pid in ((3, 7), (4, 7), (6, 7))}
             self.assertEqual(again, [])
             self.assertEqual([(m["point"], m.get("foreign_ns")) for m in got.values()],

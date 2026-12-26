@@ -31,6 +31,7 @@ import time
 
 from arx import __version__, config, obstime, runcmd
 from arx.i18n import tr
+from arx.modules import treeops
 from arx.modules import fusefence
 
 TTL_S = 15 * 60
@@ -112,9 +113,7 @@ def _file_permit(now: float) -> dict | None:
 def _drop_file() -> None:
     """Un permiso que ya no vale, fuera del estado (sin él, ni otra versión ni otra hora lo vuelven a leer)."""
     try:
-        os.unlink(_path())
-    except FileNotFoundError:
-        pass
+        treeops.remove(_path())
     except OSError as e:
         from arx.modules import vitals
         vitals.swallowed("upgrade_permit._drop_file", e)
@@ -583,13 +582,12 @@ class Snap:
     def close(self) -> None:
         """Suelta la copia: el memfd, o el fichero aparte y su directorio (revisión R7: no deja nada en el temporal)."""
         import contextlib
-        import shutil
         if self.fd is not None:
             with contextlib.suppress(OSError):
                 os.close(self.fd)
             self.fd = None
         elif self.path and os.path.basename(os.path.dirname(self.path)).startswith("arx-package-"):
-            shutil.rmtree(os.path.dirname(self.path), ignore_errors=True)
+            treeops.rmtree(os.path.dirname(self.path), ignore_errors=True)
         self.path = ""
 
 

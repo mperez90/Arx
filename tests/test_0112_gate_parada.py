@@ -1730,11 +1730,11 @@ class TheAcceptedLimitsCount(_Env):
     def test_its_drop_in_with_other_content_is_foreign(self):
         accepted = {"arx-gate.service": {"MemoryMax": "768M"}}
         path = selfprotect.dropin_limits("arx-gate.service")
-        with mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None: ([path], [])), \
+        with mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None, **kw: ([path], [])), \
                 mock.patch.object(selfprotect, "_dropin_dirs", lambda unit: []), \
                 mock.patch.object(selfprotect, "own_limits_dropin", lambda unit, acc, p=None: False):
             self.assertEqual(selfprotect.foreign_dropins("arx-gate.service", accepted), [path])
-        with mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None: ([path], [])), \
+        with mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None, **kw: ([path], [])), \
                 mock.patch.object(selfprotect, "_dropin_dirs", lambda unit: []), \
                 mock.patch.object(selfprotect, "own_limits_dropin", lambda unit, acc, p=None: True):
             self.assertEqual(selfprotect.foreign_dropins("arx-gate.service", accepted), [])

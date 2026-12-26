@@ -70,7 +70,7 @@ class TheWindowIsOfTheGateThatOpenedIt(unittest.TestCase):
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"ok": True}), \
                 mock.patch.object(selfprotect, "ask_relaying", lambda req, **k: {"ok": True}), \
                 mock.patch.object(selfprotect, "gate_without_accounts", lambda: False), \
-                mock.patch.object(selfprotect, "remove_dropin", lambda: None), \
+                mock.patch.object(selfprotect, "remove_dropin", lambda: True), \
                 mock.patch.object(selfprotect, "gate_tainted", lambda: False), \
                 mock.patch.object(selfprotect.config, "load_config", lambda: {}), \
                 mock.patch.object(selfprotect.config, "load_config_disk", lambda: {}), \

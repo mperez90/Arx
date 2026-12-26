@@ -123,6 +123,9 @@ _ENTRIES = (
     StateFile(".reserve", "response", shape="bin"),           # el espacio de reserva para escribir con el disco lleno
     StateFile(".state-migrated", "state_migrate", shape="text"),   # la versión que ya pasó lo vigilado a forma estricta
     StateFile(".run", "config", shape="dir"),
+    # los temporales de las escrituras en los árboles de Arx (treeops.TMP_NAME): nacen aquí y salen por el rename
+    StateFile(".arx-tmp", "treeops", shape="dir"),
+    StateFile(".arx-tmp", "treeops", shape="dir", where="config"),
     StateFile(".{}.lock", "config", shape="lock"),            # los cerrojos de config.locked (state, accounts, …)
     StateFile("act", "response", shape="dir"),                # los cerrojos por hallazgo, si no hay /run
     StateFile("accounts-summary.json", "config"),

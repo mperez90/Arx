@@ -13,6 +13,13 @@ step "journald: lo que dice el servicio se puede leer al momento"
 check "el arranque aparece en el journal" wait_for 15 bash -c "docker exec $VIC sh -c 'journalctl --no-pager -q \
     _SYSTEMD_INVOCATION_ID=\$(systemctl show -p InvocationID --value arx)' | grep -q 'on guard'"
 
+step "tras su primer barrido, el servicio lee el árbol de cgroups"
+# por condición: el primer barrido entero acaba cuando acaba; como mucho, 180 s. (Qué servicios aprende lo comprueba
+# protect-host-lab: en un contenedor que comparte el árbol del host los perfiles no se llevan, y es a propósito.)
+check "el servicio acaba su primer barrido" wait_for 180 v python3 /src/lab/systemd/learning.py swept
+# testigo: el barrido ya acabó (la comprobación de antes), y arx doctor contestó con sus comprobaciones
+check "ni arx doctor ni el registro dicen que no se puede leer el árbol de cgroups" v python3 /src/lab/systemd/learning.py tree
+
 step "Restart=always: morir no deja el host sin guardia"
 PID=$(v systemctl show -p MainPID --value arx)
 v kill -9 "$PID"
@@ -192,7 +199,7 @@ v ufw --force disable >/dev/null
 docker exec -d "$ATT" python3 /src/lab/systemd/fake-telegram.py
 sleep 1
 vpy "from arx import config, totp
-cfg = config.load_config()
+cfg = config.load_config_disk() or {}
 cfg['notify'] = {'telegram_chat_id': '4242', 'telegram_interactive': True, 'telegram_api': 'http://$ATTACKER_IP:8081', 'min_sev': 'high'}
 config.save_config(cfg)
 sec = config.load_secrets()
@@ -286,7 +293,8 @@ check "también renombrado a .pkg" bash -c "docker exec $VIC test -f /root/viejo
 # testigo: el directorio con el paquete está en el contenedor
 check "y dentro de un directorio con -R" bash -c "docker exec $VIC test -f /root/viejo/dir/x.deb && ! docker exec $VIC dpkg -R -i /root/viejo/dir >/dev/null 2>&1"
 ARX_VER=$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' src/arx/__init__.py)   # la del árbol, no una escrita a mano (0.1.1)
-check "Arx sigue en su versión ($ARX_VER)" bash -c "docker exec $VIC dpkg -l arx | grep -q '^ii .*${ARX_VER}'"
+DEB_VER=$(sed -E 's/(a|b|rc)([0-9]+)$/~\1\2/' <<<"$ARX_VER")   # como la escribe build-deb.sh: 0.1.3rc1 → 0.1.3~rc1
+check "Arx sigue en su versión ($DEB_VER)" bash -c "docker exec $VIC dpkg -l arx | grep -q '^ii .*${DEB_VER}'"
 check "el intento queda en el registro" v bash -c "grep -q 'without a permit' /var/lib/arx/incidents.jsonl"
 
 step "zona de retención con el systemd de Ubuntu 22.04: el guardián puede morir, y desinstalar no se cuelga"
@@ -339,10 +347,12 @@ if [ "$HELD" = si ]; then
 fi
 # alta12: apt purge pasa por arx uninstall (el gancho de dpkg): el permiso, el registro cerrado y avisado, los servicios,
 # el estado y, lo último, el contador; y el sistema queda como antes de instalar Arx
-v apt-get purge -y -qq arx >/dev/null 2>&1
+PURGE=$(v apt-get purge -y -qq arx 2>&1)
 # testigo: el contenedor contesta y which encuentra lo demás (sh)
 check "paquete retirado" bash -c "docker exec $VIC which sh >/dev/null && ! docker exec $VIC which arx >/dev/null"
-if wait_for 20 said "Arx uninstalled by $ACCT"; then pass "el chat sabe quién lo desinstaló"; else fail "el chat sabe quién lo desinstaló"; fi
+if wait_for 20 said "Arx uninstalled by $ACCT"; then pass "el chat sabe quién lo desinstaló"; else
+  fail "el chat sabe quién lo desinstaló"; tail -15 <<<"$PURGE" | sed 's/^/    /'
+fi
 ARX_AFTER=$(arx_traces)
 if [ "$ARX_AFTER" = "$ARX_BEFORE" ]; then
   pass "purgado, no queda nada de Arx: como antes de instalarlo"

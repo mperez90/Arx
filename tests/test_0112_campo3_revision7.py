@@ -177,7 +177,7 @@ class FilterTest(unittest.TestCase):
         res, why = self.run_test(0, "ok\n", perf=no_probe)
         self.assertEqual((res, why["reason"]), ("untested", "probe"))
         self.assertEqual(self.run_test(0, "ok\n"), ("ok", {}))
-        self.assertEqual(sorted(os.listdir(self.tmp)), ["libauth.so", "smbprobe.json"])
+        self.assertEqual(sorted(set(os.listdir(self.tmp)) - {".arx-tmp"}), ["libauth.so", "smbprobe.json"])
 
     def test_doctor_and_status_say_which_one(self):
         saved = dict(smbprobe._live)

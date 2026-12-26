@@ -352,6 +352,56 @@ class TheGateSaysTheProxyItVouches(_Gate):
         config.save_config({**config.load_config_disk(), "network": {"proxy": "http://proxy:3128"}})
         self.start()
         self.assertEqual(self.ask({"op": "status"}).get("proxy"), "http://proxy:3128")
+        self.assertEqual(self.ask({"op": "status"}).get("proxies"), ["http://proxy:3128"])
+
+    def test_a_change_counts_at_once_and_the_one_before_for_a_moment(self):
+        k = selfprotect.Keeper({"network": {"proxy": "http://old:1"}})   # self.cfg: la de su última relectura
+        k.accts = {"accounts": {"ana": {}}}
+        k.files = {"config": {"network": {"proxy": "http://old:1"}}}
+        clock = [1000.0]
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(k.vouched_proxies(), ["http://old:1"])
+            k.files["config"] = {"network": {"proxy": "http://new:2"}}   # una cuenta lo cambia: vale ya
+            self.assertEqual(k.vouched_proxies(), ["http://new:2", "http://old:1"])
+            clock[0] += selfprotect.PROXY_CHANGE_S + 1
+            self.assertEqual(k.vouched_proxies(), ["http://new:2"])
+            k.files["config"] = {}
+            self.assertEqual(k.vouched_proxies(), [None, "http://new:2"])
+
+
+class SystemdNamesArxsOwnDropin(unittest.TestCase):
+    setUp = ArxWritesItsOwnDropin.setUp
+
+    def seen(self, proxy, unit="arx.service"):
+        return selfprotect.unit_foreign(unit, shown={"DropInPaths": self.path}, proxy=proxy)[0]
+
+    def test_the_unit_with_the_vouched_proxy_carries_nothing_foreign(self):
+        service.write_proxy_dropin("http://proxy:3128")
+        self.assertEqual(self.seen("http://proxy:3128"), [])
+        self.assertEqual(self.seen(["http://new:1", "http://proxy:3128"]), [])
+        self.assertEqual(self.seen(["http://new:1"]), [self.path])
+        self.assertEqual(self.seen(None), [self.path])
+        self.assertEqual(self.seen("http://proxy:3128", "arx-gate.service"), [self.path])   # solo el guardián lo lleva
+        service.write_proxy_dropin(None)
+        self.assertEqual(self.seen([None, "http://proxy:3128"]), [])     # quitado: systemd aún no volvió a leer
+        self.assertEqual(self.seen([None]), [self.path])                 # y con el tiempo, ya no se explica
+
+
+class ProtectionGoesOffWithAnAccount(unittest.TestCase):
+    def test_the_configuration_an_account_vouched_and_no_other(self):
+        k = selfprotect.Keeper({"protect": {"enabled": False}})
+        k.accts = {"accounts": {"ana": {}}}
+        k.files = {"config": {"protect": {"enabled": False}}}
+        k._strict_files = {}
+        self.assertTrue(k.off_vouched())
+        k._strict_files = {"config": {}}                                 # la provisional de un arranque: no
+        self.assertFalse(k.off_vouched())
+        k._strict_files = {}
+        k.files = {"config": {"protect": {"enabled": True}}}             # el disco dice que no; la avalada, que sí
+        self.assertFalse(k.off_vouched())
+        k.files = {"config": {"protect": {"enabled": False}}}
+        k.accts = {}                                                     # sin cuentas, la ventana de la palabra
+        self.assertFalse(k.off_vouched())
 
 
 if __name__ == "__main__":

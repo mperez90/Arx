@@ -66,6 +66,7 @@ def _why(raw: bytes) -> str:
 
 def migrate_one(p: Path) -> dict | None:
     """Pasa un fichero a su forma canónica si hace falta. None si ya la tenía; si no, qué se hizo."""
+    from arx.modules import treeops
     try:
         with open(p, "rb") as f:
             raw = f.read(READ_MAX + 1)
@@ -99,7 +100,7 @@ def migrate_one(p: Path) -> dict | None:
         return {"path": str(p), "done": False, "why": why}
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     aside = p.with_name(f"{p.name}.pre-0.1.2-{stamp}")
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.migrate.tmp")
+    tmp = treeops.temp_for(p, f".{p.name}.{os.getpid()}.migrate.tmp")   # árboles de Arx: en su .arx-tmp
     try:
         os.link(p, aside)          # el original, tal cual (mismo inodo, mismos permisos)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), st.st_mode & 0o777)
@@ -119,7 +120,7 @@ def migrate_one(p: Path) -> dict | None:
             os.close(dfd)
     except OSError as e:
         try:
-            os.unlink(tmp)
+            treeops.remove(tmp, missing_ok=False)
         except OSError:
             pass
         return {"path": str(p), "done": False, "why": f"os:{e.errno}"}
