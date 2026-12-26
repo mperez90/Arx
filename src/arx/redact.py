@@ -1685,15 +1685,20 @@ def _decoded(tok: str) -> str | None:
     return text
 
 
+def _in_parts(core: str, least: int) -> bool:
+    """¿Un nombre hecho de partes (`Samsung_SSD_970_EVO_1TB`)? Al menos `least`, y casi todas una palabra o una cifra."""
+    parts = core.split("_")
+    return len(parts) >= least and sum(len(_RUNS.findall(p)) <= 2 for p in parts) * 2 > len(parts)
+
+
 def _blob(m: re.Match) -> str:
     tok = m.group(0)
     core = tok.rstrip("=")
     if tok.startswith(("/", "~")) or re.match(r"^[a-z][a-z0-9_.-]{1,15}/", core) or not (
             any(c.isupper() for c in core) and any(c.islower() for c in core) and any(c.isdigit() for c in core)):
         return tok   # una ruta (también relativa: tmp/…), o algo sin la mezcla de una llave aleatoria
-    parts = core.split("_")
-    if len(parts) > 3 and sum(len(_RUNS.findall(p)) <= 2 for p in parts) * 2 > len(parts):
-        return tok   # un nombre hecho de partes (`Samsung_SSD_970_EVO_1TB_…`)
+    if _in_parts(core, 4):
+        return tok
     before = m.string[max(0, m.start() - 40):m.start()]
     if _EVIDENCE_BEFORE.search(before) or _SRI.match(tok) or core.startswith("AAAA") or _WALLET.match(core):
         return tok   # una huella, una llave pública o una cartera: evidencia, no secreto
@@ -1714,9 +1719,9 @@ _RUNS = re.compile(r"[A-Z]?[a-z]+|[A-Z]+|[0-9]+|[^A-Za-z0-9]+")
 LOOSE_RUN = 2.5     # caracteres por racha, como mucho
 _STRONG_SIGN = re.compile(r"[!#$%^&*?]")     # «~» no: es de las versiones de los paquetes
 # un número hexadecimal (el identificador de una llave), una palabra larga dentro (`1H-kblockd`), un texto URL-codificado o
-# una clase de una expresión regular: no es una clave. Tampoco un nombre hecho de partes (`Samsung_SSD_970_EVO_1TB`), una
+# una clase de una expresión regular: no es una clave. Tampoco un nombre hecho de partes (`_in_parts`), una
 # edición de un sistema (`Win10Pro22H2x64`), un fichero temporal ni el identificador de un enlace (`?id=`)
-_LOOSE_NOT = re.compile(r"^(?:0x)?[0-9A-Fa-f]+$|[a-z]{7}|%[0-9A-Fa-f]{2}|A-Z|a-z|0-9|_[^_]*_|"
+_LOOSE_NOT = re.compile(r"^(?:0x)?[0-9A-Fa-f]+$|[a-z]{7}|%[0-9A-Fa-f]{2}|A-Z|a-z|0-9|"
                         r"\d\dH[12]|x(?:64|86)$|^(?i:te?mp)")
 _LINK_ID = re.compile(r"(?i)[?&](?:id|thread|v)=$")
 
@@ -1726,7 +1731,7 @@ def _loose(m: re.Match) -> str:
     core = tok.rstrip("=")
     if not _HAS_DIGIT.search(core) or not _HAS_LOWER.search(core) \
             or not (_HAS_UPPER.search(core) or _STRONG_SIGN.search(core[1:-1])) \
-            or len(core) > 31 and not _STRONG_SIGN.search(core[1:-1]) or _LOOSE_NOT.search(core):
+            or len(core) > 31 and not _STRONG_SIGN.search(core[1:-1]) or _LOOSE_NOT.search(core) or _in_parts(core, 3):
         return tok
     if len(core) / len(_RUNS.findall(core)) > LOOSE_RUN or not _looks_random(core) or _UUID.match(core):
         return tok

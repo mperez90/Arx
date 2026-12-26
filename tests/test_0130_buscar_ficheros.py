@@ -48,6 +48,12 @@ class Tree(unittest.TestCase):
         self.assertTrue(len(hits) >= 12 and hits.cut)
         self.assertIsNone(fsworker.glob_all(pat, until=time.monotonic() - 1))
 
+    def test_one_name_in_each_folder_is_one_search(self):
+        pat, asked, real = os.path.join(self.root, "*", "f0.conf"), [], fsworker.glob
+        with mock.patch.object(fsworker, "glob", lambda *a: asked.append(a) or real(*a)):
+            hits = fsworker.glob_all(pat, most=100, limit=2)
+        self.assertEqual((len(hits), hits.cut, len(asked)), (4, False, 2))
+
     def test_a_folder_whose_name_has_a_wildcard(self):
         odd = os.path.join(self.root, "d[0]*")
         os.makedirs(odd)
@@ -117,6 +123,12 @@ class TheKeyOfTheFilter(unittest.TestCase):
             self.assertFalse(secretbloom.due())
             os.unlink(self.path)
             self.assertTrue(secretbloom.due())
+            secretbloom._key(create=True)            # otra llave, y el corte antes de hacer su filtro
+            self.assertIsNone(secretbloom.load())
+            self.assertTrue(secretbloom.due())
+            secretbloom.update()
+            self.assertFalse(secretbloom.due())
+            self.assertIn("Caballo9bateria", secretbloom.load())
 
     def test_an_unfinished_pass_starts_again_when_it_is_full(self):
         key = bytes(range(32))

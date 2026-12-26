@@ -34,6 +34,7 @@ from arx import config, memo
 
 FILTER, KEY_FILE = "secret-bloom.bin", "secret-bloom.key"
 KEY_LEN = 32
+MARK = 8                     # de qué llave es un filtro: el principio de un HMAC suyo, que no dice nada de ella
 MAGIC = b"ARXB"
 M_BITS = 1 << 21                 # 256 KiB de bits
 K = 7
@@ -115,16 +116,23 @@ class Bloom:
         return all(self.bits[i >> 3] >> (i & 7) & 1 for i in self._idx(value))
 
     def dumps(self) -> bytes:
-        return MAGIC + struct.pack("<IIQ", M_BITS, K, self.count) + bytes(self.bits)
+        return self.head(self.key) + struct.pack("<IIQ", M_BITS, K, self.count) + bytes(self.bits)
+
+    @staticmethod
+    def head(key: bytes) -> bytes:
+        """Con lo que empieza el fichero de un filtro hecho con esa llave."""
+        return MAGIC + hmac.digest(key, b"arx secret-bloom", "sha256")[:MARK]
 
     @classmethod
     def loads(cls, key: bytes, raw: bytes) -> "Bloom":
-        if raw[:4] != MAGIC:
+        head = cls.head(key)
+        if raw[:len(head)] != head:
             raise ValueError("bloom")
-        m, k, count = struct.unpack_from("<IIQ", raw, 4)
-        if m != M_BITS or k != K or len(raw) != 20 + m // 8:
+        m, k, count = struct.unpack_from("<IIQ", raw, len(head))
+        at = len(head) + 16
+        if m != M_BITS or k != K or len(raw) != at + m // 8:
             raise ValueError("bloom")
-        return cls(key, bytearray(raw[20:]), count)
+        return cls(key, bytearray(raw[at:]), count)
 
 
 def _strength(name: str) -> int:
@@ -396,8 +404,10 @@ def due(now: float | None = None) -> bool:
         return False
     try:
         age = (time.time() if now is None else now) - os.stat(_path()).st_mtime
-        if _key() is None:
-            return True             # sin su llave, el filtro no sirve
+        key = _key()
+        with open(_path(), "rb") as f:
+            if key is None or f.read(len(MAGIC) + MARK) != Bloom.head(key):
+                return True         # sin su llave, o hecho con otra, el filtro no sirve
     except OSError:
         return True
     return not 0 <= age < EVERY_S

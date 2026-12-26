@@ -217,11 +217,15 @@ def _split(marks: str) -> set[str]:
 
 def _records(d: str) -> tuple[dict[str, tuple], dict[str, tuple]]:
     """({ruta: (nombre==versión, sha256)} de lo que pip apuntó en cada RECORD de ese directorio, {nombre==versión: (ese RECORD,
-    cuándo se escribió, su sha256)})."""
+    cuándo se escribió, su sha256)}). _Later si ahora no se pueden ver todas."""
     from arx.modules import fsworker
     out: dict[str, tuple] = {}
     lists: dict[str, tuple] = {}
-    for rec in _every(f"{glob.escape(d)}/*.dist-info/RECORD"):
+    recs = fsworker.glob_all(f"{glob.escape(d)}/*.dist-info/RECORD", FILES_MAX)
+    if recs is None or fsworker.was_cut(recs):      # sin todas las listas, lo de un paquete parecería de nadie
+        vitals.swallowed("pymods._records", ValueError(f"{d}: could not be looked at"))
+        raise _Later
+    for rec in recs:
         name = os.path.basename(os.path.dirname(rec))[:-len(".dist-info")]
         name, _, ver = name.rpartition("-")
         got = fsworker.read(rec, 8 << 20)
@@ -499,7 +503,10 @@ def _learn(d: str, tree: dict, sums: dict, began: float, done: str, until: float
     estaba. Hasta qué entrada llegó: True, a la última."""
     from arx.modules import fsworker
     names = [os.path.basename(p) for p in _first(d, tree)]
-    records, lists = _records(d) if names else ({}, {})
+    try:
+        records, lists = _records(d) if names else ({}, {})
+    except _Later:
+        return done
     if done == "":
         for rec, at, sha in lists.values():
             if at < began:
@@ -584,10 +591,14 @@ def look(sets: dict, learning: bool = False, maturing: bool = False, now: float 
                     half = True
             for name in [n for n in before if n not in tree]:
                 before.pop(name)
-            dirs[d] = before
             if changed:
-                fresh += _tell(d, changed, known, [p for p, k in where.items() if k == "system"], runs,
-                               (taken.get(d) or [since])[0], sums)
+                try:
+                    fresh += _tell(d, changed, known, [p for p, k in where.items() if k == "system"], runs,
+                                   (taken.get(d) or [since])[0], sums)
+                except _Later:
+                    half = True            # sigue como cambiado: se juzga otra vez en la siguiente vuelta
+                    continue
+            dirs[d] = before
             for f in changed:
                 _told.pop(f[3], None)
                 again.add(f[0])

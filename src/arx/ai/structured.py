@@ -153,6 +153,7 @@ _HOLE = re.compile(r"\{[^{}]*\}")
 _TOKEN = re.compile(r"[0-9A-Za-z_.:/+%-]+")
 _UNIT = r"(?:%|[kKMGT]i?B|B|ms|s|min|h|d)"
 _NUMBER = re.compile(r"[+-]?\d{1,20}(?:[.:/]\d{1,20}){0,8}" + _UNIT + "?(?:/(?:s|min|h|d))?", re.A)
+_ID = re.compile(r"[0-9a-f]{4,16}")        # el identificador de algo pendiente: hexadecimal, y corto para decir nada
 _WITH_UNIT = re.compile(_MARK + r" (?:day\(s\)|día\(s\)|(?:UTC|" + _UNIT + r")(?![0-9A-Za-z_]))")
 _MARKS = re.compile(_MARK + "(?:(?:, ?| )" + _MARK + ")+")
 _JOIN = re.compile("( · | → )")
@@ -160,12 +161,13 @@ _templates: dict = {"of": None, "whole": frozenset(), "around": (), "longest": 0
 
 
 def _is_data(text: str) -> bool:
-    """¿Un dato que no es texto de nadie? Una cifra (con su unidad), una hora, una fecha, una dirección o root."""
+    """¿Un dato que no es texto de nadie? Una cifra (con su unidad), una hora, una fecha, una dirección, un
+    identificador o root."""
     if text == "root":
         return True
     if ":" not in text and not any(c in "0123456789" for c in text):   # una palabra
         return False
-    if _NUMBER.fullmatch(text) or _DATE.fullmatch(text) or _address(text):
+    if _NUMBER.fullmatch(text) or _ID.fullmatch(text) or _DATE.fullmatch(text) or _address(text):
         return True
     host, sep, rest = text.rpartition("/" if "/" in text else ":")
     return bool(sep) and rest.isdigit() and len(rest) <= 5 and _address(host)

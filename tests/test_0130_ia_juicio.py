@@ -90,7 +90,8 @@ class View(unittest.TestCase):
                 own = [t("{fails} authentication failures from {ip} (most tried user: {user})", fails=40, ip=IP, user="root"),
                        t("slow brute force from {ip}: {fails} rejected credentials in {conns} connections over {hours} h "
                          "({reasons}; most tried user: {user})", ip=IP, fails=30, conns=12, hours=9,
-                         reasons=t("{n} rejected credentials in 24 h", n=30), user="root")]
+                         reasons=t("{n} rejected credentials in 24 h", n=30), user="root"),
+                       t("PENDING (id {pid}): authorize with: arx authorize {pid}", pid="a3f9c1")]
                 other = [t("{fails} authentication failures from {ip} (most tried user: {user})", fails=40, ip=IP, user=u)
                          for u in ("bob", "alice (sistemas", "root de sistemas")]
                 other += [t("slow brute force from {ip}: {fails} rejected credentials in {conns} connections over "

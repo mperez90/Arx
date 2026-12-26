@@ -277,6 +277,19 @@ class WhatPipInstalls(_Host):
         self.assertEqual([f["sev"] for f in got], ["med"])
         self.assertIn(": flask 3.1", got[0]["detail"])
 
+    def test_when_not_every_list_can_be_read(self):
+        self.sealed()
+        self.install("flask", "3.0")
+        real, cut = fsworker.glob_all, fsworker.Hits()
+        cut.cut = True
+        for some in (None, cut):
+            with mock.patch.object(fsworker, "glob_all",
+                                   lambda pat, *a, some=some, **kw: some if "dist-info" in pat else real(pat, *a, **kw)):
+                self.assertEqual((self.look(), self.half), ([], True))
+        got = self.look()                                          # en la siguiente vuelta, lo mismo que sin ese corte
+        self.assertEqual([f["sev"] for f in got], ["med"])
+        self.assertIn(": flask 3.0", got[0]["detail"])
+
     def test_what_does_not_match_what_it_wrote_down(self):
         self.sealed()
         self.install("flask", "3.0")

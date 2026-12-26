@@ -158,8 +158,10 @@ class ByTheTool(unittest.TestCase):
 class ByItsMix(unittest.TestCase):
     def test_a_short_key_without_a_name(self):
         for text in ("login failed, tried Zq7kLm2xPw9R from console", "worker: Zq7#pq2!mn4 rejected",
-                     "clave=«» 'pQ4r!T8u$W2y&A6c^E0g*H3j~K5m?N9'"):
+                     "clave=«» 'pQ4r!T8u$W2y&A6c^E0g*H3j~K5m?N9'", "tried aQ7_Zk4m_9TxB2w again"):
             self.assertIn(redact.redacted(), redact.scrub_free(text), text)
+        for text in ("Samsung_SSD_970_EVO_1TB", "Intel_Xeon_E5_2680v4", "WD_BLACK_SN850X_2TB"):
+            self.assertEqual(redact.scrub_free(text), text)
 
     def test_most_random_keys(self):
         rng = random.Random(5)

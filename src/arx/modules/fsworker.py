@@ -890,9 +890,10 @@ def glob_all(pattern: str, most: int = 8192, limit: int = 1024, until: float | N
     if hits is None or not hits.cut:
         return hits
     parts = pattern.split("/")
-    at = next((i for i, x in enumerate(parts) if re.search(r"[*?\[]", _LITERAL.sub("", x))), len(parts) - 1)
-    if at == len(parts) - 1:               # una sola carpeta: toda de una vez
+    wild = [i for i, x in enumerate(parts) if re.search(r"[*?\[]", _LITERAL.sub("", x))]
+    if len(wild) < 2:                      # como mucho una ruta por cada nombre de una carpeta: toda de una vez
         return hits if most <= limit else glob(pattern, most) or hits
+    at = wild[0]
     bases = glob_all("/".join(parts[:at + 1]), most, limit, until)
     if bases is None:
         return hits
