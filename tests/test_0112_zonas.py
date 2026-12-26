@@ -633,6 +633,7 @@ class Marks(unittest.TestCase):
             deep = os.path.join(a, *("d" for _ in range(bpflsm.ZONE_DEPTH + 8)))
             os.makedirs(deep)
             g = gate_with(FakeLibc(), [a])
+            self.addCleanup(lambda: [os.close(fd) for fd in g.top_fds.values()])
             g.bpf = mock.Mock(walking=True, walk_depth=bpflsm.ZONE_DEPTH, roots={a: b""})
             asked = []
             g._mark = lambda flags, mask, path, fd: asked.append(path) or True
@@ -644,6 +645,7 @@ class Marks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as home:
             self.tree(a, ["d1", "d2", "d3"])
             g = gate_with(libc, [a], cap=10)
+            self.addCleanup(lambda: [os.close(fd) for fd in g.top_fds.values()])
             unmarked = []
             g._unmark_handle, g._still_inside = unmarked.append, lambda h: False
             self.assertEqual(g._walk_dirs(), 4)

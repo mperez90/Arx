@@ -238,6 +238,8 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
           # la pista del apagado los llama al empezar run_service; aquí aún no existen (create)
           mock.patch.object(selfprotect, "gate_places", nothing, create=True),
           mock.patch.object(selfprotect, "wait_places", lambda: True, create=True),
+          # un gate de verdad en esta máquina no cuenta: run_service esperaría en reposo a que se fuera
+          mock.patch.object(selfprotect, "other_gate", lambda *x, **k: None),
           mock.patch.object(opwrites, "Tracker", Tracker),
           mock.patch.object(provenance, "system_root", lambda: ""),
           mock.patch.object(gate, "_sd_notify", notify),
@@ -260,6 +262,8 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
         with contextlib.redirect_stdout(r["out"]):
             try:
                 gate.run_service({"gate": {"mode": "observe"}})
+            except KeyboardInterrupt:   # quien pasa las pruebas las corta
+                raise
             except BaseException as e:   # noqa: BLE001
                 r["err"] = e
             r["back"] = time.monotonic()
@@ -1436,6 +1440,20 @@ class T(unittest.TestCase):
         self.skipTest("su motivo")
     def test_sin_pids(self):
         pass
+
+class Hija(T):
+    def setUp(self):
+        super().setUp()
+        self.primero = ran[-1]               # lo que puso el de su base
+    def test_hereda(self):
+        self.assertNotEqual(os.getpid(), {os.getpid()})
+
+class Pid(T):
+    def setUp(self):
+        self.pid = {os.getpid()}             # el inventado, en el setUp y no en la prueba
+        super().setUp()
+    def test_del_setup(self):
+        self.assertNotEqual(os.getpid(), self.pid)
 """)
         sys.path.insert(0, d.name)
         self.addCleanup(sys.path.remove, d.name)
@@ -1451,6 +1469,11 @@ class T(unittest.TestCase):
         self.assertEqual(got, {"test_pasa": (0, 0, []), "test_falla": (1, 0, []), "test_se_salta": (0, 0, ["su motivo"]),
                                "test_sin_pids": (0, 0, [])})
         self.assertEqual(mod.ran, ["test_sin_pids"])         # de las otras, aquí no corrió ni su setUp
+        for t in (mod.Hija("test_hereda"), mod.Pid("test_del_setup")):       # ni el de una clase que hereda
+            r = unittest.TestResult()
+            t.run(r)
+            self.assertEqual((r.errors, r.failures, r.testsRun), ([], [], 1))
+        self.assertEqual(mod.ran, ["test_sin_pids"])
         with mock.patch.dict(os.environ, {_fakeproc.ELSEWHERE: str(_fakeproc.ELSEWHERE_MAX)}):
             r = unittest.TestResult()
             mod.T("test_pasa").run(r)

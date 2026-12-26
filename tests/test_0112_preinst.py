@@ -522,6 +522,25 @@ class TheDebUpgrade(_Scripts):
         self.assertIn("governed by Arx accounts", r.stderr)
         self.assertNotIn("conflict-stop arx.service", calls)
 
+    def test_no_answer_with_what_the_gate_sealed_is_refused_too(self):
+        os.makedirs(os.path.join(self.d, "var/lib/arx"), exist_ok=True)
+        self.put("verdict.rc", "124")
+        for text, rc in (('{"governs": true}', 1), ('{"photos": {"config": {"accounts_since": 17.5}}}', 1),
+                         ('{"governs": false, "photos": {"config": {"accounts_since": null}}}', 0)):
+            with open(os.path.join(self.d, "var/lib/arx/gate-auth.json"), "w", newline="\n") as f:
+                f.write(text)
+            r, _calls = self.preinst()
+            self.assertEqual(r.returncode, rc, (text, r.stderr))
+
+    def test_every_script_asks_the_same_way(self):
+        said = []
+        for name in ("build-deb.sh", "build-rpm.sh", "dpkg-guard"):
+            with open(os.path.join(os.path.dirname(__file__), "..", "packaging", name), encoding="utf-8", newline="\n") as f:
+                lines = f.read().replace("\\\\\n", "\\\n").split("\n")
+            said += ["\n".join(lines[i:i + 2]) for i, line in enumerate(lines) if line.startswith("governed()")]
+        self.assertEqual(len(said), 6)
+        self.assertEqual(len(set(said)), 1, set(said))
+
     def test_a_stop_already_under_way_has_to_end_for_real(self):
         self.put("arx.service.state", "deactivating")
         self.put("arx.service.refuse", "")

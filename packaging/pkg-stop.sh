@@ -180,6 +180,25 @@ if now != had:
     os.replace(t, p)
 ' $arx_downgrade_units 2>/dev/null || true
 }
+# arx_forget_table: the older version writes Arx's nftables table with its own rules. What Arx noted about the table being
+# whole is of the one that leaves, so when it comes back it reads the table as written by another version
+arx_forget_table() {
+  arx_py=$(command -v python3 || true)
+  [ -n "$arx_py" ] && [ -f /var/lib/arx/nft_table.json ] || return 0
+  "$arx_py" -I -S -c '
+import json, os
+p = "/var/lib/arx/nft_table.json"
+with open(p, encoding="utf-8") as f:
+    had, st = json.load(f), os.fstat(f.fileno())
+if had.pop("tag", None) is not None:
+    t = p + ".left"
+    with os.fdopen(os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, st.st_mode & 0o777), "w") as f:
+        json.dump(had, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(t, p)
+' 2>/dev/null || true
+}
 # arx_finish_downgrade: what follows the gate leaving; idempotent, so the old postrm («upgrade <older>») finishes it when
 # the prerm was cut halfway. With the gate still running nothing is touched (its drop-in stays while it lives).
 arx_finish_downgrade() {
@@ -208,6 +227,7 @@ arx_finish_downgrade() {
   systemctl disable --now arx-txwatch.timer 2>/dev/null || true
   rm -f $arx_downgrade_units
   arx_unseal_units
+  arx_forget_table
   for arx_d in /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d \
       /etc/systemd/system/arx.service.d /etc/systemd/system/arx.slice.d; do
     rmdir "$arx_d" 2>/dev/null || true

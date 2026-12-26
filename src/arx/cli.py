@@ -164,9 +164,8 @@ def cmd_service(args: argparse.Namespace) -> int:
     # rc14: quitar el servicio es apagar Arx; reinstalarlo cambia su modo: «configure». Quitarlo con el permiso de
     # desinstalación (el prerm del paquete) no vuelve a preguntar
     if args.saction == "uninstall":
-        from arx import accounts
         from arx.modules import upgrade_permit
-        if accounts.governed() and not upgrade_permit.permitted("remove") \
+        if upgrade_permit.governed() and not upgrade_permit.permitted("remove") \
                 and not _account_ok("configure", "service uninstall"):
             return 1
     if args.saction == "install" and os.path.exists("/etc/systemd/system/arx.service") \
