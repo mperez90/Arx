@@ -479,23 +479,32 @@ def _m7_day() -> str:
     from arx import config, notify
     from arx.modules import baseline, guard, metrics, sensors
 
+    from arx.modules.response import netmem
     from arx.modules import logcursor   # 0.1.2 (04-M9): las 24 h desde el final, no el fichero entero
     since = datetime.now(timezone.utc) - timedelta(hours=24)
     groups = adopted_mat = adopted_pkg = 0
     acc_new: dict = {}
     acc_lvl: list = []
+    settled, origins = 0, set()
     for e in logcursor.recent(config.state_dir() / "incidents.jsonl", since=since.isoformat()):
         k = e.get("kind")
         groups += k == "incident_group"
         adopted_mat += k == "adopted_while_maturing"
         adopted_pkg += k == "package_update_adopted"
         t = e.get("target") if isinstance(e.get("target"), dict) else {}
+        if e.get("finding_kind") in ("auth_bruteforce", "port_scan", "intel_ip") and e.get("tier") == 1 and e.get("revert") \
+                and netmem._public_net(t.get("ip")):
+            settled += 1
+            origins.add(t["ip"])
         if e.get("finding_kind") in ("account_new", "account_new_powerful") and t.get("user"):
             acc_new[str(t["user"])] = t.get("level")
         elif e.get("finding_kind") == "account_level_changed" and t.get("user"):
             acc_lvl.append((str(t["user"]), t.get("previous"), t.get("level")))
     out = [tr("Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.",
               groups=groups, mat=adopted_mat, pkg=adopted_pkg)]
+    if settled:   # HTV-B127: los que no avisan uno a uno
+        out.append(tr("Attacks from the internet that Arx blocked by itself: {n}, from {ips} address(es).", n=settled,
+                      ips=len(origins)))
     if acc_new or acc_lvl:   # 0.1.3 (§9-5): las cuentas nuevas y los cambios de nivel, también los que no se empujaron
         out.append(_accounts_day(acc_new, acc_lvl))
     base = baseline.load()

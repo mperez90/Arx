@@ -95,7 +95,10 @@ _verdict_stats_path = metrics.verdict_stats_path
 
 _SEV_RANK = notify.SEV_RANK
 SUID_EVERY_S = 3600          # el recorrido SUID es caro: cada hora, no cada barrido
-SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio (ver la medida en las notas de 0.1.2)
+SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio
+# 1 ms frente a 2 ms, Debian 13 con 2 CPU y dos hilos calculando, tres pasadas de 60 s cada uno: un hilo que despierta
+# sigue con p50 1,2-1,3 ms y p99 5,7-6,8 ms frente a p50 2,2-2,3 ms y p99 10,8-10,9 ms; CPU igual (1,0) y el trabajo
+# hecho no se distingue entre pasadas (5700-10000 frente a 5600-8100 por segundo)
 # ── minuto cero (rc7, punto 4 de Mauricio) ────────────────────────────────────
 # El guardián vigila desde que se instala, también mientras aprende: lo inequívoco se avisa y se contiene ya; lo que
 # depende de «lo normal de este servidor» (ejecutables, servicios, puertos, destinos nuevos…) es aprendizaje hasta que
@@ -672,7 +675,7 @@ _hunting = threading.Event()
 
 def _hunt_due(cfg: dict | None) -> bool:
     from arx.ai import hunter
-    return not _hunting.is_set() and hunter.due(config.load_config() or cfg)
+    return not _hunting.is_set() and hunter.due(cfg or config.load_config())
 
 
 def _hunt_safely(cfg: dict | None) -> None:
@@ -693,7 +696,7 @@ def _pending_due(cfg: dict | None) -> bool:
     from arx.modules import pause
     if pause.active():   # rc14: en la pausa de mantenimiento la IA no decide pendientes
         return False
-    return pendings.due(config.load_config() or cfg)
+    return pendings.due(cfg or config.load_config())
 
 
 def _pending_safely(cfg: dict | None, base: dict | None) -> None:
@@ -704,7 +707,7 @@ def _pending_safely(cfg: dict | None, base: dict | None) -> None:
 
 def _pending_apply(cfg: dict | None, enforce: bool) -> None:
     from arx.ai import pendings
-    pendings.apply_queued(config.load_config() or cfg or {}, enforce)
+    pendings.apply_queued(cfg or config.load_config() or {}, enforce)
 
 
 def _retro_hunt(cfg: dict | None, protect: bool) -> None:
@@ -2425,6 +2428,17 @@ def _verdicts_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -
     return verdicts
 
 
+_MD_HEADING = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
+_MD_STRONG = re.compile(r"(?<![\w/*])\*\*(?=\S)([^*\n]*[^*\s])\*\*(?![\w/*])")   # «/a/**/b» es una ruta, no negrita
+_MD_CODE = re.compile(r"`([^`\n]+)`")
+
+
+def _console_text(text: str) -> str:
+    """El texto de la IA para la consola y el journal, que no pintan Markdown: sin las marcas de título, negrita y
+    código; lo que dicen se queda igual."""
+    return _MD_CODE.sub(r"\1", _MD_STRONG.sub(r"\1", _MD_HEADING.sub("", text)))
+
+
 def _print_sweep(findings: list[dict], outcomes: list[dict], verbose: bool) -> None:
     if not findings:
         print(tr("  no deviations from the baseline ✓"))
@@ -2654,7 +2668,7 @@ def _auditwake_status() -> dict:
 def persist_watch_status() -> dict:
     """Solo desde el bucle del guardián: jamás escribir disco antes de un FAN_ALLOW."""
     _quietly(filewatch.refresh, None)  # arx-gate retiene las aperturas sensibles; si no está, notificación
-    from arx.modules import execfanwatch, netnew
+    from arx.modules import execfanwatch, netcover, netnew
     _quietly(execfanwatch.refresh, None)
     state = {"process": execwatch.status(), "sensitive_files": filewatch.status(),
              "config_events": events.status(_events[0]), "audit_events": _quietly(_auditwake_status, {}),
@@ -2663,6 +2677,7 @@ def persist_watch_status() -> dict:
              "conn_watch": {k: v for k, v in netnew.status().items() if k not in ("beat", "last")},
              "dns_watch": dnswatch.status(),
              "journal": sensors.follow_status(),
+             "net_cover": {k: netcover._state[k] for k in ("mode", "tls")},
              "vitals": vitals.status(),
              "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     config.write_json(_watch_path(), state, soft=True)
@@ -2805,6 +2820,7 @@ class SlowLayer:
         self.queue: list[tuple[dict, dict]] = []
         self.last_llm: float | None = None  # monotonic() cuenta desde el arranque: no usar 0
         self.min_interval = int(cfg.get("llm_min_interval_s", LLM_MIN_INTERVAL_S))
+        self._settled = [0, 0]   # (día, ataques de internet ya bloqueados de los que se avisó hoy)
         self._open_groups: dict = {}  # M2: (causa, clave) → {sev, at} abiertos 5 min (no re-avisar si no sube)
         self._jobs: queue.Queue = queue.Queue(maxsize=self.MAX_PENDING)
         self._done: queue.Queue = queue.Queue()
@@ -2852,6 +2868,27 @@ class SlowLayer:
         pend = notify.take_deferred()
         if pend:
             notify.send(explain.quiet_digest(pend, channel=self._chan()), self.cfg)
+
+    SETTLED_PER_DAY = 3   # HTV-B127: unos 130 al día en un servidor abierto a internet, todos ya bloqueados
+
+    def _only_in_summary(self, g: dict, now: float | None = None) -> bool:
+        """Un ataque de red desde internet que Arx ya bloqueó no pide nada a nadie: los primeros de cada día avisan y los
+        demás van en el resumen diario (y en `arx status`). Nunca lo crítico, lo de la red propia, lo de un origen donde
+        también entra gente de aquí ni lo que no quedó bloqueado; ni si no hay resumen o se pidió avisar de más."""
+        from arx.ai import operator
+        from arx.modules.response import netmem
+        if g["sev"] == "crit" or notify.min_sev(self.cfg) != "high" \
+                or (self.cfg.get("notify") or {}).get("daily_report") is False or not operator.settled(g):
+            return False
+        for f, _o in g["members"]:
+            t = f.get("target") if isinstance(f.get("target"), dict) else {}
+            if f.get("kind") == "flood" or t.get("known") or not netmem._public_net(t.get("ip")):
+                return False
+        day = int((time.time() if now is None else now) // 86400)
+        if self._settled[0] != day:
+            self._settled = [day, 0]
+        self._settled[1] += 1
+        return self._settled[1] > self.SETTLED_PER_DAY
 
     # ── el hilo del modelo ───────────────────────────────────────────────────
     LOW_INCIDENTS_PER_BATCH = 5   # lo leve que se juzga por lote; el resto se queda con la capa determinista
@@ -3089,13 +3126,17 @@ class SlowLayer:
             san = explain.safe_telegram if chan == "telegram" else explain.safe_term
             self._open_groups = {k: v for k, v in self._open_groups.items()
                                  if now_m - v["at"] <= 300}  # HZ#M2-6: podar los cerrados (>5 min)
-            fresh, late = [], []  # HZ#M2-4: un grupo queda abierto 5 min; si no sube severidad ni entra un crit, línea
+            fresh, late, last_today = [], [], False  # HZ#M2-4: un grupo queda abierto 5 min; si no sube severidad ni entra un crit, línea
             for g in groups:
                 gk = (g["cause"], str(g["key"]))
                 prev = self._open_groups.get(gk)
                 rose = bool(prev and explain._SEV_ORDER.get(g["sev"], 9) < explain._SEV_ORDER.get(prev["sev"], 9))
                 again = any(o.get("renotify") for _f, o in g["members"])  # subió de gravedad o cerró su ventana: se dice
                 if not prev or now_m - prev["at"] > 300 or rose or g["sev"] == "crit" or again:
+                    before = self._settled[1]
+                    if not again and self._only_in_summary(g):
+                        continue
+                    last_today = last_today or before < self._settled[1] == self.SETTLED_PER_DAY
                     fresh.append(g)
                     self._open_groups[gk] = {"sev": g["sev"], "at": now_m}
                 else:
@@ -3104,6 +3145,9 @@ class SlowLayer:
             if fresh:
                 _quietly(lambda: intel.annotate([f for g in fresh for f, _o in g["members"]]), None)
                 parts.append(explain.batch_alert(fresh, assessment, channel=chan))
+                if last_today:
+                    parts.append(tr("The attacks from the internet that Arx blocks by itself for the rest of today go in "
+                                    "the daily summary."))
             for g in late:  # ya avisado y sin subir: una sola línea, no una alerta completa (título desinfectado)
                 parts.append(tr("+{n} in «{title}» (already alerted)", n=len(g["members"]),
                                 title=san(str(g.get("title", "")))))
@@ -3788,14 +3832,14 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             if not once and _quietly(lambda: _canary_echo_due(cfg_now), False):   # 0.1.2 · canarios: el eco externo
                 from arx.modules import canaryecho
                 _spawn(canaryecho.sync_safely, "arx-canary-echo", cfg_now)
-            if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
+            if not once and _quietly(lambda: telemetry.due(cfg=cfg_now), False):   # solo con el «sí» del dueño
                 _spawn(telemetry.send_safely, "arx-telemetry")
-            if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo
+            if not once and protect and _quietly(lambda: _hunt_due(cfg_now), False):   # rc10: el cazador con IA, en su hilo
                 _spawn(_hunt_safely, "arx-hunt", cfg)
-            if not once and protect and _quietly(lambda: _pending_due(cfg), False):   # rc13: la IA y lo que espera
+            if not once and protect and _quietly(lambda: _pending_due(cfg_now), False):   # rc13: la IA y lo que espera
                 _spawn(_pending_safely, "arx-pending", cfg, base)
             if not once:   # lo que la IA decidió sobre los pendientes se ejecuta aquí, en el hilo del guardián
-                _quietly(lambda: _pending_apply(cfg, enforce), None)
+                _quietly(lambda: _pending_apply(cfg_now, enforce), None)
             if not once and response._is_linux_root():   # rc13: lo sensible pedido desde fuera, cuando vence su espera
                 from arx.modules import remote
                 _quietly(lambda: remote.run_due(cfg_now), [])
@@ -3859,7 +3903,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if not once or protect:   # una intrusión confirmada se contiene en el acto (y lo pendiente sin respuesta, al minuto)
             signals = _last_signals[0] if _last_signals[0] is not None else findings
             for rep in _quietly(functools.partial(_intrusions, signals, cfg, protect), []) or []:
-                print("\n  ⚠ " + str(rep.get("summary") or "").replace("\n", "\n  "))
+                print("\n  ⚠ " + _console_text(str(rep.get("summary") or "")).replace("\n", "\n  "))
         new = [o for o in outcomes if o.get("new")]
         if verbose or new or once:
             print(tr("\n— sweep {v} —", v=baseline._now()))
@@ -3878,9 +3922,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             print(tr("  ⚠ the analysis failed ({name}); local defense continues.",
                      name=type(e).__name__))
         if assessment:
-            print(tr("\n▸ Engine (LLM):\n  ") + assessment.replace("\n", "\n  "))
+            print(tr("\n▸ Engine (LLM):\n  ") + _console_text(assessment).replace("\n", "\n  "))
         for rep in slow.reports:
-            print("\n" + rep["summary"])
+            print("\n" + _console_text(rep["summary"]))
         if not once and response._is_linux_root():
             from arx.modules import witness
             _quietly(lambda: witness.note_sweep(enforce, interval), None)  # el latido dice cuándo barrió por última vez

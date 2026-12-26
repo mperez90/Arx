@@ -947,7 +947,7 @@ def undo(ref: str, now=None) -> tuple[bool, str]:
         return False, tr("several actions match {q}: be more specific", q=ref)
     it = hits[0]
     if it["kind"] == "quarantine":
-        done = quarantine.restore_quarantined(it["id"])
+        done = quarantine.restore_quarantined(it["id"], by_hand=True)
         ok = quarantine.restore_done(done)
         return ok, str(done)
     if it["kind"] == "account":

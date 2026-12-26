@@ -887,7 +887,7 @@ def glob_all(pattern: str, most: int = 8192, limit: int = 1024, until: float | N
     if until is not None and time.monotonic() >= until:
         return None
     hits = glob(pattern, limit)
-    if hits is None or not hits.cut:
+    if hits is None or not was_cut(hits):
         return hits
     parts = pattern.split("/")
     wild = [i for i, x in enumerate(parts) if re.search(r"[*?\[]", _LITERAL.sub("", x))]

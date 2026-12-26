@@ -31,9 +31,9 @@ def _execute_tier2(finding: dict, accept_lockout: bool = False) -> str:
     if not _base._is_linux_root():
         return tr("ready to run on the target (requires Linux + root)")
     if kind == "integrity" and target.get("path"):
-        return vault._restore_from_vault(str(target.get("file") or ""), only=str(target["path"]))
+        return vault._restore_from_vault(str(target.get("file") or ""), only=str(target["path"]), kind=kind)
     if kind == "integrity" and target.get("file"):
-        return vault._restore_from_vault(str(target["file"]))
+        return vault._restore_from_vault(str(target["file"]), kind=kind)
     if kind == "login_users" and target.get("user"):
         by = tr("you, with your authorization word")
         reason = accounts_lock._session_only_reason(str(target["user"]).partition("@")[0])

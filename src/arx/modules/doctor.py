@@ -15,6 +15,8 @@ import os
 import platform
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -288,7 +290,7 @@ def check_file_watch(c: dict) -> dict:
 def check_vitals(c: dict) -> dict:
     """Sensores muertos o relanzados, detectores que fallan, barridos fallidos y disco: lo que antes solo se veía en el
     journal, si alguien lo miraba."""
-    from arx.modules import gate, guard, vitals
+    from arx.modules import gate, guard, netcover, vitals
     w = guard.watch_status()
     v = w.get("vitals") if isinstance(w, dict) else None
     if not v:
@@ -299,6 +301,8 @@ def check_vitals(c: dict) -> dict:
         gate_silenced = gate.status().get("silenced")
     except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
         gate_silenced = None
+    if rules := netcover.rules_problem(w):
+        warn = [*warn, rules]
     net = _net_watch_problems(w)
     note = vitals.silenced_note(v, gate_silenced)
     if note and (bad or warn or net):
@@ -837,6 +841,20 @@ def check_telemetry(c: dict) -> dict:
     return _check("telemetry", status, " · ".join(parts), fix)
 
 
+def _net_why(e: Exception) -> str:
+    """Por qué no se llegó, en palabras: el nombre de la clase del error no le dice nada a quien lo lee."""
+    cause = getattr(e, "reason", e)
+    if isinstance(cause, socket.gaierror):
+        return tr("the name does not resolve")
+    if isinstance(cause, TimeoutError):
+        return tr("no answer in time")
+    if isinstance(cause, ConnectionRefusedError):
+        return tr("connection refused")
+    if isinstance(cause, ssl.SSLError):
+        return tr("no secure connection was possible")
+    return tr("the connection failed")
+
+
 def _healthz(endpoint: str) -> dict:
     parts = urllib.parse.urlsplit(endpoint)
     url = f"{parts.scheme}://{parts.netloc}/healthz"
@@ -845,7 +863,7 @@ def _healthz(endpoint: str) -> dict:
                                     timeout=5) as r:  # noqa: S310 (https fijo)
             code = r.status
     except (urllib.error.URLError, OSError, ValueError) as e:
-        return {"status": WARN, "detail": tr("collector unreachable ({why})", why=type(e).__name__),
+        return {"status": WARN, "detail": tr("collector unreachable ({why})", why=_net_why(e)),
                 "fix": tr("check this host's outbound network; Arx works without the collector")}
     if code != 200:
         return {"status": WARN, "detail": tr("collector answered {code}", code=code),

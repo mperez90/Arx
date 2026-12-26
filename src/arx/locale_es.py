@@ -972,6 +972,8 @@ ES = {
         "  dentro del objetivo   {verdict}",
     "  automatic actions     {automatic_actions}":
         "  acciones automáticas  {automatic_actions}",
+    "  put back by you, with no finding type on record  {n}":
+        "  devueltos por ti, sin tipo de hallazgo en el registro  {n}",
     "  accounts locked by the model  {accounts_locked_by_model}":
         "  cuentas que bloqueó el modelo  {accounts_locked_by_model}",
     "  model verdicts        {valid}/{asked} valid  ({absent} missing)":
@@ -2642,6 +2644,10 @@ ES = {
         'Consumo de Arx: {rss} MiB RSS · {cpu} s CPU total',
     'Deferred during quiet hours: {d}': 'Diferido en horas de silencio: {d}',
     # ── M7: resumen del día ──
+    'The attacks from the internet that Arx blocks by itself for the rest of today go in the daily summary.':
+        'Los ataques desde internet que Arx bloquea solo durante el resto de hoy van en el resumen diario.',
+    'Attacks from the internet that Arx blocked by itself: {n}, from {ips} address(es).':
+        'Ataques desde internet que Arx bloqueó solo: {n}, desde {ips} dirección(es).',
     'Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.':
         'Hoy: {groups} incidente(s) agrupado(s); adoptados {mat} durante la maduración, {pkg} por actualización.',
     '⚠ Baseline sealed immature ({pct} %): keep learning or arx learn --auto':
@@ -2876,6 +2882,16 @@ ES = {
         'colector inalcanzable ({why})',
     "check this host's outbound network; Arx works without the collector":
         'revisa la red saliente de este host; Arx funciona sin el colector',
+    'the name does not resolve':
+        'el nombre no se resuelve',
+    'no answer in time':
+        'no contesta a tiempo',
+    'connection refused':
+        'conexión rechazada',
+    'no secure connection was possible':
+        'la conexión segura no llegó a establecerse',
+    'the connection failed':
+        'la conexión falló',
     'collector answered {code}':
         'el colector contestó {code}',
     'try again later; Arx works without the collector':
@@ -12625,6 +12641,18 @@ ES = {
         'la imagen de contenedor {name}',
     'Kubernetes pod {name}':
         'el pod de Kubernetes {name}',
+    'container at {src}':
+        'el contenedor en {src}',
+    'container {runtime} {cid}':
+        'el contenedor {runtime} {cid}',
+    'Kubernetes pod {name} (host network)':
+        'el pod de Kubernetes {name} (red del equipo)',
+    'user service {unit} of {owner}':
+        'el servicio de usuario {unit} de {owner}',
+    'scheduled job of {user}':
+        'la tarea programada de {user}',
+    'login session of {user}':
+        'la sesión de {user}',
     'a program Arx could not identify, through {via},':
         'un programa que Arx no pudo identificar, a través de {via},',
     'off in the configuration ({key})':
@@ -14149,6 +14177,38 @@ ES = {
         "sin cuenta",
     "a program of this account holds a tunnel towards another network: {detail}":
         "un programa de esta cuenta tiene un túnel hacia otra red: {detail}",
+    "a remote access program is normal when somebody of yours installed it: check who did and which account it runs as":
+        "un programa de acceso remoto es normal cuando lo instaló alguien tuyo: mira quién lo hizo y con qué cuenta corre",
+    "; the connection said it was for {name}, which is not what this server asked for":
+        "; la conexión decía que era para {name}, que no es lo que preguntó este servidor",
+    "its program is in a folder for temporary files, or its file is no longer there":
+        "su programa está en una carpeta de ficheros temporales, o su fichero ya no está",
+    "its file has the name of another program":
+        "su fichero tiene el nombre de otro programa",
+    "it runs as the account of a service":
+        "corre con la cuenta de un servicio",
+    "a service started it that is another program":
+        "lo arrancó un servicio que es otro programa",
+    "it runs inside a container that is made for something else":
+        "corre dentro de un contenedor que está hecho para otra cosa",
+    "the account {name}":
+        "la cuenta {name}",
+    "{who} called {tool}, a service that gives access to this server from outside":
+        "{who} llamó a {tool}, un servicio que da acceso a este servidor desde fuera",
+    "{who} runs {tool} ({program}), which gives access to this server from outside without opening a port":
+        "{who} ejecuta {tool} ({program}), que da acceso a este servidor desde fuera sin abrir un puerto",
+    "{who} runs {program}, which keeps a connection to the outside open and through it enters this same server":
+        "{who} ejecuta {program}, que mantiene abierta una conexión con fuera y por ella entra en este mismo servidor",
+    "Somebody is entering this server through it now":
+        "Alguien está entrando ahora por él en este servidor",
+    "Also, {reason}":
+        "Además, {reason}",
+    "it was installed from its package and is now in the list of what is normal here: if nobody of yours did it, remove it":
+        "se instaló desde su paquete y ya está en la lista de lo normal aquí: si no lo hizo nadie tuyo, quítalo",
+    "whoever controls the other end can enter this server past its firewall: if it is yours, arx accept; if not, stop the program and find out who put it there":
+        "quien controle el otro extremo puede entrar en este servidor sin pasar por su cortafuegos: si es tuyo, arx accept; si no, para el programa y averigua quién lo puso",
+    "a program of this account lets somebody in from outside: {detail}":
+        "un programa de esta cuenta deja entrar a alguien desde fuera: {detail}",
     "a program of this account writes its own network packets: {detail}":
         "un programa de esta cuenta escribe sus propios paquetes de red: {detail}",
     "a program of this account talks with the outside in a way Arx warned about: {detail}":
@@ -16259,6 +16319,8 @@ ES = {
         'rehacer lo que arranca el servidor es decisión tuya, y tiene que ser antes de que reinicie',
     'a hook or a module of yours is accepted once (arx accept)':
         'un gancho o un módulo tuyo se acepta una vez (arx accept)',
+    'the nftables rules that read the name each encrypted connection calls did not load: what is sent is counted by address':
+        'no se han cargado las reglas de nftables que leen a qué nombre llama cada conexión cifrada: lo que se envía se cuenta por dirección',
     'what Arx cannot open it compares whole':
         'lo que Arx no puede abrir lo compara entero',
     'the 90-day record of steps is gone':

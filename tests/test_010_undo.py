@@ -83,7 +83,7 @@ class Undo(unittest.TestCase):
 
     def test_a_quarantined_file_goes_back(self):
         with mock.patch.object(r, "list_quarantine", lambda: [{"id": "q-123", "origin": "/etc/shadow", "at": iso(NOW)}]), \
-                mock.patch.object(r, "restore_quarantined", lambda qid: "restaurado a /etc/shadow"):
+                mock.patch.object(r, "restore_quarantined", lambda qid, **_kw: "restaurado a /etc/shadow"):
             ok, _msg = r.undo("q-123", NOW)
         self.assertTrue(ok)
 
