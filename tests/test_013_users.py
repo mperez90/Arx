@@ -474,6 +474,18 @@ class GuardAlert(Tree):
         from arx import kinds
         self.assertTrue(all(kinds.known(k) for k in ("account_new_powerful", "account_new", "account_level_changed")))
 
+    def test_a_program_running_for_a_moment_is_not_a_change_of_level(self):
+        """_apt mientras corre apt: Sin acceso → Bajo → Sin acceso, sin aviso. Un servicio suyo sí lo cambia."""
+        self.accounts([("quiet", 105, "/usr/sbin/nologin", "!")])
+        self.run_guard(("a",))
+        self.over = {"procs": {105: ["http", "https"]}}
+        self.assertEqual(self.run_guard(("b",)), [])
+        self.over = {}
+        self.assertEqual(self.run_guard(("c",)), [])
+        self.units = [*self.units, {"unit": "x.service", "user": "quiet", "code": []}]
+        got = self.by_user(self.run_guard(("d",)))
+        self.assertEqual({u: (f["target"]["previous"], f["target"]["level"]) for u, f in got.items()}, {"quiet": (0, 1)})
+
     def test_a_level_change_up_and_down_says_both_levels_and_what_changed_it(self):
         self.run_guard(("a",))
         self.accounts(group={"sudo": "admin1,alice", "adm": "logger", "docker": "deploy"})
@@ -1405,6 +1417,46 @@ class Minor(Tree):
         self.assertEqual(users.UNCHECKED_WHY[bwrap], "unverified")
         self.origin = {"bubblewrap": "local"}
         self.assertIsNone(users.packaged_setuid(bwrap, "bubblewrap"))
+
+    def test_a_package_that_lists_the_path_as_it_was_before_the_merged_usr(self):
+        """Ubuntu 24.04: fuse3 lista «bin/fusermount3» y el fichero es /usr/bin/fusermount3."""
+        from arx.modules import pkgdb
+        self.assertEqual(users._listed_as("/usr/bin/fusermount3"), ["usr/bin/fusermount3", "bin/fusermount3"])
+        self.assertEqual(users._listed_as("/usr/lib/x/helper"), ["usr/lib/x/helper", "lib/x/helper"])
+        bwrap, info = self.sealed_host({"bubblewrap": True})
+        old = bwrap.replace("/usr/bin/", "/bin/")
+        with open(os.path.join(info, "bubblewrap.md5sums"), encoding="utf-8") as f:
+            line = f.read()
+        with open(os.path.join(info, "bubblewrap.md5sums"), "w", encoding="utf-8") as f:
+            f.write(line.replace(bwrap.lstrip("/"), old.lstrip("/")))
+        with mock.patch.object(pkgdb, "variants", lambda p: [p, p.replace("/usr/bin/", "/bin/")]):
+            for pkg in ("bubblewrap", "?"):
+                users._claims_memo.clear()
+                self.assertIs(users.packaged_setuid(bwrap, pkg), True, pkg)
+            with open(bwrap, "w") as f:
+                f.write("una copia de bash")
+            for pkg in ("bubblewrap", "?"):
+                users._claims_memo.clear()
+                self.assertIs(users.packaged_setuid(bwrap, pkg), False, pkg)
+
+    def test_while_the_whole_seal_is_made_again_it_is_a_note_not_a_critical(self):
+        """El sello no era el del registro: todo se vuelve a comprobar contra la firma y ya lo dice un crítico propio. Lo
+        que aún no se comprobó no es «otro fichero» si es el que dice su .md5sums; lo que no lo es, sí."""
+        bwrap, _info = self.sealed_host({"bubblewrap": None})
+        self.origin = {"bubblewrap": None}
+        rec = self.store["pkgs"]["bubblewrap:arm64"]
+        rec["lvl"] = "pending"
+        with mock.patch.object(users, "_real_transaction", lambda st, md5file: None):
+            self.assertIs(users.packaged_setuid(bwrap, "bubblewrap"), False)       # un cambio de versión sin explicar
+            self.store["tampered"] = {"at": 1}
+            self.assertIsNone(users.packaged_setuid(bwrap, "bubblewrap"))
+            self.assertEqual(users.UNCHECKED_WHY[bwrap], "unverified")
+            rec["prev"] = "0.10.0-1"                                               # y con uno sí: como siempre
+            self.assertIs(users.packaged_setuid(bwrap, "bubblewrap"), False)
+            rec.pop("prev")
+            with open(bwrap, "w") as f:
+                f.write("una copia de bash")
+            self.assertIs(users.packaged_setuid(bwrap, "bubblewrap"), False)
 
     def test_without_a_sealed_record_it_is_a_note_not_a_critical(self):
         bwrap, _info = self.sealed_host({})                                   # pkgseal aún no juzgó bubblewrap
