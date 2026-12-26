@@ -289,6 +289,49 @@ class Story(World):
         self.assertEqual([f["kind"] for f in self.sweep()], ["account_new"])   # nadie la explicó: sale
 
 
+    def test_installed_again_tells_once(self):
+        now = time.time()
+        self.windows["redis-server"].insert(0, {"t0": now - 900, "t1": now - 890, "ver": "5:7.0.15-1", "kind": "install"})
+        self.patch(pkgaccounts, "made", lambda: {"redis": {"line": "redis:x:108:", "at": now - 45, "auids": [],
+                                                          "packages": ["redis-server"]}})
+        out = self.sweep()
+        self.assertEqual(len(out), 1)
+        self.assertIn("cuenta de sistema redis", out[0]["detail"])
+
+    def test_the_package_that_was_asked_for_goes_first(self):
+        now = time.time()
+        w = dict(self.windows["redis-server"][0])
+        self.windows.update({"libatomic1": [w], "redis-tools": [w]})
+        history = os.path.join(self.tmp.name, "history.log")
+        day = lambda t: time.strftime("%Y-%m-%d  %H:%M:%S", time.localtime(t))  # noqa: E731
+        Path(history).write_text(
+            f"Start-Date: {day(now - 61)}\nCommandline: apt-get install redis-server\nRequested-By: mpz (1000)\n"
+            "Install: redis-server:arm64 (5:7.0.15-1), libatomic1:arm64 (14.2, automatic), redis-tools:arm64 (7, "
+            f"automatic)\nEnd-Date: {day(now - 49)}\n")
+        self.patch(pkgstory, "APT_HISTORY", history)
+        run = pkgstory.installs(now)[0]
+        self.assertEqual(pkgstory._apt_entry(run), (["mpz"], {"redis-server"}))
+        self.assertEqual(pkgstory._named(run, {"accounts": ["redis"]})[0], "redis-server")
+
+    def test_a_program_that_is_a_link(self):
+        real, link = os.path.join(self.tmp.name, "redis-check-rdb"), os.path.join(self.tmp.name, "redis-server")
+        Path(real).write_text("x")
+        os.symlink(real, link)
+        real = os.path.realpath(link)
+        self.owner.update({real: "redis-tools", link: "redis-tools"})
+        inside = [True]
+        self.patch(pkgtx, "transaction", lambda n, ts: {} if inside[0] else None)
+        self.assertEqual(pkgstory._program(link, {"redis-tools"}), "ok")
+        self.assertEqual(pkgstory._program(link, {"other"}), "no")
+        self.strict[real] = "no"
+        self.assertEqual(pkgstory._program(link, {"redis-tools"}), "no")
+        self.strict.clear()
+        self.owner[real] = "bash"                  # lleva a un fichero de otro paquete
+        self.assertEqual(pkgstory._program(link, {"redis-tools"}), "no")
+        self.owner[real], inside[0] = "redis-tools", False   # el enlace se cambió después
+        self.assertEqual(pkgstory._program(link, {"redis-tools"}), "no")
+
+
 class AccountTool(Base):
     """Qué escrituras de las cuentas atribuye `pkgtx` al script de un paquete."""
 

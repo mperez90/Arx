@@ -106,26 +106,35 @@ def _requester(run: dict) -> tuple[list, str]:
 
 
 def _apt_requester(run: dict) -> list[str]:
+    return _apt_entry(run)[0]
+
+
+def _apt_entry(run: dict) -> tuple[list[str], set[str]]:
+    """(quién, qué paquetes pidió por su nombre), de lo que anotó apt de esa instalación."""
     from arx.modules import actionlog
     try:
         with open(APT_HISTORY, "rb") as f:
             f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
             text = f.read().decode("utf-8", "replace")
     except OSError:
-        return []
-    out, start, by = [], None, None
+        return [], set()
+    out, asked, start, by, names = [], set(), None, None, set()
     for line in textlines(text):
         k, _, v = line.partition(": ")
         if k == "Start-Date":
             start, by = actionlog._local_epoch(v.replace("  ", " ").strip()), None
+            names = set()
         elif k == "Requested-By" and (m := re.match(r"^(\S+) \(\d+\)", v.strip())):
             by = m.group(1)
+        elif k == "Install":   # «redis-server:arm64 (7.0), libatomic1:arm64 (14.2, automatic)»
+            names = {m[1] for m in re.finditer(r"([^\s:,()]+)(?::\w+)? \(([^)]*)\)", v) if "automatic" not in m[2]}
         elif k == "End-Date" and start is not None:
             end = actionlog._local_epoch(v.replace("  ", " ").strip())
-            if by and end is not None and start <= run["t0"] + 2 and end >= run["t0"] - 2:
-                out.append(by)
+            if end is not None and start <= run["t0"] + 2 and end >= run["t0"] - 2:
+                asked |= names
+                out += [by] if by else []
             start = None
-    return out
+    return out, asked
 
 
 # ── cada pieza ───────────────────────────────────────────────────────────────
@@ -139,6 +148,21 @@ def _file(path: str, packages) -> str:
     if not pkg or pkg.partition(":")[0] not in packages:
         return "no"
     return guard._pkg_file_strict(path)
+
+
+def _program(path: str, packages) -> str:
+    """Lo que ejecuta una unidad. Un enlace (redis-server → redis-check-rdb) vale si lo puso la instalación en su propia
+    transacción y lleva a un fichero de ella."""
+    from arx.modules import guard, pkgtx, provenance
+    if not os.path.islink(path):
+        return guard._pkg_file_strict(path)
+    try:
+        pkg = provenance.package_of(path)
+    except provenance.NoAnswer:
+        return "pending"
+    if not pkg or pkg.partition(":")[0] not in packages or pkgtx.transaction(pkg, os.lstat(path).st_ctime) is None:
+        return "no"
+    return _file(os.path.realpath(path), packages)
 
 
 def _worst(verdicts: list[str]) -> str:
@@ -159,7 +183,7 @@ def _unit(unit: str, packages) -> str:
     if not entries:
         return "no"
     for path, argv in entries:
-        out += [guard._pkg_file_strict(p) for p in (path, *guard._interp_scripts(path, argv))]
+        out += [_program(path, packages)] + [guard._pkg_file_strict(p) for p in guard._interp_scripts(path, argv)]
     for path in guard._unit_env_files(unit):
         path = path.lstrip("-")
         if os.path.lexists(path) and guard._pkg_file_strict(path) != "ok":
@@ -204,7 +228,7 @@ def _item(f: dict, run: dict, now: float, base: dict) -> tuple[str, dict]:
     packages = run["packages"]
     if kind == "services":
         v = _unit(item, packages)
-        return ("no", {}) if v == "ok" and not baseline.accept("services", item) else (v, {"services": item})
+        return ("no", {}) if v == "ok" and not baseline.accept("services", item) else (v, {"services": [item]})
     if kind == "executables" and item.startswith("/"):
         v = _file(item, packages)
         own = v != "no"
@@ -212,7 +236,7 @@ def _item(f: dict, run: dict, now: float, base: dict) -> tuple[str, dict]:
             v = guard._pkg_file_strict(item)   # lo que puso en marcha la instalación, de otro paquete firmado
         if v == "ok" and (_harm(item, f) or own and not baseline.accept("executables", item)):
             return "no", {}
-        return v, {"programs": item} if own else {}
+        return v, {"programs": [item]} if own else {}
     if kind == "listen_ports" and target.get("port") and not target.get("gone"):
         if run["t1"] is not None and now - run["t1"] > PORT_AFTER_S:
             return "no", {}
@@ -224,7 +248,7 @@ def _item(f: dict, run: dict, now: float, base: dict) -> tuple[str, dict]:
                 ports[item] = {**by, "packages": sorted(packages), "at": now}
                 for old in sorted(ports, key=lambda p: ports[p]["at"])[:-MAX_PORTS]:
                     del ports[old]
-        return v, {"ports": item}
+        return v, {"ports": [item], "services": by.get("units", [])}   # (el servicio, aunque ya se conociera)
     return "no", {}
 
 
@@ -282,9 +306,9 @@ def _join(items: list[str], n: int = MAX_NAMED) -> str:
 
 
 def _named(run: dict, story: dict) -> list[str]:
-    """Los paquetes que aportan algo primero; del resto se dice cuántos son."""
+    """Los que se pidieron y los que aportan algo primero; del resto se dice cuántos son."""
     from arx.modules import provenance
-    count: dict[str, int] = {}
+    count: dict[str, int] = {p: 100 for p in _apt_entry(run)[1] if p in run["packages"]}
     paths = [(p, 1) for p in story.get("programs", [])]
     for unit in story.get("services", []):
         from arx.modules import guard
@@ -311,7 +335,7 @@ def _finding(run: dict, story: dict) -> dict:
     _who, by = _requester(run)
     manager = "dnf" if pkgdb.backend() == "rpm" else "apt"
     # se nombran los que dejaron algo; las bibliotecas que vinieron con ellos, en número
-    shown = names[:max(1, min(MAX_NAMED, len(story.get("services", [])) + len(tools)))]
+    shown = names[:max(1, min(MAX_NAMED, max(len(_apt_entry(run)[1] & set(packages)), len(story.get("services", [])) + len(tools))))]
     what = _join([f"{p} {re.sub('^[0-9]+:', '', packages[p])}".strip() for p in shown] +
                  [""] * (len(names) - len(shown)), len(shown))
     said = tr("{what} was installed (signed repository; {manager}, started by {who})", what=what, manager=manager,
@@ -341,14 +365,19 @@ def _finding(run: dict, story: dict) -> dict:
             "fp_key": f"{KIND}|{run['key']}"}
 
 
-def _tell(run: dict, now: float) -> dict | None:
+def _run_of(made: dict, runs: list[dict]) -> dict | None:
+    """La instalación en la que nació una cuenta: la última con su paquete que ya había empezado."""
+    return next((r for r in reversed(runs) if set(r["packages"]) & set(made["packages"]) and
+                 made["at"] >= r["t0"] - 5), None)
+
+
+def _tell(run: dict, runs: list[dict], now: float) -> dict | None:
     """El incidente de esta instalación, cuando ya ha dejado todo, o su puesta al día si después dejó algo más."""
     from arx.modules import pkgaccounts
     if run["t1"] is None:
         return None
     # una cuenta ya probada entra aunque su aviso propio no llegue (un grupo de cuentas se cuenta en otro sitio)
-    mine = [n for n, m in pkgaccounts.made().items() if set(m["packages"]) & set(run["packages"]) and
-            m["at"] >= run["t0"] - 5]
+    mine = [n for n, m in pkgaccounts.made().items() if _run_of(m, runs) is run]
     if mine:
         have = _load()["runs"].setdefault(run["key"], {}).setdefault("accounts", [])
         have += [n for n in mine if n not in have]
@@ -401,7 +430,7 @@ def absorb(findings: list[dict], base: dict) -> list[dict]:
                 f["postponed"] = True
             out.append(f)
         for r in runs:
-            if (told := _tell(r, now)) is not None:
+            if (told := _tell(r, runs, now)) is not None:
                 out.append(told)
         alive = {r["key"] for r in runs}
         for key in [k for k in d["runs"] if k not in alive][:max(0, len(d["runs"]) - MAX_RUNS)]:
@@ -445,7 +474,7 @@ def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict) -> 
         made = pkgaccounts.made().get(str(target.get("user")))
         if made is None or made["line"].split(":")[2] != str(target.get("uid")):
             return "hold" if pkgaccounts.waiting() else "no"
-        run = next((r for r in reversed(runs) if set(r["packages"]) & set(made["packages"])), None)
+        run = _run_of(made, runs)
         if run is None or barred(run):
             return "no"
         add(run, "accounts", str(target["user"]))
@@ -460,8 +489,9 @@ def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict) -> 
     for run in reversed(runs):
         v, part = _item(f, run, now, base) if not barred(run) else ("no", {})
         if v == "ok":
-            for key, item in part.items():
-                add(run, key, item)
+            for key, items in part.items():
+                for item in items:
+                    add(run, key, item)
             return "ok"
         verdicts.append(v)
     return "pending" if "pending" in verdicts else "no"
