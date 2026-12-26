@@ -1073,14 +1073,18 @@ def fresh_unowned_script(path: str, root: str = "") -> int | None:
 
 
 # ── el hilo y la cola ────────────────────────────────────────────────────────
-def descendants(pid: int) -> list[int]:
-    """Los procesos que cuelgan de `pid` (hijos, nietos…), leídos de /proc."""
+def descendants(pid: int, deadline: float | None = None) -> list[int]:
+    """Los procesos que cuelgan de `pid` (hijos, nietos…), leídos de /proc. Con `deadline` (time.monotonic), lo que dé
+    tiempo a leer: primero los números mayores que el suyo, donde están los que acaba de crear."""
     children: dict[int, list[int]] = {}
     try:
         names = [int(n) for n in os.listdir("/proc") if n.isdigit()]
     except OSError:
         return []
+    names.sort(key=lambda p: (p < pid, p))
     for p in names:
+        if deadline is not None and time.monotonic() > deadline:
+            break
         st = _stat(p)
         if st:
             children.setdefault(st[0], []).append(p)
@@ -1096,10 +1100,11 @@ def descendants(pid: int) -> list[int]:
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("execwatch.descendants", _err)
         pass
-    out, todo = [], [pid]
+    out, todo, seen = [], [pid], set()
     while todo:
         for c in children.get(todo.pop(), []):
-            if c not in out:
+            if c not in seen:
+                seen.add(c)
                 out.append(c)
                 todo.append(c)
     return out
@@ -1117,8 +1122,9 @@ def freeze_family(pid: int) -> list[dict]:
     seen = {pid}
     deadline = time.monotonic() + FREEZE_BUDGET_S
     for _ in range(5):
-        new = [c for c in descendants(pid) if c not in seen][:MAX_FAMILY - len(family)]
-        if not new or time.monotonic() > deadline:
+        # lo que dio tiempo a encontrar se para siempre; el plazo decide si se da otra vuelta
+        new = [c for c in descendants(pid, deadline) if c not in seen][:MAX_FAMILY - len(family)]
+        if not new:
             break
         for c in new:
             seen.add(c)
@@ -1134,6 +1140,8 @@ def freeze_family(pid: int) -> list[dict]:
                 _drop_hot(tok)
                 continue
             family.append({"pid": c, "exe": exe, "start": st[1] if st else None})
+        if time.monotonic() > deadline:
+            break
     return family
 
 
