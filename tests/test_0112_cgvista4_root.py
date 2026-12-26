@@ -54,11 +54,6 @@ def run(*argv, timeout=120, **kw) -> subprocess.CompletedProcess:
     return r
 
 
-def pwd_uid(user: str) -> int:
-    import pwd
-    return pwd.getpwnam(user).pw_uid
-
-
 def mount_flags() -> str:
     """Las del montaje del árbol (rw,nosuid,nodev,…): un remontaje que no las diga se las quitaría al sistema."""
     return run("findmnt", "-no", "VFS-OPTIONS", CG).stdout.strip() or "rw,nosuid,nodev,noexec,relatime"
@@ -335,6 +330,43 @@ class ContainersStartWithEverythingOn(_Loaded):
     programas del gate cargados y el aviso del guardián puesto; las opciones de cgroup2 del sistema, iguales."""
 
     IMAGE = "docker.io/library/debian:12"
+    USER = "arxlimk"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.alone = cls.rootless() if shutil.which("podman") else None    # antes de cargar nada: el de comparar
+        super().setUpClass()
+
+    @classmethod
+    def rootless(cls) -> tuple[int, str]:
+        """Un contenedor de podman de una cuenta que no es root, desde cero: cómo acabó y lo que dijo. Con el entorno
+        de esa cuenta y nada más: /etc/environment vale para todas y puede llevar los directorios de otra (el
+        XDG_RUNTIME_DIR y el XDG_CONFIG_HOME de runner, en las máquinas de GitHub)."""
+        import pwd
+        who = pwd.getpwnam(cls.USER)
+        rundir = f"/run/user/{who.pw_uid}"
+        podman = ["env", "-i", f"HOME={who.pw_dir}", f"USER={cls.USER}", f"LOGNAME={cls.USER}",
+                  "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", f"XDG_RUNTIME_DIR={rundir}",
+                  f"DBUS_SESSION_BUS_ADDRESS=unix:path={rundir}/bus", "podman", "run", "--rm", cls.IMAGE, "sh", "-c",
+                  "id -u; grep cgroup2 /proc/self/mounts"]
+        run("loginctl", "enable-linger", cls.USER)
+        end = time.monotonic() + 30
+        while not os.path.exists(f"{rundir}/bus") and time.monotonic() < end:
+            time.sleep(0.2)
+        try:
+            r = run("systemd-run", f"--machine={cls.USER}@", "--user", "--wait", "--pipe", "-q", *podman, timeout=600,
+                    cwd="/")
+            said = f"con systemd-run: {r.returncode} {r.stderr.strip()[-1500:]}"
+            if r.returncode != 0:   # sin --machine (systemd viejo): por runuser, con el gestor de cgroups de podman
+                r = run("runuser", "-u", cls.USER, "--", *podman, timeout=600, cwd="/")
+                said += f"\ncon runuser: {r.returncode} {r.stderr.strip()[-1500:]}"
+            return r.returncode, said
+        finally:      # sin su sesión ni el proceso que podman deja en ella: la próxima vez vuelve a empezar
+            run("loginctl", "disable-linger", cls.USER)
+            run("loginctl", "terminate-user", cls.USER)
+            end = time.monotonic() + 30
+            while os.path.exists(rundir) and time.monotonic() < end:
+                time.sleep(0.2)
 
     def test_a_docker_container(self):
         if not shutil.which("docker"):
@@ -349,16 +381,14 @@ class ContainersStartWithEverythingOn(_Loaded):
     def test_a_rootless_podman_container(self):
         if not shutil.which("podman"):
             self.skipTest("sin podman")
-        user = "arxlimk"
-        run("loginctl", "enable-linger", user)
-        self.addCleanup(run, "loginctl", "disable-linger", user)
-        r = run("systemd-run", f"--machine={user}@", "--user", "--wait", "--pipe", "-q", "podman", "run", "--rm",
-                self.IMAGE, "sh", "-c", "id -u; grep cgroup2 /proc/self/mounts", timeout=600)
-        if r.returncode != 0:   # sin --machine (systemd viejo): por runuser, con el gestor de cgroups de podman
-            r = run("runuser", "-u", user, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{pwd_uid(user)}", "podman",
-                    "run", "--rm", self.IMAGE, "true", timeout=600)
-        self.assertEqual(r.returncode, 0)
-        self.assertEqual(self.denied(), [])
+        code, said = self.alone
+        if code != 0:
+            self.skipTest(f"en este equipo podman sin root no arranca un contenedor ni sin los programas de Arx: {said}")
+        self.sg.attempts()
+        code, said = self.rootless()
+        denied = self.denied()
+        self.assertEqual(code, 0, f"sin los programas de Arx arrancó, con ellos no · negado: {denied}\n{said}")
+        self.assertEqual(denied, [])
         self.assertEqual(self.settled(), self.start)
 
     def test_a_systemd_nspawn_machine_boots(self):
@@ -386,19 +416,22 @@ class ContainersStartWithEverythingOn(_Loaded):
         # Con SYSTEMD_NSPAWN_USE_CGNS=0 (no es lo de siempre) nspawn monta cgroup2 desde el espacio inicial y sin
         # opciones: se las quitaría a todo el sistema. Se niega, nspawn lo dice y el sistema queda como estaba.
         up, denied, why = self.boot(name, d, os.path.join(top, "consola-0"), "0")
+        self.assertEqual(options(), self.start, why)      # sin esperar al guardián: no llegaron a cambiar
         self.assertFalse(up, why)
         self.assertIn("systemd-nspawn", [a["comm"] for a in denied], why)
-        self.assertEqual(options(), self.start)
 
     BOOT_S = 120     # tarda unos segundos; el margen, para una VM de la CI cargada
 
     def boot(self, name: str, tree: str, console: str, cgns: str) -> tuple[bool, list[dict], str]:
         """Si la máquina llegó a running (o degraded) antes de BOOT_S, lo que se negó mientras tanto y, para el fallo,
-        lo último que contestó y lo que dijo su consola. Acaba apagada."""
+        lo último que contestó y lo que dijo su consola. Acaba apagada. Con el árbol de cgroups del sistema en la
+        máquina: un systemd-nspawn anterior al 252 no reconoce el systemd de Debian 12 (está en /usr/lib/<arq>/systemd)
+        y le monta los de cgroup v1, que no son los que se miran aquí."""
         with open(console, "wb") as out:
             machine = subprocess.Popen(["systemd-nspawn", "-q", "-D", tree, "-M", name, "--boot"],
                                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                       env={**os.environ, "SYSTEMD_NSPAWN_USE_CGNS": cgns})
+                                       env={**os.environ, "SYSTEMD_NSPAWN_USE_CGNS": cgns,
+                                            "SYSTEMD_NSPAWN_UNIFIED_HIERARCHY": "1"})
         began, state = time.monotonic(), "sin respuesta"
         try:
             while state not in ("running", "degraded") and machine.poll() is None and \
