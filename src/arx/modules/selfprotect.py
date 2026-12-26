@@ -10547,7 +10547,8 @@ class Keeper:
                      "own_sockets": getattr(self, "own_sockets", None),
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
                      "last_window": self.last_window, "word": word_print(self.word),
-                     "off_vouched": self.off_vouched(),
+                     # None: aún comprueba lo que tiene avalado (la foto provisional)
+                     "off_vouched": None if "config" in (getattr(self, "_strict_files", None) or {}) else self.off_vouched(),
                      # gate-vuelve: la ventana de un gate anterior se sabe al tener su conjunto (_window_from_set)
                      "window_known": self._window_known(),
                      "unit_limits": dict(self.auth.get("unit_limits") or {}),
@@ -21056,6 +21057,22 @@ def _drop_left_over() -> None:
     after = ask_gate({"op": "status"})
     if isinstance(after, dict) and not _let_go(after) and settings(config.load_config())["enabled"]:
         write_dropin()
+
+
+def dropin_after_install() -> None:
+    """Al acabar una instalación, con el gate ya en marcha: los drop-ins que ella puso sin poder preguntarle se quitan si una
+    cuenta tiene apagada la autoprotección, sin esperar al guardián. Si el gate aún no lo sabe, se le da SETTLE_TRIES × SETTLE_S."""
+    if not any(os.path.lexists(p) for p in dropins()):
+        return
+    for n in range(SETTLE_TRIES):
+        st = ask_gate({"op": "status"})
+        if isinstance(st, dict) and st.get("off_vouched") is not None:
+            break
+        time.sleep(SETTLE_S if n < SETTLE_TRIES - 1 else 0)
+    _drop_left_over()
+
+
+SETTLE_TRIES, SETTLE_S = 10, 0.5
 
 
 def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:

@@ -1120,6 +1120,10 @@ def refresh_maintenance() -> int:
     except subprocess.TimeoutExpired:
         # Un refresco opcional no puede retener dpkg para siempre si D-Bus/systemd no responde.
         return 1
+    try:
+        selfprotect.dropin_after_install()   # el gate ya contesta: si una cuenta la apagó, nada que niegue la parada
+    except Exception as e:  # noqa: BLE001 - la instalación acaba igual: lo quita el guardián en su barrido
+        vitals.swallowed("service.refresh_maintenance", e)
     return 0 if whole else 1
 
 
