@@ -346,7 +346,7 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
     MAPS = {name: 3 + i for i, name in enumerate((
         "who", "files", "pins", "ids", "occupied", "tries", "knobs", "judged", "lead", "gone",
         "left", "roots", "store", "tx", "allow", "code",        # los árboles de Arx
-        "core", "coreok", "swaps"))}
+        "core", "coreok", "swaps", "corepid"))}
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
@@ -891,7 +891,8 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
                                                        "knobs", "lead", "progs",                          # pinroot
-                                                       "roots", "store", "tx", "code", "core", "coreok", "swaps"})   # los árboles de Arx
+                                                       "roots", "store", "tx", "code",                    # los árboles de Arx
+                                                       "core", "coreok", "swaps", "corepid"})
         self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG),
                          {"tries", "judged", "gone", "left", "allow", "killed"},
                          "los que escriben sus programas")
