@@ -92,5 +92,24 @@ class TheDropinFolders(unittest.TestCase):
                 safepath.unit_folder(os.path.join(d, "x.d"))
 
 
+class TheRunner(unittest.TestCase):
+    def test_what_arx_keeps_open_is_closed_with_its_module(self):
+        code = ("import importlib.util, os, sys, tempfile\n"
+                "s = importlib.util.spec_from_file_location('rt', 'scripts/run_tests.py')\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "sys.path.insert(0, 'src')\n"
+                "from arx.modules import fsworker, gate\n"
+                "with tempfile.TemporaryDirectory() as d:\n"
+                "    m._count_fds('uno')\n"
+                "    [gate._write_events([{'a': 1}], os.path.join(d, str(n))) for n in range(5)]\n"
+                "    fsworker.call({'op': 'stat', 'path': d})\n"
+                "    had = len(gate._event_fds), len(fsworker._idle)\n"
+                "    m._count_fds(None)\n"
+                "print(had, len(gate._event_fds), len(fsworker._idle), m._FDS)\n")
+        r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "ARX_FSWORKER": "1"})
+        self.assertEqual(r.stdout.strip(), "(5, 1) 0 0 {}", r.stderr[-2000:])
+
+
 if __name__ == "__main__":
     unittest.main()
