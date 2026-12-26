@@ -63,7 +63,7 @@ class _Log(unittest.TestCase):
         """Lo que hace 0.1.1.1 con el mismo registro: sella con la llave del fichero, sin kd2 y sin mover `keep` (su
         estado conserva lo que no conoce, tal cual)."""
         st, k = logchain._load_state(), logchain._read_key()
-        kept = {x: st.pop(x) for x in ("keep", "keep_seq", "kd2") if x in st}
+        kept = {x: st.pop(x) for x in ("keep", "keep_seq", "keep_part", "kd2") if x in st}
         out = b"".join(logchain._seal(logchain.normalize(e), st, k) for e in entries)
         with open(self.p, "ab") as f:
             f.write(out)
@@ -225,6 +225,85 @@ class ALineThatIsGoneFromTheLogIsStillInTheCopy(_Log):
         bad = [p for p in self.public()["problems"] if p.get("repairable")]
         self.assertEqual(bad, [])
         self.assertNotIn("keep_part", logchain._load_state())
+
+
+class AFileJustRotatedWithoutACertificate(_Log):
+    """El fichero vivo aún no tiene certificado: lo que se firma se rehace desde su primera línea."""
+
+    def rotate(self, at):
+        with mock.patch.object(logchain, "ROTATE_BYTES", 1):
+            info = logchain.append(self.p, {"kind": "x", "sev": "crit", "detail": "first of the new file"}, at)
+        self.assertIn("rotated", info)
+        self.assertFalse(any(x.get("kind") == "log_epoch" for x in self.lines()))
+
+    def test_what_the_older_version_wrote_is_in_the_first_certificate(self):
+        self.before()
+        self.rotate(T + 3701)
+        self.older(self.downgrade_lines())
+        self.back(T + 8000)
+        self.assertTrue(any(x.get("kind") == "log_epoch" for x in self.lines()), "y se vuelve a certificar")
+        rep = self.public()
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertEqual(rep.get("repaired"), [])
+        self.assertNotIn("keep_part", logchain._load_state())
+
+    def test_the_file_is_set_aside_with_its_chain_complete(self):
+        self.before()
+        self.older(self.downgrade_lines())
+        self.rotate(T + 3702)
+        self.back(T + 8000)
+        rep = self.public()
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertEqual(rep.get("repaired"), [])
+
+    def test_a_first_file_without_a_certificate_too(self):
+        logchain.append(self.p, {"kind": "x", "sev": "crit", "detail": "genesis"}, T)
+        self.older(self.downgrade_lines())
+        self.back(T + 8000)
+        rep = self.public()
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertEqual(rep.get("repaired"), [])
+
+    def test_a_cut_while_rotating_keeps_the_starting_point(self):
+        self.before()
+        with mock.patch.object(logchain, "_save_quietly", lambda st: None):   # sin el estado definitivo
+            self.rotate(T + 3701)
+        self.assertIn("rotating", logchain._load_state())
+        logchain.append(self.p, {"kind": "x", "sev": "info", "detail": "after"}, T + 3702)
+        self.assertNotIn("keep_part", logchain._load_state())
+        self.older(self.downgrade_lines())
+        self.back(T + 8000)
+        self.assertTrue(self.public()["ok"])
+
+    def test_a_file_the_older_version_set_aside_is_settled_by_the_next_certificate(self):
+        self.before()
+        self.rotate(T + 3701)
+        st = logchain._load_state()
+        st["keep_start"]["seq"] -= 1             # no es el principio de este fichero
+        logchain._save_state(st)
+        self.older(self.downgrade_lines())
+        self.back(T + 8000)
+        logchain._repair_scanned.clear()
+        logchain.append(self.p, {"kind": "x", "sev": "info", "detail": "later"}, T + 20000)
+        logchain.append(self.p, {"kind": "x", "sev": "info", "detail": "later"}, T + 30000)
+        self.assertGreaterEqual(sum(x.get("kind") == "log_epoch" for x in self.lines()), 2)
+        self.assertTrue(logchain.verify(self.p)["ok"])
+
+    def test_a_line_missing_from_it_is_still_said(self):
+        self.before()
+        self.rotate(T + 3701)
+        self.older(self.downgrade_lines())
+        logchain.append(self.p, {"kind": "x", "sev": "info", "detail": "back"}, T + 3702)
+        ls = self.lines()
+        del ls[3]
+        self.write(ls)
+        st = logchain._load_state()
+        fst = os.stat(self.p)
+        st.update(size=fst.st_size, ino=fst.st_ino, dev=fst.st_dev)
+        logchain._save_state(st)
+        logchain.append(self.p, {"kind": "x", "sev": "info", "detail": "next epoch"}, T + 8000)
+        self.assertTrue(any(x.get("kind") == "log_tamper" for x in self.lines()))
+        self.assertFalse(logchain.verify(self.p)["ok"])
 
 
 if __name__ == "__main__":
