@@ -4,9 +4,11 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import hashlib  # noqa: E402
+import io  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import tracemalloc  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -60,6 +62,27 @@ class TheLog(unittest.TestCase):
         (e,) = imapast.parse_binary(raw)
         self.assertEqual((e.template, e.path), ("ima-sig", "/opt/my app/run"))
         self.assertEqual(imapast.template_hashes_ok([e]), 1)
+
+    def test_the_digest_type_goes_before_the_algorithm(self):
+        for name in ("ima-ngv2", "ima-sigv2"):
+            d = hashlib.sha256(b"x").digest()
+            data = _field(b"ima:sha256:\0" + d) + _field(b"/opt/x\0") + (_field(b"") if name == "ima-sigv2" else b"")
+            raw = struct.pack("<I", 10) + hashlib.sha1(data).digest() + _field(name.encode()) + _field(data)
+            (e,) = imapast.parse_binary(raw)
+            self.assertEqual((e.algo, e.digest, e.path), ("sha256", d, "/opt/x"))
+            (e,) = imapast.parse_ascii(f"10 {'11' * 20} {name} ima:sha256:{d.hex()} /opt/x")
+            self.assertEqual((e.algo, e.digest, e.path), ("sha256", d, "/opt/x"))
+
+    def test_it_says_whether_it_was_read_to_the_end(self):
+        def read(fn, raw):
+            mark: dict = {}
+            return len(list(fn(io.BytesIO(raw), mark))), mark["complete"]
+        self.assertEqual(read(imapast.iter_binary, make_log()), (len(LOG), True))
+        for cut in (7, 60):
+            self.assertEqual(read(imapast.iter_binary, make_log()[:-cut])[1], False)
+        text = "\n".join(ascii_line(p, c) for p, c in LOG).encode()
+        self.assertEqual(read(imapast.iter_ascii, text + b"\n"), (len(LOG), True))
+        self.assertEqual(read(imapast.iter_ascii, text[:80])[1], False)
 
     def test_legacy_ima_template(self):
         raw = struct.pack("<I", 10) + b"\x11" * 20 + _field(b"ima") + b"\x22" * 20 + _field(b"/sbin/init")
@@ -121,6 +144,27 @@ class ThePolicy(unittest.TestCase):
         self.assertIsNone(imapast.exec_measured(imapast.parse_rules("dont_measure fsmagic=0x1\nmeasure\n"), None, 0))
         self.assertFalse(imapast.exec_measured(imapast.parse_rules("measure func=FILE_CHECK\n"), 0xEF53, 0))
         self.assertFalse(imapast.exec_measured(None, 0xEF53, 0))
+
+    def test_conditions_that_are_not_checked_here(self):
+        for cond in ("uid>1000", "gid=5", "uid<1000", "euid=0", "fowner=0", "obj_type=x"):
+            self.assertIsNone(imapast.exec_measured(imapast.parse_rules(f"measure func=BPRM_CHECK {cond}\n"), 1, 0), cond)
+
+    def test_rules_that_do_not_measure_programs(self):
+        with tempfile.TemporaryDirectory() as d:
+            pol = os.path.join(d, "pol")
+            for text in ("", "measure func=KEXEC_KERNEL_CHECK\nmeasure func=MODULE_CHECK\n",
+                         "appraise func=BPRM_CHECK\n", "dont_measure fsmagic=0x9fa0\n",
+                         "measure func=FILE_CHECK mask=MAY_READ\n"):
+                with open(pol, "w") as f:
+                    f.write(text)
+                self.assertEqual(imapast.rules(pol, d + "/no", d + "/no"), (None, "none"), text)
+
+    def test_the_one_arx_gave(self):
+        from arx.modules import imaplan
+        with mock.patch.object(imaplan, "loaded_here", return_value=9.0):
+            got, src = imapast.rules("/no", "/no", "/no")
+        self.assertEqual(src, "arx")
+        self.assertTrue(imapast.exec_measured(got, imapast.FS_MAGIC["tmpfs"], 0))
 
     def test_where_the_rules_come_from(self):
         with tempfile.TemporaryDirectory() as d:
@@ -287,8 +331,109 @@ class Explain(unittest.TestCase):
         with mock.patch.object(imapast, "exec_measured", return_value=None):
             self.assertEqual(self.ex(800)["verdict"], "unpackaged")
 
+    def consult(self, raw, pids=(600, 800), since=None):
+        """La pasada, con el registro que haya en ese momento."""
+        from arx.modules import imaplan
+        with mock.patch.object(imapast, "_open", lambda path: io.BytesIO(raw() if callable(raw) else raw)), \
+                mock.patch.object(imaplan, "loaded_here", return_value=since):
+            self.idx = imapast.consult(pids, self.tmp.name)
+        return self.idx
+
+    def files(self, items=LOG):
+        """El registro con los nombres de los ficheros de este /proc."""
+        names = {k: self.paths[p] for k, p in (("/usr/lib/systemd/systemd", 1), ("/usr/bin/bash", 500), ("/usr/sbin/sshd", 400),
+                                               ("/usr/local/bin/tool", 600))}
+        return [(names.get(p, p), c) for p, c in items]
+
+    def test_only_what_is_looked_for_is_kept(self):
+        other = [(f"/usr/lib/x{i}", b"%d" % i) for i in range(300)]
+        idx = self.consult(make_log(self.files() + other))
+        self.assertEqual((len(idx["digest"]), idx["complete"]), (4, True))
+        self.assertEqual((self.ex(600)["verdict"], self.ex(800)["verdict"]), ("unpackaged", "unmeasured"))
+
+    def test_a_record_cut_short_accuses_nobody(self):
+        raw = make_log(self.files())
+        self.consult(raw[:-9])
+        self.assertEqual(self.ex(600)["chain"][0]["measured"], True)
+        self.assertEqual((self.ex(800)["chain"][0]["measured"], self.ex(800)["verdict"]), (None, "unpackaged"))
+
+    def test_an_algorithm_that_shows_up_later(self):
+        d = _field(b"sha512:\0" + hashlib.sha512(b"never measured").digest()) + _field(b"/usr/bin/other\0")
+        late = struct.pack("<I", 10) + hashlib.sha1(d).digest() + _field(b"ima-ng") + _field(d)
+        idx = self.consult(make_log(self.files() + [(f"/usr/lib/x{i}", b"%d" % i) for i in range(100)]) + late)
+        self.assertEqual(idx["algos"], ["sha256", "sha512"])
+        self.assertTrue(self.ex(800)["chain"][0]["measured"])
+
+    def test_a_program_that_was_not_looked_for(self):
+        self.consult(make_log(self.files()), pids=(600,))
+        self.assertIsNone(self.ex(800)["chain"][0]["measured"])
+
+    def test_what_started_before_the_policy(self):
+        tick = os.sysconf("SC_CLK_TCK")
+        self.consult(make_log(self.files()), since=100.0)
+        rules = imapast.parse_rules(imapast.proposed_policy())
+        for start, flags, want in ((20, 0, "before_policy"), (300, 0, "unmeasured"), (300, 0x40, "before_policy")):
+            with open(f"{self.tmp.name}/800/stat", "w") as f:
+                f.write(f"800 (a b) S 500 1 1 0 -1 {flags} " + "0 " * 12 + f"{start * tick} 0\n")
+            self.assertEqual(self.ex(800, rules, "arx")["chain"][0]["state"], want, (start, flags))
+
+    def test_without_md5_the_rest_is_still_compared(self):
+        real = hashlib.new
+
+        def new(name, *a, **k):
+            if name == "md5" and k.get("usedforsecurity", True):
+                raise ValueError("disabled")
+            return real(name, *a, **k)
+
+        def gone(name, *a, **k):
+            if name == "md5":
+                raise ValueError("disabled")
+            return real(name, *a, **k)
+        for fn, there in ((new, True), (gone, False)):
+            with mock.patch.object(hashlib, "new", fn):
+                got, _ = imapast._hash_running(600, self.tmp.name, ["sha256"])
+            self.assertEqual(("md5" in got, got["sha256"]), (there, hashlib.sha256(b"tool").hexdigest()))
+
+    def test_a_long_record_takes_no_memory(self):
+        class Long(io.RawIOBase):
+            """El registro de un servidor largo, hecho según se lee."""
+            def __init__(self, n):
+                self.left, self.buf = iter(range(n)), b""
+
+            def readable(self):
+                return True
+
+            def readinto(self, b):
+                while not self.buf and (i := next(self.left, None)) is not None:
+                    self.buf = bin_entry(f"/usr/lib/x86_64-linux-gnu/lib{i}.so", b"%d" % i)
+                n = min(len(b), len(self.buf))
+                b[:n], self.buf = self.buf[:n], self.buf[n:]
+                return n
+        from arx.modules import imaplan
+        with mock.patch.object(imapast, "_open", lambda path: io.BufferedReader(Long(20000), 65536)), \
+                mock.patch.object(imaplan, "loaded_here", return_value=None):
+            tracemalloc.start()
+            try:
+                idx = imapast.consult((800,), self.tmp.name)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        self.assertTrue(idx["complete"])
+        self.assertLess(peak, 3 * 1024 * 1024)
+
     def test_gone(self):
         self.assertEqual(self.ex(12345)["verdict"], "gone")
+
+
+class TheFilesystem(unittest.TestCase):
+    def test_its_type_comes_from_the_reader_that_knows_each_system(self):
+        fd = os.open(os.devnull, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        magic = imapast._fstype_magic(fd)
+        if sys.platform.startswith("linux"):
+            self.assertIsInstance(magic, int)
+        else:   # la estructura de fstatfs es otra, y más grande: ni se llama
+            self.assertIsNone(magic)
 
 
 if __name__ == "__main__":

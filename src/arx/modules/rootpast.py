@@ -30,7 +30,6 @@ from arx.redact import printable
 PASS = 1                    # si una versión mira más cosas, sube, y la pasada se repite una vez
 SET = KIND = "past_root"
 SHOWN = 6                   # programas que se nombran en el aviso; la lista entera, en `arx learn --status`
-MAX_ITEMS = 200
 WRITABLE = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/")
 SNAPD = "/var/lib/snapd"
 
@@ -70,19 +69,19 @@ def snap_copy(path: str, mountinfo: str = "/proc/self/mountinfo", snapd: str = S
     """El snap del que sale la ruta: su revisión está montada, de solo lectura, desde el fichero que guarda snapd, y snapd
     tiene la aserción firmada de ese fichero exacto (por su SHA3-384). None si no se puede probar (un snap instalado con
     --dangerous no tiene aserción)."""
-    m = re.match(r"^/snap/([a-z0-9][a-z0-9_-]*)/([0-9]+)/", path)
+    m = re.match(r"^((?:/var/lib/snapd)?/snap/([a-z0-9][a-z0-9_-]*)/([0-9]+))/", path)
     if not m:
         return None
-    name, rev = m.groups()
+    where, name, rev = m.groups()
     memo = {} if memo is None else memo
-    key = ("snap", name, rev)
+    key = ("snap", where)
     if key not in memo:
-        memo[key] = _snap_signed(name, rev, mountinfo, snapd, sys_block)
+        memo[key] = _snap_signed(where, name, rev, mountinfo, snapd, sys_block)
     return name if memo[key] else None
 
 
-def _snap_signed(name: str, rev: str, mountinfo: str, snapd: str, sys_block: str) -> bool:
-    want, image = f"/snap/{name}/{rev}", f"{snapd}/snaps/{name}_{rev}.snap"
+def _snap_signed(want: str, name: str, rev: str, mountinfo: str, snapd: str, sys_block: str) -> bool:
+    image = f"{snapd}/snaps/{name}_{rev}.snap"
     try:
         with open(mountinfo, encoding="utf-8", errors="replace", newline="\n") as f:
             rows = [ln.split() for ln in f]
@@ -184,9 +183,7 @@ def _ancestors(pid: int) -> set[int]:
 def look() -> dict:
     """Mira todo lo que corre con root. {"ima": cómo mide el núcleo, "seen", "unproven", "items": [...]}."""
     from arx.modules import imapast, pkgdb, procid
-    entries = imapast.read_log()
-    rule_list, source = imapast.rules(entries=entries)
-    idx = imapast.index(entries) if entries and source != "none" else None
+    rule_list, source = imapast.rules()
     roots, mine = _roots(), _ancestors(os.getpid())
     exes, programs = {}, {}
     for pid in roots:
@@ -201,6 +198,7 @@ def look() -> dict:
     except Exception:  # noqa: BLE001 - sin respuesta, cada ruta queda sin comprobar
         pass
     memo: dict = {}
+    idx = imapast.consult(exes, memo=memo) if source != "none" else None
 
     def copy(path, digests):
         got = imapast.package_copy(path, digests)
@@ -215,8 +213,8 @@ def look() -> dict:
         facts[pid] = imapast.explain(pid, idx, rule_list, source, copy=copy, memo=memo)
     # si un programa intacto de un paquete tampoco está medido, la política llegó con el sistema ya en marcha: que otro no
     # lo esté no dice nada de él
-    late = any(ln["pid"] != 1 and ln.get("measured") is False and ln.get("package_copy") is True
-               and ln.get("policy_measures") for ln in (f["chain"][0] for f in facts.values() if f["chain"]))
+    late = any(ln["pid"] != 1 and ln.get("state") != "before_policy" and ln.get("measured") is False
+               and ln.get("package_copy") is True and ln.get("policy_measures") for ln in (f["chain"][0] for f in facts.values() if f["chain"]))
     for pid, f in facts.items():
         if not f["chain"] or f["chain"][0]["pid"] != pid:
             continue   # terminó mientras se miraba
@@ -249,7 +247,7 @@ def look() -> dict:
                 _add(found, path, st, pid, me, f["chain"], exe=me["exe"])
     _risen(found, roots)
     return {"ima": source if idx else None, "seen": len(facts), "unproven": unproven,
-            "items": sorted(found.values(), key=lambda e: (e["state"] in ("unpackaged", "inline"), e["name"]))[:MAX_ITEMS]}
+            "items": sorted(found.values(), key=lambda e: (e["state"] in ("unpackaged", "inline"), e["name"]))}
 
 
 def _runtime_clone(pid: int, exe: str) -> bool:
@@ -267,9 +265,7 @@ def _state(f: dict, late: bool) -> str | None:
     if f["exe"].startswith("/memfd:"):
         return "memory"
     st = f.get("state")
-    if st == "before_policy":
-        st = "not_package_copy" if f.get("package") and f.get("package_copy") is False else "unproven"
-    if st == "unmeasured" and late:
+    if st == "before_policy" or (st == "unmeasured" and late):
         st = "unpackaged" if f.get("package") is None else \
             "not_package_copy" if f.get("package") and f.get("package_copy") is False else "unproven"
     if st in ("unproven", "unreadable") or f.get("package") is False:
@@ -338,6 +334,30 @@ def pending(st: dict | None = None) -> list[dict]:
     return [e for e in (load() if st is None else st).get("items") or [] if not e.get("accepted")]
 
 
+def _gone(e: dict) -> bool:
+    """Ya no corre ni queda su fichero: no hay nada que mirar ni que aceptar."""
+    from arx.modules import fsworker
+    if e["state"] not in ("inline", "memory", "risen") and fsworker.stat(e["name"]):
+        return False
+    for pid in e.get("pids") or []:
+        try:
+            if os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)") == e["exe"]:
+                return False
+        except OSError:
+            continue
+    return True
+
+
+def standing(st: dict | None = None) -> list[dict]:
+    """Lo pendiente que sigue ahí: lo que se enseña y se puede aceptar. Lo demás sigue sin entrar en la base (leave_out)."""
+    return [e for e in pending(st) if not _gone(e)]
+
+
+def _acceptable(items: list[dict]) -> bool:
+    """Lo que solo está en memoria no se acepta: su nombre lo elige quien lo crea."""
+    return any(e["state"] != "memory" for e in items)
+
+
 def pending_paths(st: dict | None = None) -> set[str]:
     """Las rutas que no deben pasar por normales. No la de un programa del sistema por lo que hizo un proceso suyo: el
     ejecutable de un intérprete o de un root sin explicar es el de su paquete."""
@@ -355,7 +375,8 @@ def _why(e: dict) -> str:
             "deleted": lambda: tr("its file was deleted while it runs"),
             "memory": lambda: tr("it runs from memory, with no file on disk"),
             "unmeasured": lambda: tr("the kernel measures every program that starts, and this one is not in its record"),
-            "inline": lambda: tr("what it runs is given on its command line, not in a file that can be checked"),
+            "inline": lambda: tr("its command line does not say which file it runs: the code is in the line itself, or "
+                                 "the program rewrote its own title"),
             "risen": lambda: tr("it became root from an account without sudo or su")}.get(
                 str(e.get("state")), lambda: tr("nothing explains it"))()
 
@@ -378,7 +399,7 @@ def finding(st: dict | None = None) -> dict | None:
     """Un solo aviso con todo lo que quedó sin explicar. Medio si solo son programas que ningún paquete trajo (el agente
     de un proveedor, un panel, un binario propio); alto si algo no cuadra con su paquete, su fichero o lo medido."""
     st = load() if st is None else st
-    items = pending(st)
+    items = standing(st)
     if not items:
         return None
     item = _item(items)
@@ -394,7 +415,10 @@ def finding(st: dict | None = None) -> dict | None:
             "detail": tr("{n} program(s) were already running as root when Arx arrived, and nothing explains them: "
                          "{list}", n=len(items), list="; ".join(line(e) for e in items[:SHOWN]))
             + (tr(" (and {n} more: arx learn --status)", n=more) if more > 0 else ""),
-            "why": tr("Arx takes what already runs for normal, except this. If you know them (your provider's agent, a "
+            "why": tr("Arx takes what already runs for normal, except this. What runs only from memory cannot be accepted, "
+                      "because whoever creates it chooses its name: find what starts it, and stop it if you do not "
+                      "know it") if not _acceptable(items) else
+            tr("Arx takes what already runs for normal, except this. If you know them (your provider's agent, a "
                       "panel, your own program), accept them once and for all: arx accept. If you do not recognise one, "
                       "look at its file and at what starts it before accepting: until then it is not part of what is "
                       "normal here"),
@@ -435,33 +459,42 @@ def accept(item: str) -> bool:
 
 # ── al sellar, al instalar y en el guardián ──────────────────────────────────
 def leave_out(b: dict) -> list[dict]:
-    """Antes de sellar: quita de la base lo que nadie ha aceptado y lo devuelve. Hace la pasada si aún no se hizo."""
+    """Antes de sellar: quita de los programas normales lo que nadie ha aceptado y devuelve lo que sigue ahí. Hace la pasada
+    si aún no se hizo. Que su fichero esté borrado mientras corre sí queda apuntado: es como estaba (un agente que se
+    actualiza así), y su aviso es el de aquí; de otro modo el guardián lo tomaría por recién borrado y lo pararía."""
     st = load()
     if not done(st) and can_look():
         st = first_look()
-    left = pending(st)
     paths = pending_paths(st)
-    for key in ("executables", "fileless"):
-        have = (b.get("sets") or {}).get(key) or {}
-        for p in [p for p in have if p in paths]:
-            del have[p]
-    return left
+    have = (b.get("sets") or {}).get("executables") or {}
+    for p in [p for p in have if p in paths]:
+        del have[p]
+    return standing(st)
 
 
 def say_left(left: list[dict]) -> None:
     if left:
         names = ", ".join(printable(e["name"]) for e in left[:3]) + (" …" if len(left) > 3 else "")
+        fp = _register()
+        if not _acceptable(left):
+            print(tr("⚠ Not sealed as normal: {n} program(s) that were already running as root, only from memory ({names}). "
+                     "They cannot be accepted. See them:  arx learn --status", n=len(left), names=names))
+            return
         print(tr("⚠ Not sealed as normal: {n} program(s) that were already running as root and nobody has accepted "
                  "({names}). See them:  arx learn --status  ·  accept them all:  arx accept {id}",
-                 n=len(left), names=names, id=_register() or "<id>"))
+                 n=len(left), names=names, id=fp or "<id>"))
 
 
 def say_status() -> None:
-    items = pending()
+    items = standing()
     if not items:
         return
-    print(tr("  before Arx     ⚠ {n} program(s) already running as root that nothing explains and nobody has accepted "
-             "(arx accept {id}):", n=len(items), id=_register() or "<id>"))
+    fp = _register()
+    if _acceptable(items):
+        print(tr("  before Arx     ⚠ {n} program(s) already running as root that nothing explains and nobody has accepted "
+                 "(arx accept {id}):", n=len(items), id=fp or "<id>"))
+    else:
+        print(tr("  before Arx     ⚠ {n} program(s) already running as root, only from memory:", n=len(items)))
     for e in items:
         print("      · " + line(e))
 
@@ -490,7 +523,7 @@ def at_setup() -> None:
     st = load()
     if not done(st):
         st = first_look()
-    items = pending(st)
+    items = standing(st)
     if not items:
         print(tr("   ✓ {n} program(s) looked at: every one is explained", n=st.get("seen") or 0))
     for e in items[:20]:
@@ -499,6 +532,7 @@ def at_setup() -> None:
         print(tr("   … and {n} more: arx learn --status", n=len(items) - 20))
     if items:
         fp = _register()
+    if _acceptable(items):
         print(tr("   If you know them, accept them all at once:  arx accept {id}\n   If you do not recognise one, look "
                  "at its file and at what starts it. Until someone accepts them, Arx does not take them for normal.",
                  id=fp or "<id>"))
@@ -508,8 +542,8 @@ def at_setup() -> None:
     if not st.get("ima"):
         from arx.modules import imaplan
         if imaplan.proposals():
-            print(tr("   · This kernel can keep a record of every program that starts, from boot, and today it does "
-                     "not:  arx proposals"))
+            print(tr("   · This kernel can keep a record of every program that starts, and today it does not:  "
+                     "arx proposals"))
 
 
 _found: list[dict] = []

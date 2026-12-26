@@ -11804,8 +11804,6 @@ ES = {
         "nada lo explica",
     " (and {n} more: arx learn --status)":
         " (y {n} más: arx learn --status)",
-    "   · This kernel can keep a record of every program that starts, from boot, and today it does not:  arx proposals":
-        "   · Este núcleo puede apuntar cada programa que arranca, desde el inicio, y hoy no lo hace:  arx proposals",
     "no package brought it":
         "ningún paquete lo trajo",
     "no package brought it, and its file was replaced after it started":
@@ -11816,40 +11814,64 @@ ES = {
         "corre desde la memoria, sin fichero en el disco",
     "the kernel measures every program that starts, and this one is not in its record":
         "el núcleo mide cada programa que arranca, y este no está en su registro",
-    "what it runs is given on its command line, not in a file that can be checked":
-        "lo que ejecuta va en su línea de órdenes, no en un fichero que se pueda comprobar",
     "it became root from an account without sudo or su":
         "pasó a root desde una cuenta, sin sudo ni su",
     "it is not the file its package installed ({pkg})":
         "no es el fichero que instaló su paquete ({pkg})",
     "it is not the file its package installed":
         "no es el fichero que instaló su paquete",
-    "this boot did not take it: the kernel did not accept {path}":
-        "este arranque no la tomó: el núcleo no aceptó {path}",
-    "done: {path} is written and takes effect after the next reboot. Undo with:  arx proposals revert {pid}":
-        "hecho: {path} está escrito y entra en vigor en el próximo reinicio. Deshacer con:  arx proposals revert {pid}",
-    "undone: {path} is removed; the running kernel keeps the record until the next reboot":
-        "deshecho: {path} está quitado; el núcleo en marcha sigue apuntando hasta el próximo reinicio",
     "this is a container; the host decides how the kernel boots":
         "esto es un contenedor; el anfitrión decide cómo arranca el núcleo",
     "this kernel has no IMA":
         "este núcleo no tiene IMA",
     "the kernel already keeps that record":
         "el núcleo ya lleva ese registro",
-    "{path} already exists and is not Arx's":
-        "{path} ya existe y no es de Arx",
-    "the systemd of this server does not load an IMA policy":
-        "el systemd de este servidor no carga una política de IMA",
-    "could not undo {pid}: {path} is no longer the one Arx wrote. Review it and remove it by hand":
-        "no se pudo deshacer {pid}: {path} ya no es el que escribió Arx. Revísalo y quítalo a mano",
-    "a record, kept by the kernel, of every program that runs from boot (IMA)":
-        "un registro, que lleva el núcleo, de cada programa que se ejecuta desde el arranque (IMA)",
-    "the kernel keeps the digest of every program that starts, in a list that can only grow. With it, Arx can tell whether what is running is what was started, also for what ran before Arx did":
-        "el núcleo guarda el resumen de cada programa que arranca, en una lista a la que solo se puede añadir. Con ella, Arx puede decir si lo que corre es lo que se arrancó, también lo que corría antes que él",
-    "what changes: Arx writes {path}; it takes effect after a reboot. Nothing is blocked: it only records":
-        "qué cambia: Arx escribe {path}; entra en vigor al reiniciar. No bloquea nada: solo apunta",
     "what it costs: the first time a program starts it is read once more (0.16 ms measured for 66 KiB, 19 ms for 8 MiB); after that, nothing measurable. The record takes about 70 KiB after boot":
         "qué cuesta: la primera vez que arranca un programa se lee una vez más (medido: 0,16 ms con 66 KiB, 19 ms con 8 MiB); después, nada medible. El registro ocupa unos 70 KiB tras arrancar",
+    "   · This kernel can keep a record of every program that starts, and today it does not:  arx proposals":
+        "   · Este núcleo puede apuntar cada programa que arranca, y hoy no lo hace:  arx proposals",
+    "its command line does not say which file it runs: the code is in the line itself, or the program rewrote its own title":
+        "su línea de órdenes no dice qué fichero ejecuta: el código va en la propia línea, o el programa cambió su título",
+    "Arx takes what already runs for normal, except this. What runs only from memory cannot be accepted, because whoever creates it chooses its name: find what starts it, and stop it if you do not know it":
+        "Arx da por normal lo que ya corre, menos esto. Lo que corre solo desde la memoria no se puede aceptar, porque su nombre lo elige quien lo crea: busca qué lo arranca, y páralo si no lo conoces",
+    "⚠ Not sealed as normal: {n} program(s) that were already running as root, only from memory ({names}). They cannot be accepted. See them:  arx learn --status":
+        "⚠ No se sellan como normales: {n} programa(s) que ya corrían como root, solo desde la memoria ({names}). No se pueden aceptar. Verlos:  arx learn --status",
+    "  before Arx     ⚠ {n} program(s) already running as root, only from memory:":
+        "  antes de Arx   ⚠ {n} programa(s) que ya corrían como root, solo desde la memoria:",
+    " · the record of what starts is not kept: {why}":
+        " · no se lleva el registro de lo que arranca: {why}",
+    "this server already has its own IMA policy ({where})":
+        "este servidor ya tiene su propia política de IMA ({where})",
+    "the kernel already took a policy in this boot and does not take another":
+        "el núcleo ya tomó una política en este arranque y no admite otra",
+    "this kernel only takes a policy signed with a key it trusts":
+        "este núcleo solo toma una política firmada con una llave de su confianza",
+    "the kernel took it but records nothing":
+        "el núcleo la tomó, pero no apunta nada",
+    "the attempt was interrupted":
+        "el intento se cortó",
+    "the kernel did not accept it ({err})":
+        "el núcleo no la aceptó ({err})",
+    "this boot did not take it: {why}. Arx tries once per boot":
+        "este arranque no la tomó: {why}. Arx lo intenta una vez por arranque",
+    "Arx's service gives it to the kernel the next time it starts":
+        "el servicio de Arx se la entrega al núcleo la próxima vez que arranque",
+    "a record, kept by the kernel, of every program that starts (IMA)":
+        "un registro, que lleva el núcleo, de cada programa que arranca (IMA)",
+    "the kernel keeps the digest of every program that starts, in a list that can only grow. With it, Arx can tell whether what is running as root is what was started":
+        "el núcleo guarda el resumen de cada programa que arranca, en una lista a la que solo se puede añadir. Con ella, Arx puede decir si lo que corre como root es lo que se arrancó",
+    "what changes: Arx's service gives the kernel the list of what to record, now and each time the server starts. No reboot, and nothing of the boot configuration is touched. Nothing is blocked: it only records. The kernel takes one such list per boot":
+        "qué cambia: el servicio de Arx le da al núcleo la lista de lo que hay que apuntar, ahora y cada vez que arranque el servidor. Sin reiniciar y sin tocar nada de la configuración de arranque. No bloquea nada: solo apunta. El núcleo toma una lista así por arranque",
+    "undo: arx proposals revert {pid}; the running kernel keeps the record until the next reboot":
+        "deshacer: arx proposals revert {pid}; el núcleo en marcha sigue apuntando hasta el próximo reinicio",
+    "accepted, but this boot did not take it: {why}. Everything stays as it was, and Arx tries once more the next time the server starts. Undo with:  arx proposals revert {pid}":
+        "aceptada, pero este arranque no la tomó: {why}. Todo sigue como estaba, y Arx lo intenta una vez más la próxima vez que arranque el servidor. Deshacer con:  arx proposals revert {pid}",
+    "done: from now on the kernel records every program that starts. Undo with:  arx proposals revert {pid}":
+        "hecho: desde ahora el núcleo apunta cada programa que arranca. Deshacer con:  arx proposals revert {pid}",
+    "done: Arx's service gives it to the kernel within a few minutes. Undo with:  arx proposals revert {pid}":
+        "hecho: el servicio de Arx se la entrega al núcleo en unos minutos. Deshacer con:  arx proposals revert {pid}",
+    "undone: the next time the server starts, Arx gives the kernel nothing; the running kernel keeps the record until then":
+        "deshecho: la próxima vez que arranque el servidor, Arx no le da nada al núcleo; el que está en marcha sigue apuntando hasta entonces",
     "   ⚠ What was already running could not be looked at ({e}); the guard does it when it starts":
         "   ⚠ No se pudo mirar lo que ya corría ({e}); lo hace el guardián al arrancar",
     # decisión 0.1.2: el lockdown del núcleo como propuesta al operador (bootlock)

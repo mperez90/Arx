@@ -1271,6 +1271,20 @@ def mend_at_boot() -> None:
         systemctl("start", "--no-block", "arx.service", check=False, timeout=10)
 
 
+def record_programs() -> None:
+    """Entrega al núcleo la política de medida, si una persona la aceptó (imaplan). La unidad que pone el cortafuegos al
+    arrancar es la primera de Arx que puede; si el estado aún no estaba, o se aceptó desde un proceso confinado, arx-revive.
+    Un intento por arranque."""
+    try:
+        from arx.modules import imaplan, selfprotect
+        state = config.existing_state_dir()
+        if state is not None and not selfprotect.mounts_to_come([str(state)]):
+            imaplan.load_due()
+    except Exception as _err:  # noqa: BLE001 - es un registro: nada de lo demás depende de él
+        from arx.modules import vitals
+        vitals.swallowed("service.record_programs", _err)
+
+
 # ── autoprotección (DoD-6): parar o tocar a Arx se avisa fuera del host ───────
 PLANNED_STOP = "/run/arx/planned-stop"
 # 0.1.2: el proxy de las conexiones de Arx (arx config set network.proxy): un drop-in de Arx en su unidad, con el texto
@@ -2356,6 +2370,7 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
         except Exception as _err:  # noqa: BLE001 - la contención ya está puesta: de esto se ocupa después el guardián
             from arx.modules import vitals
             vitals.swallowed("service.mend_at_boot", _err)
+        record_programs()
         return 0
     if action == "mend":
         mend_units()
@@ -2364,6 +2379,7 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
         _rest_if_away()
         return stopped() if action == "stopped" else down()
     if action == "revive-due":
+        record_programs()
         return revive_due()
     if action == "scrub-codes":
         return scrub_codes()

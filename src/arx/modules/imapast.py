@@ -3,10 +3,11 @@
 IMA (en el núcleo desde 2.6.30, en Debian, Ubuntu y RHEL) guarda, con una política de medida, el resumen de cada
 ejecutable desde el arranque (`/sys/kernel/security/ima/binary_runtime_measurements`). Aquí:
 
-  · read_log / parse_binary / parse_ascii: el registro (plantillas ima-ng, ima-sig, ima-buf, ima-modsig; «ima», la
-    antigua, solo con su resumen de plantilla).
-  · rules / exec_measured: la política en vigor (leída del núcleo, o deducida de `ima_policy=` en la línea de arranque)
-    y si el ejecutable de un proceso, en su sistema de ficheros y con su uid, tenía que estar medido.
+  · iter_binary / iter_ascii: el registro, entrada a entrada, sin tenerlo entero en memoria (plantillas ima-ng, ima-sig,
+    ima-buf, ima-modsig; «ima», la antigua, solo con su resumen de plantilla). read_log: entero, para rehacer el PCR.
+  · consult(pids): lo que dice el registro de lo que ejecutan esos procesos, y nada más, mida lo que mida el registro.
+  · rules / exec_measured: la política en vigor (leída del núcleo, la que entregó Arx, o deducida de `ima_policy=` en la
+    línea de arranque) y si el ejecutable de un proceso, en su sistema de ficheros y con su uid, tenía que estar medido.
   · explain(pid): la cadena del proceso hasta PID 1; de cada eslabón, si lo que corre (el inodo de /proc/<pid>/exe,
     leído ahora) está en el registro con ese resumen, si es la copia de un paquete y si su sitio lo mide la política.
     Veredicto: «explained» solo si todos lo están; «unmeasured» (no está, o corre de un sitio que la política no mide),
@@ -18,10 +19,10 @@ Solo lee. Quien lo usa: `rootpast`, la primera mirada a lo que ya corría.
 """
 from __future__ import annotations
 
-import ctypes
-import ctypes.util
 import hashlib
+import io
 import os
+import re
 import struct
 
 from arx.textio import textlines
@@ -30,9 +31,13 @@ BINARY = "/sys/kernel/security/ima/binary_runtime_measurements"
 ASCII = "/sys/kernel/security/ima/ascii_runtime_measurements"
 POLICY = "/sys/kernel/security/ima/policy"
 ETC_POLICY = "/etc/ima/ima-policy"
-MAX_LOG = 64 * 1024 * 1024
+CHUNK = 1024 * 1024            # el registro se lee por trozos: no tiene tope
+MAX_FIELD = 16 * 1024 * 1024   # una entrada mayor no es una entrada: el registro está roto ahí
 MAX_CHAIN = 64
 MAX_EXE = 1024 * 1024 * 1024   # un ejecutable mayor no se lee entero
+ALSO_AS = 8                    # otras rutas que se recuerdan de un mismo contenido
+LOAD_MARGIN_S = 1.0            # lo que tarda en asentarse la política al cargarla
+PF_FORKNOEXEC = 0x40           # include/linux/sched.h: hijo de fork que aún no ha hecho exec
 
 # fsmagic (include/uapi/linux/magic.h) de lo que las políticas nombran y de los sistemas de ficheros corrientes
 FS_MAGIC = {"proc": 0x9FA0, "sysfs": 0x62656572, "debugfs": 0x64626720, "tmpfs": 0x01021994, "devpts": 0x1CD1,
@@ -53,6 +58,7 @@ TCB_RULES = ([{"action": "dont_measure", "fsmagic": FS_MAGIC[f]} for f in
               {"action": "measure", "func": "BPRM_CHECK", "mask": "MAY_EXEC"},
               {"action": "measure", "func": "FILE_CHECK", "mask": "MAY_READ", "uid": 0},
               {"action": "measure", "func": "MODULE_CHECK"}, {"action": "measure", "func": "FIRMWARE_CHECK"}])
+EXEC_FUNCS = ("BPRM_CHECK", "MMAP_CHECK", "FILE_MMAP")   # las reglas que miden lo que se ejecuta
 EXEC_TCB_RULES = [r for r in TCB_RULES if r.get("func") != "FILE_CHECK"]
 
 
@@ -98,104 +104,180 @@ def parse_template(name: str, data: bytes) -> tuple[str, bytes, str]:
     algo, sep, digest = dng.partition(b":\0")
     if not sep:   # d-ng sin prefijo: sha1 o md5 (núcleos que no lo ponen para esos dos)
         algo, digest = (b"sha1" if len(dng) == 20 else b"md5"), dng
+    algo = algo.rpartition(b":")[2]   # d-ngv2 (ima-ngv2, ima-sigv2) antepone el tipo: «ima:sha256», «verity:sha256»
     return algo.decode("ascii", "replace"), digest, nng.rstrip(b"\0").decode("utf-8", "surrogateescape")
 
 
-def parse_binary(data: bytes) -> list[Entry]:
-    """binary_runtime_measurements (little endian: aarch64, x86-64, o `ima_canonical_fmt`). Para en la primera
-    entrada rota (no se inventa nada de lo que no se pudo leer)."""
-    out, off = [], 0
-    while off + 28 <= len(data):
-        pcr, = struct.unpack_from("<I", data, off)
-        th = data[off + 4:off + 24]
-        (nlen,) = struct.unpack_from("<I", data, off + 24)
-        off += 28
-        if nlen > 255 or off + nlen > len(data):
-            break
-        name = data[off:off + nlen].decode("ascii", "replace")
-        off += nlen
-        if name == "ima":   # la antigua: 20 bytes de resumen y el nombre con su longitud, sin longitud total
-            if off + 24 > len(data):
-                break
-            dig = data[off:off + 20]
-            (ln,) = struct.unpack_from("<I", data, off + 20)
-            if off + 24 + ln > len(data):
-                break
-            path = data[off + 24:off + 24 + ln].decode("utf-8", "surrogateescape")
-            out.append(Entry(pcr, th, name, "sha1", dig, path))
-            off += 24 + ln
-            continue
-        if off + 4 > len(data):
-            break
-        (dlen,) = struct.unpack_from("<I", data, off)
-        off += 4
-        if off + dlen > len(data):
-            break
-        tdata = data[off:off + dlen]
-        off += dlen
-        try:
+def iter_binary(f, mark: dict | None = None):
+    """Las entradas de binary_runtime_measurements (little endian: aarch64, x86-64, o `ima_canonical_fmt`), una a una. Para
+    en la primera rota (no se inventa nada de lo que no se pudo leer); mark["complete"] solo si se llegó al final."""
+    mark = {} if mark is None else mark
+    mark["complete"] = False
+
+    def take(n: int) -> bytes:
+        got = f.read(n) if n <= MAX_FIELD else b""
+        if len(got) != n:
+            raise ValueError("short read")
+        return got
+
+    try:
+        while head := f.read(28):
+            pcr, th, nlen = struct.unpack("<I20sI", head)
+            if nlen > 255:
+                return
+            name = take(nlen).decode("ascii", "replace")
+            if name == "ima":   # la antigua: 20 bytes de resumen y el nombre con su longitud, sin longitud total
+                dig, ln = struct.unpack("<20sI", take(24))
+                yield Entry(pcr, th, name, "sha1", dig, take(ln).decode("utf-8", "surrogateescape"))
+                continue
+            tdata = take(*struct.unpack("<I", take(4)))
             algo, dig, path = parse_template(name, tdata)
-        except ValueError:
-            break
-        out.append(Entry(pcr, th, name, algo, dig, path, tdata))
-    return out
+            yield Entry(pcr, th, name, algo, dig, path, tdata)
+    except (ValueError, struct.error):
+        return
+    mark["complete"] = True
+
+
+def parse_binary(data: bytes) -> list[Entry]:
+    return list(iter_binary(io.BytesIO(data)))
+
+
+def _ascii_entry(line: str) -> Entry | None:
+    parts = line.split(" ", 4)
+    if len(parts) < 5:
+        return None
+    pcr, th, name, dig, rest = parts
+    what, sep, hx = dig.rpartition(":")
+    if name in ("ima-sig", "ima-sigv2", "ima-modsig") and " " in rest:
+        head, _, tail = rest.rpartition(" ")
+        if tail and all(c in "0123456789abcdef" for c in tail):
+            rest = head
+    try:
+        return Entry(int(pcr), bytes.fromhex(th), name, what.rpartition(":")[2] if sep else "sha1", bytes.fromhex(hx), rest)
+    except ValueError:
+        return None
+
+
+def iter_ascii(f, mark: dict | None = None):
+    """ascii_runtime_measurements: «pcr resumen-plantilla plantilla algo:resumen nombre [firma]». El nombre puede
+    llevar espacios; con ima-sig/ima-modsig la firma (hex) va al final y se quita si lo parece."""
+    mark = {} if mark is None else mark
+    mark["complete"] = False
+    whole = True
+    while raw := f.readline(MAX_FIELD):
+        line = raw.decode("utf-8", "surrogateescape").rstrip("\n")
+        e = _ascii_entry(line)
+        if e is not None:
+            yield e
+        elif line:
+            whole = False
+    mark["complete"] = whole
 
 
 def parse_ascii(text: str) -> list[Entry]:
-    """ascii_runtime_measurements: «pcr resumen-plantilla plantilla algo:resumen nombre [firma]». El nombre puede
-    llevar espacios; con ima-sig/ima-modsig la firma (hex) va al final y se quita si lo parece."""
-    out = []
-    for line in textlines(text):
-        parts = line.split(" ", 4)
-        if len(parts) < 5:
-            continue
-        pcr, th, name, dig, rest = parts
-        try:
-            pcr_n, th_b = int(pcr), bytes.fromhex(th)
-        except ValueError:
-            continue
-        algo, sep, hx = dig.partition(":")
-        if not sep:
-            algo, hx = "sha1", dig
-        if name in ("ima-sig", "ima-modsig") and " " in rest:
-            head, _, tail = rest.rpartition(" ")
-            if tail and all(c in "0123456789abcdef" for c in tail):
-                rest = head
-        try:
-            out.append(Entry(pcr_n, th_b, name, algo, bytes.fromhex(hx), rest))
-        except ValueError:
-            continue
-    return out
+    return list(iter_ascii(io.BytesIO(text.encode("utf-8", "surrogateescape"))))
+
+
+def _open(path: str):
+    return open(path, "rb", buffering=CHUNK)
+
+
+def entries_of(binary: str = BINARY, ascii_path: str = ASCII, mark: dict | None = None):
+    """El registro, entrada a entrada (el binario, que trae los datos con que se rehace el PCR; si no, el de texto). OSError
+    si este núcleo no lo tiene."""
+    try:
+        f, read = _open(binary), iter_binary
+    except OSError:
+        f, read = _open(ascii_path), iter_ascii
+    with f:
+        yield from read(f, mark)
 
 
 def read_log(binary: str = BINARY, ascii_path: str = ASCII) -> list[Entry] | None:
-    """El registro (el binario, que trae los datos con que se rehace el PCR; si no, el de texto). None sin IMA."""
-    for path, parse in ((binary, parse_binary), (ascii_path, lambda b: parse_ascii(b.decode("utf-8", "surrogateescape")))):
-        try:
-            with open(path, "rb") as f:
-                return parse(f.read(MAX_LOG))
-        except OSError:
-            continue
-    return None
+    """El registro entero, en memoria. None sin IMA."""
+    try:
+        return list(entries_of(binary, ascii_path))
+    except OSError:
+        return None
 
 
-def index(entries: list[Entry]) -> dict:
-    """{"digest": {(algo, hex): {rutas}}, "path": {ruta: {(algo, hex)}}} de lo medido (sin violaciones)."""
+def _of_a_file(e: Entry) -> bool:
+    return not e.violation and e.template != "ima-buf" and e.path != "boot_aggregate"
+
+
+def _is_program(e: Entry) -> bool:
+    """Un programa que se ejecutó, y no lo que el núcleo mide sin política por el arranque seguro (sus módulos, los núcleos
+    de kexec) ni un firmware."""
+    return _of_a_file(e) and (e.path.startswith("/memfd:") or e.path.startswith("/") and not re.search(
+        r"\.ko(\.(xz|zst|gz))?$|^/boot/|^(/usr)?/lib/firmware/", e.path))
+
+
+def has_programs() -> bool:
+    """¿Apunta ya el núcleo los programas que arrancan?"""
+    try:
+        return any(_is_program(e) for e in entries_of())
+    except OSError:
+        return False
+
+
+def index(entries, want: set | None = None) -> dict:
+    """{"digest": {(algo, hex): {rutas}}, "path": {ruta: {(algo, hex)}}} de lo medido (sin violaciones). Con `want`, solo de
+    esos resúmenes: lo que ocupa depende de lo que se busca, no de lo que mide el registro."""
     by_digest: dict = {}
     by_path: dict = {}
+    algos: set = set()
     for e in entries:
-        if e.violation or e.template == "ima-buf":
+        if not _of_a_file(e):
             continue
+        algos.add(e.algo)
         k = (e.algo, e.digest.hex())
-        by_digest.setdefault(k, set()).add(e.path)
+        if want is not None and k not in want:
+            continue
+        paths = by_digest.setdefault(k, set())
+        if want is None or len(paths) < ALSO_AS:
+            paths.add(e.path)
         for p in {e.path, e.path.removesuffix(" (deleted)")}:
-            by_path.setdefault(p, set()).add(k)
-    return {"digest": by_digest, "path": by_path, "algos": sorted({a for a, _ in by_digest}) or ["sha256"]}
+            if want is None or p in want:
+                by_path.setdefault(p, set()).add(k)
+    return {"digest": by_digest, "path": by_path, "algos": sorted(algos) or ["sha256"], "want": want, "complete": True,
+            "since": None}
+
+
+def consult(pids, proc: str = "/proc", memo: dict | None = None) -> dict | None:
+    """Lo que dice el registro de lo que ejecutan esos procesos y sus cadenas. Primero se resume lo que corre y después se lee
+    el registro: lo que arrancó mientras tanto ya está en él. None sin registro."""
+    from arx.modules import imaplan
+    memo = {} if memo is None else memo
+    pids = {q for p in pids for q in chain(p, proc)}
+    try:
+        algos = {e.algo for _, e in zip(range(64), (e for e in entries_of() if _of_a_file(e)))}
+        idx = None
+        for _ in range(3):   # un registro con otro algoritmo más adelante: se resume también con él y se vuelve a leer
+            want: set = set()
+            for p in pids:
+                got = _hash_running(p, proc, sorted(algos), memo)
+                if got is None:
+                    continue
+                want.update((a, h) for a, h in got[0].items())
+                try:
+                    want.add(os.readlink(f"{proc}/{p}/exe").removesuffix(" (deleted)"))
+                except OSError:
+                    pass
+            mark: dict = {}
+            idx = index(entries_of(mark=mark), want)
+            idx["complete"], idx["since"] = mark["complete"], imaplan.loaded_here()
+            if set(idx["algos"]) <= algos:
+                break
+            algos |= set(idx["algos"])
+        return idx
+    except OSError:
+        return None
 
 
 # ── la política ───────────────────────────────────────────────────────────────────────────────────────────────────
 def parse_rules(text: str) -> list[dict]:
-    """Reglas de política de IMA (Documentation/ABI/testing/ima_policy): acción y condiciones clave=valor."""
+    """Reglas de política de IMA (Documentation/ABI/testing/ima_policy): acción y condiciones clave=valor. Una
+    condición que no se sabe comprobar se apunta («unknown»): de esa regla no se afirma nada."""
     rules = []
     for line in textlines(text):
         line = line.split("#", 1)[0].strip()
@@ -205,37 +287,47 @@ def parse_rules(text: str) -> list[dict]:
         r: dict = {"action": words[0]}
         for w in words[1:]:
             k, sep, v = w.partition("=")
-            if not sep:
-                continue
-            if k == "fsmagic":
+            if not sep:   # «uid>1000», o una marca suelta: una condición que aquí no se comprueba
+                r["unknown"] = True
+            elif k == "fsmagic":
                 try:
                     r[k] = int(v, 16)
                 except ValueError:
                     r["unknown"] = True
-            elif k in ("uid", "euid", "fowner"):
+            elif k == "uid":
                 try:
                     r[k] = int(v)
                 except ValueError:
                     r["unknown"] = True
-            elif k in ("uid>", "uid<", "euid>", "euid<"):
-                r["unknown"] = True
-            else:
+            elif k in ("func", "mask", "template", "pcr"):
                 r[k] = v
+            else:
+                r["unknown"] = True
         rules.append(r)
     return rules
 
 
+def _of_exec(r: dict) -> bool:
+    """¿Decide la regla si se mide lo que se ejecuta?"""
+    return (r.get("action") in ("measure", "dont_measure") and r.get("func") in (None, *EXEC_FUNCS)
+            and (r.get("mask") or "MAY_EXEC").lstrip("^") == "MAY_EXEC")
+
+
 def rules(policy: str = POLICY, cmdline: str = "/proc/cmdline", etc: str = ETC_POLICY,
           entries: list[Entry] | None = None) -> tuple[list[dict] | None, str]:
-    """(reglas, de dónde): la política que el núcleo deja leer (CONFIG_IMA_READ_POLICY), la de `ima_policy=` de la
-    línea de arranque, o /etc/ima/ima-policy si el registro dice que se cargó (systemd la escribe al arrancar: hay
-    medidas además de boot_aggregate). (None, «none») sin política de medida."""
+    """(reglas, de dónde): la política que el núcleo deja leer (CONFIG_IMA_READ_POLICY), la que le entregó Arx en este
+    arranque, la de `ima_policy=` de la línea de arranque, o /etc/ima/ima-policy si el registro dice que se cargó (systemd la
+    escribe al arrancar). (None, «none») si ninguna mide lo que se ejecuta: que un programa no esté en el registro no dice
+    nada."""
+    from arx.modules import imaplan
     try:
         with open(policy, encoding="utf-8", errors="replace", newline="\n") as f:
             got = parse_rules(f.read())
-        return got, "kernel"
+        return (got, "kernel") if any(r["action"] == "measure" and _of_exec(r) for r in got) else (None, "none")
     except OSError:
         pass
+    if imaplan.loaded_here() is not None:
+        return parse_rules(proposed_policy()), "arx"
     try:
         with open(cmdline, encoding="utf-8", errors="replace", newline="\n") as f:
             words = f.read().split()
@@ -246,10 +338,12 @@ def rules(policy: str = POLICY, cmdline: str = "/proc/cmdline", etc: str = ETC_P
         return list(TCB_RULES), "cmdline:tcb"
     if "exec_tcb" in names:
         return list(EXEC_TCB_RULES), "cmdline:exec_tcb"
-    if entries is not None and any(e.path != "boot_aggregate" and e.template != "ima-buf" for e in entries):
+    if os.path.exists(etc) and (has_programs() if entries is None else any(map(_is_program, entries))):
         try:
             with open(etc, encoding="utf-8", errors="replace", newline="\n") as f:
-                return parse_rules(f.read()), "file"
+                got = parse_rules(f.read())
+            if any(r["action"] == "measure" and _of_exec(r) for r in got):
+                return got, "file"
         except OSError:
             pass
     return None, "none"
@@ -261,37 +355,25 @@ def exec_measured(rule_list: list[dict] | None, fsmagic: int | None, uid: int) -
     if rule_list is None:
         return False
     for r in rule_list:
-        if r.get("action") not in ("measure", "dont_measure"):
+        if not _of_exec(r):
             continue
-        func = r.get("func")
-        if func and func not in ("BPRM_CHECK", "MMAP_CHECK", "FILE_MMAP"):
+        if "uid" in r and r["uid"] != uid:
             continue
-        mask = r.get("mask")
-        if mask and mask.lstrip("^") != "MAY_EXEC":
-            continue
-        if r.get("unknown"):
-            return None
         if "fsmagic" in r:
             if fsmagic is None:
                 return None
             if r["fsmagic"] != fsmagic:
                 continue
-        if "uid" in r and r["uid"] != uid:
-            continue
-        if "euid" in r and r["euid"] != uid:
-            continue
-        if any(k in r for k in ("fsuuid", "fowner", "obj_user", "obj_role", "obj_type", "subj_user", "subj_role",
-                                "subj_type", "fsname", "label")):
-            return None   # condiciones que aquí no se comprueban: no se afirma nada
+        if r.get("unknown"):   # condiciones que aquí no se comprueban: no se afirma nada
+            return None
         return r["action"] == "measure"
     return False
 
 
 def proposed_policy() -> str:
-    """La política que Arx propone: medir todo exec y todo mmap ejecutable (también en tmpfs y memfd, que tcb no
-    mide) y los módulos; nada de los pseudo-sistemas. systemd la carga al arrancar desde /etc/ima/ima-policy;
-    `ima_policy=tcb` en la línea de arranque mide además desde el initrd."""
-    lines = ["# Arx: IMA measures what runs, from the moment systemd loads this policy"]
+    """La política que Arx propone (imaplan): medir todo exec y todo mmap ejecutable (también en tmpfs y memfd, que tcb no
+    mide) y los módulos; nada de los pseudo-sistemas."""
+    lines = ["# Arx: IMA measures what runs, from the moment Arx's service gives this policy to the kernel"]
     lines += [f"dont_measure fsmagic=0x{FS_MAGIC[f]:x}" for f in PSEUDO_FS]
     lines += ["measure func=BPRM_CHECK mask=MAY_EXEC", "measure func=MMAP_CHECK mask=MAY_EXEC",
               "measure func=MODULE_CHECK", "measure func=FIRMWARE_CHECK"]
@@ -299,21 +381,10 @@ def proposed_policy() -> str:
 
 
 # ── los procesos ──────────────────────────────────────────────────────────────────────────────────────────────────
-_libc = None
-
-
 def _fstype_magic(fd: int) -> int | None:
-    """f_type de fstatfs del fichero abierto (el inodo que corre, también uno borrado o un memfd)."""
-    global _libc
-    try:
-        if _libc is None:
-            _libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
-        buf = ctypes.create_string_buffer(256)
-        if _libc.fstatfs(fd, buf) != 0:
-            return None
-        return struct.unpack_from("<q", buf.raw, 0)[0] & 0xFFFFFFFF
-    except (OSError, AttributeError):
-        return None
+    """f_type de fstatfs del fichero abierto (el inodo que corre, también uno borrado o un memfd); None fuera de Linux."""
+    from arx.modules import safepath
+    return safepath._fs_type(fd)
 
 
 def _status(pid: int, proc: str) -> tuple[int, int] | None:
@@ -340,13 +411,19 @@ def _hash_running(pid: int, proc: str, algos: list[str], memo: dict | None = Non
         return None
     try:
         st = os.fstat(fd)
-        key = ("hash", st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        names = {*algos, "md5", "sha256"}
+        key = ("hash", " ".join(sorted(names)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         if memo is not None and key in memo:
             return memo[key]
         if st.st_size > MAX_EXE:
             return None
         magic = _fstype_magic(fd)
-        hs = {a: hashlib.new(a) for a in {*algos, "md5", "sha256"}}
+        hs = {}
+        for a in names:
+            try:   # no es para firmar nada: un núcleo en modo FIPS deja usarlos así; el que no esté, no se compara
+                hs[a] = hashlib.new(a, usedforsecurity=False)
+            except ValueError:
+                continue
         while b := os.read(fd, 1 << 20):
             for h in hs.values():
                 h.update(b)
@@ -420,6 +497,9 @@ def exe_facts(pid: int, idx: dict | None, rule_list: list[dict] | None, proc: st
         # medido: con esta ruta y este resumen; o el mismo contenido con otra ruta (renombrado o enlazado después del
         # exec), salvo si la política no mide el sitio de donde corre: entonces lo que corre ahí nadie lo midió
         out["measured"] = here or (bool(elsewhere) and pm is not False)
+        if not out["measured"] and (not idx.get("complete", True) or not keys
+                                    or (idx.get("want") is not None and not keys <= idx["want"])):
+            out["measured"] = None   # el registro no se pudo leer entero, o arrancó después de leerlo: no se afirma nada
         out["known_content"] = bool(elsewhere)
         out["measured_as"] = sorted(elsewhere)[:4]
     pkg, same = (None, None) if path.startswith("/memfd:") else copy(path, digests)
@@ -459,11 +539,22 @@ def chain(pid: int, proc: str = "/proc") -> list[int]:
 ORDER = ("unmeasured", "not_package_copy", "unpackaged", "unproven", "unreadable", "explained")
 
 
+def _older_than(pid: int, since: float, proc: str) -> bool:
+    """¿Se arrancó ese programa antes de `since` (CLOCK_BOOTTIME)? De un hijo de fork sin exec, el programa es el de su padre,
+    y su hora de inicio no dice cuándo se arrancó: tampoco se afirma que sea posterior."""
+    try:
+        with open(f"{proc}/{pid}/stat", "rb") as f:
+            v = f.read(4096).rpartition(b")")[2].split()
+        return bool(int(v[6]) & PF_FORKNOEXEC) or int(v[19]) / os.sysconf("SC_CLK_TCK") < since + LOAD_MARGIN_S
+    except (OSError, ValueError, IndexError):
+        return False
+
+
 def explain(pid: int, idx: dict | None, rule_list: list[dict] | None, source: str, proc: str = "/proc",
             copy=package_copy, memo: dict | None = None) -> dict:
-    """La cadena del proceso contra lo medido. PID 1 con la política cargada por systemd (no por la línea de
-    arranque) arrancó antes de que hubiera política: no cuenta como no medido. `memo`: lo ya mirado en esta pasada
-    (los antecesores se repiten de una cadena a otra)."""
+    """La cadena del proceso contra lo medido. Lo que arrancó antes de que hubiera política (PID 1 si no va en la línea de
+    arranque; lo anterior a la hora en que la entregó Arx) no cuenta como no medido. `memo`: lo ya mirado en esta pasada (los
+    antecesores se repiten de una cadena a otra)."""
     links = []
     memo = {} if memo is None else memo
     for p in chain(pid, proc):
@@ -472,7 +563,9 @@ def explain(pid: int, idx: dict | None, rule_list: list[dict] | None, source: st
         f = dict(memo[p])
         if f.get("state") == "gone":
             continue
-        if p == 1 and f.get("state") == "unmeasured" and not source.startswith("cmdline"):
+        since = (idx or {}).get("since")
+        if f.get("state") == "unmeasured" and not source.startswith("cmdline") and (
+                p == 1 or (since is not None and _older_than(p, since, proc))):
             f["state"] = "before_policy"
         links.append(f)
     states = [f["state"] for f in links if f["state"] != "before_policy"]

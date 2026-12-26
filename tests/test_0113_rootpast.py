@@ -5,6 +5,7 @@ os.environ["ARX_LANG"] = "es"
 
 import base64  # noqa: E402
 import contextlib  # noqa: E402
+import errno  # noqa: E402
 import hashlib  # noqa: E402
 import io  # noqa: E402
 import shutil  # noqa: E402
@@ -15,9 +16,13 @@ from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from arx import config  # noqa: E402
 from arx.modules import baseline, bootlock, imapast, imaplan, proposals, response, rootpast  # noqa: E402
+import test_0112_cupos as cupos  # noqa: E402
+
+GONE = rootpast._gone
 
 
 class Home(unittest.TestCase):
@@ -33,6 +38,7 @@ class Home(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         rootpast._found.clear()
+        self.patch(rootpast, "_gone", lambda e: False)   # aquí los programas son nombres, no ficheros
 
     def patch(self, target, name, value):
         p = mock.patch.object(target, name, value)
@@ -78,6 +84,8 @@ class TheState(unittest.TestCase):
         self.assertEqual(self.state(state="unmeasured"), "unmeasured")
         self.assertEqual(self.state(state="unmeasured", late=True), "unpackaged")
         self.assertIsNone(self.state(state="unmeasured", late=True, package="dash"))
+        self.assertEqual(self.state(state="before_policy"), "unpackaged")
+        self.assertIsNone(self.state(state="before_policy", package="dash"))
 
     def test_without_an_answer_nobody_is_accused(self):
         self.assertIsNone(self.state(state="unproven", package="dash"))
@@ -123,7 +131,7 @@ class TheProgram(Home):
 class TheSnap(Home):
     """Un snap se explica por la aserción firmada de su imagen, montada de solo lectura."""
 
-    def make(self, fs="squashfs", opts="ro,nodev", backing=None, asserted=True):
+    def make(self, fs="squashfs", opts="ro,nodev", backing=None, asserted=True, where="/snap"):
         root = Path(self.dir) / "snapd"
         (root / "snaps").mkdir(parents=True, exist_ok=True)
         image = root / "snaps/lxd_7.snap"
@@ -135,14 +143,15 @@ class TheSnap(Home):
         else:
             shutil.rmtree(there, True)
         info = Path(self.dir) / "mountinfo"
-        info.write_text(f"30 1 7:3 / /snap/lxd/7 {opts} shared:1 - {fs} /dev/loop3 ro\n")
+        info.write_text(f"30 1 7:3 / {where}/lxd/7 {opts} shared:1 - {fs} /dev/loop3 ro\n")
         loop = Path(self.dir) / "block/7:3/loop"
         loop.mkdir(parents=True, exist_ok=True)
         (loop / "backing_file").write_text((backing or str(image)) + "\n")
-        return rootpast.snap_copy("/snap/lxd/7/bin/lxd", str(info), str(root), self.dir + "/block")
+        return rootpast.snap_copy(f"{where}/lxd/7/bin/lxd", str(info), str(root), self.dir + "/block")
 
     def test_signed(self):
         self.assertEqual(self.make(), "lxd")
+        self.assertEqual(self.make(where="/var/lib/snapd/snap"), "lxd")   # Fedora y EL
 
     def test_not_proven(self):
         self.assertIsNone(self.make(fs="tmpfs"))
@@ -165,7 +174,7 @@ class ThePass(Home):
         self.patch(rootpast, "program_of", lambda pid, exe: (programs or {}).get(pid))
         self.patch(rootpast, "_unit", lambda pid: (units or {}).get(pid))
         self.patch(rootpast, "_packaged_unit", lambda u: u in packaged)
-        self.patch(imapast, "read_log", lambda *a, **k: [])
+        self.patch(imapast, "consult", lambda *a, **k: None)
         self.patch(imapast, "rules", lambda *a, **k: (None, "none"))
         self.patch(imapast, "explain", lambda pid, *a, **k: {"pid": pid, "verdict": "", "chain": [facts[pid], {"exe": "/sbin/init"}]})
         self.patch(pkgdb, "owners", lambda paths: {})
@@ -203,6 +212,11 @@ class ThePass(Home):
         got = self.world({5: {"exe": "/opt/a"}, 6: {"exe": "/usr/bin/z", "package": "z", "package_copy": False,
                                                     "state": "not_package_copy"}})
         self.assertEqual([e["state"] for e in got["items"]], ["modified", "unpackaged"])
+
+    def test_a_long_list_is_kept_whole(self):
+        n = 260
+        got = self.world({5 + i: {"exe": f"/opt/{i:03}"} for i in range(n)})
+        self.assertEqual(len(got["items"]), n)
 
     def test_a_root_that_came_from_an_account(self):
         up = {"pid": 5, "exe": "/usr/bin/bash", "parent_exe": "/usr/bin/tool", "parent_uid": 1000, "ppid": 4}
@@ -274,6 +288,31 @@ class TheNotice(Home):
         self.assertEqual(rootpast.findings(), [])
         self.assertIsNone(rootpast.start())
 
+    def test_what_runs_only_from_memory_is_not_offered(self):
+        self.put(item("/memfd:x", "memory"))
+        f = rootpast.finding()
+        self.assertEqual(f["sev"], "high")
+        self.assertNotIn("arx accept", f["why"])
+        self.assertIn("/memfd:x", self.out(rootpast.say_status))
+        for text in (self.out(rootpast.say_status), self.out(rootpast.say_left, rootpast.standing())):
+            self.assertNotIn("arx accept", text)
+        self.patch(rootpast, "can_look", lambda: True)
+        text = self.out(rootpast.at_setup)
+        self.assertIn("/memfd:x", text)
+        self.assertNotIn("arx accept", text)
+
+    def test_what_is_no_longer_there_is_not_said(self):
+        self.patch(rootpast, "_gone", GONE)
+        here = os.path.abspath(__file__)
+        self.put(item(here, pids=[]), item("/no/existe/a", pids=[]), item("/no/existe/b", "deleted", pids=[]),
+                 item("/usr/bin/python3 [abcd1234]", "inline", "/usr/bin/python3", pids=[]))
+        self.assertEqual([e["name"] for e in rootpast.standing()], [here])
+        self.assertEqual(len(rootpast.pending()), 4)
+        real = os.readlink
+        self.patch(os, "readlink", lambda p, *a, **k: "/no/existe/b (deleted)" if p == "/proc/7/exe" else real(p, *a, **k))
+        self.put(item("/no/existe/b", "deleted"), item("/no/existe/a"))   # el 7 corre, y es solo el primero
+        self.assertEqual([e["name"] for e in rootpast.standing()], ["/no/existe/b"])
+
     def test_at_setup(self):
         self.patch(rootpast, "can_look", lambda: True)
         looks = []
@@ -329,61 +368,232 @@ class TheSeal(Home):
                                                             "sets": {}, "gauges": {}}, True))
 
 
+class AfterTheSeal(cupos.Base):
+    """Lo que hace el guardián, ya sellada la base, con un agente que se había actualizado antes."""
+    AGENT = "/opt/agent/v1/agentd"
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import sensors
+        d = os.path.dirname(os.environ["ARX_STATE_DIR"])
+        for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR"):
+            os.makedirs(os.environ[k], exist_ok=True)
+        os.makedirs(d + "/proc/7")
+        os.makedirs(d + "/root/opt/agent/v2")
+        os.symlink(self.AGENT + " (deleted)", d + "/proc/7/exe")
+        os.symlink(d + "/root", d + "/proc/7/root")
+        self.host.add(7, 0, None, "system.slice/agent.service", self.AGENT)
+        real = sensors.detect_fileless
+        for obj, name, value in ((rootpast, "_gone", lambda e: False), (rootpast, "can_look", lambda: True),
+                                 (sensors, "detect_fileless", lambda known=(): real(d + "/proc", known))):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        config.write_json(rootpast._path(), {"pass": rootpast.PASS, "items": [item(self.AGENT, "deleted")], "told": {}})
+
+    def sweep(self, sets, enforce):
+        """Un barrido, hasta la decisión: lo que se ve y las señales que se mandan."""
+        from arx.modules import guard
+        del self.signals[:]
+        seen = guard._fileless(sets) + [f for f in [rootpast.finding()] if f]
+        for f in seen:
+            self.handle({**f}, enforce=guard.acts_on(f, enforce, protect=True))
+        return [f["kind"] for f in seen], list(self.signals)
+
+    def handle(self, f, now=cupos.NOW, enforce=True):
+        return cupos.r.handle(f, enforce=enforce, cfg={}, now=now)
+
+    def test_it_is_said_and_not_stopped(self):
+        b = {"meta": {}, "gauges": {}, "sets": {"executables": {self.AGENT: 30}, "fileless": {self.AGENT: 30}}}
+        self.assertEqual([e["name"] for e in rootpast.leave_out(b)], [self.AGENT])
+        self.assertEqual(b["sets"], {"executables": {}, "fileless": {self.AGENT: 30}})
+        for enforce in (False, True):
+            self.assertEqual(self.sweep(b["sets"], enforce), (["past_root"], []), enforce)
+
+    def appears_later(self, enforce):
+        """La medida de la prueba: el mismo proceso, si no estaba así al aprender, se para."""
+        kinds, signals = self.sweep({"fileless": {}}, enforce)
+        self.assertEqual(kinds, ["fileless_exec", "past_root"])
+        self.assertEqual({p for p, _ in signals}, {7})
+
+    def test_one_that_appears_later_is(self):
+        self.appears_later(False)
+
+    def test_one_that_appears_later_is_with_enforce(self):
+        self.appears_later(True)
+
+
 class TheRecord(Home):
-    """La propuesta: escribir la política que systemd entrega al núcleo."""
+    """La propuesta: el servicio de Arx entrega al núcleo la política de medida, una vez por arranque."""
 
     def setUp(self):
         super().setUp()
         self.ima = self.dir + "/ima"
-        os.makedirs(self.ima)
-        self.count(1)
+        self.policy = Path(self.ima + "/policy")
+        self.cmdline = Path(self.dir + "/cmdline")
         self.etc = self.dir + "/etc-ima/ima-policy"
+        os.makedirs(self.ima)
+        self.policy.write_text("")
+        self.cmdline.write_text("ro quiet\n")
+        self.recording, self.took, self.writes = False, True, []
+        real = imaplan._write
         self.patch(imaplan, "IMA_DIR", self.ima)
-        self.patch(imaplan, "COUNT", self.ima + "/count")
+        self.patch(imaplan, "CMDLINE", str(self.cmdline))
+        self.patch(imaplan, "_write", lambda text: (self.writes.append(text), real(text)))
+        self.patch(imaplan, "_takes_effect", lambda before: self.took)
+        self.patch(imaplan, "_boottime", lambda: 50.0)
         self.patch(imapast, "ETC_POLICY", self.etc)
-        self.patch(imaplan, "_loads_policy", lambda: True)
+        self.patch(imapast, "has_programs", lambda: self.recording)
         self.patch(bootlock, "_linux", lambda: True)
         self.patch(bootlock, "_in_container", lambda: False)
-        self.patch(bootlock, "_boot_id", lambda: "one")
+        self.boot("one")
 
-    def count(self, n):
-        Path(self.ima + "/count").write_text(f"{n}\n")
+    def boot(self, name):
+        self.patch(bootlock, "_boot_id", lambda: name)
+        self.policy.write_text("")
 
-    def test_when_it_is_offered(self):
+    def fails(self, *args):
+        def write(text):
+            self.writes.append(text)
+            raise OSError(*args)
+        self.patch(imaplan, "_write", write)
+
+    def test_apply_restart_and_undo(self):
         self.assertEqual([p["id"] for p in imaplan.proposals()], ["boot:ima-measure"])
-        self.count(400)
-        self.assertEqual(imaplan.proposals(), [])
-        self.count(1)
+        self.assertTrue(proposals._carry_out("apply", "boot:ima-measure", None).startswith("hecho:"))
+        rules = [ln for ln in imapast.proposed_policy().split("\n") if ln and not ln.startswith("#")]
+        self.assertEqual(self.policy.read_text().split("\n")[:-1], rules)
+        self.assertEqual((imaplan.applied(), bootlock.applied()), (["boot:ima-measure"], []))
+        self.assertEqual((imaplan.loaded_here(), imaplan.refused()), (50.0, None))
+        self.assertIn("en marcha", imaplan.status())
+        self.assertEqual(imapast.rules(self.dir + "/no", str(self.cmdline), self.etc)[1], "arx")
+        self.boot("two")
+        self.assertIsNone(imaplan.loaded_here())
+        self.assertIn("la próxima vez que", imaplan.status())
+        for _ in range(3):
+            imaplan.load_due()
+        self.assertEqual((len(self.writes), imaplan.loaded_here()), (2, 50.0))
+        self.assertTrue(imaplan.revert().startswith("deshecho:"))
+        self.assertEqual((imaplan.applied(), imaplan.status(), imaplan.proposals()), ([], None, []))
+        self.assertTrue(imaplan.apply().startswith("hecho:"))   # el mismo arranque: el núcleo la sigue teniendo
+        self.assertEqual(len(self.writes), 2)
+        imaplan.revert()
+        self.boot("three")
+        imaplan.load_due()
+        self.assertEqual(len(self.writes), 2)
+
+    def test_nothing_is_written_that_the_boot_reads(self):
+        imaplan.apply()
+        self.boot("two")
+        imaplan.load_due()
+        imaplan.revert()
+        self.assertEqual(sorted(os.listdir(self.dir)), ["cmdline", "etc", "ima", "state"])
+        self.assertEqual(os.listdir(self.dir + "/etc"), [])
+        self.assertEqual(self.cmdline.read_text(), "ro quiet\n")
+
+    def test_without_a_yes_nothing_is_done(self):
+        imaplan.load_due()
+        self.assertEqual((self.writes, imaplan._entry()), ([], {}))
+
+    def test_what_the_kernel_does_not_take_is_tried_once_per_boot(self):
+        from arx.modules import doctor, hardening
+        for args, said in (((errno.EACCES, "x"), "firmada"), ((errno.EINVAL, "x"), "EINVAL"),
+                           ((errno.EROFS, "x", "/p"), "EROFS")):
+            with self.subTest(said):
+                shutil.rmtree(self.dir + "/state")
+                os.makedirs(self.dir + "/state")
+                del self.writes[:]
+                self.fails(*args)
+                imaplan._update(applied=True)
+                for _ in range(3):
+                    imaplan.load_due()
+                self.assertEqual(len(self.writes), 1)
+                self.assertIn(said, imaplan.refused())
+                self.assertIn(said, imaplan.status())
+                self.assertEqual(imaplan.proposals(), [])
+                self.patch(hardening, "score", lambda: {"score": 90, "advice": [], "todo": [], "kernel": []})
+                self.patch(doctor, "_check", lambda name, st, detail, fix="": detail)
+                self.assertEqual(doctor.check_hardening({}).count(said), 1)
+                self.assertIsNone(imaplan.loaded_here())
+        self.boot("two")
+        imaplan.load_due()
+        self.assertEqual(len(self.writes), 2)
+
+    def test_taken_without_effect(self):
+        self.took = False
+        self.assertIn("no la tomó", imaplan.apply())
+        self.assertIn("no apunta nada", imaplan.refused())
+
+    def test_an_attempt_cut_short_is_not_repeated(self):
+        imaplan._update(applied=True)
+        self.assertTrue(imaplan._claim())
+        self.assertFalse(imaplan._claim())
+        imaplan.load_due()
+        self.assertEqual(self.writes, [])
+        self.assertIn("se cortó", imaplan.refused())
+
+    def test_accepted_where_it_cannot_be_opened_the_service_does_it(self):
+        write = imaplan._write
+        self.fails(errno.EROFS, "x", self.ima + "/policy")
+        text = imaplan.apply()
+        self.assertTrue(text.startswith("hecho:"))
+        self.assertIsNone(imaplan.refused())
+        self.assertIsNone(imaplan.loaded_here())
+        self.patch(imaplan, "_write", write)
+        imaplan.load_due()
+        self.assertEqual(imaplan.loaded_here(), 50.0)
+
+    def test_another_policy_is_left_alone(self):
+        def none(said):
+            self.assertEqual(imaplan.proposals(), [])
+            self.assertIn(said, imaplan.apply())
+            self.assertEqual((self.writes, imaplan.applied()), ([], []))
+        self.cmdline.write_text("ro ima_policy=tcb\n")
+        none("ima_policy=")
+        self.cmdline.write_text("ro\n")
         os.makedirs(os.path.dirname(self.etc))
         Path(self.etc).write_text("audit func=BPRM_CHECK\n")
-        self.assertEqual(imaplan.proposals(), [])
-        self.assertIn("no es de Arx", imaplan.apply())
+        none(self.etc)
         self.assertEqual(Path(self.etc).read_text(), "audit func=BPRM_CHECK\n")
-
-    def test_not_where_it_would_not_load(self):
-        self.patch(imaplan, "_loads_policy", lambda: False)
-        self.assertEqual(imaplan.proposals(), [])
+        os.unlink(self.etc)
+        self.policy.write_text("appraise func=BPRM_CHECK\n")
+        none(self.ima + "/policy")
+        self.policy.write_text("measure func=MODULE_CHECK\nmeasure func=KEXEC_KERNEL_CHECK\n")   # las del arranque seguro
+        self.assertEqual(len(imaplan.proposals()), 1)
+        self.recording = True
+        none("ya lleva ese registro")
+        self.recording = False
+        self.policy.unlink()
+        none("no admite otra")
+        shutil.rmtree(self.ima)
+        none("IMA")
         self.patch(bootlock, "_in_container", lambda: True)
-        self.assertIn("contenedor", imaplan.apply())
+        none("contenedor")
 
-    def test_apply_reboot_and_undo(self):
-        self.assertTrue(proposals._carry_out("apply", "boot:ima-measure", None).startswith("hecho:"))
-        self.assertEqual(Path(self.etc).read_text(), imapast.proposed_policy())
-        self.assertIn("próximo reinicio", imaplan.status())
-        self.assertEqual((imaplan.applied(), bootlock.applied()), (["boot:ima-measure"], []))
-        self.patch(bootlock, "_boot_id", lambda: "two")
-        self.assertIn("no la tomó", imaplan.status())
-        self.count(300)
-        self.assertIn("en marcha", imaplan.status())
-        self.assertTrue(imaplan.revert().startswith("deshecho:"))
-        self.assertFalse(os.path.exists(self.etc))
-        self.assertEqual(imaplan.applied(), [])
-
-    def test_a_policy_somebody_edited_is_not_removed(self):
+    def test_a_policy_that_came_before_ours(self):
+        """Aceptada, y en el arranque siguiente ya hay otra: se queda la otra."""
         imaplan.apply()
-        Path(self.etc).write_text("measure func=BPRM_CHECK\n")
-        self.assertIn("a mano", imaplan.revert())
-        self.assertTrue(os.path.exists(self.etc))
+        self.boot("two")
+        self.cmdline.write_text("ro ima_policy=tcb\n")
+        imaplan.load_due()
+        self.assertEqual(len(self.writes), 1)
+        self.assertIn("ima_policy=", imaplan.refused())
+
+    def test_the_services_that_do_it(self):
+        from arx.modules import selfprotect, service
+        calls = []
+        self.patch(imaplan, "load_due", lambda: calls.append(1))
+        self.patch(selfprotect, "mounts_to_come", lambda paths: [])
+        self.patch(service, "mend_at_boot", lambda: None)
+        self.patch(service, "revive_due", lambda *a, **k: 3)
+        self.patch(response, "boot_restore", lambda *a, **k: "")
+        self.out(service.run, "restore")
+        self.assertEqual((service.run("revive-due"), len(calls)), (3, 2))
+        self.patch(selfprotect, "mounts_to_come", lambda paths: paths)   # el estado aún no está montado
+        service.record_programs()
+        self.assertEqual(len(calls), 2)
+        self.patch(selfprotect, "mounts_to_come", lambda paths: 1 / 0)
+        service.record_programs()   # nada de lo demás depende de esto
 
 
 if __name__ == "__main__":
