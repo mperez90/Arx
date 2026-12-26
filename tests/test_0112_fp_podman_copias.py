@@ -126,6 +126,8 @@ class RootlessEngineStore(unittest.TestCase):
                 return SimpleNamespace(**{k: getattr(st, k) for k in ("st_mode", "st_ino", "st_dev")}, st_uid=100000)
             if p.startswith(os.path.dirname(self.other) + "/"):                 # lo de luis, de luis
                 return SimpleNamespace(**{k: getattr(st, k) for k in ("st_mode", "st_ino", "st_dev")}, st_uid=self.uid + 1)
+            if st.st_uid == os.getuid() != self.uid:                            # la prueba corre como root: lo suyo, de la cuenta
+                return SimpleNamespace(**{k: getattr(st, k) for k in ("st_mode", "st_ino", "st_dev")}, st_uid=self.uid)
             return st
         with mock.patch.object(response, "_is_own_process", return_value=False), \
                 mock.patch.object(ransomware, "_session_class", return_value="nonadmin"), \
