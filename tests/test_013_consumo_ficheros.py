@@ -8,6 +8,7 @@ os.environ["ARX_LANG"] = "es"
 
 import argparse  # noqa: E402
 import contextlib  # noqa: E402
+import errno  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
@@ -21,7 +22,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx import cli, textio  # noqa: E402
+from arx import cli, fswalk, textio  # noqa: E402
 from arx.modules import actionlog, gatesign, logchain, ransomware, recovery  # noqa: E402
 import test_0112_copias as copias  # noqa: E402
 import test_030_logchain as chain  # noqa: E402
@@ -272,6 +273,42 @@ class StillTheSame(copias._Base):
         self.tick()
         shutil.rmtree(recovery._copies_root() / recovery._rootkey(self.root) / self.row()["versions"][-1]["name"])
         self.assertEqual(self.tick(), 1)
+
+    def last(self):
+        return recovery._copies_root() / recovery._rootkey(self.root) / self.row()["versions"][-1]["name"] / "data"
+
+    def test_a_copy_that_is_not_whole_is_made_again(self):
+        def emptied():
+            with open(self.last() / "a/f1", "w"):
+                pass
+        for name, harm in {"a file": lambda: os.unlink(self.last() / "a/f1"), "emptied": emptied,
+                           "all of it": lambda: shutil.rmtree(self.last())}.items():
+            with self.subTest(name):
+                self.tick()
+                harm()
+                self.assertEqual([self.tick(), self.tick()], [1, 0])
+                self.assertEqual({r: open(self.last() / r).read() for r in self.rels(self.last())},
+                                 {r: open(self.p(r)).read() for r in self.rels(self.root)})
+
+    def test_what_cannot_be_compared_is_tried_and_said(self):
+        self.tick()
+        with mock.patch.object(fswalk._Spool, "__init__", side_effect=OSError(errno.ENOSPC, "x")):
+            self.assertEqual(self.tick(), 1)
+        self.assertEqual(len(self.said), 1)
+        self.assertEqual(self.tick(), 0)
+        with mock.patch.object(recovery, "WALK_MAX", 3):
+            self.assertEqual(self.tick(), 1)
+
+    def test_a_clock_that_went_back_during_the_copy(self):
+        self.assertFalse(recovery._settled(int(50e9), 60.0, 40.0))
+        self.assertTrue(recovery._settled(int(30e9), 60.0, 40.0))
+
+    def test_when_nothing_fits_no_empty_version_is_left(self):
+        with mock.patch.object(recovery, "_disk_budget", lambda *a: 1):
+            self.assertEqual(self.tick(), 1)
+        self.assertIn("nada cabe", self.row()["error"])
+        self.assertEqual(recovery._names(recovery._copies_root() / recovery._rootkey(self.root)), [])
+        self.assertEqual([p for p in os.listdir(recovery._copies_root() / recovery._rootkey(self.root)) if ".part" in p], [])
 
     def test_what_did_not_fit_is_said_until_it_fits(self):
         with open(self.p("grande"), "w") as f:

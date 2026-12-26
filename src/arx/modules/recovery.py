@@ -478,14 +478,14 @@ class _Index:
             return dict(zip(self.ROW, row)) if row else None
         return (self.legacy or {}).get(rel) if isinstance(self.legacy, dict) else None
 
-    def seen(self, rel: str) -> tuple | None:
-        """(tamaño, mtime, ctime, inodo) del fichero que se vio ahí al hacer la versión, también si se quedó fuera."""
+    def seen(self, rel: str) -> tuple[tuple | None, bool]:
+        """(tamaño, mtime, ctime, inodo) del fichero que se vio ahí al hacer la versión, y si está en ella (o se quedó
+        fuera)."""
         key = (os.fsencode(rel),)
-        try:
-            return self.db.execute("SELECT size, mtime_ns, ctime_ns, ino FROM f WHERE rel = ?", key).fetchone() or \
-                self.db.execute("SELECT size, mtime_ns, ctime_ns, ino FROM o WHERE rel = ?", key).fetchone()
-        except sqlite3.Error:
-            return None
+        row = self.db.execute("SELECT size, mtime_ns, ctime_ns, ino FROM f WHERE rel = ?", key).fetchone()
+        if row:
+            return row, True
+        return self.db.execute("SELECT size, mtime_ns, ctime_ns, ino FROM o WHERE rel = ?", key).fetchone(), False
 
     def close(self) -> None:
         if self.db is not None:
@@ -594,7 +594,17 @@ def _files(root: str, unreadable: _Count):
 
 def _settled(ctime_ns: int, started: float, ended: float) -> bool:
     """¿Tan lejos de cuando se hizo esa versión que otro cambio después no podría llevar la misma fecha?"""
-    return not (started - RACY_S) * 1e9 <= ctime_ns <= (ended + RACY_S) * 1e9
+    lo, hi = min(started, ended), max(started, ended)      # el reloj pudo ir hacia atrás mientras se hacía
+    return not (lo - RACY_S) * 1e9 <= ctime_ns <= (hi + RACY_S) * 1e9
+
+
+def _copy_size(path: str) -> int | None:
+    """Lo que ocupa el fichero de una copia; None si no está o no es un fichero."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st.st_size if stat.S_ISREG(st.st_mode) else None
 
 
 def _when(vdir: Path, name: str, meta: dict) -> tuple[float, float] | None:
@@ -610,15 +620,19 @@ def _when(vdir: Path, name: str, meta: dict) -> tuple[float, float] | None:
 
 def still_same(b: dict, name: str, cfg: dict | None = None) -> bool:
     """¿Tiene ahora la raíz lo mismo que cuando se hizo esa versión (la última)? Cada fichero, con su tamaño, sus fechas
-    (la de cambio la pone el núcleo), su inodo y los mismos en total, y a la versión no le faltó nada que ahora se
-    pudiera copiar. Ante la duda, no: se hace otra."""
-    base = _copies_root() / _rootkey(b["root"])
+    (la de cambio la pone el núcleo), su inodo y los mismos en total; la versión los tiene, enteros, y no le faltó nada
+    que ahora se pudiera copiar. Ante la duda, o si no se puede mirar, no: se hace otra (y take() dice lo que pase)."""
     try:
-        if _names(base)[-1:] != [name]:
-            return False
-    except OSError:
+        return _stands(b, name, cfg)
+    except (OSError, sqlite3.Error):
         return False
-    prev = _Index(base / name)
+
+
+def _stands(b: dict, name: str, cfg: dict | None) -> bool:
+    base = _copies_root() / _rootkey(b["root"])
+    if _names(base)[-1:] != [name]:
+        return False
+    prev, data = _Index(base / name), f"{base / name}/data/"
     try:
         meta = prev.meta
         when = _when(base / name, name, meta) if meta.get("whole") == 1 else None
@@ -628,13 +642,19 @@ def still_same(b: dict, name: str, cfg: dict | None = None) -> bool:
             used = _taken(base, short=True)
             if used is None or used + meta["miss"] <= _disk_budget(base, settings(cfg)["copies_max_gb"]):
                 return False
-        n, bad = 0, _Count()
+        walked, n, bad = 0, 0, _Count()
         for _p, rel, st in _files(b["root"], bad):
+            walked += 1
+            if walked > WALK_MAX:
+                return False
             if st is None:
                 continue
             n += 1
-            if n > meta["files"] or not _settled(st.st_ctime_ns, *when) \
-                    or prev.seen(rel) != (st.st_size, st.st_mtime_ns, st.st_ctime_ns, _i64(st.st_ino)):
+            if n > meta["files"] or not _settled(st.st_ctime_ns, *when):
+                return False
+            row, kept = prev.seen(rel)
+            if row != (st.st_size, st.st_mtime_ns, st.st_ctime_ns, _i64(st.st_ino)) \
+                    or kept and _copy_size(data + rel) != st.st_size:
                 return False
         return n == meta["files"] and not bad.n
     finally:
@@ -705,7 +725,8 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                     "gid": st.st_gid, "ctime_ns": st.st_ctime_ns, "ino": st.st_ino}
             dst, row = to + rel, len(os.fsencode(rel))      # `row`: lo que ocupa en el índice
             old = prev.get(rel) if prev is not None else None
-            alike = bool(old) and old.get("size") == st.st_size and old.get("mtime_ns") == st.st_mtime_ns
+            alike = bool(old) and old.get("size") == st.st_size and old.get("mtime_ns") == st.st_mtime_ns \
+                and _copy_size(was + rel) == st.st_size      # si la de antes no está entera, se copia de nuevo
             known = alike and when is not None and _settled(st.st_ctime_ns, *when) and (
                 st.st_ctime_ns < when[0] * 1e9 if old.get("ctime_ns") is None
                 else (old["ctime_ns"], old["ino"]) == (st.st_ctime_ns, _i64(st.st_ino)))
@@ -765,6 +786,9 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
         index.close()
         if prev is not None:
             prev.close()
+    if skipped and not index.n:      # vacía: ni es una versión ni la siguiente se compara con ella
+        treeops.rmtree(tmp, ignore_errors=True)
+        return None, tr("nothing fits the copies budget ({gb} GB)", gb=s["copies_max_gb"])
     _to_disk(tmp)          # todo lo copiado, antes de que la versión tenga su nombre: con él, se da por buena
     os.rename(tmp, base / name)
     try:
@@ -775,8 +799,6 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
         d = config.read_json(_store_note(base), {}) or {}
         _note_taken(base, sorted([*before, name]), used + wrote + os.stat(base / name / INDEX_DB).st_size,
                     d.get("counted") or 0)
-    if skipped and not index.n:
-        return None, tr("nothing fits the copies budget ({gb} GB)", gb=s["copies_max_gb"])
     why = tr("{n} file(s) left out (budget, size or count)", n=skipped) if skipped else None
     if over:
         more = tr("more than {n} files: the rest is not in this version", n=WALK_MAX)
