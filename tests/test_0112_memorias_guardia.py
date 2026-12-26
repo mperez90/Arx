@@ -65,6 +65,7 @@ REVIEWED = {
     "modules.netroles:_seen": STATE,
     "modules.integrity:_ssh_ca_cache": KEYED,
     "modules.integrity:_systemd_cache": KEYED,
+    "modules.integrity:_unit_files_cache": KEYED,
     "modules.integrity:_venv_cache": KEYED,
     "modules.linre:_cache": KEYED,
     "modules.logchain:_skel_cache": KEYED,

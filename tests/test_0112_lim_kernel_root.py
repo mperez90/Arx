@@ -927,7 +927,8 @@ except b.BpfError as e:
         rc, out = sh(f"unshare --pid --fork --mount-proc {sys.executable} -I -c {shlex_quote(code)}")
         self.assertEqual(rc, 0, out)
         got = json.loads(out.strip().splitlines()[-1])
-        self.assertEqual(got, {"nested": True, "esc": [], "marks": 0, "hold": 0, "why": ["containers", "scripts"]})
+        self.assertEqual(got, {"nested": True, "esc": [], "marks": 0, "hold": 0,
+                               "why": ["containers", "homes", "scripts"]})
 
 
 PIN_BASE = "/sys/fs/bpf/arx-limk-test"

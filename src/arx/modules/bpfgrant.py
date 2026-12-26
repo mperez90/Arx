@@ -87,9 +87,10 @@ def _asked_what(off: dict, asked_fd: int | None) -> list:
 
 
 def program(off: dict, grant: dict, state_fd: int, maps: dict, loads_fd: int, seq_fd: int,
-            win_fd: int | None = None) -> bytes:
+            win_fd: int | None = None, homes: dict | None = None, procs_fd: int | None = None) -> bytes:
     """El programa del gancho: apunta la carga y niega la de la sesión de quien no administra, salvo que la ventana la haya
-    abierto ella misma (`win_fd`, modguard._own_window)."""
+    abierto ella misma (`win_fd`, modguard._own_window). Con la autoprotección puesta, un programa que puede leer la memoria
+    del núcleo sigue la regla de modguard._kmem_branch (`homes`: las unidades conocidas; `procs_fd`: los procesos de Arx)."""
     from arx.modules import modguard
     if grant["asks"]:
         what = _asked_what(off, grant.get("asked_fd"))
@@ -98,7 +99,7 @@ def program(off: dict, grant: dict, state_fd: int, maps: dict, loads_fd: int, se
     return b.assemble([
         b.mov_reg(6, 1),
         *modguard._load_branch(off, state_fd, maps, loads_fd, seq_fd, what=what, arg=None if grant["asks"] else grant["arg"],
-                                win_fd=win_fd),
+                                win_fd=win_fd, homes=homes, procs_fd=procs_fd),
         "deny",
         b.mov_imm(0, -b.EPERM),
         b.exit_(),

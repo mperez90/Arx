@@ -43,6 +43,8 @@ on:
       - src/arx/modules/smbprobe.py
       - src/arx/modules/sysctlguard.py
       - src/arx/modules/udpwatch.py
+      - src/arx/modules/unithome.py
+      - src/arx/modules/unitchain.py
       - src/arx/modules/webopen.py
       - tests/test_0112_copia_sellada_root.py
       - tests/test_0112_nucleo_carga_root.py

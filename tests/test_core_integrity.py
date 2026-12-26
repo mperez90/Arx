@@ -121,7 +121,7 @@ class IntegrityFileTests(unittest.TestCase):
             "apt_conf", "dnf_conf", "dnf_plugins", "rc_local", "rc_local_rhel", "shell_init", "shell_init_rhel",
             "user_shell_init", "ssh_ca", "sshd_config", "nss", "pam", "pam_modules", "udev", "kmod_conf", "motd", "initramfs",
             "hosts", "audit_conf", "sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", "polkit", "boot", "fstab",
-            "gitconfig", "net_ifupdown", "boot_menu", "sysctl_conf")
+            "gitconfig", "net_ifupdown", "unit_files", "boot_menu", "sysctl_conf")
         means = {"boot_menu": "linux /boot/vmlinuz root=/dev/sda1 selinux=0 apparmor=0\n",
                  "sysctl_conf": "kernel.randomize_va_space = 0\n"}
         self.assertEqual(set(groups), set(attack.BY_GROUP))

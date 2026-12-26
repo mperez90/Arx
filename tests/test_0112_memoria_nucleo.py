@@ -19,7 +19,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import bpflsm as b, doctor, kguard as k, kshield as s, modguard as m, rootcheck, selfprotect, triage  # noqa: E402
+from arx.modules import (bpfgrant, bpflsm as b, doctor, kguard as k, kshield as s, modguard as m, rootcheck,  # noqa: E402
+                         selfprotect, triage)
 from test_0112_cuentas_gate import _Gate  # noqa: E402
 from test_0112_kexec_ventana import IDENT, KEXEC, NOW, OFF, START, UNSET, USER_CG, Run  # noqa: E402
 
@@ -58,7 +59,7 @@ class Kernel(Run):
             EXEMPT: {struct.pack("<QIIQ", KEXEC[0], KEXEC[1], 0, 0): struct.pack("<Q", exempt)} if exempt else {}})
         self.sizes.update({KSTATE: (4, 8), LOCK: (4, s.LOCK_VALUE), KLOG: (8, k.VALUE), KSEQ: (4, 8), EXEMPT: (24, 8),
                            ARXCG: (8, 4), MARKED: (4, 4), SESSIONS: (8, 4), NONADMINS: (4, 4), ADMINS: (4, 8),
-                           SLICES: (4, 8), LOADS: (4, m.LOADS_VALUE), DENIED: (4, 8), IDS: (8, 4), PROCS: (16, 4)})
+                           SLICES: (4, 8), LOADS: (8, m.LOADS_VALUE), ASKED: (8, 8), DENIED: (4, 8), IDS: (8, 4), PROCS: (16, 4)})
 
     def helper(self, n, r):
         return self.up[r[1]] if n == b.HELPER_ANCESTOR_CGROUP else super().helper(n, r)
@@ -101,8 +102,8 @@ class Reading(unittest.TestCase):
             self.assertEqual(asked("LOCKDOWN_DEV_MEM", locked=locked, **SERVICE), (False, "service"))
             self.assertEqual(asked("LOCKDOWN_KCORE", locked=locked, **SERVICE), (True, "service"))
             self.assertEqual(asked("LOCKDOWN_BPF_READ_KERNEL", locked=locked, exempt=s.X_BPFREAD, **SERVICE), (False, None))
-            self.assertEqual(asked("LOCKDOWN_KPROBES", locked=locked, **SERVICE), (False, None))
-            self.assertEqual(asked("LOCKDOWN_TRACEFS", locked=locked, **SERVICE), (False, None))
+            for reason in ("LOCKDOWN_KPROBES", "LOCKDOWN_TRACEFS"):              # con ella puesta, además se apunta
+                self.assertEqual(asked(reason, locked=locked, **SERVICE), (False, "service" if locked else None))
 
     def test_a_known_tool_is_known_only_for_a_service(self):
         for reason, bit in (("LOCKDOWN_KCORE", s.X_KCORE), ("LOCKDOWN_DEV_MEM", s.X_DEVMEM),
@@ -199,24 +200,58 @@ class Loading(unittest.TestCase):
 
 
     def test_what_was_refused_stays_told(self):
-        """Un proceso que pide un kprobe y después carga otra cosa que sí puede: se sigue diciendo lo negado."""
-        for order in ((KPROBE, XDP), (XDP, KPROBE), (XDP, KPROBE, XDP, TC)):
+        """Un proceso que pide un kprobe y después carga otra cosa que sí puede: se siguen diciendo las dos."""
+        for order in ((KPROBE, XDP), (XDP, KPROBE), (XDP, KPROBE, XDP, TC), (KPROBE, TRACING)):
             ker = Kernel(**WHO["administra"])
             for t in order:
                 ker.put(0xA000, 4, t)
                 ker.put(0xA004, 4, 12)
                 ker.ask(m.BPF_PROG_LOAD, 0).ask(0xA000, 1).run(program())
-            (v,) = ker.tables[LOADS].values()
-            self.assertEqual((struct.unpack_from("<Q", v)[0], m.LOAD_DECIDED[struct.unpack_from("<Q", v, 48)[0]],
-                              struct.unpack_from("<I", v, 40)[0]), (len(order), "locked", KPROBE), order)
-        for t in (KPROBE, TRACING):                                      # de lo negado, lo último
-            ker.put(0xA000, 4, t)
-            ker.ask(m.BPF_PROG_LOAD, 0).ask(0xA000, 1).run(program())
-            (v,) = ker.tables[LOADS].values()
-            self.assertEqual(struct.unpack_from("<I", v, 40)[0], t)
+            got = {m.LOAD_DECIDED[struct.unpack_from("<I", key, 4)[0]]: (struct.unpack_from("<Q", v)[0], struct.unpack_from("<I", v, 40)[0])
+                   for key, v in ker.tables[LOADS].items()}
+            refused = [t for t in order if t in m.KMEM_TYPES]
+            free = [t for t in order if t not in m.KMEM_TYPES]
+            self.assertEqual(got, {"locked": (len(refused), refused[-1]), **({"admin": (len(free), free[-1])} if free else {})})
 
 
-HOLD, WALK = 54, 55
+ASKED = 57
+BY_ATTR, BY_THREAD = {"arg": 0, "asks": False, "asked_fd": None}, {"arg": 0, "asks": True, "asked_fd": ASKED}
+
+
+def granted(prog_type, how=BY_ATTR, noted=True, homes=None, **kw):
+    """Lo mismo, en el gancho al que el núcleo llega con la carga ya concedida (bpfgrant)."""
+    ker = Kernel(**kw)
+    if how["asks"]:
+        ker.tables[ASKED] = {struct.pack("<II", 77, 77): struct.pack("<II", prog_type, 12)} if noted else {}
+        ker.ask(0xB000, 0)
+    else:
+        ker.put(0xA000, 4, prog_type)
+        ker.put(0xA004, 4, 12)
+        ker.ask(0xA000, 0)
+    rc = ker.run(bpfgrant.program(BOFF, how, 3, MAPS, LOADS, 6, 7, homes, PROCS))
+    (v,) = ker.tables[LOADS].values()
+    return rc != 0, m.LOAD_DECIDED[struct.unpack_from("<Q", v, 48)[0]]
+
+
+class Granted(unittest.TestCase):
+    def test_the_same_rule_where_the_kernel_has_granted_it(self):
+        for how in (BY_ATTR, BY_THREAD):
+            for t in (*m.KMEM_TYPES, XDP, TC, CGROUP_SKB):
+                for name, who in {**WHO, "nadie": NOBODY, "servicio": SERVICE}.items():
+                    for locked in (True, False):
+                        with self.subTest(how=how, type=t, who=name, locked=locked):
+                            self.assertEqual(granted(t, how, locked=locked, **who), load(t, locked=locked, **who))
+            self.assertEqual(granted(KPROBE, how, until=NOW + 1, own=(ADMIN, 7), **WHO["administra"]), (False, "window"))
+            self.assertEqual(granted(KPROBE, how, until=NOW + 1, own=(ADMIN, 6), **WHO["administra"]), (True, "locked"))
+
+    def test_without_the_type_it_counts_as_one_that_reads_memory(self):
+        self.assertEqual(granted(XDP, BY_THREAD, noted=False, **WHO["administra"]), (True, "locked"))
+        self.assertEqual(granted(XDP, BY_THREAD, noted=False, locked=False, **WHO["administra"]), (False, "admin"))
+        self.assertEqual(granted(XDP, BY_THREAD, noted=False, **SERVICE), (False, "allowed"))
+
+
+HOLD, WALK, TOOLS = 54, 55, 56
+BPFTOOL, COPY = (31, 5, 0), (32, 5, 0)                 # inodo, dispositivo y generación: el de su paquete, y otro
 NEXT = {m.OBJ_PROG: 11, m.OBJ_MAP: 12, m.OBJ_LINK: 31}
 BY_ID = {m.OBJ_PROG: m.BPF_PROG_GET_FD_BY_ID, m.OBJ_MAP: m.BPF_MAP_GET_FD_BY_ID, m.OBJ_LINK: m.BPF_LINK_GET_FD_BY_ID}
 SELF = struct.pack("<I", 77)
@@ -226,15 +261,19 @@ class Asking(unittest.TestCase):
     """Los objetos BPF de Arx, pedidos por su id."""
 
     def setUp(self):
-        self.ker = Kernel(**WHO["administra"])
-        self.ker.sizes.update({HOLD: (4, 8), WALK: (4, 8)})
+        self.start(BPFTOOL)
+
+    def start(self, exe):
+        self.ker = Kernel(exe=exe, **WHO["administra"])
+        self.ker.sizes.update({HOLD: (4, 8), WALK: (4, 8), TOOLS: (16, 4)})
+        self.ker.tables[TOOLS] = {b.file_key(BPFTOOL[1], BPFTOOL[0], BPFTOOL[2]): b"\1\0\0\0"}
         self.ker.tables[IDS] = {struct.pack("<II", cls, i): b"\1\0\0\0" for cls in BY_ID for i in (5, 6)}
         self.ker.tables[PROCS] = {}
 
     def bpf(self, cmd, value):
         self.ker.put(0xA000, 4, value)
         self.ker.ask(cmd, 0).ask(0xA000, 1)
-        return self.ker.run(m.bpf_program(BOFF, IDS, PROCS, DENIED, 3, MAPS, LOADS, 6, HOLD, 7, WALK))
+        return self.ker.run(m.bpf_program(BOFF, IDS, PROCS, DENIED, 3, MAPS, LOADS, 6, HOLD, 7, WALK, tools_fd=TOOLS))
 
     def counted(self):
         n = struct.unpack("<Q", self.ker.tables.get(DENIED, {}).get(SELF, b"\0" * 8))[0]
@@ -251,6 +290,14 @@ class Asking(unittest.TestCase):
                 seen += [nxt] if rc == 0 else []
             self.assertEqual(seen, [3, 9])
             self.assertEqual(self.counted(), (0, 2 * i))
+
+    def test_only_a_packaged_tool_is_listing(self):
+        """Otro programa que pide el siguiente antes de cada uno: cada petición cuenta."""
+        self.start(COPY)
+        for i, cls in enumerate(BY_ID, 1):
+            self.bpf(NEXT[cls], 4)
+            self.assertEqual(self.bpf(BY_ID[cls], 5), -errno.ENOENT)
+            self.assertEqual(self.counted(), (i, 0))
 
     def test_one_asked_for_alone_is_told_apart(self):
         for n, cls in enumerate(BY_ID, 1):
