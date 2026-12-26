@@ -65,11 +65,12 @@ _UNSET = ("4294967295", "-1", "unset")
 
 # Cada acción de dpkg.log y la línea de estado que la termina (la de `upgrade` es la de la versión NUEVA: la vieja
 # también sale como «unpacked» a mitad de camino).
-_ENDS = {"install": ("unpacked",), "upgrade": ("unpacked",), "configure": ("installed",),
-         "trigproc": ("installed",), "remove": ("config-files", "not-installed"), "purge": ("not-installed",)}
+_TRIGGERS = ("triggers-awaited", "triggers-pending")   # su guion acabó; lo que falta son los disparadores de otro
+_ENDS = {"install": ("unpacked",), "upgrade": ("unpacked",), "configure": ("installed", *_TRIGGERS),
+         "trigproc": ("installed", *_TRIGGERS), "remove": ("config-files", "not-installed"), "purge": ("not-installed",)}
 # las que dejan ficheros nuevos (dpkg.log, dnf y el plugin de auditoría de rpm)
 _PUTS = frozenset({"install", "upgrade", "reinstall", "downgrade", "installed", "update"})
-_BY_VERSION = ("unpacked", "installed")  # los demás estados terminales no repiten la versión
+_BY_VERSION = ("unpacked", "installed", *_TRIGGERS)  # los demás estados terminales no repiten la versión
 
 _windows_cache: dict = {"sig": None, "windows": {}}
 _running: dict = {"at": float("-inf"), "yes": False}

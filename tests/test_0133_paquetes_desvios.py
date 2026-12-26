@@ -194,6 +194,15 @@ class OpenWindow(unittest.TestCase):
         self.assertIsNone(pkgtx.transaction("a", self.now))
         self.assertFalse(pkgtx._any_window(self.now))
 
+    def test_a_package_that_waits_for_the_triggers_of_another_has_finished_its_own(self):
+        for state in ("triggers-awaited", "triggers-pending"):
+            self.log((100, "startup packages configure"), (100, "configure a:arm64 2 <none>"),
+                     (99, "status half-configured a:arm64 2"), (98, f"status {state} a:arm64 2"),
+                     (50, "startup packages configure"), (50, "trigproc b:arm64 1 <none>"),
+                     (48, "status installed b:arm64 1"), (48, "status installed a:arm64 2"))
+            w = pkgtx.transaction("a", self.now - 99.5)
+            self.assertEqual((w["kind"], w.get("cut"), int(self.now - w["t1"])), ("configure", None, 98), state)
+
 
 if __name__ == "__main__":
     unittest.main()
