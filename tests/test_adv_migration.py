@@ -1,19 +1,20 @@
 """Pista Q · R4 — las bases selladas reales migran al formato por fichero sin falsas alarmas.
 
-Usa como fixtures PRIVADOS las bases selladas archivadas de los VPS antes de reinstalarlos
-(DevelopDocs/pruebas-reales/…, fuera del repo público). Cada tarball trae `baseline.json` (formato legacy por
-grupo), la bóveda con las copias buenas y su manifiesto.
+Corre siempre con una base propia, escrita aquí en el formato de entonces (las huellas de grupo, fijas), y además con
+las bases selladas de servidores que haya en ARX_MIGRATION_FIXTURES (fuera del repositorio). Cada tarball trae
+`baseline.json` (formato legacy por grupo), la bóveda con las copias buenas y su manifiesto.
 
 Propiedad R4: para cada grupo cuya bóveda reproduce EXACTAMENTE el hash sellado (la copia buena == lo sellado),
 `integrity.migrate` debe adoptar sus ficheros fichero a fichero y NO marcar el grupo como cambiado; y un `drift`
 sobre lo adoptado no debe inventar hallazgos (contenido == sellado). Un grupo cuya bóveda NO reproduce el hash
 (copia incompleta) queda legítimamente pendiente — no se exige aquí.
 
-Se salta si los fixtures privados no están (p. ej. en CI pública).
-
 Ejecutar:  python3 -m pytest tests/test_adv_migration.py -q
 """
 import glob
+import hashlib
+import io
+import json
 import os
 import sys
 import tarfile
@@ -29,6 +30,42 @@ FIXTURE_DIR = os.environ.get("ARX_MIGRATION_FIXTURES", "")
 TARBALLS = sorted(glob.glob(os.path.join(FIXTURE_DIR, "*.tar.gz"))) if FIXTURE_DIR else []
 
 
+# Una base en el formato por grupo, con lo que selló: {grupo: (huella, {ruta: contenido})}
+OWN_BASE = {
+    "passwd": ("642e65aa1330e534", {
+        "/etc/passwd": 'root:x:0:0:root:/root:/bin/bash\nana:x:1000:1000::/home/ana:/bin/bash\n',
+    }),
+    "sudoers": ("600ad27b8ac82026", {
+        "/etc/sudoers": 'Defaults env_reset\nroot ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n',
+    }),
+    "cron": ("e0a71ff6b9508523", {
+        "/etc/crontab": '17 * * * * root run-parts /etc/cron.hourly\n',
+        "/etc/cron.d/copias": '30 3 * * * root /usr/local/bin/copias\n',
+    }),
+    "systemd_units": ("3e3cd542ea3f6b3c", {
+        "/etc/systemd/system/web.service": '[Service]\nExecStart=/usr/bin/web\n',
+        "/etc/systemd/system/copias.timer": '[Timer]\nOnCalendar=daily\n',
+    }),
+}
+
+
+def own_base(directory: str) -> str:
+    """Un tarball como los archivados: var/lib/arx con baseline.json, la bóveda y su manifiesto."""
+    manifest = {p: {"key": g, "mode": 0o644} for g, (_, files) in OWN_BASE.items() for p in files}
+    held = {"baseline.json": json.dumps({"integrity": {g: h for g, (h, _) in OWN_BASE.items()}}),
+            "vault/manifest.json": json.dumps(manifest)}
+    for _, files in OWN_BASE.values():
+        for p, text in files.items():
+            held[f"vault/{hashlib.sha1(p.encode()).hexdigest()[:12]}.bak"] = text
+    out = os.path.join(directory, "propia.tar.gz")
+    with tarfile.open(out, "w:gz") as t:
+        for name, text in held.items():
+            info = tarfile.TarInfo(f"servidor/var/lib/arx/{name}")
+            info.size = len(text.encode())
+            t.addfile(info, io.BytesIO(text.encode()))
+    return out
+
+
 def _new_group(path: str, legacy_key: str) -> str:
     """Grupo nuevo de una ruta a partir de su grupo legacy (apt_sources se re-separa, systemd_units→systemd)."""
     if path.startswith("/etc/apt/apt.conf"):
@@ -38,14 +75,12 @@ def _new_group(path: str, legacy_key: str) -> str:
     return legacy_key
 
 
-@unittest.skipUnless(TARBALLS, "fixtures privados de DevelopDocs no disponibles")
 class SealedBasesMigrateWithoutFalseAlarms(unittest.TestCase):
 
     def _load(self, tarball, work):
         _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
         _arx_env.start()
         self.addCleanup(_arx_env.stop)
-        import json
         with tarfile.open(tarball) as t:
             t.extractall(work, filter="data")
         state = glob.glob(f"{work}/**/var/lib/arx", recursive=True)[0]
@@ -66,7 +101,10 @@ class SealedBasesMigrateWithoutFalseAlarms(unittest.TestCase):
         return integrity, baseline, sealed, vault, by_group
 
     def test_each_base_migrates_cleanly(self):
-        for tarball in TARBALLS:
+        made = tempfile.TemporaryDirectory()
+        self.addCleanup(made.cleanup)
+        own = own_base(made.name)
+        for tarball in [own, *TARBALLS]:
             with self.subTest(base=os.path.basename(tarball)), tempfile.TemporaryDirectory() as work:
                 integrity, baseline, sealed, vault, by_group = self._load(tarball, work)
 
@@ -75,6 +113,8 @@ class SealedBasesMigrateWithoutFalseAlarms(unittest.TestCase):
                             if g != "suid_set"
                             and baseline.legacy_group_hash(g, {p: vault[p][0] for p in paths}) == sealed.get(g)}
                 self.assertTrue(faithful, f"{tarball}: ningún grupo reproduce el hash sellado")
+                if tarball == own:
+                    self.assertEqual(set(faithful), set(OWN_BASE))
 
                 now_files = {}
                 for g, paths in by_group.items():

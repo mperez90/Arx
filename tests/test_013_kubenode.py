@@ -285,6 +285,7 @@ class Kubelet(Node):
     def test_open_to_anyone(self):
         got = self.settings("authentication:\n  anonymous:\n    enabled: true\nauthorization:\n  mode: AlwaysAllow\nreadOnlyPort: 10255\n")
         self.assertEqual([(f["item"], f["sev"]) for f in kubenode.posture(got, {})], [("always-allow+anonymous", "high"), ("read-only-port", "med")])
+        self.assertEqual({f["kind"] for f in kubenode.posture(got, {})}, {"kube_kubelet_open"})
         self.assertEqual(kubenode.posture(got, {"always-allow+anonymous": 1, "read-only-port": 1}), [])
 
     def test_json_and_the_command_line(self):

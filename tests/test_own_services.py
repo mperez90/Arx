@@ -37,6 +37,8 @@ class OwnServiceTests(unittest.TestCase):
     def test_any_other_new_service_is_still_reported(self):
         config.write_json(config.state_dir() / "self.json", {p: "x" for p in service._units()})
         self.assertEqual(self._new(["arx.service", "evil.service"]), ["evil.service"])
+        new, = baseline.compare(self.base, {"sets": {"services": ["evil.service"]}, "gauges": {}})
+        self.assertEqual((new["kind"], new["sev"]), ("services", "med"))
 
 
 if __name__ == "__main__":

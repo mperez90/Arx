@@ -211,6 +211,11 @@ class Finding(unittest.TestCase):
                          ["T1059.006"])
         self.assertEqual(attack.technique_ids("unexpected_exec", {"exe": "/usr/bin/bash"}), [])  # sin script: nada
 
+    def test_each_interpreter_names_its_technique(self):
+        for exe, script, want in (("/usr/bin/python3.12", "/tmp/a.py", "T1059.006"), ("/usr/bin/perl", "/tmp/a.pl", "T1059")):
+            f = profile._exec_finding(ev([exe, script], exe=exe, script=script), "tmp_script")
+            self.assertEqual((f["kind"], attack.technique_ids(f["kind"], f["target"])), ("unexpected_exec", [want]))
+
 
 class Evidence(unittest.TestCase):
     def test_copia_solo_de_un_fichero_normal_sin_seguir_enlaces(self):

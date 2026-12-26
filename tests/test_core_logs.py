@@ -212,7 +212,7 @@ class Uid0AccountTests(unittest.TestCase):
 
     def test_alias_of_root_is_critical(self):
         ev = self.s.detect_uid0_accounts(accounts=[("root", 0), ("toor", 0), ("ana", 1000)])
-        self.assertEqual([e["target"]["user"] for e in ev], ["toor"])
+        self.assertEqual([(e["kind"], e["target"]["user"]) for e in ev], [("uid0_account", "toor")])
         self.assertEqual(ev[0]["sev"], "crit")
 
     def test_root_alone_is_fine(self):

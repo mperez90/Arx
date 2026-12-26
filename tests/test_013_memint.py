@@ -569,6 +569,7 @@ class TheFindings(Case):
         with mock.patch.object(memint, "_live_patcher", lambda: False):
             found.append(memint._code_finding(7, self.MAIN, True, [self.diff()], 500.0))
         self.assertEqual([f["sev"] for f in found], ["crit", "low", "high", "high", "crit"])
+        self.assertEqual([f["kind"] for f in found], ["auth_library_unknown"] * 4 + ["process_code_changed"])
         for f in found:
             self.assertFalse({"pid", "exe"} & set(f["target"]))
             self.assertTrue(f["target"]["item"] and f["why"])

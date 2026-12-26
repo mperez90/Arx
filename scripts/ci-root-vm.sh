@@ -232,4 +232,7 @@ fi
 
 step "las pruebas"
 args=$(printf '%q ' "$@")
-vm "cd arx || exit 1; sudo env ARX_TESTS_AS_ROOT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt /usr/bin/python3 scripts/run_tests.py $args"
+rc=0
+vm "cd arx || exit 1; sudo env ARX_TESTS_AS_ROOT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt ARX_TESTS_RAN=/var/tmp/arx-ran.txt /usr/bin/python3 scripts/run_tests.py $args" || rc=$?
+vm 'sudo cat /var/tmp/arx-ran.txt' >"$work/ran.txt" || true     # qué corrió (scripts/ci_never_run.py)
+exit "$rc"

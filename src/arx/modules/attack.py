@@ -97,6 +97,7 @@ NAMES = {
     "T1574.006": "Hijack Execution Flow: Dynamic Linker Hijacking",
     "T1595": "Active Scanning",
     "T1190": "Exploit Public-Facing Application",
+    "T1204.003": "User Execution: Malicious Image",
     "T1498": "Network Denial of Service",
     "T1499": "Endpoint Denial of Service",
     "T1552.007": "Unsecured Credentials: Container API",
@@ -160,7 +161,6 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "flood": ("T1498", "T1499"),
     "reverse_shell": ("T1059.004",),
     "webshell_file": ("T1505.003",),
-    "script": ("T1505.003",),
     "fileless_exec": ("T1620",),
     "ptrace_attach": ("T1055.008",),
     "injected_library": ("T1574.006",),
@@ -197,7 +197,9 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "sensitive_read": ("T1552",),
     "sensitive_denied": ("T1552",),
     "intel_ip": ("T1071",),
-    "container": ("T1610",),
+    "canary_key_read": ("T1005",),         # el registro de los señuelos, leído por otro programa
+    "self_secrets_read": ("T1552",),       # los secretos de Arx
+    "actions_log_tamper": ("T1685",),      # el registro de lo que hace cada cuenta
     "container_exec": ("T1609",),
     "kube_token_read": ("T1528", "T1552.007"), "kube_api_client": ("T1552.007", "T1613"), "kube_rbac_change": ("T1098.006",),
     "kube_job_new": ("T1053.007",), "kube_exec": ("T1609",), "kube_kubelet_open": ("T1609", "T1613"),

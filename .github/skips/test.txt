@@ -36,7 +36,6 @@ test_0112_cob_kernel_root.KernelCover.test_setuid_with_an_abused_capability  # c
 test_0112_cob_kernel_root.KernelCover.test_the_variant_without_the_login_session_only_records  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_cob_kernel_root.KernelCover.test_user_namespaces_are_recorded  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_cobred_web.FanotifyKernel.test_a_script_the_web_account_writes_is_seen_with_what_it_wrote  # corre en el trabajo root
-test_0112_cobred_web.Landlock.test_without_landlock_the_launcher_starts_the_service_anyway  # un núcleo sin Landlock: nunca en ubuntu-latest
 test_0112_contencion_acciones.FreezerForReal.test_a_zombie_among_the_held_does_not_defeat_the_freezer  # corre en el trabajo root
 test_0112_contencion_acciones.FreezerForReal.test_kill_cont_does_not_resume_a_held_process  # corre en el trabajo root
 test_0112_contencion_acciones_final.GuardianKilled.test_sigkill_to_the_guardian_leaves_the_area_active_and_the_held_process_held  # corre en el trabajo root
@@ -61,12 +60,6 @@ test_0112_exec_root.TheScriptOfAProcess.test_which_one_it_is  # corre en el trab
 test_0112_exec_root.TheScriptOfAProcess.test_who_opens_a_file  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_gatefix5.TheRealUnitSandbox.test_the_gate_sandbox_can_bind_its_socket_and_keeps_the_rest_read_only  # corre en el trabajo root
 test_0112_lim_confianza_revision.D_Toctou.test_zstd_control_is_read_without_dpkg_deb  # sin compression.zstd (solo la trae 3.14)
-test_0112_lim_confianza_robustez_compactacion.GapResyncCompactando.test_n1_a_retention_gap_across_several_epochs  # variante «solo con borrado» de una prueba cuya base corre
-test_0112_lim_confianza_robustez_compactacion.RetentionCompactando.test_r3_an_anchor_still_verifies_after_a_normal_retention  # variante «solo con borrado» de una prueba cuya base corre
-test_0112_lim_confianza_robustez_compactacion.RetentionCompactando.test_r4_removing_a_young_file_is_a_medium_warning  # variante «solo con borrado» de una prueba cuya base corre
-test_0112_lim_confianza_robustez_compactacion.RetentionCompactando.test_r4_the_retention_writes_its_sealed_record_before_deleting_and_never_without_it  # variante «solo con borrado» de una prueba cuya base corre
-test_0112_lim_confianza_robustez_compactacion.RotationCompactando.test_old_set_aside_files_are_removed_and_it_is_said  # variante «solo con borrado» de una prueba cuya base corre
-test_0112_lim_confianza_robustez_compactacion.WitnessRemovedCompactando.test_rn1_history_changed_before_the_retention_removed_it_is_critical_at_the_witness  # variante «solo con borrado» de una prueba cuya base corre
 test_0112_lim_kernel.Helpers.test_a_sealed_copy_of_itself_is_recognised  # corre en el trabajo root
 test_0112_lim_kernel_root.Pins.test_a_fresh_lineage_marks_what_already_runs_in_a_container  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_lim_kernel_root.Pins.test_a_restart_of_the_gate_leaves_no_gap  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
@@ -154,9 +147,8 @@ test_0112_robustez_nflog_root.RealKernel.test_gn1_subscribing_during_a_dns_flood
 test_0112_robustez_nflog_root.RealKernel.test_gn1_the_receive_buffer_is_big_before_the_group_is_bound  # corre en el trabajo root
 test_0112_zonewalk.InTheKernel.test_the_root_of_a_process_in_another_mount_namespace  # corre en el trabajo root
 test_013_memint.OnLinux.test_this_interpreter_is_as_its_files_say  # corre en el trabajo root
-test_040_vault_selinux.RealSelinux.test_replace_file_sets_the_label_it_was_given  # SELinux en enforcing: no lo hay en ubuntu-latest
-test_040_vault_selinux.RealSelinux.test_the_policy_default_for_etc_shadow  # SELinux en enforcing: no lo hay en ubuntu-latest
-test_adv_migration.SealedBasesMigrateWithoutFalseAlarms.test_each_base_migrates_cleanly  # sus datos de prueba no están en este repositorio
+test_040_vault_selinux.RealSelinux.test_replace_file_sets_the_label_it_was_given  # SELinux en enforcing: corre en kernels.yml (Fedora y Rocky)
+test_040_vault_selinux.RealSelinux.test_the_policy_default_for_etc_shadow  # SELinux en enforcing: corre en kernels.yml (Fedora y Rocky)
 test_nftnl.AgainstARealKernel.test_a_big_set_is_read_whole  # corre en el trabajo root
 test_nftnl.AgainstARealKernel.test_a_missing_key_does_not_stop_the_others_and_the_live_one_is_untouched  # corre en el trabajo root
 test_nftnl.AgainstARealKernel.test_a_plain_set_of_cgroups  # corre en el trabajo root

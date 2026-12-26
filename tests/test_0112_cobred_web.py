@@ -294,13 +294,13 @@ class Landlock(unittest.TestCase):
         self.assertIn("Permission denied", r.stderr)
 
     def test_without_landlock_the_launcher_starts_the_service_anyway(self):
-        if sys.platform.startswith("linux") and landlock.available() >= 1:
-            self.skipTest("este kernel tiene Landlock")
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         launcher = os.path.join(tmp, "arx-landlock.py")
         with open(launcher, "w") as f:
-            f.write(landlock.launcher_text({"unit": "x.service", "handled_fs": 1, "paths": [], "net": False}))
+            f.write(landlock.launcher_text({"unit": "x.service", "handled_fs": 1, "paths": [], "net": False})
+                    .replace('\n\nif __name__ == "__main__":', "\n\ndef ll_abi(libc=None):    # como en un núcleo sin Landlock\n    return 0\n"
+                             '\n\nif __name__ == "__main__":'))
         r = subprocess.run([sys.executable, "-I", launcher, "--", sys.executable, "-c", "print('started')"],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.stdout.strip(), "started")

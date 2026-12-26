@@ -71,7 +71,7 @@ class Finding(unittest.TestCase):
         born.feed(msg(born.PROC_EVENT_FORK, 77, 77, 600, 600) + msg(born.PROC_EVENT_EXEC, 600, 600), now=0)
         got = rootcheck.check_born_hidden(exists=lambda pid: False, pause=0)
         self.assertEqual(len(got), 1)
-        self.assertEqual(got[0]["sev"], "crit")
+        self.assertEqual((got[0]["kind"], got[0]["sev"]), ("rootkit_process", "crit"))
         self.assertEqual(got[0]["target"]["pids"], [600])
         self.assertIn("600", got[0]["detail"])
 

@@ -135,6 +135,18 @@ class Sensor(unittest.TestCase):
         self.assertEqual(intrusion.actor_of(f)[0], "test")
         self.assertEqual(self.sweep()[0]["target"]["pids"], [200])                       # mientras viva
 
+    def test_each_category_is_a_finding_of_its_own(self):
+        tools = {"tunnel": ("/tmp/gost", "gost -L socks5://:1080"), "scanner": ("/tmp/m", "m -p 22 --rate 100000 0.0.0.0/0"),
+                 "brute": ("/usr/bin/hydra", "hydra -l root -P p.txt ssh://1.2.3.4"), "privesc_kit": ("/tmp/pspy64", "pspy64"),
+                 "cred_theft": ("/usr/bin/python3.12", "/usr/bin/python3 lazagne.py all"),
+                 "implant": ("/tmp/gs-netcat", "gs-netcat -s x -l -i"),
+                 "log_wiper": ("/bin/sh", "sh -c shred -u /var/log/auth.log")}
+        self.assertEqual(set(tools), set(ttp.CATEGORIES))
+        for n, (exe, cmd) in enumerate(tools.values()):
+            self.proc(300 + n, exe, cmd)
+        got = {f["target"]["category"]: (f["kind"], attack.technique_ids(f["kind"], f["target"])) for f in self.sweep()}
+        self.assertEqual(got, {c: ("attack_tool", list(ttp.CATEGORIES[c][1])) for c in tools})
+
     def test_sudo_does_not_hide_who_logged_in(self):
         self.proc(201, "/tmp/pspy64", "pspy64", uid=0, luid=1001)
         f = self.sweep()[0]
