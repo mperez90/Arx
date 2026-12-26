@@ -6097,11 +6097,12 @@ ES = {
         '  ventana        abierta hasta las {t} UTC',
     '✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.':
         '✓ Autoprotección encendida: systemctl stop/restart arx se niega, el guardián solo se va con un apagado, una actualización de Arx o tu palabra, y donde el núcleo lo permite nadie fuera de Arx puede matarlo ni trazarlo.',
-    "⚠ Self-protection on, but Arx's guardian (arx.service) does not start, and the gate was not restarted so as to "
-    'keep the code secrets it holds. Look at why:  journalctl -u arx  and, once it runs:  sudo arx protect off  and '
-    'then  sudo arx protect on':
-        '⚠ Autoprotección encendida, pero el guardián de Arx (arx.service) no arranca, y el gate no se reinició para '
-        'conservar los secretos de los códigos que tiene. Mira por qué:  journalctl -u arx  y, cuando esté en marcha:  '
+    "⚠ Self-protection on, but Arx's guardian (arx.service) does not stay up or the gate has not registered it, and the "
+    'gate was not restarted so as to keep the code secrets it holds. Look at why:  journalctl -u arx  and, once it '
+    'runs:  sudo arx protect off  and then  sudo arx protect on':
+        '⚠ Autoprotección encendida, pero el guardián de Arx (arx.service) no sigue en marcha o el gate no lo ha '
+        'registrado, y el gate no se reinició para conservar los secretos de los códigos que tiene. Mira por qué:  '
+        'journalctl -u arx  y, cuando esté en marcha:  '
         'sudo arx protect off  y después  sudo arx protect on',
     '⚠ Self-protection on, but the systemd drop-in could not be written ({e}).':
         '⚠ Autoprotección encendida, pero no se pudo escribir el drop-in de systemd ({e}).',
@@ -12502,6 +12503,8 @@ ES = {
         "TPM{strict}: {paths}",
     " (with protect.tpm_strict)":
         " (con protect.tpm_strict)",
+    '⚠ incident log: a line that is only written sealed waits for the next time ({e})':
+        '⚠ registro de incidentes: una línea que solo se escribe sellada espera a la próxima vez ({e})',
     '⚠ incident log: the gate is not sealing it now; new lines wait (at most {s} s, then unsealed)':
         '⚠ registro de incidentes: el gate no lo sella ahora; las líneas nuevas esperan (como mucho {s} s, después sin sellar)',
     'the gate did not seal the incident log for {s} s: {w} line(s) waited and {u} were written unsealed (the next sealed line binds them)':

@@ -303,7 +303,7 @@ class ProtectOnWaitsForTheGuardToBeRegistered(unittest.TestCase):
                 mock.patch.object(selfprotect.config, "save_config", lambda c: None), \
                 mock.patch.object(selfprotect.runcmd, "run",
                                   lambda argv, **kw: order.append(" ".join(argv[1:]))), \
-                mock.patch.object(selfprotect, "_wait_guard_registered", lambda *a, **k: order.append("wait")), \
+                mock.patch.object(selfprotect, "_wait_guard_registered", lambda *a, **k: order.append("wait") or True), \
                 mock.patch.object(selfprotect, "_renew_while_off", lambda *a, **k: order.append("renew") or True), \
                 mock.patch.object(selfprotect, "_wait_gate_set", lambda *a, **k: order.append("set")), \
                 mock.patch.object(selfprotect, "_guard_runs", lambda: True), \

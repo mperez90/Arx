@@ -1526,11 +1526,24 @@ def _qkey(entry: dict):
     return entry.get("fp_key") or (entry.get("kind"), entry.get("detail"))
 
 
-def record(path: Path, entry: dict) -> dict:
+def record(path: Path, entry: dict, sealed_only: bool = False) -> dict:
     """Lo que usa `response.record`: sellada; si la cadena falla, sin sellar (la siguiente la ata); en el servicio, si no
     cabe en el disco o el cerrojo no llega, a una cola en memoria de QUEUE_MAX que se vuelca en orden en cuanto se
     puede. Devuelve la información de la línea, {"queued": True} si espera, o {} si se escribió sin sellar. Con el
-    disco en reposo (un apagado sin terminar), a la cola también."""
+    disco en reposo (un apagado sin terminar), a la cola también. `sealed_only`: o se sella ahora, detrás de lo que
+    espera, o no se escribe ni espera ({}, con `gate` si es el gate quien no sella): quien la dice la repite."""
+    if sealed_only:
+        if config.disk_resting():
+            return {}
+        flush_queued(path)
+        if (_queue or _spooled["on"]) and config.in_service():
+            return {"gate": True} if _gate_wait["since"] is not None else {}
+        try:
+            return append(path, entry)
+        except Exception as e:  # noqa: BLE001 - se dice en el diario y la repite quien la dice
+            print(tr("⚠ incident log: a line that is only written sealed waits for the next time ({e})",
+                     e=f"{type(e).__name__}: {e}"), flush=True)
+            return {"gate": True} if _gate_silent(e) else {}
     if config.disk_resting():
         _enqueue(entry)
         return {"queued": True}

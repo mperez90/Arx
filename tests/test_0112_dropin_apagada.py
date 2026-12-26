@@ -40,9 +40,11 @@ class _Case(unittest.TestCase):
 class LeftOver(_Case):
     OFF_ST, ON_ST = {"off_vouched": True}, {"off_vouched": False}
 
-    def sweep(self, *answers):
+    def sweep(self, *answers, cfg=None):
         left = list(answers)
-        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: left.pop(0)):
+        cfg = {"protect": {"enabled": True}} if cfg is None else cfg
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: left.pop(0)), \
+                mock.patch.object(selfprotect.config, "load_config", lambda: cfg):
             selfprotect._drop_left_over()
         self.assertEqual(left, [])
         return self.did
@@ -58,6 +60,10 @@ class LeftOver(_Case):
         self.put()
         self.assertEqual(self.sweep(self.ON_ST), [])
         self.assertEqual(self.sweep(self.OFF_ST, self.ON_ST), ["remove", "write"])
+
+    def test_still_off_in_the_configuration_nothing_is_put_back(self):
+        self.put()
+        self.assertEqual(self.sweep(self.OFF_ST, self.ON_ST, cfg=OFF), ["remove"])
 
     def test_without_an_answer_or_from_another_gate_it_stays(self):
         self.put()
