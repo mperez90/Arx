@@ -99,6 +99,15 @@ def ip(data: bytes, sport=40000, dst=S3, dport=443, seq=1000, proto=6, src=HERE)
     return struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(data), 0, 0, 64, proto, 0) + socket.inet_aton(src) + socket.inet_aton(dst) + data
 
 
+def setUpModule():
+    """El estado que se escriba, en un directorio de la prueba."""
+    tmp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": tmp.name})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+
+
 class Hello(unittest.TestCase):
     def test_what_a_real_client_says(self):
         data = client("Bucket.s3.amazonaws.com")
