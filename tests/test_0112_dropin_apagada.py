@@ -6,8 +6,6 @@ import sys
 import tempfile
 
 os.environ["ARX_LANG"] = "es"
-os.environ.setdefault("ARX_CONFIG_DIR", tempfile.mkdtemp())
-os.environ.setdefault("ARX_STATE_DIR", tempfile.mkdtemp())
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import unittest  # noqa: E402

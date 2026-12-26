@@ -3442,6 +3442,8 @@ PROG_ANCHORS_MAX = 30              # …y como mucho tantas en su mapa (de 32): 
 _sealer: dict = {"sec": None, "sealed": {}, "loaded": set(), "may_seal": None}
 ANCHOR_SET_MADE = 15      # pinroot (P4): el gate que hizo el conjunto lo anota en él al hacerlo: aux, la cuenta de
                           # soft-reboots
+ANCHOR_GUARD_WAS = 16     # un guardián registrado aquí: (pid, comienzo en ticks) y, en la huella, dónde empiezan sus
+                          # argumentos (con cada exec cambia). El gate siguiente sabe así quién fue Arx
 
 
 def pin_root() -> str:

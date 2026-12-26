@@ -20,6 +20,7 @@ Lo de siempre para aislar una prueba:
 Corre con:  python -m unittest discover -s tests
 """
 import ast
+import re
 import unittest
 from pathlib import Path
 
@@ -374,6 +375,12 @@ class TheSuite(unittest.TestCase):
                 bad.append(f"{path.name}:{line} {','.join(keys)} ({where})")
         self.assertEqual(bad, [], "estas pruebas cambian variables ARX_* de os.environ y no las devuelven; "
                                   "usa mock.patch.dict(os.environ, {…}) con start() y addCleanup(stop)")
+
+    def test_no_default_is_a_new_temporary_directory(self):
+        """setdefault("ARX_…", mkdtemp()) crea la carpeta aunque la variable ya esté puesta, y nadie la borra."""
+        again = re.compile(r"os\.environ\.setdefault\([^\n]*mkd" + "temp")
+        bad = [p.name for p in sorted(HERE.glob("*.py")) if again.search(p.read_text(encoding="utf-8"))]
+        self.assertEqual(bad, [])
 
     def test_the_exceptions_still_exist(self):
         """Una excepción que ya no hace falta (el fichero se fue) se quita de la lista."""
