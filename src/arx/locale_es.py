@@ -2878,6 +2878,16 @@ ES = {
         'colector inalcanzable ({why})',
     "check this host's outbound network; Arx works without the collector":
         'revisa la red saliente de este host; Arx funciona sin el colector',
+    'the name does not resolve':
+        'el nombre no se resuelve',
+    'no answer in time':
+        'no contesta a tiempo',
+    'connection refused':
+        'conexión rechazada',
+    'no secure connection was possible':
+        'la conexión segura no llegó a establecerse',
+    'the connection failed':
+        'la conexión falló',
     'collector answered {code}':
         'el colector contestó {code}',
     'try again later; Arx works without the collector':
@@ -12627,6 +12637,18 @@ ES = {
         'la imagen de contenedor {name}',
     'Kubernetes pod {name}':
         'el pod de Kubernetes {name}',
+    'container at {src}':
+        'el contenedor en {src}',
+    'container {runtime} {cid}':
+        'el contenedor {runtime} {cid}',
+    'Kubernetes pod {name} (host network)':
+        'el pod de Kubernetes {name} (red del equipo)',
+    'user service {unit} of {owner}':
+        'el servicio de usuario {unit} de {owner}',
+    'scheduled job of {user}':
+        'la tarea programada de {user}',
+    'login session of {user}':
+        'la sesión de {user}',
     'a program Arx could not identify, through {via},':
         'un programa que Arx no pudo identificar, a través de {via},',
     'off in the configuration ({key})':

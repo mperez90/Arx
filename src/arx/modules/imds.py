@@ -211,6 +211,8 @@ def principal(ev: dict, cgroup: str | None = None, image_of=None) -> tuple[str, 
     """(principal que se aprende, cómo describirlo). El principal no depende del pid (que cambia): un servicio por su
     unidad, una sesión o cron por su cuenta, un contenedor por su imagen; sin más datos, la cuenta."""
     import pwd
+
+    from arx.i18n import tr
     uid = ev.get("uid")
     try:
         user = pwd.getpwuid(int(uid)).pw_name if uid is not None else None
@@ -219,9 +221,9 @@ def principal(ev: dict, cgroup: str | None = None, image_of=None) -> tuple[str, 
     if ev.get("via") == "container":
         img = image_of(ev.get("src")) if image_of else None
         if img and img.startswith("pod:"):
-            return img, f"Kubernetes pod {img[4:]}"
-        return (f"image:{img}", f"container image {img}") if img else \
-            (f"container:{ev.get('src')}", f"container at {ev.get('src')}")
+            return img, tr("Kubernetes pod {name}", name=img[4:])
+        return (f"image:{img}", tr("container image {name}", name=img)) if img else \
+            (f"container:{ev.get('src')}", tr("container at {src}", src=ev.get("src")))
     cg = str(cgroup or "")
     if cg:
         from arx.modules import containers
@@ -229,24 +231,24 @@ def principal(ev: dict, cgroup: str | None = None, image_of=None) -> tuple[str, 
         if box:
             img = image_of(box) if image_of else None
             if img and img.startswith("pod:"):
-                return img, f"Kubernetes pod {img[4:]}"
-            return (f"image:{img}", f"container image {img}") if img else \
-                (f"container:{box['runtime']}", f"container {box['runtime']} {box['id'][:12]}")
+                return img, tr("Kubernetes pod {name}", name=img[4:])
+            return (f"image:{img}", tr("container image {name}", name=img)) if img else \
+                (f"container:{box['runtime']}", tr("container {runtime} {cid}", runtime=box["runtime"], cid=box["id"][:12]))
         pod = containers.pod_of(cg)   # revisión O13: un pod con hostNetwork no es «uid:root»
         if pod:
-            return f"pod:{pod}", f"Kubernetes pod {pod} (host network)"
+            return f"pod:{pod}", tr("Kubernetes pod {name} (host network)", name=pod)
         from arx.modules import egress
         at = egress.place(cg)
         if at.kind == "user-unit":   # `systemctl --user`: la unidad y su nombre los pone la cuenta; quien habla es ella
             owner = _name(at.uid) or at.uid
-            return f"user-unit:{owner}/{egress.stable(at.unit)}", f"user service {at.unit} of {owner}"
+            return f"user-unit:{owner}/{egress.stable(at.unit)}", tr("user service {unit} of {owner}", unit=at.unit, owner=owner)
         if at.kind == "unit" and at.unit in ("cron.service", "crond.service", "atd.service"):
-            return f"cron:{user or uid}", f"scheduled job of {user or uid}"
+            return f"cron:{user or uid}", tr("scheduled job of {user}", user=user or uid)
         if at.kind == "unit":
-            return f"unit:{egress.stable(at.unit)}", f"service {at.unit}"
+            return f"unit:{egress.stable(at.unit)}", tr("service {unit}", unit=at.unit)
         if _SESSION_RE.match(cg):
-            return f"session:{user or uid}", f"login session of {user or uid}"
-    return f"uid:{user or uid}", f"account {user or uid}"
+            return f"session:{user or uid}", tr("login session of {user}", user=user or uid)
+    return f"uid:{user or uid}", tr("account {user}", user=user or uid)
 
 
 def _name(uid) -> str | None:

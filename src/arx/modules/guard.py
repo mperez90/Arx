@@ -95,7 +95,10 @@ _verdict_stats_path = metrics.verdict_stats_path
 
 _SEV_RANK = notify.SEV_RANK
 SUID_EVERY_S = 3600          # el recorrido SUID es caro: cada hora, no cada barrido
-SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio (ver la medida en las notas de 0.1.2)
+SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio
+# 1 ms frente a 2 ms, Debian 13 con 2 CPU y dos hilos calculando, tres pasadas de 60 s cada uno: un hilo que despierta
+# sigue con p50 1,2-1,3 ms y p99 5,7-6,8 ms frente a p50 2,2-2,3 ms y p99 10,8-10,9 ms; CPU igual (1,0) y el trabajo
+# hecho no se distingue entre pasadas (5700-10000 frente a 5600-8100 por segundo)
 # ── minuto cero (rc7, punto 4 de Mauricio) ────────────────────────────────────
 # El guardián vigila desde que se instala, también mientras aprende: lo inequívoco se avisa y se contiene ya; lo que
 # depende de «lo normal de este servidor» (ejecutables, servicios, puertos, destinos nuevos…) es aprendizaje hasta que
@@ -672,7 +675,7 @@ _hunting = threading.Event()
 
 def _hunt_due(cfg: dict | None) -> bool:
     from arx.ai import hunter
-    return not _hunting.is_set() and hunter.due(config.load_config() or cfg)
+    return not _hunting.is_set() and hunter.due(cfg or config.load_config())
 
 
 def _hunt_safely(cfg: dict | None) -> None:
@@ -693,7 +696,7 @@ def _pending_due(cfg: dict | None) -> bool:
     from arx.modules import pause
     if pause.active():   # rc14: en la pausa de mantenimiento la IA no decide pendientes
         return False
-    return pendings.due(config.load_config() or cfg)
+    return pendings.due(cfg or config.load_config())
 
 
 def _pending_safely(cfg: dict | None, base: dict | None) -> None:
@@ -704,7 +707,7 @@ def _pending_safely(cfg: dict | None, base: dict | None) -> None:
 
 def _pending_apply(cfg: dict | None, enforce: bool) -> None:
     from arx.ai import pendings
-    pendings.apply_queued(config.load_config() or cfg or {}, enforce)
+    pendings.apply_queued(cfg or config.load_config() or {}, enforce)
 
 
 def _retro_hunt(cfg: dict | None, protect: bool) -> None:
@@ -2419,6 +2422,17 @@ def _verdicts_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -
     return verdicts
 
 
+_MD_HEADING = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
+_MD_STRONG = re.compile(r"(?<![\w/*])\*\*(?=\S)([^*\n]*[^*\s])\*\*(?![\w/*])")   # «/a/**/b» es una ruta, no negrita
+_MD_CODE = re.compile(r"`([^`\n]+)`")
+
+
+def _console_text(text: str) -> str:
+    """El texto de la IA para la consola y el journal, que no pintan Markdown: sin las marcas de título, negrita y
+    código; lo que dicen se queda igual."""
+    return _MD_CODE.sub(r"\1", _MD_STRONG.sub(r"\1", _MD_HEADING.sub("", text)))
+
+
 def _print_sweep(findings: list[dict], outcomes: list[dict], verbose: bool) -> None:
     if not findings:
         print(tr("  no deviations from the baseline ✓"))
@@ -3780,14 +3794,14 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             if not once and _quietly(lambda: _canary_echo_due(cfg_now), False):   # 0.1.2 · canarios: el eco externo
                 from arx.modules import canaryecho
                 _spawn(canaryecho.sync_safely, "arx-canary-echo", cfg_now)
-            if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
+            if not once and _quietly(lambda: telemetry.due(cfg=cfg_now), False):   # solo con el «sí» del dueño
                 _spawn(telemetry.send_safely, "arx-telemetry")
-            if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo
+            if not once and protect and _quietly(lambda: _hunt_due(cfg_now), False):   # rc10: el cazador con IA, en su hilo
                 _spawn(_hunt_safely, "arx-hunt", cfg)
-            if not once and protect and _quietly(lambda: _pending_due(cfg), False):   # rc13: la IA y lo que espera
+            if not once and protect and _quietly(lambda: _pending_due(cfg_now), False):   # rc13: la IA y lo que espera
                 _spawn(_pending_safely, "arx-pending", cfg, base)
             if not once:   # lo que la IA decidió sobre los pendientes se ejecuta aquí, en el hilo del guardián
-                _quietly(lambda: _pending_apply(cfg, enforce), None)
+                _quietly(lambda: _pending_apply(cfg_now, enforce), None)
             if not once and response._is_linux_root():   # rc13: lo sensible pedido desde fuera, cuando vence su espera
                 from arx.modules import remote
                 _quietly(lambda: remote.run_due(cfg_now), [])
@@ -3851,7 +3865,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if not once or protect:   # una intrusión confirmada se contiene en el acto (y lo pendiente sin respuesta, al minuto)
             signals = _last_signals[0] if _last_signals[0] is not None else findings
             for rep in _quietly(functools.partial(_intrusions, signals, cfg, protect), []) or []:
-                print("\n  ⚠ " + str(rep.get("summary") or "").replace("\n", "\n  "))
+                print("\n  ⚠ " + _console_text(str(rep.get("summary") or "")).replace("\n", "\n  "))
         new = [o for o in outcomes if o.get("new")]
         if verbose or new or once:
             print(tr("\n— sweep {v} —", v=baseline._now()))
@@ -3870,9 +3884,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             print(tr("  ⚠ the analysis failed ({name}); local defense continues.",
                      name=type(e).__name__))
         if assessment:
-            print(tr("\n▸ Engine (LLM):\n  ") + assessment.replace("\n", "\n  "))
+            print(tr("\n▸ Engine (LLM):\n  ") + _console_text(assessment).replace("\n", "\n  "))
         for rep in slow.reports:
-            print("\n" + rep["summary"])
+            print("\n" + _console_text(rep["summary"]))
         if not once and response._is_linux_root():
             from arx.modules import witness
             _quietly(lambda: witness.note_sweep(enforce, interval), None)  # el latido dice cuándo barrió por última vez
