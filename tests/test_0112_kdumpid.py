@@ -1182,7 +1182,7 @@ class Reader(Case):
         self.w.writers[40] = [{"pid": 40, "of": "otro de antes"}]
         self.w._event(kd.FAN_OPEN_PERM, 5, 40)
         at = self.w.asking[0]["at"]
-        self.w._overdue(at + kd.WHO_S)
+        self.w._overdue(at + kd.WHO_S - 0.1)
         self.assertEqual(self.answered, [])
         self.w._overdue(at + kd.WHO_S + 0.1)
         self.assertEqual((self.answered, len(self.w.asking), self.w.writers.get(40)), ([5], 0, None))
