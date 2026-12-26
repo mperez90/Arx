@@ -15,6 +15,8 @@ import os
 import platform
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -839,6 +841,20 @@ def check_telemetry(c: dict) -> dict:
     return _check("telemetry", status, " · ".join(parts), fix)
 
 
+def _net_why(e: Exception) -> str:
+    """Por qué no se llegó, en palabras: el nombre de la clase del error no le dice nada a quien lo lee."""
+    cause = getattr(e, "reason", e)
+    if isinstance(cause, socket.gaierror):
+        return tr("the name does not resolve")
+    if isinstance(cause, TimeoutError):
+        return tr("no answer in time")
+    if isinstance(cause, ConnectionRefusedError):
+        return tr("connection refused")
+    if isinstance(cause, ssl.SSLError):
+        return tr("no secure connection was possible")
+    return tr("the connection failed")
+
+
 def _healthz(endpoint: str) -> dict:
     parts = urllib.parse.urlsplit(endpoint)
     url = f"{parts.scheme}://{parts.netloc}/healthz"
@@ -847,7 +863,7 @@ def _healthz(endpoint: str) -> dict:
                                     timeout=5) as r:  # noqa: S310 (https fijo)
             code = r.status
     except (urllib.error.URLError, OSError, ValueError) as e:
-        return {"status": WARN, "detail": tr("collector unreachable ({why})", why=type(e).__name__),
+        return {"status": WARN, "detail": tr("collector unreachable ({why})", why=_net_why(e)),
                 "fix": tr("check this host's outbound network; Arx works without the collector")}
     if code != 200:
         return {"status": WARN, "detail": tr("collector answered {code}", code=code),

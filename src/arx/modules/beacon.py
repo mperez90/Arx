@@ -446,11 +446,12 @@ def principal(key: tuple, cgroup_path=None, image_of=None) -> tuple[str, str, st
     «user-unit:<cuenta>/…»."""
     import pwd
 
+    from arx.i18n import tr
     from arx.modules import imds
     if key[0] == "fwd":
         img = image_of(key[1]) if image_of else None
-        return (f"image:{img}", f"container image {img}", None) if img else \
-            (f"container:{key[1]}", f"container at {key[1]}", None)
+        return (f"image:{img}", tr("container image {name}", name=img), None) if img else \
+            (f"container:{key[1]}", tr("container at {src}", src=key[1]), None)
     uid, cg = key[1], key[2]
     try:
         user = pwd.getpwuid(uid).pw_name

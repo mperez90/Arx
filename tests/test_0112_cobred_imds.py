@@ -94,6 +94,28 @@ class Judge(unittest.TestCase):
         return {"uid": uid, "path": path, "cat": imds.classify(path), "method": "GET", "dst": "169.254.169.254",
                 "via": via, "src": src, "token": False}
 
+    def test_who_asks_is_worded_in_the_language_in_use(self):
+        from arx import i18n
+        from arx.modules import beacon
+        img = lambda ip: "acme/api:1"
+        cron, web = "system.slice/cron.service", "system.slice/php8.2-fpm.service"
+        cases = [(self.ev(0, "/"), None, None), (self.ev(33, "/"), web, None), (self.ev(1001, "/"), cron, None),
+                 (self.ev(1001, "/"), "user.slice/user-1001.slice", None),
+                 (self.ev(None, "/", via="container", src="172.17.0.2"), None, img),
+                 (self.ev(None, "/", via="container", src="172.17.0.3"), None, None)]
+        want = {"en": ["account root", "service php8.2-fpm.service", "scheduled job of test", "login session of test",
+                       "container image acme/api:1", "container at 172.17.0.3"],
+                "es": ["la cuenta root", "servicio php8.2-fpm.service", "la tarea programada de test",
+                       "la sesión de test", "la imagen de contenedor acme/api:1", "el contenedor en 172.17.0.3"]}
+        self.addCleanup(i18n.set_lang, i18n.lang())
+        for code, labels in want.items():
+            i18n.set_lang(code)
+            with self._users():
+                got = [imds.principal(ev, cg, image_of=of) for ev, cg, of in cases]
+            self.assertEqual([label for _who, label in got], labels)
+            self.assertEqual(got[0][0], "uid:root")   # la identidad que se aprende no cambia con el idioma
+            self.assertEqual(beacon.principal(("fwd", "172.17.0.3"))[1], labels[5])
+
     def test_who_asks_by_cgroup(self):
         with self._users():
             self.assertEqual(imds.principal(self.ev(33, "/"), "system.slice/php8.2-fpm.service")[0],
