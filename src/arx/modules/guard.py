@@ -672,7 +672,7 @@ _hunting = threading.Event()
 
 def _hunt_due(cfg: dict | None) -> bool:
     from arx.ai import hunter
-    return not _hunting.is_set() and hunter.due(config.load_config() or cfg)
+    return not _hunting.is_set() and hunter.due(cfg or config.load_config())
 
 
 def _hunt_safely(cfg: dict | None) -> None:
@@ -693,7 +693,7 @@ def _pending_due(cfg: dict | None) -> bool:
     from arx.modules import pause
     if pause.active():   # rc14: en la pausa de mantenimiento la IA no decide pendientes
         return False
-    return pendings.due(config.load_config() or cfg)
+    return pendings.due(cfg or config.load_config())
 
 
 def _pending_safely(cfg: dict | None, base: dict | None) -> None:
@@ -704,7 +704,7 @@ def _pending_safely(cfg: dict | None, base: dict | None) -> None:
 
 def _pending_apply(cfg: dict | None, enforce: bool) -> None:
     from arx.ai import pendings
-    pendings.apply_queued(config.load_config() or cfg or {}, enforce)
+    pendings.apply_queued(cfg or config.load_config() or {}, enforce)
 
 
 def _retro_hunt(cfg: dict | None, protect: bool) -> None:
@@ -3780,14 +3780,14 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             if not once and _quietly(lambda: _canary_echo_due(cfg_now), False):   # 0.1.2 · canarios: el eco externo
                 from arx.modules import canaryecho
                 _spawn(canaryecho.sync_safely, "arx-canary-echo", cfg_now)
-            if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
+            if not once and _quietly(lambda: telemetry.due(cfg=cfg_now), False):   # solo con el «sí» del dueño
                 _spawn(telemetry.send_safely, "arx-telemetry")
-            if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo
+            if not once and protect and _quietly(lambda: _hunt_due(cfg_now), False):   # rc10: el cazador con IA, en su hilo
                 _spawn(_hunt_safely, "arx-hunt", cfg)
-            if not once and protect and _quietly(lambda: _pending_due(cfg), False):   # rc13: la IA y lo que espera
+            if not once and protect and _quietly(lambda: _pending_due(cfg_now), False):   # rc13: la IA y lo que espera
                 _spawn(_pending_safely, "arx-pending", cfg, base)
             if not once:   # lo que la IA decidió sobre los pendientes se ejecuta aquí, en el hilo del guardián
-                _quietly(lambda: _pending_apply(cfg, enforce), None)
+                _quietly(lambda: _pending_apply(cfg_now, enforce), None)
             if not once and response._is_linux_root():   # rc13: lo sensible pedido desde fuera, cuando vence su espera
                 from arx.modules import remote
                 _quietly(lambda: remote.run_due(cfg_now), [])

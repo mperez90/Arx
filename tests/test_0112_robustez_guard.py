@@ -181,6 +181,25 @@ class SweepKeepsLooking(Base):
 
 
 # ── A1: disco lleno ──────────────────────────────────────────────────────────
+class OneConfigReadPerSweep(Base):
+    def test_the_due_checks_use_the_config_the_sweep_already_read(self):
+        """04-B3: la configuración se lee una vez por vuelta; las preguntas de cada vuelta usan esa lectura."""
+        from arx.ai import hunter, pendings
+        seen, cfg = [], {"providers": [{"name": "x"}]}
+        with mock.patch.object(config, "load_config", mock.Mock(side_effect=AssertionError("otra lectura"))), \
+                mock.patch.object(hunter, "due", lambda c: seen.append(c) or False), \
+                mock.patch.object(pendings, "due", lambda c: seen.append(c) or False), \
+                mock.patch.object(pendings, "apply_queued", lambda c, enforce: seen.append(c)):
+            guard._hunt_due(cfg)
+            guard._pending_due(cfg)
+            guard._pending_apply(cfg, False)
+        self.assertEqual(seen, [cfg, cfg, cfg])
+        src = open(guard.__file__, encoding="utf-8", newline="\n").read()
+        for call in ("_hunt_due(cfg_now)", "_pending_due(cfg_now)", "_pending_apply(cfg_now, enforce)",
+                     "telemetry.due(cfg=cfg_now)"):
+            self.assertIn(call, src)
+
+
 class DiskFull(Base):
     def test_disk_full_is_said_once_per_episode_and_the_queue_is_written_on_return(self):
         config.degrade_when_unwritable(True)
