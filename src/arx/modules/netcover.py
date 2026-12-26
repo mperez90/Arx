@@ -990,7 +990,8 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     out += _quiet(lambda: webrce.sweep(learning, sets, now), [])
     from arx.modules import webinproc, webpages
     out += _quiet(lambda: webpages.sweep(sets, now), [])    # páginas y código que cambian fuera de un despliegue
-    out += _quiet(lambda: webinproc.sweep(sets, now), [])   # código en un servidor de aplicaciones, sin fichero
+    images = (base.get("meta") or {}).get("container_images")
+    out += _quiet(lambda: webinproc.sweep(sets, now, images=images), [])   # código en un servidor de aplicaciones, sin fichero
     from arx.modules import weblog   # 0.1.2 · lim-red (L2-3): alguien que no es el servidor escribió en su registro
     out += _quiet(lambda: weblog.findings(now), [])
     return out

@@ -1604,12 +1604,15 @@ def own_write(pid, ppid, exe, at) -> bool:
 def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
     """W3: el script sale de la raíz web a la cuarentena (se recupera con `arx restore`). Solo un fichero normal con
     extensión de script, dentro de la raíz web que lo declaró y sin enlaces en medio."""
-    from arx.modules import webroots
+    from arx.modules import webapps, webroots
     path, root = str(target.get("path") or ""), str(target.get("root") or "")
     if not (path.startswith("/") and root.startswith("/") and path.startswith(root.rstrip("/") + "/")
             and ".." not in path.split("/") and webroots.SCRIPT_EXT.search(path)
             and os.path.realpath(path) == path and root in webroots.roots()):
         return tr("invalid path: nothing moved"), None
+    if webapps.in_layer(root):
+        return tr("the file is in the writable layer of a container, which may go on serving it after it is moved: recreate the "
+                  "container from its image"), None
     # El servidor web puede escribir en esos directorios: entre comprobar y borrar podría cambiar uno por un enlace y
     # hacer que root borrase fuera de la raíz. 03-H4: lo que se copia es un fichero regular de dentro de la raíz (O_PATH
     # + fstat; openat2 con RESOLVE_BENEATH donde existe) y lo que sale de su sitio es ESE inodo, sin enlaces de usuario

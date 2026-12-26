@@ -15817,4 +15817,6 @@ ES = {
         'corre una imagen de contenedor que este servidor no había usado nunca: {image} ({cid}); {who}; {can}; ejecuta {exes}',
     'only you know if you deployed it: accept it, or stop the container and look at who started it':
         'solo tú sabes si la desplegaste: acéptala, o para el contenedor y mira quién la arrancó',
+    'the file is in the writable layer of a container, which may go on serving it after it is moved: recreate the container from its image':
+        'el fichero está en la capa escribible de un contenedor, que puede seguir sirviéndolo aunque se mueva: vuelve a crear el contenedor desde su imagen',
 }
