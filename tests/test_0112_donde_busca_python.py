@@ -13,7 +13,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "src")]
 
 from unittest import mock  # noqa: E402
 
-from arx.modules import fsworker, pymods  # noqa: E402
+from arx.modules import fsworker, pymods, secretreads  # noqa: E402
 
 ASK = ("import json, site, sys\n"
        "print(json.dumps([sys.path, site.getsitepackages(), [site.getusersitepackages()], sys.prefix]))\n")
@@ -56,6 +56,23 @@ class WhatEachPythonSays(unittest.TestCase):
                 with self.subTest(call):
                     self.check(exe, call, names, mine)
             print(f"▸ {exe} ({', '.join(names)}): {len(says(names[0])[0])} directorios, todos deducidos", file=sys.stderr)
+
+    def test_where_a_distribution_looks_inside_a_virtualenv(self):
+        """El Python de Debian busca en un entorno también en sus dos dist-packages, y arranca con lo que haya ahí."""
+        with tempfile.TemporaryDirectory() as d:
+            at = os.path.realpath(d)
+            os.makedirs(at + "/bin")
+            with open(at + "/pyvenv.cfg", "w", encoding="utf-8", newline="\n") as f:
+                f.write("home = /usr/bin\nversion = 3.13.5\n")
+            call = at + "/bin/python3"
+            own = [at + "/local/lib/python3.13/dist-packages", at + "/lib/python3/dist-packages"]
+            self.assertLessEqual(set(own), set(pymods.search("/usr/bin/python3.13", [call], os.getuid())[0]))
+            code = []
+            for p in own:
+                os.makedirs(p)
+                code.append(p + "/sitecustomize.py")
+                open(code[-1], "w").close()
+            self.assertLessEqual(set(code), set(secretreads._site_code("/usr/bin/python3.13", call, os.getuid())))
 
     def test_a_virtualenv(self):
         """Con enlaces y con copias, con los paquetes del sistema y sin ellos."""

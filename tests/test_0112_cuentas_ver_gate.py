@@ -116,6 +116,24 @@ class ON1_TheMessageSaysWhatWorks(unittest.TestCase):
             self.assertIn("arx service install", accounts.gate_silent_text())
 
 
+    def test_running_but_not_taken_as_arxs_says_why(self):
+        """En marcha y sin reconocer: el motivo y su unidad, no «no contesta» ni un reinicio que no lo arregla."""
+        with mock.patch.dict(selfprotect._refused, {"arx-gate.service": {4242: "sus ajustes"}}), \
+                mock.patch.object(selfprotect, "_stat", lambda pid, *a: ("S", 1) if pid == 4242 else None), \
+                mock.patch.object(accounts, "_gate_unit_state", lambda: ("loaded", "active")):
+            text = accounts.gate_silent_text()
+        self.assertIn("4242", text)
+        self.assertIn("sus ajustes", text)
+        self.assertIn("systemctl cat arx-gate.service", text)
+        self.assertNotIn("restart arx-gate", text)
+
+    def test_one_that_already_left_is_not_named(self):
+        with mock.patch.dict(selfprotect._refused, {"arx-gate.service": {4242: "sus ajustes"}}), \
+                mock.patch.object(selfprotect, "_stat", lambda pid, *a: None), \
+                mock.patch.object(accounts, "_gate_unit_state", lambda: ("loaded", "active")):
+            self.assertIn("systemctl restart arx-gate", accounts.gate_silent_text())
+
+
 class ON4_ScryptChecksFitTheMemory(unittest.TestCase):
     """O-N4: tres scrypt a la vez llegaron a 432 MiB con MemoryMax=512M; una unidad personalizada con 256M no basta."""
 

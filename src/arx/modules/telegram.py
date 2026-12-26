@@ -901,25 +901,41 @@ MODE_LOCK_WAIT_S = 1.0  # el guardián no espera más al cerrojo de mode.json en
 def set_mode(mode: str) -> str:
     """Escribe el modo y se lo anuncia al gate con el cerrojo de mode.json tomado (W2). «Proteger» solo endurece: si
     otro proceso retiene el cerrojo se escribe igual. «Observar» afloja: entonces queda para la vuelta siguiente del
-    guardián (retry_pending_mode). Devuelve «ok», «pending» o «refused» (U2: el gate no lo tomó; se mira su respuesta,
-    como en config set)."""
+    guardián (retry_pending_mode). Devuelve «ok», «pending», «refused» (U2: el gate no lo tomó; se mira su respuesta,
+    como en config set) o «silent»: el gate manda y no contesta. «Observar» sin que el gate lo tome no vale: el fichero
+    vuelve a ser el de antes, como hace config set con lo que afloja."""
     from arx import accounts
     accounts.last_announced("mode", forget=True)
+    path, hardens = _mode_path(), bool(_MODES.get(mode))
     try:
-        with config.write_lock_or("mode", lambda: bool(_MODES.get(mode)), wait=MODE_LOCK_WAIT_S):
-            config.write_json(_mode_path(), {"mode": mode, "at": time.time()})
+        with config.write_lock_or("mode", lambda: hardens, wait=MODE_LOCK_WAIT_S):
+            before = config.read_json(path, {})
+            config.write_json(path, {"mode": mode, "at": time.time()})
+            r = accounts.last_announced("mode")
+            if r is None and not hardens and (accounts.gate_silent() or accounts.gate_was_ruling()):
+                r = accounts.announce("mode") or {"ok": False, "why": "silent"}
+            taken = r is None or bool(r.get("ok"))
+            if not taken and not hardens and r.get("why") != "stale":   # con «stale», lo que hay ya es de otro
+                with accounts.unannounced():
+                    if before:
+                        config.write_json(path, before)
+                    else:
+                        path.unlink(missing_ok=True)
     except config.LockTimeout:
         _PENDING["mode"] = mode
         return "pending"
     _PENDING.pop("mode", None)
-    r = accounts.last_announced("mode")
-    return "refused" if r is not None and not r.get("ok") else "ok"
+    return "ok" if taken else "silent" if r.get("why") == "silent" else "refused"
 
 
 def mode_text(mode: str, done: str) -> str:
     """Lo que se le contesta al dueño tras pedir un modo."""
     if done == "refused":
         return tr("Arx's gate did not take the change to mode {target}: nothing changed. Try again", target=mode)
+    if done == "silent":
+        from arx import accounts
+        return tr("Arx's gate stopped answering before taking the change to mode {target}: nothing was changed. Fix it "
+                  "and ask again:  {cmd}", target=mode, cmd=accounts.gate_fix())
     if not _MODES.get(mode):
         return tr("Mode {target}: applies on the next sweep. What is unequivocal (a confirmed intrusion, ransomware, a "
                   "reverse shell, brute force) is still contained; what is only new is just alerted.", target=mode)
@@ -930,7 +946,10 @@ def retry_pending_mode() -> None:
     """En cada vuelta del guardián: el cambio de modo que esperaba el cerrojo."""
     mode = _PENDING.get("mode")
     if mode:
-        set_mode(mode)
+        done = set_mode(mode)
+        if done in ("refused", "silent"):   # a quien lo pidió se le dijo que valdría en la vuelta siguiente
+            from arx import accounts
+            accounts._notify(mode_text(mode, done))
 
 
 def effective_enforce(started_with: bool | None) -> bool:

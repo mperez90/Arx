@@ -54,7 +54,7 @@ class _RoundTrip(_Gate):
     def sweep(self):
         return selfprotect.gate_restart_findings(self.ask({"op": "status"}))
 
-    def go_down(self, permit=True, leave=True, package_branch=False):
+    def go_down(self, permit=True, leave=True, package_branch=False, protect=True):
         """0.1.2 instalada y vigilada; la bajada a 0.1.1.1: el permiso, su comprobación desde el prerm (un hijo de dpkg) y
         el SIGTERM que el gate decide."""
         self.start()
@@ -70,7 +70,7 @@ class _RoundTrip(_Gate):
             if leave:
                 self.k.package_stop_until = time.monotonic() + 60 if package_branch else 0.0
                 with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": package_branch):
-                    decided = selfprotect.GateStopPolicy(self.k, {"protect": {"enabled": True}}).decide()
+                    decided = selfprotect.GateStopPolicy(self.k, {"protect": {"enabled": protect}}).decide()
         with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
             self.k.close()
         return decided
@@ -106,6 +106,15 @@ class TheGateLeavesForThePermitAndSaysSo(_RoundTrip):
         self.assertEqual(self.go_down(package_branch=True), "package")
         self.assertIsInstance((self.k._reseal or {}).get("left"), dict)
 
+    def test_also_with_self_protection_off(self):
+        self.assertEqual(self.go_down(protect=False), "off")
+        left = (self.k._reseal or {}).get("left")
+        self.assertEqual((left["what"], left["to"], left["via"]), ("downgrade", "0.1.1.1", [MANAGER, BORN]))
+
+    def test_with_self_protection_off_and_no_permit_nothing_is_marked(self):
+        self.assertEqual(self.go_down(permit=False, protect=False), "off")
+        self.assertNotIn("left", getattr(self.k, "_reseal", None) or {})
+
     def test_without_a_live_transaction_it_does_not_leave_nor_mark(self):
         self.start()
         self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "mperez",
@@ -115,7 +124,7 @@ class TheGateLeavesForThePermitAndSaysSo(_RoundTrip):
             self.alive = False                                                 # ese dpkg ya acabó
             with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": False):
                 self.assertIsNone(selfprotect.GateStopPolicy(self.k, {"protect": {"enabled": True}}).decide())
-        self.assertNotIn("left", self.k._reseal or {})
+        self.assertNotIn("left", getattr(self.k, "_reseal", None) or {})
 
 
 class TheReturn(_RoundTrip):

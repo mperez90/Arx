@@ -850,11 +850,12 @@ class Signer:
             return {"ok": False, "why": "who"}
         seed = self.seed(WITNESS)
         add = {"signer": "gate"}
-        if role == STOP and beat.get("why") == "uninstall":
+        leaving = role in (SERVICE, STOP) and beat.get("state") == "stopped"   # quien se va: el guardián, o el de antes
+        if leaving and beat.get("why") == "uninstall":
             removed = self.removed()
             if removed is not None:
                 add["removed"] = removed
-        if role == STOP:
+        if leaving:
             add["vouched"] = self.vouched(beat, add)
         elif role == CLI and beat.get("state") == "stopped":
             add["vouched"] = True     # `arx witness remove`: lo avala el permiso de la cuenta (beat_stop, arriba)
@@ -876,7 +877,9 @@ class Signer:
         pub = self.pub(WITNESS)
         if beat.get("agent") != witness.agent_id(pub):
             return "agent"
-        if beat.get("source") != role:
+        # el último latido (witness.final) lleva su propia cuenta, «stop», también cuando lo da el guardián al irse
+        if beat.get("source") != role and not (role == SERVICE and beat.get("state") == "stopped" and
+                                               beat.get("source") == STOP):
             return "source"
         if type(beat.get("pid")) is not int or beat.get("pid") != pid:
             return "pid"

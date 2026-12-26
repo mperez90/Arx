@@ -12,7 +12,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx import accounts, config  # noqa: E402
-from arx.modules import config_cli, gate, selfprotect, service  # noqa: E402
+from arx.modules import config_cli, confirm, gate, selfprotect, service, telegram  # noqa: E402
 from _cuentas_fake import KEY, _Accounts, _Gate  # noqa: E402
 
 
@@ -108,6 +108,55 @@ class ASettingAndItsGate(_Gate):
         with mock.patch.object(accounts, "last_announced", lambda *a, **k: {"ok": False, "why": "stale"}):
             self.assertFalse(config_cli._taken(cur, new)[0])
         self.assertEqual(config.load_config_disk(), there)
+
+
+class TheModeAndItsGate(_Gate):
+    silent = ASettingAndItsGate.silent
+    """`mode observe` desde el chat o `arx confirm`, con las mismas reglas que un ajuste."""
+    def mode(self):
+        return config.read_json(telegram._mode_path(), {})
+
+    def test_without_an_answer_observe_is_not_left_written(self):
+        self.start()
+        accounts._see_gate()
+        for before in ({}, {"mode": "protect", "at": 1.0}):
+            if before:
+                config.write_json(telegram._mode_path(), before)
+            with self.silent():
+                done = telegram.set_mode("observe")
+                said = telegram.mode_text("observe", done)
+                ok, msg = confirm._execute(["mode", "observe"], "lab", 0.0)
+            self.assertEqual((done, ok, msg), ("silent", False, said))
+            self.assertIn("no se cambió nada", said)
+            self.assertIn("systemctl restart arx-gate", said)
+            self.assertEqual(self.mode(), before)
+
+    def test_a_refusal_of_observe_puts_back_what_there_was(self):
+        self.start()
+        accounts._see_gate()
+        config.write_json(telegram._mode_path(), {"mode": "protect", "at": 1.0})
+        with mock.patch.object(accounts, "announce", lambda *a, **k: {"ok": False, "why": "grant"}), \
+                mock.patch.object(accounts, "last_announced", lambda *a, **k: {"ok": False, "why": "grant"}):
+            self.assertEqual(telegram.set_mode("observe"), "refused")
+        self.assertEqual(self.mode()["mode"], "protect")
+
+    def test_without_an_answer_protect_stays_written(self):
+        self.start()
+        accounts._see_gate()
+        with self.silent():
+            self.assertEqual(telegram.set_mode("protect"), "ok")
+        self.assertEqual(self.mode()["mode"], "protect")
+
+    def test_one_left_for_the_next_round_is_said_when_it_is_not_taken(self):
+        self.start()
+        accounts._see_gate()
+        said = []
+        with self.silent(), mock.patch.object(accounts, "_notify", said.append), \
+                mock.patch.dict(telegram._PENDING, {"mode": "observe"}, clear=True):
+            telegram.retry_pending_mode()
+            telegram.retry_pending_mode()
+        self.assertEqual(len(said), 1)
+        self.assertIn("no se cambió nada", said[0])
 
 
 class WithoutAccounts(_Accounts):

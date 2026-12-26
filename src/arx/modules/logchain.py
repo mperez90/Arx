@@ -801,18 +801,26 @@ def _cert_offsets(fd: int, size: int, want: int = 1) -> list[int]:
     return out
 
 
-def _fold(fd: int, size: int, off: int) -> dict | None:
+def _fold(fd: int, size: int, off: int, start: dict | None = None) -> dict | None:
     """Desde la línea que empieza en `off` hasta el final: `keep` como lo lleva Verifier (un certificado pone el suyo;
     cada línea que la compactación conserva lo avanza), la última seq y cabeza, los certificados cuyo `keep` era uno
     de antes con las líneas que dejaron fuera aún en el registro (`broken`) y si la cadena casa entera (`linked`: ni
-    una seq que falte ni una cabeza que no siga)."""
+    una seq que falte ni una cabeza que no siga). `start` es lo que había antes de esa primera línea (keep, seq y
+    cabeza); `begins`: la primera línea sellada lo sigue, o empieza ella la cadena."""
     keep, hist, prev_seq, prev_head, broken, linked = None, [], None, None, [], True
+    begins = None
+    if start is not None:
+        keep, prev_seq, prev_head = start.get("keep"), start.get("seq"), start.get("head")
+        hist = [(prev_seq, None, keep)]
     for _n, raw in _lines_of_fd_from(fd, off, size):
         obj = parse(raw)
         ch = obj.get(FIELD) if isinstance(obj, dict) else None
         if not isinstance(ch, dict) or not isinstance(ch.get("seq"), int):
             continue                      # sin sellar: la ata la siguiente sellada (no cuenta aquí, como en Verifier)
         seq, h = ch["seq"], head_of(obj)
+        if begins is None:
+            begins = isinstance(ch.get("id"), str) or (prev_seq is not None and seq == prev_seq + 1
+                                                       and ch.get("prev") == prev_head)
         if prev_seq is not None and (seq != prev_seq + 1 or ch.get("prev") != prev_head):
             linked = False                # falta una línea o no sigue: se dice; `keep` sigue con las que hay
         if isinstance(ch.get("id"), str):
@@ -832,7 +840,8 @@ def _fold(fd: int, size: int, off: int) -> dict | None:
             keep = keep_step(keep, h)
             hist.append((seq, h, keep))
         prev_seq, prev_head = seq, h
-    return {"keep": keep, "seq": prev_seq, "head": prev_head, "broken": broken, "linked": linked}
+    return {"keep": keep, "seq": prev_seq, "head": prev_head, "broken": broken, "linked": linked,
+            "begins": bool(begins)}
 
 
 def _lines_of_fd_from(fd: int, start: int, end: int):
@@ -852,14 +861,21 @@ def _lines_of_fd_from(fd: int, start: int, end: int):
         yield n + 1, buf
 
 
+def _keep_stale(st: dict) -> bool:
+    """¿A `st["keep"]` le pueden faltar líneas? (no lo hay, o entre medias escribió una versión que no lo mueve)"""
+    return "keep" not in st or st.get("keep_seq") != st.get("seq") or bool(st.get("keep_part"))
+
+
 def _refresh_keep(fd: int, size: int, path: Path, st: dict) -> tuple[bool, dict | None]:
     """Antes de firmar una época: `st["keep"]` rehecho desde el registro, desde su último certificado. La primera vez en
     este proceso, además, el fichero entero en busca de certificados que dejaron líneas fuera (se reparan en el
     certificado siguiente). Devuelve (se puede certificar, aviso): se certifica el `keep` de las líneas que hay; si desde
     el último certificado falta una línea o una cabeza no sigue, es un aviso sellado (el fichero vivo no se compacta: ahí
     no hay huecos legítimos) y se certifica lo que Arx escribió, el `keep` que llevó línea a línea: el de la copia de un
-    testigo, que las tiene todas; aquí, si lo que falta era de lo que se conserva, no casa y se dice. Sin certificado en el fichero (recién rotado), vale lo guardado solo si
-    lo movió hasta aquí un Arx que sabe de `keep`."""
+    testigo, que las tiene todas; aquí, si lo que falta era de lo que se conserva, no casa y se dice. Sin certificado en
+    el fichero (recién rotado), vale lo guardado si lo movió línea a línea un Arx que sabe de `keep`; si no, se rehace
+    desde la primera línea con lo que había al empezar el fichero (`keep_start`). Si el fichero no empieza ahí (lo
+    apartó otra versión), lo guardado: el certificado siguiente nombra lo que falte."""
     from arx.modules import vitals
     key = str(path)
     if key not in _repair_scanned:
@@ -876,23 +892,28 @@ def _refresh_keep(fd: int, size: int, path: Path, st: dict) -> tuple[bool, dict 
     offs: list[int] = []
     try:
         offs = _cert_offsets(fd, size)
-        got = _fold(fd, size, offs[0]) if offs else None
+        if not offs and not _keep_stale(st):
+            return True, None
+        start = st.get("keep_start")
+        got = _fold(fd, size, offs[0]) if offs else _fold(fd, size, 0, start if isinstance(start, dict) else None)
     except OSError as _err:
         vitals.counted("logchain._refresh_keep", _err)
         return False, None
-    if not offs:
+    if not offs and not (got and got["begins"]):
         return st.get("keep_seq") == st.get("seq"), None
+    at = offs[0] if offs else 0
     if got is None or got["keep"] is None or got["seq"] != st.get("seq") or got["head"] != st.get("head"):
         return False, None                # el final no es el que dice el estado: lo dice ya la comprobación de append
-    whole = "keep" in st and st.get("keep_seq") == st.get("seq") and not st.pop("keep_part", None)
+    whole = not _keep_stale(st)
+    st.pop("keep_part", None)
     if got["linked"] or not whole:
         st["keep"] = got["keep"]
     st["keep_seq"] = st.get("seq")
-    if got["linked"] or st.get("keep_gap_told") == offs[0]:
+    if got["linked"] or st.get("keep_gap_told") == at:
         return True, None
     # una línea que falta de verdad sigue en rojo en la verificación (su seq o su cabeza no siguen); aquí se dice una
     # vez, sellado, y se sigue certificando lo que hay
-    st["keep_gap_told"] = offs[0]
+    st["keep_gap_told"] = at
     return True, _tamper(tr("since the last public seal certificate a line of the incident log is missing or was "
                             "changed"), st, {"size": size})
 
@@ -1125,8 +1146,19 @@ def _seal_body(entry: dict, st: dict, k: tuple[int, bytes], extra: dict | None =
     return body
 
 
+def _said_kept(entry: dict, extra: dict | None) -> dict | None:
+    """The extra of a line, saying on the line itself that the compaction keeps it when its kind is one an earlier
+    version does not know: every version since `keep` exists keeps a line that names its unsealed ones, and an empty
+    mark names none. Without it, after going down with a permit that version counted fewer lines than the certificate
+    and its doctor called an intact log broken."""
+    if entry.get("kind") in COMPACT_KEEP_KINDS - COMPACT_KEEP_KINDS_FIRST:
+        return {"unsealed": {}, **(extra or {})}
+    return extra
+
+
 def _seal_all(items: list, st: dict, k: tuple) -> list[bytes]:
     """Several lines in a row ([(entry, extra)]): with the key here, one by one; with the gate's, in one request."""
+    items = [(e, _said_kept(e, x)) for e, x in items]
     if k[1] is not REMOTE:
         return [_line_bytes(_seal_body(e, st, k, x)) for e, x in items]
     from arx.modules import gatesign
@@ -1360,8 +1392,15 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                         if cert["cert"].get("start") and not st.get("pk0"):
                             st.update(pk0=cert["cert"]["next"], pk0_seq=st["seq"] + 1, pk0_head=st["head"])
             st.setdefault("month", time.strftime("%Y-%m", time.gmtime(now)))
-            if (entry is not None and clean and not out and extra is None and not tampers
-                    and _rotation_due(st, size, now)):
+            rotate = (entry is not None and clean and not out and extra is None and not tampers
+                      and _rotation_due(st, size, now))
+            if rotate and "keep" in st and _keep_stale(st):
+                # el fichero nuevo empieza con el `keep` de este: rehecho antes de apartarlo
+                _sure, broke = _refresh_keep(fd, size, path, st)
+                if broke is not None:
+                    tampers.append(broke)     # se anota aquí; se aparta en la escritura siguiente
+                    rotate = False
+            if rotate:
                 # L3-2: un cierre de época pendiente va delante de la entrada, ya en el fichero nuevo
                 info = _rotate(path, fd, st, k, entry, now, pre=[normalize(c) for c in certs])
                 if info is not None:
@@ -1545,6 +1584,14 @@ def record(path: Path, entry: dict) -> dict:
     return _record_one(path, entry)
 
 
+def _why_unsealed(e: Exception) -> str:
+    """Lo que dice la línea sin sellar. Que el gate solo selle lo del guardián es lo previsto, no un fallo: la línea de
+    una orden de Arx la ata el guardián con la siguiente suya, y así se dice (sin el nombre de una excepción)."""
+    if type(e).__name__ == "Unavailable" and getattr(e, "why", None) == "who" and not config.in_service():
+        return "written by a command of Arx: the guardian seals it with its next line"
+    return f"{type(e).__name__}: {e}"
+
+
 def _record_one(path: Path, entry: dict) -> dict:
     service = config.in_service()
     try:
@@ -1570,7 +1617,7 @@ def _record_one(path: Path, entry: dict) -> dict:
         _enqueue(entry)
         return {"queued": True}
     try:
-        append_unsealed(path, entry, f"{type(first).__name__}: {first}")
+        append_unsealed(path, entry, _why_unsealed(first))
         return {}
     except OSError as e:
         # H17 (campo rc3): en el servicio, un incidente que no se pudo escribir por lo que sea (el disco lleno, o el
@@ -1936,11 +1983,12 @@ KEY_STEPS_MAX = 20000
 # como en un borrado) y por el sello público. Solo cuando lo compactado pasa de COMPACT_KEEP_BYTES se borra lo más
 # viejo (como antes). Así, quien genere 400 MB de incidentes leves no empuja fuera ni un incidente grave.
 COMPACT_KEEP_BYTES = 256 * 1024 * 1024
-COMPACT_KEEP_KINDS = frozenset({"log_chain_restart", "log_tamper", "log_epoch", "log_rotated", "log_compacted",
-                                "log_rekey",
-                                "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
-                                "pkg_manifest_sealed", "self_tamper", "gate_restart", "trusttime_mark",
-                                "valuable_budget_sealed", "kernel_switch"})
+# Los de la primera versión que certificó `keep`, que una versión anterior ya sabe contar: esta lista no cambia. Un tipo
+# nuevo va en COMPACT_KEEP_KINDS y su línea lo dice ella misma (_said_kept)
+COMPACT_KEEP_KINDS_FIRST = frozenset({"log_chain_restart", "log_tamper", "log_epoch", "log_rotated", "log_compacted",
+                                      "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
+                                      "pkg_manifest_sealed", "self_tamper", "gate_restart", "trusttime_mark"})
+COMPACT_KEEP_KINDS = COMPACT_KEEP_KINDS_FIRST | {"log_rekey", "valuable_budget_sealed", "kernel_switch"}
 _rot_backoff: dict = {"until": 0.0, "fails": 0}
 _early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
 
@@ -2209,6 +2257,11 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
     _cleanup_rotation_leftovers(path)
     size = os.fstat(fd).st_size
     draft = dict(st)
+    draft.pop("keep_gap_told", None)   # es un sitio del fichero que se aparta
+    if "keep" in st and not _keep_stale(st):
+        draft["keep_start"] = {"keep": st["keep"], "seq": st["seq"], "head": st["head"]}
+    else:
+        draft.pop("keep_start", None)
     rotated = _next_rotated_name(path, draft, now)
     tmp = path.with_name(f".{path.name}.rot.{os.getpid()}.{secrets.token_hex(4)}")
     cont = {"id": st["id"], "file": rotated.name, "bytes": size, "sha256": _sha_of(fd, size)}
@@ -2229,7 +2282,7 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
         pending = {**st, "rot_n": draft["rot_n"],
                    "rotating": {"ino": tst.st_ino, "dev": tst.st_dev, "size": tst.st_size,
                                 "seq": draft["seq"], "head": draft["head"], "file": rotated.name,
-                                **{k2: draft[k2] for k2 in ("keep", "hot_seq") if k2 in draft}}}
+                                **{k2: draft[k2] for k2 in ("keep", "keep_seq", "keep_start", "hot_seq") if k2 in draft}}}
         if not _save_state_or_raise(pending):
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
         os.replace(tmp, path)
@@ -2290,7 +2343,8 @@ def _finish_rotation(st: dict, fst: os.stat_result, path: Path) -> dict:
     if (rot.get("ino"), rot.get("dev")) == (fst.st_ino, fst.st_dev) and fst.st_size >= int(rot.get("size") or 0):
         st.update(seq=rot["seq"], head=rot["head"], size=rot["size"], ino=rot["ino"], dev=rot["dev"],
                   month=time.strftime("%Y-%m", time.gmtime()),
-                  **{k2: rot[k2] for k2 in ("keep", "hot_seq") if k2 in rot})
+                  **{k2: rot[k2] for k2 in ("keep", "keep_seq", "keep_start", "hot_seq") if k2 in rot})
+        st.pop("keep_gap_told", None)   # era un sitio del fichero que se apartó
         ident = _file_ident(Path(path).with_name(str(rot.get("file") or "")))
         if ident and not any(e.get("name") == ident["name"] for e in st.get("rotated") or [] if isinstance(e, dict)):
             st["rotated"] = [*(st.get("rotated") or []), ident]
@@ -3457,7 +3511,8 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
                 keys.setdefault(k[0], k[1])
         v = Verifier(keys, keys_for=keys_for)
         v.remote_ep = remote_ep
-        v.pending_ok = remote_ep is not None
+        # con las llaves en el gate lo del final espera al guardián, también si el gate no contesta a esta orden ahora
+        v.pending_ok = remote_ep is not None or (local and k is None and bool(st) and _held())
         v.key_steps = sorted(steps)
         prev = None
         prev_compacted = False

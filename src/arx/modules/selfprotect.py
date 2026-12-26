@@ -13613,12 +13613,23 @@ class Keeper:
                 continue
             if now - w["since"] < w.get("grace", WATCH_GRACE_S):
                 continue
-            digest = _cur_digest(cur)
+            # config.json escrito a mano con la ventana de una cuenta abierta: queda por adoptar, y se avisa sin ser
+            # crítico; si la ventana se cierra y sigue sin adoptarse, el aviso de siempre
+            opened = self._window_account() if key == "config" and not mark and not w.get("stopped") else None
+            digest = _cur_digest(cur) + ("|window" if opened else "")
             if w["told"] != digest:
                 w["told"] = digest
                 self._event("self_state_tampered", file=key, what=[str(x)[:60] for x in what[:12]], **(mark or {}),
-                            **({"while_stopped": True} if w.get("stopped") else {}))
+                            **({"while_stopped": True} if w.get("stopped") else {}),
+                            **({"window": opened} if opened else {}))
         self._persist_if_changed()   # V3: lo que el vigilante tomó (lo que endurece, lo que vuelve), sellado ya
+
+    def _window_account(self) -> str | None:
+        """La cuenta que abrió la ventana (`arx protect unlock`) que sigue abierta, o None."""
+        if not _window_left(self, "unlock"):
+            return None
+        now = time.time()
+        return next((w["account"] for w in reversed(self.windows) if _window_record_live(w, now)), None)
 
     def _as_sealed(self, key: str, cur) -> bool:
         """U4: ¿lo que hay ahora en disco es justo lo que el gate tenía avalado la vez anterior (lo sellado)?"""
@@ -16701,6 +16712,10 @@ class GateStopPolicy(StopPolicy):
         self.undecided = False
         vouched = getattr(self.keeper, "off_vouched", None)
         if not settings(self.cfg)["enabled"] or (callable(vouched) and vouched() is True):
+            # se va siempre; pero si es por una bajada con permiso, el preinst de la versión anterior lo necesita sellado
+            p = self._permitted_transaction()
+            if p is not None:
+                self._note_left(p)
             return "off"
         down = (self.shutdown or shutting_down)()
         self.undecided = down is None
@@ -17454,6 +17469,15 @@ def findings(events: list[dict]) -> list[dict]:
                      "maintainers": tr("the pinned maintainer keys (maintainers.pinned)"),
                      "gate-auth.json": tr("the gate state (gate-auth.json)")}
             what = ", ".join(str(x) for x in e.get("what") or []) or "—"
+            if e.get("window"):
+                out.append({"sev": "med", "kind": "self_tamper",
+                            "detail": tr("{file} was changed by hand ({what}) while the window {account} opened is open: "
+                                         "it is not in force until it is adopted", file=names.get(e.get("file"), "?"),
+                                         what=what, account=e["window"]),
+                            "why": tr("If it was you, make it yours before the window closes:  sudo arx protect adopt  "
+                                      "· if it was not:  sudo arx protect revert"),
+                            "fp_key": f"self_tamper|window|{e.get('file')}|{what}|{int(float(e.get('at') or 0)) // 3600}"})
+                continue
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("{file} was changed while Arx's gate was not running and then put back as it last "
                                      "vouched for, with no Arx account behind it: what read it in the meantime saw the "
