@@ -10304,8 +10304,8 @@ ES = {
         "raíz y espacios de nombres (el núcleo lo siguió desde dentro del contenedor)",
     "root filesystem (it mounted the host's disk from inside the container)":
         "sistema de ficheros raíz (montó el disco del host desde dentro del contenedor)",
-    "loaded without the content check of runtimes (this kernel cannot hash a file from BPF): runc is recognised by its program":
-        "cargado sin la comprobación del contenido de los runtimes (este núcleo no puede resumir un fichero desde BPF): a runc se le reconoce por su programa",
+    "the sealed copies of container runtimes cannot be compared: where the kernel does not hash files, they are refused ({e})":
+        "las copias selladas de los runtimes de contenedores no se pueden comparar: donde el núcleo no resume ficheros, se niegan ({e})",
     "loaded without the login session on this kernel":
         "cargado sin la sesión de inicio en este núcleo",
     "its maps could not be created":
@@ -13784,6 +13784,14 @@ ES = {
         "su contraseña está vacía: cualquiera puede entrar como ella",
     "it can log in over SSH with just a password (no second factor)":
         "puede entrar por SSH solo con contraseña (sin segundo factor)",
+    "no known account":
+        "sin cuenta",
+    "a program of this account holds a tunnel towards another network: {detail}":
+        "un programa de esta cuenta tiene un túnel hacia otra red: {detail}",
+    "a program of this account writes its own network packets: {detail}":
+        "un programa de esta cuenta escribe sus propios paquetes de red: {detail}",
+    "a program of this account talks with the outside in a way Arx warned about: {detail}":
+        "un programa de esta cuenta habla con fuera de una forma de la que Arx avisó: {detail}",
     "related to a finding of the report: {detail}":
         "relacionada con un hallazgo del informe: {detail}",
     "new account {user} ({level}): {because}":

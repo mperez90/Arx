@@ -76,6 +76,11 @@ class TheClasses(Isolated):
                   {"kind": "protected_modified", "target": {**MINE, "path": "/etc/ssh/sshd_config"}}):
             self.assertEqual(self.cls(f), "B", f)
 
+    def test_a_tunnel_raw_packets_or_a_new_address_are_dangerous(self):
+        for kind in ("net_tunnel", "raw_socket", "box_address"):
+            self.assertEqual(self.cls({"kind": kind, "sev": "med", "target": dict(MINE)}), "B", kind)
+            self.assertEqual(self.cls({"kind": kind, "sev": "med", "target": {"loginuid": 1001, "ses": 8}}), "D", kind)
+
     def test_what_is_work(self):
         for f in ({"kind": "listen_ports", "target": {**MINE, "exposed": "127.0.0.1"}},
                   {"kind": "unexpected_exec", "target": dict(MINE), "provenance": {"verified": True}},
@@ -147,6 +152,19 @@ class TheSweep(Isolated):
         self.assertEqual(d["detail"], "otro")
         items = workwin.load_state()["ab12cd34"]["items"]
         self.assertEqual({fp: i["cls"] for fp, i in items.items()}, {"fp0": "C", "fp1": "B"})
+
+    def test_what_it_did_on_the_network_is_said_at_once_and_is_not_proposed(self):
+        fs = [{"kind": k, "sev": "med", "detail": k, "target": dict(MINE)} for k in ("net_tunnel", "raw_socket", "box_address")]
+        for f, out in zip(fs, self._sweep(fs)):
+            self.assertNotIn("windowed", out)
+            self.assertTrue(guard._account_push(f), f["kind"])
+        from arx import i18n
+        self.addCleanup(i18n.set_lang, "es")
+        for lang, want in (("es", "3 peligroso(s), 0 tratado(s) como ataque"), ("en", "3 dangerous")):
+            i18n.set_lang(lang)
+            with mock.patch.object(actionlog, "read", return_value=[]):
+                self.assertIn(want, workwin.summary(_win(until=NOW - 60, closed_by="session"),
+                                                    workwin.load_state()["ab12cd34"]))
 
     def test_with_signals_nobody_confirmed_the_work_is_said_too(self):
         workwin._update(lambda d: d.update({"ab12cd34": {**workwin._record(_win()), "signals": ["new_origin"]}}))

@@ -848,8 +848,9 @@ def investigate(pkg: str, why: str, cfg: dict, ask=None) -> list[dict]:
             return []
         ask = eng.ask
     base = assess(pkg, deep=False)
-    evidence = json.dumps({"package": f, "why_now": why, "checks": base["checks"], "tools": TOOLS},
-                          ensure_ascii=False)
+    anon = guard._anonymizer(cfg)   # 0.1.3: accounts, addresses and origins, as in every other question to the model
+    evidence = anon.text(json.dumps({"package": f, "why_now": why, "checks": base["checks"], "tools": TOOLS},
+                                    ensure_ascii=False))
     fence = redact.nonce()   # 0.1.2 (ia, verificación final): el sufijo aleatorio que citan las instrucciones
     messages = [{"role": "user", "content": _wrap("evidence", evidence, fence) + "\n\n" + INVESTIGATE_REQUEST}]
     for _ in range(INVESTIGATE_STEPS):
@@ -860,7 +861,7 @@ def investigate(pkg: str, why: str, cfg: dict, ask=None) -> list[dict]:
             ans, _ = ask(messages, system=redact.fenced(guard.SYSTEM_PROMPT, fence, ("evidence", "telemetry")))
         except engine.ProviderError:
             return []
-        final = _last_json(ans, FINAL_PREFIX)
+        final = anon.restore(_last_json(ans, FINAL_PREFIX))
         if isinstance(final, dict):
             concerns = [{"what": redact.printable(str(c.get("what", "")))[:120],
                          "why": redact.printable(str(c.get("why", "")))[:300]}
@@ -868,12 +869,12 @@ def investigate(pkg: str, why: str, cfg: dict, ask=None) -> list[dict]:
             if concerns:
                 note_concerns(f["package"], f["version"], concerns)
             return concerns
-        call = _last_json(ans, TOOL_PREFIX)
+        call = anon.restore(_last_json(ans, TOOL_PREFIX))
         if not (isinstance(call, dict) and isinstance(call.get("args", {}), dict)):
             return []  # ni herramienta ni veredicto con la forma pedida: no cuenta
         out = _tool(f, str(call.get("tool")), call.get("args") or {})
         messages += [{"role": "assistant", "content": ans},
-                     {"role": "user", "content": _wrap("evidence", out[:12000], fence)}]
+                     {"role": "user", "content": _wrap("evidence", anon.text(out[:12000]), fence)}]
     return []
 
 

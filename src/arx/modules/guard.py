@@ -1878,11 +1878,11 @@ def _new_logins_only(findings: list[dict], base: dict) -> list[dict]:
     known = (base.get("sets") or {}).get("login_users")
     seen, out, stored, identities = set(), [], None, {}
     for f in findings:
+        privacy.note_finding(f)   # 0.1.3: where a person logs in from is never said outside in clear
         if f.get("kind") == "login_users":
             if known is None or f.get("item") in known or f.get("item") in seen:
                 continue  # sin ese conjunto en la base (base antigua): no inundar de "nuevos"
             seen.add(f.get("item"))
-            privacy.note_login(f.get("item"))   # 0.1.3: where a person logs in from is never said outside in clear
             if stored is None:
                 stored = response.load_findings()
             f = _rate_login(f, [g for g in findings if g.get("kind") == "login_users" and g.get("item") == f["item"]],
@@ -2299,6 +2299,9 @@ def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str, f
     secretos va SIEMPRE antes de mandar nada al LLM."""
     # 02-H8: las líneas de órdenes y los detalles (texto que escribe cualquiera) sin contraseñas ni blobs de llave; lo
     # que comprobó el código (`facts`: la huella de la llave con que se entró) no se toca (revisor de corrección)
+    from arx.ai import privacy
+    for f, _r in new:   # 0.1.3: the origin of an access, whoever asks and whether or not it was answered before
+        privacy.note_finding(f)
     dossier = build_dossier(new, base)
     for item in dossier.get("new_findings") or []:
         for k in [k for k in item if k not in ("facts", "id", "sev", "type", "arx_response")]:
@@ -3501,6 +3504,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # espera a la vez: en reposo, nada. B6 (revisión 0.1.2): medido, ver SWITCH_INTERVAL_S.
         sys.setswitchinterval(SWITCH_INTERVAL_S)
 
+    if not once:
+        from arx.ai import privacy
+        privacy.warm(cfg)
     base = baseline.load()
     # rc7, minuto cero: sin base sellada no se espera a nadie. Se vigila ya lo inequívoco y se aprende a la vez; la base
     # se sella sola cuando madura (los días de `baseline_days`).

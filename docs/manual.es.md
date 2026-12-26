@@ -751,7 +751,7 @@ Y siempre que lo pidas. Sus secciones:
 | Sección | Qué mira |
 |---|---|
 | Resumen | una frase («No he encontrado nada que indique una intrusión» / «Hay 2 cosa(s) que mirar hoy») y el número de hallazgos por gravedad |
-| Intrusiones y ataques en curso | las conexiones de cada proceso, shells que hablan con fuera, direcciones que señalan las vacunas, el registro de accesos de los últimos 14 días y lo que vio el guardián en los últimos 7 |
+| Intrusiones y ataques en curso | las conexiones de cada proceso, shells que hablan con fuera, direcciones que señalan las vacunas, el registro de accesos de los últimos 14 días y lo que vio el guardián en los últimos 7, también los avisos de red que nadie aceptó, con la cuenta de la que es el programa («sin cuenta» si no se conoce) |
 | Mineros | cada programa en marcha, por su nombre y su línea de órdenes, y lo que vio el guardián |
 | Puertas traseras y persistencias | cron, systemd, los ficheros de inicio de la shell, `rc.local`, `ld.so.preload`, repositorios, `sshd`, cuentas con uid 0, contraseñas vacías, llaves SSH recientes y programas set-uid |
 | Rootkits | los programas del sistema contra sus paquetes, los módulos y las marcas del núcleo, los ganchos del núcleo, procesos escondidos, programas BPF y puertos escondidos |
@@ -1684,7 +1684,7 @@ Las claves:
 | `actions.max_mb` | 16–65536 | 256 | tope de tamaño del registro de acciones por cuenta, en MiB: Arx avisa al 80 %; pasado, se van primero las líneas de poco valor y luego lo que llegó a su plazo; nunca por debajo de lo que ocupa |
 | `actions.retention_days` | 7–3650 | 90 | días que guarda el registro de acciones por cuenta; Arx lo recuerda cada 8 días y pregunta antes de borrar (5.1.4) |
 | `accounts.require_key` | true / false | false (true en una instalación nueva) | lo crítico pide a todas las cuentas la firma de una llave; una cuenta sin llave no hace nada crítico hasta que da de alta una (7.12) |
-| `ai.anonymize` | true / false | false | los nombres de cuenta, el del servidor, las IP internas y las direcciones desde las que entran las personas van al modelo como marcadores; esas direcciones tampoco salen en los canales ni en la consola web |
+| `ai.anonymize` | true / false | false | los nombres de cuenta, el del servidor, las IP internas y las direcciones y redes desde las que entran las personas, por cualquier servicio, van al modelo como marcadores; esas direcciones tampoco salen en los canales ni en la consola web |
 | `ai.critical_reserve` | 0–0.9 | 0.2 | parte de cada tope diario que solo pueden usar los incidentes críticos |
 | `ai.daily_calls` | 10–1000000 | 400 | el mismo tope duro en consultas al modelo al día |
 | `ai.daily_tokens` | 10000–1000000000000 | 2000000 | el mismo tope duro en tokens al día (todos los modelos, también los que no tienen precio) |

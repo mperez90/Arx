@@ -2831,7 +2831,12 @@ def login_session(user: str, origin: str) -> dict | None:
     return {"auid": auid, "ses": ses}
 
 
-def accepted_logins(since: str = "-30d") -> set[str]:
+def journald() -> bool:
+    """¿Hay journal al que preguntar en este servidor?"""
+    return bool(runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET))
+
+
+def accepted_logins(since: str = "-30d", strict: bool = False) -> set[str]:
     """`cuenta@origen` de los accesos aceptados. Lo usa el aprendizaje: si solo aprendiera de `who`, cada `ssh -T`,
     `scp` o Ansible legítimo saldría como acceso nuevo.
 
@@ -2839,11 +2844,14 @@ def accepted_logins(since: str = "-30d") -> set[str]:
     llegue, y un `logger -t sshd` de cualquier usuario metería un «Accepted … for root from <su IP>» que la base
     sellaría como conocido, y los accesos reales desde ahí no avisarían (HZ#M4-1 de Q). Sin journald, o si no
     contesta, no se aprende de ningún fichero: un `ssh -T` o un `scp` saldrá una vez como
-    acceso nuevo y se acepta con `arx accept`. Avisar de un acceso falso es ruido; sellarlo, un punto ciego."""
-    if not (runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET)):
+    acceso nuevo y se acepta con `arx accept`. Avisar de un acceso falso es ruido; sellarlo, un punto ciego.
+    Con `strict`, un journal que no contesta lanza OSError: no es lo mismo que no haber entrado nadie."""
+    if not journald():
         return set()
     text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", since, *_SSHD_COMM], timeout=30)
     if text is None:
+        if strict:
+            raise OSError("journalctl did not answer")
         return set()
     return {f"{m.group(1)}@{m.group(2)}" for line in _sshd_entries(text) if (m := AUTH_OK_RE.match(line))}
 

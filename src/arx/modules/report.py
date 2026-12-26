@@ -32,7 +32,7 @@ import stat
 import sys
 import time
 
-from arx import __version__, config
+from arx import __version__, config, kinds
 from arx.i18n import N_, tr
 from arx.redact import printable
 from arx.textio import textlines
@@ -84,6 +84,7 @@ GUARD_KINDS = {
     "ports": frozenset({"listen_ports"}),
 }
 GUARD_DAYS = 7
+NETWORK_KINDS = kinds.tagged("network")   # lo que un programa hace en la red: aquí también lo medio
 EVIDENCE_KEYS = ("local", "package", "module", "files", "port", "proto", "via", "prog_id", "pids", "comm", "func",
                  "line", "taint", "letters", "dir", "names", "pattern", "unit", "image", "container")
 ACCOUNT_KINDS = frozenset({"uid0_account", "account_new_powerful", "account_new",   # lo que el guardián dice de la
@@ -153,6 +154,13 @@ class _Owners:
         except (OSError, ValueError, TypeError):
             return None
         return None
+
+    def of_cgroup(self, path: str) -> str | None:
+        """La cuenta del primer proceso de ese grupo de control: un servicio que no la dice en su aviso."""
+        from arx.modules import profile
+        path = path.strip("/")
+        pids = [] if ".." in path.split("/") else profile._cgroup_pids(path)
+        return self.of_pid(pids[0]) if pids else None
 
     def of_path(self, path) -> str | None:
         try:
@@ -262,22 +270,83 @@ def _incidents(days: int = GUARD_DAYS, now: float | None = None) -> list[dict]:
     return out
 
 
-def from_guard(owners: _Owners, now: float | None = None, incidents: list[dict] | None = None) -> list[dict]:
+def _settled(fps: set[str], base: dict | None) -> set[str]:
+    """De esos hallazgos, los que ya no están o alguien dio por buenos (`arx accept`)."""
+    from arx.modules import response
+    stored = response.load_findings() if fps else {}
+    sets = (base or {}).get("sets") or {}
+    out = set()
+    for fp in fps:
+        e = stored.get(fp)
+        if not isinstance(e, dict):
+            continue
+        known, item = sets.get(e.get("set")) or {}, str(e.get("item") or "")
+        if e.get("gone_at") or item and (item in known or all(i in known for i in item.split(" + "))):
+            out.add(fp)
+    return out
+
+
+_WHO_RE = re.compile(r"(?:session|cron|uid|user-unit):([^/]+)")
+
+
+def _net_owner(target: dict, owners: _Owners) -> str | None:
+    """La cuenta con la que corre el programa de un aviso de red. Un contenedor tiene sus propias cuentas: no es ninguna
+    del servidor. De un servicio, la suya: la del aviso o la de su proceso. None: no se sabe."""
+    who = str(target.get("principal") or "")
+    if who.startswith(("image:", "container:", "pod:")) or target.get("container") or target.get("principals"):
+        return None
+    if m := _WHO_RE.match(who):
+        return owners.of_uid(m[1]) or m[1]
+    user = target.get("user")
+    if isinstance(user, str) and user:
+        return owners.of_uid(user) or user
+    if target.get("uid") not in (None, ""):
+        return owners.of_uid(target["uid"])
+    unit = who[5:] if who.startswith("unit:") else target.get("unit")
+    if target.get("pid"):
+        try:
+            same = target.get("exe") in (None, os.readlink(f"/proc/{int(target['pid'])}/exe").removesuffix(" (deleted)"))
+        except (OSError, ValueError, TypeError):
+            return None
+        return owners.of_pid(target["pid"]) if same else None   # ese número ya es de otro programa
+    path = target.get("cgroup") or (f"system.slice/{unit}" if isinstance(unit, str) and unit else None)
+    return owners.of_cgroup(path) if isinstance(path, str) else None
+
+
+def network_of(items: list[dict], out: dict) -> dict:
+    """{cuenta: [(tipo, qué)]} de los avisos de red del guardián: suben el nivel de la cuenta (users._network_paths)."""
+    for it in items:
+        if it.get("source") == "guard" and it.get("source_kind") in NETWORK_KINDS:
+            for a in it.get("accounts") or []:
+                out.setdefault(a, []).append((it["source_kind"], it["title"]))
+    return out
+
+
+def from_guard(owners: _Owners, now: float | None = None, incidents: list[dict] | None = None,
+               base: dict | None = None) -> list[dict]:
     """Lo grave (alto o crítico) que el guardián registró en los últimos días, una vez por hallazgo (su último
-    estado), en su sección."""
+    estado), en su sección. De lo que un programa hace en la red, también lo medio que nadie dio por bueno, con la
+    cuenta de la que es."""
     latest: dict[str, dict] = {}
     for e in incidents if incidents is not None else _incidents(now=now):
-        if e.get("sev") not in ("crit", "high"):
-            continue
         kind = e.get("finding_kind")
-        if not any(kind in ks for ks in GUARD_KINDS.values()):
+        if e.get("sev") not in (("crit", "high", "med") if kind in NETWORK_KINDS else ("crit", "high")):
+            continue
+        if kind not in NETWORK_KINDS and not any(kind in ks for ks in GUARD_KINDS.values()):
             continue
         latest[str(e.get("fp") or e.get("detail"))] = e
+    settled = _settled({fp for fp, e in latest.items() if e.get("finding_kind") in NETWORK_KINDS}, base)
     items = []
     for fp, e in latest.items():
-        sec = next(s for s, ks in GUARD_KINDS.items() if e.get("finding_kind") in ks)
+        if fp in settled:
+            continue
+        kind = e.get("finding_kind")
+        sec = next((s for s, ks in GUARD_KINDS.items() if kind in ks), "intrusions")
         target = e.get("target") if isinstance(e.get("target"), dict) else {}
         ev, who = _evidence(target, owners)
+        if kind in NETWORK_KINDS:   # de quién es el programa; sin cuenta conocida, se dice
+            owner = _net_owner(target, owners)
+            ev["account"], who = owner or tr("no known account"), [owner] if owner and owner != "root" else []
         ev["date"] = _iso(e.get("_t"))
         ev["arx"] = _first_line(e.get("status"))
         cert = "medium" if target.get("heuristic") else None
@@ -566,7 +635,7 @@ def build(moment: str = "request", ai: bool = False, cfg: dict | None = None, no
     owners = _Owners(accounts_raw)
     found = triage.run_checks() if triage_found is None else triage_found
     items, notes = from_triage(found, owners)
-    items = without_repeats(items, from_guard(owners, now))
+    items = without_repeats(items, from_guard(owners, now, base=base))
     loose, n = _guarded(lambda: unpackaged(owners), ([], ["!" + tr("the check could not run")]))
     items += loose
     for t in n:
@@ -582,7 +651,7 @@ def build(moment: str = "request", ai: bool = False, cfg: dict | None = None, no
             for a in it["accounts"]:
                 related.setdefault(a, []).append(it["title"])
     # lo que lo sellado aún no juzgó (el informe tras instalar), juzgado al momento contra el repositorio firmado
-    ctx = users.context(now=now, related=related, base=base, verify_now=users.verify_claim_now)
+    ctx = users.context(now=now, related=related, network=network_of(items, {}), base=base, verify_now=users.verify_claim_now)
     accounts = users.inventory(ctx)
     acc_summary, acc_items = accounts_part(accounts, items)
     items += acc_items + unchecked_items(ctx)

@@ -36,7 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "src")
 sys.path[:0] = [SRC, HERE]
 
-from arx.modules import fanfd, gate, peerid, privcontent, privwatch, statsig  # noqa: E402
+from arx.modules import execfanwatch, fanfd, gate, peerid, privcontent, privwatch, statsig  # noqa: E402
 
 USER = "arxlimk"
 PAGE = 4096
@@ -177,6 +177,63 @@ class TheNoticesOfAnExec(unittest.TestCase):
             finally:
                 ended(p)
                 p.stdout.close()
+
+    def test_read_late_it_is_the_same_reason(self):
+        """Varios exec seguidos en un mismo proceso, y el lector siempre por detrás: `sh -c "exec sudo …"`, y un programa
+        que pone la orden en su lugar, como doas."""
+        gives = self.program(os.path.realpath(sys.executable), 0o4755)
+        places = self.program(shutil.which("env"), 0o4755)
+        ready = "import time; print('ya', flush=True); time.sleep(60)"
+        chains = {"uno detrás de otro": (gives, f'exec {gives} -I -S -c "{ready}"'),
+                  "la orden en su lugar": (places, f'exec {places} {sys.executable} -I -S -c "{ready}"')}
+        for late in (0.0, 0.004, 0.02, 0.1):
+            privwatch.reset()
+            privcontent.reset()
+            self.assertIn(execfanwatch.start("/"), ("full", "partial"))
+            privwatch.start()
+            privwatch.set_known(suid=[gives, places])
+            privwatch.set_admins({0}, nonadmins={self.uid})
+            stop = threading.Event()
+            with contextlib.closing(privwatch._subscribe()) as sock:
+                class Behind:
+                    """El mismo conector, que no entrega nada hasta que tiene esos segundos."""
+                    def recv(self, size):
+                        data = sock.recv(size)
+                        for *_what, ts in privwatch.parse(data)[-1:]:
+                            time.sleep(max(0.0, ts / 1e9 + late - time.monotonic()))
+                        return data
+
+                    def __getattr__(self, name):
+                        return getattr(sock, name)
+                t = threading.Thread(target=privwatch._read_loop, args=(Behind(), False, stop.is_set), daemon=True)
+                t.start()
+                try:
+                    for how, (path, order) in chains.items():
+                        for _ in range(6):
+                            with self.subTest(how, late=late):
+                                self.one_of(path, order)
+                finally:
+                    stop.set()
+                    subprocess.run(["/bin/sh", "-c", ":"])
+                    t.join(30)
+                    execfanwatch.stop()
+                    privwatch.reset()
+                    privcontent.reset()
+
+    def one_of(self, path, order):
+        p = as_user(["/bin/sh", "-c", order], stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(p.stdout.readline(), b"ya\n")
+            why, end = None, time.monotonic() + 20
+            while why is None and time.monotonic() < end:
+                time.sleep(0.02)
+                why = privwatch.justification(p.pid)
+            self.assertIsNotNone(why)
+            self.assertEqual((why["why"], why["exe"], why["uid"]), ("learned", path, self.uid))
+            self.assertEqual([f for f in privwatch.take() if (f.get("target") or {}).get("pid") == p.pid], [])
+        finally:
+            ended(p)
+            p.stdout.close()
 
     def test_the_cgroup_of_this_session(self):
         """De ahí sale quién administra: con cgroup2 solo y con el árbol híbrido, la de una sesión es la misma."""

@@ -21,9 +21,9 @@ import test_0112_vtrees as vt  # noqa: E402
 
 from arx.modules import bpflsm  # noqa: E402
 
-PROTECT, DENIED, ZONES, ZROOTS, ZSUB, ZDEEP, BY = 40, 41, 42, 44, 45, 46, 47
-vt.KEY.update({PROTECT: 8, DENIED: 8, ZONES: 4, ZROOTS: 16, ZSUB: 16, ZDEEP: 8, BY: 16})
-vt.VALUE.update({PROTECT: 4, DENIED: 16, ZONES: 4, ZROOTS: 8, ZSUB: 8, ZDEEP: 16, BY: 24})
+PROTECT, DENIED, ZONES, ZROOTS, ZDEEP, BY = 40, 41, 42, 44, 46, 47
+vt.KEY.update({PROTECT: 8, DENIED: 8, ZONES: 4, ZROOTS: 16, ZDEEP: 8, BY: 16})
+vt.VALUE.update({PROTECT: 4, DENIED: 16, ZONES: 4, ZROOTS: 8, ZDEEP: 16, BY: 24})
 OFF = {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "i_uid": 4, "s_magic": 96, "s_dev": 16, "hook": 1,
        "walk": {"f_path": 16, "path_dentry": 8, "d_parent": 24, "d_inode": 48}, "btrfs": None}
 BTRFS = {"btrfs_vfs_inode": 64, "btrfs_root": 8, "btrfs_anon_dev": 16}
@@ -34,7 +34,7 @@ UNIT = 77
 class Disk:
     """Un sistema de ficheros de directorios en memoria y el programa del gate, para ejecutar desde cualquier sitio."""
 
-    def __init__(self, off=OFF, walk=True, zsub=True, dev=DEV, magic=0xEF53, loop=bpflsm.ZONE_LOOP_DEPTH):
+    def __init__(self, off=OFF, walk=True, dev=DEV, magic=0xEF53, loop=bpflsm.ZONE_LOOP_DEPTH):
         self.vm = vt.VM()
         self.vm.cgs = {bpflsm.UNIT_LEVELS[0]: UNIT}
         self.off = off
@@ -45,8 +45,8 @@ class Disk:
         self.root = self.dir(None)
         self.vm.update(PROTECT, struct.pack("<Q", UNIT), struct.pack("<I", 1))
         self.vm.maps.setdefault(ZDEEP, {})
-        self.code = bpflsm.program(off, PROTECT, DENIED, ZONES, None, ZROOTS if walk else None,
-                                   ZSUB if walk and zsub else None, ZDEEP if walk else None, loop=loop, by_fd=BY)
+        self.code = bpflsm.program(off, PROTECT, DENIED, ZONES, None, ZROOTS if walk else None, ZDEEP if walk else None,
+                                   loop=loop, by_fd=BY)
 
     def dir(self, parent, ino=None, sub=None):
         vm, w = self.vm, self.off["walk"]
@@ -72,7 +72,7 @@ class Disk:
 
     def zone_root(self, d, sub=0):
         ino = self.vm.get(self.vm.get(d + self.off["walk"]["d_inode"], 8) + self.off["i_ino"], 8)
-        self.vm.update(ZROOTS, struct.pack("<QQ", ino, DEV), struct.pack("<II", 1, sub))
+        self.vm.update(ZROOTS, struct.pack("<QQ", ino, DEV | sub << 32), struct.pack("<Q", 1))
         self.vm.update(ZONES, struct.pack("<I", DEV), struct.pack("<I", bpflsm.ZONE_ROOTS))
         return ino
 
@@ -179,39 +179,42 @@ class Walk(unittest.TestCase):
 class Btrfs(unittest.TestCase):
     OFFB = {**OFF, "btrfs": BTRFS}
 
-    def test_the_root_counts_only_in_its_subvolume(self):
-        disk = Disk(self.OFFB)
-        tmp = disk.dir(disk.root, ino=256, sub=41)                 # /tmp, un subvolumen (openSUSE)
-        disk.zone_root(tmp, sub=41)
-        self.assertEqual(disk.run(disk.dir(tmp, sub=41)), -bpflsm.EPERM)
-        opt = disk.dir(disk.root, ino=256, sub=42)                 # /opt, otro: el mismo inodo 256
-        self.assertEqual(disk.run(disk.dir(opt, sub=42)), 0)
+    def disk(self, magic=bpflsm.BTRFS_MAGIC, loop=bpflsm.ZONE_LOOP_DEPTH):
+        return Disk(self.OFFB, magic=magic, loop=loop)
 
-    def test_one_key_in_several_subvolumes(self):
-        disk = Disk(self.OFFB)
-        a = disk.dir(disk.root, ino=256, sub=41)
-        b = disk.dir(disk.root, ino=256, sub=42)
-        c = disk.dir(disk.root, ino=256, sub=43)
-        disk.vm.update(ZONES, struct.pack("<I", DEV), struct.pack("<I", bpflsm.ZONE_ROOTS))
-        disk.vm.update(ZROOTS, struct.pack("<QQ", 256, DEV), struct.pack("<II", 1, bpflsm.ZONE_MANY))
-        for sv in (41, 42):
-            disk.vm.update(ZSUB, struct.pack("<QQ", 256, DEV | sv << 32), struct.pack("<II", 1, sv))
+    def test_the_root_counts_only_in_its_subvolume(self):
+        for loop in (bpflsm.ZONE_LOOP_DEPTH, 0):
+            disk = self.disk(loop=loop)
+            tmp = disk.dir(disk.root, ino=256, sub=41)             # /tmp, un subvolumen (openSUSE)
+            disk.zone_root(tmp, sub=41)
+            self.assertEqual(disk.run(disk.dir(tmp, sub=41)), -bpflsm.EPERM)
+            opt = disk.dir(disk.root, ino=256, sub=42)             # /opt, otro: el mismo inodo 256
+            self.assertEqual(disk.run(disk.dir(opt, sub=42)), 0)
+
+    def test_one_inode_in_several_subvolumes(self):
+        disk = self.disk()
+        a, b, c = (disk.dir(disk.root, ino=256, sub=sv) for sv in (41, 42, 43))
+        disk.zone_root(a, sub=41)
+        disk.zone_root(b, sub=42)
         self.assertEqual(disk.run(disk.dir(a, sub=41)), -bpflsm.EPERM)
         self.assertEqual(disk.run(disk.dir(b, sub=42)), -bpflsm.EPERM)
         self.assertEqual(disk.run(disk.dir(c, sub=43)), 0)
-        no_sub = Disk(self.OFFB, zsub=False)                       # sin zsub: solo la de su subvolumen
-        x = no_sub.dir(no_sub.root, ino=256, sub=41)
-        no_sub.vm.update(ZONES, struct.pack("<I", DEV), struct.pack("<I", bpflsm.ZONE_ROOTS))
-        no_sub.vm.update(ZROOTS, struct.pack("<QQ", 256, DEV), struct.pack("<II", 1, bpflsm.ZONE_MANY))
-        self.assertEqual(no_sub.run(no_sub.dir(x, sub=41)), 0)
 
-    def test_after_looking_in_zsub_the_walk_goes_on_with_its_own_key(self):
-        disk = Disk(self.OFFB)
+    def test_a_subvolume_inside_the_zone(self):
+        disk = self.disk()
         tmp = disk.dir(disk.root, ino=300, sub=41)
         disk.zone_root(tmp, sub=41)
         snap = disk.dir(tmp, ino=256, sub=44)                      # un subvolumen dentro de /tmp
-        disk.vm.update(ZROOTS, struct.pack("<QQ", 256, DEV), struct.pack("<II", 1, bpflsm.ZONE_MANY))
         self.assertEqual(disk.run(disk.dir(snap, sub=44)), -bpflsm.EPERM)   # sigue subiendo hasta /tmp
+
+    def test_a_disk_that_is_not_btrfs_goes_without_subvolume(self):
+        """Donde un inodo de btrfs tendría su raíz, el de otro sistema de ficheros tiene otra cosa: no cuenta."""
+        for magic in (0xEF53, 0x58465342, 0x1_9123683E, 0):
+            disk = self.disk(magic=magic)
+            tmp = disk.dir(disk.root, sub=77)
+            disk.zone_root(tmp)
+            self.assertEqual(disk.run(disk.path(tmp, 3)), -bpflsm.EPERM, magic)
+            self.assertEqual(disk.run(disk.dir(disk.root, sub=77)), 0, magic)
 
 
 class Roots(unittest.TestCase):
@@ -220,9 +223,9 @@ class Roots(unittest.TestCase):
     def enforcer(self, btrfs=None):
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
         e.off = {**OFF, "btrfs": btrfs}
-        e.zones_fd, e.zroots_fd, e.zsub_fd = ZONES, ZROOTS, ZSUB
+        e.zones_fd, e.zroots_fd = ZONES, ZROOTS
         e.zones = set()
-        maps = {ZONES: {}, ZROOTS: {}, ZSUB: {}}
+        maps = {ZONES: {}, ZROOTS: {}}
         patches = [mock.patch.object(bpflsm, "map_update", side_effect=lambda fd, k, v: maps[fd].__setitem__(k, v)),
                    mock.patch.object(bpflsm, "map_delete", side_effect=lambda fd, k: maps[fd].pop(k, None)),
                    mock.patch.object(bpflsm, "map_items", side_effect=lambda fd, ks, vs, limit=0: dict(maps[fd])),
@@ -257,15 +260,15 @@ class Roots(unittest.TestCase):
         self.assertEqual(maps[ZROOTS], {})
         e2, maps2 = self.enforcer(btrfs=BTRFS)
         self.assertEqual(e2.set_roots({"/tmp": (21, DEV, 41)}), {})
-        (v,) = maps2[ZROOTS].values()
-        self.assertEqual(struct.unpack("<II", v), (1, 41))
+        self.assertEqual([struct.unpack("<QII", k) for k in maps2[ZROOTS]], [(21, DEV, 41)])
+        self.assertEqual(list(maps2[ZONES]), [struct.pack("<I", DEV)])       # el disco, sin el subvolumen
 
-    def test_roots_of_several_subvolumes_with_one_key(self):
+    def test_the_same_inode_in_several_subvolumes_is_several_roots(self):
         e, maps = self.enforcer(btrfs=BTRFS)
         e.set_roots({"/tmp": (256, DEV, 41), "/var/tmp": (256, DEV, 42)})
-        (k, v), = maps[ZROOTS].items()
-        self.assertEqual(struct.unpack("<II", v), (1, bpflsm.ZONE_MANY))
-        self.assertEqual({struct.unpack("<QQ", x)[1] >> 32 for x in maps[ZSUB]}, {41, 42})
+        self.assertEqual({struct.unpack("<QII", k) for k in maps[ZROOTS]}, {(256, DEV, 41), (256, DEV, 42)})
+        e.set_roots({"/var/tmp": (256, DEV, 42)})
+        self.assertEqual({struct.unpack("<QII", k) for k in maps[ZROOTS]}, {(256, DEV, 42)})
 
     def test_the_key_of_an_open_folder(self):
         with tempfile.TemporaryDirectory() as a:
@@ -276,11 +279,16 @@ class Roots(unittest.TestCase):
                 with mock.patch.object(bpflsm, "kernel_dev_of", return_value=DEV), \
                         mock.patch("arx.modules.fusefence.mount_of_fd", lambda f, pid=None: {"fstype": fstype}):
                     self.assertEqual(bpflsm.root_key(fd), (st.st_ino, DEV, sub), fstype)
+            with mock.patch("arx.modules.fusefence.mount_of_fd", lambda f, pid=None: None):
+                key = bpflsm.root_key(fd)                      # sin saber en qué montaje está, no va al núcleo
+                self.assertEqual((key[0], key[2]), (st.st_ino, None))
+                e, maps = self.enforcer(btrfs=BTRFS)
+                self.assertEqual((e.set_roots({a: key}), maps[ZROOTS]), ({a: "mount"}, {}))
 
     def test_the_loop_first_and_unrolled_if_the_verifier_refuses_it(self):
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
         e.off, e.protect_fd, e.denied_fd, e.zones_fd, e.hb_fd = OFF, PROTECT, DENIED, ZONES, -1
-        e.zroots_fd, e.zsub_fd, e.zdeep_fd, e.by_fd = ZROOTS, ZSUB, ZDEEP, BY
+        e.zroots_fd, e.zdeep_fd, e.by_fd = ZROOTS, ZDEEP, BY
         sizes, by = [], []
 
         def load(code, hook):
@@ -289,7 +297,7 @@ class Roots(unittest.TestCase):
             if len(sizes) <= refused:
                 raise bpflsm.BpfError(7, "back-edge")
             return 5, ""
-        loops = bpflsm.zone_depths(OFF, ZSUB)
+        loops = bpflsm.zone_depths(OFF)
         for refused, mode, depth in ((0, "loop", 1024), (1, "loop", 512), (len(loops), "unrolled", bpflsm.ZONE_DEPTH)):
             sizes.clear()
             with mock.patch.object(bpflsm, "prog_load", side_effect=load):
@@ -303,24 +311,29 @@ class Roots(unittest.TestCase):
         self.assertEqual(set(by), {True})
 
     def test_the_loop_asked_for_is_one_the_verifier_can_follow_whole(self):
-        """El verificador guarda un salto por decidir por cada condición de cada nivel del bucle, 8192 como mucho."""
-        for off, zsub, deepest in ((OFF, ZSUB, 1024), ({**OFF, "btrfs": BTRFS}, None, 512), ({**OFF, "btrfs": BTRFS}, ZSUB, 512)):
-            got = bpflsm.zone_depths(off, zsub)
-            self.assertEqual((got[0], got[-1]), (deepest, bpflsm.ZONE_LOOP_LEAST))
-            whole, less = (bpflsm.program(off, PROTECT, DENIED, ZONES, None, ZROOTS, zsub, ZDEEP, loop=n) for n in (4, 0))
-            body = bpflsm._zone_walk(off, ZROOTS, zsub, ZDEEP, loop=4)
-            first, last = body.index("zw_loop"), next(i for i, x in enumerate(body) if isinstance(x, tuple) and x[0] == "jgt_imm")
-            each = sum(1 for x in body[first:last] if isinstance(x, tuple) and x[0] != "ja")
-            self.assertLess(deepest * each, bpflsm.JMP_SEQ)
+        """El verificador guarda un salto por decidir por cada condición de cada nivel del bucle, 8192 como mucho. Y cada
+        salto de un nivel acaba la subida: el que siguiera subiendo por su lado le haría recorrer el resto otra vez."""
+        for off in (OFF, {**OFF, "btrfs": BTRFS}):
+            got = bpflsm.zone_depths(off)
+            self.assertEqual((got[0], got[-1]), (bpflsm.ZONE_LOOP_DEPTH, bpflsm.ZONE_LOOP_LEAST))
+            whole, less = (bpflsm.program(off, PROTECT, DENIED, ZONES, None, ZROOTS, ZDEEP, loop=n) for n in (4, 0))
             self.assertLess(len(whole), len(less))
+            body = bpflsm._zone_walk(off, ZROOTS, ZDEEP, loop=4)
+            body = body[body.index("zw_loop") + 1:body.index("zw_deep")]
+            self.assertEqual([x for x in body if isinstance(x, str)], [])          # nadie salta a mitad de un nivel
+            jumps = [(x[0], x[-1]) for x in body if isinstance(x, tuple)]
+            self.assertEqual([x for x in jumps if x[1] == "zw_loop"], [("ja", "zw_loop")])
+            self.assertEqual({x[1] for x in jumps}, {"zw_loop", "zw_deep", "zone", "allow"})
+            self.assertLess(got[0] * (len(jumps) - 2), bpflsm.JMP_SEQ - 64)        # (sin el tope, que ya se sabe, ni la vuelta)
+            flat = bpflsm._zone_walk(off, ZROOTS, ZDEEP, loop=0)
+            self.assertEqual({x[-1] for x in flat[:flat.index("zw_deep")] if isinstance(x, tuple)}, {"zone", "allow"})
 
-    def test_on_btrfs_past_its_loop_it_is_inside_and_said(self):
-        off = {**OFF, "btrfs": BTRFS}
-        disk = Disk(off, loop=bpflsm.zone_depths(off, ZSUB)[0])
+    def test_on_btrfs_as_deep_as_on_any_other(self):
+        disk = Disk({**OFF, "btrfs": BTRFS}, magic=bpflsm.BTRFS_MAGIC)
         disk.zone_root(disk.dir(disk.root))
-        self.assertEqual(disk.run(disk.path(disk.root, 500)), 0)
+        self.assertEqual(disk.run(disk.path(disk.root, 1000)), 0)
         self.assertEqual(disk.vm.maps[ZDEEP], {})
-        self.assertEqual(disk.run(disk.path(disk.root, 520)), -bpflsm.EPERM)
+        self.assertEqual(disk.run(disk.path(disk.root, 1030)), -bpflsm.EPERM)
         self.assertEqual(len(disk.vm.maps[ZDEEP]), 1)
 
     def test_without_the_walk_nothing_goes_to_the_kernel(self):

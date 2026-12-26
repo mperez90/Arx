@@ -1274,9 +1274,11 @@ def _doc_ask(s: dict, cfg: dict) -> dict | None:
     eng = engine.Engine(cfg)
     if not eng.providers_in_order():
         return None
-    observed = [{"dest": k, "connections": d.get("n", 0)} for k, d in sorted(s["dest"].items())][:40]
-    data = json.dumps({"service": s["unit"], "package": s["package"], "observed": observed}, ensure_ascii=False)
-    docs = _package_docs(s["package"])
+    anon = guard._anonymizer(cfg)   # 0.1.3: a destination can be where a person logs in from, or this very network
+    said = {anon.text(k): k for k in sorted(s["dest"])}
+    observed = [{"dest": t, "connections": s["dest"][k].get("n", 0)} for t, k in said.items()][:40]
+    data = json.dumps({"service": anon.text(s["unit"]), "package": s["package"], "observed": observed}, ensure_ascii=False)
+    docs = anon.text(_package_docs(s["package"]))
     # que nadie cierre un bloque desde dentro, después del filtro de secretos (0.1.2, S-N1)
     fence = redact.nonce()   # 0.1.2 (ia, verificación final): el sufijo aleatorio que citan las instrucciones
     content = (redact.untrusted("telemetry", data, fence) + "\n" + redact.untrusted("package-docs", docs, fence)
@@ -1287,7 +1289,7 @@ def _doc_ask(s: dict, cfg: dict) -> dict | None:
                          system=redact.fenced(guard.SYSTEM_PROMPT, fence, ("telemetry", "package-docs")))
     except engine.ProviderError:
         return None
-    return parse_doccheck(ans, set(s["dest"]))
+    return {said[t]: (v, anon.restore(why)) for t, (v, why) in parse_doccheck(ans, set(said)).items()}
 
 
 def _doc_apply(path: str, s: dict, verdicts: dict) -> list[dict]:

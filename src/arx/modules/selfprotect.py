@@ -4208,7 +4208,7 @@ TOTP_FILE = "gate-totp.json"
 def kguard_degraded(kc) -> dict:
     """Revisión de kshieldfix (S2, T1): los ganchos que cargaron en una variante menor porque el verificador rechazó la
     completa, como los apunta KernelCover al reintentar ({gancho: motivo}). No se deduce de `why`: setgroups vigilado
-    por fentry (núcleos sin task_fix_setgroups) o la excepción de runc sin resumen son lo que da ese núcleo."""
+    por fentry (núcleos sin task_fix_setgroups) o memexec sin el resumen de ficheros son lo que da ese núcleo."""
     if kc is None:
         return {}
     loaded = getattr(kc, "loaded", {}) or {}
@@ -8748,6 +8748,8 @@ class Keeper:
                 if now - self._kc_at.get("sync", -1e9) >= 2.0:
                     self._kc_at["sync"] = now
                     self._sync_kcover()
+                    if self.kc is not None:
+                        self.kc.keep_answering()
                     if self.kc is not None and self.kc.retry_pin_guard():
                         self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
                 at, maps, kc = self._kc_at, self.maps, self.kc

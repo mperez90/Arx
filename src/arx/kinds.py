@@ -450,6 +450,15 @@ _TAGS = {
         "account_level_changed", "account_new", "executables", "listen_ports", "processes", "protected_modified",
         "services", "unexpected_exec"
     }),
+    # 0.1.3: someone got in, by any service: where from is a person's address (ai.privacy.note_finding)
+    "login": frozenset({
+        "credential_guessed", "login_known", "login_users", "service_login_new"
+    }),
+    # 0.1.3: what a program does on the network: the report says whose it is (report._net_owner)
+    "network": frozenset({
+        "beacon", "box_address", "c2_command", "dns_over_https", "dns_tunnel", "egress_lasting", "egress_profile",
+        "egress_volume", "exfiltration", "imds_access", "net_tunnel", "outbound_sweep", "raw_socket", "ssh_lateral"
+    }),
 }
 
 # tipos que se forman en ejecución (los conjuntos de la base, los eventos de la autoprotección, los de los grupos del
