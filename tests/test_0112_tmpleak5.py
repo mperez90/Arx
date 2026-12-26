@@ -449,7 +449,11 @@ class TheEpisodeMap(unittest.TestCase):
                 mock.patch.object(bpflsm, "BTF", lambda data: None), \
                 mock.patch.object(bpflsm, "kernel_dev", lambda d: d), \
                 mock.patch("builtins.open", mock.mock_open(read_data=b"")):
-            g = bpflsm.SecretGuard.create((1, 2), root=tmp)
+            g = bpflsm.SecretGuard.create((1, 2), root=tmp, name="arx-sec-77")
+            other = bpflsm.SecretGuard.create((1, 2), root=tmp)
+        self.assertEqual(g.path, os.path.join(tmp, "arx-sec-77"))    # el nombre que el gate anotó antes de crearlo
+        self.assertRegex(os.path.basename(other.path), r"\A" + bpflsm.PIN_PREFIX + r"\d+\Z")
+        self.assertEqual(sorted(bpflsm.secret_sets(tmp)), sorted((g.path, other.path)))
         self.assertIn((b"arx_sec_epis", bpflsm.BPF_F_RDONLY_PROG), made)
         self.assertIn("episode", pinned)
         ep = g.fds["episode"]
