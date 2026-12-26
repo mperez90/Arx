@@ -24,7 +24,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import vitals
+from arx.modules import procnames, vitals
 from arx.textio import textlines
 
 UNIT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"   # donde busca systemd un nombre sin ruta
@@ -62,8 +62,8 @@ PROTECTORS = frozenset({
     "crowdsec", "unattended-upgrades", "dnf-automatic", "rsyslog", "selinux-policy", "selinux-policy-targeted"})
 # Los programas que el propio gestor de paquetes pone en marcha
 MANAGERS = frozenset(d + t for d in ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/") for t in (
-    "apt", "apt-get", "aptitude", "dpkg", "dpkg-deb", "dpkg-split", "dpkg-trigger", "dpkg-preconfigure", "rpm", "dnf",
-    "dnf5", "dnf-3", "microdnf", "yum")) | {
+    "apt", "apt-get", "aptitude", "dpkg", "dpkg-deb", "dpkg-split", "dpkg-trigger", "dpkg-preconfigure", "rpm",
+    *procnames.RPM_FRONTENDS)) | {
     "/usr/lib/apt/methods/" + t for t in ("http", "https", "gpgv", "file", "store")}
 _state: dict = {"data": None}
 

@@ -446,8 +446,13 @@ def _subscribe():
 def _read_loop(sock, enforce, stop=lambda: False) -> None:
     import errno
 
-    from arx.modules import cnsilence
-    ear = cnsilence.Ear("credentials", _ask, _subscribe, lambda since: lost(enforce))
+    from arx.modules import cnsilence, procring
+
+    def silent(_since) -> None:
+        procring.lost()
+        lost(enforce)
+
+    ear = cnsilence.Ear("credentials", _ask, _subscribe, silent)
     fails, wait = 0, None
     while not stop():
         # con un exec a medias se despierta también sin avisos; tras una pérdida, no espera: hasta vaciar la cola el núcleo no
@@ -480,6 +485,7 @@ def _read_loop(sock, enforce, stop=lambda: False) -> None:
             if e.errno == errno.ENOBUFS:
                 ear.heard()
                 _state["behind"] = True
+                procring.lost()   # lo perdido pudo ser una salida
                 lost(enforce)
                 continue
             fails += 1   # la conexión falla: con pausa, y a la tercera otra nueva
@@ -491,9 +497,11 @@ def _read_loop(sock, enforce, stop=lambda: False) -> None:
                     continue
                 sock.close()
                 sock, wait = new, None
+                procring.lost()
                 lost(enforce)
             continue
         feed(data, enforce)
+        procring.feed(data)   # de qué script de paquete nace cada proceso
 
 
 def start_reader(enforce) -> bool:
