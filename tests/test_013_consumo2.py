@@ -11,13 +11,15 @@ import mmap  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import config  # noqa: E402
-from arx.modules import actionlog, events, pkgstory, pkgtx, statsig, sweepwatch, users  # noqa: E402
+from arx import cgroupfs, config  # noqa: E402
+from arx.modules import actionlog, events, pkgstory, pkgtx, statsig, sweepwatch, users, vitals  # noqa: E402
+from arx.modules.response import blocking  # noqa: E402
 
 LINUX = sys.platform.startswith("linux") and events._libc() is not None and bool(config.mount_table())
 
@@ -482,6 +484,129 @@ class TheStateOfTheActions(Tmp):
         for now, sha, want in ((10.0, "1", 10.0), (20.0, "1", 10.0), (30.0, "2", 30.0)):
             actionlog._from_files(st, now, [], now_files={"/etc/x": {**s, "sha": sha}}, own={})
             self.assertEqual((st["files"]["/etc/x"]["sha"], st["files"]["/etc/x"]["t"]), (sha, want))
+
+
+class TheDeadlinesFollowTheClock(Tmp):
+    """Llevar los plazos guardados a la hora de ahora: se leen otra vez solo si algo de lo que decide cambió."""
+
+    def setUp(self):
+        super().setUp()
+        env = {"ARX_CONFIG_DIR": self.d + "/c", "ARX_STATE_DIR": self.d + "/s", "ARX_RUN_DIR": self.d + "/r"}
+        for path in env.values():
+            os.makedirs(path)
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        self.epoch, self.observed, self.wall, self.trust, self.mono = "b", 1000.0, 1.7e9, True, 5000.0
+        self.patch(statsig, "_clock", lambda: time.time_ns() + 60 * 10 ** 9)
+        self.patch(blocking.obstime, "observe", lambda w=None: {})
+        self.patch(blocking.obstime, "now", lambda: (self.epoch, self.observed))
+        self.patch(blocking.obstime, "trustworthy_wall", lambda w=None: self.trust)
+        self.patch(blocking, "time", mock.Mock(monotonic=lambda: self.mono))
+        blocking._reanchored.clear()
+        self.addCleanup(blocking._reanchored.clear)
+        self.read = []
+        for name in ("blocks", "strikes", "findings"):
+            self.patch(blocking, "_reanchor_" + name, lambda n, w, t, name=name: self.read.append(name))
+        self.patch(blocking, "_reanchor_actions", lambda budget, n, w, t: self.read.append("actions"))
+
+    def turn(self, seconds=30.0, jump=0.0):
+        self.observed += seconds
+        self.mono += seconds
+        self.wall += seconds + jump
+        self.read.clear()
+        blocking.note_clock(self.wall)
+        return sorted(set(self.read))
+
+    ALL = ["actions", "blocks", "findings", "strikes"]
+
+    def test_nothing_is_read_while_nothing_changes(self):
+        self.assertEqual(self.turn(), self.ALL)
+        with mock.patch.object(blocking.config, "locked", side_effect=AssertionError):
+            for _ in range(8):
+                self.assertEqual(self.turn(), [])
+
+    def test_a_jump_of_the_clock_reads_them_all(self):
+        self.turn()
+        self.assertEqual(self.turn(jump=3600), self.ALL)
+        self.assertEqual(self.turn(jump=-3600), self.ALL)
+        self.assertEqual(self.turn(), [])
+
+    def test_a_clock_that_moves_little_by_little_too(self):
+        self.turn()
+        said = [bool(self.turn(jump=0.2)) for _ in range(6)]
+        self.assertEqual(said, [False, False, True, False, False, True])
+
+    def test_a_clock_that_becomes_right_and_a_new_start_of_the_machine(self):
+        self.trust = False
+        self.turn()
+        self.trust = True
+        self.assertEqual(self.turn(), self.ALL)
+        self.epoch = "c"
+        self.assertEqual(self.turn(), self.ALL)
+
+    def test_a_file_that_changed_is_read_the_next_time(self):
+        self.turn()
+        with open(blocking._blocks_path(), "w", encoding="utf-8") as f:
+            f.write("[]")
+        self.assertEqual(self.turn(), ["blocks"])
+        self.assertEqual(self.turn(), [])
+        with mock.patch.object(blocking.config, "has_overlay", lambda p: p == blocking._blocks_path()):
+            self.assertEqual(self.turn(), ["blocks"])
+
+    def test_what_changes_while_reading_is_read_again(self):
+        def writes(n, w, t):
+            self.read.append("blocks")
+            with open(blocking._blocks_path(), "a", encoding="utf-8") as f:
+                f.write(" ")
+        with mock.patch.object(blocking, "_reanchor_blocks", writes):
+            self.turn()
+        self.assertEqual(self.turn(), ["blocks"])
+
+    def test_a_file_of_a_moment_ago_or_that_cannot_be_looked_at_is_read(self):
+        with open(blocking._blocks_path(), "w", encoding="utf-8") as f:
+            f.write("[]")
+        with mock.patch.object(statsig, "_clock", lambda: os.stat(blocking._blocks_path()).st_ctime_ns):
+            self.turn()
+            self.assertEqual(self.turn(), ["blocks"])
+        with mock.patch.object(sweepwatch, "files", side_effect=PermissionError):
+            self.assertEqual(self.turn(), self.ALL)
+
+    def test_all_of_them_every_five_minutes(self):
+        self.turn()
+        self.assertEqual([bool(self.turn(60)) for _ in range(6)], [False] * 4 + [True, False])
+
+    def test_an_error_is_not_taken_for_read(self):
+        with mock.patch.object(blocking, "_reanchor_strikes", side_effect=OSError), self.assertRaises(OSError):
+            self.turn()
+        self.assertEqual(self.turn(), ["findings", "strikes"])
+
+
+class TheKubelet(Tmp):
+    def tree(self, got):
+        root = mock.Mock()
+        root.read.side_effect = got if isinstance(got, Exception) else lambda rel: got
+        self.patch(cgroupfs, "Root", lambda *a, **k: root)
+        self.patch(vitals.os, "listdir", lambda p: ["1", "77", "self"])
+        self.patch(vitals.os.path, "isdir", lambda p: True)
+        return root
+
+    def test_only_those_of_its_service(self):
+        root = self.tree(b"77\n88\n")
+        self.assertEqual(vitals._kubelet_pids("/proc"), ["77", "88"])
+        root.close.assert_called_once()
+
+    def test_none_without_the_service(self):
+        self.tree(FileNotFoundError(2, "x"))
+        self.assertEqual(vitals._kubelet_pids("/proc"), [])
+
+    def test_all_of_them_if_the_tree_cannot_be_read(self):
+        for error in (PermissionError(13, "x"), OSError(40, "x"), ValueError("x")):
+            with self.subTest(error=error):
+                self.tree(error)
+                self.assertEqual(vitals._kubelet_pids("/proc"), ["1", "77"])
+        with mock.patch("arx.cgroupfs.Root", side_effect=OSError):
+            self.assertEqual(vitals._kubelet_pids("/proc"), ["1", "77"])
 
 
 if __name__ == "__main__":

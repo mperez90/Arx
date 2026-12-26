@@ -772,7 +772,8 @@ SOFT_CALLS = {
     # 0.1.2 · estado (04-M7): reanclar los plazos del freno y de la reincidencia a su tiempo observado (los mismos
     # ficheros que ya eran soft en _note_action y _strike) y el propio tiempo observado (obstime: lo perdido se rehace
     # desde lo último guardado, a favor de plazos más largos)
-    "modules/response.py:note_clock", "obstime.py:_state", "obstime.py:observe", "obstime.py:save_now",
+    "modules/response.py:_reanchor_actions", "modules/response.py:_reanchor_strikes",
+    "obstime.py:_state", "obstime.py:observe", "obstime.py:save_now",
     # 0.1.2 · flakes5 (revisión de L2): lo visto del DNS, sus tramos vigilados y cuándo se abrió cada conexión,
     # para el reinicio de Arx (sin disco, sigue lo de memoria)
     "modules/dnstunnel.py:persist", "modules/flowwatch.py:_persist_openings",

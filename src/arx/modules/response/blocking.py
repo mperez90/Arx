@@ -331,6 +331,86 @@ def _reanchor_iso(e: dict, key: str, mkey: str, n, wall: float, trust: bool) -> 
 
 
 _clock_noted = [None]   # monotónico de la última vez que este proceso reancló
+# Reanclar solo cambia algo si la pared se movió respecto de lo observado, si pasa a ser de fiar o si el fichero es otro:
+# mientras nada de eso cambia no se vuelve a leer, y cada uno se repasa entero cada CLOCK_WHOLE_S.
+CLOCK_WHOLE_S = 300.0
+CLOCK_STEP_S = 0.5      # lo que puede moverse la pared sin releer: con ello no se llega a la tolerancia de arriba
+_reanchored: dict[str, tuple] = {}   # ruta → (monotónico del repaso, época, de fiar, pared - observado, firma)
+
+
+def _clock_moved(path, n, wall: float, trust: bool, sig) -> bool:
+    """¿Hay que volver a leer ese fichero para reanclarlo? Sin poder saberlo, sí."""
+    was, now = _reanchored.get(str(path)), time.monotonic()
+    return (was is None or sig is None or not 0 <= now - was[0] < CLOCK_WHOLE_S or was[1:3] != (n[0], trust)
+            or abs(wall - n[1] - was[3]) >= CLOCK_STEP_S or was[4] != sig or config.has_overlay(path))
+
+
+def _clock_sig(path):
+    """La firma del fichero, o None si no vale para compararlo (no se puede mirar, o cambió hace un instante)."""
+    from arx.modules import statsig, sweepwatch
+    try:
+        sig = sweepwatch.files(path)
+    except OSError:
+        return None
+    return None if statsig.racy(sig) else sig
+
+
+def _reanchor_blocks(n, w: float, trust: bool) -> None:
+    blocks = _load_blocks()
+    changed = False
+    for b in blocks if isinstance(blocks, list) else []:
+        if isinstance(b, dict):
+            changed |= _reanchor_iso(b, "expires_at", "exp_o", n, w, trust)
+            changed |= _reanchor_iso(b, "native_until", "nat_o", n, w, trust)
+    if changed:
+        _save_blocks(blocks)
+
+
+def _reanchor_actions(budget: str, n, w: float, trust: bool) -> None:
+    entries = _actions_file(budget).read([], part=budget or None) or []
+    moved = False
+    out = []
+    for e in entries if isinstance(entries, list) else []:
+        e = dict(e) if isinstance(e, dict) else {"at": e, "cls": "other", "origin": ""}
+        moved |= _reanchor_iso(e, "at", "o", n, w, trust)
+        out.append(e)
+    if moved:
+        _actions_file(budget).write(out, soft=True, part=budget or None)
+
+
+def _reanchor_strikes(n, w: float, trust: bool) -> None:
+    st = netmem.STRIKES_FILE.read({}) or {}
+    moved = False
+    for part in ("ip", "net"):
+        for v in (st.get(part) or {}).values() if isinstance(st, dict) else ():
+            if not isinstance(v, dict) or not isinstance(v.get("last"), (int, float)):
+                continue
+            implied = _implied(v.get("lo"), n, w)
+            if implied is None:
+                if trust:
+                    v["lo"] = {"e": n[0], "o": round(n[1] + (float(v["last"]) - w), 3)}
+                    moved = True
+            elif abs(implied - float(v["last"])) > REANCHOR_TOLERANCE_S:
+                v["last"] = implied
+                moved = True
+    if moved:
+        netmem.STRIKES_FILE.write(st, soft=True)
+
+
+def _reanchor_findings(n, w: float, trust: bool) -> None:
+    fst = findings_store._read_findings()
+    moved = False
+    for fp, e in list(fst.items()):
+        if not isinstance(e, dict):
+            continue
+        e2 = dict(e)
+        c = _reanchor_iso(e2, "last_seen", "seen_o", n, w, trust)
+        c |= _reanchor_iso(e2, "gone_at", "gone_o", n, w, trust)
+        if c:
+            fst[fp] = e2
+            moved = True
+    if moved:
+        findings_store._save_findings(fst)
 
 
 def note_clock(wall: float | None = None) -> float | None:
@@ -343,54 +423,18 @@ def note_clock(wall: float | None = None) -> float | None:
     if n is None:
         return None
     trust = obstime.trustworthy_wall(w)
-    with config.locked():   # revisión C: dentro del cerrojo (y además es idempotente)
-        blocks = _load_blocks()
-        changed = False
-        for b in blocks if isinstance(blocks, list) else []:
-            if isinstance(b, dict):
-                changed |= _reanchor_iso(b, "expires_at", "exp_o", n, w, trust)
-                changed |= _reanchor_iso(b, "native_until", "nat_o", n, w, trust)
-        if changed:
-            _save_blocks(blocks)
-        for budget in ("", *sorted(set(OWN_BUDGET.values()))):
-            entries = _actions_file(budget).read([], part=budget or None) or []
-            moved = False
-            out = []
-            for e in entries if isinstance(entries, list) else []:
-                e = dict(e) if isinstance(e, dict) else {"at": e, "cls": "other", "origin": ""}
-                moved |= _reanchor_iso(e, "at", "o", n, w, trust)
-                out.append(e)
-            if moved:
-                _actions_file(budget).write(out, soft=True, part=budget or None)
-        st = netmem.STRIKES_FILE.read({}) or {}
-        moved = False
-        for part in ("ip", "net"):
-            for v in (st.get(part) or {}).values() if isinstance(st, dict) else ():
-                if not isinstance(v, dict) or not isinstance(v.get("last"), (int, float)):
-                    continue
-                implied = _implied(v.get("lo"), n, w)
-                if implied is None:
-                    if trust:
-                        v["lo"] = {"e": n[0], "o": round(n[1] + (float(v["last"]) - w), 3)}
-                        moved = True
-                elif abs(implied - float(v["last"])) > REANCHOR_TOLERANCE_S:
-                    v["last"] = implied
-                    moved = True
-        if moved:
-            netmem.STRIKES_FILE.write(st, soft=True)
-        fst = findings_store._read_findings()
-        moved = False
-        for fp, e in list(fst.items()):
-            if not isinstance(e, dict):
-                continue
-            e2 = dict(e)
-            c = _reanchor_iso(e2, "last_seen", "seen_o", n, w, trust)
-            c |= _reanchor_iso(e2, "gone_at", "gone_o", n, w, trust)
-            if c:
-                fst[fp] = e2
-                moved = True
-        if moved:
-            findings_store._save_findings(fst)
+    todo = [(_blocks_path(), _reanchor_blocks)]
+    for budget in ("", *sorted(set(OWN_BUDGET.values()))):
+        todo.append((_actions_path(budget), lambda *a, budget=budget: _reanchor_actions(budget, *a)))
+    todo += [(netmem.STRIKES_FILE.path(), _reanchor_strikes), (findings_store._findings_path(), _reanchor_findings)]
+    due = [(p, fn) for p, fn in todo if _clock_moved(p, n, w, trust, _clock_sig(p))]
+    if due:
+        with config.locked():   # revisión C: dentro del cerrojo (y además es idempotente)
+            for path, fn in due:
+                sig = _clock_sig(path)     # la de antes de leerlo: si se reescribe, la vuelta siguiente lo mira otra vez
+                _reanchored.pop(str(path), None)
+                fn(n, w, trust)
+                _reanchored[str(path)] = (time.monotonic(), n[0], trust, w - n[1], sig)
     if info.get("drift"):
         _base.record({"kind": "clock_jump", "sev": "med", "seconds": round(info["drift"]),
                 "detail": tr("the system clock jumped by {s} s (NTP or a restored virtual machine): Arx moved its "
