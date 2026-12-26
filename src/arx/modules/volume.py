@@ -178,17 +178,26 @@ def _ifname(key: bytes) -> str:
     return key[:16].split(b"\0", 1)[0].decode("utf-8", "replace")
 
 
-def read_boxes(nft) -> None:
-    """Lo que mandaron los contenedores desde la lectura anterior, cada uno a su cuenta. `nft`: quien carga un texto."""
-    from arx.modules import boxnet, nftnl, sensorcap
+def sync_boxes(nft) -> list[str] | None:
+    """Pone en el conjunto las interfaces por las que entra lo de los contenedores. Cuáles son; None: las reglas no están."""
+    from arx.modules import boxnet, nftnl
     inside = nftnl.set_elements(BOX_IF)
     if not isinstance(inside, list):
-        return                        # las reglas no están
+        return None
     names, have = boxnet.look(), {_ifname(e["key"]) for e in inside}
     for verb, some in (("add", set(names) - have), ("delete", have - set(names))):
         quoted = [f'"{n}"' for n in sorted(some) if n and '"' not in n]
         if quoted:
             nft(f"{verb} element inet arx {BOX_IF} {{ {', '.join(quoted)} }}\n")
+    return names
+
+
+def read_boxes(nft) -> None:
+    """Lo que mandaron los contenedores desde la lectura anterior, cada uno a su cuenta. `nft`: quien carga un texto."""
+    from arx.modules import boxnet, nftnl, sensorcap
+    names = sync_boxes(nft)
+    if names is None:
+        return                        # las reglas no están
     if not names and not _state["boxes"]:
         _state["boxes"] = {}          # sin contenedores: lo primero que se vea será todo de ahora
         return

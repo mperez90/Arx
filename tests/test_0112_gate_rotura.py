@@ -173,7 +173,7 @@ class TheRule(Base):
         b, _ = self.opened()
         b.note_ran("system.slice/s0.service", "/tmp/x")
         b.note_ran("system.slice/s0.service", "/tmp/x")
-        with mock.patch.object(gatebreak.time, "monotonic", lambda: self.t + 1 + gatebreak.EASE_S):
+        with mock.patch.object(gatebreak.time, "monotonic", lambda: self.t + 2 + gatebreak.EASE_S):
             self.assertEqual(b.units(), frozenset())
             self.assertFalse(b.lets("s0.service", 0, 0))
             (e,) = b.settle()
@@ -223,7 +223,8 @@ class TheRule(Base):
 
     def test_what_ended_by_itself_counts_again(self):
         b, _ = self.opened()
-        self.assertEqual(b.settle(self.t + 1 + gatebreak.EASE_S)[0].get("asked"), None)
+        # un segundo de más: (t + 1 + EASE_S) - (t + 1) da a veces un poco menos que EASE_S, según el reloj de la máquina
+        self.assertEqual(b.settle(self.t + 2 + gatebreak.EASE_S)[0].get("asked"), None)
         self.assertEqual(self.refused(b, gatebreak.EASE_S + 10), ({True}, ["break_ask"]))
 
     def test_a_restart_does_not_forget_what_a_person_ended(self):

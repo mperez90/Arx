@@ -15,6 +15,7 @@ Sin inotify, los nombres se leen al preguntar por uno que no se conoce, cada RES
 from __future__ import annotations
 
 import os
+import re
 import select
 import struct
 import threading
@@ -34,9 +35,10 @@ ONE_SHOTS = 12              # instancias de una plantilla que ya terminaron, cad
 _inside: dict[str, int] = {}    # instancias distintas que se han visto en cada slice de `nests`
 _together: dict[str, int] = {}  # {slice: su id} de las plantillas de una por conexión
 _lock = threading.Lock()
-_state: dict = {"at": None, "thread": None, "tell": None}
+_state: dict = {"at": None, "thread": None, "tell": None, "born": None}
 # los que no cuelgan servicios de una plantilla: las cuentas y sus sesiones, y los pods (que ya tienen su nivel 3 en `beacon`)
 _NOT_NESTS = frozenset({"user.slice", "kubepods.slice"})
+_USERS = re.compile(r"user\.slice(?:/user-\d+\.slice(?:/user@\d+\.service(?:/(?:user|app)\.slice)?)?)?")
 _stop = threading.Event()
 
 
@@ -149,13 +151,25 @@ class _Watch:
         """La vigilancia de todo lo que hay; después, los nombres de lo que ya estaba."""
         ok = self.add("")
         for top, _ino in _dirs(""):
-            self.add(top)
+            if top == "user.slice":
+                self.users(top)
+            else:
+                self.add(top)
         inside = nested()
         for rel in inside:
             self.add(rel)
         scan()
         _tell(inside)
+        _heard("")
         return ok
+
+    def users(self, rel: str) -> None:
+        """Los contenedores sin root nacen dentro del gestor de cada cuenta. Solo despiertan: sus nombres no se guardan."""
+        if not _USERS.fullmatch(rel) or not self.add(rel):
+            return
+        for path_, _ino in _dirs(rel):
+            _heard(path_)
+            self.users(path_)
 
     def handle(self, data: bytes) -> None:
         from arx.modules import events
@@ -173,18 +187,33 @@ class _Watch:
 
     def born(self, parent: str, name: str) -> None:
         rel = f"{parent}/{name}" if parent else name
+        if parent != "user.slice" and _USERS.fullmatch(parent):
+            _heard(rel)
+            self.users(rel)
+            return
         if parent:
             from arx.modules import selfprotect
             try:   # el aviso solo despierta: el id sale de la copia del árbol
                 note(rel, selfprotect._cg_stat(f"{ROOT}/{rel}").st_ino)
             except OSError:
                 return   # terminó antes de poder mirarlo
+            _heard(rel)
+            self.users(rel)
         if parent and not nests(rel) or not self.add(rel):
             return
         if parent:
             _tell([rel])
         for path_, _ino in _dirs(rel):   # un slice nuevo: se vigila, y lo que ya tenga dentro
             self.born(rel, path_.rsplit("/", 1)[-1])
+
+
+def _heard(rel: str) -> None:
+    """Ha nacido ese cgroup; "": puede haberse perdido algún aviso."""
+    try:
+        if _state["born"]:
+            _state["born"](rel)
+    except Exception as err:  # noqa: BLE001 - quien escucha también mira por su cuenta
+        vitals.swallowed("cgnames._heard", err)
 
 
 def _tell(slices: list[str]) -> None:
@@ -216,16 +245,16 @@ def _loop(watch: _Watch) -> None:
         _state["thread"] = None
 
 
-def start(tell=None) -> bool:
-    """Desde netcover, una vez. `tell`: a quién se le dicen los slices de `nests`, los que hay y cada uno que nace. False si no hay
-    inotify."""
+def start(tell=None, born=None) -> bool:
+    """Desde netcover, una vez. `tell`: a quién se le dicen los slices de `nests`, los que hay y cada uno que nace; `born`, cada cgroup
+    que nace. False si no hay inotify."""
     from arx.modules import events
     if _state["thread"] is not None:
         return True
     libc = events._libc()
     if libc is None:
         return False
-    _state["tell"] = tell
+    _state.update(tell=tell, born=born)
     watch = _Watch(libc)
     if watch.fd < 0:
         return False

@@ -3372,6 +3372,9 @@ SAID_ELSEWHERE = frozenset({"new_account"})   # its own alert says it (account_n
 
 # these are always about something in particular: without its evidence, what they say
 ABOUT = frozenset({"new_origin", "key_after_seal", "group_new", "dormant", "related"})
+# how the account is set up, not something that happened in it: on their own, worth fixing and not an alarm (most
+# servers have an administrator who logs in with a password the day Arx is installed)
+STANDING = frozenset({"password_no_2fa", "sudo_unknown"})
 FACT_RE = re.compile(r"[a-z0-9_]{1,40}(?:~[0-9a-f]{10})?")
 SHOWN_MAX = 4   # the signals an alert shows: «it is legitimate» takes those and no other
 
@@ -3427,11 +3430,14 @@ def _suspicious_finding(a: dict, facts: list[str]) -> dict:
     texts = [shown[f] for f in codes]
     if len(facts) > len(codes):
         texts.append(tr("and {n} more (arx users explain {user})", n=len(facts) - len(codes), user=a["name"]))
-    return {"sev": "high", "kind": "account_suspicious",
+    standing = {f.partition("~")[0] for f in facts} <= STANDING
+    return {"sev": "med" if standing else "high", "kind": "account_suspicious",
             "detail": tr("account {user} ({level}) has what does not fit: {list}", user=a["name"],
                          level=level_name(a["level"]), list="; ".join(texts)),
-            "why": tr("signals like these are how a stolen or planted account shows: contain it, or say it is "
-                      "legitimate"),
+            "why": (tr("nothing says someone is misusing it, but it is easier to take than it should be: ask for a key "
+                       "or a second factor, or say it is legitimate") if standing else
+                    tr("signals like these are how a stolen or planted account shows: contain it, or say it is "
+                       "legitimate")),
             "target": {"user": a["name"], "uid": a["uid"], "level": a["level"], "signals": codes},
             "fp_key": f"account_suspicious|{a['name']}|{a['uid']}|{','.join(facts)}"}
 

@@ -21,6 +21,7 @@ on:
       - src/arx/modules/bindtrace.py
       - src/arx/modules/bpfgrant.py
       - src/arx/modules/bpflsm.py
+      - src/arx/modules/dnsasked.py
       - src/arx/modules/execscript.py
       - src/arx/modules/kbrake.py
       - src/arx/modules/kguard.py

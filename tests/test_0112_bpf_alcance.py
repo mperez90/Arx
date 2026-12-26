@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import (bindtrace, bpfgrant, bpflsm, doctor, execscript, kbrake, kguard, kshield, modguard,  # noqa: E402
+from arx.modules import (bindtrace, bpfgrant, bpflsm, dnsasked, doctor, execscript, kbrake, kguard, kshield, modguard,  # noqa: E402
                          ownmark, piprun, readerlog, sealedcopy, selfprotect, smbprobe, sysctlguard, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
@@ -338,6 +338,9 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     run("sysctlguard", lambda: sysctlguard.program(aoff, AnyFds()))
     run("sysctlguard reference", sysctlguard.reference)
     run("webopen", lambda: webopen.program(aoff, 3, 4))
+    dfds = {"ring": 3, "lost": 4, "rate": 5, "scratch": 6, "paths": 7}
+    run("dnsasked", lambda: dnsasked.asked_program(aoff, dfds))
+    run("dnsasked boxed", lambda: dnsasked.boxed_program(dfds))
     return bad, errs
 
 

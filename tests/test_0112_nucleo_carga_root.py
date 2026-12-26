@@ -33,7 +33,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
-from arx.modules import (bindtrace, bpflsm, kbrake, kguard, kshield, modguard, ownmark, piprun, readerlog,  # noqa: E402
+from arx.modules import (bindtrace, bpflsm, dnsasked, kbrake, kguard, kshield, modguard, ownmark, piprun, readerlog,  # noqa: E402
                          smbprobe, sysctlguard, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
@@ -55,6 +55,7 @@ COVERED = {
     ("modules/modguard.py", "ModGuard"): "test_module_guard",
     ("modules/kbrake.py", "Brake"): "test_brake",
     ("modules/bindtrace.py", "BindTrace"): "test_bind_trace",
+    ("modules/dnsasked.py", "Asked"): "test_dns_asked",
     ("modules/readerlog.py", "ReaderLog"): "test_reader_log",
     ("modules/ownmark.py", "Grants"): "test_own_mark",
     ("modules/sysctlguard.py", "SysctlGuard"): "test_sysctl_guard",
@@ -294,6 +295,27 @@ class TheReport(unittest.TestCase):
                 self.assertEqual(unexpected({"two": "x", "four": "y"}, "arx_"), {"four": "y"})
 
 
+@unittest.skipUnless(_ready(), "pide root y el LSM bpf activo")
+class ThePinnedSet(unittest.TestCase):
+    """El conjunto de códigos, fijado de verdad en bpffs."""
+
+    def test_it_keeps_the_name_it_was_given(self):
+        """Fijado con el nombre que el gate anotó antes: secret_sets lo lista y el gate siguiente lo adopta entero."""
+        name = bpflsm.new_set_name()
+        g = bpflsm.SecretGuard.create((os.getpid(), kshield.start_ticks(os.getpid())), name=name)
+        try:
+            self.assertEqual(os.path.basename(g.path), name)
+            self.assertIn(g.path, bpflsm.secret_sets())
+            again = bpflsm.SecretGuard.adopt(g.path, g.ids)
+            try:
+                self.assertEqual(again.ids, g.ids)
+            finally:
+                again.close()
+        finally:
+            g.unpin()
+        self.assertNotIn(name, [os.path.basename(p) for p in bpflsm.secret_sets()])
+
+
 class TheList(unittest.TestCase):
     """Todo lo que carga programas en el código está en COVERED, y cada uno con una prueba que existe."""
 
@@ -511,6 +533,14 @@ class EveryProgram(unittest.TestCase):
     def test_bind_trace(self):
         with self.every("arx_bind"):
             self.closing(bindtrace.BindTrace())
+
+    def test_dns_asked(self):
+        box = "docker-" + os.urandom(32).hex() + ".scope"
+        os.mkdir(os.path.join(CGROUP2, box))
+        self.addCleanup(os.rmdir, os.path.join(CGROUP2, box))
+        with self.every("arx_dnsasked", "arx_dnsbox_out", "arx_dnsbox_in"):
+            got = self.closing(dnsasked.Asked())
+            self.assertEqual((got.watch([box]), got.why), ([box], {}))
 
     def test_reader_log(self):
         sg = self.closing(bpflsm.SelfGuard())

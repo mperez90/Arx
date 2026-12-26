@@ -88,7 +88,7 @@ def _keeper():
 def _grant(k, account="ana", perm="window", op="x", full=True, pid=100):
     tok = f"t{len(k.grants)}"
     k.grants[tok] = {"account": account, "perm": perm, "op": op, "full": full, "pid": pid, "exp": time.time() + 60,
-                     "spent": False, "channel": "local", "factor": "totp"}
+                     "start": (selfprotect._stat(pid) or (None, None))[1], "spent": False, "channel": "local", "factor": "totp"}
     return tok
 
 
