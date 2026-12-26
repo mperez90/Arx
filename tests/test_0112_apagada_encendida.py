@@ -98,6 +98,22 @@ class WhatCouldNotBeWrittenIsSaidWithItsReason(unittest.TestCase):
         self.assertEqual(selfprotect.dropin_why(), "?")
         self.assertEqual(open(path, encoding="utf-8").read(), "[Unit]\n")
 
+    def test_one_that_cannot_be_written_does_not_leave_out_the_others(self):
+        """Los demás se escriben y systemd relee: el del gate vale aunque el del guardián no se pudiera escribir."""
+        from arx.modules import safepath
+        put, reloads = [], []
+
+        def write(path, data, mode):
+            if path == "/u/a":
+                raise PermissionError(1, "Operation not permitted")
+            put.append(path)
+        with mock.patch.object(selfprotect, "_dropins_wanted", lambda: {"/u/a": "1", "/u/b": "2"}), \
+                mock.patch.object(safepath, "unit_folder", lambda d: None), mock.patch.object(safepath, "put", write), \
+                mock.patch.object(selfprotect, "_daemon_reload", lambda: reloads.append(1) or True):
+            self.assertFalse(selfprotect.write_dropin())
+            self.assertIn("/u/a", selfprotect.dropin_why())
+        self.assertEqual((put, reloads), (["/u/b"], [1]))
+
 
 if __name__ == "__main__":
     unittest.main()

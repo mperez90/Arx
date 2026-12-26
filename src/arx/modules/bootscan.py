@@ -358,6 +358,14 @@ _HARMLESS_PROBE = re.compile(r"^\s*(#.*|blacklist\s.*|options\s.*|alias\s.*|soft
 _LOCKED = re.compile(r"^[^:]+:(\*|!|!!|!\*|!unprovisioned|x)?:")
 
 
+# lo que `setupcon --setup-dir` deja para el initrd (así lo pide dracut en Debian y Ubuntu): su cabecera, una orden de consola por
+# línea, con cada argumento entre comillas y los ficheros en /etc/console-setup, y su final
+_SETUPCON = (["#!/bin/sh", "# A micro-version of setupcon with static configuration."],
+             ["mkdir /run/console-setup", ">/run/console-setup/keymap_loaded", "exit 0", ""])
+_CONSOLE = re.compile(r"(kbd_mode|loadkeys|setfont|stty|fbset|printf|consolechars|charset)"
+                      r"( '((?!/)[^']*|/etc/console-setup/[\w.+-]+|/dev/(vc/)?\w+)'| [<>] '/dev/(vc/)?\w+')* *")
+
+
 def _lines(data: bytes) -> list[str]:
     return data.decode("utf-8", "replace").split("\n")
 
@@ -465,6 +473,9 @@ def generated(path: str, data: bytes | None, live) -> bool:
                    for ln in _lines(data))
     if re.fullmatch(r"(etc|(usr/)?lib)/modprobe\.d/[\w.+-]+", path):
         return all(_HARMLESS_PROBE.match(ln) for ln in _lines(data))
+    if path in ("bin/setupcon", "usr/bin/setupcon"):
+        got, (head, tail) = _lines(data), _SETUPCON
+        return got[:2] == head and got[-4:] == tail and all(_CONSOLE.fullmatch(ln) for ln in got[2:-4])
     if path == "etc/ld.so.cache":
         return data.startswith((b"ld.so-1.7.0", b"glibc-ld.so.cache1.1"))
     if path in ("etc/initrd-release", "usr/lib/initrd-release", "etc/os-release", "usr/lib/os-release"):

@@ -57,8 +57,8 @@ esac
 # Con cuentas (revisión 0.1.2, S-H3), un tope agotado es «negado»: la lentitud se puede provocar (un DNS lento, la
 # salida retenida) y «no estorba» solo vale para un Arx roto o ausente. Arx decide antes de avisar, así que el tope solo
 # se agota si Arx de verdad no contesta: se arregla Arx (systemctl status arx) y se repite.
-governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json \
-  || grep -qsE '"governs": *true|"accounts_since": *[0-9]' /var/lib/arx/gate-auth.json; }   # también lo que selló el gate
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json ||
+  grep -qsE '"governs": *true|"accounts_since": *[0-9]' /var/lib/arx/gate-auth.json; }   # también lo que selló el gate
 # L3-5: ¿exige este Arx la firma del mantenedor en una versión mayor? MAINTAINER_KEYS lo escribe build-deb.sh: 1 si el
 # paquete trae llaves de mantenedor. También si las fijó Arx en su estado (revisión A5). Aquí solo decide qué pasa si Arx
 # no contesta a tiempo: a Arx se le pregunta siempre, y si se exige o no lo dice él.

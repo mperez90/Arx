@@ -17,6 +17,7 @@ import contextlib  # noqa: E402
 import ctypes  # noqa: E402
 import importlib  # noqa: E402
 import inspect  # noqa: E402
+import json  # noqa: E402
 import pathlib  # noqa: E402
 import platform  # noqa: E402
 import re  # noqa: E402
@@ -26,6 +27,7 @@ import struct  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -363,6 +365,121 @@ class ThePinnedSet(unittest.TestCase):
             self.assertEqual(run("unshare", "-m", "--propagation", "slave", *umount)[:2], (0, []))
         finally:
             g.unpin()
+
+
+# El gate de la prueba, en su propio proceso: hace el conjunto, registra al guardián que se le dice y cierra el directorio
+GATE = """
+import json, os, sys
+from arx.modules import bpflsm, kshield
+where, name, guard = sys.argv[1], sys.argv[2], (int(sys.argv[3]), bpflsm.ROLE_GUARD, int(sys.argv[4]))
+me = (os.getpid(), kshield.start_ticks(os.getpid()))
+hooked, attach = [], bpflsm.attach
+def after(fd):
+    hooked.append(g_who())
+    return attach(fd)
+made, create = {}, bpflsm.sec_map_create
+def noted(key):
+    made[key] = create(key)
+    return made[key]
+def g_who():
+    mine = bpflsm.who_key(me[0], bpflsm.ROLE_GATE, me[1])
+    return mine in bpflsm.map_items(made["who"], 16, 4, bpflsm.MAX_WHO) and \\
+        mine in bpflsm.map_items(made["lead"], 4, 16, 2).values()
+bpflsm.attach, bpflsm.sec_map_create = after, noted
+g = bpflsm.SecretGuard.create(me, name=name)
+g.set_who({(me[0], bpflsm.ROLE_GATE, me[1]), guard})
+fd = os.open(where, os.O_RDONLY | os.O_DIRECTORY)
+dev = bpflsm.super_dev_of(fd)
+g.set_roots([(os.fstat(fd).st_ino, bpflsm.kernel_dev(os.fstat(fd).st_dev) if dev is None else dev, bpflsm.TREE_ROOT)])
+print(json.dumps({"path": g.path, "ids": g.ids, "hooked": [len(hooked), all(hooked)]}), flush=True)
+sys.stdin.read()
+"""
+
+
+@unittest.skipUnless(_ready(), "pide root y el LSM bpf activo")
+class TheHandover(unittest.TestCase):
+    """Los árboles de Arx sin gate, entre uno y otro: el guardián registrado escribe lo suyo; los demás, no."""
+
+    def with_leave(self, g, where, name):
+        """Otro proceso borra `name` con una autorización de una vez de `g`: su código de salida."""
+        p = subprocess.Popen([sys.executable, "-I", "-c", "import os, sys; sys.stdin.read(1); os.unlink(sys.argv[1])",
+                              os.path.join(where, name)], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        fd = os.open(where, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            g.allow_once(p.pid, kshield.start_ticks(p.pid), os.fstat(fd).st_ino, bpflsm.kernel_dev_of(fd), name,
+                         time.monotonic_ns() + 30 * 10**9)
+        finally:
+            os.close(fd)
+            p.communicate(b"x", timeout=60)
+        return p.returncode
+
+    def test_the_guardian_works_while_there_is_no_gate(self):
+        me, name = (os.getpid(), kshield.start_ticks(os.getpid())), bpflsm.new_set_name()
+        where = tempfile.mkdtemp(prefix="arx-trees-", dir="/var/tmp")
+        self.addCleanup(shutil.rmtree, where, True)
+        for i in range(60):
+            with open(os.path.join(where, f"f{i}"), "w", encoding="ascii") as f:
+                f.write("x")
+        left = iter(range(60))
+
+        def other(*cmd):                     # uno cualquiera de root: ni gate ni guardián
+            return subprocess.run([*cmd, os.path.join(where, f"f{next(left)}")], capture_output=True, timeout=60).returncode
+
+        def mine():
+            os.unlink(os.path.join(where, f"f{next(left)}"))
+            at = os.path.join(where, f"f{next(left)}")
+            os.rename(at, at + ".new")
+        gate = subprocess.Popen([sys.executable, "-W", "ignore", "-c", GATE, where, name, *map(str, me)], text=True,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+        self.addCleanup(gate.stdout.close)
+        self.addCleanup(gate.stdin.close)
+        g = None
+        try:
+            got = json.loads(gate.stdout.readline())
+            self.assertTrue(got["hooked"][0] and got["hooked"][1], "registrado antes de enganchar el primero")
+            self.assertNotEqual(other("rm", "-f"), 0, "con el gate vivo")
+            mine()
+            gate.kill()
+            gate.wait(60)
+            g = bpflsm.SecretGuard.adopt(got["path"], got["ids"])          # el guardián lo sujeta, como hand_set
+            at = struct.pack("<I", bpflsm.LEFT_AT)
+            for _ in range(100):                                           # el núcleo apunta su muerte al soltar la tarea
+                if at in bpflsm.map_items(g.fds["left"], 4, 8, 4):
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("la muerte del gate no quedó apuntada")
+            for _ in range(5):
+                self.assertNotEqual(other("rm", "-f"), 0, "sin gate, a los demás")
+                mine()
+            # el gate siguiente: antes de estar en `who`, cerrado también para él; lo ve sin tocar lo que no se deja leer
+            self.assertTrue(bpflsm.trees_closed_to(got["path"], (1, 1)))
+            seen = [a for a in bpflsm.drain_tries(g.fds["tries"], {})[0] if a["sender"] == me[0]]
+            self.assertEqual(seen, [], "nada negado al guardián")
+            # registrado por quien se lo pasa (hand_set) y sin adoptarlo aún, los programas siguen contando con el que se fue:
+            # una autorización de este no la miran. En cuanto lo adopta, sí, sin esperar a su vuelta
+            self.assertNotEqual(self.with_leave(g, where, f"f{next(left)}"), 0, "todavía cuenta el anterior")
+            bpflsm.map_update(g.fds["who"], bpflsm.who_key(me[0], bpflsm.ROLE_GATE, me[1]), struct.pack("<I", 1))
+            self.assertFalse(g.leads())
+            self.assertNotEqual(self.with_leave(g, where, f"f{next(left)}"), 0, "registrado y sin adoptar")
+            new = bpflsm.SecretGuard.adopt(got["path"], got["ids"])
+            try:
+                self.assertTrue(new.leads())
+                self.assertEqual(self.with_leave(new, where, f"f{next(left)}"), 0, "recién adoptado")
+                self.assertNotEqual(other("rm", "-f"), 0, "sin autorización, no")
+            finally:
+                new.close()
+            g.set_who({(*me[:1], bpflsm.ROLE_GATE, me[1])})
+            self.assertFalse(bpflsm.trees_closed_to(got["path"], me))
+            self.assertNotEqual(other("rm", "-f"), 0, "con el gate siguiente registrado")
+            mine()
+        finally:
+            gate.kill()
+            gate.wait(60)
+            if g is not None:
+                g.set_who({(me[0], bpflsm.ROLE_GATE, me[1])})
+                g.unpin()
 
 
 class TheList(unittest.TestCase):

@@ -104,6 +104,9 @@ def left(st) -> float | None:
     return remaining(st.get("o"))
 
 
+ROUNDED = 0.001   # los plazos se guardan al milisegundo: recién puesto, uno redondeado hacia arriba también vale
+
+
 def alive(d, key: str = "until", ttl_max: float | None = None, now: float | None = None,
           need_mark: bool = False) -> bool:
     """¿Sigue el plazo de ese dict? Con su marca («plazo»), solo lo que dicen los relojes que no mueve la pared. Sin ella
@@ -113,7 +116,7 @@ def alive(d, key: str = "until", ttl_max: float | None = None, now: float | None
         return False
     if isinstance(d.get("plazo"), dict):
         x = left(d["plazo"])
-        return x is not None and x > 0 and (ttl_max is None or x <= ttl_max)
+        return x is not None and x > 0 and (ttl_max is None or x <= ttl_max + ROUNDED)
     if need_mark:
         return False
     now = time.time() if now is None else now
@@ -124,7 +127,7 @@ def alive(d, key: str = "until", ttl_max: float | None = None, now: float | None
         return False
     if until <= now or (at is not None and now < at):
         return False
-    return ttl_max is None or until - now <= ttl_max
+    return ttl_max is None or until - now <= ttl_max + ROUNDED
 
 
 def alive_marked(d, key: str = "until", ttl_max: float | None = None, now: float | None = None) -> bool:

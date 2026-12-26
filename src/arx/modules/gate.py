@@ -4769,6 +4769,8 @@ class _Writer:
     def failed(self, e: OSError) -> None:
         """Un fallo de disco: se dice (una vez por episodio) y el estado se reintenta como pronto en WRITER_RETRY_S."""
         self.status_at = min(self.status_at, time.monotonic() + WRITER_RETRY_S)
+        if isinstance(e, config.NotYet):
+            return               # no es el disco: el gate aún no está registrado
         if self.trouble.fail(e):
             print(tr("⚠ gate: what it sees could not be written ({e}); it goes on deciding and tries again", e=e),
                   flush=True)
@@ -4884,6 +4886,7 @@ def _run_service(cfg: dict | None = None) -> int:
         keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                     watch_path=str(config.state_dir() / "watch.json"))
         _ready_state["hook"] = lambda k=keeper: _anchor_ready(k)   # gate-vuelve (1): READY, al núcleo
+        config.hold_writes(getattr(keeper, "_trees_shut", None))   # sin registrar aún, lo que ya está en los árboles de Arx espera
         config.set_in_force(getattr(keeper, "in_force_here", None))   # en el gate, lo en vigor: lo que él tiene avalado
         from arx.modules import gatesign
         keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
@@ -4908,6 +4911,7 @@ def _run_service(cfg: dict | None = None) -> int:
         keeper.authored = g.authorship.lookup
         if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
             other, g.keeper = keeper.taken_by, None
+            config.hold_writes(None)
             keeper.signer.close()
             keeper.abandon()
             keeper = None          # lo suyo no se cierra al salir: el estado y el conjunto son del otro gate
