@@ -4,6 +4,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import json  # noqa: E402
+import pathlib  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -16,6 +17,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from arx import tpmseal  # noqa: E402
 from arx.modules import bpflsm, kshield, vbudget  # noqa: E402
 
 DAY = 86400
@@ -206,6 +208,12 @@ class NewTrees(unittest.TestCase):
 class Sealed(unittest.TestCase):
     """El fichero cambiado o borrado no sube un presupuesto ni vuelve a empezar: vale lo más prudente con el registro."""
 
+    def setUp(self):
+        for memory in (tpmseal._keys, tpmseal._fresh):
+            p = mock.patch.dict(memory, clear=True)
+            p.start()
+            self.addCleanup(p.stop)
+
     def state(self, phase="learning", watched=3 * DAY, tops=None, budgets=None):
         return {"v": 1, "trees": {T: {"phase": phase, "watched_s": watched, "ceiling": 5000, "keys": [],
                                       "tops": tops or {}, "total": [], "budgets": budgets or {}}}}
@@ -267,6 +275,38 @@ class Sealed(unittest.TestCase):
             self.assertFalse(lr.dirty or lr.decisive)
             with open(os.path.join(d, vbudget.STATE)) as f:
                 self.assertIn(T, json.load(f)["trees"])
+
+    def test_the_key_of_the_file_gets_its_name_with_the_write(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch("arx.config.state_dir", return_value=pathlib.Path(d)):
+            lr = learner()
+            lr.plan([T], {}, 200)
+            vbudget.save(lr)
+            self.assertEqual((tpmseal._key_path(vbudget.SEAL).exists(), tpmseal._new_key_path(vbudget.SEAL).exists()),
+                             (True, False))
+            tpmseal._keys.clear()                                         # el gate siguiente
+            lr, verdict = vbudget.load(None)
+            self.assertIn(verdict, ("ok", "plain"))
+            self.assertFalse(lr.dirty)
+
+    def test_a_key_that_cannot_get_its_name_yet_still_opens_the_file(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch("arx.config.state_dir", return_value=pathlib.Path(d)):
+            lr = learner()
+            lr.plan([T], {}, 200)
+            with mock.patch.object(tpmseal, "state_key_commit", lambda name: None):
+                vbudget.save(lr)
+            key, new = tpmseal._key_path(vbudget.SEAL), tpmseal._new_key_path(vbudget.SEAL)
+            self.assertEqual((key.exists(), new.exists()), (False, True))
+            tpmseal._keys.clear(), tpmseal._fresh.clear()                 # el gate siguiente, aún sin poder cambiarlo
+            with mock.patch.object(tpmseal.os, "replace", side_effect=PermissionError(1, "not yet")):
+                lr, verdict = vbudget.load(None)
+                raw = json.loads((pathlib.Path(d) / vbudget.STATE).read_text())
+                raw["trees"][T]["ceiling"] = 1
+                self.assertEqual(tpmseal.state_open(vbudget.SEAL, raw)[0], "forged")      # se comprueba con ella
+            self.assertIn(verdict, ("ok", "plain"))
+            self.assertIn(T, lr.state["trees"])
+            self.assertTrue(lr.dirty)                                     # y la vuelta siguiente la deja en su sitio
+            vbudget.save(lr)
+            self.assertEqual((key.exists(), new.exists(), tpmseal.key_pending(vbudget.SEAL)), (True, False, False))
 
 
 class Status(unittest.TestCase):

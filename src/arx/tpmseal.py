@@ -884,6 +884,24 @@ def state_key_commit(name: str) -> None:
     _fresh.pop(name, None)
 
 
+def _key_waiting(name: str) -> None:
+    """La llave «sin estrenar» de un estado sellado, a la memoria: abre ese estado, y state_key_commit la pasa a la suya
+    con la escritura siguiente (key_pending). Una que no abre no se recuerda: _state_key dirá lo de siempre."""
+    if name in _keys:
+        return
+    try:
+        blob = _new_key_path(name).read_bytes()
+        _keys[name] = (unseal(name, blob), sealed_kind(blob) or "plain")
+    except (OSError, ValueError):
+        return
+    _fresh[name] = True
+
+
+def key_pending(name: str) -> bool:
+    """¿Sigue «sin estrenar» la llave de ese estado? Quien lo escribe la pasa a la suya (state_key_commit)."""
+    return bool(_fresh.get(name))
+
+
 def _state_key(name: str, create: bool) -> tuple[bytes | None, str]:
     """(llave del MAC, «tpm2» | «plain» | «lost» | «unavailable»). La llave vive sellada al TPM y a los PCR por defecto
     en <estado>/<name>.tpmkey; en memoria, una vez abierta. A1: solo un fallo DEFINITIVO del TPM (SealGone) la da por
@@ -1063,6 +1081,8 @@ def state_open(name: str, obj: dict) -> tuple[str, dict]:
     if not _key_path(name).exists() and _new_key_path(name).exists():
         with contextlib.suppress(OSError):
             state_key_commit(name)
+        if isinstance(body.get("tpm"), dict) and not _key_path(name).exists():
+            _key_waiting(name)       # aún no se puede pasar a su nombre: el estado se comprueba con ella donde está
     seal_ = body.pop("tpm", None)
     if not isinstance(seal_, dict):
         if not available():
