@@ -223,7 +223,7 @@ def _automounts() -> dict[str, str | None]:
 def _written(dev: str) -> int | None:
     """Los sectores escritos en ese dispositivo desde que arrancó el servidor."""
     try:
-        with open(f"/sys/dev/block/{dev}/stat", encoding="ascii") as fh:
+        with open(f"/sys/dev/block/{dev}/stat", "rb") as fh:
             return int(fh.read().split()[6])
     except (OSError, ValueError, IndexError):
         return None
