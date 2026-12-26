@@ -2393,6 +2393,7 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
     ctx["base"] = given["base"] if "base" in given else _baseline()
     ctx["known"] = given["known"] if "known" in given else load_known()
     ctx["related"] = given.get("related") or {}
+    ctx["network"] = given.get("network") or {}   # {cuenta: [(tipo, qué)]}: lo que sus programas hacen en la red
     ctx["sudo_out"] = given.get("sudo_out")
     ctx["uids"] = {}
     for a in ctx["accounts"]:
@@ -2777,6 +2778,24 @@ def assess(acc: dict, ctx: dict, host_paths: bool = True) -> dict:
     return finish(a, acc, ctx)
 
 
+def _network_paths(seen: list) -> list[dict]:
+    """Lo que los programas de la cuenta hacen en la red y el guardián avisó sin que nadie lo diera por bueno, un camino
+    por tipo. Un túnel o un socket que escribe sus propios paquetes cambia la red del sistema (nivel 3); lo demás es un
+    programa a su nombre que habla con fuera (nivel 2)."""
+    out = {}
+    for kind, detail in seen:
+        detail, level = str(detail)[:160], 3
+        if kind == "net_tunnel":
+            text = tr("a program of this account holds a tunnel towards another network: {detail}", detail=detail)
+        elif kind == "raw_socket":
+            text = tr("a program of this account writes its own network packets: {detail}", detail=detail)
+        else:
+            level = 2
+            text = tr("a program of this account talks with the outside in a way Arx warned about: {detail}", detail=detail)
+        out.setdefault(kind, _path(level, f"net_{kind}", text, kind=kind))
+    return list(out.values())
+
+
 def _assess_paths(acc: dict, ctx: dict, host_paths: bool = True) -> dict:
     groups = groups_of(acc, ctx["groups"], ctx["group_index"])
     gids = _gids_of(groups, ctx, acc)
@@ -2800,6 +2819,7 @@ def _assess_paths(acc: dict, ctx: dict, host_paths: bool = True) -> dict:
             sudo_unknown = out is None
             grants = sudo_grants(out or "")
             paths += _sudo_paths(grants, groups)
+    paths += _network_paths(ctx["network"].get(acc["name"]) or [])
     if acc["uid"] != 0:
         paths += _doas_paths(acc["name"], groups, ctx["root"])
         paths += _polkit_paths(acc["name"], groups, ctx["polkit"])
@@ -3108,13 +3128,20 @@ def _window() -> dict | None:
     return {"by": str(p.get("by") or "?")[:80], "until": _iso(p.get("until"))} if p else None
 
 
+def standing_level(a: dict) -> int:
+    """El nivel que dan los permisos de la cuenta, sin lo que sus programas hacen en la red (`_network_paths`)."""
+    paths = a.get("paths")
+    return a["level"] if paths is None else max((p["level"] for p in paths if not p["code"].startswith("net_")), default=0)
+
+
 def seal_snapshot(accounts: list[dict], now: float | None = None) -> None:
     """La foto de las cuentas al sellar la línea base: lo que después cuenta como «nuevo» (cuentas, grupos, llaves)."""
     now = time.time() if now is None else now
     with config.locked(KNOWN_LOCK):
         k = load_known()
         k["sealed_at"] = _iso(now)
-        k["sealed"] = {a["name"]: {"uid": a["uid"], "level": a["level"], "power_groups": a["power_groups"],
+        # el nivel sellado es el de sus permisos: lo que un programa suyo hace hoy en la red no es lo normal de mañana
+        k["sealed"] = {a["name"]: {"uid": a["uid"], "level": standing_level(a), "power_groups": a["power_groups"],
                                    "keys": [x["fingerprint"] for x in a["access"]["keys"]]} for a in accounts}
         config.write_json(_known_path(), k)
 
@@ -3464,7 +3491,7 @@ def run_cli(as_json: bool = False, show_all: bool = False) -> int:
     if not _is_root():
         print(tr("arx users needs root (it reads /etc/shadow, sudo of every account and their SSH keys)"))
         return 2
-    ctx = context(related=_related_from_last())
+    ctx = context(**_from_last())
     accounts = inventory(ctx)
     if as_json:
         _raw().write(json.dumps({"accounts": accounts, "notes": ctx["notes"]}, ensure_ascii=False,
@@ -3504,9 +3531,10 @@ def _raw():
     return sys.stdout._raw if isinstance(sys.stdout, term.Painter) else sys.stdout
 
 
-def _related_from_last() -> dict:
-    """Las cuentas que el último informe o el último triaje relacionan con un hallazgo."""
+def _from_last() -> dict:
+    """Lo que el último informe dice de cada cuenta, para `context`: sus hallazgos (`related`) y su red (`network`)."""
     out: dict[str, list[str]] = {}
+    net: dict = {}
     try:
         from arx.modules import report
         rep = report.last()
@@ -3515,9 +3543,10 @@ def _related_from_last() -> dict:
                 if report.relates(f):
                     for u in f.get("accounts") or []:
                         out.setdefault(u, []).append(str(f.get("title") or "")[:200])
+            report.network_of(sec.get("findings") or [], net)
     except Exception:  # noqa: BLE001
         pass
-    return out
+    return {"related": out, "network": net}
 
 
 # ── el análisis de una cuenta (`arx users explain`) ──────────────────────────
@@ -3778,7 +3807,7 @@ def explain_cli(name: str, ai: bool = True, as_json: bool = False) -> int:
     if not _is_root():
         print(tr("arx users needs root (it reads /etc/shadow, sudo of every account and their SSH keys)"))
         return 2
-    ctx = context(related=_related_from_last())
+    ctx = context(**_from_last())
     if not any(x["name"] == name for x in ctx["accounts"]):
         print(tr("There is no account {name} on this server. See them all with:  arx users", name=printable(name)))
         return 1
@@ -3833,7 +3862,7 @@ def _chat_line(a: dict) -> str:
 
 def chat_users(ctx: dict | None = None) -> str:
     """`/users`: how many accounts of each level and those that can log in or act, one line each."""
-    ctx = ctx or context(related=_related_from_last())
+    ctx = ctx or context(**_from_last())
     accts = inventory(ctx, note=False)
     c = counts(accts)
     lines = [tr("▸ Arx: accounts and permissions ({n} accounts)", n=len(accts)),
@@ -3858,7 +3887,7 @@ def chat_user(name: str, ctx: dict | None = None) -> str:
     """`/user <account>` and «See its card»: its level and why, its signals, what gives it that level and what the log
     has of it."""
     from arx.redact import for_chat
-    ctx = ctx or context(related=_related_from_last())
+    ctx = ctx or context(**_from_last())
     a = _find(name, ctx)
     if a is None:
         return tr("There is no account {name} on this server. See them all with:  /users", name=for_chat(name))
@@ -3880,7 +3909,7 @@ def chat_explain(name: str, ctx: dict | None = None) -> str:
     """`/explain <account>`: the summary, what does not fit and the recommendation, in plain words (Arx's template: the
     explanation of your AI, which takes its time, on the server)."""
     from arx.redact import for_chat
-    ctx = ctx or context(related=_related_from_last())
+    ctx = ctx or context(**_from_last())
     a = _find(name, ctx)
     if a is None:
         return tr("There is no account {name} on this server. See them all with:  /users", name=for_chat(name))

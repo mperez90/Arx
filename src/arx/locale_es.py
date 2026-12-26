@@ -13784,6 +13784,14 @@ ES = {
         "su contraseña está vacía: cualquiera puede entrar como ella",
     "it can log in over SSH with just a password (no second factor)":
         "puede entrar por SSH solo con contraseña (sin segundo factor)",
+    "no known account":
+        "sin cuenta",
+    "a program of this account holds a tunnel towards another network: {detail}":
+        "un programa de esta cuenta tiene un túnel hacia otra red: {detail}",
+    "a program of this account writes its own network packets: {detail}":
+        "un programa de esta cuenta escribe sus propios paquetes de red: {detail}",
+    "a program of this account talks with the outside in a way Arx warned about: {detail}":
+        "un programa de esta cuenta habla con fuera de una forma de la que Arx avisó: {detail}",
     "related to a finding of the report: {detail}":
         "relacionada con un hallazgo del informe: {detail}",
     "new account {user} ({level}): {because}":

@@ -738,7 +738,7 @@ And whenever you ask for it. Its sections:
 | Section | What it looks at |
 |---|---|
 | Summary | one sentence («I found nothing that points to an intrusion» / «There are 2 thing(s) to look at today») and the number of findings by severity |
-| Intrusions and attacks in progress | the connections of every process, shells talking to the outside, addresses the vaccines flag, the access log of the last 14 days and what the guard saw in the last 7 days |
+| Intrusions and attacks in progress | the connections of every process, shells talking to the outside, addresses the vaccines flag, the access log of the last 14 days and what the guard saw in the last 7 days, also the network alerts nobody accepted, with the account the program belongs to (“no account” if it is not known) |
 | Miners | every running program, by its name and command line, and what the guard saw |
 | Backdoors and persistence | cron, systemd, shell start-up files, `rc.local`, `ld.so.preload`, repositories, `sshd`, uid 0 accounts, empty passwords, recent SSH keys and set-uid programs |
 | Rootkits | the system programs against their packages, kernel modules and taint, kernel hooks, hidden processes, BPF programs and hidden ports |
@@ -1668,7 +1668,7 @@ The keys:
 | `actions.max_mb` | 16–65536 | 256 | size cap of the account action log, in MiB: Arx tells you at 80 %; past it, the low-value lines go first, then what reached its retention; never below what the log takes |
 | `actions.retention_days` | 7–3650 | 90 | days the account action log keeps; Arx reminds you every 8 days and asks before deleting (5.1.4) |
 | `accounts.require_key` | true / false | false (true in a new install) | what is critical asks every account for a key's signature; an account without a key does nothing critical until it enrolls one (7.12) |
-| `ai.anonymize` | true / false | false | account names, host name, internal IPs and the addresses people log in from go to the model as tokens; those addresses are not shown in the channels or the web console either |
+| `ai.anonymize` | true / false | false | account names, host name, internal IPs and the addresses and networks people log in from, by any service, go to the model as tokens; those addresses are not shown in the channels or the web console either |
 | `ai.critical_reserve` | 0–0.9 | 0.2 | share of each daily cap that only critical incidents can use |
 | `ai.daily_calls` | 10–1000000 | 400 | the same hard cap in queries to the model a day |
 | `ai.daily_tokens` | 10000–1000000000000 | 2000000 | the same hard cap in tokens a day (every model, also those without a price) |

@@ -59,7 +59,7 @@ MAKERS = frozenset(("ip", "wg", "wg-quick", "wireguard-go", "boringtun", "boring
 _NUMBERED = re.compile(r"^(vnet|tap|veth|ppp|macvtap|fwln|fwpr)")     # las de las máquinas virtuales y los accesos: cuentan por su familia
 
 _lock = threading.Lock()
-_state: dict = {"now": None, "last": {}, "family": None, "carriers": {}}
+_state: dict = {"now": None, "last": {}, "family": None, "carriers": {}, "keepers": {}}
 
 
 # ── netlink ──────────────────────────────────────────────────────────────────
@@ -236,11 +236,19 @@ def holders(names, proc: str = "/proc") -> dict[str, str]:
                     with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
                         out[name] = f.read(64).strip()
                     _state["carriers"][name] = (_service(proc, pid), int(pid))
+                    _state["keepers"][name] = _keeper(int(pid), proc)
         except OSError:                              # se fue entre medias
             continue
         if len(out) == len(names):
             break
     return out
+
+
+def _keeper(pid: int, proc: str) -> dict:
+    """De quién es el programa que tiene la interfaz: su servicio, contenedor o sesión, y su cuenta."""
+    from arx.modules import rawsock
+    of = rawsock._owner(pid, proc) or {}
+    return {**({"principal": of["who"]} if of else {}), **{k: of[k] for k in ("label", "exe", "pid", "uid") if of.get(k) is not None}}
 
 
 def _service(proc: str, pid: str) -> str:
@@ -298,7 +306,7 @@ def scan() -> None:
     fresh = [t for t in now if t["at"] not in before]
     for t in now:
         old = before.get(t["at"]) or {}
-        t["holder"], t["maker"] = old.get("holder"), old.get("maker")
+        t["holder"], t["maker"], t["maker_uid"] = old.get("holder"), old.get("maker"), old.get("maker_uid")
         if t["name"] in _state["carriers"] and not os.path.exists(f"/proc/{_state['carriers'][t['name']][1]}"):
             t["holder"] = None                       # su programa se reinició y la interfaz siguió
     if want := {t["name"] for t in now if t["kind"] == "tun" and not t["holder"]}:
@@ -306,9 +314,9 @@ def scan() -> None:
         for t in now:
             t["holder"] = t["holder"] or held.get(t["name"])
     if fresh and _state["now"] is not None:
-        maker = _maker()
+        maker, uid = _maker()
         for t in fresh:
-            t["maker"] = maker
+            t["maker"], t["maker_uid"] = maker, uid
     sent = {(t["at"], i): n for t in now for i, _end, n in t["flows"]}
     with _lock:
         last, _state["last"] = _state["last"], sent
@@ -326,11 +334,19 @@ def _named(t: dict, ns: str | None, box: str | None) -> dict:
     return {**t, "at": (ns, t["index"], t["name"]), "box": box}
 
 
-def _maker() -> str | None:
-    """El servicio que acaba de lanzar una orden de crear interfaces, si fue uno."""
+def _maker() -> tuple[str | None, int | None]:
+    """(servicio, su cuenta) que acaba de lanzar una orden de crear interfaces, si fue uno."""
     from arx.modules import execwatch
     ev = execwatch.latest_of(MAKERS)
-    return str((ev or {}).get("unit") or "") or None
+    unit = str((ev or {}).get("unit") or "") or None
+    return unit, ev.get("uid") if unit else None
+
+
+def _whose(t: dict) -> dict:
+    """De quién es el túnel, para el informe: de quien lo tiene abierto; si nadie, de quien lo creó."""
+    if t["holder"]:
+        return dict(_state["keepers"].get(t["name"]) or {})
+    return {"container": t["box"]} if t.get("box") else {"uid": t["maker_uid"]} if t.get("maker_uid") is not None else {}
 
 
 # ── lo que se dice ───────────────────────────────────────────────────────────
@@ -404,7 +420,7 @@ def findings(known, learning: bool = False) -> list[dict]:
         out.append({"sev": "med", "kind": "net_tunnel", "set": SET, "item": " + ".join(items), "detail": _said(t, ps, whole),
                     "why": tr("what goes through it has no account behind it, and the machine at the other end decides where it goes. A VPN, a "
                               "cluster network or a site-to-site link looks like this: if it is yours, arx accept"),
-                    "target": {"interface": t["name"], "type": t["kind"], "remote": t["remote"], "holder": t["holder"], "unit": t["maker"],
+                    "target": {"interface": t["name"], "type": t["kind"], "remote": t["remote"], "holder": t["holder"], "unit": t["maker"], **_whose(t),
                                "peers": [{k: p[k] for k in ("key", "endpoint", "port")} for p in ps[:TOLD_PEERS]]},
                     "fp_key": "net_tunnel|" + "|".join(items)})
     if learn:

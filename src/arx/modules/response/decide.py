@@ -108,6 +108,8 @@ def _block_age(ip: str, now) -> float | None:
 def handle(finding: dict, enforce: bool = False, authorized: bool = False,
            cfg: dict | None = None, now=None) -> dict:
     """Decide y registra la respuesta a un hallazgo (ver `_handle`)."""
+    from arx.ai import privacy
+    privacy.note_finding(finding)   # 0.1.3: where a person logs in from is never said outside in clear
     now = now or _base._now()
     prev = _decision_now()
     prev_blocks, prev_read = getattr(_decision, "blocks", None), getattr(_decision, "blocks_read", False)
