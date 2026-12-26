@@ -6454,7 +6454,7 @@ class Keeper:
             if cg_kind() is None:
                 _cg2_base(cgroupfs.cgroup2_options())
         except Exception as _err:  # noqa: BLE001 - sin apuntarlas, las apunta el guardián al arrancar
-            vitals.swallowed("selfprotect._load_guard", _err)
+            vitals.swallowed("selfprotect.Keeper._load_guard", _err)
 
     def _urgent(self):
         """cgvista4: el ringbuf urgente del gate (bpfring) y, la primera vez y cada vez que se vuelve a cargar
