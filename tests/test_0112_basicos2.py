@@ -53,5 +53,27 @@ class Dnf5(unittest.TestCase):
             self.assertIn(d, events._WHOLE)
 
 
+class TheManagersNames(unittest.TestCase):
+    # las que ya había, cada una con su uso: la lista solo encoge
+    OWN = {"procnames.py": 1, "kguard.py": 1, "selfprotect.py": 1, "kdumpid.py": 1, "kshield.py": 1, "response/policy.py": 2}
+
+    def test_one_list(self):
+        self.assertEqual(pkgtx.MANAGER_COMMS, procnames.RPM_FRONTENDS)
+        self.assertEqual(set(procring._RPM_PARENT_COMMS), {*procnames.RPM_FRONTENDS, "rpm"})
+
+    def test_no_new_lists(self):
+        top, found = os.path.join(ROOT, "src", "arx", "modules"), {}
+        for path in glob.glob(os.path.join(top, "**", "*.py"), recursive=True):
+            with open(path, encoding="utf-8", newline="\n") as f:
+                src = f.read()
+            if '"dnf' not in src:
+                continue
+            n = sum(1 for x in ast.walk(ast.parse(src)) if isinstance(x, (ast.Tuple, ast.List, ast.Set)) and len(
+                {e.value for e in x.elts if isinstance(e, ast.Constant)} & {*procnames.RPM_FRONTENDS, "rpm"}) >= 3)
+            if n:
+                found[os.path.relpath(path, top)] = n
+        self.assertEqual(found, self.OWN)
+
+
 if __name__ == "__main__":
     unittest.main()

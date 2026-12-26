@@ -43,7 +43,7 @@ import os
 import re
 import time
 
-from arx.modules import integrity, pkgdb, procring, provenance, sensors, statsig
+from arx.modules import integrity, pkgdb, procnames, procring, provenance, sensors, statsig
 from arx.textio import textlines
 
 DPKG_LOGS = ("/var/log/dpkg.log.1", "/var/log/dpkg.log")
@@ -53,7 +53,7 @@ DNF_LOGS = ("/var/log/dnf.rpm.log.1", "/var/log/dnf.rpm.log")
 RPM = "/usr/bin/rpm"
 _DNF_START = ("Upgrade", "Install", "Reinstall", "Downgrade", "Erase", "Obsolete")
 _DNF_END = ("Installed", "Upgraded", "Reinstalled", "Downgraded", "Erased", "Obsoleted", "Cleanup")
-MANAGER_COMMS = ("dnf", "dnf5", "yum", "dnf-automatic", "dnf-3", "microdnf", "packagekitd")
+MANAGER_COMMS = procnames.RPM_FRONTENDS
 TAIL_BYTES = 4 << 20       # de cada log, solo el final: una transacción reciente está ahí
 DEFER_MAX_S = 300          # lo que cae en una transacción aún abierta espera su cierre esto, desde el evento; luego, high
 MAX_DEFERRED = 64          # eventos esperando: el exceso es high, no se descarta
