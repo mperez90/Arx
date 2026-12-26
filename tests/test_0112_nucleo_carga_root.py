@@ -21,6 +21,7 @@ import pathlib  # noqa: E402
 import platform  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import socket  # noqa: E402
 import struct  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -547,6 +548,48 @@ class EveryProgram(unittest.TestCase):
         self.addCleanup(os.rmdir, cg)
         with self.every(*(n.decode() for n in ownmark.NAMES.values())):
             self.closing(ownmark.Grants(cg, 0x41525800))
+        self.over_loopback()
+
+    def over_loopback(self):
+        """Dentro del cgroup y por `lo`: un socket apuntado habla con uno sin marca; uno marcado sin apuntar, con nadie."""
+        cg = tempfile.mkdtemp(prefix="arx-load-", dir=CGROUP2)
+        self.addCleanup(os.rmdir, cg)
+        mark = 0x41525800
+        gr = self.closing(ownmark.Grants(cg, mark))
+        go, there = os.pipe(), os.pipe()
+        child = os.fork()
+        if child == 0:
+            try:
+                os.read(go[0], 1)
+                said = ""
+                for granted in (True, False):
+                    srv = socket.create_server(("127.0.0.1", 0))
+                    srv.settimeout(1.5)
+                    s = socket.socket()
+                    s.settimeout(1.5)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+                    if granted:
+                        gr.grant(ownmark.cookie_of(s))
+                    try:
+                        s.connect(srv.getsockname())
+                        c, _ = srv.accept()
+                        c.settimeout(1.5)
+                        s.sendall(b"a")
+                        c.sendall(c.recv(1))
+                        said += "1" if s.recv(1) == b"a" else "0"
+                    except OSError:
+                        said += "0"
+                os.write(there[1], said.encode())
+            finally:
+                os._exit(0)
+        with open(os.path.join(cg, "cgroup.procs"), "w") as f:
+            f.write(str(child))
+        os.write(go[1], b"x")
+        os.waitpid(child, 0)
+        said = os.read(there[0], 8)
+        for fd in (*go, *there):
+            os.close(fd)
+        self.assertEqual(said, b"10")
 
     def test_sysctl_guard(self):
         """En un cgroup vacío (decide sobre lo que haya en él): con sus propios mapas y después con los de un conjunto."""
