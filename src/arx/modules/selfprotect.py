@@ -4049,7 +4049,7 @@ class UnitView:
                 inside, pids = int(text[15:text.index("\n")]), None
                 if procs:
                     text = self.files.read((d, "procs"), lambda: r.open(_rel(d, "cgroup.procs"), os.O_RDONLY),
-                                           UNIT_VIEW_BYTES)
+                                           UNIT_VIEW_BYTES, whole=True)
                     if len(text) < UNIT_VIEW_BYTES:
                         pids = [int(x) for x in text.split()]
                 return self.inos[d], inside, pids
@@ -6847,7 +6847,8 @@ class Keeper:
             return
         if unit_cache_stale():       # verificación de c0dbcc0 (baja): sin noticias de systemd, no se barre nada
             return
-        for unit in _identity_units():
+        units = _identity_units()
+        for at, unit in enumerate(units):
             main = _main_pid(unit)
             if main is None or unit in _ambiguous:
                 continue
@@ -6857,10 +6858,12 @@ class Keeper:
             named = _forged.get(unit)
             # lo de cada vuelta: sin cgroups dentro, los procesos del suyo (de un cgroup sin nada dentro cuyo cgroup.procs
             # se deja leer no hay hilos sueltos de otros: el núcleo solo los admite en los «threaded», y esos no lo dan).
-            # Con uno que no es de Arx, o cada FOREIGN_FULL_S, se recorre entero
+            # Con uno que no es de Arx, o una vez en cada tramo de FOREIGN_FULL_S (los de cada unidad empiezan a otra
+            # hora: no se recorren todas en la misma vuelta), se recorre entero
+            lag = FOREIGN_FULL_S * at / len(units)
             seen, now, full = unit_view().look(unit), time.monotonic(), self.__dict__.setdefault("_foreign_full", {})
             if seen is not None and seen[1] == 0 and seen[2] is not None and all(p in procs for p in seen[2]) and \
-                    0 <= now - full.get(unit, -1e18) < FOREIGN_FULL_S:
+                    (now + lag) // FOREIGN_FULL_S == (full.get(unit, -1e18) + lag) // FOREIGN_FULL_S:
                 self._note_spared(unit, [])
                 continue
             full[unit] = now

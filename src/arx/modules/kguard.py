@@ -1016,7 +1016,7 @@ class SliceWatch:
         self.paths = tuple(paths)
         self.wds: dict[int, str] = {}     # vigilancia → su ruta
         self.moved = True                 # ¿pudo cambiar lo de user.slice desde la última vez que se recorrió?
-        self.tried = time.monotonic()
+        self.tried = self.set_at = time.monotonic()
         self.poller = None
         try:
             self.libc = ctypes.CDLL(None, use_errno=True)
@@ -1054,11 +1054,28 @@ class SliceWatch:
         if wd >= 0:
             self.wds[wd] = path
 
+    def _again(self) -> None:
+        """Vuelve a poner cada vigilancia sobre la carpeta que hay ahora en su ruta. inotify va por inodo: si es la
+        misma, da la misma vigilancia; si se quitó y se creó otra, una nueva, y la de antes se retira."""
+        had, self.wds = self.wds, {}
+        for p in self.paths:
+            self._add(p)
+        for wd in had.keys() - self.wds.keys():
+            self.libc.inotify_rm_watch(self.fd, wd)
+        if had != self.wds:
+            self.moved = True
+
     def changed(self) -> bool:
         """¿Hay que recorrer user.slice? Sí si llegó algo desde la última vez que se preguntó, o si no se la está
-        vigilando. Se pregunta antes de recorrerla: lo que llegue entre medias, para la siguiente."""
+        vigilando. Se pregunta antes de recorrerla: lo que llegue entre medias, para la siguiente. Con algo nuevo, y cada
+        SLICES_FULL_S, se comprueba que lo vigilado sigue siendo lo que hay en su ruta: cgroupfs no avisa de que quitaron
+        la propia carpeta (la user.slice de la última sesión), pero lo de /run/systemd/users sí llega."""
+        now = time.monotonic()
+        if self.fd >= 0 and (self.moved or now - self.set_at >= SLICES_FULL_S):
+            self.set_at = now
+            self._again()
         if self.paths[0] not in self.wds.values():
-            now = time.monotonic()
+            self.moved = False
             if self.fd >= 0 and now - self.tried >= WATCH_AGAIN_S:
                 self.tried = now
                 self._add(self.paths[0])

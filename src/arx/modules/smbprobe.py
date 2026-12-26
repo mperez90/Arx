@@ -1664,6 +1664,12 @@ def _site_ok(key: tuple[int, int] | None, at: int, path: str | None = None, odd:
     return False
 
 
+def _own(entries: int) -> int:
+    """De una entrada de pagemap (o de varias, en un solo número), el bit 0 de cada página propia del proceso: presente
+    (63) o en swap (62), y ni de un fichero ni compartida (61). Una copiada que se fue a swap sigue siendo suya."""
+    return (entries >> 63 | entries >> 62) & ~(entries >> 61)
+
+
 def only_breakpoints(pid: int, rng: str, lo: int, size: int, off: int, odd: list | None = None) -> bool:
     """Novena revisión (5): ¿las páginas propias (anónimas) de esa zona de código solo difieren del fichero en puntos
     de ruptura de un uprobe? Es lo que deja una sonda (la de Arx, o una de BPF ajena de observabilidad o seguridad en
@@ -1690,7 +1696,7 @@ def only_breakpoints(pid: int, rng: str, lo: int, size: int, off: int, odd: list
     except (OSError, ValueError):
         return False
     anon = [lo + i * page for i in range(len(raw) // 8)
-            if (e := struct.unpack_from("<Q", raw, i * 8)[0]) & (1 << 63) and not e & (1 << 61)]
+            if _own(struct.unpack_from("<Q", raw, i * 8)[0]) & 1]
     if not anon or len(anon) > 64:
         return False
     try:
@@ -1783,8 +1789,7 @@ def _own_pages(pid: int, zones: list[list[bytes]]) -> list[list[bytes]] | None:
                     while len(_ones) > 512:
                         _ones.pop(next(iter(_ones)))
                     one = _ones[n] = int.from_bytes((b"\1" + b"\0" * 7) * n, "little")
-                v = int.from_bytes(raw, "little")
-                if (v >> 63 | v >> 62) & one & ~(v >> 61):   # presente o en swap, y ni de un fichero ni compartida
+                if _own(int.from_bytes(raw, "little")) & one:
                     out.append(z)
     except (OSError, ValueError):
         return None
@@ -1867,13 +1872,15 @@ def _proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
         part = line.split(None, 5)
         is_head = len(part) >= 5 and "-" in part[0] and len(part[1]) == 4
         if not is_head:
-            if vma is not None and line.startswith("Anonymous:"):
+            if vma is not None and line.startswith(("Anonymous:", "Swap:")):
                 try:
-                    vma["anon"] = int(line.split()[1])
+                    vma["anon" if line[0] == "A" else "swap"] = int(line.split()[1])
                 except (IndexError, ValueError):
                     pass
             if line:
                 continue
+        if vma is not None and vma["file"] and vma["swap"] and _own_pages(pid, [[vma["rng"].encode()]]):
+            vma["anon"] += vma["swap"]    # en swap también las hay de memoria compartida: esas no son suyas
         if vma is not None and vma["file"] and vma["anon"]:   # el código de un fichero, con páginas propias
             # rev-deteccion10 (5): también la página de la sonda de Arx: su int3, en su sitio, y nada más
             odd: list = []
@@ -1888,7 +1895,7 @@ def _proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
         path = part[5].strip() if len(part) > 5 else ""
         try:
             lo, hi = (int(x, 16) for x in part[0].split("-"))
-            vma = {"file": False, "anon": 0, "path": path, "ino": int(part[4]), "off": int(part[2], 16),
+            vma = {"file": False, "anon": 0, "swap": 0, "path": path, "ino": int(part[4]), "off": int(part[2], 16),
                    "size": hi - lo, "lo": lo, "rng": part[0]}
         except ValueError:
             vma = None

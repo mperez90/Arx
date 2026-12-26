@@ -1172,6 +1172,7 @@ def _audit_read(path: str, now: float) -> float | None | bool:
                 data = f.read(budget)
                 fst = os.fstat(f.fileno())
         except OSError:
+            left = False   # este queda por leer: en la llamada siguiente
             break
         budget -= len(data)
         at_end = start + len(data) >= fst.st_size

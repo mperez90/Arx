@@ -7,6 +7,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import contextlib  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
@@ -148,6 +149,43 @@ class OwnPages(unittest.TestCase):
                 f.write(b"\0" * 16)
             self.assertIsNone(smbprobe._own_pages(PID, [zone]))
 
+    def test_a_page_in_swap_is_compared_like_one_in_memory(self):
+        page = os.sysconf("SC_PAGE_SIZE")
+        unit, pat = 4, struct.pack("<I", 0xD42000A0)
+        code = b"\x90" * page * 2
+        rng = f"0-{2 * page:x}"
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(smbprobe, "PROC", d), \
+                mock.patch.object(smbprobe.platform, "machine", lambda: "arm64"), \
+                mock.patch.object(fusefence, "proc_stat", os.stat), \
+                mock.patch.object(fusefence, "proc_open", lambda p: open(p, "rb")):
+            os.makedirs(f"{d}/{PID}/map_files")
+            with open(f"{d}/{PID}/map_files/{rng}", "wb") as f:
+                f.write(code)
+            for flag in (1 << 63, 1 << 62):
+                for put, want in ((pat, True), (b"\0" * unit, False)):
+                    with self.subTest(flag=flag, want=want):
+                        with open(f"{d}/{PID}/mem", "wb") as f:
+                            f.write(code[:page] + put + code[page + unit:])
+                        with open(f"{d}/{PID}/pagemap", "wb") as f:
+                            f.write(struct.pack("<2Q", 1 << 63 | 1 << 61, flag))
+                        zone = [rng.encode(), b"r-xp", b"0"]
+                        self.assertEqual(smbprobe._own_pages(PID, [zone]), [zone])
+                        self.assertIs(smbprobe._only_breakpoints_in(PID, zone), want)
+
+    def test_the_whole_look_counts_the_ones_in_swap(self):
+        page = os.sysconf("SC_PAGE_SIZE")
+        for flags, want in ((1 << 62, ["rewritten"]), (1 << 62 | 1 << 61, [])):
+            with self.subTest(flags), tempfile.TemporaryDirectory() as d, mock.patch.object(smbprobe, "PROC", d), \
+                    mock.patch.object(smbprobe, "_env_and_tracer", lambda pid: ([], True)), \
+                    mock.patch.object(smbprobe, "_exe", lambda pid: "/x"), \
+                    mock.patch.object(smbprobe, "only_breakpoints", lambda *a, **k: False):
+                os.mkdir(f"{d}/{PID}")
+                with open(f"{d}/{PID}/smaps", "w") as f:
+                    f.write(f"0-{page:x} r-xp 00000000 fd:01 7    /lib/x.so\nAnonymous:  0 kB\nSwap:  4 kB\n")
+                with open(f"{d}/{PID}/pagemap", "wb") as f:
+                    f.write(struct.pack("<Q", flags))
+                self.assertEqual([c for c, _ in smbprobe._proc_trust(PID) if c == "rewritten"], want)
+
 
 class AuditLog(Base):
     """sensors._audit_poll: sin una línea nueva no se lee el registro."""
@@ -198,6 +236,23 @@ class AuditLog(Base):
         self.write("audit.log", "")
         self.assertEqual(self.polls(), 1)
 
+    def test_rotated_and_the_new_one_does_not_open_once(self):
+        self.line(time.time() - 60)
+        os.rename(self.log, self.log + ".1")
+        self.line(time.time() - 60, 2)
+        real = open
+
+        def fails(path, *a, **k):
+            if str(path) == self.log:
+                raise OSError(24, "too many open files")
+            return real(path, *a, **k)
+        with mock.patch.object(sensors, "open", fails, create=True):
+            self.assertEqual(self.polls(), 1)
+        self.assertEqual(self.polls(), 1)               # en la llamada siguiente, sin esperar a otra línea
+        kept = json.loads(Path(self.d, sensors.AUDIT_TAIL_STATE).read_text())
+        self.assertEqual((kept["ino"], kept["off"]), (os.stat(self.log).st_ino, os.path.getsize(self.log)))
+        self.assertEqual(self.polls(3), 0)
+
 
 class AuditWakeStops(unittest.TestCase):
     """auditwake espera sin plazo: stop() lo despierta."""
@@ -214,6 +269,22 @@ class AuditWakeStops(unittest.TestCase):
         w.stop()
         self.assertFalse(w.thread.is_alive())
         self.assertLess(time.monotonic() - t0, 2)
+
+    def test_without_the_bell_nothing_stays_open(self):
+        from arx.modules import events
+        fd = os.open(os.devnull, os.O_RDONLY)
+        libc = types.SimpleNamespace(inotify_init1=lambda flags: fd, inotify_add_watch=lambda *a: 1)
+
+        def no_pipe(flags):
+            raise OSError(24, "too many open files")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(events, "_libc", lambda: libc), \
+                mock.patch.object(auditwake.os, "pipe2", no_pipe, create=True):
+            w = auditwake._Watcher(lambda why: None, f"{d}/audit.log")
+            with self.assertRaises(OSError):
+                w.arm()
+        self.assertEqual(w.fd, -1)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
 
 
 def _event(wd, mask, name=b""):
@@ -233,9 +304,13 @@ class Slices(Base):
         import select
         self.watch.fd, self.watch.paths, self.watch.wds = self.r, ("U", "S"), {1: "U", 2: "S"}
         self.watch.moved, self.watch.tried, self.watch.poller = True, 0.0, select.poll()
+        self.watch.set_at = time.monotonic()
         self.watch.poller.register(self.r, select.POLLIN)
-        self.added = []
-        self.watch._add = self.added.append
+        self.added, self.gone = [], []
+        self.there = {"U": 1, "S": 2}                   # como inotify: a la misma carpeta, el mismo número
+        self.watch._add = lambda p: self.added.append(p) or (
+            p in self.there and self.watch.wds.update({self.there[p]: p}))
+        self.watch.libc = types.SimpleNamespace(inotify_rm_watch=lambda fd, wd: self.gone.append(wd))
         self.acc = kguard.Accounts.__new__(kguard.Accounts)
         self.acc.root, self.acc.watch, self.acc.slices_kept = "/x", self.watch, None
         self.entries, self.walks = [("user-1000.slice", True, 11)], []
@@ -261,6 +336,8 @@ class Slices(Base):
 
     def test_without_the_watch_it_is_walked_every_time(self):
         self.ask()
+        self.there = {"S": 2}
+        self.added.clear()
         os.write(self.w, _event(1, kguard.IN_IGNORED))
         self.watch.wait(1)
         self.assertEqual([self.ask() for _ in range(3)], [1, 1, 1])
@@ -273,6 +350,27 @@ class Slices(Base):
         self.ask()
         self.acc.slices_kept = (time.monotonic() - kguard.SLICES_FULL_S, {})
         self.assertEqual(self.ask(), 1)
+
+    def test_the_watch_is_put_again_on_what_is_there_now(self):
+        for there, walks, left in (({"U": 1, "S": 2}, [0, 0], []), ({"U": 3, "S": 2}, [1, 0], [1]),
+                                   ({"S": 2}, [1, 1], [3])):
+            with self.subTest(there):
+                self.ask()
+                self.gone.clear()
+                self.there = there
+                self.assertEqual(self.ask(), 0)
+                self.watch.set_at -= kguard.SLICES_FULL_S
+                self.assertEqual(([self.ask(), self.ask()], self.gone), (walks, left))
+                self.assertEqual(self.watch.wds, {wd: p for p, wd in there.items()})
+
+    def test_a_session_noticed_elsewhere_puts_the_watch_on_the_new_one(self):
+        self.ask()
+        self.there = {"U": 3, "S": 2}
+        self.assertEqual(self.ask(), 0)
+        os.write(self.w, _event(2, kguard.IN_MOVED_TO, b"1001"))
+        self.assertEqual(self.watch.wait(1), {1001})
+        self.assertEqual((self.ask(), self.watch.wds, self.gone), (1, {2: "S", 3: "U"}, [1]))
+        self.assertEqual(self.ask(), 0)
 
 
 class UnitCgroup(Base):
@@ -316,6 +414,43 @@ class UnitCgroup(Base):
         self.k._foreign_full["arx.service"] -= selfprotect.FOREIGN_FULL_S
         self.assertEqual(self.sweep(), 1)
 
+    def test_the_units_are_not_walked_in_the_same_pass(self):
+        units = ["arx.service", "arx-gate.service", "arx-dnsearly.service"]
+        self.patch(selfprotect, "_identity_units", lambda: units)
+        clock, at = [1e6], {u: [] for u in units}
+        self.patch(selfprotect, "time", types.SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+        for _ in range(1000):
+            self.sweep()
+            for u in self.walks:
+                at[u].append(clock[0])
+            clock[0] += 2
+        for u in units:
+            gaps = [b - a for a, b in zip(at[u], at[u][1:])]
+            self.assertLessEqual(max(gaps), selfprotect.FOREIGN_FULL_S)
+            self.assertLessEqual(len(at[u]), 2000 / selfprotect.FOREIGN_FULL_S + 2)
+        later = [t for u in units for t in at[u][1:]]   # la primera vez, todas
+        self.assertEqual(len(later), len(set(later)))
+
+    def test_a_long_list_is_read_to_the_end(self):
+        pids = list(range(100000, 100900))
+        text, real = "".join(f"{p}\n" for p in pids), os.pread
+        path = self.write("procs", text)
+        self.write("stat", "nr_descendants 0\nnr_dying_descendants 0\n")
+        root = types.SimpleNamespace(stat=lambda d: os.stat(self.d),
+                                     open=lambda p, flags: os.open(os.path.join(self.d, p.rsplit(".", 1)[1]), flags))
+        view = contextlib.nullcontext((root, "x", True))
+        self.patch(selfprotect, "_cg_view", lambda r: view)
+        self.patch(selfprotect, "_unit_root", lambda unit, r: r)
+        # como el núcleo: en cada lectura, una página como mucho y sin partir una línea
+        self.patch(os, "pread", lambda fd, n, off: real(fd, min(n, 4096 // 7 * 7), off))
+        look = selfprotect.UnitView()
+        self.addCleanup(look.files.close)
+        ino = os.stat(self.d).st_ino
+        self.assertEqual(look.look("arx.service"), (ino, 0, pids))
+        self.patch(selfprotect, "UNIT_VIEW_BYTES", len(text) - 7)
+        self.assertEqual(look.look("arx.service"), (ino, 0, None))   # no cabe: no se da a medias
+        self.assertTrue(os.path.exists(path))
+
     def test_what_is_kept_open_answers_now_and_is_opened_again_when_it_is_gone(self):
         path, opened = self.write("procs", "10\n"), []
         kept = cgroupfs.KeptFiles()
@@ -353,6 +488,80 @@ class Mounts(unittest.TestCase):
                 b = fusefence._table()
             self.assertEqual((len(a["mounts"]), len(b["mounts"])), (1, 2))
             self.assertEqual(b["points"], {"/", "/mnt"})
+
+    def table(self, d, text):
+        """Una tabla de montajes de prueba y su reloj."""
+        os.mkdir(f"{d}/self")
+        with open(f"{d}/self/mountinfo", "w") as f:
+            f.write(text)
+        clock = [1000.0]
+        for name, new in (("PROC", d), ("_hung", {}), ("_changed", lambda: False),
+                          ("time", types.SimpleNamespace(monotonic=lambda: clock[0])),
+                          ("_cache", {"now": {**fusefence._cache["now"], "at": None, "raw": None}})):
+            p = mock.patch.object(fusefence, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        return clock
+
+    def test_a_mark_that_ends_is_judged_again(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = self.table(d, "1 0 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /nas rw - nfs4 h:/x rw\n")
+            dev = fusefence._table()["by_id"][2]["dev"]
+            for left in (20.0, 10.0):                   # en el trabajador: la marca llega en cada encargo
+                fusefence.adopt_hung([["/nas", dev, left]])
+                self.assertTrue(fusefence.risky("/nas/x"))
+                clock[0] += 9
+            clock[0] += 2
+            fusefence.adopt_hung([])
+            self.assertIsNone(fusefence.risky("/nas/x"))
+            fusefence.note_hung("/nas", 30, dev)        # y en quien la pone
+            self.assertTrue(fusefence.risky("/nas/x"))
+            clock[0] += 31
+            self.assertIsNone(fusefence.risky("/nas/x"))
+
+    def test_what_another_thread_puts_meanwhile_stays(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = self.table(d, "1 0 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /nas rw - nfs4 h:/x rw\n")
+            old, real = fusefence._table(), open
+            for change in ("newer", "mark"):
+                clock[0] += 6
+                once = [1]
+
+                def meanwhile(path, *a, **k):
+                    f = real(path, *a, **k)
+                    if once:
+                        once.clear()
+                        if change == "mark":
+                            fusefence.note_hung("/nas", 60, old["by_id"][2]["dev"])
+                        else:
+                            fusefence._cache["now"] = {**old, "at": clock[0], "raw": "newer"}
+                    return f
+                with self.subTest(change), mock.patch.object(fusefence, "open", meanwhile, create=True):
+                    got = fusefence._table()
+                    self.assertIs(got, fusefence._cache["now"])
+                    if change == "newer":
+                        self.assertEqual(got["raw"], "newer")
+                    else:
+                        self.assertEqual([m["point"] for m in got["untrusted"]], ["/nas"])
+
+    def test_a_notice_is_not_lost_when_another_thread_puts_an_older_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.table(d, "1 0 8:1 / / rw - ext4 /dev/a rw\n")
+            old, real, notices = fusefence._table(), open, [True]
+            with real(f"{d}/self/mountinfo", "a") as f:
+                f.write("2 1 0:50 / /mnt rw - ext4 /dev/b rw\n")
+            once = [1]
+
+            def meanwhile(path, *a, **k):
+                if once:
+                    once.clear()
+                    fusefence._cache["now"] = {**old}
+                return real(path, *a, **k)
+            with mock.patch.object(fusefence.sys, "platform", "linux"), \
+                    mock.patch.object(fusefence, "_changed", lambda: bool(notices and notices.pop())), \
+                    mock.patch.object(fusefence, "open", meanwhile, create=True):
+                self.assertEqual(fusefence._table()["points"], {"/", "/mnt"})
+            self.assertEqual(fusefence._cache["now"]["points"], {"/", "/mnt"})
 
 
 class MountNumber(unittest.TestCase):

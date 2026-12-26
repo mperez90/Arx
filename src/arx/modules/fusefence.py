@@ -43,10 +43,11 @@ PROC = "/proc"
 FUSECTL = "/sys/fs/fuse/connections"
 FUSE_CONF = ("/etc/fuse.conf", "/etc/fuse3.conf")
 TTL_S = 5.0   # la tabla se relee como mucho cada esto (o al cambiar su contenido: es barata de leer)
+TABLE_TRIES = 4   # veces que se vuelve a leer si otro hilo la cambia mientras tanto
 _lock = threading.Lock()
 # La tabla en vigor es un diccionario que nadie cambia: se pone otro (una lectura no la copia ni la ve a medias)
 _cache: dict = {"now": {"at": None, "raw": None, "mounts": (), "untrusted": (), "devs": frozenset(), "by_id": {},
-                        "points": frozenset()}}
+                        "points": frozenset(), "until": 0.0}}
 # punto de montaje → (hasta cuándo no se toca, su dispositivo): lo dejó colgado a Arx (hangguard, fsworker). Revisión L4
 # (B3): por el MONTAJE, no por el texto de la ruta: si ese montaje desaparece (o en su sitio hay otro), la marca se va
 _hung: dict[str, tuple] = {}
@@ -157,29 +158,39 @@ def _changed_locked() -> bool:
 
 
 def _table() -> dict:
-    now = time.monotonic()
-    with _lock:
-        c = _cache["now"]
-    changed = sys.platform.startswith("linux") and _changed()
-    if c["at"] is not None and 0 <= now - c["at"] < TTL_S and not changed:
-        return c
-    try:
-        with open(f"{PROC}/self/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
-            raw = f.read()   # entera (revisión L4, B4: cortarla a 4 MiB dejaba fuera montajes de un nodo grande)
-    except OSError:
-        raw = ""
-    if raw == c["raw"] and c["at"] is not None:
-        c = {**c, "at": now}
+    """La tabla en vigor. Se pone una nueva solo en el sitio de la que se leyó al entrar: si otro hilo la cambió entre
+    medias (una más nueva, o una marca de colgado), se empieza otra vez con la suya. El juicio (`untrusted`) vale hasta
+    `until`: cuando caduca la primera de las marcas de colgado con las que se hizo."""
+    changed, new = False, None
+    for _ in range(TABLE_TRIES):
+        now = time.monotonic()
         with _lock:
-            _cache["now"] = c
-        return c
-    mounts = tuple(parse(raw))
-    bad = tuple(m for m in mounts if untrusted(m))
-    c = {"at": now, "raw": raw, "mounts": mounts, "untrusted": bad, "devs": frozenset(m["dev"] for m in bad),
-         "by_id": {m["id"]: m for m in mounts}, "points": frozenset(m["point"] for m in mounts)}
-    with _lock:
-        _cache["now"] = c
-    return c
+            c = _cache["now"]
+        changed = (sys.platform.startswith("linux") and _changed()) or changed   # el aviso llega una sola vez
+        judged = c["at"] is not None and now < c["until"]
+        if judged and 0 <= now - c["at"] < TTL_S and not changed:
+            return c
+        try:
+            with open(f"{PROC}/self/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+                raw = f.read()   # entera (revisión L4, B4: cortarla a 4 MiB dejaba fuera montajes de un nodo grande)
+        except OSError:
+            raw = ""
+        if raw == c["raw"] and judged:
+            new = {**c, "at": now}
+        else:
+            with _lock:
+                until = min((u for u, _dev in _hung.values() if u > now), default=float("inf"))
+            mounts = tuple(parse(raw))
+            bad = tuple(m for m in mounts if untrusted(m))
+            new = {"at": now, "raw": raw, "until": until, "mounts": mounts, "untrusted": bad,
+                   "devs": frozenset(m["dev"] for m in bad), "by_id": {m["id"]: m for m in mounts},
+                   "points": frozenset(m["point"] for m in mounts)}
+        with _lock:
+            if _cache["now"] is c:
+                _cache["now"] = new
+                return new
+    invalidate()   # no se pudo poner: la siguiente llamada la lee
+    return new
 
 
 def invalidate() -> None:

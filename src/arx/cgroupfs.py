@@ -623,17 +623,27 @@ class KeptFiles:
         self.fds: dict = {}
         self.lock = threading.Lock()      # quien cierra uno no lo hace mientras otro hilo lo lee
 
-    def read(self, key, opener, n: int = 64) -> str:
+    @staticmethod
+    def _pread(fd: int, n: int, whole: bool) -> str:
+        data = part = os.pread(fd, n, 0)
+        while whole and part and len(data) < n:
+            part = os.pread(fd, n - len(data), len(data))
+            data += part
+        return data.decode("ascii", "replace")
+
+    def read(self, key, opener, n: int = 64, whole: bool = False) -> str:
+        """Hasta `n` bytes. `whole`: hasta el final (de una lista larga, el núcleo da en cada lectura una página como
+        mucho, aunque quede más): con menos de `n`, está entera."""
         with self.lock:
             fd = self.fds.get(key)
             if fd is not None:
                 try:
-                    return os.pread(fd, n, 0).decode("ascii", "replace")
+                    return self._pread(fd, n, whole)
                 except OSError:
                     self._drop(key)
             fd = self.fds[key] = opener()
             try:
-                return os.pread(fd, n, 0).decode("ascii", "replace")
+                return self._pread(fd, n, whole)
             except OSError:
                 self._drop(key)
                 raise

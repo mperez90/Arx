@@ -85,7 +85,12 @@ class _Watcher:
                                   | IN_DONT_FOLLOW) < 0:
             os.close(fd)
             return False
-        self.fd, self.bell = fd, os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            self.bell = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            os.close(fd)
+            raise
+        self.fd = fd
         self._sync(to_end=True)   # lo que ya estaba escrito no es nuevo
         return True
 
