@@ -58,6 +58,7 @@ NAMES = {
     "T1105": "Ingress Tool Transfer",
     "T1110": "Brute Force",
     "T1110.003": "Brute Force: Password Spraying",
+    "T1133": "External Remote Services",
     "T1136.001": "Create Account: Local Account",
     "T1195.001": "Supply Chain Compromise: Compromise Software Dependencies and Development Tools",
     "T1195.002": "Supply Chain Compromise: Compromise Software Supply Chain",
@@ -149,6 +150,8 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "gateway_changed": ("T1557.002",), "gateway_contested": ("T1557.002",), "dhcp_changed": ("T1557.003",),
     "dhcp_rogue": ("T1557.003",), "iface_promiscuous": ("T1040",),
     "box_address": ("T1557",),    # 0.1.3: un contenedor con la dirección de red de otro
+    "mute_listener": ("T1205",),         # 0.1.3: quien recibe y no contesta nunca
+    "nat_port": ("T1133",),               # 0.1.3: una puerta nueva desde fuera
     "raw_socket": ("T1040", "T1095"),    # 0.1.3: un socket de paquete o crudo en un servicio que no lo tenía
     "learned_bad": ("T1071",),   # 0.1.2 · egreso: lo aprendido, vuelto a contrastar
     "table_emptied": ("T1686",), "nft_table_changed": ("T1686",), "cut_late": ("T1686",),   # 0.1.2 · egreso: los servicios vigilados, sin su corte

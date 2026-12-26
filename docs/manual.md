@@ -3700,6 +3700,11 @@ witness. `arx witness agents` shows the last count. The server does not take its
 address the beat comes from is scanned, and only if the server has it on an interface. UDP ports are checked by the
 cross-view inside (section 10.5).
 
+Behind a NAT (a home or office router, a cloud public address) the open ports belong to the router, so the witness does
+not scan it unless you say the public address is yours: `arx witness nat-ok <server>` on the witness (`--remove` to
+stop). Then the server notes which of its ports each call of its witness reaches, and learns which public port leads to
+which port inside. `arx witness status` lists them, and Arx alerts (medium) when a new one appears.
+
 **Isolation from the provider.** The cloud firewall is not on the server's machine: nothing on the server can undo it.
 With the provider's token kept on the witness (never on the watched server), when a server reports a critical kernel
 rootkit through its sealed log, the witness can put a cloud firewall on it that only lets your SSH in and its beat and

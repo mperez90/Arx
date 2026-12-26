@@ -763,7 +763,7 @@ def check_accounts(c: dict) -> dict:
 
 def check_witness(c: dict) -> dict:
     """¿Alguien de fuera notaría que Arx se para? Y ¿el registro de incidentes sigue intacto?"""
-    from arx.modules import logchain, response, witness
+    from arx.modules import logchain, natmap, response, witness
     st = witness.status()
     parts, fixes, status = [], [], OK
     head = logchain.head()
@@ -794,6 +794,8 @@ def check_witness(c: dict) -> dict:
             fixes.append(tr("sudo arx witness test  ·  is the guard running? is the witness reachable?"))
         else:
             parts.append(tr("witness {w}: beat accepted {age} ago", w=name, age=_human_age(now - ok_at)))
+            if isinstance(t.get("nat"), dict) and not t["nat"].get("on"):     # 0.1.3: podría mirar desde fuera, y nadie se lo ha pedido
+                parts.append(natmap.told(t))
     dm = st["deadman"]
     if dm.get("url"):
         if dm.get("ok") is False:

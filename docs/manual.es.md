@@ -3749,6 +3749,12 @@ witness port-ok <servidor> <puerto>` en el testigo. `arx witness agents` enseña
 toma las llamadas de su testigo por un escaneo. Solo se escanea la dirección desde la que llega el latido, y solo si
 el servidor la tiene en una interfaz. Los puertos UDP los comprueba la vista cruzada de dentro (sección 10.5).
 
+Detrás de un NAT (el router de una casa o una oficina, la dirección pública de una nube) los puertos abiertos son del
+router, así que el testigo no lo escanea salvo que digas que la dirección pública es tuya: `arx witness nat-ok
+<servidor>` en el testigo (`--remove` para dejarlo). Entonces el servidor apunta a cuál de sus puertos llega cada
+llamada de su testigo, y sabe qué puerto público lleva a cuál de dentro. `arx witness status` los enseña, y Arx avisa
+(medio) cuando aparece uno nuevo.
+
 **Aislar desde el proveedor.** El cortafuegos de la nube no está en la máquina del servidor: nada en el servidor puede
 deshacerlo. Con el token del proveedor guardado en el testigo (nunca en el servidor vigilado), cuando un servidor
 avisa por su registro sellado de un rootkit de núcleo crítico, el testigo puede ponerle un cortafuegos de nube que
