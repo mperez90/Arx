@@ -295,6 +295,27 @@ class TheReport(unittest.TestCase):
                 self.assertEqual(unexpected({"two": "x", "four": "y"}, "arx_"), {"four": "y"})
 
 
+@unittest.skipUnless(_ready(), "pide root y el LSM bpf activo")
+class ThePinnedSet(unittest.TestCase):
+    """El conjunto de códigos, fijado de verdad en bpffs."""
+
+    def test_it_keeps_the_name_it_was_given(self):
+        """Fijado con el nombre que el gate anotó antes: secret_sets lo lista y el gate siguiente lo adopta entero."""
+        name = bpflsm.new_set_name()
+        g = bpflsm.SecretGuard.create((os.getpid(), kshield.start_ticks(os.getpid())), name=name)
+        try:
+            self.assertEqual(os.path.basename(g.path), name)
+            self.assertIn(g.path, bpflsm.secret_sets())
+            again = bpflsm.SecretGuard.adopt(g.path, g.ids)
+            try:
+                self.assertEqual(again.ids, g.ids)
+            finally:
+                again.close()
+        finally:
+            g.unpin()
+        self.assertNotIn(name, [os.path.basename(p) for p in bpflsm.secret_sets()])
+
+
 class TheList(unittest.TestCase):
     """Todo lo que carga programas en el código está en COVERED, y cada uno con una prueba que existe."""
 
@@ -450,22 +471,6 @@ class EveryProgram(unittest.TestCase):
         me = (os.getpid(), kshield.start_ticks(os.getpid()))
         with self.every(*(k.decode() for _h, _l, _b, k in bpflsm.SEC_PROGRAMS)):
             self.closing(bpflsm.SecretGuard.create(me, pin=False))
-
-    def test_secret_guard_pinned_with_its_name(self):
-        """Fijado con el nombre que el gate anotó antes: secret_sets lo lista y el gate siguiente lo adopta entero."""
-        name = bpflsm.new_set_name()
-        g = bpflsm.SecretGuard.create((os.getpid(), kshield.start_ticks(os.getpid())), name=name)
-        try:
-            self.assertEqual(os.path.basename(g.path), name)
-            self.assertIn(g.path, bpflsm.secret_sets())
-            again = bpflsm.SecretGuard.adopt(g.path, g.ids)
-            try:
-                self.assertEqual(again.ids, g.ids)
-            finally:
-                again.close()
-        finally:
-            g.unpin()
-        self.assertNotIn(name, [os.path.basename(p) for p in bpflsm.secret_sets()])
 
     def test_lineage_and_cover(self):
         clear = kshield.PinStore(base=PINS, create=False).clear

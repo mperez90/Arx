@@ -15381,6 +15381,8 @@ ES = {
         'contenla, o di que es legítima (con tu código: queda en el registro)',
     'account {user} ({level}) has what does not fit: {list}':
         'la cuenta {user} ({level}) tiene lo que no encaja: {list}',
+    'nothing says someone is misusing it, but it is easier to take than it should be: ask for a key or a second factor, or say it is legitimate':
+        'nada dice que alguien la use mal, pero es más fácil de tomar de lo que debería: pide una llave o un segundo factor, o di que es legítima',
     'signals like these are how a stolen or planted account shows: contain it, or say it is legitimate':
         'señales así son como se nota una cuenta robada o plantada: contenla, o di que es legítima',
     'Nothing to accept.':
@@ -15441,4 +15443,39 @@ ES = {
         'NO se contuvo la cuenta {name}: no se pudo hacer nada del plan.',
     'The details, on the server:  arx users contain {name}':
         'El detalle, en el servidor:  arx users contain {name}',
+    # 0.1.3 · la memoria de los servicios frente a sus ficheros (memint)
+    'restarting the service gives it back the code of its files: do it from another session, after keeping the evidence; Arx does not stop the service people log in with':
+        'al reiniciar el servicio vuelve a tener el código de sus ficheros: hazlo desde otra sesión, después de guardar las pruebas; Arx no para el servicio con el que se entra',
+    'remove the library and reinstall the packages of the service, with another session open; Arx does not stop the service people log in with':
+        'quita la biblioteca y reinstala los paquetes del servicio, con otra sesión abierta; Arx no para el servicio con el que se entra',
+    '{at}: a registered probe that is not at the start of a function':
+        '{at}: una sonda registrada que no está al inicio de una función',
+    'memory that comes from no file':
+        'memoria que no viene de ningún fichero',
+    '{at}: the code jumps to {to}':
+        '{at}: el código salta a {to}',
+    "{at}: the code is not the file's":
+        '{at}: el código no es el del fichero',
+    '{object}: the call to {symbol} goes to {to}':
+        '{object}: la llamada a {symbol} va a {to}',
+    'this server has a tool that patches running programs without restarting them, and this is how it does it: check that it has just applied a patch':
+        'este servidor tiene una herramienta que aplica parches a los programas en marcha sin reiniciarlos, y lo hace así: comprueba que acaba de aplicar uno',
+    'a library rewritten in place or a tracing tool leaves this too: restart the service and see whether it comes back':
+        'esto también lo deja una biblioteca reescrita en su sitio o una herramienta de trazas: reinicia el servicio y mira si vuelve',
+    'nothing in the system changes the code of a running service like this: whoever did it can take over what the service does, also who gets in. Keep the evidence (the process and the file of the target), restart the service from another session and, if it comes back, treat the server as compromised':
+        'nada del sistema cambia así el código de un servicio en marcha: quien lo hizo puede decidir lo que hace el servicio, también quién entra. Guarda las pruebas (el proceso y el fichero de destino), reinicia el servicio desde otra sesión y, si vuelve, da el servidor por comprometido',
+    'the code of {exe} (pid {pid}) in memory is not what its files say: {what}':
+        'el código de {exe} (pid {pid}) en memoria no es el de sus ficheros: {what}',
+    '{exe} (pid {pid}) has loaded {path}, which is not what its package installed':
+        '{exe} (pid {pid}) ha cargado {path}, que no es lo que instaló su paquete',
+    '{exe} (pid {pid}) still has {path} loaded: its file was replaced or removed during a package operation, and it is not the one the packages have now':
+        '{exe} (pid {pid}) sigue con {path} cargado: su fichero se cambió o se quitó durante una operación de paquetes y no es el que tienen hoy los paquetes',
+    '{exe} (pid {pid}) has loaded {path} from a file that is no longer on disk, and no package update explains it':
+        '{exe} (pid {pid}) ha cargado {path} de un fichero que ya no está en el disco, y ninguna actualización de paquetes lo explica',
+    '{exe} (pid {pid}) has loaded {path}, which belongs to no package':
+        '{exe} (pid {pid}) ha cargado {path}, que no es de ningún paquete',
+    'restart the service: if it was the package operation, it will not come back':
+        'reinicia el servicio: si fue la operación de paquetes, no volverá',
+    'a library or a PAM module inside a service that checks passwords sees them all and decides who gets in: if you installed it yourself, accept it; if not, keep a copy, reinstall the package of the service (and libpam) and change the passwords used since then':
+        'una biblioteca o un módulo PAM dentro de un servicio que comprueba contraseñas las ve todas y decide quién entra: si la instalaste tú, acéptala; si no, guarda una copia, reinstala el paquete del servicio (y libpam) y cambia las contraseñas usadas desde entonces',
 }
