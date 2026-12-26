@@ -10,6 +10,7 @@ import tempfile  # noqa: E402
 import threading  # noqa: E402
 import types  # noqa: E402
 import unittest  # noqa: E402
+from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
@@ -548,6 +549,14 @@ class Findings(unittest.TestCase):
 
 
 class TreeBudgetCommand(unittest.TestCase):
+    def setUp(self):
+        from arx import config
+        d = tempfile.TemporaryDirectory()   # el estado del gate de quien pasa las pruebas no cuenta
+        self.addCleanup(d.cleanup)
+        p = mock.patch.object(config, "state_dir", lambda: Path(d.name))
+        p.start()
+        self.addCleanup(p.stop)
+
     def run_it(self, trees, path, value, ok=True):
         from arx import config
         from arx.modules import config_cli, response
