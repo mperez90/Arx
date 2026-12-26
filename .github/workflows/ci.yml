@@ -86,6 +86,7 @@ jobs:
         # alguna prueba pública que no está en la lista, con su porqué
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         env:
+          ARX_TESTS_JOBS: "4"
           ARX_TESTS_SKIPS: .github/skips/test.txt
         run: python scripts/run_tests.py -v
       - name: Seal the private log
@@ -153,7 +154,7 @@ jobs:
   test-el:
     if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -190,7 +191,7 @@ jobs:
             P=off; L=; [ -d /priv/tests ] && P=/priv && L=/privlogs/tests-el.log
             echo "▸ suite como usuario normal con $($PY --version)"
             S=.github/skips/test.txt
-            if ! su t -c "cd /home/t/arx && ARX_PRIVATE_TESTS=$P ARX_PRIVATE_LOG=$L ARX_TESTS_SKIPS=$S $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
+            if ! su t -c "cd /home/t/arx && ARX_PRIVATE_TESTS=$P ARX_PRIVATE_LOG=$L ARX_TESTS_SKIPS=$S ARX_TESTS_JOBS=4 $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
               # lo publico, siempre: sus FAIL/ERROR si los hay, lo que se salta sin estar en la lista y la cola del
               # registro aunque no haya nada de eso (sin el || true, pipefail cortaba aqui cuando grep no encontraba
               # nada); lo privado no esta: va a /privlogs
