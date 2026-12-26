@@ -37,6 +37,8 @@ on:
       - src/arx/modules/webopen.py
       - tests/test_0112_nucleo_carga_root.py
       - tests/test_0112_nucleo_uso_root.py
+      - tests/test_0112_cgvista4_root.py
+      - src/arx/modules/bpfring.py
       - scripts/ci-root-vm.sh
       - .github/workflows/kernels.yml
 
@@ -64,9 +66,12 @@ jobs:
       - name: Every program, and what Arx asks the kernel, in a VM with the newest one
         env:
           IMAGE: ${{ matrix.image }}
+          ARX_CI_CONTAINERS: "1"
         run: |
           bash scripts/ci-root-vm.sh "$IMAGE" "$RUNNER_TEMP/kernel-vm" -v -k 'test_0112_nucleo_carga_root.*' \
             -k 'test_0112_nucleo_uso_root.*' \
+            -k 'test_0112_cgvista4_root.ContainersStartWithEverythingOn.*' \
+            -k 'test_0112_cgvista4_root.OnTheRealKernel.test_a_container_with_its_cgroup_namespace_does_not_remount_the_systems' \
             -k 'test_0112_cob_kernel_root.Connector.*' \
             -k 'test_0112_lim_kernel_root.Shield.test_forged_root_credential_refused' \
             -k 'test_0112_lim_kernel_root.Shield.test_legitimate_credential_paths_are_quiet' \
