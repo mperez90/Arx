@@ -209,8 +209,9 @@ def _signal(pid, sig: int, **ident) -> bool:
         p.close()
 
 
-def record(entry: dict) -> None:
-    """Al registro de incidentes, nunca un secreto: claves de API, licencia, token del bot (DoD-9)."""
+def record(entry: dict) -> dict:
+    """Al registro de incidentes, nunca un secreto: claves de API, licencia, token del bot (DoD-9). Devuelve lo que dice
+    logchain.record de la línea: con `seq` si quedó sellada; si no, espera en la cola o fue sin sellar."""
     from arx.modules import logchain
 
     entry = {"at": _iso(_now()), **{k: _without_secrets(v) for k, v in entry.items()}}
@@ -218,9 +219,10 @@ def record(entry: dict) -> None:
     # el disco lleno, espera en memoria y se escribe al volver el sitio (revisión 0.1.2, 04-A1)
     info = logchain.record(_incidents_path(), entry)
     if "seq" not in info:   # sin sellar o en la cola: lo grave lo despierta quien la vuelque
-        return
+        return info
     if entry.get("sev") in ("high", "crit") or info.get("tamper"):
         logchain.written.set()  # el latido no espera a su minuto: lo grave sale del host en segundos
+    return info
 
 
 def _is_linux_root() -> bool:
