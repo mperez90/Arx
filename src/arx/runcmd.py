@@ -122,9 +122,16 @@ def untrusted_env_files() -> list[str]:
     otros pueden escribirlos)."""
     out = []
     for path in (ENVIRONMENT_FILE, *LOCALE_FILES, *_systemd_conf_files()):
-        if os.path.isfile(path) and not _trusted(path):
+        if os.path.isfile(path) and not _trusted(path) and not _read_by_its_name(path):
             out.append(path)
     return out
+
+
+def _read_by_its_name(path: str) -> bool:
+    """/etc/default/locale es de serie un enlace a /etc/locale.conf (Debian 13, Ubuntu 24.04): lo que dice se lee por el
+    otro nombre, así que no se ignora nada."""
+    target = root_link(path) if path in LOCALE_FILES else None
+    return target is not None and any(target == os.path.realpath(p) and _trusted(p) for p in LOCALE_FILES if p != path)
 
 
 def _kv(path: str) -> dict:
