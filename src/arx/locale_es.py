@@ -350,6 +350,11 @@ ES = {
         "los ficheros de Arx no coinciden con su paquete: {files}",
     "someone changed Arx itself: it may be an attempt to blind it":
         "alguien ha tocado a Arx: puede ser un intento de dejarlo ciego",
+    "while the window an account opened was open (arx protect unlock)":
+        "con la ventana de una cuenta abierta (arx protect unlock)",
+    "self-protection is off (arx protect off)": "la autoprotección está apagada (arx protect off)",
+    "for a transaction of the Arx package": "por una transacción del paquete de Arx",
+    "systemd is stopping the system": "systemd está parando el sistema",
     "Arx stopped: {why}":
         "Arx se detuvo: {why}",
     "someone tried to stop Arx's gate without an Arx account (SIGTERM from systemd: systemctl stop, restart or kill): "
@@ -2366,6 +2371,8 @@ ES = {
         'por {exe} (pid {pid}, uid {uid}{session})',
     '{n} of them run commands or grant trust and belong to no package: {files}':
         '{n} de ellos ejecutan órdenes o dan confianza y no son de ningún paquete: {files}',
+    'the same package that was here when Arx sealed this host; its repository already serves a newer version':
+        'el mismo paquete que ya estaba al sellar Arx este servidor; su repositorio ya sirve una versión más nueva',
     'the installed version is not served by a signed repository':
         'la versión instalada no la sirve ningún repositorio firmado',
     "'{path}' belongs to Arx itself: it is not restored or quarantined":

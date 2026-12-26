@@ -533,13 +533,13 @@ def ran(pid: int, birth: int, exe: str, wait: float = 0.1) -> os.stat_result | N
     return None
 
 
-def gave(pid: int, birth: int, wait: float = 0.1) -> tuple[list[dict], bool]:
+def gave(pid: int, birth: int, wait: float = 0.1, since: float | None = None) -> tuple[list[dict], bool]:
     """Los programas con poderes que ejecutó ese proceso, por orden y también si ya ejecuta otra cosa: los apuntes de
     `_ran`. `ns` y `then` (CLOCK_MONOTONIC, el de los avisos del conector) son de cuando se leyó cada aviso, nunca antes
-    de que se abriera el fichero. Espera, como mucho `wait`, a que se haya leído lo que el núcleo ya encoló: lo segundo
-    que devuelve es si se leyó."""
+    de que se abriera el fichero. Espera, como mucho `wait`, a que se haya leído lo que el núcleo encoló hasta `since`
+    (ahora, si no se dice): lo segundo que devuelve es si se leyó."""
     from arx.modules import execfanwatch
-    read, runs = execfanwatch.caught_up(wait, since=time.monotonic()), []
+    read, runs = execfanwatch.caught_up(wait, since=time.monotonic() if since is None else since), []
     with _cond:
         r = _ran.get(pid)
         while r is not None and r["birth"] in (None, birth) and time.monotonic() - r["at"] <= RAN_S:

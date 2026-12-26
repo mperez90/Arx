@@ -1002,19 +1002,24 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     lists = _lists_sig()
     relook = lists != store.get("lists")    # M2: con índices nuevos, lo «local» se vuelve a mirar (una versión que
     store["lists"] = lists                  # hoy no sirve nadie puede servirla mañana un repositorio firmado)
+    began = _first_sealed(pkgs)
     for key, s in inst.items():
         data, _p = aptchain.installed_md5sums(s["name"], s["arch"])
         md5d, cfd = _digest(data), _conf_digest(s["conffiles"])
         rec = pkgs.get(key)
         if rec is None:
             pkgs[key] = {"ver": s["version"], "md5": md5d, "cf": cfd, "lvl": "tofu" if first else "pending",
-                         "at": int(now)}
+                         "at": int(now), **({"first": True} if first else {})}
             if not first and state != "tampered":
                 pkgs[key]["txn"] = True     # A1: instalado ahora; dpkg usó un .deb que Arx tiene que poder ver
                 todo.insert(0, key)
             else:
                 todo.append(key)
         elif rec.get("ver") == s["version"] and rec.get("md5") == md5d and rec.get("cf") == cfd:
+            if not rec.get("first") and (rec.get("lvl") == "tofu" or (rec.get("lvl") == "local" and rec.get("at") == began
+                                         and not any(rec.get(k) for k in ("bad", "changed", "txn", "prev")))):
+                # del primer sello, hecho por una versión que no lo anotaba
+                rec = pkgs[key] = {**rec, "first": True}
             if (rec.get("bad") or {}).get("kind") == "tamper":   # se volvió a dejar como estaba: lo dicho, dicho está
                 rec = dict(rec)
                 rec.pop("bad", None)
@@ -1818,6 +1823,33 @@ def manifest_ok(pkg: str, md5sums_path: str | None = None) -> bool | None:
     if st is not None and st["version"] == rec.get("ver"):
         return False   # la misma versión con otro manifiesto: no se juzga con él (la pasada dirá si es firmado)
     return None
+
+
+FIRST_SEAL_MIN = 20   # el primer sello anota de golpe todo el sistema, con la misma hora
+
+
+def _first_sealed(pkgs: dict) -> int | None:
+    """La hora del primer sello en un registro que no lo anotaba: la más antigua, si la comparten muchos paquetes."""
+    ats = [r.get("at") for r in pkgs.values() if isinstance(r, dict) and isinstance(r.get("at"), int)]
+    return min(ats) if ats and ats.count(min(ats)) >= FIRST_SEAL_MIN else None
+
+
+def from_the_start(pkg: str) -> bool:
+    """¿El paquete sigue tal cual estaba al sellar este host por primera vez (misma versión, mismo manifiesto, mismos
+    conffiles, sin nada en contra)? Un host al día de ayer tiene paquetes cuya versión los índices de hoy ya no listan:
+    dpkg o passwd con una actualización pendiente no son por eso un .deb suelto. Lo que entre después de Arx no pasa por
+    aquí: su registro nace «pending» y solo vale lo que diga la firma."""
+    rec, valid = _judged(pkg)
+    if not valid or not rec or not rec.get("first") or rec.get("lvl") not in ("tofu", "local"):
+        return False
+    if any(rec.get(k) for k in ("bad", "changed", "txn", "prev")):
+        return False
+    st = _status_for(pkg)
+    if st is None or st.get("version") != rec.get("ver") or _conf_digest(st["conffiles"]) != rec.get("cf"):
+        return False
+    from arx.modules import aptchain
+    data, _p = aptchain.installed_md5sums(st["name"], st["arch"])
+    return _digest(data) == rec.get("md5")
 
 
 def conffiles_ok(pkg: str) -> bool | None:
