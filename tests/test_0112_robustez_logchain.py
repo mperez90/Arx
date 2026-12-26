@@ -384,9 +384,11 @@ class Rotation(_RotationBase):
         pending = logchain._load_state()
         self.assertEqual(pending["rotating"]["seq"], st["seq"] + 1)   # el disco aún dice el fichero de antes
         self.assertEqual(pending["seq"], st["seq"])
+        real({**pending, "keep_gap_told": 0})                # dicho del fichero que se apartó: no vale para el nuevo
         info = self.add("después")
         self.assertFalse(info["tamper"])
         self.assertFalse(logchain._load_state().get("rotating"))
+        self.assertNotIn("keep_gap_told", logchain._load_state())
         rep = logchain.verify(self.log, history=True)
         self.assertTrue(rep["ok"], rep["problems"])
 

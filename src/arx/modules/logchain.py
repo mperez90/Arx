@@ -2291,6 +2291,7 @@ def _finish_rotation(st: dict, fst: os.stat_result, path: Path) -> dict:
         st.update(seq=rot["seq"], head=rot["head"], size=rot["size"], ino=rot["ino"], dev=rot["dev"],
                   month=time.strftime("%Y-%m", time.gmtime()),
                   **{k2: rot[k2] for k2 in ("keep", "keep_seq", "keep_start", "hot_seq") if k2 in rot})
+        st.pop("keep_gap_told", None)   # era un sitio del fichero que se apartó
         ident = _file_ident(Path(path).with_name(str(rot.get("file") or "")))
         if ident and not any(e.get("name") == ident["name"] for e in st.get("rotated") or [] if isinstance(e, dict)):
             st["rotated"] = [*(st.get("rotated") or []), ident]

@@ -959,13 +959,13 @@ def git_command(argv: list[str]) -> str:
 
 
 GIT_RUNS_MAX = 256
-_git_runs: collections.OrderedDict = collections.OrderedDict()   # pid -> {"exe", "command", "ended"}
+_git_runs: collections.OrderedDict = collections.OrderedDict()   # pid -> {"exe", "command", "start", "proc", "ended"}
 
 
 def observe_exec(pid: int, proc: str = "/proc") -> None:
     """Del hilo del conector, por cada exec: se apunta el git que arranca, porque `git prune` acaba antes de que se lean
     sus borrados. Solo si el fichero que corre es el que este servidor tiene en esa ruta."""
-    from arx.modules import exeid
+    from arx.modules import born, exeid
     _git_runs.pop(pid, None)   # ese pid ya es otra cosa
     try:
         exe = os.readlink(f"{proc}/{pid}/exe")
@@ -978,7 +978,7 @@ def observe_exec(pid: int, proc: str = "/proc") -> None:
         return
     while len(_git_runs) >= GIT_RUNS_MAX:
         _git_runs.popitem(last=False)
-    _git_runs[pid] = {"exe": exe, "command": command, "ended": None}
+    _git_runs[pid] = {"exe": exe, "command": command, "start": born._start_ticks(pid, proc), "proc": proc, "ended": None}
 
 
 def observe_exit(pid: int) -> None:
@@ -988,9 +988,20 @@ def observe_exit(pid: int) -> None:
 
 
 def git_run(pid: int) -> dict | None:
-    """El git apuntado con ese pid, si acaba de acabar."""
+    """El git apuntado con ese pid, si acaba de acabar. Su final lo dice el conector o, si ese aviso no llegó, que el
+    proceso ya no esté."""
+    from arx.modules import born
     run = _git_runs.get(pid)
-    if run is None or (run["ended"] is not None and time.monotonic() - run["ended"] > PROC_TTL_S):
+    if run is None:
+        return None
+    if run["ended"] is None:
+        now = born._start_ticks(pid, run["proc"])
+        if now is None:
+            run["ended"] = time.monotonic()
+        elif run["start"] is not None and now != run["start"]:
+            _git_runs.pop(pid, None)   # el mismo número, otro proceso
+            return None
+    if run["ended"] is not None and time.monotonic() - run["ended"] > PROC_TTL_S:
         return None
     return run
 

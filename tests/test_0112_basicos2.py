@@ -220,6 +220,23 @@ class AGitThatIsGone(GitKeepsItsStore):
         ransomware._git_runs[9]["ended"] -= ransomware.PROC_TTL_S + 1
         self.assertEqual(self.gone(), 1, "acabó hace rato")
 
+    def stat(self, start):
+        with open(os.path.join(self.proc, "9", "stat"), "w", encoding="utf-8", newline="\n") as f:
+            f.write("9 (git) S " + "0 " * 18 + f"{start} 0 0\n")
+
+    def test_its_end_is_known_without_the_connector(self):
+        self.stat(700)
+        self.starts("git", "prune")
+        self.assertIsNone(ransomware.git_run(9)["ended"], "sigue vivo")
+        os.unlink(os.path.join(self.proc, "9", "stat"))
+        self.assertEqual(self.gone(), 0, "acaba de irse")
+        ransomware._git_runs[9]["ended"] -= ransomware.PROC_TTL_S + 1
+        self.assertEqual(self.gone(), 1, "se fue hace rato")
+        self.stat(700)
+        self.starts("git", "prune")
+        self.stat(900)
+        self.assertEqual(self.gone(), 1, "el mismo número, otro proceso")
+
     def test_it_is_bounded(self):
         for pid in range(ransomware.GIT_RUNS_MAX + 40):
             os.makedirs(os.path.join(self.proc, str(pid)), exist_ok=True)
