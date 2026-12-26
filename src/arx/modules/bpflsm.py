@@ -4147,13 +4147,13 @@ class SecretGuard:
         fds: dict[str, int] = {}
         path = None
         try:
-            for name, (ks, vs, n, kname) in SEC_MAP_SPECS.items():
-                fds[name] = map_create(ks, vs, n, kname,
-                                       flags=BPF_F_RDONLY_PROG if name in SEC_RDONLY_PROG else 0)
-            ids = {name: map_info(fd)["id"] for name, fd in fds.items()}
-            for name, mid in ids.items():
+            for key, (ks, vs, n, kname) in SEC_MAP_SPECS.items():
+                fds[key] = map_create(ks, vs, n, kname,
+                                      flags=BPF_F_RDONLY_PROG if key in SEC_RDONLY_PROG else 0)
+            ids = {key: map_info(fd)["id"] for key, fd in fds.items()}
+            for key, mid in ids.items():
                 map_update(fds["ids"], struct.pack("<I", mid),
-                           struct.pack("<I", IDS_ANY_FD if name in SEC_ANY_FD else 1))
+                           struct.pack("<I", IDS_ANY_FD if key in SEC_ANY_FD else 1))
             map_update(fds["occupied"], struct.pack("<I", 0), struct.pack("<I", SET_SCHEMA))
             map_update(fds["who"], who_key(me[0], ROLE_GATE, me[1]), struct.pack("<I", 1))
             map_update(fds["lead"], struct.pack("<I", LEAD_GATE), who_key(me[0], ROLE_GATE, me[1]))
@@ -4176,9 +4176,9 @@ class SecretGuard:
                 kdev = kernel_dev(st.st_dev)
                 map_update(fds["pins"], file_key(kdev, st.st_ino), struct.pack("<I", 1))
                 map_update(fds["pins"], file_key(kdev, 0), struct.pack("<I", 1))      # el bpffs entero: no se desmonta
-                for name in SEC_MAPS + SEC_OPTIONAL + SEC_LINKS:
-                    if name in fds:
-                        obj_pin(fds[name], os.path.join(path, name))
+                for key in SEC_MAPS + SEC_OPTIONAL + SEC_LINKS:
+                    if key in fds:
+                        obj_pin(fds[key], os.path.join(path, key))
         except BaseException:
             for fd in fds.values():
                 try:

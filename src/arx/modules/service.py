@@ -1039,15 +1039,20 @@ def _owed_units() -> list[str]:
 
 @serialized("self_seal")
 def enable_owed() -> bool:
-    """Habilita lo apuntado; lo que no se pueda ahora sigue apuntado (lo reintenta el guardián). ¿No queda nada?"""
+    """Habilita lo apuntado, y antes escribe lo que la actualización no llegó a escribir; lo que no se pueda ahora sigue
+    apuntado (lo reintenta el guardián). ¿No queda nada?"""
     path = config.state_dir() / UNITS_OWED
     if not os.path.exists(path):
         return True
     noted, sealed = _owed_units(), sealed_units()
-    # la que aún no está en su sitio la escribe la actualización: hasta entonces, apuntada. Si ya se selló y no está, la
-    # quitó alguien, y eso lo dice `self_check`
+    absent = [p for p in _units() if p not in sealed and not os.path.exists(p)] if noted else []
+    command = _own_command(sealed) if absent else None
+    if command:
+        texts = {**_slice_texts(), **_unit_texts(*command)}
+        say_not_written(place_units({p: texts[p] for p in absent if p in texts})[1])
+    # si ya se selló y no está, la quitó alguien, y eso lo dice `self_check`
     owed = [p for p in noted if os.path.exists(p) or p not in sealed]
-    if owed:
+    if any(map(os.path.exists, owed)):
         systemctl("daemon-reload", check=False, timeout=20)
     left = []
     for p in owed:

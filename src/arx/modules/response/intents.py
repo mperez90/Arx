@@ -326,14 +326,22 @@ def _stopped_of(rv) -> dict:
     return {p: births.get(str(p)) for p in pids or [] if isinstance(p, int)}
 
 
+def _hot_stop(it: dict) -> bool:
+    return it.get("kind") == "hot_stop" or str(it.get("fp_key") or "").startswith("hot_stop|")
+
+
+def under_way() -> list[dict]:
+    """Las contenciones que alguien está haciendo ahora mismo, sin las paradas en caliente (esas esperan la decisión)."""
+    return [it for it in _load_intents() if not _hot_stop(it) and _intent_writer_alive(it)]
+
+
 def drop_stop_intents(stopped: dict) -> None:
     """Retira las intenciones de SIGSTOP en caliente de esos procesos (registrados ya, o soltados)."""
     if not stopped:
         return
     for it in _load_intents():
         rv = it.get("revert") if isinstance(it.get("revert"), dict) else {}
-        if (it.get("kind") == "hot_stop" or str(it.get("fp_key") or "").startswith("hot_stop|")) \
-                and rv.get("tool") == "sigstop":
+        if _hot_stop(it) and rv.get("tool") == "sigstop":
             mine = _stopped_of(rv)
             if mine and all(p in stopped and (stopped[p] is None or b is None or stopped[p] == b)
                             for p, b in mine.items()):
