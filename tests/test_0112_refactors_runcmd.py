@@ -669,6 +669,27 @@ class Sudopath4(unittest.TestCase):
         with mock.patch.object(runcmd, "chain_writers", lambda path, label=None: [f"{path}: uid 1000"]):
             self.assertIsNone(runcmd.root_link(link))               # lleva a algo de otro: lo de siempre
 
+    def test_a_link_to_the_other_locale_file_is_read_by_that_name(self):
+        """Debian 13 y Ubuntu 24.04: /etc/default/locale es un enlace a /etc/locale.conf."""
+        me = os.stat(self.d).st_uid
+        conf = self.write("locale.conf", "LANG=es_ES.UTF-8\n")
+        link = os.path.join(self.d, "locale")
+        os.symlink("locale.conf", link)
+        other = os.path.join(self.d, "elsewhere")
+        os.symlink(self.write("store/locale", "LANG=C\n"), other)
+        with mock.patch.object(runcmd, "_root_owned", lambda st: st.st_uid == me), \
+                mock.patch.object(runcmd, "chain_writers", lambda path, label=None: []), \
+                mock.patch.object(runcmd, "ENVIRONMENT_FILE", os.path.join(self.d, "none")), \
+                mock.patch.object(runcmd, "SYSTEMD_CONF", ()):
+            with mock.patch.object(runcmd, "LOCALE_FILES", (link, conf)):
+                self.assertEqual(runcmd.system_locale(), {"LANG": "es_ES.UTF-8"})
+                self.assertEqual(runcmd.untrusted_env_files(), [])
+                os.chmod(conf, 0o666)                                # ya no es solo de root: se dicen los dos
+                self.assertEqual(runcmd.untrusted_env_files(), [link, conf])
+                os.chmod(conf, 0o644)
+            with mock.patch.object(runcmd, "LOCALE_FILES", (other, conf)):
+                self.assertEqual(runcmd.untrusted_env_files(), [other])   # lleva a otro sitio: lo de siempre
+
 
 class TheGateStillRunsNothing(unittest.TestCase):
     """En el gate, runcmd.run no es un camino aparte: la barrera lo para y el diario nombra a quien llamó."""
