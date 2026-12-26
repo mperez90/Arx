@@ -364,6 +364,7 @@ kill -CONT "$GUARD"
 step "algo general rompe varios servicios de paquete a la vez: esos se miran y no se paran; lo demás se sigue impidiendo"
 start_gate
 gate_mode prevent
+start_gate   # con el modo nuevo desde el arranque, sin contar con cuándo lo relee
 for u in motd-news e2scrub_all logrotate cron; do
     printf '#!/bin/sh\necho ran >> %s\n' "/run/arxlab-ran.$u" > "/dev/shm/arxlab-$u.sh"; chmod 755 "/dev/shm/arxlab-$u.sh"
 done
@@ -381,7 +382,8 @@ for _ in $(seq 180); do break_open && break; sleep 1; done
 check "el guardián contesta de quién son y el gate pasa a mirarlos" break_open
 break_round
 check "y ya funcionan" bash -c "[ -s /run/arxlab-ran.motd-news ] && [ -s /run/arxlab-ran.e2scrub_all ] && [ -s /run/arxlab-ran.logrotate ]"
-OUT=$(as_service aparte "$SCRIPT_SHM")
+# por una shell del sistema, que cuenta lo que el kernel deniega (systemd-run solo lo deja en el journal)
+OUT=$(as_service aparte /bin/sh -c "$SCRIPT_SHM; echo rc=\$?"); echo "    otro servicio → $OUT"
 check "lo que no es de esos servicios se sigue denegando" denied_not_ran "$OUT"
 break_undo
 
@@ -393,6 +395,7 @@ for _ in $(seq 180); do gate_incidents && break; sleep 1; done
 check "el guardián es el mismo desde que arrancó" test "$(systemctl show -p MainPID --value arx)" = "$GUARD"
 systemctl stop arx; GUARD=""
 gate_mode observe   # lo que sigue es del kernel: el gate no lo impide
+start_gate          # y desde ya: el que corre relee el modo cada pocos segundos
 
 step "NoExecPaths (la propuesta de arx proposals): el kernel lo para, sin Arx en medio"
 cat > /etc/systemd/system/arxlab-ne.service <<UNIT
@@ -405,7 +408,7 @@ ne_says() {
   inv=$(systemctl show -p InvocationID --value arxlab-ne) || return 1
   [ -n "$inv" ] || return 1
   out=$(journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID="$inv" 2>/dev/null) || return 1
-  grep -qiE "$1" <<<"$out"
+  grep -qiE "$1" <<<"$out" || { sed 's/^/    dijo: /' <<<"$out"; return 1; }
 }
 systemctl daemon-reload; systemctl restart arxlab-ne; sleep 2
 check "sin la propuesta, el servicio ejecuta desde /tmp" ne_says '^ran'
@@ -416,7 +419,7 @@ profile._save({'subjects': {'system.slice/arxlab-ne.service': {'unit': 'arxlab-n
                'status': 'watching', 'exec_until': '2020-01-01T00:00:00+00:00'}}})
 print('    ', noexec.apply('noexec:arxlab-ne.service'))"
 systemctl restart arxlab-ne; sleep 2
-check "con ella (tras reiniciarlo), el kernel lo deniega" ne_says 'permission denied|rc=126'
+check "con ella (tras reiniciarlo), el kernel lo deniega" ne_says 'permission denied'   # EACCES, del montaje; el gate contesta EPERM
 py "
 from arx.modules import noexec
 print('    ', noexec.revert('noexec:arxlab-ne.service'))"

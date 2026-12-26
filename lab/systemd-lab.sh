@@ -347,10 +347,12 @@ if [ "$HELD" = si ]; then
 fi
 # alta12: apt purge pasa por arx uninstall (el gancho de dpkg): el permiso, el registro cerrado y avisado, los servicios,
 # el estado y, lo último, el contador; y el sistema queda como antes de instalar Arx
-v apt-get purge -y -qq arx >/dev/null 2>&1
+PURGE=$(v apt-get purge -y -qq arx 2>&1)
 # testigo: el contenedor contesta y which encuentra lo demás (sh)
 check "paquete retirado" bash -c "docker exec $VIC which sh >/dev/null && ! docker exec $VIC which arx >/dev/null"
-if wait_for 20 said "Arx uninstalled by $ACCT"; then pass "el chat sabe quién lo desinstaló"; else fail "el chat sabe quién lo desinstaló"; fi
+if wait_for 20 said "Arx uninstalled by $ACCT"; then pass "el chat sabe quién lo desinstaló"; else
+  fail "el chat sabe quién lo desinstaló"; tail -15 <<<"$PURGE" | sed 's/^/    /'
+fi
 ARX_AFTER=$(arx_traces)
 if [ "$ARX_AFTER" = "$ARX_BEFORE" ]; then
   pass "purgado, no queda nada de Arx: como antes de instalarlo"
