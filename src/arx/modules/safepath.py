@@ -297,8 +297,10 @@ def _put(path: str, data, mode: int, owner, label, beside: bool = False) -> bool
                 fd = -1
                 parent = os.path.dirname(os.path.abspath(path))
                 where = parent if tdfd == dfd else os.path.dirname(parent)
-                treeops.before_replace(path, os.path.join(where, tmp), data)
-            os.rename(tmp, name, src_dir_fd=tdfd, dst_dir_fd=dfd)
+                treeops.replace(path, os.path.join(where, tmp), data,
+                                lambda: os.rename(tmp, name, src_dir_fd=tdfd, dst_dir_fd=dfd))
+            else:
+                os.rename(tmp, name, src_dir_fd=tdfd, dst_dir_fd=dfd)
             placed = True
             try:
                 config.sync_dirfd(dfd)

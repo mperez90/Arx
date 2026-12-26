@@ -394,6 +394,19 @@ sys.stdin.read()
 class TheHandover(unittest.TestCase):
     """Los árboles de Arx sin gate, entre uno y otro: el guardián registrado escribe lo suyo; los demás, no."""
 
+    def with_leave(self, g, where, name):
+        """Otro proceso borra `name` con una autorización de una vez de `g`: su código de salida."""
+        p = subprocess.Popen([sys.executable, "-I", "-c", "import os, sys; sys.stdin.read(1); os.unlink(sys.argv[1])",
+                              os.path.join(where, name)], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        fd = os.open(where, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            g.allow_once(p.pid, kshield.start_ticks(p.pid), os.fstat(fd).st_ino, bpflsm.kernel_dev_of(fd), name,
+                         time.monotonic_ns() + 30 * 10**9)
+        finally:
+            os.close(fd)
+            p.communicate(b"x", timeout=60)
+        return p.returncode
+
     def test_the_guardian_works_while_there_is_no_gate(self):
         me, name = (os.getpid(), kshield.start_ticks(os.getpid())), bpflsm.new_set_name()
         where = tempfile.mkdtemp(prefix="arx-trees-", dir="/var/tmp")
@@ -438,6 +451,19 @@ class TheHandover(unittest.TestCase):
             self.assertTrue(bpflsm.trees_closed_to(got["path"], (1, 1)))
             seen = [a for a in bpflsm.drain_tries(g.fds["tries"], {})[0] if a["sender"] == me[0]]
             self.assertEqual(seen, [], "nada negado al guardián")
+            # registrado por quien se lo pasa (hand_set) y sin adoptarlo aún, los programas siguen contando con el que se fue:
+            # una autorización de este no la miran. En cuanto lo adopta, sí, sin esperar a su vuelta
+            self.assertNotEqual(self.with_leave(g, where, f"f{next(left)}"), 0, "todavía cuenta el anterior")
+            bpflsm.map_update(g.fds["who"], bpflsm.who_key(me[0], bpflsm.ROLE_GATE, me[1]), struct.pack("<I", 1))
+            self.assertFalse(g.leads())
+            self.assertNotEqual(self.with_leave(g, where, f"f{next(left)}"), 0, "registrado y sin adoptar")
+            new = bpflsm.SecretGuard.adopt(got["path"], got["ids"])
+            try:
+                self.assertTrue(new.leads())
+                self.assertEqual(self.with_leave(new, where, f"f{next(left)}"), 0, "recién adoptado")
+                self.assertNotEqual(other("rm", "-f"), 0, "sin autorización, no")
+            finally:
+                new.close()
             g.set_who({(*me[:1], bpflsm.ROLE_GATE, me[1])})
             self.assertFalse(bpflsm.trees_closed_to(got["path"], me))
             self.assertNotEqual(other("rm", "-f"), 0, "con el gate siguiente registrado")

@@ -13,9 +13,11 @@ os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
 import errno  # noqa: E402
+import inspect  # noqa: E402
 import io  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -23,7 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import obstime  # noqa: E402
-from arx.modules import bpflsm, selfprotect  # noqa: E402
+from arx.modules import bpflsm, selfprotect, treeops  # noqa: E402
 from arx.modules.bpflsm import assemble, exit_, ldx_dw, mov_imm, mov_reg  # noqa: E402
 from test_0112_pinroot import VM, _step  # noqa: E402
 
@@ -806,6 +808,50 @@ class TheGateWaitsToBeRegistered(unittest.TestCase):
         self.assertFalse(self.k._persist_auth(now=True))
         self.assertEqual(self.k._auth_unsaved.call_args[0][0].errno, errno.EPERM)
 
+    def test_what_it_tidies_while_starting_is_not_an_episode(self):
+        """Lo que pone al día al arrancar lo rehace igual el gate siguiente: ni mientras arranca ni después se toma por
+        algo sin guardar; lo que cambie luego, sí."""
+        self.k._auth_digest, self.k._starting = lambda: "tidied", True
+        self.assertFalse(self.k._persist_auth(now=True))
+        self.k._starting, self.k._auth_started = False, "tidied"
+        self.assertFalse(self.k._persist_auth(now=True))
+        self.k._auth_unsaved.assert_not_called()
+        self.assertTrue(self.k._auth_dirty and self.k._auth_later)
+        self.k._auth_digest = lambda: "a used code"
+        self.assertFalse(self.k._persist_auth(now=True))
+        self.k._auth_unsaved.assert_called_once()
+
+    def test_a_new_gate_says_when_it_has_started(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"ARX_STATE_DIR": d, "ARX_CONFIG_DIR": d}):
+            k = selfprotect.Keeper({})
+        self.assertIs(k._starting, False)
+        self.assertEqual(k._auth_started, k._auth_digest())
+
+    def test_its_mark_waits_out_of_the_trees(self):
+        """Con los árboles cerrados a este gate, la marca de /run y ninguna en el disco; abiertos, las dos."""
+        k = self.k
+        k.auth_unsaved, k._auth_snapshot, k._kernel_record = {"since": 1.0, "why": "EPERM"}, dict, lambda: None
+        with tempfile.TemporaryDirectory() as d:
+            run, disk = (os.path.join(d, n, "gate-unsaved") for n in ("run", "state"))
+            os.mkdir(os.path.dirname(disk))
+            with mock.patch.object(selfprotect, "_unsaved_paths", lambda: (run, disk)):
+                k._write_unsaved_mark()
+                self.assertEqual((os.path.exists(run), os.path.exists(disk)), (True, False))
+                self.assertTrue(k._unsaved_marked and k._mark_sig)
+                self.shut = False
+                k._write_unsaved_mark()
+                self.assertTrue(os.path.exists(disk))
+
+    def test_no_leave_is_given_before_the_programs_count_on_it(self):
+        """Recién adoptado el conjunto, `lead` aún dice el gate anterior: la autorización no serviría, y se contesta «set»
+        (la orden vuelve a pedirla)."""
+        k = self.k
+        k.sec, k._tree_allow = mock.Mock(), mock.Mock()
+        k.sec.leads.return_value = False
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 5)):
+            self.assertEqual(k._tree_let(9, "/etc/x"), "set")
+        k._tree_allow.return_value.assert_not_called()
+
     def test_only_for_as_long_as_the_trees_can_be_closed(self):
         self.assertTrue(self.k._trees_shut())
         self.k.started_mono -= bpflsm.TREE_LEFT_HOLD_NS / 1e9 + 6
@@ -852,6 +898,109 @@ class TheGateWaitsToBeRegistered(unittest.TestCase):
                 if tables.get("who"):      # el que consta con otro papel, solo si se pregunta por ese papel
                     self.assertTrue(bpflsm.trees_closed_to("/s", (1, 2), (bpflsm.ROLE_GUARD,)))
                     self.assertFalse(bpflsm.trees_closed_to("/s", (1, 2), (bpflsm.ROLE_GUARD, bpflsm.ROLE_GATE)))
+
+
+class TheAdopterLeads(unittest.TestCase):
+    """El gate que adopta un conjunto queda en `lead` al adoptarlo, no en la vuelta siguiente."""
+
+    def guard(self, who, fail=False):
+        g = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)
+        g.fds, g.who, self.lead = {"lead": 7}, set(who), {}
+
+        def update(fd, k, v):
+            if fail:
+                raise bpflsm.BpfError(errno.EPERM, "EPERM")
+            self.lead[k] = v
+        for name, new in (("map_update", update), ("_elem", lambda cmd, fd, k, v=None, flags=0: self.lead.get(k))):
+            p = mock.patch.object(bpflsm, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        return g
+
+    def test_it_is_this_gate_and_not_the_one_that_left(self):
+        me, slot = os.getpid(), struct.pack("<I", bpflsm.LEAD_GATE)
+        g = self.guard({(1, bpflsm.ROLE_GATE, 5), (me, bpflsm.ROLE_GATE, 9), (2, bpflsm.ROLE_GUARD, 3)})
+        self.lead[slot] = bpflsm.who_key(1, bpflsm.ROLE_GATE, 5)
+        self.assertFalse(g.leads())
+        g.take_lead()
+        self.assertEqual(self.lead, {slot: bpflsm.who_key(me, bpflsm.ROLE_GATE, 9)})
+        self.assertTrue(g.leads())
+
+    def test_who_is_not_the_gate_leaves_it(self):
+        g = self.guard({(1, bpflsm.ROLE_GATE, 5), (os.getpid(), bpflsm.ROLE_GUARD, 9)})
+        g.take_lead()
+        self.assertEqual(self.lead, {})
+        self.assertFalse(g.leads())
+
+    def test_a_set_without_it_and_one_that_fails(self):
+        g = self.guard({(os.getpid(), bpflsm.ROLE_GATE, 9)}, fail=True)
+        g.take_lead()                      # lo pone la vuelta
+        self.assertFalse(g.leads())
+        g.fds = {}
+        g.take_lead()
+        self.assertTrue(g.leads())
+
+    def test_adopting_is_what_does_it(self):
+        self.assertIn("g.take_lead()", inspect.getsource(bpflsm.SecretGuard.adopt))
+
+
+class ALeaveThatNoLongerHolds(unittest.TestCase):
+    """treeops: la autorización la dio un gate que ya no está cuando se usa: se pide otra vez, con tope."""
+
+    def run_it(self, denied, asked=True, awaited=True, err=errno.EPERM):
+        n = {"ask": 0, "do": 0}
+
+        def ask():
+            n["ask"] += 1
+            return asked
+
+        def do():
+            n["do"] += 1
+            if n["do"] <= denied:
+                raise PermissionError(err, "no")
+        with mock.patch.object(treeops, "_awaited", lambda: awaited), mock.patch.object(treeops.time, "sleep"):
+            try:
+                treeops._with_leave(ask, do)
+            except PermissionError:
+                return n["ask"], n["do"], "raised"
+        return n["ask"], n["do"], "done"
+
+    def test_asked_again_and_done(self):
+        self.assertEqual(self.run_it(0), (1, 1, "done"))
+        self.assertEqual(self.run_it(2), (3, 3, "done"))
+
+    def test_with_a_limit_and_only_when_it_can_help(self):
+        most = treeops.AGAIN + 1
+        self.assertEqual(self.run_it(99), (most, most, "raised"))
+        self.assertEqual(self.run_it(99, asked=False), (1, 1, "raised"), "no hizo falta pedirla")
+        self.assertEqual(self.run_it(99, awaited=False), (1, 1, "raised"), "nadie se la cierra")
+        self.assertEqual(self.run_it(99, err=errno.EACCES), (1, 1, "raised"))
+
+    def test_removing_and_replacing_go_through_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, real, left = os.path.join(d, "x"), os.unlink, [1]
+            open(p, "w").close()
+
+            def unlink(path, *a, **k):
+                if left:
+                    left.pop()
+                    raise PermissionError(errno.EPERM, "no")
+                return real(path, *a, **k)
+            with mock.patch.object(treeops, "_ask_first", lambda what, q: True), \
+                    mock.patch.object(treeops, "_awaited", lambda: True), mock.patch.object(treeops.time, "sleep"), \
+                    mock.patch.object(treeops.os, "unlink", unlink):
+                self.assertTrue(treeops.remove(p))
+            done, tries = [], [1]
+
+            def put():
+                if tries:
+                    tries.pop()
+                    raise PermissionError(errno.EPERM, "no")
+                done.append(1)
+            with mock.patch.object(treeops, "before_replace", lambda *a: True), \
+                    mock.patch.object(treeops, "_awaited", lambda: True), mock.patch.object(treeops.time, "sleep"):
+                treeops.replace("/etc/x", "/etc/y", b"", put)
+            self.assertEqual(done, [1])
 
 
 class ASetThatWillNeverHaveRoom(unittest.TestCase):

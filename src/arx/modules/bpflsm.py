@@ -4853,6 +4853,7 @@ class SecretGuard:
         g.dir_fd = set_dir_fd(path)
         g.unheld = g.hold_links(off)
         g.hold_mount()
+        g.take_lead()
         return g
 
     def hold_mount(self, mountinfo: str = "/proc/1/mountinfo") -> int | None:
@@ -5130,6 +5131,34 @@ class SecretGuard:
             map_delete(fd, key)
         except OSError:
             pass
+
+    def _own_lead(self) -> bytes | None:
+        """La clave de este proceso como gate registrado, si lo está."""
+        mine = [e for e in self.who if e[0] == os.getpid() and e[1] == ROLE_GATE]
+        return who_key(*max(mine)) if mine else None
+
+    def take_lead(self) -> None:
+        """El gate que adopta el conjunto, en `lead` nada más registrarlo quien se lo pasa: hasta entonces los programas de
+        los árboles siguen contando con el anterior, que ya no vive, y no miran las autorizaciones que dé este. Quien lo
+        adopta sin ser el gate no lo toca. Si falla, lo pone la vuelta (set_who)."""
+        key = self._own_lead()
+        if key is None or "lead" not in self.fds:
+            return
+        try:
+            map_update(self.fds["lead"], struct.pack("<I", LEAD_GATE), key)
+        except OSError:
+            pass
+
+    def leads(self) -> bool:
+        """¿Cuentan los programas con este proceso como gate? Lo que diga `lead`; un conjunto de antes, sin él, sí."""
+        if "lead" not in self.fds:
+            return True
+        key = self._own_lead()
+        try:
+            return key is not None and \
+                _elem(BPF_MAP_LOOKUP_ELEM, self.fds["lead"], struct.pack("<I", LEAD_GATE), b"\0" * 16) == key
+        except OSError:
+            return False
 
     def set_lead(self) -> None:
         """pinroot: `lead` con lo que hay en `who` del gate y del relevo (o vacío): lo que mira sec_name_program para

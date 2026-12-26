@@ -80,15 +80,18 @@ trace_on() {
 }
 trace_show() {
     python3 -c 'import time; print("      reloj: mono %.3f = %s" % (time.monotonic(), time.strftime("%T")))'
-    grep -v '^#' "$TR/trace" | grep -i arx | head -40
+    # los de Arx por su nombre y por su proceso: los hilos sin nombre propio salen como «python3»
+    local pids
+    pids=$(pgrep -d '|' -f 'arx (run|gate|protect|relay)|/usr/bin/arx')
+    grep -v '^#' "$TR/trace" | grep -iE "arx|-(${pids:-0}) " | tail -60
     ausearch -k arxlab -i 2>/dev/null | grep -E 'type=(SYSCALL|PATH)' | grep -v 'type=CONFIG' | cut -c1-330 | tail -60
     apy "import json, time
 from arx import config
 for line in (config.state_dir() / 'gate_events.jsonl').read_text(errors='replace').splitlines():
     e = json.loads(line)
     if float(e.get('at') or 0) >= float(sys.argv[1]) - 30:
-        print('     ', time.strftime('%T', time.localtime(float(e['at']))), str({k: v for k, v in e.items() if k != 'at'})[:260])" "$T0" | head -40
-    journalctl -u arx -u arx-gate --since "@$((T0 - 30))" --no-pager -o short-precise | cut -c1-230 | head -90
+        print('     ', time.strftime('%T', time.localtime(float(e['at']))), str({k: v for k, v in e.items() if k != 'at'})[:260])" "$T0" | tail -60
+    journalctl -u arx -u arx-gate --since "@$((T0 - 30))" --no-pager -o short-precise | cut -c1-230 | tail -120
 }
 trace_on >"$WORK/trace" 2>&1 || cat "$WORK/trace"
 T0=$(date +%s); T_ON=$T0

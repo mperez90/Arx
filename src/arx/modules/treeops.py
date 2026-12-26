@@ -32,6 +32,7 @@ UNIT_PREFIXES = ("arx.", "arx-")     # los mismos que el programa del núcleo (b
 WAIT_S = 15.0        # el gate aún comprueba a quien pregunta: lo que espera la orden, como mucho
 BACK_S = 45.0        # con el gate reiniciándose y los árboles cerrados a este proceso: lo que se le espera, como mucho
 BACK_AGAIN_S = 120.0  # y si no volvió, lo que tarda este proceso en volver a esperarlo
+AGAIN = 3         # cuántas veces más se pide y se intenta lo que el núcleo negó con la autorización dada (_with_leave)
 TMP_NAME = ".arx-tmp"
 # clase (a): lo que no tiene copia sellada (el almacén del gate, el registro y las llaves): en el estado, por el
 # principio del nombre. Nadie lo quita, lo reemplaza ni lo vacía por una orden; solo el gate y el guardián. El registro
@@ -215,32 +216,53 @@ def _ask_gate(req: dict) -> str | None:
         time.sleep(0.5)
 
 
-def _ask_first(what: str, p: str) -> None:
-    """Antes de borrar `p`: la autorización, si hace falta. Lanza Refused, sin haberlo tocado, si el gate dice que no."""
+def _ask_first(what: str, p: str) -> bool:
+    """Antes de borrar `p`: la autorización, si hace falta (True si se pidió). Lanza Refused, sin haberlo tocado, si el gate
+    dice que no."""
     if not protected(p) or in_tmp(p) or not os.path.lexists(p) or _direct():
-        return
+        return False
     why = _ask_gate({"op": "tree_remove", "what": what, "path": _real(p)})
     if why:
         raise Refused(p, why)
+    return True
 
 
-def before_replace(path: str, tmp: str, data: bytes) -> None:
-    """Justo antes de poner el temporal `tmp` (ya escrito y cerrado) como la unidad de Arx `path`: la autorización para
+def _with_leave(ask, do) -> None:
+    """Pide la autorización (`ask`: True si hizo falta) y lo hace. Si entre la respuesta y el hecho cambió el gate, la que dio
+    el de antes ya no vale y el núcleo lo niega: se pide otra vez, hasta AGAIN veces, y luego el error lo ve quien llamó."""
+    for left in range(AGAIN, -1, -1):
+        asked = ask()
+        try:
+            return do()
+        except PermissionError as e:
+            if not asked or not left or e.errno != errno.EPERM or not _awaited():
+                raise
+        time.sleep(0.5)
+
+
+def replace(path: str, tmp: str, data: bytes, do) -> None:
+    """Pone (`do`, el rename) el temporal `tmp` (ya escrito y cerrado) como la unidad de Arx `path`, con la autorización para
     ese nombre y ese contenido. Lanza Refused si el gate dice que no."""
+    _with_leave(lambda: before_replace(path, tmp, data), do)
+
+
+def before_replace(path: str, tmp: str, data: bytes) -> bool:
+    """La autorización para poner `tmp` como `path` (replace). True si hizo falta pedirla. Lanza Refused si el gate dice
+    que no."""
     if _direct():
-        return
+        return False
     why = _ask_gate({"op": "tree_replace", "path": _real(path), "tmp": _real(tmp), "sha256": hashlib.sha256(data).hexdigest()})
     if why:
         raise Refused(path, why)
+    return True
 
 
 def remove(path, missing_ok: bool = True) -> bool:
     """Borra un fichero (o un enlace) de un sitio de Arx. True si se borró; False si no estaba (con `missing_ok`). Si el
     gate no lo autoriza, Refused."""
     p = str(path)
-    _ask_first("unlink", p)
     try:
-        os.unlink(p)
+        _with_leave(lambda: _ask_first("unlink", p), lambda: os.unlink(p))
         return True
     except FileNotFoundError:
         if missing_ok:
@@ -254,9 +276,8 @@ def rmdir(path, missing_ok: bool = False) -> bool:
     p = str(path)
     if not _empty(p):   # uno con algo dentro falla igual, y su autorización se quedaría sin gastar
         raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), p)
-    _ask_first("rmdir", p)
     try:
-        os.rmdir(p)
+        _with_leave(lambda: _ask_first("rmdir", p), lambda: os.rmdir(p))
         return True
     except FileNotFoundError:
         if missing_ok:

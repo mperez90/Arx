@@ -4968,6 +4968,7 @@ class Keeper:
 
     def __init__(self, cfg: dict | None, watch_path=None):
         self.cfg = cfg or {}
+        self._starting = True          # lo que cambie del estado hasta el final de aquí se rehace igual de lo leído
         # un gate que arranca a mitad de un apagado que seguía el anterior (su marca en /run): el disco reposa desde ya,
         # antes de escribir nada, hasta que la primera vuelta del hilo que lo sigue decide (ver _resume)
         self._resume_at = self._shutdown_mark()
@@ -5148,6 +5149,7 @@ class Keeper:
         self.lin = None                         # 0.1.2 · lim-kernel: el linaje (marcas que el núcleo hereda en fork)
         self.lin_why: str | None = None
         self.lin_lock = threading.Lock()        # H14: lo cargan el repaso y el hilo arx-kcover, el primero que llegue
+        self._auth_started, self._starting = self._auth_digest(), False
 
     def _held(self) -> dict:
         return dict(self.accts.get("secrets") or {})
@@ -5389,10 +5391,13 @@ class Keeper:
     def _persist_later(self, loose: bool) -> bool:
         """El estado del gate, con los árboles aún cerrados a él (_trees_shut): se queda en memoria y se escribe en cuanto
         está registrado (_sync_secrets). Lo que no se puede perder si muere antes (un código, un fallo que no estaba en lo
-        leído) deja la marca de siempre."""
+        leído) deja la marca de siempre, en /run (_write_unsaved_mark). Lo que pone al día al arrancar no: el gate siguiente
+        lo rehace igual del mismo estado."""
         self._auth_dirty = self._auth_later = True
-        loaded = getattr(self, "_auth_loaded", None)
-        if not loose and (loaded is None or self._auth_digest() != loaded):
+        if loose or getattr(self, "_starting", False):
+            return False
+        now = self._auth_digest()
+        if now is None or now not in (getattr(self, "_auth_loaded", None), getattr(self, "_auth_started", None)):
             self._auth_unsaved(PermissionError(errno.EPERM, "the gate is not registered yet"))
         return False
 
@@ -12189,9 +12194,10 @@ class Keeper:
         self._write_unsaved_mark()
 
     def _write_unsaved_mark(self) -> None:
-        """tmpleak4 (a): la marca, con lo que no cupo (en cada fallo: va siempre al día), y su huella para vigilarla."""
+        """tmpleak4 (a): la marca, con lo que no cupo (en cada fallo: va siempre al día), y su huella para vigilarla. Con los
+        árboles cerrados a este gate (_trees_shut), solo la de /run: la del disco, si al registrarse sigue sin guardarse."""
         info = {**self.auth_unsaved, "state": self._auth_snapshot()}
-        self._unsaved_marked = _unsaved_mark(info) or getattr(self, "_unsaved_marked", False)
+        self._unsaved_marked = _unsaved_mark(info, disk=not self._trees_shut()) or getattr(self, "_unsaved_marked", False)
         run = _unsaved_paths()[0]
         self._mark_sig = _file_sha(run) if run is not None else None
         self._kernel_record()
@@ -12576,6 +12582,9 @@ class Keeper:
         st = _stat(pid) if isinstance(pid, int) else None
         if allow is None or st is None:
             return "set"
+        leads = getattr(self.sec, "leads", None)
+        if callable(leads) and leads() is False:
+            return "set"      # los programas aún cuentan con el gate anterior y no la mirarían: que lo vuelva a pedir
         try:
             fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
         except OSError:
@@ -21365,8 +21374,8 @@ def _unsaved_paths() -> tuple:
     return tuple(out)
 
 
-def _unsaved_mark(info: dict) -> bool:
-    """Deja la marca donde se pueda. True si quedó alguna. La de /run, entera o nada (temporal y rename): lleva el estado
+def _unsaved_mark(info: dict, disk: bool = True) -> bool:
+    """Deja la marca donde se pueda (la de junto al estado, solo con `disk`). True si quedó alguna. La de /run, entera o nada (temporal y rename): lleva el estado
     (tmpleak4) y una a medias no se cree; si no se puede escribir, se quita la de antes, que ya no está al día."""
     run, state = _unsaved_paths()
     done = False
@@ -21378,7 +21387,7 @@ def _unsaved_mark(info: dict) -> bool:
         except OSError:
             with contextlib.suppress(OSError):
                 treeops.remove(run, missing_ok=False)
-    if state is not None:
+    if state is not None and disk:
         try:
             fd = os.open(state, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
                          0o600)
