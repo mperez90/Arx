@@ -192,7 +192,7 @@ v ufw --force disable >/dev/null
 docker exec -d "$ATT" python3 /src/lab/systemd/fake-telegram.py
 sleep 1
 vpy "from arx import config, totp
-cfg = config.load_config()
+cfg = config.load_config_disk() or {}
 cfg['notify'] = {'telegram_chat_id': '4242', 'telegram_interactive': True, 'telegram_api': 'http://$ATTACKER_IP:8081', 'min_sev': 'high'}
 config.save_config(cfg)
 sec = config.load_secrets()
@@ -286,7 +286,8 @@ check "también renombrado a .pkg" bash -c "docker exec $VIC test -f /root/viejo
 # testigo: el directorio con el paquete está en el contenedor
 check "y dentro de un directorio con -R" bash -c "docker exec $VIC test -f /root/viejo/dir/x.deb && ! docker exec $VIC dpkg -R -i /root/viejo/dir >/dev/null 2>&1"
 ARX_VER=$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' src/arx/__init__.py)   # la del árbol, no una escrita a mano (0.1.1)
-check "Arx sigue en su versión ($ARX_VER)" bash -c "docker exec $VIC dpkg -l arx | grep -q '^ii .*${ARX_VER}'"
+DEB_VER=$(sed -E 's/(a|b|rc)([0-9]+)$/~\1\2/' <<<"$ARX_VER")   # como la escribe build-deb.sh: 0.1.3rc1 → 0.1.3~rc1
+check "Arx sigue en su versión ($DEB_VER)" bash -c "docker exec $VIC dpkg -l arx | grep -q '^ii .*${DEB_VER}'"
 check "el intento queda en el registro" v bash -c "grep -q 'without a permit' /var/lib/arx/incidents.jsonl"
 
 step "zona de retención con el systemd de Ubuntu 22.04: el guardián puede morir, y desinstalar no se cuelga"
