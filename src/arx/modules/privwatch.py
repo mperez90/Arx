@@ -69,6 +69,8 @@ AWAIT_S = 0.25         # cada cuánto se vuelve a mirar un exec que tarda en ter
 AWAIT_MAX_S = 60.0     # y lo más que se espera al que no se sabe si sigue dentro
 LOSSY_S = 5.0          # sin lector propio: lo que dura la duda tras perder avisos
 AWAIT_MAX = 4096
+SETTLE_NS = 2_000_000  # un exec que ya había terminado al leer su cambio: lo que tarda su aviso en estar en la cola
+LOADING_NS = 50_000_000   # lo que puede llevar cargándose un programa que se lee en un procesador
 AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE = 11, 12, 13, 14, 23
 AUXV_MAX = 1024
 UNSET = 0xFFFFFFFF
@@ -107,9 +109,13 @@ _sudo_root: dict = {}          # pid de un sudo que ya es root → nacimiento (s
 _sudo_cmd: dict = {}           # pid de un sudo → (nacimiento, la orden que pidió; "" si es una shell, None si ninguna)
 # tgid → un cambio de credenciales que explica el programa que se está cargando: falta que termine su exec
 _await: collections.OrderedDict = collections.OrderedDict()
-_plain: dict = {}              # tgid → (dev, ino) del programa que da poderes y que su exec cargó sin darle ninguno
-_fcaps: dict = {}              # tgid → las capacidades que le dejó el exec de un programa con capacidades de fichero
-# tgid → ((real, efectivo) leídos al terminar su exec, lo que dejaría ese exec según el aviso de antes): no casaban
+# tgid → (dev, ino, hasta cuándo) del programa que da poderes y que su exec cargó sin darle ninguno. Se lee de /proc
+# después del aviso de ese exec, y entonces puede correr ya lo del siguiente: ante un cambio anterior a «hasta cuándo» no
+# dice nada seguro (_noted_at)
+_plain: dict = {}
+_fcaps: dict = {}              # tgid → (las capacidades que le dejó el exec de un programa que las lleva, hasta cuándo)
+_ended: collections.OrderedDict = collections.OrderedDict()     # tgid → instante del último exec suyo que terminó
+# tgid → (cuándo se leyó, lo que dejó su exec según los avisos): lo leído al terminar el exec no casaba con ello
 _ahead: collections.OrderedDict = collections.OrderedDict()
 _state: dict = {"since": None, "events": 0, "uid": 0, "gid": 0, "ptrace": 0, "elevations": 0, "stopped": 0,
                 "lost": 0, "lost_at": 0.0, "known_suid": frozenset(), "known_fcaps": frozenset(), "admins": None,
@@ -152,9 +158,9 @@ def feed(data: bytes, enforce=None, idle_ns: int = 0) -> None:
             elif what == PROC_EVENT_GID:
                 on_gid(b, c, d, ts, enforce, tid=a)
             elif what == PROC_EVENT_FORK:
-                on_fork(b, d, enforce)
+                on_fork(b, d, enforce, ts)
             elif what == PROC_EVENT_EXEC:
-                on_exec(b)
+                on_exec(b, ts)
             elif what == PROC_EVENT_PTRACE:
                 if d:
                     on_ptrace(b, d)
@@ -236,6 +242,7 @@ def resync(enforce=None, proc: str | None = None) -> list[dict]:
     for gone in [p for p in list(_creds) if p not in pids]:
         _creds.pop(gone, None)
         _gcreds.pop(gone, None)
+        _ended.pop(gone, None)
     _ahead.clear()
     _plain.clear()                         # pudo ejecutar otra cosa en lo que se perdió: se apunta otra vez, abajo
     _fcaps.clear()
@@ -438,7 +445,8 @@ def _read_loop(sock, enforce, stop=lambda: False) -> None:
     while not stop():
         # con un exec a medias se despierta también sin avisos; tras una pérdida, no espera: hasta vaciar la cola el núcleo no
         # vuelve a avisar de otra (netlink), y al vaciarla se mira /proc otra vez
-        want = 0.0 if _state["behind"] else AWAIT_S if _await else cnsilence.BEAT_S
+        want = 0.0 if _state["behind"] else cnsilence.BEAT_S if not _await else \
+            SETTLE_NS / 1e9 if any(w.get("passed") for w in list(_await.values())) else AWAIT_S
         now = time.monotonic_ns()
         try:
             if want != wait:
@@ -562,7 +570,7 @@ def _stat(pid: int, proc: str | None = None) -> tuple[int, int] | None:
 
 
 def _status(pid: int, proc: str | None = None) -> dict | None:
-    """uids (real, efectivo, guardado, ficheros), gids y CapEff/CapPrm de /proc/<pid>/status."""
+    """uids (real, efectivo, guardado, ficheros), gids, CapEff/CapPrm y si alguien lo traza, de /proc/<pid>/status."""
     text = _read(f"{proc or _state['proc']}/{pid}/status", 8192)
     if not text:
         return None
@@ -581,6 +589,8 @@ def _status(pid: int, proc: str | None = None) -> dict | None:
                 out["groups"] = ()
         elif key == "NoNewPrivs":
             out["nonewprivs"] = value.strip() == "1"
+        elif key == "TracerPid":
+            out["tracer"] = value.strip() not in ("", "0")
         elif key in ("CapEff", "CapPrm"):
             try:
                 out[key.lower()] = int(value.strip(), 16)
@@ -879,7 +889,7 @@ def _fcap_given(pid: int, want_gid: int | None, proc: str) -> bool:
     que lo cargara con más de lo que tenía quien lo lanzó."""
     caps = _fcaps.get(pid)
     if caps is not None:
-        return bool(caps & (1 << (CAP_SETGID if want_gid is not None else CAP_SETUID)))
+        return bool(caps[0] & (1 << (CAP_SETGID if want_gid is not None else CAP_SETUID)))
     got = _auxv(pid, proc)
     return not (_status(pid, proc) or {}).get("nonewprivs") and (got is None or bool(got[AT_SECURE]))
 
@@ -906,6 +916,49 @@ def _ran_reason(tgid: int, birth: int, exe: str, want_gid: int | None, proc: str
             (run is not None and not (_suid_applies(tgid, proc) and _local_system_fs(tgid, exe, proc))):
         return None
     return given + "-unverified"
+
+
+def _file_caps(pid: int, proc: str) -> int:
+    """Las capacidades que da el fichero del programa que corre (las 32 primeras del conjunto permitido)."""
+    fd = fusefence.safe_open(f"{proc}/{pid}/exe")
+    if fd is None:
+        return 0
+    try:
+        raw = os.getxattr(fd, "security.capability")
+        return struct.unpack_from("<I", raw, 4)[0]
+    except (OSError, AttributeError, struct.error):
+        return 0
+    finally:
+        os.close(fd)
+
+
+def _late_fcaps(tgid: int, ts: int, proc: str) -> None:
+    """Las capacidades apuntadas después de ese cambio pueden ser las que quedaban tras soltarlas: valen las que da el
+    fichero."""
+    got = _fcaps.get(tgid)
+    if got is not None and ts and got[1] > ts:
+        _fcaps[tgid] = (0 if (_status(tgid, proc) or {}).get("nonewprivs") else got[0] | _file_caps(tgid, proc), 0)
+
+
+def _gave(tgid: int, birth: int, want_gid: int | None, proc: str) -> tuple[str, str, os.stat_result] | None:
+    """Un programa que da poderes puede poner la orden en su lugar, en su mismo proceso (doas, pkexec, newgrp,
+    snap-confine), antes de que se lea el aviso del cambio: (ruta, lo que da, su fichero) del que ejecutó antes de lo que
+    corre ahora, si lo abrió después de terminar su exec anterior. Si no, el cambio llegó con ese exec ya terminado, y no
+    es suyo."""
+    from arx.modules import privcontent
+    r, run = privcontent.gave(tgid, birth), _exe_stat(tgid, proc)
+    if r is None or r["ns"] <= _ended.get(tgid, 0) or run is None or \
+            (run.st_dev, run.st_ino) == (r["st"].st_dev, r["st"].st_ino):
+        return None
+    given = _gives(r["st"], want_gid)
+    if given and r["path"] in _state["known_suid"]:
+        given = "learned"
+    elif given and not r["path"].startswith(SYSTEM_DIRS):
+        given = given + "-unverified" if r["applies"] else None
+    if not given:
+        return None
+    _queue_verify(r["path"])
+    return r["path"], given, r["st"]
 
 
 _verified: dict = {}
@@ -956,12 +1009,13 @@ def _is_admin(uid) -> bool | None:
     return None   # tercera ronda (punto 2): «no administra» solo lo que account_is_admin comprobó (False)
 
 
-def on_fork(parent: int, child: int, enforce=None) -> None:
+def on_fork(parent: int, child: int, enforce=None, ts: int = 0) -> None:
     """PROC_EVENT_FORK de un proceso nuevo: hereda las credenciales que su padre tenía al nacer él (lo que el padre haga
     después ya no es suyo) y, si su padre es fruto de una escalada sin razón, también la marca: se le para igual
     (revisión de seguridad 0.1.2, S4: un doble fork justo tras escalar dejaba al nieto root libre colgado de init)."""
+    read, left = _ahead.get(parent, (0, None))
     for cache in (_creds, _gcreds):
-        v = cache.get(parent)
+        v = left if cache is _creds and left is not None and ts < read else cache.get(parent)
         if v is None:
             st = _status(parent)
             v = (_uid_tuple(st) if cache is _creds else _gid_tuple(st)) if st else None
@@ -969,9 +1023,13 @@ def on_fork(parent: int, child: int, enforce=None) -> None:
             _remember(cache, child, v)
     if parent in _await:
         _not_in_an_exec(parent, enforce)             # dentro de un exec no se lanza nada: ya corría lo suyo
-    for cache in (_plain, _fcaps):
-        if parent in cache:
-            cache[child] = cache[parent]             # el mismo programa, cargado por el mismo exec
+    notes = [(cache, cache[parent]) for cache in (_plain, _fcaps) if parent in cache]
+    if ts and any(note[-1] > ts for _cache, note in notes):
+        if not _has0(_creds.get(child)):
+            _note_exec(child, _state["proc"])        # lo del padre se leyó después, y puede ser de otro exec: lo suyo
+    else:
+        for cache, note in notes:
+            cache[child] = note                      # el mismo programa, cargado por el mismo exec
     m = _marked.get(parent)
     if m:
         st = _stat(parent)
@@ -998,9 +1056,9 @@ def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None, tid: int 
         u = (ruid, euid, kept, None if tid in (None, tgid) else kept)
     new = u if u is not None else (ruid, euid, None, None)
     prev = _creds.get(tgid)
-    seen, left = _ahead.pop(tgid, (None, None))
-    if seen == (ruid, euid):
-        prev = left        # lo leído al terminar el exec lo puso este cambio, no lo tenía ya de antes
+    read, left = _ahead.pop(tgid, (0, None))
+    if left is not None and ts < read:
+        prev = left        # lo que se leyó al terminar el exec ya era de después de este cambio
     _remember(_creds, tgid, new)
     if tgid in _await:
         # el exec que explicaba el cambio anterior no ha terminado, y ya hay otro: no era un exec
@@ -1288,17 +1346,29 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
         return None
     origin = _origin_uid(tgid, prev if what == "uid" else _creds.get(tgid), pstat)
     want = gid if what == "gid" else None
+    _late_fcaps(tgid, ts, proc)
     reason = program_reason(tgid, exe, want) or _ran_reason(tgid, birth, exe, want, proc)
+    before = _gave(tgid, birth, want, proc) if not reason and ids is not None and _exec_shape(ids, tid, tgid, want) else None
+    runs, read = exe, _now_ns()
+    if before:
+        exe, reason, _file = before
     w = {"tgid": tgid, "birth": birth, "ppid": ppid, "exe": exe, "origin": origin, "ts": ts, "what": what, "gid": gid,
          "why": reason, "gid_seen": what == "gid", "lost": ids is None or _lossy(), "due": ts + int(AWAIT_S * 1e9),
-         "unsure": unsure}
+         "unsure": unsure, "runs": runs, "before": _ended.get(tgid, 0), "passed": bool(before), "doubt": bool(before),
+         "read": read}
     if unsure and reason == "fcap":
         return None                        # quien lo da es él mismo, no su exec
     if reason and ids is not None and reason != "fcap":
-        if not _exec_shape(ids, tid, tgid, want) or _plain_still(tgid, proc):
+        plain = False if before else _plain_still(tgid, proc, ts)
+        if not _exec_shape(ids, tid, tgid, want) or plain:
             reason = None
         else:
+            if before:
+                w["due"] = read + SETTLE_NS          # su exec terminó antes de leer esto: su aviso está ya en la cola
+            w["doubt"] = w["doubt"] or plain is None
             _check_content(tgid, birth, origin, ts, proc)
+            st = _file if before else _exe_stat(tgid, proc)
+            w["file"] = (st.st_dev, st.st_ino) if st is not None else None
             _remember(_await, tgid, w, AWAIT_MAX)
             return None                    # lo dice el aviso siguiente de este proceso: que su exec terminó
     if reason:
@@ -1317,12 +1387,42 @@ def _exec_shape(ids: tuple, tid: int | None, tgid: int, gid: int | None) -> bool
     return tid in (None, tgid) and ids[0] != want and ids[1] == want
 
 
-def _plain_still(tgid: int, proc: str) -> bool:
+def _now_ns() -> int:
+    return time.monotonic_ns()       # el reloj de los avisos del conector
+
+
+def _plain_still(tgid: int, proc: str, ts: int = 0) -> bool | None:
     """¿Es lo que corre el programa que su exec cargó sin darle nada (no_new_privs, trazado, nosuid)? Entonces lo que
-    tiene ahora no se lo dio ese programa."""
+    tiene ahora no se lo dio ese programa. None: se apuntó después de ese cambio (`ts`), y puede ser lo del exec que lo
+    trajo; lo dice el final de ese exec (_ended_its_own)."""
     was = _plain.get(tgid)
     st = _exe_stat(tgid, proc) if was is not None else None
-    return st is not None and (st.st_dev, st.st_ino) == was
+    if st is None or (st.st_dev, st.st_ino) != was[:2]:
+        return False
+    return None if ts and was[2] > ts else True
+
+
+def _noted_at(tgid: int, proc: str) -> float:
+    """Hasta cuándo lo que se acaba de leer de ese proceso puede ser de un exec posterior al del aviso: hasta ahora; con
+    uno a medias, hasta que termine."""
+    inside = _inside_exec(tgid, proc)
+    return float("inf") if inside else _now_ns() + (LOADING_NS if inside is None else 0)
+
+
+def _ended_its_own(w: dict, end: int) -> bool:
+    """El exec que acaba de terminar (`end`), ¿es el del programa que explicaba el cambio? Sí si es lo que corre, sin nadie
+    que lo trace. Si ya corre otra cosa, por el orden: lo abrió después del exec anterior, y nada más antes de terminar."""
+    tgid, proc = w["tgid"], _state["proc"]
+    if w["passed"] and end > w["read"]:
+        return False                       # al leerlo ya corría otra cosa: el suyo tuvo que terminar antes
+    st = _exe_stat(tgid, proc)
+    if st is not None and (st.st_dev, st.st_ino) == w["file"] and not (_status(tgid, proc) or {}).get("tracer"):
+        return True
+    from arx.modules import privcontent
+    r = privcontent.gave(tgid, w["birth"])
+    if r is None or r["path"] != w["exe"]:
+        return True                        # sin su apunte, vale el orden de los avisos del conector
+    return r["ns"] > w["before"] and not (end and r["then"] is not None and r["then"] < end)
 
 
 def _note_exec(tgid: int, proc: str) -> None:
@@ -1334,32 +1434,38 @@ def _note_exec(tgid: int, proc: str) -> None:
     if st is None:
         return
     if st.st_mode & stat.S_ISUID or (st.st_mode & stat.S_ISGID and st.st_mode & stat.S_IXGRP):
-        _plain[tgid] = (st.st_dev, st.st_ino)
+        _plain[tgid] = (st.st_dev, st.st_ino, _noted_at(tgid, proc))
     if _state["known_fcaps"] and _exe(tgid, proc) in _state["known_fcaps"]:
-        _fcaps[tgid] = (_status(tgid, proc) or {}).get("capprm") or 0
+        caps = (_status(tgid, proc) or {}).get("capprm") or 0
+        _fcaps[tgid] = (caps, _noted_at(tgid, proc))
     for cache in (_plain, _fcaps):
         while len(cache) > CACHE_MAX:
             cache.pop(next(iter(cache)))
 
 
-def on_exec(tgid: int) -> None:
-    """PROC_EVENT_EXEC: el exec de ese proceso ha terminado."""
-    _ahead.pop(tgid, None)
-    if _unsure0(_creds.get(tgid)):
+def on_exec(tgid: int, ts: int = 0) -> None:
+    """PROC_EVENT_EXEC: el exec de ese proceso ha terminado (en `ts`)."""
+    left = _ahead.pop(tgid, (0, None))[1]
+    if left is None and _unsure0(_creds.get(tgid)):
         ruid, euid = _creds[tgid][:2]      # un exec deja el uid guardado y el de ficheros como el efectivo
-        left, now = (ruid, euid, euid, euid), _uid_tuple(_status(tgid))
-        if now is not None and (now[:2] == (ruid, euid) or 0 not in now):
-            _remember(_creds, tgid, left)
-        elif now is not None:
-            # es root: o lo hizo otro hilo que no había cambiado (el exec deja las credenciales de quien lo hace), o ya
-            # cambió después. Lo aclara el aviso siguiente: si es el que lleva a lo leído, cambió después (on_uid)
-            _remember(_creds, tgid, now)
-            _remember(_ahead, tgid, (now[:2], left), AWAIT_MAX)
+        left = (ruid, euid, euid, euid)
+    now = _uid_tuple(_status(tgid)) if left is not None else None
+    if now is not None and (now[:2] == left[:2] or 0 not in now):
+        _remember(_creds, tgid, left)
+    elif now is not None:
+        # es root: o lo hizo otro hilo que no había cambiado (el exec deja las credenciales de quien lo hace), o ya cambió
+        # después. Lo aclara el aviso siguiente: si es de antes de leerlo, no lo era al terminar este exec (on_uid)
+        _remember(_creds, tgid, now)
+        _remember(_ahead, tgid, (_now_ns(), left), AWAIT_MAX)
     w = _await.pop(tgid, None)
+    _remember(_ended, tgid, ts)
     if w is not None:
         _plain.pop(tgid, None)
         _fcaps.pop(tgid, None)
-        _its_exec(w)
+        if w["doubt"] and not w["lost"] and not _ended_its_own(w, ts):
+            _not_its_exec(w)
+        else:
+            _its_exec(w)
     elif not _has0(_creds.get(tgid)):
         _note_exec(tgid, _state["proc"])
     else:
@@ -1371,13 +1477,12 @@ def on_exit(tgid: int, enforce=None) -> None:
     """El proceso terminó. Con un exec a medias: si lo que estaba cargando era ese programa, lo mataron ahí (su aviso de
     fanotify lo dice); si no, el cambio no era de ningún exec."""
     w = _await.pop(tgid, None)
-    _ahead.pop(tgid, None)
-    _plain.pop(tgid, None)
-    _fcaps.pop(tgid, None)
+    for cache in (_ahead, _plain, _fcaps, _ended):
+        cache.pop(tgid, None)
     if w is None:
         return
     from arx.modules import privcontent
-    if privcontent.ran(tgid, w["birth"], w["exe"]) is not None:
+    if privcontent.ran(tgid, w["birth"], w["exe"]) is not None and (not w["doubt"] or _ended_its_own(w, 0)):
         _its_exec(w)
     else:
         _not_its_exec(w, enforce)
@@ -1410,7 +1515,7 @@ def _not_its_exec(w: dict, enforce=None) -> dict | None:
     de antes (`unsure`)."""
     if w.get("unsure"):
         return None
-    return _elevation(w["tgid"], w["birth"], w["ppid"], w["exe"], w["origin"], w["ts"],
+    return _elevation(w["tgid"], w["birth"], w["ppid"], w["runs"], w["origin"], w["ts"],
                       enforce if enforce is not None else _state.get("enforce_fn"), w["what"], gid=w["gid"])
 
 
@@ -1438,6 +1543,10 @@ def overdue(enforce, until: int) -> None:
         st = _stat(tgid, proc)
         if st is None or st[1] != w["birth"]:
             _await.pop(tgid, None)         # terminó: su aviso de salida se perdió
+            continue
+        if w["passed"]:                    # y el aviso de que terminó su exec no estaba en la cola
+            _await.pop(tgid, None)
+            (_its_exec if w["lost"] else _not_its_exec)(w, enforce)
             continue
         inside = _inside_exec(tgid, proc)
         raised = _raised(tgid, w["gid"], proc)
@@ -2073,7 +2182,7 @@ def reset() -> None:
     """Para las pruebas: todo a cero."""
     with _lock:
         for c in (_creds, _gcreds, _why, _reported, _marked, _inherited, _admin_scopes, _sudo_root, _sudo_cmd, _await,
-                  _plain, _fcaps, _ahead):
+                  _plain, _fcaps, _ended, _ahead):
             c.clear()
         _pending.clear()
         _verify.clear()
