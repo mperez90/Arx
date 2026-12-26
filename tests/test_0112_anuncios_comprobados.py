@@ -188,7 +188,7 @@ class TheModuleGuardIsWhatTheKernelHas(unittest.TestCase):
         k._mine = lambda ids=None: set()
         k._guardian_objects = None
         k._announce = lambda text: print(text)
-        for other in ("_window_resumed", "_sync_memlock", "_core_window", "_sync_kdump", "_kdump_free"):
+        for other in ("_window_resumed", "_sync_memlock", "_core_window", "_sync_kdump", "_kdump_free", "_units_ready"):
             setattr(k, other, lambda *a, **kw: None)
         with mock.patch("builtins.print", lambda *a, **kw: out.append(" ".join(map(str, a)))), \
                 mock.patch.object(selfprotect, "_publish_ids", lambda ids: None), \

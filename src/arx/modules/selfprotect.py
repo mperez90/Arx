@@ -1074,6 +1074,7 @@ CONFIG_KEYS = {
     "ip_response": "account", "license_tier": "account", "llm_identity_actions": "account", "network": "account",
     "notify": "account", "out_of_bounds": "account", "scope": "account", "vulns": "account", "witness": "account",
     "kernel.valuable.trees": "rule",
+    "kernel": "account",                     # kernel.hibernate: lo que se contestó en arx setup
 }
 
 

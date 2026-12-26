@@ -580,7 +580,8 @@ class TurningItOff(_Gate):
     def sync(self, cfg):
         """Un repaso del gate con sus programas puestos (los de la prueba: con root, el de los módulos sería de verdad)."""
         self.k.sg = self.sg
-        with mock.patch.object(self.k, "_sync_modules", lambda *a, **k: None):
+        with mock.patch.object(self.k, "_sync_modules", lambda *a, **k: None), \
+                mock.patch.object(self.k, "_sync_host", lambda: None):
             self.k.sync(cfg)
 
     def refused(self):

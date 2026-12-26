@@ -1449,8 +1449,9 @@ class WhatThePersonSees(unittest.TestCase):
         self.assertNotEqual(f["fp_key"], self.find(target=cg.MODULE)["fp_key"])
 
     def test_an_account_that_does_not_administer(self):
-        from arx.modules import privwatch
-        with mock.patch.object(privwatch, "_is_admin", lambda uid: {1000: True, 1001: False}.get(uid)):
+        from arx.modules import privwatch, procid
+        with mock.patch.object(privwatch, "_is_admin", lambda uid: {1000: True, 1001: False}.get(uid)), \
+                mock.patch.object(procid, "package_state", lambda path: "intact"):    # no el bpftool de esta máquina
             for uid, crit in ((1000, False), (1001, True), (1002, False), (None, False)):
                 for code in cg.NAMES:
                     f = self.find(target=code, session=True, loginuid=uid, exe="/usr/bin/bpftool")

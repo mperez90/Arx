@@ -518,7 +518,7 @@ class TheWindowOfThatAccountOnly(unittest.TestCase):
 
         from arx.modules import selfprotect
         k = types.SimpleNamespace(unlocked_until=until, last_window=0.0, sg=None, word=None, events=[],
-                                  lock=mock.MagicMock(), windows=windows, on_window=None)
+                                  lock=mock.MagicMock(), windows=windows, on_window=None, _core_window=lambda: None)
         k._unlock_until = lambda u, pid, what, account=None: selfprotect.Keeper._unlock_until(k, u, pid, what, account)
         return k, selfprotect
 

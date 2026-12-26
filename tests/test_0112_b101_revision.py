@@ -244,7 +244,7 @@ class TheSessionOfWhoAsks(unittest.TestCase):
 
     def test_a_window_carries_the_clock_since_boot_and_closing_it_ends_it(self):
         k = types.SimpleNamespace(unlocked_until=0.0, last_window=0.0, sg=None, word=None, events=[],
-                                  lock=mock.MagicMock(), windows=[], on_window=None)
+                                  lock=mock.MagicMock(), windows=[], on_window=None, _core_window=lambda: None)
         until = time.time() + 300
         with mock.patch.object(selfprotect, "_session_of", lambda pid, pidfd=None: (1000, 7)), \
                 mock.patch.object(selfprotect.config, "load_config", lambda: {}), \
