@@ -2227,16 +2227,17 @@ def _own_unit_texts(unit: str, paths: list[str]) -> list[str]:
 
 def _unit_line_words(cmd: str) -> list[str] | None:
     """Una orden Exec* de un fichero de unidad partida como la parte systemd: sin sus prefijos (- @ : + ! |), las
-    comillas fuera y `$$` como `$`. None si lleva especificadores (%x) que systemd expande al leerla."""
+    comillas fuera y `$$` tal cual (systemd lo vuelve `$` al lanzarla, no al decirla). None si lleva especificadores (%x)
+    que systemd expande al leerla."""
     import shlex
     body = cmd.lstrip("-@:+!|")
     if re.search(r"%[^%]", body.replace("%%", "")):
         return None
     try:
-        words = shlex.split(body.replace("$$", "\0"), posix=True)
+        words = shlex.split(body, posix=True)
     except ValueError:
         return None
-    return [w.replace("\0", "$").replace("%%", "%") for w in words]
+    return [w.replace("%%", "%") for w in words]
 
 
 def _shown_argvs(value: str) -> list[str]:
