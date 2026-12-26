@@ -115,6 +115,21 @@ class StoppedOnTheSpot(unittest.TestCase):
         self.let_go()
         self.assertEqual((self.resumed(), self.thawed), ([], []))
 
+    def test_what_another_thread_is_containing_now_is_held_too(self):
+        plan = {"tool": "confine", "exe": None, "pid_only": True, "pids": [PID, CHILD], "scopes": [SCOPE], "stopped": []}
+        with intents._write_ahead({"kind": "x", "fp_key": "otra", "detail": "x"}, plan):
+            self.let_go()
+            self.assertEqual((self.resumed(), self.thawed), ([], []))
+        intents.hot_stop_intent(PID, BIRTH, "/usr/bin/sudo", "x")        # la de su propia parada en el acto no lo retiene
+        self.let_go()
+        self.assertEqual((self.resumed(), intents._load_intents()), ([PID, CHILD], []))
+
+    def test_its_mark_stays_while_another_containment_holds_it(self):
+        privwatch._marked[PID] = {"pid": PID, "birth": BIRTH, "root": (PID, BIRTH)}
+        self.held_by_another(stopped=[PID], stopped_exes={str(PID): "/usr/bin/sudo"})
+        self.let_go()
+        self.assertEqual((self.resumed(), sorted(privwatch._marked)), ([CHILD], [PID]))
+
     def test_a_containment_of_a_process_that_had_that_number_does_not_hold_this_one(self):
         self.held_by_another(stopped=[PID], exe="/usr/bin/otro")
         self.let_go()

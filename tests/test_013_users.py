@@ -359,6 +359,44 @@ class Signals(Tree):
         self.assertIn("key_after_seal", self.codes(bob))
         self.assertIn("hace 3 día(s)", next(s["text"] for s in bob["signals"] if s["code"] == "keys_recent"))
 
+    def test_what_counts_is_what_the_keys_file_says_not_its_date(self):
+        path = os.path.join(self.root, "home/bob/.ssh/authorized_keys")
+        host = os.path.join(self.root, "etc/ssh/ssh_host_ed25519_key")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+
+        def at(days, file=path):
+            os.utime(file, (NOW - days * 86400,) * 2)
+
+        def look(entry):
+            known = {"seeded_at": "2026-01-01T00:00:00Z", "accounts": {"bob": {"uid": 1005, "initial": True, **entry}}}
+            ctx = self.ctx(known=known)
+            bob = {a["name"]: a for a in users.inventory(ctx, note=False)}["bob"]
+            return "keys_recent" in self.codes(bob), users._keys_state(bob, known["accounts"]["bob"], ctx)
+
+        at(3)
+        recent, keys = look({})
+        self.assertTrue(recent)                                         # ya estaba y es reciente: se dice
+        keys = {f: {**k, "at": NOW - 30 * 86400} for f, k in keys.items()}
+        self.assertEqual(look({"keys": keys}), (False, keys))           # se reescribió igual (un agente de la nube)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(key_line(b"another")[0] + "\n")
+        at(300)
+        recent, now = look({"keys": keys})
+        self.assertEqual((recent, [k["at"] for k in now.values()]), (True, [NOW]))   # cambió, diga lo que diga su fecha
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        with open(host, "w", encoding="utf-8") as f:
+            f.write("x")
+        at(1), at(1, host)
+        self.assertFalse(look({})[0])                                   # la llave con la que se creó el servidor
+        at(0.5)
+        self.assertTrue(look({})[0])
+        at(300)
+        self.assertTrue(look({"keys": {}})[0])                          # Arx ya había mirado y ese fichero no estaba
+        os.rename(path, path + ".x")
+        self.assertEqual(look({"keys": keys}), (False, keys))           # falta un rato y vuelve igual: no cambió nada
+
     def test_new_account_outside_a_window_and_inside_one(self):
         known = {"seeded_at": "2026-01-01T00:00:00Z",
                  "accounts": {"alice": {"uid": 1004, "first_seen": "2026-12-01T10:00:00Z", "initial": False},

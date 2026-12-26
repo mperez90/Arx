@@ -2759,8 +2759,8 @@ def _access(acc: dict, groups: list[str], ctx: dict) -> tuple[dict, list[dict]]:
                                             names=_short(sorted(set(procs)), 3))))
     shown = [{**{k2: v for k2, v in k.items() if k2 != "mtime"}, "added": _iso(k["mtime"])} for k in keys][:20]
     summary = {"password": pw, "expired": expired, "shell": acc["shell"], "shell_kind": shell_kind,
-               "ssh_allowed": ssh_ok, "keys": shown, "key_files": sorted({k["file"] for k in keys}),
-               "key_files_info": key_info, "key_command": bool(akc)}
+               "ssh_allowed": ssh_ok, "keys": shown, "key_sets": _key_sets(keys),
+               "key_files": sorted({k["file"] for k in keys}), "key_files_info": key_info, "key_command": bool(akc)}
     return summary, paths
 
 
@@ -2935,6 +2935,47 @@ def _sig(code: str, text: str, **evidence) -> dict:
     return {"code": code, "text": text, **({"evidence": evidence} if evidence else {})}
 
 
+KEYS_AT_BOOT_S = 600   # lo que tardan cloud-init y los agentes de la nube en escribir las llaves al arrancar
+
+
+def _boots(ctx: dict) -> list[float]:
+    """Cuándo arrancó este servidor por primera vez (las llaves de su sshd se crean entonces) y esta vez."""
+    if "boots" not in ctx:
+        root = ctx["root"]
+        made = [st.st_mtime for p in glob.glob(f"{glob.escape(root)}/etc/ssh/ssh_host_*_key") if (st := _lstat(p)) is not None]
+        now = [time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)] if not root and hasattr(time, "CLOCK_BOOTTIME") else []
+        ctx["boots"] = [*([min(made)] if made else []), *now]
+    return ctx["boots"]
+
+
+def _key_sets(keys: list[dict]) -> dict[str, dict]:
+    """{fichero: {"set": resumen de lo que dicen sus llaves (huella, opciones y desde dónde), "mtime"}}."""
+    says: dict[str, list] = {}
+    dates: dict[str, float] = {}
+    for k in keys:
+        says.setdefault(k["file"], []).append([k["fingerprint"], k["options"], k["from"] or ""])
+        dates[k["file"]] = k["mtime"]
+    return {f: {"set": hashlib.sha256(json.dumps(sorted(v)).encode("utf-8", "surrogatepass")).hexdigest()[:16],
+                "mtime": dates[f]} for f, v in says.items()}
+
+
+def _keys_state(a: dict, entry: dict, ctx: dict) -> dict[str, dict]:
+    """{fichero: {"set": resumen de sus llaves, "at": cuándo cambiaron}}. Cuenta lo que el fichero dice, no su fecha: un
+    agente de la nube lo reescribe igual en cada arranque, y su fecha la pone cualquiera. Lo que ya estaba cuando Arx llegó
+    vale por su fecha, salvo que sea la de un arranque del servidor (la llave con la que se creó)."""
+    seen = isinstance(entry.get("keys"), dict)   # Arx ya miró esta cuenta: un fichero que no conoce es de ahora
+    known = entry["keys"] if seen else {}
+    out = {f: k for f, k in known.items() if isinstance(k, dict) and isinstance(k.get("at"), (int, float))}
+    for f, says in ((a.get("access") or {}).get("key_sets") or {}).items():
+        was, at = out.get(f), says["mtime"]
+        if seen:
+            at = was["at"] if was and was.get("set") == says["set"] else ctx["now"]
+        elif any(0 <= at - b < KEYS_AT_BOOT_S for b in _boots(ctx)):
+            at = 0
+        out[f] = {"set": says["set"], "at": at}
+    return out
+
+
 def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
     from arx.modules import authsvc
     out: list[dict] = []
@@ -2983,12 +3024,12 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
             out.append(_sig("keys_link_elsewhere", tr("{file} points to {target}, outside its folder or of another "
                                                       "owner: sshd follows that link", file=f,
                                                       target=info["target"]), file=f, target=info["target"]))
-    for f in files:
-        st = _lstat(ctx["root"] + f)
-        if st is not None and now - st.st_mtime < RECENT_KEYS_S:
+    states = _keys_state(a, entry, ctx)
+    for f, state in ((f, states[f]) for f in a["access"]["key_sets"]):
+        if now - state["at"] < RECENT_KEYS_S:
             out.append(_sig("keys_recent", tr("its SSH keys changed {d} day(s) ago ({file})",
-                                              d=int((now - st.st_mtime) // 86400), file=f), file=f,
-                            changed=int(st.st_mtime)))
+                                              d=int(max(0, now - state["at"]) // 86400), file=f), file=f,
+                            changed=int(state["at"])))
     sealed_files = (base.get("integrity_files") or {}) if (base.get("meta") or {}).get("sealed") else {}
     if sealed_files:
         from arx.modules import integrity
@@ -3311,6 +3352,7 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
                 e["alerted"] = _iso(now)
             elif isinstance(prev, int) and prev != a["level"] and not (prev == 0 and _only_running(a)):
                 out.append(_level_change_finding(a, prev, str(e.get("because") or ""), win_now, now))
+            e["keys"] = _keys_state(a, e, ctx)
             e["level"], e["because"] = 0 if _only_running(a) else a["level"], a["because"]
         k["accounts"] = acc_k
         cost = round(time.monotonic() - t0, 3)
