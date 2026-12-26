@@ -1,0 +1,6 @@
+# Lo que se salta en el trabajo test-el (contenedores de la familia Red Hat) además de lo de test.txt, y por qué. Todo
+# lo de aquí corre en el trabajo test.
+test_0112_canarios_d1cost.Cost.test_a_capped_counter_costs_the_same_with_100_or_50000_rows  # SQLite de Rocky 9 anterior a la 3.35, sin RETURNING; corre en el trabajo test
+test_0112_canarios_e2e.EndToEnd.test_a_stolen_bait_used_elsewhere_comes_back_to_its_owner  # sin Node 22.13 o posterior; corre en el trabajo test
+test_0112_webworkers.ASiteWithItsOwnAccount.test_the_kernel_names_the_new_directory  # el sistema de ficheros de un contenedor no da los nombres; corre en el trabajo test
+test_install_sh.InstallShTests.test_a_stopped_auditd_gets_one_warning_and_still_one_final_message  # el contenedor no lleva systemd; corre en el trabajo test

@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TESTS = os.path.join(ROOT, "tests")
-LISTS = {name: os.path.join(ROOT, ".github", "skips", name) for name in ("test.txt", "root.txt")}
+LISTS = {name: os.path.join(ROOT, ".github", "skips", name) for name in ("test.txt", "root.txt", "test-el.txt")}
 ON_THE_RUNNER = "corre en el trabajo root"
 IN_THE_VM = "corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)"
 
@@ -241,6 +241,10 @@ class TheLists(unittest.TestCase):
         ci = read(".github/workflows/ci.yml")
         test_job = ci.split("\n  test:\n", 1)[1].split("\n  worker:\n", 1)[0]
         self.assertRegex(test_job, r"ARX_TESTS_SKIPS: \.github/skips/test\.txt\n        run: python scripts/run_tests\.py")
+        el_job = ci.split("\n  test-el:\n", 1)[1].split("\n  # ", 1)[0]
+        self.assertIn('cat /src/.github/skips/test.txt /src/.github/skips/test-el.txt > "$S"', el_job)
+        self.assertIn("ARX_TESTS_SKIPS=$S ", el_job)
+        self.assertFalse(set(self.lists["test.txt"]) & set(self.lists["test-el.txt"]))
         root_job = ci.split("\n  root:\n", 1)[1].split("\n  # ", 1)[0]
         for why in (ON_THE_RUNNER, IN_THE_VM):
             pattern = f"  # {why}$"
