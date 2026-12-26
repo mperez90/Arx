@@ -282,7 +282,7 @@ def _rm(args) -> int:
         print(tr("No destination called {n}.", n=printable(args.name)))
         return 1
     print(tr("Removing {n}: Arx stops sending its events there (it is loosening: your word).", n=printable(args.name)))
-    if not _word(cfg):
+    if not _word(cfg, action=f"export rm {args.name}"):
         return 1
     cfg["export"]["sinks"] = keep
     from arx.modules import config_cli

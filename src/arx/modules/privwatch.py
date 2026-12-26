@@ -109,6 +109,8 @@ _sudo_cmd: dict = {}           # pid de un sudo → (nacimiento, la orden que pi
 _await: collections.OrderedDict = collections.OrderedDict()
 _plain: dict = {}              # tgid → (dev, ino) del programa que da poderes y que su exec cargó sin darle ninguno
 _fcaps: dict = {}              # tgid → las capacidades que le dejó el exec de un programa con capacidades de fichero
+# tgid → ((real, efectivo) leídos al terminar su exec, lo que dejaría ese exec según el aviso de antes): no casaban
+_ahead: collections.OrderedDict = collections.OrderedDict()
 _state: dict = {"since": None, "events": 0, "uid": 0, "gid": 0, "ptrace": 0, "elevations": 0, "stopped": 0,
                 "lost": 0, "lost_at": 0.0, "known_suid": frozenset(), "known_fcaps": frozenset(), "admins": None,
                 "wake": None, "proc": "/proc", "latency_ms": None,
@@ -234,6 +236,7 @@ def resync(enforce=None, proc: str | None = None) -> list[dict]:
     for gone in [p for p in list(_creds) if p not in pids]:
         _creds.pop(gone, None)
         _gcreds.pop(gone, None)
+    _ahead.clear()
     _plain.clear()                         # pudo ejecutar otra cosa en lo que se perdió: se apunta otra vez, abajo
     _fcaps.clear()
     for w in list(_await.values()):
@@ -995,6 +998,9 @@ def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None, tid: int 
         u = (ruid, euid, kept, None if tid in (None, tgid) else kept)
     new = u if u is not None else (ruid, euid, None, None)
     prev = _creds.get(tgid)
+    seen, left = _ahead.pop(tgid, (None, None))
+    if seen == (ruid, euid):
+        prev = left        # lo leído al terminar el exec lo puso este cambio, no lo tenía ya de antes
     _remember(_creds, tgid, new)
     if tgid in _await:
         # el exec que explicaba el cambio anterior no ha terminado, y ya hay otro: no era un exec
@@ -1338,9 +1344,17 @@ def _note_exec(tgid: int, proc: str) -> None:
 
 def on_exec(tgid: int) -> None:
     """PROC_EVENT_EXEC: el exec de ese proceso ha terminado."""
+    _ahead.pop(tgid, None)
     if _unsure0(_creds.get(tgid)):
         ruid, euid = _creds[tgid][:2]      # un exec deja el uid guardado y el de ficheros como el efectivo
-        _remember(_creds, tgid, (ruid, euid, euid, euid))
+        left, now = (ruid, euid, euid, euid), _uid_tuple(_status(tgid))
+        if now is not None and (now[:2] == (ruid, euid) or 0 not in now):
+            _remember(_creds, tgid, left)
+        elif now is not None:
+            # es root: o lo hizo otro hilo que no había cambiado (el exec deja las credenciales de quien lo hace), o ya
+            # cambió después. Lo aclara el aviso siguiente: si es el que lleva a lo leído, cambió después (on_uid)
+            _remember(_creds, tgid, now)
+            _remember(_ahead, tgid, (now[:2], left), AWAIT_MAX)
     w = _await.pop(tgid, None)
     if w is not None:
         _plain.pop(tgid, None)
@@ -1357,6 +1371,7 @@ def on_exit(tgid: int, enforce=None) -> None:
     """El proceso terminó. Con un exec a medias: si lo que estaba cargando era ese programa, lo mataron ahí (su aviso de
     fanotify lo dice); si no, el cambio no era de ningún exec."""
     w = _await.pop(tgid, None)
+    _ahead.pop(tgid, None)
     _plain.pop(tgid, None)
     _fcaps.pop(tgid, None)
     if w is None:
@@ -2058,7 +2073,7 @@ def reset() -> None:
     """Para las pruebas: todo a cero."""
     with _lock:
         for c in (_creds, _gcreds, _why, _reported, _marked, _inherited, _admin_scopes, _sudo_root, _sudo_cmd, _await,
-                  _plain, _fcaps):
+                  _plain, _fcaps, _ahead):
             c.clear()
         _pending.clear()
         _verify.clear()

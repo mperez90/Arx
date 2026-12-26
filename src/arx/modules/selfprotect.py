@@ -1087,7 +1087,8 @@ NO_CONFIG_OPS = frozenset({
     "network-sync", "pause", "proposals-revert", "protect-adopt-accounts", "protect-limits-", "protect-modules-lock",
     "protect-modules-unlock", "protect-reseal", "protect-revert", "protect-tree-accept-", "protect-trust",
     "protect-unlock", "protect-lock", "recover", "remote", "remote-add", "restore", "service-install",
-    "service-uninstall", "telemetry-", "unblock", "undo", "unlock", "vaccines-remove", "vulns-apply", "vulns-undo",
+    "service-uninstall", "sigma-rm-", "telemetry-", "unblock", "undo", "unlock", "vaccines-remove", "vulns-apply",
+    "vulns-undo",
     "witness-pause", "witness-test", "yara-",
     # 0.1.3: contener, revertir, lo vencido del registro y las ventanas de trabajo: cada una hace lo suyo, nada de config
     "users-contain-", "users-revert-", "users-expired-", "window-open-", "window-accept-", "window-confirm-",
@@ -3597,6 +3598,7 @@ def cg_mount_findings() -> list[dict]:
 
 CG2_BASE = "cg2-options.json"   # en run_dir: las opciones de cgroup2 de este arranque (con su boot_id y su sello)
 CG2_SEAL = "arx-cg2-options"    # la llave de su MAC (tpmseal.state_seal: sellada al TPM, si lo hay)
+CG2_BOOT = "cg2-options-boot.json"   # en state_dir: el boot_id del último arranque en que se apuntó (_cg2_due)
 # opts: la base; start: las que había en la primera mirada, si no eran esas; file: el fichero tal como se leyó o escribió
 _cgopts: dict = {"opts": None, "told": None, "at": None, "start": None, "file": None}
 _cgopts_lock = threading.Lock()   # el barrido y el aviso del núcleo (otro hilo) no reponen a la vez
@@ -3667,6 +3669,30 @@ def _cg2_signed(got: dict) -> bool:
         return False
 
 
+def _cg2_noted() -> str | None:
+    """El último arranque en que quedó apuntada la base (CG2_BOOT). None si no lo dice."""
+    try:
+        with open(config.state_dir() / CG2_BOOT, encoding="utf-8", newline="\n") as f:
+            got = json.loads(f.read(4096))
+    except (OSError, ValueError, SystemExit):
+        return None
+    return str(got["boot"]) if isinstance(got, dict) and got.get("boot") else None
+
+
+def _cg2_note(boot: str) -> None:
+    with contextlib.suppress(OSError, SystemExit):
+        config.write_json(config.state_dir() / CG2_BOOT, {"boot": boot}, soft=True)
+
+
+def _cg2_due(boot: str, noted: str | None) -> bool:
+    """¿Tiene que estar ya el fichero de la base? Su directorio se vacía en cada arranque; lo apuntado y su llave no. Sí,
+    si lo apuntado es de este arranque, o si no dice nada y está la llave; sin ninguno de los dos no lo hubo nunca. En
+    WSL no se sabe: una distribución que vuelve a empezar tiene el boot_id de antes y su /run vacío. Se pregunta antes de
+    leerlo: el otro proceso puede estar escribiéndolo ahora, y la llave y lo apuntado van después (_cg2_write)."""
+    from arx import tpmseal
+    return (noted == boot or (noted is None and tpmseal._key_path(CG2_SEAL).exists())) and not _wsl()
+
+
 def _cg2_write(p, boot: str, opts: list[str], start: list[str] | None = None) -> dict | None:
     """Apunta la base con su sello; lo que quedó escrito, o None si no se pudo. Sin poder sellarla (el TPM no contesta),
     va sin sello: al volver a leerla no se da por buena sin más (_cg2_base)."""
@@ -3684,6 +3710,7 @@ def _cg2_write(p, boot: str, opts: list[str], start: list[str] | None = None) ->
             tpmseal.state_key_commit(CG2_SEAL)
     except (OSError, SystemExit):
         return None
+    _cg2_note(boot)
     return body
 
 
@@ -3692,13 +3719,17 @@ def _cg2_base(cur: list[str] | None) -> list[str] | None:
     su sello), para que un guardián que vuelve reponga lo que cambiara mientras no estaba; sin ellas, las de ahora. En
     los dos casos, con las que systemd puso al montar (_cg2_expected): lo que falte de esas no es «así estaba», y
     `start` guarda lo que había para decirlo. Un fichero de este arranque que no casa con su sello no se cree ni se
-    toca aquí: lo reescribe, y lo dice, el guardián (_cg2_keep)."""
+    toca aquí, y uno que ya no está (_cg2_due) no se vuelve a apuntar aquí: lo reescribe, y lo dice, el guardián
+    (_cg2_keep)."""
     from arx import tpmseal
     d = config.run_dir()
     boot = _boot_id()
     p = d / CG2_BASE if d is not None and boot else None
-    got = None
+    got = noted_boot = None
+    due = False
     if p is not None:
+        noted_boot = _cg2_noted()
+        due = _cg2_due(boot, noted_boot)
         try:
             got = _cg2_read(p)
         except OSError:
@@ -3712,6 +3743,8 @@ def _cg2_base(cur: list[str] | None) -> list[str] | None:
         if want - noted and start is None and cur is not None and set(cur) != set(base):
             start = sorted(cur)
         _cgopts.update(start=start, file=got)
+        if noted_boot != boot:
+            _cg2_note(boot)
         return base
     if cur is None:
         return None
@@ -3720,7 +3753,9 @@ def _cg2_base(cur: list[str] | None) -> list[str] | None:
     if ours and "tpm" not in got and got and not (tpmseal._key_path(CG2_SEAL).exists() or
                                                   tpmseal._new_key_path(CG2_SEAL).exists()):
         ours = False   # de una versión que no lo sellaba (nunca hubo llave): se apunta de nuevo
-    # {}: hay uno, y no es de fiar (_cg2_keep)
+    if got is None and p is not None:
+        ours = due
+    # {}: hay uno que no es de fiar, o lo hubo y ya no está (_cg2_keep)
     _cgopts.update(start=start, file={} if ours else _cg2_write(p, boot, base, start) if p is not None else None)
     return base
 
@@ -4697,7 +4732,8 @@ class Keeper:
         self.authored = None      # el gate: lo confirmado de un inodo (opwrites.Tracker.lookup)
         # cuándo se cerró (o se cierra) la última ventana; la de la parada de un gate anterior, si se paró con ella
         # (window_return_event), y la de su conjunto al tenerlo (_window_from_set)
-        self.last_window = float(_window_back.get("until") or 0.0)
+        # nunca después de este arranque: la ventana no sigue en el gate nuevo, se acabó con el que se paró
+        self.last_window = min(float(_window_back.get("until") or 0.0), self.started)
         self.shutdown = False                  # un apagado de verdad en curso (comprobado aquí)
         self.shutdown_power = False            # el guardián se va por ese apagado: systemd puede con él hasta que salga
         self.shutdown_at: float | None = None  # cuándo empezó (reloj monotónico)
@@ -5493,8 +5529,11 @@ class Keeper:
             return
         ats = [at for (kind, _a, _i), (at, _d) in (have.items() if isinstance(have, dict) else [])
                if kind == bpflsm.ANCHOR_WINDOW]
+        # la que seguía abierta se acabó con el gate que se paró: cuenta hasta el arranque de este, y así queda apuntada
         if ats and max(ats) > self.last_window:
-            self.last_window = float(max(ats))
+            self.last_window = max(self.last_window, min(float(max(ats)), self.started))
+            if max(ats) > self.last_window:
+                self._window_to_set()
 
     WINDOW_KNOWN_S = 60.0   # un gate recién arrancado, sin su conjunto aún, tanto como esto: «aún no lo sé»
 

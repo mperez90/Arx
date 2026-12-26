@@ -431,6 +431,15 @@ class TheGuardianPutsTheOptionsBack(unittest.TestCase):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
         self.systemd: list = []        # lo que systemd puso al montar (nada: no se sabe)
+        self.state = tempfile.mkdtemp()                 # la llave de la base y el arranque en que se apuntó
+        self.addCleanup(shutil.rmtree, self.state, True)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.state})
+        env.start()
+        self.addCleanup(env.stop)
+        for known in (tpmseal._keys, tpmseal._fresh):   # la llave que este proceso abrió para otro directorio
+            p = mock.patch.dict(known, {}, clear=True)
+            p.start()
+            self.addCleanup(p.stop)
         self.restart()
         self.addCleanup(self.restart)
         for p in (mock.patch.object(selfprotect.config, "run_dir", lambda: __import__("pathlib").Path(self.d)),
@@ -559,6 +568,57 @@ class TheGuardianPutsTheOptionsBack(unittest.TestCase):
         selfprotect._cgopts["at"] = None
         self.assertEqual(self.run_guardian([self.ALL]), ([], []))
         self.assertEqual(self.file(), good)
+
+    def gone(self):
+        os.unlink(os.path.join(self.d, selfprotect.CG2_BASE))
+
+    def test_missing_when_the_guardian_comes_back(self):
+        """Estaba apuntado en este arranque y ya no está: se apunta otra vez y se dice, una."""
+        self.assertEqual(self.run_guardian([self.ALL]), ([], []), "el primero de todos: nada que decir")
+        self.gone()
+        self.restart()
+        got, _put = self.run_guardian([["nsdelegate"], ["nsdelegate"]])
+        self.assertEqual([f["fp_key"] for f in got], ["self_tamper|cgbase"])
+        self.assertTrue(tpmseal.state_signed(selfprotect.CG2_SEAL, self.file()))
+        self.restart()
+        self.assertEqual(self.run_guardian([["nsdelegate"]])[0], [])
+
+    def test_missing_when_the_gate_comes_back(self):
+        """El gate no lo vuelve a apuntar en silencio: queda para el guardián, que lo dice."""
+        self.run_guardian([self.ALL])
+        self.gone()
+        self.restart()
+        self.assertEqual(selfprotect._cg2_base(["nsdelegate"]), ["nsdelegate"])
+        self.assertFalse(os.path.exists(os.path.join(self.d, selfprotect.CG2_BASE)))
+        self.restart()
+        self.assertEqual([f["fp_key"] for f in self.run_guardian([["nsdelegate"]])[0]], ["self_tamper|cgbase"])
+
+    def test_missing_without_the_note_of_its_boot(self):
+        self.run_guardian([self.ALL])
+        self.gone()
+        os.unlink(os.path.join(self.state, selfprotect.CG2_BOOT))
+        self.restart()
+        self.assertEqual([f["fp_key"] for f in self.run_guardian([self.ALL])[0]], ["self_tamper|cgbase"])
+
+    def test_the_machine_starts_again(self):
+        """Otro arranque: /run vacío y la llave de antes. Es lo normal; y en ese arranque vuelve a contar."""
+        self.run_guardian([self.ALL])
+        self.gone()
+        self.restart()
+        with mock.patch.object(selfprotect, "_boot_id", lambda: "arranque-2"):
+            self.assertEqual(self.run_guardian([self.ALL]), ([], []))
+            self.assertEqual(self.file()["boot"], "arranque-2")
+            self.gone()
+            self.restart()
+            self.assertEqual([f["fp_key"] for f in self.run_guardian([self.ALL])[0]], ["self_tamper|cgbase"])
+
+    def test_wsl_starts_again_with_the_same_boot_id(self):
+        self.run_guardian([self.ALL])
+        self.gone()
+        self.restart()
+        with mock.patch.object(selfprotect, "_wsl", lambda: True):
+            self.assertEqual(self.run_guardian([self.ALL]), ([], []))
+        self.assertEqual(self.file()["opts"], self.ALL)
 
     def test_said_once_if_it_cannot_be_written(self):
         self.run_guardian([self.ALL])

@@ -6,7 +6,10 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import pathlib  # noqa: E402
+import shutil  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -17,6 +20,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx import accounts, config, totp  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 from test_0112_cuentas_gate import KEY, LKEY, _Gate, code_at  # noqa: E402
+from test_0112_gate_vuelve import FakeSet  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
@@ -44,6 +48,84 @@ class _Restart(_Gate):
 
     def sweep(self):
         return selfprotect.gate_restart_findings(self.ask({"op": "status"}))
+
+
+_ASK_GATE = selfprotect.ask_gate         # el cliente de verdad (_Gate lo cambia por el suyo)
+
+
+class TheGateComesBackInTheMiddleOfAWindow(_Restart):
+    """Un gate que atiende en su socket, su dueño abre la ventana, y systemctl restart arx-gate antes de que se cierre: el
+    drop-in que quitó esa ventana se repone sin aviso, lo viera abierta el guardián o no."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = tempfile.mkdtemp(prefix="arx", dir="/tmp")          # corta: un socket admite 104 caracteres
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.sock = os.path.join(self.d, "g.sock")
+        for p in (mock.patch.object(selfprotect, "SOCK_DIR", self.d),
+                  mock.patch.object(config, "run_dir", lambda: pathlib.Path(self.d)),
+                  mock.patch.object(selfprotect, "_main_pid", lambda unit: self.pid),
+                  mock.patch.object(selfprotect, "_peer_pid", lambda c: self.pid),
+                  mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True),
+                  mock.patch.object(selfprotect, "ask_gate", self.ask),
+                  mock.patch.object(selfprotect, "_dropins_wanted", lambda: {os.path.join(self.d, "sin-drop-in"): ""}),
+                  mock.patch.object(selfprotect, "write_dropin", lambda: True),
+                  mock.patch.dict(selfprotect._dropin_doubt, {}, clear=True),
+                  mock.patch.dict(selfprotect._seen_window, {"at": 0.0}),
+                  mock.patch.dict(selfprotect._window_back, {"until": 0.0})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def ask(self, req, timeout=None, path=None, limit=None):
+        return _ASK_GATE(req, path=self.sock, timeout=10.0) if self.k is not None else None
+
+    def gate(self, sec):
+        """El gate arranca: lo que apuntó el que se paró, su foto, el conjunto que encuentra y su socket."""
+        selfprotect.window_return_event()
+        k = self.start()
+        self.addCleanup(self.stop, k)
+        k.sec = sec
+        k._window_from_set()
+        with mock.patch.object(selfprotect, "SOCK", self.sock), mock.patch.object(selfprotect, "other_gate", lambda p: None):
+            self.assertTrue(k.serve(), k.why)
+        return k
+
+    @staticmethod
+    def stop(k):
+        s, k._server = k._server, None
+        if s is not None:
+            s.close()
+
+    def dropin(self):
+        return selfprotect._keep_dropin({"protect": {"enabled": True}})
+
+    def test_its_dropin_comes_back_without_a_word(self):
+        for kept in (True, False):                # con el conjunto que dejó el anterior, y con uno nuevo
+            for seen in (True, False):
+                with self.subTest(kept=kept, seen=seen):
+                    selfprotect._seen_window["at"] = 0.0
+                    selfprotect._window_back["until"] = 0.0
+                    sec = FakeSet()
+                    old = self.gate(sec)
+                    creds = self.login("mperez", KEY, "maintain", "protect unlock", creds=True)
+                    self.assertTrue(self.ask({"op": "unlock", **creds.gate})["ok"])
+                    self.assertGreater(self.ask({"op": "status"})["unlocked_until"], time.time() + 60)
+                    if seen:
+                        self.assertEqual(self.dropin(), [])
+                    if not kept:
+                        selfprotect.window_stop_event(old)       # sin conjunto, lo dice la marca de la parada
+                    self.stop(old)
+                    new = self.gate(sec if kept else FakeSet())
+                    st = self.ask({"op": "status"})
+                    self.assertEqual((bool(st.get("unlocked_until")), st["window_known"]), (False, True))
+                    self.assertEqual(st["last_window"], new.started)
+                    self.assertEqual(self.dropin(), [])
+                    self.stop(new)
+
+    def test_without_a_window_it_is_said(self):
+        self.stop(self.gate(FakeSet()))
+        self.gate(FakeSet())
+        self.assertEqual([f["kind"] for f in self.dropin()], ["self_tamper"])
 
 
 class S3_TheFingerprintCoversTheWholePhoto(_Restart):

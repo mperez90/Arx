@@ -299,8 +299,11 @@ class AProgramInMemoryAndOnItsDisk(unittest.TestCase):
 
     def what_the_gate_does(self, _kind, path):
         # como el gate en marcha: lo que lanza el proceso que da los permisos no espera al suyo con el GIL cogido
-        for name in ("_USE_POSIX_SPAWN", "_USE_VFORK"):
-            self.addCleanup(setattr, subprocess, name, getattr(subprocess, name))
+        for name in ("_USE_POSIX_SPAWN", "_USE_VFORK"):      # el segundo no está en todas las versiones (3.14)
+            if hasattr(subprocess, name):
+                self.addCleanup(setattr, subprocess, name, getattr(subprocess, name))
+            else:
+                self.addCleanup(vars(subprocess).pop, name, None)
         gate._no_gil_holding_spawn()
         time.sleep(2.2)                                      # su firma ya distingue esta versión de otra (statsig)
         with mock.patch.object(gate, "_state_path", lambda: os.path.join(os.path.dirname(self.image), "gate.json")):

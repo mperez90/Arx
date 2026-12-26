@@ -159,6 +159,7 @@ _ENTRIES = (
     StateFile("canary-ops.json", "canaryops"),
     StateFile("canary.keys", "canaryecho", shape="bin"),
     StateFile("canary_echo.json", "canaryecho"),
+    StateFile("cg2-options-boot.json", "selfprotect"),
     StateFile("cfg-writers.json", "sensors", run_overlay=True),
     StateFile("confirm.json", "confirm"),
     StateFile("confirm_told.json", "confirm"),

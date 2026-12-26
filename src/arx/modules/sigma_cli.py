@@ -70,7 +70,7 @@ def _rm(args) -> int:
     if not any(r.id == args.id or r.source == args.id for r in sigma.load_rules()):
         print(tr("No rule with id {id}.", id=printable(args.id)))
         return 1
-    if not _word(config.load_config()):
+    if not _word(config.load_config(), action=f"sigma rm {args.id}"):
         return 1
     ok = sigma.remove(args.id)
     if ok:

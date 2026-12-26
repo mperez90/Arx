@@ -142,9 +142,10 @@ def _isolate(ws, args) -> int:
     return 0
 
 
-def _word(cfg: dict, perm: str = "configure", action: str = "witness") -> bool:
+def _word(cfg: dict, perm: str = "configure", *, action: str) -> bool:
     """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre). 0.1.2
-    (gatesign): lo que el gate necesita para firmar por esta orden (su pase, o la palabra) queda para este proceso."""
+    (gatesign): lo que el gate necesita para firmar por esta orden (su pase, o la palabra) queda para este proceso.
+    `action`, siempre: la orden entera, que es la que se apunta y la que dice qué claves avala (selfprotect.OP_KEYS)."""
     from arx import accounts
     from arx.modules import gatesign
     creds = accounts.authorize_creds(perm, action)
@@ -198,7 +199,7 @@ def run(args: argparse.Namespace) -> int:
         rep = ws.Witness(quiet=True).verify_copy(args.server)
         return _print_verify(rep)
     if cmd == "add":
-        if not _word(config.load_config() or {}, "configure", "witness add"):
+        if not _word(config.load_config() or {}, action="witness add"):
             return 1
         code = config.read_secret(tr("One-time pairing code (shown as ***): "), getattr(args, "code_stdin", False))
         if not code:
@@ -228,7 +229,7 @@ def run(args: argparse.Namespace) -> int:
         return 1
     cfg = config.load_config() or {}   # para decidir (pause, test: los testigos en vigor); para editar, el fichero
     if cmd == "remove":
-        if not _word(cfg, "configure", "witness remove"):
+        if not _word(cfg, action="witness remove"):
             return 1
         ok = witness.remove(args.which)
         print(tr("✓ Witness removed (it was told).") if ok else tr("No witness with that URL or name."))
@@ -268,7 +269,7 @@ def run(args: argparse.Namespace) -> int:
         if not secs:
             print(tr("Say how long: arx witness pause 30m (s, m, h, d; at most 24 h)."))
             return 1
-        if not _word(cfg, "maintain", "witness pause"):
+        if not _word(cfg, "maintain", action="witness pause"):
             return 1
         p = witness.set_pause(secs, args.reason)
         witness.beat_once(cfg)  # que el testigo lo sepa ya, no al minuto
@@ -278,7 +279,7 @@ def run(args: argparse.Namespace) -> int:
                  until=until))
         return 0
     if cmd == "test":
-        if witness.settings(cfg)["targets"] and not _word(cfg, "maintain", "witness test"):
+        if witness.settings(cfg)["targets"] and not _word(cfg, "maintain", action="witness test"):
             return 1
         res = witness.beat_once(cfg)
         if not res:
@@ -364,7 +365,7 @@ def run_log(args: argparse.Namespace) -> int:
     if cmd == "anchor" and getattr(args, "public", False) is True:
         return _public_anchor()
     if cmd == "anchor":
-        if not _word(config.load_config() or {}, "configure", "log anchor"):
+        if not _word(config.load_config() or {}, action="log anchor"):
             return 1
         a = logchain.anchor()
         if not a:
