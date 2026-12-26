@@ -217,6 +217,8 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
 
     ps = [mock.patch.object(gate, "_libc", lambda: None),
           mock.patch.object(gate, "_watch_stop", lambda g, exit_=None: True),   # el de verdad sale con os._exit
+          # los hilos esenciales, solo los de este gate: uno ya acabado de otra prueba lo sacaba con os._exit (threads_vigil)
+          mock.patch.dict(gate.turns._turns, {}, clear=True),
           mock.patch.object(gate, "_leave_if_final", lambda g: False),
           mock.patch.object(gate.Gate, "open", nothing),
           mock.patch.object(gate.Gate, "release", release),
