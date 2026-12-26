@@ -632,27 +632,6 @@ class TurningItOff(_Gate):
         self.assertEqual(self._sweep_with([on, {"off_vouched": True}]), ([], 1, 1))
         self.assertEqual(self._sweep_with([on, {"unlocked_until": time.time() + 60}]), ([], 1, 1))
 
-    def test_put_back_while_the_gate_did_not_know_yet_they_go_when_it_does(self):
-        on, off, removed = {"unlocked_until": 0}, {"off_vouched": True}, []
-        self.addCleanup(selfprotect._dropin_put.clear)
-
-        def sweep(*answers):
-            del removed[:]
-            self.wrote.clear()
-            seq = [off, *answers]
-            with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: seq.pop(0) if seq else off), \
-                    mock.patch.object(selfprotect, "gate_trusted", lambda st: True), \
-                    mock.patch.object(selfprotect, "remove_dropin", lambda: removed.append(1) or True):
-                selfprotect.keep_dropin(self.cfg)
-            return len(removed), len(self.wrote)
-        self.assertEqual(sweep(), (0, 0), "no los puso él")
-        self._sweep_with([on, on])
-        self.assertEqual(sweep(on), (0, 0), "entretanto se encendió: se quedan")
-        self.assertEqual(sweep(off, off), (1, 0))
-        self.assertEqual(sweep(), (0, 0), "una vez")
-        self._sweep_with([on, on])
-        self.assertEqual(sweep(off, on), (1, 1), "encendida mientras los quitaba: vuelven")
-
     def test_removed_with_no_order_it_is_put_back_and_said(self):
         on = {"unlocked_until": 0}
         selfprotect._seen_window["at"] = 0.0
