@@ -92,6 +92,7 @@ REVIEWED = {
     "modules.rootcheck:_probe_inodes": STATE,
     "modules.rpmtrust:_verified_cache": KEYED,
     "modules.sandbox:_CACHE": KEYED,
+    "modules.selfprotect:_ROOT_SEEN": KEYED,
     "modules.selfprotect:_accepted_seen": STATE,
     "modules.selfprotect:_gate_seen": STATE,
     "modules.selfprotect:_identity_seen": STATE,

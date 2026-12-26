@@ -1107,6 +1107,14 @@ def kernel_dev_of(fd: int, st_dev: int | None = None, proc: str = "/proc") -> in
     st_dev de stat: en btrfs, stat da el de cada subvolumen, y en overlayfs sin xino el de la capa, y un mapa del núcleo
     con el st_dev no casa nunca (el fichero de secretos quedaba sin guarda: lo encontró la pista L3). Se lee de
     /proc/self/mountinfo por el mnt_id del descriptor (mountinfo da sb->s_dev). Si no se puede, el de stat."""
+    dev = super_dev_of(fd, proc)
+    if dev is not None:
+        return dev
+    return kernel_dev(os.fstat(fd).st_dev if st_dev is None else st_dev)
+
+
+def super_dev_of(fd: int, proc: str = "/proc") -> int | None:
+    """El de kernel_dev_of según mountinfo, o None si no se pudo leer (lo que se recuerde, solo con este)."""
     try:
         with open(f"{proc}/self/fdinfo/{int(fd)}", newline="\n") as f:
             mnt = next(int(line.split()[1]) for line in f if line.startswith("mnt_id:"))
@@ -1118,9 +1126,7 @@ def kernel_dev_of(fd: int, st_dev: int | None = None, proc: str = "/proc") -> in
                     return (major << 20) | minor
     except (OSError, ValueError, StopIteration, IndexError):
         pass
-    if st_dev is None:
-        st_dev = os.fstat(fd).st_dev
-    return kernel_dev(st_dev)
+    return None
 
 
 def root_key(fd: int) -> tuple[int, int, int | None]:

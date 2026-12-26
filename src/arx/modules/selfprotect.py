@@ -610,6 +610,7 @@ def _soft_count() -> int:
 
 
 TREE_PERMITTED_EXITS = ("off", "remove", "window", "package")   # las salidas del gate con permiso (leave_mark)
+_ROOT_SEEN: dict = {}        # ruta → (st_dev, st_ino, dispositivo del núcleo): mientras sea la misma carpeta, no se abre
 
 
 def tree_roots() -> list[tuple[int, int, int]]:
@@ -619,19 +620,26 @@ def tree_roots() -> list[tuple[int, int, int]]:
     tiene copia sellada). Lo que no está, no va (un árbol que aún no existe no ocupa sitio)."""
     from arx.modules import bpflsm
     trees = [str(config.config_dir()), str(config.state_dir()), "/usr/lib/arx"]
-    units = ["/etc/systemd/system", "/run/systemd/system", "/etc/systemd/system.control", "/run/systemd/system.control"]
     out: list[tuple[int, int, int]] = []
-    for kind, paths in ((bpflsm.TREE_ROOT, trees), (bpflsm.TREE_UNITS, units),
+    for kind, paths in ((bpflsm.TREE_ROOT, trees), (bpflsm.TREE_UNITS, treeops.UNIT_DIRS),
                         (bpflsm.TREE_TMP, [os.path.join(t, ".arx-tmp") for t in trees]),
                         (bpflsm.TREE_STATE, [str(config.state_dir())])):
         for p in paths:
             try:
+                st, seen = os.stat(p), _ROOT_SEEN.get(p)
+                if seen is not None and seen[:2] == (st.st_dev, st.st_ino):
+                    out.append((st.st_ino, seen[2], kind))
+                    continue
                 fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
             except OSError:
+                _ROOT_SEEN.pop(p, None)
                 continue
             try:
                 st = os.fstat(fd)
-                out.append((st.st_ino, bpflsm.kernel_dev_of(fd, st.st_dev), kind))
+                dev = bpflsm.super_dev_of(fd)
+                if dev is not None:
+                    _ROOT_SEEN[p] = (st.st_dev, st.st_ino, dev)
+                out.append((st.st_ino, bpflsm.kernel_dev(st.st_dev) if dev is None else dev, kind))
             finally:
                 os.close(fd)
     return out
@@ -645,7 +653,8 @@ def tree_store() -> dict:
     return {(p, True): 1 for p in treeops.STORE_PREFIXES}
 
 
-CODE_EVERY_S = 30.0          # cada cuánto se vuelve a mirar qué ficheros son (los cambia una actualización)
+CODE_EVERY_S = 30.0          # entre una lista y otra, como poco: una actualización cambia muchos ficheros seguidos
+CODE_BLIND_S = 900.0         # si no se pueden vigilar sus carpetas (DirChanges), cada cuánto se rehace
 CODE_SKIP = frozenset({"test", "tests", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "site-packages",
                        "dist-packages"})     # de la biblioteca de Python, lo que Arx no carga
 
@@ -668,8 +677,7 @@ def code_files() -> list[tuple[str, bool]]:
     own = _code_under("/usr/lib/arx") + ["/usr/bin/arx"] + files[1:]
     for d in dirs[1:]:
         own += _code_under(d)
-    for d in ("/etc/systemd/system", "/run/systemd/system", "/etc/systemd/system.control", "/run/systemd/system.control",
-              "/usr/lib/systemd/system"):
+    for d in (*treeops.UNIT_DIRS, "/usr/lib/systemd/system"):
         try:
             names = sorted(n for n in os.listdir(d) if n.startswith("arx"))
         except OSError:
@@ -5199,29 +5207,56 @@ class Keeper:
             if "window" not in put or want != put["window"]:
                 sec.window_until(want)
                 put["window"], put["until"] = want, until
-            sec.allow_expire(time.monotonic_ns())
+            if "allow" not in put or (put["allow"] is not None and time.monotonic_ns() >= put["allow"]):
+                sec.allow_expire(time.monotonic_ns())
+                # las que vinieran de otro conjunto (carry_trees) caducan después; las de este gate lo dicen (_tree_remove)
+                put["allow"] = None if "allow" in put else time.monotonic_ns() + TREE_ALLOW_NS
             if "store" in fds and not put.get("store"):
                 put["store"] = sec.set_store(tree_store())
             if "tx" in fds:
                 self._sync_tx()
-            if "code" in fds and time.monotonic() >= put.get("code_next", 0.0):
-                code = tree_code(self.__dict__.setdefault("_code_cache", {}))
-                if code != put.get("code") and sec.set_code(code):
-                    put["code"] = code
-                put["code_next"] = time.monotonic() + CODE_EVERY_S
             roots = tree_roots()
+            if "code" in fds:
+                self._sync_code(put, roots)
             if roots != put.get("roots") and sec.set_roots(roots):
                 put["roots"] = roots
         except (OSError, ValueError) as e:
             vitals.counted("selfprotect.Keeper._tree_sync", e)
 
-    def _sync_tx(self) -> None:
+    def _sync_code(self, put: dict, roots: list) -> None:
+        """`code`, solo cuando puede haber cambiado: algo en las carpetas de esos ficheros (DirChanges), las raíces (una
+        carpeta de unidades que nace) o lo que este proceso tiene cargado. Una lista cada CODE_EVERY_S como mucho; en
+        reposo, ninguna."""
+        from arx.modules import events
+        dirs = self.__dict__.get("_code_dirs")
+        if dirs is None:
+            dirs = self.__dict__["_code_dirs"] = events.DirChanges()
+        now, sign = time.monotonic(), (list(roots), len(sys.modules))
+        if dirs.changed() or sign != put.get("code_sign"):
+            put["code_due"], put["code_sign"] = True, sign
+        if now < put.get("code_next", 0.0) or not (put.get("code_due") or (dirs.blind and now >= put["code_blind"])):
+            return
+        put["code_next"], put["code_blind"] = now + CODE_EVERY_S, now + CODE_BLIND_S
+        cache = self.__dict__.setdefault("_code_cache", {})
+        code = tree_code(cache)
+        wrote = code == put.get("code") or bool(self.sec.set_code(code))
+        if wrote:
+            put["code"] = code
+        # una carpeta que se empieza a vigilar ahora pudo cambiar mientras se leía: otra vez
+        new = dirs.watch({os.path.dirname(p) for p in cache.get("files") or ()} | {*treeops.UNIT_DIRS, treeops.PKG_DIR})
+        put["code_due"] = new or not wrote
+
+    def _sync_tx(self, noted: bool = False) -> None:
         """`tx`: el gestor de paquetes de la transacción que avaló un gate (ANCHOR_PKG_TX), mientras sea el mismo proceso.
-        Lo escribe solo si cambia respecto a lo último que este gate puso en este conjunto."""
+        Lo escribe solo si cambia respecto a lo último que este gate puso en este conjunto. Sin ninguna en curso solo hay
+        otra si la anota este gate (`noted`) o viene en un conjunto que toma: no se leen las anclas en cada vuelta."""
         from arx.modules import bpflsm
         sec = self.sec
         fds = getattr(sec, "fds", None)
         if not isinstance(fds, dict) or "tx" not in fds:
+            return
+        last = self.__dict__.get("_tx_put")
+        if last is not None and last[0] is sec and not last[1] and not noted:
             return
         live = set()
         for kind, pid, ticks in (sec.anchors() or {}):
@@ -5229,7 +5264,6 @@ class Keeper:
                 st = _stat(pid)
                 if st is not None and st[1] == ticks:
                     live.add((pid, ticks))
-        last = self.__dict__.get("_tx_put")
         if last is None or last[0] is not sec or last[1] != live:
             if sec.set_tx(sorted(live)):
                 self.__dict__["_tx_put"] = (sec, live)
@@ -9744,7 +9778,7 @@ class Keeper:
             return
         try:
             put(bpflsm.ANCHOR_PKG_TX, mgr, st[1], _boot_clock(), bytes(32), only=True)
-            self._sync_tx()                    # ya: el gestor sigue en cuanto se le contesta
+            self._sync_tx(noted=True)          # ya: el gestor sigue en cuanto se le contesta
         except OSError as _err:
             vitals.counted("selfprotect.Keeper._note_package_tx", _err)
 
@@ -12089,7 +12123,10 @@ class Keeper:
         finally:
             os.close(fd)
         try:
-            allow(pid, st[1], ino, kdev, os.path.basename(path), time.monotonic_ns() + TREE_ALLOW_NS)
+            until = time.monotonic_ns() + TREE_ALLOW_NS
+            allow(pid, st[1], ino, kdev, os.path.basename(path), until)
+            if isinstance(self.__dict__.get("_tree_put"), dict):
+                self.__dict__["_tree_put"]["allow"] = until      # si no la gasta, la quita la vuelta de después
         except OSError as e:
             return {"ok": False, "why": f"set: {type(e).__name__}"}
         self._event("self_tree_removed", path=path[:300], what=what, peer=pid, account=(g or {}).get("account"))

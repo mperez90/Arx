@@ -5,6 +5,7 @@ escribir ni se les cambia el tamaño; a los de Arx, tampoco el modo ni el dueño
 `code`, igual que siempre. Aquí, en el núcleo de mentira; la lista de ficheros y la transacción avalada, con ficheros.
 Corre con:  python3 scripts/run_tests.py
 """
+import errno
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -217,13 +218,19 @@ class TheGateWritesThem(unittest.TestCase):
         self.sec = k.sec = mock.Mock()
         self.sec.fds = {"left": 1, "tx": 2, "code": 3}
         self.sec.anchors.return_value = {}
-        self.k, self.now, self.alive, self.code = k, 1000.0, {}, {b"k": 8}
+        self.k, self.now, self.alive, self.code, self.walks = k, 1000.0, {}, {b"k": 8}, 0
+        self.dirs = k.__dict__["_code_dirs"] = mock.Mock(blind=False)
+        self.dirs.changed.return_value = self.dirs.watch.return_value = False
         for p in (mock.patch.object(selfprotect, "tree_roots", lambda: []),
-                  mock.patch.object(selfprotect, "tree_code", lambda cache: dict(self.code)),
+                  mock.patch.object(selfprotect, "tree_code", self.walk),
                   mock.patch.object(selfprotect, "_stat", lambda pid: self.alive.get(pid)),
                   mock.patch.object(selfprotect.time, "monotonic", lambda: self.now)):
             p.start()
             self.addCleanup(p.stop)
+
+    def walk(self, cache):
+        self.walks += 1
+        return dict(self.code)
 
     def names(self):
         out = [c[0] for c in self.sec.method_calls]
@@ -235,7 +242,9 @@ class TheGateWritesThem(unittest.TestCase):
         names = self.names()
         self.assertLess(names.index("set_code"), names.index("set_roots"))
         self.code[b"k2"] = 8
+        self.dirs.changed.return_value = True
         self.k._tree_sync()
+        self.dirs.changed.return_value = False            # el aviso se da una vez, y no se pierde
         self.assertNotIn("set_code", self.names(), "aún no toca")
         self.now += selfprotect.CODE_EVERY_S
         self.k._tree_sync()
@@ -244,6 +253,44 @@ class TheGateWritesThem(unittest.TestCase):
         self.k._tree_sync()
         self.assertNotIn("set_code", self.names(), "sin cambios")
 
+    def test_at_rest_nothing_is_read_nor_written(self):
+        self.k._tree_sync()
+        self.k._tree_put["allow"] = None                  # las heredadas ya caducaron
+        self.names()
+        for _ in range(500):
+            self.now += selfprotect.CODE_EVERY_S
+            self.k._tree_sync()
+        self.assertEqual((self.names(), self.walks), ([], 1), "ni el conjunto, ni las anclas, ni la biblioteca")
+
+    def test_a_folder_first_watched_now_is_read_again(self):
+        self.dirs.watch.return_value = True
+        self.k._tree_sync()
+        self.dirs.watch.return_value = False
+        for _ in range(3):
+            self.now += selfprotect.CODE_EVERY_S
+            self.k._tree_sync()
+        self.assertEqual(self.walks, 2)
+
+    def test_without_watches_the_list_is_made_again_now_and_then(self):
+        self.dirs.blind = True
+        self.k._tree_sync()
+        self.now += selfprotect.CODE_BLIND_S - 1
+        self.k._tree_sync()
+        self.assertEqual(self.walks, 1)
+        self.now += 1
+        self.k._tree_sync()
+        self.assertEqual(self.walks, 2)
+
+    def test_a_list_that_could_not_be_written_waits_too(self):
+        self.sec.set_code.side_effect = OSError(errno.EPERM, "EPERM")
+        self.k._tree_sync()
+        self.k._tree_sync()
+        self.assertEqual(self.walks, 1)
+        self.sec.set_code.side_effect = None
+        self.now += selfprotect.CODE_EVERY_S
+        self.k._tree_sync()
+        self.assertEqual(self.k._tree_put["code"], self.code)
+
     def test_the_vouched_transaction_while_it_is_that_process(self):
         self.k._tree_sync()
         self.sec.set_tx.assert_called_once_with([])
@@ -251,6 +298,9 @@ class TheGateWritesThem(unittest.TestCase):
         self.sec.anchors.return_value = {(bpflsm.ANCHOR_PKG_TX, self.MGR, self.BORN): (1.0, b""),
                                          (bpflsm.ANCHOR_SET_MADE, 5, 6): (1.0, b"")}
         self.alive = {self.MGR: (1, self.BORN), 5: (1, 6)}
+        self.k._tree_sync()
+        self.sec.anchors.assert_not_called()              # sin ninguna en curso, solo cuando este gate la anota
+        self.k._sync_tx(noted=True)
         self.k._tree_sync()
         self.k._tree_sync()
         self.sec.set_tx.assert_called_once_with([(self.MGR, self.BORN)])
@@ -267,6 +317,48 @@ class TheGateWritesThem(unittest.TestCase):
         with mock.patch.object(selfprotect, "package_manager", lambda: self.MGR):
             self.k._note_package_tx()
         self.sec.set_tx.assert_called_once_with([(self.MGR, self.BORN)])
+
+
+class TheFoldersTellWhenTheyChange(unittest.TestCase):
+    """tree_roots no abre una carpeta que sigue siendo la misma; DirChanges avisa de lo que cambia en ellas."""
+
+    def test_the_roots_are_opened_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = os.path.join(d, "a")
+            os.mkdir(a)
+            with mock.patch.object(selfprotect.treeops, "UNIT_DIRS", (a,)), \
+                    mock.patch.dict(selfprotect._ROOT_SEEN, clear=True), \
+                    mock.patch.object(bpflsm, "super_dev_of", side_effect=lambda fd: 7) as dev:
+                first = selfprotect.tree_roots()
+                n = dev.call_count
+                self.assertEqual(selfprotect.tree_roots(), first)
+                self.assertEqual(dev.call_count, n)
+                os.rename(a, a + "2")
+                os.mkdir(a)
+                self.assertNotEqual(selfprotect.tree_roots(), first)
+                self.assertEqual(dev.call_count, n + 1, "solo la que ya no es la misma")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "inotify")
+    def test_a_file_put_in_a_watched_folder(self):
+        from arx.modules import events
+        with tempfile.TemporaryDirectory() as d:
+            w = events.DirChanges()
+            self.addCleanup(w.close)
+            self.assertTrue(w.watch([d, os.path.join(d, "none")]))
+            self.assertFalse(w.blind)
+            self.assertFalse(w.watch([d]), "ya la vigilaba")
+            self.assertFalse(w.changed())
+            open(os.path.join(d, "x"), "w").close()
+            self.assertTrue(w.changed())
+            self.assertFalse(w.changed())
+
+    def test_without_inotify_it_says_it_cannot_tell(self):
+        from arx.modules import events
+        with mock.patch.object(events, "_libc", lambda: None):
+            w = events.DirChanges()
+        self.assertFalse(w.watch(["/"]))
+        self.assertTrue(w.blind)
+        self.assertFalse(w.changed())
 
 
 if __name__ == "__main__":
