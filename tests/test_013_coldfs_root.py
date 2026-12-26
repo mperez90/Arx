@@ -296,7 +296,14 @@ class Raid(Volumes):
            "--homehost=any", *devs)
         self.addCleanup(subprocess.run, ["mdadm", "--stop", name], capture_output=True)
         self.fs(name, "xfs")
-        sh("mdadm", "--readonly", name)
+        # udev looks at the new file system with the array open: while it does, mdadm does not make it read-only
+        for left in range(20, -1, -1):
+            subprocess.run(["udevadm", "settle", "--timeout=10"], capture_output=True)
+            r = subprocess.run(["mdadm", "--readonly", name], capture_output=True, text=True)
+            if r.returncode == 0:
+                break
+            time.sleep(0.5 if left else 0)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.check(devs[0], imgs[0])
         self.check(name, imgs[0])
         sh("mdadm", "--stop", name)
