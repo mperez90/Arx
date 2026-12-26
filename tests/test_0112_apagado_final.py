@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx import config, sdbus  # noqa: E402
 from arx.modules import dnsearly, gate, selfprotect, service, vitals  # noqa: E402
 from _stopped import units_stopped  # noqa: E402
+import _event_files  # noqa: E402
 
 REAL = [("reboot.target", "start"), ("systemd-reboot.service", "start"), ("shutdown.target", "start")]
 LINUX = sys.platform.startswith("linux")
@@ -40,6 +41,7 @@ class _Clean(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(_event_files.close)
         self.addCleanup(gate._rested.clear)
         self.addCleanup(gate._backlog.update, on=None)
         self.addCleanup(config._rest.update, on=False, held=None)

@@ -68,6 +68,8 @@ class _Gate(unittest.TestCase):
         self.addCleanup(vitals.reset)
         with mock.patch.object(gate, "_libc", lambda: None):
             self.g = gate.Gate({}, mode="prevent")
+        self.addCleanup(_event_files.close)
+        self.addCleanup(lambda: [os.close(fd) for fd in self.g.top_fds.values()])
         self.g.libc, self.g.dirwatch_fd, self.g.bait_fd = Libc(), 4, 5
         self.top = os.path.join(self.tmp, "zona")
         os.mkdir(self.top)
