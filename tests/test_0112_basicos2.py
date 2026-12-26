@@ -92,6 +92,59 @@ class TheDropinFolders(unittest.TestCase):
                 safepath.unit_folder(os.path.join(d, "x.d"))
 
 
+class GitKeepsItsStore(unittest.TestCase):
+    """`git gc` deletes the loose objects it has just packed; anything else that is deleted counts as always."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.git = os.path.join(d.name, "srv", "r.git")
+        dirs = [os.path.join(self.git, "objects", f"{n:02x}") for n in range(4)]
+        out = [os.path.join(self.git, "refs", f"{n}") for n in range(4)]
+        fake = [os.path.join(d.name, "srv", "fotos", "objects", f"{n:02x}") for n in range(4)]
+        for p in dirs + out + fake:
+            os.makedirs(p)
+        for f in ("HEAD", "config"):
+            open(os.path.join(self.git, f), "w").close()
+        self.w = ransomware.Watch([os.path.join(d.name, "srv")], enforce=lambda: False)
+        self.dirs, self.out, self.fake = dirs, out, fake
+
+    def deleted(self, dirs, argv=("git", "gc", "--auto"), exe="/usr/bin/git", owner=lambda p: "git"):
+        self.w._dir_paths.clear()
+        self.w._dir_paths.update({p.encode(): p for p in dirs})
+        self.w._inside.clear()
+        self.w._who.clear()
+        self.w.deletes = ransomware.Deletes()
+        hits = []
+        evs = [(ransomware.FAN_DELETE, 9, dirs[i % len(dirs)].encode(), None) for i in range(120)]
+        with mock.patch.object(ransomware, "parse_fid", lambda data: evs), \
+                mock.patch.object(ransomware, "_read", lambda p, n=0: "\0".join(argv) + "\0"), \
+                mock.patch.object(ransomware, "_loginuid", lambda pid: None), \
+                mock.patch.object(exeid, "package", lambda pid, path: owner(path)), \
+                mock.patch.object(self.w, "judge_deletes", lambda *a, **k: hits.append(a)):
+            self.w.handle_deletes(b"", proc=lambda pid: {"pid": pid, "exe": exe} if exe else {"pid": pid})
+        return len(hits)
+
+    def test_the_store_of_a_repository(self):
+        for argv in (("git", "gc", "--auto"), ("/usr/lib/git-core/git", "-C", "/etc", "prune-packed"),
+                     ("git", "-c", "a.b=c", "--no-pager", "repack", "-d")):
+            self.assertEqual(self.deleted(self.dirs, argv), 0, argv)
+        self.assertEqual(dict(self.w.deletes.by), {})
+
+    def test_everything_else_counts(self):
+        def no_answer(path):
+            raise provenance.NoAnswer("dpkg")
+        for name, n in (("fuera de objects/", self.deleted(self.out)),
+                        ("sin repositorio al lado", self.deleted(self.fake)),
+                        ("otro programa", self.deleted(self.dirs, ("rm", "-rf"), "/usr/bin/rm")),
+                        ("otra orden de git", self.deleted(self.dirs, ("git", "-C", "gc", "clean", "-fdx"))),
+                        ("un alias", self.deleted(self.dirs, ("git", "-c", "alias.x=clean", "x", "gc"))),
+                        ("un git sin paquete", self.deleted(self.dirs, owner=lambda p: None)),
+                        ("sin respuesta del gestor", self.deleted(self.dirs, owner=no_answer)),
+                        ("un proceso que ya no está", self.deleted(self.dirs, exe=""))):
+            self.assertEqual(n, 1, name)
+
+
 class TheRunner(unittest.TestCase):
     def test_what_arx_keeps_open_is_closed_with_its_module(self):
         code = ("import importlib.util, os, sys, tempfile\n"

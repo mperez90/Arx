@@ -28,6 +28,7 @@ import os
 import re
 import select
 import signal
+import stat
 import struct
 import threading
 import time
@@ -940,6 +941,30 @@ SLOW_MIN = 200
 SLOW_DIRS_MAX = 32
 
 
+GIT_KEEPS = {"gc", "repack", "prune", "prune-packed", "maintenance", "multi-pack-index"}
+GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+
+
+def git_command(argv: list[str]) -> str:
+    """La orden de git de esa línea (`git -C /etc gc --auto` → «gc»), saltando sus opciones generales; «» si no hay."""
+    i = 1
+    while i < len(argv) and argv[i].startswith("-"):
+        i += 2 if argv[i] in GIT_VALUED else 1
+    return argv[i] if i < len(argv) else ""
+
+
+def in_git_objects(path: str) -> bool:
+    """¿Está ese directorio en el almacén de objetos de un repositorio: `objects/`, con su HEAD y su config al lado?"""
+    from arx.modules import fusefence
+    parts = path.split("/")
+    for i, name in enumerate(parts):
+        if name == "objects" and i > 1:
+            found = [fusefence.safe_stat("/".join([*parts[:i], f])) for f in ("HEAD", "config")]
+            if all(st and stat.S_ISREG(st.st_mode) for st in found):
+                return True
+    return False
+
+
 class Deletes:
     """Borrados por clave (proceso, y además su sesión o cgroup y su cuenta: `xargs -n39 rm` reparte el trabajo en
     procesos de 39) en una ventana de DELETE_WINDOW_S, con contadores O(1) en cubos de DELETE_BUCKET_S (revisión 0.1.2,
@@ -1436,6 +1461,34 @@ class Watch:
             keys = info["_keys"] = tuple(keys)
         return keys
 
+    def _git_upkeep(self, pid: int, proc, key: bytes) -> bool:
+        """¿Es el git de un paquete ordenando su almacén (`git gc`: borra los objetos sueltos que ya están en un pack)? Lo
+        que no se sepa (el gestor de paquetes no contesta, el proceso ya no está) cuenta como cualquier borrado. Se mira
+        una vez por directorio y por proceso."""
+        cache = self.__dict__.setdefault("_git_dirs", collections.OrderedDict())
+        inside = cache.get(key)
+        if inside is None:
+            inside = cache[key] = in_git_objects(self.dir_path(key) or "")
+            while len(cache) > DELETE_PATHS_MAX * 4:
+                cache.popitem(last=False)
+        if not inside:
+            return False
+        info = self._who_is(pid, proc)
+        if "_git" not in info:
+            info["_git"] = self._packaged_git(pid, info.get("exe") or "")
+        return info["_git"]
+
+    @staticmethod
+    def _packaged_git(pid: int, exe: str) -> bool:
+        if os.path.basename(exe) != "git" \
+                or git_command(_read(f"/proc/{pid}/cmdline", 4096).split("\0")) not in GIT_KEEPS:
+            return False
+        from arx.modules import exeid
+        try:
+            return bool(exeid.package(pid, exe))
+        except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: cuenta
+            return False
+
     def handle_deletes(self, data: bytes, proc=None, admins=None) -> None:
         proc = proc or _proc
         for mask, pid, key, _name in parse_fid(data):
@@ -1443,6 +1496,8 @@ class Watch:
                 _state["delete_overflow"] = _state.get("delete_overflow", 0) + 1   # se tiraron borrados: se cuenta
                 continue
             if pid == os.getpid() or key is None or self._outside(key):
+                continue
+            if self._git_upkeep(pid, proc, key):
                 continue
             hit = self.deletes.add(self._keys_of(pid, proc), mask, key)
             if hit:
