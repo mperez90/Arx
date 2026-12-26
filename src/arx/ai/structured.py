@@ -41,6 +41,7 @@ _PLACES = ("/usr/local/sbin", "/usr/local/bin", "/usr/local", "/usr/sbin", "/usr
            "/bin", "/lib", "/var/tmp", "/var/www", "/var/spool/cron", "/var/lib", "/var", "/dev/shm", "/dev", "/tmp",
            "/run", "/home", "/root", "/opt", "/srv", "/etc", "/proc", "/boot")
 _ELEMENTS = 40
+_OWN_FACTS = ("detail", "incident.title")   # los escribe Arx, con lo que vio dentro
 
 
 def _place(path: str) -> str:
@@ -111,12 +112,64 @@ def view(d: dossier.Dossier) -> dossier.Dossier:
     return out
 
 
+# lo que puede ir en los huecos de un texto de Arx sin que sea texto de nadie: una cifra, una hora, una dirección, root
+_DATA = (r"(?:root|\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5}|/\d{1,2})?|[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?:/\d{1,3})?"
+         r"|[+-]?\d+(?:[.,:]\d+)*(?: ?(?:%|[kKMGT]i?B|B|ms|s|min|h|d))?|\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)?)")
+_LIST = _DATA + "(?:, " + _DATA + ")*"
+_templates: dict = {"of": None, "by": ()}
+
+
+def _catalog() -> tuple:
+    """((trozo fijo más largo, plantilla), …) de los textos de Arx, en los dos idiomas."""
+    from arx.locale_es import ES as table
+    if _templates["of"] is not table:
+        out = []
+        for text in {*table, *table.values()}:
+            fixed = _HOLE.split(text)
+            longest = max(fixed, key=len)
+            if len(longest) >= 6:   # una plantilla casi sin palabras no dice de quién es el texto
+                out.append((longest, text))
+        _templates.update(of=table, by=tuple(out))
+    return _templates["by"]
+
+
+_HOLE = re.compile(r"\{[^{}]*\}")
+
+
+def _pattern(template: str) -> re.Pattern:
+    """La plantilla con sus huecos: cifras y direcciones, y en `{reasons}` los motivos, que son otros textos de Arx."""
+    out, at = [], 0
+    for m in _HOLE.finditer(template):
+        reasons = m.group() == "{reasons}" and "(?P<reasons>" not in out
+        out += [re.escape(template[at:m.start()]), *(("(?P<reasons>", ".{1,400}", ")") if reasons else (_LIST,))]
+        at = m.end()
+    return re.compile("".join(out) + re.escape(template[at:]), re.A)
+
+
+def ours(text: str) -> bool:
+    """¿Es un texto de Arx tal cual, con solo cifras y direcciones en sus huecos? Vale también con su coletilla («: el
+    núcleo la frena…»), que es otro texto del catálogo. Lo que no se reconoce entero, no."""
+    text = text.strip()
+    if not text or len(text) > 2000:
+        return False
+    whole = [_pattern(template) for longest, template in _catalog() if longest in text]
+    for r in whole:
+        m = r.fullmatch(text)
+        if m and all(ours(x) for x in (m.groupdict().get("reasons") or "").split("; ") if x):
+            return True
+    whole = [r for r in whole if not r.groupindex]
+    ends = {m.end() for r in whole if (m := r.match(text))}
+    return any(text[e:e + 1] in (":", ";", ",", "·", " ") and r.fullmatch(text, e) for e in ends for r in whole)
+
+
 def has_foreign_text(d: dossier.Dossier) -> bool:
     """¿Lleva texto que pudo escribir un tercero? (un número o una dirección de procedencia dudosa no convencen a nadie)"""
     for f in d.facts:
         if f["trust"] != dossier.ATTACKER:
             continue
         name = _name(str(f["name"]))
+        if f["name"] in _OWN_FACTS and isinstance(f["value"], str) and ours(f["value"]):
+            continue
         if name is None or _value(name, f["value"]) != f["value"]:
             return True
     return False
