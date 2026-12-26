@@ -255,6 +255,7 @@ class Journal(unittest.TestCase):
         authlogs.take()
         self.addCleanup(authlogs.take)
 
+    @mock.patch.object(sensors, "sshd_exes_filter", lambda: ["/usr/sbin/sshd"])   # también donde no hay sshd instalado
     def test_reparte_por_binario(self):
         exe = "/usr/lib/postfix/sbin/smtpd"
         got = sensors._sshd_entries_from([

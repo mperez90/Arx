@@ -25,12 +25,19 @@ def rec(op, acct, res, pid=PID, uid=0, exe="/usr/sbin/sshd", addr=IP, terminal="
             f'exe="{exe}" hostname={addr} addr={addr} terminal={terminal} res={res}\'')
 
 
+def entra(caso, contexto):
+    """`enterContext`, que Python 3.10 no tiene."""
+    valor = contexto.__enter__()
+    caso.addCleanup(contexto.__exit__, None, None, None)
+    return valor
+
+
 class Base(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.dir = Path(entra(self, tempfile.TemporaryDirectory()))
         for d in ("c", "s"):
             (self.dir / d).mkdir()
-        self.enterContext(mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": str(self.dir / "c"),
+        entra(self, mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": str(self.dir / "c"),
                                                        "ARX_STATE_DIR": str(self.dir / "s")}))
         authaudit.reset()
         self.addCleanup(authaudit.reset)
@@ -39,8 +46,8 @@ class Base(unittest.TestCase):
         self.peer = {PID: (IP, PORT)}
         for name, fake in (("_program", lambda pid: self.kind.get(pid)), ("_peer", lambda pid: self.peer.get(pid)),
                            ("start", lambda: True)):
-            self.enterContext(mock.patch.object(authaudit, name, fake))
-        self.enterContext(mock.patch.object(auditnl, "status", lambda: {"enabled": 1}))
+            entra(self, mock.patch.object(authaudit, name, fake))
+        entra(self, mock.patch.object(auditnl, "status", lambda: {"enabled": 1}))
         authaudit.arm()
 
     def lines(self, *records):
@@ -121,12 +128,12 @@ class TestProgram(unittest.TestCase):
         return d
 
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(entra(self, tempfile.TemporaryDirectory()))
         authaudit.reset()
         self.addCleanup(authaudit.reset)
-        self.enterContext(mock.patch.object(authaudit, "PROC", str(self.root)))
-        self.enterContext(mock.patch.object(sensors, "sshd_exes_filter", lambda: ["/usr/sbin/sshd"]))
-        self.enterContext(mock.patch.object(authaudit.exeid, "another", lambda pid, path, proc: pid == 13))
+        entra(self, mock.patch.object(authaudit, "PROC", str(self.root)))
+        entra(self, mock.patch.object(sensors, "sshd_exes_filter", lambda: ["/usr/sbin/sshd"]))
+        entra(self, mock.patch.object(authaudit.exeid, "another", lambda pid, path, proc: pid == 13))
         self.proc(1, "/usr/lib/systemd/systemd")
 
     def test_which_program(self):
@@ -180,7 +187,7 @@ class TestReadAuthLog(Base):
         for obj, name, fake in ((sensors, "AUTH_LOGS", [str(self.log)]), (sensors, "_journal_sshd_lines", lambda: None),
                                 (sensors, "FILE_LATE_S", 0), (users, "note_login", lambda u, v: self.notes.append((u, v))),
                                 (sensors, "_own_addresses", lambda: set()), (sensors, "_baseline_logins", lambda: set())):
-            self.enterContext(mock.patch.object(obj, name, fake))
+            entra(self, mock.patch.object(obj, name, fake))
         sensors.read_auth_log()
 
     def syslog(self, msg):
