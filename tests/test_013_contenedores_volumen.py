@@ -396,6 +396,9 @@ class Counted(Boxes):
         self.addCleanup(shutil.rmtree, d, True)
         self.sets = {"box_if": [], "volf4": [], "volf6": []}
         self.sent, self.noted = [], []
+        once = mock.patch.object(volume, "counts_twice", return_value=False)
+        once.start()
+        self.addCleanup(once.stop)
         volume._state["boxes"] = None
         self.addCleanup(volume._state.update, {"boxes": None})
         sensorcap._state["full"] = {}

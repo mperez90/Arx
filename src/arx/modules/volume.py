@@ -21,6 +21,8 @@ sitio nuevo suena una vez, y al aceptarla se acepta ese tamaño. Es medio, sin a
 """
 from __future__ import annotations
 
+import os
+import re
 import struct
 import threading
 import time
@@ -118,6 +120,19 @@ def decode(set_name: str, key: bytes) -> tuple | None:
     return (struct.unpack("=I", f[0])[0], None, beacon._addr(f[1])) if f else None
 
 
+def counts_twice(release: str | None = None) -> bool:
+    """Si la regla de lo ya anotado (`clave @set update @set { … counter }`) suma dos veces cada paquete: desde Linux 5.7
+    también consultar un elemento pone al día su contador, y el `update`, que renueva su caducidad, lo vuelve a hacer."""
+    m = re.match(r"(\d+)\.(\d+)", os.uname().release if release is None else release)
+    return bool(m) and (int(m[1]), int(m[2])) >= (5, 7)
+
+
+def _count(elem: dict, twice: bool) -> tuple[int, int]:
+    """(bytes, paquetes) que mandó, una vez cada uno. La mitad de lo que solo crece también solo crece: `_more` lo necesita."""
+    nbytes, packets = (elem.get("counter") or (0, 0))[:2]
+    return ((nbytes + 1) // 2, (packets + 1) // 2) if twice else (nbytes, packets)
+
+
 def _more(last: dict | None, elements) -> tuple[dict, list[tuple[tuple, int]]]:
     """(lo leído, [(clave, bytes desde la lectura anterior)]). Sin una lectura anterior no hay con qué restar: lo contado es de
     antes de este proceso."""
@@ -152,17 +167,17 @@ def note(who: str, label: str, ip: str, nbytes: int) -> None:
 
 def read_kernel() -> bool:
     from arx.modules import beacon, collect, egress, nftnl, sensorcap
-    found, sizes, got = [], [], False
+    found, sizes, got, twice = [], [], False, counts_twice()
     for name in SETS:
         elems = nftnl.set_elements(name)
         if not isinstance(elems, list):
             continue
         got = True
-        keys = [(decode(name, e["key"]), (e.get("counter") or (0, 0))[0]) for e in elems]
+        keys = [(decode(name, e["key"]), _count(e, twice)[0]) for e in elems]
         sensorcap.note_size("volume", len(elems), sensorcap.CAPS["volume"].size,
                             lambda keys=keys: beacon._heaviest([(("out", egress.owner_uid(k[0])), n) for k, n in keys if k]))
         found += keys
-        sizes += [(k, *(e.get("counter") or (0, 0))[:2]) for (k, _n), e in zip(keys, elems, strict=True)]
+        sizes += [(k, *_count(e, twice)) for (k, _n), e in zip(keys, elems, strict=True)]
     if got:
         ingest(found)
         collect.counted("host", sizes)   # 0.1.3: lo que manda quien antes juntó datos
@@ -203,15 +218,15 @@ def read_boxes(nft) -> None:
     if not names and not _state["boxes"]:
         _state["boxes"] = {}          # sin contenedores: lo primero que se vea será todo de ahora
         return
-    found, sizes = [], []
+    found, sizes, twice = [], [], counts_twice()
     for name in SETS_BOX:
         elems = nftnl.set_elements(name)
         if not isinstance(elems, list):
             return
-        keys = [(decode_box(name, e["key"]), (e.get("counter") or (0, 0))[0]) for e in elems]
+        keys = [(decode_box(name, e["key"]), _count(e, twice)[0]) for e in elems]
         sensorcap.note_size("volumef", len(elems), sensorcap.CAPS["volumef"].size, lambda keys=keys: _heaviest(keys))
         found += keys
-        sizes += [(k, *(e.get("counter") or (0, 0))[:2]) for (k, _n), e in zip(keys, elems, strict=True) if k]
+        sizes += [(k, *_count(e, twice)) for (k, _n), e in zip(keys, elems, strict=True) if k]
     _state["boxes"], more = _more(_state["boxes"], found)
     for (iif, mac, dst), n in more:
         if who := boxnet.who(iif, mac):

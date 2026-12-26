@@ -267,11 +267,24 @@ class Files(Host):
 class Reads(Host):
     def test_volume_hands_over_bytes_and_packets(self):
         from arx.modules import nftnl
-        with mock.patch.object(volume, "SETS", ("vol4",)), mock.patch.object(volume, "ingest"), \
-                mock.patch.object(volume, "decode", lambda n, k: k), mock.patch.object(collect, "counted") as counted, \
-                mock.patch.object(nftnl, "set_elements", return_value=[{"key": (0, 7, NEW), "counter": (500, 3)}, {"key": (0, 7, OLD)}]):
-            self.assertTrue(volume.read_kernel())
-        counted.assert_called_once_with("host", [((0, 7, NEW), 500, 3), ((0, 7, OLD), 0, 0)])
+        for twice, new in ((False, (500, 3)), (True, (250, 2))):
+            with mock.patch.object(volume, "SETS", ("vol4",)), mock.patch.object(volume, "ingest") as ingest, \
+                    mock.patch.object(volume, "decode", lambda n, k: k), mock.patch.object(collect, "counted") as counted, \
+                    mock.patch.object(volume, "counts_twice", return_value=twice), \
+                    mock.patch.object(nftnl, "set_elements", return_value=[{"key": (0, 7, NEW), "counter": (500, 3)},
+                                                                           {"key": (0, 7, OLD)}]):
+                self.assertTrue(volume.read_kernel())
+            counted.assert_called_once_with("host", [((0, 7, NEW), *new), ((0, 7, OLD), 0, 0)])
+            ingest.assert_called_once_with([((0, 7, NEW), new[0]), ((0, 7, OLD), 0)])
+
+    def test_a_packet_is_counted_once_on_every_kernel(self):
+        for release, twice in (("5.6.19", False), ("4.18.0-553.el8", False), ("5.7.0", True), ("6.12.111+deb13-cloud-arm64", True),
+                               ("raro", False)):
+            self.assertEqual(volume.counts_twice(release), twice, release)
+        # 1500 bytes por paquete: el primero lo anota el final de la cadena; cada uno de los otros nueve suma dos veces
+        self.assertEqual(volume._count({"counter": (19 * 1500, 19)}, True), (14250, 10))
+        grows = [volume._count({"counter": (n, n)}, True)[0] for n in range(50)]
+        self.assertEqual(grows, sorted(grows))
 
     def test_cost_of_an_exec(self):
         self.start(10, ["ls"], observe=False)
