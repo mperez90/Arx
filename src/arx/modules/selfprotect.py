@@ -15379,14 +15379,14 @@ class StopPolicy:
     def _opened(self) -> str | None:
         """Lo que una cuenta abrió, según el gate que este proceso sigue: «unlocked» con su ventana abierta (arx protect
         unlock), «off» si apagó la autoprotección después de arrancar este proceso (arx protect off), o None."""
-        if self._window():
-            return "unlocked"
         st = self._ask()({"op": "status"})
+        if self._window(st):
+            return "unlocked"
         return "off" if isinstance(st, dict) and st.get("off_vouched") is True and gate_trusted(st) else None
 
-    def _window(self) -> bool:
-        """¿Está abierta la ventana de una cuenta (arx protect unlock), la del gate que este proceso sigue?"""
-        st = self._ask()({"op": "status"})
+    def _window(self, st: dict | None) -> bool:
+        """¿Está abierta la ventana de una cuenta (arx protect unlock), la del gate que este proceso sigue? `st`: lo que
+        ese gate acaba de contestar."""
         if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
             if st.get("accounts"):
                 # revisión 0.1.2 (S3): la ventana vale si la abrió el gate que el guardián ha seguido, no si coincide
