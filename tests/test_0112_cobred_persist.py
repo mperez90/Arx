@@ -172,6 +172,38 @@ class Review(unittest.TestCase):
         found, adopt = integrity.drift({}, old, package_content=lambda p: True)
         self.assertEqual((len(found), adopt), (1, {}))
 
+    def test_startup_files_copied_from_the_account_template_are_adopted(self):
+        from unittest import mock
+
+        from arx.modules import guard, pkgtx, provenance
+        skel, home = os.path.join(self.tmp, "skel"), os.path.join(self.tmp, "home")
+        os.mkdir(skel)
+        os.mkdir(home)
+        for d, body in ((skel, "alias ll='ls -l'\n"), (home, "alias ll='ls -l'\n")):
+            with open(os.path.join(d, ".bashrc"), "w") as fh:
+                fh.write(body)
+        path = os.path.join(home, ".bashrc")
+
+        def look(sealed=None, intact=True, owner="bash"):
+            now = {path: integrity.state(path, "user_shell_init")}
+            with mock.patch.object(guard, "SKEL", skel), \
+                    mock.patch.object(pkgtx, "verified_owner", lambda p: owner), \
+                    mock.patch.object(provenance, "intact", lambda p, pkg: intact), \
+                    mock.patch.object(provenance, "conffile_intact", lambda p, pkg: intact):
+                found, adopt = integrity.drift(sealed or {}, now, account_template=guard._account_template)
+            return len(found), list(adopt)
+        self.assertEqual(look(), (0, [path]))
+        self.assertEqual(look(intact=None), (1, []))      # sin saber si la plantilla es la del paquete
+        self.assertEqual(look(intact=False), (1, []))     # plantilla cambiada en el host
+        self.assertEqual(look(owner=None), (1, []))
+        with open(path, "a") as fh:                       # una línea de más
+            fh.write("/tmp/x &\n")
+        self.assertEqual(look(), (1, []))
+        with open(path, "w") as fh:
+            fh.write("alias ll='ls -l'\n")
+        before = {path: dict(integrity.state(path, "user_shell_init"), sha="0" * 64, canon=["export A=1"])}
+        self.assertEqual(look(sealed=before)[1], [])      # un fichero que ya existía: como siempre
+
     def test_a_forged_manifest_is_not_enough_to_be_adopted_in_silence(self):
         """Ronda 3 (S-N4, O-N8): root reescribe el md5 del estado de dpkg o añade su línea al RECORD de pip. Para adoptar
         en silencio, el fichero tiene que haber nacido en una transacción de su paquete; de pip, solo sus plantillas."""

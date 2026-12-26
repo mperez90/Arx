@@ -426,6 +426,7 @@ class BriefPrograms(Base):
     def test_the_connector_asks_for_it(self):
         with mock.patch.object(privwatch, "_exe", return_value="/usr/bin/su"), \
                 mock.patch.object(privwatch, "program_reason", return_value=None), \
+                mock.patch.object(privwatch, "_gone", return_value=None), \
                 mock.patch.object(privwatch, "_own", return_value=False), \
                 mock.patch.object(privwatch, "_in_container", return_value=False), \
                 mock.patch.object(privwatch, "_check_content"), \

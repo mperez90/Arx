@@ -338,7 +338,7 @@ class PermitOnlyToGoBack(unittest.TestCase):
         r, calls = self.run_script(prerm, "upgrade", "0.9.0")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("authorize-upgrade --check upgrade --to 0.9.0", calls)
-        self.assertIn('"s/@ARX_DEB_VERSION@/$VERSION/g" "$PKG/DEBIAN/prerm"', read("packaging/build-deb.sh"))
+        self.assertRegex(read("packaging/build-deb.sh"), r'"s/@ARX_DEB_VERSION@/\$VERSION/g?" "\$PKG/DEBIAN/prerm"')
 
     def test_rpm_pre(self):
         build = read("packaging/build-rpm.sh")

@@ -453,12 +453,25 @@ def origin_unknown(pkg: str) -> bool:
     return _told_origin(pkg.partition(":")[0]) is None
 
 
+def _from_the_start(pkg: str) -> bool:
+    try:
+        from arx.modules import pkgseal
+        return pkgseal.from_the_start(pkg)
+    except Exception:  # noqa: BLE001 - sin sello legible no hay desde cuándo
+        return False
+
+
+def _pending_upgrade() -> str:
+    return tr("the same package that was here when Arx sealed this host; its repository already serves a newer version")
+
+
 def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
     """¿El paquete instalado vino de un repositorio firmado? (sí/no, de dónde).
 
     `installed_only`: solo cuenta si la versión INSTALADA está en un repositorio firmado. Sin esa exigencia,
     un `.deb` local con el nombre de un paquete que algún repositorio sirve pasaría por firmado (HZ#7 de Q);
-    para aceptar un cambio de configuración sin alerta, eso no basta.
+    para aceptar un cambio de configuración sin alerta, eso no basta. La que ya estaba al sellar este host y sigue
+    igual también cuenta (pkgseal.from_the_start): es la de una actualización pendiente.
 
     Que el repo ya no liste la versión instalada (publicó una más nueva y este host aún no actualiza)
     NO la convierte en un .deb suelto: apt verificó su firma cuando la instaló (B43, prueba real F2:
@@ -484,7 +497,10 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
     if sealed == "mismatch":
         return False, tr("what is installed is not what the distribution signed for that version")
     if sealed == "local" and installed_only:
-        return False, tr("the installed version is not served by a signed repository")
+        # «local»: su nombre está en un índice firmado, esta versión no. Si es la que ya había al sellar este host y sigue
+        # igual, lo que tiene es una actualización pendiente (dpkg, passwd…), no es un .deb suelto que alguien metió
+        return (True, _pending_upgrade()) if _from_the_start(pkg) else \
+            (False, tr("the installed version is not served by a signed repository"))
     if pkgdb.NO_PROCESSES:
         # H18 (campo rc3): el gate no lanza procesos (ni `apt-cache policy`). Lo que dijo el guardián (tell_origins)
         # vale; si no ha dicho nada y el sello de los paquetes (lo hace el guardián, en segundo plano) aún no lo
@@ -519,6 +535,8 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
         if signed:
             return True, signed[0]
         if installed_only:
+            if any(is_signed(s) for s in any_src) and _from_the_start(pkg):
+                return True, _pending_upgrade()
             return False, tr("the installed version is not served by a signed repository")
         if any(is_signed(s) for s in any_src):
             return True, tr("signed repository; the installed version is no longer listed "

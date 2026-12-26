@@ -18,12 +18,12 @@ from arx.modules import attack, pkgtx, sensors  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
-def event(syscall: int, a1: str, a2: str, path: str, exe="/usr/bin/chmod", success="yes"):
+def event(syscall: int, a1: str, a2: str, path: str, exe="/usr/bin/chmod", success="yes", mode="0100755"):
     return [f'type=SYSCALL msg=audit(1765000000.1:7): arch=c00000b7 syscall={syscall} success={success} exit=0 '
             f'a0=ffffff9c a1={a1} a2={a2} a3=0 items=1 ppid=1 pid=4242 auid=1000 uid=0 gid=0 euid=0 '
             f'comm="chmod" exe="{exe}" key="arx_privbit"',
             'type=CWD msg=audit(1765000000.1:7): cwd="/tmp"',
-            f'type=PATH msg=audit(1765000000.1:7): item=0 name="{path}" inode=12 dev=00:1f mode=0100755 '
+            f'type=PATH msg=audit(1765000000.1:7): item=0 name="{path}" inode=12 dev=00:1f mode={mode} '
             f'ouid=0 ogid=0 nametype=NORMAL']
 
 
@@ -61,7 +61,14 @@ class PrivBit(unittest.TestCase):
         alto. En un directorio el SUID no hace nada y el SGID solo hereda el grupo: `chmod g+s /srv/compartido`."""
         d = os.path.join(self.d, "compartido")
         os.mkdir(d)
-        self.assertEqual(self.read([event(52, "5fd", "0", d)]), [])                   # fchmod, 02775
+        self.assertEqual(self.read([event(52, "5fd", "0", d, mode="040755")]), [])    # fchmod, 02775
+        # sin modo en el evento, lo que hay en la ruta
+        self.assertEqual(self.read([[x.replace("mode=0100755 ", "") for x in event(52, "5fd", "0", d)]]), [])
+        # sobre un descriptor (`install -d -m2750`): sin ruta, y el modo del núcleo dice que era un directorio
+        noname = [x.replace('name="?"', "name=(null)") for x in event(52, "5e8", "4", "?", mode="040700")]
+        self.assertEqual(self.read([noname]), [])
+        # el modo es el del momento: un fichero que ahora es un directorio en esa ruta sigue contando
+        self.assertEqual([x["kind"] for x in self.read([event(52, "5fd", "0", d)])], ["sgid_new"])
         f = os.path.join(self.d, "fichero")
         open(f, "w").close()
         self.assertEqual([x["kind"] for x in self.read([event(52, "5fd", "0", f)])], ["sgid_new"])

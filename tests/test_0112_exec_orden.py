@@ -807,6 +807,116 @@ class Killed(Base):
                 self.assertNotIn(300, privwatch._creds)
 
 
+class EndedBeforeItsTurn(Base):
+    """Un programa que da poderes y dura milisegundos (`exim4 -q`, `sudo -V`): termina entre leer cuál corría y
+    compararlo, porque este hilo tuvo que esperar su turno."""
+
+    def setUp(self):
+        super().setUp()
+        self.asked = mock.patch.object(privcontent, "ran", return_value=None).start()
+        mock.patch.object(privwatch, "_gives", lambda st, want=None: "suid" if st is not None and st.st_mode & 0o4000
+                          else None).start()
+        mock.patch.object(privwatch, "SYSTEM_DIRS", (self.p.root + "/",)).start()
+        mock.patch.object(privwatch, "_queue_verify").start()
+
+    def ends(self, exe=None, state="Z", threads=1, **kw):
+        """Lo cargó, y termina en cuanto se lee qué programa era."""
+        self.fresh()
+        privcontent._ran.clear()
+        d = self.runs(300, exe or self.su, uids=kw.pop("uids", (ME, 0, 0, 0)))
+
+        def late(*a):
+            os.unlink(os.path.join(d, "exe"))
+            for i in range(threads):
+                os.makedirs(os.path.join(d, "task", str(300 + i)), exist_ok=True)
+            with open(os.path.join(d, "stat"), "r+") as f:
+                text = f.read().replace(") S ", f") {state} ")
+                f.seek(0)
+                f.write(text)
+        with mock.patch.object(privwatch, "program_reason", side_effect=late):
+            return self.uid(**kw)
+
+    def test_its_exec_ended_after_the_change(self):
+        self.assertIsNone(self.ends())
+        self.asked.assert_not_called()                  # no hay a quién parar: no espera a nada
+        self.assertEqual(privwatch.take(), [])
+        privwatch.on_exec(300, 899 * MS)
+        self.assertEqual((self.why(), privwatch.take()), ("suid", []))
+
+    def test_through_the_connector(self):
+        self.assertIsNone(self.ends())
+        privwatch.feed(cn_msg(privwatch.PROC_EVENT_EXEC, 300, 300, 0, 0, ts=899 * MS)
+                       + cn_msg(privwatch.PROC_EVENT_UID, 300, 300, 0, 0, ts=899 * MS + 1)
+                       + cn_msg(privwatch.PROC_EVENT_EXIT, 300, 300, 0, 0, ts=899 * MS + 2))
+        self.assertEqual(privwatch.take(), [])
+
+    def test_with_no_end_of_an_exec_it_is_said(self):
+        for name, then in (("terminó", lambda: privwatch.on_exit(300)),
+                           ("otro cambio", lambda: privwatch.on_uid(300, 0, 0, 899 * MS)),
+                           ("la cola, vacía", lambda: privwatch.feed(b"", idle_ns=903 * MS))):
+            with self.subTest(name):
+                self.assertIsNone(self.ends())
+                then()
+                f, = privwatch.take()
+                self.assertEqual((f["kind"], f["sev"], f["target"]["exe"]), ("uid_elevation", "crit", self.su))
+
+    def test_what_does_not_explain_it(self):
+        for name, kw in (("no es de un exec", {"real": 0, "uids": (0,) * 4}), ("un programa cualquiera", {"exe": self.bash}),
+                         ("sigue vivo", {"state": "S"}), ("con hilos vivos", {"threads": 2})):
+            with self.subTest(name):
+                self.assertEqual(self.ends(**kw)["kind"], "uid_elevation")
+
+    def test_after_a_loss_there_is_no_order_to_look_at(self):
+        self.runs(300, self.su, uids=(ME, 0, 0, 0))
+        with mock.patch.object(privwatch, "program_reason", return_value=None), \
+                mock.patch.object(privwatch, "_exe_stat", return_value=None), \
+                mock.patch.object(privwatch, "_over", return_value=True):
+            self.assertIsNone(privwatch._judge(300, (ME,) * 4, 0, None, "uid"))
+        self.assertEqual((self.why(), privwatch.take()), ("suid", []))
+
+
+class NoticesStillUnread(Base):
+    """`doas id`: ya corre la orden, y el lector de fanotify aún no ha leído qué programa se abrió."""
+    opened = ReadAfterTheNext.opened
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1010 * MS
+        self.read = mock.patch.object(execfanwatch, "caught_up", return_value=False).start()
+        privwatch._ended[300] = 990 * MS
+        self.runs(300, self.tool, uids=(0,) * 4, aux=auxv(0, 0, 0, 0, secure=0))
+        self.assertIsNone(self.uid())
+        privwatch.on_exec(300, 1002 * MS)
+        self.assertEqual(privwatch.take(), [])
+
+    def test_once_read_it_says_which_one_it_was(self):
+        privwatch.feed(b"", idle_ns=1300 * MS)
+        self.assertEqual((privwatch.take(), len(privwatch._unread)), ([], 1))
+        self.opened(self.su, 1200 * MS, 1201 * MS)
+        privwatch.feed(b"", idle_ns=1300 * MS)
+        self.assertEqual((self.why(), privwatch.take(), len(privwatch._unread)), ("suid-unverified", [], 0))
+
+    def test_there_was_none(self):
+        self.read.return_value = True
+        privwatch.feed(b"", idle_ns=1300 * MS)
+        f, = privwatch.take()
+        self.assertEqual((f["sev"], f["target"]["via"]), ("crit", "connector"))
+
+    def test_it_is_never_read(self):
+        self.now += privwatch.UNREAD_NS
+        privwatch.feed(b"", idle_ns=self.now)
+        f, = privwatch.take()
+        self.assertEqual((f["sev"], f["target"]["via"]), ("high", "unseen"))
+
+    def test_the_reader_does_not_sleep_meanwhile(self):
+        waits = []
+        sock = mock.Mock(settimeout=waits.append, recv=mock.Mock(side_effect=TimeoutError))
+        ear = mock.Mock(quiet=mock.Mock(side_effect=lambda s: s))
+        with mock.patch.object(cnsilence, "Ear", return_value=ear):
+            privwatch._read_loop(sock, None, stop=iter((False, False, True)).__next__)
+        self.assertEqual(waits, [privwatch.AWAIT_S])
+
+
 class ElsewhereMounted(Base):
     """Lo que corre un proceso puede estar en un sistema de ficheros que atiende una cuenta: el hilo del conector no le
     pregunta nunca nada."""

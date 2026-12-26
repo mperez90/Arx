@@ -2022,6 +2022,12 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
             continue
         if not mode & 0o6000:
             continue
+        # en un directorio el SUID no hace nada y el SGID solo hereda el grupo (`chmod g+s /srv/compartido`, el
+        # `install -d -m2750 /var/log/exim4` de un paquete): lo dice el modo que apuntó el núcleo en el propio evento,
+        # también cuando fue sobre un descriptor y no hay ruta que mirar
+        is_dir = pkgtx.touched_directory(ev)
+        if is_dir:
+            continue
         state, _verdict = pkgtx.judge(ev, checker)
         if state in ("explained", "pending"):
             continue          # el gestor de paquetes, en su transacción
@@ -2035,8 +2041,8 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
         act = next((m.group(1) for line in ev if (m := _AUDIT_ID.search(line))), None)
         for path in names[:2]:
             gone = "" if os.path.lexists(path) else tr(" (already gone)")
-            try:   # en un directorio el SUID no hace nada y el SGID solo hereda el grupo (`chmod g+s /srv/compartido`)
-                if stat.S_ISDIR(os.lstat(path).st_mode):
+            try:   # sin modo en el evento, lo que haya ahora en esa ruta
+                if is_dir is None and stat.S_ISDIR(os.lstat(path).st_mode):
                     continue
             except OSError:
                 pass
