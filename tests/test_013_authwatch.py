@@ -76,6 +76,39 @@ class Reglas(unittest.TestCase):
                             if not bad:
                                 self.assertEqual(any(match(r, p, doff) for r in worked), inside)
 
+    def test_mysql_sin_contrasena_no_cuenta(self):
+        """«(using password: NO)», con cuentas y equipos de cualquier largo, vuelve sin contar; con contraseña, cuenta."""
+        rules = [c[6:] for c in authwatch._nopw_cmds()]
+        self.assertEqual([r[-1] for r in rules[-2:]], ["}", "}"])
+        self.assertTrue(all(r[-1] == "return" for r in rules[:-2]))
+
+        def counted(user, host, said, ip, doff):
+            text = f"Access denied for user '{user}'@'{host}' (using password: {said})".encode()
+            data = b"\0" * (ip + doff * 4) + struct.pack("<I", len(text) + 9)[:3] + b"\x02\xff\x15\x04#28000" + text
+            for r in rules[:-2]:
+                a, b = map(int, r[2].split("-"))
+                off = int(r[3].split(",")[1])
+                self.assertLessEqual(off // 8, 255)
+                if a <= len(data) <= b and _bits(data, off, 32) in [int(v.strip(","), 0) for v in r[5:8]]:
+                    return False
+            return True
+        for ip, host in ((20, "1.1.1.1"), (20, "198.51.100.200"), (40, "2001:db8:1111:2222:3333:4444:5555:6666")):
+            for doff in (5, 8):
+                for n in range(33):
+                    with self.subTest(ip=ip, doff=doff, n=n):
+                        self.assertFalse(counted("u" * n, host, "NO", ip, doff))
+                        self.assertTrue(counted("u" * n, host, "YES", ip, doff))
+        self.assertTrue(counted("a (using password: NO)", "1.1.1.1", "YES", 20, 8))   # la cuenta no lo decide
+
+    def test_el_rechazo_de_mysql_va_a_su_cadena(self):
+        text = [" ".join(c) for c in authwatch.ensure_cmds(EMPTY, {"mysql": {3306}})]
+        self.assertEqual(sum("goto svc_nopw" in t for t in text), 2)
+        made = text.index("nft add chain inet arx svc_nopw")
+        self.assertLess(made, next(i for i, t in enumerate(text) if "goto svc_nopw" in t))
+        self.assertFalse(any("svc_nopw" in " ".join(c) for c in authwatch.ensure_cmds(EMPTY, {"redis": {6379}})))
+        there = EMPTY.replace("\n}\n", "\n\tchain svc_nopw {\n\t}\n}\n")
+        self.assertIn(["nft", "flush", "chain", "inet", "arx", "svc_nopw"], authwatch.ensure_cmds(there, {"mysql": {3306}}))
+
     def test_se_monta_una_vez_y_se_quita(self):
         cmds = authwatch.ensure_cmds(EMPTY, WANT)
         text = [" ".join(c) for c in cmds]
@@ -88,7 +121,7 @@ class Reglas(unittest.TestCase):
         self.assertEqual(authwatch.ensure_cmds(done, WANT), [])
         again = [" ".join(c) for c in authwatch.ensure_cmds(done, {"redis": {6379}})]   # cambió lo que escucha
         self.assertEqual(again[0], "nft flush chain inet arx svc_out")
-        self.assertFalse(any("3306" in t for t in again))
+        self.assertFalse(any("3306" in t or "svc_nopw" in t for t in again))
         self.assertEqual(authwatch.ensure_cmds(done, {}), [["nft", "flush", "chain", "inet", "arx", "svc_out"]])
         self.assertEqual(authwatch.ensure_cmds(EMPTY, {}), [])
 

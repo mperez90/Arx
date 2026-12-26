@@ -554,6 +554,28 @@ def _smb_peers() -> set[tuple[str, int]]:
     return peers
 
 
+_pg_mem: dict = {"at": -1e9, "peers": None}
+PG_AGAIN_S = 1.0
+
+
+def _pg_peers(want: tuple[str, int]) -> bool:
+    """¿Vio conntrack completa esa conexión con PostgreSQL? Quien cierra primero es el cliente, y entonces al servidor no
+    le queda ningún socket. Si no está en lo leído, se lee otra vez (una por segundo como mucho)."""
+    from arx.modules import authwatch, ctdump
+    now = time.monotonic()
+    age = now - _pg_mem["at"]
+    if _pg_mem["peers"] is None or age >= CT_CACHE_S or (want not in _pg_mem["peers"] and age >= PG_AGAIN_S):
+        try:
+            ports = authwatch.ports().get("pg") or {5432}
+            flows = ctdump.flows(ports=tuple(ports))
+        except Exception:  # noqa: BLE001 - sin conntrack, nada confirmado
+            ports, flows = set(), []
+        _pg_mem.update(at=now, peers={(str(f.get("src") or "").removeprefix("::ffff:"), int(f.get("sport") or 0))
+                                      for f in flows if f.get("proto") == "tcp" and f.get("dport") in ports
+                                      and f.get("assured")})
+    return want in _pg_mem["peers"]
+
+
 def _peer_seen(service: str, ip: str, port) -> bool:
     """¿Confirma el núcleo que esa IP, con ese puerto, habló de verdad con este servidor?"""
     if service == "smb":
@@ -562,7 +584,9 @@ def _peer_seen(service: str, ip: str, port) -> bool:
                 return True
         except ValueError:
             return False
-    return tcp_peer_seen(ip, port)
+    if tcp_peer_seen(ip, port):
+        return True
+    return service == "pg" and str(port or "").isdigit() and _pg_peers((ip.removeprefix("::ffff:"), int(port)))
 
 
 def tcp_peer_seen(ip: str, port: str | None) -> bool:

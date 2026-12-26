@@ -4,7 +4,8 @@ Redis no escribe un acceso fallido en ningún registro; MySQL 8 no lo hace con s
 dice la dirección si no se le pide. Pero lo que contestan a una contraseña mala es siempre lo mismo, en claro y al
 principio de un paquete:
   · MySQL y MariaDB (protocolo cliente/servidor, ERR_Packet): 3 bytes de longitud, 1 de secuencia y 0xFF con el código;
-    durante el acceso la secuencia es 2 o más. 1045 (ER_ACCESS_DENIED_ERROR) y 1698 (…_NO_PASSWORD_ERROR);
+    durante el acceso la secuencia es 2 o más. 1045 (ER_ACCESS_DENIED_ERROR) y 1698 (…_NO_PASSWORD_ERROR). Si acaba en
+    «(using password: NO)», nadie probó una contraseña (un «ping» de mysqladmin): se mira aparte y no se cuenta;
   · PostgreSQL (protocolo 3, ErrorResponse): «E», la longitud, «SFATAL», «VFATAL» y «C28P01» (invalid_password). Con el
     servidor en otro idioma, «S» cambia y no casa: ahí queda su registro (authsvc);
   · Redis 6.2, 7.0 y 8.0 (acl.c): «-WRONGPASS invalid username-password pair or user is disabled.».
@@ -33,7 +34,10 @@ from arx.i18n import tr
 from arx.statelock import serialized
 
 CHAIN = "svc_out"
-VERSION = "arx-svc1"
+NOPW = "svc_nopw"      # a donde va el rechazo de MySQL: cuenta los que llevaban contraseña
+NOPW_TAIL = "{ 0x643a204e, 0x3a204e4f, 0x204e4f29 }"   # «d: N», «: NO» y « NO)»
+NOPW_LEN = (109, 261)  # lo que puede medir ese paquete, cabeceras incluidas: el núcleo lee hasta el byte 255
+VERSION = "arx-svc2"
 WINDOW_MIN = 10
 SETS_SIZE = 8192
 OK_SIZE = 4096
@@ -115,6 +119,16 @@ def _worked(svc: str, doff: int) -> list[list[str]]:
             [at(0, 8), "{", "0x31,", "0x32,", "0x43,", "0x44,", "0x54", "}", at(8, 16), "0x0"]]   # 1 2 C D T
 
 
+def _nopw_cmds() -> list[list[str]]:
+    """El rechazo de MySQL que acaba en «password: NO)» vuelve sin contarse; el resto suma. nftables no lee desde el
+    final del paquete: cada regla mira cuatro bytes en un sitio fijo y sirve para tres longitudes."""
+    R = ["nft", "add", "rule", "inet", "arx", NOPW]
+    cmds = [R + ["meta", "length", f"{a}-{a + 2}", f"@nh,{(a - 4) * 8},32",
+                 *NOPW_TAIL.split(" "), "return"] for a in range(NOPW_LEN[0], NOPW_LEN[1], 3)]
+    return cmds + [R + ["meta", "nfproto", nfp, "add", f"@svc_my{fam}", "{", ip, "daddr", "counter", "}"]
+                   for fam, ip, nfp in ((4, "ip", "ipv4"), (6, "ip6", "ipv6"))]
+
+
 def ensure_cmds(listing: str, want: dict[str, set[int]]) -> list[list[str]]:
     """Lo que falta en la tabla de Arx (vacío si ya está como debe). Sin nada que mirar, la cadena queda vacía."""
     from arx.modules import response
@@ -139,6 +153,9 @@ def ensure_cmds(listing: str, want: dict[str, set[int]]) -> list[list[str]]:
         cmds.append(["nft", "add", "rule", "inet", "arx", "output", "jump", CHAIN])
     if not rebuild:
         return cmds
+    if "mysql" in want:
+        cmds.append(["nft", "flush" if f"chain {NOPW} " in listing else "add", "chain", "inet", "arx", NOPW])
+        cmds += _nopw_cmds()
     R = ["nft", "add", "rule", "inet", "arx", CHAIN]
     every = sorted({p for s in want.values() for p in s})
     # la marca va en la primera regla: si la tanda se corta a medias (va en una sola transacción) no queda
@@ -152,6 +169,9 @@ def ensure_cmds(listing: str, want: dict[str, set[int]]) -> list[list[str]]:
         head = ["tcp", "sport", "{", ", ".join(map(str, sorted(want[svc]))), "}"]
         for doff in (5, 8):   # sin opciones, o con la marca de tiempo: las dos cabeceras de un paquete con datos
             for match in _failed(svc, doff):
+                if svc == "mysql":
+                    cmds.append(R + [*head, "tcp", "doff", str(doff), "meta", "length", "<", "400", *match, "goto", NOPW])
+                    continue
                 for fam, ip, nfp in fams:
                     # «add» y no «update»: la ventana no se alarga con cada fallo, y el contador sigue sumando
                     cmds.append(R + ["meta", "nfproto", nfp, *head, "tcp", "doff", str(doff), "meta", "length", "<",

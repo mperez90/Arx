@@ -261,7 +261,8 @@ def listening(exes, proto: str = "tcp") -> set[int]:
 
 def seen(service: str, ip: str, port=None) -> bool:
     """¿Vio el núcleo a esa IP hablar en los dos sentidos con un puerto de ese servicio? Una conexión TCP completa, o un
-    flujo de conntrack confirmado (ASSURED), que es lo que hay en UDP. Una lectura por barrido."""
+    flujo de conntrack confirmado (ASSURED). En UDP basta con que se le contestara: el núcleo no lo confirma hasta los
+    dos segundos, y OpenVPN solo escribe un rechazo tras cerrar el TLS con el cliente. Una lectura por barrido."""
     from arx.modules import ctdump, recon
     now = time.monotonic()
     if _peers["at"] is None or now - _peers["at"] >= PEERS_TTL_S:
@@ -275,7 +276,7 @@ def seen(service: str, ip: str, port=None) -> bool:
                 got.setdefault(str(c.get("remote_ip") or "").removeprefix("::ffff:"), set()).add(c.get("remote_port"))
         every = ports["tcp"] | ports["udp"]
         for f in ctdump.flows(ports=tuple(every)) if every else ():
-            if f.get("assured") and f.get("dport") in ports.get(str(f.get("proto")), ()):
+            if f.get("replied" if f.get("proto") == "udp" else "assured") and f.get("dport") in ports.get(str(f.get("proto")), ()):
                 got.setdefault(str(f.get("src") or "").removeprefix("::ffff:"), set()).add(f.get("sport"))
         _peers["ports"][service], _peers["flows"][service] = ports, got
     return ip.removeprefix("::ffff:") in _peers["flows"][service]

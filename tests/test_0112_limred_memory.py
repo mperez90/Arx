@@ -147,6 +147,11 @@ class Conntrack(unittest.TestCase):
                                     "[ASSURED] mark=0 zone=0 use=2")
         self.assertEqual((fl["src"], fl["dst"], fl["dport"], fl["state"], fl["assured"], fl["rdst"]),
                          ("172.17.0.5", "45.9.148.99", 443, "ESTABLISHED", True, "10.0.0.4"))
+        self.assertTrue(fl["replied"])
+        udp = "ipv4 2 udp 17 29 src=172.17.0.5 dst=45.9.148.99 sport=4000 dport=1194 {}src=45.9.148.99 dst=172.17.0.5 " \
+              "sport=1194 dport=4000 mark=0 use=2"
+        self.assertEqual([(f["replied"], f["assured"]) for f in map(ctdump.parse_proc_line, (udp.format(""),
+                         udp.format("[UNREPLIED] ")))], [(True, False), (False, False)])
 
     def test_a_container_flow_makes_a_c2_shared(self):
         # un contenedor (172.17.0.5, por FORWARD) usa ese destino: cortarlo para todo el host lo cortaría a él

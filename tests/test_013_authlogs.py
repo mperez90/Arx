@@ -250,6 +250,22 @@ class Formularios(Base):
         self.assertEqual(authlogs.forms_sweep(1030, set()), [])
 
 
+class Confirmadas(unittest.TestCase):
+    def test_udp_contestado_y_tcp_completo(self):
+        """Un acceso corto a la VPN no llega a ASSURED: basta con que se le contestara. En TCP, no."""
+        from arx.modules import ctdump, recon
+        old = dict(authlogs._peers)
+        self.addCleanup(authlogs._peers.update, old)
+        base = {"dport": 1194, "sport": 5000, "assured": False, "replied": True}
+        flows = [{**base, "proto": "udp", "src": IP}, {**base, "proto": "udp", "src": IP2, "replied": False},
+                 {**base, "proto": "tcp", "src": OFFICE}]
+        with mock.patch.object(authlogs, "listening", lambda exes, proto="tcp": {1194}), \
+                mock.patch.object(recon, "collect_connections", lambda: []), \
+                mock.patch.object(ctdump, "flows", lambda **k: flows):
+            authlogs._peers["at"] = None
+            self.assertEqual([authlogs.seen("vpn", x) for x in (IP, IP2, OFFICE)], [True, False, False])
+
+
 class Journal(unittest.TestCase):
     def setUp(self):
         authlogs.take()

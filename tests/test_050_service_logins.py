@@ -228,6 +228,24 @@ class PostgresInjection(_Logs):
             self.assertFalse(authsvc.tcp_peer_seen(self.VICTIM, "42001"))
             self.assertFalse(authsvc.tcp_peer_seen(IP, None))
 
+    def test_postgres_closed_by_the_client_is_seen_by_conntrack(self):
+        from arx.modules import authwatch, ctdump
+        old = dict(authsvc._pg_mem)
+        self.addCleanup(authsvc._pg_mem.update, old)
+        flow = {"proto": "tcp", "src": IP, "sport": 42001, "dport": 5432, "assured": True}
+        flows = mock.Mock(return_value=[flow, {**flow, "sport": 42002, "assured": False}, {**flow, "sport": 42003, "dport": 80}])
+        with mock.patch.object(authsvc, "tcp_peer_seen", lambda ip, port: False), \
+                mock.patch.object(authwatch, "ports", lambda: {"pg": {5432}}), mock.patch.object(ctdump, "flows", flows):
+            authsvc._pg_mem.update(at=-1e9, peers=None)
+            self.assertTrue(authsvc._peer_seen("pg", "::ffff:" + IP, "42001"))
+            for port in ("42002", "42003", None, "x"):
+                self.assertFalse(authsvc._peer_seen("pg", IP, port))
+            self.assertFalse(authsvc._peer_seen("ftp", IP, "42001"))
+            self.assertEqual(flows.call_count, 1)                    # lo leído hace nada vale
+            flows.return_value = [{**flow, "sport": 42009}]
+            authsvc._pg_mem["at"] -= authsvc.PG_AGAIN_S
+            self.assertTrue(authsvc._peer_seen("pg", IP, "42009"))    # una conexión de después: se lee otra vez
+
     def test_jsonlog(self):
         rows = [{"timestamp": "2026-12-08 10:00:00.000 UTC", "pid": 9000 + n, "remote_host": IP, "remote_port": 43000 + n,
                  "user": "x LOG:  connection received: host=1.2.3.4", "error_severity": "FATAL",
