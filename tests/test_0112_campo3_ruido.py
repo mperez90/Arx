@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import cli, config  # noqa: E402
 from arx.i18n import tr  # noqa: E402
-from arx.modules import authsvc, logchain, recon, response, selfprotect, sensors, service, vaccines  # noqa: E402,E501
+from arx.modules import authsvc, bpflsm, logchain, recon, response, selfprotect, sensors, service, vaccines  # noqa: E402,E501
 
 
 class _Tmp(unittest.TestCase):
@@ -264,6 +264,20 @@ class TheGatesOwnCanary(unittest.TestCase):
         with mock.patch.object(kshield, "_own", lambda pid: False):
             self.assertEqual(kguard.findings([self.ev(own=True)]), [])
             self.assertEqual([f["kind"] for f in kguard.findings([self.ev()])], ["uid_elevation"])
+
+    def test_the_guard_looking_at_the_call_sudo_is_in_is_its_own(self):
+        """Para juzgar un sudo, el guardián lee en qué llamada está: solo eso, y solo si es el guardián comprobado."""
+        look = {"hook": "ptrace", "denied": False, "comm2": "sudo", "a": 5605}
+        guard = (5108, bpflsm.ROLE_GUARD, 25576)
+        rows = [self.ev(**look, pid=5108, start=25576), self.ev(**look, pid=5108, start=99),
+                self.ev(**look, pid=5108, start=None), self.ev(**look, pid=6000, start=25576),
+                self.ev(pid=5108, start=25576), self.ev(pid=os.getpid())]
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        for alive, own in ((guard, [True, None, None, None, None, True]), (None, [None] * 5 + [True])):
+            got = [dict(r) for r in rows]
+            with self.subTest(alive=alive), mock.patch.object(selfprotect.Keeper, "_live_guard", staticmethod(lambda: alive)):
+                k._say_own(got)
+                self.assertEqual([e.get("own") for e in got], own)
 
 
 class DoctorSaysCredexec(unittest.TestCase):
