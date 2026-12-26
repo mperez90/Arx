@@ -29,7 +29,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import born, cnsilence, collect, depinstall, kexec, piprun, privwatch, procring, procsig, sessexec, statsig, vitals, weblog
+from arx.modules import born, cnsilence, collect, depinstall, kexec, newimage, piprun, privwatch, procring, procsig, sessexec, statsig, vitals, weblog
 from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
@@ -274,6 +274,7 @@ def _observe(what: int, pid: int, code: int | None = None) -> None:
             sessexec.observe_exec(pid)   # 0.1.3 (F2): the command line of a session tool (a dict lookup)
             comm = depinstall._comm(pid)
             depinstall.observe_exec(pid, comm=comm)   # 0.1.3: an install of dependencies and what descends from it (its name)
+            newimage.quietly_observe(pid, comm)       # 0.1.3: a client of a container runtime (a set lookup)
             collect.observe_exec(pid, comm=comm)      # 0.1.3: a tool that packs, dumps or copies data
         elif what == PROC_EVENT_EXIT:
             procring.observe_exit(pid)

@@ -15791,4 +15791,30 @@ ES = {
         'el gate de Arx aún está comprobando el programa que lo pide: repite la misma orden dentro de un minuto',
     "Arx's gate did not authorize it: it needs an Arx account (run it again and authorize it, or open the window first:  sudo arx protect unlock)":
         'el gate de Arx no lo autorizó: hace falta una cuenta de Arx (repítela y autorízala, o abre antes la ventana:  sudo arx protect unlock)',
+    'the container of {image}':
+        'el contenedor de {image}',
+    'started by {who} with «{cmd}»':
+        'lo arrancó {who} con «{cmd}»',
+    ' in {place}':
+        ' en {place}',
+    'started by Kubernetes for {pod}':
+        'lo arrancó Kubernetes para {pod}',
+    'no order that started it was seen (a program can also ask the runtime directly)':
+        'no se vio la orden que lo arrancó (un programa también puede pedírselo directamente al runtime)',
+    'on this server it can: {powers}':
+        'sobre este servidor puede: {powers}',
+    'no special power over this server':
+        'sin poderes especiales sobre este servidor',
+    'no container of this image had ever run here, so nothing it does is taken as normal. If it is yours: arx accept':
+        'nunca había corrido aquí un contenedor de esta imagen, así que nada de lo que hace se da por normal. Si es tuya: arx accept',
+    'it was built or tagged on this server: it is not the one a registry has with that name':
+        'se construyó o se etiquetó en este servidor: no es la que un registro tiene con ese nombre',
+    'whoever started it had not started containers before':
+        'quien la arrancó no había arrancado contenedores antes',
+    'with what it was given, one command inside it is enough to act on the server':
+        'con lo que se le dio, basta una orden dentro para actuar sobre el servidor',
+    'a container image never used on this server is running: {image} ({cid}); {who}; {can}; it runs {exes}':
+        'corre una imagen de contenedor que este servidor no había usado nunca: {image} ({cid}); {who}; {can}; ejecuta {exes}',
+    'only you know if you deployed it: accept it, or stop the container and look at who started it':
+        'solo tú sabes si la desplegaste: acéptala, o para el contenedor y mira quién la arrancó',
 }

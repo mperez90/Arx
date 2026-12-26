@@ -900,7 +900,7 @@ COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_cli
                 "ssh_tunnels", "sensor_busy", "egress_lasting", "egress_volume", "learned_odd",
                 "web_page_modified", "web_memory_code")
 # 0.1.2 · interruptores: lo que calla la auditoría y lo que actúa antes que el cortafuegos
-GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels", "raw_sockets", "box_addresses", "dep_installs",
+GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels", "raw_sockets", "box_addresses", "dep_installs", "image_repos",
                 "data_gathering")
 
 

@@ -705,13 +705,15 @@ def _image_fresh(base: dict):
     primera vez que se ven un repositorio y un id se anotan (`meta.container_repos`; los id, con «id:»)."""
     from datetime import datetime, timedelta, timezone
 
-    from arx.modules import baseline, ctrescape
+    from arx.modules import baseline, ctrescape, newimage
     meta = base.get("meta") or {}
     first = {**(meta.get("container_repos") or {}), **_fresh_seen}
     ids = {**{f"id:{k}": v for k, v in (meta.get("container_images") or {}).items()}, **first}
     now = datetime.now(timezone.utc)
     stamp = now.isoformat(timespec="seconds")
     grace = (now - timedelta(seconds=baseline.IMAGE_GRACE_S)).isoformat(timespec="seconds")
+
+    waiting = {r.removesuffix(newimage.LOCAL) for r in newimage.pending(base)}   # espera a alguien: ninguna versión tiene gracia
 
     def seen(table: dict, key: str) -> str:
         if key not in table:
@@ -720,7 +722,7 @@ def _image_fresh(base: dict):
 
     def fresh(repo: str, image_id: str | None = None) -> bool:
         repo = repo.split(":", 1)[1] if repo.startswith("image:") else repo
-        if not repo:
+        if not repo or repo in waiting:
             return False
         image_id = image_id or ctrescape.latest_id(repo)
         known_before = seen(first, repo) < grace          # el repositorio ya estaba antes de estos 15 min

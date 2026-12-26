@@ -366,6 +366,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                     N_("many are normal (a peer or a server configured by its address): accept the ones that are yours")),
     "ssh_lateral": (0, N_("log and alert; the account's story decides the containment"), True,
                     N_("an SSH jump is one step: with an unknown login or a dropped program, the account is contained")),
+    "container_image_new": (0, N_("log and alert"), True,
+                            N_("only you know if you deployed it: accept it, or stop the container and look at who started it")),
     "container_risky": (0, N_("log and alert"), True,
                         N_("how a container was deployed is the owner's decision: Arx says what it allows")),
     "container_breakout_tool": (0, N_("log and alert"), True,

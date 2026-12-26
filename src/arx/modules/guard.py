@@ -1204,7 +1204,14 @@ def _container_exec(base: dict, snap: dict) -> list[dict]:
     """W2: lo que corre en contenedores y venía en su imagen se aprende por imagen. Una imagen nueva (un despliegue) es
     un aviso informativo y lo que ejecuta en sus primeros minutos se aprende solo; un programa nuevo de una imagen ya
     conocida es leve. Lo peligroso dentro de un contenedor es el drift (lo que no traía la imagen), no esto."""
-    seen = (snap.get("sets") or {}).get("container_exec") or []
+    from arx.modules import newimage
+    out, held = _quietly(lambda: newimage.sweep(base), ([], set()))   # 0.1.3: un repositorio nunca usado no se aprende solo
+    return out + _container_programs(base, snap, held)
+
+
+def _container_programs(base: dict, snap: dict, held: set) -> list[dict]:
+    """Lo que ejecuta cada imagen conocida. Lo de una que espera a que alguien la acepte (`held`) va en su propio aviso."""
+    seen = [i for i in (snap.get("sets") or {}).get("container_exec") or [] if i.partition("|")[0] not in held]
     known = (base.get("sets") or {}).get("container_exec")
     if known is None:  # base anterior a 0.1.0: lo que ya corre es lo normal (una vez)
         baseline.adopt_items("container_exec", seen)

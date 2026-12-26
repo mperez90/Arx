@@ -190,6 +190,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "intel_ip": ("T1071",),
     "container": ("T1610",),
     "container_exec": ("T1609",),
+    "container_image_new": ("T1610", "T1204.003"),
     "container_drift": ("T1105",),
     "untrusted_update": ("T1195.002",),
     "services": ("T1543.002",),
