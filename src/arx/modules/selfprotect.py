@@ -8796,10 +8796,7 @@ class Keeper:
                             except Exception as _err:  # noqa: BLE001 - uno que no se pudo completar se dice como vino
                                 vitals.swallowed("selfprotect.Keeper._kc_loop", _err)
                                 got.append(ev)
-                        me = os.getpid()
-                        for ev in got:   # H14: lo del propio gate (el canario de credforge cada 10 min) se dice suyo
-                            if ev.get("pid") == me:   # aquí, vivo: si el gate se reinicia antes de que el guardián
-                                ev["own"] = True      # lo lea, su pid ya no estaría entre los de Arx
+                        self._say_own(got)
                         self._learn_self_clones(kc, got)
                     self._classify_root(kc)
                     self._valuable_tick(kc)
@@ -8821,6 +8818,21 @@ class Keeper:
             vitals.swallowed("selfprotect.Keeper._kc_loop", err)
             turns.failed("kcover", err)
             time.sleep(kguard.POLL_S)   # lo que falla podía ser la espera
+
+    def _say_own(self, got: list[dict]) -> None:
+        """Lo que hizo Arx se dice suyo aquí, con quien lo hizo vivo: si el gate se reinicia antes de que el guardián lo
+        lea, su pid ya no estaría entre los de Arx (H14: el canario de credforge). Del guardián comprobado, solo mirar
+        en qué llamada está un proceso (/proc/<pid>/syscall, para saber si sudo sigue dentro de su exec): el núcleo lo
+        cuenta como un ptrace."""
+        me, guard, asked = os.getpid(), None, False
+        for ev in got:
+            if ev.get("pid") == me:
+                ev["own"] = True
+            elif ev.get("hook") == "ptrace" and not ev.get("denied") and ev.get("start") is not None:
+                if not asked:
+                    guard, asked = self._live_guard(), True
+                if guard is not None and (ev["pid"], ev["start"]) == (guard[0], guard[2]):
+                    ev["own"] = True
 
     def _kc_tell(self, got: list[dict], loads: list[dict]) -> None:
         """Lo que apuntó el núcleo, como eventos del gate: uno que no se pueda contar no se lleva a los demás."""
