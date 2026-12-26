@@ -16271,6 +16271,8 @@ ES = {
         '{what}: Arx lo ha rehecho con el registro encadenado de incidentes ({n} sujetos)',
     'someone who comes back little by little gains if the server forgets the earlier steps: look at who was root when it changed':
         'a quien vuelve poco a poco le conviene que el servidor olvide los pasos anteriores: mira quién era root cuando cambió',
+    '{unit} asked {n} different things about this system within a few minutes, and it had not asked them before: {list}. Nothing to do on its own: it is kept with the history of that service':
+        '{unit} preguntó {n} cosas distintas sobre este sistema en pocos minutos, y no las había preguntado antes: {list}. Por sí solo no pide nada: queda en la historia de ese servicio',
     'service {unit}: separate steps that together tell one story: {list}':
         'servicio {unit}: pasos sueltos que juntos cuentan una misma historia: {list}',
     'each step on its own said little; the same service taking them one by one is how someone who is inside moves slowly: look at what it runs and at its files':

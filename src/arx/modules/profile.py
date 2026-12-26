@@ -2509,6 +2509,11 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
         findings += sigma.evaluate("process_creation", drained)
     except Exception:  # noqa: BLE001 - una regla rota no deja sin perfil a los servicios
         pass
+    try:   # B75: a service that suddenly asks about the machine: one step in its history, no finding
+        from arx.modules import svcrecon
+        svcrecon.note(drained, st if st is not None else {}, _OBSERVE_ONLY.match)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("profile._exec_events", _err)
     for ev in drained:
         for path in _setcap_targets(ev):
             if len(_CAPS_PENDING) < CAPS_PENDING_MAX:

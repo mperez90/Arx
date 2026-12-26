@@ -592,7 +592,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "quarantine_restored", "ransomware_recovered", "renew_failed", "repo_keys", "restore_label", "restore_refused",
     "run_overlay_refused", "script_authorized", "self_adopted", "self_down", "self_gate_seen", "self_memory_restart",
     "self_restarted", "self_restored", "self_stopped",
-    "self_tamper", "sensor_down", "sensor_recovered", "session_closed", "sigma_imported", "sigma_removed",
+    "self_tamper", "sensor_down", "sensor_recovered", "service_recon", "session_closed", "sigma_imported", "sigma_removed",
     "state_corrupt", "story_step_accepted", "sweep_failed", "sweep_recovered", "telegram_command",
     "telegram_migrated", "telegram_nobody",
     "tier2_authorized", "tier2_executed", "tier2_superseded", "trust_confirmed", "trusttime_mark",
