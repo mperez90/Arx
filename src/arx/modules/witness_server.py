@@ -556,6 +556,10 @@ class Witness:
                 if "next" not in st:
                     lo, hi = SCAN_FIRST_S
                     st["next"] = now + lo + secrets.randbelow(hi - lo)
+                if outscan.routed(ip, decl):
+                    on, look = a["id"] in nat_ok(self.base), st.get("look") or {}
+                    out["outscan"] = {"nat": True, "on": on, **({"look": int(look["at"]), "ago": round(now - look["at"], 1),
+                                                                "ports": look["ports"]} if on and look else {})}
             if self.console is not None and a.get("console") and status == 200:
                 self._console_in(a, p, now)
                 acts = self._console_out(a, now)
@@ -1188,6 +1192,8 @@ class Witness:
                 st = a.setdefault("outscan", {})
                 if not outscan.scannable(addr, decl):
                     st["skip"] = "nat"
+                    if outscan.routed(addr, decl) and aid in nat_ok(self.base) and now >= float(st.get("next") or 0):
+                        jobs.append((aid, addr, None))
                     continue
                 st.pop("skip", None)
                 sus = st.get("suspect")
@@ -1208,9 +1214,11 @@ class Witness:
         for aid, addr, ports in self._scan_jobs(self.now()):
             t0 = self.now()
             with self.lock:
+                nat = ((self.agents.get(aid) or {}).get("outscan") or {}).get("skip") == "nat"
                 before = set(((self.agents.get(aid) or {}).get("ports") or {}).get("tcp") or [])
+            sources: dict = {}
             try:
-                opened = scan_fn(addr, ports if ports is not None else range(1, 65536))
+                opened = scan_fn(addr, ports if ports is not None else range(1, 65536), **({"sources": sources} if nat else {}))
             except Exception as e:  # un escaneo roto nunca tumba al testigo
                 print(f"witness scan: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
                 opened = None
@@ -1223,6 +1231,11 @@ class Witness:
                 if opened is None:
                     st["next"] = now + 3600
                     st.pop("suspect", None)
+                    self._save()
+                    continue
+                if nat:   # los puertos son los del router: cuáles acaban en el servidor lo sabe él, que ve llegar las llamadas
+                    st["look"] = {"at": t0, "ports": [[p, int(sources.get(p) or 0)] for p in sorted(opened)[:256]]}
+                    st["next"] = self._next_scan(now)
                     self._save()
                     continue
                 decl = set((a.get("ports") or {}).get("tcp") or []) | before
@@ -1328,6 +1341,23 @@ def ports_ok(base: Path, aid: str) -> set[int]:
     d = config.read_json(base / "ports_ok.json", {})
     v = d.get(aid) if isinstance(d, dict) else None
     return {int(x) for x in v or [] if isinstance(x, int) and 0 < x <= 65535}
+
+
+def nat_ok(base: Path) -> set[str]:
+    """Los agentes cuya dirección pública, la de un NAT, es de quien lleva este testigo: se puede mirar desde fuera."""
+    d = config.read_json(base / "nat_ok.json", [])
+    return {x for x in d if isinstance(x, str)} if isinstance(d, list) else set()
+
+
+def set_nat_ok(which: str, remove: bool = False, base: Path | None = None) -> str | None:
+    """El agente al que se aplicó (su nombre), o None si no hay uno solo con ese nombre o id."""
+    base = base or base_dir()
+    a = find_agent(which, base)
+    if a is None:
+        return None
+    with _flock(base, "nat_ok"):
+        _json_write(base / "nat_ok.json", sorted(nat_ok(base) - {a["id"]} if remove else nat_ok(base) | {a["id"]}))
+    return str(a.get("host") or a["id"])
 
 
 def find_agent(which: str, base: Path | None = None) -> dict | None:
@@ -1817,7 +1847,13 @@ def print_agents(base: Path | None = None) -> int:
                    seq=ch.get("seq"), v=printable((a.get("last") or {}).get("version") or a.get("version"))[:20]))
         st = a.get("outscan") or {}
         if st.get("skip") == "nat":
-            print("  " + " " * 40 + tr("from outside: not scanned (it reaches this witness through NAT)"))
+            on, look = a.get("id") in nat_ok(w.base), st.get("look") or {}
+            print("  " + " " * 40 + (
+                tr("from outside: not scanned, it is behind a NAT (if that address is yours: arx witness nat-ok {host})",
+                   host=printable(a.get("host") or a.get("id"))[:40]) if not on else
+                tr("from outside, behind a NAT: not scanned yet") if not look else
+                tr("from outside, behind a NAT: {o} open · {ago} min ago", o=len(look.get("ports") or []),
+                   ago=int((now - float(look.get("at") or now)) / 60))))
         elif (last := st.get("last")):
             print("  " + " " * 40 + tr("from outside: {o} open, {u} undeclared · {ago} min ago",
                                        o=len(last.get("open") or []), u=len(last.get("undeclared") or []),

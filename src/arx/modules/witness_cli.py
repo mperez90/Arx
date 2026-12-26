@@ -70,6 +70,10 @@ def register(sub) -> None:
     po.add_argument("server", help=tr("host name or agent id"))
     po.add_argument("port", type=int)
     po.add_argument("--remove", action="store_true")
+    pn = s.add_parser("nat-ok", help=tr("the public address of a server behind a NAT is yours: look from outside which of its "
+                                        "ports lead to that server"))
+    pn.add_argument("server", help=tr("host name or agent id"))
+    pn.add_argument("--remove", action="store_true")
     pz = s.add_parser("isolate", help=tr("isolate a server from its provider when it reports a kernel rootkit (only "
                                          "management in, forensic snapshot): set up, --now, --undo, --off"))
     pz.add_argument("server", help=tr("host name or agent id"))
@@ -173,9 +177,9 @@ def run(args: argparse.Namespace) -> int:
     from arx.modules import witness
     witness.set_source("cli")   # los latidos de la CLI llevan su cuenta y el testigo no los toma por el servicio
     cmd = getattr(args, "witness_cmd", None) or "status"
-    if cmd in ("install", "serve", "pair", "agents", "verify", "port-ok", "isolate"):
+    if cmd in ("install", "serve", "pair", "agents", "verify", "port-ok", "nat-ok", "isolate"):
         from arx.modules import witness_server as ws
-        if cmd in ("pair", "agents", "verify", "port-ok", "isolate"):
+        if cmd in ("pair", "agents", "verify", "port-ok", "nat-ok", "isolate"):
             ws.drop_privileges()   # root nunca toca el directorio de otro usuario (revisión de seguridad, fase 3)
         if cmd == "isolate":
             return _isolate(ws, args)
@@ -187,6 +191,14 @@ def run(args: argparse.Namespace) -> int:
             print(tr("✓ {host}: port {p} no longer alerts from outside", host=printable(host)[:40], p=args.port)
                   if not args.remove else tr("✓ {host}: port {p} alerts again", host=printable(host)[:40],
                                              p=args.port))
+            return 0
+        if cmd == "nat-ok":
+            host = ws.set_nat_ok(args.server, args.remove)
+            if host is None:
+                print(tr("No single server with that name or id (arx witness agents)."))
+                return 1
+            print(tr("✓ {host}: this witness looks from outside which public ports lead to it", host=printable(host)[:40])
+                  if not args.remove else tr("✓ {host}: no longer looked at from outside", host=printable(host)[:40]))
             return 0
         if cmd == "install":
             return ws.install(args.listen)
@@ -291,6 +303,7 @@ def run(args: argparse.Namespace) -> int:
             bad += not ok
             print(("  ✓ " if ok else "  ✗ ") + printable(url) + ("" if ok else "  " + printable(r.get("last_error"))))
         return 1 if bad else 0
+    from arx.modules import natmap
     st = witness.status()
     print(tr("\n▸ Arx: external witness"))
     if not st["targets"]:
@@ -302,6 +315,8 @@ def run(args: argparse.Namespace) -> int:
                  ago=_ago(t.get("last_ok")), seq=t.get("seq"), n=t.get("shipped", 0)))
         for note in t.get("notes") or []:
             print(f"      · {printable(note)[:160]}")
+        if (nat := natmap.told(t)):
+            print(f"      {nat}")
     dm = st["deadman"]
     print(tr("  dead-man       {v}", v=(tr("on · last call {ago} ({ok})", ago=_ago(dm.get("at")),
                                            ok="ok" if dm.get("ok") else tr("failed"))

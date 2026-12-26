@@ -55,6 +55,8 @@ class Table(Case):
         self.put("self", packet=PACKET + packet(501) + packet(502, "88cc"), raw=RAW + raw(601, 112) + raw(602, 1) + raw(603, 255),
                  raw6=RAW + raw(701, 58, "0" * 32) + raw(702, 6, "0" * 32))
         self.assertEqual(rawsock.table("self", self.proc), {501: "packet", 502: "packet", 601: "raw 112", 603: "raw 255", 702: "raw 6"})
+        rawsock.table("self", self.proc, pings := {})
+        self.assertEqual(pings, {602: "icmp 1", 701: "icmp 58"})
 
     def test_what_is_missing_or_not_understood(self):
         self.assertEqual(rawsock.table(77, self.proc), {})
@@ -94,7 +96,7 @@ class Scan(Case):
         super().setUp()
         self.tables, self.owner, self.asked, self.gone, self.at = {"self": {}}, {}, [], set(), 0.0
         self.who, self.alone = {}, set()
-        for obj, name, fn in ((rawsock, "table", lambda pid="self", proc="/proc": dict(self.tables.get(pid, {}))),
+        for obj, name, fn in ((rawsock, "table", lambda pid="self", proc="/proc", pings=None: dict(self.tables.get(pid, {}))),
                               (flowwatch, "spaces", lambda within=90.0: {"net:[1]": 90}),
                               (flowwatch, "_owner_pids", lambda inodes: self.asked.append(set(inodes)) or {i: self.owner[i] for i in inodes if i in self.owner}),
                               (rawsock, "_owner", lambda pid, proc="/proc": owned(self.who.get(pid, f"unit:s{pid}.service"), pid=pid)),
@@ -123,6 +125,17 @@ class Scan(Case):
         self.tables["self"] = {}
         self.turn()
         self.assertEqual((rawsock._state["of"], rawsock._state["lost"]), ({}, {}))
+
+    def test_the_ones_that_ping_are_looked_at_too(self):
+        def table(pid="self", proc="/proc", pings=None):
+            pings.update({"self": {5: "icmp 1"}, 90: {6: "icmp 58"}}.get(pid, {}))
+            return {}
+        self.owner = {5: 50, 6: 60}
+        with mock.patch.object(rawsock, "table", table), mock.patch.object(rawsock, "_read_filters") as read:
+            self.turn()
+        self.assertEqual((rawsock._state["now"], rawsock._state["pings"], set(rawsock._state["of"])), ({5: "icmp 1", 6: "icmp 58"}, {5: "icmp 1"}, {5, 6}))
+        read.assert_called_once_with({5: "icmp 1", 6: "icmp 58"}, {5: None, 6: 90})
+        self.assertEqual(rawsock.findings([], now=NOW), [])
 
     def test_who_opened_it_left_and_its_child_has_it(self):
         self.tables["self"], self.owner = {1: "packet"}, {1: 10}

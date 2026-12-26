@@ -542,6 +542,8 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
                 values["wrekey"] = ack["rekey_ep"]
             if resp.get("_peer"):
                 values["peer"] = resp["_peer"]   # su escaneo desde fuera (rc10) no es un escaneo hostil
+            from arx.modules import natmap
+            values["nat"] = natmap.clean(resp.get("outscan"), now)   # 0.1.3: qué ve desde fuera cuando hay un NAT en medio
             if lines:
                 values.update(offset=new_off, seq=last_seq, id=head.get("id"), ino=cur.get("ino"),
                               tail=_tail_hash(lines[-1].encode("utf-8", "surrogateescape")), gap_ok=False)
@@ -1009,10 +1011,16 @@ def remove(which: str) -> bool:
     return True
 
 
+def status_targets() -> list[dict]:
+    """Los testigos configurados, cada uno con lo último que se supo de él."""
+    seen = _load().get("targets") or {}
+    return [{**t, **(seen.get(t["url"]) or {})} for t in settings()["targets"]]
+
+
 def status() -> dict:
     s = settings()
     st = _load()
-    return {"targets": [{**t, **((st.get("targets") or {}).get(t["url"]) or {})} for t in s["targets"]],
+    return {"targets": status_targets(),
             "deadman": {"url": bool(s["deadman_url"]), **(st.get("deadman") or {})},
             "interval_s": s["interval_s"], "pause": pause_info(), "chain": logchain.head(),
             "public_key": _public_or_none()}

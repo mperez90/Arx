@@ -3546,8 +3546,10 @@ ES = {
         '✓ {host}: el puerto {p} ya no avisa desde fuera',
     '✓ {host}: port {p} alerts again':
         '✓ {host}: el puerto {p} vuelve a avisar',
-    'from outside: not scanned (it reaches this witness through NAT)':
-        'desde fuera: sin escanear (llega a este testigo a través de NAT)',
+    'from outside: not scanned, it is behind a NAT (if that address is yours: arx witness nat-ok {host})':
+        'desde fuera: sin escanear, está detrás de un NAT (si esa dirección es tuya: arx witness nat-ok {host})',
+    'from outside, behind a NAT: not scanned yet': 'desde fuera, detrás de un NAT: aún sin escanear',
+    'from outside, behind a NAT: {o} open · {ago} min ago': 'desde fuera, detrás de un NAT: {o} abiertos · hace {ago} min',
     'from outside: {o} open, {u} undeclared · {ago} min ago':
         'desde fuera: {o} abiertos, {u} sin declarar · hace {ago} min',
     "port {p}/tcp answers from outside, but the server does not list it among its own: a backdoor a rootkit hides "
@@ -12401,6 +12403,53 @@ ES = {
         "hay un socket abierto que escribe sus propios paquetes ({kinds}) y ningún proceso lo enseña como suyo",
     "{who} has a socket that writes its own packets ({kinds}), and it could not be checked that {program} is the program of its package":
         "{who} tiene un socket que escribe sus propios paquetes ({kinds}), y no se pudo comprobar que {program} sea el programa de su paquete",
+    "Its filter waits for packets that carry a fixed value of no known protocol ({values}): that is how a program is woken up without "
+    "opening a port":
+        "Su filtro espera paquetes que llevan un valor fijo que no es de ningún protocolo conocido ({values}): así se despierta a un programa "
+        "sin abrir un puerto",
+    "It compares it with a fixed value of no known protocol ({values}): that is how a program is woken up without opening a port":
+        "Lo compara con un valor fijo que no es de ningún protocolo conocido ({values}): así se despierta a un programa sin abrir un puerto",
+    "Its filter is an eBPF program, and what it looks for does not show": "Su filtro es un programa eBPF, y no se ve lo que busca",
+    "What its filter looks for could not be read": "No se pudo leer lo que busca su filtro",
+    "{who} has an eBPF program that sees what arrives before any program does ({types}), loaded by {program}":
+        "{who} tiene un programa eBPF que ve lo que llega antes que ningún programa ({types}), cargado por {program}",
+    "an eBPF program that sees what arrives before any program does ({types}) is kept in {path}, with no process that has it open":
+        "un programa eBPF que ve lo que llega antes que ningún programa ({types}) está guardado en {path}, y ningún proceso lo tiene abierto",
+    "an eBPF program sees what arrives before any program does ({types}), and no process shows it as its own":
+        "un programa eBPF ve lo que llega antes que ningún programa ({types}), y ningún proceso lo enseña como suyo",
+    " (loaded by {who})": " (cargado por {who})",
+    "{who} has listened on UDP port {port} for a day: {n} packets have arrived and it has not answered any, opened by {program}":
+        "{who} lleva un día escuchando en el puerto UDP {port}: le han llegado {n} paquetes y no ha contestado a ninguno, abierto por {program}",
+    "{who} has had a socket open for a day that gets every ping this server receives, and has never sent one, opened by {program}":
+        "{who} lleva un día con un socket abierto que recibe todos los ping de este servidor, y nunca ha mandado ninguno, abierto por {program}",
+    "a service answers whoever calls it. One that only listens can be waiting for an order, or be a collector of logs or metrics, which works "
+    "like this: if it is yours, arx accept":
+        "un servicio contesta a quien lo llama. Uno que solo escucha puede estar esperando una orden, o ser un recolector de registros o "
+        "métricas, que funciona así: si es tuyo, arx accept",
+    "a collector of logs or metrics works like this: check what opened it and who sends to it":
+        "un recolector de registros o métricas funciona así: mira qué lo abrió y quién le manda",
+    "port {public} of the public address now leads to port {port} of this server":
+        "el puerto {public} de la dirección pública lleva ahora al puerto {port} de este servidor",
+    "a port of the public address now leads to port {port} of this server":
+        "un puerto de la dirección pública lleva ahora al puerto {port} de este servidor",
+    ", where {who} listens": ", donde escucha {who}",
+    "somebody added it in the router or in the provider's console, or a program here asked the router for it (UPnP). If nobody did, remove it "
+    "there and check that program; if it is yours, arx accept":
+        "alguien lo añadió en el router o en la consola del proveedor, o un programa de aquí se lo pidió al router (UPnP). Si no fue nadie, "
+        "quítalo allí y mira ese programa; si es tuyo, arx accept",
+    "remove it from the router or the provider's console if nobody here asked for it":
+        "quítalo del router o de la consola del proveedor si nadie de aquí lo pidió",
+    "behind a NAT · public ports that lead here: {ports} · looked {ago} min ago":
+        "detrás de un NAT · puertos públicos que llevan aquí: {ports} · mirado hace {ago} min",
+    "behind a NAT with no ports towards here · looked {ago} min ago": "detrás de un NAT sin puertos hacia aquí · mirado hace {ago} min",
+    "behind a NAT: the witness has not finished looking from outside yet": "detrás de un NAT: el testigo aún no ha terminado de mirar desde fuera",
+    "behind a NAT: which public ports lead here is not looked at. If the public address is yours, on the witness: arx witness nat-ok {host}":
+        "detrás de un NAT: no se mira qué puertos públicos llevan aquí. Si la dirección pública es tuya, en el testigo: arx witness nat-ok {host}",
+    "the public address of a server behind a NAT is yours: look from outside which of its ports lead to that server":
+        "la dirección pública de un servidor detrás de un NAT es tuya: mirar desde fuera qué puertos suyos llevan a ese servidor",
+    "✓ {host}: this witness looks from outside which public ports lead to it":
+        "✓ {host}: este testigo mira desde fuera qué puertos públicos llevan a él",
+    "✓ {host}: no longer looked at from outside": "✓ {host}: ya no se mira desde fuera",
     "an unknown container": "un contenedor desconocido",
     "{a} and {b} use the same network address on {net}: {mac}": "{a} y {b} usan la misma dirección de red en {net}: {mac}",
     "the interface {name}": "la interfaz {name}",

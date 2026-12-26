@@ -17,12 +17,19 @@ dice nada si hay otras MESH con las que habla, por lo menos, la mitad de horas. 
   · De quien lleva un túnel, con su extremo ya cuenta `tunnels`: todo lo suyo si es el servicio de un paquete; si no, los destinos que
     se llevan CARRIED o más de lo que manda.
 
-Lo que ya se usaba cuando Arx empezó a mirarlo, y los destinos con nombre de la primera semana, son lo de siempre."""
+Lo que ya se usaba cuando Arx empezó a mirarlo, y los destinos con nombre de la primera semana, son lo de siempre.
+
+Y quién recibe sin contestar nunca (0.1.3). De un puerto UDP que lleva abierto más de MUTE_WAIT_S se cuenta lo que le llega de fuera y lo
+que sale de él; de un socket crudo de ICMP, si su cuenta manda alguno. En cuanto contesta se deja de contar, y sin ninguno por saber no
+hay reglas: lo normal es no costar nada. A las MUTE_S se dice, si no estaba en la primera semana ni es el programa de un paquete."""
 from __future__ import annotations
 
 import struct
 import threading
 import time
+
+from arx.i18n import tr
+from arx.redact import printable
 
 SETS_OUT, SETS_BOX = ("udpo4", "udpo6"), ("udpf4", "udpf6")
 SET_TIMEOUT = "20m"
@@ -35,15 +42,23 @@ OFFER_EACH = 128              # los destinos de un actor que se ofrecen, los que
 HOURS_FEW = 3                 # con menos horas distintas no hay nada que mirar
 MESH = 8
 CARRIED = 0.1
+MUTE_IN, MUTE_OUT, MUTE_PING = "udpmute_in", "udpmute_out", "udpmute_ping"
+MUTE_WAIT_S = 300             # lo que dura una pregunta suelta no se cuenta
+MUTE_S = 24 * 3600            # un servicio recién puesto puede tardar en tener a quién contestar
+MUTE_MIN = 3                  # los paquetes que le han llegado
+MUTE_MAX = 1024
 _lock = threading.Lock()
 _flows: dict[tuple, dict] = {}         # clave → {"n": paquetes, "all": los de siempre, "at": minuto, "h": {hora: minutos}, "s": {media hora}, "who"}
 _state: dict = {"reads": 0}
+# socks: inodo → {"port" (None si es de ICMP), "since", "from", "in", "out", "of", "done"}; have: lo que cuentan las reglas puestas; counts: lo último leído
+_mute: dict = {"socks": {}, "have": None, "counts": {}}
 
 
 def reset() -> None:
     with _lock:
         _flows.clear()
         _state.update(reads=0)
+        _mute.update(socks={}, have=None, counts={})
 
 
 # ── las reglas ───────────────────────────────────────────────────────────────
@@ -218,3 +233,173 @@ def offer(eyes, cgroup_path=None, image_of=None, now: float | None = None) -> in
 
 def status() -> dict:
     return {"flows": len(_flows), "reads": _state["reads"]}
+
+
+# ── quién recibe y no contesta nunca ─────────────────────────────────────────
+def mute_text(ports, pings: bool, cgroup_key: bool = True) -> str:
+    """Las reglas que cuentan lo que llega de fuera a esos puertos y lo que sale de ellos, y quién manda ICMP. Sin nada que contar, las que
+    lo quitan todo."""
+    chains = (("udpmutei", "input"), ("udpmuteo", "output"))
+    lines = ["add table inet arx"]
+    for name in (MUTE_IN, MUTE_OUT):
+        lines.append(f"add set inet arx {name} {{ type inet_service; flags dynamic, timeout; timeout 2d; size 4096; }}")
+        lines.append(f"flush set inet arx {name}")
+    for chain, hook in chains:
+        lines += [f"add chain inet arx {chain} {{ type filter hook {hook} priority 300; policy accept; }}", f"flush chain inet arx {chain}"]
+    if not ports and not pings:
+        lines += [f"delete chain inet arx {c}" for c, _h in chains] + [f"delete set inet arx {n}" for n in (MUTE_IN, MUTE_OUT)]
+        return "\n".join(lines) + "\n"
+    if ports:
+        those = "{ " + ", ".join(str(p) for p in sorted(ports)) + " }"
+        lines += [f"add rule inet arx udpmutei meta iifname != lo meta pkttype host udp dport {those} update @{MUTE_IN} {{ udp dport counter }}",
+                  f"add rule inet arx udpmuteo udp sport {those} update @{MUTE_OUT} {{ udp sport counter }}"]
+    if pings:
+        key, kind = ("meta skuid . socket cgroupv2 level 2",) * 2 if cgroup_key else ("meta skuid", "meta skuid")
+        lines += [f"add set inet arx {MUTE_PING} {{ typeof {kind}; flags dynamic, timeout; timeout 2d; size 4096; }}",
+                  f"flush set inet arx {MUTE_PING}",
+                  f"add rule inet arx udpmuteo meta l4proto {{ icmp, ipv6-icmp }} update @{MUTE_PING} {{ {key} counter }}"]
+    return "\n".join(lines) + "\n"
+
+
+def _mute_key(name: str, key: bytes) -> tuple | None:
+    from arx.modules import nftnl
+    if name != MUTE_PING:
+        return (name, struct.unpack("!H", key[:2])[0]) if len(key) >= 2 else None
+    f = nftnl._fields(key, (4, 8))
+    if f:
+        return name, struct.unpack("=I", f[0])[0], struct.unpack("=Q", f[1])[0]
+    return (name, struct.unpack("=I", key[:4])[0], None) if len(key) >= 4 else None
+
+
+def _mute_read() -> dict | None:
+    """{(conjunto, puerto o cuenta): paquetes}. None si las reglas no están, o no se pueden leer."""
+    from arx.modules import nftnl
+    out: dict = {}
+    for name in (MUTE_IN, MUTE_OUT, *((MUTE_PING,) if _mute["have"][1] else ())):
+        elems = nftnl.set_elements(name)
+        if not isinstance(elems, list):
+            return None
+        for e in elems:
+            if k := _mute_key(name, e["key"]):
+                out[k] = (e.get("counter") or (0, 0))[1]          # la regla es una sola orden: cada paquete se cuenta una vez
+    return out
+
+
+def _level2(path: str) -> int | None:
+    """El id del cgroup de segundo nivel de ese camino, que es lo que ven las reglas. None si no llega a tanto."""
+    from arx.modules import exfil
+    parts = path.split("/")
+    return exfil.cgroup_ino("/".join(parts[:2])) if len(parts) > 1 and all(parts[:2]) else None
+
+
+def _grown(name: str, now: dict, whose) -> int:
+    """Lo que creció desde la lectura anterior."""
+    was = _mute["counts"]
+    return sum(n - was.get(k, 0) if n >= was.get(k, 0) else n for k, n in now.items() if k[0] == name and whose(k))
+
+
+def mute_scan(run, cgroup_key: bool = True, now: float | None = None) -> None:
+    """Cada minuto: qué sockets hay, cuáles faltan por saber si contestan, y lo que contaron de ellos las reglas. `run` carga un texto de nft."""
+    from arx.modules import flowwatch, portwatch, rawsock
+    at = time.monotonic() if now is None else now
+    socks, here = _mute["socks"], {}
+    for (_p, host, port, inode), _uid in portwatch.listening_udp().items():
+        if port not in portwatch.UDP_CLIENT_PORTS and not host.startswith("127.") and host != "::1":
+            here[inode] = port
+    here.update((i, None) for i in list(rawsock._state["pings"]))
+    with _lock:
+        for i in [i for i, s in socks.items() if i not in here or s["port"] != here[i] or s["of"] and rawsock._gone(s["of"])]:
+            socks.pop(i)
+        for i, port in here.items():
+            if i not in socks and len(socks) < 4 * MUTE_MAX:
+                socks[i] = {"port": port, "since": at, "from": None, "in": 0, "out": 0, "of": None, "done": False, "cg": None}
+        due = [i for i, s in socks.items() if not s["done"] and at - s["since"] >= MUTE_WAIT_S]
+    if _mute["have"] and any(_mute["have"]):
+        if (got := _mute_read()) is None:
+            _mute.update(have=None)                                       # la tabla se rehízo: se ponen otra vez, y lo contado sigue valiendo
+        else:
+            _mute_count(got)
+            _mute["counts"] = got
+    lost = [i for i in due if socks[i]["of"] is None]
+    owners = flowwatch._owner_pids(set(lost)) if lost else {}
+    for i in lost:
+        s = socks[i]
+        s["of"] = rawsock._owner(owners[i]) if i in owners else None
+        s["done"] = s["of"] is None                                       # un túnel del núcleo: lo suyo lo mira `tunnels`
+        if s["of"] and s["port"] is None:
+            s["cg"] = _level2(s["of"]["path"]) if cgroup_key else None
+            s["done"] = cgroup_key and s["cg"] is None
+    due = [i for i in due if not socks[i]["done"]][:MUTE_MAX]
+    for i in due:
+        of = socks[i]["of"]
+        if rawsock._by_hand(of["who"]):
+            of["alone"] = (of["alone"] if of["alone"] is not None else at) if rawsock._alone(of["pid"], of["path"]) else None
+    want = (frozenset(socks[i]["port"] for i in due) - {None}, any(socks[i]["port"] is None for i in due))
+    have = _mute["have"]
+    if have != want and (have is None or want == (frozenset(), False) or want[0] - have[0] or want[1] != have[1] or
+                         any(s["done"] and s["port"] in have[0] for s in socks.values())):
+        ok = run(mute_text(*want, cgroup_key=cgroup_key))
+        _mute.update(have=want if ok else None, counts={})
+        if not ok:
+            return
+    for i in due:
+        if socks[i]["from"] is None:
+            socks[i]["from"] = at
+
+
+def _mute_count(got: dict) -> None:
+    for s in _mute["socks"].values():
+        if s["from"] is None or s["done"]:
+            continue
+        if s["port"] is None:
+            s["out"] += _grown(MUTE_PING, got, lambda k, s=s: k[1] == s["of"]["uid"] and k[2] in (None, s["cg"]))
+        else:
+            s["in"] += _grown(MUTE_IN, got, lambda k, s=s: k[1] == s["port"])
+            s["out"] += _grown(MUTE_OUT, got, lambda k, s=s: k[1] == s["port"])
+        s["done"] = s["out"] > 0
+
+
+def _ephemeral() -> int:
+    """El primer puerto de los que reparte el núcleo a quien no pide uno."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range", encoding="ascii", newline="\n") as f:
+            return int(f.read(64).split()[0])
+    except (OSError, ValueError, IndexError):
+        return 32768
+
+
+def mute_findings(known, learning: bool = False, now: float | None = None) -> list[dict]:
+    """Quién lleva MUTE_S recibiendo sin contestar, y no estaba."""
+    from arx.modules import baseline, egressbook, rawsock
+    now = time.time() if now is None else now
+    with _lock:
+        at = rawsock._state.get("at") or 0.0
+        ripe = [dict(s) for s in _mute["socks"].values() if s["from"] is not None and not s["done"] and s["of"] and
+                at - s["from"] >= MUTE_S and (s["port"] is None or s["in"] >= MUTE_MIN)]
+    settling, mine, learn, out, low = egressbook.settling("udpmute", now), set(known or ()), [], [], _ephemeral()
+    for s in ripe:
+        of, port = s["of"], s["port"]
+        if not rawsock._counts(of, at):
+            continue
+        hand = rawsock._by_hand(of["who"])
+        name = f"{of['who']} {of['exe']}" if hand else of["who"]
+        item = printable(f"{name} icmp unanswered" if port is None else f"{name} udp {port} unanswered" if port < low else f"{name} udp unanswered")
+        if item in mine or item in learn or any(f["item"] == item for f in out) or rawsock.packaged(of) is not False:
+            continue
+        if learning or known is None or settling and not hand:
+            learn.append(item)
+            continue
+        if port is None:
+            said = tr("{who} has had a socket open for a day that gets every ping this server receives, and has never sent one, opened by {program}",
+                      who=of["label"], program=printable(of["program"]))
+        else:
+            said = tr("{who} has listened on UDP port {port} for a day: {n} packets have arrived and it has not answered any, opened by {program}",
+                      who=of["label"], port=port, n=s["in"], program=printable(of["program"]))
+        out.append({"sev": "med", "kind": "mute_listener", "set": rawsock.SET, "item": item, "detail": said,
+                    "why": tr("a service answers whoever calls it. One that only listens can be waiting for an order, or be a collector of logs or "
+                              "metrics, which works like this: if it is yours, arx accept"),
+                    "target": {**rawsock._target(of, ["icmp" if port is None else "udp"]), **({"port": port} if port is not None else {})},
+                    "fp_key": f"mute_listener|{item}"})
+    if learn:
+        (baseline.adopt_items if known is None else baseline.update_items)(rawsock.SET, learn)
+    return out

@@ -6,8 +6,10 @@ escucha (lo que ve en /proc, más lo que reenvía con DNAT a contenedores); el t
 y avisa de cualquiera que conteste sin estar declarado.
 
 Para no avisar en falso:
-  · solo se escanea la dirección desde la que llega el latido cuando el host dice tenerla en una interfaz (sin NAT
-    de por medio: escanear el router de una oficina daría sus puertos, no los del servidor);
+  · solo se escanea la dirección desde la que llega el latido cuando el host dice tenerla en una interfaz. Con un NAT
+    de por medio los puertos son del router, no del servidor: solo se mira si quien lleva el testigo dice que esa
+    dirección es suya (arx witness nat-ok), y no para avisar aquí, sino para que el host sepa cuáles acaban en él
+    (natmap);
   · lo que sale se confirma: después de un latido nuevo, se vuelve a llamar a esos puertos, y solo cuenta si siguen
     abiertos y el host sigue sin declararlos;
   · el host no toma por escaneo las llamadas de su propio testigo (sensors.detect_port_scan).
@@ -137,12 +139,14 @@ def declared(proc: str = PROC, now: float | None = None) -> dict | None:
 
 
 # ── en el testigo: llamar desde fuera ────────────────────────────────────────
-async def _probe(host: str, port: int, sem: asyncio.Semaphore, timeout: float) -> int | None:
+async def _probe(host: str, port: int, sem: asyncio.Semaphore, timeout: float, sources: dict | None = None) -> int | None:
     async with sem:
         try:
             _r, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
         except (OSError, asyncio.TimeoutError, ValueError):
             return None
+        if sources is not None:
+            sources[port] = (w.get_extra_info("sockname") or (None, 0))[1]
         w.close()
         try:
             await asyncio.wait_for(w.wait_closed(), 0.5)
@@ -151,11 +155,12 @@ async def _probe(host: str, port: int, sem: asyncio.Semaphore, timeout: float) -
         return port
 
 
-def scan(host: str, ports, timeout: float = SCAN_TIMEOUT_S, concurrency: int = SCAN_CONCURRENCY) -> set[int]:
-    """Los puertos TCP de `host` que aceptan una conexión (conectar y cerrar, sin enviar nada)."""
+def scan(host: str, ports, timeout: float = SCAN_TIMEOUT_S, concurrency: int = SCAN_CONCURRENCY, sources: dict | None = None) -> set[int]:
+    """Los puertos TCP de `host` que aceptan una conexión (conectar y cerrar, sin enviar nada). En `sources`, desde qué puerto se llamó a
+    cada uno."""
     async def run():
         sem = asyncio.Semaphore(concurrency)
-        got = await asyncio.gather(*(_probe(host, p, sem, timeout) for p in ports))
+        got = await asyncio.gather(*(_probe(host, p, sem, timeout, sources) for p in ports))
         return {p for p in got if p is not None}
     return asyncio.run(run())
 
@@ -174,6 +179,18 @@ def scannable(addr: str | None, decl: dict | None) -> bool:
     if ip.version == 6 and ip.ipv4_mapped is not None:
         addr = str(ip.ipv4_mapped)
     return addr in (decl.get("addrs") or [])
+
+
+def routed(addr: str | None, decl: dict | None) -> bool:
+    """¿Llega el latido desde una dirección pública que el host no tiene? Hay un NAT en medio."""
+    if not addr or not isinstance(decl, dict) or scannable(addr, decl):
+        return False
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_global and not ip.is_multicast
 
 
 def clean_declared(raw) -> dict | None:
