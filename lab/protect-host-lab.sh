@@ -25,16 +25,29 @@ $1" "${@:2}"; }
 export ARX_LAB_ACCT=labadmin; ARX_LAB_KEY="lab $(head -c 18 /dev/urandom | base64 | tr -d '/+')"; export ARX_LAB_KEY
 WORK=$(mktemp -d); rm -f /var/tmp/arxlab-lastwin "/root/lab-totp-$ARX_LAB_ACCT"
 acct() { bash lab/gatepin/acct.sh "$@"; }
+TR=/sys/kernel/tracing/instances/arxlab
 cleanup() {
     [ -e /etc/systemd/system/arx.service.d/50-arx-protect.conf ] && acct protect off >/dev/null 2>&1
     systemctl disable --now arx arx-gate >/dev/null 2>&1
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
+    # un gate que no se paró retiene lo que el host ejecuta y ya no hay quien lo pare: no se deja ninguno detrás
+    if left_running; then echo "quedaban procesos de Arx al quitarlo:"; ps -o pid,ppid,stat,etimes,args -p "$(arx_pids | paste -sd,)" | cut -c1-160
+        echo 1 > /sys/fs/cgroup/arx.slice/cgroup.kill; sleep 1; left_running && echo "y ahí siguen: $(arx_pids | xargs)"; fi
     rm -rf /etc/arx /var/lib/arx /run/arx "$WORK"
     # con el gate parado y sin permiso, el paquete no se deja quitar; ya sin su configuración, sí
     ! dpkg -s arx >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
     rm -f /var/tmp/arxlab-lastwin "/root/lab-totp-$ARX_LAB_ACCT"
     nft delete table inet arx 2>/dev/null; systemctl daemon-reload
+    [ ! -d "$TR" ] || { auditctl -D -k arxlab >/dev/null 2>&1; for d in "$TR"/events/syscalls/sys_exit_*/enable; do
+        [ "$(cat "$d")" = 0 ] || echo 0 > "$d"; done
+        for d in arxl_rename arxl_unlink; do
+            [ ! -d "$TR/events/kprobes/$d" ] || echo 0 > "$TR/events/kprobes/$d/enable"; done
+        rmdir "$TR"
+        for d in arxl_rename arxl_unlink; do
+            [ ! -d "/sys/kernel/tracing/events/kprobes/$d" ] || echo "-:kprobes/$d" >> /sys/kernel/tracing/kprobe_events; done; }
 }
+arx_pids() { cat /sys/fs/cgroup/arx.slice/cgroup.procs /sys/fs/cgroup/arx.slice/*/cgroup.procs 2>/dev/null; }
+left_running() { [ -n "$(arx_pids)" ]; }
 trap cleanup EXIT
 
 step "el paquete de este árbol, instalado y con la autoprotección"
@@ -57,7 +70,55 @@ check "arx gate on" bash -c "bash lab/gatepin/acct.sh gate on >'$WORK/gate' 2>&1
 answers() { apy "from arx.modules import selfprotect as s
 sys.exit(0 if s.ask_gate({'op': 'status'}) else 1)"; }
 check "el gate contesta" wait_for 30 answers
-check "arx protect on" bash -c "arx protect on >'$WORK/protect' 2>&1"
+
+# lo que el núcleo niega a un hilo de Arx, con la operación, el fichero y la hora: si algo de lo que sigue falla, se enseña
+names() {   # nombre, argumentos y las funciones del núcleo que los reciben (la primera que haya)
+    local ev=$1 args=$2 f; shift 2
+    for f; do
+        grep -q " $f\$" /proc/kallsyms || continue
+        echo "p:kprobes/$ev $f $args" >> /sys/kernel/tracing/kprobe_events || continue
+        echo 'comm ~ "arx*" || comm ~ "python3*"' > "$TR/events/kprobes/$ev/filter"
+        echo 1 > "$TR/events/kprobes/$ev/enable"
+        return 0
+    done
+    echo "names: $ev no"
+}
+trace_on() {
+    local c d
+    mkdir "$TR" || return 1
+    echo mono > "$TR/trace_clock"
+    for c in unlink unlinkat rmdir rename renameat renameat2 truncate ftruncate link linkat open openat openat2 chmod fchmod fchmodat; do
+        d="$TR/events/syscalls/sys_exit_$c"
+        [ -d "$d" ] && echo 'ret == -1' > "$d/filter" && echo 1 > "$d/enable"
+    done
+    # y con qué ficheros: lo que el núcleo recibe en cada cambio de nombre y cada borrado de Arx (`names`)
+    names arxl_rename 'from=+0(+0($arg2)):string to=+0(+0($arg4)):string' do_renameat2 filename_renameat2
+    names arxl_unlink 'name=+0(+0($arg2)):string' do_unlinkat filename_unlinkat
+    auditctl -a always,exit -F arch=b64 -S unlink,unlinkat,rmdir,rename,renameat,renameat2,truncate,ftruncate,link,linkat,open,openat \
+        -F exit=-EPERM -k arxlab
+}
+trace_show() {
+    python3 -c 'import time; print("      reloj: mono %.3f = %s" % (time.monotonic(), time.strftime("%T")))'
+    # los de Arx por su nombre y por su proceso: los hilos sin nombre propio salen como «python3»
+    local pids
+    pids=$(pgrep -d '|' -f 'arx (run|gate|protect|relay)|/usr/bin/arx')
+    # (los de un gate que ya no está, también). De cada negativa, lo que el mismo hilo pidió justo antes
+    grep -v '^#' "$TR/trace" | grep -iE "arx|python3-|-(${pids:-0}) " | awk '
+        { t = $0; sub(/ +\[.*/, "", t) }
+        / arxl_/ { last[t] = $0; next }
+        { if (t in last) { print last[t]; delete last[t] } print }' | cut -c1-300 | tail -80
+    ausearch -k arxlab -i 2>/dev/null | grep -E 'type=(SYSCALL|PATH)' | grep -v 'type=CONFIG' | cut -c1-330 | tail -60
+    apy "import json, time
+from arx import config
+for line in (config.state_dir() / 'gate_events.jsonl').read_text(errors='replace').splitlines():
+    e = json.loads(line)
+    if float(e.get('at') or 0) >= float(sys.argv[1]) - 30:
+        print('     ', time.strftime('%T', time.localtime(float(e['at']))), str({k: v for k, v in e.items() if k != 'at'})[:260])" "$T0" | tail -60
+    journalctl -u arx -u arx-gate --since "@$((T0 - 30))" --no-pager -o short-precise | cut -c1-230 | tail -120
+}
+trace_on >"$WORK/trace" 2>&1 || cat "$WORK/trace"
+T0=$(date +%s); T_ON=$T0
+check "arx protect on" bash -c "arx protect on >'$WORK/protect' 2>&1" || trace_show
 [ "$FAIL" = 0 ] || tail -n 5 "$WORK"/{dpkg,svc,gate,protect} 2>/dev/null
 
 guarded() { apy "from arx.modules import selfprotect as s
@@ -78,7 +139,7 @@ systemctl restart arx-gate; RC=$?; T1=$(date +%s)
 check "y puesta otra vez" bash -c "arx protect on >'$WORK/protect' 2>&1" || {
     echo "      reinicio del gate: código $RC, $((T1 - T0)) s; arx protect on: $(($(date +%s) - T1)) s"
     tail -n 12 "$WORK/protect"; systemctl --no-pager -n 0 status arx-gate arx | head -30
-    journalctl -u arx-gate -u arx --since "@$T0" -o short-precise --no-pager | tail -60; }
+    trace_show; }
 renewed() { local p; p=$(systemctl show -p MainPID --value arx-gate); [ "$p" != 0 ] && [ "$p" != "$G0" ]; }
 check "el gate es otro proceso" wait_for 30 renewed
 check "siguen guardados y fijados" wait_for 60 guarded
@@ -89,7 +150,7 @@ guarded && pinned || { ls /sys/fs/bpf /sys/fs/bpf/arx* 2>&1; arx protect 2>&1 | 
 GUARD=$(systemctl show -p MainPID --value arx)
 bash -c 'echo $$ > "$1"; kill -9 "$2"' _ "$WORK/killer" "$GUARD" 2>/dev/null
 KILLER=$(cat "$WORK/killer")
-denials() {   # denials witness|rest: las negativas desde el reinicio, la del testigo o las demás
+denials() {   # denials witness|rest: las negativas desde que se enciende, la del testigo o las demás
     apy "import json
 from arx import config
 killer, t0, want = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
@@ -104,7 +165,7 @@ for line in (config.state_dir() / 'gate_events.jsonl').read_text(errors='replace
 for e in got:
     # systemd (pid 1) reaplica los topes de las unidades en cada daemon-reload y se le niega: no es Arx
     if e.get('sender') == killer if want == 'witness' else e.get('sender') not in (killer, 1):
-        print({k: e.get(k) for k in ('sender', 'comm', 'exe', 'sig', 'n', 'file')})" "$KILLER" "$T0" "$1"
+        print({k: e.get(k) for k in ('sender', 'comm', 'exe', 'sig', 'n', 'file')})" "$KILLER" "$T_ON" "$1"
 }
 seen() { denials witness | grep -q .; }
 check "matar al guardián se niega y queda apuntado" wait_for 90 seen
@@ -113,7 +174,7 @@ sleep 45   # un barrido entero del guardián con el gate nuevo
 REST=$(denials rest) || REST="no se pudo leer"
 # testigo: la negativa de arriba se leyó del mismo registro con la misma función
 if [ -z "$REST" ]; then pass "ninguna otra negativa: a Arx no se le niega nada"; else
-    fail "ninguna otra negativa: a Arx no se le niega nada"; echo "      guardián $GUARD"; head -10 <<<"$REST"; fi
+    fail "ninguna otra negativa: a Arx no se le niega nada"; echo "      guardián $GUARD"; head -10 <<<"$REST"; trace_show; fi
 
 step "un servicio con su propio /sys, y el bpffs del servidor"
 # systemd da a un servicio con PrivateNetwork=yes un /sys nuevo y quita antes el heredado, con su copia del bpffs (desde

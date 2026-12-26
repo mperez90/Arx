@@ -2246,8 +2246,65 @@ class Follower:
 def last_record(path: Path, kind: str, max_bytes: int = 64 * 1024 * 1024) -> dict | None:
     """La última línea sellada (con `mac`) de ese `kind` en el registro y sus apartados, del más nuevo al más viejo,
     leyendo hacia atrás como mucho `max_bytes`. La usan los estados que se atan al registro (pkgseal, trusttime)."""
-    path = Path(path)
     needle = json.dumps(kind).encode()
+    for raw in _backwards(Path(path), max_bytes):
+        if needle not in raw:
+            continue
+        obj = parse(raw)
+        if obj is not None and obj.get("kind") == kind and _is_sealed(obj) and _mac_ok_now(obj):
+            return obj
+    return None
+
+
+def _is_sealed(obj: dict | None) -> bool:
+    chain = (obj or {}).get(FIELD)
+    return isinstance(chain, dict) and "mac" in chain
+
+
+UNSEALED_BACK_LINES = 4096
+UNSEALED_BACK_BYTES = 4 * 1024 * 1024
+
+
+def unsealed_since(path: Path, kind: str) -> list[dict]:
+    """Las líneas de ese `kind` que Arx escribió sin sellar después de la última sellada del mismo tipo, de la más nueva
+    a la más vieja: las que ya ató la sellada que las sigue (con su número y su sha256) y las del final, que atará la
+    próxima. No prueban nada por sí solas: dicen que el guardián pudo escribir esa línea con el gate parado."""
+    out: list[dict] = []
+    run: list[bytes] = []            # la racha sin sellar que se está leyendo, de la más nueva a la más vieja
+    binder: dict | None = None       # la línea sellada que la sigue (None: la racha llega al final del registro)
+    seen = 0
+
+    def bound() -> list[dict]:
+        if binder is not None:
+            h = hashlib.sha256()
+            for raw in reversed(run):
+                h.update(raw + b"\n")
+            if binder[FIELD].get("unsealed") != {"n": len(run), "sha256": h.hexdigest()} or not _mac_ok_now(binder):
+                return []
+        return [o for o in map(parse, run) if o is not None and o.get("kind") == kind]
+
+    for raw in _backwards(Path(path), UNSEALED_BACK_BYTES):
+        if not raw:
+            continue
+        seen += 1
+        if seen > UNSEALED_BACK_LINES:
+            return out                # la racha a medias no se puede comprobar
+        obj = parse(raw)
+        chain = (obj or {}).get(FIELD)
+        if isinstance(chain, dict) and set(chain) == {"error"}:
+            run.append(raw)
+            continue
+        if run:
+            out += bound()
+            run = []
+        if not _is_sealed(obj) or obj.get("kind") == kind:
+            return out
+        binder = obj
+    return out
+
+
+def _backwards(path: Path, max_bytes: int):
+    """Las líneas del registro y sus apartados, de la última a la primera, leyendo como mucho `max_bytes`."""
     scanned = 0
     for f in [path, *reversed(rotated_files(path))]:
         try:
@@ -2260,20 +2317,12 @@ def last_record(path: Path, kind: str, max_bytes: int = 64 * 1024 * 1024) -> dic
                     scanned += end - start
                     lines = chunk.split(b"\n")
                     tail = lines[0] if start > 0 else b""
-                    for raw in reversed(lines[1:] if start > 0 else lines):
-                        if needle not in raw:
-                            continue
-                        obj = parse(raw)
-                        chain = (obj or {}).get(FIELD) if isinstance(obj, dict) else None
-                        if isinstance(obj, dict) and obj.get("kind") == kind and isinstance(chain, dict) \
-                                and "mac" in chain and _mac_ok_now(obj):
-                            return obj
+                    yield from reversed(lines[1:] if start > 0 else lines)
                     end = start
         except OSError:
             continue
         if scanned >= max_bytes:
             break
-    return None
 
 
 def rotated_files(path: Path) -> list[Path]:

@@ -20,7 +20,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx import accounts, config, ed25519, obstime, sshsig, totp  # noqa: E402
-from arx.modules import bpflsm, gate, selfprotect, turns  # noqa: E402
+from arx.modules import bpflsm, gate, pkgseal, selfprotect, turns  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 import _event_files  # noqa: E402
 
@@ -134,6 +134,7 @@ class _Gate(unittest.TestCase):
         accounts._forget_gate()
         self.addCleanup(_event_files.close)
         self.addCleanup(accounts._forget_gate)      # lo que una prueba vio no lo hereda la siguiente (ni otro fichero)
+        self.addCleanup(pkgseal.vouch, None)        # ni la huella del sello que adoptó este gate
         # ni la llave de datos que dejara abierta otra prueba (selfprotect.prepare_gate): el Keeper la tomaría en vez
         # de la suya (CI, con otro orden de las pruebas)
         prepared = mock.patch.dict(selfprotect._PREPARED, {}, clear=True)

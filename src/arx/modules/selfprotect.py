@@ -2465,14 +2465,27 @@ def _unit_code(unit: str) -> list[str]:
     return _read_unit_code(unit, _systemd_show(unit, ("FragmentPath", "DropInPaths")))
 
 
+# el intérprete lo sustituyó su paquete con el proceso en marcha y nadie lo había comprobado antes: renovar la unidad basta
+REPLACED_LATE = "interpreter: it was replaced after the process started"
+# lo que se espera a que se renueve sola: el vigía del DNS se va en cuanto el guardián mira el DNS, como mucho a los
+# dnsearly.NEW_CODE_MAX_S. Las otras dos no lo hacen: su sustituido está en un conjunto fijado (_registered)
+RENEW_S = {"arx-dnsearly.service": 960.0}
+RENEW_KILL_S = 60.0            # y lo que tarda systemd en relevar al que termina el gate
+UNSURE_SAY_S = 1800.0          # sin que el gestor de paquetes conteste de quién es su Python, desde cuándo se dice
+
+
 def _refusal(pid: int, unit: str) -> str | None:
     """Por qué ese proceso, que lleva la orden de la unidad, no es Arx; None si lo es. arxprog.PENDING: aún no se sabe."""
     known = None
     why = arxprog.why_not(pid, defer=_unit_cache["on"])
-    if why == arxprog.REPLACED:                # Python se actualizó con él en marcha: vale el que ya estaba comprobado
+    if why in (arxprog.REPLACED, arxprog.REMOVED):     # Python se actualizó con él en marcha: vale el que ya estaba comprobado
         known = _registered(pid, unit)
-        if not known and _kernel_sets():
-            return "interpreter: it was replaced after the process started"
+        if not known:
+            by = arxprog.replaced_why(pid, defer=_unit_cache["on"])
+            if by is not None:
+                return by
+            if _kernel_sets():
+                return REPLACED_LATE
     elif why is not None:
         return why
     code = _unit_code(unit)
@@ -3290,8 +3303,11 @@ def maybe_arx(pid) -> bool:
             named = _systemd_main(unit) == pid
             if not named and _boot_clock() - st[1] / _clk_tck() >= MAYBE_S:
                 return False
-            why = arxprog.why_not(pid, defer=_unit_cache["on"])
-            return why in (None, arxprog.PENDING) or named and why == arxprog.REPLACED
+            defer = _unit_cache["on"]
+            why = arxprog.why_not(pid, defer=defer)
+            if named and why in (arxprog.REPLACED, arxprog.REMOVED):
+                why = arxprog.replaced_why(pid, defer=defer)
+            return why in (None, arxprog.PENDING)
     return False
 
 
@@ -4563,6 +4579,7 @@ def _no_writer(fd: int) -> bool:
 
 TREE_ALLOW_NS = 5_000_000_000   # árboles de Arx: lo que dura la autorización de una vez de borrar (tree_remove)
 FCAPS_STATE = "kcover-fcaps.json"
+WAITING_AGAIN_S = 10.0        # lo que esperaba a los árboles y no se pudo escribir (_write_waiting): cada cuánto se repite
 RUNTIMES_STATE = "kshield-runtimes.json"   # verificación de dd5b203: los runtimes aprendidos por self_clone
 KEXEC_LEFT_S = 900.0        # pasado esto, lo que dijo el gate de un kernel que quedó cargado ya no manda descargarlo
 CRASH_GONE_S = 5.0          # lo que se espera, con el kernel de volcado descargado, a que se cargue otra vez
@@ -5004,6 +5021,8 @@ class Keeper:
 
     def __init__(self, cfg: dict | None, watch_path=None):
         self.cfg = cfg or {}
+        self.started_mono = time.monotonic()
+        self._starting = True          # lo que cambie del estado hasta el final de aquí se rehace igual de lo leído
         # un gate que arranca a mitad de un apagado que seguía el anterior (su marca en /run): el disco reposa desde ya,
         # antes de escribir nada, hasta que la primera vuelta del hilo que lo sigue decide (ver _resume)
         self._resume_at = self._shutdown_mark()
@@ -5183,6 +5202,7 @@ class Keeper:
         self.lin = None                         # 0.1.2 · lim-kernel: el linaje (marcas que el núcleo hereda en fork)
         self.lin_why: str | None = None
         self.lin_lock = threading.Lock()        # H14: lo cargan el repaso y el hilo arx-kcover, el primero que llegue
+        self._auth_started, self._starting = self._auth_digest(), False
 
     def _held(self) -> dict:
         return dict(self.accts.get("secrets") or {})
@@ -5360,12 +5380,14 @@ class Keeper:
         if self.sec is None:
             self._establish_secrets()
         if self.sec is None:
+            self._write_waiting()          # sin conjunto (esperándolo, o con error): pasado el tope de _trees_shut se intenta igual
             return
         if str(getattr(self, "sec_state", "") or "").startswith("unpinned") and not getattr(self.sec, "pinned", True):
             self._repin()
         if getattr(self, "_adopt_unverified", False):
             self._check_adopted()
             if self.sec is None:
+                self._write_waiting()
                 return
         if getattr(self.sec, "created", None) is True:
             self._record_set()             # P1: lo que no se pudo guardar al crearlo, en cada vuelta hasta que quede
@@ -5379,6 +5401,8 @@ class Keeper:
         if guard is not None:
             want.add(guard)
             self._guard_known = guard          # relevo: el guardián que este gate ya registró
+        else:
+            want |= _live_guards(self.sec)     # systemd no lo dice ahora: el que ya constaba sigue, mientras sea el mismo
         try:
             self.sec.set_who(want)
             if guard is not None:
@@ -5390,6 +5414,7 @@ class Keeper:
         old = getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.SET_SCHEMA
         if (old or unheld) and time.monotonic() >= getattr(self, "_mend_next", 0.0) and self._registered():
             self._mend_set(unheld, upgrade=old)
+        self._write_waiting()
         # los árboles de Arx: después de set_who (con `lead` ya en este gate) y de subir un conjunto de antes (sus mapas ya están)
         self._tree_sync()
         try:   # gatesign: lo que no cabe en el conjunto (ENOSPC) no pasa en silencio; se intenta en la vuelta siguiente
@@ -5405,6 +5430,58 @@ class Keeper:
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
         if getattr(self, "_kernel_due", False):
             self._kernel_settle()
+
+    def _trees_shut(self) -> bool:
+        """¿Tiene cerrados los árboles a este gate un conjunto en el que no está (el del gate anterior, hasta que se lo
+        pasen; el suyo, mientras hand_set lo prueba sin registrar)? Lo del estado que solo escribe el gate espera a estar
+        registrado (_persist_later). Con tope: pasado lo que se cierran tras la muerte de aquel (TREE_LEFT_HOLD_NS) desde
+        que este arrancó, se intenta igual."""
+        from arx.modules import bpflsm
+        if time.monotonic() - getattr(self, "started_mono", float("-inf")) > bpflsm.TREE_LEFT_HOLD_NS / 1e9 + 5:
+            return False
+        return any(bpflsm.trees_closed_to(p, self._me()) for p in _secret_sets_quiet())
+
+    def _persist_later(self, loose: bool) -> bool:
+        """El estado del gate, con los árboles aún cerrados a él (_trees_shut): se queda en memoria y se escribe en cuanto
+        está registrado (_sync_secrets). Lo que no se puede perder si muere antes (un código, un fallo que no estaba en lo
+        leído) deja la marca de siempre, en /run (_write_unsaved_mark). Lo que pone al día al arrancar no: el gate siguiente
+        lo rehace igual del mismo estado."""
+        self._auth_dirty = self._auth_later = True
+        self._later_loose = loose and getattr(self, "_later_loose", True)
+        if loose or getattr(self, "_starting", False):
+            return False
+        now = self._auth_digest()
+        if now is None or now not in (getattr(self, "_auth_loaded", None), getattr(self, "_auth_started", None)):
+            self._auth_unsaved(PermissionError(errno.EPERM, "the gate is not registered yet"))
+        return False
+
+    def _write_waiting(self) -> None:
+        """Lo que esperaba a que los árboles se abrieran a este gate (_trees_shut): el estado y los demás ficheros (_put_state).
+        Si no se puede escribir, se dice como cualquier fallo (salvo si todo lo que esperaba era `loose`) y se repite cada
+        WAITING_AGAIN_S."""
+        if not (getattr(self, "_auth_later", False) or getattr(self, "_put_later", None)) or \
+                time.monotonic() < getattr(self, "_waiting_next", 0.0) or self._trees_shut():
+            return
+        self._waiting_next = time.monotonic() + WAITING_AGAIN_S
+        if getattr(self, "_auth_later", False):
+            loose, self._auth_later, self._later_loose = getattr(self, "_later_loose", False), False, True
+            if not self._persist_auth(loose=loose) and not self._auth_later:
+                self._auth_later, self._later_loose = True, loose
+        for name, make in list((getattr(self, "_put_later", None) or {}).items()):
+            try:
+                self._put_state(name, make)
+            except OSError as _err:
+                vitals.swallowed("selfprotect.Keeper._write_waiting", _err)
+
+    def _put_state(self, name: str, make) -> None:
+        """`make()`, a ese fichero del estado; con los árboles aún cerrados a este gate, en cuanto se abran (lo de entonces)."""
+        later = self.__dict__.setdefault("_put_later", {})
+        try:
+            config.write_json(config.state_dir() / name, make())
+        except config.NotYet:
+            later[name] = make
+        else:
+            later.pop(name, None)
 
     @staticmethod
     def _mark_made(sec) -> None:
@@ -5600,8 +5677,8 @@ class Keeper:
         anterior), antes de soltar aquel (sin hueco): lo retenido como estaba (hold_file, gatesign: ningún repaso lo
         quita del nuevo antes de que su dueño lo suelte o lo asiente), los ficheros (`files`: en uno recién hecho), los
         episodios y las anclas (la ventana, kdump, los programas sellados…), los ids de lo del gate (su backend: los
-        sigue guardando el nuevo antes de que lo fije en él), lo de los árboles (carry_trees, las raíces lo último), el
-        guardián registrado y lo negado aún sin leer. Si algo falla: False; con `undo` el nuevo se quita y no se sigue;
+        sigue guardando el nuevo antes de que lo fije en él), el guardián registrado, lo de los árboles (carry_trees, las
+        raíces lo último) y lo negado aún sin leer. Si algo falla: False; con `undo` el nuevo se quita y no se sigue;
         sin él (el de antes se va igual), cada paso se intenta y lo negado se pasa siempre."""
         from arx.modules import bpflsm
         held = dict(old.__dict__.get("held") or {}) if isinstance(getattr(old, "__dict__", None), dict) else {}
@@ -5614,10 +5691,9 @@ class Keeper:
                 new.guard_ids(gate)
 
         def guardian():
-            # el guardián ya comprobado del de antes, registrado ya en el nuevo: si este gate muriera antes de su vuelta
-            # siguiente, alguien vivo y registrado lo sujeta y lo pasa
-            who = getattr(old, "who", None)
-            guard = {tuple(e) for e in who if e[1] == bpflsm.ROLE_GUARD} if isinstance(who, (set, frozenset)) else set()
+            # el guardián ya comprobado del de antes (el mismo proceso: pid y comienzo), registrado en el nuevo antes de que
+            # sus árboles se cierren: no se le niega lo suyo, y si este gate muriera ya, alguien vivo lo sujeta y lo pasa
+            guard = _live_guards(old)
             if guard:
                 new.set_who(set(new.who) | guard)
 
@@ -5636,7 +5712,7 @@ class Keeper:
                 return False
             vitals.swallowed("selfprotect.Keeper._carry_into", e)
             ok = False
-        steps += [gate_ids, lambda: new.carry_trees(old), guardian]
+        steps += [gate_ids, guardian, lambda: new.carry_trees(old)]   # las raíces, lo último: con ellas los árboles se cierran
         for step in steps:
             try:
                 step()
@@ -7329,6 +7405,26 @@ class Keeper:
             disp.on(bpfring.KIND_CG2_OPTIONS, self._cg_urgent)
         return ring
 
+    def _renewing(self, unit: str, pid: int, start: int) -> bool:
+        """El proceso principal de esa unidad corre el Python de antes de actualizarse su paquete: ¿se está renovando? Se
+        dice una vez; si no se renueva solo en su plazo, se termina ese proceso una vez y systemd lanza otro. False: ni así."""
+        limit = RENEW_S.get(unit)
+        if limit is None or not in_unit_cgroup(_proc_cgroup(pid), unit):
+            return False
+        from arx.modules import procsig
+        now, late = time.monotonic(), self.__dict__.setdefault("_late", {})
+        for old in [k for k in late if k[0] == unit and k != (unit, pid, start)]:
+            del late[old]                                  # el de antes: ya se renovó
+        if (unit, pid, start) not in late:
+            self._event("self_identity_renewed", unit=unit, pid=pid)
+        since, ended = late.setdefault((unit, pid, start), (now, None))
+        if ended is not None:
+            return now - ended < RENEW_KILL_S
+        if now - since >= limit:
+            late[(unit, pid, start)] = (since, now)
+            procsig.send(pid, signal.SIGKILL, birth=start)
+        return True
+
     def _identity_events(self, procs: dict[int, int]) -> None:
         """Verificación N1 y N2: un MainPID que systemd da y no es Arx, y un proceso de Arx fuera de su cgroup. Se apunta
         una vez por valor; el guardián lo convierte en un aviso crítico."""
@@ -7359,15 +7455,28 @@ class Keeper:
                     self.events.append({"at": time.time(), "action": "self_identity_ambiguous", "unit": unit,
                                         "pids": list(cands)[:8], "what": what, "early": _doubt.get(unit) == "early"})
         # lo que lleva la orden de una unidad de Arx y no pasa la comprobación, o el proceso principal que no la lleva
+        waits = {(unit, pid) for unit, items in list(_refused.items()) for pid, why in list(items.items())
+                 if why == arxprog.PENDING and _systemd_main(unit) == pid}
+        unsure = self.__dict__.setdefault("_unsure", {})       # {(unidad, pid): desde cuándo no se sabe}
+        for old in unsure.keys() - waits:
+            del unsure[old]
+        for unit, pid in waits:
+            since, key = unsure.setdefault((unit, pid), time.monotonic()), ("unsure", unit, pid)
+            if time.monotonic() - since >= UNSURE_SAY_S and key not in told:
+                told.add(key)
+                self._event("self_identity_unsure", unit=unit, pid=pid, minutes=int(UNSURE_SAY_S // 60))
         for unit, items in list(_refused.items()):
             for pid, why in list(items.items()):
                 key = ("refused", unit, pid, why)
-                if why == arxprog.PENDING or key in told or _stat(pid) is None:
+                if why == arxprog.PENDING or key in told:
+                    continue
+                st, main = _stat(pid), _systemd_main(unit) == pid
+                if st is None or main and why == REPLACED_LATE and self._renewing(unit, pid, st[1]):
                     continue
                 told.add(key)
                 with self.lock:
                     self.events.append({"at": time.time(), "action": "self_identity_refused", "unit": unit, "pid": pid,
-                                        "why": why, "main": _systemd_main(unit) == pid})
+                                        "why": why, "main": main, "start": st[1]})
         # verificación de 0c8abc4, punto 1: sin noticias de systemd desde hace más de UNIT_STALE_S, el gate no sabe quién
         # es Arx (no da identidad nueva ni barre). Un aviso por episodio; se olvida cuando vuelve a contestar
         stale = units_unanswered()
@@ -8882,7 +8991,7 @@ class Keeper:
                     learned = True
         if learned:
             try:
-                config.write_json(config.state_dir() / RUNTIMES_STATE, {"runtimes": dict(shield.learned_rt)})
+                self._put_state(RUNTIMES_STATE, lambda: {"runtimes": dict(shield.learned_rt)})
             except OSError:
                 pass
             self._shield_refresh()
@@ -9008,9 +9117,8 @@ class Keeper:
 
     def _vt_resume_save(self) -> None:
         from arx.modules import vbudget
-        config.write_json(config.state_dir() / STOPPED_STATE,
-                          {"boot": vbudget._now_boot(),
-                           "items": [[p, b_, u] for (p, b_), u in sorted(self._vt_resume.items())]})
+        self._put_state(STOPPED_STATE, lambda: {"boot": vbudget._now_boot(),
+                                                "items": [[p, b_, u] for (p, b_), u in sorted(self._vt_resume.items())]})
 
     def _vt_resume_due(self, now_ns: int | None = None) -> None:
         """SIGCONT (pidfd, con su nacimiento) a lo detenido cuya ventana acabó; lo que ya no está, se olvida."""
@@ -9392,10 +9500,12 @@ class Keeper:
                 from arx.modules import kguard
                 paths = [p for p in list(fcaps)[:kguard.FCAPS_MAX] if isinstance(p, str)]
                 maps.set_fcaps(kguard.fcap_keys(paths))
-                if paths != getattr(self, "fcap_paths", None):
-                    self.fcap_paths = paths
+                if paths != getattr(self, "fcap_paths", None) or getattr(self, "_fcaps_due", False):
+                    self.fcap_paths, self._fcaps_due = paths, False
                     try:   # para el minuto 0 del próximo arranque: el gate vuelve a comprobar cada fichero al leerlo
                         config.write_json(config.state_dir() / FCAPS_STATE, {"paths": paths})
+                    except config.NotYet:
+                        self._fcaps_due = True      # se escribe con la vuelta siguiente del guardián
                     except OSError:
                         pass
         except OSError:
@@ -12204,9 +12314,10 @@ class Keeper:
         self._write_unsaved_mark()
 
     def _write_unsaved_mark(self) -> None:
-        """tmpleak4 (a): la marca, con lo que no cupo (en cada fallo: va siempre al día), y su huella para vigilarla."""
+        """tmpleak4 (a): la marca, con lo que no cupo (en cada fallo: va siempre al día), y su huella para vigilarla. Con los
+        árboles cerrados a este gate (_trees_shut), solo la de /run: la del disco, si al registrarse sigue sin guardarse."""
         info = {**self.auth_unsaved, "state": self._auth_snapshot()}
-        self._unsaved_marked = _unsaved_mark(info) or getattr(self, "_unsaved_marked", False)
+        self._unsaved_marked = _unsaved_mark(info, disk=not self._trees_shut()) or getattr(self, "_unsaved_marked", False)
         run = _unsaved_paths()[0]
         self._mark_sig = _file_sha(run) if run is not None else None
         self._kernel_record()
@@ -12308,6 +12419,8 @@ class Keeper:
             return False
         if getattr(self, "_auth_recheck", None) is not None:
             return self._persist_unchecked()
+        if self._trees_shut():
+            return self._persist_later(loose)
         self._auth_dirty = False
         try:
             from arx import tpmseal
@@ -12589,6 +12702,9 @@ class Keeper:
         st = _stat(pid) if isinstance(pid, int) else None
         if allow is None or st is None:
             return "set"
+        leads = getattr(self.sec, "leads", None)
+        if callable(leads) and leads() is False:
+            return "set"      # los programas aún cuentan con el gate anterior y no la mirarían: que lo vuelva a pedir
         try:
             fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
         except OSError:
@@ -17007,23 +17123,36 @@ def dropin_why() -> str:
 
 def _put_dropins() -> bool:
     """Los drop-ins que tocan, escritos; systemd no los tiene en vigor hasta que relee sus unidades (write_dropin). Lo
-    que no se pudo escribir queda con su motivo (dropin_why)."""
-    path = ""
-    _dropin_why["text"] = ""
+    que no se pudo escribir queda con su motivo (dropin_why), y los demás se escriben igual (`some`: alguno se escribió)."""
+    _dropin_why.update(text="", some="")
     try:
         from arx.modules import safepath
-        for path, text in _dropins_wanted().items():
-            safepath.unit_folder(os.path.dirname(path))
-            safepath.put(path, text.encode(), 0o644)
+        wanted = _dropins_wanted()
     except OSError as e:
-        _dropin_why["text"] = f"{path}: {type(e).__name__}: {str(e)[:200]}"
+        _dropin_why["text"] = f"{type(e).__name__}: {str(e)[:200]}"
         vitals.counted("selfprotect._put_dropins", e)
         return False
-    return True
+    for path, text in wanted.items():
+        try:
+            safepath.unit_folder(os.path.dirname(path))
+            safepath.put(path, text.encode(), 0o644)
+            _dropin_why["some"] = path
+        except OSError as e:
+            _dropin_why["text"] = _dropin_why["text"] or f"{path}: {type(e).__name__}: {str(e)[:200]}"
+            vitals.counted("selfprotect._put_dropins", e)
+    return not _dropin_why["text"]
 
 
 def write_dropin() -> bool:
-    return _put_dropins() and _daemon_reload()
+    """Escritos y en vigor. systemd relee aunque falte alguno: el que sí está (el que hace que no mate al gate, por
+    ejemplo) vale desde ya."""
+    if _put_dropins():
+        return _daemon_reload()
+    why = _dropin_why["text"]
+    if _dropin_why["some"]:
+        _daemon_reload()
+        _dropin_why["text"] = why
+    return False
 
 
 RESTART_WAIT_S = 120   # `arx protect on`: lo más que espera a que systemd acabe un reinicio
@@ -17371,6 +17500,11 @@ def _kdump_event_finding(e: dict) -> dict:
 def _tree_mark() -> int:
     from arx.modules import bpflsm
     return bpflsm.TREE_MARK
+
+
+def _ended(e: dict) -> bool:
+    """¿Terminó ya el proceso de ese aviso? (o su número es ahora de otro). Sin su comienzo no se puede decir."""
+    return isinstance(e.get("start"), int) and (_stat(int(e.get("pid") or 0)) or (0, None))[1] != e["start"]
 
 
 def findings(events: list[dict]) -> list[dict]:
@@ -18379,6 +18513,24 @@ def findings(events: list[dict]) -> list[dict]:
                                   "Arx's and stop it"),
                         "target": {"pids": e.get("pids")},
                         "fp_key": f"self_tamper|ambiguous|{e.get('unit')}|{','.join(map(str, e.get('pids') or []))}"})
+        elif a == "self_identity_renewed":
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("{unit} (process {pid}) still runs the Python from before its package was updated: Arx "
+                                     "renews it by itself", unit=e.get("unit") or "?", pid=e.get("pid")),
+                        "why": tr("until then Arx's gate gives that process nothing. Nothing to do: it takes a moment if the "
+                                  "guard is watching DNS, and 16 minutes at most"),
+                        "fp_key": f"self_tamper|renewed|{e.get('unit')}|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_identity_unsure":
+            out.append({"sev": "med", "kind": "self_tamper",
+                        "detail": tr("Arx's gate has not been able to check process {pid} of {unit} for {n} minutes: the package "
+                                     "manager does not say whose its Python is", pid=e.get("pid"), unit=e.get("unit") or "?",
+                                     n=e.get("minutes") or 0),
+                        "why": tr("until it answers, the gate gives that process nothing. It is usually an update that stopped "
+                                  "halfway: look at whether dpkg, apt, dnf or rpm is still running, and finish it"),
+                        "target": {"pid": e.get("pid")},
+                        "fp_key": f"self_tamper|unsure|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_identity_refused" and e.get("why") == REPLACED_LATE and _ended(e):
+            continue                         # se renovó entre apuntarlo y contarlo: el que corre ahora se comprueba aparte
         elif a == "self_identity_refused":
             out.append({"sev": "crit" if e.get("main") else "high", "kind": "self_tamper",
                         "detail": tr("Arx's gate does not take process {pid} as {unit}: {why}", pid=e.get("pid"),
@@ -19728,6 +19880,14 @@ def _secret_sets_quiet() -> list:
         return []
 
 
+def _live_guards(sec) -> set:
+    """Los guardianes que constan en ese conjunto y siguen siendo el mismo proceso (pid y comienzo)."""
+    from arx.modules import bpflsm
+    who = getattr(sec, "who", None)
+    return {tuple(e) for e in who if e[1] == bpflsm.ROLE_GUARD and _who_alive(bpflsm.who_key(*e))} \
+        if isinstance(who, (set, frozenset)) else set()
+
+
 def _who_alive(key: bytes) -> bool:
     """¿Vive el proceso de esa clave de «who» (el mismo pid y el mismo comienzo)?"""
     try:
@@ -20690,6 +20850,8 @@ def guardian_leave_secrets(why: str | None = None) -> None:
                     for path in relay:
                         _release_gate_backend(path)
                     _relay_failed(sorted(relay), fail)
+        if held:
+            treeops.leaving()        # sus otros hilos dejan de quitar y poner sin pedirlo antes de que deje de constar
         for path, who, occ in held:
             try:
                 bpflsm.map_delete(who, mine)
@@ -21357,8 +21519,8 @@ def _unsaved_paths() -> tuple:
     return tuple(out)
 
 
-def _unsaved_mark(info: dict) -> bool:
-    """Deja la marca donde se pueda. True si quedó alguna. La de /run, entera o nada (temporal y rename): lleva el estado
+def _unsaved_mark(info: dict, disk: bool = True) -> bool:
+    """Deja la marca donde se pueda (la de junto al estado, solo con `disk`). True si quedó alguna. La de /run, entera o nada (temporal y rename): lleva el estado
     (tmpleak4) y una a medias no se cree; si no se puede escribir, se quita la de antes, que ya no está al día."""
     run, state = _unsaved_paths()
     done = False
@@ -21370,7 +21532,7 @@ def _unsaved_mark(info: dict) -> bool:
         except OSError:
             with contextlib.suppress(OSError):
                 treeops.remove(run, missing_ok=False)
-    if state is not None:
+    if state is not None and disk:
         try:
             fd = os.open(state, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
                          0o600)
@@ -21952,18 +22114,25 @@ def _drop_left_over() -> None:
 
 def dropin_after_install() -> None:
     """Al acabar una instalación, con el gate ya en marcha: los drop-ins que ella puso sin poder preguntarle se quitan si una
-    cuenta tiene apagada la autoprotección, sin esperar al guardián. Si el gate aún no lo sabe, se le da SETTLE_TRIES × SETTLE_S."""
+    cuenta tiene apagada la autoprotección, sin esperar al guardián. Si el gate aún no lo sabe, se le vuelve a preguntar
+    SETTLE_TRIES veces, y entre todas SETTLE_TOTAL_S como mucho: la instalación no espera más a un gate que no contesta
+    (el guardián lo hace en su primer barrido)."""
     if not any(os.path.lexists(p) for p in dropins()):
         return
+    until = time.monotonic() + SETTLE_TOTAL_S
     for n in range(SETTLE_TRIES):
-        st = ask_gate({"op": "status"})
+        if n:
+            time.sleep(SETTLE_S)
+        left = until - time.monotonic()
+        if left <= 0:
+            return
+        st = ask_gate({"op": "status"}, timeout=min(3.0, left))
         if isinstance(st, dict) and st.get("off_vouched") is not None:
-            break
-        time.sleep(SETTLE_S if n < SETTLE_TRIES - 1 else 0)
-    _drop_left_over()
+            _drop_left_over()
+            return
 
 
-SETTLE_TRIES, SETTLE_S = 10, 0.5
+SETTLE_TRIES, SETTLE_S, SETTLE_TOTAL_S = 10, 0.5, 8.0
 
 
 def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:

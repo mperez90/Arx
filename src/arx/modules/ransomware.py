@@ -1219,12 +1219,13 @@ def _group_writable(path: str) -> bool:
         return False
 
 
-def _session_class(lu: int | None, pid: int | None = None) -> str:
+def _session_class(lu: int | None, pid: int | None = None, cgroup: str | None = None) -> str:
     """admin / nonadmin (comprobado) / unknown / service, como lo decide el núcleo (privwatch.session_class): también
-    una sesión que se hizo root con un su/sudo autenticado es de administración (tercera ronda, S6)."""
+    una sesión que se hizo root con un su/sudo autenticado es de administración (tercera ronda, S6). `cgroup`: el de
+    un proceso que ya terminó."""
     try:
         from arx.modules import privwatch
-        return privwatch.session_class(pid, lu)
+        return privwatch.session_class(pid, lu) if cgroup is None else privwatch.session_class(pid, lu, cgroup=cgroup)
     except Exception:  # noqa: BLE001
         return "service" if lu is None else "unknown"
 
@@ -1571,7 +1572,7 @@ class Watch:
             keys = [f"p:{pid}"]
             if info.get("cgroup"):
                 keys.append(f"c:{info['cgroup']}")
-            lu = info["loginuid"] if "loginuid" in info else _loginuid(pid)
+            lu = info["loginuid"] = info["loginuid"] if "loginuid" in info else _loginuid(pid)
             if lu is not None:
                 keys.append(f"l:{lu}")
             if isinstance(info.get("uid"), int) and info["uid"] != 0:
@@ -1632,6 +1633,17 @@ class Watch:
                 return False
         return run["packaged"]
 
+    def _package_work(self, pid: int, proc, key: bytes) -> bool:
+        """¿Es el gestor de paquetes (o un guion suyo) quitando ficheros de los directorios del sistema? Es su trabajo:
+        no se suma a la sesión de quien lo lanzó. Se mira una vez por proceso, mientras vive."""
+        info = self._who_is(pid, proc)
+        if info.get("uid") != 0 or not isinstance(info.get("start"), int):
+            return False
+        if "_pkg" not in info:
+            from arx.modules import procring
+            info["_pkg"] = procring.under_manager(pid, info.get("ppid"))
+        return info["_pkg"] and under_system(self.dir_path(key) or "")
+
     @staticmethod
     def _packaged_git(pid: int, exe: str) -> bool:
         if os.path.basename(exe) != "git":
@@ -1660,7 +1672,7 @@ class Watch:
                 continue
             if pid == os.getpid() or key is None or self._outside(key):
                 continue
-            if self._git_upkeep(pid, proc, key, name, packs):
+            if self._git_upkeep(pid, proc, key, name, packs) or self._package_work(pid, proc, key):
                 continue
             hit = self.deletes.add(self._keys_of(pid, proc), mask, key)
             if hit:
@@ -1685,6 +1697,11 @@ class Watch:
         # de basura lo tapaba); lo que además cifra lo juzga también la vía del cifrado, con otra huella
         n = max(0, self.deletes.slow_net(via) if slow else self.deletes.net(via)) or (SLOW_MIN if slow else DELETE_MIN)
         info = proc(pid)
+        seen = (self._who.get(pid) or (0, {}))[1]
+        gone = bool(seen.get("exe")) and (not info.get("exe") or info.get("start") != seen.get("start"))
+        if gone:
+            # ya terminó (un `rm` dura milisegundos): quién era lo dice lo que se leyó de él al contar sus borrados
+            info = {k: v for k, v in seen.items() if not k.startswith("_")}
         uids = set(info.get("uids") or ([info["uid"]] if isinstance(info.get("uid"), int) else []))
         shared = shared_trees(self.roots)
         owners = set()
@@ -1711,8 +1728,8 @@ class Watch:
         item = f"{info.get('unit') or '-'}|{exe or '?'}|{tree}"
         if item in _known:
             return None
-        lu = _loginuid(pid)
-        cls = _session_class(lu, pid)
+        lu = info.get("loginuid") if gone else _loginuid(pid)
+        cls = _session_class(lu, pid, info.get("cgroup") or "") if gone else _session_class(lu, pid)
         corroborated = bool(system) or self._corroborated(pid, exe, info, cls)   # el sistema borrado ya lo es
         freeze = cls == "nonadmin" or (cls in ("service", "unknown") and corroborated)
         if freeze and self.enforce() and isinstance(info.get("start"), int) and exe:
