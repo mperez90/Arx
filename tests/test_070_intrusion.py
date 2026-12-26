@@ -14,7 +14,7 @@ import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
-from datetime import timedelta  # noqa: E402
+from datetime import datetime, timedelta  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -521,6 +521,35 @@ class TheStory(Base):
         actor["signals"] = [{"cls": intrusion.EXEC, "sev": 4, "fp": "a", "kind": "reverse_shell", "at": "x", "detail": "a"}]   # solo caducó c
         intrusion._record_story("test", actor, "user")
         self.assertEqual(len([r for r in self.records if r.get("finding_kind") == "story"]), 2, "menguar no es noticia")
+
+    def test_a_story_with_more_steps_than_fit_is_told_once(self):
+        """Cada barrido repite todo lo pendiente: con más pasos de los que caben, la historia no cambia."""
+        def step(i, cls=intrusion.PRIVESC, sev=4, kind="suid_new"):
+            return {"cls": cls, "sev": sev, "fp": f"{i:03d}", "kind": kind, "detail": str(i),
+                    "at": f"2026-12-26T10:{i // 60:02d}:{i % 60:02d}+00:00"}
+        pending = [step(i) for i in range(intrusion.MAX_SIGNALS * 2)]
+        now = datetime.fromisoformat("2026-12-26T11:00:00+00:00")
+        d = {"actors": {"ana": {"signals": [], "ips": []}}, "contained": []}
+        actor = d["actors"]["ana"]
+
+        def sweep():
+            have = {s["fp"] for s in actor["signals"]}
+            actor["signals"] += [dict(s) for s in pending if s["fp"] not in have]
+            intrusion._prune(d, now)
+            intrusion._record_story("ana", actor, "user")
+            return len([r for r in self.records if r.get("finding_kind") == "story"])
+        self.assertEqual([sweep() for _ in range(4)], [1, 1, 1, 1])
+        self.assertEqual(len(actor["signals"]), intrusion.MAX_SIGNALS)
+        fps = {s["fp"] for s in actor["signals"]}
+        self.assertTrue({pending[0]["fp"], pending[-1]["fp"]} <= fps)   # el principio y lo último
+        # un paso de otra táctica entra aunque esté llena, y muchos pequeños después no lo sacan
+        pending.append(step(200, intrusion.PERSIST, 3, "integrity"))
+        self.assertEqual([sweep(), sweep()], [2, 2])
+        pending += [step(i, intrusion.PERSIST, 2, "integrity") for i in range(300, 400)]
+        sweep()
+        n = sweep()
+        self.assertIn("200", {s["fp"] for s in actor["signals"]})
+        self.assertEqual(sweep(), n)
 
     def test_explain_and_the_ai_dossier_get_the_whole_story(self):
         from arx.ai import operator
