@@ -292,6 +292,7 @@ class PermitOnlyToGoBack(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d, True)
         self.bin = os.path.join(self.d, "bin")
         self.etc = os.path.join(self.d, "etc-arx")
+        self.run = os.path.join(self.d, "run-arx")   # el /run/arx de un equipo con Arx es de root
         os.makedirs(self.bin)
         os.makedirs(self.etc)
         self.arx = os.path.join(self.bin, "arx")
@@ -307,7 +308,7 @@ class PermitOnlyToGoBack(unittest.TestCase):
         path = os.path.join(self.d, name)
         with open(path, "w") as f:
             f.write(text.replace("/usr/bin/arx", self.arx).replace("/etc/arx", self.etc)
-                    .replace("timeout -k 5 20", "timeout -k 1 1"))
+                    .replace("/run/arx", self.run).replace("timeout -k 5 20", "timeout -k 1 1"))
         return path
 
     def run_script(self, path, *args, **env):
@@ -337,7 +338,7 @@ class PermitOnlyToGoBack(unittest.TestCase):
         r, calls = self.run_script(prerm, "upgrade", "0.9.0")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("authorize-upgrade --check upgrade --to 0.9.0", calls)
-        self.assertIn('s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/prerm"', read("packaging/build-deb.sh"))
+        self.assertRegex(read("packaging/build-deb.sh"), r'"s/@ARX_DEB_VERSION@/\$VERSION/g?" "\$PKG/DEBIAN/prerm"')
 
     def test_rpm_pre(self):
         build = read("packaging/build-rpm.sh")
@@ -345,8 +346,8 @@ class PermitOnlyToGoBack(unittest.TestCase):
         pre = (pre.replace("\\$", "$").replace("%%", "%").replace('"$VERSION"', '"1.0.0"')
                .replace("$RPMVER-$RELEASE", "1.0.0-1"))
         pre = self.script(pre, "pre")
-        r, calls = self.run_script(pre, "2", FAKE_OLD="0.9.0-1", FAKE_ARX="hang")
-        self.assertEqual((r.returncode, calls), (0, ""), r.stderr)
+        r, calls = self.run_script(pre, "2", FAKE_OLD="0.9.0-1", FAKE_ARX="hang")   # solo qué versión había
+        self.assertEqual((r.returncode, calls), (0, "arx --version\n"), r.stderr)
         r, calls = self.run_script(pre, "2", FAKE_OLD="2.0.0-1")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("authorize-upgrade --check upgrade --to 1.0.0", calls)

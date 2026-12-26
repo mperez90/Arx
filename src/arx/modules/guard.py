@@ -297,6 +297,23 @@ def _package_content(path: str):
     return None
 
 
+SKEL = "/etc/skel"
+
+
+def _account_template(path: str, meta: dict) -> bool:
+    """¿El fichero de inicio nuevo de una cuenta es, byte a byte, el de /etc/skel, y ese es el que trajo su paquete? Es lo
+    que copian `useradd -m` y `adduser`. Una plantilla cambiada en el host no pasa: se avisa como siempre."""
+    template = os.path.join(SKEL, os.path.basename(path))
+    pkg = pkgtx.verified_owner(template)
+    if not pkg:
+        return False
+    ok = provenance.intact(template, pkg)
+    if ok is None and pkgdb.backend() != "rpm":
+        ok = provenance.conffile_intact(template, pkg)
+    sha = (integrity.state(template, "user_shell_init") or {}).get("sha")
+    return ok is True and sha is not None and sha == meta.get("sha")
+
+
 _INSTALL_DIRS = {".wants": "wantedby", ".requires": "requiredby", ".upholds": "upheldby"}
 
 
@@ -501,7 +518,8 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
                                    package_wrote=_package_wrote, package_enabled=_package_enabled,
-                                   package_content=_package_content, expected=_proposal_change)
+                                   package_content=_package_content, expected=_proposal_change,
+                                   account_template=_account_template)
     from arx.modules import bootlock
     _quietly(bootlock.settle, None)   # lo esperado de la propuesta vale para esta comparación, no para siempre
     _quietly(lambda: _await_authors(found, files), None)
