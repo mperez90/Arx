@@ -4331,9 +4331,11 @@ And it checks:
   except configuration files, which their owner changes, and files another package diverted.
 - **Persistence:** `/etc/ld.so.preload`, cron (system and each account), systemd units, `authorized_keys`, `rc.local`,
   profiles, udev rules, kernel modules, PAM modules and SUID/SGID files that no package installed.
+- **What starts it:** each initrd, kernel and GRUB image, also on the EFI partition, opened and compared inside with
+  the packages. What the server itself put in it (a hook of yours) is listed apart, so you can see it is yours.
 - **Your manifest:** the reference is the manifest you kept off the server, not the package database. It holds the
-  sha256 of the system binaries, PAM, SSH and sudo settings, accounts, units and cron, made on the healthy server and,
-  when its root is ext4, read from the disk below the file system.
+  sha256 of the system binaries, PAM, SSH and sudo settings, accounts, units, cron and the images that start the
+  server, made on the healthy server and, when its root is ext4, read from the disk below the file system.
 
 Exit code: 0 nothing out of place, 1 something to look at, 2 the disk could not be read. Measured on clean Ubuntu 24.04,
 Debian 13 and Rocky 9: 30,000-65,000 package files checked in 8-17 s, nothing out of place; a changed package file, a

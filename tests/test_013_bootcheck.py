@@ -18,7 +18,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from arx import config  # noqa: E402
-from arx.modules import bootcheck, bootimg, bootscan, logchain, response, sessexec  # noqa: E402
+from arx.modules import bootcheck, bootimg, bootscan, coldfs, logchain, response, sessexec, verifydisk  # noqa: E402
 
 ELF = b"\x7fELF\x02\x01\x01" + b"\0" * 57
 
@@ -277,6 +277,46 @@ class Caso(unittest.TestCase):
         os.utime(self.root + "/boot/initrd.img-6.1", (self.now - 20000,) * 2)
         (item,) = bootscan.scan(bootscan.Tree(), {})["images"]["/boot/initrd.img-6.1"]["items"]
         self.assertEqual(item["v"], "old")
+
+
+    def disk(self):
+        disk = verifydisk.Disk.__new__(verifydisk.Disk)
+        disk.fs = coldfs.Folder(self.root)
+        disk._top_links()
+        return disk
+
+    def test_en_frio_dice_lo_mismo(self):
+        """`verify-disk` mira el disco con el mismo código: el mismo resultado que en marcha."""
+        os.symlink("usr/lib", self.root + "/lib")
+        self.put("usr/local/bin/mio", ELF + b"del administrador")
+        self.initrd(("usr/local/bin/mio", 0o100755, ELF + b"del administrador"),
+                    ("scripts/otro", 0o100755, b"#!/bin/sh\nexit 0\n"))
+        live = bootscan.scan(bootscan.Tree(self.root), {})
+        cold = bootscan.scan(verifydisk.DiskTree(self.disk()), {})
+        self.assertEqual(json.loads(json.dumps(live)), json.loads(json.dumps(cold)))
+        rep = verifydisk.boot(self.disk())
+        self.assertEqual([x["file"] for x in rep["changed"]], ["scripts/otro"])
+        self.assertEqual([x["file"] for x in rep["own"]], ["usr/local/bin/mio"])
+        self.assertEqual((rep["images"], rep["unread"]), (2, []))
+
+    def test_en_frio_con_el_manifiesto_del_servidor(self):
+        """Lo que el servidor sano ya llevaba dentro no se repite; lo que cambió después, sí."""
+        hook = ("scripts/otro", 0o100755, b"#!/bin/sh\nexit 0\n")
+        self.initrd(hook)
+        files = {}
+        with mock.patch.object(verifydisk, "_read_live", lambda p: Path(self.root + p).read_bytes()), \
+                mock.patch.object(bootcheck, "tools", lambda ours=True: {}):
+            man = {"files": files, "boot": verifydisk._live_boot(files, None)}
+        self.assertEqual(sorted(files), ["/boot/initrd.img-6.1", "/boot/vmlinuz-6.1"])
+        self.assertEqual(verifydisk.boot(self.disk(), man)["changed"], [])
+        self.assertEqual(verifydisk.compare_manifest(self.disk(), man)["changed"], [])
+        self.initrd(hook, ("scripts/nuevo", 0o100755, b"#!/bin/sh\nexit 1\n"))
+        self.assertEqual([x["file"] for x in verifydisk.boot(self.disk(), man)["changed"]], ["scripts/nuevo"])
+        self.assertEqual(verifydisk.compare_manifest(self.disk(), man)["changed"], ["/boot/initrd.img-6.1"])
+        os.rename(self.root + "/boot/initrd.img-6.1", self.root + "/boot/initrd.img-6.2")
+        got = verifydisk.compare_manifest(self.disk(), man)
+        self.assertEqual(got["missing"], ["/boot/initrd.img-6.1"])
+        self.assertEqual([p for p in got["new"] if p.startswith("/boot")], ["/boot/initrd.img-6.2"])
 
 
 class Sesiones(unittest.TestCase):

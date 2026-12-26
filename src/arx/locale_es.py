@@ -3623,6 +3623,11 @@ ES = {
     '{x} is in use: check it from a rescue system, or unmount it first':
         '{x} está en uso: compruébalo desde un sistema de rescate, o desmóntalo antes',
     'it is {t}': 'es {t}',
+    '  what starts it   {n} images checked, {f} files inside · {c} not from their packages':
+        '  lo que lo arranca   {n} imágenes comprobadas, {f} ficheros dentro · {c} que no son de su paquete',
+    '    {at} cannot be read inside: {why}': '    {at} no se puede leer por dentro: {why}',
+    '  put in it by this server and by no package (check each one is yours):':
+        '  lo que metió en ella este servidor y ningún paquete (comprueba que cada uno es tuyo):',
     'LVM is not active: run vgchange -ay and try again': 'LVM no está activo: ejecuta vgchange -ay y repite',
     'the RAID is not active: run mdadm --assemble --scan and try again':
         'el RAID no está activo: ejecuta mdadm --assemble --scan y repite',

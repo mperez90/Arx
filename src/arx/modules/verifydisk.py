@@ -9,6 +9,8 @@ de sus bloques; XFS, btrfs y la partición EFI, con el núcleo del rescate, sin 
   · la persistencia: /etc/ld.so.preload, cron de sistema y de cada cuenta, unidades de systemd, authorized_keys,
     rc.local, perfiles, reglas de udev, módulos del kernel, módulos PAM y ficheros SUID/SGID que no son de ningún
     paquete;
+  · lo que arranca el servidor (bootscan): qué hay dentro de cada initrd, el núcleo, GRUB y la partición EFI, y si es
+    de sus paquetes;
   · si se le da, el manifiesto que hizo el propio servidor sano (`arx verify-disk --make-manifest`), guardado fuera:
     la base de paquetes la puede reescribir quien fue root; el manifiesto que tienes tú, no.
 
@@ -18,6 +20,7 @@ rescate (`vgchange -ay`, `mdadm --assemble --scan`), vale el disco o el volumen 
 from __future__ import annotations
 
 import contextlib
+import errno
 import fnmatch
 import hashlib
 import json
@@ -28,10 +31,11 @@ import stat
 import struct
 import tempfile
 import time
+from types import SimpleNamespace
 
 from arx import config, fswalk
 from arx.i18n import tr
-from arx.modules import bootscan, coldfs, ext4raw
+from arx.modules import bootcheck, bootscan, coldfs, ext4raw
 from arx.redact import printable
 from arx.textio import textlines
 
@@ -345,6 +349,83 @@ def _rpm_files(disk: Disk, h, owned: set[str], changed: list) -> int:
     return checked
 
 
+# ── lo que arranca el servidor ─────────────────────────────────────────────────
+def _seconds(ns: int) -> float:
+    return ns // 10 ** 9 + 1e-9 * (ns % 10 ** 9)          # la misma cuenta que os.stat
+
+
+class DiskTree(bootscan.Tree):
+    """El disco, como lo pide bootscan."""
+
+    def __init__(self, disk: Disk):
+        super().__init__()
+        self.disk = disk
+
+    def st(self, path: str, follow: bool = True):
+        ino = self.disk.stat(path, follow=follow)
+        return None if ino is None else SimpleNamespace(
+            st_mode=ino["mode"], st_size=ino["size"], st_mtime_ns=ino["mtime_ns"], st_ctime_ns=ino["ctime_ns"],
+            st_mtime=_seconds(ino["mtime_ns"]), st_ctime=_seconds(ino["ctime_ns"]))
+
+    def open(self, path: str):
+        ino = self.disk.stat(path, follow=True)
+        if ino is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        return self.disk.fs.open(ino)
+
+    def read(self, path: str, limit: int = bootscan.SMALL_MAX) -> bytes | None:
+        ino = self.disk.stat(path, follow=True)
+        return None if ino is None or ino["size"] > limit else self.disk.read(path)
+
+    def names(self, path: str) -> list[str]:
+        return sorted(self.disk.listdir(path))
+
+    def link(self, path: str) -> str | None:
+        ino = self.disk.stat(path)
+        if ino is None or not stat.S_ISLNK(ino["mode"]):
+            return None
+        try:
+            return self.disk.readlink_ino(ino)
+        except (OSError, struct.error, ValueError):
+            return None
+
+    def rpmdb(self):
+        return _rpm_headers(self.disk)
+
+    def folder(self, path: str):
+        return _copied((n, self.read(f"{path}/{n}")) for n in self.names(path))
+
+
+def boot(disk: Disk, manifest: dict | None = None) -> dict:
+    """Lo que arranca el servidor: lo que no es de su paquete (`changed`) y lo que hay que reconocer como propio
+    (`own`). Lo que ya decía el manifiesto del servidor sano no se repite."""
+    from arx.modules import rpmdb
+    known = set((manifest or {}).get("boot") or ())
+    out: dict = {"images": 0, "files": 0, "changed": [], "own": [], "unread": []}
+    try:
+        got = bootscan.scan(DiskTree(disk), {"tools": bootcheck.tools(ours=False)})
+    except (rpmdb.NoAnswer, sqlite3.Error, OSError, struct.error) as e:
+        out["unread"].append({"image": "/boot", "why": str(e)})
+        return out
+    out["images"] = len(got["images"])
+    for path, img in sorted(got["images"].items()):
+        out["files"] += img["files"]
+        if img["error"]:
+            out["unread"].append({"image": path, "why": img["error"]})
+        if not img["base"]:
+            continue                     # sin base de paquetes no hay con qué comparar
+        for item in img["items"]:
+            if item["id"] in known:
+                continue
+            row = {"image": path, "file": item["p"], "what": item["v"], "package": item.get("pkg"),
+                   "sha256": item["sha"], "text": bootcheck.says(item)}
+            if item["v"] in ("alien", "tampered"):
+                out["changed"].append(row)
+            elif item["v"] in ("own", "opaque", "renamed") or item["v"] == "old" and not item.get("late"):
+                out["own"].append(row)
+    return out
+
+
 # ── persistencia ───────────────────────────────────────────────────────────────
 def _homes(disk: Disk) -> list[str]:
     return ["/root"] + [f"/home/{n}" for n, (_i, t) in sorted(disk.listdir("/home").items()) if t == "dir"]
@@ -452,13 +533,29 @@ def make_manifest(read_fn=None, list_fn=None) -> dict:
                 data = read_fn(path)
                 if data is not None:
                     files[path] = hashlib.sha256(data).hexdigest()
+        known = _live_boot(files, raw) if live else []
     finally:
         if raw:
             raw.close()
     import socket
     from arx import __version__
     return {"v": 1, "host": socket.gethostname()[:128], "at": int(time.time()), "arx": __version__,
-            "raw": raw is not None, "files": files}
+            "raw": raw is not None, "files": files, "boot": known}
+
+
+def _live_boot(files: dict[str, str], raw) -> list[str]:
+    """El resumen de lo que arranca este servidor, y lo que lleva dentro que no es de ningún paquete."""
+    tree = bootscan.Tree()
+    for path, what in bootscan.boot_set(tree).items():
+        if what["t"] == "grubdir":
+            continue
+        data = raw.read(path) if raw else None          # /boot puede ser otra partición: entonces, por el sistema
+        if data is None:
+            data = _read_live(path)
+        if data is not None:
+            files[path] = hashlib.sha256(data).hexdigest()
+    got = bootscan.scan(tree, {"tools": bootcheck.tools()})
+    return sorted({item["id"] for img in got["images"].values() for item in img["items"]})
 
 
 def _read_live(path: str) -> bytes | None:
@@ -530,6 +627,9 @@ def compare_manifest(disk: Disk, manifest: dict) -> dict:
         for path, ino in disk.walk(top, MAX_MANIFEST):
             if stat.S_ISREG(ino["mode"]) and path not in (manifest.get("files") or {}):
                 new.append(path)
+    if "boot" in manifest:
+        new += [p for p, w in bootscan.boot_set(DiskTree(disk)).items()
+                if w["t"] != "grubdir" and p not in manifest["files"]]
     return {"changed": changed, "missing": missing, "new": sorted(new)[:500],
             "made": manifest.get("at"), "host": manifest.get("host")}
 
@@ -543,6 +643,7 @@ def verify(path: str, manifest: dict | None = None) -> dict:
         name = next((ln.split("=", 1)[1].strip('"') for ln in textlines(osr) if ln.startswith("PRETTY_NAME=")), "?")
         rep = {"device": path, "offset": disk.offset, "os": printable(name)[:80], "packages":
                {k: v for k, v in pk.items() if k != "owned"}, "persistence": persistence(disk, pk["owned"]),
+               "boot": boot(disk, manifest),
                "mounted": disk.server.kernel_read, "unread": disk.server.unread,
                "other_filesystems": disk.server.left()}
         if manifest:
@@ -556,6 +657,7 @@ def findings_count(rep: dict) -> int:
     p = rep["persistence"]
     m = rep.get("manifest") or {}
     return (len(rep["packages"]["changed"]) + bool(p["preload"]) + len(p["modules"]) + len(p["suid"]) + len(p["pam"])
+            + len(rep["boot"]["changed"])
             + len(m.get("changed", [])) + len(m.get("missing", [])))
 
 
@@ -569,6 +671,17 @@ def print_report(rep: dict) -> None:
             print(f"    ✗ {printable(c['path'])}  ({printable(c['package'])})")
     else:
         print(tr("  packages         no dpkg or rpm database found"))
+    b = rep["boot"]
+    print(tr("  what starts it   {n} images checked, {f} files inside · {c} not from their packages", n=b["images"],
+             f=b["files"], c=len(b["changed"])))
+    for x in b["changed"][:40]:
+        print(f"    ✗ {printable(x['image'])} → {printable(x['text'])}")
+    for u in b["unread"]:
+        print(tr("    {at} cannot be read inside: {why}", at=printable(u["image"]), why=printable(u["why"])))
+    if b["own"]:
+        print(tr("  put in it by this server and by no package (check each one is yours):"))
+        for x in b["own"][:40]:
+            print(f"      {printable(x['image'])} → {printable(x['text'])}")
     if p["preload"]:
         print(tr("  ✗ /etc/ld.so.preload loads: {v}", v=p["preload"]))
     for title, key in ((tr("kernel modules no package installed"), "modules"),

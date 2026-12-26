@@ -4400,9 +4400,12 @@ Y comprueba:
 - **Persistencia:** `/etc/ld.so.preload`, cron (del sistema y de cada cuenta), unidades de systemd, `authorized_keys`,
   `rc.local`, perfiles, reglas de udev, módulos del núcleo, módulos PAM y ficheros SUID/SGID que no instaló ningún
   paquete.
+- **Lo que lo arranca:** cada initrd, cada núcleo y cada imagen de GRUB, también en la partición EFI, abiertos y
+  comparados por dentro con los paquetes. Lo que puso el propio servidor (un gancho tuyo) sale aparte, para que veas que
+  es tuyo.
 - **Tu manifiesto:** la referencia es el manifiesto que guardaste fuera del servidor, no la base de paquetes. Lleva el
-  sha256 de los binarios del sistema, PAM, la configuración de SSH y sudo, las cuentas, las unidades y cron, hecho en el
-  servidor sano y, si su raíz es ext4, leído del disco por debajo del sistema de ficheros.
+  sha256 de los binarios del sistema, PAM, la configuración de SSH y sudo, las cuentas, las unidades, cron y las imágenes
+  que arrancan el servidor, hecho en el servidor sano y, si su raíz es ext4, leído del disco por debajo del sistema de ficheros.
 
 Código de salida: 0 nada fuera de sitio, 1 algo que mirar, 2 no se pudo leer el disco. Medido en Ubuntu 24.04, Debian 13
 y Rocky 9 limpios: de 30.000 a 65.000 ficheros de paquete comprobados en 8-17 s, nada fuera de sitio; un fichero de

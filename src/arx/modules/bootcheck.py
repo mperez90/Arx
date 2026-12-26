@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import threading
 import time
@@ -252,7 +253,7 @@ def _distrusted(img: dict) -> list[dict]:
     return out
 
 
-def _says(item: dict) -> str:
+def says(item: dict) -> str:
     name, pkg = _shown(item["p"]), item.get("pkg")
     v = item["v"]
     if v == "tampered":
@@ -278,16 +279,16 @@ def remake(path: str, kind: str, pkg: str | None = None) -> str:
     from arx import runcmd
     from arx.modules import pkgdb
     base = path.rsplit("/", 1)[-1]
-    ver = re.sub(r"\.img$", "", base.partition("-")[2])
+    ver = shlex.quote(_shown(re.sub(r"\.img$", "", base.partition("-")[2]))).replace("''", "")   # es una orden: se copia
     rpm = pkgdb.backend() == "rpm"
     if kind == "initrd":
         if runcmd.tool("update-initramfs"):
-            return f"update-initramfs -u -k {_shown(ver) if ver else 'all'}"
-        return f"dracut -f --kver {_shown(ver)}" if ver else "dracut -f --regenerate-all"
+            return f"update-initramfs -u -k {ver or 'all'}"
+        return f"dracut -f --kver {ver}" if ver else "dracut -f --regenerate-all"
     if kind == "grubcfg":
-        return "update-grub" if runcmd.tool("update-grub") else f"grub2-mkconfig -o {_shown(path)}"
+        return "update-grub" if runcmd.tool("update-grub") else f"grub2-mkconfig -o {shlex.quote(_shown(path))}"
     if kind == "kernel":
-        name = pkg or (f"kernel-core-{ver}" if rpm else f"linux-image-{ver}")
+        name = pkg or ("kernel-core-" if rpm else "linux-image-") + ver
     elif rpm:
         name = pkg or "'grub2-efi*' 'shim*'"
     elif not pkg:
@@ -323,7 +324,7 @@ def judge(path: str, img: dict, how: tuple[str, str] | None, watched: bool, st: 
     if not levels:
         return None
     fresh.sort(key=lambda x: (-x[0], x[1]["p"]))
-    what = ", ".join(_says(i) for _l, i in fresh[:SHOWN]) + (
+    what = ", ".join(says(i) for _l, i in fresh[:SHOWN]) + (
         " " + tr("and {n} more", n=len(fresh) - SHOWN) if len(fresh) > SHOWN else "")
     fix = remake(path, img["t"], next((i["pkg"] for _l, i in fresh if i.get("pkg") and i["v"] == "tampered"), None))
     kind = "boot_content_foreign" if any(i["v"] in ("alien", "tampered") for _l, i in fresh) else \
@@ -346,7 +347,7 @@ def judge(path: str, img: dict, how: tuple[str, str] | None, watched: bool, st: 
     else:
         text = tr("{path}, which starts this server, was rebuilt ({who}) and has something new: {what}",
                   path=_shown(path), who=how[1], what=what)
-    mark = hashlib.sha256("\n".join(sorted(levels)).encode()).hexdigest()[:16]
+    mark = hashlib.sha256(os.fsencode("\n".join(sorted(levels)))).hexdigest()[:16]
     item = f"{path}|{mark}"
     return {"levels": levels, "finding": {
         "sev": _SEV[max(levels.values())], "kind": kind, "set": SET, "item": item,
@@ -358,14 +359,15 @@ def judge(path: str, img: dict, how: tuple[str, str] | None, watched: bool, st: 
 
 # ---- la pasada ----------------------------------------------------------------------------------------------------------------
 
-def _tools() -> dict[str, str]:
-    """Las herramientas del sistema que ayudan a leer, si son las que puso su paquete."""
+def tools(ours: bool = True) -> dict[str, str]:
+    """Las herramientas del sistema que ayudan a leer, si son las que puso su paquete (`ours`: el sistema que se mira
+    es este mismo; el de rescate se da por bueno)."""
     from arx import runcmd
     from arx.modules import provenance
     out = {}
     for name in TOOLS:
         path = runcmd.tool(name)
-        if path and provenance.verify_file(path).get("verified") is True:
+        if path and (not ours or provenance.verify_file(path).get("verified") is True):
             out[name] = path
     return out
 
@@ -378,7 +380,7 @@ def _scan(skip: dict[str, str]) -> dict:
     env = {k: v for k, v in os.environ.items() if k in ("ARX_LANG", "PATH", "ARX_STATE_DIR")}
     got = runcmd.run([sys.executable, "-I", "-S", "-c", _BOOT, root], timeout=SCAN_TIMEOUT_S, via="maintenance",
                      heavy=True, cwd="/", env=env, capture_output=True,
-                     input=json.dumps({"tools": _tools(), "skip": skip}).encode("ascii"))
+                     input=json.dumps({"tools": tools(), "skip": skip}).encode("ascii"))
     if got.returncode:
         raise BootScanFailed(got.stderr[-400:].decode("utf-8", "replace"))
     return json.loads(got.stdout)
@@ -419,6 +421,7 @@ def update(now: float | None = None) -> dict:
         del st["tampered"]
     relearn = st.pop("relearn", None)
     first = relearn is None and not old["images"]
+    started = time.time()
     res = _scan({p: i["sig"] for p, i in st["images"].items()})
     away = _automounts()
     images, note = {p: i for p, i in st["images"].items() if p in res["set"] or _under(p, away)}, ""
@@ -433,6 +436,8 @@ def update(now: float | None = None) -> dict:
             img["sha256"], img["error"] = "unread " + img["sig"], img["error"] or tr("it cannot be read")
         _look["tries"].pop(path, None)
         images[path] = {k: img[k] for k in ("t", "sig", "sha256", "at", "error", "links")}
+        if 0 <= started - img["at"] < SETTLE_S:   # recién escrita: otra escritura igual de grande podría caer en la
+            images[path]["sig"] += "~"            # misma marca de tiempo, así que esta firma no vale para saltársela
         img["path"] = path
         if was is not None and was["sha256"] == img["sha256"]:
             continue                                     # la misma: solo cambió su fecha
