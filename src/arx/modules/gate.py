@@ -2057,8 +2057,8 @@ class Gate:
             # lo lanzó (si no es una shell ni sshd) también se para y frena, y los otros hijos que ya tenía, uno a uno:
             # un cifrador con un proceso por fichero, o con varios trabajadores, no sigue (lab de ransomware)
             try:
-                uids = next((line.split()[1:5] for line in open(f"/proc/{pid}/status", encoding="ascii",
-                                                                  errors="replace", newline="\n") if line.startswith("Uid:")), [])
+                with open(f"/proc/{pid}/status", encoding="ascii", errors="replace", newline="\n") as f:
+                    uids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
                 parent = self._stop_spawner(pid, uids, cg_rec, skip_shells=True)
                 if parent:
                     rec["parent"] = parent
@@ -2201,8 +2201,8 @@ class Gate:
         try:
             exe_link = os.readlink(f"/proc/{pid}/exe")
             exe = exe_link.removesuffix(" (deleted)")
-            uids = next((line.split()[1:5] for line in open(f"/proc/{pid}/status", encoding="ascii",
-                                                              errors="replace", newline="\n") if line.startswith("Uid:")), [])
+            with open(f"/proc/{pid}/status", encoding="ascii", errors="replace", newline="\n") as f:
+                uids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
         except OSError:
             return
         # fusión con contención-acciones: la identidad del proceso (procid, con el readlink sin quitar « (deleted)»),

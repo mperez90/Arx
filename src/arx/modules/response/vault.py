@@ -230,7 +230,8 @@ def vault_copy(path: str) -> bytes | None:
     if path not in manifest or path.startswith(str(_vault_dir())):
         return None
     try:
-        return open(_vault_dir() / f"{hashlib.sha1(os.fsencode(path)).hexdigest()[:12]}.bak", "rb").read()
+        with open(_vault_dir() / f"{hashlib.sha1(os.fsencode(path)).hexdigest()[:12]}.bak", "rb") as f:
+            return f.read()
     except OSError:
         return None
 

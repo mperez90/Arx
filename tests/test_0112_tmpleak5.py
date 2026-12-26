@@ -53,7 +53,7 @@ class _Unsaved(_AccountsGate):
             return real(path, data, *a, **k)
         return mock.patch.object(config, "write_json", write)
 
-    def fail(self, times=1):
+    def failed_saves(self, times=1):
         with self.full(), contextlib.redirect_stdout(io.StringIO()):
             for _ in range(times):
                 self.assertFalse(self.k._persist_auth())
@@ -109,7 +109,7 @@ class TheTpmCounterRemembersTheEpisode(_Unsaved):
         self.start()
         c0 = self.counter.read()
         self.assertEqual(self.k._auth_nv, c0)
-        self.fail(times=3)
+        self.failed_saves(times=3)
         self.assertEqual(self.counter.read(), c0 + 1)          # una escritura de la NVRAM por episodio, no por intento
         with open(self.run_mark(), encoding="utf-8") as f:
             mark = json.load(f)["state"]
@@ -128,7 +128,7 @@ class TheTpmCounterRemembersTheEpisode(_Unsaved):
         copy = self.disk().read_bytes()
         c0 = self.counter.read()
         self.disk().unlink()
-        self.fail(times=2)
+        self.failed_saves(times=2)
         self.assertEqual(self.counter.read(), c0 + 1)
         for p in self.marks():
             os.unlink(p)
@@ -147,7 +147,7 @@ class TheTpmCounterRemembersTheEpisode(_Unsaved):
         self.restart()
         self.assertIn(self.k.auth_seal, ("previous", "forged", "gone"))
         c0 = self.counter.read()
-        self.fail()
+        self.failed_saves()
         self.assertEqual(self.counter.read(), c0 + 1)
         for p in self.marks():
             os.unlink(p)
@@ -163,7 +163,7 @@ class TheTpmCounterRemembersTheEpisode(_Unsaved):
         self.start()
         self.save()
         with mock.patch.object(tpmseal, "_nv_seen", lambda: 0):
-            self.fail()
+            self.failed_saves()
         self.assertTrue(self.k._nv_episode)
 
     def test_with_the_counter_in_use_and_no_state_read_it_goes_up(self):
@@ -198,7 +198,7 @@ class TheTpmCounterRemembersTheEpisode(_Unsaved):
         kid = self.with_key()
         self.k.auth.setdefault("sk_counters", {})[kid] = 5
         self.save()
-        self.fail()
+        self.failed_saves()
         for p in self.marks():
             os.unlink(p)                                       # root, con el gate parado
         self.restart()
@@ -210,7 +210,7 @@ class TheTpmCounterRemembersTheEpisode(_Unsaved):
 
     def test_with_its_own_mark_the_state_behind_is_what_was_expected(self):
         kid = self.with_key()
-        self.fail()
+        self.failed_saves()
         self.restart()
         self.assertEqual(self.k.auth_seal, "rolled_back")
         self.assertEqual(self.tampered(), [])                  # no es una copia de antes: lo dice su marca
@@ -228,7 +228,7 @@ class TheTpmCounterRemembersTheEpisode(_Unsaved):
 
     def test_an_orderly_stop_in_the_middle_of_it_keeps_the_mark_good(self):
         self.with_key()
-        self.fail()
+        self.failed_saves()
         with self.full(), contextlib.redirect_stdout(io.StringIO()):
             self.k.close()                                     # sube el contador y no puede guardar: la marca, al día
         self.restart()
@@ -238,7 +238,7 @@ class TheTpmCounterRemembersTheEpisode(_Unsaved):
     def test_a_mark_of_an_episode_that_ended_does_not_explain_an_older_state(self):
         self.start()
         before = self.disk().read_bytes()
-        self.fail()
+        self.failed_saves()
         with open(self.run_mark(), "rb") as f:
             mark = f.read()
         self.save()                                            # vuelve a guardar: otra época
@@ -335,12 +335,12 @@ class TheKernelRemembersTheEpisode(_Unsaved):
     def test_the_episode_goes_into_the_pinned_set_with_the_last_marks_fingerprint(self):
         self.start()
         self.k.sec = self.kern.guard(SET1)
-        self.fail()
+        self.failed_saves()
         (eid, e), = bpflsm.open_episodes().items()
         self.assertEqual(e["sha"], selfprotect._file_sha(self.run_mark()))
         self.assertAlmostEqual(e["since"], self.k.auth_unsaved["since"], places=3)
         self.k.auth["counters"]["mperez"] += 1
-        self.fail()                                            # la marca, al día; la huella la sigue
+        self.failed_saves()                                            # la marca, al día; la huella la sigue
         self.assertEqual(bpflsm.open_episodes()[eid]["sha"], selfprotect._file_sha(self.run_mark()))
         self.save()
         self.assertEqual(bpflsm.open_episodes(), {})
@@ -349,7 +349,7 @@ class TheKernelRemembersTheEpisode(_Unsaved):
     def test_both_marks_deleted_with_the_gate_stopped_do_not_skip_it(self):
         kid = self.with_key()
         self.k.sec = self.kern.guard(SET1)
-        self.fail()
+        self.failed_saves()
         for p in self.marks():
             os.unlink(p)                                       # root, con el gate parado (el conjunto sigue ocupado)
         out = self.restart()
@@ -368,11 +368,11 @@ class TheKernelRemembersTheEpisode(_Unsaved):
     def mark_then_more(self):
         kid = self.with_key()
         self.k.sec = self.kern.guard(SET1)
-        self.fail()
+        self.failed_saves()
         with open(self.run_mark(), "rb") as f:
             stale = f.read()
         self.k.auth.setdefault("sk_counters", {})[kid] = 50
-        self.fail()                                            # otra firma sin guardar: la marca y su huella, al día
+        self.failed_saves()                                            # otra firma sin guardar: la marca y su huella, al día
         return kid, stale
 
     def test_the_last_mark_is_believed(self):
@@ -394,7 +394,7 @@ class TheKernelRemembersTheEpisode(_Unsaved):
     def test_another_sets_episode_once_taken_into_account_is_marked_as_seen(self):
         self.with_key()
         self.k.sec = self.kern.guard(SET1)
-        self.fail()
+        self.failed_saves()
         for p in self.marks():
             os.unlink(p)
         self.restart()                                         # sin relevo: otro conjunto, y el de antes ocupado
@@ -409,7 +409,7 @@ class TheKernelRemembersTheEpisode(_Unsaved):
 
     def test_an_episode_before_the_set_goes_in_when_there_is_one(self):
         self.start()
-        self.fail()
+        self.failed_saves()
         self.assertEqual(bpflsm.open_episodes(), {})
         self.k.sec = self.kern.guard(SET1)
         self.k._sync_secrets()

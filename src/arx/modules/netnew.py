@@ -322,7 +322,8 @@ def _serves(uid: int, proc: str = "/proc") -> bool:
             continue
     try:
         names = _os.listdir(proc)
-        uptime = float(open(f"{proc}/uptime", newline="\n").read().split()[0])
+        with open(f"{proc}/uptime", newline="\n") as f:
+            uptime = float(f.read().split()[0])
         tick = _os.sysconf("SC_CLK_TCK")
     except (OSError, ValueError):
         return False

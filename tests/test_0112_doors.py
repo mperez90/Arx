@@ -150,6 +150,12 @@ class Box:
         if self.user == "root":
             for p in ("/root", "/root/.ssh", "/root/.ssh/authorized_keys", "/"):
                 self.stats.setdefault(p, (0o700 if p != "/" else 0o755, 0, 0))
+        else:                                    # el dueño y el grupo son los de la cuenta, sea cual sea el equipo
+            mine = self.passwd[1][1], self.gid
+            for p, mode in ((self.home, self.home_mode), (self.home + "/.ssh", self.ssh_mode),
+                            (self.home + "/.ssh/authorized_keys", self.key_mode)):
+                if self.stats.get(p, (0, *mine))[1:] == mine:
+                    self.stats[p] = (mode, *mine)
         return doors.Env(root=str(self.tmp), runner=self.runner, now=NOW, modules=self.modules,
                          passwd=self.passwd, groups=self.groups, stats=self.stats)
 

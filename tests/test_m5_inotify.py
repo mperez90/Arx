@@ -188,6 +188,7 @@ class RealInotify(unittest.TestCase):
 class Overflow(unittest.TestCase):
     def test_an_overflow_asks_for_a_sweep_and_a_rescan(self):
         w = events._Watcher(lambda r: None, {"inotify": False, "dpkg": False}, {})
+        self.addCleanup(w.stop)
         r, wr = os.pipe()
         os.write(wr, events._EVENT.pack(-1, events.IN_Q_OVERFLOW, 0, 0))
         w.fd = r
@@ -205,6 +206,7 @@ class DpkgHold(unittest.TestCase):
 
     def _w(self, last_dpkg):
         w = events._Watcher(lambda r: None, {"inotify": False, "dpkg": False}, {})
+        self.addCleanup(w.stop)
         w.last_dpkg = last_dpkg
         return w
 

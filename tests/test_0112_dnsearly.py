@@ -17,9 +17,10 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import accounts  # noqa: E402
 from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
-from arx.modules import dnsearly, dnstunnel, flowwatch, selfprotect, service  # noqa: E402
+from arx.modules import dnsearly, dnstunnel, flowwatch, gate, selfprotect, service  # noqa: E402
 from _stopped import units_stopped  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
@@ -486,9 +487,22 @@ class Protection(unittest.TestCase):
         unit = os.path.join(self.d, "arx-dnsearly.service")
         mine = os.path.join(self.d, "arx.service.d", "50-arx-protect.conf")
         dns = os.path.join(self.d, "arx-dnsearly.service.d", "50-arx-protect.conf")
+        # el barrido mira además el equipo (unidades, montajes, el gate): aquí solo cuentan los drop-ins
+        quiet = [mock.patch.object(selfprotect, name, lambda *a, **k: []) for name in (
+            "gate_restart_findings", "gate_health_findings", "relay_findings", "cg_mount_findings",
+            "cg_options_findings", "cg_tree_findings", "self_identity_findings", "unit_cuts", "keep_units")]
+        quiet += [mock.patch.object(selfprotect, "guardian_hold_sets", lambda st: None),
+                  mock.patch.object(accounts, "untaken_findings", lambda: []),
+                  mock.patch.object(selfprotect, "DROPIN_GATE",
+                                    os.path.join(self.d, "arx-gate.service.d", "50-arx-protect.conf")),
+                  mock.patch.object(gate, "UNIT_PATH", os.path.join(self.d, "arx-gate.service"))]
+        for p in quiet:
+            p.start()
+            self.addCleanup(p.stop)
         with mock.patch.object(selfprotect, "DROPIN", mine), mock.patch.object(selfprotect, "DROPIN_DNS", dns), \
                 mock.patch.object(selfprotect, "_daemon_reload", lambda: True), \
-                mock.patch.object(dnsearly, "UNIT_PATH", unit):
+                mock.patch.object(dnsearly, "UNIT_PATH", unit), \
+                mock.patch.dict(selfprotect._dropin_doubt, clear=True):
             self.assertTrue(selfprotect.write_dropin())
             self.assertFalse(os.path.exists(dns))                             # sin su unidad, no
             open(unit, "w").close()
