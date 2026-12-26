@@ -124,6 +124,7 @@ test_0112_nucleo_carga_root.EveryProgram.test_smb_probe  # corre en el trabajo r
 test_0112_nucleo_carga_root.EveryProgram.test_sysctl_guard  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_tree_brake  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_web_open  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.ThePinnedSet.test_it_keeps_the_name_it_was_given  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_uso_root.AProgramInMemoryAndOnItsDisk.test_the_gate_lets_run_what_was_checked  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_uso_root.AProgramInMemoryAndOnItsDisk.test_what_each_one_says  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_uso_root.TheNoticesOfAnExec.test_privwatch_knows_why_it_is_root  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
