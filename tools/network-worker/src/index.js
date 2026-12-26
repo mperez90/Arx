@@ -26,9 +26,9 @@ const VERDICTS = ["confirm", "insufficient", "veto", "recuse"];
 const ATTEST_B64 = /^[A-Za-z0-9+/]{4,11996}={0,2}$/;
 // Topes por prefijo y día (una red no da de alta un enjambre de llaves ni llena D1) y globales por día (vars)
 // 0.1.2 (02-H12, OWASP API4): también los votos, por prefijo y día; un voto exige además un latido previo del jurado
-const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30, votes: 100 };
-const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300, MAX_ANCHORS_DAY: 5000,
-  MAX_ANCHORS_DAY_EST: 5000, MAX_ANCHORS_DAY_FIRST: 5000 };
+const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30, votes: 100, lives: 200 };
+const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_NEW_LIVES_DAY: 5000, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300,
+  MAX_ANCHORS_DAY: 5000, MAX_ANCHORS_DAY_EST: 5000, MAX_ANCHORS_DAY_FIRST: 5000 };
 const TABLES = {
   nodes: "node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq",
   reports: "case_id, node, payload, sig, rx_at, asn, country, prefix_h, seq",
@@ -672,10 +672,10 @@ const ROUTES = {
   "/network/v1/alerts": { ctx: "arx-alerts-v1", fn: alerts },
   "/network/v1/revocations": { ctx: "arx-revocations-v1", fn: revocations, master: true },
 };
-// Altas de la llave de vida por día: por prefijo y en total
+// Altas de la llave de vida por día, por prefijo y en total: una red entera se actualiza el mismo día
 const lifeCaps = (env) => (a, now) => [
-  { scope: "prefix", key: `life:p:${a.prefix_h || "-"}:${dayOf(now)}`, cap: PER_PREFIX_DAY.nodes },
-  { scope: "global", key: `life:g:${dayOf(now)}`, cap: globalCap(env, "MAX_NEW_NODES_DAY") }];
+  { scope: "prefix", key: `life:p:${a.prefix_h || "-"}:${dayOf(now)}`, cap: PER_PREFIX_DAY.lives },
+  { scope: "global", key: `life:g:${dayOf(now)}`, cap: globalCap(env, "MAX_NEW_LIVES_DAY") }];
 const VACCINES = /^\/vaccines\/([a-z0-9-]+\.json)$/;
 
 // 0.1.2 · canarios, CONDICIÓN DE DESPLIEGUE (verificación de la revisión, W2): en el plan gratuito de Workers, la cuota

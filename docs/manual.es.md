@@ -3864,12 +3864,13 @@ incidentes. El Arx siguiente presenta ese anuncio.
 | Qué se ve desde fuera | Aviso |
 |---|---|
 | Parada anunciada, y el Arx siguiente continúa donde estaba el anterior | ninguno, se apunta |
-| No había red y contesta el mismo Arx | ninguno, se apunta |
+| No hubo red durante menos de lo que tarda en contar como silencio, y contesta el mismo Arx | ninguno, se apunta |
 | Se paró sin anunciarlo y el servidor volvió a arrancar (un corte de luz) | medio |
 | Pararon Arx sin anunciarlo y el servidor no se reinició | alto (medio si el núcleo se quedó sin memoria) |
 | El registro de incidentes o el estado de Arx va por detrás de lo ya visto, o tiene otra llave | crítico |
 | Dos copias del mismo servidor a la vez | alto |
-| Silencio | medio a los 15 minutos; alto a las 2 horas si contestan otros servidores tuyos de la misma red |
+| Silencio | medio a los 15 minutos del latido que no llegó (hasta 30 desde el último, con un latido cada 15 minutos); alto a las 2 horas de ese latido si contestan otros servidores tuyos de la misma red |
+| Se apagó `log.public_anchor` o se quitó Arx | medio, una vez: ya no se le sigue |
 
 Dile por dónde avisarte. Es un mensaje por suceso y otro cuando el servidor vuelve:
 
@@ -3884,8 +3885,9 @@ sudo arx witness life                                    # lo que el relevo vio 
 arx witness life <enlace>                                # lo mismo, desde cualquier otra máquina con Arx
 ```
 
-Tu URL se guarda cifrada en el relevo, que le envía un mensaje antes de guardarla; cuando cambia, se dice por la
-anterior. `arx setup` la pregunta, y `arx doctor` (`life`) dice si se oye al servidor y si hay canal. Al volver, Arx lee
+Tu URL y el nombre del servidor, que va en el mensaje, se guardan cifrados en el relevo, que envía un mensaje a la URL
+antes de guardarla; cuando cambia, se dice por la anterior. Un check de healthchecks recibe un ping con cada latido: está
+en marcha mientras lo esté el servidor. `arx setup` la pregunta, y `arx doctor` (`life`) dice si se oye al servidor y si hay canal. Al volver, Arx lee
 lo que se vio mientras tanto y lo apunta: «pararon Arx sin anunciarlo de 03:10 a 03:52». Tu propio testigo (sección 11.9)
 juzga con las mismas reglas, y los dos funcionan a la vez.
 

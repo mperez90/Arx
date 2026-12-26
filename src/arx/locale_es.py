@@ -16354,8 +16354,8 @@ ES = {
         'tu testigo sigue a este servidor; el relevo de la red está apagado',
     'the Arx network relay':
         'el relevo de la red de Arx',
-    '   If this server is stopped or cut off, it cannot tell you itself. The Arx network relay hears it every few minutes\n   (only hashes and a pseudonymous key: no address, name or content) and tells you if it goes silent.':
-        '   Si paran este servidor o lo dejan sin red, él no puede avisarte. El relevo de la red de Arx lo oye cada pocos minutos\n   (solo resúmenes y una llave seudónima: ni dirección, ni nombre, ni contenido) y te avisa si calla.',
+    "   If this server is stopped or cut off, it cannot tell you itself. The Arx network relay hears it every few minutes\n   (only hashes and a pseudonymous key: no address, name or content) and tells you if it goes silent.\n   If you say where, that address and this server's name are kept there too, encrypted, to write you the message.":
+        '   Si paran este servidor o lo dejan sin red, él no puede avisarte. El relevo de la red de Arx lo oye cada pocos minutos\n   (solo resúmenes y una llave seudónima: ni dirección, ni nombre, ni contenido) y te avisa si calla.\n   Si dices por dónde, esa dirección y el nombre de este servidor se guardan también allí, cifrados, para escribirte el mensaje.',
     '\nTo be told if this server goes silent, with Arx running:  sudo arx witness alerts {way}':
         '\nPara que te avisen si este servidor calla, con Arx en marcha:  sudo arx witness alerts {way}',
     '   ⚠ It must be an https URL. Set it later with:  sudo arx witness alerts':
@@ -16478,6 +16478,8 @@ ES = {
         'un reinicio para liberar memoria',
     'a restart of Arx':
         'un reinicio de Arx',
+    'its calls to the relay being turned off':
+        'apagar sus llamadas al relevo',
     'the window an account opened':
         'la ventana que abrió una cuenta',
     'self-protection turned off':

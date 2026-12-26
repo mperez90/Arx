@@ -24,9 +24,10 @@ avisa por el canal que el dueño le dio (`arx witness alerts`); al volver, el se
 """
 from __future__ import annotations
 
+import base64
 import hashlib
-import random
 import json
+import random
 import re
 import secrets
 import threading
@@ -168,7 +169,7 @@ def status(cfg: dict | None = None) -> dict:
 
 # ── el latido de vida (0.1.3) ────────────────────────────────────────────────
 # el próximo, en el reloj que no salta; de este proceso (el guardián)
-_pulse: dict = {"next": 0.0, "last": None, "hot": None, "fails": 0, "skew": 0}
+_pulse: dict = {"next": 0.0, "last": None, "hot": None, "fails": 0, "skew": 0, "off": False}   # off: ya se despidió
 _plock = threading.Lock()
 
 
@@ -182,15 +183,33 @@ def _hot_seq() -> int | None:
 
 
 def pulse_due(cfg: dict | None = None) -> bool:
-    if not settings(cfg if cfg is not None else config.load_config())["enabled"]:
-        return False
     now = _mono()
+    if not settings(cfg if cfg is not None else config.load_config())["enabled"]:
+        if _pulse["off"] or (_pulse["fails"] and now < _pulse["next"]):
+            return False
+        _pulse["off"] = not _to_say_off()       # el relevo lo esperaba: una llamada más, para decirle que es la última
+        return not _pulse["off"]
+    if _pulse["off"]:
+        _pulse.update(off=False, next=0.0)
     if now >= _pulse["next"]:
         return True
     if _pulse["last"] is None or _pulse["fails"] or now - _pulse["last"] < HOT_PULSE_S:
         return False
     hot = _hot_seq()
     return hot is not None and hot != _pulse["hot"]
+
+
+def _to_say_off() -> bool:
+    st = load().get("life")
+    return isinstance(st, dict) and bool(st.get("at")) and st.get("off") is not True
+
+
+def _said_off(sealed: dict) -> bool:
+    """¿Lleva la marca el motivo? El gate solo lo pone cuando la configuración que él tiene por buena ya lo dice."""
+    try:
+        return json.loads(base64.b64decode(sealed["payload"]))["life"]["away"]["why"] == "optout"
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def _life_body(s: dict, st: dict, node: str, leaving: str | None) -> dict:
@@ -218,6 +237,7 @@ def _heard(out: dict, node: str) -> list:
         if type(out.get("n")) is int:
             st["since"] = out["n"]
         st.pop("error", None)
+        st.pop("off", None)
         d["life"] = st
         _save(d)
     return [e for e in out.get("saw") or [] if isinstance(e, dict)][:32] if isinstance(out.get("saw"), list) else []
@@ -254,26 +274,35 @@ def pulse(cfg: dict | None = None, leaving: str | None = None, post=None, tell=N
     cfg = cfg if cfg is not None else config.load_config()
     s = settings(cfg)
     if not s["enabled"]:
-        return {"ok": False, "why": "disabled"}
+        if leaving or not _to_say_off():
+            return {"ok": False, "why": "disabled"}
+        leaving = "optout"
+    going = leaving not in (None, "optout")
     post = post or _post
-    if not _plock.acquire(timeout=LEAVE_LOCK_S if leaving else 0):
+    if not _plock.acquire(timeout=LEAVE_LOCK_S if going else 0):
         return {"ok": False, "why": "busy"}          # otro latido en curso, esperando a la red
     try:
         hot = _hot_seq()
-        status, out = 0, {}
+        status, out, known = 0, {}, False
         try:
             node = consensus.node_public()
             for _ in range(3):
-                status, out = post(f"{s['worker']}/life", _life_body(s, _life_state(node), node, leaving))
+                st = _life_state(node)
+                known = bool(st.get("nonce"))
+                body = _life_body(s, st, node, leaving)
+                if leaving == "optout" and not _said_off(body):
+                    status, out = 0, {"error": "the gate does not have it off yet"}
+                    break
+                status, out = post(f"{s['worker']}/life", body)
                 if status == 401 and type(out.get("server_time")) is int:
                     _pulse["skew"] = out["server_time"] - int(time.time())   # el reloj de aquí no es el suyo
                     continue
                 if not 200 <= status < 300:
                     break
                 saw = _heard(out, node)
-                if saw and not leaving:
+                if saw and not going:
                     (tell or life.tell)(saw, relay_name())
-                if type(out.get("last")) is int and not leaving:   # al irse no hay tiempo de decirlo: lo dice el siguiente
+                if type(out.get("last")) is int and not going:   # al irse no hay tiempo de decirlo: lo dice el siguiente
                     _ack(out["last"])
                 if out.get("again") is not True:
                     break
@@ -290,7 +319,17 @@ def pulse(cfg: dict | None = None, leaving: str | None = None, post=None, tell=N
         else:
             _pulse["fails"] += 1
             wait = min(PULSE_S, 30 * 2 ** min(_pulse["fails"], 6))
+        if status == 429:                   # no todos los servidores a la vez; un alta (su cupo es del día), cada vez
+            if not known:                   # más tarde. A quien ya conoce el relevo lo espera a su hora
+                wait = min(PULSE_MAX_S, PULSE_S * 2 ** min(_pulse["fails"], 5))
+            wait *= random.uniform(0.5, 1)
         _pulse["next"] = now + wait * random.uniform(0.97, 1.03)
+        if leaving == "optout" and (ok or status == 404):
+            _pulse["off"] = True
+            with config.locked("extanchor"):
+                d = load()
+                d["life"] = {**(d.get("life") or {}), "off": True}
+                _save(d)
         if not ok:
             with config.locked("extanchor"):
                 d = load()
@@ -307,13 +346,18 @@ def relay_name() -> str:
 
 
 def leave(why: str) -> None:
-    """El guardián se va: el último latido, con el motivo. Con su propio tope: no retrasa la salida."""
+    """El guardián se va: el motivo, primero al gate (o a su propio disco), y después el último latido. Con su propio
+    tope: no retrasa la salida."""
+    from arx.modules import gatesign, vitals
+    try:
+        gatesign.say_leaving(why)
+    except Exception as err:  # noqa: BLE001 - irse no espera a esto
+        vitals.swallowed("extanchor.leave", err)
     if _pulse["last"] is None:              # nunca llegó a hablar con el relevo: no hay a quién decírselo
         return
     try:
         pulse(leaving=why, post=lambda url, body: _post(url, body, LEAVE_TIMEOUT_S))
     except Exception as err:  # noqa: BLE001 - irse no espera a esto
-        from arx.modules import vitals
         vitals.swallowed("extanchor.leave", err)
 
 

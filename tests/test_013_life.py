@@ -38,6 +38,19 @@ def quiet_out(fn, *a, **kw):
     return r, out.getvalue()
 
 
+def groups(case, kills):
+    """Los grupos de memoria de Arx, de mentira: lo que cuenta el suyo y lo que cuenta el del mantenimiento."""
+    n = [kills, 0]
+
+    def read(path):
+        got = n[1] if "arx-maintenance.slice" in path else n[0]
+        return None if got is None else f"low 0\noom 9\noom_kill {got}\noom_group_kill 0\n"
+    p = mock.patch("arx.modules.vitals._cg_read", read)
+    p.start()
+    case.addCleanup(p.stop)
+    return n
+
+
 class Process:
     """El guardián sin gate: arranca, acaba en orden o de golpe, y puede volver con otro arranque del sistema."""
 
@@ -66,7 +79,7 @@ class Process:
         life.LEAVING[0] = None
         life.guard_here()
         witness.set_source("service")
-        extanchor._pulse.update(next=0.0, last=None, hot=None, fails=0, skew=0)
+        extanchor._pulse.update(next=0.0, last=None, hot=None, fails=0, skew=0, off=False)
 
     def copy(self) -> dict:
         s = config.state_dir()
@@ -186,15 +199,51 @@ class OnDisk(OwnDir):
         life.local().mark(self.ASK)
         self.assertEqual(life.read()["n"], 1)                     # en cuanto cabe, se guarda
 
-    def test_only_a_line_of_the_kernel_counts_as_out_of_memory(self):
-        f = config.state_dir() / "kmsg"
-        for line, want in (("6,1,1,-;Out of memory: Killed process 42 (python3)", True),
-                           ("4,1,1,-;Killed process 421 (python3)", False),
-                           ("14,1,1,-;Killed process 42 (python3)", False)):
-            f.write_text(line, encoding="utf-8", newline="\n")
-            reads = iter([line.encode(), b""])
-            with mock.patch.object(life.os, "read", lambda fd, n: next(reads)):
-                self.assertIs(life.killed_for_memory(42, str(f)), want, line)
+    def test_out_of_memory_is_what_the_group_of_arx_counts(self):
+        kills = groups(self, 2)
+        life.local()
+        self.start_arx()
+        self.assertFalse(life.local().oom)                        # las de antes no explican esta
+        kills[0] = 3
+        self.start_arx()
+        self.assertTrue(life.local().oom)
+        kills[0], kills[1] = 4, 1                                 # la del mantenimiento, con su propio tope
+        self.start_arx()
+        self.assertFalse(life.local().oom)
+        kills[0] = 5
+        life.local().mark(self.ASK)                               # la de un proceso auxiliar: ya contada
+        self.start_arx()
+        self.assertFalse(life.local().oom)
+        kills[0] = 6
+        self.boot(1)
+        self.start_arx()
+        self.assertFalse(life.local().oom)                        # otro arranque del sistema, otra cuenta
+        kills[0] = None
+        self.start_arx()
+        self.assertFalse(life.local().oom)
+
+    def test_out_of_memory_said_in_order_is_not_said_again(self):
+        kills = groups(self, 0)
+        life.local().farewell("memory")
+        kills[0] = 1
+        self.start_arx()
+        self.assertFalse(life.local().oom)
+
+    def test_taking_arx_away_is_not_a_stop_like_any_other(self):
+        run = config.state_dir()
+        marks = {"PLANNED_STOP": run / "planned", "UPGRADE_ACTIVE": run / "upgrade"}
+        for name, path in marks.items():
+            p = mock.patch.object(selfprotect, name, str(path))
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertEqual(life.say("off")["why"], "off")
+        marks["PLANNED_STOP"].write_text("", newline="\n")
+        self.assertEqual(life.say("off"), {"why": "remove", "until": None})
+        self.assertEqual(life.say("unlocked")["why"], "remove")
+        self.assertEqual(life.say("memory")["why"], "memory")
+        marks["UPGRADE_ACTIVE"].write_text("", newline="\n")
+        self.assertEqual(life.say("package")["why"], "package")
+        self.assertEqual(len(life.local().byes), 1)
 
 
 class Relay:
@@ -286,6 +335,73 @@ class ToTheRelay(OwnDir):
         self.assertEqual(extanchor.pulse(cfg)["why"], "disabled")
         self.assertEqual(self.relay.bodies, [])
 
+    OFF = {"log": {"public_anchor": False}}
+
+    def last_away(self):
+        return consensus.unseal(self.relay.bodies[-1], self.relay.bodies[-1]["node"])["life"].get("away")
+
+    def test_turned_off_says_once_that_it_was_the_last_call(self):
+        self.pulse()
+        self.after(60)
+        self.assertTrue(extanchor.pulse_due(self.OFF))
+        self.assertTrue(extanchor.pulse(self.OFF)["ok"])
+        self.assertEqual(self.last_away(), {"why": "optout", "until": 0})
+        self.assertIsNone(life.quiet(self.relay.rec, int(self.clock[0]) + 5 * 86400, 900, 0, True))
+        for _ in range(2):                                        # ni en el acto ni con el proceso siguiente
+            self.after(86400)
+            self.assertFalse(extanchor.pulse_due(self.OFF))
+            self.assertEqual(extanchor.pulse(self.OFF)["why"], "disabled")
+            self.start_arx()
+        self.assertEqual(life.local().byes, [])                   # no es la despedida del proceso
+        self.assertTrue(extanchor.pulse_due({}))                  # encendida otra vez, llama
+        self.pulse()
+        self.assertEqual(self.said, ["bye:info"])
+        self.assertTrue(extanchor.pulse_due(self.OFF))
+
+    def test_turned_off_without_network_is_said_when_there_is(self):
+        self.pulse()
+        self.relay.down = True
+        self.assertFalse(extanchor.pulse(self.OFF)["ok"])
+        self.assertFalse(extanchor.pulse_due(self.OFF))
+        self.relay.down = False
+        self.after(900)
+        self.assertTrue(extanchor.pulse_due(self.OFF))
+        self.assertTrue(extanchor.pulse(self.OFF)["ok"])
+        self.assertFalse(extanchor.pulse_due(self.OFF))
+
+    def test_turned_off_only_calls_with_the_reason_in_the_mark(self):
+        self.pulse()
+        n, was = len(self.relay.bodies), life.dress
+        with mock.patch.object(life, "dress", lambda o, why: was(o)):        # quien sella aún no lo tiene por apagado
+            self.assertFalse(extanchor.pulse(self.OFF)["ok"])
+        self.assertEqual(len(self.relay.bodies), n)
+        self.after(900)
+        self.assertTrue(extanchor.pulse(self.OFF)["ok"])
+
+    def test_turned_off_and_leaving_makes_no_call(self):
+        self.pulse()
+        n = len(self.relay.bodies)
+        self.assertEqual(extanchor.pulse(self.OFF, leaving="package")["why"], "disabled")
+        self.assertEqual(len(self.relay.bodies), n)
+
+    def test_a_full_relay_is_asked_later_and_later(self):
+        waits = []
+        for _ in range(8):
+            self.assertFalse(self.pulse(post=lambda u, b: (429, {"error": "limit"}))["ok"])
+            waits.append(extanchor._pulse["next"] - self.mono[0])
+            self.after(waits[-1])
+        self.assertGreaterEqual(min(waits), 0.48 * 1800)
+        self.assertGreater(min(waits[-3:]), 2.5 * 3600)
+        self.assertLessEqual(max(waits), 6.2 * 3600)
+        self.assertEqual(len(set(waits)), 8)                      # con azar: no todos los servidores a la vez
+
+    def test_a_server_the_relay_knows_is_not_put_off_for_hours(self):
+        self.pulse()
+        for _ in range(8):
+            self.assertFalse(self.pulse(post=lambda u, b: (429, {"error": "limit"}))["ok"])
+            self.assertLessEqual(extanchor._pulse["next"] - self.mono[0], 1.04 * 900)
+            self.after(900)
+
     def test_an_hour_without_network_is_the_same_life(self):
         self.pulse()
         self.relay.down = True
@@ -375,6 +491,37 @@ class ToTheRelay(OwnDir):
     def test_a_process_that_never_reached_the_relay_leaves_without_a_call(self):
         extanchor.leave("package")
         self.assertEqual(self.relay.bodies, [])
+        self.assertEqual([b["bye"]["why"] for b in life.local().byes], ["package"])   # lo cuenta el siguiente
+
+    def test_the_reason_is_said_with_a_beat_waiting_for_the_network(self):
+        self.pulse()
+        self.assertTrue(extanchor._plock.acquire(timeout=0))
+        try:
+            with mock.patch.object(extanchor, "LEAVE_LOCK_S", 0):
+                extanchor.leave("package")
+        finally:
+            extanchor._plock.release()
+        self.start_arx()
+        self.after(20)
+        self.pulse()
+        self.assertEqual(self.said, ["bye:info"])
+
+    def test_the_reason_is_said_here_before_calling_anyone(self):
+        self.pulse()
+        order = []
+        with mock.patch.object(gatesign, "say_leaving", lambda why: order.append(f"gate {why}")), \
+                mock.patch.object(extanchor, "_post", lambda *a, **k: order.append("network") or (0, {})):
+            extanchor.leave("package")
+        self.assertEqual(order[:2], ["gate package", "network"])
+        with mock.patch.object(gatesign, "say_leaving", side_effect=gatesign.Unavailable("silent")):
+            n = len(self.relay.bodies)
+            extanchor.leave("package")                            # sin respuesta del gate, la llamada sale igual
+        self.assertGreater(len(self.relay.bodies), n)
+
+    def test_a_mark_without_its_hour_is_not_one(self):
+        m = life.local().mark({"to": life.RELAY, "nonce": "", "since": -1})["life"]
+        self.assertIsNotNone(life.clean_mark(m, life.RELAY))
+        self.assertIsNone(life.clean_mark({**m, "at": "x"}, life.RELAY))
 
     def test_a_power_cut_is_medium_and_a_new_process_without_a_goodbye_high(self):
         self.pulse()
@@ -610,6 +757,102 @@ class TheGate(gs._Signed):
         self.grant("configure", "witness-alerts")
         r = self.node(o, gs.CLI)
         self.assertTrue(r["ok"], r)
+
+    def test_an_order_about_the_channel_may_carry_the_hour_of_the_relay(self):
+        self.pid = gs.CLI
+        self.grant("configure", "witness-alerts")
+        far = int(time.time()) + 40 * 86400
+        self.assertTrue(self.node({**self.obj("arx-alerts-v1", op="off"), "at": far}, gs.CLI)["ok"])
+        self.assertEqual(self.node({**self.obj("arx-alerts-v1", op="off"), "at": "x"}, gs.CLI)["why"], "at")
+
+    def leaving(self, why=None, only=False, pid=gs.GUARD):
+        ask = {**self.ASK, "to": "relay", **({"leaving": why} if why else {}), **({"only": True} if only else {})}
+        r = self.node(self.obj(ask=ask), pid)
+        self.assertTrue(r["ok"], r)
+        return ((r.get("add") or {}).get("life") or {}).get("away")
+
+    def exits(self, reason):
+        for p in (mock.patch.object(self.k, "_exit_reason", lambda: reason),
+                  mock.patch.object(self.k.signer, "_upgrade_stop", lambda k: reason == "package")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def marks(self, planned, upgrade):
+        """Las marcas de una parada prevista y de una actualización del paquete."""
+        for name, there in (("PLANNED_STOP", planned), ("UPGRADE_ACTIVE", upgrade)):
+            p = mock.patch.object(selfprotect, name, __file__ if there else __file__ + ".none")
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_reason_said_to_the_gate_stays_with_the_next_beats_of_that_guardian(self):
+        self.marks(False, False)
+        self.exits("package")
+        self.assertIsNone(self.leaving("package", only=True))     # solo se apunta: sin marca
+        me = self.k.signer.life()
+        self.assertEqual(me.k, {})
+        self.assertEqual(self.leaving()["why"], "package")        # un latido que estaba en camino
+        self.assertEqual(self.leaving()["why"], "package")
+        me.guard["id"] = self.k.signer._left["id"] = "0" * 16     # el que pide ahora ya es el siguiente
+        self.assertIsNone(self.leaving())
+        self.assertEqual((me.guard["x"], me.guard["why"]), (0, "package"))
+        self.assertIsNone(self.k.signer._left)
+
+    def test_a_reason_of_a_guardian_that_stays_expires(self):
+        self.marks(False, False)
+        self.exits("package")
+        self.leaving("package", only=True)
+        self.k.signer._left["at"] -= gatesign.LEFT_S + 1
+        self.assertIsNone(self.leaving())
+        self.k.signer.life().guard["id"] = "0" * 16
+        self.leaving()
+        self.assertEqual(self.k.signer.life().guard["x"], 1)
+
+    def test_the_guardian_tells_the_gate_through_its_socket(self):
+        self.marks(False, False)
+        self.exits("package")
+        self.pid = gs.GUARD
+        with mock.patch.object(consensus, "_gate_holds", lambda: True), \
+                mock.patch.object(consensus, "node_public", lambda: self.k.signer.pub(gatesign.NODE)), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: self.ask(req)):
+            self.assertTrue(gatesign.say_leaving("package"))
+        self.assertEqual(self.k.signer._left["why"], "package")
+
+    def test_taking_arx_away_is_its_own_reason(self):
+        s = self.k.signer
+        for reason, planned, upgrade, want in (("remove", False, False, "remove"), ("off", True, False, "remove"),
+                                               ("off", False, False, "off"), ("package", True, True, "package"),
+                                               ("remove", True, True, None)):
+            with self.subTest(reason=reason, planned=planned, upgrade=upgrade):
+                self.marks(planned, upgrade)
+                self.exits(reason)
+                with mock.patch.object(s, "_free", lambda k: planned), mock.patch.object(s, "removed", lambda: None), \
+                        mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": reason != "off"}):
+                    got = [(s._leaving_why(said) or (None,))[0] for said in ("package", "off")]
+                self.assertEqual(next((g for g in got if g), None), want)
+        self.marks(False, False)
+        self.exits("remove")
+        me = s.life()
+        s._farewell()
+        self.assertEqual([(b["bye"]["why"], b["bye"]["until"]) for b in me.byes], [("remove", 0)])
+
+    def test_the_end_of_the_calls_is_what_the_configuration_of_the_gate_says(self):
+        self.k.cfg = {**(self.k.cfg or {}), "log": {"public_anchor": True}}
+        self.assertIsNone(self.leaving("optout"))
+        self.k.cfg = {**self.k.cfg, "log": {"public_anchor": False}}
+        self.assertEqual(self.leaving("optout"), {"why": "optout", "until": 0})
+        self.assertIsNone(self.k.signer._left)                    # el guardián sigue
+
+    def test_a_guardian_out_of_memory_is_said_as_such(self):
+        kills = groups(self, 1)
+        self.leaving()
+        me = self.k.signer.life()
+        kills[0] = 2
+        me.guard["id"] = "0" * 16
+        self.leaving()
+        self.assertEqual((me.guard["x"], me.guard["oom"]), (1, True))
+        me.guard["id"] = "1" * 16                                 # otro después, sin más muertes por memoria
+        self.leaving()
+        self.assertEqual((me.guard["x"], me.guard["oom"]), (2, False))
 
     def test_another_guardian_that_nobody_announced_is_counted(self):
         me = self.k.signer.life()

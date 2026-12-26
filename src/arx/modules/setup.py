@@ -375,7 +375,9 @@ def _ask_life(cfg: dict) -> str:
     if not extanchor.settings(cfg)["enabled"]:
         return ""
     print(tr("   If this server is stopped or cut off, it cannot tell you itself. The Arx network relay hears it every few "
-             "minutes\n   (only hashes and a pseudonymous key: no address, name or content) and tells you if it goes silent."))
+             "minutes\n   (only hashes and a pseudonymous key: no address, name or content) and tells you if it goes silent.\n"
+             "   If you say where, that address and this server's name are kept there too, encrypted, to write you the "
+             "message."))
     got = extanchor.offers() or {}
     way = _ask(tr("   Where should it tell you? (an https URL: webhook, ntfy, healthchecks; or telegram; empty = later)")
                if got.get("telegram") else

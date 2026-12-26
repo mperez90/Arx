@@ -16,13 +16,16 @@ export const QUIET_S = 15 * 60;
 export const QUIET_HIGH_S = 2 * 3600;
 const TWIN_AGAIN_S = 86400;
 const DAY = 86400;
-const WHYS = ["reboot", "package", "memory", "restart", "poweroff", "off", "remove", "stop", "window"];
+const WHYS = ["reboot", "package", "memory", "restart", "poweroff", "off", "remove", "stop", "window",
+  "optout"];
 
 export const EVERY_S = 900;              // cada cuánto llama un servidor
 const LIFE_REQS_DAY = 60000;             // de las 100 000 peticiones diarias del plan gratuito, las de esto
 const GAP_S = 15 * 60;                   // entre dos pasadas del cron: más, y es el relevo el que faltó
 const MASS_MIN = 5;                      // callan a la vez más de la mitad (y son al menos estos): es el relevo
 const MASS_AGAIN_S = 7200;
+const DEAF_MIN = 3;                      // tantos que tocaba oír, de dos redes o más, y ninguno: es el relevo el que no oye
+const DEAF_LATE_S = 300;                 // lo que puede retrasarse un contacto sin que cuente
 const SWEEP_MAX = 8;                     // servidores por pasada: hasta 4 consultas cada uno, y 50 por invocación
 const ALERTS_DAY = 12;                   // avisos por servidor y día
 const KEEP_S = 90 * DAY;
@@ -41,7 +44,8 @@ const byeOk = (b) => isObj(b) && b.v === BYE && hx(b.pub, 64) && int(b.n) && isO
   int(b.until) && int(b.at) && logOk(b.log);
 
 function markOk(m, to) {
-  if (!isObj(m) || m.v !== MARK || m.to !== to || !hx(m.pub, 64) || !int(m.n) || !int(m.k) || !hx(m.boot, 32) ||
+  if (!isObj(m) || m.v !== MARK || m.to !== to || !hx(m.pub, 64) || !int(m.n) || !int(m.k) || !int(m.at) ||
+      !hx(m.boot, 32) ||
       !logOk(m.log) || !isObj(m.st) || typeof m.nonce !== "string" || !Array.isArray(m.byes) ||
       m.byes.length > BYES_MAX + 1) return false;
   if ((m.st.nv ?? null) !== null && !int(m.st.nv)) return false;
@@ -123,6 +127,7 @@ export function judge(old, m, now, nonce) {
     } else if (m.n <= rec.n) {
       say("back", log.id === rec.id && log.seq > rec.seq ? "high" : "crit");
     } else if (bye) say("bye", "info", { why: bye.why });
+    else if (rec.away?.why === "optout") say("bye", "info", { why: "optout" });
     else if (boot) say("cut", "med");
     else if (m.oom) say("oom", "med", { who: "gate" });
     else say("killed", "high", { who: "gate" });
@@ -145,11 +150,14 @@ export function judge(old, m, now, nonce) {
   return [take(rec, m, now, next, pair), ev, "ok"];
 }
 
+// El plazo que dice un servidor va con su reloj: se guarda lo que le quedaba, contado desde ahora. 0: sin plazo
+const mine = (left, m, now) => left && { ...left, until: left.until ? now + Math.max(0, left.until - m.at) : 0 };
+
 function take(rec, m, now, nonce, pair) {
   return { ...rec, pub: m.pub, n: m.n, k: m.k, ks: [...rec.ks, pair].slice(-KS_MAX), boot: m.boot, id: m.log.id,
     seq: m.log.seq, head: m.log.head, nv: m.st.nv ?? rec.nv ?? null, gx: m.g?.x ?? 0, seen: now, quiet: 0, nonce,
-    prev: rec.prev, old: rec.old, twin: rec.twin, bye: m.byes.find((b) => b.pub === m.pub) ?? null,
-    away: m.away ?? null };
+    prev: rec.prev, old: rec.old, twin: rec.twin, bye: mine(m.byes.find((b) => b.pub === m.pub) ?? null, m, now),
+    away: mine(m.away ?? null, m, now) };
 }
 
 export function deadline(rec, every, up) {
@@ -180,10 +188,11 @@ export function note(rec, evs) {
 const WHY = {
   en: { reboot: "a reboot", poweroff: "a shutdown", package: "an update of Arx", memory: "a restart to free memory",
     restart: "a restart of Arx", window: "the window an account opened", off: "self-protection turned off",
-    remove: "Arx being removed", stop: "a stop of Arx" },
+    remove: "Arx being removed", stop: "a stop of Arx", optout: "its calls to the relay being turned off" },
   es: { reboot: "un reinicio", poweroff: "un apagado", package: "una actualización de Arx",
     memory: "un reinicio para liberar memoria", restart: "un reinicio de Arx", window: "la ventana que abrió una cuenta",
-    off: "apagar la autoprotección", remove: "quitar Arx", stop: "una parada de Arx" },
+    off: "apagar la autoprotección", remove: "quitar Arx", stop: "una parada de Arx",
+    optout: "apagar sus llamadas al relevo" },
 };
 const clock = (t) => `${new Date(t * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 const SAY = {
@@ -302,7 +311,9 @@ const once = async (url, init) => {
   return r.status >= 200 && r.status < 300;
 };
 
-// Un mensaje por el canal. `ok`: es una recuperación (healthchecks la necesita para cerrar el aviso)
+// Un mensaje por el canal. `ok`: es una recuperación. healthchecks tiene dos estados: caído solo queda el que calla (o el
+// que cambió de llave); lo demás lo cuenta un servidor que contesta, así que se dice y se vuelve a dejar en marcha
+const DOWN = ["quiet", "otherkey", "moved", "optout", "remove"];
 export async function deliver(env, ch, msg, ok) {
   try {
     if (ch.type === "telegram") {
@@ -317,8 +328,11 @@ export async function deliver(env, ch, msg, ok) {
     }
     if (ch.type === "healthchecks") {
       const u = new URL(ch.to);
-      if (!ok) u.pathname = `${u.pathname.replace(/\/+$/, "")}/fail`;
-      return await once(u.href, { method: "POST", body: msg.text });
+      if (ok) return await once(u.href, { method: "POST", body: msg.text });
+      const up = u.href;
+      u.pathname = `${u.pathname.replace(/\/+$/, "")}/fail`;
+      return await once(u.href, { method: "POST", body: msg.text }) &&
+        (DOWN.includes(msg.t) || await once(up, { method: "POST", body: "" }));
     }
     return await once(ch.to, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ text: msg.text, content: msg.text, title: msg.title, sev: msg.sev, event: msg.t }) });
@@ -339,9 +353,10 @@ function outbox(env, now, node, rec, evs) {
     rec.day = day;
     rec.sent = 0;
   }
-  // la recuperación de un aviso ya enviado siempre sale
-  const send = list.filter((e) => e.was || rec.sent < ALERTS_DAY);
+  // la recuperación de un silencio que se dijo siempre sale; la de uno que no se dijo, nunca
+  const send = list.filter((e) => (e.was && rec.told) || (e.sev !== "info" && rec.sent < ALERTS_DAY));
   rec.sent += send.length;
+  if (send.some((e) => e.t === "quiet")) rec.told = 1;
   return send.length ? () => sendAll(env, now, node, send) : null;
 }
 
@@ -351,12 +366,34 @@ async function sendAll(env, now, node, evs) {
   if (!ch) return;
   for (const e of evs) {
     const msg = { ...words(e, ch.lang, nameOf(ch, node)), sev: e.sev, t: e.t };
-    if (!(await deliver(env, ch, msg, e.sev === "info"))) {
-      await env.DB.prepare("INSERT INTO life_out (node, body, tries, at) VALUES (?1, ?2, 1, ?3)")
-        .bind(node, await shut(env, node, { msg, ok: e.sev === "info" }), now).run();
-    }
+    if (!(await deliver(env, ch, msg, e.sev === "info"))) await keep(env, now, node, msg, e.sev === "info");
   }
 }
+
+// Lo que no salió, para la pasada siguiente. El silencio de un servidor que ya ha vuelto no se guarda
+async function keep(env, now, node, msg, ok) {
+  await env.DB.prepare("INSERT INTO life_out (node, kind, body, tries, at) SELECT ?1, ?2, ?3, 1, ?4 WHERE " +
+    "?2 != 'quiet' OR EXISTS (SELECT 1 FROM life WHERE node = ?1 AND quiet > 0)")
+    .bind(node, msg.t, await shut(env, node, { msg, ok }), now).run();
+}
+
+// Lo que se le dice al canal en cada contacto sin nada que contar (healthchecks: sigue en marcha)
+async function ping(env, node) {
+  const row = await env.DB.prepare("SELECT box FROM life_alerts WHERE node = ?1").bind(node).first();
+  const ch = row && await open(env, node, row.box);
+  if (ch?.type === "healthchecks") await once(ch.to, { method: "POST", body: "" });
+}
+
+// El servidor dejará de llamar para siempre (se apagó la opción, o se quita Arx): no se le espera, y se dice una vez
+const ends = (rec) => [rec.away?.why, rec.bye?.why].find((w) => w === "optout" || w === "remove");
+async function goodbye(env, now, node, why) {
+  const row = await env.DB.prepare("SELECT box FROM life_alerts WHERE node = ?1").bind(node).first();
+  const ch = row && await open(env, node, row.box);
+  const msg = ch && plain(ch, node, why, "med");
+  if (ch && !(await deliver(env, ch, msg, false))) await keep(env, now, node, msg, false);
+}
+
+const both = (a, b) => (a ? async () => { await a(); await b(); } : b);
 
 const later = async (ctx, job) => {
   if (!job) return;
@@ -383,7 +420,7 @@ export async function life({ env, now, e, a, cx, json, bad, caps }) {
   if (!HEX64.test(o.read || "") || !int(o.ack ?? 0)) throw bad("payload");
   const m = await openMark(o.life, o.lsig, RELAY);
   if (!m) throw bad("life");
-  const [row, run] = [await env.DB.prepare("SELECT rec, tok, owner, read_h FROM life WHERE node = ?1").bind(e.node).first(),
+  const [row, run] = [await env.DB.prepare("SELECT rec, tok, owner, quiet, ping FROM life WHERE node = ?1").bind(e.node).first(),
     await runRow(env)];
   const answer = (rec, more = {}) => json(200, { ok: true, nonce: rec.nonce, n: rec.n, every: run.every, server_time: now,
     saw: (rec.ev ?? []).filter((x) => x.i > (o.ack ?? 0) && x.t !== "first"), last: rec.evn ?? 0,
@@ -417,13 +454,24 @@ export async function life({ env, now, e, a, cx, json, bad, caps }) {
     return answer(rec);
   }
   note(rec, evs);
-  if (row.owner) job = outbox(env, now, e.node, rec, evs);
+  if (row.owner) {
+    job = outbox(env, now, e.node, rec, evs);
+    const why = ends(rec);
+    if (why && why !== ends(JSON.parse(row.rec))) {
+      job = both(job, () => goodbye(env, now, e.node, why));
+    } else if (!job && row.ping && configured(env)) job = () => ping(env, e.node);
+  }
+  if (!rec.quiet) delete rec.told;
   const r = await env.DB.prepare("UPDATE life SET read_h = ?2, prefix_h = ?3, seen = ?4, quiet = ?5, due = ?6, rec = ?7, " +
     "tok = tok + 1 WHERE node = ?1 AND tok = ?8").bind(e.node, o.read, a.prefix_h, rec.seen, rec.quiet,
     dueOf(rec, run.every, run.up), JSON.stringify(rec), row.tok).run();
   if (!r.meta.changes) {                   // otro contacto a la vez: que lo repita con el reto que quedó
     const cur = await env.DB.prepare("SELECT rec FROM life WHERE node = ?1").bind(e.node).first();
     return answer(cur ? JSON.parse(cur.rec) : rec, { again: true });
+  }
+  // ha vuelto: el aviso de su silencio que aún no había salido ya no hace falta
+  if (row.quiet && !rec.quiet) {
+    await env.DB.prepare("DELETE FROM life_out WHERE node = ?1 AND kind = 'quiet'").bind(e.node).run();
   }
   await later(cx, job);
   return answer(rec, { again: how === "again" });
@@ -455,9 +503,17 @@ export async function view(request, env, now, json, bad) {
 // ── POST /network/v1/alerts: a quién se avisa ────────────────────────────────
 const T = {
   en: { test: (n) => `${n}: this is where Arx will tell you if this server goes silent or comes back changed.`,
-    moved: (n) => `${n}: its alerts no longer come here. If you did not change it, look at the server.` },
+    moved: (n) => `${n}: its alerts no longer come here. If you did not change it, look at the server.`,
+    optout: (n) => `${n}: its calls to the relay were turned off (log.public_anchor), so no alerts about it will come. If ` +
+      "you did not do it, look at the server.",
+    remove: (n) => `${n}: Arx is being removed from it, so no alerts about it will come. If you did not do it, look at ` +
+      "the server." },
   es: { test: (n) => `${n}: por aquí te avisará Arx si este servidor calla o vuelve cambiado.`,
-    moved: (n) => `${n}: sus avisos ya no llegan aquí. Si no lo cambiaste tú, mira el servidor.` },
+    moved: (n) => `${n}: sus avisos ya no llegan aquí. Si no lo cambiaste tú, mira el servidor.`,
+    optout: (n) => `${n}: se apagaron sus llamadas al relevo (log.public_anchor), así que no llegarán avisos suyos. Si no ` +
+      "fuiste tú, mira el servidor.",
+    remove: (n) => `${n}: se está quitando Arx de él, así que no llegarán avisos suyos. Si no fuiste tú, mira el ` +
+      "servidor." },
 };
 const plain = (ch, node, what, sev = "info") => ({ title: `Arx · ${nameOf(ch, node)}`,
   text: (T[ch.lang] ?? T.en)[what](nameOf(ch, node)), sev, t: what });
@@ -468,9 +524,10 @@ async function replaceChannel(env, now, node, ch, cx) {
   await env.DB.batch(ch ? [
     env.DB.prepare("INSERT INTO life_alerts (node, owner, box, at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(node) DO UPDATE " +
       "SET owner = excluded.owner, box = excluded.box, at = excluded.at").bind(node, owner, await shut(env, node, ch), now),
-    env.DB.prepare("UPDATE life SET owner = ?2 WHERE node = ?1").bind(node, owner),
+    env.DB.prepare("UPDATE life SET owner = ?2, ping = ?3 WHERE node = ?1").bind(node, owner,
+      ch.type === "healthchecks" ? 1 : 0),
   ] : [env.DB.prepare("DELETE FROM life_alerts WHERE node = ?1").bind(node),
-    env.DB.prepare("UPDATE life SET owner = NULL WHERE node = ?1").bind(node)]);
+    env.DB.prepare("UPDATE life SET owner = NULL, ping = 0 WHERE node = ?1").bind(node)]);
   if (old && old.owner !== owner) {
     const was = await open(env, node, old.box);
     if (was) await later(cx, () => deliver(env, was, plain(was, node, "moved", "med"), false));
@@ -548,16 +605,30 @@ export async function telegramHook(request, env, now, cx, json) {
 }
 
 // ── cron de cada 5 minutos ───────────────────────────────────────────────────
+// ¿Tocaba oír a varios servidores, de más de una red, desde el último contacto, y no llamó ninguno? Solo se mira si hace
+// rato que no llama nadie: con muchos servidores, nunca
+async function deaf(env, now, heard) {
+  if (!heard || now - heard <= DEAF_LATE_S) return false;
+  const m = await env.DB.prepare("SELECT COUNT(*) AS n, COUNT(DISTINCT prefix_h) AS nets FROM life WHERE quiet = 0 AND " +
+    "due > ?1 AND due <= ?2").bind(heard + QUIET_S, now + QUIET_S - DEAF_LATE_S).first();
+  return m.n >= DEAF_MIN && m.nets > 1;
+}
+
 export async function sweep(env, now) {
   const run = await runRow(env);
   let { up, mass } = run;
-  const c = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(quiet = 0 AND due > 0), 0) AS live, " +
-    "COALESCE(SUM(quiet = 0 AND due > 0 AND due <= ?1), 0) AS late FROM life WHERE seen > ?1 - 86400").bind(now).first();
+  // una sola lectura de la tabla: cuántos llaman, a cuántos se espera, cuántos pasaron su plazo (y de cuántas redes)
+  const c = await env.DB.prepare("SELECT MAX(seen) AS heard, COALESCE(SUM(seen > ?1 - 86400), 0) AS n, " +
+    "COALESCE(SUM(quiet = 0 AND due > 0), 0) AS live, COALESCE(SUM(due > 0 AND due <= ?1), 0) AS look, " +
+    "COALESCE(SUM(quiet = 0 AND due > 0 AND due <= ?1), 0) AS late, COUNT(DISTINCT CASE WHEN quiet = 0 AND due > 0 " +
+    "AND due <= ?1 THEN prefix_h END) AS late_nets FROM life").bind(now).first() ?? {};
   const cap = Number(env.LIFE_REQS_DAY) > 0 ? Number(env.LIFE_REQS_DAY) : LIFE_REQS_DAY;
-  const every = Math.max(EVERY_S, Math.ceil((c.n * DAY) / cap));
-  // un hueco entre pasadas, o media red callada de golpe: el que faltó es el relevo, y se vuelve a contar desde ahora
-  const gap = !run.last || now - run.last > GAP_S;
-  const all = c.late >= MASS_MIN && c.late * 2 > c.live && now - mass > MASS_AGAIN_S;
+  const every = Math.max(EVERY_S, Math.ceil(((c.n ?? 0) * DAY) / cap));
+  // un hueco entre pasadas, ningún contacto de los que tocaban, o media red callada de golpe: el que faltó es el relevo,
+  // y se vuelve a contar desde ahora
+  const gap = !run.last || now - run.last > GAP_S || await deaf(env, now, c.heard);
+  const all = c.late >= MASS_MIN && c.late_nets > 1 && c.late * 2 > c.live &&
+    (now - mass > MASS_AGAIN_S || c.heard <= mass);
   if (gap || all) {
     up = now;
     if (all) mass = now;
@@ -568,7 +639,7 @@ export async function sweep(env, now) {
     ...(gap || all ? [env.DB.prepare("UPDATE life SET due = ?1 WHERE due > 0 AND due < ?1").bind(now + every + QUIET_S)]
       : []),
   ]);
-  if (!(gap || all) && c.n) await quietOnes(env, now, every, up);
+  if (!(gap || all) && c.look) await quietOnes(env, now, every, up);
   await retry(env, now);
 }
 
@@ -594,7 +665,7 @@ async function quietOnes(env, now, every, up) {
 }
 
 async function retry(env, now) {
-  const rows = (await env.DB.prepare("SELECT id, node, body, tries FROM life_out ORDER BY id LIMIT 3").all()).results ?? [];
+  const rows = (await env.DB.prepare("SELECT id, node, body, tries FROM life_out ORDER BY tries, id LIMIT 3").all()).results ?? [];
   for (const row of rows) {
     const ch = await env.DB.prepare("SELECT box FROM life_alerts WHERE node = ?1").bind(row.node).first();
     const [to, what] = [ch && await open(env, row.node, ch.box), await open(env, row.node, row.body)];

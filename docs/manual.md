@@ -3813,12 +3813,13 @@ announcement.
 | What is seen from outside | Alert |
 |---|---|
 | Announced stop, and the next Arx goes on from where the last one was | none, it is noted |
-| The network was down and the same Arx answers | none, it is noted |
+| The network was down for less than it takes to call a silence, and the same Arx answers | none, it is noted |
 | It stopped with no notice and the server started again (a power cut) | medium |
 | Arx was stopped with no notice and the server did not restart | high (medium if the kernel ran out of memory) |
 | The incident log or the state of Arx is behind what was already seen, or it has another key | critical |
 | Two copies of the same server at once | high |
-| Silence | medium after 15 minutes; high after 2 hours if other servers of yours on the same network answer |
+| Silence | medium 15 minutes after the beat that did not come (up to 30 after the last one, with a beat every 15 minutes); high 2 hours after it if other servers of yours on the same network answer |
+| `log.public_anchor` was turned off, or Arx was removed | medium, once: it is no longer followed |
 
 Tell it where to alert you. It is one message per event and another when the server is back:
 
@@ -3833,8 +3834,9 @@ sudo arx witness life                                    # what the relay saw of
 arx witness life <link>                                  # the same, from any other machine with Arx
 ```
 
-Your URL is kept encrypted at the relay, which sends a message to it before keeping it; when it changes, the previous
-one is told. `arx setup` asks for it, and `arx doctor` (`life`) says whether the server is being heard and there is a
+Your URL and the name of the server, which the message carries, are kept encrypted at the relay, which sends a message
+to the URL before keeping it; when it changes, the previous
+one is told. A healthchecks check gets a ping with every beat, so it is up while the server is. `arx setup` asks for it, and `arx doctor` (`life`) says whether the server is being heard and there is a
 channel. When Arx is back it reads what was seen meanwhile and records it: "Arx was stopped without notice from 03:10
 to 03:52". Your own witness (section 11.9) judges with the same rules, and both work at once.
 

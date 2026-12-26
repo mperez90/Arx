@@ -97,21 +97,27 @@ version of its state, and the answer to the last `nonce`. Announced stops (`bye`
 in `src/life.js` compares the mark with what it remembers and says what happened; it is the same function as
 `arx.modules.life.judge`, and both are tested with `tests/fixtures/life-vectors.json` (made by `tests/life_vectors.py`).
 
-Every 5 minutes a cron looks for servers past their time (`sweep`): medium after 15 minutes of silence, high after 2
-hours if others of the same owner, on the same network prefix, answer. The relay remembers when it ran itself
-(`life_run`): time it was not running never counts as a server's silence, and when most of them go quiet in the same
-pass nobody is told in that pass. One message per event, another on recovery, at most 12 a day per server; one that did
-not go out is tried again.
+Every 5 minutes a cron looks for servers past their time (`sweep`): medium 15 minutes after the contact that did not
+come, high 2 hours after it if others of the same owner, on the same network prefix, answer. The relay remembers when it
+ran itself (`life_run`): time it was not running never counts as a server's silence. Neither does time in which it heard
+nobody: when three or more servers of two or more prefixes were due and none called, or most of them go quiet in the
+same pass, the time of all of them starts again. One message per event, another on recovery, at most 12 a day per server;
+one that did not go out is tried again, the least tried first, and a silence that is over is dropped. The deadline a
+server announces is kept as time left, so its clock does not matter. A server that turns its calls off (`optout`) or is
+removed (`remove`) is told once and no longer waited for.
 
 The owner's channel is a URL (`webhook`, `ntfy`, `healthchecks`; https only, checked before each use and never
 followed through a redirect) or a chat with the service's Telegram bot, joined with a link that works once. It is
-stored with AES-GCM under `ALERT_KEY`, tested before it is kept, and a change is told through the previous one.
+stored with AES-GCM under `ALERT_KEY`, tested before it is kept, and a change is told through the previous one. A
+`healthchecks` URL gets a ping with every contact, and `/fail` with a silence or an alert.
 
 **What it costs** (Workers Free: 100,000 requests, 100,000 D1 rows written and 5 million read a day). The relay asks for
 `every = max(900, ceil(servers * 86400 / LIFE_REQS_DAY))` seconds, so contacts stay within `LIFE_REQS_DAY` (60,000) with
 any number of servers. With 1000 servers: one contact every 24 min, 60,000 requests; with the heartbeats (8,000), the
 panels (24,000) and the cron (288), about 92,000 requests a day. Each contact writes one row (about 60,000 a day; the
-index does not change). The cron reads at most 576,000 rows a day, and a pass uses fewer than 50 queries.
+index does not change). A cron pass reads the table once (288,000 rows a day) and uses fewer than 50 queries. With 5000
+servers: one contact every 2 hours, the same 60,000 requests and rows written, 1.5 million rows read; their heartbeats and
+panels already need the paid plan.
 
 ## Quotas
 
@@ -122,7 +128,7 @@ Keys cost nothing to make, so per-key limits alone do not stop a flood. On top o
 - per prefix and day: 20 new nodes, 40 reports, 30 samples, 100 votes (0.1.2; migration `0002_votes_prefix.sql`
   adds the column and its index);
 - for the whole network and day (`vars`): `MAX_NEW_NODES_DAY` (500), `MAX_REPORTS_DAY` (2000), `MAX_SAMPLES_DAY`
-  (300). A missing or invalid value means the default, never "no limit".
+  (300); for the life key, 200 new servers per prefix and `MAX_NEW_LIVES_DAY` (5000). A missing or invalid value means the default, never "no limit".
 
 A full limit answers `429 {"error": "quota", "scope": "node" | "juror" | "prefix" | "global" | "case"}`. Each limit is checked
 in the same statement as the write, and every count has its index. A node that already exists keeps sending
@@ -174,8 +180,8 @@ wrangler deploy
 ```
 
 From 0.1.2 to 0.1.3 the migration is `0006_life.sql`, with the `ALERT_KEY` secret and the second cron
-(`*/5 * * * *`). Until it is applied `/network/v1/life` fails, Arx keeps retrying with a growing wait, and everything else
-works the same.
+(`*/5 * * * *`). Deploy the relay before publishing the version: a server that finds no `/network/v1/life` asks again
+only every 6 hours, and until then nobody follows it. Everything else works the same meanwhile.
 
 For the canary echoes (0.1.2) the migration is `0005_canaries.sql` (`0003` and `0004` are the anchors and genesis
 ones), plus the new routes, `CANARY_ZONES`, `CANARY_POW_BITS`, `CANARY_TICKET_JWK` and `CANARY_ISOLATION` (see

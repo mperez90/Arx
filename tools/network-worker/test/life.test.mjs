@@ -73,11 +73,13 @@ class Box {
     this.byes.push({ bye, sig: await sign(this.live, bye) });
   }
 
-  async body(now) {
+  // `off`: lo que adelanta su reloj; `away`: se va, con el motivo en la propia marca
+  async body(real) {
+    const now = real + (this.off ?? 0);
     const life = { v: "arx-mark-v1", pub: this.live.pub, n: this.n, k: ++this.k, to: "relay", nonce: this.nonce,
       boot: this.boot, started: now, ver: "0.1.3", at: now, log: this.log(), st: { nv: this.nv, sum: null }, oom: false,
-      g: null, byes: this.byes };
-    return { ctx: "arx-life-v1", net: "lab", node: this.node.pub, at: now, ack: this.ack, read: sha(this.read), life,
+      g: null, byes: this.byes, ...(this.away ? { away: this.away } : {}) };
+    return { ctx: "arx-life-v1", net: "lab", node: this.node.pub, at: real, ack: this.ack, read: sha(this.read), life,
       lsig: await sign(this.live, life) };
   }
 
@@ -241,7 +243,7 @@ test("callan casi todos a la vez: no se avisa a nadie en esa pasada", async () =
   await tick(env, NOW - 300);
   for (let i = 0; i < 6; i++) {
     all.push(await box(`m${i}`));
-    await all[i].beat(env, NOW);
+    await all[i].beat(env, NOW, { ip: `203.${i}.7.7` });
     await setUrl(env, all[i], NOW, `https://hooks.example.org/m${i}`);
   }
   out = [];
@@ -250,6 +252,170 @@ test("callan casi todos a la vez: no se avisa a nadie en esa pasada", async () =
   for (const b of all) await b.beat(env, now);
   assert.equal(out.length, 0);
 });
+
+// `n` servidores con canal, cada uno en su red (o todos en la misma), que llamaron una vez
+async function fleet(env, n, ip) {
+  const all = [];
+  for (let i = 0; i < n; i++) {
+    all.push(await box(`f${i}`));
+    await all[i].beat(env, NOW + i, { ip: ip(i) });
+    await setUrl(env, all[i], NOW + i, `https://hooks.example.org/f${i}`);
+  }
+  out = [];
+  return all;
+}
+
+test("el relevo deja de recibir y su cron sigue: nadie calla, dure lo que dure", async () => {
+  net();
+  const env = env1();
+  await tick(env, NOW - 300);
+  const all = await fleet(env, 30, (i) => `203.${i}.7.7`);
+  const now = await run(env, NOW + 300, 9 * 3600);
+  assert.equal(out.length, 0);
+  assert.equal(env.DB.db.prepare("SELECT COUNT(*) AS n FROM life WHERE quiet > 0").get().n, 0);
+  for (const b of all) await b.beat(env, now, { ip: "203.0.7.7" });
+  assert.equal(out.length, 0);
+  // y con el relevo ya en marcha, el que calla de verdad se dice
+  await run(env, now + 300, 3600, all.slice(1));
+  assert.deepEqual(out.map((o) => JSON.parse(o.body).event), ["quiet"]);
+});
+
+test("callan todos los de una red: es esa red, y se dice", async () => {
+  net();
+  const env = env1();
+  await tick(env, NOW - 300);
+  await fleet(env, 6, () => "203.1.7.7");
+  await run(env, NOW + 300, 3600);
+  assert.equal(out.length, 6);
+});
+
+test("barrido: sin nadie que haya pasado su plazo no se lee fila a fila", async () => {
+  const env = env1();
+  await tick(env, NOW - 300);
+  await (await box()).beat(env, NOW);
+  env.DB.queries = 0;
+  await tick(env, NOW + 200);
+  assert.ok(env.DB.queries <= 6, String(env.DB.queries));
+  const plan = env.DB.db.prepare("EXPLAIN QUERY PLAN SELECT 1 FROM life WHERE owner = 'o' AND prefix_h = 'p' AND " +
+    "node != 'n' AND quiet = 0 AND seen > 1 LIMIT 1").all().map((r) => r.detail).join();
+  assert.match(plan, /life_owner/);
+});
+
+const HC = "https://hc-ping.com/uuid-1";
+const paths = () => out.map((o) => new URL(o.url).pathname);
+
+test("healthchecks: caído solo mientras calla, y en marcha en cada contacto", async () => {
+  net();
+  const env = env1();
+  const [b, c] = [await box(), await box("c2")];
+  await tick(env, NOW - 300);
+  for (const x of [b, c]) await x.beat(env, NOW);
+  await setUrl(env, b, NOW, HC);
+  await setUrl(env, c, NOW);
+  out = [];
+  await b.beat(env, NOW + 300);
+  await c.beat(env, NOW + 300);
+  assert.deepEqual(paths(), ["/uuid-1"]);                      // el otro canal, sin nada que contar, no recibe nada
+  out = [];
+  await b.start();                                            // otro proceso sin anunciar: se dice, y sigue en marcha
+  await b.beat(env, NOW + 400);
+  assert.deepEqual(paths(), ["/uuid-1/fail", "/uuid-1"]);
+  out = [];
+  const now = await run(env, NOW + 600, 3 * 3600, [c]);
+  assert.deepEqual(paths().filter((p) => p.startsWith("/uuid")), ["/uuid-1/fail"]);
+  out = [];
+  await b.beat(env, now);
+  assert.deepEqual(paths(), ["/uuid-1"]);
+  await setUrl(env, b, now);                                   // con otro canal, deja de llamar a aquel
+  out = [];
+  await b.beat(env, now + 300);
+  assert.deepEqual(paths(), []);
+});
+
+test("un silencio que no salió no se dice cuando el servidor ya ha vuelto", async () => {
+  net();
+  const env = env1();
+  const b = await box();
+  await tick(env, NOW - 300);
+  await b.beat(env, NOW);
+  await setUrl(env, b, NOW);
+  answer = () => 503;
+  const now = await run(env, NOW + 300, 3600);
+  const left = () => env.DB.db.prepare("SELECT kind FROM life_out").all().map((r) => r.kind);
+  assert.deepEqual(left(), ["quiet"]);
+  answer = () => 200;
+  out = [];
+  await b.beat(env, now);
+  await tick(env, now + 100);
+  assert.deepEqual(left(), []);
+  assert.deepEqual(out.map((o) => JSON.parse(o.body).event), ["net"]);
+});
+
+test("lo que no salió: primero lo que menos se ha intentado", async () => {
+  net();
+  const env = env1();
+  await tick(env, NOW - 300);
+  answer = (u) => (/f[0-3]$/.test(u) ? 503 : 200);
+  const all = [];
+  for (let i = 0; i < 5; i++) {
+    all.push(await box(`f${i}`));
+    await all[i].beat(env, NOW);
+    answer = () => 200;
+    await setUrl(env, all[i], NOW, `https://hooks.example.org/f${i}`);
+    answer = () => 503;
+    await all[i].start();
+    await all[i].beat(env, NOW + 60);
+  }
+  answer = (u) => (/f4$/.test(u) ? 200 : 503);                 // los cuatro primeros no contestan nunca
+  out = [];
+  await tick(env, NOW + 100);
+  await tick(env, NOW + 400);
+  assert.equal(out.filter((o) => o.url.endsWith("f4")).length, 1);
+});
+
+test("el plazo de quien lleva otro reloj es el mismo rato", async () => {
+  net();
+  const env = env1();
+  const b = await box();
+  await tick(env, NOW - 300);
+  await b.beat(env, NOW);
+  await setUrl(env, b, NOW);
+  out = [];
+  b.off = 40 * 86400;
+  b.away = { why: "window", until: NOW + 60 + b.off + 3600 };
+  await b.beat(env, NOW + 60);
+  assert.equal(row(env, b).due, NOW + 60 + 3600 + 900);
+  await run(env, NOW + 300, 2 * 3600);
+  assert.equal(out.length, 1);
+});
+
+for (const why of ["optout", "remove"]) {
+  test(`deja de llamar para siempre (${why}): se dice una vez y no se le espera`, async () => {
+    net();
+    const env = env1();
+    const b = await box();
+    await tick(env, NOW - 300);
+    await b.beat(env, NOW);
+    await setUrl(env, b, NOW);
+    out = [];
+    b.away = { why, until: 0 };
+    answer = () => 503;
+    await b.beat(env, NOW + 60);
+    answer = () => 200;
+    out = [];
+    await tick(env, NOW + 100);                                // no salió a la primera
+    assert.deepEqual(out.map((o) => JSON.parse(o.body).event), [why]);
+    await b.beat(env, NOW + 120);
+    assert.equal(row(env, b).due, 0);
+    const now = await run(env, NOW + 300, 86400);
+    assert.equal(out.length, 1);
+    b.away = null;
+    await b.start();
+    const r = await b.beat(env, now);
+    if (why === "optout") assert.deepEqual(r.body.saw.map((e) => [e.t, e.sev, e.why]), [["bye", "info", "optout"]]);
+    assert.ok(row(env, b).due > now);
+  });
+}
 
 test("barrido: dentro de las 50 consultas por invocación, con todos callados", async () => {
   net();
@@ -401,6 +567,30 @@ test("canal: cupo de avisos por día, y la recuperación siempre sale", async ()
   assert.equal(out.length, 12);
 });
 
+test("canal: gastado el cupo, un silencio que no se dijo tampoco dice su vuelta", async () => {
+  net();
+  const env = env1();
+  const b = await box();
+  await tick(env, NOW - 300);
+  await b.beat(env, NOW);
+  await setUrl(env, b, NOW);
+  const spend = (n) => {
+    const rec = JSON.parse(row(env, b).rec);
+    env.DB.db.prepare("UPDATE life SET rec = ?").run(JSON.stringify({ ...rec, day: rec.day, sent: n }));
+  };
+  await b.start();
+  await b.beat(env, NOW + 10);                                 // deja el día apuntado
+  out = [];
+  spend(12);
+  let now = await run(env, NOW + 300, 3600);
+  await b.beat(env, now);
+  assert.equal(out.length, 0);
+  spend(11);
+  now = await run(env, now + 300, 3600);
+  await b.beat(env, now);
+  assert.deepEqual(out.map((o) => JSON.parse(o.body).event), ["quiet", "net"]);
+});
+
 test("Telegram: enlace de un uso, con la cabecera del bot", async () => {
   net();
   const env = env1(TG);
@@ -426,10 +616,15 @@ test("Telegram: enlace de un uso, con la cabecera del bot", async () => {
 });
 
 test("altas: con tope por red y por día", async () => {
-  const env = env1();
-  let last = null;
-  for (let i = 0; i < 25 && (!last || last.status === 200); i++) last = await (await box(`t${i}`)).beat(env, NOW);
-  assert.equal(last.status, 429);
+  let env = env1();
+  for (let i = 0; i < 25; i++) assert.equal((await (await box(`t${i}`)).beat(env, NOW)).status, 200);   // una red grande
+  env.DB.db.prepare("UPDATE counters SET n = 200 WHERE k LIKE 'life:p:%'").run();
+  assert.equal((await (await box("t25")).beat(env, NOW)).status, 429);
+  assert.equal((await (await box("t26")).beat(env, NOW, { ip: "203.9.7.7" })).status, 200);
+  env = env1({ MAX_NEW_LIVES_DAY: "3" });
+  const got = [];
+  for (let i = 0; i < 4; i++) got.push((await (await box(`t${i}`)).beat(env, NOW, { ip: `203.${i}.7.7` })).status);
+  assert.deepEqual(got, [200, 200, 200, 429]);
 });
 
 test("la purga diaria quita lo que ya no llama; el cron de cada 5 minutos no purga", async () => {

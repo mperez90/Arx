@@ -74,6 +74,8 @@ CHECK_MAX = 64               # lines per check request
 STARTED_TOL_S = 2.0          # a heartbeat's process start, against the one the gate reads from /proc
 STOP_OK_S = 10.0             # the gate trusts a ControlPID it asked systemd about for this long
 TIMEOUT_S = 3.0
+SAY_S = 2.0            # el guardián que se va no espera más al gate
+LEFT_S = 120           # dijo que se iba y sigue: la parada no llegó a ser
 REPLY_MAX = 4 << 20          # a sealed answer (a heartbeat's signature, a batch of seals) fits in this
 SEEN_CTX = "arx-witness-seen-v1"
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -227,6 +229,18 @@ def seal_node(obj: dict) -> dict:
     add = r.get("add") if isinstance(r.get("add"), dict) else {}
     payload = consensus.canonical({**sent, **add})
     return {"payload": base64.b64encode(payload).decode(), "sig": str(r.get("sig") or "")}
+
+
+def say_leaving(why: str) -> bool:
+    """El guardián se va: el motivo, al gate y en este servidor, antes que a ninguna red. Sin gate, a su propio disco."""
+    from arx import consensus
+    from arx.modules import life
+    if not consensus._gate_holds():
+        life.say(why)
+        return True
+    ask("sign_node", timeout=SAY_S, body={"obj": {"ctx": life.CTX, "net": "", "node": consensus.node_public(),
+                                                  "at": int(time.time()), "ask": {"leaving": why, "only": True}}})
+    return True
 
 
 def unwrap_key(wrap: dict, net: str, case_id: str, sha: str) -> bytes:
@@ -423,7 +437,8 @@ class Signer:
         self._flight = threading.Condition()
         self._busy = 0                                     # las peticiones que está contestando
         self._life = None                                  # la llave de vida de este gate (life.Life), solo en memoria
-        self._left: str | None = None                      # por qué dijo el guardián que se iba, si el gate lo avala
+        # por qué dijo el guardián que se iba, si el gate lo avala: {id del guardián, why, until, at}
+        self._left: dict | None = None
         _SIGNER[0] = self
         from arx.modules import logchain
         logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
@@ -777,8 +792,14 @@ class Signer:
         cuándo)."""
         from arx.modules import life, selfprotect
         k = self.keeper
+        if said == "optout":
+            from arx.modules import extanchor
+            off = k is not None and not extanchor.settings(getattr(k, "cfg", None) or {})["enabled"]
+            return ("optout", None) if off else None
         if k is None:
             return None
+        if said in ("package", "unlocked", "off") and self._going(k):
+            return "remove", None
         if said == "shutdown":
             return (life.shutdown_kind(), None) if self.vouched({"why": "shutdown"}, {}) else None
         if said == "memory":
@@ -791,25 +812,35 @@ class Signer:
             return "off", None
         return None
 
+    def _going(self, k) -> bool:
+        """¿Se está quitando Arx? Con el permiso de una cuenta, o su desinstalación cuando el guardián deja pasar
+        cualquier parada. Una actualización deja su propia marca: no es esto."""
+        from arx.modules import life, selfprotect
+        if os.path.exists(selfprotect.UPGRADE_ACTIVE):
+            return False
+        return k._exit_reason() == "remove" or self.removed() is not None or (self._free(k) and life.being_removed())
+
     def _life_mark(self, ask, pid) -> dict:
-        """La marca de vida para el testigo que pregunta, con el guardián que la pide."""
+        """La marca de vida para el testigo que pregunta, con el guardián que la pide. Con `only`, solo se apunta por qué
+        se va. Lo apuntado vale para ese guardián (una marca suya posterior no lo borra) hasta que pide otro o pasa
+        LEFT_S sin que se haya ido."""
         from arx.modules import selfprotect
         if not isinstance(ask, dict):
             raise ValueError("ask")
         me = self.life()
         st = selfprotect._stat(pid)
-        before = (me.guard or {}).get("id")
-        me.note_guard(pid, st[1] if st else None, self._left)
-        away = None
+        me.note_guard(pid, st[1] if st else None, (self._left or {}).get("why"))
+        who, now = me.guard["id"], time.monotonic()
         said = ask.get("leaving")
-        if isinstance(said, str):
-            got = self._leaving_why(said)
-            if got is not None:
-                self._left = got[0]
-                away = {"why": got[0], "until": got[1]}
-        elif before is not None:
-            self._left = None        # sigue, o ya es el siguiente
-        return me.mark(ask, self._life_st(), away)
+        got = self._leaving_why(said) if isinstance(said, str) else None
+        if got is not None and got[0] != "optout":
+            self._left = {"id": who, "why": got[0], "until": got[1], "at": now}
+        elif self._left is not None and (self._left["id"] != who or now - self._left["at"] > LEFT_S):
+            self._left = None        # ya es el siguiente, o al final no se fue
+        if ask.get("only") is True:
+            return {}
+        left = got or (self._left and (self._left["why"], self._left["until"]))
+        return me.mark(ask, self._life_st(), {"why": left[0], "until": left[1]} if left else None)
 
     def _farewell(self) -> None:
         """El gate se va: si su salida es una de las aceptadas, el adiós queda firmado en el disco."""
@@ -818,9 +849,12 @@ class Signer:
             return
         try:
             why = until = None
+            left = (self._left or {}).get("why")
             if self.vouched({"why": "shutdown"}, {}):
                 from arx.modules import life
-                why = self._left if self._left in ("reboot", "poweroff") else life.shutdown_kind()
+                why = left if left in ("reboot", "poweroff") else life.shutdown_kind()
+            elif left == "remove" or self._going(k):
+                why = "remove"
             else:
                 why = k._exit_reason()
                 if why == "window":
@@ -1134,7 +1168,8 @@ class Signer:
             add = self._life_mark(obj.get("ask"), pid)
             return {"ok": True, "add": add,
                     "sig": ed25519.sign(self.seed(NODE), consensus.canonical({**obj, **add})).hex()}
-        if type(at) is not int or abs(at - time.time()) > NODE_SKEW_S:
+        # a quién se avisa lleva el permiso de una cuenta y la hora del relevo, que es quien la comprueba
+        if type(at) is not int or (obj["ctx"] != "arx-alerts-v1" and abs(at - time.time()) > NODE_SKEW_S):
             return {"ok": False, "why": "at"}
         return {"ok": True, "sig": ed25519.sign(self.seed(NODE), consensus.canonical(obj)).hex()}
 

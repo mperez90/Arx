@@ -266,6 +266,32 @@ def window():
     return w, []
 
 
+def window_with_another_clock():
+    """El plazo de quien lleva el reloj cuarenta días atrasado, o adelantado, es el mismo rato."""
+    s, w = Server("window2"), Story("account window, with another clock")
+    w.beats(s)
+    for off in (-86400 * 40, 86400 * 40):
+        at = w.now + off
+        w.call(s, at=at, away={"why": "window", "until": at + 3600})
+        w.after(3500).look()
+        w.call(s, at=w.now + off)
+    at = w.after(60).now + 86400 * 40
+    w.call(s, at=at, away={"why": "window", "until": at + 600})
+    w.after(2 * EVERY + 60).look()
+    return w, ["quiet:med"]
+
+
+def calls_turned_off():
+    """Deja de llamar porque así se configuró, y un día vuelve."""
+    s, w = Server("optout"), Story("no more calls, by its own option")
+    w.beats(s)
+    w.call(s, away={"why": "optout", "until": 0})
+    w.after(5 * 86400).look(others=True)
+    s.start()
+    w.call(s)
+    return w, ["bye:info"]
+
+
 def unannounced():
     s, w = Server("unannounced"), Story("new process, nothing announced")
     w.beats(s)
@@ -312,7 +338,8 @@ def reinstalled_log():
 
 
 STORIES = (network_cut, reboot, reboot_said_late, power_cut, update, snapshot, clone, clone_with_memory, clock_jump,
-           relay_down, installed, powered_off, window, unannounced, silent, lost_answer, reinstalled_log)
+           relay_down, installed, powered_off, window, window_with_another_clock, calls_turned_off,
+           unannounced, silent, lost_answer, reinstalled_log)
 
 
 def build() -> dict:

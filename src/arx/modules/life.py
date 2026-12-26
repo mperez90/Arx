@@ -36,9 +36,9 @@ EVENTS_MAX = 16
 KS_MAX = 6
 QUIET_S, QUIET_HIGH_S = 15 * 60, 2 * 3600
 TWIN_AGAIN_S = 86400
-# hasta cuándo se espera a la vida siguiente, por motivo; None: no se la espera (un apagado, quitar Arx)
+# hasta cuándo se espera a la vida siguiente, por motivo; None: no se la espera (un apagado, quitar Arx, no llamar más)
 GRACE = {"reboot": 1200, "package": 600, "memory": 180, "restart": 180, "poweroff": None, "off": 180, "remove": None,
-         "stop": 180}
+         "stop": 180, "optout": None}
 WHYS = (*GRACE, "window")
 _HEX = re.compile(r"[0-9a-f]+\Z")
 
@@ -81,10 +81,9 @@ class Life:
         d = read()
         self.n = (d["n"] if _int(d.get("n")) and d["n"] >= 0 else 0) + 1
         self.byes = [b for b in d.get("byes") or [] if self._mine(b)][-BYES_MAX:]
-        prev = d.get("pid")
-        if type(prev) is int and prev > 1 and d.get("boot") == self.boot and \
-                not any(b["bye"]["n"] == self.n - 1 for b in self.byes):
-            self.oom = killed_for_memory(prev)
+        self.kills = memory_kills()
+        if d.get("boot") == self.boot and not any(b["bye"]["n"] == self.n - 1 for b in self.byes):
+            self.oom = _grew(d.get("kills"), self.kills)
         self.save()
 
     def _mine(self, b) -> bool:
@@ -102,7 +101,8 @@ class Life:
     def save(self) -> bool:
         """El número de vida, en el disco. False si no cabe: se intenta otra vez con cada marca. Si ya hay otra vida
         después de esta (el gate que toma el relevo del guardián), solo se añade su adiós."""
-        out = {"n": self.n, "pid": os.getpid(), "boot": self.boot, "pub": self.pub, "byes": self.byes}
+        out = {"n": self.n, "pid": os.getpid(), "boot": self.boot, "pub": self.pub, "byes": self.byes,
+               "kills": self.kills}
         d = read()
         if _int(d.get("n")) and d["n"] > self.n:
             mine = [b for b in self.byes if b["bye"]["n"] == self.n]
@@ -136,11 +136,19 @@ class Life:
         who = hashlib.sha256(f"{pid}|{started}|{self.boot}".encode("utf-8", "surrogateescape")).hexdigest()[:16]
         g = self.guard
         if g is None:
-            self.guard = {"id": who, "x": 0, "oom": False, "why": None, "pid": pid}
+            self.guard = {"id": who, "x": 0, "oom": False, "why": None}
         elif g["id"] != who:
             said = left is not None
-            self.guard = {"id": who, "x": g["x"] + (0 if said else 1), "why": left, "pid": pid,
-                          "oom": False if said else killed_for_memory(g["pid"])}
+            self.guard = {"id": who, "x": g["x"] + (0 if said else 1), "why": left,
+                          "oom": not said and _grew(self.kills, memory_kills())}
+        self._count_kills()
+
+    def _count_kills(self) -> None:
+        """Lo que ya se contó no explica la muerte siguiente: la cuenta se pone al día con cada marca."""
+        now = memory_kills()
+        if now is not None and now != self.kills:
+            self.kills = now
+            self.saved = False                 # `mark` la guarda
 
     def mark(self, ask: dict, st: dict | None = None, away: dict | None = None, now: float | None = None) -> dict:
         """{"life": marca, "lsig": firma} para el testigo que preguntó (`ask`: to, nonce, since). `away`: el guardián se
@@ -154,6 +162,7 @@ class Life:
         with self.lock:
             if to not in self.k and len(self.k) >= DESTS_MAX:
                 raise ValueError("to")
+            self._count_kills()
             if not self.saved:
                 self.save()
             self.k[to] = self.k.get(to, 0) + 1
@@ -220,31 +229,23 @@ def read() -> dict:
     return d if isinstance(d, dict) else {}
 
 
-def killed_for_memory(pid: int, path: str = "/dev/kmsg") -> bool:
-    """¿Apuntó el núcleo que mató a ese proceso por falta de memoria? Solo líneas del propio núcleo (facility 0: lo que
-    escribe un programa en /dev/kmsg lleva otra)."""
-    needle = re.compile(rf"Killed process {int(pid)} \(")
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
-    except OSError:
-        return False
-    try:
-        for _ in range(20000):
-            try:
-                rec = os.read(fd, 8192)
-            except BrokenPipeError:        # el anillo dio la vuelta mientras se leía
-                continue
-            except OSError:
-                return False
-            if not rec:
-                return False
-            head, _, text = rec.decode("utf-8", "replace").partition(";")
-            pri = head.split(",", 1)[0]
-            if pri.isdigit() and int(pri) >> 3 == 0 and needle.search(text.split("\n", 1)[0]):
-                return True
-        return False
-    finally:
-        os.close(fd)
+def memory_kills() -> int | None:
+    """Cuántos procesos de Arx mató el núcleo por falta de memoria en este arranque: `oom_kill` del grupo arx.slice (el
+    del guardián y el gate; cuenta los de dentro, y sigue al reiniciar sus unidades), sin los del mantenimiento, que
+    tiene su propio tope. None si no se puede leer."""
+    from arx.modules import selfprotect, vitals
+
+    def count(path: str) -> int | None:
+        return vitals._int(vitals._kv(vitals._cg_read(f"{path}/memory.events")).get("oom_kill"))
+    total = count(selfprotect.CGROUP)
+    if total is None:
+        return None
+    return max(0, total - (count(f"{selfprotect.CGROUP}/arx-maintenance.slice") or 0))
+
+
+def _grew(was, now) -> bool:
+    """¿Hubo otra desde `was`? Si el grupo se deshizo entre medias, la cuenta empieza en cero."""
+    return _int(was) and _int(now) and (now > was or 0 < now < was)
 
 
 _LOCAL: list = [None]
@@ -290,14 +291,26 @@ def shutdown_kind() -> str:
 
 def dress(obj: dict, leaving: str | None = None) -> dict:
     """El mensaje con la marca de esta vida, cuando la llave es de este proceso (con gate la pone él: gatesign)."""
-    me = local()
-    away = None
-    if leaving is not None:
-        why = {"shutdown": "", "unlocked": "window"}.get(leaving, leaving) or shutdown_kind()
-        why = why if why in WHYS else "stop"
-        away = {"why": why, "until": time.time() + GRACE["stop"] if why == "window" else None}
-        me.farewell(why, away["until"])
-    return {**obj, **me.mark(obj["ask"], away=away)}
+    away = {"why": "optout", "until": None} if leaving == "optout" else None if leaving is None else say(leaving)
+    return {**obj, **local().mark(obj["ask"], away=away)}
+
+
+def say(leaving: str) -> dict:
+    """Por qué se va este proceso, firmado y en el disco: lo primero, antes que ninguna red. Devuelve el motivo y hasta
+    cuándo."""
+    why = {"shutdown": "", "unlocked": "window"}.get(leaving, leaving) or shutdown_kind()
+    if why in ("package", "window", "off") and being_removed():
+        why = "remove"
+    why = why if why in WHYS else "stop"
+    away = {"why": why, "until": time.time() + GRACE["stop"] if why == "window" else None}
+    local().farewell(why, away["until"])
+    return away
+
+
+def being_removed() -> bool:
+    """¿Se está quitando Arx? Su desinstalación deja la marca de parada prevista; una actualización, además la suya."""
+    from arx.modules import selfprotect
+    return os.path.exists(selfprotect.PLANNED_STOP) and not os.path.exists(selfprotect.UPGRADE_ACTIVE)
 
 
 def ended() -> None:
@@ -329,7 +342,8 @@ def clean_bye(b) -> dict | None:
 
 def clean_mark(m, to: str) -> dict | None:
     if not isinstance(m, dict) or m.get("v") != MARK or m.get("to") != to or not _hex(m.get("pub"), 64) or \
-            not _int(m.get("n")) or not _int(m.get("k")) or not _hex(m.get("boot"), 32) or not _log_ok(m.get("log")) or \
+            not _int(m.get("n")) or not _int(m.get("k")) or not _int(m.get("at")) or \
+            not _hex(m.get("boot"), 32) or not _log_ok(m.get("log")) or \
             not isinstance(m.get("st"), dict) or not isinstance(m.get("nonce"), str) or \
             not isinstance(m.get("byes"), list) or len(m["byes"]) > BYES_MAX + 1:
         return None
@@ -446,6 +460,8 @@ def judge(rec: dict | None, m: dict, now: int, nonce: str) -> tuple[dict, list[d
             say("back", "high" if log["id"] == rec["id"] and log["seq"] > rec["seq"] else "crit")
         elif bye is not None:
             say("bye", "info", why=bye["why"])
+        elif (rec.get("away") or {}).get("why") == "optout":
+            say("bye", "info", why="optout")
         elif boot:
             say("cut", "med")
         elif m.get("oom"):
@@ -471,13 +487,19 @@ def judge(rec: dict | None, m: dict, now: int, nonce: str) -> tuple[dict, list[d
     return _take(rec, m, now, new, pair), ev, "ok"
 
 
+def _mine(left: dict | None, m: dict, now: int) -> dict | None:
+    """El plazo que dice un servidor va con su reloj: se guarda lo que le quedaba, contado desde ahora. 0: sin plazo."""
+    return left and {**left, "until": now + max(0, left["until"] - m["at"]) if left["until"] else 0}
+
+
 def _take(rec: dict, m: dict, now: int, nonce: str, pair: list) -> dict:
     live = next((b for b in m["byes"] if b["pub"] == m["pub"]), None)   # se despide ahora
     return {**rec, "pub": m["pub"], "n": m["n"], "k": m["k"], "ks": [*rec["ks"], pair][-KS_MAX:], "boot": m["boot"],
             "id": m["log"]["id"], "seq": m["log"]["seq"], "head": m["log"]["head"],
             "nv": m["st"].get("nv") if m["st"].get("nv") is not None else rec.get("nv"),
             "gx": (m.get("g") or {}).get("x", 0), "seen": now, "quiet": 0, "nonce": nonce, "prev": rec["prev"],
-            "old": rec["old"], "twin": rec["twin"], "bye": live, "away": m.get("away")}
+            "old": rec["old"], "twin": rec["twin"], "bye": _mine(live, m, now),
+            "away": _mine(m.get("away"), m, now)}
 
 
 def deadline(rec: dict, every: int, up: int) -> int | None:
@@ -523,7 +545,8 @@ def why_words(why: str) -> str:
     return {"reboot": tr("a reboot"), "poweroff": tr("a shutdown"), "package": tr("an update of Arx"),
             "memory": tr("a restart to free memory"), "restart": tr("a restart of Arx"),
             "window": tr("the window an account opened"), "off": tr("self-protection turned off"),
-            "remove": tr("Arx being removed"), "stop": tr("a stop of Arx")}.get(why, str(why)[:32])
+            "remove": tr("Arx being removed"), "stop": tr("a stop of Arx"),
+            "optout": tr("its calls to the relay being turned off")}.get(why, str(why)[:32])
 
 
 def words(e: dict) -> str:
