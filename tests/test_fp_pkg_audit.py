@@ -241,6 +241,22 @@ class RealD13RecordsTests(Base):
         self.assertEqual(len(self.high(self.feed(ev))), 1)
 
 
+class ByPathTests(Base):
+    def test_what_was_written_names_its_technique(self):
+        from arx.modules import attack
+        cases = {"/root/.ssh/authorized_keys": ["T1098.004"], "/etc/shadow": ["T1136.001", "T1098"],
+                 "/etc/sudoers.d/90-x": ["T1548.003"], "/etc/pam.d/sshd": ["T1556.003"], "/etc/ssh/sshd_config": ["T1556"],
+                 "/etc/cron.d/x": ["T1053.003"], "/etc/ld.so.preload": ["T1574.006"],
+                 "/etc/systemd/system/x.service": ["T1543.002"], "/etc/rc.local": ["T1037.004"],
+                 "/etc/profile.d/x.sh": ["T1546.004"]}
+        for n, (path, want) in enumerate(cases.items()):
+            with self.subTest(path):
+                self.feed(audit_event(9000 + n, self.now - 1, "/usr/bin/vim.basic", [path], pid=str(5000 + n), auid="1000", ses="7"))
+                self.now += 30
+                got = self.feed()          # un suceso se cuenta cuando se sabe que ha acabado
+                self.assertEqual([(f["kind"], attack.technique_ids(f["kind"], f["target"])) for f in got], [("auditd", want)])
+
+
 class ChildrenOfMaintainerScriptsTests(Base):
     """El chown/chmod del postinst: ni dpkg ni un login, un hijo suyo sin auid dentro de la transacción."""
 

@@ -77,6 +77,7 @@ jobs:
             -k 'test_0112_nucleo_uso_root.*' \
             -k 'test_0112_cgvista4_root.ContainersStartWithEverythingOn.*' \
             -k 'test_0112_cgvista4_root.OnTheRealKernel.test_a_container_with_its_cgroup_namespace_does_not_remount_the_systems' \
+            -k 'test_0112_cgvista4_root.OnTheRealKernel.test_a_read_only_superblock_is_made_writable' \
             -k 'test_0112_cob_kernel_root.Connector.*' \
             -k 'test_0112_lim_kernel_root.Shield.test_forged_root_credential_refused' \
             -k 'test_0112_lim_kernel_root.Shield.test_legitimate_credential_paths_are_quiet' \
@@ -86,4 +87,12 @@ jobs:
             -k 'test_0112_peerid.TheThreadThatTakes.*' \
             -k 'test_0112_privcontent.Disk.*' \
             -k 'test_0112_privgate.Cache.*' \
-            -k 'test_0112_zonewalk.InTheKernel.*'
+            -k 'test_0112_zonewalk.InTheKernel.*' \
+            -k 'test_040_vault_selinux.RealSelinux.*'
+      - name: Which tests ran here (job every-test)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-kernels-${{ matrix.image }}
+          path: ${{ runner.temp }}/kernel-vm/ran.txt
+          retention-days: 7

@@ -1624,7 +1624,8 @@ def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
                 else tr("invalid path: nothing moved")), None
     fd, _st = got
     try:
-        q = quarantine.quarantine_file(path, fd=fd, remove=True, restorable=True, bfp=target.get("bfp"))
+        q = quarantine.quarantine_file(path, fd=fd, remove=True, restorable=True, bfp=target.get("bfp"),
+                                       kind=target.get("finding_kind"))
     finally:
         os.close(fd)
     if not q:
@@ -1642,7 +1643,7 @@ def _contain_webshell_invoked(target: dict, finding: dict, cfg: dict | None,
                               ttl_min: int | None) -> tuple[str, dict | None]:
     """0.1.2 · cobertura-red (revisión 0.1.2, 06-H10): el script recién escrito que alguien llama, a la cuarentena; y quien
     lo llama, bloqueado como una IP de fuerza bruta (temporal). Una IP propia o interna nunca llega aquí (webrce)."""
-    status, revert = _quarantine_webshell({**target, "bfp": blocking._bfp(finding)})
+    status, revert = _quarantine_webshell({**target, "bfp": blocking._bfp(finding), "finding_kind": finding.get("kind")})
     ip = str(target.get("ip") or "")
     cfg = cfg if cfg is not None else config.load_config()   # sin cfg, también cuentan los out_of_bounds (S14)
     web_log = bool(target.get("web_log"))

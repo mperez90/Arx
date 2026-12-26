@@ -36,6 +36,7 @@ Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v; varios -p: 
       ARX_TESTS_SKIPS=<lista>        falla (código 5) si se salta alguna prueba pública que no está en esa lista
                                      (una por línea: «módulo.Clase.prueba  # porqué»); lo de la lista que ya corre
                                      se dice para quitarlo
+      ARX_TESTS_RAN=<fichero>        añade ahí qué pruebas públicas corrieron y cuáles se saltaron
       ARX_TESTS_JOBS=<n>             reparte los módulos en n procesos a la vez, cada uno con su temporal (un módulo
                                      entero va siempre a uno solo); con -p o -k, y con lo privado en el mismo árbol,
                                      un proceso como siempre
@@ -67,6 +68,7 @@ SEALED_ENV = "ARX_PRIVATE_LOG"
 PRIVATE_SIBLING = "arx-pruebas"
 SKIPS_ENV = "ARX_TESTS_SKIPS"
 SKIPS_GREW = 5
+RAN_ENV = "ARX_TESTS_RAN"          # un fichero: ahí se añade qué pruebas públicas corrieron de verdad y cuáles se saltaron
 JOBS_ENV = "ARX_TESTS_JOBS"
 SHARD_ENV = "ARX_TESTS_SHARD"      # «k/n», lo pone este lanzador a cada proceso: qué parte corre
 OFF = ("off", "none", "0", "no")
@@ -327,16 +329,42 @@ def _inner(argv: list[str]) -> int:
     _trace(tempfile.gettempdir())
     start, public = "tests", True
     shard = os.environ.pop(SHARD_ENV, "")       # las pruebas que lanzan este mismo lanzador no lo heredan
+    ran = os.environ.pop(RAN_ENV, None)
     if argv[:1] == ["--start"]:
         start, argv, public = argv[1], argv[2:], False
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if "-v" in argv else 1)
     wanted, argv = file_patterns([a for a in argv if a != "-v"])
     prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", start, *argv],
                          testRunner=runner, testLoader=_Files(wanted, shard), exit=False)
+    if public:
+        note_ran(prog.result, ran)
     if not _say_fds() or not prog.result.wasSuccessful():
         return 1
     # con lo privado dentro, sus saltos no son de ninguna lista pública
     return check_skips(prog.result) if public else 0
+
+
+def _skipped(result) -> dict[str, str]:
+    """{prueba: porqué} de lo que se saltó."""
+    skipped = {}
+    for test, why in result.skipped:
+        ident = test.id()
+        held = re.fullmatch(r"(\w+) \(([\w.]+)\)", ident)      # un setUpClass que se saltó: «setUpClass (m.C)»
+        ident = f"{held.group(2)}.{held.group(1)}" if held else ident.split(" ", 1)[0]   # una subprueba, por la suya
+        skipped.setdefault(ident, why)
+    return skipped
+
+
+def note_ran(result, path: str | None) -> None:
+    """En `path`, una línea por prueba: «ran id» o «skip id». Con todos los trabajos de la CI juntos se sabe si alguna no
+    corre en ninguno (scripts/ci_never_run.py)."""
+    if not path:
+        return
+    skipped = set(_skipped(result))
+    lines = [f"ran {i}\n" for i in sorted(set(getattr(result, "started", ())) - skipped)] \
+        + [f"skip {i}\n" for i in sorted(skipped)]
+    with open(path, "ab", buffering=0) as f:       # los procesos de ARX_TESTS_JOBS añaden al mismo, cada uno de una vez
+        f.write("".join(lines).encode())
 
 
 def allowed_skips(path: str) -> dict[str, str]:
@@ -361,12 +389,7 @@ def check_skips(result, path: str | None = None) -> int:
     except OSError as e:
         print(f"✗ {SKIPS_ENV}={path}: no se puede leer ({e})", file=sys.stderr)
         return SKIPS_GREW
-    skipped = {}
-    for test, why in result.skipped:
-        ident = test.id()
-        held = re.fullmatch(r"(\w+) \(([\w.]+)\)", ident)      # un setUpClass que se saltó: «setUpClass (m.C)»
-        ident = f"{held.group(2)}.{held.group(1)}" if held else ident.split(" ", 1)[0]   # una subprueba, por la suya
-        skipped.setdefault(ident, why)
+    skipped = _skipped(result)
     new = sorted(set(skipped) - set(allowed))
     ran = sorted(set(getattr(result, "started", ())) & set(allowed) - set(skipped))
     if ran:
@@ -416,6 +439,7 @@ def _load(start: str, patterns: list[str]) -> list:
 def _inner_public(argv: list[str]) -> int:
     """La suite pública, a la vista como siempre; antes de correr, deja la lista de lo que cargó (argv[0])."""
     ids_out, argv = argv[0], argv[1:]
+    ran = os.environ.pop(RAN_ENV, None)
     shard = os.environ.pop(SHARD_ENV, "")
     atexit.register(_say_leftovers)   # el último en salir (ver _inner)
     _trace(tempfile.gettempdir())
@@ -426,12 +450,14 @@ def _inner_public(argv: list[str]) -> int:
             json.dump(sorted(t.id() for t in tests), f)
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if verbose else 1, failfast=failfast)
     result = runner.run(unittest.TestSuite(shard_of(tests, shard)))
+    note_ran(result, ran)
     return check_skips(result) if _say_fds() and result.wasSuccessful() else 1
 
 
 def _inner_private(argv: list[str]) -> int:
     """Lo que la suite entera (el árbol, argv[0]) tiene y la pública (argv[1]) no; el resumen, en argv[2]."""
     start, ids_in, summary, argv = argv[0], argv[1], argv[2], argv[3:]
+    os.environ.pop(RAN_ENV, None)
     atexit.register(_say_leftovers)   # con nombres de pruebas privadas: esta salida entera va al registro sellado
     _trace(tempfile.gettempdir())
     patterns, _verbose, failfast = _sealed_args(argv)

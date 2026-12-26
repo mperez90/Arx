@@ -60,6 +60,7 @@ identifier from a fixed list:
 | `watch.auditd`, `watch.osquery`, `watch.falco` | whether those sensors are available |
 | `noise.days_covered`, `findings_new`, `alerts_high`, `false_positives`, `unreviewed_high`, `automatic_actions`, `accounts_locked_by_model`, `within_target` | the same numbers as `arx metrics --json` |
 | `noise.high_by_kind` | high alerts per finding type (for example `new_listen_port: 2`) |
+| `kinds.<type>.seen`, `accepted`, `reverted` | per finding type of the catalog: how many new findings, how many you accepted as normal, and how many times you undid what Arx had done (for example `listen_ports: seen 3, accepted 1, reverted 0`). At most 100 types |
 | `health.self_down`, `self_stopped`, `self_tamper`, `self_check_unavailable` | how often Arx failed, was stopped, saw its own files change, or could not check itself |
 | `health.restart_state` | failures by systemd restart state (`scheduled`, `recovered`, `exhausted`…) |
 | `health.alert_delivery` | per channel type, how many alerts were accepted or failed |

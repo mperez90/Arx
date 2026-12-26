@@ -112,6 +112,30 @@ class IntegrityFileTests(unittest.TestCase):
         self.assertEqual([(f["sev"], f["target"]["path"]) for f in found], [("crit", path)])
         self.assertIn("SHA256:", found[0]["detail"])
 
+    def test_a_new_file_in_any_watched_group_is_a_finding_of_that_group(self):
+        """Cada grupo con técnica ATT&CK (attack.BY_GROUP) da su hallazgo; los dos últimos solo hablan de lo que significa."""
+        from arx.modules import attack, sysctls
+        groups = (
+            "authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload", "ld_conf", "cron",
+            "cron_spool", "anacron", "at_jobs", "systemd", "systemd_user", "apt_sources", "apt_keys", "rpm_repos", "rpm_keys",
+            "apt_conf", "dnf_conf", "dnf_plugins", "rc_local", "rc_local_rhel", "shell_init", "shell_init_rhel",
+            "user_shell_init", "ssh_ca", "sshd_config", "nss", "pam", "pam_modules", "udev", "kmod_conf", "motd", "initramfs",
+            "hosts", "audit_conf", "sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", "polkit", "boot", "fstab",
+            "gitconfig", "net_ifupdown", "boot_menu", "sysctl_conf")
+        means = {"boot_menu": "linux /boot/vmlinuz root=/dev/sda1 selinux=0 apparmor=0\n",
+                 "sysctl_conf": "kernel.randomize_va_space = 0\n"}
+        self.assertEqual(set(groups), set(attack.BY_GROUP))
+        for group in groups:
+            with self.subTest(group):
+                self.layout.clear()
+                base = self._seal()
+                self._file(group, f"{group}/nuevo.conf", means.get(group, "algo nuevo\n"), 0o755)
+                with mock.patch.object(sysctls, "at_boot", return_value={"kernel.randomize_va_space": ("0", "x")}), \
+                        mock.patch.object(sysctls, "current", return_value="2"):
+                    found = self._drift(base)
+                self.assertEqual([(f["kind"], f["target"]["file"]) for f in found], [("integrity", group)])
+                self.assertEqual(attack.technique_ids("integrity", found[0]["target"]), list(attack.BY_GROUP[group]))
+
     def test_an_empty_sources_list_appearing_is_quiet(self):
         """El crit del piloto en Debian 13 (apt-daily-upgrade dejó un sources.list vacío)."""
         self._file("apt_sources", "apt/debian.sources",

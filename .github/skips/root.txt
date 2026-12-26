@@ -4,4 +4,6 @@
 test_0112_cgvista4_root.ContainersStartWithEverythingOn.test_a_docker_container  # en las imágenes de kernels.yml sin docker (Rocky 10)
 test_0112_cgvista4_root.ContainersStartWithEverythingOn.test_a_rootless_podman_container  # donde podman sin root no arranca un contenedor ni sin los programas de Arx cargados (lo dice)
 test_0112_cgvista4_root.OnTheRealKernel.test_a_container_with_its_cgroup_namespace_does_not_remount_the_systems  # en las imágenes de kernels.yml sin docker (Rocky 10)
-test_0112_cgvista4_root.OnTheRealKernel.test_a_read_only_superblock_is_made_writable  # con un fichero de cgroup2 abierto para escribir el núcleo no deja poner el árbol en solo lectura; la llamada se prueba en un superbloque propio
+test_0112_cgvista4_root.OnTheRealKernel.test_a_read_only_superblock_is_made_writable  # con un fichero de cgroup2 abierto para escribir el núcleo no deja poner el árbol en solo lectura; corre en kernels.yml, en las imágenes donde nada lo tiene abierto
+test_040_vault_selinux.RealSelinux.test_replace_file_sets_the_label_it_was_given  # corre en kernels.yml, en las imágenes con SELinux en enforcing (Fedora y Rocky)
+test_040_vault_selinux.RealSelinux.test_the_policy_default_for_etc_shadow  # corre en kernels.yml, en las imágenes con SELinux en enforcing (Fedora y Rocky)

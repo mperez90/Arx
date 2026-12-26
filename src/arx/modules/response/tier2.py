@@ -50,7 +50,7 @@ def _execute_tier2(finding: dict, accept_lockout: bool = False) -> str:
     if kind in ("executables", "processes"):
         return quarantine._kill_and_quarantine(finding)
     if kind == "web_script_modified" and target.get("path"):   # 0.1.2 · cobertura-red: lo autorizaste tú
-        return actuators._quarantine_webshell({**target, "bfp": blocking._bfp(finding)})[0]
+        return actuators._quarantine_webshell({**target, "bfp": blocking._bfp(finding), "finding_kind": finding.get("kind")})[0]
     if kind == "vuln_fixable":   # C1: actualizar el paquete vulnerable (lo autorizaste tú)
         from arx.modules import vulns
         # revisión b: la vuelta atrás, anotada antes de tocar el gestor de paquetes (write-ahead); el registro lo hace
@@ -553,7 +553,7 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
         for other, oe in list(findings_store.load_findings().items()):
             if oe.get("set") == e["set"] and oe.get("item") == e["item"]:
                 forget(other)
-    _base.record({"kind": "accepted", "detail": e.get("detail")})
+    _base.record({"kind": "accepted", "detail": e.get("detail"), "finding_kind": e.get("kind"), "by": by})
     out = [tr("✓ Accepted as normal: {item}", item=e['item']) + (tr("  ·  its block has been lifted") if contained else "")]
     if e.get("vaccine") and vaccines.note_false_positive(e["vaccine"]):  # a la tercera se retira sola
         out.append(tr("⚠ Vaccine {vaccine} removed: you have refuted it several times.",

@@ -75,11 +75,15 @@ jobs:
           python -m venv "$RUNNER_TEMP/lint"
           "$RUNNER_TEMP/lint/bin/pip" install -q --require-hashes --only-binary :all: -r .github/lint/requirements.txt
           "$RUNNER_TEMP/lint/bin/ruff" check src tests scripts/vaccine_tool.py scripts/run_tests.py \
-            scripts/split_private_tests.py scripts/ci_private_tests.py packaging/pgp.py packaging/build-pyz.py --select F,E9
+            scripts/split_private_tests.py scripts/ci_private_tests.py scripts/attack_matrix.py scripts/ci_never_run.py packaging/pgp.py \
+            packaging/build-pyz.py packaging/compare-packages.py --select F,E9
           if [ -n "${ARX_PRIVATE_TESTS:-}" ] && [ -d "$ARX_PRIVATE_TESTS/tests" ]; then
             python scripts/ci_private_tests.py sealed --label "ruff de las privadas" -- \
               "$RUNNER_TEMP/lint/bin/ruff" check "$ARX_PRIVATE_TESTS/tests" --select F,E9
           fi
+      - name: ATT&CK matrix (every kind has its technique, every technique its test)
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: python scripts/attack_matrix.py --check
       - name: Unit tests
         # corre aunque el lint haya fallado (uno no tapa lo que diría el otro); un TMPDIR propio que se borra al terminar; falla si alguna prueba deja temporales (scripts/run_tests.py);
         # con ARX_PRIVATE_LOG (lo pone prepare), la pública a la vista y lo privado aparte, sellado; y si se salta
@@ -87,8 +91,16 @@ jobs:
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         env:
           ARX_TESTS_JOBS: "4"
+          ARX_TESTS_RAN: ${{ runner.temp }}/ran.txt
           ARX_TESTS_SKIPS: .github/skips/test.txt
         run: python scripts/run_tests.py -v
+      - name: Which tests ran here (job every-test)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-test-${{ matrix.python-version }}
+          path: ${{ runner.temp }}/ran.txt
+          retention-days: 7
       - name: Seal the private log
         id: seal
         if: always() && env.ARX_PRIVATE_LOGS != ''
@@ -181,8 +193,9 @@ jobs:
       - name: Unit tests and the .rpm on ${{ matrix.image }}
         # lo privado, montado aparte y de solo lectura; su salida, sellada en /privlogs (fuera de /tmp/suite.log)
         run: |
+          mkdir -m 777 "$RUNNER_TEMP/ran"     # qué corrió: lo escribe el usuario t del contenedor
           PRIV=(); [ -n "${ARX_PRIVATE_TESTS:-}" ] && PRIV=(-v "$ARX_PRIVATE_TESTS":/priv:ro -v "$ARX_PRIVATE_LOGS":/privlogs)
-          docker run --rm -v "$PWD":/src:ro "${PRIV[@]}" -e PY=${{ matrix.py }} "$(scripts/ci-image ${{ matrix.image }})" bash -c '
+          docker run --rm -v "$PWD":/src:ro -v "$RUNNER_TEMP/ran":/ran "${PRIV[@]}" -e PY=${{ matrix.py }} "$(scripts/ci-image ${{ matrix.image }})" bash -c '
             set -euo pipefail
             dnf -y -q install --allowerasing "$PY" rpm-build rpm-sign gnupg2 shadow-utils util-linux procps-ng findutils \
               openssh-clients openssl git-core perl-interpreter iproute >/dev/null
@@ -193,7 +206,7 @@ jobs:
             echo "▸ suite como usuario normal con $($PY --version)"
             S=/home/t/skips.txt   # lo de test y lo que en estos contenedores no puede correr
             cat /src/.github/skips/test.txt /src/.github/skips/test-el.txt > "$S"
-            if ! su t -c "cd /home/t/arx && ARX_PRIVATE_TESTS=$P ARX_PRIVATE_LOG=$L ARX_TESTS_SKIPS=$S ARX_TESTS_JOBS=4 $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
+            if ! su t -c "cd /home/t/arx && ARX_PRIVATE_TESTS=$P ARX_PRIVATE_LOG=$L ARX_TESTS_SKIPS=$S ARX_TESTS_RAN=/ran/ran.txt ARX_TESTS_JOBS=4 $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
               # lo publico, siempre: sus FAIL/ERROR si los hay, lo que se salta sin estar en la lista y la cola del
               # registro aunque no haya nada de eso (sin el || true, pipefail cortaba aqui cuando grep no encontraba
               # nada); lo privado no esta: va a /privlogs
@@ -225,6 +238,13 @@ jobs:
         with:
           name: private-log-test-el-${{ matrix.image }}
           path: ${{ runner.temp }}/private-log.gpg
+          retention-days: 7
+      - name: Which tests ran here (job every-test)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-test-el-${{ matrix.image }}
+          path: ${{ runner.temp }}/ran/ran.txt
           retention-days: 7
 
   # Lo que solo se prueba como root, contra el núcleo de verdad: lo que .github/skips/test.txt dice que «corre en el
@@ -259,7 +279,7 @@ jobs:
           cat /sys/kernel/security/lsm
           echo
           sudo env ARX_TESTS_AS_ROOT=1 ARX_TEST_REAL_NFT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt \
-            /usr/bin/python3 scripts/run_tests.py -v "${k[@]}"
+            ARX_TESTS_RAN="$RUNNER_TEMP/ran.txt" /usr/bin/python3 scripts/run_tests.py -v "${k[@]}"
       - name: As root in a Debian 13 VM (its current kernel)
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
@@ -268,12 +288,39 @@ jobs:
           k=()
           for i in "${ids[@]}"; do k+=(-k "$i"); done
           bash scripts/ci-root-vm.sh debian-13 "$RUNNER_TEMP/root-vm" -v "${k[@]}"
+      - name: Which tests ran here (job every-test)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-root
+          path: |
+            ${{ runner.temp }}/ran.txt
+            ${{ runner.temp }}/root-vm/ran.txt
+          retention-days: 7
 
   # Cada programa que Arx carga en el núcleo, en el núcleo de varias distribuciones. Aquí, donde se decide una versión; en una
   # rama de trabajo que toque esos programas, y cada semana, corre solo (kernels.yml)
   kernels:
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.ref_name == 'f1-core-mvp' || startsWith(github.ref_name, 'release/')
     uses: ./.github/workflows/kernels.yml
+
+  # Una prueba que ningún trabajo corre es un fallo, no un salto: lo que cada uno corrió contra las listas de
+  # .github/skips. Donde no toca probar los núcleos, lo que la lista dice que corre en kernels.yml no se le pide.
+  every-test:
+    needs: [test, test-el, root, kernels]
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: ran-*
+          path: ran
+      - name: Every test runs somewhere
+        env:
+          KERNELS: ${{ needs.kernels.result }}
+        run: python3 scripts/ci_never_run.py ran --kernels "$KERNELS"
 
   # Labs en contenedores desechables y en el runner, con lo que se instala de verdad. Solo donde importa: tardan más
   # que toda la suite.
@@ -459,7 +506,7 @@ jobs:
     # firma (SHA256SUMS.asc, 05-A1), comprobada aquí otra vez contra el llavero publicado; una candidata, sin firma
     # (la firmó una llave desechable). install.sh va como fichero de la release, con su procedencia.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, build-package, test-el, root, kernels, lab, lab-host, reproducible, chain, repos]
+    needs: [test, build-package, test-el, root, kernels, every-test, lab, lab-host, reproducible, second-build, chain, repos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -595,6 +642,30 @@ jobs:
           sudo apt-get -qq update && sudo apt-get -qq install -y diffoscope-minimal >/dev/null 2>&1 || true
           for f in dist-rebuild/*; do [ -f "$f" ] && diffoscope --text - "published/${f##*/}" "$f" | head -n 300; done || true
 
+  # 0.1.3 (A44): reproducible repite la construcción con la misma imagen y las mismas herramientas; esta la hace con otras:
+  # otro corredor (ARM), otra distribución y otras versiones de Python, zlib, xz, dpkg y rpm. Construye antes de bajar lo
+  # del primero y sin caché; si algo difiere, dice qué fichero de dentro. Firmar y publicar esperan a que coincidan.
+  second-build:
+    needs: build-package
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build arx.pyz, .deb and .rpm in the second builder
+        env:
+          ARX_BUILDER: second_builder
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          packaging/in-builder.sh sh -c 'python3 packaging/build-pyz.py dist/arx.pyz &&
+            ARX_PYZ=dist/arx.pyz bash packaging/build-deb.sh >/dev/null && ARX_PYZ=dist/arx.pyz bash packaging/build-rpm.sh >/dev/null'
+          (cd dist && sha256sum arx.pyz arx_all.deb arx.noarch.rpm)
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: arx-packages
+          path: published
+      - name: Compare with what build-package made
+        run: python3 packaging/compare-packages.py published dist
+
   # 05-A1/A2/A5: los pasos de repos y release con llaves de usar y tirar (la forma de la ceremonia: la llave heredada y
   # la nueva con solo su subclave en la «CI»), sin publicar nada, y después install.sh de punta a punta en un contenedor
   # limpio de cada distribución, con apt, dnf, gpgv, sqv y rpmkeys de verdad: repositorio bueno, con la firma rota, de
@@ -637,11 +708,12 @@ jobs:
     # 05-A3: solo con la suite RHEL, las pruebas como root, los núcleos, el lab, la reproducibilidad y el lab de la cadena en verde. El lab solo corre en
     # tags y ramas feat/release: lanzado a mano en otra rama, que se haya saltado no bloquea la comprobación (nunca en
     # un tag).
-    needs: [test, build-package, test-el, root, kernels, lab, lab-host, reproducible, chain]
+    needs: [test, build-package, test-el, root, kernels, every-test, lab, lab-host, reproducible, second-build, chain]
     if: >-
       ${{ !cancelled()
       && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
       && needs.test.result == 'success' && needs.build-package.result == 'success' && needs.test-el.result == 'success' && needs.root.result == 'success'
+      && needs.every-test.result == 'success' && needs.second-build.result == 'success'
       && needs.kernels.result == 'success' && needs.reproducible.result == 'success' && needs.chain.result == 'success'
       && (needs.lab.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.lab.result == 'skipped'))
       && (needs.lab-host.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.lab-host.result == 'skipped')) }}

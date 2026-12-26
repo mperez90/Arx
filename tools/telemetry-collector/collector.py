@@ -7,6 +7,8 @@ Receives the anonymous reports that Arx installations send only after their owne
     collector.py serve                    HTTP on 127.0.0.1:8787, behind an HTTPS reverse proxy
     collector.py digest [--date D] [--dry-run]   email the digest of day D (default: yesterday, UTC)
     collector.py summary [--days N]       print the summary of the last N days
+    collector.py rates [--days N]         JSON, per finding type: seen, accepted, reverted (only with
+                                          enough installations to say anything)
     collector.py schedule                 run forever: daily digest at DIGEST_AT (UTC) and retention
     collector.py purge                    delete reports older than RETENTION_DAYS
 
@@ -48,6 +50,8 @@ SCHEMA = 1
 MAX_BODY = 16 * 1024
 MAX_DEPTH = 4
 FP_TARGET = 0.1
+MIN_PUBLISH = 30  # installations: below this no rate is given, neither overall nor for one type
+KIND_COUNTS = ("seen", "accepted", "reverted")
 _KEY = re.compile(r"[a-z0-9_]{1,40}")
 _TEXT = re.compile(r"[A-Za-z0-9._+:-]{0,40}")
 _ID = re.compile(r"[0-9a-f]{32}")
@@ -120,6 +124,17 @@ def sanitize(obj, depth: int = 0):
     return _DROP
 
 
+def kind_counts(section) -> dict:
+    """The per-type counters of a report: exactly three whole, non-negative numbers per type. Anything else goes."""
+    out = {}
+    for kind, n in (section.items() if isinstance(section, dict) else ()):
+        if isinstance(kind, str) and _KEY.fullmatch(kind) and isinstance(n, dict):
+            got = {c: n.get(c, 0) for c in KIND_COUNTS}
+            if all(type(v) is int and 0 <= v <= 1_000_000 for v in got.values()):
+                out[kind] = got
+    return out
+
+
 def validate(raw: bytes) -> dict:
     """The sanitized report, or ValueError with the reason. Never echoes the input back."""
     if len(raw) > MAX_BODY:
@@ -139,6 +154,8 @@ def validate(raw: bytes) -> dict:
     clean = sanitize(body)
     if not isinstance(clean, dict):
         raise ValueError("bad shape")
+    if "kinds" in clean:  # older versions do not send it
+        clean["kinds"] = kind_counts(clean["kinds"])
     clean["arx"] = body["arx"]  # ya validada con su patrón: el filtro de direcciones no la toca
     return clean
 
@@ -347,7 +364,42 @@ def summarize(reports: list[dict], title: str, active_7d: int | None = None) -> 
                       or "—"),
               "", "High alerts by kind (top 10)"]
     lines += [f"  {k:<28} {v}" for k, v in kinds.most_common(10)] or ["  —"]
+    per_kind: dict[str, collections.Counter] = {}
+    for r in inst:
+        for k, n in kind_counts(r.get("kinds")).items():
+            per_kind.setdefault(k, collections.Counter()).update(n)
+    worst = sorted(per_kind, key=lambda k: (-(per_kind[k]["accepted"] + per_kind[k]["reverted"]), k))
+    lines += ["", "Accepted or undone by kind (top 10)"]
+    lines += [f"  {k:<28} seen {per_kind[k]['seen']} · accepted {per_kind[k]['accepted']}"
+              f" · reverted {per_kind[k]['reverted']}" for k in worst[:10]] or ["  —"]
     return "\n".join(lines) + "\n"
+
+
+def rates(reports: list[dict], minimum: int = MIN_PUBLISH) -> dict:
+    """What can be published: per finding type, over how many installations it was seen and which part was accepted as
+    normal or undone. Nothing below `minimum` installations, neither the whole nor one type: a rate over a handful of
+    servers says nothing and could point at one of them. An installation adds up all its reports of the period."""
+    each: dict[str, dict[str, dict[str, int]]] = {}
+    for r in reports:
+        if "kinds" not in r:
+            continue
+        mine = each.setdefault(str(r.get("install_id")), {})
+        for kind, n in kind_counts(r["kinds"]).items():
+            acc = mine.setdefault(kind, dict.fromkeys(KIND_COUNTS, 0))
+            for c in KIND_COUNTS:
+                acc[c] += n[c]
+    out: dict = {"installations": len(each), "minimum": minimum, "publishable": len(each) >= minimum, "kinds": {}}
+    if not out["publishable"]:
+        return out
+    for kind in sorted({k for m in each.values() for k in m}):
+        have = [m[kind] for m in each.values() if kind in m]
+        if len(have) < minimum:
+            continue
+        tot = {c: sum(n[c] for n in have) for c in KIND_COUNTS}
+        out["kinds"][kind] = {"installations": len(have), **tot,
+                              "refuted_rate": round(min(1.0, (tot["accepted"] + tot["reverted"]) / tot["seen"]), 4)
+                              if tot["seen"] else None}
+    return out
 
 
 def _gzip_day(root: Path, d: date) -> bytes | None:
@@ -460,6 +512,13 @@ def summary(days: int) -> int:
     return 0
 
 
+def print_rates(days: int) -> int:
+    today = datetime.now(timezone.utc).date()
+    print(json.dumps({"days": days, **rates(load(data_dir(), [today - timedelta(days=i) for i in range(days)]))},
+                     indent=1))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="collector.py", description="Arx improvement-program collector")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -469,6 +528,8 @@ def main(argv: list[str] | None = None) -> int:
     p_d.add_argument("--dry-run", action="store_true", help="print it instead of sending it")
     p_s = sub.add_parser("summary", help="print a summary of recent days")
     p_s.add_argument("--days", type=int, default=7)
+    p_r = sub.add_parser("rates", help="per finding type: seen, accepted, reverted (JSON)")
+    p_r.add_argument("--days", type=int, default=30)
     sub.add_parser("schedule", help="run forever: daily digest and retention")
     sub.add_parser("purge", help="delete reports older than the retention period")
     args = p.parse_args(argv)
@@ -476,6 +537,8 @@ def main(argv: list[str] | None = None) -> int:
         return serve()
     if args.cmd == "digest":
         return digest(args.date, args.dry_run)
+    if args.cmd == "rates":
+        return print_rates(args.days)
     if args.cmd == "schedule":
         return schedule()
     if args.cmd == "purge":

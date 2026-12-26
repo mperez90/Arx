@@ -513,8 +513,7 @@ _TAGS = {
 
 # tipos que se forman en ejecución (los conjuntos de la base, los eventos de la autoprotección, los de los grupos del
 # gate y las propuestas de postura) y que las tablas por tipo de otros módulos nombran
-_RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_unlock_refused", "script", "container",
-            "posture")
+_RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_unlock_refused", "posture")
 
 # tipos de hallazgo sin plan propio (reciben el de por defecto)
 _NO_PLAN = (
