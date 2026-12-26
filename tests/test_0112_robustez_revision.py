@@ -724,7 +724,7 @@ SOFT_CALLS = {
     # la tabla del cortafuegos: con qué puertos y con qué texto quedó entera; sin disco se compara como tras un arranque
     "modules/tablestate.py:pinned", "modules/tablestate.py:_remember",
     # las opciones de cgroup2 de este arranque (en /run); sin sitio, la base es la que ve el guardián al arrancar
-    "modules/selfprotect.py:_cg2_base",
+    "modules/selfprotect.py:_cg2_write",
     # los mínimos del núcleo que se repusieron, para contarlos; sin disco se reponen igual
     "modules/sysctls.py:keep", "modules/sysctls.py:_told",
     # 0.1.2 · lim-red (L2-8, L2-2): memorias de red guardadas para el reinicio; sin disco se pierden como antes

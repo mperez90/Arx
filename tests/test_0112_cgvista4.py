@@ -82,7 +82,8 @@ class TheNewMountAfterGetTree(unittest.TestCase):
 
     def test_other_superblocks(self):
         self.assertEqual(self.kernel(ROOT, magic=0xEF53)[0], "allow")
-        self.assertEqual(self.kernel(ROOT, dev=DEV + 1)[0], "allow")    # el cgroup2 de un contenedor: otro superbloque
+        self.assertEqual(self.kernel(ROOT, dev=DEV + 1)[0], "allow")    # otro s_dev (cgroup2 solo tiene uno en
+        # todo el sistema: el de un contenedor es el mismo, y lo distingue su espacio de cgroups)
         self.assertEqual(self.kernel(ROOT, sb=False)[0], "allow")
 
 
@@ -472,6 +473,7 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
                   mock.patch.object(selfprotect.sys, "platform", "linux"),
                   mock.patch.object(selfprotect.os, "geteuid", lambda: 0, create=True),
                   mock.patch.object(selfprotect, "cg_kind", lambda: None),
+                  mock.patch.object(selfprotect, "_cg2_expected", lambda: []),
                   mock.patch.object(cgroupfs, "cgroup2_options", lambda paths=None: list(self.now)),
                   mock.patch.object(cgroupfs, "restore_options", restore),
                   mock.patch.object(selfprotect.vitals, "report", self.said.append),
