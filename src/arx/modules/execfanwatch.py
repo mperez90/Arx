@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 
+from arx import config
 from arx.modules import fanfd, piprun
 from arx.textio import textlines
 
@@ -42,6 +43,7 @@ AT_FDCWD = -100
 MAX_SNAPSHOTS = 4096
 SNAPSHOT_TTL_S = 120
 MARK_EVERY_S = 300
+MARK_AGAIN_S = 2.0  # al montarse algo se marca en el acto; en una ráfaga de montajes, cada esto
 POLL_MS = 500
 WATCHDOG_STALL_S = 5
 MOUNTINFO = "/proc/self/mountinfo"
@@ -62,8 +64,9 @@ _state = {
     "overflow": 0, "late": 0, "errors": 0, "responses": 0, "last_progress": 0.0,
     "inherited": 0, "vanished": 0,  # avisos de un proceso que ya no estaba en /proc: con identidad heredada / sin ella
     "drained_at": -1.0, "behind_until": 0.0, "behind": 0,
-    "whole_from": 0.0,  # desde cuándo (monotonic) no falta ningún aviso
+    "whole_from": float("inf"),  # desde cuándo (monotonic) no falta ningún aviso
 }
+_marked_at: dict[str, float] = {}  # dispositivo (mayor:menor) → desde cuándo (monotonic) está marcado
 _lock = threading.Lock()
 _snapshots: collections.OrderedDict = collections.OrderedDict()  # secuencia → snapshot; cota estricta
 _by_pid: dict[int, list[int]] = {}  # pid → sus secuencias: reclamar no recorre los MAX_SNAPSHOTS (tormenta de exec)
@@ -546,15 +549,25 @@ def caught_up(timeout: float = 0.2, since: float | None = None) -> bool:
             _progress.wait(min(left, PROGRESS_WAIT_S))
 
 
-def missed(since: float, dirs: tuple = ()) -> bool:
-    """¿Pudo ejecutarse desde `since` (monotonic) un programa de esas carpetas sin que quedara su aviso? Sin lector, con
-    avisos perdidos después, o si no se pudo marcar el montaje de una de ellas."""
+def missed(since: float, dirs) -> bool:
+    """¿Pudo dar poderes desde `since` (monotonic) un programa de esas carpetas sin que quedara el aviso de que se
+    ejecutó? Sin lector, con avisos perdidos después, o si el montaje de una de ellas, o uno que tiene dentro, no estaba
+    marcado (de red, FUSE, recién montado). Uno con nosuid o noexec no los da."""
     if not _state["running"] or _state["whole_from"] > since:
         return True
-    failed = {f["path"] for f in _state["failed"]}
-    mounts = failed.union(_state["marks"])
-    return bool(failed) and any(
-        max((m for m in mounts if d.startswith(m.rstrip("/") + "/")), key=len, default=None) in failed for d in dirs)
+    table = config.mount_table()
+    if not table:
+        return True
+    with _lock:
+        at = dict(_marked_at)
+    out = [not {"nosuid", "noexec"}.isdisjoint(m["opts"].split(",")) or
+           at.get(f"{os.major(m['dev'])}:{os.minor(m['dev'])}", float("inf")) <= since for m in table]
+    for d in dirs:
+        over = [(len(m["point"]), i) for i, m in enumerate(table) if d.startswith(m["point"].rstrip("/") + "/")]
+        if not over or not out[max(over)[1]] or \
+                any(not ok and m["point"].startswith(d) for ok, m in zip(out, table)):
+            return True
+    return False
 
 
 def _shell_rec(pid: int, start: int | None) -> tuple | None:
@@ -592,6 +605,7 @@ def _privileged(efd: int, pid: int) -> None:
     except Exception as _err:  # noqa: BLE001 - la identidad del exec se apunta igual
         from arx.modules import vitals
         vitals.swallowed("execfanwatch._privileged", _err)
+        _state["whole_from"] = time.monotonic()
 
 
 def _notified(efd: int, pid: int, root: str) -> None:
@@ -650,18 +664,30 @@ def _mounts() -> list[tuple[str, str, str]]:
         return []
 
 
+def _mounts_notice() -> int:
+    """Un descriptor que avisa cuando se monta o desmonta algo (POLLPRI, proc(5)); -1 si no hay."""
+    try:
+        return os.open(MOUNTINFO, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return -1
+
+
 def _mark_mounts(libc, fd: int) -> tuple[list[str], list[dict]]:
-    marked, failed = [], []
-    for _, path, _ in _mounts():
+    marked, failed, at = [], [], {}
+    for dev, path, _ in _mounts():
         ctypes.set_errno(0)
         rc = libc.fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
                                 FAN_OPEN_EXEC_PERM if PERMISSION else FAN_OPEN_EXEC, AT_FDCWD, os.fsencode(path))
         if rc == 0:
             marked.append(path)
+            at[dev] = _marked_at.get(dev, time.monotonic())
         else:
             failed.append({"path": path, "errno": ctypes.get_errno()})
     if _state["running"] and _state["fd"] == fd:
         _state["marks"], _state["failed"] = marked, failed
+        with _lock:
+            _marked_at.clear()
+            _marked_at.update(at)
     return marked, failed
 
 
@@ -687,6 +713,7 @@ def _watchdog(fd: int) -> None:
 
 
 def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
+    mounts, changed = _mounts_notice(), False
     try:
         # Marcar activa permisos de inmediato: nunca se hace antes de tener listener y watchdog.
         marked, failed = _mark_mounts(libc, fd)
@@ -696,6 +723,8 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
         _state["last_progress"] = _state["whole_from"] = time.monotonic()
         poll = select.poll()
         poll.register(fd, select.POLLIN)
+        if mounts >= 0:
+            poll.register(mounts, select.POLLPRI | select.POLLERR)
         marked_at = time.monotonic()
         ready.set()
         while _state["running"] and _state["fd"] == fd:
@@ -709,9 +738,11 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                 time.sleep(0.1)
                 continue
             _state["last_progress"] = time.monotonic()
-            if time.monotonic() - marked_at >= MARK_EVERY_S:
+            if any(n == mounts for n, _ in ready_events):
+                changed, ready_events = True, [e for e in ready_events if e[0] != mounts]
+            if time.monotonic() - marked_at >= (MARK_AGAIN_S if changed else MARK_EVERY_S):
                 _mark_mounts(libc, fd)  # montajes nuevos e inodos reemplazados; ADD es idempotente
-                marked_at = time.monotonic()
+                marked_at, changed = time.monotonic(), False
             if not ready_events:
                 continue
             if not _state["running"] or _state["fd"] != fd:
@@ -727,6 +758,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                     if not _state["running"]:
                         break
                     _state["errors"] += 1
+                    _state["whole_from"] = time.monotonic()
                     time.sleep(0.1)
                     continue
                 for mask, efd, pid in parse(data):
@@ -751,6 +783,8 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                 with _progress:
                     _progress.notify_all()
     finally:
+        if mounts >= 0:
+            os.close(mounts)
         ready.set()
         _close(fd)  # también si una excepción inesperada mata al hilo
         fanfd.release(fd)  # solo el lector libera el número, cuando ya no va a leerlo
@@ -778,7 +812,9 @@ def start(root: str) -> str:
     if fd < 0:
         _state["mode"] = "unavailable"
         return "unavailable"
-    _state.update(running=True, fd=fd, mode="full", last_progress=time.monotonic())
+    with _lock:
+        _marked_at.clear()
+    _state.update(running=True, fd=fd, mode="full", last_progress=time.monotonic(), whole_from=float("inf"))
     ready = threading.Event()
     try:
         threading.Thread(target=_listen, args=(libc, fd, root, ready), name="arx-exec-fan", daemon=True).start()
@@ -820,5 +856,5 @@ def stop() -> None:
 def status() -> dict:
     with _lock:
         return {key: (list(value) if isinstance(value, list) else value) for key, value in _state.items()
-                if key != "fd"} | {"snapshots": len(_snapshots),
+                if key not in ("fd", "whole_from")} | {"snapshots": len(_snapshots),
                                    "kind": "permission" if PERMISSION else "notification"}

@@ -254,6 +254,23 @@ class TheNoticesOfAnExec(unittest.TestCase):
             ended(p)
             p.stdout.close()
 
+    def test_what_is_mounted_is_watched_at_once(self):
+        top = tempfile.mkdtemp(dir="/var/tmp")
+        self.addCleanup(shutil.rmtree, top, True)
+        self.assertIn(execfanwatch.start("/"), ("full", "partial"))
+        self.addCleanup(execfanwatch.stop)
+        self.assertFalse(execfanwatch.missed(time.monotonic(), privwatch.SYSTEM_DIRS))
+        for _ in range(2):
+            subprocess.run(["mount", "-t", "tmpfs", "arx-uso", top], check=True)
+            try:
+                before, end = time.monotonic(), time.monotonic() + 10
+                while execfanwatch.missed(time.monotonic(), (top + "/",)) and time.monotonic() < end:
+                    time.sleep(0.02)
+                self.assertFalse(execfanwatch.missed(time.monotonic(), (top + "/",)))
+                self.assertTrue(execfanwatch.missed(before - 1, (top + "/",)))
+            finally:
+                subprocess.run(["umount", top], check=True)
+
     def test_the_cgroup_of_this_session(self):
         """De ahí sale quién administra: con cgroup2 solo y con el árbol híbrido, la de una sesión es la misma."""
         self.assertRegex(privwatch._cgroup(os.getpid()), privwatch._SESSION_SCOPE)

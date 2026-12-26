@@ -117,6 +117,45 @@ class ExecFanWatchTests(unittest.TestCase):
         self.assertTrue(ready.is_set())
         self.assertEqual(order, [("close", 10), ("release", 10)])  # suelta el grupo y, después, su número
 
+    def test_what_is_mounted_is_marked_at_once(self):
+        """El núcleo lo dice en mountinfo; en una ráfaga, no más de una vez cada MARK_AGAIN_S."""
+        for again, want in ((0.0, 3), (60.0, 1)):
+            turns, x = [[(77, 2)], [(77, 2)], []], self.x
+
+            class Poll:
+                def register(self, *a):
+                    pass
+
+                def poll(self, _ms):
+                    if not turns:
+                        x._state["running"] = False
+                        return []
+                    return turns.pop(0)
+
+            x._state.update(running=True, fd=10, marks=[], failed=[])
+            with mock.patch.object(x, "_mark_mounts", return_value=(["/"], [])) as mark, \
+                    mock.patch.object(x, "_mounts_notice", return_value=77), \
+                    mock.patch.object(x.select, "poll", Poll), mock.patch.object(x, "MARK_AGAIN_S", again), \
+                    mock.patch.object(x.os, "close") as close, mock.patch.object(x, "_close"), \
+                    mock.patch.object(x.fanfd, "read") as read, mock.patch.object(x.fanfd, "release"):
+                x._listen(None, 10, "", x.threading.Event())
+            self.assertEqual(mark.call_count, want)
+            close.assert_called_once_with(77)
+            read.assert_not_called()                  # un montaje no es un exec
+
+    def test_since_when_each_mount_is_marked(self):
+        libc = mock.Mock()
+        libc.fanotify_mark.return_value = 0
+        self.x._state.update(running=True, fd=10)
+        self.x._marked_at.clear()
+        self.addCleanup(self.x._marked_at.clear)
+        for now, mounts, want in ((5.0, ("8:1",), {"8:1": 5.0}), (9.0, ("8:1", "7:0"), {"8:1": 5.0, "7:0": 9.0}),
+                                  (12.0, ("7:0",), {"7:0": 9.0})):
+            with mock.patch.object(self.x, "_mounts", return_value=[(d, f"/{d}", "ext4") for d in mounts]), \
+                    mock.patch.object(self.x.time, "monotonic", return_value=now):
+                self.x._mark_mounts(libc, 10)
+            self.assertEqual(self.x._marked_at, want)
+
     def test_start_delegates_marking_to_the_watched_listener_and_requests_nonblock(self):
         _perm = mock.patch("arx.modules.execfanwatch.PERMISSION", True)  # lo que prueba es el modo de permiso
         _perm.start()

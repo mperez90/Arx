@@ -13,7 +13,9 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import cnsilence, execfanwatch, fusefence, privcontent, privwatch, procsig  # noqa: E402
+from arx import config  # noqa: E402
+from arx.modules import (cnsilence, execfanwatch, fusefence, intrusion, privcontent, privwatch,  # noqa: E402
+                         procsig, response)
 from test_0112_cob_kernel import FakeProc, cn_msg  # noqa: E402
 
 MS = 1_000_000
@@ -621,13 +623,34 @@ class NotSeen(Base):
 
     def test_when_one_can_be_missing(self):
         mock.patch.stopall()
-        ok = {"running": True, "whole_from": 10.0, "marks": ["/", "/srv"], "failed": []}
-        for change, want in (({}, False), ({"running": False}, True), ({"whole_from": 12.0}, True),
-                             ({"failed": [{"path": "/data"}]}, False), ({"failed": [{"path": "/usr"}]}, True),
-                             ({"marks": ["/usr"], "failed": [{"path": "/"}]}, True),
-                             ({"failed": [{"path": "/usr/share"}]}, False)):
-            with self.subTest(change), mock.patch.dict(execfanwatch._state, {**ok, **change}):
-                self.assertIs(execfanwatch.missed(11.0, ("/usr/bin/", "/bin/")), want)
+        lines = ("1 0 8:1 / / rw - ext4 /dev/sda1 rw", "2 1 8:2 / /data rw - ext4 /dev/sda2 rw",
+                 "3 1 0:40 / /home rw,nosuid - nfs4 nas:/home rw")
+        usr, snap = "4 1 0:41 / /usr rw - nfs4 nas:/usr rw", "5 1 7:0 / /snap/snapd/9 ro - squashfs /dev/loop0 ro"
+        for why, more, at, state, want in (
+                ("todo marcado", (), {"8:1": 1.0}, {}, False), ("sin lector", (), {"8:1": 1.0}, {"running": False}, True),
+                ("se perdió alguno", (), {"8:1": 1.0}, {"whole_from": 12.0}, True), ("la raíz, sin marcar", (), {}, {}, True),
+                ("uno que no se puede marcar", (usr,), {"8:1": 1.0}, {}, True),
+                ("uno recién montado", (snap,), {"8:1": 1.0}, {}, True),
+                ("y marcado después", (snap,), {"8:1": 1.0, "7:0": 12.0}, {}, True),
+                ("y marcado antes", (snap,), {"8:1": 1.0, "7:0": 10.0}, {}, False),
+                ("lo de debajo de otro", (usr.replace("0:41", "8:1"),), {"8:1": 1.0}, {}, False),
+                ("uno que no los da", (snap.replace(" ro -", " ro,nosuid -"),), {"8:1": 1.0}, {}, False)):
+            table = config.parse_mountinfo("\n".join((*lines, *more)))
+            with self.subTest(why), mock.patch.dict(execfanwatch._marked_at, at, clear=True), \
+                    mock.patch.dict(execfanwatch._state, {"running": True, "whole_from": 10.0, **state}), \
+                    mock.patch.object(config, "mount_table", return_value=table):
+                self.assertIs(execfanwatch.missed(11.0, ("/usr/bin/", "/snap/")), want)
+        with mock.patch.dict(execfanwatch._state, {"running": True, "whole_from": 10.0}), \
+                mock.patch.object(config, "mount_table", return_value=None):
+            self.assertTrue(execfanwatch.missed(11.0, ("/usr/bin/",)))
+
+    def test_it_is_only_evidence(self):
+        self.assertIsNone(self.uid(enforce=True))
+        privwatch.on_exec(300, 1002 * MS)
+        f, = privwatch.take()
+        self.assertEqual(intrusion.signal_of(f), (intrusion.PRIVESC, 2))
+        self.assertEqual(response.classify(f)["tier"], 0)
+        self.assertEqual(intrusion.signal_of({**f, "target": {**f["target"], "via": "connector"}})[1], 3)
 
 
 class Auxv(Base):

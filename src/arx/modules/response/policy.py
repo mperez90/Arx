@@ -207,6 +207,9 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
     if kind == "container_drift" and finding.get("sev") in ("info", "low"):
         return {"tier": 0, "action": tr("log and alert (started from outside the container)"), "reversible": True,
                 "why": tr("docker exec / kubectl exec from the host: an administrator, not the application")}
+    if kind in ("uid_elevation", "gid_elevation") and (finding.get("target") or {}).get("via") == "unseen":
+        return {"tier": 0, "action": tr("log and alert (nothing is stopped)"), "reversible": True,
+                "why": tr("doas, pkexec or newgrp look the same when the notice of which program was opened is missing")}
     unproven = ""
     if kind == "login_users":
         # root, cuentas de sistema y la última de administración no se bloquean: no se ofrece lo que no se ejecutaría

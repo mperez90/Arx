@@ -962,7 +962,8 @@ def _gave(tgid: int, birth: int, want_gid: int | None, proc: str, ts: int) -> tu
         if given:
             _queue_verify(r["path"])
             return r["path"], given, r["st"]
-    if not read or execfanwatch.missed(ts / 1e9 - OPENING_S, SYSTEM_DIRS):
+    if not read or execfanwatch.missed(ts / 1e9 - OPENING_S, {
+            *SYSTEM_DIRS, *(os.path.dirname(p).rstrip("/") + "/" for p in _state["known_suid"])}):
         return "", "unseen", None
     return None
 
