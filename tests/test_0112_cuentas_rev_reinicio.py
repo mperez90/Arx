@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, config, totp  # noqa: E402
-from arx.modules import selfprotect  # noqa: E402
+from arx.modules import gate, selfprotect  # noqa: E402
 from test_0112_cuentas_gate import KEY, LKEY, _Gate, code_at  # noqa: E402
 from test_0112_gate_vuelve import FakeSet  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
@@ -591,6 +591,7 @@ class TheAccountsItStartedWith(_Restart):
     def test_a_gate_that_leaves_waits_until_the_guard_has_noted_the_change(self):
         guard = {"pid": 4242}
         with mock.patch.object(selfprotect, "ask_gate", self.ask), \
+                mock.patch.object(selfprotect, "shutting_down", lambda: False), \
                 mock.patch.object(selfprotect, "is_service", lambda pid: True), \
                 mock.patch.object(selfprotect, "known_main", lambda unit: guard["pid"]):
             self.start()
@@ -599,6 +600,14 @@ class TheAccountsItStartedWith(_Restart):
             self.assertEqual(self.k._accounts_followed, self.ask({"op": "status"})["accounts"])
             self.add_one()
             self.assertFalse(self.k.wait_followed(0.0), "el guardián aún no lo sabe")
+            self.k.events = []
+            self.assertFalse(self.k.wait_followed(0.12))
+            self.assertEqual([e["action"] for e in self.k.events], ["self_accounts_follow"], "se lo pide, una vez")
+            self.assertIn(b'"action": "self_accounts_follow"', gate.ACCOUNT_ACTIONS)
+            with mock.patch.object(selfprotect, "shutting_down", lambda: True):
+                began = time.monotonic()
+                self.assertFalse(self.k.wait_followed(20.0), "en un apagado no se espera")
+                self.assertLess(time.monotonic() - began, 10.0)
             t = threading.Timer(0.2, selfprotect.follow_accounts)
             t.start()
             try:

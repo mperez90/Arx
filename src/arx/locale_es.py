@@ -8609,8 +8609,8 @@ ES = {
     "unlock, then  sudo systemctl restart arx":
         "los procesos de Arx van en su propia unidad. Arx sigue vigilando; vuelve a su sitio con un reinicio:  "
         "sudo arx protect unlock, y luego  sudo systemctl restart arx",
-    "Arx's gate was restarted while the guardian kept running (the Arx accounts are the same)":
-        'el gate de Arx se reinició mientras el guardián seguía en marcha (las cuentas de Arx son las mismas)',
+    "Arx's gate was restarted while the guardian kept running (it came back with the same Arx accounts)":
+        'el gate de Arx se reinició mientras el guardián seguía en marcha (volvió con las mismas cuentas de Arx)',
     'a gate that hung and systemd restarted, or someone with root restarting it: while it is down nothing protects Arx in the kernel. If nobody did it, look at:  journalctl -u arx-gate':
         'un gate que se colgó y systemd reinició, o alguien con root reiniciándolo: mientras está caído nada protege a Arx en el núcleo. Si no fue nadie, mira:  journalctl -u arx-gate',
     'systemd names {pid} ({what}) as the main process of {unit}, and it is not Arx: the gate does not take it':
