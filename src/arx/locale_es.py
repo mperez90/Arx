@@ -16345,6 +16345,10 @@ ES = {
         'no se han cargado las reglas de nftables que leen a qué nombre llama cada conexión cifrada: lo que se envía se cuenta por dirección',
     'what Arx cannot open it compares whole':
         'lo que Arx no puede abrir lo compara entero',
+    '90-day record: {who}, a step of {what} ({step})':
+        'registro de 90 días: {who}, un paso de {what} ({step})',
+    '90-day record: {who}, steps that no longer count: {n}':
+        'registro de 90 días: {who}, pasos que ya no cuentan: {n}',
     'the 90-day record of steps is gone':
         'el registro de pasos de 90 días ha desaparecido',
     'the 90-day record of steps does not carry the seal of Arx':

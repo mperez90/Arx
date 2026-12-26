@@ -293,6 +293,15 @@ class FromTheChain(ib.Base):
 
 
 class Said(Book):
+    def test_the_lines_that_go_out_say_whose_step_and_which(self):
+        from arx.export import schema
+        self.put(step("user:bob", 0, "privesc", 3))
+        riskbook.forget_subject("user:bob", "ana", self.at(1))
+        with open(response._incidents_path()) as f:
+            out = {e["kind"]: e["detail"] for e in map(schema.event_of, map(json.loads, f))}
+        self.assertEqual(out["risk_step"], "registro de 90 días: user:bob, un paso de escalada de privilegios (integrity)")
+        self.assertEqual(out["risk_forgot"], "registro de 90 días: user:bob, pasos que ya no cuentan: 1")
+
     def test_the_story_of_an_account_is_one_of_its_signals(self):
         from arx.modules import users
         fact = users.signal_fact({"code": "slow_story", "text": "x", "evidence": {"classes": ["access", "exec"]}})
