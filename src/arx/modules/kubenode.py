@@ -44,7 +44,7 @@ KUBELET_PORTS = (10250, 10255)
 FAN_OPEN, FAN_Q_OVERFLOW = 0x20, 0x4000
 FAN_MARK_ADD, FAN_MARK_FILESYSTEM = 0x1, 0x100
 FAN_INIT = 0x1 | 0x2 | 0x20      # CLOEXEC, NONBLOCK, UNLIMITED_MARKS; clase de aviso (no de permiso)
-EVENTS_MAX, EXECS_MAX, VOLUMES_MAX = 4096, 2048, 2048
+EVENTS_MAX, EXECS_MAX, VOLUMES_MAX = 4096, 4096, 2048
 SAME_PID_S = 10                  # más tarde, ese pid podría ser ya de otro
 YOUNG_S = 900                    # el arranque de un contenedor: lo que hace una carga nueva en ese rato es su costumbre
 FLOWS_EVERY_S = 60
@@ -56,7 +56,7 @@ _VOLUME = re.compile(r"/pods/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 _INTERPRETER = re.compile(r"^(?:python|perl|ruby|node|nodejs|php|sh|bash|dash|ash|zsh|ksh|busybox|toybox|lua)[\d.]*$")
 
 _events: collections.deque = collections.deque(maxlen=EVENTS_MAX)
-_execs: collections.deque = collections.deque(maxlen=EXECS_MAX)      # quién era cada pid de un contenedor, aunque ya haya muerto
+_execs: collections.deque = collections.deque(maxlen=EXECS_MAX)      # quién era cada pid, aunque ya haya muerto
 _audit_ids: collections.deque = collections.deque(maxlen=4096)       # una petición larga deja dos líneas
 _state: dict = {"fd": -1, "mode": "off", "volumes": {}, "marked": set(), "told": {}, "flows_at": None, "lost": 0, "errors": 0}
 
@@ -209,12 +209,18 @@ def note(pod: str | None, pid: int, now: float | None = None) -> None:
     _events.append(ev)
 
 
-def note_exec(pid: int, exe: str) -> None:
-    """Desde el aviso de cada exec dentro de un contenedor: un `cat` puede haber terminado cuando se lee su apertura."""
+def note_exec(pid: int, ev: dict | None = None) -> None:
+    """Desde el aviso de cada exec: un `cat` puede haber terminado cuando se lee su apertura. `ev`: lo que ya se sabe de él si
+    es de un servicio, por si ha terminado antes de llegar aquí."""
     if _state["mode"] != "on":
         return
     try:
-        _execs.append({**who(pid), "exe": exe, "seen": time.time()})
+        rec = who(pid)
+        if ev and (not rec.get("exe") or rec.get("start") != ev.get("start")):
+            rec = {"pid": pid, "exe": ev.get("exe"), "start": ev.get("start"), "argv": list(ev.get("argv") or []), "nspid": "",
+                   "uid": ev.get("uid"), "cgroup": f"0::/system.slice/{ev['unit']}\n"}
+        if rec.get("exe"):
+            _execs.append({**rec, "seen": time.time()})
     except Exception as err:  # noqa: BLE001 - el hilo de los exec no se para por esto
         vitals.swallowed("kubenode.note_exec", err)
 
@@ -615,6 +621,9 @@ _WANTED = re.compile(rb'"resource":\s*"(?:roles|clusterroles|rolebindings|cluste
                      rb'|"subresource":\s*"(?:exec|attach|portforward)"')
 _RBAC = frozenset({"roles", "clusterroles", "rolebindings", "clusterrolebindings"})
 _OWN = re.compile(r"^system:(?:apiserver|kube-controller-manager|serviceaccount:kube-system:[a-z0-9-]+-controller)$")
+# lo que k3s vuelve a aplicar de sí mismo, desde el propio nodo, cada vez que arranca o cambia de versión: se anota sin alarma
+_K3S = ("system:k3s-supervisor", ("127.0.0.1", "::1"), re.compile(
+    r"^(?:cluster)?role(?:binding)? (?:kube-system/)?(?:(?:system:)?k3s-[a-z0-9-]+|clustercidrs-node|kube-apiserver-kubelet-admin|helm-kube-system-[a-z0-9-]+)$"))
 
 
 def _follow(path: str) -> list[bytes]:
@@ -758,7 +767,8 @@ def judge_changes(changes: list[dict], known, learning: bool) -> tuple[list[dict
         # de una persona: si ya consta algo suyo de la misma clase en ese espacio de nombres, otro nombre no es otra cosa
         near = {f"{kind}|{user}|{w.rpartition('/')[0]}/" if "/" in w else None for w in whats}
         usual = f"{kind}|{user}" in known or not robot and None not in near and all(any(k.startswith(n) for k in known) for n in near)
-        sev = "high" if nobody or admin and robot else "info" if kind != "rbac" and usual else "med"
+        own = user == _K3S[0] and not admin and all(c["from"] in _K3S[1] and _K3S[2].match(c["what"]) for c in rows)
+        sev = "high" if nobody or admin and robot else "info" if own or kind != "rbac" and usual else "med"
         what = ", ".join(whats[:6]) + (f" (+{len(whats) - 6})" if len(whats) > 6 else "")
         origin = next((c["from"] for c in rows if c["from"]), "?")
         if kind == "rbac":

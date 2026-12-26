@@ -145,6 +145,7 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
         return None
     _ctr_budget["n"] += 1
     _state["ctr_checked"] += 1
+    kubenode.note_exec(pid)   # 0.1.3: en un nodo de Kubernetes, quién era ese pid, esté en un contenedor o en una sesión
     box = containers.identify(_read(f"{proc_root}/{pid}/cgroup"))
     if not box or box.get("runtime") in containers.SYSTEM_CONTAINERS:
         return None
@@ -160,7 +161,6 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
         exe = os.readlink(f"{proc_root}/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
         return None
-    kubenode.note_exec(pid, exe)   # 0.1.3: en un nodo de Kubernetes, quién era ese pid
     upper, image = containers.layers(pid, box)
     volume, how, drift = None, None, containers.drifted(exe, upper)
     if not drift:
@@ -1371,6 +1371,7 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool =
     if not ev:
         return None
     _remember(ev)  # identidad fuerte: un lector efímero no hereda nunca un pid reutilizado
+    kubenode.note_exec(pid, ev)   # 0.1.3: en un nodo de Kubernetes, qué servicio era ese pid
     ev["preauth"] = sshd_preauth(ev)
     ev["sure"] = sshd_sure() if ev["preauth"] else True
     hot = None

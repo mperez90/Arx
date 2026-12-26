@@ -126,9 +126,9 @@ class Tokens(Node):
 
     def test_a_process_that_ended_is_known_by_its_exec(self):
         kubenode._state["mode"] = "on"
-        with mock.patch.object(kubenode, "who", lambda pid: {"pid": pid, "argv": ["cat"], "nspid": "9", "start": 9 * 10**6, "cgroup": CG}), \
+        with mock.patch.object(kubenode, "who", lambda pid: {"pid": pid, "exe": "/bin/cat", "argv": ["cat"], "nspid": "9", "start": 9 * 10**6, "cgroup": CG}), \
              mock.patch.object(kubenode.time, "time", lambda: 999.0):
-            kubenode.note_exec(200, "/bin/cat")
+            kubenode.note_exec(200)
         self.read(None)
         self.assertEqual(self.judge()[0][0]["item"], "pod:shop/web|/bin/cat")
 
@@ -137,6 +137,32 @@ class Tokens(Node):
         self.assertEqual(self.judge(known={"pod:shop/web|/app/helper"})[0], [])
         self.read(None)
         self.assertEqual(self.judge()[0][0]["item"], "pod:shop/web|?")
+
+    def test_a_brief_reader_of_the_host_has_a_name_and_is_told_even_with_habits(self):
+        kubenode._state["mode"] = "on"
+        service = {"pid": 300, "start": 77, "exe": "/usr/bin/head", "argv": [], "unit": "copia.service"}
+        session = {"pid": 300, "start": 88, "exe": "/usr/bin/head", "argv": ["head"], "nspid": "300", "uid": 0,
+                   "cgroup": "0::/user.slice/user-0.slice/session-3.scope\n"}
+        for now, ev, item in (({"pid": 300}, service, "unit:copia.service"), (session, service, "unit:copia.service"),
+                              (session, None, "uid:root")):
+            with self.subTest(item=item, now=now), mock.patch.object(kubenode, "who", lambda pid, now=now: dict(now)), \
+                    mock.patch.object(kubenode.time, "time", lambda: 999.0):
+                kubenode._execs.clear()
+                kubenode._state["told"].clear()
+                kubenode.note_exec(300, ev)
+                kubenode._events.append({"pod": UID, "pid": 300, "at": 999.0})
+                (f,), _ = self.judge(known={"pod:shop/web|/app/helper"})
+                self.assertEqual((f["item"], f["sev"]), (f"pod:shop/web|{item}|/usr/bin/head", "med"))
+
+    def test_every_exec_of_the_host_is_noted(self):
+        from arx.modules import execwatch
+        seen = []
+        with tempfile.TemporaryDirectory() as proc, mock.patch.object(kubenode, "note_exec", lambda *a: seen.append(a)):
+            os.makedirs(f"{proc}/300")
+            with open(f"{proc}/300/cgroup", "w") as fh:
+                fh.write("0::/user.slice/user-0.slice/session-3.scope\n")
+            self.assertIsNone(execwatch.container_exec(300, proc, now=1e9))
+        self.assertEqual(seen, [(300,)])
 
     def test_the_owner_without_logs_is_its_image(self):
         with mock.patch.object(containers, "pod_of", lambda cg, logs=None: "pod-11111111"):
@@ -147,7 +173,7 @@ class Tokens(Node):
         self.read(exe, argv, cgroup=cgroup, **k)
         return [(f["item"], f["sev"]) for f in self.judge(known=["pod:shop/api|unit:backup.service|/usr/bin/restic",
                                                                  "pod:shop/api|unit:backup.service|/usr/bin/bash -c",
-                                                                 "pod:shop/api|user:ana|/usr/bin/restic"])[0]]
+                                                                 "pod:shop/api|uid:ana|/usr/bin/restic"])[0]]
 
     def test_the_same_service_reading_another_pod_is_the_same_habit(self):
         unit = "0::/system.slice/backup.service\n"
@@ -164,9 +190,9 @@ class Tokens(Node):
         for at, item in ((1005.0, "pod:shop/web|/bin/cat"), (1500.0, "pod:shop/web|?")):
             kubenode.reset()
             kubenode._state["mode"] = "on"
-            with mock.patch.object(kubenode, "who", lambda pid: {"pid": pid, "argv": ["cat"], "nspid": "9", "start": 9 * 10**6, "cgroup": CG}), \
+            with mock.patch.object(kubenode, "who", lambda pid: {"pid": pid, "exe": "/bin/cat", "argv": ["cat"], "nspid": "9", "start": 9 * 10**6, "cgroup": CG}), \
                  mock.patch.object(kubenode.time, "time", lambda: 1000.0):
-                kubenode.note_exec(200, "/bin/cat")
+                kubenode.note_exec(200)
             self.read(None, at=at)
             (f,), _ = self.judge(known={"pod:shop/web|/app/helper"}, now=at)
             self.assertEqual((f["item"], f["sev"]), (item, "med"))
@@ -324,6 +350,23 @@ class Audit(Node):
         out, _ = self.changes()
         self.assertEqual([(f["kind"], f["item"], f["sev"]) for f in out], [("kube_rbac_change", "rbac|alice|rolebinding shop/ops", "med")])
         self.assertEqual(self.changes(), ([], set()))
+
+    def test_what_k3s_applies_of_itself_is_told_without_alarm(self):
+        me = "system:k3s-supervisor"
+        for user, origin, res, name, ns, role, sev in (
+                (me, "127.0.0.1", "rolebindings", "k3s-cloud-controller-manager-authentication-reader", "kube-system", None, "info"),
+                (me, "127.0.0.1", "clusterroles", "system:k3s-controller", None, None, "info"),
+                (me, "127.0.0.1", "clusterroles", "system:k3s-controller", None, "cluster-admin", "med"),
+                (me, "192.0.2.7", "clusterroles", "system:k3s-controller", None, None, "med"),
+                (me, "127.0.0.1", "clusterroles", "ops", None, None, "med"),
+                (me, "127.0.0.1", "rolebindings", "k3s-x", "shop", None, "med"),
+                ("alice", "127.0.0.1", "clusterroles", "system:k3s-controller", None, None, "med")):
+            with self.subTest(user=user, origin=origin, name=name, role=role):
+                e = {"auditID": f"{user}{origin}{name}{role}", "stage": "ResponseComplete", "verb": "patch", "user": {"username": user}, "sourceIPs": [origin],
+                     "objectRef": {"resource": res, "name": name, **({"namespace": ns} if ns else {})}, "responseStatus": {"code": 200},
+                     **({"requestObject": {"roleRef": {"name": role}}} if role else {})}
+                (f,), _ = kubenode.judge_changes([kubenode.change_of(json.dumps(e).encode())], {}, False)
+                self.assertEqual(f["sev"], sev)
 
     def test_a_rotation_loses_nothing(self):
         self.changes()
