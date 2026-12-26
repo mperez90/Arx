@@ -292,10 +292,16 @@ class TheKernelTellsTheGate(unittest.TestCase):
         got, sent, _vm_ = self.kernel(B.remount_program, 1)
         self.assertEqual((got, struct.unpack_from("<I", sent[0], 8)[0]), ("allow", B.CG2_HOOK_REMOUNT))
 
-    def test_not_from_another_cgroup_namespace(self):
-        for prog in (B.cg2opts_program, B.remount_program):
-            got, sent, _vm_ = self.kernel(prog, ROOT, ns=4026532111)
-            self.assertEqual((got, sent), ("allow", []), prog.__name__)
+    def test_a_new_mount_from_another_cgroup_namespace_passes(self):
+        """Comparte el superbloque pero no le cambia las opciones."""
+        got, sent, _vm_ = self.kernel(B.cg2opts_program, ROOT, ns=4026532111)
+        self.assertEqual((got, sent), ("allow", []))
+
+    def test_a_remount_from_another_cgroup_namespace_does_not(self):
+        """Un remontaje desde un contenedor con su espacio de cgroups le cambiaría el superbloque a todo el sistema."""
+        got, sent, _vm_ = self.kernel(B.remount_program, ROOT, ns=4026532111)
+        self.assertEqual((got, len(sent)), ("deny", 1))
+        self.assertEqual(struct.unpack_from("<III", sent[0], 0), (bpfring.KIND_CG2_OPTIONS, ROOT, B.CG2_HOOK_REMOUNT))
 
     def test_not_for_other_filesystems(self):
         for prog in (B.cg2opts_program, B.remount_program):
@@ -600,7 +606,7 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
 class TheGuardiansWatch(unittest.TestCase):
     """bpflsm.Cg2Watch: el mismo aviso, del superbloque de cgroup2 del sistema, sin decidir nada."""
 
-    def run_watch(self, pid, magic=B.CGROUP2_MAGIC, dev=DEV, ns=B.INIT_CGROUP_NS):
+    def run_watch(self, pid, magic=B.CGROUP2_MAGIC, dev=DEV, ns=B.INIT_CGROUP_NS, hook=B.CG2_HOOK_MOUNT):
         vm, tables = _vm(pid, ns=ns)
         vm.maps = {**MAPS, "lost": LOST}
         vm.keysize = {**KEYS, "lost": 4}
@@ -611,7 +617,7 @@ class TheGuardiansWatch(unittest.TestCase):
         vm.put(ctx, 8, block)
         vm.put(block + OFF["s_magic"], 8, magic)
         vm.put(block + OFF["s_dev"], 4, dev)
-        got = run_prog(B.cg2watch_program(OFF, 0, DEV, (RING, LOST), B.CG2_HOOK_MOUNT), ctx, vm)
+        got = run_prog(B.cg2watch_program(OFF, 0, DEV, (RING, LOST), hook), ctx, vm)
         return got, sent
 
     def test_it_tells_and_lets_everything_pass(self):
@@ -623,9 +629,14 @@ class TheGuardiansWatch(unittest.TestCase):
                                                                       B.CG2_HOOK_MOUNT))
 
     def test_only_the_systems_cgroup2(self):
-        self.assertEqual(self.run_watch(ROOT, ns=4026532111), ("allow", []))     # desde otro espacio no cambian
+        self.assertEqual(self.run_watch(ROOT, ns=4026532111), ("allow", []))     # un montaje nuevo no las cambia
         self.assertEqual(self.run_watch(ROOT, magic=0xEF53), ("allow", []))
         self.assertEqual(self.run_watch(ROOT, dev=DEV + 1), ("allow", []))
+
+    def test_a_remount_from_any_cgroup_namespace(self):
+        got, sent = self.run_watch(ROOT, ns=4026532111, hook=B.CG2_HOOK_REMOUNT)
+        self.assertEqual((got, len(sent)), ("allow", 1))
+        self.assertEqual(struct.unpack_from("<III", sent[0], 0), (bpfring.KIND_CG2_OPTIONS, ROOT, B.CG2_HOOK_REMOUNT))
 
 
 class NothingIsDeniedOnANormalBoot(unittest.TestCase):

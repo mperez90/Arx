@@ -2,3 +2,4 @@
 # trabajo corre lo que .github/skips/test.txt dice que «corre en el trabajo root»; si allí se salta algo que no está
 # aquí, falla (scripts/run_tests.py, ARX_TESTS_SKIPS).
 test_0112_cgvista4_root.ContainersStartWithEverythingOn.test_a_docker_container  # en las imágenes de kernels.yml sin docker (Rocky 10)
+test_0112_cgvista4_root.OnTheRealKernel.test_a_container_with_its_cgroup_namespace_does_not_remount_the_systems  # en las imágenes de kernels.yml sin docker (Rocky 10)

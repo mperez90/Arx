@@ -2058,8 +2058,10 @@ def remount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, ar
     """rev-cgvista3 (3b): sb_remount(sb, …) del superbloque de cgroup2 (mount -o remount, o fspick + RECONFIGURE): sus
     opciones son de todo el sistema (nsdelegate, memory_recursiveprot…). Con el papel de los topes de encima: pid 1
     pasa siempre (systemd las pone al arrancar), Arx también (repone las suyas) y lo demás con la ventana. r8 = 1 (la
-    raíz del árbol), r7 = MOUNT_MARK. `dev`: el s_dev del superbloque de cgroup2 del sistema; el de un contenedor con su
-    propio espacio de cgroups es otro superbloque y sus opciones no salen de él."""
+    raíz del árbol), r7 = CGOPTS_MARK. `dev`: el s_dev del superbloque de cgroup2 del sistema. Desde cualquier espacio
+    de cgroups: un contenedor con el suyo comparte ese superbloque, y su remontaje (sin bind) le pondría el solo lectura
+    o las opciones a todo el sistema (runc y systemd-nspawn ponen de solo lectura su montaje con bind, que no pasa por
+    aquí)."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(2, 6, 8 * arg),                 # struct super_block *
@@ -2067,7 +2069,6 @@ def remount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, ar
         ldx_dw(3, 2, off["s_magic"]),
         ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
         *([ldx_w(3, 2, off["s_dev"]), ("jne32_imm", 3, dev, "allow")] if dev is not None else []),
-        *_from_init_cgns(off),                 # desde otro espacio de cgroups no cambian
         *_cg2_event(ring, CG2_HOOK_REMOUNT),   # antes de que cambien: el gate vuelve a mirar en seguida
         mov_imm(8, 1),
         st_w(10, -8, ROLE_SLICE_LIMITS),
@@ -2080,8 +2081,9 @@ def cg2opts_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, ar
                     ring: tuple[int, int] | None = None) -> bytes:
     """cgvista4: sb_set_mnt_opts(sb, …) con el superbloque de cgroup2 del sistema (su s_dev): alguien lo montó otra vez
     (mount(2) o fsopen + FSCONFIG_CMD_CREATE) y get_tree ya aplicó sus opciones a todo el sistema. A quien no es pid 1
-    ni Arx (ni tiene la ventana) se le niega el montaje mismo (falla y no se queda con él); el gate repone las opciones.
-    Un cgroup2 de otro espacio de cgroups (un contenedor) es otro superbloque. r8 = 1, r7 = CGOPTS_MARK."""
+    ni Arx (ni tiene la ventana) se le niega el montaje mismo (falla y no se queda con él); el guardián repone las
+    opciones. Desde otro espacio de cgroups (un contenedor con el suyo, systemd-nspawn) el montaje comparte el mismo
+    superbloque pero no le cambia las opciones: pasa. r8 = 1, r7 = CGOPTS_MARK."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(2, 6, 8 * arg),                 # struct super_block *
@@ -2111,7 +2113,7 @@ def cg2watch_program(off: dict, arg: int, dev: int, ring: tuple[int, int], hook:
         ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
         ldx_w(3, 2, off["s_dev"]),
         ("jne32_imm", 3, dev, "allow"),
-        *_from_init_cgns(off),
+        *(_from_init_cgns(off) if hook == CG2_HOOK_MOUNT else []),   # un remontaje, desde cualquier espacio
         *_cg2_event(ring, hook),
         "allow",
         mov_imm(0, 0),
@@ -2164,8 +2166,9 @@ MS_MOVE = 0x2000
 def newcg2_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, type_arg: int, flags_arg: int) -> bytes:
     """cgvista4: sb_mount(dev, path, type, flags, data) de un montaje NUEVO de tipo «cgroup2» desde el espacio de cgroups
     inicial: se niega antes de get_tree (las opciones no llegan a cambiar) a quien no es pid 1 ni Arx. Desde otro
-    espacio de cgroups (un contenedor con el suyo) es otro superbloque: pasa. Un remontaje, un bind, un move o un
-    cambio de propagación no montan nada nuevo. `type` es la copia del núcleo (copy_mount_string)."""
+    espacio de cgroups (un contenedor con el suyo) comparte el superbloque pero no le cambia las opciones: pasa. Un
+    remontaje, un bind, un move o un cambio de propagación no montan nada nuevo. `type` es la copia del núcleo
+    (copy_mount_string)."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(4, 6, 8 * flags_arg),

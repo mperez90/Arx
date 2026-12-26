@@ -85,9 +85,10 @@ class _Loaded(unittest.TestCase):
             "· ganchos:", getattr(cls.sg, "cg2opts_guarded", None), "remount", getattr(cls.sg, "remount_guarded", None))
         # el guardián, como en marcha: su base (la de este arranque) y su propio aviso del núcleo
         cls.said = []
+        cls.rundir = tempfile.TemporaryDirectory()        # su base (cg2-options.json) se va con la clase
         cls.patches = [mock.patch.object(selfprotect.vitals, "report", cls.said.append),
                        mock.patch.object(selfprotect.config, "run_dir",
-                                         lambda d=__import__("pathlib").Path(tempfile.mkdtemp()): d)]
+                                         lambda d=__import__("pathlib").Path(cls.rundir.name): d)]
         for p in cls.patches:
             p.start()
         selfprotect._cgopts.update(opts=None, told=None, at=None)
@@ -102,6 +103,7 @@ class _Loaded(unittest.TestCase):
             selfprotect._cgwatch["watch"].close()
         for p in cls.patches:
             p.stop()
+        cls.rundir.cleanup()
         cls.stop.set()
         cls.sg.close()
         bpfring.close()
@@ -129,7 +131,6 @@ class _Loaded(unittest.TestCase):
         if got:
             say("negado:", got)
         return got
-
 
 
 @unittest.skipUnless(REAL, "root en Linux con systemd y bpf en lsm=")
@@ -217,6 +218,42 @@ class OnTheRealKernel(_Loaded):
         self.assertIn("montado", r.stdout, "desde su propio espacio de cgroups sus opciones no cambian: pasa")
         self.assertEqual(self.settled(), self.start)
 
+    def test_a_container_with_its_cgroup_namespace_does_not_remount_the_systems(self):
+        """Comparte el superbloque: un remontaje sin bind desde dentro le pondría el solo lectura a todo el sistema.
+        Falla, y en el sistema sigue en rw."""
+        if not shutil.which("docker"):
+            self.skipTest("sin docker")
+        self.assertTrue(getattr(self.sg, "remount_guarded", False), "sin el gancho del remontaje")
+
+        def host_rw():
+            got = run("findmnt", "-no", "OPTIONS", CG).stdout.strip().split(",")
+            return got[:1] == ["rw"] and "ro" not in got
+
+        def put_back():
+            if not host_rw():
+                say("el sistema quedó de solo lectura · se repone")
+                self.sg.unlock(time.monotonic_ns() + 10_000_000_000)
+                try:
+                    run("mount", "-o", "remount,rw", "none", CG)
+                finally:
+                    self.sg.unlock(0)
+        self.addCleanup(put_back)
+        self.assertTrue(host_rw())
+        r = run("docker", "run", "--rm", "--privileged", "debian:12",
+                "sh", "-c", "mount -o remount,ro /sys/fs/cgroup && echo ro || echo no", timeout=300)
+        self.assertEqual(r.returncode, 0)
+        denied = self.denied()
+        say("remontaje desde un contenedor con su espacio de cgroups:", r.stdout.strip(), "· negado:", denied)
+        self.assertEqual(r.stdout.strip().splitlines()[-1:], ["no"])
+        # lo niega el gancho: el núcleo solo lo rechaza (EBUSY) si alguien tiene un fichero de cgroup2 abierto para
+        # escribir, como el memory.pressure de un systemd reciente
+        self.assertEqual([a["comm"] for a in denied], ["mount"])
+        self.assertTrue(host_rw(), "/sys/fs/cgroup del sistema en solo lectura")
+        group = os.path.join(CG, f"arx-prueba-{os.getpid()}")
+        os.mkdir(group)                                # el sistema sigue pudiendo crear cgroups
+        os.rmdir(group)
+        self.assertEqual(self.settled(), self.start)
+
 
 def _engine() -> str | None:
     """docker o, si no lo hay, podman (como root): con qué se hace el árbol de la máquina de nspawn."""
@@ -256,35 +293,62 @@ class ContainersStartWithEverythingOn(_Loaded):
         engine = _engine()
         if not (shutil.which("systemd-nspawn") and engine):
             self.skipTest("sin systemd-nspawn, o sin docker ni podman para hacer su árbol")
-        d = tempfile.mkdtemp(prefix="arx-nspawn-")
-        self.addCleanup(shutil.rmtree, d, True)
-        name = os.path.basename(d)
+        top = tempfile.mkdtemp(prefix="arx-nspawn-")   # el árbol, dentro: nspawn deja su .#<árbol>.lck al lado
+        self.addCleanup(shutil.rmtree, top, True)
+        name = os.path.basename(top)
+        d = os.path.join(top, name)
+        os.mkdir(d)
+        os.chmod(d, 0o755)      # es la «/» de la máquina: en 0700, su dbus (con su propia cuenta) no puede entrar
         r = run(engine, "run", "--name", name, self.IMAGE, "sh", "-c",
                 "apt-get update -qq && apt-get install -y -qq systemd systemd-sysv dbus >/dev/null", timeout=600)
         self.addCleanup(run, engine, "rm", "-f", name)
         self.assertEqual(r.returncode, 0)
         exp = subprocess.Popen([engine, "export", name], stdout=subprocess.PIPE)
         subprocess.run(["tar", "-x", "-C", d], stdin=exp.stdout, check=True)
-        exp.wait()
+        exp.stdout.close()
+        self.assertEqual(exp.wait(), 0)
         for cgns in ("1", "0"):   # con su espacio de cgroups (lo de siempre) y sin él
-            machine = subprocess.Popen(["systemd-nspawn", "-q", "-D", d, "-M", name, "--boot"], stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT, env={**os.environ, "SYSTEMD_NSPAWN_USE_CGNS": cgns})
-            end, up = time.monotonic() + 120, False
-            while time.monotonic() < end and machine.poll() is None:
-                if run("systemctl", "-M", name, "is-system-running", timeout=20).stdout.strip() in ("running",
-                                                                                                  "degraded"):
-                    up = True
-                    break
-                time.sleep(2)
-            run("machinectl", "poweroff", name, timeout=60)
-            try:
-                machine.wait(60)
-            except subprocess.TimeoutExpired:
-                machine.kill()
-            say(f"systemd-nspawn --boot (SYSTEMD_NSPAWN_USE_CGNS={cgns}):", "arrancó" if up else "no llegó a arrancar",
-                "· negado:", self.denied())
-            self.assertTrue(up, f"SYSTEMD_NSPAWN_USE_CGNS={cgns}")
-            self.assertEqual(self.settled(), self.start)
+            with self.subTest(SYSTEMD_NSPAWN_USE_CGNS=cgns):
+                self.boots(name, d, os.path.join(top, f"consola-{cgns}"), cgns)
+                self.assertEqual(self.settled(), self.start)
+
+    BOOT_S = 120     # tarda unos segundos; el margen, para una VM de la CI cargada
+
+    def boots(self, name: str, tree: str, console: str, cgns: str) -> None:
+        """La máquina llega a running (o degraded) antes de BOOT_S; si no, falla con lo último que contestó y dijo."""
+        with open(console, "wb") as out:
+            machine = subprocess.Popen(["systemd-nspawn", "-q", "-D", tree, "-M", name, "--boot"],
+                                       stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                       env={**os.environ, "SYSTEMD_NSPAWN_USE_CGNS": cgns})
+        began, state = time.monotonic(), "sin respuesta"
+        try:
+            while state not in ("running", "degraded") and machine.poll() is None and \
+                    time.monotonic() - began < self.BOOT_S:
+                try:
+                    r = run("systemctl", "-M", name, "is-system-running", timeout=20)
+                    state = r.stdout.strip() or r.stderr.strip() or "sin respuesta"
+                except subprocess.TimeoutExpired:
+                    state = "systemctl -M no contestó en 20 s"
+                if state not in ("running", "degraded"):
+                    time.sleep(1)
+            took = time.monotonic() - began
+        finally:
+            ended = machine.poll()
+            if ended is None:
+                try:
+                    run("machinectl", "poweroff", name, timeout=60)
+                    machine.wait(60)
+                except subprocess.TimeoutExpired:
+                    run("machinectl", "terminate", name)
+                    machine.kill()
+                    machine.wait()
+        denied = self.denied()
+        say(f"systemd-nspawn --boot (SYSTEMD_NSPAWN_USE_CGNS={cgns}): {state} a los {took:.0f} s · negado:", denied)
+        if state not in ("running", "degraded"):
+            with open(console, encoding="utf-8", errors="replace") as f:
+                last = f.read()[-3000:]
+            self.fail(f"la máquina no llegó a arrancar en {took:.0f} s: {state} · nspawn "
+                      f"{'seguía en marcha' if ended is None else f'acabó en {ended}'} · negado: {denied} · su consola:\n{last}")
 
 
 if __name__ == "__main__":
