@@ -534,7 +534,10 @@ def _run_public(cmd: list[str], n: int, bases: list[str]) -> int:
             env = _base_env(base)
             if n > 1:
                 env[SHARD_ENV] = f"{k}/{n}"
-            out = tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") if k > 1 else None
+            # con nombre: un fichero ya borrado en la salida de error de cada proceso no es lo normal, y hay pruebas que
+            # miran qué ficheros sin nombre tiene abiertos un proceso
+            out = tempfile.NamedTemporaryFile("w+", encoding="utf-8", errors="replace", prefix="arx-tests-out-") \
+                if k > 1 else None
             outs.append(out)
             procs.append(subprocess.Popen([sys.executable, os.path.abspath(__file__), *cmd], cwd=ROOT, env=env,
                                           stdout=out, stderr=subprocess.STDOUT if out else None))
@@ -543,7 +546,7 @@ def _run_public(cmd: list[str], n: int, bases: list[str]) -> int:
             if out:
                 out.seek(0)
                 print(f"\n▸ parte {k} de {n} (código {rc})", file=sys.stderr, flush=True)
-                shutil.copyfileobj(out, sys.stderr)
+                shutil.copyfileobj(out.file, sys.stderr)
                 sys.stderr.flush()
     except BaseException:
         for k, (out, p) in enumerate(zip(outs, procs), 1):

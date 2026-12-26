@@ -126,7 +126,11 @@ class MakingItWritable(unittest.TestCase):
         self.calls = []
 
     def sc(self, fail=None):
+        others = set(threading.enumerate()) - {threading.current_thread()}   # hilos que ya estaban: no son de aquí
+
         def sc(nr, *args):
+            if threading.current_thread() in others:
+                raise OSError(1, "Operation not permitted")
             self.calls.append((nr, threading.get_ident(), args))
             if nr == fail:
                 raise OSError(1, "Operation not permitted")
