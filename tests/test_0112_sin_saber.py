@@ -258,6 +258,8 @@ class WhatIsNotKnownDoesNotRun(SlowReads, Base):
     def test_nor_in_the_first_week_of_a_service_of_another_slice(self):
         self.service(7, "web.slice/app.service")
         self.g.apart = gate.Apart({"week": obstime.mark(0), "done": 0})
+        self.g._settle_soon = self.g.settle                   # sin su hilo: su nota entra en la cola aquí, no en medio de lo de después
+        self.patch(only_root_put=lambda path, ident=None: False)
         self.assertTrue(self.run_one()[0])                    # en su semana, lo que se sabe corre
         with mock.patch.object(gate, "decide", side_effect=RuntimeError("x")):
             self.check("RuntimeError")
