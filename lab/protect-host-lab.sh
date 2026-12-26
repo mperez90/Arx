@@ -30,6 +30,9 @@ cleanup() {
     [ -e /etc/systemd/system/arx.service.d/50-arx-protect.conf ] && acct protect off >/dev/null 2>&1
     systemctl disable --now arx arx-gate >/dev/null 2>&1
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
+    # un gate que no se paró retiene lo que el host ejecuta y ya no hay quien lo pare: no se deja ninguno detrás
+    if left_running; then echo "quedaban procesos de Arx al quitarlo:"; ps -o pid,ppid,stat,etimes,args -p "$(arx_pids | paste -sd,)" | cut -c1-160
+        echo 1 > /sys/fs/cgroup/arx.slice/cgroup.kill; sleep 1; left_running && echo "y ahí siguen: $(arx_pids | xargs)"; fi
     rm -rf /etc/arx /var/lib/arx /run/arx "$WORK"
     # con el gate parado y sin permiso, el paquete no se deja quitar; ya sin su configuración, sí
     ! dpkg -s arx >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
@@ -38,6 +41,8 @@ cleanup() {
     [ ! -d "$TR" ] || { auditctl -D -k arxlab >/dev/null 2>&1; for d in "$TR"/events/syscalls/sys_exit_*/enable; do
         [ "$(cat "$d")" = 0 ] || echo 0 > "$d"; done; rmdir "$TR"; }
 }
+arx_pids() { cat /sys/fs/cgroup/arx.slice/cgroup.procs /sys/fs/cgroup/arx.slice/*/cgroup.procs 2>/dev/null; }
+left_running() { [ -n "$(arx_pids)" ]; }
 trap cleanup EXIT
 
 step "el paquete de este árbol, instalado y con la autoprotección"
@@ -60,16 +65,8 @@ check "arx gate on" bash -c "bash lab/gatepin/acct.sh gate on >'$WORK/gate' 2>&1
 answers() { apy "from arx.modules import selfprotect as s
 sys.exit(0 if s.ask_gate({'op': 'status'}) else 1)"; }
 check "el gate contesta" wait_for 30 answers
-check "arx protect on" bash -c "arx protect on >'$WORK/protect' 2>&1"
-[ "$FAIL" = 0 ] || tail -n 5 "$WORK"/{dpkg,svc,gate,protect} 2>/dev/null
 
-guarded() { apy "from arx.modules import selfprotect as s
-r = s.ask_gate({'op': 'status'}) or {}
-sys.exit(0 if r.get('secrets') == 'kernel' and r.get('secrets_pinned') else 1)"; }
-pinned() { [ -n "$(find /sys/fs/bpf -maxdepth 1 -name 'arx-sec-[0-9]*' -print -quit)" ]; }
-check "los secretos de los códigos están guardados en el núcleo y fijados" wait_for 60 guarded
-
-# lo que el núcleo niega a un hilo de Arx, con la operación, el fichero y la hora: si la cuenta de abajo falla, se enseña
+# lo que el núcleo niega a un hilo de Arx, con la operación, el fichero y la hora: si algo de lo que sigue falla, se enseña
 trace_on() {
     local c d
     mkdir "$TR" || return 1
@@ -94,6 +91,15 @@ for line in (config.state_dir() / 'gate_events.jsonl').read_text(errors='replace
     journalctl -u arx -u arx-gate --since "@$((T0 - 30))" --no-pager -o short-precise | cut -c1-230 | head -90
 }
 trace_on >"$WORK/trace" 2>&1 || cat "$WORK/trace"
+T0=$(date +%s); T_ON=$T0
+check "arx protect on" bash -c "arx protect on >'$WORK/protect' 2>&1" || trace_show
+[ "$FAIL" = 0 ] || tail -n 5 "$WORK"/{dpkg,svc,gate,protect} 2>/dev/null
+
+guarded() { apy "from arx.modules import selfprotect as s
+r = s.ask_gate({'op': 'status'}) or {}
+sys.exit(0 if r.get('secrets') == 'kernel' and r.get('secrets_pinned') else 1)"; }
+pinned() { [ -n "$(find /sys/fs/bpf -maxdepth 1 -name 'arx-sec-[0-9]*' -print -quit)" ]; }
+check "los secretos de los códigos están guardados en el núcleo y fijados" wait_for 60 guarded
 
 step "un reinicio del gate"
 G0=$(systemctl show -p MainPID --value arx-gate)
@@ -107,7 +113,7 @@ systemctl restart arx-gate; RC=$?; T1=$(date +%s)
 check "y puesta otra vez" bash -c "arx protect on >'$WORK/protect' 2>&1" || {
     echo "      reinicio del gate: código $RC, $((T1 - T0)) s; arx protect on: $(($(date +%s) - T1)) s"
     tail -n 12 "$WORK/protect"; systemctl --no-pager -n 0 status arx-gate arx | head -30
-    journalctl -u arx-gate -u arx --since "@$T0" -o short-precise --no-pager | tail -60; }
+    trace_show; }
 renewed() { local p; p=$(systemctl show -p MainPID --value arx-gate); [ "$p" != 0 ] && [ "$p" != "$G0" ]; }
 check "el gate es otro proceso" wait_for 30 renewed
 check "siguen guardados y fijados" wait_for 60 guarded
@@ -118,7 +124,7 @@ guarded && pinned || { ls /sys/fs/bpf /sys/fs/bpf/arx* 2>&1; arx protect 2>&1 | 
 GUARD=$(systemctl show -p MainPID --value arx)
 bash -c 'echo $$ > "$1"; kill -9 "$2"' _ "$WORK/killer" "$GUARD" 2>/dev/null
 KILLER=$(cat "$WORK/killer")
-denials() {   # denials witness|rest: las negativas desde el reinicio, la del testigo o las demás
+denials() {   # denials witness|rest: las negativas desde que se enciende, la del testigo o las demás
     apy "import json
 from arx import config
 killer, t0, want = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
@@ -133,7 +139,7 @@ for line in (config.state_dir() / 'gate_events.jsonl').read_text(errors='replace
 for e in got:
     # systemd (pid 1) reaplica los topes de las unidades en cada daemon-reload y se le niega: no es Arx
     if e.get('sender') == killer if want == 'witness' else e.get('sender') not in (killer, 1):
-        print({k: e.get(k) for k in ('sender', 'comm', 'exe', 'sig', 'n', 'file')})" "$KILLER" "$T0" "$1"
+        print({k: e.get(k) for k in ('sender', 'comm', 'exe', 'sig', 'n', 'file')})" "$KILLER" "$T_ON" "$1"
 }
 seen() { denials witness | grep -q .; }
 check "matar al guardián se niega y queda apuntado" wait_for 90 seen
