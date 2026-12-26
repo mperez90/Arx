@@ -1756,9 +1756,11 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
     try:
         from arx.modules import pkgseal
         store = pkgseal.load()
-        registered = bool(pkgseal.packages(store))
+        # un sello que no es el del registro no dice nada de ningún paquete: como sin sello, todo por comprobar
+        rebuilt = pkgseal.bound(store) == "tampered"
+        registered = bool(pkgseal.packages(store)) and not rebuilt
     except Exception:  # noqa: BLE001
-        pkgseal, store, registered = None, {}, False
+        pkgseal, store, registered, rebuilt = None, {}, False, False
     why = None
     for name, want, md5file in claims:
         st = _status_of(name)
@@ -1767,7 +1769,7 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
         rec = pkgseal._record_for(store, name) if registered and pkgseal is not None else None
         if registered and rec is None:
             continue   # pkgseal no lo conoce
-        ok = _sealed_ok(name, md5file)
+        ok = None if rebuilt else _sealed_ok(name, md5file)
         if ok is True:
             official = _signer_official(name, store) if pkgseal is not None else None
             if official is True:
@@ -1784,7 +1786,8 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
             continue
         relaundered = rec is not None and rec.get("lvl") == "local" and rec.get("prev")
         if not registered:
-            why = why or "unsealed"      # nada sellado aún (antes de la primera pasada de pkgseal)
+            # nada sellado aún (antes de la primera pasada de pkgseal), o el sello se rehace entero contra la firma
+            why = why or ("unverified" if rebuilt else "unsealed")
         elif rec.get("lvl") == "pending" and not rec.get("prev") and rec.get("ver") == st.get("version") and \
                 isinstance(store.get("tampered"), dict) and _manifest_matches(name, md5file):
             why = why or "unverified"    # el sello se rehace entero contra la firma (ya lo dice en crítico): aún no le tocó
@@ -2111,8 +2114,11 @@ def _official_fpr(fpr: str | None, store: dict, distro: str | None) -> bool:
     """¿Vale `fpr` como firmante de la distribución? Una de las oficiales de sus archivos (archivekeys) o una que fijó
     pkgseal porque la trajo un paquete de llaves de la distribución ya verificado («package:<paquete>»)."""
     from arx import archivekeys
+    from arx.modules import pkgseal
     if archivekeys.official(fpr, distro):
         return True
+    if pkgseal.bound(store) == "tampered":
+        return False   # de dónde vino una llave lo dice el sello, y este no es el del registro
     how = str(((store.get("anchors") or {}).get(fpr or "") or {}).get("how") or "")
     return how.startswith("package:") and archivekeys.keyring_package(how.split(":", 1)[1], distro)
 
