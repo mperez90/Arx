@@ -93,6 +93,11 @@ def _from_iter(chunks):
     return read
 
 
+def over(data: bytes) -> Src:
+    """Un flujo sobre lo que ya está en memoria, a trozos: cada lectura recorta el suyo, y no el total."""
+    return Src(_from_iter(data[i:i + CHUNK] for i in range(0, len(data), CHUNK)))
+
+
 # ---- los compresores: cada uno da lo de dentro y deja el flujo justo detrás de su final --------------------------------
 
 def _zlib_like(src: Src, make):
@@ -451,6 +456,8 @@ def pe_sections(data: bytes) -> dict[str, bytes] | None:
         for i in range(min(count, 96)):
             at = pe + 24 + opt + 40 * i
             name = data[at:at + 8].rstrip(b"\0").decode("latin-1")
+            while name in out:             # repetida: cada una cuenta, con su propio nombre
+                name += "'"
             vsize, _va, rsize, roff = struct.unpack_from("<IIII", data, at + 8)
             out[name] = data[roff:roff + (min(vsize, rsize) if vsize else rsize)]
         return out

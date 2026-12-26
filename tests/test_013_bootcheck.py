@@ -7,6 +7,7 @@ import json
 import lzma
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -66,6 +67,16 @@ def read(blob, tools=None):
     return list(bootimg.members(bootimg.Src(more), tools or {}))
 
 
+def pe(sections):
+    """Un PE con esas secciones; una con tilde al final lleva el nombre de la otra, repetido."""
+    head = b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 0x40) + b"PE\0\0" + struct.pack("<HHIIIHH", 0xAA64, len(sections), 0, 0, 0, 0, 0)
+    at, table, body = len(head) + 40 * len(sections), b"", b""
+    for name, data in sections.items():
+        table += name.rstrip("'").encode().ljust(8, b"\0") + struct.pack("<IIII", len(data), 0, len(data), at + len(body)) + bytes(16)
+        body += data
+    return head + table + body
+
+
 class Lector(unittest.TestCase):
     FILES = [("bin/x", 0o100755, ELF + b"cuerpo" * 900), ("etc/a", 0o100644, b"hola\n"), ("bin/y", 0o120777, b"x")]
 
@@ -106,6 +117,12 @@ class Lector(unittest.TestCase):
                 got = [bootscan._remade(bootscan.Tree(top), types.SimpleNamespace(path=f"/{n}"),
                                         {"grub-mkimage": tool}) for n in ("core.efi", "other.efi")]
         self.assertEqual(got, [True, False])
+
+    def test_lo_que_ya_esta_en_memoria_se_lee_a_trozos(self):
+        """Miles de ficheros pequeños dentro de una imagen unificada: el tiempo va con el tamaño."""
+        src = bootimg.over(bytes(24 << 20))
+        self.assertEqual(sum(len(src.exact(512)) for _ in range(40000)), 40000 * 512)
+        self.assertLessEqual(len(src._buf), bootimg.CHUNK)
 
     def test_lo_que_no_se_puede_leer(self):
         body = cpio(self.FILES)
@@ -347,6 +364,20 @@ class Caso(unittest.TestCase):
         os.utime(self.root + "/boot/initrd.img-6.1", (self.now - 20000,) * 2)
         (item,) = bootscan.scan(bootscan.Tree(), {})["images"]["/boot/initrd.img-6.1"]["items"]
         self.assertEqual(item["v"], "old")
+        shutil.copy(self.root + "/boot/initrd.img-6.1", self.root + "/boot/initrd.img-copia")
+        self.assertEqual(self.items("/boot/initrd.img-copia"), [("usr/lib/libc.so.6", "old")])
+
+    def test_una_biblioteca_con_la_version_en_el_nombre(self):
+        """La de la versión anterior de su paquete ya no está en el servidor, y se reconoce por el resto del nombre."""
+        self.put("usr/lib/systemd/libsystemd-shared-257.9.so", ELF + b"nueva" * 20)
+        self.put("var/lib/dpkg/info/libsystemd-shared.md5sums", hashlib.md5(ELF + b"nueva" * 20).hexdigest().encode()
+                 + b"  usr/lib/systemd/libsystemd-shared-257.9.so\n")
+        self.put("var/lib/dpkg/info/libsystemd-shared.list", b"/.\n")
+        self.initrd(("usr/lib/systemd/libsystemd-shared-257.4.so", 0o100755, ELF + b"vieja" * 20),
+                    ("usr/lib/systemd/libotra-257.4.so", 0o100755, ELF + b"otra" * 20))
+        os.utime(self.root + "/boot/initrd.img-6.1", (self.now - 5000,) * 2)
+        self.assertEqual(self.items(), [("usr/lib/systemd/libsystemd-shared-257.4.so", "old"),
+                                        ("usr/lib/systemd/libotra-257.4.so", "alien")])
 
 
     def disk(self):
@@ -354,6 +385,95 @@ class Caso(unittest.TestCase):
         disk.fs = coldfs.Folder(self.root)
         disk._top_links()
         return disk
+
+    def items(self, image="/boot/initrd.img-6.1"):
+        return [(i["p"], i["v"]) for i in bootscan.scan(bootscan.Tree(), {})["images"][image]["items"]]
+
+    def test_un_grub_entero_de_su_paquete(self):
+        """El GRUB que el paquete deja ya hecho en la partición EFI: sus módulos no tienen por qué estar en el servidor."""
+        self.put("boot/efi/EFI/rocky/grubaa64.efi", b"MZ entero" * 40)
+        self.put("var/lib/dpkg/info/grub2-efi.md5sums", hashlib.md5(b"MZ entero" * 40).hexdigest().encode()
+                 + b"  boot/efi/EFI/rocky/grubaa64.efi\n")
+        path = "/boot/efi/EFI/rocky/grubaa64.efi"
+        with mock.patch.object(bootimg, "pe_sections", lambda d: {"mods": d}), \
+                mock.patch.object(bootimg, "grub_modules", lambda d: [("module", ELF + b"m" * 80)]):
+            self.assertEqual(self.items(path), [])
+            self.put("boot/efi/EFI/rocky/grubaa64.efi", b"MZ otro mas" * 40)
+            self.assertEqual({v for _p, v in self.items(path)}, {"alien", "tampered"})
+
+    def test_una_imagen_unificada(self):
+        """Núcleo e initrd en un ejecutable: el initrd de dentro se mira como uno suelto; el del paquete, por su suma."""
+        self.initrd(("etc/conf.d/x.conf", 0o100644, b"A=1\n"), ("scripts/otro", 0o100755, b"#!/bin/sh\n:\n"))
+        self.put("usr/lib/systemd/boot/efi/linuxaa64.efi.stub", pe({".text": b"arranca" * 9}))
+        parts = {".text": b"arranca" * 9, ".cmdline": b"ro\0", ".linux": b"MZ nucleo" * 200}
+        path = "boot/efi/EFI/Linux/propia.efi"
+        for extra, seen in (({}, [("scripts/otro", "alien")]),
+                            ({".linux'": b"MZ otro" * 9}, [("<uki>/linux'", "alien"), ("scripts/otro", "alien")])):
+            blob = pe({**parts, ".initrd": bootscan.Tree().read("/boot/initrd.img-6.1"), **extra})
+            self.put(path, blob)
+            self.assertEqual(sorted(x for x in self.items("/" + path) if x[1] != "data"), seen)
+        self.put("var/lib/dpkg/info/kernel-uki.md5sums", f"{hashlib.md5(blob).hexdigest()}  usr/lib/modules/uki.efi\n".encode())
+        self.assertEqual(self.items("/" + path), [])
+
+    def test_un_fichero_de_configuracion_editado_otra_vez(self):
+        """La imagen lleva la edición anterior: es del administrador. Con el del paquete sin tocar, no."""
+        first = b"valor = 1\n"
+        self.put("etc/lvm/lvm.conf", first)
+        self.put("var/lib/dpkg/status", b"Package: lvm2\nConffiles:\n /etc/lvm/lvm.conf "
+                 + hashlib.md5(first).hexdigest().encode() + b"\nDescription: x\n")
+        self.put("var/lib/dpkg/info/lvm2.list", b"/.\n")
+        os.utime(self.root + "/var/lib/dpkg/info/lvm2.list", (self.now - 9000,) * 2)
+        self.initrd(("etc/lvm/lvm.conf", 0o100644, b"valor = 2\n"))
+        os.utime(self.root + "/boot/initrd.img-6.1", (self.now + 60,) * 2)
+        self.assertEqual(self.items(), [("etc/lvm/lvm.conf", "tampered")])
+        self.put("etc/lvm/lvm.conf", b"valor = 3\n")
+        self.assertEqual(self.items(), [("etc/lvm/lvm.conf", "data")])
+
+    def test_openssl_cnf_en_un_solo_fichero(self):
+        """dracut lo mete con sus `.include` y sus variables ya puestos: se compara lo que dice."""
+        self.put("etc/pki/tls/openssl.cnf", b"""# ejemplo
+HOME\t\t= .
+openssl_conf = uno
+[ uno ]\t# el primero
+ssl_conf = dos
+.include /etc/pki/tls/openssl.d
+[ dos ]
+.include = /etc/crypto/openssl.config
+[ ca ]
+dir = /etc/pki/CA\t\t# donde
+certs = $dir/certs # y esto
+name = "/C=FI/CN=Una CA" # fuera
+host = your server\\'s name
+[ otra ]
+cert = $ca::certs
+secret = # nada
+""")
+        self.put("etc/pki/tls/openssl.d/a.cnf", b"mas = 1\n")
+        self.put("etc/crypto/openssl.config", b"CipherString = @SECLEVEL=2:!DES\n")
+        flat = b"""# This configuration file was linarized and expanded from /etc/pki/tls/openssl.cnf
+HOME = .
+openssl_conf = uno
+
+[ca]
+dir = /etc/pki/CA
+certs = /etc/pki/CA/certs
+name = /C=FI/CN=Una CA
+host = your server\\'s name
+
+[dos]
+CipherString = @SECLEVEL=2:!DES
+
+[otra]
+cert = /etc/pki/CA/certs
+secret = \n
+[uno]
+ssl_conf = dos
+mas = 1
+"""
+        self.initrd(("etc/pki/tls/openssl.cnf", 0o100644, flat))
+        self.assertEqual(self.items(), [])
+        self.initrd(("etc/pki/tls/openssl.cnf", 0o100644, flat + b"providers = tres\n"))
+        self.assertEqual(self.items(), [("etc/pki/tls/openssl.cnf", "data")])
 
     def test_en_frio_dice_lo_mismo(self):
         """`verify-disk` mira el disco con el mismo código: el mismo resultado que en marcha."""
