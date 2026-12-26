@@ -306,5 +306,52 @@ class AFileJustRotatedWithoutACertificate(_Log):
         self.assertFalse(logchain.verify(self.p)["ok"])
 
 
+class AnEarlierVersionCountsTheSameLines(_Log):
+    """After going down with a permit, the version that comes back checks the log with the kinds it knows: the lines of
+    a newer kind say on themselves that they are kept, and its count is the certificate's."""
+    FIRST = {"log_chain_restart", "log_tamper", "log_epoch", "log_rotated", "log_compacted", "witness_paired",
+             "upgrade_permit", "upgrade_permit_used", "upgrade_refused", "pkg_manifest_sealed", "self_tamper",
+             "gate_restart", "trusttime_mark"}
+
+    def newer(self):
+        return sorted(logchain.COMPACT_KEEP_KINDS - self.FIRST)
+
+    def written(self):
+        for i, kind in enumerate(self.newer()):
+            logchain.append(self.p, {"kind": kind, "sev": "info", "detail": kind}, T + i)
+        logchain.append(self.p, {"kind": "x", "sev": "info", "detail": "epoch"}, T + 3700)
+        self.assertTrue(any(x.get("kind") == "log_epoch" for x in self.lines()))
+
+    def earlier(self):
+        with mock.patch.object(logchain, "COMPACT_KEEP_KINDS", frozenset(self.FIRST)):
+            return self.public()
+
+    def test_the_newer_kinds_are_counted_by_both(self):
+        self.assertIn("log_rekey", self.newer())
+        self.written()
+        rep = self.earlier()
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertTrue(self.public()["ok"])
+        self.assertTrue(logchain.verify(self.p)["ok"])
+
+    def test_the_list_that_earlier_versions_know_does_not_change(self):
+        self.assertEqual(set(logchain.COMPACT_KEEP_KINDS_FIRST), self.FIRST)
+
+    def test_a_missing_one_is_said_by_both(self):
+        self.written()
+        self.write([x for x in self.lines() if x.get("kind") != self.newer()[-1]])
+        self.assertFalse(self.earlier()["ok"])
+        self.assertFalse(self.public()["ok"])
+
+    def test_unsealed_lines_before_one_are_still_bound(self):
+        logchain.append(self.p, {"kind": "x", "sev": "info", "detail": "first"}, T)
+        with open(self.p, "a") as f:
+            f.write(json.dumps({"kind": "y", "sev": "info", "logchain": {"error": "Unavailable: who"}}) + "\n")
+        with mock.patch.object(logchain, "_own_of", lambda path: []):
+            logchain.append(self.p, {"kind": self.newer()[0], "sev": "info", "detail": "next"}, T + 1)
+        self.assertEqual(self.lines()[-1]["logchain"]["unsealed"]["n"], 1)
+        self.assertTrue(logchain.verify(self.p)["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

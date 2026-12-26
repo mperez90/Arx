@@ -1144,8 +1144,19 @@ def _seal_body(entry: dict, st: dict, k: tuple[int, bytes], extra: dict | None =
     return body
 
 
+def _said_kept(entry: dict, extra: dict | None) -> dict | None:
+    """The extra of a line, saying on the line itself that the compaction keeps it when its kind is one an earlier
+    version does not know: every version since `keep` exists keeps a line that names its unsealed ones, and an empty
+    mark names none. Without it, after going down with a permit that version counted fewer lines than the certificate
+    and its doctor called an intact log broken."""
+    if entry.get("kind") in COMPACT_KEEP_KINDS - COMPACT_KEEP_KINDS_FIRST:
+        return {"unsealed": {}, **(extra or {})}
+    return extra
+
+
 def _seal_all(items: list, st: dict, k: tuple) -> list[bytes]:
     """Several lines in a row ([(entry, extra)]): with the key here, one by one; with the gate's, in one request."""
+    items = [(e, _said_kept(e, x)) for e, x in items]
     if k[1] is not REMOTE:
         return [_line_bytes(_seal_body(e, st, k, x)) for e, x in items]
     from arx.modules import gatesign
@@ -1931,11 +1942,12 @@ KEY_STEPS_MAX = 20000
 # como en un borrado) y por el sello público. Solo cuando lo compactado pasa de COMPACT_KEEP_BYTES se borra lo más
 # viejo (como antes). Así, quien genere 400 MB de incidentes leves no empuja fuera ni un incidente grave.
 COMPACT_KEEP_BYTES = 256 * 1024 * 1024
-COMPACT_KEEP_KINDS = frozenset({"log_chain_restart", "log_tamper", "log_epoch", "log_rotated", "log_compacted",
-                                "log_rekey",
-                                "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
-                                "pkg_manifest_sealed", "self_tamper", "gate_restart", "trusttime_mark",
-                                "valuable_budget_sealed", "kernel_switch"})
+# Los de la primera versión que certificó `keep`, que una versión anterior ya sabe contar: esta lista no cambia. Un tipo
+# nuevo va en COMPACT_KEEP_KINDS y su línea lo dice ella misma (_said_kept)
+COMPACT_KEEP_KINDS_FIRST = frozenset({"log_chain_restart", "log_tamper", "log_epoch", "log_rotated", "log_compacted",
+                                      "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
+                                      "pkg_manifest_sealed", "self_tamper", "gate_restart", "trusttime_mark"})
+COMPACT_KEEP_KINDS = COMPACT_KEEP_KINDS_FIRST | {"log_rekey", "valuable_budget_sealed", "kernel_switch"}
 _rot_backoff: dict = {"until": 0.0, "fails": 0}
 _early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
 
