@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [debian-13, debian-sid, debian-12, ubuntu-26.04, ubuntu-22.04, ubuntu-22.04-hybrid, fedora, rocky-10]
+        image: [debian-13, debian-sid, debian-12, ubuntu-26.04, ubuntu-24.04, ubuntu-22.04, ubuntu-22.04-hybrid, fedora, rocky-10]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Packages
