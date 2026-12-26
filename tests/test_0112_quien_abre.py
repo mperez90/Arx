@@ -291,6 +291,38 @@ class TheGateLooks(unittest.TestCase):
                 self.assertEqual((len(out), getattr(k, "left_guard_tries", 0)), (said, 0 if said else 2),
                                  (pid, birth, args, sig))
 
+    def test_the_next_gate_knows_the_guardians_of_this_boot(self):
+        """Los dos reiniciados seguidos: el gate nuevo no llegó a ver al guardián de antes, pero el conjunto lo dice."""
+        class Set:
+            def __init__(self):
+                self.have = {}
+
+            def anchor_put(self, kind, aux, aid, at, digest, only=False, new=False):
+                self.have[(kind, aux, aid)] = (at, digest)
+                return True
+
+            def anchor_drop(self, kind, aux, aid):
+                self.have.pop((kind, aux, aid), None)
+
+            def anchors(self):
+                return dict(self.have)
+        pinned, clock = Set(), iter(range(100, 200))
+        image = tuple("0" * 6) + ("1000",) + tuple("0" * 3)
+        old = keeper(sec=pinned)
+        with mock.patch.object(selfprotect, "_boot_clock", lambda: float(next(clock))):
+            for pid in range(66, 71):
+                with mock.patch.dict(selfprotect._mains_seen, {"arx.service": [(pid, 555, image)]}, clear=True):
+                    for _ in range(2):
+                        old._note_guard((pid, bpflsm.ROLE_GUARD, 555))
+        self.assertEqual(sorted(pid for _k, pid, _t in pinned.have), [67, 68, 69, 70])       # los últimos
+        with mock.patch.dict(selfprotect._mains_seen, {}, clear=True), \
+                mock.patch.object(selfprotect, "_clk_tck", lambda: 100):
+            for pid, args, sig, said in ((70, 1000, 253, 0), (70, 1001, 253, 1), (66, 1000, 253, 1), (70, 1000, 251, 1)):
+                key, r = rec(pid, args=args)
+                k = keeper(sec=pinned, rl=Log((key, {**r, "birth": 5_551_234_567})))
+                out = k._who_tried([{"sender": pid, "sig": sig, "n": 1, "target": INO, "uid": 0}])
+                self.assertEqual((len(out), getattr(k, "left_guard_tries", 0)), (said, 1 - said), (pid, args, sig))
+
     def test_what_the_kernel_did_not_note_says_nobody(self):
         k = keeper(rl=Log(rec(70, n=1)))
         with mock.patch.object(selfprotect, "_exe", lambda pid: "/usr/bin/restic"), \
