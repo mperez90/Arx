@@ -925,6 +925,11 @@ def _has0(u) -> bool:
     return bool(u) and 0 in u
 
 
+def _unsure0(u) -> bool:
+    """¿El único 0 de lo sabido se leyó tarde, y pudo llegar después de aquel aviso? (on_uid)"""
+    return u is not None and 0 not in u[:2] and u[2:] == (0, None)
+
+
 def _thread_status(tgid: int, tid: int | None) -> dict | None:
     """El estado del HILO que cambió (las credenciales son de cada hilo); el del proceso si es su líder."""
     if tid and tid != tgid:
@@ -983,8 +988,11 @@ def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None, tid: int 
     u = _uid_tuple(st)
     raced = u is not None and (u[0], u[1]) != (ruid, euid)
     if raced:
-        # el hilo ya cambió otra vez: lo de ahora no es lo del aviso. Un 0 en lo de ahora es un 0 que tiene (O9a)
-        u = (ruid, euid, 0 if 0 in u else None, None)
+        # el hilo ya cambió otra vez: lo de ahora no es lo del aviso. Un 0 en lo de ahora es un 0 que tiene (O9a), sin que
+        # conste desde cuándo (_unsure0): lo aclara el aviso siguiente, si es el de un exec. El de otro hilo no: un exec
+        # deja las credenciales de quien lo hace
+        kept = 0 if 0 in u else None
+        u = (ruid, euid, kept, None if tid in (None, tgid) else kept)
     new = u if u is not None else (ruid, euid, None, None)
     prev = _creds.get(tgid)
     _remember(_creds, tgid, new)
@@ -1000,13 +1008,14 @@ def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None, tid: int 
         st = _stat(tgid)
         if st:             # y lo que corre, ¿sigue siendo el programa comprobado?
             _check_content(tgid, st[1], prev[0], ts, _state["proc"])
-    if prev is not None and _has0(prev):
+    unsure = _unsure0(prev) and _exec_shape((ruid, euid), tid, tgid, None)
+    if prev is not None and _has0(prev) and not unsure:
         return None   # vuelve a un 0 que ya tenía (smbd, squid, un set-uid que suelta y recupera)
     if prev is None and (ruid == 0 or raced):
         # sin nada sabido de él: con uid real 0 es un demonio de root (O9b); con un estado que ya no es el del aviso
         # no se sabe qué tenía. Con algo sabido (la foto, su fork) sí se juzga, también con carrera: un 0 nuevo es nuevo
         return None
-    return _judge(tgid, prev, ts, enforce, "uid", tid=tid, ids=(ruid, euid))
+    return _judge(tgid, prev, ts, enforce, "uid", tid=tid, ids=(ruid, euid), unsure=unsure)
 
 
 def _genuine(tgid: int, exe: str) -> bool:
@@ -1244,8 +1253,9 @@ def on_gid(tgid: int, rgid: int, egid: int, ts: int = 0, enforce=None, tid: int 
 
 
 def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None, tid: int | None = None,
-           ids: tuple | None = None) -> dict | None:
-    """`ids`: el real y el efectivo que dice el aviso; None si no lo hubo (lo que se perdió, o lo de una parada de Arx)."""
+           ids: tuple | None = None, unsure: bool = False) -> dict | None:
+    """`ids`: el real y el efectivo que dice el aviso; None si no lo hubo (lo que se perdió, o lo de una parada de Arx).
+    `unsure`: pudo tener ya ese 0 (_unsure0): si lo da el exec del programa que corre, se apunta; si no, no es nuevo."""
     proc = _state["proc"]
     if tgid in (0, 1, 2):
         return None
@@ -1274,7 +1284,10 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
     want = gid if what == "gid" else None
     reason = program_reason(tgid, exe, want) or _ran_reason(tgid, birth, exe, want, proc)
     w = {"tgid": tgid, "birth": birth, "ppid": ppid, "exe": exe, "origin": origin, "ts": ts, "what": what, "gid": gid,
-         "why": reason, "gid_seen": what == "gid", "lost": ids is None or _lossy(), "due": ts + int(AWAIT_S * 1e9)}
+         "why": reason, "gid_seen": what == "gid", "lost": ids is None or _lossy(), "due": ts + int(AWAIT_S * 1e9),
+         "unsure": unsure}
+    if unsure and reason == "fcap":
+        return None                        # quien lo da es él mismo, no su exec
     if reason and ids is not None and reason != "fcap":
         if not _exec_shape(ids, tid, tgid, want) or _plain_still(tgid, proc):
             reason = None
@@ -1285,6 +1298,8 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
     if reason:
         _check_content(tgid, birth, origin, ts, proc)
         return _its_exec(w, enforce)
+    if unsure:
+        return None
     return _elevation(tgid, birth, ppid, exe, origin, ts, enforce, what, gid=gid)
 
 
@@ -1323,6 +1338,9 @@ def _note_exec(tgid: int, proc: str) -> None:
 
 def on_exec(tgid: int) -> None:
     """PROC_EVENT_EXEC: el exec de ese proceso ha terminado."""
+    if _unsure0(_creds.get(tgid)):
+        ruid, euid = _creds[tgid][:2]      # un exec deja el uid guardado y el de ficheros como el efectivo
+        _remember(_creds, tgid, (ruid, euid, euid, euid))
     w = _await.pop(tgid, None)
     if w is not None:
         _plain.pop(tgid, None)
@@ -1372,8 +1390,11 @@ def _not_in_an_exec(tgid: int, enforce=None) -> dict | None:
     return _not_its_exec(w, enforce)
 
 
-def _not_its_exec(w: dict, enforce=None) -> dict:
-    """El cambio que explicaba un programa no era de su exec: es una escalada como las demás."""
+def _not_its_exec(w: dict, enforce=None) -> dict | None:
+    """El cambio que explicaba un programa no era de su exec: es una escalada como las demás, salvo que el 0 pudiera ser
+    de antes (`unsure`)."""
+    if w.get("unsure"):
+        return None
     return _elevation(w["tgid"], w["birth"], w["ppid"], w["exe"], w["origin"], w["ts"],
                       enforce if enforce is not None else _state.get("enforce_fn"), w["what"], gid=w["gid"])
 
