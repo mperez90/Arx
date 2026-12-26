@@ -2699,6 +2699,7 @@ def persist_watch_status() -> dict:
              "journal": sensors.follow_status(),
              "net_cover": {k: netcover._state[k] for k in ("mode", "tls")},
              "vitals": vitals.status(),
+             "engines": _quietly(lambda: ransomware.engines_keep(watch_status), {}),
              "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     config.write_json(_watch_path(), state, soft=True)
     return state
@@ -3711,6 +3712,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import crowdsec
         if _quietly(crowdsec.start, False):
             print(tr("  CrowdSec: applying its decisions from {lapi}", lapi=crowdsec.settings()["lapi"]))
+        _quietly(lambda: ransomware.engines_keep(watch_status), None)   # los motores que comprobó el arranque anterior de Arx
         rw = _quietly(lambda: ransomware.start(_wakeup, lambda: slow.protect, cfg), "unavailable")
         print(tr("  mass encryption (ransomware): {mode}", mode=tr("watched live, {n} data root(s)",
                                                                      n=len(ransomware.status()["roots"]))
