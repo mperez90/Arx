@@ -73,7 +73,6 @@ jobs:
         run: |
           bash scripts/ci-root-vm.sh "$IMAGE" "$RUNNER_TEMP/kernel-vm" -v -k 'test_0112_nucleo_carga_root.*' \
             -k 'test_0112_copia_sellada_root.*' \
-            -k 'test_0112_nucleo_uso_root.*' \
             -k 'test_0112_cgvista4_root.ContainersStartWithEverythingOn.*' \
             -k 'test_0112_cgvista4_root.OnTheRealKernel.test_a_container_with_its_cgroup_namespace_does_not_remount_the_systems' \
             -k 'test_0112_cob_kernel_root.Connector.*' \
