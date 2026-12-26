@@ -61,13 +61,28 @@ def _hhmm(t: float) -> str:
     return time.strftime("%H:%M", time.gmtime(t))
 
 
+def _live(p: dict, now: float) -> bool:
+    """C2-2: ¿sigue la pausa? Con su plazo en tiempo observado (obstime, que guarda su contador en el estado): ningún
+    cambio de la pared la alarga ni la acorta. Una marca de otra época (no se sabe cuánto pasó) la da por acabada. Una
+    pausa de antes de esto, sin marca: con la pared, pero nunca antes de que empezara ni más de MAX_S."""
+    from arx import obstime
+    if isinstance(p.get("deadline"), dict):
+        left = obstime.remaining(p["deadline"])
+        return left is not None and 0 < left <= MAX_S
+    try:
+        until, at = float(p["until"]), float(p.get("at") or 0.0)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return at <= now < until and until - now <= MAX_S
+
+
 def active(now: float | None = None) -> dict | None:
     """La pausa en curso, o None. Una pausa vencida se cierra aquí (una vez): se apunta y se avisa."""
     now = time.time() if now is None else now
     p = config.read_json(_path(), {}) or {}
     if not isinstance(p, dict) or not p.get("until"):
         return None
-    if now < float(p["until"]):
+    if _live(p, now):
         # revisión 0.1.2 (01-H2): pause.json lo puede escribir root. Con el gate mandando, solo vale la pausa que
         # alguien con «maintain» empezó (su comando se lo anunció al gate); otra se ignora y, si sigue ahí, se avisa
         from arx import accounts
@@ -86,7 +101,7 @@ def active(now: float | None = None) -> dict | None:
         return None
     with _lock, config.locked("pause"):
         p = config.read_json(_path(), {}) or {}
-        if not p.get("until") or now < float(p["until"]):
+        if not p.get("until") or _live(p, now):
             return p if p.get("until") else None
         try:
             treeops.remove(_path(), missing_ok=False)
@@ -103,7 +118,10 @@ def start(seconds: int, reason: str, by: str, now: float | None = None) -> tuple
     if not MIN_S <= int(seconds) <= MAX_S:
         return False, tr("a pause lasts between 5 minutes and 4 hours")
     reason = " ".join(str(reason or "").split())[:200]
-    p = {"at": now, "until": now + int(seconds), "by": str(by)[:80], "reason": reason}
+    from arx import obstime
+    # la hora de pared, para enseñarla; lo que manda es el plazo en tiempo observado (C2-2)
+    p = {"at": now, "until": now + int(seconds), "deadline": obstime.deadline(int(seconds)), "by": str(by)[:80],
+         "reason": reason}
     with _lock, config.locked("pause"):
         config.write_json(_path(), p)
     detail = tr("maintenance pause until {t} UTC by {by}: {why}", t=_hhmm(p["until"]), by=by, why=reason or "—")

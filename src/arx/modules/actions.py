@@ -35,7 +35,8 @@ from arx.i18n import tr
 
 TOKEN_TTL_S = 15 * 60
 MAX_TOKENS = 500
-LOOSEN = {"undo", "normal", "unlock", "recover", "lift", "confirm"}   # confirm: 0.1.2 (01-M2)
+LOOSEN = {"undo", "normal", "unlock", "recover", "lift", "confirm", "window_accept", "legit"}   # confirm: 0.1.2 (01-M2)
+READ_ONLY = frozenset({"user_card", "window_list", "expired_how"})   # 0.1.3 (F5): they only show (read)
 # Pendientes cuya ejecución solo endurece: bloquear un origen o un puerto nuevo (el de SSH y las IP intocables los
 # protege response.protected_reason) o quitar SUID/SGID/capacidades a un fichero NUEVO. Todo lo demás pide código:
 # restaurar desde el vault (revisión de seguridad de la fase 5: devolvía a authorized_keys la llave que acababas de
@@ -43,7 +44,11 @@ LOOSEN = {"undo", "normal", "unlock", "recover", "lift", "confirm"}   # confirm:
 AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
                                "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
 ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover", "hold", "permanent", "share",
-           "lift", "pending_undo", "pending_choose", "remote_cancel", "confirm")
+           "lift", "pending_undo", "pending_choose", "remote_cancel", "confirm", "contain", "work_close",
+           "user_card", "window_list", "window_accept", "legit", "keep_longer", "expired_how")
+# 0.1.3 (F3, decision 4): the alerts about an account that can take a server carry «contain the account», always with
+# the second factor of whoever presses it
+CONTAIN_OFFER = frozenset({"account_level_changed", "account_new_powerful", "work_window_opened", "account_suspicious"})
 MAX_TTL_S = 7 * 86400   # rc13: lo que decidió la IA se puede deshacer una semana (el resto, TOKEN_TTL_S)
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
              "credential_guessed")
@@ -67,7 +72,11 @@ def label(action: str) -> str:
             "hold": tr("⏸ Keep it blocked"), "permanent": tr("🔒 Make it permanent"),
             "share": tr("📣 Ban and warn the network"),
             "lift": tr("↩ Lift the block"), "pending_undo": tr("↩ Undo the AI's decision"),
-            "pending_choose": tr("Choose another option"), "remote_cancel": tr("✋ Cancel it")}[action]
+            "pending_choose": tr("Choose another option"), "remote_cancel": tr("✋ Cancel it"),
+            "contain": tr("🧱 Contain the account"), "work_close": tr("✋ Close the window"),
+            "user_card": tr("👤 See its card"), "window_list": tr("📋 See the list"),
+            "window_accept": tr("✓ Accept all of the list"), "legit": tr("✓ It is legitimate"),
+            "keep_longer": tr("⏳ Keep it longer"), "expired_how": tr("📦 Export or mail it")}[action]
 
 
 def _blockable_ip(ip) -> str | None:
@@ -137,9 +146,39 @@ def offers(finding: dict, outcome: dict) -> list[dict]:
         return out
     if fp and finding.get("kind") == "ransomware" and t.get("touched"):
         out.insert(0, {"action": "recover", "ref": fp, **ctx})   # B3: lo primero que quieres tras un cifrado
+    user = str(t.get("user") or "")
+    if user and finding.get("kind") in CONTAIN_OFFER and finding.get("sev") in ("med", "high", "crit") and \
+            (finding.get("kind") != "account_level_changed" or int(t.get("level") or 0) > int(t.get("previous") or 0)):
+        out.insert(0, {"action": "contain", "ref": user, **ctx})
+    if finding.get("kind") == "work_window_opened" and t.get("window"):   # closing it only hardens: no code
+        out.insert(1, {"action": "work_close", "ref": str(t["window"]), **ctx})
+    if user and finding.get("kind") in CONTAIN_OFFER | {"account_new"}:   # 0.1.3 (F5): its card, to read
+        out.append({"action": "user_card", "ref": user, **ctx})
+    if user and finding.get("kind") == "account_suspicious" and t.get("signals"):   # it loosens: a request, with code
+        out.insert(1, {"action": "legit", "ref": f"{user}:{','.join(t['signals'])}", **ctx})
+    if finding.get("kind") == "work_window_closed" and t.get("window"):   # see it; accepting comes under what is shown
+        from arx.modules import workwin
+        if workwin.review_list(str(t["window"]))[0]:
+            out.append({"action": "window_list", "ref": str(t["window"]), **ctx})
     if fp and finding.get("sev") in ("high", "crit"):
         out.append({"action": "keep", "ref": fp, "bfp": finding.get("bfp"), **ctx})
     return out
+
+
+def after(entry: dict) -> list[dict]:
+    """The buttons under the answer of a button, about what it has just shown."""
+    if entry.get("action") != "window_list":
+        return []
+    from arx.modules import workwin
+    ctx = {k: entry.get(k) for k in ("fp", "sev", "kind", "detail")}
+    return [{**ctx, **o} for o in workwin.chat_review_offers(str(entry.get("ref") or ""))]
+
+
+def grant_action(entry: dict) -> str:
+    """What the code of that button is given for, when the gate has to know it (a setting); «» for the rest."""
+    from arx.modules import actionlog
+    ref = str(entry.get("ref") or "")
+    return actionlog.keep_action(int(ref)) if entry.get("action") == "keep_longer" and ref.isdigit() else ""
 
 
 def issue(offer: dict, now: float | None = None) -> str:
@@ -169,8 +208,9 @@ def peek(token: str, now: float | None = None) -> dict | None:
 
 
 def needs_code(entry: dict) -> bool:
-    """Aflojar pide código; autorizar, también, salvo lo que solo endurece y se puede deshacer."""
-    if entry.get("action") in LOOSEN:
+    """Aflojar pide código; autorizar, también, salvo lo que solo endurece y se puede deshacer. Contener una cuenta,
+    siempre (decisión 4)."""
+    if entry.get("action") in LOOSEN or entry.get("action") in ("contain", "keep_longer"):
         return True
     if entry.get("action") in ("pending_undo", "pending_choose"):   # rc13: lo calcula ai.pendings al emitirlo
         from arx.ai import pendings
@@ -184,6 +224,12 @@ def needs_code(entry: dict) -> bool:
 def perm_for(entry: dict) -> str:
     """rc14: el permiso de cuenta que pide ese botón. Lo que pide código afloja (decide); el resto endurece (operate).
     0.1.2: confirmar una petición de otro canal pide el permiso de esa petición (pausar es «maintain»)."""
+    if entry.get("action") in READ_ONLY:
+        return "read"
+    if entry.get("action") == "work_close":   # whose window it is decides (workwin.chat_close, when it is done)
+        return "read"
+    if entry.get("action") == "keep_longer":   # a setting: configure, with the code
+        return "configure"
     if entry.get("action") == "confirm":
         from arx import accounts
         return entry.get("perm") if entry.get("perm") in accounts.PERMS else "decide"
@@ -204,6 +250,15 @@ def describe(entry: dict) -> str:
             "pending_undo": tr("undo the AI decision {ref}", ref=entry.get("ref")),
             "remote_cancel": tr("cancel the remote change {ref}", ref=entry.get("ref")),
             "confirm": tr("confirm what was asked through another channel ({ref})", ref=entry.get("ref")),
+            "contain": tr("contain the account {user}", user=entry.get("ref")),
+            "work_close": tr("close the work window {ref}", ref=entry.get("ref")),
+            "user_card": tr("see the card of {user}", user=entry.get("ref")),
+            "window_list": tr("see what the window {ref} proposes", ref=str(entry.get("ref") or "").partition(":")[0]),
+            "window_accept": tr("accept all that the window {ref} proposes, in the list that was seen",
+                                ref=str(entry.get("ref") or "").partition(":")[0]),
+            "legit": tr("take the signals of {user} as legitimate", user=str(entry.get("ref") or "").partition(":")[0]),
+            "keep_longer": tr("keep the account action log {days} days", days=entry.get("ref")),
+            "expired_how": tr("how to export or mail what reached the retention"),
             "pending_choose": tr("choose «{opt}» instead", opt=str(entry.get("text") or entry.get("ref")))}.get(
                 entry.get("action"),
                                                                              str(entry.get("action") or "?"))
@@ -286,6 +341,34 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
     if action == "confirm":   # 0.1.2 (01-M2): lo que se pidió por OTRO canal; aquí llega ya con el código comprobado
         from arx.modules import confirm
         return confirm.run(ref, via=str(by).split(":", 1)[0], by=by, now=now)
+    if action == "contain":   # 0.1.3: the code was checked by whoever called (needs_code); the default items applied
+        from arx.modules import contain
+        return contain.chat(ref, "button", by, config.load_config())
+    if action == "user_card":
+        from arx.modules import users
+        return True, users.chat_user(ref)
+    if action == "window_list":
+        from arx.modules import workwin
+        return True, workwin.chat_review(ref)
+    if action == "keep_longer":   # 0.1.3 (F5): it keeps more, nothing goes; through the configuration, as always
+        from arx.modules import actionlog
+        if not ref.isdigit() or not actionlog.RETENTION_MIN <= int(ref) <= actionlog.RETENTION_MAX:
+            return False, tr("Unknown action.")
+        return actionlog.keep_longer(int(ref), by)
+    if action == "expired_how":   # taking days out of the log needs a pass of an Arx account, on the server
+        return True, tr("On the server, with your Arx account:  sudo arx users expired export  (to a file)  ·  sudo arx "
+                        "users expired mail --to <address>  ·  or keep them longer:  sudo arx users retention --days N")
+    if action == "legit":   # loosens: it comes here once the request was confirmed from somewhere else
+        from arx.modules import users
+        name, _, codes = ref.partition(":")
+        return users.accept_signals(name, codes.split(","), by)
+    if action == "window_accept":   # loosens: it comes here once the request was confirmed from somewhere else
+        from arx.modules import workwin
+        wid, _, witness = ref.partition(":")
+        return workwin.accept_all(wid, witness, by)
+    if action == "work_close":   # 0.1.3: the gate closes it for the guardian (it only hardens)
+        from arx.modules import workwin
+        return workwin.chat_close(ref, workwin.account_of(by), by, workwin.may_of(by))
     if action == "remote_cancel":   # cancelar endurece: sin código
         from arx.modules import remote
         return remote.cancel(ref, by)

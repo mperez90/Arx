@@ -22,6 +22,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
+from arx import obstime  # noqa: E402
 from arx.modules import bpflsm, selfprotect  # noqa: E402
 from arx.modules.bpflsm import assemble, exit_, ldx_dw, mov_imm, mov_reg  # noqa: E402
 from test_0112_pinroot import VM, _step  # noqa: E402
@@ -560,8 +561,12 @@ class TheGateKeepsTheTreesInStep(unittest.TestCase):
         sec.set_roots.return_value = True
         return sec
 
-    def sync(self, wall=1000.0, mono=50 * SEC):
+    def open_window(self, secs, boot):
+        self.k.__dict__["_unlock_boot"] = boot + secs         # como lo deja _window_set
+
+    def sync(self, wall=1000.0, mono=50 * SEC, boot=100.0):
         with mock.patch.object(selfprotect.time, "time", lambda: wall), \
+                mock.patch.object(obstime, "boot_now", lambda: boot), \
                 mock.patch.object(selfprotect.time, "monotonic_ns", lambda: mono):
             self.k._tree_sync()
 
@@ -577,20 +582,21 @@ class TheGateKeepsTheTreesInStep(unittest.TestCase):
         self.sec.set_roots.assert_called_once_with(self.roots)
 
     def test_the_window_is_counted_once_in_the_kernels_clock(self):
-        self.k.unlocked_until = 1600.0
-        self.sync(wall=1000.0, mono=50 * SEC)
+        self.open_window(600.0, boot=100.0)
+        self.sync(mono=50 * SEC, boot=100.0)
         self.sec.window_until.assert_called_with(50 * SEC + 600 * SEC)
         self.sec.reset_mock()
-        self.sync(wall=400.0, mono=60 * SEC)          # alguien atrasa el reloj de pared 10 min
+        self.sync(wall=400.0, mono=60 * SEC, boot=110.0)      # el reloj de pared, 10 min atrás o adelante: igual
+        self.sync(wall=1700.0, mono=70 * SEC, boot=120.0)
         self.sec.window_until.assert_not_called()
-        self.sync(wall=1700.0, mono=70 * SEC)         # y adelantarlo la cierra
-        self.sec.window_until.assert_called_with(None)
-        self.k.unlocked_until = 2000.0                # una ventana nueva
-        self.sync(wall=1800.0, mono=80 * SEC)
-        self.sec.window_until.assert_called_with(80 * SEC + 200 * SEC)
+        self.sync(mono=660 * SEC, boot=710.0)                 # acabó
+        self.sec.window_until.assert_called_once_with(None)
+        self.open_window(200.0, boot=720.0)                   # una ventana nueva
+        self.sync(mono=670 * SEC, boot=720.0)
+        self.sec.window_until.assert_called_with(670 * SEC + 200 * SEC)
 
     def test_a_new_set_gets_everything_again(self):
-        self.k.unlocked_until = 1600.0
+        self.open_window(600.0, boot=100.0)
         self.sync()
         other = self.new_sec()
         self.k.sec = other

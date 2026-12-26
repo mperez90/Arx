@@ -24,6 +24,10 @@ RENAMES = {
                                                                    "montaje dentro del árbol, junto al fichero",
     ("arx/config.py", "secret_once", "os.replace", "path"): "apartar un secreto propio dañado: si el núcleo lo niega, "
                                                             "falla y se dice (solo lo crean el gate y el guardián)",
+    ("arx/modules/actionlog.py", "_rotate", "os.rename", "src"): "cerrar el día es del guardián; negado, sigue el mismo",
+    ("arx/modules/actionlog.py", "append", "os.rename", "live_path()"): "apartar el de otra cadena: el guardián",
+    ("arx/modules/response/actuators.py", "_write_over", "os.replace", "tmp"): "los ficheros del sistema que se "
+                                                                                 "devuelven",
     ("arx/modules/bpflsm.py", "replace_pin", "os.replace", "tmp"): "bpffs",
     ("arx/config.py", "_recover_corrupt", "os.replace", "path"): "apartar un fichero dañado; si el núcleo lo niega, "
                                                                  "la copia apartada se escribe aparte",

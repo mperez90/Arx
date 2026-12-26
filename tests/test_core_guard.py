@@ -10,7 +10,7 @@ import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
-from _core_fixture import _isolate, _undo_service_switches, setUpModule, tearDownModule  # noqa: E402,F401
+from _core_fixture import _isolate, _no_installed_gate, _undo_service_switches, setUpModule, tearDownModule  # noqa: E402,F401
 
 
 class AlertWindowTests(unittest.TestCase):
@@ -33,6 +33,7 @@ class SlowLayerTests(unittest.TestCase):
 
     def setUp(self):
         _isolate(self)
+        _no_installed_gate(self)
         from arx.modules import guard
         self.g = guard
         self.asked, self.sent = [], []
@@ -218,12 +219,16 @@ class GuardResilienceTests(unittest.TestCase):
 
     def test_a_broken_sensor_does_not_leave_the_host_unguarded(self):
         """Un vaccines.json dañado lanzaría en cada barrido: quedaría una guardia ciega."""
+        from arx.modules import dnsearly, pressure
         base = {"meta": {}, "sets": {}, "integrity": {}}
         with mock.patch.object(self.v, "findings", side_effect=ValueError("dañado")), \
+             mock.patch.object(pressure, "check", lambda counters: []), \
+             mock.patch.object(dnsearly, "findings", lambda: []), \
              mock.patch.object(self.s, "detect_uid0_accounts", side_effect=OSError("x")), \
              mock.patch.object(self.r, "restore_kernel_blocks", side_effect=OSError("x")), \
              mock.patch.object(self.r, "ensure_nft_tracking", lambda: False), \
              mock.patch.object(self.b, "snapshot", lambda: {"sets": {}, "gauges": {}}), \
+             mock.patch("arx.modules.nethooks.findings", lambda *a: []), \
              mock.patch.object(self.s, "collect_events",
                                lambda: [{"sev": "high", "kind": "gauge", "detail": "sigue viendo", "why": "w"}]), \
              mock.patch("sys.stdout"):

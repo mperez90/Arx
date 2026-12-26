@@ -102,7 +102,7 @@ SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio (ver 
 # la base se selle sola. Las muestras las toma el propio guardián, una por hora (antes, arx-learn.timer, y sin guardia).
 LEARN_SAMPLE_S = 3600
 LEARNING_KINDS = frozenset({
-    "canary", "log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
+    "canary", "log_tamper", "actions_log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
     "table_emptied", "nft_table_changed", "cut_late",
     "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
     "uid0_account", "ptrace_attach", "gate_denied", "gate_pending", "gate_avalanche", "sigma", "log_injection", "block_decisions",
@@ -120,7 +120,14 @@ LEARNING_KINDS = frozenset({
     "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
     "canary_key_read", "bot_token_shared",
     # rev auditreglas: una regla de rules.d que no carga deja sin auditd al arrancar, sea cual sea lo normal aquí
-    "audit_rules_unfit"})
+    "audit_rules_unfit",
+    # 0.1.3 (F1, §9-5): las cuentas nuevas y los cambios de nivel se avisan también mientras Arx aprende
+    "account_new_powerful", "account_new", "account_level_changed",
+    # an account with signals that do not fit, and the work windows: they do not depend on what is normal here either
+    "account_suspicious", "work_window_opened", "work_window_closed"})
+# 0.1.3 (F1, §9-5): de las cuentas, a los canales va lo de nivel 2 o más (medio); lo de nivel 0-1 queda en el resumen
+ACCOUNT_PUSH_KINDS = frozenset({"account_new_powerful", "account_new", "account_level_changed", "work_window_opened",
+                                "work_window_closed"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
@@ -151,6 +158,14 @@ def _never_normal(finding: dict) -> bool:
         return False
     item = str(finding.get("item") or (finding.get("target") or {}).get("exe") or "")
     return item.startswith(baseline._NEVER_LEARN_EXEC) or "/." in item or item.endswith(" (deleted)")
+
+
+def _account_push(finding: dict) -> bool:
+    """§9-5: una cuenta nueva o un cambio de nivel de nivel 2 o más (medio, alto, crítico) va a los canales aunque el
+    umbral general sea más alto; lo informativo (nivel 0-1, o un nivel que baja) queda en el resumen diario."""
+    if finding.get("window_class") in ("B", "C"):   # 0.1.3: what is dangerous in a work window, said at once
+        return True
+    return finding.get("kind") in ACCOUNT_PUSH_KINDS and _SEV_RANK.get(finding.get("sev"), 9) <= _SEV_RANK["med"]
 
 
 def learning_keeps(finding: dict) -> bool:
@@ -1747,6 +1762,14 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
+    from arx.modules import users   # 0.1.3 (F1, §9-5): cada cuenta nueva y cada cambio de nivel (con las rutas del servidor)
+    findings += _quietly(lambda: users.account_findings(base=base), [])
+    findings += _quietly(users.suspicious_findings, [])   # 0.1.3 (F5): signals that do not fit, once per set
+    from arx.modules import actionlog   # 0.1.3 (F2): what each account did, attributed and chained
+    with sec("sweep.actions"):
+        findings += _quietly(lambda: actionlog.collect(cfg), [])
+    from arx.modules import workwin   # 0.1.3 (decision 7): each work window, when it opens and when it closes
+    findings += _quietly(workwin.findings, [])
     try:   # 0.1.2 · lim-kernel: con --enforce y la base madura, kshield niega también a los servicios no aprendidos
         from arx.modules import kcover
         kcover.set_shield_mode(bool(enforce) and bool((base.get("meta") or {}).get("sealed"))
@@ -1835,6 +1858,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
                 outcomes.append({"new": False, "tier": 0, "sev": f.get("sev"), "detail": f.get("detail"),
                                  "status": tr("error processing the finding ({name})",
                                               name=type(e).__name__)})
+    from arx.modules import workwin   # 0.1.3 (decision 7): the class of each finding in the work window of its session
+    _quietly(lambda: workwin.classify_sweep(findings, outcomes), None)
     if scopes:  # después de registrar lo de ahora: lo que se va hoy y vuelve mañana avisa otra vez
         _quietly(lambda: response.settle_state(
             present | {response.fingerprint({"fp_key": r}) for r in burst.open_roots()}, scopes), 0)
@@ -1846,6 +1871,7 @@ def _new_logins_only(findings: list[dict], base: dict) -> list[dict]:
     mismo acceso visto por `who` y por auth.log en el mismo barrido cuenta una vez.
 
     Un acceso de origen nuevo se juzga por CÓMO entró (M4): ver `_rate_login`."""
+    from arx.ai import privacy
     known = (base.get("sets") or {}).get("login_users")
     seen, out, stored, identities = set(), [], None, {}
     for f in findings:
@@ -1853,6 +1879,7 @@ def _new_logins_only(findings: list[dict], base: dict) -> list[dict]:
             if known is None or f.get("item") in known or f.get("item") in seen:
                 continue  # sin ese conjunto en la base (base antigua): no inundar de "nuevos"
             seen.add(f.get("item"))
+            privacy.note_login(f.get("item"))   # 0.1.3: where a person logs in from is never said outside in clear
             if stored is None:
                 stored = response.load_findings()
             f = _rate_login(f, [g for g in findings if g.get("kind") == "login_users" and g.get("item") == f["item"]],
@@ -2263,7 +2290,8 @@ def build_dossier(new: list[tuple[dict, dict]], base: dict) -> dict:
     }
 
 
-def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str, fence: str | None = None) -> str:
+def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str, fence: str | None = None,
+                       anon=None) -> str:
     """El expediente (datos NO fiables, con el bloque sin poder cerrarse desde dentro) y la petición. El redactor de
     secretos va SIEMPRE antes de mandar nada al LLM."""
     # 02-H8: las líneas de órdenes y los detalles (texto que escribe cualquiera) sin contraseñas ni blobs de llave; lo
@@ -2276,6 +2304,8 @@ def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str, f
         dossier[k] = redact.scrub_free(dossier.get(k))
     data = json.dumps(dossier, ensure_ascii=False, indent=1)
     data = data.encode("utf-8", "backslashreplace").decode("utf-8")  # rutas no UTF-8
+    if anon is not None:   # 0.1.3: with `ai.anonymize`, as the operator does (whoever asks restores the answer)
+        data = anon.text(data)
     # que nadie cierre el bloque desde dentro: se escapa DESPUÉS del filtro de secretos (tercera ronda, S-N1)
     # y con el sufijo aleatorio de esta petición, que citan las instrucciones del sistema (0.1.2, ia, verificación final)
     return redact.untrusted("telemetry", data, fence) + f"\n\n{request}"
@@ -2287,6 +2317,11 @@ def _text_budget_role(new: list[tuple[dict, dict]]) -> str | None:
     return None if any(f.get("sev") in ("crit", "high") for f, _o in new) else "triage"
 
 
+def _anonymizer(cfg: dict):
+    from arx.ai import privacy
+    return privacy.Anonymizer(privacy.anonymizes(cfg))
+
+
 def _assess_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -> str | None:
     who = _batch_actors(new)
     if not _actors_budget_left(cfg, who):
@@ -2296,10 +2331,11 @@ def _assess_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -> 
         if not eng.providers_in_order():
             return None
         fence = redact.nonce()
-        content = _request_for_model(new, base, ANALYSIS_REQUEST, fence)
+        anon = _anonymizer(cfg)
+        content = _request_for_model(new, base, ANALYSIS_REQUEST, fence, anon)
         _spend_budget(who)
         ans, _ = eng.ask([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence))
-        return ans
+        return anon.restore(ans)
     except engine.ProviderError:
         return None
 
@@ -2322,14 +2358,15 @@ def _verdicts_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -
         return []
     try:
         fence = redact.nonce()
-        content = _request_for_model(new, base, VERDICT_REQUEST.format(ids=", ".join(ids)), fence)
+        anon = _anonymizer(cfg)
+        content = _request_for_model(new, base, VERDICT_REQUEST.format(ids=", ".join(ids)), fence, anon)
         _spend_budget()
         obj, prov, how = eng.ask_json([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence),
                                       schema=VERDICT_SCHEMA, name="verdicts")
     except engine.ProviderError:
         _count_verdicts(None, len(ids), 0, None)
         return []
-    verdicts = checked_verdicts(obj, set(ids))
+    verdicts = checked_verdicts(anon.restore(obj), set(ids))
     _count_verdicts(prov, len(ids), len(verdicts), how)
     return verdicts
 
@@ -2888,7 +2925,7 @@ class SlowLayer:
         # y lo que tú confirmaste como normal (E6) queda solo en el registro
         self.queue += [(f, o) for f, o in zip(findings, outcomes)
                        if (o.get("new") or o.get("renotify")) and f.get("kind") != "login_known"
-                       and not o.get("learned")]
+                       and not o.get("learned") and not o.get("windowed")]   # 0.1.3: C goes into its window's summary
         _quietly(self._held_notice, None)   # sin nada avalado: un aviso fijo, y lo demás espera
         self._flush_deferred()  # cada barrido, aunque no haya lote nuevo (M7)
         assessment, fresh, errors = None, [], []
@@ -2972,7 +3009,7 @@ class SlowLayer:
         quiet, muted = notify.in_quiet_hours(self.cfg), notify.muted()
         alert, deferred = [], []
         for f, o in batch:
-            if not notify.passes_min_sev(f.get("sev"), self.cfg):
+            if not (notify.passes_min_sev(f.get("sev"), self.cfg) or _account_push(f)):
                 continue
             if f.get("sev") == "crit":
                 alert.append((f, o))

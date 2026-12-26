@@ -93,7 +93,11 @@ def _account_ok(perm: str, action: str) -> str | None:
     from arx import accounts
     if not accounts.governed():   # 0.1.2 (01-H3): el disco o, si lo borraron, la foto del gate
         return "root"
-    return accounts.authorize(perm, action)
+    who = accounts.authorize(perm, action)
+    if who:   # 0.1.3 (F3, I5): the session it authorized from is bound to that Arx account (only ever to protect it)
+        from arx.modules import contain
+        contain.bind(who)
+    return who
 
 
 def cmd_canaries(args: argparse.Namespace) -> int:
@@ -311,11 +315,12 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
             return 0 if ok else 1
         print(tr("Without Arx accounts no permit is needed (create the superadmin:  sudo arx account init <name>)."))
         return 0
-    if args.to and (notice := up.downgrade_notice(args.to)):   # alta12: quién se queda fuera, antes de firmar
-        print(notice)
+    def notice(signer: str) -> None:   # alta12: quién se queda fuera, en cuanto se sabe quién firma y antes de firmar
+        if args.to and (text := up.downgrade_notice(args.to, signer=signer)):
+            print(text)
     # verificación S5/C7: quien firma ve si permite quitar Arx o a qué versión volver, y el gate lo compara
     creds = accounts.authorize_creds("configure", "authorize-upgrade --remove" if args.remove
-                                     else f"authorize-upgrade --to {args.to}")
+                                     else f"authorize-upgrade --to {args.to}", on_name=notice)
     if creds is None:
         return 1
     ok, msg = up.issue("remove" if args.remove else "downgrade", args.to, creds)
@@ -452,6 +457,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 0
     cfg = config.load_config()
     print(tr("\n▸ Arx: status"))
+    from arx.modules import selfprotect as _sp
+    if _sp.package_half_installed():   # corte 1: dpkg lo deja a medio instalar; la salida, aquí
+        print(tr("  package        ✗ half installed after a package transaction died. Fix:  {cmd}",
+                 cmd=_sp.repair_command()))
     print(tr("  configured     {v}", v=tr("yes") if cfg else tr("no  (arx setup)")))
     if cfg:
         print(tr("  providers      {v}", v=', '.join(cfg.get('providers', {})) or tr("none")))
@@ -958,6 +967,43 @@ def cmd_triage(args: argparse.Namespace) -> int:
     return triage.run_cli(as_json=args.json)
 
 
+def cmd_users(args: argparse.Namespace) -> int:
+    """0.1.3 (F1): quién puede entrar o actuar en el servidor, con su nivel de peligro y sus señales (solo lectura)."""
+    from arx.modules import users
+    ua = getattr(args, "uaction", None)
+    if ua == "explain":
+        return users.explain_cli(args.account, ai=not args.no_ai, as_json=getattr(args, "json", False))
+    if ua == "contain":   # 0.1.3 (F3): contain an account, after seeing the list, everything reversible
+        from arx.modules import contain
+        return contain.cli(args.account, do_apply=args.apply, items=args.items, yes=args.yes,
+                           accept_lockout=args.accept_lockout, undo=args.undo, as_json=getattr(args, "json", False),
+                           authorize=_account_ok)
+    if ua == "revert":   # 0.1.3 (F4): undo what an account did, item by item, after seeing the list
+        from arx.modules import revert
+        return revert.cli(args.account, do_apply=args.apply, items=args.items, yes=args.yes, undo=args.undo,
+                          since=args.since, as_json=getattr(args, "json", False),
+                          authorize=_account_ok,
+                          accept_others=args.accept_others, accept_system=args.accept_system,
+                          accept_lockout=args.accept_lockout)
+    if ua in ("actions", "retention", "expired"):   # 0.1.3 (F2): what each account did, and its retention
+        from arx.modules import actionlog
+        if ua == "actions" and args.verify:
+            return actionlog.verify_cli(as_json=getattr(args, "json", False))
+        if ua == "actions":
+            return actionlog.actions_cli(args.account, days=args.days, as_json=getattr(args, "json", False))
+        if ua == "retention":
+            return actionlog.retention_cli(args.days)
+        return actionlog.expired_cli(args.choice, to=args.to, output=args.output,
+                                     authorize=_account_ok)
+    return users.run_cli(as_json=getattr(args, "json", False), show_all=args.all)
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """0.1.3 (F1): el informe de lo que Arx encuentra en el servidor y de lo que está limpio (solo lectura)."""
+    from arx.modules import report
+    return report.run_cli(fmt=args.format, output=args.output, ai=not args.no_ai)
+
+
 def cmd_ai(args: argparse.Namespace) -> int:
     from arx.ai import cli as ai_cli
     return ai_cli.run(args)
@@ -1262,6 +1308,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help=tr("lock the account even if it could be the last one that can get in"))
     from arx.ai import cli as ai_cli  # 0.1.0 (fase 2): el operador IA
     ai_cli.register(sub)
+    from arx.modules import workwin   # 0.1.3: la ventana de trabajo del operador de sistemas
+    workwin.register(sub)
     from arx.modules import config_cli, remote
     config_cli.register(sub)
     remote.register(sub)
@@ -1314,6 +1362,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_tri = sub.add_parser("triage", help=tr("is this server already compromised? A one-time check that needs no "
                                              "baseline (processes, network, persistence, accounts, binaries, kernel)"))
     p_tri.add_argument("--json", action="store_true", help=tr("the findings as JSON"))
+    # 0.1.3 (F1): el inventario de cuentas y el informe (solo lectura)
+    p_users = sub.add_parser("users", help=tr("who can log in or act on this server, how much harm each account could "
+                                              "do and what looks suspicious (nothing is changed)"))
+    p_users.add_argument("--json", action="store_true", help=tr("machine-readable output"))
+    p_users.add_argument("--all", action="store_true", help=tr("also the accounts that cannot log in or act"))
+    usub = p_users.add_subparsers(dest="uaction")
+    p_ue = usub.add_parser("explain", help=tr("one account in depth: what it can do, its timeline, what does not fit "
+                                              "and a recommendation (with your AI if there is one)"))
+    p_ue.add_argument("account", help=tr("the account name"))
+    p_ue.add_argument("--no-ai", action="store_true", help=tr("Arx's template, without asking the AI"))
+    p_ue.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
+    # 0.1.3 (F3): contain an account
+    p_uc = usub.add_parser("contain", help=tr("contain an account: freeze its sessions, lock it, take its SSH keys, "
+                                              "groups and sudo rules away, block where it logs in from; shows the "
+                                              "list first and everything can be undone"))
+    p_uc.add_argument("account", help=tr("the account name"))
+    p_uc.add_argument("--apply", action="store_true", help=tr("do it (asks for your Arx account); without it, only "
+                                                              "the list"))
+    p_uc.add_argument("--items", default=None, metavar="ID,ID", help=tr("only these items of the list (their id or "
+                                                                        "their kind)"))
+    p_uc.add_argument("--yes", action="store_true", help=tr("do not ask for the confirmation (the Arx account, yes)"))
+    p_uc.add_argument("--accept-lockout", action="store_true",
+                      help=tr("also what could lock you out (the last administrator, your own account), if named"))
+    p_uc.add_argument("--undo", action="store_true", help=tr("put back what is still in force of its containment"))
+    p_uc.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
+    p_ur2 = usub.add_parser("revert", help=tr("undo what an account did, item by item: the list first; only what is "
+                                              "attributed with certainty is marked, and each step can be undone"))
+    p_ur2.add_argument("account", help=tr("the account name"))
+    p_ur2.add_argument("--apply", action="store_true", help=tr("do it (asks for your Arx account); without it, only "
+                                                               "the list"))
+    p_ur2.add_argument("--items", default=None, metavar="ID,ID", help=tr("only these items of the list (their id)"))
+    p_ur2.add_argument("--since", default=None, metavar="YYYY-MM-DD", help=tr("only what it did from that day"))
+    p_ur2.add_argument("--yes", action="store_true", help=tr("do not ask for the confirmation (the Arx account, yes)"))
+    p_ur2.add_argument("--undo", action="store_true", help=tr("put back what was reverted and is still in force"))
+    p_ur2.add_argument("--accept-others", action="store_true",
+                       help=tr("also what affects another account (its key, group, password or lock), if named"))
+    p_ur2.add_argument("--accept-system", action="store_true",
+                       help=tr("also what changes the system (a package, a unit, sudoers, a system file), if named"))
+    p_ur2.add_argument("--accept-lockout", action="store_true",
+                       help=tr("also what could leave nobody who administers and can get in, if named"))
+    p_ur2.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
+    # 0.1.3 (F2): the per-account action log
+    p_ua = usub.add_parser("actions", help=tr("what an account did on this server, with how sure Arx is (strong or "
+                                              "weak); without an account, a line per account"))
+    p_ua.add_argument("account", nargs="?", default=None, help=tr("the account name"))
+    p_ua.add_argument("--days", type=int, default=None, metavar="N", help=tr("only the last N days"))
+    p_ua.add_argument("--verify", action="store_true", help=tr("check that the log is whole: its chain, its files "
+                                                               "and its anchors in the incident log"))
+    p_ua.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
+    p_ur = usub.add_parser("retention", help=tr("how many days the action log keeps (90 by default), and changing it"))
+    p_ur.add_argument("--days", type=int, default=None, metavar="N", help=tr("keep N days (with your Arx account)"))
+    p_ux = usub.add_parser("expired", help=tr("what reached the retention: delete it, export it to a file or send "
+                                              "it by mail (Arx asks for the address)"))
+    p_ux.add_argument("choice", nargs="?", choices=["delete", "export", "mail"], default=None)
+    p_ux.add_argument("--to", default=None, metavar=tr("ADDRESS"), help=tr("mail: the address to send it to"))
+    p_ux.add_argument("-o", "--output", default=None, metavar=tr("FILE"), help=tr("export: the file to write (0600)"))
+    p_rep = sub.add_parser("report", help=tr("what Arx finds on this server: intrusions, miners, backdoors, rootkits, "
+                                             "files no package installed, ports and accounts, and what is clean"))
+    p_rep.add_argument("--format", choices=["text", "md", "json", "pdf"], default="text",
+                       help=tr("text (default), md, json or pdf"))
+    p_rep.add_argument("-o", "--output", metavar=tr("FILE"), help=tr("write it to a file (0600) instead of the screen"))
+    p_rep.add_argument("--no-ai", action="store_true", help=tr("Arx's template, without asking the AI"))
     p_blk = sub.add_parser("blocks", help=tr("what an intrusion left blocked with no time limit: keep it, make it "
                                              "permanent or lift it"))
     p_blk.add_argument("what", nargs="?", choices=["keep", "permanent", "share", "lift"], default=None)
@@ -1434,6 +1544,9 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("revive-due", help=tr("whether arx-revive has to start Arx again (systemd runs it)"))
     ssub.add_parser("scrub-codes", help=tr("take out of /etc/arx/secrets.json the code secrets Arx's gate holds "
                                            "(its gate runs it)"))
+    ssub.add_parser("revive-dns", help=tr("start the DNS watch again if it is enabled and down (arx-revive runs it)"))
+    ssub.add_parser("revive-tx", help=tr("start Arx again after a package transaction of Arx that died with it stopped "
+                                         "(arx-txwatch runs it)"))
     ssub.add_parser("refresh-maintenance", help=tr("refresh the maintenance slice after a package upgrade"))
     ssub.add_parser("mend", help=tr("write again any unit of Arx left empty or cut short (systemd runs it)"))
     ssub.add_parser("dns-watch", help=tr("watch the DNS answers this host receives, from boot (systemd runs it)"))
@@ -1497,6 +1610,8 @@ def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
     raw = sys.argv[1:] if argv is None else argv
     if any(a in _MACHINE_FLAGS or a.startswith("--json=") for a in raw):
         return True
+    if getattr(args, "cmd", None) == "report" and (getattr(args, "format", "text") != "text" or args.output):
+        return True   # 0.1.3: el informe en Markdown, JSON o PDF, o a un fichero, sin colores
     return any(getattr(args, k, False) is True for k in ("json", "as_json", "indicators", "public"))
 
 
@@ -1527,7 +1642,8 @@ def main(argv: list[str] | None = None) -> int:
         canaryops.mark_cli()
     if not _machine_output(args, argv):
         term.install(term.grammar(p))  # solo si stdout es una terminal: usuarios, comandos y rutas en color
-    handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "triage": cmd_triage, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
+    handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "triage": cmd_triage, "users": cmd_users, "report": cmd_report,
+                "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
                 "block": cmd_block, "unblock": cmd_unblock,
                 "recover": cmd_recover,
@@ -1535,7 +1651,7 @@ def main(argv: list[str] | None = None) -> int:
                 "network": cmd_network, "proposals": cmd_proposals,
                 "canaries": cmd_canaries, "scan": cmd_scan, "forensics": cmd_forensics,
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,
-                "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
+                "window": lambda a: __import__("arx.modules.workwin", fromlist=["run"]).run(a), "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
                 "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "vulns": cmd_vulns, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
                 "console": cmd_console, "config": cmd_config, "remote": cmd_remote,

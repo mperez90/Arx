@@ -29,7 +29,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import born, cnsilence, kexec, piprun, privwatch, procring, procsig, statsig, vitals, weblog
+from arx.modules import born, cnsilence, kexec, piprun, privwatch, procring, procsig, sessexec, statsig, vitals, weblog
 from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
@@ -98,6 +98,14 @@ def recent_exec(pid: int, start: int) -> dict | None:
             _recent.pop(key, None)
             return None
         return dict(hit[1])
+
+
+def latest_of(names) -> dict | None:
+    """El último exec de un servicio de los últimos RECENT_TTL_S cuyo programa se llama así. Copia."""
+    since = time.monotonic() - RECENT_TTL_S
+    with _recent_lock:
+        hit = next((ev for t, ev in reversed(_recent.values()) if t >= since and os.path.basename(str(ev.get("exe") or "")) in names), None)
+        return dict(hit) if hit else None
 
 
 def status() -> dict:
@@ -230,7 +238,24 @@ def parse_all(data: bytes) -> list[tuple[int, int, int]]:
     return out
 
 
-def _observe(what: int, pid: int) -> None:
+def parse_exit_codes(data: bytes) -> dict[int, int]:
+    """{tgid: exit_code} of the process exits in a datagram (exit_proc_event: pid, tgid, exit_code, exit_signal)."""
+    out, off = {}, 0
+    while off + 16 <= len(data):
+        length = struct.unpack_from("=I", data, off)[0]
+        if length < 16 or off + length > len(data):
+            break
+        body = data[off + 16:off + length]
+        if len(body) >= 52 and struct.unpack_from("=I", body, 0)[0] == CN_IDX_PROC:
+            what = struct.unpack_from("=I", body, 20)[0]
+            tid, tgid, code = struct.unpack_from("=III", body, 36)
+            if what == PROC_EVENT_EXIT and tid == tgid:
+                out[tgid] = code
+        off += (length + 3) & ~3
+    return out
+
+
+def _observe(what: int, pid: int, code: int | None = None) -> None:
     """Lo que el anillo de scripts de mantenimiento necesita de cada evento, antes del trabajo lento: lo que se lanza vive
     milisegundos. Un fallo aquí no para el bucle."""
     try:
@@ -238,9 +263,11 @@ def _observe(what: int, pid: int) -> None:
             procring.observe_exec(pid)
             kexec.observe_exec(pid)   # 0.1.2 (H7, H8): `touch -d`, `systemctl stop` en ráfaga (un readlink por exec)
             weblog.observe_exec(pid)  # rev-caza-012d (W1): quién abre un registro web y sale en ms (una recarga)
+            sessexec.observe_exec(pid)   # 0.1.3 (F2): the command line of a session tool (a dict lookup)
         elif what == PROC_EVENT_EXIT:
             procring.observe_exit(pid)
             weblog.observe_exit(pid)
+            sessexec.observe_exit(pid, code)   # 0.1.3 (F2): when a run of a session tool ended, and how
     except Exception as _err:
         vitals.swallowed("execwatch._observe", _err)
         pass
@@ -1460,8 +1487,13 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
         # si privwatch no tiene su propio lector (lo normal: no espera detrás de los exec)
         if not privwatch.has_reader():
             privwatch.feed(data, enforce)
+        codes = parse_exit_codes(data) if sessexec.tracking() else {}
         for what, pid, ts in parse_all(data):
-            _observe(what, pid)
+            code = codes.get(pid)
+            if code is None:
+                _observe(what, pid)
+            else:
+                _observe(what, pid, code)
             if what != PROC_EVENT_EXEC:
                 continue
             _on_exec(pid, root, enforce, ts, pending)

@@ -36,6 +36,10 @@ tr.click:hover td { background: color-mix(in srgb, var(--accent) 6%, transparent
 .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; border: 1px solid var(--line); }
 .sev-crit { color: var(--crit); border-color: var(--crit); }
 .sev-high { color: var(--high); border-color: var(--high); }
+/* 0.1.3 (F5): the level of an account, and a signal */
+.lvl-4, .lvl-3 { color: var(--crit); border-color: var(--crit); }
+.lvl-2 { color: var(--high); border-color: var(--high); }
+.warn { color: var(--high); }
 .sev-med { color: var(--med); border-color: var(--med); }
 .sev-low { color: var(--low); border-color: var(--low); }
 .sev-info { color: var(--info); }

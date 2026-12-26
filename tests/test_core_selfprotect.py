@@ -852,9 +852,11 @@ class HostileHostDataTests(unittest.TestCase):
                 raise RuntimeError("boom")
             return real(f, **kw)
         from arx.modules import baseline, canaries, pressure, sensors
-        # el PSI del host no entra: en un runner de GitHub el de disco pasa a menudo del 30 % y daba un tercer aviso
+        # ni el PSI del host ni sus programas de red entran: en un runner de GitHub el de disco pasa a menudo del 30 %, y algunos
+        # llevan dos programas en su interfaz
         with mock.patch.object(self.r, "ensure_nft_tracking", lambda: False), \
              mock.patch.object(pressure, "psi", lambda: None), \
+             mock.patch("arx.modules.nethooks.findings", lambda *a: []), \
              mock.patch.object(baseline, "snapshot", lambda: {}), \
              mock.patch.object(baseline, "compare", lambda b, s: [good, bad]), \
              mock.patch.object(self.g, "_integrity_drift", lambda b, i: []), \

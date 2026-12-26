@@ -70,14 +70,21 @@ def _mute_path():
     return config.state_dir() / "notify_mute.json"
 
 
+MUTE_MAX_H = 72   # lo más que se callan los avisos que no son críticos de una vez (/mute)
+
+
 def mute(hours: int, now: float | None = None) -> None:
     now = time.time() if now is None else now
-    config.write_json(_mute_path(), {"until": now + hours * 3600})
+    from arx import obstime
+    hours = max(0, min(int(hours), MUTE_MAX_H))
+    config.write_json(_mute_path(), {"at": now, "until": now + hours * 3600, "plazo": obstime.stamp(hours * 3600)})
 
 
 def muted(now: float | None = None) -> bool:
     now = time.time() if now is None else now
-    return now < config.read_json(_mute_path(), {}).get("until", 0)
+    from arx import obstime
+    # C2-2: un silencio de los avisos dura lo que se pidió, aunque se mueva la pared, y nunca más de MUTE_MAX_H
+    return obstime.alive(config.read_json(_mute_path(), {}) or {}, ttl_max=MUTE_MAX_H * 3600, now=now)
 
 
 RETRY_WAITS = (2, 5)  # VPS real: un «Connection reset by peer» suelto perdía la alerta (B42)
@@ -142,6 +149,8 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
     """
     post = _post if post is None else post
     n = settings(cfg)
+    from arx.ai import privacy
+    text = privacy.for_channel(text, cfg)   # 0.1.3: with ai.anonymize, no origin of a person leaves in clear
     text = redact.cut(text, 3900)  # límite de Telegram: 4096
     host = socket.gethostname()
     results: dict = {}

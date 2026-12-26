@@ -574,6 +574,23 @@ def intact(path: str, pkg: str, variants=None) -> bool | None:
     return None
 
 
+def expected_digests(path: str, pkg: str, variants=None) -> set[tuple[str, str]] | None:
+    """{(algoritmo, resumen)} que las cabeceras firmadas instaladas dicen de ese fichero; None si ninguna lo dice o su
+    firma no se comprobó (como `intact`, sin leer el fichero)."""
+    wanted = set(variants(path) if variants else [path])
+    out: set[tuple[str, str]] = set()
+    try:
+        for h in _headers(pkg):
+            algo = h.digest_algo()
+            for f in h.files():
+                if f.path in wanted and f.digest and f.vflags & rpmdb.VERIFY_DIGEST and f.state == 0 \
+                        and header_verified(h) is not None:
+                    out.add((algo, f.digest))
+    except (rpmdb.HeaderError, OSError):
+        return None
+    return out or None
+
+
 # ── pruebas de confianza de una versión instalada (trust.assess en un host rpm) ─
 def installed_at(pkg: str):
     """Cuándo se instaló (INSTALLTIME de la cabecera), o None."""

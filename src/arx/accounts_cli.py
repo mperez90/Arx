@@ -2,7 +2,7 @@
 
     arx account                         las cuentas, sus roles y permisos, y quién es el superadmin
     arx account init <nombre>           crear el superadmin (instalación nueva, o al migrar desde la palabra)
-    arx account invite <nombre> --role admin|subadmin [--perms read,operate,…] [--display «…»]
+    arx account invite <nombre> --role admin|subadmin|operator [--perms read,operate,…] [--display «…»]
     arx account enroll <nombre>         la persona invitada completa su alta (código, clave, autenticador, semilla)
     arx account remove <nombre>         borrar una cuenta por debajo
     arx account perms <nombre> <permisos>
@@ -47,10 +47,11 @@ def register(sub) -> None:
     i.add_argument("--start-over", dest="start_over", action="store_true",
                    help=tr("this server had Arx accounts and nobody has the superadmin's 12 words: start over "
                            "(critical, told on every channel)"))
-    v = s.add_parser("invite", help=tr("invite someone as admin or subadmin: they choose their own key"))
+    v = s.add_parser("invite", help=tr("invite someone as admin, subadmin or operator: they choose their own key"))
     v.add_argument("name")
-    v.add_argument("--role", required=True, choices=["admin", "subadmin"])
-    v.add_argument("--perms", default="read", help=tr("for a subadmin: read, operate, decide, maintain, configure"))
+    v.add_argument("--role", required=True, choices=["admin", "subadmin", "operator"])
+    v.add_argument("--perms", default="read", help=tr("for a subadmin: read, operate, decide, maintain, configure, "
+                                                      "window (an operator always has read and window)"))
     v.add_argument("--display", default="")
     e = s.add_parser("enroll", help=tr("complete your enrollment with the code you were given"))
     e.add_argument("name")
@@ -65,6 +66,8 @@ def register(sub) -> None:
     s.add_parser("accept", help=tr("accept the superadmin role you were offered"))
     s.add_parser("claim", help=tr("emergency: ask for the superadmin role (two admins, 72 h, it can be vetoed)"))
     s.add_parser("veto", help=tr("the superadmin vetoes an emergency claim"))
+    s.add_parser("bind", help=tr("this session's account of the server is yours: from the chat it is never contained "
+                                 "by default"))
     rc = s.add_parser("recover", help=tr("with your 12 recovery words and root on this server: a new key, code and words"))
     rc.add_argument("name")
     k = s.add_parser("key", help=tr("your account's keys (an SSH or FIDO2 key): the factor whose secret is not on the "
@@ -83,8 +86,9 @@ def register(sub) -> None:
                                          "with none, the channel only reads and hardens)"))
     ch.add_argument("channel", choices=list(accounts.CHANNELS))
     ch.add_argument("name", nargs="?", help=tr("the account; without it, shows the current one"))
-    ch.add_argument("--person", metavar="ID", help=tr("Telegram only: the Telegram user id of one person, who then "
-                                                       "gives orders from a group with this account of their own"))
+    ch.add_argument("--person", metavar="ID", help=tr("one person: for telegram, their Telegram user id (orders from a "
+                                                       "group); for console, the name of their passkey on the console "
+                                                       "(arx console person add)"))
     ch.add_argument("--remove", action="store_true", help=tr("undo the link"))
 
 
@@ -224,6 +228,22 @@ def show_seed(seed: list[str]) -> bool:
     return False
 
 
+def _bind_here(name: str, say: bool = False) -> bool:
+    """0.1.3: the account of the server this session logged in with is that person's (its login identity, from the
+    kernel). Only ever used to protect it: containing from the chat never takes it by default."""
+    from arx.modules import contain
+    me = contain.requester()
+    if me.get("loginuid") is None:
+        if say:
+            print(tr("⚠ This terminal is not a login session the kernel can name: log in with your own account of the "
+                     "server and run it again."))
+        return False
+    contain.bind(name)
+    print(tr("✓ {user} (uid {uid}) is {name}'s account on this server: from the chat it is never contained by "
+             "default.", user=me.get("user") or me["loginuid"], uid=me["loginuid"], name=name))
+    return True
+
+
 def _finish_enrollment(name: str, secret: str, seed: list[str]) -> int:
     show_totp(name, secret)
     if not verify_totp(name):
@@ -260,7 +280,8 @@ def run(args: argparse.Namespace) -> int:
                      "sudo arx account init <name>"))
             return 0
         for n, a in sorted(d["accounts"].items(), key=lambda kv: accounts.ROLES.index(kv[1].get("role", "subadmin"))):
-            perms = "all" if a.get("role") != "subadmin" else (",".join(a.get("perms") or []) or "—")
+            perms = "all" if a.get("role") in ("superadmin", "admin") else \
+                ",".join(sorted(accounts.perms_of(a))) or "—"
             print(f"  {n:<20} {a.get('role'):<11} {a.get('status'):<9} {perms:<36} {a.get('display', '')}")
         if (w := accounts.warning()):
             print("\n" + w)
@@ -275,7 +296,13 @@ def run(args: argparse.Namespace) -> int:
             print(tr("No Arx accounts yet: create the superadmin first (sudo arx account init <name>)."))
             return 1
         channel = args.channel
-        if getattr(args, "person", None):
+        if getattr(args, "person", None) and args.channel == "console":   # 0.1.3 (F5): a person of the console
+            channel = f"console:{args.person}"
+            if not accounts.CONSOLE_PERSON.fullmatch(channel):
+                print(tr("--person for console is the name given with  arx console person add  (2-32: lowercase, digits, "
+                         ". - _)"))
+                return 1
+        elif getattr(args, "person", None):
             channel = f"telegram:{args.person}"
             if args.channel != "telegram" or not accounts.TG_PERSON.fullmatch(channel):
                 print(tr("--person is a Telegram user id (only digits), and only for telegram"))
@@ -345,6 +372,7 @@ def run(args: argparse.Namespace) -> int:
             print(tr("⚠ Self-protection still holds the accounts from before and does not take this one: nothing can be "
                      "authorized with it yet. If those accounts are really gone, restart the gate (every channel is "
                      "told):  sudo systemctl restart arx-gate"))
+        _bind_here(args.name)
         return _finish_enrollment(args.name, secret, seed)
     if cmd == "enroll":
         code = _ask(tr("Enrollment code you were given: "))
@@ -355,6 +383,7 @@ def run(args: argparse.Namespace) -> int:
         if not ok:
             print("⚠ " + why)
             return 1
+        _bind_here(args.name)
         return _finish_enrollment(args.name, secret, seed)
     if cmd == "recover":
         words = config.read_word(tr("Your 12 recovery words, separated by spaces: "))
@@ -382,6 +411,8 @@ def run(args: argparse.Namespace) -> int:
     actor = _actor()
     if not actor:
         return 1
+    if cmd == "bind":   # 0.1.3: what doctor asks for when Arx does not know which accounts of the server are yours
+        return 0 if _bind_here(actor, say=True) else 1
     if cmd == "invite":
         perms = [p.strip() for p in str(args.perms or "").split(",") if p.strip()]
         ok, res = accounts.invite(actor, args.name, args.display or args.name, args.role, perms)

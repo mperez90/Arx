@@ -1,6 +1,7 @@
 """Arx · response · actuators: las acciones y su reversión: suspender, apartar, contener, estrangular, deshacer (revisión 0.1.2, 05-B R4)."""
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import os
 import re
@@ -12,7 +13,7 @@ from types import MappingProxyType
 from arx import config, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import procsig, vitals
-from arx.modules.response import _base, accounts_lock, blocking, confinement, freezer, intents, netmem, nft, policy, quarantine, tier1
+from arx.modules.response import _base, accounts_lock, actors, blocking, confinement, freezer, intents, netmem, nft, policy, quarantine, tier1
 from arx.textio import kernel_set, textlines
 
 
@@ -590,6 +591,10 @@ class Actuator:
     #                         inundación, que gobierna el kernel)
     never_lifts = False     # un corte de C2: nunca se levanta solo (_never_lift)
 
+    def prepare(self, rv) -> bool:
+        """Lo que se calcula ANTES de escribir la intención, para que ella ya sepa deshacerlo (rev-013 cierre, K1)."""
+        return True
+
     @property
     def setup(self):
         """La preparación de nft que necesita antes de reponerse (nft.SETUPS), o None."""
@@ -933,6 +938,110 @@ class _Usermod(Actuator):
             (tr(" · Samba access enabled again") if rv.get("samba") else "")
 
 
+class _UserFreeze(Actuator):
+    """0.1.3 (F3): the sessions of an account that exist NOW, frozen whole (cgroup.freeze of each session-N.scope): what
+    runs there, also as root through sudo, stays as it is; another process cannot undo it with a SIGCONT. Never its
+    slice nor its user manager: systemd starts processes in them and waits for them (freezer._freeze_scope); what runs
+    there is held process by process (contain._outside_pids)."""
+    tool = "user_freeze"
+
+    @staticmethod
+    def _scopes(rv) -> list[str] | None:
+        uid, scopes = rv.get("uid"), rv.get("scopes")
+        if not isinstance(uid, int) or isinstance(uid, bool) or uid < 1000 or not isinstance(scopes, list) or not scopes:
+            return None
+        ok = [m for sc in scopes if isinstance(sc, str) and (m := freezer._SESSION_SCOPE_RE.fullmatch(sc))]
+        return list(scopes) if len(ok) == len(scopes) and all(int(m.group(1)) == uid for m in ok) else None
+
+    @staticmethod
+    def scopes_of(uid: int) -> list[str]:
+        """The sessions of that uid that exist now."""
+        return freezer._session_scopes(actors._slice_path(int(uid)))
+
+    def _write(self, rv, on: bool) -> bool:
+        done = [freezer._freeze_scope(p, rv["uid"], on) for p in self._scopes(rv) or []]   # one that ended meanwhile: no
+        return any(done)
+
+    def apply(self, rv) -> bool:
+        return self._write(rv, True)
+
+    def revert(self, rv):
+        return tr("sessions of uid {uid} thawed", uid=rv.get("uid")) if self._write(rv, False) else None
+
+    def applied(self, b, rv, view=None):
+        scopes = self._scopes(rv)
+        if not scopes:
+            return None, rv
+        return all(freezer._cgroup_frozen(p) for p in scopes), rv
+
+
+class _Gpasswd(Actuator):
+    """0.1.3 (F3): an account out of a group (gpasswd -d), put back with gpasswd -a."""
+    tool = "gpasswd"
+    persistent = True
+
+    @staticmethod
+    def _ok(rv) -> bool:
+        import pwd
+        user, group, uid = rv.get("user"), rv.get("group"), rv.get("uid")
+        if not (isinstance(user, str) and _base._USERNAME_RE.fullmatch(user) and isinstance(group, str)
+                and _base._USERNAME_RE.fullmatch(group) and isinstance(uid, int)):
+            return False
+        try:
+            return pwd.getpwnam(user).pw_uid == uid   # the same account, not one recreated with the name
+        except KeyError:
+            return False
+
+    def _gpasswd(self, flag: str, rv) -> bool:
+        if not self._ok(rv) or not runcmd.tool("gpasswd"):
+            return False
+        note_own_write(runcmd.tool("gpasswd") or "gpasswd")
+        try:
+            r = runcmd.run(["gpasswd", flag, rv["user"], rv["group"]], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0
+
+    def apply(self, rv) -> bool:
+        return self._gpasswd("-d", rv)
+
+    def revert(self, rv):
+        return tr("{user} back in the group {group}", user=rv.get("user"), group=rv.get("group")) \
+            if self._gpasswd("-a", rv) else None
+
+    def applied(self, b, rv, view=None):
+        import grp
+        try:
+            return rv.get("user") not in grp.getgrnam(str(rv.get("group"))).gr_mem, rv
+        except KeyError:
+            return None, rv
+
+
+class _Linger(Actuator):
+    """0.1.3 (F3): the user services of an account no longer start on their own (loginctl disable-linger)."""
+    tool = "linger"
+    persistent = True
+
+    def _loginctl(self, verb: str, rv) -> bool:
+        user = rv.get("user")
+        if not (isinstance(user, str) and _base._USERNAME_RE.fullmatch(user)) or not runcmd.tool("loginctl"):
+            return False
+        try:
+            r = runcmd.run(["loginctl", verb, user], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0
+
+    def apply(self, rv) -> bool:
+        return self._loginctl("disable-linger", rv)
+
+    def revert(self, rv):
+        return tr("linger back on for {user}", user=rv.get("user")) if self._loginctl("enable-linger", rv) else None
+
+    def applied(self, b, rv, view=None):
+        return not os.path.exists(f"/var/lib/systemd/linger/{rv.get('user')}"), rv
+
+
 # los elementos de nft en el orden de nft._NFT_ELEMENT (la prueba de R1 lo comprueba)
 NFT_TOOLS = ("nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
              "nft_net", "nft_scan", "nft_sshslow", "nft_sshslownet")
@@ -943,9 +1052,500 @@ _NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True}, "nft
               "nft_c2s": {"never_lifts": True},
               # la marca de una inundación la gobierna el kernel: cae cuando PARA y Arx no la renueva ni la repone
               "nft_flood": {"renewable": False}}
+_UNIT_RE = re.compile(r"^[A-Za-z0-9@_.:\\-]{1,200}\.(?:service|scope)$")
+_TIMER_RE = re.compile(r"^[A-Za-z0-9@_.:\\-]{1,200}\.timer$")
+_NEVER_UNITS = ("arx", "systemd-", "dbus", "ssh", "sshd", "getty@", "serial-getty@", "user@", "init.scope")
+
+
+def _unit_ok(unit, rx) -> bool:
+    return isinstance(unit, str) and bool(rx.fullmatch(unit)) and not unit.startswith(_NEVER_UNITS) \
+        and ".." not in unit
+
+
+class _UnitFreeze(Actuator):
+    """0.1.3 (F3): what a unit runs, frozen whole (cgroup.freeze of system.slice/<unit>): a unit that a contained
+    account launched or enabled as root. Never Arx's, systemd's, D-Bus, sshd or a user manager."""
+    tool = "unit_freeze"
+
+    @staticmethod
+    def _path(rv) -> str | None:
+        unit = rv.get("unit")
+        if not _unit_ok(unit, _UNIT_RE):
+            return None
+        return f"system.slice/{unit}"
+
+    def _write(self, rv, on: bool) -> bool:
+        p = self._path(rv)
+        if p is None:
+            return False
+        try:
+            kernel_set(f"{freezer._cgfs()}/{p}/cgroup.freeze", int(on))
+            return True
+        except OSError:
+            return False
+
+    def apply(self, rv) -> bool:
+        return self._write(rv, True)
+
+    def revert(self, rv):
+        return tr("{unit} thawed", unit=rv.get("unit")) if self._write(rv, False) else None
+
+    def applied(self, b, rv, view=None):
+        p = self._path(rv)
+        return (None if p is None else freezer._cgroup_frozen(p)), rv
+
+
+class _UnitStop(Actuator):
+    """0.1.3 (F3): a timer a contained account created or enabled, stopped (systemctl stop); started again on undo."""
+    tool = "unit_stop"
+
+    def _systemctl(self, verb: str, rv) -> bool:
+        unit = rv.get("unit")
+        if not _unit_ok(unit, _TIMER_RE) or not runcmd.tool("systemctl"):
+            return False
+        try:
+            r = runcmd.run(["systemctl", verb, unit], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0
+
+    def apply(self, rv) -> bool:
+        return self._systemctl("stop", rv)
+
+    def revert(self, rv):
+        return tr("{unit} started again", unit=rv.get("unit")) if self._systemctl("start", rv) else None
+
+    def applied(self, b, rv, view=None):
+        return None, rv
+
+
+# ── 0.1.3 (F4): reverting what an account did ───────────────────────────────
+def _read_regular(path: str) -> tuple[bytes, os.stat_result] | None:
+    from arx.modules import safepath
+    got = safepath.open_regular(path, strict=False)
+    if got is None:
+        return None
+    fd, st = got
+    try:
+        chunks = []
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            chunks.append(b)
+            if sum(map(len, chunks)) > 64 << 20:
+                return None
+        return b"".join(chunks), st
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+SAFE_STRIP = 0o6022   # set-uid, set-gid, and write for group and others: never left on a file Arx puts back (K4)
+
+
+def _write_over(path: str, data: bytes, like: os.stat_result | None, expect_sha: str | None = None,
+                mode: int | None = None, owner: tuple | None = None) -> bool:
+    """Write `data` at `path` in one step (a file next to it, fsync, rename over), with `mode` and `owner` if given
+    (else those of what was there); never through a link (the folder is opened without following one at its end, the
+    file is new)."""
+    d, base = os.path.dirname(path) or "/", os.path.basename(path)
+    if not base or base in (".", ".."):
+        return False
+    try:
+        dfd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    from arx.modules import safepath
+    tmp = f".arx-revert-{os.getpid()}-{base}"[:250]
+    try:
+        try:
+            lst = os.stat(base, dir_fd=dfd, follow_symlinks=False)
+            import stat as _stat
+            if not _stat.S_ISREG(lst.st_mode):
+                return False
+        except FileNotFoundError:
+            pass
+        cur_fd = None
+        if expect_sha is not None:
+            # what is there now, held by its descriptor: checked right before the rename, by that same descriptor
+            try:
+                cur_fd = os.open(base, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                                 dir_fd=dfd)
+            except OSError:
+                return False
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dfd)
+        try:
+            safepath._write(fd, data)   # the whole of it, or it fails: a full disk writes a part without an error
+            if owner is not None:
+                os.fchown(fd, int(owner[0]), int(owner[1]))
+            elif like is not None:
+                os.fchown(fd, like.st_uid, like.st_gid)
+            if mode is not None:
+                os.fchmod(fd, int(mode) & 0o7777)
+            elif like is not None:
+                os.fchmod(fd, like.st_mode & 0o7777)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if cur_fd is not None:
+            try:
+                import stat as _st
+                h = hashlib.sha256()
+                os.lseek(cur_fd, 0, os.SEEK_SET)
+                while True:
+                    b = os.read(cur_fd, 1 << 20)
+                    if not b:
+                        break
+                    h.update(b)
+                held = os.fstat(cur_fd)
+                there = os.stat(base, dir_fd=dfd, follow_symlinks=False)
+                same = h.hexdigest() == expect_sha and (held.st_dev, held.st_ino) == (there.st_dev, there.st_ino) \
+                    and _st.S_ISREG(there.st_mode)
+            finally:
+                os.close(cur_fd)
+            if not same:      # someone wrote it in between: nothing is overwritten
+                os.unlink(tmp, dir_fd=dfd)
+                return False
+        os.replace(tmp, base, src_dir_fd=dfd, dst_dir_fd=dfd)
+        os.fsync(dfd)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(dfd)
+
+
+class _FileRestore(Actuator):
+    """A file put back as it was before an account changed it (its copy in the action log's vault, checked by its
+    SHA-256); what was there now is kept in that vault too, to put it back on undo."""
+    tool = "file_restore"
+    persistent = True       # rev-013 cierre (K1): its intention survives a restart, with what undoes it
+
+    def prepare(self, rv) -> bool:
+        """Before the intention is written: what is there now, kept in the vault (so the intention already knows how
+        to undo it), what will be left, and the owner and mode it will have (K4)."""
+        from arx.modules import actionlog
+        data = actionlog.blob(rv.get("blob"))
+        path = str(rv.get("path") or "")
+        if data is None or not path.startswith("/") or (rv.get("sha256") and
+                                                         hashlib.sha256(data).hexdigest() != rv["sha256"]):
+            return False
+        cur = _read_regular(path)
+        if cur is not None:
+            rv["now_blob"] = actionlog.keep_blob(cur[0])
+            if rv["now_blob"] is None:
+                return False         # what is there could not be kept: it is not overwritten
+            rv["now_sha256"] = hashlib.sha256(cur[0]).hexdigest()
+            if rv.get("expect_now") and rv["now_sha256"] != rv["expect_now"]:
+                return False         # it is not what the plan saw
+            rv["now_mode"], rv["now_owner"] = cur[1].st_mode & 0o7777, [cur[1].st_uid, cur[1].st_gid]
+        rv["left_sha256"] = hashlib.sha256(data).hexdigest()
+        mode = rv.get("mode") if type(rv.get("mode")) is int else rv.get("now_mode")
+        if type(mode) is int:
+            safe = mode & ~SAFE_STRIP
+            if safe != mode:
+                rv["stripped"] = mode & SAFE_STRIP   # set-uid, set-gid or write for group and others: never left
+            rv["left_mode"] = safe
+        uid, gid = rv.get("uid"), rv.get("gid")
+        rv["left_owner"] = [uid, gid] if type(uid) is int and type(gid) is int else rv.get("now_owner")
+        rv["prepared"] = True
+        return True
+
+    def apply(self, rv) -> bool:
+        from arx.modules import actionlog
+        if not rv.get("prepared") and not self.prepare(rv):
+            return False
+        data = actionlog.blob(rv.get("blob"))
+        path = str(rv.get("path") or "")
+        if data is None:
+            return False
+        cur = _read_regular(path)
+        if (cur is None) != (rv.get("now_sha256") is None):
+            return False             # it appeared or went since it was prepared
+        owner = rv.get("left_owner")
+        return _write_over(path, data, cur[1] if cur else None,
+                           expect_sha=rv.get("now_sha256") if cur is not None else None,
+                           mode=rv.get("left_mode"), owner=tuple(owner) if owner else None)
+
+    def revert(self, rv):
+        from arx.modules import actionlog
+        data = actionlog.blob(rv.get("now_blob"))
+        path = str(rv.get("path") or "")
+        cur = _read_regular(path)
+        if data is None or cur is None:
+            return None
+        if rv.get("left_sha256") and hashlib.sha256(cur[0]).hexdigest() != rv["left_sha256"]:
+            # someone changed it after the revert: it is said, and not overwritten
+            return tr("{path} changed after the revert: Arx does not overwrite it (its version of after is in the "
+                      "vault: {sha})", path=path, sha=str(rv.get("now_blob"))[:12])
+        owner = rv.get("now_owner")
+        return tr("{path} is again as it was after", path=path) if _write_over(
+            path, data, cur[1], expect_sha=rv.get("left_sha256"), mode=rv.get("now_mode"),
+            owner=tuple(owner) if owner else None) else None
+
+    def applied(self, b, rv, view=None):
+        cur = _read_regular(str(rv.get("path") or ""))
+        return (cur is not None and hashlib.sha256(cur[0]).hexdigest() == rv.get("sha256")), rv
+
+
+class _KeyLine(Actuator):
+    """One SSH key taken out of (or put back into) an authorized_keys file, by its fingerprint; the line is kept."""
+    tool = "key_line"
+    persistent = True       # K1
+
+    def prepare(self, rv) -> bool:
+        """Before the intention: the lines that go (kept in the intention, to put them back if Arx dies half way)."""
+        if rv.get("add"):
+            return bool(rv.get("line"))
+        cur = _read_regular(str(rv.get("path") or ""))
+        if cur is None or not rv.get("fingerprint"):
+            return False
+        _body, gone = self._without(cur[0], str(rv["fingerprint"]))
+        if not gone:
+            return False
+        rv["removed"] = gone
+        return True
+
+    @staticmethod
+    def _without(data: bytes, fp: str) -> tuple[bytes, list[str]]:
+        from arx.modules import cfgsem
+        keep, gone = [], []
+        for line in data.decode("utf-8", "replace").split("\n"):
+            canon = cfgsem.authorized_keys(line).canon or ()
+            if any(len(e) >= 4 and e[0] == "key" and e[2] == fp for e in canon):
+                gone.append(line)
+            else:
+                keep.append(line)
+        return "\n".join(keep).encode("utf-8"), gone
+
+    def _do(self, rv, add: bool) -> bool:
+        path, fp = str(rv.get("path") or ""), str(rv.get("fingerprint") or "")
+        cur = _read_regular(path)
+        if cur is None or not fp:
+            return False
+        if add:
+            line = rv.get("line") or (rv.get("removed") or [None])[0]
+            if not line:
+                return False
+            body = cur[0].rstrip(b"\n") + b"\n" + str(line).encode("utf-8") + b"\n"
+            return _write_over(path, body, cur[1])
+        body, gone = self._without(cur[0], fp)
+        if not gone:
+            return False
+        rv["removed"] = gone
+        return _write_over(path, body, cur[1])
+
+    def apply(self, rv) -> bool:
+        return self._do(rv, bool(rv.get("add")))
+
+    def revert(self, rv):
+        ok = self._do({**rv, "line": (rv.get("removed") or [rv.get("line")])[0]}, not rv.get("add"))
+        return tr("the key {fp} is as it was", fp=rv.get("fingerprint")) if ok else None
+
+    def applied(self, b, rv, view=None):
+        return None, rv
+
+
+_INVERSE_VERB = {"disable": "enable", "enable": "disable", "unmask": "mask", "mask": "unmask"}
+
+
+class _UnitState(Actuator):
+    """A unit enabled, disabled, masked or unmasked again (systemctl), and back on undo."""
+    tool = "unit_state"
+    persistent = True       # K1
+
+    def _systemctl(self, verb: str, rv) -> bool:
+        unit = rv.get("unit")
+        if not (isinstance(unit, str) and re.fullmatch(r"[A-Za-z0-9@_.:\\-]{1,200}\.(?:service|socket|timer|path|mount)",
+                                                       unit)) or verb not in _INVERSE_VERB or unit.startswith("arx"):
+            return False
+        if not runcmd.tool("systemctl"):
+            return False
+        argv = ["systemctl", verb] + (["--now"] if rv.get("now") and verb in ("enable", "disable") else []) + [unit]
+        try:
+            r = runcmd.run(argv, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0
+
+    def apply(self, rv) -> bool:
+        return self._systemctl(str(rv.get("verb")), rv)
+
+    def revert(self, rv):
+        back = _INVERSE_VERB.get(str(rv.get("verb")))
+        return tr("{unit}: {verb}", unit=rv.get("unit"), verb=back) if back and self._systemctl(back, rv) else None
+
+    def applied(self, b, rv, view=None):
+        return None, rv
+
+
+class _PkgRevert(Actuator):
+    """A package removed, installed again or put back to a version, with the package manager; the inverse on undo."""
+    tool = "pkg_revert"
+    persistent = True
+
+    @staticmethod
+    def _run(argv) -> bool:
+        if not argv:
+            return False
+        try:
+            r = runcmd.run(argv, capture_output=True, text=True, timeout=900,
+                           env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                                "DEBIAN_FRONTEND": "noninteractive"})
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0
+
+    def apply(self, rv) -> bool:
+        from arx.modules import revert
+        return self._run(revert._pkg_argv(rv, simulate=False))
+
+    def revert(self, rv):
+        """The whole transaction back: every package it changed, at the version it had (removed if it was not)."""
+        from arx.modules import revert
+        whole = dict(rv.get("set") or {})
+        whole.setdefault(str(rv.get("package")), rv.get("before"))
+        ok = True
+        for pkg, ver in sorted(whole.items()):
+            back = {"op": "install_version", "package": pkg, "version": ver} if ver else \
+                {"op": "remove", "package": pkg}
+            if revert._pkg_version(pkg) == ver:
+                continue
+            ok = self._run(revert._pkg_argv(back, False)) and ok
+        return tr("package {pkg} and what it took, as they were", pkg=rv.get("package")) if ok else None
+
+    def applied(self, b, rv, view=None):
+        return None, rv
+
+
+class _GpasswdBack(_Gpasswd):
+    """A group membership that a revert put back (or took out), undone the other way."""
+    tool = "gpasswd_back"
+
+    def apply(self, rv) -> bool:
+        return (self._gpasswd("-a", rv) if rv.get("add") else self._gpasswd("-d", rv))
+
+    def revert(self, rv):
+        ok = self._gpasswd("-d", rv) if rv.get("add") else self._gpasswd("-a", rv)
+        return tr("{user} as it was in {group}", user=rv.get("user"), group=rv.get("group")) if ok else None
+
+
+class _AccountEntry(Actuator):
+    """An account put back as it was (usermod: uid, group, home, shell), or created again locked (useradd without a
+    home), and back on undo."""
+    tool = "account_entry"
+    persistent = True
+
+    @staticmethod
+    def _ok(rv) -> bool:
+        e, n = rv.get("entry"), rv.get("account")
+        return isinstance(n, str) and bool(_base._USERNAME_RE.fullmatch(n)) and n != "root" and \
+            isinstance(e, list) and len(e) == 4 and all(type(x) is int for x in e[:2]) and e[0] != 0 and \
+            all(isinstance(x, str) and x.startswith("/") and "\n" not in x for x in e[2:])
+
+    @staticmethod
+    def _cmd(argv) -> bool:
+        try:
+            note_own_write(runcmd.tool(argv[0]) or argv[0])
+            r = runcmd.run(argv, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0
+
+    def apply(self, rv) -> bool:
+        if not self._ok(rv):
+            return False
+        uid, gid, home, shell = rv["entry"]
+        n = rv["account"]
+        if rv.get("create"):
+            return self._cmd(["useradd", "-M", "-u", str(uid), "-g", str(gid), "-d", home, "-s", shell, n]) and \
+                self._cmd(["usermod", "-L", "-e", "1", n])
+        return self._cmd(["usermod", "-u", str(uid), "-g", str(gid), "-d", home, "-s", shell, n])
+
+    def revert(self, rv):
+        n = rv.get("account")
+        if not self._ok(rv):
+            return None
+        if rv.get("create"):
+            return tr("account {user} removed again", user=n) if self._cmd(["userdel", n]) else None
+        now = rv.get("now")
+        if not (isinstance(now, list) and len(now) == 4):
+            return None
+        return tr("account {user} as it was after", user=n) if self._cmd(
+            ["usermod", "-u", str(now[0]), "-g", str(now[1]), "-d", now[2], "-s", now[3], n]) else None
+
+    def applied(self, b, rv, view=None):
+        return None, rv
+
+
+class _PortStop(Actuator):
+    """What listens on a port an account opened: stopped (SIGSTOP, its program copied to the vault, then SIGTERM), the
+    same process by its start time. Not started again on undo (it says so)."""
+    tool = "port_stop"
+    persistent = True       # K1
+
+    def apply(self, rv) -> bool:
+        pid, start = rv.get("pid"), rv.get("start")
+        if type(pid) is not int or pid <= 1:
+            return False
+        kw = {"birth": start} if type(start) is int else {}
+        if not _base._signal(pid, signal.SIGSTOP, **kw):
+            return False
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            quarantine.quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False)
+        except Exception as _err:  # noqa: BLE001 - the copy is evidence: stopping it does not wait for it
+            vitals.swallowed("response._PortStop.apply", _err)
+        return bool(_base._signal(pid, signal.SIGTERM, **kw)) and bool(_base._signal(pid, signal.SIGCONT, **kw))
+
+    def revert(self, rv):
+        return tr("what listened on port {port} is not started again by Arx: start it by hand if it was yours",
+                  port=rv.get("port"))
+
+    def applied(self, b, rv, view=None):
+        return None, rv
+
+
+class _CtrState(Actuator):
+    """A container an account started: stopped (its image and volumes kept), started again on undo."""
+    tool = "ctr_state"
+
+    def _do(self, verb: str, rv) -> bool:
+        cid = str(rv.get("id") or "")
+        if not re.fullmatch(r"[0-9a-f]{12,64}", cid):
+            return False
+        for tool in ("docker", "podman", "nerdctl"):
+            if runcmd.tool(tool):
+                try:
+                    r = runcmd.run([tool, verb, cid], capture_output=True, text=True, timeout=60)
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+                if r.returncode == 0:
+                    return True
+        return False
+
+    def apply(self, rv) -> bool:
+        return self._do("stop", rv)
+
+    def revert(self, rv):
+        return tr("container {id} started again", id=str(rv.get("id"))[:12]) if self._do("start", rv) else None
+
+    def applied(self, b, rv, view=None):
+        return None, rv
+
+
 REGISTRY = MappingProxyType({a.tool: a for a in (*(_NftElement(t, **_NFT_PROPS.get(t, {})) for t in NFT_TOOLS), _Ufw(),
                                                   _UfwIp(), _UfwLimit(), _NftExfil(), _CpuQuota(), _Sigstop(), _Confine(),
-                                                  _CtrFreeze(), _AcctFreeze(), _PkgRollback(), _Usermod())})
+                                                  _CtrFreeze(), _AcctFreeze(), _PkgRollback(), _Usermod(), _UserFreeze(), _Gpasswd(),
+                                                  _Linger(), _UnitFreeze(), _UnitStop(), _FileRestore(), _KeyLine(),
+                                                  _UnitState(), _PkgRevert(), _GpasswdBack(), _AccountEntry(),
+                                                  _PortStop(), _CtrState())})
 _PERSISTENT_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.persistent)
 _LIFTABLE_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.liftable)
 

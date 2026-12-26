@@ -43,8 +43,11 @@ from arx.i18n import N_, lang, tr
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9._-]{2,31}$")
 RESERVED = frozenset({"root", "arx", "system", "admin", "superadmin", "daemon", "nobody", "arx-admin", "everyone"})
-ROLES = ("superadmin", "admin", "subadmin")
-PERMS = ("read", "operate", "decide", "maintain", "configure")
+ROLES = ("superadmin", "admin", "subadmin", "operator")
+PERMS = ("read", "operate", "decide", "maintain", "configure", "window")
+# 0.1.3 (operador de sistemas, decisión 7): quien hace el trabajo diario del servidor sin poder sobre Arx. Sus permisos
+# son estos y nunca otros: leer y abrir SU ventana de cambios (window)
+OPERATOR_PERMS = frozenset({"read", "window"})
 PW_MIN, PW_MAX = 12, 128
 DISPLAY_MAX = 64
 TOTP_FAILS_MAX = 5   # intentos de un código de alta antes de anular la invitación
@@ -64,7 +67,7 @@ KEYS_MAX = 5               # llaves por cuenta
 CHALLENGE_TTL_S = 300      # firmar a mano lleva su tiempo: copiar, tocar la llave, pegar
 # lo que pide la firma de una llave cuando la cuenta tiene alguna: lo que debilita a Arx mismo. «accounts» es la
 # gestión de cuentas (`arx account …`), que no mira un permiso sino el rol
-CRITICAL = ("maintain", "configure", "accounts")
+CRITICAL = ("maintain", "configure", "accounts", "window")
 # claves que nadie debería usar (corta: lo importante es la longitud mínima y no contener el nombre)
 COMMON = frozenset({"password1234", "contraseña123", "123456789012", "qwertyuiop12", "administrator",
                     "adminadmin123", "changeme1234", "letmein12345", "iloveyou1234", "passw0rd1234",
@@ -655,7 +658,7 @@ def _activate_if_pending(name: str) -> None:
 
 
 def check_code(name: str, code: str, now: float | None = None, channel: str = LOCAL,
-               perm: str | None = None, seen=None) -> str | None:
+               perm: str | None = None, seen=None, action: str = "") -> str | None:
     """None si el código de esa cuenta vale (y lo gasta); si no, por qué. Los fallos cuentan por (cuenta, canal): un
     canal en espera no afecta a los demás, y un código rechazado por la espera no se gasta. `seen`: _clocks."""
     now, seen = _clocks(now, seen)
@@ -664,7 +667,7 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
     if state == "silent":
         return gate_silent_text()
     if state == "rules":   # 01-H2 y 01-L3: un solo verificador y un solo contador; el código vale una vez en total
-        r = _gate_code(name, code, perm or "activate", channel)   # un código solo, en la terminal: activar
+        r = _gate_code(name, code, perm or "activate", channel, action)   # un código solo, en la terminal: activar
         if not r or not r.get("ok"):
             return tr("wrong or already used code") if r and r.get("why") == "denied" else _gate_why(name, channel, r)
         _activate_if_pending(name)
@@ -1145,18 +1148,20 @@ def perms_of(a: dict | None) -> set[str]:
         return set()
     if a.get("role") in ("superadmin", "admin"):
         return set(PERMS)
+    if a.get("role") == "operator":   # fixed: whatever its record says, never more
+        return set(OPERATOR_PERMS)
     return {p for p in a.get("perms") or [] if p in PERMS}
 
 
 def can_manage(actor: dict, target: dict) -> bool:
     """¿Puede `actor` crear, borrar o cambiar a `target`? El superadmin, a cualquiera por debajo; un admin, a los
-    subadmins (de cualquiera); un subadmin, a nadie."""
+    subadmins y a los operadores (de cualquiera); un subadmin o un operador, a nadie."""
     if actor is target or actor.get("name") == target.get("name"):
         return False
     if actor.get("role") == "superadmin":
         return target.get("role") != "superadmin"
     if actor.get("role") == "admin":
-        return target.get("role") == "subadmin"
+        return target.get("role") in ("subadmin", "operator")
     return False
 
 
@@ -1188,11 +1193,13 @@ CHANNELS = ("telegram", "console")
 # otros a un subadmin activo (y en la foto del gate). El chat privado sigue siendo «telegram».
 TG_PERSON = re.compile(r"telegram:[1-9][0-9]{0,19}")
 TG_SERVICE_IDS = frozenset({"1087968824", "136817688", "777000"})   # el administrador anónimo, un canal, Telegram
+# 0.1.3 (F5): on the console, each person with their own passkey and their own Arx account: «console:<name>»
+CONSOLE_PERSON = re.compile(r"console:[a-z][a-z0-9_.-]{1,31}")
 
 
 def is_channel(channel: str) -> bool:
     """¿Es un canal que se liga a una cuenta (Telegram, la consola, o una persona de Telegram)?"""
-    return channel in CHANNELS or bool(TG_PERSON.fullmatch(str(channel)))
+    return channel in CHANNELS or bool(TG_PERSON.fullmatch(str(channel))) or bool(CONSOLE_PERSON.fullmatch(str(channel)))
 
 
 def person_channels(doc: dict, name: str) -> set[str]:
@@ -1219,8 +1226,8 @@ def channel_account(channel: str) -> str | None:
     d = load()
     name = (d.get("channels") or {}).get(channel)
     a = d["accounts"].get(name) if name else None
-    if a and a.get("status") == "active" and a.get("role") == "subadmin":
-        return name
+    if a and a.get("status") == "active" and a.get("role") in ("subadmin", "operator"):
+        return name   # an operator, to read and close its own window (its permissions are fixed)
     return None
 
 
@@ -1244,7 +1251,7 @@ def bind_channel(channel: str, name: str) -> tuple[bool, str]:
         a = d["accounts"].get(name)
         if not a or a.get("status") != "active":
             return False, _no_account(name, active=True)
-        if a.get("role") != "subadmin":
+        if a.get("role") not in ("subadmin", "operator"):
             return False, tr("a channel acts as a dedicated subadmin account with just the permissions it needs, never "
                              "as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo "
                              "arx account invite {c}-ops --role subadmin --perms read,operate,decide", c=channel)
@@ -1272,10 +1279,12 @@ def unbind_channel(channel: str) -> tuple[bool, str]:
     return True, tr("{c} no longer acts as the account {name}.", c=channel, name=name)
 
 
-def channel_check(channel: str, perm: str, code: str | None = None, now: float | None = None) -> tuple[str | None, str | None]:
+def channel_check(channel: str, perm: str, code: str | None = None, now: float | None = None,
+                  action: str = "") -> tuple[str | None, str | None]:
     """(None, cuenta) si la cuenta del canal tiene el permiso (y, si se da `code`, el código es suyo y nuevo);
     (por qué no, cuenta) si no. El permiso se mira ANTES que el código: un código no se gasta en lo que no se puede.
-    Un canal sin cuenta ligada (con cuentas en el servidor) lee y endurece sin código, y nada más."""
+    Un canal sin cuenta ligada (con cuentas en el servidor) lee y endurece sin código, y nada más. `action`: para qué
+    se da el código, si el gate tiene que saberlo."""
     name = channel_account(channel)
     if name is None:
         if not load()["accounts"]:
@@ -1287,7 +1296,7 @@ def channel_check(channel: str, perm: str, code: str | None = None, now: float |
     if perm not in perms_of(a):
         return tr("the account {a} has no «{p}» permission", a=name, p=perm), name
     if code is not None:
-        why = check_code(name, code, now, channel=channel, perm=perm)
+        why = check_code(name, code, now, channel=channel, perm=perm, **({"action": action} if action else {}))
         if why:
             return why, name
     return None, name
@@ -1396,8 +1405,8 @@ def invite(actor_name: str, name: str, display: str, role: str, perms, now: floa
     conoce la clave de la otra persona: ella la elige en `arx account enroll`, con su autenticador y su semilla.
     Devuelve (hecho, código o motivo)."""
     now = _now() if now is None else now
-    if role not in ("admin", "subadmin"):
-        return False, tr("the role is admin or subadmin (there is only one superadmin: use transfer)")
+    if role not in ("admin", "subadmin", "operator"):
+        return False, tr("the role is admin, subadmin or operator (there is only one superadmin: use transfer)")
     name = clean_name(name)
     problem = name_problem(name)
     if problem:
@@ -1472,8 +1481,8 @@ def add(actor_name: str, name: str, display: str, role: str, perms, pw: str,
         language: str | None = None) -> tuple[bool, str, str | None, list | None]:
     """Una cuenta nueva por debajo de `actor_name` (ya autenticado con clave + TOTP por quien llama), con la clave ya
     elegida (instalaciones desatendidas; en la terminal, `invite` + `enroll`)."""
-    if role not in ("admin", "subadmin"):
-        return False, tr("the role is admin or subadmin (there is only one superadmin: use transfer)"), None, None
+    if role not in ("admin", "subadmin", "operator"):
+        return False, tr("the role is admin, subadmin or operator (there is only one superadmin: use transfer)"), None, None
     name = clean_name(name)
     problem = name_problem(name) or password_problem(pw, name)
     if problem:
@@ -2835,7 +2844,8 @@ def channel_of(said) -> str:
     Telegram «telegram:<id>», la consola o un equipo de `arx remote`); lo demás, UNKNOWN. Quién puede decir cada uno lo
     decide el gate (selfprotect.Keeper._channel)."""
     c = str(said or LOCAL)[:40]
-    return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) or TG_PERSON.fullmatch(c) else UNKNOWN
+    return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) or TG_PERSON.fullmatch(c) \
+        or CONSOLE_PERSON.fullmatch(c) else UNKNOWN
 
 
 def is_telegram(channel: str) -> bool:
@@ -3228,8 +3238,9 @@ class Creds(tuple):
         return self
 
 
-def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds | None:
-    """Como `authorize`, pero devuelve además lo que hay que pasarle al gate (`.gate`). None si no se autoriza."""
+def authorize_creds(perm: str, action: str, ask=None, ask_secret=None, on_name=None) -> Creds | None:
+    """Como `authorize`, pero devuelve además lo que hay que pasarle al gate (`.gate`). None si no se autoriza.
+    `on_name(cuenta)`: lo que se dice en cuanto se sabe quién firma, antes de pedirle nada más."""
     import os
     ask = ask or _input
     ask_secret = ask_secret or config.read_word
@@ -3242,6 +3253,8 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds 
         return Creds(who, None, None, {"grant": _PRE[-1][1]}) if who else None
     if state == "rules":
         name = os.environ.get("ARX_ACCOUNT") or ask(tr("Arx account: ")).strip()
+        if on_name is not None:
+            on_name(name)
         why, r = _gate_auth(name, perm, action, ask, ask_secret)
         if why:
             print("⛔ " + why)

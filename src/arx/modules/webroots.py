@@ -511,6 +511,7 @@ class _Sweep:
                 continue
             if st.st_ino != ino:
                 _waiting[path] = (st.st_ino, root, new, False)
+                _note_new(path, st)
                 continue
             self.script(site, path, st, new, same, path.rpartition("/")[0] not in site.dirs, waited=True)
 
@@ -540,6 +541,8 @@ class _Sweep:
                 site.remember(e.path, st, loose)
                 continue
             same = isinstance(had, list) and len(had) > 1 and had[1] == st.st_ino
+            if site.seeded and not same:   # 0.1.3 (F2): a new script in a web root, whoever wrote it, for the action log
+                _note_new(e.path, st)
             self.script(site, e.path, st, new=had is None, same=same, loose=loose)
         for gone in site.of_dir(d) - present:   # si vuelve, es nuevo otra vez
             site.drop(gone)
@@ -642,6 +645,21 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites
 def _watching() -> bool:
     from arx.modules import webrce
     return webrce._state["mode"] == "on"
+
+
+NEW_MAX = 256
+_new: list[dict] = []
+
+
+def _note_new(path: str, st: os.stat_result) -> None:
+    _new.append({"path": path, "uid": st.st_uid, "ino": st.st_ino, "dev": st.st_dev, "t": st.st_mtime})
+    del _new[:-NEW_MAX]
+
+
+def take_new() -> list[dict]:
+    """0.1.3 (F2): the scripts that appeared in a web root since the last call (the action log takes them)."""
+    out, _new[:] = list(_new), []
+    return out
 
 
 def _fresh(path: str, risky: bool) -> None:

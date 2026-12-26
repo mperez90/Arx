@@ -79,6 +79,9 @@ def ip_key(ip) -> str:
     return str(a)
 
 
+PERSON_RE = re.compile(r"[a-z][a-z0-9_.-]{1,31}")   # 0.1.3 (F5): a person of the console, as «console:<name>» binds it
+
+
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -241,7 +244,8 @@ class Auth:
         return None
 
     # ── sesiones ──
-    def _open(self, d: dict, ip: str, agent: str, now: float, how: str, tls: bool = False) -> tuple[str, str] | str:
+    def _open(self, d: dict, ip: str, agent: str, now: float, how: str, tls: bool = False,
+              person: str | None = None) -> tuple[str, str] | str:
         e = ((d.get("throttle") or {}).get("ip") or {}).get(ip)
         if isinstance(e, dict):
             throttle.ok(e)
@@ -254,7 +258,8 @@ class Auth:
             sessions.pop(min(sessions, key=lambda k: sessions[k].get("last", 0)))
         sessions[_hash(token)] = {"sid": secrets.token_hex(4), "created": now, "last": now, "csrf": csrf,
                                   "agent": str(agent or "")[:120], "how": how, "ip": str(ip)[:45],
-                                  "tls": bool(tls or self.behind_tls)}
+                                  "tls": bool(tls or self.behind_tls),
+                                  **({"person": person} if person and PERSON_RE.fullmatch(person) else {})}
         if not self._save_quiet(d):   # ni el código gastado ni la sesión quedaron apuntados: no se entra
             return "store"
         return token, csrf
@@ -436,7 +441,7 @@ class Auth:
                 self._save_conf(c)
             except OSError:
                 return "store"
-            return self._open(d, ip, agent, now, "passkey", tls)
+            return self._open(d, ip, agent, now, "passkey", tls, person=cred.get("person"))
 
     # ── dar de alta: la clave (en la terminal) y una passkey (con un código de alta de un solo uso) ──
     def set_password(self, password: str) -> str | None:
@@ -456,13 +461,18 @@ class Auth:
             self._save(d)
         return None
 
-    def enroll_code(self) -> str:
+    def enroll_code(self, person: str | None = None) -> str:
         """Un código de alta de un solo uso (15 min) para dar de alta UNA passkey desde el navegador. Lo crea
-        `arx console passkey` en el host de la consola; aquí solo queda su hash."""
+        `arx console passkey` en el host de la consola; aquí solo queda su hash. 0.1.3 (F5): con `person`, la passkey
+        es de esa persona (`arx console person add`): lo que haga desde la consola va con su nombre, y el servidor lo
+        decide con la cuenta de Arx ligada a «console:<nombre>»."""
+        if person is not None and not PERSON_RE.fullmatch(person):
+            raise ValueError("person")
         code = "-".join(secrets.token_hex(2).upper() for _ in range(4))
         with self._locked():
             c = self._conf()
-            c["enroll"] = {"hash": _hash(code.replace("-", "")), "until": self.now() + ENROLL_TTL_S, "fails": 0}
+            c["enroll"] = {"hash": _hash(code.replace("-", "")), "until": self.now() + ENROLL_TTL_S, "fails": 0,
+                           **({"person": person} if person else {})}
             self._save_conf(c)
         return code
 
@@ -537,12 +547,30 @@ class Auth:
             if len(keys) >= MAX_PASSKEYS:
                 return "full"
             label = " ".join(str(body.get("label") or "").split())[:40]
+            person = (c.get("enroll") or {}).get("person")
             keys.append({"id": cred["id"], "alg": cred["alg"], "public": cred["public"], "sign_count": cred["sign_count"],
-                         "rp": rp_id, "label": label, "added": now})
+                         "rp": rp_id, "label": label, "added": now, **({"person": person} if person else {})})
             c["passkeys"] = keys
             c.pop("enroll", None)                       # un código de alta, una passkey
             self._save_conf(c)
-            return self._open(d, ip, agent, now, "passkey", tls)
+            return self._open(d, ip, agent, now, "passkey", tls, person=person)
+
+    def persons(self) -> list[str]:
+        """0.1.3 (F5): the persons of the console: each one has at least one passkey of their own (an authenticator with
+        user verification: never a person without one)."""
+        return sorted({str(k["person"]) for k in self.passkeys() if k.get("person")})
+
+    def remove_person(self, name: str) -> int:
+        """Their passkeys and their sessions go; returns how many passkeys."""
+        with self._locked():
+            c, d = self._conf(), self._load()
+            keys = [k for k in c.get("passkeys") or [] if isinstance(k, dict)]
+            gone = [k for k in keys if k.get("person") == name]
+            c["passkeys"] = [k for k in keys if k.get("person") != name]
+            d["sessions"] = {t: s for t, s in (d.get("sessions") or {}).items() if s.get("person") != name}
+            self._save_conf(c)
+            self._save(d)
+        return len(gone)
 
     def remove_passkey(self, index: int) -> bool:
         with self._locked():

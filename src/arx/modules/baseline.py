@@ -899,7 +899,7 @@ COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_cli
                 "container_risky", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
                 "ssh_tunnels", "sensor_busy", "egress_lasting", "egress_volume", "learned_odd")
 # 0.1.2 · interruptores: lo que calla la auditoría y lo que actúa antes que el cortafuegos
-GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules")
+GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels", "raw_sockets", "box_addresses")
 
 
 _seal_sig: list = [None]
@@ -1198,6 +1198,11 @@ def auto_tick() -> int:
         else:
             msg = tr("Arx: auto-learn finished — the baseline is mature and sealed. To guard 24/7:  "
                      "sudo arx service install")
+        from arx.modules import report   # 0.1.3 (F1): con la frase del informe que se hizo al sellar
+        rep = report.last()
+        fresh = rep.get("at") and rep["at"] >= time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+        if fresh and rep.get("moment") == "seal" and (rep.get("summary") or {}).get("sentence"):
+            msg += " " + tr("Report: {sentence} (arx report)", sentence=rep["summary"]["sentence"])
         print(msg)
         if cfg and notify.channels(cfg):
             notify.send(msg, cfg)
@@ -1340,6 +1345,13 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
             print(tr("✓ The Arx service was waiting for the seal: it is guarding now."))
         elif started == "failed":
             print(tr("⚠ The Arx service was waiting for the seal but did not start. Check:  systemctl status arx"))
+        # 0.1.3 (F1): el informe, ya con lo aprendido, y la foto de las cuentas al sellar (lo nuevo se mide contra ella)
+        from arx.modules import report
+        try:
+            report.after_seal()
+        except Exception as _err:  # noqa: BLE001 - la base ya está sellada: el informe se repite con arx report
+            from arx.modules import vitals
+            vitals.swallowed("baseline.seal.report", _err)
         return 0
 
     from arx.modules import sensors

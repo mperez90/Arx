@@ -230,6 +230,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "system_binary_modified": (0, N_("log and alert"), True,
                                N_("reinstall the package from your distribution and treat the server as compromised: "
                                   "Arx does not replace system binaries on its own")),
+    "privileged_unchecked": (0, N_("log and alert"), True,
+                             N_("the account's processes keep running; look at what it runs so often, and at the load of "
+                                "the server")),
     "bpf_load": (0, N_("log and alert (the kernel already refused it if it came from a session without "
                        "administration)"), True, N_("what the program does (its helpers) is checked at once")),
     "io_uring_use": (0, N_("log and alert"), True,
@@ -308,6 +311,15 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                        N_("a channel open day and night can be a new integration: look at the destination")),
     "egress_volume": (0, N_("log and alert"), True,
                       N_("a day with far more data than ever can be a new backup: look at where it goes")),
+    # 0.1.3: una interfaz que lleva el tráfico a otra máquina, o un extremo suyo que no estaba
+    "net_tunnel": (0, N_("log and alert"), True,
+                   N_("a VPN or a link between sites is normal when somebody set it up: check who did and where it goes")),
+    # 0.1.3: un servicio o un contenedor con un socket de paquete o crudo que no tenía
+    "raw_socket": (0, N_("log and alert"), True,
+                   N_("few services need one: check what opened it and whether it came with an update")),
+    # 0.1.3: dos contenedores con la misma dirección de red, o uno con demasiadas
+    "box_address": (0, N_("log and alert"), True,
+                    N_("a container has one address of its own: check which of them was started or changed last")),
     # lo aprendido, vuelto a mirar: contra las vacunas y la reputación cada día, y un resumen al terminar de aprender
     "learned_bad": (0, N_("log and alert"), True,
                     N_("a shared address can carry other people's reputation: look at what opens the connection")),
@@ -351,6 +363,36 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # decisión 0.1.2: con lockdown=integrity aprobado, lo que no cargaría tras reiniciar
     "boot_module_unsigned": (0, N_("log and alert"), True,
                              N_("signing the module or undoing the proposal before rebooting is your call")),
+    # 0.1.3 (F1): una cuenta nueva que puede instalar programas o hacerlo todo; F1 solo avisa (contener es F3)
+    "account_new_powerful": (0, N_("log and alert"), True,
+                             N_("a new account may be one you created: look at it (arx users explain) and decide")),
+    # 0.1.3 (F1, §9-5): cada cuenta nueva (de nivel 0-2) y cada cambio de nivel de una cuenta que ya existía
+    "account_new": (0, N_("log and alert"), True,
+                    N_("a new account may be one you created: look at it (arx users explain) and decide")),
+    # 0.1.3 (F2): the per-account action log was edited, cut, replaced or lost its chain
+    # 0.1.3 (F3): each item of a containment a person ordered (arx users contain), in arx undo
+    "account_contained": (0, N_("contained by a person: each item is in arx undo"), True,
+                          N_("someone with an Arx account decided it after seeing the list")),
+    "account_reverted": (0, N_("reverted by a person: each step is in arx undo"), True,
+                         N_("what was undone was chosen item by item: arx users revert <account> --undo puts it back")),
+    "actions_log_tamper": (0, N_("log and alert"), True,
+                           N_("whoever hides what an account did edits its record: compare with the anchors "
+                              "(arx users actions --verify)")),
+    # 0.1.3 (F2 review): an account went past its daily quota in the action log (a flood pushes nobody out)
+    "actions_flood": (0, N_("log and alert"), True,
+                      N_("a flood of small actions is how someone tries to bury an intrusion: look at what that "
+                         "account did (arx users actions)")),
+    "account_level_changed": (0, N_("log and alert"), True,
+                              N_("more or less power may be the change you made: look at it (arx users explain) and "
+                                 "decide")),
+    # 0.1.3 (F5): an account with signals that do not fit: contain it, or a person says it is legitimate
+    "account_suspicious": (0, N_("log and alert"), True,
+                           N_("contain it, or say it is legitimate (with your code: it is kept in the log)")),
+    # 0.1.3 (decision 7): the work window of a system operator, said when it opens and summed up when it closes
+    "work_window_opened": (0, N_("log and alert"), True,
+                           N_("Arx keeps watching as always; if it is not that person, contain the account")),
+    "work_window_closed": (0, N_("log and alert"), True,
+                           N_("what the session did is in the action log; what was not accepted stays open")),
 }
 
 # la clase del freno de cada tipo que puede llevar una acción automática
@@ -397,6 +439,11 @@ _TAGS = {
         "agent_hijack", "attack_tool", "cryptominer", "fileless_exec", "memory_access", "ptrace_attach",
         "reverse_shell"
     }),
+    # 0.1.3 (decision 7): what can be the work of an operator's window (class C), each with its condition in workwin
+    "window_work": frozenset({
+        "account_level_changed", "account_new", "executables", "listen_ports", "processes", "protected_modified",
+        "services", "unexpected_exec"
+    }),
 }
 
 # tipos que se forman en ejecución (los conjuntos de la base, los eventos de la autoprotección, los de los grupos del
@@ -430,8 +477,14 @@ _NO_PLAN = (
 
 # tipos de línea del registro de incidentes que no son hallazgos (record)
 EVENT_KINDS: frozenset[str] = frozenset({
-    "accepted", "account_kept_locked", "actor_frozen", "adopted_while_maturing", "arx_uninstalled",
-    "ai_action", "ai_budget_exhausted",
+    "accepted", "account_kept_locked", "actor_frozen",
+    # 0.1.3 (F2): the per-account action log (its own lines and what it leaves in the incident log)
+    "action", "actions_anchor", "actions_chain_cont", "actions_chain_start", "actions_compacted", "actions_expired",
+    "actions_gap", "actions_lost", "actions_removed", "actions_retention", "actions_size_warning",
+    "adopted_while_maturing", "ai_action", "ai_budget_exhausted", "arx_uninstalled",
+    "account_released",   # 0.1.3 (F3): a containment undone
+    "account_signals_accepted",   # 0.1.3 (F5): a person said the signals of an account are legitimate
+    "account_revert_undone",   # 0.1.3 (F4): a revert undone
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",

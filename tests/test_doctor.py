@@ -36,6 +36,7 @@ IDS = ["version", "service", "gate_pin", "gate_secrets",
        "tpm",                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
        "switches",                 # 0.1.2: los interruptores del núcleo que usan los programas de Arx
        "kshield",                  # 0.1.2: un programa del escudo del núcleo que no cargó, con su porqué
+       "privileged",               # 0.1.2: los programas que dan poderes se comparan antes de que corran
        "valuable",                 # 0.1.2: el presupuesto de cada árbol valioso (aprendiendo, fijado o el suyo)
        "own_sockets",              # 0.1.2: las conexiones de Arx pasan por delante de sus propios bloqueos
        "dns_boot",                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)

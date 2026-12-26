@@ -88,8 +88,8 @@ servidor, ni enviar nada a ningún sitio que no hayas configurado.
 
 ### 1.4 Protegido desde el minuto cero
 
-Arx protege un servidor desde que se instala. Primero comprueba que no esté ya comprometido (`arx triage`) y después
-vigila y aprende a la vez:
+Arx protege un servidor desde que se instala. Primero comprueba que no esté ya comprometido (`arx triage`, dentro del
+informe de lo que encuentra: `arx report`) y después vigila y aprende a la vez:
 
 - **Lo inequívoco se contiene desde el primer minuto**, con o sin `--enforce`: una intrusión confirmada, un
   ransomware, una reverse shell, un programa que corre desde memoria, un minero, una webshell, la fuerza bruta, un
@@ -115,9 +115,10 @@ sudo sh install.sh
 # 2. Configurar: idioma, tu cuenta de superadmin y, si quieres, un modelo y Telegram (sección 5.1)
 sudo arx setup
 
-# 3. Termina con «¿Empezar a proteger ya?» (sí): una comprobación de que el servidor no está ya comprometido
-#    (arx triage) y el servicio 24/7, que contiene lo inequívoco desde ya y aprende lo normal de aquí, sellando la
-#    línea base solo (a los 3 días por defecto). A mano: sudo arx triage && sudo arx service install
+# 3. Termina con «¿Empezar a proteger ya?» (sí): el informe de lo que Arx encuentra (arx report, con la comprobación
+#    de que el servidor no está ya comprometido) y el servicio 24/7, que contiene lo inequívoco desde ya y aprende lo
+#    normal de aquí, sellando la línea base solo (a los 3 días por defecto). A mano: sudo arx report && sudo arx
+#    service install
 
 # 4. Mirar el servidor una vez, y comprobar que de verdad funciona todo
 sudo arx recon
@@ -698,7 +699,7 @@ todavía usa la palabra de autorización, las respuestas deben traerla (`"word"`
 ### 5.1.1 `arx triage`: ¿está ya comprometido este servidor?
 
 ```bash
-sudo arx triage            # una comprobación de una vez; `arx setup` la hace antes de proteger
+sudo arx triage            # una comprobación de una vez; `arx setup` la hace dentro del informe (5.1.2)
 sudo arx triage --json     # los hallazgos en JSON
 ```
 
@@ -729,6 +730,294 @@ comprobación no necesita línea base. Busca lo que un ataque deja en un servido
 Lo que encuentra nunca se aprende como normal. El guardián contiene lo inequívoco en su primer barrido, como siempre. Si
 se sustituyó el núcleo o un programa del sistema, la salida segura es reinstalar y recuperar tus datos de una copia. El
 código de salida 2 indica que hubo algo grave.
+
+### 5.1.2 `arx report`: lo que Arx encontró en este servidor, en llano
+
+```bash
+sudo arx report                               # en la terminal
+sudo arx report --format pdf -o informe.pdf   # para guardarlo o enviarlo (también md y json)
+sudo arx report --no-ai                       # con la redacción de Arx, sin preguntar a tu IA
+```
+
+El informe junta lo que encuentran los detectores de Arx y lo dice en llano, para alguien que no es experto en
+seguridad. No cambia nada en el servidor. Arx lo escribe solo dos veces:
+
+- al terminar `arx setup`: la primera revisión completa, sin esperar a la línea base (incluye la comprobación de 5.1.1);
+- al sellar la línea base (`arx learn --seal`, o sola al acabar el aprendizaje automático): la segunda versión, ya con
+  lo aprendido.
+
+Y siempre que lo pidas. Sus secciones:
+
+| Sección | Qué mira |
+|---|---|
+| Resumen | una frase («No he encontrado nada que indique una intrusión» / «Hay 2 cosa(s) que mirar hoy») y el número de hallazgos por gravedad |
+| Intrusiones y ataques en curso | las conexiones de cada proceso, shells que hablan con fuera, direcciones que señalan las vacunas, el registro de accesos de los últimos 14 días y lo que vio el guardián en los últimos 7 |
+| Mineros | cada programa en marcha, por su nombre y su línea de órdenes, y lo que vio el guardián |
+| Puertas traseras y persistencias | cron, systemd, los ficheros de inicio de la shell, `rc.local`, `ld.so.preload`, repositorios, `sshd`, cuentas con uid 0, contraseñas vacías, llaves SSH recientes y programas set-uid |
+| Rootkits | los programas del sistema contra sus paquetes, los módulos y las marcas del núcleo, los ganchos del núcleo, procesos escondidos, programas BPF y puertos escondidos |
+| Ficheros que no instaló ningún paquete | los programas de las carpetas del sistema (`bin`, `sbin`, `libexec`, cron, `init.d`, `profile.d`, motd) contra la base de paquetes, con su sha256 |
+| Puertos | cada puerto en escucha, el programa y la cuenta que hay detrás, su paquete y si estaba en la línea base |
+| Cuentas | el resumen de `arx users` (5.1.3): las cuentas críticas y altas, y las que tienen señales |
+| Lo que está limpio | lo que se comprobó y salió limpio, para que se vea qué se miró |
+
+Cada hallazgo lleva su evidencia (fichero, proceso, cuenta, origen, fecha), la certeza de Arx (alta, media o baja) y qué
+hacer. Con un proveedor de IA configurado, la parte «En llano» la escribe tu IA a partir de esos mismos hallazgos: los
+explica y los cita por su id (R1, R2…), y un punto que no cita nada de la lista se descarta. Sin IA, Arx la escribe con
+su plantilla. El último informe se guarda en `/var/lib/arx/report.json`; el fichero que pidas con `-o` se escribe
+legible solo por root (0600).
+
+### 5.1.3 `arx users`: quién puede hacer qué en este servidor
+
+```bash
+sudo arx users                   # cada cuenta que puede entrar o actuar, la más peligrosa primero
+sudo arx users --all             # también las que no pueden entrar ni actuar
+sudo arx users explain deploy    # una cuenta a fondo
+sudo arx users --json
+```
+
+Cada cuenta del servidor tiene un **nivel de peligro**: cuánto daño podría hacer si la usara un intruso. Arx toma el
+nivel más alto que alcanza por cualquier camino, y dice cuál es:
+
+| Nivel | Nombre | Qué significa | Qué lo da, por ejemplo |
+|---|---|---|---|
+| 4 | Crítico | Puede hacer cualquier cosa en el servidor, como el administrador. | uid 0; sudo de todo, del gestor de paquetes o de systemctl (los dos permiten actuar como administrador), de un programa que abre una shell de administrador o como un grupo con poder; doas; polkit como administradora, de todo, de systemd o de instalar software sin firma; los grupos docker, lxd, incus-admin, libvirt, disk, kmem o microk8s; poder cambiar, por sus permisos o por un ACL, sudoers, las unidades de systemd, el cron del sistema y lo que ejecuta, PAM, `/etc/passwd` o los programas que ejecuta root; un programa set-uid que no instaló ningún paquete, o que deja actuar a quien lo ejecuta y no es el fichero exacto que su paquete instala como set-uid (comprobado con la huella del paquete que Arx selló o verificó contra la firma del archivo de tu distribución, cuyas llaves trae Arx dentro; uno aún sin comprobar sale como nota); una capacidad que convierte un programa en el administrador; cambiar el código de un servicio que corre como administrador, o una carpeta por encima de él; cambiar la carpeta o las llaves SSH de otra cuenta crítica |
+| 3 | Alto | Puede instalar programas o cambiar la configuración del sistema. | sudo de una orden acotada que no llega a administrador (reiniciar un servicio, por ejemplo); reglas de polkit para instalar software; los grupos adm, systemd-journal o shadow; capacidades peligrosas en programas que puede ejecutar; cambiar el código de la web o de un servicio que no corre como administrador |
+| 2 | Medio | Puede dejar programas funcionando a su nombre y abrir servicios. | entrar con contraseña o con llave SSH (también las que da un programa, con `AuthorizedKeysCommand`), su propio crontab, sus servicios con linger, contenedores sin root, el grupo kvm (la virtualización del servidor, con sus propios permisos) |
+| 1 | Bajo | Puede entrar, pero no dejar nada en marcha ni ganar más permisos. | una shell restringida, una llave SSH que solo ejecuta una orden fija, una cuenta de servicio que solo corre su servicio |
+| 0 | Sin acceso | No puede entrar ni actuar. | bloqueada, sin shell de entrada, sin llaves ni contraseña |
+
+Cada cuenta es una ficha corta:
+
+```
+deploy · Crítico — «Puede hacer cualquier cosa en el servidor, como el administrador», porque está en el grupo docker: puede arrancar un contenedor con el disco entero del servidor dentro.
+    Acceso: contraseña bloqueada · 1 llave(s) SSH · último acceso 2026-12-18 desde 203.0.113.5
+    Señales: sus llaves SSH cambiaron hace 3 día(s) (/home/deploy/.ssh/authorized_keys)
+```
+
+Las **señales** van aparte del nivel: una cuenta de nivel bajo puede ser sospechosa y una crítica puede ser normal. Arx
+enseña:
+
+- una cuenta que apareció después de sellar la línea base (o después de que Arx empezara a vigilar las cuentas), y si
+  fue durante la pausa de mantenimiento de una cuenta de Arx;
+- uid 0 que no es root, o un uid que comparten dos cuentas;
+- llaves SSH cambiadas hace poco, o una llave añadida después de sellar la línea base;
+- un acceso desde una red que Arx no le conocía a esa cuenta;
+- una cuenta inactiva durante meses que de pronto vuelve a entrar;
+- una contraseña vacía, o una cuenta de nivel 3-4 que puede entrar por SSH solo con contraseña (sin segundo factor);
+- un grupo con poder en el que no estaba al sellar la línea base;
+- un sudo que no contestó por ella (el informe lista esas cuentas para que las compruebes con `sudo -l -U`);
+- su relación con un hallazgo del informe (un minero que corre como ella, un fichero suyo en una carpeta del sistema).
+
+Lo que lee Arx: `passwd` y las cuentas del directorio (LDAP, sssd), las que lista y las que entran o actúan
+aquí; `shadow` (solo si la contraseña está puesta, bloqueada, vacía o caducada); el `sudo -l` de cada cuenta que pueden
+nombrar las reglas de sudoers (listas, alias, grupos, includes y drop-ins enlazados, como los lee sudo; una regla para
+todas las cuentas se pregunta una vez); `doas.conf`; las reglas de polkit; los grupos; `authorized_keys` (huellas y
+opciones, como fichero regular suyo o de root; un enlace se sigue, como hace sshd, hasta un fichero de la cuenta dentro
+de su carpeta, y un enlace a cualquier otro sitio cuenta como entrada con llave y sale entre las señales) y
+`AuthorizedKeysCommand`; la configuración efectiva de `sshd`; los accesos del journal y de `wtmp`; las
+capacidades de los ficheros y los programas set-uid; las rutas sensibles en las que puede escribir cada cuenta, por sus
+permisos o por un ACL; lo que root ejecuta desde servicios, temporizadores, sockets y cron; los crontab, linger, los
+contenedores sin root, y los procesos y puertos que tiene cada cuenta ahora. `passwd`, `shadow`, `group` y sudoers se
+leen enteros. Los hashes de las contraseñas, las llaves privadas y las
+contraseñas escritas en una regla de sudo nunca se enseñan, ni se guardan, ni van a la IA.
+
+`arx users explain <cuenta>` es el análisis a fondo: qué le da su nivel, su línea de tiempo (cuándo la vio Arx, su
+contraseña y sus llaves, sus accesos), lo que no encaja con la línea base y una recomendación. Con un proveedor de IA
+configurado lo escribe tu IA a partir de un expediente de hechos que Arx comprobó, cada uno con su procedencia; sin IA,
+Arx lo escribe con su plantilla.
+
+Mientras vigila, Arx te avisa de **cada cuenta nueva y de cada cambio de nivel**. Una cuenta nueva, una vez, con la
+gravedad de su nivel: crítica (4), alta (3), media (2) o informativa (0-1). Un cambio de nivel de una cuenta que ya
+existía, hacia arriba o hacia abajo, con el nivel de antes, el nuevo y lo que lo cambió. Arx recalcula los niveles con
+todo lo del servidor que da poder, no solo los ficheros de las cuentas: un script que root ejecuta y se vuelve
+escribible, un set-uid nuevo, un servicio. Lo hace cuando cambia algo de lo que vigila y, además, cada hora. Lo de nivel
+2 a 4 llega a tus canales; lo de nivel 0-1 y un nivel que baja quedan en el resumen diario. Dentro de una pausa de
+mantenimiento la regla es la misma: el aviso dice quién abrió la pausa y la gravedad no baja.
+
+### 5.1.4 `arx users actions`: lo que hizo cada cuenta
+
+```bash
+sudo arx users actions                 # una línea por cuenta: cuántas acciones, cuántas fuertes y débiles
+sudo arx users actions deploy          # lo que hizo deploy, con la certeza de Arx sobre cada cosa
+sudo arx users actions deploy --days 7
+sudo arx users actions --verify        # el registro está entero: su cadena, sus ficheros y sus anclas
+sudo arx users retention               # cuánto tiempo guarda lo que registra (90 días por defecto)
+sudo arx users retention --days 180    # guardarlo más tiempo (pide tu cuenta)
+sudo arx users expired                 # lo que llegó al plazo: borrarlo, exportarlo o enviarlo por correo
+```
+
+Mientras vigila, Arx registra lo que hace cada cuenta que cambia el servidor:
+
+- paquetes instalados, actualizados, bajados de versión o desinstalados, con la versión de antes y la de después;
+- programas que no instaló ningún paquete y que una sesión ejecuta donde pueden cambiar el servidor (una descarga en
+  `/tmp`, un script que corre como administrador), con su SHA-256;
+- cambios en los ficheros sensibles que vigila Arx: sudoers, cron y at, unidades y temporizadores de systemd,
+  `authorized_keys`, `/etc/passwd`, `ld.so.preload`, PAM, sshd y el resto de la configuración que vigila Arx;
+- tareas programadas, servicios y temporizadores creados, cambiados, activados, desactivados, enmascarados o quitados,
+  y servicios arrancados o parados con systemctl;
+- llaves SSH añadidas o quitadas (por su huella);
+- puertos abiertos;
+- cuentas creadas, borradas o cambiadas, pertenencia a grupos, contraseñas cambiadas, cuentas bloqueadas o
+  desbloqueadas;
+- órdenes ejecutadas con sudo y cambios de cuenta con su;
+- contenedores arrancados, y la orden de `docker`, `podman` o `nerdctl` que los arrancó.
+
+Solo lo que tiene efecto en el sistema: nunca cada orden tecleada. La misma acción repetida por la misma sesión sobre lo
+mismo en diez minutos es una sola línea con un contador.
+
+Cada línea dice **quién**: la identidad que da el núcleo al iniciar sesión, que sigue a `sudo` y a `su` (lo que instala
+`sudo apt install` queda a nombre de quien hizo sudo), la cuenta efectiva, el proceso y cuándo empezó, y la cuenta de Arx
+cuya ventana de cambios estaba abierta en esa sesión; o el servicio, cuando no venía de un inicio de sesión. Dice
+**qué**, el **objeto** exacto (ruta, dispositivo, inodo, SHA-256 antes y después; el paquete y sus versiones),
+**cuándo** (el reloj de pared y el reloj desde el arranque) y **cómo deshacerlo**, con el estado anterior guardado (los
+ficheros pequeños se guardan por su SHA-256 en el directorio de estado de Arx, que solo puede leer root).
+
+Y dice con **qué certeza** lo sabe Arx, y por qué:
+
+| Certeza | En qué se apoya |
+|---|---|
+| fuerte | la identidad que el núcleo anotó en ese instante (su registro de auditoría, o el proceso leído mientras corría) y el objeto exacto (su inodo y su SHA-256, o la ejecución del gestor de paquetes que tenía el cerrojo) |
+| débil | el dueño del fichero, sus fechas, o estar cerca en el tiempo de una orden de esa cuenta; también lo que no tiene sesión de inicio (un servicio, un trabajo programado, una unidad lanzada con `systemd-run`, un contenedor), una sesión cuya identidad de inicio cambió root, y un `systemctl` del que no se sabe cómo acabó |
+
+Una línea débil se enseña con su motivo y nunca se deshace sola. Lo que pasó antes de instalar Arx aparece aparte, como
+**Antes de Arx**, con lo que dicen los propios registros del sistema (los paquetes que apt dice que pidió la cuenta, las
+fechas de su crontab y de sus llaves): siempre débil.
+
+```
+▸ Arx: lo que hizo deploy (4 acción(es) · 4 fuerte(s) · 0 débil(es) · no se cambia nada)
+  2026-12-20 10:01 · ejecutó con sudo: apt install htop · fuerte: el registro de auditoría del núcleo de ese cambio nombra la sesión
+      deploy, sesión 7
+  2026-12-20 10:01 · instaló el paquete htop 3.3.0-1 · fuerte: la identidad de inicio de sesión que el núcleo da al proceso, leída mientras corría; la ejecución del gestor de paquetes de esa sesión era la que corría
+      deploy, sesión 7 (como root)
+```
+
+El registro (`/var/lib/arx/actions.jsonl`) va encadenado como el de incidentes (11.10): cada línea lleva el hash de la
+anterior y un sello con una llave que avanza, así que quitar, reordenar o editar una línea rompe la cadena. Cada día es
+un fichero aparte, y la primera línea de cada fichero nombra el anterior con su tamaño y su SHA-256. Cada cuarto de hora
+con líneas nuevas, la cabeza de la cadena (solo su número de línea y su hash) va al registro de incidentes, que guarda tu
+testigo. Cada cadena nueva también va allí, así que un registro borrado entero es una cadena que el testigo no tenía; y
+un día que falta solo cuenta como quitado si lo dicen la cadena y el registro de incidentes. `arx users actions
+--verify` lo comprueba todo. Nada del registro sale del servidor salvo que lo exportes.
+
+Todo lo hecho como root (también con sudo) y lo que da acceso o se queda (cuentas, paquetes, llaves, tareas, servicios
+y unidades, puertos, contenedores, ficheros sensibles) se escribe siempre, cada línea. Solo un tipo de línea tiene cupo
+diario: los programas que una cuenta sin privilegios ejecuta desde donde cualquiera puede dejar uno (200 al día);
+pasado, Arx cuenta el resto en una línea por hora, con sus rutas y SHA-256 distintos, y te avisa una vez al día, así que
+ninguna cuenta puede echar fuera las líneas de otra ni esconder algo de valor bajo una inundación. Una ráfaga de ellos en
+una carpeta es una sola línea que dice cuántas fueron y sus rutas. Lo que una fuente no pudo
+guardar, y dónde estuvo parado el guardián o apagado el registro, es una línea sellada en la cadena, con cuántas fueron
+y la cuenta cuando se sabe.
+
+**Plazo.** 90 días por defecto (`actions.retention_days`, de 7 a 3650), con un tope de tamaño que protege el disco
+(`actions.max_mb`, 256 MiB): al 80 % Arx te avisa, para que lo subas o saques lo vencido. Pasado, se van primero los
+programas que cuentas sin privilegios ejecutaron desde donde cualquiera puede dejar uno, los de quien pasó de su cupo
+antes que los de nadie, y luego los días que llegaron a su plazo; el resto se queda hasta su plazo, y Arx te avisa si el registro pasa del
+tope solo con eso. Cada paso queda en la cadena y en el registro de incidentes. El tope no se puede poner por debajo de
+lo que ocupa el registro: lo que se va se elige con `arx users expired`. Cada 8 días Arx te recuerda por tus canales que lo más antiguo se borrará, para que puedas
+guardarlo más tiempo con `arx users retention --days N`. Cuando un día llega al plazo, Arx no borra nada por su cuenta:
+te avisa, y `arx users expired` te pregunta qué hacer con él:
+
+- **borrarlo** (`delete`);
+- **exportarlo** a un fichero (`export`: gzip, una línea JSON por acción, nunca encima de un fichero que ya exista), y
+  sale del registro;
+- **enviarlo por correo** (`mail`): Arx te pregunta la dirección y lo envía, comprimido y en partes de 10 MiB como
+  mucho, por el servidor de correo que configuraste para Arx (`arx export add smtp …`, 11.12); una vez enviado, sale
+  del registro. Con un servidor de correo configurado sin cifrado, Arx te lo dice y te pregunta antes de enviarlo.
+
+Lo exportado está en el disco antes de que los días salgan del registro. Un fichero vigilado que lleva una contraseña o
+un token se guarda solo por su hash, nunca como copia.
+
+Cada decisión pide tu cuenta y queda en la cadena y en el registro de incidentes: qué días, sus líneas, su SHA-256, cómo
+y quién.
+
+### 5.1.5 `arx users contain`: contener una cuenta
+
+```bash
+sudo arx users contain deploy                    # el plan: qué haría, elemento a elemento; no cambia nada
+sudo arx users contain deploy --apply            # hace lo marcado con [x] (tu cuenta de Arx, su clave y su código)
+sudo arx users contain deploy --apply --items lock,keys,freeze   # solo esto
+sudo arx users contain deploy --undo             # vuelve a poner todo lo que siga en vigor
+```
+
+Contener para una cuenta al momento y guarda la evidencia, y todo lo que hace se puede deshacer. El plan enseña cada
+elemento con lo que toca:
+
+- se cierra la ventana de cambios de una cuenta de Arx abierta desde una de sus sesiones (solo esa);
+- sus sesiones y sus servicios de usuario se congelan tal como están (también lo que corre en ellas como root con sudo),
+  para poder analizarlos; lo que lanzó fuera de ellas se para;
+- lo que puso en marcha como root fuera de sus sesiones, según el registro de acciones: las unidades que lanzó con
+  `systemd-run` o que creó o activó se congelan, sus temporizadores se paran y las tareas de cron que creó van a la
+  bóveda (lo que el registro solo le da por cercanía, y una unidad de un paquete, solo si lo nombras; un crontab
+  compartido que cambió se dice);
+- su contraseña se bloquea y la cuenta caduca (no entra ni con contraseña ni con llave SSH);
+- sus llaves SSH van a la bóveda, nunca se borran (por un enlace, solo si lleva a un fichero de la cuenta en su
+  home; cualquier otro enlace se dice);
+- sale de cada grupo con poder (sudo, wheel, docker…), y un fichero de sudoers.d cuyas reglas son todas suyas va a la
+  bóveda (`visudo -c` tiene que seguir pasando); un fichero con reglas que también nombran a otros se dice, no se edita;
+- se olvidan sus credenciales de sudo en caché;
+- se bloquean las direcciones desde las que entró hace poco (reversible, con caducidad), nunca la de tu sesión ni una
+  red de confianza; una dirección que también usaron otras cuentas (una oficina, una VPN), solo si la nombras;
+- se pausan sus contenedores, conservando la imagen: Docker, Podman (con o sin root) y containerd con nerdctl, cada
+  uno por lo que prueba que es de la cuenta (su propia slice de usuario, la identidad de inicio de sus procesos o el
+  registro de acciones);
+- sus servicios de usuario dejan de arrancar solos al iniciar;
+- terminar sus procesos va aparte y nunca se hace por defecto: primero el análisis.
+
+Lo que podría dejarte fuera nunca entra en el plan por defecto, y el plan lo dice con palabras claras: la última cuenta
+que puede administrar el servidor y aún entrar (según sshd de verdad: a quién deja entrar, root, contraseñas y llaves;
+se vuelve a comprobar al aplicarlo), tu propia cuenta o la sesión desde la que lo pides. Aun así puedes elegirlo por su
+nombre, con `--accept-lockout`. Root y las cuentas con las que corren servicios no se contienen (el plan dice qué
+servicio mirar en su lugar), ni las cuentas de sistema que no pueden iniciar sesión. En el modo de prueba de Arx
+(`observe_only`) no se aplica nada.
+
+El plan dice también qué deja sudo ejecutar a la cuenta (como lo dice `sudo -l`, la nombre como la nombre: un alias, su
+uid, un grupo, un include) y las reglas que Arx no edita; al aplicarlo se vuelve a preguntar a sudo, y el informe nunca
+da por quitado lo que sudo aún permite.
+
+Cada elemento entra por separado en `arx undo`, y `--undo` vuelve a poner todo lo que siga en vigor: un fichero de
+sudoers solo si sudo sigue funcionando con él, y lo que no se pudo deshacer queda para otro `--undo`. Contener otra vez
+suma a lo ya contenido; lo que ya estaba parado o pausado sigue así. Cada paso queda en
+el registro de incidentes con quién lo ordenó. Desde Telegram, `/contener deploy` enseña qué tipo de elementos tiene el plan (nunca direcciones, llaves ni rutas) y
+`/contener deploy <código>` aplica lo marcado por defecto, con el código de la cuenta de Arx asociada al chat; los
+detalles, elegir elementos y lo que podría dejarte fuera, solo en el servidor. Un aviso sobre una cuenta que puede
+hacerse con el servidor (sube de nivel, una cuenta nueva con poder, una ventana de trabajo que se abre) lleva el botón
+**Contener la cuenta**, que pide el mismo código. La consola web también contiene con ese código; si Arx no sabe qué
+cuentas del servidor son tuyas, marca ahí que esta no lo es (en Telegram, `ajena` al final). La respuesta dice si se hizo
+o por qué no. `/acciones deploy` dice lo que hizo en los últimos 7 días, por tipo.
+
+Las cuentas del servidor que son tuyas nunca se contienen por defecto desde el chat. Arx las aprende de la sesión desde
+la que creas o das de alta tu cuenta de Arx (`arx account init` y `enroll`) y de cada una desde la que autorizas algo;
+desde otra sesión, `sudo arx account bind`. `arx doctor` avisa cuando una cuenta que actúa por Telegram no tiene
+ninguna.
+
+### 5.1.6 `arx users revert`: deshacer lo que hizo una cuenta
+
+```bash
+sudo arx users revert deploy                     # la lista: cada cosa que hizo y cómo se desharía
+sudo arx users revert deploy --apply             # lo marcado con [x] (tu cuenta de Arx, su clave y su código)
+sudo arx users revert deploy --apply --items a12,a40   # solo esto (también algo débil, por su id)
+sudo arx users revert deploy --undo              # vuelve a poner lo revertido
+```
+
+Primero contener, después mirar y al final revertir. La lista sale del registro de acciones (5.1.4): un elemento por
+cada cosa que tocó, con lo que hizo, cómo lo desharía Arx y con qué certeza lo sabe. Solo se marca lo atribuido con
+certeza y que sigue como lo dejó la cuenta. Todo lo demás se enseña con su motivo y solo se hace si lo nombras:
+
+- una línea débil (Arx dice por qué cree que fue esa cuenta);
+- algo que otro cambió después (Arx dice quién, y lo vuelve a comprobar justo antes de hacerlo);
+- un fichero que instaló un paquete, o lo que escribió el propio Arx;
+- un cambio de paquete que se llevaría otros paquetes (Arx lo simula antes con el gestor y los dice); uno que otros
+  paquetes necesitan, o una versión que ya no está en los repositorios, no se puede hacer y lo dice;
+- lo que dejaría sin nadie que administre el servidor y pueda entrar.
+
+Lo que hace: un programa o fichero dejado va a la bóveda; un fichero sensible vuelve a como estaba (de la copia que
+guardó el registro; con sudoers, `visudo -c` tiene que pasar); una línea de llave SSH sale (se guarda); una unidad se
+desactiva, se para y su fichero va a la bóveda; un paquete se quita, se vuelve a instalar o vuelve a su versión con el
+gestor de paquetes; una pertenencia a un grupo o una cuenta vuelven a como estaban, y una cuenta que creó se bloquea; lo
+que escucha en un puerto que abrió se para (antes se guarda su programa); un contenedor que arrancó se para,
+conservando la imagen. Antes de tocar nada, Arx guarda una copia de cómo está ahora. Cada paso entra en `arx undo`, y
+`--undo` lo vuelve a poner todo. Con `revert.double_approval`, quitar un paquete o volver a crear una cuenta necesita
+una segunda cuenta de Arx, y la primera tiene que seguir teniendo `decide` en el momento de hacerlo.
 
 ### 5.2 `arx recon`: el mapa del servidor
 
@@ -1281,7 +1570,8 @@ se sigue reutilizando un veredicto ya dado. Cuando se gasta el 30 % de lo bajo y
 lo dice: lo grave y lo crítico siguen yendo al modelo. Quien provoca alertas para gastar tu clave se topa con estos límites; el aviso de
 gasto inusual lo dice. Usa también una clave solo para Arx con límite de gasto en tu proveedor. Opcional: `ai.models.triage`
 y `ai.models.decision` (un modelo barato para clasificar y uno fuerte para decidir) y `ai.anonymize` (las cuentas, el
-nombre del servidor y las IP internas salen como fichas). Con `ai.deliberation: true`, lo alto y lo crítico pasa
+nombre del servidor, las IP internas y las direcciones desde las que entran las personas salen como fichas; estas últimas
+tampoco van en los avisos de los canales ni en la consola web). Con `ai.deliberation: true`, lo alto y lo crítico pasa
 también por un segundo modelo (de otro proveedor si configuraste otro; `ai.models.second` elige su modelo), con el
 mismo expediente: si no coinciden en el veredicto o en la acción, solo sigue lo que se puede deshacer y lo demás se te
 pregunta.
@@ -1390,8 +1680,11 @@ Las claves:
 
 | Clave | Valores | Por defecto | Qué hace |
 |---|---|---|---|
+| `actions.enabled` | true / false | true | registrar lo que hace cada cuenta en el servidor (5.1.4) |
+| `actions.max_mb` | 16–65536 | 256 | tope de tamaño del registro de acciones por cuenta, en MiB: Arx avisa al 80 %; pasado, se van primero las líneas de poco valor y luego lo que llegó a su plazo; nunca por debajo de lo que ocupa |
+| `actions.retention_days` | 7–3650 | 90 | días que guarda el registro de acciones por cuenta; Arx lo recuerda cada 8 días y pregunta antes de borrar (5.1.4) |
 | `accounts.require_key` | true / false | false (true en una instalación nueva) | lo crítico pide a todas las cuentas la firma de una llave; una cuenta sin llave no hace nada crítico hasta que da de alta una (7.12) |
-| `ai.anonymize` | true / false | false | los nombres de cuenta, el del servidor y las IP internas van al modelo como marcadores |
+| `ai.anonymize` | true / false | false | los nombres de cuenta, el del servidor, las IP internas y las direcciones desde las que entran las personas van al modelo como marcadores; esas direcciones tampoco salen en los canales ni en la consola web |
 | `ai.critical_reserve` | 0–0.9 | 0.2 | parte de cada tope diario que solo pueden usar los incidentes críticos |
 | `ai.daily_calls` | 10–1000000 | 400 | el mismo tope duro en consultas al modelo al día |
 | `ai.daily_tokens` | 10000–1000000000000 | 2000000 | el mismo tope duro en tokens al día (todos los modelos, también los que no tienen precio) |
@@ -1449,6 +1742,7 @@ Las claves:
 | `recovery.enabled` | true / false | true | versiones cada hora de las carpetas de datos, para recuperar lo que cifre un ransomware |
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutos que espera un cambio sensible pedido desde fuera, para que puedas cancelarlo |
 | `remote.local_nets` | CIDR, CIDR… | — | redes que cuentan como dentro de la red del servidor para arx remote (además de las suyas) |
+| `revert.double_approval` | true / false | false | quitar un paquete o volver a crear una cuenta, al revertir lo que hizo una cuenta, necesita una segunda cuenta de Arx (5.1.6) |
 | `vault.max_file_mb` | 1–1024 | 64 | fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, no se copia: lo que había que retirar se mueve sin copiar (mismo sistema de ficheros) o, si no se puede, se neutraliza en su sitio |
 | `vault.quota_mb` | 64–1048576 | 2048 | espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados no cuentan) |
 
@@ -1729,6 +2023,48 @@ el primer `arx protect unlock` pide la palabra anterior una vez.
 `arx remote` y la autoprotección. Con la autoprotección encendida, root no puede parar Arx sin una cuenta, porque el
 proceso de protección comprueba cada cuenta con lo que vio al arrancar.
 
+#### Operadores de sistemas y ventanas de trabajo
+
+Quien hace el trabajo diario de un servidor (cuentas, impresoras, escáneres, programas de gestión, instaladores) tiene
+el rol **operator**: lee y abre su propia ventana de trabajo; nada más, diga lo que diga su registro. Lo crea un admin
+con `sudo arx account invite ana --role operator`, y la persona lo completa con `sudo arx account enroll ana`.
+
+```bash
+sudo arx window open --reason "impresora de recepción" --for 2h --units cups.service   # su cuenta y su código
+sudo arx window list                       # las ventanas abiertas ahora
+sudo arx window close                      # solo endurece
+sudo arx window review ab12cd34            # lo que propone y lo que se avisó al momento, numerado
+sudo arx window accept ab12cd34 1,3        # por número (decide)
+sudo arx window accept ab12cd34 --all 3f…  # todo lo propuesto de la lista exacta que viste (su testigo)
+sudo arx window confirm ab12cd34           # es esa persona (decide)
+```
+
+La ventana es de la sesión que la abrió: su identidad de login y su sesión de auditoría, del núcleo. Otra sesión de la
+misma cuenta, una tarea programada u otro servicio no están dentro. Un motivo, de 5 minutos a 8 horas, y un alcance
+opcional de unidades, rutas y paquetes; Arx, sus cuentas y las puertas del servidor (sudoers, PAM, sshd, llaves,
+passwd) nunca entran en un alcance. Se cierra al vencer, a mano, al abrir otra, al contener la cuenta y cuando Arx o el
+servidor se reinician (para seguir, se abre otra). Se cierre como se cierre, su resumen se envía, y lo que la sesión hace
+después se avisa como siempre.
+
+Arx sigue vigilando como siempre, y nada de lo hecho en una ventana se acepta solo:
+
+| Clase | Qué | Qué hace Arx |
+|---|---|---|
+| A · ataque | todo lo que Arx llama ataque, y todo tipo que no esté en esta tabla | lo de siempre, contener incluido |
+| B · peligroso | un servicio que escucha fuera, persistencia nueva, un programa sin paquete que corre como root, set-uid o capacidades, sudoers, PAM, sshd o llaves, una cuenta de nivel Alto o Crítico, el cortafuegos, MAC o sysctl debilitados, un módulo del núcleo nuevo | se avisa al momento a quien lleva la seguridad; el trabajo sigue; queda abierto |
+| C · trabajo | lo demás que hizo la sesión (dentro de su alcance, si lo tiene); una unidad que arranca, solo si la trajo un paquete | sin aviso suelto: un resumen al cerrar la ventana, como propuesta |
+| D · no es suyo | lo que hizo otra sesión, lo que no se puede atribuir y lo que queda fuera de su alcance | lo de siempre |
+
+A quien lleva la seguridad se le avisa al abrir una ventana (quién, para qué, hasta cuándo, el tamaño de su alcance),
+con dos botones en Telegram: **Contener la cuenta** (con el código de quien lo pulsa) y **Cerrar la ventana** (la propia,
+o la de otra persona con `decide`). Un
+origen nunca visto para esa persona, una hora de la semana sin nada suyo en 30 días o un sitio del que no vino ninguna
+de sus ventanas suben ese aviso; mientras nadie confirme que es esa persona (`arx window confirm`), lo que propone la
+ventana también se avisa uno a uno. Al cerrar, el resumen dice cómo se cerró, lo que hizo su sesión por tipo (nunca
+rutas, llaves ni direcciones), lo que propone, lo que se avisó al momento y qué avisos altos de ese rato fueron de esa
+sesión y cuáles no. Lo que no se acepta sigue abierto. En Telegram, **Ver la lista** enseña hasta 30 cada vez y dice
+cuántos hay; el botón para aceptar va debajo de cada parte y toma solo lo que esa parte propone.
+
 ### 7.13 `arx pause`: una pausa de mantenimiento con final
 
 Para trabajar en el servidor (actualizar paquetes, cambiar configuraciones, reiniciar servicios) sin que Arx congele
@@ -1835,6 +2171,7 @@ resumen:
 | «… pasó de la cuenta X a root sin ninguna razón del sistema» (crítico) (desde 0.1.2) | Congeló ese proceso en el instante en que el núcleo avisó del cambio (menos de un milisegundo), lo que lanzó y su scope, también sin `--enforce`; la historia de la cuenta lo cuenta como de X (no pasa a ser «de root»), así que con una señal más X queda contenida | Un exploit local: trata el servidor como comprometido (`arx explain <id>`). `sudo arx undo <id>` lo suelta |
 | «… pidió hacerse root con setuid()…» o «… tomó el grupo shadow/disk/docker…» (crítico) (desde 0.1.2) | El núcleo lo negó (a un servicio o a una sesión que no administra) y Arx paró el proceso. Un programa cuya capacidad de fichero se aprendió en la base (el `selinux_child` de SSSD) pasa y solo se apunta | Un programa con una capacidad que no debería tener (`getcap -r /`): quítasela con `setcap -r` |
 | «… lanzó sudo con --chroot (-R) sin administrar» (crítico) (desde 0.1.2) | Congeló ese sudo y lo que lanzó | El exploit de CVE-2025-32463: actualiza sudo a 1.9.17p1 o posterior |
+| «… no es el programa que se comprobó: el contenido que ejecuta el núcleo cambió…» (crítico), y «la cuenta … ejecutó …, y su contenido no es el comprobado» (crítico) (desde 0.1.2) | Para el proceso de la cuenta que lo ejecutó y lo congela con lo que lanzó (root y quien administra reciben el aviso y no se les para), y saca el fichero de la memoria: el aviso dice si el núcleo ya lee otra vez el del disco. En modo `prevent`, mientras no case, el gate se lo niega a todas las cuentas, root incluida | Actualiza el núcleo y reinicia, y compara el programa con su paquete (`dpkg -V`, `rpm -V`; reinstálalo si no casa). Si el aviso dice qué procesos lo mantienen en memoria, termínalos y vuelve a correr. `sudo arx undo <id>` suelta el proceso. Quien lo ejecutó puede no ser quien lo cambió |
 | «… dio root a una cuenta y es un programa set-uid que no instaló ningún paquete …» (alto) (desde 0.1.2) | Avisó, sin parar nada: un set-uid de root fuera de las carpetas del sistema (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) que solo root puede cambiar pasa y se comprueba contra su paquete | Si es tuyo: `sudo arx accept <id>`. Si no lo instalaste, alguien con root plantó una puerta trasera |
 | «… abrió la memoria de sshd/sudo/ssh-agent…» o «… se enganchó a …» (crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; alto desde un servicio de paquete o una sesión que no administra; informativo desde la sesión de un administrador; medio desde una cuenta aún sin comprobar) (desde 0.1.2) | Crítico: suspendió al lector (o lo terminó, si dejó parada a su víctima: sshd sigue atendiendo). Alto (un EDR, KernelCare, CRIU): solo aviso. El núcleo solo lo niega con `kernel.strict: true` | Alguien robando contraseñas o llaves de la memoria: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
 | «… se conectó al agente de SSH de …» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; informativo desde la sesión de un administrador) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde /tmp o /dev/shm. Con `kernel.strict: true` el núcleo lo niega a una sesión que no administra | Alguien usó un agente reenviado para llegar a tus otros servidores: revisa dónde se confía en esas llaves |
@@ -1847,6 +2184,8 @@ resumen:
 | «… puso a mano las fechas de … (touch -r/-d)» (medio), o «sus fechas son falsas» añadido a otra alerta (un nivel más, como mucho alto) cuando se vio touch sobre ese mismo fichero (desde 0.1.2) | Avisó. Un fichero nuevo que solo está modificado antes de crearse (copiado con `tar`, `rsync -a`, `cp -p`) lleva una línea de texto, nada más | Un fichero plantado escondiéndose entre sus vecinos: mira qué más hizo esa cuenta |
 | «hay algo montado sobre /proc/N» (crítico) o «/proc esconde ahora los procesos de las demás cuentas» (alto) (desde 0.1.2) | Avisó | Guarda la evidencia y desmóntalo (`umount`): alguien con root está escondiendo un proceso |
 | «un programa BPF … desde una sesión de X, que no administra» (crítico si se negó) (desde 0.1.2) | El núcleo lo negó; lo que llama el programa se mira al momento | Un rootkit eBPF instalándose: trata el servidor como comprometido |
+| «… ejecuciones de programas que dan root o parte de sus poderes siguieron antes de que Arx pudiera compararlos…» (medio) (desde 0.1.2) | Los comparó igual mientras corrían; el aviso dice cuántas y de qué cuentas | Mira qué está usando el disco o el procesador. Si se repite, lo dice `arx doctor` |
+| «Arx negó … ejecuciones de programas que dan root o parte de sus poderes: la cuenta pidió más…» (medio) (desde 0.1.2) | Negó esas ejecuciones; los procesos de la cuenta siguen corriendo | Mira qué ejecuta esa cuenta: nada normal lanza `sudo` o `su` tan deprisa |
 | «… ya no es lo que instaló su paquete» (crítico) (desde 0.1.2) | Avisó (comprueba cada hora ~50 programas y bibliotecas críticos contra su paquete) | Reinstala ese paquete desde tu distribución y trata el servidor como comprometido |
 | «el núcleo impidió a … cargar un núcleo para kexec desde … sin una ventana abierta» (crítico), o «… cargar un núcleo de volcado (kdump) …» (alto) (desde 0.1.2) | El núcleo lo negó. Con kdump, el aviso dice si sigue habiendo uno de volcado cargado | Si no fuiste tú: alguien con root intentó cambiar el núcleo, trata el servidor como comprometido. Si fuiste tú, o una actualización que reinició kdump: `sudo arx protect modules unlock --minutes 10` desde esa misma sesión y repítelo; si el aviso dice que cambió la configuración o el initramfs de kdump y es tuyo, añade `--kdump` |
 | «… descargó el núcleo de volcado (kdump) desde …» o «se descargó el núcleo de volcado (kdump)» (alto; info con una ventana abierta) (desde 0.1.2) | Avisó, con quién lo descargó | Si no fuiste tú: alguien con root quitó lo que guarda el volcado de un fallo. Si fuiste tú, vuelve a cargarlo con la ventana abierta |
@@ -1859,11 +2198,17 @@ resumen:
 | «… conecta con IP:puerto cada N s más o menos» (medio; alto si nadie resolvió esa IP por DNS, tiene mala reputación o las llamadas rotan entre varias IP a pelo) | Nada por sí solo: llamar a casa con regularidad es un paso de mando y control en la historia de esa cuenta. Un latido a una IP a pelo nunca se aprende en silencio, ni aprendiendo. Si el servidor participa en la red de Arx, un latido a una IP a pelo puede volverse un informe que corroboren otros hosts (nunca de un contenedor ni hacia una CDN). | Un agente tuyo: `sudo arx accept <id>` (acepta esa cuenta, ese destino, por su dominio si lo tiene, y ese puerto; no cualquier destino por ese puerto). Si no, busca el proceso (`arx explain <id>`) |
 | «service X … conecta con … cada N s» o «service X se conecta con regularidad a N destinos» (medio; alto si nadie resolvió esa IP por DNS desde que arrancó el servicio, o si tiene mala reputación) (desde 0.1.2) | Nada por sí solo. Un servicio se mira así mientras su perfil de comportamiento aún no lo vigila (está en observación, vale por puertos o solo se observa); cuando el perfil lo vigila, un destino nuevo es cosa suya. Un aviso por servicio, con sus destinos; un proxy o un monitor que habla con muchos se dice una vez | Tuyo: `sudo arx accept <id>` (todos los destinos del aviso) |
 | «… habla con … a todas horas en las últimas 24 h» (medio) (desde 0.1.2) | Solo avisa: no actúa ni cuenta en la historia de la cuenta. No hace falta un ritmo: se dice cuando además el destino es raro para quien habla con él (una dirección que nadie resolvió, un nombre que parece generado, mala reputación, o uno que estrenó cuando Arx ya había aprendido) | Una integración nueva, una cola o una réplica: `sudo arx accept <id>`. Si no, busca el proceso |
+| «… vuelve a … cada N h más o menos, N veces en N días» (medio) (desde 0.1.3) | Solo avisa. Mira los diez últimos días, también a través de los reinicios: quien vuelve a un destino raro cada varias horas o una vez al día. Un trabajo a su hora no se dice solo porque su destino sea nuevo | La comprobación de actualizaciones de un programa tuyo: `sudo arx accept <id>`. Si no, busca el proceso |
 | «Arx terminó de aprender y dio por normales N cosas que merecen un vistazo: …» (medio) (desde 0.1.2) | Solo la lista, una vez: siguen valiendo como normales | Las que sean tuyas (un equipo o un servidor configurado por su dirección): `sudo arx accept <id>`. Si no conoces alguna, mira qué la abre |
 | «… ya hablaba con IP:puerto cuando Arx lo aprendió, y esa dirección está en la vacuna …» (alto) o «… tiene mala reputación» (medio) (desde 0.1.2) | Con una vacuna, la quita de lo que ese servicio puede hacer. Con mala reputación, solo avisa: una dirección compartida puede cargar con la de otros | Mira qué abre esa conexión en el servicio. Si es tuya: `sudo arx accept <id>` |
 | «… quitó o cambió las reglas de nftables de Arx; el corte de los servicios vigilados (…) volvió en N ms» (alto; informativo si fue el servicio del firewall del host, tal como lo instaló su paquete) (desde 0.1.2) | Repone sus reglas en el momento, y dice lo que esos servicios tengan abierto fuera de lo suyo | Recargaste el firewall: nada que hacer. Si no fuiste tú, mira la sesión que nombra el aviso |
 | «… arrancó sin el corte de sus conexiones de salida» (alto) (desde 0.1.2) | Pone el corte y dice lo que el servicio tenga abierto fuera de lo suyo | Mira en `systemctl status` por qué no se cargó su lista antes de arrancar |
 | «… mandó N GB a … en las últimas 24 h; su día más alto era de …» (medio) (desde 0.1.2) | Solo avisa, cuando el envío deja de crecer (6 h como mucho), con su tamaño entero. Se compara por quién manda y adónde, en las últimas 24 horas, con su día más alto mientras Arx aprendía o con el tamaño que aceptaste; en la sesión de quien administra se dice a partir de 10 GB | La primera vez de una copia de seguridad nueva: `sudo arx accept <id>` da por normal un día de ese tamaño. Si no, mira qué está mandando esa cuenta o servicio |
+| Lo mismo, de un contenedor con su propia red o de un túnel (desde 0.1.3) | Solo avisa. Cada contenedor cuenta por su imagen o su pod, según el cable por el que entra al host. Su primera semana se aprende | Como el anterior |
+| «un túnel nuevo: … → …» o «el túnel … habla con una máquina nueva: …» (medio) (desde 0.1.3) | Solo avisa: WireGuard, IPsec, GRE, IPIP, VXLAN o un `tun`, en el host o en un contenedor. Dice con quién habla y qué programa lo lleva o qué servicio lo creó | Una VPN o un enlace tuyos: `sudo arx accept <id>`. Si no, mira quién lo creó y adónde va |
+| «… tiene un socket que escribe sus propios paquetes (…), abierto por …» (medio) (desde 0.1.3) | Solo avisa, de un servicio, un contenedor o un trabajo programado que no lo tenía, y de un programa que una sesión dejó corriendo. Los servicios que llevan la red del servidor se reconocen por su paquete | Un monitor de red tuyo: `sudo arx accept <id>`. Si no, mira qué lo abrió |
+| «hay un socket abierto que escribe sus propios paquetes (…) y ningún proceso lo enseña como suyo» (medio) (desde 0.1.3) | Solo avisa. Lo buscó varias veces antes de decirlo | Mira qué se instaló o arrancó hace poco y los procesos de root que no reconozcas |
+| «… y … usan la misma dirección de red en …» o «… usa N direcciones de red» (medio) (desde 0.1.3) | Solo avisa, de contenedores en la misma red. Lo que manda una dirección repetida cuenta para la red entera | Una copia hecha a mano, o un contenedor con otros dentro: dale su dirección, o `sudo arx accept <id>`. Si no, mira cuál arrancó el último |
 | «… abre más destinos de los que Arx anota por cuenta» (medio), o «se llegó al límite de lo que Arx anota de todo el servidor» (alto) (desde 0.1.2) | Avisa. Cada cuenta tiene su sitio en lo que anota el núcleo, y hay una reserva para quien abre poco, así que las demás conservan el suyo. De cada cuenta se aprende hasta cuánto abre, y se avisa cuando pasa del doble | Un proxy, un rastreador o un servidor de correo: `sudo arx accept <id>`. Si no, mira qué abre tantas conexiones |
 | «La cuenta … preguntó por N nombres distintos bajo dominio en 5 min» (alto: nombres codificados o TXT/NULL; medio: casi todo NXDOMAIN) | Lo apuntó en la historia de esa cuenta. También se vigilan el resolutor local y el correo, solo por nombres codificados (un correo a x@<datos>.evil.com hace que el servidor de correo resuelva ese dominio); un túnel codificado o por TXT nunca se aprende en silencio | Busca qué corre con esa cuenta; una herramienta legítima: `sudo arx accept <id>` |
 | «… habla con el resolutor DNS público … por el puerto 443/853» (medio, una vez al día) | Avisó: algo que no es un navegador ni un resolutor de un paquete esconde su DNS (curl o python3 también cuentan; un intérprete se acepta junto con su script) | Si es tuyo: `sudo arx accept <id>` |
@@ -2608,6 +2953,28 @@ el núcleo nunca avisó (credenciales escritas en memoria) se encuentra cada min
 carpetas del sistema (Oracle, SAP, PBS en /opt) que solo root puede cambiar también es una razón, y se comprueba
 después contra su paquete: si no lo instaló ninguno, llega un aviso alto y no se para nada.
 
+Un programa set-uid es la razón del root que recibe **mientras el núcleo lo carga**, y de nada más. Arx lo lee en el
+orden de los avisos del propio núcleo: el cambio de credenciales y, justo detrás, el final de la carga. Un programa
+cargado sin sus poderes (`no_new_privs`, un proceso trazado, un montaje `nosuid`) no es razón de un root que llega
+después, y tampoco lo es uno que hace otra cosa antes de que su carga termine.
+
+**Un programa que da poderes es una razón solo mientras sea el que se comprobó.** Cada vez que alguien ejecuta un
+programa set-uid o set-gid, o uno con capacidades de fichero, aprendido o no, Arx lee su contenido como lo lee el
+núcleo y lo compara con el que comprobó de ese fichero: el que instaló su paquete (el manifiesto sellado o la cabecera
+firmada de rpm) o el que hay en el disco. La fecha y el tamaño nunca valen como prueba. Se compara al ejecutar el
+programa y otra vez cuando su proceso pasa a ser root del todo. Si es otro, el aviso es crítico, se para el proceso de
+la cuenta que no administra y Arx saca el fichero de la memoria del núcleo: la ejecución siguiente vuelve a leer el del
+disco.
+
+Con el gate en modo `prevent`, lo que el núcleo tiene en memoria al ejecutar el programa se compara antes, para todas
+las cuentas, root incluida. Si es otro contenido, Arx lo saca de la memoria y lo lee otra vez: si casa, corre; si no,
+nadie ejecuta ese programa hasta que case (termina los procesos que lo tienen cargado o reinicia, y reinstala su paquete
+si sigue sin casar). Lo hace un hilo aparte: nada más del servidor espera por ello. Una actualización no es un aviso: la
+versión nueva se comprueba contra su paquete antes de contar. Cada cuenta tiene un cupo de lo que se vuelve a leer por
+ella (32 MiB por segundo, 128 MiB de golpe), muy por encima de cualquier uso normal; pasado, sus ejecuciones esperan su
+turno, un segundo como mucho, y después se niegan. Si el servidor está demasiado ocupado para comparar en ese segundo,
+el programa corre, se compara mientras corre y `arx doctor` dice cuántas y de qué cuentas cuando se repite.
+
 **Qué niega el núcleo y qué solo apunta.** Con el LSM bpf (sección 10.5) y `kernel.guard: enforce` (lo de fábrica):
 
 | | Sesión de quien no administra | Servicio (sin sesión de inicio) | Sesión de un administrador |
@@ -3253,7 +3620,8 @@ modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
 negó algo a Arx), el host (reloj, disco, nftables, cgroup v2, y cada programa que Arx usa y que solo está fuera de las carpetas del
 sistema, como un docker de snap o un zfs compilado a mano, con lo que Arx deja de hacer por eso; un fichero del que saldría el
 proxy o el idioma del sistema y que no es solo de root; y si en /usr/local solo puede escribir root) y que la llave del repositorio de Arx en este servidor
-sea la de esta versión (`repo_keys`). Cada problema viene con el comando que lo
+sea la de esta versión (`repo_keys`), y si los programas que dan root se comparan a tiempo o alguno sigue con otro contenido
+(`privileged`). Cada problema viene con el comando que lo
 arregla. Código de salida: 0 todo
 bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor.
 
@@ -4238,6 +4606,8 @@ BotFather con `/deletebot` si ya no lo necesitas.
 | `/sys/fs/bpf/arx-sec-*` | la guarda de ese fichero en el núcleo, fijada (se va al reiniciar, al apagar la autoprotección o al quitar Arx) |
 | `/var/lib/arx/baseline.json` | la línea base |
 | `/var/lib/arx/incidents.jsonl` | todos los incidentes, un JSON por línea |
+| `/var/lib/arx/actions.jsonl`, `actions-<fecha>.jsonl` | lo que hizo cada cuenta, un JSON por línea, encadenado; un fichero por día (5.1.4) |
+| `/var/lib/arx/actions-vault/` | los ficheros pequeños como estaban antes de que una cuenta los cambiara, por su SHA-256 (0600) |
 | `/var/lib/arx/findings.json` | los hallazgos conocidos y sus ids |
 | `/var/lib/arx/watch.json` | estado de los vigilantes, tal como lo muestra `arx status` |
 | `/var/lib/arx/mode.json` | el modo elegido desde Telegram, si lo hay |
@@ -4357,8 +4727,10 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx explain` | `[<id>] [--json]` | toda la historia de un incidente |
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | lo que una intrusión dejó bloqueado sin plazo: mantener, permanente, compartir con la red, levantar (cuenta) |
 | `arx triage` | `[--json]` | ¿este servidor ya está comprometido? (sección 5.1.1) |
+| `arx report` | `[--format text\|md\|json\|pdf] [-o <fichero>] [--no-ai]` | lo que Arx encuentra en este servidor, en llano, y lo que está limpio (sección 5.1.2) |
+| `arx users` | `[--all] [--json]`, `explain <cuenta> [--no-ai] [--json]`, `actions [<cuenta>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <dirección>] [-o <fichero>]`, `contain <cuenta> [--apply] [--items id,…] [--accept-lockout] [--yes] [--undo] [--json]`, `revert <cuenta> [--apply] [--items id,…] [--since AAAA-MM-DD] [--yes] [--undo] [--json]` | quién puede entrar o actuar, su nivel de peligro y sus señales (sección 5.1.3); lo que hizo cada cuenta y su plazo (sección 5.1.4); contener una cuenta (sección 5.1.5); revertir lo que hizo (sección 5.1.6) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | el operador IA y lo que decide sobre los pendientes (sección 7.9) |
-| `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]` | las cuentas de Arx: superadmin, admins y subadmins (sección 7.12) |
+| `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin\|operator [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]`, `bind` | las cuentas de Arx: superadmin, admins, subadmins y operadores de sistemas (sección 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `tree-budget <árbol> <n\|auto>`, `--json` | toda la configuración por consola (sección 7.11) |
 | `arx remote` | `status`, `init`, `add <nombre> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | administrar Arx desde otra terminal por SSH (sección 11.19) |
 | `arx verify-disk` | `[<disco>] [--manifest F] [--make-manifest F] [--json]` | el disco comprobado desde fuera del servidor (sección 11.18) |
@@ -4379,12 +4751,13 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | vulnerabilidades conocidas: explotadas, expuestas, instalables; una revisión de seguridad con tu modelo (sección 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <árbol>` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |
+| `arx window` | `open --reason "…" [--for 2h] [--units …] [--paths …] [--packages …]`, `close [<id>]`, `list`, `review <id>`, `accept <id> [1,3 | --all <witness>]`, `confirm <id>` | la ventana de trabajo de un operador de sistemas: el trabajo diario de una sesión, avisado a quien lleva la seguridad y resumido al cerrarla (sección 7.12) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
 | `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <nombre>`, `rm <nombre>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, correo, Prometheus, Wazuh (sección 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | reputación de IP; decisiones de CrowdSec; reportar solo si lo activas (sección 11.13) |
 | `arx sigma` | `import <fichero\|carpeta>`, `list`, `test <regla> <evento.json>`, `rm <id>` | reglas Sigma importadas: avisan, nunca actúan (sección 11.14) |
 | `arx yara` | `import <fichero\|carpeta>`, `list`, `rm <fichero>` | tus reglas YARA para `arx scan` (sección 11.2) |
-| `arx console` | `init [--ui …]`, `serve [--ui …]`, `pair`, `sessions`, `code --reset`, `actions on\|off`, `status` | la consola web ligera (sección 11.15) |
+| `arx console` | `init [--ui …]`, `serve [--ui …]`, `pair`, `sessions`, `code --reset`, `passkey`, `person add\|list\|remove <nombre>`, `actions on\|off`, `status` | la consola web ligera; cada persona con su propia passkey, que decide con la cuenta de Arx ligada a `console:<nombre>` en cada servidor (sección 11.15) |
 | `arx shell` | | consola interactiva |
 
 **Sin subcomando**, `status` o `list` es lo que se hace por defecto (`arx ai`, `arx gate`, `arx protect`, `arx vulns`,
@@ -4412,6 +4785,14 @@ nuevo. No son para uso manual.
 | `/pausa <30m-4h> <código>` | `/pause` | una pausa de mantenimiento (sección 7.13) |
 | `/reanudar` | `/resume` | terminar ya la pausa |
 | `/confirmar <id> <código>` | `/confirm` | confirmar lo que se pidió desde la consola |
+| `/acciones [<cuenta>]` | `/actions` | lo que hizo una cuenta en los últimos 7 días, por tipo (el detalle se queda en el servidor: `arx users actions`) |
+| `/contener <cuenta> [<código>]` | `/contain` | lo que haría contenerla; con el código, lo hace (sección 5.1.5) |
+| `/usuarios` | `/users` | las cuentas por nivel, las que pueden entrar o actuar (sección 5.1.3) |
+| `/usuario <cuenta>` | `/user` | su ficha: el nivel y por qué, las señales, lo que le da ese nivel |
+| `/explicar <cuenta>` | `/explain` | en llano, con una recomendación (con tu IA: `arx users explain`) |
+| `/revertir <cuenta> [<huella> <código>]` | `/revert` | lo que haría revertir lo que hizo; con la huella que enseñó y el código, hace lo marcado (se vuelve a calcular entonces: si cambió, se enseña otra vez). Con revert.double_approval, una segunda persona lo aprueba con `/revertir aprobar <id> <código>` (sección 5.1.6) |
+| `/operador [cerrar <id>]` | `/operator [close <id>]` | tus propias ventanas de trabajo; una ventana se abre desde su sesión en el servidor (sección 7.12) |
+| `/ventana [cerrar <id>]` | `/window [close <id>]` | las ventanas de trabajo abiertas; cerrar una solo endurece: la tuya, o cualquiera con `decide` (sección 7.12) |
 | `/ayuda` | `/help` | la lista |
 
 **Códigos de salida.** 0 cuando el comando hizo lo que se le pidió; 1 cuando no pudo, o la respuesta es

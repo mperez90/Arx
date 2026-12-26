@@ -324,7 +324,8 @@ class Tracker:
         """Las abiertas ahora, por su reloj desde el arranque (b_since, b_until) si lo traen."""
         ws = list(getattr(self.keeper, "windows", None) or []) if self.keeper is not None else []
         nb = boot_now()
-        return [w for w in ws if isinstance(w, dict) and (
+        # 0.1.3: a work window of an operator says who did it; what it writes is looked at and stopped as always
+        return [w for w in ws if isinstance(w, dict) and w.get("kind") != "work" and (
             w["b_since"] <= nb < w["b_until"] if isinstance(w.get("b_until"), (int, float))
             and isinstance(w.get("b_since"), (int, float)) else w.get("since", 0) <= now < w.get("until", 0))]
 

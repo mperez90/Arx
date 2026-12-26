@@ -17,13 +17,14 @@ hay que pintarlo.
 """
 from __future__ import annotations
 
+import contextvars
 import ipaddress
 import json
 import re
 import threading
 import time
 
-from arx import config
+from arx import config, memo
 from arx.i18n import tr
 from arx.redact import printable, scrub
 
@@ -32,7 +33,7 @@ MAX_ITEMS = 50
 MAX_ACTIONS = 5
 MAX_RESULTS = 20
 MUTE_MAX_H = 24
-ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "share", "lift", "confirm")
+ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "share", "lift", "confirm", "contain", "work_close")
 # mantener o hacer permanente un bloqueo sin plazo endurece: sin código; levantarlo afloja: con código
 NEEDS_CODE = {"undo", "authorize", "mute", "lift"}
 _DECISION_REF = re.compile(r"^[0-9A-Za-z_.:@\-]{1,100}$")   # intrusion:<cuenta>, una IP, IP:puerto o una huella
@@ -43,7 +44,9 @@ _CODE_RE = re.compile(r"[0-9]{6}")   # 0.1.2 (C1): «\d» casa también dígitos
 _REFS = {"undo": re.compile(r"^[^\x00-\x1f\x7f]{1,200}$"), "authorize": re.compile(r"^[0-9A-Za-z_-]{1,40}$"),
          "mute": re.compile(r"^\d{1,2}$"), "block": re.compile(r"^[0-9A-Fa-f.:]{2,45}$"),
          "hold": _DECISION_REF, "permanent": _DECISION_REF, "share": _DECISION_REF, "lift": _DECISION_REF,
-         "confirm": re.compile(r"^[0-9a-f]{6}$")}
+         "confirm": re.compile(r"^[0-9a-f]{6}$"),
+         # 0.1.3 (F5): an account of the server to contain; a work window to close
+         "contain": re.compile(r"^[a-z_][a-z0-9_.-]{0,31}\$?$"), "work_close": re.compile(r"^[0-9a-f]{8}$")}
 
 
 def valid_ref(action: str, ref: str) -> bool:
@@ -65,6 +68,12 @@ def allowed(url: str, cfg: dict | None = None) -> bool:
 
 def _txt(v, n: int = 200) -> str:
     return printable(scrub(str(v if v is not None else "")))[:n]
+
+
+def _said(v, n: int = 200, cfg: dict | None = None) -> str:
+    """A text for the console (not a reference to act on): with ai.anonymize, no origin of a person in clear."""
+    from arx.ai import privacy
+    return _txt(privacy.for_channel(v, cfg), n)
 
 
 def _sensors() -> dict:
@@ -99,6 +108,43 @@ def _hardening() -> int | None:
     return _score[1]
 
 
+USERS_EVERY_S = 600
+USERS_MAX = 50
+_users_cache = memo.Memo(USERS_EVERY_S, retry=30.0, retry_max=USERS_EVERY_S, stale=True)
+
+
+def _users() -> list[dict]:
+    """0.1.3 (F5): the accounts that can log in or act, with their level and signals (the inventory reads sudo of every
+    account: as much as once every 10 min)."""
+    def look() -> list[dict]:
+        from arx.modules import users
+        accts = [a for a in users.inventory(users.context(), note=False) if a["level"] >= 1 or a["signals"]]
+        return [{"name": _txt(a["name"], 32), "level": int(a["level"]), "level_name": _txt(a["level_name"], 20),
+                 "phrase": _txt(a["phrase"], 160), "because": _said(a["because"], 200),
+                 "signals": [_said(s.get("text"), 200) for s in a["signals"][:3]]} for a in accts[:USERS_MAX]]
+    return _users_cache.get("users", look, [])   # without the inventory, the rest of the summary
+
+
+def _windows() -> list[dict]:
+    """0.1.3 (F5): the work windows of the last day, with what each one proposes and what was said at once."""
+    try:
+        from arx.modules import selfprotect, workwin
+        ws = (selfprotect.ask_gate({"op": "work_list"}, limit=1 << 18) or {}).get("windows") or []
+        rec = workwin.load_state()
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for w in ws[:20]:
+        items = ((rec.get(str(w.get("id"))) or {}).get("items") or {}).values()
+        n = {c: sum(1 for i in items if i.get("cls") == c and not i.get("accepted")) for c in "ABC"}
+        out.append({"id": _txt(w.get("id"), 8), "account": _txt(w.get("account"), 32),
+                    "since": int(float(w.get("since") or 0)), "until": int(float(w.get("until") or 0)),
+                    "reason": _said(w.get("reason"), 200), "closed_by": _txt(w.get("closed_by"), 40),
+                    "signals": [_txt(x, 30) for x in ((rec.get(str(w.get("id"))) or {}).get("signals") or [])][:3],
+                    "proposed": n["C"], "dangerous": n["B"], "attack": n["A"]})
+    return out
+
+
 def summary(url: str, cfg: dict | None = None) -> dict:
     """El resumen para esa consola. Nunca lanza: lo que no se pueda leer, falta."""
     from arx import __version__
@@ -106,17 +152,17 @@ def summary(url: str, cfg: dict | None = None) -> dict:
     try:
         from arx.modules import response
         s["pending"] = [{"id": _txt(p.get("id"), 16), "kind": _txt(p.get("kind"), 40), "sev": _txt(p.get("sev"), 8),
-                         "detail": _txt(p.get("detail")), "action": _txt(p.get("remediation"), 160),
+                         "detail": _said(p.get("detail"), cfg=cfg), "action": _said(p.get("remediation"), 160, cfg),
                          "at": _txt(p.get("created") or p.get("at"), 32)}
                         for p in response.list_pending()[:MAX_ITEMS]]
         # la referencia ENTERA (un id de cuarentena lleva el nombre del fichero); sin id, su IP o su cuenta
         s["undoable"] = [{"id": _txt(u.get("id") or u.get("ip") or u.get("user"), 200), "kind": _txt(u.get("kind"), 20),
-                          "detail": _txt(u.get("detail")), "until": _txt(u.get("until"), 32),
+                          "detail": _said(u.get("detail"), cfg=cfg), "until": _txt(u.get("until"), 32),
                           "since": _txt(u.get("since"), 32)}
                          for u in response.undoable()[:MAX_ITEMS]]
         # lo que una intrusión dejó bloqueado sin plazo y espera a que alguien decida (rc7)
         s["decisions"] = [{"group": _txt(e.get("group"), 100), "n": int(e.get("n") or 0),
-                           "detail": _txt("; ".join(e.get("details") or [])), "since": _txt(e.get("since"), 32)}
+                           "detail": _said("; ".join(e.get("details") or []), cfg=cfg), "since": _txt(e.get("since"), 32)}
                           for e in response.pending_decisions()[:MAX_ITEMS]]
         s["brake"] = bool(response.breaker_tripped())
     except Exception:  # noqa: BLE001
@@ -128,10 +174,12 @@ def summary(url: str, cfg: dict | None = None) -> dict:
     except Exception:  # noqa: BLE001
         pass
     s["sensors"] = _sensors()
+    s["users"] = _users()
+    s["windows"] = _windows()
     try:   # 0.1.2 (01-M2): lo que espera una confirmación (lo pedido por otro canal se confirma desde aquí)
         from arx.modules import confirm
         s["loosen"] = "confirm" if confirm.needed(cfg) else "code"
-        s["confirm"] = [{"id": _txt(e.get("id"), 12), "what": _txt(e.get("what")), "via": _txt(e.get("via"), 20),
+        s["confirm"] = [{"id": _txt(e.get("id"), 12), "what": _said(e.get("what"), cfg=cfg), "via": _txt(e.get("via"), 20),
                          "until": int(float(e.get("until") or 0))} for e in confirm.pending()[:MAX_ITEMS]]
     except Exception:  # noqa: BLE001
         pass
@@ -180,12 +228,17 @@ def _remember(url: str, results: list[dict], done_ids: list[str]) -> None:
         config.write_json(_state_path(), d)
 
 
+_CHAN = contextvars.ContextVar("console_channel", default="console")   # 0.1.3 (F5): «console:<persona>» or the console
+_PERSON_RE = re.compile(r"[a-z][a-z0-9_.-]{1,31}")
+
+
 def _check_code(code: str | None, perm: str) -> str | None:
     """Con cuentas (rc14): la cuenta ligada a la consola necesita `perm` y, si se da `code`, es SU código. Sin
-    cuentas: el código del servidor (el de Telegram), solo para lo que lo pide."""
+    cuentas: el código del servidor (el de Telegram), solo para lo que lo pide. 0.1.3 (F5): la de la persona que lo
+    pidió («console:<persona>»), con su código, nunca el de otra."""
     from arx import accounts
     if accounts.exist():
-        why, _name = accounts.channel_check("console", perm, code)
+        why, _name = accounts.channel_check(_CHAN.get(), perm, code)
         return why
     if code is None:
         return None
@@ -197,11 +250,11 @@ def _check_code(code: str | None, perm: str) -> str | None:
 
 def _by() -> str:
     from arx import accounts
-    name = accounts.channel_account("console")
+    name = accounts.channel_account(_CHAN.get())
     return f"console:{name}" if name else "console"
 
 
-def _do(action: str, ref: str) -> tuple[bool, str]:
+def _do(action: str, ref: str, not_mine: bool = False) -> tuple[bool, str]:
     from arx.modules import response
     if action == "undo":
         return response.undo(ref)
@@ -232,6 +285,13 @@ def _do(action: str, ref: str) -> tuple[bool, str]:
         return response.decide_blocks(ref, "shared", _by())
     if action == "lift":
         return response.lift_blocks(ref, _by())
+    if action == "contain":   # 0.1.3 (F5): the default items of the plan, as from the chat
+        from arx.modules import contain
+        return contain.chat(ref, "console", _by(), config.load_config(), not_mine=not_mine)
+    if action == "work_close":   # closing it only hardens
+        from arx import accounts
+        from arx.modules import workwin
+        return workwin.chat_close(ref, accounts.channel_account(_CHAN.get()), _by(), lambda perm: _check_code(None, perm))
     return False, tr("Unknown action.")
 
 
@@ -254,6 +314,7 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
     """Ejecuta las acciones que devolvió la consola de `url`. Devuelve los resultados (también quedan guardados
     para el latido siguiente). Revisión 0.1.2: una acción que falla por lo que sea (el disco lleno al apuntar el uso
     de un código, una petición que no se puede guardar) se rechaza y se sigue con las demás: nunca tumba el latido."""
+    from arx.ai import privacy
     if not isinstance(actions, list) or not actions:
         return []
     results, done = [], []
@@ -266,10 +327,15 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
         if aid in seen or aid in done:
             continue                                    # la misma petición dos veces: una sola ejecución
         done.append(aid)
+        person = str(a.get("person") or "")
+        tok = _CHAN.set(f"console:{person}" if _PERSON_RE.fullmatch(person) else "console")
         try:
-            results.append({"id": aid, **_one(url, a, on, cfg)})
+            r = _one(url, a, on, cfg)
+            results.append({"id": aid, **r, "msg": privacy.for_channel(r.get("msg"), cfg)})
         except Exception as e:  # noqa: BLE001 - lo que no se pudo hacer, no se hizo: se dice y se sigue
             results.append({"id": aid, "ok": False, "msg": tr("not done ({name})", name=type(e).__name__)})
+        finally:
+            _CHAN.reset(tok)
     try:
         _remember(url, results, done)
     except OSError:
@@ -305,6 +371,16 @@ def _one(url: str, a: dict, on: bool, cfg: dict | None) -> dict:
                 else tr("This needs your 6-digit code.")
             ok, msg = (False, why) if why else confirm.run(ref, via="console", by=_by())
         return {"ok": bool(ok), "msg": _txt(msg, 400)}
+    if action == "contain":   # 0.1.3 (F5): it hardens, but always with the code of whoever does it (decision 4)
+        why = _check_code(code, "decide") if _CODE_RE.fullmatch(code) else tr("This needs your 6-digit code.")
+        if why:
+            return _refused(action, ref, why)
+        ok, msg = _do(action, ref, a.get("not_mine") is True)
+        _tell(url, action, ref, ok)
+        return {"ok": bool(ok), "msg": _txt(msg, 800)}
+    if action == "work_close":
+        ok, msg = _do(action, ref)
+        return {"ok": True, "msg": _txt(msg, 400)} if ok else _refused(action, ref, _txt(msg, 400))
     if action in NEEDS_CODE and confirm.needed(cfg):
         # 0.1.2 (01-M2 y 01-M4): lo que afloja, pedido desde la consola, es una petición que se confirma por otro
         # camino. Por la consola ya no viaja ningún código: ni se pide ni se mira el que llegue
@@ -318,7 +394,7 @@ def _one(url: str, a: dict, on: bool, cfg: dict | None) -> dict:
                 ref = str(max(1, min(MUTE_MAX_H, int(ref))))
             except ValueError:
                 return {"ok": False, "msg": tr("say for how many hours (1-{n})", n=MUTE_MAX_H)}
-        entry = confirm.request("console", accounts.channel_account("console"), perm, [action, ref],
+        entry = confirm.request("console", accounts.channel_account(_CHAN.get()), perm, [action, ref],
                                 tr("from the console: {a} {r}", a=action, r=ref))
         if entry is None:
             return {"ok": False, "msg": _txt(confirm.not_noted(), 400)}

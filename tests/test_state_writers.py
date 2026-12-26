@@ -42,6 +42,12 @@ APPROVED = {
     "modules/gate:_event_fd": "la cola del gate: abierto una vez, añade sin esperar nunca y recorta la línea que no "
                               "cupo (_write_events)",
     "export/transports:JsonFile._open": "el fichero de exportación: añade líneas y lo gira quien lo configura",
+    # 0.1.3: el registro de acciones de las cuentas, con las mismas reglas que el encadenado
+    "modules/actionlog:append": LOG,
+    "modules/actionlog:_write_key": "la llave del registro, en su sitio: avanza y la anterior no debe quedar en ningún bloque",
+    "modules/actionlog:expired_cli": "lo que se exporta, donde dice quien lo pide: O_EXCL y al disco antes de quitarlo del registro",
+    "modules/response/actuators:_write_over": "dentro del directorio ya abierto, y solo si lo que hay sigue siendo lo que se vio: "
+                                              "temporal, fsync y rename",
     # la respuesta
     "modules/response/intents:ensure_reserves": "sitio apartado: su contenido no importa",
     "modules/response/intents:_write_excl": "el fichero ES el turno: O_EXCL, fsync y fsync del directorio antes de actuar",

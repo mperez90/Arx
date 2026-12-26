@@ -48,6 +48,56 @@ places, shells with a channel out, persistence that downloads and runs code, uid
 programs that no longer match their package, SUID from no package, hidden or unsigned kernel modules. What it finds is
 never learned as normal. Exit code 2: something serious.
 .TP
+.BR "report " [ "\-\-format text|md|json|pdf" ] " " [ "\-o \fIfile\fP" ] " " [ \-\-no\-ai ]
+What Arx finds on this server, in plain words: intrusions and attacks in progress, miners, backdoors and persistence,
+rootkits, files no package installed, ports and accounts, each with its evidence, its certainty and what to do, and
+what is clean. Changes nothing. Written by itself at the end of
+.B setup
+and when the baseline is sealed; the last one is kept in /var/lib/arx/report.json.
+.TP
+.BR "users " [ \-\-all ] " " [ \-\-json ] " | users explain \fIaccount\fP " [ \-\-no\-ai ]
+Every account that can log in or act, with its danger level (4 Critical, 3 High, 2 Medium, 1 Low, 0 No access), the
+path that gives it and the signals that make it suspicious.
+.B explain
+is one account in depth: its timeline, what does not fit and a recommendation. Changes nothing.
+.B actions
+.RI [ account ]
+is what each account did that changes the server (packages, programs, sensitive files, tasks, services, SSH keys,
+ports, accounts, groups, sudo, containers), each line with how sure Arx is (strong: the kernel's identity at that
+instant and the exact object; weak: shown, never undone on its own), chained and anchored in the incident log;
+.B \-\-verify
+checks it.
+.B retention
+.RB [ \-\-days
+.IR N ]
+is how long it keeps it (90 days by default; Arx reminds every 8 days).
+.B expired
+.RB [ delete | export | mail ]
+is what to do with what reached it: delete it, export it to a file or mail it (Arx asks for the address).
+.B contain
+.I account
+.RB [ \-\-apply ]
+.RB [ \-\-items
+.IR id,... ]
+.RB [ \-\-accept\-lockout ]
+.RB [ \-\-undo ]
+shows what containing the account would do (freeze its sessions, lock it, its SSH keys to the vault, out of the groups
+with power and its sudo rules, block where it logged in from, pause its containers) and, with
+.BR \-\-apply ,
+does it; what could lock you out only when named; everything goes to
+.BR "arx undo" .
+.B revert
+.I account
+.RB [ \-\-apply ]
+.RB [ \-\-items
+.IR id,... ]
+.RB [ \-\-undo ]
+shows how what the account did would be undone, item by item (only what is attributed with certainty is marked;
+packages only with the package manager, after simulating it) and, with
+.BR \-\-apply ,
+does it; each step goes to
+.BR "arx undo" .
+.TP
 .BR "recon " [ "\-\-json \fIpath\fP" ] " " [ \-\-no\-save ]
 Read-only map of the host: hardware, packages, services, ports, users, SUID, cron, network.
 Saves the inventory as JSON unless
@@ -110,9 +160,9 @@ lists what has waited hours for a person and what the AI decided about it (it ma
 evidence, accept; it never unlocks, lifts or shares), with
 .BR show ", " undo ", " choose " and " run .
 .TP
-.BR "account " [ list | init | invite | enroll | remove | perms | passwd | transfer | accept | claim | veto | recover | reopen | key | channel ]
-Who governs Arx on this server: one superadmin, admins and subadmins with permission groups (read, operate, decide,
-maintain, configure). Each account has its own security key, a mandatory authenticator code (TOTP) and 12 recovery
+.BR "account " [ list | init | invite | enroll | remove | perms | passwd | transfer | accept | claim | veto | recover | reopen | key | channel | bind ]
+Who governs Arx on this server: one superadmin, admins, subadmins with permission groups (read, operate, decide,
+maintain, configure, window) and system operators (read and window). Each account has its own security key, a mandatory authenticator code (TOTP) and 12 recovery
 words (BIP\-39), shown once; with them and root on the server,
 .B recover
 gives a new key, code and words (and removes the account's keys). Critical actions ask for the account's key and a
@@ -268,6 +318,12 @@ is the module guard: only signed kernel modules (switched on at runtime when not
 the distribution's modules keep loading), none loaded from an interactive session without an account (bpf LSM), and
 Arx's own BPF programs cannot be taken by id.
 .TP
+.BR "window " [ open " \-\-reason " \fItext\fP " [" \-\-for " 2h] [" \-\-units " …] [" \-\-paths " …] [" \-\-packages " …] | close " [" \fIid\fP "] | list | review | accept | confirm ]"
+The work window of a system operator (role operator: read and window, nothing else): the daily work of the
+session that opens it, with its own account and second factor, a reason and 5 minutes to 8 hours. Arx keeps
+watching as always; what is dangerous is said at once to whoever looks after security, and the rest is summed up
+when the window closes. Containing the account closes it.
+.TP
 .BR "gate " [ status | on | prevent | observe | off | allow | immutable | deny-hash | backend | log ]
 Prevention before exec: a separate process (arx-gate.service) that the kernel asks before each exec in writable
 places (world-writable tmpfs, /tmp and /var/tmp) and in containers of images marked immutable. In prevent mode
@@ -304,7 +360,7 @@ Your YARA rules, used by
 the yara program if it is installed, otherwise Arx's own engine for the common subset (modules and loops are refused
 at import).
 .TP
-.BR "console " [ init | serve | pair | sessions | code | passkey | password | actions | status ]
+.BR "console " [ init | serve | pair | sessions | code | passkey | password | person | actions | status ]
 The light web console: a witness with a screen, hosted by you. On the console host,
 .B init
 installs it as a service (beats on 8445, the screen only on 127.0.0.1:8446, its own login code shown once) and

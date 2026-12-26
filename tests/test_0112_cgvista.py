@@ -476,6 +476,9 @@ class WithoutOpenat2(_Tree):
                 read()
 
     def test_without_the_mount_of_a_descriptor_it_cannot_be_checked(self):
+        p = mock.patch.object(cgroupfs, "mount_points", lambda: None)   # ni por mountinfo (en Linux, el de este equipo)
+        p.start()
+        self.addCleanup(p.stop)
         r = self.root(ids=False)
         self.assertEqual((r.how, r.checkable()), ("path", False))
         self.assertEqual(r.read("system.slice/arx.service/cgroup.procs"), b"10\n")   # se lee, pero sin comprobar
@@ -540,7 +543,7 @@ class TheOptionsOfTheSuperblock(_Tree):
         return mock.patch.object(cgroupfs, "MOUNTINFOS", (info,))
 
     def test_the_global_options(self):
-        """Todas las del superbloque, sin lista cerrada, menos rw/ro y las que pone un LSM (rev-cgvista3; Rocky 9 añade
+        """Todas las del superbloque, sin lista cerrada, menos rw y las que pone un LSM (rev-cgvista3; Rocky 9 añade
         seclabel)."""
         with self.mountinfo("rw,nsdelegate,memory_recursiveprot,seclabel,favordynmods,memory_nueva,"
                             "context=system_u:object_r:cgroup_t:s0"):
@@ -549,6 +552,16 @@ class TheOptionsOfTheSuperblock(_Tree):
             self.assertEqual(cgroupfs.cgroup2_mount()[0], "/sys/fs/cgroup")
         with self.mountinfo(None):
             self.assertIsNone(cgroupfs.cgroup2_options())
+
+    def test_a_read_only_superblock_is_not_a_read_only_mount(self):
+        """«ro» tras el « - » es el árbol entero; antes, solo ese montaje (el bind de un contenedor)."""
+        with self.mountinfo("ro,nsdelegate"):
+            self.assertEqual(cgroupfs.cgroup2_options(), ["ro", "nsdelegate"])
+        info = os.path.join(self.d, "bind")
+        with open(info, "w") as f:
+            f.write("30 25 0:27 / /sys/fs/cgroup ro,nosuid - cgroup2 cgroup2 rw,nsdelegate\n")
+        self.assertEqual(cgroupfs.cgroup2_options((info,)), ["nsdelegate"])
+        self.assertEqual(cgroupfs.cgroup2_mounts(info), {"/sys/fs/cgroup": True})
 
     def test_an_option_with_a_value_goes_as_a_string(self):
         got = []
@@ -562,7 +575,8 @@ class TheOptionsOfTheSuperblock(_Tree):
         with mock.patch.object(cgroupfs, "_syscall", sc), mock.patch.object(cgroupfs.os, "close") as close:
             cgroupfs._reconfigure(["nsdelegate", "clave=valor"], "/sys/fs/cgroup")
         close.assert_called_once_with(7)
-        self.assertEqual(got, [(cgroupfs.FSCONFIG_SET_FLAG, b"nsdelegate", None),
+        self.assertEqual(got, [(cgroupfs.FSCONFIG_SET_FLAG, b"rw", None),          # sin decirlo, uno ro sigue ro
+                               (cgroupfs.FSCONFIG_SET_FLAG, b"nsdelegate", None),
                                (cgroupfs.FSCONFIG_SET_STRING, b"clave", b"valor"),
                                (cgroupfs.FSCONFIG_CMD_RECONFIGURE, None, None)])
 
@@ -1185,7 +1199,8 @@ class TheGateAndTheGuardianGoThroughTheRoot(_Tree):
                 read()
         self.assertFalse(selfprotect._cg_exists(covered))
         self.assertEqual(selfprotect._cg_text(os.path.join(self.sl, "arx-gate.service", "cgroup.procs")), "10\n")
-        self.assertEqual(selfprotect._unit_procs("arx.service"), False)
+        with mock.patch.object(selfprotect, "CGROUP", self.sl), mock.patch.object(selfprotect, "LEGACY_CGROUP", self.sl):
+            self.assertEqual(selfprotect._unit_procs("arx.service"), False)
 
     def test_writes_by_the_writable_copy(self):
         self.real()
@@ -1306,11 +1321,11 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/recon.py", "<module>"): CONST,
         ("modules/recon.py", "_services_signature"): COPY,
         ("modules/response/actuators.py", "_throttle"): COPY,
-        ("modules/response/confinement.py", "<module>"): CONST,
         ("modules/response/confinement.py", "_can_confine"): COPY,
         ("modules/response/confinement.py", "_restore_confinements"): COPY,
         ("modules/response/confinement.py", "_ssh_templates"): COPY,
         ("modules/response/freezer.py", "<module>"): CONST,
+        ("modules/users.py", "_enabled_units"): COPY,
         ("modules/response/freezer.py", "_cgfs"): FREEZER,
         ("modules/response/intents.py", "_cgroup_in_set"): COPY,
         ("modules/response/nft.py", "_confined_cgroups"): COPY,
@@ -1347,6 +1362,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/selfprotect.py", "cg_is_unified"): COPY,
         ("modules/selfprotect.py", "cg_mount_points"): COPY,
         ("modules/selfprotect.py", "cg_mounts_watch"): MOUNTINFO,
+        ("modules/selfprotect.py", "_cg2_expected"): MOUNTINFO,
         ("modules/selfprotect.py", "cg_path_of_id"): COPY,
         ("modules/selfprotect.py", "findings"): TEXT,
         ("modules/selfprotect.py", "in_unit_cgroup"): NAME,

@@ -1287,8 +1287,9 @@ class Keeper(Case):
     def keeper(self, **kw):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.lock, k.state_lock, k.events, k.auth = threading.Lock(), threading.RLock(), [], {}
-        k.mod_unlocked_until, k.sec, k.mg = 0.0, None, None
-        k.__dict__.update(kw)
+        k.mod_unlocked_until, k.sec, k.mg, k.kexec_before = 0.0, None, None, False
+        for name, value in kw.items():
+            setattr(k, name, value)                         # también lo que es una propiedad (mod_unlocked_until)
         return k
 
     def secrets(self, anchors=True, created=True, pinned=True):
@@ -1669,14 +1670,15 @@ class Keeper(Case):
         new.path = "/new"
         k = self.keeper(_handover=None, _auth_recheck=None, totp_inode=(5, 42), accts={"accounts": {}})
         k._me, k.creating = lambda: (1, 2), contextlib.nullcontext
-        k._load_held = k._record_set = lambda: None
+        k._load_held = lambda: None
+        k._record_intent = k._record_set = lambda *a: True
         k._set_files = lambda compute: None
         entry = {"set": "/a", "kind": b.ANCHOR_KDUMP, "aux": 0, "id": 0, "at": 50.0, "digest": bytes(32)}
         with mock.patch.object(b, "anchor_entries", lambda root=None: [entry]), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: "orphan"), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
-                mock.patch.object(b.SecretGuard, "create", lambda me, pin=True: new):
+                mock.patch.object(b.SecretGuard, "create", lambda me, pin=True, name=None: new):
             k._establish_secrets()
         self.assertIs(k.sec, new)
         self.assertFalse(k.kdump_turn())

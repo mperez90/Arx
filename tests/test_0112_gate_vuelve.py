@@ -274,6 +274,8 @@ class OnlyStartsThatDieBeforeReadyCount(unittest.TestCase):
 
 
 class FakeSet:
+    path, pinned, fds = "", False, {}
+
     def __init__(self):
         self.a, self.p = {}, {}
 
@@ -737,8 +739,28 @@ class RestartingTheGateWithTheWindowSaysNothingFalse(unittest.TestCase):
         self.assertFalse(k2.last_window)
         k2.sec = sec
         k2._window_from_set()
-        self.assertEqual(k2.last_window, until)
+        self.assertEqual(k2.last_window, k2.started)         # se acabó con el gate anterior: nunca después de este
         self.assertTrue(k2._window_known())
+        self.assertEqual([a[0] for a in sec.a.values()], [k2.started])   # y el siguiente lee ese mismo fin
+        k3 = selfprotect.Keeper({})
+        k3.started += 60
+        k3.sec = sec
+        k3._window_from_set()
+        self.assertEqual(k3.last_window, k2.started)
+
+    def test_one_that_was_already_over_keeps_its_end(self):
+        sec = FakeSet()
+        sec.anchor_put(bpflsm.ANCHOR_WINDOW, 0, 0, 1234.5, bytes(32))
+        with mock.patch.dict(selfprotect._window_back, {"until": 0.0}):
+            k = selfprotect.Keeper({})
+        k.sec = sec
+        k._window_from_set()
+        self.assertEqual((k.last_window, [a[0] for a in sec.a.values()]), (1234.5, [1234.5]))
+
+    def test_the_one_it_stopped_with_is_never_in_the_future(self):
+        with mock.patch.dict(selfprotect._window_back, {"until": time.time() + 600}):
+            k = selfprotect.Keeper({})
+        self.assertEqual(k.last_window, k.started)
 
     def test_without_a_set_the_window_it_stopped_with_is_known(self):
         with mock.patch.object(selfprotect, "window_stop", lambda: {"until": 1234.5, "account": "ana"}), \
@@ -780,6 +802,19 @@ class RestartingTheGateWithTheWindowSaysNothingFalse(unittest.TestCase):
         now = time.time()
         out, _ = self.dropin([{"unlocked_until": now + 5}, {"last_window": 0}])
         self.assertEqual(out, [[], []])
+        # cerrada antes de su fin (arx protect lock): lo quitó igual tu ventana
+        out, _ = self.dropin([{"unlocked_until": now + 900}, {"last_window": now}])
+        self.assertEqual(out, [[], []])
+
+
+    def test_a_window_that_does_not_explain_it_is_said(self):
+        """Cerrada hace más de una hora, o con un fin que aún no ha llegado (la hora de pared atrás): no lo quitó ella."""
+        now = time.time()
+        for last in (now - 7200, now + 900):
+            with self.subTest(last - now):
+                out, writes = self.dropin([{"window_known": True, "last_window": last}])
+                self.assertEqual([f["kind"] for f in out[0]], ["self_tamper"])
+                self.assertEqual(len(writes), 1)
 
 
 class ASetFromBeforeGetsItsProgramMap(unittest.TestCase):

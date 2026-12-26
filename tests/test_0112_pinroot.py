@@ -8,6 +8,7 @@ quien no está registrado.
 Corre con:  python3 scripts/run_tests.py
 """
 import os
+import shutil
 
 os.environ["ARX_LANG"] = "es"
 
@@ -1408,6 +1409,22 @@ class WhatIsInTheKernelAndNotInSight(unittest.TestCase):
         self.assertFalse(cov("/sys/fs/bpf", self.mountinfo((20, 1, "/sys", "sysfs")), visible=False),
                          "sin bpffs: nada que tapar (se dice aparte)")
         self.assertFalse(cov("/sys/fs/bpf", "/nonexistent/mountinfo"))
+
+    @unittest.skipUnless(getattr(os, "O_PATH", 0), "O_PATH: Linux")
+    def test_a_bpffs_that_cannot_be_read_is_still_a_bpffs(self):
+        """systemd monta /sys/fs/bpf 0700: quien no es root no lo lee, y no por eso está tapado."""
+        from arx import cgroupfs
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        root = os.path.join(d, "bpf")
+        os.mkdir(root, 0)
+        self.addCleanup(os.chmod, root, 0o700)
+        info = self.mountinfo((20, 1, "/", "ext4"), (21, 20, root, "bpf"))
+        with mock.patch.object(cgroupfs, "fstype", lambda fd: bpflsm.BPF_FS_MAGIC):
+            self.assertIs(bpflsm.pin_root_ok(root), True)
+            self.assertFalse(bpflsm.pin_root_covered(root, info))
+        self.assertIs(bpflsm.pin_root_ok(root), False, "control: lo que se ve ahí no es un bpffs")
+        self.assertTrue(bpflsm.pin_root_covered(root, info))
 
     def test_what_systemd_does_in_a_service_is_not_covering(self):
         """El espacio de montajes del gate: /sys otra vez (de solo lectura) con sus submontajes, y /sys/fs/bpf encima,

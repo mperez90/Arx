@@ -581,7 +581,7 @@ exit 0
         import subprocess
         text = self.build.split(f'cat > "$PKG/DEBIAN/{name}" <<\'EOF\'\n', 1)[1].split("\nEOF", 1)[0]
         from _pkg_scripts import inline
-        text = inline(text)   # como build-deb.sh
+        text = inline(text).replace("@ARX_DEB_VERSION@", "0.0.9~rc1")   # como build-deb.sh
         for prefix in ("/run/", "/etc/", "/var/lib/", "/sys/fs/cgroup/"):  # nada fuera del tmp, ni siquiera un purge
             text = text.replace(prefix, self.d + prefix)
         path = os.path.join(self.d, name)

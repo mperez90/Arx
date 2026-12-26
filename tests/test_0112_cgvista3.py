@@ -11,6 +11,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import errno  # noqa: E402
+import io  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
@@ -26,7 +27,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from test_0112_lanzamiento_setattr import run_prog  # noqa: E402
 from test_0112_setlinks import ByteVM  # noqa: E402
 
-from arx import cgroupfs  # noqa: E402
+from arx import cgroupfs, tpmseal  # noqa: E402
 from arx.modules import bpflsm, pkgdb, selfprotect  # noqa: E402
 
 OFF = {"s_magic": 96, "s_dev": 16}
@@ -429,15 +430,40 @@ class TheGuardianPutsTheOptionsBack(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
-        selfprotect._cgopts.update(opts=None, told=None, at=None)
-        self.addCleanup(selfprotect._cgopts.update, {"opts": None, "told": None, "at": None})
+        self.systemd: list = []        # lo que systemd puso al montar (nada: no se sabe)
+        self.state = tempfile.mkdtemp()                 # la llave de la base y el arranque en que se apuntó
+        self.addCleanup(shutil.rmtree, self.state, True)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.state})
+        env.start()
+        self.addCleanup(env.stop)
+        for known in (tpmseal._keys, tpmseal._fresh):   # la llave que este proceso abrió para otro directorio
+            p = mock.patch.dict(known, {}, clear=True)
+            p.start()
+            self.addCleanup(p.stop)
+        self.restart()
+        self.addCleanup(self.restart)
         for p in (mock.patch.object(selfprotect.config, "run_dir", lambda: __import__("pathlib").Path(self.d)),
                   mock.patch.object(selfprotect, "_boot_id", lambda: "arranque-1"),
                   mock.patch.object(selfprotect.sys, "platform", "linux"),
                   mock.patch.object(selfprotect.os, "geteuid", lambda: 0, create=True),
+                  mock.patch.object(selfprotect, "_cg2_expected", lambda: list(self.systemd)),
                   mock.patch.object(selfprotect, "cg_kind", lambda: None)):    # en el anfitrión
             p.start()
             self.addCleanup(p.stop)
+
+    def restart(self):
+        """Otro guardián: sin nada en memoria."""
+        selfprotect._cgopts.clear()
+        selfprotect._cgopts.update(opts=None, told=None, at=None, start=None, file=None)
+
+    def file(self):
+        with open(os.path.join(self.d, selfprotect.CG2_BASE), encoding="utf-8") as f:
+            return json.load(f)
+
+    def rewrite(self, **kw):
+        got = {**self.file(), **kw}
+        with open(os.path.join(self.d, selfprotect.CG2_BASE), "w", encoding="utf-8") as f:
+            json.dump({k: v for k, v in got.items() if v is not None}, f)
 
     def run_guardian(self, opts, again=None, fail=False):
         it = iter(opts)
@@ -474,8 +500,10 @@ class TheGuardianPutsTheOptionsBack(unittest.TestCase):
 
     def test_the_options_of_this_boot_survive_a_restart(self):
         self.run_guardian([["memory_recursiveprot", "nsdelegate"]])
-        with open(os.path.join(self.d, selfprotect.CG2_BASE), encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"boot": "arranque-1", "opts": ["memory_recursiveprot", "nsdelegate"]})
+        got = self.file()
+        self.assertTrue(tpmseal.state_signed(selfprotect.CG2_SEAL, got))
+        got.pop("tpm")
+        self.assertEqual(got, {"boot": "arranque-1", "opts": ["memory_recursiveprot", "nsdelegate"]})
         selfprotect._cgopts.update(opts=None, told=None, at=None)    # otro guardián, el mismo arranque
         got, put = self.run_guardian([[]])
         self.assertEqual(put, [["memory_recursiveprot", "nsdelegate"]], "lo primero: repone lo de este arranque")
@@ -483,6 +511,151 @@ class TheGuardianPutsTheOptionsBack(unittest.TestCase):
         with mock.patch.object(selfprotect, "_boot_id", lambda: "arranque-2"):
             got, put = self.run_guardian([["nsdelegate"]])
         self.assertEqual(put, [], "otro arranque: las de ahora")
+
+    ALL = ["memory_recursiveprot", "nsdelegate"]
+
+    def test_missing_when_arx_starts_is_not_how_it_was(self):
+        """La primera mirada se contrasta con lo que systemd puso: lo que falta se repone y se dice, una vez."""
+        self.systemd = self.ALL
+        got, put = self.run_guardian([[], self.ALL])
+        self.assertEqual(put, [self.ALL])
+        self.assertEqual([(f["sev"], f["fp_key"]) for f in got], [("high", "self_tamper|cgoptions_start")])
+        self.assertIn("cuando arrancó Arx", got[0]["detail"])
+        self.assertIn("/etc/fstab", got[0]["why"])
+        self.assertNotIn("start", self.file())
+        self.restart()                                              # más tarde, otra vez: ya es un cambio
+        got, put = self.run_guardian([[]])
+        self.assertEqual((put, got[0]["fp_key"]), ([self.ALL], "self_tamper|cgoptions"))
+
+    def test_the_gate_saw_it_first(self):
+        """El gate apunta la base esperada y lo que había; lo dice y lo repone el guardián."""
+        self.systemd = self.ALL
+        self.assertEqual(selfprotect._cg2_base(["nsdelegate"]), self.ALL)
+        self.assertEqual(self.file()["start"], ["nsdelegate"])
+        self.restart()
+        got, put = self.run_guardian([["nsdelegate"]])
+        self.assertEqual((put, [f["fp_key"] for f in got]), ([self.ALL], ["self_tamper|cgoptions_start"]))
+
+    def test_missing_at_the_start_and_it_cannot_be_put_back(self):
+        self.systemd = self.ALL
+        got, _put = self.run_guardian([[], []], fail=True)
+        self.assertEqual([(f["sev"], f["fp_key"]) for f in got], [("crit", "self_tamper|cgoptions_start")])
+
+    def test_more_than_systemd_sets_is_kept(self):
+        self.systemd = ["nsdelegate"]
+        got, put = self.run_guardian([["nsdelegate", "favordynmods"], ["nsdelegate"]])
+        self.assertEqual(put, [["favordynmods", "nsdelegate"]])
+        self.assertEqual([f["fp_key"] for f in got], ["self_tamper|cgoptions"])
+
+    def test_a_read_only_superblock_is_never_the_base(self):
+        got, put = self.run_guardian([["ro", "nsdelegate"], ["nsdelegate"], ["nsdelegate", "ro"]])
+        self.assertEqual(put, [["nsdelegate"]] * 2)
+        self.assertEqual([f["fp_key"] for f in got], ["self_tamper|cgoptions_start", "self_tamper|cgoptions"])
+        self.assertIn("en solo lectura, también para systemd", got[1]["detail"])
+
+    def test_the_file_is_written_again_from_memory(self):
+        self.run_guardian([self.ALL])
+        good = self.file()
+        for spoil in (lambda: self.rewrite(opts=[]), lambda: self.rewrite(boot="otro"),
+                      lambda: os.unlink(os.path.join(self.d, selfprotect.CG2_BASE)),
+                      lambda: open(os.path.join(self.d, selfprotect.CG2_BASE), "w").close()):
+            spoil()
+            selfprotect._cgopts["at"] = None
+            got, put = self.run_guardian([self.ALL, self.ALL])
+            self.assertEqual((put, [f["fp_key"] for f in got]), ([], ["self_tamper|cgbase"]))
+            self.assertEqual(self.file(), good)
+        self.rewrite(tpm=None)                                      # lo mismo sin su sello: se sella, sin decirlo
+        selfprotect._cgopts["at"] = None
+        self.assertEqual(self.run_guardian([self.ALL]), ([], []))
+        self.assertEqual(self.file(), good)
+
+    def gone(self):
+        os.unlink(os.path.join(self.d, selfprotect.CG2_BASE))
+
+    def test_missing_when_the_guardian_comes_back(self):
+        """Estaba apuntado en este arranque y ya no está: se apunta otra vez y se dice, una."""
+        self.assertEqual(self.run_guardian([self.ALL]), ([], []), "el primero de todos: nada que decir")
+        self.gone()
+        self.restart()
+        got, _put = self.run_guardian([["nsdelegate"], ["nsdelegate"]])
+        self.assertEqual([f["fp_key"] for f in got], ["self_tamper|cgbase"])
+        self.assertTrue(tpmseal.state_signed(selfprotect.CG2_SEAL, self.file()))
+        self.restart()
+        self.assertEqual(self.run_guardian([["nsdelegate"]])[0], [])
+
+    def test_missing_when_the_gate_comes_back(self):
+        """El gate no lo vuelve a apuntar en silencio: queda para el guardián, que lo dice."""
+        self.run_guardian([self.ALL])
+        self.gone()
+        self.restart()
+        self.assertEqual(selfprotect._cg2_base(["nsdelegate"]), ["nsdelegate"])
+        self.assertFalse(os.path.exists(os.path.join(self.d, selfprotect.CG2_BASE)))
+        self.restart()
+        self.assertEqual([f["fp_key"] for f in self.run_guardian([["nsdelegate"]])[0]], ["self_tamper|cgbase"])
+
+    def test_missing_without_the_note_of_its_boot(self):
+        self.run_guardian([self.ALL])
+        self.gone()
+        os.unlink(os.path.join(self.state, selfprotect.CG2_BOOT))
+        self.restart()
+        self.assertEqual([f["fp_key"] for f in self.run_guardian([self.ALL])[0]], ["self_tamper|cgbase"])
+
+    def test_the_machine_starts_again(self):
+        """Otro arranque: /run vacío y la llave de antes. Es lo normal; y en ese arranque vuelve a contar."""
+        self.run_guardian([self.ALL])
+        self.gone()
+        self.restart()
+        with mock.patch.object(selfprotect, "_boot_id", lambda: "arranque-2"):
+            self.assertEqual(self.run_guardian([self.ALL]), ([], []))
+            self.assertEqual(self.file()["boot"], "arranque-2")
+            self.gone()
+            self.restart()
+            self.assertEqual([f["fp_key"] for f in self.run_guardian([self.ALL])[0]], ["self_tamper|cgbase"])
+
+    def test_wsl_starts_again_with_the_same_boot_id(self):
+        self.run_guardian([self.ALL])
+        self.gone()
+        self.restart()
+        with mock.patch.object(selfprotect, "_wsl", lambda: True):
+            self.assertEqual(self.run_guardian([self.ALL]), ([], []))
+        self.assertEqual(self.file()["opts"], self.ALL)
+
+    def test_said_once_if_it_cannot_be_written(self):
+        self.run_guardian([self.ALL])
+        self.rewrite(opts=[])
+        selfprotect._cgopts["at"] = None
+        with mock.patch.object(selfprotect.config, "write_json", side_effect=OSError(28, "No space left on device")):
+            got, _put = self.run_guardian([self.ALL] * 3)
+        self.assertEqual(len(got), 1)
+        self.assertIn("no pudo volver a escribirlo", got[0]["detail"])
+
+    def test_never_written_is_not_deleted(self):
+        with mock.patch.object(selfprotect.config, "write_json", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(self.run_guardian([self.ALL] * 3)[0], [])
+        selfprotect._cgopts["at"] = None
+        self.assertEqual(self.run_guardian([self.ALL])[0], [], "cuando cabe, se escribe sin decir nada")
+        self.assertEqual(self.file()["opts"], self.ALL)
+
+    def test_a_file_without_its_seal_is_not_believed(self):
+        """Reescrito con el guardián parado: la base es la esperada, y se dice."""
+        self.systemd = self.ALL
+        self.run_guardian([self.ALL])
+        self.rewrite(opts=[])
+        self.restart()
+        got, put = self.run_guardian([[]])
+        self.assertEqual(put, [self.ALL])
+        self.assertEqual([f["fp_key"] for f in got], ["self_tamper|cgbase", "self_tamper|cgoptions_start"])
+        self.assertTrue(tpmseal.state_signed(selfprotect.CG2_SEAL, self.file()))
+
+    def test_one_from_a_version_without_seal(self):
+        """Tras actualizar en el mismo arranque: se apunta de nuevo, sellado, sin decir nada."""
+        os.makedirs(self.d, exist_ok=True)
+        with open(os.path.join(self.d, selfprotect.CG2_BASE), "w", encoding="utf-8") as f:
+            json.dump({"boot": "arranque-1", "opts": ["nsdelegate"]}, f)
+        with mock.patch.object(selfprotect, "CG2_SEAL", "arx-cg2-sin-estrenar"):
+            self.assertEqual(self.run_guardian([self.ALL])[0], [])
+            self.assertTrue(tpmseal.state_signed(selfprotect.CG2_SEAL, self.file()))
+        self.assertEqual(self.file()["opts"], self.ALL)
 
     def test_every_so_often_and_only_as_root(self):
         n = []
@@ -511,6 +684,61 @@ class TheGuardianPutsTheOptionsBack(unittest.TestCase):
         with mock.patch.object(pkgdb, "NO_PROCESSES", False), \
                 mock.patch.object(selfprotect, "cg_mounts_watch", side_effect=AssertionError("fuera del gate")):
             k._cg_watch({}, now=1e6)
+
+
+class WhatSystemdSets(unittest.TestCase):
+    """_cg2_expected: lo que systemd puso al montar cgroup2, según su versión y el núcleo; nada donde no se puede decir."""
+
+    KERNEL = {"nsdelegate", "favordynmods", "memory_localevents", "memory_recursiveprot", "memory_hugetlb_accounting"}
+
+    def test_by_version_and_kernel(self):
+        two = ["nsdelegate", "memory_recursiveprot"]
+        for version, want in ((None, []), (234, []), (239, two[:1]), (246, two[:1]), (247, two), (249, two), (252, two),
+                              (255, two), (257, two), (258, two), (259, [*two, "memory_hugetlb_accounting"])):
+            self.assertEqual(cgroupfs.systemd_options(version, self.KERNEL), want, version)
+        self.assertEqual(cgroupfs.systemd_options(259, {"nsdelegate"}), ["nsdelegate"], "el núcleo no las admite")
+
+    def test_what_the_kernel_admits(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "features")
+        with open(p, "w") as f:
+            f.write("nsdelegate\nmemory_hugetlb_accounting\n")
+        self.assertEqual(cgroupfs.cgroup2_supported(p, "4.18.0-553.el8"), {"nsdelegate", "memory_hugetlb_accounting"})
+        self.assertEqual(cgroupfs.cgroup2_supported(p, "6.12.0"),
+                         {"nsdelegate", "memory_hugetlb_accounting", "memory_recursiveprot"})
+        self.assertEqual(cgroupfs.cgroup2_supported(p + "x", "5.4.0"), {"nsdelegate"})
+        self.assertEqual(cgroupfs.cgroup2_supported(p + "x", "raro"), set())
+
+    def expected(self, version="257.13-1~deb13u1", mounts=None, host=True, wsl=False, comm="systemd\n", booted=True):
+        from arx import sdbus
+        real = open
+
+        def fake(path, *a, **k):
+            return io.StringIO(comm) if path == "/proc/1/comm" else real(path, *a, **k)
+        with mock.patch.object(cgroupfs, "cgroup2_mounts", lambda p: {"/sys/fs/cgroup": False} if mounts is None else mounts), \
+                mock.patch.object(cgroupfs, "cgroup2_supported", lambda: self.KERNEL), \
+                mock.patch.object(selfprotect, "_host_pid1", lambda: host), \
+                mock.patch.object(selfprotect, "_wsl", lambda: wsl), \
+                mock.patch.object(selfprotect, "_pid1_as_booted", lambda: booted), \
+                mock.patch.object(sdbus, "manager_property", lambda name: version), \
+                mock.patch("arx.modules.execcaps.systemd_version", lambda: 249), \
+                mock.patch("builtins.open", fake):
+            return selfprotect._cg2_expected()
+
+    def test_on_the_host(self):
+        two = ["nsdelegate", "memory_recursiveprot"]
+        self.assertEqual(self.expected(), two)
+        self.assertEqual(self.expected(version="252-55.el9_7"), two)
+        self.assertEqual(self.expected(version=None), two, "sin respuesta de systemd, la versión instalada")
+        self.assertEqual(self.expected(version="259.1-1"), [*two, "memory_hugetlb_accounting"])
+        # montó otro systemd (el del initrd, o el de antes de actualizarlo en marcha): lo de la 259 no se exige
+        self.assertEqual(self.expected(version="259.1-1", booted=False), two)
+
+    def test_where_it_cannot_be_said(self):
+        for kw in ({"mounts": {"/sys/fs/cgroup/unified": False}}, {"mounts": {}}, {"host": False}, {"wsl": True},
+                   {"comm": "init\n"}):
+            self.assertEqual(self.expected(**kw), [], kw)
 
 
 class WhereTheGateRuns(unittest.TestCase):

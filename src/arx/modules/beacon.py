@@ -265,10 +265,11 @@ def _evict(minute: int) -> None:
     for k in _series:
         by.setdefault((k[0], egress.owner_uid(k[1]) if k[0] == "out" else k[1]), []).append(k)
     left = EVICT_BATCH
+    # lo que le queda a cada uno, si lo tiene: su parte de lo que habrá tras la tanda. Quien tiene menos no pierde nada; con
+    # uno solo ocupándolo casi todo, todo sale de él; y con muchos a partes iguales, entre todos dan la tanda entera
+    part = (KEYS_MAX - EVICT_BATCH) // max(2, len(by))
     for keys in sorted(by.values(), key=len, reverse=True):
-        # como mucho, hasta dejar a quien más tiene con su parte: con uno solo ocupándolo casi todo, todo sale de él
-        spare = max(1, len(keys) - KEYS_MAX // max(2, len(by)))
-        for k in sorted(keys, key=rank)[:min(left, spare)]:
+        for k in sorted(keys, key=rank)[:max(0, min(left, len(keys) - part))]:
             _series.pop(k, None)
             left -= 1
         if left <= 0:
@@ -771,9 +772,10 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
 def _offer_lasting(now, results, names, paths, skipped, own, shared, bare, eyes, cgroup_path, image_of) -> None:
     """A `lasting`, en qué horas habló cada quién con cada destino, de todas las series (también las de pocos latidos, que
     juntas pueden ser un destino que rota), sin lo que vigila un perfil ni lo propio de Arx."""
-    from arx.modules import egress, lasting
+    from arx.modules import egress, egressbook, lasting
     with _lock:
         series = {k: dict(s.get("h") or {}) for k, s in _series.items()}
+        minutes = {k: s["m"][:] for k, s in _series.items()}
     cands = []
     for key, by_hour in series.items():
         dst, port = key[-2], key[-1]
@@ -792,6 +794,7 @@ def _offer_lasting(now, results, names, paths, skipped, own, shared, bare, eyes,
         cands.append({
             "who": who, "label": label, "user": None if _boxed(key, who) else user, "uid": key[1] if key[0] == "out" else None,
             "dest": _dest_name(dst), "ip": dst, "port": port, "hours": by_hour, "open_h": 0.0,
+            "slots": {m * 60 // egressbook.SLOT_S for m in minutes[key]},
             "beaconing": rhythm.get("passed", 0) >= 2, "shared": key in results and shared(key),
             "literal": bare(key) if unit and key in results else (_resolved(dst) is False and not _boxed(key, who) and not unit),
             "learns": eyes.learns(paths[key]) if unit else eyes.learning or (_boxed(key, who) and egress.young(who, now)),

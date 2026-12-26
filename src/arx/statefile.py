@@ -162,6 +162,7 @@ _ENTRIES = (
     StateFile("canary-ops.json", "canaryops"),
     StateFile("canary.keys", "canaryecho", shape="bin"),
     StateFile("canary_echo.json", "canaryecho"),
+    StateFile("cg2-options-boot.json", "selfprotect"),
     StateFile("cfg-writers.json", "sensors", run_overlay=True),
     StateFile("confirm.json", "confirm"),
     StateFile("confirm_told.json", "confirm"),
@@ -200,6 +201,19 @@ _ENTRIES = (
     StateFile("guard_mode.json", "guard", run_overlay=True),
     StateFile("hardening.json", "hardening", lock="hardening"),
     StateFile("human_cleared.json", "response"),
+    # 0.1.3 (F2): the per-account action log, its closed days, its chain, its key, its collector and its small copies
+    StateFile("contained.json", "contain"),   # 0.1.3 (F3): the containments in force and how to undo each item
+    StateFile("reverted.json", "revert"),     # 0.1.3 (F4): what was reverted of each account and how to undo it
+    StateFile("revert-approvals.json", "revert", lock="revert-approvals"),   # 0.1.3 (F5): the second approvals
+    StateFile("arx-bindings.json", "contain"),   # 0.1.3 (F3, I5): the system accounts each Arx account was used from
+    StateFile("actions.jsonl", "actionlog", shape="jsonl"),
+    StateFile("actions-{}.jsonl", "actionlog", shape="jsonl"),
+    StateFile("actions-{}.orphan", "actionlog", shape="jsonl"),
+    StateFile("actions-chain.json", "actionlog"),
+    StateFile("actions.key", "actionlog", shape="bin"),
+    StateFile("actions-state.json", "actionlog"),
+    StateFile("actions-arx-writes.json", "actionlog", lock="actions-arx"),
+    StateFile("actions-vault", "actionlog", shape="dir"),
     StateFile("incidents-{}.jsonl", "logchain", shape="jsonl"),   # los tramos ya rotados del registro encadenado
     StateFile("incidents.jsonl", "response", shape="jsonl"),
     StateFile("integrity_bursts.json", "burst", run_overlay=True),
@@ -277,6 +291,7 @@ _ENTRIES = (
     StateFile("release-statements", "relsig", shape="dir"),
     StateFile("remote-origins.json", "remote"),
     StateFile("remote-queue.json", "remote"),
+    StateFile("report.json", "report"),
     StateFile("retro.json", "intrusion", lock="intrusion"),
     StateFile("review-applied.json", "review", lock="review"),
     StateFile("review.json", "review"),
@@ -303,6 +318,10 @@ _ENTRIES = (
     StateFile("trust.json", "trust", run_overlay=True, lock="trust"),
     StateFile("trusttime.json", "trusttime"),
     StateFile("upgrade-permit.json", "upgrade_permit"),
+    StateFile("users-explain.json", "users", lock="users-explain"),
+    StateFile("users-known.json", "users"),
+    StateFile("users-tx.json", "users", lock="users-tx"),
+    StateFile("work-windows.json", "workwin", lock="work-windows"),
     StateFile("vaccine-rules.json", "vaccines", lock="vaccine-rules"),
     StateFile("vaccines.json", "vaccines"),
     StateFile("valuable-budget.json", "vbudget"),

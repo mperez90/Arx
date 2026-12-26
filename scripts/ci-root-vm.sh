@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Pruebas como root en una VM con KVM y el LSM bpf activo, dentro del runner de la CI: el sistema de la imagen que se
 # pide, con el núcleo al día (el último de sus repositorios, tras reiniciar). Lo usan el trabajo «root» (la lista entera,
-# en Debian 13) y el flujo de núcleos (kernels.yml: cada programa que Arx carga en el núcleo, en cada imagen).
+# en Debian 13) y el flujo de núcleos (kernels.yml: cada programa que Arx carga en el núcleo y lo que le pregunta, en
+# cada imagen).
 #
 # Las imágenes son las cloud oficiales, fijadas por fecha y por su suma; lo que se actualiza viene de los repositorios
 # firmados de la distribución. Las pruebas corren como root desde una sesión ssh (con loginuid, como en un servidor), con
 # las cuentas de prueba creadas y la lista de saltos .github/skips/root.txt.
 #
 # Uso: scripts/ci-root-vm.sh <imagen> <directorio de trabajo> [argumentos de run_tests.py, p. ej. -k …]
-# Imágenes: debian-13, debian-sid (Debian 13 con el núcleo de sid), debian-12, ubuntu-26.04, ubuntu-22.04, fedora,
-# rocky-10
+# Imágenes: debian-13, debian-sid (Debian 13 con el núcleo de sid), debian-12, ubuntu-26.04, ubuntu-22.04,
+# ubuntu-22.04-hybrid (la misma, con el árbol de cgroups híbrido: cgroup2 en /sys/fs/cgroup/unified), fedora, rocky-10
 set -euo pipefail
 
 PORT=2222
@@ -28,7 +29,7 @@ case $image in
     URLS=("https://cloud.debian.org/images/cloud/bookworm/20261217-2695/$IMG")
     SUM=sha512:13fdbdd402156a8ba32e985c5fdf25288d6be4e0adb24a99ae3201335d0ccc960cdb484dcb9378ed7706cf56f3294bba74a4e81e2def278f3e7881abbd16d368
     ;;
-  ubuntu-22.04)
+  ubuntu-22.04 | ubuntu-22.04-hybrid)
     IMG=ubuntu-22.04-server-cloudimg-amd64.img
     URLS=("https://cloud-images.ubuntu.com/releases/jammy/release-20261213/$IMG")
     SUM=sha256:3b788f8261b332ecda073aae2d3eed458b54a824479c045a4902bc4861932143
@@ -157,6 +158,13 @@ EOF
   vm 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q -t sid linux-image-cloud-amd64 >/dev/null'
 fi
 
+if [ "$image" = ubuntu-22.04-hybrid ]; then
+  # shellcheck disable=SC2016  # la variable es de grub
+  printf 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX systemd.unified_cgroup_hierarchy=0"\n' |
+    vm 'sudo tee /etc/default/grub.d/98-arx-ci.cfg >/dev/null'
+  vm 'sudo update-grub >/dev/null 2>&1'
+fi
+
 # el LSM bpf, si no viene puesto, como lo dice arx doctor: la lista de ahora con él al final
 if ! vm 'tr , "\n" </sys/kernel/security/lsm | grep -qx bpf'; then
   lsm=$(vm 'cd arx/src && python3 -c "from arx.modules import bpflsm as b; print(b.recommended_lsm(b.lsm_list()))"')
@@ -181,12 +189,41 @@ vm 'test "$(ls /boot/vmlinuz-[0-9]* | sort -V | tail -1)" = "/boot/vmlinuz-$(una
 vm 'tr , "\n" </sys/kernel/security/lsm | grep -qx bpf'
 vm 'test -e /sys/kernel/btf/vmlinux'
 vm 'test "$(cat /proc/self/loginuid)" != 4294967295'
+if [ "$image" = ubuntu-22.04-hybrid ]; then
+  vm 'test "$(stat -f -c %T /sys/fs/cgroup /sys/fs/cgroup/unified | tr "\n" " ")" = "tmpfs cgroup2fs "'
+fi
 
+# setcap, y los sistemas de ficheros que se prueban
+case $image in
+  debian-* | ubuntu-*)
+    vm 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q libcap2-bin e2fsprogs xfsprogs btrfs-progs >/dev/null'
+    ;;
+  fedora | rocky-*)
+    vm 'sudo dnf -y -q install libcap e2fsprogs xfsprogs >/dev/null'
+    ;;
+esac
 if [ "$image" = debian-13 ]; then
-  vm 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nftables libcap2-bin runc util-linux openssh-client >/dev/null'
+  vm 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nftables runc util-linux openssh-client >/dev/null'
 fi
 vm 'sudo useradd -m arxlimk'
 vm 'sudo useradd -m arxcobk'
+# ARX_CI_CONTAINERS=1 (kernels.yml): lo que tenga la imagen para contenedores (docker, podman sin root, systemd-nspawn),
+# para ver que arrancan con los programas de Arx cargados
+if [ "${ARX_CI_CONTAINERS:-}" = 1 ]; then
+  step "contenedores"
+  case $image in
+    debian-* | ubuntu-*)
+      vm 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q docker.io podman uidmap dbus-user-session systemd-container >/dev/null'
+      ;;
+    fedora)
+      vm 'sudo dnf -y -q install podman systemd-container moby-engine >/dev/null && sudo systemctl enable --now docker'
+      ;;
+    rocky-*)
+      vm 'sudo dnf -y -q install podman systemd-container >/dev/null'
+      ;;
+  esac
+  vm 'grep -q "^arxlimk:" /etc/subuid || echo "arxlimk:200000:65536" | sudo tee -a /etc/subuid /etc/subgid >/dev/null'
+fi
 
 step "las pruebas"
 args=$(printf '%q ' "$@")

@@ -180,6 +180,19 @@ class Hears(Base):
             self.beat(a, b)
         self.assertEqual((self.k.threads, a.deaf, b.deaf), (1, False, False))
 
+    @mock.patch.object(cnsilence, "_tries", [0])
+    def test_a_try_of_one_is_not_a_birth_for_the_other(self):
+        e, seen, fork = self.ear(), [], self.k.fork
+        self.k.untold()
+        self.k.fork = lambda **kw: (fork(**kw), seen.append(cnsilence.births()))       # el otro lector mira en medio
+        self.beat(e)
+        self.beat(e)
+        self.assertEqual((seen, cnsilence.births(), cnsilence._tries), ([101], 101, [1]))
+        self.k.room = False
+        self.k.untold()
+        self.beat(e)
+        self.assertEqual((cnsilence.births(), cnsilence._tries), (102, [1]))           # sin sitio para el hilo no se cuenta
+
     def test_a_short_wait_is_not_a_beat(self):
         e = self.ear()
         self.k.untold()
@@ -509,8 +522,22 @@ class Readers(unittest.TestCase):
                 mock.patch.object(privwatch, "lost") as lost:
             privwatch._read_loop(sock, None, stop=lambda: next(turns))
         self.assertEqual([c.args[0] for c in feed.call_args_list], [b"uno", b"dos"])
-        self.assertEqual((ear.heard.call_count, ear.quiet.call_count, lost.call_count), (3, 1, 1))
-        sock.settimeout.assert_called_with(cnsilence.BEAT_S)
+        self.assertEqual((ear.heard.call_count, ear.quiet.call_count), (3, 1))
+        self.assertEqual(lost.call_args_list, [mock.call(None), mock.call(None, again=True)])    # y otra con la cola vacía
+        self.assertEqual(sock.settimeout.call_args_list, [mock.call(cnsilence.BEAT_S), mock.call(0.0)])
+        new.settimeout.assert_called_once_with(cnsilence.BEAT_S)
+
+    def test_a_new_connection_waits_like_the_one_before(self):
+        sock, new = mock.Mock(), mock.Mock()
+        sock.recv.side_effect = [b"uno", TimeoutError()]
+        new.recv.side_effect = [b"dos"]
+        turns = iter([False] * 3 + [True])
+        with mock.patch.object(cnsilence, "Ear", return_value=mock.Mock(quiet=lambda s: new)), \
+                mock.patch.object(privwatch, "feed") as feed:
+            privwatch._read_loop(sock, None, stop=lambda: next(turns))
+        self.assertEqual([c.args[0] for c in feed.call_args_list], [b"uno", b"dos"])
+        for s in (sock, new):
+            s.settimeout.assert_called_once_with(cnsilence.BEAT_S)
 
     def test_the_credentials_reader_replaces_a_connection_that_fails(self):
         sock, new = mock.Mock(), mock.Mock()

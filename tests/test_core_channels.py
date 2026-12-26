@@ -14,12 +14,13 @@ import unittest  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
-from _core_fixture import _isolate, _vaccine_tool, pathlib_path, setUpModule, tearDownModule  # noqa: E402,F401
+from _core_fixture import _isolate, _no_installed_gate, _vaccine_tool, pathlib_path, setUpModule, tearDownModule  # noqa: E402,F401
 
 
 class NotifyTests(unittest.TestCase):
     def setUp(self):
         _isolate(self)
+        _no_installed_gate(self)
         from arx import config, notify
         self.config, self.notify = config, notify
         config.save_secrets({"telegram_bot_token": "123456:BOTSECRETxyz", "openai": "sk-SECRET1234567890"})
@@ -474,6 +475,7 @@ class TelegramTests(unittest.TestCase):
 
     def setUp(self):
         _isolate(self)
+        _no_installed_gate(self)
         from arx import config, totp
         from arx.modules import response, telegram
         self.c, self.tp, self.r, self.t = config, totp, response, telegram

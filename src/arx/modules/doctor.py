@@ -134,7 +134,21 @@ def check_version(c: dict) -> dict:
     if (major, minor) < (3, 10):
         return _check("version", WARN, detail + tr(" · Python older than 3.10 is not supported"),
                       tr("install Python 3.10 or newer"))
+    pkg = check_package(c)
+    if pkg["status"] != OK:   # corte 1: el paquete a medio instalar, con la orden exacta
+        return _check("version", FAIL, detail + " · " + pkg["detail"], pkg["fix"])
     return _check("version", OK, detail)
+
+
+def check_package(c: dict) -> dict:
+    """Corte 1: una transacción del paquete de Arx muerta a mitad deja a dpkg con el paquete a medio instalar, y el gestor
+    de paquetes no instala nada más hasta que se vuelve a instalar: la orden exacta."""
+    from arx.modules import selfprotect
+    if selfprotect.package_half_installed():
+        return _check("package", FAIL, tr("the package of Arx is half installed after a package transaction died: the "
+                                          "package manager installs nothing else until it is installed again"),
+                      selfprotect.repair_command())
+    return _check("package", OK, tr("the package of Arx is whole"))
 
 
 def _restart_order() -> str:
@@ -640,6 +654,24 @@ def _live_verdict(cfg: dict) -> dict:
 
 
 # ── 10. alerts ───────────────────────────────────────────────────────────────
+def _chat_accounts_unbound() -> list[str]:
+    """The Arx accounts that act through Telegram and may contain, with no account of this server bound to them."""
+    try:
+        from arx import accounts
+        from arx.modules import contain
+        d = accounts.load()
+        bound = contain.bindings()
+        out = set()
+        for chan, name in (d.get("channels") or {}).items():
+            a = (d.get("accounts") or {}).get(name) or {}
+            if str(chan).startswith("telegram") and a.get("status") == "active" and \
+                    "decide" in accounts.perms_of(a) and not bound.get(name):
+                out.add(str(name))
+        return sorted(out)
+    except Exception:  # noqa: BLE001 - without the accounts, nothing to say (their own check says why)
+        return []
+
+
 def check_alerts(c: dict) -> dict:
     from arx import notify
     from arx.modules import selfprotect
@@ -673,6 +705,11 @@ def check_alerts(c: dict) -> dict:
         parts.append(tr("telegram: the bot API address is http://: the bot token and every alert travel unencrypted"))
         fixes.append(tr("give notify.telegram_api an https:// address in the Arx configuration, or remove it to use "
                         "api.telegram.org"))
+    if "telegram" in channels and (unbound := _chat_accounts_unbound()):   # 0.1.3: containing from the chat
+        status = WARN
+        parts.append(tr("telegram: Arx does not know which accounts of this server are {names}'s: containing from the "
+                        "chat would ask which ones are not yours", names=", ".join(unbound)))
+        fixes.append(tr("from a session of that person:  sudo arx account bind"))
     if "telegram" in channels and telegram.nobody_commands(c["cfg"]):   # T1-b
         status = WARN
         parts.append(tr("telegram: the alerts go to a group and nobody can give orders from it"))
@@ -1249,7 +1286,8 @@ def check_peer_identity(c: dict) -> dict:
                                                 tr("by the pidfd of the connection")),
                       tr("load it:  modprobe unix_diag  (with kernel.modules_disabled=1, at the next boot: Arx leaves it "
                          "in modules-load.d)"))
-    note = tr(" (read-only: kernel.yama.ptrace_scope=3)") if how == "read-only" else ""
+    note = tr(" (read-only: kernel.yama.ptrace_scope=3)") if how == "read-only" else \
+        tr(" (read-only: the gate's unit may not use unshare ({why}))", why=st["peer_no_table"]) if st.get("peer_no_table") else ""
     return _check("peer_identity", OK, tr("who is at the other end of each connection of the gate is checked") + note)
 
 
@@ -1350,6 +1388,29 @@ def check_kshield(c: dict) -> dict:
                       tr("what did not load leaves that limit open on this server; send this report "
                          "(arx doctor --json) and look at: sudo arx protect modules status"))
     return _check("kshield", level, count, fix)
+
+
+def check_privileged(c: dict) -> dict:
+    """0.1.2: los programas que dan poderes se comparan antes de que corran (gate en «prevent»). Avisa si alguno sigue con
+    otro contenido, o si el servidor no da para compararlos a tiempo y se repite."""
+    from arx.modules import gate
+    st = config.read_json(gate._state_path(), {}) or {}
+    content = st.get("content") or {}
+    if content.get("stuck"):
+        return _check("privileged", WARN, tr("nobody can run {paths} until its content is the checked one again",
+                                             paths=", ".join(map(str, content["stuck"][:5]))),
+                      tr("end the processes that have it loaded or reboot, and reinstall its package if it still does not "
+                         "match"))
+    if int(content.get("load_episodes") or 0) >= 2:
+        by = ", ".join(f"{gate._account_name(a)} ({n})" for a, n in content.get("load_accounts") or [])
+        return _check("privileged", WARN, tr("{n} runs of programs that give root or part of it went ahead before Arx "
+                                             "compared them, {times} times in a day, because the server was too busy: "
+                                             "{accounts}", n=content.get("load_recent"), times=content["load_episodes"],
+                                             accounts=by),
+                      tr("look at what is using the disk or the processor; Arx compares them just the same while they run"))
+    if st.get("mode") != "prevent" or not content:
+        return _check("privileged", OK, tr("programs that give root are compared on every run"))
+    return _check("privileged", OK, tr("programs that give root are compared before they run"))
 
 
 def check_kernel_switches(c: dict) -> dict:
@@ -1594,9 +1655,9 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("switches", check_kernel_switches), ("kshield", check_kshield), ("valuable", check_valuable),
-          ("own_sockets", check_own_sockets),
-          ("dns_boot", check_dns_boot), ("samba", check_samba), ("yara", check_yara))
+           ("tpm", check_tpm), ("switches", check_kernel_switches), ("kshield", check_kshield),
+           ("privileged", check_privileged), ("valuable", check_valuable), ("own_sockets", check_own_sockets),
+           ("dns_boot", check_dns_boot), ("samba", check_samba), ("yara", check_yara))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

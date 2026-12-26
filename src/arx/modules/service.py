@@ -35,6 +35,10 @@ REVIVE_UNIT_PATH = "/etc/systemd/system/arx-revive.service"
 # que murió a medias salen de secrets.json en una unidad de un solo uso que arranca él, con solo esa orden
 SCRUB_UNIT_PATH = "/etc/systemd/system/arx-codes-scrub.service"
 SCRUB_UNIT = "arx-codes-scrub.service"
+# corte 2: quien mira si una transacción del paquete de Arx murió con todo parado. Su temporizador no cuelga de ninguna
+# unidad que la transacción pare, y systemd solo la lanza si queda una marca de la transacción (sin proceso)
+TXWATCH_UNIT_PATH = "/etc/systemd/system/arx-txwatch.service"
+TXWATCH_TIMER_PATH = "/etc/systemd/system/arx-txwatch.timer"
 REVIVE_TIMER_PATH = "/etc/systemd/system/arx-revive.timer"
 MAINTENANCE_SLICE_PATH = "/etc/systemd/system/arx-maintenance.slice"
 SLICE_PATH = "/etc/systemd/system/arx.slice"   # S1: el slice propio de Arx (el de mantenimiento cuelga de él)
@@ -396,6 +400,62 @@ TimeoutStartSec=60
 """
 
 
+def txwatch_unit_text(exec_start: str | None = None) -> str:
+    """Solo con una marca de una transacción del paquete de Arx (la parada planeada, la actualización en curso): si ya no
+    queda ningún gestor de paquetes que instale Arx ni nadie con la base, la transacción murió (también tras parar el
+    gate, el corte 2) y lo de Arx habilitado vuelve a arrancar (revive_tx)."""
+    return f"""[Unit]
+Description=Arx - start it again after a package transaction of Arx that died with Arx stopped
+DefaultDependencies=no
+After=sysinit.target local-fs.target
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathExists=|/run/arx/planned-stop
+ConditionPathExists=|/run/arx/package-upgrade-active
+
+[Service]
+Type=oneshot
+LogLevelMax=notice
+SyslogLevel=warning
+ExecStart={exec_start or _default_exec()} service revive-tx
+"""
+
+
+def txwatch_timer_text() -> str:
+    return """[Unit]
+Description=Arx - every minute, whether a package transaction of Arx died with Arx stopped
+DefaultDependencies=no
+After=sysinit.target time-set.target
+Before=timers.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def revive_tx() -> int:
+    """`arx service revive-tx` (arx-txwatch.service): las marcas de una transacción muerta (dead_package_marks, que las
+    quita): lo de Arx habilitado (el gate, el guardián, el vigía del DNS) vuelve a arrancar, esté «failed» o «inactive»."""
+    if not dead_package_marks():
+        return 0
+    systemctl_ = runcmd.tool("systemctl") or "/usr/bin/systemctl"
+    from arx.modules import dnsearly
+    for unit in ("arx-gate.service", "arx.service", *((dnsearly.UNIT,) if dnsearly.present() else ())):
+        if runcmd.run([systemctl_, "is-enabled", "-q", unit], timeout=10).returncode != 0:
+            continue
+        runcmd.run([systemctl_, "reset-failed", unit], timeout=10)
+        runcmd.run([systemctl_, "start", "--no-block", unit], timeout=30)
+    print(tr("Arx: a package transaction of Arx died with Arx stopped; what is enabled starts again with the code on "
+             "the disk"), flush=True)
+    return 0
+
+
 def scrub_codes() -> int:
     """`arx service scrub-codes` (arx-codes-scrub.service): de secrets.json fuera lo que el gate dice tener (la misma
     huella). Sin gate que conteste, o mientras un permiso los tiene devueltos, nada."""
@@ -438,6 +498,8 @@ ExecStart=-{systemctl} reset-failed arx-gate.service
 ExecStart={systemctl} reset-failed arx.service
 ExecStart=-{systemctl} start arx-gate.service
 ExecStart={systemctl} start arx.service
+# The DNS watch, if it is enabled (a package transaction that stopped it and died does not bring it back).
+ExecStart=-{exec_start or _default_exec()} service revive-dns
 """
 
 
@@ -454,9 +516,39 @@ def revive_due(run=None) -> int:
     except (OSError, subprocess.TimeoutExpired):
         return 0
     try:
+        if dead_package_marks():
+            return 0
+        if dns_watch_left_down(run):
+            return 0
         return 0 if selfprotect.window_stop_due() else 1
     except Exception:  # noqa: BLE001 - sin poder leer la marca, como antes
         return 1
+
+
+def dead_package_marks() -> bool:
+    """Corte 2: las marcas de una transacción del paquete de Arx (la parada planeada, la de la actualización en curso)
+    sin ningún gestor de paquetes de verdad que instale Arx ni nadie con la base de dpkg o de rpm: la transacción murió
+    después de parar el gate, y nadie más vuelve a arrancar a Arx. Las marcas se quitan y arx-revive lo arranca, con el
+    código del disco."""
+    from arx.modules import selfprotect
+    marks = [m for m in (selfprotect.PLANNED_STOP, selfprotect.UPGRADE_ACTIVE) if os.path.exists(m)]
+    if not marks or selfprotect.arx_managers() or selfprotect.package_db_busy():
+        return False
+    for m in marks:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(m)
+    return True
+
+
+def dns_watch_left_down(run=None) -> bool:
+    """El vigía del DNS habilitado y parado (sin fallo: una transacción que lo paró y no lo devolvió). Uno parado a mano
+    con una cuenta deja la marca de su ventana (window_stop_due)."""
+    from arx.modules import dnsearly
+    systemctl = runcmd.tool("systemctl") or "/usr/bin/systemctl"
+    run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=10).returncode)
+    if not dnsearly.present():
+        return False
+    return run([systemctl, "is-enabled", "-q", dnsearly.UNIT]) == 0 and run([systemctl, "is-active", "-q", dnsearly.UNIT]) != 0
 
 
 def revive_timer_text() -> str:
@@ -551,7 +643,7 @@ def say_not_written(failed: list[tuple[str, OSError]]) -> None:
 def _task_units() -> frozenset[str]:
     """Las unidades de Arx que hacen una tarea y terminan (las de siempre se comprueban en selfprotect)."""
     return frozenset(os.path.basename(p) for p in (EARLY_UNIT_PATH, DOWN_UNIT_PATH, REVIVE_UNIT_PATH, AUTO_SERVICE_PATH,
-                                                   SCRUB_UNIT_PATH))
+                                                   SCRUB_UNIT_PATH, TXWATCH_UNIT_PATH))
 
 
 _unit_runs: dict = {}      # (unidad, pid, comienzo) → True: ya lo dijo systemd
@@ -825,7 +917,8 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     exe = exec_start or _default_exec()
     _done, failed = place_units({**_slice_texts(), UNIT_PATH: text, EARLY_UNIT_PATH: early_unit_text(exe), DOWN_UNIT_PATH: down_unit_text(exe),
                                  REVIVE_UNIT_PATH: revive_unit_text(exe), REVIVE_TIMER_PATH: revive_timer_text(),
-                                 SCRUB_UNIT_PATH: scrub_unit_text(exe)})
+                                 SCRUB_UNIT_PATH: scrub_unit_text(exe), TXWATCH_UNIT_PATH: txwatch_unit_text(exe),
+                                 TXWATCH_TIMER_PATH: txwatch_timer_text()})
     # Ya en marcha, `enable --now` no hace nada: seguiría con el modo anterior hasta un reinicio a mano (HZ#11).
     was_active = systemctl("is-active", "--quiet", "arx", check=False).returncode == 0
     if failed:   # nada se rearranca a medias: lo que esté en marcha sigue con lo que tenía
@@ -836,6 +929,7 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     systemctl("daemon-reload", check=False)
     systemctl("enable", "arx-firewall", check=False)
     systemctl("enable", "--now", "arx-revive.timer", check=False)
+    systemctl("enable", "--now", "arx-txwatch.timer", check=False)
     # 0.1.2: las respuestas DNS desde el arranque, en su proceso propio (antes que la red y que el guardián)
     _install_dnsearly(exe)
     # W5/W8: el proceso de permisos (identidad de quien abre shadow/sudoers/llaves; bloqueo previo si lo activas).
@@ -1033,7 +1127,8 @@ def _unit_texts(exec_start: str, enforce: bool) -> dict[str, str]:
     from arx.modules import dnsearly, gate
     return {UNIT_PATH: unit_text(exec_start, enforce), EARLY_UNIT_PATH: early_unit_text(exec_start),
             DOWN_UNIT_PATH: down_unit_text(exec_start), REVIVE_UNIT_PATH: revive_unit_text(exec_start),
-            SCRUB_UNIT_PATH: scrub_unit_text(exec_start),
+            SCRUB_UNIT_PATH: scrub_unit_text(exec_start), TXWATCH_UNIT_PATH: txwatch_unit_text(exec_start),
+            TXWATCH_TIMER_PATH: txwatch_timer_text(),
             REVIVE_TIMER_PATH: revive_timer_text(), gate.UNIT_PATH: gate.unit_text(exec_start),
             dnsearly.UNIT_PATH: dnsearly.unit_text(exec_start)}
 
@@ -1265,7 +1360,7 @@ def clear_upgrade_mark(env=None) -> bool:
 
 def _units() -> tuple:
     return (UNIT_PATH, EARLY_UNIT_PATH, DOWN_UNIT_PATH, REVIVE_UNIT_PATH, REVIVE_TIMER_PATH, SCRUB_UNIT_PATH,
-            MAINTENANCE_SLICE_PATH, SLICE_PATH)
+            TXWATCH_UNIT_PATH, TXWATCH_TIMER_PATH, MAINTENANCE_SLICE_PATH, SLICE_PATH)
 DNSEARLY_UNIT_PATH = "/etc/systemd/system/arx-dnsearly.service"   # = dnsearly.UNIT_PATH (sellada aparte, como el gate)
 DROPIN_DIRS = tuple(f"{p}.d" for p in (*_units(), DNSEARLY_UNIT_PATH))
 
@@ -1961,7 +2056,8 @@ def uninstall() -> int:
     except OSError:
         pass
     # 0.1.2: el vigía del DNS se va con el guardián, mientras el gate (que dice si la ventana está abierta) sigue
-    systemctl("disable", "--now", "arx-revive.timer", "arx", "arx-firewall", "arx-dnsearly", check=False)
+    systemctl("disable", "--now", "arx-revive.timer", "arx-txwatch.timer", "arx", "arx-firewall", "arx-dnsearly",
+              check=False)
     # 0.1.2: el código de `systemctl` no dice si se fue (sale con 0 aunque el proceso negara la parada y siga): sin el
     # guardián de verdad parado, no se quita nada más y la autoprotección vuelve a quedar como estaba
     alive = [u for u in ("arx.service", "arx-dnsearly.service") if not selfprotect.unit_gone(u)]
@@ -1970,7 +2066,7 @@ def uninstall() -> int:
             os.unlink(PLANNED_STOP)
         except OSError:
             pass
-        for unit in ("arx-revive.timer", "arx", "arx-firewall", "arx-dnsearly"):   # cada una: una que falte no frena
+        for unit in ("arx-revive.timer", "arx-txwatch.timer", "arx", "arx-firewall", "arx-dnsearly"):   # cada una
             systemctl("enable", unit, check=False, capture_output=True)                 # a las demás
             if unit != "arx":
                 systemctl("start", unit, check=False, capture_output=True)
@@ -2081,6 +2177,7 @@ def uninstall() -> int:
 
 
 UNIT_PATTERNS = ("arx.service", "arx-firewall.service", "arx-down.service", "arx-revive.service", "arx-revive.timer",
+                 "arx-txwatch.service", "arx-txwatch.timer", "arx-codes-scrub.service",
                  "arx-dnsearly.service", "arxhold.service", "arx-maint-*.scope", "arxconfine-*.scope")
 ARX_SLICES = ("arx-maintenance.slice", "arxconfine.slice", "arx.slice")   # de dentro afuera
 CGROUP_FS = "/sys/fs/cgroup"
@@ -2152,6 +2249,11 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
         return revive_due()
     if action == "scrub-codes":
         return scrub_codes()
+    if action == "revive-tx":
+        return revive_tx()
+    if action == "revive-dns":
+        return 0 if not dns_watch_left_down() else runcmd.run([runcmd.tool("systemctl") or "/usr/bin/systemctl", "start",
+                                                                "arx-dnsearly.service"], timeout=60).returncode
     if action == "shutdown-check":
         shutdown_stop_check()
         return 0

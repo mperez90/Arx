@@ -23,6 +23,7 @@ Los secretos (tokens, claves) nunca pasan por aquí.
 from __future__ import annotations
 
 import argparse
+import copy
 import ipaddress
 import json
 
@@ -201,6 +202,20 @@ def _schema() -> dict[str, dict]:
         "remote.breakglass_delay_min": {"type": "int", "min": 5, "max": 240, "default": 15,
                                         "doc": tr("minutes a sensitive change requested from outside waits, so you can cancel it")},
         # 0.1.2 (03-H11): la evidencia no llena el disco
+        # 0.1.3 (F2): the per-account action log
+        "actions.enabled": {"type": "bool", "default": True, "harden": [True],
+                            "doc": tr("record what each account does on the server (arx users actions)")},
+        "actions.retention_days": {"type": "int", "min": 7, "max": 3650,
+                                   "default": _d("actionlog", "RETENTION_DAYS", 90),
+                                   "doc": tr("days the account action log keeps; Arx reminds you every 8 days and "
+                                             "asks before deleting")},
+        "actions.max_mb": {"type": "int", "min": 16, "max": 65536, "default": _d("actionlog", "MAX_MB", 256),
+                           "doc": tr("size cap of the account action log (MiB): past it, the low-value lines go "
+                                     "first, then what reached its retention")},
+        # 0.1.3 (F4): reverting what an account did
+        "revert.double_approval": {"type": "bool", "default": False, "harden": [True],
+                                   "doc": tr("removing a package or creating an account again, when reverting what an "
+                                             "account did, needs a second Arx account to approve it")},
         "vault.quota_mb": {"type": "int", "min": 64, "max": 1 << 20, "default": _d("response", "VAULT_QUOTA_MB", 2048),
                            "doc": tr("space Arx's vault may use for evidence, in MB (the backups of watched files "
                                      "do not count)")},
@@ -397,9 +412,20 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
             # verificación O-N2: activarlo con cuentas críticas sin llave las dejaba fuera de lo crítico
             return False, tr("accounts.require_key cannot be turned on while {names} have no key: each of them first:  "
                              "sudo arx account key add", names=", ".join(names))
+    if key == "actions.max_mb" and isinstance(new, int):
+        # 0.1.3 (F2 review): lowering the cap below what the log takes would take lines out at once, with no choice:
+        # what goes is chosen apart (arx users expired), never by a setting
+        from arx.modules import actionlog
+        used = actionlog.used_bytes()
+        if (new << 20) < used:
+            return False, tr("actions.max_mb {n} is less than what the account action log takes now ({mb} MiB): it "
+                             "would take lines out at once. First choose what goes with  arx users expired  (what "
+                             "reached its retention), or set at least {least}", n=new, mb=round(used / (1 << 20), 1),
+                             least=-(-used // (1 << 20)))
     if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg, key, new)))():
         return False, tr("nothing was changed")
-    cfg = config.load_config_disk()   # tras la palabra: otro pudo cambiarla mientras tanto
+    before = config.load_config_disk()   # tras la palabra: otro pudo cambiarla mientras tanto
+    cfg = copy.deepcopy(before)
     if raw is None:
         _unset(cfg, key)
     else:
@@ -410,7 +436,13 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
         config.save_config(cfg)
     except config.LockTimeout as e:
         return False, str(e)
-    if (accounts.last_announced("config") or {}).get("why") == "stale":
+    said = accounts.last_announced("config")
+    if said is not None and not said.get("ok") and said.get("why") != "stale" and not _only_others_held(said, before, cfg):
+        # the gate did not take this change: it goes back as it was, and it is said (never a ✓ of what is not in force)
+        with accounts.unannounced():
+            config.save_config(before)
+        return False, tr("Arx's gate did not take the change ({why}): nothing was changed", why=said.get("why") or "?")
+    if (said or {}).get("why") == "stale":
         # Y1: el gate no lo tomó porque el disco ya no lo tiene (otro lo volvió a cambiar justo después)
         return False, tr("config.json changed again right after it was written and {key} is no longer there: nothing "
                          "was changed. Run it again", key=key)

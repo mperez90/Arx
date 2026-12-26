@@ -29,7 +29,7 @@ import secrets
 import stat
 import time
 
-from arx import __version__, config, runcmd
+from arx import __version__, config, obstime, runcmd
 from arx.i18n import tr
 from arx.modules import treeops
 from arx.modules import fusefence
@@ -87,18 +87,36 @@ def _key() -> bytes:
 
 
 def _mac(p: dict) -> str:
-    body = json.dumps({k: p.get(k) for k in ("what", "to", "until", "by")}, sort_keys=True).encode()
+    # C2-2: con su plazo en los relojes que no mueve la pared, también firmado (si no, se alargaría a mano)
+    keys = ("what", "to", "until", "by", *(("plazo",) if "plazo" in p else ()))
+    body = json.dumps({k: p.get(k) for k in keys}, sort_keys=True).encode()
     return hmac.new(_key(), body, hashlib.sha256).hexdigest()
 
 
 def _file_permit(now: float) -> dict | None:
+    """El permiso del fichero, si sigue: solo con su plazo en los relojes que no mueve la pared («plazo», en la MAC).
+    Uno sin él (de una versión anterior) o ya acabado no vale, y el fichero se quita."""
     try:   # revisión rc14 (pista D, B5): un fichero dañado no puede hacer fallar la comprobación
         p = config.read_json(_path(), {}) or {}
-        if not isinstance(p, dict) or not p.get("mac") or float(p.get("until") or 0) <= now:
+        if not isinstance(p, dict) or not p:
+            return None
+        if not obstime.alive_marked(p, ttl_max=TTL_S, now=now):
+            _drop_file()
+            return None
+        if not p.get("mac"):
             return None
         return p if hmac.compare_digest(str(p["mac"]), _mac(p)) else None
     except (TypeError, ValueError, OSError):
         return None
+
+
+def _drop_file() -> None:
+    """Un permiso que ya no vale, fuera del estado (sin él, ni otra versión ni otra hora lo vuelven a leer)."""
+    try:
+        treeops.remove(_path())
+    except OSError as e:
+        from arx.modules import vitals
+        vitals.swallowed("upgrade_permit._drop_file", e)
 
 
 # ── conceder ─────────────────────────────────────────────────────────────────
@@ -144,7 +162,8 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
             extra += tr(" The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that "
                         "version.", n=n)
     else:
-        p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name}
+        p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name,
+             "plazo": obstime.stamp(TTL_S)}
         p["mac"] = _mac(p)
         config.write_json(_path(), p)
         if what == "downgrade" and selfprotect.totp_back_for(to):
@@ -190,9 +209,12 @@ def downgrade_lockouts(to: str | None) -> tuple[list[str], list[str]]:
     return [n for n in live if readable(d[n])], [n for n in live if not readable(d[n])]
 
 
-def downgrade_notice(to: str | None) -> str | None:
-    """Lo que se dice ANTES de firmar una bajada: quién no podrá entrar en esa versión, por su nombre, y su salida."""
+def downgrade_notice(to: str | None, signer: str | None = None) -> str | None:
+    """Lo que se dice ANTES de firmar una bajada: quién no podrá entrar en esa versión, por su nombre, y su salida. Con
+    `signer` (quien firma, ya dicho), él no va entre «los demás»."""
     words, none = downgrade_lockouts(to)
+    if signer:
+        words, none = [n for n in words if n != signer], [n for n in none if n != signer]
     if not words and not none:
         return None
     parts = [tr("In Arx {to} only the account that signs this gets its code back.", to=to)]
@@ -413,7 +435,7 @@ def _root_permit(to: str, now: float | None, background: bool) -> tuple[bool, st
 def issue_root_unsigned(to: str, now: float | None = None) -> tuple[bool, str]:
     """Sin cuentas: root permite instalar ESA versión no firmada (revisión M5)."""
     now = time.time() if now is None else now
-    p = {"what": "upgrade_unsigned", "to": to, "until": now + TTL_S, "by": "root"}
+    p = {"what": "upgrade_unsigned", "to": to, "until": now + TTL_S, "by": "root", "plazo": obstime.stamp(TTL_S)}
     p["mac"] = _mac(p)
     config.write_json(_path(), p)
     detail = tr("root allowed installing Arx {to}, which the maintainer did not sign, for 15 min", to=to)

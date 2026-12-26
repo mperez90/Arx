@@ -31,12 +31,16 @@ API = "https://api.telegram.org"
 POLL_S = 25
 MAX_FAILS = 5
 LOCKOUT_S = 900
-MAX_MUTE_H = 72
-HELP = (N_("Commands:\n/status · /findings · /pending · /report\n"
+MAX_MUTE_H = notify.MUTE_MAX_H
+HELP = (N_("Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n"
+           "/users · /user <account> · /explain <account> · /window [close <id>]\n"
+           "/revert <account>: what reverting what it did would do · /revert <account> <fingerprint> <code>: do it\n"
+           "/operator: your work windows · /operator close <id>\n"
            "/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\n"
            "With your 6-digit code:\n/authorize <id> <code>\n"
            "/unlock <account> <code>\n/accept <id> <code>\n"
            "/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n"
+           "/contain <account>: what containing it would do · /contain <account> <code>: do it\n"
            "What loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from "
            "somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked "
            "from the console\n"
@@ -47,7 +51,9 @@ HELP = (N_("Commands:\n/status · /findings · /pending · /report\n"
 _ALIASES = {"/ayuda": "/help", "/estado": "/status", "/hallazgos": "/findings", "/pendientes": "/pending",
             "/informe": "/report", "/callar": "/mute", "/autorizar": "/authorize", "/desbloquear": "/unlock",
             "/aceptar": "/accept", "/modo": "/mode", "/pausa": "/pause", "/pausar": "/pause", "/reanudar": "/resume",
-            "/confirmar": "/confirm"}
+            "/confirmar": "/confirm", "/contener": "/contain", "/acciones": "/actions",
+            "/usuarios": "/users", "/usuario": "/user", "/explicar": "/explain", "/ventana": "/window",
+            "/revertir": "/revert", "/operador": "/operator"}
 _MODES = {"observe": False, "protect": True, "observar": False, "proteger": True}
 
 
@@ -306,9 +312,12 @@ def _api(cfg: dict, method: str, payload: dict, post=_post, timeout: int = 15) -
     return post(f"{base}/bot{token}/{method}", payload, timeout=timeout)
 
 
-def _reply(cfg: dict, chat_id, text: str, post=_post) -> None:
+def _reply(cfg: dict, chat_id, text: str, post=_post, keyboard: dict | None = None) -> None:
+    from arx.ai import privacy
+    text = privacy.for_channel(text, cfg)   # 0.1.3: with ai.anonymize, no origin of a person leaves in clear
     _api(cfg, "sendMessage", {"chat_id": chat_id, "text": redact.cut(text, 3900),
-                              "disable_web_page_preview": True}, post)
+                              "disable_web_page_preview": True,
+                              **({"reply_markup": keyboard} if keyboard else {})}, post)
 
 
 # ── códigos ──────────────────────────────────────────────────────────────────
@@ -341,13 +350,13 @@ def _may(perm: str) -> str | None:
     return (tr("Not allowed: {why}.", why=why)) if why else None
 
 
-def _check_code(code: str, now: float | None = None, perm: str = "decide") -> str | None:
+def _check_code(code: str, now: float | None = None, perm: str = "decide", action: str = "") -> str | None:
     """None si el código vale; si no, por qué. Un código usado no sirve dos veces. Con cuentas (rc14), el código es
     el de la cuenta ligada al chat y esa cuenta necesita `perm`. El código va con la hora; las esperas, con el tiempo
     observado (arx.throttle)."""
     from arx import accounts
     if accounts.exist():
-        why, _name = accounts.channel_check(_chan(), perm, code, now)
+        why, _name = accounts.channel_check(_chan(), perm, code, now, **({"action": action} if action else {}))
         return (tr("Nothing was done: {why}.", why=why)) if why else None
     seen = obstime.reading() if now is None else now
     now = time.time() if now is None else now
@@ -473,13 +482,22 @@ def _m7_day() -> str:
     from arx.modules import logcursor   # 0.1.2 (04-M9): las 24 h desde el final, no el fichero entero
     since = datetime.now(timezone.utc) - timedelta(hours=24)
     groups = adopted_mat = adopted_pkg = 0
+    acc_new: dict = {}
+    acc_lvl: list = []
     for e in logcursor.recent(config.state_dir() / "incidents.jsonl", since=since.isoformat()):
         k = e.get("kind")
         groups += k == "incident_group"
         adopted_mat += k == "adopted_while_maturing"
         adopted_pkg += k == "package_update_adopted"
+        t = e.get("target") if isinstance(e.get("target"), dict) else {}
+        if e.get("finding_kind") in ("account_new", "account_new_powerful") and t.get("user"):
+            acc_new[str(t["user"])] = t.get("level")
+        elif e.get("finding_kind") == "account_level_changed" and t.get("user"):
+            acc_lvl.append((str(t["user"]), t.get("previous"), t.get("level")))
     out = [tr("Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.",
               groups=groups, mat=adopted_mat, pkg=adopted_pkg)]
+    if acc_new or acc_lvl:   # 0.1.3 (§9-5): las cuentas nuevas y los cambios de nivel, también los que no se empujaron
+        out.append(_accounts_day(acc_new, acc_lvl))
     base = baseline.load()
     if base:
         mt = baseline.maturity(base)
@@ -511,6 +529,22 @@ def _m7_day() -> str:
         out.append(tr("Deferred during quiet hours: {d}",
                       d=", ".join(f"{n} {s}" for s, n in deferred.items())))
     return "\n".join(out)
+
+
+def _accounts_day(new: dict, changed: list) -> str:
+    """Las cuentas del día en una línea: las nuevas y los cambios de nivel (con su nivel), hasta 6 de cada."""
+    from arx.modules import users
+
+    def lv(n):
+        return users.level_name(n) if isinstance(n, int) and n in users.LEVELS else "?"
+    parts = []
+    if new:
+        names = [f"{redact.cut(u, 32, show=True)} ({lv(n)})" for u, n in list(new.items())[:6]]
+        parts.append(tr("new: {names}", names=", ".join(names) + (" …" if len(new) > 6 else "")))
+    if changed:
+        moves = [f"{redact.cut(u, 32, show=True)} ({lv(a)} → {lv(b)})" for u, a, b in changed[:6]]
+        parts.append(tr("level changes: {moves}", moves=", ".join(moves) + (" …" if len(changed) > 6 else "")))
+    return tr("Accounts: {parts} (arx users)", parts=" · ".join(parts))
 
 
 def _arx_cpu_s():
@@ -595,6 +629,62 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         return _pendientes()
     if cmd == "/report":
         return _informe()
+    if cmd == "/revert":   # 0.1.3 (F5): the marked of the plan, confirmed by its fingerprint and the code
+        from arx.modules import revert
+        if args and args[0] in ("approve", "aprobar"):
+            if len(args) != 3:
+                return tr("Usage: /revert approve <id> <code>")
+            problem = _check_code(args[2], now, "decide")
+            if problem:
+                return problem
+            response.record({"kind": "telegram_command", "detail": f"/revert approve {redact.printable(args[1])}",
+                             "by": _by()})
+            return revert.chat_approve(args[1], _by(), cfg)[1]
+        if len(args) == 1 or (len(args) == 2 and args[1].isdigit() and len(args[1]) <= 3):
+            return revert.chat_plan(args[0], int(args[1]) if len(args) == 2 else 1, cfg)
+        if len(args) != 3:
+            return tr("Usage: /revert <account> [<fingerprint> <code>]")
+        problem = _check_code(args[2], now, "decide")
+        if problem:
+            return problem
+        response.record({"kind": "telegram_command", "detail": f"/revert {redact.printable(args[0])}", "by": _by()})
+        return revert.chat_apply(args[0], args[1], _by(), cfg)[1]
+    if cmd == "/users":   # 0.1.3 (F5): the accounts, by level, never a path or an address
+        from arx.modules import users
+        return users.chat_users()
+    if cmd in ("/user", "/explain"):
+        from arx.modules import users
+        if len(args) != 1:
+            return tr("Usage: {cmd} <account>", cmd=typed)
+        return users.chat_user(args[0]) if cmd == "/user" else users.chat_explain(args[0])
+    if cmd == "/operator":   # 0.1.3 (decision 7): one's own work windows; opening one is from its session
+        from arx import accounts
+        from arx.modules import selfprotect, workwin
+        me = accounts.channel_account(_chan())
+        if not args:
+            return workwin.chat_mine(me)
+        if args[0] not in ("close", "cerrar") or len(args) != 2:
+            return workwin.chat_mine(me)
+        if (no := _may("window")):
+            return no
+        mine = {w.get("id") for w in (selfprotect.ask_gate({"op": "work_list"}) or {}).get("windows") or []
+                if w.get("account") == me}
+        if args[1] not in mine:
+            return tr("That work window is not yours: whoever looks after security closes it with  /window close <id>")
+        r = selfprotect.ask_gate({"op": "work_close", "id": args[1], "by": _by()}) or {}
+        return tr("✓ Work window {id} closed. Its summary goes to whoever looks after security.", id=args[1]) \
+            if r.get("ok") else tr("That work window was already closed.")
+    if cmd == "/window":   # the work windows; closing one only hardens
+        from arx import accounts
+        from arx.modules import workwin
+        if not args:
+            return workwin.chat_windows()
+        if args[0] not in ("close", "cerrar") or len(args) != 2:
+            return tr("Usage: /window [close <id>]")
+        return workwin.chat_close(args[1], accounts.channel_account(_chan()), _by(), _may)[1]
+    if cmd == "/actions":   # 0.1.3 (F2): what an account did, by kind; the detail stays on the server
+        from arx.modules import actionlog
+        return actionlog.chat_text(args[0] if args else None)
     if cmd == "/mute":
         hours = args[0].rstrip("h") if args else ""
         if not (hours.isdigit() and 0 <= int(hours) <= MAX_MUTE_H):
@@ -634,6 +724,18 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         if problem:
             return problem
         return confirm.run(args[0], via="telegram", by=_by(), now=now)[1]
+    if cmd == "/contain":   # 0.1.3 (F3, decision 4): contain an account from the chat, always with the second factor
+        from arx.modules import contain
+        if len(args) == 1:
+            return contain.telegram(args[0], None, _by(), cfg)
+        not_mine = len(args) == 3 and args[2].lower() in ("notmine", "ajena", "noesmia")
+        if len(args) not in (2, 3) or (len(args) == 3 and not not_mine):
+            return tr("Usage: /contain <account> [<6-digit code> [notmine]]")
+        problem = _check_code(args[1], now, "decide")
+        if problem:
+            return problem
+        response.record({"kind": "telegram_command", "detail": f"/contain {redact.printable(args[0])}", "by": _by()})
+        return contain.telegram(args[0], args[1], _by(), cfg, not_mine=not_mine)
     if cmd not in ("/authorize", "/unlock", "/accept", "/mode", "/pause"):
         return tr("I don't know that command. ") + tr(HELP)
     if len(args) != 2:
@@ -695,7 +797,8 @@ def _awaiting(now: float | None = None) -> str | None:
     """El testigo de un botón que espera tu código (si aún está a tiempo)."""
     now = time.time() if now is None else now
     w = _load().get("await") or {}
-    if not isinstance(w, dict) or w.get("until", 0) < now or w.get("who") not in (None, _who_id()):
+    alive = isinstance(w, dict) and obstime.alive(w, ttl_max=AWAIT_CODE_S, now=now)   # C2-2: la pared no lo alarga
+    if not alive or w.get("who") not in (None, _who_id()):
         return None   # T1: el código lo manda quien tocó el botón, no otro del grupo
     return w.get("token")
 
@@ -704,7 +807,9 @@ def _set_awaiting(token: str | None, now: float | None = None) -> None:
     now = time.time() if now is None else now
     st = _load()
     if token:
-        st["await"] = {"token": token, "until": now + AWAIT_CODE_S, **({"who": w} if (w := _who_id()) else {})}
+        st["await"] = {"token": token, "at": now, "until": now + AWAIT_CODE_S,
+                       "plazo": obstime.stamp(AWAIT_CODE_S),
+                       **({"who": w} if (w := _who_id()) else {})}
     else:
         st.pop("await", None)
     _save(st)
@@ -713,7 +818,8 @@ def _set_awaiting(token: str | None, now: float | None = None) -> None:
 def _confirm_with_code(token: str, code: str, now: float | None = None) -> str:
     from arx.modules import actions
     entry = actions.peek(token, now)
-    problem = _check_code(code, now, actions.perm_for(entry) if entry else "decide")
+    what = actions.grant_action(entry) if entry else ""
+    problem = _check_code(code, now, actions.perm_for(entry) if entry else "decide", **({"action": what} if what else {}))
     if problem:
         return problem
     _set_awaiting(None, now)
@@ -757,7 +863,7 @@ def _on_button_as(cfg: dict, cq: dict, msg: dict, chat, post, now: float | None)
         pass
     data = str(cq.get("data") or "")
     token = data[2:] if data.startswith("a:") else ""
-    entry = actions.peek(token, now)
+    entry, under = actions.peek(token, now), None
     if entry is None:
         answer = tr("That button expired or was already used. Nothing was done.")
     elif (no := _may(actions.perm_for(entry))):
@@ -768,6 +874,7 @@ def _on_button_as(cfg: dict, cq: dict, msg: dict, chat, post, now: float | None)
     else:
         try:
             _ok, answer = actions.execute(token, by=_by(), now=now)
+            under = notify.keyboard(actions.after(entry), cfg) if _ok else None
         except Exception as e:  # noqa: BLE001 - un botón roto no para el canal
             answer = tr("Could not handle it ({name}).", name=type(e).__name__)
     if entry is not None and msg.get("message_id") is not None and not actions.needs_code(entry):
@@ -776,7 +883,7 @@ def _on_button_as(cfg: dict, cq: dict, msg: dict, chat, post, now: float | None)
                                                  "reply_markup": {"inline_keyboard": []}}, post)
         except Exception:  # noqa: BLE001
             pass
-    _reply(cfg, chat, answer, post)
+    _reply(cfg, chat, answer, post, under)
     return 1
 
 
@@ -870,6 +977,17 @@ def _token_mark() -> str:
     return hashlib.sha256(b"arx-bot:" + str(config.load_secrets().get("telegram_bot_token") or "").encode()).hexdigest()[:10]
 
 
+def _seen_at(wall: float) -> dict:
+    """Cuándo se vio algo: con la pared («last», para contarlo) y con el tiempo observado, que la pared no mueve."""
+    return {"last": wall, "seen": obstime.mark()}
+
+
+def _ago(m: dict, wall: float) -> float:
+    """Los segundos desde _seen_at(): los observados; sin marca de esta época, los de la pared."""
+    e = obstime.elapsed(m.get("seen"))
+    return wall - float(m.get("last") or 0) if e is None else e
+
+
 def note_poll(outcome: str, now: float | None = None, webhook: bool = False, wall: float | None = None) -> bool:
     """Cómo acabó una lectura («ok», «conflict» o «error»). True si con esta ya está claro que otro lee el bot."""
     wall = (time.time() if now is None else now) if wall is None else wall
@@ -878,14 +996,14 @@ def note_poll(outcome: str, now: float | None = None, webhook: bool = False, wal
     if r["token"] != mark:   # un token nuevo empieza de cero
         kept = _load().get("polls_cut")
         kept = kept.get("at") if isinstance(kept, dict) and kept.get("token") == mark else None
-        r.update(at=[], clean=[t for t in kept or [] if isinstance(t, (int, float))], webhook=False, started=now, ok=False,
+        r.update(at=[], clean=[m for m in kept or [] if isinstance(m, dict)], webhook=False, started=now, ok=False,
                  token=mark)
     if outcome != "conflict":
         r["ok"] = outcome == "ok"
         return False
     r["at"] = [t for t in r["at"] if now - t < CONFLICT_WINDOW_S] + [now]
     if r["ok"] and now - r["started"] > START_GRACE_S:   # la lectura anterior fue bien: no es la de Arx, a medias
-        r["clean"] = [t for t in r["clean"] if 0 <= wall - t < CONFLICT_WEEK_S][-CONFLICTS:] + [wall]
+        r["clean"] = [m for m in r["clean"] if 0 <= _ago(m, wall) < CONFLICT_WEEK_S][-CONFLICTS:] + [_seen_at(wall)]
         _save_quiet({**_load(), "polls_cut": {"token": mark, "at": r["clean"]}})
     r["webhook"] = r["webhook"] or webhook
     return webhook or len(r["at"]) >= CONFLICTS or len(r["clean"]) >= CONFLICTS
@@ -896,7 +1014,7 @@ def shared_token(now: float | None = None) -> dict | None:
     st = _load().get("read_by_other")
     now = time.time() if now is None else now
     return st if isinstance(st, dict) and st.get("token") == _token_mark() \
-        and now - float(st.get("last") or 0) < SHARED_KEEP_S else None
+        and _ago(st, now) < SHARED_KEEP_S else None
 
 
 def _note_shared(webhook: bool, now: float | None = None) -> None:
@@ -904,7 +1022,7 @@ def _note_shared(webhook: bool, now: float | None = None) -> None:
     old = st.get("read_by_other") if isinstance(st.get("read_by_other"), dict) else {}
     mark, now = _token_mark(), time.time() if now is None else now
     since = old.get("since") if old.get("token") == mark else now
-    st["read_by_other"] = {"token": mark, "since": since, "last": now,
+    st["read_by_other"] = {"token": mark, "since": since, **_seen_at(now),
                            "webhook": webhook or bool(old.get("webhook") and old.get("token") == mark)}
     _save(st)
 
@@ -919,7 +1037,7 @@ def findings(now: float | None = None) -> list[dict]:
     """Para el barrido: otro programa lee los mensajes del bot. Un aviso por día mientras siga."""
     now = time.time() if now is None else now
     st = shared_token(now)
-    if st is None or now - float(st.get("last") or 0) > CONFLICT_DAY_S:
+    if st is None or _ago(st, now) > CONFLICT_DAY_S:
         return []
     return [{"kind": "bot_token_shared", "sev": "high",
              "detail": tr("another program is reading the messages of Arx's Telegram bot: someone else has its token")

@@ -8,11 +8,14 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import argparse  # noqa: E402
 import ast  # noqa: E402
+import contextlib  # noqa: E402
 import glob  # noqa: E402
 import io  # noqa: E402
 import re  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -112,6 +115,28 @@ class TheOfficialSave(_Told):
         self.assertFalse(ok)
         self.assertIn("no tomó", why)
         self.assertEqual(config.load_config_disk().get("ip_response"), before.get("ip_response"))
+
+
+class TakingAnExportDestinationOut(_Told):
+    def test_its_pass_covers_the_whole_order(self):
+        """arx export rm: pide el pase con la orden entera, y el gate toma la lista sin ese destino."""
+        from arx.export import cli
+        self.assertTrue(self.login("mperez", KEY, perm="configure", action="export add siem"))
+        self.by_hand(export={"sinks": [{"name": "siem", "type": "syslog", "host": "10.0.0.9"}]})
+        self.assertEqual([s["name"] for s in config.load_config()["export"]["sinks"]], ["siem"])
+        accounts._forget_gate()
+        asked, real = [], accounts.authorize_creds
+
+        def creds(perm, action):
+            asked.append((perm, action))
+            with mock.patch.object(accounts, "authorize_creds", real):
+                return self.login("mperez", KEY, perm=perm, action=action, creds=True)
+        out = io.StringIO()
+        with mock.patch.object(accounts, "authorize_creds", creds), contextlib.redirect_stdout(out):
+            rc = cli._rm(argparse.Namespace(name="siem"))
+        self.assertEqual((rc, asked), (0, [("configure", "export rm siem")]), out.getvalue())
+        self.assertEqual(config.load_config()["export"]["sinks"], [])
+        self.assertEqual(config.load_config_disk()["export"]["sinks"], [])
 
 
 class TheTable(unittest.TestCase):
@@ -256,7 +281,8 @@ class AListWithAHandMadeItem(_Told):
 # ── la guardiana: cada acción de pase del código está en la tabla ─────────────────────────────────────────────────
 AUTH = {"authorize": 1, "authorize_creds": 1, "official_save": 1}
 # acciones que se arman en tiempo de ejecución, con lo fijo que tienen (como una f-string)
-DYNAMIC = {"modules/selfprotect.py:limits_cmd": "protect limits"}
+DYNAMIC = {"modules/selfprotect.py:limits_cmd": "protect limits",
+           "modules/workwin.py:run": "window open "}     # grant_action: «window open <huella de lo pedido>»
 
 
 def _slug(a: str) -> str:
@@ -292,65 +318,118 @@ def _static(node, fn):
     return None
 
 
-def _actions():
-    """{acción: [sitios]} de cada llamada a authorize, authorize_creds, official_save y sus envoltorios (por módulo: una
-    función que pasa su parámetro como acción, con su valor por omisión cuando una llamada no la da); y los sitios que
-    no se pueden leer."""
-    found, unread = {}, []
-    for path in sorted(glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True)):
-        rel = os.path.relpath(path, SRC)
+def _modules(root=SRC):
+    """{módulo («arx.modules.x»): (ruta relativa, árbol)} de todo el paquete."""
+    out = {}
+    for path in sorted(glob.glob(os.path.join(root, "**", "*.py"), recursive=True)):
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
+        parts = ["arx", *rel[:-3].split("/")]
         with open(path, encoding="utf-8") as f:
-            tree = ast.parse(f.read())
-        fns = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
-        wrappers = {}
-        for _ in range(3):
-            for fn in fns:
-                params = [a.arg for a in fn.args.args]
-                for n in ast.walk(fn):
-                    if not isinstance(n, ast.Call):
-                        continue
-                    name = n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", None)
-                    idx = AUTH.get(name) if name in AUTH and fn.name not in AUTH else \
-                        (wrappers[name][0] if name in wrappers and name != fn.name else None)
-                    arg = n.args[idx] if idx is not None and len(n.args) > idx else None
-                    if isinstance(arg, ast.Name) and arg.id in params and fn.name not in AUTH:
-                        i = params.index(arg.id)
-                        off = len(params) - len(fn.args.defaults)
-                        d = fn.args.defaults[i - off] if i >= off else None
-                        wrappers[fn.name] = (i, d.value if isinstance(d, ast.Constant) else None, arg.id)
-        for fn in fns:
-            if fn.name in AUTH:
-                continue
-            params = [a.arg for a in fn.args.args]
-            local_defs = {d.name for d in ast.walk(fn) if isinstance(d, ast.FunctionDef) and d is not fn}
-            for n in ast.walk(fn):
-                if not isinstance(n, ast.Call):
-                    continue
-                name = n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", None)
-                if name in AUTH and isinstance(n.func, ast.Name) and name in local_defs:
-                    continue                                   # una función local con ese nombre, no la de las cuentas
-                if name in AUTH:
-                    idx, default, kw = AUTH[name], None, "action"
-                elif name in wrappers and isinstance(n.func, ast.Name):
-                    idx, default, kw = wrappers[name]
-                else:
-                    continue
-                arg = n.args[idx] if len(n.args) > idx else next((k.value for k in n.keywords if k.arg == kw), None)
-                site = f"{rel}:{fn.name}"
-                if arg is None:
-                    vals = [default] if default else None
-                elif isinstance(arg, ast.Name) and arg.id in params and fn.name in wrappers:
-                    continue                                   # un envoltorio: cuentan sus llamadas
-                else:
-                    vals = _static(arg, fn)
-                if vals is None and site in DYNAMIC:
-                    vals = [_Prefix(DYNAMIC[site])]
-                if vals is None:
-                    unread.append(f"{site}: {ast.unparse(arg) if arg is not None else name + '()'}")
-                    continue
-                for v in vals:
-                    op = _slug(v)
-                    found.setdefault(_Prefix(op) if isinstance(v, _Prefix) else op, []).append(site)
+            out[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = (rel, ast.parse(f.read()))
+    return out
+
+
+def _imports(mod: str, rel: str, tree) -> dict:
+    """{nombre local: (módulo, nombre en él, o None si es el módulo)} de lo que importa, también dentro de una función."""
+    out = {}
+    package = mod.split(".") if rel.endswith("__init__.py") else mod.split(".")[:-1]
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom):
+            base = package[:len(package) - n.level + 1] if n.level else []
+            src = ".".join([*base, *([n.module] if n.module else [])])
+            for a in n.names:
+                out[a.asname or a.name] = (src, a.name)
+        elif isinstance(n, ast.Import):
+            for a in n.names:
+                if a.asname:
+                    out[a.asname] = (a.name, None)
+    return out
+
+
+def _params(fn) -> list[str]:
+    return [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)]
+
+
+def _default(fn, name: str):
+    params = _params(fn)
+    if name in params:
+        i = params.index(name) - (len(params) - len(fn.args.defaults))
+        d = fn.args.defaults[i] if i >= 0 else None
+    else:
+        d = next((d for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults) if a.arg == name), None)
+    return d.value if isinstance(d, ast.Constant) else None
+
+
+def _actions(root=SRC):
+    """{acción: [sitios]} de cada llamada a authorize, authorize_creds, official_save y sus envoltorios (una función que
+    pasa su parámetro como acción, con su valor por omisión cuando una llamada no la da), los del módulo y los que
+    importa de otro («from x import _word», con otro nombre o por su módulo: x._word); y los sitios que no se pueden
+    leer."""
+    mods = _modules(root)
+    imports = {m: _imports(m, rel, tree) for m, (rel, tree) in mods.items()}
+    fns = {m: [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+           for m, (_rel, tree) in mods.items()}
+    wrappers = {}      # (módulo, función): (posición de la acción o None, su valor por omisión, su nombre)
+
+    def wrapper(m, name, seen=()):
+        if (m, name) in wrappers:
+            return wrappers[m, name]
+        src, inner = imports.get(m, {}).get(name, (None, None))
+        return wrapper(src, inner, (*seen, (m, name))) if inner and (m, name) not in seen else None
+
+    def takes(m, fn, call):
+        """(posición, valor por omisión, nombre) de la acción en esa llamada; None si no pide un pase."""
+        f = call.func
+        name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
+        if name in AUTH:
+            local = isinstance(f, ast.Name) and any(isinstance(d, ast.FunctionDef) and d is not fn and d.name == name
+                                                    for d in ast.walk(fn))
+            return None if local else (AUTH[name], None, "action")   # una función local con ese nombre no es la de las cuentas
+        if isinstance(f, ast.Name):
+            return wrapper(m, name) if name != fn.name else None
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
+            src, inner = imports[m].get(f.value.id, (None, None))
+            return wrapper(f"{src}.{inner}" if inner else src, name) if src else None
+        return None
+
+    def given(call, idx, kw):
+        if idx is not None and len(call.args) > idx:
+            return call.args[idx]
+        return next((k.value for k in call.keywords if k.arg == kw), None)
+
+    calls = [(m, fn, n) for m in mods for fn in fns[m] if fn.name not in AUTH
+             for n in ast.walk(fn) if isinstance(n, ast.Call)]
+    before = None
+    while before != len(wrappers):             # hasta que no salga ninguno más (el envoltorio de un envoltorio)
+        before = len(wrappers)
+        for m, fn, n in calls:
+            took = takes(m, fn, n)
+            arg = given(n, took[0], took[2]) if took else None
+            if isinstance(arg, ast.Name) and arg.id in [*_params(fn), *(a.arg for a in fn.args.kwonlyargs)]:
+                i = _params(fn).index(arg.id) if arg.id in _params(fn) else None
+                wrappers[m, fn.name] = (i, _default(fn, arg.id), arg.id)
+    found, unread = {}, []
+    for m, fn, n in calls:
+        took = takes(m, fn, n)
+        if took is None:
+            continue
+        idx, default, kw = took
+        arg = given(n, idx, kw)
+        site = f"{mods[m][0]}:{fn.name}"
+        if arg is None:
+            vals = [default] if default else None
+        elif isinstance(arg, ast.Name) and (m, fn.name) in wrappers and arg.id == wrappers[m, fn.name][2]:
+            continue                                   # un envoltorio: cuentan sus llamadas
+        else:
+            vals = _static(arg, fn)
+        if vals is None and site in DYNAMIC:
+            vals = [_Prefix(DYNAMIC[site])]
+        if vals is None:
+            unread.append(f"{site}: {ast.unparse(arg) if arg is not None else ast.unparse(n.func) + '()'}")
+            continue
+        for v in vals:
+            op = _slug(v)
+            found.setdefault(_Prefix(op) if isinstance(v, _Prefix) else op, []).append(site)
     return found, unread
 
 
@@ -406,6 +485,17 @@ class EveryPassActionIsDeclared(unittest.TestCase):
         self.assertEqual(missing, {}, "declara cada suborden en selfprotect.OP_KEYS (sus claves exactas) o en "
                                       "NO_CONFIG_OPS")
 
+    def test_each_reputation_order_covers_what_it_writes(self):
+        rep = {"intel": {"abuseipdb": {"report": True, "off": True}}}
+        cs = {"crowdsec": {"lapi": "https://lapi.example", "ca": "/etc/ssl/lapi.pem"}}
+        for op, old, new in (("intel abuseipdb off", rep, {"intel": {"abuseipdb": {}}}),
+                             ("intel abuseipdb key", {"intel": {"abuseipdb": {"off": True}}}, {"intel": {"abuseipdb": {}}}),
+                             ("intel crowdsec", {}, cs), ("intel crowdsec off", cs, {})):
+            op = _slug(op)
+            self.assertTrue(selfprotect.config_suspicious(old, new), op)          # testigo: pide cuenta
+            self.assertEqual(selfprotect.config_outside_op(op, old, new), [], op)
+            self.assertEqual(selfprotect.config_outside_op(op, {}, {"witness": {"targets": ["x"]}}), ["witness.targets"], op)
+
     def test_no_entry_covers_the_suborders_of_another(self):
         """Sin entradas «madre»: ninguna entrada exacta es una orden con subórdenes en el parser."""
         inner = {op for op, kids in self.nodes.items() if kids and op and any(
@@ -425,6 +515,29 @@ class EveryPassActionIsDeclared(unittest.TestCase):
         for op in ("ai-level", "gate-allow", "witness-remove", "canaries-trust", "network-sync", "console-actions",
                    "export-add"):
             self.assertIn(op, self.found)
+
+    def test_and_the_ones_that_come_from_another_module(self):
+        """Un envoltorio importado (dentro de la función, con otro nombre o por su módulo) cuenta como los propios."""
+        files = {"__init__.py": "", "accounts.py": "def authorize(perm, action):\n    pass\n",
+                 "w.py": "from arx import accounts\n\n\ndef _word(cfg, action='sin-decir'):\n"
+                         "    return accounts.authorize('configure', action)\n",
+                 "uses.py": "def one():\n    from arx.w import _word\n    return _word({})\n\n\n"
+                            "def two():\n    from arx.w import _word as ask\n    return ask({}, action='dos cosas')\n\n\n"
+                            "def three():\n    from arx import w\n    return w._word({}, 'tres')\n\n\n"
+                            "def four(x):\n    from arx import w\n    return w._word({}, x())\n"}
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "arx")
+            os.mkdir(root)
+            for name, text in files.items():
+                with open(os.path.join(root, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            found, unread = _actions(root)
+        self.assertEqual({k: [s.split(":")[1] for s in v] for k, v in found.items()},
+                         {"sin-decir": ["one"], "dos-cosas": ["two"], "tres": ["three"]})
+        self.assertEqual([u.split(":")[1] for u in unread], ["four"])
+        for op, site in (("export-rm", "_rm"), ("sigma-rm", "_rm")):
+            self.assertTrue(any(k.startswith(op) and any(s.endswith(":" + site) for s in v)
+                                for k, v in self.found.items()), op)
 
     def test_whole_file_only_for_setup_and_adopt(self):
         self.assertEqual(selfprotect.WHOLE_CONFIG_OPS, ("setup", "protect-adopt"))

@@ -181,10 +181,17 @@ _MONGO_TOOLS = {"mongo", "mongosh", "mongodump", "mongorestore", "mongoexport", 
 _LDAP_TOOLS = {"ldapsearch", "ldapmodify", "ldapadd", "ldapdelete", "ldapwhoami", "ldappasswd", "ldapcompare",
                "ldapmodrdn", "ldapexop"}
 _LOGIN_TOOLS = {"docker", "podman", "buildah", "skopeo", "nerdctl", "helm", "oras", "crane"}
+# the password hash an account is given on the command line (useradd -p '$6$…'): it starts with «$», so it is not a
+# value to _value_ok, but it is the password all the same; only a bare shell variable ($HASH) is left as it is
+_PASSWD_TOOLS = {"useradd", "usermod", "groupadd", "groupmod"}
+_SHELL_VAR = re.compile(r"\$\{?[A-Za-z_]\w*\}?")
+_HASHISH = re.compile(r"\$[0-9a-z]{1,8}\$\S+|[./0-9A-Za-z]{13}|[!*]\S*")
+_VAULT_LOGIN_KEYS = {"password", "token", "secret_id", "passcode", "jwt", "role_id"}
 _ALL_TOOLS = _MYSQL_TOOLS | _MONGO_TOOLS | _LDAP_TOOLS | _LOGIN_TOOLS | {"sshpass", "curl", "wget", "redis-cli",
                                                                          "openssl", "htpasswd", "ssh-keygen", "zip",
                                                                          "unzip", "7z", "7za", "7zr", "lftp", "az",
-                                                                         "net", "vault", "heroku", "expect"}
+                                                                         "net", "vault", "heroku", "expect"} | \
+    _PASSWD_TOOLS
 # un programa nombrado como ARGUMENTO de otro no es la orden: `find /var/lib/mysql -perm -4000` (revisor de operación)
 _PATH_UTILS = {"find", "ls", "cd", "cat", "grep", "egrep", "rm", "cp", "mv", "chown", "chmod", "du", "stat", "tar",
                "rsync", "scp", "less", "more", "tail", "head", "vi", "vim", "nano", "test", "file", "which", "whereis",
@@ -404,6 +411,35 @@ def _segment(seg: str) -> str:
                 out[k + 1] = f"{user},{redacted()}"
         elif cmd == "az" and t in ("-p", "--password") and any(x[2] == "login" for x in toks[:k]):
             nxt(k)
+        elif cmd in _PASSWD_TOOLS and t in ("-p", "--password") and k + 1 < len(toks):
+            v = toks[k + 1][2]
+            if v.lstrip("\"'").startswith(("$(", "`")):
+                # a command that makes the hash (useradd -p "$(openssl passwd -1 KEY)"): all of it, to its end
+                j = next((i for i in range(k + 1, len(toks)) if ")" in toks[i][2] or (i > k + 1 and "`" in toks[i][2])),
+                         len(toks) - 1)
+                quote = v[:len(v) - len(v.lstrip("\"'"))]
+                opener = "$(" if v.lstrip("\"'").startswith("$(") else "`"
+                close = toks[j][2]
+                tail = close[close.rfind(")") if opener == "$(" and ")" in close else close.rfind("`"):]
+                out[k + 1] = quote + opener + redacted() + (tail if j > k + 1 else ")" if opener == "$(" else "`")
+                for i in range(k + 2, j + 1):
+                    out[i] = ""
+            elif not _SHELL_VAR.fullmatch(v.strip("\"'")):
+                out[k + 1] = _redact_value(v)
+        elif cmd in _PASSWD_TOOLS and t.startswith("--password="):
+            if t[len("--password="):] and not _SHELL_VAR.fullmatch(t[len("--password="):].strip("\"'")):
+                out[k] = "--password=" + _redact_value(t[len("--password="):])
+        elif cmd in _PASSWD_TOOLS and t.startswith("-p") and len(t) > 2 and not t.startswith("--"):
+            # stuck to the option, only what has the form of a hash (-perm, after a «useradd» named by find, is not)
+            if _HASHISH.fullmatch(t[2:].strip("\"'")) and not _SHELL_VAR.fullmatch(t[2:].strip("\"'")):
+                out[k] = "-p" + _redact_value(t[2:])
+        elif cmd == "vault" and any(x[2] == "login" for x in toks[:k]) and not t.startswith("-"):
+            # vault login TOKEN, or with a method: vault login -method=userpass username=… password=…
+            key, eq, val = t.partition("=")
+            if eq and key.lower() in _VAULT_LOGIN_KEYS and val and val != "-" and not val.startswith("@"):
+                out[k] = f"{key}={_redact_value(val)}"
+            elif not eq and t != "-" and not _SHELL_VAR.fullmatch(t.strip("\"'")) and len(t.strip("\"'")) >= 3:
+                out[k] = _redact_value(t)
         elif cmd == "vault" and "=" in t and any(x[2] in ("put", "write", "patch") for x in toks[:k]):
             key, _e, val = t.partition("=")
             if val and not val.startswith("@") and _value_ok(val, False):
@@ -609,7 +645,7 @@ def _assign_all(text: str) -> str:
 
 _TOOLS_HINT = ("mysql", "mariadb", "sshpass", "curl", "wget", "redis-cli", "docker", "podman", "buildah", "skopeo",
                "nerdctl", "helm", "oras", "crane", "mongo", "ldap", "openssl", "htpasswd", "ssh-keygen", "zip", "7z",
-               "lftp", "az ", "net ", "vault", "heroku", "expect")
+               "lftp", "az ", "net ", "vault", "heroku", "expect", "useradd", "usermod", "groupadd", "groupmod")
 
 
 # ── secretos sin forma conocida: contexto + entropía (0.1.2 · límites, L4-1) ──────────────────────────────────────────
@@ -1454,6 +1490,23 @@ def scrub_free(text):
     if isinstance(text, (list, tuple)):
         return [scrub_free(v) for v in text]
     return text
+
+
+_CHAT_ADDR = re.compile(r"(?<![\w.:])(?:\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,3}|:\d{1,5})?|[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}"
+                        r"(?:/\d{1,3})?)(?![\w:]|\.\w)")   # a full stop after it ends the sentence
+# a path has two parts at least (/etc/x, ~/x): «/contain» is a command of the chat, not a path
+_CHAT_PATH = re.compile(r"(?<![\w~/])(?:~/(?:[\w.@+-]+/)*[\w.@+-]+|/[\w.@+-]+(?:/[\w.@+-]+)+)/?")
+_CHAT_KEY = re.compile(r"\b(?:SHA256|MD5):[A-Za-z0-9+/=:]{8,}")
+
+
+def for_chat(text) -> str:
+    """0.1.3 (F5): what a chat may say about the server: no address, no path and no key fingerprint (a chat is not the
+    server; the detail stays there), and nothing that is not printable."""
+    t = printable(text)
+    t = _CHAT_KEY.sub(tr("‹key›"), t)
+    t = _CHAT_ADDR.sub(lambda m: tr("‹address›") if "." in m.group(0) or "::" in m.group(0)
+                       or m.group(0).count(":") >= 5 else m.group(0), t)   # 10:30:00 is a time
+    return _CHAT_PATH.sub(tr("‹path›"), t)
 
 
 def printable(text) -> str:

@@ -724,7 +724,9 @@ SOFT_CALLS = {
     # la tabla del cortafuegos: con qué puertos y con qué texto quedó entera; sin disco se compara como tras un arranque
     "modules/tablestate.py:pinned", "modules/tablestate.py:_remember",
     # las opciones de cgroup2 de este arranque (en /run); sin sitio, la base es la que ve el guardián al arrancar
-    "modules/selfprotect.py:_cg2_base",
+    "modules/selfprotect.py:_cg2_write",
+    # y en qué arranque se apuntaron; sin disco, lo dice su llave (_cg2_due)
+    "modules/selfprotect.py:_cg2_note",
     # los mínimos del núcleo que se repusieron, para contarlos; sin disco se reponen igual
     "modules/sysctls.py:keep", "modules/sysctls.py:_told",
     # 0.1.2 · lim-red (L2-8, L2-2): memorias de red guardadas para el reinicio; sin disco se pierden como antes
@@ -773,6 +775,12 @@ SOFT_CALLS = {
     "statefile.py:write", "statefile.py:_record",
     # 0.1.2 · lo ya visto en los directorios de Python; sin disco vale lo de memoria y, si se pierde, se vuelve a juzgar
     "modules/pymods.py:look",
+    # 0.1.3 (F2): el estado del colector del registro de acciones (cursores, la última vista de los ficheros, el índice
+    # por cuenta y lo recogido que aún no cupo en el registro): con el disco lleno sigue en memoria y se escribe al
+    # volver el sitio; perderlo en un corte con el disco lleno solo hace releer desde lo último guardado
+    "modules/actionlog.py:_save_state",
+    # 0.1.3 (F2): lo que escribió Arx, para no atribuírselo a nadie; sin disco sigue en memoria y nunca detiene el paso
+    "modules/actionlog.py:note_arx",
 }
 
 

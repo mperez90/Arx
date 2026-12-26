@@ -312,6 +312,26 @@ def _listen(sock: socket.socket) -> None:
                 volume.read_kernel()
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("netcover._listen.volume", _err)
+            try:   # 0.1.3: y lo de los contenedores con su propia red
+                from arx.modules import volume
+                volume.read_boxes(_nft_text)
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.boxes", _err)
+            try:   # 0.1.3: con quién se habla por UDP
+                from arx.modules import udpwatch
+                udpwatch.read_kernel()
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.udp", _err)
+            try:   # 0.1.3: los túneles del núcleo, y lo que manda cada uno
+                from arx.modules import tunnels
+                tunnels.scan()
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.tunnels", _err)
+            try:   # 0.1.3: quién tiene un socket que escribe sus propios paquetes
+                from arx.modules import rawsock
+                rawsock.scan()
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.rawsock", _err)
             # 0.1.2 · lim-red (L2-1): el latido dentro de las conexiones largas (tcp_info y QUIC). Aunque las reglas de
             # latidos no carguen: su muestreo (por sock_diag) dice también cuándo apareció cada conexión
             try:
@@ -472,6 +492,10 @@ def install() -> dict:
     from arx.modules import volume   # 0.1.2 · egreso: cuánto manda cada actor a cada destino (usa los sets de beacon)
     got["volume"] = _nft_text(volume.rules_text(_known(), cgroup_key=cg)) or \
         (cg and _nft_text(volume.rules_text(_known(), cgroup_key=False)))
+    got["boxes"] = _nft_text(volume.box_rules_text(_known()))   # 0.1.3: y lo que mandan los contenedores con su propia red
+    from arx.modules import udpwatch   # 0.1.3: el UDP que no es DNS, hora ni HTTP/3 (detrás de `boxes`, que pone sus interfaces)
+    got["udp"] = _nft_text(udpwatch.rules_text(_known(), cgroup_key=cg)) or \
+        (cg and _nft_text(udpwatch.rules_text(_known(), cgroup_key=False)))
     # 0.1.2 · lim-red (L2-5): el cliente SSH por el cable; sin `@ih` (núcleos antiguos), por desplazamiento TCP
     got["sshwire"] = _nft_text(sshwire_rules_text(_known())) or \
         _nft_text(sshwire_rules_text(_known(), ih=False))
@@ -836,7 +860,8 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     found = found + more
     _quiet(lambda: _learn(beacon.SET_KEY, learn), None)
     # 0.1.2 · egreso: un destino con el que se habla a todas horas, sin ritmo (lo que acaban de ofrecer los dos de antes)
-    from arx.modules import lasting
+    from arx.modules import lasting, udpwatch
+    _quiet(lambda: udpwatch.offer(eyes, cgroup_path, image_of, now), 0)
     if lasting._state["cands"]:
         more, learn = _quiet(lambda: lasting.judge(sets.get(lasting.SET_KEY) or (), sets.get(beacon.SET_KEY) or (),
                                                    eyes.since, now), ([], []))
@@ -859,6 +884,13 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     # 0.1.2 · egreso: el día entero de cada actor con cada destino
     from arx.modules import volume
     out += _quiet(lambda: volume.judge(sets.get(volume.SET_KEY) or (), cgroup_path, eyes, now, admins=admins_once()), [])
+    # 0.1.3: una interfaz que lleva el tráfico a otra máquina, o un extremo suyo que no estaba
+    from arx.modules import tunnels
+    out += _quiet(lambda: tunnels.findings(sets.get(tunnels.SET), learning), [])
+    from arx.modules import rawsock   # 0.1.3: un socket de paquete o crudo donde no lo había
+    out += _quiet(lambda: rawsock.findings(sets.get(rawsock.SET), learning, now), [])
+    from arx.modules import boxnet    # 0.1.3: y un contenedor que usa la dirección de otro, o demasiadas
+    out += _quiet(lambda: boxnet.findings(sets.get(boxnet.SET), learning, now), [])
     # 0.1.2 · egreso: quién abre más destinos de los que se anotan por cuenta
     from arx.modules import sensorcap
     out += _quiet(lambda: sensorcap.findings(learning or fresh_eyes, sets.get(sensorcap.SET_KEY) or (), now), [])

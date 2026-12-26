@@ -669,13 +669,12 @@ def _run() -> int:
             print(tr("   ⚠ The review could not finish ({e}). Repeat it with:  arx vulns review", e=type(e).__name__))
     elif vul_on and not vul_prev.get("enabled"):
         print(tr("\nThe first vulnerability check runs with the guard within the hour; or now:  arx vulns update"))
+    # 0.1.3 (F1): la primera revisión completa, en llano, al terminar (el informe lleva dentro el triaje del minuto cero:
+    # lo que encuentre nunca se aprende como normal)
+    from arx.modules import report
     if start_now:
-        from arx.modules import service, triage
-        print()
-        try:
-            triage.run_cli()
-        except Exception as e:  # noqa: BLE001 - la configuración ya está guardada: el triaje se repite con arx triage
-            print(tr("   ⚠ The check could not finish ({e}). Repeat it with:  arx triage", e=type(e).__name__))
+        from arx.modules import service
+        report.after_setup()
         print(tr("\n▸ Protection"))
         try:
             service.install()
@@ -686,6 +685,7 @@ def _run() -> int:
                  "shell, brute force) is contained already, while it learns what is normal here. See it:  arx status\n"))
         _first_key_left()
         return 0
+    report.after_setup()
     print(_next_step(can_start))
     _first_key_left()
     return 0

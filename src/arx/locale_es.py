@@ -103,6 +103,20 @@ ES = {
         "los ficheros de cerrojo de la base de paquetes se sustituyeron mientras corría una transacción del paquete que usa el permiso de una cuenta ({files}): el gate de Arx no la da por acabada",
     "dpkg and rpm do not do that; someone may be trying to make Arx's gate give the permit up in the middle of the transaction":
         "dpkg y rpm no hacen eso; alguien puede estar intentando que el gate de Arx dé el permiso por gastado a mitad de la transacción",
+    "the package of Arx is half installed after a package transaction died: the package manager installs nothing else until it is installed again":
+        "el paquete de Arx está a medio instalar tras morir una transacción del paquete: el gestor de paquetes no instala nada más hasta volver a instalarlo",
+    "install it again (with the permit of an account):  {cmd}":
+        "vuelve a instalarlo (con el permiso de una cuenta):  {cmd}",
+    "start the DNS watch again if it is enabled and down (arx-revive runs it)":
+        "volver a arrancar el vigía del DNS si está habilitado y parado (lo lanza arx-revive)",
+    "start Arx again after a package transaction of Arx that died with it stopped (arx-txwatch runs it)":
+        "volver a arrancar Arx tras una transacción del paquete de Arx que murió con él parado (lo lanza arx-txwatch)",
+    "Arx: a package transaction of Arx died with Arx stopped; what is enabled starts again with the code on the disk":
+        "Arx: una transacción del paquete de Arx murió con Arx parado; lo habilitado vuelve a arrancar con el código del disco",
+    "the package of Arx is whole":
+        "el paquete de Arx está entero",
+    "  package        ✗ half installed after a package transaction died. Fix:  {cmd}":
+        "  paquete        ✗ a medio instalar tras morir una transacción del paquete. Arreglo:  {cmd}",
     "Arx's gate keeps guarding. Fix:  {cmd}":
         "el gate de Arx sigue guardando. Arreglo:  {cmd}",
     "the permit of {a} to {what} was used by Arx's guardian while no single package manager of the system was installing Arx: it is not tied to any transaction":
@@ -4483,6 +4497,11 @@ ES = {
         'el sistema de ficheros no contesta',
     "it has no layers of its own: its files are on the server's disk":
         'no tiene capas propias: sus ficheros están en el disco del servidor',
+    "its root is a folder of the server's disk": 'su raíz es una carpeta del disco del servidor',
+    "process {pid} ({what}), which asked Arx's gate for something as Arx, had something that does not finish closing where its connection was a moment before":
+        'el proceso {pid} ({what}), que pidió algo al gate de Arx como si fuera Arx, tenía algo que no se acaba de cerrar donde un momento antes estaba su conexión',
+    "Arx's processes do not do that. The gate goes on (a thread apart waits for it) and checks that process without taking anything from it. Look at:  systemctl status arx arx-gate":
+        'los procesos de Arx no hacen eso. El gate sigue (lo espera un hilo aparte) y comprueba ese proceso sin cogerle nada. Mira:  systemctl status arx arx-gate',
     'served by a program (FUSE) or over the network: the gate does not go in':
         'la sirve un programa (FUSE) o la red: el gate no entra',
     '⚠ gate: {n} file systems do not answer; until one does, the gate looks after no marks':
@@ -8351,8 +8370,6 @@ ES = {
         'se escribió una pausa de mantenimiento en pause.json sin una cuenta de Arx ({by}, hasta las {t} UTC): Arx no hace caso y sigue actuando',
     '🚨 Arx: someone wrote a maintenance pause by hand, without an Arx account. Arx ignores it and keeps acting. A pause is started with  sudo arx pause  (an account with «maintain»).':
         '🚨 Arx: alguien escribió a mano una pausa de mantenimiento, sin una cuenta de Arx. Arx no hace caso y sigue actuando. Una pausa se empieza con  sudo arx pause  (una cuenta con «maintain»).',
-    'Commands:\n/status · /findings · /pending · /report\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
-        'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
     'a channel acts as a dedicated subadmin account with just the permissions it needs, never as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide':
         'un canal actúa como una cuenta de subadmin dedicada, con los permisos justos, nunca como el superadmin ni un admin (sus códigos no se teclean en un chat). Crea una:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide',
     'This needs root:  sudo arx confirm …':
@@ -8604,6 +8621,10 @@ ES = {
         '{unit} lleva lo que Arx no puso: {what}',
     "a drop-in or an Exec*= line in Arx's own unit changes how systemd runs Arx, and Arx did not put it there. If it was not you, remove it and run  sudo systemctl daemon-reload":
         'un drop-in o una línea Exec*= en la propia unidad de Arx cambia cómo la ejecuta systemd, y no lo puso Arx. Si no fuiste tú, quítalo y ejecuta  sudo systemctl daemon-reload',
+    "settings for every service or slice of this server also take permissions away from Arx ({units}): {what}":
+        "ajustes para todos los servicios o slices de este servidor también le quitan permisos a Arx ({units}): {what}",
+    "without those permissions Arx may not see or stop part of what it watches: give those settings to the services they are for, each in its own drop-in":
+        "sin esos permisos Arx puede no ver o no parar parte de lo que vigila: pon esos ajustes a los servicios para los que son, cada uno en su propio drop-in",
     "{a} vouched for Arx's gate after its restart with other accounts, and Arx's guardian did not know that account from before the restart: refused":
         '{a} respondió del gate de Arx tras su reinicio con otras cuentas, y el guardián de Arx no conocía esa cuenta de antes del reinicio: rechazado',
     "only an account the guardian saw in the gate before the restart, with the same key or security key, can vouch "
@@ -8753,6 +8774,48 @@ ES = {
         "{exe} (pid {pid}) pasó de la cuenta {who} a root sin ninguna razón del sistema: ni sudo, ni su, ni otro programa set-uid de un paquete, y su padre no era root",
     "becoming root without passing through anything that grants it is what a local exploit does (a kernel bug, an abused capability); Arx stops it the instant the kernel reports the change":
         "hacerse root sin pasar por nada que lo conceda es lo que hace un exploit local (un fallo del núcleo, una capacidad abusada); Arx lo para en el instante en que el núcleo avisa del cambio",
+    "account {who} ran {program} (pid {pid}), which gives root or part of it, and its content is not the one that was checked":
+        "la cuenta {who} ejecutó {program} (pid {pid}), que da root o parte de sus poderes, y su contenido no es el comprobado",
+    "a program that gives privileges is a reason to have them only if it is the one that was installed; whoever ran it may not be who changed it":
+        "un programa que da poderes es una razón para tenerlos solo si es el que se instaló; quien lo ejecutó puede no ser quien lo cambió",
+    "{path} is not the program that was checked: the content the kernel runs changed and the file system recorded no change":
+        "{path} no es el programa que se comprobó: el contenido que ejecuta el núcleo cambió y el sistema de ficheros no apuntó ningún cambio",
+    " · Arx dropped it from memory and the kernel reads the one on the disk again":
+        " · Arx lo sacó de la memoria y el núcleo vuelve a leer el del disco",
+    " · it is still in memory because a process has it loaded (pid {pids})":
+        " · sigue en memoria porque un proceso lo tiene cargado (pid {pids})",
+    "this program gives root (or part of it) to whoever runs it, and nobody changes it that way for a good reason: only a kernel bug allows it. Update the kernel and reboot, and check the program with your package manager (reinstall it if it does not match)":
+        "este programa da root (o parte de sus poderes) a quien lo ejecuta, y nadie lo cambia así con un buen motivo: solo un fallo del núcleo lo permite. Actualiza el núcleo y reinicia, y comprueba el programa con tu gestor de paquetes (reinstálalo si no casa)",
+    "account {who} runs its own set-uid programs so often that Arx is not reading all of them again ({path})":
+        "la cuenta {who} ejecuta sus propios programas set-uid tan seguido que Arx no los lee todos otra vez ({path})",
+    "those programs do not give root: they only give the powers of their owner":
+        "esos programas no dan root: solo dan los poderes de su dueño",
+    "Arx denied {n} runs of programs that give root or part of it: the account asked for more than what can be read again for one account: {accounts}":
+        "Arx negó {n} ejecuciones de programas que dan root o parte de sus poderes: la cuenta pidió más de lo que se puede volver a leer por una sola: {accounts}",
+    "nothing legitimate runs them that fast: look at what that account is running":
+        "nada legítimo los ejecuta tan deprisa: mira qué está corriendo esa cuenta",
+    "{n} runs of programs that give root or part of it went ahead before Arx could compare them, because the server was too busy: {accounts}":
+        "{n} ejecuciones de programas que dan root o parte de sus poderes siguieron antes de que Arx pudiera compararlos, porque el servidor estaba demasiado ocupado: {accounts}",
+    "Arx compares them just the same while they run. If it repeats, look at what is using the disk or the processor (arx doctor counts it)":
+        "Arx los compara igual mientras corren. Si se repite, mira qué está usando el disco o el procesador (arx doctor lo cuenta)",
+    "the account's processes keep running; look at what it runs so often, and at the load of the server":
+        "los procesos de la cuenta siguen corriendo; mira qué ejecuta tan seguido, y la carga del servidor",
+    "nobody can run {paths} until its content is the checked one again":
+        "nadie puede ejecutar {paths} hasta que su contenido vuelva a ser el comprobado",
+    "end the processes that have it loaded or reboot, and reinstall its package if it still does not match":
+        "termina los procesos que lo tienen cargado o reinicia, y reinstala su paquete si sigue sin casar",
+    "{n} runs of programs that give root or part of it went ahead before Arx compared them, {times} times in a day, because the server was too busy: {accounts}":
+        "{n} ejecuciones de programas que dan root o parte de sus poderes siguieron antes de que Arx los comparara, {times} veces en un día, porque el servidor estaba demasiado ocupado: {accounts}",
+    "look at what is using the disk or the processor; Arx compares them just the same while they run":
+        "mira qué está usando el disco o el procesador; Arx los compara igual mientras corren",
+    "programs that give root are compared on every run":
+        "los programas que dan root se comparan en cada ejecución",
+    "programs that give root are compared before they run":
+        "los programas que dan root se comparan antes de que corran",
+    "this program gives root (or part of it) to whoever runs it; reinstall the package from your distribution and find out who changed it":
+        "este programa da root (o parte de sus poderes) a quien lo ejecuta; reinstala el paquete desde tu distribución y averigua quién lo cambió",
+    " · Arx denies it to every account, also to root, until it matches again: end the processes that have it loaded or reboot, and reinstall its package if it still does not match (first refused to {who})":
+        " · Arx se lo niega a todas las cuentas, root incluida, hasta que vuelva a casar: termina los procesos que lo tienen cargado o reinicia, y reinstala su paquete si sigue sin casar (el primero al que se lo negó: {who})",
     "a set-uid root program planted or changed is a backdoor that hands out root":
         "un programa set-uid de root plantado o cambiado es una puerta trasera que reparte root",
     "{path} gave root to an account and it is not the program its package installed":
@@ -12011,6 +12074,8 @@ ES = {
         "cárgalo:  modprobe unix_diag  (con kernel.modules_disabled=1, en el arranque siguiente: Arx lo deja en modules-load.d)",
     " (read-only: kernel.yama.ptrace_scope=3)":
         " (de solo lectura: kernel.yama.ptrace_scope=3)",
+    " (read-only: the gate's unit may not use unshare ({why}))":
+        " (de solo lectura: la unidad del gate no puede usar unshare ({why}))",
     "⚠ gate: it cannot tell who holds the other end of a connection ({why}): what only Arx's guardian, the stop of its unit or its relay may ask is refused until it can. Way out: restart the server (see arx doctor)":
         "⚠ gate: no puede saber quién tiene el otro extremo de una conexión ({why}): lo que solo pueden pedir el guardián de Arx, la parada de su unidad o su relevo se niega hasta que pueda. Salida: reiniciar el servidor (mira arx doctor)",
     "who is at the other end of each connection of the gate is checked":
@@ -12223,6 +12288,49 @@ ES = {
     "addresses with no name ({ip})": "direcciones sin nombre ({ip})",
     "{who} sent {gb} GB to {dst} in the last 24 h; its highest day was {top} GB":
         "{who} mandó {gb} GB a {dst} en las últimas 24 h; su día más alto era de {top} GB",
+    "{who} goes back to {dst}:{port} about every {h} h, {n} times in {d} days: {why}":
+        "{who} vuelve a {dst}:{port} cada {h} h más o menos, {n} veces en {d} días: {why}",
+    "something that asks for orders a few times a day looks like this, and so does the check for updates of a program. If it is yours: "
+    "arx accept":
+        "algo que pide órdenes unas veces al día es así, y también la comprobación de actualizaciones de un programa. Si es tuyo: arx "
+        "accept",
+    "a new tunnel: {what}": "un túnel nuevo: {what}",
+    "the tunnel {what} talks to a new machine: {to}": "el túnel {what} habla con una máquina nueva: {to}",
+    "it has not connected yet": "aún no se ha conectado",
+    ", in the container {name}": ", en el contenedor {name}",
+    ", held by {program}": ", abierto por {program}",
+    ", made by {unit}": ", creado por {unit}",
+    "UDP destinations": "destinos por UDP",
+    "{who} has a socket that writes its own packets ({kinds}), opened by {program}":
+        "{who} tiene un socket que escribe sus propios paquetes ({kinds}), abierto por {program}",
+    "what goes out through it is not a connection that can be counted. A sniffer or a hidden channel looks like this, and so does a "
+    "network monitor: if it is yours, arx accept":
+        "lo que sale por él no es una conexión que se pueda contar. Un programa que captura tráfico o un canal oculto se ven así, y también "
+        "un monitor de red: si es tuyo, arx accept",
+    "there is an open socket that writes its own packets ({kinds}) and no process shows it as its own":
+        "hay un socket abierto que escribe sus propios paquetes ({kinds}) y ningún proceso lo enseña como suyo",
+    "{who} has a socket that writes its own packets ({kinds}), and it could not be checked that {program} is the program of its package":
+        "{who} tiene un socket que escribe sus propios paquetes ({kinds}), y no se pudo comprobar que {program} sea el programa de su paquete",
+    "an unknown container": "un contenedor desconocido",
+    "{a} and {b} use the same network address on {net}: {mac}": "{a} y {b} usan la misma dirección de red en {net}: {mac}",
+    "the interface {name}": "la interfaz {name}",
+    "{who} uses {n} network addresses": "{who} usa {n} direcciones de red",
+    "each container has its own: with the address of another it gets what was meant for it, and what it sends looks like the other one's. "
+    "Two copies made by hand, or one that runs others inside, do it too: if it is yours, arx accept":
+        "cada contenedor tiene la suya: con la de otro recibe lo que era para él, y lo que manda parece del otro. También lo hacen dos copias "
+        "hechas a mano, o uno que tiene otros dentro: si es tuyo, arx accept",
+    "a container has one address of its own: check which of them was started or changed last":
+        "un contenedor tiene una dirección propia: mira cuál de ellos arrancó o cambió el último",
+    "few services need one: check what opened it and whether it came with an update":
+        "pocos servicios necesitan uno: mira qué lo abrió y si llegó con una actualización",
+    "the containers of the network {name}": "los contenedores de la red {name}",
+    "the tunnel {name}": "el túnel {name}",
+    "what goes through it has no account behind it, and the machine at the other end decides where it goes. A VPN, a cluster network or a "
+    "site-to-site link looks like this: if it is yours, arx accept":
+        "lo que pasa por él no tiene ninguna cuenta detrás, y adónde va lo decide la máquina del otro extremo. Una VPN, la red de un clúster "
+        "o un enlace entre sedes son así: si es tuyo, arx accept",
+    "a VPN or a link between sites is normal when somebody set it up: check who did and where it goes":
+        "una VPN o un enlace entre sedes es normal si alguien lo montó: mira quién lo hizo y adónde va",
     "{who} sent {gb} GB to {dst} in the last 24 h, where it had never sent that much":
         "{who} mandó {gb} GB a {dst} en las últimas 24 h; nunca le había mandado tanto",
     "a copy of the data leaving slowly looks like this, and so does the first run of a new backup. If it is yours: arx "
@@ -13325,6 +13433,34 @@ ES = {
         "systemd (PID 1) pone las opciones de cgroup2 al arrancar el sistema; nadie más las cambia después, y Arx "
         "conserva las que había. Si fue systemd-remount-fs (/sys/fs/cgroup en /etc/fstab), no se pierde nada: esas "
         "opciones ya están puestas; esa línea puede quitarse de /etc/fstab",
+    "(ro: the whole cgroup tree was read-only, for systemd and for Arx too)":
+        "(ro: el árbol de cgroups entero estaba en solo lectura, también para systemd y para Arx)",
+    "when Arx started, the system's cgroup2 options were not the ones systemd sets at boot ({found} instead of {was}): "
+    "Arx's guardian put them back":
+        "cuando arrancó Arx, las opciones de cgroup2 de todo el sistema no eran las que pone systemd al arrancar "
+        "({found} en vez de {was}): el guardián de Arx las repuso",
+    "when Arx started, the system's cgroup2 options were not the ones systemd sets at boot ({found} instead of {was}) "
+    "and Arx's guardian could not put them back: {err}":
+        "cuando arrancó Arx, las opciones de cgroup2 de todo el sistema no eran las que pone systemd al arrancar "
+        "({found} en vez de {was}) y el guardián de Arx no pudo reponerlas: {err}",
+    "something mounted cgroup2 again before Arx started: a program that handles containers, a line for /sys/fs/cgroup in "
+    "/etc/fstab or somebody by hand. Find out which one, or it will happen at the next boot. Look at:  grep cgroup "
+    "/etc/fstab ; findmnt -t cgroup2 ; journalctl -b":
+        "algo volvió a montar cgroup2 antes de que arrancara Arx: un programa que lleva contenedores, una línea de "
+        "/sys/fs/cgroup en /etc/fstab o alguien a mano. Averigua cuál, o pasará en el próximo arranque. Mira:  grep "
+        "cgroup /etc/fstab ; findmnt -t cgroup2 ; journalctl -b",
+    "{path}, where Arx keeps the cgroup2 options of this boot, was deleted":
+        "{path}, donde Arx apunta las opciones de cgroup2 de este arranque, se borró",
+    "{path}, where Arx keeps the cgroup2 options of this boot, did not say what Arx wrote":
+        "{path}, donde Arx apunta las opciones de cgroup2 de este arranque, no decía lo que escribió Arx",
+    "the guardian wrote it again from its memory":
+        "el guardián lo volvió a escribir desde su memoria",
+    "the guardian could not write it again":
+        "el guardián no pudo volver a escribirlo",
+    "only Arx writes in that directory, and the guardian keeps going by its memory. Look at who was root at that time:  "
+    "last -F ; ls -la --time-style=full-iso /run/arx":
+        "en ese directorio solo escribe Arx, y el guardián sigue con lo que tiene en memoria. Mira quién era root a esa "
+        "hora:  last -F ; ls -la --time-style=full-iso /run/arx",
     "(when {comm}, pid {pid}, mounted cgroup2 again)":
         "(cuando {comm}, pid {pid}, volvió a montar cgroup2)",
     "the set that guards Arx's secrets in the kernel has room for {n} files and one of Arx's signing keys did not fit: "
@@ -13531,4 +13667,1748 @@ ES = {
         "arx scan como root, fuera de un contenedor que prohíba los espacios de nombres:  sudo arx scan <fichero>",
     "{n} YARA rules file(s), judged by the yara program, without privileges, network or other files":
         "{n} fichero(s) de reglas YARA, juzgados por el programa yara, sin privilegios, red ni más ficheros",
+    # ── 0.1.3 ──
+    'Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n/users · /user <account> · /explain <account> · /window [close <id>]\n/revert <account>: what reverting what it did would do · /revert <account> <fingerprint> <code>: do it\n/operator: your work windows · /operator close <id>\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n/contain <account>: what containing it would do · /contain <account> <code>: do it\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
+        'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/acciones [cuenta]: lo que hizo una cuenta\n/usuarios · /usuario <cuenta> · /explicar <cuenta> · /ventana [cerrar <id>]\n/revertir <cuenta>: lo que haría revertir lo que hizo · /revertir <cuenta> <huella> <código>: hacerlo\n/operador: tus ventanas de trabajo · /operador cerrar <id>\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\n/contener <cuenta> — lo que haría contenerla · /contener <cuenta> <código> — hacerlo\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
+    # ── 0.1.3 · F1: arx users y arx report ─────────────────────────────────────────────────────────────────────────────
+    "a new account may be one you created: look at it (arx users explain) and decide":
+        "una cuenta nueva puede ser una que acabas de crear: mírala (arx users explain) y decide",
+    "who can log in or act on this server, how much harm each account could do and what looks suspicious (nothing is changed)":
+        "quién puede entrar o actuar en este servidor, cuánto daño podría hacer cada cuenta y qué parece sospechoso (no cambia nada)",
+    "also the accounts that cannot log in or act":
+        "también las cuentas que no pueden entrar ni actuar",
+    "one account in depth: what it can do, its timeline, what does not fit and a recommendation (with your AI if there is one)":
+        "una cuenta a fondo: qué puede hacer, su línea de tiempo, lo que no encaja y una recomendación (con tu IA si la hay)",
+    "the account name":
+        "el nombre de la cuenta",
+    "Arx's template, without asking the AI":
+        "la plantilla de Arx, sin preguntar a la IA",
+    "what Arx finds on this server: intrusions, miners, backdoors, rootkits, files no package installed, ports and accounts, and what is clean":
+        "lo que Arx encuentra en este servidor: intrusiones, mineros, puertas traseras, rootkits, ficheros que no instaló ningún paquete, puertos y cuentas, y lo que está limpio",
+    "text (default), md, json or pdf":
+        "text (por defecto), md, json o pdf",
+    "write it to a file (0600) instead of the screen":
+        "escribirlo en un fichero (0600) en vez de en la pantalla",
+    "Report: {sentence} (arx report)":
+        "Informe: {sentence} (arx report)",
+    "level|Critical":
+        "Crítico",
+    "level|High":
+        "Alto",
+    "level|Medium":
+        "Medio",
+    "level|Low":
+        "Bajo",
+    "level|No access":
+        "Sin acceso",
+    "It can do anything on the server, like the administrator.":
+        "Puede hacer cualquier cosa en el servidor, como el administrador.",
+    "It can install programs or change the system configuration.":
+        "Puede instalar programas o cambiar la configuración del sistema.",
+    "It can leave programs running in its name and open services.":
+        "Puede dejar programas funcionando a su nombre y abrir servicios.",
+    "It can log in, but cannot leave anything running or gain more permissions.":
+        "Puede entrar, pero no dejar nada en marcha ni ganar más permisos.",
+    "It cannot log in or act.":
+        "No puede entrar ni actuar.",
+    "Access: {what}":
+        "Acceso: {what}",
+    "{name} · {level} — \"{phrase}\", because {because}.":
+        "{name} · {level} — «{phrase}», porque {because}.",
+    "{name} has danger level {level} ({level_name}). {phrase} Reason: {because}.":
+        "{name} tiene nivel de peligro {level} ({level_name}). {phrase} Motivo: {because}.",
+    "it can start a container with the whole disk of the server inside":
+        "puede arrancar un contenedor con el disco entero del servidor dentro",
+    "it can start a virtual machine with the server's disk":
+        "puede arrancar una máquina virtual con el disco del servidor",
+    "it can read and write the disk directly, bypassing every permission":
+        "puede leer y escribir el disco directamente, saltándose todos los permisos",
+    "it reads the system logs, where passwords and keys sometimes appear":
+        "lee los registros del sistema, donde a veces aparecen contraseñas y claves",
+    "it reads the whole system journal, where passwords and keys sometimes appear":
+        "lee el journal entero del sistema, donde a veces aparecen contraseñas y claves",
+    "it can read the encrypted passwords of every account":
+        "puede leer las contraseñas cifradas de todas las cuentas",
+    "it cannot log in and runs nothing":
+        "no puede entrar y no ejecuta nada",
+    "{way} (and {n} other way(s))":
+        "{way} (y {n} camino(s) más)",
+    "▸ Arx: accounts and permissions ({n} accounts · nothing is changed)":
+        "▸ Arx: cuentas y permisos ({n} cuentas · no se cambia nada)",
+    "\n  An account in depth:  arx users explain <account>":
+        "\n  Una cuenta a fondo:  arx users explain <cuenta>",
+    "If you do not recognise this account or its logins, treat it as compromised: change its password, remove the SSH keys that are not yours and take away what gives it power (its group or its sudo rule). Then check what it left with  arx report.":
+        "Si no reconoces esta cuenta o sus accesos, trátala como comprometida: cambia su contraseña, retira las llaves SSH que no sean tuyas y quítale lo que le da poder (su grupo o su regla de sudo). Después revisa lo que dejó con  arx report.",
+    "▸ Arx: the account {name} in depth (nothing is changed)":
+        "▸ Arx: la cuenta {name} a fondo (no se cambia nada)",
+    "by your AI ({model})":
+        "por tu IA ({model})",
+    "from Arx's template (no AI configured or no answer)":
+        "con la plantilla de Arx (no hay IA configurada o no contestó)",
+    "\n  In plain words, {by}:":
+        "\n  En llano, {by}:",
+    "\n  What does not fit:":
+        "\n  Lo que no encaja:",
+    "\n  Recommendation:":
+        "\n  Recomendación:",
+    ", without a password":
+        ", sin contraseña",
+    "doas lets it run some commands as administrator":
+        "doas le deja ejecutar algunas órdenes como administrador",
+    "the baseline was sealed":
+        "sellar la línea base",
+    "Arx started watching the accounts":
+        "que Arx empezara a vigilar las cuentas",
+    ", during the maintenance pause opened by {by}":
+        ", durante la pausa de mantenimiento que abrió {by}",
+    ", outside any Arx account window":
+        ", fuera de cualquier ventana de una cuenta de Arx",
+    "expired account":
+        "cuenta caducada",
+    "last login {day} from {origin}":
+        "último acceso {day} desde {origin}",
+    "listens on {ports}":
+        "escucha en {ports}",
+    "arx users needs root (it reads /etc/shadow, sudo of every account and their SSH keys)":
+        "arx users necesita root (lee /etc/shadow, el sudo de cada cuenta y sus llaves SSH)",
+    "\n  {n} account(s) cannot log in or act: {names}":
+        "\n  {n} cuenta(s) no pueden entrar ni actuar: {names}",
+    "  (see them all with  arx users --all)":
+        "  (verlas todas:  arx users --all)",
+    "Nothing about it looks unusual.":
+        "Nada en ella parece fuera de lo normal.",
+    "{n} thing(s) about it do not fit.":
+        "{n} cosa(s) de ella no encajan.",
+    "Check that the signals are yours (a key you added, a login you made). If they are not, change its password and remove the keys you do not know.":
+        "Comprueba que las señales son tuyas (una llave que añadiste, un acceso que hiciste). Si no lo son, cambia su contraseña y retira las llaves que no conozcas.",
+    "There is no account {name} on this server. See them all with:  arx users":
+        "No hay ninguna cuenta {name} en este servidor. Míralas todas con:  arx users",
+    "\n  What gives it that level:":
+        "\n  Lo que le da ese nivel:",
+    "\n  Timeline:":
+        "\n  Línea de tiempo:",
+    "\n  Facts it relied on: {ids} (see them with  arx users explain {name} --json)":
+        "\n  Hechos en los que se apoya: {ids} (verlos:  arx users explain {name} --json)",
+    "doas lets it act as administrator":
+        "doas le deja actuar como administrador",
+    "it can run {paths}, which runs as administrator (set-uid) and was installed by no package":
+        "puede ejecutar {paths}, que corre como administrador (set-uid) y no lo instaló ningún paquete",
+    "its own services keep running when it is not logged in (linger)":
+        "sus propios servicios siguen en marcha aunque no haya entrado (linger)",
+    "it runs containers without root":
+        "ejecuta contenedores sin root",
+    "it runs the service {unit}":
+        "ejecuta el servicio {unit}",
+    "it appeared after {ref} (first seen {day}){how}":
+        "apareció después de {ref} (vista por primera vez el {day}){how}",
+    "it has uid 0 but it is not root":
+        "tiene uid 0 pero no es root",
+    "its uid {uid} is also used by {others}":
+        "su uid {uid} también lo usa {others}",
+    "its password is empty: anyone can log in as it":
+        "su contraseña está vacía: cualquiera puede entrar como ella",
+    "it can log in over SSH with just a password (no second factor)":
+        "puede entrar por SSH solo con contraseña (sin segundo factor)",
+    "related to a finding of the report: {detail}":
+        "relacionada con un hallazgo del informe: {detail}",
+    "new account {user} ({level}): {because}":
+        "cuenta nueva {user} ({level}): {because}",
+    "no login shell":
+        "sin shell de entrada",
+    "none now":
+        "ninguno ahora",
+    "Arx saw the account for the first time":
+        "Arx vio la cuenta por primera vez",
+    "its password was set or changed":
+        "se puso o cambió su contraseña",
+    "first login in the records, from {origin}":
+        "primer acceso en los registros, desde {origin}",
+    "It has a lot of power and nothing unusual. Make sure it still needs it; if not, take away its group or its sudo rule.":
+        "Tiene mucho poder y nada fuera de lo normal. Asegúrate de que lo sigue necesitando; si no, quítale el grupo o la regla de sudo.",
+    "Nothing to do: Arx keeps watching it.":
+        "Nada que hacer: Arx la sigue vigilando.",
+    "it can run anything as administrator with sudo{np}{via}":
+        "puede ejecutar cualquier cosa como administrador con sudo{np}{via}",
+    "it can run {path}, which has the capability {caps} and can turn into the administrator":
+        "puede ejecutar {path}, que tiene la capacidad {caps} y puede convertirse en el administrador",
+    "it can run {path}, which has the capability {caps}":
+        "puede ejecutar {path}, que tiene la capacidad {caps}",
+    "it can change {path}, which the service {unit} runs as administrator":
+        "puede cambiar {path}, que el servicio {unit} ejecuta como administrador",
+    "it can change {path}, which the service {unit} runs":
+        "puede cambiar {path}, que ejecuta el servicio {unit}",
+    "it can change the code of the website in {path}":
+        "puede cambiar el código de la web en {path}",
+    "it can log in with a password":
+        "puede entrar con contraseña",
+    "it can log in with {n} SSH key(s)":
+        "puede entrar con {n} llave(s) SSH",
+    "it can log in, but only to a restricted shell ({shell})":
+        "puede entrar, pero solo a una shell restringida ({shell})",
+    "it has its own scheduled tasks (crontab)":
+        "tiene tareas programadas propias (crontab)",
+    "it runs {n} program(s) now ({names})":
+        "ejecuta {n} programa(s) ahora ({names})",
+    "it is the administrator account (root)":
+        "es la cuenta del administrador (root)",
+    "it has uid 0: it is the administrator under another name":
+        "tiene uid 0: es el administrador con otro nombre",
+    "it is in the {group} group: {what}":
+        "está en el grupo {group}: {what}",
+    "its SSH keys changed {d} day(s) ago ({file})":
+        "sus llaves SSH cambiaron hace {d} día(s) ({file})",
+    "it logged in from {origin}, a network Arx had not seen for it ({day})":
+        "entró desde {origin}, una red que Arx no le conocía ({day})",
+    "it was inactive for {d} days and became active again on {day}":
+        "estuvo {d} días inactiva y volvió a entrar el {day}",
+    "it is now in the {group} group, which it was not in when the baseline was sealed":
+        "ahora está en el grupo {group}, en el que no estaba al sellar la línea base",
+    "it was created during the maintenance pause opened by {by}: check it is the one you expected (arx users explain {user})":
+        "se creó durante la pausa de mantenimiento que abrió {by}: comprueba que es la que esperabas (arx users explain {user})",
+    "an account with this much power that nobody announced is how an intruder stays: look at it with  arx users explain {user}":
+        "una cuenta con tanto poder que nadie anunció es como se queda un intruso: mírala con  arx users explain {user}",
+    "password":
+        "contraseña",
+    "Signals: {list}":
+        "Señales: {list}",
+    "{file} was last changed":
+        "última modificación de {file}",
+    "login from {origin}{how}":
+        "acceso desde {origin}{how}",
+    "with sudo it can run {cmd}{np}, which can open an administrator shell":
+        "con sudo puede ejecutar {cmd}{np}, que permite abrir una shell de administrador",
+    "it can log in without a password (its password is empty)":
+        "puede entrar sin contraseña (la tiene vacía)",
+    "it can log in only to run a fixed command (SSH key with command=)":
+        "puede entrar solo para ejecutar una orden fija (llave SSH con command=)",
+    "EMPTY password":
+        "contraseña VACÍA",
+    "{n} SSH key(s)":
+        "{n} llave(s) SSH",
+    "{n} SSH key(s) (SSH does not let it in)":
+        "{n} llave(s) SSH (SSH no la deja entrar)",
+    "with sudo it can use the package manager ({cmd}){np}, which lets it act as the administrator":
+        "con sudo puede usar el gestor de paquetes ({cmd}){np}, que permite actuar como administrador",
+    "SSH key {fp} was added after the baseline was sealed":
+        "la llave SSH {fp} se añadió después de sellar la línea base",
+    "password locked":
+        "contraseña bloqueada",
+    " (group {group})":
+        " (grupo {group})",
+    "with sudo it can manage the services ({cmd}){np}, which lets it act as the administrator":
+        "con sudo puede manejar los servicios ({cmd}){np}, que permite actuar como administrador",
+    "with sudo it can run as administrator: {cmd}{np}":
+        "con sudo puede ejecutar como administrador: {cmd}{np}",
+    "the connections of every process, shells talking to the outside, addresses the vaccines flag, the access log of the last 14 days and what the guard saw in the last 7 days":
+        "las conexiones de cada proceso, shells que hablan con fuera, direcciones que señalan las vacunas, el registro de accesos de los últimos 14 días y lo que vio el guardián en los últimos 7",
+    "every running program, by its name and its command line, and what the guard saw in the last 7 days":
+        "cada programa en marcha, por su nombre y su línea de órdenes, y lo que vio el guardián en los últimos 7 días",
+    "cron, systemd, shell start-up files, rc.local, ld.so.preload, repositories, sshd, accounts with uid 0, empty passwords, recent SSH keys and set-uid programs":
+        "cron, systemd, los ficheros de inicio de la shell, rc.local, ld.so.preload, repositorios, sshd, cuentas con uid 0, contraseñas vacías, llaves SSH recientes y programas set-uid",
+    "the system programs against their packages, kernel modules and taint, kernel hooks, hidden processes, BPF programs and hidden ports":
+        "los programas del sistema contra sus paquetes, los módulos y las marcas del núcleo, los ganchos del núcleo, procesos escondidos, programas BPF y puertos escondidos",
+    "the programs in the system folders (bin, sbin, libexec, cron, init.d, profile.d, motd) against the package database":
+        "los programas de las carpetas del sistema (bin, sbin, libexec, cron, init.d, profile.d, motd) contra la base de paquetes",
+    "every listening port, the program and the account behind it, and whether it was in the baseline":
+        "cada puerto en escucha, el programa y la cuenta que hay detrás, y si estaba en la línea base",
+    "every account: how much harm it could do and what looks suspicious":
+        "cada cuenta: cuánto daño podría hacer y qué parece sospechoso",
+    "If you do not recognise it, treat the server as compromised: change the passwords of the accounts involved and look at each one with  arx users explain <account>.":
+        "Si no lo reconoces, trata el servidor como comprometido: cambia las contraseñas de las cuentas implicadas y mira cada una con  arx users explain <cuenta>.",
+    "Someone is using this server to mine for their own profit: find how they got in (the accounts and backdoors sections) and remove the miner and whatever starts it.":
+        "Alguien usa este servidor para minar en su provecho: busca cómo entró (las secciones de cuentas y de puertas traseras) y quita el minero y lo que lo arranca.",
+    "Check that each item is yours. If it is not, it is how the attacker comes back: remove it and change the passwords of the accounts that can write there.":
+        "Comprueba que cada elemento es tuyo. Si no lo es, es por donde vuelve el atacante: quítalo y cambia las contraseñas de las cuentas que pueden escribir ahí.",
+    "A rootkit hides the attacker from the system's own tools. The safe way out is to reinstall the server and restore your data from a backup.":
+        "Un rootkit esconde al atacante de las propias herramientas del sistema. La salida segura es reinstalar el servidor y recuperar tus datos de una copia.",
+    "If you did not put it there, look at it with  arx scan <file>  before it runs again.":
+        "Si no lo pusiste tú, analízalo con  arx scan <fichero>  antes de que vuelva a ejecutarse.",
+    "If you do not know the program that opened it, stop it and find out who started it.":
+        "Si no conoces el programa que lo abrió, páralo y averigua quién lo arrancó.",
+    "Look at it in depth with  arx users explain <account>: if you do not recognise it, change its password and take away what gives it power.":
+        "Mírala a fondo con  arx users explain <cuenta>: si no la reconoces, cambia su contraseña y quítale lo que le da poder.",
+    "after the installation":
+        "tras la instalación",
+    "after sealing the baseline":
+        "tras sellar la línea base",
+    "on request":
+        "a petición",
+    "Intrusions and attacks in progress":
+        "Intrusiones y ataques en curso",
+    "Miners":
+        "Mineros",
+    "Backdoors and persistence":
+        "Puertas traseras y persistencias",
+    "Rootkits":
+        "Rootkits",
+    "Files no package installed":
+        "Ficheros que no instaló ningún paquete",
+    "Ports":
+        "Puertos",
+    "Accounts":
+        "Cuentas",
+    "There are {n} thing(s) to look at today.":
+        "Hay {n} cosa(s) que mirar hoy.",
+    "{total} accounts: {crit} can do anything on the server and {high} can install programs or change the configuration.":
+        "{total} cuentas: {crit} pueden hacer cualquier cosa en el servidor y {high} pueden instalar programas o cambiar la configuración.",
+    "file":
+        "fichero",
+    "process":
+        "proceso",
+    "origin":
+        "origen",
+    "date":
+        "fecha",
+    "owner":
+        "dueño",
+    "port":
+        "puerto",
+    "package":
+        "paquete",
+    "points to":
+        "apunta a",
+    "address":
+        "dirección",
+    "response:":
+        "respuesta:",
+    "module":
+        "módulo",
+    "files":
+        "ficheros",
+    "bytes":
+        "bytes",
+    "▸ Arx report · {host} · {at} · {moment}":
+        "▸ Informe de Arx · {host} · {at} · {moment}",
+    "  Repeat it:  arx report  ·  one account in depth:  arx users explain <account>  ·  save it:  arx report --format pdf -o report.pdf":
+        "  Repetirlo:  arx report  ·  una cuenta a fondo:  arx users explain <cuenta>  ·  guardarlo:  arx report --format pdf -o informe.pdf",
+    "critical {crit} · high {high} · medium {med} · low {low}":
+        "críticos {crit} · altos {high} · medios {med} · bajos {low}",
+    "Nothing points to an intrusion; {n} thing(s) are worth a look.":
+        "Nada indica una intrusión; {n} cosa(s) merecen un vistazo.",
+    "I found nothing that points to an intrusion.":
+        "No he encontrado nada que indique una intrusión.",
+    "{section}: {n} to look at; the most important: {title}":
+        "{section}: {n} que mirar; lo más importante: {title}",
+    "Accounts ({n}): {levels}":
+        "Cuentas ({n}): {levels}",
+    "arx report needs root (it reads every process, /etc/shadow, the kernel and every account)":
+        "arx report necesita root (lee todos los procesos, /etc/shadow, el núcleo y todas las cuentas)",
+    "▸ Arx is reviewing this server (it changes nothing; it takes a minute)…":
+        "▸ Arx está revisando este servidor (no cambia nada; tarda un minuto)…",
+    "✓ Report saved in {path} (0600)":
+        "✓ Informe guardado en {path} (0600)",
+    "\nThe report of what Arx finds on this server:  sudo arx report":
+        "\nEl informe de lo que Arx encuentra en este servidor:  sudo arx report",
+    "The report with what Arx learned:  sudo arx report":
+        "El informe con lo que Arx aprendió:  sudo arx report",
+    "Report after sealing: {sentence} (see it:  arx report)":
+        "Informe tras sellar: {sentence} (verlo:  arx report)",
+    "the package database could not be read: the files were not compared":
+        "la base de paquetes no se pudo leer: los ficheros no se compararon",
+    "account {name} ({level}): {signals}":
+        "cuenta {name} ({level}): {signals}",
+    "the check could not run":
+        "la comprobación no pudo hacerse",
+    "high":
+        "alta",
+    "medium":
+        "media",
+    "low":
+        "baja",
+    "what to do: {todo}":
+        "qué hacer: {todo}",
+    "In plain words, by your AI ({model}):":
+        "En llano, por tu IA ({model}):",
+    "In plain words:":
+        "En llano:",
+    "What is clean (checked, nothing found):":
+        "Lo que está limpio (comprobado, sin hallazgos):",
+    "Arx report":
+        "Informe de Arx",
+    "Nothing found. Checked: {what}.":
+        "Nada encontrado. Se comprobó: {what}.",
+    "In plain words":
+        "En llano",
+    "   ⚠ The report could not finish ({e}). Repeat it with:  arx report":
+        "   ⚠ El informe no pudo terminar ({e}). Repítelo con:  arx report",
+    "See what the guard saw and did:  arx explain {id}":
+        "Mira lo que vio e hizo el guardián:  arx explain {id}",
+    "{path} points to {target}, a place anyone can write":
+        "{path} apunta a {target}, un sitio en el que cualquiera escribe",
+    "a program in the system folders that anyone can replace runs whatever they put there":
+        "un programa de las carpetas del sistema que cualquiera puede sustituir ejecuta lo que pongan ahí",
+    "{exe} listens on {port} and no package installed it":
+        "{exe} escucha en {port} y no lo instaló ningún paquete",
+    "a listener nobody installed is a door someone opened by hand":
+        "algo que escucha y que nadie instaló es una puerta que alguien abrió a mano",
+    "{title} · {n} to look at":
+        "{title} · {n} que mirar",
+    "{title} · nothing found":
+        "{title} · nada encontrado",
+    "certainty: {c} · what to do: {todo}":
+        "certeza: {c} · qué hacer: {todo}",
+    "… and {n} more (all of them:  arx report --format json)":
+        "… y {n} más (todos:  arx report --format json)",
+    "listening now ({n}):":
+        "en escucha ahora ({n}):",
+    "What is clean":
+        "Lo que está limpio",
+    "Could not write {path} ({e})":
+        "No se pudo escribir {path} ({e})",
+    "{path} was installed by hand (no package)":
+        "{path} se instaló a mano (sin paquete)",
+    "programs installed by hand usually live here; check you know it":
+        "aquí suelen estar los programas instalados a mano; comprueba que lo conoces",
+    "{path} is in a system folder but no package installed it":
+        "{path} está en una carpeta del sistema pero no lo instaló ningún paquete",
+    "what the distribution installs comes from a package; a loose program here is either yours or someone else's":
+        "lo que instala la distribución viene de un paquete; un programa suelto aquí o es tuyo o es de otro",
+    "{port} listens to everyone and was not there when the baseline was sealed ({program})":
+        "{port} escucha a todo el mundo y no estaba al sellar la línea base ({program})",
+    "a new door to the outside: check it is a service you started":
+        "una puerta nueva hacia fuera: comprueba que es un servicio que arrancaste tú",
+    "evidence: {ev}":
+        "evidencia: {ev}",
+    " · in the baseline":
+        " · en la línea base",
+    " · new since the baseline":
+        " · nuevo desde la línea base",
+    "certainty":
+        "certeza",
+    "what to do":
+        "qué hacer",
+    "program":
+        "programa",
+    "baseline":
+        "línea base",
+    "new":
+        "nuevo",
+    "because":
+        "porque",
+    "why it matters":
+        "por qué importa",
+    "evidence":
+        "evidencia",
+    "no package":
+        "sin paquete",
+    "{title} · nothing serious; {n} worth knowing":
+        "{title} · nada grave; {n} que conviene conocer",
+    "{n} for your information ({where}): {names}":
+        "{n} a título informativo ({where}): {names}",
+    # 0.1.3 · F1, revisión independiente (rev-013-f1)
+    "it can start a privileged pod, which sees the whole server":
+        "puede arrancar un pod con privilegios, que ve el servidor entero",
+    "it can read and write the kernel's memory":
+        "puede leer y escribir la memoria del núcleo",
+    "it can use the server's virtualization to run virtual machines with its own permissions; it does not give the administrator's":
+        "puede usar la virtualización del servidor para ejecutar máquinas virtuales con sus propios permisos; no da los del administrador",
+    " (a rule for every account)":
+        " (una regla para todas las cuentas)",
+    "polkit treats it as an administrator ({file}){who}":
+        "polkit la trata como administradora ({file}){who}",
+    "a polkit rule lets it do what the administrator does: run programs, manage services or install unsigned software ({file}){who}":
+        "una regla de polkit le deja hacer lo que hace el administrador: ejecutar programas, manejar servicios o instalar software sin firma ({file}){who}",
+    "a polkit rule lets it install software ({file}){who}":
+        "una regla de polkit le deja instalar software ({file}){who}",
+    "it can change {paths}, something the system runs or trusts as the administrator":
+        "puede cambiar {paths}, algo que el sistema ejecuta o da por bueno como administrador",
+    "it can create files in {paths}, where the system runs or trusts what it finds as the administrator":
+        "puede crear ficheros en {paths}, donde el sistema ejecuta o da por bueno lo que encuentra, como administrador",
+    "it can change {path}, which root runs from {file}":
+        "puede cambiar {path}, que root ejecuta desde {file}",
+    "any group":
+        "cualquier grupo",
+    "it can log in with the SSH keys a program gives ({cmd})":
+        "puede entrar con las llaves SSH que da un programa ({cmd})",
+    "with sudo it can act as {user}, a {level} account":
+        "con sudo puede actuar como {user}, una cuenta de nivel {level}",
+    "SSH keys from a program":
+        "llaves SSH de un programa",
+    "it can run {path}, which runs as administrator (set-uid) and lets whoever runs it act as administrator":
+        "puede ejecutar {path}, que corre como administrador (set-uid) y deja actuar como administrador a quien lo ejecuta",
+    "it can log in with its directory password":
+        "puede entrar con su contraseña del directorio",
+    "it can change {path}, of {user}, a {level} account":
+        "puede cambiar {path}, de {user}, una cuenta de nivel {level}",
+    "directory password":
+        "contraseña del directorio",
+    "with sudo it can act as the group {group}{np}":
+        "con sudo puede actuar como el grupo {group}{np}",
+    "the listening ports could not be read":
+        "no se pudieron leer los puertos en escucha",
+    "this server also takes accounts from a directory ({src}): those that log in or act here are assessed like the rest":
+        "este servidor también toma cuentas de un directorio ({src}): las que entran o actúan aquí se valoran como las demás",
+    "sudo did not answer for it; check it with  sudo -l -U {name}":
+        "sudo no contestó por ella; compruébalo con  sudo -l -U {name}",
+    "the package database did not answer for these set-uid programs; they are checked again on the next run: {paths}":
+        "la base de paquetes no contestó por estos programas set-uid; se vuelven a comprobar en la pasada siguiente: "
+        "{paths}",
+    "{file} points to {target}, inside its folder, which is not a regular file of its own: sshd follows that link":
+        "{file} apunta a {target}, dentro de su carpeta, que no es un fichero regular suyo: sshd sigue ese enlace",
+    "{file} has {n} line(s) of more than {mb} MiB, far above anything normal":
+        "{file} tiene {n} línea(s) de más de {mb} MiB, muy por encima de lo normal",
+    "it can run {path}, which runs as administrator (set-uid) and is not the file its package installed":
+        "puede ejecutar {path}, que corre como administrador (set-uid) y no es el fichero que instaló su paquete",
+    "Arx has not sealed the packages of these set-uid programs yet (its first package pass comes shortly); arx report checks them now: {paths}":
+        "Arx aún no ha sellado los paquetes de estos programas set-uid (su primera pasada por los paquetes llega enseguida); arx report los comprueba ahora: {paths}",
+    "these set-uid programs come from a package update still being sealed; they are checked again when it is: {paths}":
+        "estos programas set-uid vienen de una actualización de paquetes que aún se está sellando; se vuelven a comprobar cuando acabe: {paths}",
+    "these set-uid programs belong to packages Arx sealed on first use and has not yet verified against the signed repository; arx report checks them now: {paths}":
+        "estos programas set-uid son de paquetes que Arx selló en el primer uso y aún no ha verificado contra el repositorio firmado; arx report los comprueba ahora: {paths}",
+    "the signed repository could not be reached to check these set-uid programs; they are checked again on the next package pass: {paths}":
+        "el repositorio firmado no se pudo consultar para comprobar estos programas set-uid; se vuelven a comprobar en la próxima pasada por los paquetes: {paths}",
+    "its line in {file} measures {mb} MiB, far above anything normal":
+        "su línea en {file} mide {mb} MiB, muy por encima de lo normal",
+    "checking these set-uid programs against the signed repository took too long now; they are checked again on the next package pass: {paths}":
+        "comprobar estos programas set-uid contra el repositorio firmado tardó demasiado ahora; se vuelven a comprobar en la próxima pasada por los paquetes: {paths}",
+    "the installed version of the package of these set-uid programs is no longer in its signed repository: {paths}":
+        "la versión instalada del paquete de estos programas set-uid ya no está en su repositorio firmado: {paths}",
+    "the package of these set-uid programs comes from a repository without a trusted signature: {paths}":
+        "el paquete de estos programas set-uid viene de un repositorio sin una firma de confianza: {paths}",
+    "the package of these set-uid programs is signed by a third-party repository, not by your distribution: {paths}":
+        "el paquete de estos programas set-uid lo firma un repositorio de terceros, no tu distribución: {paths}",
+    "these set-uid programs come from a distribution whose archive keys do not ship with Arx; they stay unchecked: {paths}":
+        "estos programas set-uid vienen de una distribución cuyas llaves de archivo no trae Arx; quedan sin comprobar: {paths}",
+    "{repos} signs with its own key ({fpr}), not with your distribution's: Arx does not take it as proof for set-uid programs":
+        "{repos} firma con su propia llave ({fpr}), no con la de tu distribución: Arx no la toma como prueba para los programas set-uid",
+    "{n} apt key(s) that are not your distribution's and sign none of your repositories: {files}":
+        "{n} llave(s) de apt que no son de tu distribución ni firman ninguno de tus repositorios: {files}",
+    "{n} program(s) with privileges that say they belong to a package; Arx has not been able to check them yet: {paths}":
+        "{n} programa(s) con privilegios que dicen ser de un paquete; Arx aún no ha podido comprobarlos: {paths}",
+    "a key planted before Arx was installed would make a forged package look signed; Arx does not use these to check set-uid programs":
+        "una llave plantada antes de instalar Arx haría pasar por firmado un paquete falso; Arx no las usa para comprobar los programas set-uid",
+    "Check them with  dpkg --verify <package>  (rpm -V on RHEL), for example  dpkg --verify {pkg}; Arx checks them again in its next package pass.":
+        "Compruébalos con  dpkg --verify <paquete>  (rpm -V en RHEL), por ejemplo  dpkg --verify {pkg}; Arx los vuelve a comprobar en su próxima pasada por los paquetes.",
+    "Check where each one comes from (the repository that asked you to add it); remove the ones you do not recognise.":
+        "Mira de dónde viene cada uno (el repositorio que te pidió añadirlo); quita los que no reconozcas.",
+    "its SSH keys are behind a link: {file} → {target}":
+        "sus llaves SSH están detrás de un enlace: {file} → {target}",
+    "it can log in with the SSH keys of {file}, a link that sshd follows (to {target})":
+        "puede entrar con las llaves SSH de {file}, un enlace que sshd sigue (a {target})",
+    "{file} points to {target}, outside its folder or of another owner: sshd follows that link":
+        "{file} apunta a {target}, fuera de su carpeta o de otro dueño: sshd sigue ese enlace",
+    "{file} measures {mb} MiB, far above a normal authorized_keys":
+        "{file} mide {mb} MiB, muy por encima de un authorized_keys normal",
+    "sudo did not answer for {n} account(s): {names}":
+        "sudo no contestó para {n} cuenta(s): {names}",
+    "what sudo gives these accounts could not be read now":
+        "lo que sudo da a estas cuentas no se pudo leer ahora",
+    "Check them with  sudo -l -U <account>  (if sudo uses a directory, check that it answers).":
+        "Compruébalas con  sudo -l -U <cuenta>  (si sudo usa un directorio, comprueba que contesta).",
+    # 0.1.3 (F1, §9-5): cada cuenta nueva y cada cambio de nivel
+    "more or less power may be the change you made: look at it (arx users explain) and decide":
+        "más o menos poder puede ser el cambio que hiciste tú: míralo (arx users explain) y decide",
+    "account {user} went from {old} to {new}: {because}":
+        "la cuenta {user} pasó de {old} a {new}: {because}",
+    "it changed during the maintenance pause opened by {by}: check it was the change you expected (arx users explain {user})":
+        "cambió durante la pausa de mantenimiento que abrió {by}: comprueba que es el cambio que esperabas (arx users explain {user})",
+    "more power for an account that nobody announced is how an intruder settles: look at it with  arx users explain {user}":
+        "más poder para una cuenta sin que nadie lo anunciara es como se instala un intruso: mírala con  arx users explain {user}",
+    "the account can do less than before":
+        "la cuenta puede hacer menos que antes",
+    "a new account on the server: if you did not create it, look at it with  arx users explain {user}":
+        "una cuenta nueva en el servidor: si no la creaste tú, mírala con  arx users explain {user}",
+    "it no longer has what made it {old} ({before})":
+        "ya no tiene lo que le daba el nivel {old} ({before})",
+    "Accounts: {parts} (arx users)":
+        "Cuentas: {parts} (arx users)",
+    "new: {names}":
+        "nuevas: {names}",
+    "level changes: {moves}":
+        "cambios de nivel: {moves}",
+    "PID 1 still uses the previous {name} {m} min after it was updated (systemd was not re-executed); the kernel no "
+    "longer lets that one open the TPM":
+        "PID 1 sigue usando el {name} de antes {m} min después de actualizarse (systemd no se re-ejecutó); el núcleo ya no "
+        "le deja abrir el TPM a ese",
+    # ── 0.1.3 · F2: el registro de acciones por cuenta ─────────────────────────────────────────────────────────────
+    "what an account did on this server, with how sure Arx is (strong or weak); without an account, a line per account":
+        "lo que hizo una cuenta en este servidor, con la certeza de Arx (fuerte o débil); sin cuenta, una línea por cuenta",
+    "only the last N days":
+        "solo los últimos N días",
+    "check that the log is whole: its chain, its files and its anchors in the incident log":
+        "comprobar que el registro está entero: su cadena, sus ficheros y sus anclas en el registro de incidentes",
+    "how many days the action log keeps (90 by default), and changing it":
+        "cuántos días guarda el registro de acciones (90 por defecto), y cambiarlo",
+    "keep N days (with your Arx account)":
+        "guardar N días (con tu cuenta de Arx)",
+    "what reached the retention: delete it, export it to a file or send it by mail (Arx asks for the address)":
+        "lo que llegó al plazo: borrarlo, exportarlo a un fichero o enviarlo por correo (Arx pregunta la dirección)",
+    "ADDRESS":
+        "DIRECCIÓN",
+    "mail: the address to send it to":
+        "correo: la dirección a la que enviarlo",
+    "export: the file to write (0600)":
+        "exportar: el fichero que se escribe (0600)",
+    "whoever hides what an account did edits its record: compare with the anchors (arx users actions --verify)":
+        "quien oculta lo que hizo una cuenta edita su registro: compáralo con las anclas (arx users actions --verify)",
+    "the kernel's audit record of the change names the login session":
+        "el registro de auditoría del núcleo de ese cambio nombra la sesión",
+    "the kernel's login identity of the process, read while it ran":
+        "la identidad de inicio de sesión que el núcleo da al proceso, leída mientras corría",
+    "the kernel's record says a service did it, not a login session":
+        "el registro del núcleo dice que lo hizo un servicio, no una sesión",
+    "tied to the exact file (device, inode and SHA-256)":
+        "atado al fichero exacto (dispositivo, inodo y SHA-256)",
+    "the package manager run of that session was the one running":
+        "la ejecución del gestor de paquetes de esa sesión era la que corría",
+    "the package manager's own audit record names the session":
+        "el registro de auditoría del propio gestor de paquetes nombra la sesión",
+    "the command names this exact object":
+        "la orden nombra este objeto exacto",
+    "inside the change window of an Arx account":
+        "dentro de la ventana de cambios de una cuenta de Arx",
+    "only the file owner":
+        "solo el dueño del fichero",
+    "only the file dates":
+        "solo las fechas del fichero",
+    "close in time to a command of that account":
+        "cerca en el tiempo de una orden de esa cuenta",
+    "only the package tool's own note":
+        "solo la nota de la propia herramienta de paquetes",
+    "no login session was running the package manager":
+        "ninguna sesión ejecutaba el gestor de paquetes",
+    "the process could not be pinned while it was read":
+        "el proceso no se pudo sujetar mientras se leía",
+    "before Arx was installed":
+        "antes de instalar Arx",
+    "no audit record of who wrote it":
+        "ningún registro de auditoría dice quién lo escribió",
+    "the account action log was replaced or deleted (another file at its path)":
+        "el registro de acciones por cuenta fue sustituido o borrado (otro fichero en su ruta)",
+    "the account action log was cut: it is shorter than Arx left it":
+        "el registro de acciones por cuenta fue recortado: es más corto de como lo dejó Arx",
+    "lines were added to the account action log by something other than Arx":
+        "algo que no es Arx añadió líneas al registro de acciones por cuenta",
+    "a closed day of the account action log was changed or removed outside Arx":
+        "un día cerrado del registro de acciones por cuenta se cambió o se borró fuera de Arx",
+    "{user}, session {ses}":
+        "{user}, sesión {ses}",
+    "Arx · account action log: it keeps {d} days. What was recorded on {a} will be deleted on {b}, after you choose to delete, export or mail it. To keep it longer:  arx users retention --days N":
+        "Arx · registro de acciones por cuenta: guarda {d} días. Lo registrado el {a} se borrará el {b}, cuando elijas borrarlo, exportarlo o enviarlo por correo. Para guardarlo más tiempo:  arx users retention --days N",
+    "account action log anchored at line {n}":
+        "registro de acciones por cuenta anclado en la línea {n}",
+    "the account action log started a new chain: its state or its key was lost":
+        "el registro de acciones por cuenta empezó una cadena nueva: se perdió su estado o su llave",
+    "whoever wants to hide what an account did edits or removes its record":
+        "quien quiere ocultar lo que hizo una cuenta edita o borra su registro",
+    "installed package {package} {version}":
+        "instaló el paquete {package} {version}",
+    "upgraded package {package} from {before} to {version}":
+        "actualizó el paquete {package} de {before} a {version}",
+    "downgraded package {package} from {before} to {version}":
+        "bajó el paquete {package} de {before} a {version}",
+    "removed package {package} {before}":
+        "desinstaló el paquete {package} {before}",
+    "ran {path}, which no package installed":
+        "ejecutó {path}, que no instaló ningún paquete",
+    "created {path}":
+        "creó {path}",
+    "changed {path}":
+        "cambió {path}",
+    "deleted {path}":
+        "borró {path}",
+    "created the scheduled task {path}":
+        "creó la tarea programada {path}",
+    "changed the scheduled task {path}":
+        "cambió la tarea programada {path}",
+    "removed the scheduled task {path}":
+        "quitó la tarea programada {path}",
+    "created the unit {unit} ({path})":
+        "creó la unidad {unit} ({path})",
+    "changed the unit {unit} ({path})":
+        "cambió la unidad {unit} ({path})",
+    "removed the unit {unit} ({path})":
+        "quitó la unidad {unit} ({path})",
+    "enabled {unit}":
+        "activó {unit}",
+    "disabled {unit}":
+        "desactivó {unit}",
+    "masked {unit}":
+        "enmascaró {unit}",
+    "ran systemctl {verb} {unit}":
+        "ejecutó systemctl {verb} {unit}",
+    "added the SSH key {fingerprint} to {path}":
+        "añadió la llave SSH {fingerprint} a {path}",
+    "removed the SSH key {fingerprint} from {path}":
+        "quitó la llave SSH {fingerprint} de {path}",
+    "opened port {port}/{proto} ({exe})":
+        "abrió el puerto {port}/{proto} ({exe})",
+    "created the account {account} (uid {uid})":
+        "creó la cuenta {account} (uid {uid})",
+    "removed the account {account}":
+        "borró la cuenta {account}",
+    "changed the account {account}: {fields}":
+        "cambió la cuenta {account}: {fields}",
+    "added {account} to the group {group}":
+        "metió a {account} en el grupo {group}",
+    "took {account} out of the group {group}":
+        "sacó a {account} del grupo {group}",
+    "changed the password of {account}":
+        "cambió la contraseña de {account}",
+    "locked the account {account}":
+        "bloqueó la cuenta {account}",
+    "unlocked the account {account}":
+        "desbloqueó la cuenta {account}",
+    "changed the sudo rules in {path}":
+        "cambió las reglas de sudo en {path}",
+    "ran with sudo: {command}":
+        "ejecutó con sudo: {command}",
+    "switched to {account} with su":
+        "pasó a {account} con su",
+    "started the container {container} ({image})":
+        "arrancó el contenedor {container} ({image})",
+    "ran {tool} {verb}":
+        "ejecutó {tool} {verb}",
+    "the service {exe} (uid {uid}), no login session":
+        "el servicio {exe} (uid {uid}), sin sesión",
+    "{user} (no login session known)":
+        "{user} (sin sesión conocida)",
+    "Arx · account action log: what was recorded from {a} to {b} is {d} days old. Choose what to do with it: delete it, export it to a file or send it by mail (Arx asks for the address):  arx users expired. To keep it longer instead:  arx users retention --days N":
+        "Arx · registro de acciones por cuenta: lo registrado del {a} al {b} tiene {d} días. Elige qué hacer con ello: borrarlo, exportarlo a un fichero o enviarlo por correo (Arx te pregunta la dirección):  arx users expired. Para guardarlo más tiempo:  arx users retention --days N",
+    "strong":
+        "fuerte",
+    "weak":
+        "débil",
+    "▸ Arx: what {name} did ({n} action(s) · {s} strong · {w} weak · nothing is changed)":
+        "▸ Arx: lo que hizo {name} ({n} acción(es) · {s} fuerte(s) · {w} débil(es) · no se cambia nada)",
+    "\n  strong: the kernel's identity at that instant and the exact object; weak: shown, never undone on its own.":
+        "\n  fuerte: la identidad que da el núcleo en ese instante y el objeto exacto; débil: se enseña, nunca se deshace sola.",
+    "▸ Arx: the account action log keeps {d} days ({mb} MiB of at most {cap} MiB, {n} line(s)).":
+        "▸ Arx: el registro de acciones por cuenta guarda {d} días ({mb} MiB de {cap} MiB como mucho, {n} línea(s)).",
+    "▸ Arx: {n} day(s) of the account action log ({a} to {b}, {mb} MiB) reached its {d} days.":
+        "▸ Arx: {n} día(s) del registro de acciones por cuenta (del {a} al {b}, {mb} MiB) llegaron a sus {d} días.",
+    "✓ Sent to {to} and removed from the log.":
+        "✓ Enviado a {to} y quitado del registro.",
+    "✗ The account action log is not what Arx wrote:":
+        "✗ El registro de acciones por cuenta no es lo que escribió Arx:",
+    "the chain ends at line {n} but Arx wrote up to {m}":
+        "la cadena acaba en la línea {n} pero Arx escribió hasta la {m}",
+    "({n} more time(s), the last at {last})":
+        "({n} vez/veces más, la última a las {last})",
+    "(as root)":
+        "(como root)",
+    "change window of the Arx account {name}":
+        "ventana de cambios de la cuenta de Arx {name}",
+    "Arx · account action log of {host}, {a} to {b} ({i}/{n})":
+        "Arx · registro de acciones por cuenta de {host}, del {a} al {b} ({i}/{n})",
+    "The account action log of {host} from {a} to {b}, which reached its retention. It is attached, compressed (gzip, one JSON line per action, chained). Part {i} of {n}: join the parts in order before decompressing.":
+        "El registro de acciones por cuenta de {host} del {a} al {b}, que llegó a su plazo. Va adjunto, comprimido (gzip, una línea JSON por acción, encadenadas). Parte {i} de {n}: junta las partes en orden antes de descomprimir.",
+    "arx users actions needs root (the action log is Arx's, in its state directory)":
+        "arx users actions necesita root (el registro de acciones es de Arx, en su directorio de estado)",
+    "▸ Arx: what each account did ({n} recorded action(s) · nothing is changed)":
+        "▸ Arx: lo que hizo cada cuenta ({n} acción(es) registrada(s) · no se cambia nada)",
+    "\n  One account:  arx users actions <account>     Retention:  arx users retention":
+        "\n  Una cuenta:  arx users actions <cuenta>     Plazo:  arx users retention",
+    "  (the last {n}; all of them with --json, or fewer days with --days)":
+        "  (las últimas {n}; todas con --json, o menos días con --days)",
+    "  Arx has recorded nothing done by {name}.":
+        "  Arx no ha registrado nada hecho por {name}.",
+    "\n  Before Arx (only weak: what the system's records say; never undone on its own):":
+        "\n  Antes de Arx (solo débil: lo que dicen los registros del sistema; nunca se deshace solo):",
+    "  The oldest is from {a}.":
+        "  Lo más antiguo es del {a}.",
+    "  {n} day(s) reached the retention and wait for your choice:  arx users expired":
+        "  {n} día(s) llegaron al plazo y esperan tu decisión:  arx users expired",
+    "Nothing in the account action log has reached its {d} days.":
+        "Nada del registro de acciones por cuenta ha llegado a sus {d} días.",
+    "  What do you want to do with them?  delete · export (to a file) · mail (Arx asks for the address)":
+        "  ¿Qué quieres hacer con ellos?  delete (borrar) · export (a un fichero) · mail (por correo: Arx pregunta la dirección)",
+    "Choose delete, export or mail.":
+        "Elige delete (borrar), export (exportar) o mail (correo).",
+    "✓ Deleted. The chain keeps which days they were, with their SHA-256.":
+        "✓ Borrado. La cadena guarda qué días eran, con su SHA-256.",
+    "✓ Exported to {path} ({n} bytes, gzip) and removed from the log.":
+        "✓ Exportado a {path} ({n} bytes, gzip) y quitado del registro.",
+    "⚠ Arx has no mail server to send it through. Add one with  arx export add smtp <name> --host … --from …  and choose again; nothing was removed.":
+        "⚠ Arx no tiene un servidor de correo por el que enviarlo. Añade uno con  arx export add smtp <nombre> --host … --from …  y vuelve a elegir; no se ha quitado nada.",
+    "⚠ That is not a mail address: nothing was sent or removed.":
+        "⚠ Eso no es una dirección de correo: no se ha enviado ni quitado nada.",
+    "✓ The account action log is whole: {n} line(s) in {f} file(s), {a} anchor(s) in the incident log match.":
+        "✓ El registro de acciones por cuenta está entero: {n} línea(s) en {f} fichero(s), {a} ancla(s) del registro de incidentes coinciden.",
+    "line {n} is not the one anchored in the incident log on {at}":
+        "la línea {n} no es la que quedó anclada en el registro de incidentes el {at}",
+    "account action log: {n} day(s) removed ({how})":
+        "registro de acciones por cuenta: {n} día(s) quitado(s) ({how})",
+    "  Nothing recorded yet: Arx records what accounts do from the moment it guards the server.":
+        "  Aún no hay nada registrado: Arx registra lo que hacen las cuentas desde que vigila el servidor.",
+    "  {user}: {n} · strong {s} · weak {w} · last {last}":
+        "  {user}: {n} · fuertes {s} · débiles {w} · la última {last}",
+    "The retention goes from {a} to {b} days.":
+        "El plazo va de {a} a {b} días.",
+    "  The next day reaches it on {b}; Arx reminds you every 8 days and asks before deleting.":
+        "  El próximo día llega a él el {b}; Arx te lo recuerda cada 8 días y pregunta antes de borrar.",
+    "⚠ {path} already exists or is inside Arx's state: choose another file.":
+        "⚠ {path} ya existe o está dentro del estado de Arx: elige otro fichero.",
+    "⚠ The mail could not be sent ({err}): nothing was removed.":
+        "⚠ No se pudo enviar el correo ({err}): no se ha quitado nada.",
+    "{name} is missing":
+        "falta {name}",
+    "{name} is not what Arx closed (its SHA-256 changed)":
+        "{name} no es lo que cerró Arx (cambió su SHA-256)",
+    "a line without its seal in {name}":
+        "una línea sin su sello en {name}",
+    "line {n} comes after {m}: lines are missing or out of order":
+        "la línea {n} va después de la {m}: faltan líneas o están desordenadas",
+    "line {n} does not follow the one before it (edited or removed)":
+        "la línea {n} no sigue a la anterior (editada o quitada)",
+    "its crontab {path} was last changed":
+        "su crontab {path} cambió por última vez",
+    "{path} was last changed":
+        "{path} cambió por última vez",
+    "the oldest kept file continues {name}, which Arx's retention never removed":
+        "el fichero más antiguo que queda continúa {name}, que el plazo de Arx nunca quitó",
+    "  Which address should Arx send it to? ":
+        "  ¿A qué dirección lo envía Arx? ",
+    "  Your choice: ":
+        "  Tu decisión: ",
+    "  File to write ({default}): ":
+        "  Fichero que se escribe ({default}): ",
+    "apt says it asked to {op}: {pkgs}":
+        "apt dice que pidió {op}: {pkgs}",
+    "record what each account does on the server (arx users actions)":
+        "registrar lo que hace cada cuenta en el servidor (arx users actions)",
+    "days the account action log keeps; Arx reminds you every 8 days and asks before deleting":
+        "días que guarda el registro de acciones por cuenta; Arx lo recuerda cada 8 días y pregunta antes de borrar",
+    "{what} ({sure}: {why})":
+        "{what} ({sure}: {why})",
+    "Recorded: {n} action(s) ({s} strong, {w} weak), the last {last} · arx users actions {name}":
+        "Registrado: {n} acción(es) ({s} fuerte(s), {w} débil(es)), la última {last} · arx users actions {name}",
+    "{name} does not name the file before it as it is (its SHA-256 is another)":
+        "{name} no nombra el fichero anterior tal como está (su SHA-256 es otro)",
+    "Arx did it, as its own response":
+        "lo hizo Arx, como respuesta propia",
+    "Arx · account action log: it takes {mb} MiB of its cap of {cap} MiB ({pct} %). Past the cap, the oldest day goes first ({day}), even if it has not reached its retention. To keep everything: raise the cap (arx config set actions.max_mb N) or take out what expired (arx users expired).":
+        "Arx · registro de acciones por cuenta: ocupa {mb} MiB de su tope de {cap} MiB ({pct} %). Pasado el tope, se va primero el día más antiguo ({day}), aunque no haya llegado a su plazo. Para guardarlo todo: sube el tope (arx config set actions.max_mb N) o saca lo vencido (arx users expired).",
+    "Arx · account action log: it reached its size cap of {cap} MiB and removed {n} day(s) ({a} to {b}); {e} of them had not reached the {d} days of retention. Which days they were stays in the chain. To avoid it: arx config set actions.max_mb N":
+        "Arx · registro de acciones por cuenta: llegó a su tope de {cap} MiB y quitó {n} día(s) (del {a} al {b}); {e} de ellos no habían llegado a los {d} días del plazo. Qué días eran queda en la cadena. Para evitarlo: arx config set actions.max_mb N",
+    # ── 0.1.3 · F3: contener una cuenta ────────────────────────────────────────────────────────────────────────────
+    "contain an account: freeze its sessions, lock it, take its SSH keys, groups and sudo rules away, block where it logs in from; shows the list first and everything can be undone":
+        "contener una cuenta: congelar sus sesiones, bloquearla, quitarle las llaves SSH, los grupos y las reglas de sudo, bloquear desde dónde entra; enseña antes la lista y todo se puede deshacer",
+    "do it (asks for your Arx account); without it, only the list":
+        "hacerlo (pide tu cuenta de Arx); sin esto, solo la lista",
+    "only these items of the list (their id or their kind)":
+        "solo estos elementos de la lista (su id o su tipo)",
+    "do not ask for the confirmation (the Arx account, yes)":
+        "no pedir la confirmación (la cuenta de Arx, sí)",
+    "also what could lock you out (the last administrator, your own account), if named":
+        "también lo que podría dejarte fuera (el último administrador, tu propia cuenta), si lo nombras",
+    "put back what is still in force of its containment":
+        "devolver lo que siga en vigor de su contención",
+    "contained by a person: each item is in arx undo":
+        "contenido por una persona: cada elemento está en arx undo",
+    "someone with an Arx account decided it after seeing the list":
+        "alguien con una cuenta de Arx lo decidió tras ver la lista",
+    "it is the last account that can administer the server: you could lock yourself out":
+        "es la última cuenta que puede administrar el servidor: podrías quedarte fuera",
+    "it is your own account: you would lose this session and your way in":
+        "es tu propia cuenta: perderías esta sesión y tu forma de entrar",
+    "your current session runs in it: it would freeze under you":
+        "tu sesión de ahora corre dentro: se congelaría contigo",
+    "that is not an account name":
+        "eso no es un nombre de cuenta",
+    "{name} is the administrator (uid 0): Arx never contains it; contain the accounts that become it":
+        "{name} es el administrador (uid 0): Arx nunca lo contiene; contén las cuentas que se convierten en él",
+    "{name} is a system account that cannot log in: there is nothing to contain":
+        "{name} es una cuenta de sistema que no puede entrar: no hay nada que contener",
+    "it runs {units}: containing the account would stop them; contain the service instead":
+        "corre {units}: contener la cuenta los pararía; contén el servicio",
+    "it is a system account (uid {uid}): its processes are the system's":
+        "es una cuenta de sistema (uid {uid}): sus procesos son del sistema",
+    "freeze its sessions and its user services as they are (what runs in them, also as root through sudo)":
+        "congelar sus sesiones y sus servicios de usuario tal como están (lo que corre en ellos, también como root con sudo)",
+    "lock its password and expire the account (no entry by password or by SSH key)":
+        "bloquear su contraseña y caducar la cuenta (no entra ni con contraseña ni con llave SSH)",
+    "containment of {name} ({by}): {what}":
+        "contención de {name} ({by}): {what}",
+    "▸ Arx: containing {name} would do this (nothing has been changed):":
+        "▸ Arx: contener {name} haría esto (no se ha cambiado nada):",
+    "▸ Arx: {name} is not contained: {why}":
+        "▸ Arx: {name} no se contiene: {why}",
+    "\n  [x] is done with  arx users contain {name} --apply  (or choose:  --items id,id). Everything reversible goes to  arx undo.":
+        "\n  Lo marcado [x] se hace con  arx users contain {name} --apply  (o elige:  --items id,id). Todo lo reversible va a  arx undo.",
+    "\n  It will apply: {ids}":
+        "\n  Se aplicará: {ids}",
+    "\n  Undo an item:  arx undo  ·  undo all of it:  arx users contain {name} --undo":
+        "\n  Deshacer un elemento:  arx undo  ·  deshacerlo todo:  arx users contain {name} --undo",
+    "Arx is in its test mode (observe_only): it applies nothing.":
+        "Arx está en su modo de prueba (observe_only): no aplica nada.",
+    "there is no account {name} on this server":
+        "no hay ninguna cuenta {name} en este servidor",
+    "and stop {n} process(es) its sessions started outside them":
+        "y parar {n} proceso(s) que sus sesiones lanzaron fuera de ellas",
+    "take its SSH keys out of {path} to the vault ({n}: {fps})":
+        "sacar sus llaves SSH de {path} a la bóveda ({n}: {fps})",
+    "take it out of the group {group}":
+        "sacarla del grupo {group}",
+    "move {path} (its sudo rules) to the vault":
+        "mover {path} (sus reglas de sudo) a la bóveda",
+    "{path} also has rules that name {name} with others: Arx does not edit it; change it with visudo":
+        "{path} tiene además reglas que nombran a {name} junto a otras cuentas: Arx no lo edita; cámbialo con visudo",
+    "end its processes (after the analysis: never by default)":
+        "terminar sus procesos (después del análisis: nunca por defecto)",
+    "{name} is the account you are using right now":
+        "{name} es la cuenta que estás usando ahora",
+    "account {name} contained by {by}: {n} of {m} item(s) done":
+        "cuenta {name} contenida por {by}: {n} de {m} elemento(s) hechos",
+    "containment of {name} undone by {by}":
+        "contención de {name} deshecha por {by}",
+    "arx users contain needs root (it locks, freezes and moves what belongs to the account)":
+        "arx users contain necesita root (bloquea, congela y mueve lo que es de la cuenta)",
+    "⚠ Arx is in its test mode (observe_only): it applies nothing. Turn it off with  arx config set observe_only false":
+        "⚠ Arx está en su modo de prueba (observe_only): no aplica nada. Quítalo con  arx config set observe_only false",
+    "[x] is applied with  /contain {name} <code>  (the code of your authenticator). Choosing items, and what could lock you out, only on the server.":
+        "Lo marcado [x] se aplica con  /contener {name} <código>  (el código de tu autenticador). Elegir elementos, y lo que podría dejarte fuera, solo en el servidor.",
+    "close the change window of the Arx account {a}, opened from its session {s}":
+        "cerrar la ventana de cambios de la cuenta de Arx {a}, abierta desde su sesión {s}",
+    "forget its cached sudo credentials":
+        "olvidar sus credenciales de sudo en caché",
+    "block {ip}, where it logged in from lately (it expires on its own)":
+        "bloquear {ip}, desde donde entró hace poco (caduca solo)",
+    "stop its user services from starting on their own at boot":
+        "que sus servicios de usuario no arranquen solos al encender",
+    "{w} is not in the plan (see it with  arx users contain {name})":
+        "{w} no está en el plan (míralo con  arx users contain {name})",
+    "{id}: {danger}. To do it anyway, add  --accept-lockout":
+        "{id}: {danger}. Para hacerlo igualmente, añade  --accept-lockout",
+    "the change window is closed":
+        "la ventana de cambios está cerrada",
+    "Arx has no containment of {name} in force.":
+        "Arx no tiene ninguna contención de {name} en vigor.",
+    "Nothing to apply.":
+        "Nada que aplicar.",
+    "Undo it on the server:  arx users contain {name} --undo":
+        "Para deshacerlo, en el servidor:  arx users contain {name} --undo",
+    "frozen: nothing it runs moves until it is thawed (arx undo)":
+        "congelado: nada de lo que corre se mueve hasta que se descongele (arx undo)",
+    "not available: {why}":
+        "no disponible: {why}",
+    "it cannot be undone":
+        "no se puede deshacer",
+    "Nothing was changed.":
+        "No se ha cambiado nada.",
+    "Account {name} contained:":
+        "Cuenta {name} contenida:",
+    "only if you name it, with --accept-lockout":
+        "solo si lo nombras, con --accept-lockout",
+    "{path} is in the vault (arx undo puts it back)":
+        "{path} está en la bóveda (arx undo lo devuelve)",
+    "could not move {path}":
+        "no se pudo mover {path}",
+    "out of {group}":
+        "fuera de {group}",
+    "sudo would not work without {path}: put back":
+        "sudo no funcionaría sin {path}: devuelto",
+    "{path} is in the vault":
+        "{path} está en la bóveda",
+    "  Contain {name} now? [y/N] ":
+        "  ¿Contener {name} ahora? [s/N] ",
+    "cached sudo credentials removed":
+        "credenciales de sudo en caché borradas",
+    "paused":
+        "pausado",
+    "linger off":
+        "linger apagado",
+    "{n} process(es) ended, {m} still alive":
+        "{n} proceso(s) terminados, {m} siguen vivos",
+    "sessions of uid {uid} thawed":
+        "sesiones del uid {uid} descongeladas",
+    "{user} back in the group {group}":
+        "{user} de vuelta en el grupo {group}",
+    "linger back on for {user}":
+        "linger otra vez encendido para {user}",
+    "a flood of small actions is how someone tries to bury an intrusion: look at what that account did (arx users actions)":
+        "una inundación de acciones pequeñas es como alguien intenta enterrar una intrusión: mira qué hizo esa cuenta (arx users actions)",
+    "size cap of the account action log (MiB): past it, the low-value lines go first, then what reached its retention":
+        "tope de tamaño del registro de acciones por cuenta (MiB): pasado, se van primero las líneas de poco valor y luego lo que llegó a su plazo",
+    "actions.max_mb {n} is less than what the account action log takes now ({mb} MiB): it would take lines out at once. First choose what goes with  arx users expired  (what reached its retention), or set at least {least}":
+        "actions.max_mb {n} es menos de lo que ocupa ahora el registro de acciones por cuenta ({mb} MiB): quitaría líneas al momento. Elige antes qué se va con  arx users expired  (lo que llegó a su plazo), o pon al menos {least}",
+    "root changed the login identity of that session: it does not prove who it was":
+        "root cambió la identidad de inicio de sesión de esa sesión: no prueba quién fue",
+    "a scheduled job (cron or at): it runs as the account; who wrote the job is said apart":
+        "un trabajo programado (cron o at): corre como la cuenta; quién escribió el trabajo se dice aparte",
+    "a process with no login session: it does not say on whose behalf":
+        "un proceso sin sesión de inicio: no dice en nombre de quién",
+    "written through a container: the session that ran the container command, by closeness":
+        "escrito a través de un contenedor: la sesión que dio la orden del contenedor, por cercanía",
+    "the command's result is not known":
+        "no se sabe cómo acabó la orden",
+    "too big to read its SHA-256: kept by its device and inode":
+        "demasiado grande para leer su SHA-256: se guarda por su dispositivo e inodo",
+    "too many programs at once to read each one: kept by its device and inode":
+        "demasiados programas a la vez para leer cada uno: se guarda por su dispositivo e inodo",
+    "a line of the account action log was edited or removed (its chain breaks there)":
+        "se editó o se quitó una línea del registro de acciones por cuenta (su cadena se rompe ahí)",
+    "{n} more of the same kind ({of}) in {folder}, counted in one line: {why}":
+        "{n} más del mismo tipo ({of}) en {folder}, contadas en una línea: {why}",
+    "changed the login identity of process {pid} from {before} to {after}":
+        "cambió la identidad de inicio de sesión del proceso {pid} de {before} a {after}",
+    "Arx · account action log: it takes {mb} MiB, past its cap of {cap} MiB, with only lines of high value that have not reached their {d} days of retention. Arx keeps them (they never go on their own). Raise the cap (arx config set actions.max_mb N) or shorten the retention (arx users retention --days N).":
+        "Arx · registro de acciones por cuenta: ocupa {mb} MiB, más que su tope de {cap} MiB, solo con líneas de alto valor que no han llegado a sus {d} días de plazo. Arx las guarda (nunca se van solas). Sube el tope (arx config set actions.max_mb N) o acorta el plazo (arx users retention --days N).",
+    "the chain {old} that the incident log anchored is gone: this is another one ({new})":
+        "la cadena {old} que anclaba el registro de incidentes ya no está: esta es otra ({new})",
+    "the chain {old} that the incident log anchored is gone: there is no log":
+        "la cadena {old} que anclaba el registro de incidentes ya no está: no hay registro",
+    "account action log: {n} low-value line(s) taken out of {name} by the size cap":
+        "registro de acciones por cuenta: el tope de tamaño quitó {n} línea(s) de poco valor de {name}",
+    "⚠ Arx's mail server is set without encryption (security none): Arx hands the log to the relay on this server in clear, and cannot know whether the relay sends it on with TLS.":
+        "⚠ El servidor de correo de Arx está configurado sin cifrado (security none): Arx entrega el registro en claro al relé de este servidor y no puede saber si el relé lo reenvía con TLS.",
+    "the incident log anchored line {n}, but the log ends at {m}: lines are missing":
+        "el registro de incidentes ancló la línea {n}, pero el registro acaba en la {m}: faltan líneas",
+    "a flood of small actions is how someone tries to push the record of an intrusion out":
+        "una inundación de acciones pequeñas es como alguien intenta echar fuera el registro de una intrusión",
+    "Nothing was sent or removed.":
+        "No se envió ni se quitó nada.",
+    "account action log: a new chain {id} starts":
+        "registro de acciones por cuenta: empieza una cadena nueva {id}",
+    "account action log: a new chain {id} starts where {had} was":
+        "registro de acciones por cuenta: empieza una cadena nueva {id} donde estaba {had}",
+    "line {n} does not carry the seal of the log's key":
+        "la línea {n} no lleva el sello de la llave del registro",
+    "past its daily quota":
+        "pasado su cupo diario",
+    "in one burst":
+        "en una ráfaga",
+    "{name} starts another chain in the middle":
+        "{name} empieza otra cadena en medio",
+    "{name} does not start where a chain starts or continues":
+        "{name} no empieza donde empieza o sigue una cadena",
+    "  Send it like that? (yes/no) ":
+        "  ¿Lo envío así? (sí/no) ",
+    "written by a unit that systemd-run launched for that session":
+        "escrito por una unidad que systemd-run lanzó para esa sesión",
+    "ran with systemd-run (unit {unit}, as {user}): {command}":
+        "ejecutó con systemd-run (unidad {unit}, como {user}): {command}",
+    "its change window was already closed (another one, if open, is not its own)":
+        "su ventana de cambios ya estaba cerrada (otra, si hay, no es suya)",
+    "{path} is a link to {target}, which is not a file of the account in its home: Arx does not move it (the lock keeps the account out)":
+        "{path} es un enlace a {target}, que no es un fichero de la cuenta en su home: Arx no lo mueve (el bloqueo deja fuera a la cuenta)",
+    "(where the link {link} leads)":
+        "(adonde lleva el enlace {link})",
+    "pause the {runtime} container {name} it started, keeping the image":
+        "pausar el contenedor de {runtime} {name} que arrancó, conservando la imagen",
+    "{name} was taken out «by the size cap» while the log was under its cap":
+        "{name} se quitó «por el tope de tamaño» con el registro por debajo de su tope",
+    "without an authorization of an Arx account checked by the gate":
+        "sin una autorización de una cuenta de Arx comprobada por el gate",
+    "account {user} went past its daily quota in the action log ({n} programs run from where anyone can drop one): Arx keeps counting the rest, with their paths, in one line per hour; what others do is never pushed out":
+        "la cuenta {user} pasó de su cupo diario en el registro de acciones ({n} programas ejecutados desde donde cualquiera puede dejar uno): Arx sigue contando el resto, con sus rutas, en una línea por hora; lo que hacen las demás nunca se expulsa",
+    "Arx · account action log: it takes {mb} MiB of its cap of {cap} MiB ({pct} %). Past the cap, the programs accounts without privileges ran from where anyone can drop one go first (those of whoever floods before anyone else's), then the days that reached their retention; the rest stays until its retention. To keep everything: raise the cap (arx config set actions.max_mb N) or take out what expired (arx users expired).":
+        "Arx · registro de acciones por cuenta: ocupa {mb} MiB de su tope de {cap} MiB ({pct} %). Pasado el tope, se van primero los programas que cuentas sin privilegios ejecutaron desde donde cualquiera puede dejar uno (los de quien inunda antes que los de nadie) y luego los días que llegaron a su plazo; el resto se queda hasta su plazo. Para guardarlo todo: sube el tope (arx config set actions.max_mb N) o saca lo vencido (arx users expired).",
+    "Arx · account action log: it reached its size cap of {cap} MiB. It took out {lines} line(s) of programs run without privileges from where anyone can drop one, and {n} day(s) that had reached their {d} days of retention; the rest stays. Which lines and days they were stays in the chain. To avoid it: arx config set actions.max_mb N":
+        "Arx · registro de acciones por cuenta: llegó a su tope de {cap} MiB. Quitó {lines} línea(s) de programas ejecutados sin privilegios desde donde cualquiera puede dejar uno y {n} día(s) que habían llegado a sus {d} días de plazo; el resto se queda. Qué líneas y qué días eran queda en la cadena. Para evitarlo: arx config set actions.max_mb N",
+    "close its change window":
+        "cerrar su ventana de cambios",
+    "freeze its sessions":
+        "congelar sus sesiones",
+    "freeze units it set running as root":
+        "congelar unidades que puso en marcha como root",
+    "stop timers it made":
+        "parar temporizadores que creó",
+    "pause its containers":
+        "pausar sus contenedores",
+    "lock the account":
+        "bloquear la cuenta",
+    "its SSH keys to the vault":
+        "sus llaves SSH a la bóveda",
+    "out of groups with power":
+        "fuera de los grupos con poder",
+    "its sudo rules to the vault":
+        "sus reglas de sudo a la bóveda",
+    "cron tasks it made to the vault":
+        "tareas de cron que creó a la bóveda",
+    "forget its cached sudo":
+        "olvidar su sudo en caché",
+    "block where it logged in from":
+        "bloquear desde dónde entró",
+    "end its processes":
+        "terminar sus procesos",
+    "The details and how to undo it, on the server:  arx users contain {name} --undo":
+        "Los detalles y cómo deshacerlo, en el servidor:  arx users contain {name} --undo",
+    "sudo lets {name} run: {what}":
+        "sudo deja a {name} ejecutar: {what}",
+    "{path} has a rule for {name} that Arx does not edit: {rule}":
+        "{path} tiene una regla para {name} que Arx no edita: {rule}",
+    "its primary group {group} gives power; Arx does not change it (usermod -g)":
+        "su grupo principal {group} da poder; Arx no lo cambia (usermod -g)",
+    "freeze the unit {unit} it set running as root":
+        "congelar la unidad {unit} que puso en marcha como root",
+    "sudo still lets it run something: the lock keeps it from using it":
+        "sudo aún le deja ejecutar algo: el bloqueo le impide usarlo",
+    "stop the timer {unit} it created or enabled":
+        "parar el temporizador {unit} que creó o activó",
+    "move the cron task {path} it created to the vault":
+        "llevar a la bóveda la tarea de cron {path} que creó",
+    "sudo still lets {name} run: {what} (the lock keeps it from using it)":
+        "sudo aún deja a {name} ejecutar: {what} (el bloqueo le impide usarlo)",
+    "[x] is applied with  /contain {name} <code>  (the code of your authenticator). The details, choosing items and what could lock you out, only on the server:  arx users contain {name}":
+        "[x] se aplica con  /contener {name} <código>  (el código de tu autenticador). Los detalles, elegir elementos y lo que podría dejarte fuera, solo en el servidor:  arx users contain {name}",
+    "it changed {path}, which others use too: Arx does not move it; look at it (arx users actions {name})":
+        "cambió {path}, que también usan otros: Arx no lo mueve; míralo (arx users actions {name})",
+    "weak: only if you name it":
+        "débil: solo si lo nombras",
+    "a unit of a package: only if you name it":
+        "una unidad de un paquete: solo si la nombras",
+    "{path} would break sudo now: it stays in the vault":
+        "{path} rompería sudo ahora: se queda en la bóveda",
+    "{n} item(s) could not be undone and stay in the record":
+        "{n} elemento(s) no se pudieron deshacer y siguen en el registro",
+    "also used by {names}: only if you name it":
+        "también la usan {names}: solo si la nombras",
+    "not done (name it with --accept-lockout)":
+        "no se hace (nómbralo con --accept-lockout)",
+    "it was already paused":
+        "ya estaba pausado",
+    "it was already frozen":
+        "ya estaba congelada",
+    "frozen":
+        "congelada",
+    "could not freeze {unit}":
+        "no se pudo congelar {unit}",
+    "stopped":
+        "parado",
+    "could not stop {unit}":
+        "no se pudo parar {unit}",
+    "{unit} thawed":
+        "{unit} descongelada",
+    "{unit} started again":
+        "{unit} arrancado otra vez",
+    "reverted by a person: each step is in arx undo":
+        "revertido por una persona: cada paso está en arx undo",
+    "what was undone was chosen item by item: arx users revert <account> --undo puts it back":
+        "lo deshecho se eligió elemento a elemento: arx users revert <cuenta> --undo lo vuelve a poner",
+    "undo what an account did, item by item: the list first; only what is attributed with certainty is marked, and each step can be undone":
+        "deshacer lo que hizo una cuenta, elemento a elemento: primero la lista; solo se marca lo atribuido con certeza, y cada paso se puede deshacer",
+    "only these items of the list (their id)":
+        "solo estos elementos de la lista (su id)",
+    "only what it did from that day":
+        "solo lo que hizo desde ese día",
+    "put back what was reverted and is still in force":
+        "volver a poner lo revertido que siga en vigor",
+    "only if you name it":
+        "solo si lo nombras",
+    "changed since by {who}: reverting it would undo that too":
+        "lo cambió después {who}: revertirlo desharía eso también",
+    "weak: {why}":
+        "débil: {why}",
+    "a file a package installed":
+        "un fichero que instaló un paquete",
+    "written by Arx itself":
+        "lo escribió el propio Arx",
+    "the package manager would also take: {pkgs}":
+        "el gestor de paquetes también se llevaría: {pkgs}",
+    "other packages need it: {pkgs}":
+        "otros paquetes lo necesitan: {pkgs}",
+    "there is no copy of how it was (a file with a secret is kept only by its hash)":
+        "no hay copia de cómo estaba (un fichero con un secreto se guarda solo por su hash)",
+    "it would leave nobody who administers and can get in":
+        "dejaría sin nadie que administre y pueda entrar",
+    "the version {version} is no longer in the repositories":
+        "la versión {version} ya no está en los repositorios",
+    "the account is not contained: what is undone it can do again (arx users contain {name})":
+        "la cuenta no está contenida: lo que se deshaga lo puede volver a hacer (arx users contain {name})",
+    "revert of {name} ({by}): {what}":
+        "reversión de {name} ({by}): {what}",
+    "it changed since the plan: not done":
+        "cambió desde el plan: no se hace",
+    "▸ Arx: nothing of {name} is reverted: {why}":
+        "▸ Arx: no se revierte nada de {name}: {why}",
+    "▸ Arx: reverting what {name} did would do this (nothing has been changed):":
+        "▸ Arx: revertir lo que hizo {name} haría esto (no se ha cambiado nada):",
+    "\n  [x] is done with  arx users revert {name} --apply  (or choose:  --items id,id). Each step goes to  arx undo.":
+        "\n  [x] se hace con  arx users revert {name} --apply  (o elige:  --items id,id). Cada paso entra en  arx undo.",
+    "\n  Undo a step:  arx undo  ·  undo all of it:  arx users revert {name} --undo":
+        "\n  Deshacer un paso:  arx undo  ·  deshacerlo todo:  arx users revert {name} --undo",
+    "what {name} did, reverted by {by}: {n} of {m} item(s) done":
+        "lo que hizo {name}, revertido por {by}: {n} de {m} elemento(s) hechos",
+    "revert of {name} undone by {by}":
+        "reversión de {name} deshecha por {by}",
+    "arx users revert needs root (it moves, restores and changes what the account left)":
+        "arx users revert necesita root (mueve, restaura y cambia lo que dejó la cuenta)",
+    "{w} is not in the plan (see it with  arx users revert {name})":
+        "{w} no está en el plan (míralo con  arx users revert {name})",
+    "The action log has nothing of {name} to revert.":
+        "El registro de acciones no tiene nada de {name} que revertir.",
+    "Arx has nothing reverted of {name} in force.":
+        "Arx no tiene nada revertido de {name} en vigor.",
+    "⚠ This needs a second Arx account to approve it (revert.double_approval): nothing was changed.":
+        "⚠ Esto necesita que lo apruebe una segunda cuenta de Arx (revert.double_approval): no se ha cambiado nada.",
+    "--since takes a date: YYYY-MM-DD":
+        "--since lleva una fecha: AAAA-MM-DD",
+    "move {path} to the vault":
+        "llevar {path} a la bóveda",
+    "put {path} back as it was before":
+        "poner {path} como estaba antes",
+    "take the key {fp} out of {path}":
+        "quitar la llave {fp} de {path}",
+    "put the key {fp} back in {path}":
+        "volver a poner la llave {fp} en {path}",
+    "disable {unit}":
+        "desactivar {unit}",
+    "enable {unit} again":
+        "volver a activar {unit}",
+    "unmask {unit}":
+        "desenmascarar {unit}",
+    "stop and disable {unit}, its file to the vault":
+        "parar y desactivar {unit}, su fichero a la bóveda",
+    "remove the package {pkg} with the package manager":
+        "quitar el paquete {pkg} con el gestor de paquetes",
+    "install the package {pkg} {ver} again":
+        "volver a instalar el paquete {pkg} {ver}",
+    "put the package {pkg} back to {ver}":
+        "volver el paquete {pkg} a {ver}",
+    "lock the account {name}":
+        "bloquear la cuenta {name}",
+    "take {name} out of the group {group}":
+        "sacar a {name} del grupo {group}",
+    "put {name} back in the group {group}":
+        "volver a meter a {name} en el grupo {group}",
+    "put the account {name} back as it was (uid, group, home, shell)":
+        "poner la cuenta {name} como estaba (uid, grupo, home, shell)",
+    "create the account {name} again, locked":
+        "volver a crear la cuenta {name}, bloqueada",
+    "stop the container {id}, keeping its image":
+        "parar el contenedor {id}, conservando su imagen",
+    "{path} is as it was before":
+        "{path} está como estaba antes",
+    "could not put {path} back":
+        "no se pudo volver a poner {path}",
+    "sudo would not work with it: left as it was":
+        "sudo no funcionaría con eso: se deja como estaba",
+    "not done":
+        "no se hizo",
+    "someone without a record":
+        "alguien sin registro",
+    "done with the package manager":
+        "hecho con el gestor de paquetes",
+    "the package manager did not do it":
+        "el gestor de paquetes no lo hizo",
+    "  Revert it now? [y/N] ":
+        "  ¿Lo revierto ahora? [s/N] ",
+    "account '{user}' no longer exists":
+        "la cuenta «{user}» ya no existe",
+    "what listened is stopped, its program in the vault":
+        "lo que escuchaba está parado, su programa en la bóveda",
+    "stopped, its image kept":
+        "parado, con su imagen conservada",
+    "what listened on port {port} is not started again by Arx: start it by hand if it was yours":
+        "Arx no vuelve a arrancar lo que escuchaba en el puerto {port}: arráncalo a mano si era tuyo",
+    "{path} is again as it was after":
+        "{path} vuelve a estar como quedó",
+    "the key {fp} is as it was":
+        "la llave {fp} está como estaba",
+    "{unit}: {verb}":
+        "{unit}: {verb}",
+    "package {pkg} as it was":
+        "paquete {pkg} como estaba",
+    "{user} as it was in {group}":
+        "{user} como estaba en {group}",
+    "account {user} as it was after":
+        "cuenta {user} como quedó",
+    "container {id} started again":
+        "contenedor {id} arrancado otra vez",
+    "account {user} removed again":
+        "cuenta {user} quitada otra vez",
+    "removing a package or creating an account again, when reverting what an account did, needs a second Arx account to approve it":
+        "quitar un paquete o volver a crear una cuenta, al revertir lo que hizo una cuenta, necesita que lo apruebe una segunda cuenta de Arx",
+    "nothing listened":
+        "no escuchaba nada",
+    "the port is blocked in the kernel (with expiry)":
+        "el puerto queda bloqueado en el núcleo (con caducidad)",
+    "port {port}/{proto} opened by {name}, blocked when reverting":
+        "puerto {port}/{proto} abierto por {name}, bloqueado al revertir",
+    "stop what listens on port {port} (its program to the vault first) and block the port":
+        "parar lo que escucha en el puerto {port} (antes, su programa a la bóveda) y bloquear el puerto",
+    "lock the account {name}: its password was changed and the one before cannot be put back (give it a new one)":
+        "bloquear la cuenta {name}: le cambiaron la contraseña y la de antes no se puede poner (dale una nueva)",
+    "it has no session now: nothing to freeze":
+        "no tiene ninguna sesión ahora: nada que congelar",
+    "its lock could not be checked: look at it (arx undo)":
+        "su bloqueo no se pudo comprobar: míralo (arx undo)",
+    "it had not been locked":
+        "no se había bloqueado",
+    "its address had not been blocked":
+        "su dirección no se había bloqueado",
+    "{path} is in its place":
+        "{path} está en su sitio",
+    "{path} is not in its place and Arx does not find it in the vault: look at arx undo":
+        "{path} no está en su sitio y Arx no lo encuentra en la bóveda: mira arx undo",
+    "nothing to undo":
+        "nada que deshacer",
+    "it had not been done":
+        "no se había hecho",
+    "{unit}: it enabled it; created by {who} on {when}: only if you name it":
+        "{unit}: la activó; la creó {who} el {when}: solo si la nombras",
+    "someone before Arx":
+        "alguien antes de Arx",
+    "Arx does not know which accounts of this server are yours (none bound to your Arx account). If {name} is not yours, add  notmine  at the end:  /contain {name} <code> notmine":
+        "Arx no sabe qué cuentas de este servidor son tuyas (ninguna ligada a tu cuenta de Arx). Si {name} no es tuya, añade  ajena  al final:  /contener {name} <código> ajena",
+    "Usage: /contain <account> [<6-digit code> [notmine]]":
+        "Uso: /contener <cuenta> [<código de 6 dígitos> [ajena]]",
+    "the last program that session ran before it went to root: never left out":
+        "el último programa que ejecutó esa sesión antes de pasar a root: nunca se deja fuera",
+    "also what affects another account (its key, group, password or lock), if named":
+        "también lo que afecta a otra cuenta (su llave, grupo, contraseña o bloqueo), si se nombra",
+    "also what changes the system (a package, a unit, sudoers, a system file), if named":
+        "también lo que cambia el sistema (un paquete, una unidad, sudoers, un fichero del sistema), si se nombra",
+    "also what could leave nobody who administers and can get in, if named":
+        "también lo que podría dejar sin nadie que administre y pueda entrar, si se nombra",
+    "{pkg} is what lets people in or keeps this server running: Arx never removes or downgrades it":
+        "{pkg} es lo que deja entrar o mantiene en marcha este servidor: Arx nunca lo quita ni lo baja de versión",
+    "it changed since the plan: not done (look at it again with  arx users revert {name})":
+        "cambió desde el plan: no se hace (vuelve a mirarlo con  arx users revert {name})",
+    "not enough room on the disk for the record of this step: not done":
+        "no hay sitio en el disco para el registro de este paso: no se hace",
+    "it could leave nobody who administers and can get in: not done (name it with --accept-lockout)":
+        "podría dejar sin nadie que administre y pueda entrar: no se hace (nómbralo con --accept-lockout)",
+    "it could leave nobody who administers and can get in: only with --accept-lockout":
+        "podría dejar sin nadie que administre y pueda entrar: solo con --accept-lockout",
+    "{pkg} is essential, required or protected for the package manager: never removed or downgraded":
+        "{pkg} es esencial, requerido o protegido para el gestor de paquetes: nunca se quita ni se baja de versión",
+    "the version of {pkg} it installed came from a security repository: going back is never proposed":
+        "la versión de {pkg} que instaló vino de un repositorio de seguridad: volver atrás nunca se propone",
+    "the copy of how it is now could not be kept: not done":
+        "la copia de cómo está ahora no se pudo guardar: no se hace",
+    "nobody who administers can get in now (accepted with --accept-lockout)":
+        "ahora no puede entrar nadie que administre (aceptado con --accept-lockout)",
+    "its intention is still pending: look at arx undo":
+        "su intención sigue pendiente: mira arx undo",
+    "it affects another account, {who}: choose it with --accept-others":
+        "afecta a otra cuenta, {who}: elígelo con --accept-others",
+    "{unit} is how people get into this server: choose it with --accept-system":
+        "{unit} es por donde se entra a este servidor: elígelo con --accept-system",
+    "these need it: {units}":
+        "lo necesitan: {units}",
+    "a key it added to another account is also a way to come back":
+        "una llave que puso en otra cuenta también es una forma de volver",
+    "it changes the system: choose it with --accept-system":
+        "cambia el sistema: elígelo con --accept-system",
+    "{id} affects another account: to do it, add  --accept-others":
+        "{id} afecta a otra cuenta: para hacerlo, añade  --accept-others",
+    "{id} changes the system: to do it, add  --accept-system":
+        "{id} cambia el sistema: para hacerlo, añade  --accept-system",
+    "{id} could leave nobody who administers and can get in: to do it, add  --accept-lockout":
+        "{id} podría dejar sin nadie que administre y pueda entrar: para hacerlo, añade  --accept-lockout",
+    "not enough room on the disk for the package manager: not done":
+        "no hay sitio en el disco para el gestor de paquetes: no se hace",
+    "{path} changed after the revert: Arx does not overwrite it (its version of after is in the vault: {sha})":
+        "{path} cambió después de revertirlo: Arx no lo pisa (su versión de después está en la bóveda: {sha})",
+    "package {pkg} and what it took, as they were":
+        "el paquete {pkg} y lo que arrastró, como estaban",
+    "one of the last programs that account ran before it went to root: never left out":
+        "uno de los últimos programas que ejecutó esa cuenta antes de pasar a root: nunca se deja fuera",
+    # gatestop (2): las unidades de Arx, como Arx las declara
+    # gatestop (3): los topes de las unidades de Arx y de los slices de encima, arx protect limits
+    "the limits of the slice above Arx's units were below what Arx needs ({what}): put back":
+        "los topes del slice de encima de las unidades de Arx estaban por debajo de lo que necesita Arx ({what}): "
+        "repuestos",
+    "a lower limit on the slice above (systemctl set-property system.slice) slows Arx down as much as one on its own "
+    "unit: look at who changed it":
+        "un tope más bajo en el slice de encima (systemctl set-property system.slice) frena a Arx tanto como uno en su "
+        "propia unidad: mira quién lo cambió",
+    # rev-integra (S1)
+    # rev-integra (N4)
+    # rc4 · puertas (doors): quién puede entrar y administrar
+    # rev-013 cierre · F4 (K1-K4)
+    "it changes what decides who can get in, and that cannot be computed ahead: only with --accept-lockout":
+        "cambia lo que decide quién puede entrar, y eso no se puede calcular de antemano: solo con --accept-lockout",
+    "together, {ids} could leave nobody who administers and can get in: to do it, add  --accept-lockout":
+        "juntos, {ids} podrían dejar sin nadie que administre y pueda entrar: para hacerlo, añade  --accept-lockout",
+    "together with the rest of the plan it could leave nobody who administers and can get in: only with "
+    "--accept-lockout":
+        "junto con el resto del plan podría dejar sin nadie que administre y pueda entrar: solo con --accept-lockout",
+    "together with the rest it could leave nobody who administers and can get in: not done (name it with "
+    "--accept-lockout)":
+        "junto con el resto podría dejar sin nadie que administre y pueda entrar: no se hace (nómbralo con "
+        "--accept-lockout)",
+    "its set-uid, set-gid or write for group and others were taken away":
+        "se le quitaron el set-uid, el set-gid o la escritura de grupo y de otros",
+    "it had been moved to the vault: it is back": "se había llevado a la bóveda: ha vuelto",
+    'the role is admin, subadmin or operator (there is only one superadmin: use transfer)':
+        'el rol es admin, subadmin u operator (superadmin hay uno solo: usa transfer)',
+    'for a subadmin: read, operate, decide, maintain, configure, window (an operator always has read and window)':
+        'para un subadmin: read, operate, decide, maintain, configure, window (un operator tiene siempre read y window)',
+    'invite someone as admin, subadmin or operator: they choose their own key':
+        'invitar a alguien como admin, subadmin u operator: elige su propia clave',
+    '✓ work window {id} open until {until} UTC for this session. Whoever looks after security is told now; what is dangerous is said at once, the rest goes into one summary when it closes:  sudo arx window close':
+        '✓ ventana de trabajo {id} abierta hasta las {until} UTC para esta sesión. Se avisa ya a quien lleva la seguridad; lo peligroso se dice al momento y lo demás va en un resumen al cerrarla:  sudo arx window close',
+    'a work window for the daily work of this server (with your Arx account)':
+        'una ventana de trabajo para el día a día de este servidor (con tu cuenta de Arx)',
+    'open a work window for this session':
+        'abrir una ventana de trabajo para esta sesión',
+    'from 5m to 8h (4h by default)':
+        'de 5m a 8h (4h si no se dice)',
+    'units, comma-separated (a name, or a prefix ending in *)':
+        'unidades, separadas por comas (un nombre, o un prefijo acabado en *)',
+    'folders or files, comma-separated':
+        'carpetas o ficheros, separados por comas',
+    'packages, comma-separated (or @upgrades)':
+        'paquetes, separados por comas (o @upgrades)',
+    'close your work window now (it only hardens)':
+        'cerrar ya tu ventana de trabajo (solo endurece)',
+    'the work windows open now':
+        'las ventanas de trabajo abiertas ahora',
+    'This needs root:  sudo arx window …':
+        'Esto necesita root:  sudo arx window …',
+    'A work window is opened with an Arx account and its second factor: create the accounts first (sudo arx account init <name>).':
+        'Una ventana de trabajo se abre con una cuenta de Arx y su segundo factor: crea antes las cuentas (sudo arx account init <nombre>).',
+    '✓ work window closed: {ids}. The summary goes to whoever looks after security.':
+        '✓ ventana de trabajo cerrada: {ids}. El resumen va a quien lleva la seguridad.',
+    'No work window is open.':
+        'No hay ninguna ventana de trabajo abierta.',
+    'any':
+        'cualquiera',
+    '  {id}  {account}  until {until} UTC  · {reason} · scope: {scope}':
+        '  {id}  {account}  hasta las {until} UTC  · {reason} · alcance: {scope}',
+    'say why, in 8 to 200 characters:  --reason "…"':
+        'di para qué, de 8 a 200 caracteres:  --reason "…"',
+    'the time is from 5 minutes to 8 hours (for example  --for 2h)':
+        'el tiempo va de 5 minutos a 8 horas (por ejemplo  --for 2h)',
+    'a scope has up to 32 units, paths and packages':
+        'un alcance tiene como mucho 32 unidades, rutas y paquetes',
+    'that is not the name of a unit':
+        'eso no es el nombre de una unidad',
+    "Arx's own units are never in a window":
+        'las unidades de Arx nunca entran en una ventana',
+    'a path is absolute':
+        'una ruta es absoluta',
+    'that path is too broad: give the folder of the work (for example /etc/nginx, not /etc)':
+        'esa ruta es demasiado amplia: da la carpeta del trabajo (por ejemplo /etc/nginx, no /etc)',
+    'Arx, its accounts and the doors into the server (sudoers, PAM, sshd, keys, passwd) are never in a window: a change there is said at once, as always':
+        'Arx, sus cuentas y las puertas del servidor (sudoers, PAM, sshd, llaves, passwd) nunca entran en una ventana: un cambio ahí se dice al momento, como siempre',
+    'that is not the name of a package (a name, a prefix ending in *, or @upgrades)':
+        'eso no es el nombre de un paquete (un nombre, un prefijo acabado en *, o @upgrades)',
+    "Arx's own package is never in a window":
+        'el paquete de Arx nunca entra en una ventana',
+    'the account was not authorized for this window':
+        'la cuenta no se autorizó para esta ventana',
+    'this terminal is not a login session the kernel can name: a window belongs to a session':
+        'esta terminal no es una sesión de login que el núcleo sepa nombrar: una ventana es de una sesión',
+    'there is no open work window of yours here':
+        'aquí no tienes ninguna ventana de trabajo abierta',
+    'packages':
+        'paquetes',
+    'programs no package installed, run':
+        'programas que no instaló ningún paquete, ejecutados',
+    'sensitive files':
+        'ficheros sensibles',
+    'scheduled tasks':
+        'tareas programadas',
+    'units':
+        'unidades',
+    'SSH keys':
+        'llaves SSH',
+    'ports opened':
+        'puertos abiertos',
+    'group memberships':
+        'pertenencias a grupos',
+    'passwords':
+        'contraseñas',
+    'sudo rules':
+        'reglas de sudo',
+    'commands as root':
+        'órdenes como root',
+    'containers':
+        'contenedores',
+    'actions counted without detail':
+        'acciones contadas sin detalle',
+    '▸ Arx: what each account did ({n} recorded action(s))':
+        '▸ Arx: lo que hizo cada cuenta ({n} acción(es) registrada(s))',
+    'One account:  /actions <account>':
+        'Una cuenta:  /acciones <cuenta>',
+    'Arx has recorded nothing done by {name} in the last {days} days.':
+        'Arx no ha registrado nada hecho por {name} en los últimos {days} días.',
+    '▸ Arx: what {name} did in the last {days} days ({n} action(s) · {s} strong · {w} weak):':
+        '▸ Arx: lo que hizo {name} en los últimos {days} días ({n} acción(es) · {s} fuerte(s) · {w} débil(es)):',
+    '  · {what}: {n} ({s} strong, {w} weak)':
+        '  · {what}: {n} ({s} fuerte(s), {w} débil(es))',
+    '  the last: {when}':
+        '  la última: {when}',
+    'The detail, on the server:  arx users actions {name}  ·  to contain it:  /contain {name}':
+        'El detalle, en el servidor:  arx users actions {name}  ·  para contenerla:  /contener {name}',
+    'Arx keeps watching as always; if it is not that person, contain the account':
+        'Arx sigue vigilando como siempre; si no es esa persona, contén la cuenta',
+    'what the session did is in the action log; what was not accepted stays open':
+        'lo que hizo la sesión está en el registro de acciones; lo que no se aceptó sigue abierto',
+    '🧱 Contain the account':
+        '🧱 Contener la cuenta',
+    'contain the account {user}':
+        'contener la cuenta {user}',
+    'it expired':
+        'venció su plazo',
+    'closed from its session':
+        'cerrada desde su sesión',
+    'another one was opened':
+        'se abrió otra',
+    'the account was contained':
+        'se contuvo la cuenta',
+    '{units} unit(s), {paths} path(s), {packages} package(s)':
+        '{units} unidad(es), {paths} ruta(s), {packages} paquete(s)',
+    'closed by {name}':
+        'la cerró {name}',
+    'Work window {id} of {account} ({user}) closed: {how} · {since}–{until} UTC · for: {reason}':
+        'Ventana de trabajo {id} de {account} ({user}) cerrada: {how} · {since}–{until} UTC · para: {reason}',
+    'The detail, on the server:  arx users actions {user}':
+        'El detalle, en el servidor:  arx users actions {user}',
+    'Its session did {n} action(s): {kinds}':
+        'Su sesión hizo {n} acción(es): {kinds}',
+    'Its session did nothing Arx records.':
+        'Su sesión no hizo nada de lo que Arx registra.',
+    'While it was open, Arx raised {n} high or critical alert(s) on the server: /findings':
+        'Mientras estuvo abierta, Arx dio {n} aviso(s) altos o críticos en el servidor: /hallazgos',
+    '{account} ({user}) opened a work window until {until} UTC for: {reason} · scope: {scope}':
+        '{account} ({user}) abrió una ventana de trabajo hasta las {until} UTC para: {reason} · alcance: {scope}',
+    "this session's account of the server is yours: from the chat it is never contained by default":
+        'la cuenta del servidor de esta sesión es tuya: desde el chat nunca se contiene por defecto',
+    "✓ {user} (uid {uid}) is {name}'s account on this server: from the chat it is never contained by default.":
+        '✓ {user} (uid {uid}) es la cuenta de {name} en este servidor: desde el chat nunca se contiene por defecto.',
+    '⚠ This terminal is not a login session the kernel can name: log in with your own account of the server and run it again.':
+        '⚠ Esta terminal no es una sesión de login que el núcleo sepa nombrar: entra con tu propia cuenta del servidor y vuelve a lanzarlo.',
+    "telegram: Arx does not know which accounts of this server are {names}'s: containing from the chat would ask which ones are not yours":
+        'telegram: Arx no sabe qué cuentas de este servidor son de {names}: contener desde el chat preguntaría cuáles no son tuyas',
+    'from a session of that person:  sudo arx account bind':
+        'desde una sesión de esa persona:  sudo arx account bind',
+    '✋ Close the window':
+        '✋ Cerrar la ventana',
+    'close the work window {ref}':
+        'cerrar la ventana de trabajo {ref}',
+    '✓ Work window {id} closed. Its summary goes to whoever looks after security.':
+        '✓ Ventana de trabajo {id} cerrada. Su resumen va a quien lleva la seguridad.',
+    'That work window was already closed.':
+        'Esa ventana de trabajo ya estaba cerrada.',
+    'an origin never seen for that person':
+        'un origen nunca visto para esa persona',
+    'an hour with nothing of theirs in 30 days':
+        'una hora sin nada suyo en 30 días',
+    'a place none of their windows came from':
+        'un sitio del que no vino ninguna de sus ventanas',
+    '▸ Work window {id} of {account} · for: {reason}':
+        '▸ Ventana de trabajo {id} de {account} · para: {reason}',
+    '\n  Accept by number:  sudo arx window accept {id} 1,3   ·   all that is proposed in this exact list:  sudo arx window accept {id} --all {w}':
+        '\n  Aceptar por número:  sudo arx window accept {id} 1,3   ·   todo lo propuesto de esta misma lista:  sudo arx window accept {id} --all {w}',
+    'what a window proposes and what was said at once, numbered':
+        'lo que propone una ventana y lo que se avisó al momento, numerado',
+    'accept some of what a window proposes (decide): by number, or all of the list you saw with its witness':
+        'aceptar parte de lo que propone una ventana (decide): por número, o toda la lista que viste con su testigo',
+    'it is that person (decide): the signals of a stolen account were a false alarm':
+        'es esa persona (decide): las señales de cuenta robada eran una falsa alarma',
+    'This needs an Arx account (create the first with:  arx account init <name>).':
+        'Esto necesita una cuenta de Arx (crea la primera con:  arx account init <nombre>).',
+    '✓ Window {id}: it is that person. What it proposes goes into its summary again.':
+        '✓ Ventana {id}: es esa persona. Lo que propone vuelve a ir a su resumen.',
+    'Proposed as acceptable: {n} (nothing is accepted by itself)':
+        'Propuesto como aceptable: {n} (nada se acepta solo)',
+    'Said at once: {b} dangerous, {a} handled as an attack':
+        'Avisado al momento: {b} peligroso(s), {a} tratado(s) como ataque',
+    'High or critical alerts while it was open: {mine} of that session, {other} not':
+        'Avisos altos o críticos mientras estuvo abierta: {mine} de esa sesión, {other} no',
+    'To review and accept, on the server:  sudo arx window review {id}':
+        'Para revisar y aceptar, en el servidor:  sudo arx window review {id}',
+    '  Nothing left to review in it.':
+        '  No queda nada que revisar en ella.',
+    'proposed':
+        'propuesto',
+    'dangerous: only one by one':
+        'peligroso: solo uno a uno',
+    '  Nothing to accept.':
+        '  Nada que aceptar.',
+    'in the work window {id} of {account}':
+        'en la ventana de trabajo {id} de {account}',
+    'Signals when it opened: {s}':
+        'Señales al abrirla: {s}',
+    '⚠ The list changed since you saw it: look at it again (sudo arx window review {id}).':
+        '⚠ La lista cambió desde que la viste: mírala otra vez (sudo arx window review {id}).',
+    '⚠ Give the numbers of  sudo arx window review {id}  (for example 1,3).':
+        '⚠ Da los números de  sudo arx window review {id}  (por ejemplo 1,3).',
+    '{detail}: not something Arx accepts here; it follows its own path (arx findings)':
+        '{detail}: no es algo que Arx acepte aquí; sigue su propio camino (arx findings)',
+    'confirmed by {name}':
+        'confirmado por {name}',
+    'its session ended':
+        'acabó su sesión',
+    'the codes of its Arx account were taken back':
+        'se retiraron los códigos de su cuenta de Arx',
+    '‹address›':
+        '‹dirección›',
+    '‹path›':
+        '‹ruta›',
+    '‹key›':
+        '‹llave›',
+    '· {name} · {level} — {phrase}':
+        '· {name} · {level} — {phrase}',
+    '▸ Arx: accounts and permissions ({n} accounts)':
+        '▸ Arx: cuentas y permisos ({n} cuentas)',
+    'One account:  /user <account>':
+        'Una cuenta:  /usuario <cuenta>',
+    'There is no account {name} on this server. See them all with:  /users':
+        'No hay ninguna cuenta {name} en este servidor. Míralas todas con:  /usuarios',
+    '/actions {name} · /explain {name} · /contain {name}':
+        '/acciones {name} · /explicar {name} · /contener {name}',
+    'Recommendation: {r}':
+        'Recomendación: {r}',
+    'With your AI, on the server:  sudo arx users explain {name}':
+        'Con tu IA, en el servidor:  sudo arx users explain {name}',
+    '{n} signal(s)':
+        '{n} señal(es)',
+    '  … and {n} more: arx users on the server':
+        '  … y {n} más: arx users en el servidor',
+    '  {n} account(s) cannot log in or act':
+        '  {n} cuenta(s) no pueden entrar ni actuar',
+    '▸ {name} · {level} — "{phrase}", because {because}.':
+        '▸ {name} · {level} — «{phrase}», porque {because}.',
+    'What gives it that level:':
+        'Lo que le da ese nivel:',
+    'What does not fit:':
+        'Lo que no encaja:',
+    'Usage: {cmd} <account>':
+        'Uso: {cmd} <cuenta>',
+    'Usage: /window [close <id>]':
+        'Uso: /ventana [cerrar <id>]',
+    '👤 See its card':
+        '👤 Ver su ficha',
+    '📋 See the list':
+        '📋 Ver la lista',
+    '✓ Accept all of the list':
+        '✓ Aceptar todo lo de la lista',
+    'see the card of {user}':
+        'ver la ficha de {user}',
+    'see what the window {ref} proposes':
+        'ver lo que propone la ventana {ref}',
+    'accept all that the window {ref} proposes, in the list that was seen':
+        'aceptar todo lo que propone la ventana {ref}, en la lista que se vio',
+    '▸ Arx: work windows open now ({n})':
+        '▸ Arx: ventanas de trabajo abiertas ahora ({n})',
+    'Close one:  /window close <id>':
+        'Cerrar una:  /ventana cerrar <id>',
+    'Nothing left to review in the window {id}.':
+        'No queda nada que revisar en la ventana {id}.',
+    '▸ Window {id}: {n} to review (witness {w})':
+        '▸ Ventana {id}: {n} por revisar (testigo {w})',
+    'The detail and one by one, on the server:  sudo arx window review {id}':
+        'El detalle y uno a uno, en el servidor:  sudo arx window review {id}',
+    'Accepted {n} of {m} proposed in the window {id}; the rest follows its own path.':
+        'Aceptado {n} de {m} propuesto(s) en la ventana {id}; lo demás sigue su propio camino.',
+    'The list changed since it was seen: nothing was accepted. Look at it again.':
+        'La lista cambió desde que se vio: no se aceptó nada. Mírala otra vez.',
+    '· {id} · {account} · until {until} UTC · {reason} · scope: {scope}':
+        '· {id} · {account} · hasta las {until} UTC · {reason} · alcance: {scope}',
+    "from Arx's template (the {n} explanations of the AI of today for this account are used up)":
+        'de la plantilla de Arx (las {n} explicaciones de la IA de hoy para esta cuenta ya se usaron)',
+    '📋 Arx reviewed this server after installing: {sentence} The whole report, on the server:  sudo arx report':
+        '📋 Arx revisó este servidor al instalarse: {sentence} El informe entero, en el servidor:  sudo arx report',
+    '--person for console is the name given with  arx console person add  (2-32: lowercase, digits, . - _)':
+        '--person para console es el nombre que se dio con  arx console person add  (2-32: minúsculas, dígitos, . - _)',
+    'For {p}: open the console screen in the browser BY NAME, choose «Add a passkey» and type this code. It works once, for 15 minutes:':
+        'Para {p}: abre la pantalla de la consola en el navegador POR SU NOMBRE, elige «Añadir una passkey» y teclea este código. Vale una vez, durante 15 minutos:',
+    'The passkey must ask for their PIN, fingerprint or face (user verification): that is its second factor. Then, on each server:  sudo arx account channel console <their account> --person {p}':
+        'La passkey tiene que pedir su PIN, su huella o su cara (verificación de usuario): ese es su segundo factor. Después, en cada servidor:  sudo arx account channel console <su cuenta> --person {p}',
+    'the persons of the console: each one with a passkey of their own':
+        'las personas de la consola: cada una con su propia passkey',
+    'a one-time code for that person to add their passkey from their browser':
+        'un código de un solo uso para que esa persona añada su passkey desde su navegador',
+    'the persons and their passkeys':
+        'las personas y sus passkeys',
+    'their passkeys and their sessions go':
+        'se quitan sus passkeys y sus sesiones',
+    "A person's name is 2-32 characters: lowercase, digits, . - _ (it starts with a letter).":
+        'El nombre de una persona tiene de 2 a 32 caracteres: minúsculas, dígitos, . - _ (empieza por una letra).',
+    'No person yet:  arx console person add <name>':
+        'Aún no hay ninguna persona:  arx console person add <nombre>',
+    '  {p}: {n} passkey(s) · on each server:  sudo arx account channel console <account> --person {p}':
+        '  {p}: {n} passkey(s) · en cada servidor:  sudo arx account channel console <cuenta> --person {p}',
+    '✓ {p}: {n} passkey(s) and their sessions removed.':
+        '✓ {p}: quitadas {n} passkey(s) y sus sesiones.',
+    '{p} has no passkey here.':
+        '{p} no tiene ninguna passkey aquí.',
+    'one person: for telegram, their Telegram user id (orders from a group); for console, the name of their passkey on the console (arx console person add)':
+        'una persona: en telegram, su id de usuario de Telegram (órdenes desde un grupo); en console, el nombre de su passkey en la consola (arx console person add)',
+    'Usage: /revert <account> [<fingerprint> <code>]':
+        'Uso: /revertir <cuenta> [<huella> <código>]',
+    'Usage: /revert approve <id> <code>':
+        'Uso: /revertir aprobar <id> <código>',
+    '[x] is reverted with  /revert {name} {fp} <code>  (the plan is worked out again then: if it changed, it is shown again). Choosing and the rest, on the server:  arx users revert {name}':
+        '[x] se revierte con  /revertir {name} {fp} <código>  (el plan se vuelve a calcular entonces: si cambió, se enseña otra vez). Elegir y lo demás, en el servidor:  arx users revert {name}',
+    'The details and how to undo it, on the server:  arx users revert {name} --undo':
+        'El detalle y cómo deshacerlo, en el servidor:  arx users revert {name} --undo',
+    '▸ Arx: reverting what {name} did ({n} step(s); nothing has been changed):':
+        '▸ Arx: revertir lo que hizo {name} ({n} paso(s); no se ha cambiado nada):',
+    'Page {p} of {n}:  /revert {name} {next}':
+        'Página {p} de {n}:  /revertir {name} {next}',
+    'Nothing marked to revert from the chat. Choosing, on the server:  arx users revert {name}':
+        'No hay nada marcado para revertir desde el chat. Elegir, en el servidor:  arx users revert {name}',
+    'Reverted of {name}:':
+        'Revertido de {name}:',
+    'Reverted of {name} (approved by two people):':
+        'Revertido de {name} (aprobado por dos personas):',
+    'Noted: this needs a second person with decide (revert.double_approval). They approve it with  /revert approve {id} <code>  within 30 minutes.':
+        'Apuntado: esto necesita una segunda persona con decide (revert.double_approval). Lo aprueba con  /revertir aprobar {id} <código>  en 30 minutos.',
+    'No revert waiting for approval with id {id}.':
+        'No hay ninguna reversión esperando aprobación con id {id}.',
+    "The second approval is someone else's: the same person cannot give both.":
+        'La segunda aprobación es de otra persona: la misma no puede dar las dos.',
+    'The plan changed since it was shown: nothing was reverted. This is it now:':
+        'El plan cambió desde que se enseñó: no se revirtió nada. Así está ahora:',
+    'contain it, or say it is legitimate (with your code: it is kept in the log)':
+        'contenla, o di que es legítima (con tu código: queda en el registro)',
+    'account {user} ({level}) has what does not fit: {list}':
+        'la cuenta {user} ({level}) tiene lo que no encaja: {list}',
+    'signals like these are how a stolen or planted account shows: contain it, or say it is legitimate':
+        'señales así son como se nota una cuenta robada o plantada: contenla, o di que es legítima',
+    'Nothing to accept.':
+        'Nada que aceptar.',
+    '{by} said the signals {list} of {name} are legitimate':
+        '{by} dijo que las señales {list} de {name} son legítimas',
+    '✓ It is legitimate':
+        '✓ Es legítimo',
+    'take the signals of {user} as legitimate':
+        'tomar como legítimas las señales de {user}',
+    '⏳ Keep it longer':
+        '⏳ Guardarlo más tiempo',
+    '📦 Export or mail it':
+        '📦 Exportarlo o mandarlo',
+    'keep the account action log {days} days':
+        'guardar el registro de acciones de las cuentas {days} días',
+    'how to export or mail what reached the retention':
+        'cómo exportar o mandar lo que llegó a la retención',
+    'On the server, with your Arx account:  sudo arx users expired export  (to a file)  ·  sudo arx users expired mail --to <address>  ·  or keep them longer:  sudo arx users retention --days N':
+        'En el servidor, con tu cuenta de Arx:  sudo arx users expired export  (a un fichero)  ·  sudo arx users expired mail --to <dirección>  ·  o guardarlo más tiempo:  sudo arx users retention --days N',
+    'This chat is not linked to an Arx account: there is no window of yours to see.':
+        'Este chat no está ligado a una cuenta de Arx: no hay ninguna ventana tuya que ver.',
+    '▸ Arx: the work windows of {account}':
+        '▸ Arx: las ventanas de trabajo de {account}',
+    'open until {until} UTC':
+        'abierta hasta las {until} UTC',
+    '  None in the last day.':
+        '  Ninguna en el último día.',
+    'A window is opened from the session it belongs to, on the server, with your code:  sudo arx window open --reason "…" --for 2h  ·  close one from here:  /operator close <id>':
+        'Una ventana se abre desde la sesión a la que pertenece, en el servidor, con tu código:  sudo arx window open --reason "…" --for 2h  ·  cerrar una desde aquí:  /operador cerrar <id>',
+    'That work window is not yours: whoever looks after security closes it with  /window close <id>':
+        'Esa ventana de trabajo no es tuya: la cierra quien lleva la seguridad con  /ventana cerrar <id>',
+    'closed, the window':
+        'cerrada',
+    'the package manager does not answer, it may be a unit of a package: only if you name it':
+        'el gestor de paquetes no contesta, puede ser una unidad de un paquete: solo si la nombras',
+    'Arx or the server restarted, and a window does not outlive that':
+        'Arx o el servidor se reinició, y una ventana no pasa de ahí',
+    'There was more than the {n} its list keeps: the rest was said as any other alert':
+        'Hubo más de los {n} que guarda su lista: lo demás se avisó como cualquier otro aviso',
+    '  Shown: {n} of {total}. Accepting from here takes only what this message proposes.':
+        '  Se enseñan {n} de {total}. Aceptar desde aquí toma solo lo que propone este mensaje.',
+    '📋 See the next ones':
+        '📋 Ver los siguientes',
+    'and {n} more (arx users explain {user})':
+        'y {n} más (arx users explain {user})',
+    '✓ The signals {list} of {name} are taken as legitimate: these are not said again, and any other is (Arx keeps watching the account).':
+        '✓ Las señales {list} de {name} se dan por legítimas: estas no se repiten, y cualquier otra sí se avisa (Arx sigue vigilando la cuenta).',
+    'The account action log is kept {n} days already: nothing was changed.':
+        'El registro de acciones de cuentas ya se guarda {n} días: no se cambió nada.',
+    'Whoever asked for it first may no longer decide: nothing was reverted. Ask for it again.':
+        'Quien lo pidió primero ya no puede decidir: no se revirtió nada. Pídelo otra vez.',
+    'Arx does not know which accounts of this server are yours (none bound to your Arx account). If {name} is not yours, tick «it is not mine» and send it again.':
+        'Arx no sabe qué cuentas de este servidor son tuyas (ninguna ligada a tu cuenta de Arx). Si {name} no es tuya, marca «no es mía» y envíalo otra vez.',
+    'There is nothing of {name} to contain from here; the details, on the server:  arx users contain {name}':
+        'No hay nada de {name} que contener desde aquí; el detalle, en el servidor:  arx users contain {name}',
+    'Account {name} was NOT contained: nothing of the plan could be done.':
+        'NO se contuvo la cuenta {name}: no se pudo hacer nada del plan.',
+    'The details, on the server:  arx users contain {name}':
+        'El detalle, en el servidor:  arx users contain {name}',
 }

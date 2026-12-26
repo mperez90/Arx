@@ -152,7 +152,7 @@ class ArxWritesItsOwnDropin(unittest.TestCase):
         with mock.patch.object(config_cli, "_word_ok", lambda cfg, key, new: True), \
                 mock.patch("arx.config.load_config", lambda: {}), mock.patch("arx.config.save_config"), \
                 mock.patch("arx.modules.response.record"), \
-                mock.patch("arx.accounts.last_announced", lambda *a, **kw: {}):
+                mock.patch("arx.accounts.last_announced", lambda *a, **kw: None):
             ok, _msg = config_cli.change("network.proxy", "http://proxy:3128")
         self.assertTrue(ok)
         self.assertTrue(os.path.exists(self.path))

@@ -22,6 +22,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+import re
 import struct
 import sys
 import threading
@@ -58,10 +59,18 @@ SYS_UNSHARE = {"x86_64": 272, "aarch64": 97}
 SYS_SETNS = {"x86_64": 308, "aarch64": 268}
 CLONE_FS, CLONE_NEWNS = 0x200, 0x20000
 # las opciones del superbloque de cgroup2 son de todo el sistema (kernel/cgroup/cgroup.c, apply_cgroup_root_flags):
-# todas, sin lista cerrada, menos rw/ro y las que añade un LSM a la línea (seclabel y los contextos de SELinux, Smack)
-CG2_SKIP = ("rw", "ro", "seclabel")
+# todas, sin lista cerrada, menos rw y las que añade un LSM a la línea (seclabel y los contextos de SELinux, Smack).
+# «ro» cuenta: es el superbloque entero en solo lectura, no un montaje (un bind ro de un contenedor lo dice antes del
+# « - » de mountinfo, y ahí no se mira)
+CG2_SKIP = ("rw", "seclabel")
 CG2_SKIP_PREFIX = ("context=", "fscontext=", "defcontext=", "rootcontext=", "smackfs")
 MOUNTINFOS = ("/proc/self/mountinfo", "/proc/1/mountinfo")
+# lo que systemd (PID 1) pone al montar /sys/fs/cgroup en la jerarquía unificada, y desde qué versión (su mount-setup.c:
+# de src/core hasta la 247, de src/shared desde la 248). Si el núcleo no admite una, la deja: hasta la 253, volviendo a
+# montar sin ella; desde la 254, preguntando antes al núcleo
+SYSTEMD_CG2 = (("nsdelegate", 235), ("memory_recursiveprot", 247), ("memory_hugetlb_accounting", 259))
+CG2_FEATURES = "/sys/kernel/cgroup/features"
+CG2_KERNEL = (("nsdelegate", (4, 13)), ("memory_recursiveprot", (5, 7)))   # desde qué núcleo, siempre
 INIT_CGROUP_NS = 0xEFFFFFFB    # el inodo del espacio de cgroups inicial (include/linux/proc_ns.h)
 
 
@@ -271,13 +280,34 @@ def cgroup2_options(paths=None) -> list[str] | None:
     return None if got is None else got[1]
 
 
+def cgroup2_supported(path: str | None = None, release: str | None = None) -> set[str]:
+    """Las opciones de cgroup2 que admite este núcleo: las de /sys/kernel/cgroup/features y, por su versión, las que
+    lleva siempre (también si ese fichero no se puede leer)."""
+    out: set[str] = set()
+    try:
+        with open(CG2_FEATURES if path is None else path, encoding="ascii", errors="replace", newline="\n") as f:
+            out = set(f.read(1 << 16).split())
+    except OSError:
+        pass
+    m = re.match(r"(\d+)\.(\d+)", os.uname().release if release is None else release)
+    if m:
+        out |= {o for o, since in CG2_KERNEL if (int(m.group(1)), int(m.group(2))) >= since}
+    return out
+
+
+def systemd_options(version: int | None, supported: set[str]) -> list[str]:
+    """Las opciones con las que un systemd de esa versión monta la jerarquía unificada en un núcleo que admite
+    `supported`."""
+    return [o for o, since in SYSTEMD_CG2 if version is not None and version >= since and o in supported]
+
 
 def _reconfigure(want: list[str], path: str) -> None:
-    """fspick + FSCONFIG_CMD_RECONFIGURE con exactamente las opciones `want` (las de todo el sistema). Solo desde
+    """fspick + FSCONFIG_CMD_RECONFIGURE con exactamente las opciones `want` (las de todo el sistema) y de escritura: sin
+    decir «rw», un superbloque en solo lectura se queda así. Solo desde
     restore_options, y esta solo desde el guardián (lo fija una guardiana): el gate no reconfigura superbloques."""
     fd = _syscall(SYS_FSPICK, ctypes.c_int(-100), ctypes.c_char_p(os.fsencode(path)), ctypes.c_uint(FSPICK_CLOEXEC))
     try:
-        for o in want:   # cada opción: una bandera, o «clave=valor» como cadena
+        for o in ("rw", *want):   # cada opción: una bandera, o «clave=valor» como cadena
             key, eq, val = o.partition("=")
             cmd, value = (FSCONFIG_SET_STRING, ctypes.c_char_p(val.encode())) if eq else (FSCONFIG_SET_FLAG, None)
             _syscall(SYS_FSCONFIG, ctypes.c_int(fd), ctypes.c_uint(cmd), ctypes.c_char_p((key if eq else o).encode()),

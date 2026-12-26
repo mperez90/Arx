@@ -15,7 +15,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx import accounts, config  # noqa: E402
+from arx import accounts, config, obstime  # noqa: E402
 from arx.modules import remote, selfprotect  # noqa: E402
 from test_0112_cuentas_gate import KEY, _Gate, code_at  # noqa: E402
 from test_0112_cuentas_llaves import TestKey  # noqa: E402
@@ -104,8 +104,10 @@ class S5_PassesBoundToTheOperation(_Gate):
 
     def test_it_lasts_two_minutes(self):
         c = self.creds("maintain", "protect unlock")
-        later = time.time() + selfprotect.GRANT_TTL_S + 1
-        with mock.patch.object(selfprotect.time, "time", lambda: later):
+        later, real = selfprotect.GRANT_TTL_S + 1, obstime._readings
+        wall = time.time() + later
+        with mock.patch.object(selfprotect.time, "time", lambda: wall), \
+                mock.patch.object(obstime, "_readings", lambda: (wall, real()[1] + later, real()[2])):
             self.assertFalse(self.ask({"op": "unlock", **c.gate})["ok"])
         self.assertLessEqual(selfprotect.GRANT_TTL_S, 120)
 

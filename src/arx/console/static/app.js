@@ -57,6 +57,12 @@ const TX = {
     "Las acciones están apagadas en este servidor (arx console actions on, allí)."],
   more: ["Older", "Anteriores"], minSev: ["Minimum severity", "Gravedad mínima"], kind: ["Kind", "Tipo"],
   why: ["Why", "Por qué"], action: ["Response", "Respuesta"], sensors: ["Sensors", "Sensores"],
+  person: ["{p}", "{p}"], users: ["Accounts", "Usuarios"], windows: ["Work windows", "Ventanas"], contain: ["Contain", "Contener"],
+  notMine: ["It is not mine (it is not an account I use on that server)", "No es mía (no es una cuenta que yo use en ese servidor)"],
+  work_close: ["Close", "Cerrar"], signals: ["Signals", "Señales"], until: ["Until", "Hasta"],
+  reason: ["Reason", "Motivo"], proposed: ["Proposed", "Propuesto"], dangerous: ["Said at once", "Avisado al momento"],
+  open: ["open", "abierta"], codeContain: ["Your 6-digit code (containing an account always asks for it)",
+    "Tu código de 6 dígitos (contener una cuenta lo pide siempre)"],
   chain: ["Log copy", "Copia del registro"], lines: ["{n} lines", "{n} líneas"], muted: ["alerts muted", "avisos silenciados"],
   brake: ["SAFETY BRAKE", "FRENO DE SEGURIDAD"], paused: ["paused", "en pausa"], stalled: ["guard stalled", "guardián parado"],
   ip: ["IP address", "Dirección IP"], hours: ["Hours (1-24)", "Horas (1-24)"], limit: ["{n} of {max} servers (Core)", "{n} de {max} servidores (Core)"],
@@ -105,9 +111,11 @@ async function api(method, path, body) {
 }
 
 // ── vistas ───────────────────────────────────────────────────────────────────
+let PERSON = null;   // 0.1.3 (F5): who is in, by their passkey (what they do goes with their name)
 function nav(logged) {
   const n = clear(document.getElementById("nav"));
   if (!logged) return;
+  if (PERSON) n.append(el("span", { class: "muted" }, t("person", { p: PERSON })));
   n.append(el("button", { on: { click: () => go("#/") } }, t("fleet")),
            el("button", { on: { click: () => go("#/witness") } }, t("witness")),
            el("button", { on: { click: logout } }, t("logout")));
@@ -283,6 +291,9 @@ async function host(aid) {
   tab("incidents", t("incidents"), (b) => incidents(b, aid, null));
   tab("pending", t("pending") + " (" + (h.pending || []).length + ")", (b) => pendingView(b, h));
   tab("undoable", t("undoable") + " (" + (h.undoable || []).length + ")", (b) => undoView(b, h));
+  tab("users", t("users") + " (" + (h.users || []).length + ")", (b) => usersView(b, h));
+  tab("windows", t("windows") + " (" + (h.windows || []).filter((w) => !w.closed_by && w.until * 1000 > Date.now()).length + ")",
+      (b) => windowsView(b, h));
   tab("results", t("results"), (b) => resultsView(b, h));
   const tools = el("div", { class: "row" },
     el("button", { class: "btn", disabled: !h.actions, on: { click: () => askAction(h, "mute", null) } }, t("mute")),
@@ -366,6 +377,35 @@ function undoView(box, h) {
   box.append(el("div", { class: "card" }, rows.length ? el("table", {}, el("tbody", {}, rows)) : el("p", { class: "muted" }, t("none"))));
 }
 
+// 0.1.3 (F5): the accounts of that server and its work windows
+function usersView(box, h) {
+  const rows = (h.users || []).map((u) => el("tr", {},
+    el("td", {}, el("span", { class: "pill lvl-" + u.level }, u.level_name)),
+    el("td", {}, el("div", { class: "detail" }, u.name + " — " + u.phrase),
+      el("div", { class: "muted" }, u.because),
+      ...(u.signals || []).map((s) => el("div", { class: "warn" }, "⚠ " + s))),
+    el("td", {}, u.level >= 1 ? el("button", { class: "btn small", disabled: !h.actions,
+      on: { click: () => askAction(h, "contain", u.name) } }, t("contain")) : null)));
+  box.append(el("div", { class: "card" }, rows.length ? el("table", {}, el("tbody", {}, rows)) : el("p", { class: "muted" }, t("none"))));
+}
+
+function windowsView(box, h) {
+  const now = Date.now() / 1000;
+  const rows = (h.windows || []).map((w) => {
+    const open = !w.closed_by && w.until > now;
+    return el("tr", {},
+      el("td", {}, w.id), el("td", {}, w.account),
+      el("td", {}, el("div", { class: "detail" }, w.reason),
+        el("div", { class: "muted" }, (open ? t("open") : w.closed_by || "") + " · " + t("until") + " " +
+          new Date(w.until * 1000).toISOString().slice(11, 16) + " UTC"),
+        ...(w.signals || []).map((s) => el("div", { class: "warn" }, "⚠ " + s))),
+      el("td", {}, t("proposed") + " " + w.proposed + " · " + t("dangerous") + " " + (w.dangerous + w.attack)),
+      el("td", {}, open ? el("button", { class: "btn small", disabled: !h.actions,
+        on: { click: () => askAction(h, "work_close", w.id) } }, t("work_close")) : null));
+  });
+  box.append(el("div", { class: "card" }, rows.length ? el("table", {}, el("tbody", {}, rows)) : el("p", { class: "muted" }, t("none"))));
+}
+
 function resultsView(box, h) {
   const rows = (h.results || []).slice().reverse().map((r) => el("tr", {},
     el("td", { class: r.ok ? "ok" : "error" }, r.ok ? "✓" : "✗"), el("td", { class: "detail" }, r.msg),
@@ -377,24 +417,29 @@ function askAction(h, action, ref) {
   const d = clear(document.getElementById("dialog"));
   // endurecer no pide nada. Aflojar: donde el servidor lo guarda como petición (0.1.2), tampoco viaja ningún código
   // por la consola: se confirma por otro camino; donde no, el código como antes. Confirmar lo pedido por otro canal sí
-  const loosens = !["block", "hold", "permanent", "confirm"].includes(action);
+  const loosens = !["block", "hold", "permanent", "confirm", "contain", "work_close"].includes(action);
   const asks = loosens && h.loosen === "confirm";
-  const needsCode = action === "confirm" || (loosens && !asks);
+  const needsCode = action === "confirm" || action === "contain" || (loosens && !asks);
   const refInput = ref === null ? el("input", { type: "text", placeholder: action === "mute" ? t("hours") : t("ip") }) : null;
   const code = needsCode ? el("input", { type: "text", inputmode: "numeric", maxlength: 6, autocomplete: "one-time-code",
-                                         placeholder: action === "confirm" ? t("codeConsole") : t("code") }) : null;
+                                         placeholder: action === "confirm" ? t("codeConsole") :
+                                           action === "contain" ? t("codeContain") : t("code") }) : null;
+  // contener: el servidor no contiene la cuenta de quien lo pide; si no sabe cuáles son las suyas, se dice aquí
+  const notMine = action === "contain" ? el("input", { type: "checkbox" }) : null;
   const err = el("div", { class: "error" });
   const close = () => d.classList.add("hidden");
   const send = async () => {
     const r = ref !== null ? ref : refInput.value.trim();
     const c = code ? code.value.trim() : "";
     if (needsCode && !/^\d{6}$/.test(c)) { err.textContent = t("badCode"); return; }
-    const out = await api("POST", "/api/action", { id: h.id, action, ref: r, code: c }).catch(() => null);
+    const out = await api("POST", "/api/action", { id: h.id, action, ref: r, code: c,
+      ...(notMine && notMine.checked ? { not_mine: true } : {}) }).catch(() => null);
     if (out && out.status === 200) { err.className = "ok"; err.textContent = t("queued"); setTimeout(close, 2500); }
     else err.textContent = (out && out.data.error) || "error";
   };
   d.append(el("div", { class: "card" }, el("h2", {}, t(action) + (ref ? " · " + ref : "")),
-    el("p", { class: "muted" }, h.host), asks ? el("p", { class: "muted" }, t("willAsk")) : null, refInput, code, err,
+    el("p", { class: "muted" }, h.host), asks ? el("p", { class: "muted" }, t("willAsk")) : null, refInput, code,
+    notMine ? el("label", { class: "muted" }, notMine, " " + t("notMine")) : null, err,
     el("div", { class: "row" }, el("button", { class: "btn", on: { click: close } }, t("cancel")),
       el("button", { class: "btn primary", on: { click: send } }, t("send")))));
   d.classList.remove("hidden");
@@ -422,6 +467,7 @@ async function route() {
       return;
     }
     CSRF = s.data.csrf;
+    PERSON = s.data.person || null;
   }
   nav(true);
   const h = location.hash || "#/";

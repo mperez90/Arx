@@ -19,9 +19,14 @@ Lo que hace este módulo, desde el MISMO hilo del conector de procesos (execwatc
     congelan, y el barrido lo registra como contención reversible (`arx undo`). La historia del actor hereda la cuenta
     de origen (`origin_of`): lo que haga ese root, y sus hijos, es de `test`.
   · `PROC_EVENT_PTRACE`: alguien se engancha a sshd, sudo, un agente de claves… (H5), sin depender de auditd.
+  · Un programa que da poderes solo es la razón si los dio su exec: el aviso de credenciales sale de dentro del exec, así
+    que lo siguiente que dice el núcleo de ese proceso es que terminó (PROC_EVENT_EXEC). Con otra cosa en medio, o si el
+    exec ya había terminado sin dar nada (`_plain`), el cambio no es suyo (`_await`).
   · Un set-uid de sistema nunca visto (no aprendido) se acepta en caliente solo si el fichero que corre ES el de la ruta
     de sistema en el espacio de nombres del host (mismo dispositivo e inodo: no uno montado por el atacante en su propio
     espacio de nombres) y queda pendiente de verificar contra el paquete en el barrido (`verify_pending`).
+  · Aprendido o no, el CONTENIDO del programa que da los poderes se comprueba en cada ejecución (privcontent); si no es
+    el comprobado, su razón deja de valer y es una escalada como las demás (`content_elevation`).
 
 Falsos positivos (y por qué no hay): bajar privilegios (sshd, cron, servicios) no es subir; volver a root con el uid
 guardado 0 (smbd, un set-uid que suelta y recupera) no es subir; lo que nació antes de Arx no se juzga; contenedores no
@@ -49,6 +54,7 @@ from arx.modules import treeops
 
 CN_IDX_PROC = 1
 PROC_EVENT_FORK = 0x00000001
+PROC_EVENT_EXEC = 0x00000002
 PROC_EVENT_UID = 0x00000004
 PROC_EVENT_GID = 0x00000040
 PROC_EVENT_PTRACE = 0x00000100
@@ -60,6 +66,12 @@ WHY_MAX = 8192
 PENDING_MAX = 64
 NOTES_MAX = 256
 USERNS_WINDOW_S = 30.0
+AWAIT_S = 0.25         # cada cuánto se vuelve a mirar un exec que tarda en terminar (el disco, o su cuota de CPU)
+AWAIT_MAX_S = 60.0     # y lo más que se espera al que no se sabe si sigue dentro
+LOSSY_S = 5.0          # sin lector propio: lo que dura la duda tras perder avisos
+AWAIT_MAX = 4096
+AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE = 11, 12, 13, 14, 23
+AUXV_MAX = 1024
 UNSET = 0xFFFFFFFF
 # Donde vive lo que instala un paquete (un set-uid de root fuera de aquí tiene que estar aprendido)
 SYSTEM_DIRS = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/usr/lib64/", "/usr/libexec/", "/lib/",
@@ -94,16 +106,23 @@ _inherited: dict = {}          # (pid, nacimiento) de la escalada → cuántos h
 _admin_scopes: dict = {}       # cgroup de sesión → {uid, at}: se hizo root con su/sudo/doas/pkexec autenticado
 _sudo_root: dict = {}          # pid de un sudo que ya es root → nacimiento (su hijo que ejecuta como root dirá el resto)
 _sudo_cmd: dict = {}           # pid de un sudo → (nacimiento, la orden que pidió; "" si es una shell, None si ninguna)
+# tgid → un cambio de credenciales que explica el programa que se está cargando: falta que termine su exec
+_await: collections.OrderedDict = collections.OrderedDict()
+_plain: dict = {}              # tgid → (dev, ino) del programa que da poderes y que su exec cargó sin darle ninguno
+_fcaps: dict = {}              # tgid → las capacidades que le dejó el exec de un programa con capacidades de fichero
+# tgid → ((real, efectivo) leídos al terminar su exec, lo que dejaría ese exec según el aviso de antes): no casaban
+_ahead: collections.OrderedDict = collections.OrderedDict()
 _state: dict = {"since": None, "events": 0, "uid": 0, "gid": 0, "ptrace": 0, "elevations": 0, "stopped": 0,
                 "lost": 0, "lost_at": 0.0, "known_suid": frozenset(), "known_fcaps": frozenset(), "admins": None,
-                "wake": None, "proc": "/proc", "latency_ms": None}
+                "wake": None, "proc": "/proc", "latency_ms": None,
+                "behind": False, "seen_ns": 0}
 
 
 # ── el conector ──────────────────────────────────────────────────────────────
 def parse(data: bytes) -> list[tuple[int, int, int, int, int, int]]:
     """(qué, a, b, c, d, instante) de los avisos que importan aquí. UID/GID: a=pid del hilo, b=tgid, c=real, d=efectivo.
-    PTRACE: a,b = la víctima; c,d = quien se engancha (0 al soltarse). FORK: a,b = padre; c,d = hijo. EXIT: solo el del
-    hilo que lidera el proceso (a == b)."""
+    PTRACE: a,b = la víctima; c,d = quien se engancha (0 al soltarse). FORK: a,b = padre; c,d = hijo. EXEC: a=pid del
+    hilo, b=tgid. EXIT: solo el del hilo que lidera el proceso (a == b)."""
     out, off = [], 0
     while off + 16 <= len(data):
         length = struct.unpack_from("=I", data, off)[0]
@@ -113,30 +132,35 @@ def parse(data: bytes) -> list[tuple[int, int, int, int, int, int]]:
         if len(body) >= 52 and struct.unpack_from("=I", body, 0)[0] == CN_IDX_PROC:
             what, _cpu, ts = struct.unpack_from("=IIQ", body, 20)   # cn_msg (20 bytes) y luego proc_event
             a, b, c, d = struct.unpack_from("=IIII", body, 36)
-            if what in (PROC_EVENT_UID, PROC_EVENT_GID, PROC_EVENT_PTRACE) or (what == PROC_EVENT_EXIT and a == b) \
-                    or (what == PROC_EVENT_FORK and c == d):
+            if what in (PROC_EVENT_UID, PROC_EVENT_GID, PROC_EVENT_PTRACE, PROC_EVENT_EXEC) \
+                    or (what == PROC_EVENT_EXIT and a == b) or (what == PROC_EVENT_FORK and c == d):
                 out.append((what, a, b, c, d, ts))
         off += (length + 3) & ~3
     return out
 
 
-def feed(data: bytes, enforce=None) -> None:
-    """Desde el hilo del conector (execwatch), con cada datagrama. Nunca lanza: ese hilo no se para por esto."""
+def feed(data: bytes, enforce=None, idle_ns: int = 0) -> None:
+    """Desde el hilo del conector (execwatch), con cada datagrama. Nunca lanza: ese hilo no se para por esto. `idle_ns`:
+    no queda ningún aviso por leer hasta ese instante (CLOCK_MONOTONIC, el de los avisos)."""
     if enforce is not None:
         _state["enforce_fn"] = enforce   # para lo que para el barrido (stop_marked)
     try:
         for what, a, b, c, d, ts in parse(data):
             _state["events"] += 1
+            _state["seen_ns"] = ts
             if what == PROC_EVENT_UID:
                 on_uid(b, c, d, ts, enforce, tid=a)
             elif what == PROC_EVENT_GID:
                 on_gid(b, c, d, ts, enforce, tid=a)
             elif what == PROC_EVENT_FORK:
                 on_fork(b, d, enforce)
+            elif what == PROC_EVENT_EXEC:
+                on_exec(b)
             elif what == PROC_EVENT_PTRACE:
                 if d:
                     on_ptrace(b, d)
             elif what == PROC_EVENT_EXIT:
+                on_exit(b, enforce)
                 _creds.pop(b, None)
                 _gcreds.pop(b, None)
                 _marked.pop(b, None)
@@ -144,21 +168,29 @@ def feed(data: bytes, enforce=None) -> None:
                 _sudo_cmd.pop(b, None)
             if webworkers.tracking() and what in _FOR_WEB:   # después: parar una escalada no espera a esto
                 webworkers.saw(_FOR_WEB[what], b, d, ts)
+        if _await:
+            overdue(enforce, idle_ns or _state["seen_ns"])
     except Exception:  # noqa: BLE001 - el hilo del conector no se cae por un aviso raro
         return
 
 
-def lost(enforce=None) -> None:
-    """El kernel tiró avisos (ENOBUFS). Revisión de seguridad 0.1.2 (S7): antes se olvidaba todo y el barrido callaba
-    una hora; ahora se vuelve a mirar /proc entero y se juzga cada proceso que tiene un 0 que la foto no tenía (pudo
-    escalar en lo que se perdió)."""
-    _state["lost"] += 1
+def lost(enforce=None, again: bool = False) -> None:
+    """El kernel tiró avisos (ENOBUFS). Revisión de seguridad 0.1.2 (S7): antes se olvidaba todo y el barrido callaba una
+    hora; ahora se vuelve a mirar /proc entero y se juzga cada proceso que tiene un 0 que la foto no tenía (pudo escalar
+    en lo que se perdió). `again`: la segunda mirada de la misma pérdida, ya leído lo que quedaba en la cola (que pudo
+    perder más sin decirlo)."""
+    _state["lost"] += not again
     _state["lost_at"] = time.time()
     webworkers.lost()
     try:
         resync(enforce)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _lossy() -> bool:
+    """¿Puede faltar algún aviso de los que se están leyendo?"""
+    return bool(_state["behind"]) or 0 <= time.time() - _state["lost_at"] < LOSSY_S
 
 
 def _uid_tuple(st: dict | None):
@@ -187,6 +219,8 @@ def snapshot(proc: str | None = None) -> int:
         g = _gid_tuple(st)
         if g is not None:
             _remember(_gcreds, pid, g)
+        if not _has0(u):
+            _note_exec(pid, proc)
         n += 1
     return n
 
@@ -203,6 +237,11 @@ def resync(enforce=None, proc: str | None = None) -> list[dict]:
     for gone in [p for p in list(_creds) if p not in pids]:
         _creds.pop(gone, None)
         _gcreds.pop(gone, None)
+    _ahead.clear()
+    _plain.clear()                         # pudo ejecutar otra cosa en lo que se perdió: se apunta otra vez, abajo
+    _fcaps.clear()
+    for w in list(_await.values()):
+        w["lost"] = True                   # el aviso de su exec pudo ser de los perdidos
     for pid, m in list(_marked.items()):   # S-N5: una marca de un proceso que salió en la pérdida no pasa a otro
         st = _stat(pid, proc) if pid in pids else None
         if not st or (m.get("birth") is not None and st[1] != m.get("birth")):
@@ -221,6 +260,8 @@ def resync(enforce=None, proc: str | None = None) -> list[dict]:
             if pprev is not None and not _has0(pprev) and stp and (_state["since"] is None or stp[1] >= _state["since"]):
                 prev = pprev
         _remember(_creds, pid, u)
+        if not _has0(u):
+            _note_exec(pid, proc)
         if _has0(u) and prev is not None and not _has0(prev):
             f = _judge(pid, prev, 0, enforce, "uid")
             if f:
@@ -354,7 +395,7 @@ def start(proc: str = "/proc", enforce=None) -> None:
 
 PROC_CN_MCAST_LISTEN = 1
 NETLINK_CONNECTOR = 11
-MY_EVENTS = PROC_EVENT_FORK | PROC_EVENT_UID | PROC_EVENT_GID | PROC_EVENT_PTRACE | PROC_EVENT_EXIT
+MY_EVENTS = PROC_EVENT_FORK | PROC_EVENT_EXEC | PROC_EVENT_UID | PROC_EVENT_GID | PROC_EVENT_PTRACE | PROC_EVENT_EXIT
 
 
 def _filter_supported(release: str | None = None) -> bool:
@@ -394,22 +435,37 @@ def _read_loop(sock, enforce, stop=lambda: False) -> None:
 
     from arx.modules import cnsilence
     ear = cnsilence.Ear("credentials", _ask, _subscribe, lambda since: lost(enforce))
-    fails = 0
+    fails, wait = 0, None
     while not stop():
+        # con un exec a medias se despierta también sin avisos; tras una pérdida, no espera: hasta vaciar la cola el núcleo no
+        # vuelve a avisar de otra (netlink), y al vaciarla se mira /proc otra vez
+        want = 0.0 if _state["behind"] else AWAIT_S if _await else cnsilence.BEAT_S
+        now = time.monotonic_ns()
         try:
-            sock.settimeout(cnsilence.BEAT_S)
+            if want != wait:
+                sock.settimeout(want)
+                wait = want
             data = sock.recv(1 << 16)
             fails = 0
             ear.heard()
-        except TimeoutError:
+        except (BlockingIOError, TimeoutError):
+            if _state["behind"]:
+                _state["behind"] = False
+                lost(enforce, again=True)
+            if _await:
+                feed(b"", enforce, idle_ns=now)
             try:
-                sock = ear.quiet(sock)
+                new = ear.quiet(sock)
             except Exception as _err:  # noqa: BLE001 - comprobarlo nunca para al lector
                 vitals.swallowed("privwatch._read_loop", _err)
+                continue
+            if new is not sock:
+                sock, wait = new, None
             continue
         except OSError as e:
             if e.errno == errno.ENOBUFS:
                 ear.heard()
+                _state["behind"] = True
                 lost(enforce)
                 continue
             fails += 1   # la conexión falla: con pausa, y a la tercera otra nueva
@@ -420,7 +476,7 @@ def _read_loop(sock, enforce, stop=lambda: False) -> None:
                 except (OSError, AttributeError):
                     continue
                 sock.close()
-                sock = new
+                sock, wait = new, None
                 lost(enforce)
             continue
         feed(data, enforce)
@@ -524,6 +580,8 @@ def _status(pid: int, proc: str | None = None) -> dict | None:
                 out["groups"] = tuple(int(x) for x in value.split())
             except ValueError:
                 out["groups"] = ()
+        elif key == "NoNewPrivs":
+            out["nonewprivs"] = value.strip() == "1"
         elif key in ("CapEff", "CapPrm"):
             try:
                 out[key.lower()] = int(value.strip(), 16)
@@ -653,6 +711,15 @@ def _remember(cache: collections.OrderedDict, key, value, limit: int = CACHE_MAX
 
 
 # ── por qué es root este programa ────────────────────────────────────────────
+def _exe_stat(pid: int, proc: str) -> os.stat_result | None:
+    """El fichero que corre ese proceso; None si no se puede saber, o si está en un FUSE de una cuenta: el hilo del
+    conector no espera nunca a su demonio, y lo de ahí no da poderes a nadie."""
+    try:
+        return fusefence.proc_stat(f"{proc}/{pid}/exe")
+    except OSError:
+        return None
+
+
 def _same_file(path: str, pid: int, proc: str) -> os.stat_result | None:
     """El fichero que corre (por /proc/<pid>/exe) SI es el de esa ruta vista desde la raíz del propio proceso (mismo
     dispositivo e inodo): en un contenedor de sistema (LXC, nspawn) o un chroot, su /usr/bin/sudo es el suyo, no el del
@@ -669,9 +736,10 @@ def _same_file(path: str, pid: int, proc: str) -> os.stat_result | None:
 def _host_root(pid: int, proc: str) -> bool:
     """¿Ve el proceso la misma raíz que el host? (sus rutas se pueden probar contra los paquetes de aquí)"""
     try:
-        a, b = fusefence.proc_stat(f"{proc}/{pid}/root"), os.stat("/")
+        a = fusefence.proc_stat(f"{proc}/{pid}/root")
     except OSError:
-        return True
+        return fusefence.last_why() != "risky"    # su raíz la atiende una cuenta: no es la del host
+    b = os.stat("/")
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
@@ -710,25 +778,41 @@ def _local_system_fs(pid: int, path: str, proc: str) -> bool:
 
 def _suid_applies(pid: int, proc: str) -> bool:
     """¿El set-uid del programa que corre vale en su montaje? (no si es nosuid)"""
+    fd = fusefence.safe_open(f"{proc}/{pid}/exe", getattr(os, "O_PATH", os.O_RDONLY))
+    if fd is None:
+        return False
     try:
-        fd = fusefence.safe_open(f"{proc}/{pid}/exe", getattr(os, "O_PATH", 0))
-        if fd is None:
-            return False
-        try:
-            return not os.fstatvfs(fd).f_flag & getattr(os, "ST_NOSUID", 2)
-        finally:
-            os.close(fd)
-    except (OSError, AttributeError):
+        return suid_applies_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def suid_applies_fd(fd: int) -> bool:
+    """Lo mismo, del fichero abierto."""
+    try:
+        return not os.fstatvfs(fd).f_flag & getattr(os, "ST_NOSUID", 2)
+    except OSError:
         return False
 
 
-def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | None = None) -> str | None:
-    """Por qué el programa que corre da root (o ese grupo): «suid» (set-uid de root de sistema), «sgid» (set-gid de ese
+def _gives(st, want_gid: int | None = None) -> str | None:
+    """Lo que da un fichero a quien lo ejecuta: «suid» (set-uid de root) o «sgid» (set-gid de ese grupo). De root, y que ni
+    su grupo ni otros puedan escribir. None: nada de lo que se pregunta."""
+    if st is None or st.st_uid != 0 and not (want_gid is not None and st.st_gid == want_gid) or \
+            st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return None
+    if want_gid is not None and st.st_gid == want_gid and st.st_mode & stat.S_ISGID:
+        return "sgid"
+    return "suid" if st.st_uid == 0 and st.st_mode & stat.S_ISUID else None
+
+
+def file_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | None = None) -> str | None:
+    """Lo que da el programa que corre, por su fichero: «suid» (set-uid de root de sistema), «sgid» (set-gid de ese
     grupo), «suid-unverified»/«sgid-unverified» (lo mismo fuera de los directorios del sistema: se prueba en el
-    barrido), «learned» (aprendido en la base), «fcap» (capacidad de fichero aprendida); None si nada lo justifica."""
+    barrido), «learned» (aprendido en la base), «fcap» (capacidad de fichero aprendida); None si nada."""
     proc = proc or _state["proc"]
+    st = _same_file(exe, pid, proc)
     if exe in _state["known_suid"]:
-        st = _same_file(exe, pid, proc)
         # revisión de seguridad 0.1.2 (S22): un set-gid aprendido no justifica una escalada de uid
         if st is not None and ((want_gid is None and st.st_mode & stat.S_ISUID and st.st_uid == 0) or
                                (want_gid is not None and st.st_mode & stat.S_ISGID and st.st_gid == want_gid)):
@@ -737,25 +821,92 @@ def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | 
     # pbs_iff, lo instalado en /opt después del sellado) un set-uid de root que es el mismo fichero y que ni el grupo
     # ni otros pueden escribir también justifica: «sin verificar», se prueba contra su paquete en el barrido y, si no
     # es de ninguno, se avisa (alto) sin parar a nadie. Un exploit del núcleo no corre desde un set-uid de root.
-    st = _same_file(exe, pid, proc)
-    tail = "" if exe.startswith(SYSTEM_DIRS) else "-unverified"
-    if tail and st is not None and not _suid_applies(pid, proc):
-        st = None   # en un montaje nosuid (un FUSE de usuario que dice «de root, 4755») el bit no da nada
-    if tail and st is not None and not _local_system_fs(pid, exe, proc):
-        st = None   # tercera ronda (S-N4): NFS, CIFS, FUSE, una ISO o un USB: como antes, una escalada
-    if st is not None and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        if want_gid is None and st.st_uid == 0 and st.st_mode & stat.S_ISUID:
-            if _host_root(pid, proc):
-                _queue_verify(exe)
-            return "suid" + tail
-        if want_gid is not None and ((st.st_uid == 0 and st.st_mode & stat.S_ISUID)
-                                     or (st.st_gid == want_gid and st.st_mode & stat.S_ISGID)):
-            if _host_root(pid, proc):
-                _queue_verify(exe)
-            return ("sgid" if st.st_gid == want_gid and st.st_mode & stat.S_ISGID else "suid") + tail
-    if exe in _state["known_fcaps"] and _same_file(exe, pid, proc) is not None:
+    given = _gives(st, want_gid)
+    system = exe.startswith(SYSTEM_DIRS)
+    # en un montaje nosuid (un FUSE de usuario que dice «de root, 4755») el bit no da nada; tercera ronda (S-N4): NFS,
+    # CIFS, FUSE, una ISO o un USB: como antes, una escalada
+    if given and (system or (_suid_applies(pid, proc) and _local_system_fs(pid, exe, proc))):
+        if _host_root(pid, proc):
+            _queue_verify(exe)
+        return given if system else given + "-unverified"
+    if exe in _state["known_fcaps"] and st is not None:
         return "fcap"
     return None
+
+
+def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | None = None) -> str | None:
+    """Por qué el programa que corre da root (o ese grupo): lo de su fichero (`file_reason`), si el exec que lo cargó lo dio
+    de verdad (`_raised`). None si nada lo justifica."""
+    proc = proc or _state["proc"]
+    reason = file_reason(pid, exe, want_gid, proc)
+    if reason == "fcap":
+        return reason if _fcap_given(pid, want_gid, proc) else None
+    return reason if reason and _raised(pid, want_gid, proc) is not False else None
+
+
+def _auxv(pid: int, proc: str) -> dict | None:
+    """El vector auxiliar que el exec dejó a lo que corre; None si no se puede leer o el exec aún no lo ha escrito."""
+    try:
+        fd = os.open(f"{proc}/{pid}/auxv", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    try:
+        raw = os.read(fd, AUXV_MAX)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    # las parejas (clave, valor) son del ancho del programa: en uno de 32 bits, la primera palabra lleva las dos
+    wide = len(raw) >= 16 and struct.unpack_from("=Q", raw)[0] < 1 << 32
+    form = "=QQ" if wide else "=II"
+    n = struct.calcsize(form)
+    got = dict(struct.iter_unpack(form, raw[:len(raw) - len(raw) % n]))
+    return got if AT_EUID in got and AT_SECURE in got else None
+
+
+def _raised(pid: int, want_gid: int | None, proc: str) -> bool | None:
+    """¿Subió el exec que cargó lo que corre? Por las credenciales con las que lo cargó. None: aún no se puede saber (el
+    exec no ha terminado), y entonces solo se descarta lo que el núcleo ya no eleva (no_new_privs)."""
+    got = _auxv(pid, proc)
+    if got is None:
+        return False if (_status(pid, proc) or {}).get("nonewprivs") else None
+    if want_gid is not None and got.get(AT_EGID) == want_gid and got.get(AT_GID) != want_gid:
+        return True
+    return got[AT_EUID] == 0 and got.get(AT_UID) != 0
+
+
+def _fcap_given(pid: int, want_gid: int | None, proc: str) -> bool:
+    """¿Le dejó su exec la capacidad de cambiar de cuenta (o de grupo)? Lo apuntado al ejecutarlo; de lo que corría antes,
+    que lo cargara con más de lo que tenía quien lo lanzó."""
+    caps = _fcaps.get(pid)
+    if caps is not None:
+        return bool(caps & (1 << (CAP_SETGID if want_gid is not None else CAP_SETUID)))
+    got = _auxv(pid, proc)
+    return not (_status(pid, proc) or {}).get("nonewprivs") and (got is None or bool(got[AT_SECURE]))
+
+
+def _ran_reason(tgid: int, birth: int, exe: str, want_gid: int | None, proc: str) -> str | None:
+    """Un programa que da poderes y termina en un milisegundo (`sudo -V`, `mount` sin nada que montar), o que una
+    actualización sustituye mientras corre, ya no se puede comparar con el de su ruta: vale el fichero que trajo el
+    aviso de su exec (privcontent.ran), con lo mismo que se le pide al de `file_reason`. Solo entonces: mientras viva y
+    sea el de su ruta, lo dice `program_reason`."""
+    run, here = _exe_stat(tgid, proc), fusefence.safe_stat(exe)
+    if here is None or here.st_uid != 0 or not here.st_mode & (stat.S_ISUID | stat.S_ISGID) or \
+            (run is not None and (run.st_dev, run.st_ino) == (here.st_dev, here.st_ino)):
+        return None   # en esa ruta no hay un programa que dé poderes, o es el que corre y ya se ha comparado
+    from arx.modules import privcontent
+    st = privcontent.ran(tgid, birth, exe)
+    if st is None or (run is not None and (run.st_dev, run.st_ino) != (st.st_dev, st.st_ino)):
+        return None
+    if run is not None and _raised(tgid, want_gid, proc) is False:
+        return None
+    given = _gives(st, want_gid)
+    if not given or exe.startswith(SYSTEM_DIRS):
+        return given
+    if not privcontent.ran_applies(tgid) or \
+            (run is not None and not (_suid_applies(tgid, proc) and _local_system_fs(tgid, exe, proc))):
+        return None
+    return given + "-unverified"
 
 
 _verified: dict = {}
@@ -776,6 +927,11 @@ def _queue_verify(path: str) -> None:
 # ── el juicio ────────────────────────────────────────────────────────────────
 def _has0(u) -> bool:
     return bool(u) and 0 in u
+
+
+def _unsure0(u) -> bool:
+    """¿El único 0 de lo sabido se leyó tarde, y pudo llegar después de aquel aviso? (on_uid)"""
+    return u is not None and 0 not in u[:2] and u[2:] == (0, None)
 
 
 def _thread_status(tgid: int, tid: int | None) -> dict | None:
@@ -812,6 +968,11 @@ def on_fork(parent: int, child: int, enforce=None) -> None:
             v = (_uid_tuple(st) if cache is _creds else _gid_tuple(st)) if st else None
         if v is not None:
             _remember(cache, child, v)
+    if parent in _await:
+        _not_in_an_exec(parent, enforce)             # dentro de un exec no se lanza nada: ya corría lo suyo
+    for cache in (_plain, _fcaps):
+        if parent in cache:
+            cache[child] = cache[parent]             # el mismo programa, cargado por el mismo exec
     m = _marked.get(parent)
     if m:
         st = _stat(parent)
@@ -831,22 +992,37 @@ def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None, tid: int 
     u = _uid_tuple(st)
     raced = u is not None and (u[0], u[1]) != (ruid, euid)
     if raced:
-        # el hilo ya cambió otra vez: lo de ahora no es lo del aviso. Un 0 en lo de ahora es un 0 que tiene (O9a)
-        u = (ruid, euid, 0 if 0 in u else None, None)
+        # el hilo ya cambió otra vez: lo de ahora no es lo del aviso. Un 0 en lo de ahora es un 0 que tiene (O9a), sin que
+        # conste desde cuándo (_unsure0): lo aclara el aviso siguiente, si es el de un exec. El de otro hilo no: un exec
+        # deja las credenciales de quien lo hace
+        kept = 0 if 0 in u else None
+        u = (ruid, euid, kept, None if tid in (None, tgid) else kept)
     new = u if u is not None else (ruid, euid, None, None)
     prev = _creds.get(tgid)
+    seen, left = _ahead.pop(tgid, (None, None))
+    if seen == (ruid, euid):
+        prev = left        # lo leído al terminar el exec lo puso este cambio, no lo tenía ya de antes
     _remember(_creds, tgid, new)
+    if tgid in _await:
+        # el exec que explicaba el cambio anterior no ha terminado, y ya hay otro: no era un exec
+        f = _not_in_an_exec(tgid, enforce)
+        if f is not None:
+            return f
     if not _has0(new):
         return None
-    if ruid == 0 and prev is not None and prev[0] not in (0, None):
-        _auth_root(tgid)   # pasa a uid real 0: ¿un su/doas/pkexec autenticado, o un sudo?
-    if prev is not None and _has0(prev):
+    if ruid == 0 and prev is not None and prev[0] not in (0, None) and _has0(prev):
+        _auth_root(tgid)   # quien ya podía serlo pasa a uid real 0: ¿un su/doas/pkexec autenticado, o un sudo?
+        st = _stat(tgid)
+        if st:             # y lo que corre, ¿sigue siendo el programa comprobado?
+            _check_content(tgid, st[1], prev[0], ts, _state["proc"])
+    unsure = _unsure0(prev) and _exec_shape((ruid, euid), tid, tgid, None)
+    if prev is not None and _has0(prev) and not unsure:
         return None   # vuelve a un 0 que ya tenía (smbd, squid, un set-uid que suelta y recupera)
     if prev is None and (ruid == 0 or raced):
         # sin nada sabido de él: con uid real 0 es un demonio de root (O9b); con un estado que ya no es el del aviso
         # no se sabe qué tenía. Con algo sabido (la foto, su fork) sí se juzga, también con carrera: un 0 nuevo es nuevo
         return None
-    return _judge(tgid, prev, ts, enforce, "uid", tid=tid)
+    return _judge(tgid, prev, ts, enforce, "uid", tid=tid, ids=(ruid, euid), unsure=unsure)
 
 
 def _genuine(tgid: int, exe: str) -> bool:
@@ -1065,6 +1241,14 @@ def on_gid(tgid: int, rgid: int, egid: int, ts: int = 0, enforce=None, tid: int 
     new = g if g is not None else (rgid, egid, None, None)
     prev = _gcreds.get(tgid)
     _remember(_gcreds, tgid, new)
+    w = _await.get(tgid)
+    if w is not None:
+        if not w["gid_seen"]:      # un exec cambia el grupo una vez como mucho
+            w["gid_seen"] = True   # el mismo exec, de un programa que además es set-gid
+            return None
+        f = _not_in_an_exec(tgid, enforce)
+        if f is not None:
+            return f
     gained = [x for x in new if x in sens and (prev is None or x not in prev)]
     if not gained:
         return None
@@ -1072,10 +1256,13 @@ def on_gid(tgid: int, rgid: int, egid: int, ts: int = 0, enforce=None, tid: int 
         return None   # root (o quien puede volver a serlo) cambia de grupo cuando quiere
     if prev is None and rgid in sens:
         return None
-    return _judge(tgid, prev if prev is not None else None, ts, enforce, "gid", gained[0], tid=tid)
+    return _judge(tgid, prev if prev is not None else None, ts, enforce, "gid", gained[0], tid=tid, ids=(rgid, egid))
 
 
-def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None, tid: int | None = None) -> dict | None:
+def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None, tid: int | None = None,
+           ids: tuple | None = None, unsure: bool = False) -> dict | None:
+    """`ids`: el real y el efectivo que dice el aviso; None si no lo hubo (lo que se perdió, o lo de una parada de Arx).
+    `unsure`: pudo tener ya ese 0 (_unsure0): si lo da el exec del programa que corre, se apunta; si no, no es nuevo."""
     proc = _state["proc"]
     if tgid in (0, 1, 2):
         return None
@@ -1101,17 +1288,223 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
         # como sudo no deja leer su /proc/<pid>/exe; o ya terminó): sin saber qué programa es, no hay veredicto
         return None
     origin = _origin_uid(tgid, prev if what == "uid" else _creds.get(tgid), pstat)
-    reason = program_reason(tgid, exe, gid if what == "gid" else None)
+    want = gid if what == "gid" else None
+    reason = program_reason(tgid, exe, want) or _ran_reason(tgid, birth, exe, want, proc)
+    w = {"tgid": tgid, "birth": birth, "ppid": ppid, "exe": exe, "origin": origin, "ts": ts, "what": what, "gid": gid,
+         "why": reason, "gid_seen": what == "gid", "lost": ids is None or _lossy(), "due": ts + int(AWAIT_S * 1e9),
+         "unsure": unsure}
+    if unsure and reason == "fcap":
+        return None                        # quien lo da es él mismo, no su exec
+    if reason and ids is not None and reason != "fcap":
+        if not _exec_shape(ids, tid, tgid, want) or _plain_still(tgid, proc):
+            reason = None
+        else:
+            _check_content(tgid, birth, origin, ts, proc)
+            _remember(_await, tgid, w, AWAIT_MAX)
+            return None                    # lo dice el aviso siguiente de este proceso: que su exec terminó
     if reason:
-        rec = {"why": reason, "exe": exe, "uid": origin}
-        if what == "uid" and os.path.basename(exe) in _SUDO and _sudo_chroot(_argv(tgid)):
-            # CVE-2025-32463: `sudo -R <dir>` carga la NSS del chroot del usuario COMO ROOT antes de mirar sudoers. Quien
-            # no administra no usa -R nunca: es el exploit, aunque sudo sea el de tu paquete
-            if origin is not None and _is_admin(origin) is False:
-                return _elevation(tgid, birth, ppid, exe, origin, ts, enforce, "uid", via="sudo-chroot")
-        _note_why(tgid, birth, rec)
+        _check_content(tgid, birth, origin, ts, proc)
+        return _its_exec(w, enforce)
+    if unsure:
         return None
     return _elevation(tgid, birth, ppid, exe, origin, ts, enforce, what, gid=gid)
+
+
+# ── el cambio de credenciales de un exec ─────────────────────────────────────
+def _exec_shape(ids: tuple, tid: int | None, tgid: int, gid: int | None) -> bool:
+    """¿Tiene el cambio la forma del que hace un exec? Lo hace el hilo que lidera el proceso (los demás ya no están), sube
+    el efectivo y no toca el real."""
+    want = 0 if gid is None else gid
+    return tid in (None, tgid) and ids[0] != want and ids[1] == want
+
+
+def _plain_still(tgid: int, proc: str) -> bool:
+    """¿Es lo que corre el programa que su exec cargó sin darle nada (no_new_privs, trazado, nosuid)? Entonces lo que
+    tiene ahora no se lo dio ese programa."""
+    was = _plain.get(tgid)
+    st = _exe_stat(tgid, proc) if was is not None else None
+    return st is not None and (st.st_dev, st.st_ino) == was
+
+
+def _note_exec(tgid: int, proc: str) -> None:
+    """Un exec que no subió a nadie: si su programa da poderes, se apunta que a este proceso no se los dio; si da
+    capacidades, cuáles le dejó."""
+    _plain.pop(tgid, None)
+    _fcaps.pop(tgid, None)
+    st = _exe_stat(tgid, proc)
+    if st is None:
+        return
+    if st.st_mode & stat.S_ISUID or (st.st_mode & stat.S_ISGID and st.st_mode & stat.S_IXGRP):
+        _plain[tgid] = (st.st_dev, st.st_ino)
+    if _state["known_fcaps"] and _exe(tgid, proc) in _state["known_fcaps"]:
+        _fcaps[tgid] = (_status(tgid, proc) or {}).get("capprm") or 0
+    for cache in (_plain, _fcaps):
+        while len(cache) > CACHE_MAX:
+            cache.pop(next(iter(cache)))
+
+
+def on_exec(tgid: int) -> None:
+    """PROC_EVENT_EXEC: el exec de ese proceso ha terminado."""
+    _ahead.pop(tgid, None)
+    if _unsure0(_creds.get(tgid)):
+        ruid, euid = _creds[tgid][:2]      # un exec deja el uid guardado y el de ficheros como el efectivo
+        left, now = (ruid, euid, euid, euid), _uid_tuple(_status(tgid))
+        if now is not None and (now[:2] == (ruid, euid) or 0 not in now):
+            _remember(_creds, tgid, left)
+        elif now is not None:
+            # es root: o lo hizo otro hilo que no había cambiado (el exec deja las credenciales de quien lo hace), o ya
+            # cambió después. Lo aclara el aviso siguiente: si es el que lleva a lo leído, cambió después (on_uid)
+            _remember(_creds, tgid, now)
+            _remember(_ahead, tgid, (now[:2], left), AWAIT_MAX)
+    w = _await.pop(tgid, None)
+    if w is not None:
+        _plain.pop(tgid, None)
+        _fcaps.pop(tgid, None)
+        _its_exec(w)
+    elif not _has0(_creds.get(tgid)):
+        _note_exec(tgid, _state["proc"])
+    else:
+        _plain.pop(tgid, None)
+        _fcaps.pop(tgid, None)
+
+
+def on_exit(tgid: int, enforce=None) -> None:
+    """El proceso terminó. Con un exec a medias: si lo que estaba cargando era ese programa, lo mataron ahí (su aviso de
+    fanotify lo dice); si no, el cambio no era de ningún exec."""
+    w = _await.pop(tgid, None)
+    _ahead.pop(tgid, None)
+    _plain.pop(tgid, None)
+    _fcaps.pop(tgid, None)
+    if w is None:
+        return
+    from arx.modules import privcontent
+    if privcontent.ran(tgid, w["birth"], w["exe"]) is not None:
+        _its_exec(w)
+    else:
+        _not_its_exec(w, enforce)
+
+
+def _its_exec(w: dict, enforce=None) -> dict | None:
+    """El cambio era del exec de ese programa: queda apuntada la razón."""
+    tgid, exe, origin = w["tgid"], w["exe"], w["origin"]
+    if w["what"] == "uid" and os.path.basename(exe) in _SUDO and _sudo_chroot(_argv(tgid)):
+        # CVE-2025-32463: `sudo -R <dir>` carga la NSS del chroot del usuario COMO ROOT antes de mirar sudoers. Quien
+        # no administra no usa -R nunca: es el exploit, aunque sudo sea el de tu paquete
+        if origin is not None and _is_admin(origin) is False:
+            return _elevation(tgid, w["birth"], w["ppid"], exe, origin, w["ts"],
+                              enforce if enforce is not None else _state.get("enforce_fn"), "uid", via="sudo-chroot")
+    _note_why(tgid, w["birth"], {"why": w["why"], "exe": exe, "uid": origin})
+    return None
+
+
+def _not_in_an_exec(tgid: int, enforce=None) -> dict | None:
+    """Ese proceso hace algo que no se hace dentro de un exec, y no se vio terminar el suyo: el hallazgo. None si el
+    aviso pudo perderse y lo que cargó dice que sí subió."""
+    w = _await.pop(tgid)
+    if w["lost"] and _raised(tgid, w["gid"], _state["proc"]) is not False:
+        return _its_exec(w, enforce)
+    return _not_its_exec(w, enforce)
+
+
+def _not_its_exec(w: dict, enforce=None) -> dict | None:
+    """El cambio que explicaba un programa no era de su exec: es una escalada como las demás, salvo que el 0 pudiera ser
+    de antes (`unsure`)."""
+    if w.get("unsure"):
+        return None
+    return _elevation(w["tgid"], w["birth"], w["ppid"], w["exe"], w["origin"], w["ts"],
+                      enforce if enforce is not None else _state.get("enforce_fn"), w["what"], gid=w["gid"])
+
+
+# execve y execveat, con los números de un programa de 64 bits y los de uno de 32
+_EXECVE = {"x86_64": ("59", "322", "11", "358"), "aarch64": ("221", "281", "11", "387")}
+
+
+def _inside_exec(pid: int, proc: str) -> bool | None:
+    """¿Está ese proceso dentro de execve? None si no se puede saber (está en un procesador, o espera a que le toque)."""
+    word = _read(f"{proc}/{pid}/syscall", 256).split()[:1]
+    if not word or word[0] == "running" or os.uname().machine not in _EXECVE:
+        return None
+    return word[0] in _EXECVE[os.uname().machine]
+
+
+def overdue(enforce, until: int) -> None:
+    """Los exec de los que ya tendría que haber llegado el final, con los avisos leídos hasta `until`. Los que esperan al
+    disco siguen esperando (aún no corre nada suyo); lo que ya corre no estaba en un exec. Con avisos perdidos, el de su
+    exec pudo ser uno de ellos: decide lo que cargó."""
+    proc = _state["proc"]
+    for tgid, w in list(_await.items()):
+        if until < w["due"]:
+            continue
+        waited = (until - w["ts"]) / 1e9
+        st = _stat(tgid, proc)
+        if st is None or st[1] != w["birth"]:
+            _await.pop(tgid, None)         # terminó: su aviso de salida se perdió
+            continue
+        inside = _inside_exec(tgid, proc)
+        raised = _raised(tgid, w["gid"], proc)
+        if w["lost"] and raised:
+            _await.pop(tgid, None)
+            _its_exec(w, enforce)
+        elif inside or (inside is None and waited < (AWAIT_MAX_S if raised is None else 4 * AWAIT_S if raised else 0)):
+            w["due"] = until + int(AWAIT_S * 1e9)
+        else:
+            _await.pop(tgid, None)
+            _not_its_exec(w, enforce)
+
+
+def _check_content(tgid: int, birth: int, origin: int | None, ts: int, proc: str) -> None:
+    """Lo que corre con esos poderes, ¿es el programa comprobado? Se resume en el hilo de privcontent."""
+    try:
+        from arx.modules import privcontent
+        privcontent.note(tgid, birth, origin, ts, proc)
+    except Exception as _err:  # noqa: BLE001 - el hilo del conector sigue; el aviso de fanotify también lo trae
+        from arx.modules import vitals
+        vitals.swallowed("privwatch._check_content", _err)
+
+
+def content_elevation(pid: int, birth: int | None, program: str, uid: int | None, ts: int, enforce=None) -> dict | None:
+    """De privcontent: `pid` ejecutó `program`, que da poderes, y su contenido no es el comprobado. Lo que lo hacía
+    legítimo no vale: a quien no administra se le para (el proceso, lo que corra ahora aunque ya hiciera otro exec, y lo
+    que lanzó) y se anota como una escalada. Root, quien administra y los contenedores: solo el aviso del fichero, que
+    da privcontent. Devuelve el hallazgo, o None."""
+    if uid in (None, 0) or birth is None or _own(pid) or _is_admin(uid) is True or admin_session(pid):
+        return None
+    if _in_container(pid, _state["proc"]):
+        return None
+    enforce = enforce if enforce is not None else _state.get("enforce_fn")
+    if pid in _marked and _marked[pid].get("birth") == birth:
+        return None   # ya está parado por esto (los dos avisos de la misma ejecución)
+    children = _born_from(pid, birth)
+    st = _stat(pid)
+    if st and st[1] == birth:
+        f = _elevation(pid, birth, st[0], program, uid, ts, enforce, "uid", via="content", program=program)
+    else:
+        f = elevation_finding(pid, birth, 0, program, uid, _name(uid), "uid", via="content", program=program)
+        _push(f)
+    mark = {"pid": pid, "birth": birth, "uid": uid, "user": _name(uid), "root": (pid, birth)}
+    for child in children:
+        if child not in _marked and not _own(child):
+            _inherit_mark(child, mark, enforce)
+    return f
+
+
+def _born_from(pid: int, birth: int) -> list[int]:
+    """Los procesos vivos que nacieron de ese, y los suyos (por el aviso de fork: también los que quedaron huérfanos)."""
+    from arx.modules import born
+    with born._lock:
+        kids: dict = {}
+        for child, e in born._alive.items():
+            kids.setdefault(e.get("parent"), []).append(child)
+    out, todo = [], list(kids.get(pid) or ())
+    while todo and len(out) < INHERIT_MAX:
+        child = todo.pop()
+        st = _stat(child)
+        if child in out or child == pid or (st and st[1] < birth):   # más viejo: el número era antes de otro proceso
+            continue
+        if st:
+            out.append(child)
+        todo += kids.get(child) or ()
+    return out
 
 
 def _born_parent(tgid: int) -> int | None:
@@ -1303,7 +1696,7 @@ def _note_why(tgid: int, birth: int, rec: dict) -> None:
 
 
 def _elevation(tgid: int, birth: int, ppid: int, exe: str, origin: int | None, ts: int, enforce, what: str,
-               gid: int | None = None, via: str = "connector") -> dict:
+               gid: int | None = None, via: str = "connector", program: str | None = None) -> dict:
     """Una escalada sin razón: parar YA (pidfd y nacimiento), anotar de quién era, y que el barrido la registre."""
     from arx.modules import procsig
     stopped, latency = False, None
@@ -1322,7 +1715,7 @@ def _elevation(tgid: int, birth: int, ppid: int, exe: str, origin: int | None, t
     _note_why(tgid, birth, {"why": "none", "exe": exe, "uid": origin, "user": user, "unjustified": True, "via": via,
                             **({"gid": gid} if gid is not None else {})})
     f = elevation_finding(tgid, birth, ppid, exe, origin, user, what, gid=gid, via=via, stopped=stopped,
-                          latency=latency, crit=crit)
+                          latency=latency, crit=crit, program=program)
     if stopped:
         # lo lento (su familia, su scope congelado) fuera de este hilo: el conector sigue leyendo
         threading.Thread(target=_contain_later, args=(f,), name="arx-privwatch", daemon=True).start()
@@ -1360,7 +1753,7 @@ def _push(f: dict) -> None:
 
 def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | None, user: str | None, what: str,
                       gid: int | None = None, via: str = "connector", stopped: bool = False,
-                      latency: float | None = None, crit: bool = True) -> dict:
+                      latency: float | None = None, crit: bool = True, program: str | None = None) -> dict:
     who = user or (str(origin) if origin is not None else "?")
     parent = _exe(ppid)
     if via == "sudo-chroot":
@@ -1375,6 +1768,11 @@ def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | 
                     pid=tgid, who=who)
         why = tr("every legitimate way to root (sudo, su, pkexec, a set-uid program) goes through a change the "
                  "kernel reports; credentials written straight into memory (DirtyCred and its kind) do not")
+    elif via == "content":
+        detail = tr("account {who} ran {program} (pid {pid}), which gives root or part of it, and its content is not "
+                    "the one that was checked", who=who, program=program or exe, pid=tgid)
+        why = tr("a program that gives privileges is a reason to have them only if it is the one that was installed; "
+                 "whoever ran it may not be who changed it")
     elif via == "inherited":
         detail = tr("{exe} (pid {pid}) was born from a process of account {who} that had just become root with no "
                     "reason: it carries the same escalation", exe=exe or "?", pid=tgid, who=who)
@@ -1398,6 +1796,7 @@ def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | 
             "target": {"pid": tgid, "start": birth, "births": {str(tgid): birth}, "exe": exe, "ppid": ppid,
                        "parent_exe": parent, "uid": origin, "account_admin": _is_admin(origin),
                        "user": user, "via": via, "stopped": stopped, **({"gid": gid} if gid is not None else {}),
+                       **({"program": program} if program else {}),
                        **({"latency_ms": latency} if latency is not None else {})},
             "fp_key": f"{'gid' if what == 'gid' else 'uid'}_elevation|{exe}|{who}|{tgid}|{birth}"}
 
@@ -1635,9 +2034,12 @@ def _elevation_point(pid: int, proc: str) -> tuple[int, int, int] | None:
 
 def verify_pending(limit: int = 16) -> list[dict]:
     """Los set-uid aceptados en caliente, contra su paquete (en el barrido: dpkg/rpm pueden tardar). Uno que no es de
-    ningún paquete ni está aprendido, o que no es el que instaló su paquete, se avisa: dio root a alguien."""
-    from arx.modules import provenance
+    ningún paquete ni está aprendido, o que no es el que instaló su paquete, se avisa: dio root a alguien. Con una
+    transacción de paquetes en curso se espera: el fichero nuevo llega antes que su resumen."""
+    from arx.modules import provenance, response
     out = []
+    if _verify and response._package_manager_running():
+        return out
     for path in list(_verify)[:limit]:
         sig = _verify.pop(path, None)
         if path in _state["known_suid"]:
@@ -1665,13 +2067,14 @@ def verify_pending(limit: int = 16) -> list[dict]:
 def status() -> dict:
     return {k: v for k, v in _state.items() if k not in ("wake", "known_suid", "known_fcaps", "admins", "nonadmins",
                                                           "enforce_fn")} | {
-        "tracked": len(_creds), "reasons": len(_why), "known_suid": len(_state["known_suid"])}
+        "tracked": len(_creds), "reasons": len(_why), "in_exec": len(_await), "known_suid": len(_state["known_suid"])}
 
 
 def reset() -> None:
     """Para las pruebas: todo a cero."""
     with _lock:
-        for c in (_creds, _gcreds, _why, _reported, _marked, _inherited, _admin_scopes, _sudo_root, _sudo_cmd):
+        for c in (_creds, _gcreds, _why, _reported, _marked, _inherited, _admin_scopes, _sudo_root, _sudo_cmd, _await,
+                  _plain, _fcaps, _ahead):
             c.clear()
         _pending.clear()
         _verify.clear()
@@ -1681,7 +2084,7 @@ def reset() -> None:
     _state.pop("enforce_fn", None)
     _state.update(since=None, events=0, uid=0, gid=0, ptrace=0, elevations=0, stopped=0, lost=0, lost_at=0.0,
                   known_suid=frozenset(), known_fcaps=frozenset(), admins=None, nonadmins=None, wake=None,
-                  proc="/proc", latency_ms=None)
+                  proc="/proc", latency_ms=None, behind=False, seen_ns=0)
 
 
 _ = re  # el módulo se importa en el hilo del conector: nada pesado aquí

@@ -587,7 +587,7 @@ class Witness:
         """Lo que la persona pidió para ese host y aún no recogió (se entrega una vez; caduca a los 10 min)."""
         queue = [q for q in a.get("console_queue") or [] if now - float(q.get("t") or 0) < CONSOLE_ACTION_TTL_S]
         a["console_queue"] = []
-        return [{k: q[k] for k in ("id", "action", "ref", "code")} for q in queue]
+        return [{k: q[k] for k in ("id", "action", "ref", "code", "person", "not_mine") if k in q} for q in queue]
 
     def screen_seen(self) -> None:
         """La pantalla de la consola se está usando (una petición con sesión)."""
@@ -599,9 +599,11 @@ class Witness:
         ya había caducado. Mientras alguien mira la pantalla, se le pide al servidor que vuelva a los SOON_S."""
         return SOON_S if self.now() - self._screen_at < SCREEN_ACTIVE_S else None
 
-    def queue_action(self, aid: str, action: str, ref: str, code: str) -> tuple[bool, str]:
+    def queue_action(self, aid: str, action: str, ref: str, code: str, person: str | None = None,
+                     not_mine: bool = False) -> tuple[bool, str]:
         """Desde la pantalla: una acción para un host. La consola no la valida más que en forma: quien decide es el
-        host, con su propio código TOTP."""
+        host, con su propio código TOTP. 0.1.3 (F5): con la persona que la pidió (su passkey), que el host decide con la
+        cuenta ligada a «console:<persona>»."""
         with self.lock:
             a = self.agents.get(aid) if _hex(aid, 32) else None
             if a is None or not a.get("console"):
@@ -612,7 +614,8 @@ class Witness:
             if len(q) >= CONSOLE_QUEUE_MAX:
                 return False, "too many queued actions"
             qid = secrets.token_hex(8)
-            q.append({"id": qid, "action": action, "ref": ref, "code": code, "t": self.now()})
+            q.append({"id": qid, "action": action, "ref": ref, "code": code, "t": self.now(),
+                      **({"person": person} if person else {}), **({"not_mine": True} if not_mine else {})})
             self._save()
             return True, qid
 

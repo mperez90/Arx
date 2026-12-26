@@ -1643,6 +1643,7 @@ class TheWatchWaitsForTheGatesDirectories(t._Clean):
         with mock.patch.object(dnsearly.sys, "platform", "linux"), \
                 mock.patch.object(dnsearly, "_preload", lambda: None), \
                 mock.patch.object(dnsearly, "Watch", Watch), \
+                mock.patch.object(dnsearly.Handover, "lock", lambda self: True), \
                 mock.patch.object(gate, "_no_core_dumps", lambda: None), \
                 mock.patch.object(gate, "_forbid_processes", lambda label=None: None), \
                 mock.patch.object(gate, "_seccomp_no_processes", lambda: True), \

@@ -14,6 +14,7 @@ detección por anomalía de la baseline.
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import errno
 import glob
@@ -58,7 +59,19 @@ CFG_WATCH = ["/etc/apt", "/etc/yum.repos.d", "/etc/dnf", "/etc/pki/rpm-gpg",   #
              "/etc/logrotate.conf", "/etc/logrotate.d", "/etc/default/grub", "/etc/default/grub.d", "/etc/grub.d",
              "/etc/kernel/cmdline", "/etc/polkit-1/rules.d", "/etc/NetworkManager/dispatcher.d", "/etc/dhcp",
              "/etc/network", "/etc/ppp", "/etc/networkd-dispatcher", "/etc/security/pam_env.conf",
-             "/etc/environment.d", "/etc/ssh/sshrc", "/etc/gitconfig", "/etc/fstab"]
+             "/etc/environment.d", "/etc/ssh/sshrc", "/etc/gitconfig", "/etc/fstab",
+             # 0.1.3 (F2): who wrote these too, for the per-account action log
+             "/etc/ld.so.preload", "/etc/pam.d", "/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d",
+             "/etc/sudo.conf", "/usr/local/bin", "/usr/local/sbin"]
+# 0.1.3 (F2): who ran the package manager. dpkg and apt open its lock for writing once per run; the record carries
+# the loginuid and session the kernel gave at login (inherited through sudo), so a package log line is attributed
+# to the run that held the lock when it was written
+PKG_KEY = "arx_pkg"
+PKG_LOCKS = ("/var/lib/dpkg/lock",)
+# 0.1.3 (F2): a program run from where anyone can drop one, by a login session: the kernel's record of the exec (its
+# identity and the exact file), however briefly it ran
+EXEC_KEY = "arx_exec"
+EXEC_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
 WRITERS_STATE = "cfg-writers.json"
 WRITERS_PER_PATH = 8
 WRITERS_PATHS = 2000
@@ -322,6 +335,7 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
     watches = [(p, "wa", "arx_ident") for p in IDENT_WATCH if os.path.exists(p)]
     watches += [(p, "wa", CFG_KEY) for p in CFG_WATCH + glob.glob("/home/*/.ssh") if os.path.exists(p)]
     watches += [(p, "rwa", "arx_canary") for p in (canary_paths or []) if os.path.exists(p)]
+    watches += [(p, "w", PKG_KEY) for p in PKG_LOCKS if os.path.exists(p)]   # 0.1.3 (F2)
     try:   # 0.1.2 · canarios (R5): la llave de los cebos con eco; su lectura por otro que Arx avisa (y la rota)
         from arx.modules import canaryecho
         watches += [(p, "rwa", CANARYKEY_KEY) for p in canaryecho.key_paths() if os.path.exists(p)]
@@ -336,6 +350,8 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
                    "-k", PRIVBIT_KEY] for sc, arg in PRIVBIT_SYSCALLS]
         from arx.modules import kcover   # 0.1.2 · cobertura-kernel: process_vm_readv/writev y CLONE_NEWUSER
         rules += kcover.audit_rules(arch)
+        rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", f"dir={d}", "-F", "auid!=4294967295",
+                   "-k", EXEC_KEY] for sc in ("execve", "execveat") for d in EXEC_DIRS if os.path.isdir(d)]
     from arx.modules import filewatch  # perezoso: los mismos ficheros que vigila fanotify
     for path in filewatch.sensitive_files()[:DENIED_MAX_PATHS]:
         rules += [["-a", "always,exit", "-F", f"arch={_audit_arch()}", "-S", syscall, "-F", f"path={path}",
@@ -373,6 +389,12 @@ def _rule_present(rule: list[str], current: str) -> bool:
     if key in ("arx_procmem", "arx_userns"):   # 0.1.2 · cobertura-kernel: la llamada, la clave y la arquitectura
         from arx.modules import kcover
         return kcover.rule_present(rule, current)
+    if key == EXEC_KEY:   # 0.1.3 (F2): the call, the folder, the key and the architecture
+        arch = next(v for v in fields if v.startswith("arch="))
+        sc = rule[rule.index("-S") + 1]
+        d = next(v for v in fields if v.startswith("dir="))
+        return any(f"-S {sc} " in f"{line} " and f"{d} " in f"{line} " and f"key={EXEC_KEY}" in line and arch in line
+                   for line in textlines(current))
     if key == PRIVBIT_KEY:   # auditctl -l reescribe la máscara a su manera: basta la llamada, la clave y la arquitectura
         arch = next(v for v in fields if v.startswith("arch="))
         sc = rule[rule.index("-S") + 1]
@@ -1149,7 +1171,7 @@ def _audit_poll(now: float | None = None) -> None:
     for text in lines:
         if text.startswith("type=SYSCALL") and ' key="arx_' in text:
             k, e = _AUDIT_KEY.search(text), _AUDIT_EVENT.search(text)
-            if k and e and (k.group(1) in AUDIT_KEYS or k.group(1) == CANARYKEY_KEY):
+            if k and e and (k.group(1) in AUDIT_KEYS or k.group(1) in (CANARYKEY_KEY, PKG_KEY, EXEC_KEY)):
                 keyed[e.group(0)] = k.group(1)
         elif text.startswith("type=LOGIN "):   # 0.1.2 · cobertura-kernel (S5): quién cambia un loginuid (sin regla)
             # H9 (campo rc3): con el SYSCALL de su mismo evento (el `exe` lo pone el núcleo en ese instante); solo el
@@ -1157,6 +1179,10 @@ def _audit_poll(now: float | None = None) -> None:
             e = _AUDIT_EVENT.search(text)
             if e:
                 logins[e.group(0)] = [text]
+        elif text.startswith(_ACTION_PREFIXES):   # 0.1.3 (F2): sudo, su, the account tools and rpm
+            rec = _user_record(text)
+            if rec is not None:
+                _queue_action(rec)
         elif text.startswith("type=SERVICE_START ") and " pid=1 " in text and ("'unit=user@" in text or "'unit=run-p" in text):
             # 0.1.2: qué sesiones de systemd arrancó PID 1 (kcover.unit_starts)
             units.append([text])
@@ -1170,6 +1196,10 @@ def _audit_poll(now: float | None = None) -> None:
         queue = _audit_pending.setdefault("arx_login", [])
         queue.extend(logins.values())
         del queue[:-AUDIT_QUEUE_MAX]
+        for ev in logins.values():   # 0.1.3 (F2): a loginuid changed by root, and the sessions of cron and atd
+            rec = _login_record(ev)
+            if rec is not None:
+                _queue_action(rec)
     if keyed:
         grouped: dict[str, list[str]] = {}
         for text in lines:
@@ -1178,6 +1208,11 @@ def _audit_poll(now: float | None = None) -> None:
                 grouped.setdefault(e.group(0), []).append(text)
         changed = False
         for event_id, records in grouped.items():
+            if keyed[event_id] in (PKG_KEY, EXEC_KEY):   # 0.1.3 (F2): only for the action log, never a finding
+                rec = _pkglock_record(records) if keyed[event_id] == PKG_KEY else _exec_record(records)
+                if rec is not None:
+                    _queue_action(rec)
+                continue
             if keyed[event_id] in _WRITER_KEYS:
                 changed |= _note_writer(records)
             if keyed[event_id] == CFG_KEY:
@@ -1222,6 +1257,7 @@ def _note_writer(records: list[str]) -> bool:
     """Apunta quién escribió cada ruta de un evento de auditd (SYSCALL + CWD + PATH). True si apuntó algo."""
     sc, cwd, names, at = {}, "", [], None
     kinds: dict[str, set] = {}
+    inos: dict[str, str] = {}
     for line in records:
         e = _AUDIT_EVENT.search(line)
         if e and at is None:
@@ -1235,6 +1271,8 @@ def _note_writer(records: list[str]) -> bool:
             if fields["name"] not in kinds:
                 names.append(fields["name"])
             kinds.setdefault(fields["name"], set()).add(fields.get("nametype", ""))
+            if fields.get("nametype") != "DELETE" and fields.get("inode"):
+                inos[fields["name"]] = fields["inode"]   # 0.1.3 (F2): the exact file that was written
     if not sc or sc.get("success") != "yes" or not names:
         return False
     serial = None
@@ -1245,15 +1283,38 @@ def _note_writer(records: list[str]) -> bool:
             break
     who = {"at": at or time.time(), "serial": serial, "boot": _boot_id(), "exe": sc.get("exe", "?"), "comm": sc.get("comm", "?"),
            "pid": sc.get("pid", "?"), "ppid": sc.get("ppid", "?"), "uid": sc.get("uid", "?"),
-           "auid": sc.get("auid", "?"), "ses": sc.get("ses", "?")}
+           "auid": sc.get("auid", "?"), "ses": sc.get("ses", "?"), "euid": sc.get("euid", "?")}
+    if who["auid"] in ("4294967295", "-1", "unset"):
+        cg = _writer_cgroup(who["pid"], who["exe"])
+        if cg:
+            who["cg"] = cg   # 0.1.3 (F2): with no login session, its unit or container, read now (not at the sweep)
     data = _writers_load()
     for name in names:
         path = os.path.normpath(name if name.startswith("/") or not cwd else os.path.join(cwd, name))
         # solo DELETE (rm, unlink, el origen de un mv): se borró, no se escribió. Un rename sobre un fichero existente
         # trae DELETE y CREATE del mismo nombre: eso es una escritura
-        data.setdefault(path, []).append({**who, "op": "delete"} if kinds.get(name) == {"DELETE"} else who)
+        data.setdefault(path, []).append({**who, "op": "delete"} if kinds.get(name) == {"DELETE"} else
+                                         {**who, "ino": inos[name]} if name in inos else who)
         del data[path][:-WRITERS_PER_PATH]
     return True
+
+
+def _writer_cgroup(pid, exe: str) -> str | None:
+    """The cgroup of the process that wrote, read as the record is read, only if that pid still runs the program the
+    record names (a pid used again by another program is not it)."""
+    if not str(pid).isdigit() or not exe or exe == "?":
+        return None
+    try:
+        if os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)") != exe:
+            return None
+        with open(f"/proc/{pid}/cgroup", "rb") as f:
+            raw = f.read(8192)
+    except OSError:
+        return None
+    for line in raw.split(b"\n"):
+        if line.startswith(b"0::"):
+            return line[3:].decode("utf-8", "replace")[:512]
+    return None
 
 
 _BOOT_ID: str | None = None
@@ -1299,6 +1360,154 @@ def poll_writers() -> None:
     except Exception as _err:  # noqa: BLE001 - sin autoría la integridad sigue funcionando
         vitals.swallowed("sensors.poll_writers", _err)
         pass
+
+
+# ── 0.1.3 (F2): the audit records the per-account action log reads ───────────
+# User-space records (sudo, su through PAM, useradd and its family, passwd, rpm) carry the loginuid and session that
+# the kernel adds to every message it receives: the identity of the session that ran the tool, which the tool cannot
+# choose. Only what changes something; USER_START only for su (every login and cron job also has one).
+_ACTION_TYPES = ("USER_CMD", "USER_START", "ADD_USER", "DEL_USER", "USER_MGMT", "ADD_GROUP", "DEL_GROUP", "GRP_MGMT",
+                 "USER_CHAUTHTOK", "CHUSER_ID", "CHGRP_ID", "ACCT_LOCK", "ACCT_UNLOCK", "SOFTWARE_UPDATE")
+_ACTION_PREFIXES = tuple(f"type={t} " for t in _ACTION_TYPES)
+# The user records (sudo, accounts, rpm, the dpkg lock, a changed loginuid) are few and are never thrown away: up to
+# ACTION_KEEP_MAX between two sweeps, and past it they are counted. The execs from the drop folders can flood: their
+# queue is bounded and what it drops is counted too. The counters go to the action log as a sealed line.
+ACTION_KEEP_MAX = 200000
+EXEC_QUEUE_MAX = 4000
+_action_pending: collections.deque = collections.deque()
+_exec_pending: collections.deque = collections.deque()
+_action_lost: collections.Counter = collections.Counter()    # (kind, auid) → n
+
+
+def _queue_action(rec: dict) -> None:
+    if rec.get("type") == "EXEC":
+        if len(_exec_pending) >= EXEC_QUEUE_MAX:
+            _action_lost[("exec", rec.get("auid"))] += 1
+            return
+        _exec_pending.append(rec)
+        return
+    if len(_action_pending) >= ACTION_KEEP_MAX:
+        _action_lost[("user", rec.get("auid"))] += 1
+        return
+    _action_pending.append(rec)
+
+
+_LOGIN_KV = re.compile(r"([\w-]+)=(\"[^\"]*\"|\S+)")
+SCHEDULERS = ("cron", "crond", "atd", "anacron")
+
+
+def _login_record(ev: list[str]) -> dict | None:
+    """A LOGIN record (with the SYSCALL of its event) the action log needs: a loginuid that was already set and is
+    changed (only root can, and what that process does next is no longer the account's), or the session cron or atd
+    opens for a job."""
+    login = next((ln for ln in ev if ln.startswith("type=LOGIN ")), None)
+    e = _AUDIT_EVENT.search(login or "")
+    if not login or not e:
+        return None
+    f = {k: v.strip('"') for k, v in _LOGIN_KV.findall(login)}
+    sc = next((ln for ln in ev if ln.startswith("type=SYSCALL")), "")
+    exe = {k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(sc)}.get("exe", "") if sc else ""
+    old = f.get("old-auid", "4294967295")
+    changed = old not in ("4294967295", "-1", "unset") and old != f.get("auid")
+    scheduled = os.path.basename(exe) in SCHEDULERS
+    if not (changed or scheduled) or f.get("res", "1") not in ("1", "success"):
+        return None
+    return {"type": "LOGIN", "t": float(e.group(1)), "serial": e.group(2), "pid": f.get("pid"), "uid": f.get("uid"),
+            "old_auid": old, "auid": f.get("auid"), "old_ses": f.get("old-ses"), "ses": f.get("ses"), "exe": exe,
+            "changed": changed, "scheduled": scheduled}
+
+
+def take_action_lost() -> dict:
+    """{(kind, auid): n} of what the queues dropped since the last call."""
+    out = dict(_action_lost)
+    _action_lost.clear()
+    return out
+
+
+_USER_KV = re.compile(r"""(\w+)=("(?:[^"\\]|\\.)*"|[^\s']+)""")
+_USER_FIELDS = ("pid", "uid", "auid", "ses", "op", "acct", "id", "grp", "exe", "res", "cmd", "cwd", "terminal", "sw",
+                "sw_type", "root_dir")
+_USER_HEX = ("cmd", "acct", "cwd", "grp", "exe")
+
+
+def _user_value(key: str, value: str) -> str:
+    if value.startswith('"'):
+        return value[1:-1]
+    if key in _USER_HEX and len(value) % 2 == 0 and re.fullmatch(r"(?:[0-9A-F]{2})+", value):
+        try:
+            return bytes.fromhex(value).decode("utf-8", "replace")
+        except ValueError:
+            return value
+    return value
+
+
+def _user_record(text: str) -> dict | None:
+    """One user-space audit record, as {type, t, serial, and its fields}; None if it is not one the log needs."""
+    e = _AUDIT_EVENT.search(text)
+    if not e:
+        return None
+    typ = text[5:text.find(" ")]
+    body = text.split("\x1d", 1)[0]
+    head, _sep, inner = body.partition(" msg='")
+    inner = inner.rsplit("'", 1)[0]
+    fields: dict = {}
+    for k, v in _USER_KV.findall(head) + _USER_KV.findall(inner):
+        if k in _USER_FIELDS and k not in fields:
+            fields[k] = _user_value(k, v)
+    if typ == "USER_START" and os.path.basename(fields.get("exe", "")) != "su":
+        return None
+    if typ == "SOFTWARE_UPDATE" and (fields.get("sw_type") != "rpm" or fields.get("root_dir") != "/"):
+        return None
+    return {"type": typ, "t": float(e.group(1)), "serial": e.group(2), **fields}
+
+
+def _pkglock_record(records: list[str]) -> dict | None:
+    """The package manager opened its lock: who (the SYSCALL record of that open)."""
+    for line in records:
+        if line.startswith("type=SYSCALL"):
+            f = {k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)}
+            e = _AUDIT_EVENT.search(line)
+            if f.get("success") != "yes" or not e:
+                return None
+            return {"type": "PKGLOCK", "t": float(e.group(1)), "serial": e.group(2),
+                    **{k: f.get(k) for k in ("pid", "ppid", "uid", "euid", "auid", "ses", "exe", "comm")}}
+    return None
+
+
+def _exec_record(records: list[str]) -> dict | None:
+    """An exec from a drop folder by a login session: who (the SYSCALL record), the exact file (its PATH record) and
+    the first arguments (EXECVE)."""
+    sc, path, args = None, None, []
+    for line in records:
+        f = {k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)}
+        if line.startswith("type=SYSCALL"):
+            sc = (line, f)
+        elif line.startswith("type=PATH") and path is None and f.get("name") and f.get("nametype") == "NORMAL":
+            path = f
+        elif line.startswith("type=EXECVE"):
+            args = [_user_value("cmd", f[f"a{i}"]) for i in range(min(8, int(f.get("argc") or 0))) if f"a{i}" in f]
+    if sc is None or path is None or sc[1].get("success") != "yes":
+        return None
+    e = _AUDIT_EVENT.search(sc[0])
+    if not e:
+        return None
+    f = sc[1]
+    name = path["name"]
+    if not name.startswith("/"):
+        cwd = next((_audit_value("cwd", m) for line in records if line.startswith("type=CWD")
+                    for k, m in _AUDIT_FIELD.findall(line) if k == "cwd"), "")
+        name = os.path.normpath(os.path.join(cwd or "/", name))
+    return {"type": "EXEC", "t": float(e.group(1)), "serial": e.group(2), "path": name, "inode": path.get("inode"),
+            "dev": path.get("dev"), "args": args, **{k: f.get(k) for k in ("pid", "ppid", "uid", "euid", "auid", "ses",
+                                                                             "exe", "comm")}}
+
+
+def take_action_records() -> list[dict]:
+    """What the action log has not read yet (after `poll_writers`): the user records first, then the execs."""
+    out = list(_action_pending) + list(_exec_pending)
+    _action_pending.clear()
+    _exec_pending.clear()
+    return out
 
 
 def _audit_new(key: str) -> list[list[str]]:
@@ -2481,7 +2690,7 @@ def campaign_findings(slow: dict, win: dict, batch_ips: list, now: float, own: s
         s = slow.get(ip)
         if not isinstance(s, dict) or ip in own or (win.get(ip) or {}).get("fired") or _slow_reasons(s):
             continue   # lo de su umbral ya lo avisa la ráfaga o lo lento
-        if s.get("fired") and now - float(s["fired"]) < SLOW_REFIRE_S:
+        if s.get("fired") and 0 <= now - float(s["fired"]) < SLOW_REFIRE_S:   # C2-3: la pared atrás no lo calla
             continue
         if not _campaign_member(s, st["common"]):
             continue
@@ -3348,7 +3557,9 @@ def read_auth_log(now: float | None = None) -> list[dict]:
         lines = [m for m in (_file_sshd_message(line) for line in lines) if m is not None]
     # M3: verificado solo lo que el journal atribuye a sshd por su _EXE; lo del fichero lo puede escribir cualquiera
     verified = journal is not None and _journal_verified[0]
-    now = now if now is not None else time.time()
+    # C2-4: la ventana de los fallos con el tiempo observado (obstime.steady): adelantar la pared no la vacía
+    from arx import obstime
+    now = now if now is not None else obstime.steady()
     events: list[dict] = [vanished] if vanished else []
     if tampered:
         events.append({
@@ -3493,7 +3704,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             continue   # su ráfaga se acaba de avisar (la respuesta va con ella), o ya está bloqueada: no se avisa dos veces
         # R1: si su ráfaga no se bloqueó (un origen conocido, el techo lleno), lo lento la sigue mirando
         reasons = _slow_reasons(s)
-        if not reasons or (s.get("fired") and now - float(s["fired"]) < SLOW_REFIRE_S):
+        if not reasons or (s.get("fired") and 0 <= now - float(s["fired"]) < SLOW_REFIRE_S):
             continue
         s["fired"] = now
         own = own if own is not None else _own_addresses()

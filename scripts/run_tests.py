@@ -40,6 +40,7 @@ Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v; varios -p: 
 from __future__ import annotations
 
 import atexit
+import collections
 import fnmatch
 import functools
 import gc
@@ -144,7 +145,7 @@ def _temp_entries(base: str | None = None) -> set:
 # corre en un solo proceso con el tope de siempre (1024): entonces falla otra prueba, que no tiene la culpa.
 _FDS: dict[str, int] = {}
 _FDS_WHAT: dict[str, list] = {}
-_FDS_NOW: dict = {"module": None, "had": {}}
+_FDS_NOW: dict = {"module": None, "had": None}
 FDS_MAX = 16               # los que un módulo puede dejar (cachés de módulo que duran lo que el proceso); más, falla
 
 
@@ -166,7 +167,8 @@ def _open_fds() -> dict[int, str]:
 
 
 def _count_fds(module: str | None) -> None:
-    """Al pasar de un módulo de pruebas a otro (None: al acabar): los que el anterior dejó."""
+    """Al pasar de un módulo de pruebas a otro (None: al acabar uno, ya con su tearDown): los que el anterior dejó. Lo que
+    abra el setUpModule o el setUpClass del siguiente es del siguiente."""
     if module == _FDS_NOW["module"]:
         return
     if _FDS_NOW["module"] is not None:
@@ -174,11 +176,20 @@ def _count_fds(module: str | None) -> None:
         now = _open_fds()
         if (left := len(now) - len(_FDS_NOW["had"])) > 0:
             _FDS[_FDS_NOW["module"]] = left
-            _FDS_WHAT[_FDS_NOW["module"]] = sorted({v for k, v in now.items() if k not in _FDS_NOW["had"] and v})[:6]
+            new = collections.Counter(re.sub(r"\d+", "N", v) for k, v in now.items() if v and k not in _FDS_NOW["had"])
+            _FDS_WHAT[_FDS_NOW["module"]] = [v if n == 1 else f"{v} ×{n}" for v, n in new.most_common(8)]
         _FDS_NOW["had"] = now
-    else:
+    elif _FDS_NOW["had"] is None:
         _FDS_NOW["had"] = _open_fds()
     _FDS_NOW["module"] = module
+
+
+def _module_ends(suite, result, _end=unittest.TestSuite._handleModuleTearDown) -> None:
+    _end(suite, result)
+    _count_fds(None)
+
+
+unittest.TestSuite._handleModuleTearDown = _module_ends
 
 
 def _say_fds() -> bool:

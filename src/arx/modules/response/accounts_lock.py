@@ -366,8 +366,8 @@ def _session_plan(reason: str) -> dict:
             "action": tr("block the origin IP and close that session (the account itself is not locked)")}
 
 
-def _lock_account(user: str, finding: dict, allow_uid0: bool = False,
-                  accept_lockout: bool = False) -> tuple[bool, str]:
+def _lock_account(user: str, finding: dict, allow_uid0: bool = False, accept_lockout: bool = False,
+                  allow_last_admin: bool = False) -> tuple[bool, str]:
     """Bloquea los accesos NUEVOS de una cuenta y devuelve (bloqueada, explicación).
 
     `usermod -L` solo bloquea la contraseña: una llave SSH sigue entrando (comprobado con
@@ -411,7 +411,7 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False,
         _base.record({"kind": "lockout_accepted", "sev": "high", "detail": tr("'{user}' is locked although it could be "
                                                                          "the last one who can get in: a person "
                                                                          "accepted it", user=user)})
-    else:
+    elif not allow_last_admin:   # 0.1.3 (F3): a person who was told and named it, yes
         _LOCKOUT_HINT[user] = {"since": _since_of(finding), "fresh": True}   # sin caché antes de quitar un acceso
         if _leaves_no_admin(user):
             _REFUSED_LAST[user] = time.time()

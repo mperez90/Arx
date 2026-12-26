@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 
-from arx.modules import fanfd, piprun
+from arx.modules import fanfd, piprun, sessexec
 from arx.textio import textlines
 
 FAN_CLASS_NOTIF, FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x4, 0x1, 0x2
@@ -208,6 +208,8 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
                 _expire(_outside, REJECTED_TTL_S, now)
                 if len(_outside) > REJECTED_MAX:
                     _outside.popitem(last=False)
+            if "session-" in cg:   # 0.1.3 (F2): what a login session runs that changes the system
+                sessexec.note(efd, pid, cg)
         return None
     st = _stat(pid)
     if not st:
@@ -572,9 +574,20 @@ def shell_exec(pid: int, start: int | None = None, wait: float = 0.2,
     return (rec[1], rec[3], rec[4]) if rec else None
 
 
+def _privileged(efd: int, pid: int) -> None:
+    """Un programa que da poderes: su contenido se resume en otro hilo (privcontent); aquí, un fstat y un xattr."""
+    from arx.modules import privcontent
+    try:
+        privcontent.offer(efd, pid)
+    except Exception as _err:  # noqa: BLE001 - la identidad del exec se apunta igual
+        from arx.modules import vitals
+        vitals.swallowed("execfanwatch._privileged", _err)
+
+
 def _notified(efd: int, pid: int, root: str) -> None:
     """Un aviso (no un permiso): el exec ya siguió su curso; se apunta lo que `/proc` todavía diga."""
     try:
+        _privileged(efd, pid)
         _note_shell(efd, pid)
         snapshot = _snapshot(efd, pid, root)
         if snapshot:

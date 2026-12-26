@@ -262,6 +262,8 @@ class AptChain(unittest.TestCase):
         res = self.r.update()
         self.assertEqual(res["verified"], 1)
         self.assertEqual(pkgseal.origin("openssh-server"), "signed")
+        # 0.1.3 (U2): con qué llave (la primaria que firmó su índice); el juicio de los set-uid lo mira
+        self.assertEqual(pkgseal._record_for(pkgseal.load(), "openssh-server")["signer"], self.key.fpr)
         self.assertEqual(self.r.kinds(), set())
         self.assertEqual((pkgseal.last_seal() or {}).get("root"), pkgseal.load()["root"])   # C2: atado al registro
 
