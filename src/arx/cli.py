@@ -846,8 +846,10 @@ def cmd_recover(args: argparse.Namespace) -> int:
         print(tr("Versions kept for ransomware recovery (24 hourly, one a day for 7 days):"))
         for r in rows:
             last = time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["last"])) if r.get("last") else "—"
-            print(tr("  {root}  {kind} · {n} version(s) · last {last} UTC{err}", root=printable(r["root"]),
+            print(tr("  {root}  {kind} · {n} version(s) · last {last} UTC{same}{err}", root=printable(r["root"]),
                      kind=r.get("kind") or tr("none"), n=r["versions"], last=last,
+                     same=tr(" · no changes since then (checked {at} UTC)",
+                             at=time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["checked"]))) if r.get("checked") else "",
                      err=tr(" · ⚠ {e}", e=printable(r["error"])) if r.get("error") else ""))
         print(tr("\nAfter a ransomware alert:  arx recover <id>"))
         return 0

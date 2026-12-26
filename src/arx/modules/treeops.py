@@ -240,13 +240,19 @@ def _empty(p: str) -> bool:
         return True
 
 
-def rmtree(path, ignore_errors: bool = False) -> bool:
+def rmtree(path, ignore_errors: bool = False, each=None) -> bool:
     """Quita un directorio entero de un sitio de Arx, de abajo arriba, sin seguir enlaces. True si no queda. Con
-    `ignore_errors`, lo que no se pudo quitar se queda y no es un error (como shutil.rmtree)."""
+    `ignore_errors`, lo que no se pudo quitar se queda y no es un error (como shutil.rmtree). `each`: se llama con la
+    ruta de cada fichero justo antes de quitarlo."""
     from arx import fswalk
     p = str(path)
+
+    def gone_one(f):
+        if each is not None:
+            each(f)
+        remove(f, missing_ok=False)
     # sin recursión y con la memoria acotada (fswalk): una copia con la forma de un árbol hondo no la agota
-    gone = fswalk.rmtree(p, unlink=lambda f: remove(f, missing_ok=False), rmdir=lambda d: rmdir(d))
+    gone = fswalk.rmtree(p, unlink=gone_one, rmdir=lambda d: rmdir(d))
     if not gone and not ignore_errors:
         raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), p)
     return gone

@@ -252,5 +252,74 @@ class KeptContentBudget(unittest.TestCase):
         self.assertLessEqual(keptcontent.SWEEP_BYTES, 128 * self.MB)
         self.assertLessEqual(keptcontent.ROUND_S, 300)
 
+class FileServerBudget(unittest.TestCase):
+    """Un servidor de ficheros en reposo: un smbd de 140 zonas ya mirado, un registro de incidentes grande y una raíz
+    copiada que no cambió."""
+
+    def test_a_worker_already_looked_at_costs_one_question_per_file(self):
+        from arx.modules import fusefence, smbprobe
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        libs = []
+        for i in range(35):
+            libs.append(os.path.join(d, f"libsamba{i}.so"))
+            open(libs[-1], "w").close()
+        zones = [[f"{n:x}000-{n:x}fff".encode(), b"r-xp", b"0", b"fd:01", str(os.stat(p).st_ino).encode(), p.encode()]
+                 for n, p in enumerate(p for p in libs for _ in range(4))]
+        self.assertEqual(len(zones), 140)
+        asked = []
+        with mock.patch.object(fusefence, "safe_stat", lambda p: asked.append(p) or os.stat(p)), \
+                mock.patch.object(fusefence, "stat_proc_exe", lambda pid: os.stat(libs[0])), \
+                mock.patch.object(smbprobe, "_start", lambda pid: 1), \
+                mock.patch.object(smbprobe, "_exe", lambda pid: "/usr/sbin/smbd"), \
+                mock.patch.object(pkgdb, "generation", lambda: 1), \
+                mock.patch.object(smbprobe.statsig, "racy", lambda key: False):
+            self.assertIsNotNone(smbprobe._trust_key(7, zones))
+        self.assertEqual(sorted(asked), sorted(libs))
+
+    def test_the_incident_log_is_read_by_what_was_added(self):
+        import json
+        from arx.modules import logchain
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "incidents.jsonl")
+        with open(path, "w", newline="\n") as f:
+            for i in range(5000):
+                f.write(json.dumps({"kind": "incident", "detail": "x" * 200, "logchain": {"seq": i, "prev": "-"}}) + "\n")
+        log = logchain.Follower(("config_changed",))
+        log.records(path)
+        self.assertGreater(log.read, 1_000_000)
+        was = log.read
+        for _ in range(10):
+            log.records(path)
+        self.assertLess(log.read - was, 10 * 1024)
+
+    def test_a_root_that_did_not_change_opens_nothing_and_writes_nothing(self):
+        import pathlib
+        from arx.modules import recovery
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        root, out = os.path.join(d, "datos"), pathlib.Path(d, "copias")
+        for i in range(300):
+            os.makedirs(os.path.join(root, f"c{i % 10}"), exist_ok=True)
+            open(os.path.join(root, f"c{i % 10}", f"f{i}"), "w").close()
+        b = {"root": root, "kind": "copies"}
+        opened, linked, real_open, real_link = [], [], os.open, os.link
+        with mock.patch.object(recovery, "_copies_root", lambda: out), mock.patch.object(recovery, "RACY_S", -1.0), \
+                mock.patch.object(recovery, "_disk_budget", lambda *a: 1 << 30):
+            recovery.copy_version(b, "arx-20261224T000000", {})
+            with mock.patch.object(recovery.os, "open", lambda p, *a, **k: opened.append(str(p)) or real_open(p, *a, **k)), \
+                    mock.patch.object(recovery.os, "link", lambda *a, **k: linked.append(a) or real_link(*a, **k)):
+                self.assertTrue(recovery.still_same(b, "arx-20261224T000000", {}))
+                self.assertEqual((linked, [p for p in opened if os.path.basename(p).startswith("f")]), ([], []))
+                # con uno nuevo, se abre ese y los demás se enlazan sin abrirlos
+                open(os.path.join(root, "c0", "nuevo"), "w").close()
+                self.assertFalse(recovery.still_same(b, "arx-20261224T000000", {}))
+                recovery.copy_version(b, "arx-20261224T000001", {})
+                self.assertEqual(len(linked), 300)
+                self.assertEqual({p for p in opened if p.startswith(root) and os.path.isfile(p)},
+                                 {os.path.join(root, "c0", "nuevo")})
+
+
 if __name__ == "__main__":
     unittest.main()

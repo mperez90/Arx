@@ -486,7 +486,7 @@ _shm_mnt: list = []
 
 
 def _mnt_id(fd: int) -> int | None:
-    return textio.mnt_id(f"/proc/self/fdinfo/{fd}")
+    return textio.fd_mnt_id(fd)
 
 
 def _is_memfd(fd: int) -> bool:
