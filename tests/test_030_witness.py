@@ -469,6 +469,7 @@ class RealTLS(unittest.TestCase):
         self.srv = ws.Server(("127.0.0.1", 0), ws.make_context(self.base), self.w)
         t = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         t.start()
+        self.srv.daemon_threads = False   # al cerrar espera a sus peticiones: ninguna escribe con la carpeta borrada
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
         self.url = f"https://127.0.0.1:{self.srv.server_address[1]}"
