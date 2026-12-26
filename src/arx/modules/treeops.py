@@ -19,6 +19,7 @@ import errno
 import hashlib
 import os
 import stat
+import threading
 import time
 from pathlib import Path
 
@@ -30,6 +31,9 @@ UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/etc/systemd/system.
              "/run/systemd/system.control")
 UNIT_PREFIXES = ("arx.", "arx-")     # los mismos que el programa del núcleo (bpflsm.TREE_UNIT_PREFIXES)
 WAIT_S = 15.0        # el gate aún comprueba a quien pregunta: lo que espera la orden, como mucho
+BACK_S = 45.0        # con el gate reiniciándose y los árboles cerrados a este proceso: lo que se le espera, como mucho
+BACK_AGAIN_S = 120.0  # y si no volvió, lo que tarda este proceso en volver a esperarlo
+AGAIN = 3         # cuántas veces más se pide y se intenta lo que el núcleo negó con la autorización dada (_with_leave)
 TMP_NAME = ".arx-tmp"
 # clase (a): lo que no tiene copia sellada (el almacén del gate, el registro y las llaves): en el estado, por el
 # principio del nombre. Nadie lo quita, lo reemplaza ni lo vacía por una orden; solo el gate y el guardián. El registro
@@ -133,21 +137,63 @@ class Refused(PermissionError):
         self.why = why
 
 
+_no_back: list = [None]    # cuándo se dejó de esperar al gate en este proceso (monotonic)
 _known = [0]      # el proceso (su pid) al que el gate ya dio por el guardián: el núcleo le deja sin pedir nada
+_left = [0]       # el proceso (su pid) que se quitó de los conjuntos porque se va (leaving): pide como cualquiera
+_turn = threading.Lock()   # lo que el guardián quita o pone sin pedirlo, y su registro que se va: uno detrás de otro
+LEAVE_WAIT_S = 2.0
+
+
+def leaving() -> None:
+    """En el guardián que se va, antes de quitar su registro de los conjuntos: desde aquí el núcleo ya no le deja nada por ser
+    quien es. Lo que sus hilos estaban quitando termina antes; lo siguiente se pide al gate, y sin su permiso ni se intenta
+    (lo que quede lo recoge el guardián siguiente)."""
+    got = _turn.acquire(timeout=LEAVE_WAIT_S)
+    try:
+        _known[0], _left[0] = 0, os.getpid()
+    finally:
+        if got:
+            _turn.release()
 
 
 def _direct() -> bool:
     """¿Lo hace este proceso sin pedírselo a nadie? El gate y su relevo (no se preguntan a sí mismos), quien no es root,
     donde no hay gate y el guardián que el gate ya tiene en sus mapas."""
-    from arx.modules import selfprotect
-    if not hasattr(os, "geteuid") or os.geteuid() != 0 or not os.path.exists(selfprotect.SOCK) or _known[0] == os.getpid():
+    from arx.modules import bpflsm, selfprotect
+    if not hasattr(os, "geteuid") or os.geteuid() != 0 or _known[0] == os.getpid():
         return True
+    if not os.path.exists(selfprotect.SOCK) and not bpflsm.secret_sets():
+        return True      # no hay gate; con un conjunto fijado, puede estar volviendo (_awaited)
     if any(map(selfprotect.in_own_unit, ("arx-gate.service", "arx-gate-relay.service"))):
         return True
-    if selfprotect.known_to_gate(0.0) is True:   # None fuera del guardián, sin preguntar nada
-        _known[0] = os.getpid()
-        return True
+    if _left[0] != os.getpid() and selfprotect.known_to_gate(0.0) is True:   # None fuera del guardián, sin preguntar nada
+        with _turn:        # si se fue mientras se miraba (leaving), ya no
+            if _left[0] != os.getpid():
+                _known[0] = os.getpid()
+                return True
     return False
+
+
+def _shut() -> bool:
+    """¿Cierra los árboles a este proceso algún conjunto fijado?"""
+    from arx.modules import bpflsm, selfprotect
+    st = selfprotect._stat(os.getpid())
+    roles = (bpflsm.ROLE_GUARD, bpflsm.ROLE_GATE, bpflsm.ROLE_RELAY)
+    return st is not None and any(bpflsm.trees_closed_to(p, (os.getpid(), st[1]), roles) for p in bpflsm.secret_sets())
+
+
+def _awaited() -> bool:
+    """El gate no contesta: ¿hay que esperarlo? Solo si algún conjunto fijado cierra los árboles a este proceso (lo que
+    intentara ahora se le negaría) y systemd tiene su unidad en marcha, parándose o arrancando. Parado del todo (arx gate
+    off, quitar o cambiar el paquete) no se espera a nadie."""
+    from arx.modules import selfprotect
+    if _left[0] == os.getpid() or (_no_back[0] is not None and time.monotonic() - _no_back[0] < BACK_AGAIN_S):
+        return False       # (el que se va no espera a nadie)
+    try:
+        return _shut() and selfprotect._systemd_show("arx-gate.service", ("ActiveState",)).get("ActiveState") in (
+            "active", "activating", "reloading", "deactivating")
+    except OSError:
+        return False
 
 
 def may_tidy() -> bool:
@@ -168,45 +214,87 @@ def may_tidy() -> bool:
 
 
 def _ask_gate(req: dict) -> str | None:
-    """La autorización del gate para `req`: None si la hay o si no hace falta (nadie lo guarda); si no, por qué no."""
+    """La autorización del gate para `req`: None si la hay o si no hace falta (nadie lo guarda); si no, por qué no. Un gate
+    que no contesta y se está reiniciando con los árboles cerrados (_awaited) se espera hasta BACK_S y se le vuelve a
+    pedir; si no vuelve, se intenta y el error lo ve quien llamó."""
     from arx import accounts
     from arx.modules import selfprotect
     req = {**req, "grant": (accounts._GATE or {}).get("grant")}
-    until = time.monotonic() + WAIT_S
+    start = time.monotonic()
+    until, back = start + WAIT_S, start + BACK_S
     while True:
         r = selfprotect.ask_gate(req)
         why = None if not isinstance(r, dict) or r.get("ok") else str(r.get("why"))
+        # el que arranca contesta antes de tener su conjunto («set»); el de antes sigue cerrando los árboles
+        if (not isinstance(r, dict) or (why or "").startswith("set")) and _awaited():
+            if time.monotonic() < back:
+                time.sleep(0.5)
+                until = time.monotonic() + WAIT_S
+                continue
+            _no_back[0] = time.monotonic()
         if why != "wait" or time.monotonic() >= until:
-            return why if why in ("grant", "path", "wait") else None   # «set», «op»: nada lo guarda en el núcleo
+            if why in ("grant", "path", "wait"):
+                return why
+            if _left[0] == os.getpid() and not (isinstance(r, dict) and r.get("ok")) and _shut():
+                return "wait"      # el que se va no intenta lo que sabe que se le niega
+            return None            # «set», «op»: nada lo guarda en el núcleo
         time.sleep(0.5)
 
 
-def _ask_first(what: str, p: str) -> None:
-    """Antes de borrar `p`: la autorización, si hace falta. Lanza Refused, sin haberlo tocado, si el gate dice que no."""
+def _ask_first(what: str, p: str) -> bool:
+    """Antes de borrar `p`: la autorización, si hace falta (True si se pidió). Lanza Refused, sin haberlo tocado, si el gate
+    dice que no."""
     if not protected(p) or in_tmp(p) or not os.path.lexists(p) or _direct():
-        return
+        return False
     why = _ask_gate({"op": "tree_remove", "what": what, "path": _real(p)})
     if why:
         raise Refused(p, why)
+    return True
 
 
-def before_replace(path: str, tmp: str, data: bytes) -> None:
-    """Justo antes de poner el temporal `tmp` (ya escrito y cerrado) como la unidad de Arx `path`: la autorización para
+def _with_leave(ask, do) -> None:
+    """Pide la autorización (`ask`: True si hizo falta) y lo hace. Si entre la respuesta y el hecho cambió el gate, la que dio
+    el de antes ya no vale y el núcleo lo niega: se pide otra vez, hasta AGAIN veces, y luego el error lo ve quien llamó."""
+    for left in range(AGAIN, -1, -1):
+        left_then = _left[0]
+        asked = ask()
+        try:
+            if asked:
+                return do()
+            with _turn:
+                if _left[0] == left_then:
+                    return do()
+            asked = ask()       # se fue entre medias: ya no lo hace sin pedirlo
+            return do()
+        except PermissionError as e:
+            if not asked or not left or e.errno != errno.EPERM or not _awaited():
+                raise
+        time.sleep(0.5)
+
+
+def replace(path: str, tmp: str, data: bytes, do) -> None:
+    """Pone (`do`, el rename) el temporal `tmp` (ya escrito y cerrado) como la unidad de Arx `path`, con la autorización para
     ese nombre y ese contenido. Lanza Refused si el gate dice que no."""
+    _with_leave(lambda: before_replace(path, tmp, data), do)
+
+
+def before_replace(path: str, tmp: str, data: bytes) -> bool:
+    """La autorización para poner `tmp` como `path` (replace). True si hizo falta pedirla. Lanza Refused si el gate dice
+    que no."""
     if _direct():
-        return
+        return False
     why = _ask_gate({"op": "tree_replace", "path": _real(path), "tmp": _real(tmp), "sha256": hashlib.sha256(data).hexdigest()})
     if why:
         raise Refused(path, why)
+    return True
 
 
-def remove(path, missing_ok: bool = True) -> bool:
-    """Borra un fichero (o un enlace) de un sitio de Arx. True si se borró; False si no estaba (con `missing_ok`). Si el
-    gate no lo autoriza, Refused."""
+def remove(path, missing_ok: bool = True, do=None) -> bool:
+    """Borra (con `do`, si se da: quien lo hace con su propio cerrojo tomado solo un instante) un fichero (o un enlace) de un sitio
+    de Arx. True si se borró; False si no estaba (con `missing_ok`). Si el gate no lo autoriza, Refused."""
     p = str(path)
-    _ask_first("unlink", p)
     try:
-        os.unlink(p)
+        _with_leave(lambda: _ask_first("unlink", p), do or (lambda: os.unlink(p)))
         return True
     except FileNotFoundError:
         if missing_ok:
@@ -220,9 +308,8 @@ def rmdir(path, missing_ok: bool = False) -> bool:
     p = str(path)
     if not _empty(p):   # uno con algo dentro falla igual, y su autorización se quedaría sin gastar
         raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), p)
-    _ask_first("rmdir", p)
     try:
-        os.rmdir(p)
+        _with_leave(lambda: _ask_first("rmdir", p), lambda: os.rmdir(p))
         return True
     except FileNotFoundError:
         if missing_ok:

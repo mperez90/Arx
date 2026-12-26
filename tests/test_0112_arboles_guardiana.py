@@ -31,6 +31,7 @@ OUTSIDE = {
     ("arx/modules/service.py", "report_unsaid", "os.unlink", "UNSAID"): "/run/arx",
     ("arx/modules/bpflsm.py", "replace_pin", "os.unlink", "tmp"): "bpffs",
     ("arx/modules/aptchain.py", "apt_download", "shutil.rmtree", "tmp"): "/var/tmp: el directorio propio de _apt",
+    ("arx/config.py", "RestSpool._drop.do", "os.unlink", "p"): "/run/arx, y dentro de treeops.remove",
     ("arx/config.py", "_run_reject", "os.unlink", "f"): "/run/arx: las capas del estado durante el reposo del disco",
     ("arx/config.py", "_run_forget", "os.unlink", "f"): "/run/arx: las capas del estado durante el reposo del disco",
     ("arx/config.py", "adopt_run_overlays", "os.unlink", "f"): "/run/arx: las capas que se toman al acabar el reposo",

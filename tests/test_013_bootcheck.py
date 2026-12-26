@@ -608,6 +608,26 @@ class Caso(unittest.TestCase):
         for no in (b"otro ruta=/a/b\n", b"dm-writeboost;sh \n", b"$(sh)\n"):
             self.assertFalse(bootscan.generated("conf/modules", no, live), no)
 
+    def test_la_consola_que_prepara_dracut(self):
+        """Lo que deja `setupcon --setup-dir` (Ubuntu 26.04) tiene el nombre del guion de su paquete, pero lo escribe él."""
+        head = b"#!/bin/sh\n# A micro-version of setupcon with static configuration.\n"
+        tail = b"mkdir /run/console-setup\n>/run/console-setup/keymap_loaded\nexit 0\n"
+        real = b"kbd_mode '-u' \nloadkeys '/etc/console-setup/cached_UTF-8_del.kmap' > '/dev/null' \n"
+        more = b"printf '\\033%%G' > '/dev/tty1' \nsetfont '-C' '/dev/tty1' '/etc/console-setup/Lat15-Fixed16.psf' \nstty 'iutf8' < '/dev/tty1' \n"
+        for body in (b"", real, more):
+            self.assertTrue(bootscan.generated("usr/bin/setupcon", head + body + tail, {}.get), body)
+        for body in (b"sh '/etc/console-setup/x' \n", b"loadkeys '/opt/x' \n", b"loadkeys 'a' ; id\n", b"loadkeys $(id)\n", b"\n", b"kbd_mode '-u' > '/etc/x' \n"):
+            self.assertFalse(bootscan.generated("usr/bin/setupcon", head + real + body + tail, {}.get), body)
+        for whole in (real, head + real, head + real + tail + b"id\n"):
+            self.assertFalse(bootscan.generated("usr/bin/setupcon", whole, {}.get), whole)
+        pkg = b"#!/bin/sh\n# el del paquete\n"
+        self.put("usr/bin/setupcon", pkg)
+        self.put("var/lib/dpkg/info/console-setup.md5sums", hashlib.md5(pkg).hexdigest().encode() + b"  usr/bin/setupcon\n")
+        self.initrd(("usr/bin/setupcon", 0o100755, head + real + tail))
+        self.assertEqual(self.items(), [])
+        self.initrd(("usr/bin/setupcon", 0o100755, head + b"id\n" + tail))
+        self.assertEqual([k for _p, k in self.items()], ["tampered"])
+
     def test_openssl_cnf_que_se_repite_a_si_mismo(self):
         lines = b"a0 = " + b"x" * 100 + b"\n" + b"".join(b"a%d = $a%d$a%d$a%d$a%d\n" % (n, *(n - 1,) * 4) for n in range(1, 30))
         self.put("etc/pki/tls/openssl.cnf", lines)
