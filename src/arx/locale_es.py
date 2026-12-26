@@ -8812,6 +8812,10 @@ ES = {
         " · Arx se lo niega a todas las cuentas, root incluida, hasta que vuelva a casar: termina los procesos que lo tienen cargado o reinicia, y reinstala su paquete si sigue sin casar (el primero al que se lo negó: {who})",
     "a set-uid root program planted or changed is a backdoor that hands out root":
         "un programa set-uid de root plantado o cambiado es una puerta trasera que reparte root",
+    "account {who} became root (or took a privileged group) and Arx could not see which program gave it: it now runs {exe} (pid {pid}), and nothing was stopped":
+        "la cuenta {who} se hizo root (o tomó un grupo privilegiado) y Arx no pudo ver qué programa se lo dio: ahora corre {exe} (pid {pid}), y no se paró nada",
+    "doas, pkexec or newgrp leave the command running in their place, and the notice that says which program was opened is missing: check that this account ran one of them":
+        "doas, pkexec o newgrp dejan la orden corriendo en su lugar, y falta el aviso que dice qué programa se abrió: comprueba que esa cuenta usó uno de ellos",
     "{path} gave root to an account and it is not the program its package installed":
         "{path} dio root a una cuenta y no es el programa que instaló su paquete",
     "{path} gave root to an account and it is a set-uid program that no package installed and Arx did not learn":

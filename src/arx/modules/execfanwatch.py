@@ -62,6 +62,7 @@ _state = {
     "overflow": 0, "late": 0, "errors": 0, "responses": 0, "last_progress": 0.0,
     "inherited": 0, "vanished": 0,  # avisos de un proceso que ya no estaba en /proc: con identidad heredada / sin ella
     "drained_at": -1.0, "behind_until": 0.0, "behind": 0,
+    "whole_from": 0.0,  # desde cuándo (monotonic) no falta ningún aviso
 }
 _lock = threading.Lock()
 _snapshots: collections.OrderedDict = collections.OrderedDict()  # secuencia → snapshot; cota estricta
@@ -545,6 +546,17 @@ def caught_up(timeout: float = 0.2, since: float | None = None) -> bool:
             _progress.wait(min(left, PROGRESS_WAIT_S))
 
 
+def missed(since: float, dirs: tuple = ()) -> bool:
+    """¿Pudo ejecutarse desde `since` (monotonic) un programa de esas carpetas sin que quedara su aviso? Sin lector, con
+    avisos perdidos después, o si no se pudo marcar el montaje de una de ellas."""
+    if not _state["running"] or _state["whole_from"] > since:
+        return True
+    failed = {f["path"] for f in _state["failed"]}
+    mounts = failed.union(_state["marks"])
+    return bool(failed) and any(
+        max((m for m in mounts if d.startswith(m.rstrip("/") + "/")), key=len, default=None) in failed for d in dirs)
+
+
 def _shell_rec(pid: int, start: int | None) -> tuple | None:
     with _lock:
         rec = _shells.get(pid)
@@ -593,6 +605,7 @@ def _notified(efd: int, pid: int, root: str) -> None:
             _store(snapshot)
     except Exception:
         _state["errors"] += 1
+        _state["whole_from"] = time.monotonic()
     finally:
         try:
             os.close(efd)
@@ -680,7 +693,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
         if not marked or not _state["running"] or _state["fd"] != fd:
             return
         _state["mode"] = "partial" if failed else "full"
-        _state["last_progress"] = time.monotonic()
+        _state["last_progress"] = _state["whole_from"] = time.monotonic()
         poll = select.poll()
         poll.register(fd, select.POLLIN)
         marked_at = time.monotonic()
@@ -719,6 +732,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                 for mask, efd, pid in parse(data):
                     if mask & FAN_Q_OVERFLOW:
                         _state["overflow"] += 1
+                        _state["whole_from"] = time.monotonic()
                     if efd < 0:
                         continue
                     if mask & FAN_OPEN_EXEC_PERM:
