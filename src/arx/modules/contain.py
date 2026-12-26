@@ -37,6 +37,7 @@ import time
 from arx import config, runcmd
 from arx import i18n
 from arx.i18n import N_, tr
+from arx.modules.response import freezer
 from arx.redact import printable
 
 KINDS = ("window", "freeze", "unit", "timer", "ctr", "lock", "keys", "group", "sudoers", "task", "sudo_cache", "origin",
@@ -461,9 +462,10 @@ def _windows_of(uid: int) -> list[dict]:
 
 
 def _outside_pids(uid: int) -> dict:
-    """What its sessions started that runs outside them (a `sudo systemd-run`, a job): {exe: [(pid, birth)]}."""
+    """What it runs outside its sessions (its user manager and what that starts, a `sudo systemd-run`, a job): {exe:
+    [(pid, birth)]}. The scope of a session is frozen whole; the user manager never is (systemd waits in it)."""
     from arx.modules.response import accounts_lock
-    slice_ = f"/user.slice/user-{uid}.slice/"
+    slice_ = f"/user.slice/user-{uid}.slice/session-"
     out: dict = {}
     for p in accounts_lock._account_processes(uid):
         pid = p["pid"]
@@ -480,7 +482,6 @@ def _outside_pids(uid: int) -> dict:
 
 
 # ── what it launched as root, outside its slice (from the action log) ───────
-CGROUP_FS = "/sys/fs/cgroup"
 SHARED_TASKS = ("/etc/crontab", "/var/spool/cron/crontabs/root", "/var/spool/cron/root")
 
 
@@ -493,19 +494,20 @@ def _unit_name(u: str | None) -> str | None:
 def _live(unit: str) -> bool:
     """A unit with processes now (its cgroup in system.slice, not empty)."""
     try:
-        with open(f"{CGROUP_FS}/system.slice/{unit}/cgroup.procs", "rb") as f:
+        with open(f"{freezer._cgfs()}/system.slice/{unit}/cgroup.procs", "rb") as f:
             return bool(f.read(64).strip())
     except OSError:
         return False
 
 
-def _packaged_unit(unit: str) -> bool:
+def _packaged_unit(unit: str) -> bool | None:
+    """Is it a unit of a package? None if the package manager does not answer."""
     try:
         from arx.modules import pkgdb
         return any(pkgdb.owner(f"{d}/{unit}") for d in ("/usr/lib/systemd/system", "/lib/systemd/system",
                                                          "/etc/systemd/system"))
     except Exception:  # noqa: BLE001
-        return False
+        return None
 
 
 def _launched(name: str, notes: list) -> list[dict]:
@@ -561,8 +563,11 @@ def _launched(name: str, notes: list) -> list[dict]:
         it["certainty"] = x["certainty"]
         if weak:
             it.update(default=False, text=it["text"] + " · " + tr("weak: only if you name it"))
-        if x["kind"] in ("unit", "timer") and _packaged_unit(x["unit"]):
-            it.update(default=False, text=it["text"] + " · " + tr("a unit of a package: only if you name it"))
+        packaged = _packaged_unit(x["unit"]) if x["kind"] in ("unit", "timer") else False
+        if packaged is not False:
+            it.update(default=False, text=it["text"] + " · " + (
+                tr("a unit of a package: only if you name it") if packaged else
+                tr("the package manager does not answer, it may be a unit of a package: only if you name it")))
         elif x["kind"] in ("unit", "timer") and not x.get("made"):
             # it only enabled it: the unit may be the company's; who created it is said, and it is not by default
             by, when = _creator_of(x["unit"], name)
@@ -598,13 +603,13 @@ def _creator_of(unit: str, name: str) -> tuple[str, str]:
 
 def _transient_units_near(t: float, slack: float = 30.0) -> list[str]:
     try:
-        names = [n for n in os.listdir(f"{CGROUP_FS}/system.slice") if re.fullmatch(r"run-[a-z0-9]{1,40}\.service", n)]
+        names = [n for n in os.listdir(f"{freezer._cgfs()}/system.slice") if re.fullmatch(r"run-[a-z0-9]{1,40}\.service", n)]
     except OSError:
         return []
     out = []
     for n in names:
         try:
-            born = os.stat(f"{CGROUP_FS}/system.slice/{n}").st_ctime
+            born = os.stat(f"{freezer._cgfs()}/system.slice/{n}").st_ctime
         except OSError:
             continue
         if t - 5 <= born <= t + slack and _live(n):
@@ -625,7 +630,7 @@ def _weak_containers(name: str, have: set) -> list[dict]:
         if a.get("certainty") == actionlog.STRONG or not re.fullmatch(r"[0-9a-f]{64}", cid) or cid in have:
             continue
         for cg in (f"system.slice/docker-{cid}.scope", f"docker/{cid}"):
-            if os.path.isdir(f"{CGROUP_FS}/{cg}") and containers.identify(cg):
+            if os.path.isdir(f"{freezer._cgfs()}/{cg}") and containers.identify(cg):
                 out.append({"id": cid, "name": (a.get("object") or {}).get("container"), "cgroup": cg,
                             "runtime": "docker"})
                 have.add(cid)
@@ -928,25 +933,30 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
     elif k == "freeze":
         # the sessions that exist now, never the slice (a login born later must not be born frozen)
         rv = {"tool": "user_freeze", "uid": uid, "scopes": actuators.REGISTRY["user_freeze"].scopes_of(uid)}
-        if not rv["scopes"] and not item.get("outside"):
+        outside = {exe: list(v) for exe, v in (item.get("outside") or {}).items()}
+        have = {int(p) for v in outside.values() for p, _b in v}
+        for exe, v in _outside_pids(uid).items():      # and what it started since the plan
+            outside.setdefault(exe, []).extend([p, b] for p, b in v if p not in have)
+        kept = _keep_holds(name)
+        if not rv["scopes"] and not any(outside.values()) and not kept:
             res.update(ok=True, done=tr("it has no session now: nothing to freeze"))
             return res
         already = actuators.REGISTRY["user_freeze"].applied({}, rv)[0] is True
-        fps = []
+        fps = list(kept)
         if already:                 # frozen before (by someone else): thawing it is not ours to do
             ok = True
         else:
             ok, fp = _intended(f, rv, lambda: actuators.REGISTRY["user_freeze"].apply(rv))
             if fp:
                 fps.append(fp)
-        for exe, procs in (item.get("outside") or {}).items():
+        for exe, procs in outside.items():
             pids = [int(p) for p, _b in procs if not _stopped_now(int(p))]   # what was already stopped stays so
             births = {str(p): b for p, b in procs if isinstance(b, int)}
             if not pids:
                 continue
             f2 = dict(f, fp_key=f"{f['fp_key']}|{exe}")
-            done2, fp2 = _intended(f2, {"tool": "sigstop", "pids": pids, "exe": exe, "births": births},
-                                   lambda pids=pids: [p for p in pids if _stop(p, births.get(str(p)))])
+            _done2, fp2 = _intended(f2, rv2 := {"tool": "sigstop", "pids": pids, "exe": exe, "births": births},
+                                    lambda rv2=rv2: _hold(rv2))
             if fp2:
                 ok = True
                 fps.append(fp2)
@@ -997,8 +1007,7 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
         res.update(ok=bool(msg), done=msg or "", undo=[f"ip:{item['ip']}"] if msg and not had else None)
     elif k == "ctr":
         rv = {"tool": "ctr_freeze", "cid": item["cid"], "cgroup": item["cgroup"]}
-        from arx.modules.response import freezer
-        if _frozen_now(item["cgroup"]):     # paused before: unpausing it is not ours to do
+        if freezer._cgroup_frozen(item["cgroup"]):     # paused before: unpausing it is not ours to do
             res.update(ok=True, done=tr("it was already paused"))
             return res
         ok, fp = _intended(f, rv, lambda: freezer._freeze_container(item["cgroup"], True))
@@ -1041,8 +1050,32 @@ def _stopped_now(pid: int, proc: str = "/proc") -> bool:
         return False
 
 
-def _frozen_now(cgroup: str) -> bool:
-    return _read_small(f"{CGROUP_FS}/{cgroup}/cgroup.freeze", 8).strip() == "1"
+def _keep_holds(name: str) -> list[str]:
+    """What Arx itself is holding of the account for a while (response.actors: its sessions, what it runs outside them)
+    lasts from now on as long as the containment, and is let go with it: otherwise it would run again when that time is
+    up, with the account still contained. Their fingerprints."""
+    from arx.modules.response import blocking
+    with config.locked():
+        blocks = blocking._load_blocks()
+        mine = [b for b in blocks if b.get("actor") == f"user:{name}" and not b.get("intent") and b.get("fp")]
+        for b in mine:
+            b["expires_at"] = None
+            b.pop("exp_o", None)
+        if mine:
+            blocking._save_blocks(blocks)
+    return [str(b["fp"]) for b in mine]
+
+
+def _hold(revert: dict) -> bool:
+    """Stop those processes and, where it can be done, move them to a frozen cell of Arx (a SIGCONT of another process
+    of the account does not resume them). `revert` is left with what was really stopped."""
+    births = revert["births"]
+    stopped = [p for p in revert["pids"] if _stop(p, births.get(str(p)))]
+    if not stopped:
+        return False
+    revert["pids"] = stopped
+    freezer._freeze_held(revert)
+    return True
 
 
 def _stop(pid: int, birth) -> bool:

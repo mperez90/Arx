@@ -415,8 +415,8 @@ def ports(owners: _Owners, base: dict | None = None, rows: list[dict] | None = N
     known = set(((base.get("sets") or {}).get("listen_ports") or {}))
     sealed = bool((base.get("meta") or {}).get("sealed"))
     if package_of is None:
-        from arx.modules import provenance
-        package_of = provenance.package_of
+        from arx.modules import exeid
+        package_of = exeid.package
     listing, items, seen = [], [], set()
     for p in rows:
         item = baseline.port_item(str(p.get("proto") or ""), str(p.get("local") or ""), str(p.get("exposed") or ""))
@@ -427,7 +427,10 @@ def ports(owners: _Owners, base: dict | None = None, rows: list[dict] | None = N
         pid = int(m.group(2)) if m else None
         exe = (exe_of or _exe_of)(pid)
         user = owners.of_pid(pid) if pid else None
-        pkg = package_of(exe) if exe and not exe.endswith(" (deleted)") else None
+        try:
+            pkg = package_of(pid, exe) if exe and not exe.endswith(" (deleted)") else None
+        except Exception:  # noqa: BLE001 - the package manager does not answer: not known, which is not «of none»
+            pkg = "?"
         row = {"port": item, "program": (m.group(1) if m else None), "exe": exe, "pid": pid, "account": user,
                "package": pkg, "in_baseline": (item in known) if known else None}
         listing.append(row)
@@ -586,7 +589,7 @@ def build(moment: str = "request", ai: bool = False, cfg: dict | None = None, no
         notes.setdefault("accounts", []).append(note)
     if moment == "seal" and _is_root():
         users.seal_snapshot(accounts, now)
-    rep = assemble(items, notes, listing, acc_summary, moment, base, now)
+    rep = compose(items, notes, listing, acc_summary, moment, base, now)
     rep["accounts_full"] = accounts
     rep["narrative"] = (narrate_ai(rep, cfg) if ai else None) or narrate_template(rep)
     config.write_json(_path(), rep)
@@ -607,7 +610,7 @@ def _guarded(fn, default):
         return default
 
 
-def assemble(items: list[dict], notes: dict, listing: list[dict], acc_summary: dict, moment: str,
+def compose(items: list[dict], notes: dict, listing: list[dict], acc_summary: dict, moment: str,
              base: dict | None, now: float) -> dict:
     """Las secciones, el resumen y lo limpio, a partir de los hallazgos ya normalizados."""
     items = sorted(items, key=lambda i: SEV_RANK.get(i["sev"], 9))
@@ -986,8 +989,8 @@ def to_pdf(md: str, title: str = "Arx") -> bytes:
     objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
     for i, cmds in enumerate(pages):
         stream = b"\n".join(cmds)
-        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R "
-                    f">> >> /Contents {6 + 2 * i} 0 R >>".encode())
+        objs.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Resources << /Font << /F1 3 0 R /F2 4 0 R "
+                    b">> >> /Contents %d 0 R >>" % (W, H, 6 + 2 * i))
         objs.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream))
     info = len(objs) + 1
     objs.append(b"<< /Title (%s) /Producer (Arx %s) >>" % (_pdf_text(title), __version__.encode()))
@@ -1008,28 +1011,6 @@ def to_pdf(md: str, title: str = "Arx") -> bytes:
 def _raw():
     from arx import term
     return sys.stdout._raw if isinstance(sys.stdout, term.Painter) else sys.stdout
-
-
-def _write(path: str, data: bytes) -> None:
-    """Un fichero nuevo (O_EXCL, 0600) en la misma carpeta y después rename: nunca se escribe dentro de uno que ya
-    existía (pudo crearlo otro, con otros permisos, para leer el informe) ni a través de un enlace."""
-    import secrets
-    folder = os.path.dirname(os.path.abspath(path)) or "."
-    tmp = os.path.join(folder, f".{os.path.basename(path)}.{secrets.token_hex(6)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
 
 
 def _ai_configured(cfg: dict | None = None) -> bool:
@@ -1064,7 +1045,8 @@ def emit(rep: dict, fmt: str = "text", output: str | None = None) -> int:
         data = render_text(rep).encode()
     if output:
         try:
-            _write(output, data)
+            from arx.modules import safepath
+            safepath.put(os.path.abspath(output), data, 0o600)   # a new file in its place, never through a link
         except OSError as e:
             print(tr("Could not write {path} ({e})", path=output, e=e.strerror or type(e).__name__))
             return 1

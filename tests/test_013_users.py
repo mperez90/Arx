@@ -1512,8 +1512,7 @@ class Rev013f1e(Tree):
         # U1: Arx vio esa versión a medias hace más de TX_MAX_S (aunque el gestor se vuelva a lanzar): escape
         tx = users.config.read_json(users.config.state_dir() / "users-tx.json", {})
         self.assertEqual(len(tx), 1)
-        users.config.write_json(users.config.state_dir() / "users-tx.json",
-                                {k: time.time() - users.TX_MAX_S - 5 for k in tx})
+        users.config.write_json(users.config.state_dir() / "users-tx.json", {k: users.obstime.stamp(-5) for k in tx})
         with writing:
             self.assertIs(users.packaged_setuid(fake, "bubblewrap"), False)
 

@@ -20,7 +20,7 @@ import re
 import time
 from datetime import datetime
 
-from arx import config, runcmd
+from arx import config, obstime, runcmd
 from arx import i18n
 from arx.i18n import N_, tr
 from arx.redact import printable
@@ -1253,6 +1253,11 @@ def _approvals_path():
     return config.state_dir() / "revert-approvals.json"
 
 
+def _waits(e) -> bool:
+    """Is that first approval still waiting? By the clocks that a change of the wall clock does not move."""
+    return obstime.alive_marked(e, ttl_max=APPROVAL_TTL_S)
+
+
 def _needs_second(todo: list[dict], cfg: dict) -> bool:
     return bool((cfg.get("revert") or {}).get("double_approval")) and any(
         (i.get("undo") or {}).get("op") in ("remove", "restore_account") for i in todo)
@@ -1283,8 +1288,8 @@ def chat_apply(name: str, fp: str, by: str, cfg: dict | None = None, now: float 
         aid = hashlib.sha256(f"{name}|{fp}|{by}|{now}".encode()).hexdigest()[:6]
         with config.locked("revert-approvals"):
             d = config.read_json(_approvals_path(), {}) or {}
-            d = {k: v for k, v in d.items() if isinstance(v, dict) and float(v.get("until") or 0) > now}
-            d[aid] = {"name": name, "fp": fp, "by": by, "until": now + APPROVAL_TTL_S}
+            d = {k: v for k, v in d.items() if _waits(v)}
+            d[aid] = {"name": name, "fp": fp, "by": by, "plazo": obstime.stamp(APPROVAL_TTL_S)}
             config.write_json(_approvals_path(), d)
         return True, for_chat(tr("Noted: this needs a second person with decide (revert.double_approval). They "
                                  "approve it with  /revert approve {id} <code>  within 30 minutes.", id=aid))
@@ -1296,16 +1301,15 @@ def chat_apply(name: str, fp: str, by: str, cfg: dict | None = None, now: float 
     return all(d["ok"] for d in rep["done"]), "\n".join(lines)
 
 
-def chat_approve(aid: str, by: str, cfg: dict | None = None, now: float | None = None) -> tuple[bool, str]:
+def chat_approve(aid: str, by: str, cfg: dict | None = None) -> tuple[bool, str]:
     """The second approval: another person (never the one who asked), and the plan still the one that was shown."""
     cfg = config.load_config() if cfg is None else cfg
     if cfg.get("observe_only"):
         return False, tr("Arx is in its test mode (observe_only): it applies nothing.")
-    now = _now() if now is None else now
     with config.locked("revert-approvals"):
         d = config.read_json(_approvals_path(), {}) or {}
         e = d.get(aid) if isinstance(d, dict) else None
-        if not isinstance(e, dict) or float(e.get("until") or 0) <= now:
+        if not _waits(e):
             return False, tr("No revert waiting for approval with id {id}.", id=aid)
         if e.get("by") == by:
             return False, tr("The second approval is someone else's: the same person cannot give both.")

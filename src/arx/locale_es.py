@@ -15277,4 +15277,6 @@ ES = {
         'Esa ventana de trabajo no es tuya: la cierra quien lleva la seguridad con  /ventana cerrar <id>',
     'closed, the window':
         'cerrada',
+    'the package manager does not answer, it may be a unit of a package: only if you name it':
+        'el gestor de paquetes no contesta, puede ser una unidad de un paquete: solo si la nombras',
 }

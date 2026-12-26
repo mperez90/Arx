@@ -21,7 +21,10 @@ import _wall_deadlines  # noqa: E402
 
 MODULES = ("modules/selfprotect.py", "accounts.py", "modules/gate.py", "modules/gaterelay.py", "modules/pause.py",
            "notify.py", "modules/telegram.py", "modules/witness.py", "modules/remote.py", "modules/dnsearly.py",
-           "modules/vitals.py", "modules/upgrade_permit.py")
+           "modules/vitals.py", "modules/upgrade_permit.py",
+           "modules/actionlog.py", "modules/workwin.py", "modules/users.py", "modules/contain.py", "modules/revert.py",
+           "modules/sessexec.py", "modules/report.py", "console/relay.py")
+GATE_UNTIL = "the gate works out `until` when it answers, from what is left by the clock since boot (_window_wall_until)"
 
 # (módulo, lo que dice la línea) → por qué no es un plazo que mueva la pared
 REVIEWED = {
@@ -39,6 +42,15 @@ REVIEWED = {
         "strict on purpose: with the wall moved back the kexec kernel loaded in the window counts as fresh and is unloaded",
     ("modules/telegram.py", 'now - float(v.get("at") or 0) < ASKED_KEEP_S]'):
         "presentation: who wrote in the group in the last days, for arx status; nothing is decided with it",
+    ("modules/workwin.py", 'or [] if float(w.get("until") or 0) > now]'): GATE_UNTIL,
+    ("modules/workwin.py", "if until > now:"): GATE_UNTIL,
+    ("modules/selfprotect.py", "and _window_wall_until(w, now_l) > now_l - 86400]}"): GATE_UNTIL,
+    ("modules/report.py", "if now - at <= days * 86400:"):
+        "how far back the report looks in the incident log; one with a time ahead of the clock is not left out",
+    ("modules/workwin.py", "elif now - until < SUMMARY_KEEP_S:"): GATE_UNTIL,
+    ("modules/workwin.py", 'if float(w.get("until") or 0) > now and not w.get("closed_by")'): GATE_UNTIL,
+    ("modules/workwin.py", 'now - float(v.get("until") or 0) > KEEP_S'):
+        "housekeeping: the record of a window already over is forgotten; nothing is decided with it",
     ("modules/vitals.py", 'now - d["ok_since"] < DETECTOR_OK_S'):
         "strict on purpose: with the wall moved back a detector stays unproven longer, never proven sooner",
 }

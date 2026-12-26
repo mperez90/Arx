@@ -739,7 +739,7 @@ class ClosingMore(unittest.TestCase):
                 mock.patch.object(actionlog, "keep_blob", return_value="n" * 64):
             self.assertTrue(actuators.REGISTRY["file_restore"].prepare(rv))
         self.assertEqual((rv["left_owner"], rv["left_mode"] & 0o7777), ([12345, 23456], 0o640))
-        self.assertEqual(rv["now_owner"], [os.getuid(), os.getgid()])
+        self.assertEqual(rv["now_owner"], [os.stat(p).st_uid, os.stat(p).st_gid])
 
 
 class ClosingTogether(Isolated):

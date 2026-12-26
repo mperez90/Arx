@@ -24,8 +24,8 @@ ACC = [{"name": "bob", "level": 3, "level_name": "Alto", "phrase": "Puede hacers
 
 class WhatTheServerSends(unittest.TestCase):
     def setUp(self):
-        relay._users_cache[:] = [0.0, []]
-        self.addCleanup(relay._users_cache.__setitem__, slice(None), [0.0, []])
+        relay._users_cache.clear()
+        self.addCleanup(relay._users_cache.clear)
 
     def test_the_accounts_that_can_log_in_or_act_and_at_most_every_ten_minutes(self):
         with mock.patch.object(users, "context", return_value={}), \

@@ -23,12 +23,13 @@ import time  # noqa: E402
 import unittest  # noqa: E402
 from contextlib import redirect_stdout  # noqa: E402
 from pathlib import Path  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import contain  # noqa: E402
-from arx.modules.response import accounts_lock, actuators, blocking, quarantine  # noqa: E402
+from arx.modules.response import accounts_lock, actuators, blocking, freezer, quarantine  # noqa: E402
 
 T0 = 1_800_000_000.0
 PW = {"alice": (1001, 1001, "/home/alice", "/bin/bash"), "www-data": (33, 33, "/var/www", "/usr/sbin/nologin"),
@@ -297,7 +298,6 @@ class Applying(Isolated):
 # ── the new tools ────────────────────────────────────────────────────────────
 class Tools(Isolated):
     def test_only_the_sessions_of_now_freeze_never_the_slice(self):
-        from arx.modules.response import freezer
         fs = os.path.join(self.d, "cg")
         sl = os.path.join(fs, "user.slice", "user-1001.slice")
         for d in ("session-3.scope", "user@1001.service", "session-9.scope"):
@@ -308,11 +308,14 @@ class Tools(Isolated):
             os.makedirs(os.path.join(fs, *other), exist_ok=True)
             Path(fs, *other, "cgroup.freeze").write_text("0")
         a = actuators.REGISTRY["user_freeze"]
-        with mock.patch.object(freezer, "CGROUP_FS", fs):
+        real = os.stat   # in the real tree cgroup.freeze is root's; here, of whoever runs the test
+        with mock.patch.object(freezer, "CGROUP_FS", fs), mock.patch.object(
+                os, "stat", side_effect=lambda p, *x, **k: SimpleNamespace(st_uid=0)
+                if str(p).startswith(sl) and str(p).endswith("cgroup.freeze") else real(p, *x, **k)):
             scopes = a.scopes_of(1001)
+            # never its user manager: systemd starts processes in it and waits for them
             self.assertEqual(scopes, ["user.slice/user-1001.slice/session-3.scope",
-                                      "user.slice/user-1001.slice/session-9.scope",
-                                      "user.slice/user-1001.slice/user@1001.service"])
+                                      "user.slice/user-1001.slice/session-9.scope"])
             rv = {"tool": "user_freeze", "uid": 1001, "scopes": scopes}
             self.assertTrue(a.apply(rv))
             self.assertEqual(a.applied({}, rv)[0], True)
@@ -322,12 +325,36 @@ class Tools(Isolated):
             for bad in ({**rv, "uid": 0}, {**rv, "scopes": ["system.slice"]},
                         {**rv, "scopes": ["user.slice/user-1001.slice"]},
                         {**rv, "scopes": ["user.slice/user-1002.slice/session-1.scope"]},
-                        {**rv, "scopes": ["user.slice/user-1001.slice/user@1002.service"]},
+                        {**rv, "scopes": ["user.slice/user-1001.slice/user@1001.service"]},
                         {**rv, "scopes": ["user.slice/user-1001.slice/../../system.slice"]}, {**rv, "scopes": []}):
                 self.assertFalse(a.apply(bad), bad)     # never the system's processes, nor another account's
             self.assertEqual(Path(fs, "system.slice", "cgroup.freeze").read_text(), "0")
             self.assertEqual(Path(fs, "user.slice", "user-0.slice", "cgroup.freeze").read_text(), "0")
             self.assertEqual(Path(sl, "cgroup.freeze").read_text(), "0")
+
+    def test_what_is_stopped_goes_to_a_frozen_cell(self):
+        rv = {"tool": "sigstop", "pids": [42, 43], "exe": "/usr/bin/x", "births": {"42": 1, "43": 2}}
+        with mock.patch.object(contain, "_stop", side_effect=lambda p, b: p == 42), \
+                mock.patch.object(freezer, "_freeze_held") as cell:
+            self.assertTrue(contain._hold(rv))
+            self.assertEqual(rv["pids"], [42])
+            cell.assert_called_once_with(rv)
+        with mock.patch.object(contain, "_stop", return_value=False), mock.patch.object(freezer, "_freeze_held") as cell:
+            self.assertFalse(contain._hold(rv))
+            cell.assert_not_called()
+
+    def test_what_arx_held_for_a_while_lasts_as_long_as_the_containment(self):
+        for who, fp in (("user:alice", "a1"), ("user:bob", "b1")):
+            blocking.register_block({"fp_key": fp, "kind": "actor", "detail": fp},
+                                    {"tool": "acct_freeze", "user": who[5:], "uid": 1001, "scopes": []}, ttl_min=30)
+            blocks = blocking._load_blocks()
+            blocks[-1]["actor"] = who
+            blocking._save_blocks(blocks)
+        kept = contain._keep_holds("alice")
+        until = {b["actor"]: b["expires_at"] for b in blocking._load_blocks()}
+        self.assertEqual(kept, [b["fp"] for b in blocking._load_blocks() if b["actor"] == "user:alice"])
+        self.assertIsNone(until["user:alice"])
+        self.assertIsNotNone(until["user:bob"])
 
     def test_gpasswd_only_for_that_same_account(self):
         a = actuators.REGISTRY["gpasswd"]
@@ -644,7 +671,7 @@ class WhatItLaunchedAsRoot(unittest.TestCase):
         for unit in ("job1.service", "web.service", "run-u55.service", "job2.service", "pkg.service"):
             os.makedirs(os.path.join(self.cg, "system.slice", unit))
             Path(self.cg, "system.slice", unit, "cgroup.procs").write_text("123\n")
-        p = mock.patch.object(contain, "CGROUP_FS", self.cg)
+        p = mock.patch.object(freezer, "CGROUP_FS", self.cg)
         p.start()
         self.addCleanup(p.stop)
 
@@ -1074,6 +1101,18 @@ class OwnProcessesAndRequester(unittest.TestCase):
                 mock.patch("os.readlink", return_value="/usr/bin/x"):
             got = contain._outside_pids(1001)
         self.assertEqual([p for p, _b in got.get("/usr/bin/x", [])], [999999])
+
+    def test_what_runs_in_its_user_manager_is_held_one_by_one(self):
+        cgs = {"41": "0::/user.slice/user-1001.slice/session-3.scope\n",
+               "42": "0::/user.slice/user-1001.slice/user@1001.service/app.slice/x.service\n",
+               "43": "0::/system.slice/run-1.service\n"}
+        real_open = open
+        with mock.patch.object(accounts_lock, "_account_processes",
+                               return_value=[{"pid": int(p), "birth": 1} for p in cgs]), \
+                mock.patch("builtins.open", side_effect=lambda p, *a, **k: io.StringIO(cgs[str(p).split("/")[2]])
+                           if str(p).startswith("/proc/4") else real_open(p, *a, **k)), \
+                mock.patch("os.readlink", return_value="/usr/bin/x"):
+            self.assertEqual(contain._outside_pids(1001), {"/usr/bin/x": [(42, 1), (43, 1)]})
 
     def test_the_requester_by_its_login_identity(self):
         d = tempfile.mkdtemp()

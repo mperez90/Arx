@@ -4388,13 +4388,14 @@ def _window_record_live(w: dict, now: float) -> bool:
 
 
 def _window_wall_until(w: dict, now: float) -> float:
-    """The wall-clock end of a window's record as of now: what is left by the boot clock, for whoever reads it (moving
-    the wall clock neither closes nor stretches it). One already over keeps the one it has, never in the future."""
+    """The wall-clock end of a window's record, as of now: what is left (or how long ago it ended) by the clock since
+    boot, for whoever reads it: moving the wall clock neither closes nor stretches it."""
     from arx.modules import opwrites
+    said = float(w.get("until") or 0)
     if isinstance(w.get("b_until"), (int, float)):
-        left = float(w["b_until"]) - opwrites.boot_now()
-        return now + left if left > 0 else min(float(w.get("until") or now), now)
-    return float(w.get("until") or 0)
+        at = now + float(w["b_until"]) - opwrites.boot_now()
+        return at if abs(at - said) >= 2 else said   # the two clocks drift a little: the same answer every time
+    return said
 
 
 def _sysctl_guard(keeper):

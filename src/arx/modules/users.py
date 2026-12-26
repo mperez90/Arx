@@ -64,7 +64,7 @@ import struct
 import sys
 import time
 
-from arx import config
+from arx import config, fswalk, obstime
 from arx.i18n import N_, tr
 from arx.redact import printable
 from arx.textio import textlines
@@ -464,7 +464,7 @@ def bounded_map(fn, items: list, budget_s: float, workers: int = 4, on_late=None
         while time.monotonic() < deadline:
             try:
                 it = todo.get_nowait()
-            except queue.Empty:
+            except Exception:  # noqa: BLE001 - queue.Empty: nothing left
                 return
             try:
                 res = fn(it)
@@ -1027,7 +1027,7 @@ def polkit_rules(root: str = "") -> list[dict]:
                 out.append({"file": f"{d}/{name}", "users": sorted(users - {"*"}), "groups": sorted(grps),
                             "admin": False, "everyone": everyone, "scope": _polkit_scope(_PK_ACTION.findall(block))})
     for d in POLKIT_PKLA:
-        for sub, _dirs, files in os.walk(root + d):
+        for sub, _dirs, files in fswalk.tree(root + d):
             for name in sorted(files):
                 if not name.endswith(".pkla"):
                     continue
@@ -1515,9 +1515,12 @@ def _enabled_units(root: str) -> set[str]:
                     out.add(n)
                 elif n.endswith((".timer", ".socket")):
                     triggers.add(n)
-    for n in _listdir(root + "/sys/fs/cgroup/system.slice"):
-        if n.endswith(".service"):
-            out.add(n)   # lo que corre ahora
+    from arx.modules import selfprotect
+    try:
+        running = [n for n, isdir in selfprotect._cg_list(f"{root}{selfprotect.CGROUP_ROOT}/system.slice") if isdir]
+    except OSError:
+        running = []
+    out.update(n for n in running if n.endswith(".service"))   # lo que corre ahora
     for t in sorted(triggers):
         texts = _unit_texts(t, root)
         unit = _unit_key(texts, "unit") or _unit_key(texts, "service")
@@ -1827,7 +1830,7 @@ TX_STATES = frozenset({"half-installed", "unpacked", "half-configured", "trigger
 DPKG_LOCK = "/var/lib/dpkg/lock-frontend"
 
 
-def _real_transaction(st: dict, md5file: str, now: float | None = None) -> str | None:
+def _real_transaction(st: dict, md5file: str) -> str | None:
     """¿Viene ese .md5sums de una transacción de paquetes de verdad? «writing» (U1, rev-013-f1g), las tres cosas a la
     vez: el paquete a medias en el status de dpkg (desempaquetado, a medio configurar…), un gestor de paquetes en marcha
     (por el fichero que corre, como kguard.package_transaction) que lo tiene entre manos y el cerrojo de dpkg tomado por
@@ -1836,7 +1839,7 @@ def _real_transaction(st: dict, md5file: str, now: float | None = None) -> str |
     cumplen la primera; uno que lleva horas, la última. «verified»: el .deb de esa versión, a mano (el depósito de Arx
     o la caché de apt), es el que firma el repositorio y trae ese mismo manifiesto. None: ni lo uno ni lo otro (una
     versión del status cambiada a mano)."""
-    if st.get("state") in TX_STATES and _package_manager_writing(st["name"]) and _tx_fresh(st, md5file, now):
+    if st.get("state") in TX_STATES and _package_manager_writing(st["name"]) and _tx_fresh(st, md5file):
         return "writing"
     try:
         from arx.modules import aptchain
@@ -1855,10 +1858,10 @@ def _real_transaction(st: dict, md5file: str, now: float | None = None) -> str |
         return None
 
 
-def _tx_fresh(st: dict, md5file: str, now: float | None = None) -> bool:
+def _tx_fresh(st: dict, md5file: str) -> bool:
     """¿Lleva esa versión a medias menos de TX_MAX_S, según lo que recuerda Arx? La primera vez que la ve se apunta
-    (users-tx.json, solo como root); un gestor de paquetes vuelto a lanzar no reinicia la cuenta."""
-    now = time.time() if now is None else now
+    (users-tx.json, solo como root), con los relojes que no mueve la pared; un gestor de paquetes vuelto a lanzar no
+    reinicia la cuenta."""
     try:
         with open(md5file, "rb") as fh:
             digest = hashlib.sha256(fh.read(4 << 20)).hexdigest()[:24]
@@ -1868,17 +1871,17 @@ def _tx_fresh(st: dict, md5file: str, now: float | None = None) -> bool:
     path = config.state_dir() / "users-tx.json"
     with config.locked("users-tx", soft=True):   # the report and the sweep may note it at the same time
         seen = config.read_json(path, {}) or {}
-        seen = {k: v for k, v in seen.items() if isinstance(v, (int, float)) and now - v < 86400} \
-            if isinstance(seen, dict) else {}
+        seen = {k: v for k, v in seen.items() if isinstance(v, dict) and (left := obstime.left(v)) is not None
+                and left > -86400} if isinstance(seen, dict) else {}
         first = seen.get(key)
         if first is None:
-            first = seen[key] = now
+            first = seen[key] = obstime.stamp(TX_MAX_S)
             if _is_root():
                 try:
                     config.write_json(path, seen)
                 except OSError:
                     return False   # sin poder apuntarlo, no hay plazo que contar: no explica nada
-    return now - first < TX_MAX_S
+    return obstime.alive_marked({"plazo": first}, ttl_max=TX_MAX_S + 1)
 
 
 def _lock_holders(proc: str = "/proc", lock: str | None = None) -> set[int]:
@@ -2457,7 +2460,7 @@ class _Index:
         self._acl = acl_fn
         self._stat: dict[str, os.stat_result | None] = {}
 
-    def stat(self, path: str, follow: bool = True):
+    def seen(self, path: str, follow: bool = True):
         key = ("S" if follow else "L") + path
         if key not in self._stat:
             try:
@@ -2520,7 +2523,7 @@ def host_index(ctx: dict) -> dict:
         root_acc = next((a for a in ctx["accounts"] if a["uid"] == 0 and a["name"] == "root"), None)
         for kf in key_files(root_acc, ctx["sshd"]) if root_acc else []:
             for cand in (kf, os.path.dirname(kf)):
-                idx.add(root + cand, idx.stat(root + cand, follow=False),
+                idx.add(root + cand, idx.seen(root + cand, follow=False),
                         {"kind": "dir" if cand != kf else "file", "path": cand, "level": 4})
 
     def code(path: str, level: int, kind: str, **extra):
@@ -2532,7 +2535,7 @@ def host_index(ctx: dict) -> dict:
         for cand in dict.fromkeys(cands):
             if cand in ("/", root, root + "/") or (root and not cand.startswith(root + "/")):
                 continue   # en un árbol de pruebas, solo lo de dentro
-            idx.add(cand, idx.stat(cand), {"kind": kind, "path": path, "level": level,
+            idx.add(cand, idx.seen(cand), {"kind": kind, "path": path, "level": level,
                                            "via": cand[len(root):] if root and cand.startswith(root) else cand,
                                            **extra}, sticky_ok=False)
     for u in ctx["units"]:
@@ -2541,9 +2544,9 @@ def host_index(ctx: dict) -> dict:
     for c in ctx["cron"]:
         code(c["path"], 4, "cron_root", file=c["file"])
     for web in ctx["webroots"]:
-        idx.add(root + web, idx.stat(root + web), {"kind": "web", "path": web, "level": 3})
+        idx.add(root + web, idx.seen(root + web), {"kind": "web", "path": web, "level": 3})
         for name in _listdir(root + web):
-            st2 = idx.stat(f"{root}{web}/{name}", follow=False)
+            st2 = idx.seen(f"{root}{web}/{name}", follow=False)
             if st2 is not None and stat.S_ISREG(st2.st_mode):
                 idx.add(f"{root}{web}/{name}", st2, {"kind": "web", "path": web, "level": 3})
     run: list[dict] = []
@@ -2588,7 +2591,7 @@ def host_index(ctx: dict) -> dict:
     from arx.modules import recon
     dangerous_caps = frozenset(recon.DANGEROUS_CAPS)
     for path, caps in sorted(ctx["caps"].items()):
-        st = idx.stat(root + path, follow=False)
+        st = idx.seen(root + path, follow=False)
         names = set(caps.split(","))
         dangerous = names & dangerous_caps
         if st is None or not dangerous:
@@ -2877,7 +2880,7 @@ def _through_others(drafts: list[dict], ctx: dict) -> bool:
         for h in high:
             acc = {"name": h["name"], "uid": h["uid"], "home": h["home"]}
             for cand in dict.fromkeys([h["home"], f"{h['home']}/.ssh", *key_files(acc, ctx["sshd"])]):
-                idx.add(root + cand, idx.stat(root + cand, follow=False), {"kind": "home", "path": cand,
+                idx.add(root + cand, idx.seen(root + cand, follow=False), {"kind": "home", "path": cand,
                                                                           "of": h["name"]}, sticky_ok=False)
         for d in drafts:
             if not d["can_act"] or d["uid"] == 0:
@@ -3134,7 +3137,7 @@ def _signature(root: str = "") -> tuple:
     extra = []
     paths = [f"{root}{d}/{n}" for d in POLKIT_RULES for n in _listdir(root + d)]
     for d in POLKIT_PKLA:
-        for sub, _dirs, files in os.walk(root + d):
+        for sub, _dirs, files in fswalk.tree(root + d):
             paths += [os.path.join(sub, n) for n in files]
     paths += _includes[1]
     paths.append(root + "/etc/nsswitch.conf")
@@ -3647,7 +3650,7 @@ def explain_cached(name: str, now: float | None = None) -> dict | None:
     now = time.time() if now is None else now
     e = (config.read_json(_explain_path(), {}) or {}).get(name) or {}
     last = e.get("last") if isinstance(e, dict) else None
-    return last if isinstance(last, dict) and now - float(last.get("at") or 0) < EXPLAIN_KEEP_S else None
+    return last if isinstance(last, dict) and 0 <= now - float(last.get("at") or 0) < EXPLAIN_KEEP_S else None
 
 
 def explain_left(name: str, now: float | None = None) -> int:

@@ -56,7 +56,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arx import config, statefile
+from arx import config, memo, obstime, statefile
 from arx.i18n import N_, tr
 from arx.modules import logchain, vitals
 
@@ -274,22 +274,15 @@ class GateRefused(OSError):
 
 SEAL_BATCH = 512
 CHECK_BATCH = 64
-_gate_seen: dict = {"at": float("-inf"), "ok": False}
+_gate_seen = memo.Memo(60.0)
 
 
-def _gate_seals(now_m: float | None = None) -> bool:
-    now_m = time.monotonic() if now_m is None else now_m
-    if now_m - _gate_seen["at"] < 60.0:
-        return _gate_seen["ok"]
-    ok = False
-    try:
+def _gate_seals() -> bool:
+    def known() -> bool:
         from arx.modules import gatesign   # 0.1.2 · gatesign: the gate holds the signing keys
-        if gatesign.held():
-            ok = "actions" in (gatesign.ask("lc_state", chain="actions").get("chains") or [])
-    except Exception:  # noqa: BLE001 - no gatesign, or a gate that does not offer this chain: the local key
-        ok = False
-    _gate_seen.update(at=now_m, ok=ok)
-    return ok
+        return gatesign.held() and "actions" in (gatesign.ask("lc_state", chain="actions").get("chains") or [])
+    # no gatesign, or a gate that does not answer: the local key, and it is asked again soon
+    return bool(_gate_seen.get("actions", known, False))
 
 
 def _key() -> tuple[int, object] | None:
@@ -477,7 +470,7 @@ def _rotate(st: dict, now: float) -> dict | None:
         return None
     os.rename(src, dst)
     seg = {"name": name, "first": live.get("first"), "last": st["seq"], "t0": live.get("t0"), "t1": live.get("t1"),
-           "bytes": got[1], "sha256": got[0], "head": st["head"]}
+           "bytes": got[1], "sha256": got[0], "head": st["head"], "o": obstime.mark()}
     st.setdefault("segs", []).append(seg)
     st["live"], st["size"], st["ino"], st["dev"] = None, 0, None, None
     return {"name": name, "bytes": got[1], "sha256": got[0], "last": st["seq"]}
@@ -996,7 +989,7 @@ def anchor_tick(now: float | None = None) -> dict | None:
     a = st.get("anchored") or {}
     if not st.get("id") or int(st.get("seq") or 0) <= int(a.get("seq") or 0):
         return None
-    if now - float(a.get("at") or 0) < ANCHOR_EVERY_S and now >= float(a.get("at") or 0):
+    if 0 <= now - float(a.get("at") or 0) < ANCHOR_EVERY_S:
         return None
     entry = {"kind": "actions_anchor", "sev": "info", "chain": st["id"], "seq": st["seq"], "head": st["head"],
              "fp_key": f"actions_anchor|{st['id']}|{st['seq']}",
@@ -1030,14 +1023,7 @@ def keep_blob(data: bytes) -> str | None:
         return sha
     if _vault_bytes(d) + len(data) > VAULT_MAX:
         return None
-    tmp = d / f".{sha}.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | logchain.NOFOLLOW, 0o600)
-    try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.rename(tmp, p)
+    config.write_file(p, data)
     _vault_size[0] = None
     return sha
 
@@ -1090,7 +1076,7 @@ def _state_path() -> Path:
     return config.state_dir() / STATE
 
 
-_st_cache: dict = {"sig": None, "st": None, "raw": None}
+_st_cache: dict = {"sig": None, "st": None}     # and «raw», the text this process last wrote
 
 
 def _file_sig(path: Path) -> tuple | None:
@@ -1110,7 +1096,8 @@ def load_state() -> dict:
         return _st_cache["st"]
     st = config.read_json(path, {})
     st = st if isinstance(st, dict) else {}
-    _st_cache.update(sig=sig, st=st, raw=None)
+    _st_cache.pop("raw", None)
+    _st_cache.update(sig=sig, st=st)
     return st
 
 
@@ -1118,7 +1105,7 @@ def _save_state(st: dict) -> None:
     """Written only when it changed (a sweep with nothing new writes nothing)."""
     raw = json.dumps(st, sort_keys=True, ensure_ascii=False, default=str)
     path = _state_path()
-    if raw == _st_cache["raw"] and _file_sig(path) == _st_cache["sig"] and _st_cache["sig"] is not None:
+    if raw == _st_cache.get("raw") and _file_sig(path) == _st_cache["sig"] and _st_cache["sig"] is not None:
         return
     config.write_json(path, st, soft=True)
     _st_cache.update(sig=_file_sig(path), st=st, raw=raw)
@@ -2580,7 +2567,7 @@ def collect(cfg: dict | None = None, now: float | None = None, notify_send=None)
                     {"source": "disk_full", "what": c, "user": u, "n": n} for (c, u), n in sorted(by.items())]})
             from arx.modules import vitals
             vitals.swallowed("actionlog.collect.append", e)
-    if now - float(st.get("last_sweep") or 0) >= LAST_SWEEP_EVERY_S or now < float(st.get("last_sweep") or 0):
+    if not 0 <= now - float(st.get("last_sweep") or 0) < LAST_SWEEP_EVERY_S:
         st["last_sweep"] = now      # where a hole would start if the guard stopped: early rather than late
     for t in take_tamper():
         findings.append(_tamper_finding(t))
@@ -2600,7 +2587,7 @@ def _anchor_due(now: float) -> bool:
     st = load_chain()
     a = st.get("anchored") or {}
     return bool(st.get("id")) and int(st.get("seq") or 0) > int(a.get("seq") or 0) and \
-        not (now - float(a.get("at") or 0) < ANCHOR_EVERY_S and now >= float(a.get("at") or 0))
+        not 0 <= now - float(a.get("at") or 0) < ANCHOR_EVERY_S
 
 
 def _tamper_finding(t: dict) -> dict:
@@ -2866,15 +2853,7 @@ def _compact(seg: dict, stage: str, now: float, sizes: dict | None = None) -> di
         if not counts:
             return None
         data = b"".join(kept)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | logchain.NOFOLLOW | logchain.CLOEXEC, 0o600)
-        try:
-            logchain._write_all(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
-        _fsync_dir(str(path.parent))
+        config.write_file(path, data)
         after = hashlib.sha256(data).hexdigest()
         info = {"name": cur["name"], "before": cur.get("sha256"), "sha256": after, **sizes,
                 "orig": cur.get("orig") or cur.get("sha256"), "head": cur.get("head"), "last": cur.get("last"),
@@ -2934,9 +2913,9 @@ def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: di
                 lines += sum(got["dropped"].values())
     victims = []
     if total > cap:
-        horizon = now - stt["days"] * 86400
         for sg in list(load_chain().get("segs") or []):
-            if total <= cap or float(sg.get("t1") or now) >= horizon:
+            # on its own, a day goes only when it reached its days by both clocks: a jump of the wall clock takes nothing
+            if total <= cap or obstime.elapsed_for(sg.get("o"), now - float(sg.get("t1") or now)) <= stt["days"] * 86400:
                 break
             victims.append(sg)
             total -= int(sg.get("bytes") or 0)

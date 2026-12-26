@@ -167,7 +167,7 @@ class Ports(Base):
                  "process": 'users:(("python3",pid=999999,fd=3))'},
                 {"proto": "tcp", "local": "[::]:8080", "exposed": "all", "process": ""}]
         base = {"meta": {"sealed": True}, "sets": {"listen_ports": {"tcp 22 all": 1}}}
-        listing, items = report.ports(self.owners, base, rows, package_of=lambda exe: "openssh-server")
+        listing, items = report.ports(self.owners, base, rows, package_of=lambda pid, exe: "openssh-server")
         self.assertEqual([(p["port"], p["in_baseline"]) for p in listing], [("tcp 22 all", True),
                                                                            ("tcp 8080 all", False)])
         self.assertEqual([(i["sev"], i["evidence"]["port"]) for i in items], [("med", "tcp 8080 all")])
@@ -180,22 +180,22 @@ class Ports(Base):
                 {"proto": "tcp", "local": "0.0.0.0:9002", "exposed": "all",
                  "process": 'users:(("tool",pid=12,fd=3))'}]
         exes = {10: "/opt/agent/agent", 11: "/usr/bin/helper", 12: "/usr/local/bin/tool"}
-        _l, items = report.ports(self.owners, {}, rows, package_of=lambda exe: None, exe_of=exes.get)
+        _l, items = report.ports(self.owners, {}, rows, package_of=lambda pid, exe: None, exe_of=exes.get)
         self.assertEqual([(i["evidence"]["file"], i["sev"]) for i in items],
                          [("/opt/agent/agent", "high"), ("/usr/bin/helper", "med"), ("/usr/local/bin/tool", "med")])
 
 
 class Assemble(Base):
     def test_the_summary_sentence_and_what_is_clean(self):
-        clean = report.assemble([], {}, [], {"total": 3, "by_level": {"4": 1}, "notable": []}, "setup", {}, NOW)
+        clean = report.compose([], {}, [], {"total": 3, "by_level": {"4": 1}, "notable": []}, "setup", {}, NOW)
         self.assertEqual(clean["summary"]["sentence"], "No he encontrado nada que indique una intrusión.")
         self.assertEqual([c["id"] for c in clean["clean"]], [s for s, _ in report.SECTIONS])
         self.assertEqual(clean["moment_text"], "tras la instalación")
         med = [report._item("unpackaged", "med", "x")]
-        r = report.assemble(med, {}, [], {"total": 0, "by_level": {}, "notable": []}, "seal", {}, NOW)
+        r = report.compose(med, {}, [], {"total": 0, "by_level": {}, "notable": []}, "seal", {}, NOW)
         self.assertEqual(r["summary"]["sentence"], "Nada indica una intrusión; 1 cosa(s) merecen un vistazo.")
         items, notes = report.from_triage(TRIAGE, self.owners)
-        r = report.assemble(items, notes, [], {"total": 0, "by_level": {}, "notable": []}, "request", {}, NOW)
+        r = report.compose(items, notes, [], {"total": 0, "by_level": {}, "notable": []}, "request", {}, NOW)
         self.assertEqual(r["summary"]["sentence"], "Hay 6 cosa(s) que mirar hoy.")
         self.assertEqual([c["id"] for c in r["clean"]], ["unpackaged", "ports", "accounts"])
         ids = [f["id"] for s in r["sections"] for f in s["findings"]]
@@ -219,7 +219,7 @@ class Assemble(Base):
 
     def test_a_note_of_how_it_looked_is_still_clean_a_check_that_failed_is_not(self):
         acc = {"total": 0, "by_level": {}, "notable": []}
-        r = report.assemble([], {"rootkits": ["UDP: los sondea el guardián"], "miners": ["!no pudo hacerse"]}, [],
+        r = report.compose([], {"rootkits": ["UDP: los sondea el guardián"], "miners": ["!no pudo hacerse"]}, [],
                             acc, "request", {}, NOW)
         clean = [c["id"] for c in r["clean"]]
         self.assertIn("rootkits", clean)
@@ -229,7 +229,7 @@ class Assemble(Base):
     def test_what_to_look_at_is_numbered_first(self):
         items = [report._item("unpackaged", "low", "a"), report._item("ports", "med", "b"),
                  report._item("miners", "crit", "c")]
-        r = report.assemble(items, {}, [], {"total": 0, "by_level": {}, "notable": []}, "request", {}, NOW)
+        r = report.compose(items, {}, [], {"total": 0, "by_level": {}, "notable": []}, "request", {}, NOW)
         got = {f["title"]: f["id"] for s in r["sections"] for f in s["findings"]}
         self.assertEqual(got, {"c": "R1", "b": "R2", "a": "R3"})
 
@@ -242,7 +242,7 @@ def full_report(narr=None):
                                                                   "because": "es root", "signals": []}]}
     listing = [{"port": "tcp 22 all", "program": "sshd", "exe": "/usr/sbin/sshd", "pid": 1, "account": "root",
                 "package": "openssh-server", "in_baseline": True}]
-    rep = report.assemble(items, notes, listing, acc, "setup", {}, NOW)
+    rep = report.compose(items, notes, listing, acc, "setup", {}, NOW)
     rep["narrative"] = narr or report.narrate_template(rep)
     return rep
 
@@ -267,7 +267,7 @@ class Formats(Base):
     def test_what_is_only_to_know_goes_in_one_line(self):
         low = [report._item("unpackaged", "low", f"/usr/local/bin/t{i} se instaló a mano",
                             evidence={"file": f"/usr/local/bin/t{i}"}) for i in range(12)]
-        rep = report.assemble(low, {}, [], {"total": 0, "by_level": {}, "notable": []}, "request", {}, NOW)
+        rep = report.compose(low, {}, [], {"total": 0, "by_level": {}, "notable": []}, "request", {}, NOW)
         rep["narrative"] = report.narrate_template(rep)
         text = report.render_text(rep)
         self.assertIn("Ficheros que no instaló ningún paquete · nada grave; 12 que conviene conocer", text)
@@ -403,13 +403,17 @@ class ReviewReport(Base):
         self.assertEqual(evs[2], {"func": "filldir64", "line": "x"})
         self.assertEqual(evs[3], {"taint": 4096})
 
+    def _save(self, path):
+        with mock.patch.object(report, "render_md", return_value="informe"), mock.patch("builtins.print"):
+            return report.emit({"host": "h"}, "md", path)
+
     def test_an_existing_file_is_replaced_by_a_new_0600_one(self):
         path = os.path.join(self.d, "r.md")
         with open(path, "w") as f:
             f.write("de otro")
         os.chmod(path, 0o644)
         before = os.stat(path).st_ino
-        report._write(path, b"informe")
+        self.assertEqual(self._save(path), 0)
         st = os.stat(path)
         self.assertEqual((st.st_mode & 0o777, open(path).read()), (0o600, "informe"))
         self.assertNotEqual(st.st_ino, before)   # un fichero nuevo: quien tuviera abierto el viejo no lee nada
@@ -418,10 +422,10 @@ class ReviewReport(Base):
             f.write("intacto")
         link = os.path.join(self.d, "link.md")
         os.symlink(target, link)
-        report._write(link, b"informe")
+        self.assertEqual(self._save(link), 0)
         self.assertEqual(open(target).read(), "intacto")   # el enlace se sustituye; su destino no se toca
         self.assertFalse(os.path.islink(link))
-        self.assertEqual([n for n in os.listdir(self.d) if n.endswith(".tmp")], [])
+        self.assertEqual([n for n in os.listdir(self.d) if n.startswith(".")], [])
 
     def test_one_fact_counts_once_a_fresh_vps(self):
         """El VPS recién creado: la llave del administrador de hace una hora sale una vez, no dos."""
@@ -432,7 +436,7 @@ class ReviewReport(Base):
         acc["signals"][0]["evidence"] = {"file": "/home/admin/.ssh/authorized_keys"}
         _sum, acc_items = report.accounts_part([acc], items)
         self.assertEqual(acc_items, [])
-        r = report.assemble(items, {}, [], {"total": 1, "by_level": {"4": 1}, "notable": []}, "setup", {}, NOW)
+        r = report.compose(items, {}, [], {"total": 1, "by_level": {"4": 1}, "notable": []}, "setup", {}, NOW)
         self.assertEqual(r["summary"]["sentence"], "Nada indica una intrusión; 1 cosa(s) merecen un vistazo.")
 
     def test_ports_that_could_not_be_read_are_not_clean(self):

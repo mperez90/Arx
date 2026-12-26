@@ -777,6 +777,8 @@ SOFT_CALLS = {
     # por cuenta y lo recogido que aún no cupo en el registro): con el disco lleno sigue en memoria y se escribe al
     # volver el sitio; perderlo en un corte con el disco lleno solo hace releer desde lo último guardado
     "modules/actionlog.py:_save_state",
+    # 0.1.3 (F2): lo que escribió Arx, para no atribuírselo a nadie; sin disco sigue en memoria y nunca detiene el paso
+    "modules/actionlog.py:note_arx",
 }
 
 

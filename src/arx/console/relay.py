@@ -24,7 +24,7 @@ import re
 import threading
 import time
 
-from arx import config
+from arx import config, memo
 from arx.i18n import tr
 from arx.redact import printable, scrub
 
@@ -102,27 +102,21 @@ def _hardening() -> int | None:
     return _score[1]
 
 
-_users_cache: list = [0.0, []]
 USERS_EVERY_S = 600
 USERS_MAX = 50
+_users_cache = memo.Memo(USERS_EVERY_S, retry=30.0, retry_max=USERS_EVERY_S, stale=True)
 
 
 def _users() -> list[dict]:
     """0.1.3 (F5): the accounts that can log in or act, with their level and signals (the inventory reads sudo of every
     account: as much as once every 10 min)."""
-    if _users_cache[0] and time.monotonic() - _users_cache[0] < USERS_EVERY_S:
-        return _users_cache[1]
-    try:
+    def look() -> list[dict]:
         from arx.modules import users
         accts = [a for a in users.inventory(users.context(), note=False) if a["level"] >= 1 or a["signals"]]
-        _users_cache[1] = [{"name": _txt(a["name"], 32), "level": int(a["level"]), "level_name": _txt(a["level_name"], 20),
-                            "phrase": _txt(a["phrase"], 160), "because": _txt(a["because"], 200),
-                            "signals": [_txt(s.get("text"), 200) for s in a["signals"][:3]]}
-                           for a in accts[:USERS_MAX]]
-    except Exception:  # noqa: BLE001 - without the inventory, the rest of the summary
-        _users_cache[1] = []
-    _users_cache[0] = time.monotonic()
-    return _users_cache[1]
+        return [{"name": _txt(a["name"], 32), "level": int(a["level"]), "level_name": _txt(a["level_name"], 20),
+                 "phrase": _txt(a["phrase"], 160), "because": _txt(a["because"], 200),
+                 "signals": [_txt(s.get("text"), 200) for s in a["signals"][:3]]} for a in accts[:USERS_MAX]]
+    return _users_cache.get("users", look, [])   # without the inventory, the rest of the summary
 
 
 def _windows() -> list[dict]:

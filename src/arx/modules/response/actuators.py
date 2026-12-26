@@ -939,50 +939,29 @@ class _Usermod(Actuator):
 
 
 class _UserFreeze(Actuator):
-    """0.1.3 (F3): the sessions and the user manager of an account that exist NOW, frozen whole (cgroup.freeze of each
-    session-N.scope and of user@<uid>.service): what runs there, also as root through sudo, stays as it is; another
-    process cannot undo it with a SIGCONT. Never the slice: a session born later in a frozen slice would be born frozen,
-    and a new login of that account (the administrator's) would hang."""
+    """0.1.3 (F3): the sessions of an account that exist NOW, frozen whole (cgroup.freeze of each session-N.scope): what
+    runs there, also as root through sudo, stays as it is; another process cannot undo it with a SIGCONT. Never its
+    slice nor its user manager: systemd starts processes in them and waits for them (freezer._freeze_scope); what runs
+    there is held process by process (contain._outside_pids)."""
     tool = "user_freeze"
-    _SCOPE = re.compile(r"^user\.slice/user-(\d+)\.slice/(?:session-[A-Za-z0-9_.-]{1,64}\.scope|user@(\d+)\.service)$")
 
-    @classmethod
-    def _paths(cls, rv) -> list[str] | None:
+    @staticmethod
+    def _scopes(rv) -> list[str] | None:
         uid, scopes = rv.get("uid"), rv.get("scopes")
-        if not (isinstance(uid, int) and uid >= 1000) or not isinstance(scopes, list) or not scopes:
+        if not isinstance(uid, int) or isinstance(uid, bool) or uid < 1000 or not isinstance(scopes, list) or not scopes:
             return None
-        out = []
-        for sc in scopes:
-            m = cls._SCOPE.fullmatch(str(sc)) if isinstance(sc, str) else None
-            if not m or int(m.group(1)) != uid or (m.group(2) and int(m.group(2)) != uid) or ".." in sc:
-                return None
-            out.append(f"{freezer.CGROUP_FS}/{sc}/cgroup.freeze")
-        return out
+        ok = [m for sc in scopes if isinstance(sc, str) and (m := freezer._SESSION_SCOPE_RE.fullmatch(sc))]
+        return list(scopes) if len(ok) == len(scopes) and all(int(m.group(1)) == uid for m in ok) else None
 
     @staticmethod
     def scopes_of(uid: int) -> list[str]:
-        """The sessions and the user manager of that uid that exist now."""
-        base = f"user.slice/user-{int(uid)}.slice"
-        try:
-            names = sorted(os.listdir(f"{freezer.CGROUP_FS}/{base}"))
-        except OSError:
-            return []
-        return [f"{base}/{n}" for n in names if re.fullmatch(r"session-[A-Za-z0-9_.-]{1,64}\.scope", n)
-                or n == f"user@{int(uid)}.service"]
+        """The sessions of that uid that exist now."""
+        from arx.modules.response import actors
+        return freezer._session_scopes(actors._slice_path(int(uid)))
 
     def _write(self, rv, on: bool) -> bool:
-        paths = self._paths(rv)
-        if not paths:
-            return False
-        done = 0
-        for p in paths:
-            try:
-                with open(p, "w", newline="\n") as f:
-                    f.write("1" if on else "0")
-                done += 1
-            except OSError:
-                continue     # a session that ended meanwhile
-        return done > 0
+        done = [freezer._freeze_scope(p, rv["uid"], on) for p in self._scopes(rv) or []]   # one that ended meanwhile: no
+        return any(done)
 
     def apply(self, rv) -> bool:
         return self._write(rv, True)
@@ -991,17 +970,10 @@ class _UserFreeze(Actuator):
         return tr("sessions of uid {uid} thawed", uid=rv.get("uid")) if self._write(rv, False) else None
 
     def applied(self, b, rv, view=None):
-        paths = self._paths(rv)
-        if not paths:
+        scopes = self._scopes(rv)
+        if not scopes:
             return None, rv
-        try:
-            vals = []
-            for p in paths:
-                with open(p, encoding="ascii", newline="\n") as f:
-                    vals.append(f.read(4).strip() == "1")
-            return all(vals), rv
-        except OSError:
-            return False, rv
+        return all(freezer._cgroup_frozen(p) for p in scopes), rv
 
 
 class _Gpasswd(Actuator):
@@ -1101,15 +1073,14 @@ class _UnitFreeze(Actuator):
         unit = rv.get("unit")
         if not _unit_ok(unit, _UNIT_RE):
             return None
-        return f"{freezer.CGROUP_FS}/system.slice/{unit}/cgroup.freeze"
+        return f"system.slice/{unit}"
 
     def _write(self, rv, on: bool) -> bool:
         p = self._path(rv)
-        if p is None or not os.path.exists(p):
+        if p is None:
             return False
         try:
-            with open(p, "w", newline="\n") as f:
-                f.write("1" if on else "0")
+            kernel_set(f"{freezer._cgfs()}/{p}/cgroup.freeze", int(on))
             return True
         except OSError:
             return False
@@ -1122,13 +1093,7 @@ class _UnitFreeze(Actuator):
 
     def applied(self, b, rv, view=None):
         p = self._path(rv)
-        if p is None:
-            return None, rv
-        try:
-            with open(p, encoding="ascii", newline="\n") as f:
-                return f.read(4).strip() == "1", rv
-        except OSError:
-            return False, rv
+        return (None if p is None else freezer._cgroup_frozen(p)), rv
 
 
 class _UnitStop(Actuator):
@@ -1193,6 +1158,7 @@ def _write_over(path: str, data: bytes, like: os.stat_result | None, expect_sha:
         dfd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         return False
+    from arx.modules import safepath
     tmp = f".arx-revert-{os.getpid()}-{base}"[:250]
     try:
         try:
@@ -1212,7 +1178,7 @@ def _write_over(path: str, data: bytes, like: os.stat_result | None, expect_sha:
                 return False
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dfd)
         try:
-            os.write(fd, data)
+            safepath._write(fd, data)   # the whole of it, or it fails: a full disk writes a part without an error
             if owner is not None:
                 os.fchown(fd, int(owner[0]), int(owner[1]))
             elif like is not None:

@@ -67,7 +67,7 @@ class Isolated(unittest.TestCase):
         actionlog._secret_left[0] = actionlog.SECRET_SCAN_S
         actionlog._arx_did.clear()
         actionlog._process_started[0] = False
-        actionlog._gate_seen.update(at=float("-inf"), ok=False)
+        actionlog._gate_seen.clear()
         gate = mock.patch.object(actionlog, "_gate_seals", return_value=False)
         gate.start()
         self.addCleanup(gate.stop)
@@ -1358,8 +1358,16 @@ class Retention(Isolated):
         self.assertEqual(len(over), 1, sent)                  # once a day, not every sweep
         self.assertTrue(actionlog.verify()["ok"])
 
+    def test_a_jump_of_the_wall_clock_takes_no_day_out(self):
+        self.fill(4)                       # closed now, by the time Arx has seen pass
+        self.cap_to(10 ** 9, T0 + 4 * DAY)
+        self.cap_to(3000, T0 + 400 * DAY, [], days=2)
+        self.assertEqual(actionlog.load_chain().get("removed") or [], [])
+        self.assertTrue(actionlog.verify()["ok"])
+
     def test_the_size_cap_removes_days_only_past_their_retention(self):
-        self.fill(4)
+        with mock.patch.object(actionlog.obstime, "mark", return_value=None):      # days closed long ago
+            self.fill(4)
         self.cap_to(10 ** 9, T0 + 4 * DAY)
         sent = []
         self.cap_to(3000, T0 + 4 * DAY + 1, sent, days=2)
@@ -1575,7 +1583,8 @@ class PlugsIn(Isolated):
         with mock.patch("os.path.exists", side_effect=lambda p: p == "/var/lib/dpkg/lock" or real(p)), \
                 mock.patch.object(sensors, "kcover", create=True), mock.patch("arx.modules.kcover.audit_rules",
                                                                              return_value=[]), \
-                mock.patch("arx.modules.filewatch.sensitive_files", return_value=[]):
+                mock.patch("arx.modules.filewatch.sensitive_files", return_value=[]), \
+                mock.patch("arx.modules.auditrules.rule_problem", return_value=None):
             rules = sensors._wanted_rules()
         self.assertIn(["-w", "/var/lib/dpkg/lock", "-p", "w", "-k", "arx_pkg"], rules)
 

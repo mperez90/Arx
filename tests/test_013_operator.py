@@ -115,6 +115,25 @@ class TheGateKeepsTheWindows(unittest.TestCase):
         self.assertEqual(w["scope"]["units"], ["cups.service"])
         self.assertIn("work_window_opened", [e["action"] for e in self.k.events])
 
+    def test_its_time_is_the_one_since_boot_not_the_wall_clock(self):
+        from arx.modules import opwrites
+        self._open()
+        w, wall, boot = self.k.windows[-1], time.time(), opwrites.boot_now()
+        self.assertTrue(selfprotect._window_record_live(w, wall + 90 * 86400))      # the wall clock jumps ahead
+        self.assertAlmostEqual(selfprotect._window_wall_until(w, wall + 1000), wall + 1000 + w["b_until"] - boot, delta=2)
+        with mock.patch.object(opwrites, "boot_now", return_value=w["b_until"] + 1):
+            self.assertFalse(selfprotect._window_record_live(w, wall - 86400))      # and back: it does not live on
+            self.assertLessEqual(selfprotect._window_wall_until(w, wall - 86400), wall - 86400)
+
+    def test_what_it_writes_is_looked_at_as_always(self):
+        from arx.modules import opwrites
+        self._open()
+        ops = opwrites.Tracker.__new__(opwrites.Tracker)
+        ops.keeper = self.k
+        self.assertEqual(ops.windows(time.time()), [])          # nothing it writes counts as written with Arx's window
+        self.k.windows.append({**self.k.windows[-1], "kind": None, "account": "mauricio"})
+        self.assertEqual([w["account"] for w in ops.windows(time.time())], ["mauricio"])
+
     def test_without_a_pass_for_exactly_this_window_nothing_opens(self):
         tok = _grant(self.k, op="window-open-otherhash")
         self.assertEqual(self.k._work_open({**self.REQ, "grant": tok}, 100)["why"], "grant")

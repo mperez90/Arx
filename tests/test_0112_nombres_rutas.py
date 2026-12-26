@@ -42,6 +42,8 @@ NOT_PATHS = {
     ("attest.py", 'f"arx-attest-v1|{net}|{node}|{int(at)}"'): "ids de la red",
     ("beaconstats.py", "f\"{salt}|{ip}|{int(port)}|{int(t0)}|{','.join(str(int(x)) for x in minutes)}\""): "números",
     ("export/transports.py", 'f"{ts}."'): "una hora",
+    ("modules/revert.py", 'f"{name}|{fp}|{by}|{now}"'): "una cuenta, una huella y una hora",
+    ("modules/report.py", 'f"<< /Type /Pages /Kids [{kids}] /Count {n_pages} >>"'): "números de un PDF",
     ("modules/canaryecho.py", 'f"arx-canary-zone-v1|{epoch}|{slot}"'): "números",
     ("modules/canaryecho.py", 'f"arx-canary-cred-v2|{token}|{field}"'): "un token de Arx",
     ("modules/canaryecho.py", 'f"arx-canary-reg-v2|{epoch}|{slot}"'): "números",
