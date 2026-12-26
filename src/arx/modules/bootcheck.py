@@ -347,8 +347,9 @@ def judge(path: str, img: dict, how: tuple[str, str] | None, watched: bool, st: 
     else:
         text = tr("{path}, which starts this server, was rebuilt ({who}) and has something new: {what}",
                   path=_shown(path), who=how[1], what=what)
-    mark = hashlib.sha256(os.fsencode("\n".join(sorted(levels)))).hexdigest()[:16]
-    item = f"{path}|{mark}"
+    # lo mismo en varias imágenes (un gancho, en cada núcleo instalado) es una sola cosa que aceptar
+    item = "boot|" + hashlib.sha256(os.fsencode("\n".join([kind, str(max(levels.values())), *sorted(levels)]))
+                                    ).hexdigest()[:16]
     return {"levels": levels, "finding": {
         "sev": _SEV[max(levels.values())], "kind": kind, "set": SET, "item": item,
         "detail": text + ". " + tr("To make it clean, before rebooting: {cmd}", cmd=fix),
@@ -417,6 +418,7 @@ def update(now: float | None = None) -> dict:
                 st["known"][ident] = int(now)
             st["names"] += [n for n in map(bootscan.norm, o["finding"]["target"]["inside"]) if n not in st["names"]]
             del st["open"][path]
+    st["open"] = {p: o for p, o in st["open"].items() if not all(i in st["known"] for i in o["levels"])}
     if (st.get("tampered") or {}).get("at") and _tampered_item(st["tampered"]) in accepted:
         del st["tampered"]
     relearn = st.pop("relearn", None)
@@ -521,9 +523,17 @@ def findings(known=()) -> list[dict]:
                                  "or deleted): Arx compares every image again with what its packages brought"),
                     "why": tr("only root can rewrite Arx's state, and only Arx writes it"),
                     "target": {"file": str(_path())}, "fp_key": "boot_seal_tampered"})
+    same: dict[str, list[dict]] = {}
     for o in st["open"].values():
         if o["finding"]["item"] in known:
             _look["accepted"] = True         # la próxima pasada lo toma por conocido y lo sella
         else:
-            out.append(dict(o["finding"]))
+            same.setdefault(o["finding"]["item"], []).append(o["finding"])
+    for first, *more in same.values():
+        if more:
+            first = {**first, "target": {**first["target"], "also": [f["target"]["file"] for f in more]},
+                     "detail": first["detail"] + ". " + tr(
+                         "The same in {paths}: {cmd}", paths=", ".join(_shown(f["target"]["file"]) for f in more),
+                         cmd="; ".join(dict.fromkeys(f["target"]["fix"] for f in more)))}
+        out.append(dict(first))
     return out

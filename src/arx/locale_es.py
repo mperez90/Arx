@@ -16021,6 +16021,8 @@ ES = {
         '{path}, que arranca este servidor, se rehízo en una actualización de paquetes y trae algo nuevo: {what}',
     '{path}, which starts this server, was rebuilt ({who}) and has something new: {what}':
         '{path}, que arranca este servidor, se rehízo ({who}) y trae algo nuevo: {what}',
+    'The same in {paths}: {cmd}':
+        'Lo mismo en {paths}: {cmd}',
     'To make it clean, before rebooting: {cmd}':
         'Para rehacerlo limpio, antes de reiniciar: {cmd}',
     'it runs before anything else, Arx included. If it is yours (a hook, a module you built), accept it':

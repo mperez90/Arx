@@ -143,13 +143,13 @@ class Caso(unittest.TestCase):
         with open(full, "wb") as fh:
             fh.write(data)
 
-    def initrd(self, *extra, without=()):
+    def initrd(self, *extra, without=(), ver="6.1"):
         files = [("usr/lib/libc.so.6", 0o100755, self.LIB), ("usr/bin/busybox", 0o100755, self.TOOL),
                  ("init", 0o100755, self.SCRIPT), ("conf/initramfs.conf", 0o100644, b"MODULES=most\nBUSYBOX=auto\n"),
                  ("scripts/init-top/ORDER", 0o100644, b'/scripts/init-top/udev "$@"\n[ -e /conf/param.conf ] && '
                                                       b". /conf/param.conf\n")]
         files = [f for f in files if f[0] not in without] + list(extra)
-        self.put("boot/initrd.img-6.1", gzip.compress(cpio(files)))
+        self.put(f"boot/initrd.img-{ver}", gzip.compress(cpio(files)))
 
     def person(self):
         now = time.time()
@@ -201,6 +201,39 @@ class Caso(unittest.TestCase):
         self.assertEqual(bootcheck.update(), {})
         self.accepted = set()
         self.initrd(("usr/local/bin/mio", 0o100755, b"#!/bin/sh\necho mio\n"), ("conf/arch.conf", 0o100644, b"A=b\n"))
+        self.assertEqual(bootcheck.update(), {})
+
+    def test_el_mismo_gancho_en_cada_nucleo_es_un_solo_aviso(self):
+        mio = ("usr/local/bin/mio", 0o100755, b"#!/bin/sh\necho mio\n")
+        for ver in ("6.1", "6.2", "6.3"):
+            self.put(f"boot/vmlinuz-{ver}", b"MZ nucleo" * 200)
+            self.initrd(ver=ver)
+        bootcheck.update()
+        self.person()
+        for ver in ("6.1", "6.2", "6.3"):
+            self.initrd(mio, ver=ver)
+        with mock.patch("arx.runcmd.tool", lambda n: "/usr/sbin/" + n if n == "update-initramfs" else None):
+            self.assertEqual(len(bootcheck.update()), 3)
+        (f,) = bootcheck.findings()
+        self.assertEqual(len(f["target"]["also"]), 2)
+        for ver in ("6.1", "6.2", "6.3"):
+            self.assertIn(f"update-initramfs -u -k {ver}", f["detail"])
+        self.accepted = {f["item"]}
+        self.assertEqual(bootcheck.findings(known=self.accepted), [])
+        self.assertEqual(bootcheck.update(), {})
+
+    def test_lo_ya_conocido_se_cierra_en_todas(self):
+        mio = ("usr/local/bin/mio", 0o100755, b"#!/bin/sh\necho mio\n")
+        self.put("boot/vmlinuz-6.2", b"MZ nucleo" * 200)
+        self.initrd()
+        self.initrd(ver="6.2")
+        bootcheck.update()
+        self.person()
+        self.initrd(mio)
+        self.initrd(mio, ("usr/local/bin/tuyo", 0o100755, b"#!/bin/sh\n:\n"), ver="6.2")
+        got = bootcheck.update()
+        self.assertEqual(len(bootcheck.findings()), 2)
+        self.accepted = {got["/boot/initrd.img-6.2"]["item"]}
         self.assertEqual(bootcheck.update(), {})
 
     def test_lo_nuevo_por_aceptar_despierta_el_barrido_una_vez(self):
