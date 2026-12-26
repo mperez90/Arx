@@ -264,7 +264,7 @@ class Rules:
     def __init__(self, core, guard):
         self.flags = core.flags()
         self.ok = {k: struct.unpack("<I", v)[0] for k, v in (core.have.get("coreok") or {}).items()}
-        self.usual, self.met, self.nodes = core.usual, core.met, dict(core.nodes)
+        self.usual, self.met, self.serves, self.nodes = core.usual, core.met, core.serves, dict(core.nodes)
         self.kfiles = {what for code, what in KFILES.items() if guard is not None and guard.denies(code)}
         self.daemons = guard.daemons if guard is not None else frozenset()
 
@@ -281,8 +281,11 @@ class Rules:
             return True
         if not item["session"] and flags & cg.CONTAINERS and self.usual(item.get("box"), code):
             return True
-        if (not item["session"] or flags & cg.TOOLS) and cg.lets(self.ok.get(key(), 0), code, item["session"]):
+        bits = self.ok.get(key(), 0) if not item["session"] or flags & cg.TOOLS else 0
+        if cg.lets(bits, code, item["session"]):
             return True
+        if bits & cg.VOUCHED and flags & cg.VOUCH and not item["session"] and not item.get("box"):
+            return self.serves(code, item["exe"])
         if flags & cg.LEARN and not item["session"]:        # quien ya lo tenía abierto se apunta como quien lo abre
             self.met(item["exe"], item.get("box"))
         return bool(flags & cg.LEARN)

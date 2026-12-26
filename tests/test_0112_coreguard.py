@@ -25,13 +25,14 @@ from _bpfvm import CTX, TASK, VM, HashMap  # noqa: E402
 
 from arx import accounts  # noqa: E402
 from arx.modules import bpflsm, coreguard, doctor, kguard, kshield, modguard, procguard  # noqa: E402
-from arx.modules import selfprotect, setup  # noqa: E402
+from arx.modules import rawdisk, selfprotect, setup  # noqa: E402
 
 cg = coreguard
 S, O, QUIET, TELL, TOOLS, BOXES = cg.SESSIONS, cg.OTHERS, cg.QUIET, cg.TELL, cg.TOOLS, cg.CONTAINERS
 NOW, PID, UNSET = 10 ** 9, 900, 0xFFFFFFFF
-CORE, COREOK, SWAPS, WHO, OCCUPIED, TRIES = 3, 4, 5, 6, 7, 8
-MAPS = {"core": CORE, "coreok": COREOK, "swaps": SWAPS, "who": WHO, "occupied": OCCUPIED, "tries": TRIES}
+CORE, COREOK, SWAPS, WHO, OCCUPIED, TRIES, PIDS = 3, 4, 5, 6, 7, 8, 9
+MAPS = {"core": CORE, "coreok": COREOK, "swaps": SWAPS, "who": WHO, "occupied": OCCUPIED, "tries": TRIES,
+        "corepid": PIDS}
 # un núcleo inventado: dónde está cada campo, y sus números
 REGS = {"nr": 0x78, "nr_size": 8, "load_nr": 246, "load_flags": 0x38, "load_segs": 0x60, "file_nr": 320, "file_flags": 0x48}
 OFF = {"tgid": 0x10, "group_leader": 0x18, "start": 0x28, "loginuid": 0x30, "mm": 0x38, "exe_file": 0x40, "f_inode": 0x20,
@@ -58,25 +59,29 @@ def u64(*n):
 
 class Programs(unittest.TestCase):
     def ask(self, *args, flags=None, session=False, until=0, role=None, vacant=False, exe=0, pid=PID, off=None,
-            maps=MAPS, call=None, swaps=(), file=None, start=70, more=(), unreadable=(), mine=0, whose=(1000, 5), datum=0):
+            maps=MAPS, call=None, swaps=(), file=None, start=70, more=(), unreadable=(), mine=0, whose=(1000, 5), datum=0,
+            vouched=False, pids=()):
         """(lo que devuelve, {marca: destino} de lo apuntado). `flags`: {código: qué se hace}; `exe`: los códigos que se
         le dejan al ejecutable de quien lo pide; `call`: (número, banderas, segmentos) de su llamada; `file`: (modo, tipo,
         banderas, dispositivo) del fichero que abre; `more`: [(dirección, bytes)] de más en su memoria; `until`: la ventana de
-        todo; `mine` y `whose`: la de módulos y de quién es (la sesión que pregunta es la 5 de 1000)."""
+        todo; `mine` y `whose`: la de módulos y de quién es (la sesión que pregunta es la 5 de 1000); `vouched`: su ejecutable es de
+        un paquete comprobado; `pids`: [(proceso, clase, comienzo)] de `corepid`."""
         off = OFF if off is None else off
         who = {} if role is None else {bpflsm.who_key(pid, role, 70): u32(1)}
         self.vm = vm = VM({
             CORE: HashMap(4, cg.RULE.size, {u32(c): cg.RULE.pack(f, datum, until, mine, whose[0] | whose[1] << 32)
                                                   for c, f in (flags or {}).items()}),
-            COREOK: HashMap(16, 4, {KEY: u32(sum(1 << c for c in exe))} if exe else {}),
+            COREOK: HashMap(16, 4, {KEY: u32(sum(1 << c for c in exe or ()) | (cg.VOUCHED if vouched else 0))}
+                            if exe or vouched else {}),
             SWAPS: HashMap(4, 4, {u32(d): u32(swaps[d] if isinstance(swaps, dict) else cg.SWAP) for d in swaps}),
             WHO: HashMap(16, 4, who),
-            OCCUPIED: HashMap(4, 4, {} if vacant else {bytes(4): u32(6)}), TRIES: HashMap(4, 48)}, pid=pid, now=NOW)
+            OCCUPIED: HashMap(4, 4, {} if vacant else {bytes(4): u32(6)}), TRIES: HashMap(4, 48),
+            PIDS: HashMap(16, 4, {cg.PROC.pack(*p): u32(1) for p in pids})}, pid=pid, now=NOW)
         put = vm.put
         put(CTX, u64(*(x | 0xABCD << 32 if x < 0x1000 else x for x in args)))       # la mitad alta no se mira
         for at, data in ((TASK + OFF["group_leader"], u64(TASK)), (TASK + OFF["start"], u64(start * bpflsm.NSEC_PER_TICK)),
                          (TASK + OFF["loginuid"], u32(1000 if session else UNSET)), (TASK + OFF["mm"], u64(MM)),
-                         (TASK + OFF["sessionid"], u32(5 if session else UNSET)),
+                         (TASK + OFF["sessionid"], u32(5 if session else UNSET)), (TASK + OFF["tgid"], u32(pid)),
                          (MM + OFF["exe_file"], u64(EXE)), (EXE + OFF["f_inode"], u64(EXE_INODE)),
                          (EXE_INODE + OFF["i_ino"], u64(77)), (EXE_INODE + OFF["i_generation"], u32(5)),
                          (EXE_INODE + OFF["i_sb"], u64(EXE_SB)), (EXE_SB + OFF["s_dev"], u32(0x800002))):
@@ -105,7 +110,7 @@ class Programs(unittest.TestCase):
             _n, sig, target = struct.unpack_from("<QQQ", v)
             self.assertEqual(k, bpflsm.try_key(pid, sig))
             tried[sig], self.full = target & (0xFF | cg.WIDE), target
-            self.assertTrue(self.program is cg.swap_program or target == tried[sig], "solo ese programa dice quién fue")
+            self.assertEqual(bool(target & cg.IN_SESSION), session and off.get("loginuid") is not None, "y si fue una sesión")
         return got, tried
 
 
@@ -375,6 +380,78 @@ class ABpfProgram(WhereItRuns):
         self.assertEqual(self.load(session=True, maps={**MAPS, "core": None}), self.PASS)
 
 
+class ACheckedOne(WhereItRuns):
+    """Los ejecutables de un paquete comprobado en la primera semana, y los procesos que apunta el gate."""
+    program = staticmethod(cg.reason_program)
+    RULE = S | O | cg.VOUCH
+    DENIED, TOLD = (-1, {cg.CORE_MARK: cg.KCORE}), (0, {cg.CORE_MARK: cg.KCORE | cg.WIDE})
+    SHELL, APT = 0x5000000, 0x5100000
+
+    def reads(self, flags=RULE, gone=(), **k):
+        where = {n: k.pop(n) for n in ("ns", "root", "unit", "top", "parent") if n in k}
+        more = [*self.around(**where), *k.pop("more", ())]
+        return self.ask(20, flags={cg.KCORE: flags}, more=more, unreadable=gone, **k)
+
+    def family(self, *line):
+        """La memoria de quienes están por encima: [(proceso, comienzo)], del padre hacia arriba."""
+        out, below = [], TASK
+        for i, (pid, start) in enumerate(line):
+            at = self.SHELL + i * 0x1000
+            out += [(below + OFF["real_parent"], u64(at)), (at + OFF["tgid"], u32(pid)), (at + OFF["group_leader"], u64(at)),
+                    (at + OFF["start"], u64(start * bpflsm.NSEC_PER_TICK))]
+            below = at
+        return out
+
+    def test_a_service_of_a_package(self):
+        self.assertEqual(self.reads(vouched=True), self.TOLD)
+        self.assertFalse(self.full & cg.IN_TX)
+        self.assertEqual(self.reads(), self.DENIED, "su ejecutable no se ha comprobado")
+        self.assertEqual(self.reads(vouched=True, session=True), self.DENIED)
+        self.assertEqual(self.reads(vouched=True, ns=1), self.DENIED)
+        self.assertEqual(self.reads(vouched=True, root=self.ELSEWHERE), self.DENIED)
+        self.assertEqual(self.reads(vouched=True, flags=S | O), self.DENIED, "acabó la semana")
+
+    def test_the_script_of_a_service(self):
+        mine = (PID, cg.SCRIPT, 70)
+        self.assertEqual(self.reads(pids=[mine]), self.TOLD)
+        self.assertEqual(self.reads(pids=[(PID + 1, cg.SCRIPT, 70)]), self.DENIED, "otro proceso del mismo intérprete")
+        self.assertEqual(self.reads(pids=[(PID, cg.SCRIPT, 71)]), self.DENIED, "el número es ya de otro proceso")
+        self.assertEqual(self.reads(pids=[mine], session=True), self.DENIED)
+        self.assertEqual(self.reads(pids=[mine], ns=1), self.DENIED)
+        self.assertEqual(self.reads(pids=[mine], flags=S | O), self.DENIED)
+        self.assertEqual(self.reads(pids=[(900, cg.SCRIPT, 50)], more=self.family((900, 50))), self.DENIED, "no sube a los padres")
+
+    def test_what_a_package_manager_runs(self):
+        dpkg = (900, cg.MANAGER, 50)
+        for session in (False, True):
+            for line in (((900, 50),), ((901, 60), (902, 55), (900, 50), (1, 0))):
+                for flags in (S | O, self.RULE):
+                    self.assertEqual(self.reads(pids=[dpkg], more=self.family(*line), flags=flags, session=session), self.TOLD)
+                    self.assertTrue(self.full & cg.IN_TX)
+            self.assertEqual(self.reads(pids=[dpkg], more=self.family((901, 60), (1, 0)), session=session), self.DENIED,
+                             "otro proceso a la vez")
+            self.assertEqual(self.reads(pids=[dpkg], more=self.family((900, 51)), session=session), self.DENIED,
+                             "el número es ya de otro proceso")
+        self.assertEqual(self.reads(pids=[(PID, cg.MANAGER, 70)]), self.TOLD, "él mismo")
+        above = lambda n: [*((1000 + i, 60) for i in range(n - 1)), (900, 50)]  # noqa: E731
+        self.assertEqual(self.reads(pids=[dpkg], more=self.family(*above(cg.CLIMB))), self.TOLD)
+        self.assertEqual(self.reads(pids=[dpkg], more=self.family(*above(cg.CLIMB + 1))), self.DENIED)
+        self.assertEqual(self.reads(pids=[dpkg], more=self.family((901, 60), (900, 50)),
+                                   gone=(self.SHELL + OFF["real_parent"],)), self.DENIED)
+
+    def test_a_disk_with_a_window(self):
+        """Con una ventana se abre y queda apuntado quién fue; lo demás pasa sin más."""
+        self.program = cg.swap_program
+        disk, k = (3, 0o060000, 0, 0x800001), {"swaps": {0x800001: cg.DISK}, "more": self.around()}
+        for flags, how in ((S | O, {"until": NOW + 1}), (S | O, {"mine": NOW + 1, "session": True})):
+            self.assertEqual(self.ask(FILE, flags={cg.DISK: flags}, file=disk, **how, **k),
+                             (0, {cg.CORE_MARK: cg.DISK | cg.WIDE}))
+            self.assertEqual(self.ask(FILE, flags={cg.DISK: flags}, file=disk, **{**how, "until": 0, "mine": 0}, **k),
+                             (-1, {cg.CORE_MARK: cg.DISK}))
+        self.assertEqual(self.ask(FILE, flags={cg.SWAP: S | O}, file=(3, 0o060000, 0, 0x800001), until=NOW + 1,
+                                  swaps=(0x800001,), more=self.around()), (0, {}))
+
+
 class AProbe(WhereItRuns):
     """Poner una sonda: una kprobe (locked_down), un fichero de tracefs que se abre para escribir (file_open) o la PMU de
     uprobes (perf_event_alloc)."""
@@ -426,10 +503,11 @@ class AProbe(WhereItRuns):
     def test_only_a_probe_looks_at_where_it_runs(self):
         for where in ({"unit": b"arx.service", "top": b"arx.slice"}, {"ns": 1}):
             self.program = cg.reason_program
-            self.assertEqual(self.ask(20, flags={cg.KCORE: S | O | BOXES}, more=self.around(**where)),
+            self.assertEqual(self.ask(20, flags={cg.KCORE: S | O}, more=self.around(**where)),
                              (-1, {cg.CORE_MARK: cg.KCORE}))
+            self.assertEqual(bool(self.full & cg.IN_BOX), "ns" in where)
             self.program = cg.swap_program
-            self.assertEqual(self.ask(FILE, flags={cg.SWAP: S | O | BOXES}, more=self.around(**where),
+            self.assertEqual(self.ask(FILE, flags={cg.SWAP: S | O}, more=self.around(**where),
                                       file=(1, 0o100000, cg.S_SWAPFILE, 0)), (-1, {cg.CORE_MARK: cg.SWAP}))
 
     def test_which_files(self):
@@ -475,9 +553,11 @@ class TheTables(unittest.TestCase):
             self.assertEqual(by_hook[hook][0], f"l_{hook}")
             self.assertIn(f"l_{hook}", bpflsm.SEC_LINKS)
             self.assertGreater(len(by_hook[hook][1](OFF, MAPS)), 16)
-        self.assertEqual(bpflsm.SEC_NEW_MAPS[bpflsm.CORE_SCHEMA], ("killed", *cg.MAPS))
+        self.assertEqual(bpflsm.SEC_NEW_MAPS[bpflsm.CORE_SCHEMA], ("killed", "core", "coreok", "swaps"))
+        self.assertEqual(bpflsm.SEC_NEW_MAPS[bpflsm.VOUCH_SCHEMA], ("coreok", "corepid"))
+        self.assertEqual(bpflsm.SET_SCHEMA, bpflsm.VOUCH_SCHEMA)
         self.assertEqual([bpflsm.SEC_MAP_SPECS[n][:3] for n in cg.MAPS],
-                         [(4, cg.RULE.size, cg.MAX_RULES), (16, 4, cg.MAX_OK), (4, 4, cg.MAX_SWAPS)])
+                         [(4, cg.RULE.size, cg.MAX_RULES), (16, 4, cg.MAX_OK), (4, 4, cg.MAX_SWAPS), (16, 4, cg.MAX_PIDS)])
         for n in cg.MAPS:
             self.assertIn(n, bpflsm.SEC_RDONLY_PROG)
             self.assertIn(n, bpflsm.SEC_OPTIONAL)
@@ -523,7 +603,7 @@ class WhatThisServerUses(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
-        self.journal = {"got": None, "thread": None}
+        self.journal = {"got": None, "thread": None, "at": 0.0, "asked": 0}
         for p in (mock.patch.object(cg, "_journal", self.journal),
                   mock.patch.object(cg.os, "uname", lambda: types.SimpleNamespace(release="6.12.0", machine="x86_64"))):
             p.start()
@@ -611,8 +691,9 @@ class WhatThisServerUses(unittest.TestCase):
 
         def run(argv, **k):
             asked.append(argv)
-            return types.SimpleNamespace(stdout=out)
-        for out, want in (("Starting systemd-hibernate.service\n", True), ("\n", False), ("", False), (None, False)):
+            return types.SimpleNamespace(stdout=out, returncode=code)
+        for out, code, want in (("Starting systemd-hibernate.service\n", 0, True), ("\n", 0, False), ("", 0, False),
+                                (None, 0, False), ("", 1, None)):
             with mock.patch.object(cg.runcmd, "tool", lambda name: "/usr/bin/" + name), mock.patch.object(cg.runcmd, "run", run):
                 self.assertIs(cg._in_journal(), want)
         self.assertIn("--unit=systemd-hibernate.service", asked[0])
@@ -620,7 +701,7 @@ class WhatThisServerUses(unittest.TestCase):
             self.assertIs(cg._in_journal(), False)
         with mock.patch.object(cg.runcmd, "tool", lambda name: name), \
                 mock.patch.object(cg.runcmd, "run", side_effect=cg.runcmd.subprocess.TimeoutExpired("journalctl", 1)):
-            self.assertIs(cg._in_journal(), False)
+            self.assertIsNone(cg._in_journal())
 
     def test_the_guardian_asks_it_once(self):
         with mock.patch.object(cg, "CAN_HIBERNATE", self.root + "/disk"), mock.patch.object(cg, "_in_journal") as ask:
@@ -636,6 +717,19 @@ class WhatThisServerUses(unittest.TestCase):
             self.assertIs(cg.hibernated(), True)
             ask.assert_called_once_with()
 
+    def test_a_journal_that_does_not_answer(self):
+        """Se le vuelve a preguntar al rato, unas cuantas veces."""
+        with mock.patch.object(cg, "CAN_HIBERNATE", self.put("disk")), \
+                mock.patch.object(cg, "_in_journal", return_value=None) as ask:
+            for n in range(1, cg.ASK_JOURNAL + 1):
+                for _ in range(2):
+                    cg.hibernated()
+                    self.journal["thread"].join(10)
+                self.assertEqual(ask.call_count, n)
+                self.journal["at"] -= cg.ASK_JOURNAL_S
+            self.assertIs(cg.hibernated(), False)
+            self.assertEqual(ask.call_count, cg.ASK_JOURNAL)
+
     def test_the_number_of_the_uprobe_pmu(self):
         for text, want in (("9\n", 9), ("6", 6), ("5\n", 0), ("0\n", 0), ("x\n", 0), ("", 0)):
             with mock.patch.object(cg, "UPROBE_PMU", self.put("type", text)):
@@ -644,7 +738,7 @@ class WhatThisServerUses(unittest.TestCase):
             self.assertEqual(cg.uprobe_pmu(), 0)
 
     def test_the_base_that_was_kept(self):
-        disks = {"week": 0, "readers": [], "reader_boxes": []}
+        disks = {"week": 0, "readers": [], "reader_boxes": [], "services": []}
         none = {"loaders": [], "boxes": [], **disks}
         self.assertEqual(cg.clean_base({"modules": ["b", "a", "a"], "hibernate": "used", "at": 5, "x": 1}),
                          {"modules": ["a", "b"], **none, "hibernate": "used", "at": 5})
@@ -765,16 +859,18 @@ class TheBase(unittest.TestCase):
         """En cuanto el fichero es otro, los mapas se escriben de nuevo."""
         self.bpf, now = (["/usr/bin/falco"], []), {"/usr/bin/falco": 1, "/opt/x": 1, "/opt/y": 1}
         self.c.look(None, 100.0, False, True)
+        self.c.base = {**self.c.base, "readers": ["/usr/sbin/nvme"], "services": ["swap /usr/sbin/dmidecode"]}
+        now |= {"/usr/sbin/nvme": 1, "/usr/sbin/dmidecode": 1}
         with mock.patch.object(cg, "signature", lambda paths: tuple(now[p] for p in paths)), \
-                mock.patch.object(cg, "allowed", lambda learned, trusted, readers: {}):
+                mock.patch.object(cg, "grants", lambda learned, *a: dict.fromkeys(learned, 1)):
             learned = {"/opt/x": kshield.X_BPFREAD | kshield.X_SWAP, "/opt/y": kshield.X_SWAP}
             self.c.prepare(learned)
             self.assertFalse(self.c.due(101.0, False))
-            for path, want in (("/usr/bin/falco", True), ("/opt/x", True), ("/opt/y", False)):
+            for path in now:
                 now[path] += 1
-                self.assertIs(self.c.due(101.0, False), want, path)
+                self.assertEqual((self.c.stale(), self.c.due(101.0, False)), (True, False), path)
                 self.c.prepare(learned)
-                self.assertFalse(self.c.due(101.0, False))
+                self.assertFalse(self.c.stale())
         self.assertEqual(cg.signature(["/no/existe"]), (None,))
 
     def test_the_guardian_says_it_later(self):
@@ -820,8 +916,8 @@ class Sec:
     """Un conjunto con sus mapas."""
 
     def __init__(self, **links):
-        self.fds = {"core": 1, "coreok": 2, "swaps": 3, **{f"l_{h}": 9 for h in cg.HOOKS}, **links}
-        self.maps = {1: {}, 2: {}, 3: {}}
+        self.fds = {"core": 1, "coreok": 2, "swaps": 3, "corepid": 4, **{f"l_{h}": 9 for h in cg.HOOKS}, **links}
+        self.maps = {1: {}, 2: {}, 3: {}, 4: {}}
         self.wrote = []
 
 
@@ -831,6 +927,7 @@ class TheMaps(unittest.TestCase):
 
     def setUp(self):
         self.c, self.sec, self.full, self.units = cg.CoreGuard(), Sec(), False, True
+        self.grants = cg.grants
         self.c.base = dict(self.BASE)
         self.ok, self.c.nodes = {b"k" * 16: 1 << cg.SWAP}, {0x800003: cg.SWAP}
 
@@ -843,8 +940,9 @@ class TheMaps(unittest.TestCase):
                   mock.patch.object(bpflsm, "map_delete", lambda fd, k: self.sec.maps[fd].pop(k)),
                   mock.patch.object(bpflsm, "map_items", lambda fd, *spec: dict(self.sec.maps[fd])),
                   mock.patch.object(bpflsm, "timens_monotonic_offset_ns", lambda: 100),
-                  mock.patch.object(cg, "allowed", lambda learned, trusted, readers: self.ok if (trusted, readers) == (
-                      self.c.base["loaders"], ["/usr/sbin/nvme"]) else None),
+                  mock.patch.object(cg, "grants", lambda learned, trusted, readers, services: {} if (
+                      trusted, readers, services) == (self.c.base["loaders"], ["/usr/sbin/nvme"], ()) else None),
+                  mock.patch.object(cg, "_by_key", lambda want: None if want is None else self.ok),
                   mock.patch.object(cg, "in_own_units", lambda: self.units),
                   mock.patch.object(kshield, "strict_devmem", lambda: True), mock.patch.object(cg, "uprobe_pmu", lambda: 9)):
             p.start()
@@ -859,10 +957,10 @@ class TheMaps(unittest.TestCase):
         self.c.open()
         self.assertTrue(self.c.apply(self.sec))
         self.assertEqual({k: self.rule(k) for k in cg.NAMES if k != cg.DISK}, {
-            k: (f, 9 if k == cg.PROBE else 0, 0, 0, cg.NOBODY) for k, f in cg.rules(self.BASE, True).items()})
+            k: (f, 9 if k == cg.PROBE else 0, 0, 0, cg.NOBODY) for k, f in cg.rules(self.BASE, True, week=True).items()})
         self.assertEqual((self.sec.maps[2], self.sec.maps[3]), ({b"k" * 16: u32(1 << cg.SWAP)}, {u32(0x800003): u32(cg.SWAP)}))
         self.assertEqual([fd for fd, _k in self.sec.wrote], [2, 3] + [1] * 11, "lo que pasa, antes que lo que se niega")
-        self.assertEqual(self.c.flags(), cg.rules(self.BASE, True))
+        self.assertEqual(self.c.flags(), cg.rules(self.BASE, True, week=True))
         self.sec.wrote.clear()
         self.assertTrue(self.c.apply(self.sec))
         self.assertEqual(self.sec.wrote, [])
@@ -912,9 +1010,41 @@ class TheMaps(unittest.TestCase):
         back = cg.CoreGuard()                                    # aún no ha mirado este servidor
         back.open()
         self.assertTrue(back.apply(self.sec))
-        self.assertEqual(self.rule(cg.KCORE), (S | O, 0, 0, 0, cg.NOBODY), "lo que había, sin la ventana que ya no está")
-        self.assertEqual(self.rule(cg.PROBE)[:2], (S | O, 9))
+        self.assertEqual(self.rule(cg.KCORE), (S | O | cg.VOUCH, 0, 0, 0, cg.NOBODY), "lo que había, sin la ventana que ya no está")
+        self.assertEqual(self.rule(cg.PROBE)[:2], (S | O | cg.VOUCH, 9))
         self.assertEqual(self.sec.maps[2], {b"k" * 16: u32(1 << cg.SWAP)})
+
+    def test_what_was_checked(self):
+        """Lo comprobado va con lo demás, y un gate que vuelve lo deja como está hasta que lo comprueba otra vez."""
+        self.c.vouched, self.c.pids = {b"k" * 16: cg.VOUCHED, b"v" * 16: cg.VOUCHED}, {b"p" * 16: u32(1)}
+        self.c.prepare(None)
+        self.c.apply(self.sec)
+        want = {b"k" * 16: u32(1 << cg.SWAP | cg.VOUCHED), b"v" * 16: u32(cg.VOUCHED)}
+        self.assertEqual((self.sec.maps[2], self.sec.maps[4]), (want, {b"p" * 16: u32(1)}))
+        self.assertEqual([fd for fd, _k in self.sec.wrote][:4], [4, 2, 2, 3])
+        back = cg.CoreGuard()
+        for base in (None, dict(self.BASE)):
+            back.base = base
+            self.ok = {} if base else self.ok
+            back.prepare(None)
+            self.assertTrue(back.apply(self.sec))
+            self.assertEqual(self.sec.maps[4], {b"p" * 16: u32(1)})
+        self.assertEqual(self.sec.maps[2], {k: u32(cg.VOUCHED) for k in want}, "lo que era de la base sale de ella")
+        back.vouched, back.pids = {}, {}
+        back.apply(self.sec)
+        self.assertEqual((self.sec.maps[2], self.sec.maps[4]), ({}, {}))
+        with mock.patch.object(cg, "MAX_OK", 2):
+            self.ok, back.vouched = {b"k" * 16: 1}, {b"a" * 16: cg.VOUCHED, b"b" * 16: cg.VOUCHED}
+            back.prepare(None)
+            back.apply(self.sec)
+            self.assertEqual((set(self.sec.maps[2]), back.status()["cut"]), ({b"k" * 16, b"a" * 16}, 1))
+
+    def test_the_end_of_that_week(self):
+        self.c.base["week"] = rawdisk.WEEK_S
+        self.c.prepare(None)
+        self.c.apply(self.sec)
+        self.assertEqual(self.c.flags(), cg.rules(self.BASE, True))
+        self.assertFalse(any(f & cg.VOUCH for f in self.c.flags().values()))
 
     def test_when_it_cannot_be_written(self):
         self.c.prepare(None)
@@ -933,7 +1063,7 @@ class TheMaps(unittest.TestCase):
         with mock.patch.object(cg, "can_hibernate", lambda: True), mock.patch.object(cg, "laptop", lambda: True):
             st = self.c.status()
             self.assertEqual((st["on"], st["missing"], st["base"], st["ask"]), (True, ["swap"], self.BASE, True))
-            self.assertEqual(st["rules"]["swap"], S | O | TOOLS)
+            self.assertEqual(st["rules"]["swap"], S | O | TOOLS | cg.VOUCH)
             self.c.base = {**self.BASE, "hibernate": "used"}
             self.assertIs(self.c.status()["ask"], False)
         self.assertIs(st["units"], True)
@@ -941,6 +1071,40 @@ class TheMaps(unittest.TestCase):
         self.c.prepare(None)
         self.assertIs(self.c.status()["units"], False)
         self.assertEqual(self.c._want["core"][u32(cg.TRACE)], (S, 0))
+
+    def test_what_a_service_of_a_package_does_that_week(self):
+        self.c.prepare(None)
+        self.c.apply(self.sec)
+        a = lambda code, **k: {"target": code | cg.WIDE, "exe": "/usr/sbin/dmidecode", "session": False, **k}  # noqa: E731
+        with mock.patch.object(rawdisk, "usual", lambda p: p == "/usr/sbin/dmidecode"), \
+                mock.patch.object(cg, "foreign_modules", lambda: ["zfs"]):
+            for e in (a(cg.SWAP, session=True), a(cg.SWAP, box="x"), a(cg.SWAP, exe="/usr/bin/python3"), a(cg.CRASH),
+                      a(cg.SWAP, exe=None)):
+                self.assertFalse(self.c.goes(e), e)
+            self.assertFalse(any(self.c.new.values()))
+            self.assertTrue(self.c.goes(a(cg.SWAP)))
+            self.assertFalse(self.c.expected())
+            self.assertTrue(self.c.goes(a(cg.MODULE)))
+            self.assertTrue(self.c.expected())
+            base, added = self.c.week(self.BASE, 0.0, True)
+            self.assertEqual(added, {"services": ["swap /usr/sbin/dmidecode"], "modules": ["zfs"]})
+            self.c.new["services"].add("kcore /usr/bin/otro")               # otro hilo, mientras se guardaba
+            self.c.kept(base)
+            self.assertEqual((self.c.new["services"], self.c.new["modules"]), ({"kcore /usr/bin/otro"}, set()))
+            self.c.base = {**base, "week": rawdisk.WEEK_S}
+            self.assertFalse(self.c.goes(a(cg.SWAP)))
+        self.assertEqual(cg.clean_base(base)["services"], ["swap /usr/sbin/dmidecode"])
+        self.assertEqual(cg.clean_base({**base, "services": ["swap", "x /a", "swap a", 3, "swap /b"]})["services"], ["swap /b"])
+
+    def test_what_a_service_was_seen_doing(self):
+        with mock.patch("arx.modules.procid.trusted_file", lambda p: None if p == "/tmp/x" else (1, 2)), \
+                mock.patch.object(kshield, "exempt_sets", lambda learned: ({}, {})):
+            got = self.grants(None, services=["swap /usr/sbin/a", "kcore /usr/sbin/a", "swap /tmp/x"])
+        bits = 1 << cg.SWAP + cg.SERVICE | 1 << cg.KCORE + cg.SERVICE
+        self.assertEqual(got.get("/usr/sbin/a"), bits)
+        self.assertNotIn("/tmp/x", got)
+        self.assertTrue(cg.lets(bits, cg.KCORE, False))
+        self.assertFalse(cg.lets(bits, cg.KCORE, True))
 
     def test_what_is_told_once(self):
         """La lectura del swap que kshield apunta y deja pasar, y que niega el programa de aquí, la dice este módulo."""
@@ -980,7 +1144,7 @@ class InTheKeeper(unittest.TestCase):
                   mock.patch.object(cg, "loaders", lambda skip: self.skipped.append(skip) or self.bpf),
                   mock.patch.object(selfprotect, "_main_pid", lambda unit: 7 if unit == "arx.service" else None),
                   mock.patch.object(cg.CoreGuard, "apply", lambda c, sec: self.applied.append((sec, c.until, c._want, c.whose))),
-                  mock.patch.object(cg, "allowed", lambda learned, trusted, readers: {}),
+                  mock.patch.object(cg, "grants", lambda *a: {}),
                   mock.patch.object(cg.CoreGuard, "disks", lambda c, *a: self.looked.append(a)),
                   mock.patch.object(kshield, "strict_devmem", lambda: True),
                   mock.patch.object(bpflsm, "timens_monotonic_offset_ns", lambda: 0)):
@@ -1003,7 +1167,7 @@ class InTheKeeper(unittest.TestCase):
         self.k._core().told = False
         self.k._sync_core()
         self.assertEqual(self.core(), {"modules": ["zfs"], "loaders": [], "boxes": [], "hibernate": "", "week": 0, "readers": [],
-                                       "reader_boxes": []})
+                                       "reader_boxes": [], "services": []})
         self.assertEqual(self.skipped, [{7, os.getpid()}])
         self.assertEqual([(e["action"], e["added"], e["later"]) for e in self.k.events],
                          [("self_host_core", {"modules": ["zfs"]}, False)])

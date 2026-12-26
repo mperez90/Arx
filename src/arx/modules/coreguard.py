@@ -55,11 +55,17 @@ NAMES = {KCORE: "kcore", DEVMEM: "devmem", MODULE: "module", KEXEC: "kexec", HIB
          CRASH: "kdump", TRACE: "bpf", BPFREAD: "bpf-read", BPFWRITE: "bpf-write", PROBE: "probe", DISK: "disk"}
 OBSERVES = (TRACE, PROBE)       # lo que también hacen los contenedores, los agentes de un servidor y Arx al arrancar
 BOXED = (*OBSERVES, DISK)       # donde cuenta si lo pide un contenedor
-# en el destino de lo que apunta el programa del swap y los discos, además del código (el byte de abajo): si lo pidió una sesión
-# o un contenedor y, desde INO_SHIFT, el número de inodo del ejecutable o, de un contenedor, de su cgroup (quien lee un disco
-# suele acabar enseguida)
-IN_SESSION, IN_BOX, INO_SHIFT = 1 << 8, 1 << 9, 33
+# en el destino de lo apuntado, además del código (el byte de abajo): si lo pidió una sesión, un contenedor o lo que cuelga de
+# un gestor de paquetes registrado y, desde INO_SHIFT, el número de inodo del ejecutable o, de un contenedor, de su cgroup
+# (quien lo pide suele acabar enseguida)
+IN_SESSION, IN_BOX, IN_TX, INO_SHIFT = 1 << 8, 1 << 9, 1 << 10, 33
 SERVICE = 16                    # en `coreok`, el bit de un código más este: solo en un servicio
+VOUCHED = 1 << 30               # y este: es de un paquete comprobado, sin tocar (corevouch)
+# las clases de `corepid` (la clave: proceso, clase y comienzo en ticks): un gestor de paquetes con una transacción comprobada,
+# que vale para lo que cuelga de él hasta CLIMB padres más arriba, y el proceso principal de un servicio que es un guion de un
+# paquete comprobado, que solo vale para sí mismo
+MANAGER, SCRIPT, CLIMB = 1, 2, 16
+PROC = struct.Struct("<IIQ")
 SWAP_CALLS = {"x86_64": (167, 168), "aarch64": (224, 225)}      # swapon y swapoff
 # el valor de `core`: qué se hace, un dato de ese código (con PROBE, el tipo de la PMU de uprobes), hasta cuándo dura la ventana
 # de toda la autoprotección, hasta cuándo la de módulos, y de quién es esta (loginuid | sesión de auditoría << 32)
@@ -67,10 +73,11 @@ RULE = struct.Struct("<IIQQQ")
 NOBODY = 0xFFFFFFFF             # de ninguna sesión: ese loginuid no lo tiene ninguna
 # qué se hace con cada código (el primer campo de su valor en `core`)
 # negarlo a una sesión, a lo demás, sin contarlo; contar lo que pasa; si a una sesión también le valen los de `coreok`; y si
-# lo de un contenedor pasa y se cuenta; y LEARN: lo que se negaría pasa y se cuenta
-SESSIONS, OTHERS, QUIET, TELL, TOOLS, CONTAINERS, LEARN = 1, 2, 4, 8, 16, 32, 64
-MAX_RULES, MAX_OK, MAX_SWAPS = 16, 256, 256
-MAPS = ("core", "coreok", "swaps")
+# lo de un contenedor pasa y se cuenta; LEARN: lo que se negaría pasa y se cuenta; y VOUCH: solo eso mismo de un servicio que
+# lleva VOUCHED o es de la clase SCRIPT
+SESSIONS, OTHERS, QUIET, TELL, TOOLS, CONTAINERS, LEARN, VOUCH = 1, 2, 4, 8, 16, 32, 64, 128
+MAX_RULES, MAX_OK, MAX_SWAPS, MAX_PIDS = 16, 4096, 256, 256
+MAPS = ("core", "coreok", "swaps", "corepid")
 HOOKS = {"core": "bpf_lsm_locked_down", "kread": "bpf_lsm_kernel_read_file", "kload": "bpf_lsm_kernel_load_data",
          "swap": "bpf_lsm_file_open", "trace": "bpf_lsm_bpf", "probe": "bpf_lsm_perf_event_alloc"}
 REASONS = {"LOCKDOWN_KCORE": KCORE, "LOCKDOWN_DEV_MEM": DEVMEM, "LOCKDOWN_MODULE_SIGNATURE": MODULE,
@@ -99,6 +106,9 @@ MAX_MODULES, MAX_LOADERS = 32, 32
 LISTS = {"modules": MAX_MODULES, "loaders": MAX_LOADERS, "boxes": MAX_LOADERS}      # lo que guarda la base, y cuántos
 # y quién abre los discos en crudo (rawdisk): los ejecutables de los servicios y las imágenes de los contenedores
 READERS = {"readers": MAX_LOADERS, "reader_boxes": MAX_LOADERS}
+# y todo lo que se apunta en esa semana: también los servicios de un paquete comprobado que hicieron algo de lo demás
+# («nombre del código, ruta»)
+WEEKLY = {**READERS, "services": 64, "modules": MAX_MODULES}
 KEEP_WEEK_S = 3600              # cada cuánto se guarda lo que lleva la semana en la que se apuntan
 # los enlaces (link_type de su fdinfo) de los programas de esas clases
 TRACE_LINKS = ("raw_tracepoint", "tracing", "iter", "perf", "kprobe_multi", "kretprobe_multi", "uprobe_multi", "uretprobe_multi",
@@ -131,7 +141,7 @@ def needs(btf) -> tuple[dict, dict]:
                       "i_rdev": m("inode", "i_rdev")},
              "trace": where,
              "probe": {**where, "event_attr": m("perf_event", "attr"), "attr_type": m("perf_event_attr", "type")}},
-            {"loginuid": m("task_struct", "loginuid"), "sessionid": m("task_struct", "sessionid"), "mm": m("task_struct", "mm"),
+            {**where, "loginuid": m("task_struct", "loginuid"), "sessionid": m("task_struct", "sessionid"), "mm": m("task_struct", "mm"),
              "exe_file": m("mm_struct", "exe_file"), "kexec_regs": modguard.kexec_regs(btf) if typed else None,
              "f_path": m("file", "f_path"), "d_name": m("dentry", "d_name"), "qstr_name": m("qstr", "name"),
              "s_magic": m("super_block", "s_magic"), "swap_calls": SWAP_CALLS.get(os.uname().machine)})
@@ -190,6 +200,38 @@ def _apart(off: dict, yes: str) -> list:
             no]
 
 
+def _registered(off: dict, m: dict, kind: int, yes: str, no: str) -> list:
+    """A `yes` si la tarea de r7 está en `corepid` con esa clase; a `no` si es el PID 1, o no se puede leer. Usa la pila en
+    [-88, -72)."""
+    return [*_get(7, off["tgid"], no, 4), b.ldx_w(1, 10, -40), ("jeq_imm", 1, 0, no), ("jeq_imm", 1, 1, no),
+            b.stx_w(10, 1, -88), b.st_w(10, -84, kind),
+            *_get(7, off["group_leader"], no), b.ldx_dw(1, 10, -40), *_get(1, off["start"], no),
+            b.ldx_dw(3, 10, -40), b.div_imm(3, b.NSEC_PER_TICK), b.stx_dw(10, 3, -80),
+            b.ld_map_fd(1, m["corepid"]), b.mov_reg(2, 10), b.add_imm(2, -88), b.call(b.HELPER_MAP_LOOKUP),
+            ("jne_imm", 0, 0, yes)]
+
+
+def _vouched(off: dict, m: dict) -> list:
+    """r6 = la tarea, a la que se le negaría lo que pide: a `told` si es de un servicio y su ejecutable es de un paquete
+    comprobado, o es el guion de uno. Gasta r7."""
+    if off.get("mm") is None or off.get("exe_file") is None:
+        return []
+    return [b.mov_reg(1, 9), b.and_imm(1, VOUCH), ("jeq_imm", 1, 0, "unvouched"),
+            b.mov_reg(1, 9), b.and_imm(1, IN_SESSION | IN_BOX), ("jne_imm", 1, 0, "unvouched"),
+            *b._exe_in(off, 6, m["coreok"], "script"), b.ldx_w(1, 0, 0), b.and_imm(1, VOUCHED), ("jne_imm", 1, 0, "told"),
+            "script", b.mov_reg(7, 6), *_registered(off, m, SCRIPT, "told", "unvouched"), "unvouched"]
+
+
+def _transaction(off: dict, m: dict) -> list:
+    """r6 = esa misma tarea: a `told`, con IN_TX, si ella o uno de sus padres es un gestor de paquetes registrado."""
+    if not _has(off, ("real_parent", "tgid", "group_leader", "start")):
+        return []
+    out = [b.mov_reg(7, 6)]
+    for level in range(CLIMB + 1):
+        out += [*(_follow(7, off["real_parent"], "alone") if level else []), *_registered(off, m, MANAGER, "with_tx", "alone")]
+    return [*out, ("ja", "alone"), "with_tx", b.mov_imm(1, IN_TX), b.or_reg(9, 1), ("ja", "told"), "alone"]
+
+
 def _only(codes, of, then: list, end: str) -> list:
     """Las instrucciones de `then` si r8 es uno de los códigos de `of` (de los de `codes`, que son los que puede ser)."""
     some = [c for c in codes if c in of]
@@ -217,18 +259,20 @@ def _init(off: dict, codes) -> list:
             *_only(codes, (SWAP,), [*first, *swap], "swapper")]
 
 
-def _whose(off: dict) -> list:
-    """Hay una ventana de módulos: a `allow` si es de la sesión de quien lo pide o no es de ninguna; r6 = la tarea."""
+def _whose(off: dict, yes: str) -> list:
+    """Hay una ventana de módulos: a `yes` si es de la sesión de quien lo pide o no es de ninguna; r6 = la tarea."""
     if not _has(off, ("loginuid", "sessionid")):
-        return [("ja", "allow")]
-    return [b.ldx_w(1, 6, off["loginuid"]), b.mov_reg(2, 1), b.add_imm(2, 1), b.lsh_imm(2, 32), ("jeq_imm", 2, 0, "allow"),
+        return [("ja", yes)]
+    return [b.ldx_w(1, 6, off["loginuid"]), b.mov_reg(2, 1), b.add_imm(2, 1), b.lsh_imm(2, 32), ("jeq_imm", 2, 0, yes),
             b.ldx_w(2, 6, off["sessionid"]), b.lsh_imm(2, 32), b.or_reg(2, 1),
-            b.ldx_dw(1, 10, AT_WHOSE), ("jeq_reg", 1, 2, "allow")]
+            b.ldx_dw(1, 10, AT_WHOSE), ("jeq_reg", 1, 2, yes)]
 
 
 def _which(off: dict) -> list:
     """r8 |= desde INO_SHIFT, el número de inodo del ejecutable de r6, la tarea; o, con IN_BOX, el de su cgroup."""
     from arx.modules import kshield
+    if off.get("f_inode") is None or off.get("i_ino") is None:
+        return []
     put, end = [b.lsh_imm(1, INO_SHIFT), b.or_reg(8, 1)], "which"
     return [b.mov_reg(1, 8), b.and_imm(1, IN_BOX), ("jne_imm", 1, 0, "its_box"),
             *([] if not _has(off, ("mm", "exe_file")) else [
@@ -239,9 +283,9 @@ def _which(off: dict) -> list:
 
 def _judge(off: dict, m: dict, codes) -> list:
     """r8 = el código de lo que se pide, uno de `codes`: pasa o se niega según `core`, quién lo pide y las ventanas. r9 = qué se
-    hace con él; r7 = hasta cuándo dura la ventana de toda la autoprotección. Con DISK, lo apuntado dice también quién fue."""
-    boxed, detail = _has(off, WHERE) and any(c in BOXED for c in codes), DISK in codes
-    mark = lambda bit: [b.mov_imm(1, bit), b.or_reg(9, 1)] if detail else []  # noqa: E731
+    hace con él; r7 = hasta cuándo dura la ventana de toda la autoprotección. Lo apuntado dice también quién fue."""
+    boxed = _has(off, WHERE)
+    mark = lambda bit: [b.mov_imm(1, bit), b.or_reg(9, 1)]  # noqa: E731
     # «sin sesión» es 0xFFFFFFFF: (x + 1) mod 2^32 == 0
     session = [] if off.get("loginuid") is None else [
         b.ldx_w(1, 6, off["loginuid"]), b.add_imm(1, 1), b.lsh_imm(1, 32), b.rsh_imm(1, 32), ("jeq_imm", 1, 0, "other"),
@@ -252,10 +296,10 @@ def _judge(off: dict, m: dict, codes) -> list:
     listed = [*(["listed"] if session else []), *([] if not _has(off, ("mm", "exe_file")) else [
         *b._exe_in(off, 6, m["coreok"], "refuse"),
         b.ldx_w(1, 0, 0),
-        *([b.mov_reg(2, 9), b.and_imm(2, IN_SESSION), ("jne_imm", 2, 0, "both"),
-           b.mov_reg(2, 1), b.rsh_imm(2, SERVICE), b.or_reg(1, 2), "both"] if detail else []),
+        b.mov_reg(2, 9), b.and_imm(2, IN_SESSION | IN_BOX), ("jne_imm", 2, 0, "both"),
+        b.mov_reg(2, 1), b.rsh_imm(2, SERVICE), b.or_reg(1, 2), "both",
         b.mov_imm(2, 1), b.lsh_reg(2, 8), b.insn(0x5F, 1, 2), ("jne_imm", 1, 0, "allow")])]
-    who = [b.mov_reg(1, 9), b.and_imm(1, IN_SESSION | IN_BOX), b.or_reg(8, 1)] if detail else []
+    who = [b.mov_reg(1, 9), b.and_imm(1, IN_SESSION | IN_BOX | IN_TX), b.or_reg(8, 1)]
     return [
         b.stx_w(10, 8, -60), b.ld_map_fd(1, m["core"]), b.mov_reg(2, 10), b.add_imm(2, -60), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
@@ -265,24 +309,27 @@ def _judge(off: dict, m: dict, codes) -> list:
         *b._sec_who(off, m["who"], (b.ROLE_GATE, b.ROLE_GUARD), "allow"),       # [r10-16] = quién lo pide
         *_init(off, codes),
         b.call(b.HELPER_CURRENT_TASK_BTF), b.mov_reg(6, 0),
-        b.call(b.HELPER_KTIME), ("jgt_reg", 7, 0, "allow"),
-        b.ldx_dw(1, 10, AT_MINE), ("jgt_reg", 1, 0, "open"), ("ja", "shut"), "open", *_whose(off), "shut",
+        b.call(b.HELPER_KTIME), ("jgt_reg", 7, 0, "window"),
+        b.ldx_dw(1, 10, AT_MINE), ("jgt_reg", 1, 0, "open"), ("ja", "shut"), "open", *_whose(off, "window"), ("ja", "shut"),
+        "window",                       # quién abre un disco con una ventana se apunta: así se queda para después
+        *([("jne_imm", 8, DISK, "allow"), *mark(LEARN)] if DISK in codes else [("ja", "allow")]),
+        "shut",
         *session,
         b.mov_reg(1, 9), b.and_imm(1, OTHERS), ("jeq_imm", 1, 0, "passes"),
-        *([*_only(codes, OBSERVES, _starting(off, "allow"), "starting"), *_only(codes, BOXED, _apart(off, "boxed"), "alone")]
-          if boxed else []),
-        *listed, ("ja", "refuse"),
-        *(["boxed", *mark(IN_BOX), b.mov_reg(1, 9), b.and_imm(1, CONTAINERS), ("jeq_imm", 1, 0, "refuse"), ("ja", "told")]
-          if boxed else []),
+        *([*_only(codes, OBSERVES, _starting(off, "allow"), "starting"), *_apart(off, "boxed")] if boxed else []),
+        *([] if session else ["listed"]), *listed, ("ja", "refuse"),
+        *(["boxed", *mark(IN_BOX), b.mov_reg(1, 9), b.and_imm(1, CONTAINERS), ("jne_imm", 1, 0, "told"),
+           *_only(codes, BOXED, [("ja", "refuse")], "own_rule"), ("ja", "listed")] if boxed else []),
         "passes",
         b.mov_reg(1, 9), b.and_imm(1, TELL), ("jeq_imm", 1, 0, "allow"),
         "told",
         *who, b.mov_imm(1, 1), b.lsh_imm(1, 32), b.or_reg(8, 1), b.mov_imm(9, 0), ("ja", "note"),
         "refuse",
-        *([b.mov_reg(1, 9), b.and_imm(1, LEARN), ("jne_imm", 1, 0, "told")] if detail else []),
+        b.mov_reg(1, 9), b.and_imm(1, LEARN), ("jne_imm", 1, 0, "told"),
+        *(_vouched(off, m) if boxed else []), *_transaction(off, m),
         b.mov_reg(1, 9), b.and_imm(1, QUIET), ("jne_imm", 1, 0, "eperm"), *who, b.mov_imm(9, 1),
         "note",
-        *(_which(off) if detail else []),
+        *_which(off),
         b.mov_imm(7, CORE_MARK), *b._note_try(m["tries"], -16, label=None),
         ("jeq_imm", 9, 0, "allow"),
         "eperm", b.mov_imm(0, -b.EPERM), b.exit_(),
@@ -486,16 +533,19 @@ def _box_with(ino: int, root: str = "/sys/fs/cgroup") -> str | None:
 
 
 def known(a: dict) -> dict:
-    """De un intento, lo que añadieron asker(), CoreGuard.tells_disk() y heldfds.denied_to_init()."""
-    return {k: a[k] for k in ("box", "units", "session", "exe", "left") if a.get(k) is not None or k == "exe" and k in a}
+    """De un intento, lo que añadieron asker(), CoreGuard.tells_disk(), goes() y heldfds.denied_to_init()."""
+    return {k: a[k] for k in ("box", "units", "session", "exe", "left", "checked", "unsigned") if a.get(k) is not None or k == "exe" and k in a}
 
 
 def asker(a: dict, proc: str = "/proc") -> dict:
-    """Quién lo pidió, de lo que apuntó el programa del swap y los discos, siga corriendo o no: {"session": ¿en una sesión?,
-    "exe": su programa, "box": la imagen de su contenedor, si es de uno (o "?")}. {} si ese programa no lo apuntó."""
+    """Quién lo pidió, de lo que apuntó el programa, siga corriendo o no: {"session": ¿en una sesión?, "exe": su programa,
+    "box": la imagen de su contenedor, si es de uno (o "?"), "tx": True si cuelga de un gestor de paquetes registrado}. {} si el
+    programa no apuntó quién era."""
     from arx.modules import fusefence, rawdisk
     at, pid = int(a.get("target") or 0), a["sender"]
-    if code_of(at) not in (SWAP, DISK):
+    if at & IN_TX:
+        return {**asker({**a, "target": at & ~IN_TX}, proc), "tx": True}
+    if code_of(at) not in (SWAP, DISK) and not at & (IN_SESSION | IN_BOX) and not at >> INO_SHIFT:
         return {}
     ino, mask, out = at >> INO_SHIFT, (1 << rawdisk.INO_BITS) - 1, {"session": bool(at & IN_SESSION), "exe": None}
     if at & IN_BOX:
@@ -545,23 +595,29 @@ def can_hibernate() -> bool:
     return os.path.exists(CAN_HIBERNATE)
 
 
-_journal: dict = {"got": None, "thread": None}
+_journal: dict = {"got": None, "thread": None, "at": 0.0, "asked": 0}
+ASK_JOURNAL_S, ASK_JOURNAL = 600, 6     # si el diario no contesta, cuándo se le vuelve a preguntar, y cuántas veces
 
 
 def hibernated() -> bool | None:
-    """En el guardián: ¿ha hibernado este servidor alguna vez, según su diario? Se pregunta una vez, en su hilo; None
-    mientras no se sabe."""
+    """En el guardián: ¿ha hibernado este servidor alguna vez, según su diario? Se pregunta en su hilo, y otra vez al rato si no
+    contestó; None mientras no se sabe."""
     if not can_hibernate():
         return False
-    if _journal["got"] is None and _journal["thread"] is None:
+    t = _journal["thread"]
+    if _journal["got"] is None and (t is None or not t.is_alive() and time.monotonic() - _journal["at"] >= ASK_JOURNAL_S):
         def go() -> None:
-            _journal["got"] = _in_journal()
+            _journal["asked"] += 1
+            got = _in_journal()
+            _journal["got"] = False if got is None and _journal["asked"] >= ASK_JOURNAL else got
+        _journal["at"] = time.monotonic()
         _journal["thread"] = t = threading.Thread(target=go, name="arx-hibernated", daemon=True)
         t.start()
     return _journal["got"]
 
 
-def _in_journal() -> bool:
+def _in_journal() -> bool | None:
+    """None si el diario no contesta."""
     if runcmd.tool("journalctl") is None:
         return False
     try:
@@ -569,8 +625,8 @@ def _in_journal() -> bool:
                         *[f"--unit={u}" for u in HIBERNATE_UNITS]], timeout=120, capture_output=True, text=True)
     except (OSError, ValueError, runcmd.subprocess.SubprocessError) as e:
         vitals.swallowed("coreguard._in_journal", e)
-        return False
-    return bool((r.stdout or "").strip())
+        return None
+    return True if (r.stdout or "").strip() else None if r.returncode else False
 
 
 def wanted(cfg: dict | None) -> bool:
@@ -597,20 +653,34 @@ def clean_base(d) -> dict | None:
 
 
 def _clean_readers(d: dict) -> dict:
-    """Lo de la base sobre los discos: cuántos segundos de la semana lleva, y quién los abre."""
+    """Lo de la base sobre la primera semana: cuántos segundos lleva, quién abre los discos y qué servicios hacen lo demás."""
     from arx.modules import rawdisk
-    ran, kept = d.get("week"), {k: d[k] if isinstance(d.get(k), list) else [] for k in READERS}
+    ran, kept = d.get("week"), {k: d[k] if isinstance(d.get(k), list) else [] for k in (*READERS, "services")}
     return {"week": min(max(ran, 0), rawdisk.WEEK_S) if type(ran) is int else 0,
             "readers": sorted({n for n in kept["readers"] if isinstance(n, str) and n.startswith("/")})[:MAX_LOADERS],
-            "reader_boxes": sorted({str(n)[:128] for n in kept["reader_boxes"]})[:MAX_LOADERS]}
+            "reader_boxes": sorted({str(n)[:128] for n in kept["reader_boxes"]})[:MAX_LOADERS],
+            "services": sorted({n for n in kept["services"] if isinstance(n, str) and _service(n)})[:WEEKLY["services"]]}
+
+
+def _service(item: str) -> tuple[int, str] | None:
+    """(el código, el ejecutable) de una entrada de «services»."""
+    name, _, path = item.partition(" ")
+    code = next((c for c, n in NAMES.items() if n == name), None)
+    return (code, path) if code is not None and path.startswith("/") else None
+
+
+def _grown(old, new, most: int) -> list[str]:
+    """Lo que ya había, que no se pierde, y de lo nuevo, lo que quepa."""
+    return sorted([*old, *sorted(set(new) - set(old))[:max(0, most - len(old))]])
 
 
 def rules(base: dict, strict_devmem: bool | None, memory: bool = True, code: bool = True, units: bool = True,
-          disks: int = 0) -> dict[int, int]:
+          disks: int = 0, week: bool = False) -> dict[int, int]:
     """{código: qué se hace}. `memory` y `code`: kernel.guard y modules.guard están en «enforce». Con CONFIG_STRICT_DEVMEM,
     /dev/mem no da la memoria: a un servicio lo juzga kshield. El núcleo de volcado de un servicio lo comprueba kdumpid, y lo
     que lee del núcleo uno de sus programas de red, kshield. `units`: in_own_units(); sin ellas el gate siguiente no se
-    reconocería y no podría cargar los suyos. `disks`: lo que se hace con quien abre un disco en crudo; 0 si no hay ninguno."""
+    reconocería y no podría cargar los suyos. `disks`: lo que se hace con quien abre un disco en crudo; 0 si no hay ninguno.
+    `week`: es la primera semana, y a un servicio de un paquete comprobado no se le niega nada de esto: se apunta."""
     out, observes = {}, SESSIONS | (OTHERS if units else 0) | (CONTAINERS if base["boxes"] else 0)
     if memory:
         out = {KCORE: SESSIONS | OTHERS, DEVMEM: SESSIONS | OTHERS if strict_devmem is False else SESSIONS,
@@ -620,6 +690,8 @@ def rules(base: dict, strict_devmem: bool | None, memory: bool = True, code: boo
     if code:
         out |= {MODULE: SESSIONS | TELL if base["modules"] else SESSIONS | OTHERS, KEXEC: SESSIONS | OTHERS,
                 CRASH: SESSIONS | TELL}
+    if week:
+        out = {c: f | VOUCH if f & OTHERS and c not in (HIBERNATE, DISK) else f for c, f in out.items()}
     return out
 
 
@@ -634,16 +706,20 @@ def file_ids(paths) -> dict[str, bytes]:
     return out
 
 
-def allowed(learned: dict | None, trusted=(), readers=()) -> dict[bytes, int]:
+def grants(learned: dict | None, trusted=(), readers=(), services=()) -> dict[str, int]:
     """{ejecutable: un bit por cada código que se le deja}: los de `trusted` (los de la base que cargan programas de BPF, que
-    también ponen las sondas de esos programas), los de `readers` (los que abren los discos) y los que kshield exceptúa, con lo
-    aprendido o aceptado. El swap y los discos, a lo que no es de serie, solo en un servicio."""
+    también ponen las sondas de esos programas), los de `readers` (los que abren los discos), los de `services` (lo apuntado en la
+    primera semana) y los que kshield exceptúa, con lo aprendido o aceptado. El swap y los discos, a lo que no es de serie, y lo
+    apuntado, solo en un servicio."""
     from arx.modules import kshield, procid
     observes = sum(1 << code for code in OBSERVES)
     want = {p: observes for p in trusted if procid.trusted_file(p) is not None}
     for p in readers:
         if procid.trusted_file(p) is not None:
             want[p] = want.get(p, 0) | 1 << DISK + SERVICE
+    for code, p in filter(None, map(_service, services)):
+        if procid.trusted_file(p) is not None:
+            want[p] = want.get(p, 0) | 1 << code + SERVICE
     for exempt, only in zip(kshield.exempt_sets(learned), (0, SERVICE)):
         for p, bits in exempt.items():
             got = sum(codes for bit, codes in ((kshield.X_KCORE, 1 << KCORE), (kshield.X_DEVMEM, 1 << DEVMEM),
@@ -651,15 +727,24 @@ def allowed(learned: dict | None, trusted=(), readers=()) -> dict[bytes, int]:
                                                (kshield.X_BPFREAD, observes)) if bits & bit)
             if got:
                 want[p] = want.get(p, 0) | got
+    return want
+
+
+def allowed(learned: dict | None, trusted=(), readers=(), services=()) -> dict[bytes, int]:
+    """Lo de grants(), por la clave de cada fichero en `coreok`: el que tiene varias rutas, con lo de todas."""
+    return _by_key(grants(learned, trusted, readers, services))
+
+
+def _by_key(want: dict[str, int]) -> dict[bytes, int]:
     out: dict[bytes, int] = {}
-    for p, key in list(file_ids(want).items())[:MAX_OK]:
+    for p, key in file_ids(want).items():
         out[key] = out.get(key, 0) | want[p]
     return out
 
 
 def lets(bits: int, code: int, session: bool) -> bool:
     """¿Le dejan esos bits de `coreok` hacer eso, desde una sesión o desde un servicio?"""
-    return bool(bits & (1 << code) or not session and code in (SWAP, DISK) and bits & 1 << code + SERVICE)
+    return bool(bits & (1 << code) or not session and bits & 1 << code + SERVICE)
 
 
 def signature(paths) -> tuple:
@@ -707,13 +792,24 @@ class CoreGuard:
         self.nodes: dict[int, int] = {}         # los dispositivos de swap y los discos: lo que va en `swaps`
         self.seen: tuple = (None, 0.0)          # (cómo estaban los discos cuando se miraron, cuándo)
         self.ran, self.counted = 0.0, None      # los segundos de la semana aún sin guardar, y hasta cuándo se contó
-        self.new: dict[str, set[str]] = {k: set() for k in READERS}     # quién los abrió, aún sin guardar
-        self.files: tuple[tuple, tuple] = ((), ())      # (los ejecutables que cargan programas, su firma cuando se leyeron)
+        self.new: dict[str, set[str]] = {k: set() for k in WEEKLY}      # lo apuntado en ella, aún sin guardar
+        self.files: tuple[tuple, tuple] = ((), ())      # (los ejecutables que van en `coreok`, su firma cuando se leyeron)
+        # lo de corevouch: {clave de `coreok`: sus bits} de lo comprobado, y lo que va en `corepid`. None: aún no lo ha dicho, y
+        # se queda lo que lleven los mapas (el gate acaba de volver)
+        self.vouched: dict[bytes, int] | None = None
+        self.pids: dict[bytes, bytes] | None = None
+        self.cut = 0                            # cuántos ejecutables no cupieron en `coreok`
+        self.lock = threading.RLock()           # los mapas los escriben dos hilos del gate
 
     def due(self, now: float, window: bool) -> bool:
         return self.at is None or window != self.window or now - self.at >= LOOK_S or \
             self.told is not None and self.base is not None and self.base["hibernate"] is None or \
-            self._want is not None and self._want["swaps"] != self._nodes() or signature(self.files[0]) != self.files[1]
+            self._want is not None and self._want["swaps"] != self._nodes()
+
+    def stale(self) -> bool:
+        """¿Es ya otro alguno de los ejecutables que van en `coreok`? Lo dice en la vuelta siguiente a la actualización de su
+        paquete, y basta con prepare()."""
+        return signature(self.files[0]) != self.files[1]
 
     def look(self, had: dict | None, now: float, window: bool, trusted: bool, wish: bool = False,
              skip=()) -> tuple[dict | None, dict]:
@@ -729,12 +825,13 @@ class CoreGuard:
             return (self.base, {k: self.base[k] for k in (*LISTS, "hibernate") if self.base[k]}) if trusted else (None, {})
         was, added = had if had is not None else self.base, {}
         if learning:
-            added = {k: new for k, used in self._in_use(skip).items() if (new := [n for n in used if n not in was[k]])}
+            grown = {k: _grown(was[k], used, LISTS[k]) for k, used in self._in_use(skip).items()}
+            added = {k: new for k, now_in in grown.items() if (new := [n for n in now_in if n not in was[k]])}
         if was["hibernate"] is None and how is not None:
             added["hibernate"] = how
         self.base = was
         if added:
-            self.base = {**was, **{k: sorted({*was[k], *added.get(k, ())})[:most] for k, most in LISTS.items()},
+            self.base = {**was, **{k: sorted([*was[k], *added.get(k, ())]) for k in LISTS},
                          "hibernate": added.get("hibernate", was["hibernate"]), "at": int(time.time())}
         return (self.base, {k: v for k, v in added.items() if v}) if had is not None else (None, {})
 
@@ -757,39 +854,63 @@ class CoreGuard:
         return {struct.pack("<I", d): struct.pack("<I", code) for d, code in self.nodes.items()}
 
     def left(self) -> int:
-        """Los segundos que le quedan a la semana en la que se apunta quién abre los discos."""
+        """Los segundos que le quedan a la semana en la que se apunta lo que hacen los servicios de este servidor."""
         from arx.modules import rawdisk
         return rawdisk.WEEK_S if self.base is None else max(0, math.ceil(rawdisk.WEEK_S - self.base["week"] - self.ran))
 
+    def opened(self) -> bool:
+        """¿Hay una ventana abierta, o la había en la vuelta anterior?"""
+        return self.window or any(until > time.monotonic_ns() - b.timens_monotonic_offset_ns() for until in self.until)
+
     def met(self, exe: str | None, box: str | None) -> bool:
-        """Un servicio que abrió un disco en esa semana: ¿es de los que se apuntan?"""
+        """Un servicio que abrió un disco en esa semana, o con una ventana: ¿es de los que se apuntan?"""
         from arx.modules import rawdisk
         kind, name = ("reader_boxes", box if box != "?" else None) if box else ("readers", exe)
-        if name is None or not self.left() or kind == "readers" and not rawdisk.usual(name):
+        if name is None or not (self.left() or self.opened()) or kind == "readers" and not rawdisk.usual(name):
             return False
         self.new[kind].add(name)
         return True
 
-    def week(self, had: dict | None, now: float, trusted: bool) -> tuple[dict | None, dict]:
-        """(la base que hay que guardar, lo que entra en ella): quién abre los discos y lo que lleva la semana, que cuenta mientras
-        el servidor corre con esa regla puesta. `had` y `trusted`: como en look()."""
+    def serves(self, code: int, exe: str | None) -> bool:
+        """Un servicio que hizo en esa semana algo de lo demás: ¿es de un paquete comprobado? Se apunta, y de un módulo, cuál es."""
         from arx.modules import rawdisk
-        if self.counted is not None and self.flags().get(DISK) and self.left():
+        if exe is None or code not in NAMES or not self.left() or not rawdisk.usual(exe):
+            return False
+        if code == MODULE:
+            self.built()
+        else:
+            self.new["services"].add(f"{NAMES[code]} {exe}")
+        return True
+
+    def built(self) -> None:
+        """Se cargó un módulo hecho aquí (un servicio de un paquete en la primera semana, o el guion de un paquete al instalarse)."""
+        self.new["modules"].update(foreign_modules())
+
+    def expected(self) -> bool:
+        """¿Son los módulos sin firma que hay ahora de los que este servidor ya usaba?"""
+        return self.base is not None and set(foreign_modules()) <= {*self.base["modules"], *self.new["modules"]}
+
+    def week(self, had: dict | None, now: float, trusted: bool) -> tuple[dict | None, dict]:
+        """(la base que hay que guardar, lo que entra en ella): lo apuntado y lo que lleva la semana, que cuenta mientras el
+        servidor corre con estas reglas puestas. `had` y `trusted`: como en look()."""
+        from arx.modules import rawdisk
+        if self.counted is not None and self.flags() and self.left():
             self.ran += now - self.counted
         self.counted = now
         if had is None or self.base is None or not trusted:
             return None, {}
-        added = {k: got for k in READERS if (got := sorted(self.new[k] - set(had[k])))}
+        grown = {k: _grown(had.get(k, ()), self.new[k], most) for k, most in WEEKLY.items()}
+        added = {k: got for k, all_ in grown.items() if (got := [n for n in all_ if n not in had.get(k, ())])}
         ran = min(rawdisk.WEEK_S, had["week"] + int(self.ran))
         if not added and (ran == had["week"] or self.ran < KEEP_WEEK_S and self.left()):
             return None, {}
-        return {**had, **{k: sorted({*had[k], *added.get(k, ())})[:most] for k, most in READERS.items()}, "week": ran}, added
+        return {**had, **grown, "week": ran}, added
 
     def kept(self, base: dict) -> None:
         """Ya está guardada la que dio week()."""
         self.base, self.ran = base, 0.0
-        for k in READERS:
-            self.new[k].clear()
+        for k in WEEKLY:                        # lo que otro hilo apuntó mientras se guardaba, en la vuelta siguiente
+            self.new[k] -= set(base.get(k) or ())
         self.at = None                          # y en los mapas, en esta misma vuelta
 
     def hibernates(self) -> bool:
@@ -802,11 +923,15 @@ class CoreGuard:
             return
         from arx.modules import kshield
         self.units = in_own_units()
-        paths = (*self.base["loaders"], *(p for p, bits in sorted((learned or {}).items()) if bits & kshield.X_BPFREAD))
+        base = self.base
+        of = (learned, base["loaders"], base["readers"], base.get("services") or ())
+        # también los que ahora no están, o que un paquete tiene a medio poner
+        named = (*base["loaders"], *base["readers"], *(p for _c, p in filter(None, map(_service, of[3]))))
+        want = grants(*of)
+        paths = tuple(dict.fromkeys((*want, *named)))
         self.files = paths, signature(paths)
-        ok = allowed(learned, self.base["loaders"], self.base["readers"])
-        asked = rules(self.base, kshield.strict_devmem(), memory, code, self.units, self._disk_rule())
-        self._want = {"coreok": {k: struct.pack("<I", v) for k, v in ok.items()}, "swaps": self._nodes(),
+        asked = rules(base, kshield.strict_devmem(), memory, code, self.units, self._disk_rule(), self.left() > 0)
+        self._want = {"coreok": _by_key(want), "swaps": self._nodes(),
                       "core": {struct.pack("<I", c): (f, uprobe_pmu() if c == PROBE else 0) for c, f in asked.items()}}
 
     def _disk_rule(self) -> int:
@@ -825,12 +950,25 @@ class CoreGuard:
     def _values(self) -> dict[str, dict[bytes, bytes]]:
         """Lo que tienen que llevar los mapas. Sin nada decidido aún (un gate que acaba de volver), lo que ya llevan, con la
         ventana de ahora."""
-        want = self._want or {"coreok": dict(self.have["coreok"]), "swaps": dict(self.have["swaps"]),
+        word = struct.Struct("<I")
+        there = {k: word.unpack(v)[0] for k, v in self.have["coreok"].items()}
+        want = self._want or {"coreok": there, "swaps": dict(self.have["swaps"]),
                               "core": {k: RULE.unpack(v)[:2] for k, v in self.have["core"].items()}}
-        return {**want, "core": {k: RULE.pack(*rule, *self.until, self.whose) for k, rule in want["core"].items()}}
+        ok = dict(want["coreok"])
+        for k, bits in ({k: v & VOUCHED for k, v in there.items() if v & VOUCHED} if self.vouched is None
+                        else self.vouched).items():
+            ok[k] = ok.get(k, 0) | bits
+        self.cut = max(0, len(ok) - MAX_OK)     # caben primero los de grants()
+        return {"coreok": {k: word.pack(v) for k, v in list(ok.items())[:MAX_OK]}, "swaps": want["swaps"],
+                "corepid": dict(self.have["corepid"] if self.pids is None else self.pids),
+                "core": {k: RULE.pack(*rule, *self.until, self.whose) for k, rule in want["core"].items()}}
 
     def apply(self, sec) -> bool:
         """Lo escribe en los mapas de ese conjunto. Los ejecutables que pasan van antes que lo que se niega."""
+        with self.lock:
+            return self._apply(sec)
+
+    def _apply(self, sec) -> bool:
         if sec is None or _without_maps(getattr(sec, "fds", None) or {}):
             self.sec = None
             return False
@@ -839,7 +977,7 @@ class CoreGuard:
                 self.have = {name: b.map_items(sec.fds[name], *b.SEC_MAP_SPECS[name][:3]) for name in MAPS}
                 self.sec = sec
             want = self._values()
-            for name in ("coreok", "swaps", "core"):
+            for name in ("corepid", "coreok", "swaps", "core"):
                 have, new = self.have[name], want[name]
                 for k in [k for k in have if k not in new]:
                     b.map_delete(sec.fds[name], k)
@@ -873,15 +1011,29 @@ class CoreGuard:
         return box is not None and self.base is not None and box in self.base["reader_boxes" if code == DISK else "boxes"]
 
     def tells_disk(self, a: dict) -> bool:
-        """¿Se dice que alguien abrió un disco? No, si es de los que se apuntan. Le pone a `a` lo que se sabe de quién fue y, en la
-        primera semana, cuánto le queda."""
+        """¿Se dice que alguien abrió un disco? No, si es de los que se apuntan, ni si pasó por una ventana. Le pone a `a` lo que se
+        sabe de quién fue y, en la primera semana, cuánto le queda."""
         a.update(asker(a))
-        if int(a["target"]) & WIDE and not a["session"] and a["sender"] != 1 and \
+        told = int(a["target"]) & WIDE
+        if told and not a["session"] and a["sender"] != 1 and \
                 (self.usual(a.get("box"), DISK) or self.met(a["exe"], a.get("box"))):
+            return False
+        if told and (self.opened() or not self.flags().get(DISK, LEARN) & LEARN):
             return False
         if self.left():
             a["left"] = self.left()
         return True
+
+    def goes(self, a: dict) -> bool:
+        """Lo demás que se dejó pasar por ser la primera semana de un servicio: ¿se queda apuntado? Lo que no (el guion de un
+        paquete: su ejecutable es el intérprete) se dice, con lo que le queda."""
+        code = code_of(int(a["target"]))
+        if a.get("session") or a.get("box") or not self.flags().get(code, 0) & VOUCH:
+            return False
+        if self.serves(code, a.get("exe")):
+            return True
+        a["left"] = self.left()
+        return False
 
     def missing(self) -> list[str]:
         """Los ganchos de este módulo que el conjunto no lleva."""
@@ -889,7 +1041,7 @@ class CoreGuard:
 
     def status(self) -> dict:
         return {"on": self.sec is not None, "rules": {NAMES[c]: f for c, f in sorted(self.flags().items()) if c in NAMES},
-                "missing": self.missing(), "base": self.base, "units": self.units, "left": self.left(),
+                "missing": self.missing(), "base": self.base, "units": self.units, "left": self.left(), "cut": self.cut,
                 "ask": can_hibernate() and laptop() and not self.hibernates()}
 
 
@@ -971,7 +1123,8 @@ def _disk_finding(e: dict, out: dict, who: dict) -> dict:
     days = -(-int(e.get("left") or 0) // 86400)
     gives = tr("a disk opened in raw gives every file in it, and what the swap keeps, to whoever reads it")
     if session:
-        how = tr("if it was you: sudo arx protect modules unlock --minutes 10, and do it again")
+        how = tr("if it was you: sudo arx protect modules unlock --minutes 10, and do it again; if it is a scheduled job, make "
+                 "it a systemd timer and accept its program with sudo arx accept <id>")
     elif box:
         how = tr("if this server needs it: sudo arx protect modules unlock --minutes 10, and start it")
     else:
@@ -1000,6 +1153,55 @@ def denied_finding(e: dict) -> dict:
     return out
 
 
+def _exempt(code: int) -> int:
+    """Con qué bit de kshield se acepta para un servicio lo de ese código; 0 si no hay ninguno."""
+    from arx.modules import kshield
+    return {KCORE: kshield.X_KCORE, DEVMEM: kshield.X_DEVMEM, SWAP: kshield.X_SWAP, DISK: kshield.X_DISK,
+            **dict.fromkeys(OBSERVES, kshield.X_BPFREAD)}.get(code, 0)
+
+
+def _first_week(e: dict, out: dict, who: dict, code: int) -> dict:
+    """El programa de un servicio, cuyo guion es de un paquete comprobado, que en la primera semana hizo algo de lo que después
+    se niega."""
+    from arx.modules import kshield
+    item = kshield._exempt_item(e, "service", _exempt(code))
+    return {**out, **item, "sev": "med", "fp_key": f"coreguard|{NAMES.get(code, code)}|week|{e.get('exe') or who['comm']}",
+            "detail": tr("{comm} (pid {pid}, uid {uid}) asked the kernel to {what} ({n} time(s))", comm=who["comm"],
+                         pid=who["pid"], uid=who["uid"], what=who["what"], n=who["n"]),
+            "why": "; ".join([
+                tr("Arx lets it through in its first week here ({n} day(s) left); after that, the kernel refuses it",
+                   n=-(-int(e["left"]) // 86400)),
+                tr("if this server needs it: sudo arx accept <id>") if item else
+                tr("if this server needs it: sudo arx protect modules unlock --minutes 10, and start it")])}
+
+
+def _refused(e: dict, code: int) -> list[str]:
+    """Qué hacer con lo negado, cuando el gate sabe algo más de quien lo pidió."""
+    if e.get("unsigned"):
+        return [tr("it was started while installing a package that no repository of this server has signed; if you trust it: "
+                   "sudo arx protect modules unlock --minutes 10, and install it again")]
+    if e.get("checked"):
+        return [tr("its program comes from a package that Arx has now checked: the next time, it goes through and Arx keeps it "
+                   "for this server")]
+    return []
+
+
+def installed_finding(e: dict) -> dict:
+    """El hallazgo de `self_host_tx`: lo que se dejó pasar a un gestor de paquetes mientras instalaba, una vez por instalación."""
+    done = [d for d in e.get("done") or () if isinstance(d, (list, tuple)) and len(d) == 3]
+    code_of_name = {n: c for c, n in NAMES.items()}
+    what = "; ".join(sorted({f"{os.path.basename(str(exe or '?'))}: {_asked(code_of_name[n])[0]}" for n, exe, _k in done
+                             if n in code_of_name})[:12])
+    manager, packages = str(e.get("manager") or "?"), [str(p) for p in e.get("packages") or ()]
+    return {"kind": "kernel_code_load", "sev": "info", "target": {"pid": e.get("pid"), "comm": manager},
+            "fp_key": f"coreguard|installed|{manager}|{','.join(packages[:8])}",
+            "detail": tr("{manager}, installing {packages}, asked the kernel for this: {what}", manager=manager, what=what,
+                         packages=", ".join(packages[:8]) + (f" +{len(packages) - 8}" if len(packages) > 8 else "")
+                         if packages else tr("packages of this server's repositories")),
+            "why": tr("Arx checked those packages against the signature of their repository, so what they did while being "
+                      "installed was let through; each step is in the log")}
+
+
 def _finding(e: dict) -> dict:
     from arx.modules import kshield
     at = int(e.get("target") or 0)
@@ -1009,6 +1211,11 @@ def _finding(e: dict) -> dict:
            "what": what, "n": e.get("n")}
     out = {"target": {"pid": e.get("sender"), "exe": exe, "comm": e.get("comm"), "uid": e.get("uid")},
            "fp_key": f"coreguard|{NAMES.get(code, code)}|{exe}"}
+    if at & WIDE and code != DISK and e.get("left") and not e.get("box") and not e.get("session"):
+        return _first_week(e, {**out, "kind": KINDS.get(code, "memory_access")}, who, code)
+    if not at & WIDE and (known_why := _refused(e, code)):
+        got = _finding({k: v for k, v in e.items() if k not in ("unsigned", "checked")})
+        return {**{k: v for k, v in got.items() if k not in ("set", "item")}, "why": "; ".join(known_why)}
     if code in OBSERVES:
         return _observes_finding(e, {**out, "kind": KINDS.get(code, "memory_access")}, who, NAMES[code])
     if code == DISK:
@@ -1043,6 +1250,9 @@ def _uses(base: dict) -> list[str]:
         out.append(tr("whole disks opened in raw, by {names}",
                       names=", ".join([os.path.basename(p) for p in (base.get("readers") or ())[:8]]
                                       + [tr("the container {name}", name=n) for n in (base.get("reader_boxes") or ())[:8]])))
+    if (does := [s for s in map(_service, base.get("services") or ()) if s]):
+        out.append(tr("what these services of its packages do: {names}", names=", ".join(
+            f"{os.path.basename(p)} ({_asked(c)[0]})" for c, p in does[:8])))
     if base.get("hibernate"):
         out.append(tr("hibernation"))
     return out
@@ -1056,7 +1266,7 @@ def learned_finding(e: dict) -> dict:
             "detail": tr("Arx lets this server keep using: {names}", names=names),
             "why": tr("it was in use while an Arx account had the window open") if e.get("later")
             else tr("it did it in the first week of self-protection; to see what Arx keeps: sudo arx protect status")
-            if set(added) & set(READERS) else tr("it was already in use when self-protection was turned on"),
+            if e.get("week", set(added) & {*READERS, "services"}) else tr("it was already in use when self-protection was turned on"),
             "fp_key": f"self_tamper|host_core|{names}"}
 
 
@@ -1080,9 +1290,16 @@ def status_lines(st: dict | None) -> list[str]:
     out = [tr("  kernel memory  reading it or the swap, kexec, modules without a valid signature, probes and BPF programs that "
               "can read it wait for a window, also while the gate restarts")] if got.get("on") and got.get("rules") else []
     disks = (got.get("rules") or {}).get(NAMES[DISK]) if got.get("on") else None
+    left = -(-int(got.get("left") or 0) // 86400)
+    if left and any(int(f) & VOUCH for f in (got.get("rules") or {}).values()) and got.get("on"):
+        out.append(tr("  first week     Arx is learning what the services of its packages do with the kernel ({n} day(s) left)",
+                      n=left))
+    if got.get("cut"):
+        out.append(tr("  first week     {n} program(s) of its packages did not fit in the kernel's table; the first time one of "
+                      "them asks, it is refused and Arx puts it in", n=got["cut"]))
     if disks:
         out.append(tr("  whole disks    Arx is learning which services open them in raw ({n} day(s) left); after that it waits for "
-                      "a window", n=-(-int(got.get("left") or 0) // 86400)) if disks & LEARN else
+                      "a window", n=left) if disks & LEARN else
                    tr("  whole disks    opening the ones with Arx's files or the swap in raw waits for a window"))
     uses = _uses(got.get("base") or {})
     if uses:

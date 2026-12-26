@@ -66,7 +66,7 @@ class TheProgram(WhereItRuns):
             for rule in (RULE | LEARN, S | O | LEARN, RULE | LEARN | BOXES):
                 self.assertEqual(self.open(rule=rule, session=session), self.told())
             self.assertEqual(self.open(rule=RULE | LEARN, session=session, exe=(DISK,)), ALLOWED, "ni se dice")
-            self.assertEqual(self.open(rule=RULE | LEARN, session=session, until=NOW + 1), ALLOWED)
+            self.assertEqual(self.open(rule=RULE | LEARN, session=session, until=NOW + 1), self.told(), "con una ventana, igual")
         self.assertEqual(self.open(rule=RULE | LEARN, where={"ns": 1}), self.told())
         self.assertEqual(self.open(number=dev(8, 3), rule=RULE | LEARN), self.denied(cg.SWAP), "del swap no se aprende")
 
@@ -80,9 +80,10 @@ class TheProgram(WhereItRuns):
         self.assertEqual(self.open(number=dev(8, 3), exe=(cg.SWAP + cg.SERVICE,), session=True), self.denied(cg.SWAP))
 
     def test_arx_a_window_and_pid_1(self):
-        for k in ({"role": bpflsm.ROLE_GATE}, {"role": bpflsm.ROLE_GUARD}, {"vacant": True}, {"until": NOW + 1},
-                  {"mine": NOW + 1}, {"mine": NOW + 1, "session": True}):
+        for k in ({"role": bpflsm.ROLE_GATE}, {"role": bpflsm.ROLE_GUARD}, {"vacant": True}):
             self.assertEqual(self.open(**k), ALLOWED, k)
+        for k in ({"until": NOW + 1}, {"mine": NOW + 1}, {"mine": NOW + 1, "session": True}):
+            self.assertEqual(self.open(**k), self.told(), "se abre, y queda apuntado quién fue")
         for k in ({"pid": 1}, {"pid": 1, "call": (224, 0, 0)}, {"where": {"unit": b"arx.service", "top": b"arx.slice"}}):
             self.assertEqual(self.open(**k), self.denied(), k)
 
@@ -486,7 +487,7 @@ class TheWeek(unittest.TestCase):
             self.assertEqual((len(looked), looked[-1]), (6, ((), {7}, (8, 3), ["/dev/sdb"])))
 
     def test_the_maps_follow_them(self):
-        with mock.patch.object(cg, "allowed", lambda learned, trusted, readers: {}), mock.patch.object(cg, "uprobe_pmu", lambda: 9):
+        with mock.patch.object(cg, "grants", lambda *a: {}), mock.patch.object(cg, "uprobe_pmu", lambda: 9):
             self.c.at, self.c.nodes = 0, {SDA: DISK}
             self.c.prepare(None)
             self.assertEqual(self.c._want["swaps"], {u32(SDA): u32(DISK)})
@@ -517,13 +518,24 @@ class TheWeek(unittest.TestCase):
                 self.assertIs(got, want, (asked, target, sender))
                 self.assertEqual({k: a.get(k) for k in asked}, asked)
                 self.assertEqual("left" in a, want)
-            self.assertEqual(self.c.new, {"readers": {"/usr/sbin/nvme"}, "reader_boxes": set()})
+            self.assertEqual({k: v for k, v in self.c.new.items() if v}, {"readers": {"/usr/sbin/nvme"}})
             self.c.base["week"] = rawdisk.WEEK_S
             who = {"session": False, "exe": None, "box": "copias"}
             self.assertFalse(said(DISK | cg.WIDE)[0], "después de la semana, los de entonces")
             who = {"session": False, "exe": "/usr/sbin/nvme"}
             got, a = said(DISK)
             self.assertEqual((got, "left" in a), (True, False))
+            self.c.new["readers"].clear()
+            self.assertTrue(said(DISK | cg.WIDE)[0])
+            self.c.window = True                    # con una ventana, se apunta y no se dice; en una sesión, ni se apunta
+            self.assertFalse(said(DISK | cg.WIDE)[0])
+            self.assertEqual(self.c.new["readers"], {"/usr/sbin/nvme"})
+            who = {"session": False, "exe": None, "box": "respaldos"}
+            self.assertFalse(said(DISK | cg.WIDE)[0])
+            self.assertEqual(self.c.new["reader_boxes"], {"respaldos"})
+            who = {"session": True, "exe": "/usr/bin/dd"}
+            self.assertFalse(said(DISK | cg.WIDE)[0])
+            self.assertEqual(self.c.new["readers"], {"/usr/sbin/nvme"})
 
 
 class TheExecutables(unittest.TestCase):
@@ -547,7 +559,7 @@ class TheExecutables(unittest.TestCase):
         both, service = 1 << DISK, 1 << DISK + cg.SERVICE
         self.assertEqual(got, {"smartctl": 1 << cg.SWAP | both, "hdparm": 1 << cg.SWAP, "sgdisk": both, "dd": service, "nvme": service})
         for bits, session, want in ((both, True, True), (both, False, True), (service, False, True), (service, True, False),
-                                    (1 << cg.KCORE + cg.SERVICE, False, False), (0, False, False)):
+                                    (1 << cg.KCORE + cg.SERVICE, False, True), (1 << cg.KCORE + cg.SERVICE, True, False), (0, False, False)):
             code = cg.KCORE if bits == 1 << cg.KCORE + cg.SERVICE else DISK
             self.assertIs(cg.lets(bits, code, session), want, (bits, session))
 
@@ -599,7 +611,7 @@ class InTheKeeper(unittest.TestCase):
         k._persist_auth, k._sync_memlock, k.memlock = mock.Mock(return_value=True), mock.Mock(), lambda: True
         k.sec, k._registered = Sec(), lambda: True
         self.nodes = {SDA: DISK}
-        self.maps = {1: {}, 2: {}, 3: {}}
+        self.maps = {1: {}, 2: {}, 3: {}, 4: {}}
         for p in (mock.patch.object(cg, "foreign_modules", list), mock.patch.object(cg, "loaders", lambda skip: ([], [])),
                   mock.patch.object(selfprotect, "_main_pid", lambda unit: None),
                   mock.patch.object(bpflsm, "map_update", lambda fd, k, v: self.maps[fd].update({k: v})),

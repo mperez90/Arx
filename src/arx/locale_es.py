@@ -16668,6 +16668,30 @@ ES = {
     "the kernel stopped {comm} (pid {pid}, uid {uid}){where} when it tried to {what} ({n} time(s))":
         "el núcleo frenó a {comm} (pid {pid}, uid {uid}){where} cuando intentó {what} ({n} vez/veces)",
     "whole disks opened in raw, by {names}": "discos enteros abiertos en crudo, por {names}",
+    "if it was you: sudo arx protect modules unlock --minutes 10, and do it again; if it is a scheduled job, make it a systemd "
+    "timer and accept its program with sudo arx accept <id>":
+        "si fuiste tú: sudo arx protect modules unlock --minutes 10, y repítelo; si es una tarea programada, hazla un "
+        "temporizador de systemd y acepta su programa con sudo arx accept <id>",
+    "it was started while installing a package that no repository of this server has signed; if you trust it: sudo arx protect "
+    "modules unlock --minutes 10, and install it again":
+        "se lanzó al instalar un paquete que no ha firmado ningún repositorio de este servidor; si te fías de él: sudo arx protect "
+        "modules unlock --minutes 10, e instálalo otra vez",
+    "its program comes from a package that Arx has now checked: the next time, it goes through and Arx keeps it for this server":
+        "su programa es de un paquete que Arx ya ha comprobado: la próxima vez pasa, y Arx lo guarda para este servidor",
+    "{manager}, installing {packages}, asked the kernel for this: {what}":
+        "{manager}, al instalar {packages}, pidió esto al núcleo: {what}",
+    "packages of this server's repositories": "paquetes de los repositorios de este servidor",
+    "Arx checked those packages against the signature of their repository, so what they did while being installed was let "
+    "through; each step is in the log":
+        "Arx comprobó esos paquetes con la firma de su repositorio, así que se dejó pasar lo que hicieron al instalarse; cada paso "
+        "está en el registro",
+    "what these services of its packages do: {names}": "lo que hacen estos servicios de sus paquetes: {names}",
+    "  first week     Arx is learning what the services of its packages do with the kernel ({n} day(s) left)":
+        "  primera semana Arx aprende lo que hacen con el núcleo los servicios de sus paquetes (quedan {n} días)",
+    "  first week     {n} program(s) of its packages did not fit in the kernel's table; the first time one of them asks, it is "
+    "refused and Arx puts it in":
+        "  primera semana {n} programas de sus paquetes no cupieron en la tabla del núcleo; la primera vez que uno lo pida se niega, "
+        "y Arx lo pone",
     "it did it in the first week of self-protection; to see what Arx keeps: sudo arx protect status":
         "lo hizo en la primera semana de la autoprotección; para ver lo que Arx guarda: sudo arx protect status",
     "  whole disks    Arx is learning which services open them in raw ({n} day(s) left); after that it waits for a window":

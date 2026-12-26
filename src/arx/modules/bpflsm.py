@@ -1785,7 +1785,8 @@ TREE_WHO_SCHEMA = 9        # los mismos árboles; sus programas miran a los regi
 # l_sigio y l_limit (procguard), l_switch y el mapa `killed`; l_core, l_kread, l_kload, l_swap, l_trace, l_probe y los
 # mapas `core`, `coreok` y `swaps` (coreguard)
 CORE_SCHEMA = 10
-SET_SCHEMA = CORE_SCHEMA
+VOUCH_SCHEMA = 11          # los mismos de coreguard, con los paquetes comprobados: el mapa `corepid`, y `coreok` más grande
+SET_SCHEMA = VOUCH_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -4039,7 +4040,8 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  # pinroot: {slot: clave de `who`} del gate (LEAD_GATE) y del relevo (LEAD_RELAY); los muertos apuntados
                  "lead": (4, 16, 2, b"arx_sec_lead"), "gone": (16, 8, MAX_GONE, b"arx_sec_gone"),
                  "killed": (4, KILLED.size, 1, b"arx_sec_killed"),
-                 "core": (4, 32, 16, b"arx_sec_core"), "coreok": (16, 4, 256, b"arx_sec_coreok"),
+                 "core": (4, 32, 16, b"arx_sec_core"), "coreok": (16, 4, 4096, b"arx_sec_coreok"),
+                 "corepid": (16, 4, 256, b"arx_sec_corepid"),
                  "swaps": (4, 4, 256, b"arx_sec_swaps"),
                  # gate-vuelve (2): las anclas de los programas (cargando, muerto, sellado), aparte de las de la parada
                  # y la purga: llenar uno no deja sin sitio al otro
@@ -4053,7 +4055,7 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
 # el tipo y los flags de los que no son HASH (las 4-tuplas de arriba se desempaquetan en muchos sitios)
 SEC_MAP_KINDS = {"roots": (BPF_MAP_TYPE_ARRAY, 0), "store": (BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC)}
 SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs", "lead", "progs",
-                   "roots", "store", "tx", "code", "core", "coreok", "swaps")
+                   "roots", "store", "tx", "code", "core", "coreok", "swaps", "corepid")
 # ni para leer a quien no esté registrado (IDS_ANY_FD): `gone` lo escribe un programa (sec_free); `left` (los árboles), el
 # programa de task_free y el gate: con un descriptor, root se daría «se fue con permiso» y abriría los árboles
 SEC_ANY_FD = ("gone", "left")
@@ -4070,14 +4072,16 @@ TREE_MAPS = ("roots", "left", "store", "tx", "allow", "code")
 # (pinroot), `lead` y `gone`. Desde TREE_SCHEMA, los de los árboles de Arx. Desde CORE_SCHEMA, KNOB_OPEN: 1 si las claves
 # las guarda sec_switch_program (l_switch); `killed`, la última señal que le llegó al gate (sec_kill_program), y los de
 # coreguard: `core` (qué se hace con cada cosa, y hasta cuándo dura cada ventana y de quién es),
-# `coreok` (los ejecutables que pasan) y `swaps` (los dispositivos de swap). `progs` (gate-vuelve) no lo usa ningún
+# `coreok` (los ejecutables que pasan) y `swaps` (los dispositivos de swap). Desde VOUCH_SCHEMA, `corepid`: los gestores de
+# paquetes con una transacción comprobada y los servicios que son un guion de un paquete comprobado. `progs` (gate-vuelve) no lo usa ningún
 # programa: el gate registrado lo crea en un conjunto que no lo tenga (SecretGuard.ensure_map)
 SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged", "lead", "gone", "killed", "core", "coreok", "swaps",
-                "progs") + TREE_MAPS
+                "corepid", "progs") + TREE_MAPS
 SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged"),   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
                 ROOT_SCHEMA: ("lead", "gone"),
                 TREE_SCHEMA: TREE_MAPS,
-                CORE_SCHEMA: ("killed", "core", "coreok", "swaps")}
+                CORE_SCHEMA: ("killed", "core", "coreok", "swaps"),
+                VOUCH_SCHEMA: ("coreok", "corepid")}
 KNOB_SYSRQ, KNOB_OPEN, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 1, 2, 3
 
 
@@ -5097,7 +5101,7 @@ class SecretGuard:
     def _new_maps(self, only: list[str] | None = None) -> None:
         """Los mapas que traen los esquemas que a este conjunto le faltan (SEC_NEW_MAPS), o los de `only`: creados ahora (lo
         que hubiera con ese nombre se sustituye), en «ids» ANTES de fijarlos (nadie los pide por id sin pasar por
-        sec_map_program), con IDS_ANY_FD los de SEC_ANY_FD. Lo que ya creó este proceso en un intento anterior no se vuelve
+        sec_map_program), con IDS_ANY_FD los de SEC_ANY_FD; `coreok`, con lo que llevaba. Lo que ya creó este proceso en un intento anterior no se vuelve
         a crear: un conjunto con poco sitio en «ids» avanza de uno en uno (pinroot). `lead` cuenta en cuanto están él y
         `gone`. Si uno falla, lo suyo sale de «ids», se suelta y lanza (se reintenta)."""
         made = self.__dict__.setdefault("_made_maps", set())
@@ -5111,6 +5115,9 @@ class SecretGuard:
             fd = sec_map_create(name)       # con su tipo y sus flags (SEC_MAP_KINDS)
             mid = None
             try:
+                if name == "coreok" and name in self.fds:       # el de antes, más pequeño: lo suyo sigue valiendo
+                    for k, v in map_items(self.fds[name], *SEC_MAP_SPECS[name][:3]).items():
+                        map_update(fd, k, v)
                 mid = map_info(fd)["id"]
                 map_update(self.fds["ids"], struct.pack("<I", mid),
                            struct.pack("<I", IDS_ANY_FD if name in SEC_ANY_FD else 1))
