@@ -50,6 +50,7 @@ class SessionOnly(unittest.TestCase):
         _isolate(self)
         from arx.modules import recon, response
         self.r, self.recon = response, recon
+        self.r._LOCKOUT.clear()
         self.calls, self.kills = [], []
         self.uids = {"root": 0, "daemon": 1, "ana": 1000, "mallory": 1001}
         self.admin_is_last = False
