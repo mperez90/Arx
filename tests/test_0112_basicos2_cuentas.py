@@ -9,9 +9,6 @@ import unittest
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
-_TMP = tempfile.TemporaryDirectory()
-os.environ["ARX_CONFIG_DIR"] = _TMP.name
-os.environ["ARX_STATE_DIR"] = _TMP.name
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx import accounts, config  # noqa: E402
@@ -19,8 +16,12 @@ from arx.modules import config_cli, gate, selfprotect, service  # noqa: E402
 from _cuentas_fake import KEY, _Accounts, _Gate  # noqa: E402
 
 
-def tearDownModule():
-    _TMP.cleanup()
+def setUpModule():
+    tmp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    env = mock.patch.dict(os.environ, ARX_CONFIG_DIR=tmp.name, ARX_STATE_DIR=tmp.name)
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 class ASettingAndItsGate(_Gate):

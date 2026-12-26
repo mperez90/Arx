@@ -280,7 +280,7 @@ jobs:
   lab:
     if: github.ref_type == 'tag' || github.ref_name == 'f1-core-mvp' || startsWith(github.ref_name, 'feat/') || startsWith(github.ref_name, 'release/')
     runs-on: ubuntu-latest
-    timeout-minutes: 45   # el apt de los contenedores del lab puede tardar minutos cuando el archivo de Ubuntu va lento
+    timeout-minutes: 80   # según el runner, de 35 a 50; y el apt de los contenedores puede tardar minutos
     env:
       ARX_PRIVATE_TESTS_KEY_SET: ${{ secrets.ARX_PRIVATE_TESTS_KEY != '' }}
       ARX_PRIVATE_DEMO: ${{ github.event_name == 'workflow_dispatch' && inputs.private_demo }}
@@ -336,10 +336,6 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -q samba smbclient python3-impacket >/dev/null
           sudo python3 lab/lim-varios/smbprobe_lab.py "$PWD"
-      # el último: instala el paquete en el propio runner, y lo quita
-      - name: Lab autoprotección en el host (arx protect on y un reinicio del gate)
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        run: sudo CI=1 bash lab/protect-host-lab.sh
       - name: Seal the private log
         id: seal
         if: always() && env.ARX_PRIVATE_LOGS != ''
@@ -351,6 +347,23 @@ jobs:
           name: private-log-lab
           path: ${{ runner.temp }}/private-log.gpg
           retention-days: 7
+
+  # Instala el paquete en el propio runner, con la autoprotección, y lo quita: en un runner suyo, para que ni herede el
+  # Arx de otro laboratorio ni se lleve por delante a los demás. El vigía apunta si el ejecutor dejó de correr.
+  lab-host:
+    if: github.ref_type == 'tag' || github.ref_name == 'f1-core-mvp' || startsWith(github.ref_name, 'feat/') || startsWith(github.ref_name, 'release/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Watch over the runner itself
+        run: sudo bash lab/host-watch.sh start /var/tmp/arxlab-watch
+      - name: Lab autoprotección en el host (arx protect on y un reinicio del gate)
+        timeout-minutes: 20
+        run: sudo CI=1 bash lab/protect-host-lab.sh
+      - name: The runner kept running
+        if: always()
+        run: sudo bash lab/host-watch.sh report /var/tmp/arxlab-watch
 
   build-package:
     if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
@@ -446,7 +459,7 @@ jobs:
     # firma (SHA256SUMS.asc, 05-A1), comprobada aquí otra vez contra el llavero publicado; una candidata, sin firma
     # (la firmó una llave desechable). install.sh va como fichero de la release, con su procedencia.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, build-package, test-el, root, kernels, lab, reproducible, chain, repos]
+    needs: [test, build-package, test-el, root, kernels, lab, lab-host, reproducible, chain, repos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -624,13 +637,14 @@ jobs:
     # 05-A3: solo con la suite RHEL, las pruebas como root, los núcleos, el lab, la reproducibilidad y el lab de la cadena en verde. El lab solo corre en
     # tags y ramas feat/release: lanzado a mano en otra rama, que se haya saltado no bloquea la comprobación (nunca en
     # un tag).
-    needs: [test, build-package, test-el, root, kernels, lab, reproducible, chain]
+    needs: [test, build-package, test-el, root, kernels, lab, lab-host, reproducible, chain]
     if: >-
       ${{ !cancelled()
       && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
       && needs.test.result == 'success' && needs.build-package.result == 'success' && needs.test-el.result == 'success' && needs.root.result == 'success'
       && needs.kernels.result == 'success' && needs.reproducible.result == 'success' && needs.chain.result == 'success'
-      && (needs.lab.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.lab.result == 'skipped')) }}
+      && (needs.lab.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.lab.result == 'skipped'))
+      && (needs.lab-host.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.lab-host.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

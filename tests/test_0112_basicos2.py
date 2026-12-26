@@ -11,9 +11,6 @@ import unittest
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
-_TMP = tempfile.TemporaryDirectory()
-os.environ["ARX_CONFIG_DIR"] = _TMP.name
-os.environ["ARX_STATE_DIR"] = _TMP.name
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
@@ -21,8 +18,12 @@ from arx.modules import (events, exeid, integrity, pkgtx, procnames, procring, p
                          safepath)
 
 
-def tearDownModule():
-    _TMP.cleanup()
+def setUpModule():
+    tmp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    env = mock.patch.dict(os.environ, ARX_CONFIG_DIR=tmp.name, ARX_STATE_DIR=tmp.name)
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 class TheBuildScripts(unittest.TestCase):
@@ -166,6 +167,22 @@ class GitKeepsItsStore(unittest.TestCase):
 
 
 class TheRunner(unittest.TestCase):
+    def test_no_module_sets_the_folders_of_arx_when_it_is_imported(self):
+        """Every module is imported before the first test runs: a folder set then would be the one of all the others."""
+        def at_import(body):
+            for n in body:
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(n, (ast.Assign, ast.AugAssign)):
+                    yield from n.targets if isinstance(n, ast.Assign) else [n.target]
+                for part in ("body", "orelse", "finalbody"):
+                    yield from at_import(getattr(n, part, []))
+        for path in sorted(glob.glob(os.path.join(ROOT, "tests", "*.py"))):
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            names = {ast.unparse(t) for t in at_import(tree.body)}
+            self.assertFalse([n for n in names if n.startswith("os.environ[") and n.endswith("_DIR']")], path)
+
     def test_what_arx_keeps_open_is_closed_with_its_module(self):
         code = ("import importlib.util, os, sys, tempfile\n"
                 "s = importlib.util.spec_from_file_location('rt', 'scripts/run_tests.py')\n"
@@ -178,7 +195,7 @@ class TheRunner(unittest.TestCase):
                 "    fsworker.call({'op': 'stat', 'path': d})\n"
                 "    had = len(gate._event_fds), len(fsworker._idle)\n"
                 "    m._count_fds(None)\n"
-                "print(had, len(gate._event_fds), len(fsworker._idle), m._FDS)\n")
+                "print(had, len(gate._event_fds), len(fsworker._idle), m._FDS_WHAT if m._FDS else {})\n")
         r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=120,
                            env={**os.environ, "ARX_FSWORKER": "1"})
         self.assertEqual(r.stdout.strip(), "(5, 1) 0 0 {}", r.stderr[-2000:])
