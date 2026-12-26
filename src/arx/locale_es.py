@@ -15355,6 +15355,8 @@ ES = {
         'contenla, o di que es legítima (con tu código: queda en el registro)',
     'account {user} ({level}) has what does not fit: {list}':
         'la cuenta {user} ({level}) tiene lo que no encaja: {list}',
+    'nothing says someone is misusing it, but it is easier to take than it should be: ask for a key or a second factor, or say it is legitimate':
+        'nada dice que alguien la use mal, pero es más fácil de tomar de lo que debería: pide una llave o un segundo factor, o di que es legítima',
     'signals like these are how a stolen or planted account shows: contain it, or say it is legitimate':
         'señales así son como se nota una cuenta robada o plantada: contenla, o di que es legítima',
     'Nothing to accept.':
