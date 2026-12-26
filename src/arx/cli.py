@@ -1534,7 +1534,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help=tr("what memory grows instead of where the CPU goes (tracemalloc, by line of code)"))
     p_vd = sub.add_parser("verify-disk", help=tr("check a server's disk from outside it (a rescue system or "
                                                  "another machine): packages, persistence and your manifest"))
-    p_vd.add_argument("device", nargs="?", help=tr("disk, partition or image (read-only, never mounted)"))
+    p_vd.add_argument("device", nargs="?", help=tr("disk, partition or image (always read-only; XFS, Btrfs and FAT are mounted read-only while they are checked)"))
     p_vd.add_argument("--manifest", metavar="FILE", help=tr("the manifest the healthy server made (arx verify-disk "
                                                             "--make-manifest)"))
     p_vd.add_argument("--make-manifest", metavar="FILE", dest="make_manifest",

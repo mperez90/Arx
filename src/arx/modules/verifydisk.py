@@ -35,7 +35,7 @@ from types import SimpleNamespace
 
 from arx import config, fswalk
 from arx.i18n import tr
-from arx.modules import bootcheck, bootscan, coldfs, ext4raw
+from arx.modules import bootcheck, bootimg, bootscan, coldfs, ext4raw
 from arx.redact import printable
 from arx.textio import textlines
 
@@ -404,8 +404,8 @@ def boot(disk: Disk, manifest: dict | None = None) -> dict:
     out: dict = {"images": 0, "files": 0, "changed": [], "own": [], "unread": []}
     try:
         got = bootscan.scan(DiskTree(disk), {"tools": bootcheck.tools(ours=False)})
-    except (rpmdb.NoAnswer, sqlite3.Error, OSError, struct.error) as e:
-        out["unread"].append({"image": "/boot", "why": str(e)})
+    except (rpmdb.NoAnswer, sqlite3.Error, *bootimg.DAMAGED) as e:
+        out["unread"].append({"image": "/boot", "why": str(e) or type(e).__name__})
         return out
     out["images"] = len(got["images"])
     for path, img in sorted(got["images"].items()):
@@ -736,7 +736,12 @@ def print_report(rep: dict) -> None:
 
 def run(device: str | None, manifest_path: str | None = None, make: str | None = None, as_json: bool = False) -> int:
     if make:
-        man = make_manifest()
+        from arx.modules import rpmdb
+        try:
+            man = make_manifest()
+        except (rpmdb.NoAnswer, sqlite3.Error, *bootimg.DAMAGED) as e:
+            print(tr("Cannot make the manifest: {e}", e=printable(str(e) or type(e).__name__)))
+            return 2
         config.write_file(make, json.dumps(man))
         print(tr("✓ manifest with {n} files written to {p} ({how}). Keep it off this server: on your computer or "
                  "the witness. Check later from a rescue system: arx verify-disk /dev/sdX --manifest {p}",

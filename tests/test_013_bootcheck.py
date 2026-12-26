@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from arx import config, notify  # noqa: E402
 from arx.modules import bootcheck, bootimg, bootscan, coldfs, guard, logchain, response, sessexec, verifydisk  # noqa: E402
 
+REC, LAST = response.record, logchain.last_record
 ELF = b"\x7fELF\x02\x01\x01" + b"\0" * 57
 
 
@@ -130,6 +131,24 @@ class Lector(unittest.TestCase):
             with self.subTest(blob[:12]), self.assertRaises(bootimg.Unreadable):
                 read(blob)
 
+    def test_a_trozos_aunque_se_comprima_mucho(self):
+        body = cpio([("etc/ceros", 0o100644, bytes(40 << 20))])
+        for name, blob in (("gzip", gzip.compress(body)), ("xz", lzma.compress(body, check=1)), ("bz2", bz2.compress(body))):
+            with self.subTest(name):
+                src = bootimg.Src(lambda _n, parts=iter([blob, b""]): next(parts))
+                sizes = [len(p) for p in bootimg._inner(src, blob[:6], {})]
+                self.assertEqual(sum(sizes), len(body))
+                self.assertLessEqual(max(sizes), bootimg.CHUNK)
+                self.assertEqual(read(blob)[0].sha256, hashlib.sha256(bytes(40 << 20)).hexdigest())
+
+    def test_una_cabecera_que_no_es_la_suya(self):
+        body = bytearray(cpio(self.FILES))
+        self.assertEqual(len(read(bytes(body))), 3)
+        for field in (b"-0000001", b" 0000001", b"0x000001", b"0000_001"):
+            body[14:22] = field
+            with self.subTest(field), self.assertRaises(bootimg.Unreadable):
+                read(bytes(body))
+
 
 class Caso(unittest.TestCase):
     """Un sistema con dpkg en una carpeta: un initrd hecho de sus ficheros, y Arx en otra."""
@@ -159,8 +178,9 @@ class Caso(unittest.TestCase):
         os.environ["ARX_STATE_DIR"] = self.tmp + "/estado"
         self.addCleanup(os.environ.pop, "ARX_STATE_DIR", None)
         os.makedirs(self.tmp + "/estado")
-        bootcheck._mem.update(path=None, st=None, file=None)
-        bootcheck._look.update(at=None, sigs=None, wall=None, retry=0.0, mounts=None, accepted=False, tries={})
+        bootcheck._mem.update(path=None, st=None, file=None, log=None)
+        bootcheck._look.update(at=None, wall=None, retry=0.0, mounts=None, accepted=False, owed=False, tries={}, disks={},
+                               walls={})
         sessexec.clear()
         self.addCleanup(sessexec.clear)
         self.windows, self.accepted, self.log = [], set(), []
@@ -170,7 +190,7 @@ class Caso(unittest.TestCase):
                 (bootcheck, "_scan", lambda skip: json.loads(json.dumps(bootscan.scan(tree, {"skip": skip})))),
                 (bootcheck, "_pkg_window", lambda a, b: any(x <= b and a <= y for x, y in self.windows)),
                 (bootcheck, "_watching", lambda at: True), (bootcheck, "_accepted_items", lambda: self.accepted),
-                (response, "record", self.log.append),
+                (response, "record", lambda e, sealed_only=False: self.log.append(e) or dict(e, seq=len(self.log))),
                 (logchain, "last_record", lambda *a, **k: self.log[-1] if self.log else None)):
             p = mock.patch.object(obj, name, new)
             p.start()
@@ -346,6 +366,208 @@ class Caso(unittest.TestCase):
         self.assertEqual(bootcheck.update(), {})      # las imágenes son las selladas: se vuelven a aprender
         self.assertEqual([f["kind"] for f in bootcheck.findings()], ["boot_seal_tampered"])
         self.assertEqual(len(self.log), 2)
+
+    # -- el sello, entre dos arranques de Arx
+
+    def real_log(self):
+        for obj, name, new in ((response, "record", REC), (logchain, "last_record", LAST)):
+            p = mock.patch.object(obj, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def restart(self):
+        """Lo que se dice del sello al volver a arrancar, sin que haya cambiado nada."""
+        bootcheck._mem.update(path=None, st=None, file=None, log=None)
+        bootcheck._look.update(at=None, wall=None, retry=0.0, mounts=None, accepted=False, owed=False, tries={}, disks={},
+                               walls={})
+        bootcheck._load()
+        return [f["kind"] for f in bootcheck.findings()]
+
+    def edited(self):
+        """Lo que se dice al arrancar con el fichero cambiado a mano, y con el fichero borrado."""
+        path = config.state_dir() / "bootcheck.json"
+        good, st = path.read_bytes(), json.loads(path.read_text())
+        st["known"]["x"] = 1
+        path.write_text(json.dumps(st))
+        out = self.restart()
+        st["root"] = bootcheck.root_of(st)
+        path.write_text(json.dumps(st))
+        out += self.restart()
+        path.unlink()
+        out += self.restart()
+        path.write_bytes(good)
+        self.assertEqual(self.restart(), [])
+        return out
+
+    ALL = ["boot_seal_tampered"] * 3
+
+    def test_el_sello_sigue_a_mano_en_un_registro_que_crece(self):
+        self.real_log()
+        self.initrd(("usr/sbin/mio", 0o100755, ELF + b"mio"))
+        log = response._incidents_path()
+        with mock.patch.multiple(bootcheck, SEAL_NEAR=1 << 16, SEAL_GROW=1 << 17, SEAL_SCAN_MAX=1 << 18, CHECK_EVERY_S=0,
+                                 SETTLE_S=0), \
+                mock.patch("arx.modules.pkgtx.open_now", lambda now=None: True), \
+                mock.patch("arx.modules.bootlock._in_container", lambda: False):
+            bootcheck.update()
+            for _ in range(6):
+                with open(log, "ab") as fh:
+                    fh.write(b'{"kind": "otra"}\n' * 9000)
+                self.assertFalse(bootcheck.due(), "una transacción abierta no deja mirar, pero el sello se repite")
+                self.assertEqual(self.restart(), [])
+            self.assertLessEqual(sum(b'"boot_sealed"' in ln for ln in log.read_bytes().split(b"\n")), 9)
+            self.assertEqual(self.edited(), self.ALL)
+
+    def test_sin_linea_sellada_el_fichero_no_se_adelanta(self):
+        from arx.modules import gatesign
+        self.real_log()
+        self.initrd()
+        bootcheck.update()
+        self.person()
+        self.initrd(("conf/arch.conf", 0o100644, b"A=b\n"))
+        root = config.read_json(bootcheck._path(), {})["root"]
+        with mock.patch.object(logchain, "append", side_effect=gatesign.Unavailable("x")):
+            bootcheck.update_safely()
+        self.assertEqual(config.read_json(bootcheck._path(), {})["root"], root)
+        self.assertGreater(bootcheck._look["retry"], time.monotonic())
+        self.assertEqual(self.restart(), [])
+        bootcheck.update_safely()
+        self.assertNotEqual(config.read_json(bootcheck._path(), {})["root"], root)
+        self.assertEqual(self.restart(), [])
+        self.assertEqual(self.edited(), self.ALL)
+
+    def test_varias_pasadas_sin_poder_escribir_el_fichero(self):
+        self.real_log()
+        self.initrd()
+        bootcheck.update()
+        self.person()
+        for text in (b"A=b\n", b"A=c\n", b"A=d\n"):
+            self.initrd(("conf/arch.conf", 0o100644, text))
+            with mock.patch.object(config, "write_json", side_effect=OSError(28, "ENOSPC")):
+                bootcheck.update_safely()
+        self.assertEqual(self.restart(), [])
+        bootcheck.update_safely()
+        self.assertEqual(self.restart(), [])
+        self.assertEqual(self.edited(), self.ALL)
+
+    def test_un_corte_en_el_primer_sello(self):
+        self.real_log()
+        self.initrd(("usr/sbin/mio", 0o100755, ELF + b"mio"))
+        with mock.patch.object(config, "write_json", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            bootcheck.update()
+        self.assertFalse(bootcheck._path().exists())
+        self.assertEqual(self.restart(), [])
+        self.assertEqual(bootcheck.update(), {})
+        self.assertEqual(self.restart(), [])
+        self.assertEqual(self.edited(), self.ALL)
+
+    def test_la_copia_de_una_imagen(self):
+        self.initrd(("usr/sbin/mio", 0o100755, ELF + b"mio"))
+        bootcheck.update()
+        old = Path(self.root + "/boot/initrd.img-6.1").read_bytes()
+        bootcheck._look["wall"] = time.time() - 60
+        self.put("boot/initrd.img-6.1-copia", old)
+        self.assertEqual(bootcheck.update(), {})
+        self.put("boot/initrd.img-6.1-otra", old[:-8] + b"\0" * 8)
+        self.assertEqual(list(bootcheck.update()), ["/boot/initrd.img-6.1-otra"], "no es una copia exacta")
+
+    def test_la_copia_de_una_imagen_con_algo_por_aceptar(self):
+        self.initrd()
+        bootcheck.update()
+        self.person()
+        self.initrd(("usr/local/bin/mio", 0o100755, b"#!/bin/sh\necho mio\n"))
+        bootcheck.update()
+        os.rename(self.root + "/boot/initrd.img-6.1", self.root + "/boot/initrd.img-6.1-antes")
+        self.initrd()
+        got = bootcheck.update()
+        self.assertEqual(list(got), ["/boot/initrd.img-6.1-antes"])
+        self.assertIn("/boot/initrd.img-6.1-antes", got["/boot/initrd.img-6.1-antes"]["detail"])
+
+    def test_una_imagen_vieja_en_el_sitio_de_otra(self):
+        self.initrd(("usr/sbin/mio", 0o100755, ELF + b"mio"))
+        bootcheck.update()
+        old = Path(self.root + "/boot/initrd.img-6.1").read_bytes()
+        self.put("boot/initrd.img-6.1-copia", old)
+        os.utime(self.root + "/boot/initrd.img-6.1-copia", (self.now - 5000,) * 2)
+        bootcheck.update()
+        images = bootcheck._load()["images"]
+        a, b = images["/boot/initrd.img-6.1-copia"], {**images["/boot/initrd.img-6.1"], "sha256": "otra"}
+        both = {"/boot/initrd.img-6.1-copia": {**a, "at": 100}, "/boot/initrd.img-6.1": {**b, "at": 200}}
+        self.assertIsNone(bootcheck._twin("/boot/initrd.img-6.1", a, both))
+        self.assertEqual(bootcheck._twin("/boot/nueva", a, both), "/boot/initrd.img-6.1-copia")
+
+    def test_una_imagen_estropeada_no_para_a_las_demas(self):
+        self.put("boot/vmlinuz-6.2", b"MZ nucleo" * 200)
+        self.initrd()
+        self.initrd(ver="6.2")
+        bootcheck.update()
+        tree = bootscan.Tree()
+        real = type(tree).open
+        for exc in (OSError(5, "EIO"), ValueError("x"), IndexError("x"), OverflowError("x"), EOFError(), lzma.LZMAError()):
+            self.initrd()
+            self.initrd(("usr/sbin/mio", 0o100755, ELF + b"mio"), ver="6.2")
+
+            def broken(t, path, exc=exc):
+                if path.endswith("initrd.img-6.1"):
+                    raise exc
+                return real(t, path)
+            with self.subTest(repr(exc)), mock.patch.object(type(tree), "open", broken):
+                got = bootscan.scan(tree, {})["images"]
+                self.assertEqual((got["/boot/initrd.img-6.1"]["sha256"], got["/boot/initrd.img-6.1"]["items"]), ("", []))
+                self.assertIn("unreadable", got["/boot/initrd.img-6.1"]["error"])
+                self.assertEqual([i["v"] for i in got["/boot/initrd.img-6.2"]["items"]], ["alien"])
+
+    def test_un_modulo_comprimido_en_el_disco_y_sin_comprimir_dentro(self):
+        mod = ELF + b"modulo" * 90
+        live = "usr/lib/modules/6.1/updates/dkms/mio.ko"
+        for ext, pack in (("", bytes), (".xz", lzma.compress), (".gz", gzip.compress), (".zst", zstd_raw)):
+            with self.subTest(ext):
+                self.put(live + ext, pack(mod))
+                self.initrd((live, 0o100644, mod))
+                self.assertEqual(self.items(), [(live, "own")])
+                (item,) = bootscan.scan(bootscan.Tree(), {})["images"]["/boot/initrd.img-6.1"]["items"]
+                self.assertEqual(item["live"][0], "/" + live + ext)
+                self.initrd((live, 0o100644, mod[:-1] + b"X"))
+                self.assertEqual(self.items(), [(live, "alien")])
+                os.unlink(f"{self.root}/{live}{ext}")
+
+    def test_lo_que_no_cupo_en_memoria_se_vuelve_a_leer(self):
+        self.initrd(("scripts/otro/ORDER", 0o100644, b'/scripts/otro/nada "$@"\n'))
+        whole = self.items()
+        with mock.patch.object(bootimg, "KEEP_TOTAL", 120):
+            self.assertEqual(self.items(), whole)
+
+    def test_lo_conocido_no_caduca_mientras_se_usa(self):
+        self.initrd(("usr/sbin/mio", 0o100755, ELF + b"mio"))
+        bootcheck.update()
+        late = time.time() + 2 * bootcheck.KNOWN_KEEP_S
+        st = bootcheck._load()
+        (used,) = st["known"]
+        kept = bootcheck._keep_known({**st["known"], "suelto": int(self.now)}, st["images"], st["images"], late)
+        self.assertIn(used, kept)
+        self.assertNotIn("suelto", kept)
+        gone = bootcheck._keep_known(kept, st["images"], {}, late)
+        self.assertEqual(gone[used], int(late), "el plazo empieza cuando deja de usarse")
+        self.assertNotIn(used, bootcheck._keep_known(gone, {}, {}, late + 2 * bootcheck.KNOWN_KEEP_S))
+
+    def test_la_particion_que_se_monta_sola(self):
+        """Solo se mira recién montada, o si alguien escribió en su disco."""
+        dev, count = [None], [7]
+        seen = []
+        with mock.patch.object(bootcheck, "_automounts", lambda: {"/boot/efi": dev[0]}), \
+                mock.patch.object(bootcheck, "_written", lambda d: count[0]):
+            for now, mounted, wrote in ((0, None, 7), (15, None, 7), (30, "8:1", 7), (45, "8:1", 7), (60, "8:1", 9),
+                                        (75, "8:1", 9), (90, None, 9), (105, "8:1", 9), (6 * 3600 + 1, None, 9)):
+                dev[0], count[0] = mounted, wrote
+                seen.append(not bootcheck._current(float(now))[1])
+        self.assertEqual(seen, [True, False, True, False, True, False, False, True, True])
+
+    def test_openssl_cnf_que_se_repite_a_si_mismo(self):
+        lines = b"a0 = " + b"x" * 100 + b"\n" + b"".join(b"a%d = $a%d$a%d$a%d$a%d\n" % (n, *(n - 1,) * 4) for n in range(1, 30))
+        self.put("etc/pki/tls/openssl.cnf", lines)
+        self.initrd(("etc/pki/tls/openssl.cnf", 0o100644, b"# This configuration file was linarized and expanded from "
+                                                          b"/etc/pki/tls/openssl.cnf\na0 = x\n"))
+        self.assertEqual(self.items(), [("etc/pki/tls/openssl.cnf", "data")])
 
     def test_la_particion_efi_sin_montar_no_se_toca(self):
         self.initrd()

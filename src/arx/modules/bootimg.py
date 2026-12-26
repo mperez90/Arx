@@ -13,6 +13,7 @@ import bz2
 import hashlib
 import lzma
 import os
+import re
 import stat as stat_
 import struct
 import subprocess
@@ -20,6 +21,11 @@ import threading
 import zlib
 
 from arx import runcmd
+
+try:
+    from compression import zstd as _native   # Python 3.14
+except ImportError:
+    _native = None
 
 CHUNK = 256 * 1024
 KEEP_FILE = 512 * 1024          # un texto mayor no se guarda: se juzga por su resumen
@@ -32,6 +38,11 @@ NAME_MAX = 4096
 LZ4_BLOCK = 8 * 1024 * 1024
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 LZ4_LEGACY = b"\x02\x21\x4c\x18"
+LZMA_MEM = 100 * 1024 * 1024    # el diccionario de `xz -9` es de 64 MiB
+_NEWC = re.compile(rb"07070[12][0-9A-Fa-f]{104}")
+_ODD = (struct.error, IndexError, OverflowError, ValueError)
+# lo que sale al leer un fichero estropeado, o de un disco que falla
+DAMAGED = (OSError, EOFError, zlib.error, lzma.LZMAError, *_ODD, *((_native.ZstdError,) if _native else ()))
 
 
 class Unreadable(ValueError):
@@ -103,10 +114,10 @@ def over(data: bytes) -> Src:
 def _zlib_like(src: Src, make):
     dec = make()
     while not dec.eof:
-        data = src.some()
-        if not data:
+        data = src.some() if dec.needs_input else b""
+        if dec.needs_input and not data:
             raise Unreadable(f"a compressed part is cut short (byte {src.pos})")
-        yield dec.decompress(data)
+        yield dec.decompress(data, CHUNK)
     src.back(dec.unused_data)
 
 
@@ -187,13 +198,9 @@ def _through(tool: str, chunks):
 
 def _zstd(src: Src, tools: dict):
     chunks = _zstd_range(src)
-    try:
-        from compression import zstd as native   # Python 3.14
-    except ImportError:
-        native = None
-    if native is not None:
-        dec = native.ZstdDecompressor(options={native.DecompressionParameter.window_log_max: 27})
-        for piece in chunks:
+    if _native is not None:
+        dec = _native.ZstdDecompressor(options={_native.DecompressionParameter.window_log_max: 27})
+        for piece in chunks:            # bloque a bloque: cada uno da 128 KiB como mucho
             yield dec.decompress(piece)
         return
     if tools.get("zstd"):
@@ -265,11 +272,11 @@ def _inner(src: Src, head: bytes, tools: dict):
     if head[:2] in (b"\x1f\x8b", b"\x1f\x9e"):
         return _zlib_like(src, lambda: _Gz())
     if head[:6] == b"\xfd7zXZ\0":
-        return _zlib_like(src, lambda: lzma.LZMADecompressor(lzma.FORMAT_XZ))
+        return _zlib_like(src, lambda: lzma.LZMADecompressor(lzma.FORMAT_XZ, LZMA_MEM))
     if head[:3] == b"BZh":
         return _zlib_like(src, bz2.BZ2Decompressor)
     if head[:3] == b"\x5d\0\0":
-        return _zlib_like(src, lambda: lzma.LZMADecompressor(lzma.FORMAT_ALONE))
+        return _zlib_like(src, lambda: lzma.LZMADecompressor(lzma.FORMAT_ALONE, LZMA_MEM))
     if head[:4] == ZSTD_MAGIC:
         return _zstd(src, tools)
     if head[:4] == LZ4_LEGACY:
@@ -279,10 +286,12 @@ def _inner(src: Src, head: bytes, tools: dict):
 
 class _Gz:
     def __init__(self):
-        self._d = zlib.decompressobj(31)
+        self._d, self.needs_input = zlib.decompressobj(31), True
 
-    def decompress(self, data: bytes) -> bytes:
-        return self._d.decompress(data)
+    def decompress(self, data: bytes, most: int) -> bytes:
+        out = self._d.decompress(self._d.unconsumed_tail + data, most)
+        self.needs_input = not self._d.unconsumed_tail and len(out) < most
+        return out
 
     eof = property(lambda self: self._d.eof)
     unused_data = property(lambda self: self._d.unused_data)
@@ -300,7 +309,9 @@ def plain(name: str, read, tools: dict):
                     return
                 yield piece
         yield from inner
-    except (zlib.error, lzma.LZMAError, OSError, EOFError) as exc:
+    except Unreadable:
+        raise
+    except DAMAGED as exc:
         raise Unreadable(f"{name}: {type(exc).__name__}") from None
 
 
@@ -320,10 +331,21 @@ class Member:
 
 
 class _Keep:
-    """Cuánto contenido queda por guardar; con `want`, solo el de esas rutas, sea lo que sea."""
+    """Cuánto contenido queda por guardar en toda la pasada; con `want`, solo el de esas rutas, sea lo que sea."""
 
-    def __init__(self):
-        self.left, self.want = KEEP_TOTAL, None
+    def __init__(self, want=None):
+        self.left, self.want = KEEP_TOTAL, want
+
+
+def packed(head: bytes) -> bool:
+    """¿Empieza como un fichero comprimido?"""
+    return head[:2] == b"\x1f\x8b" or head[:6] == b"\xfd7zXZ\0" or head[:4] == ZSTD_MAGIC
+
+
+def keeps(m) -> bool:
+    """¿Hace falta el contenido de ese fichero para juzgarlo? Los programas y lo comprimido se juzgan por su resumen."""
+    limit = KEEP_MODULES if m.path.rsplit("/", 1)[-1].startswith("modules.") else KEEP_FILE
+    return stat_.S_ISREG(m.mode) and m.size <= limit and not m.elf and not packed(m.head)
 
 
 def clean(name: str) -> str:
@@ -338,10 +360,9 @@ def _cpio(src: Src, keep: _Keep, early: bool, count: list[int]):
         head = src.exact(110)
         if head[:6] not in (b"070701", b"070702"):
             raise Unreadable(f"it stops being a cpio archive (byte {src.pos - 110})")
-        try:
-            f = [int(head[6 + 8 * i:14 + 8 * i], 16) for i in range(13)]
-        except ValueError:
-            raise Unreadable(f"a cpio header is damaged (byte {src.pos - 110})") from None
+        if not _NEWC.fullmatch(head):
+            raise Unreadable(f"a cpio header is damaged (byte {src.pos - 110})")
+        f = [int(head[6 + 8 * i:14 + 8 * i], 16) for i in range(13)]
         ino, mode, nlink, size, namesize = f[0], f[1], f[4], f[6], f[11]
         if not 0 < namesize <= NAME_MAX:
             raise Unreadable(f"a cpio name is out of range (byte {src.pos - 110})")
@@ -374,8 +395,6 @@ def _cpio(src: Src, keep: _Keep, early: bool, count: list[int]):
 def _body(src: Src, m: Member, keep: _Keep) -> None:
     md5, sha = hashlib.md5(usedforsecurity=False), hashlib.sha256()
     left, parts = m.size, None
-    base = m.path.rsplit("/", 1)[-1]
-    limit = KEEP_MODULES if base.startswith("modules.") else KEEP_FILE
     first = True
     while left > 0:
         piece = src.exact(min(left, CHUNK))
@@ -384,7 +403,7 @@ def _body(src: Src, m: Member, keep: _Keep) -> None:
             m.head, first = piece[:64], False
             if keep.want is not None:
                 parts = [] if m.path in keep.want and m.size <= 4 * KEEP_TOTAL else None
-            elif m.size <= min(limit, keep.left) and piece[:4] != b"\x7fELF":
+            elif m.size <= keep.left and keeps(m):
                 parts = []
         md5.update(piece)
         sha.update(piece)
@@ -426,7 +445,9 @@ def members(src: Src, tools: dict, depth: int = 0, keep: _Keep | None = None, co
         sub = Src(_from_iter(_counted(inner)))
         try:
             yield from members(sub, tools, depth + 1, keep, count)
-        except (zlib.error, lzma.LZMAError, OSError, EOFError) as exc:
+        except Unreadable:
+            raise
+        except DAMAGED as exc:
             raise Unreadable(f"a compressed part is damaged ({type(exc).__name__})") from None
         seen = True
 
@@ -453,6 +474,7 @@ def pe_sections(data: bytes) -> dict[str, bytes] | None:
         count, = struct.unpack_from("<H", data, pe + 6)
         opt, = struct.unpack_from("<H", data, pe + 20)
         out: dict[str, bytes] = {}
+        left = 2 * len(data)
         for i in range(min(count, 96)):
             at = pe + 24 + opt + 40 * i
             name = data[at:at + 8].rstrip(b"\0").decode("latin-1")
@@ -460,8 +482,11 @@ def pe_sections(data: bytes) -> dict[str, bytes] | None:
                 name += "'"
             vsize, _va, rsize, roff = struct.unpack_from("<IIII", data, at + 8)
             out[name] = data[roff:roff + (min(vsize, rsize) if vsize else rsize)]
+            left -= len(out[name])
+            if left < 0:                    # unas encima de otras
+                return None
         return out
-    except struct.error:
+    except _ODD:
         return None
 
 
@@ -484,7 +509,7 @@ def grub_modules(blob: bytes) -> list[tuple[str, bytes]] | None:
             out.append((GRUB_MOD.get(kind, str(kind)), blob[at + 8:at + n]))
             at += n
         return out
-    except struct.error:
+    except _ODD:
         return None
 
 
@@ -511,7 +536,7 @@ def _elf_section(data: bytes, want: bytes) -> bytes | None:
             name, off, size = sec(i)
             if data[soff + name:soff + name + len(want) + 1] == want + b"\0":
                 return data[off:off + size]
-    except struct.error:
+    except _ODD:
         pass
     return None
 
@@ -550,5 +575,5 @@ def loaded(data: bytes) -> str | None:
                 h.update(buf[off:off + fsz])
         h.update(data[0x10:0x20])
         return h.hexdigest()
-    except (struct.error, IndexError):
+    except _ODD:
         return None

@@ -3575,8 +3575,8 @@ ES = {
         'de directorios); Arx leyó los bloques de la carpeta directamente del disco',
     "check a server's disk from outside it (a rescue system or another machine): packages, persistence and your manifest":
         'comprueba el disco de un servidor desde fuera de él (un sistema de rescate u otra máquina): paquetes, persistencia y tu manifiesto',
-    'disk, partition or image (read-only, never mounted)':
-        'disco, partición o imagen (solo lectura, nunca se monta)',
+    'disk, partition or image (always read-only; XFS, Btrfs and FAT are mounted read-only while they are checked)':
+        'disco, partición o imagen (siempre en solo lectura; XFS, Btrfs y FAT se montan en solo lectura mientras se comprueban)',
     'the manifest the healthy server made (arx verify-disk --make-manifest)':
         'el manifiesto que hizo el servidor sano (arx verify-disk --make-manifest)',
     'on the healthy server: write the hashes of what a rootkit usually touches, to keep off the server':
@@ -3647,6 +3647,8 @@ ES = {
         'no hay un sistema de ficheros con /etc y /usr en {p}',
     'Cannot read {d}: {e}':
         'No se puede leer {d}: {e}',
+    'Cannot make the manifest: {e}':
+        'No se puede hacer el manifiesto: {e}',
     'Cannot read the manifest: {e}':
         'No se puede leer el manifiesto: {e}',
     'read from the disk below the file system':

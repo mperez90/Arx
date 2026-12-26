@@ -31,11 +31,14 @@ SET = "boot_content"
 CHECK_EVERY_S = 15.0        # entre mirada y mirada (solo stat)
 SETTLE_S = 10.0             # una imagen que se acaba de escribir se deja terminar
 RETRY_S = 600.0
+OWED_S = 120.0              # un sello que no se pudo escribir se intenta otra vez a los dos minutos
 SCAN_TIMEOUT_S = 1200.0
 AUTOMOUNT_EVERY_S = 6 * 3600.0
 KNOWN_MAX = 4096
 KNOWN_KEEP_S = 400 * 86400.0
 SEAL_SCAN_MAX = 64 * 1024 * 1024
+SEAL_NEAR = 16 * 1024 * 1024    # el sello se repite en el registro antes de quedar a más de SEAL_NEAR + SEAL_GROW
+SEAL_GROW = 32 * 1024 * 1024
 SHOWN = 6
 TOOLS = ("zstd", "lz4", "grub-mkimage", "grub2-mkimage")
 _BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from arx.modules import bootscan; bootscan._serve()"
@@ -44,8 +47,9 @@ _SEV = {1: "info", 2: "med", 3: "high", 4: "crit"}
 
 _lock = threading.RLock()
 _run_lock = threading.Lock()
-_mem: dict = {"path": None, "st": None, "file": None}
-_look: dict = {"at": None, "sigs": None, "wall": None, "retry": 0.0, "mounts": None, "accepted": False, "tries": {}}
+_mem: dict = {"path": None, "st": None, "file": None, "log": None}
+_look: dict = {"at": None, "wall": None, "retry": 0.0, "mounts": None, "accepted": False, "owed": False, "tries": {},
+               "disks": {}, "walls": {}}
 _STARTED = time.time()
 
 
@@ -79,10 +83,30 @@ def _sane(obj) -> dict | None:
     return obj
 
 
+def _log_at() -> tuple[int, int] | None:
+    """Dónde acaba ahora el registro: (inodo, tamaño)."""
+    from arx.modules import response
+    try:
+        st = os.stat(response._incidents_path())
+    except OSError:
+        return None
+    return st.st_ino, st.st_size
+
+
+def _far() -> bool:
+    """¿Va quedando lejos en el registro la última línea del sello? Al arrancar solo se busca en sus últimos
+    SEAL_SCAN_MAX: se repite al rotar el registro o cuando ha crecido SEAL_GROW."""
+    now, at = _log_at(), _mem.get("log")
+    if now is None or not (_mem["st"] or {}).get("root"):
+        return False
+    return at is None or at[0] != now[0] or not 0 <= now[1] - at[1] < SEAL_GROW
+
+
 def _load() -> dict:
     """El estado, o uno vacío la primera vez. El del disco vale si su raíz es la que nombra el registro (la última, o la
     anterior si un corte cayó entre los dos). Si no, `relearn` dice qué resumen tenía cada imagen al sellarla: lo que
-    sigue igual se vuelve a aprender, y lo demás se juzga sin nada conocido."""
+    sigue igual se vuelve a aprender, y lo demás se juzga sin nada conocido. Sin fichero y con un primer sello que nadie
+    confirmó, el corte fue en ese primer sello: se aprende igual, y no hay nada que avisar."""
     from arx.modules import logchain, response
     with _lock:
         if _mem["path"] == str(_path()) and _mem["st"] is not None:
@@ -96,7 +120,11 @@ def _load() -> dict:
             _mem["file"] = now
             return _mem["st"]
         disk = _sane(config.read_json(_path(), None))
-        seal = logchain.last_record(response._incidents_path(), KIND, SEAL_SCAN_MAX)
+        log, at = response._incidents_path(), _log_at()
+        seal = logchain.last_record(log, KIND, SEAL_NEAR)
+        at = (at[0], at[1] - SEAL_NEAR) if at and seal and seal.get("prev") is not None else None
+        if seal is None:
+            seal = logchain.last_record(log, KIND, SEAL_SCAN_MAX)
         if seal is None and disk is None:
             st = _empty()
         elif seal is not None and disk is not None and disk.get("root") in (seal.get("root"), seal.get("prev")) \
@@ -104,50 +132,134 @@ def _load() -> dict:
             st = disk
         else:
             images = (seal or {}).get("images")
-            st = {**_empty(), "relearn": images if isinstance(images, dict) else {},
-                  "tampered": {"at": int(time.time()), "found": (disk or {}).get("root")}}
-        _mem.update(path=str(_path()), st=st, file=_file_sig())
+            st = {**_empty(), "relearn": images if isinstance(images, dict) else {}}
+            if _path().exists() or seal is None or seal.get("prev") is not None:
+                st["tampered"] = {"at": int(time.time()), "found": (disk or {}).get("root")}
+        _mem.update(path=str(_path()), st=st, file=_file_sig(), log=at)
         return st
 
 
-def _seal(st: dict, now: float, note: str = "") -> None:
-    """Primero el registro, después el fichero: un corte entre los dos deja la raíz anterior, que el registro nombra."""
+def _say(st: dict, root: str, prev: str | None, note: str = "") -> bool:
+    """La línea del sello, al registro. False si no quedó sellada (el gate no contesta, el disco reposa): al arrancar solo
+    cuenta lo sellado, así que el fichero se queda como estaba y la pasada vuelve."""
     from arx.modules import response
-    prev = st.get("root")
-    st["root"], st["prev"], st["sealed_at"] = root_of(st), prev, int(now)
     images = {p: i["sha256"] for p, i in sorted(st["images"].items())}
-    response.record({"kind": KIND, "sev": "info", "root": st["root"], "prev": prev, "images": images, "fp_key": KIND,
-                     "detail": tr("what starts this server, sealed: {n} images", n=len(images)) + note})
+    info = response.record({"kind": KIND, "sev": "info", "root": root, "prev": prev, "images": images, "fp_key": KIND,
+                            "detail": tr("what starts this server, sealed: {n} images", n=len(images)) + note},
+                           sealed_only=True)
+    taken = not isinstance(info, dict) or "seq" in info
+    if taken or info.get("gate"):
+        try:
+            from arx import accounts
+            accounts.note_untaken("bootcheck (incidents.jsonl)", taken)
+        except Exception:  # noqa: BLE001 - sin cuentas no hay a quién decírselo
+            pass
+    return taken
+
+
+def _repeat() -> None:
+    """Otra vez la línea del último sello, con la misma raíz: que esté siempre entre lo último del registro."""
+    st = _mem["st"]
+    if _say(st, st["root"], st["root"]):
+        _mem["log"] = _log_at()
+    else:
+        _look["owed"] = True
+
+
+def _seal(st: dict, now: float, note: str = "") -> bool:
+    """Primero el registro, después el fichero: un corte entre los dos deja la raíz anterior, que el registro nombra. Si
+    uno de los dos no se deja escribir, `st` sigue con la raíz que hay en el disco, y la pasada siguiente sella."""
+    before = {k: st.pop(k) for k in ("root", "prev", "sealed_at") if k in st}
+    root, prev = root_of(st), before.get("root")
+    if prev is None and "tampered" in st:
+        prev = ""                       # no es un primer sello: había otro
+    done = _say(st, root, prev, note)
     with _lock:
-        _mem.update(path=str(_path()), st=st)
-        config.write_json(_path(), st)
-        _mem["file"] = _file_sig()
+        if done:
+            st.update(root=root, prev=prev, sealed_at=int(now))
+            try:
+                config.write_json(_path(), st)
+            except config.NotDurable:   # el fichero ya es el nuevo
+                pass
+            except OSError as err:
+                from arx.modules import vitals
+                vitals.swallowed("bootcheck.write", err)
+                done = False
+        if not done:
+            for k in ("root", "prev", "sealed_at"):
+                st.pop(k, None)
+            st.update(before)
+            _look["owed"] = True
+            _mem.update(path=str(_path()), st=st)
+            return False
+        _mem.update(path=str(_path()), st=st, file=_file_sig(), log=None if prev is None else _log_at())
+    if _far():
+        _repeat()                       # el primero se confirma: desde aquí, que falte el fichero no es un corte
+    return True
 
 
 # ---- cuándo --------------------------------------------------------------------------------------------------------------
 
-def _automounts() -> set[str]:
-    """Las carpetas de la partición EFI que systemd monta al entrar en ellas y que ahora no están montadas: mirarlas cada
-    pocos segundos las tendría siempre montadas."""
-    top: dict[str, str] = {}
+def _automounts() -> dict[str, str | None]:
+    """Las carpetas de la partición EFI que systemd monta al entrar en ellas, con el dispositivo que tienen montado ahora
+    (mayor:menor) o None. Mirarlas cada pocos segundos las tendría siempre montadas."""
+    auto: set[str] = set()
+    top: dict[str, str | None] = {}
     try:
         with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as fh:
             for line in fh.read().split("\n"):
                 left, _sep, right = line.partition(" - ")
                 f = left.split(" ")
                 if len(f) > 4 and f[4] in ("/boot", *bootscan.ESP_DIRS):
-                    top[f[4]] = right.split(" ", 1)[0]
+                    kind = right.split(" ", 1)[0]
+                    top[f[4]] = None if kind == "autofs" else f[2]
+                    if kind == "autofs":
+                        auto.add(f[4])
     except OSError:
-        return set()
-    return {d for d, kind in top.items() if kind == "autofs"}
+        return {}
+    return {d: top[d] for d in auto}
+
+
+def _written(dev: str) -> int | None:
+    """Los sectores escritos en ese dispositivo desde que arrancó el servidor."""
+    try:
+        with open(f"/sys/dev/block/{dev}/stat", encoding="ascii") as fh:
+            return int(fh.read().split()[6])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def _current(now_m: float) -> tuple[dict, set[str]]:
-    """Lo que hay ahora, y las carpetas que esta vez no se miran."""
-    away = _automounts()
-    if away and (_look["mounts"] is None or now_m - _look["mounts"] >= AUTOMOUNT_EVERY_S):
-        _look["mounts"], away = now_m, set()
+    """Lo que hay ahora, y las carpetas que esta vez no se miran: las de automontaje solo se miran recién montadas, si
+    alguien escribió en su disco, y todas cada AUTOMOUNT_EVERY_S. Así vence su plazo y systemd las desmonta."""
+    auto, away, disks = _automounts(), set(), _look["disks"]
+    every = _look["mounts"] is None or now_m - _look["mounts"] >= AUTOMOUNT_EVERY_S
+    if auto and every:
+        _look["mounts"] = now_m
+    for d in set(disks) - {d for d, dev in auto.items() if dev}:
+        del disks[d]
+    for d, dev in auto.items():
+        seen = (dev, _written(dev)) if dev else None
+        if not every and (seen is None or seen[1] is not None and disks.get(d) == seen):
+            away.add(d)
+        elif seen:
+            disks[d] = seen
     return bootscan.boot_set(bootscan.Tree(), tuple(away)), away
+
+
+def _seen_all(now: float, away) -> None:
+    """Hasta aquí, todo mirado salvo `away`, que se quedó en su última vez."""
+    for d in ("/boot", *bootscan.ESP_DIRS):
+        if d not in away:
+            _look["walls"].pop(d, None)
+        elif _look["wall"]:
+            _look["walls"].setdefault(d, _look["wall"])
+    _look["wall"] = now
+
+
+def _since(path: str) -> float | None:
+    """Cuándo se miró esa imagen por última vez."""
+    return min((t for d, t in _look["walls"].items() if path.startswith(d + "/")), default=_look["wall"])
 
 
 def _under(path: str, folders) -> bool:
@@ -161,19 +273,26 @@ def due() -> bool:
     if _look["at"] is not None and now_m - _look["at"] < CHECK_EVERY_S:
         return False
     _look["at"] = now_m
+    from arx.modules import bootlock
+    if bootlock._in_container():
+        return False
+    if not _run_lock.acquire(blocking=False):
+        return False                    # hay una pasada en marcha
+    try:
+        st = _load()
+        if _far() and not _look["owed"]:    # aunque haya una transacción abierta o un reintento pendiente
+            _repeat()
+    finally:
+        _run_lock.release()
     if now_m < _look["retry"]:
         return False
-    from arx.modules import bootlock
-    if _run_lock.locked() or bootlock._in_container():
-        return False
-    st = _load()
     what, away = _current(now_m)
     if not what and not st["images"]:
         return False
     sigs = {p: w["sig"] for p, w in what.items()}
     same = sigs == {p: i["sig"] for p, i in st["images"].items() if not _under(p, away)}
-    if same and not _look["accepted"] and "relearn" not in st:
-        _look["wall"] = now
+    if same and not _look["accepted"] and not _look["owed"] and "relearn" not in st:
+        _seen_all(now, away)
         return False
     changed = [w["at"] for p, w in what.items() if (st["images"].get(p) or {}).get("sig") != w["sig"]]
     if any(0 <= now - at < SETTLE_S for at in changed):
@@ -239,6 +358,8 @@ def _distrusted(img: dict) -> list[dict]:
     """De los paquetes que explican la imagen, los que Arx no da por buenos: lo suyo cuenta como de nadie."""
     if not img["pkgs"]:
         return []
+    if "distrusted" in img:
+        return img["distrusted"]
     from arx.modules import pkgdb, pkgseal, rpmtrust
     rpm = pkgdb.backend() == "rpm"
     out = []
@@ -250,7 +371,33 @@ def _distrusted(img: dict) -> list[dict]:
         if not ok:
             out.append({"p": seen["p"][0], "id": bootscan.ident(f"<{pkg}>", seen["id"]), "v": "own", "pkg": pkg,
                         "sha": "", "n": 0})
+    img["distrusted"] = out
     return out
+
+
+def _ids(img: dict) -> list[str]:
+    """Todo lo que se puede conocer de esa imagen: mientras siga en uso, no caduca."""
+    return sorted({*(i["id"] for i in [*img["items"], *_distrusted(img)]), _links_id(img),
+                   *([bootscan.ident(img["path"], img["sha256"])] if img["error"] else [])})
+
+
+def _links_id(img: dict) -> str:
+    return "links " + img["links"][:24]
+
+
+def _twin(path: str, img: dict, images: dict) -> str | None:
+    """La imagen ya sellada de la que esta es copia exacta. Una más vieja puesta en el sitio de otra más nueva no vale:
+    lo que arranca ha cambiado, y se juzga."""
+    was = images.get(path)
+    return next((p for p, i in sorted(images.items()) if p != path and (i["t"], i["sha256"]) == (img["t"], img["sha256"])
+                 and (was is None or i["at"] >= was["at"])), None)
+
+
+def _moved(o: dict, a: str, b: str) -> dict:
+    """Lo que queda por aceptar de `a`, dicho de su copia `b`."""
+    f = o["finding"]
+    return {"levels": dict(o["levels"]), "finding": {**f, "detail": f["detail"].replace(_shown(a), _shown(b), 1),
+                                                     "target": {**f["target"], "file": b}}}
 
 
 def says(item: dict) -> str:
@@ -318,7 +465,7 @@ def judge(path: str, img: dict, how: tuple[str, str] | None, watched: bool, st: 
             levels[item["id"]] = level
             fresh.append((level, item))
     if links and who is None and watched and not levels and not img["error"]:
-        ident = "links " + img["links"][:24]
+        ident = _links_id(img)
         if ident not in known:
             levels[ident] = 2
     if not levels:
@@ -400,6 +547,17 @@ def _adopt(st: dict, img: dict, now: float) -> None:
         st["known"][bootscan.ident(img["path"], img["sha256"])] = int(now)
 
 
+def _keep_known(known: dict, before: dict, images: dict, now: float) -> dict:
+    """Lo conocido que se guarda: lo que sigue dentro de alguna imagen, siempre; lo demás, lo último que se usó."""
+    used = {i for img in images.values() for i in img.get("ids", ())}
+    left = {i for p, img in before.items() if (images.get(p) or {}).get("sha256") != img["sha256"]
+            for i in img.get("ids", ())}
+    known = {k: int(now) if k in left else t for k, t in known.items()}
+    rest = sorted(((k, t) for k, t in known.items() if k not in used and now - t < KNOWN_KEEP_S),
+                  key=lambda kv: (-kv[1], kv[0]))[:KNOWN_MAX]
+    return {**{k: t for k, t in known.items() if k in used}, **dict(rest)}
+
+
 def _accepted_items() -> set[str]:
     from arx.modules import baseline
     return set((((baseline.load() or {}).get("sets") or {}).get(SET)) or {})
@@ -409,6 +567,9 @@ def update(now: float | None = None) -> dict:
     """Mira lo que cambió, lo juzga y lo sella. Devuelve {ruta: hallazgo} de lo que queda por aceptar."""
     now = time.time() if now is None else now
     old = _load()
+    _look["owed"] = False
+    if _far():
+        _repeat()
     st = json.loads(json.dumps(old))
     accepted = _accepted_items()
     _look["accepted"] = False
@@ -421,11 +582,12 @@ def update(now: float | None = None) -> dict:
     st["open"] = {p: o for p, o in st["open"].items() if not all(i in st["known"] for i in o["levels"])}
     if (st.get("tampered") or {}).get("at") and _tampered_item(st["tampered"]) in accepted:
         del st["tampered"]
+    pending = dict(st["open"])
     relearn = st.pop("relearn", None)
     first = relearn is None and not old["images"]
     started = time.time()
     res = _scan({p: i["sig"] for p, i in st["images"].items()})
-    away = _automounts()
+    away = {d for d, dev in _automounts().items() if dev is None}
     images, note = {p: i for p, i in st["images"].items() if p in res["set"] or _under(p, away)}, ""
     strange, closed, wait = 0, [], False
     for path, img in res["images"].items():
@@ -442,7 +604,14 @@ def update(now: float | None = None) -> dict:
             images[path]["sig"] += "~"            # misma marca de tiempo, así que esta firma no vale para saltársela
         img["path"] = path
         if was is not None and was["sha256"] == img["sha256"]:
+            images[path]["ids"] = was.get("ids", [])
             continue                                     # la misma: solo cambió su fecha
+        images[path]["ids"] = _ids(img)
+        if not first and relearn is None and (twin := _twin(path, img, old["images"])):
+            st["open"].pop(path, None)
+            if twin in pending:
+                st["open"][path] = _moved(pending[twin], twin, path)
+            continue
         if img["error"]:
             closed.append(path)
         if first or relearn is not None and relearn.get(path) == img["sha256"]:
@@ -451,7 +620,7 @@ def update(now: float | None = None) -> dict:
             _adopt(st, {**img, "items": [i for i in img["items"] if i["v"] != "tampered"]}, now)
             got = judge(path, {**img, "items": bad, "pkgs": {}}, ("first", ""), True, st, False) if bad else None
         else:
-            since = _look["wall"] or old.get("sealed_at") or 0
+            since = _since(path) or old.get("sealed_at") or 0
             t0, t1 = (img["at"], img["at"]) if since - 5 <= img["at"] <= now else (min(since, now), now)
             how = history(t0, t1)
             got = judge(path, img, how, _watching(t0), st, was is not None and was["links"] != img["links"])
@@ -467,8 +636,7 @@ def update(now: float | None = None) -> dict:
             st["open"][path] = got
     st["images"] = images
     st["open"] = {p: o for p, o in st["open"].items() if p in images}
-    st["known"] = dict(sorted(((k, t) for k, t in st["known"].items() if now - t < KNOWN_KEEP_S),
-                              key=lambda kv: -kv[1])[:KNOWN_MAX])
+    st["known"] = _keep_known(st["known"], old["images"], images, now)
     if strange:
         note += "; " + tr("{n} files inside are of no package and were learned", n=strange)
     if closed:
@@ -476,13 +644,9 @@ def update(now: float | None = None) -> dict:
                           paths=", ".join(map(_shown, closed[:SHOWN])))
     if root_of(st) != old.get("root") or _mem["file"] is None:
         _seal(st, now, note)
-    else:
-        config.write_json(_path(), st)
-        with _lock:
-            _mem.update(st=st, file=_file_sig())
     if wait:
         raise BootScanFailed("an image could not be read")
-    _look["wall"] = now
+    _seen_all(now, away)
     return {p: o["finding"] for p, o in st["open"].items()}
 
 
@@ -494,7 +658,7 @@ def update_safely(wake=None) -> None:
         before = {o["finding"]["fp_key"] for o in _load()["open"].values()}
         if {f["fp_key"] for f in update().values()} - before and wake is not None:
             wake("boot")
-        _look["retry"] = 0.0
+        _look["retry"] = time.monotonic() + OWED_S if _look["owed"] else 0.0
     except Exception as err:  # noqa: BLE001 - un fallo aquí no tumba al guardián: se cuenta y se vuelve a intentar
         from arx.modules import vitals
         vitals.swallowed("bootcheck.update", err)

@@ -35,6 +35,7 @@ SOURCES = ("/etc/initramfs-tools", "/etc/dropbear", "/etc/dropbear-initramfs", "
            "/usr/share/initramfs-tools", "/usr/lib/dracut/modules.d", "/usr/local/bin", "/usr/local/sbin",
            "/usr/local/lib", "/etc/systemd", "/etc/udev", "/etc/modprobe.d")
 SOURCES_MAX = 6000
+OSSL_MAX = 4 * 1024 * 1024             # lo que puede ocupar un openssl.cnf con todo lo que incluye y repite
 
 
 # ---- la raíz que se mira -----------------------------------------------------------------------------------------------
@@ -102,7 +103,7 @@ class Tree:
     def link(self, path: str) -> str | None:
         try:
             return os.readlink(self.real(path, follow=False))
-        except (OSError, ValueError):
+        except bootimg.DAMAGED:
             return None
 
     def rpmdb(self):
@@ -375,9 +376,17 @@ _OSSL_WORD = re.compile(r"""\\(.)|(["'])((?:\\.|(?!\2).)*)(?:\2|$)|\$(?:\{([^}]*
 _OSSL_ESC = {"n": "\n", "r": "\r", "t": "\t", "b": "\b"}
 
 
-def _ossl_conf(data: bytes, read, names, out: dict | None = None, section: str = "default", depth: int = 0):
-    """Un openssl.cnf como lo lee OpenSSL: {(sección, nombre): valor}, con sus `.include` y sus variables puestos."""
-    out = {} if out is None else out
+def _ossl_conf(data: bytes, read, names, out: dict | None = None, section: str = "default", depth: int = 0,
+               left: list[int] | None = None):
+    """Un openssl.cnf como lo lee OpenSSL: {(sección, nombre): valor}, con sus `.include` y sus variables puestos.
+    ValueError si crece más de OSSL_MAX."""
+    out, left = {} if out is None else out, left or [OSSL_MAX]
+
+    def spend(n: int) -> None:
+        left[0] -= n
+        if left[0] < 0:
+            raise ValueError("an openssl.cnf grows too large")
+    spend(len(data) + 1024)
 
     def plain(text: str) -> str:
         return re.sub(r"\\(.)", lambda e: _OSSL_ESC.get(e.group(1), e.group(1)), text, flags=re.S)
@@ -392,6 +401,7 @@ def _ossl_conf(data: bytes, read, names, out: dict | None = None, section: str =
                 break
             if var is not None:
                 sec, _, name = var.rpartition("::")
+                spend(len(out.get((sec or section, name)) or out.get(("default", name)) or ""))
                 done.append(out.get((sec or section, name), out.get(("default", name), "") if not sec else ""))
             elif m.group(2) is not None:
                 done.append(plain(m.group(3)))
@@ -407,7 +417,7 @@ def _ossl_conf(data: bytes, read, names, out: dict | None = None, section: str =
             inside = names(path)
             for f in [f"{path}/{n}" for n in sorted(inside) if n.endswith((".cnf", ".conf"))] if inside else [path]:
                 if depth < 8 and (more := read(f)) is not None:
-                    section = _ossl_conf(more, read, names, out, section, depth + 1)[1]
+                    section = _ossl_conf(more, read, names, out, section, depth + 1, left)[1]
         elif m := re.match(r"\[\s*([^\]]*?)\s*\]", line):
             section = m.group(1)
         elif "=" in line and not line.startswith("."):
@@ -423,8 +433,11 @@ def _ossl_flat(tree: Tree, m) -> bool | None:
     if not m.data or not (at := re.match(rb"# This configuration file was lin\w+ and expanded from (/[\w./-]+)\n", m.data)):
         return None
     live = tree.read(os.fsdecode(at.group(1)))
-    return live is not None and _ossl_conf(live, tree.read, tree.names)[0] == \
-        _ossl_conf(m.data, lambda _p: None, lambda _p: [])[0]
+    try:
+        return live is not None and _ossl_conf(live, tree.read, tree.names)[0] == \
+            _ossl_conf(m.data, lambda _p: None, lambda _p: [])[0]
+    except ValueError:
+        return False
 
 
 def generated(path: str, data: bytes | None, live) -> bool:
@@ -535,9 +548,24 @@ def _hash(tree: Tree, path: str) -> tuple[str, str, bytes] | None:
                 head = head or piece[:64]
                 md5.update(piece)
                 sha.update(piece)
-    except (OSError, ValueError):
+    except bootimg.DAMAGED:
         return None
     return md5.hexdigest(), sha.hexdigest(), head
+
+
+def _plain_sha(tree: Tree, path: str, size: int, tools: dict) -> str | None:
+    """El sha256 de ese fichero comprimido una vez descomprimido, si da `size` bytes."""
+    sha, left = hashlib.sha256(), size
+    try:
+        with tree.open(path) as fh:
+            for piece in bootimg.plain(path, lambda n: fh.read(n) or b"", tools):
+                sha.update(piece)
+                left -= len(piece)
+                if left < 0:
+                    return None
+    except bootimg.DAMAGED:
+        return None
+    return None if left else sha.hexdigest()
 
 
 class _Image:
@@ -549,7 +577,7 @@ class _Image:
         self.unified = False
 
 
-def _open_image(tree: Tree, img: _Image, tools: dict) -> None:
+def _open_image(tree: Tree, img: _Image, tools: dict, keep: bootimg._Keep) -> None:
     if img.kind == "grubdir":
         for name in tree.names(img.path):
             data = None if name.endswith(".efi") else tree.read(f"{img.path}/{name}")
@@ -558,15 +586,21 @@ def _open_image(tree: Tree, img: _Image, tools: dict) -> None:
         img.sha256 = hashlib.sha256("\n".join(f"{m.path} {m.sha256}" for m in img.members).encode("utf-8", "surrogateescape")).hexdigest()
         return
     if img.kind == "initrd":
-        sha = hashlib.sha256()
+        sha, failed = hashlib.sha256(), []
         with tree.open(img.path) as fh:
             def read(n):
-                data = fh.read(n) or b""
+                try:
+                    data = fh.read(n) or b""
+                except bootimg.DAMAGED as exc:
+                    failed.append(exc)
+                    raise
                 sha.update(data)
                 return data
-            _unpack(img, bootimg.Src(read), tools)
-            while read(1 << 20):
+            _unpack(img, bootimg.Src(read), tools, keep)
+            while not failed and read(1 << 20):
                 pass
+        if failed:                 # no es la imagen la que está mal: no se pudo leer, y su resumen no vale
+            raise failed[0]
         img.sha256 = sha.hexdigest()
         return
     if img.kind == "kernel":
@@ -607,12 +641,12 @@ def _open_image(tree: Tree, img: _Image, tools: dict) -> None:
             if name.endswith("'"):
                 img.members.append(_member(f"<uki>/{name[1:]}", secs[name], 0o100755))
         if ".initrd" in secs:
-            _unpack(img, bootimg.over(secs[".initrd"]), tools)
+            _unpack(img, bootimg.over(secs[".initrd"]), tools, keep)
 
 
-def _unpack(img: _Image, src: bootimg.Src, tools: dict) -> None:
+def _unpack(img: _Image, src: bootimg.Src, tools: dict, keep: bootimg._Keep) -> None:
     try:
-        for m in bootimg.members(src, tools):
+        for m in bootimg.members(src, tools, keep=keep):
             if stat_.S_ISREG(m.mode):
                 img.members.append(m)
             elif stat_.S_ISLNK(m.mode):
@@ -621,6 +655,37 @@ def _unpack(img: _Image, src: bootimg.Src, tools: dict) -> None:
                 img.links.append(f"{m.path} {m.mode:o}")
     except bootimg.Unreadable as exc:
         img.error = str(exc)
+    except bootimg.DAMAGED as exc:
+        img.error = f"it is damaged ({type(exc).__name__})"
+
+
+@contextlib.contextmanager
+def _stream(tree: Tree, img: _Image):
+    """El initrd de esa imagen, otra vez desde el principio."""
+    if img.unified:
+        secs = bootimg.pe_sections(tree.read(img.path, IMAGE_MAX) or b"") or {}
+        yield bootimg.over(secs.get(".initrd", b""))
+        return
+    with tree.open(img.path) as fh:
+        yield bootimg.Src(lambda n: fh.read(n) or b"")
+
+
+def _refill(tree: Tree, img: _Image, idx: Index, tools: dict) -> None:
+    """El contenido que hace falta para juzgar y no cupo al abrir las imágenes: se lee ahora, para esta sola."""
+    lack: dict[tuple[str, str], list] = {}
+    for m in img.members:
+        if m.data is None and _inside(img, m) and bootimg.keeps(m) and not _hits(idx, m):
+            lack.setdefault((m.path, m.sha256), []).append(m)
+    if not lack:
+        return
+    left = bootimg.KEEP_TOTAL
+    with _stream(tree, img) as src:
+        for path, data in _bodies(src, tools, {p for p, _s in lack}):
+            here = lack.get((path, hashlib.sha256(data).hexdigest()), ())
+            if here and len(data) <= left:
+                left -= len(data)
+                for m in here:
+                    m.data = data
 
 
 # ---- juzgar lo de dentro --------------------------------------------------------------------------------------------------
@@ -680,14 +745,7 @@ def _unpacked(tree: Tree, idx: Index, m: bootimg.Member, tools: dict) -> str | N
         got = _hash(tree, hit[0])
         if got is None or hit[1] not in got[:2]:
             return None
-        sha = hashlib.sha256()
-        try:
-            with tree.open(hit[0]) as fh:
-                for piece in bootimg.plain(hit[0], lambda n: fh.read(n) or b"", tools):
-                    sha.update(piece)
-        except (bootimg.Unreadable, OSError):
-            return None
-        return hit[2] if sha.hexdigest() == m.sha256 else None
+        return hit[2] if _plain_sha(tree, hit[0], m.size, tools) == m.sha256 else None
     return None
 
 
@@ -704,62 +762,62 @@ def _judge(tree: Tree, img: _Image, idx: Index, tools: dict, sources) -> list[di
       tampered  el paquete puso otro ahí                   alien     código que no es de nadie
       data      un dato que no es de nadie"""
     out = []
+    for m in img.members:
+        v = {"p": m.path, "sha": m.sha256, "id": ident(m.path, m.sha256), "n": m.size}
+        out.append(v)
+        try:
+            v["v"] = _verdict(tree, img, idx, m, tools, sources, v)
+        except bootimg._ODD:                     # no se sabe leer: no es de nadie
+            v["v"] = "alien" if is_code(m) else "data"
+        if m.link in ("grub", "uki") and v["v"] in ("pkg", "renamed"):
+            break                                # entero, el del paquete: lo de dentro también lo es
+    return out
+
+
+def _verdict(tree: Tree, img: _Image, idx: Index, m, tools: dict, sources, v: dict) -> str:
     built = img.what.get("m") or 0.0
 
     def live(path):
         return tree.read(path, bootimg.KEEP_MODULES)
-    for m in img.members:
-        hits = _hits(idx, m)
-        v = {"p": m.path, "sha": m.sha256, "id": ident(m.path, m.sha256), "n": m.size}
-        out.append(v)
-        if m.size == 0 and not m.data:
-            v["v"] = "gen"
-            continue
-        if hits:
-            good = next((h for h in hits if not _inside(img, m)
-                         or _same_name(m.path, h[0])), None)
-            v.update(v="pkg" if good or not is_code(m) else "renamed", pkg=(good or hits[0])[1], src=(good or hits[0])[0])
-            if m.link in ("grub", "uki"):      # entero, el del paquete: lo de dentro también lo es
-                return out
-            continue
-        if _inside(img, m) and (_early(m) or generated(m.path, m.data, live)
-                                     or m.path.endswith("/hwdb.bin") and m.head[:8] == b"KSLPHHRH"):
-            v["v"] = "gen"
-            continue
-        if _inside(img, m) and (same := _ossl_flat(tree, m)) is not None:
-            v["v"] = "gen" if same else "data"
-            continue
-        if img.kind in ("espcfg", "grubcfg"):
-            v["v"] = "gen" if _grub_cfg(tree, img.kind, m.data) else "alien"
-            continue
-        if m.path.startswith("<grub>/") and not m.path.endswith(".mod"):
-            v["v"] = "gen" if _grub_part(m) else "data"
-            continue
-        if m.link in ("grub", "uki"):          # el conjunto: se juzga por sus partes, y lo que sobra, por la receta
-            v["v"] = "whole"
-            if (owner := idx.path.get(canon(m.path)) or _by_base(idx, m)) is not None:
-                v.update(pkg=owner[2], src=owner[0], old=idx.installed(owner[2]) > built,
-                         same=canon(owner[0]) == canon(m.path))
-            continue
-        if img.kind == "grubdir" and m.path.endswith("/load.cfg"):
-            v["v"] = "gen" if _grub_cfg(tree, "espcfg", m.data) else "alien"
-            continue
-        if img.kind == "grubdir" and m.path.endswith("/core.img"):
-            v["v"] = "opaque"
-            continue
-        if (pkg := _unpacked(tree, idx, m, tools)) is not None:
-            v.update(v="pkg", pkg=pkg)
-            continue
-        owner = next((idx.path[c] for p in _owner_paths(img, m) if (c := canon(p)) in idx.path), None)
-        if owner is None and img.kind == "efi":
-            owner = _by_base(idx, m)
-        if owner is not None:
-            v["pkg"], v["src"] = owner[2], owner[0]
-        if m.elf and owner is not None and _inside(img, m):
-            v["v"], v["digest"] = "derived", owner[1]
-            continue
-        v["v"] = _whose(tree, img, idx, m, owner, built, sources, v)
-    return out
+
+    hits = _hits(idx, m)
+    if m.size == 0 and not m.data:
+        return "gen"
+    if hits:
+        good = next((h for h in hits if not _inside(img, m)
+                     or _same_name(m.path, h[0])), None)
+        v.update(pkg=(good or hits[0])[1], src=(good or hits[0])[0])
+        return "pkg" if good or not is_code(m) else "renamed"
+    if _inside(img, m) and (_early(m) or generated(m.path, m.data, live)
+                            or m.path.endswith("/hwdb.bin") and m.head[:8] == b"KSLPHHRH"):
+        return "gen"
+    if _inside(img, m) and (same := _ossl_flat(tree, m)) is not None:
+        return "gen" if same else "data"
+    if img.kind in ("espcfg", "grubcfg"):
+        return "gen" if _grub_cfg(tree, img.kind, m.data) else "alien"
+    if m.path.startswith("<grub>/") and not m.path.endswith(".mod"):
+        return "gen" if _grub_part(m) else "data"
+    if m.link in ("grub", "uki"):          # el conjunto: se juzga por sus partes, y lo que sobra, por la receta
+        if (owner := idx.path.get(canon(m.path)) or _by_base(idx, m)) is not None:
+            v.update(pkg=owner[2], src=owner[0], old=idx.installed(owner[2]) > built,
+                     same=canon(owner[0]) == canon(m.path))
+        return "whole"
+    if img.kind == "grubdir" and m.path.endswith("/load.cfg"):
+        return "gen" if _grub_cfg(tree, "espcfg", m.data) else "alien"
+    if img.kind == "grubdir" and m.path.endswith("/core.img"):
+        return "opaque"
+    if (pkg := _unpacked(tree, idx, m, tools)) is not None:
+        v["pkg"] = pkg
+        return "pkg"
+    owner = next((idx.path[c] for p in _owner_paths(img, m) if (c := canon(p)) in idx.path), None)
+    if owner is None and img.kind == "efi":
+        owner = _by_base(idx, m)
+    if owner is not None:
+        v["pkg"], v["src"] = owner[2], owner[0]
+    if m.elf and owner is not None and _inside(img, m):
+        v["digest"] = owner[1]
+        return "derived"
+    return _whose(tree, img, idx, m, owner, built, sources, tools, v)
 
 
 def _trimmed(whole: bytes | None, digest: str, part: bytes | None) -> bool:
@@ -778,21 +836,35 @@ def _by_base(idx: Index, m):
     return next((r for b, rows in idx.base.items() for r in rows if b.lower() in (base, base + ".signed")), None)
 
 
-def _whose(tree: Tree, img: _Image, idx: Index, m, owner, built: float, sources, v: dict | None = None) -> str:
-    if _inside(img, m) and (st := tree.st("/" + m.path)) is not None and st.st_size == m.size \
-            and stat_.S_ISREG(st.st_mode) and (got := _hash(tree, "/" + m.path)) is not None and got[1] == m.sha256:
-        if v is not None:
-            v["live"] = ["/" + m.path, max(st.st_mtime, st.st_ctime)]
+def _here(tree: Tree, m, tools: dict) -> list | None:
+    """[ruta, fecha] del fichero del servidor del que este es copia, tal cual o descomprimido (un módulo de DKMS)."""
+    for ext in ("", ".zst", ".xz", ".gz"):
+        path = f"/{m.path}{ext}"
+        st = tree.st(path)
+        if st is None or not stat_.S_ISREG(st.st_mode):
+            continue
+        if ext:
+            same = st.st_size <= SMALL_MAX and _plain_sha(tree, path, m.size, tools) == m.sha256
+        else:
+            same = st.st_size == m.size and (_hash(tree, path) or ("", ""))[1] == m.sha256
+        if same:
+            return [path, max(st.st_mtime, st.st_ctime)]
+    return None
+
+
+def _whose(tree: Tree, img: _Image, idx: Index, m, owner, built: float, sources, tools: dict, v: dict) -> str:
+    if _inside(img, m) and (live := _here(tree, m, tools)) is not None:
+        v["live"] = live
         return "own" if is_code(m) else "data"
     if (src := sources().by_sha.get(m.sha256)) is not None:
-        if v is not None and (st := tree.st(src)) is not None:
+        if (st := tree.st(src)) is not None:
             v["live"] = [src, max(st.st_mtime, st.st_ctime)]
         return "own" if is_code(m) else "data"
     placed = img.what.get("at") or 0.0
 
     def late(pkg: str) -> str:
         """De otra versión de su paquete: ¿se puso aquí la imagen antes de instalarse la de ahora, o después?"""
-        if v is not None and idx.installed(pkg) > placed:
+        if idx.installed(pkg) > placed:
             v["late"] = True
         return "old"
     if owner is not None:
@@ -802,8 +874,7 @@ def _whose(tree: Tree, img: _Image, idx: Index, m, owner, built: float, sources,
             return late(owner[2])
         if canon(owner[0]) in idx.conf and (st := tree.st(owner[0])) is not None and (
                 max(st.st_mtime, st.st_ctime) > built or owner[1] not in (_hash(tree, owner[0]) or ())[:2]):
-            if v is not None:
-                v.pop("pkg", None)
+            v.pop("pkg", None)
             return "own" if is_code(m) else "data"          # el administrador lo edita, y la imagen lleva otra edición
         return "tampered"
     root = _SONAME.match(os.fsencode(m.path.rsplit("/", 1)[-1]))
@@ -821,15 +892,10 @@ def _derived(tree: Tree, idx: Index, img: _Image, verdicts: list[dict], tools: d
     if not want:
         return
     mine: dict[str, str | None] = {}
-    with tree.open(img.path) as fh:
-        try:
-            src = bootimg.Src(lambda n: fh.read(n) or b"")
-            if img.unified:
-                src = bootimg.over((bootimg.pe_sections(tree.read(img.path, IMAGE_MAX) or b"") or {}).get(".initrd", b""))
-            for path, data in _bodies(src, tools, set(want)):
-                mine[path] = bootimg.loaded(data)
-        except bootimg.Unreadable:
-            pass
+    bodies = {p for p, v in want.items() if (st := tree.st(v["src"])) is not None and v["n"] <= st.st_size + 65536}
+    with _stream(tree, img) as src:
+        for path, data in _bodies(src, tools, bodies) if bodies else ():
+            mine[path] = bootimg.loaded(data)
     byname = {m.path: m for m in img.members}
     for path, v in want.items():
         digest, data = v.pop("digest"), None
@@ -839,18 +905,19 @@ def _derived(tree: Tree, idx: Index, img: _Image, verdicts: list[dict], tools: d
         if data is not None and mine.get(path) and bootimg.loaded(data) == mine[path]:
             v["v"] = "pkg"
         else:
-            v["v"] = _whose(tree, img, idx, byname[path], (v["src"], digest, v["pkg"]), img.what.get("m") or 0.0, sources, v)
+            v["v"] = _whose(tree, img, idx, byname[path], (v["src"], digest, v["pkg"]), img.what.get("m") or 0.0, sources,
+                            tools, v)
 
 
 def _bodies(src, tools: dict, want: set[str]):
-    """(ruta, contenido) de los ficheros pedidos, uno cada vez."""
-    keep = bootimg._Keep()
-    keep.want = want
-    for m in bootimg.members(src, tools, keep=keep):
-        if m.path in want and m.data is not None:
-            yield m.path, m.data
-            keep.left += len(m.data)
-            m.data = None
+    """(ruta, contenido) de los ficheros pedidos, uno cada vez, hasta donde se deje leer."""
+    try:
+        for m in bootimg.members(src, tools, keep=bootimg._Keep(want)):
+            if m.path in want and m.data is not None:
+                data, m.data = m.data, None
+                yield m.path, data
+    except bootimg.Unreadable:
+        return
 
 
 # ---- GRUB ---------------------------------------------------------------------------------------------------------------
@@ -908,7 +975,7 @@ def _remade(tree: Tree, img: _Image, tools: dict) -> bool:
     plat = {0x8664: "x86_64-efi", 0xAA64: "arm64-efi", 0x14C: "i386-efi"}.get(machine)
     names = [bootimg.elf_name(b) for k, b in parts if k == "module"]
     prefix = next((b.split(b"\0", 1)[0] for k, b in parts if k == "prefix"), None)
-    if not plat or prefix is None or None in names:
+    if not plat or prefix is None or any(n is None or n.startswith("-") for n in names):
         return False
     argv = ["-p", os.fsdecode(prefix)]
     config = next((b.rstrip(b"\0") for k, b in parts if k == "config"), None)
@@ -935,20 +1002,42 @@ def _remade(tree: Tree, img: _Image, tools: dict) -> bool:
 
 # ---- la pasada ------------------------------------------------------------------------------------------------------------
 
+def _failed(img: _Image, exc: BaseException) -> None:
+    """No se pudo leer esa imagen: las demás siguen. Sin resumen, quien la pidió vuelve a intentarlo."""
+    img.error, img.sha256 = f"unreadable ({getattr(exc, 'strerror', None) or type(exc).__name__})", ""
+
+
+def _verdicts(tree: Tree, img: _Image, idx: Index, tools: dict, sources) -> list[dict]:
+    """El veredicto de cada fichero de esa imagen, y el del conjunto."""
+    _refill(tree, img, idx, tools)
+    out = _judge(tree, img, idx, tools, sources)
+    _derived(tree, idx, img, out, tools, sources)
+    whole = next((v for v in out if v["v"] == "whole"), None)
+    if whole is not None:
+        stub = next((v for v in out if v["p"] == "<uki>/text"), None)
+        if stub is None:
+            whole["v"] = "old" if whole.get("old") else "tampered" if whole.get("same") else \
+                "gen" if _remade(tree, img, tools) else "opaque"
+        else:
+            whole["v"] = "gen"
+            stub["v"] = "gen" if _systemd_stub(tree, stub["sha"]) else "alien"
+    return out
+
+
 def scan(tree: Tree, req: dict) -> dict:
     """{"set": {ruta: {t, sig, at}}, "images": {ruta: {...}}}. `req`: {"tools": {nombre: ruta}, "skip": {ruta: sig}}.
     De cada imagen, solo lo que no es de un paquete o generado, y qué paquetes se usaron."""
     tools, skip = req.get("tools") or {}, req.get("skip") or {}
-    what = boot_set(tree)
+    what, keep = boot_set(tree), bootimg._Keep()
     images = []
     for path, w in what.items():
         if skip.get(path) == w["sig"]:
             continue
         img = _Image(path, w)
         try:
-            _open_image(tree, img, tools)
-        except OSError as exc:
-            img.error = f"unreadable ({exc.strerror or type(exc).__name__})"
+            _open_image(tree, img, tools, keep)
+        except bootimg.DAMAGED as exc:
+            _failed(img, exc)
         images.append(img)
     out = {"set": what, "images": {}}
     if not images:
@@ -971,17 +1060,13 @@ def scan(tree: Tree, req: dict) -> dict:
             cache.append(_Sources(tree, sizes))
         return cache[0]
     for img in images:
-        verdicts = _judge(tree, img, idx, tools, sources)
-        _derived(tree, idx, img, verdicts, tools, sources)
-        whole = next((v for v in verdicts if v["v"] == "whole"), None)
-        if whole is not None:
-            stub = next((v for v in verdicts if v["p"] == "<uki>/text"), None)
-            if stub is None:
-                whole["v"] = "old" if whole.get("old") else "tampered" if whole.get("same") else \
-                    "gen" if _remade(tree, img, tools) else "opaque"
-            else:
-                whole["v"] = "gen"
-                stub["v"] = "gen" if _systemd_stub(tree, stub["sha"]) else "alien"
+        try:
+            verdicts = _verdicts(tree, img, idx, tools, sources)
+        except bootimg.DAMAGED as exc:
+            _failed(img, exc)
+            verdicts = []
+        for m in img.members:
+            m.data = None
         pkgs: dict[str, dict] = {}
         for v in sorted(verdicts, key=lambda v: v["p"]):
             if v.get("pkg") and v["v"] in ("pkg", "renamed"):
