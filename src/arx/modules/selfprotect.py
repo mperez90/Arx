@@ -15387,14 +15387,10 @@ class StopPolicy:
     def _window(self, st: dict | None) -> bool:
         """¿Está abierta la ventana de una cuenta (arx protect unlock), la del gate que este proceso sigue? `st`: lo que
         ese gate acaba de contestar."""
-        if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
-            if st.get("accounts"):
-                # revisión 0.1.2 (S3): la ventana vale si la abrió el gate que el guardián ha seguido, no si coincide
-                # con lo que hay ahora en disco (root lo escribe, reinicia el gate y abre con su propia cuenta)
-                return gate_trusted(st)
-            # antes: `None in {None}` daba por buena cualquier ventana de un gate con cuentas
-            return bool(st.get("word") and st.get("word") in {w for w in self._words() if w})
-        return False
+        if not window_open(st):
+            return False
+        # antes: `None in {None}` daba por buena cualquier ventana de un gate con cuentas
+        return True if st.get("accounts") else bool(st.get("word") and st.get("word") in {w for w in self._words() if w})
 
     def package_verdict(self, background: bool = False) -> str | None:
         """0.1.2: lo que decidiría el guardián si ahora le pidiera parar el paquete de Arx que se está instalando: None
@@ -20027,6 +20023,15 @@ def gate_trusted(st: dict) -> bool:
     return st.get("started") == started or st.get("accounts") == acc
 
 
+def window_open(st: dict | None) -> bool:
+    """¿Dice el gate que hay una ventana abierta (arx protect unlock) y, si hay cuentas, es el gate que se ha seguido?"""
+    if not isinstance(st, dict) or not st.get("unlocked_until") or float(st["unlocked_until"]) <= time.time():
+        return False
+    # revisión 0.1.2 (S3): con cuentas, la ventana vale si la abrió el gate que el guardián ha seguido, no si coincide
+    # con lo que hay ahora en disco (root lo escribe, reinicia el gate y abre con su propia cuenta)
+    return gate_trusted(st) if st.get("accounts") else True
+
+
 def _unsaved_paths() -> tuple:
     """P5: dónde deja el gate la marca de que no pudo guardar sus contadores: (/run/arx, junto al estado). La de /run
     (tmpfs) sobrevive a un reinicio del gate, no depende del disco lleno y lleva desde cuándo y por qué; la de junto al
@@ -20582,9 +20587,7 @@ def _let_go(st: dict | None) -> bool:
     """¿Dice el gate que una cuenta tiene abierta una ventana o apagó la autoprotección? Entonces los drop-ins no van."""
     if not isinstance(st, dict):
         return False
-    if st.get("off_vouched") is True and gate_trusted(st):
-        return True
-    return bool(st.get("unlocked_until")) and float(st["unlocked_until"]) > time.time()
+    return window_open(st) or (st.get("off_vouched") is True and gate_trusted(st))
 
 
 def _put_back(st: dict | None) -> tuple[bool | None, dict | None]:
@@ -20616,7 +20619,7 @@ def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool |
     if not isinstance(st, dict) and wait:
         return []   # el gate vivo no contesta: puede haber una ventana abierta; el barrido siguiente
     st = st if isinstance(st, dict) else {}
-    if st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
+    if window_open(st):
         # la hora en que se vio abierta, no la de su fin: cerrada antes de tiempo (protect lock), ese fin aún no ha llegado
         # y lo que quitó tu ventana se daba por quitado sin la palabra
         _seen_window["at"] = time.time()
