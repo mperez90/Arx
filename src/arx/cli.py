@@ -628,6 +628,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             # la memoria, leída ahora de su cgroup (ahogado, el guardián escribe tarde)
             print(tr("  guard health   {v}", v=vitals.summary(vitals.with_live_memory(watch.get("vitals")),
                                                               gate_silenced)))
+            from arx.modules import netcover
+            if rules := netcover.rules_problem(watch):
+                print(f"  {rules}")
     else:
         print(tr("  watch status   not reported by the guard"))
     print(tr("  alerts         {v}", v=', '.join(notify.channels(cfg)) or tr("none  (arx setup)")))

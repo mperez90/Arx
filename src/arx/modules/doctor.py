@@ -290,7 +290,7 @@ def check_file_watch(c: dict) -> dict:
 def check_vitals(c: dict) -> dict:
     """Sensores muertos o relanzados, detectores que fallan, barridos fallidos y disco: lo que antes solo se veía en el
     journal, si alguien lo miraba."""
-    from arx.modules import gate, guard, vitals
+    from arx.modules import gate, guard, netcover, vitals
     w = guard.watch_status()
     v = w.get("vitals") if isinstance(w, dict) else None
     if not v:
@@ -301,6 +301,8 @@ def check_vitals(c: dict) -> dict:
         gate_silenced = gate.status().get("silenced")
     except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
         gate_silenced = None
+    if rules := netcover.rules_problem(w):
+        warn = [*warn, rules]
     net = _net_watch_problems(w)
     note = vitals.silenced_note(v, gate_silenced)
     if note and (bad or warn or net):

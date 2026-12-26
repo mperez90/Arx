@@ -164,8 +164,12 @@ _pending: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()  #
 # consulta que salió de este host (la misma conversación con el mismo servidor)
 _asked: "collections.OrderedDict[tuple, float]" = collections.OrderedDict()
 _resolved: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()   # ip → (dominio, cuándo)
+NAMES_MAX, NAMES_PER_IP = 4096, 8
+_names: "collections.OrderedDict[str, dict]" = collections.OrderedDict()      # ip → {nombre entero: cuándo}
+PAST_MAX = 8192
+_past: "collections.OrderedDict[int, float]" = collections.OrderedDict()      # la huella de (ip, nombre) de los que ya no caben: cuándo
 _state = {"queries": 0, "responses": 0, "listening": False, "since": None, "told": {}, "told_doh": {},
-          "evicted": [], "evicted_total": 0}
+          "evicted": [], "evicted_total": 0, "past_lost": float("-inf")}
 _doh_nets: list = []
 
 
@@ -893,6 +897,7 @@ def _answered(qid: int, name: str, rcode: int) -> None:
 
 
 def note_response(packet: bytes, now: float | None = None) -> tuple | None:
+    from arx.modules import tlswire
     r = response_of(packet)
     if not r:
         return None
@@ -905,9 +910,11 @@ def note_response(packet: bytes, now: float | None = None) -> tuple | None:
             _state["unasked"] = _state.get("unasked", 0) + 1
             return r
         dom = dnswatch.registrable(name)
+        whole = dom if tlswire.desktop_uids() else name   # con un escritorio, solo el dominio
         for ip in ips[:8]:
             _resolved.pop(ip, None)
             _resolved[ip] = (dom, now)
+            _name_at(ip, whole, now)
         while len(_resolved) > RESOLVED_MAX:
             _resolved.popitem(last=False)
     return r
@@ -938,6 +945,49 @@ def adopt(ip: str, now: float | None = None) -> None:
             _resolved.setdefault(ip, (dom, now))
             while len(_resolved) > RESOLVED_MAX:
                 _resolved.popitem(last=False)
+
+
+def _name_at(ip: str, name: str, now: float) -> None:
+    """Los últimos nombres enteros con los que este host llegó a esa dirección, NAMES_PER_IP como mucho (0.1.3)."""
+    held = _names.pop(ip, None) or {}
+    held.pop(name, None)
+    held[name] = now
+    while len(held) > NAMES_PER_IP:
+        _put_past(ip, old := next(iter(held)), held.pop(old))
+    _names[ip] = held
+    while len(_names) > NAMES_MAX:
+        gone, those = _names.popitem(last=False)
+        for old, at in those.items():
+            _put_past(gone, old, at)
+
+
+def _put_past(ip: str, name: str, at: float) -> None:
+    key = hash((ip, name))
+    _past.pop(key, None)
+    _past[key] = at
+    while len(_past) > PAST_MAX:
+        _state["past_lost"] = max(_state["past_lost"], _past.popitem(last=False)[1])
+
+
+def gave(ip: str, name: str, now: float | None = None) -> bool | None:
+    """¿Se preguntó por ese nombre las últimas 24 h y se dio esa dirección, aunque ya no esté en `names_of`? None si no se puede saber:
+    la lista de esa dirección está llena y de lo que salió de las listas también se ha perdido algo."""
+    from arx.modules import dnswatch, selfnet
+    now = time.time() if now is None else now
+    ip = selfnet.canon(ip) or str(ip)
+    with _lock:
+        if any(0 <= now - _past.get(hash((ip, n)), float("-inf")) <= RESOLVED_TTL_S for n in (name, dnswatch.registrable(name))):
+            return True
+        return None if len(_names.get(ip) or ()) >= NAMES_PER_IP and now - _state["past_lost"] <= RESOLVED_TTL_S else False
+
+
+def names_of(ip: str, now: float | None = None) -> list[str]:
+    """Por qué nombres preguntó este host las últimas 24 h y le dieron esa dirección; el último, al final."""
+    from arx.modules import selfnet
+    now = time.time() if now is None else now
+    ip = selfnet.canon(ip) or str(ip)
+    with _lock:
+        return [n for n, at in (_names.get(ip) or {}).items() if 0 <= now - at <= RESOLVED_TTL_S]
 
 
 def domain_of(ip: str, now: float | None = None) -> str | None:

@@ -323,6 +323,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.3: un servicio o un contenedor con un socket de paquete o crudo que no tenía
     "raw_socket": (0, N_("log and alert"), True,
                    N_("few services need one: check what opened it and whether it came with an update")),
+    # 0.1.3: un programa que deja entrar desde fuera sin abrir un puerto
+    "remote_access": (0, N_("log and alert"), True,
+                      N_("a remote access program is normal when somebody of yours installed it: check who did and which account it runs as")),
     # 0.1.3: quien recibe por UDP o por ICMP y no contesta nunca
     "mute_listener": (0, N_("log and alert"), True,
                       N_("a collector of logs or metrics works like this: check what opened it and who sends to it")),
@@ -520,7 +523,7 @@ _TAGS = {
     # 0.1.3: what a program does on the network: the report says whose it is (report._net_owner)
     "network": frozenset({
         "beacon", "box_address", "c2_command", "data_out", "dep_install_dest", "dhcp_changed", "dhcp_rogue", "dns_over_https", "dns_tunnel", "egress_lasting", "egress_profile",
-        "egress_volume", "exfiltration", "gateway_changed", "gateway_contested", "iface_promiscuous", "imds_access", "mute_listener", "nat_port", "net_tunnel", "outbound_sweep", "raw_socket", "ssh_lateral"
+        "egress_volume", "exfiltration", "gateway_changed", "gateway_contested", "iface_promiscuous", "imds_access", "mute_listener", "nat_port", "net_tunnel", "outbound_sweep", "raw_socket", "remote_access", "ssh_lateral"
     }),
 }
 

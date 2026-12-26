@@ -13,6 +13,8 @@ servicio) y destino (su dominio; lo que va a direcciones sin nombre, junto):
     También se mira la suma de todos los destinos del actor;
   · con lo que se compara es con lo aprendido o lo aceptado por una persona, y con nada más: un día grande que solo se avisó no
     hace normal al siguiente;
+  · de los dominios que son de muchos (`tlswire.SHARED`: el almacén de un proveedor, un servicio de mensajería) se cuenta también
+    cada nombre entero. Uno que ese actor no usaba y al que manda más de HOST_MIN es raro aunque su dominio sea el de siempre;
   · en la sesión de quien administra, que baja un volcado o sube una imagen a mano, raro es a partir de ADMIN_MIN.
 
 Una copia nocturna, una réplica o el envío de registros tienen su día más alto aprendido y no suenan; la primera copia a un
@@ -21,6 +23,7 @@ sitio nuevo suena una vez, y al aceptarla se acepta ese tamaño. Es medio, sin a
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import struct
@@ -41,12 +44,16 @@ JUDGE_EVERY_S = 600
 WAIT_S = 6 * 3600             # lo que se espera a que termine de crecer lo que se va a decir
 ADMIN_MIN = 10 * GB           # el suelo de la sesión de quien administra
 UNNAMED, ALL = "ip", "*"
+HOST_MIN = 100 << 20          # el suelo de un nombre nuevo en un dominio que es de muchos
+HOSTS_EACH = 32               # los nombres que se siguen de cada actor en cada uno de esos dominios
+AWAY_MAX = 2048               # y los ya conocidos que no caben ahí, que se guardan aparte por si vuelven
+SIBLINGS = 3
 NOTED = ("tunnel", "box")     # los actores que no son una cuenta: lo suyo se aprende desde que se empezó a contar
 TAG = "arx-volume-1"
 BOX_TAG = "arx-boxvol-1"
 _lock = threading.Lock()
 _state: dict = {"last": {}, "acc": {}, "judged": 0.0, "reads": 0,
-                "waiting": {}, "labels": {}, "boxes": None}
+                "waiting": {}, "labels": {}, "boxes": None, "hosts": {}}
 
 
 # ── las reglas ───────────────────────────────────────────────────────────────
@@ -296,10 +303,35 @@ def _heaviest(keys: list) -> str | None:
     return (boxnet.who(*top[0][0]) or (None,))[0] if top else None
 
 
+def note_name(uid, cg, name: str, ip: str, nbytes: int) -> None:
+    """Bytes que mandó a ese nombre. Van aparte: en la dirección ya están contados."""
+    with _lock:
+        key = (uid, cg, name)
+        _state["hosts"][key] = (_state["hosts"].get(key, (0, ""))[0] + nbytes, ip)
+
+
+def read_names() -> None:
+    """Lo que mandó cada conexión cuyo saludo se vio, al nombre al que llamaba, si su dominio es de muchos."""
+    from arx.modules import boxnet, dnswatch, tlswire
+    for who, cg, name, ip, n in tlswire.read_kernel():
+        if tlswire.zone_of(name) is None or name == dnswatch.registrable(name):
+            continue
+        if isinstance(who, tuple):
+            got = boxnet.who(*who)
+            if got is None:
+                continue
+            with _lock:
+                _state["labels"][got[0]] = got[1]
+            note_name(got[0], None, name, ip, n)
+        elif who not in tlswire.desktop_uids():
+            note_name(who, cg, name, ip, n)
+
+
 # ── el día de cada par ───────────────────────────────────────────────────────
 def accepted_max(known) -> dict[str, int]:
     """{«quién|destino»: bytes} de lo aceptado: cada `arx accept` da por bueno un día de ese tamaño, también en la suma de quien
     lo manda."""
+    from arx.modules import dnswatch, tlswire
     out: dict[str, int] = {}
     for item in known or ():
         pair, _, size = str(item).rpartition("|")
@@ -308,6 +340,8 @@ def accepted_max(known) -> dict[str, int]:
     each: dict[str, int] = {}
     for pair, size in out.items():
         who, _, dest = pair.rpartition("|")
+        if tlswire.zone_of(dest) and (dom := dnswatch.registrable(dest)) != dest and f"{who}|{dom}" not in out:
+            each[f"{who}|{dom}"] = each.get(f"{who}|{dom}", 0) + size      # un nombre, también en su dominio
         if dest != ALL:
             each[f"{who}|{ALL}"] = each.get(f"{who}|{ALL}", 0) + size
     return {**out, **{pair: max(size, out.get(pair, 0)) for pair, size in each.items()}}
@@ -372,17 +406,39 @@ def anew(e: dict, total: int, now: float) -> bool:
     return True
 
 
+def _away(pair: str) -> str:
+    return hashlib.blake2b(pair.encode("utf-8", "surrogateescape"), digest_size=8).hexdigest()
+
+
+def _set_aside(away: dict, pair: str, e: dict) -> None:
+    """Lo que ya se le conocía a un nombre que deja su sitio a otro. Su día, en tramos de seis horas: guardarlo otra vez no
+    lo hace durar más."""
+    h: dict[str, int] = {}
+    for k, n in e.get("h", {}).items():
+        k = str(int(k) // 6 * 6)
+        h[k] = h.get(k, 0) + int(n)
+    away[_away(pair)] = {**{k: v for k, v in e.items() if k not in ("seen", "over", "ip")}, "h": h}
+
+
+def _near(e: dict, now: float) -> tuple:
+    """Lo cerca que está un nombre de lo que haría hablar de él, y su día más alto."""
+    top = int(e.get("max") or 0)
+    return day(e, now) / max(HOST_MIN, FACTOR * top), top
+
+
 def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
     """Lo acumulado desde el último juicio, al cuaderno por (quién, destino) y por (quién, todo). {par: quién es}."""
-    from arx.modules import beacon, egress, egressbook
+    from arx.modules import beacon, egress, egressbook, tlswire
     with _lock:
         acc, _state["acc"] = _state["acc"], {}
         labels, _state["labels"] = _state["labels"], {}
+        hosts, _state["hosts"] = _state["hosts"], {}
     who_of: dict[tuple, tuple] = {}
     hour, who_is, top = str(int(now // 3600)), {}, {}
     with egressbook._lock:
-        table = egressbook.part("days")
-        for (uid, cg, dst), n in acc.items():
+        table, away = egressbook.part("days"), egressbook.part("away")
+        for (uid, cg, dst), n, host in [*((k, n, "") for k, n in acc.items()),
+                                        *(((uid, cg, ip), n, name) for (uid, cg, name), (n, ip) in hosts.items())]:
             if (uid, cg) not in who_of:
                 path = cgroup_path(cg) if cg is not None and cgroup_path else None
                 who_of[(uid, cg)] = (uid, labels.get(uid, uid), None, None) if isinstance(uid, str) else \
@@ -392,30 +448,66 @@ def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
                 continue
             name = beacon._dest_name(dst)
             dest = name if name != dst else UNNAMED
-            for pair in (f"{who}|{dest}", f"{who}|{ALL}"):
-                e = table.setdefault(pair, {"first": round(now), "h": {}})
+            for pair in ((f"{who}|{host}",) if host else (f"{who}|{dest}", f"{who}|{ALL}")):
+                e = table.get(pair)
+                if e is None:
+                    e = table[pair] = (away.pop(_away(pair), None) if host else None) or {"first": round(now), "h": {}}
                 e["h"][hour] = int(e["h"].get(hour, 0)) + n
                 e["last"] = round(now)
+                if host:
+                    e["host"] = 1
                 who_is[pair] = {"who": who, "label": label, "user": user, "uid": None if isinstance(uid, str) else uid, "path": path,
-                                "dest": pair.rpartition("|")[2],
+                                "dest": pair.rpartition("|")[2], "zone": f"{who}|{dest}" if host else "",
                                 "noted": ("tunnel" if who.startswith("tunnel:") else "box") if isinstance(uid, str) else None}
                 if n > top.get(pair, (0, ""))[0]:
                     top[pair] = (n, dst)
         for pair, (_n, dst) in top.items():
             table[pair]["ip"] = dst
+        crowd: dict[tuple, list] = {}
+        for pair in table:
+            who, _, host = pair.rpartition("|")
+            if zone := tlswire.zone_of(host):
+                crowd.setdefault((who, zone), []).append(pair)
+        for pairs in crowd.values():      # de cada actor en cada dominio, los que más cerca están de su umbral
+            pairs.sort(key=lambda p: _near(table[p], now), reverse=True)
+            # los que aún no tienen un día juzgado van aparte: con poco todavía, los de siempre no les dejarían sumar
+            for some in ([p for p in pairs if table[p].get("max")], [p for p in pairs if not table[p].get("max")]):
+                for pair in some[HOSTS_EACH:]:
+                    e = table.pop(pair)
+                    who_is.pop(pair, None)
+                    if e.get("max"):      # conocido: si vuelve, no es nuevo
+                        _set_aside(away, pair, e)
         for pair in [p for p, e in table.items() if p not in who_is and now - float(e.get("last") or 0) > egressbook.USE_KEEP_S]:
             table.pop(pair)
+        for k in [k for k, e in away.items() if now - float(e.get("last") or 0) > egressbook.USE_KEEP_S]:
+            away.pop(k)
+        egressbook._trim(away, AWAY_MAX, lambda e: float(e.get("last") or 0))
         # sin sitio, sale antes lo que nunca mandó bastante para mover su umbral
         egressbook._trim(table, egressbook.DAYS_MAX,
-                         lambda e: (int(e.get("max") or 0) * FACTOR >= DAY_MIN, float(e.get("last") or 0)))
+                         lambda e: (int(e.get("max") or 0) * FACTOR >= (HOST_MIN if e.get("host") else DAY_MIN), float(e.get("last") or 0)))
     return who_is
+
+
+def _shape(host: str) -> str:
+    """El nombre sin sus números: `trozo-7` y `trozo-77` son de la misma serie."""
+    return "".join(c if not c.isdigit() else "#" if not i or not host[i - 1].isdigit() else "" for i, c in enumerate(host))
+
+
+def _one_more(table: dict, pair: str) -> bool:
+    """¿Es uno más de una serie que ese actor ya usa (`almacen7` cuando ya se le conocen SIBLINGS como él)?"""
+    who, _, host = pair.rpartition("|")
+    if not any(c.isdigit() for c in host):
+        return False
+    shape = _shape(host)
+    return sum(1 for p, e in table.items() if p != pair and p.startswith(who + "|") and int(e.get("max") or 0)
+               and _shape(p.rpartition("|")[2]) == shape) >= SIBLINGS
 
 
 def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force: bool = False, admins=()) -> list[dict]:
     """Los hallazgos de volumen, cada JUDGE_EVERY_S. `eyes`: si se aprende (beacon._Eyes); `admins`: las cuentas que
     administran."""
     from arx.i18n import tr
-    from arx.modules import egressbook
+    from arx.modules import egressbook, tlswire
     now = time.time() if now is None else now
     if not force and 0 <= now - _state["judged"] < JUDGE_EVERY_S:
         return []
@@ -423,23 +515,29 @@ def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force
     who_is = {**_state["waiting"], **_fold(now, cgroup_path, eyes)}
     _state["waiting"] = {}
     ok, out, said = accepted_max(known), [], set()
+    names_new, quiet = egressbook.settling("names", now), set()
     young = {kind for kind in NOTED if egressbook.settling(kind, now)}
     table = egressbook.part("days")
     with egressbook._lock:
         # primero los destinos y luego la suma de cada actor: si ya se dijo un destino suyo, la suma no añade nada
-        for pair in sorted(who_is, key=lambda p: (p.endswith(f"|{ALL}"), p)):
+        for pair in sorted(who_is, key=lambda p: (p.endswith(f"|{ALL}"), not who_is[p].get("zone"), p)):
             e, w = table.get(pair), who_is[pair]
             if e is None:
                 continue
             total = day(e, now)
             learned = max(int(e.get("max") or 0), ok.get(pair, 0))
             learning = eyes.learns(w["path"]) if w["who"].startswith("unit:") else bool(eyes and eyes.learning)
-            learning = learning or w["noted"] in young
+            host = bool(w.get("zone"))
+            learning = learning or w["noted"] in young or (host and names_new)
             marks = [f"{f}x{g}G" for f, g in GRID if total >= max(g * GB, f * learned)]
             whole = w["dest"] == ALL
             # la suma de un actor recién visto no tiene con qué compararse: de él hablan sus destinos
             judged = not whole or now - float(e.get("first") or now) >= SETTLED_S or w["who"].startswith("network:")
-            floor = ADMIN_MIN if w["who"].startswith("session:") and w["user"] in admins else DAY_MIN
+            if host:   # de un actor recién visto todo es nuevo: de él habla el dominio
+                sums = table.get(f"{w['who']}|{ALL}") or {}
+                judged = now - float(sums.get("first") or now) >= SETTLED_S and not _one_more(table, pair)
+            floor = ADMIN_MIN if w["who"].startswith("session:") and w["user"] in admins else DAY_MIN \
+                if not host or w["who"].startswith("session:") else HOST_MIN
             over = judged and total >= max(floor, FACTOR * learned)
             verdict = "learned" if learning else "told" if over else "short"
             if judged:
@@ -451,22 +549,27 @@ def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force
             if not ready:
                 _state["waiting"][pair] = w
                 said.add(w["who"])   # su suma tampoco se dice aún
+                quiet.add(w.get("zone"))
                 continue
-            if whole and w["who"] in said:
+            if (whole and w["who"] in said) or pair in quiet:
                 continue
             said.add(w["who"])
+            quiet.add(w.get("zone"))
             item = item_of(pair, total)
             if not anew(e, total, now):
                 continue
             gb, top = round(total / GB, 1), round(learned / GB, 2)
             where = {ALL: tr("all its destinations"), UNNAMED: tr("addresses with no name ({ip})", ip=e.get("ip") or "?")
                      }.get(w["dest"], w["dest"])
+            claim = tlswire.said_of(w["uid"], e.get("ip") or "", now) if w["uid"] is not None and not whole else None
+            told = tr("; the connection said it was for {name}, which is not what this server asked for", name=claim[0]) \
+                if claim and claim[0] and claim[0] != w["dest"] else ""
             out.append({
                 "sev": "med", "kind": "egress_volume", "set": SET_KEY, "item": item,
-                "detail": tr("{who} sent {gb} GB to {dst} in the last 24 h; its highest day was {top} GB", who=w["label"], gb=gb,
+                "detail": (tr("{who} sent {gb} GB to {dst} in the last 24 h; its highest day was {top} GB", who=w["label"], gb=gb,
                              dst=where, top=top) if learned else
                 tr("{who} sent {gb} GB to {dst} in the last 24 h, where it had never sent that much", who=w["label"], gb=gb,
-                   dst=where),
+                   dst=where)) + told,
                 "why": tr("a copy of the data leaving slowly looks like this, and so does the first run of a new backup. If it is "
                           "yours: arx accept (it takes a day of that size as normal)"),
                 "target": {"principal": w["who"], "label": w["label"], "user": w["user"], "uid": w["uid"],

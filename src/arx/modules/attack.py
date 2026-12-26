@@ -140,6 +140,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "flow_overflow": ("T1685",),   # 0.1.2 · lim-red (revisión #8): relleno para que el C2 no se siga
     "egress_lasting": ("T1071",),   # 0.1.2 · egreso: un destino a todas horas, sin ritmo
     "egress_volume": ("T1041", "T1030"),    # y mucho más enviado en un día de lo que ese actor le manda
+    "remote_access": ("T1219", "T1572"),    # 0.1.3: un programa que deja entrar desde fuera sin abrir un puerto
     "net_tunnel": ("T1572", "T1090"),    # 0.1.3: un túnel del núcleo hacia otra máquina
     "ca_root_new": ("T1553.004",), "ca_root_gone": ("T1553.004",),   # 0.1.3: en qué autoridades confía el servidor
     # 0.1.3: lo que hace una instalación de dependencias además de instalar

@@ -26,7 +26,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import dnswatch, vitals
+from arx.modules import dnswatch, tlswire, vitals
 from arx.textio import textlines
 
 GROUP = 9
@@ -36,7 +36,7 @@ NFULA_INDEV, NFULA_HWADDR = 4, 8     # por qué interfaz entró, y la MAC de qui
 READ_EVERY_S = 60.0
 _stop = threading.Event()
 _state = {"mode": "off", "error": None, "epoch": None, "cgroup": None, "events": 0, "last_read": float("-inf"),
-          "wake": None, "imds": False, "dns": False, "beacon": False}
+          "wake": None, "imds": False, "dns": False, "beacon": False, "tls": None}
 
 
 # ── NFLOG ────────────────────────────────────────────────────────────────────
@@ -69,7 +69,9 @@ def packets(data: bytes) -> list[tuple]:
                     mac = body[4:10].hex(":")
                 a += (alen + 3) & ~3
             if prefix and payload:
-                out.append((prefix, (iif, mac) if prefix == PREFIX_BOX else uid, payload))
+                # el grupo copia hasta lo que ocupa un saludo de TLS; de lo demás, lo justo de siempre
+                out.append((prefix, (iif, mac) if prefix == PREFIX_BOX or prefix in tlswire.BOXED else uid,
+                            payload if prefix in tlswire.MINE else payload[:COPY_RANGE]))
         off += (length + 3) & ~3
     return out
 
@@ -285,6 +287,8 @@ def dispatch(items: list[tuple], now: float | None = None) -> bool:
                 note_ssh_wire(uid, payload, now)
             elif prefix == SSH_PREFIX_R:   # revisión #10: la cadena del servidor
                 note_ssh_wire(uid, payload, now, reply=True)
+            elif prefix in tlswire.MINE:   # 0.1.3: a qué nombre llama una conexión cifrada
+                tlswire.note_packet(prefix, uid, payload, now)
             elif prefix in (SSH_PREFIX_O, SSH_PREFIX_I):
                 note_ssh_piece(uid, payload, now, reply=prefix == SSH_PREFIX_I)
         except Exception:  # noqa: BLE001 - un paquete hostil no para la escucha
@@ -304,7 +308,7 @@ def _subscribe() -> socket.socket:
         dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
     dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_BIND)))
     # las cabeceras y lo justo de la carga: la línea de una petición HTTP a los metadatos, un nombre DNS
-    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_MODE, struct.pack("!IBB", COPY_RANGE,
+    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_MODE, struct.pack("!IBB", tlswire.SNAP,
                                                                                             dnswatch.COPY_PACKET, 0)))
     from arx.modules import dnsearly
     try:   # cada paquete, en cuanto pasa: el núcleo junta varios y puede tardar un segundo en entregarlos
@@ -367,6 +371,10 @@ def _listen(sock: socket.socket) -> None:
                 volume.read_boxes(_nft_text)
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("netcover._listen.boxes", _err)
+            try:   # 0.1.3: y a qué nombre, cuando una dirección es de muchos
+                volume.read_names()
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.names", _err)
             try:   # 0.1.3: qué cuentas y qué contenedores preguntan al DNS por otros
                 dnsowner.look()
                 dnsowner._state["relay_due"] = True
@@ -387,6 +395,11 @@ def _listen(sock: socket.socket) -> None:
                 rawsock.scan()
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("netcover._listen.rawsock", _err)
+            try:   # 0.1.3: los programas que dejan entrar desde fuera sin abrir un puerto
+                from arx.modules import remoteaccess
+                remoteaccess.scan()
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.remoteaccess", _err)
             try:   # 0.1.3: y quién recibe por UDP o por ICMP sin contestar nunca
                 from arx.modules import udpwatch
                 udpwatch.mute_scan(_nft_text, cgroup_key=bool(_state["cgroup"]))
@@ -582,6 +595,9 @@ def install() -> dict:
     # 0.1.2 · lim-red (L2-5): el cliente SSH por el cable; sin `@ih` (núcleos antiguos), por desplazamiento TCP
     got["sshwire"] = _nft_text(sshwire_rules_text(_known())) or \
         _nft_text(sshwire_rules_text(_known(), ih=False))
+    # 0.1.3: el saludo de cada conexión cifrada (detrás de `boxes`, que pone sus interfaces)
+    got["tls"] = any(_nft_text(tlswire.rules_text(_known(), cgroup_key=c, ih=ih, boxes=b)) for b in (True, False)
+                     for c in ((True, False) if cg else (False,)) for ih in (True, False))
     from arx.modules import dnsearly   # 0.1.2: la regla del vigía del DNS desde el arranque (si la tabla se rehízo)
     got["dnsearly"] = _nft_text(dnsearly.rules_text(_known(), cgroup_key=cg)) or \
         (cg and _nft_text(dnsearly.rules_text(_known(), cgroup_key=False)))
@@ -604,7 +620,8 @@ def start(wake=None) -> str:
     except (OSError, AttributeError) as e:
         _state.update(mode="unavailable", error=type(e).__name__)
         return tr("not available here")
-    _state.update(mode="on", error=None, wake=wake, imds=got["imds"], dns=got["dns"], beacon=got["beacon"])
+    _state.update(mode="on", error=None, wake=wake, imds=got["imds"], dns=got["dns"], beacon=got["beacon"],
+                  tls=got.get("tls"))
     dnstunnel.set_listening(bool(got["dns"]))
     beacon._state["mode"] = "on" if got["beacon"] else "unavailable"
     _stop.clear()
@@ -627,7 +644,7 @@ def _recheck_rules() -> None:
     """Una tabla recreada (un `nft flush ruleset`, un reinicio de nftables) se lleva las reglas: se vuelven a poner."""
     from arx.modules import response
     if _state["mode"] == "on" and _state["epoch"] != response.tracking_epoch():
-        install()
+        _state["tls"] = install().get("tls")
     elif _state["mode"] == "on" and _state["dns"]:
         _dns_quiet_sync()
     if _state["mode"] == "on":   # 0.1.2: la regla del vigía del DNS, si él dice que falta (vuelve en este barrido)
@@ -977,6 +994,8 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     from arx.modules import rawsock   # 0.1.3: un socket de paquete o crudo donde no lo había
     out += _quiet(lambda: rawsock.findings(sets.get(rawsock.SET), learning, now, sets.get("net_hooks_programs") or ()), [])
     out += _quiet(lambda: udpwatch.mute_findings(sets.get(rawsock.SET), learning, now), [])
+    from arx.modules import remoteaccess    # 0.1.3: un programa de acceso remoto o un túnel de desarrollo
+    out += _quiet(lambda: remoteaccess.findings(sets.get(remoteaccess.SET), learning, now), [])
     from arx.modules import localnet, natmap    # 0.1.3: un puerto público que acaba aquí y antes no
     out += _quiet(lambda: natmap.findings(sets.get(localnet.SET), learning), [])
     from arx.modules import boxnet    # 0.1.3: y un contenedor que usa la dirección de otro, o demasiadas
@@ -1015,6 +1034,15 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     from arx.modules import weblog   # 0.1.2 · lim-red (L2-3): alguien que no es el servidor escribió en su registro
     out += _quiet(lambda: weblog.findings(now), [])
     return out
+
+
+def rules_problem(watch) -> str:
+    """Lo que falta de estas reglas, por lo que publicó el guardián; "" si nada, o si no lo dijo."""
+    from arx.i18n import tr
+    cover = watch.get("net_cover") if isinstance(watch, dict) else None
+    if not isinstance(cover, dict) or cover.get("mode") != "on" or cover.get("tls") is not False:
+        return ""
+    return tr("the nftables rules that read the name each encrypted connection calls did not load: what is sent is counted by address")
 
 
 def status() -> dict:
