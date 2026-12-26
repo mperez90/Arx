@@ -1066,8 +1066,11 @@ OP_KEYS = {
     "gate-prevent": ("gate.mode",), "gate-observe": ("gate.mode",), "gate-off": ("gate.mode",),
     "gate-allow": ("gate.allow",), "gate-immutable-remove": ("gate.immutable",), "gate-backend-": ("gate.backend",),
     "intel-abuseipdb": ("intel.abuseipdb.report", "intel.abuseipdb.off"),
+    "intel-abuseipdb-off": ("intel.abuseipdb.report", "intel.abuseipdb.off"),
+    "intel-abuseipdb-key": ("intel.abuseipdb.off",),   # y la llave (secrets.json): su huella, en el gate (DEST_OPS)
     "abuseipdb-report-on": ("intel.abuseipdb.report",),
     "crowdsec": ("crowdsec.lapi", "crowdsec.ca"), "crowdsec-off": ("crowdsec",),
+    "intel-crowdsec": ("crowdsec.lapi", "crowdsec.ca"), "intel-crowdsec-off": ("crowdsec",),
     "network-join": ("network.participate",), "network-leave": ("network.participate",),
     "witness-add": ("witness.targets",), "witness-remove": ("witness.targets",),
     "witness-deadman": ("witness.deadman_url", "witness.deadman_fail_url"),
@@ -1086,8 +1089,6 @@ NO_CONFIG_OPS = frozenset({
     "witness-pause", "witness-test", "yara-",
     # preinst (egress_accept): al estado sellado del gate
     "accept-egress-seen", "accept-egress-",
-    # la llave de AbuseIPDB (secrets.json): su huella, en el gate (DEST_OPS)
-    "intel-abuseipdb-key",
     # lo que solo endurece o no escribe config.json
     "ai-shadow-on", "gate-on", "gate-deny-hash", "gate-immutable", "gate-status", "gate-log", "gate-run", "gate-relay",
     "gate-backend", "network-status", "network-reviews", "network-preview", "proposals-list", "protect-on",
