@@ -2114,9 +2114,8 @@ def _in_package_script() -> bool:
 def _nothing_to_hold() -> bool:
     """¿Sin cuentas y con el guardián y el gate ya quitados? Entonces nadie puede abrir la ventana (la abre el gate) ni
     queda nada en marcha que proteger: el paquete se puede ir."""
-    from arx import accounts
-    from arx.modules import gate, selfprotect
-    return not accounts.governed() and not any(map(os.path.lexists, (UNIT_PATH, gate.UNIT_PATH))) \
+    from arx.modules import gate, selfprotect, upgrade_permit
+    return not upgrade_permit.governed() and not any(map(os.path.lexists, (UNIT_PATH, gate.UNIT_PATH))) \
         and all(map(selfprotect.unit_gone, ("arx.service", "arx-gate.service")))
 
 

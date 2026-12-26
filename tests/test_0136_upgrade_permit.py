@@ -37,6 +37,71 @@ class Versions(unittest.TestCase):
             self.assertFalse(up.valid_version(bad), bad)
 
 
+class WhatIsSealed(unittest.TestCase):
+    """Sin cuentas en /etc/arx y sin un gate que conteste, lo decide lo sellado: el estado del gate y el registro."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.state = os.path.join(self.tmp, "s")
+        for d in ("s", "c"):
+            os.mkdir(os.path.join(self.tmp, d))
+        self.records = []
+        for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.state, "ARX_CONFIG_DIR": os.path.join(self.tmp, "c")}),
+                  mock.patch.dict(up._traces, clear=True), mock.patch.dict(accounts._GATE, {"seen": False}),
+                  mock.patch.object(up, "_say", lambda *a, **k: None),
+                  mock.patch.object(up, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
+                  mock.patch.object(accounts, "gate_rules", lambda: False),
+                  mock.patch.object(accounts, "gate_fix", lambda: "sudo systemctl start arx-gate"),
+                  mock.patch.object(selfprotect, "ask_relaying", lambda *a, **k: None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, name, data):
+        with open(os.path.join(self.state, name), "w", encoding="utf-8", newline="\n") as f:
+            f.write(data if isinstance(data, str) else json.dumps(data))
+
+    def test_a_server_that_never_had_accounts_can_drop_a_broken_arx(self):
+        self.assertEqual(up.check("remove"), (True, ""))
+        self.put("gate-auth.json", {"governs": False, "photos": {"config": {"accounts": {"require_key": False}}}})
+        self.assertFalse(up.governed())
+        self.assertEqual(up.check("remove"), (True, ""))
+        self.assertEqual(self.records, [])
+
+    def test_what_the_gate_kept_counts(self):
+        for doc in ({"governs": True}, {"accounts_photo": {"accounts": {"ana": {}}}},
+                    {"photos": {"config": {"accounts_since": 1}}}):
+            with self.subTest(doc=list(doc)):
+                self.put("gate-auth.json", doc)
+                self.assertTrue(up.governed())
+                ok, msg = up.check("remove")
+                self.assertFalse(ok)
+                self.assertIn("sudo systemctl start arx-gate", msg)
+                self.assertFalse(up.check("upgrade", "0.0.9")[0])
+        self.assertEqual(set(self.records), {"upgrade_refused"})
+
+    def test_the_sealed_log_counts_and_is_not_read_again_while_it_does_not_change(self):
+        from arx.modules import logchain
+        self.put("incidents.jsonl", "")
+        with mock.patch.object(logchain, "records", return_value=[{"kind": "account_created"}]), \
+                mock.patch.object(accounts, "governed_traces", wraps=accounts.governed_traces) as read:
+            self.assertTrue(up._sealed_traces())
+            self.assertTrue(up._sealed_traces())
+            self.assertEqual(read.call_count, 1)
+            self.assertFalse(up.check("remove")[0])
+
+    def test_a_log_that_cannot_be_read_does_not_hold_a_server_without_accounts(self):
+        from arx.modules import logchain
+        with mock.patch.object(logchain, "records", side_effect=OSError("gone")):
+            self.assertEqual(up.check("remove"), (True, ""))
+
+    def test_an_uninstall_under_way_already_had_its_permit(self):
+        from arx.modules import uninstall
+        self.put("gate-auth.json", {"photos": {"config": {"accounts_since": 1}}})
+        self.put(uninstall.UNFINISHED_MARK, "ana 1\n")
+        self.assertFalse(up._sealed_traces())
+
+
 class Permits(unittest.TestCase):
     def setUp(self):
         _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
