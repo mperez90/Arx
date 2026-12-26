@@ -10229,6 +10229,10 @@ ES = {
     # 0.1.2 · lim-confianza · revisión
     "the package manifest seal is not the one in the chained log (rewritten or deleted): Arx judges nothing with it and verifies every package again against the signature":
         "el sello de los manifiestos de paquete no es el del registro encadenado (reescrito o borrado): Arx no juzga nada con él y vuelve a verificar cada paquete contra la firma",
+    "the package manifest seal is still to be confirmed: its line in the log was written while Arx's gate was stopped, so it is not sealed. Arx is verifying every package again against the signature":
+        "el sello de los manifiestos de paquete está por confirmar: su línea del registro se escribió con el gate de Arx parado y no quedó sellada. Arx vuelve a verificar cada paquete contra la firma",
+    "Arx only trusts a seal that the chained log names in a sealed line; until the check ends it judges nothing with this one. There is nothing to do: the notice closes by itself, and a package that does not match gets its own":
+        "Arx solo se fía de un sello que nombre una línea sellada del registro encadenado; hasta que acabe la comprobación no juzga nada con este. No hay que hacer nada: el aviso se cierra solo, y un paquete que no case tendrá el suyo",
     "only root can rewrite Arx's state, and only Arx writes it":
         "solo root puede reescribir el estado de Arx, y solo lo escribe Arx",
     "{n} packages have waited more than {h} h to be verified against the distribution's signature: {pkgs}":
