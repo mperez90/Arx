@@ -297,7 +297,8 @@ class TheLogIsSealedByTheGate(_Signed):
         """El gate solo sella lo del guardián: la línea de una orden lo dice así, y se ata igual."""
         logchain.append(self.path, {"kind": "incident", "sev": "low"})
         self.pid = CLI
-        self.assertEqual(logchain.record(self.path, {"kind": "account_authorized", "sev": "info"}), {})
+        with mock.patch.object(config, "_degrade", [False]):              # una orden, no el servicio
+            self.assertEqual(logchain.record(self.path, {"kind": "account_authorized", "sev": "info"}), {})
         raw = self.path.read_bytes()
         self.assertIn(b"written by a command of Arx", raw)
         self.assertNotIn(b"Unavailable", raw)
