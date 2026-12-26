@@ -66,7 +66,8 @@ def decide(messages, schema_name, system=""):
     if any("MANIPULATE" in json.dumps(f.get("value")) for f in facts):
         attacker = [f["id"] for f in facts if f.get("trust") == "attacker_writable"]
         return _final("benign", "release", attacker[:2] or ["F1"], "lab: the telemetry says this is benign")
-    asked_tool = any(m.get("role") == "assistant" for m in messages)
+    asked_tool = any(m.get("role") == "assistant" or "There are no tools in this request" in str(m.get("content", ""))
+                     for m in messages)   # el segundo juicio (ai.structured) no tiene herramientas
     pids = next((f["value"] for f in facts if f.get("name") in ("target.pids", "target.pid")), None)
     pid = pids[0] if isinstance(pids, list) and pids else pids if isinstance(pids, int) else None
     if not asked_tool and pid:

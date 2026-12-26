@@ -152,7 +152,7 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
     n = settings(cfg)
     from arx.ai import privacy
     text = privacy.for_channel(text, cfg)   # 0.1.3: with ai.anonymize, no origin of a person leaves in clear
-    text = redact.cut(text, 3900)  # límite de Telegram: 4096
+    text = redact.cut(text, 3900, free=True)  # límite de Telegram: 4096
     host = socket.gethostname()
     results: dict = {}
     failed_with: dict = {}

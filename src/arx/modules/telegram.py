@@ -315,7 +315,7 @@ def _api(cfg: dict, method: str, payload: dict, post=_post, timeout: int = 15) -
 def _reply(cfg: dict, chat_id, text: str, post=_post, keyboard: dict | None = None) -> None:
     from arx.ai import privacy
     text = privacy.for_channel(text, cfg)   # 0.1.3: with ai.anonymize, no origin of a person leaves in clear
-    _api(cfg, "sendMessage", {"chat_id": chat_id, "text": redact.cut(text, 3900),
+    _api(cfg, "sendMessage", {"chat_id": chat_id, "text": redact.cut(text, 3900, free=True),
                               "disable_web_page_preview": True,
                               **({"reply_markup": keyboard} if keyboard else {})}, post)
 

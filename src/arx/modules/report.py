@@ -32,7 +32,7 @@ import stat
 import sys
 import time
 
-from arx import __version__, config, kinds
+from arx import __version__, config, kinds, redact
 from arx.i18n import N_, tr
 from arx.redact import printable
 from arx.textio import textlines
@@ -124,8 +124,9 @@ def _item(section: str, sev: str, title: str, why: str = "", evidence: dict | No
           certainty: str | None = None, todo: str | None = None, source: str = "", accounts=(),
           ref: str | None = None, source_kind: str | None = None) -> dict:
     """Un hallazgo del informe: qué, por qué importa, su evidencia, su certeza y qué hacer."""
-    return {"section": section, "sev": sev, "title": str(title)[:400], "why": str(why or "")[:400],
-            "evidence": {k: v for k, v in (evidence or {}).items() if v not in (None, "", [], {})},
+    return {"section": section, "sev": sev, "title": redact.cut(title, 400, free=True),
+            "why": redact.cut(why, 400, free=True),   # 0.1.3: un informe se manda y se imprime: lo mismo que un aviso
+            "evidence": {k: redact.scrub_free(v) for k, v in (evidence or {}).items() if v not in (None, "", [], {})},
             "certainty": certainty or CERTAINTY.get(sev, "medium"), "todo": todo or tr(TODO[section]),
             "source": source, "accounts": sorted(set(a for a in accounts if a)), **({"ref": ref} if ref else {}),
             **({"source_kind": source_kind} if source_kind else {})}

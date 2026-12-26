@@ -57,13 +57,23 @@ _RESPONSE = struct.Struct("=iI")    # fanotify_response
 def sensitive_files() -> list[str]:
     """Los que hay ahora. Varios están en la casa de una cuenta: se buscan con fsworker, que no entra en lo que sirva el
     sistema de ficheros de un usuario y contesta en un plazo."""
-    from arx.modules import fsworker
-    out = set()
-    for pattern in SENSITIVE:
-        for p in fsworker.glob(pattern, 1024) or ():
-            if not p.endswith(".pub") and stat.S_ISREG((fsworker.stat(p) or {}).get("mode") or 0):
-                out.add(p)
-    return sorted(out)
+    return [p for p in matching(SENSITIVE, "filewatch.sensitive_files") if not p.endswith(".pub")]
+
+
+def matching(patterns, where: str, kind=stat.S_ISREG) -> list[str]:
+    """Lo que casa con esos patrones y es de ese tipo (ficheros, o carpetas): primero lo de root, porque quien no lo
+    puede vigilar todo corta por el final. Si hay demasiado, queda dicho en el estado de Arx (vitals)."""
+    from arx.modules import fsworker, vitals
+    out: dict[str, bool] = {}
+    for pattern in patterns:
+        hits = fsworker.glob_all(pattern)
+        for p in hits or ():
+            st = fsworker.stat(p) or {}
+            if kind(st.get("mode") or 0):
+                out[p] = bool(st.get("uid"))
+        if fsworker.was_cut(hits) and hits is not None:
+            vitals.counted(where, OverflowError(f"{pattern}: {len(hits)}+"))
+    return sorted(out, key=lambda p: (out[p], p))
 
 
 def parse(data: bytes) -> list[tuple[int, int, int]]:

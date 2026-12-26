@@ -58,7 +58,7 @@ _WHERE = ("/usr/bin/", "/usr/local/bin/", "/usr/libexec/")
 _ELSEWHERE = re.compile(r"(?:^|/)(?:site|user)customize\.py$")
 
 _lock = threading.Lock()
-_state: dict = {"next": 0.0, "running": False, "open": None, "crowded": False}
+_state: dict = {"next": 0.0, "running": False, "open": None, "crowded": False, "cut": False}
 _wait: dict[tuple, float] = {}    # desde cuándo espera cada entrada
 _told: dict[str, tuple] = {}      # lo ya juzgado de una entrada a medias: {marca: veredicto}
 
@@ -69,7 +69,7 @@ def _store():
 
 def reset() -> None:
     """Las pruebas: como recién arrancado."""
-    _state.update(next=0.0, running=False, open=None, crowded=False)
+    _state.update(next=0.0, running=False, open=None, crowded=False, cut=False)
     for d in (_wait, _told):
         d.clear()
 
@@ -89,12 +89,21 @@ def _intact(path: str) -> str | None:
     return pkg if pkg and provenance.intact(path, pkg) is True else None
 
 
+def _every(pattern: str) -> list[str]:
+    """Lo que casa con el patrón; si no se pudo mirar todo, cuenta como que hay más de lo que se compara."""
+    from arx.modules import fsworker
+    hits = fsworker.glob_all(pattern, FILES_MAX)
+    if hits is not None and fsworker.was_cut(hits):
+        _state["cut"] = True
+    return hits or []
+
+
 def interpreters() -> dict[str, list[str]]:
     """{ruta real: los nombres que tiene} de cada Python de los directorios de órdenes del sistema."""
     from arx.modules import fsworker
     out: dict[str, list[str]] = {}
     for d in _WHERE:
-        for path in sorted(fsworker.glob(d + "*python3*") or []):
+        for path in sorted(_every(d + "*python3*")):
             if _PYTHON.match(os.path.basename(path)) and (real := fsworker.realpath(path)):
                 out.setdefault(real, []).append(path)
     return out
@@ -183,20 +192,20 @@ def places(pythons: dict[str, list[str]]) -> dict[str, str]:
                 break
             dirs, steers = search(exe, names, uid)
             for p in dirs:
-                for one in (fsworker.glob(p) or []) if "*" in p else [p]:
+                for one in _every(p) if "*" in p else [p]:
                     add(one, kind)
             for p in steers:
                 out.setdefault(p, kind)
     asked = 0
     for d, _kind in list(site):            # lo que añaden sus .pth: una línea que es una ruta
-        for pth in fsworker.glob(f"{glob.escape(d)}/*.pth", limit=256) or []:
+        for pth in _every(f"{glob.escape(d)}/*.pth"):
             for line in _lines(pth):
                 if line and not line.startswith(("#", "import ", "import\t")):
                     asked += 1
                     to = os.path.normpath(os.path.join(d, line))
                     if asked <= DIRS_MAX and fsworker.stat(to):
                         add(to, "program")
-    _state["crowded"] = asked > DIRS_MAX or len(out) > DIRS_MAX
+    _state["crowded"] = asked > DIRS_MAX or len(out) > DIRS_MAX or _state["cut"]
     return out
 
 
@@ -208,11 +217,15 @@ def _split(marks: str) -> set[str]:
 
 def _records(d: str) -> tuple[dict[str, tuple], dict[str, tuple]]:
     """({ruta: (nombre==versión, sha256)} de lo que pip apuntó en cada RECORD de ese directorio, {nombre==versión: (ese RECORD,
-    cuándo se escribió, su sha256)})."""
+    cuándo se escribió, su sha256)}). _Later si ahora no se pueden ver todas."""
     from arx.modules import fsworker
     out: dict[str, tuple] = {}
     lists: dict[str, tuple] = {}
-    for rec in fsworker.glob(f"{glob.escape(d)}/*.dist-info/RECORD", limit=8192) or []:
+    recs = fsworker.glob_all(f"{glob.escape(d)}/*.dist-info/RECORD", FILES_MAX)
+    if recs is None or fsworker.was_cut(recs):      # sin todas las listas, lo de un paquete parecería de nadie
+        vitals.swallowed("pymods._records", ValueError(f"{d}: could not be looked at"))
+        raise _Later
+    for rec in recs:
         name = os.path.basename(os.path.dirname(rec))[:-len(".dist-info")]
         name, _, ver = name.rpartition("-")
         got = fsworker.read(rec, 8 << 20)
@@ -490,7 +503,10 @@ def _learn(d: str, tree: dict, sums: dict, began: float, done: str, until: float
     estaba. Hasta qué entrada llegó: True, a la última."""
     from arx.modules import fsworker
     names = [os.path.basename(p) for p in _first(d, tree)]
-    records, lists = _records(d) if names else ({}, {})
+    try:
+        records, lists = _records(d) if names else ({}, {})
+    except _Later:
+        return done
     if done == "":
         for rec, at, sha in lists.values():
             if at < began:
@@ -518,6 +534,7 @@ def look(sets: dict, learning: bool = False, maturing: bool = False, now: float 
     from arx.modules import baseline, fsworker, response
     now = time.time() if now is None else now
     until = time.monotonic() + SPEND_S
+    _state["cut"] = False
     where = places(interpreters())
     with config.locked("python_modules"):
         saved = config.read_json(_store(), {}) or {}
@@ -574,10 +591,14 @@ def look(sets: dict, learning: bool = False, maturing: bool = False, now: float 
                     half = True
             for name in [n for n in before if n not in tree]:
                 before.pop(name)
-            dirs[d] = before
             if changed:
-                fresh += _tell(d, changed, known, [p for p, k in where.items() if k == "system"], runs,
-                               (taken.get(d) or [since])[0], sums)
+                try:
+                    fresh += _tell(d, changed, known, [p for p, k in where.items() if k == "system"], runs,
+                                   (taken.get(d) or [since])[0], sums)
+                except _Later:
+                    half = True            # sigue como cambiado: se juzga otra vez en la siguiente vuelta
+                    continue
+            dirs[d] = before
             for f in changed:
                 _told.pop(f[3], None)
                 again.add(f[0])
