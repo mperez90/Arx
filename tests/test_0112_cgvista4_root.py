@@ -211,6 +211,7 @@ class OnTheRealKernel(_Loaded):
         with selfprotect._cgopts_lock:                 # el repaso del guardián espera a que hayan cambiado
             if os.path.exists(base):
                 os.unlink(base)
+            selfprotect._cg2_note("otro arranque")      # lo apuntado es de otro: aquí no tiene por qué haber fichero
             selfprotect._cgopts.update(opts=None, told=None, at=None, start=None, file=None)
             self.sg.unlock(time.monotonic_ns() + 10_000_000_000)
             try:

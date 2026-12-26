@@ -30,7 +30,8 @@ APPROVED = {
     # cerrojos
     "config:locked": LOCK, "config:released": LOCK, "ai/pendings:_RunLock.__enter__": LOCK, "ai/usage:_try_slot": LOCK,
     "console/auth:Auth._locked": LOCK, "modules/doctor:_dpkg_busy": LOCK, "modules/response/decide:_reserve_fp": LOCK,
-    "modules/witness_server:_flock": LOCK,
+    "modules/witness_server:_flock": LOCK, "modules/dnsearly:Handover.lock": LOCK,
+    "modules/dnsearly:Handover._write_holder": "quién tiene el relevo: temporal y rename, con el cerrojo cogido",
     # el registro y sus llaves
     "modules/logchain:_key_file_open": "la llave del registro, en su sitio: avanza y la anterior no debe quedar en ningún bloque",
     "modules/logchain:_key_file_new": "abre la llave que sustituye para borrarla después; la nueva la pone keyfiles.Apart",

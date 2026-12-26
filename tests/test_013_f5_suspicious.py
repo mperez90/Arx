@@ -48,6 +48,22 @@ class SaidOncePerSet(unittest.TestCase):
         self.assertEqual(actions.perm_for({"action": "legit"}), "decide")
 
 
+class HowItIsSetUpIsNoAlarm(unittest.TestCase):
+    def say(self, *codes):
+        a = {**BOB, "signals": [{"code": c, "text": c} for c in codes]}
+        return users._suspicious_finding(a, sorted(codes))
+
+    def test_a_password_login_alone_is_medium_and_says_what_to_do(self):
+        for codes in (("password_no_2fa",), ("sudo_unknown",), ("password_no_2fa", "sudo_unknown")):
+            f = self.say(*codes)
+            self.assertEqual(f["sev"], "med", codes)
+        self.assertNotEqual(f["why"], self.say("empty_password")["why"])
+
+    def test_with_anything_that_happened_it_is_high(self):
+        for code in ("empty_password", "new_origin", "key_after_seal", "uid0_other", "group_new"):
+            self.assertEqual(self.say("password_no_2fa", code)["sev"], "high", code)
+
+
 class FromTheSweep(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()

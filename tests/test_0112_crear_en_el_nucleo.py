@@ -32,6 +32,7 @@ OF_THE_GATE = {
     ("modules/kshield.py", "Lineage"), ("modules/kshield.py", "ShieldMaps"), ("modules/modguard.py", "ModGuard"),
     ("modules/readerlog.py", "ReaderLog"), ("modules/selfprotect.py", "Keeper"), ("modules/gate.py", "Gate"),
     ("modules/sysctlguard.py", "SysctlGuard"), ("modules/sealedcopy.py", "Answers"),
+    ("modules/dnsasked.py", "Asked"),
 }
 NOT_BUILDING = {"selfprotect.Keeper._mine"}          # se le pregunta a la clase, sin construirla
 WHERE_THE_GATE_STARTS = {"modules/gate.py", "modules/gaterelay.py"}

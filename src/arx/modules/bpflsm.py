@@ -65,7 +65,6 @@ HELPER_MAP_DELETE = 3
 HELPER_KTIME, HELPER_PID_TGID, HELPER_UID_GID, HELPER_COMM = 5, 14, 15, 16
 HELPER_PROBE_READ_KERNEL_STR = 115
 HELPER_CURRENT_TASK_BTF = 158
-HELPER_PROBE_READ_KERNEL_STR = 115
 UNIT_LEVELS = (2, 3)      # system.slice/x.service, arx.slice/arx.service (nivel 2) o system.slice/y.slice/x.service (3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
@@ -4613,17 +4612,17 @@ class SecretGuard:
         fds: dict[str, int] = {}
         path = None
         try:
-            for name in SEC_MAP_SPECS:
+            for key in SEC_MAP_SPECS:
                 try:
-                    fds[name] = sec_map_create(name)
+                    fds[key] = sec_map_create(key)
                 except OSError:
-                    if name in TREE_MAPS:
+                    if key in TREE_MAPS:
                         continue          # sin los árboles (tree_ready), el conjunto guarda lo de siempre
                     raise
-            ids = {name: map_info(fd)["id"] for name, fd in fds.items()}
-            for name, mid in ids.items():
+            ids = {key: map_info(fd)["id"] for key, fd in fds.items()}
+            for key, mid in ids.items():
                 map_update(fds["ids"], struct.pack("<I", mid),
-                           struct.pack("<I", IDS_ANY_FD if name in SEC_ANY_FD else 1))
+                           struct.pack("<I", IDS_ANY_FD if key in SEC_ANY_FD else 1))
             map_update(fds["occupied"], struct.pack("<I", 0), struct.pack("<I", SET_SCHEMA))
             map_update(fds["who"], who_key(me[0], ROLE_GATE, me[1]), struct.pack("<I", 1))
             map_update(fds["lead"], struct.pack("<I", LEAD_GATE), who_key(me[0], ROLE_GATE, me[1]))
@@ -4648,9 +4647,9 @@ class SecretGuard:
                 kdev = kernel_dev(st.st_dev)
                 map_update(fds["pins"], file_key(kdev, st.st_ino), struct.pack("<I", 1))
                 map_update(fds["pins"], file_key(kdev, 0), struct.pack("<I", 1))      # el bpffs entero: no se desmonta
-                for name in SEC_MAPS + SEC_OPTIONAL + SEC_LINKS:
-                    if name in fds:
-                        obj_pin(fds[name], os.path.join(path, name))
+                for key in SEC_MAPS + SEC_OPTIONAL + SEC_LINKS:
+                    if key in fds:
+                        obj_pin(fds[key], os.path.join(path, key))
         except BaseException:
             for fd in fds.values():
                 try:

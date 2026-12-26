@@ -137,16 +137,27 @@ class TimerScheduled(unittest.TestCase):
 
 
 class StatusWarns(_Dirs):
-    def _summary(self, scheduled):
+    def _summary(self, scheduled, guarding=False, timer=True):
         b = baseline.new_baseline()
         out = io.StringIO()
+        path = self.write("systemd/arx-learn.timer", "[Timer]\n") if timer else os.path.join(self.d, "no-timer")
         with mock.patch.object(baseline, "auto_state", lambda: {"started_at": "2026-12-06T18:00:00+00:00", "days": 1}), \
+                mock.patch.object(service, "AUTO_TIMER_PATH", path), \
+                mock.patch.object(service, "guarding", lambda: guarding), \
                 mock.patch.object(service, "auto_timer_scheduled", lambda: scheduled), redirect_stdout(out):
             baseline.summary(b)
         return out.getvalue()
 
     def test_a_stalled_auto_learn_is_reported(self):
         self.assertIn("no tiene próxima ejecución", self._summary(False))
+
+    def test_the_guard_takes_the_samples_itself(self):
+        self.assertNotIn("⚠ aprendizaje", self._summary(False, guarding=True, timer=False))
+
+    def test_without_guard_nor_timer_it_says_how_to_go_on(self):
+        said = self._summary(False, timer=False)
+        self.assertIn("sudo arx service install", said)
+        self.assertNotIn("arx-learn.timer", said)
 
     def test_a_healthy_or_unknown_timer_says_nothing(self):
         self.assertNotIn("próxima ejecución", self._summary(True))

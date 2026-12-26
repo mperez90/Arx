@@ -24,13 +24,13 @@ from arx.modules import auditrules, sensors  # noqa: E402
 # asm-generic/unistd.h y la tabla de arm de 32 bits): la referencia de la guardiana
 REF = {
     "x86_64": {"ptrace", "chmod", "fchmod", "fchmodat", "fchmodat2", "unshare", "clone", "openat", "open", "openat2",
-               "process_vm_readv", "process_vm_writev"},
+               "process_vm_readv", "process_vm_writev", "execve", "execveat"},
     "i386": {"ptrace", "chmod", "fchmod", "fchmodat", "fchmodat2", "unshare", "clone", "openat", "open", "openat2",
-             "process_vm_readv", "process_vm_writev"},
+             "process_vm_readv", "process_vm_writev", "execve", "execveat"},
     "aarch64": {"ptrace", "fchmod", "fchmodat", "fchmodat2", "unshare", "clone", "openat", "openat2",
-                "process_vm_readv", "process_vm_writev"},
+                "process_vm_readv", "process_vm_writev", "execve", "execveat"},
     "arm": {"ptrace", "chmod", "fchmod", "fchmodat", "fchmodat2", "unshare", "clone", "openat", "open", "openat2",
-            "process_vm_readv", "process_vm_writev"},
+            "process_vm_readv", "process_vm_writev", "execve", "execveat"},
 }
 
 

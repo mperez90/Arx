@@ -518,6 +518,23 @@ class TheSetCarriesItsPlace(unittest.TestCase):
         self.assertIn("gone", bpflsm.SEC_ANY_FD)
         self.assertLessEqual({"lead", "gone"}, set(bpflsm.SEC_OPTIONAL), "un conjunto de antes no los lleva")
 
+    def test_no_loop_takes_the_name_of_a_parameter_still_in_use(self):
+        """En todo el paquete: un bucle no reutiliza el nombre de un parámetro que se lee después de él."""
+        import ast
+        import pathlib
+        found = []
+        for path in sorted(pathlib.Path(bpflsm.__file__).parents[1].rglob("*.py")):
+            for fn in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                args = {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
+                names = [n for n in ast.walk(fn) if isinstance(n, ast.Name)]
+                for loop in (n for n in ast.walk(fn) if isinstance(n, (ast.For, ast.AsyncFor))):
+                    taken = args & {n.id for n in ast.walk(loop.target) if isinstance(n, ast.Name)}
+                    later = {n.id for n in names if isinstance(n.ctx, ast.Load) and n.lineno > loop.end_lineno}
+                    found += [f"{path.name}:{loop.lineno} {fn.name} {n}" for n in sorted(taken & later)]
+        self.assertEqual(found, [])
+
     def test_create_names_its_gate_and_closes_gone(self):
         upd = {}
         made = iter(range(40, 80))
