@@ -24,7 +24,6 @@ from collections import Counter
 from arx.i18n import tr
 from arx.modules import nethooks, vitals
 from arx.redact import printable
-from arx.textio import textlines
 
 IFLA_LINK, IFLA_MASTER, IFLA_LINKINFO, IFLA_LINK_NETNSID, INFO_KIND = 5, 10, 18, 37, 1
 RTM_NEWNEIGH, RTM_GETNEIGH, RTM_NEWNSID, RTM_GETNSID = 28, 30, 88, 90
@@ -148,8 +147,8 @@ def nsid_of(pid: int) -> int | None:
 # ── de quién es ──────────────────────────────────────────────────────────────
 def _owner(pid: int) -> tuple[str, str]:
     """(quién, cómo se le llama) del contenedor de ese proceso."""
-    from arx.modules import containers, imds, netcover
-    path = (textlines(containers._cgroup(pid)) or [""])[-1].split("::", 1)[-1].strip("/")
+    from arx.modules import containers, imds, kubenode, netcover
+    path = kubenode._where(containers._cgroup(pid))
     return imds.principal({"uid": os.stat(f"{containers.PROC_ROOT}/{int(pid)}").st_uid, "via": "host"}, path, netcover.image_of)
 
 
