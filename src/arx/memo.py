@@ -85,6 +85,12 @@ class Memo:
 
     clear = forget
 
+    def expire(self) -> None:
+        """Lo sabido se vuelve a calcular en la próxima pregunta; si entonces no se puede, con `stale` sigue valiendo."""
+        with self._lock:
+            self._known = type(self._known)((k, (v, float("-inf"))) for k, (v, _until) in self._known.items())
+            self._failing.clear()
+
     def _trim(self, d: dict) -> None:
         while len(d) > self.size:
             d.pop(next(iter(d)))

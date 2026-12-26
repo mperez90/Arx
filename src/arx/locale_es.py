@@ -9415,8 +9415,8 @@ ES = {
         'espacio de montaje',
     'root directory':
         'directorio raíz',
-    'account {user} asked for {n} different names under {domain} in {m} min: {why}':
-        'la cuenta {user} preguntó por {n} nombres distintos bajo {domain} en {m} min: {why}',
+    '{who} asked for {n} different names under {domain} in {m} min: {why}':
+        '{who} preguntó por {n} nombres distintos bajo {domain} en {m} min: {why}',
     'data hidden in DNS names goes out through any firewall that lets DNS out: that is a DNS tunnel (or a domain generator). Examples: {sample}. If it is yours: arx accept':
         'los datos escondidos en nombres DNS salen por cualquier cortafuegos que deje salir el DNS: eso es un túnel DNS (o un generador de dominios). Ejemplos: {sample}. Si es tuyo: arx accept',
     '{exe} (pid {pid}) talks to the public DNS resolver {ip} over port {port}':
@@ -10871,12 +10871,12 @@ ES = {
         "{p} no es un puerto (1-65535)",
     "a container or a host routed through this one also has a connection to it now: cutting it would cut it for them too":
         "un contenedor o un equipo enrutado a través de este también tiene ahora una conexión con él: cortarlo lo cortaría también para ellos",
-    "account {user} sent about {kb} KiB of information hidden in {n} new names under {domain} in the last {h} h":
-        "la cuenta {user} sacó unos {kb} KiB de información escondida en {n} nombres nuevos bajo {domain} en las últimas {h} h",
+    "{who} sent about {kb} KiB of information hidden in {n} new names under {domain} in the last {h} h":
+        "{who} sacó unos {kb} KiB de información escondida en {n} nombres nuevos bajo {domain} en las últimas {h} h",
     "a slow DNS tunnel asks few names at a time, but what it carries adds up: Arx keeps a day of memory per account and domain and counts the information in the names. Examples: {sample}. If it is yours: arx accept":
         "un túnel DNS lento pregunta pocos nombres cada vez, pero lo que lleva se acumula: Arx guarda un día de memoria por cuenta y dominio y cuenta la información de los nombres. Ejemplos: {sample}. Si es tuyo: arx accept",
-    "account {user} spread about {kb} KiB of random-looking names over {n} domains in the last {h} h ({domains})":
-        "la cuenta {user} repartió unos {kb} KiB de nombres de aspecto aleatorio entre {n} dominios en las últimas {h} h ({domains})",
+    "{who} spread about {kb} KiB of random-looking names over {n} domains in the last {h} h ({domains})":
+        "{who} repartió unos {kb} KiB de nombres de aspecto aleatorio entre {n} dominios en las últimas {h} h ({domains})",
     "a DNS tunnel that rotates its domains stays below every per-domain limit; added up per account, the random-looking names are what it carries. If it is yours: arx accept":
         "un túnel DNS que rota de dominio se queda por debajo de cada límite por dominio; sumados por cuenta, los nombres de aspecto aleatorio son lo que lleva. Si es tuyo: arx accept",
     "a call home with a fixed rhythm that keeps changing its port on the same address: legitimate clients keep theirs":
@@ -12342,6 +12342,32 @@ ES = {
         "un contenedor tiene una dirección propia: mira cuál de ellos arrancó o cambió el último",
     "few services need one: check what opened it and whether it came with an update":
         "pocos servicios necesitan uno: mira qué lo abrió y si llegó con una actualización",
+    'container image {name}':
+        'la imagen de contenedor {name}',
+    'Kubernetes pod {name}':
+        'el pod de Kubernetes {name}',
+    'a program Arx could not identify, through {via},':
+        'un programa que Arx no pudo identificar, a través de {via},',
+    'off in the configuration ({key})':
+        'desactivado en la configuración ({key})',
+    '▸ gate: who asks the local DNS resolver for each name, noted in the kernel':
+        '▸ gate: quién pide cada nombre al resolutor DNS local, apuntado en el kernel',
+    '⚠ gate: who asks the local DNS resolver cannot be noted ({e})':
+        '⚠ gate: no se puede apuntar quién pregunta al resolutor DNS local ({e})',
+    '  DNS askers     {v}':
+        '  quién pide DNS {v}',
+    'who asks the local resolver is noted':
+        'se apunta quién pregunta al resolutor local',
+    'who asks the local resolver is not known: {why}':
+        'no se sabe quién pregunta al resolutor local: {why}',
+    'containers with DNS of their own are not seen: {why}':
+        'no se ven los contenedores con DNS propio: {why}',
+    '{n} container(s) watched from inside':
+        '{n} contenedor(es) mirados desde dentro',
+    '{n} DNS queries or answers over the limit were counted but not examined':
+        '{n} consultas o respuestas de DNS por encima del límite, contadas pero sin examinar',
+    "this kernel's BTF lacks what Arx reads from a message":
+        'al BTF de este kernel le falta lo que Arx lee de un mensaje',
     "the containers of the network {name}": "los contenedores de la red {name}",
     "the tunnel {name}": "el túnel {name}",
     "what goes through it has no account behind it, and the machine at the other end decides where it goes. A VPN, a cluster network or a "
@@ -13865,6 +13891,8 @@ ES = {
         "tiene uid 0: es el administrador con otro nombre",
     "it is in the {group} group: {what}":
         "está en el grupo {group}: {what}",
+    "its SSH keys changed {d} day(s) ago, before Arx looked at it ({file})":
+        "sus llaves SSH cambiaron hace {d} día(s), antes de que Arx la mirase ({file})",
     "its SSH keys changed {d} day(s) ago ({file})":
         "sus llaves SSH cambiaron hace {d} día(s) ({file})",
     "it logged in from {origin}, a network Arx had not seen for it ({day})":
@@ -15361,6 +15389,10 @@ ES = {
         'contenla, o di que es legítima (con tu código: queda en el registro)',
     'account {user} ({level}) has what does not fit: {list}':
         'la cuenta {user} ({level}) tiene lo que no encaja: {list}',
+    'nothing says someone is misusing it, but it is easier to take than it should be: ask for a key or a second factor, or say it is legitimate':
+        'nada dice que alguien la use mal, pero es más fácil de tomar de lo que debería: pide una llave o un segundo factor, o di que es legítima',
+    'Arx was not here yet when those keys changed, so it cannot say who did it: check that each one belongs to someone you know, or say it is legitimate':
+        'Arx aún no estaba cuando cambiaron esas llaves, así que no puede decir quién lo hizo: comprueba que cada una es de alguien que conoces, o di que es legítima',
     'signals like these are how a stolen or planted account shows: contain it, or say it is legitimate':
         'señales así son como se nota una cuenta robada o plantada: contenla, o di que es legítima',
     'Nothing to accept.':
@@ -15421,6 +15453,94 @@ ES = {
         'NO se contuvo la cuenta {name}: no se pudo hacer nada del plan.',
     'The details, on the server:  arx users contain {name}':
         'El detalle, en el servidor:  arx users contain {name}',
+    'putting the page back is yours to do: only you know which copy is the good one':
+        'devolver la página a su sitio te toca a ti: solo tú sabes qué copia es la buena',
+    'restarting the service clears the code and the evidence with it: keep a copy of the process first':
+        'reiniciar el servicio quita el código y también la prueba: guarda antes una copia del proceso',
+    '{ip} called {url} ({status}): the first request for a script the web server itself wrote {d} days ago':
+        '{ip} llamó a {url} ({status}): la primera petición a un script que escribió el propio servidor web hace {d} días',
+    'code or data that goes to an outside address from a page runs in the browser of every visitor: that is how card numbers and passwords are taken from a site. Look at that file and at who wrote it; if the change is yours: arx accept':
+        'el código de una página que habla con una dirección externa se ejecuta en el navegador de cada visitante: así se roban tarjetas y contraseñas en un sitio. Mira ese fichero y quién lo escribió; si el cambio es tuyo: arx accept',
+    'the program that answers the visitors changed what it runs, and no person or deployment did it: it keeps running after a restart. Compare it with your copy; if it does this on its own: arx accept':
+        'el programa que atiende a los visitantes cambió lo que ejecuta, y no lo hizo ninguna persona ni un despliegue: sigue ahí tras un reinicio. Compáralo con tu copia; si lo hace él solo: arx accept',
+    'the web server put {host}, an outside address that this site never used, in {path}':
+        'el servidor web puso {host}, una dirección externa que este sitio nunca había usado, en {path}',
+    '{path} now uses {host}, an outside address that this site never used, and no person or deployment wrote it':
+        '{path} usa ahora {host}, una dirección externa que este sitio nunca había usado, y no lo escribió ninguna persona ni un despliegue',
+    'the web server rewrote {n} pages of {root} and it was not an update':
+        'el servidor web reescribió {n} páginas de {root} y no era una actualización',
+    'many pages changed at once by the server itself, without a panel update or a deployment: see what they have in common; if the change is yours: arx accept':
+        'muchas páginas cambiadas a la vez por el propio servidor, sin una actualización desde el panel ni un despliegue: mira qué tienen en común; si el cambio es tuyo: arx accept',
+    'an application rewrote its own code: {path}':
+        'una aplicación reescribió su propio código: {path}',
+    'an application wrote new code for itself: {path}':
+        'una aplicación se escribió código nuevo: {path}',
+    'the web server wrote hidden code that runs by itself in {path}':
+        'el servidor web escribió en {path} código oculto que se ejecuta solo',
+    'the file decodes text and runs it: a page of the site has no reason to hide what it does. Compare it with your copy; if the change is yours: arx accept':
+        'el fichero descifra un texto y lo ejecuta: una página del sitio no tiene por qué ocultar lo que hace. Compárala con tu copia; si el cambio es tuyo: arx accept',
+    'the web server replaced the front page of the site: {path}':
+        'el servidor web sustituyó la portada del sitio: {path}',
+    'its title is another one and no deployment did it: a defaced site looks like this. Look at the page; if the change is yours: arx accept':
+        'su título es otro y no lo hizo un despliegue: así se ve un sitio desfigurado. Mira la página; si el cambio es tuyo: arx accept',
+    'the web server added a script to an existing page: {path}':
+        'el servidor web añadió un script a una página que ya existía: {path}',
+    'a page that the server rewrites on its own, with a script it did not have, can be code put in it by someone else. Look at what it loads; if the change is yours: arx accept':
+        'una página que el servidor reescribe por su cuenta, con un script que no tenía, puede llevar código puesto por otro. Mira qué carga; si el cambio es tuyo: arx accept',
+    '{unit}: the application is using code that was deleted after loading it: {path}':
+        '{unit}: la aplicación usa código que se borró después de cargarlo: {path}',
+    'code that lives only in the memory of the process answers visitors and leaves no file to find; it goes away with a restart, and so does the evidence. Keep a copy of the process before restarting the service, then look for how it got in. If it is a tool of yours (monitoring, a library): arx accept':
+        'el código que solo vive en la memoria del proceso atiende a los visitantes sin dejar un fichero que encontrar; se va con un reinicio, y la prueba con él. Guarda una copia del proceso antes de reiniciar el servicio y busca después por dónde entró. Si es una herramienta tuya (monitorización, una biblioteca): arx accept',
+    '{unit}: an agent was loaded into the running Java process, which was not started with one':
+        '{unit}: se cargó un agente en el proceso de Java en marcha, que no arrancó con ninguno',
+    '{unit}: the Node debugger is open on port {port}, and the process was not started with it':
+        '{unit}: el depurador de Node está abierto en el puerto {port}, y el proceso no arrancó con él',
+    '{unit}: the application runs native code from memory, with no file: {path}':
+        '{unit}: la aplicación ejecuta código nativo desde memoria, sin fichero: {path}',
+    '{unit}: the application began to do what it never did: {what}':
+        '{unit}: la aplicación empezó a hacer lo que nunca hacía: {what}',
+    '{unit}: a PHP worker has been on the same request for {m} min, and a script that the web server wrote and someone called then was deleted: {path}':
+        '{unit}: un trabajador de PHP lleva {m} min en la misma petición, y un script que escribió el servidor web y alguien llamó entonces ya está borrado: {path}',
+    '{unit}: a PHP worker has been on the same request for {m} min and started {exe}, which the service had never run':
+        '{unit}: un trabajador de PHP lleva {m} min en la misma petición y lanzó {exe}, que el servicio nunca había ejecutado',
+    'it started {exe}':
+        'lanzó {exe}',
+    '{unit}: a PHP worker has been on the same request for {m} min and started {exe}':
+        '{unit}: un trabajador de PHP lleva {m} min en la misma petición y lanzó {exe}',
+    'if you expected that update there is nothing to do: from now on it is part of what Arx knows of this site. If nobody updated anything, look at those files and at who wrote them':
+        'si esperabas esa actualización, no hay nada que hacer: desde ahora forma parte de lo que Arx conoce de este sitio. Si nadie actualizó nada, mira esos ficheros y quién los escribió',
+    'an update of {path} brought {host}, an outside address that this site did not use':
+        'una actualización de {path} trajo {host}, una dirección externa que este sitio no usaba',
+    'an update of {path} brought {n} outside addresses that this site did not use: {hosts}':
+        'una actualización de {path} trajo {n} direcciones externas que este sitio no usaba: {hosts}',
+    '{path} still uses {host}, an outside address that this site never used, and the update it looked part of never came':
+        '{path} sigue usando {host}, una dirección externa que este sitio nunca usaba, y la actualización de la que parecía parte '
+        'no llegó',
+    '{path} still has hidden code that runs by itself, and the update it looked part of never came':
+        '{path} sigue teniendo código oculto que se ejecuta solo, y la actualización de la que parecía parte no llegó',
+    'a few files of that package changed and the rest did not: that is not how an update ends. Look at that file and at who wrote '
+    'it, because this runs in the browser of every visitor; if the change is yours: arx accept':
+        'cambiaron unos pocos ficheros de ese paquete y el resto no: así no termina una actualización. Mira ese fichero y quién lo '
+        'escribió, porque se ejecuta en el navegador de cada visitante; si el cambio es tuyo: arx accept',
+    '{what} (and {n} more addresses)': '{what} (y {n} direcciones más)',
+    'other files of the same package are changing too: if it is an update, Arx will say so when it is whole. If nobody is '
+    'updating it, look at that file and at who wrote it: this runs in the browser of every visitor':
+        'también están cambiando otros ficheros del mismo paquete: si es una actualización, Arx lo dirá cuando esté entera. '
+        'Si nadie lo está actualizando, mira ese fichero y quién lo escribió: esto se ejecuta en el navegador de cada visitante',
+    '{path}, a file that the site builds by itself, uses {host}, which the site did not use':
+        '{path}, un fichero que el sitio genera solo, usa {host}, que el sitio no usaba',
+    'a site that compiles or joins its own files repeats in them what its pages and its settings say. Look at where that address comes from if you do not know it; if it is yours: arx accept':
+        'un sitio que compila o junta sus propios ficheros repite en ellos lo que dicen sus páginas y sus ajustes. Mira de dónde sale esa dirección si no la conoces; si es tuya: arx accept',
+    'an update brought code that is decoded before it runs: {path}':
+        'una actualización trajo código que se descodifica antes de ejecutarse: {path}',
+    'an update replaced code of the application: {path}':
+        'una actualización sustituyó código de la aplicación: {path}',
+    'it started {exe}, which it had never run':
+        'lanzó {exe}, que nunca había ejecutado',
+    'it connected to an address it had never used':
+        'se conectó a una dirección que nunca había usado',
+    'and it had just loaded new code after a long time without any':
+        'y acababa de cargar código nuevo tras mucho tiempo sin hacerlo',
     # 0.1.3 · la memoria de los servicios frente a sus ficheros (memint)
     'restarting the service gives it back the code of its files: do it from another session, after keeping the evidence; Arx does not stop the service people log in with':
         'al reiniciar el servicio vuelve a tener el código de sus ficheros: hazlo desde otra sesión, después de guardar las pruebas; Arx no para el servicio con el que se entra',

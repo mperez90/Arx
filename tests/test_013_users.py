@@ -355,9 +355,9 @@ class Signals(Tree):
                 "integrity_files": {"/home/bob/.ssh/authorized_keys": {"ok": True, "g": "authorized_keys_users",
                                                                        "canon": [["key", "ssh-ed25519", other_fp, ""]]}}}
         bob = self.inv(base=base)["bob"]
-        self.assertIn("keys_recent", self.codes(bob))
+        self.assertIn("keys_before", self.codes(bob))
         self.assertIn("key_after_seal", self.codes(bob))
-        self.assertIn("hace 3 día(s)", next(s["text"] for s in bob["signals"] if s["code"] == "keys_recent"))
+        self.assertIn("hace 3 día(s)", next(s["text"] for s in bob["signals"] if s["code"] == "keys_before"))
 
     def test_what_counts_is_what_the_keys_file_says_not_its_date(self):
         path = os.path.join(self.root, "home/bob/.ssh/authorized_keys")
@@ -372,18 +372,22 @@ class Signals(Tree):
             known = {"seeded_at": "2026-01-01T00:00:00Z", "accounts": {"bob": {"uid": 1005, "initial": True, **entry}}}
             ctx = self.ctx(known=known)
             bob = {a["name"]: a for a in users.inventory(ctx, note=False)}["bob"]
-            return "keys_recent" in self.codes(bob), users._keys_state(bob, known["accounts"]["bob"], ctx)
+            said = {"keys_recent", "keys_before"} & set(self.codes(bob))
+            return said, users._keys_state(bob, known["accounts"]["bob"], ctx)
 
         at(3)
         recent, keys = look({})
-        self.assertTrue(recent)                                         # ya estaba y es reciente: se dice
+        self.assertEqual(recent, {"keys_before"})                       # ya estaba y es reciente: se dice
+        self.assertEqual(look({"keys": keys}), ({"keys_before"}, keys))
+        self.assertEqual(look({"initial": False})[0], {"keys_recent"})  # una cuenta creada con Arx aquí
         keys = {f: {**k, "at": NOW - 30 * 86400} for f, k in keys.items()}
-        self.assertEqual(look({"keys": keys}), (False, keys))           # se reescribió igual (un agente de la nube)
+        self.assertEqual(look({"keys": keys}), (set(), keys))           # se reescribió igual (un agente de la nube)
         with open(path, "a", encoding="utf-8") as f:
             f.write(key_line(b"another")[0] + "\n")
         at(300)
         recent, now = look({"keys": keys})
-        self.assertEqual((recent, [k["at"] for k in now.values()]), (True, [NOW]))   # cambió, diga lo que diga su fecha
+        self.assertEqual(recent, {"keys_recent"})                       # cambió, diga lo que diga su fecha
+        self.assertEqual([(k["at"], "before" in k) for k in now.values()], [(NOW, False)])
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
         with open(host, "w", encoding="utf-8") as f:
@@ -393,9 +397,9 @@ class Signals(Tree):
         at(0.5)
         self.assertTrue(look({})[0])
         at(300)
-        self.assertTrue(look({"keys": {}})[0])                          # Arx ya había mirado y ese fichero no estaba
+        self.assertEqual(look({"keys": {}})[0], {"keys_recent"})        # Arx ya había mirado y ese fichero no estaba
         os.rename(path, path + ".x")
-        self.assertEqual(look({"keys": keys}), (False, keys))           # falta un rato y vuelve igual: no cambió nada
+        self.assertEqual(look({"keys": keys}), (set(), keys))           # falta un rato y vuelve igual: no cambió nada
 
     def test_new_account_outside_a_window_and_inside_one(self):
         known = {"seeded_at": "2026-01-01T00:00:00Z",

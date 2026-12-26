@@ -524,7 +524,7 @@ def ports(owners: _Owners, base: dict | None = None, rows: list[dict] | None = N
 
 
 def _said_by_triage(items: list[dict]) -> set[tuple[str, str]]:
-    """Lo que el triaje de cuentas ya dijo y no se cuenta dos veces: (fichero, «keys_recent») de una llave reciente,
+    """Lo que el triaje de cuentas ya dijo y no se cuenta dos veces: (fichero, «keys_recent» y «keys_before») de una llave reciente,
     (cuenta, «uid0_other») de una cuenta con uid 0 y (cuenta, «empty_password») de una contraseña vacía."""
     out = set()
     for it in items:
@@ -533,7 +533,7 @@ def _said_by_triage(items: list[dict]) -> set[tuple[str, str]]:
         ev, kind = it["evidence"], it.get("source_kind")
         f = str(ev.get("file") or "")
         if f.endswith(("/authorized_keys", "/authorized_keys2")):
-            out.add((f, "keys_recent"))
+            out |= {(f, "keys_recent"), (f, "keys_before")}
         elif kind == "uid0_account" and ev.get("account"):
             out.add((ev["account"], "uid0_other"))
         elif kind == "login_users" and ev.get("account"):

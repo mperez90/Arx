@@ -12,6 +12,7 @@ import importlib.util  # noqa: E402
 import io  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
@@ -141,6 +142,65 @@ class CheckSkips(unittest.TestCase):
         rc, err = self.check(self.run_case("test_runs"), path=os.path.join(tempfile.gettempdir(), "no-está-aquí.txt"))
         self.assertEqual(rc, rt.SKIPS_GREW)
         self.assertIn("no se puede leer", err)
+
+
+class InSeveralProcesses(unittest.TestCase):
+    """ARX_TESTS_JOBS: cada módulo entero en un solo proceso, todo una vez, y un fallo o un resto en cualquiera cuenta."""
+
+    @staticmethod
+    def tests(**modules):
+        out = []
+        for name, many in modules.items():
+            cls = type("T", (unittest.TestCase,), {"__module__": name, "runTest": lambda self: None})
+            out += [cls() for _ in range(many)]
+        return out
+
+    def test_the_parts_make_the_whole_and_keep_modules_together(self):
+        every = self.tests(a=9, b=1, c=4, d=4, e=2)
+        parts = [rt.shard_of(every, f"{k}/3") for k in (1, 2, 3)]
+        self.assertCountEqual([t for p in parts for t in p], every)
+        mods = [{type(t).__module__ for t in p} for p in parts]
+        self.assertEqual([len(p) for p in parts], [9, 6, 5])
+        self.assertFalse(mods[0] & mods[1] or mods[0] & mods[2] or mods[1] & mods[2])
+        self.assertEqual(rt.shard_of(every, ""), every)
+        with self.assertRaises(ValueError):
+            rt.shard_of(every, "4/3")
+
+    def test_how_many(self):
+        self.assertEqual(rt.jobs(["-v"], {rt.JOBS_ENV: "4"}), 4)
+        self.assertEqual(rt.jobs([], {}), 1)
+        self.assertEqual(rt.jobs(["-p", "test_x.py"], {rt.JOBS_ENV: "4"}), 1)
+        for bad in ("x", "0", "-2", "99"):
+            with self.assertRaises(ValueError):
+                rt.jobs([], {rt.JOBS_ENV: bad})
+
+    def run_it(self, **files):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "scripts"))
+        os.makedirs(os.path.join(d, "tests"))
+        shutil.copy2(os.path.join(ROOT, "scripts", "run_tests.py"), os.path.join(d, "scripts"))
+        for name, body in files.items():
+            with open(os.path.join(d, "tests", f"test_{name}.py"), "w", encoding="utf-8") as f:
+                f.write("import os, tempfile, unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n"
+                        f"        {body}\n")
+        env = {**os.environ, rt.JOBS_ENV: "2", "ARX_PRIVATE_TESTS": "off"}
+        env.pop("ARX_TESTS_SKIPS", None)
+        return subprocess.run([sys.executable, os.path.join(d, "scripts", "run_tests.py"), "-v"], env=env, text=True,
+                              capture_output=True, timeout=120)
+
+    def test_each_runs_once_and_nobody_below_inherits_the_split(self):
+        r = self.run_it(a="self.assertNotIn('ARX_TESTS_SHARD', os.environ)", b="self.assertNotIn('ARX_TESTS_JOBS', os.environ)")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for m in ("test_a", "test_b"):
+            self.assertEqual(len(re.findall(rf"^test_it \({m}\.T.* \.\.\. ok$", r.stderr, re.M)), 1, r.stderr)
+        self.assertIn("parte 2 de 2 (código 0)", r.stderr)
+
+    def test_a_failure_or_a_leftover_in_any_part_fails(self):
+        for bad, code in (("self.fail('no')", 1), ("tempfile.mkdtemp()", 3)):
+            for files in ({"a": bad, "b": "pass"}, {"a": "pass", "b": bad}):
+                with self.subTest(files=files):
+                    self.assertEqual(self.run_it(**files).returncode, code)
 
 
 class TheLists(unittest.TestCase):

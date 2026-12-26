@@ -351,6 +351,11 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                                   "until it is restored or replaced)"), True,
                             N_("code injected into an existing page: taking it out also takes the page down, so it "
                                "is your call")),
+    "web_page_modified": (0, N_("log and alert"), True,
+                          N_("putting the page back is yours to do: only you know which copy is the good one")),
+    "web_memory_code": (0, N_("log and alert"), True,
+                        N_("restarting the service clears the code and the evidence with it: keep a copy of the process "
+                           "first")),
     "web_scan": (0, N_("log and alert"), True, N_("a scan of the site is noise until something answers it")),
     # H21 (campo de rc3): la fuerza bruta SSH repartida por debajo del umbral; lo que se bloquea son sus direcciones
     "ssh_campaign": (0, N_("log and alert; each address of the campaign with enough proof is blocked on its own"), True,

@@ -459,18 +459,18 @@ def _keep(names) -> dict[str, list[str]]:
     return {n: items for n, items in saved.items() if items}
 
 
-def _load(scripts, names, lock: bool = True) -> bool:
+def _load(scripts, names, lock: bool = True, run=None) -> bool:
     """Carga el primero de esos guiones que entre, con lo que tienen esos conjuntos. Leerlo y volver a ponerlo va de una vez con el
     cerrojo de los bloqueos. Si algo no entra (un servicio que ya no está, algo de un conjunto que era de otra clase), se busca qué es
     con una copia y sin el cerrojo, que mientras tanto se puede bloquear y soltar, y se carga lo de entonces sin ello: lo que falte lo
-    repone el barrido desde el registro."""
+    repone el barrido desde el registro. `run`: quien carga el guion, si no es `nftrules._load`."""
     out: set[tuple[str, str]] = set()
     for script in filter(None, scripts):
         for searched in (False, True):
             with _blocks_lock() if lock else contextlib.nullcontext():
                 kept = _keep(names)
                 saved = {n: good for n, items in kept.items() if (good := [x for x in items if (n, _which(x)) not in out])}
-                if not (text := script(saved)) or nftrules._load(text):
+                if not (text := script(saved)) or (run or nftrules._load)(text):
                     if less := [f"{len(kept[n]) - len(saved.get(n, ()))} of {n}" for n in kept if saved.get(n) != kept[n]]:
                         vitals.swallowed("tablestate._load", RuntimeError(f"left out: {', '.join(less)}"))
                     return True
@@ -528,14 +528,14 @@ def _blocks_lock():
 
 def _whole(v: _View) -> bool:
     """La tabla entera, cuando no entra solo lo que falta."""
-    from arx.modules import profile
+    from arx.modules import dnsowner, profile
     from arx.modules.response import nft
     want = profile.enforced_now()
     cut = cutchain.text() if want else ""
     names = {n for name in v.pieces for n in _made(_groups()[name][1])} | {n for ls in v.ways.values() for n in _made(ls)}
     scripts = [_script(v, dark, extra) for dark in (True, False)
                for extra in dict.fromkeys((cut + "".join(w["text"] for w in want.values()), cut, ""))]
-    done = any(_load(scripts, kept) for kept in (names & v.table.sets.keys(), ()))
+    done = any(_load(scripts, kept, run=lambda text: dnsowner.remade(lambda: nftrules._load(text))) for kept in (names & v.table.sets.keys(), ()))
     if done:
         nft._tracking.update(ok_until=0.0, handle=None, epoch=nft._tracking["epoch"] + 1)   # los sensores ponen otra vez lo suyo
     return done

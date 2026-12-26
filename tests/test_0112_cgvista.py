@@ -11,6 +11,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import ast  # noqa: E402
+import errno  # noqa: E402
 import functools  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
@@ -453,12 +454,56 @@ class WithoutOpenat2(_Tree):
                 read()
         self.assertEqual(r.read("system.slice/arx-gate.service/cgroup.procs"), b"10\n")   # lo de al lado, sí
 
+    def test_the_root_itself_is_listed(self):
+        r = self.root()
+        names = sorted(os.listdir(self.d))
+        for _ in range(2):   # cada vez desde el principio
+            self.assertEqual(sorted(n for n, _dir, _ino in r.entries("")), names)
+            self.assertEqual(sorted(n for n, _dir in r.listdir("")), names)
+        self.assertIn("system.slice/arx.service", [d for d, _files in r.walk("")])
+
+    @unittest.skipIf(cgroupfs.O_PATH is None, "O_PATH solo en Linux")
+    def test_the_root_of_a_separate_copy_is_listed_too(self):
+        """La copia separada (open_tree) es un descriptor O_PATH: lo de debajo se abre desde él, él no se lee."""
+        from arx.modules import profile
+        r = self.root()
+        os.close(r.fd)
+        r.fd = os.open(self.d, cgroupfs.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        self.assertEqual(sorted(n for n, _dir, _ino in r.entries("")), sorted(os.listdir(self.d)))
+        with mock.patch.object(cgroupfs, "writable_tree", lambda: r):
+            self.assertEqual(profile._live_cgroups(fresh=True).get(self.ino("system.slice", "arx.service")),
+                             "system.slice/arx.service")
+            self.assertEqual(selfprotect.cg_path_of_id(self.ino("system.slice", "arx.service")), "system.slice/arx.service")
+            self.assertIsNone(selfprotect._cg_unlisted())
+
     def test_a_mount_higher_up_the_way(self):
         r = self.root(["system.slice"])
         with self.assertRaises(cgroupfs.ViewError):
             r.read("system.slice/arx.service/cgroup.procs")
         with self.assertRaises(cgroupfs.ViewError):
             r.stat("system.slice/arx.service")
+
+    def test_a_root_that_cannot_be_listed_is_said(self):
+        """Abierta pero sin poder listarla, no es «no corre nada»: el guardián lo dice una vez."""
+        from arx.modules import profile, sweepcache
+        r = self.root()
+
+        def broken(rel):
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        self.addCleanup(selfprotect._cgroot.update, dict(selfprotect._cgroot))
+        self.addCleanup(sweepcache.end_sweep)
+        with mock.patch.object(cgroupfs, "writable_tree", lambda: r), mock.patch.object(r, "_dir", broken), \
+                mock.patch.object(selfprotect.sys, "platform", "linux"), \
+                mock.patch.object(selfprotect.os, "geteuid", lambda: 0):
+            sweepcache.begin_sweep()
+            self.assertEqual(profile._live_cgroups(), {})
+            selfprotect._cgroot["told"] = None
+            said = selfprotect.cg_tree_findings()
+            self.assertEqual(len(said), 1)
+            self.assertIn("Bad file descriptor", said[0]["detail"])
+            self.assertEqual(selfprotect.cg_tree_findings(), [])
+        with mock.patch.object(cgroupfs, "writable_tree", lambda: r):
+            self.assertTrue(profile._live_cgroups())   # el fallo no se quedó en la memoria del barrido
 
     def test_a_mount_on_a_file(self):
         r = self.root(["system.slice/arx.service/cgroup.kill"])
@@ -1268,7 +1313,11 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/ctrescape.py", "_cgroup_has_own_mnt"): COPY,
         ("modules/ctrescape.py", "_cgroup_id"): COPY,
         ("modules/ctrescape.py", "cgroup_path_of"): COPY,
+        ("modules/dnsasked.py", "Asked.watch"): COPY,
         ("modules/dnsearly.py", "is_dns_watch"): NAME,
+        ("modules/dnsowner.py", "_cgroup_ids"): COPY,
+        ("modules/dnsowner.py", "_newborn"): COPY,
+        ("modules/dnsowner.py", "_scopes"): COPY,
         ("modules/doctor.py", "<module>"): CONST,
         ("modules/doctor.py", "check_host"): DOCTOR,
         ("modules/egress.py", "oldest_start"): COPY,
@@ -1343,6 +1392,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/selfprotect.py", "_at_unified"): VIEW,
         ("modules/selfprotect.py", "_cg_at"): VIEW,
         ("modules/selfprotect.py", "_cg_other_root"): OPEN,
+        ("modules/selfprotect.py", "_cg_unlisted"): COPY,
         ("modules/selfprotect.py", "_cg_view"): VIEW,
         ("modules/selfprotect.py", "_cgroup_id"): COPY,
         ("modules/selfprotect.py", "_cgroup_inodes"): COPY,

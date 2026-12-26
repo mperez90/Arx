@@ -36,6 +36,9 @@ Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v; varios -p: 
       ARX_TESTS_SKIPS=<lista>        falla (código 5) si se salta alguna prueba pública que no está en esa lista
                                      (una por línea: «módulo.Clase.prueba  # porqué»); lo de la lista que ya corre
                                      se dice para quitarlo
+      ARX_TESTS_JOBS=<n>             reparte los módulos en n procesos a la vez, cada uno con su temporal (un módulo
+                                     entero va siempre a uno solo); con -p o -k, y con lo privado en el mismo árbol,
+                                     un proceso como siempre
 """
 from __future__ import annotations
 
@@ -63,6 +66,8 @@ SEALED_ENV = "ARX_PRIVATE_LOG"
 PRIVATE_SIBLING = "arx-pruebas"
 SKIPS_ENV = "ARX_TESTS_SKIPS"
 SKIPS_GREW = 5
+JOBS_ENV = "ARX_TESTS_JOBS"
+SHARD_ENV = "ARX_TESTS_SHARD"      # «k/n», lo pone este lanzador a cada proceso: qué parte corre
 OFF = ("off", "none", "0", "no")
 # lo que nunca se lleva al árbol: cachés de compilación (se rehacen en el temporal) y lo del sistema
 SKIP = {"__pycache__", ".pytest_cache", ".ruff_cache", ".DS_Store"}
@@ -265,12 +270,34 @@ def file_patterns(argv: list[str]) -> tuple[list[str], list[str]]:
 
 
 class _Files(unittest.TestLoader):
-    def __init__(self, wanted: list[str]):
+    def __init__(self, wanted: list[str], shard: str = ""):
         super().__init__()
-        self.wanted = wanted
+        self.wanted, self.shard = wanted, shard
 
     def _match_path(self, path, full_path, pattern):
         return any(fnmatch.fnmatch(path, p) for p in self.wanted or [pattern])
+
+    def discover(self, *a, **k):
+        suite = super().discover(*a, **k)
+        return unittest.TestSuite(shard_of(list(_tests(suite)), self.shard)) if self.shard else suite
+
+
+def shard_of(tests: list, shard: str) -> list:
+    """De todas las pruebas, las del reparto `shard` («k/n»; vacío, todas): cada módulo, entero, al proceso que lleva
+    menos pruebas en ese momento, empezando por el que más tiene. El mismo reparto en los n procesos."""
+    if not shard:
+        return tests
+    k, n = (int(x) for x in shard.split("/"))
+    if not 1 <= k <= n:
+        raise ValueError(shard)
+    size = collections.Counter(type(t).__module__ for t in tests)
+    load, mine = [0] * n, set()
+    for module, many in sorted(size.items(), key=lambda x: (-x[1], x[0])):
+        i = load.index(min(load))
+        load[i] += many
+        if i == k - 1:
+            mine.add(module)
+    return [t for t in tests if type(t).__module__ in mine]
 
 
 def _inner(argv: list[str]) -> int:
@@ -278,12 +305,13 @@ def _inner(argv: list[str]) -> int:
     atexit.register(_say_leftovers)
     _trace(tempfile.gettempdir())
     start, public = "tests", True
+    shard = os.environ.pop(SHARD_ENV, "")       # las pruebas que lanzan este mismo lanzador no lo heredan
     if argv[:1] == ["--start"]:
         start, argv, public = argv[1], argv[2:], False
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if "-v" in argv else 1)
     wanted, argv = file_patterns([a for a in argv if a != "-v"])
     prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", start, *argv],
-                         testRunner=runner, testLoader=_Files(wanted), exit=False)
+                         testRunner=runner, testLoader=_Files(wanted, shard), exit=False)
     if not _say_fds() or not prog.result.wasSuccessful():
         return 1
     # con lo privado dentro, sus saltos no son de ninguna lista pública
@@ -367,14 +395,16 @@ def _load(start: str, patterns: list[str]) -> list:
 def _inner_public(argv: list[str]) -> int:
     """La suite pública, a la vista como siempre; antes de correr, deja la lista de lo que cargó (argv[0])."""
     ids_out, argv = argv[0], argv[1:]
+    shard = os.environ.pop(SHARD_ENV, "")
     atexit.register(_say_leftovers)   # el último en salir (ver _inner)
     _trace(tempfile.gettempdir())
     patterns, verbose, failfast = _sealed_args(argv)
     tests = _load(os.path.abspath("tests"), patterns)
-    with open(ids_out, "w", encoding="utf-8") as f:
-        json.dump(sorted(t.id() for t in tests), f)
+    if shard in ("", "1/" + shard.partition("/")[2]):       # todos cargan lo mismo: lo dice el primero
+        with open(ids_out, "w", encoding="utf-8") as f:
+            json.dump(sorted(t.id() for t in tests), f)
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if verbose else 1, failfast=failfast)
-    result = runner.run(unittest.TestSuite(tests))
+    result = runner.run(unittest.TestSuite(shard_of(tests, shard)))
     return check_skips(result) if _say_fds() and result.wasSuccessful() else 1
 
 
@@ -477,8 +507,70 @@ def _base() -> str:
 
 def _base_env(base: str) -> dict:
     default = os.path.join(base, DEFAULT)
-    return {**os.environ, "TMPDIR": base, "TEMP": base, "TMP": base,
+    inherited = {k: v for k, v in os.environ.items() if k not in (JOBS_ENV, SHARD_ENV)}
+    return {**inherited, "TMPDIR": base, "TEMP": base, "TMP": base,
             "ARX_STATE_DIR": os.path.join(default, "state"), "ARX_CONFIG_DIR": os.path.join(default, "config")}
+
+
+def jobs(argv: list[str], environ=os.environ) -> int:
+    """En cuántos procesos se reparte la suite pública: ARX_TESTS_JOBS, y uno si se pidió solo una parte (-p, -k…)."""
+    v = environ.get(JOBS_ENV, "").strip()
+    if not v or [a for a in argv if a != "-v"]:
+        return 1
+    if not v.isdigit() or not 1 <= int(v) <= 32:
+        raise ValueError(f"{JOBS_ENV}={v}")
+    return int(v)
+
+
+def _run_public(cmd: list[str], n: int, bases: list[str]) -> int:
+    """`cmd` (este lanzador con --inner…) en n procesos, cada uno con su parte y su temporal (se añade a `bases`: lo
+    borra quien llama). La salida del primero, a la vista; la de los demás, entera y seguida cuando acaban todos (y si
+    esto se interrumpe, el final de cada una). Devuelve el primer código que no sea 0."""
+    outs, procs, rcs = [], [], []
+    try:
+        for k in range(1, n + 1):
+            base = _base()
+            bases.append(base)
+            env = _base_env(base)
+            if n > 1:
+                env[SHARD_ENV] = f"{k}/{n}"
+            # con nombre: un fichero ya borrado en la salida de error de cada proceso no es lo normal, y hay pruebas que
+            # miran qué ficheros sin nombre tiene abiertos un proceso
+            out = tempfile.NamedTemporaryFile("w+", encoding="utf-8", errors="replace", prefix="arx-tests-out-") \
+                if k > 1 else None
+            outs.append(out)
+            procs.append(subprocess.Popen([sys.executable, os.path.abspath(__file__), *cmd], cwd=ROOT, env=env,
+                                          stdout=out, stderr=subprocess.STDOUT if out else None))
+        rcs = [p.wait() for p in procs]
+        for k, (out, rc) in enumerate(zip(outs, rcs), 1):
+            if out:
+                out.seek(0)
+                print(f"\n▸ parte {k} de {n} (código {rc})", file=sys.stderr, flush=True)
+                shutil.copyfileobj(out.file, sys.stderr)
+                sys.stderr.flush()
+    except BaseException:
+        for k, (out, p) in enumerate(zip(outs, procs), 1):
+            if p.poll() is None:
+                p.terminate()
+            if out:
+                out.seek(0)
+                print(f"\n▸ parte {k} de {n}, sin acabar:", *out.read().splitlines()[-40:], sep="\n", file=sys.stderr,
+                      flush=True)
+        for p in procs:
+            p.wait()
+        raise
+    finally:
+        for out in outs:
+            if out:
+                out.close()
+    rc = next((c for c in rcs if c), 0)
+    for base in bases[-n:]:
+        left = _left(base, (DEFAULT, TREE))
+        if left:
+            print(f"\n✗ la suite dejó {len(left)} entrada(s) en el temporal ({base}); cada prueba debe borrar lo "
+                  f"suyo. Las primeras, con lo que tienen dentro: {left[:15]}", file=sys.stderr)
+            rc = rc or 3
+    return rc
 
 
 def _sealed(argv: list[str], priv: str, log: str) -> int:
@@ -495,17 +587,8 @@ def _sealed(argv: list[str], priv: str, log: str) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(log)), exist_ok=True)
     try:
         # 1. la pública, como siempre
-        base = _base()
-        bases.append(base)
         print("▸ suite pública (lo privado va aparte, con la salida sellada)", file=sys.stderr, flush=True)
-        r1 = subprocess.run([sys.executable, os.path.abspath(__file__), "--inner-public", ids, *argv], cwd=ROOT,
-                            env=_base_env(base))
-        rc = r1.returncode
-        left = _left(base, (DEFAULT,))
-        if left:
-            print(f"\n✗ la suite dejó {len(left)} entrada(s) en el temporal ({base}); cada prueba debe borrar lo "
-                  f"suyo. Las primeras, con lo que tienen dentro: {left[:15]}", file=sys.stderr)
-            rc = rc or 3
+        rc = _run_public(["--inner-public", ids, *argv], jobs(argv), bases)
         try:
             with open(ids, encoding="utf-8") as f:
                 npub = len(json.load(f))
@@ -575,12 +658,23 @@ def main(argv: list[str]) -> int:
               file=sys.stderr)
         return 2
     log = os.environ.get(SEALED_ENV, "").strip()
+    try:
+        many = jobs(argv)
+    except ValueError as e:
+        print(f"✗ {e}: un número de procesos, de 1 a 32", file=sys.stderr)
+        return 2
     if has_priv and log:
         return _sealed(argv, priv, log)
-    base = _base()
-    env = _base_env(base)
     keep = bool(os.environ.get("ARX_TESTS_KEEP_TMP"))
+    bases = []
     try:
+        if not has_priv and many > 1:
+            why = "apagadas" if explicit else f"no hay {priv}"
+            print(f"▸ suite pública sola (pruebas privadas: {why}), en {many} procesos", file=sys.stderr, flush=True)
+            return _run_public(["--inner", *argv], many, bases)
+        base = _base()
+        bases.append(base)
+        env = _base_env(base)
         start = []
         if has_priv:
             # las pruebas, desde el árbol; el directorio de trabajo, el de siempre (el repositorio)
@@ -604,7 +698,8 @@ def main(argv: list[str]) -> int:
         return r.returncode
     finally:
         if not keep:
-            shutil.rmtree(base, ignore_errors=True)
+            for b in bases:
+                shutil.rmtree(b, ignore_errors=True)
 
 
 if __name__ == "__main__":

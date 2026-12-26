@@ -717,6 +717,8 @@ class GuardLoop(Base):
 
 
 SOFT_CALLS = {
+    # lo que se sabe de cada web (raíces de aplicación, libro de rutas, páginas); sin disco sigue en memoria y se reintenta
+    "modules/webapps.py:note", "modules/webbook.py:flush", "modules/webpages.py:_save",
     # los reinicios por memoria; sin disco solo se pierde el espaciado entre reinicios
     "modules/vitals.py:memory_restart_done",
     # revisión A6: las credenciales de privwatch al parar; sin disco, el arranque siguiente hace su foto como antes
