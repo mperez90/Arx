@@ -13,7 +13,9 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import cnsilence, fusefence, privcontent, privwatch  # noqa: E402
+from arx import config  # noqa: E402
+from arx.modules import (cnsilence, execfanwatch, fusefence, intrusion, privcontent, privwatch,  # noqa: E402
+                         procsig, response)
 from test_0112_cob_kernel import FakeProc, cn_msg  # noqa: E402
 
 MS = 1_000_000
@@ -51,6 +53,8 @@ class Base(unittest.TestCase):
             m = mock.patch.object(privwatch, name, new)
             m.start()
             self.addCleanup(m.stop)
+        self.missed = mock.patch.object(execfanwatch, "missed", return_value=False).start()   # no falta ningún aviso
+        self.addCleanup(mock.patch.stopall)
         self.p.add(1, 0, 1, uids=(0,) * 4, exe="/usr/lib/systemd/systemd", cgroup="init.scope")
         self.p.add(200, 1, 150, uids=(ME,) * 4, exe=self.bash, loginuid=ME)
         self.runs(300, self.bash)
@@ -73,6 +77,7 @@ class Base(unittest.TestCase):
             d.clear()
         privwatch._creds[pid] = (ME,) * 4
         privwatch.take()
+        privcontent.reset()
 
     def why(self, pid=300):
         return (privwatch.justification(pid) or {}).get("why")
@@ -366,8 +371,11 @@ class ReadAfterTheNext(Base):
     def opened(self, path, ns, then=None, pid=300, birth=500, applies=True):
         """Lo que se apuntó del aviso de fanotify de un programa que da poderes."""
         st = os.stat(path)
+        prev = privcontent._ran.get(pid)
+        if prev and prev["then"] is None:
+            prev["then"] = ns
         privcontent._ran[pid] = {
-            "birth": birth, "at": time.monotonic(), "ns": ns, "path": path, "applies": applies, "then": then,
+            "birth": birth, "at": time.monotonic(), "ns": ns, "path": path, "applies": applies, "then": then, "prev": prev,
             "st": mock.Mock(st_uid=0, st_gid=0, st_mode=st.st_mode, st_dev=st.st_dev, st_ino=st.st_ino)}
 
     def noted(self, at=1001 * MS, inside=False):
@@ -482,6 +490,32 @@ class InItsPlace(ReadAfterTheNext):
                     self.opened(path, ns, applies=applies)
                 self.assertEqual(self.uid()["target"]["exe"], self.tool)
 
+    def test_and_then_another_that_gives_them(self):
+        """`doas su -`: el segundo, ya como root, no recibe nada del suyo; se lo dio el primero."""
+        doas = os.path.join(self.p.root, "doas")
+        open(doas, "w").close()
+        os.chmod(doas, 0o4755)
+        self.gives[doas] = "suid"
+        for first, second in ((doas, self.su), (doas, doas)):
+            for now in (second, self.tool):
+                with self.subTest(second=second, now=now):
+                    self.fresh()
+                    privcontent.reset()
+                    privwatch._ended[300] = 990 * MS
+                    self.runs(300, now, uids=(0,) * 4, aux=auxv(0, 0, 0, 0, secure=0))
+                    self.opened(first, 995 * MS)
+                    self.opened(second, 1004 * MS)
+                    self.assertIsNone(self.uid())
+                    privwatch.on_exec(300, 1002 * MS)
+                    self.assertEqual((privwatch._why[(300, 500)]["exe"], privwatch.take()), (doas, []))
+
+    def test_the_second_is_not_the_first(self):
+        """El primero se abrió en un exec que ya había terminado, y el que corre no recibió nada: es del que corre."""
+        self.runs(300, self.su, uids=(0,) * 4, aux=auxv(0, 0, 0, 0, secure=0))
+        self.opened(self.su, 985 * MS)
+        self.opened(self.su, 1004 * MS)
+        self.assertEqual(self.uid()["target"]["exe"], self.su)
+
     def test_its_exec_has_to_have_ended(self):
         """El aviso de que terminó ya estaba en la cola: leída entera sin él, el cambio es de lo que corre."""
         self.opened(self.su, 995 * MS)
@@ -508,6 +542,115 @@ class InItsPlace(ReadAfterTheNext):
         privwatch._await[300]["lost"] = True
         privwatch.feed(b"", idle_ns=1012 * MS)
         self.assertEqual((self.why(), privwatch.take()), ("suid-unverified", []))
+
+
+class NotSeen(Base):
+    """Lo mismo, cuando falta el aviso que dice qué programa se abrió: no hay lector, o se perdieron avisos."""
+    opened = ReadAfterTheNext.opened
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1010 * MS
+        self.stops = mock.patch.object(procsig, "send", return_value=True).start()
+        self.dropped()
+
+    def dropped(self):
+        self.fresh()
+        self.missed.return_value = True
+        privwatch._ended[300] = 990 * MS
+        self.runs(300, self.tool, uids=(0,) * 4, aux=auxv(0, 0, 0, 0, secure=0))
+
+    def test_it_warns_and_stops_nothing(self):
+        for admins, sev in (({0}, "high"), ({0, ME}, "med")):
+            with self.subTest(sev):
+                self.dropped()
+                privwatch.set_admins(admins, nonadmins={ME} - admins)
+                self.assertIsNone(self.uid(enforce=True))
+                self.assertEqual(privwatch.take(), [])
+                privwatch.on_exec(300, 1002 * MS)
+                f, = privwatch.take()
+                self.assertEqual((f["kind"], f["sev"], f["harm"], f["target"]["via"], f["target"]["stopped"]),
+                                 ("uid_elevation", sev, [], "unseen", False))
+                self.assertEqual((f["fp_key"], self.why()), (f"uid_elevation|unseen|{self.tool}|test", "unseen"))
+                self.assertNotIn(300, privwatch._marked)
+                self.assertIsNone(privwatch.on_uid(300, 0, 0, 1003 * MS, enforce=True))
+                privwatch.on_exec(300, 1005 * MS)
+                self.assertEqual(privwatch.take(), [])
+        self.stops.assert_not_called()
+
+    def test_with_its_notice_there_is_no_doubt(self):
+        self.opened(self.su, 995 * MS, 1004 * MS)
+        self.assertIsNone(self.uid())
+        privwatch.on_exec(300, 1002 * MS)
+        self.assertEqual((self.why(), privwatch.take()), ("suid-unverified", []))
+
+    def test_without_the_end_of_an_exec_it_is_stopped(self):
+        """Ninguno terminó tras el cambio: no pasó por un programa que ponga otro en su lugar."""
+        def ends():
+            privwatch.feed(b"", idle_ns=1013 * MS)
+
+        for name, then in (("la cola, vacía", ends), ("otro cambio", lambda: self.uid(real=0, ts=1003 * MS, enforce=True)),
+                           ("un hijo", lambda: privwatch.on_fork(300, 301, True)),
+                           ("un exec de después", lambda: privwatch.on_exec(300, 1011 * MS))):
+            with self.subTest(name), mock.patch.dict(privwatch._state, enforce_fn=lambda: True):
+                self.dropped()
+                self.stops.reset_mock()
+                self.assertIsNone(self.uid(enforce=True))
+                with mock.patch.object(privwatch, "_contain_later", privwatch._push):
+                    then()
+                self.assertTrue(self.stops.called)
+                self.assertEqual(self.why(), "none")
+
+    def test_what_has_not_the_shape_of_an_exec_is_stopped_at_once(self):
+        with mock.patch.object(privwatch, "_contain_later", privwatch._push):
+            self.assertEqual(self.uid(real=0, enforce=True)["sev"], "crit")
+        self.assertTrue(self.stops.called)
+
+    def test_with_lost_notices_too(self):
+        """Falta también el del final de su exec: lo que llegue después no lo desmiente."""
+        for name, then in (("la cola", lambda: privwatch.feed(b"", idle_ns=1013 * MS)),
+                           ("otro cambio", lambda: privwatch.on_uid(300, 0, 0, 1003 * MS)),
+                           ("termina", lambda: privwatch.on_exit(300))):
+            for opened, want in ((False, ["unseen"]), (True, [])):
+                with self.subTest(name, opened=opened), mock.patch.object(privwatch, "_lossy", lambda: True):
+                    self.dropped()
+                    privcontent.reset()
+                    if opened:
+                        self.opened(self.su, 995 * MS, 1004 * MS)
+                    self.assertIsNone(self.uid())
+                    then()
+                    self.assertEqual([f["target"]["via"] for f in privwatch.take()], want)
+
+    def test_when_one_can_be_missing(self):
+        mock.patch.stopall()
+        lines = ("1 0 8:1 / / rw - ext4 /dev/sda1 rw", "2 1 8:2 / /data rw - ext4 /dev/sda2 rw",
+                 "3 1 0:40 / /home rw,nosuid - nfs4 nas:/home rw")
+        usr, snap = "4 1 0:41 / /usr rw - nfs4 nas:/usr rw", "5 1 7:0 / /snap/snapd/9 ro - squashfs /dev/loop0 ro"
+        for why, more, at, state, want in (
+                ("todo marcado", (), {"8:1": 1.0}, {}, False), ("sin lector", (), {"8:1": 1.0}, {"running": False}, True),
+                ("se perdió alguno", (), {"8:1": 1.0}, {"whole_from": 12.0}, True), ("la raíz, sin marcar", (), {}, {}, True),
+                ("uno que no se puede marcar", (usr,), {"8:1": 1.0}, {}, True),
+                ("uno recién montado", (snap,), {"8:1": 1.0}, {}, True),
+                ("y marcado después", (snap,), {"8:1": 1.0, "7:0": 12.0}, {}, True),
+                ("y marcado antes", (snap,), {"8:1": 1.0, "7:0": 10.0}, {}, False),
+                ("lo de debajo de otro", (usr.replace("0:41", "8:1"),), {"8:1": 1.0}, {}, False),
+                ("uno que no los da", (snap.replace(" ro -", " ro,nosuid -"),), {"8:1": 1.0}, {}, False)):
+            table = config.parse_mountinfo("\n".join((*lines, *more)))
+            with self.subTest(why), mock.patch.dict(execfanwatch._marked_at, at, clear=True), \
+                    mock.patch.dict(execfanwatch._state, {"running": True, "whole_from": 10.0, **state}), \
+                    mock.patch.object(config, "mount_table", return_value=table):
+                self.assertIs(execfanwatch.missed(11.0, ("/usr/bin/", "/snap/")), want)
+        with mock.patch.dict(execfanwatch._state, {"running": True, "whole_from": 10.0}), \
+                mock.patch.object(config, "mount_table", return_value=None):
+            self.assertTrue(execfanwatch.missed(11.0, ("/usr/bin/",)))
+
+    def test_it_is_only_evidence(self):
+        self.assertIsNone(self.uid(enforce=True))
+        privwatch.on_exec(300, 1002 * MS)
+        f, = privwatch.take()
+        self.assertEqual(intrusion.signal_of(f), (intrusion.PRIVESC, 2))
+        self.assertEqual(response.classify(f)["tier"], 0)
+        self.assertEqual(intrusion.signal_of({**f, "target": {**f["target"], "via": "connector"}})[1], 3)
 
 
 class Auxv(Base):

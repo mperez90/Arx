@@ -3733,6 +3733,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(accounts.process_claims, None)
             _quietly(response.note_clock, None)   # 04-M7: un salto del reloj mueve los plazos, no los vence de golpe
             _quietly(response.reconcile_intents, [])   # 03-H8: intenciones de un proceso que murió (la CLI, otro hilo)
+            _quietly(response.contain_owed, [])        # lo parado en el acto que no se pudo apuntar
             expired = _quietly(response.expire_blocks, [])  # auto-expira bloqueos Tier 1 vencidos
             _quietly(response.extend_frozen_accounts, 0)    # lo que una cuenta congelada abrió después
             _quietly(response.refresh_sshslow_ok, None)   # Y1: con un /64 frenado, lo legítimo de ahora sigue entrando

@@ -583,7 +583,7 @@ def _freeze_cgroup(path: str, on: bool) -> bool:
         return False
 
 
-CGROUP_FS = "/sys/fs/cgroup"
+CGROUP_FS = _base.CGROUP_FS
 _OWN_CG: list = [None]   # rev-cgvista3 (3b): la raíz de cgroup2 en un montaje propio de escritura del guardián
 
 

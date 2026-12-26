@@ -269,11 +269,11 @@ MARK=/run/arx/package-upgrade-active
 # 0.1.2 (U1): los ficheros que vigila el gate, a la forma que lee el cargador estricto, ANTES de cualquier otra orden
 # de la versión nueva (refresh-maintenance ya lee config.json). Lo que no se pueda pasar se dice aquí.
 if [ -d /etc/arx ]; then
-  /usr/bin/arx migrate-state || true
+  ARX_PKG_SCRIPT=1 /usr/bin/arx migrate-state || true
 fi
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
   # lo que falle se ve en la salida de dnf (nunca en silencio); los drop-ins de la autoprotección siguen puestos
-  if ! ARXOUT=\$(/usr/bin/arx service refresh-maintenance 2>&1); then
+  if ! ARXOUT=\$(ARX_PKG_SCRIPT=1 /usr/bin/arx service refresh-maintenance 2>&1); then
     echo "arx: refreshing Arx's units after the upgrade failed (they stay as they were; run  sudo arx service refresh-maintenance  again):" >&2
     printf '%s\n' "\$ARXOUT" | tail -n 5 | sed 's/^/arx:   /' >&2
   fi

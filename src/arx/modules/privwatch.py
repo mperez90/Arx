@@ -70,6 +70,7 @@ AWAIT_MAX_S = 60.0     # y lo más que se espera al que no se sabe si sigue dent
 LOSSY_S = 5.0          # sin lector propio: lo que dura la duda tras perder avisos
 AWAIT_MAX = 4096
 SETTLE_NS = 2_000_000  # un exec que ya había terminado al leer su cambio: lo que tarda su aviso en estar en la cola
+OPENING_S = 2.0        # lo que puede pasar entre que se abre un programa y su exec cambia las credenciales
 LOADING_NS = 50_000_000   # lo que puede llevar cargándose un programa que se lee en un procesador
 AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE = 11, 12, 13, 14, 23
 AUXV_MAX = 1024
@@ -940,25 +941,31 @@ def _late_fcaps(tgid: int, ts: int, proc: str) -> None:
         _fcaps[tgid] = (0 if (_status(tgid, proc) or {}).get("nonewprivs") else got[0] | _file_caps(tgid, proc), 0)
 
 
-def _gave(tgid: int, birth: int, want_gid: int | None, proc: str) -> tuple[str, str, os.stat_result] | None:
+def _gave(tgid: int, birth: int, want_gid: int | None, proc: str, ts: int) -> tuple[str, str, os.stat_result | None] | None:
     """Un programa que da poderes puede poner la orden en su lugar, en su mismo proceso (doas, pkexec, newgrp,
-    snap-confine), antes de que se lea el aviso del cambio: (ruta, lo que da, su fichero) del que ejecutó antes de lo que
-    corre ahora, si lo abrió después de terminar su exec anterior. Si no, el cambio llegó con ese exec ya terminado, y no
-    es suyo."""
-    from arx.modules import privcontent
-    r, run = privcontent.gave(tgid, birth), _exe_stat(tgid, proc)
-    if r is None or r["ns"] <= _ended.get(tgid, 0) or run is None or \
-            (run.st_dev, run.st_ino) == (r["st"].st_dev, r["st"].st_ino):
+    snap-confine), antes de que se lea el aviso del cambio (`ts`): (ruta, lo que da, su fichero) del primero que ejecutó
+    después de terminar su exec anterior, si ya corre otra cosa, aunque sea otro que también los da (`doas su -`). Uno de
+    antes no vale: el cambio llegó con ese exec ya terminado. («», «unseen», None): pudo haber uno, y falta su aviso."""
+    from arx.modules import execfanwatch, privcontent
+    (runs, read), run = privcontent.gave(tgid, birth), _exe_stat(tgid, proc)
+    if run is None:
         return None
-    given = _gives(r["st"], want_gid)
-    if given and r["path"] in _state["known_suid"]:
-        given = "learned"
-    elif given and not r["path"].startswith(SYSTEM_DIRS):
-        given = given + "-unverified" if r["applies"] else None
-    if not given:
-        return None
-    _queue_verify(r["path"])
-    return r["path"], given, r["st"]
+    for r in runs:
+        if r["ns"] <= _ended.get(tgid, 0) or \
+                (r["then"] is None and (run.st_dev, run.st_ino) == (r["st"].st_dev, r["st"].st_ino)):
+            continue
+        given = _gives(r["st"], want_gid)
+        if given and r["path"] in _state["known_suid"]:
+            given = "learned"
+        elif given and not r["path"].startswith(SYSTEM_DIRS):
+            given = given + "-unverified" if r["applies"] else None
+        if given:
+            _queue_verify(r["path"])
+            return r["path"], given, r["st"]
+    if not read or execfanwatch.missed(ts / 1e9 - OPENING_S, {
+            *SYSTEM_DIRS, *(os.path.dirname(p).rstrip("/") + "/" for p in _state["known_suid"])}):
+        return "", "unseen", None
+    return None
 
 
 _verified: dict = {}
@@ -1348,10 +1355,10 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
     want = gid if what == "gid" else None
     _late_fcaps(tgid, ts, proc)
     reason = program_reason(tgid, exe, want) or _ran_reason(tgid, birth, exe, want, proc)
-    before = _gave(tgid, birth, want, proc) if not reason and ids is not None and _exec_shape(ids, tid, tgid, want) else None
+    before = _gave(tgid, birth, want, proc, ts) if not reason and ids is not None and _exec_shape(ids, tid, tgid, want) else None
     runs, read = exe, _now_ns()
     if before:
-        exe, reason, _file = before
+        exe, reason, _file = before[0] or exe, *before[1:]
     w = {"tgid": tgid, "birth": birth, "ppid": ppid, "exe": exe, "origin": origin, "ts": ts, "what": what, "gid": gid,
          "why": reason, "gid_seen": what == "gid", "lost": ids is None or _lossy(), "due": ts + int(AWAIT_S * 1e9),
          "unsure": unsure, "runs": runs, "before": _ended.get(tgid, 0), "passed": bool(before), "doubt": bool(before),
@@ -1419,10 +1426,11 @@ def _ended_its_own(w: dict, end: int) -> bool:
     if st is not None and (st.st_dev, st.st_ino) == w["file"] and not (_status(tgid, proc) or {}).get("tracer"):
         return True
     from arx.modules import privcontent
-    r = privcontent.gave(tgid, w["birth"])
-    if r is None or r["path"] != w["exe"]:
+    runs = [r for r in privcontent.gave(tgid, w["birth"])[0] if r["path"] == w["exe"]]
+    if not runs:
         return True                        # sin su apunte, vale el orden de los avisos del conector
-    return r["ns"] > w["before"] and not (end and r["then"] is not None and r["then"] < end)
+    r = next((r for r in runs if r["ns"] > w["before"]), None)
+    return r is not None and not (end and r["then"] is not None and r["then"] < end)
 
 
 def _note_exec(tgid: int, proc: str) -> None:
@@ -1482,7 +1490,8 @@ def on_exit(tgid: int, enforce=None) -> None:
     if w is None:
         return
     from arx.modules import privcontent
-    if privcontent.ran(tgid, w["birth"], w["exe"]) is not None and (not w["doubt"] or _ended_its_own(w, 0)):
+    if w["passed"] and w["lost"] or \
+            privcontent.ran(tgid, w["birth"], w["exe"]) is not None and (not w["doubt"] or _ended_its_own(w, 0)):
         _its_exec(w)
     else:
         _not_its_exec(w, enforce)
@@ -1491,6 +1500,8 @@ def on_exit(tgid: int, enforce=None) -> None:
 def _its_exec(w: dict, enforce=None) -> dict | None:
     """El cambio era del exec de ese programa: queda apuntada la razón."""
     tgid, exe, origin = w["tgid"], w["exe"], w["origin"]
+    if w["why"] == "unseen":
+        return _unseen(w)
     if w["what"] == "uid" and os.path.basename(exe) in _SUDO and _sudo_chroot(_argv(tgid)):
         # CVE-2025-32463: `sudo -R <dir>` carga la NSS del chroot del usuario COMO ROOT antes de mirar sudoers. Quien
         # no administra no usa -R nunca: es el exploit, aunque sudo sea el de tu paquete
@@ -1505,9 +1516,22 @@ def _not_in_an_exec(tgid: int, enforce=None) -> dict | None:
     """Ese proceso hace algo que no se hace dentro de un exec, y no se vio terminar el suyo: el hallazgo. None si el
     aviso pudo perderse y lo que cargó dice que sí subió."""
     w = _await.pop(tgid)
-    if w["lost"] and _raised(tgid, w["gid"], _state["proc"]) is not False:
+    if w["lost"] and (w["passed"] or _raised(tgid, w["gid"], _state["proc"]) is not False):
         return _its_exec(w, enforce)
     return _not_its_exec(w, enforce)
+
+
+def _unseen(w: dict) -> dict | None:
+    """Tras el cambio terminó un exec, como cuando un programa que da poderes pone la orden en su lugar, y falta el aviso
+    que dice cuál era: se avisa, sin parar a nadie."""
+    tgid, birth, exe, origin = w["tgid"], w["birth"], w["runs"], w["origin"]
+    _note_why(tgid, birth, {"why": "unseen", "exe": exe, "uid": origin})
+    if w["unsure"]:
+        return None
+    f = elevation_finding(tgid, birth, w["ppid"], exe, origin, _name(origin) if origin is not None else None, w["what"],
+                          gid=w["gid"], via="unseen", crit=False)
+    _push(f)
+    return f
 
 
 def _not_its_exec(w: dict, enforce=None) -> dict | None:
@@ -1653,6 +1677,19 @@ def _inherit_mark(child: int, m: dict, enforce=None) -> dict | None:
     f["target"]["root_pid"] = root[0]
     _push(f)
     return f
+
+
+def forgive(pid: int, birth: int) -> None:
+    """La decisión final dejó seguir a ese proceso: ni él ni los de su misma escalada llevan ya la marca (sus hijos, los de
+    ahora y los que vengan, no se paran por venir de ella)."""
+    m = _marked.get(pid)
+    if not m or m.get("birth") != birth:
+        return
+    root = tuple(m.get("root") or (pid, birth))
+    for p, x in list(_marked.items()):
+        if p == pid or tuple(x.get("root") or (p, x.get("birth"))) == root:
+            _marked.pop(p, None)
+    _inherited.pop(root, None)
 
 
 STOP_MARKED_MAX = 64
@@ -1881,6 +1918,11 @@ def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | 
                     "the one that was checked", who=who, program=program or exe, pid=tgid)
         why = tr("a program that gives privileges is a reason to have them only if it is the one that was installed; "
                  "whoever ran it may not be who changed it")
+    elif via == "unseen":
+        detail = tr("account {who} became root (or took a privileged group) and Arx could not see which program gave it: "
+                    "it now runs {exe} (pid {pid}), and nothing was stopped", who=who, exe=exe or "?", pid=tgid)
+        why = tr("doas, pkexec or newgrp leave the command running in their place, and the notice that says which "
+                 "program was opened is missing: check that this account ran one of them")
     elif via == "inherited":
         detail = tr("{exe} (pid {pid}) was born from a process of account {who} that had just become root with no "
                     "reason: it carries the same escalation", exe=exe or "?", pid=tgid, who=who)
@@ -1899,14 +1941,17 @@ def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | 
                  "kernel bug, an abused capability); Arx stops it the instant the kernel reports the change")
     if stopped:
         detail += tr(" · stopped in {ms} ms", ms=latency) if latency is not None else tr(" · stopped")
-    return {"kind": "gid_elevation" if what == "gid" else "uid_elevation", "sev": "crit" if crit else "high",
-            "detail": detail, "why": why, "harm": [tr("it became root (or took a privileged group) with no reason")],
+    unseen = via == "unseen"
+    sev = "crit" if crit else "med" if unseen and _is_admin(origin) is True else "high"
+    return {"kind": "gid_elevation" if what == "gid" else "uid_elevation", "sev": sev, "detail": detail, "why": why,
+            "harm": [] if unseen else [tr("it became root (or took a privileged group) with no reason")],
             "target": {"pid": tgid, "start": birth, "births": {str(tgid): birth}, "exe": exe, "ppid": ppid,
                        "parent_exe": parent, "uid": origin, "account_admin": _is_admin(origin),
                        "user": user, "via": via, "stopped": stopped, **({"gid": gid} if gid is not None else {}),
                        **({"program": program} if program else {}),
                        **({"latency_ms": latency} if latency is not None else {})},
-            "fp_key": f"{'gid' if what == 'gid' else 'uid'}_elevation|{exe}|{who}|{tgid}|{birth}"}
+            "fp_key": f"{'gid' if what == 'gid' else 'uid'}_elevation|" + (
+                f"unseen|{exe}|{who}" if unseen else f"{exe}|{who}|{tgid}|{birth}")}
 
 
 # ── H5: alguien se engancha a quien guarda contraseñas o llaves ──────────────

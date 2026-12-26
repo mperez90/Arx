@@ -1321,6 +1321,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/recon.py", "<module>"): CONST,
         ("modules/recon.py", "_services_signature"): COPY,
         ("modules/response/actuators.py", "_throttle"): COPY,
+        ("modules/response/_base.py", "<module>"): CONST,
         ("modules/response/confinement.py", "_can_confine"): COPY,
         ("modules/response/confinement.py", "_restore_confinements"): COPY,
         ("modules/response/confinement.py", "_ssh_templates"): COPY,

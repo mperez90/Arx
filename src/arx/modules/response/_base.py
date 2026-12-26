@@ -11,6 +11,7 @@ from arx.i18n import tr
 from arx.modules import procid, procsig
 
 
+CGROUP_FS = "/sys/fs/cgroup"   # el mismo objeto en todas las partes (la fachada lo sustituye en todas a la vez)
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
 # B104 (en pruebas, 2026-12-13): el plazo nativo de nftables se contaba desde el `nft add` y el de Arx desde el
 # `register_block` de después: el kernel soltaba el elemento unos segundos ANTES que Arx, y un barrido que caía en ese

@@ -10,6 +10,7 @@ import errno  # noqa: E402
 import hashlib  # noqa: E402
 import io  # noqa: E402
 import shutil  # noqa: E402
+import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
@@ -162,6 +163,89 @@ class Orders(Units):
         with guard_mode:
             texts = service._units_to_refresh(service.sealed_units())
         self.assertEqual(texts, {p: self.texts[p] for p in (service.UNIT_PATH, service.DOWN_UNIT_PATH)})
+
+    def update(self):
+        quiet = mock.patch.multiple(service, _persist_audit_rules=lambda: None)
+        with mock.patch.object(service.runcmd, "run", lambda *a, **k: mock.Mock(returncode=0)), quiet, \
+                mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}):
+            self.ctl.clear()
+            return service.refresh_maintenance()
+
+    def test_an_update_brings_the_units_that_are_new_in_it(self):
+        new = (service.TXWATCH_UNIT_PATH, service.TXWATCH_TIMER_PATH, service.SCRUB_UNIT_PATH)
+        for p in new:
+            os.unlink(p)
+        config.write_json(config.state_dir() / "self.json", {p: s for p, s in self.seals().items() if p not in new})
+        self.assertEqual(self.update(), 0)
+        self.assertEqual({p: self.read(p).decode() for p in new}, {p: self.texts[p] for p in new})
+        self.assertEqual({p: self.seals()[p] for p in new}, {p: sha(self.texts[p]) for p in new})
+        self.assertIn(("enable", "--now", "arx-txwatch.timer"), self.ctl)
+        self.assertEqual([c for c in self.ctl if c[0] == "enable" and c[-1] != "arx-txwatch.timer"], [])
+        self.assertEqual(service.self_check(dropin_dirs=()), [])
+        self.assertEqual(self.update(), 0)
+        self.assertEqual(self.ctl, [])           # la siguiente ya no trae nada nuevo
+
+    def without_the_new(self, sealed=False):
+        new = (service.TXWATCH_UNIT_PATH, service.TXWATCH_TIMER_PATH, service.SCRUB_UNIT_PATH)
+        for p in new:
+            os.unlink(p)
+        if not sealed:
+            config.write_json(config.state_dir() / "self.json", {p: s for p, s in self.seals().items() if p not in new})
+        return new
+
+    ENABLE = ("enable", "--now", "arx-txwatch.timer")
+
+    def test_a_new_unit_ends_up_enabled_wherever_the_update_was_cut(self):
+        real = config.write_json
+
+        def cut_at(name):
+            def write(path, *a, **k):
+                if path.name == name:
+                    raise KeyboardInterrupt
+                return real(path, *a, **k)
+            return mock.patch.object(config, "write_json", write)
+        for cut in (cut_at(service.UNITS_OWED), cut_at(service.NEXT_SEALS), cut_at("self.json"),
+                    mock.patch.object(service, "enable_owed", side_effect=KeyboardInterrupt)):
+            with self.subTest(str(cut)):
+                self.without_the_new()
+                with cut, self.assertRaises(KeyboardInterrupt):
+                    self.update()
+                self.assertEqual(self.update(), 0)
+                self.assertIn(self.ENABLE, self.ctl)
+                self.assertEqual(service.self_check(dropin_dirs=()), [])
+                self.assertEqual((self.update(), self.ctl), (0, []))
+
+    def test_what_systemd_did_not_enable_is_enabled_later_by_the_guard(self):
+        self.without_the_new()
+        with mock.patch.object(service, "systemctl", lambda *a, **k: mock.Mock(returncode=1)):
+            self.assertEqual(self.update(), 1)                   # la orden lo dice
+            self.assertEqual(service.mended_findings(), [])
+        self.assertEqual(service.mended_findings(), [])
+        self.assertIn(self.ENABLE, self.ctl)
+        self.ctl.clear()
+        service.mended_findings()
+        self.assertEqual(self.ctl, [])
+
+    def test_what_a_downgrade_took_out_comes_back_with_the_update(self):
+        new = self.without_the_new(sealed=True)
+        with open(os.path.join(os.path.dirname(__file__), "..", "packaging", "pkg-stop.sh"), encoding="utf-8", newline="\n") as f:
+            sh = f.read().replace("/var/lib/arx", str(config.state_dir())).replace("/etc/systemd/system", self.u)
+        before = self.seals()
+        subprocess.run(["sh", "-c", sh + "\narx_unseal_units"], check=True)
+        gone = {p: s for p, s in before.items() if p in new}
+        self.assertEqual({**self.seals(), **gone}, before)
+        self.assertEqual([p for p in new if p in self.seals()], [])
+        self.assertEqual(oct(os.stat(config.state_dir() / "self.json").st_mode & 0o777), "0o600")
+        self.assertEqual(self.update(), 0)
+        self.assertTrue(all(os.path.exists(p) for p in new))
+        self.assertIn(self.ENABLE, self.ctl)
+        self.assertEqual(service.self_check(dropin_dirs=()), [])
+
+    def test_an_update_does_not_put_back_one_that_someone_took_away(self):
+        os.unlink(service.TXWATCH_TIMER_PATH)
+        self.assertEqual(self.update(), 0)
+        self.assertFalse(os.path.exists(service.TXWATCH_TIMER_PATH))
+        self.assertTrue([f for f in service.self_check(dropin_dirs=()) if service.TXWATCH_TIMER_PATH in f["detail"]])
 
     def test_the_gate_and_the_dns_watch_say_so_too(self):
         for mod in (gate, dnsearly):

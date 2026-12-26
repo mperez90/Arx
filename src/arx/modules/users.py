@@ -1784,6 +1784,9 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
         relaundered = rec is not None and rec.get("lvl") == "local" and rec.get("prev")
         if not registered:
             why = why or "unsealed"      # nada sellado aún (antes de la primera pasada de pkgseal)
+        elif rec.get("lvl") == "pending" and not rec.get("prev") and rec.get("ver") == st.get("version") and \
+                isinstance(store.get("tampered"), dict) and _manifest_matches(name, md5file):
+            why = why or "unverified"    # el sello se rehace entero contra la firma (ya lo dice en crítico): aún no le tocó
         elif rec.get("ver") == st.get("version") and rec.get("lvl") not in ("pending",) and not relaundered and \
                 _manifest_matches(name, md5file):
             # sellado al primer uso, aún sin verificar contra la firma; o instalado antes de Arx en una versión que ya
@@ -2241,11 +2244,18 @@ def _md5sums_of(name: str) -> list[str]:
     return [p for p in dict.fromkeys(out) if os.path.isfile(p)]
 
 
+def _listed_as(path: str) -> list[str]:
+    """Cómo puede venir esa ruta en un .md5sums (sin la barra): ella misma y, con /usr fusionado, la otra forma del mismo
+    fichero. Ubuntu 24.04 instala fuse3 como «bin/fusermount3» y el fichero es /usr/bin/fusermount3."""
+    from arx.modules import pkgdb
+    return [p.lstrip("/") for p in pkgdb.variants(path)]
+
+
 def _md5_line(md5file: str, path: str) -> str | None:
-    rel = path.lstrip("/")
+    rels = _listed_as(path)
     for line in _open_lines(md5file) or ():
         digest, _sp, fname = line.partition("  ")
-        if fname == rel:
+        if fname in rels:
             return digest.strip().lower()
     return None
 
@@ -2263,17 +2273,19 @@ def _claims_for(paths: list[str]) -> dict[str, list[tuple[str, str, str]]]:
         sig = (aptchain.DPKG_INFO, os.stat(aptchain.DPKG_INFO).st_mtime_ns)
     except OSError:
         return {}
-    wanted = {p.lstrip("/"): p for p in paths}
     memo = _claims_memo.get(sig) or {}
-    missing = {rel: p for rel, p in wanted.items() if p not in memo}
+    missing: dict[str, list[str]] = {}   # cómo puede venir → las rutas pedidas que son ese fichero (dos, si piden las dos formas)
+    for p in dict.fromkeys(paths):
+        for rel in _listed_as(p) if p not in memo else ():
+            missing.setdefault(rel, []).append(p)
     if missing:
-        found: dict[str, list] = {p: [] for p in missing.values()}
+        found: dict[str, list] = {p: [] for asked in missing.values() for p in asked}
         for md5file in sorted(glob.glob(f"{aptchain.DPKG_INFO}/*.md5sums")):
             name = os.path.basename(md5file)[:-len(".md5sums")]
             for line in _open_lines(md5file) or ():
                 digest, _sp, fname = line.partition("  ")
-                if fname in missing:
-                    found[missing[fname]].append((name, digest.strip().lower(), md5file))
+                for p in missing.get(fname, ()):
+                    found[p].append((name, digest.strip().lower(), md5file))
         memo = {**memo, **found}
         _claims_memo.clear()
         _claims_memo[sig] = memo
@@ -3297,9 +3309,9 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
             if is_new and not e.get("alerted"):
                 out.append(_new_account_finding(a, e.get("window") or win_now, str(e.get("first_seen") or "")))
                 e["alerted"] = _iso(now)
-            elif isinstance(prev, int) and prev != a["level"]:
+            elif isinstance(prev, int) and prev != a["level"] and not (prev == 0 and _only_running(a)):
                 out.append(_level_change_finding(a, prev, str(e.get("because") or ""), win_now, now))
-            e["level"], e["because"] = a["level"], a["because"]
+            e["level"], e["because"] = 0 if _only_running(a) else a["level"], a["because"]
         k["accounts"] = acc_k
         cost = round(time.monotonic() - t0, 3)
         k["recalc"] = {"at": _iso(now), "why": why, "cost_s": cost, "accounts": len(accounts), "watched": len(keys)}
@@ -3420,6 +3432,14 @@ def _new_account_finding(a: dict, win: dict, first_seen: str = "") -> dict:
                             "explain {user}", user=a["name"])),
             "target": {"user": a["name"], "uid": a["uid"], "level": lvl},
             "fp_key": f"{kind}|{a['name']}|{a['uid']}|{first_seen}"}
+
+
+def _only_running(a: dict) -> bool:
+    """¿Su nivel (Bajo) sale solo de tener un programa en marcha en este momento? El usuario _apt mientras corre apt: no
+    es un cambio de lo que puede hacer la cuenta, y para comparar cuenta como 0."""
+    gives = [p for p in a.get("paths") or [] if p["level"] >= 1]
+    return a["level"] == 1 and bool(gives) and all(p["code"] == "service" and not (p.get("evidence") or {}).get("units")
+                                                   for p in gives)
 
 
 def _level_change_finding(a: dict, prev: int, prev_because: str, win: dict, now: float) -> dict:

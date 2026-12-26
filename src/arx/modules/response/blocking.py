@@ -882,6 +882,21 @@ def undoable(now=None) -> list[dict]:
     return out
 
 
+def undo_ref(fp: str, now=None) -> str | None:
+    """Lo que `arx undo` recibe para soltar lo que Arx hizo por este aviso, o None si no hay nada suyo en vigor: es lo
+    que la alerta y `arx explain` ofrecen (se mira al enseñarlo: lo que ya se soltó no se ofrece)."""
+    fp, now = str(fp or ""), now or _base._now()
+    if not fp:
+        return None
+    for b in _load_blocks():
+        exp = _base._parse_dt(b.get("expires_at"))
+        if not _holds_until_human(b) and exp and exp <= now:
+            continue
+        if fp == str(b.get("fp") or "") or any(fp == str(m.get("fp") or "") for m in b.get("also") or []):
+            return fp[:10]
+    return None
+
+
 def release_confinement(fp_prefix: str, now=None) -> tuple[bool, str]:
     """Suelta un confinamiento sin enseñárselo a la base (eso es `arx accept`): si vuelve, se observa y se avisa."""
     now = now or _base._now()

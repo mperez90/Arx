@@ -531,6 +531,25 @@ class MaintenanceTests(Host):
 
 
 class BaselineTests(Host):
+    def test_a_baseline_that_is_still_learning_is_not_a_failure(self):
+        from arx.modules import baseline, doctor, service
+        with open(os.path.join(tempfile.mkdtemp(), "arx-learn.timer"), "w") as timer:
+            self.addCleanup(shutil.rmtree, os.path.dirname(timer.name), True)
+        with mock.patch.object(baseline, "load", lambda: {"meta": {"samples": 1, "sample_log": []}}):
+            with mock.patch.object(service, "AUTO_TIMER_PATH", timer.name):
+                c = doctor.check_baseline({})
+            self.assertEqual(c["status"], "warn")
+            self.assertIn("1 ", c["detail"])
+            with mock.patch.object(service, "AUTO_TIMER_PATH", timer.name + ".no"):
+                self.assertEqual(doctor.check_baseline({})["status"], "fail")
+            for days, want in ((11, "warn"), (13, "fail")):          # con los 3 días de serie: a los 12 ya no se sella sola
+                at = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+                with mock.patch.object(service, "AUTO_TIMER_PATH", timer.name), \
+                        mock.patch.object(baseline, "auto_state", lambda: {"started_at": at, "days": 3}):
+                    c = doctor.check_baseline({})
+                self.assertEqual(c["status"], want)
+            self.assertIn("arx learn --seal", c["fix"])
+
     def test_no_baseline_and_not_sealed_are_failures(self):
         self.base = None
         c = self.check("baseline")
