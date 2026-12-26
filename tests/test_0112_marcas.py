@@ -12,13 +12,14 @@ import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import bpflsm, selfprotect  # noqa: E402
+from arx.modules import bpflsm, coreguard, procguard, selfprotect  # noqa: E402
 
 SRCS = [os.path.join(os.path.dirname(__file__), "..", "src", "arx", "modules", f) for f in ("bpflsm.py", "bpflsm_hist.py")]
 
 
 def _marks() -> dict:
-    return {n: v for n, v in vars(bpflsm).items() if n.endswith("_MARK") and isinstance(v, int)}
+    return {(m.__name__.rsplit(".", 1)[1] + "." if m is not bpflsm else "") + n: v for m in (bpflsm, procguard, coreguard)
+            for n, v in vars(m).items() if n.endswith("_MARK") and isinstance(v, int)}
 
 
 class TheMarksOfWhatTheKernelDenies(unittest.TestCase):
@@ -40,7 +41,7 @@ class TheMarksOfWhatTheKernelDenies(unittest.TestCase):
         with open(SRCS[0], encoding="utf-8") as f:
             args = re.findall(r"mov_imm\(7, ([^)]+)\)", f.read())
         self.assertTrue(args)
-        self.assertEqual([a for a in args if not re.fullmatch(r"[A-Z_]+_MARK", a.strip())], [])
+        self.assertEqual([a for a in args if a.strip() not in _marks()], [])
 
     def test_the_earlier_programs_write_known_marks(self):
         """Los programas de versiones anteriores que el gate reconoce en un conjunto fijado (bpflsm_hist, tal como
@@ -55,7 +56,7 @@ class TheMarksOfWhatTheKernelDenies(unittest.TestCase):
         texts = {}
         for name, v in _marks().items():
             got = selfprotect.findings([{"action": "self_denied", "sig": v, "comm": "x", "sender": 7, "uid": 0,
-                                         "n": 1, "target": {}}])
+                                         "n": 1, "target": {} if "." not in name else 1}])
             self.assertTrue(got, name)
             texts[name] = (got[0]["detail"], got[0].get("why"))
             self.assertNotIn(f"señal {v}", got[0]["detail"], name)

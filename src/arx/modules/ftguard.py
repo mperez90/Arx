@@ -110,6 +110,7 @@ class Guard:
         self.cg = None                        # el gate: el programa que los mantiene (sysctlguard.SysctlGuard)
         self.early: list[dict] = []           # sus eventos de antes de la primera vuelta
         self.on = False                       # sin programas de Arx en este núcleo, no toca nada
+        self.found_off = False                # ¿había alguno sin poner cuando arrancó el gate?
         self.now: dict[str, dict] = {}        # clave → {value, ok, why}
         self._said: dict[str, dict] = {}      # clave → lo último que se contó
 
@@ -117,6 +118,8 @@ class Guard:
         """Al arrancar, antes de cargar nada: primero el del compilador, después el de las funciones. True si los dos
         están puestos (o este núcleo no los usa)."""
         self.on = bool(wanted) and bpflsm.available()[0]
+        self.found_off = self.on and any(now not in good and why != "missing" for good, (now, why) in
+                                         ((good, procsys.probe(key)) for key, good in SWITCHES.items()))
         self._look("start")
         return self.ok()
 
@@ -181,9 +184,11 @@ def _boot() -> float:
 class Runs:
     """¿Corren los programas de Arx? Se le pregunta a uno (`check` → bool, bpflsm.SelfGuard.check). Lo que pase sale como
     evento del gate con su tramo: desde la última vez que contestó hasta la primera que vuelve a hacerlo, en segundos
-    desde el arranque (CLOCK_BOOTTIME)."""
+    desde el arranque (CLOCK_BOOTTIME). `before` se llama en cuanto no contesta, antes de reponer nada, y `after` cuando
+    vuelve a contestar (gapcheck)."""
 
-    def __init__(self):
+    def __init__(self, before=None, after=None):
+        self.before, self.after = before, after
         self.ok: bool | None = None           # None: aún no se ha preguntado
         self.good_at: float | None = None     # la última vez que contestó
         self.gaps = 0                         # cuántas veces dejó de hacerlo
@@ -206,6 +211,8 @@ class Runs:
             return True
         if self.ok is not False:
             self.gaps += 1
+        if self.before is not None:
+            self.before()
         for key in SWITCHES:
             with contextlib.suppress(SwitchOff):       # lo que no se pueda poner lo cuenta su propio evento
                 switch_on(key, "check")
@@ -234,6 +241,8 @@ class Runs:
         longest = max((g for g in (gap, old["longest"]) if g is not None), default=None)
         self._back = {"at": time.time(), "what": "quiet", "ok": True, "from": old.get("from", self.good_at), "to": now,
                       "n": old["n"] + 1, "longest": longest}
+        if self.after is not None:
+            self.after()
 
     def drain(self) -> list[dict]:
         """Los eventos nuevos. Los tramos que ya terminaron, juntando los de un minuto."""
@@ -316,6 +325,27 @@ def status_lines(st: dict | None) -> list[str]:
         [tr("  kernel switch  ⚠ {what}: {todo}", what=what, todo=todo) for what, todo in sysctl_problems(st)]
 
 
+def set_at_boot(key: str) -> str | None:
+    """Qué le pone a esa clave otro valor al arrancar el servidor, dicho con lo que hay que hacer: el último fichero de
+    sysctl que la nombra (leídos como los lee systemd-sysctl) o, si no la nombra ninguno, la línea del núcleo. None si nada."""
+    from arx.modules import sysctls, tamper
+    name = dotted(key)
+    value, who = sysctls.at_boot().get(name) or (sysctls.cmdline_value(name), tr("the kernel command line"))
+    if value is None or key not in SWITCHES or str(tamper._num(value)) in SWITCHES[key]:
+        return None
+    return tr("{who} sets it to {value} when the server starts: take that out", who=who, value=value[:80])
+
+
+def _origin(key: str, phase: str | None) -> str:
+    """De dónde sale el valor que Arx cambió: lo que lo pone al arrancar, o por dónde mirar."""
+    if (found := set_at_boot(key)) is not None:
+        return found
+    if phase == "start":
+        return tr("it was like that when the gate started, and neither the sysctl files nor the kernel command line set it: "
+                  "look at what did (sudo journalctl -b)")
+    return tr("neither the sysctl files nor the kernel command line set it: look at who changes it (sudo journalctl)")
+
+
 def _program_finding(e: dict) -> dict:
     """El hallazgo de un evento del programa de sysctl: «evicted» (uno ajeno que se quitó) o «lost» (el de Arx no
     estaba)."""
@@ -355,10 +385,14 @@ def _quiet_finding(e: dict) -> dict:
 
 def findings(events: list[dict]) -> list[dict]:
     """Los hallazgos de los eventos `kernel_switch` del gate."""
+    from arx.modules import gapcheck
     out = []
     for e in events:
         if e.get("what") == "quiet":
             out.append(_quiet_finding(e))
+            continue
+        if e.get("what") == "checked":
+            out.append(gapcheck.finding(e))
             continue
         if e.get("what") in ("evicted", "lost"):
             out.append(_program_finding(e))
@@ -372,7 +406,7 @@ def findings(events: list[dict]) -> list[dict]:
             out.append({"kind": "kernel_switch", "sev": "high", "item": name, "target": target,
                         "detail": tr("{key} was {was}: Arx set it back to 1 (times: {n})", key=name, was=was,
                                      n=e.get("n") or 1),
-                        "why": tr("Arx's kernel programs need it at 1; look at who changes it (sysctl, /etc/sysctl.d)"),
+                        "why": tr("Arx's kernel programs need it at 1; {origin}", origin=_origin(key, e.get("phase"))),
                         "fp_key": f"kernel_switch|{name}|restored"})
         else:
             out.append({"kind": "kernel_switch", "sev": "crit", "item": name, "target": {**target, "why": e.get("why")},
@@ -380,6 +414,7 @@ def findings(events: list[dict]) -> list[dict]:
                                      "not loaded", key=name, value=e.get("now") if e.get("now") is not None else "?",
                                      why=_why_text(e.get("why"))),
                         "why": tr("the gate goes on with fanotify; to load them again: {cmd}",
-                                  cmd=tr("restart the server") if e.get("why") == "broken" else command(key)),
+                                  cmd=tr("restart the server") if e.get("why") == "broken" else command(key)) +
+                        (f"; {found}" if (found := set_at_boot(key)) else ""),
                         "fp_key": f"kernel_switch|{name}|off|{e.get('why')}"})
     return out

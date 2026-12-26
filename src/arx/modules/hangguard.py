@@ -36,6 +36,7 @@ import time
 PROC_TASK = "/proc/self/task"
 SCAN_S = 20.0
 HANG_S = 60.0          # misma espera de sistema de ficheros, sin CPU, tanto tiempo: colgado
+HOLD_S = 10.0          # esperando a que un grupo de fanotify de otro diga si un fichero se abre, tanto tiempo: se dice
 RESTART_S = 15 * 60.0  # colgado y sin remedio tanto tiempo: reinicio ordenado
 LEAK_MAX = 8           # hilos atrapados a la vez: reinicio ordenado
 RESTART_EXIT = 75      # EX_TEMPFAIL: systemd (Restart=always) lo vuelve a arrancar
@@ -46,16 +47,18 @@ KILLABLE_WAITS = frozenset({"nfs", "cifs", "smb", "9p", "p9_client", "ceph", "af
 # lo que en la espera del núcleo dice «sistema de ficheros que no contesta»
 _FS_WAITS = ("request_wait_answer", "fuse_", "nfs", "rpc_wait", "rpc_", "__rpc", "io_schedule", "folio_wait",
              "wait_on_page", "wait_on_buffer", "cifs", "smb", "9p", "p9_client", "ceph", "afs_")
+_FANOTIFY_WAITS = ("fanotify_handle_event", "fanotify_get_response")   # y no fanotify_read: el grupo propio, ocioso
 _PATH_LOCALS = ("path", "p", "exe", "source", "where", "src", "dst", "name", "target", "full", "cand")
 _lock = threading.Lock()
 _seen: dict[int, dict] = {}     # tid → {"key", "since", "cpu", "name", "acted"}
+_gate_seen: dict[tuple, dict] = {}      # (pid, tid) del gate → {"since", "cpu", "told"}
 _events: list[dict] = []        # hallazgos para el barrido (los recoge `take_findings`)
 _started = [False]
 
 
-def _task(tid: int) -> dict | None:
-    """Estado, CPU y espera del núcleo de un hilo de este proceso; None si ya no existe."""
-    base = f"{PROC_TASK}/{tid}"
+def _task(tid: int, tasks: str | None = None) -> dict | None:
+    """Estado, CPU y espera del núcleo de un hilo de este proceso (o del de `tasks`); None si ya no existe."""
+    base = f"{tasks or PROC_TASK}/{tid}"
     try:
         with open(f"{base}/stat", encoding="ascii", errors="replace", newline="\n") as f:
             rest = f.read().rsplit(")", 1)[1].split()
@@ -81,6 +84,8 @@ def fs_wait(info: dict) -> str | None:
     text = f"{info.get('wchan', '')}\n{info.get('stack', '')}".lower()
     if "fuse_dev_" in text:
         return None   # el lado del demonio (leer /dev/fuse esperando peticiones), no el de quien espera una respuesta
+    if any(marker in text for marker in _FANOTIFY_WAITS):
+        return "fanotify"
     for marker in _FS_WAITS:
         if marker in text:
             if "fuse" in marker or marker == "request_wait_answer":
@@ -200,13 +205,14 @@ def scan(now: float | None = None) -> list[dict]:
                 _seen[tid] = {"key": key, "since": now, "cpu": info["cpu"], "name": th.name, "acted": False}
                 continue
             blocked = now - s["since"]
-        if blocked < HANG_S:
+        if blocked < (HOLD_S if kind == "fanotify" else HANG_S):
             continue
         where, _py_path = python_where(th.ident)   # solo para decir dónde; nunca para atribuir (revisión L4, A1)
         path, mount = _attribute(tid, kind)
         if s["acted"] and blocked < RESTART_S:
             continue
-        ev = _remedy(th.name, kind, where, path, mount, blocked)
+        ev = _held(th.name, where, path, blocked) if kind == "fanotify" else \
+            _remedy(th.name, kind, where, path, mount, blocked)
         with _lock:
             if tid in _seen:
                 _seen[tid]["acted"] = True
@@ -221,12 +227,56 @@ def scan(now: float | None = None) -> list[dict]:
             _restart(th.name, kind, where, path, mount, blocked)
         if kind in KILLABLE_WAITS:
             killable += 1
+    for ev in _gate_held(now):
+        out.append(ev)
+        _emit(ev)
     if killable >= LEAK_MAX:
         _restart("*", "leak", f"{killable} threads", None, None, 0.0)
     with _lock:
         _events.extend(out)
         del _events[:-64]
     return out
+
+
+def _gate_held(now: float) -> list[dict]:
+    """Los hilos del gate que esperan lo mismo (HOLD_S): él no puede decirlo mientras espera. Una vez por espera."""
+    from arx.modules import selfprotect
+    out: list[dict] = []
+    try:
+        pid = selfprotect._main_pid("arx-gate.service")
+        tids = os.listdir(f"/proc/{pid}/task") if pid else []
+    except OSError:
+        tids = []
+    waiting = {}
+    for tid in tids:
+        info = _task(int(tid), f"/proc/{pid}/task")
+        if info is None or fs_wait(info) != "fanotify":
+            continue
+        s = _gate_seen.get((pid, tid))
+        s = s if s is not None and s["cpu"] == info["cpu"] else {"since": now, "cpu": info["cpu"], "told": False}
+        waiting[(pid, tid)] = s
+        if now - s["since"] >= HOLD_S and not s["told"]:
+            s["told"] = True
+            out.append(_held("arx-gate", f"tid {tid}", None, now - s["since"]))
+    _gate_seen.clear()
+    _gate_seen.update(waiting)
+    return out
+
+
+def _held(name: str, where: str, path: str | None, blocked: float) -> dict:
+    """Un hilo que espera a que otro programa diga si un fichero se abre, y quién puede ser."""
+    from arx.i18n import tr
+    from arx.modules import procguard
+    who = [h for h in procguard.permission_holders() if h["pid"] != os.getpid()]
+    names = ", ".join(f"{h['comm']} (pid {h['pid']})" for h in who[:8]) or "?"
+    return {"sev": "high", "kind": "sensor_hung", "item": path or name,
+            "detail": tr("Arx's {name} thread has been waiting for {s} s for another program to say whether a file opens "
+                         "({where}{at}). Programs that decide it here: {who}", name=name, s=int(blocked), where=where,
+                         at=f", {path}" if path else "", who=names),
+            "why": tr("an antivirus or application control that stops answering holds every program that opens a file; "
+                      "restart it"),
+            "target": {"thread": name, "wait": "fanotify", "where": where, "path": path, "holders": who[:8]},
+            "fp_key": "sensor_hung|fanotify"}
 
 
 def _attribute(tid: int, kind: str | None) -> tuple[str | None, dict | None]:

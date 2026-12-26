@@ -588,7 +588,8 @@ every Arx.
 - **Memory with root.** A lockdown of Arx's own, per session class, without the side effects of kernel lockdown:
   `/proc/kcore`, `/dev/mem`, BPF that reads kernel memory (refused at load time, so cgroup and XDP programs are not
   affected) or writes into another process, and reading the swap. Other eBPF tools, bpftrace and systemd installed as
-  packages keep working.
+  packages keep working. With self-protection on, reading the kernel's memory from any session, an administrator's
+  included, and hibernating need a window: `sudo arx protect modules unlock --minutes 10`, and repeat the command.
 - **Wipers.** Forty deletions in three folders within 20 seconds, counted per process, session and account, of other
   accounts' data, across data folders or under `/etc` and `/boot`, are frozen when a session that does not administer
   does it, or root or a service with something that backs it up; root or a service alone is a high alert. Slow wipers
@@ -622,6 +623,21 @@ every Arx.
 - **Your distribution's kdump keeps working.** Arx recognizes the crash kernel its service loads by its packages
   and by the initramfs its own tool generated, and every load or unload of a crash kernel is recorded with its unit,
   program and files. After changing kdump's configuration, `sudo arx protect modules unlock --kdump` accepts it.
+- **The same rules while the gate restarts.** Reading `/proc/kcore`, `/dev/mem` or the swap, kexec, hibernating and
+  loading a module without a signature the kernel accepts are also judged by the programs Arx leaves pinned in the
+  kernel. The swap needs a window from administrators and services too, except the system's own disk tools. A service or a
+  container that starts loading BPF programs able to read the kernel's memory, or setting kernel or user probes, needs a
+  window or your approval, except known agents from their packages. A program that already had the kernel's memory or the
+  swap open is told, with its name, and what systemd opens for a unit is judged as that unit's. What the server already used when self-protection was turned on (such modules, such agents,
+  hibernation) stays as it was; `sudo arx protect
+  hibernate allow` lets a computer hibernate without a window, and `arx setup` asks it once on a laptop.
+- **Two kernel settings Arx keeps.** Arx's kernel programs run with `kernel.ftrace_enabled` and `net.core.bpf_jit_enable`
+  at 1. The gate sets them before it loads anything, checks every second that its programs answer, and with self-protection
+  on the kernel accepts no other value. When one of them was off, the alert names the sysctl file or the kernel command line
+  that sets it at start.
+- **More of what surrounds Arx's processes.** The kernel also keeps their limits, priority, scheduling and `/proc` files,
+  refuses following them with `perf`, and holds writes to `/proc/sysrq-trigger` for a window (the high availability services
+  that were already running here only raise an alert). If a signal ends the gate outside a stop, it says so when it is back.
 - **Modules the kernel loads on demand.** When the running kernel lacks your distribution's fix for a known flaw that is
   reached through a module this server does not use (AF_ALG, IPsec ESP, RxRPC, the ebtables snat target), `arx proposals`
   offers not to load it (`modblock:…`), with what stops working; `arx undo` takes it back, and once the kernel is updated
@@ -781,6 +797,8 @@ every Arx.
 - With self-protection on and the bpf LSM, restarting through kexec needs a window (`sudo arx protect modules unlock`),
   also for a service that loads the kernel on its own; so does loading a different crash kernel after boot.
 - `sudo arx protect modules unlock` opens the window for the session that runs it: load from that same session.
+- With self-protection on and the bpf LSM, bpftrace, bcc, trace-cmd, `perf probe`, drgn and crash run from a session, and
+  hibernation, need that window too. Services are not affected.
 - A scan with only SYN evidence blocks only new connections from that address, not everything, and never towards the
   host's public ports.
 - A Landlock confinement proposed from now on also limits reads: the homes it was not seen using are out of reach.

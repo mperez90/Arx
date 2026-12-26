@@ -58,6 +58,7 @@ REVIEWED = {
     "modules.fusefence:_cache": KEYED,
     "modules.guard:_base_seen": STATE,
     "modules.guard:_sudoers_cache": KEYED,
+    "modules.hangguard:_gate_seen": STATE,
     "modules.hangguard:_seen": STATE,
     "modules.integrity:_cache": KEYED,
     "modules.integrity:_local_cache": KEYED,

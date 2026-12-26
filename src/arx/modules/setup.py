@@ -369,6 +369,18 @@ def _merge_secrets(current: dict, before: dict, wizard: dict) -> dict:
     return out
 
 
+def _hibernate_step(cfg: dict) -> str | None:
+    """Un portátil hiberna solo (la tapa, la batería): ¿sin pedir una ventana? Se pregunta una vez; vale cuando se activa la
+    autoprotección (coreguard.wanted) y después lo cambia «arx protect hibernate». None: no se pregunta."""
+    from arx.modules import coreguard
+    asked = "hibernate" in (cfg.get("kernel") if isinstance(cfg.get("kernel"), dict) else {})
+    if asked or not coreguard.can_hibernate() or not (coreguard.laptop() or "hibernate" in (_ANSWERS or {})):
+        return None
+    print(tr("\n   Hibernating writes the memory of this computer to its disk. Arx asks for a window to do it, unless you let "
+             "it\n   hibernate by itself (the lid, a low battery): then encrypt its swap."))
+    return "allow" if _ask(tr("   Let it hibernate by itself? (y/n)"), "n", key="hibernate").lower() in ("y", "s") else "ask"
+
+
 def _run() -> int:
 
     cfg = config.load_config_disk()
@@ -604,6 +616,8 @@ def _run() -> int:
                              "what is exposed and what leaks, and proposes fixes; it changes nothing (y/n)"),
                           tr("y") if interactive else "n", key="review_now").lower() in ("y", "s")
 
+    hibernate = _hibernate_step(cfg)
+
     # rc7, minuto cero: proteger desde ya, sin días de aprendizaje sin defensa. «Sí» por defecto ante una persona, como
     # root y con systemd (sin terminal, solo si se pide: instala un servicio)
     can_start = hasattr(os, "geteuid") and os.geteuid() == 0 and os.path.isdir("/run/systemd/system")
@@ -648,6 +662,8 @@ def _run() -> int:
             "network": {**net_prev, "participate": bool(net_join and providers)},
         }
     )
+    if hibernate is not None:
+        cfg["kernel"] = {**(cfg["kernel"] if isinstance(cfg.get("kernel"), dict) else {}), "hibernate": hibernate}
     config.save_config(cfg)
     # rc14 (lab de la CI): `store` se cargó al principio; el superadmin escribió su TOTP en secrets.json entre medias.
     # Sin esto, guardar `store` lo borraba y nadie podía entrar. Revisión 0.1.2, 07-#3: lo mismo con CUALQUIER secreto

@@ -59,6 +59,8 @@ HOOK_ARGS = {"read": ("id", "file"), "load": ("id",), "bpf": ("cmd", "attr"), "r
 PTRACE_MODE_ATTACH = 2
 BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID, BPF_LINK_GET_FD_BY_ID = 13, 14, 30
 OBJ_PROG, OBJ_MAP, OBJ_LINK = 1, 2, 3
+BPF_NEXT_ID = ((11, OBJ_PROG), (12, OBJ_MAP), (31, OBJ_LINK))        # pedir el siguiente: así se recorren
+ENOENT = 2
 BPF_MAP_TYPE_LRU_HASH = 9
 HELPER_CURRENT_TASK_BTF = 158
 HELPER_PROBE_READ_KERNEL_STR = 115
@@ -500,8 +502,15 @@ BPF_PROG_LOAD = 5
 # qué clases de programa preguntó (un bit cada una) y si lo apuntado es una pregunta (_question)
 LOADS_VALUE = 152
 L_EXE, L_CAPS, L_PPID, L_CG, L_BIRTH, L_MIXED, L_KINDS, L_FORM = 72, 96, 104, 112, 120, 128, 136, 144
-LOAD_DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "admin", 5: "unknown"}
-BPF_F_ENFORCE, BPF_F_KEXEC = 2, 4      # del estado: las cargas de BPF se niegan; kexec, con ventana para todos
+LOAD_DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "admin", 5: "unknown", 6: "locked",
+                7: "window"}
+# del estado: las cargas de BPF se niegan; kexec, con ventana para todos; y lo que lee la memoria del núcleo, para toda
+# sesión
+BPF_F_ENFORCE, BPF_F_KEXEC, BPF_F_KMEM = 2, 4, 8
+# los tipos de programa que siguen punteros del núcleo sin pedir ningún ayudante: kprobe, tracepoint, perf_event,
+# raw_tracepoint (y el que escribe), tracing, struct_ops, ext (hereda lo de aquel al que se engancha), lsm y syscall. Los
+# de red y los de cgroup, no: si piden bpf_probe_read_kernel lo ve kshield
+KMEM_TYPES = (2, 5, 7, 17, 24, 26, 27, 28, 29, 31)
 LV = -296                # el valor del registro de una carga, en la pila: [LV, LV+152) (debajo de lo de kguard.classify)
 # Lo que hace falta para cargar un programa que haga algo (cap_sys_admin, cap_bpf, cap_perfmon) o para engancharlo a la red
 # (cap_net_admin). Sin ninguna, el núcleo solo contesta si esa clase de programa existe
@@ -618,7 +627,7 @@ def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq
         # revisión 0.1.2 (bloque 3): la misma clase que kguard. Se niega solo a quien se COMPROBÓ que no administra (o a
         # un proceso que escaló sin razón), con la política en «enforce» y fuera de la ventana de una cuenta
         from arx.modules import kguard
-        out += kguard.classify(maps, LV + 24) + [
+        out += kguard.classify(maps, LV + 24) + _kmem_branch(off, state_fd, win_fd) + [
             b.mov_imm(7, 0), ("jeq_imm", 9, kguard.CLS_SERVICE, "lrec"),
             b.mov_imm(7, 4), ("jeq_imm", 9, kguard.CLS_ADMIN, "lrec"),
             b.mov_imm(7, 5), ("jeq_imm", 9, kguard.CLS_UNKNOWN, "lrec"),
@@ -651,6 +660,8 @@ def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq
             "lmore", b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
             *same, ("ja", "ltell"),
             "lmixed", b.st_dw(0, L_MIXED, 1),
+            # lo que se negó por la memoria del núcleo no lo tapa otra carga del mismo proceso que sí se dejó
+            b.ldx_dw(1, 0, 48), ("jne_imm", 1, 6, "lnewer"), ("jne_imm", 7, 6, "ltell"), "lnewer",
             b.ldx_dw(1, 10, LV + L_FORM), ("jeq_imm", 1, 0, "llast"), b.ldx_dw(1, 0, L_FORM), ("jeq_imm", 1, 0, "ltell"),
             "llast",
             *[x for i in (*range(8, L_MIXED, 8), L_KINDS, L_FORM) for x in (b.ldx_dw(1, 10, LV + i), b.stx_dw(0, 1, i))],
@@ -659,9 +670,62 @@ def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq
             b.ld_map_fd(1, seq_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "lseq"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
             "lseq",
+            ("jeq_imm", 7, 6, "deny"),
             ("jne_imm", 7, 1, "allow"),
             ("ja", "deny")]
     return out
+
+
+def _kmem_branch(off: dict, state_fd: int, win_fd: int | None) -> list:
+    """0.1.2: con la autoprotección puesta (BPF_F_KMEM), un programa que puede leer la memoria del núcleo (KMEM_TYPES)
+    pide la ventana a cualquier sesión, administre o no. Sesión es también lo que nació de un inicio de sesión o corre en
+    user.slice aunque su clase sea la de un servicio. r9 = la clase; deja la decisión en r7 y va a «lrec», o sigue."""
+    from arx.modules import kguard
+    return [b.st_w(10, -16, 0),
+            b.ld_map_fd(1, state_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "kmno"),
+            b.mov_reg(8, 0),
+            b.ldx_dw(2, 8, 24), b.and_imm(2, BPF_F_KMEM), ("jeq_imm", 2, 0, "kmno"),
+            b.ldx_dw(1, 10, LV + 40), kbrake_lsh(1, 32), b.rsh_imm(1, 32),
+            *[("jeq_imm", 1, t, "kmtype") for t in KMEM_TYPES], ("ja", "kmno"),
+            "kmtype",
+            ("jne_imm", 9, kguard.CLS_SERVICE, "kmsess"),
+            b.ldx_dw(2, 10, LV + 24), b.mov_imm(3, -1), b.rsh_imm(3, 32), ("jne_reg", 2, 3, "kmsess"),
+            b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP), b.ldx_dw(1, 8, 16), ("jne_reg", 0, 1, "kmno"),
+            "kmsess",
+            *_own_window(off, win_fd, LV - 8, 8, "kmwin", "kmdeny"),
+            "kmwin", b.mov_imm(7, 7), ("ja", "lrec"),
+            "kmdeny", b.mov_imm(7, 6), ("jne_imm", 9, kguard.CLS_NONADMIN, "lrec"), b.mov_imm(7, 1), ("ja", "lrec"),
+            "kmno"]
+
+
+def _walk_branch(off: dict, walk_fd: int) -> list:
+    """Pedir el id siguiente a uno: se apunta desde cuál y de qué clase, y se deja (`_listing`)."""
+    return ["walk",
+            *[x for cmd, cls in BPF_NEXT_ID for x in (b.mov_imm(4, cls), ("jeq_imm", 2, cmd, "walked"))],
+            "walked",
+            b.ldx_dw(3, 6, 8 * off["arg"]["attr"]), ("jeq_imm", 3, 0, "allow"),
+            b.ldx_w(3, 3, 0), b.stx_w(10, 3, -24), b.stx_w(10, 4, -20),         # attr->start_id
+            b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
+            b.ld_map_fd(1, walk_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
+            b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            ("ja", "allow")]
+
+
+def _listing(walk_fd: int | None, tag: str) -> list:
+    """r7 = 1 << 32 si este id lo pide quien recorre la lista (acaba de pedir el siguiente a uno menor, de la misma
+    clase: bpftool, perf), o 1 si lo pide suelto. Cada «siguiente» vale para un id. r9 = el id; [r10-16], la clase;
+    [r10-8], el proceso."""
+    if walk_fd is None:
+        return [b.mov_imm(7, 1)]
+    return [b.mov_imm(7, 1),
+            b.ld_map_fd(1, walk_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, tag + "one"),
+            b.ldx_w(1, 0, 4), b.ldx_w(2, 10, -16), ("jne_reg", 1, 2, tag + "one"),
+            b.st_w(0, 4, 0),
+            b.ldx_w(1, 0, 0), ("jgt_reg", 9, 1, tag + "next"), ("ja", tag + "one"),
+            tag + "next", kbrake_lsh(7, 32),
+            tag + "one"]
 
 
 ARX_AT = -48             # la clave de quien corre (bpflsm.current_ident), en la pila de bpf_program: [-48, -32)
@@ -673,18 +737,20 @@ def _is_arx(off: dict, procs_fd: int, yes: str, task_btf: bool) -> list:
             *b.is_ident(procs_fd, ARX_AT, yes)]
 
 
-def _hold_branch(off: dict, ids_fd: int, procs_fd: int, hold_fd: int, task_btf: bool) -> list:
+def _hold_branch(off: dict, ids_fd: int, procs_fd: int, hold_fd: int, task_btf: bool,
+                 walk_fd: int | None = None) -> list:
     """0.1.2 (gatepin, revisión Z2): mientras Arx crea sus objetos BPF, la clave (clase, 0) en `ids` cubre a todos los
     de esa clase: pedir uno por su id, solo Arx (un mapa recién creado tiene id antes de que Arx lo apunte). Lo negado
-    así se apunta en `hold` con el id pedido: Arx lo da por intento solo si el id era suyo (hold_attempts). [r10-16] es
-    la clase; [r10-12], el id pedido."""
+    así se apunta en `hold` con el id pedido y si fue suelto (1) o recorriendo la lista (2): Arx lo dice solo si el id
+    era suyo (hold_attempts). Se niega con EPERM: puede ser el mapa de otro, y ese sí existe. [r10-16] es la clase;
+    [r10-12], el id pedido."""
     return [
-        b.ldx_w(9, 10, -12),
         b.st_w(10, -12, 0),
         b.ld_map_fd(1, ids_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
         *_is_arx(off, procs_fd, "allow", task_btf),
-        b.stx_w(10, 9, -24), b.st_w(10, -20, 1),
+        *_listing(walk_fd, "hold"),
+        b.mov_reg(1, 7), b.rsh_imm(1, 32), b.add_imm(1, 1), b.stx_w(10, 1, -20), b.stx_w(10, 9, -24),
         b.ld_map_fd(1, hold_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
         b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
         ("ja", "deny"),
@@ -693,10 +759,12 @@ def _hold_branch(off: dict, ids_fd: int, procs_fd: int, hold_fd: int, task_btf: 
 
 def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd: int | None = None,
                 maps: dict | None = None, loads_fd: int | None = None, seq_fd: int | None = None,
-                hold_fd: int | None = None, win_fd: int | None = None, task_btf: bool = True,
-                grant: dict | None = None) -> bytes:
-    """Pedir por su id un descriptor de un programa, mapa o enlace de Arx: solo Arx. Con los mapas de cargas (0.1.2),
-    también cada BPF_PROG_LOAD (`_load_branch`). Con `hold_fd`, también lo que Arx está creando (_hold_branch).
+                hold_fd: int | None = None, win_fd: int | None = None, walk_fd: int | None = None,
+                task_btf: bool = True, grant: dict | None = None) -> bytes:
+    """Pedir por su id un descriptor de un programa, mapa o enlace de Arx: solo Arx. A los demás se les contesta que no
+    existe (ENOENT): quien recorre la lista (bpftool, perf) pasa al siguiente y ve los suyos; con EPERM paraba en el
+    primero de Arx. Con los mapas de cargas (0.1.2), también cada BPF_PROG_LOAD (`_load_branch`). Con `hold_fd`, también
+    lo que Arx está creando (_hold_branch). Con `walk_fd`, lo negado se cuenta aparte si es de una lista (_listing).
     `task_btf`: con bpf_get_current_task_btf (5.11+); sin él, la identidad se lee con probe_read_kernel. `grant`: las cargas
     las decide el gancho de bpfgrant; aquí, como mucho, se apunta qué se pide."""
     from arx.modules import bpfgrant
@@ -712,7 +780,9 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
         ("jeq_imm", 2, BPF_PROG_GET_FD_BY_ID, "byid"),
         ("jeq_imm", 2, BPF_MAP_GET_FD_BY_ID, "byid"),
         ("jeq_imm", 2, BPF_LINK_GET_FD_BY_ID, "byid"),
+        *([("jeq_imm", 2, cmd, "walk") for cmd, _cls in BPF_NEXT_ID] if walk_fd is not None else []),
         ("ja", "allow"),
+        *(_walk_branch(off, walk_fd) if walk_fd is not None else []),
         "byid",
         # la clave es (clase, id): programas, mapas y enlaces se numeran cada uno por su cuenta
         b.mov_imm(4, OBJ_PROG), ("jeq_imm", 2, BPF_PROG_GET_FD_BY_ID, "typed"),
@@ -723,23 +793,25 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
         b.ldx_dw(3, 6, 8 * off["arg"]["attr"]),
         ("jeq_imm", 3, 0, "allow"),
         b.ldx_w(3, 3, 0),                                        # attr->prog_id / map_id / link_id
-        b.stx_w(10, 3, -12),
+        b.stx_w(10, 3, -12), b.mov_reg(9, 3),
         b.ld_map_fd(1, ids_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
-        *([("jne_imm", 0, 0, "arxobj"), *_hold_branch(off, ids_fd, procs_fd, hold_fd, task_btf), "arxobj"] if hold_fd is not None
-          else [("jeq_imm", 0, 0, "allow")]),
+        *([("jne_imm", 0, 0, "arxobj"), *_hold_branch(off, ids_fd, procs_fd, hold_fd, task_btf, walk_fd), "arxobj"]
+          if hold_fd is not None else [("jeq_imm", 0, 0, "allow")]),
         *_is_arx(off, procs_fd, "allow", task_btf),
+        *_listing(walk_fd, "obj"),
         b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "first"),
-        b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
-        ("ja", "deny"),
+        b.atomic_add_dw(0, 7, 0),
+        ("ja", "gone"),
         "first",
-        b.st_dw(10, -24, 1),
+        b.stx_dw(10, 7, -24),
         b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
         b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-        *([("ja", "deny"), *loads] if loads else []),
-        "deny",
-        b.mov_imm(0, -b.EPERM),
+        "gone",
+        b.mov_imm(0, -ENOENT),
         b.exit_(),
+        *loads,
+        *(["deny", b.mov_imm(0, -b.EPERM), b.exit_()] if (loads and grant is None) or hold_fd is not None else []),
         "allow",
         b.mov_imm(0, 0),
         b.exit_()])
@@ -914,6 +986,8 @@ class ModGuard:
             self.seq_fd = self._map(4, 8, 1, b"arx_mod_seq", b.BPF_MAP_TYPE_ARRAY)
             # 0.1.2 (Z2): lo negado mientras Arx creaba sus objetos (tgid → id pedido, veces)
             self.hold_fd = self._map(4, 8, MAX_LOG, b"arx_mod_hold", BPF_MAP_TYPE_LRU_HASH)
+            # tgid → el último id desde el que pidió el siguiente, y de qué clase (_listing)
+            self.walk_fd = self._map(4, 8, MAX_LOG, b"arx_mod_walk", BPF_MAP_TYPE_LRU_HASH)
             # 0.1.2: de qué sesión es la ventana abierta; el kexec del kdump que kdumpid comprobó, y qué ejecutable es
             self.win_fd = self._map(8, 8, MAX_WINDOWS, b"arx_mod_win")
             self.kdump_fd = self._map(16, KDUMP_VALUE, MAX_KDUMP, b"arx_mod_kdump")
@@ -932,7 +1006,7 @@ class ModGuard:
                     if self.maps is None:
                         raise b.BpfError(0, "sin mapas de sesión")
                     args = (self.ids_fd, self.procs_fd, self.denied_fd, self.state_fd, self.maps.fds_dict(),
-                            self.loads_fd, self.seq_fd, self.hold_fd, self.win_fd)
+                            self.loads_fd, self.seq_fd, self.hold_fd, self.win_fd, self.walk_fd)
                     if self.grant is not None:         # quién hace la carga lo apunta el otro gancho
                         fd = self._load_asks(args)
                     else:
@@ -943,11 +1017,12 @@ class ModGuard:
                         self.who_why = str(e)[:200]
                     try:
                         fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
-                                                           hold_fd=self.hold_fd),
+                                                           hold_fd=self.hold_fd, walk_fd=self.walk_fd),
                                                self.off["hooks"]["bpf"], b"arx_mod_bpf")
                     except b.BpfError:   # y un núcleo sin bpf_get_current_task_btf (< 5.11)
                         fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
-                                                           hold_fd=self.hold_fd, task_btf=False),
+                                                           hold_fd=self.hold_fd, walk_fd=self.walk_fd,
+                                                           task_btf=False),
                                                self.off["hooks"]["bpf"], b"arx_mod_bpf")
                 self.fds.append(fd)
                 self.links.append(b.attach(fd))
@@ -1118,15 +1193,17 @@ class ModGuard:
         return list(self.fds)
 
     def set(self, enforce: bool, user_cg: int | None, unlock_until_ns: int | None = None,
-            now: float | None = None, kexec: bool = False, kdump: bool = False, session=None) -> None:
-        """`kexec`: un kernel para kexec pide la ventana a todos (con la autoprotección puesta y `enforce`). `kdump`:
+            now: float | None = None, kexec: bool = False, kdump: bool = False, session=None, kmem: bool = False) -> None:
+        """`kmem`: cargar un programa que puede leer la memoria del núcleo pide la ventana a toda sesión. `kexec`: un
+        kernel para kexec pide la ventana a todos (con la autoprotección puesta y `enforce`). `kdump`:
         ¿puede aún el kdump comprobado cargar el suyo sin ventana? (una vez por arranque). `session`: (loginuid, sesión
         de auditoría) de quien abrió la ventana; sin ella, ninguna sesión carga nada con esa ventana."""
         self.enforce, self.user_cg = bool(enforce), int(user_cg or 0)
         if unlock_until_ns is not None:
             self.unlock_until_ns = max(0, int(unlock_until_ns))
         # sin user.slice conocido (0) nada casa con una sesión
-        self.bpf_flags = (BPF_F_ENFORCE | (BPF_F_KEXEC if kexec else 0)) if self.enforce else 0
+        self.bpf_flags = (BPF_F_ENFORCE | (BPF_F_KEXEC if kexec else 0) | (BPF_F_KMEM if kmem else 0)) \
+            if self.enforce else 0
         value = struct.pack("<QQQQQ", self.unlock_until_ns, int(self.enforce), self.user_cg or 0xFFFFFFFFFFFFFFFF,
                             self.bpf_flags, int(bool(kdump)))
         now = time.monotonic() if now is None else now
@@ -1186,7 +1263,8 @@ class ModGuard:
             out.append({"pid": struct.unpack_from("<I", k)[0], "n": int(n), "kind": "bpf_load",
                         **({"manager": manager, "birth": birth, "kinds": [t for t in range(64) if kinds >> t & 1]}
                            if manager else {}),
-                        "class": {1: "nonadmin", 2: "nonadmin", 3: "nonadmin", 4: "admin", 5: "unknown"}.get(
+                        "class": {1: "nonadmin", 2: "nonadmin", 3: "nonadmin", 4: "admin", 5: "unknown",
+                                  6: "session", 7: "session"}.get(
                             int(dec), "service"),
                         "decision": LOAD_DECIDED.get(int(dec), "?"), "uid": int(ug & 0xFFFFFFFF),
                         "loginuid": None if lu == 0xFFFFFFFF else int(lu), "prog_type": int(ti & 0xFFFFFFFF),
@@ -1293,14 +1371,19 @@ class ModGuard:
             b.map_delete(self.hold_fd, k)
             mid, n = struct.unpack("<II", v[:8])
             if mid in mine:
-                out.append({"pid": struct.unpack("<I", k)[0], "n": int(n) or 1, "kind": "arx_bpf",
-                            "decision": "denied", "uid": None, "comm": None})
+                out.append({"pid": struct.unpack("<I", k)[0], "n": 1, "kind": "arx_bpf",
+                            "decision": "listed" if n == 2 else "denied", "uid": None, "comm": None})
         return out
 
     @property
     def kexec_all(self) -> bool:
         """¿Pide un kernel para kexec la ventana a todos? (lo que hay ahora en el estado que lee el núcleo)"""
         return bool(self.bpf_flags & BPF_F_KEXEC)
+
+    @property
+    def kmem_all(self) -> bool:
+        """¿Pide la ventana a toda sesión un programa BPF que puede leer la memoria del núcleo?"""
+        return bool(self.bpf_flags & BPF_F_KMEM) and bool(self.bpf_loads)
 
     @property
     def prog_ids(self) -> set[int]:
@@ -1324,7 +1407,9 @@ class ModGuard:
                         **({"window": "other"} if d == "denied" and self.unlock_until_ns > time.monotonic_ns() else {}),
                         "comm": v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")})
         for tgid, new in b.drain_counts(self.denied_fd, self.seen_denied, MAX_LOG).items():
-            out.append({"pid": tgid, "n": new, "kind": "arx_bpf", "decision": "denied", "uid": None, "comm": None})
+            for decision, n in (("denied", new & 0xFFFFFFFF), ("listed", new >> 32)):       # _listing
+                if n:
+                    out.append({"pid": tgid, "n": n, "kind": "arx_bpf", "decision": decision, "uid": None, "comm": None})
         if self.bpf_loads:
             out += self.loads()
         return out
@@ -1488,6 +1573,14 @@ def findings(events: list[dict]) -> list[dict]:
                                   "removes it"),
                         "target": {"pid": e.get("pid"), "exe": e.get("exe")},
                         "fp_key": f"self_tamper|pin|{e.get('exe')}"})
+            continue
+        if e.get("kind") == "arx_bpf" and d == "listed":
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("{who} listed this server's BPF programs, maps or links; the list leaves out Arx's "
+                                     "({n} time(s))", who=who, n=e.get("n")),
+                        "why": tr("bpftool and perf go through the whole list; only Arx gets a descriptor of its own programs"),
+                        "target": {"pid": e.get("pid"), "exe": e.get("exe")},
+                        "fp_key": f"self_tamper|bpf_list|{e.get('exe')}|{int(float(e.get('at') or 0)) // 86400}"})
             continue
         if e.get("kind") == "arx_bpf":
             out.append({"sev": "crit", "kind": "self_tamper",
@@ -1738,6 +1831,15 @@ def _bpf_load_finding(e: dict, who: str) -> dict | None:
                 "why": tr("an eBPF program runs inside the kernel: from a session of an account that does not "
                           "administer it is a rootkit being installed with a root that was not given"),
                 "fp_key": f"bpf_load|denied|{e.get('exe') or e.get('comm')}|{user}"}
+    if d == "locked":   # 0.1.2: con la autoprotección puesta, lo que lee la memoria del núcleo pide la ventana
+        lists = kind == "tracing" and os.path.basename(str(e.get("exe") or "")) == "bpftool"
+        return {"sev": "info" if lists else "med", "kind": "bpf_load", "target": target,
+                "detail": tr("{who} asked to load a BPF program that can read the kernel's memory ({type}) from a session of "
+                             "{user}: with self-protection on that needs a window, and there was none", who=who, type=kind,
+                             user=user),
+                "why": tr("bpftool loads it to name the process that holds each program; what it lists does not depend on it") if lists else
+                kmem_why(),
+                "fp_key": f"bpf_load|locked|{e.get('exe') or e.get('comm')}|{user}"}
     if d == "observed":
         return {"sev": "high", "kind": "bpf_load", "target": target,
                 "detail": tr("{who} loaded a BPF program ({type}, {n} instructions) from a session of {user}, who does "
@@ -1756,6 +1858,13 @@ def _bpf_load_finding(e: dict, who: str) -> dict | None:
                 "detail": tr("{who} loaded a BPF program inside the window you opened with your word", who=who),
                 "fp_key": f"bpf_load|window|{e.get('pid')}|{int(float(e.get('at') or 0))}"}
     return None   # un servicio o una sesión de administración: lo que hace el programa lo mira el guardián
+
+
+def kmem_why() -> str:
+    """Por qué leer la memoria del núcleo pide la ventana, y la orden para abrirla."""
+    return tr("the kernel's memory holds the secrets of everything that runs, Arx's included, so with self-protection on no "
+              "session reads it without your word. If it was you, open the window from that session and repeat it:  sudo arx "
+              "protect modules unlock --minutes 10")
 
 
 KERNEL_REJECTED = re.compile(r"Loading of (?:unsigned module|module with unavailable key) is rejected")
@@ -1852,7 +1961,7 @@ def status(cfg: dict | None) -> dict:
             "guard_why": st.get("modguard_why"), "window": st.get("mod_unlocked_until") or 0,
             "enforce": st.get("modguard_enforce"), "ids_guarded": st.get("modguard_bpf_hook"),
             "kexec": st.get("modguard_kexec"), "kdump": st.get("modguard_kdump"), "requests": st.get("modguard_requests"),
-            "requests_why": st.get("modguard_requests_why"),
+            "requests_why": st.get("modguard_requests_why"), "memlock": st.get("memlock"),
             "binds": st.get("bindtrace"), "binds_why": st.get("bindtrace_why"),
             "dns": st.get("dnsasked"), "dns_why": st.get("dnsasked_why"),
             "dns_over": st.get("dnsasked_over"),

@@ -36,8 +36,8 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
-from arx.modules import (bindtrace, bpflsm, dnsasked, kbrake, kguard, kshield, modguard, ownmark, piprun, readerlog,  # noqa: E402
-                         smbprobe, sysctlguard, webopen)
+from arx.modules import (bindtrace, bpflsm, dnsasked, kbrake, kguard, kshield, modguard, ownmark, piprun,  # noqa: E402
+                         procguard, readerlog, smbprobe, sysctlguard, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
 CGROUP2 = next((p for p in ("/sys/fs/cgroup/unified", "/sys/fs/cgroup") if os.path.isdir(p)), None)     # híbrido o solo él
@@ -48,6 +48,7 @@ COST_MAX = 500_000                   # de las instrucciones que el verificador r
 COVERED = {
     ("modules/bpflsm.py", "Enforcer"): "test_enforcer",
     ("modules/bpflsm.py", "SelfGuard"): "test_self_guard",
+    ("modules/procguard.py", "ProcGuard"): "test_self_guard",
     ("modules/bpflsm.py", "SecretGuard"): "test_secret_guard",
     ("modules/bpflsm.py", "Cg2Watch"): "test_cg2_watch",
     ("modules/bpflsm.py", "set_shape_why"): "test_secret_guard",   # los mismos SEC_PROGRAMS, para comparar sus tags
@@ -611,9 +612,10 @@ class EveryProgram(unittest.TestCase):
                 "arx_self_cg2op",          # cgvista4: un montaje nuevo de cgroup2, tras get_tree (sb_set_mnt_opts)
                 "arx_self_cg2mn",          # cgvista4: y por mount(2), antes (sb_mount con el tipo «cgroup2»)
                 *(n.decode() for _h, _p, n in bpflsm.TRUNCATE_PROGRAMS),
-                *(n.decode() for _h, _b, n in bpflsm.STRICT_WRITE_PROGRAMS)]
+                *(n.decode() for _h, _b, n in bpflsm.STRICT_WRITE_PROGRAMS), *(f"arx_self_{n[:6]}" for n in procguard.HOOKS)]
         with self.every(*want):
             sg = self.closing(bpflsm.SelfGuard())
+            self.assertEqual(sg.procguard.missing, {})
             sg.strict_writes(True)
             self.addCleanup(sg.strict_writes, False)
 

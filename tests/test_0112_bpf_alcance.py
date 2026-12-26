@@ -20,8 +20,9 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import (bindtrace, bpfgrant, bpflsm, dnsasked, doctor, execscript, kbrake, kguard, kshield, modguard,  # noqa: E402
-                         ownmark, piprun, readerlog, sealedcopy, selfprotect, smbprobe, sysctlguard, webopen)
+from arx.modules import (bindtrace, bpfgrant, bpflsm, bpflsm_hist, coreguard, dnsasked, doctor, execscript,  # noqa: E402
+                         kbrake, kguard, kshield, modguard, ownmark, piprun, procguard, readerlog, sealedcopy,
+                         selfprotect, smbprobe, sysctlguard, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
 
@@ -230,7 +231,8 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     for dirs in ((0,), (0, 2), None):
         run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FO, AnyFds(_fds(LINEAGE)), d))
     # bpflsm
-    off, m = AnyOff(extra), AnyFds()
+    off, m = AnyOff({"reasons": {name: i for i, name in enumerate(coreguard.REASONS, 1)}, "kexec_regs": None,
+                      "swap_calls": coreguard.SWAP_CALLS["x86_64"], **extra}), AnyFds()
     run("gate tmpfs", lambda: bpflsm.program(off, 3, 4, 5))
     run("gate tmpfs, por cuenta", lambda: bpflsm.program(off, 3, 4, 5, 6, by_fd=7))
     btrfs = {"btrfs_vfs_inode": 64, "btrfs_root": 8, "btrfs_anon_dev": 16}
@@ -265,6 +267,18 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5))
     for _hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
         run(build.__name__, lambda b_=build: b_(off, m))
+    before = {k: 7 for k in ("who", "files", "pins", "ids", "occupied", "tries", "episode", "knobs", "judged", "lead", "gone",
+                             *bpflsm.TREE_MAPS)}      # los mapas del esquema anterior
+    for link, build in [(link, build) for _hook, link, build, _name in bpflsm.SEC_PROGRAMS] + [
+            (link, old) for link in bpflsm_hist.OLD_BUILDS for old in bpflsm.old_builds(link) if not extra]:
+        run(f"{build.__name__} en un conjunto de antes", lambda b_=build: b_(off, before))
+    for lost in ((), ("loginuid",), ("mm",), ("loginuid", "mm"), ("sessionid",), ("s_magic",), ("swap_calls",)):
+        for size in (4, 8):
+            core = AnyOff({**off, **dict.fromkeys(lost), "kexec_regs": {
+                "nr": 64, "nr_size": size, "load_nr": 246, "load_flags": 80, "load_segs": 96, "file_nr": 320, "file_flags": 88}})
+            for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
+                if hook in coreguard.HOOKS:
+                    run(f"{build.__name__} sin {lost}", lambda b_=build, o=core: b_(o, m))
     # kbrake (cada gancho tiene que ensamblarse: un fallo cuenta), modguard, bindtrace
     koff = AnyOff({"hooks": AnyOff(), "arg": AnyOff(), **extra})
     for hook in kbrake.HOOKS:
@@ -335,6 +349,20 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         run(f"smbprobe ret off={eoff is not None}",
             lambda o=eoff, e=exes, mn=mains, t=tainted, ov=over: smbprobe.program(
                 3, 16, 4, 5, off=o, exes_fd=e, mains_fd=mn, tainted_fd=t, over_fds=ov))
+    # procguard: por arquitectura, con el dueño de las señales dentro de `file` o aparte, y con y sin los opcionales
+    for machine, syscall in (("x86_64", 120), ("aarch64", 288)):
+        for owner_file in (None, 8):
+            for lost in ((), ("f_path",), ("exe_file",), ("f_path", "exe_file")):
+                poff = AnyOff({"machine": machine, "syscall": syscall, "owner_file": owner_file, **extra,
+                               **dict.fromkeys(lost)})
+                for what, build in (
+                        ("fowner", lambda o: procguard.fowner_program(o, 3)), ("sigio", lambda o: procguard.sigio_program(o, 3, 4, 5)),
+                        *((w, lambda o, w=w: procguard.limit_program(o, 3, 4, 5, w)) for w in procguard.LIMITS),
+                        ("files", lambda o: procguard.files_program(o, 3, 4, 5, 6, 7)),
+                        ("files sin demonios", lambda o: procguard.files_program(o, 3, 4, 5, 6)),
+                        ("perf", lambda o: procguard.perf_program(o, 3, 4)),
+                        ("notify", lambda o: procguard.notify_program(o, 3, 4, 5))):
+                    run(f"procguard {what} {machine} {owner_file} sin {lost}", lambda b_=build, o=poff: b_(o))
     run("sysctlguard", lambda: sysctlguard.program(aoff, AnyFds()))
     run("sysctlguard reference", sysctlguard.reference)
     run("webopen", lambda: webopen.program(aoff, 3, 4))

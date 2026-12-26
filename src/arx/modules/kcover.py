@@ -386,8 +386,9 @@ def _send_state(now: float) -> None:
     y si kshield niega también a los servicios no aprendidos (BPF que lee el núcleo, el swap), las excepciones
     aprendidas o aceptadas y los pares (set-uid, biblioteca) aceptados. Y el contenido comprobado de cada programa
     privilegiado (privcontent): en modo «prevent», el gate lo compara antes de que corra."""
-    from arx.modules import kguard, privcontent, privwatch, selfprotect
-    st = {**privwatch.kernel_state(), "strict_services": bool(_state.get("shield_strict")),
+    from arx.modules import coreguard, kguard, privcontent, privwatch, selfprotect
+    st = {**privwatch.kernel_state(), "hibernated": _quiet(coreguard.hibernated, None),
+          "strict_services": bool(_state.get("shield_strict")),
           "privileged": _quiet(privcontent.refs, []),
           "exempt": dict(_state.get("exempt") or {}), "suid_pairs": list(_state.get("suid_pairs") or [])}
     admins_ = _state.get("admins")
@@ -404,7 +405,7 @@ def _send_state(now: float) -> None:
     sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
            tuple(st.get("nonadmins") or ()), tuple(st["zfs"]), st["strict_services"],
            tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]), tuple(sorted(st["tpm_origins"].items())),
-           tuple(map(tuple, st["privileged"])))
+           tuple(map(tuple, st["privileged"])), st["hibernated"])
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:

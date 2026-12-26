@@ -219,6 +219,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                      N_("suspending stops it from signing with keys that are not its own")),
     "disk_wipe": (1, N_("freeze the process that opened a mounted disk for writing and cut its network"), True,
                   N_("every second it runs is more of the filesystem gone")),
+    "disk_read": (0, N_("log and alert (after its first week, the kernel refuses it)"), True,
+                  N_("a disk opened in raw gives every file in it: the kernel asks for a window, and a service of this server "
+                     "that needs it is accepted once")),
     "data_destruction": (1, N_("freeze the process that is destroying files, what it launched and its scope"), True,
                          N_("every second it runs is more data lost; freezing keeps it intact for you to decide")),
     "service_stop": (0, N_("log and alert"), True,

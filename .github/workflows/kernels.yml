@@ -21,6 +21,7 @@ on:
       - src/arx/modules/bindtrace.py
       - src/arx/modules/bpfgrant.py
       - src/arx/modules/bpflsm.py
+      - src/arx/modules/coreguard.py
       - src/arx/modules/dnsasked.py
       - src/arx/modules/execscript.py
       - src/arx/modules/kbrake.py
@@ -35,6 +36,7 @@ on:
       - src/arx/modules/privcontent.py
       - src/arx/modules/privgate.py
       - src/arx/modules/privwatch.py
+      - src/arx/modules/procguard.py
       - src/arx/modules/rawsock.py
       - src/arx/modules/readerlog.py
       - src/arx/modules/sealedcopy.py

@@ -668,10 +668,29 @@ def _v_tree_setattr_2ec722bf(off: dict, m: dict) -> bytes:
     return tree_code_program(off, m, setattr=True, rule=_tree_rule_8)
 
 
+
+def _sec_target_relay_4(off: dict, who_fd: int, task_reg: int, no: str) -> list:
+    """El relevo, como lo miraba el kill del esquema 5: con el group_leader comparado con 0."""
+    out = _sec_target_relay_3(off, who_fd, task_reg, no)
+    return [*out[:4], ("jeq_imm", 2, 0, no), *out[4:]]
+
+
+def _v_kill_bc1302a5(off: dict, m: dict) -> bytes:
+    """El kill del esquema 5 (variante bc1302a5): solo el relevo."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_w(7, 6, 16),                       # la señal (tercer argumento)
+        *[("jeq_imm", 7, sig, "allow") for sig in RELAY_OK_SIGNALS],
+        ldx_dw(1, 6, 0),                       # el destino
+        *_sec_target_relay_4(off, m["who"], 1, "allow"),
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
+        *_sec_tail_4(m["tries"]),
+    ])
+
 OLD_BUILDS = {
     "l_free": (_v_free_2c8f2019, _v_free_238f02b5,),
     "l_ptrace": (_v_ptrace_a2d824ca, _v_ptrace_7340bf5a,),
-    "l_kill": (_v_kill_21fb7237, _v_kill_b5114a90,),
+    "l_kill": (_v_kill_21fb7237, _v_kill_b5114a90, _v_kill_bc1302a5,),
     "l_ioctl": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5,),
     "l_ioctl32": (_v_open_24807a19, _v_open_0f8ed0e5,),
     "l_lock": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5,),
@@ -718,6 +737,7 @@ DIGESTS = {
     "_v_umount_1d745d7d": "1d745d7d",
     "_v_open_0f8ed0e5": "0f8ed0e5",
     "_v_kill_b5114a90": "b5114a90",
+    "_v_kill_bc1302a5": "bc1302a5",
     "_v_ptrace_7340bf5a": "7340bf5a",
     "_v_tree_unlink_55369835": "55369835",
     "_v_tree_rename_895f9ad5": "895f9ad5",

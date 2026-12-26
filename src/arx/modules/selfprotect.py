@@ -256,7 +256,7 @@ GRANT_TTL_S = 120          # un pase del gate: lo justo para la orden que lo pid
 # el permiso de quitar Arx. Se gasta en el primer uso de estos; lo que la orden escribe después (`wrote`) se acepta
 # mientras el pase viva.
 USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect-modules",),
-        "tree_accept": ("protect-tree-accept",),
+        "tree_accept": ("protect-tree-accept",), "hibernate": ("protect-hibernate",),
         "permit": ("authorize-upgrade",), "diff": ("protect-adopt",), "photo": ("protect-revert",),
         "reopen": ("account-reopen",),
         "trust": ("protect-trust",), "limits": ("protect-limits",),
@@ -1742,9 +1742,9 @@ def _cg_entries(path: str) -> list[tuple[str, bool, int]]:
         return r.entries(base)
 
 
-def cg_path_of_id(cg_id, root: str = CGROUP_ROOT, depth: int = 8, cache: dict | None = None) -> str | None:
+def cg_path_of_id(cg_id, root: str = CGROUP_ROOT, depth: int = 8, cache: dict | None = None, mask: int = -1) -> str | None:
     """La ruta (relativa) del cgroup con ese id (el inodo de su carpeta), desde la raíz abierta; None si no está. Con
-    `cache` (id → ruta), lo de antes se comprueba antes de buscar."""
+    `cache` (id → ruta), lo de antes se comprueba antes de buscar. `mask`: los bits del id que se conocen."""
     if not isinstance(cg_id, int) or cg_id <= 1:
         return None
     with _cg_view(root, ns=True) as (r, base, _real):
@@ -1753,7 +1753,7 @@ def cg_path_of_id(cg_id, root: str = CGROUP_ROOT, depth: int = 8, cache: dict | 
         hit = (cache or {}).get(cg_id)
         if hit:
             with contextlib.suppress(OSError):
-                if r.stat(_rel(base, hit)).st_ino == cg_id:
+                if r.stat(_rel(base, hit)).st_ino & mask == cg_id:
                     return hit
         todo, seen = [("", 0)], 0
         while todo and seen < 20000:
@@ -1767,7 +1767,7 @@ def cg_path_of_id(cg_id, root: str = CGROUP_ROOT, depth: int = 8, cache: dict | 
                     continue
                 seen += 1
                 sub = f"{rel}/{name}" if rel else name
-                if ino == cg_id:
+                if ino & mask == cg_id:
                     if cache is not None:
                         if len(cache) > 512:
                             cache.clear()
@@ -1937,6 +1937,16 @@ def _clk_tck() -> int:
         return int(os.sysconf("SC_CLK_TCK")) or 100
     except (OSError, ValueError, AttributeError):
         return 100
+
+
+def _whose_login(pid: int) -> dict:
+    """{"session": ¿nació ese proceso de un inicio de sesión? (None si ya no está), "loginuid": de qué cuenta, si lo es}."""
+    try:
+        with open(f"/proc/{pid}/loginuid", encoding="ascii", newline="\n") as f:
+            uid = int(f.read(32))
+    except (OSError, ValueError):
+        return {"session": None}
+    return {"session": False} if uid == 0xFFFFFFFF else {"session": True, "loginuid": uid}
 
 
 def _suspended() -> float:
@@ -4566,6 +4576,7 @@ FCAPS_STATE = "kcover-fcaps.json"
 WAITING_AGAIN_S = 10.0        # lo que esperaba a los árboles y no se pudo escribir (_write_waiting): cada cuánto se repite
 RUNTIMES_STATE = "kshield-runtimes.json"   # verificación de dd5b203: los runtimes aprendidos por self_clone
 KEXEC_LEFT_S = 900.0        # pasado esto, lo que dijo el gate de un kernel que quedó cargado ya no manda descargarlo
+RESUMED_S = 1.0             # lo que el servidor tiene que haber dormido para que la ventana de módulos se cierre al volver
 CRASH_GONE_S = 5.0          # lo que se espera, con el kernel de volcado descargado, a que se cargue otra vez
 KDUMP_RELOAD_S = 300.0      # y con su servicio arrancando (genera el initramfs) o sus paquetes comprobándose
 _KDUMP_LOCK = threading.Lock()
@@ -4989,6 +5000,22 @@ def _window_wall_until(w: dict, now: float) -> float:
     return said
 
 
+def _procguard_extra(sg, a: dict) -> dict:
+    """Lo que procguard sabe de un intento suyo: si solo se apuntó (`noted`), de qué ruta de Arx era (`path`) y si lo hizo
+    el programa de un paquete firmado (`packaged`) o qué unidades se lo pidieron al PID 1 (`units`)."""
+    from arx.modules import heldfds, procguard, tpmusers
+    guard, sig, at = getattr(sg, "procguard", None), a["sig"], int(a["target"] or 0)
+    if guard is None or sig not in procguard.MARKS:
+        return {}
+    noted = {"noted": True} if guard.noted(sig, at, a["sender"]) else {}
+    if sig != procguard.NOTIFY_MARK:
+        return {**noted, **(heldfds.denied_to_init(sig, at) if a["sender"] == 1 else {})}
+    if not noted:
+        return {"path": guard.own_path(at)}
+    exe = _exe(a["sender"])
+    return {**noted, "packaged": bool(exe) and tpmusers.verdict(exe) is True}
+
+
 def _sysctl_guard(keeper):
     """El programa de sysctl del gate (sysctlguard.SysctlGuard), o None fuera de él."""
     return getattr(getattr(keeper, "fg", None), "cg", None)
@@ -5120,7 +5147,9 @@ class Keeper:
             self._persist_if_changed()   # U1/U4: lo de este arranque, sellado para el siguiente
         self._note_start_accounts()
         self.sg = None
-        self.runs = ftguard.Runs()             # ¿corren los programas de Arx? (check_runs)
+        from arx.modules import gapcheck
+        self.gap = gapcheck.GapCheck(self)     # lo que se hace cuando no contestaron
+        self.runs = ftguard.Runs(self.gap.before, self.gap.after)   # ¿corren los programas de Arx? (check_runs)
         self.to_say: list[str] = []            # lo que se dirá cuando se haya comprobado (_announce)
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
@@ -7770,21 +7799,27 @@ class Keeper:
             return
         self._restart_for_view(str(d or config.place_paths()[0]))
 
-    def _restart_for_view(self, path: str, said: bool = True) -> None:
-        """Volver a arrancar con un espacio de montajes nuevo (systemd lo hace con lo de ahora), como mucho una vez cada
-        VIEW_RESTART_S. `said`: con su aviso (el directorio se borró y se volvió a crear); sin él, un montaje que volvió
-        después de que arrancara, que no es nada que avisar."""
+    def _restart_turn(self, name: str, every: float) -> bool:
+        """¿Puede el gate volver a arrancar por esto (`name`, un fichero en /run)? Como mucho una vez cada `every` s."""
         rd = config.run_dir()
-        stamp = os.path.join(str(rd) if rd is not None else SOCK_DIR, "gate-view-restart")
+        stamp = os.path.join(str(rd) if rd is not None else SOCK_DIR, name)
         try:
             last = os.stat(stamp).st_mtime
         except OSError:
             last = 0.0
-        if 0 <= time.time() - last < VIEW_RESTART_S:
-            return
+        if 0 <= time.time() - last < every:
+            return False
         with contextlib.suppress(OSError):
             os.makedirs(os.path.dirname(stamp), mode=0o700, exist_ok=True)
             config.write_file(stamp, str(int(time.time())))
+        return True
+
+    def _restart_for_view(self, path: str, said: bool = True) -> None:
+        """Volver a arrancar con un espacio de montajes nuevo (systemd lo hace con lo de ahora), como mucho una vez cada
+        VIEW_RESTART_S. `said`: con su aviso (el directorio se borró y se volvió a crear); sin él, un montaje que volvió
+        después de que arrancara, que no es nada que avisar."""
+        if not self._restart_turn("gate-view-restart", VIEW_RESTART_S):
+            return
         if said:
             self._event("self_state_view", path=path)
             print("  ⚠ " + tr("Arx's gate: {path} was deleted while it ran; it starts again", path=path), flush=True)
@@ -8378,6 +8413,7 @@ class Keeper:
             with section("keeper.cgfiles"):
                 self._sync_cgfiles(procs)
                 self._sync_arx_files()
+                self._sync_host()
                 if getattr(self.sg, "tpm_guarded", False):
                     self._sync_tpm(procs)   # revisión de L3 (R6, T1): el TPM, para Arx y sus usuarios legítimos
             with section("keeper.allow_systemd"):
@@ -8394,6 +8430,12 @@ class Keeper:
             except Exception as e:  # noqa: BLE001 - quién lo abre tampoco: se dice (kernel_reads) y lo negado sigue negado
                 self.rl_why = f"{type(e).__name__}: {str(e)[:200]}"
                 vitals.swallowed("keeper.readers", e)
+        if self.sg is not None or getattr(self, "kc", None) is not None:
+            try:
+                self._sync_core()
+                self._sync_held()
+            except Exception as _err:  # noqa: BLE001 - lo que ya llevan los mapas sigue puesto
+                vitals.swallowed("selfprotect.Keeper.sync", _err)
         if getattr(self, "signer", None) is not None:
             try:   # 0.1.2 (gatesign, G3): una llave que desapareció con el gate en marcha, repuesta desde la memoria
                 self.signer.tick()
@@ -8604,6 +8646,137 @@ class Keeper:
         TPM). Sin nada sellado, lo más estricto."""
         good = ((getattr(self, "sealed", None) or {}).get("photos") or {}).get("config")
         return bool(_enforced(good).get(key)) if isinstance(good, dict) else True
+
+    def _state_checked(self) -> bool:
+        """¿Está comprobado el estado guardado del gate? Mientras no, nada de lo que se vea ahora se guarda como suyo."""
+        return bool(getattr(self, "_seal_ready", False)) and getattr(self, "_auth_recheck", None) is None \
+            and not getattr(self, "_state_unverified", False)
+
+    def _core(self):
+        from arx.modules import coreguard
+        return self.__dict__.setdefault("_coreguard", coreguard.CoreGuard())
+
+    def _sync_core(self) -> None:
+        """La memoria del núcleo y el código que entra en él (coreguard): lo que este servidor ya usaba, de la base sellada
+        con el estado del gate, y lo que llevan los mapas del conjunto fijado."""
+        from arx.modules import coreguard, modguard
+        core, now = self._core(), time.monotonic()
+        window = _window_left(self, "unlock") > 0 or _window_left(self, "mod_unlock") > 0
+        core.disks(now, self._clear_places(), self._zfs_now())
+        self._disk_week(core, now)
+        if core.due(now, window):
+            had = (self.auth.get("host") or {}).get("core")
+            base, added = core.look(had, now, window, self._state_checked(), coreguard.wanted(self.cfg),
+                                    skip={os.getpid(), _main_pid("arx.service")} - {None})
+            if base is not None and base != had and not self._keep_core(base, had):
+                core.at = None                    # una cuenta lo cambió mientras tanto: la vuelta siguiente
+                return
+            if added:
+                self._event("self_host_core", added=added,
+                            later=had is not None and any(k in added for k in coreguard.LISTS))
+            core.prepare(getattr(self, "shield_learned", None), memory=self.memlock(),
+                         code=modguard.settings(self.cfg)["guard"] == "enforce")
+            self._sync_memlock()
+        self._core_window()
+
+    def _disk_week(self, core, now: float) -> None:
+        """La primera semana de los discos (rawdisk): quién los abre en este servidor, a la base sellada."""
+        had = (self.auth.get("host") or {}).get("core")
+        base, added = core.week(had, now, self._state_checked())
+        if base is None or not self._keep_core(base, had):
+            return
+        core.kept(base)
+        if added:
+            self._event("self_host_core", added=added, later=False)
+
+    def _clear_places(self) -> tuple[str, ...]:
+        """Los directorios de Arx, si lo que guardan no lo sella el TPM de esta máquina."""
+        if getattr(self, "_totp_key", None) is not None or getattr(self, "_totp_key_retry", False):
+            return ()
+        return tuple(str(p) for p in (config.existing_state_dir(), config.existing_config_dir()) if p is not None)
+
+    def _keep_core(self, base: dict, had: dict | None) -> bool:
+        """Guarda la base de coreguard con lo de este servidor, si sigue siendo `had` lo que había."""
+        with self.state_lock:
+            host = self.auth.get("host") or {"ha": [], "at": 0}      # at 0: procguard aún no ha aprendido lo suyo
+            if host.get("core") != had:
+                return False
+            self.auth["host"] = {**host, "core": base}
+            self._persist_auth()
+        return True
+
+    def _core_window(self) -> None:
+        """La ventana de ahora, en los programas del conjunto que miran la memoria del núcleo y el código que entra en él."""
+        if getattr(self, "sec", None) is None or self._registered() is not True:
+            return
+        mono, mw = time.monotonic_ns(), self.__dict__.get("mod_window") or {}
+        self._core().open(*(mono + int(left * 1e9) if left else 0
+                            for left in (_window_left(self, "unlock"), _window_left(self, "mod_unlock"))),
+                          (mw.get("loginuid"), mw.get("ses")) if mw else None)
+        self._core().apply(self.sec)
+
+    def _sync_held(self) -> None:
+        """Quién tiene ya abierto algo de lo que abrir pide una ventana (heldfds), en un hilo suyo: recorre los descriptores de
+        todo el servidor."""
+        from arx.modules import heldfds
+        held, core = self.__dict__.setdefault("_held", heldfds.Held()), self._core()
+        if core.sec is None:
+            return
+        arx = tuple(p for p in (os.getpid(), known_main("arx.service")) if p is not None)
+        if held.due(time.monotonic(), _window_left(self, "unlock") > 0 or _window_left(self, "mod_unlock") > 0, arx):
+            rules = heldfds.Rules(core, getattr(self.sg, "procguard", None))
+            threading.Thread(target=vitals.keep, args=(self._look_held, held, arx, rules), name="arx-held", daemon=True).start()
+
+    def _look_held(self, held, arx: tuple, rules) -> None:
+        for item in held.look(arx, rules):
+            self._event("self_held_open", held=item)
+
+    def _hibernate(self, req: dict, pid) -> dict:
+        """`arx protect hibernate allow|ask`: una cuenta con «configure» decide si este servidor hiberna sin ventana."""
+        from arx import accounts
+        from arx.modules import coreguard
+        allow = req.get("allow") is True
+        g = self._grant(req.get("grant"), pid, use="hibernate")
+        if not g or not g["full"] or g["perm"] != "configure" or \
+                g["op"] != accounts._slug(f"protect hibernate {'allow' if allow else 'ask'}"):
+            self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None,
+                        account=(g or {}).get("account"), channel="local", why="grant", perm="configure")
+            return {"ok": False, "why": "grant"}
+        had = (self.auth.get("host") or {}).get("core")
+        base = coreguard.hibernation(had, allow)
+        if base is None or not self._keep_core(base, had):
+            return {"ok": False, "why": "wait"}
+        self._core().at = None
+        self._sync_core()
+        self._event("self_hibernate", allow=allow, account=g["account"])
+        return {"ok": True, "allow": allow}
+
+    def _sync_host(self) -> None:
+        """Lo propio de este servidor que cambia qué se niega (procguard.HostBase): sus servicios de alta disponibilidad,
+        de la base sellada con el estado del gate, y los que retiran páginas de memoria con errores."""
+        from arx.modules import procguard
+        guard = getattr(self.sg, "procguard", None)
+        if guard is None:
+            return
+        host = self.__dict__.setdefault("_host", procguard.HostBase())
+        now, window = time.monotonic(), _window_left(self, "unlock") > 0
+        if not host.due(now, window):
+            return
+        trusted, had = self._state_checked(), self.auth.get("host")
+        if had is not None and not had.get("at"):
+            had = None                                                    # solo lo de coreguard: lo de aquí, por aprender
+        base, passing, added = host.look(had, now, window, trusted)      # sin cerrojos: pregunta a systemd y a los paquetes
+        if base != had:
+            with self.state_lock:
+                core = (self.auth.get("host") or {}).get("core")      # lo de coreguard, como esté ahora
+                self.auth["host"] = {**base, **({"core": core} if core is not None else {})}
+                self._persist_auth()
+        if added:
+            self._event("self_host_ha", added=added, later=had is not None)
+        guard.guard_kernel_files(sysrq_allowed=passing)
+        guard.guard_own(procguard.own_places())
+        keys, _known = procguard.memory_daemons()
+        guard.allow_daemons(keys)
 
     def _sync_tpm(self, procs: dict) -> None:
         """T1: los dispositivos del TPM (con «estricto» o no) y los ejecutables que pasan si los lanza PID 1: cada
@@ -8862,6 +9035,8 @@ class Keeper:
             # revisión de L1 (#11): clavado en bpffs, un reinicio o una actualización del gate no deja hueco
             with self.creating():
                 self.lin = kshield.Lineage(store=kshield.PinStore())
+            if self.lin.reused and getattr(getattr(self, "fg", None), "found_off", False):
+                self.lin.continuous = False   # no se sabe si sus rastreadores lo siguieron todo: credforge empieza de nuevo
             self.retry["lineage"].ok()
             self.lin_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.lin.why.items()) or None
             self._lin_at = {"prune": time.monotonic()}
@@ -9373,6 +9548,7 @@ class Keeper:
                                else kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS if mode == "enforce" else ())
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
+        self._sync_memlock()
 
     KC_LIN_RETRY_S = 300.0
 
@@ -9409,7 +9585,7 @@ class Keeper:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
     def set_kernel_state(self, sessions, marked, fcaps=None, admins=None, nonadmins=None, zfs=None, exempt=None,
-                         strict_services=None, suid_pairs=None, tpm_origins=None, privileged=None) -> None:
+                         strict_services=None, suid_pairs=None, tpm_origins=None, privileged=None, hibernated=None) -> None:
         """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
         autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón, los programas con
         cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno) y
@@ -9423,6 +9599,8 @@ class Keeper:
             self.privileged = privcontent.parse_refs(privileged)
         if isinstance(tpm_origins, dict):
             self._tell_origins(tpm_origins)
+        if isinstance(hibernated, bool):          # ¿ha hibernado este servidor alguna vez? (su diario: coreguard)
+            self._core().told = hibernated
         if isinstance(zfs, list):
             devs = sorted({d for d in zfs[:256] if _zfs_dev_ok(d)})
             self.zfs_at = time.monotonic()   # caduca como lo de quién administra (kguard.TOLD_TTL_S sin noticias)
@@ -9477,6 +9655,7 @@ class Keeper:
             self.shield_pairs = pairs
         if changed:
             self._shield_refresh()
+            self._core().at = None                # y en los programas del conjunto, en la vuelta siguiente
 
     def _zfs_now(self) -> list[str]:
         """Los discos de ZFS que dijo el guardián, si los dijo hace menos de kguard.TOLD_TTL_S (lo manda al menos cada
@@ -9552,7 +9731,8 @@ class Keeper:
                         kc.last_seq = seq
                         for ev in kc.drain():
                             try:
-                                got.append(kguard.act(ev))
+                                if not self._core().tells(ev):
+                                    got.append(kguard.act(ev))
                             except Exception as _err:  # noqa: BLE001 - uno que no se pudo completar se dice como vino
                                 vitals.swallowed("selfprotect.Keeper._kc_loop", _err)
                                 got.append(ev)
@@ -9819,7 +9999,23 @@ class Keeper:
             self._guardian_hold(False)
         elif "own" not in req and "launched" not in req:
             self._sync_modules(ids)               # se presenta: también entre quienes piden los objetos de Arx por su id
-        return {"ok": True, "arxid": (pid, st[1]) in ids and kshield.knows_arx(pid, st[1]), "launched": launched()}
+        return {"ok": True, "arxid": (pid, st[1]) in ids and kshield.knows_arx(pid, st[1]) and self._in_set(pid, st[1]),
+                "launched": launched()}
+
+    GREET_WAIT_S = 10.0
+
+    def _in_set(self, pid: int, start: int) -> bool:
+        """¿Está ya ese guardián en el conjunto fijado, cuyos programas miran también quién lee la memoria del núcleo? Se
+        registra en la vuelta siguiente; pasado GREET_WAIT_S, no se le hace esperar más."""
+        from arx.modules import bpflsm
+        sec = getattr(self, "sec", None)
+        if sec is None or getattr(sec, "fds", {}).get("l_core") is None or (pid, bpflsm.ROLE_GUARD, start) in (sec.who or ()):
+            return True
+        who, since = self.__dict__.setdefault("_greeted", (None, 0.0))
+        if who != (pid, start):
+            self._greeted = ((pid, start), time.monotonic())
+            return False
+        return time.monotonic() - since > self.GREET_WAIT_S
 
     def _guardian_hold(self, on: bool | None) -> None:
         """Sujeta (True), suelta (False) o, en cada repaso (None), suelta si el guardián no dijo que terminó."""
@@ -9845,6 +10041,9 @@ class Keeper:
         """El guardián de módulos: nadie mete código en el kernel desde una sesión sin tu palabra, y nadie fuera de Arx
         pide los programas de Arx por su id. Independiente de `protect` (es defensa, no autoprotección)."""
         from arx.modules import bpflsm, modguard
+        self._window_resumed()
+        self._sync_memlock()
+        self._core_window()
         mode = modguard.settings(self.cfg)["guard"]
         rank = {"off": 0, "observe": 1, "enforce": 2}
         prev = getattr(self, "mg_mode", None)
@@ -9894,7 +10093,7 @@ class Keeper:
                 # ventana es de la sesión que la abrió
                 self.mg.set(mode == "enforce", modguard.user_slice_id(),
                             time.monotonic_ns() + int(left * 1e9) if left else 0,
-                            kexec=kexec, kdump=kexec and self._kdump_free(),
+                            kexec=kexec, kmem=kexec, kdump=kexec and self._kdump_free(),
                             session=(mw.get("loginuid"), mw.get("ses")) if mw else None)
             with section("modules.procs"):
                 self.mg.protect(self._mine(ids))
@@ -9909,6 +10108,36 @@ class Keeper:
                 self._announce(_modguard_loaded_text(self.mg))
         except OSError as e:
             self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    # ── la memoria del núcleo, con la autoprotección puesta: con la ventana de módulos, para cualquier sesión ──
+    def memlock(self) -> bool:
+        """¿Pide leer la memoria del núcleo (e hibernar) la ventana? Con la autoprotección puesta y kernel.guard en
+        «enforce»."""
+        from arx.modules import kguard
+        return bool(settings(self.cfg)["enabled"] or self.sg is not None) and kguard.settings(self.cfg)["mode"] == "enforce"
+
+    def _sync_memlock(self) -> None:
+        from arx.modules import modguard
+        kc = self.__dict__.get("kc")
+        if kc is None or not hasattr(kc, "set_lock"):
+            return
+        left, mw = _window_left(self, "mod_unlock"), self.__dict__.get("mod_window") or {}
+        try:
+            kc.set_lock(self.memlock(), time.monotonic_ns() + int(left * 1e9) if left > 0 else 0,
+                        (mw.get("loginuid"), mw.get("ses")) if mw else None, modguard.user_slice_id(),
+                        hibernates=self._core().hibernates())
+        except OSError as e:
+            self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    def _window_resumed(self) -> None:
+        """El servidor durmió (suspendido o hibernado) con la ventana de módulos abierta: al volver, se cierra."""
+        was, now = self.__dict__.get("susp_seen"), _suspended()
+        self.susp_seen = now
+        if was is None or now - was < RESUMED_S or not _window_left(self, "mod_unlock"):
+            return
+        self.mod_unlocked_until = 0.0
+        self.mod_window = self._mod_unlocked_by = None
+        self._event("self_modules_resumed", slept=round(now - was))
 
     # ── el kernel de volcado del kdump de la distribución (kdumpid) y lo que deja una ventana al cerrarse ──
     def kdump_turn(self) -> bool:
@@ -10061,6 +10290,7 @@ class Keeper:
                 self.retry["kdump"].failed()
         self._kdump_exes(self.mg, set(kd.exes.values()) if kd is not None else set())
         self._crash_kernel_gone()
+        self._kernel_before()
         self._window_kernel()
 
     def _crash_kernel_gone(self) -> None:
@@ -10148,6 +10378,19 @@ class Keeper:
         if a.get("window") == "other" and not self.__dict__.get("mod_window"):
             out["window"] = "none"
         return out
+
+    def _kernel_before(self) -> None:
+        """Una vez, al empezar a mirar: un kernel para kexec que ya estaba cargado se dice (lo que se carga después pasa
+        por el núcleo, con quien lo hizo)."""
+        from arx.modules import modguard
+        if self.__dict__.get("kexec_looked"):
+            return
+        there = modguard._first_line(modguard.KEXEC_LOADED) == "1" and not self.__dict__.get("kexec_open")
+        if there and shutting_down() is not False:
+            return                          # el que carga el propio apagado; si se cancela, se mira entonces
+        self.kexec_looked = True
+        if there:
+            self._event("self_kexec_left", before=True)
 
     def _window_kernel(self) -> None:
         """Al cerrarse la ventana de módulos: un kernel para kexec cargado en ella no se queda preparado (lo descarga el
@@ -10404,9 +10647,28 @@ class Keeper:
                 out[pid] = ticks
         return out
 
+    def _core_told(self, a: dict, guard: int | None) -> bool:
+        """¿Se dice ese intento de coreguard? Lo del propio Arx mientras se registra, no; y lo que se dejó pasar, solo si
+        aún no estaba modguard para apuntarlo (el gate se reiniciaba) o, si es un programa de BPF o una sonda de un contenedor,
+        cuando no es de los que ya lo hacían. Deja en `a` de qué contenedor es o, del PID 1, qué unidades lo piden."""
+        from arx.modules import coreguard, heldfds
+        core, at = self._core(), int(a["target"] or 0)
+        if a["sender"] in (os.getpid(), guard):
+            return False
+        if a["sender"] == 1:
+            a.update(heldfds.denied_to_init(a["sig"], at, core.nodes))
+        code, told = coreguard.code_of(at), at & coreguard.WIDE
+        if code == coreguard.DISK:
+            return core.tells_disk(a)
+        a.update(coreguard.asker(a))
+        if code in coreguard.OBSERVES:
+            a["box"] = coreguard.box_of(a["sender"])
+            return not told or not core.usual(a["box"])
+        return not told or not getattr(self, "_core_seen", False)
+
     def poll(self) -> list[dict]:
         """Los intentos nuevos, como eventos del gate (con el nombre de quien lo intentó, leído ahora)."""
-        from arx.modules import bpflsm, secretreads
+        from arx.modules import bpflsm, coreguard, secretreads
         out, tried = [], []
         if self.sg is not None:
             try:
@@ -10423,7 +10685,7 @@ class Keeper:
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
                             **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {}),
                             **({"shutdown": True} if a["sender"] == 1 and a["sig"] == bpflsm.CG_MARK
-                               and self._in_shutdown() else {})})
+                               and self._in_shutdown() else {}), **_procguard_extra(self.sg, a)})
             out += _tries_full(self.sg)
         if (cg := _sysctl_guard(self)) is not None:      # los de antes de tener conjunto
             out += [{"at": time.time(), "action": "self_denied", "sender": a["sender"],
@@ -10459,8 +10721,9 @@ class Keeper:
                 if a["sig"] == bpflsm.SECRET_MARK and (a["sender"] == os.getpid()
                                                        or (guard is not None and a["sender"] == guard)):
                     continue        # y el propio gate, al arrancar antes del relevo (espera; no es un intento)
-                if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.MAPW_MARK) and a["sender"] == os.getpid():
-                    continue        # revisión gatepin: las sondas del propio gate (secrets_probe): no son intentos
+                if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.MAPW_MARK, bpflsm.SWITCH_MARK) and a["sender"] == os.getpid():
+                    continue        # revisión gatepin: las sondas del propio gate (secrets_probe): no son intentos; ni sus
+                    #                 interruptores (ftguard) antes de estar registrado
                 if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.ARXFILE_MARK) and a["sender"] in left:
                     # el gate anterior, aún el mismo proceso, ya sin registro al irse (lo anotó él, registrado aún): se
                     # cuenta en el estado sin avisar, hasta GATE_LEFT_QUIET por gate (rev-integra2, G1: ya no abre esos
@@ -10478,12 +10741,16 @@ class Keeper:
                 if a["sig"] in secretreads.MARKS:
                     tried.append(a)
                     continue
+                if a["sig"] == coreguard.CORE_MARK and not self._core_told(a, guard):
+                    continue
                 exe = _exe(a["sender"])
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": exe, "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
                             **({"relay_cg": True} if a.get("relay_cg") else {}),
-                            **({"exe_id": _exe_ident(a["sender"], exe)} if a["sig"] == bpflsm.SECRET_MARK else {})})
+                            **({"exe_id": _exe_ident(a["sender"], exe)} if a["sig"] == bpflsm.SECRET_MARK else {}),
+                            **({**_whose_login(a["sender"]), **coreguard.known(a)} if a["sig"] == coreguard.CORE_MARK else {})})
+            self._core_seen = self.mg is not None
             out += _tries_full(self.sec)
         out += self._who_tried(tried)
         if self.mg is not None or self.kc is not None:
@@ -10597,6 +10864,10 @@ class Keeper:
             self._say()
         elif was is not False and self.runs.ok is False:
             print(tr("⚠ gate: Arx's kernel programs did not answer when checked; it keeps asking them"), flush=True)
+        if self.gap.restart() and not self.restart_needed:
+            print(tr("▸ gate: its kernel programs answer again and the check is done; it starts again with new maps"),
+                  flush=True)
+            self.restart_needed = True
 
     def _nobody_to_ask(self) -> bool:
         """¿Aquí no hay quien compruebe que los programas corren? Sin autoprotección en el núcleo (y ya se sabe por qué), o
@@ -10968,6 +11239,8 @@ class Keeper:
             reply = self._trust(req, pid)
         elif op == "tree_accept" and has_accounts:
             reply = self._tree_accept(req, pid)
+        elif op == "hibernate" and has_accounts:
+            reply = self._hibernate(req, pid)
         elif op == "secrets_state":
             return {"totp_wait": self.totp_wait, "why": self.totp_wait_why, "started": self.started,
                     "accounts": _accounts_print(self.accts),
@@ -11089,7 +11362,8 @@ class Keeper:
             self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("admins"),
                                   req.get("nonadmins"), req.get("zfs"), exempt=req.get("exempt"),
                                   strict_services=req.get("strict_services"), suid_pairs=req.get("suid_pairs"),
-                                  tpm_origins=req.get("tpm_origins"), privileged=req.get("privileged"))
+                                  tpm_origins=req.get("tpm_origins"), privileged=req.get("privileged"),
+                                  hibernated=req.get("hibernated"))
             reply = {"ok": True}
         elif op in ("hold_mark", "hold_family", "hold_clear") and is_service(pid):   # N4: el guardián, no sus hijos
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
@@ -11255,6 +11529,10 @@ class Keeper:
                      "switches": self.fg.status() if getattr(self, "fg", None) is not None else None,
                      "sysctl": cg.status() if (cg := _sysctl_guard(self)) is not None else None,
                      "runs": self.runs.status() if self.sg is not None else None,
+                     "procguard": {**guard.status(), "ha": (self.auth.get("host") or {}).get("ha") or []}
+                     if (guard := getattr(self.sg, "procguard", None)) is not None else None,
+                     "coreguard": self._core().status() if self.sg is not None else None,
+                     "heldfds": held.status() if (held := self.__dict__.get("_held")) is not None else None,
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "modguard_bpf_grant": ((self.mg.grant or {}).get("hook") if self.mg is not None else None),
@@ -11262,6 +11540,8 @@ class Keeper:
                      "modguard_kexec": bool(self.mg is not None and self.mg.kexec_all),
                      "modguard_kdump": {"on": self.__dict__.get("kd") is not None, "spent": not self.kdump_turn(),
                                         "why": self.__dict__.get("kdump_why") or getattr(self.mg, "kdump_why", None)},
+                     "memlock": {"on": self.memlock(), "bpf": bool(self.mg is not None and self.mg.kmem_all),
+                                 "memory": "memdev" in (getattr(self.kc, "loaded", None) or {}) and self.memlock()},
                      "modguard_requests": bool(self.mg is not None and self.mg.requests_on),
                      "modguard_requests_why": self.mg.requests_why if self.mg is not None else self.mg_why,
                      "kernel_reads": self._unread(),
@@ -11503,6 +11783,7 @@ class Keeper:
         (revisión 0.1.2: un reinicio no deja reutilizar un código ni borra una espera). `in_file`: las cuentas de
         accounts.json, por los fallos que lleven si este gate no tiene estado de antes."""
         from arx import accounts, throttle, totp, tpmseal
+        from arx.modules import procguard
         # lo que hay en disco es lo que este gate leyó y juzgó (state_open): mientras no pueda escribirlo (el sello no
         # se puede hacer aún: U2, o el TPM no contesta), watch_auth_file lo compara con esto, no con nada.
         # rev-gatepin15 (Q4): el contenido y su huella, de los mismos bytes (dos lecturas dejaban pasar un cambio entre
@@ -11658,6 +11939,8 @@ class Keeper:
             # un estado que se comprueba (si la comprobación llega después: _recheck_auth, _take_keys_loose)
             keep = ("held", "witness", "node", "x25519") + (() if unverifiable else KEYS_LOOSE)
             self.auth["keys"] = {k: v for k, v in d["keys"].items() if k in keep}
+        if not unverifiable and (host := procguard.clean_base(d.get("host"))) is not None:
+            self.auth["host"] = host
         # tmpleak4: las llaves que aún tienen que reaprender su contador (de un arranque que no pudo recuperarlo); solo
         # endurece, así que vale también de un estado que no se puede comprobar
         rl = d.get("sk_relearn")
@@ -11887,6 +12170,7 @@ class Keeper:
             return
         self._auth_recheck_at = now
         from arx import throttle, tpmseal
+        from arx.modules import procguard
         if raw:
             verdict, d = tpmseal.state_open(GATE_SEAL, dict(raw))
         else:
@@ -11971,6 +12255,8 @@ class Keeper:
             if isinstance(d.get("kdump"), dict) and not self.auth.get("kdump"):
                 self.auth["kdump"] = d["kdump"]             # lo avalado del kdump, comprobado ahora
             self._take_keys_loose(d.get("keys"))   # gatesign: lo de las llaves que afloja, comprobado ahora
+            if not self.auth.get("host") and (host := procguard.clean_base(d.get("host"))) is not None:
+                self.auth["host"] = host
             # A1: lo del disco frente a lo sellado ya comprobado (las cuentas incluidas); después, los secretos de
             # esas cuentas frente a las huellas (U1: _totp_check y, abajo, _totp_settle)
             self._after_waiting(verdict, d, now)
@@ -12563,7 +12849,8 @@ class Keeper:
                 # las huellas de los secretos de destino y la llave con que se hacen (nunca los secretos)
                 **({"dest_prints": self.auth["dest_prints"]} if isinstance(self.auth.get("dest_prints"), dict)
                    else {}),
-                **({"dest_key": self.auth["dest_key"]} if isinstance(self.auth.get("dest_key"), str) else {})}
+                **({"dest_key": self.auth["dest_key"]} if isinstance(self.auth.get("dest_key"), str) else {}),
+                **({"host": self.auth["host"]} if isinstance(self.auth.get("host"), dict) else {})}
 
     def _auth_digest(self) -> str | None:
         """La huella de lo que hay que conservar (sin la hora de su reloj, que cambia sola, ni lo de keep_loose y _guard_says)."""
@@ -14262,6 +14549,7 @@ class Keeper:
             self.sg.unlock(until_ns)
         if (cg := _sysctl_guard(self)) is not None:
             cg.window(until_ns)
+        self._core_window()
         if what == "unlock":   # también se adopta la palabra de ahora (la cambiaste con la de antes)
             try:
                 self.word = (config.load_config() or {}).get("auth_word") or self.word
@@ -17430,6 +17718,11 @@ def _kdump_event_finding(e: dict) -> dict:
                 "why": tr("what runs if the server panics may not be what Arx checked. Load it again:  arx protect modules "
                           "unlock --minutes 10  and then systemctl restart kdump (kdump-tools on Debian and Ubuntu)"),
                 "fp_key": f"kernel_code_kdump|swapped|{at}"}
+    if e.get("before"):
+        return {"sev": "high", "kind": "kernel_code_load", "target": {},
+                "detail": tr("a kernel for kexec was already loaded when Arx's gate started: Arx did not see who loaded it"),
+                "why": tr("systemctl kexec would restart the server with it; to drop it:  kexec -u"),
+                "fp_key": f"kernel_code_window|before|{at}"}
     if e.get("keep"):
         return {"sev": "med", "kind": "kernel_code_load", "target": {},
                 "detail": tr("the window closed and a kernel for kexec stays loaded, as you asked (--keep-kexec)"),
@@ -17456,7 +17749,7 @@ def _tree_mark() -> int:
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     from arx import accounts
-    from arx.modules import secretreads
+    from arx.modules import coreguard, gateexit, heldfds, procguard, secretreads
     out = []
     for e in events:
         a = e.get("action")
@@ -17580,8 +17873,27 @@ def findings(events: list[dict]) -> list[dict]:
         elif a == "self_denied" and e.get("sig") in (241, 244, 245):
             from arx.modules import sysctlguard
             out.append(sysctlguard.denied_finding(e))
+        elif a == "self_denied" and e.get("sig") in procguard.MARKS:
+            if not e.get("noted"):
+                gateexit.note(e)
+            out.append(procguard.denied_finding(e))
+        elif a == "self_denied" and e.get("sig") == coreguard.CORE_MARK:
+            out.append(coreguard.denied_finding(e))
+        elif a == "self_host_ha":
+            out.append(procguard.learned_finding(e))
+        elif a == "self_host_core":
+            out.append(coreguard.learned_finding(e))
+        elif a == "self_held_open":
+            out.append(heldfds.finding(e.get("held") or {}))
+        elif a == "self_hibernate":
+            out.append({"sev": "info", "kind": "self_unlocked",
+                        "detail": tr("{account} let this server hibernate without a window", account=e.get("account"))
+                        if e.get("allow") else
+                        tr("{account} made hibernating wait for a window", account=e.get("account")),
+                        "fp_key": f"self_hibernate|{int(float(e.get('at') or 0))}"})
         elif a == "self_denied":
             from arx.modules import bpflsm
+            gateexit.note(e)
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("use the TPM that seals Arx's state") if e.get("sig") == 252 \
                 else tr("remove or unmount what keeps those secrets guarded in the kernel") if e.get("sig") == 250 \
@@ -18567,6 +18879,11 @@ def findings(events: list[dict]) -> list[dict]:
                                      "from here on only an Arx account changes them (arx ai key set, arx setup, arx "
                                      "protect adopt)", entries=entries),
                         "fp_key": f"self_dest_taken|{at}"})
+        elif a == "self_modules_resumed":
+            out.append({"sev": "info", "kind": "self_unlocked",
+                        "detail": tr("the server slept {n} s with the module window open: Arx closed it on waking",
+                                     n=e.get("slept")),
+                        "fp_key": f"modules_resumed|{int(float(e.get('at') or 0))}"})
         elif a == "self_accounts_adopted":   # rc14: la migración de la palabra a cuentas, o un cambio de cuentas
             names = ", ".join(e.get("accounts") or [])
             out.append({"sev": "info" if e.get("by") else "med", "kind": "self_accounts",
@@ -18608,6 +18925,9 @@ def register(sub) -> None:
     ta = s.add_parser("tree-accept", help=tr("take the folder a valuable tree's path leads to now, and stop protecting "
                                              "the one from before (an account with configure)"))
     ta.add_argument("tree")
+    ph = s.add_parser("hibernate", help=tr("whether this server hibernates without a window: allow or ask (an account with "
+                                           "configure)"))
+    ph.add_argument("value", choices=["allow", "ask"])
     s.add_parser("adopt", help=tr("make yours what was changed by hand in Arx's files (an account with configure)"))
     s.add_parser("revert", help=tr("put back what Arx's gate holds in the files that were changed by hand (an account "
                                    "with configure)"))
@@ -18802,6 +19122,11 @@ def modules_cmd(cfg: dict, args) -> int:
                     "Arx is not looking at it yet")) if not kd.get("on") else
                     tr("loaded in this boot; changing it takes a window") if kd.get("spent") else
                     tr("loads by itself when it is the distribution's")))
+            lock = st.get("memlock") or {}
+            if lock.get("on"):
+                print(tr("  kernel memory  {v}", v=tr("reading it from a session (bpftrace, crash, /dev/mem) and hibernating "
+                                                      "need a window") if lock.get("memory") and lock.get("bpf") else
+                         tr("reading it from a session needs a window only in part on this kernel")))
             print(tr("  on demand      {v}", v=tr("recorded: who makes the kernel load each module")
                      if st.get("requests") else
                      tr("not recorded: {why}", why=st.get("requests_why") or tr("this kernel does not say"))))
@@ -18863,7 +19188,8 @@ def modules_cmd(cfg: dict, args) -> int:
             print(tr("The gate did not open the window (is arx-gate running?)."))
             return 1
         print(tr("✓ For {m} min this session can load kernel modules (signed ones) and a kernel for kexec (systemctl "
-                 "kexec); no other session can. It closes by itself; to close it now: arx protect modules lock", m=minutes))
+                 "kexec) and read the kernel's memory (bpftrace, crash); no other session can. While it is open the server "
+                 "can hibernate. It closes by itself; to close it now: arx protect modules lock", m=minutes))
         if r.get("session") is False:
             print(tr("⚠ This was not run from a session of this server: nothing can be loaded with this window except the "
                      "distribution's kdump. Open it from the session that loads."))
@@ -18878,6 +19204,24 @@ def modules_cmd(cfg: dict, args) -> int:
     config.save_config(cfg)
     print(tr("✓ {k}: {v}.", k=key, v=val) + (tr(" «Only signed» stays on until the next boot.") if act == "signed" and
                                           modguard.sig_enforced() else ""))
+    return 0
+
+
+def hibernate_cmd(allow: bool) -> int:
+    """`arx protect hibernate allow|ask`."""
+    from arx import accounts
+    creds = accounts.authorize_creds("configure", f"protect hibernate {'allow' if allow else 'ask'}")
+    if creds is None:
+        return 1
+    r = ask_gate({"op": "hibernate", "allow": allow, **creds.gate}) or {}
+    if r.get("why") == "wait":
+        print(tr("The gate is still checking its saved state: nothing changed. Try again in a minute."))
+        return 1
+    if not r.get("ok"):
+        print(tr("The gate did not take it ({why}): nothing changed.", why=r.get("why") or "?"))
+        return 1
+    print(tr("✓ This server hibernates without a window. Hibernating leaves its memory on the disk: encrypt the swap.") if allow
+          else tr("✓ Hibernating waits for a window: sudo arx protect modules unlock --minutes 10"))
     return 0
 
 
@@ -19218,9 +19562,10 @@ def run(args) -> int:
                 print(tr("  next try       in {s:.0f} s (the gate tries again by itself)", s=float(st["retry_s"])))
             elif st.get("kernel_code") == "no_attach":
                 print(tr("  next try       with another kernel (this one does not attach LSM programs)"))
-        from arx.modules import ftguard
+        from arx.modules import coreguard, ftguard, heldfds, procguard
         gst = ask_gate({"op": "status"}) or {}
-        for line in ftguard.status_lines(gst):
+        for line in [*ftguard.status_lines(gst), *procguard.status_lines(gst), *coreguard.status_lines(gst),
+                     *heldfds.status_lines(gst)]:
             print(line)
         if st["unlocked_until"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["unlocked_until"]))))
@@ -19362,6 +19707,8 @@ def run(args) -> int:
         return trust_cmd()
     if cmd == "tree-accept":
         return tree_accept_cmd(args.tree)
+    if cmd == "hibernate":
+        return hibernate_cmd(args.value == "allow")
     if cmd == "lock":
         r = ask_gate({"op": "lock"})
         print(tr("✓ Window closed.") if r and r.get("ok") else tr("The gate did not answer."))
@@ -19723,7 +20070,9 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     elif prev_started != st.get("started"):
         # verificación S-N1: con el guardián corriendo, nada explica un reinicio del gate (ni el arranque del servidor ni
         # una actualización: ahí se reinician los dos). Es el primer paso para hacerse pasar por Arx: sin gate no hay bpf
-        out.append({"sev": "high", "kind": "self_tamper",
+        from arx.modules import gateexit
+        out.append(gateexit.finding(st["started"], prev_started) or {
+                    "sev": "high", "kind": "self_tamper",
                     "detail": tr("Arx's gate was restarted while the guardian kept running (it came back with the same "
                                  "Arx accounts)"),
                     "why": tr("a gate that hung and systemd restarted, or someone with root restarting it: while it is "
