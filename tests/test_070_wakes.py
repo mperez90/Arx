@@ -103,9 +103,10 @@ class SessionExec(unittest.TestCase):
                 mock.patch.object(selfprotect, "follow_accounts", lambda: noted.append(1)):
             self.assertTrue(gate.wake_watch_start(woken.append))
             self.addCleanup(gate._wake_state.update, {"mode": "off"})
-            self.assertEqual(until(1), 1)
+            self.assertGreaterEqual(until(1), 1)
+            noted[1:] = []
             gate._append_events([{"at": 1, "action": "self_account_activated", "account": "luis"}])
-            self.assertEqual(until(2), 2)
+            self.assertGreaterEqual(until(2), 2)     # el aviso de inotify puede llegar partido en dos
         self.assertEqual(woken, [], "un cambio de cuentas no adelanta el barrido")
 
 

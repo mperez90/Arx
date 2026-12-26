@@ -51,7 +51,7 @@ class TheEndOfTheMainProcess(_Launch):
                                     at=(0.0, 2.0, selfprotect.LEAVING_S + 0.1)))
 
     def test_the_time_of_another_process_does_not_count(self):
-        selfprotect._left_memory[UNIT] = ((PID, 99), 0.0)
+        selfprotect._leaving_since[UNIT] = ((PID, 99), 0.0)
         self.assertEqual(self.ask(_raises(FileNotFoundError()), lambda p: [str(PID), "1114"]), {})
 
     def test_one_that_runs_something_else_is_said(self):

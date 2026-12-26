@@ -52,6 +52,16 @@ class WhatTheGateLeavesWith(unittest.TestCase):
         self.assertTrue(k.cfg_behind())
         self.assertNotEqual(k._exit_reason(), "off")
 
+    def test_the_review_it_brings_forward_is_one_per_change(self):
+        k = _keeper(ON, OFF)
+        self.assertEqual([k.newly_behind() for _ in range(3)], [True, False, False])   # sin poder leer la configuración
+        k.cfg = OFF
+        self.assertFalse(k.newly_behind())
+        k.files = {"config": ON}
+        self.assertEqual([k.newly_behind() for _ in range(2)], [True, False])
+        k.cfg = ON
+        self.assertFalse(k.newly_behind())
+
     def test_nothing_changed(self):
         self.assertFalse(_keeper(ON, ON).cfg_behind())
         self.assertFalse(_keeper(OFF, OFF).cfg_behind())

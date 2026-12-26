@@ -21,7 +21,7 @@ GUARD, GATE = 501, 502
 
 
 class TheGateIsOnlyRestartedWithTheGuardianRunning(unittest.TestCase):
-    def turn_on(self, guard=None, gate=GATE, starts=True):
+    def turn_on(self, guard=None, gate=GATE, starts=True, stays=True):
         """`arx protect on` con el guardián parado o en marcha: (lo que hizo, en orden, el código de salida, lo dicho)."""
         done, out, up = [], [], {"arx.service": guard, "arx-gate.service": gate}
 
@@ -32,7 +32,7 @@ class TheGateIsOnlyRestartedWithTheGuardianRunning(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         quiet = {n: (lambda *a, **k: True) for n in ("_put_dropins", "write_dropin", "_wait_gate_set")}
         with mock.patch.multiple(selfprotect, **quiet), \
-                mock.patch.object(selfprotect, "_wait_guard_registered", lambda *a, **k: done.append("wait")), \
+                mock.patch.object(selfprotect, "_wait_guard_registered", lambda *a, **k: done.append("wait") or stays), \
                 mock.patch.object(selfprotect, "ask_gate", lambda *a, **k: None), \
                 mock.patch.object(selfprotect, "_systemd_main", up.get), \
                 mock.patch.object(selfprotect.runcmd, "run", run), \
@@ -56,6 +56,18 @@ class TheGateIsOnlyRestartedWithTheGuardianRunning(unittest.TestCase):
         self.assertNotIn("try-restart arx-gate.service", done)
         self.assertEqual((rc, last[0]), (1, "⚠"))
         self.assertIn("arx protect off", last)
+
+    def test_if_it_starts_and_the_gate_never_registers_it_neither(self):
+        done, rc, last = self.turn_on(stays=False)
+        self.assertEqual((done[-1], rc, last[0]), ("wait", 1, "⚠"))
+        self.assertNotIn("try-restart arx-gate.service", done)
+
+    def test_systemd_not_answering_is_not_a_guardian_running(self):
+        def run(argv, **k):
+            raise selfprotect.subprocess.TimeoutExpired(argv, 120)
+        with mock.patch.object(selfprotect, "_systemd_main", {"arx-gate.service": GATE}.get), \
+                mock.patch.object(selfprotect.runcmd, "run", run):
+            self.assertFalse(selfprotect._guard_runs())
 
     def test_with_it_running_or_without_a_gate_nothing_is_started(self):
         for kw in ({"guard": GUARD}, {"gate": None}):
