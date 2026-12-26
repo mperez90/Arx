@@ -47,8 +47,16 @@ class _Sh(unittest.TestCase):
 
     def sh(self, text, *args, **env):
         self.write("script", text)
-        return subprocess.run(["/bin/sh", self.path("script"), *args], capture_output=True, text=True, timeout=60,
-                              env={"PATH": self.path("bin") + ":/usr/bin:/bin", "REAL_PY": sys.executable, **env})
+        cmd = ["/bin/sh", self.path("script"), *args]
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              env={"PATH": self.path("bin") + ":/usr/bin:/bin", "REAL_PY": sys.executable, **env}) as p:
+            try:
+                out, err = p.communicate(timeout=60)
+            except subprocess.TimeoutExpired:   # what it was waiting for, before it goes
+                ps = subprocess.run(["ps", "-eo", "pid,ppid,stat,etime,wchan,args"], capture_output=True, text=True)
+                p.kill()
+                self.fail(f"{args}: pid {p.pid} (state {p.poll()}) did not end in 60 s\n{ps.stdout[-6000:]}")
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
     def stat(self, pid, ppid=1, born=7, comm="dpkg"):
         """/proc/PID/stat, con un nombre con espacios y paréntesis, y su comm."""

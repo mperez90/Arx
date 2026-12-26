@@ -8017,8 +8017,8 @@ ES = {
         '{to} no es anterior a este Arx ({v}): actualizar no necesita permiso',
     "If it wasn't you, someone has that account's key and code.":
         'Si no fuiste tú, alguien tiene la clave y el código de esa cuenta.',
-    ' The self-protection window is open too.':
-        ' La ventana de la autoprotección también está abierta.',
+    ' The self-protection window is open too, while this session lasts.':
+        ' La ventana de la autoprotección también está abierta mientras dure esta sesión.',
     ' ⚠ The gate did not open the self-protection window ({why}): open it too with  sudo arx protect unlock':
         ' ⚠ El gate no abrió la ventana de la autoprotección ({why}): ábrela también con  sudo arx protect unlock',
     ' Now:  sudo apt remove arx  (or dnf remove arx)':
