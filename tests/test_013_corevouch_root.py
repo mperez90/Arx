@@ -218,7 +218,7 @@ class AnInstallationAfterTheWeek(WithTheSet):
             finally:
                 spent.append((busy, time.thread_time() - began))
         vouch.step = timed
-        t = threading.Thread(target=vouch.run, args=(stop, stop.wait), daemon=True)
+        t = threading.Thread(target=vouch.run, args=(stop,), daemon=True)
         t.start()
         try:
             time.sleep(3)
@@ -227,7 +227,9 @@ class AnInstallationAfterTheWeek(WithTheSet):
             code, text = self.order(*again, *packages)
         finally:
             stop.set()
+            vouch.wake.call()
             t.join(60)
+            vouch.wake.close()
         got = self.told()
         refused = [a for a in got.values() if not a["target"] & cg.WIDE and a.get("session")]
         for busy in (False, True):

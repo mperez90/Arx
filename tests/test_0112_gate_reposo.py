@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import sdbus  # noqa: E402
-from arx.modules import arxprog, bpflsm, coreguard, gate, kbrake, kguard, kshield, pkgseal, procid, rootcheck, rpmdb, selfprotect, statsig, vitals  # noqa: E402
+from arx.modules import arxprog, bpflsm, coreguard, corevouch, gate, kbrake, kguard, kshield, pkgseal, procid, rootcheck, rpmdb, selfprotect, statsig, vitals  # noqa: E402
 from test_0112_cuentas_sdbus import FakeSystemd, _Fake  # noqa: E402
 
 GUARD, GATE = "arx.service", "arx-gate.service"
@@ -461,6 +461,7 @@ ROUNDS = {
     "arx-gate-apart": (gate, "_settle_loop", ("SETTLE_AGAIN_S",), gate.SETTLE_AGAIN_S),
     "arx-kbrake": (kbrake, "_links_loop", ("LINKS_EVERY_S",), kbrake.LINKS_EVERY_S),
     "arx-gate-writer": (gate, "_run", ("WRITER_IDLE_S",), gate.WRITER_IDLE_S),
+    "arx-corevouch": (corevouch, "run", ("wait",), corevouch.IDLE_S),
     "arx-gate-vigil": (gate, "threads_vigil", ("VIGIL_EVERY_S",), gate.VIGIL_EVERY_S),
 }
 # Los que esperan a que alguien llame, los de una sola vez y los que no son del gate.

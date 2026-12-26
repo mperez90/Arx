@@ -8753,7 +8753,11 @@ class Keeper:
     def _start_vouch(self) -> None:
         """Arranca su hilo, o lo vuelve a arrancar si terminó (lo llama cada `sync`)."""
         old = self.__dict__.get("vouch_thread")
-        if self._core().sec is None or old is not None and old.is_alive():
+        if self._core().sec is None:
+            return
+        if old is not None and old.is_alive():
+            if not self._vouch().started:
+                self._vouch().wake.call()         # ya puede haber mapas que llenar
             return
         t = threading.Thread(target=self._vouch().run, name="arx-corevouch", daemon=True)
         try:

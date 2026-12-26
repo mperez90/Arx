@@ -16,20 +16,24 @@ from __future__ import annotations
 
 import os
 import re
+import select
 import shlex
 import struct
 import threading
 import time
 
+from arx import fswalk
 from arx.modules import coreguard as cg, vitals
 
-TICK_S, FAST_S = 0.5, 0.05      # cada cuánto se da una vuelta; y con el cerrojo de los paquetes cogido, cada cuánto se busca al gestor
+IDLE_S = 15                     # en reposo, cada cuánto se mira por si se perdió algún aviso (Wake)
+TICK_S, FAST_S = 0.5, 0.05      # con algo entre manos, cada cuánto se da una vuelta; y al que coge el cerrojo de los paquetes, cada
+SOON_S = 1                      # cuánto se le busca: mientras lo tiene y este rato tras un aviso
 ROUND_S = 10                    # cada cuánto se miran los procesos de los servicios
 LIST_S = 600                    # cada cuánto se rehace la lista de ejecutables
 AGAIN_S = 60                    # lo que aún no se sabía de un fichero, cuándo se vuelve a mirar
 SPEND_S = 0.1                   # en cada vuelta, el tiempo que se dedica a comprobar ficheros
 MAX_PROGRAMS = 2048
-BATCH = 256                     # cuántas firmas de ficheros ya comprobados se miran en cada vuelta sin instalación
+MAX_EXTRA = MAX_STEPS = 256
 REST_S = 3                      # sin gestor ni cerrojo este tiempo: la instalación acabó
 CARRY_S = 3600
 FRESH_S = 3600                  # los .deb descargados hace menos se comprueban antes de que dpkg los pida
@@ -154,6 +158,16 @@ def _ident(path: str) -> tuple[int, int] | None:
         return None
 
 
+def _opened(link: str) -> tuple[int, int] | None:
+    """Lo mismo, de lo que tiene abierto otro proceso."""
+    from arx.modules import fusefence
+    try:
+        st = fusefence.proc_stat(link)
+        return st.st_dev, st.st_ino
+    except OSError:
+        return None
+
+
 def _sig(path: str) -> tuple | None:
     from arx.modules import statsig
     return statsig.settling_at(path)
@@ -222,7 +236,7 @@ class Programs:
         self.listed = float("-inf")
         self.over = 0                           # cuántos no cupieron
         self.done = False                       # ¿se ha mirado la lista entera alguna vez?
-        self.turn, self.fresh = 0, False
+        self.fresh = False
 
     def paths(self) -> list[str]:
         from arx.modules import pkgdb, rawdisk
@@ -233,7 +247,7 @@ class Programs:
         return [p for p in out if not rawdisk.generic(p)]
 
     def add(self, exe: str) -> None:
-        if exe not in self.extra and len(self.extra) < BATCH:
+        if exe not in self.extra and len(self.extra) < MAX_EXTRA:
             self.extra.add(exe)
             self.listed = float("-inf")
 
@@ -257,15 +271,10 @@ class Programs:
         self.known = {p: was for p, was in self.known.items() if was[1]}
         self.listed = float("-inf")
 
-    def look(self, now: float, all_: bool = False) -> None:
-        """Una vuelta: las firmas de los que tocan (todos, mientras se instala algo) y, con el tiempo que haya, los que faltan."""
-        paths = list(self.known)
-        if not all_ and paths:
-            self.turn = self.turn % len(paths)
-            paths = (paths + paths)[self.turn:self.turn + min(BATCH, len(paths))]
-            self.turn += len(paths)
-        for p in paths:
-            was, sig = self.known[p], _sig(p)
+    def look(self, now: float) -> None:
+        """Una vuelta: las firmas de los comprobados y, con el tiempo que haya, los que faltan."""
+        for p, was in self.known.items():
+            sig = _sig(p)
             if sig == was[0] and (was[1] is not None or now - was[2] < AGAIN_S):
                 continue
             if not _same(was[0], sig):
@@ -389,7 +398,7 @@ def holders(locks=None, proc: str = "/proc") -> dict[int, str]:
         if m and int(m[2]) in ids and int(m[1]) not in out:
             # el dispositivo de /proc/locks no es el de stat en btrfs: se mira que lo tenga abierto
             got, path = ids[int(m[2])]
-            if any(_ident(f"{proc}/{m[1]}/fd/{n}") == got for n in _names(f"{proc}/{m[1]}/fd")):
+            if any(_opened(f"{proc}/{m[1]}/fd/{n}") == got for n in _names(f"{proc}/{m[1]}/fd")):
                 out[int(m[1])] = path
     return out
 
@@ -453,7 +462,7 @@ def deb_order(argv: list[str], cwd: str) -> tuple[str, list[str]]:
     out = []
     for f in (os.path.join(cwd, f) for f in files):
         if os.path.isdir(f) and deep:
-            out += [os.path.join(d, n) for d, _dirs, names in os.walk(f) for n in names if n.endswith(".deb")]
+            out += [os.path.join(d, n) for d, _dirs, names in fswalk.tree(f) for n in names if n.endswith(".deb")]
         else:
             out.append(f)
     return kind, [os.path.realpath(f) for f in dict.fromkeys(out)]
@@ -740,7 +749,7 @@ class Installs:
         """Algo que se le dejó pasar a un gestor de paquetes."""
         from arx.modules import rawdisk, tpmusers
         code, exe = cg.NAMES.get(cg.code_of(int(a["target"])), "?"), a.get("exe")
-        if (code, exe) in self.steps or len(self.steps) >= BATCH:
+        if (code, exe) in self.steps or len(self.steps) >= MAX_STEPS:
             return
         good = None if exe is None else not rawdisk.generic(exe) and tpmusers.verdict(exe) is not False
         i = next((i for at in climb(a["sender"], self.proc) if (i := self.now.get(at))), None)
@@ -762,7 +771,7 @@ def fresh(dirs, end: str) -> list[str]:
     """Los paquetes descargados hace poco en esas carpetas."""
     out, since = [], time.time() - FRESH_S
     for d in dirs:
-        for where, subs, names in os.walk(d):
+        for where, subs, names in fswalk.tree(d):
             subs[:] = [s for s in subs if s not in ("partial", "repodata", "solv")]
             for n in names:
                 if n.endswith(end):
@@ -831,6 +840,78 @@ def _is(path: str, digest: str) -> bool:
     return bool(digest) and got.get("hex") == digest
 
 
+# ── qué lo despierta ─────────────────────────────────────────────────────────
+class Wake:
+    """En reposo, el hilo duerme hasta que alguien abre un cerrojo de los paquetes o cambia uno de los ficheros comprobados
+    (inotify), o hasta que se le llama. Donde no se puede vigilar alguno (`deaf`), una vuelta cada TICK_S."""
+
+    def __init__(self, locks=None):
+        self.locks, self.libc, self.fd = locks, None, None
+        self.ends: tuple[int, int] | None = None
+        self.marks: dict[str, tuple] = {}       # {ruta: (el fichero que había en ella, su marca)}
+        self.deaf = True
+
+    def open(self) -> bool:
+        from arx.modules import events
+        if self.ends is None:
+            self.ends = os.pipe()
+            for fd in self.ends:
+                os.set_blocking(fd, False)
+        if self.fd is None and (libc := events._libc()) is not None:
+            fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            if fd >= 0:
+                self.libc, self.fd, self.deaf = libc, fd, False
+        return self.fd is not None
+
+    def close(self) -> None:
+        for fd in (*(self.ends or ()), *(() if self.fd is None else (self.fd,))):
+            os.close(fd)
+        self.ends, self.fd, self.marks, self.deaf = None, None, {}, True
+
+    def call(self) -> None:
+        """Desde otro hilo: hay algo que mirar ya."""
+        if self.ends is not None:
+            try:
+                os.write(self.ends[1], b"x")
+            except OSError:                     # lleno: ya tiene de sobra con qué despertarse
+                pass
+
+    def watch(self, files: dict[str, tuple | None]) -> None:
+        """Los cerrojos y estos: {ruta: (dispositivo, inodo)}."""
+        from arx.modules import events
+        from arx.modules.response import policy
+        if not self.open():
+            return
+        changed = events.IN_MODIFY | events.IN_CLOSE_WRITE | events.IN_ATTRIB | events.IN_DELETE_SELF | events.IN_MOVE_SELF
+        want = {p: (i, changed) for p, i in files.items() if i is not None}
+        for p in policy.PKG_LOCKS if self.locks is None else self.locks:
+            if (i := _ident(p)) is not None:
+                want[p] = i, events.IN_OPEN
+            elif (i := _ident(d := os.path.dirname(p))) is not None:        # aún no lo creó nadie
+                want[d] = i, events.IN_CREATE | events.IN_MOVED_TO | events.IN_ONLYDIR
+        old = {self.marks.pop(p)[1] for p in list(self.marks) if p not in want or self.marks[p][0] != want[p][0]}
+        for wd in old - {wd for _i, wd in self.marks.values()}:
+            self.libc.inotify_rm_watch(self.fd, wd)
+        for p, (i, mask) in want.items():
+            if p not in self.marks and (wd := self.libc.inotify_add_watch(self.fd, os.fsencode(p), mask)) >= 0:
+                self.marks[p] = i, wd
+        self.deaf = len(self.marks) < len(want)
+
+    def wait(self, seconds: float) -> bool:
+        """¿Hubo algún aviso? Solo se atienden en reposo: con algo entre manos ya se mira cada poco."""
+        if self.deaf or seconds <= TICK_S:
+            time.sleep(min(seconds, TICK_S))
+            return False
+        got = select.select([self.fd, self.ends[0]], [], [], seconds)[0]
+        for fd in got:
+            try:
+                while os.read(fd, 65536):
+                    pass
+            except BlockingIOError:
+                pass
+        return bool(got)
+
+
 # ── el hilo ──────────────────────────────────────────────────────────────────
 class Vouch:
     """Lo que el gate sabe de los paquetes, al día en los mapas de coreguard."""
@@ -844,6 +925,7 @@ class Vouch:
         self.rounded = self.ticked = float("-inf")
         self.have: dict[bytes, int] | None = None       # lo que llevaba el mapa, hasta que se mire todo una vez
         self.started = False
+        self.wake, self.soon = Wake(), float("-inf")
 
     def ready(self) -> bool:
         """¿Hay mapas que llenar? La primera vez, lo que ya llevan."""
@@ -860,13 +942,21 @@ class Vouch:
     def step(self, now: float) -> float:
         """Una vuelta; cuánto se espera hasta la siguiente."""
         if not self.ready():
-            return TICK_S
+            return IDLE_S
         self.installs.find()
         if now - self.ticked >= TICK_S:
             self.ticked = now
             self.tick(now)
         self.give()
-        return FAST_S if self.installs.busy else TICK_S
+        if self.installs.busy or now < self.soon:
+            return FAST_S
+        return TICK_S if self.pending() else IDLE_S
+
+    def pending(self) -> bool:
+        """¿Hay una instalación en marcha o algo sin comprobar?"""
+        i = self.installs
+        return bool(i.now or i.adopted or i.manager or self.during) or self.core.left() > 0 and (
+            not self.programs.done or bool(self.programs.todo))
 
     def tick(self, now: float) -> None:
         self.installs.look(now)
@@ -880,9 +970,11 @@ class Vouch:
                     self.programs.running |= new
                     self.programs.listed = float("-inf")
             self.programs.relist(now)
-            self.programs.look(now, live)
+            self.programs.look(now)
         elif self.programs.known or self.scripts.seen:
             self.programs, self.scripts = Programs(), Scripts(self.proc)
+        self.wake.watch({**{p: was[0][:2] for p, was in self.programs.known.items() if was[1] and was[0]},
+                         **{was[1]: was[2][:2] for was in self.carried.now.values() if was[2]}})
 
     def carry(self, now: float, live: bool) -> None:
         if live:
@@ -928,14 +1020,17 @@ class Vouch:
         elif not passed and a.get("session") is False and not a.get("box") and self.core.flags().get(code, 0) & cg.VOUCH and \
                 self.core.serves(code, a.get("exe")):
             self.programs.add(a["exe"])
+            self.wake.call()
             a["checked"] = True
         return None
 
-    def run(self, stop=None, sleep=time.sleep) -> None:
+    def run(self, stop=None) -> None:
+        self.wake.open()
         while not (stop is not None and stop.is_set()):
             wait = TICK_S
             try:
                 wait = self.step(time.monotonic())
             except Exception as err:  # noqa: BLE001 - lo que llevan los mapas sigue puesto; en la vuelta siguiente, otra vez
                 vitals.swallowed("corevouch.step", err)
-            sleep(wait)
+            if self.wake.wait(wait):
+                self.soon = time.monotonic() + SOON_S

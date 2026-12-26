@@ -2,16 +2,19 @@
 import os
 import re
 import struct
+import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import aptchain, coreguard as cg, corevouch as cv, knownunits, pkgdb, pkgscripts, pkgseal, provenance  # noqa: E402
+from arx.modules import aptchain, coreguard as cg, corevouch as cv, events, knownunits, pkgdb, pkgscripts, pkgseal, provenance  # noqa: E402
 from arx.modules import rawdisk, rpmtrust, tpmusers  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -240,6 +243,8 @@ class TheScriptsOfTheServices(Tree):
         self.scripts.look()
         self.process(50, self.PY, (self.PY, "/tmp/x"), at=9)
         self.assertEqual(self.scripts.pids(), {})
+        self.scripts.look()
+        self.assertEqual(self.scripts.seen, {(50, 9): False}, "del que acabó no queda nada")
 
     def test_the_programs_of_the_services(self):
         self.process(50, "/usr/sbin/smartd", ("smartd",))
@@ -472,6 +477,14 @@ class TheInstallations(Tree):
                           ("dpkg", "disk", "/usr/bin/python3", False)])
         self.i.look(1)
         self.end()
+        self.i.find()
+        self.i.look(1.2)
+        self.i.look(1.5)
+        self.start(80, at=600)              # apt llama a dpkg varias veces en la misma instalación
+        self.i.find()
+        self.i.look(2)
+        self.assertNotIn("self_host_tx", [a for a, _k in self.told])
+        self.end(80)
         for now in (2, 3, 2 + cv.REST_S, 9, 20):
             self.i.look(now) if now != 2 else (self.i.find(), self.i.look(now))
         done = [k for a, k in self.told if a == "self_host_tx"]
@@ -552,8 +565,25 @@ class TheThread(Tree):
 
     def test_nothing_until_the_maps_are_there(self):
         self.core.sec = None
-        self.assertEqual(self.v.step(0), cv.TICK_S)
+        self.assertEqual(self.v.step(0), cv.IDLE_S)
         self.assertEqual(self.applied, [])
+
+    def test_it_looks_often_only_with_something_in_hand(self):
+        self.v.have, self.v.programs.done = None, True
+        self.assertEqual(self.v.step(10), cv.IDLE_S)
+        self.v.soon = 21
+        self.assertEqual([self.v.step(20), self.v.step(22)], [cv.FAST_S, cv.IDLE_S])
+        for what, name, value in ((self.v.installs, "manager", ("dpkg", 9)), (self.v.installs, "adopted", {(9, 9)}),
+                                  (self.v, "during", {"/x": 1}), (self.v.programs, "todo", ["/x"]), (self.v.programs, "done", False)):
+            with self.subTest(name), mock.patch.object(what, name, value):
+                self.assertTrue(self.v.pending())
+        self.assertFalse(self.v.pending())
+
+    def test_what_it_watches_is_what_it_checked(self):
+        w = self.v.wake = mock.Mock()
+        self.v.programs.known = {"/a": [(1, 2, 3), True, 0, b"k"], "/b": [(1, 4, 3), False, 0, b"k"], "/c": [None, None, 0, None]}
+        self.v.step(0)
+        w.watch.assert_called_once_with({"/a": (1, 2)})
 
     def test_what_the_maps_had_stays_until_everything_was_looked_at(self):
         self.v.step(0)
@@ -576,6 +606,16 @@ class TheThread(Tree):
         self.core.ran = rawdisk.WEEK_S
         self.v.step(1)
         self.assertEqual((self.core.vouched, self.core.pids), ({}, {}))
+
+    def test_what_an_installation_put_keeps_only_what_the_owner_accepted(self):
+        self.v.programs.done = True
+        self.v.carried.now = {b"a": ["/a", "/a", None, cg.VOUCHED | 2, 0, ""], b"b": ["/b", "/b", None, cg.VOUCHED, 0, ""]}
+        self.v.carried.look = lambda *a: None
+        self.v.step(0)
+        self.assertEqual(self.core.carried, {b"a": cg.VOUCHED | 2, b"b": cg.VOUCHED})
+        self.core.ran = rawdisk.WEEK_S
+        self.v.step(1)
+        self.assertEqual(self.core.carried, {b"a": 2})
 
     def test_it_looks_more_often_while_someone_installs(self):
         lock = self.file("lock", b"")
@@ -603,8 +643,111 @@ class TheThread(Tree):
     def test_an_error_does_not_end_it(self):
         stop, waits = threading.Event(), []
         self.v.step = mock.Mock(side_effect=ValueError)
-        self.v.run(stop, lambda s: (waits.append(s), len(waits) > 2 and stop.set()))
+        self.v.wake.wait = lambda s: (waits.append(s), len(waits) > 2 and stop.set())
+        self.v.run(stop)
+        self.addCleanup(self.v.wake.close)
         self.assertEqual(waits, [cv.TICK_S] * 3)
+
+
+class FakeInotify:
+    def __init__(self):
+        self.fd, self.other = os.pipe()
+        os.set_blocking(self.fd, False)
+        self.on, self.off, self.last = {}, [], 0
+
+    def inotify_init1(self, _flags):
+        return self.fd
+
+    def inotify_add_watch(self, _fd, path, mask):
+        if path.endswith(b"no"):
+            return -1
+        self.last += 1
+        self.on[os.fsdecode(path)] = mask
+        return self.last
+
+    def inotify_rm_watch(self, _fd, wd):
+        self.off.append(wd)
+
+
+class WhatWakesIt(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = Path(d.name)
+        self.lock, self.exe = self.dir / "var/lock", self.dir / "exe"
+        self.lock.parent.mkdir()
+        for p in (self.lock, self.exe):
+            p.write_text("x")
+        self.w = cv.Wake((str(self.lock),))
+        self.addCleanup(self.w.close)
+
+    def fake(self):
+        libc = FakeInotify()
+        self.addCleanup(os.close, libc.other)
+        p = mock.patch.object(events, "_libc", lambda: libc)
+        p.start()
+        self.addCleanup(p.stop)
+        return libc
+
+    def files(self, *paths):
+        return {str(p): cv._ident(str(p)) for p in paths}
+
+    def test_the_locks_and_the_checked_files_each_once(self):
+        libc = self.fake()
+        self.w.watch(self.files(self.exe))
+        self.assertEqual(set(libc.on), {str(self.lock), str(self.exe)})
+        self.assertEqual(libc.on[str(self.lock)], events.IN_OPEN)
+        self.assertTrue(libc.on[str(self.exe)] & events.IN_MODIFY)
+        self.assertFalse(self.w.deaf)
+        self.w.watch(self.files(self.exe))
+        self.assertEqual((libc.last, libc.off), (2, []))
+        wd = self.w.marks[str(self.exe)][1]
+        (self.dir / "new").write_text("y")
+        os.replace(self.dir / "new", self.exe)              # otro inodo en la misma ruta
+        self.w.watch(self.files(self.exe))
+        self.assertEqual((libc.last, libc.off), (3, [wd]))
+        self.w.watch({})
+        self.assertEqual((set(self.w.marks), libc.off), ({str(self.lock)}, [wd, 3]))
+
+    def test_without_the_lock_its_folder(self):
+        libc = self.fake()
+        self.lock.unlink()
+        self.w.watch({})
+        self.assertEqual(set(libc.on), {str(self.lock.parent)})
+        self.lock.write_text("")
+        self.w.watch({})
+        self.assertEqual(set(self.w.marks), {str(self.lock)})
+
+    def test_it_sleeps_until_something_happens(self):
+        libc = self.fake()
+        self.w.watch({})
+        self.assertFalse(self.w.wait(cv.TICK_S + 0.01))
+        for wake in (lambda: os.write(libc.other, b"e" * 32), self.w.call):
+            wake()
+            t0 = time.monotonic()
+            self.assertTrue(self.w.wait(30))
+            self.assertLess(time.monotonic() - t0, 10)
+            self.assertFalse(self.w.wait(cv.TICK_S + 0.01), "un aviso se atiende una vez")
+
+    def test_what_cannot_be_watched_is_looked_at_often(self):
+        self.fake()
+        (self.dir / "no").write_text("")
+        self.w.watch(self.files(self.dir / "no"))
+        self.assertTrue(self.w.deaf)
+        with mock.patch.object(time, "sleep") as sleep:
+            self.assertFalse(self.w.wait(cv.IDLE_S))
+        sleep.assert_called_once_with(cv.TICK_S)
+        self.w.watch({})
+        self.assertFalse(self.w.deaf)
+
+    @unittest.skipUnless(sys.platform == "linux", "inotify")
+    def test_on_a_real_system(self):
+        for touch in (lambda: self.lock.read_text(), lambda: self.exe.write_text("z"), lambda: self.exe.chmod(0o700)):
+            self.w.watch(self.files(self.exe))
+            self.assertFalse(self.w.deaf)
+            touch()
+            self.assertTrue(self.w.wait(30))
+            self.assertFalse(self.w.wait(cv.TICK_S + 0.01))
 
 
 class ASignedRpm(unittest.TestCase):

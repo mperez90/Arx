@@ -104,23 +104,32 @@ class GapCheck:
 
     def _look(self) -> None:
         while True:
-            out: dict = {"at": time.time(), "what": "checked"}
-            for name, step in (("windows", self._windows), ("raised", self._identities), ("holders", self._holders)):
-                try:
-                    out[name] = step()
-                except Exception as e:  # noqa: BLE001 - lo que un paso no pueda mirar no quita los demás
-                    vitals.swallowed("gapcheck.GapCheck._look", e)
-                    out[name] = None
-            if self._once_more():
-                continue
             try:
-                out["restart"] = self._may_restart()
-                self.keeper._event("kernel_switch", **out)
-                self._done = time.monotonic() if out["restart"] else None
-            except Exception as e:  # noqa: BLE001 - un tramo de mientras tanto se repasa igual
+                if not self._pass():
+                    return
+            except Exception as e:  # noqa: BLE001 - el siguiente tramo empieza otro hilo
                 vitals.swallowed("gapcheck.GapCheck._look", e)
-            if not self._once_more(last=True):
+                self._looking = False
                 return
+
+    def _pass(self) -> bool:
+        """Un repaso; ¿hay que dar otro?"""
+        out: dict = {"at": time.time(), "what": "checked"}
+        for name, step in (("windows", self._windows), ("raised", self._identities), ("holders", self._holders)):
+            try:
+                out[name] = step()
+            except Exception as e:  # noqa: BLE001 - lo que un paso no pueda mirar no quita los demás
+                vitals.swallowed("gapcheck.GapCheck._look", e)
+                out[name] = None
+        if self._once_more():
+            return True
+        try:
+            out["restart"] = self._may_restart()
+            self.keeper._event("kernel_switch", **out)
+            self._done = time.monotonic() if out["restart"] else None
+        except Exception as e:  # noqa: BLE001 - un tramo de mientras tanto se repasa igual
+            vitals.swallowed("gapcheck.GapCheck._look", e)
+        return self._once_more(last=True)
 
     def _windows(self) -> list[str]:
         k, now, closed = self.keeper, time.time(), []

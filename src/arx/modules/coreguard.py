@@ -263,13 +263,13 @@ def _init(off: dict, codes) -> list:
             *_only(codes, (SWAP,), [*first, *swap], "swapper")]
 
 
-def _whose(off: dict, yes: str) -> list:
-    """Hay una ventana de módulos: a `yes` si es de la sesión de quien lo pide o no es de ninguna; r6 = la tarea."""
+def _whose(off: dict, yes: str, no: str) -> list:
+    """Hay una ventana de módulos: a `yes` si es de la sesión de quien lo pide o no es de ninguna; si no, a `no`. r6 = la tarea."""
     if not _has(off, ("loginuid", "sessionid")):
         return [("ja", yes)]
     return [b.ldx_w(1, 6, off["loginuid"]), b.mov_reg(2, 1), b.add_imm(2, 1), b.lsh_imm(2, 32), ("jeq_imm", 2, 0, yes),
             b.ldx_w(2, 6, off["sessionid"]), b.lsh_imm(2, 32), b.or_reg(2, 1),
-            b.ldx_dw(1, 10, AT_WHOSE), ("jeq_reg", 1, 2, yes)]
+            b.ldx_dw(1, 10, AT_WHOSE), ("jeq_reg", 1, 2, yes), ("ja", no)]
 
 
 def _which(off: dict) -> list:
@@ -314,7 +314,7 @@ def _judge(off: dict, m: dict, codes) -> list:
         *_init(off, codes),
         b.call(b.HELPER_CURRENT_TASK_BTF), b.mov_reg(6, 0),
         b.call(b.HELPER_KTIME), ("jgt_reg", 7, 0, "window"),
-        b.ldx_dw(1, 10, AT_MINE), ("jgt_reg", 1, 0, "open"), ("ja", "shut"), "open", *_whose(off, "window"), ("ja", "shut"),
+        b.ldx_dw(1, 10, AT_MINE), ("jgt_reg", 1, 0, "open"), ("ja", "shut"), "open", *_whose(off, "window", "shut"),
         "window",                       # quién abre un disco con una ventana se apunta: así se queda para después
         *([("jne_imm", 8, DISK, "allow"), *mark(LEARN)] if DISK in codes else [("ja", "allow")]),
         "shut",
@@ -323,7 +323,9 @@ def _judge(off: dict, m: dict, codes) -> list:
         *([*_only(codes, OBSERVES, _starting(off, "allow"), "starting"), *_apart(off, "boxed")] if boxed else []),
         *([] if session else ["listed"]), *listed, ("ja", "refuse"),
         *(["boxed", *mark(IN_BOX), b.mov_reg(1, 9), b.and_imm(1, CONTAINERS), ("jne_imm", 1, 0, "told"),
-           *_only(codes, BOXED, [("ja", "refuse")], "own_rule"), ("ja", "listed")] if boxed else []),
+           # si todos son de BOXED, tras ese salto no va otro: el verificador no admite instrucciones a las que no se llega
+           *_only(codes, BOXED, [("ja", "refuse")], "own_rule"), *([] if set(codes) <= set(BOXED) else [("ja", "listed")])]
+             if boxed else []),
         "passes",
         b.mov_reg(1, 9), b.and_imm(1, TELL), ("jeq_imm", 1, 0, "allow"),
         "told",
