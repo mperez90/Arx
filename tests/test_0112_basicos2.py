@@ -3,6 +3,7 @@ the folders of Arx's drop-ins and what the test runner closes between modules.""
 import ast
 import glob
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -14,8 +15,8 @@ os.environ["ARX_LANG"] = "es"
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from arx.modules import (events, exeid, integrity, pkgtx, procnames, procring, provenance, ransomware,  # noqa: E402
-                         safepath)
+from arx.modules import (events, exeid, fusefence, integrity, pkgtx, procnames, procring, provenance,  # noqa: E402
+                         ransomware, safepath)
 
 
 def setUpModule():
@@ -164,6 +165,146 @@ class GitKeepsItsStore(unittest.TestCase):
                         ("sin respuesta del gestor", self.deleted(self.dirs, owner=no_answer)),
                         ("un proceso que ya no está", self.deleted(self.dirs, exe="", names=[b"ab" * 19]))):
             self.assertEqual(n, 1, name)
+
+
+class AGitThatIsGone(GitKeepsItsStore):
+    """`git prune` ends before its deletions are read: what counts is what was seen of it when it started."""
+    NAMES = [b"ab" * 19]
+
+    def setUp(self):
+        super().setUp()
+        self.proc = os.path.join(os.path.dirname(os.path.dirname(self.git)), "proc")
+        self.bin = os.path.join(os.path.dirname(self.proc), "bin", "git")
+        os.makedirs(os.path.join(self.proc, "9"))
+        os.makedirs(os.path.dirname(self.bin))
+        for name in ("git", "rm"):
+            open(os.path.join(os.path.dirname(self.bin), name), "w").close()
+        ransomware._git_runs.clear()
+        self.addCleanup(ransomware._git_runs.clear)
+
+    def starts(self, *argv, exe=None):
+        link = os.path.join(self.proc, "9", "exe")
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(exe or self.bin, link)
+        with open(os.path.join(self.proc, "9", "cmdline"), "w", encoding="utf-8", newline="\n") as f:
+            f.write("\0".join(argv) + "\0")
+        ransomware.observe_exec(9, self.proc)
+
+    def gone(self, dirs=None, owner=lambda p: "git"):
+        with mock.patch.object(provenance, "package_of", owner):
+            return self.deleted(dirs or self.dirs, exe="", names=self.NAMES)
+
+    def test_prune(self):
+        self.starts("git", "prune", "--expire", "now")
+        self.assertEqual(self.gone(), 0)
+        ransomware.observe_exit(9)
+        self.assertEqual(self.gone(), 0)
+        self.assertEqual(self.gone(self.out), 1, "fuera de objects/")
+        self.assertEqual(self.gone(self.fake), 1, "sin repositorio al lado")
+
+    def test_what_still_counts(self):
+        def no_answer(path):
+            raise provenance.NoAnswer("dpkg")
+        self.assertEqual(self.gone(), 1, "nadie lo vio arrancar")
+        self.starts("rm", "-rf", exe=os.path.join(os.path.dirname(self.bin), "rm"))
+        self.assertEqual(self.gone(), 1, "otro programa")
+        self.starts("git", "clean", "-fdx")
+        self.assertEqual(self.gone(), 1, "lo que alguien le pide borrar")
+        self.starts("git", "prune")
+        self.assertEqual(self.gone(owner=lambda p: None), 1, "un git sin paquete")
+        self.starts("git", "prune")
+        self.assertEqual(self.gone(owner=no_answer), 1, "sin respuesta del gestor")
+        self.starts("rm", "-rf", exe=os.path.join(os.path.dirname(self.bin), "rm"))
+        self.assertEqual(self.gone(), 1, "el mismo pid, ya otra cosa")
+        self.starts("git", "prune")
+        ransomware.observe_exit(9)
+        ransomware._git_runs[9]["ended"] -= ransomware.PROC_TTL_S + 1
+        self.assertEqual(self.gone(), 1, "acabó hace rato")
+
+    def stat(self, start):
+        with open(os.path.join(self.proc, "9", "stat"), "w", encoding="utf-8", newline="\n") as f:
+            f.write("9 (git) S " + "0 " * 18 + f"{start} 0 0\n")
+
+    def test_its_end_is_known_without_the_connector(self):
+        self.stat(700)
+        self.starts("git", "prune")
+        self.assertIsNone(ransomware.git_run(9)["ended"], "sigue vivo")
+        os.unlink(os.path.join(self.proc, "9", "stat"))
+        self.assertEqual(self.gone(), 0, "acaba de irse")
+        ransomware._git_runs[9]["ended"] -= ransomware.PROC_TTL_S + 1
+        self.assertEqual(self.gone(), 1, "se fue hace rato")
+        self.stat(700)
+        self.starts("git", "prune")
+        self.stat(900)
+        self.assertEqual(self.gone(), 1, "el mismo número, otro proceso")
+
+    def test_it_is_bounded(self):
+        for pid in range(ransomware.GIT_RUNS_MAX + 40):
+            os.makedirs(os.path.join(self.proc, str(pid)), exist_ok=True)
+            os.symlink(self.bin, os.path.join(self.proc, str(pid), "exe"))
+            with open(os.path.join(self.proc, str(pid), "cmdline"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("git\0prune\0")
+            ransomware.observe_exec(pid, self.proc)
+        self.assertEqual(len(ransomware._git_runs), ransomware.GIT_RUNS_MAX)
+
+
+class WhatArxReads(unittest.TestCase):
+    """The process that reads files for the guard leaves their time of reading as it was."""
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "O_NOATIME, on Linux")
+    def test_its_descriptor_does_not_touch_the_time(self):
+        import fcntl
+        from arx.modules import fsworker
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"x" * 10)
+            f.flush()
+            seen, fstat = [], os.fstat
+            with mock.patch.object(fsworker.os, "fstat",
+                                   lambda fd: seen.append(fcntl.fcntl(fd, fcntl.F_GETFL)) or fstat(fd)):
+                self.assertEqual(fsworker._do({"op": "hash", "path": f.name})[0]["size"], 10)
+            self.assertTrue(seen[-1] & os.O_NOATIME)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "O_NOATIME, on Linux")
+    def test_neither_do_the_others_that_read_what_is_not_of_arx(self):
+        import fcntl
+        from arx.modules import recovery, review, safepath, triage
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "informe.pdf")
+        with open(path, "wb") as f:
+            f.write(b"%PDF-1.7\n" + os.urandom(8192))
+        flags, read = [], os.read
+
+        def noted(fd, n):
+            flags.append(fcntl.fcntl(fd, fcntl.F_GETFL))
+            return read(fd, n)
+        for reader in (ransomware.destroyed, ransomware.destroyed_system, ransomware.looks_encrypted,
+                       review._is_private_key, triage._read):
+            with self.subTest(reader=reader.__name__):
+                del flags[:]
+                with mock.patch.object(os, "read", noted):
+                    reader(path)
+                self.assertTrue(flags and all(x & os.O_NOATIME for x in flags))
+        fd, _st = safepath.open_regular(path)
+        self.addCleanup(os.close, fd)
+        self.assertTrue(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NOATIME)
+        del flags[:]
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state, True)
+        copy = recovery._reflink_or_copy
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": state}), \
+                mock.patch.object(recovery, "_reflink_or_copy", lambda src, dst: flags.append(
+                    fcntl.fcntl(src, fcntl.F_GETFL)) or copy(src, dst)):
+            recovery.copy_version({"root": d, "kind": "copies"}, "arx-20261224T000000", {})
+        self.assertTrue(flags and all(x & os.O_NOATIME for x in flags))
+
+    def test_where_it_cannot_be_asked_it_reads_the_same(self):
+        with tempfile.TemporaryFile() as f:
+            self.assertEqual(fusefence.quiet(f.fileno()), f.fileno())
+            fd = os.dup(f.fileno())
+        os.close(fd)
+        self.assertEqual(fusefence.quiet(fd), fd)
 
 
 class TheRunner(unittest.TestCase):

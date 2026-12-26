@@ -41,6 +41,7 @@ from pathlib import Path
 
 from arx import config, fswalk, runcmd
 from arx.i18n import tr
+from arx.modules import fusefence
 from arx.textio import textlines
 from arx.modules import treeops
 
@@ -524,7 +525,7 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                 if used + new_bytes + st.st_size + len(os.fsencode(rel)) > budget:
                     skipped += 1
                     continue
-                sfd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                sfd = fusefence.quiet(os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC))
                 try:
                     fst = os.fstat(sfd)
                     # el MISMO fichero que vio lstat: O_NOFOLLOW solo guarda el último tramo, y un directorio del

@@ -283,6 +283,7 @@ class WhoAnswers(_Clean):
         sdbus._foreign("not_pid1")
         with mock.patch.object(selfprotect.os, "geteuid", lambda: 0), \
                 mock.patch.object(sdbus, "list_jobs", lambda path=None: None), \
+                mock.patch.object(sdbus, "show", lambda *a, **k: None), \
                 mock.patch.dict(selfprotect._jobs_seen, {"at": float("-inf"), "jobs": None}), \
                 mock.patch.object(selfprotect.subprocess, "run", side_effect=AssertionError("no se pregunta")):
             self.assertIsNone(selfprotect.systemd_jobs())

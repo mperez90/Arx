@@ -6129,8 +6129,15 @@ ES = {
         '  ventana        abierta hasta las {t} UTC',
     '✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.':
         '✓ Autoprotección encendida: systemctl stop/restart arx se niega, el guardián solo se va con un apagado, una actualización de Arx o tu palabra, y donde el núcleo lo permite nadie fuera de Arx puede matarlo ni trazarlo.',
-    '⚠ Self-protection on, but the systemd drop-in could not be written.':
-        '⚠ Autoprotección encendida, pero no se pudo escribir el drop-in de systemd.',
+    "⚠ Self-protection on, but Arx's guardian (arx.service) does not stay up or the gate has not registered it, and the "
+    'gate was not restarted so as to keep the code secrets it holds. Look at why:  journalctl -u arx  and, once it '
+    'runs:  sudo arx protect off  and then  sudo arx protect on':
+        '⚠ Autoprotección encendida, pero el guardián de Arx (arx.service) no sigue en marcha o el gate no lo ha '
+        'registrado, y el gate no se reinició para conservar los secretos de los códigos que tiene. Mira por qué:  '
+        'journalctl -u arx  y, cuando esté en marcha:  '
+        'sudo arx protect off  y después  sudo arx protect on',
+    '⚠ Self-protection on, but the systemd drop-in could not be written ({e}).':
+        '⚠ Autoprotección encendida, pero no se pudo escribir el drop-in de systemd ({e}).',
     '✓ Window closed.':
         '✓ Ventana cerrada.',
     'The gate did not answer.':
@@ -7010,6 +7017,8 @@ ES = {
         'muestra demasiado grande',
     "⚠ {unit} did not finish restarting in {s} s: look at  systemctl status {unit}":
         "⚠ {unit} no acabó de reiniciarse en {s} s: mira  systemctl status {unit}",
+    "⚠ systemd did not restart {unit}: look at  systemctl status {unit}":
+        "⚠ systemd no reinició {unit}: mira  systemctl status {unit}",
     "⚠ {unit} has not started again in {s} s: look at  systemctl status {unit}":
         "⚠ {unit} no ha vuelto a arrancar en {s} s: mira  systemctl status {unit}",
     "⚠ Self-protection is still off: its processes could not be renewed.":
@@ -8304,6 +8313,9 @@ ES = {
         "que avaló",
     "{file} is again exactly what self-protection last vouched for":
         "{file} vuelve a ser justo lo último que avaló la autoprotección",
+    "Arx's gate stopped answering before taking the change to mode {target}: nothing was changed. Fix it and ask again:  {cmd}":
+        "El gate de Arx dejó de contestar antes de tomar el cambio al modo {target}: no se cambió nada. Arréglalo y "
+        "vuelve a pedirlo:  {cmd}",
     "Arx's gate did not take the change to mode {target}: nothing changed. Try again":
         "el gate de Arx no tomó el cambio al modo {target}: no cambió nada. Prueba otra vez",
     "it was in UTF-16": "estaba en UTF-16",
@@ -8416,6 +8428,10 @@ ES = {
         '{file} cambió y no fue el guardián de Arx, el único que lo escribe: la autoprotección no lo toma',
     '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':
         '{file} cambió sin una cuenta de Arx detrás del cambio ({what}): la autoprotección no lo toma',
+    "{file} was changed by hand ({what}) while the window {account} opened is open: it is not in force until it is adopted":
+        "{file} se cambió a mano ({what}) con la ventana que abrió {account} abierta: no está en vigor hasta que se adopte",
+    "If it was you, make it yours before the window closes:  sudo arx protect adopt  · if it was not:  sudo arx protect revert":
+        "Si fuiste tú, hazlo tuyo antes de que se cierre la ventana:  sudo arx protect adopt  · si no:  sudo arx protect revert",
     '{file}: the account {by} made a change, and with it came others that account cannot make ({what}): self-protection does not take those':
         '{file}: la cuenta {by} hizo un cambio, y con él venían otros que esa cuenta no puede hacer ({what}): la autoprotección no los toma',
     "Arx's gate refused the credentials of {a} through {c} (from {comm})":
@@ -8630,8 +8646,8 @@ ES = {
     "unlock, then  sudo systemctl restart arx":
         "los procesos de Arx van en su propia unidad. Arx sigue vigilando; vuelve a su sitio con un reinicio:  "
         "sudo arx protect unlock, y luego  sudo systemctl restart arx",
-    "Arx's gate was restarted while the guardian kept running (the Arx accounts are the same)":
-        'el gate de Arx se reinició mientras el guardián seguía en marcha (las cuentas de Arx son las mismas)',
+    "Arx's gate was restarted while the guardian kept running (it came back with the same Arx accounts)":
+        'el gate de Arx se reinició mientras el guardián seguía en marcha (volvió con las mismas cuentas de Arx)',
     'a gate that hung and systemd restarted, or someone with root restarting it: while it is down nothing protects Arx in the kernel. If nobody did it, look at:  journalctl -u arx-gate':
         'un gate que se colgó y systemd reinició, o alguien con root reiniciándolo: mientras está caído nada protege a Arx en el núcleo. Si no fue nadie, mira:  journalctl -u arx-gate',
     'systemd names {pid} ({what}) as the main process of {unit}, and it is not Arx: the gate does not take it':
@@ -8642,6 +8658,8 @@ ES = {
         'sacaron un proceso de Arx ({unit}, pid {pid}) de su cgroup, a {cg}',
     "Arx's processes belong in its own unit. Arx still protects it; a restart puts it back":
         "los procesos de Arx van en su propia unidad. Arx lo sigue protegiendo; un reinicio lo devuelve a su sitio",
+    "Arx's gate is running (process {pid}), but it is not taken as Arx's: {why}. It is the one that checks the accounts: nothing was authorized. Look at its unit:  systemctl cat arx-gate.service  (keep only limits, priorities, order, restarts, isolation or a proxy)":
+        'El gate de Arx está en marcha (proceso {pid}), pero no se le toma por el de Arx: {why}. Es él quien comprueba las cuentas: no se autorizó nada. Mira su unidad:  systemctl cat arx-gate.service  (deja solo límites, prioridades, orden, reinicios, aislamiento o un proxy)',
     "Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. Fix:  {cmd}":
         'El gate de Arx no contesta, y es él quien comprueba las cuentas: no se autorizó nada. Arreglo:  {cmd}',
     'someone may have stopped it, or it stopped answering. Fix:  {cmd}  (meanwhile, what loosens is refused)':
@@ -8731,6 +8749,26 @@ ES = {
         '  memoria del gate sin bloquear',
     "  code secrets   in the gate's file (self-protection is off:  arx protect on)":
         '  secretos TOTP   en el fichero del gate (la autoprotección está apagada:  arx protect on)',
+    "  code secrets   guarded in the kernel for a gate that is gone and nobody can hand them over: no account code can be checked. Way out: restart the server (keeps every code), or each account makes its code again:  sudo arx account recover <name>":
+        '  secretos TOTP   guardados en el núcleo para un gate que ya no está, y nadie puede pasarlos: no se puede comprobar el código de ninguna cuenta. Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código:  sudo arx account recover <nombre>',
+    "⚠ Arx: the set that guards the code secrets{where}: could not {what} ({e})":
+        "⚠ Arx: el conjunto que guarda los secretos de los códigos{where}: no se pudo {what} ({e})",
+    "leave it to the guardian":
+        "dejárselo al guardián",
+    "remove it":
+        "quitarlo",
+    "note that this gate left it":
+        "apuntar que este gate lo dejó",
+    "leave it vacant":
+        "dejarlo vacante",
+    "leave it":
+        "dejarlo",
+    "read who holds it":
+        "leer quién lo sujeta",
+    "discard the vacant one":
+        "quitar el que quedó vacante",
+    "hand it over to the gate":
+        "pasárselo al gate",
     "  code secrets   in the gate's file (the kernel guard needs the bpf LSM:  arx doctor)":
         '  secretos TOTP   en el fichero del gate (la guarda del núcleo necesita el LSM bpf:  arx doctor)',
     # 0.1.2 · cobertura-kernel
@@ -12588,6 +12626,8 @@ ES = {
         "TPM{strict}: {paths}",
     " (with protect.tpm_strict)":
         " (con protect.tpm_strict)",
+    '⚠ incident log: a line that is only written sealed waits for the next time ({e})':
+        '⚠ registro de incidentes: una línea que solo se escribe sellada espera a la próxima vez ({e})',
     '⚠ incident log: the gate is not sealing it now; new lines wait (at most {s} s, then unsealed)':
         '⚠ registro de incidentes: el gate no lo sella ahora; las líneas nuevas esperan (como mucho {s} s, después sin sellar)',
     'the gate did not seal the incident log for {s} s: {w} line(s) waited and {u} were written unsealed (the next sealed line binds them)':

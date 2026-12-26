@@ -10,6 +10,7 @@ import pathlib  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -18,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, config, totp  # noqa: E402
-from arx.modules import selfprotect  # noqa: E402
+from arx.modules import gate, selfprotect  # noqa: E402
 from test_0112_cuentas_gate import KEY, LKEY, _Gate, code_at  # noqa: E402
 from test_0112_gate_vuelve import FakeSet  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
@@ -544,6 +545,147 @@ class N1_EveryUnexplainedRestartOfTheGateIsTold(_Restart):
         selfprotect._gate_seen.update(started=None, accounts=None)       # arranque del servidor o actualización
         self.restart_gate()
         self.assertEqual(self.sweep(), [])
+
+
+class TheAccountsItStartedWith(_Restart):
+    """Un cambio de cuentas hecho a través del gate, entre dos barridos, no es haber vuelto con otras."""
+
+    def add_one(self):
+        """Otra cuenta, tomada por el gate con quien puede."""
+        self.by_hand(lambda d: d["accounts"].update(nueva=dict(d["accounts"]["luis"])))
+        self.k.accts = accounts.snapshot(held=self.k.accts["secrets"])
+        self.k._persist_auth()
+
+    def new_guard(self):
+        selfprotect._gate_seen.update(started=None, accounts=None)
+
+    def test_changed_after_both_restarted_and_before_the_first_sweep(self):
+        self.start()
+        self.sweep()
+        self.new_guard()
+        self.restart_gate()
+        self.add_one()
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual(selfprotect._load_seen()["accounts"], self.ask({"op": "status"})["accounts"])
+
+    def test_with_the_guard_running_it_is_only_a_restart(self):
+        self.start()
+        self.sweep()
+        self.restart_gate()
+        self.add_one()
+        st = self.ask({"op": "status"})
+        self.assertTrue(selfprotect.gate_trusted(st), "sus órdenes valen también antes del barrido")
+        self.assertEqual([f["sev"] for f in self.sweep()], ["high"])
+        self.assertFalse(selfprotect._gate_seen["tainted"])
+
+    def test_changed_and_restarted_at_once_with_the_guard_told_of_the_change(self):
+        self.start()
+        self.sweep()
+        self.add_one()
+        with mock.patch.object(selfprotect, "ask_gate", self.ask):
+            selfprotect.follow_accounts()
+        self.new_guard()
+        self.restart_gate()
+        self.assertEqual(self.sweep(), [])
+
+    def test_a_gate_that_leaves_waits_until_the_guard_has_noted_the_change(self):
+        guard = {"pid": 4242}
+        with mock.patch.object(selfprotect, "ask_gate", self.ask), \
+                mock.patch.object(selfprotect, "shutting_down", lambda: False), \
+                mock.patch.object(selfprotect, "is_service", lambda pid: True), \
+                mock.patch.object(selfprotect, "known_main", lambda unit: guard["pid"]):
+            self.start()
+            self.assertTrue(self.k.wait_followed(0.0), "nada ha cambiado desde que arrancó")
+            self.sweep()
+            self.assertEqual(self.k._accounts_followed, self.ask({"op": "status"})["accounts"])
+            self.add_one()
+            self.assertFalse(self.k.wait_followed(0.0), "el guardián aún no lo sabe")
+            self.k.events = []
+            self.assertFalse(self.k.wait_followed(0.12))
+            self.assertEqual([e["action"] for e in self.k.events], ["self_accounts_follow"], "se lo pide, una vez")
+            self.assertIn(b'"action": "self_accounts_follow"', gate.ACCOUNT_ACTIONS)
+            with mock.patch.object(selfprotect, "shutting_down", lambda: True):
+                began = time.monotonic()
+                self.assertFalse(self.k.wait_followed(20.0), "en un apagado no se espera")
+                self.assertLess(time.monotonic() - began, 10.0)
+            t = threading.Timer(0.2, selfprotect.follow_accounts)
+            t.start()
+            try:
+                self.assertTrue(self.k.wait_followed(20.0))
+            finally:
+                t.join()
+            self.by_hand(lambda d: d["accounts"].update(otra=dict(d["accounts"]["luis"])))
+            self.k.accts = accounts.snapshot(held=self.k.accts["secrets"])
+            guard["pid"] = None
+            began = time.monotonic()
+            self.assertFalse(self.k.wait_followed(20.0), "sin guardián no hay a quién esperar")
+            self.assertLess(time.monotonic() - began, 10.0)
+
+    def test_the_guard_says_it_once_for_each_change(self):
+        said = []
+
+        def ask(req, **kw):
+            if req.get("op") == "accounts_followed":
+                said.append(req["accounts"])
+            return self.ask(req)
+        with mock.patch.object(selfprotect, "ask_gate", ask), \
+                mock.patch.object(selfprotect, "is_service", lambda pid: True):
+            self.start()
+            self.sweep()
+            self.sweep()
+            self.assertEqual(len(said), 1)
+            self.add_one()
+            self.sweep()
+            self.sweep()
+            self.assertEqual(len(said), 2)
+            st = {k: v for k, v in self.ask({"op": "status"}).items() if k != "accounts_followed"}
+            selfprotect.gate_restart_findings(st)          # un gate de antes, que no lo pregunta
+        self.assertEqual(len(said), 2)
+
+    def test_what_that_thread_finds_is_for_the_sweep(self):
+        self.addCleanup(selfprotect._seen_early.clear)
+        self.start()
+        self.sweep()
+        self.restart_gate()
+        with mock.patch.object(selfprotect, "ask_gate", self.ask):
+            selfprotect.follow_accounts()
+            self.assertEqual([f["sev"] for f in selfprotect._seen_early], ["high"])
+            self.assertEqual([f["fp_key"].split("|")[1] for f in selfprotect.keep_dropin(None)
+                              if f["kind"] == "self_tamper"], ["gate_restart"])
+        self.assertEqual(selfprotect._seen_early, [])
+
+    def test_changed_with_the_gate_stopped_it_is_still_critical(self):
+        for how in ("sweep", "thread"):
+            with self.subTest(how=how):
+                self.start()
+                self.sweep()
+                self.by_hand(lambda d: d["accounts"]["mperez"].update(
+                    seed=accounts._seed_hash(accounts.seed_entropy(" ".join(accounts.new_seed("es"))))))
+                self.restart_gate(without_its_state=True)
+                self.assertFalse(selfprotect.gate_trusted(self.ask({"op": "status"})))
+                if how == "thread":
+                    with mock.patch.object(selfprotect, "ask_gate", self.ask):
+                        selfprotect.follow_accounts()
+                    found, selfprotect._seen_early[:] = list(selfprotect._seen_early), []
+                else:
+                    found = self.sweep()
+                self.assertEqual([(f["sev"], f["kind"]) for f in found], [("crit", "self_tamper")])
+                self.assertTrue(selfprotect._gate_seen["tainted"])
+                selfprotect._gate_seen.update(started=None, accounts=None, tainted=False)
+                (config.state_dir() / selfprotect.GATE_SEEN).unlink()
+
+    def test_the_start_is_said_once_its_secrets_are_there(self):
+        self.start()
+        first = self.ask({"op": "status"})
+        self.assertEqual(first["accounts_start"], first["accounts"])
+        k = self.k
+        del k._accounts_start
+        k.totp_wait = True
+        k._note_start_accounts()
+        self.assertNotIn("accounts_start", self.ask({"op": "status"}))
+        k.totp_wait = False
+        k._note_start_accounts()
+        self.assertEqual(self.ask({"op": "status"})["accounts_start"], first["accounts"])
 
 
 @_fakeproc.isolated

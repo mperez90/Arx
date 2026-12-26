@@ -12,6 +12,7 @@ os.environ["ARX_LANG"] = "es"
 import json  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
+import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
@@ -110,6 +111,20 @@ class TheGateSignsHeartbeats(_Signed):
         r = self.sign(self.beat(state="stopped", why="upgrade"))   # service.goodbye: ya no lo da su ExecStopPost
         self.assertTrue(r["ok"], r)
 
+    def test_the_last_beat_the_guardian_really_sends_is_signed_and_judged(self):
+        """witness.final desde el propio guardián: con su cuenta («stop») y con lo que el gate avala de su motivo."""
+        last = self.beat(source="stop", state="stopped", why="shutdown")
+        with mock.patch.object(selfprotect, "shutting_down", lambda *a, **k: True):
+            r = self.sign(last)
+        self.assertTrue(r["ok"], r)
+        self.assertIs(r["add"]["vouched"], True)
+        with mock.patch.object(selfprotect, "shutting_down", lambda *a, **k: False):
+            r = self.sign(last)
+        self.assertTrue(r["ok"], r)
+        self.assertIs(r["add"]["vouched"], False)
+        r = self.sign(self.beat(source="stop", why=None))          # en marcha, solo con su propia cuenta
+        self.assertEqual((r["ok"], r["why"]), (False, "source"))
+
     def test_what_only_the_gate_says_is_not_taken_from_the_caller(self):
         for extra in ({"removed": {"what": "remove"}}, {"signer": "gate"}):
             r = self.sign({**self.beat(), **extra})
@@ -160,6 +175,8 @@ class TheGateSignsHeartbeats(_Signed):
         self.k.permits["remove"] = {"what": "remove", "by": "mperez", "until": time.time() + 600,
                                     "used_at": time.time() - 5}
         with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
+            mine = self.sign(self.beat(source="stop", state="stopped", why="uninstall"))   # el guardián, al irse
+            self.assertEqual((mine["add"]["removed"]["who"], mine["add"]["vouched"]), ("mperez", True))
             r = self.sign(self.beat(pid=STOP, source="stop", state="stopped", why="uninstall"), pid=STOP)
             self.assertTrue(r["ok"], r)
             self.assertEqual(r["add"]["removed"]["who"], "mperez")
@@ -276,6 +293,43 @@ class TheLogIsSealedByTheGate(_Signed):
         with mock.patch.object(gatesign, "_HELD", [False]):
             logchain.append_unsealed(self.path, {"kind": "account_authorized", "sev": "info"}, "cli")
             self.assertFalse(logchain.verify(self.path)["ok"])   # con la llave aquí, como siempre
+
+    def test_they_wait_too_when_the_gate_does_not_answer_a_command(self):
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        logchain.append_unsealed(self.path, {"kind": "account_authorized", "sev": "info"}, "cli")
+        with mock.patch.object(gatesign, "ask", side_effect=gatesign.Unavailable("silent")):
+            rep = logchain.verify(self.path)
+            self.assertEqual((rep["ok"], rep["waiting"]), (True, 1), rep["problems"])
+            raw = self.path.read_bytes()
+            self.path.write_bytes(raw + b"x\n")                  # no es de una orden de Arx
+            self.assertFalse(logchain.verify(self.path)["ok"])
+            self.path.write_bytes(raw.split(b"\n")[0][:-9] + b"\n")
+            self.assertFalse(logchain.verify(self.path)["ok"])
+
+    def test_what_a_command_writes_says_who_seals_it(self):
+        """El gate solo sella lo del guardián: la línea de una orden lo dice así, y se ata igual."""
+        at = logchain._now_iso()
+        logchain.append(self.path, {"kind": "incident", "sev": "low", "at": at})
+        self.pid = CLI
+        with mock.patch.object(config, "_degrade", [False]):              # una orden, no el servicio
+            self.assertEqual(logchain.record(self.path, {"kind": "account_authorized", "sev": "info",
+                                                          "at": at}), {})
+        raw = self.path.read_bytes()
+        self.assertIn(b"written by a command of Arx", raw)
+        self.assertNotIn(b"Unavailable", raw)
+        self.assertEqual(logchain.verify(self.path)["waiting"], 1)
+        lab = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lab", "systemd",
+                                            "sealed.py"), "0", str(self.path)]
+        seen = lambda: subprocess.run(lab, capture_output=True, text=True).stdout.split("\n")[0].strip()  # noqa: E731
+        self.assertEqual(seen(), "2 líneas nuevas, 0 atadas por el guardián, 1 sin sellar")
+        self.pid = GUARD
+        with mock.patch.object(config, "_degrade", [True]):
+            logchain.tick(path=self.path)
+        rep = logchain.verify(self.path)
+        self.assertEqual((rep["ok"], rep["waiting"]), (True, 0))
+        self.assertEqual(seen(), "3 líneas nuevas, 1 atadas por el guardián, 0 sin sellar")
+        self.path.write_bytes(self.path.read_bytes().replace(b"account_authorized", b"account_authorizeX"))
+        self.assertEqual(seen(), "3 líneas nuevas, 0 atadas por el guardián, 1 sin sellar")   # cambiada después
 
     def test_only_the_guardian_or_the_stop_of_its_unit_move_the_keys(self):
         logchain.append(self.path, {"kind": "incident", "sev": "low"})

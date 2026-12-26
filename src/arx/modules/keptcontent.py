@@ -292,7 +292,8 @@ def _open(item: dict) -> int | None:
     _beat(path, path)
     if path.startswith(ROOTS_OWN):
         try:
-            return os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            return fusefence.quiet(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW |
+                                           getattr(os, "O_CLOEXEC", 0)))
         except OSError as e:
             if e.errno != errno.ELOOP:
                 _mine.missing = e.errno in (errno.ENOENT, errno.ENOTDIR)

@@ -215,6 +215,7 @@ class OnlyTheOneRealManagerOfRootIsBound(_RoundTrip):
                 mock.patch.object(selfprotect, "_is_arx_manager", lambda proc, p: True), \
                 mock.patch.object(selfprotect, "_root_owned", lambda proc, p: procs[p][0]), \
                 mock.patch.object(selfprotect, "_exe_argv", lambda pid: ("/usr/bin/dpkg", ["dpkg"])), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, BORN)), \
                 mock.patch.object(up, "_manager_idents", lambda: set()), \
                 mock.patch.object(up, "_real_manager", lambda proc, p, argv, idents=None: procs[p][1]):
             self.assertEqual(selfprotect.package_manager(strict=True), 4321, "no el sleep de ana")

@@ -40,6 +40,8 @@ OF_A_PROCESS = {
     ("modules/pkgtx.py", "tool"): "lo que apuntó auditd de un proceso que ya acabó",
     ("modules/procid.py", "_judge_pid"): "compara aquí mismo el inodo que corre con el de la ruta",
     ("modules/procid.py", "shared"): "si el nombre es de un programa que usan muchos: solo sirve para no actuar",
+    ("modules/ransomware.py", "_git_ended"): "un git que ya acabó; al arrancar, observe_exec comprobó que era el fichero de "
+                                             "esa ruta (exeid.SAME)",
     ("modules/vitals.py", "kubelet_package_file"): "una ruta; del proceso responde _real_kubelet",
 }
 CHANGED_BY_PATH = {

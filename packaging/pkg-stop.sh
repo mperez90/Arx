@@ -68,6 +68,17 @@ arx_stop_unit() {
   fi
   arx_unit_gone "$1" "$arx_stop_cg"
 }
+# Between the stop of the guardian and the one of the gate: the gate goes over who holds the set that guards the code
+# secrets every 2 s, and two of its rounds give it time to know that the guardian left, whatever version is running. Then
+# it leaves that set free for the gate that comes after. Without a set, or with the gate already stopped, no wait
+arx_gate_settled() {
+  [ "$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ] || return 0
+  for arx_set in /sys/fs/bpf/arx-sec-*; do
+    [ -d "$arx_set" ] || continue
+    sleep 5
+    return 0
+  done
+}
 
 # arx_stop_verdict: before stopping anything, what the running guardian will decide when this package asks
 # it to stop (the installed Arx works it out the same way it does). 0: it will leave; 3: it will refuse (the reason, with

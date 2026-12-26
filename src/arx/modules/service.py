@@ -1109,7 +1109,7 @@ def refresh_maintenance() -> int:
     from arx.modules import selfprotect
     cfg = config.load_config() or {}
     if selfprotect.settings(cfg)["enabled"] and not selfprotect.write_dropin():   # B4: con el texto de esta versión (por rename)
-        print(tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
+        print(tr("⚠ Self-protection on, but the systemd drop-in could not be written ({e}).", e=selfprotect.dropin_why()))
         whole = False
     # el proxy de Arx, como lo dice su configuración (network.proxy): su drop-in, o ninguno
     if not write_proxy_dropin((cfg.get("network") or {}).get("proxy") or None):
@@ -1923,6 +1923,17 @@ def _why_it_left(left: str) -> str:
             "shutdown": tr("systemd is stopping the system")}.get(left, str(left)[:40])
 
 
+def _off_by_an_account() -> bool:
+    """¿Apagó la autoprotección una cuenta, según el gate que Arx reconoce? Un ajuste que solo dice el disco, o un gate
+    que no contesta, no: la parada queda crítica."""
+    from arx.modules import selfprotect
+    try:
+        st = selfprotect.ask_gate({"op": "status"})
+        return isinstance(st, dict) and st.get("off_vouched") is True and bool(selfprotect.gate_trusted(st))
+    except Exception:  # noqa: BLE001 - la parada se dice igual, en crítico
+        return False
+
+
 def report_unsaid() -> dict | None:
     """Al arrancar el guardián: una parada que el anterior no dijo (murió, o lo mataron) y que su ExecStopPost dejó
     anotada, en crítico, con lo que systemd contó de ella. None si no hubo."""
@@ -2027,7 +2038,11 @@ def stopped(env=None, notify_send=None, in_guardian: bool = False, left: str | N
         _mark_shutdown_stop(why)
         _final_beat("shutdown")
         return 0
-    response.record({"kind": "self_stopped", "sev": "crit", "detail": tr("Arx stopped: {why}", why=why)})
+    # la parada que una cuenta permitió (su ventana, o la autoprotección que apagó), comprobada con el gate por el propio
+    # guardián antes de irse: se anota y se avisa igual, pero no es la crítica de una parada que nadie permitió
+    allowed = left == "unlocked" or (left == "off" and _off_by_an_account())
+    response.record({"kind": "self_stopped", "sev": "med" if allowed else "crit",
+                     "detail": tr("Arx stopped: {why}", why=why)})
     _final_beat(why)  # antes del aviso: el testigo avisa por su lado aunque aquí falle la red hacia tus canales
     _notify_and_record("self_stopped",
                        tr("⚠ Arx stopped on {host}: {why}. If it wasn't you, someone may be trying "

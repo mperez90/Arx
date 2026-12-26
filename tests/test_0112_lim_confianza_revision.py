@@ -206,10 +206,12 @@ class D_Toctou(Base):
 
     def test_zstd_control_is_read_without_dpkg_deb(self):
         from arx import zstd
-        try:
-            from compression import zstd as czstd
-        except ImportError:
-            self.skipTest("sin compression.zstd para fabricar el .deb")
+
+        def stored(data):
+            """Un fichero zstd con los datos tal cual (bloques «raw»): vale con cualquier Python."""
+            parts = [data[i:i + 65536] for i in range(0, len(data), 65536)]
+            return b"\x28\xb5\x2f\xfd\xa0" + len(data).to_bytes(4, "little") + b"".join(
+                (len(x) << 3 | (i == len(parts) - 1)).to_bytes(3, "little") + x for i, x in enumerate(parts))
         raw = make_deb("openssh-server", V, "amd64", SSHD)
         # el mismo .deb con control.tar.zst
         from test_0112_lim_confianza_manifiestos import _tar, _ar
@@ -218,8 +220,8 @@ class D_Toctou(Base):
                     "md5sums": md5})
         import gzip
         ctl_raw = gzip.decompress(ctl)
-        deb = _ar([("debian-binary", b"2.0\n"), ("control.tar.zst", czstd.compress(ctl_raw)),
-                   ("data.tar.zst", czstd.compress(gzip.decompress(_tar(SSHD))))])
+        deb = _ar([("debian-binary", b"2.0\n"), ("control.tar.zst", stored(ctl_raw)),
+                   ("data.tar.zst", stored(gzip.decompress(_tar(SSHD))))])
         self.assertTrue(raw)
         p = os.path.join(self.r.d, "z.deb")
         with open(p, "wb") as f:
@@ -228,7 +230,7 @@ class D_Toctou(Base):
                 mock.patch.object(aptchain, "_stdlib_zstd", lambda: None):
             m = aptchain.deb_manifest(p)
         self.assertEqual(m["md5sums_raw"], md5)
-        self.assertEqual(zstd.decompress(czstd.compress(ctl_raw), len(ctl_raw) + 1), ctl_raw)
+        self.assertEqual(zstd.decompress(stored(ctl_raw), len(ctl_raw) + 1), ctl_raw)
 
 
 class H_TransientLocalForever(Base):

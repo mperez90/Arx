@@ -21,6 +21,7 @@ import pathlib  # noqa: E402
 import platform  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import socket  # noqa: E402
 import struct  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -316,6 +317,47 @@ class ThePinnedSet(unittest.TestCase):
             g.unpin()
         self.assertNotIn(name, [os.path.basename(p) for p in bpflsm.secret_sets()])
 
+    def test_the_copy_of_its_mount_in_another_namespace(self):
+        """Quitar la copia del bpffs en el espacio de montajes de un proceso se deja y no llega al del servidor; quitar el
+        del servidor, desde ahí o desde fuera, se niega y se apunta. Esta prueba es el gate; los demás no están."""
+        mounted = bpflsm.bpffs_mount_id(bpflsm.pin_root(), os.stat(bpflsm.pin_root()).st_dev)
+        self.assertNotEqual(mounted, bpflsm.MOUNT_UNKNOWN)
+        g = bpflsm.SecretGuard.create((os.getpid(), kshield.start_ticks(os.getpid())), name=bpflsm.new_set_name())
+        umount, seen = ["umount", bpflsm.pin_root()], {}
+
+        def run(*cmd):
+            got = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            noted = [a for a in bpflsm.drain_tries(g.fds["tries"], seen)[0] if a["sig"] == bpflsm.PIN_MARK]
+            self.assertTrue(os.path.isfile(os.path.join(g.path, "who")), f"{cmd}: el conjunto sigue fijado")
+            return got.returncode, noted, got.stderr
+        try:
+            whole = bpflsm.file_key(bpflsm.kernel_dev(os.stat(g.path).st_dev), 0)
+            pins = bpflsm.map_items(g.fds["pins"], 16, 4, bpflsm.MAX_PINS)
+            self.assertEqual(pins[whole], struct.pack("<I", mounted))
+            for how in ("slave", "private"):
+                code, noted, err = run("unshare", "-m", "--propagation", how, *umount)
+                self.assertEqual((code, noted), (0, []), (how, err))
+            # systemd con PrivateNetwork=yes: un /sys nuevo, sin el heredado
+            code, noted, err = run("systemd-run", "--quiet", "--wait", "-p", "PrivateNetwork=yes", "true")
+            self.assertEqual((code, noted), (0, []), err)
+            for cmd in (umount, ["unshare", "-m", "--propagation", "unchanged", *umount]):
+                code, noted, err = run(*cmd)
+                self.assertNotEqual(code, 0, cmd)
+                self.assertTrue(noted, (cmd, err))
+            # testigo: sin saber cuál es el del servidor, tampoco se quita la copia; el repaso del gate lo vuelve a poner
+            bpflsm.map_update(g.fds["pins"], whole, struct.pack("<I", bpflsm.MOUNT_UNKNOWN))
+            code, noted, err = run("unshare", "-m", "--propagation", "slave", *umount)
+            self.assertNotEqual(code, 0)
+            self.assertTrue(noted, err)
+            version = subprocess.run(["systemctl", "--version"], capture_output=True, text=True, timeout=30).stdout.split()
+            if len(version) > 1 and version[1].isdigit() and int(version[1]) >= 257:
+                # testigo: desde systemd 257, ese servicio de verdad quita la copia que hereda
+                self.assertTrue(run("systemd-run", "--quiet", "--wait", "-p", "PrivateNetwork=yes", "true")[1])
+            self.assertEqual(g.hold_mount(), mounted)
+            self.assertEqual(run("unshare", "-m", "--propagation", "slave", *umount)[:2], (0, []))
+        finally:
+            g.unpin()
+
 
 class TheList(unittest.TestCase):
     """Todo lo que carga programas en el código está en COVERED, y cada uno con una prueba que existe."""
@@ -557,6 +599,48 @@ class EveryProgram(unittest.TestCase):
         self.addCleanup(os.rmdir, cg)
         with self.every(*(n.decode() for n in ownmark.NAMES.values())):
             self.closing(ownmark.Grants(cg, 0x41525800))
+        self.over_loopback()
+
+    def over_loopback(self):
+        """Dentro del cgroup y por `lo`: un socket apuntado habla con uno sin marca; uno marcado sin apuntar, con nadie."""
+        cg = tempfile.mkdtemp(prefix="arx-load-", dir=CGROUP2)
+        self.addCleanup(os.rmdir, cg)
+        mark = 0x41525800
+        gr = self.closing(ownmark.Grants(cg, mark))
+        go, there = os.pipe(), os.pipe()
+        child = os.fork()
+        if child == 0:
+            try:
+                os.read(go[0], 1)
+                said = ""
+                for granted in (True, False):
+                    srv = socket.create_server(("127.0.0.1", 0))
+                    srv.settimeout(1.5)
+                    s = socket.socket()
+                    s.settimeout(1.5)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+                    if granted:
+                        gr.grant(ownmark.cookie_of(s))
+                    try:
+                        s.connect(srv.getsockname())
+                        c, _ = srv.accept()
+                        c.settimeout(1.5)
+                        s.sendall(b"a")
+                        c.sendall(c.recv(1))
+                        said += "1" if s.recv(1) == b"a" else "0"
+                    except OSError:
+                        said += "0"
+                os.write(there[1], said.encode())
+            finally:
+                os._exit(0)
+        with open(os.path.join(cg, "cgroup.procs"), "w") as f:
+            f.write(str(child))
+        os.write(go[1], b"x")
+        os.waitpid(child, 0)
+        said = os.read(there[0], 8)
+        for fd in (*go, *there):
+            os.close(fd)
+        self.assertEqual(said, b"10")
 
     def test_sysctl_guard(self):
         """En un cgroup vacío (decide sobre lo que haya en él): con sus propios mapas y después con los de un conjunto."""

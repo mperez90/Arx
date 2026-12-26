@@ -589,6 +589,8 @@ def _lib_dirs(exe: str, argv0: str | None, uid) -> list[str]:
     for prefix in sorted({p.rstrip("/") for p in prefixes}):
         dirs += [f"{prefix}/{lib}/{py}{sub}" for lib in ("lib", "lib64")
                  for sub in ("", "/lib-dynload", "/site-packages", "/dist-packages")]
+        if prefix not in ("/usr", "/usr/local"):      # el Python de Debian los busca también en el de un entorno
+            dirs += [f"{prefix}/local/lib/{py}/dist-packages", f"{prefix}/lib/python3/dist-packages"]
     try:
         import pwd
         dirs.append(f"{pwd.getpwuid(int(uid)).pw_dir}/.local/lib/{py}/site-packages")

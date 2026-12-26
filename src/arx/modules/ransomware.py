@@ -121,13 +121,19 @@ def _kernel_guarded(path: str) -> bool:
         return False
 
 
+def _open_quiet(path: str) -> int:
+    """Para leer, sin seguir un enlace ni esperar en un FIFO, y sin cambiar la hora de lectura (fusefence.quiet)."""
+    from arx.modules import fusefence
+    return fusefence.quiet(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)))
+
+
 def destroyed(path: str) -> bool | None:
     """True si el fichero ya no empieza como promete su extensión y lo que hay parece cifrado (destruido); False si
     empieza bien; None si no se sabe (otra extensión, vacío, ilegible o sin firma pero sin aspecto de cifrado)."""
     if not EXT_MAGIC.get(_promised_ext(path)) or _kernel_guarded(path):
         return None
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        fd = _open_quiet(path)
     except OSError:
         return None
     try:
@@ -345,13 +351,9 @@ def looks_encrypted(path: str) -> bool | None:
     if _kernel_guarded(path):
         return None
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NOATIME", 0)
-                     | getattr(os, "O_NONBLOCK", 0))
+        fd = _open_quiet(path)
     except OSError:
-        try:   # O_NOATIME solo vale para el dueño o root
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        except OSError:
-            return None
+        return None
     try:
         data = os.read(fd, SAMPLE_BYTES)
     except OSError:
@@ -883,7 +885,7 @@ def destroyed_system(path: str, head: bytes | None = None) -> bool | None:
         if _kernel_guarded(path):
             return None
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            fd = _open_quiet(path)
         except OSError:
             return None
         try:
@@ -964,6 +966,54 @@ def git_command(argv: list[str]) -> str:
     while i < len(argv) and argv[i].startswith("-"):
         i += 2 if argv[i] in GIT_VALUED else 1
     return argv[i] if i < len(argv) else ""
+
+
+GIT_RUNS_MAX = 256
+_git_runs: collections.OrderedDict = collections.OrderedDict()   # pid -> {"exe", "command", "start", "proc", "ended"}
+
+
+def observe_exec(pid: int, proc: str = "/proc") -> None:
+    """Del hilo del conector, por cada exec: se apunta el git que arranca, porque `git prune` acaba antes de que se lean
+    sus borrados. Solo si el fichero que corre es el que este servidor tiene en esa ruta."""
+    from arx.modules import born, exeid
+    _git_runs.pop(pid, None)   # ese pid ya es otra cosa
+    try:
+        exe = os.readlink(f"{proc}/{pid}/exe")
+    except OSError:
+        return
+    if not exe.endswith("/git") or exeid.of(pid, exe, proc) != exeid.SAME:
+        return
+    command = git_command(_read(f"{proc}/{pid}/cmdline", 4096).split("\0"))
+    if not command or command in GIT_CLEARS:
+        return
+    while len(_git_runs) >= GIT_RUNS_MAX:
+        _git_runs.popitem(last=False)
+    _git_runs[pid] = {"exe": exe, "command": command, "start": born._start_ticks(pid, proc), "proc": proc, "ended": None}
+
+
+def observe_exit(pid: int) -> None:
+    run = _git_runs.get(pid)
+    if run is not None:
+        run["ended"] = time.monotonic()
+
+
+def git_run(pid: int) -> dict | None:
+    """El git apuntado con ese pid, si acaba de acabar. Su final lo dice el conector o, si ese aviso no llegó, que el
+    proceso ya no esté."""
+    from arx.modules import born
+    run = _git_runs.get(pid)
+    if run is None:
+        return None
+    if run["ended"] is None:
+        now = born._start_ticks(pid, run["proc"])
+        if now is None:
+            run["ended"] = time.monotonic()
+        elif run["start"] is not None and now != run["start"]:
+            _git_runs.pop(pid, None)   # el mismo número, otro proceso
+            return None
+    if run["ended"] is not None and time.monotonic() - run["ended"] > PROC_TTL_S:
+        return None
+    return run
 
 
 def git_objects(path: str) -> str:
@@ -1538,7 +1588,8 @@ class Watch:
     def _git_upkeep(self, pid: int, proc, key: bytes, name: bytes | None, packs: dict) -> bool:
         """¿Es el git de un paquete ordenando su almacén (`git gc` borra los objetos sueltos que ya están en un pack; quien
         escribe uno, su temporal)? Se mira una vez por directorio y por proceso. Si el proceso ya no está (vive
-        milisegundos), lo dice lo borrado: un temporal de git, o un objeto que sigue en un pack. Lo que no se sepa (el
+        milisegundos), lo dice lo borrado (un temporal de git, o un objeto que sigue en un pack) o lo que se vio de él al
+        arrancar (`observe_exec`). Lo que no se sepa (el
         gestor de paquetes no contesta) cuenta como cualquier borrado."""
         cache = self.__dict__.setdefault("_git_dirs", collections.OrderedDict())
         objects = cache.get(key)
@@ -1550,7 +1601,8 @@ class Watch:
             return False
         info = self._who_is(pid, proc)
         if not info.get("exe"):
-            return self._git_spare(objects, self.dir_path(key) or "", os.fsdecode(name or b""), packs)
+            return self._git_spare(objects, self.dir_path(key) or "", os.fsdecode(name or b""), packs) or \
+                self._git_ended(pid)
         if "_git" not in info:
             info["_git"] = self._packaged_git(pid, info["exe"])
         return info["_git"]
@@ -1565,6 +1617,20 @@ class Watch:
         if objects not in packs:
             packs[objects] = git_indexes(objects)
         return any(in_index(fd, bytes.fromhex(two + name)) for fd in packs[objects])
+
+    @staticmethod
+    def _git_ended(pid: int) -> bool:
+        """¿Era el git de un paquete, visto al arrancar? (`git prune` borra lo que ningún pack tiene.)"""
+        run = git_run(pid)
+        if run is None:
+            return False
+        if "packaged" not in run:
+            from arx.modules import provenance
+            try:
+                run["packaged"] = bool(provenance.package_of(run["exe"]))
+            except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: cuenta
+                return False
+        return run["packaged"]
 
     @staticmethod
     def _packaged_git(pid: int, exe: str) -> bool:
