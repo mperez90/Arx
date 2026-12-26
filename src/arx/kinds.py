@@ -205,6 +205,17 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "unexpected_exec": (1, N_("isolate that process: no network, and suspended if there are signs of harm"), True,
                         N_("a program its service never started: the service keeps running")),
     "self_unlocked": (0, N_("log"), True, N_("you opened Arx's self-protection with your word")),
+    # 0.1.3 (llave de vida): lo que un testigo de fuera vio de este servidor mientras no hablaba
+    "self_life_gap": (0, N_("log and alert"), True,
+                      N_("what happened while Arx was not running is not in its log: review the logins, the commands and "
+                         "the files of that time (arx findings, arx log verify)")),
+    "self_life_back": (0, N_("log and alert"), True,
+                       N_("Arx cannot tell a snapshot you restored from files someone replaced: if it was not you, "
+                          "reinstall from a copy you trust and change the keys")),
+    "self_life_twin": (0, N_("log and alert"), True,
+                       N_("the copy has the keys of this server: reinstall Arx on it if it is yours; if it is not, change "
+                          "every key and password this disk holds")),
+    "self_life_quiet": (0, N_("log"), True, N_("the network was down and the same Arx kept running: nothing to do")),
     # 0.1.2 · cobertura-kernel (anexo 06: H1, H5, H7, H8, H11, T1554)
     "uid_elevation": (1, N_("freeze the process that became root, what it launched and its scope, and cut its network "
                             "(it does not expire: you decide)"), True,
@@ -588,6 +599,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "quarantine_not_removed",
     "quarantine_restored", "ransomware_recovered", "renew_failed", "repo_keys", "restore_label", "restore_refused",
     "run_overlay_refused", "script_authorized", "self_adopted", "self_down", "self_gate_seen", "self_memory_restart",
+    "self_life_back", "self_life_gap", "self_life_quiet", "self_life_twin",
     "self_restarted", "self_restored", "self_stopped",
     "self_tamper", "sensor_down", "sensor_recovered", "session_closed", "sigma_imported", "sigma_removed",
     "state_corrupt", "story_step_accepted", "sweep_failed", "sweep_recovered", "telegram_command",

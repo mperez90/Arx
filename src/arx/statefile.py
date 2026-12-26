@@ -184,6 +184,7 @@ _ENTRIES = (
     StateFile("export.json", "export.runner", run_overlay=True),
     StateFile("export_prom.json", "export.prom", run_overlay=True, lock="export_prom"),
     StateFile("extanchor.json", "extanchor"),
+    StateFile("life.json", "life"),
     StateFile("findings.json", "response", locked=True, backup=True, run_overlay=True),
     StateFile("fleet.json", "fleet"),
     StateFile("flow_openings.json", "flowwatch"),

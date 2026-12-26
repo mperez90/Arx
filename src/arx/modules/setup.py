@@ -369,6 +369,40 @@ def _merge_secrets(current: dict, before: dict, wizard: dict) -> dict:
     return out
 
 
+def _ask_life(cfg: dict) -> str:
+    """0.1.3: por dónde avisa el relevo si este servidor calla. "" = luego (o el relevo está apagado aquí)."""
+    from arx.modules import extanchor
+    if not extanchor.settings(cfg)["enabled"]:
+        return ""
+    print(tr("   If this server is stopped or cut off, it cannot tell you itself. The Arx network relay hears it every few "
+             "minutes\n   (only hashes and a pseudonymous key: no address, name or content) and tells you if it goes silent."))
+    got = extanchor.offers() or {}
+    way = _ask(tr("   Where should it tell you? (an https URL: webhook, ntfy, healthchecks; or telegram; empty = later)")
+               if got.get("telegram") else
+               tr("   Where should it tell you? (an https URL: webhook, ntfy, healthchecks; empty = later)"),
+               "", key="life_alerts").strip()
+    if way and not way.startswith("https://") and not (way.lower() == "telegram" and got.get("telegram")):
+        print(tr("   ⚠ It must be an https URL. Set it later with:  sudo arx witness alerts"))
+        return ""
+    return way
+
+
+def _set_life(way: str) -> None:
+    """El canal elegido, cuando el servicio ya está en marcha: lo firma la cuenta, y solo ante una persona."""
+    if not way:
+        return
+    from arx.modules import service, witness_cli
+    try:
+        if _ANSWERS is None and sys.stdin is not None and sys.stdin.isatty() and service.guarding():
+            print(tr("\n▸ Who tells you if this server goes silent"))
+            if witness_cli.relay_alerts("telegram" if way.lower() == "telegram" else way,
+                                        wait_s=witness_cli._WAIT_LIFE_S) == 0:
+                return
+    except Exception as e:  # noqa: BLE001 - la configuración ya está guardada
+        print(tr("   ⚠ It could not be set now ({e}).", e=type(e).__name__))
+    print(tr("\nTo be told if this server goes silent, with Arx running:  sudo arx witness alerts {way}", way=way))
+
+
 def _run() -> int:
 
     cfg = config.load_config_disk()
@@ -556,6 +590,8 @@ def _run() -> int:
     notify_cfg["min_sev"] = _ask(tr("   Alert from severity (crit/high/med)"), notify_cfg.get("min_sev", "high"),
                                  key="min_sev")
 
+    life_to = _ask_life(cfg)
+
     print(tr("\n7) Automatic response  (the unequivocal is always contained; this is about what is only new)"))
     if can_block() is False:
         print(tr("   ⚠ nftables is not installed and ufw is not active: Arx sees and warns, but cannot block an address "
@@ -688,10 +724,12 @@ def _run() -> int:
             print(tr("   ⚠ The service could not be installed ({e}):  arx service install", e=type(e).__name__))
         print(tr("\nArx guards this server from now on: what is unequivocal (an intrusion, ransomware, a reverse "
                  "shell, brute force) is contained already, while it learns what is normal here. See it:  arx status\n"))
+        _set_life(life_to)
         _first_key_left()
         return 0
     report.after_setup()
     print(_next_step(can_start))
+    _set_life(life_to)
     _first_key_left()
     return 0
 

@@ -265,7 +265,7 @@ Sealed incident report, saved in /var/lib/arx/forensics/.
 .B \-\-indicators
 prints only public IPs, hashes and attack types.
 .TP
-.BR "witness " [ add | remove | status | test | deadman | pause | install | serve | pair | agents | verify | port-ok | isolate ]
+.BR "witness " [ add | remove | status | test | deadman | alerts | life | pause | install | serve | pair | agents | verify | port-ok | isolate ]
 External witness. On the server: pair with a witness host
 .RB ( "add \fIurl\fP \-\-pin \fIsha256\fP \-\-code \fIcode\fP" ),
 which then receives a signed beat every minute and the incident log as it is written, and alerts when the
@@ -273,7 +273,11 @@ server goes silent, Arx stops without notice, the guard stops sweeping or the lo
 .B pause
 declares a maintenance stop (an account, at most 24 h);
 .B deadman
-sets a URL called on every healthy beat. On the witness host:
+sets a URL called on every healthy beat;
+.BR "alerts " [ \fIurl\fP | telegram | test | off ]
+says where the Arx network relay, which follows every server from outside, tells you if this one goes silent, and
+.BR "life " [ \fIlink\fP ]
+shows what it saw. On the witness host:
 .BR install " (service, no root), " pair " (one-time code), " agents ", " verify .
 The witness also calls every TCP port of each server from outside and alerts on one that answers without being
 declared in its beats

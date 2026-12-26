@@ -55,7 +55,8 @@ OPS = ("sign_keys", "sign_beat", "sign_pair", "sign_node", "sign_obs", "sign_see
 BODY_OPS = ("sign_beat", "sign_node", "lc_seal", "lc_check")
 SERVICE, STOP, CLI = "service", "stop", "cli"
 # the network messages a node signs (peers, beacon, canaryecho, extanchor): nothing else
-NODE_CTX = ("arx-beat-v1", "arx-req-v1", "arx-vote-v1", "arx-samples-v1", "arx-report-v1", "arx-anchor-v1")
+NODE_CTX = ("arx-beat-v1", "arx-req-v1", "arx-vote-v1", "arx-samples-v1", "arx-report-v1", "arx-anchor-v1",
+            "arx-life-v1", "arx-alerts-v1")
 NODE_SKEW_S = 3600
 # what each account permission lets the CLI ask for (the grant's operation, accounts._slug of its action)
 CLI_USES = {"beat": (("maintain", "configure"), ("witness-test", "witness-pause", "witness-remove")),
@@ -63,6 +64,7 @@ CLI_USES = {"beat": (("maintain", "configure"), ("witness-test", "witness-pause"
             "pair": (("configure",), ("witness-add",)),
             "anchor": (("configure",), ("witness-add", "log-anchor")),
             "node": (("configure",), ("network-sync",)),
+            "alerts": (("configure",), ("witness-alerts",)),
             "seen": (("configure",), ("witness-add",))}
 CHECK_PER_MIN = 240          # MAC checks (lines) per process and minute for anyone but the guardian
 CHECK_ALL_PER_MIN = 2400     # and for all of them together
@@ -222,7 +224,8 @@ def seal_node(obj: dict) -> dict:
     from arx import consensus
     sent = json.loads(json.dumps(obj))
     r = ask("sign_node", body={"obj": sent})
-    payload = consensus.canonical(sent)
+    add = r.get("add") if isinstance(r.get("add"), dict) else {}
+    payload = consensus.canonical({**sent, **add})
     return {"payload": base64.b64encode(payload).decode(), "sig": str(r.get("sig") or "")}
 
 
@@ -419,6 +422,8 @@ class Signer:
         self.leaving = False                               # gate-vuelve: el gate se va; desde aquí, «leaving»
         self._flight = threading.Condition()
         self._busy = 0                                     # las peticiones que está contestando
+        self._life = None                                  # la llave de vida de este gate (life.Life), solo en memoria
+        self._left: str | None = None                      # por qué dijo el guardián que se iba, si el gate lo avala
         _SIGNER[0] = self
         from arx.modules import logchain
         logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
@@ -434,6 +439,7 @@ class Signer:
             with contextlib.suppress(OSError):
                 os.close(entry[0])
         self._retiring.clear()
+        self._life = None
         self.cache.clear()
         self.log_copy.clear()
 
@@ -549,6 +555,8 @@ class Signer:
             logchain._retire(*self._retiring.pop(0))
         if self.waiting_for_set():
             return      # sin registrar aún: ni se repone nada (iría fuera del conjunto) ni se abre un temporal suyo
+        with contextlib.suppress(OSError, ValueError, Unavailable, Waiting):
+            self.life()     # cada gate que arranca es una vida, pregunte o no un testigo
         if not self._other_gate():   # O1: en cada vuelta (uno reciente se mira otra vez cuando ya no lo es)
             sec = self._sec()
             # el primer repaso con su conjunto, también los recientes: lo que dejó a medias un gate que ya no está
@@ -732,8 +740,8 @@ class Signer:
             return self.role(pid) is not None
         if self.role(pid) is not None:
             return op != "sign_node" or self.role(pid) == SERVICE
-        use = {"sign_beat": "beat", "sign_node": "node"}.get(op)
-        return use is not None and self._grant_ok(req, pid, use) is not None
+        uses = {"sign_beat": ("beat",), "sign_node": ("node", "alerts")}.get(op, ())
+        return any(self._grant_ok(req, pid, use) is not None for use in uses)
 
     # the answers
     def stop(self, wait: float = STOP_DRAIN_S) -> bool:
@@ -745,7 +753,83 @@ class Signer:
             self.leaving = True
             while self._busy and _time.monotonic() < deadline:
                 self._flight.wait(max(0.0, deadline - _time.monotonic()))
-            return self._busy == 0
+            done = self._busy == 0
+        self._farewell()
+        return done
+
+    # la llave de vida (life.py)
+    def life(self):
+        """La vida de este gate: su llave se crea aquí, en memoria, y su número queda en el disco."""
+        from arx.modules import life
+        with self.lock:
+            if self._life is None:
+                self._life = life.Life(lambda b: ed25519.sign(self.seed(NODE), b).hex(), lambda: self.pub(NODE))
+            return self._life
+
+    def _life_st(self) -> dict:
+        from arx.modules import selfprotect
+        k = self.keeper
+        last = getattr(k, "_sealed_last", None)
+        return {"nv": getattr(k, "_auth_nv", None), "sum": selfprotect._sealed_print(last) if last else None}
+
+    def _leaving_why(self, said: str) -> tuple[str, float | None] | None:
+        """El motivo con el que el guardián dice que se va, si el gate lo comprueba por sí mismo: (motivo, hasta
+        cuándo)."""
+        from arx.modules import life, selfprotect
+        k = self.keeper
+        if k is None:
+            return None
+        if said == "shutdown":
+            return (life.shutdown_kind(), None) if self.vouched({"why": "shutdown"}, {}) else None
+        if said == "memory":
+            return ("memory", None) if self.vouched({"why": "memory"}, {}) else None
+        if said == "package":
+            return ("package", None) if self._upgrade_stop(k) else None
+        if said == "unlocked" and float(getattr(k, "unlocked_until", 0) or 0) > time.time():
+            return "window", float(k.unlocked_until)
+        if said in ("off", "unlocked") and not selfprotect.settings(getattr(k, "cfg", None))["enabled"]:
+            return "off", None
+        return None
+
+    def _life_mark(self, ask, pid) -> dict:
+        """La marca de vida para el testigo que pregunta, con el guardián que la pide."""
+        from arx.modules import selfprotect
+        if not isinstance(ask, dict):
+            raise ValueError("ask")
+        me = self.life()
+        st = selfprotect._stat(pid)
+        before = (me.guard or {}).get("id")
+        me.note_guard(pid, st[1] if st else None, self._left)
+        away = None
+        said = ask.get("leaving")
+        if isinstance(said, str):
+            got = self._leaving_why(said)
+            if got is not None:
+                self._left = got[0]
+                away = {"why": got[0], "until": got[1]}
+        elif before is not None:
+            self._left = None        # sigue, o ya es el siguiente
+        return me.mark(ask, self._life_st(), away)
+
+    def _farewell(self) -> None:
+        """El gate se va: si su salida es una de las aceptadas, el adiós queda firmado en el disco."""
+        k = self.keeper
+        if k is None or self._life is None:
+            return
+        try:
+            why = until = None
+            if self.vouched({"why": "shutdown"}, {}):
+                from arx.modules import life
+                why = self._left if self._left in ("reboot", "poweroff") else life.shutdown_kind()
+            else:
+                why = k._exit_reason()
+                if why == "window":
+                    until = float(k.unlocked_until)
+            if why:
+                self._life.farewell(why, until, self._life_st())
+        except Exception as err:  # noqa: BLE001 - irse no espera a esto; sin adiós, el testigo lo dice
+            from arx.modules import vitals
+            vitals.swallowed("gatesign.Signer._farewell", err)
 
     def answer(self, op: str, req: dict, pid) -> dict:
         with self._flight:
@@ -791,7 +875,15 @@ class Signer:
             return self._unwrap(req)
         if op in ("sign_node", "sign_obs"):
             role = self.role(pid)
-            if role != SERVICE and self._grant_ok(req, pid, "node") is None:
+            obj = _content(req).get("obj") if op == "sign_node" else None
+            ctx = obj.get("ctx") if isinstance(obj, dict) else None
+            if ctx == "arx-alerts-v1":       # a quién se avisa, solo con el permiso de una cuenta
+                ok = self._grant_ok(req, pid, "alerts") is not None
+            elif ctx == "arx-life-v1":       # las marcas de vida, solo el guardián
+                ok = role == SERVICE
+            else:
+                ok = role == SERVICE or self._grant_ok(req, pid, "node") is not None
+            if not ok:
                 return {"ok": False, "why": "who"}
             if op == "sign_obs":
                 from arx import beaconstats
@@ -799,7 +891,7 @@ class Signer:
                 if type(at) is not int:
                     return {"ok": False, "why": "at"}
                 return {"ok": True, "salt": beaconstats.obs_salt(self.seed(NODE), at)}
-            return self._node(req)
+            return self._node(req, pid)
         if op == "lc_anchor":
             role = self.role(pid)
             if role != SERVICE and self._grant_ok(req, pid, "anchor") is None:
@@ -863,6 +955,8 @@ class Signer:
                 (grant or {}).get("op", "witness-pause").startswith("witness-pause"):
             # la pausa que declara esa orden (`arx witness pause`), la que el gate firma y después avala
             self._remember_pause({k2: beat["pause"].get(k2) for k2 in ("since", "until")})
+        if role == SERVICE and isinstance(beat.get("life_ask"), dict):
+            add.update(self._life_mark(beat["life_ask"], pid))
         from arx import consensus
         sig = ed25519.sign(seed, consensus.canonical({**beat, **add})).hex()
         return {"ok": True, "sig": sig, "add": add, "agent": witness.agent_id(self.pub(WITNESS))}
@@ -872,7 +966,7 @@ class Signer:
         from arx.modules import witness
         if not isinstance(beat, dict) or beat.get("v") != 1 or beat.get("type") != "beat":
             return "beat"
-        if "removed" in beat or "signer" in beat or "vouched" in beat:
+        if any(x in beat for x in ("removed", "signer", "vouched", "life", "lsig")):
             return "beat"            # only the gate says those
         pub = self.pub(WITNESS)
         if beat.get("agent") != witness.agent_id(pub):
@@ -1024,7 +1118,7 @@ class Signer:
             pass
         return out
 
-    def _node(self, req: dict) -> dict:
+    def _node(self, req: dict, pid=None) -> dict:
         obj = _content(req).get("obj")
         pub = self.pub(NODE)
         if not isinstance(obj, dict) or obj.get("ctx") not in NODE_CTX or not isinstance(obj.get("net"), str):
@@ -1032,9 +1126,16 @@ class Signer:
         if (obj.get("juror") if obj.get("ctx") == "arx-vote-v1" else obj.get("node")) != pub:
             return {"ok": False, "why": "node"}
         at = obj.get("at")
+        from arx import consensus
+        if obj.get("ctx") == "arx-life-v1":
+            # la hora es la del relevo (un reloj que saltó no calla a nadie): lo que la hace de ahora es su reto
+            if type(at) is not int or "life" in obj or "lsig" in obj:
+                return {"ok": False, "why": "life"}
+            add = self._life_mark(obj.get("ask"), pid)
+            return {"ok": True, "add": add,
+                    "sig": ed25519.sign(self.seed(NODE), consensus.canonical({**obj, **add})).hex()}
         if type(at) is not int or abs(at - time.time()) > NODE_SKEW_S:
             return {"ok": False, "why": "at"}
-        from arx import consensus
         return {"ok": True, "sig": ed25519.sign(self.seed(NODE), consensus.canonical(obj)).hex()}
 
     def _lc_ident(self) -> list | None:

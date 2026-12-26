@@ -16323,4 +16323,185 @@ ES = {
         'no se han cargado las reglas de nftables que leen a qué nombre llama cada conexión cifrada: lo que se envía se cuenta por dirección',
     'what Arx cannot open it compares whole':
         'lo que Arx no puede abrir lo compara entero',
+    # 0.1.3 (llave de vida)
+    'relay          {v}':
+        'relevo         {v}',
+    'what happened while Arx was not running is not in its log: review the logins, the commands and the files of that time (arx findings, arx log verify)':
+        'lo que pasó mientras Arx no corría no está en su registro: repasa los accesos, las órdenes y los ficheros de ese rato (arx findings, arx log verify)',
+    'Arx cannot tell a snapshot you restored from files someone replaced: if it was not you, reinstall from a copy you trust and change the keys':
+        'Arx no distingue una instantánea que restauraste de unos ficheros que alguien sustituyó: si no fuiste tú, reinstala desde una copia de confianza y cambia las claves',
+    'the copy has the keys of this server: reinstall Arx on it if it is yours; if it is not, change every key and password this disk holds':
+        'la copia tiene las llaves de este servidor: si es tuya, reinstala Arx en ella; si no, cambia todas las claves y contraseñas que guarda este disco',
+    'the network was down and the same Arx kept running: nothing to do':
+        'no había red y el mismo Arx siguió en marcha: no hay que hacer nada',
+    'this server is followed from outside, and you are told if it goes silent':
+        'este servidor se sigue desde fuera, y se te avisa si calla',
+    'nobody outside notices if this server goes silent':
+        'nadie de fuera se entera si este servidor calla',
+    'sudo arx config set log.public_anchor true  (or pair a witness: arx witness add)':
+        'sudo arx config set log.public_anchor true  (o empareja un testigo: arx witness add)',
+    'the network relay has not heard this server since {a} ({e})':
+        'el relevo de la red no oye a este servidor desde {a} ({e})',
+    'the network relay has not heard this server yet ({e})':
+        'el relevo de la red todavía no ha oído a este servidor ({e})',
+    'check that this server can reach the internet over https; Arx retries by itself':
+        'comprueba que este servidor sale a internet por https; Arx lo reintenta solo',
+    'the network relay follows this server, but it has no way to tell you if it goes silent':
+        'el relevo de la red sigue a este servidor, pero no tiene por dónde avisarte si calla',
+    'sudo arx witness alerts <https URL> | telegram':
+        'sudo arx witness alerts <URL https> | telegram',
+    'your witness follows this server; the network relay is off':
+        'tu testigo sigue a este servidor; el relevo de la red está apagado',
+    'the Arx network relay':
+        'el relevo de la red de Arx',
+    '   If this server is stopped or cut off, it cannot tell you itself. The Arx network relay hears it every few minutes\n   (only hashes and a pseudonymous key: no address, name or content) and tells you if it goes silent.':
+        '   Si paran este servidor o lo dejan sin red, él no puede avisarte. El relevo de la red de Arx lo oye cada pocos minutos\n   (solo resúmenes y una llave seudónima: ni dirección, ni nombre, ni contenido) y te avisa si calla.',
+    '\nTo be told if this server goes silent, with Arx running:  sudo arx witness alerts {way}':
+        '\nPara que te avisen si este servidor calla, con Arx en marcha:  sudo arx witness alerts {way}',
+    '   ⚠ It must be an https URL. Set it later with:  sudo arx witness alerts':
+        '   ⚠ Tiene que ser una URL https. Ponla luego con:  sudo arx witness alerts',
+    '\n▸ Who tells you if this server goes silent':
+        '\n▸ Quién te avisa si este servidor calla',
+    '   ⚠ It could not be set now ({e}).':
+        '   ⚠ No se ha podido poner ahora ({e}).',
+    '   Where should it tell you? (an https URL: webhook, ntfy, healthchecks; or telegram; empty = later)':
+        '   ¿Por dónde te avisa? (una URL https: webhook, ntfy, healthchecks; o telegram; vacío = luego)',
+    '   Where should it tell you? (an https URL: webhook, ntfy, healthchecks; empty = later)':
+        '   ¿Por dónde te avisa? (una URL https: webhook, ntfy, healthchecks; vacío = luego)',
+    'your witness {name}':
+        'tu testigo {name}',
+    'off (log.public_anchor)':
+        'apagado (log.public_anchor)',
+    'not heard from outside yet':
+        'todavía no se le ha oído desde fuera',
+    'last beat {ago} · tells you if this server goes silent':
+        'último latido {ago} · te avisa si este servidor calla',
+    'last beat {ago} · no channel to tell you (arx witness alerts)':
+        'último latido {ago} · sin canal para avisarte (arx witness alerts)',
+    '\n▸ Seen from outside by the Arx network relay':
+        '\n▸ Visto desde fuera por el relevo de la red de Arx',
+    '  last beat      {ago} ({at}) · one every {m} min':
+        '  último latido  {ago} ({at}) · uno cada {m} min',
+    'where the Arx network relay tells you that this server went silent: an https URL (webhook, ntfy, healthchecks), telegram, test or off':
+        'por dónde te avisa el relevo de la red de Arx de que este servidor calla: una URL https (webhook, ntfy, healthchecks), telegram, test u off',
+    'what the URL is (without it, Arx tells by its address)':
+        'qué es la URL (sin esto, Arx lo sabe por su dirección)',
+    'what the Arx network relay saw of this server from outside, or of another one with its link':
+        'lo que el relevo de la red de Arx vio de este servidor desde fuera, o de otro con su enlace',
+    '  if this server goes silent, the relay tells you:  {v}':
+        '  si este servidor calla, el relevo te avisa:  {v}',
+    'Say an https URL, telegram, test or off.':
+        'Di una URL https, telegram, test u off.',
+    '  waiting for the relay to hear this server for the first time…':
+        '  esperando a que el relevo oiga a este servidor por primera vez…',
+    '  Open this link and press Start (it works once, for {m} minutes):':
+        '  Abre este enlace y pulsa «Iniciar» (vale una vez, durante {m} minutos):',
+    '  The bot answers you there; check it afterwards with:  arx witness alerts test':
+        '  El bot te contesta allí; compruébalo después con:  arx witness alerts test',
+    '  from another machine:  arx witness life {link}':
+        '  desde otra máquina:  arx witness life {link}',
+    'the relay is off here (sudo arx config set log.public_anchor true)':
+        'el relevo está apagado aquí (sudo arx config set log.public_anchor true)',
+    'this relay does not send alerts':
+        'este relevo no manda avisos',
+    'this relay has no Telegram bot: give it an https URL (ntfy, healthchecks, a webhook)':
+        'este relevo no tiene bot de Telegram: dale una URL https (ntfy, healthchecks, un webhook)',
+    'the relay has not heard this server yet: start Arx (sudo arx service install) and repeat it in a minute':
+        'el relevo todavía no ha oído a este servidor: arranca Arx (sudo arx service install) y repítelo en un minuto',
+    'there is no channel yet: arx witness alerts <https URL> | telegram':
+        'todavía no hay canal: arx witness alerts <URL https> | telegram',
+    'that address did not take the test message: nothing was changed':
+        'esa dirección no aceptó el mensaje de prueba: no se ha cambiado nada',
+    'that address is not valid: it must be a public https URL':
+        'esa dirección no vale: tiene que ser una URL https pública',
+    'the relay does not know that server, or the link is not its own':
+        'el relevo no conoce ese servidor, o el enlace no es el suyo',
+    'this server has no link yet (Arx sends its first beat within a minute of starting)':
+        'este servidor todavía no tiene enlace (Arx manda su primer latido en el primer minuto)',
+    'too many changes today: repeat it tomorrow':
+        'demasiados cambios hoy: repítelo mañana',
+    'an https URL (webhook, ntfy, healthchecks)':
+        'una URL https (webhook, ntfy, healthchecks)',
+    '  it can use:  {v}':
+        '  puede usar:  {v}',
+    '✓ The relay will not alert you about this server any more.':
+        '✓ El relevo ya no te avisará de este servidor.',
+    'silent since {a}':
+        'callado desde {a}',
+    '  announced      {why}':
+        '  anunciado      {why}',
+    '✓ Test message sent. If this server goes silent, the relay tells you there.':
+        '✓ Mensaje de prueba enviado. Si este servidor calla, el relevo te avisa por ahí.',
+    'yes, there is a channel':
+        'sí, hay un canal',
+    'no channel (arx witness alerts)':
+        'sin canal (arx witness alerts)',
+    'no, it has no channel yet':
+        'no, todavía no tiene canal',
+    'the relay does not answer now':
+        'el relevo no contesta ahora',
+    'the channel did not take the message: set it again (arx witness alerts <https URL>)':
+        'el canal no aceptó el mensaje: ponlo otra vez (arx witness alerts <URL https>)',
+    'its beats no longer carry the key that only exists in the memory of its Arx: another version is running there, or something else is beating for it':
+        'sus latidos ya no llevan la llave que solo existe en la memoria de su Arx: allí corre otra versión, o es otro el que late por él',
+    'Other servers of yours on the same network do answer.':
+        'Otros servidores tuyos de la misma red sí contestan.',
+    'seen for the first time ({b})':
+        'visto por primera vez ({b})',
+    'a new Arx took over after {why}, as announced ({b})':
+        'un Arx nuevo tomó el relevo tras {why}, como se anunció ({b})',
+    'the server started again without a shutdown (a power cut, or a hard reset): last seen {a}, back {b}':
+        'el servidor arrancó otra vez sin haberse apagado (un corte de luz o un reinicio forzado): visto por última vez {a}, de vuelta {b}',
+    'the kernel ended Arx for lack of memory: last seen {a}, back {b}':
+        'el núcleo cerró Arx por falta de memoria: visto por última vez {a}, de vuelta {b}',
+    'Arx was stopped without announcing it, with the server still on: last seen {a}, back {b}':
+        'pararon Arx sin anunciarlo, con el servidor encendido: visto por última vez {a}, de vuelta {b}',
+    'the state of this server went back to an earlier point ({b}): a snapshot or a backup was restored, or its files were replaced':
+        'el estado de este servidor volvió a un punto anterior ({b}): se restauró una instantánea o una copia, o sustituyeron sus ficheros',
+    'two copies of this server are running at once with the same keys ({b})':
+        'hay dos copias de este servidor en marcha a la vez con las mismas llaves ({b})',
+    'the incident log started again from zero ({b})':
+        'el registro de incidentes empezó otra vez de cero ({b})',
+    'the network was cut from {a} to {b}; the same Arx kept running':
+        'se cortó la red de {a} a {b}; el mismo Arx siguió en marcha',
+    'the same Arx came back with another key on its disk ({b})':
+        'el mismo Arx volvió con otra llave en su disco ({b})',
+    'silent since {a}, while other servers of yours on the same network answer':
+        'callado desde {a}, mientras otros servidores tuyos de la misma red contestan',
+    'a reboot':
+        'un reinicio',
+    'a shutdown':
+        'un apagado',
+    'an update of Arx':
+        'una actualización de Arx',
+    'a restart to free memory':
+        'un reinicio para liberar memoria',
+    'a restart of Arx':
+        'un reinicio de Arx',
+    'the window an account opened':
+        'la ventana que abrió una cuenta',
+    'self-protection turned off':
+        'apagar la autoprotección',
+    'Arx being removed':
+        'desinstalar Arx',
+    'a stop of Arx':
+        'una parada de Arx',
+    'if you did not expect it, look at the console of the machine or of your provider':
+        'si no te lo esperabas, mira la consola de la máquina o la de tu proveedor',
+    'look at what used up the memory of the server':
+        'mira qué gastó la memoria del servidor',
+    'if it was not you, someone with administrator rights did it: review what happened in that time (arx findings)':
+        'si no fuiste tú, lo hizo alguien con permisos de administrador: repasa qué pasó en ese rato (arx findings)',
+    'if you restored a snapshot or a backup, this is it; if you did not, treat the server as compromised':
+        'si restauraste una instantánea o una copia, es eso; si no, trata el servidor como comprometido',
+    'if you cloned the machine, reinstall Arx on the copy; if you did not, someone has a copy of its disk: change its keys and passwords':
+        'si clonaste la máquina, reinstala Arx en la copia; si no, alguien tiene una copia de su disco: cambia sus claves y contraseñas',
+    'if you did not reinstall Arx, review the server':
+        'si no reinstalaste Arx, revisa el servidor',
+    'if you did not reinstall Arx, treat the server as compromised':
+        'si no reinstalaste Arx, trata el servidor como comprometido',
+    'it is off, without network or stopped: go and look at it':
+        'está apagado, sin red o parado: ve a mirarlo',
+    '{who} saw from outside: {what}':
+        '{who} lo vio desde fuera: {what}',
 }

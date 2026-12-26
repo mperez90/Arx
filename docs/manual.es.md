@@ -680,7 +680,8 @@ echo "$ARX_KEY" | sudo arx setup --answers respuestas.json --key-stdin    # o la
 Claves: `lang`, `admin_name`, `admin_display`, `admin_key`, `admin_enroll_file`, `openai_key`/`anthropic_key`/`kimi_key`
 y sus `*_model`, `scope`, `out_of_bounds`,
 `baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd` (o `ai_daily_tokens` sin precio conocido), `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
-`telegram_interactive`, `telegram_keep_key` (`n` = una clave nueva de 6 dígitos), `webhook_url`, `min_sev`, `ip_response`,
+`telegram_interactive`, `telegram_keep_key` (`n` = una clave nueva de 6 dígitos), `webhook_url`, `min_sev`, `life_alerts` (por dónde avisa el relevo si el
+servidor calla, 11.10: al final se imprime la orden para fijarlo), `ip_response`,
 `llm_actions`, `telemetry`, `network` (unirse a la red de Arx), `vulns` (la revisión diaria de vulnerabilidades),
 `review_now` (la revisión de seguridad con tu modelo), `start_now` (el triaje y el servicio, ya), `require_key`
 (`false`: lo crítico sigue con el código de 6 dígitos hasta que lo actives). El tope diario de
@@ -1745,7 +1746,7 @@ Las claves:
 | `llm_lock_min_confidence` | 0–100 | 70 | confianza que necesita el modelo para que Arx bloquee una cuenta por su juicio |
 | `llm_min_interval_s` | 0–3600 | 300 | lo nuevo dentro de estos segundos va al modelo en una sola consulta |
 | `load_balancers` | CIDR, CIDR… | — | redes de balanceadores o proxies: un escaneo que llega de ellas solo se avisa |
-| `log.public_anchor` | true / false | true | anclar la llave pública del sello del registro de incidentes en el relevo de la red de Arx (solo salen resúmenes; 11.10) |
+| `log.public_anchor` | true / false | true | anclar la llave pública del sello del registro de incidentes en el relevo de la red de Arx y que siga a este servidor desde fuera (solo salen resúmenes; 11.10) |
 | `log_keep_compact_mb` | 0–65536 | 256 | MiB de ficheros compactados del registro de incidentes que se guardan (sus incidentes graves); 0 borra enteros los ficheros viejos |
 | `log_keep_files` | 1–240 | 12 | ficheros apartados del registro de incidentes que se guardan enteros |
 | `network.attest` | auto / off | auto | enviar la prueba firmada por la nube de esta instancia (nodo verificado) cuando la haya |
@@ -2260,6 +2261,7 @@ resumen:
 | Cambió un sitio de persistencia nuevo: `~/.ssh/rc` (también de cuentas de sistema con shell, como gitea o postgres), `/etc/ssh/sshrc`, un `.pth` o `sitecustomize.py` de Python (también en virtualenv y conda), un script de `logrotate`, un gancho de NetworkManager/dhclient/dhcpcd/ppp o un `up`/`post-up` de ifupdown, `pam_env` o `environment.d` (`LD_PRELOAD` es crítico), una regla de polkit en `/etc` (`Result.YES` es crítico), la línea de arranque del kernel, las entradas BLS o grubenv (`init=`, `apparmor=0`, `systemd.debug_shell`, `security=` con otro LSM… son críticos), `/etc/fstab`, un gitconfig que ejecuta algo (`hooksPath`, `pager`, un `credential.helper` o `gpg.program` con ruta propia; lo que incluye también se vigila) | Como cualquier fichero crítico: avisó y pidió tu decisión. Lo que escribieron `apt`, `dnf` o `pip` con el contenido exacto que registró su paquete se adopta en silencio; al actualizar, lo que ya había se adopta y se lista una vez | `sudo arx authorize <id>` lo devuelve a como estaba; `sudo arx accept <id>` si fuiste tú |
 | Código de Python nuevo o cambiado donde los Python de este servidor buscan sus módulos (`sys.path`: `dist-packages`, `site-packages`, la biblioteca estándar y los entornos virtuales de los servicios en marcha) | Lo instalado con `pip` (también `uv`, `pipx`, `poetry`, `conda`…) que casa con lo que apuntó: un aviso por toda la instalación, medio si Arx vio correr al instalador y alto si no. Un fichero suelto o cambiado, o bytecode que no sale de su fuente: alto. Lo que instala o actualiza un paquete del sistema no dice nada, ni un fichero con el mismo contenido aunque cambien su dueño o su fecha. Lo que ya había se da por normal y se lista una vez | `sudo arx accept <id>` si fuiste tú; si no, mira quién lo escribió y bórralo |
 | Arx se detuvo, o cambiaron su unidad o sus ficheros | Te avisó por tus canales | Si no fuiste tú, asume que alguien tiene root: trabaja desde otra máquina |
+| «… lo vio desde fuera: …» (desde 0.1.3): pararon Arx sin anunciarlo, su estado volvió atrás o contestan dos copias del servidor | Apuntó lo que el relevo o tu testigo vieron mientras este servidor no podía contarlo (11.10) | Nada si fue un corte de luz, una instantánea que restauraste o una máquina que clonaste (reinstala Arx en la copia); si no, trátalo como alguien con root |
 
 ---
 
@@ -3759,7 +3761,8 @@ permiso en crítico. El testigo tiene su propia llave (`--key`, la imprime `arx 
 se instala de nuevo y se empareja con él, el testigo le dice, firmado, lo que vio del Arx anterior.
 
 El testigo avisa por sus propios canales de Arx (Telegram o webhook de ese host; siempre en su journal) cuando un
-servidor **se calla** 3 minutos (parado, congelado, sin red, caído), cuando **Arx se para** sin ser un reinicio, un
+servidor **se calla** 15 minutos (parado, congelado, sin red, caído; sube a alto a las 2 horas si contestan otros
+servidores tuyos de la misma red), cuando **Arx se para** sin ser un reinicio, un
 apagado ni tu pausa, cuando el **guardián deja de barrer** aunque el proceso responda, cuando la **cadena del
 registro se rompe, vuelve atrás o empieza de nuevo**, cuando se pierde un sensor o Arx pasa a solo observar, cuando
 el host se reinicia sin aviso, cuando alguien **declara una pausa** (si no fuiste tú, alguien con root se prepara
@@ -3845,6 +3848,46 @@ el primer minuto (`log.public_anchor`, encendido por defecto; `arx doctor` → `
 sudo arx log anchor --public                 # ID:LLAVE: se puede compartir; guárdala también fuera
 sudo arx log verify --public <ID:LLAVE>      # todo lo certificado desde la primera línea
 ```
+
+**El testigo que viene de serie** (desde 0.1.3). Un servidor parado o aislado no puede avisarte él, así que el relevo de
+la red de Arx lo sigue desde fuera desde el primer minuto, con la misma opción que el ancla externa
+(`log.public_anchor`, encendida por defecto). Solo salen resúmenes, contadores y una llave pseudónima: ni la dirección,
+ni el nombre, ni el contenido.
+
+Al arrancar, el gate crea una **llave de vida** que solo existe en su memoria: nunca se escribe en el disco. Cada 15
+minutos (más espaciado cuando el relevo sigue a muchos servidores), y al momento con algo alto o crítico, el servidor
+envía un latido firmado con ella y contesta a la última pregunta que le hizo el relevo. Así se distingue un corte de red
+(sigue contestando el mismo Arx) de un Arx parado y vuelto a arrancar. Lo que termina bien (un reinicio, un apagado, una
+actualización, `arx protect off`) se anuncia antes, firmado: por qué, hasta cuándo y hasta dónde llegaba el registro de
+incidentes. El Arx siguiente presenta ese anuncio.
+
+| Qué se ve desde fuera | Aviso |
+|---|---|
+| Parada anunciada, y el Arx siguiente continúa donde estaba el anterior | ninguno, se apunta |
+| No había red y contesta el mismo Arx | ninguno, se apunta |
+| Se paró sin anunciarlo y el servidor volvió a arrancar (un corte de luz) | medio |
+| Pararon Arx sin anunciarlo y el servidor no se reinició | alto (medio si el núcleo se quedó sin memoria) |
+| El registro de incidentes o el estado de Arx va por detrás de lo ya visto, o tiene otra llave | crítico |
+| Dos copias del mismo servidor a la vez | alto |
+| Silencio | medio a los 15 minutos; alto a las 2 horas si contestan otros servidores tuyos de la misma red |
+
+Dile por dónde avisarte. Es un mensaje por suceso y otro cuando el servidor vuelve:
+
+```bash
+sudo arx witness alerts                                  # si hay canal, y qué puede usar el relevo
+sudo arx witness alerts https://ntfy.sh/<tu-tema>        # tu URL: un webhook, ntfy o healthchecks (cuenta)
+sudo arx witness alerts https://… --type webhook         # si la URL no deja claro de cuál es
+sudo arx witness alerts telegram                         # un enlace de un uso al bot del servicio, si el relevo tiene uno
+sudo arx witness alerts test                             # un mensaje ahora
+sudo arx witness alerts off
+sudo arx witness life                                    # lo que el relevo vio de este servidor, y un enlace
+arx witness life <enlace>                                # lo mismo, desde cualquier otra máquina con Arx
+```
+
+Tu URL se guarda cifrada en el relevo, que le envía un mensaje antes de guardarla; cuando cambia, se dice por la
+anterior. `arx setup` la pregunta, y `arx doctor` (`life`) dice si se oye al servidor y si hay canal. Al volver, Arx lee
+lo que se vio mientras tanto y lo apunta: «pararon Arx sin anunciarlo de 03:10 a 03:52». Tu propio testigo (sección 11.9)
+juzga con las mismas reglas, y los dos funcionan a la vez.
 
 **Los ficheros viejos se compactan antes de borrar nada** (desde 0.1.2). Más allá de los 12 apartados más nuevos, cada
 uno conserva sus incidentes graves (alto, crítico) y lo del propio registro, y quita lo demás; una línea sellada
@@ -4820,7 +4863,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | programa de mejora |
 | `arx license` | `activate [--key-stdin]`, `status`, `deactivate` | licencia |
 | `arx fleet` | `enroll --console <URL> [--token-stdin]`, `status`, `sync` | consola de flota (Business) |
-| `arx witness` | `add <URL> --pin <sha256> --key <llave> [--code-stdin] [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
+| `arx witness` | `add <URL> --pin <sha256> --key <llave> [--code-stdin] [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `alerts [<URL>\|telegram\|test\|off] [--type webhook\|ntfy\|healthchecks]`, `life [<enlace>]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | vulnerabilidades conocidas: explotadas, expuestas, instalables; una revisión de seguridad con tu modelo (sección 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <árbol>` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |

@@ -198,6 +198,8 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "self_tamper": ("T1685",),
     "kernel_switch": ("T1685",),
     "self_stopped": ("T1685",),
+    "self_life_gap": ("T1685",),
+    "self_life_back": ("T1685",),
     "log_tamper": ("T1685.006",),
     "pkg_script_changed": ("T1546.016",),
     "canary": ("T1005",),
