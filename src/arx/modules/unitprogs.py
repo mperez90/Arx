@@ -21,7 +21,6 @@ import hashlib
 import os
 import re
 import select
-import signal
 import stat
 import struct
 import threading
@@ -29,7 +28,7 @@ import time
 from collections import namedtuple
 
 from arx.modules import bpflsm as b
-from arx.modules import bpfring, unitchain, vitals
+from arx.modules import bpfring, unitchain, unithome, vitals
 
 # por qué no vale. El número va al núcleo (`settled`): solo se añade por el final
 CODES = ("", "unpackaged", "changed", "unsigned", "replaced", "swapped", "inline", "stdin", "args", "lost", "touched", "edited",
@@ -47,6 +46,8 @@ YES_S, NO_S, LATE_S = 600.0, 60.0, 2.0
 FIRST_AGAIN_S, AGAIN_S, TRIES_MAX = 0.02, 30.0, 14
 BATCH = 32                         # nudos por vuelta, entre pregunta y pregunta
 ROUND_S = 60.0
+SAME_ASK_S = 1.0                   # soltado hace menos: es la misma llamada, que se repite
+TOLD_NS = 1_000_000                # lo que tarda como mucho en llegar el aviso de una escritura ya apuntada
 FINAL_MAX, PROGS_MAX = 8192, 12288
 
 # hacen lo que digan sus argumentos: leer y escribir donde sea, o cargar lo que se les dé
@@ -59,6 +60,8 @@ _TOOLS = re.compile(r"dd|cat|tac|head|tail|od|cp|mv|install|tee|shred|split|cspl
 _RUNNERS = re.compile(r"env|nice|ionice|nohup|timeout|xargs|parallel|find|flock|setsid|chrt|taskset|stdbuf|script|sudo|su|runuser|"
                       r"setpriv|capsh|chroot|unshare|nsenter|start-stop-daemon|run-parts")       # lanzan lo que dicen los suyos
 _KITS = re.compile(r"/bcc/(?:tools|examples)/|-bpfcc$|/bpftrace/tools/|\.bt$")                    # guiones que miran lo que se les diga
+# el gate los necesita para contestar: lo que no se sepa aún de ellos es un no, nunca una espera
+_NEEDED = re.compile(r"arx(?:[@-].*)?\.service|dbus(?:-broker)?\.service|systemd-journald(?:@.*)?\.service")
 _PCP = re.compile(r"/pmdas/bpftrace/pmdabpftrace\.python$")      # da a bpftrace el programa por la entrada estándar
 
 
@@ -112,7 +115,9 @@ class Programs:
         self.heard = False                            # ¿dijo ya el guardián qué hay aceptado?
         self.want: set[str] = set()                   # lo que no se sabe por estar dpkg a medias: se le pide al guardián
         self.queue: dict[int, tuple[float, int]] = {} # nudo → (cuándo mirarlo, cuántas veces ya)
-        self.asking: dict[int, float] = {}            # pid → desde cuándo espera
+        self.asking: dict[int, tuple[int, float]] = {}   # hilo → (su proceso, desde cuándo espera)
+        self.passed: dict[int, tuple[int, float, float]] = {}    # hilo al que se soltó → (su proceso, desde cuándo, cuándo)
+        self.free: set[int] | None = None             # los cgroups de lo que no espera nunca
         self.final: dict[int, Verdict] = {}
         self.known: dict[bytes, File] = {}            # lo que hay en `progs`, con su ruta
         self.boxes: dict[int, dict] = {}
@@ -198,17 +203,33 @@ class Programs:
             self._leave()
 
     def _begin(self) -> None:
-        """Lo que dejó el gate anterior a medias: sus nudos, y quien esperaba."""
-        for key, raw in self.homes.progs().items():   # sin su ruta no se sabe de qué son: que se vuelvan a comprobar
-            if not struct.unpack_from("<I", raw, 0)[0]:
+        """Lo que dejó el gate anterior: lo comprobado, a quién se le escribió encima, sus nudos y quien esperaba."""
+        for key, raw in self.homes.progs().items():
+            flags, path = struct.unpack_from("<I", raw, 0)[0], raw[unitchain.P_NAME:].split(b"\0", 1)[0]
+            if flags & unitchain.P_OK and 0 < len(path) < len(raw) - unitchain.P_NAME - 1:
+                self.known[key] = File(True, "", os.fsdecode(path), "", flags & ~unitchain.P_OK, key,
+                                       struct.unpack_from("<Q", raw, 16)[0])
+            else:                                     # a medias, o sin su ruta entera: que se vuelva a comprobar
                 self.homes.distrust(key)
+        self.tainted = {(pid, birth): "" for pid, birth in self.homes.marks().items()}
+        self._drain()
+        last, done = self.homes.taint()
+        if last != done and not self.written:         # se leyó el aviso y no dio tiempo a mirar a quién le tocaba
+            since = done + self.clock
+            for pid, m in self.homes.all().items():
+                if (got := _changed_since(pid, since)) is not None:
+                    self.tainted[(pid, m["birth"])] = got
+            self._mark()
+            self.homes.untaint(last)
+        self._free()
         self._sweep()
 
     def _leave(self) -> None:
+        """Nadie espera ya. Lo apuntado en `asks` se queda: a esos el núcleo les dice que no una vez, y lo borra."""
         try:
             self.homes.alive(0)
-            for pid in self.homes.asks():
-                self._release(pid)
+            for pid in {pid for pid, _birth in self.homes.asks().values()}:
+                unithome.resume(pid)
         except OSError as err:
             vitals.counted("unitprogs.Programs._leave", err)
         with self.lock:
@@ -221,8 +242,8 @@ class Programs:
         now = time.monotonic()
         for n in self.homes.nodes():
             self.queue.setdefault(n, (now, 0))
-        for pid, at in self.homes.asks().items():
-            self.asking.setdefault(pid, at / 1e9)
+        for tid, (pid, _birth) in self.homes.asks().items():
+            self.asking.setdefault(tid, (pid, now))
 
     def _drain(self) -> None:
         try:
@@ -237,7 +258,8 @@ class Programs:
             elif kind == unitchain.KIND_NODE:
                 self.queue.setdefault(node, (now, 0))
             elif kind == unitchain.KIND_ASK:
-                self.asking.setdefault(pid, now)
+                was = self.passed.pop(node, None)     # la que se repite sigue contando desde la primera vez
+                self.asking.setdefault(node, (pid, was[1] if was and was[0] == pid and now - was[2] < SAME_ASK_S else now))
 
     def _wait(self) -> float:
         now = time.monotonic()
@@ -287,25 +309,54 @@ class Programs:
         self.homes.unrule()
 
     def _spread(self) -> None:
-        """Se escribió en algo comprobado: quien lo tenga cargado ejecuta ya otra cosa. Mientras siga en marcha, todos preguntan."""
+        """Se escribió en algo comprobado: quien lo tenga cargado ejecuta ya otra cosa, y se marca. Hasta entonces, todos
+        preguntan."""
         last, done = self.homes.taint()
-        if last == done:
+        if last == done and not self.written:
             return
-        every = self.homes.all()
-        self.tainted = {k: p for k, p in self.tainted.items() if (every.get(k[0]) or {}).get("birth") == k[1]}
+        if last != done and (left := last + TOLD_NS - time.monotonic_ns()) > 0:      # el núcleo lo apunta antes de avisar
+            time.sleep(min(left, TOLD_NS) / 1e9)
+            self._drain()
         written, self.written = self.written, set()
-        for key in written:
-            ino, dev = struct.unpack_from("<QI", key)
-            for pid, m in every.items():
-                if got := _mapped(pid, ino, None if m["box"] else dev):
-                    self.tainted[(pid, m["birth"])] = got[0]
-            self.known.pop(key, None)
-        if not self.tainted and not self.written:
+        try:
+            for _ in range(4):                        # lo que nazca de uno mientras se mira sale en la siguiente
+                have = set(self.tainted)
+                every = self.homes.all()
+                for key in written:
+                    ino, dev = struct.unpack_from("<QI", key)
+                    for pid, m in every.items():
+                        if (pid, m["birth"]) not in self.tainted and (got := _mapped(pid, ino, None if m["box"] else dev)):
+                            self.tainted[(pid, m["birth"])] = got[0]
+                self._mark(every)
+                if set(self.tainted) <= have:
+                    break
+            for key in written:
+                self.known.pop(key, None)
             self.homes.untaint(last)
+        except OSError:                               # no caben más marcas: siguen preguntando todos
+            self.written |= written
+            raise
+
+    def _mark(self, every: dict[int, dict] | None = None) -> None:
+        """En el núcleo, los que siguen en marcha de los que ejecutan algo escrito después, y ninguno más."""
+        every = self.homes.all() if every is None else every
+        self.tainted = {k: p for k, p in self.tainted.items() if (every.get(k[0]) or {}).get("birth") == k[1]}
+        have, want = self.homes.marks(), dict(self.tainted.keys())
+        for pid in have.keys() - want.keys():
+            self.homes.unmark(pid)
+        for pid, birth in want.items():
+            if have.get(pid) != birth:
+                self.homes.mark(pid, birth)
+
+    def _free(self) -> None:
+        want = {i for i, name in list(self.units.names.items()) if _NEEDED.fullmatch(name)}
+        if want != self.free:
+            self.homes.nowait(want)
+            self.free = want
 
     def _round(self) -> None:
         """Cada minuto, fuera lo de quien ya no está: nudos, respuestas y ficheros que nadie usa."""
-        every = self.homes.all().values()
+        every = list(self.homes.all().values())
         used = {m[k] for m in every for k in ("node", "cur")}
         parents: set[int] = set()
         for n in self.homes.nodes():
@@ -317,19 +368,25 @@ class Programs:
         for n in gone:
             self.queue.pop(n, None)
         self.homes.forget_nodes([n for n in self.homes.settled_ids() if n not in used and n not in parents and n < recent], True)
-        self.homes.unrule(noes=False)
+        self.homes.unrule(every=False)
+        self._mark()
+        self._free()
         self.final = {n: v for n, v in self.final.items() if n in used or n in parents or n >= recent}
         boxes = {m["box"] for m in every}
         self.boxes = {i: x for i, x in self.boxes.items() if i in boxes}
         here = {(pid, m["birth"]) for pid, m in self.homes.all().items()}
         self.said = {k: v for k, v in list(self.said.items())[-512:] if k in here or v.ok is False}
         there = self.homes.progs()
-        if len(there) > PROGS_MAX:                    # los más antiguos: si aún se usan, se vuelven a comprobar
-            for key in sorted(there, key=lambda k: struct.unpack_from("<Q", there[k], 16)[0])[:len(there) // 2]:
+        if len(there) > PROGS_MAX:                    # los más antiguos, menos los guiones que alguien está ejecutando
+            keep = {m["skey"] for m in every} | {v.script[0] for v in self.final.values() if v.script}
+            old = sorted(there.keys() - keep, key=lambda k: struct.unpack_from("<Q", there[k], 16)[0])
+            for key in old[:len(there) // 2]:
                 self.homes.distrust(key)
                 there.pop(key)
         self.known = {k: f for k, f in self.known.items() if k in there}
         self.want.clear()
+        now = time.monotonic()
+        self.passed = {t: p for t, p in self.passed.items() if now - p[2] < SAME_ASK_S}
 
     def _parents(self, n: int) -> set[int]:
         out: set[int] = set()
@@ -344,45 +401,45 @@ class Programs:
 
     # ── quien espera ──
     def _answers(self) -> None:
-        for pid in list(self.asking):
+        for tid, (pid, since) in list(self.asking.items()):
             try:
-                if not self._answer(pid):
+                if not self._answer(pid, since):
                     continue
             except OSError as err:                    # terminó mientras se miraba, o un mapa lleno: que no se quede parado
                 vitals.counted("unitprogs.Programs._answer", err)
-            self.asking.pop(pid, None)
-            self._release(pid)
+                if time.monotonic() - since < ANSWER_S and self.homes.of(pid) is not None:
+                    continue
+            self.asking.pop(tid, None)
+            self.passed[tid] = (pid, since, time.monotonic())
+            self.homes.answered(tid)
+            unithome.resume(pid)
 
-    def _answer(self, pid: int) -> bool:
-        """¿Contestado? Escribe la respuesta en el núcleo; soltarlo, después."""
+    def _answer(self, pid: int, since: float) -> bool:
+        """¿Se le puede soltar ya? Un no se escribe en el núcleo; el sí lo decide él, con lo ya juzgado, al repetirse la
+        llamada."""
         mine = self.homes.of(pid)
         if mine is None:
             return True
         self._drain()                                 # lo que se escribió antes de que preguntara
         self._spread()
-        waited, taint = time.monotonic() - self.asking[pid], self.homes.taint()[0]
+        waited, taint = time.monotonic() - since, self.homes.taint()[0]
         got = self.chain(pid, mine, waited)
         if got is None and waited < ANSWER_S:
             return False
-        late = got is None
-        got = got or Verdict(False, "pending")
+        if late := got is None or (got.ok and waited >= ANSWER_S):
+            got = Verdict(False, "pending")
         self.said.pop((pid, mine["birth"]), None)
         self.said[(pid, mine["birth"])] = got
-        self.homes.rule(pid, mine, got.ok, LATE_S if late else YES_S if got.ok else NO_S, taint)
+        if not got.ok:
+            for last in (False, True):
+                try:
+                    self.homes.rule(pid, mine, LATE_S if late else NO_S, taint)
+                    break
+                except OSError:                       # no caben más: los que siguieran hacen falta, lo vuelven a preguntar
+                    if last:
+                        raise
+                    self.homes.unrule()
         return True
-
-    def _release(self, pid: int) -> None:
-        self.homes.answered(pid)
-        try:
-            fd = os.pidfd_open(pid)
-        except OSError:                               # ya terminó
-            return
-        try:
-            signal.pidfd_send_signal(fd, signal.SIGCONT)
-        except OSError:
-            pass
-        finally:
-            os.close(fd)
 
     def chain(self, pid: int, mine: dict, waited: float = ANSWER_S) -> Verdict | None:
         """¿Puede ese proceso, por de dónde viene y por lo que ha ejecutado su cadena? None: aún no se sabe."""
@@ -402,9 +459,8 @@ class Programs:
         if not known:
             return Verdict(False, "unit")
         if mine["box"]:
-            if mine["node"] == unitchain.SEEDED:      # ya corría cuando Arx empezó a apuntar: cuenta su contenedor
-                box = self._box({"box": mine["box"], "tgid": pid, "birth": mine["birth"], "flags": unitchain.F_INIT}, pid)
-                return box if box is None or isinstance(box, Verdict) else Verdict(True)
+            if not mine["node"]:
+                return Verdict(False, "lost")
         elif not self._inside(pid, mine["home"]):
             return Verdict(False, "moved")
         if not mine["node"]:
@@ -417,7 +473,7 @@ class Programs:
             return any(key) and (now is None or now[1] != ver)
         if changed(mine["skey"], mine["sver"]):
             return True
-        cur = self.final.get(mine["cur"]) if mine["cur"] else None
+        cur = self._final(mine["cur"]) if mine["cur"] else None
         return bool(cur and cur.script and changed(*cur.script))
 
     def _script_of(self, mine: dict) -> str:
@@ -439,9 +495,11 @@ class Programs:
             if at == unitchain.LOST:
                 base = Verdict(False, "lost")
                 break
-            if at == unitchain.SEEDED:
-                break
             if (base := self._final(at)) is not None:
+                break
+            if at < unitchain.SEEDED_MAX:
+                if (base := self._seeded(at, pid)) is None:
+                    return None
                 break
             rec = self.homes.node(at)
             if rec is None:
@@ -462,6 +520,17 @@ class Programs:
             self.final[n] = base = got
             self.queue.pop(n, None)
         return base or Verdict(True)
+
+    def _seeded(self, at: int, pid: int | None) -> Verdict | None:
+        """Lo que ya corría cuando Arx empezó a apuntar, en un contenedor: el nudo es su cgroup, y cuenta el contenedor."""
+        box = self._box({"box": at, "tgid": pid or 0, "flags": unitchain.F_INIT}, pid)
+        if box is None:
+            return None
+        got = box if isinstance(box, Verdict) else Verdict(True)
+        self.homes.settle(at, got.ok, got.by if got.ok else CODES.index(got.code), got.path)
+        self.final[at] = got
+        self.queue.pop(at, None)
+        return got
 
     def _final(self, n: int) -> Verdict | None:
         got = self.final.get(n)
@@ -549,9 +618,10 @@ class Programs:
 
     def _opened(self, n: int, rec: dict, got: dict, box: dict | None, by: int) -> Verdict | None:
         """El guion que se le dio a un intérprete: el fichero que abrió, según el núcleo."""
+        from arx.modules import fusefence
         where = self._root(rec, box)
         try:
-            st = os.stat(where + got["script"])
+            st = fusefence.proc_stat(where + got["script"])
         except OSError:
             return Verdict(False, "unknown", got["script"])
         dev = b.kernel_dev(st.st_dev)
@@ -577,7 +647,7 @@ class Programs:
 
     def _starting(self, rec: dict) -> bool:
         """¿Sigue vivo y acaba de hacer ese exec? (quien pide algo ya pasó de ahí)."""
-        return rec["tgid"] not in self.asking and self._alive(rec) and time.monotonic_ns() - rec["at"] < 5 * 10 ** 9
+        return rec["tgid"] not in {pid for pid, _since in self.asking.values()} and self._alive(rec) and time.monotonic_ns() - rec["at"] < 5 * 10 ** 9
 
     def _alive(self, rec: dict) -> bool:
         mine = self.homes.of(rec["tgid"])
@@ -657,7 +727,7 @@ class Programs:
                 self.homes.distrust(key)
                 return got if got is None or not got.ok else None
             flags = (unitchain.P_ARGS if _programmable(real) or _PCP.search(real) else 0) | (unitchain.P_BOX if box else 0)
-            if not self.homes.trust(key, ct, ver, flags):
+            if not self.homes.trust(key, ct, ver, flags, real):
                 return None
             self.known[key] = got = got._replace(flags=flags, key=key, ver=ver)
             return got
@@ -686,7 +756,7 @@ class Programs:
     # ── un contenedor ──
     def _box(self, rec: dict, pid: int | None = None) -> dict | Verdict | None:
         """{pid, upper, dev} si es un contenedor de una imagen aceptada y a este proceso lo arrancó su motor; si no, por qué no."""
-        from arx.modules import containers
+        from arx.modules import containers, fusefence
         if not rec["flags"] & unitchain.F_INIT:
             return Verdict(False, "entered")
         have = self.boxes.get(rec["box"])
@@ -697,7 +767,7 @@ class Programs:
             else:
                 return Verdict(False, "moved")
             try:
-                dev = b.kernel_dev(os.stat(f"/proc/{one}/root/").st_dev)
+                dev = b.kernel_dev(fusefence.proc_stat(f"/proc/{one}/root").st_dev)
             except OSError:
                 return None
             upper, layers_ = containers.layers(one, box)
@@ -741,7 +811,8 @@ def _environ(pid: int) -> list[str]:
 
 
 def _exists(pid: int) -> bool:
-    return os.path.exists(f"/proc/{pid}/root/")
+    from arx.modules import fusefence
+    return fusefence.safe_stat(f"/proc/{pid}/root") is not None
 
 
 def _dev_of(path: str) -> int | None:
@@ -775,6 +846,24 @@ def _mapped(pid: int, ino: int, dev: int | None = None) -> list[str]:
                                       and where in (None, p[3])))
     except OSError:
         return []
+
+
+def _changed_since(pid: int, since: int) -> str | None:
+    """Algo que ese proceso tiene cargado para ejecutar y cambió después de esa hora (ns). None: nada."""
+    from arx.modules import fusefence
+    try:
+        with open(f"/proc/{pid}/maps", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+            rows = {(p[3], p[4]): (p[0], p[5]) for ln in f
+                    if len(p := ln.rstrip("\n").split(None, 5)) == 6 and "x" in p[1] and p[5].startswith("/")}
+    except OSError:
+        return None
+    for span, path in rows.values():
+        try:
+            if fusefence.proc_stat(f"/proc/{pid}/map_files/{span}").st_ctime_ns > since:
+                return path.removesuffix(" (deleted)")
+        except OSError:
+            continue
+    return None
 
 
 def _written(fd: int) -> bool:
