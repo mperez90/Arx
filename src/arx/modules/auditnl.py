@@ -17,6 +17,7 @@ import socket
 import struct
 import threading
 import time
+from arx.modules import treeops
 
 from arx.modules import vitals
 
@@ -189,7 +190,7 @@ def release(held: dict | None) -> int:
     if held.get("turned_on"):
         set_enabled(0)
     try:
-        os.unlink(_held_path())
+        treeops.remove(_held_path(), missing_ok=False)
     except OSError:
         pass
     return n

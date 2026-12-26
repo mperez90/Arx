@@ -25,7 +25,9 @@ sudo arx telemetry send       # send one now (only if you joined)
 ```
 
 Two environment variables switch it off whatever the configuration says: `ARX_TELEMETRY=off` and
-`DO_NOT_TRACK=1`. Set them in the service's environment (`systemctl edit arx`) to be sure.
+`DO_NOT_TRACK=1`. For the service, `sudo arx telemetry disable`
+is enough. To set the variables in its environment as well, open the window first (`sudo arx protect unlock`) and then
+run `sudo systemctl edit arx`.
 
 ## What a report contains
 

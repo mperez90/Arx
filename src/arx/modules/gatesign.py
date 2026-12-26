@@ -40,6 +40,7 @@ import time
 
 from arx import config, ed25519
 from arx.modules import keyfiles
+from arx.modules import treeops
 
 WITNESS, NODE, X25519 = "witness", "node", "x25519"
 FILES = {WITNESS: "witness.key", NODE: "node.key", X25519: "node.x25519"}
@@ -337,7 +338,7 @@ def _drop_orphans(now: float | None = None, young: bool = False, held=None) -> i
             if fst.st_size:
                 os.pwrite(fd, bytes(fst.st_size), 0)
                 os.fsync(fd)
-            os.unlink(claim)
+            treeops.remove(claim, missing_ok=False)
             n += 1
         except OSError:
             pass
@@ -715,7 +716,8 @@ class Signer:
         pidfd = k._peer_pidfd_of(pid) if k is not None and hasattr(k, "_peer_pidfd_of") else None
         accepted = (getattr(k, "auth", None) or {}).get("unit_limits") if k is not None else None
         accepted = selfprotect.clean_unit_limits(accepted) if accepted else None
-        if selfprotect.verified_stop_post(pid, pidfd, accepted):
+        proxy = k.vouched_proxies() if hasattr(k, "vouched_proxies") else None
+        if selfprotect.verified_stop_post(pid, pidfd, accepted, proxy=proxy):
             self._stops = {k2: v for k2, v in self._stops.items() if time.monotonic() - v < STOP_OK_S}
             self._stops[key] = time.monotonic()
             return STOP

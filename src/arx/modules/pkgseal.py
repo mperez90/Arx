@@ -42,6 +42,7 @@ from arx import archivekeys, config
 from arx.i18n import tr
 from arx.modules import pkgscripts
 from arx.textio import textlines
+from arx.modules import treeops
 
 STATUS = "/var/lib/dpkg/status"
 _REAL_STATUS = STATUS
@@ -1630,7 +1631,7 @@ def _from_snapshot(s: dict, download: bool, budget: list[int], seen: dict | None
             return ("launchpad" if launchpad and lvl == "signed" else lvl), sha
     finally:
         try:
-            os.unlink(path)
+            treeops.remove(path, missing_ok=False)
         except OSError:
             pass
     return None
@@ -1704,7 +1705,7 @@ def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
                     return _compare(m, data, s), m["sha256"]
             finally:
                 try:
-                    os.unlink(got)
+                    treeops.remove(got, missing_ok=False)
                 except OSError:
                     pass
     return "unavailable", None
@@ -1801,12 +1802,12 @@ def _self_download(st: tuple[bytes, str], s: dict, keys: list, budget: list[int]
             budget[1] -= n
         except Exception:  # noqa: BLE001 - sin red o sin la publicación: se intenta en la pasada siguiente
             with contextlib.suppress(OSError):
-                os.unlink(dest)
+                treeops.remove(dest, missing_ok=False)
             continue
         if relsig.verify_package(dest, st[0], st[1], keys=keys, version=s["version"], hardware=_SELF_HW[0])[0]:
             return dest
         with contextlib.suppress(OSError):
-            os.unlink(dest)
+            treeops.remove(dest, missing_ok=False)
     return None
 
 
@@ -1870,7 +1871,7 @@ def _self_by_sums(s: dict, data, download: bool, budget: list[int]) -> tuple[str
             pass
         finally:
             with contextlib.suppress(OSError):
-                os.unlink(dest)
+                treeops.remove(dest, missing_ok=False)
     return "unavailable", None
 
 
@@ -1931,7 +1932,7 @@ def _verify_self(s: dict, download: bool, budget: list[int], rec: dict) -> tuple
         return (_compare(m, data, s), m["sha256"]) if m else ("unavailable", None)
     finally:
         with contextlib.suppress(OSError):
-            os.unlink(got)
+            treeops.remove(got, missing_ok=False)
 
 
 def _skipped() -> set:
@@ -1963,7 +1964,7 @@ def _clean_spool(now: float, used: set | None = None, keep: set | None = None) -
             # la hora del enlace va en el nombre (un enlace duro conserva el mtime del .deb, de hace meses)
             born = int(n.split("_", 1)[0]) if n.split("_", 1)[0].isdigit() else os.lstat(p).st_ctime
             if now - born > SPOOL_MAX_AGE_S or (used and p in used):
-                os.unlink(p)
+                treeops.remove(p, missing_ok=False)
             else:
                 left.append((born, p, os.lstat(p).st_size))
         except (OSError, ValueError):
@@ -1973,7 +1974,7 @@ def _clean_spool(now: float, used: set | None = None, keep: set | None = None) -
         if total <= SPOOL_MAX_BYTES:
             break
         try:
-            os.unlink(p)
+            treeops.remove(p, missing_ok=False)
             total -= size
         except OSError:
             continue

@@ -34,6 +34,7 @@ from arx.i18n import tr
 from arx.modules import nftnl, recon, statsig, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
+from arx.modules import treeops
 
 FALCO_LOG = "/var/log/falco/events.json"
 MAX_EVENTS = 20  # por sensor y barrido: una avalancha se resume, no se vuelca entera
@@ -1076,16 +1077,38 @@ _AUDIT_KEY = re.compile(r' key="([^"]*)"')
 _audit_pending: dict[str, list[list[str]]] = {}
 
 
+_audit_conf: dict = {"sig": None, "log": None}   # el fichero que dice auditd.conf, mientras auditd.conf sea el mismo
+_audit_seen: dict = {"key": None, "until": None}   # el log y el cursor como quedaron tras la última lectura
+
+
 def _audit_log_path() -> str:
+    try:
+        sig = (AUDIT_CONF, statsig.sig(os.stat(AUDIT_CONF)))
+        if sig == _audit_conf["sig"]:
+            return _audit_conf["log"]
+    except OSError:
+        return AUDIT_LOG
+    found = AUDIT_LOG
     try:
         with open(AUDIT_CONF, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 name, sep, value = line.partition("=")
                 if sep and name.strip() == "log_file" and value.strip():
-                    return value.strip()
+                    found = value.strip()
+                    break
     except OSError:
-        pass
-    return AUDIT_LOG
+        return AUDIT_LOG
+    _audit_conf.update(sig=sig, log=found)
+    return found
+
+
+def _audit_mark(path: str) -> tuple | None:
+    """Cómo están el log y el cursor guardado. Con cada línea nueva cambia el tamaño del log; al rotar, su inodo."""
+    try:
+        st, cur = os.stat(path), os.stat(config.state_dir() / AUDIT_TAIL_STATE)
+    except OSError:
+        return None
+    return (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, cur.st_dev, cur.st_ino, cur.st_size, cur.st_mtime_ns)
 
 
 def _audit_save(dev: int, ino: int, off: int) -> None:
@@ -1099,20 +1122,37 @@ def _audit_save(dev: int, ino: int, off: int) -> None:
 
 def _audit_poll(now: float | None = None) -> None:
     """Lee lo que auditd ha añadido desde la vez anterior y encola los eventos de las claves de Arx. El primer
-    barrido solo fija el punto de partida (no re-emite la historia)."""
+    barrido solo fija el punto de partida (no re-emite la historia). Lo llaman varios detectores en cada barrido: sin
+    una línea nueva desde la última lectura, no hay nada que leer (salvo el último evento, si se dejó para luego)."""
     path = _audit_log_path()
+    clock = time.time() if now is None else now
+    mark = _audit_mark(path)
+    if mark is not None and mark == _audit_seen["key"] and (_audit_seen["until"] is None or
+                                                            0 <= _audit_seen["until"] - clock <= AUDIT_YOUNG_S):
+        return
+    _audit_seen["key"] = None
+    left = _audit_read(path, clock)
+    if left is not False:
+        # el log, como estaba ANTES de leerlo: lo que llegó mientras tanto cuenta como nuevo
+        after = _audit_mark(path)
+        if mark is not None and after is not None:
+            _audit_seen.update(key=mark[:5] + after[5:], until=left)
+
+
+def _audit_read(path: str, now: float) -> float | None | bool:
+    """La lectura. None: no queda nada; un instante: el último evento se deja hasta entonces; False: no se sabe o hay más."""
     try:
         st = os.stat(path)
     except OSError:
-        return
+        return False
     try:
         saved = json.loads(textread((config.state_dir() / AUDIT_TAIL_STATE)))
         saved = (int(saved["dev"]), int(saved["ino"]), int(saved["off"]))
     except (OSError, ValueError, TypeError, KeyError):
         for old in config.state_dir().glob("ausearch-*.ckpt"):  # los checkpoints de ausearch ya no se usan
-            old.unlink(missing_ok=True)
+            treeops.remove(old)
         _audit_save(st.st_dev, st.st_ino, st.st_size)
-        return
+        return False
     dev, ino, off = saved
     segments = []  # (ruta, desde, ¿es el fichero vivo?)
     if (dev, ino) == (st.st_dev, st.st_ino):
@@ -1125,7 +1165,7 @@ def _audit_poll(now: float | None = None) -> None:
         except OSError:
             pass
         segments.append((path, 0, True))
-    budget, lines, state = AUDIT_READ_MAX, [], None
+    budget, lines, state, left = AUDIT_READ_MAX, [], None, False
     for seg_path, start, live in segments:
         try:
             with open(seg_path, "rb") as f:
@@ -1133,6 +1173,7 @@ def _audit_poll(now: float | None = None) -> None:
                 data = f.read(budget)
                 fst = os.fstat(f.fileno())
         except OSError:
+            left = False   # este queda por leer: en la llamada siguiente
             break
         budget -= len(data)
         at_end = start + len(data) >= fst.st_size
@@ -1147,16 +1188,19 @@ def _audit_poll(now: float | None = None) -> None:
         m = _AUDIT_EVENT.search(seg_lines[-1][1]) if seg_lines and (live or not at_end) else None
         if m:  # el último evento puede estar incompleto: recién escrito, o cortado por el presupuesto de lectura
             first = next(i for i, (_, text) in enumerate(seg_lines) if m.group(0) in text)
-            young = live and at_end and (time.time() if now is None else now) - float(m.group(1)) < AUDIT_YOUNG_S
+            young = live and at_end and now - float(m.group(1)) < AUDIT_YOUNG_S
             if young or (not at_end and first > 0):  # se relee entero en el barrido siguiente
                 end = seg_lines[first][0]
                 seg_lines = seg_lines[:first]
         lines += [text for _, text in seg_lines]
         state = (fst.st_dev, fst.st_ino, end)
         if not at_end or budget <= 0:
+            left = False
             break
+        # queda todo leído, o el último evento (hasta que deje de ser reciente), o una línea a medio escribir
+        left = None if end == start + len(data) else float(m.group(1)) + AUDIT_YOUNG_S if m and young else False
     if state is None:
-        return
+        return False
     keyed: dict[str, str] = {}
     logins: dict[str, list[str]] = {}
     units: list[list[str]] = []
@@ -1165,7 +1209,7 @@ def _audit_poll(now: float | None = None) -> None:
         try:
             pkgtx.note_rpm_ops(lines)  # W9: las transacciones de rpm (dnf4, dnf5, rpm), por su plugin de auditoría
         except Exception as _err:  # noqa: BLE001 - una línea rara no para la lectura del resto
-            vitals.swallowed("sensors._audit_poll", _err)
+            vitals.swallowed("sensors._audit_read", _err)
             pass
     for text in lines:
         if text.startswith("type=SYSCALL") and ' key="arx_' in text:
@@ -1223,6 +1267,7 @@ def _audit_poll(now: float | None = None) -> None:
             _writers_save()
     if state != saved:   # rc12: el mismo cursor no se reescribe (en reposo, cada barrido despertaba al gate)
         _audit_save(*state)
+    return left
 
 
 # ── quién escribió cada fichero vigilado (B77) ───────────────────────────────
@@ -3455,7 +3500,7 @@ def _follow_drain() -> list[str] | None:
         where = _cursor_dir()          # con el disco en reposo, en /run (ver _cursor_dir)
         if where is not None:
             _write_text_atomic(where / "journal-sshd.cursor", last)
-            (where / "journal-sshd.fresh").unlink(missing_ok=True)
+            treeops.remove(where / 'journal-sshd.fresh')
     return _sshd_entries_from(lines)
 
 
@@ -3495,8 +3540,8 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0 and (r.stderr or "").strip():
-        cursor.unlink(missing_ok=True)  # cursor inválido, journal rotado o systemd < 242
-        fresh.unlink(missing_ok=True)
+        treeops.remove(cursor)  # cursor inválido, journal rotado o systemd < 242
+        treeops.remove(fresh)
         return None
     return _sshd_entries(r.stdout or "")
 
@@ -3536,7 +3581,7 @@ def _cursor_dir():
             if (run / "journal-sshd.cursor").is_file():
                 _write_text_atomic(state / "journal-sshd.cursor",
                                    textread((run / "journal-sshd.cursor"), encoding="utf-8", errors="replace"))
-                (state / "journal-sshd.fresh").unlink(missing_ok=True)
+                treeops.remove(state / 'journal-sshd.fresh')
             else:
                 _write_text_atomic(state / "journal-sshd.fresh", "")
             (run / "journal-sshd.cursor").unlink(missing_ok=True)

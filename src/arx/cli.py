@@ -68,6 +68,9 @@ def cmd_learn(args: argparse.Namespace) -> int:
             and not _account_ok("decide", "learn on a sealed baseline"):
         return 1
     if getattr(args, "auto", False):
+        from arx.modules import service
+        if service.needs_account() and not _account_ok("configure", "learn --auto"):   # escribe unidades de Arx
+            return 1
         return baseline.auto_start(days=args.days)
     return baseline.run(samples=args.samples, interval=args.interval,
                         seal=args.seal, status=args.status,
@@ -168,6 +171,9 @@ def cmd_service(args: argparse.Namespace) -> int:
             return 1
     if args.saction == "install" and os.path.exists("/etc/systemd/system/arx.service") \
             and not _account_ok("configure", "service install"):
+        return 1
+    if args.saction == "refresh-maintenance" and service.needs_account() \
+            and not _account_ok("configure", "service refresh-maintenance"):   # vuelve a escribir las unidades
         return 1
     return service.run(args.saction, exec_start=getattr(args, "exec_path", None),
                        enforce=getattr(args, "enforce", False))

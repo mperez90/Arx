@@ -46,7 +46,7 @@ class TheStopVerdict(unittest.TestCase):
             self.seen.append(background)
             return self.refusal
 
-        for p in (mock.patch.object(selfprotect.StopPolicy, "_window", lambda pol: self.window),
+        for p in (mock.patch.object(selfprotect.StopPolicy, "_window", lambda pol, st: self.window),
                   mock.patch.object(self.pol, "_package_without_permit", without)):
             p.start()
             self.addCleanup(p.stop)

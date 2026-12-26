@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 
 from arx import __version__, blindsig, config, consensus, jury, memo, sealbox, tpmseal
 from arx.i18n import tr
+from arx.modules import treeops
 
 ECHO_URL = "https://telemetry.adsyslabs.com"
 REGISTER_PATH = "/canary/v1/register"
@@ -1219,7 +1220,7 @@ def _reset_for_clone(st: dict, cs: dict) -> None:
     cs["canaries"] = keep
     homes += [p.get("home") for p in st.get("pending") or [] if p.get("home")]
     try:
-        os.unlink(_keys_path())
+        treeops.remove(_keys_path(), missing_ok=False)
     except OSError:
         pass
     for f in ("pending", "retired", "seen", "hits", "hijacked", "rejected", "page_cache"):

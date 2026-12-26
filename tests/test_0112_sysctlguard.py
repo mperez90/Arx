@@ -882,10 +882,10 @@ class TheSet(Fake):
                         mock.patch.object(bpflsm.SecretGuard, "mend", lambda s, links, b: order.append("mend")):
                     self.assertTrue(g.upgrade_programs())
                     self.assertTrue(g.upgrade_programs())
-                new = {n: g.fds[n] for n in ("knobs", "judged", "lead", "gone")}   # y los de pinroot (ROOT_SCHEMA)
+                names = ("knobs", "judged", "lead", "gone") + bpflsm.TREE_MAPS   # y los de pinroot y los árboles
+                new = {n: g.fds[n] for n in names}
                 self.assertNotEqual(new["knobs"], fds["knobs"])     # lo que hubiera con ese nombre no vale
-                self.assertEqual(order, [(new["knobs"], "knobs"), (new["judged"], "judged"), (new["lead"], "lead"),
-                                         (new["gone"], "gone"), "mend"])
+                self.assertEqual(order, [(new[n], n) for n in names] + ["mend"])
                 self.assertEqual(set(self.k.maps[fds["ids"]]), {struct.pack("<I", i) for i in new.values()})
                 self.assertEqual({n: g.ids[n] for n in new}, new)
                 self.assertEqual(self.k.maps[fds["occupied"]][bytes(4)], struct.pack("<I", bpflsm.SET_SCHEMA))
@@ -910,7 +910,7 @@ class TheSet(Fake):
                 pass
 
             def find(self, kind, name):
-                return None if name in self.gone else 1
+                return None if name in (*self.gone, bpflsm.SETATTR_HOOK) else 1
 
             def member(self, struct_, field):
                 return None if field in self.gone else 8

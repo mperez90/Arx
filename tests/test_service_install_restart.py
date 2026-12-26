@@ -59,6 +59,14 @@ class InstallRestartTests(unittest.TestCase):
         self.assertIn(["systemctl", "enable", "--now", "arx"], calls)
         self.assertNotIn(["systemctl", "restart", "arx"], calls)
 
+    def test_with_protection_on_it_says_how_to_restart_and_does_not_try(self):
+        order = "sudo arx protect unlock && sudo systemctl restart arx"
+        with mock.patch.object(service, "restart_order", return_value=order):
+            rc, calls, unit = self._install(active=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("--enforce", unit)
+        self.assertNotIn(["systemctl", "restart", "arx"], calls)
+
     def test_a_failed_restart_is_reported(self):
         rc, _, _ = self._install(active=True, fail_restart=True)
         self.assertEqual(rc, 1)

@@ -1256,7 +1256,8 @@ class TheGuardWithItsDirectoriesAway(_Places):
         self.assertTrue(config.write_json(os.path.join(self.s, "c.json"), {"n": 1}, despite_rest=True))
         with open(os.path.join(self.s, "c.json")) as f:       # leer sí
             self.assertEqual(json.load(f), {"n": 1})
-        self.assertEqual(sorted(os.listdir(self.s)), ["c.json"])
+        self.assertEqual(sorted(os.listdir(self.s)), [".arx-tmp", "c.json"])   # donde nació su temporal, vacío
+        self.assertEqual(os.listdir(os.path.join(self.s, ".arx-tmp")), [])
         config.disk_rest(False)
         with open(os.path.join(self.s, ".reserve"), "wb") as f:   # con el disco de vuelta, como siempre
             f.write(b"x")

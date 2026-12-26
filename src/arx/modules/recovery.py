@@ -42,6 +42,7 @@ from pathlib import Path
 from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.textio import textlines
+from arx.modules import treeops
 
 EVERY_S = 3600
 MAX_IDLE_SKIPS = 2
@@ -241,7 +242,7 @@ def take(b: dict, now: float, cfg: dict | None = None) -> tuple[str | None, str 
         try:
             return copy_version(b, name, cfg)
         except (OSError, sqlite3.Error) as e:   # a medias no vale: fuera, y se dice por qué en el estado y en el aviso
-            fswalk.rmtree(_copies_root() / _rootkey(b["root"]) / (name + ".part"))
+            treeops.rmtree(_copies_root() / _rootkey(b["root"]) / (name + ".part"), ignore_errors=True)
             return None, tr("the copy could not be written to the disk ({err})",
                             err=getattr(e, "strerror", None) or type(e).__name__)
     return None, b.get("why") or tr("no backend")
@@ -259,7 +260,7 @@ def drop(b: dict, name: str) -> bool:
         return _run(["lvremove", "-q", "-y", f"{b['vg']}/{name}"])[0] == 0
     if kind == "copies":
         d = _copies_root() / _rootkey(b["root"]) / name
-        return fswalk.rmtree(d)   # la copia tiene la forma del árbol que copia: sin recursión
+        return treeops.rmtree(d, ignore_errors=True)   # la copia tiene la forma del árbol que copia: sin recursión
     return False
 
 
@@ -343,7 +344,7 @@ def _leftovers(base) -> None:
         return
     for n in names:
         if n.endswith(".part"):
-            fswalk.rmtree(Path(base) / n)
+            treeops.rmtree(Path(base) / n, ignore_errors=True)
 
 
 def _store_bytes(base) -> int | None:
@@ -480,7 +481,7 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
             prev.close()
         return None, tr("what the copies already take up could not be counted: no new version")
     tmp = base / (name + ".part")
-    fswalk.rmtree(tmp)
+    treeops.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp / "data", mode=0o700)
     index = _IndexWriter(tmp / INDEX_DB)
     new_bytes, seen, skipped, over = 0, 0, 0, False
@@ -671,7 +672,7 @@ class _View:
             _run(["umount", self.mnt])
             _run(["lvchange", "-q", "-an", f"{self.b['vg']}/{self.name}"])
             try:
-                os.rmdir(self.mnt)
+                treeops.rmdir(self.mnt)
             except OSError:
                 pass
         return False

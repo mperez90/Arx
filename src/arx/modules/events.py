@@ -85,6 +85,48 @@ def available() -> dict:
     return {"inotify": ino, "sdbus": False, "dpkg": ino and os.path.isdir(DPKG_DIR)}
 
 
+class DirChanges:
+    """¿Cambió algo de lo que hay en unas carpetas? Con inotify y sin esperar: preguntarlo es una lectura, sin hilo ni
+    vuelta propia. `blind`: alguna de las que hay no se puede vigilar (sin inotify, o sin sitio para otra vigilancia)."""
+    MASK = IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR
+
+    def __init__(self):
+        self.libc, self.fd, self.wds, self.blind = _libc(), -1, frozenset(), False
+        if self.libc is not None:
+            self.fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+
+    def watch(self, paths) -> bool:
+        """Vigila también esas carpetas (la que ya lo está, igual). True si alguna es nueva: lo mirado antes de vigilarla
+        puede haber cambiado ya."""
+        wds, blind = set(), self.fd < 0
+        for p in paths if self.fd >= 0 else ():
+            wd = self.libc.inotify_add_watch(self.fd, os.fsencode(p), self.MASK)
+            if wd >= 0:
+                wds.add(wd)
+            elif os.path.isdir(p):
+                blind = True
+        new, self.wds, self.blind = bool(wds - self.wds), self.wds | wds, blind
+        return new
+
+    def changed(self) -> bool:
+        """True si hubo algo desde la última vez (también si se perdieron avisos: el desbordamiento es otro aviso)."""
+        any_ = False
+        while self.fd >= 0:
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError:            # nada más que leer
+                break
+            if not data:
+                break
+            any_ = True
+        return any_
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+
 def _whole_dirs() -> list[str]:
     from arx.modules import integrity
     import glob

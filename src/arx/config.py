@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 from arx.i18n import tr
+from arx import textio
 from arx.textio import textlines
 
 try:
@@ -78,7 +79,7 @@ def _resolved(kind: str, env_name: str, system: str, home_tail: tuple) -> Path:
     env = os.environ.get(env_name)
     key = (kind, env, os.geteuid() if hasattr(os, "geteuid") else None)
     hit = _dirs.get(key)
-    if hit is not None and hit.is_dir():
+    if hit is not None and os.path.isdir(hit):
         return hit
     if env:
         p = _env_dir(env)
@@ -89,6 +90,28 @@ def _resolved(kind: str, env_name: str, system: str, home_tail: tuple) -> Path:
             p = _first_writable([Path.home().joinpath(*home_tail)], True)
     _dirs[key] = p
     return p
+
+
+def _standing(kind: str, env_name: str, system: str, existing) -> Path:
+    """El directorio en uso, sin crearlo y sin lanzar: el ya resuelto si sigue ahí, el que exista o, si falta, dónde
+    estaría (como root, siempre el del sistema). Para quien solo compara rutas (treeops): escribir en otro sitio no
+    depende de que ese directorio esté."""
+    env = os.environ.get(env_name)
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    hit = _dirs.get((kind, env, euid))
+    if hit is not None and hit.is_dir():
+        return hit
+    if env or euid == 0:
+        return Path(env or system)
+    return existing() or Path(system)
+
+
+def standing_config_dir() -> Path:
+    return _standing("config", "ARX_CONFIG_DIR", "/etc/arx", existing_config_dir)
+
+
+def standing_state_dir() -> Path:
+    return _standing("state", "ARX_STATE_DIR", "/var/lib/arx", existing_state_dir)
 
 
 def config_dir() -> Path:
@@ -447,7 +470,14 @@ def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
         # solo si sigue siendo el fichero corrupto que se leyó: otro proceso pudo escribir uno bueno entre medias
         if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) == (st.st_dev, st.st_ino, st.st_size,
                                                                         st.st_mtime_ns):
-            os.replace(path, aside)
+            try:
+                os.replace(path, aside)
+            except PermissionError as e:
+                # en un árbol de Arx, a una orden el núcleo no le deja mover lo que está (sería quitarlo de su
+                # sitio): la copia apartada se escribe aparte, y lo bueno de su .bak lo sustituye abajo
+                if e.errno != errno.EPERM:
+                    raise
+                write_file(aside, raw)
             moved = True
             _fsync_dir(path.parent)
     except OSError as err:
@@ -492,7 +522,10 @@ def _leave_marker(ev: dict) -> None:
 
 def take_corrupt_markers() -> list[dict]:
     """Los eventos que dejaron otros procesos (la CLI); se borran al recogerlos."""
+    from arx.modules import treeops
     out = []
+    if not treeops.may_tidy():   # los recoge el guardián; una orden que los leyera los contaría sin poder quitarlos
+        return out
     try:
         sdir = state_dir()
         names = [n for n in os.listdir(sdir) if n.startswith(CORRUPT_MARKER_PREFIX) and n.endswith(".json")]
@@ -507,19 +540,22 @@ def take_corrupt_markers() -> list[dict]:
         except (OSError, ValueError):
             pass
         with contextlib.suppress(OSError):
-            p.unlink()
+            treeops.remove(p, missing_ok=False)
     return out
 
 
 def _trim_corrupt(path: Path) -> None:
     """Las copias corruptas de un fichero, acotadas: un fallo que se repite no llena el disco."""
+    from arx.modules import treeops
+    if not treeops.may_tidy():   # las recorta el guardián
+        return
     try:
         olds = sorted(p for p in path.parent.iterdir() if p.name.startswith(path.name + ".corrupt-"))
     except OSError:
         return
     for p in olds[:-CORRUPT_KEEP]:
         with contextlib.suppress(OSError):
-            p.unlink()
+            treeops.remove(p, missing_ok=False)
 
 
 def _note_corrupt(ev: dict) -> None:
@@ -625,6 +661,7 @@ _REST_EVENTS = frozenset({"open", "os.mkdir", "os.rename", "os.link", "os.symlin
                           "os.truncate", "os.chmod", "os.chown", "os.utime", "shutil.copyfile", "shutil.copymode",
                           "shutil.copystat", "shutil.copytree", "shutil.rmtree", "shutil.move", "sqlite3.connect"})
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+_READ_MODES = frozenset({"r", "rb", "rt"})
 _rest_guard = {"on": False, "roots": ()}
 _despite = threading.local()
 
@@ -731,14 +768,7 @@ def _within(p: str, roots) -> bool:
 
 def mnt_id(fd: int) -> int | None:
     """El identificador del montaje de un descriptor (/proc/self/fdinfo). None si no se puede saber."""
-    try:
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
-            for line in f:
-                if line.startswith("mnt_id:"):
-                    return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
-    return None
+    return textio.mnt_id(f"/proc/self/fdinfo/{fd}")
 
 
 def _fd_in_place(fd: int, path: str) -> bool:
@@ -802,9 +832,12 @@ def _fd_src(fd: int) -> str | None:
 
 
 def _rest_audit(event: str, args: tuple) -> None:
-    if event not in _REST_EVENTS or getattr(_despite, "on", False):
+    if event not in _REST_EVENTS:
         return
-    if not _rest_guard["roots"]:
+    if event == "open" and not _rest["on"] and len(args) == 3 and type(args[2]) is int \
+            and not args[2] & _WRITE_FLAGS and (args[1] is None or args[1] in _READ_MODES):
+        return                    # abrir para leer, casi todo lo que se abre: con el disco en marcha no hay nada que mirar
+    if getattr(_despite, "on", False) or not _rest_guard["roots"]:
         return
     if not _rest["on"]:
         _cover_check(event, args)
@@ -1485,6 +1518,7 @@ class RestSpool:
 
     def keep(self, items: list) -> bool:
         """Deja en el fichero solo `items` (lo que aún no se pudo escribir), o lo borra si no queda nada."""
+        from arx.modules import treeops
         p = self.path()
         if p is None:
             return False
@@ -1492,12 +1526,13 @@ class RestSpool:
             self._size.pop(str(p), None)
             if not items:
                 with contextlib.suppress(FileNotFoundError):
-                    os.unlink(p)
+                    treeops.remove(p, missing_ok=False)
                 return True
             return self._write(p, self._lines(items))
 
     def take(self) -> list:
         """Lo apartado, en orden, y el fichero vacío. Una línea que no se lee se salta."""
+        from arx.modules import treeops
         p = self.path()
         if p is None:
             return []
@@ -1505,7 +1540,7 @@ class RestSpool:
             self._size.pop(str(p), None)
             raw = self._read(p)
             with contextlib.suppress(OSError):
-                os.unlink(p)
+                treeops.remove(p, missing_ok=False)
         return self._parse(raw)
 
     @staticmethod
@@ -1976,9 +2011,33 @@ def _settle_name(path: Path) -> None:
         raise not_durable(path, e) from e
 
 
-def _whole_temp(path: Path, data: bytes | str, mode: int) -> Path:
-    """Un temporal junto a `path` con todo `data` ya en el disco. Si algo falla lanza y no queda nada de él."""
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+def _temp_path(path: Path) -> Path:
+    """Dónde nace el temporal de una escritura de `path`: en un árbol de Arx, en su .arx-tmp (de ahí solo sale por el
+    rename encima, y borrarlo ahí no pide nada); si no, o si ese .arx-tmp está en otro sistema de ficheros (un montaje
+    dentro del árbol: el rename no cruzaría), junto a él."""
+    from arx.modules import treeops
+    name = f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    tmp = treeops.temp_for(path, name)
+    if tmp.parent != path.parent:
+        try:
+            if os.stat(tmp.parent).st_dev != os.stat(path.parent).st_dev:
+                return path.with_name(name)
+        except OSError:
+            return path.with_name(name)
+    return tmp
+
+
+def _drop_temp(tmp: Path) -> None:
+    """Quita un temporal propio que no llegó a su sitio (en un .arx-tmp, sin pedir nada; junto al fichero, como siempre)."""
+    from arx.modules import treeops
+    with contextlib.suppress(OSError):
+        treeops.remove(tmp, missing_ok=True)
+
+
+def _whole_temp(path: Path, data: bytes | str, mode: int, beside: bool = False) -> Path:
+    """Un temporal (_temp_path; `beside`: junto a `path`) con todo `data` ya en el disco. Si algo falla lanza y no queda
+    nada de él."""
+    tmp = path.with_name(_temp_path(path).name) if beside else _temp_path(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
         try:
@@ -1988,8 +2047,7 @@ def _whole_temp(path: Path, data: bytes | str, mode: int) -> Path:
         finally:
             os.close(fd)
     except BaseException as e:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
+        _drop_temp(tmp)
         if isinstance(e, OSError):
             about(e, path)
         raise
@@ -2009,8 +2067,7 @@ def writing(path, mode: int = 0o600):
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
+        _drop_temp(tmp)
         raise
     _settle_name(path)
     _note_written(path)
@@ -2025,8 +2082,7 @@ def write_file(path, data: bytes | str, mode: int = 0o600) -> None:
     try:
         os.replace(tmp, path)
     except OSError as e:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
+        _drop_temp(tmp)
         raise about(e, path)
     _settle_name(path)
     _note_written(path)
@@ -2048,8 +2104,7 @@ def create_once(path, data: bytes | str, mode: int = 0o600) -> bool:
             if not _first(tmp, path):   # un sistema de ficheros sin enlaces duros
                 return False
     finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
+        _drop_temp(tmp)
     _settle_name(path)
     return True
 
@@ -2125,7 +2180,13 @@ def append_line(path, line: bytes | str, mode: int = 0o600, sync: bool = False) 
 
 def _keep_backup(path: Path) -> None:
     """La versión que se va a sustituir queda como `<fichero>.bak` (un enlace al mismo inodo: sin copiar datos). Si el
-    fichero no existe o el sistema de ficheros no admite enlaces, no hay copia."""
+    fichero no existe o el sistema de ficheros no admite enlaces, no hay copia. En un árbol de Arx, una copia nacida en
+    su .arx-tmp (a .arx-tmp no entra nada por un enlace: lo que se borra ahí solo puede ser un temporal)."""
+    from arx.modules import treeops
+    if treeops.tmp_dir(path) is not None:
+        if os.path.lexists(path):
+            _copy_backup(path)
+        return
     tmp = path.with_name(f".{path.name}.bak.{os.getpid()}.{secrets.token_hex(4)}")
     try:
         os.link(path, tmp, follow_symlinks=False)
@@ -2135,7 +2196,7 @@ def _keep_backup(path: Path) -> None:
         os.replace(tmp, path.with_name(path.name + ".bak"))
     except OSError:
         with contextlib.suppress(OSError):
-            os.unlink(tmp)
+            treeops.remove(tmp, missing_ok=False)
 
 
 def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False) -> bool:
@@ -2165,6 +2226,49 @@ def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False)
     if unsafe is not None:
         raise unsafe
     return ok
+
+
+class Prepared:
+    """Un JSON ya entero en el disco (su temporal, con fsync) que aún no ocupa su sitio: `commit` lo pone (rename y fsync
+    del directorio, con lo que apunta write_json), `discard` lo quita. Para quien tiene que saber que el estado cabe ANTES
+    de hacer lo que el estado describe (el registro: la línea solo se añade si su estado ya está preparado)."""
+
+    def __init__(self, path: Path, tmp: Path, raw: bytes):
+        self.path, self.tmp, self.raw = path, tmp, raw
+
+    def commit(self) -> None:
+        key = str(self.path)
+        with _write_lock(key):
+            try:
+                os.replace(self.tmp, self.path)
+            except OSError as e:
+                _drop_temp(self.tmp)
+                raise about(e, self.path)
+            try:
+                _fsync_dir(self.path.parent)
+            except OSError as e:
+                _last_written.pop(key, None)
+                raise not_durable(key, e) from e
+            _note_written(self.path)
+            if _overlay:
+                _forget_overlay(key)
+            _last_written[key] = (hashlib.sha256(self.raw).digest(), _file_sig(self.path))
+        _notify_written(self.path)
+
+    def discard(self) -> None:
+        _drop_temp(self.tmp)
+
+
+def prepare_json(path, data) -> Prepared:
+    """El estado `data` de `path`, preparado (Prepared). Si no cabe (el disco lleno, más de lo que Arx lee) LANZA, y nada
+    queda: quien llama no hace lo que ese estado iba a describir."""
+    path = Path(path)
+    raw = serialized(data)
+    if not fits(path, raw):
+        raise OSError(errno.EFBIG, "larger than Arx reads back", str(path))
+    if _rests(path):
+        raise OSError(errno.EROFS, "disk at rest during a shutdown", str(path))
+    return Prepared(path, _whole_temp(path, raw, 0o600), raw)
 
 
 def written_content(path):
@@ -2206,8 +2310,11 @@ _ORPHAN_TMP = re.compile(r"^\..+\.(\d+)\.[0-9a-f]{8}\.tmp$")
 def clean_orphan_temps(dirs=None) -> int:
     """Borra los temporales de escritura (`.<fichero>.<pid>.<hex>.tmp`) cuyo proceso ya no vive: los deja una salida a
     mitad de una escritura. Devuelve cuántos."""
+    from arx.modules import treeops
     n = 0
-    for d in dirs if dirs is not None else (state_dir(),):
+    if dirs is None:   # los temporales de los árboles nacen en su .arx-tmp
+        dirs = [state_dir()] + [Path(r) / treeops.TMP_NAME for r in treeops.trees()]
+    for d in dirs:
         try:
             names = os.listdir(d)
         except OSError:
@@ -2227,7 +2334,7 @@ def clean_orphan_temps(dirs=None) -> int:
             except OSError:
                 continue                        # existe (sin permiso para señalarlo): no es huérfano
             with contextlib.suppress(OSError):
-                os.unlink(os.path.join(d, name))
+                treeops.remove(os.path.join(d, name), missing_ok=False)
                 n += 1
     return n
 
@@ -2259,6 +2366,7 @@ def serialized(data) -> bytes:
 
 def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False) -> tuple[bool, bool]:
     """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora)."""
+    from arx.modules import treeops
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
     # estado escrito en cada barrido); sin ella, el de C en todas las versiones. `jq .` lo lee igual
     raw = serialized(data)
@@ -2285,10 +2393,18 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
                 # no había `.bak` y la única salida a un fichero dañado era empezar de cero)
                 first = not os.path.lexists(path) and not os.path.lexists(path.with_name(path.name + ".bak"))
                 _keep_backup(path)
-            os.replace(tmp, path)
+            try:
+                os.replace(tmp, path)
+            except OSError as e:
+                if e.errno != errno.EXDEV:
+                    raise
+                # otro sistema de ficheros montado dentro del árbol: el temporal, junto al fichero, como antes
+                treeops.remove(tmp, missing_ok=False)
+                tmp = _whole_temp(path, raw, 0o600, beside=True)
+                os.replace(tmp, path)
         except BaseException:
             with contextlib.suppress(OSError):
-                os.unlink(tmp)
+                treeops.remove(tmp, missing_ok=False)
             raise
     except OSError as e:
         if note_unwritable(path, e) and soft and _degrade[0]:

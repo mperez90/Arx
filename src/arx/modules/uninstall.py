@@ -18,6 +18,7 @@ import time
 from arx import config, fswalk
 from arx.i18n import tr
 from arx.modules import vitals
+from arx.modules import treeops
 
 GATE_GONE_WAIT_S = 30.0
 DENIED = 3            # como `authorize-upgrade --check`: lo único que hace abortar al paquete
@@ -165,16 +166,16 @@ def _state(ctx: dict) -> str | None:
             files += [os.path.join(root, n) for n in names if (here, n) != mark_at]
     for f in [*sorted(files, key=_trace_rank), mark]:
         try:
-            os.unlink(f)
+            treeops.remove(f, missing_ok=False)
         except FileNotFoundError:
             pass
         except OSError as e:
             return tr("{d} could not be deleted ({e})", d=f, e=e.strerror or type(e).__name__)
     for d in dirs:
-        if fswalk.rmtree(d):
+        if treeops.rmtree(d, ignore_errors=True):
             continue
         try:                       # el porqué: lo que quede dentro, o lo que diga el núcleo de la carpeta
-            os.rmdir(d)
+            treeops.rmdir(d)
         except FileNotFoundError:
             pass
         except OSError as e:

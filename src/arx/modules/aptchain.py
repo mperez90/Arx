@@ -40,7 +40,7 @@ import urllib.request
 import zlib
 
 from arx import config, openpgp
-from arx.modules import statsig
+from arx.modules import statsig, treeops
 from arx.textio import textlines
 
 LISTS = "/var/lib/apt/lists"
@@ -874,11 +874,11 @@ def apt_download(pkg: str, version: str, arch: str, want_sha: str, want_size: in
                 return fail("not the signed size")
             if budget is not None:
                 budget[0] -= st.st_size
-            part = dest + ".part"
+            part = str(treeops.temp_for(dest, os.path.basename(dest) + ".part"))
             h, n = hashlib.sha256(), 0
             try:
                 with contextlib.suppress(FileNotFoundError):
-                    os.unlink(part)                 # el de un corte de antes
+                    treeops.remove(part, missing_ok=False)                 # el de un corte de antes
                 with open(part, "wb", opener=lambda p, f: os.open(p, f | os.O_EXCL, 0o600)) as out:
                     while chunk := os.read(fd, 1 << 20):
                         n += len(chunk)
@@ -887,12 +887,12 @@ def apt_download(pkg: str, version: str, arch: str, want_sha: str, want_size: in
                         h.update(chunk)
                         out.write(chunk)
                 if n != want_size or h.hexdigest() != want_sha:
-                    os.unlink(part)
+                    treeops.remove(part, missing_ok=False)
                     return fail("not the signed sha256")
                 os.replace(part, dest)
             except OSError as e:                    # el disco lleno, un .part que no se deja quitar
                 with contextlib.suppress(OSError):
-                    os.unlink(part)
+                    treeops.remove(part, missing_ok=False)
                 return fail(f"the copy: {e.strerror or e}")
             return dest
         finally:

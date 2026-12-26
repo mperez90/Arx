@@ -171,6 +171,16 @@ class ChainStarts(Isolated):
             self.assertFalse(actionlog._grant_checked("g1", "ana"))       # a pass of another account
         self.assertTrue(actionlog.verify()["ok"])
 
+    def test_a_removal_whose_line_could_not_be_written_says_so(self):
+        for d in range(2):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        segs = actionlog.load_chain()["segs"]
+        with mock.patch.object(actionlog, "append", return_value=[]):
+            actionlog.remove(segs[:1], "delete", by="ana", now=T0 + 3 * DAY)
+        rec = [r for r in self.recorded if r["kind"] == "actions_removed"][-1]
+        self.assertTrue(rec["unlined"])
+        self.assertIn("no se pudo escribir", rec["detail"])
+
     def test_a_day_deleted_by_hand_is_a_cut(self):
         for d in range(3):
             actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)

@@ -39,6 +39,21 @@ def textread(path, encoding: str | None = None, errors: str | None = None) -> st
         return f.read()
 
 
+def mnt_id(path) -> int | None:
+    """El `mnt_id:` de un fdinfo (el montaje de un descriptor); None si no se puede leer. De una sola lectura y sin las
+    capas de open(): se pide por cada ruta que Arx comprueba. El núcleo lo escribe en las primeras líneas, antes de lo
+    propio de cada tipo de descriptor."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        try:
+            data = os.read(fd, 4096)
+        finally:
+            os.close(fd)
+        return next((int(line.split()[1]) for line in data.split(b"\n") if line.startswith(b"mnt_id:")), None)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def kernel_set(path, value) -> None:
     """Un valor en un fichero del núcleo (/proc, /sys, un cgroup): de una sola escritura y sin crearlo si no está. Lanza el
     OSError de lo que el núcleo no aceptó. Ahí no hay contenido a medias que cuidar: el núcleo lo toma entero o lo niega."""

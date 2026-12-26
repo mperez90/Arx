@@ -25,12 +25,12 @@ import hashlib
 import ipaddress
 import os
 import re
-import shutil
 
 from arx import config, fswalk
 from arx.i18n import tr
 from arx.modules import statsig
 from arx.textio import textlines
+from arx.modules import treeops
 
 CATEGORIES = ("process_creation",)
 MODIFIERS = {"contains", "startswith", "endswith", "all", "re", "cidr", "windash"}
@@ -446,7 +446,7 @@ def import_path(path: str) -> list[tuple[str, str | None]]:
         except (OSError, ValueError) as e:
             out.append((f, str(e)))
             continue
-        name = re.sub(r"[^A-Za-z0-9_.-]", "_", rule.id)[:64] + ".yml"
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", rule.id)[:58] + ".yml"   # cabe en la clave del núcleo (treeops)
         config.write_file(d / name, text)
         out.append((f, None))
     return out
@@ -456,7 +456,7 @@ def remove(rule_id: str) -> bool:
     for r in load_rules():
         if r.id == rule_id or r.source == rule_id:
             try:
-                os.unlink(rules_dir() / r.source)
+                treeops.remove(rules_dir() / r.source, missing_ok=False)
                 return True
             except OSError:
                 return False
@@ -464,7 +464,7 @@ def remove(rule_id: str) -> bool:
 
 
 def remove_all() -> None:
-    shutil.rmtree(rules_dir(), ignore_errors=True)
+    treeops.rmtree(rules_dir(), ignore_errors=True)
 
 
 # ── eventos de Arx → campos de Sigma ─────────────────────────────────────────
