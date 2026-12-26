@@ -11228,6 +11228,8 @@ ES = {
         "Arx no ve aquí con qué argumentos arranca cada Python ({why}): solo cuenta como visto un instalador ejecutado por su nombre (pip, uv)",
     "not loaded yet":
         "aún sin cargar",
+    "which of two programs of the same moment changed a file":
+        "cuál de dos programas del mismo momento cambió un fichero",
     "they match the list next to them (RECORD), but whoever puts files there can write that list too. Python programs of this "
     "server load from there, also the ones of root. If it was you, accept it (arx accept)":
         "casan con la lista que tienen al lado (RECORD), pero quien ponga ficheros ahí también puede escribir esa lista. De "

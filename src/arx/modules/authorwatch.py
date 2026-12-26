@@ -59,7 +59,7 @@ KERNEL_FS = ("/proc", "/sys")   # lo que hay ahí lo da el núcleo: no lo escrib
 
 def _fresh() -> dict:
     return {"fd": None, "disp": None, "why": None, "pidfd": False, "dirs": {}, "handles": {}, "wanted": frozenset(),
-            "trees": (), "home": frozenset(), "marked_at": None, "tried_at": None, "overflow": 0, "dropped": 0, "unmarked": 0, "drained": 0, "drained_at": 0.0,
+            "trees": (), "home": frozenset(), "marked_at": None, "tried_at": None, "overflow": 0, "dropped": 0, "unmarked": 0, "drained": 0, "offset": 0,
             "second": [0, 0], "paused": False}
 
 
@@ -167,24 +167,29 @@ def _mark(libc, path: str) -> bool:
 def _mark_all(libc, targets: tuple) -> None:
     st = _state
     st["wanted"], st["trees"], dirs = targets
-    st["home"] = _home_names()
+    st["home"], had = _home_names(), set(st["dirs"])
     st["unmarked"] = sum(1 for d in dirs if os.path.isdir(d) and not _mark(libc, d))
     keep = {p: v for p, v in st["dirs"].items() if os.path.isdir(p)}
     st["dirs"], st["handles"] = keep, {}
     for p, (key, fsid) in keep.items():
         st["handles"].setdefault(key, {}).setdefault(fsid, set()).add(p)
-    st["marked_at"] = time.monotonic()
+    # lo que nació dentro de una carpeta entre listarla y marcarla se ve en el repaso siguiente, que entonces no espera
+    st["marked_at"] = time.monotonic() if set(keep) <= had else float("-inf")
 
 
 def _new_dir(path: str) -> None:
-    if len(_state["dirs"]) < DIRS_MAX and _wanted_dir(path):
-        libc = _libc()
-        for n, (d, _subs, _files) in enumerate(fswalk.tree(path, NEW_DIRS + 1)):   # `mkdir -p` crea lo de dentro antes de este aviso
+    if len(_state["dirs"]) >= DIRS_MAX or not _wanted_dir(path):
+        return
+    libc, n = _libc(), 1
+    _mark(libc, path)                                      # cada una, antes de mirar qué tiene: lo que nazca después ya avisa
+    for d, subs, _files in fswalk.tree(path, NEW_DIRS + 1):   # `mkdir -p` crea lo de dentro antes de este aviso
+        subs[:] = [s for s in subs if _wanted_dir(os.path.join(d, s)) and not os.path.islink(os.path.join(d, s))]
+        for s in subs:
             if n >= NEW_DIRS or len(_state["dirs"]) >= DIRS_MAX:
-                _state["marked_at"] = float("-inf")               # lo demás, en el barrido
-                break
-            if _wanted_dir(d):
-                _mark(libc, d)
+                _state["marked_at"] = float("-inf")        # lo demás, en el barrido
+                return
+            _mark(libc, os.path.join(d, s))
+            n += 1
 
 
 # ── arrancar y parar ─────────────────────────────────────────────────────────
@@ -210,6 +215,7 @@ def refresh() -> str:
 
 
 def start() -> bool:
+    from arx.modules import bpfring, origin, selfprotect
     targets = _targets()
     with _lock:
         if _state["fd"] is not None:
@@ -217,7 +223,7 @@ def start() -> bool:
         try:
             libc = _libc()
             _state["fd"], _state["pidfd"] = _open_group(libc)
-            _state.update(drained=time.monotonic_ns(), drained_at=time.time())
+            _state.update(drained=origin.dates_now(), offset=origin.dates_offset())
             _mark_all(libc, targets)
             if not _state["dirs"]:
                 raise OSError("no directory could be watched")
@@ -226,7 +232,6 @@ def start() -> bool:
             stop()
             _state.update(why=why, tried_at=time.monotonic())
             return False
-        from arx.modules import bpfring, selfprotect
         with selfprotect.creating_bpf():
             _state["disp"] = bpfring.urgent()[1]
         if _state["disp"] is not None:
@@ -314,16 +319,17 @@ def _ready(fd: int) -> None:
 
 
 def _read(most: int) -> int:
-    from arx.modules import fanfd
+    from arx.modules import fanfd, origin
     seen, whos = 0, {}
     while seen < most:
+        before = origin.dates_now()                        # lo que cambie después de esto no lleva una fecha anterior
         size = min(READ_BYTES, max(512, fanfd.room() // fanfd.EVENT_BYTES * EVENT_MIN))
         try:
             data = os.read(_state["fd"], size)
         except BlockingIOError:
             data = b""
         if not data:
-            _state.update(drained=time.monotonic_ns(), drained_at=time.time())
+            _state.update(drained=before, offset=origin.dates_offset())
             break
         events = parse(data)
         seen += len(events)
@@ -370,6 +376,7 @@ def _lost_some() -> None:
 
 def note(path: str, who: dict, gone: bool) -> None:
     """A la cola, con cuándo fue y qué fichero quedó. Lo pasa al libro de autores quien lo lee (`poll`)."""
+    from arx.modules import origin
     st = None
     try:
         st = os.lstat(path)
@@ -377,16 +384,19 @@ def note(path: str, who: dict, gone: bool) -> None:
         pass                                               # ya no está: su borrado viene detrás
     now = time.time_ns()
     stamp = _folder_changed(path) if gone else st.st_ctime_ns if st is not None else 0
-    since, until = _moment(stamp, now)
-    if who.get("_by_number") and _born_after(who, until, now):
+    when = _moment(stamp)
+    if who.get("_by_number") and who.get("_start") is not None and not origin.had_number(int(who["pid"]), who["_start"], when):
         who = identity(int(who["pid"]), -1)                # ese número ya es de otro proceso
     e = {k: v for k, v in who.items() if not k.startswith("_")}
-    e.update(at=stamp / 1e9 if since == stamp else now / 1e9, serial=None, via="fanotify", op="delete" if gone else "write")
+    dated = when.hi is not None
+    e.update(at=(stamp if dated else now) / 1e9, serial=None, via="fanotify", op="delete" if gone else "write")
     if not gone and st is not None and stat.S_ISREG(st.st_mode):
         e["ino"] = str(st.st_ino)
-    if since != stamp:
+    if not gone:
+        e["ctime"] = stamp                                 # con otra, lo ha cambiado alguien después (`origin.is_about`)
+    if not dated:
         e["late"] = True                                   # `at` es cuándo se leyó
-    _program_then(e, who, since, until, now)
+    _program_then(e, who, when)
     last = _queue[-1] if _queue else None
     if last is not None and last[0] == path and all(last[1].get(k) == e.get(k) for k in ("pid", "op", "exe", "ino")):
         _queue[-1] = (path, e)                             # crear, escribir y cerrar son un solo cambio
@@ -409,26 +419,24 @@ def _folder_changed(path: str) -> int:
     return 0
 
 
-def _moment(stamp: int, now: int) -> tuple[int, int]:
-    """(desde, hasta) cuándo pudo ser el cambio: su fecha, que va a saltos de reloj; o, si no es de ahora, desde que se
-    leyó lo anterior."""
+def _moment(stamp: int):
+    """Cuándo pudo ser el cambio que se acaba de leer: lo que diga su fecha; o, si es de antes de que se leyera lo anterior o
+    han puesto el sistema en hora entretanto, desde que se leyó lo anterior."""
     from arx.modules import origin
-    step, drained = int(origin.CLOCK_STEP_S * 1e9), int(_state["drained_at"] * 1e9)
-    return (stamp, min(now, stamp + step)) if drained - step <= stamp <= now else (drained, now)
+    read, offset = time.monotonic_ns(), origin.dates_offset()
+    lo = stamp - offset
+    hi = lo + origin.grain(stamp) - 1
+    if offset == _state["offset"] and _state["drained"] <= hi and lo <= read:
+        return origin.When(lo, hi, read)
+    return origin.When(_state["drained"], None, read)
 
 
-def _born_after(who: dict, until: int, now: int) -> bool:
-    from arx.modules import origin
-    return who.get("_start") is not None and origin.born_after(who["_start"], time.monotonic_ns() - (now - until))
-
-
-def _program_then(e: dict, who: dict, since: int, until: int, now: int) -> None:
+def _program_then(e: dict, who: dict, when) -> None:
     """El programa que corría ese proceso cuando hizo el cambio. Si justo entonces ejecutó otro, se dicen los dos."""
     from arx.modules import origin
     if who.get("_start") is None:
         return
-    mono = time.monotonic_ns() - now
-    ran = origin.programs_between(int(who["pid"]), who["_start"], mono + since, mono + until, who.get("_seen"))
+    ran = origin.programs_at(int(who["pid"]), who["_start"], when, who.get("_seen"))
     names = list(dict.fromkeys(reversed(ran)))
     exe = names[0] if 1 <= len(names) <= 2 else "?"
     if exe != e["exe"]:

@@ -30,12 +30,13 @@ def patch(case, target, name, value):
 
 
 def an_exec(pid=100, start=50, path="/usr/bin/true", argv=("true",), ppid=10, pstart=5, ktime=None, uid=0, auid=1000, ses=3,
-            cut=False, script=False, inode=7, cg2=1):
+            cut=False, script=False, inode=7, cg2=1, coarse=None):
     args = b"".join(a.encode() + b"\0" for a in argv)
+    coarse = coarse if coarse is not None else origin.dates_now() if ktime is None else ktime
     ktime = time.monotonic_ns() if ktime is None else ktime
     head = struct.pack("<IIQQQQQIIQII", bpfring.KIND_EXEC, len(args) + (5000 if cut else 0), ktime, start * TICK, pid << 32 | pid,
                        uid, cg2, ppid, auid, pstart * TICK, ses, int(script))
-    return (head + os.path.basename(path)[:15].encode().ljust(16, b"\0") + struct.pack("<Q", inode)
+    return (head + os.path.basename(path)[:15].encode().ljust(16, b"\0") + struct.pack("<QQ", inode, coarse)
             + path.encode().ljust(origin.PATH, b"\0") + args)
 
 
@@ -72,20 +73,22 @@ class WithOrigin(unittest.TestCase):
         origin._state.update(ring=self.ring, netns=1, started=True)
         origin._state["fds"].update(exec=[], listen=[])
         origin._state["why"].update(exec=None, listen=None, fork="no", files="no")
+        origin._state["dates_why"] = None
         execwatch._judged.clear()
 
     def put(self, *raws):
         self.ring.raws += raws
         return origin.pump()
 
-    def born(self, pid, ktime, ppid=10, start=50, pstart=5, uid=0):
+    def born(self, pid, ktime, ppid=10, start=50, pstart=5, uid=0, coarse=None):
         """El núcleo apuntó de quién nació `pid`; de los demás no consta."""
         if "fork" not in origin._state["fds"]:
             origin._state["fds"]["fork"], origin._state["why"]["fork"] = [], None
             self.births = {}
             patch(self, origin, "born_of", lambda p, s=None: self.births.get(p) if s in (None, (self.births.get(p) or {}).get(
                 "start")) else None)
-        self.births[pid] = {"pid": pid, "start": start, "ktime": ktime, "ppid": ppid, "parent_start": pstart, "uid": uid,
+        self.births[pid] = {"pid": pid, "start": start, "ktime": ktime, "coarse": ktime if coarse is None else coarse,
+                            "ppid": ppid, "parent_start": pstart, "uid": uid,
                             "auid": None, "ses": 3, "ago_s": 0.1}
 
 
@@ -503,7 +506,7 @@ class WhoWroteIt(WithOrigin):
         authorwatch.stop()
         self.addCleanup(authorwatch.stop)
         self.addCleanup(authorwatch._state.update, authorwatch._fresh())
-        authorwatch._state.update(authorwatch._fresh())
+        authorwatch._state.update(authorwatch._fresh(), drained=origin.dates_now(), offset=origin.dates_offset())
         authorwatch._queue.clear()
         self.addCleanup(authorwatch._queue.clear)
         d = tempfile.TemporaryDirectory()
@@ -607,32 +610,125 @@ class WhoWroteIt(WithOrigin):
     def test_what_it_ran_after_writing_did_not_write(self):
         self.ended("/bin/a")
         self.write()
-        time.sleep(origin.CLOCK_STEP_S + 0.05)
+        time.sleep(0.05)
         self.put(an_exec(pid=4000000, path="/bin/b"))
         self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
         w = self.told()
         self.assertEqual((w["exe"], w["comm"], w.get("or_exe")), ("/bin/a", "a", None))
 
     def test_the_programs_of_a_while(self):
+        """De un cambio sin fecha solo se sabe entre qué dos momentos fue."""
         now = time.monotonic_ns()
         self.put(an_exec(path="/bin/a", ktime=now - 9 * SEC), an_exec(path="/bin/b", ktime=now - 5 * SEC))
-        self.assertEqual(origin.programs_between(100, 50, now - 6 * SEC, now), ["/bin/a", "/bin/b"])
-        self.assertEqual(origin.programs_between(100, 50, now - 4 * SEC, now), ["/bin/b"])
+        ran = lambda since, until: origin.programs_at(100, 50, origin.When(now - since * SEC, None, now - until * SEC))  # noqa: E731
+        self.assertEqual(ran(6, 0), ["/bin/a", "/bin/b"])
+        self.assertEqual(ran(4, 0), ["/bin/b"])
+        self.assertEqual(ran(8, 6), ["/bin/a"])
+        self.assertEqual(ran(12, 0), [])                                         # antes del primero que consta, no se sabe
         origin._state["gaps"] = [(now - 3 * SEC, now - 2 * SEC)]
-        self.assertEqual(origin.programs_between(100, 50, now - 6 * SEC, now), [])
-        self.assertEqual(origin.programs_between(100, 50, now - 6 * SEC, now - 4 * SEC), ["/bin/a", "/bin/b"])
+        self.assertEqual(ran(6, 0), [])
+        self.assertEqual(ran(6, 4), ["/bin/a", "/bin/b"])
 
-    def test_the_program_at_the_moment_of_writing(self):
-        now, wall = time.monotonic_ns(), time.time_ns()
-        self.put(an_exec(path="/bin/a", ktime=now - 10 * SEC), an_exec(path="/bin/b", ktime=now - 5 * SEC))
-        step = int(origin.CLOCK_STEP_S * 1e9)
-        who = {"pid": "100", "exe": "/bin/b", "_start": 50, "_seen": None}
-        for ago, exe, other in ((7 * SEC, "/bin/a", None), (2 * SEC, "/bin/b", None), (5 * SEC + step // 2, "/bin/b", "/bin/a"),
-                                (12 * SEC, "?", None)):                          # y antes del primero que consta, no se sabe
-            e = {"exe": "/bin/b"}
-            with mock.patch.object(authorwatch.time, "monotonic_ns", return_value=now):
-                authorwatch._program_then(e, who, wall - ago, wall - ago + step, wall)
-            self.assertEqual((e["exe"], e.get("or_exe")), (exe, other), ago)
+    def test_the_order_is_that_of_the_clock_of_the_dates(self):
+        """El reloj de las fechas va varios saltos atrasado: lo que se ejecutó antes del cambio parece, por su hora, posterior."""
+        now, step = time.monotonic_ns(), 4_000_000
+        lo = now - 5 * SEC
+        when = origin.When(lo, lo, now)
+        for ktime, coarse, fine, ran in (
+                (lo + 3 * step, lo - step, False, ["/bin/b"]),                   # antes
+                (lo + 3 * step, lo, False, ["/bin/a", "/bin/b"]),                # en el mismo salto
+                (lo + 3 * step, lo + step, False, ["/bin/a"]),                   # después
+                (lo - 1, lo - step, False, ["/bin/b"]),
+                (lo + 3 * step, lo - step, True, ["/bin/a", "/bin/b"]),          # la fecha pudo ser la del reloj de verdad
+                (lo - 1, lo - step, True, ["/bin/b"]),
+                (lo + 3 * step, lo + step, True, ["/bin/a"]),
+                (lo + 3 * step, 0, False, ["/bin/a", "/bin/b"]),                 # un núcleo que no da ese reloj
+                (now + step, 0, False, ["/bin/a"])):
+            origin._execs.clear()
+            origin._state["fine_dates"] = fine
+            self.put(an_exec(path="/bin/a", ktime=now - 10 * SEC), an_exec(path="/bin/b", ktime=ktime, coarse=coarse))
+            self.assertEqual(origin.programs_at(100, 50, when), ran, (ktime - lo, coarse, fine))
+
+    TK = {"seq": 0xFFFF800011110000, "sec": 0xFFFF800011110078, "to_mono": 0xFFFF800011110088,
+          "shifted": 0xFFFF800011110028, "shift": 0xFFFF800011110024}
+
+    def changed_by(self, *runs):
+        """Escribe un proceso que ejecutó `runs`: (ruta, a cuánto de la fecha del cambio, qué decía entonces el otro reloj)."""
+        self.ended("/bin/a")
+        self.write()
+        time.sleep(0.05)
+        lo = authorwatch._moment(os.stat(self.path).st_ctime_ns).lo
+        self.put(*[an_exec(pid=4000000, path=p, ktime=lo + d, coarse=0 if c is None else lo + c) for p, d, c in runs])
+        self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
+        w = self.told()
+        self.assertNotIn("late", w)
+        return w["exe"], w["comm"], w.get("or_exe")
+
+    def test_a_program_that_wrote_with_the_clock_of_the_dates_behind(self):
+        self.assertEqual(self.changed_by(("/bin/b", 12_000_000, -4_000_000)), ("/bin/b", "b", None))
+
+    def test_a_program_of_the_same_step_and_one_of_after(self):
+        self.assertEqual(self.changed_by(("/bin/b", 12_000_000, 0), ("/bin/c", 20_000_000, 4_000_000)), ("/bin/b", "b", "/bin/a"))
+
+    def test_without_that_clock_all_that_it_ran_until_it_was_read(self):
+        self.assertEqual(self.changed_by(("/bin/b", 12_000_000, None)), ("/bin/b", "b", "/bin/a"))
+
+    def test_without_that_clock_and_more_than_two(self):
+        self.assertEqual(self.changed_by(("/bin/b", 12_000_000, None), ("/bin/c", 14_000_000, None)), ("?", "?", None))
+
+    def test_when_a_change_was(self):
+        now, off = time.monotonic_ns(), origin.dates_offset()
+        authorwatch._state.update(drained=now - 10 * SEC, offset=off)
+        stamp = now - 5 * SEC + off
+        stamp += stamp % 10 == 0
+        when = authorwatch._moment(stamp)
+        self.assertEqual((when.lo, when.hi), (stamp - off, stamp - off))
+        second = (now + off) // SEC * SEC                                        # un sistema de ficheros que solo guarda segundos
+        when = authorwatch._moment(second)
+        self.assertGreaterEqual(when.hi - when.lo, SEC - 1)
+        for old, drained, offset in ((stamp - 9 * SEC, now - 10 * SEC, off), (stamp, now - 4 * SEC, off), (stamp, now - 10 * SEC, off - SEC),
+                                     (stamp + 60 * SEC, now - 10 * SEC, off)):   # de antes, con la hora cambiada, o del futuro
+            authorwatch._state.update(drained=drained, offset=offset)
+            when = authorwatch._moment(old)
+            self.assertEqual((when.lo, when.hi), (drained, None), old)
+
+    def test_who_had_that_number(self):
+        lo = time.monotonic_ns() - 5 * SEC
+        dated, undated = origin.When(lo, lo, lo + SEC), origin.When(lo, None, lo + SEC)
+        for ktime, coarse, when, had in ((lo - 1, lo - 9, dated, True), (lo + 9, lo - 9, dated, True), (lo + 9, lo, dated, True),
+                                         (lo + 9, lo + 1, dated, False), (lo + 9, 0, dated, False), (lo - 1, 0, dated, True),
+                                         (lo - 1, lo - 9, undated, True), (lo + 9, lo, undated, False)):
+            self.born(100, ktime, coarse=coarse)
+            self.assertEqual(origin.had_number(100, 50, when), had, (ktime - lo, coarse and coarse - lo, when.hi))
+        self.births.clear()                                                      # sin su nacimiento, lo que diga /proc
+        boot = time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)) - time.monotonic_ns()
+        at = (lo + boot) // TICK
+        self.assertEqual([origin.had_number(100, at + n, dated) for n in (-2, 1)], [True, False])
+
+    def test_a_program_with_and_without_that_clock(self):
+        """Donde el núcleo no acepta el programa que lo lee, se carga sin él y se dice."""
+        off = dict.fromkeys(("start", "group_leader", "tgid", "pid", "real_parent", "mm", "arg_start", "arg_end", "interp",
+                             "filename"), 8)
+        for prog in (lambda tk: origin.exec_program(off, 3, 4, 5, tk), lambda tk: origin.fork_program(off, 3, tk)):
+            self.assertNotEqual(prog(self.TK), prog(None))
+            self.assertEqual([origin.b.ld_imm64(3, self.TK["seq"]) in prog(tk) for tk in (self.TK, None)], [True, False])
+        tried = []
+
+        def load(tk):
+            tried.append(tk)
+            if tk:
+                raise OSError("no")
+        origin._state.update(dates=self.TK, dates_why=None)
+        origin._with_dates(load)
+        self.assertEqual(tried, [self.TK, None])
+        self.assertEqual(origin.status()["dates"], "no")
+
+    def test_a_clock_that_cannot_be_that_one(self):
+        now = time.monotonic_ns()
+        for coarse, taken in ((now, now), (now - 9_000_000, now - 9_000_000), (now + 1, 0), (now - SEC, 0), (0, 0)):
+            self.assertEqual(origin._coarse(now, coarse), taken)
+
+    def test_the_two_programs_are_said(self):
         w = {"exe": "/bin/b", "or_exe": "/bin/a", "pid": "1", "uid": "0"}
         for said in (integrity.who(w), explain._author_exe(w)):
             self.assertIn("/bin/a", said)
@@ -675,7 +771,7 @@ class WhoWroteIt(WithOrigin):
         self.write()
         self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
         authorwatch.poll()
-        time.sleep(origin.CLOCK_STEP_S + 0.05)
+        time.sleep(0.05)
         self.write()
         self.assertEqual(sensors.authors_of(self.path), [])
 
@@ -684,7 +780,7 @@ class WhoWroteIt(WithOrigin):
         self.write()
         self.take(an_event(authorwatch.FAN_CLOSE_WRITE, 4000000))
         authorwatch.poll()
-        time.sleep(origin.CLOCK_STEP_S + 0.05)
+        time.sleep(0.05)
         os.chmod(self.path, 0o600)
         with mock.patch.dict(origin.CHANGES_LOST, at=0.0):
             self.assertEqual([w["exe"] for w in sensors.authors_of(self.path)], ["/usr/bin/cp"])
@@ -743,6 +839,45 @@ class WhoWroteIt(WithOrigin):
         self.assertEqual((w["exe"], w["uid"]), ("/usr/bin/cp", "0"))
 
 
+class NewFolders(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top, self.marked = os.path.realpath(tmp.name), []
+        p = mock.patch.dict(authorwatch._state, dirs={}, handles={}, trees=(self.top,), wanted=set(), marked_at=5.0)
+        p.start()
+        self.addCleanup(p.stop)
+        for name, new in (("_mark", self.mark), ("_libc", lambda: None), ("_home_names", tuple)):
+            p = mock.patch.object(authorwatch, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def mark(self, _libc, path):
+        self.marked.append(path)
+        authorwatch._state["dirs"][path] = ("k", 1)
+        if path.count("/") - self.top.count("/") < 3:             # lo que alguien crea mientras se marca
+            os.makedirs(os.path.join(path, "n"), exist_ok=True)
+        return True
+
+    def test_each_is_watched_before_looking_inside(self):
+        os.makedirs(f"{self.top}/a/b")
+        os.symlink("/", f"{self.top}/a/enlace")
+        authorwatch._new_dir(f"{self.top}/a")
+        self.assertEqual(sorted(self.marked), [f"{self.top}/a{x}" for x in ("", "/b", "/b/n", "/n", "/n/n")])
+        self.assertEqual(authorwatch._state["marked_at"], 5.0)
+
+    def test_too_many_are_left_to_the_next_round(self):
+        for n in range(authorwatch.NEW_DIRS + 5):
+            os.makedirs(f"{self.top}/a/{n}")
+        authorwatch._new_dir(f"{self.top}/a")
+        self.assertEqual((len(self.marked), authorwatch._state["marked_at"]), (authorwatch.NEW_DIRS, float("-inf")))
+
+    def test_the_round_is_repeated_while_there_are_new_ones(self):
+        for due in (True, False):
+            authorwatch._mark_all(None, (set(), (self.top,), [self.top]))
+            self.assertEqual(authorwatch._state["marked_at"] == float("-inf"), due)
+
+
 class WhatDoctorSays(unittest.TestCase):
     def test_the_programs(self):
         self.assertEqual(doctor._origin_notes(None), ("", 0))
@@ -750,6 +885,7 @@ class WhatDoctorSays(unittest.TestCase):
         self.assertEqual(doctor._origin_notes({**on, "closed": "kprobe"}), ("", 0))
         note, lost = doctor._origin_notes({**on, "exec": "no BTF", "files": "no BTF", "lost": 7})
         self.assertEqual((note.count("no BTF"), lost), (1, 7))
+        self.assertIn("no symbols", doctor._origin_notes({**on, "dates": "no symbols"})[0])
 
     def test_who_changes_the_files(self):
         base = {"dirs": 9, "unmarked": 0, "overflow": 0, "dropped": 0}

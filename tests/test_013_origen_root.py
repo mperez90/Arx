@@ -56,6 +56,25 @@ class WhatRan(Counted):
         self.assertLess(e["ago_s"], 30)
         self.assertEqual(origin.execs_of(p.pid, e["start"] + 1), [])          # el mismo pid, otro proceso
 
+    def test_the_clock_of_the_dates_of_the_files(self):
+        """Con lo ejecutado y con quien nace va también el reloj con el que se fechan los cambios."""
+        self.assertNotIn("dates", origin.status())
+        blank = 0
+        with tempfile.TemporaryDirectory(prefix="arx-origen-", dir="/var/tmp") as d:
+            for n in range(20):
+                before = origin.dates_now()
+                p = subprocess.Popen(["/bin/cp", "/etc/hostname", os.path.join(d, "f")])
+                p.wait()
+                changed = os.stat(os.path.join(d, "f")).st_ctime_ns - origin.dates_offset()
+                origin.pump()
+                for e in (origin.execs_of(p.pid)[-1], origin.born_of(p.pid)):
+                    if not e["coarse"]:                                    # justo cuando el núcleo lo movía
+                        blank += 1
+                        continue
+                    self.assertLessEqual(before, e["coarse"])
+                    self.assertLessEqual(e["coarse"], min(e["ktime"], changed))
+        self.assertLess(blank, 5)
+
     def test_long_arguments_are_cut_and_it_says_so(self):
         p = subprocess.Popen(["/bin/true", "a" * 3000, "fin"])
         p.wait()
@@ -256,6 +275,18 @@ class WhoWroteIt(Counted):
                 self.assertEqual((w["uid"], w["via"]), ("0", "fanotify"))
         self.assertEqual(w["op"], "delete")
         self.assertIn(os.path.basename(rm), integrity.who(w))
+
+    def test_who_without_the_clock_of_the_dates(self):
+        """Los mismos programas como se cargan donde el núcleo no les da ese reloj."""
+        origin.stop()
+        with mock.patch.object(origin, "_with_dates", lambda load: load(None)):
+            self.assertTrue(origin.start(self.parts), origin.status())
+        for _ in range(10):
+            self.sh(f"cp /etc/hostname {self.file}; true")
+            w = self.last(self.file)
+            self.assertEqual(w["exe"], os.path.realpath("/bin/cp"), w)
+            self.assertIn(w.get("or_exe"), (None, os.path.realpath("/bin/sh")), w)
+            self.assertEqual({e["coarse"] for e in origin.execs_of(int(w["pid"]))}, {0})
 
     def test_a_program_that_already_ended_has_the_name_of_its_file(self):
         """Lanzado por un enlace: se dice el fichero, como en /proc mientras vivía."""

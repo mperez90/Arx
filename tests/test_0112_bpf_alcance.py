@@ -300,6 +300,10 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         ooff = AnyOff({**extra, **dict.fromkeys(gone)})
         run(f"origin exec sin={gone}", lambda o=ooff: origin.exec_program(o, 3, 4, 5))
         run(f"origin fork sin={gone}", lambda o=ooff: origin.fork_program(o, 3))
+        for nsec in (("nsec",), ("shifted", "shift")):                    # con el reloj de las fechas, de una forma y de la otra
+            tk = dict.fromkeys(("seq", "sec", "to_mono", *nsec), 0xFFFF800011110040)
+            run(f"origin exec {nsec} sin={gone}", lambda o=ooff, k=tk: origin.exec_program(o, 3, 4, 5, k))
+            run(f"origin fork {nsec} sin={gone}", lambda o=ooff, k=tk: origin.fork_program(o, 3, k))
     run("origin listen", lambda: origin.listen_program(koff, 3, 4))
     run("origin files", lambda: origin.files_program(koff, 3))
     for regs_at in ((0, 8), (112, 104)):

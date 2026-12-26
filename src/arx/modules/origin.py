@@ -8,6 +8,8 @@ camino de siempre; `status` dice cuál y por qué):
   nació, usuario, usuario de la sesión, cgroup, la ruta y los argumentos (hasta ARGS bytes).
 - fork: tracepoint `sched_process_fork`. De quién nació cada proceso, en un mapa con los FORKS_MAX últimos: el que escribe
   y termina sin ejecutar nada propio (el `( … )` de un guion) corre el programa de quien lo creó (`program_of`).
+  Los dos llevan también el reloj con el que el núcleo fecha los ficheros (`_dates_clock`): con el mismo reloj en los dos
+  lados se sabe qué programa corría cuando algo cambió (`programs_at`). Donde no se puede leer, `status` lo dice ("dates").
 - listen: tracepoint `inet_sock_set_state`, al empezar o dejar de escuchar: el inodo del socket, puerto, dirección y quién.
   Lo guarda bindtrace, con lo que apunta el gate.
 - files: iterador `task_file`. Quién tiene abiertos ahora unos sockets, por su inodo, en una pasada dentro del núcleo.
@@ -25,6 +27,7 @@ import ctypes
 import ipaddress
 import os
 import platform
+import re
 import select
 import socket
 import stat
@@ -32,6 +35,7 @@ import struct
 import sys
 import threading
 import time
+from typing import NamedTuple
 
 from arx.modules import bpfring
 from arx.modules import bpflsm as b
@@ -40,26 +44,26 @@ RING_SIZE = 1 << 20
 EXECS_MAX = 4096                    # los últimos programas ejecutados que se recuerdan
 PER_PID = 4                         # …y como mucho estos de un mismo proceso (sh → env → python)
 FORKS_MAX, FORK_LEVELS = 8192, 8     # los últimos procesos nacidos, y cuántos padres se siguen
-# a qué saltos va la fecha de un fichero: los de CLOCK_REALTIME_COARSE (5)
-CLOCK_STEP_S = time.clock_getres(5) if sys.platform.startswith("linux") else 0.01
 GAPS_MAX = 64                       # tramos con pérdidas que se recuerdan; los más viejos se juntan
 GAP_MARGIN_NS = 1_000_000           # entre la hora de un registro y el intento de guardarlo
 WANTED_MAX = 256                    # los sockets que se buscan en una pasada
 SOURCES_MAX = 4096                  # los orígenes que llaman a puertos cerrados
 PORTS, PORTS_WINDOW_NS = 16, 600 * 10**9
 PATH, ARGS = 192, 512
+DATES_SLOT = 48
 
 PROG_KPROBE, PROG_TRACING = 2, 26
 TRACE_FENTRY, TRACE_ITER = 24, 28
 BPF_LINK_CREATE, BPF_ITER_CREATE = 28, 33
 PERCPU_ARRAY, LRU_HASH = 6, 9
 HELPER_CURRENT_TASK, HELPER_PROBE_READ_USER, HELPER_PROBE_READ_KERNEL, HELPER_SEQ_WRITE = 35, 112, 113, 127
+REALTIME_COARSE, MONOTONIC_COARSE = 5, 6
 TCP_CLOSE, TCP_LISTEN = 7, 10
 SYN_ACK, SYN = 0x12, 0x02
 
 # el registro de un exec; los argumentos, al final, con lo que midan
 X_KIND, X_ARGLEN, X_KTIME, X_START, X_PID, X_UID, X_CG2, X_PPID, X_AUID, X_PSTART, X_SES, X_FLAGS, X_COMM, \
-    X_INODE, X_PATH = 0, 4, 8, 16, 24, 32, 40, 48, 52, 56, 64, 68, 72, 88, 96
+    X_INODE, X_COARSE, X_PATH = 0, 4, 8, 16, 24, 32, 40, 48, 52, 56, 64, 68, 72, 88, 96, 104
 X_ARGS = X_PATH + PATH
 X_SIZE = X_ARGS + ARGS
 SCRIPT = 1                          # lo que se pidió ejecutar es un guion: la ruta es la de su intérprete
@@ -68,7 +72,8 @@ L_KIND, L_STATE, L_KTIME, L_PID, L_UID, L_CG2, L_INODE, L_START, L_FAMILY, L_POR
     0, 4, 8, 16, 24, 32, 40, 48, 56, 60, 64, 80, 96
 L_SIZE = 104
 OWNER = struct.Struct("<QQII")      # lo que escribe el iterador: inodo, cuándo nació el proceso, su pid y el descriptor
-BORN = struct.Struct("<QQQIIII")    # de un proceso nuevo: cuándo nació, cuándo su padre, ktime, y pid, uid, auid y sesión de este
+# de un proceso nuevo: cuándo nació, cuándo su padre, ktime; pid, uid, auid y sesión de este; y el reloj de las fechas
+BORN = struct.Struct("<QQQIIIIQ")
 CLOSED = struct.Struct("<QQII16H")  # de un origen: desde cuándo, hasta cuándo, cuántos puertos distintos y cuáles
 
 _TICK_NS = 10**9 // (os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100)
@@ -78,7 +83,8 @@ _PARTS = ("exec", "fork", "listen", "files", "closed")
 def _fresh() -> dict:
     return {"why": dict.fromkeys(_PARTS, "not loaded yet"), "fds": {}, "ring": None, "epoll": None, "disp": None,
             "netns": 0, "closed_via": None, "closed_seen": 0, "started": False,
-            "since": 0, "lost_seen": 0, "whole_at": 0, "gaps": [], "forgot": 0}
+            "since": 0, "lost_seen": 0, "whole_at": 0, "gaps": [], "forgot": 0,
+            "dates": None, "dates_why": "not looked for", "fine_dates": False}
 
 
 _state: dict = _fresh()
@@ -171,7 +177,51 @@ def _put(ring_fd: int, lost_fd: int, slot: int) -> list:
     ]
 
 
-def exec_program(off: dict, ring_fd: int, lost_fd: int, room_fd: int) -> bytes:
+def _timekeeper(btf: b.BTF) -> dict | None:
+    """Dónde tiene el núcleo el reloj con que fecha los ficheros: a un tracepoint no se lo da ninguna función. None si no
+    consta (sin sus símbolos, o con otra forma)."""
+    from arx.modules import rootcheck
+    m = btf.member
+    kind = btf.find(btf.KIND_STRUCT, "timekeeper")
+    holder = next((tid for tid, (_n, k, vlen, _s, at, _f) in enumerate(btf.types) if k == btf.KIND_STRUCT and 2 <= vlen <= 8
+                   and any(struct.unpack_from("<I", btf.data, at + 12 * i + 4)[0] == kind for i in range(vlen))
+                   and btf._member_in(tid, "seq", 0, 0) is not None), None) if kind else None
+    syms = rootcheck.kallsyms(("tk_core", "timekeeper_data")) if holder else {}
+    base = syms.get("tk_core") or syms.get("timekeeper_data")
+    if not base:
+        return None
+    tk = _sum(base, btf._member_in(holder, "timekeeper", 0, 0))
+    out = {"seq": base + btf._member_in(holder, "seq", 0, 0), "sec": _sum(tk, m("timekeeper", "xtime_sec")),
+           "to_mono": _sum(tk, m("timekeeper", "wall_to_monotonic"))}
+    if m("timekeeper", "coarse_nsec") is not None:         # Linux 6.15
+        out["nsec"] = _sum(tk, m("timekeeper", "coarse_nsec"))
+    else:
+        read = _sum(tk, m("timekeeper", "tkr_mono"))
+        out.update(shifted=_sum(read, m("tk_read_base", "xtime_nsec")), shift=_sum(read, m("tk_read_base", "shift")))
+    return None if None in out.values() else out
+
+
+def _dates_clock(base: int, at: int, tk: dict | None, slot: int) -> list:
+    """En `base`+`at`, el reloj con que el núcleo fecha los ficheros, en monotónico; 0 si no consta o justo lo estaba
+    moviendo (su cuenta cambia, o es impar). Usa r0-r5 y DATES_SLOT bytes de la pila desde `slot`."""
+    if tk is None:
+        return [b.st_dw(base, at, 0)]
+
+    def get(dst: int, size: int, addr: int) -> list:
+        return [b.ld_imm64(3, addr), b.mov_reg(1, 10), b.add_imm(1, slot + dst), b.mov_imm(2, size), b.call(HELPER_PROBE_READ_KERNEL)]
+
+    nsec = [*get(16, 4, tk["nsec"])] if "nsec" in tk else [*get(16, 8, tk["shifted"]), *get(8, 4, tk["shift"])]
+    return [
+        *[b.st_dw(10, slot + i, 0) for i in range(0, DATES_SLOT, 8)], b.st_dw(base, at, 0),
+        *get(0, 4, tk["seq"]), *get(24, 8, tk["sec"]), *get(32, 16, tk["to_mono"]), *nsec, *get(4, 4, tk["seq"]),
+        b.ldx_w(1, 10, slot), b.ldx_w(2, 10, slot + 4), ("jne_reg", 1, 2, "undated"), ("jset_imm", 1, 1, "undated"),
+        b.ldx_dw(3, 10, slot + 24), b.ldx_dw(1, 10, slot + 32), b.add_reg(3, 1), ("jeq_imm", 3, 0, "undated"),
+        b.insn(0x27, 3, 0, 0, 10**9), b.ldx_dw(1, 10, slot + 40), b.add_reg(3, 1),
+        b.ldx_dw(1, 10, slot + 16), b.ldx_w(2, 10, slot + 8), b.insn(0x7F, 1, 2), b.add_reg(3, 1), b.stx_dw(base, 3, at),
+        "undated"]
+
+
+def exec_program(off: dict, ring_fd: int, lost_fd: int, room_fd: int, tk: dict | None = None) -> bytes:
     """sched_process_exec(p, pid de antes, bprm), en el proceso que acaba de hacer el exec: su memoria ya es la nueva y aún
     no ha ejecutado nada de ella. r6 = el registro (no cabe en la pila), r7 = p y luego lo que mide, r8 = bprm y luego lo
     que se copia de los argumentos, r9 = lo que se sigue."""
@@ -186,7 +236,7 @@ def exec_program(off: dict, ring_fd: int, lost_fd: int, room_fd: int) -> bytes:
         b.ld_map_fd(1, room_fd), b.mov_reg(2, 10), b.add_imm(2, k), b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "out"),
         b.mov_reg(6, 0), b.st_w(6, X_KIND, bpfring.KIND_EXEC), b.st_w(6, X_ARGLEN, 0), b.st_w(6, X_FLAGS, 0),
         b.st_w(6, X_AUID, -1), b.st_w(6, X_SES, -1), b.st_dw(6, X_INODE, 0),
-        b.call(b.HELPER_KTIME), b.stx_dw(6, 0, X_KTIME),
+        *_dates_clock(6, X_COARSE, tk, arg - DATES_SLOT), b.call(b.HELPER_KTIME), b.stx_dw(6, 0, X_KTIME),
         b.call(b.HELPER_PID_TGID), b.stx_dw(6, 0, X_PID),
         b.call(b.HELPER_UID_GID), b.stx_dw(6, 0, X_UID),
         b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(6, 0, X_CG2),      # la unidad, o la sesión
@@ -210,7 +260,7 @@ def exec_program(off: dict, ring_fd: int, lost_fd: int, room_fd: int) -> bytes:
         "out", b.mov_imm(0, 0), b.exit_()])
 
 
-def fork_program(off: dict, born_fd: int) -> bytes:
+def fork_program(off: dict, born_fd: int, tk: dict | None = None) -> bytes:
     """sched_process_fork(padre, hijo): solo procesos, no hilos. r7 = el hijo, r8 = el padre y luego quien manda en él."""
     _need(off, "start", "group_leader", "tgid", "pid")
     key, val, ptr = -8, -8 - BORN.size, -16 - BORN.size
@@ -223,6 +273,7 @@ def fork_program(off: dict, born_fd: int) -> bytes:
         b.st_w(10, val + 32, -1), b.st_w(10, val + 36, -1),
         *_follow(8, 8, off["group_leader"], ptr),
         *_read(val, 8, 7, off["start"]), *_read(val + 8, 8, 8, off["start"]), *_read(val + 24, 4, 8, off["tgid"]), *audit,
+        *_dates_clock(10, val + 40, tk, ptr - DATES_SLOT),
         b.call(b.HELPER_KTIME), b.stx_dw(10, 0, val + 16), b.call(b.HELPER_UID_GID), b.stx_w(10, 0, val + 28),
         b.ld_map_fd(1, born_fd), b.mov_reg(2, 10), b.add_imm(2, key), b.mov_reg(3, 10), b.add_imm(3, val),
         b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
@@ -357,16 +408,26 @@ def _kprobe(func: str, prog_fd: int) -> int:
     return int(fd)
 
 
+def _with_dates(load) -> None:
+    """`load(dónde está el reloj de las fechas)`, y sin él donde el núcleo no acepta el programa así."""
+    if _state["dates"] is not None:
+        try:
+            return load(_state["dates"])
+        except OSError as e:
+            _state.update(dates=None, dates_why=(str(e) or type(e).__name__)[:160])
+    load(None)
+
+
 def _load_exec(off: dict, fds: list) -> None:
     ring = _state["ring"]
     room = b.map_create(4, X_SIZE, 1, b"arx_exec_room", PERCPU_ARRAY)
     fds.append(room)
-    _raw(exec_program(off, ring.fd, ring.lost_fd, room), b"arx_exec", "sched_process_exec", fds)
+    _with_dates(lambda tk: _raw(exec_program(off, ring.fd, ring.lost_fd, room, tk), b"arx_exec", "sched_process_exec", fds))
 
 
 def _load_fork(off: dict, fds: list) -> None:
     fds.append(b.map_create(4, BORN.size, FORKS_MAX, b"arx_born", LRU_HASH))
-    _raw(fork_program(off, fds[0]), b"arx_fork", "sched_process_fork", fds)
+    _with_dates(lambda tk: _raw(fork_program(off, fds[0], tk), b"arx_fork", "sched_process_fork", fds))
 
 
 def _load_listen(off: dict, fds: list) -> None:
@@ -473,6 +534,9 @@ def start(parts: tuple = ("exec", "fork", "listen", "files")) -> bool:
             _state["netns"] = os.stat("/proc/self/ns/net").st_ino
             btf = _btf()
             off = offsets(btf)
+            if _state["dates_why"] and {"exec", "fork"} & set(todo):
+                tk = _timekeeper(btf)
+                _state.update(dates=tk, dates_why=None if tk else "the kernel does not say where", fine_dates=_fine_dates(btf))
             with selfprotect.creating_bpf():
                 if _state["ring"] is None and {"exec", "listen"} & set(todo):
                     _state["ring"] = bpfring.Ring(RING_SIZE, b"arx_origin")
@@ -613,7 +677,7 @@ def decode_exec(raw: bytes, now_ns: int | None = None) -> dict:
             "ago_s": max(0, now_ns - ktime) / 1e9,
             "uid": ugid & 0xFFFFFFFF, "cg2": cg2, "ppid": ppid, "parent_start": pstart // _TICK_NS, "auid": _id(auid),
             "ses": _id(ses), "script": bool(flags & SCRIPT), "comm": _text(raw[X_COMM:X_INODE]),
-            "inode": struct.unpack_from("<Q", raw, X_INODE)[0],
+            "inode": struct.unpack_from("<Q", raw, X_INODE)[0], "coarse": _coarse(ktime, struct.unpack_from("<Q", raw, X_COARSE)[0]),
             "path": _text(raw[X_PATH:X_ARGS]), "argv": argv, "cut": cut}
 
 
@@ -645,10 +709,10 @@ def born_of(pid: int, start: int | None = None) -> dict | None:
             raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, fds[0], struct.pack("<I", pid), bytes(BORN.size))
         except OSError:
             return None
-    born, pstart, ktime, ppid, uid, auid, ses = BORN.unpack(raw[:BORN.size])
+    born, pstart, ktime, ppid, uid, auid, ses, coarse = BORN.unpack(raw[:BORN.size])
     if start is not None and born // _TICK_NS != int(start):
         return None
-    return {"pid": pid, "start": born // _TICK_NS, "ktime": ktime, "ppid": ppid, "parent_start": pstart // _TICK_NS, "uid": uid,
+    return {"pid": pid, "start": born // _TICK_NS, "ktime": ktime, "coarse": _coarse(ktime, coarse), "ppid": ppid, "parent_start": pstart // _TICK_NS, "uid": uid,
             "auid": _id(auid), "ses": _id(ses), "ago_s": max(0, time.monotonic_ns() - ktime) / 1e9}
 
 
@@ -684,25 +748,88 @@ def _exe_now(pid: int, start: int) -> str | None:
     return exe if born._start_ticks(pid) == start else None
 
 
-def programs_between(pid: int, start: int, since: int, until: int, seen: tuple | None = None) -> list[str]:
-    """Los programas que corrió ese proceso en ese tramo, en orden; [] si alguno no consta."""
-    born = born_of(pid, start)
-    since = max(since, born["ktime"]) if born else since
-    until = max(since, until)
+# ── cuándo fue un cambio ─────────────────────────────────────────────────────
+# La fecha de un fichero es la de un reloj que avanza a saltos y va detrás del de verdad, sin un tope que se sepa. Por eso cada
+# exec y cada proceso nuevo llevan también la de ese reloj: con el mismo a los dos lados, el orden no se supone.
+class When(NamedTuple):
+    """Cuándo pudo ser un cambio, en ns de reloj monotónico."""
+    lo: int                         # no fue antes
+    hi: int | None                  # hasta dónde llega su fecha; None: no se sabe cuál fue
+    read: int                       # cuándo se leyó el aviso: ya había sido
+
+
+def dates_offset() -> int:
+    """Lo que hay que quitar a la fecha de un fichero para tenerla en reloj monotónico. Exacto: los dos relojes que van a
+    saltos avanzan a la vez; solo cambia si alguien pone el sistema en hora."""
+    if not sys.platform.startswith("linux"):
+        return _OFFSET
+    while True:
+        mono = time.clock_gettime_ns(MONOTONIC_COARSE)
+        wall = time.clock_gettime_ns(REALTIME_COARSE)
+        if time.clock_gettime_ns(MONOTONIC_COARSE) == mono:
+            return wall - mono
+
+
+_OFFSET = time.time_ns() - time.monotonic_ns()
+
+
+def dates_now() -> int:
+    """El reloj de las fechas, en monotónico: lo que cambie desde ahora no lleva una anterior."""
+    return time.clock_gettime_ns(MONOTONIC_COARSE) if sys.platform.startswith("linux") else time.monotonic_ns()
+
+
+def grain(stamp: int) -> int:
+    """De cuántos ns es como mucho cada paso de las fechas en ese sistema de ficheros, visto que esta quedó así: hay algunos
+    que solo guardan segundos, o de dos en dos."""
+    return next(n for n in (2 * 10**9, *(10**k for k in range(9, -1, -1))) if stamp % n == 0)
+
+
+def _fine_dates(btf: b.BTF) -> bool:
+    """¿Puede fechar este núcleo un cambio con el reloj de verdad (Linux 6.13, o quien lo haya llevado al suyo)?"""
+    return tuple(int(n) for n in re.findall(r"\d+", os.uname().release)[:2]) >= (6, 13) or any(
+        kind == btf.KIND_FUNC and btf.name(name) == "ktime_get_coarse_real_ts64_mg" for name, kind, *_ in btf.types)
+
+
+def _coarse(ktime: int, coarse: int) -> int:
+    """El reloj de las fechas que vino en un registro, leído justo antes que `ktime`; 0 si no puede ser ese."""
+    return coarse if ktime - 5 * 10**8 < coarse <= ktime else 0
+
+
+def _side(r: dict, when: When) -> int:
+    """Lo que apuntó el núcleo (`ktime`, `coarse`), ¿fue antes del cambio (-1) o después (1)? 0: no se sabe."""
+    if r["ktime"] <= when.lo:
+        return -1                                          # la fecha no se adelanta nunca
+    if r["ktime"] > when.read:
+        return 1
+    if when.hi is None or not r["coarse"]:
+        return 0
+    if r["coarse"] > when.hi:
+        return 1
+    return -1 if r["coarse"] < when.lo and not _state["fine_dates"] else 0
+
+
+def programs_at(pid: int, start: int, when: When, seen: tuple | None = None) -> list[str]:
+    """Los programas que pudo estar corriendo ese proceso cuando hizo el cambio, en orden: uno, o más si ejecutó otro justo
+    entonces; [] si alguno no consta."""
+    born, runs = born_of(pid, start), execs_of(pid, start)
+    since = max([when.lo, *([born["ktime"]] if born else []), *(r["ktime"] for r in runs if _side(r, when) < 0)])
+    until = max(since, min([when.read, *(r["ktime"] for r in runs if _side(r, when) > 0)]))
     first = program_of(pid, start, since, seen)
     if first is None or not whole(since, until):
         return []
-    out = [first]
-    for r in execs_of(pid, start):
-        if since < r["ktime"] <= until:
-            out.append(program_path(r))
+    out = [first, *(program_path(r) for r in runs if r["ktime"] > since and _side(r, when) == 0)]
     return [p for i, p in enumerate(out) if i == 0 or p != out[i - 1]] if all(out) else []
 
 
-def born_after(start: int, ktime: int) -> bool:
-    """¿Nació ese proceso (ticks desde el arranque, como en /proc) después de ese momento?"""
+def had_number(pid: int, start: int, when: When) -> bool:
+    """¿Consta que el proceso que nació en `start` (ticks desde el arranque, como en /proc) ya tenía ese número cuando fue el
+    cambio? Dentro de un mismo salto del reloj un número no da la vuelta."""
+    born = born_of(pid, start)
+    if born is not None:
+        side = _side(born, when)
+        return side < 0 or (side == 0 and when.hi is not None and bool(born["coarse"]))
     boot = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
-    return start * _TICK_NS > ktime + time.clock_gettime_ns(boot) - time.monotonic_ns()
+    return (start + 1) * _TICK_NS <= when.lo + time.clock_gettime_ns(boot) - time.monotonic_ns()
 
 
 def is_about(w: dict, path: str) -> bool:
@@ -716,8 +843,8 @@ def is_about(w: dict, path: str) -> bool:
         return False
     if stat.S_ISREG(st.st_mode) and w.get("ino") != str(st.st_ino):
         return False
-    at = float(w.get("at", 0)) + CLOCK_STEP_S
-    return min(st.st_mtime, st.st_ctime) <= at and (st.st_ctime <= at or CHANGES_LOST["at"] < float(w.get("at", 0)))
+    noted = int(w.get("ctime", 0))                         # la fecha que tenía al apuntarlo
+    return min(st.st_mtime_ns, st.st_ctime_ns) <= noted and (st.st_ctime_ns <= noted or CHANGES_LOST["at"] < float(w.get("at", 0)))
 
 
 def watching(part: str) -> bool:
@@ -847,6 +974,8 @@ def status() -> dict | None:
     out: dict = {p: _state["why"][p] or "on" for p in ("exec", "fork", "listen", "files")}
     if _state["why"]["closed"] != "not loaded yet":
         out["closed"] = _state["why"]["closed"] or _state["closed_via"] or "on"
+    if _state["dates_why"] and {"exec", "fork"} & set(_state["fds"]):
+        out["dates"] = _state["dates_why"]                 # el orden entre lo ejecutado y un cambio del mismo instante no consta
     if n := lost():
         out["lost"] = n
     return out

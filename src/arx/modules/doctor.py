@@ -248,7 +248,8 @@ def _origin_notes(st: dict | None) -> tuple[str, int]:
     if not isinstance(st, dict):
         return "", 0
     names = {"exec": tr("the arguments of very short programs"), "fork": tr("the parent of a process that has ended"),
-             "listen": tr("who opens a port"), "files": tr("who holds a port"), "closed": tr("calls to closed ports")}
+             "listen": tr("who opens a port"), "files": tr("who holds a port"), "closed": tr("calls to closed ports"),
+             "dates": tr("which of two programs of the same moment changed a file")}
     works = ("on", "tracepoint", "fentry", "kprobe")
     missing: dict[str, list[str]] = {}
     for part, name in names.items():
