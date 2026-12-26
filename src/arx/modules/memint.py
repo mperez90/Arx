@@ -93,7 +93,7 @@ _elfs: OrderedDict = OrderedDict()       # firma del fichero -> Elf, o None si n
 _verdicts: OrderedDict = OrderedDict()   # (firma, ruta, ¿autentica?) -> "ok" u otra cosa
 _shas: OrderedDict = OrderedDict()       # firma -> sha256 de una biblioteca que no cuadra
 _procs: dict[int, dict] = {}
-_state = {"serial": 0, "hashed": 0, "held": 0}
+_state = {"serial": 0, "hashed": 0, "held": 0, "listeners": set()}
 HOLD = object()   # un paso que no puede seguir en este barrido
 
 
@@ -103,7 +103,7 @@ def reset() -> None:
             rec["job"].close()
     for known in (_elfs, _verdicts, _shas, _procs):
         known.clear()
-    _state.update(serial=0, hashed=0, held=0)
+    _state.update(serial=0, hashed=0, held=0, listeners=set())
 
 
 def finish(steps):
@@ -686,7 +686,7 @@ def _check_slots(p: Proc, main: Obj | None, out: list):
     where = {o.elf.serial: o.base for o in p.objs}
     dup = len(where) != len(p.objs)   # el mismo fichero cargado dos veces (dlmopen): sin el atajo
     for o in p.objs:
-        e = o.elf
+        e, left = o.elf, []
         yield
         for lo, n, first, last in e.groups:
             raw = p.mem(o.base + lo, n)
@@ -706,37 +706,48 @@ def _check_slots(p: Proc, main: Obj | None, out: list):
                     continue
                 if e.init[i] and v in (e.init[i], o.base + e.init[i]):
                     continue   # aún sin resolver
-                t = p.obj_at(v)
-                bad = yield from _slot(p, o, i, v, t, main)
-                if bad is None:
-                    if t is not None:
-                        e.good_to[i], e.good_at[i] = t.elf.serial, v - t.base
-                    elif p.vdso[0] <= v < p.vdso[1]:
-                        e.good_to[i], e.good_at[i] = VDSO, v - p.vdso[0]
-                elif bad:
-                    out.append(bad)
-                    if len(out) >= CHANGES_MAX:   # con estas basta: el resto no cambia lo que se dice
-                        return
+                left.append((v, i))
+        if not left:
+            continue
+        # primero los nombres, que están en este objeto, y después cada destino de una vez: dos tablas grandes que no
+        # caben juntas se leen una vez, no una por hueco
+        mine = (yield from p.tables(o)) if any(e.syms[i] != NO_SYM for _v, i in left) else None
+        names = {}
+        for n, (_v, i) in enumerate(left):
+            if not n & 255:
+                yield
+            names[i] = mine.at(e.syms[i]) if mine and e.syms[i] != NO_SYM else None
+        for n, (v, i) in enumerate(sorted(left)):
+            if not n & 63:
+                yield
+            t = p.obj_at(v)
+            bad = yield from _slot(p, o, i, v, t, main, names[i])
+            if bad is None:
+                if t is not None:
+                    e.good_to[i], e.good_at[i] = t.elf.serial, v - t.base
+                elif p.vdso[0] <= v < p.vdso[1]:
+                    e.good_to[i], e.good_at[i] = VDSO, v - p.vdso[0]
+            elif bad:
+                out.append(bad)
+                if len(out) >= CHANGES_MAX:   # con estas basta: el resto no cambia lo que se dice
+                    return
 
 
 def _in_text(o: Obj, v: int) -> bool:
     return any(o.base + va <= v < o.base + va + msz for va, _off, _f, msz, fl in o.elf.loads if fl & PF_X)
 
 
-def _slot(p: Proc, o: Obj, i: int, v: int, t: Obj | None, main: Obj | None):
+def _slot(p: Proc, o: Obj, i: int, v: int, t: Obj | None, main: Obj | None, sym: tuple | None):
     """None si ese hueco lleva a donde el enlazador lo pudo llevar; {} si no es una función (no se juzga); si no, la
-    diferencia."""
+    diferencia. `sym`: lo que pide, según la tabla de su objeto."""
     vdso = p.vdso[0] <= v < p.vdso[1]
-    idx = o.elf.syms[i]
-    if idx == NO_SYM:   # IRELATIVE: lo eligió el propio objeto
+    if o.elf.syms[i] == NO_SYM:   # IRELATIVE: lo eligió el propio objeto
         if vdso or t is o and _in_text(o, v):
             return None
         s = (yield from p.tables(t)) if t else None
         if t and (s is None or v - t.base in (yield from s.exports())):
             return {} if s is None else None
         return _change("slot", p, o, o.elf.slots[i], v, t, "")
-    mine = yield from p.tables(o)
-    sym = mine.at(idx) if mine else None
     if sym is None or not sym[0]:
         return {}
     if sym[1] not in (NOTYPE, FUNC, IFUNC):
@@ -1033,7 +1044,6 @@ def _as_installed(p: Proc, o: Obj):
 
 def _library(p: Proc, o: Obj, started: float, auth: bool):
     """"ok", "wait", "unsure", "unknown" (de ningún paquete) o "modified" (no es la que instaló su paquete)."""
-    from arx.modules import provenance
     try:
         now = fusefence.proc_stat(o.path)
         same = (now.st_dev, now.st_ino) == (o.st.st_dev, o.st.st_ino)
@@ -1044,10 +1054,29 @@ def _library(p: Proc, o: Obj, started: float, auth: bool):
     owner = _owner(o.path)
     if owner is None:
         return "unknown" if auth else "ok"
-    yield from _room(o.st.st_size)
-    if provenance.intact(*owner) is not False:
-        return "ok"
-    return "modified"
+    return "modified" if (yield from _as_packaged(p, o, owner)) is False else "ok"
+
+
+def _as_packaged(p: Proc, o: Obj, owner: tuple[str, str]):
+    """Lo de provenance.intact; una biblioteca grande, a trozos y entre varios barridos."""
+    from arx.modules import provenance
+    size = o.st.st_size
+    if size <= HASH_PER_SWEEP:
+        yield from _room(size)
+        return provenance.intact(*owner)
+    want = provenance.expected_digests(*owner)
+    if not want:
+        return None
+    read, sums = p.file(o.key, o.rng), {algo: hashlib.new(algo, usedforsecurity=False) for algo, _hex in want}
+    for at in range(0, size, 1 << 20):
+        if not at % HASH_PER_SWEEP:
+            yield from _room(min(size - at, HASH_PER_SWEEP))
+        block = read(at, 1 << 20)
+        for h in sums.values():
+            h.update(block)
+        yield
+    p.is_still(o.rng, _signature(o.st))
+    return any((algo, h.hexdigest()) in want for algo, h in sums.items())
 
 
 def _libraries(p: Proc, exe: str | None, started: float | None, auth: bool, out: list):
@@ -1224,13 +1253,15 @@ def is_auth(exe: str | None) -> bool:
 
 
 def _listeners() -> set[int]:
+    """Los pids con un puerto a la escucha; si esta vez no se puede leer la lista, los de la última."""
     from arx.modules import portwatch, recon
     try:
         inodes = {str(i) for _h, _p, i in portwatch.listening()}
     except OSError:
-        return set()
+        return _state["listeners"]
     owners = recon._socket_inode_owners() if inodes else {}
-    return {pid for i in inodes for pid, _exe_path in owners.get(i, ())}
+    _state["listeners"] = {pid for i in inodes for pid, _exe_path in owners.get(i, ())}
+    return _state["listeners"]
 
 
 def _loaded(maps: list[Map]) -> int:
@@ -1267,7 +1298,7 @@ def _queue(now: float) -> list[int]:
             if rec is not None:
                 _close(rec)
             rec = _procs[pid] = _record(born, size, exe, now)
-        grown = rec["size"] != size and rec["loaded"] is not None
+        grown = rec["size"] != size and rec["loaded"] is not None and not rec["fails"]
         if rec["job"] is not None or now >= rec["next"] or grown:
             due = min(rec["next"], now)
             todo.append((not rec["auth"] or rec["late"], rec["job"] is None or rec["late"], due, pid))
@@ -1276,9 +1307,11 @@ def _queue(now: float) -> list[int]:
     return [t[-1] for t in sorted(todo)]
 
 
-def _same(pid: int, born) -> bool:
+def _same(pid: int, born, exe: str) -> bool:
+    """¿Sigue siendo ese proceso, con ese programa?"""
     f = proctable._read_stat(pid)
-    return bool(f) and len(f) > 19 and f[19] == born
+    return bool(f) and len(f) > 19 and f[19] == born and \
+        (proctable._read_exe(pid) or "").removesuffix(" (deleted)") == exe
 
 
 class Look:
@@ -1306,6 +1339,7 @@ class Look:
         self.started = procid.started_at(self.pid)
         yield from p.load()
         self.diffs = yield from _examine(p)
+        p.drop_tables()   # lo que queda puede esperar su sitio varios barridos
         yield
         self.whole = yield from _libraries(p, self.exe, self.started, self.auth, self.libs)
         for fn in per_process if self.auth else ():
@@ -1382,7 +1416,7 @@ def _turn(pid: int, rec: dict, size, now: float, end: float) -> None:
                 rec.update(late=True, runs=0, next=now)
                 look.proc.drop_tables()
             return
-        if not _same(pid, rec["born"]):   # el número es ya de otro
+        if not _same(pid, rec["born"], rec["exe"]):   # el número es ya de otro, o corre otra cosa
             rec.update(loaded=None, next=now)
         elif done:
             _settle(pid, rec, look, now)

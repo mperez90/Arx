@@ -329,6 +329,27 @@ class BySteps(Case):
     def test_enough_differences_are_enough(self):
         self.assertEqual(len(self.examine(self.big())[0]), memint.CHANGES_MAX)
 
+    def test_tables_that_do_not_fit_together_are_read_once_each(self):
+        names = [f"f{i}" for i in range(20)]
+        main, slots, _ = build_elf(imports=names)
+        p = {self.MAIN: (main, self.B0)}
+        ends = {}
+        for path, base, mine in ((self.LIB, self.B1, names[::2]), (self.OTHER, self.B2, names[1::2])):
+            lib, _, text = build_elf(exports=mine)
+            p[path] = (lib, base)
+            ends |= {n: base + text[n] for n in mine}
+        p = Process(self, p)
+        for name in names:
+            p.slot(self.B0 + slots[name], ends[name])
+        loads, load = [], memint.Symbols.load
+
+        def counted(table):
+            loads.append(1)
+            return load(table)
+        with mock.patch.object(memint, "SYMBOL_BYTES", 1), mock.patch.object(memint.Symbols, "load", counted):
+            self.clean(p)
+        self.assertLessEqual(len(loads), 3)
+
     def test_what_is_read_of_libraries_in_a_sweep(self):
         memint._state["hashed"] = memint.HASH_PER_SWEEP - 10
         self.assertEqual(list(memint._room(10)), [])
@@ -464,6 +485,26 @@ class TheLibraries(Case):
         self.assertEqual(self.verdict(now=self.st, intact=False), "modified")
         self.assertEqual(self.verdict(now=self.st, owner=None, auth=False), "ok", "en un oyente es lo normal")
 
+    def test_a_large_one_is_read_in_pieces_over_several_sweeps(self):
+        raw = bytes(range(256)) * (3 << 12) + b"end"
+        path = os.path.join(self.p.root, "large.so")
+        with open(path, "wb") as f:
+            f.write(raw)
+        st, good = os.stat(path), ("md5", memint.hashlib.md5(raw, usedforsecurity=False).hexdigest())
+        o = mock.Mock(path=path, st=st, rng="0-1")
+        proc = mock.Mock(file=lambda *_a: lambda at, n: raw[at:at + n])
+        for want, said in (({good}, True), ({("md5", "0" * 32)}, False), (None, None)):
+            with self.subTest(want=want), mock.patch.object(memint, "HASH_PER_SWEEP", 1 << 20), \
+                    mock.patch.object(provenance, "expected_digests", lambda *_a, want=want: want), \
+                    mock.patch.object(provenance, "intact", side_effect=AssertionError):
+                memint._state["hashed"], held, steps = 0, 0, memint._as_packaged(proc, o, (path, "x"))
+                try:
+                    while True:
+                        if next(steps) is memint.HOLD:
+                            held, memint._state["hashed"] = held + 1, 0
+                except StopIteration as done:
+                    self.assertEqual((done.value, held), (said, 3 if want else 0))
+
     def test_after_an_update_without_restarting(self):
         from arx.modules import exeid
         other = os.stat(self.p.root)
@@ -541,6 +582,8 @@ class TheFindings(Case):
 
 
 class TheTurns(Case):
+    _real_listeners, _real_same = staticmethod(memint._listeners), staticmethod(memint._same)
+
     def setUp(self):
         super().setUp()
         self.exes = {10: "/usr/sbin/nginx", 11: "/usr/sbin/sshd", 12: "/usr/bin/bash", 13: "/usr/bin/sudo"}
@@ -612,6 +655,28 @@ class TheTurns(Case):
             self.assertEqual(self.sweep(memint.REVIEW_S + 40)[0], [11])
             self.assertEqual(self.sweep(memint.REVIEW_S + 41)[0], [13])
             self.assertEqual(self.sweep(memint.REVIEW_S + 42)[0], [10])
+
+    def test_one_that_fails_waits_its_time_even_if_it_grows(self):
+        self.sweep(0)
+        self.fails, self.size[11], self.maps[11] = {11: OSError(5, "x")}, 2, 2
+        self.assertEqual(self.sweep(5)[0], [11])
+        self.size[11] = 3
+        self.assertEqual(self.sweep(10)[0], [])
+        self.assertEqual(self.sweep(5 + memint.RETRY_S)[0], [11])
+
+    def test_the_last_list_of_listeners_is_kept_if_it_cannot_be_read(self):
+        from arx.modules import portwatch, recon
+        with mock.patch.object(recon, "_socket_inode_owners", lambda: {"7": [(10, "/x")]}):
+            for listening, pids in ((OSError(5, "x"), set()), ([("", 80, 7)], {10}), (OSError(5, "x"), {10}), ([], set())):
+                kw = {"side_effect": listening} if isinstance(listening, OSError) else {"return_value": listening}
+                with self.subTest(listening=listening), mock.patch.object(portwatch, "listening", **kw):
+                    self.assertEqual(self._real_listeners(), pids)
+
+    def test_it_is_the_same_process_only_with_the_same_program(self):
+        with mock.patch.object(memint.proctable, "_read_stat", lambda _p: ("S",) * 19 + ("7",)):
+            for exe, same in (("/usr/sbin/sshd", True), ("/usr/sbin/sshd (deleted)", True), ("/opt/x", False), (None, False)):
+                with self.subTest(exe=exe), mock.patch.object(memint.proctable, "_read_exe", lambda _p, exe=exe: exe):
+                    self.assertEqual(self._real_same(1, "7", "/usr/sbin/sshd"), same)
 
     def test_what_was_left_half_done_comes_back_sooner(self):
         self.half = {11}
