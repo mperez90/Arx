@@ -1889,6 +1889,8 @@ _ambiguous: dict = {}          # unidad → los candidatos, cuando hay más de u
 _unresolved: dict = {}         # unidad → cuándo se miró sin encontrar a nadie (para no recorrer /proc en cada pregunta)
 _doubt: dict = {}              # unidad → por qué hay duda: "many" (dos o más) o "early" (uno nacido antes del lanzamiento)
 _refused: dict = {}            # unidad → {pid: por qué no es Arx} de los que llevan su orden y no pasan la comprobación
+_mains_seen: dict = {}         # unidad → los últimos aceptados: [(pid, comienzo en ticks, arxprog.image)]
+MAINS_KEEP = 4
 _images: dict = {}             # unidad → lo que corría (arxprog.image) el proceso aceptado: si cambia, se comprueba otra vez
 MAIN_RECHECK_S = 10.0          # cada cuánto, con el MainPID ya aceptado, se mira si systemd dice otro
 UNRESOLVED_RECHECK_S = 1.5     # sin nadie (unidad parada, o rearrancando), cada cuánto se vuelve a buscar
@@ -2489,7 +2491,7 @@ def _kernel_dev(st_dev: int) -> int:
 def forget_identity() -> None:
     """Olvida lo que se sabe de quién es Arx (un gate que arranca de cero; las pruebas)."""
     for d in (_main_cache, _forged, _ambiguous, _unresolved, _doubt, _ident_known, _refused, _images, _unit_code_seen,
-              _launched, _unit_at):
+              _mains_seen, _launched, _unit_at):
         d.clear()
     _unit_silent[0] = float("-inf")
     _dns_known["gate"] = None
@@ -2738,6 +2740,30 @@ def known_main(unit: str) -> int | None:
         return next((p for (p, t), (u, _img) in _ident_known.items() if u == unit and (p, t) in known), None)
 
 
+def _finishing(unit: str, pid: int) -> bool:
+    """¿Es el proceso principal que ya se aceptó de esa unidad (el mismo: pid y comienzo), que está terminando? Ya no
+    tiene programa (su memoria se soltó), así que no se reconoce como Arx, y systemd lo nombra hasta que lo recoge."""
+    st = _stat(pid)
+    if st is None or not any((p, t) == (pid, st[1]) for p, t, _img in list(_mains_seen.get(unit, ()))):
+        return False
+    try:
+        os.readlink(f"/proc/{int(pid)}/exe")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _was_guard(rec: dict) -> bool:
+    """¿Lo que apuntó el núcleo (readerlog) es de un guardián que se aceptó, aunque ya no viva? El mismo proceso
+    (tgid y nacimiento) con el mismo programa (dónde empiezan sus argumentos, que cambia con cada exec)."""
+    born = int(rec.get("birth") or 0) * _clk_tck() // 10**9
+    return bool(rec.get("args")) and any(
+        (p, t) == (rec.get("pid"), born) and len(img or ()) > 6 and img[6] == str(rec["args"])
+        for p, t, img in list(_mains_seen.get("arx.service", ())))
+
+
 def _main_pid(unit: str, now: float | None = None) -> int | None:
     """El proceso principal de la unidad, comprobado (ver arriba); None si no hay ninguno o si hay más de uno."""
     now = time.monotonic() if now is None else now
@@ -2749,7 +2775,7 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
             if now - asked >= MAIN_RECHECK_S:
                 claimed = _systemd_main(unit)
                 _main_cache[unit] = (pid, start, now)
-                if claimed and claimed != pid:
+                if claimed and claimed != pid and not _finishing(unit, claimed):
                     _forged[unit] = claimed        # N1: systemd dice otro mientras el aceptado vive
                 else:
                     _forged.pop(unit, None)
@@ -2783,7 +2809,7 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
         _ambiguous.pop(unit, None)
         _doubt.pop(unit, None)
         _unresolved.pop(unit, None)
-        if claimed != pid:
+        if claimed != pid and not _finishing(unit, claimed):
             _forged[unit] = claimed                # systemd nombra otro: el de verdad sigue siendo este
         else:
             _forged.pop(unit, None)
@@ -2792,6 +2818,8 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
             return None
         _images[unit] = image if pid == claimed else arxprog.image(pid)
         _main_cache[unit] = (pid, st[1], now)
+        seen_as = (pid, st[1], _images[unit])
+        _mains_seen[unit] = [x for x in _mains_seen.get(unit, ()) if x != seen_as][1 - MAINS_KEEP:] + [seen_as]
         return pid
     _unresolved[unit] = now
     if cands:
@@ -2807,7 +2835,7 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
         if not carries and _stat(claimed) is not None and _age(claimed) >= NEWBORN_S:
             refused[claimed] = "command: " + " ".join((_exe_argv(claimed) or ("", ["?"]))[1][:8])[:200]
         refresh_soon()
-    if forged:
+    if forged and not _finishing(unit, claimed):
         _forged[unit] = claimed
     else:
         _forged.pop(unit, None)
@@ -9306,7 +9334,7 @@ class Keeper:
         """Los intentos de abrir lo guardado, cada uno con quien lo hizo según el núcleo (readerlog). Un proceso que hizo
         exec entre dos intentos son dos programas: un evento por cada uno. Lo que el núcleo no apuntó va sin decir de
         quién es, aunque el proceso siga ahí."""
-        from arx.modules import readerlog, secretreads
+        from arx.modules import bpflsm, readerlog, secretreads
         now, wall = time.monotonic(), time.time()
         try:
             got = self.rl.take() if getattr(self, "rl", None) is not None else {}
@@ -9326,6 +9354,11 @@ class Keeper:
                     continue
                 part = min(n, r["n"])
                 n, r["n"] = n - part, r["n"] - part
+                if a["sig"] == bpflsm.SECRET_MARK and _was_guard(r):
+                    # el guardián de antes de un reinicio: el vigía de ransomware (fanotify) recibe un descriptor de
+                    # cada fichero que el gate reescribe, y el núcleo se lo niega; como el de ahora (poll), sin aviso
+                    self.left_guard_tries = int(getattr(self, "left_guard_tries", 0) or 0) + part
+                    continue
                 if k not in known:
                     known[k] = (now, secretreads.look(r, getattr(self.rl, "scripts", None)))
                 out.append({**base, "comm": r["comm"], "exe": None, **known[k][1], "n": part, "target": r["ino"],
@@ -10834,6 +10867,7 @@ class Keeper:
                      # gatesign: el conjunto de este arranque sin sitio para una llave que firma (hasta reiniciar)
                      "keys_full": getattr(getattr(self, "signer", None), "full", None),
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
+                     "left_guard_tries": int(getattr(self, "left_guard_tries", 0) or 0),
                      # el proxy de la configuración que avala este gate (keep_units reconoce así el drop-in de Arx)
                      "proxy": (proxies := self.vouched_proxies())[0], "proxies": proxies,
                      # M1: los servidores de salida del sistema que Arx nunca corta, y la siembra única
