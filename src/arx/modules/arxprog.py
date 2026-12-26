@@ -13,7 +13,7 @@ núcleo de cada uno y no con sus nombres:
   · lo que ve: el intérprete, el programa y la biblioteca de Python salen de los mismos ficheros que ve quien pregunta.
 
 Cada función da None si vale o, si no, por qué (corto, para el aviso). GONE: el proceso ya no está. PENDING: aún no se
-sabe (el paquete se comprueba en otro hilo). REPLACED: su intérprete se sustituyó después de arrancar (replaced_why dice
+sabe (el paquete se comprueba en otro hilo). REPLACED, REMOVED: su intérprete se sustituyó o se quitó después de arrancar (replaced_why dice
 si fue su paquete).
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ import time
 from arx.modules import vitals
 from arx.textio import textlines, textread
 
-GONE, PENDING, REPLACED = "gone", "pending", "replaced"
+GONE, PENDING, REPLACED, REMOVED = "gone", "pending", "replaced", "removed"
 PROC = "/proc"
 PACKAGED = "/usr/lib/arx/arx.pyz"
 # las opciones del intérprete con las que puede ir Arx: solo quitan caminos de carga, y ninguna lleva valor
@@ -164,8 +164,9 @@ def interpreter_why(pid: int, defer: bool = False, strict: bool = False) -> str 
     if not os.path.basename(path).startswith("python"):
         return f"interpreter: {path}"
     if link != path:
-        return REPLACED if procid._replaced_ok(f"{PROC}/{pid}/exe", path, procid.started_at(pid)) else \
-            f"interpreter: {path} was removed"
+        exe = f"{PROC}/{pid}/exe"
+        return REPLACED if procid._replaced_ok(exe, path, procid.started_at(pid)) else \
+            REMOVED if procid._removed_ok(exe, path) else f"interpreter: {path} was removed"
     now = procid.system_file(path)
     if now is None or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
         return f"interpreter: {path} is not the system's"
@@ -174,7 +175,8 @@ def interpreter_why(pid: int, defer: bool = False, strict: bool = False) -> str 
 
 def replaced_why(pid: int, defer: bool = False) -> str | None:
     """De un proceso cuyo intérprete se sustituyó en marcha (REPLACED): None si lo sustituyó su paquete y el de ahora es el
-    del paquete; si no, por qué no. En un sistema sin base de paquetes que Arx lea no hay a quién preguntar: None."""
+    del paquete; si no, por qué no. O se quitó (REMOVED): None si se quitó su paquete (una subida de la distribución deja
+    otro Python y retira el de antes). En un sistema sin base de paquetes que Arx lea no hay a quién preguntar: None."""
     from arx.modules import exeid, pkgdb, procid
     link = procid.running_exe(pid)
     if link is None:
@@ -185,9 +187,11 @@ def replaced_why(pid: int, defer: bool = False) -> str | None:
     by = exeid.replaced(f"{PROC}/{pid}/exe", path, procid.started_at(pid), ask=not defer)
     if by is None:
         return PENDING
-    if by not in (exeid.UPDATED, exeid.COPY):
-        return f"interpreter: {path} was replaced, and not by its package"
+    if by == exeid.REMOVED:
+        return None
     now = procid.system_file(path)
+    if by not in (exeid.UPDATED, exeid.COPY):
+        return f"interpreter: {path} was {'removed' if now is None else 'replaced'}, and not by its package"
     return f"interpreter: {path} was removed" if now is None else _package_verdict(path, now, False, defer)
 
 

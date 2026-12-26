@@ -27,6 +27,7 @@ import os
 import re
 import secrets
 import stat
+import threading
 import time
 
 from arx import __version__, config, obstime, runcmd
@@ -269,6 +270,7 @@ def governed() -> bool:
 
 _traces: dict = {}      # del registro sellado: hasta dónde se leyó y si ya salió un evento de cuentas (quien pregunta cada
 #                         segundo solo lee lo añadido, y lo que ya dijo que sí no se vuelve a leer)
+_traces_lock = threading.Lock()
 
 
 def _sealed_traces() -> bool:
@@ -280,15 +282,17 @@ def _sealed_traces() -> bool:
     if uninstall._unfinished_by() is not None:
         return False
     path = response._incidents_path()
-    if _traces.get("path") != str(path):
-        _traces.clear()
-        _traces.update(path=str(path), upto={}, yes=False)
-    if not _traces["yes"]:
-        try:
-            _traces["yes"] = bool(logchain.records(path, accounts.LOG_ACCOUNT_KINDS, upto=_traces["upto"]))
-        except Exception as e:  # noqa: BLE001 - ver arriba
-            vitals.swallowed("upgrade_permit._sealed_traces", e)
-    return _traces["yes"] or any(t in accounts.ACCOUNT_TRACES for t in accounts.governed_traces(scope="state"))
+    with _traces_lock:
+        if _traces.get("path") != str(path):
+            _traces.clear()
+            _traces.update(path=str(path), upto={}, yes=False)
+        if not _traces["yes"]:
+            try:
+                _traces["yes"] = bool(logchain.records(path, accounts.LOG_ACCOUNT_KINDS, upto=_traces["upto"]))
+            except Exception as e:  # noqa: BLE001 - ver arriba
+                vitals.swallowed("upgrade_permit._sealed_traces", e)
+        yes = _traces["yes"]
+    return yes or any(t in accounts.ACCOUNT_TRACES for t in accounts.governed_traces(scope="state"))
 
 
 def permitted(what: str, to: str | None = None, now: float | None = None, ask=None) -> dict | None:

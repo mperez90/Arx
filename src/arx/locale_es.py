@@ -13275,6 +13275,10 @@ ES = {
         "{unit} (proceso {pid}) sigue con el Python de antes de actualizarse su paquete: Arx lo renueva solo",
     "until then Arx's gate gives that process nothing. Nothing to do: it takes a moment if the guard is watching DNS, and 16 minutes at most":
         "hasta entonces el gate de Arx no le da nada a ese proceso. No hay que hacer nada: es un momento si el guardián mira el DNS, y 16 minutos como mucho",
+    "Arx's gate has not been able to check process {pid} of {unit} for {n} minutes: the package manager does not say whose its Python is":
+        "el gate de Arx lleva {n} minutos sin poder comprobar el proceso {pid} de {unit}: el gestor de paquetes no dice de quién es su Python",
+    "until it answers, the gate gives that process nothing. It is usually an update that stopped halfway: look at whether dpkg, apt, dnf or rpm is still running, and finish it":
+        "hasta que conteste, el gate no le da nada a ese proceso. Suele ser una actualización que se quedó a medias: mira si dpkg, apt, dnf o rpm sigue en marcha, y acábala",
     "Arx's gate does not take process {pid} as {unit}: {why}":
         "el gate de Arx no toma el proceso {pid} como {unit}: {why}",
     "a process of Arx runs Arx's own program with the system's Python and nothing else, started by a unit whose settings do not change what it runs. If you changed the unit, keep only limits, priorities, order, restarts, isolation or a proxy; if it was not you, look at:  systemctl cat {unit}":

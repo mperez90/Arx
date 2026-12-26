@@ -120,6 +120,17 @@ class TheProgramItRuns(_Base):
             known.return_value = True
             self.assertIsNone(selfprotect._refusal(600, "arx-gate.service"))
 
+    def test_python_removed_while_it_ran(self):
+        """Subir la distribución deja otro Python y retira el de antes: igual que uno actualizado."""
+        self.f.why[600] = arxprog.REMOVED
+        with mock.patch.object(selfprotect, "_kernel_sets", return_value=True), \
+                mock.patch.object(selfprotect, "_registered", return_value=True) as known:
+            self.assertIsNone(selfprotect._refusal(600, "arx-gate.service"))
+            known.return_value = False
+            self.assertEqual(selfprotect._refusal(600, "arx-gate.service"), selfprotect.REPLACED_LATE)
+            self.f.replaced[600] = "interpreter: /usr/bin/python3.12 was removed, and not by its package"
+            self.assertEqual(selfprotect._refusal(600, "arx-gate.service"), self.f.replaced[600])
+
     def test_the_main_process_that_now_runs_something_else(self):
         """El mismo proceso, otro programa: lo que se recordaba de él ya no vale."""
         self.assertEqual(selfprotect._main_pid("arx-gate.service"), 600)
@@ -175,6 +186,20 @@ class APythonFromBeforeItsUpdate(_Base):
         self.assertEqual(self.look()[0], [])
         self.f.procs[700] = (1, 6001, *self.f.procs[700][2:])     # el aviso sale cuando ese proceso ya no está
         self.assertEqual(selfprotect.findings(events), [])
+
+    def test_a_manager_that_never_says_is_said_once(self):
+        self.assertEqual(self.look(arxprog.PENDING)[0], [])
+        self.now[0] += selfprotect.UNSURE_SAY_S - 1
+        self.assertEqual(self.look(arxprog.PENDING)[0], [])
+        self.now[0] += 1
+        actions, events = self.look(arxprog.PENDING)
+        self.assertEqual(actions, ["self_identity_unsure"])
+        got = selfprotect.findings(events)
+        self.assertEqual([(f["sev"], f["kind"]) for f in got], [("med", "self_tamper")])
+        self.assertIn("30", got[0]["detail"])
+        self.assertEqual(self.look(arxprog.PENDING)[0], [])
+        self.look()                                               # contestó: la espera empieza de nuevo si vuelve a callar
+        self.assertEqual(self.k._unsure, {})
 
     def test_not_what_its_package_did_not_do_nor_another_unit_nor_another_process(self):
         self.assertEqual(self.look("interpreter: /usr/bin/python3.12 was replaced, and not by its package")[0],

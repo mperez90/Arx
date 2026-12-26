@@ -167,7 +167,7 @@ def runs_arx(pid: int) -> str | None:
     why = arxprog.why_not(pid, strict=True)
     if why == arxprog.PENDING:
         return "no proof: the package of its interpreter is not verified yet"
-    if why == arxprog.REPLACED:
+    if why in (arxprog.REPLACED, arxprog.REMOVED):
         return "no proof: its interpreter was replaced after it started"
     return why
 

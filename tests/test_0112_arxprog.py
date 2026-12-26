@@ -174,6 +174,18 @@ class Interpreter(unittest.TestCase):
         self.replaced = True
         self.assertEqual(arxprog.interpreter_why(501), arxprog.REPLACED)
 
+    def test_removed_while_running(self):
+        """Ya no está en su ruta: lo dice el gestor, que apuntó cuándo se quitó su paquete."""
+        from arx.modules import exeid
+        self.link[501] = self.SYS + " (deleted)"
+        del self.file[self.SYS]
+        with mock.patch.object(procid, "_removed_ok", lambda link, path: True):
+            self.assertEqual(arxprog.interpreter_why(501), arxprog.REMOVED)
+        for got, want in ((exeid.REMOVED, None), (None, arxprog.PENDING),
+                          (exeid.OTHER, f"interpreter: {self.SYS} was removed, and not by its package")):
+            with mock.patch.object(exeid, "replaced", lambda *a, got=got, **k: got):
+                self.assertEqual(arxprog.replaced_why(501), want, got)
+
     def test_who_replaced_it(self):
         from arx.modules import exeid
         self.link[501], self.asks = self.SYS + " (deleted)", []

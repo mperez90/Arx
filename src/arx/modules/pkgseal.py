@@ -1125,7 +1125,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                 todo.append(key)
         elif rec.get("ver") == s["version"]:
             if _reinstalled(s, rec):
-                pkgs[key] = _another_build(s, rec, md5d, cfd, now)
+                pkgs[key] = _another_build(s, rec, md5d, cfd, now, _bad_item(key, rec) in accepted)
             else:
                 # el manifiesto cambió sin cambiar la versión: solo vale si es el del .deb firmado
                 rec = dict(rec)
@@ -1133,7 +1133,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                 pkgs[key] = rec
             todo.insert(0, key)
         else:
-            pkgs[key] = _another_build(s, rec, md5d, cfd, now)
+            pkgs[key] = _another_build(s, rec, md5d, cfd, now, _bad_item(key, rec) in accepted)
             todo.insert(0, key)
     for gone in [k for k in pkgs if k not in inst]:
         del pkgs[gone]
@@ -1358,11 +1358,17 @@ def update(record=None, now: float | None = None, download: bool = True, status_
             "untrusted_keys": len(untrusted), "left": left}
 
 
-def _another_build(s: dict, rec: dict, md5: str | None, cf: str | None, now: float) -> dict:
-    """El registro de un paquete que el gestor acaba de instalar encima del que había en `rec`: por verificar."""
-    return {"ver": s["version"], "md5": md5, "cf": cf, "lvl": "pending", "at": int(now),
-            "prev": rec.get("ver"), "prev_lvl": rec.get("lvl"), "txn": True,
-            **({"prev_files": rec["files"]} if rec.get("files") else {})}
+def _another_build(s: dict, rec: dict, md5: str | None, cf: str | None, now: float, accepted: bool = False) -> dict:
+    """El registro de un paquete que el gestor acaba de instalar encima del que había en `rec`: por verificar.
+
+    `prev` es lo último que se supo comprobar. Si lo que había seguía por verificar, o es una versión sin firma que ya se
+    avisó y nadie aceptó (`accepted`), lo anterior es lo que `rec` tenía por anterior: dos cambios seguidos son uno."""
+    unsettled = rec.get("lvl") == "pending" or not accepted and (rec.get("bad") or {}).get("kind") == "unsigned"
+    if unsettled and rec.get("prev_lvl"):
+        before = {k: rec[k] for k in ("prev", "prev_lvl", "prev_files") if k in rec}
+    else:
+        before = {"prev": rec.get("ver"), "prev_lvl": rec.get("lvl"), **({"prev_files": rec["files"]} if rec.get("files") else {})}
+    return {"ver": s["version"], "md5": md5, "cf": cf, "lvl": "pending", "at": int(now), "txn": True, **before}
 
 
 def _reinstalled(s: dict, rec: dict) -> bool:

@@ -255,21 +255,26 @@ def _replaced_ok(link: str, path: str, started: float | None, in_sysdir: bool = 
     lo que corre (el inodo borrado, por `link`: /proc/<pid>/exe o /proc/<pid>/map_files/…) es de root y nadie más lo
     escribe, está en el mismo sistema de ficheros que el directorio de hoy de esa ruta (no un contenedor), la ruta existe
     hoy como fichero de fiar con el mismo nombre y el proceso arrancó antes que ese fichero nuevo."""
+    new = system_file(path) if in_sysdir else trusted_file(path)
+    return new is not None and _ours_then(link, path) and started is not None and started < new.st_ctime
+
+
+def _removed_ok(link: str, path: str) -> bool:
+    """Lo mismo, cuando en esa ruta ya no hay nada: su paquete se quitó con el proceso en marcha (lo dice exeid.replaced)."""
+    from arx.modules import fusefence
+    return _ours_then(link, path) and fusefence.safe_stat(path) is None and fusefence.last_why() == "missing"
+
+
+def _ours_then(link: str, path: str) -> bool:
+    """¿Es de root, sin que nadie más lo escriba, y del sistema de ficheros del directorio de esa ruta, lo que corre?"""
     from arx.modules import fusefence
     old = fusefence.safe_stat(link)
-    if old is None:
-        return False
-    if not stat.S_ISREG(old.st_mode) or old.st_uid not in TRUSTED_UIDS or old.st_mode & 0o022:
-        return False
-    new = system_file(path) if in_sysdir else trusted_file(path)
-    if new is None:
+    if old is None or not stat.S_ISREG(old.st_mode) or old.st_uid not in TRUSTED_UIDS or old.st_mode & 0o022:
         return False
     try:
-        if os.stat(os.path.dirname(path)).st_dev != old.st_dev:
-            return False
+        return os.stat(os.path.dirname(path)).st_dev == old.st_dev
     except OSError:
         return False
-    return started is not None and started < new.st_ctime
 
 
 def _user_place(path: str) -> bool:

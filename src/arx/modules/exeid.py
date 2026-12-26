@@ -30,6 +30,7 @@ from arx.modules import statsig
 
 SAME, COPY, UPDATED, IMAGE, OTHER = "same", "copy", "updated", "image", "other"
 FOREIGN = "foreign"           # solo en `replaced`: esa ruta no es de ningún paquete
+REMOVED = "removed"           # solo en `replaced`: en esa ruta ya no hay nada, y su paquete se quitó después
 KEEP = 256
 AGAIN_S = 600.0               # un «no» de `replaced` se vuelve a preguntar: el gestor puede apuntarlo más tarde
 _sums: collections.OrderedDict = collections.OrderedDict()
@@ -151,7 +152,7 @@ def _by_manager(path: str, started: float) -> str | None:
         pkg = provenance.package_of(path)
         if not pkg:
             return FOREIGN
-        changed = changed_since(pkg, started)
+        changed = changed_since(pkg, started) or _written_then(pkg, path, started)
     except provenance.NoAnswer:
         return None
     if not changed and pkgtx.open_now():
@@ -159,22 +160,40 @@ def _by_manager(path: str, started: float) -> str | None:
     return UPDATED if changed else OTHER
 
 
+def _written_then(pkg: str, path: str, started: float) -> bool:
+    """rpm fecha la instalación al empezar con el paquete, antes de escribir sus ficheros. Un proceso que nació entre las dos
+    cosas también corre el de antes: vale el fichero que se escribió dentro de esa misma instalación, y después de nacer él."""
+    from arx.modules import fusefence, pkgdb, pkgtx
+    if pkgdb.backend() != "rpm":
+        return False
+    when, now = pkgdb.installed_at(pkg), fusefence.safe_stat(path)
+    return when is not None and now is not None and when <= started < now.st_ctime <= when + pkgtx.TX_LEAD_S
+
+
+def _by_removal(path: str, started: float) -> str | None:
+    """En esa ruta ya no hay nada: ¿se quitó después de ese instante el paquete que la traía? None: hay algo a medias."""
+    from arx.modules import pkgtx
+    if pkgtx.removed_since(os.path.basename(path), started):
+        return REMOVED
+    return None if pkgtx.open_now() else OTHER
+
+
 def replaced(link: str, path: str, started: float | None, ask: bool = True) -> str | None:
     """Lo que hay abierto por ese enlace de /proc se borró y en su ruta hay otro (procid._replaced_ok): ¿fue su paquete?
     UPDATED: cambió después de que el proceso empezara; COPY: no cambió de versión y lo de ahora es igual (una
     reinstalación); FOREIGN: no es de ningún paquete; OTHER: el paquete no cambió y lo de ahora es distinto; None: no se sabe
-    (sin base de paquetes, sin respuesta, una transacción a medias).
+    (sin base de paquetes, sin respuesta, una transacción a medias). Si en su ruta no hay nada: REMOVED, OTHER o None.
 
     Se guarda por fichero. Con `ask` a False no se pregunta a nadie: lo guardado o None, y queda para ask_pending."""
     from arx.modules import fusefence
     runs, found = fusefence.safe_stat(link), fusefence.safe_stat(path)
-    if runs is None or found is None or started is None:
+    if found is None and fusefence.last_why() != "missing" or runs is None or started is None:
         return None
-    key = (runs.st_dev, runs.st_ino, int(started), path, statsig.sig(found))
+    key = (runs.st_dev, runs.st_ino, int(started), path, statsig.sig(found) if found else None)
     now = time.monotonic()
     with _lock:
         got, at = _replaced.get(key, (None, float("-inf")))
-        if got in (UPDATED, COPY) or now - at < AGAIN_S:
+        if got in (UPDATED, COPY, REMOVED) or now - at < AGAIN_S:
             return got
         if not ask:
             _unasked[key] = (link, path, started)
@@ -191,10 +210,12 @@ def replaced(link: str, path: str, started: float | None, ask: bool = True) -> s
     return got
 
 
-def _ask_replaced(link: str, runs: os.stat_result, path: str, found: os.stat_result, started: float) -> str | None:
+def _ask_replaced(link: str, runs: os.stat_result, path: str, found: os.stat_result | None, started: float) -> str | None:
     from arx.modules import pkgdb
     if pkgdb.backend() == "none":
         return None
+    if found is None:
+        return _by_removal(path, started)
     got = _by_manager(path, started)
     if got != OTHER:
         return got

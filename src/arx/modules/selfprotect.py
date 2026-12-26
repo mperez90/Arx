@@ -2325,13 +2325,14 @@ REPLACED_LATE = "interpreter: it was replaced after the process started"
 # dnsearly.NEW_CODE_MAX_S. Las otras dos no lo hacen: su sustituido está en un conjunto fijado (_registered)
 RENEW_S = {"arx-dnsearly.service": 960.0}
 RENEW_KILL_S = 60.0            # y lo que tarda systemd en relevar al que termina el gate
+UNSURE_SAY_S = 1800.0          # sin que el gestor de paquetes conteste de quién es su Python, desde cuándo se dice
 
 
 def _refusal(pid: int, unit: str) -> str | None:
     """Por qué ese proceso, que lleva la orden de la unidad, no es Arx; None si lo es. arxprog.PENDING: aún no se sabe."""
     known = None
     why = arxprog.why_not(pid, defer=_unit_cache["on"])
-    if why == arxprog.REPLACED:                # Python se actualizó con él en marcha: vale el que ya estaba comprobado
+    if why in (arxprog.REPLACED, arxprog.REMOVED):     # Python se actualizó con él en marcha: vale el que ya estaba comprobado
         known = _registered(pid, unit)
         if not known:
             by = arxprog.replaced_why(pid, defer=_unit_cache["on"])
@@ -3158,7 +3159,7 @@ def maybe_arx(pid) -> bool:
                 return False
             defer = _unit_cache["on"]
             why = arxprog.why_not(pid, defer=defer)
-            if named and why == arxprog.REPLACED:
+            if named and why in (arxprog.REPLACED, arxprog.REMOVED):
                 why = arxprog.replaced_why(pid, defer=defer)
             return why in (None, arxprog.PENDING)
     return False
@@ -6928,6 +6929,16 @@ class Keeper:
                     self.events.append({"at": time.time(), "action": "self_identity_ambiguous", "unit": unit,
                                         "pids": list(cands)[:8], "what": what, "early": _doubt.get(unit) == "early"})
         # lo que lleva la orden de una unidad de Arx y no pasa la comprobación, o el proceso principal que no la lleva
+        waits = {(unit, pid) for unit, items in list(_refused.items()) for pid, why in list(items.items())
+                 if why == arxprog.PENDING and _systemd_main(unit) == pid}
+        unsure = self.__dict__.setdefault("_unsure", {})       # {(unidad, pid): desde cuándo no se sabe}
+        for old in unsure.keys() - waits:
+            del unsure[old]
+        for unit, pid in waits:
+            since, key = unsure.setdefault((unit, pid), time.monotonic()), ("unsure", unit, pid)
+            if time.monotonic() - since >= UNSURE_SAY_S and key not in told:
+                told.add(key)
+                self._event("self_identity_unsure", unit=unit, pid=pid, minutes=int(UNSURE_SAY_S // 60))
         for unit, items in list(_refused.items()):
             for pid, why in list(items.items()):
                 key = ("refused", unit, pid, why)
@@ -17553,6 +17564,15 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("until then Arx's gate gives that process nothing. Nothing to do: it takes a moment if the "
                                   "guard is watching DNS, and 16 minutes at most"),
                         "fp_key": f"self_tamper|renewed|{e.get('unit')}|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_identity_unsure":
+            out.append({"sev": "med", "kind": "self_tamper",
+                        "detail": tr("Arx's gate has not been able to check process {pid} of {unit} for {n} minutes: the package "
+                                     "manager does not say whose its Python is", pid=e.get("pid"), unit=e.get("unit") or "?",
+                                     n=e.get("minutes") or 0),
+                        "why": tr("until it answers, the gate gives that process nothing. It is usually an update that stopped "
+                                  "halfway: look at whether dpkg, apt, dnf or rpm is still running, and finish it"),
+                        "target": {"pid": e.get("pid")},
+                        "fp_key": f"self_tamper|unsure|{e.get('unit')}|{e.get('pid')}"})
         elif a == "self_identity_refused" and e.get("why") == REPLACED_LATE and _ended(e):
             continue                         # se renovó entre apuntarlo y contarlo: el que corre ahora se comprueba aparte
         elif a == "self_identity_refused":
