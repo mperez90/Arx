@@ -151,8 +151,8 @@ def note(who: str, label: str, ip: str, nbytes: int) -> None:
 
 
 def read_kernel() -> bool:
-    from arx.modules import beacon, egress, nftnl, sensorcap
-    found, got = [], False
+    from arx.modules import beacon, collect, egress, nftnl, sensorcap
+    found, sizes, got = [], [], False
     for name in SETS:
         elems = nftnl.set_elements(name)
         if not isinstance(elems, list):
@@ -162,8 +162,10 @@ def read_kernel() -> bool:
         sensorcap.note_size("volume", len(elems), sensorcap.CAPS["volume"].size,
                             lambda keys=keys: beacon._heaviest([(("out", egress.owner_uid(k[0])), n) for k, n in keys if k]))
         found += keys
+        sizes += [(k, *(e.get("counter") or (0, 0))[:2]) for (k, _n), e in zip(keys, elems, strict=True)]
     if got:
         ingest(found)
+        collect.counted("host", sizes)   # 0.1.3: lo que manda quien antes juntó datos
     return got
 
 
@@ -194,14 +196,14 @@ def sync_boxes(nft) -> list[str] | None:
 
 def read_boxes(nft) -> None:
     """Lo que mandaron los contenedores desde la lectura anterior, cada uno a su cuenta. `nft`: quien carga un texto."""
-    from arx.modules import boxnet, nftnl, sensorcap
+    from arx.modules import boxnet, collect, nftnl, sensorcap
     names = sync_boxes(nft)
     if names is None:
         return                        # las reglas no están
     if not names and not _state["boxes"]:
         _state["boxes"] = {}          # sin contenedores: lo primero que se vea será todo de ahora
         return
-    found = []
+    found, sizes = [], []
     for name in SETS_BOX:
         elems = nftnl.set_elements(name)
         if not isinstance(elems, list):
@@ -209,10 +211,13 @@ def read_boxes(nft) -> None:
         keys = [(decode_box(name, e["key"]), (e.get("counter") or (0, 0))[0]) for e in elems]
         sensorcap.note_size("volumef", len(elems), sensorcap.CAPS["volumef"].size, lambda keys=keys: _heaviest(keys))
         found += keys
+        sizes += [(k, *(e.get("counter") or (0, 0))[:2]) for (k, _n), e in zip(keys, elems, strict=True) if k]
     _state["boxes"], more = _more(_state["boxes"], found)
     for (iif, mac, dst), n in more:
         if who := boxnet.who(iif, mac):
             note(*who, dst, n)
+    whose = {k[:2]: (boxnet.who(*k[:2]) or (None,))[0] for k in {k[:2]: k for k, _b, _n in sizes}.values()} if collect.busy() else {}
+    collect.counted("box", [((whose[k[:2]], None, k[2]), b, n) for k, b, n in sizes if whose.get(k[:2])] if whose else [])
 
 
 def _heaviest(keys: list) -> str | None:

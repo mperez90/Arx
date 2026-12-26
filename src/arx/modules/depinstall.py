@@ -309,9 +309,9 @@ def live() -> bool:
     return any(_active(t, now) for t in list(_trees.values()))
 
 
-def observe_exec(pid: int, now: float | None = None) -> None:
+def observe_exec(pid: int, now: float | None = None, comm: str | None = None) -> None:
     """Del lector de netlink, en cada exec (el aviso de quién nació de quién ya se apuntó en `born`)."""
-    comm = _comm(pid)
+    comm = _comm(pid) if comm is None else comm
     if not comm:
         return
     rec = born.tag_of(pid) if _trees else None
@@ -723,6 +723,7 @@ _done: collections.deque = collections.deque(maxlen=TREES_MAX)
 
 
 def _work(pipe: tuple[int, int]) -> None:
+    from arx.modules import vitals
     groups = None
     try:
         groups = _Groups()
@@ -733,31 +734,35 @@ def _work(pipe: tuple[int, int]) -> None:
                 poll.register(fd, select.POLLIN)
         checked = 0.0
         while True:
-            if _worker["remark"]:
-                _worker["remark"] = False
-                groups.mark()
-            for fd, _ev in poll.poll(int(SETTLE_S * 1000) if _pending else IDLE_MS):
-                try:
-                    if fd == pipe[0]:
-                        os.read(fd, 4096)
-                    elif fd == groups.files:
-                        groups.read_files()
-                    else:
-                        groups.read_dirs()
-                except BlockingIOError:
-                    continue
-            _settle()
-            _drain_conns()
-            now = time.time()
-            if now - checked >= 20 or now < checked:
-                checked = now
-                expire(now)
-                with _lock:
-                    if not live() and not _worker["remark"] and not _pending:
-                        _worker.update(thread=None, pipe=None)
-                        return
+            try:
+                if _worker["remark"]:
+                    _worker["remark"] = False
+                    groups.mark()
+                for fd, _ev in poll.poll(int(SETTLE_S * 1000) if _pending else IDLE_MS):
+                    try:
+                        if fd == pipe[0]:
+                            os.read(fd, 4096)
+                        elif fd == groups.files:
+                            groups.read_files()
+                        else:
+                            groups.read_dirs()
+                    except BlockingIOError:
+                        continue
+                _settle()
+                _drain_conns()
+                now = time.time()
+                if now - checked >= 20 or now < checked:
+                    checked = now
+                    expire(now)
+                    with _lock:
+                        if not live() and not _worker["remark"] and not _pending:
+                            _worker.update(thread=None, pipe=None)
+                            return
+            except Exception as err:  # noqa: BLE001 - se cuenta, y la instalación que está en marcha se sigue mirando
+                vitals.swallowed("depinstall._work", err)
+                _state["errors"] += 1
+                time.sleep(1)
     except Exception as err:  # noqa: BLE001 - lo que falle aquí se cuenta y se vuelve a intentar con la instalación siguiente
-        from arx.modules import vitals
         vitals.swallowed("depinstall._work", err)
         _state["errors"] += 1
         with _lock:

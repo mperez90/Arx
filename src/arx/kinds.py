@@ -338,6 +338,11 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                                "if it is yours, accept it")),
     "dep_install_dest": (0, N_("log and alert"), True,
                          N_("check that the package downloads something from there (its documentation says it)")),
+    # 0.1.3: quién junta datos y a dónde los manda
+    "data_out": (0, N_("log and alert"), True,
+                 N_("if it is a new backup or a move of yours, accept the destination; if not, contain that account, block the "
+                    "destination, and take what was packed as known by others: change the passwords and keys in it")),
+    "data_gathered": (0, N_("log"), True, N_("nothing to do if it is your backup or your export")),
     # 0.1.3: la red de al lado
     "gateway_changed": (0, N_("log and alert"), True,
                         N_("if somebody replaced the router, nothing to do; if not, find the machine with that address on the switch")),
@@ -489,7 +494,7 @@ _TAGS = {
     }),
     # 0.1.3: what a program does on the network: the report says whose it is (report._net_owner)
     "network": frozenset({
-        "beacon", "box_address", "c2_command", "dep_install_dest", "dhcp_changed", "dhcp_rogue", "dns_over_https", "dns_tunnel", "egress_lasting", "egress_profile",
+        "beacon", "box_address", "c2_command", "data_out", "dep_install_dest", "dhcp_changed", "dhcp_rogue", "dns_over_https", "dns_tunnel", "egress_lasting", "egress_profile",
         "egress_volume", "exfiltration", "gateway_changed", "gateway_contested", "iface_promiscuous", "imds_access", "net_tunnel", "outbound_sweep", "raw_socket", "ssh_lateral"
     }),
 }

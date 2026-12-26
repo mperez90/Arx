@@ -376,7 +376,7 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         return EXEC, sev
     if kind == "cryptominer":
         return (IMPACT, sev) if not t.get("heuristic") else None
-    if kind in ("ransomware", "exfiltration"):
+    if kind in ("ransomware", "exfiltration", "data_out"):
         return IMPACT, sev
     if kind == "local_auth_failure":
         # una cuenta fuera de sudoers que intenta hacerse root es escalada, no un despiste; contraseñas mal escritas, leve
@@ -482,7 +482,7 @@ def tactic_of(sig: dict) -> str:
         return TA_STEALTH
     if kind == "outbound_sweep":
         return TA_DISCOVERY
-    if kind in ("exfiltration",):
+    if kind in ("exfiltration", "data_out"):
         return TA_EXFIL
     if kind == "fileless_exec":
         return TA_STEALTH
@@ -644,7 +644,7 @@ def graph(user: str, actor: dict) -> dict:
             rel = "tried to read" if fi.get("kind") == "sensitive_denied" else "changed"
             edges.append((prev or acc, node(f"file:{path}", "file", str(path), "kernel" if fi.get("kind") != "integrity"
                                            else "hash", tactics=[tac]), rel))
-        if t.get("ip") and fi.get("kind") in ("reverse_shell", "exfiltration", "attack_tool", "beacon", "imds_access"):
+        if t.get("ip") and fi.get("kind") in ("reverse_shell", "exfiltration", "data_out", "attack_tool", "beacon", "imds_access"):
             dest = f"{t.get('ip')}:{t.get('port')}" if t.get("port") else str(t.get("ip"))
             edges.append((prev or acc, node(f"conn:{dest}", "connection", dest, "kernel", tactics=[tac]), "connected to"))
     return {"nodes": list(nodes.values()), "edges": [{"from": a, "to": b, "rel": r} for a, b, r in edges]}

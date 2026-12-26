@@ -1,0 +1,285 @@
+"""Arx 0.1.3 · collect: qué se entiende de las órdenes que juntan datos, qué se cuenta de lo que sale y qué copias son normales.
+Corre con:  python3 scripts/run_tests.py
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
+from arx.modules import baseline, collect, egressbook, netcover, ransomware, selfprotect, volume  # noqa: E402
+
+SEALED = {"meta": {"sealed": True}}
+CRON = "/system.slice/cron.service"
+SESSION = "/user.slice/user-1000.slice/session-3.scope"
+MB = 1 << 20
+NEW, OLD = "203.0.113.9", "198.51.100.7"
+
+
+class Host(unittest.TestCase):
+    """Un /proc y un /sys/fs/cgroup de mentira, con una carpeta de datos y otra que no lo es."""
+
+    def setUp(self):
+        self.top = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.top)
+        self.proc, self.cg = self.top + "/proc", self.top + "/cg"
+        self.data, self.tmp, self.code = self.top + "/data", self.top + "/tmp", self.top + "/code"
+        for d in (self.proc, self.cg, self.data, self.tmp, self.code):
+            os.makedirs(d)
+        self.book = {"days": {}, "uses": {}}
+        self.known, self.sets, self.t = set(), {collect.SET: []}, time.time()
+        self.paths = {}
+        for p in (mock.patch.object(collect, "PROC", self.proc), mock.patch.object(selfprotect, "CGROUP_ROOT", self.cg),
+                  mock.patch.object(selfprotect, "_cg_stat", os.stat),
+                  mock.patch.object(collect, "_data_places", lambda: (self.data,)), mock.patch.object(collect, "TEMP", (self.tmp,)),
+                  mock.patch.object(collect, "_dest", lambda ip: ip), mock.patch.object(netcover, "image_of", lambda c: None),
+                  mock.patch.object(netcover, "cgroup_path", self.paths.get),
+                  mock.patch.object(egressbook, "part", self.book.__getitem__),
+                  mock.patch.object(baseline, "adopt_items"),
+                  mock.patch.object(baseline, "update_items", self.learn)):
+            p.start()
+            self.addCleanup(p.stop)
+        collect.reset()
+        self.addCleanup(collect.reset)
+        self.sent = {}
+        self.count()
+
+    def learn(self, key, add=(), remove=()):
+        self.assertEqual(key, collect.SET)
+        self.sets[key] = sorted(set(self.sets[key]) | set(add))
+
+    def start(self, pid, argv, cwd=None, cgroup=CRON, out="/dev/null", comm=None, observe=True):
+        d = f"{self.proc}/{pid}"
+        os.makedirs(d + "/fd")
+        os.makedirs(self.cg + "/".join(cgroup.split("/")[:3]), exist_ok=True)
+        files = {"cmdline": "\0".join(argv) + "\0", "cgroup": f"0::{cgroup}\n", "loginuid": "4294967295", "io": "rchar: 10\n",
+                 "comm": (comm or os.path.basename(argv[0]))[:15] + "\n", "stat": f"{pid} (x) S " + " ".join(["0"] * 18) + f" {pid} 0"}
+        for name, text in files.items():
+            with open(f"{d}/{name}", "w", newline="\n") as f:
+                f.write(text)
+        for name, to in (("cwd", cwd or self.data), ("exe", "/usr/bin/" + os.path.basename(argv[0])), ("fd/1", out)):
+            os.symlink(to, f"{d}/{name}")
+        if observe:
+            collect.observe_exec(pid, now=self.t)
+
+    def end(self, pid):
+        shutil.rmtree(f"{self.proc}/{pid}")
+
+    def cgid(self, cgroup):
+        top = "/".join(cgroup.split("/")[:3])
+        os.makedirs(self.cg + top, exist_ok=True)
+        ino = os.stat(self.cg + top).st_ino
+        self.paths[ino] = cgroup
+        return ino
+
+    def count(self):
+        collect.counted("host", [(k, *v) for k, v in self.sent.items()], now=self.t)
+
+    def send(self, ip, nbytes, cgroup=CRON, packets=None):
+        k = (os.getuid(), self.cgid(cgroup), ip)
+        b, n = self.sent.get(k, (0, 0))
+        self.sent[k] = (b + nbytes, n + (nbytes // 1400 if packets is None else packets))
+        self.t += 60
+        self.count()
+
+    def sweep(self, base=SEALED):
+        return collect.sweep(base, {k: list(v) for k, v in self.sets.items()}, now=self.t)
+
+    def file(self, path, size=0, head=b""):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(head)
+            f.truncate(max(size, len(head)))
+        return path
+
+
+class Commands(unittest.TestCase):
+    def u(self, line, cwd="/w"):
+        argv = line.split()
+        return collect.understand(argv[0], argv, cwd)
+
+    def test_packers(self):
+        for line, want in {
+            "tar czf /b/x.tgz /srv/www": ("pack", "/b/x.tgz", ["/srv/www"]),
+            "tar -czf x.tgz -C /srv www": ("pack", "/w/x.tgz", ["/srv/www"]),
+            "tar cz /etc": ("pack", "-", ["/etc"]),
+            "tar --create --file=/b/x.tar --exclude=*.log /srv": ("pack", "/b/x.tar", ["/srv"]),
+            "tar -c --exclude cache -f - .": ("pack", "-", ["/w/."]),
+            "zip -r site /srv/www": ("pack", "/w/site.zip", ["/srv/www"]),
+            "7z a -mx9 b.7z /srv": ("pack", "/w/b.7z", ["/srv"]),
+            "gzip /srv/a.sql": ("pack", "/srv/a.sql.gz", ["/srv/a.sql"]),
+            "gzip -c": ("pack", "-", []),
+            "zstd -T0 /srv/a -o /b/a.zst": ("pack", "/b/a.zst", ["/srv/a"]),
+            "openssl enc -aes-256-cbc -in /srv/a -out /b/a": ("pack", "/b/a", ["/srv/a"]),
+        }.items():
+            self.assertEqual(self.u(line), want, line)
+
+    def test_dumps(self):
+        for line, want in {
+            "pg_dump -Fc app -f /b/app.dump": ("dump", "/b/app.dump", []),
+            "pg_dump app": ("dump", "-", []),
+            "mysqldump --all-databases --result-file=/b/all.sql": ("dump", "/b/all.sql", []),
+            "mysqldump -f app": ("dump", "-", []),
+            "mongodump --archive=/b/m": ("dump", "/b/m", []),
+            "redis-cli --rdb /b/r.rdb": ("dump", "/b/r.rdb", []),
+        }.items():
+            self.assertEqual(self.u(line), want, line)
+
+    def test_other_uses_of_the_same_tools(self):
+        for line in ("tar xzf /b/x.tgz", "tar tf x.tar", "7z x b.7z", "gzip -d a.gz", "gzip -l a.gz", "xz -dc a.xz", "pg_dump --schema-only app",
+                     "redis-cli get x", "psql -c select", "gpg --verify a.sig", "openssl s_client -connect a:443", "zstd --test a.zst",
+                     "rsync -a u@h:/srv /b", "scp u@h:/srv/a /b"):
+            self.assertIsNone(self.u(line), line)
+
+
+class Copies(Host):
+    def test_nightly_dump_learned(self):
+        self.start(10, ["pg_dump", "app", "-f", self.data + "/app.sql"])
+        self.file(self.data + "/app.sql", 40 * MB)
+        self.send(OLD, 45 * MB)
+        self.assertEqual(self.sweep({"meta": {}}), [])
+        self.assertIn(f"dest|{collect._piles[0]['name']}|{OLD}", self.sets[collect.SET])
+        self.end(10)
+        self.t += 86400
+        collect.reset()
+        self.count()
+        self.start(11, ["pg_dump", "app", "-f", self.data + "/app.sql"])
+        self.send(OLD, 45 * MB)
+        self.assertEqual(self.sweep(), [])
+
+    def test_dump_that_stays_is_noted_once(self):
+        self.start(10, ["mysqldump", "app"], out=self.data + "/a.sql")
+        got = self.sweep()
+        self.assertEqual([(f["sev"], f["kind"]) for f in got], [("info", "data_gathered")])
+        self.assertIn("volcó una base de datos con mysqldump", got[0]["detail"])
+        self.assertEqual(self.sweep(), [])
+        self.end(10)
+        self.t += 86400
+        self.start(11, ["mysqldump", "app"], out=self.data + "/a.sql")
+        self.assertEqual(self.sweep(), [])
+
+    def test_known_destination_of_the_book(self):
+        self.start(10, ["tar", "czf", self.data + "/b.tgz", self.data])
+        self.file(self.data + "/b.tgz", 30 * MB)
+        self.sweep()
+        who = collect._piles[0]["name"]
+        self.book["days"][f"{who}|{OLD}"] = {"first": self.t - 9 * 86400}
+        self.book["uses"][f"{who}|{NEW}|443"] = {"who": who, "first": self.t - 8 * 86400, "last": self.t}
+        self.send(OLD, 30 * MB)
+        self.send(NEW, 30 * MB)
+        self.assertEqual(self.sweep(), [])
+
+    def test_download_after_an_archive(self):
+        self.start(10, ["tar", "czf", self.data + "/b.tgz", self.data])
+        self.file(self.data + "/b.tgz", 4 * MB)
+        self.sweep()
+        self.send(NEW, 9 * MB, packets=9 * MB // 60)      # solo los acuses de lo que baja
+        self.assertEqual(self.sweep(), [])
+
+    def test_another_actor_sends(self):
+        self.start(10, ["tar", "czf", self.data + "/b.tgz", self.data])
+        self.file(self.data + "/b.tgz", 30 * MB)
+        with mock.patch.object(collect, "_actor", wraps=collect._actor):
+            collect._piles[0]["who"]["uid"] = 4321
+            self.sweep()
+            self.send(NEW, 40 * MB, cgroup="/system.slice/proxy.service")
+        self.assertEqual(self.sweep(), [])
+
+    def test_code_and_logs_are_not_data(self):
+        self.start(10, ["tar", "czf", self.tmp + "/build.tgz", self.code])
+        self.start(11, ["gzip", self.tmp + "/x.log"])
+        self.start(12, ["tar", "tzf", self.data + "/b.tgz"])
+        self.assertEqual(collect._piles, [])
+
+    def test_new_backup_of_reads_is_medium_once(self):
+        self.start(10, ["restic", "-r", "sftp:b:/r", "backup", self.data])
+        self.send(NEW, 80 * MB)
+        got = [f for f in self.sweep() if f["kind"] == "data_out"]
+        self.assertEqual([f["sev"] for f in got], ["med"])
+        self.assertEqual([f for f in self.sweep() if f["kind"] == "data_out"], [])
+
+    def test_restarted_counters_do_not_go_back(self):
+        self.start(10, ["restic", "backup", self.data])
+        self.send(NEW, 80 * MB)
+        self.sent = {k: (1000, 10) for k in self.sent}
+        self.count()
+        self.assertGreater(sum(collect._piles[0]["sent"].values()), 70 * MB)
+
+
+class Files(Host):
+    def wrote(self, path, pid=10):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            collect.wrote(fd, pid, path, now=self.t)
+        finally:
+            os.close(fd)
+
+    def test_headers(self):
+        self.start(10, ["app"], observe=False)
+        for name, head, want in (("a.bin", b"\x1f\x8b\x08", ["pack"]), ("b", b"PGDMP\x01", ["dump"]), ("c.docx", b"PK\x03\x04", []),
+                                 ("d.txt", b"hola", []), ("e.tar", b"x" * 257 + b"ustar", ["pack"])):
+            collect.reset()
+            self.wrote(self.file(f"{self.data}/{name}", 2 * MB, head))
+            self.assertEqual([p["kind"] for p in collect._piles], want, name)
+
+    def test_small_files_are_not_opened(self):
+        self.start(10, ["app"], observe=False)
+        path = self.file(self.data + "/a.gz", 1000, b"\x1f\x8b\x08")
+        with mock.patch.object(collect.os, "pread") as pread:
+            self.wrote(path)
+        pread.assert_not_called()
+
+    def test_reader_of_many_folders(self):
+        self.start(10, ["app"], observe=False)
+        for d in ("a", "b"):
+            collect.baited(10, f"{self.data}/{d}/x.pdf", now=self.t)
+        self.assertFalse(collect.wants_temp(self.t))
+        collect.baited(10, f"{self.data}/c/x.pdf", now=self.t)
+        self.assertEqual([(p["kind"], p["data"]) for p in collect._piles], [("read", "other")])
+        self.assertTrue(collect.wants_temp(self.t))
+        self.assertFalse(collect.wants_temp(self.t + 2 * collect.NEAR_S))
+
+    def test_a_failure_does_not_stop_the_watch(self):
+        with mock.patch.object(ransomware.vitals, "swallowed") as said:
+            ransomware._gathered(lambda: 1 / 0)
+        said.assert_called_once()
+
+    def test_temp_marks_come_and_go(self):
+        w, calls = ransomware.Watch([self.data]), []
+        libc = mock.Mock(fanotify_mark=lambda *a: calls.append(a[1] & 3) or 0)
+        stat = os.stat
+        with mock.patch.object(ransomware.collect, "wants_temp", side_effect=[False, True, True, False]), \
+                mock.patch.object(ransomware, "watch_mounts", return_value=[]), \
+                mock.patch.object(ransomware.os, "stat", side_effect=lambda p, **k: stat("/", **k)), \
+                mock.patch.object(ransomware.os.path, "ismount", lambda m: m == "/tmp"):
+            for _ in range(4):
+                w.mark_temp(libc)
+        self.assertEqual(calls, [ransomware.FAN_MARK_ADD, ransomware.FAN_MARK_REMOVE])
+
+
+class Reads(Host):
+    def test_volume_hands_over_bytes_and_packets(self):
+        from arx.modules import nftnl
+        with mock.patch.object(volume, "SETS", ("vol4",)), mock.patch.object(volume, "ingest"), \
+                mock.patch.object(volume, "decode", lambda n, k: k), mock.patch.object(collect, "counted") as counted, \
+                mock.patch.object(nftnl, "set_elements", return_value=[{"key": (0, 7, NEW), "counter": (500, 3)}, {"key": (0, 7, OLD)}]):
+            self.assertTrue(volume.read_kernel())
+        counted.assert_called_once_with("host", [((0, 7, NEW), 500, 3), ((0, 7, OLD), 0, 0)])
+
+    def test_cost_of_an_exec(self):
+        self.start(10, ["ls"], observe=False)
+        t = time.perf_counter()
+        for _ in range(20000):
+            collect.observe_exec(10, comm="ls")
+        self.assertLess((time.perf_counter() - t) / 20000, 20e-6)
+
+
+if __name__ == "__main__":
+    unittest.main()

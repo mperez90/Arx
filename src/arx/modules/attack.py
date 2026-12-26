@@ -134,6 +134,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     # 0.1.3: lo que hace una instalación de dependencias además de instalar
     "dep_install_secrets": ("T1195.001", "T1552.001"), "dep_install_persist": ("T1195.001", "T1546"),
     "dep_install_dest": ("T1195.001",),
+    "data_out": ("T1005", "T1560", "T1048"), "data_gathered": ("T1005", "T1560"),   # 0.1.3: datos juntados y mandados fuera
     # 0.1.3: la red de al lado: la pasarela, quién da la dirección y una interfaz que lo escucha todo
     "gateway_changed": ("T1557.002",), "gateway_contested": ("T1557.002",), "dhcp_changed": ("T1557.003",),
     "dhcp_rogue": ("T1557.003",), "iface_promiscuous": ("T1040",),

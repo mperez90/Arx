@@ -282,7 +282,7 @@ B_KINDS = frozenset({"suid_new", "sgid_new", "file_caps_new", "firewall_weakened
                      "sysctl_weakened", "kernel_module_new", "account_new_powerful", "privileged_files",
                      "integrity",   # every integrity group is a door or a persistence
                      # a way out that the count of the traffic does not see: nobody's work asks for it without saying so
-                     "net_tunnel", "raw_socket", "box_address", "iface_promiscuous"})
+                     "net_tunnel", "raw_socket", "box_address", "iface_promiscuous", "data_out"})
 
 
 def _unix_user(loginuid) -> str | None:

@@ -15702,4 +15702,28 @@ ES = {
         "mira ese fichero: si el paquete no tiene por qué dejarlo ahí, quita el fichero y el paquete; si es tuyo, acéptalo",
     "check that the package downloads something from there (its documentation says it)":
         "comprueba que el paquete descarga algo de ahí (lo dice su documentación)",
+    "dumped a database with {tool}":
+        "volcó una base de datos con {tool}",
+    "packed {what} with {tool}":
+        "empaquetó {what} con {tool}",
+    "created an archive with {tool}":
+        "creó un archivo comprimido con {tool}",
+    "read data files in many folders with {tool} ({what})":
+        "leyó ficheros de datos de muchas carpetas con {tool} ({what})",
+    " into {file}":
+        " en {file}",
+    "{who} {did}":
+        "{who} {did}",
+    "{who} {did}, and then sent {size} to a destination it does not use: {dest}":
+        "{who} {did}, y después mandó {size} a un destino que no usa: {dest}",
+    "gathering the data, packing it and sending it to a new place is how the data of a server is taken; the first run of a new backup or a move to another server looks the same":
+        "juntar los datos, empaquetarlos y mandarlos a un sitio nuevo es como se llevan los datos de un servidor; la primera vez de una copia de seguridad nueva o un traslado a otro servidor se ven igual",
+    "going through the data and then sending a lot to a new place can be a copy of it leaving; the first run of a new backup looks the same":
+        "recorrer los datos y después mandar mucho a un sitio nuevo puede ser una copia de ellos que sale; la primera vez de una copia de seguridad nueva se ve igual",
+    "a backup and an export do this; it is said once for each account and tool, and what matters is where it goes next":
+        "una copia de seguridad y una exportación hacen esto; se dice una vez por cuenta y herramienta, y lo que importa es a dónde va después",
+    "if it is a new backup or a move of yours, accept the destination; if not, contain that account, block the destination, and take what was packed as known by others: change the passwords and keys in it":
+        "si es una copia nueva o un traslado tuyo, acepta el destino; si no, contén esa cuenta, bloquea el destino y da lo empaquetado por conocido por otros: cambia las contraseñas y claves que haya dentro",
+    "nothing to do if it is your backup or your export":
+        "nada que hacer si es tu copia de seguridad o tu exportación",
 }
