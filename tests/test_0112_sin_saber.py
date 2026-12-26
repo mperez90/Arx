@@ -96,7 +96,7 @@ class Base(unittest.TestCase):
         self.g.handle(self.efd, pid)
         got = self.answers()
         self.assertEqual(len(got), 1)
-        rows = [r for r in self.g.queue if r["action"] != "session_exec"]
+        rows = [r for r in self.g.queue if r["action"] not in ("session_exec", "learned", "pending")]   # lo de la semana lo apunta otro hilo
         self.g.queue.clear()
         return got[0], (rows.pop() if rows else None)
 
