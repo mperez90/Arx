@@ -85,6 +85,7 @@ class ChangedUnderTheWatch(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         w = events._Watcher(lambda r: None, {"inotify": False, "dpkg": False}, {d: None})
+        self.addCleanup(w.stop)
         st = os.stat(d)
         w.ids = {d: (st.st_dev, st.st_ino)}
         w.thread = mock.Mock(is_alive=lambda: True)

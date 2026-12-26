@@ -1057,16 +1057,21 @@ class Generated(Case):
     def test_its_digest_is_sealed(self):
         self.assertTrue(self.written())
 
+    def pending(self) -> dict:
+        """Lo único que queda por mirar, fuera ya de su cola: su descriptor se cierra al acabar la prueba."""
+        job, = self.w.later
+        self.w.later = []
+        self.addCleanup(os.close, job["fd"])
+        return job
+
     def test_while_the_package_system_does_not_answer(self):
         """Quién lo generó se mira otra vez, con la ventana que había al escribirlo."""
         self.patch(kd, "HOLD_S", 0.0)
         with mock.patch.object(kd, "owners_of", side_effect=kd.Refused("late")):
             self.assertFalse(self.written())
-            job, = self.w.later
-            self.w.later = []
+            job = self.pending()
             self.w._written(job)                                 # y otra
-            job, = self.w.later
-            self.w.later = []
+            job = self.pending()
             self.w._written({**job, "tries": kd.RETRIES})
             self.assertEqual(self.w.later, [])
         self.assertEqual(job["tries"], 2)
@@ -1075,8 +1080,8 @@ class Generated(Case):
         self.gate.box["known"] = {}
         self.gate.box, box = None, self.gate.box                 # el estado aún no se sabe; lo hizo a mano una sesión
         self.assertRaises(TypeError, self.written, links=self.by_hand())
-        job, = self.w.later
-        self.w.later, self.gate.box, self.gate.window = [], box, ("ana", 1000, 7)
+        job = self.pending()
+        self.gate.box, self.gate.window = box, ("ana", 1000, 7)
         self.w._written(job)
         self.assertEqual((self.gate.box["known"], self.w.later), ({}, []))      # la ventana es de después
 

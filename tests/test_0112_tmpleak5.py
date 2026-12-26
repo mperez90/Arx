@@ -452,6 +452,9 @@ class TheEpisodeMap(unittest.TestCase):
                 mock.patch("builtins.open", mock.mock_open(read_data=b"")):
             g = bpflsm.SecretGuard.create((1, 2), root=tmp, name="arx-sec-77")
             other = bpflsm.SecretGuard.create((1, 2), root=tmp)
+        for made_one in (g, other):                  # lo único de verdad: el de su directorio (los demás, números)
+            if made_one.dir_fd is not None:
+                self.addCleanup(os.close, made_one.dir_fd)
         self.assertEqual(g.path, os.path.join(tmp, "arx-sec-77"))    # el nombre que el gate anotó antes de crearlo
         self.assertRegex(os.path.basename(other.path), r"\A" + bpflsm.PIN_PREFIX + r"\d+\Z")
         self.assertEqual(sorted(bpflsm.secret_sets(tmp)), sorted((g.path, other.path)))

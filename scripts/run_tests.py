@@ -174,7 +174,7 @@ def _open_fds() -> dict[int, str]:
 
 def _close_caches() -> None:
     """Lo que Arx deja abierto a propósito mientras vive su proceso: los ficheros donde anota el gate, los trabajadores de
-    fsworker en reposo y la tabla de montajes que vigila fusefence. En las pruebas cada módulo es un Arx distinto: se
+    fsworker en reposo, la tabla de montajes que vigila fusefence y la base de paquetes de rpmdb. En las pruebas cada módulo es un Arx distinto: se
     cierran al acabar el módulo."""
     if (gate := sys.modules.get("arx.modules.gate")) is not None:
         with gate._event_fds_lock:
@@ -189,6 +189,9 @@ def _close_caches() -> None:
                 with contextlib.suppress(OSError):
                     os.close(fd)
                 fusefence._watch.update(fd=None, poll=None)
+    if (rpmdb := sys.modules.get("arx.modules.rpmdb")) is not None and isinstance(base := rpmdb._db[0], rpmdb.Db):
+        with base._lock:
+            base._close()                 # la vuelve a abrir quien la consulte
 
 
 def _count_fds(module: str | None) -> None:
