@@ -1303,6 +1303,62 @@ class InTheKeeper(unittest.TestCase):
                     self.assertIs(self.k._core_told(bpf, 7), want, (code, box, passed))
                 self.assertEqual(bpf["box"], box)
 
+    def told(self, target, exe=None, proc=None, **kw):
+        a = {"sender": 9, "sig": cg.CORE_MARK, "n": 1, "target": target, "uid": 0, "comm": "x"}
+        with mock.patch.object(cg, "asker", lambda a, *_: {"session": False, "exe": exe, **kw}), \
+                mock.patch.object(rawdisk, "usual", lambda p: "python" not in p):
+            return self.k._core_told(a, 7), a
+
+    def test_what_goes_through_in_the_first_week(self):
+        core = self.k._core()
+        core.base = {"week": 0, "boxes": [], "modules": [], "services": []}
+        core.flags = lambda: dict.fromkeys((cg.SWAP, cg.PROBE, cg.MODULE), S | O | cg.VOUCH)
+        self.assertEqual(self.told(cg.SWAP | cg.WIDE, "/usr/sbin/a")[0], False)
+        self.assertEqual(core.new["services"], {"swap /usr/sbin/a"})
+        said, a = self.told(cg.SWAP | cg.WIDE, "/usr/bin/python3")
+        self.assertEqual((said, a["left"]), (True, rawdisk.WEEK_S), "un guion: se dice cuánto le queda")
+        self.there = ["hecho_aqui"]
+        self.assertFalse(self.told(cg.MODULE | cg.WIDE, "/usr/sbin/a")[0])
+        self.assertEqual(core.new["modules"], set(cg.foreign_modules()))
+
+    def test_what_an_installation_does_is_said_at_its_end(self):
+        core = self.k._core()
+        core.base = {"week": rawdisk.WEEK_S, "boxes": [], "modules": [], "services": []}
+        counted = []
+        self.k._vouch().installs.count = counted.append
+        for target in (cg.DISK, cg.MODULE):
+            said, a = self.told(target | cg.WIDE | cg.IN_TX, "/usr/sbin/grub-probe", tx=True)
+            self.assertFalse(said)
+            self.assertIs(counted[-1], a)
+        self.k._vouch().installs.refused = lambda pid: True
+        said, a = self.told(cg.MODULE, "/usr/bin/kmod")
+        self.assertEqual((said, a["unsigned"]), (True, True))
+
+    def test_the_programs_of_a_package_that_changed(self):
+        self.k._sync_core()
+        core, n = self.k._core(), []
+        with mock.patch.object(core, "prepare", lambda *a, **k: n.append(a)):
+            self.k._sync_core()
+            self.assertEqual(n, [])
+            with mock.patch.object(core, "stale", lambda: True):
+                self.k._sync_core()
+        self.assertEqual(len(n), 1)
+
+    def test_the_thread_of_the_packages(self):
+        self.k._core().sec = None
+        self.k._start_vouch()
+        self.assertNotIn("vouch_thread", self.k.__dict__, "sin mapas, nada")
+        self.k._core().sec, runs, ended = self.k.sec, [], threading.Event()
+        self.k._vouch().run = lambda: (runs.append(1), ended.wait(20))
+        self.k._start_vouch()
+        self.k._start_vouch()
+        self.assertEqual(runs, [1])
+        ended.set()
+        self.k.vouch_thread.join(20)
+        self.k._start_vouch()
+        self.k.vouch_thread.join(20)
+        self.assertEqual(runs, [1, 1], "si terminó, otra vez")
+
     def test_whose_session_it_is(self):
         real = open
         for text, want in (("1000", {"session": True, "loginuid": 1000}), (str(0xFFFFFFFF), {"session": False}),
@@ -1364,6 +1420,28 @@ class WhatThePersonSees(unittest.TestCase):
                              {cg.TRACE: "bpf_load", cg.DISK: "disk_read"}.get(code, "memory_access"))
             texts.add(f["detail"])
         self.assertEqual(len(texts), len(cg.NAMES))
+
+    def test_what_arx_knows_of_the_package(self):
+        for e, text in (({"unsigned": True}, "ningún repositorio de este servidor"), ({"checked": True}, "la próxima vez pasa")):
+            for code in (cg.SWAP, cg.MODULE, cg.PROBE, cg.KCORE):
+                f = self.find(target=code, session=False, **e)
+                self.assertIn(text, f["why"], code)
+                self.assertNotIn("sudo arx accept", f["why"])
+        f = self.find(target=cg.SWAP | cg.WIDE, session=False, exe="/usr/bin/python3", left=2 * 86400 + 5)
+        self.assertEqual(f["sev"], "med")
+        self.assertIn("3 día", f["why"])
+
+    def test_what_an_installation_did(self):
+        e = {"action": "self_host_tx", "manager": "dpkg", "pid": 9, "packages": ["lvm2", "grub-pc"],
+             "done": [["disk", "/usr/sbin/grub-probe", True], ["module", "/usr/bin/kmod", None]]}
+        f, = selfprotect.findings([e])
+        self.assertEqual((f["sev"], f["kind"]), ("info", "kernel_code_load"))
+        for text in ("dpkg", "lvm2, grub-pc", "grub-probe", "kmod"):
+            self.assertIn(text, f["detail"])
+        f, = selfprotect.findings([{**e, "packages": [], "done": [["disk", "/usr/bin/python3", False], ["raro", 3], None]}])
+        self.assertEqual(f["sev"], "med")
+        self.assertIn("/usr/bin/python3", f["why"])
+        self.assertEqual(selfprotect.findings([{"action": "self_host_step", "manager": "dpkg", "code": "disk"}]), [])
 
     def test_what_was_let_through(self):
         f = self.find(target=cg.MODULE | cg.WIDE)
@@ -1509,6 +1587,13 @@ class InSetup(unittest.TestCase):
                   {"cfg": {"kernel": {"hibernate": "allow"}}}, {"laptop": False, "answers": {}}):
             self.assertIsNone(self.ask(**k), k)
         self.assertEqual(self.ask(laptop=False, answers={"hibernate": True}), "allow")
+
+
+class TheWeekKeeps(unittest.TestCase):
+    def test_what_was_there_first(self):
+        self.assertEqual(cg._grown(["x", "z"], ["a", "b", "x"], 3), ["a", "x", "z"])
+        self.assertEqual(cg._grown(["x", "z"], ["a"], 1), ["x", "z"])
+        self.assertEqual(cg._grown([], [], 3), [])
 
 
 if __name__ == "__main__":

@@ -313,6 +313,23 @@ def repo_certs() -> list:
     return certs if certs is not None else pkgseal.anchor_certs(pkgseal.load())
 
 
+def file_verified(path: str, certs: list | None = None):
+    """La cabecera de un .rpm, si la firma un repositorio de este servidor: rpmdb.Header, o None. Sus digests son los de lo que
+    pone ese paquete."""
+    from arx import openpgp
+    from arx.modules import rpmdb
+    try:
+        signs, h = rpmdb.rpm_file_headers(path)
+        region = h.signed_region()
+        sigs = signs.header_signatures()
+    except (OSError, rpmdb.HeaderError):
+        return None
+    if region is None or not sigs:
+        return None
+    certs = repo_certs() if certs is None else certs
+    return h if any(openpgp.verify_bytes(s, region, certs, v3=True) is not None for s in sigs) else None
+
+
 def header_verified(h, certs: list | None = None):
     """La firma de la cabecera instalada (RSAHEADER, o EdDSA en el mismo sitio), comprobada: openpgp.Verified o None
     (sin firma, sin región, firmada por una llave no fijada o que no cuadra)."""

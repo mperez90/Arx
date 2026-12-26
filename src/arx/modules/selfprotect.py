@@ -8488,6 +8488,7 @@ class Keeper:
             try:
                 self._sync_core()
                 self._units_week()
+                self._start_vouch()
                 self._sync_held()
             except Exception as _err:  # noqa: BLE001 - lo que ya llevan los mapas sigue puesto
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
@@ -8714,7 +8715,7 @@ class Keeper:
     def _sync_core(self) -> None:
         """La memoria del núcleo y el código que entra en él (coreguard): lo que este servidor ya usaba, de la base sellada
         con el estado del gate, y lo que llevan los mapas del conjunto fijado."""
-        from arx.modules import coreguard, modguard
+        from arx.modules import coreguard
         core, now = self._core(), time.monotonic()
         window = _window_left(self, "unlock") > 0 or _window_left(self, "mod_unlock") > 0
         core.disks(now, self._own_places(), self._zfs_now())
@@ -8729,10 +8730,37 @@ class Keeper:
             if added:
                 self._event("self_host_core", added=added,
                             later=had is not None and any(k in added for k in coreguard.LISTS))
+            self._core_prepare(core)
+            self._sync_memlock()
+        elif core.stale():                        # un paquete cambió uno de los ejecutables que llevan los mapas
+            self._core_prepare(core)
+        self._core_window()
+
+    def _core_prepare(self, core) -> None:
+        from arx.modules import modguard
+        with core.lock:
             core.prepare(getattr(self, "shield_learned", None), memory=self.memlock(),
                          code=modguard.settings(self.cfg)["guard"] == "enforce")
-            self._sync_memlock()
-        self._core_window()
+
+    def _vouch(self):
+        """corevouch: los programas, los guiones y las instalaciones de paquetes comprobados."""
+        from arx.modules import corevouch
+        if "_corevouch" not in self.__dict__:
+            self.__dict__.setdefault("_corevouch", corevouch.Vouch(self, self._core()))
+        return self._corevouch
+
+    def _start_vouch(self) -> None:
+        """Arranca su hilo, o lo vuelve a arrancar si terminó (lo llama cada `sync`)."""
+        old = self.__dict__.get("vouch_thread")
+        if self._core().sec is None or old is not None and old.is_alive():
+            return
+        t = threading.Thread(target=self._vouch().run, name="arx-corevouch", daemon=True)
+        try:
+            t.start()
+        except RuntimeError as err:               # sin sitio para un hilo: en la vuelta siguiente
+            vitals.swallowed("selfprotect.Keeper._start_vouch", err)
+            return
+        self.vouch_thread = t
 
     def _disk_week(self, core, now: float) -> None:
         """La primera semana de los discos (rawdisk): quién los abre en este servidor, a la base sellada."""
@@ -8742,7 +8770,7 @@ class Keeper:
             return
         core.kept(base)
         if added:
-            self._event("self_host_core", added=added, later=False)
+            self._event("self_host_core", added=added, week=True, later=core.left() == 0)
 
     @staticmethod
     def _own_places() -> tuple[str, ...]:
@@ -10863,11 +10891,16 @@ class Keeper:
         if a["sender"] == 1:
             a.update(heldfds.denied_to_init(a["sig"], at, core.nodes))
         code, told = coreguard.code_of(at), at & coreguard.WIDE
+        a.update(coreguard.asker(a))
+        if self._vouch().told(a, bool(told)):     # lo de una instalación comprobada sale junto, al acabar
+            return False
         if code == coreguard.DISK:
             return core.tells_disk(a)
-        a.update(coreguard.asker(a))
+        if told and (core.goes(a) or code == coreguard.MODULE and core.expected()):
+            return False
         if code in coreguard.OBSERVES:
-            a["box"] = coreguard.box_of(a["sender"])
+            if a.get("box") in (None, "?"):
+                a["box"] = coreguard.box_of(a["sender"])
             return not told or not core.usual(a["box"])
         return not told or not getattr(self, "_core_seen", False)
 
@@ -18121,6 +18154,8 @@ def findings(events: list[dict]) -> list[dict]:
             out.append(procguard.learned_finding(e))
         elif a == "self_host_core":
             out.append(coreguard.learned_finding(e))
+        elif a == "self_host_tx":
+            out.append(coreguard.installed_finding(e))
         elif a == "self_held_open":
             out.append(heldfds.finding(e.get("held") or {}))
         elif a == "self_hibernate":

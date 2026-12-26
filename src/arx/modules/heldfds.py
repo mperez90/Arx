@@ -258,12 +258,20 @@ def _exe_key(proc: str, pid: int, exe: str | None) -> bytes | None:
     return cg.file_ids([exe]).get(exe)
 
 
+def _process(proc: str, pid: int) -> tuple[int, int | None]:
+    """(pid, cuándo empezó en ticks)."""
+    rest = cg._text(f"{proc}/{pid}/stat").rpartition(")")[2].split()
+    return pid, int(rest[19]) if len(rest) > 19 and rest[19].isdigit() else None
+
+
 class Rules:
     """Lo que llevan los programas en este momento, para usarlo desde otro hilo. `core`: el CoreGuard; `guard`: el ProcGuard."""
 
     def __init__(self, core, guard):
         self.flags = core.flags()
         self.ok = {k: struct.unpack("<I", v)[0] for k, v in (core.have.get("coreok") or {}).items()}
+        # los procesos que son el guion de un paquete comprobado (corevouch), en la primera semana
+        self.scripts = {(pid, at) for pid, kind, at in map(cg.PROC.unpack, core.have.get("corepid") or ()) if kind == cg.SCRIPT}
         self.usual, self.met, self.serves, self.nodes = core.usual, core.met, core.serves, dict(core.nodes)
         self.kfiles = {what for code, what in KFILES.items() if guard is not None and guard.denies(code)}
         self.daemons = guard.daemons if guard is not None else frozenset()
@@ -286,6 +294,8 @@ class Rules:
             return True
         if bits & cg.VOUCHED and flags & cg.VOUCH and not item["session"] and not item.get("box"):
             return self.serves(code, item["exe"])
+        if flags & cg.VOUCH and not item["session"] and _process(proc, item["pid"]) in self.scripts:
+            return True
         if flags & cg.LEARN and not item["session"]:        # quien ya lo tenía abierto se apunta como quien lo abre
             self.met(item["exe"], item.get("box"))
         return bool(flags & cg.LEARN)

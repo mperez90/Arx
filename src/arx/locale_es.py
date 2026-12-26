@@ -16685,6 +16685,10 @@ ES = {
     "through; each step is in the log":
         "Arx comprobó esos paquetes con la firma de su repositorio, así que se dejó pasar lo que hicieron al instalarse; cada paso "
         "está en el registro",
+    "part of it was done by programs that are an interpreter or belong to no package: {names}. If you do not know why, look at "
+    "what those packages run when they are installed":
+        "una parte la hicieron programas que son un intérprete o que no son de ningún paquete: {names}. Si no sabes por qué, mira "
+        "qué ejecutan esos paquetes al instalarse",
     "what these services of its packages do: {names}": "lo que hacen estos servicios de sus paquetes: {names}",
     "  first week     Arx is learning what the services of its packages do with the kernel ({n} day(s) left)":
         "  primera semana Arx aprende lo que hacen con el núcleo los servicios de sus paquetes (quedan {n} días)",

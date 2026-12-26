@@ -18,12 +18,16 @@ y lo que solo se decide aquí:
   · abrir en crudo el disco donde está el estado de Arx o el swap (rawdisk), también en esa sesión. La primera semana de
     funcionamiento solo se dice, y los servicios que lo hacen se apuntan.
 
+Esa primera semana pasan también, y se apuntan, los servicios de paquetes comprobados: por su ejecutable o, si es un intérprete,
+por su proceso principal con el guion de su paquete. Mientras se instalan paquetes comprobados, lo que haga esa instalación
+pasa y se dice junto al acabar. De las dos cosas se ocupa corevouch.
+
 La ventana de toda la autoprotección vale para todos; la de módulos, para la sesión que la abrió y para lo que no es de ninguna
 (donde el núcleo no numera las sesiones, para todos). También pasan el gate y el guardián registrados, y cualquiera con el
-conjunto vacante. Un gate o un guardián que acaban de arrancar cargan sus programas
-antes de estar registrados: los lanza el PID 1 en su unidad, y por eso se les reconoce. Los ejecutables que kshield exceptúa
-pasan en un servicio; en una sesión, solo para el swap y los discos, y solo los de serie. Qué se niega y a quién va en el mapa `core`; los ejecutables, en
-`coreok`; los dispositivos de swap y los discos, en `swaps`.
+conjunto vacante. Un gate o un guardián que acaban de arrancar cargan sus programas antes de estar registrados: los lanza el
+PID 1 en su unidad, y por eso se les reconoce. Los ejecutables que kshield exceptúa pasan en un servicio; en una sesión, solo
+para el swap y los discos, y solo los de serie. Qué se niega y a quién va en el mapa `core`; los ejecutables, en `coreok`; los
+procesos de paquetes comprobados, en `corepid`; los dispositivos de swap y los discos, en `swaps`.
 
 Lo que el servidor ya usaba al activar la autoprotección se queda como estaba: los módulos sin esa firma, los servicios y los
 contenedores que cargan esos programas, e hibernar si ya lo había hecho. Lo aprende el gate una vez y lo guarda en su estado
@@ -534,7 +538,8 @@ def _box_with(ino: int, root: str = "/sys/fs/cgroup") -> str | None:
 
 def known(a: dict) -> dict:
     """De un intento, lo que añadieron asker(), CoreGuard.tells_disk(), goes() y heldfds.denied_to_init()."""
-    return {k: a[k] for k in ("box", "units", "session", "exe", "left", "checked", "unsigned") if a.get(k) is not None or k == "exe" and k in a}
+    return {k: a[k] for k in ("box", "units", "session", "exe", "left", "checked", "unsigned")
+            if a.get(k) is not None or k == "exe" and k in a}
 
 
 def asker(a: dict, proc: str = "/proc") -> dict:
@@ -798,6 +803,9 @@ class CoreGuard:
         # se queda lo que lleven los mapas (el gate acaba de volver)
         self.vouched: dict[bytes, int] | None = None
         self.pids: dict[bytes, bytes] | None = None
+        self.bits: dict[str, int] = {}          # {ejecutable: sus bits} de lo que decide grants()
+        self.carried: dict[bytes, int] = {}     # {clave: sus bits} de los que cambia un paquete comprobado al instalarse
+        self.over = 0                           # cuántos de los comprobados no cupieron en la lista de corevouch
         self.cut = 0                            # cuántos ejecutables no cupieron en `coreok`
         self.lock = threading.RLock()           # los mapas los escriben dos hilos del gate
 
@@ -929,7 +937,7 @@ class CoreGuard:
         named = (*base["loaders"], *base["readers"], *(p for _c, p in filter(None, map(_service, of[3]))))
         want = grants(*of)
         paths = tuple(dict.fromkeys((*want, *named)))
-        self.files = paths, signature(paths)
+        self.files, self.bits = (paths, signature(paths)), {os.path.realpath(p): v for p, v in want.items()}
         asked = rules(base, kshield.strict_devmem(), memory, code, self.units, self._disk_rule(), self.left() > 0)
         self._want = {"coreok": _by_key(want), "swaps": self._nodes(),
                       "core": {struct.pack("<I", c): (f, uprobe_pmu() if c == PROBE else 0) for c, f in asked.items()}}
@@ -958,7 +966,9 @@ class CoreGuard:
         for k, bits in ({k: v & VOUCHED for k, v in there.items() if v & VOUCHED} if self.vouched is None
                         else self.vouched).items():
             ok[k] = ok.get(k, 0) | bits
-        self.cut = max(0, len(ok) - MAX_OK)     # caben primero los de grants()
+        for k, bits in self.carried.items():
+            ok[k] = ok.get(k, 0) | bits
+        self.cut = self.over + max(0, len(ok) - MAX_OK)     # caben primero los de grants()
         return {"coreok": {k: word.pack(v) for k, v in list(ok.items())[:MAX_OK]}, "swaps": want["swaps"],
                 "corepid": dict(self.have["corepid"] if self.pids is None else self.pids),
                 "core": {k: RULE.pack(*rule, *self.until, self.whose) for k, rule in want["core"].items()}}
@@ -1193,13 +1203,19 @@ def installed_finding(e: dict) -> dict:
     what = "; ".join(sorted({f"{os.path.basename(str(exe or '?'))}: {_asked(code_of_name[n])[0]}" for n, exe, _k in done
                              if n in code_of_name})[:12])
     manager, packages = str(e.get("manager") or "?"), [str(p) for p in e.get("packages") or ()]
-    return {"kind": "kernel_code_load", "sev": "info", "target": {"pid": e.get("pid"), "comm": manager},
+    # lo que hizo un intérprete, o un ejecutable que no es de un paquete: el guion lo lanzó, y no se sabe qué más es
+    others = sorted({str(exe) for _n, exe, good in done if exe and good is False})
+    why = tr("Arx checked those packages against the signature of their repository, so what they did while being installed was "
+             "let through; each step is in the log")
+    if others:
+        why += ". " + tr("part of it was done by programs that are an interpreter or belong to no package: {names}. If you do not "
+                         "know why, look at what those packages run when they are installed", names=", ".join(others[:8]))
+    return {"kind": "kernel_code_load", "sev": "med" if others else "info", "target": {"pid": e.get("pid"), "comm": manager},
             "fp_key": f"coreguard|installed|{manager}|{','.join(packages[:8])}",
             "detail": tr("{manager}, installing {packages}, asked the kernel for this: {what}", manager=manager, what=what,
                          packages=", ".join(packages[:8]) + (f" +{len(packages) - 8}" if len(packages) > 8 else "")
                          if packages else tr("packages of this server's repositories")),
-            "why": tr("Arx checked those packages against the signature of their repository, so what they did while being "
-                      "installed was let through; each step is in the log")}
+            "why": why}
 
 
 def _finding(e: dict) -> dict:

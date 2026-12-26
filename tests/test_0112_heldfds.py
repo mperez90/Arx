@@ -258,6 +258,22 @@ class WhatMayBeOpen(unittest.TestCase):
         with mock.patch.object(heldfds, "_exe_key", lambda *a: None):
             self.assertFalse(may.allow({"pid": 9, "what": "kcore", "session": False, "exe": None}))
 
+    def test_in_the_first_week_what_is_of_a_checked_package(self):
+        week = S | O | cg.VOUCH
+        for flags, exe, session, want in ((week, cg.VOUCHED, False, True), (week, cg.VOUCHED, True, False), (week, 0, False, False),
+                                          (S | O, cg.VOUCHED, False, False)):
+            with mock.patch.object(cg.CoreGuard, "serves", lambda self, code, exe: exe == "/x"):
+                self.assertIs(self.allow(self.rules({cg.KCORE: flags}, exe=exe), "kcore", session), want, (flags, exe, session))
+        for flags, kind, at, session, want in ((week, cg.SCRIPT, 70, False, True), (week, cg.SCRIPT, 70, True, False),
+                                               (week, cg.SCRIPT, 71, False, False), (week, cg.MANAGER, 70, False, False),
+                                               (S | O, cg.SCRIPT, 70, False, False)):
+            core = cg.CoreGuard()
+            core.flags, core.base = lambda f=flags: {cg.KCORE: f}, {"boxes": [], "reader_boxes": [], "week": 0}
+            core.have = {"coreok": {}, "corepid": {cg.PROC.pack(9, kind, 70): struct.pack("<I", 1)}}
+            rules = heldfds.Rules(core, types.SimpleNamespace(denies=lambda code: False, daemons=frozenset()))
+            with mock.patch.object(heldfds, "_process", lambda proc, pid, at=at: (pid, at)):
+                self.assertIs(self.allow(rules, "kcore", session), want, (flags, kind, at, session))
+
     def test_a_container_that_already_did(self):
         for flags, boxes, box, session, want in ((S | O | BOXES, ("agente",), "agente", False, True),
                                                  (S | O | BOXES, ("agente",), "otro", False, False),
