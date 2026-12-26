@@ -386,14 +386,20 @@ class Deep(unittest.TestCase):
     def rmtree(self, top, levels):
         import shutil
         flags = os.O_RDONLY | os.O_DIRECTORY
-        fds = [os.open(top, flags)]
+        fd = os.open(top, flags)
+
+        def to(name):              # con uno abierto cada vez: puede haber más niveles que descriptores (ulimit -n)
+            nonlocal fd
+            nfd = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
         for _ in range(levels):
-            fds.append(os.open("d", flags, dir_fd=fds[-1]))
-        os.unlink("x", dir_fd=fds[-1])
-        for i in range(levels, 0, -1):
-            os.close(fds[i])
-            os.rmdir("d", dir_fd=fds[i - 1])
-        os.close(fds[0])
+            to("d")
+        os.unlink("x", dir_fd=fd)
+        for _ in range(levels):
+            to("..")
+            os.rmdir("d", dir_fd=fd)
+        os.close(fd)
         shutil.rmtree(top, True)
 
     def test_the_path_is_found_without_recursion_past_path_max(self):

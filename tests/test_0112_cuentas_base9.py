@@ -446,6 +446,8 @@ class W5TheStateGoneWhileTheGateWasStopped(_FreshKeys):
         gate.findings([e for e in self.k.events if e["action"] == "self_state_sealed"])   # el primer sellado, anotado
         self._gone_and_changed(key_too=True)
         from arx.modules import logchain, response
+        old = open(response._incidents_path(), "rb")     # abierto: el fichero nuevo no puede llevar su mismo número
+        self.addCleanup(old.close)
         os.unlink(response._incidents_path())
         self.restart()
         self.assertEqual(self.k.auth_seal, "empty")

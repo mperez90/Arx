@@ -256,7 +256,7 @@ on "python3 - <<'PY'
 import json, sys
 sys.path.insert(0, '/usr/lib/arx/arx.pyz')
 from arx import config
-c = config.load_config()
+c = config.load_config_disk() or {}
 c['notify'] = {**(c.get('notify') or {}), 'telegram_chat_id': '4242', 'telegram_interactive': True,
                'telegram_api': 'http://127.0.0.1:8081', 'min_sev': 'high'}
 config.save_config(c)
