@@ -1892,9 +1892,10 @@ def _bucket(ms: float) -> float:
 
 def _note_trust(bad: dict, ms: float | None = None) -> None:
     st = status()
-    codes = sorted({(c, a.get("path") or a.get("var") or a.get("range") or a.get("what") or "")
-                    for why in bad.values() for c, a in why})
-    want = [list(x) for x in codes[:16]]
+    # el tercero, por qué ese fichero no vale (solo exe y lib): lo que lee status sin volver a comprobarlo
+    codes = sorted({(c, a.get("path") or a.get("var") or a.get("range") or a.get("what") or "",
+                     str(a.get("state") or "")) for why in bad.values() for c, a in why})
+    want = [list(x) if x[2] else list(x[:2]) for x in codes[:16]]
     cost = _bucket(ms) if ms is not None else st.get("trust_ms")
     if st.get("untrusted", []) != want or st.get("trust_ms") != cost:
         st["untrusted"], st["trust_ms"] = want, cost
@@ -2292,9 +2293,11 @@ def mode_text(st: dict | None = None) -> str:
                             why=str(hook.get("detail") or hook.get("why") or "?")[:160]))
     if isinstance(st.get("trust_ms"), (int, float)) and text:
         text += " · " + tr("checking the main smbd takes {ms} ms per sweep", ms=st["trust_ms"])
-    bad = [x for x in (st.get("untrusted") or []) if isinstance(x, list) and len(x) == 2 and isinstance(x[0], str)]
+    bad = [x for x in (st.get("untrusted") or []) if isinstance(x, list) and len(x) in (2, 3)
+           and isinstance(x[0], str)]
     if bad:
         text += " · " + tr("nothing counts while the main smbd is not trusted: {why}",
                            why="; ".join(trust_text(c, {"path": d, "var": d, "range": d, "tracer": d, "what": d,
-                                                        "state": "?", "kb": "?", "error": "?"}) for c, d in bad[:4]))
+                                                        "state": (x[2:] or ["?"])[0], "kb": "?", "error": "?"})
+                                         for x in bad[:4] for c, d in [x[:2]]))
     return text

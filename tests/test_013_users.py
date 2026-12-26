@@ -1429,10 +1429,13 @@ class Minor(Tree):
             line = f.read()
         with open(os.path.join(info, "bubblewrap.md5sums"), "w", encoding="utf-8") as f:
             f.write(line.replace(bwrap.lstrip("/"), old.lstrip("/")))
-        with mock.patch.object(pkgdb, "variants", lambda p: [p, p.replace("/usr/bin/", "/bin/")]):
+        with mock.patch.object(pkgdb, "variants", lambda p: list(dict.fromkeys([p, p.replace("/usr/bin/", "/bin/"), p.replace("/usr/bin/", "/bin/").replace("/bin/", "/usr/bin/")]))):
             for pkg in ("bubblewrap", "?"):
                 users._claims_memo.clear()
                 self.assertIs(users.packaged_setuid(bwrap, pkg), True, pkg)
+            users._claims_memo.clear()
+            both = users._claims_for([bwrap, old])                      # las dos formas a la vez: cada una con lo suyo
+            self.assertEqual([len(both[p]) for p in (bwrap, old)], [1, 1])
             with open(bwrap, "w") as f:
                 f.write("una copia de bash")
             for pkg in ("bubblewrap", "?"):
