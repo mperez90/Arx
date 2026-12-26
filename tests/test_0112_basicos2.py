@@ -109,14 +109,14 @@ class GitKeepsItsStore(unittest.TestCase):
         self.w = ransomware.Watch([os.path.join(d.name, "srv")], enforce=lambda: False)
         self.dirs, self.out, self.fake = dirs, out, fake
 
-    def deleted(self, dirs, argv=("git", "gc", "--auto"), exe="/usr/bin/git", owner=lambda p: "git"):
+    def deleted(self, dirs, argv=("git", "gc", "--auto"), exe="/usr/bin/git", owner=lambda p: "git", names=(None,)):
         self.w._dir_paths.clear()
         self.w._dir_paths.update({p.encode(): p for p in dirs})
         self.w._inside.clear()
         self.w._who.clear()
         self.w.deletes = ransomware.Deletes()
         hits = []
-        evs = [(ransomware.FAN_DELETE, 9, dirs[i % len(dirs)].encode(), None) for i in range(120)]
+        evs = [(ransomware.FAN_DELETE, 9, dirs[i % len(dirs)].encode(), names[i % len(names)]) for i in range(120)]
         with mock.patch.object(ransomware, "parse_fid", lambda data: evs), \
                 mock.patch.object(ransomware, "_read", lambda p, n=0: "\0".join(argv) + "\0"), \
                 mock.patch.object(ransomware, "_loginuid", lambda pid: None), \
@@ -131,17 +131,37 @@ class GitKeepsItsStore(unittest.TestCase):
             self.assertEqual(self.deleted(self.dirs, argv), 0, argv)
         self.assertEqual(dict(self.w.deletes.by), {})
 
+    def test_a_process_that_is_gone_deleted_what_a_pack_still_has(self):
+        run = lambda *a, **k: subprocess.run(["git", "--git-dir", self.git, *a], capture_output=True, check=True, **k)  # noqa: E731
+        for f in ("HEAD", "config"):
+            os.unlink(os.path.join(self.git, f))
+        run("init", "-q", "--bare")
+        ids = [run("hash-object", "-w", "--stdin", input=b"%d" % n).stdout.decode().strip() for n in range(30)]
+        run("pack-objects", "-q", os.path.join(self.git, "objects", "pack", "pack"), input="\n".join(ids).encode())
+        fds = ransomware.git_indexes(os.path.join(self.git, "objects"))
+        self.addCleanup(lambda: [os.close(fd) for fd in fds])
+        self.assertEqual(len(fds), 1)
+        self.assertTrue(all(ransomware.in_index(fds[0], bytes.fromhex(i)) for i in ids))
+        self.assertFalse(ransomware.in_index(fds[0], b"\0" * 20) or ransomware.in_index(fds[0], b"\xff" * 20))
+        dirs = [os.path.join(self.git, "objects", i[:2]) for i in ids]
+        names = [i[2:].encode() for i in ids]
+        self.assertEqual(self.deleted(dirs, exe="", names=names), 0)
+        self.assertEqual(self.deleted(dirs, exe="", names=[b"tmp_obj_Xy12"]), 0)
+        self.assertEqual(self.deleted(dirs, exe="", names=names[1:] + names[:1]), 1, "lo que ningún pack tiene")
+        os.unlink(glob.glob(os.path.join(self.git, "objects", "pack", "*.pack"))[0])
+        self.assertEqual(self.deleted(dirs, exe="", names=names), 1, "un índice sin su pack")
+
     def test_everything_else_counts(self):
         def no_answer(path):
             raise provenance.NoAnswer("dpkg")
         for name, n in (("fuera de objects/", self.deleted(self.out)),
                         ("sin repositorio al lado", self.deleted(self.fake)),
                         ("otro programa", self.deleted(self.dirs, ("rm", "-rf"), "/usr/bin/rm")),
-                        ("otra orden de git", self.deleted(self.dirs, ("git", "-C", "gc", "clean", "-fdx"))),
-                        ("un alias", self.deleted(self.dirs, ("git", "-c", "alias.x=clean", "x", "gc"))),
+                        ("lo que alguien le pide borrar", self.deleted(self.dirs, ("git", "-C", "gc", "clean", "-fdx"))),
+                        ("con opciones delante", self.deleted(self.dirs, ("git", "-c", "alias.x=clean", "clean", "gc"))),
                         ("un git sin paquete", self.deleted(self.dirs, owner=lambda p: None)),
                         ("sin respuesta del gestor", self.deleted(self.dirs, owner=no_answer)),
-                        ("un proceso que ya no está", self.deleted(self.dirs, exe=""))):
+                        ("un proceso que ya no está", self.deleted(self.dirs, exe="", names=[b"ab" * 19]))):
             self.assertEqual(n, 1, name)
 
 
