@@ -16050,6 +16050,17 @@ def _restart_for_on(unit: str) -> None:
         _put_dropins()
 
 
+def _guard_runs() -> bool:
+    """`arx protect on`, antes de reiniciar el gate: ¿hay un guardián en marcha al que dejar el conjunto? Si está parado
+    se arranca. Reiniciado sin él, el gate dejaría el conjunto sin nadie registrado y el gate nuevo no podría leer los
+    secretos hasta reiniciar el servidor. Sin gate en marcha no hay nada que dejar."""
+    if not _systemd_main("arx-gate.service") or _systemd_main("arx.service"):
+        return True
+    for args in (["reset-failed", "arx.service"], ["start", "arx.service"]):     # también tras demasiados arranques
+        runcmd.run(["systemctl", *args], capture_output=True, timeout=120)
+    return bool(_systemd_main("arx.service"))
+
+
 def remove_dropin() -> bool:
     removed, ok = False, True
     for path in dropins():
@@ -18119,6 +18130,7 @@ def run(args) -> int:
         # apagada y vuelta a poner sin reiniciar entre medias: el que arrancó con ella ya la cumple, y en cuanto vuelve a
         # estar puesta niega su parada. Se pregunta antes de ponerla y a ese no se le pide nada
         stay = _already_protected(ask_gate({"op": "status"}, timeout=3.0)) if not was_on else set()
+        guard = True
         cfg.setdefault("protect", {})["enabled"] = True
         config.save_config(cfg)
         if not was_on:
@@ -18135,8 +18147,10 @@ def run(args) -> int:
                 _restart_for_on("arx.service")
             # relevo: el gate no se reinicia hasta tener registrado al guardián nuevo en su conjunto (si no, el conjunto
             # se quedaba con el gate y el guardián de antes, ya muertos, y el gate nuevo lo esperaba hasta reiniciar)
-            _wait_guard_registered()
-            if "arx-gate.service" not in stay:
+            guard = _guard_runs()
+            if guard:
+                _wait_guard_registered()
+            if guard and "arx-gate.service" not in stay:
                 _restart_for_on("arx-gate.service")
         ok = write_dropin()
         if not ok:
@@ -18155,6 +18169,11 @@ def run(args) -> int:
         why = _protect_in_force()
         if why and not isinstance(why, InForceButNoWindowYet):
             print(why)
+            return 1
+        if not guard:
+            print(tr("⚠ Self-protection on, but Arx's guardian (arx.service) does not start, and the gate was not "
+                     "restarted so as to keep the code secrets it holds. Look at why:  journalctl -u arx  and, once it "
+                     "runs:  sudo arx protect off  and then  sudo arx protect on"))
             return 1
         print(tr("✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an "
                  "Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it."))

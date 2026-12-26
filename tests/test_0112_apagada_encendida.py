@@ -73,6 +73,49 @@ class OnlyWhatStartedWithoutItIsRestarted(unittest.TestCase):
         self.assertEqual(self.asked, ["save"])
 
 
+class TheGateIsOnlyRestartedWithTheGuardianRunning(unittest.TestCase):
+    def turn_on(self, guard=None, gate=GATE, starts=True):
+        """`arx protect on` con el guardián parado o en marcha: (lo que hizo, en orden, el código de salida, lo dicho)."""
+        done, out, up = [], [], {"arx.service": guard, "arx-gate.service": gate}
+
+        def run(argv, **k):
+            done.append(" ".join(argv[1:]))
+            if argv[1:] == ["start", "arx.service"] and starts:
+                up["arx.service"] = GUARD
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        quiet = {n: (lambda *a, **k: True) for n in ("_put_dropins", "write_dropin", "_wait_gate_set")}
+        with mock.patch.multiple(selfprotect, **quiet), \
+                mock.patch.object(selfprotect, "_wait_guard_registered", lambda *a, **k: done.append("wait")), \
+                mock.patch.object(selfprotect, "ask_gate", lambda *a, **k: None), \
+                mock.patch.object(selfprotect, "_systemd_main", up.get), \
+                mock.patch.object(selfprotect.runcmd, "run", run), \
+                mock.patch.object(selfprotect, "stop_refused", lambda units=None: (True, [])), \
+                mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: None), \
+                mock.patch.object(selfprotect.config, "load_config_disk", lambda: {}, create=True), \
+                mock.patch.object(selfprotect.config, "load_config", lambda: {}), \
+                mock.patch.object(selfprotect.config, "save_config", lambda *a, **k: None), \
+                mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            rc = selfprotect.run(mock.Mock(protect_cmd="on", minutes=5))
+        return done, rc, out[-1]
+
+    def test_a_stopped_guardian_is_started_first(self):
+        done, rc, last = self.turn_on()
+        self.assertEqual(done, ["try-restart arx.service", "reset-failed arx.service", "start arx.service", "wait",
+                                "try-restart arx-gate.service"])
+        self.assertEqual((rc, last[0]), (0, "✓"))
+
+    def test_if_it_does_not_start_the_gate_is_left_running(self):
+        done, rc, last = self.turn_on(starts=False)
+        self.assertNotIn("try-restart arx-gate.service", done)
+        self.assertEqual((rc, last[0]), (1, "⚠"))
+        self.assertIn("arx protect off", last)
+
+    def test_with_it_running_or_without_a_gate_nothing_is_started(self):
+        for kw in ({"guard": GUARD}, {"gate": None}):
+            done, rc, _last = self.turn_on(**kw)
+            self.assertEqual((done, rc), (["try-restart arx.service", "wait", "try-restart arx-gate.service"], 0), kw)
+
+
 class EachOneSaysHowItStarted(_Held):
     def test_the_policy_of_the_process_says_it(self):
         for cfg, want in ((ON, True), ({}, False)):
