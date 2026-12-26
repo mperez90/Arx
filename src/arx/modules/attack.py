@@ -41,6 +41,7 @@ NAMES = {
     "T1021": "Remote Services",
     "T1053.002": "Scheduled Task/Job: At",
     "T1053.003": "Scheduled Task/Job: Cron",
+    "T1055": "Process Injection",
     "T1055.008": "Process Injection: Ptrace System Calls",
     "T1059": "Command and Scripting Interpreter",
     "T1070.006": "Indicator Removal: Timestomp",
@@ -191,6 +192,8 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "service_stop": ("T1489",),
     "timestomp": ("T1070.006",),
     "system_binary_modified": ("T1554",),
+    "process_code_changed": ("T1055", "T1556"),
+    "auth_library_unknown": ("T1556.003", "T1574.006"),
     # 0.1.2 · cobertura-red (revisión 0.1.2, 06-H2…H12)
     "imds_access": ("T1552.005",),
     "imds_v1": ("T1552.005",),
