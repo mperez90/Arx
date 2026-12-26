@@ -329,6 +329,15 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                        "update-ca-trust; keytool -delete for Java), and look at who wrote it; if it is yours, accept it")),
     "ca_root_gone": (0, N_("log"), True,
                      N_("if nobody removed it on purpose, install the ca-certificates package again")),
+    # 0.1.3: las dependencias de un proyecto
+    "dep_install_secrets": (0, N_("log and alert"), True,
+                            N_("check that version of the package (when it was published, by whom); if you do not trust it, remove it, "
+                               "install with the scripts off (npm ci --ignore-scripts) and change the credentials it read")),
+    "dep_install_persist": (0, N_("log and alert"), True,
+                            N_("look at that file: if the package has no reason to put it there, remove the file and the package; "
+                               "if it is yours, accept it")),
+    "dep_install_dest": (0, N_("log and alert"), True,
+                         N_("check that the package downloads something from there (its documentation says it)")),
     # 0.1.3: la red de al lado
     "gateway_changed": (0, N_("log and alert"), True,
                         N_("if somebody replaced the router, nothing to do; if not, find the machine with that address on the switch")),
@@ -480,7 +489,7 @@ _TAGS = {
     }),
     # 0.1.3: what a program does on the network: the report says whose it is (report._net_owner)
     "network": frozenset({
-        "beacon", "box_address", "c2_command", "dhcp_changed", "dhcp_rogue", "dns_over_https", "dns_tunnel", "egress_lasting", "egress_profile",
+        "beacon", "box_address", "c2_command", "dep_install_dest", "dhcp_changed", "dhcp_rogue", "dns_over_https", "dns_tunnel", "egress_lasting", "egress_profile",
         "egress_volume", "exfiltration", "gateway_changed", "gateway_contested", "iface_promiscuous", "imds_access", "net_tunnel", "outbound_sweep", "raw_socket", "ssh_lateral"
     }),
 }

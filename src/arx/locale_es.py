@@ -15672,4 +15672,34 @@ ES = {
         "saca de la red ese servidor DHCP, renueva la dirección y comprueba la pasarela y los servidores DNS",
     "find out which program asked for it (ss -0 -p shows who has a packet socket); if it is your monitor, accept it":
         "averigua qué programa lo pidió (ss -0 -p enseña quién tiene un socket de paquete); si es vuestro monitor, acéptalo",
+    "the package {pkg}, in an install with {tool}":
+        "el paquete {pkg}, en una instalación con {tool}",
+    "a program started by an install with {tool}":
+        "un programa lanzado por una instalación con {tool}",
+    " (project {dir})":
+        " (proyecto {dir})",
+    "{who}{where} read credentials that are not the project's: {files}":
+        "{who}{where} leyó credenciales que no son del proyecto: {files}",
+    ", and left something that starts by itself: {files}":
+        ", y dejó algo que arranca solo: {files}",
+    ", and then connected to {dest}":
+        ", y después conectó con {dest}",
+    "installing dependencies runs their code with the account that installs them, and none of it needs those files: a package that reads them can be a hijacked one":
+        "instalar dependencias ejecuta su código con la cuenta que las instala, y ninguna necesita esos ficheros: un paquete que los lee puede ser uno secuestrado",
+    "{who}{where} left something that starts by itself: {files}":
+        "{who}{where} dejó algo que arranca solo: {files}",
+    ", and connected to {dest}":
+        ", y conectó con {dest}",
+    "a dependency is used by the project that asks for it; it has no reason to start with the server or with a login":
+        "una dependencia la usa el proyecto que la pide; no tiene por qué arrancar con el servidor ni al iniciar sesión",
+    "{who}{where} connected to a destination that {tool} did not use here: {dest}":
+        "{who}{where} conectó con un destino que {tool} no usaba aquí: {dest}",
+    "some packages download their binaries when they are installed; it is said once and becomes known":
+        "algunos paquetes descargan sus binarios al instalarse; se dice una vez y queda conocido",
+    "check that version of the package (when it was published, by whom); if you do not trust it, remove it, install with the scripts off (npm ci --ignore-scripts) and change the credentials it read":
+        "comprueba esa versión del paquete (cuándo se publicó y quién); si no te fías, quítalo, instala con los guiones apagados (npm ci --ignore-scripts) y cambia las credenciales que leyó",
+    "look at that file: if the package has no reason to put it there, remove the file and the package; if it is yours, accept it":
+        "mira ese fichero: si el paquete no tiene por qué dejarlo ahí, quita el fichero y el paquete; si es tuyo, acéptalo",
+    "check that the package downloads something from there (its documentation says it)":
+        "comprueba que el paquete descarga algo de ahí (lo dice su documentación)",
 }

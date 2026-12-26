@@ -25,6 +25,8 @@ MIN_AGE_S = 5.0
 _lock = threading.Lock()
 _alive: "OrderedDict[int, dict]" = OrderedDict()
 _state = {"since": None, "lost": 0, "events": 0}
+GONE_MAX, GONE_S = 4096, 600.0
+_gone: "OrderedDict[int, tuple[float, object]]" = OrderedDict()   # etiquetas de los que ya salieron
 
 
 def feed(data: bytes, now: float | None = None) -> None:
@@ -51,6 +53,10 @@ def feed(data: bytes, now: float | None = None) -> None:
                     if box:   # 0.1.2 · lim-red (L2-12): el contenedor de nacimiento pasa al hijo, en el mismo aviso
                         e["box"] = box
                         e["ns"] = struct.unpack_from("=Q", body, 28)[0]   # su nacimiento (CLOCK_MONOTONIC)
+                    _gone.pop(child, None)
+                    tag = _checked_tag(parent)
+                    if tag is not None:   # 0.1.3 (depinstall): de qué instalación viene
+                        e["tag"], e["ns"] = tag, struct.unpack_from("=Q", body, 28)[0]
             elif what == PROC_EVENT_EXEC:
                 tgid = struct.unpack_from("=I", body, 40)[0]
                 e = _alive.get(tgid) or _add(tgid, now, None)
@@ -58,7 +64,11 @@ def feed(data: bytes, now: float | None = None) -> None:
             elif what == PROC_EVENT_EXIT:
                 pid, tgid = struct.unpack_from("=II", body, 36)
                 if pid == tgid:
-                    _alive.pop(tgid, None)
+                    left = _alive.pop(tgid, None)
+                    if left and left.get("tag") is not None:
+                        _gone[tgid] = (now, left["tag"])
+                        while len(_gone) > GONE_MAX:
+                            _gone.popitem(last=False)
             else:
                 continue
             _state["events"] += 1
@@ -143,6 +153,57 @@ def _box_to_inherit(parent: int) -> str | None:
     return e["box"]
 
 
+def _checked_tag(pid: int):
+    """La etiqueta de un proceso vivo (con `_lock`); si está por comprobar, contra /proc."""
+    e = _alive.get(pid)
+    if not e or e.get("tag") is None:
+        return None
+    if e.get("stale"):
+        if not _matches(e, _start_ticks(pid)):
+            e.pop("tag", None)
+            return None
+        e.pop("stale", None)
+    return e["tag"]
+
+
+def tag(pid: int, value) -> None:
+    """0.1.3 (depinstall): lo que se sabe de un proceso y pasa a los que nazcan de él. None lo quita."""
+    start = _start_ticks(pid)
+    with _lock:
+        e = _alive.get(pid)
+        if e is None:
+            if start is None:                  # ya salió: lo que hizo se lee después
+                if value is not None and pid in _gone:
+                    _gone[pid] = (_gone[pid][0], value)
+                return
+            e = _add(pid, time.monotonic(), None)
+        if value is None:
+            e.pop("tag", None)
+            return
+        if e.get("stale") and e.get("box") and not _matches(e, start):
+            e.pop("box", None)
+        e["tag"] = value
+        if start is not None:
+            e["start"] = start
+            e.pop("ns", None)
+            e.pop("stale", None)
+
+
+def tag_of(pid: int):
+    """La etiqueta de un proceso, también si salió hace poco (el aviso de lo que hizo llega después)."""
+    with _lock:
+        if pid in _alive:
+            return _checked_tag(pid)
+        at, value = _gone.get(pid) or (None, None)
+        return value if at is not None and time.monotonic() - at < GONE_S else None
+
+
+def tagged() -> dict:
+    """{pid: etiqueta} de los vivos."""
+    with _lock:
+        return {pid: e["tag"] for pid, e in _alive.items() if e.get("tag") is not None}
+
+
 def mark_box(pid: int, box_id: str, start: int | None = None, proc: str | None = None) -> None:
     """Un proceso que se vio dentro de un contenedor (execwatch al verlo hacer exec ahí, o la siembra del barrido)."""
     if not box_id:
@@ -222,10 +283,11 @@ def lost(now: float | None = None) -> None:
     """El kernel tiró avisos: lo que se daba por vivo ya no se puede probar. Las marcas de contenedor se quedan, por
     comprobar (cada una dice con qué proceso va)."""
     with _lock:
-        keep = [(pid, e) for pid, e in _alive.items() if e.get("box") and (e.get("start") is not None or e.get("ns"))]
+        keep = [(pid, e) for pid, e in _alive.items() if (e.get("box") or e.get("tag") is not None) and (e.get("start") is not None or e.get("ns"))]
         _alive.clear()
         for pid, e in keep:
             _alive[pid] = {**e, "stale": True}
+        _gone.clear()
         _state["lost"] += 1
         _state["since"] = time.monotonic() if now is None else now
 
