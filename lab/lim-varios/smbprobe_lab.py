@@ -35,7 +35,9 @@ sys.path.insert(0, os.path.join(REPO, "src"))
 os.environ.setdefault("ARX_LANG", "es")
 WORK = tempfile.mkdtemp(prefix="arx-smbprobe-lab-")
 os.environ["ARX_STATE_DIR"] = os.path.join(WORK, "state")
+os.environ["ARX_CONFIG_DIR"] = os.path.join(WORK, "conf")
 os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
+os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
 results = []
 HOST, CLIENT, NS = "198.51.100.241", "198.51.100.242", "arxsp"
 USER, GOOD = "arxlab", "Arx-lab-pass-1"
