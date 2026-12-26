@@ -1863,7 +1863,21 @@ def gate_fix() -> str:
     return "sudo systemctl start arx-gate"
 
 
+def _gate_refused() -> tuple[int, str] | None:
+    """El proceso de arx-gate.service que está en marcha y que Arx no toma por su gate, con el porqué: no es que no
+    conteste, y reiniciarlo no lo arregla. None si no hay ninguno."""
+    from arx.modules import selfprotect
+    refused = {p: why for p, why in dict(selfprotect._refused.get("arx-gate.service") or {}).items()
+               if selfprotect._stat(p) is not None}
+    return max(refused.items()) if refused else None
+
+
 def gate_silent_text() -> str:
+    refused = _gate_refused()
+    if refused is not None:
+        return tr("Arx's gate is running (process {pid}), but it is not taken as Arx's: {why}. It is the one that checks "
+                  "the accounts: nothing was authorized. Look at its unit:  systemctl cat arx-gate.service  (keep only "
+                  "limits, priorities, order, restarts, isolation or a proxy)", pid=refused[0], why=refused[1])
     return tr("Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. "
               "Fix:  {cmd}", cmd=gate_fix())
 

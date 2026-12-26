@@ -32,7 +32,8 @@ BPF_PROG_QUERY, BPF_LINK_CREATE, BPF_LINK_GET_FD_BY_ID = 16, 28, 30
 BPF_LINK_TYPE_CGROUP = 3
 BPF_MAP_TYPE_LRU_HASH = 9
 HELPER_SOCKET_COOKIE, HELPER_SK_FULLSOCK = 46, 95
-SKB_MARK, SKB_SK = 8, 168  # struct __sk_buff: mark, sk
+SKB_MARK, SKB_IFINDEX, SKB_SK = 8, 40, 168  # struct __sk_buff: mark, ifindex, sk
+LOOPBACK = 1               # el número de `lo` en cualquier espacio de red
 SOCK_MARK = 16             # struct bpf_sock: mark
 SO_PROTOCOL, SO_COOKIE = 38, 57
 IPPROTO_MPTCP = 262
@@ -49,8 +50,10 @@ _lock = threading.Lock()
 _state: dict = {"live": None, "why": None, "seen": {}, "earlier": [], "ran": False, "told": None, "rule": None}
 
 
-def program(mark: int, grants_fd: int, dropped_fd: int) -> bytes:
-    """r6 = skb, r7 = su socket, [r10-8] = la cookie. 1 deja pasar, 0 descarta."""
+def program(mark: int, grants_fd: int, dropped_fd: int, ingress: bool = False) -> bytes:
+    """r6 = skb, r7 = su socket, [r10-8] = la cookie. 1 deja pasar, 0 descarta. A la entrada por `lo`, la marca del paquete
+    es la de quien lo envió (ya se juzgó al salir), no la de quien lo recibe: ahí solo cuenta la del socket."""
+    local = [b.ldx_w(2, 6, SKB_IFINDEX), ("jeq_imm", 2, LOOPBACK, "pass")] if ingress else []
     return b.assemble([
         b.mov_reg(6, 1),
         b.ldx_dw(1, 6, SKB_SK), ("jeq_imm", 1, 0, "pass"),
@@ -60,7 +63,7 @@ def program(mark: int, grants_fd: int, dropped_fd: int) -> bytes:
         b.ld_map_fd(1, dropped_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
         ("jne_imm", 0, 0, "again"),
         b.ldx_w(2, 7, SOCK_MARK), ("jeq_imm", 2, mark, "marked"),
-        b.ldx_w(2, 6, SKB_MARK), ("jne_imm", 2, mark, "pass"),
+        b.ldx_w(2, 6, SKB_MARK), ("jne_imm", 2, mark, "pass"), *local,
         "marked",
         b.ld_map_fd(1, grants_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
         ("jne_imm", 0, 0, "pass"),
@@ -124,7 +127,8 @@ class Grants:
             cg = _open_cgroup(cgroup_dir)
             try:
                 for kind, name in NAMES.items():
-                    fd = self._keep(b.prog_load(program(mark, self.grants_fd, self.dropped_fd), 0, name, 0,
+                    fd = self._keep(b.prog_load(program(mark, self.grants_fd, self.dropped_fd, kind == BPF_CGROUP_INET_INGRESS),
+                                                0, name, 0,
                                                 BPF_PROG_TYPE_CGROUP_SKB, kind)[0])
                     self.progs.append(fd)
                     self.links.append(self._keep(_link(fd, cg, kind)))

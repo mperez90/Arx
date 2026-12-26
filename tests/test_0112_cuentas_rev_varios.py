@@ -112,6 +112,7 @@ class O6_O7_TheMessagesSayWhatHappened(_Local):
 
         def no_space(*_a, **_k):
             raise OSError(errno.ENOSPC, "No space left on device")
+        self.addCleanup(config.forget_failures)   # lo apuntado aquí no pasa a la prueba siguiente
         with mock.patch.object(config.os, "replace", no_space):
             config._last_written.clear()
             why = accounts.authenticate("mperez", KEY, code_for(secret, T0), now=T0)

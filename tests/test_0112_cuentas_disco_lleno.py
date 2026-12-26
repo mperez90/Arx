@@ -53,6 +53,7 @@ class _Base(unittest.TestCase):
         self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(config.forget_failures)   # lo apuntado aquí no pasa a la prueba siguiente
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
         os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)

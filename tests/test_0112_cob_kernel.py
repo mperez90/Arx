@@ -567,6 +567,37 @@ class Containment(unittest.TestCase):
                 mock.patch.object(execwatch, "_stat", lambda p: (1, 7)):
             self.assertEqual(execwatch.descendants(999990), [999991])
 
+    def _busy_host(self, step):
+        """200 procesos; el 900 es el padre, y el 901 y el 902 cuelgan de él. Leer cada uno cuesta `step` segundos."""
+        from arx.modules import execwatch
+        clock, read, sent = [0.0], [], []
+
+        def stat(p):
+            clock[0] += step
+            read.append(p)
+            return ({901: 900, 902: 901}.get(p, 1), 7)
+        patches = (mock.patch.object(execwatch.time, "monotonic", lambda: clock[0]),
+                   mock.patch.object(execwatch.os, "listdir", lambda path: [str(p) for p in range(703, 903)]),
+                   mock.patch.object(execwatch.os, "readlink", lambda path: "/usr/bin/sh"),
+                   mock.patch.object(execwatch, "_stat", stat),
+                   mock.patch.object(execwatch, "_hot_intent", lambda *a: None),
+                   mock.patch.object(execwatch.procsig, "send", lambda pid, sig, **kw: sent.append(pid) or True))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return execwatch, read, sent
+
+    def test_a_slow_first_pass_still_stops_what_it_found(self):
+        execwatch, read, sent = self._busy_host(0.01)         # 200 lecturas = 2 s, con medio segundo de plazo
+        self.assertEqual([f["pid"] for f in execwatch.freeze_family(900)], [901, 902])
+        self.assertEqual(sent, [901, 902])
+        self.assertLess(len(read), 60)                        # y el plazo se mira en cada proceso
+
+    def test_with_time_the_whole_table_is_read(self):
+        execwatch, read, sent = self._busy_host(0.0)
+        self.assertEqual(sorted(execwatch.descendants(900)), [901, 902])
+        self.assertEqual(len(read), 200)
+
     def test_the_kernel_filter_is_asked_only_where_it_exists(self):
         self.assertTrue(privwatch._filter_supported("6.6.0"))
         self.assertTrue(privwatch._filter_supported("6.12.111+deb13-cloud-arm64"))

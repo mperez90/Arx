@@ -7,14 +7,16 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import json  # noqa: E402
 import sys  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, config  # noqa: E402
-from arx.modules import selfprotect  # noqa: E402
+from arx.modules import opwrites, selfprotect  # noqa: E402
 from _cuentas_fake import KEY, _Gate  # noqa: E402
 
 
@@ -82,6 +84,69 @@ class TheAccountsTakenAreTheOnesWritten(_Gate):
                       "sha256": {"accounts": "0" * 64}})
         self.assertEqual((r.get("ok"), r.get("why")), (False, "changed"))
         self.assertNotEqual(self.k.accts["accounts"]["luis"].get("perms"), ["read"])
+
+class AConfigWrittenByHand(_Gate):
+    """With an account's window open it is a change still to be adopted; without it, or once it closes, as always."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+        self.t = time.monotonic()
+
+    def loosened(self, name="config"):
+        p = config.config_path() if name == "config" else config.state_dir() / "mode.json"
+        d = json.loads(p.read_text()) if p.exists() else {}
+        d.update({"protect": {**(d.get("protect") or {}), "enabled": False}} if name == "config" else {"mode": "observe"})
+        p.write_text(json.dumps(d))
+        self.look()
+
+    def look(self):
+        for _ in range(2):
+            self.k.watch_files(self.t)
+            self.t += selfprotect.WATCH_GRACE_S + 1
+
+    def window(self, seconds, account="mperez"):
+        now, nb = time.time(), opwrites.boot_now()
+        selfprotect._window_set(self.k, "unlock", now + seconds)
+        self.k.windows = [{"account": account, "loginuid": 1000, "ses": 3, "since": now, "until": now + seconds,
+                           "b_since": nb, "b_until": nb + seconds}] if account else []
+
+    def said(self):
+        evs = [e for e in self.k.events if e["action"] == "self_state_tampered"]
+        return [(f["sev"], f["fp_key"]) for f in selfprotect.findings(evs)]
+
+    def test_inside_the_window_it_is_not_critical_and_not_in_force(self):
+        good = self.k.files["config"]
+        self.window(600)
+        self.loosened()
+        self.assertEqual([s for s, _k in self.said()], ["med"])
+        self.assertEqual(self.k.files["config"], good)
+        self.look()
+        self.assertEqual(len(self.said()), 1, "una vez")
+
+    def test_not_adopted_when_the_window_closes(self):
+        self.window(600)
+        self.loosened()
+        self.window(0)
+        self.look()
+        said = self.said()
+        self.assertEqual([s for s, _k in said], ["med", "crit"])
+        self.assertEqual(len({k for _s, k in said}), 2)
+
+    def test_everything_else_is_critical(self):
+        self.loosened()
+        self.assertEqual([s for s, _k in self.said()], ["crit"], "sin ventana")
+
+    def test_a_window_of_nobody(self):
+        self.window(600, account=None)
+        self.loosened()
+        self.assertEqual([s for s, _k in self.said()], ["crit"])
+
+    def test_another_file_inside_the_window(self):
+        self.window(600)
+        self.loosened("mode")
+        self.assertEqual([s for s, _k in self.said()], ["crit"])
+
 
 class WhoAnnouncesComesFirst(_Gate):
     def test_without_a_pass_the_print_is_not_even_looked_at(self):
