@@ -489,20 +489,22 @@ class Readers(unittest.TestCase):
             self.run_exec([b""], ear, unseen)
             self.assertEqual(unseen.look.call_count, 0)
 
-    def catch_up(self, starts, seen=None, exe=lambda p: "/usr/bin/x"):
+    def catch_up(self, starts, seen=None, exe=lambda p: "/usr/bin/x", reader=True):
         ticks = {p: int(s * born.CLK_TCK) for p, s in starts.items()}
         with mock.patch.object(execwatch.os, "listdir", return_value=[str(p) for p in starts] + ["self"]), \
                 mock.patch.object(execwatch.os, "readlink", side_effect=lambda p: exe(int(p.split("/")[2]))), \
                 mock.patch.object(execwatch, "_stat", side_effect=lambda p: (1, ticks[p])), \
                 mock.patch.object(execwatch, "_observe"), mock.patch.object(execwatch, "_on_exec") as on_exec, \
                 mock.patch.object(born, "lost") as b, mock.patch.object(procring, "lost") as p, \
-                mock.patch.object(privwatch, "has_reader", return_value=True):
+                mock.patch.object(privwatch, "has_reader", return_value=reader), \
+                mock.patch.object(privwatch, "lost"):
             n = execwatch._catch_up(100.0, "", None, {} if seen is None else seen)
-        self.assertEqual((b.call_count, p.call_count), (1, 1))
+        self.assertEqual((b.call_count, p.call_count), (1, 0 if reader else 1))   # el anillo es de quien lo alimenta
         return n, [c.args[0] for c in on_exec.call_args_list]
 
     def test_what_was_born_since_is_judged_in_order_of_birth(self):
         self.assertEqual(self.catch_up({7: 50.0, 9: 140.0, 8: 120.0, 6: 99.5}), (3, [6, 8, 9]))
+        self.assertEqual(self.catch_up({7: 50.0, 9: 140.0, 8: 120.0}, reader=False), (2, [8, 9]))
 
     def test_each_program_is_judged_once_while_it_lasts(self):
         seen = {}

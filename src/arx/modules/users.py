@@ -1717,6 +1717,8 @@ def packaged_setuid(path: str, pkg: str | None = None) -> bool | None:
                     if f.path == path and f.mode & stat.S_ISUID and f.digest:
                         v = rpmtrust.header_verified(h)
                         if v is None:
+                            if _rpm_unsigned(h):
+                                return False
                             return None   # la base la escribe root: sin la firma de la cabecera comprobada, no prueba
                         same = rpmdb._digest(path, h.digest_algo()) == f.digest
                         if same and not _rpm_signer_official(v.primary):
@@ -1768,6 +1770,8 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
             continue   # dpkg no lo tiene instalado: no es dueño de nada
         rec = pkgseal._record_for(store, name) if registered and pkgseal is not None else None
         if registered and rec is None:
+            if _md5_of(path) == want and _settling(st, path, md5file):
+                why = why or "transaction"   # recién instalado: la pasada que lo juzga contra la firma aún no ha llegado
             continue   # pkgseal no lo conoce
         ok = None if rebuilt else _sealed_ok(name, md5file)
         if ok is True:
@@ -1780,6 +1784,9 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
                 why = why or ("thirdparty" if official is False else "unverified")
             continue
         if ok is False:
+            if rec is not None and rec.get("lvl") == "pending" and _md5_of(path) == want and \
+                    (rec.get("bad") or {}).get("kind") == "unverified" and _settling(st, path, md5file):
+                why = why or "transaction"   # aún sin prueba (no se pudo bajar): se reintenta, con su tope
             continue
         # sin comprobar solo si el fichero es el que dice su línea: si no, es otro fichero (escape, suid_forged)
         if _md5_of(path) != want:
@@ -1791,6 +1798,8 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
         elif rec.get("lvl") == "pending" and not rec.get("prev") and rec.get("ver") == st.get("version") and \
                 isinstance(store.get("tampered"), dict) and _manifest_matches(name, md5file):
             why = why or "unverified"    # el sello se rehace entero contra la firma (ya lo dice en crítico): aún no le tocó
+        elif rec.get("lvl") == "local" and not rec.get("first") and not relaundered and _put_run(st) is not None:
+            continue   # instalado con Arx ya en marcha y sin firma de ningún repositorio: no hay nada que esperar
         elif rec.get("ver") == st.get("version") and rec.get("lvl") not in ("pending",) and not relaundered and \
                 _manifest_matches(name, md5file):
             # sellado al primer uso, aún sin verificar contra la firma; o instalado antes de Arx en una versión que ya
@@ -1800,6 +1809,9 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
             # rev-013-f1g (lab de U1): una versión nueva que ningún índice firmado sirve («local» con la de antes
             # apuntada) es lo que deja pkgseal tras una versión subida a mano: como si no hubiera pasado, solo la explica
             # una transacción de verdad
+            if rec.get("lvl") != "local" and _settling(st, path, md5file):
+                why = why or "transaction"
+                continue
             tx = _real_transaction(st, md5file)
             if tx == "verified":
                 return True              # su .deb, a mano y firmado, trae ese .md5sums: y el fichero cuadra
@@ -1810,6 +1822,107 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
         UNCHECKED_WHY[path] = why
         return None
     return False
+
+
+SETTLE_MAX_S = 600.0   # cerrada la instalación, lo que se espera a saber si lo que puso está firmado; luego, se avisa
+
+
+def _put_run(st: dict) -> tuple[dict, float] | None:
+    """La acción de paquete (y su comienzo) que dejó puesta esa versión, según el registro del gestor."""
+    from arx.modules import pkgtx
+    name = str(st.get("name") or "").partition(":")[0]
+    for w in reversed(pkgtx.windows().get(name, ())):
+        if w["kind"] in pkgtx._PUTS:
+            return (w, float(w["t0"])) if w.get("ver") == st.get("version") else None
+    return None
+
+
+def _settling(st: dict, path: str, md5file: str) -> bool:
+    """¿Acaba el gestor de paquetes de dejar este fichero, y aún está por saber si su paquete está firmado? El fichero
+    cambió por última vez dentro de una acción de ese paquete que puso esa versión, y la instalación sigue o cerró hace
+    menos de SETTLE_MAX_S. Nunca más de TX_MAX_S desde que Arx lo vio, por relojes que no mueve la pared."""
+    try:
+        from arx.modules import pkgstory, pkgtx
+        put = _put_run(st)
+        name = str(st.get("name") or "").partition(":")[0]
+        if put is None or pkgtx.transaction(name, os.lstat(path).st_ctime) is None:
+            return False
+        now = time.time()
+        run = next((x for x in pkgstory.installs(now) if name in x["packages"] and x["t0"] <= put[1]
+                    and (x["t1"] is None or put[1] <= x["t1"])), None)
+        if run is None or run["t1"] is not None and now - run["t1"] >= SETTLE_MAX_S:
+            return False
+        if run["t1"] is not None and _in_lists(st) is False:
+            return False   # ya cerró, y ningún repositorio firmado lo sirve: no hay nada que esperar
+        return _tx_fresh(st, md5file, f"|{int(put[1])}")   # cada instalación, con su plazo
+    except Exception:  # noqa: BLE001 - sin saberlo, no se espera nada
+        return False
+
+
+def _half_placed(path: str) -> bool:
+    """Un `x.dpkg-new` de una instalación en marcha: en un momento tiene su nombre y su dueño, y se juzga con ellos."""
+    try:
+        from arx.modules import pkgstory
+        now = time.time()
+        return any(pkgstory._half_placed(path, run, now) for run in pkgstory.installs(now)) and \
+            _fresh_mark(f"{path}|{os.lstat(path).st_ino}")
+    except Exception:  # noqa: BLE001 - sin saberlo, no se espera nada
+        return False
+
+
+_listed: dict = {}
+
+
+def _in_lists(st: dict) -> bool | None:
+    """¿Sirve un repositorio firmado justo esto (paquete, versión y arquitectura, y el resumen del .deb si sigue en el
+    disco)? De las listas que apt ya dejó en el disco, sin salir a la red. None: no se puede decir (no hay listas, o el
+    índice que lo trae está firmado y aún no se pudo comprobar)."""
+    from arx.modules import aptchain, pkgseal
+    name, ver, arch = str(st["name"]).partition(":")[0], str(st["version"]), str(st["arch"])
+    key = (name, ver, arch, pkgseal._lists_sig())
+    if key in _listed:
+        return _listed[key]
+    store = pkgseal.load()
+    certs = pkgseal.anchor_certs(store) if aptchain.release_files() else []
+    if not certs:
+        return None
+    want, unsupported = (name, arch, ver), {}
+    recs = aptchain.signed_records(certs, {want}, unsupported=unsupported).get(want)
+    out: bool | None
+    if recs:
+        debs = [pkgseal._sha256_of(p) for p in aptchain.local_debs(name, ver, arch)]
+        out = not debs or any(d in {r["sha256"] for r in recs} for d in debs)
+    elif any(list(want) in u["pkgs"] for u in unsupported.values()) or _in_unverified(want, certs):
+        out = None
+    else:
+        out = ((pkgseal._record_for(store, name) or {}).get("seen") or {}).get("ver") == ver   # lo sirvió hace poco
+    if len(_listed) >= 256:
+        _listed.clear()
+    _listed[key] = out
+    return out
+
+
+def _in_unverified(want: tuple[str, str, str], certs: list) -> bool:
+    """¿Lo trae un índice firmado cuya llave Arx aún no tiene (un repositorio recién añadido)?"""
+    from arx.modules import aptchain
+    for path in aptchain.release_files():
+        if aptchain.load_release(path, certs) is None and aptchain._release_signatures(path) and \
+                (raw := aptchain.unverified_release(path)) and \
+                any(aptchain.deb_records(f, {want}) for f, _rel in aptchain.index_files(raw)):
+            return True
+    return False
+
+
+def _rpm_unsigned(h) -> bool:
+    """Una cabecera instalada con Arx ya en marcha que no viene de un repositorio firmado: sin firma, o con la de una
+    llave que rpm no tiene importada."""
+    from arx.modules import pkgtx, rpmtrust
+    known = load_known()
+    since = pkgtx._to_epoch_iso(str(known.get("sealed_at") or ""))
+    if since is None or (h.int("INSTALLTIME") or 0) <= since:
+        return False
+    signer = h.signer()
+    return not signer or signer[-8:].lower() not in rpmtrust.imported_keys()
 
 
 def _status_of(name: str) -> dict | None:
@@ -1865,7 +1978,7 @@ def _real_transaction(st: dict, md5file: str) -> str | None:
         return None
 
 
-def _tx_fresh(st: dict, md5file: str) -> bool:
+def _tx_fresh(st: dict, md5file: str, which: str = "") -> bool:
     """¿Lleva esa versión a medias menos de TX_MAX_S, según lo que recuerda Arx? La primera vez que la ve se apunta
     (users-tx.json, solo como root), con los relojes que no mueve la pared; un gestor de paquetes vuelto a lanzar no
     reinicia la cuenta."""
@@ -1874,7 +1987,11 @@ def _tx_fresh(st: dict, md5file: str) -> bool:
             digest = hashlib.sha256(fh.read(4 << 20)).hexdigest()[:24]
     except OSError:
         return False
-    key = f"{st['name']}|{st['version']}|{digest}"
+    return _fresh_mark(f"{st['name']}|{st['version']}|{digest}{which}")
+
+
+def _fresh_mark(key: str) -> bool:
+    """¿Hace menos de TX_MAX_S que Arx vio esto por primera vez? (lo apunta la primera vez)"""
     path = config.state_dir() / "users-tx.json"
     with config.locked("users-tx", soft=True):   # the report and the sweep may note it at the same time
         seen = config.read_json(path, {}) or {}
@@ -2591,7 +2708,11 @@ def host_index(ctx: dict) -> dict:
     asked = [p for p, _st, pkg in ctx["suid"] if pkg == "?"]
     if asked and by_design is packaged_setuid:
         _claims_for(asked)   # dpkg-query no contestó: una sola pasada por los .md5sums para todas
-    for p, st, pkg in ctx["suid"]:
+    # el que está instalado, antes que sus copias en una carpeta temporal: es el primero que se nombra
+    for p, st, pkg in sorted(ctx["suid"], key=lambda s: s[0].startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/"))):
+        if pkg is None and not root and _half_placed(p):
+            unchecked.append((p, "?", "transaction"))
+            continue
         if pkg is None:
             run.append({"kind": "suid_unpackaged", "path": p, "st": st, "level": 4})
             continue
@@ -3326,14 +3447,89 @@ def _signature(root: str = "") -> tuple:
 
 
 FULL_EVERY_S = 3600.0   # el recálculo completo de respaldo (también lo que ninguna firma ve: un servicio arrancado a mano)
+SETTLE_GAP_S = 15.0     # con un set-uid recién instalado por juzgar, cada cuánto se vuelve a mirar
 WATCH_GAP_S = 120.0     # dos recálculos seguidos por lo vigilado: un respiro entre ellos
 HISTORY_EVERY_S = 600.0   # reading the history of logins of the server (journalctl and last): a breather between two
 NEW_SEV = {4: "crit", 3: "high", 2: "med", 1: "info", 0: "info"}   # §9-5: lo de nivel 0-1 queda en el resumen
 # lo que también decide qué corre root (y no está en el índice): las carpetas que habilitan servicios y el cron de root
 WATCH_EXTRA = ("/etc/systemd/system", "/var/spool/cron/crontabs", "/var/spool/cron")
 _ACCT0 = {"sig": None, "watch": None, "paths": (), "full_at": None, "cost_s": None, "suid": None, "suid_scan": None,
-          "sudo_out": None, "why": None, "scan_seen": None, "logins": None, "back": {}, "hist_at": None}
+          "sudo_out": None, "why": None, "scan_seen": None, "logins": None, "back": {}, "hist_at": None, "settling": False, "runs": frozenset()}
 _acct: dict = dict(_ACCT0)
+_asked_setuid: set[str] = set()
+
+
+def ask_setuid(paths) -> None:
+    """Un set-uid que acaba de aparecer (auditd, el vigía de ficheros): el nivel de las cuentas se mira en este barrido,
+    sin esperar al recorrido del disco."""
+    _asked_setuid.update(p for p in paths if isinstance(p, str) and p.startswith("/"))
+
+
+def _files_put(name: str) -> list[str]:
+    """Los ficheros que trae un paquete instalado (con rpm, solo los que su cabecera pone set-uid)."""
+    from arx.modules import pkgdb
+    if pkgdb.backend() == "rpm":
+        from arx.modules import rpmdb
+        base = rpmdb.db()
+        return [f.path for h in (base.headers_of(name) if base else ()) for f in h.files() if f.mode & stat.S_ISUID]
+    out: list[str] = []
+    for n in _lists_of(name):
+        try:
+            with open(os.path.join(pkgdb.INFO_DIR, n), "rb") as fh:
+                out += fh.read().decode("utf-8", "surrogateescape").split("\n")
+        except OSError:
+            continue
+    return [p for p in out if p.startswith("/")]
+
+
+def _lists_of(name: str) -> list[str]:
+    from arx.modules import pkgdb
+    out = []
+    for arch in {str(v["arch"]) for v in _dpkg_status().values() if v["name"] == name}:
+        out += [n for n in (f"{name}:{arch}.list", f"{name}.list") if os.path.exists(os.path.join(pkgdb.INFO_DIR, n))]
+    return out
+
+
+def _dpkg_status() -> dict:
+    from arx.modules import pkgseal
+    return pkgseal._status_cached()
+
+
+def _fresh_setuid(now: float) -> bool:
+    """¿Hay un set-uid que el último recálculo no conocía? Mira solo lo pedido (ask_setuid) y lo que dejaron las
+    instalaciones que han cerrado desde entonces, y lo suma a la lista."""
+    if _acct["full_at"] is None:
+        return False   # el primer recálculo recorre el disco: lo pedido se mira en el siguiente
+    from arx.modules import pkgdb, pkgstory, triage, vitals
+    asked = set(_asked_setuid)
+    _asked_setuid.clear()
+    seen = set()
+    try:
+        for r in pkgstory.installs(now):
+            if r["t1"] is None:
+                continue
+            key = (r["key"], r["t1"])
+            seen.add(key)
+            if key not in _acct["runs"]:
+                asked.update(p for name in r["packages"] for p in _files_put(name))
+        _acct["runs"] = frozenset(seen)
+        known = {p for p, _pkg in _acct["suid"] or ()}
+        new = [p for p in sorted(asked - known) if (st := _lstat(p)) is not None and stat.S_ISREG(st.st_mode)
+               and st.st_uid == 0 and st.st_mode & stat.S_ISUID]
+        own = {os.path.realpath(p) for p in triage._arx_paths()} if new else set()
+        new = [p for p in new if os.path.realpath(p) not in own]
+        if not new:
+            return False
+        try:
+            owners = pkgdb.owners(new)
+        except Exception:  # noqa: BLE001 - sin respuesta no se acusa a nadie por no tener paquete
+            owners = {p: "?" for p in new}
+        if _acct["suid"] is not None:
+            _acct["suid"] = _acct["suid"] + [(p, owners.get(p)) for p in new]
+        return True
+    except Exception as _err:  # noqa: BLE001 - queda la pasada horaria
+        vitals.swallowed("users.fresh_setuid", _err)
+        return False
 
 
 def _watch_sig(keys) -> tuple:
@@ -3375,9 +3571,19 @@ def _suid_now(why: str) -> list:
     recent = bool(c) and time.monotonic() - c[0] < FULL_EVERY_S
     if recent and list(c[1][1]) != _acct["suid_scan"] or _acct["suid"] is None or why == "periodic":
         found = suid_root(c[1] if recent else None)
+        have = {p for p, _st, _pkg in found}   # lo que se sumó después de ese recorrido, si sigue ahí
+        found += [(p, st, pkg) for p, pkg in _acct["suid"] or () if p not in have and (st := _lstat(p)) is not None
+                  and st.st_uid == 0 and st.st_mode & stat.S_ISUID]
         _acct["suid"] = [(p, pkg) for p, _st, pkg in found]
         _acct["suid_scan"] = list(recon._suid_cache[1][1]) if recon._suid_cache else None
         return found
+    if why == "settling" and any(pkg is None for _p, pkg in _acct["suid"]):   # a medio colocar aún no tenía dueño
+        from arx.modules import pkgdb
+        try:
+            owners = pkgdb.owners([p for p, pkg in _acct["suid"] if pkg is None])
+            _acct["suid"] = [(p, owners.get(p) if pkg is None else pkg) for p, pkg in _acct["suid"]]
+        except Exception:  # noqa: BLE001 - sin respuesta, como estaban
+            pass
     out = []
     for p, pkg in _acct["suid"]:
         st = _lstat(p)
@@ -3401,6 +3607,8 @@ def _recalc_why(now: float, sig) -> str | None:
         return "setuid"   # un recorrido nuevo (el del guardián o el periódico) ve otra lista
     if now - _acct["full_at"] >= FULL_EVERY_S:
         return "periodic"
+    if _acct["settling"] and now - _acct["full_at"] >= max(SETTLE_GAP_S, 20 * float(_acct["cost_s"] or 0)):
+        return "settling"
     calm = _acct["why"] != "paths" or now - _acct["full_at"] >= WATCH_GAP_S
     if calm and _watch_sig(_acct["paths"]) != _acct["watch"]:
         return "paths"   # lo que cambia sin parar (una carpeta con subidas) recalcula como mucho cada WATCH_GAP_S
@@ -3420,13 +3628,16 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
         return []   # como el inventario: lo que Arx recuerda de las cuentas, solo como root (el guardián)
     now = time.time() if now is None else now
     sig = _signature()
+    fresh = _fresh_setuid(now)
     why = _recalc_why(now, sig)
+    if fresh and why in (None, "paths", "settling"):
+        why = "setuid"
     if why is None:
         return []
     t0 = time.monotonic()
     if ctx_factory is None:
         extra: dict = {} if base is None else {"base": base}
-        if why in ("paths", "setuid", "login") and _acct["sudo_out"] is not None:
+        if why in ("paths", "setuid", "settling", "login") and _acct["sudo_out"] is not None:
             extra["sudo_out"] = dict(_acct["sudo_out"])   # sudoers y grupos no cambiaron: sudo -l diría lo mismo
         ctx = context(now=now, logins={}, suid=_suid_now(why), **extra)
     else:
@@ -3463,7 +3674,8 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
     _acct["last_accounts"] = [{k: a[k] for k in ("name", "uid", "level", "signals")} for a in accounts]
     _acct.update(sig=sig, paths=keys, watch=watch, full_at=now, cost_s=cost, why=why,
                  sudo_out=ctx.get("sudo_out") if ctx_factory is None else None,
-                 scan_seen=recon._suid_cache[0] if recon._suid_cache else None)
+                 scan_seen=recon._suid_cache[0] if recon._suid_cache else None,
+                 settling=any(w == "transaction" for _p, _o, w in ctx.get("unchecked_setuid") or []))
     return out
 
 

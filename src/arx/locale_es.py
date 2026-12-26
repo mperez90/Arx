@@ -16180,6 +16180,50 @@ ES = {
         'el gate de Arx aún está comprobando el programa que lo pide: repite la misma orden dentro de un minuto',
     "Arx's gate did not authorize it: it needs an Arx account (run it again and authorize it, or open the window first:  sudo arx protect unlock)":
         'el gate de Arx no lo autorizó: hace falta una cuenta de Arx (repítela y autorízala, o abre antes la ventana:  sudo arx protect unlock)',
+    "{what} was installed (signed repository; {manager}, started by {who})":
+        'se instaló {what} (repositorio firmado; {manager}, lanzado por {who})',
+    "{what} was installed (signed repository; {manager})":
+        'se instaló {what} (repositorio firmado; {manager})',
+    "{what} was updated (signed repository; {manager}, started by {who})":
+        'se actualizó {what} (repositorio firmado; {manager}, lanzado por {who})',
+    "{what} was updated (signed repository; {manager})":
+        'se actualizó {what} (repositorio firmado; {manager})',
+    "system account {names}":
+        "cuenta de sistema {names}",
+    "system account {names} (it cannot log in)":
+        'cuenta de sistema {names} (sin acceso)',
+    "system account {name} (with the shell {shell}, but with no password or keys to log in with)":
+        'cuenta de sistema {name} (con shell {shell}, pero sin contraseña ni llaves con que entrar)',
+    "{what} was removed ({manager}, started by {who})":
+        'se quitó {what} ({manager}, lanzado por {who})',
+    "{what} was removed ({manager})":
+        'se quitó {what} ({manager})',
+    "port {names}":
+        'puerto {names}',
+    "with it went {names}":
+        'con él se fue: {names}',
+    "{n} watched files":
+        '{n} ficheros vigilados',
+    "only what belonged to the package went with it; anything else that is missing has its own alert":
+        'con él se fue solo lo que era del paquete; cualquier otra cosa que falte tiene su propio aviso',
+    "{names} protects or logs this server: check that somebody here wanted to remove it":
+        '{names} protege o registra este servidor: comprueba que alguien de aquí quería quitarlo',
+    "a package was removed with the package manager: whether it was still needed is your call":
+        'se quitó un paquete con el gestor de paquetes: si aún hacía falta lo decides tú',
+    "service {names}":
+        'servicio {names}',
+    "local port {names}":
+        'puerto local {names}',
+    "port {names} is now open to the network":
+        'queda abierto a la red el puerto {names}',
+    "everything it left on the server belongs to the package and is intact; whatever did not match has its own alert":
+        'todo lo que dejó en el servidor es del paquete y está intacto; lo que no cuadró tiene su propio aviso',
+    "{names} gives remote access or carries traffic elsewhere: check that somebody here wanted it":
+        '{names} da acceso remoto o lleva tráfico a otro sitio: comprueba que alguien de aquí lo quería',
+    "anyone who reaches this server on the network can reach it: if it should not be so, close the port or limit it in its configuration":
+        'cualquiera que llegue a este servidor por la red llega a él: si no debe ser así, cierra el puerto o limítalo en su configuración',
+    "a signed package was installed: whether it belongs here is your call":
+        'se instaló un paquete firmado: si debe estar aquí lo decides tú',
     'the container of {image}':
         'el contenedor de {image}',
     'started by {who} with «{cmd}»':
