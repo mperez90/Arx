@@ -16217,7 +16217,7 @@ class StopPolicy:
     def _window(self, st: dict | None) -> bool:
         """¿Está abierta la ventana de una cuenta (arx protect unlock), la del gate que este proceso sigue? `st`: lo que
         ese gate acaba de contestar."""
-        if not window_open(st):
+        if not followed_window(st):
             return False
         # antes: `None in {None}` daba por buena cualquier ventana de un gate con cuentas
         return True if st.get("accounts") else bool(st.get("word") and st.get("word") in {w for w in self._words() if w})
@@ -20908,7 +20908,7 @@ def gate_trusted(st: dict) -> bool:
     return st.get("started") == started or st.get("accounts") == acc
 
 
-def window_open(st: dict | None) -> bool:
+def followed_window(st: dict | None) -> bool:
     """¿Dice el gate que hay una ventana abierta (arx protect unlock) y, si hay cuentas, es el gate que se ha seguido?"""
     if not isinstance(st, dict) or not st.get("unlocked_until") or float(st["unlocked_until"]) <= time.time():
         return False
@@ -21478,7 +21478,7 @@ def _let_go(st: dict | None) -> bool:
     """¿Dice el gate que una cuenta tiene abierta una ventana o apagó la autoprotección? Entonces los drop-ins no van."""
     if not isinstance(st, dict):
         return False
-    return window_open(st) or (st.get("off_vouched") is True and gate_trusted(st))
+    return followed_window(st) or (st.get("off_vouched") is True and gate_trusted(st))
 
 
 def _put_back(st: dict | None) -> tuple[bool | None, dict | None]:
@@ -21510,7 +21510,7 @@ def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool |
     if not isinstance(st, dict) and wait:
         return []   # el gate vivo no contesta: puede haber una ventana abierta; el barrido siguiente
     st = st if isinstance(st, dict) else {}
-    if window_open(st):
+    if followed_window(st):
         # la hora en que se vio abierta, no la de su fin: cerrada antes de tiempo (protect lock), ese fin aún no ha llegado
         # y lo que quitó tu ventana se daba por quitado sin la palabra
         _seen_window["at"] = time.time()
