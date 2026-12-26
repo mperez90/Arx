@@ -219,9 +219,10 @@ class GuardResilienceTests(unittest.TestCase):
 
     def test_a_broken_sensor_does_not_leave_the_host_unguarded(self):
         """Un vaccines.json dañado lanzaría en cada barrido: quedaría una guardia ciega."""
-        from arx.modules import dnsearly, pressure
+        from arx.modules import born, dnsearly, pressure
         base = {"meta": {}, "sets": {}, "integrity": {}}
         with mock.patch.object(self.v, "findings", side_effect=ValueError("dañado")), \
+             mock.patch.object(born, "candidates", lambda exists=None: {}), \
              mock.patch.object(pressure, "check", lambda counters: []), \
              mock.patch.object(dnsearly, "findings", lambda: []), \
              mock.patch.object(self.s, "detect_uid0_accounts", side_effect=OSError("x")), \
