@@ -2817,6 +2817,8 @@ def _network_paths(seen: list) -> list[dict]:
             text = tr("a program of this account holds a tunnel towards another network: {detail}", detail=detail)
         elif kind == "raw_socket":
             text = tr("a program of this account writes its own network packets: {detail}", detail=detail)
+        elif kind == "remote_access":
+            text = tr("a program of this account lets somebody in from outside: {detail}", detail=detail)
         else:
             level = 2
             text = tr("a program of this account talks with the outside in a way Arx warned about: {detail}", detail=detail)

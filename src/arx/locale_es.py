@@ -14034,6 +14034,38 @@ ES = {
         "sin cuenta",
     "a program of this account holds a tunnel towards another network: {detail}":
         "un programa de esta cuenta tiene un túnel hacia otra red: {detail}",
+    "a remote access program is normal when somebody of yours installed it: check who did and which account it runs as":
+        "un programa de acceso remoto es normal cuando lo instaló alguien tuyo: mira quién lo hizo y con qué cuenta corre",
+    "; the connection said it was for {name}, which is not what this server asked for":
+        "; la conexión decía que era para {name}, que no es lo que preguntó este servidor",
+    "its program is in a folder for temporary files, or its file is no longer there":
+        "su programa está en una carpeta de ficheros temporales, o su fichero ya no está",
+    "its file has the name of another program":
+        "su fichero tiene el nombre de otro programa",
+    "it runs as the account of a service":
+        "corre con la cuenta de un servicio",
+    "a service started it that is another program":
+        "lo arrancó un servicio que es otro programa",
+    "it runs inside a container that is made for something else":
+        "corre dentro de un contenedor que está hecho para otra cosa",
+    "the account {name}":
+        "la cuenta {name}",
+    "{who} called {tool}, a service that gives access to this server from outside":
+        "{who} llamó a {tool}, un servicio que da acceso a este servidor desde fuera",
+    "{who} runs {tool} ({program}), which gives access to this server from outside without opening a port":
+        "{who} ejecuta {tool} ({program}), que da acceso a este servidor desde fuera sin abrir un puerto",
+    "{who} runs {program}, which keeps a connection to the outside open and through it enters this same server":
+        "{who} ejecuta {program}, que mantiene abierta una conexión con fuera y por ella entra en este mismo servidor",
+    "Somebody is entering this server through it now":
+        "Alguien está entrando ahora por él en este servidor",
+    "Also, {reason}":
+        "Además, {reason}",
+    "it was installed from its package and is now in the list of what is normal here: if nobody of yours did it, remove it":
+        "se instaló desde su paquete y ya está en la lista de lo normal aquí: si no lo hizo nadie tuyo, quítalo",
+    "whoever controls the other end can enter this server past its firewall: if it is yours, arx accept; if not, stop the program and find out who put it there":
+        "quien controle el otro extremo puede entrar en este servidor sin pasar por su cortafuegos: si es tuyo, arx accept; si no, para el programa y averigua quién lo puso",
+    "a program of this account lets somebody in from outside: {detail}":
+        "un programa de esta cuenta deja entrar a alguien desde fuera: {detail}",
     "a program of this account writes its own network packets: {detail}":
         "un programa de esta cuenta escribe sus propios paquetes de red: {detail}",
     "a program of this account talks with the outside in a way Arx warned about: {detail}":

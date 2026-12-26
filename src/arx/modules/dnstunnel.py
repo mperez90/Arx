@@ -164,6 +164,8 @@ _pending: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()  #
 # consulta que salió de este host (la misma conversación con el mismo servidor)
 _asked: "collections.OrderedDict[tuple, float]" = collections.OrderedDict()
 _resolved: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()   # ip → (dominio, cuándo)
+NAMES_MAX, NAMES_PER_IP = 4096, 8
+_names: "collections.OrderedDict[str, dict]" = collections.OrderedDict()      # ip → {nombre entero: cuándo}
 _state = {"queries": 0, "responses": 0, "listening": False, "since": None, "told": {}, "told_doh": {},
           "evicted": [], "evicted_total": 0}
 _doh_nets: list = []
@@ -893,6 +895,7 @@ def _answered(qid: int, name: str, rcode: int) -> None:
 
 
 def note_response(packet: bytes, now: float | None = None) -> tuple | None:
+    from arx.modules import tlswire
     r = response_of(packet)
     if not r:
         return None
@@ -905,9 +908,11 @@ def note_response(packet: bytes, now: float | None = None) -> tuple | None:
             _state["unasked"] = _state.get("unasked", 0) + 1
             return r
         dom = dnswatch.registrable(name)
+        whole = dom if tlswire.desktop_uids() else name   # con un escritorio, solo el dominio
         for ip in ips[:8]:
             _resolved.pop(ip, None)
             _resolved[ip] = (dom, now)
+            _name_at(ip, whole, now)
         while len(_resolved) > RESOLVED_MAX:
             _resolved.popitem(last=False)
     return r
@@ -938,6 +943,27 @@ def adopt(ip: str, now: float | None = None) -> None:
             _resolved.setdefault(ip, (dom, now))
             while len(_resolved) > RESOLVED_MAX:
                 _resolved.popitem(last=False)
+
+
+def _name_at(ip: str, name: str, now: float) -> None:
+    """Los últimos nombres enteros con los que este host llegó a esa dirección, NAMES_PER_IP como mucho (0.1.3)."""
+    held = _names.pop(ip, None) or {}
+    held.pop(name, None)
+    held[name] = now
+    while len(held) > NAMES_PER_IP:
+        held.pop(next(iter(held)))
+    _names[ip] = held
+    while len(_names) > NAMES_MAX:
+        _names.popitem(last=False)
+
+
+def names_of(ip: str, now: float | None = None) -> list[str]:
+    """Por qué nombres preguntó este host las últimas 24 h y le dieron esa dirección; el último, al final."""
+    from arx.modules import selfnet
+    now = time.time() if now is None else now
+    ip = selfnet.canon(ip) or str(ip)
+    with _lock:
+        return [n for n, at in (_names.get(ip) or {}).items() if 0 <= now - at <= RESOLVED_TTL_S]
 
 
 def domain_of(ip: str, now: float | None = None) -> str | None:
