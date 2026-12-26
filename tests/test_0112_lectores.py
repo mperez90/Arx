@@ -1189,15 +1189,78 @@ class TheKeysArxSignsWith(_Server):
             self.assertIn(f"/{name}", f["why"])
         self.assertNotIn("arx accept", f["why"])
 
-    def test_anyone_else_is_critical_one_for_each_key(self):
+    def test_anyone_else_is_critical_one_for_the_program_with_every_key(self):
+        """FP (copias): uno por programa, con todo lo que quiso leer, también de una vez."""
         got = [self.on(name, "/usr/bin/cat") for name in ("node.key", "witness.key", "tpm-auth.key")]
         self.assertEqual([f["sev"] for f in got], ["crit"] * 3)
         self.assertIn("llave de firma de Arx node.key", got[0]["detail"])
         self.assertIn("llave de firma de Arx witness.key", got[1]["detail"])
         self.assertIn("TPM", got[2]["detail"])
         self.assertIn("firma Arx", got[0]["why"])
-        self.assertEqual(len({f["fp_key"] for f in got}), 3)
+        self.assertEqual(len({f["fp_key"] for f in got}), 1)                  # el mismo programa: un solo aviso
         self.assertNotIn("códigos", got[0]["detail"] + got[0]["why"])
+        batch = [{**self.ev("/usr/bin/cat", codes=False), "target": self.ino[n]}
+                 for n in ("node.key", "witness.key", "tpm-auth.key")] + [self.ev("/usr/bin/cat")]
+        one = selfprotect.findings(batch)
+        self.assertEqual(len(one), 1)
+        for n in ("node.key", "witness.key", "tpm-auth.key", "gate-totp.json"):
+            self.assertIn(n, one[0]["detail"])
+        self.assertIn("12 vez/veces", one[0]["detail"])                       # 3 de cada uno
+        self.assertIn("llaves con las que firma Arx", one[0]["why"])
+
+    def test_the_gate_hands_a_whole_batch_over_together(self):
+        """FP (copias, en el campo): el gate repartía sus eventos de uno en uno y el último tapaba a los demás."""
+        from arx.modules import gate
+        batch = [self.ev("/usr/bin/restic")] + [{**self.ev("/usr/bin/restic", codes=False), "target": self.ino[n]}
+                                                 for n in ("node.key", "witness.key")]
+        got = [f for f in gate.findings(batch) if f["kind"] in ("self_secrets_read", "self_tamper")]
+        self.assertEqual(len(got), 1)
+        for n in ("gate-totp.json", "node.key", "witness.key"):
+            self.assertIn(n, got[0]["detail"])
+
+    def test_one_process_is_recognised_once_for_all_its_tries(self):
+        """FP (borg, en el campo): un intento que se quedó sin reconocer (el presupuesto del minuto) es del mismo
+        programa que otro del mismo proceso: no un crítico aparte."""
+        turns = iter([True] + [False] * 20)
+        batch = [self.ev("/usr/bin/restic")] + [{**self.ev("/usr/bin/restic", codes=False), "target": self.ino[n]}
+                                                 for n in ("node.key", "witness.key")]
+        with mock.patch.object(secretreads, "_in_time", lambda now=None: next(turns)):
+            got = selfprotect.findings(batch)
+        self.assertEqual([(f["kind"], f["sev"]) for f in got], [("self_secrets_read", "high")])
+        self.assertIn("witness.key", got[0]["detail"])
+
+    def test_what_it_hits_on_another_day_is_still_the_same_alert(self):
+        """El recordatorio es del programa: lo primero que se le vio, quisiera lo que quisiera leer."""
+        first = self.said(self.ev("/usr/bin/restic"))
+        self.later(3)
+        again = self.on("node.key")
+        self.assertEqual(again["fp_key"], first["fp_key"])
+
+    def test_a_backup_tool_is_one_alert_with_all_it_hit_and_excludes_them_all(self):
+        """FP (copias): borg, restic o rsnapshot que tropiezan con los códigos y con las llaves de una vez: un aviso,
+        con todos, sin «arx accept» (con una llave de Arx no vale) y la línea que excluye toda la lista del núcleo,
+        también lo que aún no está en el disco."""
+        batch = [self.ev("/usr/bin/restic")] + [{**self.ev("/usr/bin/restic", codes=False), "target": self.ino[n]}
+                                                 for n in ("node.key", "witness.key")]
+        got = selfprotect.findings(batch)
+        self.assertEqual([(f["kind"], f["sev"]) for f in got], [("self_secrets_read", "high")])
+        for n in ("gate-totp.json", "node.key", "witness.key"):
+            self.assertIn(n, got[0]["detail"])
+        self.assertNotIn("arx accept", got[0]["why"])
+        self.assertEqual(got[0].get("set"), "secret_readers")                 # lo de los códigos se puede aceptar
+        from arx import statefile
+        for e in statefile._ENTRIES:
+            if e.kernel_guarded:
+                self.assertIn("/" + e.name.replace("{}", "*"), got[0]["why"], e.name)   # logchain.*, node.x25519…
+        later = [{**self.ev("/usr/bin/restic", codes=False), "target": self.ino["node.key"]}, self.ev("/usr/bin/restic")]
+        merged = selfprotect.findings(later)                                   # las llaves primero: se acepta igual
+        self.assertEqual((len(merged), merged[0].get("set")), (1, "secret_readers"))
+        self.assertTrue(merged[0]["item"].endswith("|gate-totp.json"))
+        for tool in ("borg", "restic", "rsnapshot"):
+            line = secretreads.exclusion(tool, secretreads.guarded_files())
+            for e in statefile._ENTRIES:
+                if e.kernel_guarded:
+                    self.assertIn(e.name.replace("{}", "*"), line, (tool, e.name))
 
     def test_the_gate_says_which_when_it_was_written_again(self):
         f = self.on("ya-no-esta", "/usr/bin/cat", file="logchain.key")
