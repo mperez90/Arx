@@ -35,6 +35,11 @@ class Base(unittest.TestCase):
         p = mock.patch.object(selfprotect, "SHUTDOWN_MARK", os.path.join(self.d, "shutdown-seen"))
         p.start()
         self.addCleanup(p.stop)
+        # el gate que el guardián ha seguido es de todo el proceso: aquí, ninguno todavía
+        p = mock.patch.dict(selfprotect._gate_seen, {"started": None, "accounts": None, "tainted": False, "down": False},
+                            clear=True)
+        p.start()
+        self.addCleanup(p.stop)
         self.addCleanup(gate._rested.clear)
         self.addCleanup(config._rest.update, on=False)   # el reposo del disco de un apagado es de todo el proceso
 
