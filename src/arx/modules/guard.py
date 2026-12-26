@@ -41,7 +41,7 @@ from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, cnsilence, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, vitals, webroots)
-from arx.modules import authorwatch, fusefence, hangguard, origin, pymods
+from arx.modules import authorwatch, fusefence, hangguard, origin, pymods, riskbook
 from arx.textio import textlines   # 0.1.2 · límites (L4-7, L4-8)
 from arx.statelock import serialized
 from arx.modules import treeops
@@ -105,7 +105,7 @@ SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio
 # la base se selle sola. Las muestras las toma el propio guardián, una por hora (antes, arx-learn.timer, y sin guardia).
 LEARN_SAMPLE_S = 3600
 LEARNING_KINDS = frozenset({
-    "past_root", "canary", "log_tamper", "actions_log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
+    "past_root", "canary", "log_tamper", "actions_log_tamper", "risk_book_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
     "table_emptied", "nft_table_changed", "cut_late",
     "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
     "uid0_account", "ptrace_attach", "gate_denied", "gate_pending", "gate_avalanche", "sigma", "log_injection", "block_decisions",
@@ -130,7 +130,7 @@ LEARNING_KINDS = frozenset({
     "account_new_powerful", "account_new", "account_level_changed",
     "package_removed", "package_installed",   # las cuentas y los puertos que trajo un paquete firmado, en un solo incidente
     # an account with signals that do not fit, and the work windows: they do not depend on what is normal here either
-    "account_suspicious", "work_window_opened", "work_window_closed"})
+    "account_suspicious", "account_unusual", "work_window_opened", "work_window_closed"})
 # 0.1.3 (F1, §9-5): de las cuentas, a los canales va lo de nivel 2 o más (medio); lo de nivel 0-1 queda en el resumen
 ACCOUNT_PUSH_KINDS = frozenset({"account_new_powerful", "account_new", "account_level_changed", "work_window_opened",
                                 "work_window_closed"})
@@ -1342,6 +1342,9 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     # W7: fuerza bruta contra web, FTP, Samba y PostgreSQL, y accesos con éxito desde orígenes nuevos
     from arx.modules import smbwatch
     out += _quietly(smbwatch.sweep, [])   # H4 (campo rc3): la de Samba que Samba no escribe, por sus conexiones
+    from arx.modules import authlogs, authwatch
+    out += _quietly(authlogs.scan, [])    # 0.1.3 · B51: correo, bases de datos, VPN y formularios, por sus registros
+    out += _quietly(authwatch.sweep, [])  # y las bases de datos que no escriben sus fallos, por lo que contestan
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
     out += _quietly(telegram.findings, [])                        # otro programa lee los mensajes del bot
     out += _quietly(lambda: _kcover(sets), [])                    # 0.1.2: escaladas, memoria, montajes, BPF, T1554
@@ -1837,6 +1840,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
     from arx.modules import users   # 0.1.3 (F1, §9-5): cada cuenta nueva y cada cambio de nivel (con las rutas del servidor)
+    findings += _quietly(riskbook.findings, [])   # 0.1.3 (B48): the 90-day book (that of an account, in its signals)
     _quietly(lambda: users.ask_setuid([(f.get("target") or {}).get("path") for f in findings
                                        if f.get("kind") == "suid_new"]), None)
     findings += _quietly(lambda: users.account_findings(base=base), [])
@@ -1844,6 +1848,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     from arx.modules import actionlog   # 0.1.3 (F2): what each account did, attributed and chained
     with sec("sweep.actions"):
         findings += _quietly(lambda: actionlog.collect(cfg), [])
+        from arx.modules import accthabits   # 0.1.3 (B49): a visit that does not look like the account
+        findings += _quietly(lambda: accthabits.findings(cfg, enforce=enforce), [])
     from arx.modules import workwin   # 0.1.3 (decision 7): each work window, when it opens and when it closes
     findings += _quietly(workwin.findings, [])
     try:   # 0.1.2 · lim-kernel: con --enforce y la base madura, kshield niega también a los servicios no aprendidos
@@ -3754,6 +3760,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # M5.4b: un `journalctl -f`, no uno por barrido (con un apagado sin terminar, no: tiene abierto el diario)
         following = False if resting else _quietly(sensors.follow_start, False)
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
+        from arx.modules import authaudit   # B63: sin journald, los accesos que el núcleo entrega con quien los manda
+        authaudit.arm(_wakeup)
         from arx.modules import crowdsec
         if _quietly(crowdsec.start, False):
             print(tr("  CrowdSec: applying its decisions from {lapi}", lapi=crowdsec.settings()["lapi"]))

@@ -1728,6 +1728,7 @@ Las claves:
 | `ai.steps_per_hour` | 1–10000 | 60 | como mucho estas consultas del operador IA por hora |
 | `autonomy.decide_after_s` | 0–3600 | 60 | segundos que Arx te espera antes de decidir solo sobre un proceso retenido |
 | `autonomy.mode` | autonomous / assisted | autonomous | una intrusión confirmada: se contiene en el acto (autonomous) o después de preguntarte (assisted) |
+| `accounts.unusual_visit` | book / ask / hold | book | una cuenta que entra como siempre y hace lo que nunca hizo, como root o siendo de las que administran: guardarlo en su historia (book), preguntarlo además por los canales (ask), o también congelar sus sesiones si nadie responde en 5 minutos (hold, con `--enforce`) |
 | `channels.loosen` | confirm / code | confirm | lo que afloja, pedido desde Telegram o la consola: se confirma desde otro sitio (confirm) o basta el código del canal (code) |
 | `crowdsec.lapi` | texto | http://127.0.0.1:8080 | dirección de la API de CrowdSec cuyas decisiones aplica Arx |
 | `crowdsec.off` | true / false | false | dejar de aplicar las decisiones de CrowdSec (la clave sigue guardada) |

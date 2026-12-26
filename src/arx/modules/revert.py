@@ -31,7 +31,7 @@ PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._:-]{0,127}$")
 VER_RE = re.compile(r"^[A-Za-z0-9.+~:_-]{1,64}$")
 UNIT_RE = re.compile(r"^[A-Za-z0-9@_.:\\-]{1,200}\.(?:service|socket|timer|path|mount|target)$")
 CONTEXT_ONLY = frozenset({"container_cmd", "service_cmd", "service_run", "sudo", "su", "loginuid_change", "many",
-                          "account_lock", "account_unlock"})
+                          "account_lock", "account_unlock", "ssh_out"})
 NEVER_DEFAULT = N_("only if you name it")
 WARN = {"changed_since": N_("changed since by {who}: reverting it would undo that too"),
         "weak": N_("weak: {why}"),

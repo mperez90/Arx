@@ -1713,6 +1713,7 @@ The keys:
 | `ai.steps_per_hour` | 1–10000 | 60 | at most this many queries of the AI operator an hour |
 | `autonomy.decide_after_s` | 0–3600 | 60 | seconds Arx waits for you before deciding a held process on its own |
 | `autonomy.mode` | autonomous / assisted | autonomous | a confirmed intrusion: contained at once (autonomous) or after asking you (assisted) |
+| `accounts.unusual_visit` | book / ask / hold | book | an account that enters as always and does what it never did, as root or being one that administers: keep it in its history (book), ask on the channels too (ask), or also freeze its sessions if nobody answers in 5 minutes (hold, with `--enforce`) |
 | `channels.loosen` | confirm / code | confirm | what loosens, asked from Telegram or the console: confirmed from somewhere else (confirm) or done with the channel's code (code) |
 | `crowdsec.lapi` | text | http://127.0.0.1:8080 | address of the CrowdSec API whose decisions Arx applies |
 | `crowdsec.off` | true / false | false | stop applying CrowdSec decisions (the key stays saved) |

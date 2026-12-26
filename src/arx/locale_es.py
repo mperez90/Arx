@@ -5293,8 +5293,8 @@ ES = {
         'esta cuenta nunca había entrado en este servicio desde esa red',
     '{user} logged into {service} from {ip} right after {n} failed attempts from there':
         '{user} entró en {service} desde {ip} justo después de {n} intentos fallidos desde allí',
-    'a password that was guessed: whoever tried it is now inside with that account':
-        'una contraseña adivinada: quien la probaba ya está dentro con esa cuenta',
+    'a password that was guessed: whoever tried it is now inside with that account. Change that password and close its sessions':
+        'una contraseña adivinada: quien la probaba ya está dentro con esa cuenta. Cambia esa contraseña y cierra sus sesiones',
     'block the source IP in the firewall (temporary, auto-expires) and tell you':
         'bloquear la IP de origen en el cortafuegos (temporal, caduca sola) y avisarte',
     'the password worked after a burst of failures: change it; the block buys time':
@@ -16462,4 +16462,122 @@ ES = {
         'registrar y avisar (un puerto que eligió el núcleo, ya cerrado)',
     'the program will get another number next time: blocking this one would contain nothing':
         'el programa recibirá otro número la próxima vez: bloquear este no contendría nada',
+    '90-day record: {who}, a step of {what} ({step})':
+        'registro de 90 días: {who}, un paso de {what} ({step})',
+    '90-day record: {who}, steps that no longer count: {n}':
+        'registro de 90 días: {who}, pasos que ya no cuentan: {n}',
+    '90-day record: a finding that a person accepted will not count as a step':
+        'registro de 90 días: un hallazgo que una persona aceptó no contará como paso',
+    'the date moved {n} days at once: the 90-day record keeps all its steps until the new date has held for a day':
+        'la fecha se movió {n} días de golpe: el registro de 90 días conserva todos sus pasos hasta que la fecha nueva se '
+        'mantenga un día',
+    'a clock that jumps, or a server that was off, must not make the earlier steps expire: if the server was running, look '
+    'at who changed the date':
+        'un reloj que salta, o un servidor que estuvo apagado, no debe hacer caducar los pasos anteriores: si el servidor '
+        'estaba encendido, mira quién cambió la fecha',
+    'log, and nothing is forgotten until the date has held for a day':
+        'se registra, y no se olvida nada hasta que la fecha se mantenga un día',
+    'a date that jumps must not make the earlier steps expire: if the server was running, look at who changed it':
+        'una fecha que salta no debe hacer caducar los pasos anteriores: si el servidor estaba encendido, mira quién la '
+        'cambió',
+    'the 90-day record of steps is gone':
+        'el registro de pasos de 90 días ha desaparecido',
+    'the 90-day record of steps does not carry the seal of Arx':
+        'el registro de pasos de 90 días no lleva el sello de Arx',
+    'the 90-day record of steps is older than what the incident log says':
+        'el registro de pasos de 90 días es anterior a lo que dice el registro de incidentes',
+    '{what}: Arx made it again from the chained incident log ({n} subjects)':
+        '{what}: Arx lo ha rehecho con el registro encadenado de incidentes ({n} sujetos)',
+    'someone who comes back little by little gains if the server forgets the earlier steps: look at who was root when it changed':
+        'a quien vuelve poco a poco le conviene que el servidor olvide los pasos anteriores: mira quién era root cuando cambió',
+    # 0.1.3 (B49): lo que una cuenta no había hecho nunca
+    'as root for the first time: {what}': 'como root por primera vez: {what}',
+    'programs from {folder}': 'programas de {folder}',
+    'many machines on the same day': 'muchas máquinas en un mismo día',
+    'ssh to {host}': 'ssh a {host}',
+    'work at {hour}': 'trabajo a las {hour}',
+    'account {user} did several things it had never done, within a week: {list}. Nothing to do on its own: it is kept with the history of that account':
+        'la cuenta {user} hizo varias cosas que no había hecho nunca, en una misma semana: {list}. Por sí solo no hay que hacer nada: queda en la historia de esa cuenta',
+    'it entered as always, but this is not what it does here: if it is that person, say it is legitimate; if not, contain the account':
+        'entró como siempre, pero esto no es lo que hace aquí: si es esa persona, di que es legítimo; si no, contén la cuenta',
+    'If nobody answers in {n} minutes, its sessions are frozen until someone does':
+        'Si nadie responde en {n} minutos, sus sesiones quedan congeladas hasta que alguien lo haga',
+    'account {user} is doing today what it had never done: {list}':
+        'la cuenta {user} está haciendo hoy lo que no había hecho nunca: {list}',
+    'saying it is legitimate thaws them; contain the account if it is not that person':
+        'decir que es legítimo las descongela; contén la cuenta si no es esa persona',
+    'nobody answered about account {user}: its sessions are frozen, as they were':
+        'nadie respondió sobre la cuenta {user}: sus sesiones están congeladas, tal como estaban',
+    'Its containment stays, because someone added to it: arx users contain {name} --undo':
+        'Su contención se queda, porque alguien le añadió algo: arx users contain {name} --undo',
+    'Its sessions run again.': 'Sus sesiones vuelven a funcionar.',
+    '⚠ Its sessions could not be thawed: arx users contain {name} --undo':
+        '⚠ No se pudieron descongelar sus sesiones: arx users contain {name} --undo',
+    'went with ssh to {host}': 'entró por ssh en {host}',
+    'went with ssh to many different machines': 'entró por ssh en muchas máquinas distintas',
+    'machines it went to with ssh': 'máquinas a las que entró por ssh',
+    'say it is legitimate (with your code), or contain the account':
+        'di que es legítimo (con tu código), o contén la cuenta',
+    'an account that enters as always and does what it never did, as root or being one that administers: keep it in its history (book), ask on the channels too (ask), or also freeze its sessions if nobody answers in 5 minutes (hold, with --enforce)':
+        'una cuenta que entra como siempre y hace lo que nunca hizo, como root o siendo de las que administran: guardarlo en su historia (book), preguntarlo además por los canales (ask), o también congelar sus sesiones si nadie responde en 5 minutos (hold, con --enforce)',
+    '{unit} asked {n} different things about this system within a few minutes, and it had not asked them before: {list}. Nothing to do on its own: it is kept with the history of that service':
+        '{unit} preguntó {n} cosas distintas sobre este sistema en pocos minutos, y no las había preguntado antes: {list}. Por sí solo no pide nada: queda en la historia de ese servicio',
+    'service {unit}: separate steps that together tell one story: {list}':
+        'servicio {unit}: pasos sueltos que juntos cuentan una misma historia: {list}',
+    'each step on its own said little; the same service taking them one by one is how someone who is inside moves slowly: look at what it runs and at its files':
+        'cada paso por sí solo decía poco; que un mismo servicio los dé de uno en uno es como avanza despacio quien ya está dentro: mira qué ejecuta y sus ficheros',
+    'separate steps of the last 90 days that together tell one story: {list}':
+        'pasos sueltos de los últimos 90 días que juntos cuentan una misma historia: {list}',
+    'made again from the incident log, and alert':
+        'se rehace con el registro de incidentes, y aviso',
+    'whoever comes back little by little gains if the earlier steps are forgotten: look at who was root when it changed':
+        'a quien vuelve poco a poco le conviene que se olviden los pasos anteriores: mira quién era root cuando cambió',
+    'separate steps over days need a person: look at what the service runs, or say it is legitimate':
+        'los pasos sueltos a lo largo de días necesitan a una persona: mira qué ejecuta el servicio, o di que es legítimo',
+    '{n} attempts at the login form {path} from {ip} in a few minutes, all answered the same way':
+        '{n} intentos en el formulario de acceso {path} desde {ip} en pocos minutos, todos con la misma respuesta',
+    'passwords are being tried against a form of your website: nobody signs in to the same page so many times in a row. Turn on a second factor there and check that no account got in':
+        'están probando contraseñas en un formulario de tu web: nadie entra tantas veces seguidas en la misma página. Activa ahí el segundo factor y comprueba que ninguna cuenta haya entrado',
+    '{fails} failed logins to {service} from {ip}':
+        '{fails} accesos fallidos a {service} desde {ip}',
+    'many wrong passwords from a network where somebody normally logs in: a program with an old password, or a computer there that is trying them. It is not blocked, so nobody in that place is left out: find which computer it is':
+        'muchas contraseñas malas desde una red de la que alguien entra normalmente: un programa con una contraseña vieja, o un equipo de allí que las está probando. No se bloquea, para no dejar fuera a nadie de ese sitio: busca qué equipo es',
+    'the server writes the name of that computer and not its address, so it cannot be blocked from here: with skip-name-resolve the address is written':
+        'el servidor escribe el nombre de ese equipo y no su dirección, así que no se puede bloquear desde aquí: con skip-name-resolve se escribe la dirección',
+    'a web form':
+        'un formulario web',
+    'after {n} failed attempts at the form {path}, {ip} got the answer of a successful login':
+        'tras {n} intentos fallidos en el formulario {path}, {ip} recibió la respuesta de un acceso correcto',
+    'done: {title}. Undo with:  arx proposals revert {pid}':
+        'hecho: {title}. Se deshace con:  arx proposals revert {pid}',
+    'that computer normally works with this database: its password was probably changed and a program there still has the old one. It is not blocked: check its configuration':
+        'ese equipo trabaja normalmente con esta base de datos: es probable que se cambiara la contraseña y un programa de allí tenga la de antes. No se bloquea: revisa su configuración',
+    '{ip} is working inside {service} right after {n} failed logins from there':
+        '{ip} está trabajando dentro de {service} justo después de {n} accesos fallidos desde allí',
+    'not applied: the database did not let Arx in through its local socket. By hand: write {line} in its configuration and restart it':
+        'sin aplicar: la base de datos no dejó entrar a Arx por su socket local. A mano: escribe {line} en su configuración y reiníciala',
+    'not undone: the database did not let Arx in through its local socket. By hand: remove {line} from its configuration and restart it':
+        'sin deshacer: la base de datos no dejó entrar a Arx por su socket local. A mano: quita {line} de su configuración y reiníciala',
+    'A database should not be open to the internet: let only the computers that use it reach its port':
+        'Una base de datos no debería estar abierta a internet: deja llegar a su puerto solo a los equipos que la usan',
+    'MySQL writes its failed logins, with their address':
+        'MySQL escribe sus accesos fallidos, con su dirección',
+    'PostgreSQL writes the address of each connection':
+        'PostgreSQL escribe la dirección de cada conexión',
+    'a wrong password that arrives encrypted cannot be counted from outside: with this the database writes it with its address, and Arx blocks whoever keeps trying':
+        'una contraseña mala que llega cifrada no se puede contar desde fuera: con esto la base de datos la escribe con su dirección, y Arx bloquea a quien insiste',
+    'it sets {line}; undo with:  arx proposals revert {pid}':
+        'pone {line}; se deshace con:  arx proposals revert {pid}',
+    'log and alert: somebody normally logs in to that service from that address, so it is not blocked':
+        'registrar y avisar: alguien entra normalmente en ese servicio desde esa dirección, así que no se bloquea',
+    'the same login page was sent many times in a row, and its answer does not say whether those logins failed. It may be somebody trying passwords or a program that signs in often, so the address is not blocked: check that no account got in':
+        'la misma página de acceso se envió muchas veces seguidas, y su respuesta no dice si esos accesos fallaron. Puede ser alguien probando contraseñas o un programa que entra a menudo, así que la dirección no se bloquea: comprueba que no entró ninguna cuenta',
+    'the answer of that page changed after many equal ones: a password may have been guessed. Check who signed in from there and, if it was nobody of yours, change that password and close its sessions':
+        'la respuesta de esa página cambió tras muchas iguales: puede que se haya adivinado una contraseña. Comprueba quién entró desde ahí y, si no era nadie tuyo, cambia esa contraseña y cierra sus sesiones',
+    'log and alert: the answer of that page does not say whether those logins failed, so the address is not blocked':
+        'registrar y avisar: la respuesta de esa página no dice si esos accesos fallaron, así que la dirección no se bloquea',
+    'many wrong passwords from an address nobody is known to log in from yet: Arx is still learning who uses this server, so it is not blocked. If it is a program of yours, give it the new password':
+        'muchas contraseñas malas desde una dirección de la que aún no se sabe si entra alguien: Arx todavía está aprendiendo quién usa este servidor, así que no se bloquea. Si es un programa tuyo, dale la contraseña nueva',
+    'log and alert: Arx is still learning who logs in here, so the address is not blocked':
+        'registrar y avisar: Arx todavía está aprendiendo quién entra aquí, así que la dirección no se bloquea',
 }

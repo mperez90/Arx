@@ -103,6 +103,23 @@ class JournalFollower(unittest.TestCase):
             self.assertEqual(sensors._journal_sshd_lines(), [])
         self.assertTrue(sensors._follow["on"], "se rearranca en el barrido siguiente")
 
+    def test_a_service_installed_later_is_followed_too(self):
+        with mock.patch.object(sensors, "_svc_match", return_value=[]):
+            self._start(_fake_journalctl(ENTRIES))
+            first = sensors._follow["proc"]
+            self._wait_queued(2)
+            sensors._follow["match_at"] -= sensors.FOLLOW_MATCH_S + 1
+            self.assertEqual(len(sensors._follow_drain()), 2)
+            self.assertIs(sensors._follow["proc"], first, "sin programas nuevos no se relanza")
+        with mock.patch.object(sensors, "_svc_match", return_value=["_EXE=/usr/sbin/mariadbd", "+"]), \
+                mock.patch.object(sensors, "_follow_cmd", return_value=_fake_journalctl([])) as fc:
+            self.assertEqual(sensors._follow_drain(), [])
+            self.assertIs(sensors._follow["proc"], first, "se mira una vez por minuto")
+            sensors._follow["match_at"] -= sensors.FOLLOW_MATCH_S + 1
+            sensors._follow_drain()
+            self.assertIsNot(sensors._follow["proc"], first)
+            fc.assert_called_once_with("s=1;i=b")   # desde lo último consumido: no se pierde ni se repite nada
+
     def test_without_a_follower_nothing_changes(self):
         class R:
             returncode, stdout, stderr = 0, json.dumps(ENTRIES[0]) + "\n", ""
