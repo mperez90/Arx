@@ -40,7 +40,7 @@ SHOWN = 6
 TOOLS = ("zstd", "lz4", "grub-mkimage", "grub2-mkimage")
 _BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from arx.modules import bootscan; bootscan._serve()"
 _MODULE = re.compile(r"\.ko(\.(xz|zst|gz))?$")
-_SEV = {1: "info", 2: "medium", 3: "high", 4: "crit"}
+_SEV = {1: "info", 2: "med", 3: "high", 4: "crit"}
 
 _lock = threading.RLock()
 _run_lock = threading.Lock()
@@ -484,11 +484,14 @@ def update(now: float | None = None) -> dict:
     return {p: o["finding"] for p, o in st["open"].items()}
 
 
-def update_safely() -> None:
+def update_safely(wake=None) -> None:
+    """La pasada, desde el guardián. `wake`: lo que queda por aceptar se avisa ya, no en el barrido de respaldo."""
     if not _run_lock.acquire(blocking=False):
         return
     try:
-        update()
+        before = {o["finding"]["fp_key"] for o in _load()["open"].values()}
+        if {f["fp_key"] for f in update().values()} - before and wake is not None:
+            wake("boot")
         _look["retry"] = 0.0
     except Exception as err:  # noqa: BLE001 - un fallo aquí no tumba al guardián: se cuenta y se vuelve a intentar
         from arx.modules import vitals

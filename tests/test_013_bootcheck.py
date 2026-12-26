@@ -17,8 +17,8 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from arx import config  # noqa: E402
-from arx.modules import bootcheck, bootimg, bootscan, coldfs, logchain, response, sessexec, verifydisk  # noqa: E402
+from arx import config, notify  # noqa: E402
+from arx.modules import bootcheck, bootimg, bootscan, coldfs, guard, logchain, response, sessexec, verifydisk  # noqa: E402
 
 ELF = b"\x7fELF\x02\x01\x01" + b"\0" * 57
 
@@ -192,7 +192,7 @@ class Caso(unittest.TestCase):
         self.person()
         self.initrd(("usr/local/bin/mio", 0o100755, b"#!/bin/sh\necho mio\n"))
         (f,) = bootcheck.update().values()
-        self.assertEqual((f["sev"], f["kind"], f["set"]), ("medium", "boot_content_new", "boot_content"))
+        self.assertEqual((f["sev"], f["kind"], f["set"]), ("med", "boot_content_new", "boot_content"))
         self.assertIn("usr/local/bin/mio", f["detail"])
         self.assertEqual([x["item"] for x in bootcheck.findings()], [f["item"]])
         self.accepted = {f["item"]}
@@ -203,6 +203,19 @@ class Caso(unittest.TestCase):
         self.initrd(("usr/local/bin/mio", 0o100755, b"#!/bin/sh\necho mio\n"), ("conf/arch.conf", 0o100644, b"A=b\n"))
         self.assertEqual(bootcheck.update(), {})
 
+    def test_lo_nuevo_por_aceptar_despierta_el_barrido_una_vez(self):
+        woken = []
+        self.initrd()
+        bootcheck.update_safely(woken.append)
+        self.assertEqual(woken, [])
+        self.person()
+        self.initrd(("usr/local/bin/mio", 0o100755, b"#!/bin/sh\necho mio\n"))
+        for _ in range(2):
+            bootcheck.update_safely(woken.append)
+        self.assertEqual(woken, ["boot"])
+        self.assertNotIn("boot", guard.LIGHT_WAKES | guard.DEGRADABLE_WAKES)
+        self.assertTrue({f["sev"] for f in bootcheck.findings()} <= set(notify.SEV_RANK))
+
     def test_sin_historia_es_grave_y_dice_como_rehacerlo(self):
         self.initrd()
         bootcheck.update()
@@ -211,6 +224,8 @@ class Caso(unittest.TestCase):
         with mock.patch("arx.runcmd.tool", lambda n: "/usr/sbin/" + n if n == "update-initramfs" else None):
             (f,) = bootcheck.update().values()
         self.assertEqual((f["sev"], f["kind"]), ("crit", "boot_content_foreign"))
+        self.assertTrue(guard.learning_keeps(f))
+        self.assertFalse(guard.learning_keeps({**f, "sev": "med"}))
         self.assertIn("scripts/init-top/otro", f["detail"])
         self.assertIn("update-initramfs -u -k 6.1", f["detail"])
         self.initrd()                          # rehecho limpio: deja de decirse
