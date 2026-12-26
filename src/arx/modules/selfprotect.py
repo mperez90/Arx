@@ -15676,9 +15676,41 @@ class StopPolicy:
         self._installed = True
         _POLICIES.append(self)
         signal.signal(signal.SIGTERM, self.on_term)
+        if self.unit:
+            _note_start(self.unit, settings(self.cfg)["enabled"])
 
 
 _POLICIES: list = []   # las de este proceso con su manejador puesto (poll_stop)
+
+
+def _start_note(unit: str) -> Path | None:
+    d = config.run_dir()
+    return None if d is None else d / f"start-{unit.removesuffix('.service')}.json"
+
+
+def _note_start(unit: str, protected: bool) -> None:
+    """Este proceso (el principal de `unit`) decide sus paradas con la autoprotección puesta desde que arrancó, o no:
+    lo lee `arx protect on` para saber si tiene que reiniciarlo."""
+    try:
+        path, st = _start_note(unit), _stat(os.getpid())
+        if path is not None and st:
+            path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            config.write_json(path, {"pid": os.getpid(), "born": st[1], "protected": bool(protected)})
+    except Exception as _err:  # noqa: BLE001 - sin la nota, `arx protect on` lo reinicia como siempre
+        vitals.swallowed("selfprotect._note_start", _err)
+
+
+def _started_protected(unit: str) -> bool | None:
+    """¿Arrancó con la autoprotección puesta el proceso principal de `unit` que corre ahora? None si no lo dice (es de
+    una versión anterior, o no hay ninguno)."""
+    path = _start_note(unit)
+    note = config.read_json(path, {}) if path is not None else {}
+    if not isinstance(note, dict) or not note.get("pid") or note["pid"] != _systemd_main(unit):
+        return None
+    st = _stat(note["pid"])
+    if not st or note.get("born") != st[1]:
+        return None
+    return note.get("protected") is True
 
 
 def poll_stop() -> None:
@@ -15954,14 +15986,49 @@ def write_dropin() -> bool:
     return _put_dropins() and _daemon_reload()
 
 
-def _restart_for_on(unit: str) -> None:
+RESTART_WAIT_S = 120   # `arx protect on`: lo más que espera a que systemd acabe un reinicio
+RENEW_WAIT_S = 60.0    # y a que el proceso nuevo diga cómo arrancó
+
+
+def _try_restart(unit: str) -> int | None:
+    """`systemctl try-restart`, con tope: su código, o None si no acabó a tiempo (y se dice)."""
+    try:
+        r = runcmd.run(["systemctl", "try-restart", unit], capture_output=True, timeout=RESTART_WAIT_S)
+        return getattr(r, "returncode", 0)
+    except subprocess.TimeoutExpired:
+        print(tr("⚠ {unit} did not finish restarting in {s} s: look at  systemctl status {unit}", unit=unit,
+                 s=RESTART_WAIT_S))
+        return None
+
+
+def _restart_for_on(unit: str) -> bool:
     """`arx protect on`: reinicia `unit` con los drop-ins ya escritos y aún sin leer por systemd. Si algo se los hizo
-    leer entretanto, systemd niega el reinicio: se quitan, se reinicia y se vuelven a escribir."""
-    r = runcmd.run(["systemctl", "try-restart", unit], capture_output=True, timeout=120)
-    if getattr(r, "returncode", 0) != 0 and stop_refused((unit,))[0] is True:
+    leer entretanto, systemd niega el reinicio: se quitan, se reinicia y se vuelven a escribir. False si no acabó."""
+    rc = _try_restart(unit)
+    if rc and stop_refused((unit,))[0] is True:
         remove_dropin()
-        runcmd.run(["systemctl", "try-restart", unit], capture_output=True, timeout=120)
+        rc = _try_restart(unit)
         _put_dropins()
+    return rc is not None
+
+
+def _renew_while_off(timeout: float = RENEW_WAIT_S, sleep=time.sleep) -> bool:
+    """`arx protect on`, antes de encenderla: la unidad cuyo proceso arrancó con la autoprotección puesta (se apagó
+    después, sin reiniciarlo) decide sus paradas con ella, y al encenderla otra vez se negaría al reinicio que viene. Se
+    reinicia ahora, todavía apagada, y se espera a que el nuevo diga que arrancó sin ella. False si no pudo ser."""
+    for unit in _UNITS:
+        if _started_protected(unit) is not True:
+            continue
+        if _try_restart(unit) is None:
+            return False
+        deadline = time.monotonic() + timeout
+        while _started_protected(unit) is not False:
+            if time.monotonic() >= deadline:
+                print(tr("⚠ {unit} has not started again in {s} s: look at  systemctl status {unit}", unit=unit,
+                         s=int(timeout)))
+                return False
+            sleep(0.5)
+    return True
 
 
 def remove_dropin() -> bool:
@@ -18019,6 +18086,12 @@ def run(args) -> int:
         return 0
     if cmd == "on":
         was_on = settings(cfg)["enabled"]
+        if not was_on:
+            if not _renew_while_off():
+                print(tr("⚠ Self-protection is still off: its processes could not be renewed."))
+                return 1
+            cfg = config.load_config_disk()      # lo de ahora: renovarlos lleva unos segundos
+        finished = True
         cfg.setdefault("protect", {})["enabled"] = True
         config.save_config(cfg)
         if not was_on:
@@ -18031,11 +18104,11 @@ def run(args) -> int:
             # escritos antes de reiniciarlo: el guardián que arranca con la protección puesta los busca en su primer
             # barrido, y sin ellos avisaba de que alguien los había quitado
             _put_dropins()
-            _restart_for_on("arx.service")
+            finished = _restart_for_on("arx.service")
             # relevo: el gate no se reinicia hasta tener registrado al guardián nuevo en su conjunto (si no, el conjunto
             # se quedaba con el gate y el guardián de antes, ya muertos, y el gate nuevo lo esperaba hasta reiniciar)
             _wait_guard_registered()
-            _restart_for_on("arx-gate.service")
+            finished = _restart_for_on("arx-gate.service") and finished
         ok = write_dropin()
         if not ok:
             print(tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
@@ -18053,6 +18126,8 @@ def run(args) -> int:
         why = _protect_in_force()
         if why and not isinstance(why, InForceButNoWindowYet):
             print(why)
+            return 1
+        if not finished:     # ya dicho cuál
             return 1
         print(tr("✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an "
                  "Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it."))
