@@ -1058,12 +1058,15 @@ class _MountWatch:
 
 
 _own_mounts = _MountWatch(MOUNTINFO)
+_host_mounts = _MountWatch(HOST_MOUNTINFO)
 
 
 def mount_table(info: str | None = None) -> list[dict] | None:
     """Los montajes que ve este proceso (o los de `info`, p. ej. /proc/1/mountinfo). None si no se puede leer."""
     if info is None or info == MOUNTINFO:
         return _own_mounts.get()
+    if info == _host_mounts.path:
+        return _host_mounts.get()
     try:
         with open(info, encoding="utf-8", errors="replace", newline="\n") as f:
             return parse_mountinfo(f.read())

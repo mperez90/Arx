@@ -66,6 +66,7 @@ import time
 
 from arx import config, fswalk, obstime
 from arx.i18n import N_, tr
+from arx.modules import sweepwatch
 from arx.modules.procnames import RPM_FRONTENDS
 from arx.redact import printable
 from arx.textio import textlines
@@ -3457,7 +3458,7 @@ HISTORY_EVERY_S = 600.0   # reading the history of logins of the server (journal
 NEW_SEV = {4: "crit", 3: "high", 2: "med", 1: "info", 0: "info"}   # §9-5: lo de nivel 0-1 queda en el resumen
 # lo que también decide qué corre root (y no está en el índice): las carpetas que habilitan servicios y el cron de root
 WATCH_EXTRA = ("/etc/systemd/system", "/var/spool/cron/crontabs", "/var/spool/cron")
-_ACCT0 = {"sig": None, "watch": None, "paths": (), "full_at": None, "cost_s": None, "suid": None, "suid_scan": None,
+_ACCT0 = {"sig": None, "watch": None, "full_at": None, "cost_s": None, "suid": None, "suid_scan": None,
           "sudo_out": None, "why": None, "scan_seen": None, "logins": None, "back": {}, "hist_at": None,
           "risk": (), "settling": False, "runs": frozenset()}
 _acct: dict = dict(_ACCT0)
@@ -3540,7 +3541,7 @@ def _fresh_setuid(now: float) -> bool:
 def _watch_sig(keys) -> tuple:
     """La firma de lo que usó el último recálculo: cada ruta (lo que root ejecuta y sus carpetas, lo sensible, los
     set-uid, la web) con su inodo, modo, dueño y ctime. Un chmod, un chown, un ACL, un fichero nuevo en una carpeta o
-    uno sustituido la cambian. Solo stat: barato en cada barrido. Cada clave lleva delante «S» (sigue enlaces) o «L»."""
+    uno sustituido la cambian. Cada clave lleva delante «S» (sigue enlaces) o «L»."""
     out = []
     for key in keys:
         try:
@@ -3615,7 +3616,7 @@ def _recalc_why(now: float, sig) -> str | None:
     if _acct["settling"] and now - _acct["full_at"] >= max(SETTLE_GAP_S, 20 * float(_acct["cost_s"] or 0)):
         return "settling"
     calm = _acct["why"] != "paths" or now - _acct["full_at"] >= WATCH_GAP_S
-    if calm and _watch_sig(_acct["paths"]) != _acct["watch"]:
+    if calm and not _acct["watch"].same():
         return "paths"   # lo que cambia sin parar (una carpeta con subidas) recalcula como mucho cada WATCH_GAP_S
     from arx.modules import riskbook
     if (_acct["why"] != "risk" or now - _acct["full_at"] >= WATCH_GAP_S) and riskbook.mark(now) != _acct["risk"]:
@@ -3629,7 +3630,7 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
     que ya existía, con el nivel de antes, el nuevo y lo que lo cambió. Con las rutas de todo el servidor (lo que root
     ejecuta y se vuelve escribible, los set-uid, los servicios). Se recalcula entero solo si cambia lo que decide el
     poder de una cuenta (_signature), si el recorrido de set-uid del guardián ve uno nuevo, si cambia algo de lo que usó
-    el último recálculo (_watch_sig) o, de respaldo, cada FULL_EVERY_S. Dentro de una pausa de mantenimiento (o la
+    el último recálculo (_watch_sig, por sweepwatch) o, de respaldo, cada FULL_EVERY_S. Dentro de una pausa de mantenimiento (o la
     ventana de cambios) el porqué nombra quién la abrió y la gravedad no baja. El último nivel de cada cuenta, en
     users-known.json con su cerrojo; lo que costó el último recálculo, también («recalc»)."""
     if ctx_factory is None and not _is_root():
@@ -3654,8 +3655,7 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
         ctx = ctx_factory()
     ctx["known"] = _remember_logins(note_seen(ctx["accounts"], now), now)
     accounts = inventory(ctx, note=False)
-    keys = _watch_keys(ctx)
-    watch = _watch_sig(keys)
+    watch = sweepwatch.Watched(_watch_keys(ctx), _watch_sig)
     out: list[dict] = []
     win_now = _window() or {}
     with config.locked(KNOWN_LOCK):   # releído dentro: la CLI pudo escribir entre medias
@@ -3677,12 +3677,14 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
             e["level"], e["because"] = 0 if _only_running(a) else a["level"], a["because"]
         k["accounts"] = acc_k
         cost = round(time.monotonic() - t0, 3)
-        k["recalc"] = {"at": _iso(now), "why": why, "cost_s": cost, "accounts": len(accounts), "watched": len(keys)}
+        k["recalc"] = {"at": _iso(now), "why": why, "cost_s": cost, "accounts": len(accounts), "watched": len(watch.keys)}
         config.write_json(_known_path(), k)
     from arx.modules import recon
     # 0.1.3 (F5): what suspicious_findings looks at, from this same recalculation (no second inventory)
     _acct["last_accounts"] = [{k: a[k] for k in ("name", "uid", "level", "signals")} for a in accounts]
-    _acct.update(sig=sig, paths=keys, watch=watch, full_at=now, cost_s=cost, why=why, risk=risk,
+    if _acct["watch"] is not None:
+        _acct["watch"].close()
+    _acct.update(sig=sig, watch=watch, full_at=now, cost_s=cost, why=why, risk=risk,
                  sudo_out=ctx.get("sudo_out") if ctx_factory is None else None,
                  scan_seen=recon._suid_cache[0] if recon._suid_cache else None,
                  settling=any(w == "transaction" for _p, _o, w in ctx.get("unchecked_setuid") or []))
