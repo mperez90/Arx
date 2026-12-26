@@ -368,8 +368,10 @@ class Copies(Isolated):
                     self.assertFalse(got["done"], got)
                     self.assertEqual(self.get(path), b'{"a": 1, "a": 1}')
                     self.assertFalse([n for n in os.listdir(path.parent) if n.endswith(".tmp")])
+                    self.assertEqual(os.listdir(path.parent / ".arx-tmp"), [])   # ni donde nacen los temporales
                     for n in os.listdir(path.parent):
-                        os.unlink(path.parent / n)
+                        if n != ".arx-tmp":
+                            os.unlink(path.parent / n)
 
 
 if __name__ == "__main__":

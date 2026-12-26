@@ -91,6 +91,28 @@ def _resolved(kind: str, env_name: str, system: str, home_tail: tuple) -> Path:
     return p
 
 
+def _standing(kind: str, env_name: str, system: str, existing) -> Path:
+    """El directorio en uso, sin crearlo y sin lanzar: el ya resuelto si sigue ahí, el que exista o, si falta, dónde
+    estaría (como root, siempre el del sistema). Para quien solo compara rutas (treeops): escribir en otro sitio no
+    depende de que ese directorio esté."""
+    env = os.environ.get(env_name)
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    hit = _dirs.get((kind, env, euid))
+    if hit is not None and hit.is_dir():
+        return hit
+    if env or euid == 0:
+        return Path(env or system)
+    return existing() or Path(system)
+
+
+def standing_config_dir() -> Path:
+    return _standing("config", "ARX_CONFIG_DIR", "/etc/arx", existing_config_dir)
+
+
+def standing_state_dir() -> Path:
+    return _standing("state", "ARX_STATE_DIR", "/var/lib/arx", existing_state_dir)
+
+
 def config_dir() -> Path:
     """Preferencia: $ARX_CONFIG_DIR → /etc/arx (root) → ~/.arx (dev/sin permiso)."""
     return _resolved("config", "ARX_CONFIG_DIR", "/etc/arx", (".arx",))
@@ -2160,7 +2182,8 @@ def _keep_backup(path: Path) -> None:
     su .arx-tmp (a .arx-tmp no entra nada por un enlace: lo que se borra ahí solo puede ser un temporal)."""
     from arx.modules import treeops
     if treeops.tmp_dir(path) is not None:
-        _copy_backup(path)
+        if os.path.lexists(path):
+            _copy_backup(path)
         return
     tmp = path.with_name(f".{path.name}.bak.{os.getpid()}.{secrets.token_hex(4)}")
     try:

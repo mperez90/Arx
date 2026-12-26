@@ -281,7 +281,7 @@ class SafepathReplacesFromTheTreesTmp(_Dirs):
         real = os.rename
 
         def rename(src, dst, *a, src_dir_fd=None, dst_dir_fd=None, **k):
-            seen.append((os.readlink(f"/dev/fd/{src_dir_fd}") if os.path.exists("/proc") else src_dir_fd, dst_dir_fd))
+            seen.append(tuple((s.st_dev, s.st_ino) for s in (os.fstat(src_dir_fd), os.fstat(dst_dir_fd))))
             return real(src, dst, *a, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, **k)
         inside = self.d / "s" / "arx.service"
         outside = self.d / "fuera.conf"
@@ -293,6 +293,52 @@ class SafepathReplacesFromTheTreesTmp(_Dirs):
         self.assertEqual(src_out, dst_out)                # fuera de los árboles, junto al fichero
         self.assertEqual(inside.read_text(), "[Unit]\n")
         self.assertEqual(os.listdir(treeops.tmp_dir(inside)), [])
+
+
+class AsksForTheTreesWithoutTouchingThem(_Dirs):
+    """Saber si una ruta es de un árbol no crea sus directorios ni depende de que estén: escribir en /run (la nota de
+    que el gate pierde de vista su estado) tiene que poder hacerse justo cuando el de estado falta."""
+
+    def test_a_missing_state_directory_does_not_stop_a_write_elsewhere(self):
+        gone = self.d / "sin-montar" / "estado"
+        out = self.d / "run" / "nota.json"
+        out.parent.mkdir()
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": str(gone)}), \
+                mock.patch.object(config, "state_dir", side_effect=SystemExit("no está")):
+            self.assertIn(os.path.realpath(gone), treeops.trees())
+            config.write_json(out, {"ok": 1})
+        self.assertEqual(config.read_json(out, None), {"ok": 1})
+        self.assertFalse(gone.parent.exists())
+
+    def test_as_root_the_places_are_the_systems_even_if_they_are_not_there(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(config.os, "geteuid", lambda: 0), \
+                mock.patch.object(config, "_dirs", {}):
+            self.assertEqual([str(config.standing_config_dir()), str(config.standing_state_dir())],
+                             ["/etc/arx", "/var/lib/arx"])
+
+
+class TheBackupOfAFileOfATree(_Dirs):
+    """El .bak de un fichero crítico es la versión anterior; un fichero que aún no existe no la tiene, y no es un fallo
+    (su primera copia se hace al acabar de escribirlo)."""
+
+    def test_the_first_write_of_a_file_says_nothing_and_leaves_its_copy(self):
+        target = self.d / "c" / "config.json"
+        with mock.patch.object(config, "say_unwritten") as said:
+            config.write_json(target, {"ok": 1})
+            before = target.read_bytes()
+            self.assertEqual(target.with_name("config.json.bak").read_bytes(), before)
+            config.write_json(target, {"ok": 2})
+        said.assert_not_called()
+        self.assertEqual(target.with_name("config.json.bak").read_bytes(), before)
+
+    def test_a_backup_that_does_not_reach_the_disk_is_said(self):
+        target = self.d / "c" / "config.json"
+        config.write_json(target, {"ok": 1})
+        with mock.patch.object(config, "write_file", side_effect=OSError(errno.ENOSPC, "No space left on device")), \
+                mock.patch.object(config, "say_unwritten") as said:
+            config._keep_backup(target)
+        self.assertEqual(said.call_count, 1)
 
 
 class TheGuardiansMaintenanceWork(unittest.TestCase):

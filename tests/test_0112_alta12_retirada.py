@@ -152,9 +152,9 @@ class Uninstalling(_WithTPM, _Gate):
         self.k.permits["remove"] = _permit()
         real, n = uninstall.fswalk.rmtree, []
 
-        def second_fails(path):
+        def second_fails(path, **kw):
             n.append(path)
-            return len(n) != 2 and real(path)
+            return len(n) != 2 and real(path, **kw)
         rmdir = os.rmdir
 
         def its_reason(path, *a, **kw):

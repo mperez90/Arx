@@ -37,8 +37,10 @@ STORE_SUFFIXES = (".tpmkey",)
 
 
 def trees() -> tuple[str, ...]:
-    """Las raíces de los árboles de Arx (resueltas: un enlace no las mueve a otro sitio)."""
-    return tuple(dict.fromkeys(os.path.realpath(str(p)) for p in (config.config_dir(), config.state_dir(), PKG_DIR)))
+    """Las raíces de los árboles de Arx (resueltas: un enlace no las mueve a otro sitio). Preguntarlo no crea ninguna,
+    y una que falta (un montaje que se fue) no impide escribir en otro sitio."""
+    return tuple(dict.fromkeys(os.path.realpath(str(p)) for p in (config.standing_config_dir(),
+                                                                  config.standing_state_dir(), PKG_DIR)))
 
 
 def _real(path) -> str:
@@ -75,7 +77,7 @@ def store_class(path) -> bool:
     """¿Es de la clase (a) (sin copia sellada: lo del gate y el registro)? Lo que está directamente en el estado."""
     p = _real(path)
     parent, name = os.path.split(p)
-    if parent != os.path.realpath(str(config.state_dir())):
+    if parent != os.path.realpath(str(config.standing_state_dir())):
         return False
     return name.startswith(STORE_PREFIXES) or name.endswith(STORE_SUFFIXES)
 

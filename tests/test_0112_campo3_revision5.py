@@ -303,7 +303,7 @@ class AttachOnlyWhereSafe(unittest.TestCase):
             with mock.patch.object(smbprobe, "_boot_id", lambda: "arranque-2"):
                 self.rc = 0
                 self.assertEqual(smbprobe.seccomp_test(lib, 0x10), ("ok", {}))
-        self.assertEqual(sorted(os.listdir(self.tmp)), ["libauth.so", "smbprobe.json"])   # la copia, fuera
+        self.assertEqual(sorted(set(os.listdir(self.tmp)) - {".arx-tmp"}), ["libauth.so", "smbprobe.json"])   # la copia, fuera
 
     def test_b2_without_it_nothing_is_attached(self):
         with mock.patch.object(smbprobe, "locate", lambda pid: ("/usr/lib/x/libauth.so.0", 0x10, 5, "/usr/lib/x")), \
