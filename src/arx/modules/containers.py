@@ -22,6 +22,7 @@ import os
 import re
 
 from arx import redact
+from arx.memo import UNKNOWN, Memo
 from arx.modules import fusefence, statsig
 from arx.textio import textlines
 
@@ -36,12 +37,12 @@ _cache: dict[str, tuple[tuple, dict | None]] = {}  # id → (firma del fichero, 
 
 
 # runtime → regex sobre la ruta del cgroup; el primer grupo no vacío es el id. El conmon de Podman y de CRI-O vive en su
-# propio scope fuera del contenedor: no es el contenedor.
+# propio scope fuera del contenedor (libpod-conmon-…, crio-conmon-…): no es el contenedor. Con cgroupfs no hay «.scope».
 _BOX_RES = (
     ("docker", re.compile(r"(?:^|/)docker-([0-9a-f]{64})\.scope(?=/|$)|(?:^|/)docker/([0-9a-f]{64})(?=/|$)")),
-    ("podman", re.compile(r"(?:^|/)libpod-(?!conmon-)([0-9a-f]{64})\.scope(?=/|$)")),
+    ("podman", re.compile(r"(?:^|/)libpod-([0-9a-f]{64})(?:\.scope)?(?=/|$)")),
     ("containerd", re.compile(r"(?:^|/)cri-containerd-([0-9a-f]{64})\.scope(?=/|$)")),
-    ("crio", re.compile(r"(?:^|/)crio-(?!conmon-)([0-9a-f]{64})\.scope(?=/|$)")),
+    ("crio", re.compile(r"(?:^|/)crio-([0-9a-f]{64})(?:\.scope)?(?=/|$)")),
     ("nerdctl", re.compile(r"(?:^|/)nerdctl-([0-9a-f]{64})\.scope(?=/|$)")),
     ("kubepods", re.compile(r"(?:^|/)kubepods[a-z/._-]*?/pod[0-9a-f_-]{8,}(?:\.slice)?/([0-9a-f]{64})(?=/|$)")),
     ("lxc", re.compile(r"(?:^|/)lxc\.payload\.([A-Za-z0-9_.-]{1,64})(?=/|$)")),
@@ -65,7 +66,10 @@ def identify(cgroup: str) -> dict | None:
         for runtime, rx in _BOX_RES:
             m = rx.search(path, start)
             if m:
-                return {"runtime": runtime, "id": next(g for g in m.groups() if g),
+                cid = next(g for g in m.groups() if g)
+                if runtime == "lxc" and (instance(cid) or {}).get("app"):
+                    runtime = "incus"          # una imagen de aplicación (OCI) en Incus: no es un sistema entero
+                return {"runtime": runtime, "id": cid,
                         "cgroup": path[:m.end()].strip("/")}
     return None
 
@@ -80,6 +84,52 @@ def own_root() -> str:
         text = _read(f"{PROC_ROOT}/self/cgroup", 65536) or ""
         _own[0] = (identify(text) or {}).get("cgroup", "")
     return _own[0]
+
+
+# ── LXD e Incus ──────────────────────────────────────────────────────────────
+# Dónde deja cada uno la ficha de una instancia (backup.yaml). El LXD del paquete snap monta sus almacenes en su propio
+# espacio de montajes: se llega por la raíz de su demonio.
+INSTANCES = (("/var/lib/incus/containers", None), ("/var/lib/lxd/containers", None),
+             ("/var/snap/lxd/common/lxd/containers", "/var/snap/lxd/common/lxd.pid"))
+_INSTANCE_RE = re.compile(r"^(?!\.)[A-Za-z0-9_.-]{1,64}$")
+_CARD_RE = re.compile(r"^    (image\.os|image\.release|volatile\.base_image|volatile\.container\.oci): *(.+)$")
+_instances = Memo(ttl=300, retry=30, size=CONTAINERS_MAX)
+
+
+def instance(name: str) -> dict | None:
+    """{image, base, app, created} de una instancia de LXD o de Incus, o None si no es de ninguno de los dos."""
+    if not _INSTANCE_RE.match(str(name or "")):
+        return None
+    return _instances.get(name, lambda: _instance_now(name) or UNKNOWN)
+
+
+def _instance_now(name: str) -> dict | None:
+    for base, pidfile in INSTANCES:
+        tops = [""]
+        if pidfile and (daemon := (_read(pidfile, 32) or "").strip()).isdigit():
+            tops.append(f"{PROC_ROOT}/{daemon}/root")
+        text = next((t for top in tops if (t := _read(f"{top}{base}/{name}/backup.yaml", CONFIG_MAX_BYTES))), None)
+        if not text:
+            continue
+        card, created_at, section, part = {}, None, "", ""
+        for line in textlines(text):
+            if line[:1].strip():
+                section = line.strip()
+                part = ""
+            elif section not in ("container:", "instance:"):
+                continue
+            elif re.match(r"^  [^ -]", line):
+                part = line.strip()
+                if part.startswith("created_at:"):
+                    created_at = part.partition(":")[2].strip().strip("\"'")
+            elif part == "config:" and (m := _CARD_RE.match(line)):
+                card[m.group(1)] = m.group(2).strip().strip("\"'")
+        words = [card.get("image.os", ""), card.get("image.release", "")]
+        return {"image": redact.printable("/".join(w for w in words if w).lower())[:128] or None,
+                "base": card.get("volatile.base_image") or None,
+                "app": card.get("volatile.container.oci") == "true",
+                "created": created_at}
+    return None
 
 
 DOCKER_LAYERDB = "/var/lib/docker/image/overlay2/layerdb/mounts"
@@ -103,7 +153,7 @@ def _root_overlay(pid: int) -> dict:
     return {}
 
 
-def _entering(pid: int) -> bool:
+def entering(pid: int) -> bool:
     """¿Tiene ese proceso todavía la raíz del servidor? (quien arranca el contenedor entra en su cgroup antes que en su raíz)"""
     from arx.modules import fusefence
     st, host = fusefence.safe_stat(f"{PROC_ROOT}/{int(pid)}/root"), os.stat("/")
@@ -124,14 +174,17 @@ def layers(pid: int, box: dict) -> tuple[str | None, str]:
     if box.get("runtime") == "docker" and not upper.startswith("/"):
         mount_id = (_read(os.path.join(DOCKER_LAYERDB, box["id"], "mount-id"), 256) or "").strip()
         upper = os.path.join(DOCKER_OVERLAY, mount_id, "diff") if re.fullmatch(r"[0-9a-f]{64}", mount_id) else ""
+    if not upper.startswith("/"):              # overlay por FUSE: el montaje no lo dice, el almacén sí
+        upper = _stored_layer(box) or ""
     image = ""
     if box.get("runtime") == "docker":
         image = (_docker_image_id(box["id"]) or "")[:19]
     if not image and ov.get("lowerdir"):
         import hashlib
         image = "lower:" + hashlib.sha256(os.fsencode(ov["lowerdir"])).hexdigest()[:12]
+    image = image or image_ref(box) or ""
     out = (upper if upper.startswith("/") else None, image or f"{box.get('runtime')}:{box['id'][:12]}")
-    if out[0] is None and _entering(pid):
+    if out[0] is None and entering(pid):
         return out                             # aún sin su raíz: lo que se vea después es lo que se recuerda
     if len(_upper_cache) >= CONTAINERS_MAX:
         _upper_cache.pop(next(iter(_upper_cache)))
@@ -139,14 +192,18 @@ def layers(pid: int, box: dict) -> tuple[str | None, str]:
     return out
 
 
-def _docker_image_id(cid: str) -> str | None:
+def _docker_config(cid: str) -> dict:
     if not _ID_RE.match(cid):
-        return None
+        return {}
     try:
         c = json.loads(_read(os.path.join(DOCKER_ROOT, cid, "config.v2.json"), CONFIG_MAX_BYTES) or "")
     except ValueError:
-        return None
-    image = c.get("Image") if isinstance(c, dict) else None
+        return {}
+    return c if isinstance(c, dict) else {}
+
+
+def _docker_image_id(cid: str) -> str | None:
+    image = _docker_config(cid).get("Image")
     return str(image) if isinstance(image, str) and image.startswith("sha256:") else None
 
 
@@ -323,6 +380,11 @@ def _mounts(pid: int, box: dict) -> list[tuple[str, bool]]:
     return out
 
 
+def mounted(pid: int, box: dict, path: str) -> bool:
+    """¿Vive `path` (ruta de dentro) en un montaje que no es la raíz del contenedor?"""
+    return any(path == mp or path.startswith(mp.rstrip("/") + "/") for mp, _w in _mounts(pid, box))
+
+
 def volume_of(pid: int, box: dict, path: str) -> str | None:
     """El montaje escribible (que no es la raíz del contenedor) donde vive `path` (ruta de dentro), o None."""
     if not path.startswith("/"):
@@ -489,15 +551,27 @@ def describe(c: dict) -> str:
 # ── 0.1.2 · cobertura-red (revisión O2, O13): la imagen por su repositorio y el pod de Kubernetes ─────────────────
 # Lo aprendido de un contenedor iba por el id de su imagen, que cambia con cada `helm upgrade`, Watchtower o `compose
 # pull`: la misma carga, con la imagen nueva, volvía a ser «nueva». El repositorio sin tag ni digest no cambia.
-CRI_TASKS = ("/run/containerd/io.containerd.runtime.v2.task/k8s.io", "/run/containerd/io.containerd.runtime.v2.task/moby",
-             "/run/containerd/io.containerd.runtime.v2.task/default")
-CRIO_USERDATA = "/run/containers/storage/overlay-containers"
-PODMAN_CONTAINERS_JSON = ("/var/lib/containers/storage/overlay-containers/containers.json",)
+_TASKS = "io.containerd.runtime.v2.task"
+CRI_TASKS = (f"/run/containerd/{_TASKS}/k8s.io", f"/run/containerd/{_TASKS}/moby", f"/run/containerd/{_TASKS}/default",
+             f"/run/k3s/containerd/{_TASKS}/k8s.io", f"/run/k0s/containerd/{_TASKS}/k8s.io",       # k3s y RKE2; k0s
+             f"/var/snap/microk8s/common/run/containerd/{_TASKS}/k8s.io")
+# El almacén de Podman y de CRI-O nombra el directorio por su controlador (overlay-containers, btrfs-containers, …); lo que
+# arrancó con --rm está en el fichero de los volátiles.
+STORAGE_DRIVERS = ("overlay", "btrfs", "zfs", "vfs")
+CRIO_USERDATA = tuple(f"/run/containers/storage/{d}-containers" for d in STORAGE_DRIVERS)
+_STORE_FILES = tuple(f"{d}-containers/{f}" for d in STORAGE_DRIVERS for f in ("containers.json", "volatile-containers.json"))
+PODMAN_CONTAINERS_JSON = tuple(f"/var/lib/containers/storage/{f}" for f in _STORE_FILES)
+DOCKER_FUSE = "/var/lib/docker/fuse-overlayfs"
+DOCKER_FUSE_LAYERDB = "/var/lib/docker/image/fuse-overlayfs/layerdb/mounts"
+_records = Memo(ttl=3600, retry=30, size=CONTAINERS_MAX)
 PODS_LOG = "/var/log/pods"
 _repo_cache: dict[str, str | None] = {}
 
 
 _FALLBACK = re.compile(r"^(?:sha256|lower|docker|podman|containerd|crio|nerdctl|kubepods):[0-9a-f]{6,64}$")
+
+
+_BARE_ID = re.compile(r"^[0-9a-f]{12,64}$")
 
 
 def repository(name: str) -> str:
@@ -506,6 +580,8 @@ def repository(name: str) -> str:
     los pods sin anotación compartían el principal `image:lower`)."""
     n = str(name or "").strip()
     if _FALLBACK.match(n):
+        return ""
+    if _BARE_ID.match(n):                  # «docker run 3f2a1bc4d5e6»: un id, no un nombre
         return ""
     n = n.split("@", 1)[0]
     if n.rfind(":") > n.rfind("/"):
@@ -526,11 +602,138 @@ def _json_file(path: str):
         return None
 
 
+def _user_store(box: dict) -> tuple[str, int] | None:
+    """(almacén, uid) de los contenedores sin root de quien arrancó este."""
+    m = re.search(r"(?:^|/)user(?:-(\d+)\.slice|@(\d+)\.service)(?=/|$)", str(box.get("cgroup") or ""))
+    if not m:
+        return None
+    try:
+        import pwd
+        uid = int(m.group(1) or m.group(2))
+        return os.path.join(pwd.getpwuid(uid).pw_dir, ".local/share/containers/storage"), uid
+    except (KeyError, ValueError, OverflowError):
+        return None
+
+
+def _user_json(path: str, uid: int):
+    """Un fichero del almacén de un usuario: suyo, normal, y sin esperar a un montaje suyo."""
+    import stat
+    fd = fusefence.safe_open(path, os.O_RDONLY | os.O_NONBLOCK, follow=False)
+    if fd is None:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        try:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > CONFIG_MAX_BYTES * 8:
+                return None
+            return json.loads(fh.read(CONFIG_MAX_BYTES * 8))
+        except (OSError, ValueError):
+            return None
+
+
+def stored(box: dict | None) -> dict | None:
+    """La ficha de ese contenedor en el almacén de Podman o de CRI-O (id, imagen, capa, fecha), con su `store`."""
+    cid = str((box or {}).get("id") or "")
+    if not _ID_RE.match(cid) or box.get("runtime") not in ("podman", "crio"):
+        return None
+
+    def compute():
+        files = [(p, None) for p in PODMAN_CONTAINERS_JSON]
+        if box.get("rootless") and (mine := _user_store(box)):
+            files = [(os.path.join(mine[0], f), mine[1]) for f in _STORE_FILES]
+        for path, uid in files:
+            rows = _json_file(path) if uid is None else _user_json(path, uid)
+            for c in rows if isinstance(rows, list) else ():
+                if isinstance(c, dict) and c.get("id") == cid:
+                    return {**c, "store": os.path.dirname(os.path.dirname(path)), "uid": uid or 0}
+        return UNKNOWN
+    return _records.get((cid, bool(box.get("rootless"))), compute)
+
+
+def _stored_layer(box: dict) -> str | None:
+    """La capa escribible de un contenedor cuyo overlay lo monta un programa (fuse-overlayfs), por lo que dice su almacén."""
+    cid = str(box.get("id") or "")
+    if box.get("runtime") == "docker":
+        mount_id = (_read(os.path.join(DOCKER_FUSE_LAYERDB, cid, "mount-id"), 256) or "").strip()
+        path, uid = os.path.join(DOCKER_FUSE, mount_id, "diff"), 0
+        if not _ID_RE.match(cid) or not _ID_RE.match(mount_id):
+            return None
+    else:
+        rec = stored(box)
+        if not rec or not _ID_RE.match(str(rec.get("layer") or "")):
+            return None
+        path, uid = os.path.join(rec["store"], "overlay", rec["layer"], "diff"), rec["uid"]
+    st = fusefence.safe_stat(path, follow=False)
+    import stat
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        return None
+    if uid and (fusefence.safe_stat(rec["store"], follow=False) or st).st_uid != uid:
+        return None
+    return path
+
+
+def _annotations(cid: str) -> tuple[dict, str]:
+    """(anotaciones, fichero) de la tarea de containerd o de CRI-O."""
+    for path in [os.path.join(root, cid, "config.json") for root in CRI_TASKS] + \
+                [os.path.join(root, cid, "userdata", "config.json") for root in CRIO_USERDATA]:
+        c = _json_file(path)
+        if isinstance(c, dict) and isinstance(c.get("annotations"), dict) and c["annotations"]:
+            return c["annotations"], path
+    return {}, ""
+
+
+def _short(image) -> str | None:
+    m = re.search(r"(?:^|sha256:)([0-9a-f]{64})$", str(image or ""))
+    return f"sha256:{m.group(1)[:12]}" if m else None
+
+
+def image_ref(box: dict) -> str | None:
+    """La clave de la imagen de un contenedor sin capas que mirar: su id, o el nombre completo con su etiqueta."""
+    cid = str(box.get("id") or "")
+    if box.get("runtime") == "incus":
+        return _short((instance(cid) or {}).get("base"))
+    if not _ID_RE.match(cid) or box.get("runtime") == "docker":
+        return None
+    if (rec := stored(box)) and _short(rec.get("image")):
+        return _short(rec["image"])
+    ann, _path = _annotations(cid)
+    full = ann.get("io.kubernetes.cri-o.ImageRef") or ann.get("io.kubernetes.cri.image-name") or ann.get("nerdctl/image")
+    return _short(full) or (redact.printable(str(full)).replace("|", "_")[:128] if full else None)
+
+
+def fixed_image(key: str) -> bool:
+    """¿Esa clave es de un contenido que no cambia (un id), y no una etiqueta?"""
+    return bool(re.match(r"^(?:sha256|lower):[0-9a-f]{12}", str(key or "")))
+
+
+def created(box: dict) -> float | None:
+    """Cuándo se creó ese contenedor (segundos), según su runtime."""
+    from arx.modules import boxident
+    cid, runtime = str(box.get("id") or ""), box.get("runtime")
+    if runtime == "docker":
+        return boxident.epoch(_docker_config(cid).get("Created"))
+    if runtime == "incus":
+        return boxident.epoch((instance(cid) or {}).get("created"))
+    if not _ID_RE.match(cid):
+        return None
+    if rec := stored(box):
+        return boxident.epoch(rec.get("created"))
+    ann, path = _annotations(cid)
+    if "io.kubernetes.cri.sandbox-id" in ann:  # en Kubernetes un contenedor no se vuelve a arrancar: se hace otro
+        try:
+            return os.stat(path).st_mtime
+        except OSError:
+            return None
+    return boxident.epoch(ann.get("io.kubernetes.cri-o.Created"))
+
+
 def image_name(box: dict | None) -> str | None:
     """El repositorio de la imagen de un contenedor, de lo que escribe su runtime (sin hablar con él): Docker
     (config.v2.json, Config.Image), containerd/CRI (anotación io.kubernetes.cri.image-name del config.json de la
-    tarea), CRI-O (io.kubernetes.cri-o.ImageName) y Podman (containers.json). None si no se sabe."""
+    tarea), CRI-O (io.kubernetes.cri-o.ImageName), Podman (containers.json) y LXD o Incus (su ficha). None si no se sabe."""
     cid = str((box or {}).get("id") or "")
+    if (box or {}).get("runtime") in ("lxc", "incus"):
+        return (instance(cid) or {}).get("image")
     if not _ID_RE.match(cid):
         return None
     if cid in _repo_cache:
@@ -539,24 +742,14 @@ def image_name(box: dict | None) -> str | None:
     if box.get("runtime") == "docker":
         name = (_summary(cid) or {}).get("image") or None
     if not name:
-        for root in CRI_TASKS:
-            c = _json_file(os.path.join(root, cid, "config.json"))
-            ann = c.get("annotations") if isinstance(c, dict) and isinstance(c.get("annotations"), dict) else {}
-            name = ann.get("io.kubernetes.cri.image-name") or ann.get("nerdctl/image") or None
-            if name:
-                break
-    if not name:
-        c = _json_file(os.path.join(CRIO_USERDATA, cid, "userdata", "config.json"))
-        ann = c.get("annotations") if isinstance(c, dict) and isinstance(c.get("annotations"), dict) else {}
-        name = ann.get("io.kubernetes.cri-o.ImageName") or ann.get("io.kubernetes.cri-o.Image") or None
-    if not name and box.get("runtime") == "podman":
-        for path in PODMAN_CONTAINERS_JSON:
-            for c in _json_file(path) or []:
-                if isinstance(c, dict) and c.get("id") == cid:
-                    try:
-                        name = (json.loads(c.get("metadata") or "{}") or {}).get("image-name")
-                    except (ValueError, AttributeError):
-                        name = None
+        ann, _path = _annotations(cid)
+        name = ann.get("io.kubernetes.cri.image-name") or ann.get("nerdctl/image") \
+            or ann.get("io.kubernetes.cri-o.ImageName") or ann.get("io.kubernetes.cri-o.Image") or None
+    if not name and (rec := stored(box)):
+        try:
+            name = (json.loads(rec.get("metadata") or "{}") or {}).get("image-name")
+        except (ValueError, AttributeError, TypeError):
+            name = None
     repo = repository(name) if isinstance(name, str) and name and not name.startswith("sha256:") else None
     if len(_repo_cache) >= CONTAINERS_MAX:
         _repo_cache.pop(next(iter(_repo_cache)))

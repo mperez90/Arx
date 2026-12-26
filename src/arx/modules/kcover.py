@@ -1580,9 +1580,10 @@ def agent_scan(unix: str | None = None) -> None:
 
 
 def status() -> dict:
-    from arx.modules import kexec, privcontent, privwatch
+    from arx.modules import keptcontent, kexec, privcontent, privwatch
     d = _load()
     return {"privwatch": privwatch.status(), "exec_tap": kexec.status(), "privcontent": privcontent.status(),
+            "keptcontent": keptcontent.status(),
             "observed_days": round(_observed_days(d), 1),
             "touched": len(_state["timestomp"]),
             "io_uring": d.get("io_uring") or {}, "userns": d.get("userns") or {}}

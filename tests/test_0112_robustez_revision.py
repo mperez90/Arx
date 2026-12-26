@@ -56,6 +56,7 @@ class Base(unittest.TestCase):
         logchain._queue_dropped[0] = 0
         logchain._rot_backoff.update(fails=0, until=0.0)
         config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        self.addCleanup(config.forget_failures)   # lo apuntado aquí no pasa a la prueba siguiente
         config._unwritable_paths.clear()
         config._overlay.clear()
         config.degrade_when_unwritable(False)
@@ -786,6 +787,8 @@ SOFT_CALLS = {
     "modules/actionlog.py:_save_state",
     # 0.1.3 (F2): lo que escribió Arx, para no atribuírselo a nadie; sin disco sigue en memoria y nunca detiene el paso
     "modules/actionlog.py:note_arx",
+    # 0.1.3: las direcciones físicas vistas de la pasarela y del DHCP; perder lo último solo hace volver a contarlo
+    "modules/localnet.py:sweep",
 }
 
 

@@ -62,7 +62,8 @@ CFG_WATCH = ["/etc/apt", "/etc/yum.repos.d", "/etc/dnf", "/etc/pki/rpm-gpg",   #
              "/etc/environment.d", "/etc/ssh/sshrc", "/etc/gitconfig", "/etc/fstab",
              # 0.1.3 (F2): who wrote these too, for the per-account action log
              "/etc/ld.so.preload", "/etc/pam.d", "/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d",
-             "/etc/sudo.conf", "/usr/local/bin", "/usr/local/sbin"]
+             "/etc/sudo.conf", "/usr/local/bin", "/usr/local/sbin",
+             "/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source", "/etc/ca-certificates/trust-source"]
 # 0.1.3 (F2): who ran the package manager. dpkg and apt open its lock for writing once per run; the record carries
 # the loginuid and session the kernel gave at login (inherited through sudo), so a package log line is attributed
 # to the run that held the lock when it was written
@@ -2095,7 +2096,7 @@ def collect_events() -> list[dict]:
 # que una imagen hace de forma legítima al arrancar (instalar algo, compilar) se aprende por imagen, mientras Arx aprende
 # o con `arx accept`, y no vuelve a avisar. Cada proceso se evalúa una vez en su vida.
 _DRIFT_TMP = ("/tmp/", "/dev/shm/", "/var/tmp/", "/run/")
-_drift_seen: dict[tuple, tuple | None] = {}   # (pid, arranque, exe) → (box, imagen, deriva, capa, volumen) o None
+_drift_seen: dict[tuple, tuple | None] = {}   # (pid, arranque, exe) → (box, imagen, deriva, capa, volumen, cómo) o None
 _image_flags: dict[str, set] = {"rootless": set(), "undecided": set()}  # del último recorrido
 
 
@@ -2150,7 +2151,9 @@ def container_processes(proc_root: str = "/proc") -> list[dict]:
 
 
 def _container_scan_now(proc_root: str) -> list[dict]:
-    from arx.modules import containers, proctable
+    from arx.modules import boxident, containers, proctable
+    boxident.begin({hit[1] for hit in _drift_seen.values() if hit})
+    waiting: set[tuple] = set()   # lo que este barrido no llegó a decidir: en el siguiente
     live = proc_root == "/proc"   # 0.1.2 (04-M5): pids, ejecutables y stat de la pasada única del barrido
     try:
         entries = [str(p) for p in proctable.pids()] if live else os.listdir(proc_root)
@@ -2180,16 +2183,20 @@ def _container_scan_now(proc_root: str) -> list[dict]:
                 _drift_seen[key] = None
             else:
                 upper, image = containers.layers(int(name), box)
-                drift, volume = containers.drifted(exe, upper), None
+                drift, volume, how = containers.drifted(exe, upper), None, None
                 if not drift:  # no está en la capa: ¿vive en un volumen o montaje escribible?
                     volume = containers.volume_of(int(name), box, exe)
                     drift = True if volume else drift
-                _drift_seen[key] = (box, image, drift, upper, volume)
+                if drift is None:   # 0.1.3 (B57): un almacén sin capa que mirar: por la fecha o por el resumen
+                    drift, how, done = boxident.decide(int(name), box, image, exe)
+                    if not done:
+                        waiting.add(key)
+                _drift_seen[key] = (box, image, drift, upper, volume, how)
         hit = _drift_seen.get(key)
         if not hit:
             outside.append((int(name), parent, start, exe))
         if hit:
-            box, image, drift, upper, volume = hit
+            box, image, drift, upper, volume, how = hit
             pid_box[int(name)] = {"box": box, "image": image}
             if box.get("rootless"):
                 flags["rootless"].add(image)
@@ -2200,8 +2207,9 @@ def _container_scan_now(proc_root: str) -> list[dict]:
             admin = bool(drift) and (parent is not None and _ns_pid(proc_root, name) != 1
                                      and containers.identify(_read_text(f"{proc_root}/{parent}/cgroup")) is None)
             out.append({"pid": int(name), "exe": exe, "box": box, "image": image, "drift": bool(drift),
-                        "admin": admin, "upper": upper, "start": start, "volume": volume})
-    for key in set(_drift_seen) - alive:
+                        "admin": admin, "upper": upper, "start": start, "volume": volume, "how": how})
+    boxident.flush()
+    for key in (set(_drift_seen) - alive) | waiting:
         _drift_seen.pop(key, None)
     _image_flags.update(flags)
     # S10: tras `setns` al host, escribir el propio pid en el cgroup.procs de una unidad del host antes del exec dejaba
@@ -2346,6 +2354,10 @@ def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> li
                     if g["admin"] else
                     tr("it ran from a writable volume mounted into the container ({mount}): what is written there did "
                        "not come with the image", mount=g["volume"]) if g.get("volume") else
+                    tr("the file changed after the container was created, and an image does not change: it was put there "
+                       "afterwards") if g.get("how") == "date" else
+                    tr("it is not the program that this image ran under that name the first time: its content is different")
+                    if g.get("how") == "digest" else
                     tr("an image does not change: an executable that appears in the container's writable layer was "
                        "put there afterwards (a dropper, a miner, an attacker's tool)")),
             "target": {"exe": exe, "pids": sorted(g["pids"]), "container": box, "image": g["image"],
@@ -3616,6 +3628,15 @@ def _cursor_dir():
     return config.state_dir()
 
 
+def _note_login(name: str, verified: bool) -> None:
+    """0.1.3: the accounts remember when each one logged in for the last time (an old one that comes back)."""
+    try:
+        from arx.modules import users
+        users.note_login(name, verified)
+    except Exception as _err:  # noqa: BLE001 — what the accounts remember never stops the sensor
+        vitals.swallowed("sensors._note_login", _err)
+
+
 def read_auth_log(now: float | None = None) -> list[dict]:
     """Ráfagas de fallos de autenticación (sshd) y truncado del log de autenticación.
 
@@ -3659,6 +3680,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             elif vouched(line):
                 access["vouched"] = True   # 0.1.2 (S3): del sshd de root en su unidad, según el journal
             events.append(login_finding(f"{ok.group(1)}@{ok.group(2)}", access=access))
+            _note_login(ok.group(1), verified)
             # B105: la dirección queda como «conocida» para el detector lento si la base SELLADA conoce ese
             # cuenta@origen, o si entró con LLAVE (una llave no se adivina; una oficina nueva entra con llave desde el
             # primer día). Una contraseña aceptada desde un origen que la base no conoce no basta: el atacante que entra

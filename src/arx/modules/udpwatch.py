@@ -129,15 +129,15 @@ def ingest(elements, now: float) -> None:
 
 
 def read_kernel(now: float | None = None) -> bool:
-    from arx.modules import beacon, boxnet, egress, nftnl, sensorcap
-    found, got = [], False
+    from arx.modules import beacon, boxnet, egress, nftnl, sensorcap, volume
+    found, got, twice = [], False, volume.counts_twice()
     for name, sets in (("udp", SETS_OUT), ("udpf", SETS_BOX)):
         for sset in sets:
             elems = nftnl.set_elements(sset)
             if not isinstance(elems, list):
                 continue
             got = True
-            keys = [(decode(sset, e["key"]), (e.get("counter") or (0, 0))[1]) for e in elems]
+            keys = [(decode(sset, e["key"]), volume._count(e, twice)[1]) for e in elems]
             sensorcap.note_size(name, len(elems), sensorcap.CAPS[name].size, lambda keys=keys: beacon._heaviest(
                 [(("out", egress.owner_uid(k[1])) if k[0] == "out" else ("box", boxnet.of_mac(k[2])), n) for k, n in keys if k]))
             found += keys

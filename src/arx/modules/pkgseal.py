@@ -180,11 +180,16 @@ def _may_write(key: str, digest: str) -> bool:
     RETRY_UNSAID_S, y el doble cada vez que el gate sigue sin tomarla, hasta RETRY_UNSAID_MAX_S (revisión S2); si dura,
     lo dice un hallazgo propio (accounts.untaken_findings)."""
     if _announce_intent(key, digest) == "wait":
-        _unsaid[1] += 1
-        _unsaid[0] = time.monotonic() + min(RETRY_UNSAID_MAX_S, RETRY_UNSAID_S * 2 ** min(_unsaid[1] - 1, 16))
+        _put_off(_unsaid[1])
         return False
     _unsaid[1] = 0
     return True
+
+
+def _put_off(turns: int) -> None:
+    """La pasada, otra vez en RETRY_UNSAID_S, y el doble por cada una de las `turns` seguidas que ya se aplazaron."""
+    _unsaid[1] = turns + 1
+    _unsaid[0] = time.monotonic() + min(RETRY_UNSAID_MAX_S, RETRY_UNSAID_S * 2 ** min(turns, 16))
 
 
 def _announce(key: str, sha256: str | None = None) -> None:
@@ -259,6 +264,44 @@ def _remember_seal(entry: dict, saved: bool = False) -> None:
     with _lock:
         _seal_mem[str(response._incidents_path())] = {**_seal_from(entry), "saved": saved}
         _bind.update(key=None)
+
+
+def _say_seal(entry: dict) -> bool:
+    """El sello, al registro. False si la línea no quedó sellada (el gate no sella ahora, o el disco reposa): el fichero
+    no se escribe, porque al arrancar solo cuenta lo sellado, y un fichero con una raíz que ninguna línea sellada nombra
+    parece reescrito. Vale el sello de antes, y la pasada vuelve. La línea no espera en la cola: sellada más tarde, el
+    registro nombraría una raíz que el disco aún no tiene."""
+    from arx.modules import response
+    log = str(response._incidents_path())
+    before = last_seal()
+    _remember_seal(entry)
+    info = response.record(entry, sealed_only=True)
+    if not isinstance(info, dict) or "seq" in info:
+        _note_line(True)
+        return True
+    with _lock:
+        _seal_mem[log] = before
+        _bind.update(key=None)
+    if info.get("gate"):
+        _note_line(False)
+    return False
+
+
+def _note_line(sealed: bool) -> None:
+    """Que el gate lleve rato sin sellar la línea del sello también se dice (accounts.untaken_findings)."""
+    try:
+        from arx import accounts
+        accounts.note_untaken("pkgseal (incidents.jsonl)", sealed)
+    except Exception:  # noqa: BLE001 - sin cuentas no hay a quién decírselo
+        pass
+
+
+_aside: dict = {"store": None}   # lo hallado en una pasada cuyo sello aún no se pudo escribir: se avisa igual
+
+
+def _set_aside(store: dict) -> dict:
+    _aside["store"] = store
+    return {"pkgs": len(packages(store)), "unsaid": True}
 
 
 def bound(store: dict | None = None) -> str:
@@ -1446,10 +1489,10 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         # C2: primero el registro (con la raíz nueva, la de antes y las huellas fijadas), después el fichero: un corte
         # entre los dos deja un fichero con la raíz anterior, que el registro también nombra
         store["sealed_at"] = int(now)
+        turns = _unsaid[1]
         if not _may_write("pkgseal", hashlib.sha256(config.serialized(store)).hexdigest()):
             # el gate no tomó la huella: ni registro ni fichero (el registro nombraría una raíz que el disco no tiene)
-            return {"pkgs": len(packages(store)), "unsaid": True}
-        from arx.modules import response
+            return _set_aside(store)
         entry = {"kind": "pkg_manifest_sealed", "sev": "info", "root": store["root"], "prev": old_root,
                  "anchors": sorted(anchors), "distro": sealed_distro, "revoked": sealed_revoked,
                  "revoked_subs": sealed_subs,
@@ -1459,14 +1502,16 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                  "detail": tr("package manifests sealed: {n} packages, {s} verified against the distribution's "
                               "signature", n=len(packages(store)), s=sum(1 for r in pkgs.values() if r.get("lvl") == "signed"))
                  + ("; " + "; ".join(events) if events else "")}
-        _remember_seal(entry)
-        response.record(entry)
+        if not _say_seal(entry):
+            _put_off(turns)
+            return _set_aside(store)
         _save(store, said=True)
         _remember_seal(entry, saved=True)
         if keep_first is not None:
             _keep_keys(*keep_first)
-    elif store != before:
-        _save(store)
+    elif store != before and not _save(store):
+        return _set_aside(store)
+    _aside["store"] = None
     # R2: lo que aún espera a verificarse (una transacción sin probar) no sale nunca del depósito
     keep_names = {aptchain.deb_filename(inst[k]["name"], inst[k]["version"], inst[k]["arch"])
                   for k, r in pkgs.items() if k in inst and r.get("lvl") == "pending" and not r.get("bad")}
@@ -2132,13 +2177,14 @@ def self_unsigned_finding(version, item: str | None = None) -> dict:
 
 def findings(known=None) -> list[dict]:
     """Lo que sigue mal según el sello (cada barrido, mientras dure). `known`: lo aceptado (sets.pkg_trust)."""
-    store = load()
+    disk = load()
+    store = _aside["store"] or disk       # lo de la última pasada, aunque su sello aún no se haya podido escribir
     known = _accepted() if known is None else set(known)
     out = []
     tampered = store.get("tampered") if isinstance(store.get("tampered"), dict) else None
-    if tampered is None and bound(store) == "tampered":
+    if tampered is None and bound(disk) == "tampered":
         seal = last_seal() or {}
-        tampered = {"at": "now", "root": seal.get("root"), "found": store.get("root")}
+        tampered = {"at": "now", "root": seal.get("root"), "found": disk.get("root")}
     if tampered is not None:
         item = f"seal_tampered|{tampered.get('at')}"
         if item not in known:

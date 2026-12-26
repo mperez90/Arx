@@ -104,7 +104,8 @@ class Pages(Base):
         self.seed()
         p = self.change("index.html", PAGE + "<script src='https://cdn.cuatro.net/b.js'></script>", "web")
         got = self.sweep(400)
-        self.assertEqual([(f["sev"], f["item"], f["target"]["path"]) for f in got], [("high", "cdn.cuatro.net", p)])
+        self.assertEqual([(f["kind"], f["sev"], f["item"], f["target"]["path"]) for f in got],
+                         [("web_page_modified", "high", "cdn.cuatro.net", p)])
         self.assertEqual(self.sweep(400), [])
         webpages._told.clear()
         self.change("index.html", PAGE + "<script src='https://cdn.cuatro.net/c.js'></script>", "web")

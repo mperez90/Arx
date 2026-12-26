@@ -6099,8 +6099,15 @@ ES = {
         '  ventana        abierta hasta las {t} UTC',
     '✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.':
         '✓ Autoprotección encendida: systemctl stop/restart arx se niega, el guardián solo se va con un apagado, una actualización de Arx o tu palabra, y donde el núcleo lo permite nadie fuera de Arx puede matarlo ni trazarlo.',
-    '⚠ Self-protection on, but the systemd drop-in could not be written.':
-        '⚠ Autoprotección encendida, pero no se pudo escribir el drop-in de systemd.',
+    "⚠ Self-protection on, but Arx's guardian (arx.service) does not stay up or the gate has not registered it, and the "
+    'gate was not restarted so as to keep the code secrets it holds. Look at why:  journalctl -u arx  and, once it '
+    'runs:  sudo arx protect off  and then  sudo arx protect on':
+        '⚠ Autoprotección encendida, pero el guardián de Arx (arx.service) no sigue en marcha o el gate no lo ha '
+        'registrado, y el gate no se reinició para conservar los secretos de los códigos que tiene. Mira por qué:  '
+        'journalctl -u arx  y, cuando esté en marcha:  '
+        'sudo arx protect off  y después  sudo arx protect on',
+    '⚠ Self-protection on, but the systemd drop-in could not be written ({e}).':
+        '⚠ Autoprotección encendida, pero no se pudo escribir el drop-in de systemd ({e}).',
     '✓ Window closed.':
         '✓ Ventana cerrada.',
     'The gate did not answer.':
@@ -6978,6 +6985,14 @@ ES = {
         'convertido en permanente; sin informe: este host no está en la red de Arx o aquí no hay nada que se pueda informar (arx network status)',
     'sample too large':
         'muestra demasiado grande',
+    "⚠ {unit} did not finish restarting in {s} s: look at  systemctl status {unit}":
+        "⚠ {unit} no acabó de reiniciarse en {s} s: mira  systemctl status {unit}",
+    "⚠ systemd did not restart {unit}: look at  systemctl status {unit}":
+        "⚠ systemd no reinició {unit}: mira  systemctl status {unit}",
+    "⚠ {unit} has not started again in {s} s: look at  systemctl status {unit}":
+        "⚠ {unit} no ha vuelto a arrancar en {s} s: mira  systemctl status {unit}",
+    "⚠ Self-protection is still off: its processes could not be renewed.":
+        "⚠ La autoprotección sigue apagada: no se pudieron renovar sus procesos.",
     'the isolated analysis did not finish':
         'el análisis aislado no terminó',
     "   Arx network (peer jury): report the attackers this server confirms and, when drawn as a juror, judge\n   what other Arx report, with your AI and this server's own history. Nothing of this server leaves\n   it but the attacker's address, detector codes and sandbox verdicts (and, only if you allow it, the\n   attacker's binaries, encrypted for the jurors); at most {n} reviews a day.  See it:  arx network status":
@@ -8268,6 +8283,9 @@ ES = {
         "que avaló",
     "{file} is again exactly what self-protection last vouched for":
         "{file} vuelve a ser justo lo último que avaló la autoprotección",
+    "Arx's gate stopped answering before taking the change to mode {target}: nothing was changed. Fix it and ask again:  {cmd}":
+        "El gate de Arx dejó de contestar antes de tomar el cambio al modo {target}: no se cambió nada. Arréglalo y "
+        "vuelve a pedirlo:  {cmd}",
     "Arx's gate did not take the change to mode {target}: nothing changed. Try again":
         "el gate de Arx no tomó el cambio al modo {target}: no cambió nada. Prueba otra vez",
     "it was in UTF-16": "estaba en UTF-16",
@@ -8380,6 +8398,10 @@ ES = {
         '{file} cambió y no fue el guardián de Arx, el único que lo escribe: la autoprotección no lo toma',
     '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':
         '{file} cambió sin una cuenta de Arx detrás del cambio ({what}): la autoprotección no lo toma',
+    "{file} was changed by hand ({what}) while the window {account} opened is open: it is not in force until it is adopted":
+        "{file} se cambió a mano ({what}) con la ventana que abrió {account} abierta: no está en vigor hasta que se adopte",
+    "If it was you, make it yours before the window closes:  sudo arx protect adopt  · if it was not:  sudo arx protect revert":
+        "Si fuiste tú, hazlo tuyo antes de que se cierre la ventana:  sudo arx protect adopt  · si no:  sudo arx protect revert",
     '{file}: the account {by} made a change, and with it came others that account cannot make ({what}): self-protection does not take those':
         '{file}: la cuenta {by} hizo un cambio, y con él venían otros que esa cuenta no puede hacer ({what}): la autoprotección no los toma',
     "Arx's gate refused the credentials of {a} through {c} (from {comm})":
@@ -8594,8 +8616,8 @@ ES = {
     "unlock, then  sudo systemctl restart arx":
         "los procesos de Arx van en su propia unidad. Arx sigue vigilando; vuelve a su sitio con un reinicio:  "
         "sudo arx protect unlock, y luego  sudo systemctl restart arx",
-    "Arx's gate was restarted while the guardian kept running (the Arx accounts are the same)":
-        'el gate de Arx se reinició mientras el guardián seguía en marcha (las cuentas de Arx son las mismas)',
+    "Arx's gate was restarted while the guardian kept running (it came back with the same Arx accounts)":
+        'el gate de Arx se reinició mientras el guardián seguía en marcha (volvió con las mismas cuentas de Arx)',
     'a gate that hung and systemd restarted, or someone with root restarting it: while it is down nothing protects Arx in the kernel. If nobody did it, look at:  journalctl -u arx-gate':
         'un gate que se colgó y systemd reinició, o alguien con root reiniciándolo: mientras está caído nada protege a Arx en el núcleo. Si no fue nadie, mira:  journalctl -u arx-gate',
     'systemd names {pid} ({what}) as the main process of {unit}, and it is not Arx: the gate does not take it':
@@ -8606,6 +8628,8 @@ ES = {
         'sacaron un proceso de Arx ({unit}, pid {pid}) de su cgroup, a {cg}',
     "Arx's processes belong in its own unit. Arx still protects it; a restart puts it back":
         "los procesos de Arx van en su propia unidad. Arx lo sigue protegiendo; un reinicio lo devuelve a su sitio",
+    "Arx's gate is running (process {pid}), but it is not taken as Arx's: {why}. It is the one that checks the accounts: nothing was authorized. Look at its unit:  systemctl cat arx-gate.service  (keep only limits, priorities, order, restarts, isolation or a proxy)":
+        'El gate de Arx está en marcha (proceso {pid}), pero no se le toma por el de Arx: {why}. Es él quien comprueba las cuentas: no se autorizó nada. Mira su unidad:  systemctl cat arx-gate.service  (deja solo límites, prioridades, orden, reinicios, aislamiento o un proxy)',
     "Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. Fix:  {cmd}":
         'El gate de Arx no contesta, y es él quien comprueba las cuentas: no se autorizó nada. Arreglo:  {cmd}',
     'someone may have stopped it, or it stopped answering. Fix:  {cmd}  (meanwhile, what loosens is refused)':
@@ -8695,6 +8719,26 @@ ES = {
         '  memoria del gate sin bloquear',
     "  code secrets   in the gate's file (self-protection is off:  arx protect on)":
         '  secretos TOTP   en el fichero del gate (la autoprotección está apagada:  arx protect on)',
+    "  code secrets   guarded in the kernel for a gate that is gone and nobody can hand them over: no account code can be checked. Way out: restart the server (keeps every code), or each account makes its code again:  sudo arx account recover <name>":
+        '  secretos TOTP   guardados en el núcleo para un gate que ya no está, y nadie puede pasarlos: no se puede comprobar el código de ninguna cuenta. Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código:  sudo arx account recover <nombre>',
+    "⚠ Arx: the set that guards the code secrets{where}: could not {what} ({e})":
+        "⚠ Arx: el conjunto que guarda los secretos de los códigos{where}: no se pudo {what} ({e})",
+    "leave it to the guardian":
+        "dejárselo al guardián",
+    "remove it":
+        "quitarlo",
+    "note that this gate left it":
+        "apuntar que este gate lo dejó",
+    "leave it vacant":
+        "dejarlo vacante",
+    "leave it":
+        "dejarlo",
+    "read who holds it":
+        "leer quién lo sujeta",
+    "discard the vacant one":
+        "quitar el que quedó vacante",
+    "hand it over to the gate":
+        "pasárselo al gate",
     "  code secrets   in the gate's file (the kernel guard needs the bpf LSM:  arx doctor)":
         '  secretos TOTP   en el fichero del gate (la guarda del núcleo necesita el LSM bpf:  arx doctor)',
     # 0.1.2 · cobertura-kernel
@@ -12552,6 +12596,8 @@ ES = {
         "TPM{strict}: {paths}",
     " (with protect.tpm_strict)":
         " (con protect.tpm_strict)",
+    '⚠ incident log: a line that is only written sealed waits for the next time ({e})':
+        '⚠ registro de incidentes: una línea que solo se escribe sellada espera a la próxima vez ({e})',
     '⚠ incident log: the gate is not sealing it now; new lines wait (at most {s} s, then unsealed)':
         '⚠ registro de incidentes: el gate no lo sella ahora; las líneas nuevas esperan (como mucho {s} s, después sin sellar)',
     'the gate did not seal the incident log for {s} s: {w} line(s) waited and {u} were written unsealed (the next sealed line binds them)':
@@ -13353,6 +13399,16 @@ ES = {
         "aún no hay cuentas de Arx:  sudo arx setup",
     "what is critical asks for a security key (accounts.require_key)":
         "lo crítico pide una llave de seguridad (accounts.require_key)",
+    "⚠ Arx's gate is not answering: the change is written, and the gate takes it when it is back. Fix:  {cmd}":
+        "⚠ el gate de Arx no contesta: el cambio está escrito, y el gate lo toma cuando vuelva. Arréglalo:  {cmd}",
+    "Arx's gate stopped answering before taking the change: nothing was changed. Fix it and repeat the command:  {cmd}":
+        "el gate de Arx dejó de contestar antes de tomar el cambio: no se cambió nada. Arréglalo y repite la orden:  {cmd}",
+    "ℹ Arx's gate was stopped and it is the one that checks the accounts: starting it for this…":
+        "ℹ el gate de Arx estaba parado y es quien comprueba las cuentas: se arranca para esto…",
+    "Arx's gate did not take the change, and the file could not be put back as it was ({e}): the gate goes on with what it had. Repeat the command":
+        'el gate de Arx no tomó el cambio y el fichero no se pudo dejar como estaba ({e}): el gate sigue con lo que tenía. Repite la orden',
+    "ℹ Arx's gate, started for this, is still running: repeat the command to go on removing Arx":
+        'ℹ el gate de Arx, arrancado para esto, sigue en marcha: repite la orden para seguir quitando Arx',
     "Arx's gate did not take the change ({why}): nothing was changed":
         "el gate de Arx no tomó el cambio ({why}): no se cambió nada",
     "the accounts file":
@@ -15628,6 +15684,187 @@ ES = {
         'el gestor de paquetes los ejecuta como root la próxima vez que actualice, quite o configure ese paquete. Antes de eso, recupera los originales con  apt-get download  y  dpkg-deb -e  (o  dnf reinstall ); si los editaste tú:  sudo arx accept',
     'rpm scriptlets and triggers':
         'guiones y disparadores de rpm',
+    '{name}, valid until {until}':
+        '{name}, válida hasta {until}',
+    'this server now trusts the self-signed certificate {ca}, in {path} (SHA-256 {fp}…)':
+        'este servidor acepta ahora el certificado autofirmado {ca}, en {path} (SHA-256 {fp}…)',
+    'it is not an authority: it only vouches for its own names ({names})':
+        'no es una autoridad: solo vale para sus propios nombres ({names})',
+    'this server now trusts a new certificate authority: {ca}, in {path} (SHA-256 {fp}…)':
+        'este servidor confía ahora en una autoridad de certificación nueva: {ca}, en {path} (SHA-256 {fp}…)',
+    'whoever holds the key of a trusted authority can sign a certificate for any name, and programs here (package managers, git, payment clients) will accept it without a warning':
+        'quien tenga la llave de una autoridad de confianza puede firmar un certificado para cualquier nombre, y los programas de aquí (gestores de paquetes, git, clientes de pago) lo aceptarán sin avisar',
+    'added by {account} in a work window':
+        'la añadió {account} en una ventana de trabajo',
+    'the package {pkg} brought it, and it does not come from a signed repository, or it was written while it was being installed':
+        'la trajo el paquete {pkg}, que no viene de un repositorio firmado, o se escribió mientras se instalaba',
+    'no package brought it and no work window covers it':
+        'no la trajo ningún paquete ni la cubre ninguna ventana de trabajo',
+    ' (written by {exe})':
+        ' (lo escribió {exe})',
+    'it has already expired':
+        'ya ha caducado',
+    "a Java trust store that was not there before, {path}, accepts {n} authorities this server's own list does not have: {names}":
+        'un almacén de confianza de Java que antes no estaba, {path}, acepta {n} autoridades que no están en la lista del servidor: {names}',
+    'only the programs that run with that Java use it; what it already brought is taken as its normal list, and what is added later is reported one by one':
+        'solo lo usan los programas que corren con ese Java; lo que ya traía se toma como su lista normal, y lo que se añada después se avisa uno a uno',
+    'the Java trust store {path} changed and Arx can no longer read which authorities it accepts':
+        'el almacén de confianza de Java {path} cambió y Arx ya no puede leer qué autoridades acepta',
+    'its password is not the usual one or its format is not known; list it with  keytool -list -cacerts  and compare':
+        'su contraseña no es la habitual o su formato no se conoce; lístalo con  keytool -list -cacerts  y compáralo',
+    'this server no longer trusts {n} certificate authority(ies) it used to: {names}':
+        'este servidor ya no confía en {n} autoridad(es) de certificación en las que confiaba: {names}',
+    'no package update did it; programs that relied on them will reject those certificates':
+        'no lo hizo ninguna actualización de paquetes; los programas que contaban con ellas rechazarán esos certificados',
+    '{n} certificate authority(ies) that no package brought were already trusted here and count as normal: {names}':
+        'ya había aquí {n} autoridad(es) de certificación de confianza que no trajo ningún paquete, y cuentan como normales: {names}',
+    "an organisation's own authority is usual; one that nobody recognises is worth removing":
+        'una autoridad propia de la organización es habitual; una que nadie reconoce conviene quitarla',
+    'if nobody here added it, delete its file and rebuild the list (update-ca-certificates --fresh, or update-ca-trust; keytool -delete for Java), and look at who wrote it; if it is yours, accept it':
+        'si nadie de aquí la añadió, borra su fichero y rehaz la lista (update-ca-certificates --fresh, o update-ca-trust; keytool -delete en Java), y mira quién la escribió; si es vuestra, acéptala',
+    'if nobody removed it on purpose, install the ca-certificates package again':
+        'si nadie la quitó a propósito, reinstala el paquete ca-certificates',
+    "the gateway {ip} on {iface} now answers from another machine: {mac} (it was {old})":
+        "la pasarela {ip} de {iface} contesta ahora desde otra máquina: {mac} (era {old})",
+    ". That machine also has the address {others}":
+        ". Esa máquina tiene también la dirección {others}",
+    "a replaced router looks like this, and it is said once. If nobody changed it, somebody on this network may be reading what this server sends":
+        "un router cambiado se ve así, y se dice una vez. Si nadie lo cambió, alguien de esta red puede estar leyendo lo que manda este servidor",
+    "two machines take turns answering as the gateway {ip} on {iface}: the usual one, {old}, and {mac}":
+        "dos máquinas contestan por turnos como la pasarela {ip} de {iface}: la de siempre, {old}, y {mac}",
+    "a router that is replaced does not come back: this is how traffic is made to pass through another machine. Find the machine with that address, and until then use only encrypted connections":
+        "un router que se cambia no vuelve: así se hace pasar el tráfico por otra máquina. Busca la que tiene esa dirección y, mientras, usa solo conexiones cifradas",
+    "another machine announces itself on {iface} as an IPv6 gateway: {ip} ({mac}). The one there was, {first}, is still announced":
+        "otra máquina se anuncia en {iface} como pasarela de IPv6: {ip} ({mac}). La que había, {first}, se sigue anunciando",
+    "a second router looks like this, and it is said once. Any machine on the network can announce itself, and part of the traffic would go through it":
+        "un segundo router se ve así, y se dice una vez. Cualquier máquina de la red puede anunciarse, y parte del tráfico pasaría por ella",
+    "another machine now gives {iface} its network settings by DHCP: {server} (it was {old}). Gateway: {gw}. DNS: {dns}":
+        "otra máquina da ahora a {iface} su configuración de red por DHCP: {server} (era {old}). Pasarela: {gw}. DNS: {dns}",
+    "a new router or a move to another network looks like this, and it is said once. Whoever gives these settings decides where the traffic goes and who answers the names":
+        "un router nuevo o el paso a otra red se ven así, y se dice una vez. Quien da esta configuración decide por dónde va el tráfico y quién resuelve los nombres",
+    "{server} gives {iface} its network settings by DHCP and sends the traffic to {gw}, while the gateway of always, {old}, is still answering":
+        "{server} da a {iface} su configuración de red por DHCP y manda el tráfico a {gw}, mientras la pasarela de siempre, {old}, sigue contestando",
+    "nobody replaced the router: another machine on this network is taking its place. Find it, and give this server a fixed address and gateway if you can":
+        "nadie cambió el router: otra máquina de esta red ocupa su sitio. Búscala y, si puedes, da a este servidor una dirección y una pasarela fijas",
+    "{iface} is now taking in all the traffic of its network, not only its own. With a socket for that: {who}":
+        "{iface} recoge ahora todo el tráfico de su red, no solo el suyo. Con un socket para eso: {who}",
+    "{iface} is now taking in all the traffic of its network, not only its own, and no program shows as the one that asked for it":
+        "{iface} recoge ahora todo el tráfico de su red, no solo el suyo, y ningún programa aparece como quien lo pidió",
+    "a network monitor and whoever diagnoses a fault do this; so does a program that collects other machines' passwords":
+        "lo hacen un monitor de red y quien busca una avería; también un programa que recoge contraseñas de otras máquinas",
+    "if somebody replaced the router, nothing to do; if not, find the machine with that address on the switch":
+        "si alguien cambió el router, no hay que hacer nada; si no, busca en el conmutador la máquina con esa dirección",
+    "find the machine with that address (the switch says on which port it is) and take it off the network; a fixed entry for the real gateway (ip neigh replace ... nud permanent) protects this server meanwhile":
+        "busca la máquina con esa dirección (el conmutador dice en qué puerto está) y sácala de la red; una entrada fija para la pasarela de verdad (ip neigh replace ... nud permanent) protege este servidor mientras tanto",
+    "check that the gateway and the DNS servers it gave are yours":
+        "comprueba que la pasarela y los servidores DNS que dio son los vuestros",
+    "take that DHCP server off the network, renew the address and check the gateway and the DNS servers":
+        "saca de la red ese servidor DHCP, renueva la dirección y comprueba la pasarela y los servidores DNS",
+    "find out which program asked for it (ss -0 -p shows who has a packet socket); if it is your monitor, accept it":
+        "averigua qué programa lo pidió (ss -0 -p enseña quién tiene un socket de paquete); si es vuestro monitor, acéptalo",
+    "the package {pkg}, in an install with {tool}":
+        "el paquete {pkg}, en una instalación con {tool}",
+    "a program started by an install with {tool}":
+        "un programa lanzado por una instalación con {tool}",
+    " (project {dir})":
+        " (proyecto {dir})",
+    "{who}{where} read credentials that are not the project's: {files}":
+        "{who}{where} leyó credenciales que no son del proyecto: {files}",
+    ", and left something that starts by itself: {files}":
+        ", y dejó algo que arranca solo: {files}",
+    ", and then connected to {dest}":
+        ", y después conectó con {dest}",
+    "installing dependencies runs their code with the account that installs them, and none of it needs those files: a package that reads them can be a hijacked one":
+        "instalar dependencias ejecuta su código con la cuenta que las instala, y ninguna necesita esos ficheros: un paquete que los lee puede ser uno secuestrado",
+    "{who}{where} left something that starts by itself: {files}":
+        "{who}{where} dejó algo que arranca solo: {files}",
+    ", and connected to {dest}":
+        ", y conectó con {dest}",
+    "a dependency is used by the project that asks for it; it has no reason to start with the server or with a login":
+        "una dependencia la usa el proyecto que la pide; no tiene por qué arrancar con el servidor ni al iniciar sesión",
+    "{who}{where} connected to a destination that {tool} did not use here: {dest}":
+        "{who}{where} conectó con un destino que {tool} no usaba aquí: {dest}",
+    "some packages download their binaries when they are installed; it is said once and becomes known":
+        "algunos paquetes descargan sus binarios al instalarse; se dice una vez y queda conocido",
+    "check that version of the package (when it was published, by whom); if you do not trust it, remove it, install with the scripts off (npm ci --ignore-scripts) and change the credentials it read":
+        "comprueba esa versión del paquete (cuándo se publicó y quién); si no te fías, quítalo, instala con los guiones apagados (npm ci --ignore-scripts) y cambia las credenciales que leyó",
+    "look at that file: if the package has no reason to put it there, remove the file and the package; if it is yours, accept it":
+        "mira ese fichero: si el paquete no tiene por qué dejarlo ahí, quita el fichero y el paquete; si es tuyo, acéptalo",
+    "check that the package downloads something from there (its documentation says it)":
+        "comprueba que el paquete descarga algo de ahí (lo dice su documentación)",
+    "dumped a database with {tool}":
+        "volcó una base de datos con {tool}",
+    "packed {what} with {tool}":
+        "empaquetó {what} con {tool}",
+    "created an archive with {tool}":
+        "creó un archivo comprimido con {tool}",
+    "read data files in many folders with {tool} ({what})":
+        "leyó ficheros de datos de muchas carpetas con {tool} ({what})",
+    " into {file}":
+        " en {file}",
+    "{who} {did}":
+        "{who} {did}",
+    "{who} {did}, and then sent {size} to a destination it does not use: {dest}":
+        "{who} {did}, y después mandó {size} a un destino que no usa: {dest}",
+    "; Arx has been noting where this server sends data for less than a week, so a job that was already here is said once: if it is one of yours, there is nothing to do":
+        "; Arx lleva menos de una semana apuntando a dónde manda datos este servidor, así que una tarea que ya estaba aquí se dice una vez: si es una de las tuyas, no hay que hacer nada",
+    "two machines take turns giving {iface} its network settings by DHCP: the usual one, {old}, and {server}, which sends the traffic to {gw}":
+        "dos máquinas se turnan para dar por DHCP su configuración de red a {iface}: la de siempre, {old}, y {server}, que manda el tráfico a {gw}",
+    "a new router whose old one is still switched on looks like this, and so does a machine that takes its place. If nobody changed the router, find the machine with that address":
+        "así se ve un router nuevo con el viejo todavía encendido, y también una máquina que se pone en su lugar. Si nadie cambió el router, busca la máquina que tiene esa dirección",
+    "gathering the data, packing it and sending it to a new place is how the data of a server is taken; the first run of a new backup or a move to another server looks the same":
+        "juntar los datos, empaquetarlos y mandarlos a un sitio nuevo es como se llevan los datos de un servidor; la primera vez de una copia de seguridad nueva o un traslado a otro servidor se ven igual",
+    "going through the data and then sending a lot to a new place can be a copy of it leaving; the first run of a new backup looks the same":
+        "recorrer los datos y después mandar mucho a un sitio nuevo puede ser una copia de ellos que sale; la primera vez de una copia de seguridad nueva se ve igual",
+    "a backup and an export do this; it is said once for each account and tool, and what matters is where it goes next":
+        "una copia de seguridad y una exportación hacen esto; se dice una vez por cuenta y herramienta, y lo que importa es a dónde va después",
+    "if it is a new backup or a move of yours, accept the destination; if not, contain that account, block the destination, and take what was packed as known by others: change the passwords and keys in it":
+        "si es una copia nueva o un traslado tuyo, acepta el destino; si no, contén esa cuenta, bloquea el destino y da lo empaquetado por conocido por otros: cambia las contraseñas y claves que haya dentro",
+    "nothing to do if it is your backup or your export":
+        "nada que hacer si es tu copia de seguridad o tu exportación",
+    # ── keptcontent: lo que se lee y se carga, en la caché frente al disco ──
+    '{name} added':
+        '{name} añadida',
+    '{name} removed':
+        '{name} quitada',
+    '{name}: no password needed':
+        '{name}: entra sin contraseña',
+    '{name}: another password':
+        '{name}: otra contraseña',
+    '{name}: other password dates':
+        '{name}: otras fechas de la contraseña',
+    '{name}: other details':
+        '{name}: otros datos',
+    '{user} logged in from {origin}':
+        '{user} entró desde {origin}',
+    '{user} became root with {exe}':
+        '{user} se hizo root con {exe}',
+    '{path} changed on the disk and the file system recorded no change':
+        '{path} cambió en el disco y el sistema de ficheros no apuntó ningún cambio',
+    'what the kernel gives to whoever reads {path} is not what is on the disk, and the file system recorded no change':
+        'lo que el núcleo da a quien lee {path} no es lo que hay en el disco, y el sistema de ficheros no apuntó ningún cambio',
+    ' · what changes: {lines}':
+        ' · qué cambia: {lines}',
+    ' · since it was last right ({when}): {who}':
+        ' · desde la última vez que estaba bien ({when}): {who}',
+    ' · it was last right on {when}':
+        ' · la última vez que estaba bien fue el {when}',
+    ' · it is still in memory':
+        ' · sigue en la memoria',
+    ' · the disk gives errors, and Arx leaves in memory what there is':
+        ' · el disco da errores, y Arx deja en la memoria lo que hay',
+    'what the kernel gives to whoever reads {path} is not what is on the disk, and that disk has given errors: the last change may not have been saved':
+        'lo que el núcleo da a quien lee {path} no es lo que hay en el disco, y ese disco ha dado errores: puede que el último cambio no se guardara',
+    ' · Arx leaves it in memory, because it may be the only good copy':
+        ' · Arx lo deja en la memoria, porque puede ser la única copia buena',
+    "if somebody changed this file, the change is only in memory and a reboot loses it: copy the file to another disk and check this one (its errors are in the kernel log). If nobody changed it, do not trust it: check it with your package manager and update the kernel":
+        'si alguien cambió este fichero, el cambio solo está en la memoria y al reiniciar se pierde: copia el fichero a otro disco y revisa este (sus errores están en el registro del núcleo). Si nadie lo cambió, no te fíes de él: compruébalo con tu gestor de paquetes y actualiza el núcleo',
+    'this file decides who gets in or who is root, and nobody changes it that way for a good reason. The sessions opened meanwhile may not be who they say: end the ones you do not know, update the kernel and reboot, and review what they did':
+        'este fichero decide quién entra o quién es root, y nadie lo cambia así por un buen motivo. Las sesiones abiertas mientras tanto pueden no ser de quien dicen: cierra las que no conozcas, actualiza el núcleo y reinicia, y revisa qué hicieron',
+    "root's programs run the code of this file, and nobody changes it that way for a good reason: only a kernel bug allows it. Update the kernel, reboot so that no process keeps it loaded, and check the file with your package manager":
+        'los programas de root ejecutan el código de este fichero, y nadie lo cambia así por un buen motivo: solo un fallo del núcleo lo permite. Actualiza el núcleo, reinicia para que ningún proceso lo tenga cargado y comprueba el fichero con tu gestor de paquetes',
+    'root runs this file or what it says, and nobody changes it that way for a good reason: only a kernel bug allows it. Update the kernel and reboot, and check what ran as root meanwhile':
+        'root ejecuta este fichero o lo que dice, y nadie lo cambia así por un buen motivo: solo un fallo del núcleo lo permite. Actualiza el núcleo y reinicia, y comprueba qué se ejecutó como root mientras tanto',
     '⚠ The maintenance pause goes on: pause.json could not be removed ({err}).':
         '⚠ La pausa de mantenimiento sigue: no se pudo quitar pause.json ({err}).',
     "{who} wrote {path}, one of Arx's units, with the gate's authorization":
@@ -15673,4 +15910,112 @@ ES = {
         'cualquiera que llegue a este servidor por la red llega a él: si no debe ser así, cierra el puerto o limítalo en su configuración',
     "a signed package was installed: whether it belongs here is your call":
         'se instaló un paquete firmado: si debe estar aquí lo decides tú',
+    'the container of {image}':
+        'el contenedor de {image}',
+    'started by {who} with «{cmd}»':
+        'lo arrancó {who} con «{cmd}»',
+    ' in {place}':
+        ' en {place}',
+    'started by Kubernetes for {pod}':
+        'lo arrancó Kubernetes para {pod}',
+    'no order that started it was seen (a program can also ask the runtime directly)':
+        'no se vio la orden que lo arrancó (un programa también puede pedírselo directamente al runtime)',
+    'on this server it can: {powers}':
+        'sobre este servidor puede: {powers}',
+    'no special power over this server':
+        'sin poderes especiales sobre este servidor',
+    'no container of this image had ever run here, so nothing it does is taken as normal. If it is yours: arx accept':
+        'nunca había corrido aquí un contenedor de esta imagen, así que nada de lo que hace se da por normal. Si es tuya: arx accept',
+    'it was built or tagged on this server: it is not the one a registry has with that name':
+        'se construyó o se etiquetó en este servidor: no es la que un registro tiene con ese nombre',
+    'it has no name: accepting it accepts every image without one (what they can do on this server is still told apart); give it a name to follow it by itself':
+        'no tiene nombre: aceptarla acepta todas las que no lo tienen (lo que puedan hacer en este servidor se avisa aparte); ponle un nombre para seguirla por separado',
+    'whoever started it had not started containers before':
+        'quien la arrancó no había arrancado contenedores antes',
+    'with what it was given, one command inside it is enough to act on the server':
+        'con lo que se le dio, basta una orden dentro para actuar sobre el servidor',
+    'a container image never used on this server is running: {image} ({cid}); {who}; {can}; it runs {exes}':
+        'corre una imagen de contenedor que este servidor no había usado nunca: {image} ({cid}); {who}; {can}; ejecuta {exes}',
+    'only you know if you deployed it: accept it, or stop the container and look at who started it':
+        'solo tú sabes si la desplegaste: acéptala, o para el contenedor y mira quién la arrancó',
+    'the file is in the writable layer of a container, which may go on serving it after it is moved: recreate the container from its image':
+        'el fichero está en la capa escribible de un contenedor, que puede seguir sirviéndolo aunque se mueva: vuelve a crear el contenedor desde su imagen',
+    'whoever holds that token acts in the cluster as the pod does; its application reads it when it starts, not another program':
+        'quien tiene ese token actúa en el clúster como el pod; lo lee su aplicación al arrancar, no otro programa',
+    'the service token of {pod} was read by {program}, which had never done it ({where})':
+        'el token de servicio de {pod} lo leyó {program}, que nunca lo había hecho ({where})',
+    'and the program that read it does not come in the image: it was put there afterwards':
+        'y el programa que lo leyó no viene en la imagen: lo pusieron después',
+    '{who} talks to the Kubernetes API, which it had never done':
+        '{who} habla con la API de Kubernetes, y nunca lo había hecho',
+    'with the token of its pod, what runs there can read or change what its role allows; if the application now needs it, accept it':
+        'con el token de su pod, lo que corre ahí puede leer o cambiar lo que permita su rol; si la aplicación ahora lo necesita, acéptalo',
+    '{user} changed who can do what in the cluster: {what} (from {origin})':
+        '{user} cambió quién puede hacer qué en el clúster: {what} (desde {origin})',
+    'inside the pod itself':
+        'dentro del propio pod',
+    'from outside the pod: {who}':
+        'desde fuera del pod: {who}',
+    '{who} connects to a kubelet, which it had never done':
+        '{who} se conecta a un kubelet, y nunca lo había hecho',
+    'the kubelet runs commands in the pods of its node: only the API and the monitoring need to talk to it':
+        'el kubelet ejecuta órdenes en los pods de su nodo: solo la API y la monitorización necesitan hablar con él',
+    'connections to the kubelet from a network that had never made them: {net}':
+        'conexiones al kubelet desde una red que nunca las había hecho: {net}',
+    'only the API and the monitoring need to talk to the kubelet; a new control plane node is the usual reason':
+        'solo la API y la monitorización necesitan hablar con el kubelet; lo normal es que sea un nodo de control nuevo',
+    'set authorization.mode: Webhook and authentication.anonymous.enabled: false in the kubelet configuration, and restart it':
+        'pon authorization.mode: Webhook y authentication.anonymous.enabled: false en la configuración del kubelet, y reinícialo',
+    'the kubelet of this node tells its pods and their environment on port {port}, without a password':
+        'el kubelet de este nodo cuenta sus pods y su entorno en el puerto {port}, sin contraseña',
+    'set readOnlyPort: 0 in the kubelet configuration, and restart it':
+        'pon readOnlyPort: 0 en la configuración del kubelet, y reinícialo',
+    'a role or a binding stays after whoever made it is gone; check that you know this one':
+        'un rol o un enlace de rol se queda aunque quien lo creó ya no esté; comprueba que lo conoces',
+    'the audit log does not say which role it grants: with level Request for roles and bindings in its policy, it does':
+        'el registro de auditoría no dice qué rol da: con el nivel Request para roles y enlaces de rol en su política, sí',
+    '{user} created jobs in the cluster: {what} (from {origin})':
+        '{user} creó trabajos en el clúster: {what} (desde {origin})',
+    '{user} entered pods of the cluster: {what} (from {origin})':
+        '{user} entró en pods del clúster: {what} (desde {origin})',
+    'and the API accepted it from someone who did not say who it was':
+        'y la API se lo aceptó a alguien que no dijo quién era',
+    'what it grants is cluster-admin: everything':
+        'lo que concede es cluster-admin: todo',
+    'the kubelet of this node obeys whoever reaches its port 10250, without asking who it is':
+        'el kubelet de este nodo obedece a quien llegue a su puerto 10250, sin preguntar quién es',
+    'the kubelet of this node lets anyone with a certificate of the cluster run commands in its pods':
+        'el kubelet de este nodo deja ejecutar órdenes en sus pods a cualquiera con un certificado del clúster',
+    'a job runs a container by itself, and a scheduled one does it again and again':
+        'un trabajo arranca un contenedor por su cuenta, y uno programado lo repite una y otra vez',
+    'a command inside a pod acts with everything that the pod has':
+        'una orden dentro de un pod actúa con todo lo que el pod tiene',
+    'it is the account of an application, and it had not done this while Arx was learning':
+        'es la cuenta de una aplicación, y no lo había hecho mientras Arx aprendía',
+    'the Kubernetes API of this node keeps no audit log, so roles, jobs and commands in pods cannot be followed':
+        'la API de Kubernetes de este nodo no guarda registro de auditoría: no se pueden seguir los roles, los trabajos ni las órdenes en los pods',
+    'a program that had already ended':
+        'un programa que ya había terminado',
+    'if the application or your tools now read it, accept it; if not, look at who entered the pod and renew its service account':
+        'si ahora lo leen la aplicación o tus herramientas, acéptalo; si no, mira quién entró en el pod y renueva su cuenta de servicio',
+    'if the workload needs it, accept it; if not, give it no token (automountServiceAccountToken: false) and limit its network':
+        'si la carga lo necesita, acéptalo; si no, no le des token (automountServiceAccountToken: false) y limita su red',
+    'only you know if you made it: accept it, or remove the binding and renew the credentials of whoever made it':
+        'solo tú sabes si lo hiciste: acéptalo, o quita el enlace y renueva las credenciales de quien lo creó',
+    'only you know if you created it: accept it, or delete the job and look at what it ran':
+        'solo tú sabes si lo creaste: acéptalo, o borra el trabajo y mira qué ejecutó',
+    'only you know if it was you: accept it, or look at what was run in that pod and with which account':
+        'solo tú sabes si fuiste tú: acéptalo, o mira qué se ejecutó en ese pod y con qué cuenta',
+    'close it in the kubelet configuration; if something needs it as it is, accept it':
+        'ciérralo en la configuración del kubelet; si algo lo necesita así, acéptalo',
+    'turn the audit log on, or accept that these changes are not followed here':
+        'activa el registro de auditoría, o acepta que aquí no se siguen estos cambios',
+    'the file changed after the container was created, and an image does not change: it was put there afterwards':
+        'el fichero cambió después de crearse el contenedor, y una imagen no cambia: lo pusieron ahí después',
+    'it is not the program that this image ran under that name the first time: its content is different':
+        'no es el programa que esta imagen ejecutó con ese nombre la primera vez: su contenido es otro',
+    'first write the policy file (level Metadata, and Request for roles and bindings) and create the folder of the log; if the API runs as a pod (kubeadm), mount both in /etc/kubernetes/manifests/kube-apiserver.yaml, or it will not start; and then add --audit-policy-file and --audit-log-path=/var/log/kubernetes/audit.log (in k3s, as kube-apiserver-arg in /etc/rancher/k3s/config.yaml)':
+        'antes, escribe el fichero de la política (nivel Metadata, y Request para roles y enlaces de rol) y crea la carpeta del registro; si la API corre como pod (kubeadm), monta los dos en /etc/kubernetes/manifests/kube-apiserver.yaml, o no arrancará; y después añade --audit-policy-file y --audit-log-path=/var/log/kubernetes/audit.log (en k3s, como kube-apiserver-arg en /etc/rancher/k3s/config.yaml)',
+    'the cluster chooses the images of its pods: noted, and what each pod does is watched apart':
+        'el clúster elige las imágenes de sus pods: apuntada, y lo que hace cada pod se vigila aparte',
 }

@@ -26,7 +26,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import baseline, integrity, memint, pkgdb  # noqa: E402
+from arx.modules import baseline, integrity, keptcontent, memint, pkgdb  # noqa: E402
 import _settled  # noqa: E402
 
 # Umbrales (todos por debajo de lo medido en Lima por I: ~100 ficheros leídos y ~1000 líneas/h → objetivo 0 en reposo)
@@ -189,6 +189,68 @@ class MemoryOfServicesBudget(unittest.TestCase):
                 memint._remember(known, n, "ok", cap)
             self.assertEqual(len(known), cap)
 
+
+
+class KeptContentBudget(unittest.TestCase):
+    """0.1.3 · keptcontent: lo leído por barrido en reposo. Medido en Debian 13 con dockerd (1164 ficheros, 422 MB): 9 MB y
+    7-11 ms de CPU por barrido de media, un 0,03 % de un núcleo; con todo en la caché, lo que mide la primera prueba."""
+
+    MB = 1 << 20
+
+    def setUp(self):
+        keptcontent.reset()
+        self.addCleanup(keptcontent.reset)
+
+    def _files(self, n, size, turn):
+        start = len(keptcontent._files)
+        keptcontent._files.update({f"/f{i}": {"path": f"/f{i}", "kind": keptcontent.LIBRARY, "via": None, "pids": set(),
+                                              "at": None, "born": 0.0, "size": size, "round": turn}
+                                   for i in range(start, start + n)})
+
+    def test_what_an_idle_sweep_reads(self):
+        self._files(1100, self.MB // 8, keptcontent.ROUND_S)      # bibliotecas y guiones: 137 MB
+        self._files(40, 7 * self.MB, keptcontent.PROGRAMS_S)      # programas de servicios: 280 MB
+        read, now = [], 0.0
+        while now < 7200:
+            keys = keptcontent._batch(now, 30.0 if now else 0.0)
+            read.append(sum(keptcontent._files[k]["size"] for k in keys))
+            for k in keys:
+                keptcontent._files[k]["at"] = now
+            now += 30.0
+        late = read[len(read) // 2:]
+        self.assertLess(sum(late) / len(late), 24 * self.MB)
+        self.assertLess(max(read), 40 * self.MB)
+
+    def test_a_sweep_has_a_limit_however_many_there_are(self):
+        for via, turn in ((None, keptcontent.ROUND_S), (None, keptcontent.PROGRAMS_S), ((7, "1-2"), keptcontent.ROUND_S),
+                          ((7, "1-2"), keptcontent.PROGRAMS_S)):
+            before = set(keptcontent._files)
+            self._files(3000, self.MB, turn)
+            for k in set(keptcontent._files) - before:
+                keptcontent._files[k]["via"] = via
+        for now in (300.0, 1300.0, 9000.0):
+            read = sum(keptcontent._files[k]["size"] for k in keptcontent._batch(now, 30.0))
+            self.assertLessEqual(read, keptcontent.SWEEP_BYTES + 4 * self.MB)
+
+    def test_what_the_accounts_cost_is_their_size(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for i in range(60):
+                paths.append(os.path.join(d, f"f{i}"))
+                with open(paths[-1], "w") as f:
+                    f.write("x" * 1000)
+            with mock.patch.object(keptcontent, "account_paths", lambda: paths), \
+                    mock.patch.object(keptcontent, "from_disk", lambda fd, size: None), \
+                    mock.patch.object(keptcontent.pc, "evict", lambda fd, size: False), \
+                    mock.patch.object(keptcontent.statsig, "_clock", lambda: __import__("time").time_ns() + 10 ** 12):
+                keptcontent.check_accounts()
+                before = keptcontent._state["bytes"]
+                keptcontent.check_accounts()
+            self.assertEqual(keptcontent._state["bytes"] - before, 60 * 1000)
+
+    def test_its_limits(self):
+        self.assertLessEqual(keptcontent.SWEEP_BYTES, 128 * self.MB)
+        self.assertLessEqual(keptcontent.ROUND_S, 300)
 
 if __name__ == "__main__":
     unittest.main()

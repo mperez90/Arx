@@ -874,7 +874,8 @@ def collect_ssh() -> dict | None:
 # B49: sistemas de ficheros locales donde un bit SUID da privilegios. Fuera: overlay (contenedores, llenos de
 # su/passwd que no son del host), squashfs (snaps, solo lectura), red, FUSE, y todo montaje nosuid o noexec.
 SUID_FILESYSTEMS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "bcachefs", "tmpfs"}
-_SUID_SKIP = ("/proc", "/sys", "/run", "/snap", "/var/snap", "/var/lib/docker", "/var/lib/containers", "/var/lib/lxd")
+_SUID_SKIP = ("/proc", "/sys", "/run", "/snap", "/var/snap", "/var/lib/docker", "/var/lib/containers", "/var/lib/lxd",
+              "/var/lib/incus", "/var/lib/containerd", "/var/lib/rancher/k3s/agent/containerd")
 SUID_BUDGET_S = 25
 SUID_CACHE_S = 60
 _suid_cache: list = []

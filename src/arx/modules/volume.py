@@ -21,6 +21,8 @@ sitio nuevo suena una vez, y al aceptarla se acepta ese tamaño. Es medio, sin a
 """
 from __future__ import annotations
 
+import os
+import re
 import struct
 import threading
 import time
@@ -118,6 +120,71 @@ def decode(set_name: str, key: bytes) -> tuple | None:
     return (struct.unpack("=I", f[0])[0], None, beacon._addr(f[1])) if f else None
 
 
+def counts_twice() -> bool:
+    """Si la regla de lo ya anotado (`clave @set update @set { … counter }`) suma dos veces cada paquete: en muchos núcleos
+    también consultar un elemento pone al día su contador, y el `update`, que renueva su caducidad, lo vuelve a hacer. Se mira
+    una vez en este núcleo (`_probe`): el número de versión no dice qué cambios trae el de una distribución."""
+    if _state.get("twice") is None:
+        seen = _probe()
+        _state["twice"] = _twice_by_release(os.uname().release) if seen is None else seen
+    return _state["twice"]
+
+
+def _twice_by_release(release: str) -> bool:
+    """Lo esperable por la versión, si no se pudo mirar."""
+    m = re.match(r"(\d+)\.(\d+)", release)
+    return bool(m) and (int(m[1]), int(m[2])) >= (5, 7)
+
+
+PROBE_N = 5
+_PROBE = """add table inet arx_probe
+add set inet arx_probe seen { type ipv4_addr; flags dynamic, timeout; timeout 1h; size 16; }
+add chain inet arx_probe known
+add rule inet arx_probe known ip daddr @seen update @seen { ip daddr counter } return
+add rule inet arx_probe known update @seen { ip daddr counter }
+add chain inet arx_probe output { type filter hook output priority 0; }
+add rule inet arx_probe output meta l4proto udp jump known
+"""
+
+
+def _probe(timeout: float = 8.0) -> bool | None:
+    """Cuenta unos paquetes propios con la misma regla, en un espacio de red nuevo y vacío que desaparece con el hilo que lo
+    crea: ni la red ni las tablas del servidor lo notan. None si no se pudo."""
+    got: dict = {}
+
+    def worker() -> None:
+        try:
+            import ctypes
+            import fcntl
+            import socket
+
+            from arx import runcmd
+            from arx.modules import nftnl
+            if ctypes.CDLL(None, use_errno=True).unshare(0x40000000) != 0:   # CLONE_NEWNET: solo este hilo
+                return
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                fcntl.ioctl(s, 0x8914, struct.pack("16sh14x", b"lo", 0x1))   # SIOCSIFFLAGS, IFF_UP
+                if runcmd.run(["nft", "-f", "-"], input=_PROBE, capture_output=True, text=True, timeout=timeout).returncode:
+                    return
+                for _ in range(PROBE_N):
+                    s.sendto(b"arx", ("127.0.0.1", 9))
+            got["elems"] = nftnl.set_elements("seen", table="arx_probe")
+        except Exception:  # noqa: BLE001 - sin permiso, sin nft: vale la versión
+            return
+    t = threading.Thread(target=worker, name="arx-volume-probe", daemon=True)
+    t.start()
+    t.join(timeout + 2)
+    elems = got.get("elems")
+    packets = (elems[0].get("counter") or (0, 0))[1] if isinstance(elems, list) and len(elems) == 1 else 0
+    return {PROBE_N: False, 2 * PROBE_N - 1: True}.get(packets)
+
+
+def _count(elem: dict, twice: bool) -> tuple[int, int]:
+    """(bytes, paquetes) que mandó, una vez cada uno. La mitad de lo que solo crece también solo crece: `_more` lo necesita."""
+    nbytes, packets = (elem.get("counter") or (0, 0))[:2]
+    return ((nbytes + 1) // 2, (packets + 1) // 2) if twice else (nbytes, packets)
+
+
 def _more(last: dict | None, elements) -> tuple[dict, list[tuple[tuple, int]]]:
     """(lo leído, [(clave, bytes desde la lectura anterior)]). Sin una lectura anterior no hay con qué restar: lo contado es de
     antes de este proceso."""
@@ -151,19 +218,21 @@ def note(who: str, label: str, ip: str, nbytes: int) -> None:
 
 
 def read_kernel() -> bool:
-    from arx.modules import beacon, egress, nftnl, sensorcap
-    found, got = [], False
+    from arx.modules import beacon, collect, egress, nftnl, sensorcap
+    found, sizes, got, twice = [], [], False, counts_twice()
     for name in SETS:
         elems = nftnl.set_elements(name)
         if not isinstance(elems, list):
             continue
         got = True
-        keys = [(decode(name, e["key"]), (e.get("counter") or (0, 0))[0]) for e in elems]
+        keys = [(decode(name, e["key"]), _count(e, twice)[0]) for e in elems]
         sensorcap.note_size("volume", len(elems), sensorcap.CAPS["volume"].size,
                             lambda keys=keys: beacon._heaviest([(("out", egress.owner_uid(k[0])), n) for k, n in keys if k]))
         found += keys
+        sizes += [(k, *_count(e, twice)) for (k, _n), e in zip(keys, elems, strict=True)]
     if got:
         ingest(found)
+        collect.counted("host", sizes)   # 0.1.3: lo que manda quien antes juntó datos
     return got
 
 
@@ -194,25 +263,28 @@ def sync_boxes(nft) -> list[str] | None:
 
 def read_boxes(nft) -> None:
     """Lo que mandaron los contenedores desde la lectura anterior, cada uno a su cuenta. `nft`: quien carga un texto."""
-    from arx.modules import boxnet, nftnl, sensorcap
+    from arx.modules import boxnet, collect, nftnl, sensorcap
     names = sync_boxes(nft)
     if names is None:
         return                        # las reglas no están
     if not names and not _state["boxes"]:
         _state["boxes"] = {}          # sin contenedores: lo primero que se vea será todo de ahora
         return
-    found = []
+    found, sizes, twice = [], [], counts_twice()
     for name in SETS_BOX:
         elems = nftnl.set_elements(name)
         if not isinstance(elems, list):
             return
-        keys = [(decode_box(name, e["key"]), (e.get("counter") or (0, 0))[0]) for e in elems]
+        keys = [(decode_box(name, e["key"]), _count(e, twice)[0]) for e in elems]
         sensorcap.note_size("volumef", len(elems), sensorcap.CAPS["volumef"].size, lambda keys=keys: _heaviest(keys))
         found += keys
+        sizes += [(k, *_count(e, twice)) for (k, _n), e in zip(keys, elems, strict=True) if k]
     _state["boxes"], more = _more(_state["boxes"], found)
     for (iif, mac, dst), n in more:
         if who := boxnet.who(iif, mac):
             note(*who, dst, n)
+    whose = {k[:2]: (boxnet.who(*k[:2]) or (None,))[0] for k in {k[:2]: k for k, _b, _n in sizes}.values()} if collect.busy() else {}
+    collect.counted("box", [((whose[k[:2]], None, k[2]), b, n) for k, b, n in sizes if whose.get(k[:2])] if whose else [])
 
 
 def _heaviest(keys: list) -> str | None:

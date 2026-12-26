@@ -245,7 +245,7 @@ def _execute(op: list, by: str, now: float) -> tuple[bool, str]:
     if name == "mode" and args == ["observe"]:
         from arx.modules import telegram
         done = telegram.set_mode("observe")
-        return done != "refused", telegram.mode_text("observe", done)
+        return done not in ("refused", "silent"), telegram.mode_text("observe", done)
     if name == "pause" and len(args) == 2:
         from arx.modules import pause
         return pause.start(int(args[0]), args[1], by, now)

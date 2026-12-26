@@ -1116,11 +1116,16 @@ class C0d_Small(_Held):
     def test_the_relay_takes_the_new_print_of_the_same_gate(self):
         """Una cuenta pasa de pendiente a activa (misma huella de arranque): el relevo lo apunta ya."""
         selfprotect._gate_seen.update(started=5.0, accounts="vieja", tainted=False)
-        with mock.patch.object(selfprotect, "_save_seen", lambda: None):
-            selfprotect._refresh_seen({"started": 5.0, "accounts": "nueva", "totp_wait": False})
+        gate = {"started": 5.0, "accounts": "nueva", "totp_wait": False}
+        with mock.patch.object(selfprotect, "_save_seen", lambda: None), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: dict(gate)):
+            selfprotect._refresh_seen(dict(gate))
             self.assertEqual(selfprotect._gate_seen["accounts"], "nueva")
             selfprotect._refresh_seen({"started": 6.0, "accounts": "otra", "totp_wait": False})
-        self.assertEqual(selfprotect._gate_seen["accounts"], "nueva")   # otro arranque: lo decide el barrido
+            self.assertEqual(selfprotect._gate_seen["accounts"], "nueva")   # otro arranque: lo decide el barrido
+            # lo que contestó el gate antes de un cambio que otro hilo ya apuntó no lo deshace
+            selfprotect._refresh_seen({"started": 5.0, "accounts": "vieja", "totp_wait": False})
+        self.assertEqual(selfprotect._gate_seen["accounts"], "nueva")
 
     def test_no_sweep_without_news_from_systemd(self):
         k = selfprotect.Keeper({"protect": {"enabled": True}})

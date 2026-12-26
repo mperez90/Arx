@@ -47,8 +47,11 @@ class MaintenanceIsolationTests(unittest.TestCase):
         argv, kwargs = calls[0]
         self.assertEqual(argv[:3], ["/usr/bin/systemd-run", "--system", "--scope"])
         for expected in ("--collect", "--slice=arx-maintenance.slice", "--working-directory=/tmp",
-                         "--property=BindsTo=arx.service", "--property=After=arx.service"):
+                         "--property=PartOf=arx.service"):
             self.assertIn(expected, argv)
+        # nada que pida el arranque de arx.service ni espere a un trabajo suyo
+        self.assertFalse([x for x in argv if x.startswith(("--property=BindsTo", "--property=After",
+                                                           "--property=Requires"))])
         self.assertIn("--setenv=LC_ALL=C", argv)
         self.assertEqual(argv[-3:], ["/usr/bin/dpkg", "--verify", "arx"])   # en el scope, por su ruta del sistema
         self.assertIn("--setenv=PATH=/usr/sbin:/usr/bin:/sbin:/bin", argv)        # y con el PATH fijo

@@ -1705,6 +1705,7 @@ def status() -> dict:
 
 def reset() -> None:
     """Para las pruebas."""
+    config.forget_failures()
     with _lock:
         _detectors.clear()
         _silenced.clear()

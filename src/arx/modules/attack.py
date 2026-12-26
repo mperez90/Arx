@@ -59,7 +59,9 @@ NAMES = {
     "T1110": "Brute Force",
     "T1110.003": "Brute Force: Password Spraying",
     "T1136.001": "Create Account: Local Account",
+    "T1195.001": "Supply Chain Compromise: Compromise Software Dependencies and Development Tools",
     "T1195.002": "Supply Chain Compromise: Compromise Software Supply Chain",
+    "T1204.003": "User Execution: Malicious Image",
     "T1205": "Traffic Signaling",
     "T1219": "Remote Access Tools",
     "T1485": "Data Destruction",
@@ -77,10 +79,15 @@ NAMES = {
     "T1548.001": "Abuse Elevation Control Mechanism: Setuid and Setgid",
     "T1548.003": "Abuse Elevation Control Mechanism: Sudo and Sudo Caching",
     "T1552": "Unsecured Credentials",
+    "T1552.001": "Unsecured Credentials: Credentials In Files",
+    "T1553.004": "Subvert Trust Controls: Install Root Certificate",
     "T1554": "Compromise Host Software Binary",
     "T1556": "Modify Authentication Process",
     "T1556.003": "Modify Authentication Process: Pluggable Authentication Modules",
     "T1557": "Adversary-in-the-Middle",
+    "T1557.002": "Adversary-in-the-Middle: ARP Cache Poisoning",
+    "T1557.003": "Adversary-in-the-Middle: DHCP Spoofing",
+    "T1560": "Archive Collected Data",
     "T1561": "Disk Wipe",
     "T1563.001": "Remote Service Session Hijacking: SSH Hijacking",
     "T1564": "Hide Artifacts",
@@ -93,6 +100,9 @@ NAMES = {
     "T1190": "Exploit Public-Facing Application",
     "T1498": "Network Denial of Service",
     "T1499": "Endpoint Denial of Service",
+    "T1552.007": "Unsecured Credentials: Container API",
+    "T1053.007": "Scheduled Task/Job: Container Orchestration Job",
+    "T1098.006": "Account Manipulation: Additional Container Cluster Roles",
     "T1609": "Container Administration Command",
     "T1610": "Deploy Container",
     "T1620": "Reflective Code Loading",
@@ -130,6 +140,14 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "egress_lasting": ("T1071",),   # 0.1.2 · egreso: un destino a todas horas, sin ritmo
     "egress_volume": ("T1041", "T1030"),    # y mucho más enviado en un día de lo que ese actor le manda
     "net_tunnel": ("T1572", "T1090"),    # 0.1.3: un túnel del núcleo hacia otra máquina
+    "ca_root_new": ("T1553.004",), "ca_root_gone": ("T1553.004",),   # 0.1.3: en qué autoridades confía el servidor
+    # 0.1.3: lo que hace una instalación de dependencias además de instalar
+    "dep_install_secrets": ("T1195.001", "T1552.001"), "dep_install_persist": ("T1195.001", "T1546"),
+    "dep_install_dest": ("T1195.001",),
+    "data_out": ("T1005", "T1560", "T1048"), "data_gathered": ("T1005", "T1560"),   # 0.1.3: datos juntados y mandados fuera
+    # 0.1.3: la red de al lado: la pasarela, quién da la dirección y una interfaz que lo escucha todo
+    "gateway_changed": ("T1557.002",), "gateway_contested": ("T1557.002",), "dhcp_changed": ("T1557.003",),
+    "dhcp_rogue": ("T1557.003",), "iface_promiscuous": ("T1040",),
     "box_address": ("T1557",),    # 0.1.3: un contenedor con la dirección de red de otro
     "raw_socket": ("T1040", "T1095"),    # 0.1.3: un socket de paquete o crudo en un servicio que no lo tenía
     "learned_bad": ("T1071",),   # 0.1.2 · egreso: lo aprendido, vuelto a contrastar
@@ -143,7 +161,6 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "flood": ("T1498", "T1499"),
     "reverse_shell": ("T1059.004",),
     "webshell_file": ("T1505.003",),
-    "script": ("T1505.003",),
     "fileless_exec": ("T1620",),
     "ptrace_attach": ("T1055.008",),
     "injected_library": ("T1574.006",),
@@ -180,8 +197,13 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "sensitive_read": ("T1552",),
     "sensitive_denied": ("T1552",),
     "intel_ip": ("T1071",),
-    "container": ("T1610",),
+    "canary_key_read": ("T1005",),         # el registro de los señuelos, leído por otro programa
+    "self_secrets_read": ("T1552",),       # los secretos de Arx
+    "actions_log_tamper": ("T1685",),      # el registro de lo que hace cada cuenta
     "container_exec": ("T1609",),
+    "kube_token_read": ("T1528", "T1552.007"), "kube_api_client": ("T1552.007", "T1613"), "kube_rbac_change": ("T1098.006",),
+    "kube_job_new": ("T1053.007",), "kube_exec": ("T1609",), "kube_kubelet_open": ("T1609", "T1613"),
+    "container_image_new": ("T1610", "T1204.003"),
     "container_drift": ("T1105",),
     "untrusted_update": ("T1195.002",),
     "services": ("T1543.002",),

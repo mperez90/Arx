@@ -253,7 +253,7 @@ def scan() -> dict:
     """{servers, boxes, uids, confs, apps}: las unidades y los contenedores con un servidor web o de PHP, las cuentas de todo
     lo que sirve webs, los ficheros de configuración con los que corren nginx y Apache y los procesos que sirven una
     aplicación, con sus raíces (webapps)."""
-    from arx.modules import containers, egress, proctable, webapps
+    from arx.modules import boxapps, containers, egress, proctable, webapps
     _listening["any"] = {}
     try:
         listening = _listeners()
@@ -263,6 +263,7 @@ def scan() -> dict:
     servers, boxes, uids, confs = set(), set(), set(), []
     apps: list[dict] = []
     each: collections.Counter = collections.Counter()
+    boxed: list[tuple] = []      # los de un contenedor, después: no gastan el sitio de los del servidor
 
     def serving(pid: int, base: str, text: str, uid: int | None) -> None:
         unit = group_of(_v2(text)) or ""
@@ -273,6 +274,8 @@ def scan() -> dict:
     for pid in proctable.pids():
         exe = (proctable.exe_link(pid) or "").removesuffix(" (deleted)")
         base = os.path.basename(exe)
+        if boxapps.ours(base) and (its := containers.identify(proctable.cgroup_text(pid) or "")):
+            boxed.append((pid, base, its))
         server = bool(base) and SERVERS.match(base) is not None
         words = _cmdline(pid).replace(b"\0", b" ") if not server and _RUNTIMES.match(base) else b""
         server = server or (base == "java" and _JAVA_SERVERS.search(words) is not None)
@@ -299,6 +302,10 @@ def scan() -> dict:
             serving(pid, base, text, uid)
         if uid == 0 and server and not box:
             confs += [c for c in _conf_of(exe, _cmdline(pid)) if c not in confs]
+    try:
+        apps += boxapps.scan(boxed, _listening["any"])
+    except Exception as _err:  # noqa: BLE001 - quedan las del servidor
+        vitals.swallowed("webworkers.boxes", _err)
     return {"servers": frozenset(servers), "boxes": frozenset(boxes), "uids": frozenset(uids), "confs": tuple(confs[:16]),
             "apps": tuple(apps)}
 

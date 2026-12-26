@@ -30,7 +30,7 @@ import time
 from collections import OrderedDict
 
 from arx import runcmd
-from arx.modules import dnswatch, egress
+from arx.modules import depinstall, dnswatch, egress
 
 GROUP = 8
 PREFIX = "arxnew:"
@@ -718,6 +718,7 @@ def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
         if not n:
             continue
         for uid, daddr, port in evs:
+            depinstall.on_conn(uid, daddr, port)     # 0.1.3: only while an install of dependencies is running
             remember(egress.owner_uid(uid) if uid is not None else None, daddr, port)
         _state["events"] += n
         _state["last"] = time.time()

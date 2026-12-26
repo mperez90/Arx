@@ -1809,8 +1809,7 @@ class NothingStartsSysinitAgain(t._Clean):
         self.assertEqual(len(out), 1)
 
 class NoMaintenanceScopeWhileTheDiskRests(t._Clean):
-    """Un scope de mantenimiento lleva BindsTo=arx.service: crearlo arrastraría las dependencias de arx.service
-    (local-fs.target), así que mientras el disco reposa no se crea."""
+    """Mientras el disco reposa no se crea ningún scope de mantenimiento."""
 
     def test_it_waits_for_the_disk(self):
         from arx.modules import maintenance

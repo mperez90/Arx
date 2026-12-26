@@ -204,6 +204,19 @@ def or_gone(dfd: int, name: str):
         raise
 
 
+def unit_folder(path: str) -> None:
+    """El directorio de los drop-ins de una unidad de Arx, creado si falta y en 0755 como los demás de systemd: lo que deja
+    makedirs depende de la umask de quien da la orden, y el que ya estaba conserva el modo con que se creó."""
+    os.makedirs(path, mode=0o755, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | NOFOLLOW)
+    try:
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o755:
+            with contextlib.suppress(OSError):       # el drop-in importa más que el modo de su directorio
+                os.fchmod(fd, 0o755)
+    finally:
+        os.close(fd)
+
+
 def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = None,
                  label: str | None = None) -> str:
     """Sustituye `path` de golpe: escribe un temporal en el mismo directorio (sin seguir enlaces, O_EXCL), le pone
@@ -665,8 +678,9 @@ def _resolve_dirs_safely(path: str) -> str | None:
 
 
 def _proc_fd_reopen(pfd: int) -> int | None:
+    from arx.modules import fusefence
     try:
-        return os.open(f"/proc/self/fd/{pfd}", READ)
+        return fusefence.quiet(os.open(f"/proc/self/fd/{pfd}", READ))
     except OSError:
         return None
 

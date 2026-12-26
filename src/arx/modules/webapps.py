@@ -93,9 +93,22 @@ def _is(path: str, kind) -> bool:
 
 
 def roots() -> list[str]:
-    """Las raíces de las aplicaciones que existen, las usadas hace menos primero."""
+    """Las raíces de las aplicaciones que existen: las del servidor y luego las de los contenedores, las usadas hace menos
+    primero. En la de un contenedor manda él: si un tramo es un enlace, lleva a otro sitio y no es la suya."""
     its = found()
-    return [r for r in sorted(its, key=lambda r: (-its[r]["at"], r)) if _is(r, stat.S_ISDIR)][:ROOTS_MAX]
+    return [r for r in sorted(its, key=lambda r: ("box" in its[r], -its[r]["at"], r))
+            if _is(r, stat.S_ISDIR) and ("box" not in its[r] or os.path.realpath(r) == r)][:ROOTS_MAX]
+
+
+def of_box(root: str) -> dict | None:
+    """Lo apuntado de una raíz que sirve un contenedor: {box, layer, uid, absent}."""
+    e = found().get(root)
+    return e if e and "box" in e else None
+
+
+def in_layer(root: str) -> bool:
+    """¿Está en la capa de un contenedor? Lo que cambie ahí el servidor, el contenedor puede no verlo."""
+    return bool((of_box(root) or {}).get("layer"))
 
 
 def _app_of(path: str) -> tuple[str, str] | None:
@@ -188,10 +201,15 @@ def note(apps, now: float | None = None) -> None:
     its = {r: dict(e) for r, e in found().items()}
     was = {r: dict(e) for r, e in its.items()}
     each: dict[str, int] = {}
+    boxed: dict[str, dict] = {}
     using: dict[str, tuple[str, set]] = {}      # una raíz la puede servir más de un lenguaje (Node delante y Python detrás)
     for app in apps:
         for r in app.get("roots") or ():
             using.setdefault(r, (app.get("unit") or "", set()))[1].add(app["runtime"])
+            if app.get("box") and using[r][0] == app["unit"]:      # la que también sirve el servidor es del servidor
+                boxed[r] = {"box": app["box"], "layer": (app.get("layers") or {}).get(r), "uid": app.get("uid")}
+    # al quitar un contenedor se va su capa: sus raíces no esperan a que caduquen
+    its = {r: e for r, e in its.items() if not e.get("layer") or r in using or _is(e["layer"], stat.S_ISDIR)}
     for r, (unit, langs) in using.items():
         if r not in its:
             each.setdefault(unit, sum(1 for e in its.values() if e.get("unit") == unit))
@@ -202,7 +220,10 @@ def note(apps, now: float | None = None) -> None:
             langs |= set((its[r].get("runtime") or "").split())
             if langs == set((its[r].get("runtime") or "").split()):
                 continue
-        its[r] = {"runtime": " ".join(sorted(langs)), "unit": unit, "at": round(now)}
+        old = its.get(r) or {}
+        its[r] = {"runtime": " ".join(sorted(langs)), "unit": unit, "at": round(now), **boxed.get(r, {})}
+        if r in boxed and ("absent" in old or not _is(r, stat.S_ISDIR)):
+            its[r]["absent"] = old.get("absent") or time.time_ns()     # la imagen la trae: en la capa aún no hay nada
     its = {r: e for r, e in its.items() if now - e["at"] <= KEEP_S}
     if its != was:
         config.write_json(_path(), its, soft=True)
@@ -262,12 +283,36 @@ def usable(path: str, apps: bool = False) -> str | None:
     return real if serves or not _SERVED_DIRS.isdisjoint(names) or (apps and _holds_apps(real, names)) else None
 
 
-def _own(path: str) -> str:
+class _Host:
+    """Los ficheros del servidor (los de un contenedor, boxapps.Inside)."""
+
+    @staticmethod
+    def usable(path: str) -> str | None:
+        return usable(path)
+
+    @staticmethod
+    def is_(path: str, kind) -> bool:
+        return _is(path, kind)
+
+    @staticmethod
+    def whole(path: str) -> bool:
+        return _WHOLE.match(path) is not None
+
+    @staticmethod
+    def read(path: str) -> str:
+        return webworkers.read_conf(path)
+
+    @staticmethod
+    def catalina(base: str) -> list[str]:
+        return sorted(glob.glob(os.path.join(glob.escape(base), "conf/Catalina/localhost/*.xml")))[:64]
+
+
+def _own(path: str, see=_Host) -> str:
     """La aplicación a la que pertenece un fichero servido: la carpeta más alta, por debajo de lo que es de todos, que tiene
     algo que servir."""
     best, d = "", os.path.dirname(path)
-    while d.count("/") >= 2 and not _WHOLE.match(d):
-        if usable(d):
+    while d not in ("", "/") and not see.whole(d):
+        if see.usable(d):
             best = d
         elif best:
             break
@@ -289,15 +334,14 @@ def _open_files(pid: int) -> list[str]:
     return [p for p in out if p.startswith("/")]
 
 
-def _java(pid: int, args: list[str], open_files: list[str]) -> list[str]:
+def _java(pid: int, args: list[str], open_files: list[str], see=_Host) -> list[str]:
     out: list[str] = []
     for a in args:
         if (m := _JAVA_BASE.match(a)):
             base = m.group(2)
             out.append(os.path.join(base, _APPS_IN[m.group(1)]))
-            for conf in [os.path.join(base, "conf/server.xml"),
-                         *sorted(glob.glob(os.path.join(glob.escape(base), "conf/Catalina/localhost/*.xml")))[:64]]:
-                out += [d if d.startswith("/") else os.path.join(base, d) for d in _XML_BASE.findall(webworkers.read_conf(conf))
+            for conf in [os.path.join(base, "conf/server.xml"), *see.catalina(base)]:
+                out += [d if d.startswith("/") else os.path.join(base, d) for d in _XML_BASE.findall(see.read(conf))
                         if ".." not in d.split("/")]
     for p in open_files:
         head, sep, _tail = p.partition("/WEB-INF/")
@@ -317,13 +361,13 @@ def _script(args: list[str]) -> str | None:
     return None
 
 
-def _interpreted(pid: int, args: list[str], open_files: list[str]) -> list[str]:
+def _interpreted(pid: int, args: list[str], open_files: list[str], see=_Host) -> list[str]:
     out = ["."]
     script = _script(args)
     if script:
         out.append(os.path.dirname(script) or ".")
         venv = os.path.dirname(os.path.dirname(script))    # …/venv/bin/gunicorn: la aplicación está al lado
-        if os.path.basename(os.path.dirname(script)) == "bin" and _is(os.path.join(venv, "pyvenv.cfg"), stat.S_ISREG):
+        if os.path.basename(os.path.dirname(script)) == "bin" and see.is_(os.path.join(venv, "pyvenv.cfg"), stat.S_ISREG):
             out.append(os.path.dirname(venv))
     for i, a in enumerate(args):
         value = m.group(1) if (m := _OPTION.match(a)) else None
@@ -331,7 +375,7 @@ def _interpreted(pid: int, args: list[str], open_files: list[str]) -> list[str]:
             value = args[i + 1]
         if value:
             out.append(value.rpartition("=")[2])     # --static-map /static=/srv/app/static
-    return out + [d for p in open_files if _SERVED.search(p) and "/node_modules/" not in p and (d := _own(p))]
+    return out + [d for p in open_files if _SERVED.search(p) and "/node_modules/" not in p and (d := _own(p, see))]
 
 
 def jail_roots(jail: str, cwd: str | None = None) -> list[str]:
@@ -409,12 +453,17 @@ def pool_roots(conf_root: str = "") -> list[str]:
 
 def member(pid: int, apps=None) -> dict | None:
     """La aplicación a la que pertenece ese proceso (su unidad) cuando es ella quien trabaja, no algo que la despliega."""
-    from arx.modules import proctable
+    from arx.modules import containers, proctable
     apps = webworkers._state["live"].get("apps", ()) if apps is None else apps
     if not apps:
         return None
-    g = webworkers.group_of(webworkers._v2(proctable._read_cgroup(pid)))
-    hit = next((a for a in apps if a["unit"] == g), None) if g else None
-    if hit is None or deploying(webworkers._cmdline(pid)):
+    text = proctable._read_cgroup(pid)
+    g = webworkers.group_of(webworkers._v2(text))
+    its = [a for a in apps if a["unit"] == g] if g else []
+    if not its and any(a.get("box") for a in apps) and (box := containers.identify(text or "")):
+        its = [a for a in apps if a.get("box") == box["id"]]
+    if not its or deploying(webworkers._cmdline(pid)):
         return None
-    return hit if runtime(os.path.basename((_link(pid, "exe") or "").removesuffix(" (deleted)"))) == hit["runtime"] else None
+    base = os.path.basename((_link(pid, "exe") or "").removesuffix(" (deleted)"))
+    kind = runtime(base) or ("server" if webworkers.SERVERS.match(base) else None)
+    return next((a for a in its if a["runtime"] == kind and (kind != "server" or a.get("box"))), None)

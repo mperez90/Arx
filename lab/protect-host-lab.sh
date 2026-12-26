@@ -17,7 +17,7 @@ PASS=0; FAIL=0
 step() { printf '\n══ %s ══\n' "$*"; }
 pass() { echo "  [OK] $*"; PASS=$((PASS + 1)); }
 fail() { echo "  [FAIL] $*"; FAIL=$((FAIL + 1)); }
-check() { local n=$1; shift; if "$@"; then pass "$n"; else fail "$n"; fi; }
+check() { local n=$1; shift; if "$@"; then pass "$n"; else fail "$n"; return 1; fi; }
 wait_for() { local n=$1 i; shift; for ((i = 0; i < n; i++)); do "$@" && return 0; sleep 1; done; return 1; }
 apy() { python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
 $1" "${@:2}"; }
@@ -30,6 +30,8 @@ cleanup() {
     systemctl disable --now arx arx-gate >/dev/null 2>&1
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
     rm -rf /etc/arx /var/lib/arx /run/arx "$WORK"
+    # con el gate parado y sin permiso, el paquete no se deja quitar; ya sin su configuración, sí
+    ! dpkg -s arx >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
     rm -f /var/tmp/arxlab-lastwin "/root/lab-totp-$ARX_LAB_ACCT"
     nft delete table inet arx 2>/dev/null; systemctl daemon-reload
 }
@@ -72,8 +74,11 @@ check "con la autoprotección puesta, systemctl restart arx-gate se niega" \
     test "$(systemctl show -p MainPID --value arx-gate)" = "$G0"
 acct protect off >"$WORK/off" 2>&1 && pass "arx protect off con la cuenta" || { fail "arx protect off con la cuenta"; tail -n 5 "$WORK/off"; }
 T0=$(date +%s)
-systemctl restart arx-gate
-check "y puesta otra vez" bash -c "arx protect on >'$WORK/protect' 2>&1"
+systemctl restart arx-gate; RC=$?; T1=$(date +%s)
+check "y puesta otra vez" bash -c "arx protect on >'$WORK/protect' 2>&1" || {
+    echo "      reinicio del gate: código $RC, $((T1 - T0)) s; arx protect on: $(($(date +%s) - T1)) s"
+    tail -n 12 "$WORK/protect"; systemctl --no-pager -n 0 status arx-gate arx | head -30
+    journalctl -u arx-gate -u arx --since "@$T0" -o short-precise --no-pager | tail -60; }
 renewed() { local p; p=$(systemctl show -p MainPID --value arx-gate); [ "$p" != 0 ] && [ "$p" != "$G0" ]; }
 check "el gate es otro proceso" wait_for 30 renewed
 check "siguen guardados y fijados" wait_for 60 guarded
@@ -110,7 +115,63 @@ REST=$(denials rest) || REST="no se pudo leer"
 if [ -z "$REST" ]; then pass "ninguna otra negativa: a Arx no se le niega nada"; else
     fail "ninguna otra negativa: a Arx no se le niega nada"; echo "      guardián $GUARD"; head -10 <<<"$REST"; fi
 
+step "un servicio con su propio /sys, y el bpffs del servidor"
+# systemd da a un servicio con PrivateNetwork=yes un /sys nuevo y quita antes el heredado, con su copia del bpffs (desde
+# systemd 257); unshare hace lo mismo con esa copia en cualquier systemd
+T2=$(date +%s)
+unmounts() {   # unmounts PID|others: las negativas de desmontar desde T2, las de ese proceso o las de los demás
+    apy "import json
+from arx import config
+from arx.modules import bpflsm
+who, t2 = sys.argv[1], float(sys.argv[2])
+one = int(sys.argv[3])
+for line in (config.state_dir() / 'gate_events.jsonl').read_text(errors='replace').splitlines():
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if e.get('action') == 'self_denied' and e.get('sig') == bpflsm.PIN_MARK and float(e.get('at') or 0) >= t2 and \
+            (e.get('sender') == one) == (who == 'one'):
+        print({k: e.get(k) for k in ('sender', 'comm', 'exe', 'sig', 'n')})" "$1" "$T2" "$(cat "$WORK/unmounter")"
+}
+set_there() { guarded && pinned; }
+check "con el conjunto puesto" set_there
+B=$(date +%s%N)
+check "arranca un servicio con PrivateNetwork=yes" systemd-run --quiet --wait -p PrivateNetwork=yes true
+echo "      $(systemctl --version | head -1): $((($(date +%s%N) - B) / 1000000)) ms"
+own_copy() { unshare -m --propagation slave sh -c 'umount /sys/fs/bpf && ! grep -q " /sys/fs/bpf " /proc/self/mountinfo'; }
+check "un proceso quita su copia del bpffs en su espacio de montajes" own_copy
+check "y el conjunto sigue fijado" pinned
+# testigo: el del servidor no se quita, y queda apuntado; lo que se hubiera negado antes ya se habría leído con esto
+bash -c 'echo $$ > "$1"; exec umount /sys/fs/bpf' _ "$WORK/unmounter" 2>/dev/null; RC=$?
+check "quitar el del servidor se niega" test "$RC" != 0
+check "y sigue montado, con el conjunto" pinned
+noted() { unmounts one | grep -q .; }
+check "queda apuntado" wait_for 90 noted
+REST=$(unmounts others) || REST="no se pudo leer"
+# testigo: la negativa del servidor, arriba, se leyó del mismo registro con la misma función
+if [ -z "$REST" ]; then pass "de las copias no se apunta ninguna negativa"; else
+    fail "de las copias no se apunta ninguna negativa"; head -5 <<<"$REST"; fi
+
 step "lo que dice arx doctor, y el registro"
+OWN=$(apy "import json
+from arx import config
+n = 0
+for line in (config.state_dir() / 'incidents.jsonl').read_text(errors='replace').splitlines():
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    n += 1
+    kind, said = e.get('finding_kind') or e.get('kind'), str(e.get('detail') or '')
+    if e.get('sev') in ('high', 'crit') and (kind == 'canary' or 'different Arx accounts' in said or 'own list' in said):
+        print(e.get('at'), e.get('sev'), kind, said[:200])
+if not n:
+    print('el registro no tiene ninguna línea')") || OWN="no se pudo leer"
+# apagar y encender con la cuenta, un reinicio del gate y lo que lee el propio Arx no son avisos graves
+# testigo: un registro sin líneas no pasa
+if [ -z "$OWN" ]; then pass "ningún aviso grave por lo que hace el propio Arx"; else
+    fail "ningún aviso grave por lo que hace el propio Arx"; head -8 <<<"$OWN"; fi
 arx doctor --json > "$WORK/doctor.json" 2>/dev/null
 doctor_ok() { python3 - "$WORK/doctor.json" "$1" <<'P'
 import json, sys
@@ -123,25 +184,12 @@ P
 }
 check "arx doctor: gate_secrets bien" doctor_ok gate_secrets
 check "arx doctor: self bien" doctor_ok self
-sealed() { python3 - "$T0" <<'P'
-import datetime, json, sys
-t0, new, bad = float(sys.argv[1]), 0, []
-for line in open("/var/lib/arx/incidents.jsonl", encoding="utf-8", errors="replace"):
-    e = json.loads(line)
-    at = datetime.datetime.fromisoformat(str(e["at"]).replace("Z", "+00:00"))
-    if (at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)).timestamp() < t0:
-        continue
-    new += 1
-    if "seq" not in (e.get("logchain") or {}):
-        bad.append(line[:300])
-print(f"      {new} líneas nuevas, {len(bad)} sin sellar", *bad[:5], sep="\n      ")
-sys.exit(0 if new and not bad else 1)
-P
-}
 check "el guardián aprende de al menos un servicio de los que corren" wait_for 180 python3 lab/systemd/learning.py services
 # testigo: lo que aprende sale de ese mismo árbol, y arx doctor contestó con sus comprobaciones
 check "ni arx doctor ni el registro dicen que no se puede leer el árbol de cgroups" python3 lab/systemd/learning.py tree
-check "las líneas nuevas del registro quedan selladas" sealed
+sealed() { python3 lab/systemd/sealed.py "$T0" >"$WORK/sealed" 2>&1; }   # la de una orden la ata el guardián cada minuto
+check "las líneas nuevas del registro quedan selladas" wait_for 150 sealed
+cat "$WORK/sealed"
 arx log verify > "$WORK/verify" 2>&1; RC=$?
 if [ "$RC" = 0 ]; then pass "arx log verify"; else fail "arx log verify (código $RC)"; tail -n 8 "$WORK/verify"; fi
 

@@ -15,7 +15,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from arx.modules import beacon, boxnet, dnstunnel, egress, egressbook, lasting, netcover, netroles, nftnl, sensorcap, tunnels, udpwatch  # noqa: E402
+from arx.modules import beacon, boxnet, dnstunnel, egress, egressbook, lasting, netcover, netroles, nftnl, sensorcap, tunnels, udpwatch, volume  # noqa: E402
 
 OUT, OUT6 = "45.10.20.30", "2606:4700::1111"
 MAC = "02:42:ac:11:00:02"
@@ -89,7 +89,7 @@ class Case(unittest.TestCase):
         self.sets = {n: [] for n in (*udpwatch.SETS_OUT, *udpwatch.SETS_BOX)}
         self.names, self.who = {}, {1001: ("uid:deploy", "la cuenta deploy", "deploy")}
         self.boxes = {MAC: ("image:web", "imagen web")}
-        for obj, name, fn in ((nftnl, "set_elements", lambda n: self.sets[n]), (beacon, "_resolved", lambda ip: ip in self.names or False),
+        for obj, name, fn in ((nftnl, "set_elements", lambda n: self.sets[n]), (volume, "counts_twice", lambda: False), (beacon, "_resolved", lambda ip: ip in self.names or False),
                               (beacon, "_dest_name", lambda ip: self.names.get(ip, ip)), (beacon, "_own_destinations", set),
                               (beacon, "principal", lambda key, *a: self.who[key[1]]), (boxnet, "who", lambda iif, mac, *a: self.boxes.get(mac)),
                               (boxnet, "of_mac", lambda mac: "image:web"), (beacon, "_bad_reputation", lambda ip: False),

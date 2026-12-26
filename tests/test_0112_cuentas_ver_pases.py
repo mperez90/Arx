@@ -79,6 +79,7 @@ class S5_ConfigPassesNameTheirKey(_Gate):
         from arx.modules import config_cli
         seen = []
         with mock.patch.object(accounts, "authorize", lambda perm, action, **k: seen.append(action) or "mperez"), \
+                mock.patch.object(accounts, "announce", lambda *a, **k: {"ok": True}), \
                 mock.patch("arx.modules.response.record", lambda e: None):
             ok, _msg = config_cli.change("channels.loosen", "code")
         self.assertTrue(ok)

@@ -29,7 +29,8 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import born, cnsilence, kexec, piprun, privwatch, procring, procsig, sessexec, statsig, vitals, weblog
+from arx.modules import born, cnsilence, collect, depinstall, kexec, kubenode, newimage, piprun, privwatch, procring, \
+    procsig, ransomware, sessexec, statsig, vitals, weblog
 from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
@@ -136,7 +137,7 @@ _ctr_budget = {"t": 0.0, "n": 0}
 
 def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None) -> dict | None:
     """El exec `pid` si es drift dentro de un contenedor de aplicación (y lo anota para el barrido), o None."""
-    from arx.modules import containers
+    from arx.modules import boxident, containers
     now = time.monotonic() if now is None else now
     if now - _ctr_budget["t"] >= 1.0:
         _ctr_budget.update(t=now, n=0)
@@ -145,6 +146,7 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
         return None
     _ctr_budget["n"] += 1
     _state["ctr_checked"] += 1
+    kubenode.note_exec(pid)   # 0.1.3: en un nodo de Kubernetes, quién era ese pid, esté en un contenedor o en una sesión
     box = containers.identify(_read(f"{proc_root}/{pid}/cgroup"))
     if not box or box.get("runtime") in containers.SYSTEM_CONTAINERS:
         return None
@@ -161,10 +163,12 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
     except OSError:
         return None
     upper, image = containers.layers(pid, box)
-    volume = None
-    if not containers.drifted(exe, upper):
+    volume, how, drift = None, None, containers.drifted(exe, upper)
+    if not drift:
         volume = containers.volume_of(pid, box, exe)  # desde un volumen o montaje escribible
-        if not volume:
+        if not volume and drift is None and not containers.entering(pid) and boxident.by_date(pid, box, exe):
+            how = "date"   # 0.1.3 (B57): sin capa que mirar, por la fecha; el resumen, en el barrido
+        if not volume and not how:
             return None
     st = _stat(pid)
     parent = st[0] if st else None
@@ -173,7 +177,7 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
     admin = (parent is not None and nspid != "1"
              and containers.identify(_read(f"{proc_root}/{parent}/cgroup")) is None)
     ev = {"pid": pid, "start": st[1] if st else None, "exe": exe, "box": box, "image": image, "upper": upper,
-          "admin": admin, "seen": time.time(), "volume": volume}
+          "admin": admin, "seen": time.time(), "volume": volume, "how": how}
     _ctr_events.append(ev)
     return ev
 
@@ -270,12 +274,19 @@ def _observe(what: int, pid: int, code: int | None = None) -> None:
         if what == PROC_EVENT_EXEC:
             procring.observe_exec(pid)
             kexec.observe_exec(pid)   # 0.1.2 (H7, H8): `touch -d`, `systemctl stop` en ráfaga (un readlink por exec)
+            ransomware.observe_exec(pid)   # qué git borró en un almacén, aunque ya haya acabado
             weblog.observe_exec(pid)  # rev-caza-012d (W1): quién abre un registro web y sale en ms (una recarga)
             sessexec.observe_exec(pid)   # 0.1.3 (F2): the command line of a session tool (a dict lookup)
+            comm = depinstall._comm(pid)
+            depinstall.observe_exec(pid, comm=comm)   # 0.1.3: an install of dependencies and what descends from it (its name)
+            newimage.quietly_observe(pid, comm)       # 0.1.3: a client of a container runtime (a set lookup)
+            collect.observe_exec(pid, comm=comm)      # 0.1.3: a tool that packs, dumps or copies data
         elif what == PROC_EVENT_EXIT:
             procring.observe_exit(pid)
             weblog.observe_exit(pid)
+            ransomware.observe_exit(pid)
             sessexec.observe_exit(pid, code)   # 0.1.3 (F2): when a run of a session tool ended, and how
+            depinstall.observe_exit(pid)
     except Exception as _err:
         vitals.swallowed("execwatch._observe", _err)
         pass
@@ -1108,14 +1119,18 @@ def fresh_unowned_script(path: str, root: str = "") -> int | None:
 
 
 # ── el hilo y la cola ────────────────────────────────────────────────────────
-def descendants(pid: int) -> list[int]:
-    """Los procesos que cuelgan de `pid` (hijos, nietos…), leídos de /proc."""
+def descendants(pid: int, deadline: float | None = None) -> list[int]:
+    """Los procesos que cuelgan de `pid` (hijos, nietos…), leídos de /proc. Con `deadline` (time.monotonic), lo que dé
+    tiempo a leer: primero los números mayores que el suyo, donde están los que acaba de crear."""
     children: dict[int, list[int]] = {}
     try:
         names = [int(n) for n in os.listdir("/proc") if n.isdigit()]
     except OSError:
         return []
+    names.sort(key=lambda p: (p < pid, p))
     for p in names:
+        if deadline is not None and time.monotonic() > deadline:
+            break
         st = _stat(p)
         if st:
             children.setdefault(st[0], []).append(p)
@@ -1131,10 +1146,11 @@ def descendants(pid: int) -> list[int]:
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("execwatch.descendants", _err)
         pass
-    out, todo = [], [pid]
+    out, todo, seen = [], [pid], set()
     while todo:
         for c in children.get(todo.pop(), []):
-            if c not in out:
+            if c not in seen:
+                seen.add(c)
                 out.append(c)
                 todo.append(c)
     return out
@@ -1152,8 +1168,9 @@ def freeze_family(pid: int) -> list[dict]:
     seen = {pid}
     deadline = time.monotonic() + FREEZE_BUDGET_S
     for _ in range(5):
-        new = [c for c in descendants(pid) if c not in seen][:MAX_FAMILY - len(family)]
-        if not new or time.monotonic() > deadline:
+        # lo que dio tiempo a encontrar se para siempre; el plazo decide si se da otra vuelta
+        new = [c for c in descendants(pid, deadline) if c not in seen][:MAX_FAMILY - len(family)]
+        if not new:
             break
         for c in new:
             seen.add(c)
@@ -1169,6 +1186,8 @@ def freeze_family(pid: int) -> list[dict]:
                 _drop_hot(tok)
                 continue
             family.append({"pid": c, "exe": exe, "start": st[1] if st else None})
+        if time.monotonic() > deadline:
+            break
     return family
 
 
@@ -1363,6 +1382,7 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool =
     if not ev:
         return None
     _remember(ev)  # identidad fuerte: un lector efímero no hereda nunca un pid reutilizado
+    kubenode.note_exec(pid, ev)   # 0.1.3: en un nodo de Kubernetes, qué servicio era ese pid
     ev["preauth"] = sshd_preauth(ev)
     ev["sure"] = sshd_sure() if ev["preauth"] else True
     hot = None

@@ -253,6 +253,7 @@ class TheScreen(_Console):
         super().setUp()
         self.w = ws.Witness(self.d / "w", notify_fn=lambda *_: None, now_fn=time.time, quiet=True)
         self.srv = web.start(self.w, self.d / "w", "127.0.0.1:0")
+        self.srv.daemon_threads = False   # al cerrar espera a sus peticiones: ninguna escribe con la carpeta borrada
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
         self.port = self.srv.server_address[1]

@@ -138,8 +138,9 @@ def leaks(webroots: list[str] | None = None, key_dirs=KEY_DIRS) -> list[dict]:
 
 
 def _is_private_key(path: str) -> bool:
+    from arx.modules import fusefence
     try:   # sin seguir enlaces ni quedarse esperando en una FIFO puesta entre el lstat y la apertura
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = fusefence.quiet(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC))
     except OSError:
         return False
     try:

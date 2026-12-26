@@ -97,7 +97,7 @@ class C1_2TheAccountsThatAdminister(unittest.TestCase):
     def test_the_last_sure_administrator_is_never_locked(self):
         with mock.patch.object(accounts_lock, "_admin_signature", return_value=("s",)), \
                 mock.patch.object(accounts_lock, "_admin_accounts_now", return_value=self.census({"luis"}, {"ana"})), \
-                mock.patch.object(doors, "context", return_value={}), \
+                mock.patch.object(doors, "context", return_value={}), mock.patch.dict(accounts_lock._LOCKOUT), \
                 mock.patch.object(doors, "admins_with_door", side_effect=lambda exclude, names, **k: [
                     {"user": u, "state": doors.YES} for u in sorted(set(names) - set(exclude))]):
             self.assertTrue(accounts_lock._leaves_no_admin("luis"))   # ana no se sabe: no cuenta como la que queda

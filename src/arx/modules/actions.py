@@ -48,10 +48,11 @@ ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "
            "user_card", "window_list", "window_accept", "legit", "keep_longer", "expired_how")
 # 0.1.3 (F3, decision 4): the alerts about an account that can take a server carry «contain the account», always with
 # the second factor of whoever presses it
-CONTAIN_OFFER = frozenset({"account_level_changed", "account_new_powerful", "work_window_opened", "account_suspicious"})
+CONTAIN_OFFER = frozenset({"account_level_changed", "account_new_powerful", "work_window_opened", "account_suspicious",
+                           "data_out"})
 MAX_TTL_S = 7 * 86400   # rc13: lo que decidió la IA se puede deshacer una semana (el resto, TOKEN_TTL_S)
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
-             "credential_guessed")
+             "credential_guessed", "data_out")
 
 _lock = threading.Lock()
 

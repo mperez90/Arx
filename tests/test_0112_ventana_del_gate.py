@@ -58,6 +58,21 @@ class TheWindowIsOfTheGateThatOpenedIt(unittest.TestCase):
         os.unlink(gate.WINDOW_LOST)
         got["leave"]("shutdown")
         self.assertFalse(os.path.exists(gate.WINDOW_LOST))
+        self.assertEqual(k.wait_followed.call_count, 1, "en un apagado no se espera al guardián")
+
+    def test_leaving_waits_for_the_guard_before_the_stop_begins(self):
+        g = mock.Mock(stop_signal=None)
+        g.stop = mock.Mock(at=None)
+        k, got, seen = mock.Mock(cfg={}), {}, []
+        k.wait_followed.side_effect = lambda: seen.append((g.stop.at, g.stop_signal))
+        with mock.patch.object(selfprotect, "GateStopPolicy",
+                               lambda keeper, cfg, record=None, on_leave=None: got.setdefault("leave", on_leave)
+                               or mock.Mock()):
+            gate._stop_policy(g, k)
+        got["leave"]("off")
+        self.assertEqual([(at is not None, sig) for at, sig in seen], [(True, None)],
+                         "el plazo ya cuenta; la parada empieza después")
+        self.assertEqual(g.stop_signal, gate.signal.SIGTERM)
 
     def test_opening_it_says_that_a_restart_of_the_gate_closes_it(self):
         import contextlib

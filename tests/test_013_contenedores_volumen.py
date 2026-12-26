@@ -354,7 +354,9 @@ class Netlink(unittest.TestCase):
         self.addCleanup(shutil.rmtree, proc, True)
         os.makedirs(os.path.join(proc, "77"))
         for text, img, want in ((f"1:name=systemd:/x\n0::{box}\n", "nginx", "image:nginx"),
-                                ("0::/system.slice/x.service\n", None, "unit:x.service")):
+                                ("0::/system.slice/x.service\n", None, "unit:x.service"),
+                                (f"12:pids:{box}\n1:name=systemd:{box}\n0::/\n", "nginx", "image:nginx"),
+                                ("12:pids:/system.slice/x.service\n1:name=systemd:/system.slice/x.service\n", None, "unit:x.service")):
             with open(os.path.join(proc, "77", "cgroup"), "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
             with mock.patch.object(containers, "PROC_ROOT", proc), mock.patch.object(netcover, "image_of", lambda b, i=img: i):
@@ -396,6 +398,9 @@ class Counted(Boxes):
         self.addCleanup(shutil.rmtree, d, True)
         self.sets = {"box_if": [], "volf4": [], "volf6": []}
         self.sent, self.noted = [], []
+        once = mock.patch.object(volume, "counts_twice", return_value=False)
+        once.start()
+        self.addCleanup(once.stop)
         volume._state["boxes"] = None
         self.addCleanup(volume._state.update, {"boxes": None})
         sensorcap._state["full"] = {}

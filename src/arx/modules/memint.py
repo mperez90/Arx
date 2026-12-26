@@ -1059,7 +1059,9 @@ def _library(p: Proc, o: Obj, started: float, auth: bool):
 
 def _as_packaged(p: Proc, o: Obj, owner: tuple[str, str]):
     """Lo de provenance.intact; una biblioteca grande, a trozos y entre varios barridos."""
-    from arx.modules import provenance
+    from arx.modules import keptcontent, provenance
+    if keptcontent.packaged(o.st):
+        return True
     size = o.st.st_size
     if size <= HASH_PER_SWEEP:
         yield from _room(size)

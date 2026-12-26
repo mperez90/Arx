@@ -328,7 +328,9 @@ def groups() -> dict[str, list[str]]:
         "rpm_repos": glob.glob("/etc/yum.repos.d/*.repo"),        # la cadena de confianza de dnf, como sources.list
         "rpm_keys": glob.glob("/etc/pki/rpm-gpg/*"),              # una llave nueva hace «firmado» lo que firme
         "dnf_conf": ["/etc/dnf/dnf.conf", "/etc/yum.conf"],
-        "dnf_plugins": [*glob.glob("/etc/dnf/plugins/*"),         # código de dnf: corre como root en cada dnf
+        # código de dnf: corre como root en cada dnf (las órdenes de actions.d de libdnf5, también)
+        "dnf_plugins": [*glob.glob("/etc/dnf/plugins/*"), *glob.glob("/etc/dnf/libdnf5-plugins/*.conf"),
+                        *glob.glob("/etc/dnf/libdnf5-plugins/actions.d/*"),
                         *glob.glob("/usr/lib/python3*/site-packages/dnf-plugins/*.py")],
         "cron_spool": [p for p in glob.glob("/var/spool/cron/*") if os.path.isfile(p)],   # crontabs de RHEL
         "rc_local_rhel": ["/etc/rc.d/rc.local"],

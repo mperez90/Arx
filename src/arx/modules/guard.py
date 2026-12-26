@@ -1215,7 +1215,14 @@ def _container_exec(base: dict, snap: dict) -> list[dict]:
     """W2: lo que corre en contenedores y venía en su imagen se aprende por imagen. Una imagen nueva (un despliegue) es
     un aviso informativo y lo que ejecuta en sus primeros minutos se aprende solo; un programa nuevo de una imagen ya
     conocida es leve. Lo peligroso dentro de un contenedor es el drift (lo que no traía la imagen), no esto."""
-    seen = (snap.get("sets") or {}).get("container_exec") or []
+    from arx.modules import newimage
+    out, held = _quietly(lambda: newimage.sweep(base), ([], set()))   # 0.1.3: un repositorio nunca usado no se aprende solo
+    return out + _container_programs(base, snap, held)
+
+
+def _container_programs(base: dict, snap: dict, held: set) -> list[dict]:
+    """Lo que ejecuta cada imagen conocida. Lo de una que espera a que alguien la acepte (`held`) va en su propio aviso."""
+    seen = [i for i in (snap.get("sets") or {}).get("container_exec") or [] if i.partition("|")[0] not in held]
     known = (base.get("sets") or {}).get("container_exec")
     if known is None:  # base anterior a 0.1.0: lo que ya corre es lo normal (una vez)
         baseline.adopt_items("container_exec", seen)
@@ -1320,6 +1327,14 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _kcover(sets), [])                    # 0.1.2: escaladas, memoria, montajes, BPF, T1554
     from arx.modules import memint
     out += _quietly(lambda: memint.sweep(sets), [])               # 0.1.3: el código en memoria frente a sus ficheros
+    from arx.modules import caroots
+    out += _quietly(lambda: caroots.sweep(base, sets), [])        # 0.1.3: qué autoridades de certificación se aceptan
+    from arx.modules import collect, depinstall, localnet
+    out += _quietly(lambda: collect.sweep(base, sets), [])        # 0.1.3: quién juntó datos y a dónde los mandó
+    out += _quietly(lambda: depinstall.sweep(base, sets), [])     # 0.1.3: qué hace una instalación de dependencias además
+    out += _quietly(lambda: localnet.sweep(base, sets), [])       # 0.1.3: la pasarela, quién reparte direcciones y quién escucha
+    from arx.modules import keptcontent
+    out += _quietly(lambda: keptcontent.sweep(sets), [])          # 0.1.3: cuentas y bibliotecas: la caché frente al disco
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
     out += _quietly(lambda: _tamper(sets, snap), [])              # A4: cortafuegos, sysctl del núcleo y registros
     out += _quietly(exfil.sweep, [])                              # W4: un servicio que saca muchos más datos
@@ -3686,6 +3701,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
+        if _unit:   # lo que dejó en marcha un guardián que no llegó a pararse en orden
+            from arx.modules import maintenance as _maintenance
+            _spawn(lambda: _quietly(_maintenance.stop_left, []), "arx-maint-left")
     if not once:
         _gate_admins_bg[0] = True            # 04-M6: quién administra (para el gate), en su hilo, no en el del barrido
         sensors.defer_window_writes(True)    # 04-B4: las ventanas de autenticación, a disco cada minuto como mucho

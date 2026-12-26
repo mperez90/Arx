@@ -140,7 +140,7 @@ def _respond_fileless(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, d
 
 def _respond_webshell_file(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict | None]:
     """Un webshell: apartado."""
-    return actuators._quarantine_webshell({**target, "bfp": blocking._bfp(finding)})
+    return actuators._quarantine_webshell({**target, "bfp": blocking._bfp(finding), "finding_kind": finding.get("kind")})
 
 
 def _respond_ptrace(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict | None]:

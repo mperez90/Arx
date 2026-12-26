@@ -240,13 +240,22 @@ class OnTheRealKernel(_Loaded):
         self.assertEqual([f["fp_key"] for f in self.said], ["self_tamper|cgoptions_start"])
 
     def test_a_read_only_superblock_is_made_writable(self):
+        def put_back():                                # pase lo que pase, las demás pruebas encuentran el árbol de escritura
+            cgroupfs.restore_options(self.start)
+            cgroupfs.make_writable(CG)
+        self.addCleanup(put_back)
+        selfprotect._cgmounts.clear()                  # otro arranque: nada mirado todavía
+        self.addCleanup(selfprotect._cgmounts.clear)
         r = self.before_arx("ro", *self.start)
         if r.returncode != 0:
             self.skipTest("alguien tiene un fichero de cgroup2 abierto para escribir: el núcleo no lo deja (EBUSY)")
-        for f in selfprotect.cg_options_findings(force=True):
+        # mount(8) pone de solo lectura el superbloque y también el montaje: el barrido repone los dos, en este orden
+        self.assertEqual(mount_flags().split(",")[0], "ro")
+        for f in selfprotect.cg_mount_findings() + selfprotect.cg_options_findings(force=True):
             self.said.append(f)
         self.assertEqual(self.settled(), self.start)
         say("dicho:", [f["detail"] for f in self.said])
+        self.assertEqual(mount_flags().split(",")[0], "rw")
         group = os.path.join(CG, f"arx-prueba-{os.getpid()}")
         os.mkdir(group)
         os.rmdir(group)

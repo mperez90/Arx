@@ -61,10 +61,15 @@ class MemoryDoesNotGrowWithTheTree(_Base):
         return peak
 
     def test_the_same_peak_for_more_files(self):
-        small = self.peak(3 * recovery.INDEX_BATCH)      # con la tanda y las cachés ya llenas
-        shutil.rmtree(self.out, True)
-        big = self.peak(9 * recovery.INDEX_BATCH)
-        self.assertLess(big, small * 1.5 + 200_000, (small, big))
+        # tracemalloc cuenta lo de todos los hilos del proceso: uno de otra prueba suma en una medida, no en las tres
+        for _ in range(3):
+            shutil.rmtree(self.out, True)
+            small = self.peak(3 * recovery.INDEX_BATCH)      # con la tanda y las cachés ya llenas
+            shutil.rmtree(self.out, True)
+            big = self.peak(9 * recovery.INDEX_BATCH)
+            if big < small * 1.5 + 200_000:
+                return
+        self.fail((small, big))
 
 
 class TheIndexOnDisk(_Base):

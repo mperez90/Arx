@@ -225,7 +225,7 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
       mkdir -p /run/arx
       : > "\$MARK"
       : > /run/arx/planned-stop
-      # la autoprotección niega `systemctl stop` y su drop-in no se quita nunca: arx_stop_unit para por un conflicto
+      # la autoprotección niega systemctl stop y su drop-in no se quita nunca: arx_stop_unit para por un conflicto
       if ! arx_stop_unit arx.service; then
         rm -f "\$MARK"
         refuse "arx: Arx's guardian did not stop for this upgrade and keeps running: nothing was replaced"
@@ -242,6 +242,7 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
       refuse "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock"
     fi
   fi
+  arx_gate_settled
   TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
   if [ -n "\$OLDGATE" ] && command -v python3 >/dev/null 2>&1 \\
      && \$TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
@@ -489,7 +490,18 @@ PY
 # rpmsign solo les pone la firma v6 (etiqueta OPENPGP), que rpm 4.16 no lee: desde v0.1.0, `dnf install arx` del
 # repositorio publicado fallaba en EL9 y Amazon Linux 2023 con «Package arx.noarch.rpm is not signed». Un paquete v4
 # lo instala y lo verifica todo rpm desde 4.14; un rpm anterior a 6 no conoce la macro y no cambia nada.
-if ! rpmbuild --define "_topdir $TOP" --define "_buildhost reproducible" --define "use_source_date_epoch_as_buildtime 1" \
+# _binary_payload (0.1.3, A44): la compresión, escrita aquí; la de fábrica cambia con la versión de rpm y la distribución.
+# _vendor y MAGIC (0.1.3, A44): rpm apunta en la cabecera la plataforma con el nombre de la distribución que construye y,
+# por fichero, la clase que da libmagic, cuyo texto cambia con su versión. Con un nombre fijo y estas reglas, la cabecera
+# solo depende del contenido. La de los guiones conserva la forma «… script … executable»: por ella saca rpm lo que
+# necesita cada intérprete.
+cat > "$TOP/magic" <<'EOF'
+0	string	PK\003\004	Zip archive data
+0	string	\037\213	gzip compressed data
+0	string/t	#!/bin/sh	POSIX shell script text executable
+0	string/t	#!/usr/bin/python3	Python script text executable
+EOF
+if ! MAGIC="$TOP/magic" rpmbuild --define "_vendor pc" --define "_binary_payload w9.gzdio" --define "_topdir $TOP" --define "_buildhost reproducible" --define "use_source_date_epoch_as_buildtime 1" \
      --define "clamp_mtime_to_source_date_epoch 1" --define "_rpmformat 4" -bb "$TOP/SPECS/arx.spec" >"$TOP/build.log" 2>&1; then
   cat "$TOP/build.log" >&2
   exit 1

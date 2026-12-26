@@ -10,6 +10,7 @@ exigen root. Acotado: como mucho MAX_FLOWS flujos por llamada.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import socket
@@ -103,7 +104,26 @@ def _tuple(blob: bytes) -> dict:
     return out
 
 
-def parse_netlink(data: bytes) -> tuple[list[dict], bool]:
+def _line_filter(ports, addrs):
+    """Lo que tiene que llevar una línea de /proc para que valga la pena analizarla (0.1.3)."""
+    words = [rf"port={int(p)} " for p in ports]
+    for a in addrs:
+        ip = ipaddress.ip_address(a)
+        words += [rf"(?:src|dst)={re.escape(t)} " for t in {str(ip), ip.exploded}]
+    return re.compile("|".join(words)).search
+
+
+def _wire_filter(ports, addrs):
+    """Lo mismo con los atributos de un mensaje de netlink, tal como van en sus bytes."""
+    marks = [struct.pack("=HH", 6, kind) + struct.pack("!H", int(p)) for p in ports for kind in (CTA_PROTO_SRC_PORT, CTA_PROTO_DST_PORT)]
+    for a in addrs:
+        raw = ipaddress.ip_address(a).packed
+        kinds = (CTA_IP_V4_SRC, CTA_IP_V4_DST) if len(raw) == 4 else (CTA_IP_V6_SRC, CTA_IP_V6_DST)
+        marks += [struct.pack("=HH", 4 + len(raw), kind) + raw for kind in kinds]
+    return re.compile(b"|".join(map(re.escape, marks))).search
+
+
+def parse_netlink(data: bytes, wanted=None) -> tuple[list[dict], bool]:
     """(flujos, ¿terminó el volcado?) de un bloque de mensajes ctnetlink."""
     out, done, off = [], False, 0
     while off + 16 <= len(data):
@@ -119,6 +139,8 @@ def parse_netlink(data: bytes) -> tuple[list[dict], bool]:
             done = True
             break
         if (typ >> 8) != NFNL_SUBSYS_CTNETLINK or len(body) < 4:
+            continue
+        if wanted is not None and not wanted(body):
             continue
         flow: dict = {"assured": False, "mark": 0, "state": None}
         for t, v in _attrs(body, 4):
@@ -144,7 +166,7 @@ def parse_netlink(data: bytes) -> tuple[list[dict], bool]:
     return out, done
 
 
-def _dump_netlink(timeout: float = 5.0, limit: int = MAX_FLOWS) -> list[dict] | None:
+def _dump_netlink(timeout: float = 5.0, limit: int = MAX_FLOWS, wanted=None) -> list[dict] | None:
     try:
         s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER)
     except (OSError, AttributeError):
@@ -161,7 +183,7 @@ def _dump_netlink(timeout: float = 5.0, limit: int = MAX_FLOWS) -> list[dict] | 
                 data = s.recv(1 << 16)
                 if not data:
                     break
-                flows, done = parse_netlink(data)
+                flows, done = parse_netlink(data, wanted)
                 out += flows
                 if done:
                     break
@@ -172,13 +194,18 @@ def _dump_netlink(timeout: float = 5.0, limit: int = MAX_FLOWS) -> list[dict] | 
     return out[:limit]
 
 
-def flows(proc: str = PROC, limit: int = MAX_FLOWS) -> list[dict]:
-    """Todos los flujos de conntrack (acotado a `limit`). [] si no se puede leer (sin root, sin conntrack)."""
+def flows(proc: str = PROC, limit: int = MAX_FLOWS, ports=(), addrs=()) -> list[dict]:
+    """Todos los flujos de conntrack (acotado a `limit`). [] si no se puede leer (sin root, sin conntrack). Con `ports` o
+    `addrs`, solo los que llevan alguno en cualquiera de sus dos sentidos (el resto no se analiza)."""
+    some = bool(ports or addrs)
+    wanted = _line_filter(ports, addrs) if some else None
     out: list[dict] = []
     limit = max(1, min(int(limit), MAX_FLOWS))
     try:
         with open(proc, encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
+                if wanted is not None and not wanted(line):
+                    continue
                 fl = parse_proc_line(line)
                 if fl:
                     out.append(fl)
@@ -189,4 +216,4 @@ def flows(proc: str = PROC, limit: int = MAX_FLOWS) -> list[dict]:
         pass
     if not (hasattr(os, "geteuid") and os.geteuid() == 0):
         return []
-    return (_dump_netlink(limit=limit) or [])[:limit]
+    return (_dump_netlink(limit=limit, wanted=_wire_filter(ports, addrs) if some else None) or [])[:limit]

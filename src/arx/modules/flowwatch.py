@@ -811,8 +811,8 @@ def rules_text(present: str, cgroup_key: bool = True) -> str:
 
 
 def read_quic() -> list[tuple[int, str, int, int]]:
-    from arx.modules import nftnl
-    out = []
+    from arx.modules import nftnl, volume
+    out, twice = [], volume.counts_twice()
     for name in QUIC_SETS:
         elems = nftnl.set_elements(name)
         if not isinstance(elems, list):
@@ -822,7 +822,7 @@ def read_quic() -> list[tuple[int, str, int, int]]:
             k = nftnl._fields(e["key"], (4, a, 2))
             if k and e.get("counter"):
                 ip = str(ipaddress.ip_address(k[1]))
-                out.append((struct.unpack("=I", k[0])[0], ip, struct.unpack("!H", k[2])[0], e["counter"][1]))
+                out.append((struct.unpack("=I", k[0])[0], ip, struct.unpack("!H", k[2])[0], volume._count(e, twice)[1]))
     return out
 
 

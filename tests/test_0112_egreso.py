@@ -728,6 +728,7 @@ class TheWindow(unittest.TestCase):
         with mock.patch("builtins.print"):
             baseline.close_cobred_window("ana")
         self.assertFalse(baseline.egress_learning(baseline.load()))
+        self.assertLess(baseline.load()["meta"]["images_since"], baseline._now())
 
 
 if __name__ == "__main__":

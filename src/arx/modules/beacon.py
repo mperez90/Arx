@@ -1187,14 +1187,15 @@ def rules_text(present: str, cgroup_key: bool = True, kube: str | None = None) -
 
 def read_kernel(now: float | None = None) -> bool:
     """Una lectura de los sets (por netlink). False si no se pudo."""
-    from arx.modules import sensorcap
-    got_any, found = False, []
+    from arx.modules import sensorcap, volume
+    got_any, found, twice = False, [], volume.counts_twice()
     for name in (*SETS_OUT, *SETS_FWD, *SETS_KUBE):
         elems = nftnl.set_elements(name)
         if elems is None or elems is nftnl.ABSENT:
             continue
         got_any = True
-        keys = [(decode(name, e["key"]), (e.get("counter") or (0, 0))[1]) for e in elems if e.get("counter")]
+        again = twice and name not in SETS_KUBE   # su regla no consulta el set antes de sumar
+        keys = [(decode(name, e["key"]), volume._count(e, again)[1]) for e in elems if e.get("counter")]
         sensorcap.note_size("beacon", len(elems), SET_SIZE, lambda keys=keys: _heaviest(keys))
         found += keys
     if got_any:   # una sola vez con todo: lo que no está en NINGÚN set es lo que caducó

@@ -310,11 +310,15 @@ def escalate(sev: str, box: dict | None, volume: str | None = None) -> str:
         names = set()
     if names & set(_state.get("accepted") or ()):
         return sev
-    strong = {"privileged", "pidns:host", "cap:SYS_ADMIN", "cap:SYS_MODULE", "mount:host-root", "mount:host-proc",
-              "mount:host-run"}
-    if set(hit["why"]) & strong or any(w.startswith(("socket:", "mount:host-run")) for w in hit["why"]):
-        return "crit"
-    return sev
+    return "crit" if strong(hit["why"]) else sev
+
+
+_STRONG = frozenset({"privileged", "pidns:host", "cap:SYS_ADMIN", "cap:SYS_MODULE", "mount:host-root", "mount:host-proc"})
+
+
+def strong(why) -> bool:
+    """¿Basta uno de esos motivos para actuar sobre el servidor con una sola orden?"""
+    return any(w in _STRONG or w.startswith(("socket:", "mount:host-run")) for w in why)
 
 
 # ── 2 y 3 · al instante, desde el hilo de exec ───────────────────────────────

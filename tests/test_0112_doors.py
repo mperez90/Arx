@@ -15,12 +15,27 @@ import shutil
 import struct
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 import sys  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx.modules import doors  # noqa: E402
+from arx.modules import fsworker  # noqa: E402
+
+_INPROC = mock.patch.object(fsworker, "INPROC", True)
+
+
+def setUpModule():
+    """What doors reads of the account goes through a process apart with a deadline of real seconds. Here the question is what
+    doors says of what it read, so it is read in this same process: how busy the machine is changes nothing."""
+    _INPROC.start()
+
+
+def tearDownModule():
+    _INPROC.stop()
+
 
 FIX = Path(__file__).parent / "fixtures" / "doors"
 NOW = 1_800_000_000.0
@@ -395,6 +410,10 @@ class Measured(unittest.TestCase):
     def test_root(self):
         self._run(ROOT_CASES, "root")
 
+    def test_the_answers_do_not_depend_on_the_clock(self):
+        with mock.patch.object(doors, "USER_IO_S", 0.0), mock.patch.dict(os.environ, {"ARX_FSWORKER": "1"}):
+            self._run(CASES[:3], "dt")
+
 
 class Matrix(unittest.TestCase):
     """A normal administrator with a key gets in on every clean install of the matrix."""
@@ -514,6 +533,16 @@ class Seals(unittest.TestCase):
         self.assertEqual(b["shadow_marks"]["ana"]["m"], "gate:1")
         self.assertTrue(doors.refresh_seals(b, "shadow_marks", {"ana": "gate:3"}, now=6))
 
+    def test_the_gates_mark_of_the_same_password_keeps_its_date(self):
+        b = {"shadow_marks": {"ana": {"m": "local:9", "at": 1}, "leo": {"m": "local:7", "at": 2, "adopted": True},
+                              "eva": {"m": "local:5", "at": 3}}}
+        with mock.patch.object(doors, "_local_marks", lambda: {"ana": "local:9", "leo": "local:7", "eva": "local:6"}):
+            self.assertTrue(doors.refresh_seals(b, "shadow_marks", {"ana": "gate:1", "leo": "gate:2", "eva": "gate:3"},
+                                                now=50))
+        self.assertEqual(b["shadow_marks"]["ana"], {"m": "gate:1", "at": 1})
+        self.assertEqual(b["shadow_marks"]["leo"], {"m": "gate:2", "at": 2, "adopted": True})
+        self.assertEqual(b["shadow_marks"]["eva"], {"m": "gate:3", "at": 50, "adopted": True})   # esta sí cambió
+
     def test_marks_never_carry_the_hash(self):
         env = doors.Env(root=tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, env.root, True)
@@ -575,7 +604,6 @@ class TheGuard(unittest.TestCase):
     """The automatic lock asks doors (the real one) and, when it does not lock, says why, who stays and the order."""
 
     def test_the_last_one_is_not_locked_and_the_alert_says_why(self):
-        from unittest import mock
         from arx.modules.response import accounts_lock
         box = Box(user="bob")
         self.addCleanup(box.close)
@@ -675,7 +703,6 @@ class MoreMeasuredRules(unittest.TestCase):
 
 class WhereTheSealsComeFrom(unittest.TestCase):
     def test_the_gate_answers_with_a_key_of_its_own(self):
-        from unittest import mock
         from arx import tpmseal
         from arx.modules import selfprotect
         tmp = Path(tempfile.mkdtemp())
@@ -691,7 +718,6 @@ class WhereTheSealsComeFrom(unittest.TestCase):
             self.assertFalse(selfprotect.shadow_marks_answer()["ok"])
 
     def test_the_sweep_keeps_the_baseline_in_step(self):
-        from unittest import mock
         from arx.modules import baseline
         stored = {"meta": {"sealed": True}}
         with mock.patch.object(baseline, "load", lambda: stored), \
@@ -763,7 +789,6 @@ class SecondReview(unittest.TestCase):
         self.assertEqual(self.box.check()["state"], "yes")
 
     def test_a_keys_file_past_the_limit_is_unknown_never_no(self):
-        from unittest import mock
         with mock.patch.object(doors, "KEYS_MAX_BYTES", 100):
             self.box.keys = ["# " + "x" * 200, _ed25519()]
             r = self.box.check()
@@ -771,7 +796,6 @@ class SecondReview(unittest.TestCase):
         self.assertIn("keys_unknown", _whys(r))
 
     def test_a_read_that_does_not_answer_is_unknown(self):
-        from unittest import mock
         from arx.modules import fsworker
         with mock.patch.object(fsworker, "call", lambda req, deadline_s=0, anyos=False: None):
             r = self.box.check()
@@ -882,7 +906,6 @@ class ThirdReview(unittest.TestCase):
         return doors.origin_probes(env, doors.sshd_effective(env, self.box.user, "198.51.100.7"))
 
     def test_a_blocked_address_still_leaves_the_account_open(self):
-        from unittest import mock
         with mock.patch.object(doors, "_blocked_origins", lambda: {"203.0.113.9"}):
             self.assertIn("blocked_origin", _whys(doors.check(self.box.user, origin="203.0.113.9",
                                                               env=self.box.env())))
@@ -955,7 +978,6 @@ class WhatStillLived(unittest.TestCase):
         self.addCleanup(self.box.close)
 
     def _partly(self, drop):
-        from unittest import mock
         from arx.modules import fsworker
         real = fsworker.call
         return mock.patch.object(fsworker, "call", lambda req, deadline_s=0, **kw: None if drop(req)
@@ -974,7 +996,6 @@ class WhatStillLived(unittest.TestCase):
         self.assertIn("keys_unknown", _whys(r))
 
     def test_the_groups_a_login_gets_count(self):
-        from unittest import mock
         env = self.box.env()
         with mock.patch.object(doors.Env, "user_groups", lambda self, user, gid: {"ldapadmins"}):
             self.assertIn("ldapadmins", doors.groups_of(env, self.box.user, 1001))
@@ -989,7 +1010,6 @@ class WhatStillLived(unittest.TestCase):
         self.assertEqual(_ssh(self.box.check()), "yes")
 
     def test_only_the_incidents_before_the_time_asked_count(self):
-        from unittest import mock
         from arx.modules.response import findings_store
         found = {"f1": {"sev": "high", "first_seen": 2000.0}}
         with mock.patch.object(findings_store, "load_findings", lambda: found):

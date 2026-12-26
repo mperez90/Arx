@@ -24,16 +24,18 @@ from __future__ import annotations
 import collections
 import ctypes
 import math
+import itertools
 import os
 import re
 import select
 import signal
+import stat
 import struct
 import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import fanfd, statsig, vitals
+from arx.modules import collect, fanfd, statsig, vitals
 from arx.textio import textlines
 from arx.statelock import serialized
 
@@ -41,7 +43,7 @@ FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x1, 0x2
 FAN_CLOSE_WRITE = 0x00000008
 FAN_OPEN = 0x00000020
 FAN_Q_OVERFLOW = 0x00004000
-FAN_MARK_ADD, FAN_MARK_FLUSH, FAN_MARK_MOUNT, FAN_MARK_FILESYSTEM = 0x1, 0x80, 0x10, 0x100
+FAN_MARK_ADD, FAN_MARK_REMOVE, FAN_MARK_FLUSH, FAN_MARK_MOUNT, FAN_MARK_FILESYSTEM = 0x1, 0x2, 0x80, 0x10, 0x100
 AT_FDCWD = -100
 FANOTIFY_METADATA_VERSION = 3
 _EVENT = struct.Struct("=IBBHQii")
@@ -119,13 +121,19 @@ def _kernel_guarded(path: str) -> bool:
         return False
 
 
+def _open_quiet(path: str) -> int:
+    """Para leer, sin seguir un enlace ni esperar en un FIFO, y sin cambiar la hora de lectura (fusefence.quiet)."""
+    from arx.modules import fusefence
+    return fusefence.quiet(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)))
+
+
 def destroyed(path: str) -> bool | None:
     """True si el fichero ya no empieza como promete su extensión y lo que hay parece cifrado (destruido); False si
     empieza bien; None si no se sabe (otra extensión, vacío, ilegible o sin firma pero sin aspecto de cifrado)."""
     if not EXT_MAGIC.get(_promised_ext(path)) or _kernel_guarded(path):
         return None
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        fd = _open_quiet(path)
     except OSError:
         return None
     try:
@@ -229,6 +237,14 @@ def bait(pid: int, now: float | None = None, path: str | None = None) -> None:
         rec["dirs"].add(os.path.dirname(os.path.normpath(path)))
     for k in [k for k, v in _baited.items() if t - v["at"] > BAIT_MEMORY_S]:
         _baited.pop(k, None)
+
+
+def _gathered(what, *args) -> None:
+    """Lo que se apunta de quien junta datos; un fallo ahí no le quita al vigía su aviso."""
+    try:
+        what(*args)
+    except Exception as err:  # noqa: BLE001
+        vitals.swallowed("ransomware._gathered", err)
 
 
 def canary_touched(pid: int, now: float | None = None, directory: str | None = None) -> bool:
@@ -335,13 +351,9 @@ def looks_encrypted(path: str) -> bool | None:
     if _kernel_guarded(path):
         return None
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NOATIME", 0)
-                     | getattr(os, "O_NONBLOCK", 0))
+        fd = _open_quiet(path)
     except OSError:
-        try:   # O_NOATIME solo vale para el dueño o root
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        except OSError:
-            return None
+        return None
     try:
         data = os.read(fd, SAMPLE_BYTES)
     except OSError:
@@ -873,7 +885,7 @@ def destroyed_system(path: str, head: bytes | None = None) -> bool | None:
         if _kernel_guarded(path):
             return None
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            fd = _open_quiet(path)
         except OSError:
             return None
         try:
@@ -940,6 +952,118 @@ FLAGGED_MAX = 4096
 SLOW_HALF_S = 3600.0
 SLOW_MIN = 200
 SLOW_DIRS_MAX = 32
+
+
+GIT_CLEARS = {"clean", "rm"}   # las órdenes de git que borran ficheros porque alguien lo pide
+GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+GIT_PACKS_MAX = 64
+_LOOSE = re.compile(r"[0-9a-f]{38}(?:[0-9a-f]{24})?")   # SHA-1 o SHA-256, sin los dos del directorio
+
+
+def git_command(argv: list[str]) -> str:
+    """La orden de git de esa línea (`git -C /etc gc --auto` → «gc»), saltando sus opciones generales; «» si no hay."""
+    i = 1
+    while i < len(argv) and argv[i].startswith("-"):
+        i += 2 if argv[i] in GIT_VALUED else 1
+    return argv[i] if i < len(argv) else ""
+
+
+GIT_RUNS_MAX = 256
+_git_runs: collections.OrderedDict = collections.OrderedDict()   # pid -> {"exe", "command", "start", "proc", "ended"}
+
+
+def observe_exec(pid: int, proc: str = "/proc") -> None:
+    """Del hilo del conector, por cada exec: se apunta el git que arranca, porque `git prune` acaba antes de que se lean
+    sus borrados. Solo si el fichero que corre es el que este servidor tiene en esa ruta."""
+    from arx.modules import born, exeid
+    _git_runs.pop(pid, None)   # ese pid ya es otra cosa
+    try:
+        exe = os.readlink(f"{proc}/{pid}/exe")
+    except OSError:
+        return
+    if not exe.endswith("/git") or exeid.of(pid, exe, proc) != exeid.SAME:
+        return
+    command = git_command(_read(f"{proc}/{pid}/cmdline", 4096).split("\0"))
+    if not command or command in GIT_CLEARS:
+        return
+    while len(_git_runs) >= GIT_RUNS_MAX:
+        _git_runs.popitem(last=False)
+    _git_runs[pid] = {"exe": exe, "command": command, "start": born._start_ticks(pid, proc), "proc": proc, "ended": None}
+
+
+def observe_exit(pid: int) -> None:
+    run = _git_runs.get(pid)
+    if run is not None:
+        run["ended"] = time.monotonic()
+
+
+def git_run(pid: int) -> dict | None:
+    """El git apuntado con ese pid, si acaba de acabar. Su final lo dice el conector o, si ese aviso no llegó, que el
+    proceso ya no esté."""
+    from arx.modules import born
+    run = _git_runs.get(pid)
+    if run is None:
+        return None
+    if run["ended"] is None:
+        now = born._start_ticks(pid, run["proc"])
+        if now is None:
+            run["ended"] = time.monotonic()
+        elif run["start"] is not None and now != run["start"]:
+            _git_runs.pop(pid, None)   # el mismo número, otro proceso
+            return None
+    if run["ended"] is not None and time.monotonic() - run["ended"] > PROC_TTL_S:
+        return None
+    return run
+
+
+def git_objects(path: str) -> str:
+    """El almacén de objetos de un repositorio (`objects/`, con su HEAD y su config al lado) en el que está ese
+    directorio; «» si en ninguno."""
+    from arx.modules import fusefence
+    parts = path.split("/")
+    for i, name in enumerate(parts):
+        if name == "objects" and i > 1:
+            found = [fusefence.safe_stat("/".join([*parts[:i], f])) for f in ("HEAD", "config")]
+            if all(st and stat.S_ISREG(st.st_mode) for st in found):
+                return "/".join(parts[:i + 1])
+    return ""
+
+
+def git_indexes(objects: str) -> list[int]:
+    """Los índices de los packs de ese almacén, abiertos: los cierra quien los pide."""
+    from arx.modules import fusefence
+    where, fds = objects + "/pack", []
+    try:
+        names = [] if fusefence.risky(where) else sorted(n for n in os.listdir(where) if n.endswith(".idx"))
+        if len(names) > GIT_PACKS_MAX:   # los últimos escritos: lo que se borra ahora acaba de entrar en uno
+            names.sort(key=lambda n: -os.lstat(f"{where}/{n}").st_mtime)
+    except OSError:
+        names = []
+    for n in names[:GIT_PACKS_MAX]:
+        pack = fusefence.safe_stat(f"{where}/{n[:-4]}.pack")
+        fd = fusefence.safe_open(f"{where}/{n}") if pack and stat.S_ISREG(pack.st_mode) else None
+        if fd is not None:
+            fds.append(fd)
+    return fds
+
+
+def in_index(fd: int, oid: bytes) -> bool:
+    """¿Tiene ese índice de pack (versión 2: gitformat-pack(5)) ese objeto? Búsqueda binaria, sin cargarlo."""
+    try:
+        head = os.pread(fd, 8 + 1024, 0)
+        if len(head) != 1032 or head[:8] != b"\xfftOc\0\0\0\2":
+            return False
+        fan = struct.unpack(">256I", head[8:])
+        lo, hi = fan[oid[0] - 1] if oid[0] else 0, fan[oid[0]]
+        while lo < hi:
+            mid = (lo + hi) // 2
+            got = os.pread(fd, len(oid), 1032 + mid * len(oid))
+            if got == oid:
+                return True
+            lo, hi = (mid + 1, hi) if got < oid else (lo, mid)
+    except OSError:
+        pass
+    return False
 
 
 class Deletes:
@@ -1249,6 +1373,7 @@ class Watch:
         self._who: dict[int, tuple[float, dict]] = {}
         self.canary_ids: set[tuple[int, int]] = set()
         self._canary_sig: tuple | None = None
+        self._temp = False                        # ¿marcados los temporales? (`mark_temp`)
         self.del_fd = -1                          # 0.1.2 (H7): el grupo de borrados (FAN_REPORT_FID)
         self.deletes = Deletes()
         self._mount_fds: dict[str, int] = {}      # punto de montaje marcado → descriptor (open_by_handle_at)
@@ -1355,6 +1480,28 @@ class Watch:
         elif _watch.get("since") is None or _watch.get("roots") != tuple(self.roots):
             watched_since(self.roots, t_mark)
 
+    def mark_temp(self, libc) -> None:
+        """Los temporales que viven en su propio sistema de ficheros, solo mientras alguien recorre datos de otros: ahí se
+        suele dejar el archivo antes de mandarlo."""
+        want = collect.wants_temp()
+        if want == self._temp:
+            return
+        self._temp = want
+        devs = set()
+        for m in watch_mounts(self.roots + system_roots()):
+            try:
+                devs.add(os.stat(m).st_dev)
+            except OSError:
+                pass
+        for m in ("/tmp", "/var/tmp", "/dev/shm"):
+            try:
+                if os.stat(m).st_dev in devs or not os.path.ismount(m):
+                    continue               # ya lo cubre la marca de los datos
+            except OSError:
+                continue
+            libc.fanotify_mark(self.fd, (FAN_MARK_ADD if want else FAN_MARK_REMOVE) | FAN_MARK_FILESYSTEM, FAN_CLOSE_WRITE, AT_FDCWD,
+                               os.fsencode(m))
+
     def mark_deletes(self, libc) -> None:
         """Las marcas de sistema de ficheros del grupo de borrados (las raíces de datos y las del sistema; lo de fuera se
         descarta en `_outside` con una caché por directorio, antes de contar) y un descriptor de cada montaje para
@@ -1438,13 +1585,82 @@ class Watch:
             keys = info["_keys"] = tuple(keys)
         return keys
 
+    def _git_upkeep(self, pid: int, proc, key: bytes, name: bytes | None, packs: dict) -> bool:
+        """¿Es el git de un paquete ordenando su almacén (`git gc` borra los objetos sueltos que ya están en un pack; quien
+        escribe uno, su temporal)? Se mira una vez por directorio y por proceso. Si el proceso ya no está (vive
+        milisegundos), lo dice lo borrado (un temporal de git, o un objeto que sigue en un pack) o lo que se vio de él al
+        arrancar (`observe_exec`). Lo que no se sepa (el
+        gestor de paquetes no contesta) cuenta como cualquier borrado."""
+        cache = self.__dict__.setdefault("_git_dirs", collections.OrderedDict())
+        objects = cache.get(key)
+        if objects is None:
+            objects = cache[key] = git_objects(self.dir_path(key) or "")
+            while len(cache) > DELETE_PATHS_MAX * 4:
+                cache.popitem(last=False)
+        if not objects:
+            return False
+        info = self._who_is(pid, proc)
+        if not info.get("exe"):
+            return self._git_spare(objects, self.dir_path(key) or "", os.fsdecode(name or b""), packs) or \
+                self._git_ended(pid)
+        if "_git" not in info:
+            info["_git"] = self._packaged_git(pid, info["exe"])
+        return info["_git"]
+
+    @staticmethod
+    def _git_spare(objects: str, path: str, name: str, packs: dict) -> bool:
+        if name.startswith("tmp_obj_"):
+            return True
+        two = os.path.basename(path)
+        if os.path.dirname(path) != objects or not re.fullmatch("[0-9a-f]{2}", two) or not _LOOSE.fullmatch(name):
+            return False
+        if objects not in packs:
+            packs[objects] = git_indexes(objects)
+        return any(in_index(fd, bytes.fromhex(two + name)) for fd in packs[objects])
+
+    @staticmethod
+    def _git_ended(pid: int) -> bool:
+        """¿Era el git de un paquete, visto al arrancar? (`git prune` borra lo que ningún pack tiene.)"""
+        run = git_run(pid)
+        if run is None:
+            return False
+        if "packaged" not in run:
+            from arx.modules import provenance
+            try:
+                run["packaged"] = bool(provenance.package_of(run["exe"]))
+            except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: cuenta
+                return False
+        return run["packaged"]
+
+    @staticmethod
+    def _packaged_git(pid: int, exe: str) -> bool:
+        if os.path.basename(exe) != "git":
+            return False
+        command = git_command(_read(f"/proc/{pid}/cmdline", 4096).split("\0"))
+        if not command or command in GIT_CLEARS:
+            return False
+        from arx.modules import exeid
+        try:
+            return bool(exeid.package(pid, exe))
+        except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: cuenta
+            return False
+
     def handle_deletes(self, data: bytes, proc=None, admins=None) -> None:
-        proc = proc or _proc
-        for mask, pid, key, _name in parse_fid(data):
+        proc, packs = proc or _proc, {}
+        try:
+            self._count_deletes(data, proc, admins, packs)
+        finally:
+            for fd in itertools.chain.from_iterable(packs.values()):
+                os.close(fd)
+
+    def _count_deletes(self, data: bytes, proc, admins, packs: dict) -> None:
+        for mask, pid, key, name in parse_fid(data):
             if mask & FAN_Q_OVERFLOW:
                 _state["delete_overflow"] = _state.get("delete_overflow", 0) + 1   # se tiraron borrados: se cuenta
                 continue
             if pid == os.getpid() or key is None or self._outside(key):
+                continue
+            if self._git_upkeep(pid, proc, key, name, packs):
                 continue
             hit = self.deletes.add(self._keys_of(pid, proc), mask, key)
             if hit:
@@ -1687,8 +1903,11 @@ class Watch:
                 st = os.fstat(efd)
                 if pid != os.getpid() and (st.st_dev, st.st_ino) in self.canary_ids:
                     bait(pid, path=path)   # leyó un cebo: lo que cifre a su lado ya basta
+                    _gathered(collect.baited, pid, path)   # 0.1.3: y si abre los de varias carpetas, recorre los datos
                     _state["baited"] = _state.get("baited", 0) + 1
                 return
+            if mask & FAN_CLOSE_WRITE:
+                _gathered(collect.wrote, efd, pid, path)   # 0.1.3: un archivo o un volcado, por cómo empieza
         except OSError:
             return
         finally:
@@ -1862,6 +2081,7 @@ class Watch:
         if now - self._marked_at >= MARK_EVERY_S:
             self._marked_at = now
             self.mark(libc)   # montajes nuevos (un disco de datos que se monta después)
+        self.mark_temp(libc)
         if now - self._canary_at >= CANARY_CHECK_S:
             self._canary_at = now
             if self._canaries_moved():

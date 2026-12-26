@@ -626,7 +626,8 @@ def _act(a: str, j: dict, finding: dict, fp: str, cfg: dict) -> tuple[bool, str]
         t = finding.get("target") or {}
         return _block_ip(t.get("ip") or str(t.get("user") or "").partition("@")[2], finding, cfg)
     if a == "quarantine" and finding.get("kind") == "webshell_file":
-        done, _ = response._quarantine_webshell({**(finding.get("target") or {}), "bfp": j.get("bfp")})
+        done, _ = response._quarantine_webshell({**(finding.get("target") or {}), "bfp": j.get("bfp"),
+                                                   "finding_kind": finding.get("kind")})
         return i18n.starts(done, "script moved to quarantine: {q} (arx restore puts it back)"), done
     if a == "restore":
         done = response._execute_tier2(finding)

@@ -200,10 +200,11 @@ def roots(conf_root: str = "") -> list[str]:
         vitals.swallowed("webroots.roots", _err)
         return out
     # una aplicación que contiene una raíz declarada (su `public`) no la sustituye: la historia de esa raíz sigue donde está
+    boxed = {r for r in more if webapps.of_box(r)}
     for r in more:
         if not any(r == o or r.startswith(o + "/") or o.startswith(r + "/") for o in out):
             out.append(r)
-    return sorted(out)[:ROOTS_MAX]
+    return sorted(sorted(out, key=lambda r: r in boxed)[:ROOTS_MAX])      # las de contenedores, en lo que quede
 
 
 def known_roots() -> list[str]:
@@ -427,11 +428,17 @@ def _author(st: os.stat_result, uids: set[int], sites, path: str | None = None, 
     """«web» si lo escribió el servidor web; de la cuenta de un sitio, «other» si fue otro programa suyo (una tarea
     programada, un despliegue) y «unknown» si no se vio quién; None si no toca mirarlo (lo subió una persona que entró, o
     es de otra cuenta)."""
+    from arx.modules import webapps
     if st.st_uid in uids:
         return "web"
     who = webworkers.writer_of(st, path, root)
     if who == "web":
         return "web"
+    if root is not None and (box := webapps.of_box(root)):
+        if box.get("uid") and st.st_uid == box["uid"]:
+            return who or "web"      # la cuenta con la que corre esa aplicación
+        if box.get("layer"):
+            return who or "unknown"       # en la capa solo está lo que cambió después de crear el contenedor
     if st.st_uid not in sites or who == "session":
         return None
     return who or "unknown"
@@ -664,6 +671,7 @@ def _gone(lap) -> dict:
 @serialized("webroots", soft=True)
 def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites=None) -> list[dict]:
     """Hallazgos de scripts nuevos escritos por el servidor web. La primera vuelta de cada raíz solo siembra."""
+    from arx.modules import webapps
     if web_roots is None:
         webworkers.refresh()
         web_roots = _roots_now()
@@ -680,6 +688,8 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites
     for root in _by_turns(web_roots):
         prev = was.get(root) if isinstance(was.get(root), dict) else {}
         lap = {**laps[root], "gone": dict(gone.get(root, {}))} if isinstance(laps.get(root), dict) else {}
+        if not prev and (absent := (webapps.of_box(root) or {}).get("absent")):
+            prev, lap = {"seeded": True}, {"since": absent}       # al apuntarla no había nada: lo que hay es posterior
         n = len(prev.get("dirs") or {})
         all_sites.append(_Site(root, prev, lap, min(DIRS_MAX, n + DIRS_ALL - total) - n,
                                max(1000, FILES_LOOSE // len(web_roots))))

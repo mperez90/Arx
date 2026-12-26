@@ -137,7 +137,7 @@ class Tree(unittest.TestCase):
                      known={}, sensitive=[], units=[{"unit": "nginx.service", "user": "www-data",
                                                     "code": ["/usr/sbin/nginx"]}])
         given.update(over)
-        return users.context(root=self.root, now=NOW, **given)
+        return users.context(**{"root": self.root, "now": NOW, **given})
 
     def inv(self, **over):
         return {a["name"]: a for a in users.inventory(self.ctx(**over), note=False)}
@@ -594,6 +594,74 @@ class GuardAlert(Tree):
         self.assertEqual(rec["accounts"], len(self.passwd))
         self.assertIsInstance(rec["cost_s"], float)
         self.assertGreater(rec["watched"], 0)
+
+    DAY = 86400
+
+    def back(self, name="alice", after=100, history=(), verified=True):
+        """Un acceso de `name` `after` días después de empezar, con lo que dice la historia del servidor (días). Lo que
+        el guardián dice de las cuentas, y cuántas veces leyó la historia."""
+        reads = []
+
+        def journal():
+            reads.append(1)
+            return {name: [{"t": NOW + d * self.DAY, "origin": "198.51.100.7", "method": "publickey",
+                            "fingerprint": None} for d in history]}
+        t = NOW + after * self.DAY
+        with mock.patch.object(users, "journal_logins", journal), mock.patch.object(users, "wtmp_logins", dict), \
+                mock.patch.object(users, "_is_root", lambda: True):
+            users.note_login(name, verified, now=t)
+            self.over = {"now": t + 5}
+            self.run_guard(("a",), now=t + 5)
+            got = [f for f in users.suspicious_findings() if any(c.startswith("dormant") for c in f["target"]["signals"])]
+        return got, len(reads)
+
+    def test_an_account_that_comes_back_after_a_long_time_is_said_when_it_logs_in(self):
+        self.run_guard(("a",))
+        got, reads = self.back(history=[100])
+        self.assertEqual([(f["target"]["user"], f["sev"]) for f in got], [("alice", "high")])
+        self.assertIn("100 días", got[0]["detail"])
+        self.assertEqual((reads, users.load_known()["recalc"]["why"]), (1, "login"))
+        self.assertEqual(users.load_known()["accounts"]["alice"]["last_login"], NOW + 100 * self.DAY)
+        self.assertEqual(self.back(after=101, history=[100, 101]), ([], 0))   # entra cada día: ni se mira ni se dice
+        # la consola dice lo mismo que dijo el guardián, con la misma huella (aceptarla una vez basta)
+        a = self.inv(known=users.load_known(), now=NOW + 101 * self.DAY)["alice"]
+        self.assertEqual([users.signal_fact(s) for s in a["signals"] if s["code"] == "dormant"],
+                         [c for c in got[0]["target"]["signals"] if c.startswith("dormant")])
+
+    def test_the_history_of_the_server_shortens_the_silence(self):
+        self.run_guard(("a",))
+        self.assertEqual(self.back(history=[50, 100]), ([], 1))                 # Arx parado el día 50: no estaba inactiva
+        self.assertEqual(self.back("bob", after=100.001, history=[]), ([], 0))  # otra a la vez: espera su turno
+        users._acct["hist_at"] = None
+        got, reads = self.back("bob", after=100.002, history=[])                # un journal corto: manda lo que recuerda Arx
+        self.assertEqual(([f["target"]["user"] for f in got], reads), (["bob"], 1))
+
+    def test_a_login_only_a_file_tells_about_needs_the_history(self):
+        self.run_guard(("a",))
+        self.assertEqual(self.back(history=[], verified=False), ([], 1))
+        users._acct["hist_at"] = None
+        users._acct["logins"]["bob"] = NOW
+        got, _reads = self.back("bob", after=101, history=[101], verified=False)
+        self.assertEqual([f["target"]["user"] for f in got], ["bob"])
+
+    def test_the_sensor_tells_each_accepted_login(self):
+        from arx.modules import sensors
+        seen = []
+        line = "Accepted publickey for alice from 198.51.100.7 port 50222 ssh2: ED25519 SHA256:" + "a" * 43
+        with mock.patch.object(sensors, "_journal_sshd_lines", lambda: [line, "Failed password for bob from "
+                                                                        "198.51.100.8 port 1 ssh2"]), \
+                mock.patch.object(sensors, "AUTH_LOGS", ()), \
+                mock.patch.object(users, "note_login", lambda name, verified=True: seen.append(name)):
+            sensors.read_auth_log()
+        self.assertEqual(seen, ["alice"])
+
+    def test_when_it_is_over_the_rest_is_not_said_again(self):
+        e = {}
+        two = [{"code": "uid_shared", "text": "x"}, users._sig("dormant", "y", since=5)]
+        self.assertEqual(len(users._signals_to_say({"signals": two}, e)), 2)
+        self.assertIsNone(users._signals_to_say({"signals": two[:1]}, e))
+        self.assertEqual(users._signals_to_say({"signals": [*two[:1], {"code": "empty_password", "text": "z"}]}, e),
+                         ["empty_password", "uid_shared"])
 
     def test_5000_accounts_the_check_between_recalcs_is_cheap(self):
         """El coste: el recálculo completo con 5000 cuentas, 80 servicios, 2000 programas y una web, y lo que cuesta en

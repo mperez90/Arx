@@ -13,6 +13,7 @@ _ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "sta
                                         "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
 
 import collections  # noqa: E402
+import errno  # noqa: E402
 import hashlib  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
@@ -191,6 +192,121 @@ class Judge(Base):
         self.assertEqual((f["kind"], f["sev"], f["target"]["path"], f["target"]["how"]),
                          ("system_binary_modified", "crit", path, "package"))
         self.assertIn("demo", f["detail"])
+
+
+class DiskErrors(Base):
+    """Un disco que falla no es un contenido distinto, y no se saca de la memoria lo que quizá solo está en ella."""
+    OLD, NEW = b"A" * 5000, b"B" * 5000
+
+    def setUp(self):
+        super().setUp()
+        self.evicted = []
+        self.evict = lambda fd, size: self.evicted.append(size) or True
+
+    def test_a_write_in_place_during_the_reading_waits(self):
+        path, real, done = self.program(), pc.digest, []
+        self.disk = lambda fd, size: sha(os.pread(fd, size, 0))
+
+        def digest(fd, *a, **k):
+            if not done:
+                done.append(1)
+                time.sleep(0.02)
+                with open(path, "r+b") as f:
+                    f.write(self.NEW if not known else b"C" * 5000)
+            return real(fd, *a, **k)
+        for known in (False, True):
+            done.clear()
+            with mock.patch.object(pc, "digest", digest):
+                self.assertEqual(self.judge(path)["verdict"], "wait", known)
+            self.assertEqual(self.judge(path)["verdict"], "ok")
+        self.assertEqual(self.evicted, [])
+
+    def test_a_disk_error_is_unread(self):
+        path = self.program()
+        with mock.patch.object(pc, "disk_digest", side_effect=pc.DiskError(5, "x")):
+            self.assertEqual(self.judge(path)["verdict"], "unread")
+        self.assertEqual(self.evicted, [])
+
+    def test_a_failed_write_stays_in_memory_and_says_why(self):
+        path = self.program(data=self.NEW)
+        self.disk = lambda fd, size: sha(self.OLD)
+        with mock.patch.object(pc, "write_failed", lambda fd, st: True):
+            got = self.judge(path)
+        self.assertEqual((got["verdict"], got["clean"], got["lost"], self.evicted), ("memory", False, True, []))
+        found = pc.finding(got)
+        self.assertIn("ha dado errores", found["detail"])
+        self.assertIn("reinici", found["why"])
+
+    def test_what_can_be_dropped(self):
+        fd, st = os.open(path := self.program(), os.O_RDONLY), os.stat(self.program())
+        self.addCleanup(os.close, fd)
+
+        def disk(content):
+            return lambda fd, size, sink: content and (sink(content) or True)
+        for content, failed, want in ((self.OLD, True, True), (self.NEW, True, False), (self.NEW, False, True),
+                                      (False, True, False), (False, False, True), (None, False, False)):
+            with mock.patch.object(pc, "disk_read", disk(content)), \
+                    mock.patch.object(pc, "write_failed", lambda fd, st, failed=failed: failed):
+                self.assertIs(pc.droppable(fd, st, sha(self.OLD)), want, (path, content and content[:1], failed))
+
+    def test_the_answers_of_a_direct_reading(self):
+        fd = os.open(self.program(), os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        opened = os.open(self.program("otro"), os.O_RDONLY)
+        einval, eio = OSError(errno.EINVAL, "x"), OSError(errno.EIO, "x")
+        for probe, reading, want, failed in ((einval, [5000], True, False), (1, [], False, False), (eio, [], None, True),
+                                             (einval, [einval], False, False), (einval, [eio], None, True),
+                                             (einval, [4096, eio], None, True), (einval, [4096, 0], None, False)):
+            pc._failed.clear()
+            with mock.patch.object(os, "O_DIRECT", 0, create=True), mock.patch.object(os, "close"), \
+                    mock.patch.object(os, "open", lambda *_a, **_k: opened), \
+                    mock.patch.object(os, "preadv", side_effect=[probe, *reading], create=True):
+                self.assertIs(pc.disk_read(fd, 5000, lambda data: None), want, (probe, reading))
+            self.assertIs(bool(pc._failed), failed, (probe, reading))
+        os.close(opened)
+
+    def test_a_write_that_failed_is_remembered_for_that_version(self):
+        path = self.program()
+        fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        with mock.patch.object(pc, "_bad_devices", set):
+            self.assertFalse(pc.write_failed(fd, os.fstat(fd)))
+            with mock.patch.object(os, "fsync", side_effect=OSError(errno.EIO, "x")):
+                self.assertTrue(pc.write_failed(fd, os.fstat(fd)))
+            self.assertTrue(pc.write_failed(fd, os.fstat(fd)), "el núcleo solo lo dice una vez")
+            time.sleep(0.02)
+            os.utime(path)
+            self.assertFalse(pc.write_failed(fd, os.fstat(fd)), "otra versión, ya escrita")
+        with mock.patch.object(pc, "_bad_devices", lambda: {"dm-3"}), mock.patch.object(pc, "_devices", lambda d: {"dm-3"}):
+            self.assertTrue(pc.write_failed(fd, os.fstat(fd)))
+
+    def test_the_kernel_log_names_the_disk(self):
+        rows = [b"3,10,1,-;Buffer I/O error on dev dm-3, logical block 7, lost async page write\n",
+                b"3,11,1,-;I/O error, dev sdb, sector 9 op 0x1:(WRITE)\n",
+                b"12,12,1,-;I/O error, dev sdc, sector 9\n",        # lo escribió un programa
+                b"6,13,1,-;sdd: detected capacity change\n"]
+        with mock.patch.dict(pc._kmsg, fd=99, bad=set()), \
+                mock.patch.object(pc.os, "read", side_effect=[*rows, BlockingIOError(errno.EAGAIN, "x")]):
+            bad = pc._bad_devices()
+        self.assertEqual(bad & {"dm-3", "sdb", "sdc", "sdd"}, {"dm-3", "sdb"})
+
+    def test_only_a_write_that_failed_counts_against_a_disk(self):
+        def named(row):
+            with mock.patch.dict(pc._kmsg, fd=99, bad=set()), \
+                    mock.patch.object(pc.os, "read", side_effect=[row.encode(), BlockingIOError(errno.EAGAIN, "x")]):
+                return "sda" in pc._bad_devices()
+        for text in ("critical target error, dev sda, sector 9 op 0x9:(WRITE_ZEROES) flags 0x0 phys_seg 0 prio class 0",
+                     "critical target error, dev sda, sector 9 op 0x3:(DISCARD) flags 0x800 phys_seg 1 prio class 0",
+                     "I/O error, dev sda, sector 9 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 0",
+                     "Buffer I/O error on dev sda, logical block 7, async page read",
+                     "BTRFS info (device sda): bdev /dev/sda errs: wr 0, rd 4, flush 0, corrupt 1, gen 0"):
+            self.assertFalse(named(f"3,1,1,-;{text}\n"), text)
+        for text in ("I/O error, dev sda, sector 9 op 0x1:(WRITE) flags 0x0",
+                     "critical medium error, dev sda, sector 9 op 0x2:(FLUSH) flags 0x0",
+                     "blk_update_request: I/O error, dev sda, sector 9",
+                     "BTRFS error (device sda): bdev /dev/sda errs: wr 2, rd 0, flush 0, corrupt 0, gen 0",
+                     "BTRFS error (device sda): bdev /dev/sda errs: wr 0, rd 0, flush 1, corrupt 0, gen 0"):
+            self.assertTrue(named(f"3,1,1,-;{text}\n"), text)
 
 
 class Runs(Base):
