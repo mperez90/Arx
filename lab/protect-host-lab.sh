@@ -66,6 +66,33 @@ sys.exit(0 if r.get('secrets') == 'kernel' and r.get('secrets_pinned') else 1)";
 pinned() { [ -n "$(find /sys/fs/bpf -maxdepth 1 -name 'arx-sec-[0-9]*' -print -quit)" ]; }
 check "los secretos de los códigos están guardados en el núcleo y fijados" wait_for 60 guarded
 
+# lo que el núcleo niega a un hilo de Arx, con la operación, el fichero y la hora: si la cuenta de abajo falla, se enseña
+TR=/sys/kernel/tracing/instances/arxlab
+trace_on() {
+    local c d
+    mkdir "$TR" || return 1
+    echo mono > "$TR/trace_clock"
+    for c in unlink unlinkat rmdir rename renameat renameat2 truncate ftruncate link linkat open openat openat2 chmod fchmod fchmodat; do
+        d="$TR/events/syscalls/sys_exit_$c"
+        [ -d "$d" ] && echo 'ret == -1' > "$d/filter" && echo 1 > "$d/enable"
+    done
+    auditctl -a always,exit -F arch=b64 -S unlink,unlinkat,rmdir,rename,renameat,renameat2,truncate,ftruncate,link,linkat,open,openat \
+        -F exit=-EPERM -k arxlab
+}
+trace_show() {
+    python3 -c 'import time; print("      reloj: mono %.3f = %s" % (time.monotonic(), time.strftime("%T")))'
+    grep -v '^#' "$TR/trace" | grep -i arx | head -40
+    ausearch -k arxlab -i 2>/dev/null | grep -E 'type=(SYSCALL|PATH)' | grep -v 'type=CONFIG' | cut -c1-330 | tail -60
+    apy "import json, time
+from arx import config
+for line in (config.state_dir() / 'gate_events.jsonl').read_text(errors='replace').splitlines():
+    e = json.loads(line)
+    if float(e.get('at') or 0) >= float(sys.argv[1]) - 30:
+        print('     ', time.strftime('%T', time.localtime(float(e['at']))), str({k: v for k, v in e.items() if k != 'at'})[:260])" "$T0" | head -40
+    journalctl -u arx -u arx-gate --since "@$((T0 - 30))" --no-pager -o short-precise | cut -c1-230 | head -90
+}
+trace_on >"$WORK/trace" 2>&1 || cat "$WORK/trace"
+
 step "un reinicio del gate"
 G0=$(systemctl show -p MainPID --value arx-gate)
 systemctl restart arx-gate 2>/dev/null
@@ -113,7 +140,7 @@ sleep 45   # un barrido entero del guardián con el gate nuevo
 REST=$(denials rest) || REST="no se pudo leer"
 # testigo: la negativa de arriba se leyó del mismo registro con la misma función
 if [ -z "$REST" ]; then pass "ninguna otra negativa: a Arx no se le niega nada"; else
-    fail "ninguna otra negativa: a Arx no se le niega nada"; echo "      guardián $GUARD"; head -10 <<<"$REST"; fi
+    fail "ninguna otra negativa: a Arx no se le niega nada"; echo "      guardián $GUARD"; head -10 <<<"$REST"; trace_show; fi
 
 step "un servicio con su propio /sys, y el bpffs del servidor"
 # systemd da a un servicio con PrivateNetwork=yes un /sys nuevo y quita antes el heredado, con su copia del bpffs (desde
