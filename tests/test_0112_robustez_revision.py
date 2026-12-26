@@ -6,6 +6,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import ast  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import time  # noqa: E402
@@ -782,6 +783,39 @@ SOFT_CALLS = {
     # 0.1.3 (F2): lo que escribió Arx, para no atribuírselo a nadie; sin disco sigue en memoria y nunca detiene el paso
     "modules/actionlog.py:note_arx",
 }
+
+
+class LosFicherosAbiertosSeCierran(unittest.TestCase):
+    """En src/arx, lo que abre open() u os.fdopen() y se lee o se escribe en el sitio va dentro de un with."""
+
+    def test_no_open_is_used_without_with(self):
+        def opens(n):
+            if not isinstance(n, ast.Call):
+                return False
+            f = n.func
+            if isinstance(f, ast.Name):
+                return f.id == "open"
+            return (isinstance(f, ast.Attribute) and f.attr == "fdopen"
+                    and isinstance(f.value, ast.Name) and f.value.id == "os")
+
+        top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "arx")
+        found = []
+        for folder, _dirs, files in os.walk(top):
+            for name in sorted(files):
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(folder, name)
+                with open(path, encoding="utf-8", newline="\n") as f:
+                    tree = ast.parse(f.read())
+                for n in ast.walk(tree):
+                    used = None
+                    if isinstance(n, ast.Attribute) and n.attr in ("read", "readline", "readlines", "write"):
+                        used = n.value
+                    elif isinstance(n, (ast.For, ast.comprehension)):
+                        used = n.iter
+                    if used is not None and opens(used):
+                        found.append(f"{os.path.relpath(path, top)}:{used.lineno}")
+        self.assertEqual(found, [])
 
 
 if __name__ == "__main__":

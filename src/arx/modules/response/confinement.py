@@ -503,9 +503,10 @@ def _can_confine() -> bool:
 
 def _cgroup_of(pid: int) -> str | None:
     try:
-        for line in open(f"/proc/{pid}/cgroup", encoding="utf-8", newline="\n"):
-            if line.startswith("0::"):
-                return line.strip()[3:].strip("/")
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8", newline="\n") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    return line.strip()[3:].strip("/")
     except OSError:
         return None
     return None

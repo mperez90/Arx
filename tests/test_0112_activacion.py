@@ -65,9 +65,59 @@ class TheUnattendedInstallUpToTheFirstKey(_NewInstall):
         self.assertTrue(self.first_key())
         self.assertEqual((self.photo()["status"], bool(self.photo().get("keys"))), ("active", True))
         self.assertEqual(accounts.load()["accounts"]["labadmin"]["status"], "active")
+        self.assertEqual(self.tampered(), [], "la activación que escribe la misma orden no es un cambio de otro")
         self.start()                                                 # el gate se reinicia: lo sellado, igual
         self.assertEqual((self.photo()["status"], bool(self.photo().get("keys"))), ("active", True))
         self.assertFalse(self.tampered())
+
+
+    def test_the_new_hash_of_its_key_goes_in_with_the_first_key(self):
+        """La misma orden guarda la clave con el coste de scrypt de ahora, si el gate lo propuso."""
+        real, box = accounts.verify_request, []
+
+        def propose(snap, state, req, **kw):
+            why, out = real(snap, state, req, **kw)
+            if not why:
+                box.append(accounts.hash_pw(KEY))
+                out["rehash"] = state.setdefault("rehash", {})["labadmin"] = box[-1]
+            return why, out
+        with mock.patch.object(accounts, "verify_request", propose):
+            self.assertTrue(self.first_key())
+        self.assertEqual((self.photo()["pw"], bool(self.photo().get("keys"))), (box[-1], True))
+        self.assertEqual(self.tampered(), [])
+
+    def test_a_pending_account_with_an_older_cost_logs_in_for_anything(self):
+        """Creada por una versión con otro coste de scrypt y aún sin usar: su primer acceso la activa y guarda el hash
+        nuevo, sin que nada parezca un cambio de otro."""
+        for perm in ("decide", "configure", "accounts"):
+            with self.subTest(perm=perm):
+                self.setUp()
+                self.k._require_key = lambda: False
+                with mock.patch.object(accounts, "weak_hash", lambda stored: True), \
+                        mock.patch.object(accounts, "require_key", lambda *a, **k: False):
+                    self.assertEqual(self.login("labadmin", KEY, perm, "x"), "labadmin", self.out.getvalue())
+                disk = accounts.load()["accounts"]["labadmin"]
+                self.assertEqual((self.photo()["status"], disk["status"]), ("active", "active"))
+                self.assertEqual(self.photo()["pw"], disk["pw"])
+                self.assertEqual(self.tampered(), [])
+
+    def test_with_the_first_key_only_that_goes_in(self):
+        """Lo que cambie además en la cuenta (su papel, sus permisos, otra clave) no entra con ese pase."""
+        mine = {"role": "subadmin", "perms": ["read"], "status": "pending", "pw": {"hash": "a"}}
+        key = [{"id": "k", "blob": "b", "pin": False}]
+        ok = selfprotect._first_key_change
+        for theirs in ({**mine}, {**mine, "status": "active"}, {**mine, "keys": key}, {**mine, "pw": {"hash": "n"}},
+                       {**mine, "status": "active", "keys": key, "pw": {"hash": "n"}}):
+            self.assertTrue(ok(mine, theirs, {"hash": "n"}), theirs)
+        for theirs in (None, {**mine, "role": "admin", "keys": key}, {**mine, "perms": ["read", "configure"]},
+                       {**mine, "status": "disabled"}, {**mine, "pw": {"hash": "x"}, "keys": key}):
+            self.assertFalse(ok(mine, theirs, {"hash": "n"}), theirs)
+        self.assertFalse(ok(mine, {**mine, "pw": {"hash": "n"}}))                      # nadie propuso ese hash
+        self.assertFalse(ok({**mine, "status": "active"}, mine))                       # de activa no se vuelve atrás
+        held = {**mine, "keys": key}
+        self.assertTrue(ok(held, {**held, "status": "active"}))
+        self.assertFalse(ok(held, {**mine, "keys": key + key}))                        # ya tenía llave
+        self.assertFalse(ok(held, mine))
 
 
 class FromEveryStateThereIsAWayOut(_NewInstall):
