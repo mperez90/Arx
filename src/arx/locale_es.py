@@ -12625,6 +12625,18 @@ ES = {
         'la imagen de contenedor {name}',
     'Kubernetes pod {name}':
         'el pod de Kubernetes {name}',
+    'container at {src}':
+        'el contenedor en {src}',
+    'container {runtime} {cid}':
+        'el contenedor {runtime} {cid}',
+    'Kubernetes pod {name} (host network)':
+        'el pod de Kubernetes {name} (red del equipo)',
+    'user service {unit} of {owner}':
+        'el servicio de usuario {unit} de {owner}',
+    'scheduled job of {user}':
+        'la tarea programada de {user}',
+    'login session of {user}':
+        'la sesión de {user}',
     'a program Arx could not identify, through {via},':
         'un programa que Arx no pudo identificar, a través de {via},',
     'off in the configuration ({key})':
