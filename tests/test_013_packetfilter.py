@@ -15,7 +15,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from arx.modules import egressbook, flowwatch, netroles, provenance, rawsock, rootcheck  # noqa: E402
+from arx import sdbus  # noqa: E402
+from arx.modules import egressbook, flowwatch, fusefence, nethooks, netroles, provenance, rawsock, rootcheck  # noqa: E402
 import test_013_rawsock as base  # noqa: E402
 from test_013_rawsock import DAY, NOW, owned  # noqa: E402
 
@@ -169,7 +170,7 @@ class Case(base.Told):
         msgs = [sock(i, insns(f) if f else f) for i, (_w, _k, f) in enumerate(its)]
         self.dumps = []
         self.verified = real
-        for p in (mock.patch.object(rawsock, "_nl_packets", lambda: self.dumps.append(1) or msgs), mock.patch.object(rawsock, "_own_filter", lambda pid, i: self.own),
+        for p in (mock.patch.object(rawsock, "_nl_packets", lambda: self.dumps.append(1) or msgs), mock.patch.object(rawsock, "_own_filter", lambda pid, i, fds=None: self.own),
                   mock.patch.object(netroles, "verified", lambda unit, pid: self.verified)):
             p.start()
             self.addCleanup(p.stop)
@@ -229,6 +230,70 @@ class Filters(Case):
         rawsock._read_filters({}, {})
         self.assertEqual(rawsock._state["filter"], {})
 
+    def test_a_filter_changed_later(self):
+        """El socket es el de siempre y su filtro ya no: se ve en la pasada lenta, que los lee todos otra vez."""
+        self.look(("unit:web.service", "packet", USUAL["what an administrator types"]), minutes=30)
+        known, one, n = ["unit:web.service packet"], ({0: "packet"}, {0: None}), len(self.dumps)
+        with mock.patch.object(rawsock, "_nl_packets", lambda: self.dumps.append(1) or [sock(0, insns(FIXED["tcp"]))]):
+            rawsock._read_filters(*one, rawsock.REREAD_S - 1)
+            self.assertEqual((len(self.dumps), self.said(known)), (n, []))
+            rawsock._read_filters(*one, rawsock.REREAD_S)
+            self.assertEqual((len(self.dumps), self.said(known)), (n + 1, [("high", "unit:web.service packet filter")]))
+            rawsock._read_filters(*one, rawsock.REREAD_S + 60)
+        self.assertEqual(len(self.dumps), n + 1)
+
+    def test_the_one_that_was_already_unread(self):
+        """Uno que no se deja leer y ya estaba cuando Arx llegó se aprende como el socket; el de una sesión, no."""
+        egressbook.part("since")["rawsock"] = {"at": NOW - DAY}
+        self.look(("unit:web.service", "packet", None), minutes=2)
+        self.assertEqual((self.said(), self.learned), ([], [("raw_sockets", ["unit:web.service packet", "unit:web.service packet filter unread"])]))
+        self.look(("session:ana", "packet", None), minutes=2, born=1e6 - 60, alone=0.0)
+        self.assertEqual([i.rsplit(" + ")[-1] for _s, i in self.said()], ["session:ana /usr/bin/python3 packet filter unread"])
+
+    def test_where_no_socket_can_be_asked(self):
+        """Un núcleo que no deja preguntar a ninguno no dice nada de un programa de su paquete; del que no lo es, sí."""
+        for who, shipped, want in (("unit:web.service", True, []), ("unit:web.service", None, []),
+                                   ("unit:web.service", False, [("low", "unit:web.service packet filter unread")])):
+            for barred in (True, False):
+                rawsock._state["filter"].clear()
+                with mock.patch.object(rawsock, "_barred", return_value=barred), mock.patch.object(rawsock, "_as_shipped", return_value=shipped):
+                    self.look((who, "icmp 1", None), minutes=2)
+                    self.assertEqual(self.said(), want if barred else [("low", "unit:web.service packet filter unread")], (shipped, barred))
+
+    def test_what_a_person_left_running(self):
+        """Lo de una sesión no es de un servicio: vale si es un programa de su paquete y no uno que ejecuta lo que le den."""
+        from arx.modules import exeid, provenance
+        with mock.patch.object(provenance, "available", return_value=True), mock.patch.object(rawsock, "packaged", return_value=False), \
+             mock.patch.object(exeid, "another", return_value=False), \
+             mock.patch.object(provenance, "package_of", side_effect=lambda exe: "" if "local" in exe else "pkg"), \
+             mock.patch.object(provenance, "intact", side_effect=lambda exe, pkg: exe != "/usr/bin/mtr"):
+            for exe, want in (("/usr/bin/ping", True), ("/usr/bin/python3.13", False), ("/usr/bin/perl", False), ("/usr/local/bin/ping", False),
+                              ("/usr/bin/mtr", False)):
+                self.assertIs(rawsock._as_shipped({"who": "session:ana", "pid": 9, "exe": exe}), want, exe)
+                self.assertIs(rawsock._as_shipped({"who": "unit:mine.service", "pid": 9, "exe": exe}), want, exe)
+                self.assertIs(rawsock._as_shipped({"who": "image:web", "pid": 9, "exe": exe}), False, exe)      # su ruta es la de dentro
+
+    def test_not_asked_while_nobody_has_it(self):
+        """Mientras no se sabe de quién es no se le puede preguntar: esas miradas no cuentan como que no se dejó leer."""
+        self.look(("unit:web.service", "icmp 1", None))
+        of = rawsock._state["of"].pop(0)
+        rawsock._state["filter"].clear()
+        for _ in range(5):
+            rawsock._read_filters({0: "icmp 1"}, {0: None})
+        self.assertEqual((rawsock._state["filter"][0]["n"], self.said()), (0, []))
+        rawsock._state["of"][0] = of
+        rawsock._read_filters({0: "icmp 1"}, {0: None})
+        self.assertEqual(self.said(), [])                                                                 # la primera de verdad
+        rawsock._read_filters({0: "icmp 1"}, {0: None})
+        self.assertEqual(self.said(), [("low", "unit:web.service packet filter unread")])
+
+    def test_its_descriptors_are_listed_once(self):
+        with mock.patch.object(rawsock, "_sockets_of", return_value={}) as listed:
+            fds = {}
+            for i in (1, 2, 3):
+                rawsock._own_filter(7, i, fds)
+        listed.assert_called_once_with(7)
+
     def test_an_ebpf_filter_is_said(self):
         self.own = {"type": RAW, "ebpf": True}
         self.look(("unit:web.service", "packet", ""))
@@ -273,6 +338,10 @@ class WhoeverDoesItsJob(Case):
     def test_a_container_network(self):
         """Cilium y Docker: sus programas eBPF, ya usados en la semana de aprendizaje; y los de otro contenedor, no."""
         self.there()
+        for name, fn in (("packaged", lambda of: False), ("_gone", lambda of: False)):
+            p = mock.patch.object(rawsock, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
         for who, kind in (("pod:kube-system/cilium", "sk_lookup"), ("unit:docker.service", "socket_filter")):
             rawsock._state["bpf"] = {5: {"type": kind, "wants": [], "of": owned(who), "pin": None, "n": 1, "next": 0}}
             egressbook.part("since")["bpflisten"] = {"at": NOW - DAY}
@@ -282,6 +351,20 @@ class WhoeverDoesItsJob(Case):
             self.assertEqual(self.said([f"{who} bpf {kind}"]), [])
             rawsock._state["bpf"][6] = {**rawsock._state["bpf"][5], "of": owned("image:other")}
             self.assertEqual(self.said([f"{who} bpf {kind}"]), [("med", f"image:other bpf {kind}")])
+
+    def test_a_container_network_that_changes_its_programs(self):
+        """Quien ya llevaba la red de contenedores carga otro programa al actualizarse: es suyo. Si la red no era de aquí, no."""
+        self.there()
+        mine, item = owned("pod:kube-system/cilium", pid=44), "tcx eth0 cil_from_netdev"
+        rawsock._state["bpf"] = {5: {"type": "sk_lookup", "wants": [], "of": mine, "pin": None, "n": 1, "next": 0}}
+        egressbook.part("since")["bpflisten"] = {"at": NOW - 30 * DAY}
+        for of, network, comm, told in ((mine, [item], "cilium-agent", 0), (mine, [], "cilium-agent", 1), (mine, [item], "other", 1),
+                                        (owned("unit:other.service", pid=44), [item], "cilium-agent", 1)):
+            rawsock._state["bpf"][5]["of"] = of
+            with mock.patch.object(rawsock, "packaged", lambda of: False), mock.patch.object(rawsock, "_owner", lambda pid: mine), \
+                    mock.patch.dict(nethooks._now, programs={item: "med"}), mock.patch.dict(nethooks._ids, {item: {9}}, clear=True), \
+                    mock.patch.object(rootcheck, "bpf_held", lambda *a, **k: {9: [44]}), mock.patch.object(rootcheck, "_read", lambda *a: comm + "\n"):
+                self.assertEqual(len(rawsock.findings([], now=NOW, network=network)), told, (of["who"], network, comm))
 
 
 class Programs(Case):
@@ -348,7 +431,25 @@ class Packaged(unittest.TestCase):
             self.assertEqual([rawsock.packaged(owned(w, pid=p)) for w, p in (("unit:a.service", 5), ("unit:b.service", 5), ("image:a", 5), ("uid:root", 5),
                                                                             ("unit:init.scope", 1))], [True, False, False, False, True])
         with mock.patch.object(provenance, "available", lambda: False):
-            self.assertFalse(rawsock.packaged(owned("unit:a.service")))
+            self.assertIsNone(rawsock.packaged(owned("unit:a.service", pid=2 ** 30)))                      # ya no está
+
+    def test_a_system_without_a_package_database(self):
+        root = os.stat_result((0o100755, 1, 1, 1, 0, 0, 1, 0, 0, 0))
+        paths = {"a.service": "/usr/lib/systemd/system/a.service", "mine.service": "/etc/systemd/system/mine.service"}
+        with mock.patch.object(provenance, "available", lambda: False), mock.patch.object(sdbus, "show", lambda unit, keys: {"FragmentPath": paths.get(unit)}), \
+                mock.patch.object(fusefence, "stat_proc_exe", lambda pid: self.st), mock.patch.object(rawsock, "_gone", lambda of: self.gone):
+            self.gone = False
+            for st, who, exe, pid, want in (
+                    (root, "unit:a.service", "/usr/bin/a", 5, True), (root, "unit:mine.service", "/usr/bin/a", 5, False),
+                    (root, "unit:a.service", "/usr/local/bin/a", 5, False), (root, "unit:a.service", "/opt/a", 5, False),
+                    (root, "image:a", "/usr/bin/a", 5, False), (root, "unit:init.scope", "/usr/lib/systemd/systemd", 1, True),
+                    (os.stat_result((0o100777, *root[1:])), "unit:a.service", "/usr/bin/a", 5, False),
+                    (None, "unit:a.service", "/usr/bin/a", 5, False),                                      # lo sirve otro programa
+                    (os.stat_result((*root[:4], 1000, *root[5:])), "unit:a.service", "/usr/bin/a", 5, False)):
+                self.st = st
+                self.assertIs(rawsock.packaged({**owned(who, pid=pid), "exe": exe}), want, (who, exe, st))
+            self.gone, self.st = True, None
+            self.assertIsNone(rawsock.packaged(owned("unit:a.service", pid=5)))                            # se fue mientras se miraba
 
 
 class InAContainer(unittest.TestCase):

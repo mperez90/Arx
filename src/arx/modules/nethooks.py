@@ -246,13 +246,31 @@ def note_rules(listing: dict | None) -> None:
 def _of_its_network(item: str, known) -> bool:
     """¿Es de la red de contenedores que ya estaba, y lo tiene abierto quien la lleva?"""
     from arx.modules import rootcheck
+    return bool(_carriers(item, known, rootcheck.bpf_held))
+
+
+def its_agents(known) -> set[str]:
+    """De quién son los procesos que llevan la red de contenedores que ya estaba."""
+    from arx.modules import rawsock, rootcheck
+    those, held = [i for i in _now.get("programs") or () if i in (known or ())], None
+    pids: set[int] = set()
+    for item in those:
+        if any(item.rsplit(" ", 1)[-1].startswith(m) for m in ORCHESTRATORS):
+            held = rootcheck.bpf_held() if held is None else held
+            pids.update(_carriers(item, known, lambda: held))
+    return {of["who"] for p in pids if (of := rawsock._owner(p)) and not rawsock._by_hand(of["who"])}
+
+
+def _carriers(item: str, known, held) -> list[int]:
+    """Los procesos que tienen abierto ese programa, si todos son de quien lleva esa red; si no, ninguno."""
+    from arx.modules import rootcheck
     name = item.rsplit(" ", 1)[-1]
     mark = next((m for m in ORCHESTRATORS if name.startswith(m)), None)
     if mark is None or not any(str(k).rsplit(" ", 1)[-1].startswith(mark) for k in known):
-        return False
-    held = rootcheck.bpf_held()
-    pids = [p for prog in _ids.get(item, ()) for p in held.get(prog, ())]
-    return bool(pids) and all(rootcheck._read(f"{rootcheck.PROC}/{p}/comm", 64).strip() in ORCHESTRATORS[mark] for p in pids)
+        return []
+    its = held()
+    pids = [p for prog in _ids.get(item, ()) for p in its.get(prog, ())]
+    return pids if all(rootcheck._read(f"{rootcheck.PROC}/{p}/comm", 64).strip() in ORCHESTRATORS[mark] for p in pids) else []
 
 
 def _finding(sev: str, items: list[str]) -> dict:

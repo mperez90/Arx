@@ -18,7 +18,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from arx.modules import attack, baseline, localnet, natmap, nftnl, outscan, witness, witness_cli  # noqa: E402
+from arx.modules import attack, baseline, doctor, localnet, logchain, natmap, nftnl, outscan, witness, witness_cli  # noqa: E402
 from arx.modules import witness_server as ws  # noqa: E402
 import test_0107_outscan as fromoutside  # noqa: E402
 
@@ -56,6 +56,8 @@ class Text(unittest.TestCase):
                 ([[2222, 40001], [80, 40002]], {40001: {22}}, [[2222, 22]]),                  # el 80 es del router, o de otro equipo
                 ([[2222, 40001]], {40001: {22, 8080}}, []),                                    # podría ser cualquiera de los dos
                 ([[2222, 40001]], {61000: {22, 9}}, [[0, 22]]),                                # el NAT cambia también de dónde sale
+                ([[7547, 40000]], {40000: {9999}}, []),                                        # abierto en el router, y aquí llamaron a uno cerrado
+                ([[7547, 40000], [443, 40000]], {40000: {443}}, [[443, 443]]),               # la misma salida dos veces: el otro, sin explicar
                 ([], {61000: {22}}, []), ([[2222, 40001]], {}, [])):
             self.assertEqual(natmap.pairs(ports, arrived, {22, 443}), want, (ports, arrived))
 
@@ -72,6 +74,7 @@ class Behind(fromoutside.FromOutside):
         self.addCleanup(natmap.reset)
         for obj, name, fn in ((nftnl, "set_elements", lambda name: self.sets), (natmap, "_listener", lambda port: "sshd"),
                               (natmap, "clean", lambda raw, now, real=natmap.clean: real(raw, self.clock.t)),        # los dos, con el mismo reloj
+                              (nftnl, "has_set", lambda name: self.sets is not None),
                               (baseline, "update_items", lambda key, add: self.added.append((key, add)))):
             p = mock.patch.object(obj, name, fn)
             p.start()
@@ -170,6 +173,47 @@ class Behind(fromoutside.FromOutside):
         self.assertEqual((len(self.loads), "delete chain inet arx natmap" in self.loads[-1], natmap._state["have"]), (2, True, frozenset()))
         self.minute()
         self.assertEqual(len(self.loads), 2)
+
+    def test_the_beat_of_a_command_does_not_touch_it(self):
+        """El testigo solo le cuenta lo que ve al servicio: al latido de una orden no se lo dice, y eso no es que ya no mire."""
+        self.allowed()
+        before = self.target()["nat"]
+        self.clock.t += 120
+        with mock.patch.object(witness, "_SOURCE", ["cli"]):
+            witness.beat_once()
+        self.assertEqual(self.target()["nat"], before)
+        self.assertTrue(before["on"])
+
+    def test_the_counts_are_read_once_per_look(self):
+        self.allowed()
+        self.look()
+        with mock.patch.object(natmap, "_arrived", side_effect=AssertionError):
+            self.clock.t += 60
+            self.minute()
+        self.sets = None                                                                      # alguien rehízo la tabla: se vuelve a poner
+        n = len(self.loads)
+        self.minute()
+        self.assertEqual((len(self.loads), self.sets), (n + 1, []))
+
+    def test_a_look_that_ends_while_it_learns(self):
+        self.allowed()
+        self.look()
+        url = self.target()["url"] if "url" in self.target() else next(iter(witness._load()["targets"]))
+        self.assertIs(witness._update_target(url, natmap=lambda was: {**was, "n": 1})["natmap"]["learned"], True)
+        self.assertEqual(self.target()["natmap"]["n"], 1)
+
+    def test_the_doctor_offers_it(self):
+        aid = self.pair()
+        self.beat()
+
+        def said():
+            with mock.patch.object(logchain, "head", lambda: None):
+                return doctor.check_witness({"now": types.SimpleNamespace(timestamp=lambda: self.target()["last_ok"] + 1)})["detail"]
+        self.assertIn("arx witness nat-ok", said())
+        ws.set_nat_ok(aid, base=self.w.base)
+        self.beat()
+        self.assertTrue(self.target()["nat"]["on"])
+        self.assertNotIn("nat-ok", said())
 
     def test_no_address_is_kept(self):
         self.allowed()

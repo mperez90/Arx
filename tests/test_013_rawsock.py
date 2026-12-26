@@ -134,7 +134,7 @@ class Scan(Case):
         with mock.patch.object(rawsock, "table", table), mock.patch.object(rawsock, "_read_filters") as read:
             self.turn()
         self.assertEqual((rawsock._state["now"], rawsock._state["pings"], set(rawsock._state["of"])), ({5: "icmp 1", 6: "icmp 58"}, {5: "icmp 1"}, {5, 6}))
-        read.assert_called_once_with({5: "icmp 1", 6: "icmp 58"}, {5: None, 6: 90})
+        read.assert_called_once_with({5: "icmp 1", 6: "icmp 58"}, {5: None, 6: 90}, 0.0)
         self.assertEqual(rawsock.findings([], now=NOW), [])
 
     def test_who_opened_it_left_and_its_child_has_it(self):

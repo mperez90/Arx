@@ -143,10 +143,11 @@ def _next_hseq(source: str | None = None) -> int:
 
 
 def _update_target(url: str, **values) -> dict:
+    """Lo que se sabe de ese testigo. Un valor que es una función recibe el que hay guardado y da el nuevo."""
     with config.locked("witness"):
         st = _load()
         t = dict((st.get("targets") or {}).get(url) or {})
-        t.update(values)
+        t.update({k: v(t.get(k)) if callable(v) else v for k, v in values.items()})
         st.setdefault("targets", {})[url] = t
         config.write_json(_state_path(), st, soft=True)
     return t
@@ -542,8 +543,9 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
                 values["wrekey"] = ack["rekey_ep"]
             if resp.get("_peer"):
                 values["peer"] = resp["_peer"]   # su escaneo desde fuera (rc10) no es un escaneo hostil
-            from arx.modules import natmap
-            values["nat"] = natmap.clean(resp.get("outscan"), now)   # 0.1.3: qué ve desde fuera cuando hay un NAT en medio
+            if _SOURCE[0] == "service":   # 0.1.3: qué ve desde fuera cuando hay un NAT en medio; a un latido de la CLI no se lo dice
+                from arx.modules import natmap
+                values["nat"] = natmap.clean(resp.get("outscan"), now)
             if lines:
                 values.update(offset=new_off, seq=last_seq, id=head.get("id"), ino=cur.get("ino"),
                               tail=_tail_hash(lines[-1].encode("utf-8", "surrogateescape")), gap_ok=False)

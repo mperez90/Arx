@@ -18,6 +18,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+import re
 import socket
 import struct
 import threading
@@ -42,8 +43,10 @@ DUMP_MAX = 1 << 24            # lo más que se lee de un volcado de sock_diag
 LISTENS = frozenset(("socket_filter", "sk_lookup", "sk_skb"))
 FILTER_LOOKS = 2              # abrir el socket y ponerle el filtro son dos pasos: se mira al verlo y otra vez al minuto
 BPF_LOOKS = 3
+REREAD_S = 900                 # cada cuánto se relee lo ya mirado: a un socket abierto se le puede cambiar el filtro
 ANY = -1                      # el número con que un programa marca sus pings puede ser cualquiera
 SHOWN = 4
+SYSTEM = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/nix/store/")
 ETH = 14
 WAYS = 16                     # caminos distintos que se siguen por instrucción de un filtro
 VLANS = (0x8100, 0x88A8, 0x9100)
@@ -60,15 +63,31 @@ COMMON = frozenset((
     0x0301, 0x0302, 0x0303, 0x0304, 0x1603, 0x1601, 0x160301, 0x160303, 0x63825363, 0x2112A442, 0x5453F09F, 0x92AC,
     *(int.from_bytes(w, "big") for w in (b"GET ", b"POST", b"HTTP", b"HEAD", b"PUT ", b"DELE", b"OPTI", b"CONN", b"PATC", b"SSH-", b"SIP/", b"INVI",
                                          b"REGI", b"NOTI", b"M-SE", b"PRI ", b"HT", b"GE", b"PO", b"SS"))))
+LOCAL_ETH = (0x88B5, 0x88B6)  # los tipos reservados para que cada uno haga pruebas con el suyo; los asignados van casi todos de 0x8000 a 0x9FFF
+VXLAN = frozenset((4789, 4790, 8472))
+ECHO = frozenset((0, 8, 128, 129))
+DHCP = bytes.fromhex("638253633501")          # dónde acaba lo fijo de DHCP (byte 236) y empieza la opción con el tipo de mensaje
+# lo que dice cada protocolo en un sitio fijo de su carga, si el filtro mira también su puerto: (puertos, byte, qué puede haber desde ahí)
+FIELDS = tuple((frozenset(ports), at, re.compile(what, re.S)) for ports, at, what in (
+    (VXLAN, 0, rb"\x08\0(\0\0)?"), (VXLAN | {6081}, 4, rb"...\0"), ((6081,), 0, rb"[\0-\x3f][\0\x40\x80](\x65\x58|\x08\0|\x86\xdd)"), ((6081,), 2, rb"\x65\x58"),
+    ((27017, 27018, 27019), 12, rb"\0\0\x07[\xd1-\xdd]|[\xd1-\xdd]\x07\0\0"),
+    ((6379, 16379, 26379), 0, rb"[*$]\d{1,3}(\r\n?.?)?|\+(OK|PO)(\r\n|NG)?|-ERR"),
+    ((5432, 6432), 4, rb"\0\x03\0[\0-\x02]|\x04\xd2\x16[\x2e-\x30]"),
+    ((139, 445), 4, rb"[\xfe\xff]SMB|[\xfe\xff]S"), ((102, 3389), 0, rb"\x03\0(\0.)?"), ((51820,), 0, rb"[\x01-\x04]\0\0\0"), ((5672,), 0, rb"AMQP|AM"),
+    ((25, 465, 587, 2525), 0, rb"EHLO|HELO|MAIL|RCPT|DATA|QUIT|RSET|STAR|AUTH|[245]\d\d[ -]|EH|HE"),
+    ((21, 110, 119, 143), 0, rb"USER|PASS|RETR|STOR|LIST|QUIT|PASV|EPSV|PORT|DELE|STAT|[1-5]\d\d[ -]|\+OK |-ERR|\* OK"),
+    ((11211,), 0, rb"[gs]et |gets|add |incr|decr|stat|dele|VALU|STOR|END\r"),
+    ((5060, 5061), 0, rb"ACK |BYE |CANC|SUBS|MESS|UPDA|PUBL|REFE|PRAC|INFO"),
+    ((443, 3391, 4433, 5684), 1, rb"\xfe[\xfd\xff]"), ((53, 5353, 5355), 2, rb"[\x01\x80-\x87][\0-\x3f\x80-\xbf]")))
 _lock = threading.Lock()
 # lo que hay; {inodo: de quién es}; {inodo: (veces, cuándo toca otra)}; {servicio sin comprobar: desde cuándo}; {inodo: qué busca su
 # filtro}; {id: el programa eBPF y de quién es}
-_state: dict = {"now": None, "of": {}, "lost": {}, "doubt": {}, "filter": {}, "bpf": {}, "unsure": {}, "pings": {}}
+_state: dict = {"now": None, "of": {}, "lost": {}, "doubt": {}, "filter": {}, "bpf": {}, "unsure": {}, "pings": {}, "reread": None}
 
 
 def reset() -> None:
     with _lock:
-        _state.update(now=None, of={}, lost={}, doubt={}, filter={}, bpf={}, unsure={}, pings={})
+        _state.update(now=None, of={}, lost={}, doubt={}, filter={}, bpf={}, unsure={}, pings={}, reread=None)
 
 
 # ── lo que da el núcleo ──────────────────────────────────────────────────────
@@ -155,34 +174,51 @@ def _link(index: int) -> int:
         return ETH
 
 
-def _borrowed(pid: int, inode: int, proc: str = "/proc") -> int | None:
-    """Una copia del descriptor con el que ese proceso tiene el socket; None si no se pudo."""
+def _sockets_of(pid: int, proc: str = "/proc") -> dict[int, int]:
+    """{inodo: descriptor} de los sockets que tiene abiertos ese proceso."""
+    out: dict[int, int] = {}
+    try:
+        names = os.listdir(f"{proc}/{pid}/fd")
+    except OSError:
+        return out
+    for fd in names:
+        try:
+            to = os.readlink(f"{proc}/{pid}/fd/{fd}")
+            if to.startswith("socket:["):
+                out[int(to[8:-1])] = int(fd)
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _borrowed(pid: int, inode: int, fds: dict | None = None) -> int | None:
+    """Una copia del descriptor con el que ese proceso tiene el socket; None si no se pudo. `fds`: {proceso: sus sockets}, lo ya leído en
+    esta pasada; la copia se comprueba siempre."""
     from arx.modules import peerid
+    fds = {} if fds is None else fds
+    if pid not in fds:
+        fds[pid] = _sockets_of(pid)
+    if inode not in fds[pid]:
+        return None
     try:
         pidfd = os.pidfd_open(pid)
     except (OSError, AttributeError):
         return None
     try:
-        for fd in os.listdir(f"{proc}/{pid}/fd"):
-            try:
-                if os.readlink(f"{proc}/{pid}/fd/{fd}") != f"socket:[{inode}]":
-                    continue
-                mine = peerid._getfd(pidfd, int(fd))
-            except (OSError, ValueError):
-                continue
-            if peerid._readlink_fd("self", mine) == f"socket:[{inode}]":
-                return mine
-            os.close(mine)
-    except (OSError, AttributeError):
+        mine = peerid._getfd(pidfd, fds[pid][inode])
+        if peerid._readlink_fd("self", mine) == f"socket:[{inode}]":
+            return mine
+        os.close(mine)
+    except (OSError, ValueError, AttributeError):
         pass
     finally:
         os.close(pidfd)
     return None
 
 
-def _own_filter(pid: int, inode: int) -> dict | None:
+def _own_filter(pid: int, inode: int, fds: dict | None = None) -> dict | None:
     """Lo mismo que `packet_filters`, preguntado al propio socket: vale también para uno crudo, y dice si el filtro es eBPF."""
-    fd = _borrowed(pid, inode)
+    fd = _borrowed(pid, inode, fds)
     if fd is None:
         return None
     try:
@@ -201,7 +237,8 @@ def _own_filter(pid: int, inode: int) -> dict | None:
 
 
 def _where(rel: int, size: int, eth, proto, upper: bool = False) -> tuple[str, int]:
-    """Qué hay en ese sitio del paquete: («link», «eth», «ver», «proto», «head», «id» o «load», y el byte de la carga). `eth`: el tipo que
+    """Qué hay en ese sitio del paquete: («link», «eth», «ver», «proto», «head», «port», «type» (de ICMP), «doff» (lo que mide la cabecera
+    TCP), «id» o «load», y el byte de la carga). `eth`: el tipo que
     el filtro ya comprobó, -1 si lo miró y no es ninguno de los que probó, None si no lo ha mirado."""
     if not upper:
         if rel < 0:
@@ -223,10 +260,14 @@ def _where(rel: int, size: int, eth, proto, upper: bool = False) -> tuple[str, i
         rel -= 40 if eth == 0x86DD else 20
         if rel < 0:
             return "head", 0
+    if proto in (1, 58):
+        return ("load", rel - 8) if rel >= 8 else ("id" if rel >= 4 else "type" if rel == 0 and size < 4 else "head", rel)
+    if rel in (0, 2) and size == 2:
+        return "port", 0
+    if proto in (6, None) and rel == 12 and size == 1:
+        return "doff", 0
     if proto == 6:
         return ("load", rel - 20) if rel >= 20 else ("head" if rel < 4 or rel in (12, 13) or size == 1 else "id", 0)
-    if proto in (1, 58):
-        return ("load", rel - 8) if rel >= 8 else ("id" if rel >= 4 else "head", rel)
     if proto is None and rel in (12, 13):                        # si es TCP, las marcas
         return "head", 0
     return ("load", rel - 8) if rel >= 8 else ("head", 0)
@@ -260,6 +301,16 @@ def _index(v):
     if v is not None and v[0] == "at" and v[1] == "ver" and v[4][:2] == ((0x50, 0xF), (0x60, 2)) and all(op == 0 for op, _by in v[4][2:]):
         return "ihl", sum(by for _op, by in v[4][2:])
     return v
+
+
+def _past_tcp(v) -> int | None:
+    """Lo que ese registro añade a lo que miden la cabecera IP y la de TCP; None si no es eso."""
+    if v is None or v[:2] != ("at", "doff"):
+        return None
+    n = next((i for i, (op, _by) in enumerate(v[4]) if op == 0), len(v[4]))
+    if v[4][:n] not in (((0x50, 0xF0), (0x70, 2)), ((0x70, 2),), ((0x70, 2), (0x50, 0x3C))) or any(op for op, _by in v[4][n:]):
+        return None
+    return sum(by for _op, by in v[4][n:])
 
 
 def looks_for(flt: list, link: int = ETH, eth: int | None = None, proto: int | None = None, upper: bool = False, own: int | None = None) -> list[int]:
@@ -327,9 +378,10 @@ def looks_for(flt: list, link: int = ETH, eth: int | None = None, proto: int | N
                 elif x is not None and x[0] == "k":
                     what, off = _where(rel + x[1], size, eth, proto, upper)
                 elif inner is None:                                                              # detrás de una cabecera de tamaño variable
-                    what, off = "var", rel
+                    far = _past_tcp(x)                                                           # la de TCP: se sabe en qué byte de la carga cae
+                    what, off = "var", -1 - k if far is None else rel + far
                 else:                                                                            # el paquete que va dentro de otro
-                    what, off = ("head", 0) if size == 2 and k < 4 else _where(k, size, inner, None)
+                    what, off = ("port", 0) if size == 2 and k < 4 else _where(k, size, inner, None)
                 v = ("at", what, off, size, ())
             return (v, x, mem) if cls == 0 else (a, _index(v), mem)
         if cls in (2, 3):
@@ -343,6 +395,8 @@ def looks_for(flt: list, link: int = ETH, eth: int | None = None, proto: int | N
             a = (*a[:4], (*a[4], (op, by[1])))
         elif a is not None and a[0] == "k" and by is not None and by[0] == "at" and op in (0, 0xA0):
             a = (*by[:4], (*by[4], (op, a[1])))
+        elif op == 0 and a is not None and by is not None and a[:2] == ("at", "doff") and by[0] == "ihl":
+            a = (*a[:4], (*a[4], (0, by[1])))
         elif a is not None and by is not None and a[0] == by[0] == "k":
             a = ("k", _alu(op, a[1], by[1]))
         else:
@@ -396,15 +450,34 @@ def odd_values(values) -> list[int]:
     return sorted(k for k in values if 0xFFFF < k < 0xFFFFF000 and not {k, int.from_bytes(k.to_bytes(4, "little"), "big")} & skip)
 
 
+def _of_a_field(off: int, size: int, k: int, ports: set[int]) -> bool:
+    """¿Es ese valor, en ese byte de la carga, uno de los que pone ahí un protocolo conocido? El de DHCP vale sin su puerto: dice cuál es."""
+    try:
+        raw = k.to_bytes(size, "big")
+    except OverflowError:
+        return False
+    if off >= 236 and size > 1 and off + size <= 243:
+        fixed, kind = raw[:242 - off], raw[242 - off:]
+        if fixed == DHCP[off - 236:off - 236 + size] and all(1 <= t <= 18 for t in kind):
+            return True
+    if off >= 240 and ports & {67, 68} and re.fullmatch(rb"\x35\x01([\x01-\x12].?)?", raw, re.S):    # detrás de otras opciones
+        return True
+    return any(at == off and ports & its and what.fullmatch(raw) for its, at, what in FIELDS)
+
+
 def _odd(found: list, own: int | None) -> list[int]:
-    if any(what == "load" and k == 0x63825363 for what, _off, _size, k in found):                # DHCP: el número de su petición y su dirección
-        found = [f for f in found if not (f[0] == "load" and 4 <= f[1] < 44)]
+    ports = {k for what, _off, _size, k in found if what == "port"}
+    loads = {(off, size, k) for what, off, size, k in found if what == "load"}
+    if (0, 4, 0x08000000) in loads:                                                              # la marca de VXLAN, en el puerto que sea
+        ports |= VXLAN
+    dhcp = any(236 <= off < 240 and _of_a_field(off, size, k, ports) for off, size, k in loads)        # el número de su petición y su dirección
+    echo = any(what == "type" and (k if size == 1 else k >> 8) in ECHO for what, _off, size, k in found)
     out, loose = set(), {}
     for what, off, size, k in found:
-        if own == ANY and what == "id" and (off, size) == (4, 2):
+        if what == "id" and (off, size) == (4, 2) and (own == ANY or echo) or what == "load" and (dhcp and 4 <= off < 44 or _of_a_field(off, size, k, ports)):
             continue
         if what == "eth":
-            if 0x600 <= k <= 0xFFFF and k not in ETHERTYPES:
+            if 0x600 <= k <= 0xFFFF and k not in ETHERTYPES and (k in LOCAL_ETH or not 0x8000 <= k < 0xA000):
                 out.add(k)
         elif what in ("load", "id") and k not in COMMON and k not in ETHERTYPES:
             if size == 1:
@@ -509,28 +582,45 @@ def scan(now: float | None = None) -> None:
             if _by_hand(of["who"]):
                 of["alone"] = (of["alone"] if of["alone"] is not None else at) if _alone(of["pid"], of["path"]) else None
         _state.update(now=here, at=at, pings=pings)
-    _read_filters(here, where)
+    _read_filters(here, where, at)
     _scan_bpf(at)
 
 
-def _read_filters(here: dict[int, str], where: dict[int, int | None]) -> None:
-    """Qué busca el filtro de cada socket que no estaba. El volcado del núcleo, solo de los espacios de red con alguno por mirar."""
+def _read_filters(here: dict[int, str], where: dict[int, int | None], at: float = 0.0) -> None:
+    """Qué busca el filtro de cada socket que no estaba y, cada REREAD_S, el de todos. El volcado del núcleo, solo de los espacios de red con
+    alguno por mirar. `n`: las veces seguidas que se pudo leer, o que no; sin saber de quién es no se le puede preguntar, y no cuenta."""
     from arx.modules import flowwatch
     done, known = _state["filter"], _state["of"]
     for i in [i for i in done if i not in here]:
         done.pop(i)
-    due = [i for i in here if i not in done or done[i]["n"] < (LOOKS if done[i]["unread"] else FILTER_LOOKS)]
+    was = _state["reread"]
+    if slow := was is None or at - was >= REREAD_S:
+        _state["reread"] = at
+    due = [i for i in here if slow or i not in done or done[i]["n"] < (LOOKS if done[i]["unread"] else FILTER_LOOKS) and (i in known or not done[i]["blind"])]
+    due = sorted(due, key=lambda i: done[i]["at"] if i in done else -1.0)[:KNOWN_MAX]       # los nuevos, y luego los que hace más que no se leen
     dumps: dict[int | None, dict] = {}
     for pid in {where[i] for i in due if here[i] == "packet"}:
         try:
             dumps[pid] = (packet_filters() if pid is None else flowwatch.in_netns(pid, packet_filters)) or {}
         except (OSError, struct.error, AttributeError):
             dumps[pid] = {}
-    for i in due[:KNOWN_MAX]:
+    fds: dict[int, dict] = {}
+    for i in due:
         e, own = dumps.get(where[i], {}).get(i) if here[i] == "packet" else None, None
         if (e is None or not e["filter"]) and i in known:                 # no se vio ninguno: se le pregunta al socket, que sabe si es eBPF
-            own = _own_filter(known[i]["pid"], i)
-        done[i] = {"n": done[i]["n"] + 1 if i in done else 1, **_verdict(here[i], e, own, known[i]["pid"] if i in known else 0)}
+            own = _own_filter(known[i]["pid"], i, fds)
+        got, blind = _verdict(here[i], e, own, known[i]["pid"] if i in known else 0), i not in known and not (e and e["filter"])
+        n = done[i]["n"] if i in done and done[i]["unread"] == got["unread"] else 0
+        done[i] = {"n": n if blind else n + 1, "at": at, "blind": blind, **got}
+
+
+def _barred() -> bool:
+    """¿Este núcleo no deja a nadie preguntarle a un socket ajeno, tampoco a root? Entonces no poder leerlo no dice nada de su programa."""
+    try:
+        with open("/proc/sys/kernel/yama/ptrace_scope", encoding="ascii", newline="\n") as f:
+            return f.read(8).strip() == "3"
+    except (OSError, ValueError):
+        return False
 
 
 def _verdict(kind: str, e: dict | None, own: dict | None, pid: int) -> dict:
@@ -598,8 +688,8 @@ def _its_job(ofs: list[dict]) -> tuple[bool | None, dict]:
     return next((g for want in (False, None) for g in got if g[0] is want), (True, ofs[0]))
 
 
-def findings(known, learning: bool = False, now: float | None = None) -> list[dict]:
-    """Quién tiene un socket de estos y no lo tenía."""
+def findings(known, learning: bool = False, now: float | None = None, network=()) -> list[dict]:
+    """Quién tiene un socket de estos y no lo tenía. `network`: los programas de red que ya son de este servidor (`nethooks`)."""
     from arx.modules import baseline, egressbook
     with _lock:
         if _state["now"] is None:
@@ -618,7 +708,7 @@ def findings(known, learning: bool = False, now: float | None = None) -> list[di
         if flt:
             e["odd"].update(dict.fromkeys(flt["odd"], of))
             e["ebpf"] |= flt["ebpf"]
-            e["unread"] |= flt["unread"] and flt["n"] >= FILTER_LOOKS
+            e["unread"] |= flt["unread"] and flt["n"] >= FILTER_LOOKS and not (_barred() and _as_shipped(of) is not False)
     mine, learn, out = set(known or ()), [], []
     settling = egressbook.settling("rawsock", time.time() if now is None else now)
     doubt, _state["doubt"] = _state["doubt"], {}
@@ -639,8 +729,8 @@ def findings(known, learning: bool = False, now: float | None = None) -> list[di
         # lo que alguien dejó corriendo y se fue no es lo de siempre de este servidor, por mucho que Arx acabe de llegar
         usual = learning or known is None or settling and not _by_hand(of["who"])
         if usual:
-            learn += fresh if job is False else []
-            fresh = []
+            learn += fresh + unread if job is False else []
+            fresh = unread = []
         kinds = sorted(e["kinds"])
         if job is None:                                                   # se sabrá en la próxima; si no, también se dice
             if not usual and at - _state["doubt"][name] >= DOUBT_S and (item := printable(f"{name} unchecked")) not in mine:
@@ -656,7 +746,7 @@ def findings(known, learning: bool = False, now: float | None = None) -> list[di
     if lost and not learning and (fresh := [i for k in lost if (i := f"{NOBODY} {k}") not in mine]):
         out.append(_told(fresh, tr("there is an open socket that writes its own packets ({kinds}) and no process shows it as its own",
                                    kinds=", ".join(lost)), {"sockets": lost}))
-    told, usual = _bpf_findings(mine, learning or known is None, time.time() if now is None else now, at)
+    told, usual = _bpf_findings(mine, learning or known is None, time.time() if now is None else now, at, network)
     out, learn = out + told, learn + usual
     if known is None:
         baseline.adopt_items(SET, learn)             # aunque no haya nada: desde ahora lo que aparezca es nuevo
@@ -698,7 +788,7 @@ def packaged(of: dict) -> bool | None:
     """¿Es ese proceso el programa del paquete de su servicio, o el primero del sistema, sin tocar? None si no se puede saber ahora."""
     from arx.modules import exeid, netroles, provenance
     if not provenance.available():
-        return False
+        return _of_the_system(of)
     if of["pid"] == 1:
         try:
             pkg = None if exeid.another(1, of["exe"]) else provenance.package_of(of["exe"])
@@ -708,9 +798,41 @@ def packaged(of: dict) -> bool | None:
     return netroles.verified(of["who"][5:], of["pid"]) if of["who"].startswith("unit:") else False
 
 
-def _bpf_findings(mine: set, learning: bool, now: float, at: float) -> tuple[list[dict], list[str]]:
+def _as_shipped(of: dict) -> bool | None:
+    """Lo mismo, y además lo que lanzó una persona o su servicio: ¿es un programa de un paquete, sin tocar, que no ejecuta el de otro?"""
+    from arx.modules import exeid, provenance, users
+    if (ours := packaged(of)) is not False or not provenance.available() or of["who"].startswith(("image:", "pod:", "container:")):
+        return ours
+    if os.path.basename(of["exe"]).rstrip("0123456789.") in users.INTERPRETERS:
+        return False
+    try:
+        pkg = None if exeid.another(of["pid"], of["exe"]) else provenance.package_of(of["exe"])
+        return bool(pkg) and provenance.intact(of["exe"], pkg) is not False
+    except provenance.NoAnswer:
+        return None
+
+
+def _of_the_system(of: dict) -> bool | None:
+    """Donde no hay una base de paquetes: ¿es un servicio de los que trae el sistema, con un programa suyo que solo puede cambiar root?"""
+    from arx import sdbus
+    from arx.modules import fusefence
+    if not of["exe"].startswith(SYSTEM) or of["exe"].startswith("/usr/local/"):
+        return None if _gone(of) else False
+    if (st := fusefence.stat_proc_exe(of["pid"])) is None:                # ya no está, o su fichero lo sirve otro programa
+        return None if _gone(of) else False
+    if st.st_uid or st.st_mode & 0o022:
+        return False
+    if of["pid"] == 1:
+        return True
+    if not of["who"].startswith("unit:"):
+        return False
+    got = sdbus.show(of["who"][5:], ("FragmentPath",))
+    return None if got is None else str(got.get("FragmentPath") or "").startswith(("/usr/lib/systemd/system/", "/lib/systemd/system/"))
+
+
+def _bpf_findings(mine: set, learning: bool, now: float, at: float, network=()) -> tuple[list[dict], list[str]]:
     """Los programas eBPF que escuchan y no estaban: (lo que se dice, lo que se aprende)."""
-    from arx.modules import egressbook
+    from arx.modules import egressbook, nethooks
     settling = egressbook.settling("bpflisten", now)
     by: dict[str, dict] = {}
     for prog in list(_state["bpf"].values()):
@@ -728,13 +850,16 @@ def _bpf_findings(mine: set, learning: bool, now: float, at: float) -> tuple[lis
         e = by.setdefault(name, {"types": set(), "of": of, "pin": prog["pin"], "wants": set()})
         e["types"].add(prog["type"])
         e["wants"].update(prog["wants"])
-    out, learn = [], []
+    out, learn, agents = [], [], None
     for name, e in sorted(by.items()):
         fresh = sorted(i for t in e["types"] if (i := printable(f"{name} bpf {t}")) not in mine)
         of, types = e["of"], ", ".join(sorted(e["types"]))
         if not fresh or of is not None and (packaged(of) or not learning and packaged(of) is None and not _overdue(name, at)):
             continue
-        if learning or settling and not (of and _by_hand(of["who"])):
+        hand = of is not None and _by_hand(of["who"])
+        if of is not None and not hand and agents is None:
+            agents = nethooks.its_agents(network)
+        if learning or settling and not hand or of is not None and of["who"] in (agents or ()):       # o es de quien lleva la red de contenedores
             learn += fresh
             continue
         if of is not None:

@@ -89,39 +89,42 @@ def _arrived() -> dict[int, set[int]] | None:
 
 def pairs(ports, arrived: dict[int, set[int]], listening) -> list[list[int]]:
     """[[puerto público, puerto de aquí]]. Un NAT que cambia también el puerto de origen no deja casar ninguno: entonces el público es 0, y
-    los de aquí, los que escuchan de aquellos a los que llegó algo."""
-    out, matched = [], False
+    los de aquí, los que escuchan de aquellos a los que llegó algo. El testigo puede salir dos veces del mismo puerto: lo que se abrió en el
+    propio router no casa con otra llamada que llegó aquí a un puerto cerrado, ni con la de otro puerto público ya explicada."""
+    out, matched, listening = [], False, set(listening)
     for public, source in ports:
         here = arrived.get(source) or set()
         matched = matched or bool(here)
-        if public in here or len(here) == 1:
-            out.append([public, public if public in here else next(iter(here))])
+        if public in here:
+            out.append([public, public])
+            continue
+        rest = here - {p for p, s in ports if s == source}
+        if len(rest) == 1 and rest <= listening:
+            out.append([public, *rest])
     if ports and not matched:
-        out = [[0, p] for p in sorted({p for s in arrived.values() for p in s} & set(listening))[:PORTS_MAX]]
+        out = [[0, p] for p in sorted({p for s in arrived.values() for p in s} & listening)[:PORTS_MAX]]
     return sorted(out)
 
 
 def scan(run, now: float | None = None) -> None:
     """Cada minuto: la regla, si algún testigo mira a través de un NAT, y lo que vio cada mirada que acaba. `run` carga un texto de nft."""
-    from arx.modules import outscan, witness
+    from arx.modules import nftnl, outscan, witness
     now = time.time() if now is None else now
     watchers = _watchers()
     want = frozenset(_addr(t["peer"]) for t in watchers)
-    arrived = _arrived() if _state["have"] else None
-    if want != _state["have"] or want and arrived is None:
+    if want != _state["have"] or want and nftnl.has_set(SEEN) is False:      # la tabla se rehízo
         with _lock:
             ok = run(rules_text(want))
             _state.update(have=want if ok or not want else None, since=now if ok and want else None)
-        arrived = None
-    if arrived is None:
         return
-    for t in watchers:
-        nat, was = t["nat"], t.get("natmap") or {}
-        if nat.get("look") is None or nat["look"] == was.get("look") or not _state["since"] <= nat["start"] <= now or \
-                now - nat["start"] >= KEEP_S:
-            continue
-        got = pairs(nat["ports"], arrived, (outscan.declared() or {}).get("tcp") or ())
-        witness._update_target(t["url"], natmap={"look": nat["look"], "at": nat["start"], "pairs": got, "learned": was.get("learned") is True})
+    since = _state["since"]
+    fresh = [t for t in watchers if (nat := t["nat"]).get("look") is not None and nat["look"] != (t.get("natmap") or {}).get("look") and
+             since is not None and since <= nat["start"] <= now < nat["start"] + KEEP_S]
+    if not fresh or (arrived := _arrived()) is None or (here := outscan.declared()) is None:
+        return
+    for t in fresh:
+        its = {"look": t["nat"]["look"], "at": t["nat"]["start"], "pairs": pairs(t["nat"]["ports"], arrived, here.get("tcp") or ())}
+        witness._update_target(t["url"], natmap=lambda was, its=its: {**its, "learned": (was or {}).get("learned") is True})
 
 
 # ── lo que se dice ───────────────────────────────────────────────────────────
@@ -147,7 +150,8 @@ def findings(known, learning: bool = False) -> list[dict]:
         if m and (learning or not m.get("learned")):
             baseline.update_items(localnet.SET, add=sorted(new))
             if not learning:
-                witness._update_target(t["url"], natmap={**m, "learned": True})
+                # si mientras tanto acabó otra mirada, lo suyo aún no se ha aprendido
+                witness._update_target(t["url"], natmap=lambda now, m=m: {**now, "learned": True} if now and now.get("look") == m.get("look") else now)
             continue
         for item, (pub, port) in sorted(new.items()):
             who = _listener(port)

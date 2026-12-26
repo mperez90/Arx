@@ -12422,6 +12422,18 @@ ES = {
         "{who} lleva un día escuchando en el puerto UDP {port}: le han llegado {n} paquetes y no ha contestado a ninguno, abierto por {program}",
     "{who} has had a socket open for a day that gets every ping this server receives, and has never sent one, opened by {program}":
         "{who} lleva un día con un socket abierto que recibe todos los ping de este servidor, y nunca ha mandado ninguno, abierto por {program}",
+    "{who} has had a socket open for a day that gets every ping its container receives ({n}), and has never sent one, opened by {program}":
+        "{who} lleva un día con un socket abierto que recibe todos los ping de su contenedor ({n}), y nunca ha mandado ninguno, abierto por {program}",
+    "port {port} is the usual one for {use}, and that works without answering. If you put it there, arx accept; if you do not know what it is, look "
+    "at the program":
+        "el puerto {port} es el habitual para {use}, y eso funciona sin contestar. Si lo pusiste tú, arx accept; si no sabes qué es, mira el programa",
+    "receiving system logs": "recibir registros del sistema",
+    "receiving traffic statistics": "recibir estadísticas de tráfico",
+    "receiving metrics": "recibir métricas",
+    "receiving application logs": "recibir registros de aplicaciones",
+    "receiving notices from network devices": "recibir avisos de equipos de red",
+    "handing out boot files, which are answered from another port": "repartir ficheros de arranque, que se contestan desde otro puerto",
+    "a VPN, which does not answer whoever has no key": "una VPN, que no contesta a quien no tiene la clave",
     "a service answers whoever calls it. One that only listens can be waiting for an order, or be a collector of logs or metrics, which works "
     "like this: if it is yours, arx accept":
         "un servicio contesta a quien lo llama. Uno que solo escucha puede estar esperando una orden, o ser un recolector de registros o "
