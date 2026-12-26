@@ -338,9 +338,11 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
            "map_id": 9, "tgid": 10, "i_generation": 11, "p_type": 12, "p_len": 13, "p_aux": 14, "p_insns": 15, "a_id": 16,
            "a_dst": 17,
            # pinroot
-           "s_magic": 18, "d_name": 19, "qstr_name": 20, "p_dentry": 21, "d_parent": 22, "pid": 23}
+           "s_magic": 18, "d_name": 19, "qstr_name": 20, "p_dentry": 21, "d_parent": 22, "pid": 23,
+           "real_parent": 24, "f_path": 25, "f_mode": 26, "ia_valid": 27, "setattr_dentry": 1}                     # y los árboles
     MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "knobs": 9, "judged": 10, "lead": 11,
-            "gone": 12}
+            "gone": 12, "left": 13, "roots": 14, "store": 15, "tx": 16, "allow": 17,
+            "code": 18}   # y los árboles
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
@@ -355,7 +357,9 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  # pinroot: quitar el directorio y montar encima, como quitar lo de dentro; crear un nombre de conjunto,
                  # su marca; lo de task_free no niega nada (solo apunta)
                  "rmdir": bpflsm.PIN_MARK, "mount": bpflsm.PIN_MARK, "mvmount": bpflsm.PIN_MARK,
-                 **{h: bpflsm.ROOT_MARK for h in bpflsm.ROOT_NAME_HOOKS}, "free": 0}
+                 **{h: bpflsm.ROOT_MARK for h in bpflsm.ROOT_NAME_HOOKS}, "free": 0,
+                 **{h: bpflsm.TREE_MARK for h in bpflsm.SEC_HOOKS if h.startswith("tree_")},
+                 "tree_free": 0}                  # los árboles de Arx: la muerte del gate, apuntada (no niega)
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8
@@ -879,10 +883,13 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
                 bpflsm.SecretGuard.create((1, 2))
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
-                                                       "knobs", "lead", "progs"})                         # pinroot
-        self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG), {"tries", "judged", "gone"},
+                                                       "knobs", "lead", "progs",                          # pinroot
+                                                       "roots", "store", "tx", "code"})   # los árboles de Arx
+        self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG),
+                         {"tries", "judged", "gone", "left", "allow"},
                          "los que escriben sus programas")
-        self.assertEqual(bpflsm.SEC_ANY_FD, ("gone",), "y de esos, el que decide: ni para leer sin estar registrado")
+        self.assertEqual(bpflsm.SEC_ANY_FD, ("gone", "left"),
+                         "y de esos, los que deciden: ni para leer sin estar registrado")
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
         """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para

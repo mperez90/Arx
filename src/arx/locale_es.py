@@ -1015,6 +1015,8 @@ ES = {
         " (+{n} más: arx explain)",
     "a flood of connections can hide the one that matters":
         "una avalancha de conexiones puede esconder la que importa",
+    "✓ Unit written ({mode}). Arx goes on with the mode it had until it restarts:  {cmd}":
+        "✓ Unidad escrita ({mode}). Arx sigue con el modo que tenía hasta que se reinicie:  {cmd}",
     "✓ Arx was already running: restarted with the new unit ({mode}).":
         "✓ Arx ya estaba en marcha: reiniciado con la unit nueva ({mode}).",
     "Requires Linux + root with systemd. On the server:":
@@ -8477,6 +8479,14 @@ ES = {
         'añadida el {a} · {label}',
     'the console key needs 12 to 128 characters and cannot be one character repeated':
         'la clave de la consola necesita de 12 a 128 caracteres y no puede ser un mismo carácter repetido',
+    "{who} removed {path} from Arx's files, with the gate's authorization":
+        "{who} quitó {path} de los ficheros de Arx, con la autorización del gate",
+    "Arx's guardian or the window":
+        "el guardián de Arx o la ventana",
+    "{comm} (pid {pid}) tried to remove {path} from Arx's files without an Arx account: the kernel kept refusing it":
+        "{comm} (pid {pid}) intentó quitar {path} de los ficheros de Arx sin una cuenta de Arx: el núcleo se lo siguió negando",
+    "Arx's files change only through Arx and its accounts":
+        "los ficheros de Arx solo cambian a través de Arx y sus cuentas",
     "DNS watch: took over from the instance that was still running":
         "vigía del DNS: toma el relevo de la instancia que seguía en marcha",
     "⚠ DNS watch: another process holds its lock and is not Arx's DNS watch":
@@ -12953,6 +12963,39 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    "no transaction of the Arx package is running":
+        "no hay en marcha una transacción del paquete de Arx",
+    "arx: could not ask whether Arx would let this package stop it ({name})":
+        "arx: no se pudo preguntar si Arx dejaría que este paquete lo parara ({name})",
+    "⚠ {units} did not stop (still running): nothing was removed. Open the window first:  sudo arx protect unlock":
+        "⚠ {units} no se paró (sigue en marcha): no se quitó nada. Abre antes la ventana:  sudo arx protect unlock",
+    "⚠ arx-gate did not stop (still running): what it holds stays; remove the package with the window open:  sudo arx "
+    "protect unlock":
+        "⚠ arx-gate no se paró (sigue en marcha): lo que guarda se queda; quita el paquete con la ventana abierta:  sudo "
+        "arx protect unlock",
+    " (Arx recognizes its package by the file name: arx_<version>_<arch>.deb or arx-<version>.rpm)":
+        " (Arx reconoce su paquete por el nombre del fichero: arx_<versión>_<arquitectura>.deb o arx-<versión>.rpm)",
+    "the public seal of the incident log closed an epoch up to line {seq}, and it certifies {n} line(s) that the certificate of line {at} had left out: another version of Arx (a downgrade) wrote them without the chain of what the compaction keeps. They are still in the log; from here on they count as certified":
+        "el sello público del registro de incidentes cerró una época hasta la línea {seq}, y certifica {n} línea(s) que el certificado de la línea {at} había dejado fuera: las escribió otra versión de Arx (una bajada) sin la cadena de lo que conserva la compactación. Siguen en el registro; desde aquí cuentan como certificadas",
+    "since the last public seal certificate a line of the incident log is missing or was changed":
+        "desde el último certificado del sello público falta una línea del registro de incidentes o se cambió",
+    "a public seal certificate claims to repair an earlier one but does not match what is in the log":
+        "un certificado del sello público dice reparar otro anterior pero no casa con lo que hay en el registro",
+    "  ⓘ line {line}: its public seal certificate had left out {n} line(s) (seq {seqs}) that another version of Arx wrote; the certificate of line {by} names them, signed: certified from there":
+        "  ⓘ línea {line}: su certificado del sello público había dejado fuera {n} línea(s) (seq {seqs}) que escribió otra versión de Arx; el certificado de la línea {by} las nombra, firmado: certificadas desde ahí",
+    # 0.1.2 · los árboles de Arx (el conjunto fijado)
+    "▸ gate: the set it inherited had no room for the maps of this version: the accounts' code secrets are now in a "
+    "new set ({path}), with everything the other one guarded":
+        "▸ gate: el conjunto heredado no tenía sitio para los mapas de esta versión: los secretos de los códigos de las "
+        "cuentas están ahora en un conjunto nuevo ({path}), con todo lo que guardaba el otro",
+    "Arx's gate moved the accounts' code secrets to a new pinned set ({path}): the one it inherited ({old}) had no "
+    "room for the maps of this version":
+        "el gate de Arx pasó los secretos de los códigos de las cuentas a un conjunto fijado nuevo ({path}): el que "
+        "heredó ({old}) no tenía sitio para los mapas de esta versión",
+    "a set made by an earlier version, with fewer places; the new one guards everything the other did, and the other "
+    "one was removed":
+        "un conjunto de una versión anterior, con menos sitios; el nuevo guarda todo lo que guardaba el otro, y el otro "
+        "se quitó",
     # 0.1.2 · pinroot (protect off → protect on)
     "the set could not be recorded in the gate's sealed state":
         "el conjunto no se pudo anotar en el estado sellado del gate",
@@ -12975,6 +13018,10 @@ ES = {
         "pasa cuando el gate arranca antes de poder saber que el conjunto es del gate anterior; si se repite, manda este "
         "informe (arx doctor --json)",
     # 0.1.2 · pinroot
+    "remove, empty, move, link or write over Arx's own files, its units or the code it runs":
+        "quitar, vaciar, mover, enlazar o sobrescribir los ficheros de Arx, sus unidades o el código que corre",
+    "only Arx's gate and guardian change them, an account's window or the verified package transaction":
+        "solo los cambian el gate y el guardián de Arx, la ventana de una cuenta o la transacción comprobada del paquete",
     "make, in bpffs, something named like the sets that guard those secrets":
         "crear en bpffs algo con el nombre de los conjuntos que guardan esos secretos",
     "only Arx's gate makes those sets, and the one there keeps the place while Arx runs":
@@ -13074,26 +13121,6 @@ ES = {
     "network, a load balancer or a flood filter does it by design: if it is yours, arx accept":
         "lo que deja pasar, copia o manda a otro sitio no lo cortan ni lo cuentan las reglas del cortafuegos, tampoco las de Arx. Una red "
         "de contenedores, un balanceador o un filtro contra inundaciones lo hacen por diseño: si es tuyo, arx accept",
-    "no transaction of the Arx package is running":
-        "no hay en marcha una transacción del paquete de Arx",
-    "arx: could not ask whether Arx would let this package stop it ({name})":
-        "arx: no se pudo preguntar si Arx dejaría que este paquete lo parara ({name})",
-    "⚠ {units} did not stop (still running): nothing was removed. Open the window first:  sudo arx protect unlock":
-        "⚠ {units} no se paró (sigue en marcha): no se quitó nada. Abre antes la ventana:  sudo arx protect unlock",
-    "⚠ arx-gate did not stop (still running): what it holds stays; remove the package with the window open:  sudo arx "
-    "protect unlock":
-        "⚠ arx-gate no se paró (sigue en marcha): lo que guarda se queda; quita el paquete con la ventana abierta:  sudo "
-        "arx protect unlock",
-    " (Arx recognizes its package by the file name: arx_<version>_<arch>.deb or arx-<version>.rpm)":
-        " (Arx reconoce su paquete por el nombre del fichero: arx_<versión>_<arquitectura>.deb o arx-<versión>.rpm)",
-    "the public seal of the incident log closed an epoch up to line {seq}, and it certifies {n} line(s) that the certificate of line {at} had left out: another version of Arx (a downgrade) wrote them without the chain of what the compaction keeps. They are still in the log; from here on they count as certified":
-        "el sello público del registro de incidentes cerró una época hasta la línea {seq}, y certifica {n} línea(s) que el certificado de la línea {at} había dejado fuera: las escribió otra versión de Arx (una bajada) sin la cadena de lo que conserva la compactación. Siguen en el registro; desde aquí cuentan como certificadas",
-    "since the last public seal certificate a line of the incident log is missing or was changed":
-        "desde el último certificado del sello público falta una línea del registro de incidentes o se cambió",
-    "a public seal certificate claims to repair an earlier one but does not match what is in the log":
-        "un certificado del sello público dice reparar otro anterior pero no casa con lo que hay en el registro",
-    "  ⓘ line {line}: its public seal certificate had left out {n} line(s) (seq {seqs}) that another version of Arx wrote; the certificate of line {by} names them, signed: certified from there":
-        "  ⓘ línea {line}: su certificado del sello público había dejado fuera {n} línea(s) (seq {seqs}) que escribió otra versión de Arx; el certificado de la línea {by} las nombra, firmado: certificadas desde ahí",
     "⚠ the proxy Arx's connections use (network.proxy) could not be written in its unit.":
         "⚠ no se pudo escribir en la unidad de Arx el proxy de sus conexiones (network.proxy).",
     " (the package manager has no package whose contents say it is arx)":
@@ -15594,4 +15621,28 @@ ES = {
         'el gestor de paquetes los ejecuta como root la próxima vez que actualice, quite o configure ese paquete. Antes de eso, recupera los originales con  apt-get download  y  dpkg-deb -e  (o  dnf reinstall ); si los editaste tú:  sudo arx accept',
     'rpm scriptlets and triggers':
         'guiones y disparadores de rpm',
+    '⚠ The maintenance pause goes on: pause.json could not be removed ({err}).':
+        '⚠ La pausa de mantenimiento sigue: no se pudo quitar pause.json ({err}).',
+    "{who} wrote {path}, one of Arx's units, with the gate's authorization":
+        '{who} escribió {path}, una de las unidades de Arx, con la autorización del gate',
+    "Arx's gate could not tell the kernel all it guards of Arx's files ({err}): it tries again by itself every round":
+        'el gate de Arx no pudo decirle al núcleo todo lo que guarda de los ficheros de Arx ({err}): lo vuelve a intentar solo en cada vuelta',
+    'an Arx command (pid {pid}) needed an Arx account to change {path}: nothing was changed':
+        'una orden de Arx (pid {pid}) necesitaba una cuenta de Arx para cambiar {path}: no se cambió nada',
+    '⚠ The window is open for {m} min, but the systemd drop-in that keeps Arx from being stopped could not be removed: run the same order again':
+        '⚠ La ventana está abierta {m} min, pero no se pudo quitar el añadido de systemd que impide parar Arx: repite la misma orden',
+    '⚠ Self-protection is off, but the systemd drop-in that keeps Arx from being stopped could not be removed: run the same order again':
+        '⚠ La autoprotección está apagada, pero no se pudo quitar el añadido de systemd que impide parar Arx: repite la misma orden',
+    '⚠ Arx no longer runs, but this could not be removed:':
+        '⚠ Arx ya no está en marcha, pero esto no se pudo quitar:',
+    '  Remove it by hand, and then:  sudo systemctl daemon-reload':
+        '  Quítalo a mano y después:  sudo systemctl daemon-reload',
+    '⚠ Auto-learn goes on, because this could not be removed:':
+        '⚠ El aprendizaje automático sigue, porque esto no se pudo quitar:',
+    "Arx's gate never lets an order do that there":
+        'el gate de Arx nunca deja a una orden hacer eso ahí',
+    "Arx's gate is still checking the program that asks: run the same order again in a minute":
+        'el gate de Arx aún está comprobando el programa que lo pide: repite la misma orden dentro de un minuto',
+    "Arx's gate did not authorize it: it needs an Arx account (run it again and authorize it, or open the window first:  sudo arx protect unlock)":
+        'el gate de Arx no lo autorizó: hace falta una cuenta de Arx (repítela y autorízala, o abre antes la ventana:  sudo arx protect unlock)',
 }

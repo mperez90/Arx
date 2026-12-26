@@ -326,10 +326,11 @@ def defer_findings(items: list) -> None:
 @serialized("notify_deferred", soft=True)
 def take_deferred() -> list:
     """Devuelve y VACÍA lo diferido (al terminar las horas de silencio)."""
+    from arx.modules import treeops
     cur = config.read_json(_deferred_path(), []) or []
     if cur:
         try:
-            _deferred_path().unlink()
+            treeops.remove(_deferred_path(), missing_ok=False)
         except OSError:
             config.write_json(_deferred_path(), [], soft=True)
     return cur

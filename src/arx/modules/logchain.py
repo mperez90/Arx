@@ -37,6 +37,7 @@ import itertools
 import json
 import os
 import secrets
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -44,6 +45,7 @@ from pathlib import Path
 
 from arx import config, ed25519
 from arx.i18n import tr
+from arx.modules import treeops
 
 FIELD = "logchain"
 EPOCH_S = 3600
@@ -1381,19 +1383,37 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                             saved[k2] = st[k2]
                     _save_state(saved)
                 return info
+            # el estado nuevo, preparado ANTES de la línea (en el .arx-tmp, con fsync): si no cabe, la línea no se añade
+            # (antes se añadía y se deshacía con ftruncate, que el núcleo niega a una orden sobre el registro). Un corte
+            # entre la línea y su estado deja una línea final sellada que encadena con el estado de antes: la siguiente
+            # escritura la adopta (_foreign), sin decir que la tocó nadie
+            data = b"".join(out)
             pre = os.fstat(fd).st_size
-            _write_all(fd, b"".join(out))
-            post = os.fstat(fd)
-            st.update(size=post.st_size, ino=post.st_ino, dev=post.st_dev)
-            if not _save_state_or_raise(st):
-                # la línea sin su estado: se deshace (04-A1). Con el estado del disco y el fichero de acuerdo, la
-                # siguiente escritura no ve nada raro; la entrada vuelve al que llamó (la cola en memoria)
-                try:
-                    os.ftruncate(fd, pre)
-                    os.fsync(fd)
-                except OSError:
-                    pass
+            st.update(size=pre + len(data), ino=fst.st_ino, dev=fst.st_dev)
+            try:
+                ready = config.prepare_json(_state_path(), st)
+            except OSError as e:
+                if config.note_unwritable(_state_path(), e):
+                    raise OSError(errno.ENOSPC, tr("no room to note where the incident log ends")) from e
+                raise
+            if not _reserve(fd, pre, len(data)):
+                ready.discard()          # sin sitio para la línea entera: nada, y ningún trozo que deshacer
                 raise OSError(errno.ENOSPC, tr("no room to note where the incident log ends"))
+            try:
+                _write_all(fd, data)
+            except OSError:
+                ready.discard()
+                raise
+            post = os.fstat(fd)
+            if (post.st_size, post.st_ino, post.st_dev) != (pre + len(data), fst.st_ino, fst.st_dev):
+                ready.discard()          # alguien escribió a la vez, fuera del cerrojo: el estado, el de verdad
+                st.update(size=post.st_size, ino=post.st_ino, dev=post.st_dev)
+                _save_state_or_raise(st)
+            else:
+                try:
+                    ready.commit()
+                except OSError as e:     # la línea ya está y encadena: la siguiente la adopta
+                    config.note_unwritable(_state_path(), e)
             config._note_written(path)   # el registro vuelve a caber (para «disco lleno», por ruta)
             _own_unsealed[:] = [x for x in _own_unsealed if x[0] != str(path)]   # G4: atadas por lo de ahora
             if certs:
@@ -1404,6 +1424,27 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                     "tamper": bool(tampers) or restarted}
         finally:
             os.close(fd)
+
+
+FALLOC_FL_KEEP_SIZE = 1
+
+
+def _reserve(fd: int, off: int, n: int) -> bool:
+    """El sitio de `n` bytes desde `off`, reservado antes de escribirlos (fallocate sin cambiar el tamaño): sin él, la
+    escritura no se queda a medias por un disco lleno. False si no hay sitio; True si quedó reservado o si este sistema
+    de ficheros no sabe reservar (entonces, como siempre)."""
+    if n <= 0 or not sys.platform.startswith("linux"):
+        return True
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        rc = libc.fallocate(ctypes.c_int(fd), ctypes.c_int(FALLOC_FL_KEEP_SIZE), ctypes.c_longlong(off),
+                            ctypes.c_longlong(n))
+    except (OSError, AttributeError):
+        return True
+    if rc == 0:
+        return True
+    return ctypes.get_errno() not in (errno.ENOSPC, errno.EDQUOT)
 
 
 def _save_state_or_raise(st: dict) -> bool:
@@ -1897,8 +1938,17 @@ _rot_backoff: dict = {"until": 0.0, "fails": 0}
 _early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
 
 
+def _may_rotate() -> bool:
+    """¿Puede este proceso apartar el registro (rotarlo, compactar o quitar lo que dejó una rotación cortada)? Con los
+    árboles de Arx protegidos, el núcleo solo deja reemplazar el registro al guardián: una orden de root que alarga el
+    registro no lo aparta (lo hará el guardián en su escritura siguiente). Quien no es root no escribe en el estado de
+    verdad (en las pruebas, sí: allí no hay núcleo que lo niegue)."""
+    from arx.modules import treeops
+    return treeops.may_tidy()
+
+
 def _rotation_due(st: dict, size: int, now: float) -> bool:
-    if time.monotonic() < _rot_backoff["until"]:
+    if time.monotonic() < _rot_backoff["until"] or not _may_rotate():
         return False
     if size >= ROTATE_BYTES:
         return True
@@ -2085,7 +2135,10 @@ def _sha_of(fd: int, size: int) -> str:
 
 
 def _cleanup_rotation_leftovers(path: Path) -> None:
-    """Lo que dejó una rotación cortada a medias: el temporal y un enlace del fichero actual con nombre de apartado."""
+    """Lo que dejó una rotación cortada a medias: el temporal y un enlace del fichero actual con nombre de apartado.
+    Solo quien puede apartar el registro (_may_rotate); para los demás, se queda para el guardián."""
+    if not _may_rotate():
+        return
     try:
         cur = os.stat(path)
     except OSError:
@@ -2099,7 +2152,7 @@ def _cleanup_rotation_leftovers(path: Path) -> None:
         p = path.parent / n
         if n.startswith(f".{path.name}.rot."):
             try:
-                os.unlink(p)
+                treeops.remove(p, missing_ok=False)
             except OSError:
                 pass
         elif n.startswith(stem + "-") and n.endswith(suffix):
@@ -2109,7 +2162,7 @@ def _cleanup_rotation_leftovers(path: Path) -> None:
                 continue
             if (st.st_dev, st.st_ino) == (cur.st_dev, cur.st_ino):
                 try:
-                    os.unlink(p)
+                    treeops.remove(p, missing_ok=False)
                 except OSError:
                     pass
 
@@ -2176,7 +2229,7 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
     except OSError:
         for leftover in ([tmp] + ([rotated] if linked else [])):
             try:
-                os.unlink(leftover)
+                treeops.remove(leftover, missing_ok=False)
             except OSError:
                 pass
         if st.get("rotating"):
@@ -2521,7 +2574,7 @@ def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
     for p in gone:
         _skeleton_keep_file(p)   # revisión C1: sus certificados se quedan (de pk0 a lo que queda)
         try:
-            os.unlink(p)
+            treeops.remove(p, missing_ok=False)
             removed.append(p.name)
         except OSError:
             continue
@@ -2646,7 +2699,7 @@ def _compact_one(path: Path, p: Path, files: list[Path], now: float) -> bool:
         config._fsync_dir(p.parent)
     except OSError:
         try:
-            os.unlink(tmp)
+            treeops.remove(tmp, missing_ok=False)
         except OSError:
             pass
         return False

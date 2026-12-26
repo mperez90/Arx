@@ -226,15 +226,43 @@ def put(path: str, data, mode: int, owner: tuple[int, int] | None = None, label:
     error del disco), con el fichero de antes entero en su sitio, y no da por puesto lo que no llegó al disco con su nombre
     (`config.NotDurable`: el fichero ya es el nuevo).
     Devuelve si quedó con su etiqueta."""
+    try:
+        return _put(path, data, mode, owner, label)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    return _put(path, data, mode, owner, label, beside=True)   # el sitio de los temporales está en otro montaje
+
+
+def _temp_place(path: str) -> int | None:
+    """El directorio donde nace el temporal de `path`, abierto, si no es el suyo: en un árbol de Arx, su .arx-tmp (de ahí
+    solo sale por el rename); el de un drop-in de una unidad de Arx, el directorio de las unidades."""
+    from arx.modules import treeops
+    try:
+        tdir = treeops.tmp_dir(path)
+        if tdir is not None:
+            return os.open(tdir, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        if treeops.unit_path(path) and not treeops.unit_dir(os.path.dirname(path)):
+            return _parent_for(os.path.dirname(os.path.abspath(path)))[0]
+    except OSError:
+        pass
+    return None
+
+
+def _put(path: str, data, mode: int, owner, label, beside: bool = False) -> bool:
     import secrets
 
     from arx import config
     config.write_check(path)
     dfd, name = _parent_for(path)
     tmp = f".arx-restore-{secrets.token_hex(8)}"  # corto: el nombre original puede llenar los 255 bytes
+    from arx.modules import treeops
+    place = None if beside else _temp_place(path)
+    tdfd = dfd if place is None else place
+    unit = treeops.unit_path(path)
     try:
         config.write_check(path, dfd)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | NOFOLLOW, 0o600, dir_fd=dfd)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | NOFOLLOW, 0o600, dir_fd=tdfd)
         placed = False
         try:
             data, label_ok = data.encode("utf-8") if isinstance(data, str) else data, True
@@ -250,7 +278,13 @@ def put(path: str, data, mode: int, owner: tuple[int, int] | None = None, label:
                     raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)  # un directorio en su sitio: no se toca
             except FileNotFoundError:
                 pass
-            os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            if unit:   # el gate lee el temporal ya cerrado: nadie puede tenerlo abierto para escribir
+                os.close(fd)
+                fd = -1
+                parent = os.path.dirname(os.path.abspath(path))
+                where = parent if tdfd == dfd else os.path.dirname(parent)
+                treeops.before_replace(path, os.path.join(where, tmp), data)
+            os.rename(tmp, name, src_dir_fd=tdfd, dst_dir_fd=dfd)
             placed = True
             try:
                 config.sync_dirfd(dfd)
@@ -260,15 +294,18 @@ def put(path: str, data, mode: int, owner: tuple[int, int] | None = None, label:
             config._note_written(path)
             return label_ok
         finally:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
             if not placed:
                 try:
-                    os.unlink(tmp, dir_fd=dfd)
+                    os.unlink(tmp, dir_fd=tdfd)
                 except OSError:
                     pass
     except OSError as e:
         raise config.about(e, path)
     finally:
+        if tdfd != dfd:
+            os.close(tdfd)
         os.close(dfd)
 
 

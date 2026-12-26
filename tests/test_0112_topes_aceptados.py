@@ -147,7 +147,7 @@ class TheirDropInIsArxsOnlyIfAccepted(_Env):
     def foreign(self, accepted):
         with mock.patch.object(selfprotect, "dropin_limits", self.at), \
                 mock.patch.object(selfprotect, "_dropin_dirs", lambda unit: [os.path.dirname(self.at(unit))]), \
-                mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None: ([], [])):
+                mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None, **kw: ([], [])):
             return selfprotect.foreign_dropins(GATE, accepted)
 
     def test_not_accepted_it_is_foreign(self):
@@ -179,7 +179,7 @@ class TheGuardKeepsWhatWasAccepted(_Env):
                 mock.patch.object(selfprotect, "_identity_units", lambda: (GATE, GUARD)), \
                 mock.patch.object(selfprotect, "dropin_limits", self.at), \
                 mock.patch.object(selfprotect, "_dropin_dirs", lambda unit: [os.path.dirname(self.at(unit))]), \
-                mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None: ([], [])), \
+                mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None, **kw: ([], [])), \
                 mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: []), \
                 mock.patch.object(selfprotect, "_keep_unit_files", lambda: ([], [])), \
                 mock.patch.object(selfprotect, "_daemon_reload", lambda: True), \
@@ -219,7 +219,7 @@ class WithoutAnAnswerFromTheGate(_Env):
                 mock.patch.object(selfprotect, "_identity_units", lambda: (GATE, GUARD)), \
                 mock.patch.object(selfprotect, "dropin_limits", self.at), \
                 mock.patch.object(selfprotect, "_dropin_dirs", lambda unit: [os.path.dirname(self.at(unit))]), \
-                mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None: ([], [])), \
+                mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None, **kw: ([], [])), \
                 mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: []), \
                 mock.patch.object(selfprotect, "_keep_unit_files", lambda: ([], [])), \
                 mock.patch.object(selfprotect, "_daemon_reload", lambda: True), \

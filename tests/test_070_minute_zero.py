@@ -91,7 +91,8 @@ class WhatIsSaidWhileLearning(Isolated):   # un barrido lee el estado: el suyo, 
             findings, outcomes = guard.sweep({"meta": {"sealed": False}, "sets": {}}, enforce=False, full=True,
                                              learning=True, protect=True)
         self.assertEqual(compared, [1, 2])
-        self.assertEqual([f["kind"] for f in findings], ["auth_bruteforce"])   # se avisa solo lo inequívoco
+        self.assertEqual([f["kind"] for f in findings], ["auth_bruteforce"],   # se avisa solo lo inequívoco
+                         [(f["kind"], f.get("item"), str(f.get("detail"))[:160]) for f in findings])
         self.assertEqual(handled, [("auth_bruteforce", True)])                  # y se contiene sin --enforce
         # la historia lo ve todo menos lo que solo es nuevo: el acceso, el programa desde /var/tmp y el crontab plantado
         self.assertEqual(sorted(f.get("item") or f["kind"] for f in guard._last_signals[0]),

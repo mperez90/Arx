@@ -557,7 +557,7 @@ class TurningItOff(_Gate):
         self.wrote = []
         for p in (mock.patch.object(selfprotect, "arx_procs", lambda root=None: {}),
                   mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None: []),
-                  mock.patch.object(selfprotect, "remove_dropin", lambda: None),
+                  mock.patch.object(selfprotect, "remove_dropin", lambda: True),
                   mock.patch.object(selfprotect, "_dropins_wanted", lambda: {os.path.join(self.tmp, "no-esta"): ""}),
                   mock.patch.object(selfprotect, "write_dropin", lambda: self.wrote.append(1) or True)):
             p.start()

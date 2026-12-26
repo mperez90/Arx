@@ -25,6 +25,7 @@ from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.modules import statsig
 from arx.textio import textlines
+from arx.modules import treeops
 
 MAX_RULES_BYTES = 2 * 1024 * 1024
 MAX_HEX_JUMP = 1024
@@ -533,7 +534,7 @@ def load_rules() -> list[Rule]:
 def remove(name: str) -> bool:
     for f in files():
         if os.path.basename(f) == name:
-            os.unlink(f)
+            treeops.remove(f, missing_ok=False)
             return True
     return False
 

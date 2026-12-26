@@ -50,6 +50,7 @@ import time
 from arx.i18n import tr
 from arx.modules import fusefence, statsig, vitals, webworkers
 from arx.textio import textlines
+from arx.modules import treeops
 
 CN_IDX_PROC = 1
 PROC_EVENT_FORK = 0x00000001
@@ -319,7 +320,7 @@ def _load_exit() -> dict | None:
     except (OSError, SystemExit):
         return None
     try:
-        os.unlink(path)
+        treeops.remove(path, missing_ok=False)
     except OSError:
         pass
     if not isinstance(d, dict) or not d.get("boot") or d.get("boot") != _boot_id() \

@@ -72,6 +72,7 @@ SINCE = {
     "arx_vt_ftruncate": ((6, 2), "el gancho file_truncate"),
     "arx_brk_ftruncate": ((6, 2), "el gancho file_truncate"),
     "arx_self_tpmf": ((6, 2), "el gancho file_truncate"),
+    "arx_tree_ftrunc": ((6, 2), "el gancho file_truncate"),
     "arx_vt_ioctl32": ((6, 8), "el gancho file_ioctl_compat"),
     "arx_sec_ioctl32": ((6, 8), "el gancho file_ioctl_compat"),
 }

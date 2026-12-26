@@ -148,6 +148,9 @@ class FakeSet:
     def carry_held(self, other):
         self.held_from = other
 
+    def carry_trees(self, other):
+        self.trees_from = other
+
     def guard_ids(self, ids):
         self.ids.update(ids)
 
@@ -459,6 +462,7 @@ class TheWayOutWhenItMadeItsOwn(_Patched):
         self.assertNotIn(own, self.w.sets, "el suyo, quitado después")
         self.assertEqual(b.sec.anchors().get((14, 0, 1)), (3.0, b"w" * 32), "con lo que llevaba dentro")
         self.assertIs(b.sec.held_from, own_set)
+        self.assertIs(b.sec.trees_from, own_set, "y lo de los árboles")
         self.assertEqual(b.events[-1]["action"], "self_set_retaken")
         self.assertEqual(selfprotect.findings([dict(b.events[-1], at=1.0)])[0]["sev"], "med")
 

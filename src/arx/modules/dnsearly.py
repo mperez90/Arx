@@ -269,8 +269,10 @@ class Handover:
     def _write_holder(self, token: str) -> None:
         """Quién tiene el cerrojo y por qué nombre se le pide el relevo, en el estado (solo root, 0600, por rename)."""
         import json
+
+        from arx.modules import treeops
         path = os.path.join(self.state, HANDOVER_FILE)
-        tmp = f"{path}.{os.getpid()}.tmp"
+        tmp = str(treeops.temp_for(path, f"{HANDOVER_FILE}.{os.getpid()}.tmp"))   # el de su árbol: el núcleo lo deja poner
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "w", encoding="ascii", newline="\n") as f:
             f.write(json.dumps({"pid": os.getpid(), "token": token}) + "\n")

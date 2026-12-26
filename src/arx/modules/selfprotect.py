@@ -48,6 +48,7 @@ from arx import config, i18n, memo, obstime, runcmd
 from arx.i18n import tr
 from arx.modules import arxprog, statsig, unitcheck, vitals
 from arx.textio import textlines, textread
+from arx.modules import treeops
 
 DROPIN = "/etc/systemd/system/arx.service.d/50-arx-protect.conf"
 DROPIN_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx` is refused. To lift it:  arx protect off\n"
@@ -606,6 +607,136 @@ def _soft_count() -> int:
     from arx import sdbus
     soft = sdbus.manager_property("SoftRebootsCount")
     return soft & 0xFFFFFFFF if isinstance(soft, int) and not isinstance(soft, bool) else 0
+
+
+TREE_PERMITTED_EXITS = ("off", "remove", "window", "package")   # las salidas del gate con permiso (leave_mark)
+_ROOT_SEEN: dict = {}        # ruta → (st_dev, st_ino, dispositivo del núcleo): mientras sea la misma carpeta, no se abre
+
+
+def tree_roots() -> list[tuple[int, int, int]]:
+    """Las raíces que guardan los programas de los árboles de Arx, como (inodo, dispositivo del núcleo, clase): los árboles
+    de Arx (/etc/arx, el directorio de estado, /usr/lib/arx), los directorios de unidades de systemd, el temporal de
+    cada árbol (<raíz>/.arx-tmp) y, al final, el directorio de estado otra vez como TREE_STATE (donde vive lo que no
+    tiene copia sellada). Lo que no está, no va (un árbol que aún no existe no ocupa sitio)."""
+    from arx.modules import bpflsm
+    trees = [str(config.standing_config_dir()), str(config.standing_state_dir()), "/usr/lib/arx"]
+    out: list[tuple[int, int, int]] = []
+    for kind, paths in ((bpflsm.TREE_ROOT, trees), (bpflsm.TREE_UNITS, treeops.UNIT_DIRS),
+                        (bpflsm.TREE_TMP, [os.path.join(t, ".arx-tmp") for t in trees]),
+                        (bpflsm.TREE_STATE, [str(config.standing_state_dir())])):
+        for p in paths:
+            try:
+                st, seen = os.stat(p), _ROOT_SEEN.get(p)
+                if seen is not None and seen[:2] == (st.st_dev, st.st_ino):
+                    out.append((st.st_ino, seen[2], kind))
+                    continue
+                fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+            except OSError:
+                _ROOT_SEEN.pop(p, None)
+                continue
+            try:
+                st = os.fstat(fd)
+                dev = bpflsm.super_dev_of(fd)
+                if dev is not None:
+                    _ROOT_SEEN[p] = (st.st_dev, st.st_ino, dev)
+                out.append((st.st_ino, bpflsm.kernel_dev(st.st_dev) if dev is None else dev, kind))
+            finally:
+                os.close(fd)
+    return out
+
+
+def tree_store() -> dict:
+    """Lo de `store`: los nombres, por su principio, de lo que no tiene copia sellada en el directorio de estado (lo del
+    gate y el registro: treeops.STORE_PREFIXES). Lo que se reconoce por cómo acaba (TREE_STORE_SUFFIX) lo mira el
+    programa."""
+    from arx.modules import treeops
+    return {(p, True): 1 for p in treeops.STORE_PREFIXES}
+
+
+CODE_EVERY_S = 30.0          # entre una lista y otra, como poco: una actualización cambia muchos ficheros seguidos
+CODE_BLIND_S = 900.0         # si no se pueden vigilar sus carpetas (DirChanges), cada cuánto se rehace
+CODE_SKIP = frozenset({"test", "tests", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "site-packages",
+                       "dist-packages"})     # de la biblioteca de Python, lo que Arx no carga
+
+
+def _code_under(top: str, skip=frozenset(), ends: tuple = ()) -> list[str]:
+    """Los ficheros bajo `top`, sin las carpetas de `skip` y, con `ends`, solo los que acaban así."""
+    from arx import fswalk
+    out = []
+    for at, dirs, files in fswalk.tree(top):
+        dirs[:] = sorted(d for d in dirs if d not in skip)
+        out += [os.path.join(at, f) for f in sorted(files) if not ends or f.endswith(ends)]
+    return out
+
+
+def code_files() -> list[tuple[str, bool]]:
+    """[(ruta, ¿de Arx?)] del código que corre Arx, por orden de importancia: el suyo (su programa, sus unidades y lo que
+    las amplía), el intérprete y lo que este proceso tiene cargado, y el resto de la biblioteca de Python."""
+    from arx.modules import arxprog
+    files, dirs = arxprog.code_paths()
+    own = _code_under("/usr/lib/arx") + ["/usr/bin/arx"] + files[1:]
+    for d in dirs[1:]:
+        own += _code_under(d)
+    for d in (*treeops.UNIT_DIRS, "/usr/lib/systemd/system"):
+        try:
+            names = sorted(n for n in os.listdir(d) if n.startswith(treeops.UNIT_PREFIXES))
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            own += _code_under(p) if os.path.isdir(p) and not os.path.islink(p) else [p]
+    loaded = files[:1] + [p for _perms, _inode, p in arxprog._code_maps(os.getpid()) or ()]
+    for mod in list(sys.modules.values()):
+        spec = getattr(mod, "__spec__", None)
+        loaded += [p for p in (getattr(mod, "__file__", None), getattr(spec, "cached", None)) if isinstance(p, str)]
+    rest = _code_under(dirs[0], skip=CODE_SKIP, ends=(".py", ".pyc", ".so")) if dirs else []
+    # lo cargado, por su ruta real (un .so versionado se carga por su enlace)
+    return [(p, True) for p in own] + [(os.path.realpath(p), False) for p in loaded] + [(p, False) for p in rest]
+
+
+def tree_code(cache: dict) -> dict:
+    """Lo de `code`: {file_key: CODE_OWN | CODE_ANY} de code_files() (ficheros normales de la cuenta que corre Arx), hasta
+    TREE_MAX_CODE; lo que no quepa se cuenta. `cache` guarda la clave de cada fichero que sigue siendo el mismo, para no
+    abrirlo cada vez."""
+    from arx.modules import bpflsm
+    out: dict = {}
+    seen: dict = {}
+    devs = cache.setdefault("devs", {})
+    before = cache.get("files") or {}
+    left_out = 0
+    for path, own in code_files():
+        if path in seen:
+            continue
+        try:
+            st = os.lstat(path)
+        except (OSError, ValueError):
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            continue
+        same = (st.st_dev, st.st_ino, st.st_ctime_ns)
+        key = before[path][1] if path in before and before[path][0] == same else None
+        if key is None:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if st.st_dev not in devs:
+                    devs[st.st_dev] = bpflsm.kernel_dev_of(fd, st.st_dev)
+                key = bpflsm.file_key(devs[st.st_dev], st.st_ino, bpflsm.file_generation(fd))
+                same = (st.st_dev, st.st_ino, st.st_ctime_ns)
+            finally:
+                os.close(fd)
+        seen[path] = (same, key)
+        if key in out or len(out) < bpflsm.TREE_MAX_CODE:
+            out[key] = out.get(key, 0) | (bpflsm.CODE_OWN if own else bpflsm.CODE_ANY)
+        else:
+            left_out += 1
+    cache["files"] = seen
+    if left_out:
+        vitals.counted("selfprotect.tree_code", OSError(errno.ENOSPC, f"code: {left_out} left out"))
+    return out
 
 
 def _arx_sets(sets) -> list:
@@ -1758,6 +1889,8 @@ _ambiguous: dict = {}          # unidad → los candidatos, cuando hay más de u
 _unresolved: dict = {}         # unidad → cuándo se miró sin encontrar a nadie (para no recorrer /proc en cada pregunta)
 _doubt: dict = {}              # unidad → por qué hay duda: "many" (dos o más) o "early" (uno nacido antes del lanzamiento)
 _refused: dict = {}            # unidad → {pid: por qué no es Arx} de los que llevan su orden y no pasan la comprobación
+_mains_seen: dict = {}         # unidad → los últimos aceptados: [(pid, comienzo en ticks, arxprog.image)]
+MAINS_KEEP = 4
 _images: dict = {}             # unidad → lo que corría (arxprog.image) el proceso aceptado: si cambia, se comprueba otra vez
 MAIN_RECHECK_S = 10.0          # cada cuánto, con el MainPID ya aceptado, se mira si systemd dice otro
 UNRESOLVED_RECHECK_S = 1.5     # sin nadie (unidad parada, o rearrancando), cada cuánto se vuelve a buscar
@@ -2358,7 +2491,7 @@ def _kernel_dev(st_dev: int) -> int:
 def forget_identity() -> None:
     """Olvida lo que se sabe de quién es Arx (un gate que arranca de cero; las pruebas)."""
     for d in (_main_cache, _forged, _ambiguous, _unresolved, _doubt, _ident_known, _refused, _images, _unit_code_seen,
-              _launched, _unit_at):
+              _mains_seen, _launched, _unit_at):
         d.clear()
     _unit_silent[0] = float("-inf")
     _dns_known["gate"] = None
@@ -2607,6 +2740,43 @@ def known_main(unit: str) -> int | None:
         return next((p for (p, t), (u, _img) in _ident_known.items() if u == unit and (p, t) in known), None)
 
 
+def _gone(pid: int) -> bool:
+    """¿Ya no existe ese proceso? Lo dice el núcleo, no la falta de su /proc/<pid>, que se puede tapar con un montaje."""
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _finishing(unit: str, pid: int) -> bool:
+    """¿Es el proceso principal que ya se aceptó de esa unidad (el mismo: pid y comienzo), que está terminando? Ya no
+    tiene programa (su memoria se soltó), así que no se reconoce como Arx, y systemd lo nombra hasta que lo recoge."""
+    st = _stat(pid)
+    if st is None:
+        return _gone(pid)                          # terminó entre la respuesta de systemd y ahora: no nombra a nadie
+    if not any((p, t) == (pid, st[1]) for p, t, _img in list(_mains_seen.get(unit, ()))):
+        return False
+    try:
+        os.readlink(f"/proc/{int(pid)}/exe")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _was_guard(rec: dict) -> bool:
+    """¿Lo que apuntó el núcleo (readerlog) es de un guardián que se aceptó, aunque ya no viva? El mismo proceso
+    (tgid y nacimiento) con el mismo programa (dónde empiezan sus argumentos, que cambia con cada exec)."""
+    born = int(rec.get("birth") or 0) * _clk_tck() // 10**9
+    return bool(rec.get("args")) and any(
+        (p, t) == (rec.get("pid"), born) and len(img or ()) > 6 and img[6] == str(rec["args"])
+        for p, t, img in list(_mains_seen.get("arx.service", ())))
+
+
 def _main_pid(unit: str, now: float | None = None) -> int | None:
     """El proceso principal de la unidad, comprobado (ver arriba); None si no hay ninguno o si hay más de uno."""
     now = time.monotonic() if now is None else now
@@ -2618,7 +2788,7 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
             if now - asked >= MAIN_RECHECK_S:
                 claimed = _systemd_main(unit)
                 _main_cache[unit] = (pid, start, now)
-                if claimed and claimed != pid:
+                if claimed and claimed != pid and not _finishing(unit, claimed):
                     _forged[unit] = claimed        # N1: systemd dice otro mientras el aceptado vive
                 else:
                     _forged.pop(unit, None)
@@ -2652,7 +2822,7 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
         _ambiguous.pop(unit, None)
         _doubt.pop(unit, None)
         _unresolved.pop(unit, None)
-        if claimed != pid:
+        if claimed != pid and not _finishing(unit, claimed):
             _forged[unit] = claimed                # systemd nombra otro: el de verdad sigue siendo este
         else:
             _forged.pop(unit, None)
@@ -2661,6 +2831,8 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
             return None
         _images[unit] = image if pid == claimed else arxprog.image(pid)
         _main_cache[unit] = (pid, st[1], now)
+        seen_as = (pid, st[1], _images[unit])
+        _mains_seen[unit] = [x for x in _mains_seen.get(unit, ()) if x != seen_as][1 - MAINS_KEEP:] + [seen_as]
         return pid
     _unresolved[unit] = now
     if cands:
@@ -2676,7 +2848,7 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
         if not carries and _stat(claimed) is not None and _age(claimed) >= NEWBORN_S:
             refused[claimed] = "command: " + " ".join((_exe_argv(claimed) or ("", ["?"]))[1][:8])[:200]
         refresh_soon()
-    if forged:
+    if forged and not _finishing(unit, claimed):
         _forged[unit] = claimed
     else:
         _forged.pop(unit, None)
@@ -3059,7 +3231,7 @@ def maybe_arx(pid) -> bool:
 STOP_POST_STATES = ("stop-post", "final-sigterm", "final-sigkill", "final-watchdog")
 
 
-def verified_stop_post(pid, pidfd: int | None = None, accepted: dict | None = None) -> bool:
+def verified_stop_post(pid, pidfd: int | None = None, accepted: dict | None = None, proxy=None) -> bool:
     """0.1.2 (gatesign): ¿ese pid es el ExecStopPost de Arx de una parada de arx.service? Preguntado a systemd en el
     acto: es su ControlPID, dentro del cgroup de la unidad, que está en la fase de su ExecStopPost; la unidad no lleva
     drop-ins ni órdenes Exec* que Arx no puso (unit_foreign: su ExecStopPost es el de Arx) ni nada que decida qué código
@@ -3079,7 +3251,7 @@ def verified_stop_post(pid, pidfd: int | None = None, accepted: dict | None = No
         return False
     if not str(got.get("ExecStopPost") or "").strip():
         return False
-    dropins, execs = unit_foreign("arx.service", accepted, shown=got)
+    dropins, execs = unit_foreign("arx.service", accepted, shown=got, proxy=proxy)
     if dropins or execs:
         return False
     return _read_unit_code("arx.service", got) == [] and arxprog.arx_args(_arx_argv(pid)) == ["service", "stopped"] \
@@ -3107,6 +3279,33 @@ def _pid_still(pid: int, pidfd: int | None) -> bool:
         if own is not None and isinstance(own, int) and own >= 0:
             with contextlib.suppress(OSError):
                 os.close(own)
+
+
+MAINT_DEPTH = 8
+
+
+def maintenance_child(pid) -> bool:
+    """¿Es `pid` un trabajo de mantenimiento del guardián: en un scope arx-maint-<guardián>-… (lo que lanza en el slice
+    de mantenimiento, vulns, learn…) y descendiente del proceso principal de arx.service, comprobado subiendo por sus
+    padres? Lo que hace por el guardián cuenta como del guardián."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    cg = _proc_cgroup(pid) or ""
+    leaf = cg.rsplit("/", 1)[-1]
+    if not (leaf.startswith("arx-maint-") and leaf.endswith(".scope")):
+        return False
+    guard = (_procs_of("arx.service") or [None])[0]
+    if guard is None or leaf.split("-")[2:3] != [str(guard)]:
+        return False
+    cur = pid
+    for _ in range(MAINT_DEPTH):
+        st = _stat(cur)
+        if not st or st[0] <= 1:
+            return False
+        if st[0] == guard:
+            return True
+        cur = st[0]
+    return False
 
 
 def is_service(pid) -> bool:
@@ -4072,15 +4271,20 @@ def _systemd_newborn(pid: int) -> bool:
     return exe == "systemd" and (_comm(pid) or "").startswith("(")
 
 
-def unit_foreign(unit: str, accepted: dict | None = None, shown: dict | None = None) -> tuple[list[str], list[str]]:
+def unit_foreign(unit: str, accepted: dict | None = None, shown: dict | None = None,
+                 proxy=None) -> tuple[list[str], list[str]]:
     """(drop-ins, órdenes Exec*) de una unidad de Arx que Arx no puso (verificación final N3). `accepted`: los topes que
     aceptó una cuenta (arx protect limits): su drop-in, con ese contenido, también es de Arx. `shown`: lo que systemd
-    acaba de decir de la unidad (si no, la caché del gate)."""
+    acaba de decir de la unidad (si no, la caché del gate). `proxy`: lo que avala el gate como proxy de Arx (uno, o los
+    de _proxy_dropin_is): su drop-in, con ese texto, también es de Arx."""
     sh = shown if isinstance(shown, dict) else _systemd_show(unit, ("DropInPaths", "ExecStart") + UNIT_EXEC_PROPS)
     own = {"arx.service": (DROPIN,), "arx-dnsearly.service": (DROPIN_DNS,),
            "arx-gate.service": (DROPIN_GATE,)}.get(unit, ())
     if own_limits_dropin(unit, accepted):
         own = (*own, dropin_limits(unit))
+    if unit == "arx.service" and service_proxy_dropin() in (sh.get("DropInPaths") or "").split() \
+            and _proxy_dropin_is(proxy):
+        own = (*own, service_proxy_dropin())
     # solo los de la unidad o de un prefijo de ella (arx.service.d, arx-.service.d): los de todo servicio (service.d,
     # p. ej. el 10-timeout-abort.conf de Fedora) no son contra Arx; si meten una orden Exec*, se ve abajo igual
     dropins = [d for d in (sh.get("DropInPaths") or "").split()
@@ -4176,6 +4380,52 @@ class _nolock:
         return False
 
 
+TREE_NAME_BYTES = 63            # un nombre más largo no cabe en la clave del núcleo (bpflsm.name_key)
+UNIT_MAX = 256 << 10            # lo que mide como mucho una unidad de Arx
+REPLACING_S = 90.0              # el temporal de una unidad sigue en `code` hasta que la lista siguiente la ve ya puesta
+_CODE_LOCK = threading.Lock()   # `code`: la lista entera (_sync_code) o uno más (_tree_replace)
+# las órdenes del postinst y del %posttrans que escriben unidades o quitan algo del estado
+PACKAGE_ORDERS = (["service", "refresh-maintenance"], ["migrate-state"])
+
+
+def _is_arx_order(keeper, pid) -> str | None:
+    """Por qué quien pregunta no es una orden de Arx comprobada; None si lo es. arxprog.PENDING: aún no se sabe."""
+    if not isinstance(pid, int):
+        return "peer"
+    why = arxprog.why_not(pid, defer=True, strict=True)
+    return why if why else None if keeper._peer_is(pid) else "peer"
+
+
+def _no_account_paths() -> set[str]:
+    """Lo que una orden de Arx comprobada quita sin cuenta: la pausa (terminarla endurece) y el temporizador de `learn --auto`
+    con su estado (al sellar se retira él solo, desde su propia unidad)."""
+    from arx.modules import baseline, service
+    state = os.path.realpath(str(config.standing_state_dir()))
+    return {os.path.join(state, "pause.json"), os.path.join(state, baseline._auto_path().name),
+            *(treeops._real(p) for p in (service.AUTO_TIMER_PATH, service.AUTO_SERVICE_PATH))}
+
+
+def _package_order(pid: int) -> bool:
+    """¿Es una de las órdenes que lanza el paquete de Arx, desde el gestor de paquetes de verdad?"""
+    from arx.modules import upgrade_permit
+    got = _exe_argv(pid)
+    return got is not None and arxprog.arx_args(got[1]) in PACKAGE_ORDERS \
+        and upgrade_permit.asking_manager(pid) is not None
+
+
+def _no_writer(fd: int) -> bool:
+    """¿Nadie tiene ese fichero abierto para escribir? Lo dice el núcleo: con un escritor no concede un permiso de lectura."""
+    import fcntl
+    try:
+        fcntl.fcntl(fd, 10, signal.SIGURG)      # F_SETSIG: si alguien lo abre mientras tanto, una señal que no hace nada
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+TREE_ALLOW_NS = 5_000_000_000   # árboles de Arx: lo que dura la autorización de una vez de borrar (tree_remove)
 FCAPS_STATE = "kcover-fcaps.json"
 RUNTIMES_STATE = "kshield-runtimes.json"   # verificación de dd5b203: los runtimes aprendidos por self_clone
 KEXEC_LEFT_S = 900.0        # pasado esto, lo que dijo el gate de un kernel que quedó cargado ya no manda descargarlo
@@ -4459,7 +4709,7 @@ def _drop_unlocked() -> None:
                 if stem == tpmseal.AUTH_FILE and not _reseal_with_old_auth(base.with_name(n)):
                     continue      # sin poder volver a sellarlo ahora (el TPM no contesta): otra vez, en otro arranque
                 with contextlib.suppress(OSError):
-                    os.unlink(base.with_name(n))
+                    treeops.remove(base.with_name(n), missing_ok=False)
 
 
 def _listing_set(path, sets) -> str | None:
@@ -4863,7 +5113,7 @@ class Keeper:
             doc = self._totp_doc(held)
             path.parent.mkdir(parents=True, exist_ok=True)
             with contextlib.suppress(OSError):
-                os.unlink(tmp)
+                treeops.remove(tmp, missing_ok=False)
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
                 st = os.fstat(fd)
@@ -4877,7 +5127,7 @@ class Keeper:
             finally:
                 os.close(fd)
             with contextlib.suppress(OSError):
-                os.unlink(old)
+                treeops.remove(old, missing_ok=False)
             kept = False
             try:
                 os.link(path, old)                   # el inodo de antes sigue ocupado mientras el núcleo lo liste
@@ -4887,7 +5137,7 @@ class Keeper:
             os.replace(tmp, path)
         except Exception:  # noqa: BLE001 - sin escribir, se intenta en el siguiente repaso
             with contextlib.suppress(OSError):
-                os.unlink(tmp)
+                treeops.remove(tmp, missing_ok=False)
             return False
         try:
             config._fsync_dir(path.parent)
@@ -4904,7 +5154,7 @@ class Keeper:
                 pass
         if kept and dropped:
             with contextlib.suppress(OSError):
-                os.unlink(old)
+                treeops.remove(old, missing_ok=False)
         if isinstance(getattr(self, "auth", None), dict):
             self.auth["totp_prints"] = [new_prints]
             with contextlib.suppress(Exception):
@@ -5001,6 +5251,8 @@ class Keeper:
         old = getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.SET_SCHEMA
         if (old or unheld) and time.monotonic() >= getattr(self, "_mend_next", 0.0) and self._registered():
             self._mend_set(unheld, upgrade=old)
+        # los árboles de Arx: después de set_who (con `lead` ya en este gate) y de subir un conjunto de antes (sus mapas ya están)
+        self._tree_sync()
         try:   # gatesign: lo que no cabe en el conjunto (ENOSPC) no pasa en silencio; se intenta en la vuelta siguiente
             if self.totp_inode is not None:
                 self._sync_generation()
@@ -5026,6 +5278,110 @@ class Keeper:
         with contextlib.suppress(OSError):
             put(bpflsm.ANCHOR_SET_MADE, _soft_count(), 0, time.time(), _made_digest(_boot_id(), os.path.basename(path)),
                 only=True)
+
+    def _tree_sync(self) -> None:
+        """En cada vuelta, tras set_who: lo que los programas de los árboles de Arx leen del conjunto. Registrado
+        por primera vez, sin el permiso con que se fue el gate anterior (left_clear: una caída de este no se toma por
+        una salida con permiso). La ventana de una cuenta, en el reloj del núcleo. Las autorizaciones de una sola vez
+        ya caducadas, fuera. Y lo último, las raíces (tree_roots), si cambiaron: lo que las raíces encienden ya tiene
+        con qué decidir (store, la transacción avalada y el código que corre Arx van antes que ellas). Un conjunto sin esos mapas (de
+        antes, aún sin subir) no hace nada."""
+        sec = self.sec
+        fds = getattr(sec, "fds", None) if sec is not None else None
+        if not isinstance(fds, dict) or "left" not in fds:
+            return
+        put = self.__dict__.get("_tree_put")
+        if not isinstance(put, dict) or put.get("sec") is not sec:
+            put = self.__dict__["_tree_put"] = {"sec": sec}   # un conjunto nuevo (creado, adoptado, vuelto a hacer): todo
+        try:
+            if not put.get("cleared"):
+                sec.left_clear()
+                put["cleared"] = True
+            # la ventana, en el reloj del núcleo: su fin se calcula una vez, al abrirse (o al cambiar su fin), con lo que
+            # le queda desde el arranque (_window_left): mover el reloj de pared ni la alarga ni la cierra
+            until, left = self.__dict__.get("_unlock_boot", 0.0), _window_left(self, "unlock")
+            if not left:
+                want = None
+            elif put.get("until") == until and put.get("window") is not None:
+                want = put["window"]
+            else:
+                want = time.monotonic_ns() + int(left * 1e9)
+            if "window" not in put or want != put["window"]:
+                sec.window_until(want)
+                put["window"], put["until"] = want, until
+            if "allow" not in put or (put["allow"] is not None and time.monotonic_ns() >= put["allow"]):
+                sec.allow_expire(time.monotonic_ns())
+                # las que vinieran de otro conjunto (carry_trees) caducan después; las de este gate lo dicen (_tree_remove)
+                put["allow"] = None if "allow" in put else time.monotonic_ns() + TREE_ALLOW_NS
+            if "store" in fds and not put.get("store"):
+                put["store"] = sec.set_store(tree_store())
+            if "tx" in fds:
+                self._sync_tx()
+            roots = tree_roots()
+            if "code" in fds:
+                self._sync_code(put, roots)
+            if roots != put.get("roots") and sec.set_roots(roots):
+                put["roots"] = roots
+            put.pop("failed", None)
+        except (OSError, ValueError) as e:
+            vitals.counted("selfprotect.Keeper._tree_sync", e)
+            if put.get("failed") != (err := f"{type(e).__name__}: {e}"[:200]):   # el mismo fallo, una vez
+                put["failed"] = err
+                self._event("self_tree_sync_failed", error=err)
+
+    def _sync_code(self, put: dict, roots: list) -> None:
+        """`code`, solo cuando puede haber cambiado: algo en las carpetas de esos ficheros (DirChanges), las raíces (una
+        carpeta de unidades que nace) o lo que este proceso tiene cargado. Una lista cada CODE_EVERY_S como mucho; en
+        reposo, ninguna."""
+        from arx.modules import events
+        dirs = self.__dict__.get("_code_dirs")
+        if dirs is None:
+            dirs = self.__dict__["_code_dirs"] = events.DirChanges()
+        now, sign = time.monotonic(), (list(roots), len(sys.modules))
+        if dirs.changed() or sign != put.get("code_sign"):
+            put["code_due"], put["code_sign"] = True, sign
+        if now < put.get("code_next", 0.0) or not (put.get("code_due") or (dirs.blind and now >= put["code_blind"])):
+            return
+        put["code_next"], put["code_blind"] = now + CODE_EVERY_S, now + CODE_BLIND_S
+        cache = self.__dict__.setdefault("_code_cache", {})
+        code = tree_code(cache)
+        with _CODE_LOCK:
+            code = {**code, **self._coming_code()}
+            wrote = code == put.get("code") or bool(self.sec.set_code(code))
+        if wrote:
+            put["code"] = code
+        # una carpeta que se empieza a vigilar ahora pudo cambiar mientras se leía: otra vez
+        new = dirs.watch({os.path.dirname(p) for p in cache.get("files") or ()} | {*treeops.UNIT_DIRS, treeops.PKG_DIR})
+        put["code_due"] = new or not wrote
+
+    def _coming_code(self) -> dict:
+        """Lo que está a punto de ser una unidad de Arx (_tree_replace), hasta que la lista siguiente la encuentre puesta."""
+        coming, now = self.__dict__.setdefault("_replacing", {}), time.monotonic()
+        for key in [k for k, (_kind, until) in coming.items() if now >= until]:
+            coming.pop(key)
+        return {k: kind for k, (kind, _until) in coming.items()}
+
+    def _sync_tx(self, noted: bool = False) -> None:
+        """`tx`: el gestor de paquetes de la transacción que avaló un gate (ANCHOR_PKG_TX), mientras sea el mismo proceso.
+        Lo escribe solo si cambia respecto a lo último que este gate puso en este conjunto. Sin ninguna en curso solo hay
+        otra si la anota este gate (`noted`) o viene en un conjunto que toma: no se leen las anclas en cada vuelta."""
+        from arx.modules import bpflsm
+        sec = self.sec
+        fds = getattr(sec, "fds", None)
+        if not isinstance(fds, dict) or "tx" not in fds:
+            return
+        last = self.__dict__.get("_tx_put")
+        if last is not None and last[0] is sec and not last[1] and not noted:
+            return
+        live = set()
+        for kind, pid, ticks in (sec.anchors() or {}):
+            if kind == bpflsm.ANCHOR_PKG_TX:
+                st = _stat(pid)
+                if st is not None and st[1] == ticks:
+                    live.add((pid, ticks))
+        if last is None or last[0] is not sec or last[1] != live:
+            if sec.set_tx(sorted(live)):
+                self.__dict__["_tx_put"] = (sec, live)
 
     def _sight_check(self) -> None:
         """P3 (rev-pinancla): cada SIGHT_EVERY_S, si lo que hay en /sys/fs/bpf es lo que hay en el núcleo. Un bpffs
@@ -5098,13 +5454,13 @@ class Keeper:
         self._record_set()
 
     def _carry_into(self, new, old, undo: bool = True, files: bool = True) -> bool:
-        """Lo de un conjunto de este gate en otro que lo sustituye (_repin, y al tomar el del gate anterior), antes de
-        soltar aquel (sin hueco): lo retenido como estaba (hold_file, gatesign: ningún repaso lo quita del nuevo antes de
-        que su dueño lo suelte o lo asiente), los ficheros (`files`: en uno recién hecho), los episodios y las anclas (la
-        ventana, kdump, los programas sellados…), los ids de lo del gate (su backend: los sigue guardando el nuevo antes
-        de que lo fije en él), el guardián registrado y lo negado aún sin leer. Si algo falla: False; con `undo` el
-        nuevo se quita y no se sigue; sin él (el de antes se va igual), cada paso se intenta y lo negado se pasa
-        siempre."""
+        """Lo de un conjunto de este gate en otro que lo sustituye (_repin, _regenerate, y al tomar el del gate
+        anterior), antes de soltar aquel (sin hueco): lo retenido como estaba (hold_file, gatesign: ningún repaso lo
+        quita del nuevo antes de que su dueño lo suelte o lo asiente), los ficheros (`files`: en uno recién hecho), los
+        episodios y las anclas (la ventana, kdump, los programas sellados…), los ids de lo del gate (su backend: los
+        sigue guardando el nuevo antes de que lo fije en él), lo de los árboles (carry_trees, las raíces lo último), el
+        guardián registrado y lo negado aún sin leer. Si algo falla: False; con `undo` el nuevo se quita y no se sigue;
+        sin él (el de antes se va igual), cada paso se intenta y lo negado se pasa siempre."""
         from arx.modules import bpflsm
         held = dict(old.__dict__.get("held") or {}) if isinstance(getattr(old, "__dict__", None), dict) else {}
 
@@ -5138,7 +5494,7 @@ class Keeper:
                 return False
             vitals.swallowed("selfprotect.Keeper._carry_into", e)
             ok = False
-        steps += [gate_ids, guardian]
+        steps += [gate_ids, lambda: new.carry_trees(old), guardian]
         for step in steps:
             try:
                 step()
@@ -5153,9 +5509,48 @@ class Keeper:
             self.__dict__.setdefault("_attempts_carry", []).extend(old.attempts())
         return ok
 
+    def _regenerate(self) -> bool:
+        """Un conjunto heredado en cuyo «ids» no cabe lo que esta versión le añade, ni va a caber (ids_prunable: no
+        queda nada de otro gate que soltar; uno de 16 sitios de una versión anterior), no se queda con los programas
+        de antes hasta reiniciar: el gate hace otro conjunto, le pasa todo (_carry_into), lo anota y suelta el de
+        antes, quitándolo (sigue registrado en él). Sin hueco: el nuevo guarda antes de que el viejo se quite, y el
+        backend del gate pasa en la misma vuelta (pin_due). No con un relevo en el de antes (una actualización en
+        curso: se intenta en la vuelta siguiente). True si quedó el nuevo."""
+        from arx.modules import bpflsm
+        old = self.sec
+        try:
+            left = old.ids_prunable() if old is not None and getattr(old, "pinned", False) is True else None
+        except (OSError, KeyError, AttributeError):
+            left = None
+        if not isinstance(left, int) or left > 0:
+            return False
+        who = getattr(old, "who", None)
+        if not isinstance(who, (set, frozenset)) or any(e[1] == bpflsm.ROLE_RELAY for e in who):
+            return False
+        if bpflsm.pin_root_ok() is not True:
+            return False
+        before, done = self.auth.get("set"), getattr(self, "_recorded", None)
+        new, _why = self._new_pinned(self._me())   # anotado antes de que guarde nada (intención, conjunto, anotado)
+        if new is None:
+            return False
+        if not self._carry_into(new, old):
+            self._restore_record(before, done)    # sigue el de antes: anotado como estaba
+            return False
+        self.sec, self.sec_state = new, "kernel"
+        self._mend_said = False
+        with contextlib.suppress(OSError):
+            old.unpin()
+        old.close()
+        print(tr("▸ gate: the set it inherited had no room for the maps of this version: the accounts' code secrets "
+                 "are now in a new set ({path}), with everything the other one guarded", path=new.path), flush=True)
+        self._event("self_set_renewed", old=os.path.basename(str(old.path or ""))[:40],
+                    path=os.path.basename(str(new.path or ""))[:40])
+        self._record_set()
+        return True
+
     def _restore_record(self, before, done) -> None:
-        """Un conjunto nuevo que no llegó a sustituir al de ahora: lo anotado vuelve a ser el de ahora, también en el
-        disco (si se puede)."""
+        """Un conjunto nuevo que no llegó a sustituir al de ahora (_repin, _regenerate, al tomar el del gate anterior):
+        lo anotado vuelve a ser el de ahora, también en el disco (si se puede)."""
         if isinstance(before, dict):
             self.auth["set"] = before
         else:
@@ -5352,6 +5747,8 @@ class Keeper:
             wait = min(MEND_WAIT_MAX_S, 2 * (getattr(self, "_mend_wait", None) or MEND_WAIT_S / 2))
             self._mend_wait, self._mend_next = wait, time.monotonic() + wait
             full = getattr(e, "errno", None) in (errno.E2BIG, errno.ENOSPC)
+            if full and upgrade and self._regenerate():
+                return                     # no iba a caber nunca: otro conjunto, con todo
             why = "no room in its ids" if full else f"{type(e).__name__}: {str(e)[:80]}"
             self.sec_state = f"kernel ({'old programs' if upgrade else 'not mended'}: {why})"
             if not getattr(self, "_mend_said", False):
@@ -6493,6 +6890,13 @@ class Keeper:
 
     def _leave_held(self, sec, reason: str | None) -> None:
         try:
+            if reason in TREE_PERMITTED_EXITS:
+                # los árboles de Arx: una salida con permiso (la protección apagada, quitar Arx con permiso, la ventana de una cuenta, la
+                # transacción del paquete): los programas de los árboles abren en el acto. Una caída no pasa por aquí
+                mark = getattr(sec, "leave_mark", None)
+                if callable(mark):
+                    with contextlib.suppress(OSError):
+                        mark(True)
             if reason not in ("off", "remove"):
                 with contextlib.suppress(OSError):
                     self._leave_to_guard(sec)
@@ -6535,7 +6939,7 @@ class Keeper:
         if not rest:
             for path in (_totp_path(), _totp_key_path()):
                 with contextlib.suppress(OSError):
-                    os.unlink(path)
+                    treeops.remove(path, missing_ok=False)
             return gone
         try:
             config.write_file(_totp_path(), json.dumps(self._totp_doc(rest), sort_keys=True))
@@ -6875,6 +7279,21 @@ class Keeper:
                 self.events.append({"at": time.time(), "action": "self_foreign_spared", "unit": unit,
                                     "pids": new[:20], "n": len(new), "what": what})
 
+    def vouched_proxies(self) -> list:
+        """El proxy de Arx de la configuración avalada ahora y, durante PROXY_CHANGE_S desde que cambia, también el de
+        antes: la orden que lo cambia guarda primero la configuración y después escribe (o quita) su drop-in."""
+        cfg = self.config_in_force(self.cfg)
+        net = cfg.get("network") if isinstance(cfg, dict) else None
+        proxy = net.get("proxy") if isinstance(net, dict) else None
+        seen = self.__dict__.get("_proxy_seen")
+        now = time.monotonic()
+        if seen is None:
+            seen = (proxy, None, 0.0)
+        elif seen[0] != proxy:
+            seen = (proxy, seen[0], now + PROXY_CHANGE_S)
+        self._proxy_seen = seen
+        return [proxy, seen[1]] if now < seen[2] else [proxy]
+
     def _audit_units(self, now: float | None = None) -> None:
         """Cada UNIT_CHECK_S: drop-ins y órdenes Exec* de arx.service, arx-gate.service y arx-dnsearly.service que Arx
         no puso (verificación final N3). Un aviso por cada cosa distinta que aparece."""
@@ -6884,7 +7303,7 @@ class Keeper:
         self._units_at = now
         told = self.__dict__.setdefault("_units_told", {})
         for unit in _identity_units():
-            dropins, execs = unit_foreign(unit, self.auth.get("unit_limits"))
+            dropins, execs = unit_foreign(unit, self.auth.get("unit_limits"), proxy=self.vouched_proxies())
             sig = (tuple(dropins), tuple(execs))
             if not dropins and not execs:
                 told.pop(unit, None)
@@ -8929,7 +9348,7 @@ class Keeper:
         """Los intentos de abrir lo guardado, cada uno con quien lo hizo según el núcleo (readerlog). Un proceso que hizo
         exec entre dos intentos son dos programas: un evento por cada uno. Lo que el núcleo no apuntó va sin decir de
         quién es, aunque el proceso siga ahí."""
-        from arx.modules import readerlog, secretreads
+        from arx.modules import bpflsm, readerlog, secretreads
         now, wall = time.monotonic(), time.time()
         try:
             got = self.rl.take() if getattr(self, "rl", None) is not None else {}
@@ -8949,6 +9368,11 @@ class Keeper:
                     continue
                 part = min(n, r["n"])
                 n, r["n"] = n - part, r["n"] - part
+                if a["sig"] == bpflsm.SECRET_MARK and _was_guard(r):
+                    # el guardián de antes de un reinicio: el vigía de ransomware (fanotify) recibe un descriptor de
+                    # cada fichero que el gate reescribe, y el núcleo se lo niega; como el de ahora (poll), sin aviso
+                    self.left_guard_tries = int(getattr(self, "left_guard_tries", 0) or 0) + part
+                    continue
                 if k not in known:
                     known[k] = (now, secretreads.look(r, getattr(self.rl, "scripts", None)))
                 out.append({**base, "comm": r["comm"], "exe": None, **known[k][1], "n": part, "target": r["ino"],
@@ -9531,6 +9955,7 @@ class Keeper:
             return
         try:
             put(bpflsm.ANCHOR_PKG_TX, mgr, st[1], _boot_clock(), bytes(32), only=True)
+            self._sync_tx(noted=True)          # ya: el gestor sigue en cuanto se le contesta
         except OSError as _err:
             vitals.counted("selfprotect.Keeper._note_package_tx", _err)
 
@@ -10172,7 +10597,7 @@ class Keeper:
             lookup = getattr(self, "authored", None)
             reply = {"ok": True, "authored": lookup(req.get("dev"), req.get("ino")) if lookup else None}
         else:
-            if op == "wrote":
+            if op in ("wrote", "tree_remove", "tree_replace"):
                 # un guardián recién arrancado que el gate aún no reconoce: lo de systemd se relee aquí, antes del
                 # cerrojo del estado (S1), para que lo reconozca desde su primer anuncio
                 is_service_now(pid)
@@ -10191,6 +10616,10 @@ class Keeper:
                                    channel=str(req.get("channel") or accounts.LOCAL)[:40])
         elif op == "grant_check":
             reply = self._grant_check(req, pid)
+        elif op == "tree_remove":     # árboles de Arx: lo que una orden de Arx borra en un sitio de Arx (treeops)
+            reply = self._tree_remove(req, pid)
+        elif op == "tree_replace":    # árboles de Arx: la unidad que una orden de Arx pone (safepath.put)
+            reply = self._tree_replace(req, pid)
         elif op == "wrote":
             reply = self._wrote(req, pid)
         elif op == "base":   # C1: la base de lo que una orden va a escribir
@@ -10453,8 +10882,9 @@ class Keeper:
                      # gatesign: el conjunto de este arranque sin sitio para una llave que firma (hasta reiniciar)
                      "keys_full": getattr(getattr(self, "signer", None), "full", None),
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
+                     "left_guard_tries": int(getattr(self, "left_guard_tries", 0) or 0),
                      # el proxy de la configuración que avala este gate (keep_units reconoce así el drop-in de Arx)
-                     "proxy": ((self.cfg.get("network") or {}).get("proxy") if isinstance(self.cfg, dict) else None),
+                     "proxy": (proxies := self.vouched_proxies())[0], "proxies": proxies,
                      # M1: los servidores de salida del sistema que Arx nunca corta, y la siembra única
                      "egress_hosts": self.egress_trusted(), "egress_seeded": self.auth.get("egress_seeded"),
                      # B1: la transacción del paquete cuya bajada se negó (upgrade_permit.refused_here)
@@ -11843,6 +12273,143 @@ class Keeper:
             return {"ok": False, "why": "account"}
         return {"ok": True, "account": g["account"], "perm": perm, "channel": g["channel"], "factor": g["factor"],
                 "full": g["full"]}
+
+    def _tree_free(self, pid) -> bool:
+        """¿Le deja el núcleo sin pedir nada? La ventana de una cuenta y la transacción del paquete que avaló un gate."""
+        from arx.modules import upgrade_permit
+        if float(getattr(self, "unlocked_until", 0) or 0) > time.time():
+            return True
+        put = self.__dict__.get("_tx_put")
+        return bool(put) and put[0] is getattr(self, "sec", None) \
+            and any(upgrade_permit._in_transaction(pid, mgr, born) for mgr, born in put[1])
+
+    def _tree_who(self, req: dict, pid, hardens: bool = False) -> tuple[str | None, dict | None]:
+        """(None, el pase o None) si a ese proceso se le deja borrar o poner algo de Arx; si no, («grant» o «wait», None). El
+        guardián y sus tareas, la ventana de una cuenta, la transacción avalada, un pase vivo, un servidor sin cuentas y,
+        comprobado que es Arx: lo que endurece (`hardens`) y las órdenes que lanza el paquete desde su gestor de verdad."""
+        if is_service(pid) or maintenance_child(pid) or self._tree_free(pid) or not self.accts.get("accounts"):
+            return None, None
+        g = self._grant(req.get("grant"), pid)
+        if g is not None and g.get("perm") not in ("self", "activate"):
+            return None, g
+        why = _is_arx_order(self, pid)
+        if why == arxprog.PENDING:
+            return "wait", None
+        if why is None and (hardens or _package_order(pid)):
+            return None, None
+        self._event("self_tree_refused", path=str(req.get("path"))[:300], what=str(req.get("what") or "replace")[:16],
+                    peer=pid, comm=_comm(pid) if pid else None, own=why is None)
+        return "grant", None
+
+    def _tree_name(self, path, free: bool) -> dict | None:
+        """¿Es `path` una ruta que se puede autorizar? None si lo es. Si no: «path», o adelante (`direct`) para quien no
+        necesita autorización (_tree_free)."""
+        if isinstance(path, str) and path.startswith("/") and "\0" not in path and len(path) <= 4096 \
+                and len(os.fsencode(os.path.basename(path))) < TREE_NAME_BYTES \
+                and treeops._real(path) == path and treeops.protected(path) and path not in treeops.trees() \
+                and not treeops.store_class(path) and treeops.tree_of(path) != os.path.realpath(treeops.PKG_DIR) \
+                and os.path.basename(path) != treeops.TMP_NAME:
+            return None
+        return {"ok": True, "direct": True} if free else {"ok": False, "why": "path"}
+
+    def _tree_let(self, pid, path: str, src_ino: int | None = None) -> str | None:
+        """La autorización de una vez en el núcleo para ese proceso y ese nombre. None si está puesta; si no, por qué."""
+        from arx.modules import bpflsm
+        allow = self._tree_allow()
+        st = _stat(pid) if isinstance(pid, int) else None
+        if allow is None or st is None:
+            return "set"
+        try:
+            fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError:
+            return "path"
+        try:
+            ino, kdev = os.fstat(fd).st_ino, bpflsm.kernel_dev_of(fd)
+        finally:
+            os.close(fd)
+        until = time.monotonic_ns() + TREE_ALLOW_NS
+        try:
+            args = (pid, st[1], ino, kdev, os.path.basename(path), until)
+            allow(*args) if src_ino is None else allow(*args, src_ino)
+        except (OSError, ValueError) as e:
+            return f"set: {type(e).__name__}"
+        if isinstance(self.__dict__.get("_tree_put"), dict):
+            self.__dict__["_tree_put"]["allow"] = until      # si no la gasta, la quita la vuelta de después
+        return None
+
+    def _tree_remove(self, req: dict, pid) -> dict:
+        """Árboles de Arx: una orden de Arx (el CLI, como root) va a borrar algo de un sitio de Arx. Si puede (_tree_who), el
+        gate le deja en el núcleo una autorización de una vez para ESE nombre en ESE directorio y para ESE proceso (por pid
+        y nacimiento), unos segundos. Nunca lo de la clase (a), una raíz, su directorio de temporales ni el programa del
+        paquete (eso, la transacción del paquete). Terminar la pausa o el aprendizaje no pide cuenta. El gate no borra él: no
+        escribe fuera de /var/lib/arx."""
+        what, path = req.get("what"), req.get("path")
+        if what not in ("unlink", "rmdir"):
+            return {"ok": False, "why": "path"}
+        no = self._tree_name(path, self._tree_free(pid))
+        if no is not None:
+            return no
+        if self._tree_allow() is None:
+            return {"ok": False, "why": "set"}
+        why, g = self._tree_who(req, pid, hardens=what == "unlink" and path in _no_account_paths())
+        why = why or self._tree_let(pid, path)
+        if why:
+            return {"ok": False, "why": why}
+        self._event("self_tree_removed", path=path[:300], what=what, peer=pid, account=(g or {}).get("account"))
+        return {"ok": True}
+
+    def _tree_replace(self, req: dict, pid) -> dict:
+        """Árboles de Arx: una orden de Arx va a poner una unidad de Arx (o algo de sus drop-ins). El temporal ya está escrito y
+        cerrado en un directorio de unidades: desde aquí nadie lo abre para escribir (`code`), nadie lo tiene abierto así
+        (_no_writer) y su contenido es el que dice la orden. La autorización vale para ese proceso, ese nombre y ese inodo."""
+        from arx.modules import bpflsm
+        path, tmp, want = req.get("path"), req.get("tmp"), req.get("sha256")
+        no = self._tree_name(path, self._tree_free(pid))
+        if no is not None:
+            return no
+        if self._tree_allow() is None:
+            return {"ok": False, "why": "set"}
+        if not treeops.unit_path(path) or not isinstance(tmp, str) or "\0" in tmp or len(tmp) > 4096 \
+                or treeops._real(tmp) != tmp or not (treeops.unit_dir(os.path.dirname(tmp))
+                                                     or os.path.dirname(tmp) == os.path.dirname(path)):
+            return {"ok": False, "why": "path"}
+        # los drop-ins de la autoprotección, con su texto exacto: endurecen (protect on con el conjunto ya puesto)
+        text = dropins().get(path)
+        hardens = text is not None and want == hashlib.sha256(text.encode()).hexdigest()
+        why, g = self._tree_who(req, pid, hardens=hardens)
+        if why:
+            return {"ok": False, "why": why}
+        try:
+            fd = os.open(tmp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            return {"ok": False, "why": "path"}
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_size > UNIT_MAX:
+                return {"ok": False, "why": "path"}
+            with contextlib.suppress(OSError):   # sin su generación (un sistema de ficheros raro) no entra en `code`
+                key = bpflsm.file_key(bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino, bpflsm.file_generation(fd))
+                with _CODE_LOCK:
+                    self.__dict__.setdefault("_replacing", {})[key] = (bpflsm.CODE_OWN, time.monotonic() + REPLACING_S)
+                    self.sec.add_code(key, bpflsm.CODE_OWN)
+                if isinstance(self.__dict__.get("_tree_put"), dict):
+                    self.__dict__["_tree_put"]["code_due"] = True
+            got = hashlib.sha256(os.pread(fd, UNIT_MAX + 1, 0)).hexdigest()
+            if not _no_writer(fd) or got != want:
+                return {"ok": False, "why": "path"}
+        except OSError:
+            return {"ok": False, "why": "path"}
+        finally:
+            os.close(fd)
+        why = self._tree_let(pid, path, st.st_ino)
+        if why:
+            return {"ok": False, "why": why}
+        self._event("self_tree_written", path=path[:300], peer=pid, account=(g or {}).get("account"), sha256=got)
+        return {"ok": True}
+
+    def _tree_allow(self):
+        """Quien deja en el conjunto fijado la autorización de una vez (SecretGuard.allow_once), o None sin él."""
+        return getattr(getattr(self, "sec", None), "allow_once", None)
 
     def _memory_restart_check(self, req: dict, pid=None) -> dict:
         """¿El guardián de esa invocación anunció, hace menos de MEMORY_RESTART_S, un reinicio por memoria con ese valor?
@@ -16118,7 +16685,7 @@ def remove_dropin() -> bool:
         if os.path.exists(path):
             _retire_own(path)          # Arx quita lo suyo: que la base no lo eche en falta
         try:
-            os.unlink(path)
+            treeops.remove(path, missing_ok=False)
             removed = True
         except FileNotFoundError:
             continue   # no estaba
@@ -16381,6 +16948,11 @@ def _kdump_event_finding(e: dict) -> dict:
             "fp_key": f"kernel_code_window|left|{at}"}
 
 
+def _tree_mark() -> int:
+    from arx.modules import bpflsm
+    return bpflsm.TREE_MARK
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     from arx import accounts
@@ -16519,6 +17091,8 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("mount cgroup2 again, which changes the options of the whole system") if e.get("sig") == bpflsm.CGOPTS_MARK \
                 else tr("make, in bpffs, something named like the sets that guard those secrets") \
                 if e.get("sig") == 246 \
+                else tr("remove, empty, move, link or write over Arx's own files, its units or the code it runs") \
+                if e.get("sig") == _tree_mark() \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
             why = tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \
                 else tr("only Arx's gate makes those sets, and the one there keeps the place while Arx runs") \
@@ -16528,6 +17102,8 @@ def findings(events: list[dict]) -> list[dict]:
                 if e.get("sig") == 248 \
                 else tr("a TPM user is what its signed package installed, unchanged: the package manager replaces it, "
                         "nobody writes over it") if e.get("sig") == 247 \
+                else tr("only Arx's gate and guardian change them, an account's window or the verified package "
+                        "transaction") if e.get("sig") == _tree_mark() \
                 else tr("systemd (PID 1) sets the options of cgroup2 when the system starts; nobody else changes them "
                         "afterwards, and Arx keeps the ones that were set. If it was systemd-remount-fs (/sys/fs/cgroup "
                         "in /etc/fstab), nothing is lost: those options are already set; the line can go from "
@@ -16770,6 +17346,35 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("the witnesses no longer recognize this server's signature (it has to be paired "
                                   "again): someone with root may be trying to speak for Arx"),
                         "fp_key": f"self_tamper|signkey|{e.get('key')}|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_tree_removed":   # árboles de Arx: una orden de Arx borró algo suyo, con la autorización del gate
+            out.append({"sev": "info", "kind": "self_authorized",
+                        "detail": tr("{who} removed {path} from Arx's files, with the gate's authorization",
+                                     who=e.get("account") or tr("Arx's guardian or the window"),
+                                     path=str(e.get("path") or "?")[:200]),
+                        "fp_key": f"self_tree|removed|{e.get('path')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_tree_written":
+            out.append({"sev": "info", "kind": "self_authorized",
+                        "detail": tr("{who} wrote {path}, one of Arx's units, with the gate's authorization",
+                                     who=e.get("account") or tr("Arx's guardian or the window"),
+                                     path=str(e.get("path") or "?")[:200]),
+                        "fp_key": f"self_tree|written|{e.get('path')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_tree_sync_failed":
+            out.append({"sev": "high", "kind": "self_guard_incomplete",
+                        "detail": tr("Arx's gate could not tell the kernel all it guards of Arx's files ({err}): it tries again "
+                                     "by itself every round", err=str(e.get("error") or "?")[:200]),
+                        "fp_key": f"self_tree|sync|{str(e.get('error') or '?')[:40]}|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_tree_refused" and e.get("own"):   # una orden de Arx, sin cuenta: ella misma dijo cómo seguir
+            out.append({"sev": "info", "kind": "self_refused",
+                        "detail": tr("an Arx command (pid {pid}) needed an Arx account to change {path}: nothing was changed",
+                                     pid=e.get("peer"), path=str(e.get("path") or "?")[:200]),
+                        "fp_key": f"self_tree|own_refused|{e.get('path')}|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_tree_refused":   # árboles de Arx: alguien sin cuenta quiso que el gate le dejara borrar algo de Arx
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("{comm} (pid {pid}) tried to remove {path} from Arx's files without an Arx account: "
+                                     "the kernel kept refusing it", comm=e.get("comm") or "?", pid=e.get("peer"),
+                                     path=str(e.get("path") or "?")[:200]),
+                        "why": tr("Arx's files change only through Arx and its accounts"),
+                        "fp_key": f"self_tamper|tree_refused|{e.get('path')}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_reseal_unused":   # Y3: el permiso se consultó, pero no se instaló otra versión
             out.append({"sev": "med", "kind": "self_tamper",
                         "detail": tr("the permit to go back to another version or to remove Arx was used, but the "
@@ -17216,6 +17821,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("usually another process held the place of those sets when the gate started (look at "
                                   "the critical about the sets in /sys/fs/bpf); the gate tried again by itself"),
                         "fp_key": f"self_tamper|set_pinned|{e.get('path')}"})
+        elif a == "self_set_renewed":   # el heredado no tenía sitio para los mapas de esta versión
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("Arx's gate moved the accounts' code secrets to a new pinned set ({path}): the one "
+                                     "it inherited ({old}) had no room for the maps of this version",
+                                     path=e.get("path") or "?", old=e.get("old") or "?"),
+                        "why": tr("a set made by an earlier version, with fewer places; the new one guards everything "
+                                  "the other did, and the other one was removed"),
+                        "fp_key": f"self_tamper|set_renewed|{e.get('path')}"})
         elif a == "self_secrets_unlisted":   # rev-gatepin8 (G3): un fichero de secretos que ningún conjunto vivo guarda
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("Arx's gate found a secrets file that the set left by a previous gate does not "
@@ -17611,7 +18224,7 @@ def limits_cmd(args) -> int:
                     raise OSError(path)
             else:
                 with contextlib.suppress(FileNotFoundError):
-                    os.unlink(path)
+                    treeops.remove(path, missing_ok=False)
         except OSError as e:
             print(tr("⚠ The gate took the limits, but their drop-in could not be written ({e}).", e=e))
             return 1
@@ -17863,7 +18476,7 @@ def revert_cmd(ask=None) -> int:
                 value, path = now["files"][key], _watched_path(key)
                 if value is None:
                     try:
-                        os.unlink(path)
+                        treeops.remove(path, missing_ok=False)
                     except FileNotFoundError:
                         pass
                 else:
@@ -18247,9 +18860,13 @@ def run(args) -> int:
         if not r or not r.get("ok"):
             print(tr("The gate did not open the window (is arx-gate running?)."))
             return 1
-        remove_dropin()   # la ventana deja parar con systemctl; al cerrarla, se vuelve a poner
+        dropin = remove_dropin()   # la ventana deja parar con systemctl; al cerrarla, se vuelve a poner
         if gate_tainted():   # verificación O-N3: el guardián no acepta las ventanas de este gate
             print(tainted_text())
+            return 1
+        if not dropin:
+            print(tr("⚠ The window is open for {m} min, but the systemd drop-in that keeps Arx from being stopped could not be "
+                     "removed: run the same order again", m=minutes))
             return 1
         print(tr("✓ Open for {m} min: you can stop or restart Arx now (systemctl stop|restart arx). It closes by "
                  "itself; to close it now:  arx protect lock", m=minutes))
@@ -18265,7 +18882,10 @@ def run(args) -> int:
     if not ok:
         print("⚠ " + why)
         return 1
-    remove_dropin()
+    if not remove_dropin():
+        print(tr("⚠ Self-protection is off, but the systemd drop-in that keeps Arx from being stopped could not be removed: "
+                 "run the same order again"))
+        return 1
     print(tr("✓ Self-protection off. Arx can be stopped like any service; it still reports who stops it."))
     return 0
 
@@ -19671,7 +20291,7 @@ def _start_relay(relay: dict) -> str | None:
     digest = accepted_pyz_digest()
     spec = f"{digest[0]}:{digest[1]}" if isinstance(digest, tuple) else "none:" + digest.replace(" ", "_")[:120]
     with contextlib.suppress(OSError):
-        os.unlink(gaterelay.STATE)
+        treeops.remove(gaterelay.STATE, missing_ok=False)
     sets = [a for p in sorted(relay) for a in ("--set", p)]
     try:
         r = runcmd.run(["systemd-run", f"--unit={gaterelay.UNIT}", "--service-type=notify", "--collect", "--quiet",
@@ -20196,7 +20816,7 @@ def _unsaved_mark(info: dict) -> bool:
             done = True
         except OSError:
             with contextlib.suppress(OSError):
-                os.unlink(run)
+                treeops.remove(run, missing_ok=False)
     if state is not None:
         try:
             fd = os.open(state, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
@@ -20310,7 +20930,7 @@ def _unsaved_clear() -> None:
     for path in _unsaved_paths():
         if path is not None:
             with contextlib.suppress(OSError):
-                os.unlink(path)
+                treeops.remove(path, missing_ok=False)
 
 
 def _at(t) -> str:
@@ -20469,6 +21089,9 @@ def _dropin_dirs(unit: str) -> list[str]:
     return [os.path.join(root, n) for root in UNIT_DROPIN_ROOTS for n in names]
 
 
+PROXY_CHANGE_S = 60.0   # lo que puede tardar la orden que cambia el proxy en poner su drop-in tras la configuración
+
+
 def foreign_dropins(unit: str, accepted: dict | None = None, proxy=None) -> list[str]:
     """Los drop-ins de una unidad de Arx que Arx no puso: los que systemd ya leyó (unit_foreign) y los que esperan en
     sus directorios a la próxima lectura. El de los topes que aceptó una cuenta, con su contenido, es de Arx; el del
@@ -20476,7 +21099,7 @@ def foreign_dropins(unit: str, accepted: dict | None = None, proxy=None) -> list
     own = {"arx.service": DROPIN, "arx-dnsearly.service": DROPIN_DNS, "arx-gate.service": DROPIN_GATE}.get(unit)
     mine = dropin_limits(unit) if own_limits_dropin(unit, accepted) else None
     proxy_own = service_proxy_dropin() if unit == "arx.service" and _proxy_dropin_is(proxy) else None
-    found = set(unit_foreign(unit, accepted)[0])
+    found = set(unit_foreign(unit, accepted, proxy=proxy)[0])
     for d in _dropin_dirs(unit):
         try:
             names = os.listdir(d)
@@ -20512,14 +21135,17 @@ def service_proxy_dropin() -> str:
 
 
 def _proxy_dropin_is(proxy) -> bool:
-    """¿El drop-in del proxy de arx.service tiene el texto exacto que sale de ese proxy (el que avala el gate)?"""
+    """¿El drop-in del proxy de arx.service tiene el texto exacto que sale de ese proxy (el que avala el gate)? Con una
+    lista de dos (Keeper.vouched_proxies: el de ahora y el de antes de un cambio de hace nada), vale el de cualquiera, y
+    que ya no esté: systemd nombra el que se quitó hasta que vuelve a leer sus unidades."""
     from arx.modules import service
-    want = service.proxy_dropin_text(proxy if isinstance(proxy, str) else None)
-    if want is None:
-        return False
+    proxies = list(proxy) if isinstance(proxy, (list, tuple)) else [proxy]
+    wants = [t.encode() for p in proxies if (t := service.proxy_dropin_text(p if isinstance(p, str) else None))]
     try:
         with open(service.PROXY_DROPIN, "rb") as f:
-            return f.read(4096) == want.encode()
+            return f.read(4096) in wants
+    except FileNotFoundError:
+        return len(proxies) > 1
     except OSError:
         return False
 
@@ -20648,7 +21274,7 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     if unknown:
         accepted = {u: p for u in LIMITS_UNITS.values() if (p := plausible_limits(u))}
     removed, stuck, proxies = [], [], []
-    proxy = None if blind else st.get("proxy")
+    proxy = None if blind else st.get("proxies") or st.get("proxy")
     for unit in (*_identity_units(), ARX_SLICE):   # S1: también los del slice de Arx (set-property arx.slice…)
         for path in foreign_dropins(unit, accepted, proxy=proxy):
             if blind and unit == "arx.service" and path == service_proxy_dropin():
@@ -20656,7 +21282,7 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
             if _only_proxy(path):
                 proxies.append(path)
             try:
-                os.unlink(path)
+                treeops.remove(path, missing_ok=False)
                 removed.append(path)
             except FileNotFoundError:
                 continue
@@ -20666,7 +21292,7 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     if removed:
         for d in sorted({os.path.dirname(p) for p in removed}):
             with contextlib.suppress(OSError):
-                os.rmdir(d)          # solo si quedó vacío
+                treeops.rmdir(d)          # solo si quedó vacío
         _daemon_reload()
     from arx.modules import gate, service
     mended = service.mended_findings()   # antes: systemd toma una unidad vacía por enmascarada, y `unmask` la borraría
