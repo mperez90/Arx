@@ -640,8 +640,9 @@ def _resolve_dirs_safely(path: str) -> str | None:
 
 
 def _proc_fd_reopen(pfd: int) -> int | None:
+    from arx.modules import fusefence
     try:
-        return os.open(f"/proc/self/fd/{pfd}", READ)
+        return fusefence.quiet(os.open(f"/proc/self/fd/{pfd}", READ))
     except OSError:
         return None
 

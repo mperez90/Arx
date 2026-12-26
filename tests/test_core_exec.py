@@ -1252,7 +1252,7 @@ class ExecWatchTests(unittest.TestCase):
         import signal
         tree = {4242: [5000], 5000: [5001]}
         stopped = []
-        with mock.patch.object(self.x, "descendants", lambda pid: [c for p in (4242, 5000) for c in tree.get(p, [])]), \
+        with mock.patch.object(self.x, "descendants", lambda pid, _until=None: [c for p in (4242, 5000) for c in tree.get(p, [])]), \
                 mock.patch.object(self.x, "_stat", lambda pid: (0, 100 + pid)), \
                 mock.patch.object(self.x.os, "readlink", lambda path: "/usr/bin/sleep" if "5001" in path else "/usr/bin/dash"), \
                 mock.patch.object(self.x.os, "kill", lambda pid, sig: stopped.append((pid, sig))):
@@ -1285,9 +1285,9 @@ class ExecWatchTests(unittest.TestCase):
     def test_a_fork_loop_cannot_hang_arx(self):
         """A#7: el repaso de /proc tiene tope de procesos y de tiempo; lo que quede lo atrapa el cgroup congelado."""
         many = list(range(6000, 9000))
-        self.assertEqual(len(self._freeze_with_own_clock(lambda pid: many, 0.0)), self.x.MAX_FAMILY)
+        self.assertEqual(len(self._freeze_with_own_clock(lambda pid, _until: many, 0.0)), self.x.MAX_FAMILY)
         born = iter(range(6000, 9000))          # en cada repaso aparecen dos más
-        family = self._freeze_with_own_clock(lambda pid: [next(born), next(born)], self.x.FREEZE_BUDGET_S * 0.6)
+        family = self._freeze_with_own_clock(lambda pid, _until: [next(born), next(born)], self.x.FREEZE_BUDGET_S * 0.6)
         self.assertEqual([m["pid"] for m in family], [6000, 6001])          # gastado el tiempo, no sigue
 
     def test_the_isolated_scope_is_frozen_so_no_outside_sigcont_wakes_it(self):

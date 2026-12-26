@@ -646,6 +646,18 @@ def _kernel_guarded(st) -> bool:
         return False
 
 
+def quiet(fd: int) -> int:
+    """El mismo descriptor, sin que leer por él cambie la hora de lectura del fichero (O_NOATIME, puesto ya abierto: si
+    no se puede, se lee igual). Esa hora es una prueba, y la de un señuelo es un aviso: la lectura de Arx no la toca.
+    Solo pueden el dueño y root."""
+    try:
+        import fcntl
+        fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NOATIME)
+    except (ImportError, AttributeError, OSError):
+        pass
+    return fd
+
+
 def _reopen(pfd: int, flags: int, pid: int | None) -> int | None:
     """De un O_PATH (cuyo montaje se mira primero) a un descriptor con `flags`. Cierra `pfd`. Para leer, solo un fichero
     regular o un directorio (abrir un dispositivo ya tiene efecto: /dev/watchdog)."""
@@ -660,6 +672,7 @@ def _reopen(pfd: int, flags: int, pid: int | None) -> int | None:
                 return _no("type")
             if _stat.S_ISREG(mode) and _kernel_guarded(st):
                 return _no("guarded")   # B111b: lo que el núcleo guarda para el gate no lo abre nadie más de Arx
+            return quiet(os.open(f"/proc/self/fd/{pfd}", flags))
         return os.open(f"/proc/self/fd/{pfd}", flags)
     except OSError as e:
         return _no(_errwhy(e))
