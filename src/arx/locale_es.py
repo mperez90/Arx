@@ -13177,6 +13177,33 @@ ES = {
     "load a BPF program that reads the kernel's memory": "cargar un programa de BPF que lee la memoria del núcleo",
     "load a BPF program that writes in the memory of other processes":
         "cargar un programa de BPF que escribe en la memoria de otros procesos",
+    "open a whole disk in raw": "abrir en crudo un disco entero",
+    "a disk opened in raw gives every file in it, and what the swap keeps, to whoever reads it":
+        "un disco abierto en crudo le da a quien lo lee todos sus ficheros y lo que guarda el swap",
+    "if this server needs it: sudo arx protect modules unlock --minutes 10, and start it":
+        "si este servidor lo necesita: sudo arx protect modules unlock --minutes 10, y arráncalo",
+    "if this server needs it: sudo arx accept <id>": "si este servidor lo necesita: sudo arx accept <id>",
+    "Arx lets it through in its first week here ({n} day(s) left); after that, the kernel refuses it":
+        "Arx lo deja pasar en su primera semana aquí (quedan {n} días); después, el núcleo lo niega",
+    ", in the container {name}": ", en el contenedor {name}",
+    ", in a container": ", en un contenedor",
+    "{comm} (pid {pid}, uid {uid}){where} opened a whole disk in raw ({n} time(s))":
+        "{comm} (pid {pid}, uid {uid}){where} abrió en crudo un disco entero ({n} vez/veces)",
+    "the kernel stopped {comm} (pid {pid}, uid {uid}){where} when it tried to {what} ({n} time(s))":
+        "el núcleo frenó a {comm} (pid {pid}, uid {uid}){where} cuando intentó {what} ({n} vez/veces)",
+    "whole disks opened in raw, by {names}": "discos enteros abiertos en crudo, por {names}",
+    "it did it in the first week of self-protection; to see what Arx keeps: sudo arx protect status":
+        "lo hizo en la primera semana de la autoprotección; para ver lo que Arx guarda: sudo arx protect status",
+    "  whole disks    Arx is learning which services open them in raw ({n} day(s) left); after that it waits for a window":
+        "  discos enteros Arx aprende qué servicios los abren en crudo (quedan {n} días); después, esperan a una ventana",
+    "  whole disks    opening the ones with Arx's files or the swap in raw waits for a window":
+        "  discos enteros abrir en crudo los que tienen los ficheros de Arx o el swap espera a una ventana",
+    "log and alert (after its first week, the kernel refuses it)":
+        "registrar y avisar (pasada su primera semana, el núcleo lo niega)",
+    "a disk opened in raw gives every file in it: the kernel asks for a window, and a service of this server that needs it is "
+    "accepted once":
+        "un disco abierto en crudo da todos sus ficheros: el núcleo pide una ventana, y un servicio de este servidor que lo "
+        "necesite se acepta una vez",
     "hibernation": "la hibernación",
     "it was in use while an Arx account had the window open":
         "estaba en uso mientras una cuenta de Arx tenía la ventana abierta",

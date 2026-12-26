@@ -3,7 +3,7 @@
 Los programas de coreguard y procguard deciden al abrirse cada cosa. Cuando el gate los pone, cuando se cierra una ventana y
 una vez por hora, el gate mira los descriptores de cada proceso y dice cuáles tienen ya abierto:
 
-  · la memoria del núcleo (/proc/kcore), la física (/dev/mem, /dev/port) o el swap;
+  · la memoria del núcleo (/proc/kcore), la física (/dev/mem, /dev/port), el swap o uno de los discos de rawdisk;
   · los ficheros de tracefs que ponen sondas, para escribir;
   · /proc/sysrq-trigger y los que retiran una página de memoria, para escribir;
   · la memoria de un proceso de Arx (/proc/<pid>/mem).
@@ -27,20 +27,20 @@ import time
 from arx import cgroupfs, redact, textio
 from arx.i18n import tr
 from arx.modules import coreguard as cg
-from arx.modules import fusefence, procguard, vitals
+from arx.modules import fusefence, procguard, rawdisk, vitals
 
 EVERY_S = 3600.0
 PAUSE_S = 0.001                 # entre un proceso y el siguiente
 MAX_HELD, MAX_TABLES = 32, 64
 KCMP, KCMP_FILES = {"x86_64": 312, "aarch64": 272}, 2
-READ, WRITE, ANY = 1, 2, 3
+READ, WRITE, ANY, IOCTL = 1, 2, 3, 4            # IOCTL: abierto solo para eso, ni para leer ni para escribir
 O_PATH_FLAG = 0o10000000        # en fdinfo: un descriptor que no sirve para leer ni para escribir
 NOT_FILES = ("socket:[", "pipe:[", "anon_inode:")
 KERNEL_NODES = ((1, 1), (1, 2), (1, 4))         # /dev/mem, /dev/kmem y /dev/port
 MEM_FILE = re.compile(r"/(\d+)/mem(?: \(deleted\))?\Z")
 TRACEFS_DIRS = ("/sys/kernel/tracing", "/sys/kernel/debug/tracing")
 SYSRQ, PAGE, ARX, OWN = "sysrq", "page", "arx", "arx-proc"       # lo que no es un código de coreguard
-CODES = {cg.NAMES[c]: c for c in (cg.KCORE, cg.DEVMEM, cg.SWAP, cg.PROBE)}
+CODES = {cg.NAMES[c]: c for c in (cg.KCORE, cg.DEVMEM, cg.SWAP, cg.PROBE, cg.DISK)}
 KFILES = {code: SYSRQ if code == procguard.SYSRQ_FILE else PAGE for code, _deny in procguard.KERNEL_FILES.values()}
 UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/run/systemd/transient", "/run/systemd/generator.early",
              "/run/systemd/generator", "/run/systemd/generator.late", "/usr/local/lib/systemd/system",
@@ -51,9 +51,10 @@ UNITS_TTL_S = 60.0
 
 # ── qué es cada fichero ──────────────────────────────────────────────────────
 class Watched:
-    """Lo que se busca, como está ahora en este servidor. `arx`: los procesos cuya memoria se mira."""
+    """Lo que se busca, como está ahora en este servidor. `arx`: los procesos cuya memoria se mira; `nodes`: los dispositivos de
+    swap y los discos (coreguard.CoreGuard.nodes)."""
 
-    def __init__(self, arx=(), proc: str = "/proc"):
+    def __init__(self, arx=(), proc: str = "/proc", nodes: dict[int, int] | None = None):
         self.proc = proc
         # número de inodo → [(sistema de ficheros, qué es, en qué modo)]
         self.files: dict[int, list[tuple[int, str, int]]] = {}
@@ -63,7 +64,7 @@ class Watched:
         for d in TRACEFS_DIRS:
             for name in cg.PROBE_FILES:
                 self._add(f"{d}/{name}", cg.TRACEFS_MAGIC, cg.NAMES[cg.PROBE], WRITE)
-        self.swap_devs, self.swap_files = cg.swap_ids(), swap_files()
+        self.nodes, self.swap_files = dict(nodes or {}), swap_files()
         self.threads: set[int] = set()
         for pid in arx:
             try:
@@ -85,9 +86,11 @@ class Watched:
             return None
         mode, ino, dev, node = got
         if stat.S_ISCHR(mode):
-            return (cg.NAMES[cg.DEVMEM], ANY) if (os.major(node), os.minor(node)) in KERNEL_NODES else None
-        if stat.S_ISBLK(mode):
-            return (cg.NAMES[cg.SWAP], READ) if os.major(node) << 20 | os.minor(node) in self.swap_devs else None
+            if (os.major(node), os.minor(node)) in KERNEL_NODES:
+                return cg.NAMES[cg.DEVMEM], ANY
+        if stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+            code = self.nodes.get(os.major(node) << 20 | os.minor(node) | (rawdisk.CHAR if stat.S_ISCHR(mode) else 0))
+            return (cg.NAMES[code], READ if code == cg.SWAP else ANY | IOCTL) if code else None
         if not stat.S_ISREG(mode):
             return None
         if (dev, ino) in self.swap_files:
@@ -193,7 +196,7 @@ def _held(watched: Watched, base: str, n: str, here) -> tuple[str, str] | None:
         flags = int(cg._fdinfo(f"{base}/fdinfo/{n}").get("flags", ""), 8)
     except ValueError:
         return None                     # lo cerró mientras tanto
-    mode = {os.O_RDONLY: READ, os.O_WRONLY: WRITE, os.O_RDWR: ANY}.get(flags & os.O_ACCMODE, 0)
+    mode = {os.O_RDONLY: READ, os.O_WRONLY: WRITE, os.O_RDWR: ANY}.get(flags & os.O_ACCMODE, IOCTL)
     return (got[0], text) if mode & got[1] and not flags & O_PATH_FLAG else None
 
 
@@ -261,7 +264,7 @@ class Rules:
     def __init__(self, core, guard):
         self.flags = core.flags()
         self.ok = {k: struct.unpack("<I", v)[0] for k, v in (core.have.get("coreok") or {}).items()}
-        self.boxes = frozenset(core.base["boxes"]) if core.base else frozenset()
+        self.usual, self.met, self.nodes = core.usual, core.met, dict(core.nodes)
         self.kfiles = {what for code, what in KFILES.items() if guard is not None and guard.denies(code)}
         self.daemons = guard.daemons if guard is not None else frozenset()
 
@@ -276,9 +279,13 @@ class Rules:
         flags = self.flags.get(code, 0)
         if not flags & (cg.SESSIONS if item["session"] else cg.OTHERS):
             return True
-        if code in cg.OBSERVES and not item["session"] and flags & cg.CONTAINERS and item.get("box") in self.boxes:
+        if not item["session"] and flags & cg.CONTAINERS and self.usual(item.get("box"), code):
             return True
-        return (not item["session"] or bool(flags & cg.TOOLS)) and bool(self.ok.get(key(), 0) & 1 << code)
+        if (not item["session"] or flags & cg.TOOLS) and cg.lets(self.ok.get(key(), 0), code, item["session"]):
+            return True
+        if flags & cg.LEARN and not item["session"]:        # quien ya lo tenía abierto se apunta como quien lo abre
+            self.met(item["exe"], item.get("box"))
+        return bool(flags & cg.LEARN)
 
 
 # ── qué unidad lo pide ───────────────────────────────────────────────────────
@@ -328,15 +335,15 @@ def unit_opens(dirs=UNIT_DIRS, now: float | None = None) -> list[tuple[str, str]
     return _units["got"]
 
 
-def asked_by(what: str, arx=()) -> list[str]:
+def asked_by(what: str, arx=(), nodes: dict[int, int] | None = None) -> list[str]:
     """Las unidades que piden a systemd que les abra algo de esa clase: con ARX, la memoria de esos procesos; con OWN, otro
-    fichero de su /proc/<pid>."""
+    fichero de su /proc/<pid>. `nodes`: como en Watched."""
     opens = unit_opens()
     if what == OWN:
         return sorted({unit for unit, path in opens for pid in arx if os.path.normpath(path).startswith(f"/proc/{pid}/")})
     if not opens:
         return []
-    watched, out = Watched(arx), set()
+    watched, out = Watched(arx, nodes=nodes), set()
     for unit, path in opens:
         fd = fusefence.safe_open(path, getattr(os, "O_PATH", 0))
         if fd is None:
@@ -349,11 +356,11 @@ def asked_by(what: str, arx=()) -> list[str]:
     return sorted(out)
 
 
-def denied_to_init(sig: int, target: int) -> dict:
+def denied_to_init(sig: int, target: int, nodes: dict[int, int] | None = None) -> dict:
     """Lo que se sabe de un intento del PID 1 que apuntaron coreguard o procguard: {"units": las que lo piden}."""
     if sig == cg.CORE_MARK:
-        name = cg.NAMES.get(target & 0xFFFFFFFF)
-        units = asked_by(name) if name in CODES else []
+        name = cg.NAMES.get(cg.code_of(target))
+        units = asked_by(name, nodes=nodes) if name in CODES else []
     elif sig == procguard.KFILE_MARK:
         units = asked_by(KFILES[target]) if target in KFILES else []
     else:
@@ -384,14 +391,14 @@ class Held:
 
     def look(self, arx, rules: Rules, proc: str = "/proc") -> list[dict]:
         """Mira otra vez, y devuelve lo que no se había dicho aún."""
-        (got, self.unread), out = scan(Watched(arx, proc), skip=arx), []
+        (got, self.unread), out = scan(Watched(arx, proc, rules.nodes), skip=arx), []
         for item in got:
             item.update(_who(proc, item["pid"]))
-            if item["what"] in CODES and CODES[item["what"]] in cg.OBSERVES:
+            if item["what"] in CODES and CODES[item["what"]] in cg.BOXED:
                 item["box"] = cg.box_of(item["pid"], proc)
             if rules.allow(item, proc):
                 continue
-            if (units := asked_by(item["what"], arx)):
+            if (units := asked_by(item["what"], arx, rules.nodes)):
                 item["units"] = units[:4]
             out.append(item)
         key = lambda i: (i["pid"], i["start"], i["what"])  # noqa: E731

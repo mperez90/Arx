@@ -69,7 +69,8 @@ class Programs(unittest.TestCase):
             CORE: HashMap(4, cg.RULE.size, {u32(c): cg.RULE.pack(f, datum, until, mine, whose[0] | whose[1] << 32)
                                                   for c, f in (flags or {}).items()}),
             COREOK: HashMap(16, 4, {KEY: u32(sum(1 << c for c in exe))} if exe else {}),
-            SWAPS: HashMap(4, 4, {u32(d): u32(1) for d in swaps}), WHO: HashMap(16, 4, who),
+            SWAPS: HashMap(4, 4, {u32(d): u32(swaps[d] if isinstance(swaps, dict) else cg.SWAP) for d in swaps}),
+            WHO: HashMap(16, 4, who),
             OCCUPIED: HashMap(4, 4, {} if vacant else {bytes(4): u32(6)}), TRIES: HashMap(4, 48)}, pid=pid, now=NOW)
         put = vm.put
         put(CTX, u64(*(x | 0xABCD << 32 if x < 0x1000 else x for x in args)))       # la mitad alta no se mira
@@ -103,7 +104,8 @@ class Programs(unittest.TestCase):
         for k, v in vm.items(TRIES).items():
             _n, sig, target = struct.unpack_from("<QQQ", v)
             self.assertEqual(k, bpflsm.try_key(pid, sig))
-            tried[sig] = target
+            tried[sig], self.full = target & (0xFF | cg.WIDE), target
+            self.assertTrue(self.program is cg.swap_program or target == tried[sig], "solo ese programa dice quién fue")
         return got, tried
 
 
@@ -640,11 +642,16 @@ class WhatThisServerUses(unittest.TestCase):
             self.assertEqual(cg.uprobe_pmu(), 0)
 
     def test_the_base_that_was_kept(self):
-        none = {"loaders": [], "boxes": []}
+        disks = {"week": 0, "readers": [], "reader_boxes": []}
+        none = {"loaders": [], "boxes": [], **disks}
         self.assertEqual(cg.clean_base({"modules": ["b", "a", "a"], "hibernate": "used", "at": 5, "x": 1}),
                          {"modules": ["a", "b"], **none, "hibernate": "used", "at": 5})
         self.assertEqual(cg.clean_base({"modules": [], "loaders": ["/b", "/a", "c", 7], "boxes": ["x", "x"], "hibernate": ""}),
-                         {"modules": [], "loaders": ["/a", "/b"], "boxes": ["x"], "hibernate": "", "at": 0})
+                         {"modules": [], "loaders": ["/a", "/b"], "boxes": ["x"], "hibernate": "", "at": 0, **disks})
+        for ran, want in ((5, 5), (-1, 0), (10 ** 9, 7 * 86400), (True, 0), ("5", 0), (5.5, 0)):
+            self.assertEqual(cg.clean_base({"modules": [], "week": ran})["week"], want, ran)
+        self.assertEqual({k: cg.clean_base({"modules": [], "readers": ["/b", "/a", "c", 7], "reader_boxes": ["x", "x", "y" * 200]})[k]
+                          for k in cg.READERS}, {"readers": ["/a", "/b"], "reader_boxes": ["x", "y" * 128]})
         self.assertEqual({k: cg.clean_base({"modules": [], "loaders": "/a", "boxes": 3})[k] for k in none}, none)
         for how, want in ((None, None), ("", ""), ("accepted", "accepted"), ("laptop", ""), (True, "")):
             self.assertEqual(cg.clean_base({"modules": [], "hibernate": how, "at": "x"}),
@@ -696,10 +703,12 @@ class TheRules(unittest.TestCase):
     def test_the_executables(self):
         paths = {"/usr/sbin/makedumpfile": kshield.X_KCORE, "/usr/sbin/blkid": kshield.X_SWAP,
                  "/usr/bin/runc": kshield.X_RUNTIME, "/opt/x": kshield.X_DEVMEM | kshield.X_SWAP}
-        with mock.patch.object(kshield, "exempt_paths", lambda learned: {p: n for p, n in paths.items() if p in learned}), \
+        named = lambda learned: ({p: n for p, n in paths.items() if p != "/opt/x"}, learned)  # noqa: E731
+        with mock.patch.object(kshield, "exempt_sets", named), \
                 mock.patch.object(cg, "file_ids", lambda want: {p: p.encode() for p in want}):
-            self.assertEqual(cg.allowed(paths), {b"/usr/sbin/makedumpfile": 1 << cg.KCORE, b"/usr/sbin/blkid": 1 << cg.SWAP,
-                                                 b"/opt/x": 1 << cg.DEVMEM | 1 << cg.SWAP})
+            self.assertEqual(cg.allowed({"/opt/x": paths["/opt/x"]}),
+                             {b"/usr/sbin/makedumpfile": 1 << cg.KCORE, b"/usr/sbin/blkid": 1 << cg.SWAP,
+                              b"/opt/x": 1 << cg.DEVMEM | 1 << cg.SWAP + cg.SERVICE})
         for tool in ("systemd-logind", "systemd-sleep", "swapon", "btrfs"):
             self.assertIn(tool, kshield.SWAP_TOOLS)
         self.assertIn("systemd-nsresourced", kshield.BPF_TOOLS)
@@ -708,7 +717,7 @@ class TheRules(unittest.TestCase):
         from arx.modules import procid
         both = 1 << cg.TRACE | 1 << cg.PROBE
         exempt = {"/usr/bin/falco": kshield.X_BPFREAD, "/usr/bin/agente": kshield.X_SWAP}
-        with mock.patch.object(kshield, "exempt_paths", lambda learned: exempt), \
+        with mock.patch.object(kshield, "exempt_sets", lambda learned: (exempt, {})), \
                 mock.patch.object(procid, "trusted_file", lambda p: None if p.startswith("/home") else p), \
                 mock.patch.object(cg, "file_ids", lambda want: {p: p.encode() for p in want}):
             self.assertEqual(cg.allowed(None, ["/usr/bin/agente", "/usr/bin/tetragon", "/home/x"]), {
@@ -755,7 +764,7 @@ class TheBase(unittest.TestCase):
         self.bpf, now = (["/usr/bin/falco"], []), {"/usr/bin/falco": 1, "/opt/x": 1, "/opt/y": 1}
         self.c.look(None, 100.0, False, True)
         with mock.patch.object(cg, "signature", lambda paths: tuple(now[p] for p in paths)), \
-                mock.patch.object(cg, "allowed", lambda learned, trusted: {}), mock.patch.object(cg, "swap_ids", set):
+                mock.patch.object(cg, "allowed", lambda learned, trusted, readers: {}):
             learned = {"/opt/x": kshield.X_BPFREAD | kshield.X_SWAP, "/opt/y": kshield.X_SWAP}
             self.c.prepare(learned)
             self.assertFalse(self.c.due(101.0, False))
@@ -778,13 +787,14 @@ class TheBase(unittest.TestCase):
             self.assertFalse(self.c.due(101.0, False))
 
     def test_once_kept_it_only_grows_with_a_window(self):
-        had = {"modules": ["zfs"], "loaders": [], "boxes": [], "hibernate": "", "at": 1}
+        had = {"modules": ["zfs"], "loaders": [], "boxes": [], "hibernate": "", "at": 1, "week": 5, "readers": ["/x"]}
         self.there, self.c.told = ["nvidia"], True
         kept = {"modules": ["zfs"], "hibernate": ""}
         self.assertEqual(self.look(had, wish=True), (kept, {}))
         self.assertIs(self.c.hibernates(), False)
         both = {"modules": ["nvidia", "zfs"], "hibernate": ""}
         self.assertEqual(self.look(had, window=True), (both, {"modules": ["nvidia"]}))
+        self.assertEqual((self.c.base["week"], self.c.base["readers"]), (5, ["/x"]), "lo de los discos, como estaba")
         self.assertEqual(self.look(had), (both, {"modules": ["nvidia"]}), "la ventana se acaba de cerrar")
         self.assertEqual(self.look(had), (kept, {}))
 
@@ -814,12 +824,13 @@ class Sec:
 
 
 class TheMaps(unittest.TestCase):
-    BASE = {"modules": [], "loaders": [], "boxes": [], "hibernate": "", "at": 1}
+    BASE = {"modules": [], "loaders": [], "boxes": [], "hibernate": "", "at": 1, "week": 0, "readers": ["/usr/sbin/nvme"],
+            "reader_boxes": []}
 
     def setUp(self):
         self.c, self.sec, self.full, self.units = cg.CoreGuard(), Sec(), False, True
         self.c.base = dict(self.BASE)
-        self.ok, self.dev = {b"k" * 16: 1 << cg.SWAP}, {0x800003}
+        self.ok, self.c.nodes = {b"k" * 16: 1 << cg.SWAP}, {0x800003: cg.SWAP}
 
         def update(fd, k, v, flags=0):
             if self.full:
@@ -830,8 +841,9 @@ class TheMaps(unittest.TestCase):
                   mock.patch.object(bpflsm, "map_delete", lambda fd, k: self.sec.maps[fd].pop(k)),
                   mock.patch.object(bpflsm, "map_items", lambda fd, *spec: dict(self.sec.maps[fd])),
                   mock.patch.object(bpflsm, "timens_monotonic_offset_ns", lambda: 100),
-                  mock.patch.object(cg, "allowed", lambda learned, trusted: self.ok if trusted == self.c.base["loaders"] else None),
-                  mock.patch.object(cg, "swap_ids", lambda: self.dev), mock.patch.object(cg, "in_own_units", lambda: self.units),
+                  mock.patch.object(cg, "allowed", lambda learned, trusted, readers: self.ok if (trusted, readers) == (
+                      self.c.base["loaders"], ["/usr/sbin/nvme"]) else None),
+                  mock.patch.object(cg, "in_own_units", lambda: self.units),
                   mock.patch.object(kshield, "strict_devmem", lambda: True), mock.patch.object(cg, "uprobe_pmu", lambda: 9)):
             p.start()
             self.addCleanup(p.stop)
@@ -844,9 +856,9 @@ class TheMaps(unittest.TestCase):
         self.c.prepare(None)
         self.c.open()
         self.assertTrue(self.c.apply(self.sec))
-        self.assertEqual({k: self.rule(k) for k in cg.NAMES}, {
+        self.assertEqual({k: self.rule(k) for k in cg.NAMES if k != cg.DISK}, {
             k: (f, 9 if k == cg.PROBE else 0, 0, 0, cg.NOBODY) for k, f in cg.rules(self.BASE, True).items()})
-        self.assertEqual((self.sec.maps[2], self.sec.maps[3]), ({b"k" * 16: u32(1 << cg.SWAP)}, {u32(0x800003): u32(1)}))
+        self.assertEqual((self.sec.maps[2], self.sec.maps[3]), ({b"k" * 16: u32(1 << cg.SWAP)}, {u32(0x800003): u32(cg.SWAP)}))
         self.assertEqual([fd for fd, _k in self.sec.wrote], [2, 3] + [1] * 11, "lo que pasa, antes que lo que se niega")
         self.assertEqual(self.c.flags(), cg.rules(self.BASE, True))
         self.sec.wrote.clear()
@@ -856,7 +868,7 @@ class TheMaps(unittest.TestCase):
     def test_what_is_no_longer_there(self):
         self.c.prepare(None)
         self.c.apply(self.sec)
-        self.ok, self.dev = {}, set()
+        self.ok, self.c.nodes = {}, {}
         self.c.prepare(None, memory=False)
         self.c.apply(self.sec)
         self.assertEqual((self.sec.maps[2], self.sec.maps[3]), ({}, {}))
@@ -866,7 +878,7 @@ class TheMaps(unittest.TestCase):
         self.c.prepare(None)
         self.c.open(5 * 10 ** 9, 9 * 10 ** 9, (1000, 3))
         self.c.apply(self.sec)
-        self.assertEqual({self.rule(k)[2:] for k in cg.NAMES}, {(5 * 10 ** 9 - 100, 9 * 10 ** 9 - 100, 1000 | 3 << 32)})
+        self.assertEqual({self.rule(k)[2:] for k in cg.NAMES if k != cg.DISK}, {(5 * 10 ** 9 - 100, 9 * 10 ** 9 - 100, 1000 | 3 << 32)})
         self.sec.wrote.clear()
         self.c.open(5 * 10 ** 9 - 1000, 9 * 10 ** 9 + 1000, (1000, 3))          # el mismo plazo, calculado otra vez
         self.c.apply(self.sec)
@@ -960,13 +972,14 @@ class InTheKeeper(unittest.TestCase):
         k._sync_memlock = mock.Mock()
         k.memlock = lambda: self.memory
         k.sec, k._registered, self.there, self.memory = Sec(), lambda: True, [], True
-        self.applied = []
+        self.applied, self.looked = [], []
         self.bpf, self.skipped = ([], []), []
         for p in (mock.patch.object(cg, "foreign_modules", lambda: list(self.there)),
                   mock.patch.object(cg, "loaders", lambda skip: self.skipped.append(skip) or self.bpf),
                   mock.patch.object(selfprotect, "_main_pid", lambda unit: 7 if unit == "arx.service" else None),
                   mock.patch.object(cg.CoreGuard, "apply", lambda c, sec: self.applied.append((sec, c.until, c._want, c.whose))),
-                  mock.patch.object(cg, "allowed", lambda learned, trusted: {}), mock.patch.object(cg, "swap_ids", set),
+                  mock.patch.object(cg, "allowed", lambda learned, trusted, readers: {}),
+                  mock.patch.object(cg.CoreGuard, "disks", lambda c, *a: self.looked.append(a)),
                   mock.patch.object(kshield, "strict_devmem", lambda: True),
                   mock.patch.object(bpflsm, "timens_monotonic_offset_ns", lambda: 0)):
             p.start()
@@ -979,7 +992,8 @@ class InTheKeeper(unittest.TestCase):
         self.there = ["zfs"]
         self.k._core().told = False
         self.k._sync_core()
-        self.assertEqual(self.core(), {"modules": ["zfs"], "loaders": [], "boxes": [], "hibernate": ""})
+        self.assertEqual(self.core(), {"modules": ["zfs"], "loaders": [], "boxes": [], "hibernate": "", "week": 0, "readers": [],
+                                       "reader_boxes": []})
         self.assertEqual(self.skipped, [{7, os.getpid()}])
         self.assertEqual([(e["action"], e["added"], e["later"]) for e in self.k.events],
                          [("self_host_core", {"modules": ["zfs"]}, False)])
@@ -1171,9 +1185,9 @@ class WhatThePersonSees(unittest.TestCase):
             f = self.find(target=code, session=True)
             self.assertIn("el núcleo frenó a dd (pid 9, uid 0) cuando intentó", f["detail"])
             self.assertIn("sudo arx protect modules unlock --minutes 10", f["why"])
-            self.assertEqual(f["sev"], "med" if code in (cg.SWAP, *cg.OBSERVES) else "high")
+            self.assertEqual(f["sev"], "med" if code in (cg.SWAP, *cg.BOXED) else "high")
             self.assertEqual(f["kind"], "kernel_code_denied" if code in (cg.MODULE, cg.KEXEC, cg.CRASH) else
-                             "bpf_load" if code == cg.TRACE else "memory_access")
+                             {cg.TRACE: "bpf_load", cg.DISK: "disk_read"}.get(code, "memory_access"))
             texts.add(f["detail"])
         self.assertEqual(len(texts), len(cg.NAMES))
 

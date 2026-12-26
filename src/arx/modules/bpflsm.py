@@ -2965,8 +2965,8 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, 64, b"arx_sec_anchor"),
                  "knobs": (4, 16, 4, b"arx_sec_knobs"), "judged": (4, 16, 1, b"arx_sec_judged"),
                  "killed": (4, KILLED.size, 1, b"arx_sec_killed"),
-                 "core": (4, 32, 16, b"arx_sec_core"), "coreok": (16, 4, 128, b"arx_sec_coreok"),
-                 "swaps": (4, 4, 64, b"arx_sec_swaps"),
+                 "core": (4, 32, 16, b"arx_sec_core"), "coreok": (16, 4, 256, b"arx_sec_coreok"),
+                 "swaps": (4, 4, 256, b"arx_sec_swaps"),
                  # gate-vuelve (2): las anclas de los programas (cargando, muerto, sellado), aparte de las de la parada
                  # y la purga: llenar uno no deja sin sitio al otro
                  "progs": (16, 40, 32, b"arx_sec_progs")}

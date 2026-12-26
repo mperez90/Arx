@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from _cuentas_fake import _Gate  # noqa: E402
 from arx.modules import coreguard as cg  # noqa: E402
-from arx.modules import fusefence, heldfds, procguard, selfprotect  # noqa: E402
+from arx.modules import fusefence, heldfds, procguard, rawdisk, selfprotect  # noqa: E402
 
 PROC, SYSFS, TRACE, EXT4 = procguard.PROC_MAGIC, procguard.SYSFS_MAGIC, cg.TRACEFS_MAGIC, 0xEF53
 REG, CHR, BLK = stat.S_IFREG | 0o600, stat.S_IFCHR | 0o600, stat.S_IFBLK | 0o600
@@ -39,6 +39,7 @@ KCORE_INO = 500
 
 class Server(unittest.TestCase):
     """Un /proc de mentira: cada descriptor es un enlace a un fichero de verdad, y lo que ese fichero es se dice aparte."""
+    NODES = {8 << 20 | 3: cg.SWAP, 8 << 20: cg.DISK, 21 << 20 | 0 | rawdisk.CHAR: cg.DISK}
 
     def setUp(self):
         self.dir = os.path.realpath(tempfile.mkdtemp())
@@ -50,7 +51,6 @@ class Server(unittest.TestCase):
         entry = lambda p: KCORE_INO if p == f"{self.proc}/kcore" else ENTRIES.get(p)  # noqa: E731
         for p in (mock.patch.object(heldfds, "_entry", entry), mock.patch.object(fusefence, "attributes", self.attributes),
                   mock.patch.object(heldfds.cgroupfs, "fstype", lambda fd: self.things[os.fstat(fd).st_ino][1]),
-                  mock.patch.object(cg, "swap_ids", lambda: {8 << 20 | 3}),
                   mock.patch.object(heldfds, "swap_files", lambda: {(77, 9)}),
                   mock.patch.object(heldfds, "_same_table", lambda a, b: self.tables.get(b, b) == self.tables.get(a, a))):
             p.start()
@@ -89,7 +89,7 @@ class Server(unittest.TestCase):
         return path
 
     def seen(self, arx=(GATE,), pause_s=0):
-        got, self.unread = heldfds.scan(heldfds.Watched(arx, self.proc), skip=arx, pause_s=pause_s)
+        got, self.unread = heldfds.scan(heldfds.Watched(arx, self.proc, self.NODES), skip=arx, pause_s=pause_s)
         return [(i["pid"], i["what"]) for i in got]
 
 
@@ -120,6 +120,14 @@ class WhatEachOneIs(Server):
             self.assertEqual(self.one((REG, 9, 77, 0), flags=flags), want, flags)
         for what in (node(BLK, 8, 4), node(CHR, 8, 3), (REG, 9, 78, 0), (REG, 10, 77, 0)):
             self.assertEqual(self.one(what), [], what)
+
+    def test_a_whole_disk(self):
+        for flags in (R, W, RW, 3):                         # también solo para hablarle con ioctl
+            for what, want in ((node(BLK, 8, 0), ["disk"]), (node(CHR, 21, 0), ["disk"]), (node(CHR, 8, 0), []),
+                               (node(BLK, 21, 0), []), (node(BLK, 8, 1), [])):
+                self.assertEqual(self.one(what, flags=flags), want, (what, flags))
+        self.assertEqual(self.one(node(BLK, 8, 0), flags=R | heldfds.O_PATH_FLAG), [])
+        self.assertEqual(self.one(node(BLK, 8, 3), flags=3), [], "del swap, solo leerlo")
 
     def test_the_files_of_the_kernel(self):
         for ino, fs, what, needs in ((500, PROC, "kcore", R), (501, PROC, "sysrq", W), (502, SYSFS, "page", W),
@@ -223,9 +231,11 @@ class WhoHasIt(Server):
 class WhatMayBeOpen(unittest.TestCase):
     KEY = b"k" * 16
 
-    def rules(self, flags, exe=0, boxes=(), deny=(), daemons=()):
-        core = types.SimpleNamespace(flags=lambda: flags, base={"boxes": list(boxes)},
-                                     have={"coreok": {self.KEY: struct.pack("<I", exe)}})
+    def rules(self, flags, exe=0, boxes=(), deny=(), daemons=(), readers=()):
+        self.met = []
+        core = cg.CoreGuard()
+        core.flags, core.base = lambda: flags, {"boxes": list(boxes), "reader_boxes": list(readers), "week": 0}
+        core.have, core.met = {"coreok": {self.KEY: struct.pack("<I", exe)}}, lambda exe, box: self.met.append((exe, box))
         guard = types.SimpleNamespace(denies=lambda code: code in deny, daemons=frozenset(daemons))
         return heldfds.Rules(core, guard)
 
@@ -255,7 +265,20 @@ class WhatMayBeOpen(unittest.TestCase):
                                                  (S | O, ("agente",), "agente", False, False)):
             self.assertIs(self.allow(self.rules({cg.PROBE: flags}, boxes=boxes), "probe", session, box=box), want, (flags, box))
         kcore = self.rules({cg.KCORE: S | O | BOXES}, boxes=("agente",))
-        self.assertFalse(self.allow(kcore, "kcore", box="agente"))
+        self.assertFalse(self.allow(kcore, "kcore", box=None))
+        disks = self.rules({cg.DISK: S | O | BOXES}, boxes=("agente",), readers=("copias",))
+        self.assertTrue(self.allow(disks, "disk", box="copias"))
+        self.assertFalse(self.allow(disks, "disk", box="agente"))
+
+    def test_a_whole_disk(self):
+        rule = S | O | TOOLS
+        for exe, session, want in ((1 << cg.DISK, True, True), (1 << cg.DISK, False, True), (0, True, False), (0, False, False),
+                                   (1 << cg.DISK + cg.SERVICE, False, True), (1 << cg.DISK + cg.SERVICE, True, False)):
+            self.assertIs(self.allow(self.rules({cg.DISK: rule}, exe=exe), "disk", session), want, (exe, session))
+            self.assertEqual(self.met, [])
+            week = self.rules({cg.DISK: rule | cg.LEARN}, exe=exe)
+            self.assertIs(self.allow(week, "disk", session, box="b"), True)
+            self.assertEqual(self.met, [] if want or session else [("/x", "b")], "lo apunta como a quien lo abre")
 
     def test_the_files_of_the_kernel(self):
         for deny, what, want in (((1,), "sysrq", False), ((), "sysrq", True), ((2,), "sysrq", True), ((2,), "page", False),
@@ -264,8 +287,7 @@ class WhatMayBeOpen(unittest.TestCase):
         daemons = self.rules({}, deny=(1, 2), daemons=(self.KEY,))
         for what, session, want in (("page", False, True), ("page", True, False), ("sysrq", False, False)):
             self.assertIs(self.allow(daemons, what, session), want, (what, session))
-        core = types.SimpleNamespace(flags=dict, base=None, have={})
-        without = heldfds.Rules(core, None)
+        without = heldfds.Rules(cg.CoreGuard(), None)
         self.assertTrue(self.allow(without, "sysrq") and self.allow(without, "page"))
 
     def test_the_memory_of_arx_never(self):
@@ -342,7 +364,11 @@ class WhichUnit(Server):
         self.unit("nada.socket", f"ListenSpecial={self.dir}/nada\n")
         self.unit("p.service", "OpenFile=/proc//40/oom_score_adj:x\n")
         watched = heldfds.Watched
-        with mock.patch.object(heldfds, "Watched", lambda arx: watched(arx, self.proc)):
+        self.opened(GATE, node(BLK, 8, 0), path=f"{self.dir}/sda")
+        self.unit("sda.service", f"OpenFile={self.dir}/sda:x:read-only\n")
+        with mock.patch.object(heldfds, "Watched", lambda arx, nodes: watched(arx, self.proc, nodes)):
+            self.assertEqual(heldfds.asked_by("disk", (), self.NODES), ["sda.service"])
+            self.assertEqual(heldfds.asked_by("disk"), [])
             self.assertEqual(heldfds.asked_by("devmem"), ["m.socket", "n.socket"])
             self.assertEqual(heldfds.asked_by("kcore"), ["k.socket"])
             self.assertEqual(heldfds.asked_by("swap"), [])
@@ -351,8 +377,9 @@ class WhichUnit(Server):
 
     def test_what_is_known_of_an_attempt_of_pid_1(self):
         asked = []
-        with mock.patch.object(heldfds, "asked_by", lambda *a: asked.append(a) or ["a", "b", "c", "d", "e"]):
+        with mock.patch.object(heldfds, "asked_by", lambda *a, nodes=None: asked.append(a) or ["a", "b", "c", "d", "e"]):
             for sig, target, want in ((cg.CORE_MARK, cg.KCORE, ("kcore",)), (cg.CORE_MARK, cg.WIDE | cg.PROBE, ("probe",)),
+                                      (cg.CORE_MARK, cg.DISK | cg.IN_BOX | cg.WIDE | 5 << cg.INO_SHIFT, ("disk",)),
                                       (cg.CORE_MARK, cg.MODULE, None), (procguard.KFILE_MARK, 1, ("sysrq",)),
                                       (procguard.KFILE_MARK, 3, ("page",)), (procguard.KFILE_MARK, 8, None),
                                       (procguard.PROCF_MARK, 40, (heldfds.OWN, (40,))), (procguard.PERF_MARK, 40, None)):
@@ -363,7 +390,7 @@ class WhichUnit(Server):
 
 class TheRound(Server):
     def rules(self, allow=()):
-        return types.SimpleNamespace(allow=lambda item, proc: item["what"] in allow)
+        return types.SimpleNamespace(allow=lambda item, proc: item["what"] in allow, nodes=self.NODES)
 
     def test_when(self):
         h, a = heldfds.Held(), (GATE,)
@@ -387,7 +414,8 @@ class TheRound(Server):
         self.opened(OTHER, node(CHR, 1, 1), path=f"{self.dir}/mem")
         self.opened(OTHER, node(BLK, 8, 3))
         h = heldfds.Held()
-        with mock.patch.object(heldfds, "asked_by", lambda what, arx: ["x.socket"] if what == "devmem" else []), \
+        with mock.patch.object(heldfds, "asked_by", lambda what, arx, nodes: ["x.socket"] if (what, nodes) == (
+                "devmem", self.NODES) else []), \
                 mock.patch.object(heldfds, "PAUSE_S", 0):
             h.looking = True
             got = h.look((GATE,), self.rules(("swap",)), self.proc)
@@ -406,9 +434,10 @@ class TheRound(Server):
         self.process(OTHER)
         self.opened(OTHER, (REG, 504, 5, 0), TRACE)
         self.opened(OTHER, (REG, 500, 5, 0), PROC)
+        self.opened(OTHER, node(BLK, 8, 0))
         with mock.patch.object(cg, "box_of", lambda pid, proc: "agente"), mock.patch.object(heldfds, "asked_by", lambda *a: []):
             got = heldfds.Held().look((GATE,), self.rules(), self.proc)
-        self.assertEqual([(i["what"], i.get("box")) for i in got], [("kcore", None), ("probe", "agente")])
+        self.assertEqual([(i["what"], i.get("box")) for i in got], [("disk", "agente"), ("kcore", None), ("probe", "agente")])
 
     def test_no_more_than_so_many(self):
         for pid in range(900, 906):
@@ -427,8 +456,8 @@ class InTheKeeper(unittest.TestCase):
         k.lock, k.events, k.unlocked_until, k.mod_unlocked_until = threading.Lock(), [], 0.0, 0.0
         k.sg = types.SimpleNamespace()
         self.started, self.guard = [], GUARD
-        core = types.SimpleNamespace(sec=object(), flags=dict, base=None, have={})
-        k.__dict__["_coreguard"] = core
+        k.__dict__["_coreguard"] = core = cg.CoreGuard()
+        core.sec, core.flags = object(), dict
         thread = lambda **kw: types.SimpleNamespace(start=lambda: self.started.append(kw))  # noqa: E731
         for p in (mock.patch.object(selfprotect.threading, "Thread", thread),
                   mock.patch.object(selfprotect, "known_main", lambda unit: self.guard)):
@@ -463,7 +492,7 @@ class InTheKeeper(unittest.TestCase):
         self.assertEqual(self.started[0]["args"][2], (os.getpid(),))
 
     def test_an_attempt_of_pid_1_says_which_unit(self):
-        with mock.patch.object(heldfds, "denied_to_init", lambda sig, at: {"units": [f"{sig}-{at}.socket"]}):
+        with mock.patch.object(heldfds, "denied_to_init", lambda sig, at, nodes=None: {"units": [f"{sig}-{at}.socket"]}):
             for sender, want in ((1, [f"{cg.CORE_MARK}-{cg.KCORE}.socket"]), (9, None)):
                 a = {"sender": sender, "sig": cg.CORE_MARK, "target": cg.KCORE}
                 self.assertTrue(self.k._core_told(a, None))
@@ -480,7 +509,7 @@ class InTheKeeper(unittest.TestCase):
         k.sg = k.mg = k.kc = None
         k.sec = types.SimpleNamespace(attempts=lambda: [{"sender": 1, "comm": "systemd", "uid": 0, "sig": cg.CORE_MARK, "n": 1,
                                                          "target": cg.KCORE}])
-        with mock.patch.object(heldfds, "denied_to_init", lambda sig, at: {"units": ["a.socket"]}), \
+        with mock.patch.object(heldfds, "denied_to_init", lambda sig, at, nodes=None: {"units": ["a.socket"]}), \
                 mock.patch.object(selfprotect, "_tries_full", return_value=[]), \
                 mock.patch.object(selfprotect, "_sysctl_guard", return_value=None), \
                 mock.patch.object(selfprotect, "_main_pid", return_value=None), \

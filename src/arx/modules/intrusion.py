@@ -369,11 +369,11 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
 # inequívoca); leer la memoria de sshd o usar el agente de otro, credenciales; destruir, impacto; esconder, evasión.
 KERNEL_COVER_KINDS = frozenset({"uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe",
                                 "data_destruction", "service_stop", "timestomp", "hidden_mount",
-                                "system_binary_modified", "bpf_load"})
+                                "system_binary_modified", "bpf_load", "disk_read"})
 _KERNEL_COVER_CLASS = {"uid_elevation": PRIVESC, "gid_elevation": PRIVESC, "memory_access": PRIVESC,
                        "agent_hijack": PRIVESC, "disk_wipe": IMPACT, "data_destruction": IMPACT, "service_stop": IMPACT,
                        "timestomp": EVASION, "hidden_mount": EVASION, "system_binary_modified": PERSIST,
-                       "bpf_load": EVASION}
+                       "bpf_load": EVASION, "disk_read": PRIVESC}
 
 
 def _strong_harm(finding: dict) -> bool:
@@ -439,7 +439,7 @@ def tactic_of(sig: dict) -> str:
         return _CANARY_KINDS[kind][2]
     if kind in ("reverse_shell",):
         return TA_C2
-    if kind in ("sensitive_denied", "memory_access", "agent_hijack"):   # 0.1.2: memoria y agentes, credenciales
+    if kind in ("sensitive_denied", "memory_access", "agent_hijack", "disk_read"):   # 0.1.2: memoria, agentes y disco: credenciales
         return TA_CRED
     if kind in ("timestomp", "hidden_mount"):
         return TA_STEALTH

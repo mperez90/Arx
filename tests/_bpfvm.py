@@ -24,7 +24,7 @@ class VM:
         self.unset: set[int] = set()                        # lo de la pila que el programa no ha escrito
         self.maps, self.pid, self.now, self.name, self.value = maps, pid, now, name, value
         self.comm, self.uid, self.task, self.tid = comm, uid, task, pid if tid is None else tid
-        self.heap, self.live, self.regs = 0x800000, {}, 0
+        self.heap, self.live, self.regs, self.cgroup = 0x800000, {}, 0, 4242
         self.calls: list[int] = []
         self.unreadable: set[int] = set()                   # direcciones que probe_read_kernel no puede leer
 
@@ -127,6 +127,8 @@ class VM:
             return 0
         if fn in (35, 158):
             return self.task
+        if fn == 80:                                        # get_current_cgroup_id
+            return self.cgroup
         if fn == 175:                                       # task_pt_regs
             return self.regs
         if fn == 113 and r[3] < 0x1000:                     # una dirección que no se puede leer

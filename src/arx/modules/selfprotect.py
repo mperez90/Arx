@@ -5996,6 +5996,8 @@ class Keeper:
         from arx.modules import coreguard, modguard
         core, now = self._core(), time.monotonic()
         window = max(self.unlocked_until, self.mod_unlocked_until) > time.time()
+        core.disks(now, self._clear_places(), self._zfs_now())
+        self._disk_week(core, now)
         if core.due(now, window):
             had = (self.auth.get("host") or {}).get("core")
             base, added = core.look(had, now, window, self._state_checked(), coreguard.wanted(self.cfg),
@@ -6010,6 +6012,22 @@ class Keeper:
                          code=modguard.settings(self.cfg)["guard"] == "enforce")
             self._sync_memlock()
         self._core_window()
+
+    def _disk_week(self, core, now: float) -> None:
+        """La primera semana de los discos (rawdisk): quién los abre en este servidor, a la base sellada."""
+        had = (self.auth.get("host") or {}).get("core")
+        base, added = core.week(had, now, self._state_checked())
+        if base is None or not self._keep_core(base, had):
+            return
+        core.kept(base)
+        if added:
+            self._event("self_host_core", added=added, later=False)
+
+    def _clear_places(self) -> tuple[str, ...]:
+        """Los directorios de Arx, si lo que guardan no lo sella el TPM de esta máquina."""
+        if getattr(self, "_totp_key", None) is not None or getattr(self, "_totp_key_retry", False):
+            return ()
+        return tuple(str(p) for p in (config.existing_state_dir(), config.existing_config_dir()) if p is not None)
 
     def _keep_core(self, base: dict, had: dict | None) -> bool:
         """Guarda la base de coreguard con lo de este servidor, si sigue siendo `had` lo que había."""
@@ -7857,15 +7875,19 @@ class Keeper:
         aún no estaba modguard para apuntarlo (el gate se reiniciaba) o, si es un programa de BPF o una sonda de un contenedor,
         cuando no es de los que ya lo hacían. Deja en `a` de qué contenedor es o, del PID 1, qué unidades lo piden."""
         from arx.modules import coreguard, heldfds
+        core, at = self._core(), int(a["target"] or 0)
         if a["sender"] in (os.getpid(), guard):
             return False
         if a["sender"] == 1:
-            a.update(heldfds.denied_to_init(a["sig"], int(a["target"] or 0)))
-        at = int(a["target"] or 0)
-        if at & 0xFFFFFFFF in coreguard.OBSERVES:
+            a.update(heldfds.denied_to_init(a["sig"], at, core.nodes))
+        code, told = coreguard.code_of(at), at & coreguard.WIDE
+        if code == coreguard.DISK:
+            return core.tells_disk(a)
+        a.update(coreguard.asker(a))
+        if code in coreguard.OBSERVES:
             a["box"] = coreguard.box_of(a["sender"])
-            return at < coreguard.WIDE or not self._core().usual(a["box"])
-        return at < coreguard.WIDE or not getattr(self, "_core_seen", False)
+            return not told or not core.usual(a["box"])
+        return not told or not getattr(self, "_core_seen", False)
 
     def poll(self) -> list[dict]:
         """Los intentos nuevos, como eventos del gate (con el nombre de quien lo intentó, leído ahora)."""
@@ -7943,8 +7965,7 @@ class Keeper:
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
-                            **({**_whose_login(a["sender"]), **{k: a[k] for k in ("box", "units") if a.get(k)}}
-                               if a["sig"] == coreguard.CORE_MARK else {})})
+                            **({**_whose_login(a["sender"]), **coreguard.known(a)} if a["sig"] == coreguard.CORE_MARK else {})})
             self._core_seen = self.mg is not None
             out += _tries_full(self.sec)
         out += self._who_tried(tried)

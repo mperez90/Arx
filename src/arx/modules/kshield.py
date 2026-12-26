@@ -91,6 +91,7 @@ C_ALL = C_UNKNOWN | C_SERVICE | C_NONADMIN | C_ADMIN
 # Las capacidades que se exceptúan por el ejecutable (mapa `exempt`: clave del ejecutable → bits)
 X_RUNTIME, X_BPFREAD, X_KCORE, X_SWAP, X_DEVMEM, X_SELFMEM, X_AGENT = 1, 2, 4, 8, 16, 32, 64
 X_PKGMGR = 128            # un gestor de paquetes de verdad: el freno de árboles valiosos no le cuenta
+X_DISK = 256              # abrir en crudo los discos de coreguard.DISK (rawdisk): lo mira el conjunto fijado, no estos filtros
 EXEMPT_MAX = 1024
 HASHES_MAX = 256
 CREDEXP_MAX_CAP = 1 << 20
@@ -3851,15 +3852,24 @@ def _sig(path: str):
 
 
 def exempt_paths(learned: dict | None = None) -> dict[str, int]:
-    """{ruta: bits X_*} de lo que se exceptúa: los runtimes de contenedores, los agentes de claves, las herramientas
-    de disco para leer el swap y los agentes de eBPF de serie, más lo aprendido (ruta → bits) que pase el mismo filtro.
+    """{ruta: bits X_*} de lo que se exceptúa: lo de serie y lo aprendido (exempt_sets)."""
+    out, more = exempt_sets(learned)
+    for p, bits in more.items():
+        out[p] = out.get(p, 0) | bits
+    return dict(list(out.items())[:EXEMPT_MAX])
+
+
+def exempt_sets(learned: dict | None = None) -> tuple[dict[str, int], dict[str, int]]:
+    """({ruta: bits X_*} de serie, los mismos de lo aprendido). De serie: los runtimes de contenedores, los agentes de claves, las
+    herramientas de disco y los agentes de eBPF. De lo aprendido (ruta → bits), lo que pase el mismo filtro.
     Verificación de 5e578fe: de serie, por su nombre, SOLO ficheros de un paquete y como los instaló (python3 copiado
     como /usr/local/bin/bpftrace ya no hereda la excepción); el resto, solo aprendido o aceptado."""
-    from arx.modules import procid
+    from arx.modules import procid, rawdisk
     out: dict[str, int] = {}
     named: dict[str, int] = {}
     for bit, names in ((X_RUNTIME, RUNTIMES), (X_AGENT, AGENTS), (X_SWAP, SWAP_TOOLS), (X_BPFREAD, BPF_TOOLS),
-                       (X_KCORE, KCORE_TOOLS), (X_PKGMGR, PKG_TOOLS)):
+                       (X_KCORE, KCORE_TOOLS), (X_PKGMGR, PKG_TOOLS), (X_DISK, rawdisk.TOOLS),
+                       (X_DISK, [n for n in SWAP_TOOLS if n not in rawdisk.SHOW])):
         for p in find_tools(names):
             named[p] = named.get(p, 0) | bit
     engine = engine_runtimes()   # revisión de L1 (#3): los runtimes que no viven en los directorios de siempre
@@ -3869,10 +3879,9 @@ def exempt_paths(learned: dict | None = None) -> dict[str, int]:
     for p, bits in named.items():
         if p in ok:
             out[p] = bits
-    for p, bits in (learned or {}).items():
-        if isinstance(p, str) and isinstance(bits, int) and p.startswith("/") and procid.trusted_file(p):
-            out[p] = out.get(p, 0) | (bits & (X_BPFREAD | X_KCORE | X_SWAP | X_DEVMEM | X_SELFMEM | X_RUNTIME))
-    return dict(list(out.items())[:EXEMPT_MAX])
+    accepts = X_BPFREAD | X_KCORE | X_SWAP | X_DEVMEM | X_SELFMEM | X_RUNTIME | X_DISK
+    return out, {p: bits & accepts for p, bits in (learned or {}).items()
+                 if isinstance(p, str) and isinstance(bits, int) and p.startswith("/") and procid.trusted_file(p)}
 
 
 def self_clone(pid: int, proc: str = "/proc", ino: int | None = None, dev: int | None = None) -> bytes | None:

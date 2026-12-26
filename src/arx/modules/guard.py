@@ -109,7 +109,7 @@ LEARNING_KINDS = frozenset({
     "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port",
     # 0.1.2 · cobertura-kernel: lo que es ataque sin mirar la base
     "uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe", "data_destruction",
-    "hidden_mount", "system_binary_modified", "bpf_load",
+    "hidden_mount", "system_binary_modified", "bpf_load", "disk_read",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
     "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
     "own_memory",   # su memoria cerca del tope
@@ -960,11 +960,14 @@ def _maturation_decide(finding: dict, kind: str, strict, unit_ok, starting_unit)
 def _adopt_kernel_exempt(f: dict) -> bool:
     """Revisión de L1 (#4): mientras se aprende o madura la base, un servicio que lee la memoria del núcleo (kcore, BPF
     que la lee, /dev/mem) o el swap con un programa de root de un directorio del sistema que nadie más puede reescribir
-    (un agente de eBPF, kdump) se aprende: conjunto kernel_exempt. Lo de un contenedor o un programa escribible no."""
+    (un agente de eBPF, kdump) se aprende: conjunto kernel_exempt. Lo de un contenedor o un programa escribible no, ni quien
+    abre un disco en crudo: eso lo apunta el gate en su primera semana, y después lo acepta una cuenta."""
     if f.get("set") != "kernel_exempt" or not f.get("item"):
         return False
-    path = str(f["item"]).rpartition("|")[0]
-    from arx.modules import procid
+    from arx.modules import kshield, procid
+    (path, bits), = kshield.learned_exemptions([f["item"]]).items() or [("", 0)]
+    if bits & kshield.X_DISK:
+        return False
     if not path.startswith(procid.SYSTEM_DIRS + ("/usr/local/", "/opt/")) or procid.trusted_file(path) is None:
         return False
     try:
