@@ -14,6 +14,7 @@ import sys  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(__file__))
 from test_0112_setlinks import ByteVM  # noqa: E402
@@ -89,6 +90,40 @@ class TheDispatch(unittest.TestCase):
         put(r, pos, struct.pack("<I", 2) + b"b" * 4)
         d.dispatch()
         self.assertEqual(len(seen), 1)
+
+    def test_a_failure_of_the_wait_or_the_dispatch_does_not_end_it(self):
+        """Un fallo de select o de dispatch se apunta (vitals.swallowed) y, a los RETRY_S, sigue esperando: el hilo del
+        ringbuf no muere con él."""
+        from arx.modules import vitals
+        rd, wr = os.pipe()
+        self.addCleanup(os.close, rd)
+        self.addCleanup(os.close, wr)
+        r = fake_ring()
+        r.fileno = lambda: rd
+        d = bpfring.Dispatcher(r)
+        self.addCleanup(d.stop)
+        waits = iter([OSError(5, "Input/output error"), [rd], [rd], [d.wake[0]]])
+        calls, swallowed = [], []
+
+        def select(rl, wl, xl):
+            got = next(waits)
+            if isinstance(got, BaseException):
+                raise got
+            return got, [], []
+
+        def dispatch():
+            calls.append(1)
+            if len(calls) == 1:
+                raise ValueError("un registro roto")
+        d.dispatch = dispatch
+        with mock.patch.object(bpfring.select, "select", select), mock.patch.object(bpfring, "RETRY_S", 0), \
+                mock.patch.object(vitals, "swallowed", lambda where, err: swallowed.append((where, type(err).__name__))):
+            t = threading.Thread(target=d.loop, daemon=True)
+            t.start()
+            t.join(5)
+        self.assertFalse(t.is_alive(), "sale con su aviso de parar, no antes")
+        self.assertEqual(len(calls), 2, "despacha otra vez tras el fallo")
+        self.assertEqual(swallowed, [("bpfring.loop", "OSError"), ("bpfring.loop", "ValueError")])
 
     def test_the_thread_waits_without_a_timeout_and_leaves_when_stopped(self):
         rd, wr = os.pipe()

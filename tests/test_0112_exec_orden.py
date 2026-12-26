@@ -172,6 +172,72 @@ class InItsExec(Base):
                 self.assertNotIn(300, privwatch._await)
 
 
+class ReadLate(Base):
+    """El aviso de que un proceso deja de ser root se lee cuando el núcleo ya va por delante."""
+    ROOT = (0,) * 4
+
+    def dropped(self, now, exe=None, tid=None):
+        """Su padre es root; el aviso dice ME, y en /proc ya se lee `now`."""
+        self.runs(300, exe or self.bash, uids=now)
+        privwatch._creds[300] = self.ROOT
+        self.assertIsNone(privwatch.on_uid(300, ME, ME, 999 * MS, tid=tid))
+        self.assertEqual(privwatch.take(), [])
+
+    def test_and_runs_a_program_that_gives_root(self):
+        self.dropped((ME, 0, 0, 0), self.su)
+        self.assertIsNone(self.uid())
+        self.assertEqual((self.why(), self.content), (None, [300]))
+        privwatch.on_exec(300)
+        self.assertEqual((self.why(), privwatch.take()), ("suid", []))
+
+    def test_and_runs_another_program_first(self):
+        """Un exec no conserva un 0 que ni el real ni el efectivo tenían: el que venga después es nuevo."""
+        for new in ((0, 0), (ME, 0)):
+            with self.subTest(new):
+                self.fresh()
+                self.dropped(self.ROOT if new[0] == 0 else (ME, 0, 0, 0))
+                privwatch.on_exec(300)
+                self.assertEqual(privwatch._creds[300], (ME,) * 4)
+                self.assertIsNotNone(self.uid(real=new[0]))
+                f, = privwatch.take()
+                self.assertEqual((f["kind"], f["target"]["pid"], f["target"]["user"]), ("uid_elevation", 300, "test"))
+
+    def test_a_daemon_that_kept_its_0_goes_back_to_it(self):
+        for real in (ME, 0):
+            with self.subTest(real):
+                self.fresh()
+                self.dropped((real, 0, 0, 0))
+                self.assertIsNone(self.uid(real=real))
+                privwatch.overdue(None, 9000 * MS)
+                self.assertEqual((self.why(), privwatch.take(), dict(privwatch._await)), (None, [], {}))
+
+    def test_a_program_that_gives_root_lets_go_and_takes_it_back(self):
+        """Sin un exec detrás, es el 0 que ya tenía: nada que decir."""
+        for after in (lambda: privwatch.on_uid(300, ME, ME, 1001 * MS), lambda: privwatch.on_fork(300, 9300),
+                      lambda: privwatch.overdue(None, 60000 * MS), lambda: privwatch.on_exit(300)):
+            self.fresh()
+            self.dropped((ME, 0, 0, 0), self.su)
+            self.assertIsNone(self.uid())
+            with mock.patch.object(privwatch, "_inside_exec", lambda *a: False), \
+                    mock.patch.object(privwatch, "_raised", lambda *a: False):
+                after()
+            self.assertEqual((privwatch.take(), dict(privwatch._await)), ([], {}))
+            self.assertIsNone(self.why())
+
+    def test_what_another_thread_did_says_nothing_of_the_one_that_runs_the_exec(self):
+        self.dropped((ME, 0, 0, 0), tid=301)
+        privwatch.on_exec(300)
+        self.assertEqual(privwatch._creds[300], (ME, ME, 0, 0))
+
+    def test_read_in_time(self):
+        """Lo que se leyó de verdad no se toca: si un exec cambia el guardado, el núcleo lo dice con otro aviso."""
+        self.runs(300, self.bash, uids=(ME, ME, 0, ME))
+        privwatch._creds[300] = self.ROOT
+        privwatch.on_uid(300, ME, ME, 999 * MS)
+        privwatch.on_exec(300)
+        self.assertEqual(privwatch._creds[300], (ME, ME, 0, ME))
+
+
 class WithoutPowers(Base):
     """Un exec puede cargar un programa que da poderes y no darle ninguno (no_new_privs, trazado, nosuid)."""
     def loaded_plain(self, pid=300):

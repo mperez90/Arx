@@ -76,6 +76,82 @@ class TheMarkOfThePermittedReturnSurvivesAnotherRestart(_RoundTrip):
         self.assertTrue([k for sev, k in f if k == "self_tamper" and sev in ("high", "crit")], f)
 
 
+# La bajada con permiso (arx_leave_for_downgrade y arx_finish_downgrade), cortada en cada paso: qué queda en marcha y
+# qué en el disco, y quién lo devuelve. (paso, el gate vivo, el guardián, el vigía, las marcas)
+CUTS = (
+    ("tras la comprobación del permiso", True, "active", "active", ()),
+    ("tras las marcas, antes de parar el guardián", True, "active", "active", ("planned", "upgrade")),
+    ("tras parar el guardián (corte 1 del lab)", True, "inactive", "active", ("planned", "upgrade")),
+    ("tras parar el vigía", True, "inactive", "inactive", ("planned", "upgrade")),
+    ("tras quitar la parada planeada", True, "inactive", "inactive", ("upgrade",)),
+    ("tras parar el gate (corte 2 del lab)", False, "inactive", "inactive", ("upgrade",)),
+    ("tras quitar los drop-ins y releer systemd", False, "inactive", "inactive", ("upgrade",)),
+    ("tras deshabilitar el vigía", False, "inactive", "inactive", ("upgrade",)),
+    ("a medio desempaquetar la anterior", False, "inactive", "inactive", ("upgrade",)),
+)
+
+
+class CutAtEveryStep(_RoundTrip):
+    """Cada corte: con el gate vivo lo devuelve él (_package_tx_check); sin él, arx-txwatch (revive_tx). Al final, lo
+    habilitado en marcha y ninguna marca."""
+
+    def test_every_step(self):
+        from arx.modules import dnsearly, service
+        for step, gate_alive, guard, watch, marks in CUTS:
+            with self.subTest(step=step):
+                run = tempfile.mkdtemp(prefix="arx-cut-")
+                self.addCleanup(__import__("shutil").rmtree, run, True)
+                paths = {"planned": os.path.join(run, "planned-stop"), "upgrade": os.path.join(run, "upgrade")}
+                for m in marks:
+                    open(paths[m], "w").close()
+                units = {"arx-gate.service": "active" if gate_alive else "inactive", "arx.service": guard,
+                         "arx-dnsearly.service": watch}
+
+                def started(us, mode=None):
+                    for u in us:
+                        units[u] = "active"
+                    return list(us)
+
+                class R:
+                    def __init__(self, rc):
+                        self.returncode = rc
+
+                def run_(argv, **k):
+                    if argv[1] == "start":
+                        started([argv[-1]])
+                    return R(0)
+                common = (mock.patch.object(selfprotect, "PLANNED_STOP", paths["planned"]),
+                          mock.patch.object(selfprotect, "UPGRADE_ACTIVE", paths["upgrade"]),
+                          mock.patch.object(selfprotect, "arx_managers", lambda proc="/proc": []),
+                          mock.patch.object(selfprotect, "package_db_busy", lambda *a, **k: False),
+                          mock.patch.object(selfprotect, "_systemd_show",
+                                            lambda unit, props: {"ActiveState": units.get(unit, "inactive")}),
+                          mock.patch.object(dnsearly, "present", lambda: True),
+                          mock.patch.object(dnsearly, "installed", lambda ask=True: True))
+                import contextlib
+                with contextlib.ExitStack() as stack:
+                    for p in common:
+                        stack.enter_context(p)
+                    if gate_alive:
+                        self.start()
+                        self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "labadmin",
+                                                       "until": time.time() + 600, "used_at": time.time(),
+                                                       "used_tick": BORN + 1,
+                                                       "used_by": {"via": "/usr/bin/apt-get", "via_pid": MANAGER,
+                                                                   "via_born": BORN}}
+                        stack.enter_context(mock.patch.object(selfprotect.Keeper, "_start_units",
+                                                              staticmethod(started)))
+                        stack.enter_context(mock.patch.object(selfprotect, "_stat", lambda pid: None))   # muerto
+                        self.k._package_tx_check(now=1.0)
+                        self.k._package_tx_check(now=1.0 + selfprotect.TX_DEAD_S)
+                        self.k.close()
+                    else:
+                        stack.enter_context(mock.patch.object(service.runcmd, "run", run_))
+                        service.revive_tx()
+                self.assertEqual(sorted(u for u, st in units.items() if st != "active"), [], step)
+                self.assertEqual([m for m in paths.values() if os.path.exists(m)], [], step)
+
+
 class TheDatabaseOfThePackageManager(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="arx-locks-")
@@ -164,7 +240,15 @@ class TheGateSeesTheTransactionDie(_RoundTrip):
         self.assertFalse(os.path.exists(self.planned) or os.path.exists(self.active_mark))
         self.assertEqual(self.started, ["arx.service", "arx-codes-scrub.service"],
                          "lo que estaba parado, y la unidad que saca de secrets.json lo devuelto")
+        self.assertEqual(self.said("self_package_tx_dead"), [], "aún no: el guardián que vuelve no lo leería")
+        self.units["arx.service"] = "active"
+        with mock.patch.object(selfprotect, "package_half_installed", lambda status=None: True), \
+                mock.patch.object(selfprotect, "repair_command", lambda version=None: "ORDEN"):
+            self.check(101.0 + selfprotect.TX_DEAD_S + selfprotect.REVIVE_SAY_S + 1)
         self.assertEqual(len(self.said("self_package_tx_dead")), 1)
+        half = self.said("self_package_half")
+        self.assertEqual([e["cmd"] for e in half], ["ORDEN"], "dpkg a medio instalar: la salida, dicha")
+        self.assertEqual(selfprotect.findings(half)[0]["sev"], "high")
         self.check(300.0)
         self.assertEqual(len(self.said("self_package_tx_dead")), 1, "dicho una vez")
 
@@ -179,9 +263,11 @@ class TheGateSeesTheTransactionDie(_RoundTrip):
             self.check(10.0 + selfprotect.TX_DEAD_S + selfprotect.REVIVE_CHECK_S + 50)
         broken = self.said("self_package_tx_broken")
         self.assertEqual([(e["state"], e["cmd"]) for e in broken], [("failed", "ORDEN")])
-        found = selfprotect.gate_event_findings(broken) if hasattr(selfprotect, "gate_event_findings") else None
-        if found is not None:
-            self.assertEqual(found[0]["sev"], "crit")
+        found = selfprotect.findings(broken)
+        self.assertEqual([(f["sev"], f["kind"]) for f in found], [("crit", "self_tamper")])
+        self.assertIn("ORDEN", found[0]["why"])
+        dead = selfprotect.findings(self.said("self_package_tx_dead"))
+        self.assertEqual([f["sev"] for f in dead], ["high"], "también dicha, aunque el guardián no volviera")
 
     def test_the_guardian_back_says_nothing_more(self):
         self.downgrade_used()
@@ -247,6 +333,15 @@ class TheGateSeesTheTransactionDie(_RoundTrip):
             self.assertIn("apt-get download arx=0.1.2~rc8 && sudo dpkg -i arx_0.1.2~rc8_*.deb",
                           selfprotect.repair_command("0.1.2rc8"))
 
+    def test_a_hand_back_that_lapsed_unused_is_taken_out_of_secrets(self):
+        """Corte 1, falta 3: un permiso de bajada nuevo devuelve los secretos a secrets.json; si caduca sin bajar, salen."""
+        self.start()
+        self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "labadmin", "until": time.time() - 1,
+                                       "used_at": None, "gate": True, "totp_back": True, "totp_names": ["labadmin"]}
+        self.check(5.0)
+        self.assertNotIn("downgrade", self.k.permits)
+        self.assertEqual(self.started, ["arx-codes-scrub.service"])
+
     def test_the_planned_stop_left_by_a_transaction_that_ended_well_goes(self):
         self.start()
         self.units["arx.service"] = "active"
@@ -273,6 +368,107 @@ class ALockHeldByARealManagerCountsEvenWithAnotherInode(unittest.TestCase):
         with mock.patch.object(selfprotect, "_true_manager", lambda proc, pid, idents=None: False), \
                 mock.patch("arx.modules.upgrade_permit._manager_idents", lambda: set()):
             self.assertFalse(selfprotect.package_db_busy((lock,), locks))
+
+
+class DpkgLeavesItHalfInstalled(unittest.TestCase):
+    def test_by_its_status(self):
+        d = tempfile.mkdtemp(prefix="arx-dpkg-")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        path = os.path.join(d, "status")
+        for st, half in (("install reinstreq half-installed", True), ("install ok installed", False)):
+            with open(path, "w") as f:
+                f.write(f"Package: bash\nStatus: install ok installed\n\nPackage: arx\nStatus: {st}\nVersion: 0.1.2\n")
+            self.assertEqual(selfprotect.package_half_installed(path), half, st)
+
+
+class ArxReviveBringsItBack(unittest.TestCase):
+    """Corte 2: la transacción muere tras parar el gate; nadie queda para darla por muerta. arx-revive lo ve por sus
+    marcas sin gestor ni base ocupada, y el vigía del DNS habilitado y parado vuelve también."""
+
+    def test_the_marks_of_a_dead_transaction(self):
+        from arx.modules import service
+        d = tempfile.mkdtemp(prefix="arx-revive-")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        planned, active = os.path.join(d, "planned-stop"), os.path.join(d, "upgrade")
+        for path in (planned, active):
+            open(path, "w").close()
+        with mock.patch.object(selfprotect, "PLANNED_STOP", planned), \
+                mock.patch.object(selfprotect, "UPGRADE_ACTIVE", active), \
+                mock.patch.object(selfprotect, "arx_managers", lambda proc="/proc": [4001]):
+            self.assertFalse(service.dead_package_marks(), "un gestor sigue")
+        with mock.patch.object(selfprotect, "PLANNED_STOP", planned), \
+                mock.patch.object(selfprotect, "UPGRADE_ACTIVE", active), \
+                mock.patch.object(selfprotect, "arx_managers", lambda proc="/proc": []), \
+                mock.patch.object(selfprotect, "package_db_busy", lambda *a, **k: False), \
+                mock.patch.object(selfprotect, "window_stop_due", lambda *a, **k: False):
+            self.assertEqual(service.revive_due(run=lambda argv: 1), 0)
+        self.assertFalse(os.path.exists(planned) or os.path.exists(active))
+
+    def test_the_dns_watch_enabled_and_down(self):
+        from arx.modules import dnsearly, service
+
+        def run(argv):
+            return {"is-failed": 1, "is-enabled": 0, "is-active": 3}[argv[1]]
+        with mock.patch.object(dnsearly, "present", lambda: True), \
+                mock.patch.object(service, "dead_package_marks", lambda: False), \
+                mock.patch.object(selfprotect, "window_stop_due", lambda *a, **k: False):
+            self.assertEqual(service.revive_due(run=run), 0)
+        self.assertIn("ExecStart=-/usr/bin/arx service revive-dns", service.revive_unit_text("/usr/bin/arx"))
+
+
+class DoctorAndStatusSayTheWayOut(unittest.TestCase):
+    def test_doctor(self):
+        from arx.modules import doctor
+        with mock.patch.object(selfprotect, "package_half_installed", lambda status=None: True), \
+                mock.patch.object(selfprotect, "repair_command", lambda version=None: "ORDEN"):
+            got = doctor.check_package({})
+        self.assertEqual((got["status"], got["fix"]), (doctor.FAIL, "ORDEN"))
+        with mock.patch.object(selfprotect, "package_half_installed", lambda status=None: False):
+            self.assertEqual(doctor.check_package({})["status"], doctor.OK)
+        with mock.patch.object(selfprotect, "package_half_installed", lambda status=None: True), \
+                mock.patch.object(selfprotect, "repair_command", lambda version=None: "ORDEN"):
+            got = doctor.check_version({})
+        self.assertEqual((got["status"], got["fix"]), (doctor.FAIL, "ORDEN"), "en la línea de la versión")
+
+
+class TheTransactionWatch(unittest.TestCase):
+    """Corte 2: quien mira no cuelga de nada que la transacción pare, y systemd solo lo lanza con una marca suya."""
+
+    def test_its_units(self):
+        from arx.modules import service
+        unit, timer = service.txwatch_unit_text("/usr/bin/arx"), service.txwatch_timer_text()
+        self.assertIn("ConditionPathExists=|/run/arx/planned-stop\n", unit)
+        self.assertIn("ConditionPathExists=|/run/arx/package-upgrade-active\n", unit)
+        self.assertIn("ExecStart=/usr/bin/arx service revive-tx\n", unit)
+        for text in (unit, timer):
+            self.assertNotIn("PartOf=", text)
+            self.assertNotIn("BindsTo=", text)
+        self.assertIn("OnBootSec=1min\n", timer)
+        self.assertIn("OnUnitInactiveSec=1min\n", timer)
+        for path in (service.TXWATCH_UNIT_PATH, service.TXWATCH_TIMER_PATH):
+            self.assertIn(path, service._units())
+
+    def test_it_starts_what_is_enabled_whether_failed_or_inactive(self):
+        from arx.modules import dnsearly, service
+        ran = []
+
+        class R:
+            def __init__(self, rc):
+                self.returncode = rc
+        enabled = {"arx-gate.service", "arx.service", "arx-dnsearly.service"}
+        with mock.patch.object(service, "dead_package_marks", lambda: True), \
+                mock.patch.object(dnsearly, "present", lambda: True), \
+                mock.patch.object(service.runcmd, "run",
+                                  lambda argv, **k: ran.append(argv[1:]) or R(0 if argv[1] != "is-enabled"
+                                                                              or argv[-1] in enabled else 1)):
+            self.assertEqual(service.revive_tx(), 0)
+        self.assertEqual([a for a in ran if a[0] == "start"],
+                         [["start", "--no-block", u] for u in ("arx-gate.service", "arx.service", "arx-dnsearly.service")])
+        ran.clear()
+        with mock.patch.object(service, "dead_package_marks", lambda: False), \
+                mock.patch.object(service.runcmd, "run", lambda argv, **k: ran.append(argv) or R(0)):
+            self.assertEqual(service.revive_tx(), 0)
+        self.assertEqual(ran, [], "sin transacción muerta, nada")
 
 
 class TheCodesDoNotStayReadable(unittest.TestCase):

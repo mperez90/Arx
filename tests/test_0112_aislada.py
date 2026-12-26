@@ -65,6 +65,24 @@ class TheSuiteIsolatesItself(unittest.TestCase):
                 "        print(oct(stat.S_IMODE(os.stat(m._base()).st_mode)))\n")
         self.assertEqual(self.run_bare("-c", code).stdout.split(), ["0o711", "0o700"])
 
+    def test_what_a_module_opens_is_its_own(self):
+        """Los descriptores que deja un módulo se miran con su tearDown hecho y antes del setUpClass del siguiente."""
+        code = ("import importlib.util, io, os, sys, types, unittest\n"
+                "s = importlib.util.spec_from_file_location('rt', 'scripts/run_tests.py')\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "def case(name, before, after):\n"
+                "    fds = []\n"
+                "    up = classmethod(lambda c: fds.extend(os.open(os.devnull, 0) for _ in range(before)))\n"
+                "    down = classmethod(lambda c: [os.close(fds.pop()) for _ in range(before - after)])\n"
+                "    sys.modules[name] = types.ModuleType(name)\n"
+                "    c = type(name, (unittest.TestCase,), {'setUpClass': up, 'tearDownClass': down, 'test_x': lambda t: None,\n"
+                "                                         '__module__': name})\n"
+                "    return unittest.defaultTestLoader.loadTestsFromTestCase(c)\n"
+                "all_ = unittest.TestSuite([case('uno', 0, 0), case('dos', 40, 3), case('tres', 40, 0)])\n"
+                "unittest.TextTestRunner(stream=io.StringIO(), resultclass=m._EnvResult).run(all_)\n"
+                "print(m._say_fds(), sorted(m._FDS.items()))\n")
+        self.assertEqual(self.run_bare("-c", code).stdout.strip(), "True [('dos', 3)]")
+
 
 if __name__ == "__main__":
     unittest.main()

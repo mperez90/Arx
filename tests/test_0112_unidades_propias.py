@@ -29,6 +29,7 @@ NOT_JUDGED = {
     "arx-firewall.service": "restores the firewall at boot; its file is sealed and watched as a file",
     "arx-revive.service": "the revive of the units; its file is sealed and watched as a file",
     "arx-learn.service": "learn --auto; its file is sealed and watched as a file",
+    "arx-txwatch.service": "starts again what a dead package transaction left stopped; its file is sealed and watched as a file",
     "arx-witness.service": "the witness server, on the witness host, not under Arx's self-protection",
 }
 

@@ -57,6 +57,14 @@ def _isolate(test):
     return d
 
 
+def _no_installed_gate(test):
+    """El Arx instalado en este equipo no cuenta: su gate no avala los secretos de la prueba (como en _cuentas_fake)."""
+    from arx.modules import gate
+    p = mock.patch.object(gate, "UNIT_PATH", os.path.join(os.environ["ARX_STATE_DIR"], "arx-gate.service"))
+    p.start()
+    (test.addClassCleanup if isinstance(test, type) else test.addCleanup)(p.stop)
+
+
 def _undo_service_switches(test):
     """`guard.run(once=False)` arranca el servicio y cambia el proceso entero: escrituras que degradan en vez de lanzar,
     ventanas de autenticación a disco cada minuto, el turno del intérprete a 1 ms. En la suite, eso pasaba a las

@@ -103,6 +103,20 @@ ES = {
         "los ficheros de cerrojo de la base de paquetes se sustituyeron mientras corría una transacción del paquete que usa el permiso de una cuenta ({files}): el gate de Arx no la da por acabada",
     "dpkg and rpm do not do that; someone may be trying to make Arx's gate give the permit up in the middle of the transaction":
         "dpkg y rpm no hacen eso; alguien puede estar intentando que el gate de Arx dé el permiso por gastado a mitad de la transacción",
+    "the package of Arx is half installed after a package transaction died: the package manager installs nothing else until it is installed again":
+        "el paquete de Arx está a medio instalar tras morir una transacción del paquete: el gestor de paquetes no instala nada más hasta volver a instalarlo",
+    "install it again (with the permit of an account):  {cmd}":
+        "vuelve a instalarlo (con el permiso de una cuenta):  {cmd}",
+    "start the DNS watch again if it is enabled and down (arx-revive runs it)":
+        "volver a arrancar el vigía del DNS si está habilitado y parado (lo lanza arx-revive)",
+    "start Arx again after a package transaction of Arx that died with it stopped (arx-txwatch runs it)":
+        "volver a arrancar Arx tras una transacción del paquete de Arx que murió con él parado (lo lanza arx-txwatch)",
+    "Arx: a package transaction of Arx died with Arx stopped; what is enabled starts again with the code on the disk":
+        "Arx: una transacción del paquete de Arx murió con Arx parado; lo habilitado vuelve a arrancar con el código del disco",
+    "the package of Arx is whole":
+        "el paquete de Arx está entero",
+    "  package        ✗ half installed after a package transaction died. Fix:  {cmd}":
+        "  paquete        ✗ a medio instalar tras morir una transacción del paquete. Arreglo:  {cmd}",
     "Arx's gate keeps guarding. Fix:  {cmd}":
         "el gate de Arx sigue guardando. Arreglo:  {cmd}",
     "the permit of {a} to {what} was used by Arx's guardian while no single package manager of the system was installing Arx: it is not tied to any transaction":
@@ -13351,6 +13365,34 @@ ES = {
         "systemd (PID 1) pone las opciones de cgroup2 al arrancar el sistema; nadie más las cambia después, y Arx "
         "conserva las que había. Si fue systemd-remount-fs (/sys/fs/cgroup en /etc/fstab), no se pierde nada: esas "
         "opciones ya están puestas; esa línea puede quitarse de /etc/fstab",
+    "(ro: the whole cgroup tree was read-only, for systemd and for Arx too)":
+        "(ro: el árbol de cgroups entero estaba en solo lectura, también para systemd y para Arx)",
+    "when Arx started, the system's cgroup2 options were not the ones systemd sets at boot ({found} instead of {was}): "
+    "Arx's guardian put them back":
+        "cuando arrancó Arx, las opciones de cgroup2 de todo el sistema no eran las que pone systemd al arrancar "
+        "({found} en vez de {was}): el guardián de Arx las repuso",
+    "when Arx started, the system's cgroup2 options were not the ones systemd sets at boot ({found} instead of {was}) "
+    "and Arx's guardian could not put them back: {err}":
+        "cuando arrancó Arx, las opciones de cgroup2 de todo el sistema no eran las que pone systemd al arrancar "
+        "({found} en vez de {was}) y el guardián de Arx no pudo reponerlas: {err}",
+    "something mounted cgroup2 again before Arx started: a program that handles containers, a line for /sys/fs/cgroup in "
+    "/etc/fstab or somebody by hand. Find out which one, or it will happen at the next boot. Look at:  grep cgroup "
+    "/etc/fstab ; findmnt -t cgroup2 ; journalctl -b":
+        "algo volvió a montar cgroup2 antes de que arrancara Arx: un programa que lleva contenedores, una línea de "
+        "/sys/fs/cgroup en /etc/fstab o alguien a mano. Averigua cuál, o pasará en el próximo arranque. Mira:  grep "
+        "cgroup /etc/fstab ; findmnt -t cgroup2 ; journalctl -b",
+    "{path}, where Arx keeps the cgroup2 options of this boot, was deleted":
+        "{path}, donde Arx apunta las opciones de cgroup2 de este arranque, se borró",
+    "{path}, where Arx keeps the cgroup2 options of this boot, did not say what Arx wrote":
+        "{path}, donde Arx apunta las opciones de cgroup2 de este arranque, no decía lo que escribió Arx",
+    "the guardian wrote it again from its memory":
+        "el guardián lo volvió a escribir desde su memoria",
+    "the guardian could not write it again":
+        "el guardián no pudo volver a escribirlo",
+    "only Arx writes in that directory, and the guardian keeps going by its memory. Look at who was root at that time:  "
+    "last -F ; ls -la --time-style=full-iso /run/arx":
+        "en ese directorio solo escribe Arx, y el guardián sigue con lo que tiene en memoria. Mira quién era root a esa "
+        "hora:  last -F ; ls -la --time-style=full-iso /run/arx",
     "(when {comm}, pid {pid}, mounted cgroup2 again)":
         "(cuando {comm}, pid {pid}, volvió a montar cgroup2)",
     "the set that guards Arx's secrets in the kernel has room for {n} files and one of Arx's signing keys did not fit: "

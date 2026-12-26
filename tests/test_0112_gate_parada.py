@@ -954,7 +954,8 @@ class TheReviveTimer(unittest.TestCase):
         self.assertEqual([x.lstrip("-").split()[1:] for x in (starts[0], starts[1], starts[3])],
                          [["reset-failed", "arx-gate.service"], ["reset-failed", "arx.service"],
                           ["start", "arx.service"]])
-        self.assertEqual([x.startswith("-") for x in starts], [True, False, True, False])
+        self.assertEqual([x.startswith("-") for x in starts], [True, False, True, False, True])
+        self.assertTrue(starts[4].endswith(" service revive-dns"), "y el vigía del DNS, si está habilitado y parado")
 
     def test_the_gate_is_always_started(self):
         """Uno que negó su parada sigue en su cgroup: el segundo sale solo, con éxito (SuccessExitStatus=76)."""

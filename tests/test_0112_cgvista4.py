@@ -10,6 +10,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import contextlib  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
@@ -34,18 +35,24 @@ GUARD, ROOT, DEV, NOW = 500, 4242, 0x1B, 5_000_000_000
 B = bpflsm
 
 
-def _vm(pid, window=0):
+def _vm(pid, window=0, ns=B.INIT_CGROUP_NS):
+    """La tarea en 0x6000, en el espacio de cgroups `ns` (el inicial, si no se dice)."""
     tables = {"protect": {struct.pack("<I", GUARD): struct.pack("<I", B.ROLE_GUARD)},
               "state": {struct.pack("<I", 0): struct.pack("<QQ", window, 0)}}
     vm = ByteVM(MAPS, tables, KEYS, pid, task=[0x6000])
+    vm.put(0x6000 + OFF["nsproxy"], 8, 0x6100)
+    vm.put(0x6100 + OFF["cgroup_ns"], 8, 0x6200)
+    vm.put(0x6200 + OFF["cgns_inum"], 4, ns)
+    base = vm.helper
+    vm.helper = lambda n, r: 0x6000 if n == B.HELPER_CURRENT_TASK_BTF else base(n, r)
     return vm, tables
 
 
 class TheNewMountAfterGetTree(unittest.TestCase):
     """sb_set_mnt_opts con el superbloque de cgroup2 del sistema."""
 
-    def kernel(self, pid, magic=B.CGROUP2_MAGIC, dev=DEV, sb=True, window=0, arg=0):
-        vm, tables = _vm(pid, window)
+    def kernel(self, pid, magic=B.CGROUP2_MAGIC, dev=DEV, sb=True, window=0, arg=0, ns=B.INIT_CGROUP_NS):
+        vm, tables = _vm(pid, window, ns)
         base = vm.helper
         vm.helper = lambda n, r: NOW if n == B.HELPER_KTIME else base(n, r)
         ctx, block = 0x1000, 0x4000
@@ -66,9 +73,17 @@ class TheNewMountAfterGetTree(unittest.TestCase):
         self.assertEqual(self.kernel(GUARD)[0], "allow")
         self.assertEqual(self.kernel(ROOT, window=NOW + 1)[0], "allow")
 
+    def test_from_another_cgroup_namespace(self):
+        """systemd-nspawn tras su unshare, un contenedor con su espacio: el mismo superbloque, pero sus opciones no
+        cambian desde ahí (apply_cgroup_root_flags solo en init_cgroup_ns)."""
+        got, tables = self.kernel(ROOT, ns=4026532111)
+        self.assertEqual(got, "allow")
+        self.assertEqual(tables.get("tries", {}), {})
+
     def test_other_superblocks(self):
         self.assertEqual(self.kernel(ROOT, magic=0xEF53)[0], "allow")
-        self.assertEqual(self.kernel(ROOT, dev=DEV + 1)[0], "allow")    # el cgroup2 de un contenedor: otro superbloque
+        self.assertEqual(self.kernel(ROOT, dev=DEV + 1)[0], "allow")    # otro s_dev (cgroup2 solo tiene uno en
+        # todo el sistema: el de un contenedor es el mismo, y lo distingue su espacio de cgroups)
         self.assertEqual(self.kernel(ROOT, sb=False)[0], "allow")
 
 
@@ -244,8 +259,8 @@ class TheKernelTellsTheGate(unittest.TestCase):
     """Con el ringbuf urgente, sb_set_mnt_opts y sb_remount del cgroup2 del sistema lo dicen al gate en el acto:
     {KIND_CG2_OPTIONS, tgid, gancho, 0, comm}. Lleno, se cuenta en el mapa de perdidos."""
 
-    def kernel(self, prog, pid, full=False, magic=B.CGROUP2_MAGIC):
-        vm, tables = _vm(pid)
+    def kernel(self, prog, pid, full=False, magic=B.CGROUP2_MAGIC, ns=B.INIT_CGROUP_NS):
+        vm, tables = _vm(pid, ns=ns)
         vm.maps = {**MAPS, "lost": LOST}
         vm.keysize = {**KEYS, "lost": 4}
         tables["lost"] = {struct.pack("<I", 0): struct.pack("<Q", 0)}
@@ -277,6 +292,17 @@ class TheKernelTellsTheGate(unittest.TestCase):
             self.assertEqual((got, len(sent)), ("allow", 1), pid)
         got, sent, _vm_ = self.kernel(B.remount_program, 1)
         self.assertEqual((got, struct.unpack_from("<I", sent[0], 8)[0]), ("allow", B.CG2_HOOK_REMOUNT))
+
+    def test_a_new_mount_from_another_cgroup_namespace_passes(self):
+        """Comparte el superbloque pero no le cambia las opciones."""
+        got, sent, _vm_ = self.kernel(B.cg2opts_program, ROOT, ns=4026532111)
+        self.assertEqual((got, sent), ("allow", []))
+
+    def test_a_remount_from_another_cgroup_namespace_does_not(self):
+        """Un remontaje desde un contenedor con su espacio de cgroups le cambiaría el superbloque a todo el sistema."""
+        got, sent, _vm_ = self.kernel(B.remount_program, ROOT, ns=4026532111)
+        self.assertEqual((got, len(sent)), ("deny", 1))
+        self.assertEqual(struct.unpack_from("<III", sent[0], 0), (bpfring.KIND_CG2_OPTIONS, ROOT, B.CG2_HOOK_REMOUNT))
 
     def test_not_for_other_filesystems(self):
         for prog in (B.cg2opts_program, B.remount_program):
@@ -386,6 +412,24 @@ class TheGateOnlyNotes(unittest.TestCase):
             self.flush()
         self.assertEqual(sorted((e["by"]["pid"], e["n"]) for e in self.seen(k)), [(4242, 500), (4243, 1)])
 
+    def test_the_gate_notes_the_options_of_this_boot_when_it_loads(self):
+        """Si el gate llega antes que el guardián, la base de este arranque es la suya (si nadie la apuntó aún)."""
+        k = selfprotect.Keeper({})
+        seen = []
+        with mock.patch.object(bpflsm, "SelfGuard", lambda ring=None: mock.Mock()), \
+                mock.patch.object(k, "_urgent", lambda: None), \
+                mock.patch.object(selfprotect, "cg_kind", lambda: None), \
+                mock.patch.object(selfprotect, "_cg2_base", seen.append):
+            k._load_guard()
+        self.assertEqual(seen, [["nsdelegate"]])
+        seen.clear()
+        with mock.patch.object(bpflsm, "SelfGuard", lambda ring=None: mock.Mock()), \
+                mock.patch.object(k, "_urgent", lambda: None), \
+                mock.patch.object(selfprotect, "cg_kind", lambda: "ns"), \
+                mock.patch.object(selfprotect, "_cg2_base", seen.append):
+            k._load_guard()
+        self.assertEqual(seen, [], "en un contenedor, no")
+
     def test_not_systemd_nor_arx_nor_short_records(self):
         k = selfprotect.Keeper({})
         k._cg_urgent(_record(1))                     # pid 1: systemd pasa, y no se apunta
@@ -429,6 +473,7 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
                   mock.patch.object(selfprotect.sys, "platform", "linux"),
                   mock.patch.object(selfprotect.os, "geteuid", lambda: 0, create=True),
                   mock.patch.object(selfprotect, "cg_kind", lambda: None),
+                  mock.patch.object(selfprotect, "_cg2_expected", lambda: []),
                   mock.patch.object(cgroupfs, "cgroup2_options", lambda paths=None: list(self.now)),
                   mock.patch.object(cgroupfs, "restore_options", restore),
                   mock.patch.object(selfprotect.vitals, "report", self.said.append),
@@ -523,6 +568,37 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
                 selfprotect.guardian_cg_watch()
         self.assertEqual(order, ["repone", "aviso"])
 
+    def test_the_ring_and_the_watch_are_made_as_arx(self):
+        """El ringbuf y los programas del aviso se crean dentro de creating_bpf: el gate los tiene por de Arx."""
+        inside, made = [False], []
+
+        @contextlib.contextmanager
+        def creating():
+            inside[0] = True
+            try:
+                yield None
+            finally:
+                inside[0] = False
+
+        class Disp:
+            def on(_s, kind, fn):
+                pass
+
+            def on_lost(_s, fn, key=None):
+                pass
+
+        def urgent():
+            made.append(("ringbuf", inside[0]))
+            return mock.Mock(fd=5, lost_fd=6), Disp()
+
+        def watch(ring):
+            made.append(("Cg2Watch", inside[0]))
+            return self.watch
+        with mock.patch.object(selfprotect, "creating_bpf", creating), mock.patch.object(bpfring, "urgent", urgent), \
+                mock.patch.object(bpflsm, "Cg2Watch", watch):
+            self.assertIsNone(selfprotect.guardian_cg_watch())
+        self.assertEqual(made, [("ringbuf", True), ("Cg2Watch", True)])
+
     def test_without_a_ring_the_round_stays(self):
         with mock.patch.object(bpfring, "urgent", lambda: (None, None)), \
                 mock.patch.object(bpfring, "why", lambda: "no BPF"):
@@ -532,8 +608,8 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
 class TheGuardiansWatch(unittest.TestCase):
     """bpflsm.Cg2Watch: el mismo aviso, del superbloque de cgroup2 del sistema, sin decidir nada."""
 
-    def run_watch(self, pid, magic=B.CGROUP2_MAGIC, dev=DEV):
-        vm, tables = _vm(pid)
+    def run_watch(self, pid, magic=B.CGROUP2_MAGIC, dev=DEV, ns=B.INIT_CGROUP_NS, hook=B.CG2_HOOK_MOUNT):
+        vm, tables = _vm(pid, ns=ns)
         vm.maps = {**MAPS, "lost": LOST}
         vm.keysize = {**KEYS, "lost": 4}
         tables["lost"] = {struct.pack("<I", 0): struct.pack("<Q", 0)}
@@ -543,7 +619,7 @@ class TheGuardiansWatch(unittest.TestCase):
         vm.put(ctx, 8, block)
         vm.put(block + OFF["s_magic"], 8, magic)
         vm.put(block + OFF["s_dev"], 4, dev)
-        got = run_prog(B.cg2watch_program(OFF, 0, DEV, (RING, LOST), B.CG2_HOOK_MOUNT), ctx, vm)
+        got = run_prog(B.cg2watch_program(OFF, 0, DEV, (RING, LOST), hook), ctx, vm)
         return got, sent
 
     def test_it_tells_and_lets_everything_pass(self):
@@ -555,8 +631,14 @@ class TheGuardiansWatch(unittest.TestCase):
                                                                       B.CG2_HOOK_MOUNT))
 
     def test_only_the_systems_cgroup2(self):
+        self.assertEqual(self.run_watch(ROOT, ns=4026532111), ("allow", []))     # un montaje nuevo no las cambia
         self.assertEqual(self.run_watch(ROOT, magic=0xEF53), ("allow", []))
         self.assertEqual(self.run_watch(ROOT, dev=DEV + 1), ("allow", []))
+
+    def test_a_remount_from_any_cgroup_namespace(self):
+        got, sent = self.run_watch(ROOT, ns=4026532111, hook=B.CG2_HOOK_REMOUNT)
+        self.assertEqual((got, len(sent)), ("allow", 1))
+        self.assertEqual(struct.unpack_from("<III", sent[0], 0), (bpfring.KIND_CG2_OPTIONS, ROOT, B.CG2_HOOK_REMOUNT))
 
 
 class NothingIsDeniedOnANormalBoot(unittest.TestCase):

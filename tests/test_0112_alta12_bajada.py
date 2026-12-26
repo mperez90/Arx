@@ -145,6 +145,11 @@ class _ThereAndBack(_Held):
         self.assertIn("luis", notice)
         self.assertIn("vuelven a entrar con sus códigos cuando vuelvas", notice)
 
+    def test_who_signs_is_not_among_the_others(self):
+        notice = up.downgrade_notice(TO, signer="ana")
+        self.assertNotIn("ana", notice.split(".", 1)[1], "quien firma no va entre «los demás»")
+        self.assertIn("luis", notice)
+
 
 class WithoutATPM(_ThereAndBack):
     pass

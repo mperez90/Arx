@@ -775,12 +775,14 @@ class TheSetListsTheKeys(_Signed):
     def test_what_is_computed_by_path_goes_to_the_set_with_its_generation(self):
         """Every update of the pinned set computed outside its lock (by path) carries the generation read before; only
         the reviewed ones do not: the purge with a permit empties it (the gate's last act), a test set without
-        generation (keyfiles), and the registered processes (set_who: it only removes what it added itself)."""
+        generation (keyfiles), and the registered processes (set_who: it only removes what it added itself, or adds the
+        verified guardian to the set that replaces the one it was registered in)."""
         import ast
         src = Path(gatesign.__file__).resolve().parent.parent
         reviewed = {("modules/selfprotect.py", "set_files", "set()"),
                     ("modules/keyfiles.py", "set_files", "{f for f in sec.files if (f[0], f[1]) != (key[0], key[1])}"),
-                    ("modules/selfprotect.py", "set_who", "want"), ("modules/selfprotect.py", "set_who", "keep | {guard}")}
+                    ("modules/selfprotect.py", "set_who", "want"), ("modules/selfprotect.py", "set_who", "keep | {guard}"),
+                    ("modules/selfprotect.py", "set_who", "set(new.who) | guard")}
         found = []
         for p in sorted(src.rglob("*.py")):
             rel = str(p.relative_to(src))
@@ -1008,11 +1010,16 @@ class TheCliAsksForThePermission(unittest.TestCase):
 class TheStopOfTheUnit(unittest.TestCase):
     """verified_stop_post: the ExecStopPost of Arx in a stop of arx.service, asked to systemd at that moment."""
 
-    OWN = "{ path=/usr/bin/env ; argv[]=/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz service stopped ; }"
+    OLD = "{ path=/usr/bin/env ; argv[]=/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz service stopped ; ignore_errors=no ; }"
+    START = "{ path=/usr/bin/env ; argv[]=/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz guard ; ignore_errors=no ; }"
     ARGV = ["/usr/bin/python3", "-I", "-S", "/usr/lib/arx/arx.pyz", "service", "stopped"]
 
     def check(self, props=None, exe="/usr/bin/python3", argv=None, alive=True, cgroup=True, runs=None, unit=()):
-        shown = {"ControlPID": "4321", "SubState": "stop-post", "DropInPaths": "", "ExecStopPost": self.OWN,
+        with mock.patch.object(arxprog, "programs", lambda: frozenset({("/usr/lib/arx/arx.pyz",)})):
+            own, = selfprotect.own_exec_forms("arx.service", {"ExecStart": self.START})["ExecStopPost"]   # la que escribe Arx
+        shown = {"ControlPID": "4321", "SubState": "stop-post", "DropInPaths": "",
+                 "ExecStopPost": "{ path=/bin/sh ; argv[]=%s ; ignore_errors=yes ; }" % own,
+                 "ExecStart": self.START,
                  **(props or {})}
         def show_many(units, props, path=None):          # como systemd: solo lo que se le pide
             return {"arx.service": {k: v for k, v in shown.items() if k in props}}
@@ -1036,6 +1043,7 @@ class TheStopOfTheUnit(unittest.TestCase):
         self.assertFalse(self.check({"DropInPaths": "/etc/systemd/system/arx.service.d/zz.conf"}))
         self.assertFalse(self.check({"ExecReload": "{ path=/bin/sh ; argv[]=/bin/sh -c x ; }"}))
         self.assertFalse(self.check({"ExecStopPost": "{ path=/bin/sh ; argv[]=/bin/sh -c x ; }"}))
+        self.assertFalse(self.check({"ExecStopPost": self.OLD}))   # ya no la escribe Arx
         self.assertFalse(self.check({"ExecStopPost": ""}))         # una unidad sin ExecStopPost: no hay a quién
         self.assertFalse(self.check({"ExecStopPost": "  "}))
         self.assertFalse(self.check(argv=["/usr/bin/python3", "/usr/lib/arx/arx.pyz", "service", "down"]))

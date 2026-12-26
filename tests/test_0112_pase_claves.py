@@ -407,6 +407,17 @@ class EveryPassActionIsDeclared(unittest.TestCase):
         self.assertEqual(missing, {}, "declara cada suborden en selfprotect.OP_KEYS (sus claves exactas) o en "
                                       "NO_CONFIG_OPS")
 
+    def test_each_reputation_order_covers_what_it_writes(self):
+        rep = {"intel": {"abuseipdb": {"report": True, "off": True}}}
+        cs = {"crowdsec": {"lapi": "https://lapi.example", "ca": "/etc/ssl/lapi.pem"}}
+        for op, old, new in (("intel abuseipdb off", rep, {"intel": {"abuseipdb": {}}}),
+                             ("intel abuseipdb key", {"intel": {"abuseipdb": {"off": True}}}, {"intel": {"abuseipdb": {}}}),
+                             ("intel crowdsec", {}, cs), ("intel crowdsec off", cs, {})):
+            op = _slug(op)
+            self.assertTrue(selfprotect.config_suspicious(old, new), op)          # testigo: pide cuenta
+            self.assertEqual(selfprotect.config_outside_op(op, old, new), [], op)
+            self.assertEqual(selfprotect.config_outside_op(op, {}, {"witness": {"targets": ["x"]}}), ["witness.targets"], op)
+
     def test_no_entry_covers_the_suborders_of_another(self):
         """Sin entradas «madre»: ninguna entrada exacta es una orden con subórdenes en el parser."""
         inner = {op for op, kids in self.nodes.items() if kids and op and any(

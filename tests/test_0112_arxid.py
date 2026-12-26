@@ -511,6 +511,7 @@ class TheGuardianIntroducesItself(unittest.TestCase):
         told = []
         with mock.patch.object(maintenance, "_scope_launch", lambda argv, cwd, env: (["systemd-run", *argv], "s1.scope")), \
                 mock.patch.object(maintenance.subprocess, "Popen", lambda *a, **kw: mock.Mock(pid=400)), \
+                mock.patch.object(selfprotect, "_cg_text", side_effect=FileNotFoundError), \
                 mock.patch.object(selfprotect, "tell_launched", lambda pid, scope: told.append((pid, scope))):
             for inside in (True, False):
                 with mock.patch.object(maintenance, "_in_arx_service", lambda inside=inside: inside):
@@ -899,7 +900,7 @@ class TheGateHoldsItsLinks(unittest.TestCase):
         for obj, name, new in ((ownmark.b, "_sys", sys_), (ownmark.b, "obj_info", info),
                                (ownmark.b, "prog_map_ids", lambda fd: [1, 2]),
                                (ownmark.b, "close_fds", lambda fds, links=(): self.closed.append(list(fds))),
-                               (ownmark.os, "stat", lambda p: mock.Mock(st_ino=self.INO if p == self.CG else 1))):
+                               (selfprotect, "_cg_stat", lambda p: mock.Mock(st_ino=self.INO if p == self.CG else 1))):
             p = mock.patch.object(obj, name, new)
             p.start()
             self.addCleanup(p.stop)
