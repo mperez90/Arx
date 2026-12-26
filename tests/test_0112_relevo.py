@@ -304,13 +304,14 @@ class ProtectOnWaitsForTheGuardToBeRegistered(unittest.TestCase):
                 mock.patch.object(selfprotect.runcmd, "run",
                                   lambda argv, **kw: order.append(" ".join(argv[1:]))), \
                 mock.patch.object(selfprotect, "_wait_guard_registered", lambda *a, **k: order.append("wait")), \
+                mock.patch.object(selfprotect, "_renew_while_off", lambda *a, **k: order.append("renew") or True), \
                 mock.patch.object(selfprotect, "_wait_gate_set", lambda *a, **k: order.append("set")), \
                 mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: order.append("check")), \
                 mock.patch.object(selfprotect, "write_dropin", lambda: True), \
                 mock.patch.object(selfprotect, "stop_refused", lambda *a, **k: (True, [])), \
                 mock.patch("sys.stdout"):
             selfprotect.run(mock.Mock(protect_cmd="on"))
-        self.assertEqual(order, ["set", "try-restart arx.service", "wait", "try-restart arx-gate.service", "check"])
+        self.assertEqual(order, ["renew", "set", "try-restart arx.service", "wait", "try-restart arx-gate.service", "check"])
 
     def _set(self, replies, gate=4100, timeout=5.0, lsm=True):
         from arx.modules import bpflsm
