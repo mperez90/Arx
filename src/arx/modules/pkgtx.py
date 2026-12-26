@@ -72,6 +72,7 @@ _PUTS = frozenset({"install", "upgrade", "reinstall", "downgrade", "installed", 
 _BY_VERSION = ("unpacked", "installed")  # los demás estados terminales no repiten la versión
 
 _windows_cache: dict = {"sig": None, "windows": {}}
+_running: dict = {"at": float("-inf"), "yes": False}
 _DEFERRED_STATE = "audit-deferred.json"
 _deferred: list = []  # [{"at", "records"}]
 _deferred_loaded = [False]
@@ -80,6 +81,7 @@ _inodes: collections.OrderedDict = collections.OrderedDict()  # (dev, inodo) →
 
 def clear_cache() -> None:
     _windows_cache.update(sig=None, windows={})
+    _running.update(at=float("-inf"), yes=False)
     _ops.clear()
     _ops_loaded[0] = False
     _inodes.clear()
@@ -113,7 +115,7 @@ def _parse_dnf(lines: list[str]) -> dict[str, list[dict]]:
     """{paquete: [{t0, t1, ver, kind}]}: la ventana va del inicio de esa ejecución de dnf (o de su línea de inicio)
     hasta la línea de fin del paquete."""
     out: dict[str, list[dict]] = {}
-    run_start = None
+    run_start = seen = None
     for line in lines:
         parts = line.split(None, 3)
         if len(parts) < 3:
@@ -131,6 +133,7 @@ def _parse_dnf(lines: list[str]) -> dict[str, list[dict]]:
         if not parsed:
             continue
         name, ver = parsed
+        seen = t
         if action in _DNF_START:
             out.setdefault(name, []).append({"t0": run_start if run_start is not None else t, "t1": None,
                                              "ver": ver, "kind": action.lower()})
@@ -142,7 +145,7 @@ def _parse_dnf(lines: list[str]) -> dict[str, list[dict]]:
             else:  # un «Installed» sin línea de inicio (dnf4 no la escribe en una instalación nueva)
                 out.setdefault(name, []).append({"t0": run_start if run_start is not None else t, "t1": t,
                                                  "ver": ver, "kind": action.lower()})
-    return out
+    return _last_seen(out, seen)
 
 
 def _to_epoch_iso(text: str) -> float | None:
@@ -178,15 +181,28 @@ def _tail_lines(path: str) -> list[str]:
 
 
 def _parse(lines: list[str]) -> dict[str, list[dict]]:
-    """{paquete: [{t0, t1, ver, kind}]}: cada acción abre una ventana y su línea de estado final la cierra."""
+    """{paquete: [{t0, t1, ver, kind}]}: cada acción abre una ventana y su línea de estado final la cierra. Si dpkg se
+    interrumpió, esa línea no llega nunca: la cierra el arranque del dpkg siguiente (corre uno a la vez), y `seen` dice
+    hasta cuándo se supo de él (ver `_end`)."""
     out: dict[str, list[dict]] = {}
+    left: list[dict] = []   # las abiertas por esta ejecución de dpkg
+    seen = None
     for line in lines:
         parts = line.split()
-        if len(parts) < 5:
+        if len(parts) < 4:
             continue
         kind = parts[2]
+        at = _to_epoch(f"{parts[0]} {parts[1]}")
+        if kind == "startup" and at is not None:
+            for w in left:
+                if w["t1"] is None:
+                    w["t1"] = max(w["t0"], min(at, seen + DEFER_MAX_S))
+            left = []
+        seen = seen if at is None else at
+        if len(parts) < 5:
+            continue
         if kind in _ENDS:
-            t = _to_epoch(f"{parts[0]} {parts[1]}")
+            t = at
             if t is None:
                 continue
             name = parts[3].partition(":")[0]
@@ -194,8 +210,9 @@ def _parse(lines: list[str]) -> dict[str, list[dict]]:
             ver = parts[5] if puts else parts[4]
             out.setdefault(name, []).append({"t0": t, "t1": None, "ver": ver, "kind": kind,
                                              **({"old": parts[4]} if puts else {})})
+            left.append(out[name][-1])
         elif kind == "status" and len(parts) >= 6:
-            t = _to_epoch(f"{parts[0]} {parts[1]}")
+            t = at
             if t is None:
                 continue
             state, name, ver = parts[3], parts[4].partition(":")[0], parts[5]
@@ -203,7 +220,30 @@ def _parse(lines: list[str]) -> dict[str, list[dict]]:
                 if w["t1"] is None and state in _ENDS[w["kind"]] and (state not in _BY_VERSION or ver == w["ver"]):
                     w["t1"] = t
                     break
-    return out
+    return _last_seen(out, seen)
+
+
+def _last_seen(found: dict[str, list[dict]], seen: float | None) -> dict[str, list[dict]]:
+    for ws in found.values():
+        for w in ws:
+            if w["t1"] is None:
+                w["seen"] = w["t0"] if seen is None else max(w["t0"], seen)
+    return found
+
+
+def _end(w: dict) -> float | None:
+    """Cuándo acaba una ventana: su línea final o, si no la tiene, None solo mientras un gestor de paquetes de verdad
+    tenga el cerrojo de la base. Sin él, la transacción se cortó: vale hasta un rato después de la última línea del
+    registro (lo que pudo escribir antes de cortarse), no para siempre."""
+    if w["t1"] is not None:
+        return w["t1"]
+    now = time.monotonic()
+    if not 0 <= now - _running["at"] < 1.0:   # muchas ventanas en una pregunta, una sola mirada a /proc/locks
+        from arx.modules.response import policy
+        _running.update(at=now, yes=policy._package_manager_running())
+    if _running["yes"]:
+        return None
+    return float(w.get("seen", w["t0"])) + DEFER_MAX_S
 
 
 # ── transacciones de rpm por su plugin de auditoría (W9) ─────────────────────
@@ -314,8 +354,12 @@ def transaction(name: str, ts: float, pids=None) -> dict | None:
             t0 = w["t1"] - TX_LEAD_NOPID_S
         if t0 > ts:
             continue
-        if w["t1"] is None:
+        end = _end(w)
+        if end is None:
             open_one = open_one or w
+        elif w["t1"] is None:                 # cortada: cubre lo que hizo antes de cortarse, y ya no espera nada
+            if ts < end:
+                return {**w, "t1": end}
         elif ts < w["t1"] + 1.0:
             return w
     return open_one
@@ -730,8 +774,10 @@ def _any_window(at: float) -> bool:
     """¿Hay una transacción de paquetes que cubra ese instante (de cualquier paquete)?"""
     for ws in windows().values():
         for w in ws:
-            if w["t0"] <= at and (w["t1"] is None or at < w["t1"] + 1.0):
-                return True
+            if w["t0"] <= at:
+                end = _end(w)
+                if end is None or at < end + 1.0:
+                    return True
     return False
 
 

@@ -282,6 +282,90 @@ def variants(path: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+# dpkg-divert: el fichero de un paquete puede estar en el disco con otro nombre. Las listas y los md5sums lo siguen
+# nombrando con el original, y el nombre original lo ocupa el paquete que pidió el desvío. dpkg compara el nombre tal
+# cual viene en el paquete (un desvío de /bin/x no vale para /usr/bin/x), y aquí igual.
+_div_cache: dict = {"sig": None, "map": {}}
+
+
+def parse_diversions(text: str) -> dict[str, tuple[str, str]]:
+    """{ruta original: (dónde queda, paquete que la desvió; «:» = a mano)}: el fichero de dpkg son tríos de líneas."""
+    lines = textlines(text)
+    return {lines[i]: (lines[i + 1], lines[i + 2]) for i in range(0, len(lines) - 2, 3)}
+
+
+def _diversions_sig():
+    try:
+        return (DIVERSIONS, statsig.sig(os.stat(DIVERSIONS)))
+    except OSError:
+        return (DIVERSIONS, None)
+
+
+def diversions() -> dict[str, tuple[str, str]]:
+    """Los desvíos de este host (ninguno en rpm, que no los tiene). NoAnswer si el fichero está y no se puede leer."""
+    sig = _diversions_sig()
+    with _lock:
+        if sig == _div_cache["sig"] and sig[1] is not None:
+            return _div_cache["map"]
+    if backend() == "rpm":
+        return {}
+    try:
+        with open(DIVERSIONS, "rb") as f:
+            found = parse_diversions(f.read().decode("utf-8", "surrogateescape"))
+    except FileNotFoundError:
+        found = {}
+    except OSError as e:
+        raise NoAnswer(f"{DIVERSIONS}: {e.strerror}") from e
+    with _lock:
+        _div_cache.update(sig=None if statsig.racy(sig) else sig, map=found)
+    return found
+
+
+def _same_package(a: str, b: str) -> bool:
+    return a.partition(":")[0] == b.partition(":")[0]
+
+
+def listed(path: str) -> list[tuple[str, str | None, str | None]]:
+    """Con qué nombres puede traer un paquete el fichero que hay en `path`: [(nombre, solo este paquete, todos menos
+    este)], el más probable primero. Sin desvíos, las variantes de la ruta y cualquier paquete."""
+    div = diversions()
+    if not div:
+        return [(v, None, None) for v in variants(path)]
+    back = {to: orig for orig, (to, _by) in div.items()}
+    out = []
+    for v in variants(path):
+        if v in back:                                    # lo apartó un desvío: su dueño lo llama por el original
+            out.append((back[v], None, div[back[v]][1]))
+        out.append((v, div[v][1], None) if v in div else (v, None, None))
+    return out
+
+
+def _fits(pkg: str, only: str | None, but: str | None) -> bool:
+    return (only is None or _same_package(pkg, only)) and (but is None or not _same_package(pkg, but))
+
+
+def names(path: str, pkg: str) -> list[str]:
+    """Cómo puede venir en las listas de `pkg` (su `.list`, sus md5sums, sus conffiles) el fichero que hay en `path`."""
+    return list(dict.fromkeys(n for n, only, but in listed(path) if _fits(pkg, only, but)))
+
+
+def placed(name: str, pkg: str, div: Mapping[str, tuple[str, str]] | None = None) -> str:
+    """Dónde está en el disco el fichero que `pkg` lista como `name`: ahí, o adonde lo apartó el desvío de otro."""
+    to = (diversions() if div is None else div).get(name)
+    return name if to is None or _same_package(pkg, to[1]) else to[0]
+
+
+def _pick(path_names: list[tuple[str, str | None, str | None]], found: Mapping[str, list[str]]) -> str | None:
+    return next((p for n, only, but in path_names for p in found.get(n, ()) if _fits(p, only, but)), None)
+
+
+def owners_in_lists(paths: Iterable[str]) -> dict[str, str | None]:
+    """Como `owners`, de las listas de dpkg en una pasada, sin procesos y sin caché."""
+    asked = {p: listed(p) for p in dict.fromkeys(paths)}
+    found = _list_owners(sorted({n for ns in asked.values() for n, _o, _b in ns}))
+    return {p: _pick(ns, found) for p, ns in asked.items()}
+
+
 def _askable(path) -> bool:
     """Solo rutas absolutas y sanas: `dpkg-query -S` toma patrones y busca por subcadena lo que no empieza por `/`;
     nada de eso se puede dejar a un nombre de fichero que elige quien lo crea."""
@@ -301,8 +385,8 @@ def _batches(paths: list[str]) -> Iterable[list[str]]:
         yield batch
 
 
-def _search(paths: list[str], dpkg_host: bool) -> dict[str, str]:
-    """{ruta: paquete} de las que dpkg conoce, de una llamada por lote. NoAnswer si dpkg no contesta. En un host rpm,
+def _search(paths: list[str], dpkg_host: bool) -> dict[str, list[str]]:
+    """{ruta: paquetes que la listan} de las que dpkg conoce, de una llamada por lote. NoAnswer si dpkg no contesta. En un host rpm,
     por el índice de nombres de fichero de rpmdb.sqlite (sin procesos)."""
     if backend() == "rpm":
         rpmdb = _rpm()
@@ -310,10 +394,10 @@ def _search(paths: list[str], dpkg_host: bool) -> dict[str, str]:
             got = rpmdb.db().owners(paths)
         except rpmdb.NoAnswer as e:
             raise NoAnswer(str(e)) from e
-        return {p: n for p, n in got.items() if n}
+        return {p: [n] for p, n in got.items() if n}
     if NO_PROCESSES:
-        return _search_lists(paths)
-    found: dict[str, str] = {}
+        return _list_owners(paths)
+    found: dict[str, list[str]] = {}
     wanted = set(paths)
     for batch in _batches(paths):
         out = _q(["dpkg-query", "-S", *batch], SEARCH_TIMEOUT_S, ok=(0, 1))  # 1: alguna de ningún paquete
@@ -325,13 +409,18 @@ def _search(paths: list[str], dpkg_host: bool) -> dict[str, str]:
             pkgs, sep, f = line.partition(": ")
             f = f.strip()
             if sep and f in wanted and f not in found:
-                found[f] = pkgs.split(",")[0].strip()
+                found[f] = [p.strip() for p in pkgs.split(",")]
     return found
 
 
 def _search_lists(paths: list[str], info_dir: str | None = None) -> dict[str, str]:
-    """{ruta: paquete} leyendo las listas de ficheros de dpkg, sin procesos (arx-gate). El paquete, como lo dice
-    `dpkg-query -S` («nginx» o «libc6:arm64»). Una lista que no se puede leer es NoAnswer, nunca «de ningún
+    """{ruta: el primer paquete que la lista}, sin mirar los desvíos (`owners_in_lists` los mira)."""
+    return {p: pkgs[0] for p, pkgs in _list_owners(paths, info_dir).items()}
+
+
+def _list_owners(paths: list[str], info_dir: str | None = None) -> dict[str, list[str]]:
+    """{ruta: paquetes que la listan} leyendo las listas de ficheros de dpkg, sin procesos (arx-gate). El paquete, como
+    lo dice `dpkg-query -S` («nginx» o «libc6:arm64»). Una lista que no se puede leer es NoAnswer, nunca «de ningún
     paquete»."""
     info_dir = INFO_DIR if info_dir is None else info_dir
     now = time.monotonic()
@@ -339,21 +428,23 @@ def _search_lists(paths: list[str], info_dir: str | None = None) -> dict[str, st
     if len(_list_scans) >= LIST_SCANS_PER_MIN:   # muchas rutas nuevas seguidas: no se recorre el disco sin fin
         raise NoAnswer("dpkg lists: too many scans this minute")
     _list_scans.append(now)
-    wanted, found = set(paths), {}
+    wanted: set[str] = set(paths)
+    found: dict[str, list[str]] = {}
+    shared = wanted & diversions().keys()   # un nombre desviado lo listan dos paquetes: hacen falta los dos
     try:
-        names = sorted(n for n in os.listdir(info_dir) if n.endswith(".list"))
+        lists = sorted(n for n in os.listdir(info_dir) if n.endswith(".list"))
     except OSError as e:
         raise NoAnswer(f"{info_dir}: {e.strerror}") from e
-    for name in names:
+    for name in lists:
         try:
             with open(os.path.join(info_dir, name), "rb") as f:
                 text = f.read().decode("utf-8", "surrogateescape")
         except OSError as e:
             raise NoAnswer(f"{name}: {e.strerror}") from e
         for line in text.split("\n"):   # solo «\n» separa (splitlines también parte por \x1c, \x85, \u2028…)
-            if line in wanted and line not in found:
-                found[line] = name[:-len(".list")]
-        if len(found) == len(wanted):
+            if line in wanted and (line in shared or line not in found):
+                found.setdefault(line, []).append(name[:-len(".list")])
+        if not shared and len(found) == len(wanted):
             break
     return found
 
@@ -389,14 +480,14 @@ def owners(paths: Iterable[str]) -> dict[str, str | None]:
     missing = [p for p in todo if p not in result]
     if not missing:
         return result
-    # las rutas se piden con sus variantes (fusión de /usr) y se queda con la primera que dpkg conozca
-    asked = {p: variants(p) for p in missing}
+    # las rutas se piden con sus variantes (fusión de /usr, desvíos) y se queda con la primera que dpkg conozca
+    asked = {p: listed(p) for p in missing}
     warm = [r for r in refresh if _askable(r) and r not in asked]
     for r in warm:
-        asked[r] = variants(r)
-    query = list(dict.fromkeys(v for vs in asked.values() for v in vs))
+        asked[r] = listed(r)
+    query = list(dict.fromkeys(n for ns in asked.values() for n, _o, _b in ns))
     found = _search(query, gen is not None)  # NoAnswer sube: nada se guarda
-    resolved = {p: next((found[v] for v in vs if v in found), None) for p, vs in asked.items()}
+    resolved = {p: _pick(ns, found) for p, ns in asked.items()}
     with _lock:
         if gen is not None and _owner_gen == gen:  # nadie rotó la caché a otra generación mientras tanto
             for p, owner in resolved.items():

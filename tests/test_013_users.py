@@ -1459,8 +1459,8 @@ class Minor(Tree):
     def test_a_package_that_lists_the_path_as_it_was_before_the_merged_usr(self):
         """Ubuntu 24.04: fuse3 lista «bin/fusermount3» y el fichero es /usr/bin/fusermount3."""
         from arx.modules import pkgdb
-        self.assertEqual(users._listed_as("/usr/bin/fusermount3"), ["usr/bin/fusermount3", "bin/fusermount3"])
-        self.assertEqual(users._listed_as("/usr/lib/x/helper"), ["usr/lib/x/helper", "lib/x/helper"])
+        self.assertEqual(users._listed_as("/usr/bin/fusermount3", "fuse3"), ["usr/bin/fusermount3", "bin/fusermount3"])
+        self.assertEqual(users._listed_as("/usr/lib/x/helper", "x"), ["usr/lib/x/helper", "lib/x/helper"])
         bwrap, info = self.sealed_host({"bubblewrap": True})
         old = bwrap.replace("/usr/bin/", "/bin/")
         with open(os.path.join(info, "bubblewrap.md5sums"), encoding="utf-8") as f:

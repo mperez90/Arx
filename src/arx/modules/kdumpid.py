@@ -240,7 +240,7 @@ def _conffile_ok(path: str, pkg: str) -> bool:
     if pkgdb.backend() == "rpm" or pkgseal.conffiles_ok(pkg) is False:
         return False
     conf = (pkgseal._status_for(pkg) or {}).get("conffiles") or {}
-    want = next((conf[v] for v in provenance._variants(path) if v in conf), None)
+    want = next((conf[v] for v in pkgdb.names(path, pkg) if v in conf), None)
     want = want.split()[0] if isinstance(want, str) and want.split() else want
     return bool(want) and provenance._md5_file(path) == want
 

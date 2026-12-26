@@ -267,8 +267,8 @@ def _dpkg_conffiles(disk: Disk) -> set[str]:
 
 def _diversions(disk: Disk) -> dict[str, tuple[str, str]]:
     """dpkg-divert: ruta original → (adonde va, paquete que la desvió; ":" = a mano)."""
-    lines = textlines((disk.read("/var/lib/dpkg/diversions") or b"").decode("utf-8", "surrogateescape"))
-    return {lines[i]: (lines[i + 1], lines[i + 2]) for i in range(0, len(lines) - 2, 3)}
+    from arx.modules import pkgdb
+    return pkgdb.parse_diversions((disk.read("/var/lib/dpkg/diversions") or b"").decode("utf-8", "surrogateescape"))
 
 
 def dpkg_check(disk: Disk) -> dict | None:
@@ -288,7 +288,6 @@ def dpkg_check(disk: Disk) -> dict | None:
         if not name.endswith(".md5sums"):
             continue
         pkg = name[:-8]
-        base = pkg.split(":", 1)[0]
         for line in textlines((disk.read(f"/var/lib/dpkg/info/{name}") or b"").decode("utf-8", "surrogateescape")):
             want, _, rel = line.partition("  ")
             if len(want) != 32 or not rel:
@@ -296,8 +295,7 @@ def dpkg_check(disk: Disk) -> dict | None:
             path = "/" + rel
             if path in conf:
                 continue
-            if path in div and div[path][1] not in (base, pkg):
-                path = div[path][0]          # otro paquete lo desvió: el de este está en el sitio desviado
+            path = pkgdb.placed(path, pkg, div)
             got = disk.hash(path, "md5")
             if got is None:
                 continue          # ausente: los docs y las traducciones se excluyen en muchas imágenes

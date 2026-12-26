@@ -341,14 +341,13 @@ def owner_of(path: str) -> str | None:
     actualización no gasta los recorridos de todas las listas que pkgdb permite por minuto (ni espera a que vuelva a
     haberlos). Si no es de ninguno, pkgdb. NoAnswer sube."""
     from arx.modules import pkgdb, provenance
-    want = pkgdb.variants(path)
     cands = [c for c in (_owner_mem.get(path),) if c] + list((provenance._told.get("pkgs") or {}))
     seen: set = set()
     for c in cands:
         for n in _lists_of(c, pkgdb.INFO_DIR):
             if n not in seen:
                 seen.add(n)
-                if _list_has(n, want):
+                if _list_has(n, pkgdb.names(path, n)):
                     _owner_mem[path] = n
                     return n
     pkg = provenance.package_of(os.path.realpath(path)) or provenance.package_of(path)

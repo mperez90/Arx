@@ -2244,20 +2244,33 @@ def _md5sums_of(name: str) -> list[str]:
     return [p for p in dict.fromkeys(out) if os.path.isfile(p)]
 
 
-def _listed_as(path: str) -> list[str]:
-    """Cómo puede venir esa ruta en un .md5sums (sin la barra): ella misma y, con /usr fusionado, la otra forma del mismo
-    fichero. Ubuntu 24.04 instala fuse3 como «bin/fusermount3» y el fichero es /usr/bin/fusermount3."""
+def _listed_as(path: str, pkg: str) -> list[str]:
+    """Cómo puede venir esa ruta en el .md5sums de `pkg` (sin la barra): ella misma, con /usr fusionado la otra forma del
+    mismo fichero (Ubuntu 24.04 instala fuse3 como «bin/fusermount3» y el fichero es /usr/bin/fusermount3) y, si la
+    apartó un desvío, su nombre original. Ninguna si ese nombre lo ocupa ahora otro paquete."""
     from arx.modules import pkgdb
-    return [p.lstrip("/") for p in pkgdb.variants(path)]
+    try:
+        return [p.lstrip("/") for p in pkgdb.names(path, pkg)]
+    except pkgdb.NoAnswer:   # sin poder leer los desvíos: por su nombre, como si no los hubiera
+        return [p.lstrip("/") for p in pkgdb.variants(path)]
 
 
 def _md5_line(md5file: str, path: str) -> str | None:
-    rels = _listed_as(path)
+    rels = _listed_as(path, os.path.basename(md5file)[:-len(".md5sums")])
     for line in _open_lines(md5file) or ():
         digest, _sp, fname = line.partition("  ")
         if fname in rels:
             return digest.strip().lower()
     return None
+
+
+def _any_name(path: str) -> set[str]:
+    """Todos los nombres con los que algún paquete puede traer esa ruta (sin la barra)."""
+    from arx.modules import pkgdb
+    try:
+        return {n.lstrip("/") for n, _only, _but in pkgdb.listed(path)}
+    except pkgdb.NoAnswer:
+        return {p.lstrip("/") for p in pkgdb.variants(path)}
 
 
 _claims_memo: dict = {}
@@ -2268,24 +2281,26 @@ def _claims_for(paths: list[str]) -> dict[str, list[tuple[str, str, str]]]:
     todos (solo cuando dpkg-query no contesta). Se recuerda mientras no cambie la carpeta de dpkg."""
     import glob
 
-    from arx.modules import aptchain
+    from arx.modules import aptchain, pkgdb
     try:
-        sig = (aptchain.DPKG_INFO, os.stat(aptchain.DPKG_INFO).st_mtime_ns)
+        sig = (aptchain.DPKG_INFO, os.stat(aptchain.DPKG_INFO).st_mtime_ns, pkgdb._diversions_sig())
     except OSError:
         return {}
     memo = _claims_memo.get(sig) or {}
-    missing: dict[str, list[str]] = {}   # cómo puede venir → las rutas pedidas que son ese fichero (dos, si piden las dos formas)
+    missing: dict[str, set[str]] = {}   # cómo puede venir → las rutas pedidas que son ese fichero (dos, si piden las dos formas)
     for p in dict.fromkeys(paths):
-        for rel in _listed_as(p) if p not in memo else ():
-            missing.setdefault(rel, []).append(p)
+        if p not in memo:
+            for rel in _any_name(p):
+                missing.setdefault(rel, set()).add(p)
     if missing:
         found: dict[str, list] = {p: [] for asked in missing.values() for p in asked}
         for md5file in sorted(glob.glob(f"{aptchain.DPKG_INFO}/*.md5sums")):
             name = os.path.basename(md5file)[:-len(".md5sums")]
             for line in _open_lines(md5file) or ():
                 digest, _sp, fname = line.partition("  ")
-                for p in missing.get(fname, ()):
-                    found[p].append((name, digest.strip().lower(), md5file))
+                for p in sorted(missing.get(fname, ())):
+                    if fname in _listed_as(p, name):
+                        found[p].append((name, digest.strip().lower(), md5file))
         memo = {**memo, **found}
         _claims_memo.clear()
         _claims_memo[sig] = memo

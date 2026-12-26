@@ -380,9 +380,7 @@ def _package_owners(paths: list[str]) -> dict[str, str | None] | None:
     try:
         if backend == "rpm":
             return pkgdb.owners(paths)
-        query = {p: pkgdb.variants(p) for p in paths}
-        found = pkgdb._search_lists(sorted({v for vs in query.values() for v in vs}))   # una pasada, sin procesos
-        return {p: next((found[v] for v in vs if v in found), None) for p, vs in query.items()}
+        return pkgdb.owners_in_lists(paths)   # una pasada, sin procesos
     except Exception:  # noqa: BLE001 - sin respuesta de la base no se acusa a ningún fichero
         return None
 

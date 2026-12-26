@@ -204,8 +204,13 @@ def verify_package_why(pkg: str, root: str | None = None) -> tuple[tuple[list[st
     parsed = aptchain.parse_md5sums("\n".join(lines))   # revisión A2: el único lector, estricto
     if not parsed:
         return None, "unreadable"
+    try:
+        div = pkgdb.diversions() if root in ("/", PKG_ROOT) else {}
+    except pkgdb.NoAnswer:
+        return None, "unreadable"
     changed, missing, checked = [], [], 0
     for rel, digest in parsed.items():
+        rel = pkgdb.placed("/" + rel, pkg, div).lstrip("/")
         path = os.path.join(root, rel)
         if not os.path.lexists(path):
             missing.append("/" + rel)
@@ -247,7 +252,7 @@ def intact(path: str, pkg: str) -> bool | None:
     key = (path, pkg)
     rpm = pkgdb.backend() == "rpm"
     sums = (pkgdb.generation(),) if rpm else tuple(_file_signature(f) for f in _md5sums_files(pkg))
-    signature = (_file_signature(path), sums, _seal_generation())
+    signature = (_file_signature(path), sums, _seal_generation(), None if rpm else pkgdb._diversions_sig())
     hit = _intact_cache.get(key)
     if hit and hit[1] == signature and signature[0] is not None and 0 <= time.monotonic() - hit[0] < INTACT_TTL_S:
         return hit[2]
@@ -290,7 +295,10 @@ def conffile_intact(path: str, pkg: str) -> bool | None:
         r = runcmd.run(["dpkg-query", "-W", "-f=${Conffiles}\n", pkg], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    wanted = set(_variants(path))
+    try:
+        wanted = set(pkgdb.names(path, pkg))
+    except pkgdb.NoAnswer:
+        return None
     for line in textlines(r.stdout):
         f = line.split()
         if len(f) >= 2 and f[0] in wanted:
@@ -308,7 +316,10 @@ def expected_digests(path: str, pkg: str) -> set[tuple[str, str]] | None:
         from arx.modules import rpmtrust
         return rpmtrust.expected_digests(path, pkg, _variants)
     from arx.modules import aptchain
-    wanted = [p.lstrip("/") for p in _variants(path)]
+    try:
+        wanted = [p.lstrip("/") for p in pkgdb.names(path, pkg)]
+    except pkgdb.NoAnswer:
+        return None
     for s in _md5sums_files(pkg):
         if os.path.isfile(s) and _sealed_manifest(pkg, s) is False:
             return None   # 0.1.2 (L3-1): reescrito o fabricado: con él no se prueba nada

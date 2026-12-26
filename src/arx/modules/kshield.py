@@ -3746,21 +3746,22 @@ def _dpkg_owners(paths, info: str = "/var/lib/dpkg/info") -> dict[str, str]:
     """{ruta: paquete} de los .list de dpkg (sin lanzar dpkg-query: el gate no lanza procesos)."""
     import glob
     from arx.modules import pkgdb
-    want: dict[str, str] = {}
+    want: dict[str, list] = {}
     for p in paths:
-        for v in pkgdb.variants(p):
-            want.setdefault(v, p)
+        for v, only, but in pkgdb.listed(p):
+            want.setdefault(v, []).append((p, only, but))
+    asked = {p for rows in want.values() for p, _only, _but in rows}
     found: dict[str, str] = {}
     for lst in sorted(glob.glob(os.path.join(info, "*.list"))):
         try:
             with open(lst, encoding="utf-8", errors="replace", newline="\n") as f:
                 for line in f:
-                    p = want.get(line.rstrip("\n"))
-                    if p is not None and p not in found:
-                        found[p] = os.path.basename(lst)[:-5]
+                    for p, only, but in want.get(line.rstrip("\n"), ()):
+                        if p not in found and pkgdb._fits(os.path.basename(lst)[:-5], only, but):
+                            found[p] = os.path.basename(lst)[:-5]
         except OSError:
             continue
-        if len(found) == len(set(want.values())):
+        if len(found) == len(asked):
             break
     return found
 
