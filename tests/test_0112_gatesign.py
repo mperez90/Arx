@@ -110,6 +110,20 @@ class TheGateSignsHeartbeats(_Signed):
         r = self.sign(self.beat(state="stopped", why="upgrade"))   # service.goodbye: ya no lo da su ExecStopPost
         self.assertTrue(r["ok"], r)
 
+    def test_the_last_beat_the_guardian_really_sends_is_signed_and_judged(self):
+        """witness.final desde el propio guardián: con su cuenta («stop») y con lo que el gate avala de su motivo."""
+        last = self.beat(source="stop", state="stopped", why="shutdown")
+        with mock.patch.object(selfprotect, "shutting_down", lambda *a, **k: True):
+            r = self.sign(last)
+        self.assertTrue(r["ok"], r)
+        self.assertIs(r["add"]["vouched"], True)
+        with mock.patch.object(selfprotect, "shutting_down", lambda *a, **k: False):
+            r = self.sign(last)
+        self.assertTrue(r["ok"], r)
+        self.assertIs(r["add"]["vouched"], False)
+        r = self.sign(self.beat(source="stop", why=None))          # en marcha, solo con su propia cuenta
+        self.assertEqual((r["ok"], r["why"]), (False, "source"))
+
     def test_what_only_the_gate_says_is_not_taken_from_the_caller(self):
         for extra in ({"removed": {"what": "remove"}}, {"signer": "gate"}):
             r = self.sign({**self.beat(), **extra})
@@ -160,6 +174,8 @@ class TheGateSignsHeartbeats(_Signed):
         self.k.permits["remove"] = {"what": "remove", "by": "mperez", "until": time.time() + 600,
                                     "used_at": time.time() - 5}
         with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
+            mine = self.sign(self.beat(source="stop", state="stopped", why="uninstall"))   # el guardián, al irse
+            self.assertEqual((mine["add"]["removed"]["who"], mine["add"]["vouched"]), ("mperez", True))
             r = self.sign(self.beat(pid=STOP, source="stop", state="stopped", why="uninstall"), pid=STOP)
             self.assertTrue(r["ok"], r)
             self.assertEqual(r["add"]["removed"]["who"], "mperez")
