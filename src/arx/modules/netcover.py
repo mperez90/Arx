@@ -606,6 +606,8 @@ def start(wake=None) -> str:
     web = _quiet(webrce.start, False)   # los scripts que escribe el servidor web (fanotify)
     from arx.modules import weblog   # 0.1.2 · lim-red (L2-3): quién escribe de verdad el registro de acceso
     _quiet(weblog.start, False)
+    from arx.modules import kubenode   # 0.1.3 (B56): quién abre el token de servicio de cada pod
+    _quiet(kubenode.start, False)
     parts = [name for name, on in (("IMDS", got["imds"]), ("DNS", got["dns"]), (tr("beacons"), got["beacon"]),
                                    (tr("web writes"), web)) if on]
     return tr("on ({parts})", parts=", ".join(parts)) if parts else tr("not available here")
@@ -705,13 +707,15 @@ def _image_fresh(base: dict):
     primera vez que se ven un repositorio y un id se anotan (`meta.container_repos`; los id, con «id:»)."""
     from datetime import datetime, timedelta, timezone
 
-    from arx.modules import baseline, ctrescape
+    from arx.modules import baseline, ctrescape, newimage
     meta = base.get("meta") or {}
     first = {**(meta.get("container_repos") or {}), **_fresh_seen}
     ids = {**{f"id:{k}": v for k, v in (meta.get("container_images") or {}).items()}, **first}
     now = datetime.now(timezone.utc)
     stamp = now.isoformat(timespec="seconds")
     grace = (now - timedelta(seconds=baseline.IMAGE_GRACE_S)).isoformat(timespec="seconds")
+
+    waiting = newimage.waiting(base)   # espera a alguien: ninguna versión tiene gracia
 
     def seen(table: dict, key: str) -> str:
         if key not in table:
@@ -720,7 +724,7 @@ def _image_fresh(base: dict):
 
     def fresh(repo: str, image_id: str | None = None) -> bool:
         repo = repo.split(":", 1)[1] if repo.startswith("image:") else repo
-        if not repo:
+        if not repo or repo in waiting:
             return False
         image_id = image_id or ctrescape.latest_id(repo)
         known_before = seen(first, repo) < grace          # el repositorio ya estaba antes de estos 15 min
@@ -984,18 +988,25 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     out += found
     for key, items in (learned or {}).items():
         _quiet(lambda key=key, items=items: _learn(key, items), None)
+    from arx.modules import kubenode   # 0.1.3 (B56): un nodo de Kubernetes
+    found, learned = _quiet(lambda: kubenode.sweep(base, sets, fresh, now), ([], {}))
+    out += found
+    for key, items in learned.items():
+        _quiet(lambda key=key, items=items: _learn(key, items), None)
     # H10 · la web
     out += _quiet(lambda: webrce.sweep(learning, sets, now), [])
     from arx.modules import webinproc, webpages
     out += _quiet(lambda: webpages.sweep(sets, now), [])    # páginas y código que cambian fuera de un despliegue
-    out += _quiet(lambda: webinproc.sweep(sets, now), [])   # código en un servidor de aplicaciones, sin fichero
+    images = (base.get("meta") or {}).get("container_images")
+    out += _quiet(lambda: webinproc.sweep(sets, now, images=images), [])   # código en un servidor de aplicaciones, sin fichero
     from arx.modules import weblog   # 0.1.2 · lim-red (L2-3): alguien que no es el servidor escribió en su registro
     out += _quiet(lambda: weblog.findings(now), [])
     return out
 
 
 def status() -> dict:
-    from arx.modules import beacon, dnstunnel, imds
+    from arx.modules import beacon, boxident, dnstunnel, imds, kubenode
     return {**{k: v for k, v in _state.items() if k != "wake"}, "imds_stats": imds.status(),
             "dns_stats": dnstunnel.status(), "beacon_stats": beacon.status(),
+            "kube_stats": kubenode.status(), "box_stats": boxident.status(),
             "flow_stats": _quiet(lambda: __import__("arx.modules.flowwatch", fromlist=["status"]).status(), {})}

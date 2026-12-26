@@ -900,7 +900,8 @@ COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_cli
                 "ssh_tunnels", "sensor_busy", "egress_lasting", "egress_volume", "learned_odd",
                 "web_page_modified", "web_memory_code")
 # 0.1.2 · interruptores: lo que calla la auditoría y lo que actúa antes que el cortafuegos
-GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels", "raw_sockets", "box_addresses", "dep_installs",
+GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels", "raw_sockets", "box_addresses", "dep_installs", "image_repos",
+                "kube_token_readers", "kube_clients", "kube_changes", "kube_posture",
                 "data_gathering")
 
 
@@ -1077,7 +1078,8 @@ def close_cobred_window(by: str) -> int:
             print(tr("No baseline yet: nothing to close."))
             return 1
         past = datetime.now(timezone.utc) - timedelta(days=COBRED_LEARN_DAYS + 1)
-        b["meta"]["cobred_since"] = b["meta"]["egress_since"] = past.isoformat(timespec="seconds")
+        b["meta"]["cobred_since"] = b["meta"]["egress_since"] = b["meta"]["kube_since"] = \
+            b["meta"]["images_since"] = past.isoformat(timespec="seconds")
         b["meta"].pop("cobred_listed", None)
         b["meta"].pop("egress_listed", None)
         save(b)

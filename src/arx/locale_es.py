@@ -15844,4 +15844,112 @@ ES = {
         'el gate de Arx aún está comprobando el programa que lo pide: repite la misma orden dentro de un minuto',
     "Arx's gate did not authorize it: it needs an Arx account (run it again and authorize it, or open the window first:  sudo arx protect unlock)":
         'el gate de Arx no lo autorizó: hace falta una cuenta de Arx (repítela y autorízala, o abre antes la ventana:  sudo arx protect unlock)',
+    'the container of {image}':
+        'el contenedor de {image}',
+    'started by {who} with «{cmd}»':
+        'lo arrancó {who} con «{cmd}»',
+    ' in {place}':
+        ' en {place}',
+    'started by Kubernetes for {pod}':
+        'lo arrancó Kubernetes para {pod}',
+    'no order that started it was seen (a program can also ask the runtime directly)':
+        'no se vio la orden que lo arrancó (un programa también puede pedírselo directamente al runtime)',
+    'on this server it can: {powers}':
+        'sobre este servidor puede: {powers}',
+    'no special power over this server':
+        'sin poderes especiales sobre este servidor',
+    'no container of this image had ever run here, so nothing it does is taken as normal. If it is yours: arx accept':
+        'nunca había corrido aquí un contenedor de esta imagen, así que nada de lo que hace se da por normal. Si es tuya: arx accept',
+    'it was built or tagged on this server: it is not the one a registry has with that name':
+        'se construyó o se etiquetó en este servidor: no es la que un registro tiene con ese nombre',
+    'it has no name: accepting it accepts every image without one (what they can do on this server is still told apart); give it a name to follow it by itself':
+        'no tiene nombre: aceptarla acepta todas las que no lo tienen (lo que puedan hacer en este servidor se avisa aparte); ponle un nombre para seguirla por separado',
+    'whoever started it had not started containers before':
+        'quien la arrancó no había arrancado contenedores antes',
+    'with what it was given, one command inside it is enough to act on the server':
+        'con lo que se le dio, basta una orden dentro para actuar sobre el servidor',
+    'a container image never used on this server is running: {image} ({cid}); {who}; {can}; it runs {exes}':
+        'corre una imagen de contenedor que este servidor no había usado nunca: {image} ({cid}); {who}; {can}; ejecuta {exes}',
+    'only you know if you deployed it: accept it, or stop the container and look at who started it':
+        'solo tú sabes si la desplegaste: acéptala, o para el contenedor y mira quién la arrancó',
+    'the file is in the writable layer of a container, which may go on serving it after it is moved: recreate the container from its image':
+        'el fichero está en la capa escribible de un contenedor, que puede seguir sirviéndolo aunque se mueva: vuelve a crear el contenedor desde su imagen',
+    'whoever holds that token acts in the cluster as the pod does; its application reads it when it starts, not another program':
+        'quien tiene ese token actúa en el clúster como el pod; lo lee su aplicación al arrancar, no otro programa',
+    'the service token of {pod} was read by {program}, which had never done it ({where})':
+        'el token de servicio de {pod} lo leyó {program}, que nunca lo había hecho ({where})',
+    'and the program that read it does not come in the image: it was put there afterwards':
+        'y el programa que lo leyó no viene en la imagen: lo pusieron después',
+    '{who} talks to the Kubernetes API, which it had never done':
+        '{who} habla con la API de Kubernetes, y nunca lo había hecho',
+    'with the token of its pod, what runs there can read or change what its role allows; if the application now needs it, accept it':
+        'con el token de su pod, lo que corre ahí puede leer o cambiar lo que permita su rol; si la aplicación ahora lo necesita, acéptalo',
+    '{user} changed who can do what in the cluster: {what} (from {origin})':
+        '{user} cambió quién puede hacer qué en el clúster: {what} (desde {origin})',
+    'inside the pod itself':
+        'dentro del propio pod',
+    'from outside the pod: {who}':
+        'desde fuera del pod: {who}',
+    '{who} connects to a kubelet, which it had never done':
+        '{who} se conecta a un kubelet, y nunca lo había hecho',
+    'the kubelet runs commands in the pods of its node: only the API and the monitoring need to talk to it':
+        'el kubelet ejecuta órdenes en los pods de su nodo: solo la API y la monitorización necesitan hablar con él',
+    'connections to the kubelet from a network that had never made them: {net}':
+        'conexiones al kubelet desde una red que nunca las había hecho: {net}',
+    'only the API and the monitoring need to talk to the kubelet; a new control plane node is the usual reason':
+        'solo la API y la monitorización necesitan hablar con el kubelet; lo normal es que sea un nodo de control nuevo',
+    'set authorization.mode: Webhook and authentication.anonymous.enabled: false in the kubelet configuration, and restart it':
+        'pon authorization.mode: Webhook y authentication.anonymous.enabled: false en la configuración del kubelet, y reinícialo',
+    'the kubelet of this node tells its pods and their environment on port {port}, without a password':
+        'el kubelet de este nodo cuenta sus pods y su entorno en el puerto {port}, sin contraseña',
+    'set readOnlyPort: 0 in the kubelet configuration, and restart it':
+        'pon readOnlyPort: 0 en la configuración del kubelet, y reinícialo',
+    'a role or a binding stays after whoever made it is gone; check that you know this one':
+        'un rol o un enlace de rol se queda aunque quien lo creó ya no esté; comprueba que lo conoces',
+    'the audit log does not say which role it grants: with level Request for roles and bindings in its policy, it does':
+        'el registro de auditoría no dice qué rol da: con el nivel Request para roles y enlaces de rol en su política, sí',
+    '{user} created jobs in the cluster: {what} (from {origin})':
+        '{user} creó trabajos en el clúster: {what} (desde {origin})',
+    '{user} entered pods of the cluster: {what} (from {origin})':
+        '{user} entró en pods del clúster: {what} (desde {origin})',
+    'and the API accepted it from someone who did not say who it was':
+        'y la API se lo aceptó a alguien que no dijo quién era',
+    'what it grants is cluster-admin: everything':
+        'lo que concede es cluster-admin: todo',
+    'the kubelet of this node obeys whoever reaches its port 10250, without asking who it is':
+        'el kubelet de este nodo obedece a quien llegue a su puerto 10250, sin preguntar quién es',
+    'the kubelet of this node lets anyone with a certificate of the cluster run commands in its pods':
+        'el kubelet de este nodo deja ejecutar órdenes en sus pods a cualquiera con un certificado del clúster',
+    'a job runs a container by itself, and a scheduled one does it again and again':
+        'un trabajo arranca un contenedor por su cuenta, y uno programado lo repite una y otra vez',
+    'a command inside a pod acts with everything that the pod has':
+        'una orden dentro de un pod actúa con todo lo que el pod tiene',
+    'it is the account of an application, and it had not done this while Arx was learning':
+        'es la cuenta de una aplicación, y no lo había hecho mientras Arx aprendía',
+    'the Kubernetes API of this node keeps no audit log, so roles, jobs and commands in pods cannot be followed':
+        'la API de Kubernetes de este nodo no guarda registro de auditoría: no se pueden seguir los roles, los trabajos ni las órdenes en los pods',
+    'a program that had already ended':
+        'un programa que ya había terminado',
+    'if the application or your tools now read it, accept it; if not, look at who entered the pod and renew its service account':
+        'si ahora lo leen la aplicación o tus herramientas, acéptalo; si no, mira quién entró en el pod y renueva su cuenta de servicio',
+    'if the workload needs it, accept it; if not, give it no token (automountServiceAccountToken: false) and limit its network':
+        'si la carga lo necesita, acéptalo; si no, no le des token (automountServiceAccountToken: false) y limita su red',
+    'only you know if you made it: accept it, or remove the binding and renew the credentials of whoever made it':
+        'solo tú sabes si lo hiciste: acéptalo, o quita el enlace y renueva las credenciales de quien lo creó',
+    'only you know if you created it: accept it, or delete the job and look at what it ran':
+        'solo tú sabes si lo creaste: acéptalo, o borra el trabajo y mira qué ejecutó',
+    'only you know if it was you: accept it, or look at what was run in that pod and with which account':
+        'solo tú sabes si fuiste tú: acéptalo, o mira qué se ejecutó en ese pod y con qué cuenta',
+    'close it in the kubelet configuration; if something needs it as it is, accept it':
+        'ciérralo en la configuración del kubelet; si algo lo necesita así, acéptalo',
+    'turn the audit log on, or accept that these changes are not followed here':
+        'activa el registro de auditoría, o acepta que aquí no se siguen estos cambios',
+    'the file changed after the container was created, and an image does not change: it was put there afterwards':
+        'el fichero cambió después de crearse el contenedor, y una imagen no cambia: lo pusieron ahí después',
+    'it is not the program that this image ran under that name the first time: its content is different':
+        'no es el programa que esta imagen ejecutó con ese nombre la primera vez: su contenido es otro',
+    'first write the policy file (level Metadata, and Request for roles and bindings) and create the folder of the log; if the API runs as a pod (kubeadm), mount both in /etc/kubernetes/manifests/kube-apiserver.yaml, or it will not start; and then add --audit-policy-file and --audit-log-path=/var/log/kubernetes/audit.log (in k3s, as kube-apiserver-arg in /etc/rancher/k3s/config.yaml)':
+        'antes, escribe el fichero de la política (nivel Metadata, y Request para roles y enlaces de rol) y crea la carpeta del registro; si la API corre como pod (kubeadm), monta los dos en /etc/kubernetes/manifests/kube-apiserver.yaml, o no arrancará; y después añade --audit-policy-file y --audit-log-path=/var/log/kubernetes/audit.log (en k3s, como kube-apiserver-arg en /etc/rancher/k3s/config.yaml)',
+    'the cluster chooses the images of its pods: noted, and what each pod does is watched apart':
+        'el clúster elige las imágenes de sus pods: apuntada, y lo que hace cada pod se vigila aparte',
 }

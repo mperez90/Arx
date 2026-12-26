@@ -24,6 +24,7 @@ TRACE_TTL_S = 86400.0
 STEADY_S = 3600.0            # a JVM that had not loaded a class for this long
 STUCK_S = 600.0              # and a PHP worker with the same connection for this long
 STUCK_LOOKS = 5
+BOX_LEARN_S = 7 * 86400.0     # an image is known after running for this long
 SETTLED_S = 86400.0          # a file seen in /tmp for this long was not put there to be hidden
 TELL_EVERY_S = 86400.0
 ARGS_MAX = 256 << 10
@@ -130,8 +131,9 @@ def _classes(pid: int, path: str) -> int | None:
 
 
 # ── lo que se ve en un proceso ───────────────────────────────────────────────
-def _written_by_web(path: str) -> bool:
-    from arx.modules import webbook
+def _written_by_web(path: str, app: dict | None = None) -> bool:
+    from arx.modules import boxapps, webbook
+    path = boxapps.where(app or {}, path) or ""
     return (webbook.story(path) or {}).get("writer") == "web"
 
 
@@ -161,7 +163,7 @@ def traces(app: dict, ports=(), there: dict | None = None, now: float = 0.0) -> 
         # fuera de lo temporal, un fichero que ya no está es casi siempre una versión anterior: solo si lo escribió la web
         if path in there and now - there[path] >= SETTLED_S:
             continue
-        if not (path.startswith(_TEMP) or _written_by_web(path)) or not _gone(pid, path):
+        if not (path.startswith(_TEMP) or _written_by_web(path, app)) or not _gone(pid, path):
             continue
         out.append(("deleted", path, not _UNPACKED.search(os.path.basename(path))))
     if app["runtime"] == "java" and any(p.endswith("/libinstrument.so") for p, _x in mapped) and \
@@ -185,13 +187,18 @@ def _late_classes(app: dict, st: dict, now: float) -> None:
         st.update(classes=count, steady=now)
 
 
-def _new_programs(app: dict, st: dict, now: float) -> None:
+def _name(app: dict) -> str:
+    return app.get("name") or app["unit"].rsplit("/", 1)[-1] or app["exe"]
+
+
+def _new_programs(app: dict, st: dict, now: float, sets: dict | None = None, images: dict | None = None) -> None:
     """Lo que lanzó y no se le conocía. Mientras no se sabe qué ejecuta, solo una shell o una herramienta de red."""
-    from arx.modules import execwatch, noexec
+    from arx.modules import boxapps, execwatch, noexec
     kids = execwatch.children(app["pid"], app["start"])
     if not kids:
         return
-    known = noexec._execs_of(app["unit"].rsplit("/", 1)[-1])
+    known = boxapps.known_programs(app, sets or {}, images or {}, now) if app.get("box") else \
+        noexec._execs_of(app["unit"].rsplit("/", 1)[-1])
     st["learning"] = known is None
     for exe in kids:
         if (os.path.basename(exe) in _SHELLS) if known is None else (exe not in known):
@@ -202,9 +209,9 @@ def _new_programs(app: dict, st: dict, now: float) -> None:
 
 def _new_destination(unit: str, now: float) -> bool:
     from arx.modules import egressbook
-    name = unit.rsplit("/", 1)[-1]
+    who = unit if unit.startswith("image:") else "unit:" + unit.rsplit("/", 1)[-1]
     return not egressbook.settling("web_apps", now) and "user@" not in unit and \
-        egressbook.newcomers(f"unit:{name}", now - RECENT_S) > 0
+        egressbook.newcomers(who, now - RECENT_S) > 0
 
 
 # ── un trabajador de PHP que no vuelve ───────────────────────────────────────
@@ -314,7 +321,8 @@ def _finding(sev: str, detail: str, app: dict, item: str, what: list[str], **mor
                       "away with a restart, and so does the evidence. Keep a copy of the process before restarting the service, "
                       "then look for how it got in. If it is a tool of yours (monitoring, a library): arx accept"),
             "target": {"unit": app["unit"], "pid": app["pid"], "start": app["start"], "exe": app["exe"],
-                       "user": webrce._user_of(app["uid"]) if app["uid"] is not None else None, "traces": what, **more},
+                       "user": webrce._user_of(app["uid"]) if app["uid"] is not None else None, "traces": what, **more,
+                       **({"container": app["box"], "image": app["name"]} if app.get("box") else {})},
             "fp_key": f"web_memory_code|{item}|{sev}"}
 
 
@@ -332,7 +340,7 @@ def _say(kind: str, what: str, unit: str) -> str:
 
 def _judge(app: dict, st: dict, now: float) -> dict | None:
     from arx.i18n import tr
-    unit = app["unit"].rsplit("/", 1)[-1] or app["exe"]
+    unit = _name(app)
     kids = sorted(st["kids"])
     dest = _new_destination(app["unit"], now)
     seen = {k: v for k, v in st["traces"].items() if now - v["at"] < TRACE_TTL_S}
@@ -362,14 +370,14 @@ def _judge(app: dict, st: dict, now: float) -> dict | None:
     return None
 
 
-def _php(worker: dict, st: dict, now: float) -> dict | None:
+def _php(worker: dict, st: dict, now: float, sets: dict | None = None, images: dict | None = None) -> dict | None:
     """Un trabajador que no vuelve, con el script que lo puso a trabajar ya borrado, o haciendo algo nuevo."""
     from arx.i18n import tr
     from arx.modules import webbook
     app = {**worker["app"], "pid": worker["pid"], "start": worker["start"]}
-    unit = app["unit"].rsplit("/", 1)[-1] or app["exe"]
+    unit = _name(app)
     minutes = int((now - worker["since"]) // 60)
-    _new_programs(app, st, now)
+    _new_programs(app, st, now, sets, images)
     roots = set(app["roots"])
     gone = [g for g in webbook.vanished(worker["since"] - RECENT_S)
             if g["first_request"] <= worker["since"] + RECENT_S and (not roots or g["root"] in roots)]
@@ -391,7 +399,7 @@ def _state(app: dict) -> dict:
     return _procs.setdefault((app["pid"], app["start"]), {"at": None, "traces": {}, "kids": {}})
 
 
-def sweep(sets: dict, now: float | None = None, apps=None) -> list[dict]:
+def sweep(sets: dict, now: float | None = None, apps=None, images: dict | None = None) -> list[dict]:
     now = time.time() if now is None else now
     apps = [a for a in (webworkers._state["live"].get("apps", ()) if apps is None else apps) if a["start"] is not None]
     if not apps and not _procs:
@@ -408,7 +416,7 @@ def sweep(sets: dict, now: float | None = None, apps=None) -> list[dict]:
     for app in turn:
         st = _state(app)
         try:
-            _new_programs(app, st, now)
+            _new_programs(app, st, now, sets, images)
             if left > 0 and (st["at"] is None or not 0 <= now - st["at"] < LOOK_EVERY_S):
                 left -= 1
                 st["at"] = now
@@ -422,7 +430,7 @@ def sweep(sets: dict, now: float | None = None, apps=None) -> list[dict]:
         except (OSError, ValueError, KeyError, struct.error) as _err:
             vitals.swallowed("webinproc.sweep", _err)
     for w in workers:
-        if (f := _php(w, _state({"pid": w["pid"], "start": w["start"]}), now)):
+        if (f := _php(w, _state({"pid": w["pid"], "start": w["start"]}), now, sets, images)):
             out.append(f)
     accepted = set(sets.get("web_memory_code") or ())
     fresh: dict[str, dict] = {}
