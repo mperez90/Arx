@@ -63,7 +63,7 @@ class Base(unittest.TestCase):
         os.makedirs(os.environ["ARX_STATE_DIR"])
         obstime.reset_cache()
         self.addCleanup(obstime.reset_cache)
-        self.clock = Clock()
+        self.clock = Clock(time.time() // 86400 * 86400 + 43200)   # a mediodía: una hora más sigue siendo el mismo día
         self.synced = True
         self.reverted = []
         for obj, name, value in ((obstime, "_readings", self.clock), (obstime, "synced", lambda: self.synced),
