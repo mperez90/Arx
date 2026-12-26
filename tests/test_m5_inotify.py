@@ -238,8 +238,9 @@ class GuardWake(unittest.TestCase):
     def setUp(self):
         from arx.modules import guard
         self.g = guard
-        guard._wake.clear()
-        guard._woken.clear()
+        for left in (guard._wake, guard._woken, guard._deferred, guard._wake_last):   # lo que otra prueba dejara, y lo de aquí
+            left.clear()
+            self.addCleanup(left.clear)
 
     def test_an_event_wakes_the_loop_early(self):
         start = time.monotonic() - 5  # el barrido anterior empezó hace rato

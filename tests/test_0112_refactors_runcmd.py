@@ -31,6 +31,7 @@ DIRECT = {
     "modules/vaccines.py": {"subprocess.Popen"},              # el hijo con límites que mide una regla
     "modules/yara.py": {"subprocess.Popen"},                  # yara sin privilegios: su grupo se mata antes de recogerlo
     "modules/bootlock.py": {"subprocess.Popen"},              # zstd en flujo: se lee la cola sin cargarlo entero
+    "modules/bootimg.py": {"subprocess.Popen"},               # zstd y lz4 en flujo: un initrd no cabe entero en memoria
     "modules/trust.py": {"maintenance.Popen"},                # dpkg-deb en flujo, sin cargar el paquete en memoria
     "modules/landlock.py": {"os.fork", "os.execv"},           # el lanzador que se confina antes de ejecutar
     "modules/upgrade_permit.py": {"os.fork"},                 # el aviso en segundo plano

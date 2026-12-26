@@ -64,6 +64,10 @@ _repeats: collections.OrderedDict = collections.OrderedDict()     # (dev, ino, c
 _runs: collections.OrderedDict = collections.OrderedDict()        # (pid, start) → package run
 _runs_by_pid: dict[int, tuple] = {}
 _tool_runs: collections.OrderedDict = collections.OrderedDict()   # (pid, start) → {"exit"}
+_boot_runs: collections.OrderedDict = collections.OrderedDict()   # (pid, start) → a rebuild of what boots the server
+BOOT_TOOLS = frozenset(f"/usr/{d}/{n}" for d in ("sbin", "bin") for n in (
+    "update-initramfs", "mkinitramfs", "dracut", "update-grub", "update-grub2", "grub-mkconfig", "grub2-mkconfig",
+    "grub-install", "grub2-install", "kernel-install", "installkernel", "dpkg-reconfigure", "mokutil", "bootctl"))
 _stats = {"seen": 0, "kept": 0, "repeats": 0, "dropped": 0, "unpinned": 0, "gone": 0}
 
 
@@ -208,6 +212,8 @@ def _note(efd: int, pid: int, cgroup: str) -> None:
             return os.stat(f"/proc/{pid}").st_uid
         except OSError:
             return None
+    if exe in BOOT_TOOLS or "/usr" + exe in BOOT_TOOLS:
+        _note_boot(exe, pid)
     kind = classify(exe, euid_of)
     if kind is None:
         return
@@ -265,6 +271,30 @@ def _note(efd: int, pid: int, cgroup: str) -> None:
     _stats["kept"] += 1
 
 
+def _note_boot(exe: str, pid: int) -> None:
+    """A person rebuilding what boots the server: when, and who."""
+    ident = identity(pid)
+    if ident is None:
+        return
+    with _lock:
+        _boot_runs[(pid, ident["start"])] = {"exe": exe, "pid": pid, "start": ident["start"], "t": time.time(),
+                                             "loginuid": ident["loginuid"], "exit": None}
+        while len(_boot_runs) > RUNS_MAX:
+            _boot_runs.popitem(last=False)
+
+
+def boot_runs(now: float | None = None) -> list[dict]:
+    """The rebuilds seen from login sessions: still running (`exit` None), or ended less than RUN_KEEP_S ago."""
+    now = time.time() if now is None else now
+    with _lock:
+        for k, r in list(_boot_runs.items()):
+            if r["exit"] is None and _start(r["pid"]) != r["start"]:
+                r["exit"] = now
+            if r["exit"] is not None and now - r["exit"] > RUN_KEEP_S:
+                del _boot_runs[k]
+        return [dict(r) for r in _boot_runs.values()]
+
+
 def _push(rec: dict) -> None:
     q = _done if rec.get("kind") == "file" else _done_tools
     if len(q) == q.maxlen:
@@ -307,6 +337,11 @@ def observe_exit(pid: int, code: int | None = None) -> None:
     if _tool_runs:
         for key in [k for k in _tool_runs if k[0] == pid and _tool_runs[k]["exit"] is None][-1:]:
             _tool_runs[key]["exit"] = code if code is not None else -1
+    if _boot_runs:
+        with _lock:
+            for key, r in _boot_runs.items():
+                if key[0] == pid and r["exit"] is None:
+                    r["exit"] = time.time()
     k = _runs_by_pid.get(pid)
     if k is None:
         return
@@ -381,5 +416,6 @@ def clear() -> None:
         _runs.clear()
         _runs_by_pid.clear()
         _tool_runs.clear()
+        _boot_runs.clear()
         for k in _stats:
             _stats[k] = 0

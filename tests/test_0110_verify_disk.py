@@ -84,6 +84,27 @@ class VerifyDisk(unittest.TestCase):
         self.assertEqual(got["missing"], ["/usr/bin/gone"])
         self.assertIn("/usr/bin/sushi", got["new"])
 
+    def test_manifest_of_a_mount_that_was_not_read(self):
+        disk = verifydisk.Disk(self.img)
+        try:
+            got = verifydisk.compare_manifest(disk, {"files": {"/boot/efi/EFI/a.efi": "00" * 32,
+                                                               "/boot/efi2": "00" * 32}},
+                                              [{"at": "/boot/efi", "type": "vfat", "why": "in use"}])
+        finally:
+            disk.close()
+        self.assertEqual((got["unread"], got["missing"]), (["/boot/efi/EFI/a.efi"], ["/boot/efi2"]))
+        rep = {**self.rep, "manifest": got}
+        self.assertEqual(verifydisk.findings_count(rep), verifydisk.findings_count(self.rep) + 2)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            verifydisk.print_report(rep)
+        self.assertNotIn("a.efi", out.getvalue())
+
+    def test_the_same_in_several_images_is_one_line(self):
+        rows = [{"id": "x", "image": f"/boot/initrd.img-{n}", "text": "usr/bin/mine"} for n in (1, 2)]
+        got = verifydisk._by_image([*rows, {"id": "y", "image": "/boot/initrd.img-1", "text": "other"}])
+        self.assertEqual(got, ["/boot/initrd.img-1, /boot/initrd.img-2 → usr/bin/mine", "/boot/initrd.img-1 → other"])
+
     def test_symlinks_resolve_inside_the_image(self):
         disk = verifydisk.Disk(self.img)
         try:

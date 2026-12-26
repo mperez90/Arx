@@ -1,6 +1,8 @@
 """rc10 · ext4 leído del dispositivo (ficheros que un rootkit de kernel esconde a todo programa). Las imágenes de
 tests/data/ext4 se hicieron con mkfs y un montaje real en Debian 13 (1 KiB con htree y un árbol de extents con nodo
-índice; ext2 con bloques indirectos; 4 KiB, 64bit y datos en línea).
+índice; ext2 con bloques indirectos; 4 KiB, 64bit y datos en línea). Las de descriptores repartidos, igual: con
+mkfs.ext4 -O meta_bg,^resize_inode, de 1 KiB (-g 256) y de 4 KiB con 64bit; la tercera, hecha pequeña y crecida montada
+con resize2fs, que reparte solo los grupos nuevos.
 Corre con:  python -m unittest discover -s tests
 """
 import os
@@ -50,6 +52,17 @@ class Image(unittest.TestCase):
         self.assertEqual(fs.listdir(fs.lookup(["a"]))["link"][1], "link")
         self.assertEqual(fs.read(fs.lookup(["blob"])), pattern(300000))
         self.assertIsNone(fs.lookup(["etc", "nope"]))
+
+    def test_group_descriptors_spread_over_the_disk(self):
+        for name, first in (("metabg1k.img", 0), ("metabg4k.img", 0), ("crecido.img", 1)):
+            with self.subTest(name):
+                fs = self.open(name)
+                self.assertTrue(fs.meta_bg)
+                self.assertEqual(fs.first_meta_bg, first)
+                self.assertEqual(fs.read(fs.lookup(["etc", "hostname"])), b"hello\n")
+                for i in range(40):                                        # cada carpeta cae en un grupo distinto
+                    self.assertEqual(fs.read(fs.lookup([f"d{i}", "f"])), b"fichero %d\n" % i)
+                self.assertEqual(set(fs.listdir(fs.lookup(["lejos"]))), {".", ".."})
 
     def test_extent_tree_with_an_index_node_and_holes(self):
         fs = self.open("ext4.img")
