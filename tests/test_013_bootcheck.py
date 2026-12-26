@@ -563,6 +563,43 @@ class Caso(unittest.TestCase):
                 seen.append(not bootcheck._current(float(now))[1])
         self.assertEqual(seen, [True, False, True, False, True, False, False, True, True])
 
+    def test_la_particion_que_se_monta_sola_con_la_pasada_aplazada(self):
+        """Lo que cambió en ella mientras había una transacción abierta se mira al cerrarse, aunque ya no esté montada."""
+        self.initrd()
+        cfg = b"search.fs_uuid 1234 root\nset prefix=($root)'/boot/grub'\nconfigfile $prefix/grub.cfg\n"
+        for unmounted, fails in ((False, False), (True, False), (False, True)):
+            self.put("boot/efi/EFI/debian/grub.cfg", cfg)
+            dev, count, opened, clock = ["8:1"], [7], [False], [1000.0]
+            bootcheck._look.update(at=None, retry=0.0, mounts=None, disks={}, walls={})
+            with mock.patch.object(bootcheck, "_automounts", lambda: {"/boot/efi": dev[0]}), \
+                    mock.patch.object(bootcheck, "_written", lambda d: count[0]), \
+                    mock.patch("arx.modules.pkgtx.open_now", lambda now=None: opened[0]), \
+                    mock.patch("arx.modules.bootlock._in_container", lambda: False), \
+                    mock.patch.object(bootcheck.time, "monotonic", lambda: clock[0]), \
+                    mock.patch.object(bootcheck, "SETTLE_S", 0):
+                def due():
+                    clock[0] += bootcheck.CHECK_EVERY_S + 1
+                    return bootcheck.due()
+                bootcheck.update()
+                due()
+                self.assertFalse(due())
+                opened[0], count[0] = True, 9
+                self.put("boot/efi/EFI/debian/grub.cfg", cfg + b"# otra\n")
+                self.assertFalse(due())
+                self.assertFalse(due())
+                opened[0] = False
+                if unmounted:
+                    dev[0] = None
+                self.assertTrue(due(), (unmounted, fails))
+                if fails:
+                    with mock.patch.object(bootcheck, "update", side_effect=OSError(5, "x")):
+                        bootcheck.update_safely()
+                    clock[0] += bootcheck.RETRY_S
+                    self.assertTrue(due())
+                bootcheck.update()
+                due()
+                self.assertFalse(due())
+
     def test_los_modulos_que_pide_el_administrador(self):
         live = {"/etc/initramfs-tools/modules": b"# nota\nraro ruta=/a/b\n"}.get
         for ok in (b"dm-writeboost \n", b"bonding mode=4\n\n", b"raro  ruta=/a/b \n"):

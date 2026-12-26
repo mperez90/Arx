@@ -247,6 +247,13 @@ def _current(now_m: float) -> tuple[dict, set[str]]:
     return bootscan.boot_set(bootscan.Tree(), tuple(away)), away
 
 
+def _look_again() -> None:
+    """Hay algo por mirar, y la pasada puede aplazarse o fallar: las carpetas de automontaje no se dan por vistas hasta
+    que una mirada no encuentre nada nuevo, también si systemd las desmonta entre tanto."""
+    _look["disks"].clear()
+    _look["mounts"] = None
+
+
 def _seen_all(now: float, away) -> None:
     """Hasta aquí, todo mirado salvo `away`, que se quedó en su última vez."""
     for d in ("/boot", *bootscan.ESP_DIRS):
@@ -294,6 +301,7 @@ def due() -> bool:
     if same and not _look["accepted"] and not _look["owed"] and "relearn" not in st:
         _seen_all(now, away)
         return False
+    _look_again()
     changed = [w["at"] for p, w in what.items() if (st["images"].get(p) or {}).get("sig") != w["sig"]]
     if any(0 <= now - at < SETTLE_S for at in changed):
         return False
