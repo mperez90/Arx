@@ -1359,6 +1359,7 @@ class Keeper(Case):
         from arx import sdbus
         asked = []
         self.patch(sdbus, "restart_unit", asked.append)
+        self.patch(sdbus, "show", lambda *a, **k: {})         # el servicio de esta prueba, no el de la máquina
         for loaded, down, n in ((False, False, 1), (True, False, 0), (None, False, 0), (False, True, 0), (False, None, 0)):
             asked.clear()
             with mock.patch.object(m, "crash_kernel", lambda: (loaded, True)), \
