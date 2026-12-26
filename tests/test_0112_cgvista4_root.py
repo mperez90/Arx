@@ -29,7 +29,9 @@ from arx import cgroupfs  # noqa: E402
 from arx.modules import bpflsm, bpfring, selfprotect  # noqa: E402
 
 FSTAB = "/etc/fstab"
-CG = "/sys/fs/cgroup"
+# dónde está cgroup2: en un árbol híbrido (/sys/fs/cgroup es un tmpfs con los de cgroup v1), en unified/
+HYBRID = os.path.isfile("/sys/fs/cgroup/unified/cgroup.procs")
+CG = "/sys/fs/cgroup/unified" if HYBRID else "/sys/fs/cgroup"
 
 
 def _lsm_bpf() -> bool:
@@ -303,10 +305,14 @@ class OnTheRealKernel(_Loaded):
         self.assertTrue(host_rw())
         flags = mount_flags()
         self.addCleanup(put_back)
-        r = run("docker", "run", "--rm", "--privileged", "debian:12",
-                "sh", "-c", "mount -o remount,ro /sys/fs/cgroup && echo ro || echo no", timeout=300)
+        # en un árbol híbrido docker no le da cgroup2 (ni, por omisión, su espacio de cgroups): lo monta él
+        at = "/mnt" if HYBRID else "/sys/fs/cgroup"
+        r = run("docker", "run", "--rm", "--privileged", "--cgroupns=private", "debian:12", "sh", "-c",
+                f"{'mount -t cgroup2 none /mnt; ' if HYBRID else ''}grep -c ' {at} cgroup2 rw,' /proc/self/mounts; "
+                f"mount -o remount,ro {at} && echo ro || echo no", timeout=300)
         self.assertEqual(r.returncode, 0)
         denied = self.denied()
+        self.assertEqual(r.stdout.split()[:1], ["1"], f"el contenedor no tiene cgroup2 en {at}: {r.stderr[-500:]}")
         say("remontaje desde un contenedor con su espacio de cgroups:", r.stdout.strip(), "· negado:", denied)
         self.assertEqual(r.stdout.strip().splitlines()[-1:], ["no"])
         # lo niega el gancho: el núcleo solo lo rechaza (EBUSY) si alguien tiene un fichero de cgroup2 abierto para
@@ -348,7 +354,7 @@ class ContainersStartWithEverythingOn(_Loaded):
         podman = ["env", "-i", f"HOME={who.pw_dir}", f"USER={cls.USER}", f"LOGNAME={cls.USER}",
                   "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", f"XDG_RUNTIME_DIR={rundir}",
                   f"DBUS_SESSION_BUS_ADDRESS=unix:path={rundir}/bus", "podman", "run", "--rm", cls.IMAGE, "sh", "-c",
-                  "id -u; grep cgroup2 /proc/self/mounts"]
+                  "id -u; grep cgroup /proc/self/mounts; true"]     # acaba en 0 si arrancó, tenga lo que tenga montado
         run("loginctl", "enable-linger", cls.USER)
         end = time.monotonic() + 30
         while not os.path.exists(f"{rundir}/bus") and time.monotonic() < end:
@@ -372,9 +378,10 @@ class ContainersStartWithEverythingOn(_Loaded):
         if not shutil.which("docker"):
             self.skipTest("sin docker")
         r = run("docker", "run", "--rm", self.IMAGE, "sh", "-c",
-                "grep cgroup2 /proc/self/mounts; ls /sys/fs/cgroup | head -3", timeout=300)
+                "grep cgroup /proc/self/mounts; ls /sys/fs/cgroup | head -3", timeout=300)
         self.assertEqual(r.returncode, 0)
-        self.assertIn(" cgroup2 ro,", r.stdout)        # runc lo deja de solo lectura con bind: no es un remontaje
+        # runc lo deja de solo lectura con bind: no es un remontaje. En un árbol híbrido le da los de cgroup v1
+        self.assertIn(" cgroup ro," if HYBRID else " cgroup2 ro,", r.stdout)
         self.assertEqual(self.denied(), [])
         self.assertEqual(self.settled(), self.start)
 
