@@ -16271,6 +16271,36 @@ ES = {
         '{what}: Arx lo ha rehecho con el registro encadenado de incidentes ({n} sujetos)',
     'someone who comes back little by little gains if the server forgets the earlier steps: look at who was root when it changed':
         'a quien vuelve poco a poco le conviene que el servidor olvide los pasos anteriores: mira quién era root cuando cambió',
+    # 0.1.3 (B49): lo que una cuenta no había hecho nunca
+    'as root for the first time: {what}': 'como root por primera vez: {what}',
+    'programs from {folder}': 'programas de {folder}',
+    'many machines on the same day': 'muchas máquinas en un mismo día',
+    'ssh to {host}': 'ssh a {host}',
+    'work at {hour}': 'trabajo a las {hour}',
+    'account {user} did several things it had never done, within a week: {list}. Nothing to do on its own: it is kept with the history of that account':
+        'la cuenta {user} hizo varias cosas que no había hecho nunca, en una misma semana: {list}. Por sí solo no hay que hacer nada: queda en la historia de esa cuenta',
+    'it entered as always, but this is not what it does here: if it is that person, say it is legitimate; if not, contain the account':
+        'entró como siempre, pero esto no es lo que hace aquí: si es esa persona, di que es legítimo; si no, contén la cuenta',
+    'If nobody answers in {n} minutes, its sessions are frozen until someone does':
+        'Si nadie responde en {n} minutos, sus sesiones quedan congeladas hasta que alguien lo haga',
+    'account {user} is doing today what it had never done: {list}':
+        'la cuenta {user} está haciendo hoy lo que no había hecho nunca: {list}',
+    'saying it is legitimate thaws them; contain the account if it is not that person':
+        'decir que es legítimo las descongela; contén la cuenta si no es esa persona',
+    'nobody answered about account {user}: its sessions are frozen, as they were':
+        'nadie respondió sobre la cuenta {user}: sus sesiones están congeladas, tal como estaban',
+    'Its containment stays, because someone added to it: arx users contain {name} --undo':
+        'Su contención se queda, porque alguien le añadió algo: arx users contain {name} --undo',
+    'Its sessions run again.': 'Sus sesiones vuelven a funcionar.',
+    '⚠ Its sessions could not be thawed: arx users contain {name} --undo':
+        '⚠ No se pudieron descongelar sus sesiones: arx users contain {name} --undo',
+    'went with ssh to {host}': 'entró por ssh en {host}',
+    'went with ssh to many different machines': 'entró por ssh en muchas máquinas distintas',
+    'machines it went to with ssh': 'máquinas a las que entró por ssh',
+    'say it is legitimate (with your code), or contain the account':
+        'di que es legítimo (con tu código), o contén la cuenta',
+    'an account that enters as always and does what it never did, as root or being one that administers: keep it in its history (book), ask on the channels too (ask), or also freeze its sessions if nobody answers in 5 minutes (hold, with --enforce)':
+        'una cuenta que entra como siempre y hace lo que nunca hizo, como root o siendo de las que administran: guardarlo en su historia (book), preguntarlo además por los canales (ask), o también congelar sus sesiones si nadie responde en 5 minutos (hold, con --enforce)',
     '{unit} asked {n} different things about this system within a few minutes, and it had not asked them before: {list}. Nothing to do on its own: it is kept with the history of that service':
         '{unit} preguntó {n} cosas distintas sobre este sistema en pocos minutos, y no las había preguntado antes: {list}. Por sí solo no pide nada: queda en la historia de ese servicio',
     'service {unit}: separate steps that together tell one story: {list}':

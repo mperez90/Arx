@@ -49,6 +49,7 @@ ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "
 # 0.1.3 (F3, decision 4): the alerts about an account that can take a server carry «contain the account», always with
 # the second factor of whoever presses it
 CONTAIN_OFFER = frozenset({"account_level_changed", "account_new_powerful", "work_window_opened", "account_suspicious",
+                           "account_unusual",
                            "data_out"})
 MAX_TTL_S = 7 * 86400   # rc13: lo que decidió la IA se puede deshacer una semana (el resto, TOKEN_TTL_S)
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
@@ -155,7 +156,7 @@ def offers(finding: dict, outcome: dict) -> list[dict]:
         out.insert(1, {"action": "work_close", "ref": str(t["window"]), **ctx})
     if user and finding.get("kind") in CONTAIN_OFFER | {"account_new"}:   # 0.1.3 (F5): its card, to read
         out.append({"action": "user_card", "ref": user, **ctx})
-    if user and finding.get("kind") == "account_suspicious" and t.get("signals"):   # it loosens: a request, with code
+    if user and finding.get("kind") in ("account_suspicious", "account_unusual") and t.get("signals"):   # it loosens: a request, with code
         out.insert(1, {"action": "legit", "ref": f"{user}:{','.join(t['signals'])}", **ctx})
     if finding.get("kind") == "work_window_closed" and t.get("window"):   # see it; accepting comes under what is shown
         from arx.modules import workwin

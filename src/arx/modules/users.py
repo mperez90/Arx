@@ -3578,11 +3578,15 @@ def accept_signals(name: str, codes: list[str], by: str) -> tuple[bool, str]:
     if any(c.startswith("slow_story~") for c in codes):   # 0.1.3 (B48): those steps are its work; the next ones count
         from arx.modules import riskbook
         riskbook.forget_subject(f"user:{name}", by)
+    more = []
+    if any(c.startswith("unusual_visit~") for c in codes):   # 0.1.3 (B49)
+        from arx.modules import accthabits
+        more = accthabits.accept(name, codes, by)
     what = ", ".join(dict.fromkeys(c.partition("~")[0] for c in codes))
     response.record({"kind": "account_signals_accepted", "sev": "med", "account": name, "signals": codes, "by": by,
                      "detail": tr("{by} said the signals {list} of {name} are legitimate", by=by, list=what, name=name)})
-    return True, tr("✓ The signals {list} of {name} are taken as legitimate: these are not said again, and any other "
-                    "is (Arx keeps watching the account).", list=what, name=name)
+    return True, " ".join([tr("✓ The signals {list} of {name} are taken as legitimate: these are not said again, and any "
+                              "other is (Arx keeps watching the account).", list=what, name=name), *more])
 
 
 def _new_account_finding(a: dict, win: dict, first_seen: str = "") -> dict:

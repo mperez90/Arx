@@ -56,6 +56,11 @@ def _schema() -> dict[str, dict]:
         "accounts.require_key": {"type": "bool", "default": False, "harden": [True],
                                  "doc": tr("what is critical needs the signature of a key for every account (an account "
                                            "without a key then does nothing critical; on for a new install)")},
+        "accounts.unusual_visit": {
+            "type": "choice", "choices": ["book", "ask", "hold"], "default": "book", "harden": ["hold"],
+            "doc": tr("an account that enters as always and does what it never did, as root or being one that "
+                      "administers: keep it in its history (book), ask on the channels too (ask), or also freeze its "
+                      "sessions if nobody answers in 5 minutes (hold, with --enforce)")},
         "channels.loosen": {"type": "choice", "choices": ["confirm", "code"], "default": "confirm",
                             "harden": ["confirm"],
                             "doc": tr("what loosens, asked from Telegram or the console: confirmed from somewhere else "

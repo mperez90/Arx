@@ -71,7 +71,7 @@ NO_TECHNIQUE: dict[str, str] = {k: why for why, names in (
         "hot_stop log_rekey remote_breakglass self_accounts self_authorized self_config_off_refused self_permit "
         "self_refused self_unlock_refused self_unlock_stale self_unlocked valuable_tree_released valuable_window_used "
         "work_window_closed work_window_opened"),
-    (_CHANGE, "actions_flood bpf_load canary_echo canary_echo_hijack canary_tampered clock_behind dns_new "
+    (_CHANGE, "account_habit actions_flood bpf_load canary_echo canary_echo_hijack canary_tampered clock_behind dns_new "
         "dns_window_flushed egress_hosts egress_profile executables fuse_user_mount gate_avalanche gate_denied "
         "gate_pending gate_unknown gate_would_deny gauge io_uring_use kernel_code_denied kernel_code_load "
         "listen_ports maintainers_tampered manifest_mismatch manifest_tamper pkg_replaced_unsigned "
@@ -83,7 +83,8 @@ NO_TECHNIQUE: dict[str, str] = {k: why for why, names in (
         "posture privileged_files protected_modified protected_unusual recovery repo_key_untrusted "
         "repo_unauthenticated suid_scope_added update_check valuable_no_snapshot valuable_refused vuln_fixable "
         "vuln_known"),
-    (_GROUP, "account_suspicious ai_hunt ai_shadow c2_contact incident incident_group intrusion learned_odd slow_story"),
+    (_GROUP, "account_suspicious account_unusual ai_hunt ai_shadow c2_contact incident incident_group intrusion learned_odd "
+        "slow_story"),
     (_RULE, "falco sigma"),
 ) for k in names.split()}
 

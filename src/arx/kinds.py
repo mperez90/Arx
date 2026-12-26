@@ -463,6 +463,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.3 (F5): an account with signals that do not fit: contain it, or a person says it is legitimate
     "account_suspicious": (0, N_("log and alert"), True,
                            N_("contain it, or say it is legitimate (with your code: it is kept in the log)")),
+    # 0.1.3 (B49): a visit that does not look like the account, when the server asks for it (accounts.unusual_visit)
+    "account_unusual": (0, N_("log and alert"), True,
+                        N_("say it is legitimate (with your code), or contain the account")),
     # 0.1.3 (decision 7): the work window of a system operator, said when it opens and summed up when it closes
     "work_window_opened": (0, N_("log and alert"), True,
                            N_("Arx keeps watching as always; if it is not that person, contain the account")),
@@ -536,7 +539,8 @@ _RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_un
 
 # tipos de hallazgo sin plan propio (reciben el de por defecto)
 _NO_PLAN = (
-    "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing",
+    "account_habit", "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow",
+    "audit_rules_missing",
     "audit_rules_unfit", "auditd", "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec",
     "container_image", "dns_window_flushed", "export_test",
     "falco", "flow_overflow", "gate_dirs_capped", "gate_events_dropped", "gate_gave_up", "gate_rounds_stuck",
