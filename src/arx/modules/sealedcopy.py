@@ -244,6 +244,6 @@ class Answers:
             return
         try:
             os.write(self._wake[1], b"x")
-        except OSError:
+        except (OSError, IndexError):      # el hilo ya cerró lo suyo
             pass
         t.join(1.0)

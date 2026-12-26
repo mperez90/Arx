@@ -199,6 +199,18 @@ class SystemdThawingTheSliceIsNotAnAttack(unittest.TestCase):
     def test_the_thaw_of_each_start_is_said_quietly(self):
         self.assertEqual(self.found("running"), [("info", "self_tamper")])
 
+    def test_the_one_where_the_version_before_lived_too(self):
+        own = os.path.join(self.d, "arx.slice")
+        os.makedirs(own)
+        for n in ("cgroup.controllers", "cgroup.freeze"):
+            open(os.path.join(own, n), "w").close()
+        from arx import sdbus
+        for state, want in (("running", "system.slice"), ("freezing", None)):
+            with mock.patch.object(sdbus, "show_many", lambda units, props, path=None, s=state:
+                                   {units[0]: {"FreezerState": s}}):
+                self.assertEqual(selfprotect._slice_thaw(self.ino, own), want)
+                self.assertIsNone(selfprotect._slice_thaw(self.ino + 99999, own))
+
     def test_a_freeze_in_progress_is_still_critical(self):
         self.assertEqual(self.found("freezing"), [("crit", "self_tamper")])
 

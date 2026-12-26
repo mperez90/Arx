@@ -225,8 +225,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             if n:
                 status += tr(" · and {n} new process(es) of the same program", n=n)
             pid = (finding.get("target") or {}).get("pid")
-            if enforce and finding.get("kind") == "unexpected_exec" and \
-                    pid not in actuators._contained_pids(fp):  # otro proceso del mismo hijo: también, bajo el mismo aviso
+            if enforce and (finding.get("kind") == "unexpected_exec" and pid not in actuators._contained_pids(fp)
+                            or actuators.stopped_unheld(finding)):  # otro proceso del mismo hijo: también, bajo el mismo aviso
                 with config.released():
                     more, revert = actuators._contain_process(finding.get("target") or {}, finding)
                 if revert:
@@ -378,6 +378,20 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             pid = tier2._add_pending(finding, plan)
             outcome["pending_id"] = pid
             status = tr("PENDING (id {pid}): authorize with: arx authorize {pid}", pid=pid)
+        if not outcome.get("revert") and not authorized and actuators.stopped_unheld(finding):
+            # lo paró un vigilante en el acto: o queda apuntado con lo que lo suelta (se contiene o espera tu decisión), o sigue
+            acting = outcome["tier"] == 1 and not outcome.get("would_act")
+            with config.released():
+                if outcome.get("pending_id") or acting and not actuators._spared(finding["target"].get("pid")):
+                    more, revert = actuators._contain_process(finding["target"], finding)
+                    if revert:
+                        outcome["revert"] = revert
+                        status += f" · {more}"
+                    else:
+                        actuators.owe(finding)
+                        status += tr(" · it stays stopped: Arx writes it down as soon as it can, with what releases it")
+                elif actuators.let_go(finding):
+                    status += tr(" · it had been stopped on the spot: released, it goes on")
         outcome["status"] = status
         if outcome["new"] or "_actor" in finding:   # quién lo provocó: el gasto de la IA y los avisos se reparten por él
             outcome["actor"] = actors.actor_spender(finding)

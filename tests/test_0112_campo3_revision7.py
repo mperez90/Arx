@@ -369,6 +369,12 @@ class MainAdmission(unittest.TestCase):
         smbprobe._live["untrusted"] = {100: [("updated", {"path": LIBC}), ("env", {"var": "LD_PRELOAD"})]}
         self.assertEqual([x["sev"] for x in smbprobe.findings()], ["high"])     # lo peor manda
 
+    def test_status_says_why_each_file_is_not_trusted(self):
+        smbprobe._note_trust({100: [("lib", {"path": LIBAUTH, "state": "pending"}), ("env", {"var": "LD_PRELOAD"})]}, 3.0)
+        text = smbprobe.mode_text()
+        self.assertIn("su paquete aún no está verificado", text)
+        self.assertNotIn(": ?", text)
+
     def test_smbwatch_says_it(self):
         from arx.modules import response, smbwatch
         smbprobe._live["untrusted"] = {100: [("traced", {"tracer": "7"})]}

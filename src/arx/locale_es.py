@@ -2757,6 +2757,14 @@ ES = {
         'no hay línea base: Arx no sabe qué es normal aquí',
     'sudo arx learn  (a few times, over days)  then  sudo arx learn --seal':
         'sudo arx learn  (varias veces, durante días)  y luego  sudo arx learn --seal',
+    'still learning ({pct} %, {n} samples): it seals itself when it is mature (missing: {missing})':
+        'sigue aprendiendo ({pct} %, {n} muestras): se sella sola cuando esté madura (falta: {missing})',
+    'still learning after {d} days and it does not seal itself (missing: {missing}): nothing is being compared yet':
+        'sigue aprendiendo después de {d} días y no se sella sola (falta: {missing}): todavía no se compara nada',
+    'if the server already does what it normally does:  sudo arx learn --seal':
+        'si el servidor ya hace lo que hace normalmente:  sudo arx learn --seal',
+    'nothing to do: until then Arx acts on what is unequivocal and does not compare with what is normal':
+        'no hay que hacer nada: hasta entonces Arx actúa ante lo inequívoco y no compara con lo normal',
     'the baseline is not sealed ({n} samples): nothing is being compared yet':
         'la línea base no está sellada ({n} muestras): aún no se compara nada',
     'sealed · {n} samples':
@@ -3323,6 +3331,9 @@ ES = {
         'la ruta pasa por un enlace que controla otro: no se restauró',
     'the path goes through a link someone else controls':
         'la ruta pasa por un enlace que controla otro',
+    ' · it had been stopped on the spot: released, it goes on': ' · se había parado en el acto: suelto, sigue',
+    ' · it stays stopped: Arx writes it down as soon as it can, with what releases it':
+        ' · sigue parado: Arx lo apunta en cuanto pueda, con lo que lo suelta',
     'you reverted this same behavior on {at}: watching it, not acting again on my own. To have Arx act again:  arx ai decisions --forget {bfp}':
         'revertiste este mismo comportamiento el {at}: lo vigilo y no vuelvo a actuar por mi cuenta. Para que Arx vuelva a actuar:  arx ai decisions --forget {bfp}',
     '{what} is suspended or loses its network; {unit} keeps running':
@@ -8810,6 +8821,14 @@ ES = {
         " · Arx se lo niega a todas las cuentas, root incluida, hasta que vuelva a casar: termina los procesos que lo tienen cargado o reinicia, y reinstala su paquete si sigue sin casar (el primero al que se lo negó: {who})",
     "a set-uid root program planted or changed is a backdoor that hands out root":
         "un programa set-uid de root plantado o cambiado es una puerta trasera que reparte root",
+    "account {who} became root (or took a privileged group) and Arx could not see which program gave it: it now runs {exe} (pid {pid}), and nothing was stopped":
+        "la cuenta {who} se hizo root (o tomó un grupo privilegiado) y Arx no pudo ver qué programa se lo dio: ahora corre {exe} (pid {pid}), y no se paró nada",
+    "log and alert (nothing is stopped)":
+        "anotar y avisar (no se para nada)",
+    "doas, pkexec or newgrp look the same when the notice of which program was opened is missing":
+        "doas, pkexec o newgrp se ven igual cuando falta el aviso de qué programa se abrió",
+    "doas, pkexec or newgrp leave the command running in their place, and the notice that says which program was opened is missing: check that this account ran one of them":
+        "doas, pkexec o newgrp dejan la orden corriendo en su lugar, y falta el aviso que dice qué programa se abrió: comprueba que esa cuenta usó uno de ellos",
     "{path} gave root to an account and it is not the program its package installed":
         "{path} dio root a una cuenta y no es el programa que instaló su paquete",
     "{path} gave root to an account and it is a set-uid program that no package installed and Arx did not learn":
