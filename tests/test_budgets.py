@@ -143,14 +143,27 @@ class MemoryOfServicesBudget(unittest.TestCase):
 
     def test_an_idle_sweep_examines_nothing(self):
         done = []
+
+        class Look:
+            proc, diffs, libs, extra, started, whole, moved, loaded = mock.Mock(), [], [], [], 1.0, True, False, 1
+
+            def __init__(self, pid, *_a):
+                done.append(pid)
+
+            def advance(self, _end):
+                return True
+
+            def close(self):
+                pass
         with mock.patch.object(memint.platform, "machine", lambda: "x86_64"), \
                 mock.patch.object(memint.os.path, "exists", lambda _p: True), \
                 mock.patch.object(memint, "_listeners", lambda: set(range(100, 140))), \
                 mock.patch.object(memint, "_exe", lambda pid: "/usr/sbin/nginx"), \
-                mock.patch.object(memint, "_loaded", lambda pid: 1), \
+                mock.patch.object(memint, "_same", lambda *_a: True), \
+                mock.patch.object(memint, "CPU_PER_SWEEP_S", 60.0), \
                 mock.patch.object(memint.proctable, "pids", lambda: list(range(100, 140))), \
                 mock.patch.object(memint.proctable, "stat_fields", lambda pid: ["0"] * 21), \
-                mock.patch.object(memint, "check", lambda pid, *_a: done.append(pid) or ([], True)):
+                mock.patch.object(memint, "Look", Look):
             memint.sweep({}, 0.0)
             self.assertEqual(len(done), 40)
             for i in range(1, 50):
@@ -159,22 +172,22 @@ class MemoryOfServicesBudget(unittest.TestCase):
             memint.sweep({}, memint.REVIEW_S + 1)
             self.assertEqual(len(done), 80)
 
-    def test_what_it_remembers_is_bounded(self):
-        import types
-        cap, n = 20, [0]
-        maps = types.SimpleNamespace(rng="0-1", key=("08:01", "1"), path="/x")
+    def test_what_a_sweep_may_take(self):
+        self.assertLess(memint.CPU_PER_SWEEP_S + memint.SLICE_MIN_S, 0.06)
 
-        def another(_path):
-            n[0] += 1
-            return types.SimpleNamespace(st_dev=1, st_ino=n[0], st_size=1, st_mtime_ns=1, st_ctime_ns=1)
-        with mock.patch.object(memint, "ELF_MAX", cap), mock.patch.object(memint.fusefence, "proc_stat", another), \
-                mock.patch.object(memint, "Elf", lambda read: object()), \
-                mock.patch.object(memint.statsig, "sig", lambda st: st), \
-                mock.patch.object(memint.statsig, "racy", lambda *_a: False):
-            proc = types.SimpleNamespace(link=lambda rng: rng, file=lambda key, rng: None)
-            for _ in range(cap * 4):
-                memint.Proc._elf(proc, maps)
-        self.assertEqual(len(memint._elfs), cap)
+    def test_what_it_remembers_is_bounded(self):
+        class Elf:
+            def size(self):
+                return 1 << 20
+        limit = memint.ELF_BYTES >> 20
+        for n in range(limit * 4):
+            memint._keep(("f", n), Elf())
+            memint._keep(("f", n), Elf())   # el mismo otra vez no cuenta dos
+        self.assertEqual((len(memint._elfs), memint._state["held"]), (limit, memint.ELF_BYTES))
+        for known, cap in ((memint._verdicts, memint.VERDICT_MAX), (memint._shas, memint.SHAS_MAX)):
+            for n in range(cap * 2):
+                memint._remember(known, n, "ok", cap)
+            self.assertEqual(len(known), cap)
 
 
 if __name__ == "__main__":

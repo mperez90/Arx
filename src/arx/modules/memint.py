@@ -14,10 +14,12 @@ memoria del proceso solo se leen páginas de código y los huecos de esas tablas
 Lo que también cambia código o tablas y se conoce: los uprobes registrados, los IFUNC (al vDSO o al propio objeto), el
 enlace perezoso, las PLT canónicas y las directas de glibc, y los parches en vivo de espacio de usuario.
 
-Solo avisa. Reparto: primero lo recién arrancado o lo que ha cargado algo; el resto se repasa cada REVIEW_S, con un tope
-de CPU por barrido."""
+Solo avisa. Reparto: cada proceso se mira al arrancar, cuando carga algo y cada REVIEW_S, los que autentican delante. El
+trabajo va por pasos (generadores): al gastar la CPU del barrido se deja donde está y sigue en el siguiente. Lo que no se
+pudo leer entero no se juzga, y una diferencia se dice cuando se ve otra vez."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import platform
@@ -26,24 +28,36 @@ import time
 from array import array
 from bisect import bisect_right
 from collections import OrderedDict
+from itertools import compress
+from operator import or_
 
 from arx.i18n import tr
-from arx.modules import fusefence, proctable, statsig
+from arx.modules import fusefence, proctable, statsig, vitals
 
 PROC = "/proc"
 CODE_KIND, LIB_KIND = "process_code_changed", "auth_library_unknown"
 CODE_SET, LIB_SET = "process_code", "auth_libraries"
 
 REVIEW_S = 300.0          # cada proceso se vuelve a mirar entero
-CPU_PER_SWEEP_S = 0.05    # tiempo de CPU por barrido; siempre al menos un proceso
-RETRY_S = 20.0            # lo que quedó a medias (el gestor de paquetes trabajando) se repite antes
-CONFIRM_S = 0.1           # una diferencia se vuelve a mirar antes de contarla
+CPU_PER_SWEEP_S = 0.04    # tiempo de CPU por barrido
+SLICE_MIN_S = 0.01        # y lo que se avanza siempre, aunque la cola se haya llevado lo demás
+TURNS_MAX = 10            # barridos seguidos con el mismo proceso antes de dejar pasar a los demás
+RETRY_S = 20.0            # lo que quedó sin ver (el gestor de paquetes trabajando, algo que cambió) se repite antes
+CONFIRM_S = 2.0           # una diferencia se cuenta si sigue ahí pasado esto (más que uprobes.MISS_S)
+CONFIRMS_MAX = 3          # veces seguidas que se vuelve antes por diferencias que no se repiten
 HASH_PER_SWEEP = 16 << 20   # bytes de bibliotecas nuevas que se resumen por barrido
-ELF_MAX, VERDICT_MAX = 160, 1024
+ELF_BYTES = 16 << 20      # lo que se guarda de los ELF ya leídos
+SYMBOL_BYTES = 32 << 20   # tablas de símbolos a la vez, mientras se mira un proceso
+FILES_OPEN = 4            # ficheros abiertos a la vez
+VERDICT_MAX, SHAS_MAX = 1024, 256
 SLOTS_MAX = 200_000       # huecos de un objeto
-TABLE_MAX = 32 << 20      # bytes de una tabla de un ELF
-PAGES_MAX = 1024          # páginas propias que se comparan por segmento y pasada
+TABLE_MAX = 32 << 20      # bytes de una tabla de un ELF: con una mayor, no se juzga
+BUCKETS_MAX = 1 << 20
+NAME_MAX = 1 << 16
+RUN_PAGES = 16            # páginas propias que se comparan de una vez
 CHANGES_MAX = 16
+JOBS_MAX = 8              # procesos a medio mirar a la vez; los que autentican tienen otro tanto
+WHOLE_FILE = 1 << 28      # de una biblioteca mayor se resume el principio, y cuenta también su firma
 SHOWN = 5
 
 AUTH_NAMES = frozenset({
@@ -77,15 +91,49 @@ _OWN_PAGE = bytes(1 if (b & 0x80 and not b & 0x20) or b & 0x40 else 0 for b in r
 
 _elfs: OrderedDict = OrderedDict()       # firma del fichero -> Elf, o None si no es un ELF que se sepa leer
 _verdicts: OrderedDict = OrderedDict()   # (firma, ruta, ¿autentica?) -> "ok" u otra cosa
+_shas: OrderedDict = OrderedDict()       # firma -> sha256 de una biblioteca que no cuadra
 _procs: dict[int, dict] = {}
-_state = {"serial": 0, "hashed": 0}
+_state = {"serial": 0, "hashed": 0, "held": 0}
+HOLD = object()   # un paso que no puede seguir en este barrido
 
 
 def reset() -> None:
-    _elfs.clear()
-    _verdicts.clear()
-    _procs.clear()
-    _state.update(serial=0, hashed=0)
+    for rec in _procs.values():
+        if rec["job"] is not None:
+            rec["job"].close()
+    for known in (_elfs, _verdicts, _shas, _procs):
+        known.clear()
+    _state.update(serial=0, hashed=0, held=0)
+
+
+def finish(steps):
+    """El resultado de un trabajo por pasos, de una vez."""
+    while True:
+        try:
+            if next(steps) is HOLD:
+                _state["hashed"] = 0
+        except StopIteration as done:
+            return done.value
+
+
+def _remember(known: OrderedDict, key, value, limit: int) -> None:
+    known[key] = value
+    known.move_to_end(key)
+    while len(known) > limit:
+        known.popitem(last=False)
+
+
+def _keep(sig: tuple, elf) -> None:
+    """Guarda un ELF ya leído; sobran los que hace más que no se usan, por lo que ocupan sus tablas."""
+    old = _elfs.pop(sig, None)
+    _state["held"] += _size(elf) - (_size(old) if old else 0)
+    _elfs[sig] = elf
+    while _state["held"] > ELF_BYTES and len(_elfs) > 1:
+        _state["held"] -= _size(_elfs.popitem(last=False)[1])
+
+
+def _size(elf) -> int:
+    return 512 if elf is None else elf.size()
 
 
 # ── un ELF, lo justo ─────────────────────────────────────────────────────────
@@ -109,7 +157,7 @@ class Elf:
     """Segmentos y huecos de un ELF de 64 bits, en tablas compactas: las tablas de símbolos no se guardan."""
 
     __slots__ = ("machine", "etype", "loads", "dyn", "textrel", "slots", "syms", "groups", "init", "good_to", "good_at",
-                 "serial", "lo", "hi")
+                 "serial", "lo", "hi", "top")
 
     def __init__(self, read):
         head = read(0, 64)
@@ -136,9 +184,13 @@ class Elf:
                 self.dyn.setdefault(tag, val)
                 textrel = textrel or tag == DT["TEXTREL"] or (tag == DT["FLAGS"] and bool(val & DF_TEXTREL))
         self.textrel = textrel
-        self._read_slots(read)
+        self.slots, self.syms, self.init = array("Q"), array("I"), array("Q")
+        self.good_to, self.good_at, self.groups, self.top = array("I"), array("Q"), (), 0
         _state["serial"] += 1
         self.serial = _state["serial"]
+
+    def size(self) -> int:
+        return 2048 + 32 * len(self.slots) + 200 * len(self.groups)
 
     def offset(self, vaddr: int | None) -> int | None:
         for va, off, fsz, _m, _f in self.loads if vaddr is not None else ():
@@ -146,41 +198,54 @@ class Elf:
                 return vaddr - va + off
         return None
 
-    def _read_slots(self, read) -> None:
+    def fill(self, read):
+        """Los huecos, por pasos."""
         jump, glob, irel = RELOCS[self.machine]
         found: dict[int, int] = {}
         for start, size in (("RELA", "RELASZ"), ("JMPREL", "PLTRELSZ")):
             at, n = self.offset(self.dyn.get(DT[start])), self.dyn.get(DT[size], 0)
             if at is None or not 24 <= n <= TABLE_MAX:
                 continue
-            for where, info, _add in struct.iter_unpack("<QQq", _exact(read, at, n - n % 24)):
-                kind = info & 0xFFFFFFFF
-                if where & 7 or kind not in (jump, glob, irel):
-                    continue
-                if kind == irel:
-                    found[where] = NO_SYM
-                elif info >> 32:
-                    found[where] = info >> 32
+            table = yield from _pull(read, at, n - n % 24)
+            for i in range(0, len(table), 24 * 1024):
+                yield
+                for where, info, _add in struct.iter_unpack("<QQq", table[i:i + 24 * 1024]):
+                    kind = info & 0xFFFFFFFF
+                    if where & 7 or kind not in (jump, glob, irel):
+                        continue
+                    if kind == irel:
+                        found[where] = NO_SYM
+                    elif info >> 32:
+                        found[where] = info >> 32
+                if len(found) >= SLOTS_MAX:
+                    break
         order = sorted(found)[:SLOTS_MAX]
-        self.slots, self.syms = array("Q", order), array("I", [found[w] for w in order])
+        yield
+        slots, syms = array("Q", order), array("I", [found[w] for w in order])
+        yield
+        self.top = max((s for s in syms if s != NO_SYM), default=0)
         groups: list[list[int]] = []   # [dirección, bytes, primer hueco, último + 1]
         for i, w in enumerate(order):
+            if not i & 1023:
+                yield
             if groups and w - (groups[-1][0] + groups[-1][1]) <= 64:
                 groups[-1][1], groups[-1][3] = w + 8 - groups[-1][0], i + 1
             else:
                 groups.append([w, 8, i, i + 1])
-        self.groups = tuple(map(tuple, groups))
-        self.init = array("Q", bytes(8 * len(order)))
-        for lo, n, first, last in self.groups:
+        init = array("Q", bytes(8 * len(order)))
+        for lo, n, first, last in groups:
             at = self.offset(lo)
             raw = read(at, n) if at is not None else b""
             for i in range(first, last):
+                if not i & 1023:
+                    yield
                 rel = order[i] - lo
                 if rel + 8 <= len(raw):
-                    self.init[i] = int.from_bytes(raw[rel:rel + 8], "little")
+                    init[i] = int.from_bytes(raw[rel:rel + 8], "little")
         # el último destino bueno de cada hueco: (número del objeto, desplazamiento). Otro proceso con los mismos
         # ficheros, en otras direcciones, se comprueba sin volver a buscar ningún nombre
         self.good_to, self.good_at = array("I", bytes(4 * len(order))), array("Q", bytes(8 * len(order)))
+        self.slots, self.syms, self.init, self.groups = slots, syms, init, tuple(map(tuple, groups))
 
     def exec_segments(self):
         return [s for s in self.loads if s[4] & PF_X and not s[4] & PF_W and s[2]]
@@ -193,90 +258,119 @@ def _exact(read, at: int, n: int) -> bytes:
     return raw
 
 
+def _pull(read, at: int, n: int):
+    """Una tabla entera, a trozos."""
+    out = bytearray()
+    while len(out) < n:
+        out += _exact(read, at + len(out), min(n - len(out), 1 << 20))
+        yield
+    return bytes(out)
+
+
 class Symbols:
-    """Las tablas de símbolos de un ELF mientras se examina un proceso; después se sueltan."""
+    """Las tablas de símbolos de un ELF mientras se examina un proceso; después se sueltan. Si no caben o están cortadas,
+    ValueError: con media tabla no se sabe a dónde podía ir cada función."""
 
     def __init__(self, elf: Elf, read):
         self.read, self.elf = read, elf
-        d = elf.dyn
-        self.sym, self.str = elf.offset(d.get(DT["SYMTAB"])), elf.offset(d.get(DT["STRTAB"]))
-        self.strs = read(self.str, min(d.get(DT["STRSZ"], 0), TABLE_MAX)) if self.str is not None else b""
+        self.syms = self.strs = b""
         self.buckets = self.chain = array("I")
         self.first, self.count, self.gnu = 0, 0, True
-        at = elf.offset(d.get(DT["GNU_HASH"]))
-        old = elf.offset(d.get(DT["HASH"]))
+        self._exports: frozenset | None = None
+
+    def load(self):
+        read, elf, d = self.read, self.elf, self.elf.dyn
+        sym, names = elf.offset(d.get(DT["SYMTAB"])), elf.offset(d.get(DT["STRTAB"]))
+        at, old = elf.offset(d.get(DT["GNU_HASH"])), elf.offset(d.get(DT["HASH"]))
         if at is not None:
             n, self.first, bloom, _s = struct.unpack("<IIII", _exact(read, at, 16))
-            if 16 * n > TABLE_MAX or 8 * bloom > TABLE_MAX:
-                raise ValueError("bad hash table")
-            self.buckets = array("I", _exact(read, at + 16 + 8 * bloom, 4 * n))
+            if n > BUCKETS_MAX or 8 * bloom > TABLE_MAX:
+                raise ValueError("table too big")
+            self.buckets = array("I", (yield from _pull(read, at + 16 + 8 * bloom, 4 * n)))
             top = max(self.buckets, default=0)
             self.count = self.first
             if top >= self.first and top:
-                self.chain, end = self._chain(at + 16 + 8 * bloom + 4 * n, top - self.first)
-                self.count = self.first + end
+                self.chain = yield from self._chain(at + 16 + 8 * bloom + 4 * n, top - self.first)
+                self.count = self.first + len(self.chain)
         elif old is not None:
             n, self.count = struct.unpack("<II", _exact(read, old, 8))
-            if 4 * (n + self.count) > TABLE_MAX:
-                raise ValueError("bad hash table")
-            self.buckets = array("I", _exact(read, old + 8, 4 * n))
-            self.chain, self.gnu = array("I", _exact(read, old + 8 + 4 * n, 4 * self.count)), False
-        if elf.syms:
-            self.count = max(self.count, 1 + max((s for s in elf.syms if s != NO_SYM), default=0))
-        self.count = min(self.count, TABLE_MAX // 24)
-        self.syms = read(self.sym, 24 * self.count) if self.sym is not None else b""
+            if n > BUCKETS_MAX or 24 * self.count > TABLE_MAX:
+                raise ValueError("table too big")
+            self.buckets = array("I", (yield from _pull(read, old + 8, 4 * n)))
+            self.chain, self.gnu = array("I", (yield from _pull(read, old + 8 + 4 * n, 4 * self.count))), False
+        if elf.top:
+            self.count = max(self.count, 1 + elf.top)
+        size = d.get(DT["STRSZ"], 0)
+        if 24 * self.count > TABLE_MAX or size > TABLE_MAX:
+            raise ValueError("table too big")
+        if names is not None:
+            self.strs = yield from _pull(read, names, size)
+        if sym is not None:
+            self.syms = yield from _pull(read, sym, 24 * self.count)
+        return self
 
-    def _chain(self, at: int, last: int) -> tuple[array, int]:
+    def size(self) -> int:
+        return 1024 + len(self.syms) + len(self.strs) + 4 * (len(self.buckets) + len(self.chain)) + \
+            64 * len(self._exports or ())
+
+    def _chain(self, at: int, last: int):
         out = array("I")
-        while 4 * len(out) < TABLE_MAX:
-            raw = self.read(at + 4 * len(out), 1 << 16)
+        while 24 * len(out) < TABLE_MAX:
+            raw = self.read(at + 4 * len(out), 1 << 14)
             raw = raw[:len(raw) & ~3]
             if not raw:
                 break
             out.frombytes(raw)
             for i in range(max(last, len(out) - len(raw) // 4), len(out)):
                 if out[i] & 1:
-                    return out[:i + 1], i + 1
+                    return out[:i + 1]
+            yield
         raise ValueError("bad hash table")
 
-    def name(self, at: int) -> bytes:
-        end = self.strs.find(b"\0", at)
-        return self.strs[at:end] if end >= 0 else b""
+    def _row(self, i: int) -> tuple | None:
+        return struct.unpack_from("<IBBHQQ", self.syms, i * 24) if 0 <= i < len(self.syms) // 24 else None
 
     def at(self, i: int) -> tuple | None:
         """(nombre, tipo, ¿definido?, valor) del símbolo i."""
-        if not 0 <= i < len(self.syms) // 24:
+        s = self._row(i)
+        if s is None:
             return None
-        name, info, _o, shndx, value, _size = struct.unpack_from("<IBBHQQ", self.syms, i * 24)
-        return self.name(name), info & 15, shndx != 0, value
+        end = self.strs.find(b"\0", s[0], s[0] + NAME_MAX)
+        return self.strs[s[0]:end] if end >= 0 else b"", s[1] & 15, s[3] != 0, s[4]
 
-    def find(self, name: bytes) -> list[tuple]:
-        """[(tipo, ¿definido?, valor)] de ese nombre, en todas sus versiones."""
-        out = []
+    def find(self, name: bytes):
+        """[(tipo, ¿definido?, valor)] de ese nombre, en todas sus versiones. Por pasos: una cadena puede ser larga."""
+        out: list[tuple] = []
         if not self.buckets or not name:
             return out
-        if self.gnu:
-            h = gnu_hash(name)
-            i = self.buckets[h % len(self.buckets)]
-            while i >= self.first and i and i - self.first < len(self.chain):
-                c = self.chain[i - self.first]
-                if (c ^ h) >> 1 == 0 and (s := self.at(i)) and s[0] == name:
-                    out.append(s[1:])
-                if c & 1:
-                    break
-                i += 1
-        else:
-            i, seen = self.buckets[_sysv_hash(name) % len(self.buckets)], 0
-            while i and i < len(self.chain) and seen <= len(self.chain):
-                if (s := self.at(i)) and s[0] == name:
-                    out.append(s[1:])
-                i, seen = self.chain[i], seen + 1
+        h = gnu_hash(name) if self.gnu else _sysv_hash(name)
+        i, whole, seen = self.buckets[h % len(self.buckets)], name + b"\0", 0
+        last = len(self.chain) + (self.first if self.gnu else 0)
+        while i and (i >= self.first or not self.gnu) and i < last and seen < len(self.chain):
+            seen += 1
+            if not seen & 1023:
+                yield
+            c = self.chain[i - self.first] if self.gnu else 0
+            if (not self.gnu or (c ^ h) >> 1 == 0) and (s := self._row(i)) and self.strs.startswith(whole, s[0]):
+                out.append((s[1] & 15, s[3] != 0, s[4]))
+            if c & 1:
+                break
+            i = i + 1 if self.gnu else self.chain[i]
         return [s for s in out if s[1] or s[2]]
 
-    def exported_at(self, value: int) -> bool:
-        """¿Empieza ahí una función exportada?"""
-        return any(shndx and v == value and info & 15 in (FUNC, IFUNC)
-                   for _n, info, _o, shndx, v, _s in struct.iter_unpack("<IBBHQQ", self.syms[:len(self.syms) // 24 * 24]))
+    def exports(self):
+        """Dónde empieza cada función exportada."""
+        if self._exports is None:
+            got: set[int] = set()
+            func = bytes(1 if t & 15 in (FUNC, IFUNC) else 0 for t in range(256))
+            for i in range(0, len(self.syms), 24 * 4096):
+                part = self.syms[i:i + 24 * 4096]
+                here = map(or_, part[6::24], part[7::24])
+                both = [a and b for a, b in zip(part[4::24].translate(func), here)]
+                got.update(compress(array("Q", part)[1::3], both))
+                yield
+            self._exports = frozenset(got)
+        return self._exports
 
 
 # ── un proceso ───────────────────────────────────────────────────────────────
@@ -306,9 +400,15 @@ class Obj:
 
 
 def mappings(pid: int) -> list[Map]:
-    out = []
+    return finish(_mappings(pid))
+
+
+def _mappings(pid: int):
+    out: list[Map] = []
     with open(f"{PROC}/{int(pid)}/maps", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
-        for line in f:
+        for n, line in enumerate(f, 1):
+            if not n & 255:
+                yield
             p = line.rstrip("\n").split(None, 5)
             if len(p) < 5:
                 continue
@@ -326,47 +426,99 @@ def _signature(st) -> tuple:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+def _missing(e: OSError) -> bool:
+    return e.errno in (errno.ENOENT, errno.ESRCH)
+
+
 class Proc:
-    """Lo que se lee de un proceso, con sus descriptores: se cierra al acabar."""
+    """Lo que se lee de un proceso, con sus descriptores: entre dos barridos y al acabar no queda ninguno abierto."""
 
     def __init__(self, pid: int):
         self.pid, self.dir = int(pid), f"{PROC}/{int(pid)}"
-        self.maps = mappings(pid)
-        self._starts = [m.lo for m in self.maps]
-        self._files: dict = {}
-        self._symbols: dict = {}
+        self.maps: list[Map] = []
+        self._starts: list[int] = []
+        self._files: OrderedDict = OrderedDict()
+        self._symbols: OrderedDict = OrderedDict()
         self._mem = self._pagemap = None
-        self.vdso = next(((m.lo, m.hi) for m in self.maps if m.path == "[vdso]"), (0, 0))
+        self._readable: dict = {}   # fichero cargado -> ¿se puede leer sin esperar a quien lo sirve?
+        self._targets: dict = {}
+        self.vdso = (0, 0)
         self.stale = False   # algo cambió mientras se miraba
         self.objs: list[Obj] = []
 
+    def read_maps(self):
+        self.maps = yield from _mappings(self.pid)
+        self._starts = [m.lo for m in self.maps]
+        self.vdso = next(((m.lo, m.hi) for m in self.maps if m.path == "[vdso]"), (0, 0))
+
+    def load(self):
+        """Lo cargado, por pasos."""
+        if not self.maps:
+            yield from self.read_maps()
+        self._open_mem()
+        self.objs = yield from self._objects()
+        self._obj = sorted(self.objs, key=lambda o: o.base + o.elf.lo)
+        self._obj_lo = [o.base + o.elf.lo for o in self._obj]
+
     def __enter__(self):
-        self._mem = os.open(f"{self.dir}/mem", os.O_RDONLY | os.O_CLOEXEC)
         try:
-            self.objs = self._objects()
+            finish(self.load())
         except BaseException:
-            self.__exit__()
+            self.rest()
             raise
-        by_lo = sorted(self.objs, key=lambda o: o.base + o.elf.lo)
-        self._obj_lo, self._obj = [o.base + o.elf.lo for o in by_lo], by_lo
         return self
 
     def __exit__(self, *_a):
-        for f in self._files.values():
-            f.close()
-        self._files.clear()
+        self.rest()
         self._symbols.clear()
+
+    def drop_tables(self) -> None:
+        self._symbols.clear()
+        self._targets = {}
+
+    def rest(self) -> None:
+        """Cierra lo abierto; si se sigue leyendo, se vuelve a abrir."""
+        while self._files:
+            self._files.popitem()[1].close()
         for fd in (self._mem, self._pagemap):
             if fd is not None and fd >= 0:
                 os.close(fd)
         self._mem = self._pagemap = None
 
     # lecturas
+    def _open_mem(self) -> int:
+        if self._mem is None:
+            self._mem = os.open(f"{self.dir}/mem", os.O_RDONLY | os.O_CLOEXEC)
+        return self._mem
+
     def mem(self, at: int, n: int) -> bytes:
-        try:
-            return os.pread(self._mem, n, at)
-        except OSError:   # un tramo que no se puede leer (más allá del final del fichero)
+        """b"" si no se puede leer: más allá del final del fichero, o de un sistema de ficheros al que no se pregunta."""
+        fd = self._open_mem()
+        if not self.readable(at, at + n):
             return b""
+        try:
+            return os.pread(fd, n, at)
+        except (OSError, OverflowError):
+            return b""
+
+    def readable(self, lo: int, hi: int) -> bool:
+        """La memoria de un fichero que sirve otro proceso (FUSE) no se lee: habría que esperarlo."""
+        for i in range(max(bisect_right(self._starts, lo) - 1, 0), len(self.maps)):
+            m = self.maps[i]
+            if m.lo >= hi:
+                break
+            if not m.key or m.hi <= lo:
+                continue
+            if m.key not in self._readable:
+                try:
+                    fusefence.proc_stat(self.link(m.rng))
+                    self._readable[m.key] = True
+                except OSError as e:
+                    self.stale = self.stale or _missing(e)
+                    self._readable[m.key] = False
+            if not self._readable[m.key]:
+                return False
+        return True
 
     def pagemap(self, at: int, pages: int) -> bytes | None:
         if self._pagemap is None:
@@ -378,31 +530,66 @@ class Proc:
             return None
         try:
             raw = os.pread(self._pagemap, pages * 8, at // _page() * 8)
-        except OSError:
+        except (OSError, OverflowError):
             return None
         return raw if len(raw) == pages * 8 else None
 
     def link(self, rng: str) -> str:
         return f"{self.dir}/map_files/{rng}"
 
-    def file(self, key, rng: str):
-        """read(desde, bytes) del fichero que está cargado ahí."""
+    def _fd(self, key, rng: str) -> int:
         f = self._files.get(key)
         if f is None:
             f = self._files[key] = fusefence.proc_open(self.link(rng))
-        fd = f.fileno()
+            while len(self._files) > FILES_OPEN:
+                self._files.popitem(last=False)[1].close()
+        return f.fileno()
 
+    def file(self, key, rng: str):
+        """read(desde, bytes) del fichero que está cargado ahí."""
         def read(at: int, n: int) -> bytes:
-            return os.pread(fd, n, at) if n > 0 else b""
+            try:
+                return os.pread(self._fd(key, rng), n, at) if n > 0 else b""
+            except OverflowError:
+                return b""
         return read
 
+    def is_still(self, rng: str, sig: tuple) -> None:
+        """OSError si ahí ya no está ese fichero, tal cual: lo leído en varios barridos no sería de uno solo."""
+        if _signature(fusefence.proc_stat(self.link(rng))) != sig:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), rng)
+
     def symbols(self, o: Obj) -> Symbols | None:
-        if o.elf.serial not in self._symbols:
-            try:
-                self._symbols[o.elf.serial] = Symbols(o.elf, self.file(o.key, o.rng))
-            except (OSError, ValueError, struct.error):
-                self._symbols[o.elf.serial] = None
-        return self._symbols[o.elf.serial]
+        return finish(self.tables(o))
+
+    def tables(self, o: Obj):
+        """Las tablas de símbolos de ese objeto; None si no se pueden leer enteras."""
+        serial = o.elf.serial
+        if serial in self._symbols:
+            self._symbols.move_to_end(serial)
+            return self._symbols[serial]
+        try:
+            got = yield from Symbols(o.elf, self.file(o.key, o.rng)).load()
+            self.is_still(o.rng, _signature(o.st))
+        except (OSError, ValueError, struct.error) as e:
+            self.stale = self.stale or isinstance(e, OSError) and _missing(e)
+            got = None
+        self._symbols[serial] = got
+        while len(self._symbols) > 1 and sum(s.size() for s in self._symbols.values() if s) > SYMBOL_BYTES:
+            self._symbols.popitem(last=False)
+        return got
+
+    def targets(self, o: Obj):
+        """A dónde llevan los huecos de ese objeto."""
+        if (o.elf.serial, o.base) not in self._targets:
+            got: set[int] = set()
+            for lo, n, _f, _l in o.elf.groups:
+                raw = self.mem(o.base + lo, n)
+                if len(raw) == n:
+                    got.update(array("Q", raw))
+                yield
+            self._targets = {(o.elf.serial, o.base): got}
+        return self._targets[o.elf.serial, o.base]
 
     # qué hay en una dirección
     def map_at(self, addr: int) -> Map | None:
@@ -418,54 +605,66 @@ class Proc:
                         for va, _off, _f, msz, _fl in o.elf.loads) else None
 
     def _elf(self, m: Map):
-        """(Elf, stat) de lo cargado en ese rango; (None, None) si no es un ELF."""
+        """(Elf, stat) de lo cargado en ese rango; (None, stat) si no es un ELF."""
         st = fusefence.proc_stat(self.link(m.rng))
         sig = _signature(st)
         if sig in _elfs:
             _elfs.move_to_end(sig)
             return _elfs[sig], st
+        read = self.file(m.key, m.rng)
         try:
-            elf = Elf(self.file(m.key, m.rng))
-        except (ValueError, struct.error, OverflowError):
+            elf = Elf(read)
+            yield from elf.fill(read)
+        except (ValueError, struct.error):
             elf = None
+        self.is_still(m.rng, sig)
         if not statsig.racy(statsig.sig(st)):
-            _elfs[sig] = elf
-            while len(_elfs) > ELF_MAX:
-                _elfs.popitem(last=False)
+            _keep(sig, elf)
         return elf, st
 
-    def _objects(self) -> list[Obj]:
+    def _objects(self):
         """Los ELF cargados, uno por cada vez que lo están. Un fichero que solo se ha mapeado para leerlo no cuenta: lo
         cargado tiene un tramo ejecutable, o al menos dos de sus segmentos en su sitio."""
         count: dict = {}
         for m in self.maps:
             if m.key:
                 count[m.key] = count.get(m.key, 0) + (2 if "x" in m.perms else 1)
-        page, out, by_key, failed = _page(), [], {}, set()
-        for m in self.maps:
-            if not m.key or count[m.key] < 2 or m.key in failed or not m.path.startswith("/"):
+        page, out, known, at = _page(), [], {}, {}
+        for n, m in enumerate(self.maps):
+            if not n & 63:
+                yield
+            if not m.key or count[m.key] < 2 or not m.path.startswith("/"):
                 continue
-            here = next((o for o in by_key.get(m.key, ()) if self._place(o, m, page)), None)
-            if here is None:
+            if m.key not in known:
                 try:
-                    elf, st = self._elf(m)
-                except OSError:
-                    self.stale = True   # desapareció mientras se miraba, o no se deja leer
-                    continue
-                if elf is None:
-                    failed.add(m.key)
-                    continue
+                    known[m.key] = yield from self._elf(m)
+                    self._readable[m.key] = True
+                except OSError as e:
+                    if _missing(e):
+                        self.stale = True   # desapareció mientras se miraba: con otro de sus tramos, o en otro momento
+                        continue
+                    known[m.key] = None, None   # un dispositivo, o un sistema de ficheros al que no se pregunta
+            elf, st = known[m.key]
+            if elf is None:
+                continue
+            here = next((o for i, b in self._fits(elf, m, page) if (o := at.get((m.key, b))) and not o.has.add(i)), None)
+            if here is None:
                 base = self._base(elf, m, page)
-                if base is None:
+                i = next((i for i, b in self._fits(elf, m, page) if b == base), None)
+                if base is None or i is None:
                     continue
-                here = Obj(m, base, elf, st)
-                if not self._place(here, m, page):
-                    continue
-                by_key.setdefault(m.key, []).append(here)
+                here = at[m.key, base] = Obj(m, base, elf, st)
+                here.has.add(i)
                 out.append(here)
             if "x" in m.perms:
                 here.has.add("x")
         return [o for o in out if len(o.has) >= 2]
+
+    @staticmethod
+    def _fits(elf: Elf, m: Map, page: int) -> list[tuple[int, int]]:
+        """(segmento, base) por cada segmento que puede ser ese tramo."""
+        return [(i, m.lo - (va + m.off - off)) for i, (va, off, fsz, _msz, _fl) in enumerate(elf.loads)
+                if off // page * page <= m.off < off + max(fsz, 1)]
 
     @staticmethod
     def _base(elf: Elf, m: Map, page: int) -> int | None:
@@ -481,27 +680,22 @@ class Proc:
                     guess = base if guess is None else guess
         return guess
 
-    @staticmethod
-    def _place(o: Obj, m: Map, page: int) -> bool:
-        for i, (va, off, fsz, _msz, _fl) in enumerate(o.elf.loads):
-            if off // page * page <= m.off < off + max(fsz, 1) and m.lo == o.base + va + m.off - off:
-                o.has.add(i)
-                return True
-        return False
-
 
 # ── las tablas de saltos ─────────────────────────────────────────────────────
-def _check_slots(p: Proc, main: Obj | None, out: list) -> None:
+def _check_slots(p: Proc, main: Obj | None, out: list):
     where = {o.elf.serial: o.base for o in p.objs}
     dup = len(where) != len(p.objs)   # el mismo fichero cargado dos veces (dlmopen): sin el atajo
     for o in p.objs:
         e = o.elf
+        yield
         for lo, n, first, last in e.groups:
             raw = p.mem(o.base + lo, n)
             if len(raw) != n:
                 continue
             vals = array("Q", raw)
             for i in range(first, last):
+                if not i & 63:
+                    yield
                 v = vals[(e.slots[i] - lo) >> 3]
                 if not v:
                     continue
@@ -513,21 +707,23 @@ def _check_slots(p: Proc, main: Obj | None, out: list) -> None:
                 if e.init[i] and v in (e.init[i], o.base + e.init[i]):
                     continue   # aún sin resolver
                 t = p.obj_at(v)
-                bad = _slot(p, o, i, v, t, main)
+                bad = yield from _slot(p, o, i, v, t, main)
                 if bad is None:
                     if t is not None:
                         e.good_to[i], e.good_at[i] = t.elf.serial, v - t.base
                     elif p.vdso[0] <= v < p.vdso[1]:
                         e.good_to[i], e.good_at[i] = VDSO, v - p.vdso[0]
-                elif bad and len(out) < CHANGES_MAX:
+                elif bad:
                     out.append(bad)
+                    if len(out) >= CHANGES_MAX:   # con estas basta: el resto no cambia lo que se dice
+                        return
 
 
 def _in_text(o: Obj, v: int) -> bool:
     return any(o.base + va <= v < o.base + va + msz for va, _off, _f, msz, fl in o.elf.loads if fl & PF_X)
 
 
-def _slot(p: Proc, o: Obj, i: int, v: int, t: Obj | None, main: Obj | None) -> dict | None:
+def _slot(p: Proc, o: Obj, i: int, v: int, t: Obj | None, main: Obj | None):
     """None si ese hueco lleva a donde el enlazador lo pudo llevar; {} si no es una función (no se juzga); si no, la
     diferencia."""
     vdso = p.vdso[0] <= v < p.vdso[1]
@@ -535,11 +731,11 @@ def _slot(p: Proc, o: Obj, i: int, v: int, t: Obj | None, main: Obj | None) -> d
     if idx == NO_SYM:   # IRELATIVE: lo eligió el propio objeto
         if vdso or t is o and _in_text(o, v):
             return None
-        s = p.symbols(t) if t else None
-        if s and s.exported_at(v - t.base):
-            return None
+        s = (yield from p.tables(t)) if t else None
+        if t and (s is None or v - t.base in (yield from s.exports())):
+            return {} if s is None else None
         return _change("slot", p, o, o.elf.slots[i], v, t, "")
-    mine = p.symbols(o)
+    mine = yield from p.tables(o)
     sym = mine.at(idx) if mine else None
     if sym is None or not sym[0]:
         return {}
@@ -548,10 +744,10 @@ def _slot(p: Proc, o: Obj, i: int, v: int, t: Obj | None, main: Obj | None) -> d
         return {}
     name, kind, defined, value = sym
     if t is not None:
-        s = p.symbols(t)
+        s = yield from p.tables(t)
         if s is None:
             return {}
-        for k, there, val in s.find(name):
+        for k, there, val in (yield from s.find(name)):
             if there and k == IFUNC and _in_text(t, v):
                 return None
             if t.base + val == v and (there or t is main):
@@ -560,8 +756,10 @@ def _slot(p: Proc, o: Obj, i: int, v: int, t: Obj | None, main: Obj | None) -> d
             return None
     if vdso or kind == NOTYPE:
         for other in p.objs:
-            s = p.symbols(other)
-            for k, there, _val in s.find(name) if s else ():
+            s = yield from p.tables(other)
+            if s is None:
+                return {}
+            for k, there, _val in (yield from s.find(name)):
                 if there and vdso and k == IFUNC:
                     return None
                 if there and k not in (NOTYPE, FUNC, IFUNC):
@@ -577,61 +775,79 @@ def _change(what: str, p: Proc, o: Obj, at: int, v: int | None, t: Obj | None, s
 
 
 # ── el código ────────────────────────────────────────────────────────────────
-def _own_pages(p: Proc, o: Obj, seg: tuple, page: int) -> list[int]:
-    """Las páginas de ese segmento que no son la caché de su fichero."""
+def _own_pages(p: Proc, o: Obj, seg: tuple, page: int):
+    """Las páginas de ese segmento que no son la caché de su fichero: (desde, hasta), en trozos; None entre medias."""
     va, off, fsz, _msz, _fl = seg
     lo, hi = (o.base + va) // page * page, o.base + va + fsz
-    pages: list[int] = []
-    i = max(bisect_right(p._starts, lo) - 1, 0)
-    for m in p.maps[i:]:
+    for i in range(max(bisect_right(p._starts, lo) - 1, 0), len(p.maps)):
+        m = p.maps[i]
         if m.lo >= hi:
             break
         a, b = max(m.lo, lo), min(m.hi, (hi + page - 1) // page * page)
         if a >= b or m.perms.startswith("---"):
             continue
-        raw = None
-        if m.key == o.key and m.lo - m.off == o.base + va - off:
-            raw = p.pagemap(a, (b - a) // page)
-        if raw is None:   # otra cosa en ese sitio, o sin pagemap: se compara entero
-            pages.extend(range(a, b, page))
-            continue
-        own = raw[7::8].translate(_OWN_PAGE)
-        at = own.find(1)
-        while at >= 0:
-            pages.append(a + at * page)
-            at = own.find(1, at + 1)
-    return pages
+        same = m.key == o.key and m.lo - m.off == o.base + va - off
+        while a < b:
+            end = min(b, a + 4096 * page)
+            raw = p.pagemap(a, (end - a) // page) if same else None
+            # otra cosa en ese sitio, o sin pagemap: se compara entero
+            own = raw[7::8].translate(_OWN_PAGE) if raw is not None else b"\1" * ((end - a) // page)
+            yield None
+            at = own.find(1)
+            while at >= 0:
+                n = own.find(0, at, at + RUN_PAGES)
+                n = min(at + RUN_PAGES, len(own)) if n < 0 else n
+                yield a + at * page, a + n * page
+                at = own.find(1, n)
+            a = end
 
 
-def _check_text(p: Proc, out: list, turn: int = 0) -> None:
+def _check_text(p: Proc, out: list):
     page = _page()
     for o in p.objs:
         if o.elf.textrel:
             continue
         for seg in o.elf.exec_segments():
-            pages = _own_pages(p, o, seg, page)
-            if not pages:
-                continue
-            if len(pages) > PAGES_MAX:   # un programa enorme copiado a páginas grandes: por turnos
-                start = turn * PAGES_MAX % len(pages)
-                pages = (pages[start:] + pages[:start])[:PAGES_MAX]
             va, off, fsz = seg[:3]
             lo, hi = o.base + va, o.base + va + fsz
             read = p.file(o.key, o.rng)
-            for a in pages:
-                b, a = min(a + page, hi), max(a, lo)
-                live, disk = p.mem(a, b - a), read(a - lo + off, b - a)
-                if live == disk or len(live) != len(disk):
+            for run in _own_pages(p, o, seg, page):
+                yield
+                if run is None:
                     continue
-                bad = _explain(p, o, a, a - lo + off, live, disk)
+                a, b = max(run[0], lo), min(run[1], hi)
+                disk = read(a - lo + off, b - a)
+                if not disk:   # más allá del final del fichero
+                    break
+                if p.mem(a, b - a) == disk:
+                    continue
+                bad = yield from _check_pages(p, o, a, b, a - lo + off, page)
                 if bad:
-                    if len(out) < CHANGES_MAX:
-                        out.append(bad)
+                    out.append(bad)
+                    if len(out) >= CHANGES_MAX:
+                        return
                     if bad["what"] == "code":
                         break
 
 
-def _explain(p: Proc, o: Obj, addr: int, off: int, live: bytes, disk: bytes) -> dict | None:
+def _check_pages(p: Proc, o: Obj, a: int, b: int, off: int, page: int):
+    """La primera página de ese trozo que no es la de su fichero."""
+    read = p.file(o.key, o.rng)
+    while a < b:
+        end = min(b, a // page * page + page)
+        live, disk = p.mem(a, end - a), read(off, end - a)
+        yield
+        if not live and disk and not p.readable(a, end) and not p.stale:
+            return _change("code", p, o, a - o.base, None, None, "")   # hay otro fichero encima, y no se puede leer
+        if live != disk and len(live) == len(disk):
+            bad = yield from _explain(p, o, a, off, live, disk)
+            if bad:
+                return bad
+        a, off = end, off + end - a
+    return None
+
+
+def _explain(p: Proc, o: Obj, addr: int, off: int, live: bytes, disk: bytes):
     """¿Por qué esa página no es la del fichero? None si todo son sondas y saltos que se conocen."""
     from arx.modules import smbprobe
     arm = o.elf.machine == AARCH64
@@ -669,7 +885,7 @@ def _explain(p: Proc, o: Obj, addr: int, off: int, live: bytes, disk: bytes) -> 
                     i += 5
                     continue
             to = _jump_x86(live, i, addr)
-            if to is not None and _direct_plt(p, o, addr + i - o.base, to):
+            if to is not None and (yield from _direct_plt(p, o, addr + i - o.base, to)):
                 i += 16 - (addr + i - o.base) % 16
                 continue
         else:
@@ -700,31 +916,32 @@ def _jump_arm(live: bytes, i: int, addr: int) -> int | None:
     return None
 
 
-def _direct_plt(p: Proc, o: Obj, at: int, to: int) -> bool:
+def _direct_plt(p: Proc, o: Obj, at: int, to: int):
     """glibc puede cambiar cada entrada de la PLT por un salto directo (glibc.cpu.plt_rewrite): vale en su PLT, que el
     objeto declara, si lleva a donde lleva alguno de sus huecos."""
     plt, size = o.elf.dyn.get(0x70000000), o.elf.dyn.get(0x70000001, 0)
-    if plt is None or not plt <= at < plt + size:
-        return False
-    for lo, n, _f, _l in o.elf.groups:
-        raw = p.mem(o.base + lo, n)
-        if len(raw) == n and to in array("Q", raw):
-            return True
-    return False
+    return plt is not None and plt <= at < plt + size and to in (yield from p.targets(o))
 
 
-def examine(pid: int, turn: int = 0, visit=None) -> tuple[list[dict], bool]:
+def _examine(p: Proc):
+    """Las diferencias del código y de las tablas de saltos de un proceso ya cargado."""
+    slots: list[dict] = []
+    text: list[dict] = []
+    if platform.machine() in MACHINES:
+        want = MACHINES[platform.machine()]
+        p.objs = [o for o in p.objs if o.elf.machine == want]
+    exe = _exe(p.pid)
+    main = next((o for o in p.objs if o.path == exe or o.elf.etype == ET_EXEC), p.objs[0] if p.objs else None)
+    yield from _check_slots(p, main, slots)
+    yield from _check_text(p, text)
+    return slots + text
+
+
+def examine(pid: int, visit=None) -> tuple[list[dict], bool]:
     """(diferencias, ¿se vio entero?) del código y de las tablas de saltos de un proceso. OSError si ya no está. `visit`
     recibe los objetos cargados."""
-    out: list[dict] = []
     with Proc(pid) as p:
-        if platform.machine() in MACHINES:
-            want = MACHINES[platform.machine()]
-            p.objs = [o for o in p.objs if o.elf.machine == want]
-        exe = _exe(pid)
-        main = next((o for o in p.objs if o.path == exe or o.elf.etype == ET_EXEC), p.objs[0] if p.objs else None)
-        _check_slots(p, main, out)
-        _check_text(p, out, turn)
+        out = finish(_examine(p))
         if visit is not None:
             visit(p)
         return out, not p.stale
@@ -748,7 +965,7 @@ def _during_packages(at: float) -> bool:
                for ws in pkgtx.windows().values() for w in ws)
 
 
-def _gone(p: Proc, o: Obj, started: float) -> str:
+def _gone(p: Proc, o: Obj, started: float):
     """El fichero que hay cargado ya no es el de su ruta. "ok" si se fue al actualizar su paquete con el proceso ya en
     marcha; "wait" si el gestor no contesta o está a medias; "unsure" si hubo una transacción en ese momento y no se
     sabe de qué paquete era; "unknown" si nada lo explica."""
@@ -762,7 +979,7 @@ def _gone(p: Proc, o: Obj, started: float) -> str:
             return "wait"
         if got == exeid.UPDATED:
             return "ok"
-        same = _as_installed(p, o)
+        same = yield from _as_installed(p, o)
         if same:
             return same
     elif o.st.st_uid == 0 and not o.st.st_mode & 0o022 and ".so" in o.name:
@@ -789,7 +1006,7 @@ def _owner(path: str) -> tuple[str, str] | None:
                 None)
 
 
-def _as_installed(p: Proc, o: Obj) -> str | None:
+def _as_installed(p: Proc, o: Obj):
     """Si lo cargado tiene, byte a byte, lo que hoy hay en su ruta: "ok" o "modified", según sea o no lo de su paquete.
     None si es otra cosa. Volver a instalar la misma versión cambia el fichero por otro igual, y en el registro del
     gestor eso no es un cambio de versión."""
@@ -797,23 +1014,24 @@ def _as_installed(p: Proc, o: Obj) -> str | None:
     owner = _owner(o.path)
     if owner is None:
         return None
+    size, loaded = o.st.st_size, p.file(o.key, o.rng)
     try:
         with fusefence.proc_open(o.path) as f:
-            if os.fstat(f.fileno()).st_size != o.st.st_size:
+            if os.fstat(f.fileno()).st_size != size or size > WHOLE_FILE:
                 return None
-            if _state["hashed"] + 2 * o.st.st_size > HASH_PER_SWEEP and _state["hashed"]:
-                return "wait"
-            _state["hashed"] += 2 * o.st.st_size
-            today = _sha(lambda at, n: os.pread(f.fileno(), n, at), o.st.st_size)
+            yield from _room(2 * size)
+            for at in range(0, size, 1 << 20):
+                part = os.pread(f.fileno(), 1 << 20, at)
+                if not part or part != loaded(at, 1 << 20):
+                    return None
+                yield
     except OSError:
-        return None
-    if today != _sha(p.file(o.key, o.rng), o.st.st_size):
         return None
     # es el mismo contenido: se juzga igual que si el proceso tuviera cargado el de hoy
     return "modified" if provenance.intact(owner[0], owner[1]) is False else "ok"
 
 
-def _library(p: Proc, o: Obj, started: float, auth: bool) -> str:
+def _library(p: Proc, o: Obj, started: float, auth: bool):
     """"ok", "wait", "unsure", "unknown" (de ningún paquete) o "modified" (no es la que instaló su paquete)."""
     from arx.modules import provenance
     try:
@@ -822,52 +1040,57 @@ def _library(p: Proc, o: Obj, started: float, auth: bool) -> str:
     except OSError:
         same = False
     if o.deleted or not same:
-        return _gone(p, o, started) if auth else "ok"
+        return (yield from _gone(p, o, started)) if auth else "ok"
     owner = _owner(o.path)
     if owner is None:
         return "unknown" if auth else "ok"
-    if _state["hashed"] + o.st.st_size > HASH_PER_SWEEP and _state["hashed"]:
-        return "wait"
-    _state["hashed"] += o.st.st_size
+    yield from _room(o.st.st_size)
     if provenance.intact(*owner) is not False:
         return "ok"
     return "modified"
 
 
-def _libraries(p: Proc, exe: str | None, started: float | None, auth: bool, out: list) -> bool:
+def _libraries(p: Proc, exe: str | None, started: float | None, auth: bool, out: list):
     """Añade a `out` las que no cuadran. False si queda alguna por mirar."""
-    from arx.modules import containers, pkgdb, provenance, response
-    todo = []
+    from arx.modules import containers, pkgdb, provenance
+    todo, files = [], set()
     for o in p.objs:
-        if o.path == exe:
+        if o.path == exe or (o.st.st_dev, o.st.st_ino) in files:
             continue
+        files.add((o.st.st_dev, o.st.st_ino))
         sig = (_signature(o.st), o.path, auth)
         if _verdicts.get(sig) == "ok":
             _verdicts.move_to_end(sig)
-        elif all(o.st.st_ino != q.st.st_ino or o.st.st_dev != q.st.st_dev for q, _s in todo):
+        else:
             todo.append((o, sig))
     if not todo or started is None or not provenance.available() or containers.of_pid(p.pid) or _other_root(p.pid):
         return True
-    if response._package_manager_running():
+    if _packages_moving():
         return False
     done = True
     try:
-        pkgdb.owners([o.path for o, _s in todo if not o.deleted])   # una sola pregunta para todas
+        paths = [o.path for o, _s in todo if not o.deleted]
+        for i in range(0, len(paths), 256):   # una pregunta para muchas
+            yield
+            pkgdb.owners(paths[i:i + 256])
         for o, sig in todo:
-            got = _library(p, o, started, auth)
-            if got == "wait":
-                done = False
-            elif got == "ok":
+            yield
+            got = yield from _library(p, o, started, auth)
+            if got == "ok":
                 if not statsig.racy(statsig.sig(o.st)):
-                    _verdicts[sig] = got
-                    while len(_verdicts) > VERDICT_MAX:
-                        _verdicts.popitem(last=False)
+                    _remember(_verdicts, sig, got, VERDICT_MAX)
+            elif got == "wait" or _packages_moving():   # si el gestor empezó entre medias, lo visto es de antes y de después
+                done = False
             else:
-                out.append({"what": got, "object": o.path, "deleted": o.deleted,
-                            "sha256": _sha(p.file(o.key, o.rng), o.st.st_size)})
+                out.append({"what": got, "object": o.path, "deleted": o.deleted, "sha256": (yield from _summary(p, o))})
     except provenance.NoAnswer:
         return False
     return done
+
+
+def _packages_moving() -> bool:
+    from arx.modules import pkgtx, response
+    return bool(response._package_manager_running() or pkgtx.open_now())
 
 
 def _other_root(pid: int) -> bool:
@@ -879,10 +1102,28 @@ def _other_root(pid: int) -> bool:
     return (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino)
 
 
-def _sha(read, size: int) -> str:
-    h = hashlib.sha256()
-    for at in range(0, min(size, 1 << 28), 1 << 20):
+def _room(size: int):
+    """Espera al barrido en que quepa leer eso; lo que no cabe en ninguno va solo en uno."""
+    while _state["hashed"] and _state["hashed"] + size > HASH_PER_SWEEP:
+        yield HOLD
+    _state["hashed"] += size
+
+
+def _summary(p: Proc, o: Obj):
+    """El sha256 de lo cargado; una vez por fichero."""
+    sig = _signature(o.st)
+    if sig in _shas:
+        _shas.move_to_end(sig)
+        return _shas[sig]
+    size, read, h = o.st.st_size, p.file(o.key, o.rng), hashlib.sha256()
+    yield from _room(min(size, WHOLE_FILE))
+    for at in range(0, min(size, WHOLE_FILE), 1 << 20):
         h.update(read(at, 1 << 20))
+        yield
+    if size > WHOLE_FILE:
+        h.update(repr(sig).encode())
+    if not statsig.racy(statsig.sig(o.st)):
+        _remember(_shas, sig, h.hexdigest(), SHAS_MAX)
     return h.hexdigest()
 
 
@@ -992,18 +1233,29 @@ def _listeners() -> set[int]:
     return {pid for i in inodes for pid, _exe_path in owners.get(i, ())}
 
 
-def _loaded(pid: int) -> int:
-    return hash(tuple((m.lo, m.key) for m in mappings(pid) if "x" in m.perms))
+def _loaded(maps: list[Map]) -> int:
+    return hash(tuple((m.lo, m.key) for m in maps if m.key and "x" in m.perms))
+
+
+def _record(born, size, exe: str, now: float) -> dict:
+    return {"born": born, "size": size, "exe": exe, "auth": is_auth(exe), "loaded": None, "next": now, "job": None,
+            "runs": 0, "late": False, "fails": 0, "moved": 0, "confirms": 0, "pending": set(), "code": {}, "libs": {},
+            "extra": [], "found": []}
+
+
+def _close(rec: dict) -> None:
+    if rec["job"] is not None:
+        rec["job"].close()
+    rec.update(job=None, runs=0, late=False)
 
 
 def _queue(now: float) -> list[int]:
-    """Los pids por mirar en este barrido: lo nuevo, lo que ha cargado algo y lo que toca repasar, en ese orden y con los
-    que autentican delante."""
+    """Los pids por mirar en este barrido: los que autentican delante; después lo que está a medias y lo que lleva más
+    esperando. Lo que ha tardado mucho va al final, por turnos."""
     listeners, me, seen, todo = _listeners(), os.getpid(), set(), []
     for pid in proctable.pids():
         exe = _exe(pid)
-        auth = is_auth(exe)
-        if pid == me or not exe or not (auth or pid in listeners):
+        if pid == me or not exe or not (is_auth(exe) or pid in listeners):
             continue
         f = proctable.stat_fields(pid)
         if not f or len(f) < 21:
@@ -1012,19 +1264,15 @@ def _queue(now: float) -> list[int]:
         born, size = f[19], f[20]
         rec = _procs.get(pid)
         if rec is None or rec["born"] != born or rec["exe"] != exe:
-            rec = _procs[pid] = {"born": born, "size": size, "exe": exe, "auth": auth, "loaded": None, "next": 0.0,
-                                 "turn": 0, "found": []}
-        elif rec["size"] != size and rec["loaded"] is not None:
-            rec["size"] = size
-            try:
-                if _loaded(pid) != rec["loaded"]:
-                    rec["loaded"], rec["next"] = None, 0.0
-            except OSError:
-                continue
-        if rec["loaded"] is None or now >= rec["next"]:
-            todo.append((rec["loaded"] is not None, not auth, rec["next"], pid))
+            if rec is not None:
+                _close(rec)
+            rec = _procs[pid] = _record(born, size, exe, now)
+        grown = rec["size"] != size and rec["loaded"] is not None
+        if rec["job"] is not None or now >= rec["next"] or grown:
+            due = min(rec["next"], now)
+            todo.append((not rec["auth"] or rec["late"], rec["job"] is None or rec["late"], due, pid))
     for pid in [q for q in _procs if q not in seen]:
-        del _procs[pid]
+        _close(_procs.pop(pid))
     return [t[-1] for t in sorted(todo)]
 
 
@@ -1033,29 +1281,116 @@ def _same(pid: int, born) -> bool:
     return bool(f) and len(f) > 19 and f[19] == born
 
 
-def check(pid: int, exe: str, auth: bool, born=None, turn: int = 0) -> tuple[list[dict], bool]:
-    """(hallazgos de un proceso, ¿se vio todo?)."""
-    from arx.modules import procid
-    started = procid.started_at(pid)
-    libs: list[dict] = []
-    extra: list[dict] = []
-    whole = [True]
+class Look:
+    """Un proceso a medio mirar."""
 
-    def visit(p: Proc) -> None:
-        whole[0] = _libraries(p, exe, started, auth, libs)
-        for fn in per_process if auth else ():
-            extra.extend(fn(pid, exe, p.objs) or [])
-    diffs, seen = examine(pid, turn, visit)
-    if diffs:   # cargar o soltar algo mientras se mira también deja diferencias: solo cuenta lo que sigue
-        time.sleep(CONFIRM_S)
-        still = {_diff_id(d) for d in examine(pid, turn)[0]}
-        diffs = [d for d in diffs if _diff_id(d) in still]
-    if (diffs or libs) and born is not None and not _same(pid, born):
-        return [], True
-    out = [_library_finding(pid, exe, d) for d in libs]
-    if diffs:
-        out.insert(0, _code_finding(pid, exe, auth, diffs, started))
-    return out + extra, seen and whole[0]
+    def __init__(self, pid: int, exe: str, auth: bool, unless: int | None = None):
+        self.pid, self.exe, self.auth, self.unless = pid, exe, auth, unless
+        self.proc = Proc(pid)
+        self.loaded: int | None = None
+        self.diffs: list[dict] = []
+        self.libs: list[dict] = []
+        self.extra: list[dict] = []
+        self.started: float | None = None
+        self.whole = self.moved = False
+        self.steps = self._steps()
+
+    def _steps(self):
+        """True si se miró; False si lo cargado es lo de la otra vez (`unless`)."""
+        from arx.modules import procid
+        p = self.proc
+        yield from p.read_maps()
+        self.loaded = _loaded(p.maps)
+        if self.loaded == self.unless:
+            return False
+        self.started = procid.started_at(self.pid)
+        yield from p.load()
+        self.diffs = yield from _examine(p)
+        yield
+        self.whole = yield from _libraries(p, self.exe, self.started, self.auth, self.libs)
+        for fn in per_process if self.auth else ():
+            yield
+            self.extra += fn(self.pid, self.exe, p.objs) or []
+        if self.diffs:   # con otra cosa cargada desde que se empezó, no se sabe a dónde llevaba cada función
+            self.moved = _loaded((yield from _mappings(self.pid))) != self.loaded
+        self.whole = self.whole and not p.stale
+        return True
+
+    def advance(self, end: float) -> bool | None:
+        """Lo que da de sí hasta `end`: None si queda; si acabó, lo de _steps."""
+        try:
+            while next(self.steps) is not HOLD and time.thread_time() < end:
+                pass
+        except StopIteration as done:
+            return done.value
+        return None
+
+    def close(self) -> None:
+        self.steps.close()
+        self.proc.rest()
+        self.proc.drop_tables()
+
+
+def check(pid: int, exe: str, auth: bool) -> tuple[list[dict], bool]:
+    """(hallazgos de un proceso, ¿se vio todo?), de una vez."""
+    look = Look(pid, exe, auth)
+    try:
+        finish(look.steps)
+    finally:
+        look.close()
+    return _findings(pid, exe, auth, look.diffs, look.libs, look.started) + look.extra, look.whole
+
+
+def _findings(pid: int, exe: str, auth: bool, diffs: list[dict], libs: list[dict], started: float | None) -> list[dict]:
+    return ([_code_finding(pid, exe, auth, diffs, started)] if diffs else []) + \
+        [_library_finding(pid, exe, d) for d in libs]
+
+
+def _settle(pid: int, rec: dict, look: Look, now: float) -> None:
+    """Anota lo que se vio de un proceso, y cuándo se vuelve."""
+    whole = look.whole
+    diffs = {_diff_id(d): d for d in look.diffs}
+    rec["moved"] = rec["moved"] + 1 if look.moved else 0
+    if 0 < rec["moved"] <= CONFIRMS_MAX:   # si no para de cambiar, vale lo que se ve
+        diffs, whole = {}, False
+    # cargar o soltar algo mientras se mira también deja diferencias: solo cuenta lo que sigue en la vuelta siguiente
+    fresh = diffs.keys() - rec["pending"] - rec["code"].keys()
+    code = {k: d for k, d in diffs.items() if k not in fresh}
+    libs = {(d["what"], d["object"], d["sha256"]): d for d in look.libs}
+    if not whole:   # lo que no se llegó a ver no ha dejado de estar
+        code, libs = {**rec["code"], **code}, {**rec["libs"], **libs}
+    rec.update(code=code, libs=libs, extra=look.extra, pending=fresh, loaded=look.loaded, fails=0,
+               confirms=rec["confirms"] + 1 if fresh else 0)
+    rec["found"] = _findings(pid, rec["exe"], rec["auth"], list(code.values())[:CHANGES_MAX], list(libs.values()),
+                             look.started) + look.extra
+    wait = REVIEW_S if whole else RETRY_S
+    rec["next"] = now + (min(CONFIRM_S, wait) if 0 < rec["confirms"] <= CONFIRMS_MAX else wait)
+
+
+def _turn(pid: int, rec: dict, size, now: float, end: float) -> None:
+    """Un rato de un proceso."""
+    if rec["job"] is None:
+        rec["size"] = size
+        rec["job"] = Look(pid, rec["exe"], rec["auth"], rec["loaded"] if now < rec["next"] else None)
+    look = rec["job"]
+    try:
+        done = look.advance(end)
+        if done is None:
+            look.proc.rest()
+            rec["runs"] += 1
+            if rec["runs"] >= TURNS_MAX:
+                rec.update(late=True, runs=0, next=now)
+                look.proc.drop_tables()
+            return
+        if not _same(pid, rec["born"]):   # el número es ya de otro
+            rec.update(loaded=None, next=now)
+        elif done:
+            _settle(pid, rec, look, now)
+    except Exception as e:  # noqa: BLE001 - un proceso que no se deja mirar no deja a los demás sin mirar
+        vitals.swallowed("memint.sweep", e)
+        rec["fails"] += 1
+        rec["next"] = now + min(RETRY_S * 2 ** min(rec["fails"] - 1, 8), REVIEW_S)
+    _close(rec)
 
 
 def sweep(sets: dict | None = None, now: float | None = None) -> list[dict]:
@@ -1064,18 +1399,19 @@ def sweep(sets: dict | None = None, now: float | None = None) -> list[dict]:
     now = time.monotonic() if now is None else now
     known = {k: set((sets or {}).get(k) or ()) for k in (CODE_SET, LIB_SET)}
     _state["hashed"] = 0
-    t0 = time.thread_time()
-    for pid in _queue(now):
+    end = time.thread_time() + CPU_PER_SWEEP_S
+    todo = _queue(now)
+    end = max(end, time.thread_time() + SLICE_MIN_S)
+    opened = sum(rec["job"] is not None for rec in _procs.values())
+    for pid in todo:
         rec = _procs[pid]
-        try:
-            rec["loaded"] = _loaded(pid)
-            found, whole = check(pid, rec["exe"], rec["auth"], rec["born"], rec["turn"])
-        except OSError:   # ya no está, o no se deja mirar: en la siguiente vuelta
-            found, whole = [], True
-        rec["turn"] += 1
-        rec["next"] = now + (REVIEW_S if whole else RETRY_S)
-        rec["found"] = found
-        if time.thread_time() - t0 >= CPU_PER_SWEEP_S:
+        if rec["job"] is None and opened >= (2 * JOBS_MAX if rec["auth"] else JOBS_MAX):
+            continue
+        f = proctable.stat_fields(pid)
+        opened -= rec["job"] is not None
+        _turn(pid, rec, f[20] if f and len(f) > 20 else rec["size"], now, end)
+        opened += rec["job"] is not None
+        if time.thread_time() >= end:
             break
     out: dict[str, dict] = {}
     for rec in _procs.values():   # lo visto se sigue diciendo hasta que el proceso se repasa o se va

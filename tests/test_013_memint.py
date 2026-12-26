@@ -224,6 +224,135 @@ class WhatTheLinkerDoes(Case):
         self.assertEqual([(d["what"], d["symbol"], d["to"]) for d in found], [("slot", "work", self.LIB)])
 
 
+class Tables(Case):
+    """Lo que no se pudo leer entero no se juzga, y lo leído no se queda abierto ni crece sin fin."""
+
+    def wrong(self, change=lambda lib: lib):
+        main, slots, _ = build_elf(imports=("work",))
+        lib, _, text = build_elf(exports=("work", "spare"))
+        p = Process(self, {self.MAIN: (main, self.B0), self.LIB: (change(lib), self.B1)})
+        p.slot(self.B0 + slots["work"], self.B1 + text["spare"])
+        return p
+
+    @staticmethod
+    def with_names_of(size):
+        def change(lib):
+            at = lib.index(struct.pack("<q", memint.DT["STRSZ"]), 0xE00) + 8
+            return lib[:at] + struct.pack("<Q", size) + lib[at + 8:]
+        return change
+
+    def test_a_table_too_big_or_cut_short_is_not_judged(self):
+        self.assertEqual(len(self.examine(self.wrong())[0]), 1)
+        for size in (memint.TABLE_MAX + 1, SIZE * 2):
+            with self.subTest(size=size):
+                memint.reset()
+                self.clean(self.wrong(self.with_names_of(size)))
+
+    def test_only_a_file_that_is_gone_means_looking_again(self):
+        import errno
+        for code, whole in ((errno.ENOENT, False), (errno.EACCES, True)):
+            with self.subTest(code=code), mock.patch.object(memint.Proc, "is_still", mock.Mock(side_effect=OSError(code, ""))), \
+                    mock.patch.object(memint, "_elfs", memint.OrderedDict()):
+                self.assertEqual(self.examine(self.wrong()), ([], whole))
+
+    def test_files_are_closed_and_reopened(self):
+        lib, _, _ = build_elf(exports=("work",))
+        p = Process(self, {f"/usr/lib/l{i}.so": (lib, self.B1 + i * 0x100000) for i in range(3 * memint.FILES_OPEN)})
+        used = []
+        self.examine(p, visit=used.append)
+        q = used[0]
+        self.assertLessEqual(len(q._files), 0 if q._mem is None else memint.FILES_OPEN)
+        with mock.patch.object(memint, "PROC", p.root):
+            q.symbols(q.objs[0])
+            q.rest()
+            self.assertEqual((len(q._files), q._mem, q._pagemap), (0, None, None))
+            self.assertEqual(q.file(q.objs[0].key, q.objs[0].rng)(0, 4), b"\x7fELF")
+            q.rest()
+
+    def test_an_address_out_of_range_reads_as_nothing(self):
+        p = self.wrong()
+        got = []
+        self.examine(p, visit=lambda q: got.extend((q.mem(1 << 63, 8), q.pagemap(1 << 80, 1),
+                                                    q.file(q.objs[0].key, q.objs[0].rng)(1 << 63, 8))))
+        self.assertEqual(got, [b"", None, b""])
+
+    def test_the_file_is_asked_about_before_reading_its_memory(self):
+        p = self.wrong()
+        rng = f"{0x5000000:x}-{0x5001000:x}"
+        p.lines.append((0x5000000, f"{rng} r--p 00000000 00:99 900 /mnt/x"))
+        p.save()
+        p.write(0x5000000, b"data")
+        got = []
+        with mock.patch.object(memint.fusefence, "proc_stat", side_effect=lambda path: os.stat(path)):
+            os.symlink(p.files[self.MAIN], f"{p.dir}/map_files/{rng}")
+            self.examine(p, visit=lambda q: got.append(q.mem(0x5000000, 4)))
+        real = os.stat
+
+        def no(path):
+            if path.endswith(rng):
+                raise PermissionError(13, "")
+            return real(path)
+        with mock.patch.object(memint.fusefence, "proc_stat", no):
+            self.examine(p, visit=lambda q: got.append(q.mem(0x5000000, 4)))
+        self.assertEqual(got, [b"data", b""])
+
+
+class BySteps(Case):
+    """El trabajo se deja y se sigue: da lo mismo que de una vez."""
+
+    def big(self):
+        names = [f"f{i}" for i in range(20)]
+        main, slots, _ = build_elf(imports=names)
+        lib, _, text = build_elf(exports=[*names, "spare"])
+        p = Process(self, {self.MAIN: (main, self.B0), self.LIB: (lib, self.B1)})
+        for name in names:
+            p.slot(self.B0 + slots[name], self.B1 + text["spare"])
+        return p
+
+    def test_leaving_it_at_every_step_gives_the_same(self):
+        p = self.big()
+        at_once = {memint._diff_id(d) for d in self.examine(p)[0]}
+        memint.reset()
+        with mock.patch.object(memint, "PROC", p.root), mock.patch.object(memint, "_page", lambda: PAGE), \
+                mock.patch.object(memint, "_exe", lambda pid: self.MAIN), \
+                mock.patch.object(memint, "_libraries", lambda *_a: iter(())), \
+                mock.patch.object(memint.platform, "machine", lambda: "none"):
+            look, turns = memint.Look(1, self.MAIN, False), 0
+            while look.advance(0.0) is None:
+                look.proc.rest()
+                look.proc.drop_tables()
+                turns += 1
+            look.close()
+        self.assertGreater(turns, 10)
+        self.assertEqual({memint._diff_id(d) for d in look.diffs}, at_once)
+
+    def test_enough_differences_are_enough(self):
+        self.assertEqual(len(self.examine(self.big())[0]), memint.CHANGES_MAX)
+
+    def test_what_is_read_of_libraries_in_a_sweep(self):
+        memint._state["hashed"] = memint.HASH_PER_SWEEP - 10
+        self.assertEqual(list(memint._room(10)), [])
+        waiting = memint._room(1)
+        self.assertIs(next(waiting), memint.HOLD)
+        memint._state["hashed"] = 0
+        self.assertEqual(list(waiting), [])
+
+    def test_a_library_is_summed_once(self):
+        lib, _, _ = build_elf(exports=("work",))
+        p = Process(self, {self.LIB: (lib, self.B1)})
+        o = mock.Mock(st=os.stat(p.files[self.LIB]))
+        asked = []
+
+        def read(at, n):
+            asked.append(at)
+            return lib[at:at + n]
+        proc = mock.Mock(file=lambda *_a: read)
+        with mock.patch.object(memint.statsig, "racy", lambda *_a: False):
+            got = [memint.finish(memint._summary(proc, o)) for _ in range(3)]
+        self.assertEqual(set(got), {memint.hashlib.sha256(lib).hexdigest()})
+        self.assertEqual((len(asked), memint._state["hashed"]), (1, len(lib)))
+
+
 class TheCode(Case):
     def one(self, machine=memint.X86_64, **kw):
         data, slots, _ = build_elf(machine=machine, **kw)
@@ -324,7 +453,7 @@ class TheLibraries(Case):
                 mock.patch.object(memint.os.path, "lexists", lambda _p: now is not None), \
                 mock.patch.object(pkgtx, "open_now", lambda: busy), \
                 mock.patch.object(memint, "_during_packages", lambda _at: window):
-            return memint._library(proc, o, started, auth)
+            return memint.finish(memint._library(proc, o, started, auth))
 
     def test_the_one_its_package_installed(self):
         self.assertEqual(self.verdict(now=self.st), "ok")
@@ -416,13 +545,34 @@ class TheTurns(Case):
         super().setUp()
         self.exes = {10: "/usr/sbin/nginx", 11: "/usr/sbin/sshd", 12: "/usr/bin/bash", 13: "/usr/bin/sudo"}
         self.size, self.seen, self.maps = {p: 1 for p in self.exes}, [], {p: 1 for p in self.exes}
-        self.answer = {}
-        for name, new in (("_listeners", lambda: {10}), ("_exe", self.exes.get), ("_loaded", lambda p: self.maps[p]),
-                          ("check", self.check)):
-            m = mock.patch.object(memint, name, new)
-            m.start()
-            self.addCleanup(m.stop)
-        for obj, name, new in ((memint.proctable, "pids", lambda: list(self.exes)),
+        self.diffs, self.half, self.long, self.fails, self.moved = {}, set(), {}, {}, set()
+        test = self
+
+        class Look:
+            def __init__(self, pid, exe, auth, unless=None):
+                self.pid, self.unless, self.left = pid, unless, test.long.get(pid, 0)
+                self.proc, self.started, self.libs, self.extra = mock.Mock(), 500.0, [], []
+
+            def advance(self, _end):
+                pid = self.pid
+                self.loaded = test.maps[pid]
+                if self.loaded == self.unless:
+                    return False
+                test.seen.append(pid)
+                if pid in test.fails:
+                    raise test.fails[pid]
+                self.left -= 1
+                if self.left >= 0:
+                    return None
+                self.diffs, self.whole, self.moved = test.diffs.get(pid, []), pid not in test.half, pid in test.moved
+                return True
+
+            def close(self):
+                pass
+        for obj, name, new in ((memint, "_listeners", lambda: {10}), (memint, "_exe", self.exes.get), (memint, "Look", Look),
+                               (memint, "_same", lambda *_a: True), (memint, "CPU_PER_SWEEP_S", 60.0),
+                               (memint, "_live_patcher", lambda: False),
+                               (memint.proctable, "pids", lambda: list(self.exes)),
                                (memint.proctable, "stat_fields", lambda p: ["S"] * 19 + [str(p), str(self.size[p])]),
                                (memint.platform, "machine", lambda: "x86_64"),
                                (memint.os.path, "exists", lambda _p: True)):
@@ -430,16 +580,14 @@ class TheTurns(Case):
             m.start()
             self.addCleanup(m.stop)
 
-    def check(self, pid, *_a):
-        self.seen.append(pid)
-        return self.answer.get(pid, []), pid not in self.half
-
-    half: frozenset = frozenset()
+    def diff(self, symbol="work"):
+        return {"what": "slot", "object": self.LIB, "at": 0x40, "symbol": symbol, "to": self.OTHER, "known": True,
+                "exec_memory": False, "st": os.stat(__file__)}
 
     def sweep(self, now, **sets):
         self.seen.clear()
         got = memint.sweep(sets, now)
-        return self.seen[:], got
+        return self.seen[:], [f["target"]["service_pid"] for f in got]
 
     def test_new_first_then_only_what_changed_until_the_review(self):
         self.assertEqual(self.sweep(0)[0], [11, 13, 10])
@@ -450,23 +598,105 @@ class TheTurns(Case):
         self.assertEqual(self.sweep(15)[0], [13], "ha cargado algo")
         self.assertEqual(self.sweep(memint.REVIEW_S + 1)[0], [11, 10])
 
+    def test_memory_without_a_file_is_not_something_loaded(self):
+        code = memint.Map(1, 2, "r-xp", 0, ("08:01", "1"), "/x")
+        jit = [memint.Map(n, n + 1, "r-xp", 0, None, "") for n in (5, 6)]
+        self.assertEqual(memint._loaded([code]), memint._loaded([code, *jit]))
+        self.assertNotEqual(memint._loaded([code]), memint._loaded([]))
+
+    def test_those_that_check_passwords_go_first_whatever_the_rest_do(self):
+        with mock.patch.object(memint, "CPU_PER_SWEEP_S", 0.0), mock.patch.object(memint, "SLICE_MIN_S", 0.0):
+            for t in range(0, 40, 10):
+                self.sweep(t)
+            self.size[10], self.maps[10] = 2, 2
+            self.assertEqual(self.sweep(memint.REVIEW_S + 40)[0], [11])
+            self.assertEqual(self.sweep(memint.REVIEW_S + 41)[0], [13])
+            self.assertEqual(self.sweep(memint.REVIEW_S + 42)[0], [10])
+
     def test_what_was_left_half_done_comes_back_sooner(self):
-        self.half = frozenset({11})
+        self.half = {11}
         self.sweep(0)
         self.assertEqual(self.sweep(memint.RETRY_S + 1)[0], [11])
 
     def test_the_time_of_a_sweep_is_bounded(self):
-        with mock.patch.object(memint, "CPU_PER_SWEEP_S", 0.0):
+        with mock.patch.object(memint, "CPU_PER_SWEEP_S", 0.0), mock.patch.object(memint, "SLICE_MIN_S", 0.0):
             self.assertEqual([self.sweep(t)[0] for t in (0, 5, 10, 15)], [[11], [13], [10], []])
 
+    def test_a_long_one_goes_on_where_it_was_and_then_lets_the_rest_by(self):
+        self.long = {11: memint.TURNS_MAX + 2}
+        with mock.patch.object(memint, "CPU_PER_SWEEP_S", 0.0), mock.patch.object(memint, "SLICE_MIN_S", 0.0):
+            got = [self.sweep(t)[0] for t in range(memint.TURNS_MAX + 5)]
+        self.assertEqual(got, [[11]] * memint.TURNS_MAX + [[13], [10], [11], [11], [11]])
+
+    def test_how_many_are_left_half_way_is_bounded(self):
+        self.exes = {p: "/usr/sbin/nginx" for p in range(100, 140)}
+        self.size, self.maps, self.long = dict.fromkeys(self.exes, 1), dict.fromkeys(self.exes, 1), dict.fromkeys(self.exes, 3)
+        with mock.patch.object(memint, "_listeners", lambda: set(self.exes)), \
+                mock.patch.object(memint, "_exe", lambda p: self.exes.get(p)):
+            done = set()
+            for t in range(40):
+                with mock.patch.object(memint.proctable, "pids", lambda: list(self.exes)):
+                    self.sweep(t)
+                self.assertLessEqual(sum(r["job"] is not None for r in memint._procs.values()), memint.JOBS_MAX)
+                done |= {p for p, r in memint._procs.items() if r["loaded"] is not None}
+        self.assertEqual(done, set(self.exes))
+
+    def test_a_difference_is_said_when_it_is_seen_again(self):
+        from arx.modules import uprobes
+        self.assertGreater(memint.CONFIRM_S, uprobes.MISS_S, "la lista de sondas se rehace antes de volver a mirar")
+        self.diffs[11] = [self.diff()]
+        with mock.patch.object(memint.time, "sleep", side_effect=AssertionError):
+            self.assertEqual(self.sweep(0)[1], [])
+            self.assertEqual(self.sweep(memint.CONFIRM_S), ([11], [11]))
+        self.diffs[11] = []
+        self.assertEqual(self.sweep(memint.REVIEW_S + 10)[1], [])
+
+    def test_one_that_does_not_stay_is_not_said(self):
+        for t in range(memint.CONFIRMS_MAX + 3):
+            self.diffs[11] = [self.diff(f"s{t}")]
+            seen, said = self.sweep(t * memint.CONFIRM_S)
+            self.assertEqual(said, [])
+        self.assertNotIn(11, seen, "si cambian cada vez, se vuelve en el repaso")
+
+    def test_what_changed_while_it_was_looked_at_is_looked_at_again(self):
+        self.diffs[11], self.moved = [self.diff()], {11}
+        for t in range(memint.CONFIRMS_MAX):
+            self.assertEqual(self.sweep(t * memint.RETRY_S)[1], [])
+            self.assertFalse(memint._procs[11]["pending"])
+        self.moved = set()
+        self.sweep(100)
+        self.assertEqual(self.sweep(110)[1], [11])
+
+    def test_one_that_fails_does_not_take_the_others_with_it(self):
+        self.diffs[11] = self.diffs[10] = [self.diff()]
+        self.sweep(0)
+        self.assertEqual(self.sweep(5)[1], [10, 11])
+        for error, counted in ((OSError(5, "x"), 0), (ValueError("x"), 1)):
+            self.fails = {11: error}
+            memint._procs[10]["next"] = memint._procs[11]["next"] = 10
+            with self.subTest(error=error), mock.patch.object(memint.vitals, "_count_silenced") as count:
+                self.assertEqual(self.sweep(10), ([11, 10], [10, 11]), "lo ya visto se mantiene")
+                self.assertEqual(count.call_count, counted)
+                self.assertGreater(memint._procs[11]["next"], 10)
+        self.fails = {}
+        self.assertEqual(self.sweep(10 + 2 * memint.RETRY_S)[0], [11])
+
+    def test_an_incomplete_look_keeps_what_was_known(self):
+        self.diffs[11] = [self.diff()]
+        self.sweep(0)
+        self.sweep(5)
+        self.diffs[11], self.half = [], {11}
+        self.assertEqual(self.sweep(memint.REVIEW_S + 10), ([13, 11, 10], [11]))
+
     def test_a_finding_stays_until_the_process_is_gone_or_it_is_accepted(self):
-        f = {"kind": memint.CODE_KIND, "fp_key": "k", "target": {"set": memint.CODE_SET, "item": "i"}}
-        self.answer[11] = [f]
-        self.assertEqual(self.sweep(0)[1], [f])
-        self.assertEqual(self.sweep(5), ([], [f]))
-        self.assertEqual(self.sweep(6, process_code={"i"})[1], [])
+        self.diffs[11] = [self.diff()]
+        self.sweep(0)
+        self.assertEqual(self.sweep(5)[1], [11])
+        self.assertEqual(self.sweep(6), ([], [11]))
+        item = memint._procs[11]["found"][0]["target"]["item"]
+        self.assertEqual(self.sweep(7, process_code={item})[1], [])
         del self.exes[11]
-        self.assertEqual(self.sweep(7)[1], [])
+        self.assertEqual(self.sweep(8)[1], [])
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.path.exists("/proc/self/pagemap"), "solo en Linux")
