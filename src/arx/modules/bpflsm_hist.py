@@ -424,6 +424,28 @@ def _v_umount_a7892f18(off: dict, m: dict) -> bytes:
     ])
 
 
+def _v_umount_af1a6ffb(off: dict, m: dict) -> bytes:
+    """El umount de los esquemas 4 a 7 hasta 4d41c972 (dev 0.1.2): sin distinguir los montajes del mismo bpffs."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # vfsmount
+        ldx_dw(3, 1, off["mnt_sb"]),
+        ldx_w(9, 3, off["s_dev"]),
+        mov_imm(8, 0),
+        stx_dw(10, 8, -40),
+        stx_w(10, 9, -32),
+        st_w(10, -28, 0),
+        ld_map_fd(1, m["pins"]),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        *_sec_who(off, m["who"], (ROLE_GATE,), "allow"),
+        *_sec_vacant(m["occupied"], "allow"),
+        mov_imm(7, PIN_MARK),
+        *_sec_tail_4(m["tries"]),
+    ])
+
+
 def _v_map_f811ca94(off: dict, m: dict) -> bytes:
     """El map del esquema 3 (variante f811ca94)."""
     return assemble([
@@ -614,7 +636,7 @@ OLD_BUILDS = {
     "l_map": (_v_map_047bf4da, _v_map_25536b52, _v_map_3ff39c5a, _v_map_7a8e1e6b, _v_map_97b756e2, _v_map_f811ca94,),
     "l_open": (_v_open_ce9c4381, _v_open_c5c46f5e, _v_open_24807a19, _v_open_0f8ed0e5,),
     "l_rename": (_v_pin_1054d671, _v_pin_40243182, _v_pin_c7b24251, _v_rename_082b6510,),
-    "l_umount": (_v_umount_1d745d7d, _v_umount_a7892f18,),
+    "l_umount": (_v_umount_af1a6ffb, _v_umount_1d745d7d, _v_umount_a7892f18,),
     "l_unlink": (_v_pin_40243182, _v_pin_c7b24251, _v_pin_1054d671,),
 }
 # resumen (sha1, 8) del código de cada uno con DIGEST_OFF/DIGEST_MAPS: lo comprueban las pruebas
@@ -626,6 +648,7 @@ DIGESTS = {
     "_v_open_24807a19": "24807a19",
     "_v_rename_082b6510": "082b6510",
     "_v_umount_a7892f18": "a7892f18",
+    "_v_umount_af1a6ffb": "af1a6ffb",
     "_v_map_f811ca94": "f811ca94",
     "_v_kill_21fb7237": "21fb7237",
     "_v_ptrace_a2d824ca": "a2d824ca",

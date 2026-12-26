@@ -89,7 +89,7 @@ class TheRule(Base):
         (ask,) = b.settle(self.t)
         self.assertEqual((ask["action"], set(ask["units"])), ("break_ask", set(UNITS[:3])))
         self.assertEqual(b.settle(self.t + 1), [])       # sin respuesta, no pregunta en cada vuelta
-        self.assertEqual(b.settle(self.t + gatebreak.ASK_AGAIN_S)[0]["action"], "break_ask")
+        self.assertEqual(b.settle(self.t + gatebreak.ASK_AGAIN_S + 1)[0]["action"], "break_ask")   # +1: el redondeo
 
     def test_what_happened_long_ago_does_not_add_up(self):
         b = gatebreak.Breaks()

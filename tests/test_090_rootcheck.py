@@ -211,6 +211,22 @@ class Bpf(unittest.TestCase):
                 mock.patch.object(rootcheck, "bpf_prog_info", lambda i: self.fail("ya visto")):
             self.assertEqual(rootcheck.check_bpf(held=False), [])
 
+    def test_one_loaded_or_closed_while_it_looks_is_not_hidden(self):
+        """systemd carga y suelta programas al arrancar un servicio: la lista del núcleo se vuelve a pedir."""
+        saved = dict(rootcheck._state)
+        self.addCleanup(lambda: rootcheck._state.update(saved))
+
+        def look(lists, helds):
+            rootcheck._state["bpf_seen"] = {7: {}}
+            lists, helds = list(lists), list(helds)
+            with mock.patch.object(rootcheck, "bpf_prog_ids", lambda: lists.pop(0)), \
+                    mock.patch.object(rootcheck, "bpf_held", lambda: helds.pop(0)):
+                return [f["target"]["prog_id"] for f in rootcheck.check_bpf(own_pids={111})]
+        self.assertEqual(look([[7], [7, 9]], [{9: [1]}, {9: [1]}]), [], "cargado después de la primera lista")
+        self.assertEqual(look([[7], [7]], [{9: [1]}, {}]), [], "ya cerrado")
+        self.assertEqual(look([[7], None], [{9: [1]}, {9: [1]}]), [], "sin lista, la próxima vez")
+        self.assertEqual(look([[7], [7]], [{9: [1]}, {9: [1]}]), [9])
+
 
 class Ports(Base):
     def test_a_taken_port_no_socket_list_shows(self):
