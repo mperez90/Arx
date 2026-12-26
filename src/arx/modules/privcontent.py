@@ -38,6 +38,9 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import errno
+import functools
+import glob
 import hashlib
 import mmap
 import os
@@ -161,46 +164,180 @@ def digest(fd: int, algos=("sha256",), limit: int = MAX_BYTES, tick=None) -> dic
     return {a: h.hexdigest() for a, h in hs.items()}
 
 
+class DiskError(OSError):
+    """El disco no dio el fichero entero: no se sabe qué tiene de él."""
+
+
 def disk_digest(fd: int, size: int) -> str | None:
-    """El sha256 de lo que hay en el DISCO, sin pasar por la caché (O_DIRECT); None si ese sistema de ficheros no lo
-    garantiza. Se comprueba antes: una lectura desalineada tiene que fallar; donde sale bien, O_DIRECT se atiende
-    desde la caché (btrfs, tmpfs, ZFS) y no diría nada."""
+    """El sha256 de lo que hay en el DISCO (disk_read); None si ese sistema de ficheros no lo garantiza. DiskError."""
+    h = hashlib.sha256()
+    read = disk_read(fd, size, h.update)
+    if read is None:
+        raise DiskError(errno.EIO, os.strerror(errno.EIO))
+    return h.hexdigest() if read else None
+
+
+def disk_read(fd: int, size: int, sink) -> bool | None:
+    """Pasa a `sink`, por trozos, lo que hay en el DISCO, sin la caché (O_DIRECT). False si ese sistema de ficheros no lo
+    garantiza; None si el disco no lo dio entero. Se comprueba antes: una lectura desalineada tiene que fallar por serlo;
+    donde sale bien, O_DIRECT se atiende desde la caché (btrfs, tmpfs, ZFS) y no diría nada."""
     flag = getattr(os, "O_DIRECT", None)
     if flag is None or not size:
-        return None
+        return False
     try:
         dfd = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | flag | os.O_CLOEXEC)
-    except OSError:
-        return None
-    buf = mmap.mmap(-1, CHUNK)   # alineado a página, como pide O_DIRECT
+    except OSError as e:
+        return False if e.errno in _NOT_HERE else None
+    buf, off = mmap.mmap(-1, CHUNK), 0   # alineado a página, como pide O_DIRECT
     try:
         try:
             if os.preadv(dfd, [memoryview(buf)[:512]], 1) >= 0:
-                return None
-        except OSError:
-            pass
-        h, off = hashlib.sha256(), 0
+                return False
+        except OSError as e:
+            if e.errno not in _NOT_HERE:   # antes de mirar la alineación se escribe lo pendiente: es lo que falló
+                raise
         while off < size:
             n = os.preadv(dfd, [buf], off)
             if n <= 0:
-                return None
-            h.update(memoryview(buf)[:n])
+                return None   # ahora es más corto
+            sink(memoryview(buf)[:n])
             off += n
-        return h.hexdigest() if off == size else None
-    except OSError:
+        return True if off == size else None
+    except OSError as e:
+        if not off and e.errno in _NOT_HERE:
+            return False
+        _mark_failed(os.fstat(fd))
         return None
     finally:
         os.close(dfd)
 
 
-def _resident(fd: int, size: int) -> int | None:
-    """Cuántas páginas del fichero hay en la caché del núcleo (mincore); None si no se puede saber."""
+_NOT_HERE = (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS)
+_failed: collections.OrderedDict = collections.OrderedDict()   # versiones de ficheros con los que el disco dio un error
+FAILED_MAX = 1024
+_DISK_ERROR = re.compile(r"(?i)\b(?:I/O|writeback|offline|timeout|medium|target|allocation|nexus|protection) error\b"
+                         r"|\berrs: wr |\blost (?:a?sync )?page write|\bI/O failure\b")
+# lo que falla sin que se pierda nada escrito: leer, y pedirle al disco que olvide o ponga a cero (muchos discos virtuales
+# no lo admiten). btrfs repite sus cuentas en cada montaje, también a cero
+_NOT_A_WRITE = re.compile(r"(?i)\bop 0x[0-9a-f]+:\((?!(?:WRITE|FLUSH|ZONE_APPEND)\))|\bpage read\b"
+                          r"|\berrs: wr 0, rd \d+, flush 0\b")
+_kmsg_lock = threading.Lock()
+_kmsg: dict = {"fd": None, "bad": set()}
+
+
+def _version(st: os.stat_result) -> tuple:
+    return st.st_dev, st.st_ino, st.st_ctime_ns
+
+
+def _mark_failed(st: os.stat_result) -> None:
+    with _cond:
+        _failed[_version(st)] = True
+        while len(_failed) > FAILED_MAX:
+            _failed.popitem(last=False)
+
+
+def _bad_devices() -> set:
+    """Los nombres que acompañan a los errores de disco que ha apuntado el núcleo desde que arrancó: la primera vez, su
+    registro entero; después, solo lo nuevo."""
+    with _kmsg_lock:
+        try:
+            if _kmsg["fd"] is None:
+                _kmsg["fd"] = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+            while True:
+                try:
+                    rec = os.read(_kmsg["fd"], 8192).decode("utf-8", "replace")
+                except OSError as e:
+                    if e.errno == errno.EPIPE:   # el registro dio la vuelta: se sigue por lo que queda
+                        continue
+                    break
+                if not rec:
+                    break
+                head, _sep, text = rec.partition(";")
+                text = text.partition("\n")[0]
+                # lo que escribe un programa en ese registro lleva otro origen (8 en adelante)
+                if head.partition(",")[0].isdigit() and int(head.partition(",")[0]) < 8 and _DISK_ERROR.search(text) \
+                        and not _NOT_A_WRITE.search(text) and len(_kmsg["bad"]) < 8192:
+                    _kmsg["bad"].update(re.findall(r"[\w!-]+", text))
+        except OSError:   # sin ese registro, lo que digan el fichero y fsync
+            pass
+        return set(_kmsg["bad"])
+
+
+def _devices(dev: int) -> set:
+    """Cómo llama el núcleo a los discos de ese sistema de ficheros: el suyo y los que tiene debajo. Donde no lo dice
+    (btrfs, overlay), todos los que hay."""
+    names, todo = set(), [os.path.realpath(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}")]
+    while todo:
+        cur = todo.pop()
+        name = os.path.basename(cur)
+        if name in names or not os.path.isdir(cur):
+            continue
+        names.add(name)
+        if os.path.exists(cur + "/partition"):
+            todo.append(os.path.dirname(cur))
+        todo += [os.path.realpath(p) for p in glob.glob(cur + "/slaves/*")]
+    if not names:
+        try:
+            names = {n for n in os.listdir("/sys/class/block") if not n.startswith(("sr", "fd"))}
+        except OSError:
+            pass
+    return names
+
+
+def write_failed(fd: int, st: os.stat_result) -> bool:
+    """¿Pudo no llegar al disco algo de lo escrito en ese fichero? Cuando falla la escritura, el núcleo deja en la caché
+    lo nuevo como si estuviera guardado, y es la única copia: quien la saca de ahí la pierde."""
+    with _cond:
+        if _version(st) in _failed:
+            return True
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.mmap.restype = ctypes.c_void_p
-        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
-        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno not in _NOT_HERE:
+            _mark_failed(st)
+            return True
+    return not _bad_devices().isdisjoint(_devices(st.st_dev))
+
+
+def droppable(fd: int, st: os.stat_result, sha: str, tick=None) -> bool:
+    """¿Se puede sacar de la caché lo que hay sin perder nada? `sha`: lo comprobado de esa misma versión. Sí si es lo que
+    da el disco; si no, solo donde el disco se deja leer y no se perdió ninguna escritura."""
+    h = hashlib.sha256()
+
+    def sink(data) -> None:
+        h.update(data)
+        if tick is not None:
+            tick()
+    read = disk_read(fd, st.st_size, sink)
+    if read is None:
+        return False
+    return (read and h.hexdigest() == sha) or not write_failed(fd, st)
+
+
+_LOW_BIT = bytes(i & 1 for i in range(256))
+
+
+@functools.lru_cache(maxsize=1)
+def _libc():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    return libc
+
+
+def _resident(fd: int, size: int) -> int | None:
+    """Cuántas páginas del fichero hay en la caché del núcleo; None si no se puede saber."""
+    pages = resident(fd, size)
+    return None if pages is None else sum(pages)
+
+
+def resident(fd: int, size: int) -> bytes | None:
+    """Un 1 por cada página del fichero que está en la caché del núcleo y un 0 por las demás (mincore); None si no se
+    puede saber."""
+    try:
+        libc = _libc()
         addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
     except (OSError, AttributeError):
         return None
@@ -208,7 +345,7 @@ def _resident(fd: int, size: int) -> int | None:
         return None
     try:
         vec = (ctypes.c_ubyte * ((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE))()
-        return sum(v & 1 for v in vec) if libc.mincore(addr, size, vec) == 0 else None
+        return bytes(vec).translate(_LOW_BIT) if libc.mincore(addr, size, vec) == 0 else None
     finally:
         libc.munmap(addr, size)
 
@@ -252,6 +389,8 @@ def compare(fd: int, st: os.stat_result, sha: str, limit: int = MAX_BYTES, tick=
         return "ok", sha
     if not _unchanged(fd, st):
         return "other", None   # lo reescribieron mientras se leía, o en el servidor
+    if not droppable(fd, st, sha, tick):
+        return "memory", got["sha256"]   # el disco falla: puede ser la única copia, y se queda donde está
     evict(fd, st.st_size)
     again = digest(fd, limit=limit, tick=tick)
     return ("clean" if again is not None and again["sha256"] == sha else "memory"), got["sha256"]
@@ -356,18 +495,25 @@ def judge(fd: int) -> dict:
     if want and any(got.get(algo) == value for algo, value in want):
         _remember(st, stamp, sha, path, "package", applies)
         return {**out, "verdict": "ok"}
-    disk = disk_digest(fd, st.st_size)
+    if not _unchanged(fd, st):   # se escribió entre su `stat` y la lectura: lo leído no es de esa versión
+        return {**out, "verdict": "wait"}
+    try:
+        disk = disk_digest(fd, st.st_size)
+    except DiskError:   # y no se toca lo que haya en la caché, que puede ser la única copia
+        return {**out, "verdict": "unread" if _unchanged(fd, st) else "wait"}
     if disk is not None and disk != sha:
         # las dos lecturas no son del mismo instante: solo cuenta si nadie lo está escribiendo (O_DIRECT lleva antes al
         # disco lo que esté pendiente de escribir)
         again = digest(fd)
         if again is None or again["sha256"] != sha or not _unchanged(fd, st):
             return {**out, "verdict": "wait"}
+        if write_failed(fd, st):
+            return {**out, "verdict": "memory", "want": disk, "clean": False, "lost": True}
         evict(fd, st.st_size)
         return {**out, "verdict": "memory", "want": disk, "clean": (digest(fd) or {}).get("sha256") == disk}
     if want and _changing(st):
         return {**out, "verdict": "wait"}
-    if disk is None:   # sin O_DIRECT: fuera de la caché y otra lectura, que si no quedó nada en ella es la del disco
+    if disk is None and not write_failed(fd, st):   # sin O_DIRECT: fuera de la caché y otra lectura, que si no quedó nada en ella es la del disco
         gone, again = evict(fd, st.st_size), digest(fd, limit=limit)
         if again is None or not _unchanged(fd, st):
             return {**out, "verdict": "wait"}
@@ -397,18 +543,31 @@ def holders_of(path: str, limit: int = 5) -> list[int]:
     return out
 
 
+def lost_words(path: str) -> tuple[str, str]:
+    """(qué, por qué) de un fichero que en la caché es otro que en un disco que ha dado errores."""
+    return (tr("what the kernel gives to whoever reads {path} is not what is on the disk, and that disk has given errors: "
+               "the last change may not have been saved", path=path) +
+            tr(" · Arx leaves it in memory, because it may be the only good copy"),
+            tr("if somebody changed this file, the change is only in memory and a reboot loses it: copy the file to another "
+               "disk and check this one (its errors are in the kernel log). If nobody changed it, do not trust it: check it "
+               "with your package manager and update the kernel"))
+
+
 def finding(got: dict, who: str | None = None, denied: bool = False) -> dict:
     """El aviso del FICHERO (el de cada proceso lo da privwatch.content_elevation)."""
     path, pkg = got["path"], got.get("package")
     memory = got["verdict"] == "memory"
-    if memory:
+    if memory and got.get("lost"):
+        detail, why = lost_words(path)
+    elif memory:
         detail = tr("{path} is not the program that was checked: the content the kernel runs changed and the file "
                     "system recorded no change", path=path)
         if got.get("clean"):
             detail += tr(" · Arx dropped it from memory and the kernel reads the one on the disk again")
         elif got.get("clean") is False:
-            held = ", ".join(map(str, got.get("held") or [])) or "?"
-            detail += tr(" · it is still in memory because a process has it loaded (pid {pids})", pids=held)
+            held = ", ".join(map(str, got.get("held") or []))
+            detail += tr(" · it is still in memory because a process has it loaded (pid {pids})", pids=held) if held \
+                else tr(" · it is still in memory")
         why = tr("this program gives root (or part of it) to whoever runs it, and nobody changes it that way for a "
                  "good reason: only a kernel bug allows it. Update the kernel and reboot, and check the program with "
                  "your package manager (reinstall it if it does not match)")
@@ -642,6 +801,10 @@ def _start() -> None:
             vitals.swallowed("privcontent._start", _err)
 
 
+def _urgent() -> bool:
+    return bool(_queue)
+
+
 def _loop() -> None:
     while True:
         with _cond:
@@ -776,15 +939,18 @@ def _check(job: dict) -> dict:
     verdict, key = got["verdict"], (job["st"].st_dev, job["st"].st_ino)
     _state[verdict] += 1
     _state["last_ms"] = round((time.monotonic_ns() - start) / 1e6, 3)
-    if verdict == "memory" and not got["clean"]:
+    if verdict == "memory" and not got["clean"] and not got.get("lost"):
         _stuck[key] = got["path"]
     elif verdict != "unread":
         _stuck.pop(key, None)
+    if job["runs"] and job["st"].st_uid == 0:   # y lo que ese programa lee y carga
+        from arx.modules import keptcontent
+        keptcontent.ran(got["path"], job["runs"])
     if verdict not in ("memory", "package"):
         return got
     from arx.modules import privwatch
-    if verdict == "memory":   # primero, parar; contarlo, después
-        for run in job["runs"]:
+    if verdict == "memory":   # primero, parar; contarlo, después (con un disco que falla no se sabe: solo se cuenta)
+        for run in [] if got.get("lost") else job["runs"]:
             try:
                 privwatch.content_elevation(run["pid"], run["birth"], got["path"], run["uid"], run["ts"])
             except Exception as _err:  # noqa: BLE001 - uno que falle no deja sin parar a los demás
@@ -803,10 +969,14 @@ def status() -> dict:
 
 def reset() -> None:
     """Para las pruebas: todo a cero."""
+    with _kmsg_lock:
+        if _kmsg["fd"] is not None:
+            os.close(_kmsg["fd"])
+        _kmsg.update(fd=None, bad=set())
     with _cond:
         for job in (*_queue.values(), *_later.values()):
             os.close(job["fd"])
-        for kept in (_queue, _later, _known, _theirs, _ran, _stuck, _told, _budget.left):
+        for kept in (_queue, _later, _known, _theirs, _ran, _stuck, _told, _failed, _budget.left):
             kept.clear()
         for k in _state:
             _state[k] = None if k == "last_ms" else 0

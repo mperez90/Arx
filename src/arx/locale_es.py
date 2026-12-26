@@ -15766,6 +15766,49 @@ ES = {
         "si es una copia nueva o un traslado tuyo, acepta el destino; si no, contén esa cuenta, bloquea el destino y da lo empaquetado por conocido por otros: cambia las contraseñas y claves que haya dentro",
     "nothing to do if it is your backup or your export":
         "nada que hacer si es tu copia de seguridad o tu exportación",
+    # ── keptcontent: lo que se lee y se carga, en la caché frente al disco ──
+    '{name} added':
+        '{name} añadida',
+    '{name} removed':
+        '{name} quitada',
+    '{name}: no password needed':
+        '{name}: entra sin contraseña',
+    '{name}: another password':
+        '{name}: otra contraseña',
+    '{name}: other password dates':
+        '{name}: otras fechas de la contraseña',
+    '{name}: other details':
+        '{name}: otros datos',
+    '{user} logged in from {origin}':
+        '{user} entró desde {origin}',
+    '{user} became root with {exe}':
+        '{user} se hizo root con {exe}',
+    '{path} changed on the disk and the file system recorded no change':
+        '{path} cambió en el disco y el sistema de ficheros no apuntó ningún cambio',
+    'what the kernel gives to whoever reads {path} is not what is on the disk, and the file system recorded no change':
+        'lo que el núcleo da a quien lee {path} no es lo que hay en el disco, y el sistema de ficheros no apuntó ningún cambio',
+    ' · what changes: {lines}':
+        ' · qué cambia: {lines}',
+    ' · since it was last right ({when}): {who}':
+        ' · desde la última vez que estaba bien ({when}): {who}',
+    ' · it was last right on {when}':
+        ' · la última vez que estaba bien fue el {when}',
+    ' · it is still in memory':
+        ' · sigue en la memoria',
+    ' · the disk gives errors, and Arx leaves in memory what there is':
+        ' · el disco da errores, y Arx deja en la memoria lo que hay',
+    'what the kernel gives to whoever reads {path} is not what is on the disk, and that disk has given errors: the last change may not have been saved':
+        'lo que el núcleo da a quien lee {path} no es lo que hay en el disco, y ese disco ha dado errores: puede que el último cambio no se guardara',
+    ' · Arx leaves it in memory, because it may be the only good copy':
+        ' · Arx lo deja en la memoria, porque puede ser la única copia buena',
+    "if somebody changed this file, the change is only in memory and a reboot loses it: copy the file to another disk and check this one (its errors are in the kernel log). If nobody changed it, do not trust it: check it with your package manager and update the kernel":
+        'si alguien cambió este fichero, el cambio solo está en la memoria y al reiniciar se pierde: copia el fichero a otro disco y revisa este (sus errores están en el registro del núcleo). Si nadie lo cambió, no te fíes de él: compruébalo con tu gestor de paquetes y actualiza el núcleo',
+    'this file decides who gets in or who is root, and nobody changes it that way for a good reason. The sessions opened meanwhile may not be who they say: end the ones you do not know, update the kernel and reboot, and review what they did':
+        'este fichero decide quién entra o quién es root, y nadie lo cambia así por un buen motivo. Las sesiones abiertas mientras tanto pueden no ser de quien dicen: cierra las que no conozcas, actualiza el núcleo y reinicia, y revisa qué hicieron',
+    "root's programs run the code of this file, and nobody changes it that way for a good reason: only a kernel bug allows it. Update the kernel, reboot so that no process keeps it loaded, and check the file with your package manager":
+        'los programas de root ejecutan el código de este fichero, y nadie lo cambia así por un buen motivo: solo un fallo del núcleo lo permite. Actualiza el núcleo, reinicia para que ningún proceso lo tenga cargado y comprueba el fichero con tu gestor de paquetes',
+    'root runs this file or what it says, and nobody changes it that way for a good reason: only a kernel bug allows it. Update the kernel and reboot, and check what ran as root meanwhile':
+        'root ejecuta este fichero o lo que dice, y nadie lo cambia así por un buen motivo: solo un fallo del núcleo lo permite. Actualiza el núcleo y reinicia, y comprueba qué se ejecutó como root mientras tanto',
     '⚠ The maintenance pause goes on: pause.json could not be removed ({err}).':
         '⚠ La pausa de mantenimiento sigue: no se pudo quitar pause.json ({err}).',
     "{who} wrote {path}, one of Arx's units, with the gate's authorization":
