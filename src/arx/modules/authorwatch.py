@@ -473,10 +473,10 @@ def identity(pid: int, pidfd: int | None) -> dict:
             runs = [{**born, "comm": os.path.basename(exe)[:15] if exe else "?", "path": exe or "", "inode": 0}]
         if runs:
             r = runs[-1]
-            who.update({"exe": origin.full_path(r) or "?", "comm": r["comm"], "ppid": str(r["ppid"]), "uid": str(r["uid"]),
+            who.update({"exe": origin.program_path(r) or "?", "comm": r["comm"], "ppid": str(r["ppid"]), "uid": str(r["uid"]),
                         **{k: str(4294967295 if r[k] is None else r[k]) for k in ("auid", "ses")}})
     wall = time.time()
-    who["runs"] = [(wall - r["ago_s"], origin.full_path(r)) for r in runs]
+    who["runs"] = [(wall - r["ago_s"], origin.program_path(r)) for r in runs]
     return who
 
 

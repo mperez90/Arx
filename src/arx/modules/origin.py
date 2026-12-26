@@ -617,7 +617,7 @@ def program_of(pid: int, start: int, ktime: int) -> str | None:
         runs = execs_of(pid, start)
         before = [r for r in runs if r["ktime"] <= ktime]
         if before:
-            return full_path(before[-1]) or None
+            return program_path(before[-1]) or None
         born = born_of(pid, start)
         if born is None:
             return None if runs else _exe_now(pid, start)
@@ -655,6 +655,27 @@ def full_path(e: dict, proc: str = "/proc") -> str:
         if st is not None and st.st_ino == e["inode"]:
             return cand
     return path
+
+
+def program_path(e: dict) -> str:
+    """El fichero de lo ejecutado, sin enlaces, como lo dice /proc/<pid>/exe mientras el proceso vive: así un programa se
+    llama igual haya terminado o no. Solo si allí sigue ese mismo fichero; si no, la ruta con que se ejecutó."""
+    from arx.modules import fusefence
+    path = full_path(e)
+    if not path.startswith("/") or not e.get("inode"):
+        return path
+    fd = fusefence.safe_open(path, getattr(os, "O_PATH", 0))
+    if fd is None:
+        return path
+    try:
+        st = os.fstat(fd)
+        if st.st_ino != e["inode"] or not st.st_nlink:
+            return path
+        return os.readlink(f"/proc/self/fd/{fd}") if hasattr(os, "O_PATH") else os.path.realpath(path)
+    except OSError:
+        return path
+    finally:
+        os.close(fd)
 
 
 # ── quién tiene un socket ────────────────────────────────────────────────────

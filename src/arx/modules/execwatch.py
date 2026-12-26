@@ -1359,7 +1359,7 @@ def _from_kernel(ev: dict, ran: dict) -> None:
     parent = [e for e in _ran(ran["ppid"], ran["parent_start"]) if e["ktime"] <= ran["ktime"]]   # lo que era entonces
     if parent:
         from arx.modules import origin
-        ev["parent_exe"] = ev.get("parent_exe") or origin.full_path(parent[-1])
+        ev["parent_exe"] = ev.get("parent_exe") or origin.program_path(parent[-1])
         # el título de un sshd lo escribe él después de su exec: el del exec diría otra cosa de su fase
         if os.path.basename(parent[-1]["path"]) not in SSHD_PIECES:
             ev["parent_title"] = " ".join(parent[-1]["argv"])[:512].strip()
@@ -1393,7 +1393,7 @@ def _from_ring(pid: int, root: str) -> list[dict]:
     out = []
     for e in reversed(fresh):
         from arx.modules import origin
-        ev = {"pid": pid, "start": start, "exe": os.path.realpath(origin.full_path(e)), "user": _user_name(e["uid"]), "unit": unit,
+        ev = {"pid": pid, "start": start, "exe": origin.program_path(e), "user": _user_name(e["uid"]), "unit": unit,
               "uid": e["uid"], "ppid": e["ppid"], "parent_exe": "", "parent_title": "", "parent_user": "",
               "partial": True, "gone": True}
         _from_kernel(ev, e)

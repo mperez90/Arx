@@ -1002,6 +1002,8 @@ class FirewallOrderTests(unittest.TestCase):
         self.r = response
         self.calls = []
         self.show_added = ""
+        from arx.modules import flowwatch
+        self.cut = (0, 1)                    # las conexiones que se cerraron y las que siguen abiertas
         test = self
 
         def fake_run(argv, **kw):
@@ -1015,7 +1017,8 @@ class FirewallOrderTests(unittest.TestCase):
             return R()
         for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "_ufw_active", lambda: True),
                                  (response, "ssh_ports", lambda: {22}), (response, "_never_block_ips", lambda: set()),
-                                 (response, "_nft_setup", lambda: True), (response.subprocess, "run", fake_run)):
+                                 (response, "_nft_setup", lambda: True), (response.subprocess, "run", fake_run),
+                                 (flowwatch, "cut_peer", lambda *a: self.cut)):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -1045,6 +1048,13 @@ class FirewallOrderTests(unittest.TestCase):
         o = self.r.handle(self._ip(), enforce=True, cfg={})
         self.assertIn("ufw prepend deny from 203.0.113.7 comment arx", self.calls)   # 0.1.2 · estado: «arx» (7d)
         self.assertIn("solo para conexiones nuevas", o["status"])
+
+    def test_only_ufw_says_how_many_open_connections_were_closed(self):
+        self._tools("ufw")
+        self.cut = (2, 0)
+        o = self.r.handle(self._ip(), enforce=True, cfg={})
+        self.assertIn("conexiones abiertas suyas cerradas: 2", o["status"])
+        self.assertNotIn("solo para conexiones nuevas", o["status"])
 
     def test_only_ufw_never_overwrites_a_rule_of_the_admin(self):
         self._tools("ufw")

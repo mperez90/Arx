@@ -179,7 +179,7 @@ def _opened(rec: dict | None) -> dict | None:
     if not out.get("exe"):
         ran = origin.execs_of(rec["pid"], rec["start"])   # ya terminó: lo último que ejecutó
         if ran:
-            out["exe"] = origin.full_path(ran[-1])
+            out["exe"] = origin.program_path(ran[-1])
     out["arx"] = out.get("unit") in egress.OWN_UNITS
     return out
 

@@ -6,6 +6,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import shutil  # noqa: E402
 import socket  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -86,7 +87,7 @@ class WhatRan(Counted):
         born = origin.born_of(pid)
         self.assertIsNotNone(born)
         self.assertEqual(born["uid"], 0)
-        self.assertEqual(origin.program_of(pid, born["start"], time.monotonic_ns()), "/bin/sh")
+        self.assertEqual(origin.program_of(pid, born["start"], time.monotonic_ns()), os.path.realpath("/bin/sh"))
 
     def test_with_nobody_reading_the_lost_are_counted_and_nothing_waits(self):
         n = 6000
@@ -255,6 +256,15 @@ class WhoWroteIt(Counted):
                 self.assertEqual((w["uid"], w["via"]), ("0", "fanotify"))
         self.assertEqual(w["op"], "delete")
         self.assertIn(os.path.basename(rm), integrity.who(w))
+
+    def test_a_program_that_already_ended_has_the_name_of_its_file(self):
+        """Lanzado por un enlace: se dice el fichero, como en /proc mientras vivía."""
+        real, link = os.path.join(self.dir, "borra"), os.path.join(self.dir, "enlace")
+        shutil.copy2("/bin/rm", real)
+        os.symlink(real, link)
+        self.sh(f"{link} {self.file}; true")
+        w = self.last(self.file)
+        self.assertEqual((w["exe"], w["op"]), (real, "delete"), w)
 
     def test_a_folder_that_is_new_and_one_nobody_asked_for(self):
         self.sh(f"mkdir -p {self.tree}/a/b; echo q > {self.tree}/a/b/f; echo no > {self.dir}/nada; true")

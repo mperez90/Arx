@@ -110,6 +110,18 @@ class TheBook(WithOrigin):
             self.assertEqual(origin.full_path(e, os.path.join(d, "proc")), os.path.join(d, "x"))
             self.assertEqual(origin.full_path({**e, "inode": 1}, os.path.join(d, "proc")), "./x")
 
+    def test_the_program_is_its_file_and_not_the_link(self):
+        with tempfile.TemporaryDirectory() as d:
+            real, link = os.path.join(os.path.realpath(d), "real"), os.path.join(d, "link")
+            open(real, "w").close()
+            os.symlink(real, link)
+            e = {"path": link, "pid": 1, "ppid": 1, "inode": os.stat(real).st_ino}
+            self.assertEqual(origin.program_path(e), real)
+            for other in ({**e, "inode": 1}, {**e, "inode": 0}):                  # no es ese fichero, o no se sabe
+                self.assertEqual(origin.program_path(other), link)
+            os.unlink(real)
+            self.assertEqual(origin.program_path(e), link)
+
     def test_the_program_of_one_that_ran_nothing(self):
         self.put(an_exec(pid=10, start=5, path="/bin/bash", ktime=1000), an_exec(pid=10, start=5, path="/bin/otro", ktime=9000))
         born = {"start": 50, "ppid": 10, "parent_start": 5, "ktime": 5000}
@@ -319,6 +331,11 @@ class ClosedPorts(unittest.TestCase):
             self.assertEqual(sensors._closed_ports(False), {"203.0.113.5": {1, 2}})
 
     def test_they_feed_the_same_detector(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        env = mock.patch.dict(os.environ, ARX_STATE_DIR=d.name)                   # lo ya avisado es de esta prueba
+        env.start()
+        self.addCleanup(env.stop)
         for name, value in (("_scan_read", {"at": None, "nft": False}), ("_scan_from_nft", lambda: None),
                             ("_witness_ips", set)):
             patch(self, sensors, name, value)
