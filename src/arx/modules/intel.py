@@ -48,7 +48,7 @@ CATEGORIES = {
 COMMENT = {"auth_bruteforce": "brute force against {svc}", "credential_guessed": "brute force against {svc}",
            "port_scan": "port scan"}
 IP_KINDS = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "service_login_new", "credential_guessed",
-            "reverse_shell", "egress_profile")
+            "reverse_shell", "egress_profile", "data_out")
 
 _lock = threading.Lock()
 _jobs: queue.Queue = queue.Queue(maxsize=200)

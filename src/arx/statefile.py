@@ -233,6 +233,7 @@ _ENTRIES = (
     StateFile("license.json", "license"),
     StateFile("llm_locks.json", "response"),
     StateFile("llm_usage.json", "guard", run_overlay=True, lock="ai_day"),
+    StateFile("localnet.json", "localnet"),
     StateFile("logchain-certs.jsonl", "logchain", shape="jsonl"),
     StateFile("logchain-keysteps.json", "logchain"),
     StateFile("logchain.json", "logchain"),

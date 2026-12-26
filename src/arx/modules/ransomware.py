@@ -33,7 +33,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import fanfd, statsig, vitals
+from arx.modules import collect, fanfd, statsig, vitals
 from arx.textio import textlines
 from arx.statelock import serialized
 
@@ -41,7 +41,7 @@ FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x1, 0x2
 FAN_CLOSE_WRITE = 0x00000008
 FAN_OPEN = 0x00000020
 FAN_Q_OVERFLOW = 0x00004000
-FAN_MARK_ADD, FAN_MARK_FLUSH, FAN_MARK_MOUNT, FAN_MARK_FILESYSTEM = 0x1, 0x80, 0x10, 0x100
+FAN_MARK_ADD, FAN_MARK_REMOVE, FAN_MARK_FLUSH, FAN_MARK_MOUNT, FAN_MARK_FILESYSTEM = 0x1, 0x2, 0x80, 0x10, 0x100
 AT_FDCWD = -100
 FANOTIFY_METADATA_VERSION = 3
 _EVENT = struct.Struct("=IBBHQii")
@@ -229,6 +229,14 @@ def bait(pid: int, now: float | None = None, path: str | None = None) -> None:
         rec["dirs"].add(os.path.dirname(os.path.normpath(path)))
     for k in [k for k, v in _baited.items() if t - v["at"] > BAIT_MEMORY_S]:
         _baited.pop(k, None)
+
+
+def _gathered(what, *args) -> None:
+    """Lo que se apunta de quien junta datos; un fallo ahí no le quita al vigía su aviso."""
+    try:
+        what(*args)
+    except Exception as err:  # noqa: BLE001
+        vitals.swallowed("ransomware._gathered", err)
 
 
 def canary_touched(pid: int, now: float | None = None, directory: str | None = None) -> bool:
@@ -1249,6 +1257,7 @@ class Watch:
         self._who: dict[int, tuple[float, dict]] = {}
         self.canary_ids: set[tuple[int, int]] = set()
         self._canary_sig: tuple | None = None
+        self._temp = False                        # ¿marcados los temporales? (`mark_temp`)
         self.del_fd = -1                          # 0.1.2 (H7): el grupo de borrados (FAN_REPORT_FID)
         self.deletes = Deletes()
         self._mount_fds: dict[str, int] = {}      # punto de montaje marcado → descriptor (open_by_handle_at)
@@ -1354,6 +1363,28 @@ class Watch:
             _watch.update(since=None, roots=())
         elif _watch.get("since") is None or _watch.get("roots") != tuple(self.roots):
             watched_since(self.roots, t_mark)
+
+    def mark_temp(self, libc) -> None:
+        """Los temporales que viven en su propio sistema de ficheros, solo mientras alguien recorre datos de otros: ahí se
+        suele dejar el archivo antes de mandarlo."""
+        want = collect.wants_temp()
+        if want == self._temp:
+            return
+        self._temp = want
+        devs = set()
+        for m in watch_mounts(self.roots + system_roots()):
+            try:
+                devs.add(os.stat(m).st_dev)
+            except OSError:
+                pass
+        for m in ("/tmp", "/var/tmp", "/dev/shm"):
+            try:
+                if os.stat(m).st_dev in devs or not os.path.ismount(m):
+                    continue               # ya lo cubre la marca de los datos
+            except OSError:
+                continue
+            libc.fanotify_mark(self.fd, (FAN_MARK_ADD if want else FAN_MARK_REMOVE) | FAN_MARK_FILESYSTEM, FAN_CLOSE_WRITE, AT_FDCWD,
+                               os.fsencode(m))
 
     def mark_deletes(self, libc) -> None:
         """Las marcas de sistema de ficheros del grupo de borrados (las raíces de datos y las del sistema; lo de fuera se
@@ -1687,8 +1718,11 @@ class Watch:
                 st = os.fstat(efd)
                 if pid != os.getpid() and (st.st_dev, st.st_ino) in self.canary_ids:
                     bait(pid, path=path)   # leyó un cebo: lo que cifre a su lado ya basta
+                    _gathered(collect.baited, pid, path)   # 0.1.3: y si abre los de varias carpetas, recorre los datos
                     _state["baited"] = _state.get("baited", 0) + 1
                 return
+            if mask & FAN_CLOSE_WRITE:
+                _gathered(collect.wrote, efd, pid, path)   # 0.1.3: un archivo o un volcado, por cómo empieza
         except OSError:
             return
         finally:
@@ -1862,6 +1896,7 @@ class Watch:
         if now - self._marked_at >= MARK_EVERY_S:
             self._marked_at = now
             self.mark(libc)   # montajes nuevos (un disco de datos que se monta después)
+        self.mark_temp(libc)
         if now - self._canary_at >= CANARY_CHECK_S:
             self._canary_at = now
             if self._canaries_moved():

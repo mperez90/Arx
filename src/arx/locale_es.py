@@ -15628,6 +15628,144 @@ ES = {
         'el gestor de paquetes los ejecuta como root la próxima vez que actualice, quite o configure ese paquete. Antes de eso, recupera los originales con  apt-get download  y  dpkg-deb -e  (o  dnf reinstall ); si los editaste tú:  sudo arx accept',
     'rpm scriptlets and triggers':
         'guiones y disparadores de rpm',
+    '{name}, valid until {until}':
+        '{name}, válida hasta {until}',
+    'this server now trusts the self-signed certificate {ca}, in {path} (SHA-256 {fp}…)':
+        'este servidor acepta ahora el certificado autofirmado {ca}, en {path} (SHA-256 {fp}…)',
+    'it is not an authority: it only vouches for its own names ({names})':
+        'no es una autoridad: solo vale para sus propios nombres ({names})',
+    'this server now trusts a new certificate authority: {ca}, in {path} (SHA-256 {fp}…)':
+        'este servidor confía ahora en una autoridad de certificación nueva: {ca}, en {path} (SHA-256 {fp}…)',
+    'whoever holds the key of a trusted authority can sign a certificate for any name, and programs here (package managers, git, payment clients) will accept it without a warning':
+        'quien tenga la llave de una autoridad de confianza puede firmar un certificado para cualquier nombre, y los programas de aquí (gestores de paquetes, git, clientes de pago) lo aceptarán sin avisar',
+    'added by {account} in a work window':
+        'la añadió {account} en una ventana de trabajo',
+    'the package {pkg} brought it, and it does not come from a signed repository, or it was written while it was being installed':
+        'la trajo el paquete {pkg}, que no viene de un repositorio firmado, o se escribió mientras se instalaba',
+    'no package brought it and no work window covers it':
+        'no la trajo ningún paquete ni la cubre ninguna ventana de trabajo',
+    ' (written by {exe})':
+        ' (lo escribió {exe})',
+    'it has already expired':
+        'ya ha caducado',
+    "a Java trust store that was not there before, {path}, accepts {n} authorities this server's own list does not have: {names}":
+        'un almacén de confianza de Java que antes no estaba, {path}, acepta {n} autoridades que no están en la lista del servidor: {names}',
+    'only the programs that run with that Java use it; what it already brought is taken as its normal list, and what is added later is reported one by one':
+        'solo lo usan los programas que corren con ese Java; lo que ya traía se toma como su lista normal, y lo que se añada después se avisa uno a uno',
+    'the Java trust store {path} changed and Arx can no longer read which authorities it accepts':
+        'el almacén de confianza de Java {path} cambió y Arx ya no puede leer qué autoridades acepta',
+    'its password is not the usual one or its format is not known; list it with  keytool -list -cacerts  and compare':
+        'su contraseña no es la habitual o su formato no se conoce; lístalo con  keytool -list -cacerts  y compáralo',
+    'this server no longer trusts {n} certificate authority(ies) it used to: {names}':
+        'este servidor ya no confía en {n} autoridad(es) de certificación en las que confiaba: {names}',
+    'no package update did it; programs that relied on them will reject those certificates':
+        'no lo hizo ninguna actualización de paquetes; los programas que contaban con ellas rechazarán esos certificados',
+    '{n} certificate authority(ies) that no package brought were already trusted here and count as normal: {names}':
+        'ya había aquí {n} autoridad(es) de certificación de confianza que no trajo ningún paquete, y cuentan como normales: {names}',
+    "an organisation's own authority is usual; one that nobody recognises is worth removing":
+        'una autoridad propia de la organización es habitual; una que nadie reconoce conviene quitarla',
+    'if nobody here added it, delete its file and rebuild the list (update-ca-certificates --fresh, or update-ca-trust; keytool -delete for Java), and look at who wrote it; if it is yours, accept it':
+        'si nadie de aquí la añadió, borra su fichero y rehaz la lista (update-ca-certificates --fresh, o update-ca-trust; keytool -delete en Java), y mira quién la escribió; si es vuestra, acéptala',
+    'if nobody removed it on purpose, install the ca-certificates package again':
+        'si nadie la quitó a propósito, reinstala el paquete ca-certificates',
+    "the gateway {ip} on {iface} now answers from another machine: {mac} (it was {old})":
+        "la pasarela {ip} de {iface} contesta ahora desde otra máquina: {mac} (era {old})",
+    ". That machine also has the address {others}":
+        ". Esa máquina tiene también la dirección {others}",
+    "a replaced router looks like this, and it is said once. If nobody changed it, somebody on this network may be reading what this server sends":
+        "un router cambiado se ve así, y se dice una vez. Si nadie lo cambió, alguien de esta red puede estar leyendo lo que manda este servidor",
+    "two machines take turns answering as the gateway {ip} on {iface}: the usual one, {old}, and {mac}":
+        "dos máquinas contestan por turnos como la pasarela {ip} de {iface}: la de siempre, {old}, y {mac}",
+    "a router that is replaced does not come back: this is how traffic is made to pass through another machine. Find the machine with that address, and until then use only encrypted connections":
+        "un router que se cambia no vuelve: así se hace pasar el tráfico por otra máquina. Busca la que tiene esa dirección y, mientras, usa solo conexiones cifradas",
+    "another machine announces itself on {iface} as an IPv6 gateway: {ip} ({mac}). The one there was, {first}, is still announced":
+        "otra máquina se anuncia en {iface} como pasarela de IPv6: {ip} ({mac}). La que había, {first}, se sigue anunciando",
+    "a second router looks like this, and it is said once. Any machine on the network can announce itself, and part of the traffic would go through it":
+        "un segundo router se ve así, y se dice una vez. Cualquier máquina de la red puede anunciarse, y parte del tráfico pasaría por ella",
+    "another machine now gives {iface} its network settings by DHCP: {server} (it was {old}). Gateway: {gw}. DNS: {dns}":
+        "otra máquina da ahora a {iface} su configuración de red por DHCP: {server} (era {old}). Pasarela: {gw}. DNS: {dns}",
+    "a new router or a move to another network looks like this, and it is said once. Whoever gives these settings decides where the traffic goes and who answers the names":
+        "un router nuevo o el paso a otra red se ven así, y se dice una vez. Quien da esta configuración decide por dónde va el tráfico y quién resuelve los nombres",
+    "{server} gives {iface} its network settings by DHCP and sends the traffic to {gw}, while the gateway of always, {old}, is still answering":
+        "{server} da a {iface} su configuración de red por DHCP y manda el tráfico a {gw}, mientras la pasarela de siempre, {old}, sigue contestando",
+    "nobody replaced the router: another machine on this network is taking its place. Find it, and give this server a fixed address and gateway if you can":
+        "nadie cambió el router: otra máquina de esta red ocupa su sitio. Búscala y, si puedes, da a este servidor una dirección y una pasarela fijas",
+    "{iface} is now taking in all the traffic of its network, not only its own. With a socket for that: {who}":
+        "{iface} recoge ahora todo el tráfico de su red, no solo el suyo. Con un socket para eso: {who}",
+    "{iface} is now taking in all the traffic of its network, not only its own, and no program shows as the one that asked for it":
+        "{iface} recoge ahora todo el tráfico de su red, no solo el suyo, y ningún programa aparece como quien lo pidió",
+    "a network monitor and whoever diagnoses a fault do this; so does a program that collects other machines' passwords":
+        "lo hacen un monitor de red y quien busca una avería; también un programa que recoge contraseñas de otras máquinas",
+    "if somebody replaced the router, nothing to do; if not, find the machine with that address on the switch":
+        "si alguien cambió el router, no hay que hacer nada; si no, busca en el conmutador la máquina con esa dirección",
+    "find the machine with that address (the switch says on which port it is) and take it off the network; a fixed entry for the real gateway (ip neigh replace ... nud permanent) protects this server meanwhile":
+        "busca la máquina con esa dirección (el conmutador dice en qué puerto está) y sácala de la red; una entrada fija para la pasarela de verdad (ip neigh replace ... nud permanent) protege este servidor mientras tanto",
+    "check that the gateway and the DNS servers it gave are yours":
+        "comprueba que la pasarela y los servidores DNS que dio son los vuestros",
+    "take that DHCP server off the network, renew the address and check the gateway and the DNS servers":
+        "saca de la red ese servidor DHCP, renueva la dirección y comprueba la pasarela y los servidores DNS",
+    "find out which program asked for it (ss -0 -p shows who has a packet socket); if it is your monitor, accept it":
+        "averigua qué programa lo pidió (ss -0 -p enseña quién tiene un socket de paquete); si es vuestro monitor, acéptalo",
+    "the package {pkg}, in an install with {tool}":
+        "el paquete {pkg}, en una instalación con {tool}",
+    "a program started by an install with {tool}":
+        "un programa lanzado por una instalación con {tool}",
+    " (project {dir})":
+        " (proyecto {dir})",
+    "{who}{where} read credentials that are not the project's: {files}":
+        "{who}{where} leyó credenciales que no son del proyecto: {files}",
+    ", and left something that starts by itself: {files}":
+        ", y dejó algo que arranca solo: {files}",
+    ", and then connected to {dest}":
+        ", y después conectó con {dest}",
+    "installing dependencies runs their code with the account that installs them, and none of it needs those files: a package that reads them can be a hijacked one":
+        "instalar dependencias ejecuta su código con la cuenta que las instala, y ninguna necesita esos ficheros: un paquete que los lee puede ser uno secuestrado",
+    "{who}{where} left something that starts by itself: {files}":
+        "{who}{where} dejó algo que arranca solo: {files}",
+    ", and connected to {dest}":
+        ", y conectó con {dest}",
+    "a dependency is used by the project that asks for it; it has no reason to start with the server or with a login":
+        "una dependencia la usa el proyecto que la pide; no tiene por qué arrancar con el servidor ni al iniciar sesión",
+    "{who}{where} connected to a destination that {tool} did not use here: {dest}":
+        "{who}{where} conectó con un destino que {tool} no usaba aquí: {dest}",
+    "some packages download their binaries when they are installed; it is said once and becomes known":
+        "algunos paquetes descargan sus binarios al instalarse; se dice una vez y queda conocido",
+    "check that version of the package (when it was published, by whom); if you do not trust it, remove it, install with the scripts off (npm ci --ignore-scripts) and change the credentials it read":
+        "comprueba esa versión del paquete (cuándo se publicó y quién); si no te fías, quítalo, instala con los guiones apagados (npm ci --ignore-scripts) y cambia las credenciales que leyó",
+    "look at that file: if the package has no reason to put it there, remove the file and the package; if it is yours, accept it":
+        "mira ese fichero: si el paquete no tiene por qué dejarlo ahí, quita el fichero y el paquete; si es tuyo, acéptalo",
+    "check that the package downloads something from there (its documentation says it)":
+        "comprueba que el paquete descarga algo de ahí (lo dice su documentación)",
+    "dumped a database with {tool}":
+        "volcó una base de datos con {tool}",
+    "packed {what} with {tool}":
+        "empaquetó {what} con {tool}",
+    "created an archive with {tool}":
+        "creó un archivo comprimido con {tool}",
+    "read data files in many folders with {tool} ({what})":
+        "leyó ficheros de datos de muchas carpetas con {tool} ({what})",
+    " into {file}":
+        " en {file}",
+    "{who} {did}":
+        "{who} {did}",
+    "{who} {did}, and then sent {size} to a destination it does not use: {dest}":
+        "{who} {did}, y después mandó {size} a un destino que no usa: {dest}",
+    "; Arx has been noting where this server sends data for less than a week, so a job that was already here is said once: if it is one of yours, there is nothing to do":
+        "; Arx lleva menos de una semana apuntando a dónde manda datos este servidor, así que una tarea que ya estaba aquí se dice una vez: si es una de las tuyas, no hay que hacer nada",
+    "two machines take turns giving {iface} its network settings by DHCP: the usual one, {old}, and {server}, which sends the traffic to {gw}":
+        "dos máquinas se turnan para dar por DHCP su configuración de red a {iface}: la de siempre, {old}, y {server}, que manda el tráfico a {gw}",
+    "a new router whose old one is still switched on looks like this, and so does a machine that takes its place. If nobody changed the router, find the machine with that address":
+        "así se ve un router nuevo con el viejo todavía encendido, y también una máquina que se pone en su lugar. Si nadie cambió el router, busca la máquina que tiene esa dirección",
+    "gathering the data, packing it and sending it to a new place is how the data of a server is taken; the first run of a new backup or a move to another server looks the same":
+        "juntar los datos, empaquetarlos y mandarlos a un sitio nuevo es como se llevan los datos de un servidor; la primera vez de una copia de seguridad nueva o un traslado a otro servidor se ven igual",
+    "going through the data and then sending a lot to a new place can be a copy of it leaving; the first run of a new backup looks the same":
+        "recorrer los datos y después mandar mucho a un sitio nuevo puede ser una copia de ellos que sale; la primera vez de una copia de seguridad nueva se ve igual",
+    "a backup and an export do this; it is said once for each account and tool, and what matters is where it goes next":
+        "una copia de seguridad y una exportación hacen esto; se dice una vez por cuenta y herramienta, y lo que importa es a dónde va después",
+    "if it is a new backup or a move of yours, accept the destination; if not, contain that account, block the destination, and take what was packed as known by others: change the passwords and keys in it":
+        "si es una copia nueva o un traslado tuyo, acepta el destino; si no, contén esa cuenta, bloquea el destino y da lo empaquetado por conocido por otros: cambia las contraseñas y claves que haya dentro",
+    "nothing to do if it is your backup or your export":
+        "nada que hacer si es tu copia de seguridad o tu exportación",
     '⚠ The maintenance pause goes on: pause.json could not be removed ({err}).':
         '⚠ La pausa de mantenimiento sigue: no se pudo quitar pause.json ({err}).',
     "{who} wrote {path}, one of Arx's units, with the gate's authorization":

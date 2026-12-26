@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "src"))
 sys.path.insert(0, HERE)
 
 from arx import config, consensus, jury  # noqa: E402
-from arx.modules import attack, beacon, intrusion, nftnl  # noqa: E402
+from arx.modules import attack, beacon, intrusion, nftnl, volume  # noqa: E402
 from _nft_listing import listing  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -103,6 +103,9 @@ class Statistics(unittest.TestCase):
             return [{"key": k, "counter": (0, counts[k])} for k in sets.get(name, [])] if name in sets else []
         real_elems, real_decode = nftnl.set_elements, beacon.decode
         nftnl.set_elements = fake
+        once = mock.patch.object(volume, "counts_twice", return_value=False)
+        once.start()
+        self.addCleanup(once.stop)
         beacon.decode = lambda name, key: key
         try:
             beacon.read_kernel(NOW)

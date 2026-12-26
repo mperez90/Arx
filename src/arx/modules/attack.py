@@ -130,6 +130,14 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "egress_lasting": ("T1071",),   # 0.1.2 · egreso: un destino a todas horas, sin ritmo
     "egress_volume": ("T1041", "T1030"),    # y mucho más enviado en un día de lo que ese actor le manda
     "net_tunnel": ("T1572", "T1090"),    # 0.1.3: un túnel del núcleo hacia otra máquina
+    "ca_root_new": ("T1553.004",), "ca_root_gone": ("T1553.004",),   # 0.1.3: en qué autoridades confía el servidor
+    # 0.1.3: lo que hace una instalación de dependencias además de instalar
+    "dep_install_secrets": ("T1195.001", "T1552.001"), "dep_install_persist": ("T1195.001", "T1546"),
+    "dep_install_dest": ("T1195.001",),
+    "data_out": ("T1005", "T1560", "T1048"), "data_gathered": ("T1005", "T1560"),   # 0.1.3: datos juntados y mandados fuera
+    # 0.1.3: la red de al lado: la pasarela, quién da la dirección y una interfaz que lo escucha todo
+    "gateway_changed": ("T1557.002",), "gateway_contested": ("T1557.002",), "dhcp_changed": ("T1557.003",),
+    "dhcp_rogue": ("T1557.003",), "iface_promiscuous": ("T1040",),
     "box_address": ("T1557",),    # 0.1.3: un contenedor con la dirección de red de otro
     "raw_socket": ("T1040", "T1095"),    # 0.1.3: un socket de paquete o crudo en un servicio que no lo tenía
     "learned_bad": ("T1071",),   # 0.1.2 · egreso: lo aprendido, vuelto a contrastar

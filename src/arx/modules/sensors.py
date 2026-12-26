@@ -62,7 +62,8 @@ CFG_WATCH = ["/etc/apt", "/etc/yum.repos.d", "/etc/dnf", "/etc/pki/rpm-gpg",   #
              "/etc/environment.d", "/etc/ssh/sshrc", "/etc/gitconfig", "/etc/fstab",
              # 0.1.3 (F2): who wrote these too, for the per-account action log
              "/etc/ld.so.preload", "/etc/pam.d", "/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d",
-             "/etc/sudo.conf", "/usr/local/bin", "/usr/local/sbin"]
+             "/etc/sudo.conf", "/usr/local/bin", "/usr/local/sbin",
+             "/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source", "/etc/ca-certificates/trust-source"]
 # 0.1.3 (F2): who ran the package manager. dpkg and apt open its lock for writing once per run; the record carries
 # the loginuid and session the kernel gave at login (inherited through sudo), so a package log line is attributed
 # to the run that held the lock when it was written

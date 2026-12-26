@@ -34,6 +34,10 @@ MAX_REASONS = 20         # motivos por aviso (el resto se cuenta)
 # mucho 30 s: un `apt` largo no puede tapar un cambio, y el barrido normal sigue a su ritmo.
 DPKG_QUIET_S = 5.0
 DPKG_HOLD_MAX_S = 30.0
+# rehacer la lista de certificados la borra y la escribe entera, fichero a fichero: se avisa al acabar, una vez
+CERTS_DIR = "/etc/ssl/certs"
+CERTS_QUIET_S = 1.5
+CERTS_HOLD_MAX_S = 10.0
 
 IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE = 0x2, 0x4, 0x8
 IN_MOVED_FROM, IN_MOVED_TO, IN_CREATE, IN_DELETE = 0x40, 0x80, 0x100, 0x200
@@ -64,7 +68,10 @@ _WHOLE = ("/etc/sudoers.d", "/etc/cron.d", "/var/spool/cron/crontabs", "/etc/cro
           # W12: las reglas y los plugins de auditd
           "/etc/audit/rules.d", "/etc/audit/plugins.d",
           # 0.1.2: los parámetros del núcleo en el próximo arranque
-          "/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d")
+          "/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d",
+          # 0.1.3: las autoridades de certificación que se añaden a mano
+          "/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source/anchors",
+          "/etc/ca-certificates/trust-source/anchors", "/etc/ssl/certs")
 
 
 def _libc():
@@ -194,6 +201,7 @@ class _Watcher:
         self.stopping = False
         self.thread: threading.Thread | None = None
         self.last_dpkg: float | None = None  # último paso de dpkg visto (monotonic)
+        self.last_certs: float | None = None
 
     # -- vigilancias --
     def _add(self, path: str, mask: int) -> int | None:
@@ -326,14 +334,19 @@ class _Watcher:
                 continue
             if d == DPKG_DIR:
                 self.last_dpkg = time.monotonic()
+            if d == CERTS_DIR:
+                self.last_certs = time.monotonic()
             reasons.append(("dpkg:" if d == DPKG_DIR else "integrity:") + os.path.join(d, name))
         return reasons, rescan
 
-    def _due(self, first: float) -> float:
-        """Cuándo avisar de lo pendiente desde `first`: tras juntar la ráfaga y, si dpkg está en marcha, cuando calle."""
+    def _due(self, first: float, pending: list[str] | tuple = ()) -> float:
+        """Cuándo avisar de lo pendiente desde `first`: tras juntar la ráfaga y, si dpkg está en marcha, cuando calle. Si solo
+        han cambiado los certificados, cuando callen ellos; cualquier otro cambio no espera por ellos."""
         due = first + COALESCE_S
         if self.last_dpkg is not None:
             due = max(due, min(self.last_dpkg + DPKG_QUIET_S, first + DPKG_HOLD_MAX_S))
+        if self.last_certs is not None and pending and all(r.partition(":")[2].startswith(CERTS_DIR + "/") for r in pending):
+            due = max(due, min(self.last_certs + CERTS_QUIET_S, first + CERTS_HOLD_MAX_S))
         return due
 
     def _loop(self) -> None:
@@ -366,7 +379,7 @@ class _Watcher:
                         pass
             if pending:
                 first = first if first is not None else time.monotonic()
-                due = self._due(first)
+                due = self._due(first, pending)
             if due is not None and time.monotonic() >= due:
                 notice = "; ".join(sorted(set(pending))[:MAX_REASONS])
                 extra = len(set(pending)) - MAX_REASONS

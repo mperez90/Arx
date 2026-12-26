@@ -900,7 +900,8 @@ COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_cli
                 "ssh_tunnels", "sensor_busy", "egress_lasting", "egress_volume", "learned_odd",
                 "web_page_modified", "web_memory_code")
 # 0.1.2 · interruptores: lo que calla la auditoría y lo que actúa antes que el cortafuegos
-GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels", "raw_sockets", "box_addresses")
+GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels", "raw_sockets", "box_addresses", "dep_installs",
+                "data_gathering")
 
 
 _seal_sig: list = [None]
@@ -977,7 +978,7 @@ def accept(key: str, item: str) -> bool:
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
                    "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
                    "service_logins", "pkg_trust", "kernel_exempt", "suid_pairs", "root_unexplained", "secret_readers",
-                   "python_modules", "process_code", "auth_libraries", *GROUPED_SETS,
+                   "python_modules", "process_code", "auth_libraries", "ca_roots", "local_network", *GROUPED_SETS,
                    *COB_RED_SETS) and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):

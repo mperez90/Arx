@@ -46,14 +46,14 @@ _COMPOSED = re.compile(r"^br-[0-9a-f]{12}$")   # una red de Docker con nombre pr
 # los puentes que solo tienen contenedores: se cuentan también vacíos, para no perder el primer minuto del primero
 _THEIRS = re.compile(r"^(docker\d+|podman\d+|cni\d+|(lxc|lxd|incus)br\d+|br-[0-9a-f]{12})$")
 
-_state: dict = {"links": {}, "places": {}, "who": {}, "last": {}, "lost": {}, "crowd": {}, "sock": None, "news": None}
+_state: dict = {"links": {}, "places": {}, "who": {}, "last": {}, "lost": {}, "crowd": {}, "sock": None, "news": None, "near": None}
 
 
 def reset() -> None:
-    for k in ("sock", "news"):
+    for k in ("sock", "news", "near"):
         if _state[k] is not None:
             _state[k].close()
-    _state.update(links={}, places={}, who={}, last={}, lost={}, crowd={}, sock=None, news=None)
+    _state.update(links={}, places={}, who={}, last={}, lost={}, crowd={}, sock=None, news=None, near=None)
 
 
 # ── netlink ──────────────────────────────────────────────────────────────────
