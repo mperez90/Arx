@@ -4968,6 +4968,7 @@ class Keeper:
 
     def __init__(self, cfg: dict | None, watch_path=None):
         self.cfg = cfg or {}
+        self.started_mono = time.monotonic()
         self._starting = True          # lo que cambie del estado hasta el final de aquí se rehace igual de lo leído
         # un gate que arranca a mitad de un apagado que seguía el anterior (su marca en /run): el disco reposa desde ya,
         # antes de escribir nada, hasta que la primera vuelta del hilo que lo sigue decide (ver _resume)
@@ -5057,7 +5058,6 @@ class Keeper:
         self.package_stop_until = 0.0   # hasta cuándo vale lo que dijo el guardián al irse por el paquete de Arx
         self.confirms: dict = {}    # revisión S9: las peticiones de los canales, aquí y no en un fichero de root
         self.started = time.time()
-        self.started_mono = time.monotonic()
         self.files: dict = {}        # lo último autenticado de cada fichero vigilado (WATCHED)
         self.expect: dict = {}   # fichero de SERVICE_ONLY → {huella: monotonic} anunciada por el guardián antes
         self._baseline_files(against_seal=True)
@@ -9383,10 +9383,12 @@ class Keeper:
                 from arx.modules import kguard
                 paths = [p for p in list(fcaps)[:kguard.FCAPS_MAX] if isinstance(p, str)]
                 maps.set_fcaps(kguard.fcap_keys(paths))
-                if paths != getattr(self, "fcap_paths", None):
-                    self.fcap_paths = paths
+                if paths != getattr(self, "fcap_paths", None) or getattr(self, "_fcaps_due", False):
+                    self.fcap_paths, self._fcaps_due = paths, False
                     try:   # para el minuto 0 del próximo arranque: el gate vuelve a comprobar cada fichero al leerlo
                         config.write_json(config.state_dir() / FCAPS_STATE, {"paths": paths})
+                    except config.NotYet:
+                        self._fcaps_due = True      # se escribe con la vuelta siguiente del guardián
                     except OSError:
                         pass
         except OSError:
@@ -20707,6 +20709,8 @@ def guardian_leave_secrets(why: str | None = None) -> None:
                     for path in relay:
                         _release_gate_backend(path)
                     _relay_failed(sorted(relay), fail)
+        if held:
+            treeops.leaving()        # sus otros hilos dejan de quitar y poner sin pedirlo antes de que deje de constar
         for path, who, occ in held:
             try:
                 bpflsm.map_delete(who, mine)

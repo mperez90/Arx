@@ -18,6 +18,7 @@ import io  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -827,6 +828,21 @@ class TheGateWaitsToBeRegistered(unittest.TestCase):
         self.assertIs(k._starting, False)
         self.assertEqual(k._auth_started, k._auth_digest())
 
+    def test_it_waits_from_the_first_thing_it_does(self):
+        """Lo que pone al día del estado mientras arranca (Keeper.__init__) ya espera: con los árboles cerrados a este
+        gate no se intenta escribir nada, y queda para cuando esté registrado."""
+        seen, load = [], selfprotect.Keeper._load_auth
+
+        def loading(k, *a):
+            seen.append((k._trees_shut(), k._persist_auth()))
+            return load(k, *a)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"ARX_STATE_DIR": d, "ARX_CONFIG_DIR": d}), \
+                mock.patch.object(selfprotect.Keeper, "_me", lambda k: (1, 2)), \
+                mock.patch.object(selfprotect.Keeper, "_load_auth", loading):
+            k = selfprotect.Keeper({})
+            self.assertEqual((seen, [n for n in os.listdir(d) if n == "gate-auth.json"]), ([(True, False)], []))
+        self.assertTrue(k._auth_later)
+
     def test_its_mark_waits_out_of_the_trees(self):
         """Con los árboles cerrados a este gate, la marca de /run y ninguna en el disco; abiertos, las dos."""
         k = self.k
@@ -841,6 +857,43 @@ class TheGateWaitsToBeRegistered(unittest.TestCase):
                 self.shut = False
                 k._write_unsaved_mark()
                 self.assertTrue(os.path.exists(disk))
+
+    def test_what_replaces_a_file_of_the_trees_waits_too(self):
+        """Todo lo que el gate pone encima de un fichero de esos árboles (config): sin registrar ni se intenta (nada en el
+        disco) y quien lo escribe lo repite; registrado, se escribe. Lo de fuera de los árboles, siempre."""
+        from arx import config
+        self.addCleanup(config.hold_writes, None)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"ARX_STATE_DIR": d + "/s", "ARX_CONFIG_DIR": d + "/c"}):
+            paths = [os.path.join(d, n, "x.json") for n in ("s", "c", "run")]
+            for p in paths:
+                os.mkdir(os.path.dirname(p))
+                config.write_json(p, {"n": 0})
+            config.hold_writes(self.k._trees_shut)
+            before = [sorted(os.listdir(os.path.dirname(p))) for p in paths]
+            for p in paths[:2]:
+                for write in (lambda: config.write_json(p, {"n": 1}), lambda: config.write_file(p, "1"),
+                              lambda: config.writing(p).__enter__()):
+                    self.assertRaises(config.NotYet, write)
+                self.assertEqual(config.read_json(p, None), {"n": 0})
+            config.write_json(paths[2], {"n": 1})
+            self.assertEqual([sorted(os.listdir(os.path.dirname(p))) for p in paths], before)
+            self.assertEqual(config.read_json(paths[2], None), {"n": 1})
+            self.shut = False
+            for p in paths[:2]:
+                config.write_json(p, {"n": 1})
+                self.assertEqual(config.read_json(p, None), {"n": 1})
+
+    def test_the_writer_repeats_it_without_calling_it_a_failure(self):
+        from arx import config
+        from arx.modules import gate
+        w = gate._Writer(mock.Mock())
+        w.status_at = float("inf")
+        with mock.patch("builtins.print") as said:
+            w.failed(config.NotYet(1, "not yet"))
+            said.assert_not_called()
+            self.assertLess(w.status_at, gate.time.monotonic() + gate.WRITER_RETRY_S + 1)
+            w.failed(OSError(28, "full"))
+            said.assert_called_once()
 
     def test_no_leave_is_given_before_the_programs_count_on_it(self):
         """Recién adoptado el conjunto, `lead` aún dice el gate anterior: la autorización no serviría, y se contesta «set»
@@ -1001,6 +1054,91 @@ class ALeaveThatNoLongerHolds(unittest.TestCase):
                     mock.patch.object(treeops, "_awaited", lambda: True), mock.patch.object(treeops.time, "sleep"):
                 treeops.replace("/etc/x", "/etc/y", b"", put)
             self.assertEqual(done, [1])
+
+
+class TheGuardianThatLeaves(unittest.TestCase):
+    """Al irse por una salida aceptada quita su registro de los conjuntos con sus hilos aún trabajando: desde ahí lo que
+    quiten o pongan se pide al gate, y sin su permiso ni se intenta."""
+
+    def setUp(self):
+        self.shut, self.answer, self.asked = True, None, []
+        known, gone = list(treeops._known), list(treeops._left)
+        self.addCleanup(lambda: (treeops._known.__setitem__(slice(None), known),
+                                 treeops._left.__setitem__(slice(None), gone)))
+        treeops._known[0], treeops._left[0] = os.getpid(), 0
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = os.path.join(d.name, "x")
+        open(self.path, "w").close()
+
+        def ask(req, *a, **k):
+            self.asked.append(req["op"])
+            return self.answer
+        for obj, name, new in ((treeops.os, "geteuid", lambda: 0), (selfprotect, "in_own_unit", lambda u: False),
+                               (treeops, "protected", lambda p: True), (treeops, "in_tmp", lambda p: False),
+                               (selfprotect, "known_to_gate", lambda *a: True), (selfprotect, "ask_gate", ask),
+                               (bpflsm, "secret_sets", lambda: ["/sys/fs/bpf/arx-sec-1"]),
+                               (bpflsm, "trees_closed_to", lambda *a: self.shut),
+                               (selfprotect, "_stat", lambda pid: (1, 5))):
+            p = mock.patch.object(obj, name, new, create=True)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_while_it_is_registered_nothing_is_asked(self):
+        self.assertTrue(treeops.remove(self.path))
+        self.assertEqual(self.asked, [])
+
+    def test_once_it_leaves_it_asks_and_without_leave_nothing_is_tried(self):
+        treeops.leaving()
+        for self.answer in (None, {"ok": False, "why": "set"}, {"ok": False, "why": "grant"}):
+            with mock.patch.object(treeops.os, "unlink") as unlink, self.assertRaises(treeops.Refused):
+                treeops.remove(self.path)
+            unlink.assert_not_called()
+        self.answer = {"ok": True}
+        self.assertTrue(treeops.remove(self.path))
+        self.assertEqual(self.asked, ["tree_remove"] * 4)
+
+    def test_with_the_trees_open_it_is_done(self):
+        treeops.leaving()
+        self.shut = False
+        self.assertTrue(treeops.remove(self.path))
+
+    def test_who_was_about_to_do_it_asks_too(self):
+        """El hilo que ya había mirado que no hacía falta pedirlo, y el registro se fue antes de hacerlo."""
+        did, asks = [], []
+
+        def ask():
+            asks.append(1)
+            if len(asks) == 1:
+                treeops.leaving()
+                return False
+            raise treeops.Refused("x", "wait")
+        with self.assertRaises(treeops.Refused):
+            treeops._with_leave(ask, lambda: did.append(1))
+        self.assertEqual((len(asks), did), (2, []))
+
+    def test_it_waits_for_what_is_being_done(self):
+        """Lo que un hilo está quitando termina antes de que se dé por ido."""
+        seen = []
+
+        def do():
+            t = threading.Thread(target=treeops.leaving)
+            t.start()
+            t.join(0.1)
+            seen.append(treeops._left[0])
+            self.addCleanup(t.join)
+        treeops._with_leave(lambda: False, do)
+        self.assertEqual(seen, [0])
+
+    def test_leaving_comes_before_its_entry_goes(self):
+        order = []
+        with mock.patch.object(selfprotect, "_guard_registered", lambda p: True), \
+                mock.patch.object(bpflsm, "obj_get", lambda *a: os.open(os.devnull, os.O_RDONLY)), \
+                mock.patch.object(treeops, "leaving", lambda: order.append("leaving")), \
+                mock.patch.object(bpflsm, "map_delete", lambda *a: order.append("who")), \
+                mock.patch.object(selfprotect, "vacate_if_dead", lambda *a: None):
+            selfprotect.guardian_leave_secrets()
+        self.assertEqual(order, ["leaving", "who"])
 
 
 class ASetThatWillNeverHaveRoom(unittest.TestCase):

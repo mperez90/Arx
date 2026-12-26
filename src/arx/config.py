@@ -1987,6 +1987,28 @@ class NotDurable(OSError):
     (`note_unwritable`): quien tenga otra cosa que cuadra con lo nuevo sigue adelante; deshacerla la descuadraría."""
 
 
+class NotYet(PermissionError):
+    """Lo de Arx que este proceso aún no puede cambiar (hold_writes): no es un fallo del disco; quien escribe lo repite."""
+
+
+_hold: list = [None]
+
+
+def hold_writes(closed) -> None:
+    """En el gate: `closed()` es cierto mientras aún no consta en el conjunto que guarda los árboles de Arx. Hasta entonces, poner
+    algo encima de un fichero de esos árboles ni se intenta: NotYet, y se escribe en la vuelta siguiente. None lo quita."""
+    _hold[0] = closed
+
+
+def _may_replace(path: Path) -> None:
+    closed = _hold[0]
+    if closed is None or not os.path.lexists(path):
+        return
+    p = os.path.abspath(path)
+    if any(p.startswith(f"{t}/") for t in (standing_state_dir(), standing_config_dir())) and closed():
+        raise NotYet(errno.EPERM, "the gate is not registered yet", p)
+
+
 def write_all(fd: int, data: bytes) -> None:
     """Todo `data`: `os.write` puede quedarse corto sin lanzar (el disco se llena a mitad), y lo dice la escritura siguiente."""
     view = memoryview(data)
@@ -2067,6 +2089,7 @@ def writing(path, mode: int = 0o600):
     """Como `write_file`, para lo que llega por trozos (una descarga): da el fichero temporal abierto y, al salir del bloque,
     lo lleva al disco y lo pone en su sitio. Si el bloque lanza, `path` sigue como estaba y del temporal no queda nada."""
     path = Path(path)
+    _may_replace(path)
     tmp = _whole_temp(path, b"", mode)
     try:
         with open(tmp, "r+b") as f:
@@ -2086,6 +2109,7 @@ def write_file(path, data: bytes | str, mode: int = 0o600) -> None:
     mismo directorio → fsync → rename → fsync del directorio. Nunca hay un instante con medio contenido; si algo falla lanza, y
     lo de antes sigue entero (con `NotDurable`, el fichero ya es el nuevo)."""
     path = Path(path)
+    _may_replace(path)
     tmp = _whole_temp(path, data, mode)
     try:
         os.replace(tmp, path)
@@ -2393,6 +2417,7 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
             _forget_overlay(key)
         return True, False
     try:
+        _may_replace(path)
         tmp = _whole_temp(path, raw, 0o600)
         try:
             first = False
