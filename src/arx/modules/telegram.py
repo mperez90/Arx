@@ -904,7 +904,7 @@ def set_mode(mode: str) -> str:
     guardián (retry_pending_mode). Devuelve «ok», «pending», «refused» (U2: el gate no lo tomó; se mira su respuesta,
     como en config set) o «silent»: el gate manda y no contesta. «Observar» sin que el gate lo tome no vale: el fichero
     vuelve a ser el de antes, como hace config set con lo que afloja."""
-    from arx import accounts
+    from arx import accounts, treeops
     accounts.last_announced("mode", forget=True)
     path, hardens = _mode_path(), bool(_MODES.get(mode))
     try:
@@ -920,7 +920,7 @@ def set_mode(mode: str) -> str:
                     if before:
                         config.write_json(path, before)
                     else:
-                        path.unlink(missing_ok=True)
+                        treeops.remove(path)
     except config.LockTimeout:
         _PENDING["mode"] = mode
         return "pending"
