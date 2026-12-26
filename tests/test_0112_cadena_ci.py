@@ -59,7 +59,7 @@ class ReleaseGates(unittest.TestCase):
 
     def test_release_and_repos_need_the_labs(self):
         for job in ("release", "repos"):
-            for gate in ("build-package", "test-el", "root", "lab", "reproducible", "chain"):
+            for gate in ("test", "build-package", "test-el", "root", "kernels", "lab", "reproducible", "chain"):
                 self.assertIn(gate, needs(self.jobs[job]), (job, gate))
         self.assertIn("repos", needs(self.jobs["release"]))             # la release, después de firmar
 
@@ -102,7 +102,7 @@ class ReleaseGates(unittest.TestCase):
         self.assertIn("!cancelled()", cond)                                 # sin él, un «skipped» saltaría el job entero
         self.assertIn("needs.lab.result == 'success'", cond)
         self.assertIn("github.event_name == 'workflow_dispatch' && needs.lab.result == 'skipped'", cond)
-        for gate in ("build-package", "test-el", "root", "reproducible", "chain"):
+        for gate in ("test", "build-package", "test-el", "root", "kernels", "reproducible", "chain"):
             self.assertIn(f"needs.{gate}.result == 'success'", cond)
 
     def test_a_stable_tag_needs_the_key_ceremony_first(self):
