@@ -36,7 +36,8 @@ class Base(unittest.TestCase):
         self.patch(pkgaccounts, "_read", lambda p: self.files.get(p, ""))
         self.patch(pkgaccounts, "_signature", lambda: [hash(str(self.files))])
         self.patch(pkgaccounts, "_power_groups", lambda: {"sudo", "adm", "root", "docker"})
-        from arx.modules import doors
+        from arx.modules import doors, pkgdb
+        self.patch(pkgdb, "backend", lambda: "dpkg")   # el del ejemplo, no el del host que pasa la prueba
         self.patch(doors, "shadow_marks", lambda: {f[0]: "local:" + f[1] for f in
                                                   (x.split(":") for x in self.files["/etc/shadow"].splitlines())})
 
@@ -118,6 +119,9 @@ class Accounts(Base):
                 self.files = dict(saved)
 
     def test_one_field_that_does_not_match(self):
+        saved = dict(self.files)
+        self.patch(users, "sshd_settings", lambda root="": None)
+        self.patch(users, "sudo_scope", lambda root="": None)   # sin poder saber sus privilegios, un intérprete no vale
         for name, over in {
             "shell": {"passwd": "redis:x:111:112::/var/lib/redis:/bin/bash\n"},
             "shell vacía": {"passwd": "redis:x:111:112::/var/lib/redis:\n"},
@@ -136,10 +140,10 @@ class Accounts(Base):
             "administrador del grupo": {"gshadow": "redis:!:mpz:\n"},
         }.items():
             with self.subTest(name):
-                saved = dict(self.files)
+                self.files = dict(saved)
                 self.add(**over)
+                self.assertIsNotNone(pkgaccounts.snapshot())
                 self.assertIsNone(self.change())
-                self.files = saved
 
     def test_what_was_there_changed(self):
         for name, path, a, b in (("miembro de sudo", "/etc/group", "sudo:x:27:mpz", "sudo:x:27:mpz,redis"),
@@ -342,6 +346,12 @@ class Story(World):
         self.assertEqual(self.sweep(self.listen()), [])       # y no se repite
         self.assertEqual(self.accepted, [("services", "redis-server.service")])
         self.assertIsNone(intrusion.signal_of(out[0]) if hasattr(intrusion, "signal_of") else None)
+
+    def test_the_other_manager(self):
+        from arx.modules import pkgdb
+        with mock.patch.object(pkgdb, "backend", lambda: "rpm"):
+            out = self.sweep(self.service())
+        self.assertIn("(repositorio firmado; dnf, lanzado por mpz)", out[0]["detail"])
 
     def test_open_to_the_network(self):
         out = self.sweep(self.service(), self.listen("tcp 6379 all"))
