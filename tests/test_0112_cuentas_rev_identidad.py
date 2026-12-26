@@ -845,6 +845,7 @@ class V0c8_TheGateCacheExpires(unittest.TestCase):
 
     def setUp(self):
         self.addCleanup(selfprotect._unit_cache.update, {"on": False, "data": {}, "at": {}})
+        self.addCleanup(selfprotect._unit_since.clear)
         p = mock.patch.object(selfprotect, "_identity_units", lambda: selfprotect._UNITS)   # no las del equipo
         p.start()
         self.addCleanup(p.stop)
@@ -865,7 +866,13 @@ class V0c8_TheGateCacheExpires(unittest.TestCase):
     def test_the_gate_says_it_once_per_episode(self):
         import time
         selfprotect._unit_cache.update(on=True, data={}, at={})
+        selfprotect._unit_since.clear()
         k = selfprotect.Keeper({})
+        k._identity_events({})
+        self.assertEqual([e for e in k.events if e["action"] == "self_systemd_unreachable"], [])     # se acaba de preguntar
+        asked = time.monotonic() - selfprotect.UNIT_STALE_S - 1
+        self.assertEqual(set(selfprotect._unit_since), set(selfprotect._UNITS))
+        selfprotect._unit_since.update(dict.fromkeys(selfprotect._UNITS, asked))
         k._identity_events({})
         k._identity_events({})
         ev = [e for e in k.events if e["action"] == "self_systemd_unreachable"]

@@ -4239,8 +4239,9 @@ class SecretGuard:
                 fds["p_" + hook] = pfd
                 fds[link] = attach(pfd)
             if pin:
-                path = os.path.join(root or pin_root(), name or new_set_name())
-                os.mkdir(path, 0o700)
+                spot = os.path.join(root or pin_root(), name or new_set_name())
+                os.mkdir(spot, 0o700)
+                path = spot                # suyo solo desde aquí: uno que ya estaba no se quita si algo falla
                 st = os.stat(path)
                 kdev = kernel_dev(st.st_dev)
                 map_update(fds["pins"], file_key(kdev, st.st_ino), struct.pack("<I", 1))

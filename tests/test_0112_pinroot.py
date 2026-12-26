@@ -1354,6 +1354,35 @@ class TheRecordedSetOnly(unittest.TestCase):
         self.assertEqual(order[:4], [("intent", name), ("create", name, True), "record", "files"],
                          "su nombre anotado, el conjunto con ese nombre, anotado del todo, y solo entonces lo que guarda")
 
+    def new_pinned(self, *results):
+        k = self.keeper(None)
+        k.creating = lambda: contextlib.nullcontext()
+        noted, tried = [], []
+        k._record_intent = lambda name: noted.append(name) or True
+        k._record_set = lambda sec=None: True
+        k._mark_made = lambda sec: None
+
+        def create(me, name=None):
+            tried.append(name)
+            got = results[len(tried) - 1]
+            if isinstance(got, Exception):
+                raise got
+            return got
+        with mock.patch.object(bpflsm.SecretGuard, "create", create):
+            out = k._new_pinned((1, 2))
+        self.assertEqual(noted, tried)                       # cada nombre, anotado antes de usarlo
+        self.assertEqual(len(set(tried)), len(tried))
+        return out, len(tried)
+
+    def test_a_name_that_is_taken_is_left_and_another_one_is_used(self):
+        taken, new = FileExistsError(errno.EEXIST, "File exists"), mock.Mock(path=self.SET)
+        self.assertEqual(self.new_pinned(taken, new), ((new, None), 2))
+        (got, why), n = self.new_pinned(taken, taken)
+        self.assertEqual((got, n), (None, 2))
+        self.assertIn("FileExistsError", why)
+        (got, why), n = self.new_pinned(PermissionError(errno.EPERM, "no"))      # lo demás, como antes: a la siguiente
+        self.assertEqual((got, n), (None, 1))
+
 
 class WhatIsInTheKernelAndNotInSight(unittest.TestCase):
     """P3 (rev-pinancla): un bpffs tapado por otro montaje, o un conjunto que sigue cargado sin directorio a la vista,

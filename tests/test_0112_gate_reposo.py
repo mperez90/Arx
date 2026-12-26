@@ -81,6 +81,7 @@ class _Units(unittest.TestCase):
         self.state = {u: {"ActiveState": "active", "MainPID": pid, "changed": 5} for u, pid in ((GUARD, 500), (GATE, 600))}
         self.read, self.units = 7, (GUARD, GATE)
         for p in (mock.patch.dict(selfprotect._unit_cache, {"on": True, "data": {}, "at": {}}),
+                  mock.patch.dict(selfprotect._unit_since, clear=True),
                   mock.patch.dict(selfprotect._unit_full, {"at": -1e18, "units": (), "marks": None, "heard": None}),
                   mock.patch.dict(sdbus._heard, {"words": (), "last": None}),
                   mock.patch.object(selfprotect, "_followed_units", lambda: self.units),
@@ -124,6 +125,22 @@ class WhatIsAskedInRest(_Units):
             self.assertEqual(set(selfprotect._unit_cache["at"].values()), {self.now})      # lo que hay, confirmado
         self.assertEqual((len(self.light), sum(self.light), len(self.full)), (30, 150, 1))
         self.assertEqual((self.pid(), self.pid(GATE), selfprotect.unit_cache_stale()), (500, 600, []))
+
+    def test_one_that_begins_to_be_followed_is_not_one_that_got_no_answer(self):
+        self.turns(3)
+        self.units = (GUARD, GATE, "arx-dnsearly.service")
+        p = mock.patch.object(selfprotect, "_identity_units", lambda: self.units)
+        p.start()
+        self.addCleanup(p.stop)
+        self.assertEqual(selfprotect.unit_cache_stale(), ["arx-dnsearly.service"])      # de ella no se sabe nada aún
+        self.assertEqual(selfprotect.units_unanswered(), [])
+        with mock.patch.object(sdbus, "ask", lambda questions: None), mock.patch.object(sdbus, "show_many", lambda *a, **k: {}):
+            self.turns()
+            first = self.now
+            self.assertEqual(selfprotect.units_unanswered(first), [])
+            self.assertIn("arx-dnsearly.service", selfprotect.units_unanswered(first + selfprotect.UNIT_STALE_S + 0.1))
+            self.turns()                                   # y otra vuelta sin respuesta no vuelve a empezar la cuenta
+            self.assertIn("arx-dnsearly.service", selfprotect.units_unanswered(first + selfprotect.UNIT_STALE_S + 0.1))
 
     def test_every_change_is_there_on_the_next_turn(self):
         for change in (lambda: self.state[GUARD].update(MainPID=501), lambda: self.state[GATE].update(changed=6, ActiveState="failed")):

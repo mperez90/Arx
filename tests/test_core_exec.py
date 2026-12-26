@@ -1681,9 +1681,10 @@ class InjectedLibraryAndSensitiveFileTests(unittest.TestCase):
         self.f._state.update(fd=10, running=True)
         self.addCleanup(self.f._state.update, running=False, fd=-1)
         errors = self.f._state["errors"]
+        real_close = os.close
         with mock.patch.object(self.f, "_record", side_effect=OSError("gone")) as record, \
                 mock.patch.object(self.f.os, "write", return_value=8) as write, \
-                mock.patch.object(self.f.os, "close") as close:
+                mock.patch.object(self.f.os, "close", side_effect=lambda fd: fd == efd or real_close(fd)) as close:
             self.f._permission(10, efd, 4242, "/etc/shadow", 1, "")
             self.assertEqual(self.f.drain(), [])
         write.assert_called_once_with(10, struct.pack("=iI", efd, self.f.FAN_ALLOW))
@@ -1696,10 +1697,10 @@ class InjectedLibraryAndSensitiveFileTests(unittest.TestCase):
         self.f._state.update(fd=10, running=True)
         self.addCleanup(self.f._state.update, running=False, fd=-1)
         order = []
+        efd = os.open(os.devnull, os.O_RDONLY)
         with mock.patch.object(self.f, "_respond", side_effect=lambda fd, efd: order.append("allow") or True), \
-                mock.patch.object(self.f, "_record", side_effect=lambda *args: order.append("record")), \
-                mock.patch.object(self.f.os, "close"):
-            self.f._permission(10, 7, 4242, "/etc/shadow", 1, "")
+                mock.patch.object(self.f, "_record", side_effect=lambda *args: order.append("record")):
+            self.f._permission(10, efd, 4242, "/etc/shadow", 1, "")
             self.assertEqual(order, ["allow"])
             self.f.drain()
         self.assertEqual(order, ["allow", "record"])
