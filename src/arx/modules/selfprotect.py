@@ -7602,9 +7602,10 @@ class Keeper:
                 self._lineage_tick()   # sin el hilo arx-kcover (sin LSM bpf), las marcas se atienden aquí
         self._close_ended_windows()
         want = settings(self.cfg)["enabled"]
-        if not want and self.sg is not None and self.unlocked_until <= time.time():
+        if not want and self.sg is not None and self.unlocked_until <= time.time() and not self.off_vouched():
             # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
-            # `arx protect off`, que abre antes la ventana con tu palabra; sin ella, la configuración no la quita
+            # `arx protect off`: con cuentas, la configuración que el gate tomó de ella (también si la sesión que la dio
+            # ya acabó, y con ella su ventana); sin cuentas, la ventana que abre antes con tu palabra
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_config_off_refused"})
             want = True
@@ -8418,7 +8419,7 @@ class Keeper:
             w["b_until"] = min(w["b_until"], opwrites.boot_now())
         if not current:
             return
-        self.unlocked_until = now
+        self.unlocked_until = self.last_window = now
         if (hook := getattr(self, "on_window", None)) is not None:
             try:
                 hook()
@@ -10324,6 +10325,7 @@ class Keeper:
                      "own_sockets": getattr(self, "own_sockets", None),
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
                      "last_window": self.last_window, "word": word_print(self.word),
+                     "off_vouched": self.off_vouched(),
                      # gate-vuelve: la ventana de un gate anterior se sabe al tener su conjunto (_window_from_set)
                      "window_known": self._window_known(),
                      "unit_limits": dict(self.auth.get("unit_limits") or {}),
@@ -12055,25 +12057,28 @@ class Keeper:
 
     def _first_key_only(self, g: dict, disk: dict, w: dict, key: str, sigs: tuple | None) -> dict:
         """Verificación O-N2: el pase de la primera llave (con el código, por accounts.require_key) solo adopta llaves
-        nuevas en la propia cuenta; cualquier otro cambio, nada."""
+        nuevas en la propia cuenta; cualquier otro cambio, nada. La misma orden escribe antes lo que sale de ese acceso:
+        la cuenta «pendiente» que pasa a «activa» con su código y el hash de la clave que propuso el gate."""
         name = g["account"]
         mine = (self.accts.get("accounts") or {}).get(name)
         theirs = (disk.get("accounts") or {}).get(name)
         others_same = {n: a for n, a in (disk.get("accounts") or {}).items() if n != name} == \
             {n: a for n, a in (self.accts.get("accounts") or {}).items() if n != name}
-        if not mine or not theirs or not others_same or disk.get("secrets") != self.accts.get("secrets") \
-                or {k: v for k, v in theirs.items() if k != "keys"} != {k: v for k, v in mine.items() if k != "keys"} \
-                or not theirs.get("keys") or mine.get("keys"):
+        rehash = (self.auth.get("rehash") or {}).get(name)
+        if not others_same or disk.get("secrets") != self.accts.get("secrets") \
+                or not _first_key_change(mine, theirs, rehash):
             self._event("self_state_tampered", file="accounts", what=[name], by=name)
             return {"ok": False, "why": "grant", "refused": [name]}
-        new = {**self.accts, "accounts": {**self.accts["accounts"], name: {**mine, "keys": theirs["keys"]}}}
+        changed = theirs != mine
+        new = {**self.accts, "accounts": {**self.accts["accounts"], name: theirs}}
         self.accts = new
         self._accts_vouched = True          # D1: avalado por una cuenta (o la palabra), no por el disco
         self._persist_auth()
         w.update(sig=sigs, since=0.0)   # None: el vigilante vuelve a comparar el disco con lo adoptado
         _announced(w)
-        self._event("self_accounts_adopted", peer=g.get("pid"), accounts=sorted(new.get("accounts") or {}), by=name)
-        return {"ok": True, "adopted": True, "refused": []}
+        if changed:
+            self._event("self_accounts_adopted", peer=g.get("pid"), accounts=sorted(new.get("accounts") or {}), by=name)
+        return {"ok": True, "adopted": changed, "refused": []}
 
     def _take_dest(self, d: dict) -> None:
         """La llave y las huellas de los secretos de destino de un estado comprobado."""
@@ -12391,6 +12396,14 @@ class Keeper:
         if not isinstance(held, dict) or _unknown(held):
             return without_loosening(raw)
         return with_vouched(held, raw, config_suspicious(held, raw))
+
+    def off_vouched(self) -> bool:
+        """¿Está apagada la autoprotección en la configuración que este gate tiene avalada por una cuenta (`arx protect
+        off`)? Lo que diga config.json por su cuenta no cuenta; ni la foto provisional, mientras no se comprueba."""
+        held = (getattr(self, "files", None) or {}).get("config")
+        return bool((getattr(self, "accts", None) or {}).get("accounts")) and isinstance(held, dict) \
+            and not _unknown(held) and "config" not in (getattr(self, "_strict_files", None) or {}) \
+            and not settings(held)["enabled"]
 
     def _config_reply(self, op: str, pid, has_accounts: bool) -> dict:
         """Lo que este gate tiene avalado de config.json y su generación (la huella), para los demás procesos de Arx:
@@ -13331,6 +13344,19 @@ def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool | tuple:
         if time.monotonic() >= deadline:
             return False
         sleep(0.25)
+
+
+def _first_key_change(mine, theirs, rehash=None) -> bool:
+    """¿De la foto del gate (`mine`) a lo escrito (`theirs`) solo hay lo que puede traer el alta de la primera llave?
+    Sus llaves, si no tenía ninguna; de «pendiente» a «activa»; y la clave con el hash que propuso el gate (`rehash`)."""
+    if not isinstance(mine, dict) or not isinstance(theirs, dict):
+        return False
+    rest = ("keys", "status", "pw")
+    return {k: v for k, v in mine.items() if k not in rest} == {k: v for k, v in theirs.items() if k not in rest} \
+        and (theirs.get("keys") == mine.get("keys") or not mine.get("keys")) \
+        and (theirs.get("status") == mine.get("status")
+             or (mine.get("status"), theirs.get("status")) == ("pending", "active")) \
+        and (theirs.get("pw") == mine.get("pw") or (rehash is not None and theirs.get("pw") == rehash))
 
 
 def _only_activated(read, held) -> bool:
@@ -15754,7 +15780,8 @@ class GateStopPolicy(StopPolicy):
     def decide(self) -> str | None:
         self.why_refused = None
         self.undecided = False
-        if not settings(self.cfg)["enabled"]:
+        vouched = getattr(self.keeper, "off_vouched", None)
+        if not settings(self.cfg)["enabled"] or (callable(vouched) and vouched() is True):
             return "off"
         down = (self.shutdown or shutting_down)()
         self.undecided = down is None
@@ -18010,8 +18037,12 @@ def run(args) -> int:
             print(tr("  The scripts you write from this session while it is open, where your services keep theirs, "
                      "count as yours: a service that runs them is not stopped."))
         return 0
+    from arx.modules import config_cli
     cfg.setdefault("protect", {})["enabled"] = False
-    config.save_config(cfg)
+    ok, why = config_cli.official_save(cfg, "protect off", asked=True)
+    if not ok:
+        print("⚠ " + why)
+        return 1
     remove_dropin()
     print(tr("✓ Self-protection off. Arx can be stopped like any service; it still reports who stops it."))
     return 0
@@ -20172,6 +20203,9 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
         extra += unit_cuts() if _in_guard_unit() else []
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
+    if isinstance(st, dict) and st.get("off_vouched") is True and gate_trusted(st):
+        cfg_at_start = {}   # la apagó una cuenta (arx protect off) después de arrancar: nada que reponer
+        _dropin_doubt.clear()
     wait = _window_unknown(st)   # una vez por barrido: si el gate vivo calla, se le espera como mucho dos
     try:     # las unidades de Arx, como Arx las declara: sin drop-ins ajenos, habilitadas y sin máscara
         extra += keep_units(cfg_at_start, st, wait=wait)
