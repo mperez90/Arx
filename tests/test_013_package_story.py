@@ -148,6 +148,13 @@ class Adopt(World):
         pkgaccounts.advance()
         self.assertIn("redis", pkgaccounts._load()["ref"]["passwd"])
 
+    def test_an_account_that_was_removed_is_forgotten(self):
+        pkgaccounts.advance()
+        pkgaccounts._load()["made"] = {"gone": {"line": "gone:x:1", "at": time.time(), "packages": ["p"], "auids": []}}
+        pkgaccounts._load()["sig"] = None
+        pkgaccounts.advance()
+        self.assertEqual(pkgaccounts.made(), {})
+
     def test_whoever_asked_has_an_open_story(self):
         pkgaccounts.advance()
         self.add()
@@ -330,6 +337,24 @@ class Story(World):
         self.assertEqual(pkgstory._program(link, {"redis-tools"}), "no")
         self.owner[real], inside[0] = "redis-tools", False   # el enlace se cambió después
         self.assertEqual(pkgstory._program(link, {"redis-tools"}), "no")
+
+
+    def test_a_service_from_an_init_script(self):
+        from arx.modules import provenance
+        script, runs, intact = "/etc/init.d/exim4", ["/etc/init.d/exim4"], [True]
+        self.owner[script] = "exim4-base"
+        self.patch(guard, "_unit_files", lambda u: ("/run/systemd/generator.late/" + u, []))
+        self.patch(guard, "_exec_entries", lambda u: [(p, [p, "start"]) for p in runs])
+        self.patch(provenance, "conffile_intact", lambda p, k: intact[0])
+        self.patch(provenance, "signed_origin", lambda p, installed_only=False: (True, ""))
+        self.assertEqual(pkgstory._unit("exim4.service", {"exim4-base"}), "ok")
+        self.assertEqual(pkgstory._unit("exim4.service", {"other"}), "no")
+        self.assertEqual(pkgstory._unit("exim5.service", {"exim4-base"}), "no")
+        intact[0] = False
+        self.assertEqual(pkgstory._unit("exim4.service", {"exim4-base"}), "no")
+        intact[0] = True
+        runs.append("/usr/bin/other")
+        self.assertEqual(pkgstory._unit("exim4.service", {"exim4-base"}), "no")
 
 
 class AccountTool(Base):

@@ -28,6 +28,7 @@ SETTLE_S = 45.0         # tras cerrar, lo que tardan en verse servicio y puerto
 HOLD_S = 300.0          # un aviso que sale una sola vez espera como mucho esto a que se decida
 MAX_RUNS, MAX_PORTS, MAX_HELD, MAX_NAMED = 32, 128, 64, 4
 KIND = "package_installed"
+SYSV_DIR = "/run/systemd/generator.late/"   # unidades que systemd saca de un guion de /etc/init.d
 APT_HISTORY = "/var/log/apt/history.log"
 
 # Paquetes que dan entrada desde fuera, sacan tráfico por otro sitio o unen dos redes: que haya uno nuevo se mira
@@ -47,7 +48,8 @@ NETWORK_TOOLS = frozenset({
 # Los programas que el propio gestor de paquetes pone en marcha
 MANAGERS = frozenset(d + t for d in ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/") for t in (
     "apt", "apt-get", "aptitude", "dpkg", "dpkg-deb", "dpkg-split", "dpkg-trigger", "dpkg-preconfigure", "rpm", "dnf",
-    "dnf5", "dnf-3", "microdnf", "yum"))
+    "dnf5", "dnf-3", "microdnf", "yum")) | {
+    "/usr/lib/apt/methods/" + t for t in ("http", "https", "gpgv", "file", "store")}
 _state: dict = {"data": None}
 
 
@@ -169,6 +171,18 @@ def _worst(verdicts: list[str]) -> str:
     return "no" if not verdicts or "no" in verdicts else "pending" if "pending" in verdicts else "ok"
 
 
+def _script(path: str, packages) -> str:
+    """El guion de /etc/init.d, que es un fichero de configuración del paquete: como lo trajo."""
+    from arx.modules import provenance
+    try:
+        pkg = provenance.package_of(path)
+        return "ok" if pkg and pkg.partition(":")[0] in packages and not os.path.islink(path) and \
+            provenance.conffile_intact(path, pkg) is True and \
+            provenance.signed_origin(pkg, installed_only=True)[0] else "no"
+    except provenance.NoAnswer:
+        return "pending"
+
+
 def _unit(unit: str, packages) -> str:
     """La unidad, sus añadidos, lo que ejecuta y sus ficheros de entorno son de la instalación (lo que ejecuta puede ser
     de otro paquete firmado: un intérprete)."""
@@ -176,13 +190,15 @@ def _unit(unit: str, packages) -> str:
     if not unit or guard._TRANSIENT.search(unit):
         return "no"
     frag, drops = guard._unit_files(unit)
-    if not frag or frag.startswith("/run/"):
-        return "no"
-    out = [_file(frag, packages)] + [guard._pkg_file_strict(p) for p in drops]
     entries = guard._exec_entries(unit)
-    if not entries:
+    script = f"/etc/init.d/{unit.removesuffix('.service')}" if frag.startswith(SYSV_DIR) else ""
+    if not frag or not entries or frag.startswith("/run/") and not script:
         return "no"
+    out = [_script(script, packages) if script else _file(frag, packages)] + [guard._pkg_file_strict(p) for p in drops]
     for path, argv in entries:
+        if script:   # systemd escribe esta unidad al leer el guion de arranque: solo puede ejecutar ese guion
+            out.append("ok" if path == script else "no")
+            continue
         out += [_program(path, packages)] + [guard._pkg_file_strict(p) for p in guard._interp_scripts(path, argv)]
     for path in guard._unit_env_files(unit):
         path = path.lstrip("-")
@@ -335,7 +351,8 @@ def _finding(run: dict, story: dict) -> dict:
     _who, by = _requester(run)
     manager = "dnf" if pkgdb.backend() == "rpm" else "apt"
     # se nombran los que dejaron algo; las bibliotecas que vinieron con ellos, en número
-    shown = names[:max(1, min(MAX_NAMED, max(len(_apt_entry(run)[1] & set(packages)), len(story.get("services", [])) + len(tools))))]
+    asked = len(_apt_entry(run)[1] & set(packages))
+    shown = names[:max(1, min(MAX_NAMED, max(asked, len(story.get("services", [])) + len(tools))))]
     what = _join([f"{p} {re.sub('^[0-9]+:', '', packages[p])}".strip() for p in shown] +
                  [""] * (len(names) - len(shown)), len(shown))
     said = tr("{what} was installed (signed repository; {manager}, started by {who})", what=what, manager=manager,

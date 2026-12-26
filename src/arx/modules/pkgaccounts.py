@@ -277,5 +277,6 @@ def advance() -> None:
         if old:
             _save()
         return
-    d.update(ref=snap, sig=sig, foreign=[])
+    lines = {n: ":".join(v) for n, v in snap["passwd"].items()}   # (una cuenta borrada, si vuelve, nace en otra instalación)
+    d.update(ref=snap, sig=sig, foreign=[], made={n: m for n, m in (d.get("made") or {}).items() if lines.get(n) == m["line"]})
     _save()
