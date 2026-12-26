@@ -915,7 +915,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
         done = response.forget_quarantined(args.qid)
         print(("✓ " if done else "⚠ ") + str(done))
         return 0 if done else 1
-    done = response.restore_quarantined(args.qid)
+    done = response.restore_quarantined(args.qid, by_hand=True)
     ok = response.restore_done(done)
     print(("✓ " if ok else "⚠ ") + str(done))
     return 0 if ok else 1

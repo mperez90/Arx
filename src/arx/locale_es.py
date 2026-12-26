@@ -972,6 +972,8 @@ ES = {
         "  dentro del objetivo   {verdict}",
     "  automatic actions     {automatic_actions}":
         "  acciones automáticas  {automatic_actions}",
+    "  put back by you, with no finding type on record  {n}":
+        "  devueltos por ti, sin tipo de hallazgo en el registro  {n}",
     "  accounts locked by the model  {accounts_locked_by_model}":
         "  cuentas que bloqueó el modelo  {accounts_locked_by_model}",
     "  model verdicts        {valid}/{asked} valid  ({absent} missing)":
