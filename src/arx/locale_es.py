@@ -8365,6 +8365,10 @@ ES = {
         '{file} cambió y no fue el guardián de Arx, el único que lo escribe: la autoprotección no lo toma',
     '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':
         '{file} cambió sin una cuenta de Arx detrás del cambio ({what}): la autoprotección no lo toma',
+    "{file} was changed by hand ({what}) while the window {account} opened is open: it is not in force until it is adopted":
+        "{file} se cambió a mano ({what}) con la ventana que abrió {account} abierta: no está en vigor hasta que se adopte",
+    "If it was you, make it yours before the window closes:  sudo arx protect adopt  · if it was not:  sudo arx protect revert":
+        "Si fuiste tú, hazlo tuyo antes de que se cierre la ventana:  sudo arx protect adopt  · si no:  sudo arx protect revert",
     '{file}: the account {by} made a change, and with it came others that account cannot make ({what}): self-protection does not take those':
         '{file}: la cuenta {by} hizo un cambio, y con él venían otros que esa cuenta no puede hacer ({what}): la autoprotección no los toma',
     "Arx's gate refused the credentials of {a} through {c} (from {comm})":
