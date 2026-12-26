@@ -59,6 +59,11 @@ def pwd_uid(user: str) -> int:
     return pwd.getpwnam(user).pw_uid
 
 
+def mount_flags() -> str:
+    """Las del montaje del árbol (rw,nosuid,nodev,…): un remontaje que no las diga se las quitaría al sistema."""
+    return run("findmnt", "-no", "VFS-OPTIONS", CG).stdout.strip() or "rw,nosuid,nodev,noexec,relatime"
+
+
 def options() -> list[str]:
     return sorted(cgroupfs.cgroup2_options() or [])
 
@@ -189,15 +194,17 @@ class OnTheRealKernel(_Loaded):
         self.assertIsNone(self.watch_why)
         drop = next((o for o in self.start if o != "nsdelegate"), None) or "nsdelegate"
         other = [o for o in self.start if o != drop]
+        flags = mount_flags()
         self.sg.unlock(time.monotonic_ns() + 10_000_000_000)
         try:
-            r = run("mount", "-o", "remount," + ",".join(other or ["rw"]), "none", CG)
+            r = run("mount", "-o", ",".join(["remount", flags, *other]), "none", CG)
         finally:
             self.sg.unlock(0)
         self.assertEqual(r.returncode, 0)
         got = self.settled()
         say("repuestas:", got == self.start, "· dicho:", [s.get("detail") for s in self.said][-2:])
         self.assertEqual(got, self.start)
+        self.assertEqual(mount_flags(), flags)
 
     def test_cgnames_starts_its_watch(self):
         from arx.modules import cgnames
@@ -234,11 +241,12 @@ class OnTheRealKernel(_Loaded):
                 say("el sistema quedó de solo lectura · se repone")
                 self.sg.unlock(time.monotonic_ns() + 10_000_000_000)
                 try:
-                    run("mount", "-o", "remount,rw", "none", CG)
+                    run("mount", "-o", ",".join(["remount", flags, *self.start]), "none", CG)
                 finally:
                     self.sg.unlock(0)
-        self.addCleanup(put_back)
         self.assertTrue(host_rw())
+        flags = mount_flags()
+        self.addCleanup(put_back)
         r = run("docker", "run", "--rm", "--privileged", "debian:12",
                 "sh", "-c", "mount -o remount,ro /sys/fs/cgroup && echo ro || echo no", timeout=300)
         self.assertEqual(r.returncode, 0)
@@ -270,9 +278,11 @@ class ContainersStartWithEverythingOn(_Loaded):
     def test_a_docker_container(self):
         if not shutil.which("docker"):
             self.skipTest("sin docker")
-        r = run("docker", "run", "--rm", self.IMAGE, "sh", "-c", "cat /proc/self/cgroup; ls /sys/fs/cgroup | head -3",
-                timeout=300)
+        r = run("docker", "run", "--rm", self.IMAGE, "sh", "-c",
+                "grep cgroup2 /proc/self/mounts; ls /sys/fs/cgroup | head -3", timeout=300)
         self.assertEqual(r.returncode, 0)
+        self.assertIn(" cgroup2 ro,", r.stdout)        # runc lo deja de solo lectura con bind: no es un remontaje
+        self.assertEqual(self.denied(), [])
         self.assertEqual(self.settled(), self.start)
 
     def test_a_rootless_podman_container(self):
@@ -282,11 +292,12 @@ class ContainersStartWithEverythingOn(_Loaded):
         run("loginctl", "enable-linger", user)
         self.addCleanup(run, "loginctl", "disable-linger", user)
         r = run("systemd-run", f"--machine={user}@", "--user", "--wait", "--pipe", "-q", "podman", "run", "--rm",
-                self.IMAGE, "sh", "-c", "id -u; cat /proc/self/cgroup", timeout=600)
+                self.IMAGE, "sh", "-c", "id -u; grep cgroup2 /proc/self/mounts", timeout=600)
         if r.returncode != 0:   # sin --machine (systemd viejo): por runuser, con el gestor de cgroups de podman
             r = run("runuser", "-u", user, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{pwd_uid(user)}", "podman",
                     "run", "--rm", self.IMAGE, "true", timeout=600)
         self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.denied(), [])
         self.assertEqual(self.settled(), self.start)
 
     def test_a_systemd_nspawn_machine_boots(self):
@@ -307,15 +318,21 @@ class ContainersStartWithEverythingOn(_Loaded):
         subprocess.run(["tar", "-x", "-C", d], stdin=exp.stdout, check=True)
         exp.stdout.close()
         self.assertEqual(exp.wait(), 0)
-        for cgns in ("1", "0"):   # con su espacio de cgroups (lo de siempre) y sin él
-            with self.subTest(SYSTEMD_NSPAWN_USE_CGNS=cgns):
-                self.boots(name, d, os.path.join(top, f"consola-{cgns}"), cgns)
-                self.assertEqual(self.settled(), self.start)
+        up, _denied, why = self.boot(name, d, os.path.join(top, "consola-1"), "1")
+        self.assertTrue(up, why)
+        self.assertEqual(self.settled(), self.start)
+        # Con SYSTEMD_NSPAWN_USE_CGNS=0 (no es lo de siempre) nspawn monta cgroup2 desde el espacio inicial y sin
+        # opciones: se las quitaría a todo el sistema. Se niega, nspawn lo dice y el sistema queda como estaba.
+        up, denied, why = self.boot(name, d, os.path.join(top, "consola-0"), "0")
+        self.assertFalse(up, why)
+        self.assertIn("systemd-nspawn", [a["comm"] for a in denied], why)
+        self.assertEqual(options(), self.start)
 
     BOOT_S = 120     # tarda unos segundos; el margen, para una VM de la CI cargada
 
-    def boots(self, name: str, tree: str, console: str, cgns: str) -> None:
-        """La máquina llega a running (o degraded) antes de BOOT_S; si no, falla con lo último que contestó y dijo."""
+    def boot(self, name: str, tree: str, console: str, cgns: str) -> tuple[bool, list[dict], str]:
+        """Si la máquina llegó a running (o degraded) antes de BOOT_S, lo que se negó mientras tanto y, para el fallo,
+        lo último que contestó y lo que dijo su consola. Acaba apagada."""
         with open(console, "wb") as out:
             machine = subprocess.Popen(["systemd-nspawn", "-q", "-D", tree, "-M", name, "--boot"],
                                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
@@ -344,11 +361,11 @@ class ContainersStartWithEverythingOn(_Loaded):
                     machine.wait()
         denied = self.denied()
         say(f"systemd-nspawn --boot (SYSTEMD_NSPAWN_USE_CGNS={cgns}): {state} a los {took:.0f} s · negado:", denied)
-        if state not in ("running", "degraded"):
-            with open(console, encoding="utf-8", errors="replace") as f:
-                last = f.read()[-3000:]
-            self.fail(f"la máquina no llegó a arrancar en {took:.0f} s: {state} · nspawn "
-                      f"{'seguía en marcha' if ended is None else f'acabó en {ended}'} · negado: {denied} · su consola:\n{last}")
+        with open(console, encoding="utf-8", errors="replace") as f:
+            last = f.read()[-3000:]
+        how = "seguía en marcha" if ended is None else f"acabó en {ended}"
+        return state in ("running", "degraded"), denied, \
+            f"{state} a los {took:.0f} s · nspawn {how} · negado: {denied} · su consola:\n{last}"
 
 
 if __name__ == "__main__":
