@@ -36,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config, fswalk, memo, runcmd
 from arx.i18n import tr
+from arx.modules import fusefence
 from arx.textio import textlines
 
 WINDOW_S = 24 * 3600
@@ -993,7 +994,7 @@ def _artifact_c2(user: str) -> list[tuple[str, int]]:
             st = os.lstat(path)
             if not _stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > ARTIFACT_MAX:
                 continue
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            fd = fusefence.quiet(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC))
             try:
                 data = os.read(fd, ARTIFACT_MAX)
             finally:

@@ -3847,8 +3847,16 @@ def wake_watch_start(wake) -> bool:
 
     off = size_now()
 
+    def follow():
+        try:
+            from arx.modules import selfprotect
+            selfprotect.follow_accounts()
+        except Exception as _err:  # noqa: BLE001 - lo verá el barrido
+            vitals.swallowed("gate.wake_watch_start.follow", _err)
+
     def loop():
         nonlocal off                         # lo ya leído, también si este hilo vuelve a empezar (vitals.keep)
+        follow()                             # lo que cambió antes de mirar aquí: `off` ya no lo enseña
         poller = select.poll()
         poller.register(fd, select.POLLIN)
         while _wake_state["mode"] == "on":
@@ -3879,11 +3887,7 @@ def wake_watch_start(wake) -> bool:
                 continue
             off = size
             if any(a in chunk for a in ACCOUNT_ACTIONS):
-                try:
-                    from arx.modules import selfprotect
-                    selfprotect.follow_accounts()
-                except Exception as _err:  # noqa: BLE001 - lo verá el barrido
-                    vitals.swallowed("gate.wake_watch_start.loop", _err)
+                follow()
             if any(a in chunk for a in WAKE_ACTIONS):
                 _wake_state["wakes"] += 1
                 try:
@@ -4223,6 +4227,11 @@ def _stop_policy(g: Gate, keeper) -> None:
                 config.write_file(WINDOW_LOST, "1\n")
             except OSError as _err:
                 vitals.counted("gate._stop_policy.leave", _err)
+        if why != "shutdown":
+            try:
+                keeper.wait_followed()     # las cuentas que cambiaron con este gate, apuntadas antes de que otro arranque
+            except Exception as _err:  # noqa: BLE001 - esperar al guardián nunca impide parar
+                vitals.swallowed("gate._stop_policy.leave", _err)
         if getattr(g.stop, "at", 0) is None:
             g.stop.at = time.monotonic()
         g.stop_signal = signal.SIGTERM

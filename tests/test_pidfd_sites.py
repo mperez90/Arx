@@ -487,7 +487,7 @@ class ExecWatchFreezes(SiteCase):
     def test_freezing_what_it_already_started_uses_each_ones_birth(self):
         families = iter([[501, 502], []])
         stats = {501: (4242, 5010), 502: (4242, 5020)}
-        with mock.patch.object(self.x, "descendants", lambda pid: next(families)), \
+        with mock.patch.object(self.x, "descendants", lambda pid, _until=None: next(families)), \
                 mock.patch.object(self.x, "_stat", lambda pid: stats.get(pid)), \
                 mock.patch.object(self.x.os, "readlink", lambda p: "/usr/bin/sleep"):
             out = self.x.freeze_family(4242)
@@ -498,7 +498,7 @@ class ExecWatchFreezes(SiteCase):
         families = iter([[501, 502], []])
         self.w.alive = {502}
         stats = {501: (4242, 5010), 502: (4242, 5020)}
-        with mock.patch.object(self.x, "descendants", lambda pid: next(families)), \
+        with mock.patch.object(self.x, "descendants", lambda pid, _until=None: next(families)), \
                 mock.patch.object(self.x, "_stat", lambda pid: stats.get(pid)), \
                 mock.patch.object(self.x.os, "readlink", lambda p: "/usr/bin/sleep"):
             out = self.x.freeze_family(4242)

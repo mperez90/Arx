@@ -6902,6 +6902,20 @@ class Keeper:
             return
         self._accounts_start = _accounts_print(self.accts)
 
+    def wait_followed(self, limit: float | None = None) -> bool:
+        """Antes de irse: si las cuentas cambiaron con este gate, espera (como mucho `limit`) a que el guardián las haya
+        apuntado; el gate siguiente arranca con ellas y el guardián lo compara con lo que conocía. Sin guardián en
+        marcha no hay a quién esperar. True si no queda nada por contar."""
+        end = time.monotonic() + (ACCOUNTS_FOLLOW_S if limit is None else limit)
+        while True:
+            now_ = _accounts_print(self.accts)
+            if now_ in (getattr(self, "_accounts_followed", None), getattr(self, "_accounts_start", now_)):
+                return True
+            if time.monotonic() >= end or getattr(self, "distrust", None) is not None or \
+                    known_main("arx.service") is None:
+                return False
+            time.sleep(0.05)
+
     def _totp_handed_back(self) -> bool:
         p = self.permits.get("downgrade")
         return isinstance(p, dict) and bool(p.get("totp_back")) and obstime.alive(p, ttl_max=PERMIT_TTL_S)
@@ -10913,6 +10927,9 @@ class Keeper:
                 if (self.sealed or {}).pop("returned", None) is not None:
                     self._persist_auth()
             reply = {"ok": True}
+        elif op == "accounts_followed" and is_service(pid):
+            self._accounts_followed = str(req.get("accounts") or "") or None   # el guardián ya apuntó estas cuentas
+            reply = {"ok": True}
         elif op == "forget_dns_watch":
             reply = self._forget_dns_watch()
         elif op == "downgrade_refused":
@@ -10974,6 +10991,7 @@ class Keeper:
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "accounts_body": _accounts_body(self.accts),
                      **({"accounts_start": self._accounts_start} if "_accounts_start" in self.__dict__ else {}),
+                     "accounts_followed": getattr(self, "_accounts_followed", None),
                      **({"resealed": self._resealed()} if not getattr(self, "_return_seen", False) and
                         ((self.sealed or {}).get("reseal") or (self.sealed or {}).get("returned")) else {}),
                      "trusted": getattr(self, "trusted", None),
@@ -19138,6 +19156,7 @@ _gate_seen: dict = {"started": None, "accounts": None, "tainted": False, "down":
 GATE_SEEN = "gate-seen.json"
 
 
+ACCOUNTS_FOLLOW_S = 4.0            # lo más que un gate que se va espera a que el guardián apunte sus cuentas
 _seen_lock = threading.RLock()     # lo que se sabe del gate: el barrido y el hilo que se entera de un cambio de cuentas
 _seen_early: list = []             # los hallazgos de ese hilo, para el barrido
 
@@ -19155,6 +19174,15 @@ def follow_accounts() -> None:
         st = ask_gate({"op": "status"})
         if isinstance(st, dict) and st.get("started") and not st.get("totp_wait"):
             _seen_early.extend(gate_restart_findings(st))
+
+
+def _tell_followed(st: dict) -> None:
+    """Al gate: estas cuentas suyas ya las tiene apuntadas el guardián (Keeper.wait_followed). Una vez por cambio."""
+    if st.get("accounts") and "accounts_followed" in st and st["accounts_followed"] != st["accounts"]:
+        try:
+            ask_gate({"op": "accounts_followed", "accounts": st["accounts"]}, timeout=1.5)
+        except Exception as _err:  # noqa: BLE001 - sin decírselo, el gate espera su plazo y se va
+            vitals.swallowed("selfprotect._tell_followed", _err)
 
 
 def _load_seen() -> dict | None:
@@ -19432,6 +19460,7 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     if (prev_started, prev_accounts) != (st.get("started"), st.get("accounts")):
         _gate_seen.update(started=st.get("started"), accounts=st.get("accounts"))
         _save_seen()
+    _tell_followed(st)
     if not _gate_seen.get("tainted"):
         _gate_seen["vouchers"] = vouchers_now      # de quién se fía mientras se fía del gate (N2)
     else:

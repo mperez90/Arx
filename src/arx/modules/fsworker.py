@@ -432,16 +432,6 @@ def _beat() -> None:
         out.flush()
 
 
-def _no_atime(fd: int) -> None:
-    """Lo que lee Arx no cambia la hora de lectura del fichero: es una prueba, y la de un señuelo es un aviso. Solo
-    puede el dueño o root; si no, se lee igual."""
-    try:
-        import fcntl
-        fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NOATIME)
-    except (ImportError, AttributeError, OSError):
-        pass
-
-
 def _do(req: dict) -> tuple[dict | None, bytes]:
     import hashlib
     import stat as _stat
@@ -501,7 +491,6 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
     if fd is None:
         return None, b""
     try:
-        _no_atime(fd)
         st = os.fstat(fd)
         if not _stat.S_ISREG(st.st_mode):
             return None, b""

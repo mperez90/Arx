@@ -121,13 +121,19 @@ def _kernel_guarded(path: str) -> bool:
         return False
 
 
+def _open_quiet(path: str) -> int:
+    """Para leer, sin seguir un enlace ni esperar en un FIFO, y sin cambiar la hora de lectura (fusefence.quiet)."""
+    from arx.modules import fusefence
+    return fusefence.quiet(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)))
+
+
 def destroyed(path: str) -> bool | None:
     """True si el fichero ya no empieza como promete su extensión y lo que hay parece cifrado (destruido); False si
     empieza bien; None si no se sabe (otra extensión, vacío, ilegible o sin firma pero sin aspecto de cifrado)."""
     if not EXT_MAGIC.get(_promised_ext(path)) or _kernel_guarded(path):
         return None
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        fd = _open_quiet(path)
     except OSError:
         return None
     try:
@@ -345,13 +351,9 @@ def looks_encrypted(path: str) -> bool | None:
     if _kernel_guarded(path):
         return None
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NOATIME", 0)
-                     | getattr(os, "O_NONBLOCK", 0))
+        fd = _open_quiet(path)
     except OSError:
-        try:   # O_NOATIME solo vale para el dueño o root
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        except OSError:
-            return None
+        return None
     try:
         data = os.read(fd, SAMPLE_BYTES)
     except OSError:
@@ -883,7 +885,7 @@ def destroyed_system(path: str, head: bytes | None = None) -> bool | None:
         if _kernel_guarded(path):
             return None
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            fd = _open_quiet(path)
         except OSError:
             return None
         try:
