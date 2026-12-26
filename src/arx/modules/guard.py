@@ -1365,6 +1365,7 @@ def _mac(sets: dict, snap: dict) -> list[dict]:
         baseline.adopt_items("mac", now)
         return []
     found = mac.detect(known, now)
+    _mac_checked[0] = True
     add, retire = mac.strengthened(known, now)
     if add or retire:   # A4: endurecido después del sellado: eso es la base ahora
         baseline.update_items("mac", add, retire)
@@ -1391,6 +1392,7 @@ def _tamper(sets: dict, snap: dict) -> list[dict]:
 
 
 _sysctl_checked = [False]
+_mac_checked = [False]      # lo mismo con SELinux y AppArmor
 
 
 GATE_ADMINS_EVERY_S = 3600
@@ -1785,7 +1787,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: nethooks.findings(sets, learning), [])   # lo que actúa antes que el cortafuegos
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     from arx.modules import pkgseal   # 0.1.2 · lim-confianza (L3-1, L3-4): manifiestos y llaves de los repositorios
-    findings += _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), [])
+    sealed = _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), None)   # None: no se pudo mirar
+    findings += sealed or []
     from arx.modules import trusttime   # L3-4: un reloj por detrás de una hora firmada ya vista
     findings += _quietly(trusttime.findings, [])
     from arx import relsig   # revisión A5: las llaves del mantenedor, fijadas; cambiadas sin rotación firmada
@@ -1821,6 +1824,11 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     if _sysctl_checked[0]:
         scopes.add("sysctl")
         _sysctl_checked[0] = False
+    if _mac_checked[0]:
+        scopes.add("mac")
+        _mac_checked[0] = False
+    if sealed is not None:
+        scopes.add("pkgs")
     present = {response.fingerprint(f) for f in findings if response.state_scope(f) in scopes}
     findings = _quietly(lambda: _drop_only_arx(findings), findings)  # B82
     with sec("sweep.logins_maturation"):

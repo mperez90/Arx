@@ -307,7 +307,7 @@ def _repeat_proposals(now: datetime | None = None) -> list[dict]:
     cutoff = now - timedelta(days=MIN_DAYS)
     cand = []
     for fp, e in response.load_findings().items():
-        if not isinstance(e, dict) or not e.get("set") or e.get("kind") in _NEVER_NORMALIZE \
+        if not isinstance(e, dict) or not e.get("set") or e.get("gone_at") or e.get("kind") in _NEVER_NORMALIZE \
                 or e.get("set") in _BEHAVIOR_SETS:
             continue  # quién entra, qué da root o qué hace una cuenta no se normaliza porque lleve días ahí
         try:
