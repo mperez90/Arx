@@ -206,7 +206,7 @@ class NotWrittenUntilTakenEitherForTimeOrTheLog(_Sealing):
         pkgseal._seal_mem.clear()
         pkgseal._bind.update(key=None)
         logged = []
-        with mock.patch("arx.modules.response.record", lambda e: logged.append(e.get("kind"))):
+        with mock.patch("arx.modules.response.record", lambda e, **k: logged.append(e.get("kind"))):
             with self.refused():
                 res = r.update()
             self.assertTrue(res.get("unsaid"))

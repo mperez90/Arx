@@ -265,19 +265,39 @@ def _remember_seal(entry: dict, saved: bool = False) -> None:
 def _say_seal(entry: dict) -> bool:
     """El sello, al registro. False si la línea no quedó sellada (el gate no sella ahora, o el disco reposa): el fichero
     no se escribe, porque al arrancar solo cuenta lo sellado, y un fichero con una raíz que ninguna línea sellada nombra
-    parece reescrito. Vale el sello de antes, y la pasada vuelve. Si la línea espera en la cola y se sella después,
-    nombra también la raíz que tiene el fichero (`prev`)."""
+    parece reescrito. Vale el sello de antes, y la pasada vuelve. La línea no espera en la cola: sellada más tarde, el
+    registro nombraría una raíz que el disco aún no tiene."""
     from arx.modules import response
     log = str(response._incidents_path())
     before = last_seal()
     _remember_seal(entry)
-    info = response.record(entry)
+    info = response.record(entry, sealed_only=True)
     if not isinstance(info, dict) or "seq" in info:
+        _note_line(True)
         return True
     with _lock:
         _seal_mem[log] = before
         _bind.update(key=None)
+    if info.get("gate"):
+        _note_line(False)
     return False
+
+
+def _note_line(sealed: bool) -> None:
+    """Que el gate lleve rato sin sellar la línea del sello también se dice (accounts.untaken_findings)."""
+    try:
+        from arx import accounts
+        accounts.note_untaken("pkgseal (incidents.jsonl)", sealed)
+    except Exception:  # noqa: BLE001 - sin cuentas no hay a quién decírselo
+        pass
+
+
+_aside: dict = {"store": None}   # lo hallado en una pasada cuyo sello aún no se pudo escribir: se avisa igual
+
+
+def _set_aside(store: dict) -> dict:
+    _aside["store"] = store
+    return {"pkgs": len(store.get("pkgs") or {}), "unsaid": True}
 
 
 def bound(store: dict | None = None) -> str:
@@ -1254,7 +1274,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         turns = _unsaid[1]
         if not _may_write("pkgseal", hashlib.sha256(config.serialized(store)).hexdigest()):
             # el gate no tomó la huella: ni registro ni fichero (el registro nombraría una raíz que el disco no tiene)
-            return {"pkgs": len(pkgs), "unsaid": True}
+            return _set_aside(store)
         entry = {"kind": "pkg_manifest_sealed", "sev": "info", "root": store["root"], "prev": old_root,
                  "anchors": sorted(anchors), "distro": sealed_distro, "revoked": sealed_revoked,
                  "revoked_subs": sealed_subs,
@@ -1266,13 +1286,14 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                  + ("; " + "; ".join(events) if events else "")}
         if not _say_seal(entry):
             _put_off(turns)
-            return {"pkgs": len(pkgs), "unsaid": True}
+            return _set_aside(store)
         _save(store, said=True)
         _remember_seal(entry, saved=True)
         if keep_first is not None:
             _keep_keys(*keep_first)
-    elif store != before:
-        _save(store)
+    elif store != before and not _save(store):
+        return _set_aside(store)
+    _aside["store"] = None
     # R2: lo que aún espera a verificarse (una transacción sin probar) no sale nunca del depósito
     keep_names = {aptchain.deb_filename(inst[k]["name"], inst[k]["version"], inst[k]["arch"])
                   for k, r in pkgs.items() if k in inst and r.get("lvl") == "pending" and not r.get("bad")}
@@ -1938,13 +1959,14 @@ def self_unsigned_finding(version, item: str | None = None) -> dict:
 
 def findings(known=None) -> list[dict]:
     """Lo que sigue mal según el sello (cada barrido, mientras dure). `known`: lo aceptado (sets.pkg_trust)."""
-    store = load()
+    disk = load()
+    store = _aside["store"] or disk       # lo de la última pasada, aunque su sello aún no se haya podido escribir
     known = _accepted() if known is None else set(known)
     out = []
     tampered = store.get("tampered") if isinstance(store.get("tampered"), dict) else None
-    if tampered is None and bound(store) == "tampered":
+    if tampered is None and bound(disk) == "tampered":
         seal = last_seal() or {}
-        tampered = {"at": "now", "root": seal.get("root"), "found": store.get("root")}
+        tampered = {"at": "now", "root": seal.get("root"), "found": disk.get("root")}
     if tampered is not None:
         item = f"seal_tampered|{tampered.get('at')}"
         if item not in known:
