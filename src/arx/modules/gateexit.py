@@ -83,7 +83,7 @@ def _sender(sent: dict | None) -> str:
         return ""
     who = f"{sent['comm'] or '?'} (pid {sent['sender']}, uid {sent['uid']})"
     if sent["by"] == "systemd":
-        return tr(". systemd sent it: someone asked it to (systemctl kill)")
+        return tr(". systemd sent it: journalctl -b _PID=1 says what for (a stop, a restart or systemctl kill)")
     if sent["by"] == "account":
         return tr(". {who} sent it, with the window of an Arx account open", who=who)
     return tr(". {who}, one of Arx's own processes, sent it", who=who)
@@ -96,6 +96,8 @@ def finding(started: float, previous: float) -> dict | None:
         return None
     name, now = _signal(got["status"]), time.time()
     sent = _sent(got["status"], previous, started)
+    if got["status"] == signal.SIGTERM and got["result"] is None and (sent is None or sent["by"] == "systemd"):
+        return None                 # una parada normal: con ella systemd no da la unidad por fallida
     who = list(dict.fromkeys(f"{comm} (pid {pid}{', ' + exe if exe else ''})" for at, comm, pid, exe in _tries
                              if 0 <= now - at <= RECENT_S))
     return {"sev": "high" if sent and sent["by"] == "account" else "crit", "kind": "self_tamper", "item": UNIT,

@@ -102,7 +102,7 @@ class Journal(unittest.TestCase):
         base = {"sig": 9, "sender": 812, "uid": 0, "gate": 77, "at": T + 90, "comm": "bash"}
         for by, sev, says in (("arx", "crit", "La mandó bash (pid 812, uid 0), un proceso del propio Arx"),
                               ("account", "high", "La mandó bash (pid 812, uid 0), con la ventana"),
-                              ("systemd", "crit", "La mandó systemd")):
+                              ("systemd", "crit", "La mandó systemd: journalctl -b _PID=1 dice para qué")):
             self.sent = [{**base, "sig": 15, "comm": "otro"}, {**base, "by": by}]
             f = gateexit.finding(T + 100, T)
             self.assertEqual(f["sev"], sev)
@@ -113,6 +113,14 @@ class Journal(unittest.TestCase):
             self.assertEqual((f["sev"], "La mandó" in f["detail"]), ("crit", False), other)
         with mock.patch.object(bpflsm, "last_killed", side_effect=OSError("no")):
             self.assertEqual(gateexit.finding(T + 100, T)["sev"], "crit")
+
+    def test_a_plain_stop_says_nothing(self):
+        self.lines = [exited(T + 90, status=15)]
+        base = {"sig": 15, "sender": 1, "uid": 0, "gate": 77, "at": T + 90, "comm": "systemd"}
+        for self.sent in ([], [{**base, "by": "systemd"}]):
+            self.assertIsNone(gateexit.finding(T + 100, T))
+        self.sent = [{**base, "sender": 812, "comm": "bash", "by": "account"}]
+        self.assertIn("SIGTERM", gateexit.finding(T + 100, T)["detail"])
 
     def test_the_guardians_alert(self):
         with mock.patch.dict(selfprotect._gate_seen, {"started": T, "accounts": "a", "tainted": False, "down": False},

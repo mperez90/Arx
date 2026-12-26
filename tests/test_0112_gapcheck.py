@@ -263,6 +263,45 @@ class InTheGate(unittest.TestCase):
         self.look()
         self.assertEqual(len(rounds), 3)
 
+    def test_a_gap_while_the_last_one_is_told_is_checked_too(self):
+        def event(action, **kw):
+            self.events.append(action)
+            if len(self.events) == 1:
+                self.gap.before()
+                self.gap.after()
+        self.k._event = event
+        self.gap.before()
+        self.gap.after()
+        self.gap._thread.join(10)
+        self.assertEqual((self.lin.did, len(self.events)), (["pause", "reconcile", "arm"] * 2, 2))
+        self.assertEqual((self.lin.armed, self.gap.paused), (True, False))
+
+    def test_a_gap_whose_telling_fails_is_checked_all_the_same(self):
+        told = []
+
+        def event(action, **kw):
+            told.append(action)
+            if len(told) == 1:
+                self.gap.before()
+                self.gap.after()
+                raise OSError("no")
+        self.k._event = event
+        self.gap.before()
+        self.gap.after()
+        self.gap._thread.join(10)
+        self.assertEqual((self.lin.did, len(told)), (["pause", "reconcile", "arm"] * 2, 2))
+        self.assertEqual((self.lin.armed, self.gap.paused), (True, False))
+
+    def test_credforge_is_armed_again_even_if_it_could_not_be_checked(self):
+        self.lin.reconcile = mock.Mock(side_effect=OSError("no"))
+        self.gap.before()
+        self.assertIsNone(self.look()["raised"])
+        self.assertEqual((self.lin.did, self.gap.paused), (["pause", "arm"], False))
+        self.lin.arm = mock.Mock(side_effect=OSError("no"))
+        self.gap.before()
+        self.look()
+        self.assertTrue(self.gap.paused, "sin armar, la vuelta siguiente lo intenta")
+
     def test_when_it_starts_again(self):
         self.freeze()
         self.assertFalse(self.gap.restart())

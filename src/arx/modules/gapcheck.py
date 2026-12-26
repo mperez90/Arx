@@ -69,25 +69,38 @@ class GapCheck:
         self.born = time.monotonic()
         self.paused = False                   # credforge estaba armado, y espera a que acabe el repaso
         self._thread: threading.Thread | None = None
-        self._again = False                   # hubo otro tramo durante el repaso
+        self._looking = self._again = False   # hay un repaso, y hubo otro tramo mientras tanto
+        self._lock = threading.Lock()         # `_again` con el fin del repaso, y `paused` con el estado de credforge
         self._done: float | None = None
 
     def before(self) -> None:
         lin = getattr(self.keeper, "lin", None)
-        if lin is None or self.paused:
+        if lin is None:
             return
-        try:
-            self.paused = lin.pause()
-        except OSError as e:
-            vitals.swallowed("gapcheck.GapCheck.before", e)
+        with self._lock:
+            if self.paused:
+                return
+            try:
+                self.paused = lin.pause()
+            except OSError as e:
+                vitals.swallowed("gapcheck.GapCheck.before", e)
 
     def after(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            self._again = True
-            return
-        self._again = False
-        self._thread = threading.Thread(target=self._look, name="arx-gapcheck", daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._looking and self._thread is not None and self._thread.is_alive():
+                self._again = True
+                return
+            self._again, self._looking = False, True
+            self._thread = threading.Thread(target=self._look, name="arx-gapcheck", daemon=True)
+            self._thread.start()
+
+    def _once_more(self, last: bool = False) -> bool:
+        """¿Hubo otro tramo desde que se miró? Con `last`, si no lo hubo, el siguiente arranca su propio hilo."""
+        with self._lock:
+            again, self._again = self._again, False
+            if last and not again:
+                self._looking = False
+            return again
 
     def _look(self) -> None:
         while True:
@@ -98,12 +111,16 @@ class GapCheck:
                 except Exception as e:  # noqa: BLE001 - lo que un paso no pueda mirar no quita los demás
                     vitals.swallowed("gapcheck.GapCheck._look", e)
                     out[name] = None
-            if not self._again:
-                break
-            self._again = False
-        out["restart"] = self._may_restart()
-        self.keeper._event("kernel_switch", **out)
-        self._done = time.monotonic() if out["restart"] else None
+            if self._once_more():
+                continue
+            try:
+                out["restart"] = self._may_restart()
+                self.keeper._event("kernel_switch", **out)
+                self._done = time.monotonic() if out["restart"] else None
+            except Exception as e:  # noqa: BLE001 - un tramo de mientras tanto se repasa igual
+                vitals.swallowed("gapcheck.GapCheck._look", e)
+            if not self._once_more(last=True):
+                return
 
     def _windows(self) -> list[str]:
         k, now, closed = self.keeper, time.time(), []
@@ -124,11 +141,15 @@ class GapCheck:
             lin, kc = getattr(k, "lin", None), getattr(k, "kc", None)
             if not self.paused or lin is None:
                 return []
-            self.paused = False
             if not getattr(kc, "armed", False) or kc.lineage is not lin:
+                self.paused = False
                 return []                     # ya no hay quien lo lleve; quien lo ponga, empieza de nuevo
-            found = {r["pid"]: r for r in lin.reconcile()}
-            lin.arm()
+            try:
+                found = {r["pid"]: r for r in lin.reconcile()}
+            finally:                          # lo que no se pudo repasar no lo deja en pausa
+                with self._lock:
+                    lin.arm()
+                    self.paused = False
         for r in kshield.unexplained_root(journal=lambda pid: False):   # el journal lo mira el guardián (finding)
             found.setdefault(r["pid"], {key: r[key] for key in ("pid", "exe", "uids")})
         return list(found.values())

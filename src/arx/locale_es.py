@@ -16578,8 +16578,8 @@ ES = {
         "el gate de Arx acabó por la señal {sig}, fuera de una parada pedida a systemd; ya está en marcha otra vez",
     ". What the kernel stopped against Arx just before: {who}":
         ". Lo que el núcleo impidió contra Arx justo antes: {who}",
-    ". systemd sent it: someone asked it to (systemctl kill)":
-        ". La mandó systemd: alguien se lo pidió (systemctl kill)",
+    ". systemd sent it: journalctl -b _PID=1 says what for (a stop, a restart or systemctl kill)":
+        ". La mandó systemd: journalctl -b _PID=1 dice para qué (una parada, un reinicio o systemctl kill)",
     ". {who} sent it, with the window of an Arx account open":
         ". La mandó {who}, con la ventana de una cuenta de Arx abierta",
     ". {who}, one of Arx's own processes, sent it":
