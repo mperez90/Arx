@@ -60,6 +60,7 @@ _HASH_LINK = re.compile(r"[0-9a-f]{8}\.\d{1,3}")
 _PEM = re.compile(rb"-----BEGIN (?:TRUSTED |X509 )?CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END ")
 _P11 = re.compile(rb'^value: "((?:%[0-9a-fA-F]{2}|[^"%\n])+)"', re.M)
 
+HOSTS, RESOLV = "/etc/hosts", "/etc/resolv.conf"
 _state: dict = {"quick": None, "full": 0.0, "seen": {}, "bad": {}, "gone": {}, "verdict": {}, "wait": {}, "names": {}}
 _files: dict = {}            # {ruta: (firma, [certificados] | None)}
 
@@ -440,9 +441,33 @@ def _label(c: dict) -> str:
     return tr("{name}, valid until {until}", name=c["name"], until=until)
 
 
+def _text(path: str) -> str:
+    fd = fusefence.safe_open(path)
+    if fd is None:
+        return ""
+    try:
+        return os.read(fd, 1 << 18).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+
+
 def _own_names() -> set[str]:
+    """Cómo se llama este servidor, también con su dominio (lo que contesta `hostname -f`): el de /etc/hosts y los dominios de
+    resolv.conf. Se leen de ahí: preguntarlo pararía el barrido mientras no conteste el DNS, y la respuesta sería de otro.
+    Solo cuentan los nombres que empiezan por el suyo."""
     host = socket.gethostname().lower()
-    return {host, host.split(".")[0], "localhost", *(f"{host.split('.')[0]}.{d}" for d in ("local", "localdomain", "lan"))}
+    short = host.split(".")[0]
+    names = {host, short, "localhost", *(f"{short}.{d}" for d in ("local", "localdomain", "lan"))}
+    for path, wanted in ((HOSTS, None), (RESOLV, ("search", "domain"))):
+        for line in _text(path).split("\n"):
+            words = line.split("#", 1)[0].lower().split()
+            if wanted is None:
+                names |= {w for w in words[1:] if short and w.split(".")[0] == short}
+            elif words and words[0] in wanted:
+                names |= {f"{short}.{w.strip('.')}" for w in words[1:]}
+    return names
 
 
 def _ours(c: dict) -> bool:
@@ -557,7 +582,10 @@ def _judge(known: set[str], seen: dict, bad: dict, marks: set[str], now: float) 
     fresh_stores = marks - known
     for mark in sorted(fresh_stores):
         path = mark[6:]
-        mine = [c for fp, c in seen.items() if c["only_java"] and c["paths"] == [path] and fp not in known]
+        # dos almacenes puestos a la vez (el del paquete y el de una aplicación) traen casi lo mismo: cada uno dice lo suyo. Una
+        # autoridad que está además en un sitio ya conocido se juzga abajo, por ese sitio
+        mine = [c for fp, c in seen.items() if c["only_java"] and path in c["paths"] and fp not in known
+                and all(f"store:{p}" in fresh_stores for p in c["paths"])]
         if mine:
             out.append(_store_finding(path, mine))
             add |= {c["fp"] for c in mine}

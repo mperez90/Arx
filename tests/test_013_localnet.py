@@ -92,6 +92,26 @@ class LaPasarela(Red):
         self.assertEqual(self.look(A), [])
         self.assertEqual(self.look(A, step=7200), [])
 
+    def test_a_pair_that_takes_over_for_hours(self):
+        self.look(A)
+        self.assertEqual(self.look(B, step=3600), [("gateway_changed", "med")])
+        for m in (A, B, A, B, A, B):
+            self.assertEqual(self.look(m, step=3600), [])
+        self.assertIn("gw|eth0|10.0.0.1|" + B, self.known)
+
+    def test_a_pair_that_takes_over_in_seconds(self):
+        self.look(A)
+        self.look(B)
+        got = [self.look(m) for m in (A, B, A)]
+        self.assertEqual(got[-1], [("gateway_contested", "high")])
+
+    def test_an_interface_that_is_gone_is_forgotten(self):
+        self.look(A)
+        self.assertEqual(list(localnet._book()["gw"]), ["gw|eth0|10.0.0.1"])
+        self.links, self.gws, self.near = {3: self.link("ens18")}, [], []
+        self.look()
+        self.assertEqual(localnet._book()["gw"], {})
+
     def test_two_that_were_there_while_learning_may_alternate(self):
         learning = {"meta": {}}
         for m in (A, B, A, B):
@@ -169,6 +189,41 @@ class QuienReparte(Red):
         for _ in range(3):
             self.assertEqual(self.look(B, ip="10.0.0.254", step=600), [])
 
+    def new_router(self, *more):
+        self.leases = [self.lease("10.0.0.254", gw="10.0.0.254", dns="10.0.0.254", at=self.now)]
+        self.gws = [("eth0", "10.0.0.254", False)]
+        self.now += 900
+        self.near = [(2, "10.0.0.1", A, 2.0), (2, "10.0.0.254", B, 2.0), *more]
+
+    def test_the_old_router_is_still_on(self):
+        self.new_router()
+        self.assertEqual(self.look(), [("dhcp_changed", "med")])
+        for _ in range(3):
+            self.assertEqual(self.look(), [("dhcp_rogue", "med")])
+        self.known["dhcp|eth0|10.0.0.254"] = 1
+        self.assertEqual(self.look(), [])
+
+    def test_the_same_router_with_another_address(self):
+        self.new_router()
+        self.near = [(2, "10.0.0.1", A, 2.0), (2, "10.0.0.254", A, 2.0)]
+        self.look()
+        self.assertEqual(self.look(), [])
+
+    def test_the_new_gateway_is_another_machine_of_the_network(self):
+        self.new_router((2, "10.0.0.33", B, 2.0))
+        self.look()
+        self.assertEqual(self.look(), [("dhcp_rogue", "high")])
+
+    def test_two_servers_by_turns(self):
+        self.new_router()
+        self.look()
+        new, old = self.leases, [self.lease("10.0.0.1", at=self.now)]
+        self.leases = old
+        self.assertEqual(self.look(), [])
+        self.leases = [dict(new[0], at=self.now)]
+        self.assertEqual(self.look(), [("dhcp_rogue", "med")])
+        self.assertEqual(self.look(step=900), [("dhcp_rogue", "high")])
+
     def test_moving_to_another_network_is_only_noted(self):
         self.leases = [self.lease("192.168.1.1", gw="192.168.1.1", dns="192.168.1.1", addr="192.168.1.7", at=self.now)]
         self.gws = [("eth0", "192.168.1.1", False)]
@@ -218,6 +273,20 @@ class Escuchar(Red):
         self.links = {2: self.link("eth0", master=3, promisc=True), 3: self.link("br0", "bridge", promisc=True),
                       4: self.link("vethab", "veth", promisc=True), 5: self.link("eth1", promisc=True), 6: self.link("mac0", "macvtap", over=5)}
         self.assertEqual(self.look(), [])
+
+    def test_a_vlan_inside_a_bridge(self):
+        self.look(A)
+        self.links = {2: self.link("eth0", promisc=1), 3: self.link("eth0.10", "vlan", master=4, over=2, promisc=1),
+                      4: self.link("vmbr0", "bridge")}
+        self.assertEqual(self.look(), [])
+        self.links[2]["promisc"] = 2
+        self.assertEqual(self.look(), [("iface_promiscuous", "med")])
+
+    def test_a_vlan_that_starts_to_by_itself(self):
+        self.look(A)
+        self.links = {2: self.link("eth0", promisc=1), 3: self.link("eth0.10", "vlan", over=2, promisc=1)}
+        self.assertEqual(self.look(), [("iface_promiscuous", "med")])
+        self.assertIn("eth0.10", localnet.sweep(SEALED, {localnet.SET: dict(self.known)})[0]["detail"])
 
     def test_a_monitor_that_was_there(self):
         self.links[2]["promisc"] = True

@@ -278,8 +278,8 @@ def _observe(what: int, pid: int, code: int | None = None) -> None:
         elif what == PROC_EVENT_EXIT:
             procring.observe_exit(pid)
             weblog.observe_exit(pid)
-            depinstall.observe_exit(pid)
             sessexec.observe_exit(pid, code)   # 0.1.3 (F2): when a run of a session tool ended, and how
+            depinstall.observe_exit(pid)
     except Exception as _err:
         vitals.swallowed("execwatch._observe", _err)
         pass

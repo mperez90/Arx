@@ -95,5 +95,30 @@ class M5LatencyContract(unittest.TestCase):
         events.stop(handle)
 
 
+class Bursts(unittest.TestCase):
+    """Cuándo se avisa: una tanda de escrituras en la lista de certificados es un solo cambio; lo demás no espera por ella."""
+    def watcher(self):
+        import types
+        from arx.modules import events
+        cls, = [c for c in vars(events).values() if isinstance(c, type) and "_due" in vars(c)]
+        return events, types.SimpleNamespace(last_dpkg=None, last_certs=None), cls._due
+
+    def test_certificates_wait_until_they_are_quiet(self):
+        events, w, due = self.watcher()
+        certs = [f"integrity:{events.CERTS_DIR}/a.0", f"integrity:{events.CERTS_DIR}/ca-certificates.crt"]
+        w.last_certs = 104.0
+        self.assertEqual(due(w, 100.0, certs), 104.0 + events.CERTS_QUIET_S)
+        w.last_certs = 500.0                                  # no callan: el tope
+        self.assertEqual(due(w, 100.0, certs), 100.0 + events.CERTS_HOLD_MAX_S)
+        self.assertLess(events.CERTS_HOLD_MAX_S, 30)
+
+    def test_any_other_change_does_not_wait_for_them(self):
+        events, w, due = self.watcher()
+        w.last_certs = 104.0
+        for other in ("integrity:/etc/passwd", "overflow", "gone:/etc/ssl/certs", "created:/etc/cron.d"):
+            self.assertEqual(due(w, 100.0, [f"integrity:{events.CERTS_DIR}/a.0", other]), 100.0 + events.COALESCE_S, other)
+        self.assertEqual(due(w, 100.0, ["integrity:/etc/passwd"]), 100.0 + events.COALESCE_S)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -77,6 +77,105 @@ class Host(unittest.TestCase):
         return depinstall.sweep(base, {depinstall.SET: dict.fromkeys(self.known, 1)})
 
 
+class LoSuyo(Host):
+    """Lo que una instalación lee o visita porque el proyecto o la herramienta son así."""
+
+    def releases(self):
+        top = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, top)
+        here = os.path.join(top, "releases", "7")
+        os.makedirs(here)
+        os.makedirs(os.path.join(top, "shared"))
+        for n in (".env", "other.env"):
+            open(os.path.join(top, "shared", n), "w", newline="\n").close()
+        return top, here
+
+    def test_the_settings_that_the_releases_share(self):
+        top, here = self.releases()
+        os.symlink("../../shared/.env", os.path.join(here, ".env"))
+        at = time.time() + 1
+        self.assertTrue(depinstall._of_the_project(top + "/shared/.env", "env", here, at))
+        self.assertFalse(depinstall._of_the_project(top + "/other/.env", "env", here, at))
+        self.assertFalse(depinstall._of_the_project(top + "/shared/.env", "env", top + "/releases", at))
+
+    def test_a_link_made_during_the_install_does_not_count(self):
+        top, here = self.releases()
+        before = time.time() - 5
+        os.symlink(top + "/shared/.env", os.path.join(here, ".env"))
+        self.assertFalse(depinstall._of_the_project(top + "/shared/.env", "env", here, before))
+        os.unlink(os.path.join(here, ".env"))
+        os.symlink(".env", os.path.join(here, ".env"))
+        self.assertEqual(depinstall._through_links(os.path.join(here, ".env"), time.time() + 1), "")
+
+    CLOUDS = (("/root/.config/gcloud/application_default_credentials.json", "us-python.pkg.dev"),
+              ("/root/.aws/credentials", "acme-1.d.codeartifact.eu-west-1.amazonaws.com"))
+
+    def pip(self, pid=10):
+        self.run_(pid, 1, ["/usr/bin/python3", "/usr/bin/pip", "install", "-r", "r.txt"])
+
+    def kinds(self):
+        return [(f["kind"], f["sev"]) for f in self.sweep()]
+
+    def test_the_registry_of_a_cloud(self):
+        for cred, dest in self.CLOUDS:
+            self.clean()
+            self.known.clear()
+            self.pip()
+            depinstall.opened(10, cred)
+            self.assertEqual(self.kinds(), [])
+            depinstall.connected(10, dest, time.time())
+            self.assertEqual(self.kinds(), [("dep_install_dest", "low")])
+            self.end(10)
+            self.assertEqual(self.kinds(), [])
+
+    def test_the_credential_of_a_cloud_for_nothing_or_for_another_place(self):
+        for cred, dest in self.CLOUDS:
+            self.clean()
+            self.pip()
+            depinstall.opened(10, cred)
+            self.end(10)
+            self.assertEqual(self.kinds(), [("dep_install_secrets", "med")])
+            for more in ((), (dest,)):
+                self.clean()
+                self.pip()
+                depinstall.opened(10, cred)
+                for d in (*more, "files.example.net"):
+                    depinstall.connected(10, d, time.time())
+                self.assertEqual(self.kinds(), [("dep_install_secrets", "high")])
+
+    def test_a_package_does_not_need_it(self):
+        self.pip()
+        self.run_(11, 10, ["/usr/bin/python3", "setup.py"], cwd="/tmp/pip-install-ab1_/lxml_" + "0a" * 16)
+        depinstall.opened(11, self.CLOUDS[1][0])
+        self.assertEqual(self.kinds(), [("dep_install_secrets", "med")])
+        depinstall.connected(11, self.CLOUDS[1][1], time.time())
+        self.assertEqual(self.kinds(), [("dep_install_secrets", "high")])
+
+
+class LasConexiones(Host):
+    def test_what_waits_is_looked_up_at_once(self):
+        self.run_(10, 1, ["/usr/bin/python3", "/usr/bin/pip", "install", "x"])
+        os.mkdir(os.path.join(self.proc, "10", "fd"))
+        os.symlink("socket:[77]", os.path.join(self.proc, "10", "fd", "5"))
+        table = [{"dst": f"9.9.{i // 250}.{i % 250 + 1}", "dport": 443, "inode": 70 + i} for i in range(300)]
+        for s in table:
+            depinstall._conns.append((s["dst"], 443, self.t))
+        depinstall._worker["rest"] = 0.0
+        self.addCleanup(depinstall._worker.update, rest=0.0)
+        with mock.patch("arx.modules.flowwatch.dump_tcp", return_value=table) as dump, \
+                mock.patch("arx.modules.beacon._dest_name", lambda ip: "files.example.net" if ip == "9.9.0.8" else "other.example.net"):
+            depinstall._drain_conns()
+            self.assertEqual(dump.call_count, 1)
+            self.assertFalse(depinstall._conns)
+            depinstall._worker["rest"] = time.monotonic() + 60
+            depinstall._conns.append(("9.9.0.8", 443, self.t))
+            depinstall._drain_conns()
+            self.assertEqual((dump.call_count, len(depinstall._conns)), (1, 1))
+            self.assertLessEqual(depinstall._nap(), 500)
+        ev = next(iter(depinstall._trees.values()))["ev"]
+        self.assertEqual([list(e["dest"]) for e in ev.values()], [["files.example.net"]])
+
+
 class Ordenes(unittest.TestCase):
     def test_que_orden_instala(self):
         for line, tool, install in (
@@ -221,6 +320,17 @@ class Sitios(unittest.TestCase):
                                 ("/home/ana/otro/.env", "/home/ana", False), ("/home/ana/.env", "/home/ana", True),
                                 ("/srv/app/.aws/credentials", "/srv/app", False)):
             self.assertEqual(depinstall._of_the_project(path, depinstall.family(path), cwd), want, (path, cwd))
+
+
+class Order(unittest.TestCase):
+    def test_the_end_of_a_session_is_noted_before_the_slow_work_of_an_install(self):
+        from arx.modules import execwatch, procring, sessexec, weblog
+        with mock.patch.object(procring, "observe_exit"), mock.patch.object(weblog, "observe_exit"), \
+                mock.patch.object(sessexec, "observe_exit") as noted, \
+                mock.patch.object(depinstall, "observe_exit", side_effect=RuntimeError) as slow:
+            execwatch._observe(execwatch.PROC_EVENT_EXIT, 4242, 0)
+        noted.assert_called_once_with(4242, 0)
+        slow.assert_called_once_with(4242)
 
 
 if __name__ == "__main__":

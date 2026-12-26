@@ -30,6 +30,7 @@ import ipaddress
 import os
 import re
 import select
+import stat
 import threading
 import time
 
@@ -48,6 +49,8 @@ EVIDENCE_MAX = 16             # por paquete y clase
 PATHS_MAX = 2048
 IDLE_MS = 20_000
 LINK_NAMES = 4
+LINKS_MAX = 16
+REST, REST_MAX_S = 9, 2.0     # lo que se descansa entre volcados de sockets: tantas veces lo que costó el último
 
 _NODE, _PY = ("npm", "npx", "pnpm", "yarn", "bun", "corepack"), ("pip", "uv", "poetry", "pipenv", "pdm", "pipx")
 _CANDIDATE = re.compile(r"^(?:node(?:js)?|npm|npx|pnpx?|yarn(?:pkg)?|corepack|bunx?|pip[\d.]*|python[\d.]*|uvx?|poetry|pipenv|pdm|"
@@ -151,7 +154,7 @@ _trees: dict[int, dict] = {}
 _next = [0]
 _conns: collections.deque = collections.deque(maxlen=QUEUE_MAX)
 _pending: collections.deque = collections.deque(maxlen=PENDING_MAX)
-_worker: dict = {"thread": None, "pipe": None, "remark": False}
+_worker: dict = {"thread": None, "pipe": None, "remark": False, "rest": 0.0}
 _state = {"mode": "off", "marks": 0, "dirs": 0, "events": 0, "errors": 0, "unplaced": 0}
 PROC = "/proc"
 
@@ -413,10 +416,37 @@ def family(path: str) -> str | None:
     return next((f for rx, f in _FAMILY if rx.search(path)), None)
 
 
-def _of_the_project(path: str, fam: str, cwd: str) -> bool:
-    """El .env y el .npmrc del proyecto, o del repositorio del que cuelga, son suyos."""
+def _through_links(path: str, before: float) -> str:
+    """Adónde llega `path` por enlaces que ya estaban en ese momento, o "" si alguno es de después."""
+    todo, at, jumps = [p for p in reversed(path.split("/")) if p], "", 0
+    while todo:
+        part = todo.pop()
+        if part in (".", ".."):
+            at = os.path.dirname(at).rstrip("/") if part == ".." else at
+            continue
+        try:
+            st = os.lstat(f"{at}/{part}")
+            if not stat.S_ISLNK(st.st_mode):
+                at = f"{at}/{part}"
+                continue
+            jumps += 1
+            if st.st_ctime > before or jumps > LINKS_MAX:
+                return ""
+            to = os.readlink(f"{at}/{part}")
+        except OSError:
+            return ""
+        at = "" if to.startswith("/") else at
+        todo += [p for p in reversed(to.split("/")) if p]
+    return at
+
+
+def _of_the_project(path: str, fam: str, cwd: str, since: float = 0.0) -> bool:
+    """El .env y el .npmrc del proyecto, o del repositorio del que cuelga, son suyos. También el que comparten sus entregas, si el
+    enlace estaba antes de empezar la instalación (`since`)."""
     if fam not in ("env", "npm") or not cwd:
         return False
+    if path in {_through_links(f"{cwd}/{n}", since) for n in ((".env",) if fam == "env" else (".npmrc", ".yarnrc.yml"))}:
+        return True
     d = os.path.dirname(path)
     if d == cwd:
         return True
@@ -432,7 +462,9 @@ def _counts(rec: dict) -> bool:
 
 def _evidence(rec: dict, kind: str, what: str, pid: int, now: float) -> None:
     with _lock:
-        ev = rec["tree"]["ev"].setdefault(rec["pkg"], {"tool": rec["tree"]["tool"], "cred": {}, "start": {}, "dest": {}, "net": {}, "pid": pid})
+        ev = rec["tree"]["ev"].setdefault(rec["pkg"], {"tool": rec["tree"]["tool"], "cred": {}, "start": {}, "dest": {}, "net": {}, "pid": pid,
+                                                  "script": False})
+        ev["script"] = ev["script"] or rec["script"]
         box = ev[kind]
         if what not in box and len(box) < EVIDENCE_MAX:
             box[what] = now
@@ -456,7 +488,7 @@ def opened(pid: int, path: str, now: float | None = None) -> bool:
         return False
     own = set() if rec["script"] else _OWN.get(rec["tool"], set())
     own = own.union(*(fams for rx, fams in _HELPERS if rx.match(rec["comm"])))
-    if fam in own or _of_the_project(path, fam, rec["tree"]["cwd"]):
+    if fam in own or _of_the_project(path, fam, rec["tree"]["cwd"], rec["tree"]["at"]):
         return False
     _evidence(rec, "cred", path, pid, time.time() if now is None else now)
     return True
@@ -512,40 +544,49 @@ def connected(pid: int, name: str, now: float, asked: bool = False) -> None:
     if rec is None or not _counts(rec):
         return
     known = usual(name) or (_is_ip(name) and not asked)
-    if rec["script"]:
+    if rec["script"] or _is_ip(name):
         _evidence(rec, "net", name, pid, now)      # también lo habitual: solo pesa detrás de una credencial
     if not known:
         _evidence(rec, "dest", name, pid, now)
 
 
-def _place(ip: str, port: int) -> int | None:
-    """Qué proceso marcado tiene ese socket. None: ya no está, o es de otro."""
+def _place(conns: set[tuple[str, int]]) -> dict[tuple[str, int], int]:
+    """{(IP, puerto): proceso marcado que tiene ese socket}. Lo que falta ya no está, o es de otro."""
     from arx.modules import flowwatch
-    inodes = {f"socket:[{s['inode']}]" for s in flowwatch.dump_tcp(1.0, states=flowwatch.TCP_OPEN) or ()
-              if s.get("dst") == ip and s.get("dport") == port and s.get("inode")}
-    if not inodes:
-        return None
-    for pid in born.tagged():
+    inodes = {f"socket:[{s['inode']}]": (s.get("dst"), s.get("dport")) for s in flowwatch.dump_tcp(1.0, states=flowwatch.TCP_OPEN) or ()
+              if s.get("inode") and (s.get("dst"), s.get("dport")) in conns}
+    out: dict[tuple[str, int], int] = {}
+    for pid in born.tagged() if inodes else ():
         try:
             for fd in os.listdir(f"{PROC}/{pid}/fd")[:1024]:
-                if os.readlink(f"{PROC}/{pid}/fd/{fd}") in inodes:
-                    return pid
+                to = inodes.get(os.readlink(f"{PROC}/{pid}/fd/{fd}"))
+                if to:
+                    out.setdefault(to, pid)
         except OSError:
             continue
-    return None
+    return out
 
 
 def _drain_conns() -> None:
+    """Lo que esperaba, de una vez: un solo volcado de sockets. Después se descansa según lo que costó, y lo que llegue entretanto va
+    junto en el siguiente."""
     from arx.modules import beacon
-    while _conns:
-        ip, port, at = _conns.popleft()
-        if not _outside(ip):
-            continue
-        pid = _place(ip, port)
+    if not _conns or time.monotonic() < _worker["rest"]:
+        return
+    batch = [_conns.popleft() for _ in range(len(_conns))]
+    batch = [c for c in batch if _outside(c[0])]
+    if not batch:
+        return
+    began = time.monotonic()
+    owner = _place({(ip, port) for ip, port, _at in batch})
+    for ip, port, at in batch:
+        pid = owner.get((ip, port))
         if pid is None:
             _state["unplaced"] += 1
             continue
         connected(pid, beacon._dest_name(ip), at)
+    done = time.monotonic()
+    _worker["rest"] = done + min(REST_MAX_S, (done - began) * REST)
 
 
 # ── el hilo: solo mientras hay una instalación ───────────────────────────────
@@ -554,8 +595,6 @@ def _homes(suffixes) -> list[str]:
 
 
 def _secrets() -> list[str]:
-    import stat
-
     from arx.modules import filewatch, fsworker
     out = set(filewatch.sensitive_files())
     for pattern in (*_homes(_EXTRA), *_SITES):
@@ -674,12 +713,13 @@ class _Groups:
 
 
 def _poke() -> None:
-    p = _worker["pipe"]
-    if p is not None:
-        try:
-            os.write(p[1], b"x")
-        except OSError:                                # llena: ya tiene por qué despertar
-            pass
+    with _lock:                                        # el hilo la suelta con él antes de cerrarla
+        p = _worker["pipe"]
+        if p is not None:
+            try:
+                os.write(p[1], b"x")
+            except OSError:                            # llena: ya tiene por qué despertar
+                pass
 
 
 def _arm() -> None:
@@ -722,6 +762,13 @@ def expire(now: float) -> None:
 _done: collections.deque = collections.deque(maxlen=TREES_MAX)
 
 
+def _nap() -> int:
+    """Milisegundos hasta lo próximo que hay que hacer si nadie avisa."""
+    if _conns:
+        return max(1, min(int(SETTLE_S * 1000), int((_worker["rest"] - time.monotonic()) * 1000) + 1))
+    return int(SETTLE_S * 1000) if _pending else IDLE_MS
+
+
 def _work(pipe: tuple[int, int]) -> None:
     from arx.modules import vitals
     groups = None
@@ -738,7 +785,7 @@ def _work(pipe: tuple[int, int]) -> None:
                 if _worker["remark"]:
                     _worker["remark"] = False
                     groups.mark()
-                for fd, _ev in poll.poll(int(SETTLE_S * 1000) if _pending else IDLE_MS):
+                for fd, _ev in poll.poll(_nap()):
                     try:
                         if fd == pipe[0]:
                             os.read(fd, 4096)
@@ -790,7 +837,20 @@ def _list(paths) -> str:
     return ", ".join(paths[:LINK_NAMES]) + (f" (+{more})" if more > 0 else "")
 
 
-def judge(tree: dict, pkg: str, ev: dict, known: set[str]) -> tuple[list[dict], set[str]]:
+def _to_its_cloud(tree: dict, ev: dict, fams: dict[str, str], first: float, now: float) -> tuple[set[str], bool]:
+    """(las credenciales de una nube con las que la herramienta entró en el registro de paquetes de esa nube, ¿falta verlo?). Solo si las
+    leyó la herramienta y no el código de un paquete, y si no fue a ningún otro sitio."""
+    mine = {f for f in fams if f in _CLOUDS}
+    if ev.get("script") or not mine:
+        return set(), False
+    there = {d for d, at in {**ev["net"], **ev["dest"]}.items() if at >= first - CHAIN_SLACK_S and not _registry(d)}
+    if not all(any(_CLOUDS[f][1].search(d) for f in mine) for d in there):
+        return set(), False
+    used = {f for f in mine if any(_CLOUDS[f][0].search(d) for d in there)}
+    return used, used != mine and tree["end"] is None and now - first < TAIL_S
+
+
+def judge(tree: dict, pkg: str, ev: dict, known: set[str], now: float | None = None) -> tuple[list[dict], set[str]]:
     """(hallazgos, destinos que se aprenden) de lo que hizo un paquete en una instalación."""
     tool, name = ev["tool"], pkg.split(" ")[0]
     ctx = f"{tool}|{name}"
@@ -801,8 +861,14 @@ def judge(tree: dict, pkg: str, ev: dict, known: set[str]) -> tuple[list[dict], 
     start = [p for p in sorted(ev["start"]) if f"{ctx}|{p}" not in known]
     odd = {d for d in ev["dest"] if f"dest|{tool}|{_dest_key(d)}" not in known}
     first = min((ev["cred"][p] for p in ev["cred"] if family(p) in fams), default=None)
-    # el registro de la herramienta no; cualquier otro sitio detrás de una credencial, sí, aunque sea de los habituales
-    after = sorted(d for d, at in {**ev["net"], **ev["dest"]}.items() if first is not None and at >= first - CHAIN_SLACK_S and not _registry(d))
+    if first is not None:
+        used, wait = _to_its_cloud(tree, ev, fams, first, time.time() if now is None else now)
+        fams = {f: p for f, p in fams.items() if f not in used and not (wait and f in _CLOUDS)}
+        first = min((ev["cred"][p] for p in ev["cred"] if family(p) in fams), default=None)
+    # el registro de la herramienta no; cualquier otro sitio detrás de una credencial, sí, aunque sea de los habituales. De la herramienta
+    # misma no se sabe si una dirección sin nombre es la de su registro
+    after = sorted(d for d, at in {**ev["net"], **ev["dest"]}.items() if first is not None and at >= first - CHAIN_SLACK_S
+                   and not _registry(d) and (ev.get("script") or d in ev["dest"]))
     target = {"pid": ev.get("pid"), "tool": tool, "package": _show(pkg, 120), "project": _show(tree["cwd"], 200)}
     who = tr("the package {pkg}, in an install with {tool}", pkg=_show(pkg, 120), tool=tool) if pkg else tr(
         "a program started by an install with {tool}", tool=tool)
@@ -848,7 +914,7 @@ def joined(evs: dict) -> dict:
         return evs
     name = next(p for p in evs if p)
     ours, loose = evs[name], evs[""]
-    return {name: {**ours, **{k: {**loose[k], **ours[k]} for k in ("cred", "start", "dest", "net")}}}
+    return {name: {**ours, "script": ours.get("script") or loose.get("script"), **{k: {**loose[k], **ours[k]} for k in ("cred", "start", "dest", "net")}}}
 
 
 def _dest_key(dest: str) -> str:
@@ -865,6 +931,14 @@ def _is_ip(x: str) -> bool:
 
 
 _REGISTRIES = USUAL[:USUAL.index("github.com")]
+
+
+# {nube: (sus registros de paquetes, y además lo que se le pregunta para entrar en ellos)}
+_CLOUDS = {
+    "gcp": (re.compile(r"(^|\.)pkg\.dev$"), re.compile(r"(^|\.)pkg\.dev$|^(?:oauth2|sts|iamcredentials|artifactregistry)\.googleapis\.com$")),
+    "aws": (re.compile(r"\.d\.codeartifact\.[a-z0-9-]+\.amazonaws\.com$"),
+            re.compile(r"\.d\.codeartifact\.[a-z0-9-]+\.amazonaws\.com$|^(?:(?:codeartifact|sts|sso|oidc|portal\.sso)\.[a-z0-9-]+|sts)\.amazonaws\.com$")),
+}
 
 
 def _registry(name: str) -> bool:

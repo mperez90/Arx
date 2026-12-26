@@ -19,7 +19,7 @@ the same login it is still the same one. A program that names the file it sends 
 What is said. Reading or packing alone is a note, once per actor and tool, and it is learned. Followed within half an hour by a
 transfer of a comparable size to a destination that is not the actor's: high when the data was other people's (of another
 account, of a service, a database) and was packed; medium when only two of the steps were seen, or it was the account's own
-folder. A destination is the actor's when it was learned while Arx was learning, when a person accepted it, or when that actor
+folder: in its session, or in its home when it is a service that serves nobody (a CI runner, a crontab). A destination is the actor's when it was learned while Arx was learning, when a person accepted it, or when that actor
 has been talking to it for a week.
 """
 from __future__ import annotations
@@ -84,6 +84,8 @@ _lock = threading.RLock()
 _piles: list[dict] = []
 _reads: dict[int, dict] = {}
 _last: dict[str, dict] = {}
+_serving: dict[str, tuple[float, bool]] = {}   # servicio → (cuándo se miró, si escucha)
+SERVES_S = 60.0
 _places: dict = {"at": -1e18, "roots": ()}
 
 
@@ -92,6 +94,7 @@ def reset() -> None:
         _piles.clear()
         _reads.clear()
         _last.clear()
+        _serving.clear()
         _places.update(at=-1e18, roots=())
 
 
@@ -176,8 +179,44 @@ def _data_places() -> tuple[str, ...]:
     return _places["roots"]
 
 
+def _home(uid: int) -> str | None:
+    """La carpeta personal de esa cuenta, si es una de verdad: la de /var/www o la de una base de datos son de lo que se sirve."""
+    import pwd
+    try:
+        home = os.path.realpath(pwd.getpwuid(uid).pw_dir)
+    except (KeyError, OSError):
+        return None
+    return home if os.path.dirname(home) == os.path.realpath("/home") else None
+
+
+def _serves(who: dict) -> bool:
+    """¿Escucha algún proceso de ese servicio (por la red o por un socket con nombre)? Entonces trabaja para otros, y lo que haya en
+    su carpeta también es de ellos. Sin poder saberlo, sí."""
+    from arx.modules import ctrescape, recon, selfprotect, sensors
+    parts = who["path"].strip("/").split("/")
+    n = next((i for i, x in enumerate(parts) if x.endswith((".service", ".scope"))), len(parts) - 1)
+    unit, now = "/" + "/".join(parts[:n + 1]), time.monotonic()
+    had = _serving.get(unit)
+    if had and now - had[0] < SERVES_S:
+        return had[1]
+    try:
+        text = "".join(selfprotect._cg_text(selfprotect.CGROUP_ROOT + p + "/cgroup.procs", 1 << 16) for p in {unit, who["path"].rstrip("/")})
+        held = set().union(*((recon._socket_inodes(int(pid)) or set()) for pid in set(text.split())))
+        answer = not text.strip() or bool(held & sensors._listen_inodes()) or any(
+            str(i) in held for i, name in ctrescape._unix_listening().items() if not os.path.basename(name).startswith("dotnet-diagnostic-"))
+    except FileNotFoundError:   # ya terminó (una tarea de un temporizador): nadie escucha
+        answer = False
+    except Exception:  # noqa: BLE001 - sin saberlo, como si sirviera a otros
+        answer = True
+    if len(_serving) >= 64:
+        _serving.clear()
+    _serving[unit] = (now, answer)
+    return answer
+
+
 def whose(path: str, who: dict) -> str | None:
-    """«other»: datos ajenos a quien los toca; «own»: los suyos, en su sesión; None: no es un sitio de datos."""
+    """«other»: datos ajenos a quien los toca; «own»: los suyos, en su sesión o en la carpeta personal de un servicio que no sirve a
+    nadie; None: no es un sitio de datos."""
     path = os.path.normpath(path)
     if any(_under(path, t) for t in TEMP) or not any(_under(path, p) or _under(p, path) for p in _data_places()):
         return None
@@ -190,6 +229,8 @@ def whose(path: str, who: dict) -> str | None:
             return "own"
         if owner == 0 and who["uid"] == 0 and _under(path, "/root"):
             return "own"
+    elif owner and owner == who["uid"] and (home := _home(owner)) and _under(os.path.realpath(path), home) and not _serves(who):
+        return "own"
     return "other"
 
 
@@ -612,6 +653,24 @@ def grade(p: dict, piles: list[dict], known: set, volumes: set) -> tuple[str, di
     return None
 
 
+def _starting(base: dict, now: float) -> bool:
+    """¿Empezó Arx a apuntar a dónde manda cada uno con el equipo ya sellado, y hace menos de una semana? (una actualización) Lo que
+    ya se hacía aquí no está apuntado todavía."""
+    from arx.modules import baseline, egressbook
+    fresh = egressbook.settling("collect", now)     # se pregunta siempre: la semana cuenta desde el primer barrido
+    sealed = baseline._parse((base.get("meta") or {}).get("sealed_at"))
+    return fresh and sealed is not None and egressbook.began("collect", now) > sealed.timestamp()
+
+
+def _first_week(p: dict, sev: str) -> str:
+    """La gravedad mientras no se sabe lo que era de siempre: una tarea que no atiende a nadie baja y se dice una vez; una sesión, una
+    orden suelta de systemd-run y un servicio que escucha, igual que siempre."""
+    who = p["who"]
+    if _USER_SLICE.search(who["path"] + "/") or "/run-" in who["path"] or _serves(who):
+        return sev
+    return "med" if sev == "high" and any(_under(p["out"], t) for t in TEMP) else "low"
+
+
 def _show(text: str, limit: int = 160) -> str:
     text = printable(str(text))
     return text if len(text) <= limit else text[:limit - 1] + "…"
@@ -635,7 +694,7 @@ def _what(p: dict) -> str:
     return text
 
 
-def _finding(p: dict, sev: str, where: dict, packed: bool) -> dict:
+def _finding(p: dict, sev: str, where: dict, packed: bool, early: bool = False) -> dict:
     who = p["who"]
     places = sorted(where, key=lambda d: -where[d][0])
     item = " + ".join(f"dest|{p['name']}|{d}" for d in places[:4])
@@ -643,10 +702,11 @@ def _finding(p: dict, sev: str, where: dict, packed: bool) -> dict:
     return {"sev": sev, "kind": "data_out", "set": SET, "item": item,
             "detail": tr("{who} {did}, and then sent {size} to a destination it does not use: {dest}", who=p["label"], did=_what(p),
                          size=_size(sum(n for n, _ip in where.values())), dest=said),
-            "why": tr("gathering the data, packing it and sending it to a new place is how the data of a server is taken; the first run of "
+            "why": (tr("gathering the data, packing it and sending it to a new place is how the data of a server is taken; the first run of "
                       "a new backup or a move to another server looks the same") if packed else
             tr("going through the data and then sending a lot to a new place can be a copy of it leaving; the first run of a new backup "
-               "looks the same"),
+               "looks the same")) + (tr("; Arx has been noting where this server sends data for less than a week, so a job that was already here "
+                                        "is said once: if it is one of yours, there is nothing to do") if early else ""),
             "target": {"principal": p["name"], "label": p["label"], "uid": who["uid"], "pid": who["pid"], "exe": who["exe"],
                        **({"user": user} if (user := _person(p)) else {}), "destination": places[0], "ip": where[places[0]][1],
                        "bytes": sum(n for n, _ip in where.values()), "tool": p["tool"], **({"path": p["out"]} if p["out"] else {})},
@@ -659,6 +719,7 @@ def sweep(base: dict, sets: dict, now: float | None = None) -> list[dict]:
     stored = sets.get(SET)
     if stored is None:
         baseline.adopt_items(SET, [])
+    starting = _starting(base, now)
     if not _piles and not _reads:
         return []
     _refresh(now)
@@ -679,12 +740,15 @@ def sweep(base: dict, sets: dict, now: float | None = None) -> list[dict]:
             baseline.update_items(SET, add=sorted(learn - known), remove=[])
         return []
     graded = [(p, g) for p in piles if (g := grade(p, piles, known, volumes))]
+    early = {id(p): g[0] for p, g in graded if starting}
+    if starting:
+        graded = [(p, (_first_week(p, sev), *rest)) for p, (sev, *rest) in graded]
     for p, (sev, where, packed) in sorted(graded, key=lambda x: ("high", "med", "low").index(x[1][0])):
         fresh = {d: v for d, v in where.items() if (p["name"], d) not in told and not (
             sev != "high" and f"seen|{p['name']}|{d}" in known)}
         told |= {(p["name"], d) for d in where}
         if fresh:
-            out.append(_finding(p, sev, fresh, packed))
+            out.append(_finding(p, sev, fresh, packed, early=early.get(id(p), sev) != sev))
             if sev != "high":      # dicho una vez: la misma copia, mañana, ya no; un alto no lo calla esto
                 learn |= {f"seen|{p['name']}|{d}" for d in fresh}
     for p in piles:

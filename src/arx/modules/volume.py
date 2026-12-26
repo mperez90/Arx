@@ -120,11 +120,63 @@ def decode(set_name: str, key: bytes) -> tuple | None:
     return (struct.unpack("=I", f[0])[0], None, beacon._addr(f[1])) if f else None
 
 
-def counts_twice(release: str | None = None) -> bool:
-    """Si la regla de lo ya anotado (`clave @set update @set { … counter }`) suma dos veces cada paquete: desde Linux 5.7
-    también consultar un elemento pone al día su contador, y el `update`, que renueva su caducidad, lo vuelve a hacer."""
-    m = re.match(r"(\d+)\.(\d+)", os.uname().release if release is None else release)
+def counts_twice() -> bool:
+    """Si la regla de lo ya anotado (`clave @set update @set { … counter }`) suma dos veces cada paquete: en muchos núcleos
+    también consultar un elemento pone al día su contador, y el `update`, que renueva su caducidad, lo vuelve a hacer. Se mira
+    una vez en este núcleo (`_probe`): el número de versión no dice qué cambios trae el de una distribución."""
+    if _state.get("twice") is None:
+        seen = _probe()
+        _state["twice"] = _twice_by_release(os.uname().release) if seen is None else seen
+    return _state["twice"]
+
+
+def _twice_by_release(release: str) -> bool:
+    """Lo esperable por la versión, si no se pudo mirar."""
+    m = re.match(r"(\d+)\.(\d+)", release)
     return bool(m) and (int(m[1]), int(m[2])) >= (5, 7)
+
+
+PROBE_N = 5
+_PROBE = """add table inet arx_probe
+add set inet arx_probe seen { type ipv4_addr; flags dynamic, timeout; timeout 1h; size 16; }
+add chain inet arx_probe known
+add rule inet arx_probe known ip daddr @seen update @seen { ip daddr counter } return
+add rule inet arx_probe known update @seen { ip daddr counter }
+add chain inet arx_probe output { type filter hook output priority 0; }
+add rule inet arx_probe output meta l4proto udp jump known
+"""
+
+
+def _probe(timeout: float = 8.0) -> bool | None:
+    """Cuenta unos paquetes propios con la misma regla, en un espacio de red nuevo y vacío que desaparece con el hilo que lo
+    crea: ni la red ni las tablas del servidor lo notan. None si no se pudo."""
+    got: dict = {}
+
+    def worker() -> None:
+        try:
+            import ctypes
+            import fcntl
+            import socket
+
+            from arx import runcmd
+            from arx.modules import nftnl
+            if ctypes.CDLL(None, use_errno=True).unshare(0x40000000) != 0:   # CLONE_NEWNET: solo este hilo
+                return
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                fcntl.ioctl(s, 0x8914, struct.pack("16sh14x", b"lo", 0x1))   # SIOCSIFFLAGS, IFF_UP
+                if runcmd.run(["nft", "-f", "-"], input=_PROBE, capture_output=True, text=True, timeout=timeout).returncode:
+                    return
+                for _ in range(PROBE_N):
+                    s.sendto(b"arx", ("127.0.0.1", 9))
+            got["elems"] = nftnl.set_elements("seen", table="arx_probe")
+        except Exception:  # noqa: BLE001 - sin permiso, sin nft: vale la versión
+            return
+    t = threading.Thread(target=worker, name="arx-volume-probe", daemon=True)
+    t.start()
+    t.join(timeout + 2)
+    elems = got.get("elems")
+    packets = (elems[0].get("counter") or (0, 0))[1] if isinstance(elems, list) and len(elems) == 1 else 0
+    return {PROBE_N: False, 2 * PROBE_N - 1: True}.get(packets)
 
 
 def _count(elem: dict, twice: bool) -> tuple[int, int]:

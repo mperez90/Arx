@@ -191,6 +191,47 @@ class Juzgar(unittest.TestCase):
         self.assertEqual("med", f["sev"])
         self.assertIn("deb.example", f["why"])
 
+    def test_el_nombre_completo_del_servidor_tambien_es_suyo(self):
+        hosts, resolv = f"{self.d}/hosts", f"{self.d}/resolv.conf"
+        self.put(hosts, b"127.0.0.1 localhost\n127.0.1.1 srv1.corp.example srv1\n10.0.0.9 deb.example # srv1.nota.example\n")
+        self.put(resolv, b"nameserver 10.0.0.1\nsearch lan.example\n")
+        with mock.patch.object(caroots.socket, "gethostname", lambda: "srv1"), mock.patch.object(caroots, "HOSTS", hosts), \
+                mock.patch.object(caroots, "RESOLV", resolv), \
+                mock.patch.object(caroots.socket, "getfqdn", side_effect=AssertionError("sin preguntar a la red")):
+            for i, name in enumerate(("srv1.corp.example", "srv1.lan.example")):
+                self.put(f"{self.hashed}/{name}.pem", pem(cert(name, ca=False, dns=(name,))))
+                os.symlink(f"{name}.pem", f"{self.hashed}/0a1b2c{i}d.0")
+            self.assertEqual([], self.sweep())
+            for i, dns in enumerate((("deb.example",), ("srv1.nota.example",), ("srv1.corp.example", "deb.example"))):
+                self.put(f"{self.hashed}/otro{i}.pem", pem(cert(f"otro{i}", ca=False, dns=dns)))
+                os.symlink(f"otro{i}.pem", f"{self.hashed}/0a1b2c{i}e.0")
+            self.assertEqual(["med"] * 3, [f["sev"] for f in self.sweep()])
+
+    def test_dos_java_puestos_a_la_vez_se_dicen_una_vez_cada_uno(self):
+        other = f"{self.d}/cacerts-app"
+        with mock.patch.object(caroots, "JAVA", (self.java, other)):
+            self.put(self.java, jks(self.old, cert("Java Uno"), cert("Java Dos")))
+            self.put(other, jks(self.old, cert("Java Uno"), cert("Java Dos"), cert("Java Tres")))
+            self.assertEqual([("low", self.java), ("low", other)], sorted((f["sev"], f["target"]["path"]) for f in self.sweep()))
+            self.assertEqual([], self.sweep())
+            # y desde ahí, lo que se añada a cualquiera de los dos se dice por separado
+            self.put(other, jks(self.old, cert("Java Uno"), cert("Java Dos"), cert("Java Tres"), cert("Java Cuatro")))
+            f, = self.sweep()
+        self.assertEqual("high", f["sev"])
+        self.assertIn("Java Cuatro", f["detail"])
+
+    def test_un_java_nuevo_no_explica_lo_que_tambien_esta_en_uno_conocido(self):
+        other = f"{self.d}/cacerts-app"
+        with mock.patch.object(caroots, "JAVA", (self.java, other)):
+            self.put(self.java, jks(self.old, cert("Java Uno")))
+            self.sweep()
+            self.put(self.java, jks(self.old, cert("Java Uno"), cert("Java Dos")))
+            self.put(other, jks(self.old, cert("Java Dos"), cert("Java Tres")))
+            got = {f["sev"]: f for f in self.sweep()}
+        self.assertEqual({"low", "high"}, set(got))
+        self.assertIn("Java Dos", got["high"]["detail"])
+        self.assertNotIn("Java Dos", got["low"]["detail"])
+
     def test_un_java_recien_puesto_se_dice_una_vez_y_luego_cada_autoridad(self):
         self.put(self.java, jks(self.old, cert("Java Uno"), cert("Java Dos")))
         f, = self.sweep()

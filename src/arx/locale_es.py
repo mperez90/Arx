@@ -15716,6 +15716,12 @@ ES = {
         "{who} {did}",
     "{who} {did}, and then sent {size} to a destination it does not use: {dest}":
         "{who} {did}, y después mandó {size} a un destino que no usa: {dest}",
+    "; Arx has been noting where this server sends data for less than a week, so a job that was already here is said once: if it is one of yours, there is nothing to do":
+        "; Arx lleva menos de una semana apuntando a dónde manda datos este servidor, así que una tarea que ya estaba aquí se dice una vez: si es una de las tuyas, no hay que hacer nada",
+    "two machines take turns giving {iface} its network settings by DHCP: the usual one, {old}, and {server}, which sends the traffic to {gw}":
+        "dos máquinas se turnan para dar por DHCP su configuración de red a {iface}: la de siempre, {old}, y {server}, que manda el tráfico a {gw}",
+    "a new router whose old one is still switched on looks like this, and so does a machine that takes its place. If nobody changed the router, find the machine with that address":
+        "así se ve un router nuevo con el viejo todavía encendido, y también una máquina que se pone en su lugar. Si nadie cambió el router, busca la máquina que tiene esa dirección",
     "gathering the data, packing it and sending it to a new place is how the data of a server is taken; the first run of a new backup or a move to another server looks the same":
         "juntar los datos, empaquetarlos y mandarlos a un sitio nuevo es como se llevan los datos de un servidor; la primera vez de una copia de seguridad nueva o un traslado a otro servidor se ven igual",
     "going through the data and then sending a lot to a new place can be a copy of it leaving; the first run of a new backup looks the same":
