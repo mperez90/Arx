@@ -8582,6 +8582,8 @@ ES = {
         'sacaron un proceso de Arx ({unit}, pid {pid}) de su cgroup, a {cg}',
     "Arx's processes belong in its own unit. Arx still protects it; a restart puts it back":
         "los procesos de Arx van en su propia unidad. Arx lo sigue protegiendo; un reinicio lo devuelve a su sitio",
+    "Arx's gate is running (process {pid}), but it is not taken as Arx's: {why}. It is the one that checks the accounts: nothing was authorized. Look at its unit:  systemctl cat arx-gate.service  (keep only limits, priorities, order, restarts, isolation or a proxy)":
+        'El gate de Arx está en marcha (proceso {pid}), pero no se le toma por el de Arx: {why}. Es él quien comprueba las cuentas: no se autorizó nada. Mira su unidad:  systemctl cat arx-gate.service  (deja solo límites, prioridades, orden, reinicios, aislamiento o un proxy)',
     "Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. Fix:  {cmd}":
         'El gate de Arx no contesta, y es él quien comprueba las cuentas: no se autorizó nada. Arreglo:  {cmd}',
     'someone may have stopped it, or it stopped answering. Fix:  {cmd}  (meanwhile, what loosens is refused)':
