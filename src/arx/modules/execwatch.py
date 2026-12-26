@@ -89,6 +89,14 @@ def _remember(ev: dict) -> None:
         _recent[key] = (now, dict(ev))
 
 
+def children(ppid: int, start) -> list[str]:
+    """Lo que lanzó hace poco ese proceso: solo lo nacido después de él (un pid reutilizado no hereda hijos)."""
+    since = time.monotonic() - RECENT_TTL_S
+    with _recent_lock:
+        return sorted({ev["exe"] for (_pid, born), (at, ev) in _recent.items()
+                       if at >= since and ev.get("ppid") in (ppid, str(ppid)) and ev.get("exe") and born >= int(start)})
+
+
 def recent_exec(pid: int, start: int) -> dict | None:
     """Un exec reciente solo si coinciden pid Y nacimiento. Copia: quien consulta añade sus campos."""
     key = (pid, start)

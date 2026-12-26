@@ -36,7 +36,7 @@ import time
 
 from arx import config, fsname, memo
 from arx.i18n import tr
-from arx.modules import safepath, statsig, webwalk, webworkers
+from arx.modules import safepath, statsig, vitals, webwalk, webworkers
 from arx.textio import textlines
 from arx.statelock import serialized
 
@@ -189,7 +189,29 @@ _SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/etc", "/boot", "/bin", "/sbin", "
 
 
 def roots(conf_root: str = "") -> list[str]:
-    """Las raíces web declaradas (y /var/www/*), existentes, sin anidadas ni rutas del sistema."""
+    """Las raíces web: las declaradas y las de lo que sirve una aplicación, por lo que hace su proceso (webapps)."""
+    out = declared(conf_root)
+    if conf_root:
+        return out
+    from arx.modules import webapps
+    try:
+        more = webapps.roots()
+    except Exception as _err:  # noqa: BLE001 - quedan las declaradas
+        vitals.swallowed("webroots.roots", _err)
+        return out
+    # una aplicación que contiene una raíz declarada (su `public`) no la sustituye: la historia de esa raíz sigue donde está
+    for r in more:
+        if not any(r == o or r.startswith(o + "/") or o.startswith(r + "/") for o in out):
+            out.append(r)
+    return sorted(out)[:ROOTS_MAX]
+
+
+def known_roots() -> list[str]:
+    return _roots_now()
+
+
+def declared(conf_root: str = "") -> list[str]:
+    """Las raíces web declaradas (y /var/www/*), existentes, sin anidadas ni rutas del sistema: lo que se sirve tal cual."""
     files = {k: list(v) for k, v in webworkers.conf_files(conf_root).items()}
     for server, patterns in _CONF_GLOBS.items():
         known = set(files.setdefault(server, []))
@@ -199,7 +221,8 @@ def roots(conf_root: str = "") -> list[str]:
         for path in paths:
             for m in _ROOT_RES[server].finditer(webworkers.read_conf(path)):
                 found.append(m.group(1).rstrip("/") or "/")
-    found = list(dict.fromkeys(found))
+    from arx.modules import webapps
+    found = list(dict.fromkeys(found + webapps.pool_roots(conf_root)))
     for top in sorted(glob.glob(conf_root + "/var/www/*")):
         inside = [r for r in found if r.startswith(top + "/")]
         # un directorio que reúne varios sitios (/var/www/vhosts): cada sitio, su raíz y su cupo de directorios
@@ -324,6 +347,9 @@ def _signed_save() -> None:
 
 
 # ── el estado ────────────────────────────────────────────────────────────────
+_known: dict = {"of": None, "paths": frozenset()}
+
+
 def state() -> dict:
     """Lo que se sabe de cada raíz: {raíz: {dirs, files, seeded}}. Solo para leer; se vuelve a leer del disco si cambió."""
     path = _state_path()
@@ -335,7 +361,15 @@ def state() -> dict:
 
 def known(path: str) -> bool:
     """¿Estaba ya ese script en el último barrido?"""
-    return any(path in (s.get("files") or ()) for s in state().values() if isinstance(s, dict))
+    return path in known_files()
+
+
+def known_files() -> frozenset:
+    """Todos los scripts del último barrido, de todas las raíces: se junta una vez por estado."""
+    its = state()
+    if _known["of"] is not its:
+        _known.update(of=its, paths=frozenset(p for s in its.values() if isinstance(s, dict) for p in s.get("files") or ()))
+    return _known["paths"]
 
 
 def _laps_path():
@@ -355,7 +389,8 @@ def slow_laps(now: float | None = None) -> list[tuple[str, int]]:
     out = []
     for root, lap in (config.read_json(_laps_path(), {}) or {}).items():
         if isinstance(lap, dict):
-            running = now - lap["start"] / 1e9 if lap.get("top") is not None and lap.get("start") else 0
+            busy = lap.get("top") is not None and lap.get("start") and root not in (lap.get("gone") or {})
+            running = now - lap["start"] / 1e9 if busy else 0
             took = int(max(running, lap.get("took") or 0))
             if took > LAP_SAY_S:
                 out.append((root, took))
@@ -511,7 +546,7 @@ class _Sweep:
                 continue
             if st.st_ino != ino:
                 _waiting[path] = (st.st_ino, root, new, False)
-                _note_new(path, st)
+                _note_new(path, st, root)
                 continue
             self.script(site, path, st, new, same, path.rpartition("/")[0] not in site.dirs, waited=True)
 
@@ -542,7 +577,7 @@ class _Sweep:
                 continue
             same = isinstance(had, list) and len(had) > 1 and had[1] == st.st_ino
             if site.seeded and not same:   # 0.1.3 (F2): a new script in a web root, whoever wrote it, for the action log
-                _note_new(e.path, st)
+                _note_new(e.path, st, site.root)
             self.script(site, e.path, st, new=had is None, same=same, loose=loose)
         for gone in site.of_dir(d) - present:   # si vuelve, es nuevo otra vez
             site.drop(gone)
@@ -550,6 +585,7 @@ class _Sweep:
     def script(self, site: _Site, path: str, st: os.stat_result, new: bool, same: bool = False, loose: bool = False,
                waited: bool = False) -> None:
         """Un script nuevo (`new`), otro fichero en la misma ruta, o el mismo (`same`) cambiado sin que se viera quién."""
+        from arx.modules import webapps
         root, author = site.root, _author(st, self.uids, self.sites, path, site.root)
         if author is None:
             site.remember(path, st, loose)
@@ -576,6 +612,8 @@ class _Sweep:
             if lines and news(path, root, lines):
                 self.out.append(injected(path, root, st.st_uid))
             return
+        if not lines and webapps.unpacked(path, root):
+            return   # el servidor de aplicaciones extrajo el .war que alguien desplegó
         _fresh(path, bool(lines))   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h; sin firma no se actúa (S5)
         if lines:
             news(path, root, lines)
@@ -598,6 +636,31 @@ class _Sweep:
         return share - budget[0]
 
 
+def _missing(was: dict, laps: dict, web_roots: list[str], now: float) -> tuple[list[str], dict]:
+    """Las raíces conocidas que ya no están en la lista: (las que no existen, las que han vuelto y aún no están en ella). Se
+    recuerdan el mismo tiempo que una vacía, y al volver se comparan con lo que se sabía. De una que existe y ya no se sirve,
+    nada."""
+    away, back = [], {}
+    if sum(len(s.get("dirs") or {}) for s in was.values() if isinstance(s, dict)) >= DIRS_ALL * 0.9:
+        return away, back       # el sitio, para las que se sirven
+    for root, s in was.items():
+        if root in web_roots or not isinstance(s, dict) or not s.get("dirs"):
+            continue
+        lap = laps.get(root)
+        since = _gone(lap).get(root)
+        if not os.path.isdir(root):
+            away.append(root)
+        elif since is not None and 0 <= now - since < webwalk.AWAY_S:
+            back[root] = (s, lap)
+    return away, back
+
+
+def _gone(lap) -> dict:
+    """Desde cuándo falta cada directorio de esa vuelta."""
+    gone = lap.get("gone") if isinstance(lap, dict) else None
+    return {d: t for d, t in gone.items() if isinstance(t, (int, float))} if isinstance(gone, dict) else {}
+
+
 @serialized("webroots", soft=True)
 def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites=None) -> list[dict]:
     """Hallazgos de scripts nuevos escritos por el servidor web. La primera vuelta de cada raíz solo siembra."""
@@ -608,14 +671,17 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites
         uids = named_uids()
         sites = webworkers.site_uids() if sites is None else sites
     was, laps = state(), _laps_now()
+    gone = {r: g for r, lap in laps.items() if (g := _gone(lap))}
+    away, back = _missing(was, laps, web_roots, time.time())
+    web_roots = [*web_roots, *away]
     _kept.update(sig=None, state=None)   # lo que sigue lo cambia: si algo falla, se vuelve a leer del disco
     sweep = _Sweep(set(uids), frozenset(sites or ()) - set(uids))
     total, all_sites = sum(len(s.get("dirs") or {}) for s in was.values() if isinstance(s, dict)), []
     for root in _by_turns(web_roots):
         prev = was.get(root) if isinstance(was.get(root), dict) else {}
-        lap = laps.get(root) if isinstance(laps.get(root), dict) else {}
+        lap = {**laps[root], "gone": dict(gone.get(root, {}))} if isinstance(laps.get(root), dict) else {}
         n = len(prev.get("dirs") or {})
-        all_sites.append(_Site(root, prev, dict(lap), min(DIRS_MAX, n + DIRS_ALL - total) - n,
+        all_sites.append(_Site(root, prev, lap, min(DIRS_MAX, n + DIRS_ALL - total) - n,
                                max(1000, FILES_LOOSE // len(web_roots))))
     sweep.waited({s.root: s for s in all_sites})
     left, todo, i = SWEEP_LOOKS, list(all_sites), 0
@@ -628,15 +694,18 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites
             i = 0
         todo = [s for s in todo[i:] + todo[:i] if not s.done]   # a quien no le llegó, el primero la vez siguiente
     _turn[0] = todo[0].root if todo else ""
-    if set(was) != set(web_roots) or any(s.dirty or s.walk.changed for s in all_sites):
-        now = {s.root: {"dirs": s.dirs, "files": s.files, "seeded": s.seeded} for s in all_sites}
+    if set(was) != {*web_roots, *back} or any(s.dirty or s.walk.changed for s in all_sites):
+        now = {s.root: {"dirs": s.dirs, "files": s.files, "seeded": s.seeded}
+               for s in sorted(all_sites, key=lambda s: s.root in away)}      # las que se sirven, primero
+        now.update((r, s) for r, (s, _lap) in back.items())
         config.write_json(_state_path(), now, soft=True)
         was = now
     path = _state_path()
     _kept.update(sig=(str(path), config._file_sig(path)), state=was)
-    _laps["laps"] = {s.root: s.lap for s in all_sites}
-    # en el disco, solo si alguna no cabe en un barrido: por dónde va, para seguir ahí tras un reinicio
-    if todo or any(isinstance(v, dict) and v.get("top") is not None for v in laps.values()):
+    _laps["laps"] = {**{s.root: s.lap for s in all_sites}, **{r: lap for r, (_s, lap) in back.items()}}
+    # en el disco, solo si alguna no cabe en un barrido (por dónde va, para seguir ahí tras un reinicio) o si cambió lo que falta
+    if todo or gone != {r: g for r, lap in _laps["laps"].items() if (g := _gone(lap))} or any(
+            isinstance(v, dict) and v.get("top") is not None for v in laps.values()):
         config.write_json(_laps["path"], _laps["laps"], soft=True)
     _signed_save()
     return sweep.out
@@ -651,7 +720,13 @@ NEW_MAX = 256
 _new: list[dict] = []
 
 
-def _note_new(path: str, st: os.stat_result) -> None:
+def _note_new(path: str, st: os.stat_result, root: str = "") -> None:
+    from arx.modules import webbook
+    try:
+        if root and not webbook.known(path):   # nadie avisó de su escritura (llegó con otro nombre, o de otro sitio)
+            webbook.wrote(path, root, webworkers.writer_of(st, path, root), st.st_uid, None, st.st_ctime)
+    except Exception as _err:  # noqa: BLE001 - el libro es un apunte
+        vitals.swallowed("webroots._note_new", _err)
     _new.append({"path": path, "uid": st.st_uid, "ino": st.st_ino, "dev": st.st_dev, "t": st.st_mtime})
     del _new[:-NEW_MAX]
 
