@@ -15471,6 +15471,22 @@ ES = {
         'si esperabas esa actualización, no hay nada que hacer: desde ahora forma parte de lo que Arx conoce de este sitio. Si nadie actualizó nada, mira esos ficheros y quién los escribió',
     'an update of {path} brought {host}, an outside address that this site did not use':
         'una actualización de {path} trajo {host}, una dirección externa que este sitio no usaba',
+    'an update of {path} brought {n} outside addresses that this site did not use: {hosts}':
+        'una actualización de {path} trajo {n} direcciones externas que este sitio no usaba: {hosts}',
+    '{path} still uses {host}, an outside address that this site never used, and the update it looked part of never came':
+        '{path} sigue usando {host}, una dirección externa que este sitio nunca usaba, y la actualización de la que parecía parte '
+        'no llegó',
+    '{path} still has hidden code that runs by itself, and the update it looked part of never came':
+        '{path} sigue teniendo código oculto que se ejecuta solo, y la actualización de la que parecía parte no llegó',
+    'a few files of that package changed and the rest did not: that is not how an update ends. Look at that file and at who wrote '
+    'it, because this runs in the browser of every visitor; if the change is yours: arx accept':
+        'cambiaron unos pocos ficheros de ese paquete y el resto no: así no termina una actualización. Mira ese fichero y quién lo '
+        'escribió, porque se ejecuta en el navegador de cada visitante; si el cambio es tuyo: arx accept',
+    '{what} (and {n} more addresses)': '{what} (y {n} direcciones más)',
+    'other files of the same package are changing too: if it is an update, Arx will say so when it is whole. If nobody is '
+    'updating it, look at that file and at who wrote it: this runs in the browser of every visitor':
+        'también están cambiando otros ficheros del mismo paquete: si es una actualización, Arx lo dirá cuando esté entera. '
+        'Si nadie lo está actualizando, mira ese fichero y quién lo escribió: esto se ejecuta en el navegador de cada visitante',
     '{path}, a file that the site builds by itself, uses {host}, which the site did not use':
         '{path}, un fichero que el sitio genera solo, usa {host}, que el sitio no usaba',
     'a site that compiles or joins its own files repeats in them what its pages and its settings say. Look at where that address comes from if you do not know it; if it is yours: arx accept':

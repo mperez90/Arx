@@ -102,6 +102,14 @@ class Book(Base):
         webbook.check(NOW + 60 + webbook.BLANK_S)          # sigue vacía: ya no están
         self.assertFalse(any(webbook.known(p) for p in paths))
 
+    def test_a_root_that_may_not_answer_is_not_looked_at_and_forgets_nothing(self):
+        p = self.write("r.php")
+        webbook.wrote(p, self.root, "session", 0, None, NOW)
+        with mock.patch.object(webbook.fusefence, "risky", return_value=True), \
+                mock.patch.object(webbook.os, "scandir", side_effect=AssertionError):
+            webbook.check(NOW + 60)
+        self.assertTrue(webbook.known(p))
+
     def test_a_repeated_request_costs_the_same_with_many_sites_and_sees_a_new_file(self):
         from arx.modules import webrce, webroots
         roots = [f"{self.root}/{i}" for i in range(200)]

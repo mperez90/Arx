@@ -20,7 +20,7 @@ import threading
 import time
 
 from arx import config
-from arx.modules import vitals, webworkers
+from arx.modules import fusefence, vitals, webworkers
 
 BOOK_MAX = 20000
 BOOK_EACH = 4000             # of one root and one kind of writer
@@ -233,7 +233,9 @@ def annotate(findings: list[dict]) -> list[dict]:
 
 def _blank(root: str, now: float) -> bool:
     """¿Acaba de quedarse vacía (o sin montar) esa raíz, con más de un fichero suyo aquí? Entonces no se han borrado: no
-    están ahora."""
+    están ahora. De una que podría no contestar no se deduce nada."""
+    if fusefence.risky(root):
+        return True
     try:
         with os.scandir(root) as it:
             empty = next(iter(it), None) is None
