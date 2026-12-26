@@ -533,6 +533,16 @@ class Seals(unittest.TestCase):
         self.assertEqual(b["shadow_marks"]["ana"]["m"], "gate:1")
         self.assertTrue(doors.refresh_seals(b, "shadow_marks", {"ana": "gate:3"}, now=6))
 
+    def test_the_gates_mark_of_the_same_password_keeps_its_date(self):
+        b = {"shadow_marks": {"ana": {"m": "local:9", "at": 1}, "leo": {"m": "local:7", "at": 2, "adopted": True},
+                              "eva": {"m": "local:5", "at": 3}}}
+        with mock.patch.object(doors, "_local_marks", lambda: {"ana": "local:9", "leo": "local:7", "eva": "local:6"}):
+            self.assertTrue(doors.refresh_seals(b, "shadow_marks", {"ana": "gate:1", "leo": "gate:2", "eva": "gate:3"},
+                                                now=50))
+        self.assertEqual(b["shadow_marks"]["ana"], {"m": "gate:1", "at": 1})
+        self.assertEqual(b["shadow_marks"]["leo"], {"m": "gate:2", "at": 2, "adopted": True})
+        self.assertEqual(b["shadow_marks"]["eva"], {"m": "gate:3", "at": 50, "adopted": True})   # esta sí cambió
+
     def test_marks_never_carry_the_hash(self):
         env = doors.Env(root=tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, env.root, True)

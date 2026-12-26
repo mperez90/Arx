@@ -2007,6 +2007,10 @@ def shadow_marks() -> dict[str, str]:
             return {str(k): "gate:" + str(v) for k, v in r["marks"].items()}
     except Exception:  # noqa: BLE001 - without the gate, Arx's key
         pass
+    return _local_marks()
+
+
+def _local_marks() -> dict[str, str]:
     k = _local_key()
     return {u: "local:" + m for u, m in compute_marks(k).items()} if k else {}
 
@@ -2029,17 +2033,26 @@ def refresh_seals(b: dict, field: str, items: dict[str, str], now: float | None 
                   learning: bool = False) -> bool:
     """Keeps a seal of the baseline («shadow_marks», «group_seal») in step: a new or changed item is sealed with its
     date, as a first seal unless the baseline is still being learned. A mark Arx made with its own key never replaces
-    one the gate made (the gate did not answer this time). True if something changed."""
+    one the gate made (the gate did not answer this time); the gate's replaces Arx's keeping its date when the
+    password is still the one Arx had marked. True if something changed."""
     now = time.time() if now is None else now
     cur = b.setdefault(field, {})
     changed = False
     gate_now = any(str(v).startswith("gate:") for v in items.values())
+    mine = None
     for name, m in items.items():
         old = cur.get(name)
         if isinstance(old, dict) and old.get("m") == m:
             continue
         if isinstance(old, dict) and str(old.get("m") or "").startswith("gate:") and str(m).startswith("local:"):
             continue
+        if field == "shadow_marks" and isinstance(old, dict) and str(old.get("m") or "").startswith("local:") and \
+                str(m).startswith("gate:"):
+            mine = _local_marks() if mine is None else mine
+            if mine.get(name) == old["m"]:
+                cur[name] = {**old, "m": m}      # la misma contraseña, ahora con la marca del gate: su fecha no cambia
+                changed = True
+                continue
         cur[name] = {"m": m, "at": now, **({} if learning else {"adopted": True})}
         changed = True
     for name in [n for n, old in cur.items() if n not in items and not (field == "shadow_marks" and not gate_now
