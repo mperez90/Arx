@@ -200,7 +200,7 @@ class PuttingAUnitThroughTheGate(_Gate):
         self.dst, self.new = self.units / "arx.service", self.units / ".arx.service.1.tmp"
         self.new.write_text("[Unit]")
         self.sha = hashlib.sha256(b"[Unit]").hexdigest()
-        self.allowed, self.code = [], []
+        self.allowed, self.coded = [], []
         for p in (mock.patch.object(selfprotect, "_stat", lambda pid: born.get(pid) or real(pid)),
                   mock.patch.object(treeops, "UNIT_DIRS", (str(self.units),)),
                   mock.patch.object(bpflsm, "kernel_dev_of", lambda fd, *a, **k: 42),
@@ -210,7 +210,7 @@ class PuttingAUnitThroughTheGate(_Gate):
             self.addCleanup(p.stop)
         self.start()
         self.k._tree_allow = lambda: (lambda *a: self.allowed.append(a))
-        self.sec = mock.Mock(add_code=lambda key, kind: self.code.append((key, kind)))
+        self.sec = mock.Mock(add_code=lambda key, kind: self.coded.append((key, kind)))
         self.sec.anchors.return_value = {}
 
     def put(self, grant=None, **over):
@@ -237,14 +237,14 @@ class PuttingAUnitThroughTheGate(_Gate):
         (pid, born, ino, kdev, name, _until, src), = self.allowed
         self.assertEqual((pid, born, ino, kdev, name, src), (CLI, 777, os.stat(self.units).st_ino, 42, "arx.service",
                                                              os.stat(self.new).st_ino))
-        self.assertEqual([k for _key, k in self.code], [bpflsm.CODE_OWN])
-        self.assertEqual(list(self.k._coming_code()), [self.code[0][0]])   # y la lista siguiente no lo quita
+        self.assertEqual([k for _key, k in self.coded], [bpflsm.CODE_OWN])
+        self.assertEqual(list(self.k._coming_code()), [self.coded[0][0]])   # y la lista siguiente no lo quita
         found = selfprotect.findings([e for e in self.k.events if e["action"] == "self_tree_written"])
         self.assertEqual([(f["sev"], f["kind"]) for f in found], [("info", "self_authorized")])
 
     def test_without_a_pass_nothing(self):
         self.assertEqual(self.put()["why"], "grant")
-        self.assertEqual((self.allowed, self.code), ([], []))
+        self.assertEqual((self.allowed, self.coded), ([], []))
 
     def test_only_what_the_order_said_and_only_a_closed_file_of_its_own(self):
         self.assertTrue(self.login("mperez", KEY))
