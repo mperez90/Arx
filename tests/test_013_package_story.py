@@ -663,5 +663,26 @@ class AliasLink(Base):
         self.assertFalse(self.check(inside=False))
 
 
+class KeptPackages(unittest.TestCase):
+    """La lista de lo que `apt autoremove` conserva (postgresql escribe la suya) no es un cambio que avisar."""
+    PG = 'APT\n{\n  NeverAutoRemove\n  {\n    "^postgresql.*-16";\n  };\n};\n'
+
+    @staticmethod
+    def _change(before, after):
+        from arx.modules import cfgsem
+        return cfgsem.classify("apt_conf", *(None if t is None else cfgsem.apt_conf(t) for t in (before, after)))
+
+    def test_the_kept_list_alone_is_quiet(self):
+        self.assertIsNone(self._change(None, self.PG))
+        self.assertIsNone(self._change(self.PG, None))
+        self.assertIsNone(self._change(None, 'APT::NeverAutoRemove:: "x";\n'))
+
+    def test_anything_else_with_it_still_warns(self):
+        for extra, sev in (('DPkg::Post-Invoke {"true";};\n', "crit"), ('#include "/srv/x";\n', "crit"),
+                           ('Dir::Bin::dpkg "/srv/x";\n', "crit"), ('APT::Periodic::Enable "0";\n', "low"),
+                           ('APT::NeverAutoRemoveX "1";\n', "low"), ("#clear APT::NeverAutoRemove;\n", "low")):
+            with self.subTest(extra):
+                self.assertEqual(self._change(None, self.PG + extra).sev, sev)
+
 if __name__ == "__main__":
     unittest.main()
