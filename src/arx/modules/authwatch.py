@@ -227,7 +227,7 @@ def known() -> set[str]:
 
 
 @serialized("authwatch", soft=True)
-def sweep(now: float | None = None, want=None, read=None, ensure_fn=None, own=None) -> list[dict]:
+def sweep(now: float | None = None, want=None, read=None, ensure_fn=None, own=None, learning: bool | None = None) -> list[dict]:
     from arx.modules import authlogs, authsvc, nftnl, recon, response, smbwatch
     if want is None:
         if not sys.platform.startswith("linux") or not (response._is_linux_root() and response._nft_available()):
@@ -246,6 +246,7 @@ def sweep(now: float | None = None, want=None, read=None, ensure_fn=None, own=No
     worked = {ip for fam in (4, 6) for ip in smbwatch._ips(read(f"svc_ok{fam}"), OK_SIZE)}
     own = own if own is not None else (recon.local_ips() if any(fails.values()) else set())
     out: list[dict] = []
+    elsewhere: set[str] | None = None
     for svc, counts in fails.items():
         logged = authlogs.fired(svc) if svc == "mysql" and counts else set()
         for ip, n in counts.items():
@@ -259,7 +260,14 @@ def sweep(now: float | None = None, want=None, read=None, ensure_fn=None, own=No
                 continue
             said[key], dirty = now, True
             if ip not in logged:
-                out.append(finding(svc, ip, n, client=ip in book))
+                cold = False
+                if ip not in book:
+                    # aquí no se ve con cuántas cuentas prueba: recién instalado, solo se bloquea si consta por otro lado
+                    learning = authsvc._base_state()[0] if learning is None else learning
+                    if learning:
+                        elsewhere = authlogs._failed_elsewhere(now) if elsewhere is None else elsewhere
+                        cold = ip not in elsewhere
+                out.append(finding(svc, ip, n, client="learning" if cold else ip in book))
     for ip in worked:
         if ip not in book and any(c.get(ip, 0) >= LIMIT for c in fails.values()):
             continue   # entró tras una ráfaga: no por eso es de la casa
@@ -272,10 +280,13 @@ def sweep(now: float | None = None, want=None, read=None, ensure_fn=None, own=No
     return out
 
 
-def finding(svc: str, ip: str, n: int, client: bool = False) -> dict:
+def finding(svc: str, ip: str, n: int, client: bool | str = False) -> dict:
     from arx.modules import authlogs
     name = authlogs.label(svc)
-    if client:
+    if client == "learning":
+        why = tr("many wrong passwords from an address nobody is known to log in from yet: Arx is still learning who uses "
+                 "this server, so it is not blocked. If it is a program of yours, give it the new password")
+    elif client:
         why = tr("that computer normally works with this database: its password was probably changed and a program there "
                  "still has the old one. It is not blocked: check its configuration")
     else:
@@ -284,7 +295,7 @@ def finding(svc: str, ip: str, n: int, client: bool = False) -> dict:
     return {"sev": "med" if client else "high", "kind": "auth_bruteforce",
             "detail": tr("{fails} failed logins to {service} from {ip}", fails=n, service=name, ip=ip), "why": why,
             "target": {"ip": ip, "user": "?", "service": svc, "fails": n, "kernel": True,
-                       **({"client": True} if client else {})},
+                       **({"client": client} if client else {})},
             "fp_key": f"auth_bruteforce|{svc}{'-client' if client else ''}|{ip}"}
 
 

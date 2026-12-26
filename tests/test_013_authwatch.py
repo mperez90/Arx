@@ -134,14 +134,14 @@ class Barrido(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def sweep(self, now, fails=None, worked=()):
+    def sweep(self, now, fails=None, worked=(), learning=False):
         """fails: {sufijo: {ip: (bytes, paquetes)}}"""
         def read(name):
             if name.startswith("svc_ok"):
                 return [{"key": ip_address(i).packed} for i in worked if ip_address(i).version == int(name[-1])]
             return [{"key": ip_address(i).packed, "counter": c} for i, c in (fails or {}).get(name[4:-1], {}).items()
                     if ip_address(i).version == int(name[-1])]
-        return authwatch.sweep(now=now, want=WANT, read=read, ensure_fn=lambda _w: True, own=set())
+        return authwatch.sweep(now=now, want=WANT, read=read, ensure_fn=lambda _w: True, own=set(), learning=learning)
 
     def test_una_rafaga(self):
         out = self.sweep(1000, {"my": {IP: (4000, 25)}, "rd": {"2001:db8:5::7": (4000, 22)}, "pg": {APP: (900, 9)}})
@@ -149,6 +149,21 @@ class Barrido(unittest.TestCase):
                          {("mysql", IP, 1), ("redis", "2001:db8:5::7", 1)})
         self.assertEqual(self.sweep(1030, {"my": {IP: (8000, 50)}}), [])
         self.assertEqual(len(self.sweep(1700, {"my": {IP: (8000, 50)}})), 1)
+
+    def test_recien_instalado_avisa_sin_bloquear(self):
+        """Aún no se sabe quién usa la base de datos: la aplicación de una oficina con la contraseña cambiada."""
+        out = self.sweep(1000, {"my": {IP: (4000, 25)}}, learning=True)
+        self.assertEqual([(f["sev"], f["target"]["client"], response.classify(f)["tier"]) for f in out], [("med", "learning", 0)])
+        out = self.sweep(1700, {"my": {IP: (8000, 50)}}, learning=False)   # cuando ya se sabe, y sigue
+        self.assertEqual([(f["sev"], response.classify(f)["tier"]) for f in out], [("high", 1)])
+
+    def test_recien_instalado_lo_dice_la_base(self):
+        self.assertEqual([f["target"].get("client") for f in self.sweep(1000, {"my": {IP: (4000, 25)}}, learning=None)], ["learning"])
+
+    def test_recien_instalado_si_consta_por_otro_servicio(self):
+        with mock.patch.object(authlogs, "_failed_elsewhere", lambda _now: {IP}):
+            out = self.sweep(1000, {"rd": {IP: (4000, 25)}}, learning=True)
+        self.assertEqual([(f["sev"], response.classify(f)["tier"]) for f in out], [("high", 1)])
 
     def test_varios_en_un_paquete(self):
         out = self.sweep(1000, {"rd": {IP: (52 + 64 * 40, 1)}})
