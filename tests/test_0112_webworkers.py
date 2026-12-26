@@ -1117,6 +1117,30 @@ class AWholeLap(Base):
         s = webroots.state()[self.root]
         self.assertEqual((len(s["dirs"]), len(s["files"])), (0, 0))
 
+    def test_each_time_a_root_is_away_counts_on_its_own(self):
+        self.patch(webroots, "DIRS_MAX", 200)
+        self.patch(webroots, "SWEEP_LOOKS", 10000)
+        up = self.d + "/srv"
+        os.makedirs(up)
+        os.rename(self.root, up + "/sitio")
+        self.root = up + "/sitio"
+        self.scan(), self.scan()
+        known, real, day = set(webroots.state()[self.root]["files"]), time.time, [0]
+        self.assertTrue(known)
+        self.patch(webwalk.time, "time", lambda: real() + day[0] * 86400)
+        for day[0] in (0, 1, 10):
+            with self.subTest(day=day[0]):
+                sig = os.stat(self.root).st_ctime_ns
+                os.rename(up, up + ".otro")                                   # como un montaje: la raíz vuelve tal como estaba
+                os.makedirs(self.root)
+                self.assertEqual(self.scan() + self.scan(), [])
+                self.assertEqual(set(webroots.state()[self.root]["files"]), known)
+                shutil.rmtree(up)
+                os.rename(up + ".otro", up)
+                self.assertEqual(os.stat(self.root).st_ctime_ns, sig)
+                self.assertEqual(self.scan() + self.scan(), [])
+                self.assertFalse(webroots._laps["laps"][self.root].get("gone"))
+
     def test_a_directory_is_forgotten_when_it_is_gone_not_when_it_cannot_be_looked_at(self):
         self.patch(webroots, "DIRS_MAX", 200)
         self.lap(), self.lap()

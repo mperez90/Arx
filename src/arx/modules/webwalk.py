@@ -148,6 +148,8 @@ class Walk:
             return [], None
         cur = statsig.stamp(st) if st is not None else None
         same = cur is not None and self.dirs.get(d) == cur
+        if same:
+            self.lap.get("gone", {}).pop(d, None)   # volvió tal como estaba: si vuelve a faltar, se cuenta desde entonces
         if not same and self._away(d, st):
             return [], None
         if st is None or not stat.S_ISDIR(st.st_mode):
