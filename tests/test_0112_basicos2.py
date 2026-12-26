@@ -42,5 +42,16 @@ class TheBuildScripts(unittest.TestCase):
                         self.assertNotIn("`", line.replace("\\`", ""), f"{os.path.basename(path)}:{n}")
 
 
+class Dnf5(unittest.TestCase):
+    def test_its_actions_are_in_the_baseline_and_watched(self):
+        there = {"/etc/dnf/libdnf5-plugins/*.conf": ["/etc/dnf/libdnf5-plugins/actions.conf"],
+                 "/etc/dnf/libdnf5-plugins/actions.d/*": ["/etc/dnf/libdnf5-plugins/actions.d/x.actions"]}
+        with mock.patch.object(integrity.glob, "glob", lambda p, **k: there.get(p, [])):
+            got = integrity.groups()["dnf_plugins"]
+        self.assertEqual(got, [p for v in there.values() for p in v])
+        for d in ("/etc/dnf/libdnf5-plugins", "/etc/dnf/libdnf5-plugins/actions.d"):
+            self.assertIn(d, events._WHOLE)
+
+
 if __name__ == "__main__":
     unittest.main()
