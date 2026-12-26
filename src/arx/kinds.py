@@ -230,6 +230,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "system_binary_modified": (0, N_("log and alert"), True,
                                N_("reinstall the package from your distribution and treat the server as compromised: "
                                   "Arx does not replace system binaries on its own")),
+    "privileged_unchecked": (0, N_("log and alert"), True,
+                             N_("the account's processes keep running; look at what it runs so often, and at the load of "
+                                "the server")),
     "bpf_load": (0, N_("log and alert (the kernel already refused it if it came from a session without "
                        "administration)"), True, N_("what the program does (its helpers) is checked at once")),
     "io_uring_use": (0, N_("log and alert"), True,

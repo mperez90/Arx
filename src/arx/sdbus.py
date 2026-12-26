@@ -11,7 +11,7 @@ protocolo, solo con la biblioteca estándar:
   · el formato de D-Bus (little endian, alineación por tipo) para leer cualquier firma que systemd devuelva.
 
 Devuelve las propiedades con los mismos nombres que `systemctl show`, como texto, para que quien llama no cambie: los
-números como número, las listas de rutas separadas por espacios y las órdenes Exec* como `{ path=… ; argv[]=… }`.
+números como número, las listas de rutas separadas por espacios y las órdenes Exec* como `{ path=… ; argv[]=… ; pid=… }`.
 Si algo falla (otro init, sin permiso, un systemd que contesta otra cosa), None: quien llama usa `systemctl show`.
 
 Quién contesta: en el socket privado, el propio systemd. En cada conexión nueva, tras la autenticación, el extremo del
@@ -770,7 +770,8 @@ def _text(name: str, v) -> str:
         parts = []
         for e in v:
             if isinstance(e, tuple) and len(e) >= 2 and isinstance(e[1], list):
-                parts.append("{ path=%s ; argv[]=%s ; }" % (e[0], " ".join(str(a) for a in e[1])))
+                pid = f" pid={e[7]} ;" if len(e) > 7 and isinstance(e[7], int) else ""    # a(sasbttttuii)
+                parts.append("{ path=%s ; argv[]=%s ;%s }" % (e[0], " ".join(str(a) for a in e[1]), pid))
         return " ".join(parts)
     if isinstance(v, list):
         return " ".join(str(x) for x in v if not isinstance(x, (list, tuple, dict)))

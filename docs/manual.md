@@ -1825,6 +1825,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… went from account X to root with no reason the system gives" (critical) (since 0.1.2) | Froze that process at the instant the kernel reported the change (under a millisecond), what it launched and its scope, also without `--enforce`; the account's story counts it as X's (it does not become "root's"), so with one more sign X is contained | A local exploit: treat the server as compromised (`arx explain <id>`). `sudo arx undo <id>` releases it |
 | "… asked to become root with setuid()…" or "… took group shadow/disk/docker…" (critical) (since 0.1.2) | The kernel refused it (from a service or a session that does not administer) and Arx stopped the process. A program whose file capability was learned in the baseline (SSSD's `selinux_child`) is let through and only recorded | A program with a capability it should not have (`getcap -r /`): remove it with `setcap -r` |
 | "… ran sudo with --chroot (-R) without being an administrator" (critical) (since 0.1.2) | Froze that sudo and what it launched | The CVE-2025-32463 exploit: update sudo to 1.9.17p1 or later |
+| "… is not the program that was checked: the content the kernel runs changed…" (critical), and "account … ran …, and its content is not the one that was checked" (critical) (since 0.1.2) | The process of the account that ran it is stopped and frozen with what it launched (root and administrators get the alert and are not stopped), and the file is dropped from memory: the alert says if the kernel reads the one on the disk again. In `prevent` mode, while it does not match, the gate refuses it to every account, root included | Update the kernel and reboot, and compare the program with its package (`dpkg -V`, `rpm -V`; reinstall it if it does not match). If the alert says which processes keep it in memory, end them and it runs again. `sudo arx undo <id>` releases the process. Whoever ran it may not be who changed it |
 | "… gave root to an account and it is a set-uid program that no package installed …" (high) (since 0.1.2) | Alerted, nothing stopped: a set-uid root program outside the system folders (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) that only root can change is let through and checked against its package | Yours: `sudo arx accept <id>`. If you did not install it, someone with root planted a backdoor |
 | "… opened the memory of sshd/sudo/ssh-agent…" or "… attached to …" (critical from a service whose program is in no package or runs from a temp path; high from a packaged service or a session that does not administer; info from an administrator's session; medium from an account not yet checked) (since 0.1.2) | Critical: suspended the reader (ended it instead if it left its victim stopped, so sshd keeps serving). High (an EDR, KernelCare, CRIU): alert only. The kernel refuses it only with `kernel.strict: true` | Someone stealing passwords or keys from memory: find how they got root. A tool of yours: `sudo arx accept <id>` |
 | "… connected to the SSH agent of …" (high; critical from a service whose program is in no package or runs from a temp path; info from an administrator's session) (since 0.1.2) | Recorded; stopped if it was a service whose program is in no package or runs from /tmp or /dev/shm. With `kernel.strict: true` the kernel refuses it to a session that does not administer | Someone used a forwarded agent to reach your other servers: check where those keys are trusted |
@@ -1837,6 +1838,8 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… set the dates of … by hand (touch -r/-d)" (medium), or "its dates were forged" added to another alert (one level up, at most high) when touch was seen on that same file (since 0.1.2) | Alerted. A new file merely modified before it was created (copied with `tar`, `rsync -a`, `cp -p`) gets one line of text, nothing more | A planted file hiding among its neighbours: look at what else that account did |
 | "something is mounted over /proc/N" (critical) or "/proc now hides the processes of other accounts" (high) (since 0.1.2) | Alerted | Keep the evidence, then `umount` it: someone with root is hiding a process |
 | "a BPF program … from a session of X, who does not administer" (critical if refused) (since 0.1.2) | The kernel refused it; what the program calls is checked at once | An eBPF rootkit being installed: treat the server as compromised |
+| "… runs of programs that give root or part of it went ahead before Arx could compare them…" (medium) (since 0.1.2) | Compared just the same while they run; the alert says how many and from which accounts | Look at what is using the disk or the processor. If it repeats, `arx doctor` says it |
+| "Arx denied … runs of programs that give root or part of it: the account asked for more…" (medium) (since 0.1.2) | Those runs were refused; the account's processes keep running | Look at what that account runs: nothing normal starts `sudo` or `su` that fast |
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
 | "the kernel refused … loading a kernel for kexec from … without an open window" (critical), or "… loading a crash kernel (kdump) …" (high) (since 0.1.2) | The kernel refused it. For kdump, the alert says whether a crash kernel is still loaded | Not yours: someone with root tried to swap the kernel, treat the server as compromised. Yours, or an update that restarted kdump: `sudo arx protect modules unlock --minutes 10` from that same session and do it again; if the alert says kdump's configuration or initramfs changed and it was you, add `--kdump` |
 | "… unloaded the crash kernel (kdump) from …" or "the crash kernel (kdump) was unloaded" (high; info with a window open) (since 0.1.2) | Alerted, with who unloaded it | Not yours: someone with root removed what saves the dump of a crash. Yours: load it again with the window open |
@@ -2585,6 +2588,28 @@ kernel never reported (credentials written in memory) is found every minute. A s
 folders (Oracle, SAP, PBS in /opt) that only root can change is a reason too, checked against its package afterwards:
 if no package installed it, you get a high alert and nothing is stopped.
 
+A set-uid program is the reason of the root it gets **while the kernel loads it**, and of nothing else. Arx reads that
+from the order of the kernel's own notices: the change of credentials and, right after it, the end of the load. A
+program loaded without its privileges (`no_new_privs`, a traced process, a `nosuid` mount) is no reason for a root that
+comes later, and neither is one that does anything else before its load ends.
+
+**A program that gives privileges is a reason only while it is the one that was checked.** Every time someone runs a
+set-uid or set-gid program, or one with file capabilities, learned or not, Arx reads its content the way the kernel
+does and compares it with the content it checked for that file: the one its package installed (the sealed manifest or
+the signed rpm header) or the one on the disk. The date and the size are never taken as proof. It is compared when the
+program is run and again when its process becomes root for good. If it is another, the alert is critical, the process of
+an account that does not administer is stopped, and Arx drops the file from the kernel's memory, so that the next run
+reads the disk again.
+
+With the gate in `prevent` mode, what the kernel has in memory when the program is run is compared first, for every
+account, root included. If it is another content, Arx drops it from memory and reads it again: if it matches, it runs;
+if not, nobody runs that program until it matches (end the processes that have it loaded or reboot, and reinstall its
+package if it still does not match). It is done in a thread of its own: nothing else in the server waits for it. A
+package update is not an alert: the new version is checked against its package before it counts. Each account has a
+quota of what is read again for it (32 MiB per second, 128 MiB at once), far above any normal use; past it, its runs
+wait for their turn, at most one second, and then are refused. If the server is too busy to compare in that second, the
+program runs, it is compared while it runs, and `arx doctor` says how many and from which accounts when it repeats.
+
 **What the kernel refuses and what it only records.** With the bpf LSM (section 10.5) and `kernel.guard: enforce` (the
 default):
 
@@ -3213,7 +3238,8 @@ mode, any domain made permissive, how many profiles enforce, and whether the pol
 the host (clock, disk, nftables, cgroup v2, and each program Arx uses that is only outside the system folders,
 such as a docker from snap or a zfs built by hand, with what Arx does not do because of it; a file the system proxy
 or language would come from that is not only root's; and whether only root can write in /usr/local), and that the key of Arx's repository on this server is the one of this
-version (`repo_keys`). Each problem comes with the one command that fixes it. Exit code: 0 everything
+version (`repo_keys`), and whether the programs that give root are compared in time, or one of them still holds another
+content (`privileged`). Each problem comes with the one command that fixes it. Exit code: 0 everything
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 
 **The `vitals` line is the guard's own health** (since 0.1.2): a sensor thread that died or hung, a detector that

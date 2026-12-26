@@ -166,6 +166,71 @@ class WhatDecidesTheCode(_Files):
         self.assertEqual(unitcheck.foreign([ok] * (unitcheck.FILES_MAX + 1), []), [f"more than {unitcheck.FILES_MAX} files"])
 
 
+class WhatEveryServiceGets(_Files):
+    """Los ajustes para todos los servicios o slices que también le quitan algo a Arx: se nombran, con su fichero."""
+
+    def cuts(self, *files):
+        paths = [self.put(name, "[Service]\n" + body) for name, body in files]
+        return [c.replace(self.d, "") for c in unitcheck.takes_away(paths)]
+
+    def test_what_takes_something_away(self):
+        for line in ("IPAddressDeny=any", "SocketBindDeny=any", "RestrictAddressFamilies=AF_UNIX", "RestrictNamespaces=yes",
+                     "RestrictNetworkInterfaces=lo", "RestrictFileSystems=ext4", "SystemCallFilter=~bpf",
+                     "CapabilityBoundingSet=~CAP_BPF", "PrivateNetwork=yes", "PrivateTmp=true", "PrivateDevices=1",
+                     "ProtectSystem=strict", "ProtectHome=tmpfs", "ProtectProc=invisible", "ProtectKernelModules=yes",
+                     "ProtectKernelLogs=on", "ProtectControlGroups=yes", "ProtectClock=yes", "ProcSubset=pid",
+                     "InaccessiblePaths=/var", "ReadOnlyPaths=/etc", "DevicePolicy=closed", "MemoryDenyWriteExecute=yes"):
+            key = line.partition("=")[0]
+            self.assertEqual(self.cuts(("service.d/x.conf", line + "\n")), [f"{key}= (/service.d/x.conf)"], line)
+
+    def test_what_does_not(self):
+        for line in ("TimeoutStopFailureMode=abort", "NoNewPrivileges=yes", "ProtectHostname=yes", "LockPersonality=yes",
+                     "MemoryMax=1G", "ReadWritePaths=/srv", "IPAddressAllow=10.0.0.0/8", "IPAddressDeny",
+                     # las que pone el arranque de un contenedor de sistema
+                     "ProcSubset=all", "ProtectProc=default", "ProtectControlGroups=no", "PrivateNetwork=No",
+                     "ProtectKernelTunables=false", "CapabilityBoundingSet=~", "DevicePolicy=auto", "IPAddressDeny=",
+                     "SystemCallArchitectures=native"):
+            self.assertEqual(self.cuts(("service.d/x.conf", line + "\n")), [], line)
+
+    def test_the_last_one_decides_and_its_own_are_for_whoever_puts_them_back(self):
+        deny, undo = "IPAddressDeny=any\n", "IPAddressDeny=\n"
+        self.assertEqual(self.cuts(("service.d/10.conf", deny), ("service.d/20.conf", undo)), [])
+        self.assertEqual(self.cuts(("service.d/10.conf", undo), ("service.d/20.conf", deny)),
+                         ["IPAddressDeny= (/service.d/20.conf)"])
+        self.assertEqual(self.cuts(("arx.service.d/x.conf", deny), ("arx-.service.d/x.conf", deny)), [])
+        self.assertEqual(self.cuts(("service.d/10.conf", deny), ("arx.service.d/x.conf", undo)), [])
+        self.assertEqual(unitcheck.takes_away([os.path.join(self.d, "none.conf")]), [])
+
+    def test_one_alert_with_the_units_it_reaches(self):
+        both, root = (self.put("service.d/x.conf", "[Service]\nIPAddressDeny=any\n"),
+                      self.put("-.slice.d/x.conf", "[Slice]\nDeviceAllow=/dev/null r\n"))
+        shown = {"arx.service": both, "arx-gate.service": both, "-.slice": root}
+        with mock.patch.object(selfprotect, "_identity_units", lambda: ("arx.service", "arx-gate.service")), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"DropInPaths": shown.get(unit, "")}):
+            got, = selfprotect.unit_cuts()
+            self.assertEqual((got["sev"], got["kind"]), ("high", "self_tamper"))
+            for what in ("-.slice, arx-gate.service, arx.service", f"DeviceAllow= ({root}); IPAddressDeny= ({both})"):
+                self.assertIn(what, got["detail"])
+            again, = selfprotect.unit_cuts()
+            self.assertEqual(again["fp_key"], got["fp_key"])
+            shown.pop("-.slice")
+            self.assertNotEqual(selfprotect.unit_cuts()[0]["fp_key"], got["fp_key"])
+            shown.clear()
+            self.assertEqual(selfprotect.unit_cuts(), [])
+
+    def test_the_guard_looks_in_every_sweep(self):
+        for inside, want in ((True, ["cut"]), (False, [])):
+            with mock.patch.object(selfprotect, "unit_cuts", lambda: ["cut"]), \
+                    mock.patch.object(selfprotect, "_in_guard_unit", lambda inside=inside: inside), \
+                    mock.patch.object(selfprotect, "ask_gate", lambda *a, **kw: None), \
+                    mock.patch.object(selfprotect, "gate_restart_findings", lambda st: []), \
+                    mock.patch.object(selfprotect, "gate_health_findings", lambda st: []), \
+                    mock.patch.object(selfprotect, "relay_findings", lambda: []), \
+                    mock.patch.object(selfprotect, "guardian_hold_sets", lambda st: None), \
+                    mock.patch.object(selfprotect, "self_identity_findings", lambda: []):
+                self.assertEqual([f for f in selfprotect.keep_dropin({}) if f == "cut"], want)
+
+
 class TheUnitOfAProcess(_Files):
     """selfprotect: con la unidad cambiada, su proceso no es Arx; el que ya estaba comprobado antes, sí."""
 

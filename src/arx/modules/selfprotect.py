@@ -215,6 +215,7 @@ SOCK = "/run/arx/gate.sock"
 # la reserva de kubelet, congelarlo) no llega a Arx. LEGACY_CGROUP: donde corre una unidad instalada antes, hasta que
 # vuelve a arrancar (systemd la pone entonces en el slice nuevo)
 ARX_SLICE = vitals.ARX_SLICE
+ROOT_SLICE = "-.slice"
 CGROUP = f"/sys/fs/cgroup/{ARX_SLICE}"
 LEGACY_CGROUP = f"/sys/fs/cgroup/{vitals.LEGACY_SLICE}"
 CGROUP_ROOT = "/sys/fs/cgroup"
@@ -2013,6 +2014,27 @@ def _systemd_main(unit: str) -> int | None:
     except ValueError:
         return None
     return pid if pid > 0 else None
+
+
+def _started_as_relay(pid: int, argv: list[str] | None) -> bool:
+    """¿Es ese proceso el que systemd lanzó para el relevo de una actualización, y con esa orden? La orden y el proceso
+    los dice systemd (ExecStart); la de /proc/<pid>/cmdline, que la puede escribir el propio proceso, tiene que ser la
+    misma. Tras un daemon-reload systemd ya no dice el proceso (pid=0): vale si nació al arrancar su unidad."""
+    v = str(_systemd_show(RELAY_UNIT, ("ExecStart",)).get("ExecStart") or "")
+    cmds, pids = re.findall(r"argv\[\]=([^;]*)", v), re.findall(r"; pid=(\d+)", v)
+    return arxprog.is_relay(argv) and len(cmds) == 1 and \
+        arxprog.command_of(cmds[0].split()) == arxprog.program_of(argv) and \
+        (pids == [str(pid)] or pids == ["0"] and _born_with(RELAY_UNIT, pid))
+
+
+def _born_with(unit: str, pid: int) -> bool:
+    """¿Nació ese proceso cuando systemd arrancó la unidad (la salida de «inactive», que apunta justo después de lanzarlo)?
+    Hasta LAUNCH_MAX_S antes, y no después; el comienzo de /proc cuenta la suspensión y la hora de systemd no."""
+    st, began = _stat(pid), _unit_times(unit)[0]
+    if not st or began is None:
+        return False
+    tick = 1.0 / _clk_tck()
+    return -LAUNCH_MAX_S <= st[1] * tick - began <= _suspended() + tick
 
 
 def _unit_times(unit: str) -> tuple[float | None, float | None, str]:
@@ -4543,6 +4565,7 @@ class Keeper:
         self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
         self.bt_why: str | None = None
         self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
+        self.privileged: dict = {}              # ruta → (firma, sha256) de lo que da poderes, del guardián (privcontent)
         self.zfs_devices: list[str] | None = None   # gatefix3: los discos de ZFS, del guardián (el gate no lanza zpool)
         self.kc_why: str | None = None
         self.kc_failed = False                  # se intentó cargar y no pudo (no es «apagado» ni «sin LSM bpf»)
@@ -6472,6 +6495,14 @@ class Keeper:
                 with self.lock:
                     self.events.append({"at": time.time(), "action": "self_mainpid_forged", "unit": unit, "pid": pid,
                                         "what": " ".join((got or ("", ["?"]))[1][:3])[:120]})
+        from arx.modules import peerid
+        for who in peerid.unlike():
+            pid, key = who[0], ("unlike", who)
+            if key not in told:
+                told.add(key)
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_peer_unlike", "pid": pid,
+                                        "what": " ".join((_exe_argv(pid) or ("", ["?"]))[1][:3])[:120]})
         for unit, cands in list(_ambiguous.items()):
             key = ("ambiguous", unit, tuple(cands))
             if key not in told:
@@ -8394,14 +8425,18 @@ class Keeper:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
     def set_kernel_state(self, sessions, marked, fcaps=None, admins=None, nonadmins=None, zfs=None, exempt=None,
-                         strict_services=None, suid_pairs=None, tpm_origins=None) -> None:
+                         strict_services=None, suid_pairs=None, tpm_origins=None, privileged=None) -> None:
         """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
         autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón, los programas con
         cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno) y
         (gatefix) quién administra y quién no, por uid, calculado allí con `sudo -n -l -U`, que el gate no puede lanzar,
         y (gatefix3) los discos de los pools de ZFS, que allí dice `zpool`: el gate no lanza procesos. gatepin: y de los
         dueños de los ejecutables que pasan por el TPM, si la versión instalada la sirve un repositorio firmado (lo que
-        diría `apt-cache policy`, provenance.tell_origins)."""
+        diría `apt-cache policy`, provenance.tell_origins). Y el contenido comprobado de cada programa privilegiado, que
+        el gate compara antes de que corra (Gate.mark_privileged)."""
+        if isinstance(privileged, list):
+            from arx.modules import privcontent
+            self.privileged = privcontent.parse_refs(privileged)
         if isinstance(tpm_origins, dict):
             self._tell_origins(tpm_origins)
         if isinstance(zfs, list):
@@ -9996,7 +10031,7 @@ class Keeper:
             self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("admins"),
                                   req.get("nonadmins"), req.get("zfs"), exempt=req.get("exempt"),
                                   strict_services=req.get("strict_services"), suid_pairs=req.get("suid_pairs"),
-                                  tpm_origins=req.get("tpm_origins"))
+                                  tpm_origins=req.get("tpm_origins"), privileged=req.get("privileged"))
             reply = {"ok": True}
         elif op in ("hold_mark", "hold_family", "hold_clear") and is_service(pid):   # N4: el guardián, no sus hijos
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
@@ -10113,6 +10148,7 @@ class Keeper:
                      "config_unknown": _unknown((getattr(self, "files", None) or {}).get("config")),
                      "peer_why": _peer_why.get("last"), "peer_why_at": _peer_why.get("at"),
                      "peer_method": _peer_why.get("method"), "peer_refused": dict(_peer_why.get("counts") or {}),
+                     "peer_no_table": _peer_why.get("no_table"),
                      "programs_sealed": sorted(str(v) for v in _sealed_programs().values()),
                      "files": _files_print(self.files), "auth": self._auth_summary(),
                      # revisión R2 de rendimiento3: quién exime memory.max y pids.max de los slices (kubelet con
@@ -13223,6 +13259,7 @@ def _peer_pidfd(c: socket.socket, pid) -> int | None:
 
 _PEER = threading.local()    # V1 (peerid): la conexión que atiende este hilo del gate: (pid, pidfd, conexión)
 _peer_why: dict = {}         # por qué no se pudo comprobar la última vez (arx doctor)
+PEER_SAID_MAX = 16           # cada motivo se dice una vez, y hasta tantos
 
 
 def _peer_ok(pid, cloexec: bool = False, unit_role: bool = False) -> bool:
@@ -13276,6 +13313,7 @@ def _conn_verified(conn, pidfd, pid, cloexec: bool = False, unit_role: bool = Fa
         except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, no
             vitals.swallowed("selfprotect._conn_verified", _err)
             why = "error"
+        _peer_why["no_table"] = peerid._kernel.get("no_table")
     if why is None:
         # comprobado: lo que antes no se pudo (un sock_diag que tardó, unix_diag que no estaba) ya no vale, y la vía es
         # la de ahora
@@ -13286,8 +13324,9 @@ def _conn_verified(conn, pidfd, pid, cloexec: bool = False, unit_role: bool = Fa
         return True
     if why.startswith("unverifiable"):
         _peer_why.update(last=why, at=time.time())
-        if not _peer_why.get("said"):
-            _peer_why["said"] = True
+        said = _peer_why.setdefault("said", set())
+        if why not in said and len(said) < PEER_SAID_MAX:
+            said.add(why)
             print(tr("⚠ gate: it cannot tell who holds the other end of a connection ({why}): what only Arx's guardian, "
                      "the stop of its unit or its relay may ask is refused until it can. Way out: restart the server "
                      "(see arx doctor)", why=why), flush=True)
@@ -13403,7 +13442,7 @@ def _relay_main() -> int | None:
     """El proceso principal del relevo según systemd, si corre el programa de Arx con «relay»."""
     pid = _systemd_main(RELAY_UNIT)
     argv = _arx_argv(pid) if pid else None
-    return pid if argv and arxprog.is_relay(argv) and arxprog.why_not(pid) is None else None
+    return pid if argv and _started_as_relay(pid, argv) and arxprog.why_not(pid) is None else None
 
 
 def gate_absent() -> bool:
@@ -16814,6 +16853,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": e.get("pid")},
                         "fp_key": f"self_tamper|refused|{e.get('unit')}|{e.get('pid')}|"
                                   f"{hashlib.sha256(str(e.get('why')).encode()).hexdigest()[:12]}"})
+        elif a == "self_peer_unlike":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("process {pid} ({what}), which asked Arx's gate for something as Arx, had something that "
+                                     "does not finish closing where its connection was a moment before", pid=e.get("pid"),
+                                     what=e.get("what") or "?"),
+                        "why": tr("Arx's processes do not do that. The gate goes on (a thread apart waits for it) and checks "
+                                  "that process without taking anything from it. Look at:  systemctl status arx arx-gate"),
+                        "target": {"pid": e.get("pid")}, "fp_key": f"self_tamper|unlike|{e.get('pid')}"})
         elif a == "self_foreign_spared":   # verificación final N3
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("{n} process(es) that are not Arx run inside the cgroup of {unit} and were left "
@@ -19146,7 +19193,7 @@ def _start_relay(relay: dict) -> str | None:
     pid = _systemd_main(gaterelay.UNIT)
     st = _stat(pid) if pid else None
     argv = _arx_argv(pid) if pid else None
-    if not pid or not st or not argv or not arxprog.is_relay(argv) or arxprog.why_not(pid) is not None \
+    if not pid or not st or not argv or not _started_as_relay(pid, argv) or arxprog.why_not(pid) is not None \
             or _proc_cgroup(pid) != _unit_cgroup(gaterelay.UNIT):
         _stop_relay()
         return "unverified"
@@ -19392,7 +19439,7 @@ def relay_sender(pid, path: str) -> bool:
         _unit_wake.set()          # en el gate, la caché de unidades lo mira ya (el relevo vuelve a preguntar enseguida)
         return False
     argv = _arx_argv(pid)
-    if not argv or not arxprog.is_relay(argv):
+    if not argv or not _started_as_relay(pid, argv):
         return False
     why = arxprog.why_not(pid, defer=_unit_cache["on"])
     if why is not None:
@@ -19873,7 +19920,10 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
         extra += self_identity_findings()
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
-        pass
+    try:     # lo que se pone a todos los servicios y también le quita permisos a Arx
+        extra += unit_cuts() if _in_guard_unit() else []
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.keep_dropin", _err)
     wait = _window_unknown(st)   # una vez por barrido: si el gate vivo calla, se le espera como mucho dos
     try:     # las unidades de Arx, como Arx las declara: sin drop-ins ajenos, habilitadas y sin máscara
         extra += keep_units(cfg_at_start, st, wait=wait)
@@ -19931,6 +19981,25 @@ def foreign_dropins(unit: str, accepted: dict | None = None, proxy=None) -> list
         found.update(os.path.join(d, n) for n in names if n.endswith(".conf"))
     return sorted(p for p in found if p not in (own, mine, proxy_own) and p.endswith(".conf")
                   and os.path.basename(os.path.dirname(p)).startswith("arx"))
+
+
+def unit_cuts() -> list[dict]:
+    """Los ajustes para todos los servicios o todos los slices (service.d, slice.d, el slice raíz) que también le quitan a
+    Arx permisos o vistas que usa: no cambian qué código corre, pero con ellos puede no ver o no poder parar algo."""
+    cuts: dict[str, list[str]] = {}
+    for unit in (*_identity_units(), ARX_SLICE, ROOT_SLICE):
+        for what in unitcheck.takes_away([p for p in str(_systemd_show(unit, ("DropInPaths",)).get("DropInPaths") or "")
+                                          .split() if p.startswith("/")]):
+            cuts.setdefault(what, []).append(unit)
+    if not cuts:
+        return []
+    units = sorted({u for us in cuts.values() for u in us})
+    return [{"sev": "high", "kind": "self_tamper",
+             "detail": tr("settings for every service or slice of this server also take permissions away from Arx "
+                          "({units}): {what}", units=", ".join(units), what="; ".join(sorted(cuts))[:400]),
+             "why": tr("without those permissions Arx may not see or stop part of what it watches: give those settings to "
+                       "the services they are for, each in its own drop-in"),
+             "fp_key": f"self_tamper|unit_cuts|{hashlib.sha256(chr(10).join(sorted(cuts)).encode()).hexdigest()[:12]}"}]
 
 
 def service_proxy_dropin() -> str:

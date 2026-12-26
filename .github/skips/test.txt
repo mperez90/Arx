@@ -109,6 +109,17 @@ test_0112_nucleo_carga_root.EveryProgram.test_smb_probe  # corre en el trabajo r
 test_0112_nucleo_carga_root.EveryProgram.test_sysctl_guard  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_tree_brake  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_web_open  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_uso_root.AProgramInMemoryAndOnItsDisk.test_the_gate_lets_run_what_was_checked  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_uso_root.AProgramInMemoryAndOnItsDisk.test_what_each_one_says  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_uso_root.TheNoticesOfAnExec.test_privwatch_knows_why_it_is_root  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_uso_root.TheNoticesOfAnExec.test_the_cgroup_of_this_session  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_uso_root.TheNoticesOfAnExec.test_the_order_and_what_goes_by_between_them  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_uso_root.WhatIsTakenFromAnotherProcess.test_an_ordinary_connection_is_recognised  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_uso_root.WhatIsTakenFromAnotherProcess.test_if_the_process_ends_the_rest_of_what_it_had_open_is_let_go  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_uso_root.WhatIsTakenFromAnotherProcess.test_only_a_thread_apart_waits  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_peerid.OnARealKernel.test_a_child_that_holds_its_end  # corre en el trabajo root
+test_0112_peerid.OnARealKernel.test_by_the_name_without_sock_diag  # corre en el trabajo root
+test_0112_peerid.OnARealKernel.test_one_that_keeps_it_across_an_exec_is_not_close_on_exec  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_g1_a_refused_subscription_is_deaf_and_vitals_sees_it  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_g1_a_second_subscription_with_the_old_one_open_is_refused_loudly  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_g1_resubscribing_leaves_the_group_listened  # corre en el trabajo root

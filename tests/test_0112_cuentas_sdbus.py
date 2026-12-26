@@ -30,7 +30,7 @@ UNIT_PROPS = {"ActiveState": ("s", "active"), "InactiveExitTimestampMonotonic": 
               "Names": ("as", ["arx.service"])}
 SERVICE_PROPS = {"MainPID": ("u", 4242), "ControlPID": ("u", 0), "Type": ("s", "simple"), "NRestarts": ("u", 1),
                  "ExecStopPost": ("a(sasbttttuii)", [("/usr/bin/arx", ["/usr/bin/arx", "service", "stopped"], True,
-                                                       0, 0, 0, 0, 0, 0, 0)]),
+                                                       0, 0, 0, 0, 77, 0, 0)]),
                  "ExecReload": ("a(sasbttttuii)", [])}
 
 
@@ -171,7 +171,7 @@ class WhatSystemdSays(_Fake):
         self.assertEqual(got["InactiveExitTimestampMonotonic"], "381046402")
         self.assertEqual(got["DropInPaths"], "/etc/systemd/system/x.d/a.conf /run/y.conf")
         self.assertEqual(got["InvocationID"], "6e279787545e4fcd99e7de76c2dc0f26")
-        self.assertEqual(got["ExecStopPost"], "{ path=/usr/bin/arx ; argv[]=/usr/bin/arx service stopped ; }")
+        self.assertEqual(got["ExecStopPost"], "{ path=/usr/bin/arx ; argv[]=/usr/bin/arx service stopped ; pid=77 ; }")
         self.assertEqual(got["ExecReload"], "")
         self.assertEqual(self.sd.calls[0], ("/org/freedesktop/systemd1/unit/arx_2eservice",
                                             "org.freedesktop.systemd1.Unit"))
