@@ -29,12 +29,15 @@ class _Pair(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="arxho")
         self.addCleanup(shutil.rmtree, self.d, True)
-        self.addr = os.path.join(self.d, "s")      # en el Mac no hay sockets abstractos: uno con ruta, igual
         self.arx = True
         p = mock.patch.object(dnsearly, "is_dns_watch", lambda pid, main=False: self.arx)
         p.start()
         self.addCleanup(p.stop)
-        self.old = dnsearly.Handover(self.addr)
+        if not hasattr(dnsearly.socket, "SO_PEERCRED"):   # en el Mac no se lee quién está al otro lado: los dos, este
+            p = mock.patch.object(dnsearly, "_peer_pid", lambda conn: os.getpid())
+            p.start()
+            self.addCleanup(p.stop)
+        self.old = dnsearly.Handover(self.d)
         self.assertTrue(self.old.lock())
         self.addCleanup(self.old.close)
         self.events = []
@@ -54,18 +57,37 @@ class _Pair(unittest.TestCase):
 
 class TheLock(_Pair):
     def test_one_holds_it_and_a_second_does_not(self):
-        other = dnsearly.Handover(self.addr)
+        other = dnsearly.Handover(self.d)
         self.assertFalse(other.lock())
-        self.old.close()
-        os.unlink(self.addr)                      # una ruta queda; el abstracto se va solo con el proceso
+        self.old.close()                          # el flock se suelta al cerrar (o al morir el proceso)
         self.assertTrue(other.lock())
         other.close()
+
+    def test_a_new_name_each_start_written_only_for_root(self):
+        import stat
+        first = self.old.addr
+        self.old.close()
+        again = dnsearly.Handover(self.d)
+        self.assertTrue(again.lock())
+        self.addCleanup(again.close)
+        self.assertNotEqual(again.addr, first)                       # nadie puede tenerlo de antemano
+        mode = os.stat(os.path.join(self.d, dnsearly.HANDOVER_FILE)).st_mode
+        self.assertEqual(stat.S_IMODE(mode), 0o600)
+
+    def test_a_name_held_by_someone_else_is_not_followed(self):
+        import json
+        path = os.path.join(self.d, dnsearly.HANDOVER_FILE)
+        with open(path) as f:
+            token = json.load(f)["token"]
+        with open(path, "w") as f:
+            f.write(json.dumps({"pid": os.getpid() + 1, "token": token}))
+        self.assertIsNone(dnsearly.Handover(self.d).take())            # quien escucha no es quien dice el fichero
 
 
 class TheHandover(_Pair):
     def test_with_both_groups_the_new_one_listens_before_the_old_one_lets_go(self):
         t, out = self.old_gives()
-        took = dnsearly.Handover(self.addr).take()
+        took = dnsearly.Handover(self.d).take()
         self.assertIsNotNone(took)
         self.assertEqual(self.events, [])                  # el viejo, listo y aún escuchando
         took.sendall(b"bound\n")                          # el nuevo ya escucha en el otro grupo
@@ -77,7 +99,7 @@ class TheHandover(_Pair):
 
     def test_a_cut_before_the_new_one_listens_leaves_the_old_one_listening(self):
         t, out = self.old_gives()
-        took = dnsearly.Handover(self.addr).take()
+        took = dnsearly.Handover(self.d).take()
         took.close()                                       # el nuevo muere antes de escuchar: nada se soltó
         t.join(5)
         self.assertFalse(out["left"])
@@ -86,7 +108,7 @@ class TheHandover(_Pair):
 
     def test_with_one_group_the_old_one_lets_go_first(self):
         t, out = self.old_gives()
-        took = dnsearly.Handover(self.addr).take()
+        took = dnsearly.Handover(self.d).take()
         took.sendall(b"release\n")
         self.assertTrue(dnsearly._line(took).startswith(b"released"))
         took.sendall(b"bound\n")
@@ -97,7 +119,7 @@ class TheHandover(_Pair):
 
     def test_with_one_group_a_cut_after_the_release_brings_the_old_one_back(self):
         t, out = self.old_gives()
-        took = dnsearly.Handover(self.addr).take()
+        took = dnsearly.Handover(self.d).take()
         took.sendall(b"release\n")
         dnsearly._line(took)
         took.close()                                       # el nuevo muere sin llegar a escuchar
@@ -107,7 +129,7 @@ class TheHandover(_Pair):
 
     def test_with_one_group_a_cut_after_the_new_one_listens_without_saying_so(self):
         t, out = self.old_gives(rebind_ok=False)           # el grupo ya es del nuevo: el viejo no lo recupera
-        took = dnsearly.Handover(self.addr).take()
+        took = dnsearly.Handover(self.d).take()
         took.sendall(b"release\n")
         dnsearly._line(took)
         took.close()
@@ -116,7 +138,7 @@ class TheHandover(_Pair):
 
     def test_the_old_one_gives_it_only_to_arxs_dns_watch(self):
         with mock.patch.object(dnsearly, "is_dns_watch", lambda pid, main=False: not main):
-            self.assertIsNone(dnsearly.Handover(self.addr).take())
+            self.assertIsNone(dnsearly.Handover(self.d).take())
         self.assertFalse(self.old.asked.is_set())
         self.assertEqual(len(self.old.refused), 1)
 
@@ -130,9 +152,9 @@ class TheHandover(_Pair):
             return True
         with mock.patch.object(dnsearly, "is_dns_watch", who), mock.patch.object(dnsearly, "HANDOVER_RETRY_S", 0.01), \
                 mock.patch.object(dnsearly.vitals, "counted") as counted:
-            self.assertIsNone(dnsearly.Handover(self.addr).take())
+            self.assertIsNone(dnsearly.Handover(self.d).take())
             t, out = self.old_gives()
-            took = dnsearly.Handover(self.addr).take()
+            took = dnsearly.Handover(self.d).take()
             took.sendall(b"bound\n")
             self.assertTrue(dnsearly._line(took).startswith(b"released"))
             t.join(5)
@@ -147,7 +169,7 @@ class TheHandover(_Pair):
             began = time.monotonic()
             for s in quiet:
                 s.settimeout(5)
-                s.connect(self.addr)
+                s.connect(self.old.addr)
                 self.assertEqual(s.recv(1), b"")             # se le corta al momento
                 s.close()
         self.assertLess(time.monotonic() - began, dnsearly.HANDOVER_WAIT_S / 2)
@@ -155,7 +177,7 @@ class TheHandover(_Pair):
 
     def test_the_new_one_asks_only_arxs_dns_watch(self):
         self.arx = False
-        new = dnsearly.Handover(self.addr)
+        new = dnsearly.Handover(self.d)
         self.assertIsNone(new.take())
         self.assertEqual(len(new.refused), 1)
         self.assertFalse(self.old.asked.is_set())

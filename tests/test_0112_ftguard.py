@@ -512,7 +512,7 @@ class TheKeeper(Kernel):
                 raise OSError(errno.EINVAL, "x")
         names = ("_remember_dns_watch", "_identity_events", "_sweep_foreign", "_audit_units", "_sync_modules",
                  "_sync_binds", "_sync_lineage", "watch_files", "watch_auth_file", "_sync_totp", "_recheck_auth",
-                 "_sync_kcover", "_lineage_tick")
+                 "_sync_kcover", "_lineage_tick", "_sync_dns")
         with contextlib.ExitStack() as st:
             for n in names:
                 st.enter_context(mock.patch.object(selfprotect.Keeper, n, lambda s, *a, **kw: None))

@@ -230,6 +230,12 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "system_binary_modified": (0, N_("log and alert"), True,
                                N_("reinstall the package from your distribution and treat the server as compromised: "
                                   "Arx does not replace system binaries on its own")),
+    "process_code_changed": (0, N_("log and alert"), True,
+                             N_("restarting the service gives it back the code of its files: do it from another session, "
+                                "after keeping the evidence; Arx does not stop the service people log in with")),
+    "auth_library_unknown": (0, N_("log and alert"), True,
+                             N_("remove the library and reinstall the packages of the service, with another session open; "
+                                "Arx does not stop the service people log in with")),
     "privileged_unchecked": (0, N_("log and alert"), True,
                              N_("the account's processes keep running; look at what it runs so often, and at the load of "
                                 "the server")),

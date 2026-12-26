@@ -2602,6 +2602,8 @@ ES = {
         "  ⚠ {path} no está como lo escribió Arx: no se actualiza (ejecuta  arx learn --auto  para reescribirlo)",
     "  ⚠ auto-learn   the hourly timer has no next run: no more samples will be taken. Fix:  sudo systemctl restart arx-learn.timer":
         "  ⚠ aprendizaje  el temporizador horario no tiene próxima ejecución: no se tomarán más muestras. Arréglalo:  sudo systemctl restart arx-learn.timer",
+    "  ⚠ auto-learn   the guard is not running: no more samples will be taken. Fix:  sudo arx service install":
+        "  ⚠ aprendizaje  el guardián no está en marcha: no se tomarán más muestras. Arréglalo:  sudo arx service install",
     'Arx: auto-learn finished — the baseline is mature and sealed. Guarding now.':
         'Arx: aprendizaje automático terminado — la base está madura y sellada. Ya vigila.',
     'learn by itself: a sample every hour, seal when mature (M3)':
@@ -9407,8 +9409,8 @@ ES = {
         'espacio de montaje',
     'root directory':
         'directorio raíz',
-    'account {user} asked for {n} different names under {domain} in {m} min: {why}':
-        'la cuenta {user} preguntó por {n} nombres distintos bajo {domain} en {m} min: {why}',
+    '{who} asked for {n} different names under {domain} in {m} min: {why}':
+        '{who} preguntó por {n} nombres distintos bajo {domain} en {m} min: {why}',
     'data hidden in DNS names goes out through any firewall that lets DNS out: that is a DNS tunnel (or a domain generator). Examples: {sample}. If it is yours: arx accept':
         'los datos escondidos en nombres DNS salen por cualquier cortafuegos que deje salir el DNS: eso es un túnel DNS (o un generador de dominios). Ejemplos: {sample}. Si es tuyo: arx accept',
     '{exe} (pid {pid}) talks to the public DNS resolver {ip} over port {port}':
@@ -10863,12 +10865,12 @@ ES = {
         "{p} no es un puerto (1-65535)",
     "a container or a host routed through this one also has a connection to it now: cutting it would cut it for them too":
         "un contenedor o un equipo enrutado a través de este también tiene ahora una conexión con él: cortarlo lo cortaría también para ellos",
-    "account {user} sent about {kb} KiB of information hidden in {n} new names under {domain} in the last {h} h":
-        "la cuenta {user} sacó unos {kb} KiB de información escondida en {n} nombres nuevos bajo {domain} en las últimas {h} h",
+    "{who} sent about {kb} KiB of information hidden in {n} new names under {domain} in the last {h} h":
+        "{who} sacó unos {kb} KiB de información escondida en {n} nombres nuevos bajo {domain} en las últimas {h} h",
     "a slow DNS tunnel asks few names at a time, but what it carries adds up: Arx keeps a day of memory per account and domain and counts the information in the names. Examples: {sample}. If it is yours: arx accept":
         "un túnel DNS lento pregunta pocos nombres cada vez, pero lo que lleva se acumula: Arx guarda un día de memoria por cuenta y dominio y cuenta la información de los nombres. Ejemplos: {sample}. Si es tuyo: arx accept",
-    "account {user} spread about {kb} KiB of random-looking names over {n} domains in the last {h} h ({domains})":
-        "la cuenta {user} repartió unos {kb} KiB de nombres de aspecto aleatorio entre {n} dominios en las últimas {h} h ({domains})",
+    "{who} spread about {kb} KiB of random-looking names over {n} domains in the last {h} h ({domains})":
+        "{who} repartió unos {kb} KiB de nombres de aspecto aleatorio entre {n} dominios en las últimas {h} h ({domains})",
     "a DNS tunnel that rotates its domains stays below every per-domain limit; added up per account, the random-looking names are what it carries. If it is yours: arx accept":
         "un túnel DNS que rota de dominio se queda por debajo de cada límite por dominio; sumados por cuenta, los nombres de aspecto aleatorio son lo que lleva. Si es tuyo: arx accept",
     "a call home with a fixed rhythm that keeps changing its port on the same address: legitimate clients keep theirs":
@@ -12334,6 +12336,32 @@ ES = {
         "un contenedor tiene una dirección propia: mira cuál de ellos arrancó o cambió el último",
     "few services need one: check what opened it and whether it came with an update":
         "pocos servicios necesitan uno: mira qué lo abrió y si llegó con una actualización",
+    'container image {name}':
+        'la imagen de contenedor {name}',
+    'Kubernetes pod {name}':
+        'el pod de Kubernetes {name}',
+    'a program Arx could not identify, through {via},':
+        'un programa que Arx no pudo identificar, a través de {via},',
+    'off in the configuration ({key})':
+        'desactivado en la configuración ({key})',
+    '▸ gate: who asks the local DNS resolver for each name, noted in the kernel':
+        '▸ gate: quién pide cada nombre al resolutor DNS local, apuntado en el kernel',
+    '⚠ gate: who asks the local DNS resolver cannot be noted ({e})':
+        '⚠ gate: no se puede apuntar quién pregunta al resolutor DNS local ({e})',
+    '  DNS askers     {v}':
+        '  quién pide DNS {v}',
+    'who asks the local resolver is noted':
+        'se apunta quién pregunta al resolutor local',
+    'who asks the local resolver is not known: {why}':
+        'no se sabe quién pregunta al resolutor local: {why}',
+    'containers with DNS of their own are not seen: {why}':
+        'no se ven los contenedores con DNS propio: {why}',
+    '{n} container(s) watched from inside':
+        '{n} contenedor(es) mirados desde dentro',
+    '{n} container queries over the limit were counted but not examined':
+        '{n} consultas de contenedores por encima del límite, contadas pero sin examinar',
+    "this kernel's BTF lacks what Arx reads from a message":
+        'al BTF de este kernel le falta lo que Arx lee de un mensaje',
     "the containers of the network {name}": "los contenedores de la red {name}",
     "the tunnel {name}": "el túnel {name}",
     "what goes through it has no account behind it, and the machine at the other end decides where it goes. A VPN, a cluster network or a "
@@ -15353,6 +15381,8 @@ ES = {
         'contenla, o di que es legítima (con tu código: queda en el registro)',
     'account {user} ({level}) has what does not fit: {list}':
         'la cuenta {user} ({level}) tiene lo que no encaja: {list}',
+    'nothing says someone is misusing it, but it is easier to take than it should be: ask for a key or a second factor, or say it is legitimate':
+        'nada dice que alguien la use mal, pero es más fácil de tomar de lo que debería: pide una llave o un segundo factor, o di que es legítima',
     'signals like these are how a stolen or planted account shows: contain it, or say it is legitimate':
         'señales así son como se nota una cuenta robada o plantada: contenla, o di que es legítima',
     'Nothing to accept.':
@@ -15501,4 +15531,39 @@ ES = {
         'se conectó a una dirección que nunca había usado',
     'and it had just loaded new code after a long time without any':
         'y acababa de cargar código nuevo tras mucho tiempo sin hacerlo',
+    # 0.1.3 · la memoria de los servicios frente a sus ficheros (memint)
+    'restarting the service gives it back the code of its files: do it from another session, after keeping the evidence; Arx does not stop the service people log in with':
+        'al reiniciar el servicio vuelve a tener el código de sus ficheros: hazlo desde otra sesión, después de guardar las pruebas; Arx no para el servicio con el que se entra',
+    'remove the library and reinstall the packages of the service, with another session open; Arx does not stop the service people log in with':
+        'quita la biblioteca y reinstala los paquetes del servicio, con otra sesión abierta; Arx no para el servicio con el que se entra',
+    '{at}: a registered probe that is not at the start of a function':
+        '{at}: una sonda registrada que no está al inicio de una función',
+    'memory that comes from no file':
+        'memoria que no viene de ningún fichero',
+    '{at}: the code jumps to {to}':
+        '{at}: el código salta a {to}',
+    "{at}: the code is not the file's":
+        '{at}: el código no es el del fichero',
+    '{object}: the call to {symbol} goes to {to}':
+        '{object}: la llamada a {symbol} va a {to}',
+    'this server has a tool that patches running programs without restarting them, and this is how it does it: check that it has just applied a patch':
+        'este servidor tiene una herramienta que aplica parches a los programas en marcha sin reiniciarlos, y lo hace así: comprueba que acaba de aplicar uno',
+    'a library rewritten in place or a tracing tool leaves this too: restart the service and see whether it comes back':
+        'esto también lo deja una biblioteca reescrita en su sitio o una herramienta de trazas: reinicia el servicio y mira si vuelve',
+    'nothing in the system changes the code of a running service like this: whoever did it can take over what the service does, also who gets in. Keep the evidence (the process and the file of the target), restart the service from another session and, if it comes back, treat the server as compromised':
+        'nada del sistema cambia así el código de un servicio en marcha: quien lo hizo puede decidir lo que hace el servicio, también quién entra. Guarda las pruebas (el proceso y el fichero de destino), reinicia el servicio desde otra sesión y, si vuelve, da el servidor por comprometido',
+    'the code of {exe} (pid {pid}) in memory is not what its files say: {what}':
+        'el código de {exe} (pid {pid}) en memoria no es el de sus ficheros: {what}',
+    '{exe} (pid {pid}) has loaded {path}, which is not what its package installed':
+        '{exe} (pid {pid}) ha cargado {path}, que no es lo que instaló su paquete',
+    '{exe} (pid {pid}) still has {path} loaded: its file was replaced or removed during a package operation, and it is not the one the packages have now':
+        '{exe} (pid {pid}) sigue con {path} cargado: su fichero se cambió o se quitó durante una operación de paquetes y no es el que tienen hoy los paquetes',
+    '{exe} (pid {pid}) has loaded {path} from a file that is no longer on disk, and no package update explains it':
+        '{exe} (pid {pid}) ha cargado {path} de un fichero que ya no está en el disco, y ninguna actualización de paquetes lo explica',
+    '{exe} (pid {pid}) has loaded {path}, which belongs to no package':
+        '{exe} (pid {pid}) ha cargado {path}, que no es de ningún paquete',
+    'restart the service: if it was the package operation, it will not come back':
+        'reinicia el servicio: si fue la operación de paquetes, no volverá',
+    'a library or a PAM module inside a service that checks passwords sees them all and decides who gets in: if you installed it yourself, accept it; if not, keep a copy, reinstall the package of the service (and libpam) and change the passwords used since then':
+        'una biblioteca o un módulo PAM dentro de un servicio que comprueba contraseñas las ve todas y decide quién entra: si la instalaste tú, acéptala; si no, guarda una copia, reinstala el paquete del servicio (y libpam) y cambia las contraseñas usadas desde entonces',
 }

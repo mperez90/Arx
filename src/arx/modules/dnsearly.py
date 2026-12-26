@@ -139,8 +139,11 @@ def ensure_rules() -> bool:
 # relevo por él. El viejo comprueba que quien lo pide es el vigía de Arx que systemd tiene ahora por la unidad (su
 # proceso principal, en el cgroup de la unidad, con el programa de Arx), suelta el grupo de NFLOG con lo visto ya
 # guardado, y se va cuando el nuevo lo dice escuchando; si el nuevo no llega a escuchar, vuelve a escuchar él.
-# El cerrojo es un socket Unix abstracto (el vigía no escribe fuera de su estado): se suelta solo al morir el proceso.
-HANDOVER_ADDR = "\0arx-dnsearly"
+# El cerrojo es un flock en su propio directorio de estado (se suelta solo al morir el proceso). El relevo, un socket Unix
+# abstracto con un nombre al azar en cada arranque, que el que tiene el cerrojo deja escrito en ese directorio (solo
+# root): ningún otro proceso puede tener de antemano el nombre por el que el nuevo encuentra al viejo.
+LOCK_FILE = "dnsearly.lock"
+HANDOVER_FILE = "dnsearly-handover.json"
 HANDOVER_WAIT_S = 10.0       # lo que el viejo espera a que el nuevo escuche, y el nuevo a que el viejo suelte
 HANDOVER_RETRY_S = 1.0       # si aceptar o mirar a quien lo pide falla, lo que se espera antes de seguir
 HANDOVER_LOCK_S = 15.0       # lo que el nuevo espera a que el viejo se vaya del todo (y deje el cerrojo)
@@ -213,28 +216,78 @@ def _take_over(w: "Watch", took: socket.socket) -> "Watch":
     return fresh
 
 
+def _handover_addr(state: str, token: str) -> str:
+    """El nombre del socket del relevo para ese token: abstracto en Linux; donde no los hay, una ruta en su estado."""
+    if sys.platform.startswith("linux"):
+        return "\0arx-dnsearly-" + token
+    return os.path.join(state, f".ho{token[:12]}")      # corto: una ruta de socket Unix cabe en ~100 bytes
+
+
 class Handover:
     """El cerrojo de este vigía y, para el viejo, quién le pide el relevo."""
 
-    def __init__(self, addr: str | None = None):
-        self.addr = addr or HANDOVER_ADDR
+    def __init__(self, state: str | None = None):
+        self.state = str(state if state is not None else config.state_dir())
+        self.addr: str | None = None
+        self.lock_fd: int | None = None
         self.sock: socket.socket | None = None
         self.conn: socket.socket | None = None
         self.asked = threading.Event()
         self.refused: collections.deque = collections.deque(maxlen=16)   # los pid de los últimos que no eran quien toca
 
     def lock(self) -> bool:
-        """True si el cerrojo es de este proceso (y queda escuchando quien pida el relevo)."""
+        """True si el cerrojo es de este proceso: el flock de su fichero en el estado; y queda escuchando, en un nombre
+        nuevo al azar que deja escrito, a quien pida el relevo."""
+        import fcntl
+        import secrets
+        try:
+            fd = os.open(os.path.join(self.state, LOCK_FILE),
+                         os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        token = secrets.token_hex(16)
+        addr = _handover_addr(self.state, token)
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            s.bind(self.addr)
+            s.bind(addr)
             s.listen(2)
-        except OSError:
+            self._write_holder(token)
+        except OSError as err:
             s.close()
+            os.close(fd)
+            vitals.counted("dnsearly.handover_lock", err)
             return False
-        self.sock = s
+        self.lock_fd, self.sock, self.addr = fd, s, addr
         threading.Thread(target=vitals.keep, args=(self._serve,), name="arx-dnse-handover", daemon=True).start()
         return True
+
+    def _write_holder(self, token: str) -> None:
+        """Quién tiene el cerrojo y por qué nombre se le pide el relevo, en el estado (solo root, 0600, por rename)."""
+        import json
+        path = os.path.join(self.state, HANDOVER_FILE)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="ascii", newline="\n") as f:
+            f.write(json.dumps({"pid": os.getpid(), "token": token}) + "\n")
+        os.replace(tmp, path)
+
+    def _holder(self) -> tuple[int, str] | None:
+        """(pid, nombre del socket) de quien tiene el cerrojo, de lo que dejó escrito; None si no se puede leer."""
+        import json
+        try:
+            with open(os.path.join(self.state, HANDOVER_FILE), encoding="ascii", newline="\n") as f:
+                d = json.loads(f.read(256))
+            pid, token = int(d["pid"]), str(d["token"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if not (len(token) == 32 and all(c in "0123456789abcdef" for c in token)):
+            return None
+        return pid, _handover_addr(self.state, token)
 
     def _serve(self) -> None:
         """Atiende a quien pide el relevo mientras el cerrojo sea de este. Lo que falle con uno (también al aceptarlo, sin
@@ -293,12 +346,15 @@ class Handover:
     def take(self) -> socket.socket | None:
         """El nuevo, sin el cerrojo: pide el relevo a quien lo tiene, si es el vigía de Arx. El socket, con el viejo
         listo (aún escuchando), o None si no hay relevo."""
+        got = self._holder()
+        if got is None:
+            return None
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(HANDOVER_WAIT_S)
         try:
-            s.connect(self.addr)
+            s.connect(got[1])
             holder = _peer_pid(s)
-            if not is_dns_watch(holder):
+            if holder != got[0] or not is_dns_watch(holder):
                 self.refused.append(holder)
                 raise OSError(errno.EPERM, "not Arx's DNS watch")
             s.sendall(b"handover\n")
@@ -323,6 +379,13 @@ class Handover:
         s, self.sock = self.sock, None
         _close_quiet(s)
         _close_quiet(self.conn)
+        if self.addr is not None and not self.addr.startswith("\0"):
+            with contextlib.suppress(OSError):
+                os.unlink(self.addr)          # el socket con ruta (donde no hay abstractos)
+        fd, self.lock_fd = self.lock_fd, None
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)                  # suelta el flock
 
 
 # ── netlink: el grupo de NFLOG y la regla vista desde el núcleo ──────────────
@@ -877,7 +940,7 @@ def _close_quiet(s) -> None:
 # todo lo que usa el bucle, cargado antes de empezar: el código instalado puede cambiar bajo este proceso (una
 # actualización) y lo que se cargara después vendría de otra versión
 PRELOAD = ("fcntl", "termios", "arx.sdbus", "arx.config", "arx.i18n", "arx.locale_es", "arx.accounts", "arx.modules.dnswatch",
-           "arx.modules.netcover", "arx.modules.dnstunnel", "arx.modules.selfnet", "arx.modules.flowwatch",
+           "arx.modules.netcover", "arx.modules.dnstunnel", "arx.modules.dnsowner", "arx.modules.selfnet", "arx.modules.flowwatch",
            "arx.modules.selfprotect", "arx.modules.upgrade_permit", "arx.modules.gate", "arx.modules.pkgdb",
            "arx.modules.fsworker", "arx.modules.safepath", "arx.modules.response")
 

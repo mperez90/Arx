@@ -110,6 +110,8 @@ LEARNING_KINDS = frozenset({
     # 0.1.2 · cobertura-kernel: lo que es ataque sin mirar la base
     "uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe", "data_destruction",
     "hidden_mount", "system_binary_modified", "bpf_load",
+    # 0.1.3: el código y las bibliotecas de un servicio, frente a sus ficheros y paquetes
+    "process_code_changed", "auth_library_unknown",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
     "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
     "own_memory",   # su memoria cerca del tope
@@ -1285,6 +1287,8 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
     out += _quietly(telegram.findings, [])                        # otro programa lee los mensajes del bot
     out += _quietly(lambda: _kcover(sets), [])                    # 0.1.2: escaladas, memoria, montajes, BPF, T1554
+    from arx.modules import memint
+    out += _quietly(lambda: memint.sweep(sets), [])               # 0.1.3: el código en memoria frente a sus ficheros
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
     out += _quietly(lambda: _tamper(sets, snap), [])              # A4: cortafuegos, sysctl del núcleo y registros
     out += _quietly(exfil.sweep, [])                              # W4: un servicio que saca muchos más datos
