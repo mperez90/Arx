@@ -2079,13 +2079,13 @@ def _mac_ok_now(obj: dict) -> bool:
     return hmac.compare_digest(str(chain.get("mac") or ""), mac_of(k[1], obj))
 
 
-def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024) -> list[dict]:
+def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024, pick=None) -> list[dict]:
     """Revisión de L3 (R1): TODAS las líneas selladas de esos tipos, en orden (apartados y actual), de las que siguen la
     cadena: cada una enlaza con la anterior (`prev`) salvo donde la compactación quitó líneas (salta el seq) y, en la
     época de la llave de ahora, con su sello comprobado. Para anclas que no pueden ser «la última línea»: quien las usa
-    decide con todas (la primera fijación, cada rotación firmada, el máximo de las horas)."""
+    decide con todas (la primera fijación, cada rotación firmada, el máximo de las horas). `pick`: solo las que elija."""
     path = Path(path)
-    w = _Walk(kinds)
+    w = _Walk(kinds, pick)
     try:
         for f in [*rotated_files(path), path]:
             try:

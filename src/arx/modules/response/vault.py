@@ -249,7 +249,8 @@ def vault_entries() -> dict[str, tuple[bytes, dict]]:
     return out
 
 
-def _restore_from_vault(key: str, current_files: list[str] | None = None, only: str | None = None) -> str:
+def _restore_from_vault(key: str, current_files: list[str] | None = None, only: str | None = None,
+                        kind: str | None = None) -> str:
     """Restaura el estado sellado de una clave de integridad desde el vault.
 
     Dos casos, ambos con evidencia preservada:
@@ -291,7 +292,7 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
         if state == "changed":
             # la versión hostil no se pierde: es evidencia (un enlace, como enlace). Se copia y la buena la sustituye de
             # golpe (W9): antes se quitaba primero y había un instante sin /etc/shadow
-            q = quarantine.quarantine_file(path, remove=False, restorable=True, persistence=True)
+            q = quarantine.quarantine_file(path, remove=False, restorable=True, persistence=True, kind=kind)
             if q:
                 quarantined.append(q)
         # revisión de seguridad de la fase 1: los grupos nuevos vigilan rutas de usuarios (~/.bashrc, sus unidades de
@@ -327,7 +328,7 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
                 continue
         elif not known and only is None:
             continue
-        q = quarantine.quarantine_file(path, persistence=True)   # lo plantado: lo lee root (cron, systemd, sudoers.d…)
+        q = quarantine.quarantine_file(path, persistence=True, kind=kind)   # lo plantado: lo lee root (cron, systemd, sudoers.d…)
         if q:
             quarantined.append(q)
     if not restored and not quarantined:
