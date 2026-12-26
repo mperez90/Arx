@@ -90,7 +90,9 @@ class NoExec(unittest.TestCase):
         self.assertFalse(os.path.exists(noexec.dropin_path("nginx.service")))
 
     def test_it_shows_up_in_arx_proposals(self):
+        from arx.modules import imaplan
         with mock.patch.object(proposals, "_ssh_proposals", lambda: []), \
+                mock.patch.object(imaplan, "proposals", lambda: []), \
                 mock.patch.object(proposals, "_repeat_proposals", lambda now=None: []):
             self.assertEqual([p["id"] for p in proposals.all_proposals()], ["noexec:nginx.service"])
 
