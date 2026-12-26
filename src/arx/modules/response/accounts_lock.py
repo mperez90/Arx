@@ -14,7 +14,7 @@ from arx import config, memo, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import admins, procsig, selfnet, statsig, vitals
 from arx.redact import printable
-from arx.modules.response import _base, actuators, blocking, confinement, findings_store, identity, intents, nft, policy, tier1, tier2
+from arx.modules.response import _base, actors, actuators, blocking, confinement, findings_store, identity, intents, nft, policy, tier1, tier2
 from arx.textio import textlines
 
 
@@ -102,6 +102,7 @@ def sweep_orphans() -> list[dict]:
         runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
     out += _sweep_ufw()
     out += _sweep_exfil()
+    out += actors.sweep_frozen_accounts()
     for o in out:
         _base.record({"kind": "orphan_released", "sev": "high", "detail": tr(
             "something Arx had left in the system without a record was removed ({what}: {who}); if it was needed, "
@@ -820,6 +821,8 @@ def unlock_account(user: str) -> str | None:
         tier2._save_pending([p for p in tier2._load_pending() if not (
             p.get("kind") == "login_users"
             and str((p.get("target") or {}).get("user", "")).partition("@")[0] == user)])
+    if _base._is_linux_root():
+        actors.thaw_account(user)   # si además estaba congelada entera, puede volver a entrar ya
     # B100 (señuelo, 11-dic): la prueba que tenía la cuenta queda juzgada; fuera del bloqueo del estado (ver intrusion)
     try:
         from arx.modules import intrusion

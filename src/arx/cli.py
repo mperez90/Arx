@@ -377,7 +377,7 @@ def _status_data() -> dict:
     from arx import config, notify, telemetry
     from arx import license as lic
     from arx.modules import (baseline, canaries, guard, profile, proposals, ransomcanary, response, service,
-                             vaccines)
+                             vaccines, webroots)
 
     cfg = config.load_config()
     base = baseline.load()
@@ -399,7 +399,7 @@ def _status_data() -> dict:
             "locked_accounts": response.locked_accounts(), "quarantine": len(response.list_quarantine()),
             "observation": profile.summary(), "watch": guard.watch_status(),
             "telemetry": telemetry.consent(cfg), "pause": _pause_info(), "accounts": _accounts_info(cfg),
-            "samba": _samba_info(), "pkg_keys_waiting": _waiting_keys()}
+            "samba": _samba_info(), "pkg_keys_waiting": _waiting_keys(), "web_laps": dict(webroots.slow_laps())}
 
 
 def _samba_info() -> dict | None:
@@ -527,6 +527,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     from arx.modules import telegram as _tg   # T1-b, T1-e: un grupo desde el que no manda nadie, y quién pidió mandar
     for line in _quiet_lines(lambda: _tg.status_lines(cfg)):
         print("  ⚠ " + line)
+    from arx.modules import webroots as _webroots
+    for root, took in _webroots.slow_laps():
+        print(tr("  web roots      {root}: going through all of it takes {h} h", root=root, h=f"{took / 3600:.1f}"))
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
     if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
@@ -894,6 +897,8 @@ def cmd_undo(args: argparse.Namespace) -> int:
             until = tr("until you decide") if not it.get("until") else tr("until {t} UTC", t=str(it["until"])[11:16])
             print(tr("  {id}  {kind:<14} {detail}  ·  {until}", id=printable(it["id"]), kind=names[it["kind"]],
                      detail=printable(str(it.get("detail") or "")), until=until))
+            for m in (it.get("holds") or [])[:12]:
+                print(f"      · {printable(m['id'])}  {printable(str(m.get('detail') or ''))}")
         print(tr("\nUndo one with:  arx undo <id>"))
         return 0
     if not _authorized("decide", "undo"):
@@ -1427,6 +1432,8 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("down", help=tr("report Arx's real systemd restart state (systemd runs it)"))
     ssub.add_parser("shutdown-check", help=tr("say whether a shutdown Arx stopped for did happen (systemd runs it)"))
     ssub.add_parser("revive-due", help=tr("whether arx-revive has to start Arx again (systemd runs it)"))
+    ssub.add_parser("scrub-codes", help=tr("take out of /etc/arx/secrets.json the code secrets Arx's gate holds "
+                                           "(its gate runs it)"))
     ssub.add_parser("refresh-maintenance", help=tr("refresh the maintenance slice after a package upgrade"))
     ssub.add_parser("mend", help=tr("write again any unit of Arx left empty or cut short (systemd runs it)"))
     ssub.add_parser("dns-watch", help=tr("watch the DNS answers this host receives, from boot (systemd runs it)"))

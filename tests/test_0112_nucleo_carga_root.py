@@ -40,6 +40,7 @@ COVERED = {
     ("modules/bpflsm.py", "Enforcer"): "test_enforcer",
     ("modules/bpflsm.py", "SelfGuard"): "test_self_guard",
     ("modules/bpflsm.py", "SecretGuard"): "test_secret_guard",
+    ("modules/bpflsm.py", "Cg2Watch"): "test_cg2_watch",
     ("modules/bpflsm.py", "set_shape_why"): "test_secret_guard",   # los mismos SEC_PROGRAMS, para comparar sus tags
     ("modules/kshield.py", "Lineage"): "test_lineage_and_cover",
     ("modules/execscript.py", "Scripts"): "test_lineage_and_cover",
@@ -357,12 +358,25 @@ class EveryProgram(unittest.TestCase):
     def test_self_guard(self):
         want = ["arx_self_kill", "arx_self_trace", "arx_self_cgf", "arx_self_own", "arx_self_tpm", "arx_self_tpmw",
                 "arx_self_mkdir", "arx_self_attr", *(f"arx_self_{k[:6]}" for k in bpflsm.MOUNT_HOOKS),
+                "arx_self_remnt",          # rev-cgvista3 (3b): el remontaje del superbloque de cgroup2 (sb_remount)
+                "arx_self_cg2op",          # cgvista4: un montaje nuevo de cgroup2, tras get_tree (sb_set_mnt_opts)
+                "arx_self_cg2mn",          # cgvista4: y por mount(2), antes (sb_mount con el tipo «cgroup2»)
                 *(n.decode() for _h, _p, n in bpflsm.TRUNCATE_PROGRAMS),
                 *(n.decode() for _h, _b, n in bpflsm.STRICT_WRITE_PROGRAMS)]
         with self.every(*want):
             sg = self.closing(bpflsm.SelfGuard())
             sg.strict_writes(True)
             self.addCleanup(sg.strict_writes, False)
+
+    def test_cg2_watch(self):
+        """cgvista4: el aviso del guardián, en los mismos ganchos de cgroup2 que el gate, a su ringbuf urgente."""
+        from arx.modules import bpfring
+        ring, _disp = bpfring.urgent()
+        self.assertIsNotNone(ring, bpfring.why())
+        self.addCleanup(bpfring.close)
+        with self.every("arx_cg2_watch", "arx_cg2_watch"):
+            w = self.closing(bpflsm.Cg2Watch((ring.fd, ring.lost_fd)))
+            self.assertEqual(w.hooks, ["sb_set_mnt_opts", "sb_remount"])
 
     def test_secret_guard(self):
         me = (os.getpid(), kshield.start_ticks(os.getpid()))
@@ -402,15 +416,17 @@ class EveryProgram(unittest.TestCase):
             self.assertEqual((unexpected(vb.why, "arx_"), vb.__dict__.get("plain", {})), ({}, {}))
 
     def test_module_guard(self):
-        with self.every("arx_mod_read", "arx_mod_load", "arx_mod_bpf", "arx_mod_kexmem", "arx_mod_request"):
+        want = ("arx_mod_read", "arx_mod_load", "arx_mod_grant", "arx_mod_bpf", "arx_mod_kexmem", "arx_mod_request")
+        with self.every(*want):
             maps = kguard.SessionMaps()
             self.addCleanup(bpflsm.close_fds, maps.fds)
             mg = self.closing(modguard.ModGuard(maps=maps))
             self.assertEqual((mg.bpf_loads, mg.who_why, mg.kdump_why, mg.requests_why), (True, None, None, None))
+            self.assertIsNotNone(mg.grant)
         me = {(os.getpid(), kshield.start_ticks(os.getpid()))}
         mg.close()
-        with self.every("arx_mod_read", "arx_mod_load", "arx_mod_bpf"):
-            self.closing(modguard.ModGuard(maps=maps, provisional=me))      # el de los primeros segundos
+        with self.every(*want[:4]):                                         # el de los primeros segundos: lo que decide
+            self.closing(modguard.ModGuard(maps=maps, provisional=me))
 
     def test_brake(self):
         with self.every(*(f"arx_brk_{h}" for h in kbrake.HOOKS)):

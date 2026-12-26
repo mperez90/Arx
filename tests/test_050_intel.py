@@ -219,6 +219,11 @@ class Cli(Base):
         rc, out = self.run_cli("intel", "abuseipdb", "--key-stdin", stdin=KEY + "\n", word="palabra")
         self.assertEqual(rc, 0, out)
         self.assertEqual(config.load_secrets()[intel.SECRET], KEY)
+        other = "b" * len(KEY)                                       # cambiarla, sin que cambie la configuración: igual
+        self.assertEqual(self.run_cli("intel", "abuseipdb", "--key-stdin", stdin=other + "\n", word="mal")[0], 1)
+        self.assertEqual(config.load_secrets()[intel.SECRET], KEY)
+        self.assertEqual(self.run_cli("intel", "abuseipdb", "--off", word="mal")[0], 1)     # y olvidarla
+        self.assertEqual(config.load_secrets()[intel.SECRET], KEY)
         self.assertNotIn(KEY, config.config_path().read_text())
         self.assertIn("Reportar sigue apagado", out)
         rc, out = self.run_cli("intel", "abuseipdb", "--report", "on", word="mal")
@@ -230,6 +235,17 @@ class Cli(Base):
         self.assertTrue(intel.settings()["report"])
         rc, _ = self.run_cli("intel", "abuseipdb", "--report", "off", word="palabra")
         self.assertFalse(intel.settings()["report"])
+
+    def test_the_crowdsec_key_needs_the_word_every_time(self):
+        from arx.modules import crowdsec
+        config.save_config({"auth_word": config.hash_word("palabra")})
+        with mock.patch.object(crowdsec, "fetch", lambda first: {"new": []}), mock.patch.object(crowdsec, "flush", lambda: None):
+            for word, key, kept in (("mal", "k" * 40, None), ("palabra", "k" * 40, "k" * 40), ("mal", "z" * 40, "k" * 40)):
+                rc, _ = self.run_cli("intel", "crowdsec", "--key-stdin", stdin=key + "\n", word=word)
+                self.assertEqual((rc, config.load_secrets().get(crowdsec.SECRET)), (0 if word == "palabra" else 1, kept))
+            for word, kept in (("mal", "k" * 40), ("palabra", None)):
+                rc, _ = self.run_cli("intel", "crowdsec", "--off", word=word)
+                self.assertEqual((rc, config.load_secrets().get(crowdsec.SECRET)), (0 if kept is None else 1, kept))
 
     def test_bad_key_and_off(self):
         rc, out = self.run_cli("intel", "abuseipdb", "--key-stdin", stdin="short\n")

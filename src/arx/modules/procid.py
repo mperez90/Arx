@@ -160,6 +160,16 @@ def started_at(pid) -> float | None:
     return btime + ticks / max(1, hz or 100)
 
 
+def births(path: str | None = None) -> int | None:
+    """Los procesos e hilos que han nacido en este núcleo desde que arrancó (`processes` de /proc/stat): solo suma, y nadie lo
+    escribe. Mientras sea el mismo número no ha nacido nadie. None si no se sabe."""
+    try:
+        with open(path or f"{PROC}/stat", "rb") as f:
+            return next((int(ln.split()[1]) for ln in f if ln.startswith(b"processes ")), None)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def _same_inode(pid: int, st: os.stat_result) -> bool:
     """¿Lo que corre ese proceso es ESE fichero? `stat` de /proc/<pid>/exe sigue el enlace mágico al inodo real, que
     no depende del espacio de montajes del proceso (un contenedor) ni de lo que diga la ruta."""

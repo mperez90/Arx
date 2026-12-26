@@ -1,7 +1,7 @@
 """0.1.2 · C8-1: las unidades de Arx se sustituyen de golpe (un temporal en su directorio, al disco, y rename encima).
 
 Con write_text, un disco lleno o un corte a mitad dejaban la unidad vacía o a medias, y la actualización siguiente ya no
-la reconocía como de Arx (_refresh_own_units la da por tocada) ni la reparaba. Y escribir encima del inodo es lo que la
+la reconocía como de Arx (_units_to_refresh la da por tocada) ni la reparaba. Y escribir encima del inodo es lo que la
 autoprotección de los ficheros de Arx no deja: lo que juzgan los sellos se reemplaza.
 Corre con:  python -m unittest discover -s tests
 """
@@ -10,6 +10,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import errno  # noqa: E402
+import json  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
@@ -18,6 +19,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import config  # noqa: E402
 from arx.modules import dnsearly, gate, safepath, service  # noqa: E402
 
 EXEC = "/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz"
@@ -85,19 +87,18 @@ class TheWritersOfArxsUnits(_Dir):
         self.assertEqual(unit.read_text(), dnsearly.unit_text(EXEC))
 
     def test_an_update_that_cannot_write_keeps_the_sealed_unit_and_its_seal(self):
-        main = self.d / "arx.service"
-        main.write_text(service.unit_text(EXEC, True))
-        sealed = {str(main): service._sha(str(main)), str(self.unit): service._sha(str(self.unit))}
-        before = dict(sealed)
+        state = self.d / "state"
+        state.mkdir()
+        seal = {str(self.unit): service._sha(str(self.unit))}
+        (state / "self.json").write_text(json.dumps(seal))
 
         def full(fd, data):
             raise OSError(errno.ENOSPC, "No space left on device")
-        with mock.patch.object(service, "UNIT_PATH", str(main)), mock.patch.object(gate, "UNIT_PATH", str(self.unit)), \
-                mock.patch.object(safepath, "_write", full):
-            with self.assertRaises(OSError):
-                service._refresh_own_units(sealed)
+        with mock.patch.object(config, "state_dir", lambda: state), mock.patch.object(safepath, "_write", full):
+            done, failed = service.place_units({str(self.unit): "la nueva\n"})
+        self.assertEqual((done, [p for p, _e in failed]), ([], [str(self.unit)]))
         self.assertEqual(self.unit.read_text(), "la de antes\n")
-        self.assertEqual(sealed, before)                 # la que sigue ahí sigue sellada: la próxima la reconoce
+        self.assertEqual(json.loads((state / "self.json").read_text()), seal)   # sigue sellada: la próxima la reconoce
 
 
 if __name__ == "__main__":

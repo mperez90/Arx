@@ -454,9 +454,7 @@ def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
                 # sitio): la copia apartada se escribe aparte, y lo bueno de su .bak lo sustituye abajo
                 if e.errno != errno.EPERM:
                     raise
-                fd = os.open(aside, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                with os.fdopen(fd, "wb") as f:
-                    f.write(raw)
+                write_file(aside, raw)
             moved = True
             _fsync_dir(path.parent)
     except OSError as err:
@@ -2012,9 +2010,10 @@ def _drop_temp(tmp: Path) -> None:
         treeops.remove(tmp, missing_ok=True)
 
 
-def _whole_temp(path: Path, data: bytes | str, mode: int) -> Path:
-    """Un temporal (_temp_path) con todo `data` ya en el disco. Si algo falla lanza y no queda nada de él."""
-    tmp = _temp_path(path)
+def _whole_temp(path: Path, data: bytes | str, mode: int, beside: bool = False) -> Path:
+    """Un temporal (_temp_path; `beside`: junto a `path`) con todo `data` ya en el disco. Si algo falla lanza y no queda
+    nada de él."""
+    tmp = path.with_name(_temp_path(path).name) if beside else _temp_path(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
         try:
@@ -2376,12 +2375,7 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
                     raise
                 # otro sistema de ficheros montado dentro del árbol: el temporal, junto al fichero, como antes
                 treeops.remove(tmp, missing_ok=False)
-                tmp = path.with_name(tmp.name)
-                fd2 = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd2, "wb") as f:
-                    f.write(raw)
-                    f.flush()
-                    os.fsync(f.fileno())
+                tmp = _whole_temp(path, raw, 0o600, beside=True)
                 os.replace(tmp, path)
         except BaseException:
             with contextlib.suppress(OSError):
@@ -2930,8 +2924,16 @@ def verify_word(word: str, stored: dict) -> bool:
 
 # ── claves de API ─────────────────────────────────────────────────────────────
 def get_api_key(provider: str) -> str | None:
+    """La llave del proveedor: la del entorno, o la de secrets.json si es la que avaló una cuenta (si no, ninguna)."""
     env = os.environ.get(f"ARX_{provider.upper()}_API_KEY")
-    return env if env else load_secrets().get(provider)
+    if env:
+        return env
+    v = load_secrets().get(provider)
+    if isinstance(v, str) and v:
+        from arx.modules import selfprotect
+        if not selfprotect.dest_secret_ok(f"ai.{provider}", v):
+            return None
+    return v
 
 
 def redact(key: str | None) -> str:

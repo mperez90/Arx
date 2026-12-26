@@ -19,6 +19,7 @@ RENAMES = {
     ("arx/config.py", "writing", "os.replace", "tmp"): "el temporal de _temp_path (treeops.temp_for)",
     ("arx/config.py", "write_file", "os.replace", "tmp"): "el temporal de _temp_path (treeops.temp_for)",
     ("arx/config.py", "_first", "os.replace", "tmp"): "el temporal de _temp_path (treeops.temp_for), sin enlaces duros",
+    ("arx/config.py", "Prepared.commit", "os.replace", "self.tmp"): "el temporal de _temp_path (treeops.temp_for)",
     ("arx/config.py", "_write_json_locked", "os.replace", "tmp"): "el temporal de _temp_path (treeops.temp_for); en un "
                                                                    "montaje dentro del árbol, junto al fichero",
     ("arx/config.py", "secret_once", "os.replace", "path"): "apartar un secreto propio dañado: si el núcleo lo niega, "

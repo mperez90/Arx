@@ -88,7 +88,7 @@ class RemovingThroughTheGate(_Gate):
         self.assertEqual(r, {"ok": True})
         (pid, born, ino, kdev, name, until), = self.allowed
         self.assertEqual((pid, born, ino, kdev, name),
-                         (CLI, 777, os.stat(self.f.parent).st_ino, 42, b"regla.yml"))
+                         (CLI, 777, os.stat(self.f.parent).st_ino, 42, "regla.yml"))
         self.assertGreater(until, time.monotonic_ns())
         self.assertLessEqual(until, time.monotonic_ns() + selfprotect.TREE_ALLOW_NS)
         self.assertIn("self_tree_removed", self.events())

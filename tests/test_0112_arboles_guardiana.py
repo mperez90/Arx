@@ -36,6 +36,8 @@ OUTSIDE = {
     ("arx/modules/service.py", "stopped", "os.unlink", "PLANNED_STOP"): "/run/arx",
     ("arx/modules/service.py", "uninstall", "os.unlink", "PLANNED_STOP"): "/run/arx",
     ("arx/modules/intrusion.py", "_drop_jobs", "os.unlink", "os.path.join(LINGER_DIR, user)"): "/var/lib/systemd/linger",
+    ("arx/modules/selfprotect.py", "Keeper._package_tx_dead", "os.unlink", "mark"): "/run/arx",
+    ("arx/modules/selfprotect.py", "Keeper._stale_planned_stop", "os.unlink", "PLANNED_STOP"): "/run/arx",
     ("arx/modules/selfprotect.py", "Keeper._unmark", "os.unlink", "SHUTDOWN_MARK"): "/run/arx",
     ("arx/modules/selfprotect.py", "Keeper.serve", "os.unlink", "path"): "/run/arx: el socket del gate",
     ("arx/modules/selfprotect.py", "valid_mark", "os.unlink", "SHUTDOWN_MARK"): "/run/arx",

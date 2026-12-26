@@ -31,6 +31,10 @@ UNIT_PATH = "/etc/systemd/system/arx.service"
 EARLY_UNIT_PATH = "/etc/systemd/system/arx-firewall.service"
 DOWN_UNIT_PATH = "/etc/systemd/system/arx-down.service"
 REVIVE_UNIT_PATH = "/etc/systemd/system/arx-revive.service"
+# B1 (corte 1): lo que el gate no puede escribir él (/etc/arx): los secretos de los códigos que devolvió para una bajada
+# que murió a medias salen de secrets.json en una unidad de un solo uso que arranca él, con solo esa orden
+SCRUB_UNIT_PATH = "/etc/systemd/system/arx-codes-scrub.service"
+SCRUB_UNIT = "arx-codes-scrub.service"
 REVIVE_TIMER_PATH = "/etc/systemd/system/arx-revive.timer"
 MAINTENANCE_SLICE_PATH = "/etc/systemd/system/arx-maintenance.slice"
 SLICE_PATH = "/etc/systemd/system/arx.slice"   # S1: el slice propio de Arx (el de mantenimiento cuelga de él)
@@ -363,6 +367,48 @@ TasksMax=64
 """
 
 
+def scrub_unit_text(exec_start: str | None = None) -> str:
+    """La unidad de un solo uso que arranca el gate (por el socket de systemd) para quitar de /etc/arx/secrets.json los
+    secretos de los códigos que vuelve a tener él: solo esa orden, y solo /etc/arx para escribir."""
+    return f"""[Unit]
+Description=Arx - take out of /etc/arx/secrets.json the code secrets Arx's gate holds again
+DefaultDependencies=no
+After=local-fs.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart={exec_start or _default_exec()} service scrub-codes
+ProtectSystem=strict
+ReadWritePaths=/etc/arx
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+CapabilityBoundingSet=
+TimeoutStartSec=60
+"""
+
+
+def scrub_codes() -> int:
+    """`arx service scrub-codes` (arx-codes-scrub.service): de secrets.json fuera lo que el gate dice tener (la misma
+    huella). Sin gate que conteste, o mientras un permiso los tiene devueltos, nada."""
+    from arx.modules import selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    held = st.get("totp_held") if isinstance(st.get("totp_held"), dict) else None
+    gone = selfprotect.scrub_totp(held) if held else []
+    if gone:
+        print(tr("Arx: the secrets of the codes of {names} are out of /etc/arx/secrets.json (Arx's gate holds them)",
+                 names=", ".join(gone)), flush=True)
+    return 0
+
+
 def revive_unit_text(exec_start: str | None = None) -> str:
     """Solo si quedó en fallo (el guardián o el gate): una parada hecha a mano no se deshace. H19 (campo rc3): cada 15 min, con Arx sano, systemd
     escribía tres líneas («Starting…», «Skipped due to 'exec-condition'», «Condition check resulted in…»: 312 al día).
@@ -504,7 +550,8 @@ def say_not_written(failed: list[tuple[str, OSError]]) -> None:
 
 def _task_units() -> frozenset[str]:
     """Las unidades de Arx que hacen una tarea y terminan (las de siempre se comprueban en selfprotect)."""
-    return frozenset(os.path.basename(p) for p in (EARLY_UNIT_PATH, DOWN_UNIT_PATH, REVIVE_UNIT_PATH, AUTO_SERVICE_PATH))
+    return frozenset(os.path.basename(p) for p in (EARLY_UNIT_PATH, DOWN_UNIT_PATH, REVIVE_UNIT_PATH, AUTO_SERVICE_PATH,
+                                                   SCRUB_UNIT_PATH))
 
 
 _unit_runs: dict = {}      # (unidad, pid, comienzo) → True: ya lo dijo systemd
@@ -777,7 +824,8 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     _say_tpm_users()
     exe = exec_start or _default_exec()
     _done, failed = place_units({**_slice_texts(), UNIT_PATH: text, EARLY_UNIT_PATH: early_unit_text(exe), DOWN_UNIT_PATH: down_unit_text(exe),
-                                 REVIVE_UNIT_PATH: revive_unit_text(exe), REVIVE_TIMER_PATH: revive_timer_text()})
+                                 REVIVE_UNIT_PATH: revive_unit_text(exe), REVIVE_TIMER_PATH: revive_timer_text(),
+                                 SCRUB_UNIT_PATH: scrub_unit_text(exe)})
     # Ya en marcha, `enable --now` no hace nada: seguiría con el modo anterior hasta un reinicio a mano (HZ#11).
     was_active = systemctl("is-active", "--quiet", "arx", check=False).returncode == 0
     if failed:   # nada se rearranca a medias: lo que esté en marcha sigue con lo que tenía
@@ -985,6 +1033,7 @@ def _unit_texts(exec_start: str, enforce: bool) -> dict[str, str]:
     from arx.modules import dnsearly, gate
     return {UNIT_PATH: unit_text(exec_start, enforce), EARLY_UNIT_PATH: early_unit_text(exec_start),
             DOWN_UNIT_PATH: down_unit_text(exec_start), REVIVE_UNIT_PATH: revive_unit_text(exec_start),
+            SCRUB_UNIT_PATH: scrub_unit_text(exec_start),
             REVIVE_TIMER_PATH: revive_timer_text(), gate.UNIT_PATH: gate.unit_text(exec_start),
             dnsearly.UNIT_PATH: dnsearly.unit_text(exec_start)}
 
@@ -1215,7 +1264,7 @@ def clear_upgrade_mark(env=None) -> bool:
 
 
 def _units() -> tuple:
-    return (UNIT_PATH, EARLY_UNIT_PATH, DOWN_UNIT_PATH, REVIVE_UNIT_PATH, REVIVE_TIMER_PATH,
+    return (UNIT_PATH, EARLY_UNIT_PATH, DOWN_UNIT_PATH, REVIVE_UNIT_PATH, REVIVE_TIMER_PATH, SCRUB_UNIT_PATH,
             MAINTENANCE_SLICE_PATH, SLICE_PATH)
 DNSEARLY_UNIT_PATH = "/etc/systemd/system/arx-dnsearly.service"   # = dnsearly.UNIT_PATH (sellada aparte, como el gate)
 DROPIN_DIRS = tuple(f"{p}.d" for p in (*_units(), DNSEARLY_UNIT_PATH))
@@ -2101,6 +2150,8 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
         return stopped() if action == "stopped" else down()
     if action == "revive-due":
         return revive_due()
+    if action == "scrub-codes":
+        return scrub_codes()
     if action == "shutdown-check":
         shutdown_stop_check()
         return 0

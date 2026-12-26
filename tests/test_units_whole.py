@@ -24,6 +24,7 @@ from arx.modules import dnsearly, gate, guard, response, safepath, selfprotect, 
 EXE = "/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz"
 MAIN = {"UNIT_PATH": "arx.service", "EARLY_UNIT_PATH": "arx-firewall.service", "DOWN_UNIT_PATH": "arx-down.service",
         "REVIVE_UNIT_PATH": "arx-revive.service", "REVIVE_TIMER_PATH": "arx-revive.timer",
+        "SCRUB_UNIT_PATH": "arx-codes-scrub.service",
         "SLICE_PATH": "arx.slice", "MAINTENANCE_SLICE_PATH": "arx-maintenance.slice", "AUTO_SERVICE_PATH": "arx-learn.service",
         "AUTO_TIMER_PATH": "arx-learn.timer"}
 

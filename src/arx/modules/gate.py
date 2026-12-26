@@ -30,7 +30,7 @@ Qué se deniega (solo en modo «prevent»):
   · en un contenedor de una imagen marcada como inmutable, lo que no venía en la imagen (drift);
   · un hash maligno conocido, en cualquier zona marcada;
   · aquello de lo que no se llega a saber algo que hace falta (quién es, su cuenta, su huella): se dice, y cuenta como una
-    negación más, así que un fallo general devuelve el gate a observar en vez de negarlo todo.
+    negación más. Un servicio que el guardián confirmó como roto (gatebreak) sigue corriendo si la huella sí se sabe.
 Lo de las sesiones de administración (root, sudo, wheel) se permite siempre: el gate no se interpone en la
 administración.
 
@@ -62,7 +62,7 @@ import time
 
 from arx import config, fswalk, obstime, runcmd, tpmseal
 from arx.i18n import tr
-from arx.modules import fanfd, fusefence, procid, statsig, turns, unitpath, vitals, zonewalk
+from arx.modules import actorkey, fanfd, fusefence, gatebreak, procid, statsig, turns, unitpath, vitals, zonewalk
 from arx.modules.fusefence import Served as _Foreign
 from arx.textio import kernel_set, textlines, textread
 from arx.statelock import serialized
@@ -139,10 +139,13 @@ FULL_WALK_S = 60.0             # el repaso entero, para lo que se escape del mar
 DIRS_CAPPED_EVERY_S = 3600.0   # el aviso de directorios sin marca, como mucho cada hora
 MAX_HANDLE_SZ = 128
 AT_EMPTY_PATH = 0x1000
-AVALANCHE = 20                 # costumbres DISTINTAS denegadas en AVALANCHE_S…
-AVALANCHE_UNITS = 3            # …de al menos tantos servicios o contenedores: algo general (una actualización que lo
-AVALANCHE_S = 60               # rompió todo), no un atacante en un servicio repitiendo su exec (revisión de seguridad)
-AVALANCHE_EACH = 8             # lo que cuenta como mucho cada uno: algo general son varios con varias
+AVALANCHE = 20                 # costumbres DISTINTAS denegadas a uno solo en…
+AVALANCHE_S = 60               # …este tiempo: desde ahí se avisa junto. Lo que rompe varios servicios a la vez: gatebreak
+AVALANCHE_KEEP = 64            # costumbres que se recuerdan de cada uno
+AVALANCHE_BOX_S = 3600         # los contenedores más nuevos que esto cuentan todos como uno: crear más no suma
+STORM_S = 600                  # lo que uno solo sigue haciendo tras pasar de AVALANCHE se avisa junto durante este tiempo
+ACCOUNT_UID_MIN, NOBODY = 1000, 65534
+DYNAMIC_UIDS = range(61184, 65520)   # las de `DynamicUser=`: son de su unidad, ninguna cuenta puede tomarlas
 HASH_MAX_BYTES = 32 * 1024 * 1024
 OBSERVE_DAYS = 7
 WEEK_S = OBSERVE_DAYS * 86400.0
@@ -210,8 +213,15 @@ def read_admins(path=None) -> set[int] | None:
         return None
 
 
+def tell(**said) -> None:
+    """El guardián, al gate, por su socket: su modo (`enforce`) y quién administra (`admins`)."""
+    from arx.modules import selfprotect
+    selfprotect.ask_gate({"op": "guard_says", **said}, timeout=2.0)
+
+
 def write_admins(uids) -> bool:
-    """Lo escribe el guardián, solo si cambió (el gate recarga su política al ver otra firma)."""
+    """Lo escribe el guardián, solo si cambió. Lo que cuenta para el gate es lo que le dice por su socket (`tell`); el fichero,
+    mientras no se lo haya dicho."""
     new = sorted({int(u) for u in uids})
     if read_admins() == set(new):
         return False
@@ -294,17 +304,16 @@ def _gone(pid: int) -> bool:
     return False
 
 
-def effective_mode(cfg: dict | None = None) -> str:
-    """Lo que el gate hace de verdad: «prevent» solo si lo pediste, el guardián corre con --enforce y no se apagó
-    solo por una avalancha."""
+def effective_mode(cfg: dict | None = None, said: dict | None = None) -> str:
+    """Lo que el gate hace de verdad: «prevent» solo si lo pediste y el guardián corre con --enforce. El gate da en `said` lo que
+    el guardián le dijo por su socket: solo observa si se lo dijo él; guard_mode.json es para quien lo enseña."""
     from arx.modules import guard
     s = settings(cfg)
     if s["mode"] != "prevent":
         return s["mode"]
-    st = config.read_json(_state_path(), {}) or {}
-    if st.get("avalanche"):
-        return "observe"
-    return "prevent" if guard.mode_seen() is True else "observe"
+    if said is None or guard.mode_seen() is True:
+        return "prevent" if guard.mode_seen() is True else "observe"
+    return "observe" if said.get("enforce") is False else "prevent"
 
 
 # ── quién ejecuta ────────────────────────────────────────────────────────────
@@ -481,12 +490,19 @@ class Policy:
             raise unread
         return False
 
-    def sha256(self, fd: int) -> str | None:
+    def clean(self, fd: int, end: float) -> bool:
+        """¿Se sabe que no es de los malignos conocidos?"""
+        try:
+            return not self.deny_sha256 or self.sha256(fd, end) not in self.deny_sha256
+        except Unknown:
+            return False
+
+    def sha256(self, fd: int, end: float | None = None) -> str | None:
         """Hash del fichero que se va a ejecutar, leyendo del fd del evento (el mismo fichero, sin carreras de ruta).
         Con caché por la firma completa (statsig: con ctime, que nadie devuelve, y sin fiarse de lo recién cambiado);
         los muy grandes no se leen. Uno que no se deja leer, o no en HASH_S: Unknown (su huella no se sabe), y la vez
         siguiente se sigue por donde iba si no ha cambiado."""
-        end = time.monotonic() + HASH_S
+        end = time.monotonic() + HASH_S if end is None else end
         try:
             st = os.fstat(fd)
         except OSError as err:
@@ -530,12 +546,14 @@ class Apart:
       · lo demás (algo de /tmp, de un directorio donde escribe el propio servicio): se avisa, y espera a que lo acepte una
         persona (`arx accept`, `arx gate allow`). Sin eso, después de la semana se niega.
 
+    Lo apuntado y lo que va de semana van en el estado sellado del gate (Keeper.loose): sin poder comprobarlo, la semana ya pasó.
+
     Un servicio es la ruta del cgroup de su unidad, y cada uno tiene su propio cupo (APART_EACH). Un gate que solo observa no
     aprende: sus costumbres las revisa quien pasa a impedir, como las demás. Un hash maligno no corre nunca."""
 
     def __init__(self, st: dict | None = None):
         d = st if isinstance(st, dict) else {}
-        self.begins = not d            # la semana empieza ahora
+        self.begins = st == {}         # la semana empieza ahora; sin saber nada (None), ya pasó
         # lo que va de semana: su marca y lo que se había cumplido al guardar, lo que más diga. Sin ninguna de las dos que
         # valga, ya pasó: solo empieza una vez
         known = [float(x) for x in (d.get("done"), obstime.elapsed(d.get("week")))
@@ -626,6 +644,11 @@ class Apart:
     def stamp(self) -> tuple:
         """Cuándo hay algo que guardar: lo apuntado, y cada cuatro horas de la semana, lo que va de ella."""
         return len(self.habits), len(self.pending), int(min(self.elapsed(), WEEK_S) // 14400)
+
+    def shown(self) -> dict:
+        """Para `arx gate status`: hasta cuándo aprende y qué lleva. De aquí no se vuelve a leer para decidir."""
+        d = self.dump()
+        return {"until": round(self.until()) if self.learning() else 0, "habits": d["habits"], "pending": d["pending"]}
 
     def dump(self) -> dict:
         done = self.elapsed()
@@ -777,11 +800,62 @@ def _unit_cgroup(cg: str | None) -> str | None:
     return unit[0] if unit else None
 
 
+def kernel_who(name: str, uid: int | None = None) -> dict:
+    """Quién es lo que negó el núcleo: el nombre de su cgroup (una unidad o la porción de una cuenta) y su cuenta, si se sabe."""
+    um = re.fullmatch(r"user-(\d+)\.slice", name)
+    if um:
+        return {"kind": "session", "uid": int(um.group(1)), "rule": "bpf-lsm"}
+    return {"kind": "service", "unit": name, "rule": "bpf-lsm", **({"uid": uid} if uid is not None else {})}
+
+
 def service_of(w: dict) -> str | None:
     """El servicio de quien ejecuta: la ruta del cgroup de su unidad. Lo que negó el núcleo trae su nombre, que es de aquí."""
     if w.get("kind") not in (None, "service"):
         return None
     return _unit_cgroup(w.get("cgroup")) or w.get("unit")
+
+
+def avalanche_actor(w: dict, pid: int | None = None) -> tuple:
+    """De quién es lo que se acaba de denegar, para contarlo: (tipo, quién). Con `pid`, por el proceso, que espera la
+    respuesta; si no se puede leer, no se sabe. Lo que negó el núcleo trae su unidad y la cuenta; sin la cuenta (lo que
+    negó un gate anterior), tampoco se sabe."""
+    cg, uid = w.get("cgroup"), w.get("uid")
+    if uid is None and pid is not None:
+        uid = _uid(pid)
+    if pid is None and uid is None and w.get("rule") == "bpf-lsm":
+        return actorkey.UNKNOWN
+    svc = service_of(w)
+    if pid is None and uid is None:   # solo se sabe dónde corre
+        uid = actorkey.slice_uid(cg) or 0
+    if uid in DYNAMIC_UIDS and svc:
+        uid = 0
+    kind, who = actorkey.whose(uid, cg, actorkey.loginuid(pid) if pid else None, None, w.get("container"),
+                               unitpath.label(svc) if svc else w.get("group"))
+    if kind == actorkey.BOX and not _box_settled(cg):
+        return "box", "new"
+    return kind, who
+
+
+def _storm_group(who: tuple) -> str:
+    """Con quién cuenta: las cuentas de usuario, todas juntas; los contenedores recién creados, también."""
+    kind, name = who
+    if kind == actorkey.USER and isinstance(name, int) and name >= ACCOUNT_UID_MIN and name != NOBODY:
+        return "accounts"
+    return kind if name is None else f"{kind}:{name}"
+
+
+def _box_settled(cg: str | None) -> bool:
+    """¿Lleva ese contenedor en marcha AVALANCHE_BOX_S? Por su proceso más antiguo; si no se puede leer, no."""
+    from arx.modules import bpflsm, selfprotect
+    try:
+        text = selfprotect._cg_text(os.path.join(bpflsm.CGROUP_ROOT, str(cg or "").strip("/"), "cgroup.procs"), 65536,
+                                    ns=False)
+        pids = [int(x) for x in text.split() if x.isdigit()]
+        born = min(t for t in (_start_of(p) for p in sorted(pids)[:64]) if t is not None)
+        with open("/proc/uptime", encoding="ascii", newline="\n") as f:
+            return float(f.read().split()[0]) - born / os.sysconf("SC_CLK_TCK") >= AVALANCHE_BOX_S
+    except (OSError, ValueError):
+        return False
 
 
 def _cgroup_id(cg: str | None) -> int | None:
@@ -1205,7 +1279,9 @@ class Gate:
         self.libc = _libc()
         self.cfg = cfg
         self.mode = mode or effective_mode(cfg)
-        self.apart = Apart((config.read_json(_state_path(), {}) or {}).get("apart"))
+        # lo que el gate mira sin parar, y lo que aprendió: nada hasta que lo diga su estado sellado (take_loose)
+        self.apart, self.breaks, self.loose_from = Apart(), gatebreak.Breaks(), None
+        self._loose_sig, self.said = None, {}     # said: lo que el guardián dijo por el socket (Keeper.guard_said)
         self.load_policy()
         self.fd = -1
         self.zones: dict[int, dict] = {}          # st_dev → zona
@@ -1214,7 +1290,8 @@ class Gate:
         self.failed: list[str] = []
         self.pending_since = 0.0                  # monotonic de la decisión en curso (0 si no hay)
         self.answered: bool | None = None         # lo que se contestó al evento en curso (None: aún nada)
-        self.denies: collections.deque = collections.deque()
+        self.denies: collections.deque = collections.deque()   # (cuándo, (de quién, forma de la ruta)) de lo denegado
+        self.storm: str | None = None   # si lo último denegado es de quien ya pasó de AVALANCHE él solo
         self.queue: collections.deque = _Queue()
         self.counts = collections.Counter()
         self.stop = _Stop()
@@ -1234,7 +1311,6 @@ class Gate:
         self.sensitive: set[tuple[int, int]] = set()   # (dispositivo, inodo) de cada fichero sensible marcado
         self.authorship = None    # B101 (opwrites.Tracker): quién escribe los scripts de los servicios con una ventana
         self.root = ""
-        self.avalanched = 0.0          # cuándo se volvió a observar por una avalancha (0: no)
         self.rewalk_due = False
         self.last_walk = 0.0
         self.tops: list[str] = []
@@ -1285,9 +1361,44 @@ class Gate:
         return settings(self.cfg)["dirs"]
 
     def load_policy(self) -> None:
-        """La política de la configuración de ahora, con lo aprendido por el gate."""
-        self.policy = Policy(self.cfg)
+        """La política de la configuración de ahora, con lo aprendido por el gate y quién administra, según el guardián."""
+        admins = self.said.get("admins")
+        self.policy = Policy(self.cfg, admins=None if admins is None else set(admins))
         self.policy.learned = self.apart.habits
+
+    def opens(self) -> dict:
+        """Qué aperturas sensibles retiene (lo que enseña su estado y lo que contesta al guardián)."""
+        return {"mode": ("partial" if self.file_failed else "full") if self.file_marks else "off",
+                "marks": len(self.file_marks), "failed": self.file_failed[:10]}
+
+    def take_loose(self, keeper) -> None:
+        """La semana de los servicios de otros slices y lo que rompió varios a la vez, de donde los dejó el gate de antes: solo de
+        lo que la autoprotección comprobó. Mientras no pueda, el gate impide; lo vuelve a mirar entre exec y exec."""
+        if self.loose_from is not None or (kept := keeper.loose()) is None:
+            return
+        try:
+            asked = (config.read_json(_state_path(), {}) or {}).get("prevent_asked")     # solo puede acabar antes
+        except OSError as e:
+            asked = None
+            vitals.swallowed("gate.take_loose", e)
+        self.apart = Apart(kept.get("apart") if kept else {})
+        self.breaks = gatebreak.Breaks(kept.get("breaks"), asked=asked)
+        self.said = keeper.guard_said()
+        self.load_policy()
+        keeper.units_told = self.breaks.told
+        self.loose_from = keeper       # lo último: el escritor solo guarda lo que ya se tomó
+
+    def keep_loose(self) -> bool:
+        """Eso mismo, de vuelta a su estado sellado si cambió. True si no queda nada por guardar."""
+        if self.loose_from is None or config.disk_resting():
+            return False
+        sig = self.apart.stamp(), self.breaks.stamp()
+        if sig == self._loose_sig:
+            return True
+        if not self.loose_from.keep_loose({"apart": self.apart.dump(), "breaks": self.breaks.dump()}):
+            return False
+        self._loose_sig, self.apart.begins = sig, False
+        return True
 
     # backend bpf-lsm (experimental)
     def kernel_cgroups(self) -> set:
@@ -1342,7 +1453,8 @@ class Gate:
                 return
         own = {u for a in self.policy.allow if (u := a.get("unit"))}
         own |= self.apart.held(unitpath.running(bpflsm.CGROUP_ROOT, bpflsm.UNIT_LEVELS),
-                               [z["path"] for z in self.zones.values() if z.get("fs") == "tmpfs"])
+                               [*(z["path"] for z in self.zones.values() if z.get("fs") == "tmpfs"), *self.tops])
+        own |= self.breaks.units()       # los que ahora se miran y no se paran: los decide fanotify, con la misma lista
         users = self._kernel_users()
         try:
             self.bpf.set_zones(kernel_zone_devs(self.zones))
@@ -1524,12 +1636,10 @@ class Gate:
         for d in got:
             self.bpf_denied += d["n"]
             self.counts["denied"] += d["n"]
-            name = d.get("unit") or "?"
-            um = re.fullmatch(r"user-(\d+)\.slice", name)
-            w = {"kind": "session", "uid": int(um.group(1)), "rule": "bpf-lsm"} if um else \
-                {"kind": "service", "unit": name, "rule": "bpf-lsm"}
-            self._avalanche(time.monotonic(), w, f"tmpfs:{d['ino']}")
+            w = kernel_who(d.get("unit") or "?", d.get("uid"))
+            self._tally(time.monotonic(), w, f"tmpfs:{d['ino']}", owner=d.get("owner"), n=d["n"])
             self.queue.append({"at": time.time(), "path": None, "ino": d["ino"], "pid": None, "who": w,
+                               **({"storm": self.storm} if self.storm else {}),
                                "why": tr("{who} tried to run a file from a writable place ({zone})",
                                          who=w.get("unit") or f"uid {w.get('uid')}", zone="tmpfs")
                                + tr(" · denied in the kernel (bpf-lsm)"),
@@ -1544,7 +1654,15 @@ class Gate:
                                "tops": [t for t, k in self.top_ids.items() if not isinstance(k, str)],
                                "depth": getattr(self.bpf, "walk_depth", 0) or _bl.ZONE_DEPTH})
             self.written.set()
-        if self.mode != "prevent":       # una avalancha lo devolvió a observar: el núcleo deja de negar ya
+
+    def break_poll(self) -> None:
+        """Lo que rompió varios servicios a la vez (gatebreak): preguntar, empezar o acabar. Entre exec y exec."""
+        before = self.breaks.units()
+        got = self.breaks.settle()
+        if got:
+            self.queue.extend({"at": time.time(), **e} for e in got)
+            self.written.set()
+        if self.bpf is not None and before != self.breaks.units():
             self.bpf_sync()
 
     # marcas
@@ -2492,10 +2610,19 @@ class Gate:
             self.counts["late"] += 1
         lets = deny and self.mode == "prevent" and self.apart.lets(w)
         block = deny and self.mode == "prevent" and not lets
+        self.storm, watched = None, False
+        if block:
+            uid = w["uid"] if w.get("uid") is not None else _uid(pid)
+            w = {**w, **({"uid": uid} if uid is not None else {})}
+            owner = st.st_uid if st is not None else None
+            watched = self._eased(w, uid, owner, efd, start)
+            if watched:
+                block = False
+                self.breaks.note_ran(service_of(w), shape(path))
+            else:
+                self._tally(start, w, path, pid, owner)
         self._respond(efd, not block)
         self.pending_since = 0.0
-        if block:
-            self._avalanche(start, w, path)   # puede pasar a observar desde el SIGUIENTE; este ya se negó
         self.counts["decided"] += 1
         if lets:   # ya corre: se apunta, y aparte se mira si se aprende o espera a que lo acepten
             self.counts["would_deny"] += 1
@@ -2509,7 +2636,9 @@ class Gate:
         elif deny:
             self.counts["denied" if block else "would_deny"] += 1
             self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "why": why,
-                               "action": "denied" if block else "would_deny", "mode": self.mode})
+                               "action": "denied" if block else "would_deny", "mode": self.mode,
+                               **({"watched": True} if watched else {}),
+                               **({"storm": self.storm} if self.storm else {})})
             self.written.set()
             if not block and w.get("kind") == "session" and path:
                 # B2: observando, lo que una cuenta sin administración ejecuta desde /tmp despierta al guardián como
@@ -2517,6 +2646,16 @@ class Gate:
                 self._session_exec(path, pid, w, start)
         elif w.get("kind") == "session" and path:
             self._session_exec(path, pid, w, start)
+
+    def _eased(self, w: dict, uid, owner, efd: int, start: float) -> bool:
+        """¿Corre por ser de una unidad rota que el guardián confirmó? Un hash maligno, nunca, ni lo que no dejó leer su huella.
+        Lo que no se supo decidir por otra cosa, solo si su huella se sabe ahora, en lo que queda de HASH_S.
+        Lo que no se llega a saber se niega siempre: el gate nunca vuelve solo a observar por lo que haya negado, y solo corre
+        así, unidad a unidad y con la palabra del guardián. Un servicio que hace lo de siempre no lo necesita: lo suyo corre
+        aunque se tarde en decidir o en leer su fichero (Policy.allowed)."""
+        if w.get("kind") != "service" or w.get("rule") in ("hash", "unread") or not self.breaks.lets(service_of(w), uid, owner):
+            return False
+        return w.get("rule") != "unknown" or self.policy.clean(efd, start + HASH_S)
 
     def _settle_soon(self) -> None:
         """De quién es lo que se acaba de apuntar, en su propio hilo: el trabajador puede tardar NOTE_BUDGET_S, y el siguiente
@@ -2588,38 +2727,39 @@ class Gate:
         if runs and not said:
             row["action"] = "denied" if deny or said is False else "would_deny"
             self.counts[row["action"]] += 1
-        self.queue.append(row)
-        self.written.set()
-        if deny:
-            self._avalanche(time.monotonic(), row["who"], row["path"])
+        try:
+            if deny:
+                self._tally(time.monotonic(), row["who"], row["path"], pid)
+                row.update({"storm": self.storm} if self.storm else {})
+        finally:
+            self.queue.append(row)
+            self.written.set()
 
-    def _avalanche(self, now: float, w: dict, path: str) -> bool:
-        """Muchas costumbres distintas denegadas a la vez, en varios servicios: lo más probable es algo general (una
-        actualización, una configuración) que dejaría un servidor roto; el gate vuelve a observar y te avisa.
-
-        Revisión de seguridad de la fase 3: contar denegaciones a secas dejaba a un atacante repetir su exec 21 veces y
-        apagar el gate. Ahora: los reintentos de la misma costumbre (servicio, forma de la ruta) cuentan una vez, hacen
-        falta varios servicios o contenedores, cada uno con su parte (AVALANCHE_EACH: lo que haga uno solo, por mucho que
-        sea, no la dispara), el exec que la dispara se deniega igual y un hash maligno no se relaja nunca."""
+    def _tally(self, now: float, w: dict, path: str, pid: int | None = None, owner: int | None = None, n: int = 1) -> None:
+        """Lo que se acaba de denegar, a la cuenta de quien responde del proceso (`actorkey`, el mismo del resto de Arx): lo de
+        una cuenta es suyo en su sesión, en su cron o en su `at`. Lo que uno solo haga de más de AVALANCHE costumbres distintas
+        se sigue denegando y se avisa junto (`storm`): todas las cuentas de usuario cuentan como uno, y también los
+        contenedores recién creados. Y a la de lo que se le niega a varios servicios a la vez (`gatebreak`)."""
+        self.storm = None
         if w.get("rule") == "hash":
-            return False
-        svc = service_of(w)
-        key = ((unitpath.label(svc) if svc else None) or w.get("container") or w.get("group") or
-               (f"uid:{w['uid']}" if w.get("uid") is not None else None) or w.get("kind") or "?", shape(path))
+            return
+        if w.get("kind") == "service":
+            self.breaks.note(now, service_of(w), w.get("uid"), owner, n)
+        who = avalanche_actor(w, pid)
+        key, mine = (who, shape(path)), [x for x in self.denies if x[1][0] == who]
+        old = next((x for x in mine if x[1] == key), mine[0] if len(mine) >= AVALANCHE_KEEP else None)
+        if old is not None:
+            self.denies.remove(old)
         self.denies.append((now, key))
         while self.denies and now - self.denies[0][0] > AVALANCHE_S:
             self.denies.popleft()
-        habits = {k for _, k in self.denies}
-        each = collections.Counter(k[0] for k in habits)
-        if sum(min(n, AVALANCHE_EACH) for n in each.values()) <= AVALANCHE or len(each) < AVALANCHE_UNITS:
-            return False
-        self.mode = "observe"
-        self.avalanched = time.time()
-        self.queue.append({"at": time.time(), "action": "avalanche", "count": len(habits),
-                           "units": sorted({k[0] for k in habits})[:10]})
-        self.written.set()
-        self.denies.clear()
-        return True
+        each = collections.Counter(_storm_group(k[0]) for _, k in self.denies)
+        group, storms = _storm_group(who), self.__dict__.setdefault("storms", {})
+        if each[group] > AVALANCHE or now - storms.get(group, -STORM_S) < STORM_S:
+            storms[group] = now
+            self.storm = group
+            for k in [k for k, t in storms.items() if now - t >= STORM_S]:
+                del storms[k]
 
     def loop_once(self) -> None:
         bait = -1 if self.bait_error is not None and time.monotonic() < self.bait_again else self.bait_fd
@@ -3514,14 +3654,14 @@ def _save_status(g: Gate) -> None:
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
            g.apart.stamp() if getattr(g, "apart", None) is not None else None,
+           g.breaks.stamp() if getattr(g, "breaks", None) is not None else None,
            tuple(sorted(bpflsm.sealed_now())),
            vitals.silenced_status(0)["total"].bit_length(),   # 05-B R7: al doblarse lo apartado, no en cada uno
            _limit_files.get("why"), repr((_switches_now(g), _sysctl_now(g), _runs_now(g))))
     if getattr(g, "_saved_sig", None) == sig:
         return
     def fill(st: dict) -> None:
-        st.update({"files": {"mode": ("partial" if g.file_failed else "full") if g.file_marks else "off",
-                             "marks": len(g.file_marks), "failed": g.file_failed[:10]}})
+        st["files"] = g.opens()
         st.pop("unavailable", None)
         st["ran"] = True
         st.update({"at": time.time(), "pid": os.getpid(), "start": _proc_start(), "mode": g.mode, "zones": sorted(
@@ -3557,24 +3697,17 @@ def _save_status(g: Gate) -> None:
                       "rounds": getattr(getattr(g, "rounds", None), "state", ""),
                       "marks": g.dir_marks, "cap": g.dir_cap(), "unlimited": bool(getattr(g, "unlimited", False)),
                       "capped": getattr(g, "dirs_capped", None), "unread": getattr(g, "dirs_unread", None)}})
+        # para enseñarlo (arx gate status); lo que vale es lo sellado (Gate.keep_loose)
         if getattr(g, "apart", None) is not None:
-            st["apart"] = g.apart.dump()
+            st["learning"] = g.apart.shown()
+        if getattr(g, "breaks", None) is not None:
+            st["watching"] = g.breaks.shown()
+        for old in ("avalanche", "apart", "breaks"):     # de antes: ya no se lee
+            st.pop(old, None)
 
     if not _update_state(fill):
         return       # el cerrojo, ocupado: la vez siguiente (la firma no queda guardada)
     g._saved_sig = sig   # solo ya escrito: un estado que no cupo se reintenta (P4)
-
-
-def _begin_week(g: Gate) -> None:
-    """La semana de los servicios de otros slices, al disco en cuanto empieza: un gate que acabe pronto no la empieza otra vez.
-    Si ahora no se puede escribir, va con el estado, que lo reintenta."""
-    if not g.apart.begins or config.disk_resting():
-        return
-    try:
-        if _update_state(lambda st: st.__setitem__("apart", g.apart.dump())):
-            g.apart.begins = False
-    except OSError as e:
-        vitals.swallowed("gate._begin_week", e)
 
 
 SESSION_EXEC_GAP_S = 30.0
@@ -3584,8 +3717,8 @@ SESSION_EXEC_GAP_S = 30.0
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
 WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "pending"', b'"action": "bait"',
-                b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "secrets_wait"',
-                b'"action": "gate_gave_up"', b'"action": "kernel_switch"')
+                b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "break_ask"', b'"action": "break_open"',
+                b'"action": "secrets_wait"', b'"action": "gate_gave_up"', b'"action": "kernel_switch"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
@@ -3913,6 +4046,22 @@ def _stuck(pending_s: float, throttled_s: float | None) -> bool:
     return True
 
 
+_wake: list = []      # la tubería que despierta al bucle, mientras el servicio corre
+
+
+def _drop_wake() -> None:
+    """Al acabar el servicio: las señales ya no escriben en la tubería, y se cierra."""
+    while _wake:
+        r, w = _wake.pop()
+        try:
+            if (now := signal.set_wakeup_fd(-1)) not in (w, -1):
+                signal.set_wakeup_fd(now)      # la de otro, como estaba
+        except ValueError:                     # fuera del hilo principal no se puso ninguna
+            pass
+        for fd in (r, w):
+            os.close(fd)
+
+
 def _stop_on_signals(g: Gate) -> None:
     """SIGTERM (systemd al parar o reiniciar) y SIGINT: el bucle termina en su vuelta y suelta los grupos en orden
     (Gate.release). Sin esto, la acción por defecto mataba el proceso a mitad y el núcleo soltaba los grupos al revés.
@@ -3923,6 +4072,7 @@ def _stop_on_signals(g: Gate) -> None:
             os.set_blocking(fd, False)
             os.set_inheritable(fd, False)
         signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+        _wake.append((r, w))
     except (OSError, ValueError):
         r = -1
     g.wake_fd = r
@@ -4013,7 +4163,7 @@ def _decided_to_leave(g) -> None:
 
 
 def _cfg_sig() -> tuple:
-    """La firma de lo que cambia el comportamiento del gate: la configuración y su estado (avalancha, modo visto)."""
+    """La firma de lo que cambia el comportamiento del gate: la configuración y su estado (modo visto, `arx gate prevent`)."""
     out = []
     for where in (config.config_path, _state_path, lambda: config.state_dir() / "guard_mode.json", admins_path):
         try:   # la ruta también dentro: sin directorio de configuración o de estado, None, como un fichero que no está
@@ -4056,10 +4206,7 @@ def stale_denial_events(path: str, tops=()) -> list[dict]:
     names = _cgroup_names()
     out = []
     for d in got:
-        name = names.get(d["cgroup"]) or "?"
-        um = re.fullmatch(r"user-(\d+)\.slice", name)
-        w = {"kind": "session", "uid": int(um.group(1)), "rule": "bpf-lsm"} if um else \
-            {"kind": "service", "unit": name, "rule": "bpf-lsm"}
+        w = kernel_who(names.get(d["cgroup"]) or "?", d.get("uid"))
         who = w.get("unit") or f"uid {w.get('uid')}"
         out.append({"at": time.time(), "path": None, "ino": d["ino"], "pid": None, "who": w,
                     "why": tr("{who} tried to run a file from a writable place ({zone})", who=who, zone="tmpfs")
@@ -4105,9 +4252,9 @@ def _switches(cfg: dict | None):
     return fg
 
 
-def _verifier_only(cfg: dict | None, fg=None) -> int:
+def _verifier_only(cfg: dict | None, fg=None, opens: str = "off") -> int:
     """Lo mínimo del gate cuando lo demás está apagado o no puede arrancar aquí: el socket de las cuentas y la
-    autoprotección (si el núcleo la admite), con su vigía de systemd."""
+    autoprotección (si el núcleo la admite), con su vigía de systemd. `opens`: por qué no mira las aperturas."""
     from arx.modules import selfprotect
     _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
     fg = fg if fg is not None else _switches(cfg)
@@ -4119,6 +4266,7 @@ def _verifier_only(cfg: dict | None, fg=None) -> int:
     keeper.fg = fg
     from arx.modules import gatesign
     keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
+    keeper.opens = lambda: {"mode": opens}
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
         keeper.signer.close()
         keeper.abandon()
@@ -4155,6 +4303,8 @@ def _verifier_only(cfg: dict | None, fg=None) -> int:
     return 0
 
 
+THREADS_EVERY_S = 1.0      # cada cuánto mira el vigía a los demás hilos (turns.PAUSE_S lo da por parado mucho después)
+WRITER_IDLE_S = 60.0       # y el escritor, sin que nadie lo despierte
 GIVE_UP_EVERY_S = 3600.0   # un gate que se arrancó otra vez por un hilo suyo no lo repite antes de esto: seguiría igual
 GIVE_UP_AGAIN_S = 60.0     # sin poder apuntarlo (o ya hecho hace poco), se vuelve a mirar en esto
 _giving_up: dict = {"done": False, "next": 0.0}
@@ -4277,7 +4427,7 @@ def _watchdog(g, writer) -> None:
             g.rounds.check()                 # un repaso que no vuelve: otro hilo sigue con los demás
 
     jobs = (lambda: _take_stop_signal(g), braked, let_go, writer.check, rounds, _look_threads)
-    while not g.stop.wait(1.0):
+    while not g.stop.wait(THREADS_EVERY_S):
         good = True
         for job in jobs:
             try:
@@ -4339,7 +4489,6 @@ class _Writer:
         self.deaths = 0
         self.retry_at = 0.0         # monotónico: desde cuándo se puede volver a arrancar
         self.status_at = 0.0        # monotónico: desde cuándo toca guardar el estado otra vez
-        self.avalanche: dict | None = None   # la marca de avalancha que aún no se pudo escribir
         self.trouble = _Trouble()
         self.done_at = 0.0          # monotónico: cuándo terminó la última vuelta
         self.stuck: dict | None = None    # Q2: {"done": done_at al verlo, "since": time.time()} mientras está colgado
@@ -4443,7 +4592,7 @@ class _Writer:
         g = self.g
         try:
             while not g.stop.is_set():
-                g.written.wait(60)   # lo que se decide la despierta al instante; en reposo, una vez por minuto
+                g.written.wait(WRITER_IDLE_S)   # lo que se decide la despierta al instante; en reposo, una vez por minuto
                 g.written.clear()
                 if self.round():
                     turns.mark("writer")
@@ -4453,10 +4602,9 @@ class _Writer:
             vitals.swallowed("gate._Writer._run", e)   # y `arx status` lo cuenta (el estado del gate lleva lo apartado)
 
     def round(self, final: bool = False) -> bool:
-        """Una vuelta: lo decidido y las aperturas sensibles a sus ficheros, la marca de avalancha y, si toca (o es la
-        última), el estado. Un fallo de disco se dice (una vez por episodio) y queda para la vuelta siguiente: lo que
-        no se sacó de las colas sigue en ellas, la marca de avalancha espera y el estado no se da por guardado. True
-        si la vuelta fue bien."""
+        """Una vuelta: lo decidido y las aperturas sensibles a sus ficheros y, si toca (o es la última, o cambió a quién se
+        mira sin pararlo), el estado. Un fallo de disco se dice (una vez por episodio) y queda para la vuelta siguiente: lo
+        que no se sacó de las colas sigue en ellas y el estado no se da por guardado. True si la vuelta fue bien."""
         try:
             return self._round(self.g, final)
         finally:
@@ -4468,19 +4616,16 @@ class _Writer:
             # sin directorio de estado lanza aquí, antes de sacar nada de las colas
             fpath = files_path()
             items = _drain(g.queue)
-            if any(e.get("action") == "avalanche" for e in items):
-                self.avalanche = {"at": time.time(), "count": max(e.get("count", 0) for e in items
-                                                                  if e.get("action") == "avalanche")}
+            if any(e.get("action") in ("break_open", "break_join", "break_back", "break_over") for e in items):
+                self.status_at = 0.0
             _append_events(_kernel_paths(items))
             reads = _drain(g.files)
             if reads:
                 _append_events(reads, fpath)
-            if self.avalanche is not None and not config.disk_resting():
-                seen = self.avalanche
-                if _update_state(lambda st: st.__setitem__("avalanche", seen)):
-                    self.avalanche = None
             if final or time.monotonic() >= self.status_at:
                 _save_status(g)   # solo escribe si algo cambió
+                if not final:     # al salir, antes de soltar la autoprotección (run_service)
+                    g.keep_loose()
                 saved = not config.disk_resting()
                 self.status_at = time.monotonic() + 60
         except OSError as e:
@@ -4506,7 +4651,7 @@ class _Writer:
     def finish(self) -> None:
         """Al salir, ya soltados los grupos: el escritor, despierto y esperado (stop_budget); después, aquí, una vuelta
         más con lo que quede: lo que entró en la cola o en las aperturas sensibles mientras terminaba la suya (T3), la
-        marca de avalancha y el estado. Nunca lanza: lo que falle se dice y no tapa la salida."""
+        estado. Nunca lanza: lo que falle se dice y no tapa la salida."""
         g = self.g
         g.stop.set()
         g.written.set()
@@ -4529,6 +4674,7 @@ def run_service(cfg: dict | None = None) -> int:
         if t is not None:
             t.cancel()            # este gate ya sale por su cuenta: su plazo de READY no saca a nadie más
         _ready_state["timer"] = None
+        _drop_wake()
 
 
 def _run_service(cfg: dict | None = None) -> int:
@@ -4596,7 +4742,7 @@ def _run_service(cfg: dict | None = None) -> int:
                 print(tr("⚠ gate: its state could not be written (another Arx process holds it)"), flush=True)
         except OSError as err:
             print(tr("⚠ gate: its state could not be written ({e})", e=err), flush=True)
-        return _verifier_only(cfg, fg)      # 0.1.2 (gatesign): las llaves que firman siguen con el gate
+        return _verifier_only(cfg, fg, "unavailable")      # 0.1.2 (gatesign): las llaves que firman siguen con el gate
     keeper = None
     writer = _Writer(g)
     reload_trouble = _Trouble()
@@ -4613,6 +4759,7 @@ def _run_service(cfg: dict | None = None) -> int:
         g.keeper = keeper
         keeper.fg = fg
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
+        keeper.opens = g.opens
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
         # (los enlaces del freno van aparte, en brake.links: se enganchan y se sueltan según haga falta)
         keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + \
@@ -4638,7 +4785,10 @@ def _run_service(cfg: dict | None = None) -> int:
         keeper.sync()
         keeper.signer.note_held()
         _limits_watch(keeper, g.stop)   # los topes y el OOM de su unidad, también si alguien los bajó
-        _begin_week(g)
+        # la semana de los servicios de otros slices, al disco en cuanto empieza: un gate que acabe pronto no la empieza otra vez
+        g.take_loose(keeper)
+        g.mode = effective_mode(cfg, g.said)
+        g.keep_loose()
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
         g.bpf_sync()
         g.brake_sync()
@@ -4727,6 +4877,11 @@ def _run_service(cfg: dict | None = None) -> int:
                     g.bpf_sync()
             with sec("gate.bpf_poll"):
                 g.bpf_poll()
+                if g.loose_from is None:
+                    g.take_loose(keeper)       # el TPM, o quien guardaba la llave, ya contestó
+                    if g.loose_from is not None:
+                        keeper.cfg_refresh = True      # y el modo, con lo que ahora sabe
+                g.break_poll()
             if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
                 with sec("gate.brake_poll(thaw)"):
                     g.brake_poll(force=True)
@@ -4782,8 +4937,9 @@ def _run_service(cfg: dict | None = None) -> int:
                     last_files = time.monotonic()
                 try:   # R1: solo las lecturas (la configuración y el estado); los repasos, fuera
                     cfg_now = keeper.config_in_force(g.cfg)   # W4: la avalada, no la del disco (Y3: con tope)
-                    new_mode = effective_mode(cfg_now)
-                    cleared = float((config.read_json(_state_path(), {}) or {}).get("avalanche_cleared") or 0)
+                    g.said = keeper.guard_said()
+                    new_mode = effective_mode(cfg_now, g.said)
+                    asked = float((config.read_json(_state_path(), {}) or {}).get("prevent_asked") or 0)
                 except OSError as e:
                     # T2: sin directorio de configuración o de estado (quitados con su carpeta de encima) o sin poder
                     # leerlos: sigue contestando con lo que tenía, lo dice una vez y lo intenta en el repaso siguiente
@@ -4805,9 +4961,8 @@ def _run_service(cfg: dict | None = None) -> int:
                     writer.finish()
                     g.finished.set()
                     os._exit(RESTART_EXIT)
-                if g.avalanched and cleared > g.avalanched:
-                    g.avalanched = 0.0     # volviste a «prevent» después de la avalancha (arx gate prevent)
-                g.mode = "observe" if g.avalanched else new_mode
+                g.breaks.close(asked)      # `arx gate prevent`: impedir ya, sin esperar a la hora
+                g.mode = new_mode
                 g.rounds.ask("canaries", "zones", *(["files"] if settings(g.cfg)["files"] else []),
                              *(["data"] if ransomware_on(g.cfg) else []))   # (un disco de datos montado después)
                 g.bpf_sync()
@@ -4830,6 +4985,8 @@ def _run_service(cfg: dict | None = None) -> int:
             if reason == "window":      # gate-vuelve (3): se va con la ventana; vuelve cuando se cierre
                 with contextlib.suppress(Exception):
                     _append_events([selfprotect.window_stop_event(keeper)])
+        with clock.part("state"), contextlib.suppress(Exception):
+            g.keep_loose()
         # lab de relevo-r2: lo fijado del backend (rápido, aún registrado) y el conjunto de los secretos, antes de soltar
         # los programas, el freno y lo demás: eso puede pasar del tope de la parada (_watch_stop sale sin ello) y el
         # registro de este gate se quedaba, ya muerto, como único titular del conjunto
@@ -5490,18 +5647,16 @@ def fd_intent(pid: int, what: tuple | None, before: set | None, proc_root: str =
 
 def findings(events: list[dict] | None = None) -> list[dict]:
     """Un hallazgo por costumbre (acción, quién, forma de la ruta), con cuántas veces. Lo denegado es alto; lo que se
-    habría denegado en observación, bajo (aprendizaje); una avalancha, alta."""
+    habría denegado en observación, bajo (aprendizaje); lo que rompe varios servicios a la vez, alto (gatebreak)."""
     from arx.redact import printable
     events = read_events() if events is None else events
     groups: dict[tuple, dict] = {}
+    storms: dict[str, list] = {}
     for e in events:
         action = e.get("action")
-        if action == "avalanche":
-            groups[("avalanche",)] = {
-                "kind": "gate_avalanche", "sev": "high", "fp_key": "gate|avalanche",
-                "detail": tr("the gate went back to observing: {n} denials in a minute (probably legitimate software "
-                             "not learned yet: arx gate log)", n=e.get("count")),
-                "why": tr("so as not to break a legitimate service, the gate does not keep denying in a storm")}
+        if action in ("break_open", "break_join", "break_back", "break_over"):
+            f = gatebreak.finding(e)
+            groups[(f["fp_key"],)] = f
             continue
         if action == "zone_deep":   # zonas: un ejecutable más hondo que el límite de la subida contó como dentro
             groups[("zone_deep", e.get("ino"))] = {
@@ -5673,6 +5828,9 @@ def findings(events: list[dict] | None = None) -> list[dict]:
         if action not in ("denied", "would_deny", "pending", "untreated"):
             continue
         w = e.get("who") or {}
+        if e.get("storm") and action == "denied":
+            storms.setdefault(str(e["storm"]), []).append(e)
+            continue
         svc = service_of(w)
         actor = (unitpath.label(svc) if svc else None) or \
             (tr("container {c}", c=w.get("container")) if w.get("container") else None) or \
@@ -5698,12 +5856,14 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             detail = tr("blocked before it ran, because Arx could not decide about it: {who} tried to run {path}", who=actor,
                         path=printable(path))
             kind, sev = "gate_denied", "high"
+            e = {**e, "why": _why_told([e])}
         elif action == "denied":
             detail = tr("blocked before it ran: {who} tried to run {path}", who=actor, path=printable(path))
             kind, sev = "gate_denied", "high"
         else:
-            detail = tr("the gate would have blocked: {who} running {path} (observe mode)", who=actor,
-                        path=printable(path))
+            detail = tr("{who} ran {path}: the gate watches it for now, instead of stopping it", who=actor, path=printable(path)) \
+                if e.get("watched") else tr("the gate would have blocked: {who} running {path} (observe mode)", who=actor,
+                                            path=printable(path))
             kind, sev = "gate_would_deny", "low"
         groups[key] = {"kind": kind, "sev": sev, "detail": detail, "why": str(e.get("why") or ""),
                        "fp_key": f"gate|{action}|{actor}|{shape(path)}",
@@ -5711,7 +5871,53 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                                   "container": w.get("container"), "count": 1, "shape": shape(path),
                                   **({"uid": w.get("uid"), "user": _account_name(w.get("uid"))}
                                      if w.get("uid") is not None else {})}}
-    return list(groups.values())
+    return list(groups.values()) + [_storm_finding(group, rows) for group, rows in storms.items()]
+
+
+def _why_told(rows: list[dict]) -> str:
+    """De lo que no se supo decidir: qué no se pudo saber, y qué hacer mientras tanto."""
+    whys = sorted({str(e.get("why") or "") for e in rows if (e.get("who") or {}).get("rule") == "unknown"} - {""})
+    return " · ".join([*whys[:3], tr("while that lasts it stays blocked; if it has to run in the meantime: "
+                                     "sudo arx gate observe")]) if whys else ""
+
+
+def _storm_finding(group: str, rows: list[dict]) -> dict:
+    """Lo que uno solo (o varias cuentas de usuario) siguió intentando después de AVALANCHE: un aviso, con quiénes son."""
+    from arx.redact import printable
+    uids = sorted({(e.get("who") or {}).get("uid") for e in rows if (e.get("who") or {}).get("uid") is not None})
+    shapes = sorted({shape(str(e.get("path") or "?")) for e in rows})
+    sample = ", ".join(printable(p) for p in shapes[:3])
+    out = {"kind": "gate_denied", "sev": "high",
+           "why": " · ".join(filter(None, (
+               tr("the gate goes on blocking them: one alone, or several ordinary accounts, never sends it back to observing"),
+               _why_told(rows)))),
+           "target": {"path": str(rows[-1].get("path") or "?"), "pid": rows[-1].get("pid"),
+                      "count": sum(int(e.get("count") or 1) for e in rows), "sample": shapes[:10]}}
+    if group == "accounts" and len(uids) > 1:
+        names = [_account_name(u) for u in uids]
+        return {**out, "fp_key": "gate|storm|accounts|" + ",".join(names[:20]),
+                "detail": tr("blocked before they ran: {n} different programs of {k} accounts ({names}): {sample}…",
+                             n=len(shapes), k=len(names), names=", ".join(names[:20]), sample=sample),
+                "target": {**out["target"], "users": names[:50]}}
+    who, w = "?", rows[-1].get("who") or {}
+    if uids and (group == "accounts" or group.startswith("user:")):
+        who = tr("account {name}", name=_account_name(uids[0]))
+        out["target"].update(uid=uids[0], user=_account_name(uids[0]))
+    elif group.startswith("unit:"):
+        who = group[5:]
+        out["target"]["unit"] = who
+    elif group == "box:new":
+        who = tr("containers created less than an hour ago")
+    elif group.startswith("container:"):
+        who = tr("container {c}", c=group[10:])
+        out["target"]["container"] = w.get("container")
+    else:
+        units = sorted({str((e.get("who") or {}).get("unit") or "") for e in rows} - {""})
+        who = ", ".join(units[:5]) or tr("something that could not be identified")
+    key = f"user:{_account_name(uids[0])}" if group == "accounts" and uids else group
+    return {**out, "fp_key": f"gate|storm|{key}",
+            "detail": tr("blocked before they ran: {n} different programs of {who} in a few minutes: {sample}…",
+                         n=len(shapes), who=who, sample=sample)}
 
 
 def _gave_up_finding(e: dict) -> dict:
@@ -5843,19 +6049,25 @@ def _account_name(uid) -> str:
         return f"uid {uid}"
 
 
+_quiet: dict = {"since": None, "ran": False}     # el gate, visto por el guardián: desde cuándo calla y si llegó a correr
+
+
 def health_findings() -> list[dict]:
-    """Con arx-gate instalado (su unidad sellada) y sin latir: se pierde la retención de aperturas sensibles y, si estaba
-    activo, el bloqueo previo. Alguien que quiere trabajar a gusto lo para primero."""
-    from arx.modules import filewatch
+    """Con arx-gate instalado (su unidad sellada) y sin contestar más de lo que tarda un reinicio: se pierde la retención de
+    aperturas sensibles y, si estaba activo, el bloqueo previo. Donde no puede vigilar aperturas contesta igual, y lo dice."""
+    from arx.modules import filewatch, selfprotect
     sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
-    if UNIT_PATH not in sealed or filewatch.gate_active():
+    if UNIT_PATH not in sealed:
         return []
-    st = config.read_json(_state_path(), {}) or {}
-    if st.get("unavailable") or not st.get("ran"):
-        return []   # este host no lo admite, o aún no arrancó nunca: no se da por caído lo que nunca pudo correr
-    at = st.get("at")
-    if isinstance(at, (int, float)) and time.time() - at < 150:
-        return []   # recién reiniciado (actualización, avalancha apagada): un barrido de margen
+    if filewatch.gate_word() is not None:
+        _quiet.update(since=None, ran=True)
+        return []
+    now = time.monotonic()
+    if _quiet["since"] is None:      # ¿corrió aquí alguna vez? Si no arrancó nunca, no se da por caído
+        _quiet.update(since=now, ran=_quiet["ran"] or selfprotect._chain_says_sealed() or
+                      bool((config.read_json(_state_path(), {}) or {}).get("ran")))
+    if not _quiet["ran"] or now - _quiet["since"] < selfprotect.GATE_SILENT_GRACE_S:
+        return []
     return [{"kind": "sensor_loss", "sev": "high", "fp_key": "sensor_loss|arx-gate",
              "detail": tr("arx-gate is not running: sensitive-file reads are only noticed (not held) and exec prevention "
                           "is off"),
