@@ -12,6 +12,7 @@ os.environ["ARX_LANG"] = "es"
 import json  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
+import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
@@ -295,19 +296,28 @@ class TheLogIsSealedByTheGate(_Signed):
 
     def test_what_a_command_writes_says_who_seals_it(self):
         """El gate solo sella lo del guardián: la línea de una orden lo dice así, y se ata igual."""
-        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        at = logchain._now_iso()
+        logchain.append(self.path, {"kind": "incident", "sev": "low", "at": at})
         self.pid = CLI
         with mock.patch.object(config, "_degrade", [False]):              # una orden, no el servicio
-            self.assertEqual(logchain.record(self.path, {"kind": "account_authorized", "sev": "info"}), {})
+            self.assertEqual(logchain.record(self.path, {"kind": "account_authorized", "sev": "info",
+                                                          "at": at}), {})
         raw = self.path.read_bytes()
         self.assertIn(b"written by a command of Arx", raw)
         self.assertNotIn(b"Unavailable", raw)
         self.assertEqual(logchain.verify(self.path)["waiting"], 1)
+        lab = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lab", "systemd",
+                                            "sealed.py"), "0", str(self.path)]
+        seen = lambda: subprocess.run(lab, capture_output=True, text=True).stdout.split("\n")[0].strip()  # noqa: E731
+        self.assertEqual(seen(), "2 líneas nuevas, 0 atadas por el guardián, 1 sin sellar")
         self.pid = GUARD
         with mock.patch.object(config, "_degrade", [True]):
             logchain.tick(path=self.path)
         rep = logchain.verify(self.path)
         self.assertEqual((rep["ok"], rep["waiting"]), (True, 0))
+        self.assertEqual(seen(), "3 líneas nuevas, 1 atadas por el guardián, 0 sin sellar")
+        self.path.write_bytes(self.path.read_bytes().replace(b"account_authorized", b"account_authorizeX"))
+        self.assertEqual(seen(), "3 líneas nuevas, 0 atadas por el guardián, 1 sin sellar")   # cambiada después
 
     def test_only_the_guardian_or_the_stop_of_its_unit_move_the_keys(self):
         logchain.append(self.path, {"kind": "incident", "sev": "low"})

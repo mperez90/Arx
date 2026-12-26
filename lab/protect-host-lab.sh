@@ -123,25 +123,12 @@ P
 }
 check "arx doctor: gate_secrets bien" doctor_ok gate_secrets
 check "arx doctor: self bien" doctor_ok self
-sealed() { python3 - "$T0" <<'P'
-import datetime, json, sys
-t0, new, bad = float(sys.argv[1]), 0, []
-for line in open("/var/lib/arx/incidents.jsonl", encoding="utf-8", errors="replace"):
-    e = json.loads(line)
-    at = datetime.datetime.fromisoformat(str(e["at"]).replace("Z", "+00:00"))
-    if (at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)).timestamp() < t0:
-        continue
-    new += 1
-    if "seq" not in (e.get("logchain") or {}):
-        bad.append(line[:300])
-print(f"      {new} líneas nuevas, {len(bad)} sin sellar", *bad[:5], sep="\n      ")
-sys.exit(0 if new and not bad else 1)
-P
-}
 check "el guardián aprende de al menos un servicio de los que corren" wait_for 180 python3 lab/systemd/learning.py services
 # testigo: lo que aprende sale de ese mismo árbol, y arx doctor contestó con sus comprobaciones
 check "ni arx doctor ni el registro dicen que no se puede leer el árbol de cgroups" python3 lab/systemd/learning.py tree
-check "las líneas nuevas del registro quedan selladas" sealed
+sealed() { python3 lab/systemd/sealed.py "$T0" >"$WORK/sealed" 2>&1; }   # la de una orden la ata el guardián cada minuto
+check "las líneas nuevas del registro quedan selladas" wait_for 150 sealed
+cat "$WORK/sealed"
 arx log verify > "$WORK/verify" 2>&1; RC=$?
 if [ "$RC" = 0 ]; then pass "arx log verify"; else fail "arx log verify (código $RC)"; tail -n 8 "$WORK/verify"; fi
 
