@@ -10,6 +10,8 @@ como lo cortan quienes lo escriben: solo en «\\n» (y sin el «\\r» de un «\\
 from __future__ import annotations
 
 import os
+import struct
+import sys
 
 
 def textlines(text, keepends: bool = False) -> list:
@@ -52,6 +54,52 @@ def mnt_id(path) -> int | None:
         return next((int(line.split()[1]) for line in data.split(b"\n") if line.startswith(b"mnt_id:")), None)
     except (OSError, ValueError, IndexError):
         return None
+
+
+# statx (núcleo 4.11) da en la misma llamada el montaje del descriptor (stx_mnt_id, núcleo 5.8): el mismo número que
+# fdinfo y que mountinfo, sin abrir nada. STATX_MNT_ID_UNIQUE es otra numeración: no se pide.
+AT_NO_AUTOMOUNT, AT_EMPTY_PATH, AT_STATX_DONT_SYNC = 0x800, 0x1000, 0x4000
+STATX_MNT_ID, STX_MNT_ID_AT = 0x1000, 0x90
+SYS_STATX = {"x86_64": 332, "aarch64": 291, "riscv64": 291}      # para una libc que no traiga statx
+_statx: list = []        # [función] la primera vez; [None] si este núcleo no da el montaje por statx
+
+
+def _statx_call():
+    """`f(fd, buf) -> 0` si statx contestó; None si aquí no hay statx."""
+    if not sys.platform.startswith("linux"):
+        return None
+    import ctypes
+    lib = ctypes.CDLL(None, use_errno=True)
+    flags = AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_STATX_DONT_SYNC
+    fn = getattr(lib, "statx", None)
+    if fn is not None:
+        fn.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p)
+        return lambda fd, buf: fn(fd, b"", flags, 0, buf)
+    nr = SYS_STATX.get(os.uname().machine)
+    if nr is None:
+        return None
+    sc = lib.syscall
+    return lambda fd, buf: sc(ctypes.c_long(nr), ctypes.c_int(fd), ctypes.c_char_p(b""), ctypes.c_int(flags),
+                              ctypes.c_uint(0), buf)
+
+
+def fd_mnt_id(fd: int, fdinfo: str | None = None) -> int | None:
+    """El número del montaje de un descriptor (también O_PATH), preguntado cada vez: con statx, una sola llamada, y si el
+    núcleo no lo da ahí o no contesta, por su fdinfo. No se pide ningún dato del fichero (máscara 0) ni se consulta a
+    quien sirve ese sistema de ficheros: el montaje lo pone el núcleo."""
+    try:
+        if not _statx:
+            _statx.append(_statx_call())
+        if _statx[0] is not None:
+            import ctypes
+            buf = ctypes.create_string_buffer(256)
+            if _statx[0](fd, buf) == 0:
+                if struct.unpack_from("<I", buf, 0)[0] & STATX_MNT_ID:
+                    return struct.unpack_from("<Q", buf, STX_MNT_ID_AT)[0]
+                _statx[0] = None          # contestó sin él: un núcleo anterior al 5.8
+    except (OSError, AttributeError, ImportError, TypeError, ValueError):
+        pass
+    return mnt_id(fdinfo or f"/proc/self/fdinfo/{fd}")
 
 
 def kernel_set(path, value) -> None:

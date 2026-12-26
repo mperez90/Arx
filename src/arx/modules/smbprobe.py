@@ -357,6 +357,7 @@ def mapped_libs(pid: int) -> list[tuple[str, str, int]]:
     que es la que de verdad usa ese proceso."""
     out: list[tuple[str, str, int]] = []
     seen: set[int] = set()
+    zones: set[tuple] = set()      # otra zona de un fichero ya mirado (mismo dispositivo, inodo y ruta en el mapa)
     try:
         with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
             lines = f.read().split("\n")
@@ -367,6 +368,9 @@ def mapped_libs(pid: int) -> list[tuple[str, str, int]]:
         if len(p) < 6 or not p[5].startswith("/"):
             continue
         path = p[5]
+        if (p[3], p[4], path) in zones:
+            continue
+        zone = p[3], p[4], path
         deleted = path.endswith(" (deleted)")
         path = path.removesuffix(" (deleted)")
         if ".so" not in os.path.basename(path) or "samba" not in path:
@@ -376,6 +380,7 @@ def mapped_libs(pid: int) -> list[tuple[str, str, int]]:
             st = fusefence.proc_stat(where)
         except OSError:
             continue
+        zones.add(zone)
         if st.st_ino in seen:
             continue
         seen.add(st.st_ino)
@@ -1800,11 +1805,13 @@ def _trust_key(pid: int, zones: list[list[bytes]]) -> tuple | None:
     """De qué depende que ese proceso sea de fiar, o None si algo no se puede asegurar (entonces no se guarda nada)."""
     from arx.modules import pkgdb
     try:
-        files = {}
+        files, disk = {}, {}
         for z in zones:
             name = z[5] if len(z) > 5 else b""
             if name.startswith(b"/"):
-                st = None if name.endswith(b" (deleted)") else fusefence.safe_stat(os.fsdecode(name))
+                if name not in disk:      # una pregunta por fichero, no por zona
+                    disk[name] = None if name.endswith(b" (deleted)") else fusefence.safe_stat(os.fsdecode(name))
+                st = disk[name]
                 # en esa ruta puede haber otro fichero (se cambió, o el proceso ve otra raíz): vale el que tiene en su mapa
                 there = st is not None and st.st_ino == int(z[4])
                 files[name, b"" if there else z[0]] = statsig.sig(

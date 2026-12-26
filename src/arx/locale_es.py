@@ -6053,8 +6053,10 @@ ES = {
         'id del incidente de ransomware',
     'No data roots on this server.':
         'No hay raíces de datos en este servidor.',
-    '  {root}  {kind} · {n} version(s) · last {last} UTC{err}':
-        '  {root}  {kind} · {n} versión(es) · la última {last} UTC{err}',
+    '  {root}  {kind} · {n} version(s) · last {last} UTC{same}{err}':
+        '  {root}  {kind} · {n} versión(es) · la última {last} UTC{same}{err}',
+    ' · no changes since then (checked {at} UTC)':
+        ' · sin cambios desde entonces (comprobado {at} UTC)',
     ' · ⚠ {e}':
         ' · ⚠ {e}',
     '✓ Self-protection off. Arx can be stopped like any service; it still reports who stops it.':

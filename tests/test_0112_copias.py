@@ -85,7 +85,7 @@ class TheIndexOnDisk(_Base):
         self.addCleanup(idx.close)
         self.assertEqual(idx.get("a/f0")["size"], 1)
         self.assertIsNone(idx.get("a/no-esta"))
-        self.assertEqual(idx.db.execute("SELECT type FROM sqlite_master").fetchall(), [("table",)],
+        self.assertEqual(idx.db.execute("SELECT type FROM sqlite_master").fetchall(), [("table",)] * 3,
                          "cada ruta una vez (WITHOUT ROWID: sin índice aparte)")
         idx.db.execute("PRAGMA query_only = 0")
         with self.assertRaises(sqlite3.OperationalError):    # abierto solo para leer (arx recover no lo cambia)
@@ -342,6 +342,7 @@ class TheBudget(_Base):
             return iter(())
         self.files(1)
         recovery.copy_version(self.b, "arx-20261224T000000", {})
+        os.unlink(recovery._store_note(self.base()))      # sin lo que se apuntó al hacerla
         with mock.patch.object(recovery.fswalk, "spooled", cut):
             self.assertIsNone(recovery._store_bytes(pathlib.Path(self.base())))
             name, why = recovery.copy_version(self.b, "arx-20261224T010000", {})
