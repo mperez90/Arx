@@ -503,6 +503,8 @@ class IntegrityAttributionTests(unittest.TestCase):
         path, sealed, now = self._states("0 1 * * * root /bin/a\n", "* * * * * root /tmp/x\n")
         dpkg = {"at": 1731600000.0, "exe": "/usr/bin/dpkg", "pid": "77", "uid": "0"}
         sed = {"at": 1731600001.0, "exe": "/usr/bin/sed", "pid": "78", "uid": "0"}
+        found, _ = self.i.drift(sealed, now, writers=lambda p, s: [{**dpkg, "via": "fanotify"}], package_wrote=lambda p: True)
+        self.assertEqual(len(found), 1)          # quién fue lo dice cualquiera de los dos; que es de un paquete, solo auditd
         found, _ = self.i.drift(sealed, now, writers=lambda p, s: [dpkg], package_wrote=lambda p: False)
         self.assertEqual(len(found), 1)  # un .deb local, o dpkg alterado
         found, _ = self.i.drift(sealed, now, writers=lambda p, s: [dpkg, sed], package_wrote=lambda p: True)

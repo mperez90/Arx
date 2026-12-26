@@ -42,13 +42,17 @@ WHERE_THE_GATE_STARTS = {"modules/gate.py", "modules/gaterelay.py"}
 BY_THE_CALLER = {("modules/ownmark.py", "start"), ("modules/ownmark.py", "Grants"), ("modules/smbprobe.py", "_attach"),
                  ("modules/bpflsm.py", "set_shape_why"),         # pinroot: selfprotect._set_shape_why, dentro
                  ("modules/smbprobe.py", "_hook_ptrace"), ("modules/smbprobe.py", "_hook_task_free"),
-                 ("modules/bpflsm.py", "Cg2Watch"), ("modules/bpfring.py", "Ring"), ("modules/bpfring.py", "urgent")}
-THROUGH = {("modules/ownmark.py", "start"), ("modules/bpfring.py", "urgent")}     # no crean ellas: lo que llaman
+                 ("modules/bpflsm.py", "Cg2Watch"), ("modules/bpfring.py", "Ring"), ("modules/bpfring.py", "urgent"),
+                 *(("modules/origin.py", n) for n in ("_raw", "_iter_link", "_load_exec", "_load_fork", "_load_files",
+                                                      "_load_closed", "_fentry_resets", "_kprobe_resets", "_load_listen",
+                                                      "_listen_ring"))}
+THROUGH = {("modules/ownmark.py", "start"), ("modules/bpfring.py", "urgent"),     # no crean ellas: lo que llaman
+           ("modules/origin.py", "_load_listen"), ("modules/origin.py", "_listen_ring")}
 # las órdenes de bpf(2) que no crean nada; cualquier otra cuenta como creación
 LOOKING = {"BPF_MAP_LOOKUP_ELEM", "BPF_MAP_UPDATE_ELEM", "BPF_MAP_DELETE_ELEM", "BPF_MAP_GET_NEXT_KEY", "BPF_MAP_FREEZE",
            "BPF_OBJ_PIN", "BPF_OBJ_GET", "BPF_OBJ_GET_INFO_BY_FD", "BPF_PROG_GET_NEXT_ID", "BPF_PROG_GET_FD_BY_ID",
            "BPF_MAP_GET_FD_BY_ID", "BPF_LINK_GET_FD_BY_ID", "BPF_PROG_QUERY", "BPF_TASK_FD_QUERY",
-           "BPF_LINK_GET_NEXT_ID", "BPF_MAP_LOOKUP_AND_DELETE_ELEM", "BPF_PROG_DETACH", "BPF_LINK_DETACH"}
+           "BPF_LINK_GET_NEXT_ID", "BPF_ITER_CREATE", "BPF_MAP_LOOKUP_AND_DELETE_ELEM", "BPF_PROG_DETACH", "BPF_LINK_DETACH"}
 SYSCALLS = {"_sys", "_bpf", "_elem"}
 # quien conoce el número de bpf(2): por aquí pasa toda petición al núcleo
 NUMBER = {("modules/bpflsm.py", ""), ("modules/bpflsm.py", "_sys"), ("modules/bpflsm.py", "next_id"),

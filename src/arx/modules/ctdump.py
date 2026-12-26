@@ -28,7 +28,7 @@ CTA_TUPLE_IP, CTA_TUPLE_PROTO = 1, 2
 CTA_IP_V4_SRC, CTA_IP_V4_DST, CTA_IP_V6_SRC, CTA_IP_V6_DST = 1, 2, 3, 4
 CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_PROTO_DST_PORT = 1, 2, 3
 CTA_PROTOINFO_TCP, CTA_PROTOINFO_TCP_STATE = 1, 1
-IPS_ASSURED = 1 << 2
+IPS_SEEN_REPLY, IPS_ASSURED = 1 << 1, 1 << 2
 TCP_STATES = ("NONE", "SYN_SENT", "SYN_RECV", "ESTABLISHED", "FIN_WAIT", "CLOSE_WAIT", "LAST_ACK", "TIME_WAIT",
               "CLOSE", "SYN_SENT2")
 PROTOS = {6: "tcp", 17: "udp", 1: "icmp", 58: "icmpv6", 132: "sctp"}
@@ -71,7 +71,8 @@ def parse_proc_line(line: str) -> dict | None:
         return {"proto": proto, "state": state, "src": _ip(orig["src"]), "dst": _ip(orig["dst"]),
                 "sport": int(orig.get("sport") or 0), "dport": int(orig.get("dport") or 0),
                 "rsrc": _ip(reply.get("src")), "rdst": _ip(reply.get("dst")), "rsport": int(reply.get("sport") or 0),
-                "rdport": int(reply.get("dport") or 0), "assured": "[ASSURED]" in rest, "mark": mark}
+                "rdport": int(reply.get("dport") or 0), "assured": "[ASSURED]" in rest,
+                "replied": "[UNREPLIED]" not in rest, "mark": mark}
     except ValueError:
         return None
 
@@ -142,7 +143,7 @@ def parse_netlink(data: bytes, wanted=None) -> tuple[list[dict], bool]:
             continue
         if wanted is not None and not wanted(body):
             continue
-        flow: dict = {"assured": False, "mark": 0, "state": None}
+        flow: dict = {"assured": False, "replied": False, "mark": 0, "state": None}
         for t, v in _attrs(body, 4):
             if t == CTA_TUPLE_ORIG:
                 flow.update(_tuple(v))
@@ -150,7 +151,8 @@ def parse_netlink(data: bytes, wanted=None) -> tuple[list[dict], bool]:
                 r = _tuple(v)
                 flow.update(rsrc=r.get("src"), rdst=r.get("dst"), rsport=r.get("sport", 0), rdport=r.get("dport", 0))
             elif t == CTA_STATUS and len(v) >= 4:
-                flow["assured"] = bool(struct.unpack("!I", v[:4])[0] & IPS_ASSURED)
+                status = struct.unpack("!I", v[:4])[0]
+                flow["assured"], flow["replied"] = bool(status & IPS_ASSURED), bool(status & IPS_SEEN_REPLY)
             elif t == CTA_MARK and len(v) >= 4:
                 flow["mark"] = struct.unpack("!I", v[:4])[0]
             elif t == CTA_PROTOINFO:

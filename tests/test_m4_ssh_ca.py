@@ -558,8 +558,9 @@ class JournalOnlyTrustsSshdItself(unittest.TestCase):
 
     def setUp(self):
         self.d = _isolate(self)
-        from arx.modules import sensors
+        from arx.modules import authlogs, sensors
         self.s = sensors
+        self.others = (*sensors.SMBD_EXES, *authlogs.WRITER)
         self.calls = []
         out = types.SimpleNamespace(returncode=0, stdout="-- cursor: s=1\n", stderr="")
 
@@ -584,13 +585,13 @@ class JournalOnlyTrustsSshdItself(unittest.TestCase):
         self.s._journal_sshd_lines()                  # la segunda: lee
         for argv in self.calls:
             self.assertIn("_COMM=sshd", argv)
-            # el emisor de sshd se fija por entrada, no en la consulta (campo rc3: Samba va en su propio grupo, por _EXE)
-            self.assertTrue(all(not a.startswith("_EXE=") or a[5:] in self.s.SMBD_EXES for a in argv))
+            # el emisor de sshd se fija por entrada, no en la consulta (campo rc3: Samba va en su propio grupo, por _EXE; igual los servicios de authlogs)
+            self.assertTrue(all(not a.startswith("_EXE=") or a[5:] in self.others for a in argv))
 
     def test_without_a_filter_it_is_what_it_was(self):
         with mock.patch.object(self.s, "sshd_exes_filter", lambda: None):
             self.s._journal_sshd_lines()
-        self.assertTrue(all(not a.startswith("_EXE=") or a[5:] in self.s.SMBD_EXES for argv in self.calls for a in argv))
+        self.assertTrue(all(not a.startswith("_EXE=") or a[5:] in self.others for argv in self.calls for a in argv))
         self.assertTrue(any("_COMM=sshd" in argv for argv in self.calls))
 
     def test_the_history_that_teaches_the_baseline_is_filtered_the_same_way(self):

@@ -1352,6 +1352,8 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
             left = rootpast.leave_out(baseline)
         except Exception as _err:  # noqa: BLE001 - lo repite el guardián al arrancar
             vitals.swallowed("rootpast.leave_out", _err)
+        if baseline["meta"].get("sealed") and not in_maturation(baseline):
+            baseline["meta"]["logins_known"] = True   # ya pasó su semana: authsvc.logins_unknown
         baseline["meta"]["sealed"] = True
         baseline["meta"]["sealed_at"] = _now()  # M3: inicio del periodo de maduración tras sellar
         baseline["meta"]["late_watches"] = True  # sellada con todas las vigilancias: nada se adopta solo

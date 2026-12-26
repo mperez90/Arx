@@ -36,8 +36,8 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
 from arx import cgroupfs, config  # noqa: E402
-from arx.modules import (bindtrace, bpflsm, dnsasked, kbrake, kguard, kshield, modguard, ownmark, piprun,  # noqa: E402
-                         procguard, readerlog, smbprobe, sysctlguard, unitchain, webopen)
+from arx.modules import (bindtrace, bpflsm, dnsasked, kbrake, kguard, kshield, modguard, origin, ownmark,  # noqa: E402
+                         piprun, procguard, readerlog, smbprobe, sysctlguard, unitchain, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
 CGROUP2 = next((p for p in ("/sys/fs/cgroup/unified", "/sys/fs/cgroup") if os.path.isdir(p)), None)     # híbrido o solo él
@@ -67,6 +67,10 @@ COVERED = {
     ("modules/sysctlguard.py", "SysctlGuard"): "test_sysctl_guard",
     ("modules/webopen.py", "start"): "test_web_open",
     ("modules/piprun.py", "start"): "test_pip_run",
+    ("modules/origin.py", "_raw"): "test_origin",
+    ("modules/origin.py", "_load_files"): "test_origin",
+    ("modules/origin.py", "_fentry_resets"): "test_closed_ports",
+    ("modules/origin.py", "_kprobe_resets"): "test_closed_ports",
     ("modules/smbprobe.py", "_attach"): "test_smb_probe",
     ("modules/smbprobe.py", "_hook_ptrace"): "test_smb_probe",
     ("modules/smbprobe.py", "_hook_task_free"): "test_smb_probe",
@@ -175,6 +179,8 @@ class Watch:
             # (_raw_load pide por prog_load)
             for mod, name, how in ((bpflsm, "_sys", self.counting), (bpflsm, "prog_load", self.loading), (bpflsm, "attach", self.attaching),
                                    (kshield, "_raw_attach", self.attaching), (ownmark, "_link", self.attaching),
+                                   (origin, "_iter_link", self.attaching),
+                                   (origin, "_kprobe", lambda real: self.attaching(real, at=1)),
                                    (sysctlguard, "attach", lambda real: self.attaching(real, at=1))):
                 st.enter_context(mock.patch.object(mod, name, how(getattr(mod, name))))
             yield self
@@ -714,6 +720,32 @@ class EveryProgram(unittest.TestCase):
     def test_bind_trace(self):
         with self.every("arx_bind"):
             self.closing(bindtrace.BindTrace())
+
+    def test_origin(self):
+        self.addCleanup(origin.stop)
+        with self.every("arx_exec", "arx_fork", "arx_listen", "arx_files"):
+            origin.start()
+            self.assertEqual(origin.status(), dict.fromkeys(("exec", "fork", "listen", "files"), "on"))
+
+    def test_closed_ports(self):
+        """Con lo que este núcleo tenga: el tracepoint que lo dice todo (6.10), o las dos funciones que mandan el RST; y con
+        un kprobe en ellas, que es lo que queda donde no hay fentry."""
+        self.addCleanup(origin.stop)
+        whole = origin._tp_args(origin._btf(), "tcp_send_reset") >= 3
+        with self.every(*["arx_closed"] * (1 if whole else 2)):
+            self.assertTrue(origin.start(("closed",)), origin.status())
+            self.assertEqual(origin.status()["closed"], "tracepoint" if whole else "fentry")
+        for reserve, off in (("fentry", ()), ("kprobe", ("_fentry_resets",))):
+            if reserve == "fentry" and platform.machine() == "aarch64" and running() < (6, 0):
+                continue
+            origin.stop()
+            with contextlib.ExitStack() as st:
+                st.enter_context(mock.patch.object(origin, "_tp_args", lambda *a: 0))
+                for name in off:
+                    st.enter_context(mock.patch.object(origin, name, side_effect=OSError("no")))
+                with self.every(*["arx_closed"] * 2):
+                    self.assertTrue(origin.start(("closed",)), origin.status())
+                    self.assertEqual(origin.status()["closed"], reserve)
 
     def test_dns_asked(self):
         box = "docker-" + os.urandom(32).hex() + ".scope"

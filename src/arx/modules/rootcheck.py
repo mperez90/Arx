@@ -436,19 +436,21 @@ def kallsyms(names, proc_root: str = PROC) -> dict[str, int]:
     # lo que ya se preguntó se vuelve a buscar con lo nuevo: dos llamantes con nombres distintos (o un símbolo que este
     # kernel no tiene) no releen 10 MB en cada barrido
     want = set(names) | (cache.get("asked", set()) if cache and cache.get("boot") == boot else set())
-    syms = {}
+    syms, told = {}, False
     try:
         with open(f"{proc_root}/kallsyms", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
+                told = told or bool(parts and parts[0].strip("0"))
                 if len(parts) >= 3 and parts[2] in want and parts[2] not in syms:
                     syms[parts[2]] = int(parts[0], 16)
     except OSError:
         syms = {}
     if syms and all(v == 0 for v in syms.values()):
         syms = {}   # kptr_restrict: sin direcciones no se puede casar nada
-    # una vez por arranque, también si no se pudo (no releer 10 MB en cada barrido)
-    _state["kallsyms"] = {"boot": boot, "syms": syms, "failed": not syms, "asked": want}
+    # una vez por arranque, también si no se pudo (no releer 10 MB en cada barrido). Que este kernel no tenga ninguno de
+    # los pedidos no es no poder: quien pregunte por otros los busca
+    _state["kallsyms"] = {"boot": boot, "syms": syms, "failed": not told, "asked": want}
     return syms
 
 
@@ -727,8 +729,11 @@ def _binder(proto: str, port: int) -> dict | None:
         r = selfprotect.ask_gate({"op": "bind_owner", "proto": proto, "port": int(port), "any_age": True},
                                  timeout=1.0) or {}
     except Exception:  # noqa: BLE001
-        return None
+        r = {}
     owner = r.get("owner") if r.get("ok") else None
+    if owner is None and proto == "tcp":     # sin gate, o sin LSM bpf: quién lo puso a la escucha (origin)
+        from arx.modules import bindtrace, portwatch
+        owner = portwatch._opened(bindtrace.LISTENS.on_port(port))
     if not isinstance(owner, dict) or owner.get("arx"):
         return None
     return {k: owner.get(k) for k in ("pid", "comm", "uid", "ago_s", "exe", "unit", "user", "alive") if k in owner}

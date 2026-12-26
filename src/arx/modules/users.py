@@ -3231,6 +3231,10 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
                if not any(f in d for f in seen)]   # lo que ya dice otra señal (sus llaves) no se repite
     for detail in related[:2]:
         out.append(_sig("related", tr("related to a finding of the report: {detail}", detail=detail[:160])))
+    from arx.modules import riskbook
+    if (story := riskbook.story_of(name, a.get("level"), now)) is not None:   # 0.1.3 (B48)
+        out.append(_sig("slow_story", tr("separate steps of the last 90 days that together tell one story: {list}",
+                                         list=riskbook.told(story)), classes=story["classes"]))
     return out
 
 
@@ -3454,7 +3458,8 @@ NEW_SEV = {4: "crit", 3: "high", 2: "med", 1: "info", 0: "info"}   # §9-5: lo d
 # lo que también decide qué corre root (y no está en el índice): las carpetas que habilitan servicios y el cron de root
 WATCH_EXTRA = ("/etc/systemd/system", "/var/spool/cron/crontabs", "/var/spool/cron")
 _ACCT0 = {"sig": None, "watch": None, "paths": (), "full_at": None, "cost_s": None, "suid": None, "suid_scan": None,
-          "sudo_out": None, "why": None, "scan_seen": None, "logins": None, "back": {}, "hist_at": None, "settling": False, "runs": frozenset()}
+          "sudo_out": None, "why": None, "scan_seen": None, "logins": None, "back": {}, "hist_at": None,
+          "risk": (), "settling": False, "runs": frozenset()}
 _acct: dict = dict(_ACCT0)
 _asked_setuid: set[str] = set()
 
@@ -3612,6 +3617,9 @@ def _recalc_why(now: float, sig) -> str | None:
     calm = _acct["why"] != "paths" or now - _acct["full_at"] >= WATCH_GAP_S
     if calm and _watch_sig(_acct["paths"]) != _acct["watch"]:
         return "paths"   # lo que cambia sin parar (una carpeta con subidas) recalcula como mucho cada WATCH_GAP_S
+    from arx.modules import riskbook
+    if (_acct["why"] != "risk" or now - _acct["full_at"] >= WATCH_GAP_S) and riskbook.mark(now) != _acct["risk"]:
+        return "risk"    # 0.1.3 (B48): the 90-day book has another story to tell of some account
     return None
 
 
@@ -3635,9 +3643,11 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
     if why is None:
         return []
     t0 = time.monotonic()
+    from arx.modules import riskbook
+    risk = riskbook.mark(now)
     if ctx_factory is None:
         extra: dict = {} if base is None else {"base": base}
-        if why in ("paths", "setuid", "settling", "login") and _acct["sudo_out"] is not None:
+        if why in ("paths", "setuid", "settling", "login", "risk") and _acct["sudo_out"] is not None:
             extra["sudo_out"] = dict(_acct["sudo_out"])   # sudoers y grupos no cambiaron: sudo -l diría lo mismo
         ctx = context(now=now, logins={}, suid=_suid_now(why), **extra)
     else:
@@ -3672,7 +3682,7 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
     from arx.modules import recon
     # 0.1.3 (F5): what suspicious_findings looks at, from this same recalculation (no second inventory)
     _acct["last_accounts"] = [{k: a[k] for k in ("name", "uid", "level", "signals")} for a in accounts]
-    _acct.update(sig=sig, paths=keys, watch=watch, full_at=now, cost_s=cost, why=why,
+    _acct.update(sig=sig, paths=keys, watch=watch, full_at=now, cost_s=cost, why=why, risk=risk,
                  sudo_out=ctx.get("sudo_out") if ctx_factory is None else None,
                  scan_seen=recon._suid_cache[0] if recon._suid_cache else None,
                  settling=any(w == "transaction" for _p, _o, w in ctx.get("unchecked_setuid") or []))
@@ -3684,7 +3694,7 @@ PASSING = frozenset({"dormant", "new_origin"})   # what happened lately: they sh
 
 
 # these are always about something in particular: without its evidence, what they say
-ABOUT = frozenset({"new_origin", "key_after_seal", "group_new", "dormant", "related"})
+ABOUT = frozenset({"new_origin", "key_after_seal", "group_new", "dormant", "related", "slow_story"})
 # how Arx found the account, not something that happened in it since: on their own, worth a look and not an alarm (most
 # servers have an administrator who logs in with a password, or who added a key that week, the day Arx is installed)
 STANDING = frozenset({"password_no_2fa", "sudo_unknown", "keys_before"})
@@ -3779,11 +3789,18 @@ def accept_signals(name: str, codes: list[str], by: str) -> tuple[bool, str]:
             return False, tr("There is no account {name} on this server. See them all with:  /users", name=name)
         e["signals_ok"] = sorted(set(e.get("signals_ok") or []) | set(codes))
         config.write_json(_known_path(), k)
+    if any(c.startswith("slow_story~") for c in codes):   # 0.1.3 (B48): those steps are its work; the next ones count
+        from arx.modules import riskbook
+        riskbook.forget_subject(f"user:{name}", by)
+    more = []
+    if any(c.startswith("unusual_visit~") for c in codes):   # 0.1.3 (B49)
+        from arx.modules import accthabits
+        more = accthabits.accept(name, codes, by)
     what = ", ".join(dict.fromkeys(c.partition("~")[0] for c in codes))
     response.record({"kind": "account_signals_accepted", "sev": "med", "account": name, "signals": codes, "by": by,
                      "detail": tr("{by} said the signals {list} of {name} are legitimate", by=by, list=what, name=name)})
-    return True, tr("✓ The signals {list} of {name} are taken as legitimate: these are not said again, and any other "
-                    "is (Arx keeps watching the account).", list=what, name=name)
+    return True, " ".join([tr("✓ The signals {list} of {name} are taken as legitimate: these are not said again, and any "
+                              "other is (Arx keeps watching the account).", list=what, name=name), *more])
 
 
 def _new_account_finding(a: dict, win: dict, first_seen: str = "") -> dict:

@@ -28,7 +28,7 @@ se conecta, también con saltos de línea en el prefijo `%u@%d` (revisión de se
     (/proc/net/tcp, TIME_WAIT incluido); si no, se avisa sin actuar;
   · con `jsonlog` (PostgreSQL 15+) no hace falta nada de esto: cada línea trae su `remote_host` y los campos van
     escapados.
-MySQL no escribe la IP en la línea del fallo con su configuración por defecto: fuera.
+El correo, MySQL y MariaDB, Redis, la VPN y los formularios de la web van en `authlogs` y `authwatch` (0.1.3).
 
 Y los accesos con ÉXITO (W7, segunda parte): quién entra en cada servicio y desde dónde. El origen (la red /24 en IPv4,
 /48 en IPv6) de cada cuenta y servicio se aprende mientras la base madura; después, uno nuevo es un aviso medio
@@ -554,6 +554,28 @@ def _smb_peers() -> set[tuple[str, int]]:
     return peers
 
 
+_pg_mem: dict = {"at": -1e9, "peers": None}
+PG_AGAIN_S = 1.0
+
+
+def _pg_peers(want: tuple[str, int]) -> bool:
+    """¿Vio conntrack completa esa conexión con PostgreSQL? Quien cierra primero es el cliente, y entonces al servidor no
+    le queda ningún socket. Si no está en lo leído, se lee otra vez (una por segundo como mucho)."""
+    from arx.modules import authwatch, ctdump
+    now = time.monotonic()
+    age = now - _pg_mem["at"]
+    if _pg_mem["peers"] is None or age >= CT_CACHE_S or (want not in _pg_mem["peers"] and age >= PG_AGAIN_S):
+        try:
+            ports = authwatch.ports().get("pg") or {5432}
+            flows = ctdump.flows(ports=tuple(ports))
+        except Exception:  # noqa: BLE001 - sin conntrack, nada confirmado
+            ports, flows = set(), []
+        _pg_mem.update(at=now, peers={(str(f.get("src") or "").removeprefix("::ffff:"), int(f.get("sport") or 0))
+                                      for f in flows if f.get("proto") == "tcp" and f.get("dport") in ports
+                                      and f.get("assured")})
+    return want in _pg_mem["peers"]
+
+
 def _peer_seen(service: str, ip: str, port) -> bool:
     """¿Confirma el núcleo que esa IP, con ese puerto, habló de verdad con este servidor?"""
     if service == "smb":
@@ -562,7 +584,9 @@ def _peer_seen(service: str, ip: str, port) -> bool:
                 return True
         except ValueError:
             return False
-    return tcp_peer_seen(ip, port)
+    if tcp_peer_seen(ip, port):
+        return True
+    return service == "pg" and str(port or "").isdigit() and _pg_peers((ip.removeprefix("::ffff:"), int(port)))
 
 
 def tcp_peer_seen(ip: str, port: str | None) -> bool:
@@ -745,11 +769,12 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
             got = sensors.take_smb_lines()
             lines += [("journal", line) for line in got]
         if service == "http":   # B1: la capa 7 del freno de inundaciones cuenta las mismas líneas, sin releerlas
-            from arx.modules import flood
+            from arx.modules import authlogs, flood
             from arx.modules import webrce   # 0.1.2 · cobertura-red (06-H10): webshells en uso, 404, ataques
             for _path, line in lines:
                 flood.http_line(line, now)
                 webrce.http_line(line, now, log=_path)
+                authlogs.form_line(line, now, _path)   # 0.1.3 · B51: los formularios de acceso
         for log_path, line in lines:
             port = None
             if service == "pg":
@@ -898,6 +923,12 @@ def fired_ips(service: str, now: float | None = None) -> set[str]:
             and v.get("fired") and now - float(v.get("start", v.get("t", 0)) or 0) <= WINDOW_S}
 
 
+def logins_unknown() -> bool:
+    """¿Está Arx aún aprendiendo quién entra en este servidor? Una sola vez: volver a sellar no lo olvida."""
+    from arx.modules import baseline
+    return _base_state()[0] and not ((baseline.load() or {}).get("meta") or {}).get("logins_known")
+
+
 def _base_state() -> tuple[bool, set]:
     from arx.modules import baseline
     base = baseline.load() or {}
@@ -923,7 +954,8 @@ def _success(service: str, ip: str, user: str, origins: dict, win: dict, now: fl
         return {"sev": "crit", "kind": "credential_guessed",
                 "detail": tr("{user} logged into {service} from {ip} right after {n} failed attempts from there",
                              user=user, service=service.upper(), ip=ip, n=failed),
-                "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
+                "why": tr("a password that was guessed: whoever tried it is now inside with that account. "
+                          "Change that password and close its sessions"),
                 "target": {"ip": ip, "user": user, "service": service, "origin": net, "fails": failed},
                 "fp_key": f"credential_guessed|{service}|{user}|{ip}"}, changed
     if net in seen or item in known:

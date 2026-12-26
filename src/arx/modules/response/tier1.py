@@ -8,7 +8,7 @@ from types import MappingProxyType
 
 from arx import kinds, runcmd
 from arx.i18n import tr
-from arx.modules import procsig, selfnet
+from arx.modules import flowwatch, procsig, selfnet
 from arx.redact import printable
 from arx.modules.response import _base, accounts_lock, actuators, blocking, confinement, freezer, identity, intents, netmem, nft, policy
 
@@ -291,8 +291,11 @@ def _respond_ip(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict | 
                            ip=ip, DEFAULT_TTL_MIN=_base.DEFAULT_TTL_MIN)), revert
             return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
         # sin nft no hay tarpit posible → se sigue por la rama de bloqueo (honesto)
-    if netmem.syn_only(finding) and nft._nft_available():   # un escaneo, o una vacuna vista solo por SYN (S7)
-        return nft._scan_block(finding, ip, fam, ttl_min or _base.DEFAULT_TTL_MIN)
+    if not netmem.source_confirmed(finding):   # un escaneo, o una vacuna vista solo por SYN (S7): nunca un bloqueo pleno
+        if nft._nft_available():
+            return nft._scan_block(finding, ip, fam, ttl_min or _base.DEFAULT_TTL_MIN)
+        return tr("IP {ip} is not blocked: it completed no connection, and anyone can send packets with another's "
+                  "address: alert only", ip=ip), None
     cur = nft._already_blocked(ip, ttl_min)
     if cur is not None:
         # ya bloqueada (un reincidente, el origen de una intrusión, el mismo ataque visto otra vez): nunca se acorta
@@ -340,8 +343,16 @@ def _respond_ip(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict | 
             return tr("IP {ip} already has a rule of yours in ufw: left as it is", ip=ip), {**revert, "existing": True}
         if r.returncode == 0:
             if not ttl_min:
+                closed, left = flowwatch.cut_peer(ip)
+                if not left:
+                    return tr("IP {ip} blocked in ufw with no time limit, until you decide (arx blocks); open "
+                              "connections of its closed: {n}", ip=ip, n=closed), revert
                 return tr("IP {ip} blocked in ufw with no time limit, until you decide (arx blocks); only new "
                           "connections: those already open stay up", ip=ip), revert
+            closed, left = (0, 1) if netmem.syn_only(finding) else flowwatch.cut_peer(ip)
+            if not left:   # ufw solo mira las nuevas: las que ya tenía se cierran en el núcleo, y se ha comprobado
+                return (tr("IP {ip} blocked in ufw; open connections of its closed: {n}. Auto-expires in "
+                           "{DEFAULT_TTL_MIN} min", ip=ip, n=closed, DEFAULT_TTL_MIN=ttl_min)), revert
             return (tr("IP {ip} blocked in ufw, for new connections only: those already open "
                        "stay up (install nftables to cut them). Auto-expires in "
                        "{DEFAULT_TTL_MIN} min", ip=ip, DEFAULT_TTL_MIN=ttl_min)), revert
@@ -384,7 +395,8 @@ def _respond_reverse_shell(finding: dict, target: dict, cfg, ttl_min) -> tuple[s
                               "(arx blocks)", ip=ip, port=port) if not w.degraded else
                            tr("C2 channel cut in nftables ({ip}:{port})", ip=ip, port=port) + w.note)
     if not reverts and not keep:
-        actions.append(tr("the C2 channel IS STILL OPEN (no usable nftables)"))
+        actions.append(nft.close_open(ip, port) or
+                       tr("the C2 channel IS STILL OPEN (no usable nftables)"))
     # 2) suspender SOLO el proceso dueño, nunca por nombre. Con su nacimiento (pid, inicio) es el mismo
     #    proceso aunque ya haya hecho exec a otro programa conservando el socket (B52); sin él (un target
     #    antiguo), solo si /proc/<pid>/exe sigue siendo el mismo binario.

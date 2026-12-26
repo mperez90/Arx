@@ -18026,7 +18026,7 @@ def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     from arx import accounts
     from arx.modules import coreguard, gateexit, heldfds, procguard, secretreads
-    out = []
+    out, secret_reads = [], []
     for e in events:
         a = e.get("action")
         if a == "self_denied" and e.get("soft"):
@@ -18108,8 +18108,7 @@ def findings(events: list[dict]) -> list[dict]:
             # una copia de seguridad o un antivirus que recorre /var/lib tropieza con lo que solo lee el gate (los códigos
             # de las cuentas y las llaves de Arx: gatesign): qué programa es, qué fichero y cuándo se vuelve a decir, en
             # secretreads. El núcleo lo niega igual
-            if f := secretreads.finding(e):
-                out.append(f)
+            secret_reads.append(e)   # FP (copias): uno por programa, con todo lo que quiso leer (al final)
         elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and e.get("relay_cg") and \
                 not _slice_thaw(e.get("target")):
             # lab de canales: systemd vuelve a aplicar lo de la unidad del relevo (daemon-reload en una actualización)
@@ -19214,6 +19213,7 @@ def findings(events: list[dict]) -> list[dict]:
                                      t=until) if e.get("account") else
                         tr("Arx's self-protection opened with your word until {t} UTC", t=until),
                         "fp_key": f"self_unlocked|{int(float(e.get('at') or 0))}"})
+    out += secretreads.findings(secret_reads)
     return out
 
 

@@ -18,6 +18,7 @@ on:
   push:
     branches: ["feat/**"]
     paths:
+      - src/arx/modules/authorwatch.py
       - src/arx/modules/bindtrace.py
       - src/arx/modules/bpfgrant.py
       - src/arx/modules/bpflsm.py
@@ -31,6 +32,7 @@ on:
       - src/arx/modules/modguard.py
       - src/arx/modules/natmap.py
       - src/arx/modules/nftnl.py
+      - src/arx/modules/origin.py
       - src/arx/modules/ownmark.py
       - src/arx/modules/peerid.py
       - src/arx/modules/piprun.py
@@ -58,6 +60,7 @@ on:
       - tests/test_013_corevouch_root.py
       - tests/test_013_decisiones_nucleo_root.py
       - tests/test_013_escucha_root.py
+      - tests/test_013_origen_root.py
       - src/arx/modules/bpfring.py
       - scripts/ci-root-vm.sh
       - .github/workflows/kernels.yml
@@ -92,6 +95,7 @@ jobs:
             -k 'test_0112_copia_sellada_root.*' \
             -k 'test_0112_nucleo_uso_root.*' \
             -k 'test_013_escucha_root.*' \
+            -k 'test_013_origen_root.*' \
             -k 'test_013_destinos_root.*' \
             -k 'test_013_corevouch_root.*' \
             -k 'test_013_decisiones_nucleo_root.*' \

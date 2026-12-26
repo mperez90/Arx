@@ -103,6 +103,22 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "action": tr("log and alert: the refusals came from a Samba process that serves several "
                                         "addresses, so it is not known which one sent them; nothing is blocked"),
                 "reversible": True, "why": tr("blocking one of them could leave out someone who did nothing")}
+    if kind in ("auth_bruteforce", "credential_guessed") and (finding.get("target") or {}).get("client") == "unsure":
+        # el formulario de una web que contesta lo mismo a quien entra y a quien no: puede ser un programa de la casa
+        return {"tier": 0, "action": tr("log and alert: the answer of that page does not say whether those logins "
+                                        "failed, so the address is not blocked"),
+                "reversible": True, "why": tr("blocking it now would leave its legitimate users out")}
+    if kind == "auth_bruteforce" and (finding.get("target") or {}).get("client") == "learning":
+        return {"tier": 0, "action": tr("log and alert: Arx is still learning who logs in here, so the address is not "
+                                        "blocked"),
+                "reversible": True, "why": tr("blocking it now would leave its legitimate users out")}
+    if kind == "auth_bruteforce" and (finding.get("target") or {}).get("client") \
+            and (finding.get("target") or {}).get("service") != "smb":
+        # 0.1.3 · B51: correo, bases de datos o VPN desde donde alguien de la casa ya entraba bien (la contraseña
+        # cambió y un programa tiene la de antes): se dice; quien decide es una persona
+        return {"tier": 0, "action": tr("log and alert: somebody normally logs in to that service from that address, so "
+                                        "it is not blocked"),
+                "reversible": True, "why": tr("blocking it now would leave its legitimate users out")}
     if kind == "auth_bruteforce" and (finding.get("target") or {}).get("client"):
         # S1 (cuarta revisión de detección): rechazos de Samba desde una IP de la que también entran cuentas de verdad
         # (una oficina tras NAT): se avisa siempre; el bloqueo llega por lo que suma en una hora (smbwatch)
@@ -167,6 +183,15 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
     if finding.get("kind") == "listen_ports" and (finding.get("target") or {}).get("exposed") == "local":
         return {"tier": 0, "action": tr("log and watch (local-only port)"), "reversible": True,
                 "why": tr("not exposed to the network: a block would contain nothing")}
+    # Un puerto que eligió el núcleo y que solo estuvo abierto un momento: el siguiente será otro número.
+    if finding.get("kind") == "listen_ports" and (finding.get("target") or {}).get("fleeting"):
+        return {"tier": 0, "action": tr("log and alert (a port the kernel picked, already closed)"), "reversible": True,
+                "why": tr("the program will get another number next time: blocking this one would contain nothing")}
+    # Uno fijo, ya cerrado, de un programa de paquete, de una sesión o aceptado: un servidor que se arranca y se para.
+    if finding.get("kind") == "listen_ports" and (finding.get("target") or {}).get("brief"):
+        return {"tier": 0, "action": tr("log and alert (already closed, opened by a known kind of program)"),
+                "reversible": True,
+                "why": tr("a server someone starts and stops looks like this: blocking the port would break it")}
     # Un binario de sistema no visto al aprender es lo normal (un admin, una actualización).
     # Suspenderlo congelaría TODOS sus procesos, incluida la shell del operador (B9).
     if kind in ("executables", "processes") and finding.get("sev") == "low" and prov is None:

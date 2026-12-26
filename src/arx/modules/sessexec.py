@@ -41,7 +41,9 @@ RUN_KEEP_S = 3600.0        # an exited package run is kept this long for the pac
 SESSION_RE = re.compile(r"(?:^|/)user\.slice/user-(\d+)\.slice/(?:[^/]+\.slice/)*session-([A-Za-z0-9_.-]+)\.scope"
                         r"(?:/|$)")
 TOOLS = {"dpkg": "pkg", "rpm": "pkg", "systemctl": "svc", "docker": "ctr", "podman": "ctr", "nerdctl": "ctr",
-         "crontab": "cron", "systemd-run": "run"}
+         "crontab": "cron", "systemd-run": "run", "ssh": "ssh"}
+SSH_WITH_VALUE = frozenset("BbcDEeFIiJLlmoPpRSWw")   # ssh(1): the options that take one
+SSH_NOWHERE = frozenset("VQGO")      # and those that do not connect to a machine
 TOOL_DIRS = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/local/bin/")
 # where anyone can drop a program: run from here by any account, it is recorded
 DROP_ZONES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/run/shm/")
@@ -123,6 +125,45 @@ def classify(exe: str, euid_of=None) -> str | None:
     if exe.startswith(PACKAGE_TREES):
         return None
     return "file" if euid_of is not None and euid_of() == 0 else None
+
+
+def ssh_dest(argv: list[str]) -> str | None:
+    """The machine an ssh goes to, as its command line says it (ssh(1)): `-o HostName=` before the name given. None if
+    it goes nowhere or the line does not say it."""
+    host, named, i = None, None, 1
+    while i < len(argv):
+        a = argv[i]
+        i += 1
+        if a == "--" and host is None:
+            host = argv[i] if i < len(argv) else None
+            break
+        if not a.startswith("-") or a == "-":
+            if host is not None:
+                break          # from here on, the remote command
+            host = a
+            continue
+        for n, c in enumerate(a[1:], 2):
+            if c in SSH_NOWHERE:
+                return None
+            if c in SSH_WITH_VALUE:
+                val = a[n:]
+                if not val:
+                    val = argv[i] if i < len(argv) else ""
+                    i += 1
+                if c == "o":
+                    k, _, v = val.replace("=", " ", 1).strip().partition(" ")
+                    if k.lower() == "hostname" and named is None:
+                        named = v.strip()
+                break
+    if not host:
+        return None
+    if host.startswith("ssh://"):
+        host = host[6:].split("/", 1)[0].rpartition("@")[2]
+        host = host[1:].partition("]")[0] if host.startswith("[") else host.partition(":")[0]
+    else:
+        host = host.rpartition("@")[2]
+    host = (named if named and "%" not in named else host).lower()
+    return host if host and len(host) <= 253 and host.isprintable() and " " not in host else None
 
 
 def _pidfd(pid: int):
@@ -247,7 +288,7 @@ def _note(efd: int, pid: int, cgroup: str) -> None:
            "_m": now_m}
     argv = _argv(pid, ident["start"], exe)
     with _lock:
-        if kind != "file":   # every tool: its exit (the result decides whether its effect is its own)
+        if kind not in ("file", "ssh"):   # every tool: its exit (the result decides whether its effect is its own)
             _tool_runs[(pid, ident["start"])] = {"exit": None, "_m": now_m}
             while len(_tool_runs) > RUNS_MAX * 4:
                 _tool_runs.popitem(last=False)
@@ -295,8 +336,27 @@ def boot_runs(now: float | None = None) -> list[dict]:
         return [dict(r) for r in _boot_runs.values()]
 
 
+def _new_ssh(rec: dict) -> bool:
+    """Where an ssh goes, once per machine and session (0.1.3, B49). With `_lock` held."""
+    rec["host"] = ssh_dest(rec.get("argv") or [])
+    if rec["host"] is None:
+        return False
+    key = ("ssh", rec["loginuid"], rec["ses"], rec["host"])
+    hit = _repeats.get(key)
+    if hit is not None and rec["_m"] - hit[0] < REPEAT_S:
+        hit[1] += 1
+        _stats["repeats"] += 1
+        return False
+    _repeats[key] = [rec["_m"], 0]
+    while len(_repeats) > REPEAT_MAX:
+        _repeats.popitem(last=False)
+    return True
+
+
 def _push(rec: dict) -> None:
-    q = _done if rec.get("kind") == "file" else _done_tools
+    if rec.get("kind") == "ssh" and not _new_ssh(rec):
+        return
+    q = _done if rec.get("kind") in ("file", "ssh") else _done_tools   # what anyone can repeat, apart
     if len(q) == q.maxlen:
         _stats["dropped"] += 1
         _dropped_by[q[0].get("loginuid")] += 1
