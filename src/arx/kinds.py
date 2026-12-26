@@ -329,6 +329,19 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                        "update-ca-trust; keytool -delete for Java), and look at who wrote it; if it is yours, accept it")),
     "ca_root_gone": (0, N_("log"), True,
                      N_("if nobody removed it on purpose, install the ca-certificates package again")),
+    # 0.1.3: la red de al lado
+    "gateway_changed": (0, N_("log and alert"), True,
+                        N_("if somebody replaced the router, nothing to do; if not, find the machine with that address on the switch")),
+    "gateway_contested": (0, N_("log and alert"), True,
+                          N_("find the machine with that address (the switch says on which port it is) and take it off the network; "
+                             "a fixed entry for the real gateway (ip neigh replace ... nud permanent) protects this server meanwhile")),
+    "dhcp_changed": (0, N_("log and alert"), True,
+                     N_("check that the gateway and the DNS servers it gave are yours")),
+    "dhcp_rogue": (0, N_("log and alert"), True,
+                   N_("take that DHCP server off the network, renew the address and check the gateway and the DNS servers")),
+    "iface_promiscuous": (0, N_("log and alert"), True,
+                          N_("find out which program asked for it (ss -0 -p shows who has a packet socket); if it is your monitor, "
+                             "accept it")),
     # 0.1.3: dos contenedores con la misma dirección de red, o uno con demasiadas
     "box_address": (0, N_("log and alert"), True,
                     N_("a container has one address of its own: check which of them was started or changed last")),
@@ -467,8 +480,8 @@ _TAGS = {
     }),
     # 0.1.3: what a program does on the network: the report says whose it is (report._net_owner)
     "network": frozenset({
-        "beacon", "box_address", "c2_command", "dns_over_https", "dns_tunnel", "egress_lasting", "egress_profile",
-        "egress_volume", "exfiltration", "imds_access", "net_tunnel", "outbound_sweep", "raw_socket", "ssh_lateral"
+        "beacon", "box_address", "c2_command", "dhcp_changed", "dhcp_rogue", "dns_over_https", "dns_tunnel", "egress_lasting", "egress_profile",
+        "egress_volume", "exfiltration", "gateway_changed", "gateway_contested", "iface_promiscuous", "imds_access", "net_tunnel", "outbound_sweep", "raw_socket", "ssh_lateral"
     }),
 }
 

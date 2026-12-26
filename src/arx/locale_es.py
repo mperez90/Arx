@@ -15634,4 +15634,42 @@ ES = {
         'si nadie de aquí la añadió, borra su fichero y rehaz la lista (update-ca-certificates --fresh, o update-ca-trust; keytool -delete en Java), y mira quién la escribió; si es vuestra, acéptala',
     'if nobody removed it on purpose, install the ca-certificates package again':
         'si nadie la quitó a propósito, reinstala el paquete ca-certificates',
+    "the gateway {ip} on {iface} now answers from another machine: {mac} (it was {old})":
+        "la pasarela {ip} de {iface} contesta ahora desde otra máquina: {mac} (era {old})",
+    ". That machine also has the address {others}":
+        ". Esa máquina tiene también la dirección {others}",
+    "a replaced router looks like this, and it is said once. If nobody changed it, somebody on this network may be reading what this server sends":
+        "un router cambiado se ve así, y se dice una vez. Si nadie lo cambió, alguien de esta red puede estar leyendo lo que manda este servidor",
+    "two machines take turns answering as the gateway {ip} on {iface}: the usual one, {old}, and {mac}":
+        "dos máquinas contestan por turnos como la pasarela {ip} de {iface}: la de siempre, {old}, y {mac}",
+    "a router that is replaced does not come back: this is how traffic is made to pass through another machine. Find the machine with that address, and until then use only encrypted connections":
+        "un router que se cambia no vuelve: así se hace pasar el tráfico por otra máquina. Busca la que tiene esa dirección y, mientras, usa solo conexiones cifradas",
+    "another machine announces itself on {iface} as an IPv6 gateway: {ip} ({mac}). The one there was, {first}, is still announced":
+        "otra máquina se anuncia en {iface} como pasarela de IPv6: {ip} ({mac}). La que había, {first}, se sigue anunciando",
+    "a second router looks like this, and it is said once. Any machine on the network can announce itself, and part of the traffic would go through it":
+        "un segundo router se ve así, y se dice una vez. Cualquier máquina de la red puede anunciarse, y parte del tráfico pasaría por ella",
+    "another machine now gives {iface} its network settings by DHCP: {server} (it was {old}). Gateway: {gw}. DNS: {dns}":
+        "otra máquina da ahora a {iface} su configuración de red por DHCP: {server} (era {old}). Pasarela: {gw}. DNS: {dns}",
+    "a new router or a move to another network looks like this, and it is said once. Whoever gives these settings decides where the traffic goes and who answers the names":
+        "un router nuevo o el paso a otra red se ven así, y se dice una vez. Quien da esta configuración decide por dónde va el tráfico y quién resuelve los nombres",
+    "{server} gives {iface} its network settings by DHCP and sends the traffic to {gw}, while the gateway of always, {old}, is still answering":
+        "{server} da a {iface} su configuración de red por DHCP y manda el tráfico a {gw}, mientras la pasarela de siempre, {old}, sigue contestando",
+    "nobody replaced the router: another machine on this network is taking its place. Find it, and give this server a fixed address and gateway if you can":
+        "nadie cambió el router: otra máquina de esta red ocupa su sitio. Búscala y, si puedes, da a este servidor una dirección y una pasarela fijas",
+    "{iface} is now taking in all the traffic of its network, not only its own. With a socket for that: {who}":
+        "{iface} recoge ahora todo el tráfico de su red, no solo el suyo. Con un socket para eso: {who}",
+    "{iface} is now taking in all the traffic of its network, not only its own, and no program shows as the one that asked for it":
+        "{iface} recoge ahora todo el tráfico de su red, no solo el suyo, y ningún programa aparece como quien lo pidió",
+    "a network monitor and whoever diagnoses a fault do this; so does a program that collects other machines' passwords":
+        "lo hacen un monitor de red y quien busca una avería; también un programa que recoge contraseñas de otras máquinas",
+    "if somebody replaced the router, nothing to do; if not, find the machine with that address on the switch":
+        "si alguien cambió el router, no hay que hacer nada; si no, busca en el conmutador la máquina con esa dirección",
+    "find the machine with that address (the switch says on which port it is) and take it off the network; a fixed entry for the real gateway (ip neigh replace ... nud permanent) protects this server meanwhile":
+        "busca la máquina con esa dirección (el conmutador dice en qué puerto está) y sácala de la red; una entrada fija para la pasarela de verdad (ip neigh replace ... nud permanent) protege este servidor mientras tanto",
+    "check that the gateway and the DNS servers it gave are yours":
+        "comprueba que la pasarela y los servidores DNS que dio son los vuestros",
+    "take that DHCP server off the network, renew the address and check the gateway and the DNS servers":
+        "saca de la red ese servidor DHCP, renueva la dirección y comprueba la pasarela y los servidores DNS",
+    "find out which program asked for it (ss -0 -p shows who has a packet socket); if it is your monitor, accept it":
+        "averigua qué programa lo pidió (ss -0 -p enseña quién tiene un socket de paquete); si es vuestro monitor, acéptalo",
 }
