@@ -269,6 +269,8 @@ _ENTRIES = (
     StateFile("pause.json", "pause"),
     StateFile("pending_tier2.json", "response", locked=True, run_overlay=True),
     StateFile("pkgdebs", "aptchain", shape="dir"),
+    StateFile("pkg-accounts.json", "pkgaccounts"),
+    StateFile("pkg-story.json", "pkgstory"),
     StateFile("pkgdebs-dl", "pkgseal", shape="dir"),
     StateFile("pkgseal-keys.gpg", "pkgseal", shape="bin"),
     StateFile("pkgseal.json", "pkgseal"),

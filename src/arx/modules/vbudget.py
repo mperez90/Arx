@@ -345,6 +345,8 @@ def save(learner: Learner) -> dict:
         vitals.swallowed("vbudget.save", _err)
         sealed = dict(body)
     config.write_json(config.state_dir() / STATE, sealed)
+    if isinstance(sealed.get("tpm"), dict):
+        tpmseal.state_key_commit(SEAL)
     learner.dirty = learner.decisive = False
     return {"state": body, "root": root(body)}
 
@@ -360,7 +362,9 @@ def load(last_logged: dict | None) -> tuple[Learner, str]:
     logged = (last_logged or {}).get("state") if isinstance(last_logged, dict) else None
     if isinstance(logged, dict) and (last_logged or {}).get("root") != root(_clean(logged)):
         logged = None
-    return Learner(merge(body, logged) if logged else body), verdict
+    learner = Learner(merge(body, logged) if logged else body)
+    learner.dirty = learner.dirty or tpmseal.key_pending(SEAL)      # su llave aún sin su nombre: la vuelta siguiente se lo da
+    return learner, verdict
 
 
 def last_logged() -> dict | None:

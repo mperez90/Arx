@@ -75,7 +75,8 @@ NO_TECHNIQUE: dict[str, str] = {k: why for why, names in (
         "risk_book_clock "
         "dns_window_flushed egress_hosts egress_profile executables fuse_user_mount gate_avalanche gate_denied "
         "gate_pending gate_unknown gate_would_deny gauge io_uring_use kernel_code_denied kernel_code_load "
-        "listen_ports maintainers_tampered manifest_mismatch manifest_tamper pkg_replaced_unsigned "
+        "listen_ports maintainers_tampered manifest_mismatch manifest_tamper package_installed package_removed "
+        "pkg_replaced_unsigned "
         "privileged_unchecked processes profile_doc root_unexplained rootkit_cgroups_unseen run0_session saturation "
         "smbd_untrusted unverified_change valuable_brake valuable_dir_moved valuable_dir_refused valuable_stopped "
         "valuable_tree_moved web_inprocess_code"),
