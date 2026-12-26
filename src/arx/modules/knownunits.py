@@ -398,11 +398,14 @@ class Units:
 
     def _cg_base(self) -> str:
         """Por la copia del árbol (cg_tree_dir), como cgnames: lo montado encima no cuenta. El aviso solo despierta; el id
-        sale siempre de la copia."""
+        sale siempre de la copia. Sin ella, por la ruta de la raíz abierta: en un árbol híbrido, la de su unified/."""
         from arx.modules import selfprotect
-        if ROOT == selfprotect.CGROUP_ROOT and (tree := selfprotect.cg_tree_dir()) != selfprotect._NO_TREE:
+        if ROOT != selfprotect.CGROUP_ROOT:
+            return ROOT
+        if (tree := selfprotect.cg_tree_dir()) != selfprotect._NO_TREE:
             return tree
-        return ROOT
+        root = selfprotect._cg_root()
+        return root.path if root is not None else ROOT
 
     def _watch_cg(self, rel: str) -> None:
         from arx.modules import events

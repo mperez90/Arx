@@ -21,7 +21,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from _cuentas_fake import _Gate  # noqa: E402
+from _cuentas_fake import KEY, _Gate  # noqa: E402
+from arx import accounts  # noqa: E402
 from arx.modules import coreguard as cg  # noqa: E402
 from arx.modules import fusefence, heldfds, procguard, rawdisk, selfprotect  # noqa: E402
 
@@ -522,8 +523,16 @@ class InTheStatusOfTheGate(_Gate):
     def test_what_it_last_saw(self):
         self.start()
         self.assertIsNone(self.ask({"op": "status"})["heldfds"])
-        self.k.__dict__["_held"] = heldfds.Held()
+        self.k.__dict__["heldfds"] = heldfds.Held()
         self.assertEqual(self.ask({"op": "status"})["heldfds"], {"unread": 0, "more": 0, "held": []})
+
+    def test_the_orders_of_the_accounts_go_on_after_the_first_look(self):
+        k = self.start()
+        with mock.patch.object(k, "_core", lambda: types.SimpleNamespace(sec=None)):
+            k._sync_held()
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account passwd"), "mperez")
+        ok, why = accounts.passwd("mperez", "una clave nueva y bien larga")[:2]
+        self.assertTrue(ok, why)
 
     def test_in_each_round_after_the_programs(self):
         k, done = self.start(), []

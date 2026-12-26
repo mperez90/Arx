@@ -161,6 +161,20 @@ class Gate(unittest.TestCase):
         return u.ok, u.why
 
 
+class WhereItWatches(Gate):
+    """La carpeta del árbol de cgroups que se vigila."""
+
+    def test_the_copy_the_open_root_or_the_test_tree(self):
+        from arx.modules import selfprotect as sp
+        unified = f"{sp.CGROUP_ROOT}/unified"
+        self.assertEqual(self.g._cg_base(), self.cg)
+        for tree, root, want in (("/proc/self/fd/7", unified, "/proc/self/fd/7"), (sp._NO_TREE, unified, unified),
+                                 (sp._NO_TREE, sp.CGROUP_ROOT, sp.CGROUP_ROOT), (sp._NO_TREE, None, sp.CGROUP_ROOT)):
+            with mock.patch.object(ku, "ROOT", sp.CGROUP_ROOT), mock.patch.object(sp, "cg_tree_dir", lambda tree=tree: tree), \
+                    mock.patch.object(sp, "_cg_root", lambda root=root: root and types.SimpleNamespace(path=root)):
+                self.assertEqual(self.g._cg_base(), want)
+
+
 class Judged(Gate):
     """Qué ficheros hacen conocida a una unidad."""
 

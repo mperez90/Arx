@@ -1229,6 +1229,8 @@ NO_CONFIG_OPS = frozenset({
     "users-contain-", "users-revert-", "users-expired-", "window-open-", "window-accept-", "window-confirm-",
     # preinst (egress_accept): al estado sellado del gate
     "accept-egress-seen", "accept-egress-",
+    # si este servidor hiberna sin ventana: a la base sellada del gate
+    "protect-hibernate", "protect-hibernate-allow", "protect-hibernate-ask",
     # lo que solo endurece o no escribe config.json
     "ai-shadow-on", "gate-on", "gate-deny-hash", "gate-immutable", "gate-status", "gate-log", "gate-run", "gate-relay",
     "gate-backend", "network-status", "network-reviews", "network-preview", "proposals-list", "protect-on",
@@ -8724,7 +8726,7 @@ class Keeper:
         """Quién tiene ya abierto algo de lo que abrir pide una ventana (heldfds), en un hilo suyo: recorre los descriptores de
         todo el servidor."""
         from arx.modules import heldfds
-        held, core = self.__dict__.setdefault("_held", heldfds.Held()), self._core()
+        held, core = self.__dict__.setdefault("heldfds", heldfds.Held()), self._core()
         if core.sec is None:
             return
         arx = tuple(p for p in (os.getpid(), known_main("arx.service")) if p is not None)
@@ -11696,7 +11698,7 @@ class Keeper:
                      "procguard": {**guard.status(), "ha": (self.auth.get("host") or {}).get("ha") or []}
                      if (guard := getattr(self.sg, "procguard", None)) is not None else None,
                      "coreguard": self._core().status() if self.sg is not None else None,
-                     "heldfds": held.status() if (held := self.__dict__.get("_held")) is not None else None,
+                     "heldfds": held.status() if (held := self.__dict__.get("heldfds")) is not None else None,
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "modguard_bpf_grant": ((self.mg.grant or {}).get("hook") if self.mg is not None else None),

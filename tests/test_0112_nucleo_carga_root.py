@@ -673,7 +673,7 @@ class EveryProgram(unittest.TestCase):
         path, end, got = f"/system.slice/{unit}", time.monotonic() + 15, None
         while time.monotonic() < end and not (got and got["home"] == bpflsm.cgroup_id(path) != 0):
             time.sleep(0.1)
-            with open(f"/sys/fs/cgroup{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
+            with open(f"{CGROUP2}{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
                 pids = [int(x) for x in f.read().split()]
             got = homes.of(pids[0]) if pids else None
         self.assertTrue(got and got["home"] == bpflsm.cgroup_id(path) != 0, got)
