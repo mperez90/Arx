@@ -11,6 +11,7 @@ import collections  # noqa: E402
 import contextlib  # noqa: E402
 import io  # noqa: E402
 import re  # noqa: E402
+import select  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -118,6 +119,7 @@ class InTheirOwnThread(_Rounds):
         self.r.start("zones")
         self.assertTrue(self.r.first.wait(5))
         self.assertTrue(until(lambda: self.r.piece is None))
+        self.assertTrue(select.select([self.r.tell_r], [], [], 5)[0])   # el aviso llega después de soltar la pieza
         self.assertEqual(os.read(self.r.tell_r, 10)[:1], b"x")
         self.assertEqual((self.r.took_zones(), self.r.took_zones()), (True, False))
         self.g.mark_zones = lambda: self.did.append("igual")
