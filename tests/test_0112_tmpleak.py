@@ -238,6 +238,8 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
           # la pista del apagado los llama al empezar run_service; aquí aún no existen (create)
           mock.patch.object(selfprotect, "gate_places", nothing, create=True),
           mock.patch.object(selfprotect, "wait_places", lambda: True, create=True),
+          # un gate de verdad en esta máquina no cuenta: run_service esperaría en reposo a que se fuera
+          mock.patch.object(selfprotect, "other_gate", lambda *x, **k: None),
           mock.patch.object(opwrites, "Tracker", Tracker),
           mock.patch.object(provenance, "system_root", lambda: ""),
           mock.patch.object(gate, "_sd_notify", notify),
@@ -260,6 +262,8 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
         with contextlib.redirect_stdout(r["out"]):
             try:
                 gate.run_service({"gate": {"mode": "observe"}})
+            except KeyboardInterrupt:   # quien pasa las pruebas las corta
+                raise
             except BaseException as e:   # noqa: BLE001
                 r["err"] = e
             r["back"] = time.monotonic()
