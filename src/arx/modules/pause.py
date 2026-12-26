@@ -68,7 +68,7 @@ def _live(p: dict, now: float) -> bool:
     from arx import obstime
     if isinstance(p.get("deadline"), dict):
         left = obstime.remaining(p["deadline"])
-        return left is not None and 0 < left <= MAX_S
+        return left is not None and 0 < left <= MAX_S + obstime.ROUNDED
     try:
         until, at = float(p["until"]), float(p.get("at") or 0.0)
     except (KeyError, TypeError, ValueError):
