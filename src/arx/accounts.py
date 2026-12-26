@@ -1995,12 +1995,17 @@ def announce_intent(file: str, sha256: str) -> str:
     """Ver _announce_intent. Y apunta desde cuándo el gate no toma lo de ese fichero, y la última vez que se negó
     (untaken_findings)."""
     said = _announce_intent(file, sha256)
-    if said == "wait":
-        now = _untaken_clock()
-        _UNTAKEN.setdefault(file, {"since": now, "last": now})["last"] = now
-    else:
-        _UNTAKEN.pop(file, None)
+    note_untaken(file, said != "wait")
     return said
+
+
+def note_untaken(file: str, taken: bool) -> None:
+    """Lo que el gate no tomó (o no selló) de ese fichero, para untaken_findings; `taken`: ya lo tomó."""
+    if taken:
+        _UNTAKEN.pop(file, None)
+        return
+    now = _untaken_clock()
+    _UNTAKEN.setdefault(file, {"since": now, "last": now})["last"] = now
 
 
 def _retry_untaken(file: str) -> None:

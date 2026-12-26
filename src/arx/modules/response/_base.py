@@ -209,15 +209,16 @@ def _signal(pid, sig: int, **ident) -> bool:
         p.close()
 
 
-def record(entry: dict) -> dict:
+def record(entry: dict, sealed_only: bool = False) -> dict:
     """Al registro de incidentes, nunca un secreto: claves de API, licencia, token del bot (DoD-9). Devuelve lo que dice
-    logchain.record de la línea: con `seq` si quedó sellada; si no, espera en la cola o fue sin sellar."""
+    logchain.record de la línea: con `seq` si quedó sellada; si no, espera en la cola o fue sin sellar. `sealed_only`:
+    sellada ahora o nada (ni espera ni se escribe sin sellar)."""
     from arx.modules import logchain
 
     entry = {"at": _iso(_now()), **{k: _without_secrets(v) for k, v in entry.items()}}
     # W8: sellada y encadenada (logchain); si la cadena falla, el incidente se escribe igual y la siguiente lo ata; con
     # el disco lleno, espera en memoria y se escribe al volver el sitio (revisión 0.1.2, 04-A1)
-    info = logchain.record(_incidents_path(), entry)
+    info = logchain.record(_incidents_path(), entry, **({"sealed_only": True} if sealed_only else {}))
     if "seq" not in info:   # sin sellar o en la cola: lo grave lo despierta quien la vuelque
         return info
     if entry.get("sev") in ("high", "crit") or info.get("tamper"):

@@ -5037,7 +5037,7 @@ def _run_service(cfg: dict | None = None) -> int:
                     g.brake_poll()                    # rc9: soltar lo reanudado, renovar lo frenado
                 with sec("gate.2s.keeper_sync"):
                     keeper.sync()
-                    behind = behind or keeper.cfg_behind()   # `arx protect off|on`: sin esperar al repaso
+                    behind = keeper.newly_behind() or behind   # `arx protect off|on`: sin esperar al repaso
                 if g.pin_due():                       # gatepin: un conjunto recién adoptado (relevo) o lo de antes
                     with sec("gate.2s.bpf_pin"):
                         g._bpf_pin()

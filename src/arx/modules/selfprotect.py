@@ -1889,7 +1889,7 @@ _main_cache: dict = {}         # unidad → (pid, comienzo en ticks, cuándo se 
 _forged: dict = {}             # unidad → el pid que systemd da y no es Arx (N1)
 _ambiguous: dict = {}          # unidad → los candidatos, cuando hay más de uno (verificación final N1)
 _unresolved: dict = {}         # unidad → cuándo se miró sin encontrar a nadie (para no recorrer /proc en cada pregunta)
-_left_memory: dict = {}        # unidad → ((pid, arranque), cuándo se le vio sin memoria y con más hilos)
+_leaving_since: dict = {}      # unidad → ((pid, arranque), cuándo se le vio sin memoria y con más hilos)
 _doubt: dict = {}              # unidad → por qué hay duda: "many" (dos o más) o "early" (uno nacido antes del lanzamiento)
 _refused: dict = {}            # unidad → {pid: por qué no es Arx} de los que llevan su orden y no pasan la comprobación
 _mains_seen: dict = {}         # unidad → los últimos aceptados: [(pid, comienzo en ticks, arxprog.image)]
@@ -2493,7 +2493,7 @@ def _kernel_dev(st_dev: int) -> int:
 def forget_identity() -> None:
     """Olvida lo que se sabe de quién es Arx (un gate que arranca de cero; las pruebas)."""
     for d in (_main_cache, _forged, _ambiguous, _unresolved, _doubt, _ident_known, _refused, _images, _unit_code_seen,
-              _mains_seen, _launched, _unit_at, _left_memory):
+              _mains_seen, _launched, _unit_at, _leaving_since):
         d.clear()
     _unit_silent[0] = float("-inf")
     _dns_known["gate"] = None
@@ -2770,9 +2770,9 @@ def _leaving(unit: str, pid: int, now: float) -> bool:
             return True
         st = _stat(pid)
         who = (pid, st[1] if st else None)
-        if _left_memory.get(unit, (None, 0.0))[0] != who:
-            _left_memory[unit] = (who, now)
-        return now - _left_memory[unit][1] < LEAVING_S
+        if _leaving_since.get(unit, (None, 0.0))[0] != who:
+            _leaving_since[unit] = (who, now)
+        return now - _leaving_since[unit][1] < LEAVING_S
     except OSError:
         return False
     return False
@@ -6967,6 +6967,13 @@ class Keeper:
     def cfg_behind(self) -> bool:
         """¿Cambió una cuenta la autoprotección después del último repaso? El bucle del gate no espera al siguiente."""
         return self.protected_now() != bool(settings(getattr(self, "cfg", None))["enabled"])
+
+    def newly_behind(self) -> bool:
+        """cfg_behind(), una vez por cambio: si el repaso que lo sigue no pudo leer la configuración, el otro va a su
+        hora, no en cada vuelta."""
+        late = self.protected_now() if self.cfg_behind() else None
+        new, self._late_seen = late is not None and late is not getattr(self, "_late_seen", None), late
+        return new
 
     def _exit_reason(self) -> str | None:
         """Por qué se va el gate, si es una salida aceptada para el conjunto: quitar Arx con permiso o la protección
@@ -16998,8 +17005,11 @@ def _guard_runs() -> bool:
     secretos hasta reiniciar el servidor. Sin gate en marcha no hay nada que dejar."""
     if not _systemd_main("arx-gate.service") or _systemd_main("arx.service"):
         return True
-    for args in (["reset-failed", "arx.service"], ["start", "arx.service"]):     # también tras demasiados arranques
-        runcmd.run(["systemctl", *args], capture_output=True, timeout=120)
+    try:
+        for args in (["reset-failed", "arx.service"], ["start", "arx.service"]):     # también tras demasiados arranques
+            runcmd.run(["systemctl", *args], capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return False
     return bool(_systemd_main("arx.service"))
 
 
@@ -19147,9 +19157,9 @@ def run(args) -> int:
             finished = _restart_for_on("arx.service")
             # relevo: el gate no se reinicia hasta tener registrado al guardián nuevo en su conjunto (si no, el conjunto
             # se quedaba con el gate y el guardián de antes, ya muertos, y el gate nuevo lo esperaba hasta reiniciar)
-            guard = _guard_runs()
+            # que arrancara no basta: uno que cae al momento tampoco queda registrado
+            guard = _guard_runs() and _wait_guard_registered()
             if guard:
-                _wait_guard_registered()
                 finished = _restart_for_on("arx-gate.service") and finished
         ok = write_dropin()
         if not ok:
@@ -19170,9 +19180,9 @@ def run(args) -> int:
             print(why)
             return 1
         if not guard:
-            print(tr("⚠ Self-protection on, but Arx's guardian (arx.service) does not start, and the gate was not "
-                     "restarted so as to keep the code secrets it holds. Look at why:  journalctl -u arx  and, once it "
-                     "runs:  sudo arx protect off  and then  sudo arx protect on"))
+            print(tr("⚠ Self-protection on, but Arx's guardian (arx.service) does not stay up or the gate has not "
+                     "registered it, and the gate was not restarted so as to keep the code secrets it holds. Look at "
+                     "why:  journalctl -u arx  and, once it runs:  sudo arx protect off  and then  sudo arx protect on"))
             return 1
         if not finished:     # ya dicho cuál
             return 1
@@ -21857,7 +21867,7 @@ def _drop_left_over() -> None:
         return
     remove_dropin()
     after = ask_gate({"op": "status"})
-    if isinstance(after, dict) and not _let_go(after):
+    if isinstance(after, dict) and not _let_go(after) and settings(config.load_config())["enabled"]:
         write_dropin()
 
 
