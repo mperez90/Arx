@@ -1,9 +1,12 @@
 """De quién es cada consulta DNS: contenedores, resolutores locales y lo que no se puede saber."""
+import base64
+import collections
 import os
 import socket
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -69,6 +72,248 @@ class Base(unittest.TestCase):
 
     def found(self, learning=False, known=(), now=NOW + 30):
         return dnstunnel.judge(learning, known, now)
+
+
+def rules(*lines, extra=""):
+    return "table inet arx {\n\tchain dnsq {\n" + "".join(f"\t\t{x}\n" for x in lines) + "\t}\n" + extra + "}\n"
+
+
+class Managers(Base):
+    """Lo que manda el servicio de un gestor de contenedores lo dice la regla, no el momento."""
+    DOCKER = "system.slice/docker.service"
+
+    def marked(self, marks, now):
+        with mock.patch.object(dnsowner, "_pid_in", lambda path, comm: None):
+            dnsowner.marked(marks, now)
+
+    def test_its_queries_are_of_who_asked_or_of_nobody(self):
+        self.marked({self.DOCKER: 7}, NOW - 60)
+        dnsowner._of_box(WEB, query("a.shop.example", 1), NOW)
+        dnsowner.note(0, query("a.shop.example", 2), NOW + 0.1, relay=True)
+        dnsowner.note(0, query("b.shop.example", 3), NOW + 0.1, relay=True)
+        self.settle(NOW + 2)
+        self.assertEqual(self.owners(), {WEB: (1, 1, False), "unowned:root": (1, 1, True)})
+
+    def test_the_rest_of_root_is_its_own_at_once(self):
+        self.marked({self.DOCKER: 7}, NOW - 60)
+        dnsowner._state.update(also=frozenset({0}), docker_root=True, embedded=True, boxes_ok=False, gap=NOW - 1)
+        dnsowner.note(0, query("own.shop.example", 1), NOW)
+        self.assertEqual(self.owners(), {0: (1, 1, False)})
+
+    def test_while_the_rules_are_not_up_to_date_nobody_is_blamed(self):
+        dnsowner._state.update(also=frozenset({0}), docker_root=True, checked=NOW + 90)
+        self.marked({self.DOCKER: 7}, NOW)
+        self.marked({self.DOCKER: 7}, NOW + 30)
+        self.marked({self.DOCKER: 9}, NOW + 60)                  # volvió a arrancar entre medias
+        dnsowner.note(0, query("a.shop.example", 1), NOW + 40)
+        self.settle(NOW + 62)
+        self.assertEqual(self.owners(), {"unowned:root": (1, 1, True)})
+        self.assertTrue(dnsowner._marked(NOW + 62))
+        self.marked({}, NOW + 70)
+        self.assertFalse(dnsowner._marked(NOW + 71))
+
+    def test_only_when_the_running_manager_is_covered(self):
+        from arx.modules import containers
+        with mock.patch.object(dnsowner, "_pid_in", lambda path, comm: 55 if comm == "dockerd" else None), \
+                mock.patch.object(containers, "_cgroup", lambda pid: "0::/user.slice/user-0.slice/session-1.scope\n"):
+            dnsowner.marked({self.DOCKER: 7}, NOW)
+        self.assertIsNone(dnsowner._state["marks_from"])
+
+    def test_its_rule_goes_first_and_is_said_once(self):
+        common, per = dnsowner.relay_plan(rules(), {self.DOCKER: 7}, 9)
+        self.assertEqual(common, 'add chain inet arx dnsqf\nadd rule inet arx dnsqf limit rate 100/second burst 200 packets '
+                                 'log prefix "arxdnsf:" group 9\n')
+        self.assertEqual(per, {self.DOCKER: 'insert rule inet arx dnsq socket cgroupv2 level 2 "system.slice/docker.service" '
+                                            'goto dnsqf comment "arxdnsf 7"\n'})
+        extra = '\tchain dnsqf {\n\t\tlimit rate 100/second log prefix "arxdnsf:" group 9 # handle 3\n\t}\n'
+        have = rules('socket cgroupv2 level 2 "system.slice/docker.service" goto dnsqf comment "arxdnsf 7" # handle 4', extra=extra)
+        self.assertEqual(dnsowner.relay_plan(have, {self.DOCKER: 7}, 9), ("", {self.DOCKER: ""}))
+        common, per = dnsowner.relay_plan(have, {self.DOCKER: 8}, 9)
+        self.assertEqual(common, "delete rule inet arx dnsq handle 4\n")
+        self.assertIn('comment "arxdnsf 8"', per[self.DOCKER])
+        self.assertEqual(dnsowner.relay_plan("table inet arx {\n}\n", {self.DOCKER: 8}, 9), ("", {}))
+
+    def test_each_service_in_its_own_order(self):
+        sent, paths = [], {self.DOCKER: 7, "system.slice/podman.service": 8}
+
+        def nft(text):
+            sent.append(text)
+            return "podman" not in text
+        with mock.patch.dict(netcover._state, {"cgroup": True, "dns": True}), mock.patch.object(netcover, "_known", rules), \
+                mock.patch.object(netcover, "_nft_text", nft), mock.patch.object(dnsowner, "relay_paths", lambda: paths), \
+                mock.patch.object(dnsowner, "_pid_in", lambda path, comm: None):
+            netcover._relay_sync()
+            self.assertEqual((len(sent), dnsowner._state["marks"]), (3, {self.DOCKER: 7}))
+            del paths["system.slice/podman.service"]
+            netcover._relay_sync()                               # al día: no se vuelve a leer ni a escribir
+        self.assertEqual(len(sent), 3)
+
+    def test_only_a_service_is_told_apart(self):
+        for path, ok in (("system.slice/docker.service", True), ("system.slice/run-r12ab.scope", True),
+                         ("user.slice/user-0.slice/session-3.scope", False), ('system.slice/a".service', False), ("", False)):
+            self.assertEqual(bool(dnsowner._SERVICE.fullmatch(path)), ok, path)
+
+
+class Waking(Base):
+    BOX = "system.slice/docker-" + "c" * 64 + ".scope"
+
+    def test_without_a_manager_nothing_is_listed(self):
+        looks = []
+        with mock.patch.object(dnsowner, "_scopes", lambda: looks.append(1) or set()), \
+                mock.patch.object(dnsowner, "_watched", lambda: True), mock.patch.object(dnsowner, "DOCKER_SOCK", "/nonexistent"):
+            dnsowner._state.update(manager=False)
+            self.assertFalse(any(dnsowner.arrived(t, NOW + t) for t in (0.0, 3.0, 6.0, 60.0)))
+            self.assertEqual(looks, [])
+            dnsowner.born("system.slice/cron.service")
+            self.assertFalse(dnsowner._state["woken"])
+            dnsowner.born(self.BOX)
+            dnsowner.arrived(61.0, NOW + 61)
+            self.assertEqual(looks, [1])
+            dnsowner.born("system.slice/docker.service")
+        self.assertTrue(dnsowner._state["manager"] and dnsowner._state["woken"] and dnsowner._state["relay_due"])
+
+    def test_without_containers_the_gate_is_asked_once(self):
+        asked = []
+        for i in range(4):
+            dnsowner._state["sent"] = None
+            self.settle(NOW + i, lambda req: asked.append(req) or {"ok": True, "events": [], "last": 0, "clients": True,
+                                                                   "can_box": True, "boxes": 0})
+        self.assertEqual(len(asked), 1)
+
+    def test_a_newborn_is_told_before_it_has_processes(self):
+        from arx.modules import selfprotect
+        with mock.patch.object(dnsowner, "_scopes", lambda: {self.BOX}), \
+                mock.patch.object(boxnet, "owner_at", lambda path: (WEB, "web")), \
+                mock.patch.object(selfprotect, "_cg_stat", lambda path: mock.Mock(st_ino=77)):
+            dnsowner.born(self.BOX)
+            self.assertFalse(dnsowner.arrived(0.0, NOW))
+        self.assertEqual((dnsowner._state["boxes"], dnsowner._state["ids"]), ({self.BOX: WEB}, {77: WEB}))
+        ev = {"cgroup": 77, "at": 0, "uid": 0, "packet": base64.b64encode(query("a.shop.example")).decode()}
+        reply = {"ok": True, "events": [ev], "last": 1, "clients": True, "can_box": True, "boxes": 1}
+        self.assertEqual(dnsowner.pause(), 1.0)
+        self.settle(NOW + 1, lambda req: reply)
+        self.assertEqual([k[0] for k in dnstunnel._pairs], [WEB])
+
+    def test_what_both_see_counts_once(self):
+        dnsowner._of_box(WEB, query("a.shop.example", 5), NOW, "gate")
+        dnsowner._of_box(WEB, query("a.shop.example", 5), NOW + 0.1)
+        dnsowner._of_box(WEB, query("a.shop.example", 5), NOW + 9)
+        self.assertEqual(self.owners()[WEB][1], 2)
+
+    def test_what_cannot_be_listed_leaves_what_was_known(self):
+        with mock.patch.object(dnsowner, "_scopes", lambda: {self.BOX}), mock.patch.object(dnsowner, "_newborn", lambda *a: None):
+            dnsowner.arrived(0.0, NOW)
+        with mock.patch.object(dnsowner, "_scopes", side_effect=OSError(24, "x")):
+            self.assertFalse(dnsowner.arrived(3.0, NOW + 3))
+        self.assertEqual(set(dnsowner._state["news"]), {self.BOX})
+        self.assertFalse(dnsowner._state["clean"])
+
+    def test_one_that_waits_does_not_hold_the_rest(self):
+        dnsowner._state.update(also=frozenset({0}), checked=NOW - 5)
+        dnsowner.note(0, query("own.shop.example", 1), NOW)
+        dnsowner.note(RESOLVED, query("a.shop.example", 2), NOW + 0.1)
+        self.settle(NOW + 2)
+        self.assertEqual(list(self.owners()), ["unowned:systemd-resolve"])
+        self.assertEqual(len(dnsowner._state["wait"]), 1)
+
+    def test_the_reader_wakes_up(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        dnsowner.bell()
+        dnsowner.born(self.BOX)
+        self.assertFalse(netcover._wait(a))
+        dnsowner._state["woken"] = False
+        b.send(b"x")
+        self.assertTrue(netcover._wait(a))
+
+
+class Gate(unittest.TestCase):
+    class Ring:
+        fd, lost_fd = 5, 6
+
+        def drain(self):
+            return []
+
+        def lost(self):
+            return 0
+
+    def asked(self):
+        x = dnsasked.Asked.__new__(dnsasked.Asked)
+        x.lock, x.kept, x.seq, x.links, x.gone = threading.Lock(), collections.deque(), 0, {}, 0
+        x.clients, x.progs, x.why, x.fds, x.ring = True, {1: 1}, {}, [], self.Ring()
+        return x
+
+    def test_who_was_ahead_gets_everything_and_is_told(self):
+        x = self.asked()
+        x.seq = 3
+        x.kept.extend((i, {"at": 1, "cgroup": 1, "uid": 1, "names": ["a.b"]}) for i in (1, 2, 3))
+        got = x.take(500)
+        self.assertEqual((len(got["events"]), got["last"], got["lost"]), (3, 3, 1))
+        self.assertEqual((x.take(3)["events"], x.take(3)["lost"]), ([], 0))
+        x.ring = None
+        self.assertFalse(x.take(0)["ok"])
+
+    def test_the_open_files_can_be_listed_while_they_change(self):
+        x = self.asked()
+
+        class Links(dict):
+            def values(self):
+                got = list(super().values())
+                self["new"] = [9]
+                return got
+        x.links = Links(a=[7], b=[8])
+        self.assertEqual(x.own_fds(), [5, 6, 7, 8])
+
+
+class Delivery(Base):
+    def test_each_packet_is_delivered_as_it_passes(self):
+        from arx.modules import dnsearly, dnswatch, netcover
+        asked = []
+        with mock.patch.object(netcover.socket, "socket"), mock.patch.object(dnswatch, "_config", lambda *a: None), \
+                mock.patch.object(dnswatch, "NETLINK_NETFILTER", 12), \
+                mock.patch.object(netcover.socket, "AF_NETLINK", 16, create=True), \
+                mock.patch.object(dnswatch, "_config_checked", lambda sock, family, group, attrs: asked.append((group, attrs))):
+            netcover._subscribe()
+        self.assertEqual(asked, [(netcover.GROUP, dnswatch._attr(dnsearly.NFULA_CFG_QTHRESH, (1).to_bytes(4, "big")))])
+
+
+class Suffixes(Base):
+    NAMES = [f"api{i}.service{i}.com.default.svc.k8s.corp.example" for i in range(60)]
+
+    def test_the_domain_of_the_cluster_is_read_from_this_host(self):
+        self.addCleanup(dnstunnel._clusters.update, at=float("-inf"), list=())
+        path = os.path.join(folder(self), "config.yaml")
+        for i, (text, want) in enumerate((("clusterDNS:\n- 10.96.0.10\nclusterDomain: k8s.corp.example\n", ("k8s.corp.example",)),
+                           ('{"clusterDomain": "K8s.corp.example"}', ("k8s.corp.example",)),
+                           ('ARGS="--cluster-domain=k8s.corp.example --v=2"', ("k8s.corp.example",)),
+                           ("# clusterDomain: other.example\n", ()), ("clusterDomain: \"\"\n", ()))):
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            with mock.patch.object(dnstunnel, "CLUSTER_FILES", (path, path + ".no")):
+                self.assertEqual(dnstunnel.cluster_zones(1e9 + 100 * i), want, text)
+
+    def test_names_of_the_cluster_are_ordinary(self):
+        with mock.patch.dict(dnstunnel._clusters, {"at": float("inf"), "list": ("k8s.corp.example",)}):
+            self.assertTrue(dnstunnel.exempt(self.NAMES[0]))
+            self.assertFalse(dnstunnel.exempt("a.default.svc.k8s.other.example"))
+
+    def test_address_lists_asked_by_a_mail_server_are_ordinary(self):
+        for name in ("4.3.2.1.ebl.msbl.org", "4.3.2.1.bip.virusfree.cz"):
+            self.assertTrue(dnstunnel.exempt(name), name)
+
+    def test_the_suffix_given_to_a_container(self):
+        from arx.modules import containers
+        self.addCleanup(dnstunnel.box_search, ())
+        root, cid = folder(self), "d" * 64
+        os.makedirs(os.path.join(root, cid))
+        with open(os.path.join(root, cid, "hostconfig.json"), "w", encoding="utf-8", newline="\n") as f:
+            f.write('{"DnsSearch": ["corp.example."]}')
+        with mock.patch.object(containers, "DOCKER_ROOT", root):
+            found = dnsowner._search_of([f"system.slice/docker-{cid}.scope", "system.slice/docker-" + "e" * 64 + ".scope"])
+        self.assertEqual(found, {"corp.example"})
+        dnstunnel.box_search(found)
+        self.assertEqual(dnstunnel.strip_search("www.shop.example.corp.example"), "www.shop.example")
 
 
 class Resolvers(Base):
@@ -330,10 +575,11 @@ class NewContainers(Base):
             dnsowner.arrived(3.0, NOW + 3)
             self.settle(NOW + 3)
             self.assertEqual(self.owners(), {"unowned:root": (1, 1, True)})
-            dnsowner.note(0, query("own.shop.example", 3), NOW + 5)
-            dnsowner.arrived(6.0, NOW + 6)
-            self.settle(NOW + 7)
+            dnsowner.arrived(6.0, NOW + 6)                       # ya no hay nada nuevo
+            self.settle(NOW + 6)
+            dnsowner.note(0, query("own.shop.example", 3), NOW + 8.5)
             dnsowner.arrived(9.0, NOW + 9)                       # sin el aviso, lo demás sigue
+            self.settle(NOW + 11)
         self.assertEqual(self.owners()[0], (1, 1, False))
 
     def test_one_that_left_does_not_leave_the_others_out(self):

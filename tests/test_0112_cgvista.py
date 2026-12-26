@@ -1271,6 +1271,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/dnsasked.py", "Asked.watch"): COPY,
         ("modules/dnsearly.py", "is_dns_watch"): NAME,
         ("modules/dnsowner.py", "_cgroup_ids"): COPY,
+        ("modules/dnsowner.py", "_newborn"): COPY,
         ("modules/dnsowner.py", "_scopes"): COPY,
         ("modules/doctor.py", "<module>"): CONST,
         ("modules/doctor.py", "check_host"): DOCTOR,

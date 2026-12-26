@@ -18,6 +18,7 @@ import collections
 import errno
 import os
 import re
+import select
 import socket
 import struct
 import subprocess
@@ -272,6 +273,8 @@ def dispatch(items: list[tuple], now: float | None = None) -> bool:
                 dnsowner.note(uid, payload, now)
             elif prefix == dnstunnel.PREFIX_M:   # un resolutor o el correo (ronda 3, S-N5)
                 dnsowner.note(uid, payload, now, quiet=True)
+            elif prefix == dnsowner.PREFIX_RELAY:   # 0.1.3: el servicio de un gestor de contenedores
+                dnsowner.note(uid, payload, now, relay=True)
             elif prefix == dnstunnel.PREFIX_R:
                 dnsowner.note_response(payload, now)
             elif prefix == dnsowner.PREFIX_BOX:   # 0.1.3: las de los contenedores
@@ -299,12 +302,43 @@ def _subscribe() -> socket.socket:
     # las cabeceras y lo justo de la carga: la línea de una petición HTTP a los metadatos, un nombre DNS
     dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_MODE, struct.pack("!IBB", COPY_RANGE,
                                                                                             dnswatch.COPY_PACKET, 0)))
+    from arx.modules import dnsearly
+    try:   # cada paquete, en cuanto pasa: el núcleo junta varios y puede tardar un segundo en entregarlos
+        dnswatch._config_checked(sock, socket.AF_UNSPEC, GROUP, attr(dnsearly.NFULA_CFG_QTHRESH, struct.pack("!I", 1)))
+    except OSError as _err:
+        vitals.swallowed("netcover._subscribe", _err)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
     except OSError:
         pass
     sock.settimeout(1.0)
     return sock
+
+
+def _wait(sock: socket.socket) -> bool:
+    """Espera a que haya algo que leer. False: nada, o ha nacido un contenedor."""
+    from arx.modules import dnsowner
+    poll, bell = select.poll(), dnsowner.bell()
+    poll.register(sock, select.POLLIN)
+    poll.register(bell, select.POLLIN)
+    got = {fd for fd, _ev in poll.poll(int(dnsowner.pause() * 1000))}
+    if bell in got:
+        dnsowner.hush()
+    return bool(got - {bell})
+
+
+def _relay_sync() -> None:
+    """Las reglas que apartan lo que reenvía un gestor de contenedores, cada una en su orden: un servicio que se para entre medias no
+    tumba las demás."""
+    from arx.modules import dnsowner
+    if not (_state["cgroup"] and _state["dns"]):
+        return
+    paths = done = dnsowner.relay_paths()
+    if paths != dnsowner._state["marks"]:
+        common, per = dnsowner.relay_plan(_known(), paths, GROUP)
+        ok = not common or _nft_text(common)
+        done = {p: paths[p] for p, text in per.items() if ok and (not text or _nft_text(text))}
+    dnsowner.marked(done)
 
 
 def _listen(sock: socket.socket) -> None:
@@ -329,6 +363,7 @@ def _listen(sock: socket.socket) -> None:
                 vitals.swallowed("netcover._listen.boxes", _err)
             try:   # 0.1.3: qué cuentas y qué contenedores preguntan al DNS por otros
                 dnsowner.look()
+                dnsowner._state["relay_due"] = True
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("netcover._listen.dnsowner", _err)
             try:   # 0.1.3: con quién se habla por UDP
@@ -361,6 +396,10 @@ def _listen(sock: socket.socket) -> None:
             if dnsowner.arrived():   # un contenedor recién arrancado no espera al minuto
                 volume.sync_boxes(_nft_text)
                 dnsowner.look()
+                dnsowner._state["relay_due"] = True
+            if dnsowner._state["relay_due"]:
+                dnsowner._state["relay_due"] = False
+                _relay_sync()
             dnsowner.settle()
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("netcover._listen.settle", _err)
@@ -372,6 +411,8 @@ def _listen(sock: socket.socket) -> None:
             pass
         t_recv = time.time()
         try:
+            if not _wait(sock):
+                raise socket.timeout
             data = sock.recv(1 << 16)
         except socket.timeout:
             _state["drained_at"] = t_recv   # nada en la cola: todo lo de antes ya se leyó
@@ -516,6 +557,7 @@ def install() -> dict:
     got["boxes"] = _nft_text(volume.box_rules_text(_known()))   # 0.1.3: y lo que mandan los contenedores con su propia red
     from arx.modules import dnsowner   # 0.1.3: y lo que preguntan al DNS
     got["dnsbox"] = _nft_text(dnsowner.rules_text(_known(), GROUP))
+    dnsowner.unmarked()
     from arx.modules import udpwatch   # 0.1.3: el UDP que no es DNS, hora ni HTTP/3 (detrás de `boxes`, que pone sus interfaces)
     got["udp"] = _nft_text(udpwatch.rules_text(_known(), cgroup_key=cg)) or \
         (cg and _nft_text(udpwatch.rules_text(_known(), cgroup_key=False)))
@@ -548,9 +590,9 @@ def start(wake=None) -> str:
     dnstunnel.set_listening(bool(got["dns"]))
     beacon._state["mode"] = "on" if got["beacon"] else "unavailable"
     _stop.clear()
-    from arx.modules import cgnames   # 0.1.2 · egreso: de qué servicio es cada cgroup, aunque ya haya terminado
+    from arx.modules import cgnames, dnsowner   # 0.1.2 · egreso: de qué servicio es cada cgroup, aunque ya haya terminado
     if got["cgroup"]:
-        _quiet(lambda: cgnames.start(_nested), False)
+        _quiet(lambda: cgnames.start(_nested, dnsowner.born), False)
     threading.Thread(target=vitals.keep, args=(_listen, sock), name="arx-netcover", daemon=True).start()
     from arx.modules import webrce
     web = _quiet(webrce.start, False)   # los scripts que escribe el servidor web (fanotify)

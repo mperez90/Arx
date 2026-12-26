@@ -9,12 +9,18 @@ Una consulta que sale por el puerto 53 lleva la cuenta de quien la manda, y ese 
   `asked`: por su puerto 53, porque se ve pasar; por varlink, D-Bus o el socket de nscd, porque lo apunta el gate. Cuando reenvía,
   la consulta espera HOLD_S y se busca quién la pidió antes. Sin nadie, es de «un programa sin identificar» y se juzga solo por la
   forma de los nombres: nunca se le carga al resolutor.
+- **Un gestor de contenedores** reenvía desde el host, como root, lo que le piden los suyos. Las reglas lo distinguen por el cgroup
+  de su servicio (`relay_plan`). Donde el núcleo no sabe mirarlo (antes de 5.13), o mientras la regla no está al día, decide si en
+  ese momento llegaba un contenedor (`gap`).
+
+Los contenedores nuevos los anuncia el núcleo (`cgnames`, un cgroup que nace): sin gestor no se recorre nada cada poco.
 
 Dueños: un uid; `image:…`, `container:…`, `pod:…` o `network:…` (un contenedor); `unowned:<por quién pasó>`."""
 from __future__ import annotations
 
 import base64
 import collections
+import errno
 import os
 import re
 import struct
@@ -25,6 +31,7 @@ from arx.modules import dnstunnel, vitals
 from arx.textio import textlines
 
 PREFIX_BOX, PREFIX_BOX_R = "arxdnsb:", "arxdnsc:"
+PREFIX_RELAY = "arxdnsf:"   # lo que manda el servicio de un gestor de contenedores
 TAG = "arxdnsbox-v1"
 RL_BOX = "dns_rlbox"
 RATE_BOX = "50/second burst 200 packets"       # por contenedor
@@ -44,12 +51,21 @@ PULL_EVERY_S, PULL_BOXES_S, GATE_AGAIN_S, PULLS_MAX = 1.0, 2.0, 30.0, 8
 NET_AGAIN_S = 2.0        # como mucho cada tanto se vuelven a mirar las redes por una dirección nueva
 NET_WAIT_S = 6.0         # lo que se espera a saber de quién es: un contenedor que arranca tarda en tener su red a la vista
 NEWS_S, NEWS_AGAIN_S = 2.0, 5.0
+LIGHT_S, SOON_S = 0.2, 0.5   # tras un aviso: cada cuánto se atiende otro, y cuándo se mira entero el contenedor (ya con procesos)
+TWICE_S, TWICE_MAX = 3.0, 4096
+DRAIN_S = 1.0            # lo que tarda en leerse lo que ya esperaba en la cola
+GONE_S = 60.0            # el cgroup de uno que ya se fue: sus registros pueden llegar después
 BOXES_MAX = 64
 READ_MAX = 256 * 1024
 PORTS_CROWD = (25, 53)   # correo (listas negras) y resolutores: preguntan por cuenta de otros
 UDP_BOUND, TCP_LISTEN = "07", "0A"
 DOCKER_SOCK = "/run/docker.sock"
 EMBEDDED = "0B00007F"    # 127.0.0.11, el DNS de Docker dentro de cada red
+DOCKERS = ("system.slice/docker.service", "system.slice/snap.docker.dockerd.service")
+RELAYS = (*DOCKERS, "system.slice/containerd.service", "system.slice/podman.service")
+RELAY_PIDS = (("/run/docker.pid", "dockerd"), ("/run/containers/networks/aardvark-dns/aardvark.pid", "aardvark-dns"))
+_SERVICE = re.compile(r"(?:[\w.@-]+\.slice/){1,3}(?:[\w.@-]+\.service|run-[\w.@-]+\.scope)")   # nunca la sesión de una persona
+_RELAY_MARK = re.compile(r'comment "arxdnsf (\d+)"')
 
 _lock = threading.RLock()
 
@@ -75,6 +91,13 @@ def _fresh() -> dict:
             "clients_ok": False, "boxes_ok": False, "gate_why": {}, "lost": 0, "lost_from": 0.0, "lost_until": 0.0,
             "news": {}, "news_at": float("-inf"), "net_at": float("-inf"), "looked": float("-inf"),
             "checked": None, "gap": None, "gaps": collections.deque(maxlen=64),   # tramos en que llegaba un contenedor
+            "clean": False,                        # la última mirada no trajo nada nuevo
+            "manager": True, "woken": False, "light_at": float("-inf"), "heavy_at": float("-inf"),
+            "young": {},                           # contenedores recién nacidos, aún sin procesos: ruta → (dueño, id, cuándo)
+            "gone": {},                            # id de cgroup → (dueño, desde cuándo falta)
+            "told": None,                          # los últimos que se le dijeron al gate
+            "marks": {}, "marks_from": None, "marks_at": float("-inf"), "relay_due": True, "docker_root": False,
+            "twice": collections.OrderedDict(),    # (dueño, id, nombre) → (por dónde se vio, cuándo)
             "owned": 0, "unowned": 0, "box_queries": 0, "seen": 0, "kept": 0}
 
 
@@ -131,16 +154,17 @@ def _quiet(owner) -> bool:
     return isinstance(owner, str) and (owner.startswith((UNOWNED, "network:")) or owner in _state["crowd"])
 
 
-def note(uid, packet: bytes, now: float | None = None, quiet: bool = False) -> None:
-    """Una consulta que manda este host."""
+def note(uid, packet: bytes, now: float | None = None, quiet: bool = False, relay: bool = False) -> None:
+    """Una consulta que manda este host. `relay`: la manda el servicio de un gestor de contenedores (lo dice la regla)."""
     now = time.time() if now is None else now
     q = dnstunnel.query_of(packet)
     if not q:
         return
     with _lock:
-        if uid in _state["forwarders"] or uid in _state["also"]:
+        if relay or uid in _state["forwarders"] or \
+                uid in _state["also"] and not (uid == 0 and _state["docker_root"] and _marked(now)):
             dnstunnel.note_sent(packet, now)       # su respuesta puede llegar antes de saber de quién es
-            _hold(uid, q, packet, now, quiet)
+            _hold(uid, q, packet, now, quiet, relay=relay)
             return
         dnstunnel.note_query(uid, packet, now, quiet=quiet)
         remember(q[1], uid, now, True)
@@ -160,11 +184,18 @@ def note_box(iif, mac, packet: bytes, now: float | None = None) -> None:
     # si no, no es de un contenedor (una máquina virtual en ese puente)
 
 
-def _of_box(owner: str, packet: bytes, now: float) -> None:
+def _of_box(owner: str, packet: bytes, now: float, seen_by: str = "host") -> None:
     q = dnstunnel.query_of(packet)
     if not q:
         return
     with _lock:
+        twice = _state["twice"]
+        before = twice.get((owner, q[0], q[1]))    # recién nacido, lo ven a la vez el gate y las reglas del host
+        if before and before[0] != seen_by and abs(now - before[1]) <= TWICE_S:
+            return
+        twice[(owner, q[0], q[1])] = (seen_by, now)
+        while len(twice) > TWICE_MAX:
+            twice.popitem(last=False)
         _state["box_queries"] += 1
         if owner in _state["relays"]:
             _hold(owner, q, packet, now, False)
@@ -226,8 +257,8 @@ def _aliases(packet: bytes) -> list[str]:
 
 
 # ── las que esperan ──────────────────────────────────────────────────────────
-def _hold(via, q: tuple, packet: bytes, at: float, quiet: bool, net=None) -> None:
-    held = {"via": via, "q": q, "packet": packet, "at": at, "quiet": quiet, "rcode": None, "net": net}
+def _hold(via, q: tuple, packet: bytes, at: float, quiet: bool, net=None, relay: bool = False) -> None:
+    held = {"via": via, "q": q, "packet": packet, "at": at, "quiet": quiet, "rcode": None, "net": net, "relay": relay}
     _state["wait"].append(held)
     _state["answers"][(q[0], q[1])] = held
     while len(_state["wait"]) > WAIT_MAX:
@@ -239,14 +270,20 @@ def _fallback(held: dict):
     via = held["via"]
     if isinstance(via, str):
         return UNOWNED + via
-    if via in _state["forwarders"]:
+    if held["relay"] or via in _state["forwarders"]:
         return UNOWNED + (dnstunnel._user(via) or str(via))
     missed = _state["lost_from"] - SLACK_S <= held["at"] <= _state["lost_until"]
-    docker = _arriving(held["at"]) or _state["embedded"] and (missed or not _state["boxes_ok"])   # también por el stub local
+    docker = not _marked(held["at"]) and (_arriving(held["at"]) or
+                                          _state["embedded"] and (missed or not _state["boxes_ok"]))   # también por el stub local
     helper = _state["root_forwards"] or _state["helper_root"] and (missed or not _state["clients_ok"])
     if via == 0 and (docker or helper and not _loop(held["packet"])):
         return UNOWNED + "root"
     return via
+
+
+def _marked(at: float) -> bool:
+    """¿Decían ya entonces las reglas qué manda Docker? Lo demás de root es suyo."""
+    return _state["marks_from"] is not None and at >= _state["marks_from"]
 
 
 def _arriving(at: float) -> bool:
@@ -304,26 +341,34 @@ def settle(now: float | None = None, ask=None) -> None:
     wait = _state["wait"]
     mono, boxes = time.monotonic(), sorted(_state["boxes"])
     since = mono - _state["pulled"]
-    if since >= PULL_EVERY_S and (_state["sent"] != boxes or wait and now - wait[0]["at"] >= HOLD_S) or \
+    stale = _state["sent"] != boxes and (boxes or _state["told"] != [])    # sin contenedores, el gate ya lo sabe
+    if since >= PULL_EVERY_S and (stale or wait and now - wait[0]["at"] >= HOLD_S) or \
             boxes and since >= PULL_BOXES_S:
         _pull(ask or _ask_gate, mono, now)
     if mono - _state["net_at"] >= NET_AGAIN_S and any(h["net"] for h in wait):
         from arx.modules import boxnet
         _state.update(net_at=mono, looked=now)
         boxnet.look()
-    if _state["gap"] is not None and (_state["sent"] == boxes or not boxes) and all(n > 1 for n, _at in _state["news"].values()):
+    if _state["gap"] is not None and _state["clean"] and (_state["sent"] == boxes or not boxes) and \
+            all(n > 1 for n, _at in _state["news"].values()):
         _state["gaps"].append((_state["gap"], now))
         _state["gap"] = None
     down = not _state["clients_ok"] and not _state["boxes_ok"]
     with _lock:
-        while wait and _due(wait[0], now, down):
-            _decide(wait.popleft())
+        due, later = [], []                        # una que aún espera no retiene a las siguientes
+        for held in wait:
+            (due if _due(held, now, down) else later).append(held)
+        if due:
+            wait.clear()
+            wait.extend(later)
+        for held in due:
+            _decide(held)
 
 
 def _due(held: dict, now: float, down: bool) -> bool:
     """¿Ya se puede decir de quién es, o no merece esperar más?"""
     age = now - held["at"]
-    if age < HOLD_S or held["via"] == 0 and _state["checked"] is not None and _state["checked"] < held["at"] and age < NET_WAIT_S:
+    if age < HOLD_S or held["via"] == 0 and not held["relay"] and not _marked(held["at"]) and _state["checked"] is not None and _state["checked"] < held["at"] and age < NET_WAIT_S:
         return False                               # de root: puede ser de Docker por un contenedor que aún no se ha visto
     if held["net"] and age < NET_WAIT_S:
         if _state["looked"] < held["at"]:
@@ -357,7 +402,7 @@ def _pull(ask, mono: float, now: float) -> None:
             _state.update(gate_down=mono, clients_ok=False, boxes_ok=False, sent=None,
                           gate_why={"gate": str(why or "no answer")[:200]})
             return
-        _state["sent"] = boxes
+        _state["sent"] = _state["told"] = boxes
         shift = time.time() - time.monotonic()
         with _lock:
             for ev in got.get("events") or []:
@@ -380,11 +425,12 @@ def _pull(ask, mono: float, now: float) -> None:
 
 
 def _event(ev: dict, at: float) -> None:
-    owner = _state["ids"].get(ev.get("cgroup"))
+    cg = ev.get("cgroup")
+    owner = _state["ids"].get(cg) or _state["gone"].get(cg, (None,))[0]
     if "packet" in ev:
         packet = base64.b64decode(ev["packet"])
         if dnstunnel.query_of(packet):
-            _of_box(owner or UNOWNED + "container", packet, at)
+            _of_box(owner or UNOWNED + "container", packet, at, "gate")
         else:
             note_answer(packet)
         return
@@ -457,11 +503,14 @@ def _cgroup_ids(box: str, most: int = 64) -> list[int]:
     return out[:most]
 
 
-def _inside(path: str) -> list[tuple[str, int]]:
+def _inside(path: str, sure: bool = False) -> list[tuple[str, int]]:
+    """[(ruta, id)] de los cgroups que cuelgan de ese. `sure`: que no se haya podido mirar no es lo mismo que no haber nada."""
     from arx.modules import selfprotect
     try:
         return sorted((f"{path}/{name}", ino) for name, isdir, ino in selfprotect._cg_entries(path) if isdir)
-    except OSError:                                # terminó entre medias
+    except OSError as err:                         # terminó entre medias
+        if sure and err.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENODEV):
+            raise
         return []
 
 
@@ -470,21 +519,99 @@ def _scopes() -> set[str]:
     from arx.modules import containers, selfprotect
     root = selfprotect.CGROUP_ROOT
     tops = [f"{root}/{t}" for t in ("system.slice", "machine.slice", "docker", "libpod_parent")]
-    for user, _ino in _inside(f"{root}/user.slice"):
+    for user, _ino in _inside(f"{root}/user.slice", True):
         uid = user.rpartition("/user-")[2].removesuffix(".slice")
         if uid.isdigit():                          # sin root: los de cada cuenta
             tops += [f"{user}/user@{uid}.service/{t}" for t in ("user.slice", "app.slice")]
-    found = {p[len(root) + 1:] for t in tops for p, _ino in _inside(t)}
+    found = {p[len(root) + 1:] for t in tops for p, _ino in _inside(t, True)}
     return {p for p in found if containers.identify(p)}
+
+
+def born(rel: str) -> None:
+    """Un cgroup que nace (`cgnames`, desde su hilo; "": se perdió algún aviso): si es de un contenedor o de un gestor, despierta."""
+    from arx.modules import containers
+    name = rel.rpartition("/")[2]
+    if any(name == p.rpartition("/")[2] for p in RELAYS):
+        _state.update(manager=True, relay_due=True)
+    elif rel and not containers.identify(rel):
+        return
+    _state["woken"] = True
+    _ring_bell()
+
+
+_bell: list[int] = []
+
+
+def bell() -> int:
+    """El extremo que se puede leer cuando algo despierta a quien escucha."""
+    if not _bell:
+        _bell.extend(os.pipe())
+        for fd in _bell:
+            os.set_blocking(fd, False)
+    return _bell[0]
+
+
+def _ring_bell() -> None:
+    if _bell:
+        try:
+            os.write(_bell[1], b"!")
+        except OSError:                            # llena: ya está avisado
+            pass
+
+
+def hush() -> None:
+    try:
+        os.read(bell(), 4096)
+    except OSError:
+        pass
+
+
+def pause() -> float:
+    """Lo que puede esperar quien escucha antes de volver a mirar."""
+    return LIGHT_S if _state["woken"] else 1.0
+
+
+def _watched() -> bool:
+    """¿Avisa el núcleo de los contenedores que nacen?"""
+    from arx.modules import cgnames
+    return cgnames._state["thread"] is not None and cgnames._state["born"] is born
+
+
+def _newborn(paths: list[str], mono: float) -> None:
+    """Los recién nacidos se le dicen al gate antes de tener procesos: así ve también lo primero que preguntan."""
+    from arx.modules import boxnet, selfprotect
+    young, boxes, ids = dict(_state["young"]), dict(_state["boxes"]), dict(_state["ids"])
+    for p in paths:
+        if len(boxes) >= BOXES_MAX:
+            break
+        try:
+            ino, owner = selfprotect._cg_stat(f"{selfprotect.CGROUP_ROOT}/{p}").st_ino, boxnet.owner_at(p)[0]
+        except OSError:                            # ya se fue
+            continue
+        young[p], boxes[p], ids[ino] = (owner, ino, mono), owner, owner
+    with _lock:
+        _state.update(young=young, boxes=boxes, ids=ids, pulled=float("-inf"))
 
 
 def arrived(mono: float | None = None, now: float | None = None) -> bool:
     """¿Hay un contenedor nuevo? Se dice dos veces: al verlo, y NEWS_AGAIN_S después, ya con su red puesta."""
     mono = time.monotonic() if mono is None else mono
-    if mono - _state["news_at"] < NEWS_S:
-        return False
+    now = time.time() if now is None else now
     old = _state["news"]
-    news = {p: old.get(p, (0, mono)) for p in _scopes()}
+    woken = _state["woken"] and mono - _state["light_at"] >= LIGHT_S
+    if woken:
+        _state.update(woken=False, light_at=mono)
+    elif mono - _state["news_at"] < NEWS_S:
+        return False
+    elif not old and _state["gap"] is None and not _state["manager"] and _watched():
+        _state.update(news_at=mono, checked=now)   # el núcleo habría avisado
+        return False
+    try:
+        news = {p: old.get(p, (0, mono)) for p in _scopes()}
+    except OSError as err:                         # no se pudo mirar: vale lo de la vez anterior
+        vitals.swallowed("dnsowner.scopes", err)
+        _state.update(news_at=mono, clean=False)
+        return False
     came = False
     if os.path.exists(DOCKER_SOCK):                # uno que llegó y se fue entre dos miradas solo deja el aviso de su red
         from arx.modules import boxnet
@@ -492,12 +619,22 @@ def arrived(mono: float | None = None, now: float | None = None) -> bool:
             came = boxnet.link_came()
         except OSError as err:
             vitals.swallowed("dnsowner.links", err)
-    if _state["gap"] is None and (came or any(p not in old for p in news)):
+    fresh = [p for p in news if p not in old]
+    if _state["gap"] is None and (came or fresh):
         _state["gap"] = float("-inf") if _state["checked"] is None else _state["checked"]
-    _state.update(news=news, news_at=mono, checked=time.time() if now is None else now)
+    _state.update(news=news, news_at=mono, checked=now, clean=not came and news.keys() == old.keys())
+    if fresh:
+        _newborn(fresh, mono)
+    if woken:
+        _state["news_at"] = mono - NEWS_S + SOON_S
+        return False
+    if mono - _state["heavy_at"] < NEWS_S:
+        return False
     due = [p for p, (times, at) in news.items() if times == 0 or times == 1 and mono - at >= NEWS_AGAIN_S]
     for p in due:
         news[p] = (news[p][0] + 1, mono)
+    if due:
+        _state["heavy_at"] = mono
     return bool(due)
 
 
@@ -513,7 +650,8 @@ def look() -> None:
     seen_here = {ns for ns, (n, *_x) in boxnet._state["who"].items() if n in cables}
     service = {u for u in held if 0 < u < 1000 or 61184 <= u <= 65519}    # el resto, cuentas de personas: responden de lo suyo
     also, boxes, ids, crowd, relays, embedded, tables = held - service - {0}, {}, {}, set(), set(), False, {}
-    for box, (pid, ns) in sorted(_running().items()):
+    running = _running()
+    for box, (pid, ns) in sorted(running.items()):
         try:
             owner = boxnet._owner(pid)[0]
             for n in _cgroup_ids(box):
@@ -538,14 +676,42 @@ def look() -> None:
             m = re.search(r"(?:^|/)user-(\d+)\.slice(?:/|$)", box)
             if m:
                 also.add(int(m[1]))
+    mono = time.monotonic()
+    young = {p: y for p, y in _state["young"].items() if mono - y[2] < NEWS_AGAIN_S and p not in running}
+    for p, (owner, ino, _at) in young.items():     # nacieron y aún no tienen procesos
+        boxes[p] = ids[ino] = owner
     kept = dict(sorted(boxes.items())[:BOXES_MAX])
-    if 0 in held or root_helper or embedded or os.path.exists(DOCKER_SOCK):
+    docker = os.path.exists(DOCKER_SOCK)
+    if 0 in held or root_helper or embedded or docker:
         also.add(0)
+    gone = {n: x for n, x in _state["gone"].items() if mono - x[1] < GONE_S and n not in ids}
+    gone.update((n, (owner, mono)) for n, owner in _state["ids"].items() if n not in ids)
+    dnstunnel.box_search(_search_of(running))
     with _lock:
         _state.update(forwarders=frozenset(fwd | service), also=frozenset(also), root_forwards=0 in held,
                       helper_root=root_helper, embedded=embedded, boxes=kept, left_out=len(boxes) - len(kept), ids=ids,
-                      crowd=frozenset(crowd), relays=frozenset(relays), sent=None)
+                      crowd=frozenset(crowd), relays=frozenset(relays), sent=None, young=young, gone=gone, manager=docker,
+                      docker_root=0 not in held and not root_helper)
     _count()
+
+
+def _search_of(boxes) -> set[str]:
+    """Los sufijos de búsqueda que el administrador dio a cada contenedor de Docker, de su configuración en el host. El resolv.conf de
+    dentro no vale: lo puede escribir el propio contenedor."""
+    import json
+    from arx.modules import containers
+    out: set[str] = set()
+    for box in boxes:
+        got = containers.identify(box) or {}
+        if got.get("runtime") != "docker":
+            continue
+        try:
+            conf = json.loads(containers._read(f"{containers.DOCKER_ROOT}/{got['id']}/hostconfig.json", READ_MAX) or "{}")
+        except ValueError:
+            continue
+        found = conf.get("DnsSearch") if isinstance(conf, dict) else None
+        out.update(str(x).strip(".").lower() for x in (found if isinstance(found, list) else [])[:6])
+    return out
 
 
 def _count() -> None:
@@ -580,6 +746,74 @@ def rules_text(present: str, group: int) -> str:
         for match in (f"udp {port} 53", f"tcp {port} 53 tcp flags & psh == psh"):
             lines.append(f"add rule inet arx {chain} {side} @{BOX_IF} {match} jump {to} comment \"{TAG}\"")
     return "\n".join(lines) + "\n"
+
+
+def relay_paths() -> dict[str, int]:
+    """{cgroup: id} de los servicios en marcha que mandan al DNS lo que les piden los contenedores."""
+    from arx.modules import containers, exfil
+    paths = list(RELAYS)
+    for path, comm in RELAY_PIDS:
+        pid = _pid_in(path, comm)
+        cg = (textlines(containers._cgroup(pid)) or [""])[-1].split("::", 1)[-1].strip("/") if pid else ""
+        if _SERVICE.fullmatch(cg):
+            paths.append(cg)
+    inos = {p: exfil.cgroup_ino(p) for p in dict.fromkeys(paths)}
+    return {p: i for p, i in inos.items() if i is not None}
+
+
+def _pid_in(path: str, comm: str) -> int | None:
+    from arx.modules import containers
+    text = (containers._read(path, 32) or "").strip()
+    if text.isdigit() and (containers._read(f"{containers.PROC_ROOT}/{text}/comm", 64) or "").strip() == comm:
+        return int(text)
+    return None
+
+
+def relay_plan(present: str, paths: dict[str, int], group: int) -> tuple[str, dict[str, str]]:
+    """(lo común, {servicio: su orden, vacía si ya está}). La regla va delante de las de `dnstunnel` y no vuelve a ellas: lo que
+    pasa de su límite tampoco se le cuenta a root. nft la guarda con el id del cgroup: si el servicio vuelve a arrancar, se rehace."""
+    from arx.modules.dnstunnel import CHAIN, RATE_EACH
+    from arx.modules.exfil import level_of
+    from arx.modules.netcover import rule_handles
+    if f"chain {CHAIN} " not in present:
+        return "", {}
+    lines, have = [], set()
+    for c, h, t in rule_handles(present, lambda t: _RELAY_MARK.search(t) is not None):
+        ino = int(_RELAY_MARK.search(t)[1])
+        if ino in paths.values() and ino not in have:
+            have.add(ino)
+        else:
+            lines.append(f"delete rule inet arx {c} handle {h}")
+    if f'log prefix "{PREFIX_RELAY}"' not in present:
+        lines += [f"add chain inet arx {CHAIN}f",
+                  f"add rule inet arx {CHAIN}f limit rate {RATE_EACH} log prefix \"{PREFIX_RELAY}\" group {group}"]
+    per = {p: "" if ino in have else f'insert rule inet arx {CHAIN} socket cgroupv2 level {level_of(p)} "{p}" goto {CHAIN}f '
+                                     f'comment "arxdnsf {ino}"\n' for p, ino in paths.items()}
+    return "\n".join(lines) + ("\n" if lines else ""), per
+
+
+def marked(marks: dict[str, int], now: float | None = None) -> None:
+    """Qué servicios distinguen ya las reglas. Entre la última vez que estaba al día y ahora, no se sabía."""
+    now = time.time() if now is None else now
+    from arx.modules import containers
+    pid = _pid_in(*RELAY_PIDS[0])
+    if pid:
+        cg = (textlines(containers._cgroup(pid)) or [""])[-1].split("::", 1)[-1].strip("/")
+        ok = any(cg == p or cg.startswith(p + "/") for p in marks)
+    else:
+        ok = any(p in marks for p in DOCKERS)
+    known = now + DRAIN_S                          # lo que ya esperaba en la cola pasó antes que la regla
+    with _lock:
+        if marks != _state["marks"]:
+            _state["gaps"].append((_state["marks_at"], known))
+            _state["marks_from"] = None
+        _state.update(marks=dict(marks), marks_at=now,
+                      marks_from=None if not ok else known if _state["marks_from"] is None else _state["marks_from"])
+
+
+def unmarked() -> None:
+    """Las reglas se han vuelto a poner: las de los servicios, también."""
+    _state.update(marks={}, marks_from=None, relay_due=True)
 
 
 # ── cómo se dice ─────────────────────────────────────────────────────────────

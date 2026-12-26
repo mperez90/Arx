@@ -390,8 +390,10 @@ class Asked:
             got = containers.identify(str(box)) if isinstance(box, str) and ".." not in box.split("/") else None
             if got and got["cgroup"] == box.strip("/"):
                 want.append(got["cgroup"])
-        for box in [x for x in self.links if x not in want]:
-            _close(self.links.pop(box))
+        with self.lock:
+            old = [self.links.pop(x) for x in list(self.links) if x not in want]
+        for links in old:
+            _close(links)
         self.gone = 0
         if self.progs:
             self.why.pop("boxes", None)
@@ -406,21 +408,26 @@ class Asked:
                         links.append(ownmark._link(fd, cg, kind))
                 finally:
                     os.close(cg)
-                self.links[box] = links
+                with self.lock:
+                    self.links[box] = links
             except (OSError, ValueError) as e:
                 _close(links)
                 if isinstance(e, FileNotFoundError):           # el contenedor ya se fue
                     self.gone += 1
                     continue
                 self.why["boxes"] = f"{type(e).__name__}: {str(e)[:200]}"
-        return sorted(self.links)
+        return sorted(list(self.links))
 
     def take(self, since: int) -> dict:
         """Lo que llegó después de `since`, hasta lo que cabe en una respuesta; `more`: queda más."""
         out, size, last = [], 0, since
         with self.lock:
+            if self.ring is None:                              # se está cerrando
+                return {"ok": False, "why": "closing"}
+            before, since = since, since if since <= self.seq else 0
+            last = since                                       # quien pregunta iba por delante: el gate volvió a empezar
             first = self.kept[0][0] if self.kept else self.seq + 1
-            gone = max(0, first - 1 - since) if since else 0
+            gone = max(0, first - 1 - since) if since or before else 0
             for seq, got in self.kept:
                 if seq <= since:
                     continue
@@ -433,27 +440,30 @@ class Asked:
                 out.append(ev)
                 last = seq
             return {"ok": True, "events": out, "last": last if out else self.seq, "more": bool(out) and last < self.seq,
-                    "lost": self.ring.lost() + gone, **self.status()}
+                    "lost": self.ring.lost() + gone + (before > since), **self.status()}
 
     def status(self) -> dict:
         return {"clients": self.clients, "boxes": len(self.links), "gone": self.gone, "can_box": bool(self.progs), "why": dict(self.why)}
 
     def own_fds(self) -> list[int]:
-        ring = [self.ring.fd, self.ring.lost_fd] if self.ring is not None else []
-        return [fd for fd in [*ring, *self.fds, *(x for v in self.links.values() for x in v)] if fd >= 0]
+        r = self.ring
+        ring = [r.fd, r.lost_fd] if r is not None else []
+        return [fd for fd in [*ring, *list(self.fds), *(x for v in list(self.links.values()) for x in v)] if fd >= 0]
 
     def close(self) -> None:
-        for links in self.links.values():
+        with self.lock:
+            old, self.links = list(self.links.values()), {}
+        for links in old:
             _close(links)
-        self.links = {}
         if self.disp is not None:
             self.disp.stop()
             self.disp = None
         _close(self.fds)
         self.fds = []
-        if self.ring is not None:
-            self.ring.close()
-            self.ring = None
+        with self.lock:
+            ring, self.ring = self.ring, None
+        if ring is not None:
+            ring.close()
 
 
 def _close(fds: list[int]) -> None:

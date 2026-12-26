@@ -219,7 +219,7 @@ class Whose(Boxes):
         self.links.append(link(13, "veth9", "veth", 3, 7))               # sin ningún proceso dentro
         for t in (0, 60, 120):
             boxnet.look(t)
-        self.assertEqual(self.scans, [90.0, 0, 90.0, 90.0])
+        self.assertEqual(self.scans, [90.0, boxnet.FIND_S, 90.0, 90.0])
         self.fdb.append(neighbour(13, "02:00:00:00:00:09"))
         boxnet.look(180)
         self.assertEqual(boxnet.who("docker0", "02:00:00:00:00:09", 180)[0], "network:docker0")
@@ -230,12 +230,12 @@ class Whose(Boxes):
         boxnet.look(0)
         self.spaces["net:[9]"], self.nsid[109], self.owner[109] = 109, 7, ("image:new", "imagen nueva")
         boxnet.look(2)
-        self.assertEqual(self.scans, [90.0, 0, 90.0])                    # la lista guardada ya lo trae
+        self.assertEqual(self.scans, [90.0, boxnet.FIND_S, 90.0])                    # la lista guardada ya lo trae
         self.assertEqual(boxnet.who("docker0", "02:00:00:00:00:09", 2)[0], "image:new")
         self.links.append(link(14, "veth10", "veth", 3, 8))
         for t in (4, 6, 8, 60):
             boxnet.look(t)
-        self.assertEqual(self.scans[3:], [90.0, 0, 90.0, 0, 90.0, 0, 90.0])
+        self.assertEqual(self.scans[3:], [90.0, boxnet.FIND_S, 90.0, boxnet.FIND_S, 90.0, boxnet.FIND_S, 90.0])
 
     def test_who_left_keeps_what_was_known(self):
         boxnet.look(0)

@@ -33,6 +33,7 @@ NETNSA_NSID, NETNSA_PID = 1, 2
 AF_BRIDGE = 7
 CABLES = frozenset(("veth", "netkit"))
 LOST_S = 30.0                 # lo que puede tardar en verse el proceso de un contenedor que arranca
+FIND_S = 5.0             # como mucho cada tanto se recorren los procesos por una red sin dueño
 KEEP_S = 1800                 # lo que se recuerda dónde estaba una dirección: lo que duran sus bytes en el conjunto del núcleo
 PLACES_MAX = 8192
 PORT_MAX = 256                # direcciones que se apuntan de un contenedor: usa una, y lo de más no quita el sitio a los demás
@@ -152,6 +153,12 @@ def _owner(pid: int) -> tuple[str, str]:
     return imds.principal({"uid": os.stat(f"{containers.PROC_ROOT}/{int(pid)}").st_uid, "via": "host"}, path, netcover.image_of)
 
 
+def owner_at(path: str) -> tuple[str, str]:
+    """Lo mismo por la ruta de su cgroup, aún sin procesos."""
+    from arx.modules import imds, netcover
+    return imds.principal({"uid": None, "via": "host"}, path, netcover.image_of)
+
+
 def _there(ns: str, pid: int) -> bool:
     try:
         return os.readlink(f"/proc/{int(pid)}/ns/net") == ns
@@ -167,7 +174,7 @@ def _name_spaces(wanted: set[int], at: float) -> None:
     gone = [ns for ns, (_n, pid, *_w) in known.items() if not _there(ns, pid)]
     for ns in gone:
         known.pop(ns)
-    for within in (0,) if gone else (90.0, 0):
+    for within in (0,) if gone else (90.0, FIND_S):
         spaces = flowwatch.spaces(within)
         for ns in [ns for ns in known if ns not in spaces]:
             known.pop(ns)

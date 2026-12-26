@@ -279,8 +279,9 @@ class Tunnel(unittest.TestCase):
         text = dnstunnel.rules_text("", 9, quiet=[101, 110])
         q = ('meta skuid != @dns_quiet update @dns_rl { meta skuid limit rate 100/second burst 200 packets } '
              'log prefix "arxdnsq:" group 9')
-        self.assertIn(f"output udp dport 53 {q}", text)
-        self.assertIn(f"output tcp dport 53 tcp flags & psh == psh {q}", text)
+        self.assertIn(f"add rule inet arx dnsq {q}\n", text)
+        self.assertIn("output udp dport 53 jump dnsq\n", text)
+        self.assertIn("output tcp dport 53 tcp flags & psh == psh jump dnsq\n", text)
         # las respuestas, solo de una conversación que empezó este host
         self.assertIn("input ct state established ct direction reply udp sport 53 update @dns_rlr { socket cgroupv2 "
                       "level 2 limit rate", text)
@@ -291,9 +292,9 @@ class Tunnel(unittest.TestCase):
                       dnstunnel.rules_text("", 9, cgroup_key=False))
         self.assertNotIn("cgroupv2", dnstunnel.rules_text("", 9, cgroup_key=False))
         present = ("set dns_quiet {\nset dns_rl {\nset dns_rlr {\nset dns_rlq {\ntable inet arx {\n\tchain output {\n"
-                   f'\t\tudp dport 53 {q} # handle 5\n\t\ttcp dport 53 {q} # handle 6\n'
-                   '\t\tudp dport 53 meta skuid @dns_quiet update @dns_rlq { x } log prefix "arxdnsm:" # handle 9\n'
-                   '\t\ttcp dport 53 meta skuid @dns_quiet update @dns_rlq { x } log prefix "arxdnsm:" # handle 10\n'
+                   '\t\tudp dport 53 jump dnsq # handle 5\n\t\ttcp dport 53 jump dnsq # handle 6\n\t}\n\tchain dnsq {\n'
+                   f'\t\t{q} # handle 9\n'
+                   '\t\tmeta skuid @dns_quiet update @dns_rlq { x } log prefix "arxdnsm:" # handle 10\n'
                    '\t}\n\tchain input {\n'
                    '\t\tct state established ct direction reply udp sport 53 update @dns_rlr { x } '
                    'log prefix "arxdnsr:" # handle 7\n'
@@ -314,7 +315,7 @@ class Tunnel(unittest.TestCase):
         self.assertIn("delete rule inet arx output handle 21", text)
         self.assertIn("delete rule inet arx input handle 22", text)
         self.assertIn("add set inet arx dns_rl { type uid;", text)
-        self.assertEqual(text.count('log prefix "arxdnsq:"'), 2)
+        self.assertEqual(text.count('log prefix "arxdnsq:"'), 1)
 
 
 class DoH(unittest.TestCase):
