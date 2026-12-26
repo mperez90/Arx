@@ -22,6 +22,7 @@ on:
       - src/arx/modules/bpfgrant.py
       - src/arx/modules/bpflsm.py
       - src/arx/modules/coreguard.py
+      - src/arx/modules/corevouch.py
       - src/arx/modules/dnsasked.py
       - src/arx/modules/execscript.py
       - src/arx/modules/kbrake.py
@@ -54,6 +55,7 @@ on:
       - tests/test_0112_cgvista4_root.py
       - src/arx/modules/tlswire.py
       - tests/test_013_destinos_root.py
+      - tests/test_013_corevouch_root.py
       - tests/test_013_decisiones_nucleo_root.py
       - tests/test_013_escucha_root.py
       - src/arx/modules/bpfring.py
@@ -91,6 +93,7 @@ jobs:
             -k 'test_0112_nucleo_uso_root.*' \
             -k 'test_013_escucha_root.*' \
             -k 'test_013_destinos_root.*' \
+            -k 'test_013_corevouch_root.*' \
             -k 'test_013_decisiones_nucleo_root.*' \
             -k 'test_0112_cgvista4_root.ContainersStartWithEverythingOn.*' \
             -k 'test_0112_cgvista4_root.OnTheRealKernel.test_a_container_with_its_cgroup_namespace_does_not_remount_the_systems' \
