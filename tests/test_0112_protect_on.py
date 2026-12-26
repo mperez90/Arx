@@ -248,6 +248,29 @@ class RenewedWhileStillOff(unittest.TestCase):
                 self.assertIn("arx.service", self.said[0])
                 self.assertIn("sigue apagada", self.said[-1])
 
+    def test_refused_by_a_dropin_put_back_late_it_goes_on_without_it(self):
+        self.started("arx.service", True)
+        held, run_cmd = [True], self.run_cmd
+
+        def refuses(argv, **kw):
+            if argv[:2] == ["systemctl", "try-restart"] and held[0]:
+                self.done.append("refused")
+                return mock.Mock(returncode=1, stdout="")
+            return run_cmd(argv, **kw)
+        with mock.patch.object(selfprotect.runcmd, "run", refuses), \
+                mock.patch.object(selfprotect, "stop_refused", lambda units=None: (held[0] or units is None, [])), \
+                mock.patch.object(selfprotect, "remove_dropin", lambda: held.__setitem__(0, False) or True):
+            self.assertEqual(self.turn_on(), 0, self.said)
+        self.assertEqual(self.done[:3], ["refused", "arx.service", "on"])
+
+    def test_not_restarted_for_another_reason_is_said_at_once(self):
+        self.started("arx.service", True)
+        with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: mock.Mock(returncode=1, stdout="")), \
+                mock.patch.object(selfprotect, "RENEW_WAIT_S", 3600):
+            self.assertEqual(self.turn_on(), 1)
+        self.assertIn("systemd no reinició arx.service", self.said[0])
+        self.assertFalse(self.disk["protect"]["enabled"])
+
     def test_on_but_a_restart_did_not_finish_is_not_a_done(self):
         self.hangs = {"arx-gate.service"}
         self.assertEqual(self.turn_on(), 1)

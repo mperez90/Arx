@@ -30,6 +30,8 @@ cleanup() {
     systemctl disable --now arx arx-gate >/dev/null 2>&1
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
     rm -rf /etc/arx /var/lib/arx /run/arx "$WORK"
+    # con el gate parado y sin permiso, el paquete no se deja quitar; ya sin su configuración, sí
+    ! dpkg -s arx >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
     rm -f /var/tmp/arxlab-lastwin "/root/lab-totp-$ARX_LAB_ACCT"
     nft delete table inet arx 2>/dev/null; systemctl daemon-reload
 }
@@ -113,7 +115,63 @@ REST=$(denials rest) || REST="no se pudo leer"
 if [ -z "$REST" ]; then pass "ninguna otra negativa: a Arx no se le niega nada"; else
     fail "ninguna otra negativa: a Arx no se le niega nada"; echo "      guardián $GUARD"; head -10 <<<"$REST"; fi
 
+step "un servicio con su propio /sys, y el bpffs del servidor"
+# systemd da a un servicio con PrivateNetwork=yes un /sys nuevo y quita antes el heredado, con su copia del bpffs (desde
+# systemd 257); unshare hace lo mismo con esa copia en cualquier systemd
+T2=$(date +%s)
+unmounts() {   # unmounts PID|others: las negativas de desmontar desde T2, las de ese proceso o las de los demás
+    apy "import json
+from arx import config
+from arx.modules import bpflsm
+who, t2 = sys.argv[1], float(sys.argv[2])
+one = int(sys.argv[3])
+for line in (config.state_dir() / 'gate_events.jsonl').read_text(errors='replace').splitlines():
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if e.get('action') == 'self_denied' and e.get('sig') == bpflsm.PIN_MARK and float(e.get('at') or 0) >= t2 and \
+            (e.get('sender') == one) == (who == 'one'):
+        print({k: e.get(k) for k in ('sender', 'comm', 'exe', 'sig', 'n')})" "$1" "$T2" "$(cat "$WORK/unmounter")"
+}
+set_there() { guarded && pinned; }
+check "con el conjunto puesto" set_there
+B=$(date +%s%N)
+check "arranca un servicio con PrivateNetwork=yes" systemd-run --quiet --wait -p PrivateNetwork=yes true
+echo "      $(systemctl --version | head -1): $((($(date +%s%N) - B) / 1000000)) ms"
+own_copy() { unshare -m --propagation slave sh -c 'umount /sys/fs/bpf && ! grep -q " /sys/fs/bpf " /proc/self/mountinfo'; }
+check "un proceso quita su copia del bpffs en su espacio de montajes" own_copy
+check "y el conjunto sigue fijado" pinned
+# testigo: el del servidor no se quita, y queda apuntado; lo que se hubiera negado antes ya se habría leído con esto
+bash -c 'echo $$ > "$1"; exec umount /sys/fs/bpf' _ "$WORK/unmounter" 2>/dev/null; RC=$?
+check "quitar el del servidor se niega" test "$RC" != 0
+check "y sigue montado, con el conjunto" pinned
+noted() { unmounts one | grep -q .; }
+check "queda apuntado" wait_for 90 noted
+REST=$(unmounts others) || REST="no se pudo leer"
+# testigo: la negativa del servidor, arriba, se leyó del mismo registro con la misma función
+if [ -z "$REST" ]; then pass "de las copias no se apunta ninguna negativa"; else
+    fail "de las copias no se apunta ninguna negativa"; head -5 <<<"$REST"; fi
+
 step "lo que dice arx doctor, y el registro"
+OWN=$(apy "import json
+from arx import config
+n = 0
+for line in (config.state_dir() / 'incidents.jsonl').read_text(errors='replace').splitlines():
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    n += 1
+    kind, said = e.get('finding_kind') or e.get('kind'), str(e.get('detail') or '')
+    if e.get('sev') in ('high', 'crit') and (kind == 'canary' or 'different Arx accounts' in said or 'own list' in said):
+        print(e.get('at'), e.get('sev'), kind, said[:200])
+if not n:
+    print('el registro no tiene ninguna línea')") || OWN="no se pudo leer"
+# apagar y encender con la cuenta, un reinicio del gate y lo que lee el propio Arx no son avisos graves
+# testigo: un registro sin líneas no pasa
+if [ -z "$OWN" ]; then pass "ningún aviso grave por lo que hace el propio Arx"; else
+    fail "ningún aviso grave por lo que hace el propio Arx"; head -8 <<<"$OWN"; fi
 arx doctor --json > "$WORK/doctor.json" 2>/dev/null
 doctor_ok() { python3 - "$WORK/doctor.json" "$1" <<'P'
 import json, sys

@@ -516,9 +516,12 @@ def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]
     _state["bpf_told"] &= current
     if held:
         own = own_pids if own_pids is not None else {os.getpid()}
-        for prog, pids in sorted(bpf_held().items()):
-            if prog in current or set(pids) <= own:
-                continue
+        missing = {prog: pids for prog, pids in bpf_held().items() if prog not in current and not set(pids) <= own}
+        if missing:   # cargado después de la lista (systemd, al arrancar un servicio): se vuelve a pedir, y a mirar
+            again, still = bpf_prog_ids(), bpf_held()
+            missing = {} if again is None else {prog: still[prog] for prog in missing if prog in still and
+                                                prog not in again and not set(still[prog]) <= own}
+        for prog, pids in sorted(missing.items()):
             comm = _read(f"{PROC}/{pids[0]}/comm", 64).strip() or "?"
             out.append(_finding(
                 "rootkit_bpf", "crit",

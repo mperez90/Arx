@@ -20,6 +20,7 @@ import hashlib
 import os
 import re
 import secrets
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -297,7 +298,7 @@ def audit_fields(ev: list[str]) -> dict | None:
         op = "read"
     auid = sc.get("auid") if sc.get("auid") not in (None, "", "4294967295", "-1") else None
     ses = sc.get("ses") if sc.get("ses") not in (None, "", "4294967295", "-1") else None
-    return {"ts": ts, "pid": sc.get("pid"), "uid": sc.get("uid"), "auid": auid, "ses": ses, "exe": sc.get("exe"),
+    return {"ts": ts, "pid": sc.get("pid"), "ppid": sc.get("ppid"), "uid": sc.get("uid"), "auid": auid, "ses": ses, "exe": sc.get("exe"),
             "comm": sc.get("comm"), "success": sc.get("success"), "names": names, "op": op}
 
 
@@ -319,9 +320,11 @@ def _session_origin(auid, ses) -> str | None:
 def own_event(a: dict) -> bool:
     """H13 y X1 (verificación final): lo que hace el propio Arx no es un acceso de nadie. Arx no se reconoce por su
     nombre (cualquier root se llama «arx» con prctl o un enlace): solo el pid del guardián, o el de una CLI que se hizo
-    cargo sin él, en su ventana y para lo de antes de que el guardián arrancara (canaryops)."""
+    cargo sin él, en su ventana y para lo de antes de que el guardián arrancara (canaryops). Y el proceso que lee
+    ficheros por él (fsworker): un hijo suyo con su mismo intérprete."""
     from arx.modules import canaryops
-    return canaryops.own(a.get("pid"), a.get("ts"))
+    return canaryops.own(a.get("pid"), a.get("ts")) or \
+        (a.get("exe") == os.path.realpath(sys.executable or "/") and canaryops.own(a.get("ppid"), a.get("ts")))
 
 
 def who_of(a: dict) -> str:

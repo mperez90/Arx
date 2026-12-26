@@ -248,6 +248,31 @@ class AGitThatIsGone(GitKeepsItsStore):
         self.assertEqual(len(ransomware._git_runs), ransomware.GIT_RUNS_MAX)
 
 
+class WhatArxReads(unittest.TestCase):
+    """The process that reads files for the guard leaves their time of reading as it was."""
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "O_NOATIME, on Linux")
+    def test_its_descriptor_does_not_touch_the_time(self):
+        import fcntl
+        from arx.modules import fsworker
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"x" * 10)
+            f.flush()
+            seen, fstat = [], os.fstat
+            with mock.patch.object(fsworker.os, "fstat",
+                                   lambda fd: seen.append(fcntl.fcntl(fd, fcntl.F_GETFL)) or fstat(fd)):
+                self.assertEqual(fsworker._do({"op": "hash", "path": f.name})[0]["size"], 10)
+            self.assertTrue(seen[-1] & os.O_NOATIME)
+
+    def test_where_it_cannot_be_asked_it_reads_the_same(self):
+        from arx.modules import fsworker
+        with tempfile.TemporaryFile() as f:
+            fsworker._no_atime(f.fileno())
+            fd = os.dup(f.fileno())
+        os.close(fd)
+        fsworker._no_atime(fd)
+
+
 class TheRunner(unittest.TestCase):
     def test_no_module_sets_the_folders_of_arx_when_it_is_imported(self):
         """Every module is imported before the first test runs: a folder set then would be the one of all the others."""

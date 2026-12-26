@@ -424,6 +424,10 @@ class Severity(Base):
                  f'auid=1000 uid=0 ses=3 comm="arx" exe="/usr/bin/python3.12" key="arx_canary"',
                  f'type=PATH msg=audit({t}.0:9): item=1 name="{self.c["path"]}" nametype=CREATE']
         self.assertFalse(canaries.own_event(canaries.audit_fields(spoof)))
+        exe = os.path.realpath(sys.executable)
+        for ppid, prog, mine in ((os.getpid(), exe, True), (os.getpid(), "/usr/bin/cat", False), (os.getpid() + 7, exe, False)):
+            ev = [spoof[0].replace(" auid=", f" ppid={ppid} auid=").replace("/usr/bin/python3.12", prog), spoof[1]]
+            self.assertEqual(canaries.own_event(canaries.audit_fields(ev)), mine, "solo su auxiliar de ficheros")
         canaries.note_audit([spoof])
         self.assertEqual(self.echo_canaries()[0]["local"][-1]["what"], "modified")
         key = [spoof[0].replace('key="arx_canary"', 'key="arx_canarykey"').replace("a2=241", "a2=0"),
