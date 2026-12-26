@@ -135,7 +135,8 @@ T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 # O-N1: el permiso solo cuenta para bajar de versión: a una mayor que la instalada no se pregunta (con cuentas, un Arx
 # colgado impediría instalar la que lo arregla). Si no se sabe la instalada, se pregunta. La sonda (--help) que no
 # contesta cuenta como la consulta.
-governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json \\
+  || grep -qsE '"governs": *true|"accounts_since": *[0-9]' /var/lib/arx/gate-auth.json; }   # también lo que selló el gate
 @ARX_RECOVERY_CHECK@
 if [ "\$1" -ge 2 ]; then
   rc=0; arx_recovery_check || rc=\$?
@@ -311,7 +312,8 @@ exit 0
 # unidades, drop-ins y tabla nft se van (como el prerm del .deb)
 # rc14: quitar Arx, solo con el permiso de una cuenta (sudo arx authorize-upgrade --remove). Solo «negado» (3) aborta
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
-governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json \\
+  || grep -qsE '"governs": *true|"accounts_since": *[0-9]' /var/lib/arx/gate-auth.json; }   # también lo que selló el gate
 @ARX_PKG_STOP@
 if [ "\$1" -eq 0 ]; then
   rc=0; \$T /usr/bin/arx authorize-upgrade --check remove || rc=\$?
@@ -366,7 +368,8 @@ exit 0
 # una cuenta para esa versión vale (la versión, del paquete que tiene abierto este rpm); sin él, nada se toca y se niega
 [ -d /run/systemd/system ] || exit 0
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
-governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json \\
+  || grep -qsE '"governs": *true|"accounts_since": *[0-9]' /var/lib/arx/gate-auth.json; }   # también lo que selló el gate
 @ARX_PKG_STOP@
 rc=0; to=\$(\$T /usr/bin/arx authorize-upgrade --check upgrade) || rc=\$?
 if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
