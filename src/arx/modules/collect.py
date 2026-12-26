@@ -32,6 +32,7 @@ import time
 
 from arx.i18n import tr
 from arx.redact import printable
+from arx.modules.procnames import RPM_FRONTENDS
 
 SET = "data_gathering"
 PROC = "/proc"
@@ -499,7 +500,7 @@ def wrote(fd: int, pid: int, path: str, now: float | None = None) -> None:
             if p["who"]["pid"] == pid and p["who"]["start"] == who["start"] and p["kind"] != "read" and not p["out"]:
                 p.update(out=path, size=st.st_size, end=now)
                 return
-    if tool in ("apt", "apt-get", "dpkg", "dnf", "rpm", "dockerd", "containerd", "curl", "wget", "git", "logrotate"):
+    if tool in ("apt", "apt-get", "dpkg", *RPM_FRONTENDS, "rpm", "dockerd", "containerd", "curl", "wget", "git", "logrotate"):
         return                         # lo descargan o lo hacen de lo suyo
     _add(kind, who, tool, "other" if kind == "dump" else None, (), path, now, st.st_size)
 

@@ -37,6 +37,7 @@ import time
 from arx.i18n import tr
 from arx.modules import born, fanfd
 from arx.redact import printable
+from arx.modules.procnames import RPM_FRONTENDS
 
 SET = "dep_installs"
 TAIL_S = 600                  # lo que se sigue mirando después de acabar la instalación
@@ -83,7 +84,7 @@ _BARE = {"yarn", "bundle"}
 _LOOSE = {"run", "run-script", "exec", "x", "dlx", "start", "test", "t", "bench", "r", "rum", "create", "init", "runx", "tool"}
 _INSTALL_EVENTS = {"preinstall", "install", "postinstall", "prepare", "prepublish", "preprepare", "postprepare", "dependencies"}
 # un gestor del sistema tiene su propio detector (los guiones de mantenimiento): ahí se corta la herencia
-_SYSTEM_PM = {"apt", "apt-get", "aptitude", "dpkg", "dnf", "dnf5", "yum", "rpm", "zypper", "apk", "pacman", "snap", "flatpak"}
+_SYSTEM_PM = {"apt", "apt-get", "aptitude", "dpkg", *RPM_FRONTENDS, "rpm", "zypper", "apk", "pacman", "snap", "flatpak"}
 _COMPILERS = {"cc", "cc1", "cc1plus", "c++", "gcc", "g++", "clang", "clang++", "as", "ld", "ld.bfd", "ld.gold", "ld.lld", "lld", "collect2", "make",
               "gmake", "ninja", "cmake", "ar", "ranlib", "strip", "ccache", "sccache", "lto1", "lto-wrapper"}
 
