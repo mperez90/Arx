@@ -8,17 +8,29 @@ entre medias aparezcan o desaparezcan otros, o que Arx se reinicie.
     subdirectorios que ya se le conocen. Las firmas que se guardan tienen tope: el directorio que no cabe se lista en cada
     vuelta, y su padre también (si no, no se sabría que está ahí).
   · Los directorios de primer nivel se turnan: cada uno avanza SLICE y deja paso. Uno enorme no retrasa a los demás.
+  · Un directorio se olvida cuando ya no está, no cuando no se puede mirar. La raíz que falta o está vacía, y el directorio
+    que está vacío en otro dispositivo (un montaje que no está puesto), conservan AWAY_S lo que se sabía de ellos.
   · El gasto se cuenta en miradas: una por directorio, LIST_COST más si se lista y una por script.
 """
 from __future__ import annotations
 
 import os
 import stat
+import time
 
 from arx.modules import statsig
 
 SLICE = 4000        # lo que gasta seguido un directorio de primer nivel antes de dejar paso al siguiente
 LIST_COST = 4       # listar un directorio cuesta como mirar otros tantos
+AWAY_S = 7 * 86400  # lo que se conserva de una raíz o de un montaje que no está
+
+
+def _bare(d: str) -> bool:
+    try:
+        with os.scandir(d) as it:
+            return next(iter(it), None) is None
+    except OSError:
+        return False    # no se pudo mirar: no se sabe
 
 
 class Walk:
@@ -65,6 +77,7 @@ class Walk:
             x = todo.pop()
             todo += self._known_kids(x)
             self._kids.pop(x, None)
+            self.lap.get("gone", {}).pop(x, None)
             self.gone.append(x)
             if x in self.dirs:
                 del self.dirs[x]
@@ -72,6 +85,39 @@ class Walk:
                 self.changed = True
         if (near := self._kids.get(d.rpartition("/")[0])):
             near.discard(d)
+
+    def _away(self, d: str, st) -> bool:
+        """¿Lo que había en `d` falta solo de momento? `st`, lo que es ahora (None: no está). La raíz, si no está o se quedó
+        vacía; otro directorio, si está vacío y en otro dispositivo que cuando se firmó."""
+        gone = self.lap.setdefault("gone", {})
+        there = st is not None and stat.S_ISDIR(st.st_mode)
+        if d == self.root:
+            held = d in self.dirs and (not there or _bare(d))
+        else:
+            sig = self.dirs.get(d)
+            held = there and bool(sig) and sig.partition(":")[0] != str(st.st_dev) and _bare(d)
+        if not held:
+            gone.pop(d, None)
+            return False
+        now = time.time()
+        if now < gone.setdefault(d, now):
+            gone[d] = now       # el reloj se atrasó
+        if now - gone[d] >= AWAY_S:
+            return False
+        self.room = max(self.room, 1)       # y que nadie suelte sus ficheros por no haber sitio
+        return True
+
+    def _emptied(self, d: str) -> bool:
+        """¿Falta `d` porque lo que hay por encima falta o está vacío? Entonces lo decide la mirada a ese directorio."""
+        while d != self.root and d.startswith(self.root):
+            d = d.rpartition("/")[0]
+            try:
+                return stat.S_ISDIR(os.lstat(d).st_mode) and _bare(d)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                return True
+        return True
 
     def _list(self, d: str) -> tuple[list[str], list] | None:
         """(subdirectorios por nombre, entradas que interesan) de un directorio, o None si no se puede leer."""
@@ -93,13 +139,20 @@ class Walk:
         budget[0] -= 1
         try:
             st = os.lstat(d)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             st = None
+        except OSError:
+            self.room = max(self.room, 1)
+            return sorted(self._known_kids(d)), None    # sigue ahí, pero no se puede mirar
+        if st is None and d != self.root and self._emptied(d):
+            return [], None
+        cur = statsig.stamp(st) if st is not None else None
+        same = cur is not None and self.dirs.get(d) == cur
+        if not same and self._away(d, st):
+            return [], None
         if st is None or not stat.S_ISDIR(st.st_mode):
             self._drop(d)
             return [], None
-        cur = statsig.stamp(st)
-        same = cur is not None and self.dirs.get(d) == cur
         if same and not self.deep:
             return sorted(self._known_kids(d)), None
         budget[0] -= LIST_COST
@@ -147,6 +200,15 @@ class Walk:
         que mirar. Al terminarla, `lap["top"]` vuelve a None."""
         lap = self.lap
         lap.setdefault("late", {})
+        if lap.get("top") is not None:
+            try:
+                st = os.lstat(self.root)
+            except (FileNotFoundError, NotADirectoryError):
+                st = None
+            except OSError:
+                return self._put_off()
+            if self._away(self.root, st):
+                return self._put_off()
         if lap.get("top") is None:
             fresh = self.root not in self.dirs
             tops, entries = self._visit(self.root, budget)
@@ -171,6 +233,14 @@ class Walk:
                 self._orphans()
         if lap["top"] is not None:
             self._unfinished(tops)
+
+    def _put_off(self) -> None:
+        """La raíz falta a media vuelta: esta se deja, y lo que no se llegó a ver se listará en la siguiente."""
+        self.room = max(self.room, 1)
+        self._unfinished([])
+        self.lap["late"].clear()
+        self._stacks.clear()
+        self.lap["top"] = None
 
     def _unfinished(self, tops: list[str]) -> None:
         """Lo que queda por ver cuelga de directorios ya firmados: sin su firma, si se perdiera por dónde se iba se volverían

@@ -2,6 +2,7 @@
 trabajadores salen de los procesos y de la configuración con la que corren.
 Corre con:  python3 scripts/run_tests.py
 """
+import errno
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -1090,6 +1091,80 @@ class AWholeLap(Base):
         shutil.rmtree(self.root + "/a")
         self.lap(), self.lap()
         self.assertEqual(len(webroots.state()[self.root]["dirs"]), 20)
+
+    def test_a_root_that_is_away_keeps_what_was_known_for_a_while(self):
+        self.patch(webroots, "DIRS_MAX", 200)
+        self.lap(), self.lap()
+        known = {k: set(webroots.state()[self.root][k]) for k in ("dirs", "files")}
+        away = self.root + ".otro"
+        for empty in (False, True):
+            self.scan()                                                       # a media vuelta y al empezar otra
+            os.rename(self.root, away)
+            if empty:
+                os.mkdir(self.root)
+            for _i in range(3):
+                self.assertEqual(self.scan(), [])
+                self.assertEqual({k: set(webroots.state()[self.root][k]) for k in known}, known)
+            if empty:
+                os.rmdir(self.root)
+            os.rename(away, self.root)
+            self.assertEqual(self.lap()[1] + self.lap()[1], [])
+        os.rename(self.root, away)
+        self.lap()
+        later = time.time() + webwalk.AWAY_S + 1
+        self.patch(webwalk.time, "time", lambda: later)
+        self.lap()
+        s = webroots.state()[self.root]
+        self.assertEqual((len(s["dirs"]), len(s["files"])), (0, 0))
+
+    def test_a_directory_is_forgotten_when_it_is_gone_not_when_it_cannot_be_looked_at(self):
+        self.patch(webroots, "DIRS_MAX", 200)
+        self.lap(), self.lap()
+        known = set(webroots.state()[self.root]["files"])
+        real, err = os.lstat, [errno.EIO]
+
+        def lstat(path, *a, **k):
+            if str(path).startswith(self.root + "/a"):
+                raise OSError(err[0], "x")
+            return real(path, *a, **k)
+        with mock.patch.object(webwalk.os, "lstat", lstat):
+            self.lap(), self.lap()
+            self.assertEqual(set(webroots.state()[self.root]["files"]), known)
+            err[0] = errno.ENOENT
+            self.lap(), self.lap()
+        self.assertFalse([p for p in webroots.state()[self.root]["files"] if p.startswith(self.root + "/a/")])
+
+    def test_a_root_that_cannot_be_looked_at_does_not_hold_the_sweep(self):
+        self.lap()
+        self.scan()
+        real = os.lstat
+
+        def lstat(path, *a, **k):
+            if str(path).startswith(self.root):
+                raise OSError(errno.ESTALE, "x")
+            return real(path, *a, **k)
+        known = set(webroots.state()[self.root]["files"])
+        with mock.patch.object(webwalk.os, "lstat", lstat):
+            self.scan(), self.scan()
+        self.assertEqual(set(webroots.state()[self.root]["files"]), known)
+        self.assertEqual(self.lap()[1] + self.lap()[1], [])
+
+    def test_an_empty_mount_point_keeps_what_was_mounted_there(self):
+        self.patch(webroots, "DIRS_MAX", 200)
+        self.lap(), self.lap()
+        self.scan()
+        known = {p for p in webroots.state()[self.root]["files"] if p.startswith(self.root + "/a/")}
+        walk = webwalk.Walk(self.root, webroots.state()[self.root]["dirs"], {}, 9, webroots.SCRIPT_EXT.search)
+        d = self.root + "/a"
+        dev, sep, rest = walk.dirs[d].partition(":")
+        walk.dirs[d] = f"{int(dev) + 1}{sep}{rest}"
+        shutil.rmtree(d), os.mkdir(d)
+        for x in (d + "/n000", d):
+            self.assertEqual(walk._visit(x, [99]), ([], None))
+        self.assertEqual((walk.gone, len(known)), ([], 5))
+        walk.dirs[d] = f"{dev}{sep}{rest}"                                     # en el mismo dispositivo, se vació
+        walk._visit(d, [99])
+        self.assertEqual(len(walk.gone), 5)
 
     def test_without_room_to_remember_them_what_is_new_is_what_changed(self):
         self.patch(webroots, "FILES_LOOSE", 0)
