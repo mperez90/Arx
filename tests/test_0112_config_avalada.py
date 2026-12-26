@@ -328,6 +328,7 @@ def contextlib_quiet():
 
 # quien guarda una configuración que le llega por parámetro, y por qué es la del disco
 PARAM_SAVERS = {
+    "modules.config_cli:_taken": "repone la copia de load_config_disk() que tomaron `change` y `official_save`",
     "modules.config_cli:official_save": "sus llamadores parten de load_config_disk() (setup, de lo que enseñó de él)",
     "modules.selfprotect:modules_cmd": "selfprotect.run le pasa load_config_disk()",
 }

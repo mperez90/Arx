@@ -23,8 +23,10 @@ Los secretos (tokens, claves) nunca pasan por aquí.
 from __future__ import annotations
 
 import argparse
+import copy
 import ipaddress
 import json
+import sys
 
 from arx import config
 from arx.i18n import tr
@@ -400,6 +402,7 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
     if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg, key, new)))():
         return False, tr("nothing was changed")
     cfg = config.load_config_disk()   # tras la palabra: otro pudo cambiarla mientras tanto
+    cur = copy.deepcopy(cfg)
     if raw is None:
         _unset(cfg, key)
     else:
@@ -414,6 +417,9 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
         # Y1: el gate no lo tomó porque el disco ya no lo tiene (otro lo volvió a cambiar justo después)
         return False, tr("config.json changed again right after it was written and {key} is no longer there: nothing "
                          "was changed. Run it again", key=key)
+    ok, why = _taken(cur, cfg)
+    if not ok:
+        return False, why
     response.record({"kind": "config_changed", "sev": "info" if _hardens(spec, new) else "med", "key": key,
                      "old": old if present else None, "new": new if raw is not None else None, "by": str(by)[:40],
                      "detail": tr("setting {key}: {old} → {new} (by {by})", key=key,
@@ -441,10 +447,37 @@ def official_save(new: dict, action: str, asked: bool = False, perm: str = "conf
         config.save_config(new)
     except config.LockTimeout as e:
         return False, str(e)
+    return _taken(cur, new)
+
+
+def _taken(cur: dict, new: dict) -> tuple[bool, str]:
+    """Lo que esta orden acaba de escribir (`new`, en lugar de `cur`), ¿lo tomó el gate? Si lo negó, o si manda y no
+    contesta, el fichero vuelve a ser el de antes: al volver, el gate sigue con lo que tenía avalado y dejaría fuera lo
+    que afloja. Lo que solo endurece lo toma al arrancar: se queda escrito y se dice."""
+    from arx import accounts
+    from arx.modules import selfprotect
     r = accounts.last_announced("config")
-    if r is not None and not r.get("ok") and not _only_others_held(r, cur, new):
-        with accounts.unannounced():   # el fichero de antes, sin anunciarlo: no es un cambio de quien lo pide
-            config.save_config(cur)
+    if r is None:
+        loosens = bool(selfprotect.config_suspicious(cur, new))
+        if not accounts.gate_silent():
+            if not (loosens and accounts.gate_was_ruling()):
+                return True, ""         # sin gate con cuentas; o lo que endurece, que el gate toma en su repaso
+            r = accounts.announce("config")
+        if r is None and not loosens:
+            print(tr("⚠ Arx's gate is not answering: the change is written, and the gate takes it when it is back. Fix:  "
+                     "{cmd}", cmd=accounts.gate_fix()), file=sys.stderr)
+            return True, ""
+    if r is None or (not r.get("ok") and not _only_others_held(r, cur, new)):
+        if r is None or r.get("why") != "stale":   # con «stale», lo que hay ya es de otro: no se pisa
+            try:
+                with accounts.unannounced():   # el fichero de antes, sin anunciarlo: no es un cambio de quien lo pide
+                    config.save_config(cur)
+            except config.LockTimeout as e:
+                return False, tr("Arx's gate did not take the change, and the file could not be put back as it was ({e}): "
+                                 "the gate goes on with what it had. Repeat the command", e=e)
+        if r is None:
+            return False, tr("Arx's gate stopped answering before taking the change: nothing was changed. Fix it and "
+                             "repeat the command:  {cmd}", cmd=accounts.gate_fix())
         return False, tr("Arx's gate did not take the change ({why}): nothing was changed", why=r.get("why") or "?")
     return True, ""
 
@@ -452,10 +485,12 @@ def official_save(new: dict, action: str, asked: bool = False, perm: str = "conf
 def _only_others_held(reply: dict, cur: dict, new: dict) -> bool:
     """¿Tomó el gate lo de esta orden y dejó fuera solo otras claves (lo del disco que nadie avaló, que el aviso de
     accounts._tell_held ya dijo)? Entonces lo de la orden vale y el fichero se queda como está: nada se lleva por
-    delante lo que había."""
+    delante lo que había. Lo que solo endurece no necesita el pase de nadie: que no lo haya no lo deja fuera."""
     from arx.modules import selfprotect
-    held = set(map(str, reply.get("held") or []))
-    return reply.get("why") == "grant" and bool(held) and not held & set(selfprotect.config_suspicious(cur, new))
+    if reply.get("why") != "grant":
+        return False
+    held, mine = set(map(str, reply.get("held") or [])), set(selfprotect.config_suspicious(cur, new))
+    return not mine or (bool(held) and not held & mine)
 
 
 def tree_budget(path: str, raw: str, by: str = "cli", word_ok=None) -> tuple[bool, str]:
