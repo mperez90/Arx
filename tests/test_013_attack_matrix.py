@@ -99,6 +99,19 @@ class TheWorkingCopy(unittest.TestCase):
             self.assertEqual(matrix.main(["--internal", out, "--catalog", "/nonexistent"]), 2)
         self.assertFalse(os.path.exists(out))
 
+    def test_every_checkout_of_the_repository_counts_except_what_git_ignores_there(self):
+        main, other = os.path.join(_tmp.name, "main"), os.path.join(_tmp.name, "other")
+        ignored = os.path.realpath(os.path.join(main, "notes"))
+
+        def git(where, *args):
+            if args[0] == "worktree":
+                return 0, f"worktree {main}\nHEAD 0\n\nworktree {other}\nHEAD 0\n"
+            return (0 if args[-1].startswith(ignored) else 1), ""
+        with mock.patch.object(matrix, "_git", side_effect=git):
+            self.assertIsNotNone(matrix.internal_refused(other, os.path.join(main, "docs", "m.md"), {}))
+            self.assertIsNone(matrix.internal_refused(other, os.path.join(main, "notes", "m.md"), {}))
+            self.assertIsNone(matrix.internal_refused(other, os.path.join(_tmp.name, "m.md"), {}))
+
     def test_the_catalogue_gives_a_state_to_each_technique(self):
         def pattern(ident, platform="Linux", **more):
             return {"type": "attack-pattern", "name": ident.lower(), "x_mitre_platforms": [platform], "kill_chain_phases": [],

@@ -84,6 +84,13 @@ class Never(unittest.TestCase):
     def test_nothing_reported_fails(self):
         self.assertEqual(self.go()[0], 1)
 
+    def test_a_report_that_has_to_be_there_and_is_not_fails(self):
+        self.write("ran/ran-test/ran.txt", "ran m.C.test_a\nran m.C.test_root\n")
+        self.assertEqual(self.go("--expect", "ran-test/ran.txt")[0], 0)
+        rc, err = self.go("--expect", "ran-test/ran.txt", "ran-root/ran.txt")
+        self.assertEqual(rc, 1)
+        self.assertIn("faltan informes: ran-root/ran.txt", err)
+
     def test_an_unreadable_report_is_not_ignored(self):
         self.write("ran/a/ran.txt", "algo\n")
         with self.assertRaises(ValueError):
@@ -120,10 +127,16 @@ class TheCiAsks(unittest.TestCase):
         for job in ("test", "test-el", "root"):
             self.assertIn("ARX_TESTS_RAN", jobs[job], job)
             self.assertRegex(jobs[job], r"name: ran-", job)
-        self.assertRegex(read(".github/workflows/kernels.yml"), r"name: ran-kernels-")
+        kernels = read(".github/workflows/kernels.yml")
+        self.assertRegex(kernels, r"name: ran-kernels-")
+        uploads = re.findall(r"(?ms)^          name: ran-.*?(?=^      - |^  [^ ]|\Z)", ci + "\n" + kernels)
+        self.assertEqual(len(uploads), 4)
+        for step in uploads:      # sin informe no hay subida, y el trabajo lo dice
+            self.assertIn("if-no-files-found: error", step)
         self.assertIn("ARX_TESTS_RAN=", read("scripts/ci-root-vm.sh"))
         self.assertIn("needs: [test, test-el, root, kernels]", jobs["every-test"])
-        self.assertIn("scripts/ci_never_run.py ran --kernels \"$KERNELS\"", jobs["every-test"])
+        self.assertIn("scripts/ci_never_run.py ran --kernels \"$KERNELS\" --expect ran-root/ran.txt ran-root/root-vm/ran.txt",
+                      jobs["every-test"])
         for job in ("repos", "release"):
             self.assertRegex(jobs[job], r"(?m)^    needs: \[.*\bevery-test\b", job)
         self.assertIn("needs.every-test.result == 'success'", jobs["repos"])

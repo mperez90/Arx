@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -46,6 +47,23 @@ class Counting(Base):
             self.r.record(e)
         self.assertEqual(self.m.by_kind(7), {"listen_ports": {"seen": 2, "accepted": 1, "reverted": 0},
                                              "webshell_file": {"seen": 0, "accepted": 0, "reverted": 1}})
+
+    def test_accepting_the_same_one_twice_at_once_counts_one(self):
+        from arx.modules import baseline
+        from arx.modules.response import findings_store, tier2
+        now = datetime.now(timezone.utc).isoformat()
+        fp = "abcdef012345"
+        findings_store._save_findings({fp: {"fp": fp, "kind": "listen_ports", "set": "listen_ports", "item": "0.0.0.0:81",
+                                            "detail": "0.0.0.0:81", "sev": "med", "first": now, "last": now, "at": now}})
+        both = threading.Barrier(2)
+        with mock.patch.object(baseline, "accept", side_effect=lambda *_a, **_k: both.wait(20) >= 0):
+            accepting = [threading.Thread(target=tier2.accept, args=(fp,)) for _ in range(2)]
+            for t in accepting:
+                t.start()
+            for t in accepting:
+                t.join(30)
+        self.assertEqual([e["kind"] for e in self.lines()].count("accepted"), 2)
+        self.assertEqual(self.m.by_kind(7), {"listen_ports": {"seen": 0, "accepted": 1, "reverted": 0}})
 
     def test_only_what_falls_in_the_window(self):
         self.r.record({"kind": "incident", "new": True, "finding_kind": "listen_ports"})

@@ -8,7 +8,9 @@ trabajo, tiene que haber corrido en otro. Si no, sale con 1 y dice cuáles, con 
 Los núcleos (kernels.yml) no corren en todas las ramas: con `--kernels skipped`, lo que la lista dice que corre allí no
 cuenta; con cualquier otro valor tiene que haber corrido de verdad.
 
-Uso:  python3 scripts/ci_never_run.py DIRECTORIO [--kernels RESULTADO] [--lists .github/skips]
+Un informe que falta no se da por bueno: cada trabajo falla si no deja el suyo, y los que `--expect` nombra tienen que estar.
+
+Uso:  python3 scripts/ci_never_run.py DIRECTORIO [--kernels RESULTADO] [--lists .github/skips] [--expect FICHERO…]
 """
 from __future__ import annotations
 
@@ -68,7 +70,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("reports")
     ap.add_argument("--kernels", default="success")
     ap.add_argument("--lists", default=os.path.join(ROOT, ".github", "skips"))
+    ap.add_argument("--expect", nargs="*", default=[], metavar="FILE", help="reports that have to be there")
     args = ap.parse_args(argv)
+    absent = [f for f in args.expect if not os.path.isfile(os.path.join(args.reports, f))]
+    if absent:
+        print(f"✗ faltan informes: {', '.join(absent)}", file=sys.stderr)
+        return 1
     ran, skipped, files = read_reports(args.reports)
     if not ran:
         print(f"✗ ningún trabajo dice qué pruebas corrió ({files} ficheros en {args.reports})", file=sys.stderr)

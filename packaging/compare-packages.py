@@ -9,7 +9,9 @@ hicieron.
 arx.pyz y el .deb tienen que ser idénticos byte a byte. En el .rpm, rpmbuild escribe su propia versión en la cabecera y
 no deja cambiarla: con dos versiones de rpm el fichero no puede ser idéntico. Ahí se exige que lo sea todo lo demás:
 el contenido empaquetado byte a byte, cada fichero, cada guion, cada dependencia y cada dato; que lo que cambia sea de
-BUILDER_TAGS y con la forma de siempre; y que los resúmenes que el paquete lleva de sí mismo cuadren.
+BUILDER_TAGS y con la forma de siempre; y que los resúmenes que el paquete lleva de sí mismo cuadren. También el inicio
+del fichero (de él solo puede cambiar el número de arquitectura de la máquina que construye, que rpm no usa al instalar)
+y la cabecera de firma (resúmenes y tamaño, comprobados contra el paquete; el hueco reservado, a cero; lo demás, igual).
 """
 from __future__ import annotations
 
@@ -44,7 +46,9 @@ TAGS = {63: "HEADERIMMUTABLE", 100: "HEADERI18NTABLE", 1000: "NAME", 1001: "VERS
         1143: "FILEDEPENDSX", 1144: "FILEDEPENDSN", 1145: "DEPENDSDICT", 1151: "PRETRANS", 1152: "POSTTRANS",
         5011: "FILEDIGESTALGO", 5046: "RECOMMENDNAME", 5047: "RECOMMENDVERSION", 5048: "RECOMMENDFLAGS",
         5062: "ENCODING", 5092: "PAYLOADDIGEST", 5093: "PAYLOADDIGESTALGO", 5097: "PAYLOADDIGESTALT"}
-SIG_SHA1, SIG_SHA256, SIG_MD5 = 269, 273, 1004
+SIG_SHA1, SIG_SHA256, SIG_MD5, SIG_SIZE, SIG_RESERVED = 269, 273, 1004, 1000, 1008
+REGIONS = (62, 63)      # punteros a la propia cabecera: cambian con su tamaño, no dicen nada más
+LEAD, LEAD_ARCH = 96, slice(8, 10)
 
 
 class Unreadable(ValueError):
@@ -169,11 +173,12 @@ def _header(raw: bytes, pos: int) -> tuple[dict[int, object], int]:
     return out, base + size
 
 
-def read_rpm(raw: bytes) -> tuple[dict[int, object], bytes, list[str]]:
-    """(cabecera, contenido comprimido, lo que no cuadra dentro del propio paquete)."""
+def read_rpm(raw: bytes) -> tuple[dict[int, object], bytes, list[str], dict[int, object]]:
+    """(cabecera, contenido comprimido, lo que no cuadra dentro del propio paquete, lo que la cabecera de firma dice y no
+    se puede comprobar con el propio paquete)."""
     if raw[:4] != b"\xed\xab\xee\xdb":
         raise Unreadable("not an rpm package")
-    sig, end = _header(raw, 96)
+    sig, end = _header(raw, LEAD)
     start = (end + 7) & ~7
     head, body = _header(raw, start)
     payload = raw[body:]
@@ -187,7 +192,15 @@ def read_rpm(raw: bytes) -> tuple[dict[int, object], bytes, list[str]]:
         wrong.append("signature header: no SHA-256 of the header")
     if head.get(5092) != [hashlib.sha256(payload).hexdigest()]:
         wrong.append("PAYLOADDIGEST is not the one of the payload")
-    return head, payload, wrong
+    if SIG_SIZE in sig and sig[SIG_SIZE] != [len(raw) - start]:
+        wrong.append("signature header: the size is not the one of the package")
+    reserved = sig.get(SIG_RESERVED, b"")
+    if not isinstance(reserved, bytes) or any(reserved):
+        wrong.append("signature header: the reserved space is not empty")
+    if any(raw[end:start]):
+        wrong.append("signature header: something between it and the package header")
+    checked = (SIG_SHA1, SIG_SHA256, SIG_MD5, SIG_SIZE, SIG_RESERVED, *REGIONS)
+    return head, payload, wrong, {t: v for t, v in sig.items() if t not in checked}
 
 
 def _unpack(payload: bytes) -> bytes:
@@ -215,14 +228,14 @@ def cpio_members(raw: bytes) -> dict:
         pos = (data + f[6] + 3) & ~3
 
 
-def _tag_diffs(a: dict[int, object], b: dict[int, object]) -> dict[int, list[str]]:
+def _tag_diffs(a: dict[int, object], b: dict[int, object], names: dict[int, str]) -> dict[int, list[str]]:
     paths = []
     if all(isinstance(a.get(t), list) and a.get(t) == b.get(t) for t in (1116, 1117, 1118)):
         paths = [a[1118][d] + n for d, n in zip(a[1116], a[1117])]        # type: ignore[index]
     out: dict[int, list[str]] = {}
     for t in sorted(a.keys() | b.keys()):
         va, vb = a.get(t), b.get(t)
-        name = TAGS.get(t, f"tag {t}")
+        name = names.get(t, f"tag {t}")
         if va == vb:
             continue
         if isinstance(va, list) and isinstance(vb, list) and len(va) == len(vb):
@@ -237,15 +250,21 @@ def _tag_diffs(a: dict[int, object], b: dict[int, object]) -> dict[int, list[str
 
 def compare_rpm(a: bytes, b: bytes) -> tuple[list[str], list[str]]:
     """(lo que difiere, lo que solo nombra a la herramienta)."""
-    (ha, pa, wa), (hb, pb, wb) = read_rpm(a), read_rpm(b)
+    (ha, pa, wa, sa), (hb, pb, wb, sb) = read_rpm(a), read_rpm(b)
     out = [f"first: {w}" for w in wa] + [f"second: {w}" for w in wb]
+    out += [f"signature header: {line}" for lines in _tag_diffs(sa, sb, {}).values() for line in lines]
+    la, lb = bytearray(a[:LEAD]), bytearray(b[:LEAD])
+    archs = la[LEAD_ARCH], lb[LEAD_ARCH]
+    la[LEAD_ARCH] = lb[LEAD_ARCH] = b"\0\0"
+    if la != lb:
+        out.append(f"lead: {_text(bytes(la), bytes(lb))}")
     if pa != pb:
         out += _members(cpio_members(_unpack(pa)), cpio_members(_unpack(pb)), "") or \
             [f"payload: same files, another compression ({len(pa)} and {len(pb)} bytes)"]
-    builder = []
-    # la región inmutable es un puntero a la propia cabecera: cambia con su tamaño, no dice nada más
-    for t, lines in _tag_diffs({k: v for k, v in ha.items() if k != 63},
-                               {k: v for k, v in hb.items() if k != 63}).items():
+    builder = [] if archs[0] == archs[1] else \
+        ["lead: architecture number of the building machine {} / {}".format(*(int.from_bytes(x, "big") for x in archs))]
+    for t, lines in _tag_diffs({k: v for k, v in ha.items() if k not in REGIONS},
+                               {k: v for k, v in hb.items() if k not in REGIONS}, TAGS).items():
         shape = BUILDER_TAGS.get(t)
         fits = shape and all(isinstance(h.get(t), str) and re.fullmatch(shape, h[t]) for h in (ha, hb))   # type: ignore[arg-type]
         (builder if fits else out).extend(lines)

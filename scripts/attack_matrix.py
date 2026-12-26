@@ -25,6 +25,7 @@ import ast
 import json
 import os
 import re
+import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -364,10 +365,31 @@ def internal_refused(root: str, out: str, env) -> str | None:
     """Por qué no se escribe ahí el trabajo interno. Nunca en la CI ni dentro del repositorio."""
     if env.get("CI") or env.get("GITHUB_ACTIONS"):
         return "this option only works on a developer's machine"
-    there, top = os.path.realpath(out), os.path.realpath(root)
-    if os.path.commonpath([there, top]) == top:
-        return "the output goes outside the repository"
+    there = os.path.realpath(out)
+    for top in checkouts(root):
+        if os.path.commonpath([there, top]) == top and not _ignored(top, os.path.dirname(there)):
+            return "the output goes outside the repository"
     return None
+
+
+def checkouts(root: str) -> list[str]:
+    """Las carpetas de trabajo de este repositorio: esta y las demás de `git worktree list`."""
+    _rc, out = _git(root, "worktree", "list", "--porcelain")
+    return [os.path.realpath(p) for p in
+            dict.fromkeys([root, *(line[9:] for line in out.split("\n") if line.startswith("worktree "))])]
+
+
+def _ignored(top: str, path: str) -> bool:
+    """¿Git ignora esa carpeta entera ahí? Entonces lo que hay dentro no acaba en el repositorio (los documentos internos viven así)."""
+    return _git(top, "check-ignore", "-q", "--", path)[0] == 0
+
+
+def _git(where: str, *args: str) -> tuple[int, str]:
+    try:
+        r = subprocess.run(["git", "-C", where, *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+    return r.returncode, r.stdout
 
 
 def catalog(path: str) -> tuple[str, dict[str, tuple[str, str]]]:

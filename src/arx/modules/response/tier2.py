@@ -533,7 +533,8 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
     contained = blocking._active_block(fp)
     if e["set"] == "login_users":
         accounts_lock._mark_cleared(fp)  # una persona lo decidió: si vuelve, nace decidido, y el modelo no lo contradice (como `unlock`)
-    forget(fp)
+    gone = forget(fp)
+    mine = bool(gone and not gone.get("orphan"))   # dos aceptaciones a la vez del mismo: su tipo se cuenta una sola vez
     if by != "ai":   # rc14 (señuelo): lo que acepta una persona deja de contar en la historia de ataque de su autor
         try:
             from arx.modules import intrusion
@@ -553,7 +554,7 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
         for other, oe in list(findings_store.load_findings().items()):
             if oe.get("set") == e["set"] and oe.get("item") == e["item"]:
                 forget(other)
-    _base.record({"kind": "accepted", "detail": e.get("detail"), "finding_kind": e.get("kind"), "by": by})
+    _base.record({"kind": "accepted", "detail": e.get("detail"), "by": by, **({"finding_kind": e.get("kind")} if mine else {})})
     out = [tr("✓ Accepted as normal: {item}", item=e['item']) + (tr("  ·  its block has been lifted") if contained else "")]
     if e.get("vaccine") and vaccines.note_false_positive(e["vaccine"]):  # a la tercera se retira sola
         out.append(tr("⚠ Vaccine {vaccine} removed: you have refuted it several times.",

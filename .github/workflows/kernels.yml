@@ -95,4 +95,5 @@ jobs:
         with:
           name: ran-kernels-${{ matrix.image }}
           path: ${{ runner.temp }}/kernel-vm/ran.txt
+          if-no-files-found: error
           retention-days: 7

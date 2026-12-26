@@ -100,6 +100,7 @@ jobs:
         with:
           name: ran-test-${{ matrix.python-version }}
           path: ${{ runner.temp }}/ran.txt
+          if-no-files-found: error
           retention-days: 7
       - name: Seal the private log
         id: seal
@@ -245,6 +246,7 @@ jobs:
         with:
           name: ran-test-el-${{ matrix.image }}
           path: ${{ runner.temp }}/ran/ran.txt
+          if-no-files-found: error
           retention-days: 7
 
   # Lo que solo se prueba como root, contra el núcleo de verdad: lo que .github/skips/test.txt dice que «corre en el
@@ -296,6 +298,7 @@ jobs:
           path: |
             ${{ runner.temp }}/ran.txt
             ${{ runner.temp }}/root-vm/ran.txt
+          if-no-files-found: error
           retention-days: 7
 
   # Cada programa que Arx carga en el núcleo, en el núcleo de varias distribuciones. Aquí, donde se decide una versión; en una
@@ -320,7 +323,7 @@ jobs:
       - name: Every test runs somewhere
         env:
           KERNELS: ${{ needs.kernels.result }}
-        run: python3 scripts/ci_never_run.py ran --kernels "$KERNELS"
+        run: python3 scripts/ci_never_run.py ran --kernels "$KERNELS" --expect ran-root/ran.txt ran-root/root-vm/ran.txt
 
   # Labs en contenedores desechables y en el runner, con lo que se instala de verdad. Solo donde importa: tardan más
   # que toda la suite.

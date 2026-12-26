@@ -74,8 +74,11 @@ def rpm(body=b"x", version="4.18.2", level=9, **tags):
     head = header({1000: "arx", 1024: tags.get("postin", "true\n"), 1035: [hashlib.sha256(body).hexdigest()],
                    1064: version, 1116: [0], 1117: ["arx"], 1118: ["/usr/bin/"],
                    5092: [tags.get("digest") or hashlib.sha256(payload).hexdigest()]})
-    sig = header({273: hashlib.sha256(head).hexdigest(), 1004: hashlib.md5(head + payload).digest()})
-    return b"\xed\xab\xee\xdb" + b"\0" * 92 + sig + b"\0" * (-len(sig) % 8) + head + payload
+    sig = header({273: hashlib.sha256(head).hexdigest(), 1000: [len(head + payload) + tags.get("off", 0)],
+                  1004: hashlib.md5(head + payload).digest(), 1007: [tags.get("archive", len(cpio))],
+                  1008: tags.get("reserved", b"\0" * 32)})
+    lead = b"\xed\xab\xee\xdb\x03\0\0\0" + struct.pack(">H", tags.get("arch", 1)) + tags.get("name", b"arx").ljust(86, b"\0")
+    return lead + sig + b"\0" * (-len(sig) % 8) + head + payload
 
 
 class Compare(unittest.TestCase):
@@ -128,6 +131,18 @@ class Compare(unittest.TestCase):
         rc, out = self.run_on({}, {"arx.noarch.rpm": rpm(digest="0" * 64)})
         self.assertEqual(rc, 1)
         self.assertIn("second: PAYLOADDIGEST is not the one of the payload", out)
+
+    def test_the_start_of_the_file_and_the_signature_header_are_compared_too(self):
+        rc, out = self.run_on({}, {"arx.noarch.rpm": rpm(arch=19)})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("lead: architecture number of the building machine 1 / 19", out)
+        for change, said in (({"name": b"otro"}, "lead: content"), ({"archive": 1}, "signature header: entry 0: tag 1007"),
+                             ({"reserved": b"\0" * 31 + b"x"}, "second: signature header: the reserved space is not empty"),
+                             ({"off": 1}, "second: signature header: the size is not the one of the package")):
+            with self.subTest(said):
+                rc, out = self.run_on({}, {"arx.noarch.rpm": rpm(**change)})
+                self.assertEqual(rc, 1, out)
+                self.assertIn(said, out)
 
     def test_what_is_missing_or_unreadable_is_not_a_match(self):
         self.assertEqual(self.run_on({}, {"arx_all.deb": None})[0], 2)
