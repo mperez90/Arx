@@ -24,6 +24,7 @@ IP = "185.220.101.5"
 
 class _Logs(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o022))   # un registro que el grupo pueda escribir no se lee
         _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
         _arx_env.start()
         self.addCleanup(_arx_env.stop)

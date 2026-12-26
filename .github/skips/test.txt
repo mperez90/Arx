@@ -60,7 +60,6 @@ test_0112_exec_root.TheArgumentsOfAPython.test_what_it_was_given  # corre en el 
 test_0112_exec_root.TheScriptOfAProcess.test_which_one_it_is  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_exec_root.TheScriptOfAProcess.test_who_opens_a_file  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_gatefix5.TheRealUnitSandbox.test_the_gate_sandbox_can_bind_its_socket_and_keeps_the_rest_read_only  # corre en el trabajo root
-test_0112_lim_confianza_revision.D_Toctou.test_zstd_control_is_read_without_dpkg_deb  # sin compression.zstd (solo la trae 3.14)
 test_0112_lim_confianza_robustez_compactacion.GapResyncCompactando.test_n1_a_retention_gap_across_several_epochs  # variante «solo con borrado» de una prueba cuya base corre
 test_0112_lim_confianza_robustez_compactacion.RetentionCompactando.test_r3_an_anchor_still_verifies_after_a_normal_retention  # variante «solo con borrado» de una prueba cuya base corre
 test_0112_lim_confianza_robustez_compactacion.RetentionCompactando.test_r4_removing_a_young_file_is_a_medium_warning  # variante «solo con borrado» de una prueba cuya base corre

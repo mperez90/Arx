@@ -149,6 +149,7 @@ class CrlfReaders(unittest.TestCase):
 
 class _SambaDir(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o022))   # un registro que el grupo pueda escribir no se lee
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.tmp + "/s", "ARX_CONFIG_DIR": self.tmp + "/c"})
