@@ -2795,13 +2795,17 @@ def _finishing(unit: str, pid: int) -> bool:
     return False
 
 
-def _was_guard(rec: dict) -> bool:
-    """¿Lo que apuntó el núcleo (readerlog) es de un guardián que se aceptó, aunque ya no viva? El mismo proceso
-    (tgid y nacimiento) con el mismo programa (dónde empiezan sus argumentos, que cambia con cada exec)."""
+def _guards_seen() -> set[tuple[int, int, int]]:
+    """Los guardianes que este proceso aceptó: (pid, comienzo en ticks, dónde empiezan sus argumentos)."""
+    return {(p, t, int(img[6])) for p, t, img in list(_mains_seen.get("arx.service", ()))
+            if len(img or ()) > 6 and str(img[6]).isdigit()}
+
+
+def _was_guard(rec: dict, guards: set[tuple[int, int, int]]) -> bool:
+    """¿Lo que apuntó el núcleo (readerlog) es de uno de esos guardianes, aunque ya no viva? El mismo proceso (tgid y
+    nacimiento) con el mismo programa (dónde empiezan sus argumentos, que cambia con cada exec)."""
     born = int(rec.get("birth") or 0) * _clk_tck() // 10**9
-    return bool(rec.get("args")) and any(
-        (p, t) == (rec.get("pid"), born) and len(img or ()) > 6 and img[6] == str(rec["args"])
-        for p, t, img in list(_mains_seen.get("arx.service", ())))
+    return bool(rec.get("args")) and (rec.get("pid"), born, rec["args"]) in guards
 
 
 def _main_pid(unit: str, now: float | None = None) -> int | None:
@@ -5341,6 +5345,8 @@ class Keeper:
             self._guard_known = guard          # relevo: el guardián que este gate ya registró
         try:
             self.sec.set_who(want)
+            if guard is not None:
+                self._note_guard(guard)
         except OSError as e:
             self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
         unheld = getattr(self.sec, "unheld", None)
@@ -9544,6 +9550,7 @@ class Keeper:
         known = self.__dict__.setdefault("_readers", {})
         codes = tuple(getattr(self, "totp_inode", None) or ())[1:]
         names = getattr(self, "_key_names", None) or {}
+        guards = _guards_seen() | self._guards_that_were() if left else set()
         out = []
         for a in tried:
             base = {"at": wall, "action": "self_denied", "sender": a["sender"], "uid": a.get("uid"), "sig": a["sig"]}
@@ -9553,7 +9560,7 @@ class Keeper:
                     continue
                 part = min(n, r["n"])
                 n, r["n"] = n - part, r["n"] - part
-                if a["sig"] == bpflsm.SECRET_MARK and _was_guard(r):
+                if a["sig"] == bpflsm.SECRET_MARK and _was_guard(r, guards):
                     # el guardián de antes de un reinicio: el vigía de ransomware (fanotify) recibe un descriptor de
                     # cada fichero que el gate reescribe, y el núcleo se lo niega; como el de ahora (poll), sin aviso
                     self.left_guard_tries = int(getattr(self, "left_guard_tries", 0) or 0) + part
@@ -9571,6 +9578,38 @@ class Keeper:
         self._readers = {k: v for k, v in sorted(known.items(), key=lambda kv: -kv[1][0])[:readerlog.KEEP]
                          if k in held or now - v[0] < READS_KEEP_S}
         return out
+
+    GUARDS_KEPT = 4        # los guardianes que quedan anotados en el conjunto
+
+    def _note_guard(self, guard: tuple[int, int, int]) -> None:
+        """El guardián recién registrado, anotado en el conjunto (solo escribe en él el gate registrado): si después se
+        reinician los dos, el gate siguiente lee lo que el núcleo apuntó de este sin haberlo visto."""
+        from arx.modules import bpflsm
+        if getattr(self, "_guard_noted", None) == guard:
+            return
+        put = getattr(self.sec, "anchor_put", None)
+        args = next((a for p, t, a in _guards_seen() if (p, t) == (guard[0], guard[2])), 0)
+        if put is None or not args:
+            return
+        try:
+            if put(bpflsm.ANCHOR_GUARD_WAS, guard[0], guard[2], _boot_clock(), args.to_bytes(32, "little")):
+                have = sorted((at, pid, ticks) for (kind, pid, ticks), (at, _d) in self.sec.anchors().items()
+                              if kind == bpflsm.ANCHOR_GUARD_WAS)
+                for _at, pid, ticks in have[:-self.GUARDS_KEPT]:
+                    self.sec.anchor_drop(bpflsm.ANCHOR_GUARD_WAS, pid, ticks)
+            self._guard_noted = guard
+        except OSError as e:
+            vitals.swallowed("selfprotect.Keeper._note_guard", e)
+
+    def _guards_that_were(self) -> set[tuple[int, int, int]]:
+        """Los guardianes anotados en el conjunto por este gate o por los de antes de este arranque."""
+        from arx.modules import bpflsm
+        try:
+            have = self.sec.anchors()
+        except (OSError, AttributeError):
+            return set()
+        return {(pid, ticks, int.from_bytes(d, "little")) for (kind, pid, ticks), (_at, d) in
+                (have.items() if isinstance(have, dict) else ()) if kind == bpflsm.ANCHOR_GUARD_WAS}
 
     def _unread(self) -> dict[str, str]:
         """Lo que este núcleo no deja apuntar de quién hizo algo, con su porqué (kernel_shield_degraded y arx doctor)."""
