@@ -456,10 +456,10 @@ def resume(pid: int) -> None:
         os.close(fd)
 
 
-def let_go(store=None) -> int:
+def let_go(store=None, late: bool = False) -> int:
     """Sin gate: quien esperaba su respuesta sigue, y su llamada, al repetirse, recibe que no (unitchain.held_program, que
-    sigue clavado). Lo hacen el gate que lo releva, el guardián si no vuelve, arx-revive y la desinstalación. Devuelve a
-    cuántos."""
+    sigue clavado). Lo hacen el gate que lo releva, el guardián si no vuelve, arx-revive y la desinstalación. Con `late`, solo
+    si hubo un gate y ya pasó el plazo en que tenía que haber dicho algo. Devuelve a cuántos."""
     from arx.modules import kshield
     store = store or kshield.PinStore(create=False)
     state, asks = (store.get(n) for n in ("uh_state", "uh_asks"))
@@ -467,6 +467,10 @@ def let_go(store=None) -> int:
         if state is None or asks is None or not kshield._map_spec_ok(
                 asks, b.BPF_MAP_TYPE_HASH, 4, unitchain.ASK_VALUE, unitchain.ASKS, 0):
             return 0
+        if late:
+            until = struct.unpack("<Q", b.map_items(state, 4, 8, 64).get(struct.pack("<I", unitchain.ALIVE)) or b"\0" * 8)[0]
+            if not until or until > time.monotonic_ns():
+                return 0
         b.map_update(state, struct.pack("<I", unitchain.ALIVE), b"\0" * 8)
         pids = {pid for pid, _birth in _asks(asks).values()}
         for pid in pids:

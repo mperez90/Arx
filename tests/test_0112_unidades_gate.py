@@ -21,7 +21,7 @@ sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "
                 os.path.dirname(os.path.abspath(__file__))]
 
 from arx import sdbus  # noqa: E402
-from arx.modules import events, kguard, knownunits as ku, kshield, modguard, selfprotect  # noqa: E402
+from arx.modules import events, kguard, knownunits as ku, kshield, modguard, selfprotect, unitprogs  # noqa: E402
 from test_0112_cuentas_gate import _Gate  # noqa: E402
 
 FOREVER = ku.FOREVER
@@ -747,7 +747,8 @@ class Guardian(unittest.TestCase):
             "/etc/crontab": {"g": "cron", "sha": "3" * 64}}}
         self.t.accept(base)
         self.assertEqual(self.sent, [{"op": "units_state", "coming": {}, "accepted": {
-            "/etc/systemd/system/a.service": "1" * 64, "/usr/lib/systemd/system/b.service": "2" * 64}}])
+            "/etc/systemd/system/a.service": "1" * 64, "/usr/lib/systemd/system/b.service": "2" * 64},
+            "programs": {}, "images": {}, "programs_coming": {}, "mature": False}])
         self.t.accept(base)
         self.assertEqual(len(self.sent), 1)                    # lo mismo, no
         self.t.sent_at -= ku.TELL_S
@@ -762,6 +763,33 @@ class Guardian(unittest.TestCase):
         self.t.accept(base)
         self.t.accept(base)
         self.assertEqual(len(self.sent), 6)
+
+    def test_the_programs_and_images_the_baseline_accepts(self):
+        sha = "a" * 64
+        base = {"integrity_files": {}, "sets": {"unit_programs": [f"/opt/a b sha256:{sha}", "/opt/a b sha256:" + "b" * 64, "mal"],
+                                                "unit_images": ["docker.io/falco sha256:1"]}, "meta": {"sealed": 1}}
+        from arx.modules import baseline
+        for maturing in (True, False):
+            self.sent.clear()
+            with mock.patch.object(baseline, "in_maturation", lambda b, maturing=maturing: maturing):
+                self.t.accept(base)
+            got = self.sent[-1]
+            self.assertEqual({k: sorted(v) for k, v in got["programs"].items()}, {"/opt/a b": [sha, "b" * 64]})
+            self.assertEqual({k: list(v) for k, v in got["images"].items()}, {"docker.io/falco": ["sha256:1"]})
+            self.assertIs(got["mature"], not maturing)
+
+    def test_the_programs_the_gate_is_waiting_for(self):
+        """Dentro de una transacción de apt, el programa de un servicio aún no es de ningún paquete: se busca en su .deb."""
+        md5 = "5" * 32
+        self.deb("falco", {"usr/bin/falco": md5, "usr/share/doc/falco": "6" * 32})
+        self.assertFalse(self.t.debs())
+        path = os.path.realpath("/usr/bin") + "/falco"
+        self.t.want = {path}
+        self.assertTrue(self.t.debs())
+        self.t.accepted = {}
+        self.t.send()
+        self.assertEqual(self.sent[-1]["programs_coming"], {path: md5})
+        self.assertFalse(self.t.debs())                        # ya mirado
 
     def test_the_units_of_a_signed_package(self):
         md5 = "4" * 32
@@ -924,7 +952,7 @@ class Keeper(_Gate):
     def known(self, ready=True):
         self.asked = []
         self.k.known = types.SimpleNamespace(
-            ready=ready, tools=frozenset({b"h"}), told=lambda a, c: self.asked.append((a, c)), stop=lambda: None,
+            ready=ready, names={}, standing=lambda *a, **k: True, tools=frozenset({b"h"}), told=lambda a, c: self.asked.append((a, c)), stop=lambda: None,
             status=lambda: {"known": 1, "unknown": []},
             denied=lambda cg, name="", launch=None: self.asked.append((cg, name, launch)) or {"unit": "x.service", "unit_why": "unpackaged",
                                                                          "unit_file": "/etc/x"})
@@ -963,10 +991,13 @@ class Keeper(_Gate):
                 self.k.__dict__.pop("known", None)
                 if ready is not None:
                     self.known(ready)
+                    self.k.auth["host"] = {**(self.k.auth.get("host") or {}), "units": {"ran": 0, "on": ready}}
                 self.k._sync_modules()
                 self.assertEqual((g.set.call_args.kwargs["units"], c.set_lock.call_args.kwargs["units"]), (want, want))
             g.known_tools.assert_called_with(frozenset({b"h"}))
-            self.assertEqual(self.k._units_status(), {"on": True, "known": 1, "unknown": [], "why": None})
+            got = self.k._units_status()
+            self.assertEqual({k: got[k] for k in ("on", "known", "unknown", "why")},
+                             {"on": True, "known": 1, "unknown": [], "why": None})
 
     def test_a_guard_made_without_the_lineage_is_made_again(self):
         old = mock.Mock(own_fds=lambda: [], prog_ids=set(), homes=None, attempts=lambda: [{"pid": 9}])
@@ -1050,6 +1081,145 @@ class Keeper(_Gate):
     def ask_op(self, req):
         return self.ask(req)
 
+    # ── primero, mirar ──
+    def watched(self, days=0.0, mature=None):
+        """Una vuelta del gate `days` días después de la anterior."""
+        self.at = getattr(self, "at", 1000.0) + days * 86400
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: self.at), \
+                mock.patch.object(self.k, "_state_checked", lambda: self.checked), \
+                mock.patch.object(self.k, "_persist_auth", lambda: self.saved.append(dict(self.k.auth["host"]["units"]))), \
+                mock.patch.object(self.k, "_sync_memlock", lambda: self.saved.append("puesto")):
+            self.k._units_week(mature)
+
+    def watching(self):
+        self.checked, self.saved = True, []
+        self.k.auth.pop("host", None)
+        for n in ("_units_ran", "_units_at", "_units_mature"):
+            self.k.__dict__.pop(n, None)
+        self.known()
+
+    def test_it_only_watches_for_two_weeks(self):
+        self.watching()
+        self.watched()
+        self.assertEqual((self.saved, self.k._units_ready()), ([{"ran": 0, "on": False}], False))
+        self.watched(0.01, mature=True)
+        self.assertEqual(len(self.saved), 1)                   # no se escribe en cada vuelta
+        self.watched(13)
+        self.assertEqual((self.k._units_status()["watched_days"], self.k._units_ready()), (13, False))
+        self.k.known.ready = False                             # sin las unidades dichas, ese tiempo no cuenta
+        self.watched(5)
+        self.k.known.ready = True
+        self.watched()
+        self.assertFalse(self.k._units_ready())
+        self.watched(1)
+        self.assertEqual(self.saved[-2:], [{"ran": selfprotect.UNITS_WATCH_S, "on": True}, "puesto"])
+        self.assertTrue(self.k._units_ready())
+        self.assertEqual([e["days"] for e in self.k.events if e["action"] == "self_units_enforced"], [14])
+        n = len(self.saved)
+        self.watched(1, mature=False)                          # ya no se vuelve atrás
+        self.assertEqual((len(self.saved), self.k._units_ready()), (n, True))
+
+    def test_a_baseline_still_learning_waits(self):
+        for mature in (None, False):
+            self.watching()
+            self.watched(mature=mature)
+            self.watched(20)
+            self.assertEqual((self.k._units_ready(), self.k.auth["host"]["units"]["ran"]), (False, selfprotect.UNITS_WATCH_S))
+        self.watched(mature=True)
+        self.assertTrue(self.k._units_ready())
+
+    def test_what_was_kept_of_this_server(self):
+        """Otro gate sigue la cuenta; con el estado sin comprobar no se escribe nada en él."""
+        self.watching()
+        self.k.auth["host"] = {"ha": [], "at": 0, "units": {"ran": selfprotect.UNITS_WATCH_S - 60, "on": False}}
+        self.checked = False
+        self.watched(mature=True)
+        self.watched(1)
+        self.assertEqual((self.saved, self.k._units_ready()), ([], False))
+        self.checked = True
+        self.watched()
+        self.assertTrue(self.k._units_ready())
+        self.assertEqual(self.k.auth["host"]["ha"], [])
+
+    def progs(self, **kw):
+        self.k.programs = types.SimpleNamespace(**kw)
+        self.addCleanup(self.k.__dict__.pop, "programs", None)
+
+    def test_what_would_have_been_refused(self):
+        self.watching()
+        self.where[7] = {"birth": 1, "home": 70, "launch": 3}
+        no = unitprogs.Verdict(False, "unpackaged", "/opt/a", "/opt/a sha256:1")
+        self.k.known.names = {70: "x.service"}
+        load = {"class": "service", "pid": 7, "kind": "module", "decision": "allowed"}
+        read = {"class": "service", "pid": 7, "hook": "memdev", "reason": "LOCKDOWN_KCORE"}
+        bpf = {"class": "service", "pid": 7, "kind": "bpf_load", "decision": "allowed", "prog_type": 2}
+        chain = {"unit": "x.service", "unit_chain": True, "unit_why": "unpackaged", "unit_file": "/opt/a",
+                 "unit_item": "/opt/a sha256:1", "would": True}
+
+        def told(standing, verdict, *rows):
+            self.k.known.standing = lambda home, launch, ask=True: self.assertFalse(ask) or standing
+            self.progs(standing=lambda pid, mine: verdict)
+            rows = [dict(r) for r in rows]
+            self.k._of_unit(rows)
+            return rows
+        for r in told(False, no, load, read, bpf):             # su unidad no se conoce
+            self.assertEqual((r["unit"], r["unit_why"], r["would"]), ("x.service", "unpackaged", True))
+            self.assertNotIn("unit_chain", r)
+        for r, was in zip(told(True, no, read, bpf), (read, bpf)):
+            self.assertEqual(r, {**was, **chain})
+        others = [load, {**read, "denied": True}, {**read, "reason": "LOCKDOWN_KPROBES"}, {**bpf, "prog_type": 1}, {**read, "pid": 99}]
+        self.assertEqual(told(True, no, *others), others)      # con la unidad conocida, un módulo no mira la cadena
+        for verdict in (None, unitprogs.Verdict(True)):        # sin juzgar todavía, o vale
+            self.assertEqual(told(True, verdict, read), [read])
+        self.assertEqual(told(None, None, read), [read])
+        self.k.auth["host"] = {"units": {"ran": 0, "on": True}}
+        self.assertEqual(told(False, no, read), [read])        # ya se niega: lo dice el núcleo
+
+    def test_a_refusal_says_what_the_service_ran(self):
+        self.known()
+        self.progs(reason=lambda pid: unitprogs.Verdict(False, "args", "/usr/bin/dd") if pid == 7 else
+                   unitprogs.Verdict(False, "unit") if pid == 8 else None)
+        rows = [{"class": "unit", "pid": p, "cg": 5} for p in (7, 8, 9)]
+        self.k._of_unit(rows)
+        self.assertEqual([(r["unit"], r["unit_why"], r.get("unit_chain")) for r in rows],
+                         [("x.service", "args", True), ("x.service", "unpackaged", None), ("x.service", "unpackaged", None)])
+
+    def test_what_judges_the_programs_starts_again(self):
+        self.homes.chain, made = True, []
+
+        class Programs:
+            def __init__(self, homes, units, tell):
+                made.append((homes, units))
+
+            def start(self):
+                if len(made) == 1:
+                    raise RuntimeError("can't start new thread")
+        self.known()
+        with mock.patch.object(unitprogs, "Programs", Programs):
+            self.k._sync_units()
+            self.assertIsNone(self.k.__dict__.get("programs"))
+            self.assertIn("RuntimeError", self.k._units_status()["why"])
+            self.assertFalse(self.k._units_seen())             # sin quien juzgue, ni cuenta el tiempo ni se niega
+            self.k._sync_units()                               # aún no toca
+            self.assertEqual(len(made), 1)
+            self.k.retry["programs"].ok()
+            self.k._sync_units()
+            self.k._sync_units()
+        self.addCleanup(self.k.__dict__.pop, "programs", None)
+        self.assertEqual(made, [(self.homes, self.k.known)] * 2)
+        self.assertTrue(self.k._units_seen())
+        self.assertIsNone(self.k._units_status()["why"])
+
+    def test_the_guardian_says_programs_and_gets_what_to_look_for(self):
+        self.known()
+        got = []
+        self.progs(told=lambda *a: got.append(a), wanted=lambda: ["/opt/a"])
+        with mock.patch.object(selfprotect, "is_service", lambda pid: True), mock.patch.object(self.k, "_units_week") as week:
+            r = self.ask_op({"op": "units_state", "accepted": {}, "coming": {}, "programs": {"/a": ["1"]}, "images": {},
+                             "programs_coming": {}, "mature": True})
+        self.assertEqual((r["want"], got), (["/opt/a"], [({"/a": ["1"]}, {}, {})]))
+        week.assert_any_call(True)
+
 
 class Notices(unittest.TestCase):
     """Lo que se dice: qué unidad, por qué no se conoce y la orden que lo arregla."""
@@ -1100,6 +1270,59 @@ class Notices(unittest.TestCase):
             seen.add(f["detail"])
         self.assertEqual(len(seen), len(orders))
         self.assertIn("una unidad de systemd", self.module("", unit="", unit_file="")["detail"])
+
+    def test_what_arx_only_watches(self):
+        for why, sev in (("unpackaged", "info"), ("pending", "info")):
+            f = self.module(why, decision="allowed", **{"class": "service", "would": True})
+            self.assertEqual((f["sev"], f["target"]["session"], f["target"]["would"]), ("med" if "item" in f else sev, "service", True))
+            self.assertIn("lo negará más adelante", f["detail"])
+            self.assertIn("|would|", f["fp_key"])
+        read, normal = kguard.findings([{**self.ROW, "action": "kcover", "hook": "memdev", "reason": "LOCKDOWN_DEV_MEM", "a": 1,
+                                         "b": 0, "class": "service", "denied": False, "would": True, "unit_why": "unpackaged"}])
+        self.assertTrue(read["target"]["would"])
+        self.assertNotIn("would", normal.get("target") or {})   # lo de siempre se sigue diciendo
+
+    def test_what_a_service_of_a_known_unit_ran(self):
+        item = "/opt/agent sha256:" + "a" * 64
+        row = {"unit_chain": True, "unit_file": "/opt/agent", "unit_item": item}
+        load = modguard.findings([{**self.ROW, **row, "action": "kernel_code", "kind": "bpf_load", "decision": "locked",
+                                   "prog_type": 2, "insns": 9, "unit_why": "unpackaged"}])[0]
+        self.assertEqual((load["sev"], load["set"], load["item"]), ("high", "unit_programs", item))
+        self.assertIn("/opt/agent", load["detail"])
+        self.assertIn("sudo arx accept", load["why"])
+        said = set()
+        for code in unitprogs.CODES[1:]:
+            for would in (False, True):
+                f = kguard.findings([{**self.ROW, **row, "action": "kcover", "hook": "memdev", "reason": "LOCKDOWN_KCORE", "a": 1,
+                                      "b": 0, "unit_why": code, "unit_item": "" if code != "image" else "repo sha256:1",
+                                      **({"class": "service", "denied": False, "would": True} if would else
+                                         {"denied": True, "locked": True})}])[0]
+                checking = f["sev"] == "info"
+                self.assertEqual(f.get("set"), "unit_images" if code == "image" else None, code)
+                self.assertTrue(checking or not would or code == "image", code)
+                said.add(f["detail"])
+        same = {"unknown", "unit"}                           # como «lost»: no se vio todo
+        self.assertEqual(len(said), 2 * len(set(unitprogs.CODES[1:]) - same))    # cada motivo, con sus palabras
+
+    def test_what_is_adopted_while_the_baseline_matures(self):
+        from arx.modules import baseline, guard, procid, response
+        item, took = "/opt/agent sha256:1", []
+        f = {"set": "unit_programs", "item": item, "kind": "memory_access", "target": {"would": True}}
+        with mock.patch.object(baseline, "accept", lambda s, i: took.append((s, i)) or True), \
+                mock.patch.object(response, "record", lambda e: None), \
+                mock.patch.object(procid, "trusted_file", lambda p: None if p.endswith("mal") else p):
+            self.assertTrue(guard._adopt_unit(f))
+            self.assertTrue(guard._adopt_unit({**f, "set": "unit_images", "item": "repo sha256:1"}))
+            for no in ({"target": {}}, {"item": "/home/a/x sha256:1"}, {"item": "/opt/mal sha256:1"}, {"set": "integrity"}, {"item": ""}):
+                self.assertFalse(guard._adopt_unit({**f, **no}), no)
+        self.assertEqual(took, [("unit_programs", item), ("unit_images", "repo sha256:1")])
+
+    def test_the_end_of_the_watch_and_a_new_image(self):
+        a, c = selfprotect.findings([{"action": "self_units_enforced", "at": 1e9, "days": 14},
+                                     {"action": "self_image_new", "at": 1e9, "image": "docker.io/a", "digest": "sha256:2"}])
+        self.assertEqual((a["sev"], c["sev"]), ("info", "info"))
+        self.assertIn("14 días", a["detail"])
+        self.assertIn("docker.io/a", c["detail"])
 
     def test_two_runs_of_the_same_are_one_notice(self):
         a, b = (self.module("transient", unit=f"run-r{n}.service", unit_file="") for n in (1, 2))

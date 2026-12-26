@@ -16643,4 +16643,76 @@ ES = {
     "  already open   ⚠ {comm} (pid {pid}) has had {path} open since before":
         "  ya abierto     ⚠ {comm} (pid {pid}) tiene {path} abierto desde antes",
     "  already open   ⚠ and {n} more": "  ya abierto     ⚠ y {n} más",
+    "⚠ gate: what each service runs could not be followed ({e})":
+        "⚠ gate: no se pudo seguir lo que ejecuta cada servicio ({e})",
+    "Arx has watched for {n} days which services read the kernel's memory or load modules. From now on, one from "
+    "a unit or a program it does not know is refused":
+        "Arx ha mirado durante {n} días qué servicios leen la memoria del núcleo o cargan módulos. Desde ahora, "
+        "a uno de una unidad o de un programa que no conoce se le niega",
+    "each refusal is said with its unit, its program and the order that accepts it (sudo arx accept)":
+        "cada negativa se dice con su unidad, su programa y la orden que lo acepta (sudo arx accept)",
+    "the image {image} runs with a new digest ({digest}): it is from the same repository as the one accepted":
+        "la imagen {image} corre con un digest nuevo ({digest}): es del mismo repositorio que la aceptada",
+    "if it was you, do it from your own session with a window open:  sudo arx protect modules unlock --minutes 10":
+        "si fuiste tú, hazlo desde tu propia sesión con una ventana abierta:  sudo arx protect modules unlock "
+        "--minutes 10",
+    "one of its files":
+        "uno de sus ficheros",
+    "{file} is neither from a package nor accepted":
+        "{file} no es de ningún paquete ni está aceptado",
+    "{file} is not as its package installed it, and it is not accepted":
+        "{file} no está como lo instaló su paquete, y no está aceptado",
+    "{file} was replaced or removed while it ran":
+        "{file} se cambió o se borró mientras corría",
+    "the script it was started with ({file}) is not the one its interpreter opened":
+        "el guion con el que arrancó ({file}) no es el que abrió su intérprete",
+    "it ran code given on the command line, not from a file":
+        "ejecutó código escrito en la línea de órdenes, no de un fichero",
+    "it ran code it read from its input, not from a file":
+        "ejecutó código que leyó de su entrada, no de un fichero",
+    "{file} does what its arguments say, and they come neither from the unit nor from a script Arx knows":
+        "{file} hace lo que dicen sus argumentos, y no vienen de la unidad ni de un guion que Arx conozca",
+    "another program attached to it (ptrace)":
+        "otro programa se enganchó a él (ptrace)",
+    "{file} was written while it was loaded":
+        "{file} se escribió mientras estaba cargado",
+    "it is no longer in the cgroup of its unit":
+        "ya no está en el cgroup de su unidad",
+    "it entered a container from outside":
+        "entró en un contenedor desde fuera",
+    "the image of its container is not accepted ({file})":
+        "la imagen de su contenedor no está aceptada ({file})",
+    "{file} is not from the image of its container: it was mounted in it, or changed later":
+        "{file} no es de la imagen de su contenedor: se montó en él, o se cambió después",
+    "its environment loads code the unit does not set ({file})":
+        "su entorno carga código que la unidad no pone ({file})",
+    "Arx was still checking what it had run":
+        "Arx aún comprobaba lo que había ejecutado",
+    "Arx did not see everything it had run":
+        "Arx no vio todo lo que había ejecutado",
+    "if it is yours, accept it (sudo arx accept  lists this notice with its id) and start it again:  sudo "
+    "systemctl restart {unit}":
+        "si es tuyo, acéptalo (sudo arx accept  muestra este aviso con su id) y arráncalo otra vez:  sudo "
+        "systemctl restart {unit}",
+    "to debug that service open a window first (sudo arx protect modules unlock --minutes 10); when you finish:  "
+    "sudo systemctl restart {unit}":
+        "para depurar ese servicio abre antes una ventana (sudo arx protect modules unlock --minutes 10); al "
+        "acabar:  sudo systemctl restart {unit}",
+    "if you updated it, start it again:  sudo systemctl restart {unit}":
+        "si lo actualizaste, arráncalo otra vez:  sudo systemctl restart {unit}",
+    "put what it runs in a script of root, name it in the unit's ExecStart, and accept that file:  sudo arx "
+    "accept":
+        "pon lo que ejecuta en un guion de root, nómbralo en el ExecStart de la unidad y acepta ese fichero:  "
+        "sudo arx accept",
+    "{who} did this in {unit}, and Arx will refuse it later: {what} ({why})":
+        "{who} hizo esto en {unit}, y Arx lo negará más adelante: {what} ({why})",
+    "the kernel refused {who} {what}: {unit} is a unit Arx knows, but not all it has run ({why})":
+        "el núcleo negó a {who} {what}: {unit} es una unidad que Arx conoce, pero no todo lo que ha ejecutado "
+        "({why})",
+    "Arx is still learning which services do this and lets it through for now; {order}":
+        "Arx aún aprende qué servicios hacen esto y de momento lo deja pasar; {order}",
+    "with self-protection on, a service only reads the kernel's memory or loads code into it if Arx knows "
+    "everything it has run; {order}":
+        "con la autoprotección puesta, un servicio solo lee la memoria del núcleo o carga código en él si Arx "
+        "conoce todo lo que ha ejecutado; {order}",
 }

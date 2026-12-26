@@ -509,7 +509,14 @@ def clean_base(d) -> dict | None:
     from arx.modules import coreguard
     at, core = d.get("at"), coreguard.clean_base(d.get("core"))
     return {"ha": sorted(n for n in HA_SERVICES if n in d["ha"]), "at": at if isinstance(at, int) else 0,
-            **({"core": core} if core is not None else {})}
+            **({"core": core} if core is not None else {}), **_units(d.get("units"))}
+
+
+def _units(d) -> dict:
+    """Cuánto lleva Arx mirando las unidades de este servidor (selfprotect._units_week)."""
+    if not isinstance(d, dict) or type(d.get("ran")) is not int or d["ran"] < 0:
+        return {}
+    return {"units": {"ran": d["ran"], "on": d.get("on") is True}}
 
 
 def own_places() -> list[str]:

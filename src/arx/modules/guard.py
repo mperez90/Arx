@@ -1027,6 +1027,29 @@ def _adopt_kernel_exempt(f: dict) -> bool:
     return False
 
 
+def _adopt_unit(f: dict) -> bool:
+    """Mientras se aprende o madura la base: el programa sin paquete de un servicio que lee la memoria del núcleo, si es de root
+    y está en un directorio del sistema que nadie más puede reescribir, y la imagen del contenedor que lo hace. Solo lo que
+    Arx dejó pasar mientras miraba."""
+    if f.get("set") not in ("unit_programs", "unit_images") or not f.get("item") or not (f.get("target") or {}).get("would"):
+        return False
+    from arx.modules import procid
+    if f["set"] == "unit_programs":
+        path = str(f["item"]).rpartition(" sha256:")[0]
+        if not path.startswith(procid.SYSTEM_DIRS + ("/usr/local/", "/opt/")) or procid.trusted_file(path) is None:
+            return False
+    try:
+        if not baseline.accept(f["set"], str(f["item"])):
+            return False
+        response.record({"kind": "adopted_while_maturing", "sev": "info",
+                         "detail": tr("new {kind} adopted while the baseline matures: {item}", kind=f.get("kind"),
+                                      item=f["item"])})
+        return True
+    except Exception as err:  # noqa: BLE001
+        vitals.swallowed("guard._adopt_unit", err)
+        return False
+
+
 def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
     """Adopta lo «ok» (info, al resumen diario), RETIENE lo «pending» (postponed, vuelve otro barrido), deja
     pasar («no») el resto para que alerte. Un fallo nunca convierte un hallazgo en no-hallazgo."""
@@ -1036,7 +1059,7 @@ def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
     kept = []
     learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base)
     for f in findings:
-        if learning and _adopt_kernel_exempt(f):
+        if learning and (_adopt_kernel_exempt(f) or _adopt_unit(f)):
             continue
         try:
             d = maturation_decision(f, base)

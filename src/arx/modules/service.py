@@ -517,6 +517,11 @@ def revive_due(run=None) -> int:
     except (OSError, subprocess.TimeoutExpired):
         return 0
     try:
+        from arx.modules import unithome
+        unithome.let_go(late=True)     # quien esperaba a un gate que ya no está, sigue
+    except Exception:  # noqa: BLE001 - lo hace también el gate que vuelve
+        pass
+    try:
         if dead_package_marks():
             return 0
         if dns_watch_left_down(run):
@@ -2247,7 +2252,8 @@ def uninstall() -> int:
             except Exception:  # noqa: BLE001
                 pass
             try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
-                from arx.modules import kshield
+                from arx.modules import kshield, unithome
+                unithome.let_go()
                 kshield.PinStore(create=False).clear()
             except Exception:  # noqa: BLE001
                 pass

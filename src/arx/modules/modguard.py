@@ -1659,11 +1659,12 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": e.get("pid"), "exe": e.get("exe")},
                         "fp_key": f"self_tamper|bpf|{e.get('exe')}"})
             continue
-        if d == "denied" and e.get("class") == "unit":
+        if e.get("would") or d == "denied" and e.get("class") == "unit":
             from arx.modules import knownunits
             out.append(knownunits.finding(e, "kernel_code_denied", who, tr("loading a kernel module"),
                                           {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"), "uid": e.get("uid")}))
-            continue
+            if d == "denied":
+                continue
         if d == "denied":
             out.append({"sev": "crit", "kind": "kernel_code_denied",
                         "detail": tr("the kernel refused {who} loading {what} from an interactive session without "
@@ -1905,7 +1906,7 @@ def _bpf_load_finding(e: dict, who: str) -> dict | None:
                 "why": tr("an eBPF program runs inside the kernel: from a session of an account that does not "
                           "administer it is a rootkit being installed with a root that was not given"),
                 "fp_key": f"bpf_load|denied|{e.get('exe') or e.get('comm')}|{user}"}
-    if d == "locked" and e.get("class") == "unit":
+    if e.get("would") or d == "locked" and e.get("class") == "unit":
         from arx.modules import knownunits
         return knownunits.finding(e, "bpf_load", who, tr("loading a BPF program that can read the kernel's memory ({type})",
                                                          type=kind), target)

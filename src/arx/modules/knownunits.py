@@ -744,8 +744,24 @@ def _md5(path: str) -> str | None:
 # ── en el guardián ───────────────────────────────────────────────────────────
 GROUPS = ("systemd", "unit_files")              # los de integrity con unidades de systemd
 SPOOL_S, TELL_S = 0.5, 60.0
+FREE_S = 10.0                    # cada cuánto se mira si alguien espera a un gate que ya no contesta
 DEBS_MAX = 512
 _OF_UNITS = re.compile(r"(?:usr/(?:local/)?)?lib/systemd/(?:system/.+|systemd-executor)|etc/systemd/system/.+")
+
+
+def _placed(name: str) -> str:
+    """Dónde deja dpkg ese fichero de un .deb: por su carpeta de verdad (/lib puede ser un enlace a /usr/lib)."""
+    return os.path.join(os.path.realpath(os.path.dirname("/" + name)), os.path.basename(name))
+
+
+def _pairs(items, sep: str) -> dict[str, list[str]]:
+    """«ruta sha256:…» o «repositorio digest» → {ruta: [sha256]}, {repositorio: [digest]}."""
+    out: dict[str, list[str]] = {}
+    for it in sorted(str(i) for i in items or ())[:ACCEPTED_MAX]:
+        what, there, value = it.rpartition(sep)
+        if there and what and value:
+            out.setdefault(what, []).append(value)
+    return out
 
 
 class Teller:
@@ -760,8 +776,20 @@ class Teller:
         self.sent: tuple | None = None
         self.sent_at = -1e9
         self.dir_sig: tuple | None = None
+        self.programs: dict[str, list[str]] | None = None           # {ruta: [sha256]} y {repositorio: [digest]} aceptados
+        self.images: dict[str, list[str]] | None = None
+        self.mature = False                                         # ¿está madura la línea base?
+        self.want: set[str] = set()                                 # programas de los que el gate pregunta qué .deb los trae
+        self.looked: set[str] = set()                               # y los que ya se buscaron en lo guardado
+        self.found: dict[str, dict[str, str]] = {}                  # .deb guardado → {ruta: md5} de esos
+        self.free_at = 0.0
 
     def accept(self, base: dict | None) -> None:
+        from arx.modules import baseline
+        sets = (base or {}).get("sets") or {}
+        self.programs = _pairs(sets.get("unit_programs"), " sha256:")
+        self.images = _pairs(sets.get("unit_images"), " ")
+        self.mature = bool(((base or {}).get("meta") or {}).get("sealed")) and not baseline.in_maturation(base)
         files = (base or {}).get("integrity_files")
         self.accepted = {p: s["sha"] for p, s in (files if isinstance(files, dict) else {}).items()
                          if s.get("g") in GROUPS and s.get("sha") and "link" not in s}
@@ -774,12 +802,18 @@ class Teller:
         """Al gate, cuando cambia (lo que se le dice, o él) y cada minuto."""
         from arx.modules import selfprotect
         with self.lock:
-            now, what, gate = time.monotonic(), (self.accepted, self.coming()), selfprotect._sock_print()
+            now, gate = time.monotonic(), selfprotect._sock_print()
+            brought = {p: md5 for files in list(self.found.values()) for p, md5 in files.items()}
+            what = (self.accepted, self.coming(), self.programs, self.images, brought, self.mature)
             if what == self.sent and gate == self.gate and now - self.sent_at < TELL_S:
                 return True
-            got = selfprotect.ask_gate({"op": "units_state", "accepted": what[0], "coming": what[1]}, timeout=2.0)
+            got = selfprotect.ask_gate({"op": "units_state", "accepted": what[0], "coming": what[1], "programs": what[2],
+                                        "images": what[3], "programs_coming": what[4],
+                                        **({"mature": what[5]} if self.accepted is not None else {})}, timeout=2.0)
             if not (got or {}).get("ok"):
                 return False
+            if isinstance(want := got.get("want"), list):
+                self.want = {str(p) for p in want}
             self.sent, self.sent_at, self.gate = what, now, gate
             return True
 
@@ -789,7 +823,8 @@ class Teller:
         d = str(pkgseal.spool_dir())
         try:
             st = os.stat(d)
-            if (sig := (st.st_ino, st.st_mtime_ns)) == self.dir_sig:
+            fresh = self.want - self.looked
+            if (sig := (st.st_ino, st.st_mtime_ns)) == self.dir_sig and not fresh:
                 return False
             names = sorted(n for n in os.listdir(d) if n.endswith(".deb"))
         except OSError:
@@ -798,10 +833,13 @@ class Teller:
         now = time.monotonic()
         for n in [n for n, (at, _files) in self.seen.items() if now - at > COMING_S and n not in names]:
             del self.seen[n]
+            self.found.pop(n, None)
+        self.looked, wanted = set(self.want), {os.path.basename(p) for p in self.want}
         got = {}
-        for n in [n for n in names if n not in self.seen][-DEBS_MAX:]:
-            self.seen[n] = (now, {})
-            if any(_OF_UNITS.fullmatch(f) for f in aptchain.deb_files(f"{d}/{n}") or ()):
+        for n in [n for n in names if fresh or n not in self.seen][-DEBS_MAX:]:
+            self.seen.setdefault(n, (now, {}))
+            if any(_OF_UNITS.fullmatch(f) or os.path.basename(f) in wanted and _placed(f) in self.want
+                   for f in aptchain.deb_files(f"{d}/{n}") or ()):
                 m = aptchain.deb_manifest(f"{d}/{n}")
                 if m is not None:
                     got[n] = m
@@ -811,14 +849,21 @@ class Teller:
         signed = aptchain.signed_records(pkgseal.anchor_certs(pkgseal.load()), set(key.values()))
         for n, m in got.items():
             if any(r.get("sha256") == m["sha256"] for r in signed.get(key[n], ())):
-                # por su carpeta de verdad: /lib puede ser un enlace a /usr/lib
-                self.seen[n] = (now, {os.path.join(os.path.realpath(os.path.dirname("/" + f)), os.path.basename(f)): md5
-                                      for f, md5 in {**m["md5sums"], **m["conffiles"]}.items() if _OF_UNITS.fullmatch(f)})
-        return any(self.seen[n][1] for n in got)
+                files = {**m["md5sums"], **m["conffiles"]}
+                self.seen[n] = (now, {_placed(f): md5 for f, md5 in files.items() if _OF_UNITS.fullmatch(f)})
+                self.found[n] = {p: md5 for f, md5 in files.items()
+                                 if os.path.basename(f) in wanted and (p := _placed(f)) in self.want}
+        return any(self.seen[n][1] or self.found.get(n) for n in got)
 
     def run(self, stop=None, sleep=time.sleep) -> None:
-        from arx.modules import selfprotect
+        from arx.modules import selfprotect, unithome
         while not (stop is not None and stop.is_set()):
+            if (now := time.monotonic()) >= self.free_at:
+                self.free_at = now + FREE_S
+                try:
+                    unithome.let_go(late=True)     # quien esperaba a un gate que ya no contesta
+                except Exception as err:  # noqa: BLE001
+                    vitals.swallowed("knownunits.Teller.run", err)
             try:
                 if self.debs() or (self.accepted is not None and selfprotect._sock_print() != self.gate):
                     self.send()
@@ -848,6 +893,44 @@ def _why(code: str, path: str) -> str:
              "pending": tr("Arx was still checking its files"),
              "late": tr("Arx had just finished checking its files")}
     return texts.get(code) or tr("it had already ended when Arx looked")
+
+
+def _why_chain(code: str, path: str) -> str:
+    """Por qué no vale lo que ha ejecutado un servicio de una unidad conocida (unitprogs.CODES)."""
+    file = path or tr("one of its files")
+    texts = {"unpackaged": tr("{file} is neither from a package nor accepted", file=file),
+             "changed": tr("{file} is not as its package installed it, and it is not accepted", file=file),
+             "unsigned": tr("{file} is from a package that Arx could not tie to a trusted repository", file=file),
+             "replaced": tr("{file} was replaced or removed while it ran", file=file),
+             "swapped": tr("the script it was started with ({file}) is not the one its interpreter opened", file=file),
+             "inline": tr("it ran code given on the command line, not from a file"),
+             "stdin": tr("it ran code it read from its input, not from a file"),
+             "args": tr("{file} does what its arguments say, and they come neither from the unit nor from a script Arx knows",
+                        file=file),
+             "touched": tr("another program attached to it (ptrace)"),
+             "edited": tr("{file} was written while it was loaded", file=file),
+             "moved": tr("it is no longer in the cgroup of its unit"),
+             "entered": tr("it entered a container from outside"),
+             "image": tr("the image of its container is not accepted ({file})", file=path or "?"),
+             "drift": tr("{file} is not from the image of its container: it was mounted in it, or changed later", file=file),
+             "env": tr("its environment loads code the unit does not set ({file})", file=path or "?"),
+             "pending": tr("Arx was still checking what it had run")}
+    return texts.get(code) or tr("Arx did not see everything it had run")
+
+
+def _order_chain(e: dict, unit: str) -> str:
+    code = str(e.get("unit_why") or "")
+    if e.get("unit_item"):
+        return tr("if it is yours, accept it (sudo arx accept  lists this notice with its id) and start it again:  sudo systemctl "
+                  "restart {unit}", unit=unit)
+    if code == "touched":
+        return tr("to debug that service open a window first (sudo arx protect modules unlock --minutes 10); when you finish:  "
+                  "sudo systemctl restart {unit}", unit=unit)
+    if code in ("replaced", "edited", "lost", "unknown", "pending", ""):
+        return tr("if you updated it, start it again:  sudo systemctl restart {unit}", unit=unit)
+    if code in ("inline", "stdin", "args", "swapped"):
+        return tr("put what it runs in a script of root, name it in the unit's ExecStart, and accept that file:  sudo arx accept")
+    return tr("if it was you, do it from your own session with a window open:  sudo arx protect modules unlock --minutes 10")
 
 
 def _order(code: str, unit: str) -> str:
@@ -880,6 +963,8 @@ def finding(e: dict, kind: str, who: str, what: str, target: dict) -> dict:
     """Lo que el núcleo negó a algo que systemd arrancó desde una unidad que Arx no conoce. `what`, detrás de «negó a X»."""
     unit, code, path = str(e.get("unit") or ""), str(e.get("unit_why") or ""), str(e.get("unit_file") or "")
     by, named = _launcher(e), unit or tr("a systemd unit")
+    if e.get("would") or e.get("unit_chain"):
+        return _of_chain(e, kind, who, what, target, named)
     detail = tr("the kernel refused {who} {what}: it comes from {unit}, a systemd unit Arx does not know ({why})", who=who,
                 what=what, unit=named, why=_why(code, path))
     return {"sev": "info" if code in CHECKING else "high", "kind": kind,
@@ -890,3 +975,28 @@ def finding(e: dict, kind: str, who: str, what: str, target: dict) -> dict:
             "target": {**target, "session": "unit", "unit": unit or None, **({"path": path} if path else {}),
                        **({"by": by} if by else {})},
             "fp_key": f"{kind}|unit|{path or code or unit}|{what}|{e.get('exe') or e.get('comm')}"}
+
+
+def _of_chain(e: dict, kind: str, who: str, what: str, target: dict, unit: str) -> dict:
+    """Lo mismo por lo que ha ejecutado un servicio de una unidad conocida, o lo que se habría negado mientras Arx solo mira."""
+    code, path, item = (str(e.get(k) or "") for k in ("unit_why", "unit_file", "unit_item"))
+    chain, would = bool(e.get("unit_chain")), bool(e.get("would"))
+    why = _why_chain(code, path) if chain else _why(code, path)
+    if would:
+        detail = tr("{who} did this in {unit}, and Arx will refuse it later: {what} ({why})",
+                    who=who, unit=unit, what=what, why=why)
+    else:
+        detail = tr("the kernel refused {who} {what}: {unit} is a unit Arx knows, but not all it has run ({why})",
+                    who=who, what=what, unit=unit, why=why)
+    named = {"set": "unit_images" if code == "image" else "unit_programs", "item": item} if chain and item else \
+        {"set": "integrity", "item": path} if not chain and code in ACCEPT and path else {}
+    checking = code in CHECKING
+    return {"sev": "info" if checking or would and not named else "med" if would else "high", "kind": kind, "detail": detail,
+            "why": (tr("Arx is still learning which services do this and lets it through for now; {order}",
+                       order=_order_chain(e, unit) if chain else _order(code, unit)) if would else
+                    tr("with self-protection on, a service only reads the kernel's memory or loads code into it if Arx knows "
+                       "everything it has run; {order}", order=_order_chain(e, unit))),
+            **named,
+            "target": {**target, "session": "unit" if not would else "service", "unit": e.get("unit") or None,
+                       **({"path": path} if path else {}), **({"would": True} if would else {})},
+            "fp_key": f"{kind}|{'would' if would else 'chain'}|{path or code or unit}|{what}|{e.get('exe') or e.get('comm')}"}

@@ -156,6 +156,23 @@ class Programs:
                 return got
         return None
 
+    def standing(self, pid: int, mine: dict) -> Verdict | None:
+        """Lo que ya se sabe de lo que ha ejecutado ese proceso, sin juzgar nada ni preguntarlo. Se puede llamar desde otro
+        hilo. None: aún no se sabe."""
+        if mine["flags"] & unitchain.H_TOUCHED:
+            return Verdict(False, "touched")
+        if (pid, mine["birth"]) in self.tainted or mine["flags"] & unitchain.H_EDITED:
+            return Verdict(False, "edited", self.tainted.get((pid, mine["birth"]), ""))
+        if not mine["node"]:
+            return Verdict(False, "lost") if mine["box"] else Verdict(True)
+        if (got := self.final.get(mine["node"])) is not None:
+            return got
+        raw = self.homes.settled(mine["node"])
+        if raw is None:
+            return None
+        return Verdict(True, "", raw["path"]) if raw["ok"] else \
+            Verdict(False, CODES[raw["code"]] if raw["code"] < len(CODES) else "unknown", raw["path"])
+
     def _wake(self) -> None:
         with self.lock:
             if self.wfd >= 0:
@@ -168,11 +185,15 @@ class Programs:
     def start(self) -> bool:
         fds = self.homes.map_fds
         self.ring = bpfring.Ring(unitchain.RING, fds=(fds["uring"], fds["ulost"]))
-        self.rfd, self.wfd = os.pipe()
-        os.set_blocking(self.rfd, False)
-        os.set_blocking(self.wfd, False)
-        self.thread = threading.Thread(target=self._run, name="arx-programs", daemon=True)
-        self.thread.start()
+        try:
+            self.rfd, self.wfd = os.pipe()
+            os.set_blocking(self.rfd, False)
+            os.set_blocking(self.wfd, False)
+            self.thread = threading.Thread(target=self._run, name="arx-programs", daemon=True)
+            self.thread.start()
+        except (OSError, RuntimeError):               # ni descriptores ni hilos: quien llama lo repite
+            self.ring.close()
+            raise
         return True
 
     def stop(self, wait: float = 1.0) -> None:
@@ -186,10 +207,13 @@ class Programs:
         poll = select.poll()
         poll.register(self.ring.fileno(), select.POLLIN)
         poll.register(self.rfd, select.POLLIN)
+        begin = self._begin
         try:
-            self._begin()
             while not self.stop_ev.is_set():
                 try:
+                    if begin is not None:
+                        begin()
+                        begin = None
                     self.turn()
                     if poll.poll(self._wait() * 1000):
                         self._drain()
@@ -197,8 +221,8 @@ class Programs:
                     if self.stop_ev.is_set():
                         break
                     vitals.counted("unitprogs.Programs", err)
+                    begin = begin or self._sweep
                     self.stop_ev.wait(1.0)
-                    self._sweep()
         finally:
             self._leave()
 

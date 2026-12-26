@@ -249,6 +249,8 @@ PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf4", "dnf5", "dnf-automatic", "dn
              "apt", "apt-get", "unattended-upgr", "unattended-upgrade", "packagekitd")
 
 
+UNITS_WATCH_S = 14 * 86400   # lo que Arx mira qué servicios piden algo del núcleo antes de negar a los que no conoce
+UNITS_KEEP_S = 3600.0      # cada cuánto se guarda lo que lleva
 PACKAGE_STOP_S = 300.0     # lo que vale el aviso del guardián de que se va por el paquete de Arx (para el gate)
 GRANT_TTL_S = 120          # un pase del gate: lo justo para la orden que lo pidió (revisión 0.1.2, S5)
 # A qué operación se puede aplicar un pase (S5, C7): el pase lleva la acción que la persona pidió (o FIRMÓ, con una
@@ -5208,7 +5210,7 @@ class Keeper:
         self.kc_why: str | None = None
         self.kc_failed = False                  # se intentó cargar y no pudo (no es «apagado» ni «sin LSM bpf»)
         self.kc_thread = None
-        self.retry = {k: Backoff() for k in ("bindtrace", "dnsasked", "modguard", "kcover", "lineage", "kdump", "readers")}
+        self.retry = {k: Backoff() for k in ("bindtrace", "dnsasked", "modguard", "kcover", "lineage", "kdump", "readers", "programs")}
         self.rl = None                          # 0.1.2: quién abre lo que solo lee el gate (readerlog)
         self.rl_why: str | None = None
         self.kc_sync_lock = threading.Lock()
@@ -8434,6 +8436,7 @@ class Keeper:
         if self.sg is not None or getattr(self, "kc", None) is not None:
             try:
                 self._sync_core()
+                self._units_week()
                 self._sync_held()
             except Exception as _err:  # noqa: BLE001 - lo que ya llevan los mapas sigue puesto
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
@@ -8770,8 +8773,8 @@ class Keeper:
         base, passing, added = host.look(had, now, window, trusted)      # sin cerrojos: pregunta a systemd y a los paquetes
         if base != had:
             with self.state_lock:
-                core = (self.auth.get("host") or {}).get("core")      # lo de coreguard, como esté ahora
-                self.auth["host"] = {**base, **({"core": core} if core is not None else {})}
+                now_there = self.auth.get("host") or {}               # lo de coreguard y las unidades, como esté ahora
+                self.auth["host"] = {**base, **{k: now_there[k] for k in ("core", "units") if now_there.get(k) is not None}}
                 self._persist_auth()
         if added:
             self._event("self_host_ha", added=added, later=had is not None)
@@ -9055,6 +9058,8 @@ class Keeper:
             self.lin_why = f"{type(e).__name__}: {str(e)[:300]}"
             print(tr("⚠ gate: the process lineage could not load ({e})", e=self.lin_why), flush=True)
             if not kshield.nested_pidns():   # lo clavado por un gate anterior no se queda huérfano
+                from arx.modules import unithome
+                unithome.let_go()
                 kshield.PinStore(create=False).clear()
 
     # ── qué unidades de systemd conoce Arx (unithome, knownunits) ──
@@ -9065,27 +9070,89 @@ class Keeper:
     def _sync_units(self) -> None:
         """Con la autoprotección puesta: el hilo que dice al núcleo qué unidades conoce Arx."""
         homes = self._homes()
-        if homes is None or self.__dict__.get("known") is not None or not (settings(self.cfg)["enabled"] or self.sg is not None):
+        if self.__dict__.get("known") is not None:
+            if homes is not None and self.__dict__.get("programs") is None:
+                self._sync_programs(homes, self.known)     # no pudo empezar: otra vez
+            return
+        if homes is None or not (settings(self.cfg)["enabled"] or self.sg is not None):
             return
         from arx.modules import knownunits
         known = knownunits.Units(homes, self._event)
         if known.start():
             self.known = known
+            self._sync_programs(homes, known)
+
+    def _sync_programs(self, homes, known) -> None:
+        """Donde el núcleo apunta lo que ejecuta cada servicio: el hilo que lo juzga."""
+        if not getattr(homes, "chain", False) or not self.retry["programs"].ready():
+            return
+        from arx.modules import bpflsm, unitprogs
+        try:
+            with self.creating():
+                progs = unitprogs.Programs(homes, known, self._event)
+                progs.start()
+            self.programs, self.programs_why = progs, ""
+            self.retry["programs"].ok()
+        except (OSError, ValueError, RuntimeError, bpflsm.BpfError) as e:
+            self.retry["programs"].failed()
+            self.programs_why = f"{type(e).__name__}: {str(e)[:300]}"
+            print(tr("⚠ gate: what each service runs could not be followed ({e})", e=self.programs_why), flush=True)
+
+    def _units_seen(self) -> bool:
+        """¿Ya están dichas todas las que hay en marcha, y se juzga lo que ejecutan si el núcleo lo apunta?"""
+        known, homes = self.__dict__.get("known"), self._homes()
+        return known is not None and bool(known.ready) and \
+            (not getattr(homes, "chain", False) or self.__dict__.get("programs") is not None)
 
     def _units_ready(self) -> bool:
-        """¿Ya están dichas todas las que hay en marcha? Hasta entonces, lo que arranca systemd cuenta todo como un servicio."""
-        known = self.__dict__.get("known")
-        return known is not None and known.ready
+        """¿Se niega ya a lo que arranca systemd de una unidad que Arx no conoce? Hasta entonces cuenta todo como un servicio, y
+        solo se dice lo que se habría negado."""
+        return self._units_seen() and bool((self._units_base() or {}).get("on"))
+
+    def _units_base(self) -> dict | None:
+        return (self.auth.get("host") or {}).get("units")
+
+    def _units_week(self, mature: bool | None = None) -> None:
+        """Cuánto lleva Arx mirando qué unidades y qué programas piden algo del núcleo, sin negar nada (UNITS_WATCH_S), en lo
+        guardado de este servidor. Pasado eso, con la línea base madura (lo dice el guardián), se niega, y ya no se vuelve atrás."""
+        if mature is not None:
+            self.__dict__["_units_mature"] = bool(mature)
+        now, at = time.monotonic(), self.__dict__.get("_units_at")
+        if self._units_seen():
+            self.__dict__["_units_ran"] = self.__dict__.get("_units_ran", 0.0) + (now - at if at is not None else 0.0)
+            self.__dict__["_units_at"] = now
+        else:
+            self.__dict__["_units_at"] = None
+            return
+        had = self._units_base()
+        if (had or {}).get("on") or not self._state_checked():
+            return
+        ran = min(UNITS_WATCH_S, int((had or {}).get("ran", 0) + self.__dict__["_units_ran"]))
+        on = ran >= UNITS_WATCH_S and self.__dict__.get("_units_mature") is True
+        if had is not None and not on and (ran == had["ran"] or self.__dict__["_units_ran"] < UNITS_KEEP_S and ran < UNITS_WATCH_S):
+            return
+        with self.state_lock:
+            host = self.auth.get("host") or {"ha": [], "at": 0}
+            self.auth["host"] = {**host, "units": {"ran": ran, "on": on}}
+            self._persist_auth()
+        self.__dict__["_units_ran"] = 0.0
+        if on:
+            self._event("self_units_enforced", days=UNITS_WATCH_S // 86400)
+            self._sync_memlock()
 
     def _units_status(self) -> dict:
-        known = self.__dict__.get("known")
-        return {"on": self._units_ready(), **(known.status() if known is not None else {}),
-                "why": (getattr(getattr(self, "lin", None), "why", None) or {}).get("homes")}
+        known, had = self.__dict__.get("known"), self._units_base() or {}
+        why = self.__dict__.get("programs_why") or getattr(getattr(self, "lin", None), "why", None) or {}
+        return {"on": self._units_ready(), "watched_days": int(had.get("ran", 0)) // 86400,
+                **(known.status() if known is not None else {}),
+                "why": why if isinstance(why, str) else why.get("homes") or why.get("chain")}
 
     def _of_unit(self, rows: list[dict]) -> None:
         """De lo que pidió algo desde una unidad que Arx no conoce: cuál es y por qué no la conoce."""
         known, homes = self.__dict__.get("known"), self._homes()
         for e in rows:
+            if e.get("class") == "service":
+                self._would_refuse(e, known, homes)
             if e.get("class") != "unit":
                 continue
             cg, launch = e.pop("cg", None) or e.get("cg2"), None
@@ -9096,6 +9163,26 @@ class Keeper:
                     e["unit_at"] = _started(launch)
             name = str(e.get("unit") or "").rsplit("/", 1)[-1]
             e.update(known.denied(cg, name, launch) if known is not None else {"unit": name, "unit_why": "", "unit_file": ""})
+            progs = self.__dict__.get("programs")
+            no = progs.reason(int(e["pid"])) if progs is not None else None
+            if no is not None and not no.ok and no.code != "unit":        # su unidad vale; lo que ha ejecutado, no
+                e.update(_unit_chain(no))
+
+    def _would_refuse(self, e: dict, known, homes) -> None:
+        """Lo que se deja pasar a un servicio mientras Arx solo mira: si se le habría negado, por qué."""
+        if known is None or homes is None or e.get("denied") or not self._units_seen() or self._units_ready():
+            return
+        reads = _reads_kernel(e)
+        if not reads and not (e.get("kind") == "module" and e.get("decision") == "allowed"):
+            return
+        got = homes.of(int(e["pid"]))
+        if got is None or not 0 < got["home"] < 1 << 63:
+            return
+        progs = self.__dict__.get("programs")
+        if known.standing(got["home"], got["launch"], ask=False) is False:
+            e.update(known.denied(got["home"], "", got["launch"]), would=True)
+        elif reads and progs is not None and (no := progs.standing(int(e["pid"]), got)) is not None and not no.ok:
+            e.update({"unit": known.names.get(got["home"], ""), **_unit_chain(no)}, would=True)
 
     def _lineage_tick(self) -> None:
         """Lo que escapó de un contenedor (al momento, con su contador) y, cada 30 s, las marcas de procesos muertos."""
@@ -11434,10 +11521,14 @@ class Keeper:
                                   hibernated=req.get("hibernated"))
             reply = {"ok": True}
         elif op == "units_state" and is_service(pid):   # 0.1.2: lo aceptado en la base y lo que trae un .deb comprobado
-            known = self.__dict__.get("known")
+            known, progs = self.__dict__.get("known"), self.__dict__.get("programs")
             if known is not None:
                 known.told(req.get("accepted"), req.get("coming"))
-            reply = {"ok": known is not None}
+                if isinstance(req.get("mature"), bool):
+                    self._units_week(req["mature"])
+            if progs is not None:
+                progs.told(req.get("programs"), req.get("images"), req.get("programs_coming"))
+            reply = {"ok": known is not None, **({"want": progs.wanted()} if progs is not None else {})}
         elif op in ("hold_mark", "hold_family", "hold_clear") and is_service(pid):   # N4: el guardián, no sus hijos
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
         elif op == "lineage" and is_service(pid):   # 0.1.2 · lim-kernel (L1-9); N4: el guardián, no sus hijos
@@ -14663,6 +14754,8 @@ class Keeper:
                 set_trouble(tr("leave it"), _err)
         if (kd := self.__dict__.pop("kd", None)) is not None:
             kd.stop()                        # nadie se queda esperando a quien ya no comprueba
+        if (progs := self.__dict__.pop("programs", None)) is not None:
+            progs.stop()                     # nadie se queda esperando
         if (known := self.__dict__.pop("known", None)) is not None:
             known.stop()                     # sus mapas son del linaje, que se cierra abajo
         if (cg := _sysctl_guard(self)) is not None:
@@ -14733,6 +14826,19 @@ def close_together(work: list, clock=None, timeout: float = 10.0) -> None:
     end = time.monotonic() + timeout
     for t in threads:
         t.join(max(0.0, end - time.monotonic()))
+
+
+def _reads_kernel(e: dict) -> bool:
+    """¿Es de lo que lee la memoria del núcleo: kcore, /dev/mem, o cargar un programa de BPF que puede hacerlo?"""
+    from arx.modules import kshield, modguard
+    if e.get("hook") == "memdev":
+        return e.get("reason") in kshield.MEMORY_REASONS[:3]
+    return e.get("kind") == "bpf_load" and e.get("decision") == "allowed" and e.get("prog_type") in modguard.KMEM_TYPES
+
+
+def _unit_chain(no) -> dict:
+    """Por qué no vale lo que ha ejecutado un servicio (unitprogs.Verdict), para el aviso de knownunits."""
+    return {"unit_chain": True, "unit_why": no.code, "unit_file": no.path, "unit_item": no.item}
 
 
 def _started(birth_ns) -> float | None:
@@ -18960,6 +19066,18 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("the server slept {n} s with the module window open: Arx closed it on waking",
                                      n=e.get("slept")),
                         "fp_key": f"modules_resumed|{int(float(e.get('at') or 0))}"})
+        elif a == "self_units_enforced":     # se acabó el tiempo de solo mirar
+            out.append({"sev": "info", "kind": "self_units_enforced",
+                        "detail": tr("Arx has watched for {n} days which services read the kernel's memory or load modules. From now "
+                                     "on, one from a unit or a program it does not know is refused", n=e.get("days")),
+                        "why": tr("each refusal is said with its unit, its program and the order that accepts it (sudo arx accept)"),
+                        "fp_key": "self_units_enforced"})
+        elif a == "self_image_new":          # unitprogs: la imagen de un contenedor cambió de versión
+            out.append({"sev": "info", "kind": "self_image_new",
+                        "detail": tr("the image {image} runs with a new digest ({digest}): it is from the same repository as the one "
+                                     "accepted", image=e.get("image"), digest=e.get("digest")),
+                        "target": {"image": e.get("image"), "digest": e.get("digest")},
+                        "fp_key": f"self_image_new|{e.get('image')}|{e.get('digest')}"})
         elif a == "self_unit_known":         # knownunits: se le negó algo mientras Arx miraba sus ficheros
             out.append({"sev": "info", "kind": "self_unit_known",
                         "detail": tr("Arx finished checking {unit}: it is a unit it knows, and what the kernel had refused it "
