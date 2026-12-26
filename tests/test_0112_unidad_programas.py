@@ -273,6 +273,32 @@ class Judged(_Case):
             self.assertEqual(self.code("/usr/bin/falco", flags=uc.F_FIRST, env=["LD_PRELOAD=/tmp/b.so"]), "env")
             self.assertEqual(self.code("/usr/bin/falco", env=["LD_PRELOAD=/tmp/b.so"]), "ok")      # no es lo primero: cuenta /tmp/b.so
 
+    def test_without_an_answer_from_systemd_it_waits(self):
+        """No es un no: se vuelve a mirar. Y en la misma vuelta no se le pregunta otra vez."""
+        asked = []
+        with mock.patch("arx.sdbus.show_raw", lambda units, names, iface: asked.append(units)):
+            for _ in range(3):
+                self.assertIsNone(self.code("/usr/bin/falco", flags=uc.F_FIRST, env=["LD_PRELOAD=/usr/lib/a.so"]))
+            self.assertEqual(len(asked), 1)
+            self.assertEqual(self.code("/usr/bin/falco", flags=uc.F_FIRST, env=["LANG=C"]), "ok")      # no hay nada que preguntar
+        self.p.next_alive = self.p.next_round = time.monotonic() + 60
+        self.p.queue.clear()
+        self.p.turn()
+        shown = {"falco.service": {"Environment": ["LD_PRELOAD=/usr/lib/a.so"], "EnvironmentFiles": []}}
+        with mock.patch("arx.sdbus.show_raw", lambda units, names, iface: shown):
+            self.assertEqual(self.code("/usr/bin/falco", flags=uc.F_FIRST, env=["LD_PRELOAD=/usr/lib/a.so"]), "ok")
+
+    def test_a_pattern_for_the_files_with_the_environment(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("a", "b"):
+                with open(f"{d}/{name}.env", "w", encoding="utf-8", newline="\n") as f:
+                    f.write("LD_PRELOAD=/usr/lib/a.so\n" if name == "b" else "X=1\n")
+            shown = {"falco.service": {"Environment": [], "EnvironmentFiles": [(f"{d}/*.env", False)]}}
+            with mock.patch("arx.sdbus.show_raw", lambda units, names, iface: shown), \
+                    mock.patch.object(knownunits, "packages", lambda paths, fresh=False: {p: (False, "unpackaged") for p in paths}):
+                got = self.p.judge(self.node(NODE, "/usr/bin/falco", flags=uc.F_FIRST, env=["LD_PRELOAD=/usr/lib/a.so"]))
+            self.assertEqual((got.code, got.item.rpartition(" sha256:")[0]), ("env", f"{d}/b.env"))
+
     def test_the_file_with_the_environment(self):
         with tempfile.NamedTemporaryFile("w", suffix=".env") as f:
             f.write("LD_PRELOAD=/usr/lib/a.so\n")

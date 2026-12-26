@@ -118,19 +118,21 @@ def _accepted(of: dict, sets: dict) -> bool:
 
 
 def _judge(prog: int, name: str, place: str, pids: list[int], pin: str | None, tag: str) -> dict:
-    """De quién es ese programa. `sure`: todos los que lo tienen son el programa de su paquete; None si ahora no se sabe."""
+    """De quién es ese programa: `of`, lo que se apunta (no cambia con el idioma ni al recrear un contenedor); `label` y `who`, lo
+    que se lee. `sure`: todos los que lo tienen son el programa de su paquete; None si ahora no se sabe."""
     from arx.modules import rawsock
     ofs = [of for p in pids[:8] if (of := rawsock._owner(p))]
     alone = f"{printable(pin)}#{tag}" if pin else ""
     if others := [of for of in ofs if of["pid"] != 1]:      # el primero del sistema guarda descriptores de sus servicios
         ofs = others
     elif ofs and (name[:15], place) not in SYSTEMD:
-        return {"who": ofs[0]["label"], "label": ofs[0]["label"], "sure": False, "learn": True, "ofs": [], "alone": alone}
+        return {"who": ofs[0]["label"], "of": ofs[0]["who"], "label": ofs[0]["label"], "sure": False, "learn": True, "ofs": [], "alone": alone}
     if not ofs:
-        return {"who": "", "label": alone or "?", "sure": False, "learn": False, "ofs": [], "alone": alone}
+        return {"who": "", "of": alone or "?", "label": alone or "?", "sure": False, "learn": False, "ofs": [], "alone": alone}
     each = [rawsock.packaged(of) for of in ofs]
     return {"who": ", ".join(dict.fromkeys(f"{of['label']} ({printable(of['program'])})" for of in ofs)),
-            "label": ", ".join(sorted({of["label"] for of in ofs})), "alone": alone, "ofs": ofs,
+            "of": ", ".join(sorted({of["who"] for of in ofs})), "label": ", ".join(sorted({of["label"] for of in ofs})),
+            "alone": alone, "ofs": ofs,
             "sure": False if False in each else None if None in each else True,
             "learn": all(of["who"].startswith(OWNED) for of in ofs)}
 
@@ -155,7 +157,7 @@ def scan(infos, told=()) -> None:
             _whose[prog] = {**_judge(prog, name, place, held.get(prog) or [], pins.get(prog), str(info.get("tag") or "?")), "asked": asked + 1}
         of = _whose[prog]
         what = f"{how} {place} · {name}"
-        now.append({"item": f"{what} ({of['label']})", "kept": f"{what} ({of['alone']})" if of["alone"] and of["ofs"] else "", "sev": severity(how, place),
+        now.append({"item": f"{what} ({of['of']})", "shown": f"{what} ({of['label']})", "kept": f"{what} ({of['alone']})" if of["alone"] and of["ofs"] else "", "sev": severity(how, place),
                     "prog": prog, "told": prog in told, **{k: of[k] for k in ("who", "sure", "learn", "ofs")},
                     "wait": of["sure"] is None and of["asked"] < ASK})
     _now["hooks"] = now
@@ -163,16 +165,16 @@ def scan(infos, told=()) -> None:
 
 def items() -> list[str]:
     """Para el estado: todos los que no son de Arx."""
-    return sorted({h["item"] for h in _now["hooks"] or ()})
+    return sorted({h["shown"] for h in _now["hooks"] or ()})
 
 
 # ── lo que se dice ───────────────────────────────────────────────────────────
 def _finding(sev: str, hooks: list[dict]) -> dict:
-    names = sorted({h["item"] for h in hooks})
+    names, same = sorted({h["shown"] for h in hooks}), sorted({h["item"] for h in hooks})
     said = "; ".join(names[:SHOWN]) + (tr(" and {n} more", n=len(names) - SHOWN) if len(names) > SHOWN else "")
     who = ", ".join(dict.fromkeys(h["who"] for h in hooks if h["who"]))
     return {"sev": sev, "kind": "bpf_hook_new", "target": {"hooks": names[:32], "prog_id": sorted(h["prog"] for h in hooks)[:32], **({"by": who} if who else {})},
-            "fp_key": "bpf_hook_new|" + hashlib.sha256("\n".join(names).encode("utf-8", "surrogateescape")).hexdigest()[:12],
+            "fp_key": "bpf_hook_new|" + hashlib.sha256("\n".join(same).encode("utf-8", "surrogateescape")).hexdigest()[:12],
             "detail": tr("a BPF program decides or changes what the kernel answers: {items}", items=said) +
             (tr(" (loaded by {who})", who=who) if who else tr("; no process has it open"))}
 

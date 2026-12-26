@@ -148,19 +148,19 @@ class Sensors(Kernel):
         self.assertEqual(self.look(), [])
         self.hook(4, th.LSM_MAC, 15, "restrict_filesy", [1], kind="lsm")       # el mismo nombre en otro sitio no es ese
         got = self.look()
-        self.assertEqual([(f["sev"], f["item"]) for f in got], [("high", "lsm bprm_check_security · restrict_filesy (servicio init.scope)")])
+        self.assertEqual([(f["sev"], f["item"]) for f in got], [("high", "lsm bprm_check_security · restrict_filesy (unit:init.scope)")])
 
     def test_what_systemd_keeps_for_a_service_is_of_the_service(self):
         self.owner(1, "unit:init.scope", "systemd", packaged=True)
         self.owner(8, "unit:sensor.service", "sensor")
         self.hook(3, th.LSM_MAC, 11, "gate", [1, 8], kind="lsm")
-        self.assertEqual([f["item"] for f in self.look()], ["lsm file_open · gate (servicio sensor.service)"])
+        self.assertEqual([f["item"] for f in self.look()], ["lsm file_open · gate (unit:sensor.service)"])
 
     def test_a_sensor_in_a_container(self):
         """Mientras se aprende se apunta; después se dice una vez, salvo que su imagen ya se aceptara."""
         self.owner(8, "image:quay.io/cilium/tetragon", "tetragon")
         self.hook(3, th.MODIFY_RETURN, 12, "generic_fmodret", [8])
-        item = "fmod_ret security_file_open · generic_fmodret (imagen quay.io/cilium/tetragon)"
+        item = "fmod_ret security_file_open · generic_fmodret (image:quay.io/cilium/tetragon)"
         got = self.look(learning=True)
         self.assertEqual([(f["sev"], "item" in f) for f in got], [("info", False)])
         self.assertEqual(self.added, [item])
@@ -171,6 +171,18 @@ class Sensors(Kernel):
         self.assertEqual(self.look(), [])
         self.sets = {th.SET: {}, "unit_images": {"quay.io/cilium/tetragon sha256:" + "a" * 64: 1}}
         self.assertEqual(self.look(), [])
+
+    def test_what_is_kept_does_not_change_with_the_language_nor_with_the_container(self):
+        self.owner(8, "container:docker", "sensor")
+        self.hook(3, th.MODIFY_RETURN, 12, "f", [8])
+        items = set()
+        for label in ("contenedor docker 0a1b2c", "container docker 9f8e7d"):
+            self.owners[8]["label"] = label
+            th._whose.clear()
+            [f] = self.look()
+            items.add(f["item"])
+            self.assertIn(label, f["detail"])                          # lo que se lee sí lo dice
+        self.assertEqual(items, {"fmod_ret security_file_open · f (container:docker)"})
 
     def test_a_program_already_accepted_to_load_code(self):
         self.owner(8, "unit:tetragon.service", "tetragon", exe="/usr/local/bin/tetragon")
@@ -212,7 +224,7 @@ class WhatIsSaid(Kernel):
         self.owner(8, "session:ana", "bpftrace", packaged=False)
         self.hook(3, th.MODIFY_RETURN, 14, "f", [8])
         got = self.look(learning=True)
-        self.assertEqual([(f["sev"], f["item"]) for f in got], [("med", "fmod_ret should_failslab · f (sesión de ana)")])
+        self.assertEqual([(f["sev"], f["item"]) for f in got], [("med", "fmod_ret should_failslab · f (session:ana)")])
         self.assertIn("bpftool prog show id 3", got[0]["why"])
 
     def test_one_shared_with_someone_else_is_not_of_the_package(self):
@@ -248,7 +260,7 @@ class WhatIsSaid(Kernel):
         self.hook(4, th.LSM_MAC, 11, "loose", kind="lsm")
         got = self.look()
         self.assertEqual([(f["sev"], len(f["target"]["hooks"])) for f in got], [("info", 1), ("high", 1)])
-        self.assertEqual(self.adopted, [(th.SET, ["lsm file_open · open (servicio falco.service)"])])
+        self.assertEqual(self.adopted, [(th.SET, ["lsm file_open · open (unit:falco.service)"])])
 
     def test_the_ones_already_told(self):
         self.hook(3, th.LSM_MAC, 11, "open", kind="lsm")

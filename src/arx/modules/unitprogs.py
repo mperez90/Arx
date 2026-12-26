@@ -18,6 +18,7 @@ pasa delante. Lo comprobado se apunta en el núcleo: la próxima vez no deja nud
 from __future__ import annotations
 
 import functools
+import glob
 import hashlib
 import os
 import re
@@ -38,6 +39,7 @@ CODES = ("", "unpackaged", "changed", "unsigned", "replaced", "swapped", "inline
 PROGRAM, SCRIPT, UNIT = 0, 1, 2
 Verdict = namedtuple("Verdict", "ok code path item by script", defaults=("", "", "", PROGRAM, None))
 #                    `item`: lo que se acepta; `script`: (su clave en `progs`, su versión)
+UNASKED = Verdict(False, "pending")        # no se pudo preguntar a systemd: se vuelve a mirar
 File = namedtuple("File", "ok code path item flags key ver", defaults=("", "", "", 0, b"", 0))
 
 ALIVE_S = 20.0                     # lo que el núcleo deja esperar sin noticias del gate
@@ -64,6 +66,11 @@ _KITS = re.compile(r"/bcc/(?:tools|examples)/|-bpfcc$|/bpftrace/tools/|\.bt$")  
 # el gate los necesita para contestar: lo que no se sepa aún de ellos es un no, nunca una espera
 _NEEDED = re.compile(r"arx(?:[@-].*)?\.service|dbus(?:-broker)?\.service|systemd-journald(?:@.*)?\.service")
 _PCP = re.compile(r"/pmdas/bpftrace/pmdabpftrace\.python$")      # da a bpftrace el programa por la entrada estándar
+
+
+def _env_files(path: str) -> list[str]:
+    """Los ficheros de un EnvironmentFile=, que admite comodines (systemd.exec): los lee en ese orden."""
+    return sorted(glob.glob(path)) if glob.has_magic(path) else [path]
 
 
 def _programmable(path: str) -> bool:
@@ -114,6 +121,7 @@ class Programs:
         self.images: dict[str, set[str]] = {}         # registro/repositorio → digest con que se aceptó
         self.coming: dict[str, str] = {}              # ruta → md5, de los .deb comprobados que se están instalando
         self.heard = False                            # ¿dijo ya el guardián qué hay aceptado?
+        self.silent = False                           # ¿dejó systemd sin contestar una pregunta en esta vuelta?
         self.want: set[str] = set()                   # lo que no se sabe por estar dpkg a medias: se le pide al guardián
         self.queue: dict[int, tuple[float, int]] = {} # nudo → (cuándo mirarlo, cuántas veces ya)
         self.asking: dict[int, tuple[int, float]] = {}   # hilo → (su proceso, desde cuándo espera)
@@ -294,7 +302,7 @@ class Programs:
         return max(0.0, min(due) - now)
 
     def turn(self) -> None:
-        now = time.monotonic()
+        now, self.silent = time.monotonic(), False
         with self.lock:
             news, self.news = self.news, []
         for accepted, images, coming in news:
@@ -580,8 +588,8 @@ class Programs:
         prog = self._file(rec, rec["interp"] if shebang else rec["name"], rec["file"], box)
         if prog is None or not prog.ok:
             return None if prog is None else Verdict(False, prog.code, prog.path, prog.item)
-        if rec["flags"] & unitchain.F_FIRST and (bad := self._loaded(rec)) is not None:
-            return bad
+        if rec["flags"] & unitchain.F_FIRST and not (env := self._loaded(rec) or Verdict(True)).ok:
+            return None if env is UNASKED else env
         by = self._given(rec)
         if shebang:
             if rec["script"] is None or rec["flags"] & unitchain.F_CHAIN:
@@ -598,7 +606,8 @@ class Programs:
 
     def _loaded(self, rec: dict) -> Verdict | None:
         """Lo del entorno de lo que arranca una unidad que carga código en él y no lo pone la unidad, ni un EnvironmentFile suyo
-        comprobado: lo puso alguien en systemd (set-environment, DefaultEnvironment). None: nada."""
+        comprobado: lo puso alguien en systemd (set-environment, DefaultEnvironment). None: nada. UNASKED: systemd no contestó,
+        y no se le pregunta más en esta vuelta (cada espera cuenta contra lo que tarda en darse al hilo por parado)."""
         from arx import sdbus
         from arx.modules import kdumpid, knownunits, secretreads
         env = rec["env"]
@@ -608,10 +617,15 @@ class Programs:
         if not bad:
             return None
         unit = self.units.names.get(rec["home"], "")
-        shown = ((sdbus.show_raw((unit,), ("Environment", "EnvironmentFiles"), "org.freedesktop.systemd1.Service")
-                  if unit.endswith(".service") else None) or {}).get(unit, {})
+        got = {}
+        if unit.endswith(".service"):
+            got = None if self.silent else sdbus.show_raw((unit,), ("Environment", "EnvironmentFiles"), "org.freedesktop.systemd1.Service")
+            if got is None:
+                self.silent = True
+                return UNASKED
+        shown = got.get(unit, {})
         bad = {e.partition("=")[0] for e in bad if e not in (shown.get("Environment") or ())}
-        for path in [str(f[0]).lstrip("-") for f in shown.get("EnvironmentFiles") or () if f]:
+        for path in [p for f in shown.get("EnvironmentFiles") or () if f for p in _env_files(str(f[0]).lstrip("-"))]:
             raw = knownunits._bytes(path)
             text = (raw or b"").decode("utf-8", "replace")
             if not (here := {n for n in bad if re.search(rf"(?m)^[ \t]*{re.escape(n)}[ \t]*=", text)}):
