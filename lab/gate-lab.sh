@@ -64,12 +64,13 @@ break_undo() {   # deja la configuración de esos servicios como estaba
 }
 cleanup() {
     break_undo
-    [ -n "${GUARD:-}" ] && { kill -CONT "$GUARD"; kill "$GUARD"; } 2>/dev/null
+    systemctl kill -s CONT arx 2>/dev/null; systemctl stop arx 2>/dev/null; systemctl reset-failed arx 2>/dev/null
     nft delete table inet arx 2>/dev/null
     systemctl kill -s CONT "$GATE_UNIT" 2>/dev/null
     systemctl stop "$GATE_UNIT" 2>/dev/null
     systemctl reset-failed "$GATE_UNIT" 2>/dev/null
     drop_unit_file
+    rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx.slice /etc/systemd/system/arx-maintenance.slice
     systemctl stop arxlab-ne 2>/dev/null; rm -f /etc/systemd/system/arxlab-ne.service
     rm -rf /etc/systemd/system/arxlab-ne.service.d; systemctl daemon-reload 2>/dev/null
     rm -rf "$W" /usr/lib/arx "$STATE" "$CFG" /tmp/arxlab-dir "$SCRIPT_SHM" /dev/shm/arxlab-*
@@ -332,12 +333,17 @@ config.write_json(config.config_path(), c)"
 start_gate
 check "el gate rechaza lo escrito a mano con él parado" bash -c "for _ in \$(seq 30); do grep -q self_state_tampered '$STATE/gate_events.jsonl' 2>/dev/null && exit 0; sleep 1; done; exit 1"
 # actúa (--enforce): el gate solo impide si Arx actúa, y más abajo se vuelve a poner en prevent
-"$PY" -I -S "$PYZ" guard --interval 10 --enforce > "$W/guard.txt" 2>&1 &
-GUARD=$!
+# el guardián corre como en un servidor, en arx.service: el gate solo escucha lo que le contesta su proceso principal
+py "from arx.modules import service
+done, failed = service.place_units({**service._slice_texts(), service.UNIT_PATH: service.unit_text('$PY -I -S $PYZ', True)})
+raise SystemExit(bool(failed))"
+systemctl daemon-reload; systemctl start arx
+GUARD=$(systemctl show -p MainPID --value arx)
+guard_says() { journalctl -u arx --since "$LAB_T0" --no-pager -o cat 2>/dev/null | grep -F "$SENS"; }
 SENS=$(py "from arx.i18n import tr; print(tr('  sensitive files: {mode}', mode='').strip())")
-for _ in $(seq 30); do grep -qF "$SENS" "$W/guard.txt" && break; sleep 1; done
-echo "    guardián: $(grep -F "$SENS" "$W/guard.txt" | sed 's/^ *//')"
-check "con arx-gate, el guardián no abre grupo propio" grep -qF "$SENS arx-gate (" "$W/guard.txt"
+for _ in $(seq 60); do guard_says >/dev/null && break; sleep 1; done
+echo "    guardián: $(guard_says | sed 's/^ *//')"
+check "con arx-gate, el guardián no abre grupo propio" has "$SENS arx-gate (" "$(guard_says)"
 kill -STOP "$GUARD"
 T0=$(date +%s.%N)
 as_service shadow2 /bin/cat /etc/shadow >/dev/null
@@ -346,7 +352,7 @@ echo "    leer /etc/shadow con el guardián congelado: ${T_F}s"
 check "nada espera al guardián congelado" python3 -c "import sys; sys.exit(0 if $T_F < 3 else 1)"
 kill -CONT "$GUARD"
 systemctl stop "$GATE_UNIT"
-sleep 12   # un barrido: el guardián ve que el gate no está y abre su grupo de NOTIFICACIÓN
+sleep 35   # un barrido: el guardián ve que el gate no está y abre su grupo de NOTIFICACIÓN
 kill -STOP "$GUARD"
 T0=$(date +%s.%N)
 as_service shadow3 /bin/cat /etc/shadow >/dev/null
@@ -384,7 +390,9 @@ break_undo
 gate_incidents() { grep -q gate_denied "$STATE/incidents.jsonl" 2>/dev/null \
     && grep -q gate_would_deny "$STATE/incidents.jsonl" && grep -q gate_avalanche "$STATE/incidents.jsonl"; }
 for _ in $(seq 180); do gate_incidents && break; sleep 1; done
-kill "$GUARD" 2>/dev/null; wait "$GUARD" 2>/dev/null
+check "el guardián es el mismo desde que arrancó" test "$(systemctl show -p MainPID --value arx)" = "$GUARD"
+systemctl stop arx; GUARD=""
+gate_mode observe   # lo que sigue es del kernel: el gate no lo impide
 
 step "NoExecPaths (la propuesta de arx proposals): el kernel lo para, sin Arx en medio"
 cat > /etc/systemd/system/arxlab-ne.service <<UNIT
@@ -428,6 +436,7 @@ sys.exit(0 if len(kinds) == 3 else 1)"
 printf '\n%s pasan · %s fallan\n' "$PASS" "$FAIL"
 if [ "$FAIL" -gt 0 ]; then
     echo "── gate ──"; gate_journal | tail -n 40 | cut -c1-220
+    echo "── guardián ──"; journalctl -u arx --since "$LAB_T0" --no-pager -o cat 2>/dev/null | tail -n 25 | cut -c1-220
     echo "── eventos ──"; tail -n 20 "$STATE/gate_events.jsonl" 2>/dev/null | cut -c1-240
 fi
 [ "$FAIL" -eq 0 ]
