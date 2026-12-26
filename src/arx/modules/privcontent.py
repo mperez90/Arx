@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import functools
 import hashlib
 import mmap
 import os
@@ -162,45 +163,67 @@ def digest(fd: int, algos=("sha256",), limit: int = MAX_BYTES, tick=None) -> dic
 
 
 def disk_digest(fd: int, size: int) -> str | None:
-    """El sha256 de lo que hay en el DISCO, sin pasar por la caché (O_DIRECT); None si ese sistema de ficheros no lo
+    """El sha256 de lo que hay en el DISCO (disk_read); None si no se pudo leer de ahí."""
+    h = hashlib.sha256()
+    return h.hexdigest() if disk_read(fd, size, h.update) else None
+
+
+def disk_read(fd: int, size: int, sink) -> bool:
+    """Pasa a `sink`, por trozos, lo que hay en el DISCO, sin la caché (O_DIRECT); False si ese sistema de ficheros no lo
     garantiza. Se comprueba antes: una lectura desalineada tiene que fallar; donde sale bien, O_DIRECT se atiende
     desde la caché (btrfs, tmpfs, ZFS) y no diría nada."""
     flag = getattr(os, "O_DIRECT", None)
     if flag is None or not size:
-        return None
+        return False
     try:
         dfd = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | flag | os.O_CLOEXEC)
     except OSError:
-        return None
+        return False
     buf = mmap.mmap(-1, CHUNK)   # alineado a página, como pide O_DIRECT
     try:
         try:
             if os.preadv(dfd, [memoryview(buf)[:512]], 1) >= 0:
-                return None
+                return False
         except OSError:
             pass
-        h, off = hashlib.sha256(), 0
+        off = 0
         while off < size:
             n = os.preadv(dfd, [buf], off)
             if n <= 0:
-                return None
-            h.update(memoryview(buf)[:n])
+                return False
+            sink(memoryview(buf)[:n])
             off += n
-        return h.hexdigest() if off == size else None
+        return off == size
     except OSError:
-        return None
+        return False
     finally:
         os.close(dfd)
 
 
+_LOW_BIT = bytes(i & 1 for i in range(256))
+
+
+@functools.lru_cache(maxsize=1)
+def _libc():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    return libc
+
+
 def _resident(fd: int, size: int) -> int | None:
-    """Cuántas páginas del fichero hay en la caché del núcleo (mincore); None si no se puede saber."""
+    """Cuántas páginas del fichero hay en la caché del núcleo; None si no se puede saber."""
+    pages = resident(fd, size)
+    return None if pages is None else sum(pages)
+
+
+def resident(fd: int, size: int) -> bytes | None:
+    """Un 1 por cada página del fichero que está en la caché del núcleo y un 0 por las demás (mincore); None si no se
+    puede saber."""
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.mmap.restype = ctypes.c_void_p
-        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
-        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        libc = _libc()
         addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
     except (OSError, AttributeError):
         return None
@@ -208,7 +231,7 @@ def _resident(fd: int, size: int) -> int | None:
         return None
     try:
         vec = (ctypes.c_ubyte * ((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE))()
-        return sum(v & 1 for v in vec) if libc.mincore(addr, size, vec) == 0 else None
+        return bytes(vec).translate(_LOW_BIT) if libc.mincore(addr, size, vec) == 0 else None
     finally:
         libc.munmap(addr, size)
 
@@ -642,15 +665,29 @@ def _start() -> None:
             vitals.swallowed("privcontent._start", _err)
 
 
+def wake() -> None:
+    """Hay trabajo de keptcontent para el hilo."""
+    with _cond:
+        _cond.notify()
+    _start()
+
+
+def _urgent() -> bool:
+    return bool(_queue)
+
+
 def _loop() -> None:
+    from arx.modules import keptcontent
     while True:
         with _cond:
             while not _queue:
-                wait = min((j["due"] for j in _later.values()), default=None)
+                wait = min((t for t in (*(j["due"] for j in _later.values()), keptcontent.next_due()) if t is not None),
+                           default=None)
                 if wait is not None and wait <= time.monotonic():
                     break
                 _cond.wait(None if wait is None else wait - time.monotonic())
         _drain()
+        keptcontent.work(_urgent)
 
 
 def _payers(job: dict) -> set:
@@ -780,6 +817,9 @@ def _check(job: dict) -> dict:
         _stuck[key] = got["path"]
     elif verdict != "unread":
         _stuck.pop(key, None)
+    if job["runs"] and job["st"].st_uid == 0:   # y lo que ese programa lee y carga
+        from arx.modules import keptcontent
+        keptcontent.ran(got["path"], job["runs"])
     if verdict not in ("memory", "package"):
         return got
     from arx.modules import privwatch

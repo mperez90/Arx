@@ -15594,4 +15594,37 @@ ES = {
         'el gestor de paquetes los ejecuta como root la próxima vez que actualice, quite o configure ese paquete. Antes de eso, recupera los originales con  apt-get download  y  dpkg-deb -e  (o  dnf reinstall ); si los editaste tú:  sudo arx accept',
     'rpm scriptlets and triggers':
         'guiones y disparadores de rpm',
+    # ── keptcontent: lo que se lee y se carga, en la caché frente al disco ──
+    '{name} added':
+        '{name} añadida',
+    '{name} removed':
+        '{name} quitada',
+    '{name}: no password needed':
+        '{name}: entra sin contraseña',
+    '{name}: another password':
+        '{name}: otra contraseña',
+    '{name}: other password dates':
+        '{name}: otras fechas de la contraseña',
+    '{name}: other details':
+        '{name}: otros datos',
+    '{user} logged in from {origin}':
+        '{user} entró desde {origin}',
+    '{user} became root with {exe}':
+        '{user} se hizo root con {exe}',
+    '{path} changed on the disk and the file system recorded no change':
+        '{path} cambió en el disco y el sistema de ficheros no apuntó ningún cambio',
+    'what the kernel gives to whoever reads {path} is not what is on the disk, and the file system recorded no change':
+        'lo que el núcleo da a quien lee {path} no es lo que hay en el disco, y el sistema de ficheros no apuntó ningún cambio',
+    ' · what changes: {lines}':
+        ' · qué cambia: {lines}',
+    ' · since it was last right ({when}): {who}':
+        ' · desde la última vez que estaba bien ({when}): {who}',
+    ' · nobody logged in or became root since it was last right ({when})':
+        ' · nadie entró ni se hizo root desde la última vez que estaba bien ({when})',
+    'this file decides who gets in or who is root, and nobody changes it that way for a good reason. The sessions opened meanwhile may not be who they say: end the ones you do not know, update the kernel and reboot, and review what they did':
+        'este fichero decide quién entra o quién es root, y nadie lo cambia así por un buen motivo. Las sesiones abiertas mientras tanto pueden no ser de quien dicen: cierra las que no conozcas, actualiza el núcleo y reinicia, y revisa qué hicieron',
+    "root's programs run the code of this file, and nobody changes it that way for a good reason: only a kernel bug allows it. Update the kernel, reboot so that no process keeps it loaded, and check the file with your package manager":
+        'los programas de root ejecutan el código de este fichero, y nadie lo cambia así por un buen motivo: solo un fallo del núcleo lo permite. Actualiza el núcleo, reinicia para que ningún proceso lo tenga cargado y comprueba el fichero con tu gestor de paquetes',
+    'root runs this file or what it says, and nobody changes it that way for a good reason: only a kernel bug allows it. Update the kernel and reboot, and check what ran as root meanwhile':
+        'root ejecuta este fichero o lo que dice, y nadie lo cambia así por un buen motivo: solo un fallo del núcleo lo permite. Actualiza el núcleo y reinicia, y comprueba qué se ejecutó como root mientras tanto',
 }

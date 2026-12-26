@@ -1290,6 +1290,8 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _kcover(sets), [])                    # 0.1.2: escaladas, memoria, montajes, BPF, T1554
     from arx.modules import memint
     out += _quietly(lambda: memint.sweep(sets), [])               # 0.1.3: el código en memoria frente a sus ficheros
+    from arx.modules import keptcontent
+    out += _quietly(lambda: keptcontent.sweep(sets), [])          # 0.1.3: cuentas y bibliotecas: la caché frente al disco
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
     out += _quietly(lambda: _tamper(sets, snap), [])              # A4: cortafuegos, sysctl del núcleo y registros
     out += _quietly(exfil.sweep, [])                              # W4: un servicio que saca muchos más datos
