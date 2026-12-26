@@ -162,7 +162,7 @@ class WhichMountIsTheServers(unittest.TestCase):
         self.assertEqual(self.read(self.BPF, self.BPF.replace("34 24", "60 34", 1)), unknown, "dos en el mismo sitio")
         self.assertEqual(self.read(self.BPF.replace("- bpf", "- tmpfs")), unknown)
         self.assertEqual(self.read("", "34", "34 24 0:32", " - bpf bpf"), unknown)
-        self.assertEqual(bpflsm.bpffs_mount_id(self.ROOT, self.DEV, "/no/esta/mountinfo"), unknown)
+        self.assertIsNone(bpflsm.bpffs_mount_id(self.ROOT, self.DEV, "/no/esta/mountinfo"))
 
 
 class TheSetKnowsItsMount(unittest.TestCase):
@@ -210,6 +210,11 @@ class TheSetKnowsItsMount(unittest.TestCase):
             self.assertIsNone(self.hold(before, 90, fails=step))
             self.assertEqual(self.pins[self.WHOLE], u32(SERVER))
             self.assertIn(self.mine(SERVER), self.pins, "lo que falle deja lo que había")
+
+    def test_when_it_cannot_be_read_what_it_says_stays(self):
+        before = {self.WHOLE: u32(SERVER), self.mine(SERVER): ONE}
+        self.assertIsNone(self.hold(before, None))
+        self.assertEqual((self.pins, self.done), (before, []))
 
     def test_when_it_is_not_known_all_the_copies_stay(self):
         self.hold({self.WHOLE: u32(SERVER), self.mine(SERVER): ONE}, bpflsm.MOUNT_UNKNOWN)

@@ -3939,15 +3939,15 @@ def sec_programs_loaded(limit: int = 8192) -> list[list[int]] | None:
     return out
 
 
-def bpffs_mount_id(root: str, st_dev: int, mountinfo: str = "/proc/1/mountinfo") -> int:
+def bpffs_mount_id(root: str, st_dev: int, mountinfo: str = "/proc/1/mountinfo") -> int | None:
     """El mnt_id del montaje de bpffs con ese dispositivo en `root`, entre los del servidor (los del proceso 1).
-    MOUNT_UNKNOWN si no se puede leer, si no está o si hay más de uno (no se sabe cuál se quitaría)."""
+    MOUNT_UNKNOWN si no está o si hay más de uno (no se sabe cuál se quitaría); None si no se puede leer."""
     root, dev = os.path.normpath(root), f"{os.major(st_dev)}:{os.minor(st_dev)}"
     try:
         with open(mountinfo, encoding="utf-8", errors="replace", newline="\n") as f:
             lines = f.read().split("\n")
     except OSError:
-        return MOUNT_UNKNOWN
+        return None
     found = set()
     for line in lines:
         left, _, right = line.partition(" - ")
@@ -4313,6 +4313,8 @@ class SecretGuard:
         try:
             st_dev = os.stat(self.path).st_dev
             kdev, mid = kernel_dev(st_dev), bpffs_mount_id(os.path.dirname(self.path), st_dev, mountinfo)
+            if mid is None:
+                return None                    # sin descriptores libres un momento: sigue valiendo lo que dice
             items = map_items(fd, 16, 4, MAX_PINS)
             whole, mine = file_key(kdev, 0), file_key(kdev, mid, PIN_MOUNT)
             if whole not in items:

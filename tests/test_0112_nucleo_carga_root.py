@@ -347,6 +347,10 @@ class ThePinnedSet(unittest.TestCase):
             code, noted, err = run("unshare", "-m", "--propagation", "slave", *umount)
             self.assertNotEqual(code, 0)
             self.assertTrue(noted, err)
+            version = subprocess.run(["systemctl", "--version"], capture_output=True, text=True, timeout=30).stdout.split()
+            if len(version) > 1 and version[1].isdigit() and int(version[1]) >= 257:
+                # testigo: desde systemd 257, ese servicio de verdad quita la copia que hereda
+                self.assertTrue(run("systemd-run", "--quiet", "--wait", "-p", "PrivateNetwork=yes", "true")[1])
             self.assertEqual(g.hold_mount(), mounted)
             self.assertEqual(run("unshare", "-m", "--propagation", "slave", *umount)[:2], (0, []))
         finally:
