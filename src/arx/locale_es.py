@@ -16283,4 +16283,40 @@ ES = {
         'a quien vuelve poco a poco le conviene que se olviden los pasos anteriores: mira quién era root cuando cambió',
     'separate steps over days need a person: look at what the service runs, or say it is legitimate':
         'los pasos sueltos a lo largo de días necesitan a una persona: mira qué ejecuta el servicio, o di que es legítimo',
+    '{n} attempts at the login form {path} from {ip} in a few minutes, all answered the same way':
+        '{n} intentos en el formulario de acceso {path} desde {ip} en pocos minutos, todos con la misma respuesta',
+    'passwords are being tried against a form of your website: nobody signs in to the same page so many times in a row. Turn on a second factor there and check that no account got in':
+        'están probando contraseñas en un formulario de tu web: nadie entra tantas veces seguidas en la misma página. Activa ahí el segundo factor y comprueba que ninguna cuenta haya entrado',
+    '{fails} failed logins to {service} from {ip}':
+        '{fails} accesos fallidos a {service} desde {ip}',
+    'many wrong passwords from a network where somebody normally logs in: a program with an old password, or a computer there that is trying them. It is not blocked, so nobody in that place is left out: find which computer it is':
+        'muchas contraseñas malas desde una red de la que alguien entra normalmente: un programa con una contraseña vieja, o un equipo de allí que las está probando. No se bloquea, para no dejar fuera a nadie de ese sitio: busca qué equipo es',
+    'the server writes the name of that computer and not its address, so it cannot be blocked from here: with skip-name-resolve the address is written':
+        'el servidor escribe el nombre de ese equipo y no su dirección, así que no se puede bloquear desde aquí: con skip-name-resolve se escribe la dirección',
+    'a web form':
+        'un formulario web',
+    'after {n} failed attempts at the form {path}, {ip} got the answer of a successful login':
+        'tras {n} intentos fallidos en el formulario {path}, {ip} recibió la respuesta de un acceso correcto',
+    'done: {title}. Undo with:  arx proposals revert {pid}':
+        'hecho: {title}. Se deshace con:  arx proposals revert {pid}',
+    'that computer normally works with this database: its password was probably changed and a program there still has the old one. It is not blocked: check its configuration':
+        'ese equipo trabaja normalmente con esta base de datos: es probable que se cambiara la contraseña y un programa de allí tenga la de antes. No se bloquea: revisa su configuración',
+    '{ip} is working inside {service} right after {n} failed logins from there':
+        '{ip} está trabajando dentro de {service} justo después de {n} accesos fallidos desde allí',
+    'not applied: the database did not let Arx in through its local socket. By hand: write {line} in its configuration and restart it':
+        'sin aplicar: la base de datos no dejó entrar a Arx por su socket local. A mano: escribe {line} en su configuración y reiníciala',
+    'not undone: the database did not let Arx in through its local socket. By hand: remove {line} from its configuration and restart it':
+        'sin deshacer: la base de datos no dejó entrar a Arx por su socket local. A mano: quita {line} de su configuración y reiníciala',
+    'A database should not be open to the internet: let only the computers that use it reach its port':
+        'Una base de datos no debería estar abierta a internet: deja llegar a su puerto solo a los equipos que la usan',
+    'MySQL writes its failed logins, with their address':
+        'MySQL escribe sus accesos fallidos, con su dirección',
+    'PostgreSQL writes the address of each connection':
+        'PostgreSQL escribe la dirección de cada conexión',
+    'a wrong password that arrives encrypted cannot be counted from outside: with this the database writes it with its address, and Arx blocks whoever keeps trying':
+        'una contraseña mala que llega cifrada no se puede contar desde fuera: con esto la base de datos la escribe con su dirección, y Arx bloquea a quien insiste',
+    'it sets {line}; undo with:  arx proposals revert {pid}':
+        'pone {line}; se deshace con:  arx proposals revert {pid}',
+    'log and alert: somebody normally logs in to that service from that address, so it is not blocked':
+        'registrar y avisar: alguien entra normalmente en ese servicio desde esa dirección, así que no se bloquea',
 }

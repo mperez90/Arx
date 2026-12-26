@@ -291,9 +291,9 @@ def _put_net(d: dict, f: dict, t: int, fp: str, usual) -> bool:
     target = f.get("target") if isinstance(f.get("target"), dict) else {}
     ip, cls = str(target.get("ip") or ""), NET_KINDS.get(str(f.get("kind")))
     net = net_of(ip)
-    if not net or not cls or net in usual:
+    if not net or not cls or net in usual or target.get("client"):   # a client that works there, with an old password
         return False
-    tried = str(target.get("user") or "").partition("@")[0]
+    tried = str(target.get("user") or "").partition("@")[0].strip("?")
     return _put(d, f"net:{net}", t, cls, str(f["kind"]), min(2, _SEV.get(str(f.get("sev")), 0)), fp,
                 [digest(ip), *([f"u{digest(tried)}"] if tried else [])])
 

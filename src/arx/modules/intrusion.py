@@ -175,7 +175,7 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
     if kind in ("credential_guessed", "service_login_new"):
         user, _, ip = str(t.get("user") or "").partition("@")
         ips = [ip or str(t.get("ip") or "")]
-        return (user or None), [i for i in ips if i]
+        return (user.strip("?") or None), [i for i in ips if i]   # "?": the service does not say which account
     if kind in ("local_auth_failure", "outbound_sweep", "ai_hunt", "web_log_forged"):   # L2-3: la cuenta que forjó
         return (str(t.get("user") or "") or None), []
     if kind in _COB_RED and t.get("user"):   # 0.1.2 · cobertura-red: la cuenta que hizo la petición o la conexión

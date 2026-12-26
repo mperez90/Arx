@@ -103,6 +103,13 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "action": tr("log and alert: the refusals came from a Samba process that serves several "
                                         "addresses, so it is not known which one sent them; nothing is blocked"),
                 "reversible": True, "why": tr("blocking one of them could leave out someone who did nothing")}
+    if kind == "auth_bruteforce" and (finding.get("target") or {}).get("client") \
+            and (finding.get("target") or {}).get("service") != "smb":
+        # 0.1.3 · B51: correo, bases de datos o VPN desde donde alguien de la casa ya entraba bien (la contraseña
+        # cambió y un programa tiene la de antes): se dice; quien decide es una persona
+        return {"tier": 0, "action": tr("log and alert: somebody normally logs in to that service from that address, so "
+                                        "it is not blocked"),
+                "reversible": True, "why": tr("blocking it now would leave its legitimate users out")}
     if kind == "auth_bruteforce" and (finding.get("target") or {}).get("client"):
         # S1 (cuarta revisión de detección): rechazos de Samba desde una IP de la que también entran cuentas de verdad
         # (una oficina tras NAT): se avisa siempre; el bloqueo llega por lo que suma en una hora (smbwatch)

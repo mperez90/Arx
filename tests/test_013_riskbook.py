@@ -126,6 +126,13 @@ class Nets(Book):
             self.nets(0, self.finding("198.51.100.99"))
         self.assertEqual(riskbook._mem["book"]["subjects"], {})
 
+    def test_a_client_with_an_old_password_is_not_a_step(self):
+        f = {"kind": "auth_bruteforce", "sev": "med", "fp": "ab12", "target": {"ip": "203.0.113.9", "user": "?",
+                                                                              "service": "mysql", "client": True}}
+        d = {"subjects": {}}
+        self.assertFalse(riskbook._put_net(d, f, 1000, "ab12", frozenset()))
+        self.assertEqual(intrusion.actor_of({**f, "kind": "credential_guessed"})[0], None)
+
     def test_net_of(self):
         self.assertEqual(riskbook.net_of("::ffff:192.0.2.4"), "192.0.2.0/24")
         self.assertEqual(riskbook.net_of("2001:db8:1:2::3"), "2001:db8:1::/48")

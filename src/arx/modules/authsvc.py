@@ -28,7 +28,7 @@ se conecta, también con saltos de línea en el prefijo `%u@%d` (revisión de se
     (/proc/net/tcp, TIME_WAIT incluido); si no, se avisa sin actuar;
   · con `jsonlog` (PostgreSQL 15+) no hace falta nada de esto: cada línea trae su `remote_host` y los campos van
     escapados.
-MySQL no escribe la IP en la línea del fallo con su configuración por defecto: fuera.
+El correo, MySQL y MariaDB, Redis, la VPN y los formularios de la web van en `authlogs` y `authwatch` (0.1.3).
 
 Y los accesos con ÉXITO (W7, segunda parte): quién entra en cada servicio y desde dónde. El origen (la red /24 en IPv4,
 /48 en IPv6) de cada cuenta y servicio se aprende mientras la base madura; después, uno nuevo es un aviso medio
@@ -745,11 +745,12 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
             got = sensors.take_smb_lines()
             lines += [("journal", line) for line in got]
         if service == "http":   # B1: la capa 7 del freno de inundaciones cuenta las mismas líneas, sin releerlas
-            from arx.modules import flood
+            from arx.modules import authlogs, flood
             from arx.modules import webrce   # 0.1.2 · cobertura-red (06-H10): webshells en uso, 404, ataques
             for _path, line in lines:
                 flood.http_line(line, now)
                 webrce.http_line(line, now, log=_path)
+                authlogs.form_line(line, now, _path)   # 0.1.3 · B51: los formularios de acceso
         for log_path, line in lines:
             port = None
             if service == "pg":

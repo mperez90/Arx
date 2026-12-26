@@ -31,7 +31,7 @@ from pathlib import Path
 
 from arx import config, memo, redact, runcmd
 from arx.i18n import tr
-from arx.modules import nftnl, recon, statsig, vitals
+from arx.modules import authlogs, nftnl, recon, statsig, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
 from arx.modules import treeops
@@ -3097,6 +3097,17 @@ def _smbd_match() -> list[str]:
     return [*(f"_EXE={p}" for p in exes), "+"] if exes else []
 
 
+def _svc_match() -> list[str]:
+    """0.1.3 · B51: y la de los demás servicios con contraseña (correo, bases de datos, VPN), con la misma forma."""
+    exes = authlogs.writers() if sys.platform.startswith("linux") else []
+    return [*(f"_EXE={p}" for p in exes), "+"] if exes else []
+
+
+def journal_on() -> bool:
+    """¿Hay un journal del que leer? (si lo hay, los ficheros que rellena rsyslog dirían lo mismo dos veces)"""
+    return bool(runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET))
+
+
 _smb_partial: dict[str, tuple] = {}   # _PID → ("head", "", t) | ("cont", trozos, t) | ("maybe", mensaje, t)
 _SMB_PARTIAL_MAX = 64 * 1024
 _SMB_CHUNK = 4090   # Samba corta cada trozo a los 4095 bytes: uno así de largo puede seguir
@@ -3233,6 +3244,9 @@ def _sshd_entries_from(entries: list[dict], stamped: bool = False) -> list:
             if str(e.get("_UID")) == "0":
                 _smb_journal(str(e.get("_PID") or ""), msg)
             continue
+        if exe in authlogs.WRITER:   # B51: correo, bases de datos y VPN; nunca como línea de sshd
+            authlogs.put(exe, msg)
+            continue
         if e.get("_COMM") == "auditd":
             if exe in _AUDITD_EXES and _AUDITD_SUSPEND_RE.search(msg) and len(_auditd_alarm) < 10:
                 _auditd_alarm.append(msg[:200])
@@ -3310,7 +3324,7 @@ _follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started"
 
 def _follow_cmd(cursor_text: str | None) -> list[str]:
     start = [f"--after-cursor={cursor_text}"] if cursor_text else ["-n", "0"]
-    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_smbd_match(), *_LOCAL_AUTH_COMM, *_AUDITD_COMM,
+    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_svc_match(), *_smbd_match(), *_LOCAL_AUTH_COMM, *_AUDITD_COMM,
             *start, *_SSHD_COMM]
 
 
@@ -3364,7 +3378,12 @@ def _follow_reader(proc) -> None:
                     return   # G-N5: un lector de un journalctl ya sustituido no añade nada a la cola del nuevo (lo
                     # que añada entre follow_stop y el arranque siguiente lo vacía follow_start)
                 if len(_follow["lines"]) < FOLLOW_MAX_LINES:
-                    _follow["lines"].append(_compact(e))
+                    # B51: de los demás servicios, solo las líneas de acceso y sin pasar de media cola: un correo con
+                    # mucho tráfico no le quita el sitio a sshd
+                    if e.get("_EXE") not in authlogs.WRITER or (
+                            len(_follow["lines"]) < FOLLOW_MAX_LINES // 2
+                            and authlogs.wanted(e["_EXE"], e.get("MESSAGE"))):
+                        _follow["lines"].append(_compact(e))
                     if isinstance(e.get("__CURSOR"), str):
                         _follow["cursor"] = e["__CURSOR"]
                 else:
@@ -3451,7 +3470,7 @@ def follow_status() -> dict:
 
 def _journal_newest_ts() -> float | None:
     """La hora de la última línea que el journal tiene de los programas que sigue el seguidor."""
-    out = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "-n", "1", *_smbd_match(), *_LOCAL_AUTH_COMM,
+    out = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "-n", "1", *_svc_match(), *_smbd_match(), *_LOCAL_AUTH_COMM,
                       *_AUDITD_COMM, *_SSHD_COMM], timeout=10)
     newest = None
     for raw in textlines((out or "")):
@@ -3538,7 +3557,7 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
     if _journal_hold["on"]:
         return None
     base = ["journalctl", "--no-pager", "-q", "-o", "cat"]
-    match = [*_smbd_match(), *_SSHD_COMM, *_LOCAL_AUTH_COMM]
+    match = [*_svc_match(), *_smbd_match(), *_SSHD_COMM, *_LOCAL_AUTH_COMM]
     where = _cursor_dir()
     if where is None:
         return None
