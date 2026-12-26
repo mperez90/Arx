@@ -3445,7 +3445,8 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
                 keys.setdefault(k[0], k[1])
         v = Verifier(keys, keys_for=keys_for)
         v.remote_ep = remote_ep
-        v.pending_ok = remote_ep is not None
+        # con las llaves en el gate lo del final espera al guardián, también si el gate no contesta a esta orden ahora
+        v.pending_ok = remote_ep is not None or (local and k is None and bool(st) and _held())
         v.key_steps = sorted(steps)
         prev = None
         prev_compacted = False

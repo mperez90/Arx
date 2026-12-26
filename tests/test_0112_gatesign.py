@@ -294,6 +294,18 @@ class TheLogIsSealedByTheGate(_Signed):
             logchain.append_unsealed(self.path, {"kind": "account_authorized", "sev": "info"}, "cli")
             self.assertFalse(logchain.verify(self.path)["ok"])   # con la llave aquí, como siempre
 
+    def test_they_wait_too_when_the_gate_does_not_answer_a_command(self):
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        logchain.append_unsealed(self.path, {"kind": "account_authorized", "sev": "info"}, "cli")
+        with mock.patch.object(gatesign, "ask", side_effect=gatesign.Unavailable("silent")):
+            rep = logchain.verify(self.path)
+            self.assertEqual((rep["ok"], rep["waiting"]), (True, 1), rep["problems"])
+            raw = self.path.read_bytes()
+            self.path.write_bytes(raw + b"x\n")                  # no es de una orden de Arx
+            self.assertFalse(logchain.verify(self.path)["ok"])
+            self.path.write_bytes(raw.split(b"\n")[0][:-9] + b"\n")
+            self.assertFalse(logchain.verify(self.path)["ok"])
+
     def test_what_a_command_writes_says_who_seals_it(self):
         """El gate solo sella lo del guardián: la línea de una orden lo dice así, y se ata igual."""
         at = logchain._now_iso()
