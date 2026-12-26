@@ -8,6 +8,8 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import ctypes  # noqa: E402
+import mmap  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
@@ -441,6 +443,53 @@ class TheCode(Case):
         self.examine(p, visit=lambda q: got.extend(o.path for o in q.objs))
         self.assertEqual(got, [self.MAIN])
 
+    def with_a_piece(self):
+        """Una página de código de una biblioteca cargada, puesta otra vez en otra dirección, con sus datos al lado: así
+        hace libffi cada tanda de funciones de retorno."""
+        main, slots, _ = build_elf(imports=("work",))
+        lib, own, text = build_elf(imports=("work", "other"), exports=("work", "other"))
+        p = Process(self, {self.MAIN: (main, self.B0), self.LIB: (lib, self.B1)})
+        p.slot(self.B0 + slots["work"], self.B1 + text["work"])
+        for name in own:
+            p.slot(self.B1 + own[name], self.B1 + text[name])
+        at, rng = 0x5000000, f"{0x5000000:x}-{0x5000000 + PAGE:x}"
+        p.lines += [(at, f"{rng} r-xp {TEXT_AT + PAGE:08x} 08:01 101 {self.LIB}"),
+                    (at - 4 * PAGE, f"{at - 4 * PAGE:x}-{at:x} rw-p 00000000 00:00 0 "),
+                    (at + PAGE, f"{at + PAGE:x}-{at + 3 * PAGE:x} rw-p 00000000 00:00 0 ")]
+        os.symlink(p.files[self.LIB], f"{p.dir}/map_files/{rng}")
+        p.save()
+        p.write(at - 4 * PAGE, b"IBM-1142//" * 1638)
+        p.write(at, lib[TEXT_AT + PAGE:TEXT_AT + 2 * PAGE])
+        p.write(at + PAGE, b"IBM-1142//" * 819)
+        for lo, n, mine in ((at - 4 * PAGE, 4 * PAGE, True), (at, PAGE, False), (at + PAGE, 2 * PAGE, True)):
+            p.pages(lo, n, own=mine)
+        return p, at
+
+    def test_a_piece_of_code_somewhere_else_is_not_another_copy(self):
+        p, _at = self.with_a_piece()
+        got = []
+        self.assertEqual(self.examine(p, visit=lambda q: got.extend((o.path, len(q.pieces)) for o in q.objs)), ([], True))
+        self.assertEqual(got, [(self.MAIN, 1), (self.LIB, 1)])
+
+    def test_a_piece_that_is_not_as_its_file_is_said(self):
+        p, at = self.with_a_piece()
+        p.write(at + 0x40, b"\x91")
+        p.pages(at, PAGE, own=True)
+        found, _whole = self.examine(p)
+        self.assertEqual([(d["what"], d["object"], d["at"]) for d in found], [("code", self.LIB, TEXT_AT + PAGE + 0x40)])
+
+    def test_an_object_with_its_data_in_memory_only_is_still_loaded(self):
+        """Un solo segmento con contenido del fichero; el otro empieza a cero."""
+        p, _ = self.one()
+        with mock.patch.object(memint, "PROC", p.root), mock.patch.object(memint, "_page", lambda: PAGE), \
+                memint.Proc(1) as q:
+            o = q.objs[0]
+            whole = o.elf.loads
+            o.elf.loads, o.has = (whole[1], (*whole[2][:2], 0, *whole[2][3:])), {0, "x"}
+            self.assertTrue(o.whole())
+            o.elf.loads = whole
+            self.assertFalse(o.whole())
+
     def test_what_is_not_an_elf(self):
         for raw in (b"", b"\x7fELF", b"\x7fELF\x01\x01" + b"\0" * 80, b"\x7fELF\x02\x01" + b"\xff" * 80):
             with self.assertRaises(ValueError):
@@ -773,7 +822,7 @@ class OnLinux(Case):
         with memint.Proc(os.getpid()) as p:
             out = []
             for d in found:
-                for o in (o for o in p.objs if o.path == d["object"]):
+                for o in (o for o in (*p.objs, *p.pieces) if o.path == d["object"]):
                     raw = p.mem(o.base + d["at"], 8) if d["what"] == "slot" else b""
                     v = int.from_bytes(raw, "little")
                     m = p.map_at(v) if raw else None
@@ -794,6 +843,20 @@ class OnLinux(Case):
             self.skipTest("map_files necesita permisos")
         self.assertEqual(found, [], self.where(found) if found else None)
         self.assertTrue(any(o.name.startswith("libc.") for o in objs), [o.path for o in objs])
+        # y con código suyo puesto también en otra dirección, como hacen las funciones de retorno de libffi
+        libc = next(o for o in objs if o.name.startswith("libc."))
+        _va, off, fsz = libc.elf.exec_segments()[0][:3]
+        page = mmap.PAGESIZE
+        with open(libc.path, "rb") as f:
+            again = mmap.mmap(f.fileno(), page, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ | mmap.PROT_EXEC,
+                              offset=(off + fsz // 2) // page * page)
+        self.addCleanup(again.close)
+        back = ctypes.CFUNCTYPE(ctypes.c_int)(lambda: 7)
+        self.assertEqual(back(), 7)
+        pieces = []
+        found, _whole = memint.examine(os.getpid(), visit=lambda p: pieces.extend(o.path for o in p.pieces))
+        self.assertEqual(found, [], self.where(found) if found else None)
+        self.assertIn(libc.path, pieces)
         t = time.thread_time()
         memint.examine(os.getpid())
         self.assertLess(time.thread_time() - t, 0.5)

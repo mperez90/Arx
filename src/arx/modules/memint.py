@@ -387,12 +387,17 @@ class Map:
 
 class Obj:
     """Un ELF cargado en el proceso: `base` es donde queda su dirección 0."""
-    __slots__ = ("path", "deleted", "key", "base", "elf", "st", "rng", "has")
+    __slots__ = ("path", "deleted", "key", "base", "elf", "st", "rng", "has", "piece")
 
     def __init__(self, m: Map, base: int, elf: Elf, st):
         self.path = m.path.removesuffix(" (deleted)")
         self.deleted, self.key, self.base, self.elf, self.st = m.path.endswith(" (deleted)"), m.key, base, elf, st
-        self.rng, self.has = m.rng, set()
+        self.rng, self.has, self.piece = m.rng, set(), False
+
+    def whole(self) -> bool:
+        """¿Está cargado? El enlazador pone todos sus segmentos: al menos dos, si su fichero da contenido a más de uno."""
+        filed = sum(1 for _va, _off, fsz, _msz, _fl in self.elf.loads if fsz)
+        return len(self.has - {"x"}) >= 2 or filed == 1 and "x" in self.has
 
     @property
     def name(self) -> str:
@@ -445,6 +450,7 @@ class Proc:
         self.vdso = (0, 0)
         self.stale = False   # algo cambió mientras se miraba
         self.objs: list[Obj] = []
+        self.pieces: list[Obj] = []   # código de un fichero en otro sitio, sin el resto del objeto
 
     def read_maps(self):
         self.maps = yield from _mappings(self.pid)
@@ -456,7 +462,7 @@ class Proc:
         if not self.maps:
             yield from self.read_maps()
         self._open_mem()
-        self.objs = yield from self._objects()
+        self.objs, self.pieces = yield from self._objects()
         self._obj = sorted(self.objs, key=lambda o: o.base + o.elf.lo)
         self._obj_lo = [o.base + o.elf.lo for o in self._obj]
 
@@ -623,8 +629,9 @@ class Proc:
         return elf, st
 
     def _objects(self):
-        """Los ELF cargados, uno por cada vez que lo están. Un fichero que solo se ha mapeado para leerlo no cuenta: lo
-        cargado tiene un tramo ejecutable, o al menos dos de sus segmentos en su sitio."""
+        """(los ELF cargados, uno por cada vez que lo están; los trozos de código sueltos). Un fichero que solo se ha
+        mapeado para leerlo no cuenta. Un trozo suelto no tiene tablas ni datos en su sitio: libffi, por ejemplo, vuelve a
+        poner en otra dirección una página suya, una por cada tanda de funciones de retorno."""
         count: dict = {}
         for m in self.maps:
             if m.key:
@@ -658,7 +665,14 @@ class Proc:
                 out.append(here)
             if "x" in m.perms:
                 here.has.add("x")
-        return [o for o in out if len(o.has) >= 2]
+        loaded, pieces = [], []
+        for o in out:
+            if o.whole():
+                loaded.append(o)
+            elif "x" in o.has:
+                o.piece = True
+                pieces.append(o)
+        return loaded, pieces
 
     @staticmethod
     def _fits(elf: Elf, m: Map, page: int) -> list[tuple[int, int]]:
@@ -798,6 +812,8 @@ def _own_pages(p: Proc, o: Obj, seg: tuple, page: int):
         if a >= b or m.perms.startswith("---"):
             continue
         same = m.key == o.key and m.lo - m.off == o.base + va - off
+        if o.piece and not same:   # lo de al lado no es suyo
+            continue
         while a < b:
             end = min(b, a + 4096 * page)
             raw = p.pagemap(a, (end - a) // page) if same else None
@@ -815,7 +831,7 @@ def _own_pages(p: Proc, o: Obj, seg: tuple, page: int):
 
 def _check_text(p: Proc, out: list):
     page = _page()
-    for o in p.objs:
+    for o in (*p.objs, *p.pieces):
         if o.elf.textrel:
             continue
         for seg in o.elf.exec_segments():
@@ -930,6 +946,8 @@ def _jump_arm(live: bytes, i: int, addr: int) -> int | None:
 def _direct_plt(p: Proc, o: Obj, at: int, to: int):
     """glibc puede cambiar cada entrada de la PLT por un salto directo (glibc.cpu.plt_rewrite): vale en su PLT, que el
     objeto declara, si lleva a donde lleva alguno de sus huecos."""
+    if o.piece:   # sus huecos no están ahí
+        return False
     plt, size = o.elf.dyn.get(0x70000000), o.elf.dyn.get(0x70000001, 0)
     return plt is not None and plt <= at < plt + size and to in (yield from p.targets(o))
 
@@ -941,6 +959,7 @@ def _examine(p: Proc):
     if platform.machine() in MACHINES:
         want = MACHINES[platform.machine()]
         p.objs = [o for o in p.objs if o.elf.machine == want]
+        p.pieces = [o for o in p.pieces if o.elf.machine == want]
     exe = _exe(p.pid)
     main = next((o for o in p.objs if o.path == exe or o.elf.etype == ET_EXEC), p.objs[0] if p.objs else None)
     yield from _check_slots(p, main, slots)
