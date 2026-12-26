@@ -1717,6 +1717,7 @@ def _append(path: Path, entry: dict | None, now: float | None, more: list | tupl
                     tampers.append(_tamper(tr("the incident log was replaced or deleted (another file at its "
                                               "path)"), st, found))
                 elif size < expected:
+                    upto = 0             # un trozo que se apartó de lo que ya estaba anotado se dice con el recorte
                     tampers.append(_tamper(tr("the incident log was cut: it is {a} bytes shorter than Arx left it",
                                               a=expected - size), st, found))
                 elif size > expected:

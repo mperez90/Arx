@@ -379,6 +379,16 @@ class TestCuts(Base):
         self.assertEqual(said, [self.named(b'{"kind": "inc')])
         self.assertEqual([r["detail"] for r in self.rows()].count("alone"), 1)
 
+    def test_an_unsealed_line_after_a_log_cut_inside_a_line_already_written(self):
+        end = self.log.read_bytes()[:-30]
+        raw = end[end.rindex(b"\n") + 1:]
+        os.truncate(self.log, len(end))
+        logchain.append_unsealed(self.log, {"kind": "incident", "detail": "alone"}, "x")
+        self.add(2)
+        said = [r["found"].get("pieces") for r in self.rows() if r["kind"] == "log_tamper"]
+        self.assertEqual(said, [self.named(raw)])
+        self.assertTrue(logchain._pieces()[-1]["told"])
+
     def test_what_is_kept_of_the_pieces(self):
         with mock.patch.object(logchain, "PIECE_MAX", 20):
             for _ in range(logchain.PIECES_MAX + 2):
