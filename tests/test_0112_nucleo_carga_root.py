@@ -4,7 +4,8 @@ La CI lo corre como root en varios núcleos recientes (scripts/ci-root-vm.sh y .
 se construye entero, como lo construye Arx, y lo que se le pide al núcleo se compara con la lista de sus programas, que
 sale de las tablas del propio módulo. Falla, con el motivo del núcleo y el registro del verificador, si un programa no
 entra, si no se engancha, si no se llegó a pedir (el núcleo no tiene su gancho) o si entró una variante de reserva porque
-rechazó la primera. Lo que solo tienen los núcleos desde una versión está en SINCE, con su porqué.
+rechazó la primera. Lo que solo tienen los núcleos desde una versión está en SINCE, con su porqué: un núcleo más viejo puede
+no traerlo, no rechazarlo. Y de cada núcleo se pide exactamente la variante que le toca (los que resumen un fichero, 5.18).
 
 La lista de cargadores (COVERED) la comprueba una guardiana que lee el código, también sin root."""
 import os
@@ -13,12 +14,14 @@ os.environ["ARX_LANG"] = "es"
 
 import collections  # noqa: E402
 import contextlib  # noqa: E402
+import ctypes  # noqa: E402
 import importlib  # noqa: E402
 import inspect  # noqa: E402
 import pathlib  # noqa: E402
 import platform  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import struct  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -36,6 +39,7 @@ from arx.modules import (bindtrace, bpflsm, kbrake, kguard, kshield, modguard, o
 PINS = "/sys/fs/bpf/arx-load-test"
 CGROUP2 = next((p for p in ("/sys/fs/cgroup/unified", "/sys/fs/cgroup") if os.path.isdir(p)), None)     # híbrido o solo él
 LOG_SHOWN = 6000                     # del registro del verificador, lo último: ahí está el motivo
+COST_MAX = 500_000                   # de las instrucciones que el verificador recorre como mucho (un millón), la mitad
 
 # (fichero, lo que carga) → la prueba que lo construye
 COVERED = {
@@ -95,10 +99,11 @@ def _ready() -> bool:
 
 
 class Asked:
-    """Un programa pedido al núcleo: su nombre, cuántas instrucciones, si entró y, si no, el motivo y el registro."""
+    """Un programa pedido al núcleo: su nombre, cuántas instrucciones, cuántas recorrió el verificador para decidirlo
+    (None: no lo dijo), si entró y, si no, el motivo y el registro."""
 
     def __init__(self, name: str, insns: int, error=None):
-        self.name, self.insns, self.error, self.attached = name, insns, error, False
+        self.name, self.insns, self.error, self.attached, self.cost = name, insns, error, False, None
 
 
 class Watch:
@@ -107,6 +112,22 @@ class Watch:
     def __init__(self):
         self.asked: list[Asked] = []
         self.by_fd: dict[int, Asked] = {}
+        self.cost: int | None = None
+
+    def counting(self, real):
+        """En la carga sin registro, el de lo que le costó (BPF_LOG_STATS), que no se lo encarece."""
+        def ask(cmd, attr):
+            if cmd != bpflsm.BPF_PROG_LOAD or struct.unpack_from("<I", attr, 24)[0]:
+                return real(cmd, attr)
+            log, a = ctypes.create_string_buffer(1 << 16), bytearray(attr)
+            struct.pack_into("<IIQ", a, 24, bpflsm.BPF_LOG_STATS, len(log), ctypes.addressof(log))
+            self.cost = None
+            try:
+                return real(cmd, bytes(a))
+            finally:
+                if said := re.search(rb"processed (\d+) insns", log.value):
+                    self.cost = int(said[1])
+        return ask
 
     def loading(self, real):
         sig = inspect.signature(real)
@@ -121,6 +142,8 @@ class Watch:
             except bpflsm.BpfError as e:
                 one.error = e
                 raise
+            finally:
+                one.cost, self.cost = self.cost, None
             self.by_fd[got[0] if isinstance(got, tuple) else got] = one
             return got
         return load
@@ -143,7 +166,7 @@ class Watch:
     def on(self):
         with contextlib.ExitStack() as st:
             # (_raw_load pide por prog_load)
-            for mod, name, how in ((bpflsm, "prog_load", self.loading), (bpflsm, "attach", self.attaching),
+            for mod, name, how in ((bpflsm, "_sys", self.counting), (bpflsm, "prog_load", self.loading), (bpflsm, "attach", self.attaching),
                                    (kshield, "_raw_attach", self.attaching), (ownmark, "_link", self.attaching),
                                    (sysctlguard, "attach", lambda real: self.attaching(real, at=1))):
                 st.enter_context(mock.patch.object(mod, name, how(getattr(mod, name))))
@@ -157,9 +180,12 @@ class Watch:
         for name, n in sorted(want.items()):
             tries = [a for a in self.asked if a.name == name]
             for a in tries:
-                if a.error is not None and not older(name, kernel):
+                if a.error is not None:
                     log = getattr(a.error, "verifier_log", "")[-LOG_SHOWN:]
                     out.append(f"{name} ({a.insns} instrucciones): el núcleo no lo aceptó: {a.error}\n{log}")
+                elif (a.cost or 0) > COST_MAX:
+                    out.append(f"{name} ({a.insns} instrucciones): el verificador recorre {a.cost} para aceptarlo: un "
+                               "cambio pequeño lo dejaría fuera")
             good = sum(a.attached for a in tries)
             if good < n and (tries or not older(name, kernel)):
                 out.append(f"{name}: " + ("no se pidió al núcleo" if not tries else
@@ -216,18 +242,42 @@ class TheReport(unittest.TestCase):
             got = self.run_with(["arx_one"], refuse=refuse, names=("arx_one", "arx_one"))
         self.assertEqual(len(got), 1, got)
         self.assertIn("una vez", got[0])
-        for kernel, n in (((6, 0), 0), ((6, 1), 1)):
+        for kernel in ((6, 0), (6, 1)):              # que un núcleo viejo no tenga su gancho no es que lo rechace
             with self.subTest(kernel=kernel), mock.patch.dict(SINCE, {"arx_one": ((6, 1), "su porqué")}), \
                     mock.patch.object(bpflsm, "verifier_error", side_effect=[bpflsm.BpfError(13, "una vez")]):
                 seen.clear()
                 got = self.run_with(["arx_one"], refuse=refuse, names=("arx_one", "arx_one"), kernel=kernel)
-                self.assertEqual(len(got), n, got)
+                self.assertEqual(len(got), 1, got)
 
     def test_in_but_not_attached(self):
         got = self.run_with(["arx_one", "arx_two"], detach=("arx_one",))
         self.assertEqual(len(got), 2, got)
         self.assertIn("Invalid argument", got[0])
         self.assertIn("arx_one: enganchados 0 de 1", got[1])
+
+    def test_too_dear_for_the_verifier(self):
+        """Lo que recorrió sale de su registro, sin pedir el paso a paso; uno rechazado dice su motivo, no lo que costó."""
+        levels = []
+
+        def ask(cmd, attr):
+            level, size, ptr = struct.unpack_from("<IIQ", attr, 24)
+            levels.append(level)
+            said = f"{'back-edge' + chr(10) if refused else ''}processed {cost} insns (limit 1000000) max_states 3\n".encode()
+            ctypes.memmove(ptr, said + b"\0", min(size, len(said) + 1))
+            if refused:
+                raise bpflsm.BpfError(7, "Argument list too long")
+            return 9
+        for cost, refused, said in ((COST_MAX, False, []), (COST_MAX + 1, False, [f"recorre {COST_MAX + 1} para"]),
+                                    (COST_MAX + 1, True, ["back-edge"])):
+            w = Watch()
+            with self.subTest(cost=cost, refused=refused), mock.patch.object(bpflsm, "_sys", ask), \
+                    mock.patch.object(bpflsm, "attach", lambda fd: 10), w.on():
+                with contextlib.suppress(bpflsm.BpfError):
+                    bpflsm.attach(bpflsm.prog_load(b"\0" * 16, 7, b"arx_one")[0])
+                got = w.wrong(["arx_one"])
+                self.assertEqual([x for x in said if x not in "".join(got)], [], got)
+                self.assertEqual((len(got), w.asked[0].cost), (len(said) + refused, cost))
+        self.assertEqual(levels, [bpflsm.BPF_LOG_STATS] * 3 + [1])
 
     def test_not_asked_and_not_listed(self):
         self.assertEqual(self.run_with(["arx_one", "arx_three"]),
@@ -240,7 +290,7 @@ class TheReport(unittest.TestCase):
             want = ["arx_one", "arx_two", "arx_three"]
             self.assertEqual(self.run_with(want, kernel=(5, 15)), [])                  # tenerlo tampoco es un fallo
             self.assertEqual(self.run_with(want, kernel=(6, 1)), ["arx_three: no se pidió al núcleo"])
-            self.assertEqual(len(self.run_with(want, refuse=("arx_two",), kernel=(5, 15))), 1)      # ni una variante
+            self.assertEqual(len(self.run_with(want, refuse=("arx_two",), kernel=(5, 15))), 2)      # lo tiene y no lo acepta
             with mock.patch(f"{__name__}.running", lambda: (5, 15)):
                 self.assertEqual(unexpected({"two": "x", "four": "y"}, "arx_"), {"four": "y"})
 
@@ -305,7 +355,10 @@ class TheCi(unittest.TestCase):
         self.assertLess(witness, self.vm.index("scripts/run_tests.py $args"))
 
     def test_the_flow(self):
-        self.assertRegex(self.kernels, r'ci-root-vm\.sh "\$IMAGE" "\$RUNNER_TEMP/kernel-vm" -v -k \'test_0112_nucleo_carga_root\.\*\'')
+        step = self.kernels.replace(" \\\n", " ")      # la orden, en una sola línea
+        for what in ("nucleo_carga", "copia_sellada"):
+            self.assertRegex(step, rf"ci-root-vm\.sh \"\$IMAGE\" \"\$RUNNER_TEMP/kernel-vm\" -v .*-k 'test_0112_{what}_root\.\*'")
+            self.assertIn(f"tests/test_0112_{what}_root.py", self.kernels)
         self.assertIn("fail-fast: false", self.kernels)
         self.assertRegex(self.kernels, r"(?m)^  schedule:\n    - cron: ")
         paths = re.findall(r"(?m)^      - (\S+)$", self.kernels.split("    paths:\n", 1)[1].split("\n\n", 1)[0])
@@ -353,7 +406,8 @@ class EveryProgram(unittest.TestCase):
             wrong.append(f"{type(error).__name__}: {str(error)[:600]}")
         if wrong:
             self.fail(f"Linux {platform.release()} ({platform.machine()}):\n" + "\n\n".join(wrong))
-        print(f"núcleo {platform.release()}: {', '.join(sorted({a.name for a in w.asked}))}", file=sys.stderr)
+        costs = sorted({f"{a.name} ({a.cost})" for a in w.asked})
+        print(f"núcleo {platform.release()}: {', '.join(costs)}", file=sys.stderr)
 
     def closing(self, thing):
         self.addCleanup(thing.close)
@@ -367,7 +421,7 @@ class EveryProgram(unittest.TestCase):
             with self.subTest(btrfs=bool(btrfs)), self.every("arx_gate_tmpfs"), \
                     mock.patch.object(bpflsm, "offsets", lambda btf, x=btrfs: {**here(btf), "btrfs": x}):
                 en = self.closing(bpflsm.Enforcer())
-                self.assertEqual((en.walk_mode, en.walk_depth), ("loop", bpflsm.zone_depths(en.off, en.zsub_fd)[0]))
+                self.assertEqual((en.walk_mode, en.walk_depth), ("loop", bpflsm.ZONE_LOOP_DEPTH))
 
     def test_self_guard(self):
         want = ["arx_self_kill", "arx_self_trace", "arx_self_cgf", "arx_self_own", "arx_self_tpm", "arx_self_tpmw",
@@ -410,12 +464,18 @@ class EveryProgram(unittest.TestCase):
                 "arx_scr_free", *hooks, "arx_ks_trk_exec", "arx_ks_trk_setuid",
                 "arx_ks_trkcomm", "arx_ks_agent_listen", "arx_ks_agent_accept", "arx_ks_agent_free",
                 *(f"arx_ks_{n}" for n in kshield.PIN_GUARD)]
+        with open(bpflsm.BTF_PATH, "rb") as f:
+            hashes = "BPF_FUNC_ima_file_hash" in kshield.enum_values(bpflsm.BTF(f.read()), "bpf_func_id")
+        self.assertTrue(hashes or running() < (5, 18), "este núcleo tendría que saber resumir un fichero")
         with self.every(*want):
             lin = self.closing(kshield.Lineage(store=store))
             kc = self.closing(kguard.KernelCover(lineage=lin))
             kc.shield.refresh()              # quién es Arx: aquí, este proceso; sin él, la guarda de lo clavado espera
             kc.retry_pin_guard()
-            self.assertEqual((lin.why, unexpected(kc.why, "arx_kc_", "arx_ks_")), ({}, {}))
+            self.assertEqual(lin.why, {})
+            self.assertEqual(set(kc.why), {h for h in kguard.HOOKS if older(f"arx_kc_{h}")}, kc.why)
+            self.assertEqual((kc.sleepable, kc.retried), ({"memexec": hashes, "mmapx": hashes}, {}))
+            self.assertTrue(kc.copies.alive())
             self.assertEqual(kc.verify()["bad"], [])
 
     def test_tree_brake(self):

@@ -2365,16 +2365,17 @@ def _own_unit_texts(unit: str, paths: list[str]) -> list[str]:
 
 def _unit_line_words(cmd: str) -> list[str] | None:
     """Una orden Exec* de un fichero de unidad partida como la parte systemd: sin sus prefijos (- @ : + ! |), las
-    comillas fuera y `$$` como `$`. None si lleva especificadores (%x) que systemd expande al leerla."""
+    comillas fuera y `$$` tal cual (systemd lo vuelve `$` al lanzarla, no al decirla). None si lleva especificadores (%x)
+    que systemd expande al leerla."""
     import shlex
     body = cmd.lstrip("-@:+!|")
     if re.search(r"%[^%]", body.replace("%%", "")):
         return None
     try:
-        words = shlex.split(body.replace("$$", "\0"), posix=True)
+        words = shlex.split(body, posix=True)
     except ValueError:
         return None
-    return [w.replace("\0", "$").replace("%%", "%") for w in words]
+    return [w.replace("%%", "%") for w in words]
 
 
 def _shown_argvs(value: str) -> list[str]:
@@ -4359,7 +4360,7 @@ TOTP_FILE = "gate-totp.json"
 def kguard_degraded(kc) -> dict:
     """Revisión de kshieldfix (S2, T1): los ganchos que cargaron en una variante menor porque el verificador rechazó la
     completa, como los apunta KernelCover al reintentar ({gancho: motivo}). No se deduce de `why`: setgroups vigilado
-    por fentry (núcleos sin task_fix_setgroups) o la excepción de runc sin resumen son lo que da ese núcleo."""
+    por fentry (núcleos sin task_fix_setgroups) o memexec sin el resumen de ficheros son lo que da ese núcleo."""
     if kc is None:
         return {}
     loaded = getattr(kc, "loaded", {}) or {}
@@ -9014,6 +9015,8 @@ class Keeper:
                 if now - self._kc_at.get("sync", -1e9) >= 2.0:
                     self._kc_at["sync"] = now
                     self._sync_kcover()
+                    if self.kc is not None:
+                        self.kc.keep_answering()
                     if self.kc is not None and self.kc.retry_pin_guard():
                         self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
                 at, maps, kc = self._kc_at, self.maps, self.kc
@@ -9059,10 +9062,7 @@ class Keeper:
                             except Exception as _err:  # noqa: BLE001 - uno que no se pudo completar se dice como vino
                                 vitals.swallowed("selfprotect.Keeper._kc_loop", _err)
                                 got.append(ev)
-                        me = os.getpid()
-                        for ev in got:   # H14: lo del propio gate (el canario de credforge cada 10 min) se dice suyo
-                            if ev.get("pid") == me:   # aquí, vivo: si el gate se reinicia antes de que el guardián
-                                ev["own"] = True      # lo lea, su pid ya no estaría entre los de Arx
+                        self._say_own(got)
                         self._learn_self_clones(kc, got)
                     self._classify_root(kc)
                     self._valuable_tick(kc)
@@ -9084,6 +9084,21 @@ class Keeper:
             vitals.swallowed("selfprotect.Keeper._kc_loop", err)
             turns.failed("kcover", err)
             time.sleep(kguard.POLL_S)   # lo que falla podía ser la espera
+
+    def _say_own(self, got: list[dict]) -> None:
+        """Lo que hizo Arx se dice suyo aquí, con quien lo hizo vivo: si el gate se reinicia antes de que el guardián lo
+        lea, su pid ya no estaría entre los de Arx (H14: el canario de credforge). Del guardián comprobado, solo mirar
+        en qué llamada está un proceso (/proc/<pid>/syscall, para saber si sudo sigue dentro de su exec): el núcleo lo
+        cuenta como un ptrace."""
+        me, guard, asked = os.getpid(), None, False
+        for ev in got:
+            if ev.get("pid") == me:
+                ev["own"] = True
+            elif ev.get("hook") == "ptrace" and not ev.get("denied") and ev.get("start") is not None:
+                if not asked:
+                    guard, asked = self._live_guard(), True
+                if guard is not None and (ev["pid"], ev["start"]) == (guard[0], guard[2]):
+                    ev["own"] = True
 
     def _kc_tell(self, got: list[dict], loads: list[dict]) -> None:
         """Lo que apuntó el núcleo, como eventos del gate: uno que no se pueda contar no se lleva a los demás."""
@@ -14573,7 +14588,9 @@ def client_in_force(raw: dict) -> dict:
     if vouched is None:
         if _in_force_cache["held_since"] is None:
             _in_force_cache["held_since"] = time.time()
-        if not _in_force_cache["told"] and os.path.exists(SOCK):   # sin socket aún (arrancando antes que el gate): calla
+        from arx.modules import service
+        if not _in_force_cache["told"] and os.path.exists(SOCK) and not service._in_package_script():
+            # sin socket aún (arrancando antes que el gate), o en el script del paquete, que lo paró él: calla
             _in_force_cache["told"] = True
             print(tr("⚠ Arx's gate does not answer and this process never had what it vouched: it goes on with the "
                      "configuration without what loosens"), file=sys.stderr, flush=True)
@@ -16521,13 +16538,21 @@ def _cgroup_inodes(files) -> set:
 
 
 def _slice_thaw(target, root: str = CGROUP) -> str | None:
-    """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (arx.slice) y systemd no lo está congelando
-    (FreezerState «running»)? Entonces lo que pid 1 escribía era el descongelado de cada arranque de un servicio: el
-    nombre del slice. None si no (un intento de congelar sigue siendo crítico)."""
+    """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (arx.slice; system.slice, donde vivía antes de tener el
+    suyo: lo que se le negó a systemd al parar esa versión lo cuenta la que llega con la actualización) y systemd no lo
+    está congelando (FreezerState «running»)? Entonces lo que pid 1 escribía era el descongelado de cada arranque de un
+    servicio: el nombre del slice. None si no (un intento de congelar sigue siendo crítico)."""
     if not isinstance(target, int):
         return None
-    d = root.rstrip("/")
+    d, dirs = root.rstrip("/"), []
     while d and _cg_exists(os.path.join(d, "cgroup.controllers")):
+        dirs.append(d)
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
+    before = os.path.join(os.path.dirname(root.rstrip("/")), "system.slice")
+    for d in [*dirs, *([] if before in dirs else [before])]:
         try:
             hit = _cg_stat(os.path.join(d, "cgroup.freeze")).st_ino == target
         except OSError:
@@ -16540,10 +16565,6 @@ def _slice_thaw(target, root: str = CGROUP) -> str | None:
             except Exception:  # noqa: BLE001
                 state = None
             return unit if state == "running" else None
-        up = os.path.dirname(d)
-        if up == d:
-            break
-        d = up
     return None
 
 

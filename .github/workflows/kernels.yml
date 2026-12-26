@@ -4,7 +4,8 @@ name: kernels
 # último de cada distribución, no el de su imagen (scripts/ci-root-vm.sh actualiza y reinicia). Un programa que un núcleo no
 # acepta sale con el motivo del núcleo y el registro de su verificador. Y lo que Arx le pregunta al núcleo mientras trabaja
 # (el conector de procesos, el contenido de un programa y el de su disco, los descriptores de otro proceso) contesta igual
-# en todos; también con el árbol de cgroups híbrido, el de una Ubuntu 22.04 que arranca así.
+# en todos; también con el árbol de cgroups híbrido, el de una Ubuntu 22.04 que arranca así. Y con todo
+# puesto y negando, un contenedor de verdad arranca en cada uno.
 #
 # Corre donde se decide una versión (ci.yml lo llama en las ramas de versión, la principal y las etiquetas, y la release y
 # los repositorios lo esperan), en una rama de trabajo solo si toca algo de esto, y cada semana, porque un
@@ -32,9 +33,11 @@ on:
       - src/arx/modules/privgate.py
       - src/arx/modules/privwatch.py
       - src/arx/modules/readerlog.py
+      - src/arx/modules/sealedcopy.py
       - src/arx/modules/smbprobe.py
       - src/arx/modules/sysctlguard.py
       - src/arx/modules/webopen.py
+      - tests/test_0112_copia_sellada_root.py
       - tests/test_0112_nucleo_carga_root.py
       - tests/test_0112_nucleo_uso_root.py
       - tests/test_0112_cgvista4_root.py
@@ -69,6 +72,7 @@ jobs:
           ARX_CI_CONTAINERS: "1"
         run: |
           bash scripts/ci-root-vm.sh "$IMAGE" "$RUNNER_TEMP/kernel-vm" -v -k 'test_0112_nucleo_carga_root.*' \
+            -k 'test_0112_copia_sellada_root.*' \
             -k 'test_0112_nucleo_uso_root.*' \
             -k 'test_0112_cgvista4_root.ContainersStartWithEverythingOn.*' \
             -k 'test_0112_cgvista4_root.OnTheRealKernel.test_a_container_with_its_cgroup_namespace_does_not_remount_the_systems' \

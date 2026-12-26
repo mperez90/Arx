@@ -204,7 +204,7 @@ class WhatAProcessRuns(_Procs):
             self.assertTrue(sensors._verified_exe(self.path, None, 7))
             self.assertEqual(len(asked), 1)
             ok[0] = False
-            self.file("usr/bin/prog", "z" * 100)
+            self.file("usr/bin/prog", "z" * 101)     # otro tamaño: aquí todo cuenta como asentado, y dos escrituras caben en un tic
             t[0] = 30.0
             self.assertIs(sensors._verified_exe(self.path, None, 7), False)
             t[0] = 40.0

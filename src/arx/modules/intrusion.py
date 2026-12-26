@@ -348,6 +348,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         if t.get("via") == "content":
             # quien ejecutó un programa cambiado puede no ser quien lo cambió: grave en su historia, no la decide solo
             return _KERNEL_COVER_CLASS[kind], min(sev, 3)
+        if t.get("via") == "unseen":   # pudo dárselo doas o pkexec, y no se vio cuál: evidencia, no confirma nada
+            return _KERNEL_COVER_CLASS[kind], min(sev, 2)
         return _KERNEL_COVER_CLASS[kind], sev
     if kind == "kernel_code_load" and sev >= 3:
         return EVASION, 3

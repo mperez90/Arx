@@ -1756,6 +1756,101 @@ def _contained_pids(fp: str) -> set:
     return pids
 
 
+def _held(pid: int, start: int, exe: str) -> bool:
+    """¿Lo tiene parado alguna contención en vigor? Por su número (si ella dice otro nacimiento u otro programa, es otro proceso
+    con ese número: parado no se cambia de programa) o porque está en un cgroup que esa contención congeló."""
+    def program(path) -> str:
+        return str(path or "").removesuffix(" (deleted)")   # su fichero se sustituyó: sigue siendo él
+    cg = None
+    for b in blocking._load_blocks():
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        exes = rv.get("stopped_exes") if isinstance(rv.get("stopped_exes"), dict) else {}
+        stopped = rv.get("stopped") or []
+        if pid in {*stopped, *(rv.get("pids") or [])}:
+            born = rv["births"].get(str(pid)) if isinstance(rv.get("births"), dict) else None
+            was = exes.get(str(pid)) or (rv.get("exe") if rv.get("pid_only") and stopped[:1] == [pid] else None)
+            if born in (None, start) and (not was or program(was) == program(exe)):
+                return True
+        if frozen := [p for p in rv.get("frozen_cgroups") or [] if isinstance(p, str) and p]:
+            cg = confinement._cgroup_of(pid) or "" if cg is None else cg
+            if any(cg == p or cg.startswith(p + "/") for p in frozen):
+                return True
+    return False
+
+
+def _scope_in_force(path: str) -> bool:
+    """¿Es de alguna contención en vigor ese scope?"""
+    return any(path == sc.get("path") or path in (rv.get("frozen_cgroups") or [])
+               for b in blocking._load_blocks() if isinstance(rv := b.get("revert"), dict)
+               for sc in [*(rv.get("scopes") or []), {}] if isinstance(sc, dict))
+
+
+def _on_the_spot(finding: dict) -> tuple[dict, dict]:
+    """(target, {pid: (nacimiento, programa)}) de lo que un vigilante paró en el acto y sigue vivo: él y lo que lanzó."""
+    from arx.modules import execwatch
+    t = finding.get("target") if isinstance(finding.get("target"), dict) else {}
+    if not (t.get("stopped") or t.get("scope_frozen")) or t.get("let_go"):
+        return t, {}
+    family = [m for m in t.get("family") or [] if isinstance(m, dict)]
+    return t, {m["pid"]: (m["start"], exe) for m in [t, *family]
+               if isinstance(m.get("pid"), int) and m["pid"] > 1 and isinstance(m.get("start"), int)
+               and (exe := execwatch.exe_now_if_same_birth(m["pid"], m["start"]))}
+
+
+def stopped_unheld(finding: dict) -> bool:
+    """¿Queda algo que un vigilante paró en el acto y que ninguna contención en vigor retiene (ni hay, pues, con qué
+    soltarlo)?"""
+    return any(not _held(pid, *got) for pid, got in _on_the_spot(finding)[1].items())
+
+
+def let_go(finding: dict) -> bool:
+    """Lo que un vigilante paró en el acto y la decisión final deja seguir: se suelta aquí (él, lo que lanzó y su scope),
+    y lo que lance desde ahora no se para por venir de él. Sin esto quedaría congelado sin ninguna contención que deshacer.
+    Lo que retiene otra contención en vigor se queda como está."""
+    from arx.modules import privwatch
+    t, alive = _on_the_spot(finding)
+    free = {pid: got for pid, got in alive.items() if not _held(pid, *got)}
+    if isinstance(t.get("pid"), int) and isinstance(t.get("start"), int):
+        privwatch.forgive(t["pid"], t["start"])
+    scope = t.get("scope") if isinstance(t.get("scope"), dict) else None
+    if scope and (not confinement._CGROUP_PATH_RE.match(str(scope.get("path", ""))) or _scope_in_force(scope["path"])):
+        scope = None
+    if not free and not scope:
+        return False
+    confinement._release_confinement({"tool": "confine", "exe": None, "pid_only": True, "units": [],
+                                      "scopes": [scope] if scope else [], "stopped": list(free),
+                                      "stopped_exes": {str(pid): exe for pid, (_start, exe) in free.items()},
+                                      "frozen_cgroups": [scope["path"]] if scope else []})
+    intents.drop_stop_intents({pid: start for pid, (start, _exe) in free.items()})
+    t["let_go"] = True
+    return bool(free)
+
+
+_owed: dict[tuple, dict] = {}   # (pid, nacimiento) → hallazgo: parado en el acto y sin poder apuntarlo todavía
+MAX_OWED = 256
+
+
+def owe(finding: dict) -> None:
+    """Hay que contenerlo y no se pudo apuntar (el disco lleno): sigue parado, y se reintenta en cada vuelta."""
+    t = finding["target"]
+    if len(_owed) < MAX_OWED:
+        _owed[t.get("pid"), t.get("start")] = finding
+
+
+def contain_owed() -> list[str]:
+    """Lo que quedó parado sin apuntar, apuntado en cuanto se puede, con lo que lo suelta. Lo que ya no vive, fuera."""
+    done = []
+    for key, finding in list(_owed.items()):
+        if stopped_unheld(finding):
+            status, revert = _contain_process(finding["target"], finding)
+            if not revert:
+                continue
+            done.append(status)
+            _base.record({"kind": "contained_late", "detail": f"{finding.get('detail')} · {status}", "fp": policy.fingerprint(finding)})
+        del _owed[key]
+    return done
+
+
 def _contain_process(target: dict, finding: dict) -> tuple[str, dict | None]:
     """Un proceso concreto (pid + inicio + ejecutable): a un scope sin red y, con señales de daño, congelado.
     Nunca «todos los de ese programa»: /bin/sh es de todos."""
@@ -1769,6 +1864,10 @@ def _contain_process(target: dict, finding: dict) -> tuple[str, dict | None]:
         # mismo proceso con otro programa; se contiene lo que corre ahora (B52, prueba real F2)
         current = execwatch.exe_now_if_same_birth(pid, start)
         if not current:
+            # terminó, pero lo que lanzó sigue parado en el acto: se contiene igual, por el primero que viva
+            left = [{"pid": p, "start": b, "exe": e} for p, (b, e) in _on_the_spot({"target": target})[1].items() if p != pid]
+            if left:
+                return _contain_process({**target, **left[0], "family": left[1:]}, finding)
             return tr("the process is no longer alive: nothing to suspend"), None
         exe, transitioned = current, True
     if _spared(pid):  # no una subcadena: una unidad de usuario «arx.service» no es Arx
@@ -1790,6 +1889,9 @@ def _contain_process(target: dict, finding: dict) -> tuple[str, dict | None]:
         if finding.get("harm") and not stopped:
             stopped = _base._signal(pid, signal.SIGSTOP, birth=start)  # (pid, nacimiento): el mismo proceso, aunque haya hecho exec
             family += execwatch.freeze_family(pid)  # lo que ya lanzó, también
+        elif stopped:   # otra vez: si entre medias algo lo reanudó, lo que se apunta como parado lo está
+            for p, birth in [(pid, start), *((m["pid"], m.get("start")) for m in family)]:
+                _base._signal(p, signal.SIGSTOP, birth=birth)
         if given and confinement._CGROUP_PATH_RE.match(str(given.get("path", ""))) and confinement._cgroup_of(pid) == given.get("path"):
             scope = {k: given[k] for k in ("scope", "path", "set", "pid") if k in given}  # ya lo hizo el vigilante
             frozen = bool(target.get("scope_frozen")) or (stopped and freezer._freeze_cgroup(scope["path"], True))

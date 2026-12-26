@@ -2757,6 +2757,14 @@ ES = {
         'no hay línea base: Arx no sabe qué es normal aquí',
     'sudo arx learn  (a few times, over days)  then  sudo arx learn --seal':
         'sudo arx learn  (varias veces, durante días)  y luego  sudo arx learn --seal',
+    'still learning ({pct} %, {n} samples): it seals itself when it is mature (missing: {missing})':
+        'sigue aprendiendo ({pct} %, {n} muestras): se sella sola cuando esté madura (falta: {missing})',
+    'still learning after {d} days and it does not seal itself (missing: {missing}): nothing is being compared yet':
+        'sigue aprendiendo después de {d} días y no se sella sola (falta: {missing}): todavía no se compara nada',
+    'if the server already does what it normally does:  sudo arx learn --seal':
+        'si el servidor ya hace lo que hace normalmente:  sudo arx learn --seal',
+    'nothing to do: until then Arx acts on what is unequivocal and does not compare with what is normal':
+        'no hay que hacer nada: hasta entonces Arx actúa ante lo inequívoco y no compara con lo normal',
     'the baseline is not sealed ({n} samples): nothing is being compared yet':
         'la línea base no está sellada ({n} muestras): aún no se compara nada',
     'sealed · {n} samples':
@@ -3323,6 +3331,9 @@ ES = {
         'la ruta pasa por un enlace que controla otro: no se restauró',
     'the path goes through a link someone else controls':
         'la ruta pasa por un enlace que controla otro',
+    ' · it had been stopped on the spot: released, it goes on': ' · se había parado en el acto: suelto, sigue',
+    ' · it stays stopped: Arx writes it down as soon as it can, with what releases it':
+        ' · sigue parado: Arx lo apunta en cuanto pueda, con lo que lo suelta',
     'you reverted this same behavior on {at}: watching it, not acting again on my own. To have Arx act again:  arx ai decisions --forget {bfp}':
         'revertiste este mismo comportamiento el {at}: lo vigilo y no vuelvo a actuar por mi cuenta. Para que Arx vuelva a actuar:  arx ai decisions --forget {bfp}',
     '{what} is suspended or loses its network; {unit} keeps running':
@@ -8818,6 +8829,14 @@ ES = {
         " · Arx se lo niega a todas las cuentas, root incluida, hasta que vuelva a casar: termina los procesos que lo tienen cargado o reinicia, y reinstala su paquete si sigue sin casar (el primero al que se lo negó: {who})",
     "a set-uid root program planted or changed is a backdoor that hands out root":
         "un programa set-uid de root plantado o cambiado es una puerta trasera que reparte root",
+    "account {who} became root (or took a privileged group) and Arx could not see which program gave it: it now runs {exe} (pid {pid}), and nothing was stopped":
+        "la cuenta {who} se hizo root (o tomó un grupo privilegiado) y Arx no pudo ver qué programa se lo dio: ahora corre {exe} (pid {pid}), y no se paró nada",
+    "log and alert (nothing is stopped)":
+        "anotar y avisar (no se para nada)",
+    "doas, pkexec or newgrp look the same when the notice of which program was opened is missing":
+        "doas, pkexec o newgrp se ven igual cuando falta el aviso de qué programa se abrió",
+    "doas, pkexec or newgrp leave the command running in their place, and the notice that says which program was opened is missing: check that this account ran one of them":
+        "doas, pkexec o newgrp dejan la orden corriendo en su lugar, y falta el aviso que dice qué programa se abrió: comprueba que esa cuenta usó uno de ellos",
     "{path} gave root to an account and it is not the program its package installed":
         "{path} dio root a una cuenta y no es el programa que instaló su paquete",
     "{path} gave root to an account and it is a set-uid program that no package installed and Arx did not learn":
@@ -10312,8 +10331,8 @@ ES = {
         "raíz y espacios de nombres (el núcleo lo siguió desde dentro del contenedor)",
     "root filesystem (it mounted the host's disk from inside the container)":
         "sistema de ficheros raíz (montó el disco del host desde dentro del contenedor)",
-    "loaded without the content check of runtimes (this kernel cannot hash a file from BPF): runc is recognised by its program":
-        "cargado sin la comprobación del contenido de los runtimes (este núcleo no puede resumir un fichero desde BPF): a runc se le reconoce por su programa",
+    "the sealed copies of container runtimes cannot be compared: where the kernel does not hash files, they are refused ({e})":
+        "las copias selladas de los runtimes de contenedores no se pueden comparar: donde el núcleo no resume ficheros, se niegan ({e})",
     "loaded without the login session on this kernel":
         "cargado sin la sesión de inicio en este núcleo",
     "its maps could not be created":
@@ -13809,6 +13828,14 @@ ES = {
         "su contraseña está vacía: cualquiera puede entrar como ella",
     "it can log in over SSH with just a password (no second factor)":
         "puede entrar por SSH solo con contraseña (sin segundo factor)",
+    "no known account":
+        "sin cuenta",
+    "a program of this account holds a tunnel towards another network: {detail}":
+        "un programa de esta cuenta tiene un túnel hacia otra red: {detail}",
+    "a program of this account writes its own network packets: {detail}":
+        "un programa de esta cuenta escribe sus propios paquetes de red: {detail}",
+    "a program of this account talks with the outside in a way Arx warned about: {detail}":
+        "un programa de esta cuenta habla con fuera de una forma de la que Arx avisó: {detail}",
     "related to a finding of the report: {detail}":
         "relacionada con un hallazgo del informe: {detail}",
     "new account {user} ({level}): {because}":

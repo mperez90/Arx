@@ -184,7 +184,7 @@ class AStepThatDoesNotComeBack(_Rounds):
 
     def check(self, after):
         with contextlib.redirect_stdout(self.out):
-            return self.r.check(self.r.beat_at + after)
+            return self.r.check(self.r.beat_at + after + 0.001)       # sumar y restar el reloj redondea, a veces hacia abajo
 
     def test_another_thread_goes_on_and_it_is_said(self):
         self.stuck(FUSE)

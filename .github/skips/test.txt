@@ -42,6 +42,14 @@ test_0112_contencion_acciones_r3.ScriptOfAnEndedProcess.test_a_chrooted_process_
 test_0112_contencion_acciones_r3.VirtualByType.test_another_proc_instance_is_not_opened  # corre en el trabajo root
 test_0112_contencion_acciones_r3.ZombieLeader.test_the_freezer_holds_a_zombie_leader_against_kill_cont  # corre en el trabajo root
 test_0112_contencion_acciones_rev.AsRoot.test_a_user_owned_link_is_not_trusted_even_by_root  # corre en el trabajo root
+test_0112_copia_sellada_root.AsThisKernelDoes.test_a_container_starts  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_copia_sellada_root.AsThisKernelDoes.test_any_other_does_not  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_copia_sellada_root.AsThisKernelDoes.test_its_own_copy_runs  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_copia_sellada_root.AsThisKernelDoes.test_nobody_answers  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_copia_sellada_root.AskingTheGate.test_a_container_starts  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_copia_sellada_root.AskingTheGate.test_any_other_does_not  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_copia_sellada_root.AskingTheGate.test_its_own_copy_runs  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_copia_sellada_root.AskingTheGate.test_nobody_answers  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_exec_root.TheArgumentsOfAPython.test_an_installer_is_noted  # corre en el trabajo root
 test_0112_exec_root.TheArgumentsOfAPython.test_the_last_exec_of_a_process  # corre en el trabajo root
 test_0112_exec_root.TheArgumentsOfAPython.test_what_it_was_given  # corre en el trabajo root

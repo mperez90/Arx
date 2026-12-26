@@ -146,6 +146,11 @@ class VM:
                 self.put(r[dst] + off, 8 if op == 0x7A else 4, simm)
             elif op == 0xDB:
                 self.put(r[dst] + off, 8, (self.get(r[dst] + off, 8) + r[src]) & M64)
+            elif op == 0x5F:
+                r[dst] = r[dst] & r[src]
+            elif op == 0x18 and src == 0:                     # un número de 64 bits
+                r[dst] = (imm & 0xFFFFFFFF) | (insns[pc][3] & 0xFFFFFFFF) << 32
+                pc += 1
             elif op == 0x18:
                 assert src == bpflsm.BPF_PSEUDO_MAP_FD
                 r[dst] = ("map", imm)

@@ -999,7 +999,7 @@ def _unescape(x: str) -> str:
 
 
 def parse_mountinfo(text: str) -> list[dict]:
-    """Las líneas de un mountinfo: {id, parent, dev, root, point, fstype, source}."""
+    """Las líneas de un mountinfo: {id, parent, dev, root, point, opts, fstype, source}."""
     out = []
     for line in textlines(text):
         parts = line.split()
@@ -1014,7 +1014,7 @@ def parse_mountinfo(text: str) -> list[dict]:
             continue
         rest = parts[sep + 1:]
         out.append({"id": mid, "parent": parent, "dev": dev, "root": _unescape(parts[3]), "point": _unescape(parts[4]),
-                    "fstype": rest[0] if rest else "", "source": _unescape(rest[1]) if len(rest) > 1 else ""})
+                    "opts": parts[5], "fstype": rest[0] if rest else "", "source": _unescape(rest[1]) if len(rest) > 1 else ""})
     return out
 
 

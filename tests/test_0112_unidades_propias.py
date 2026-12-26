@@ -1,5 +1,5 @@
 """Arx 0.1.2: what is Arx's own in one of its units is decided against what the same code that writes the unit produces
-(selfprotect.own_unit_text), for every Exec* directive, as `systemctl show` gives it back: `$$` as `$`, the quotes gone,
+(selfprotect.own_unit_text), for every Exec* directive, as `systemctl show` gives it back: `$$` as it is, the quotes gone,
 the `;` of a `sh -c` inside the command. Every unit Arx writes, read that way, carries nothing foreign; anything added
 is. And a unit Arx writes and judges cannot be left out of own_unit_text.
 
@@ -36,15 +36,14 @@ NOT_JUDGED = {
 
 def shown(text: str) -> dict:
     """What `systemctl show` gives for the Exec* lines of a unit text (systemd's own reading of them: the prefixes
-    become ignore_errors and the like, `$$` is `$`, the quotes go; the argv joined with spaces)."""
+    become ignore_errors and the like, the quotes go, `$$` stays: it is `$` only when it runs; the argv joined with spaces)."""
     out: dict[str, list[str]] = {}
     for line in text.splitlines():
         key, sep, value = line.partition("=")
         if not sep or key not in EXEC:
             continue
         ignore = value.startswith("-")
-        words = shlex.split(value.lstrip("-@:+!|").replace("$$", "\0"))
-        words = [w.replace("\0", "$") for w in words]
+        words = shlex.split(value.lstrip("-@:+!|"))
         out.setdefault(key, []).append("{ path=%s ; argv[]=%s ; ignore_errors=%s ; start_time=[n/a] ; "
                                        "stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
                                        % (words[0], " ".join(words), "yes" if ignore else "no"))
@@ -74,11 +73,11 @@ class EveryUnitArxWritesIsItsOwn(unittest.TestCase):
                 self.assertTrue(execs, (unit, extra))
 
     def test_the_stop_line_as_the_lab_saw_it(self):
-        """c7v-d13, after going up from 0.1.1.1 with protection on: this is what systemd gave for arx.service."""
+        """What systemd 255 (Ubuntu 24.04) and 257 (Debian 13) give for arx.service, copied from them."""
         sh = shown(selfprotect.own_unit_text("arx.service", PROGRAM))
         sh["ExecStopPost"] = (
             "{ path=/bin/sh ; argv[]=/bin/sh -c if [ -e /run/arx/goodbye ]; then /bin/rm -f /run/arx/goodbye; else "
-            '/bin/mkdir -p /run/arx && /bin/echo "${SERVICE_RESULT:-} ${EXIT_CODE:-} ${EXIT_STATUS:-}" > '
+            '/bin/mkdir -p /run/arx && /bin/echo "$${SERVICE_RESULT:-} $${EXIT_CODE:-} $${EXIT_STATUS:-}" > '
             "/run/arx/stopped-unsaid; fi ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; "
             "code=(null) ; status=0/0 }")
         self.assertEqual(selfprotect.unit_foreign("arx.service", shown=sh), ([], []))

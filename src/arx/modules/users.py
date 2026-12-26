@@ -1784,6 +1784,9 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
         relaundered = rec is not None and rec.get("lvl") == "local" and rec.get("prev")
         if not registered:
             why = why or "unsealed"      # nada sellado aún (antes de la primera pasada de pkgseal)
+        elif rec.get("lvl") == "pending" and not rec.get("prev") and rec.get("ver") == st.get("version") and \
+                isinstance(store.get("tampered"), dict) and _manifest_matches(name, md5file):
+            why = why or "unverified"    # el sello se rehace entero contra la firma (ya lo dice en crítico): aún no le tocó
         elif rec.get("ver") == st.get("version") and rec.get("lvl") not in ("pending",) and not relaundered and \
                 _manifest_matches(name, md5file):
             # sellado al primer uso, aún sin verificar contra la firma; o instalado antes de Arx en una versión que ya
@@ -2241,11 +2244,18 @@ def _md5sums_of(name: str) -> list[str]:
     return [p for p in dict.fromkeys(out) if os.path.isfile(p)]
 
 
+def _listed_as(path: str) -> list[str]:
+    """Cómo puede venir esa ruta en un .md5sums (sin la barra): ella misma y, con /usr fusionado, la otra forma del mismo
+    fichero. Ubuntu 24.04 instala fuse3 como «bin/fusermount3» y el fichero es /usr/bin/fusermount3."""
+    from arx.modules import pkgdb
+    return [p.lstrip("/") for p in pkgdb.variants(path)]
+
+
 def _md5_line(md5file: str, path: str) -> str | None:
-    rel = path.lstrip("/")
+    rels = _listed_as(path)
     for line in _open_lines(md5file) or ():
         digest, _sp, fname = line.partition("  ")
-        if fname == rel:
+        if fname in rels:
             return digest.strip().lower()
     return None
 
@@ -2263,17 +2273,19 @@ def _claims_for(paths: list[str]) -> dict[str, list[tuple[str, str, str]]]:
         sig = (aptchain.DPKG_INFO, os.stat(aptchain.DPKG_INFO).st_mtime_ns)
     except OSError:
         return {}
-    wanted = {p.lstrip("/"): p for p in paths}
     memo = _claims_memo.get(sig) or {}
-    missing = {rel: p for rel, p in wanted.items() if p not in memo}
+    missing: dict[str, list[str]] = {}   # cómo puede venir → las rutas pedidas que son ese fichero (dos, si piden las dos formas)
+    for p in dict.fromkeys(paths):
+        for rel in _listed_as(p) if p not in memo else ():
+            missing.setdefault(rel, []).append(p)
     if missing:
-        found: dict[str, list] = {p: [] for p in missing.values()}
+        found: dict[str, list] = {p: [] for asked in missing.values() for p in asked}
         for md5file in sorted(glob.glob(f"{aptchain.DPKG_INFO}/*.md5sums")):
             name = os.path.basename(md5file)[:-len(".md5sums")]
             for line in _open_lines(md5file) or ():
                 digest, _sp, fname = line.partition("  ")
-                if fname in missing:
-                    found[missing[fname]].append((name, digest.strip().lower(), md5file))
+                for p in missing.get(fname, ()):
+                    found[p].append((name, digest.strip().lower(), md5file))
         memo = {**memo, **found}
         _claims_memo.clear()
         _claims_memo[sig] = memo
@@ -2393,6 +2405,7 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
     ctx["base"] = given["base"] if "base" in given else _baseline()
     ctx["known"] = given["known"] if "known" in given else load_known()
     ctx["related"] = given.get("related") or {}
+    ctx["network"] = given.get("network") or {}   # {cuenta: [(tipo, qué)]}: lo que sus programas hacen en la red
     ctx["sudo_out"] = given.get("sudo_out")
     ctx["uids"] = {}
     for a in ctx["accounts"]:
@@ -2746,8 +2759,8 @@ def _access(acc: dict, groups: list[str], ctx: dict) -> tuple[dict, list[dict]]:
                                             names=_short(sorted(set(procs)), 3))))
     shown = [{**{k2: v for k2, v in k.items() if k2 != "mtime"}, "added": _iso(k["mtime"])} for k in keys][:20]
     summary = {"password": pw, "expired": expired, "shell": acc["shell"], "shell_kind": shell_kind,
-               "ssh_allowed": ssh_ok, "keys": shown, "key_files": sorted({k["file"] for k in keys}),
-               "key_files_info": key_info, "key_command": bool(akc)}
+               "ssh_allowed": ssh_ok, "keys": shown, "key_sets": _key_sets(keys),
+               "key_files": sorted({k["file"] for k in keys}), "key_files_info": key_info, "key_command": bool(akc)}
     return summary, paths
 
 
@@ -2777,6 +2790,24 @@ def assess(acc: dict, ctx: dict, host_paths: bool = True) -> dict:
     return finish(a, acc, ctx)
 
 
+def _network_paths(seen: list) -> list[dict]:
+    """Lo que los programas de la cuenta hacen en la red y el guardián avisó sin que nadie lo diera por bueno, un camino
+    por tipo. Un túnel o un socket que escribe sus propios paquetes cambia la red del sistema (nivel 3); lo demás es un
+    programa a su nombre que habla con fuera (nivel 2)."""
+    out = {}
+    for kind, detail in seen:
+        detail, level = str(detail)[:160], 3
+        if kind == "net_tunnel":
+            text = tr("a program of this account holds a tunnel towards another network: {detail}", detail=detail)
+        elif kind == "raw_socket":
+            text = tr("a program of this account writes its own network packets: {detail}", detail=detail)
+        else:
+            level = 2
+            text = tr("a program of this account talks with the outside in a way Arx warned about: {detail}", detail=detail)
+        out.setdefault(kind, _path(level, f"net_{kind}", text, kind=kind))
+    return list(out.values())
+
+
 def _assess_paths(acc: dict, ctx: dict, host_paths: bool = True) -> dict:
     groups = groups_of(acc, ctx["groups"], ctx["group_index"])
     gids = _gids_of(groups, ctx, acc)
@@ -2800,6 +2831,7 @@ def _assess_paths(acc: dict, ctx: dict, host_paths: bool = True) -> dict:
             sudo_unknown = out is None
             grants = sudo_grants(out or "")
             paths += _sudo_paths(grants, groups)
+    paths += _network_paths(ctx["network"].get(acc["name"]) or [])
     if acc["uid"] != 0:
         paths += _doas_paths(acc["name"], groups, ctx["root"])
         paths += _polkit_paths(acc["name"], groups, ctx["polkit"])
@@ -2903,6 +2935,47 @@ def _sig(code: str, text: str, **evidence) -> dict:
     return {"code": code, "text": text, **({"evidence": evidence} if evidence else {})}
 
 
+KEYS_AT_BOOT_S = 600   # lo que tardan cloud-init y los agentes de la nube en escribir las llaves al arrancar
+
+
+def _boots(ctx: dict) -> list[float]:
+    """Cuándo arrancó este servidor por primera vez (las llaves de su sshd se crean entonces) y esta vez."""
+    if "boots" not in ctx:
+        root = ctx["root"]
+        made = [st.st_mtime for p in glob.glob(f"{glob.escape(root)}/etc/ssh/ssh_host_*_key") if (st := _lstat(p)) is not None]
+        now = [time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)] if not root and hasattr(time, "CLOCK_BOOTTIME") else []
+        ctx["boots"] = [*([min(made)] if made else []), *now]
+    return ctx["boots"]
+
+
+def _key_sets(keys: list[dict]) -> dict[str, dict]:
+    """{fichero: {"set": resumen de lo que dicen sus llaves (huella, opciones y desde dónde), "mtime"}}."""
+    says: dict[str, list] = {}
+    dates: dict[str, float] = {}
+    for k in keys:
+        says.setdefault(k["file"], []).append([k["fingerprint"], k["options"], k["from"] or ""])
+        dates[k["file"]] = k["mtime"]
+    return {f: {"set": hashlib.sha256(json.dumps(sorted(v)).encode("utf-8", "surrogatepass")).hexdigest()[:16],
+                "mtime": dates[f]} for f, v in says.items()}
+
+
+def _keys_state(a: dict, entry: dict, ctx: dict) -> dict[str, dict]:
+    """{fichero: {"set": resumen de sus llaves, "at": cuándo cambiaron}}. Cuenta lo que el fichero dice, no su fecha: un
+    agente de la nube lo reescribe igual en cada arranque, y su fecha la pone cualquiera. Lo que ya estaba cuando Arx llegó
+    vale por su fecha, salvo que sea la de un arranque del servidor (la llave con la que se creó)."""
+    seen = isinstance(entry.get("keys"), dict)   # Arx ya miró esta cuenta: un fichero que no conoce es de ahora
+    known = entry["keys"] if seen else {}
+    out = {f: k for f, k in known.items() if isinstance(k, dict) and isinstance(k.get("at"), (int, float))}
+    for f, says in ((a.get("access") or {}).get("key_sets") or {}).items():
+        was, at = out.get(f), says["mtime"]
+        if seen:
+            at = was["at"] if was and was.get("set") == says["set"] else ctx["now"]
+        elif any(0 <= at - b < KEYS_AT_BOOT_S for b in _boots(ctx)):
+            at = 0
+        out[f] = {"set": says["set"], "at": at}
+    return out
+
+
 def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
     from arx.modules import authsvc
     out: list[dict] = []
@@ -2951,12 +3024,12 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
             out.append(_sig("keys_link_elsewhere", tr("{file} points to {target}, outside its folder or of another "
                                                       "owner: sshd follows that link", file=f,
                                                       target=info["target"]), file=f, target=info["target"]))
-    for f in files:
-        st = _lstat(ctx["root"] + f)
-        if st is not None and now - st.st_mtime < RECENT_KEYS_S:
+    states = _keys_state(a, entry, ctx)
+    for f, state in ((f, states[f]) for f in a["access"]["key_sets"]):
+        if now - state["at"] < RECENT_KEYS_S:
             out.append(_sig("keys_recent", tr("its SSH keys changed {d} day(s) ago ({file})",
-                                              d=int((now - st.st_mtime) // 86400), file=f), file=f,
-                            changed=int(st.st_mtime)))
+                                              d=int(max(0, now - state["at"]) // 86400), file=f), file=f,
+                            changed=int(state["at"])))
     sealed_files = (base.get("integrity_files") or {}) if (base.get("meta") or {}).get("sealed") else {}
     if sealed_files:
         from arx.modules import integrity
@@ -3108,13 +3181,20 @@ def _window() -> dict | None:
     return {"by": str(p.get("by") or "?")[:80], "until": _iso(p.get("until"))} if p else None
 
 
+def standing_level(a: dict) -> int:
+    """El nivel que dan los permisos de la cuenta, sin lo que sus programas hacen en la red (`_network_paths`)."""
+    paths = a.get("paths")
+    return a["level"] if paths is None else max((p["level"] for p in paths if not p["code"].startswith("net_")), default=0)
+
+
 def seal_snapshot(accounts: list[dict], now: float | None = None) -> None:
     """La foto de las cuentas al sellar la línea base: lo que después cuenta como «nuevo» (cuentas, grupos, llaves)."""
     now = time.time() if now is None else now
     with config.locked(KNOWN_LOCK):
         k = load_known()
         k["sealed_at"] = _iso(now)
-        k["sealed"] = {a["name"]: {"uid": a["uid"], "level": a["level"], "power_groups": a["power_groups"],
+        # el nivel sellado es el de sus permisos: lo que un programa suyo hace hoy en la red no es lo normal de mañana
+        k["sealed"] = {a["name"]: {"uid": a["uid"], "level": standing_level(a), "power_groups": a["power_groups"],
                                    "keys": [x["fingerprint"] for x in a["access"]["keys"]]} for a in accounts}
         config.write_json(_known_path(), k)
 
@@ -3270,9 +3350,10 @@ def account_findings(ctx_factory=None, now: float | None = None, base: dict | No
             if is_new and not e.get("alerted"):
                 out.append(_new_account_finding(a, e.get("window") or win_now, str(e.get("first_seen") or "")))
                 e["alerted"] = _iso(now)
-            elif isinstance(prev, int) and prev != a["level"]:
+            elif isinstance(prev, int) and prev != a["level"] and not (prev == 0 and _only_running(a)):
                 out.append(_level_change_finding(a, prev, str(e.get("because") or ""), win_now, now))
-            e["level"], e["because"] = a["level"], a["because"]
+            e["keys"] = _keys_state(a, e, ctx)
+            e["level"], e["because"] = 0 if _only_running(a) else a["level"], a["because"]
         k["accounts"] = acc_k
         cost = round(time.monotonic() - t0, 3)
         k["recalc"] = {"at": _iso(now), "why": why, "cost_s": cost, "accounts": len(accounts), "watched": len(keys)}
@@ -3395,6 +3476,14 @@ def _new_account_finding(a: dict, win: dict, first_seen: str = "") -> dict:
             "fp_key": f"{kind}|{a['name']}|{a['uid']}|{first_seen}"}
 
 
+def _only_running(a: dict) -> bool:
+    """¿Su nivel (Bajo) sale solo de tener un programa en marcha en este momento? El usuario _apt mientras corre apt: no
+    es un cambio de lo que puede hacer la cuenta, y para comparar cuenta como 0."""
+    gives = [p for p in a.get("paths") or [] if p["level"] >= 1]
+    return a["level"] == 1 and bool(gives) and all(p["code"] == "service" and not (p.get("evidence") or {}).get("units")
+                                                   for p in gives)
+
+
 def _level_change_finding(a: dict, prev: int, prev_because: str, win: dict, now: float) -> dict:
     """Un cambio de nivel: arriba, con la gravedad del nivel nuevo y lo que lo subió; abajo, informativo y con lo que
     tenía antes. Dentro de una pausa, el porqué la nombra (la gravedad no cambia)."""
@@ -3464,7 +3553,7 @@ def run_cli(as_json: bool = False, show_all: bool = False) -> int:
     if not _is_root():
         print(tr("arx users needs root (it reads /etc/shadow, sudo of every account and their SSH keys)"))
         return 2
-    ctx = context(related=_related_from_last())
+    ctx = context(**_from_last())
     accounts = inventory(ctx)
     if as_json:
         _raw().write(json.dumps({"accounts": accounts, "notes": ctx["notes"]}, ensure_ascii=False,
@@ -3504,9 +3593,10 @@ def _raw():
     return sys.stdout._raw if isinstance(sys.stdout, term.Painter) else sys.stdout
 
 
-def _related_from_last() -> dict:
-    """Las cuentas que el último informe o el último triaje relacionan con un hallazgo."""
+def _from_last() -> dict:
+    """Lo que el último informe dice de cada cuenta, para `context`: sus hallazgos (`related`) y su red (`network`)."""
     out: dict[str, list[str]] = {}
+    net: dict = {}
     try:
         from arx.modules import report
         rep = report.last()
@@ -3515,9 +3605,10 @@ def _related_from_last() -> dict:
                 if report.relates(f):
                     for u in f.get("accounts") or []:
                         out.setdefault(u, []).append(str(f.get("title") or "")[:200])
+            report.network_of(sec.get("findings") or [], net)
     except Exception:  # noqa: BLE001
         pass
-    return out
+    return {"related": out, "network": net}
 
 
 # ── el análisis de una cuenta (`arx users explain`) ──────────────────────────
@@ -3778,7 +3869,7 @@ def explain_cli(name: str, ai: bool = True, as_json: bool = False) -> int:
     if not _is_root():
         print(tr("arx users needs root (it reads /etc/shadow, sudo of every account and their SSH keys)"))
         return 2
-    ctx = context(related=_related_from_last())
+    ctx = context(**_from_last())
     if not any(x["name"] == name for x in ctx["accounts"]):
         print(tr("There is no account {name} on this server. See them all with:  arx users", name=printable(name)))
         return 1
@@ -3833,7 +3924,7 @@ def _chat_line(a: dict) -> str:
 
 def chat_users(ctx: dict | None = None) -> str:
     """`/users`: how many accounts of each level and those that can log in or act, one line each."""
-    ctx = ctx or context(related=_related_from_last())
+    ctx = ctx or context(**_from_last())
     accts = inventory(ctx, note=False)
     c = counts(accts)
     lines = [tr("▸ Arx: accounts and permissions ({n} accounts)", n=len(accts)),
@@ -3858,7 +3949,7 @@ def chat_user(name: str, ctx: dict | None = None) -> str:
     """`/user <account>` and «See its card»: its level and why, its signals, what gives it that level and what the log
     has of it."""
     from arx.redact import for_chat
-    ctx = ctx or context(related=_related_from_last())
+    ctx = ctx or context(**_from_last())
     a = _find(name, ctx)
     if a is None:
         return tr("There is no account {name} on this server. See them all with:  /users", name=for_chat(name))
@@ -3880,7 +3971,7 @@ def chat_explain(name: str, ctx: dict | None = None) -> str:
     """`/explain <account>`: the summary, what does not fit and the recommendation, in plain words (Arx's template: the
     explanation of your AI, which takes its time, on the server)."""
     from arx.redact import for_chat
-    ctx = ctx or context(related=_related_from_last())
+    ctx = ctx or context(**_from_last())
     a = _find(name, ctx)
     if a is None:
         return tr("There is no account {name} on this server. See them all with:  /users", name=for_chat(name))

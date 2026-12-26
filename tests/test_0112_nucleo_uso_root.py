@@ -36,9 +36,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "src")
 sys.path[:0] = [SRC, HERE]
 
-from arx.modules import fanfd, gate, peerid, privcontent, privwatch, statsig  # noqa: E402
+from arx.modules import execfanwatch, fanfd, gate, peerid, privcontent, privwatch, statsig  # noqa: E402
 
 USER = "arxlimk"
+READY = "import time; print('ya', flush=True); time.sleep(60)"
 PAGE = 4096
 MKFS = {"ext4": (64, ["mkfs.ext4", "-q", "-F"], "loop"), "xfs": (320, ["mkfs.xfs", "-q", "-f"], "loop"),
         "btrfs": (256, ["mkfs.btrfs", "-q", "-f"], "loop,nodatasum")}
@@ -177,6 +178,98 @@ class TheNoticesOfAnExec(unittest.TestCase):
             finally:
                 ended(p)
                 p.stdout.close()
+
+    def test_read_late_it_is_the_same_reason(self):
+        """Varios exec seguidos en un mismo proceso, y el lector siempre por detrás: `sh -c "exec sudo …"`, un programa
+        que pone la orden en su lugar, como doas, y uno que pone a otro que también los da, como `doas su -`."""
+        gives = self.program(os.path.realpath(sys.executable), 0o4755)
+        places = self.program(shutil.which("ionice"), 0o4755)      # `env` puede no correr con otro nombre
+        root_and_then = (f"import os; os.setresuid(0, 0, 0); os.execv('{places}', ['{places}', '-c', '3', "
+                         f"'{sys.executable}', '-I', '-S', '-c', bytes.fromhex('{READY.encode().hex()}').decode()])")
+        chains = {"uno detrás de otro": (gives, f'exec {gives} -I -S -c "{READY}"'),
+                  "la orden en su lugar": (places, f'exec {places} -c 3 {sys.executable} -I -S -c "{READY}"'),
+                  "otro que los da en su lugar": (gives, f'exec {gives} -I -S -c "{root_and_then}"')}
+        self.behind(chains, (0.0, 0.004, 0.02, 0.1), gives, places)
+
+    def test_read_late_without_knowing_what_was_opened(self):
+        """Sin los avisos de fanotify: se dice, y no se para a nadie."""
+        places = self.program(shutil.which("ionice"), 0o4755)
+        chains = {"la orden en su lugar": (places, f'exec {places} -c 3 {sys.executable} -I -S -c "{READY}"')}
+        self.behind(chains, (0.02, 0.1), places, fan=False)
+
+    def behind(self, chains, lates, *known, fan=True):
+        for late in lates:
+            privwatch.reset()
+            privcontent.reset()
+            if fan:
+                self.assertIn(execfanwatch.start("/"), ("full", "partial"))
+            privwatch.start()
+            privwatch.set_known(suid=known)
+            privwatch.set_admins({0}, nonadmins={self.uid})
+            stop = threading.Event()
+            with contextlib.closing(privwatch._subscribe()) as sock:
+                class Behind:
+                    """El mismo conector, que no entrega nada hasta que tiene esos segundos."""
+                    def recv(self, size):
+                        data = sock.recv(size)
+                        for *_what, ts in privwatch.parse(data)[-1:]:
+                            time.sleep(max(0.0, ts / 1e9 + late - time.monotonic()))
+                        return data
+
+                    def __getattr__(self, name):
+                        return getattr(sock, name)
+                t = threading.Thread(target=privwatch._read_loop, args=(Behind(), False, stop.is_set), daemon=True)
+                t.start()
+                try:
+                    for how, (path, order) in chains.items():
+                        for _ in range(6):
+                            with self.subTest(how, late=late):
+                                self.one_of(path, order, fan)
+                finally:
+                    stop.set()
+                    subprocess.run(["/bin/sh", "-c", ":"])
+                    t.join(30)
+                    execfanwatch.stop()
+                    privwatch.reset()
+                    privcontent.reset()
+
+    def one_of(self, path, order, fan):
+        p = as_user(["/bin/sh", "-c", order], stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(p.stdout.readline(), b"ya\n")
+            why, end = None, time.monotonic() + 20
+            while why is None and time.monotonic() < end:
+                time.sleep(0.02)
+                why = privwatch.justification(p.pid)
+            self.assertIsNotNone(why)
+            time.sleep(0 if fan else 0.05)              # la razón se apunta antes que el hallazgo
+            found = [f for f in privwatch.take() if (f.get("target") or {}).get("pid") == p.pid]
+            if fan:
+                self.assertEqual((why["why"], why["exe"], why["uid"], found), ("learned", path, self.uid, []))
+            else:
+                self.assertEqual((why["why"], why["uid"]), ("unseen", self.uid))
+                self.assertEqual([(f["sev"], f["target"]["via"], f["target"]["stopped"]) for f in found],
+                                 [("high", "unseen", False)])
+        finally:
+            ended(p)
+            p.stdout.close()
+
+    def test_what_is_mounted_is_watched_at_once(self):
+        top = tempfile.mkdtemp(dir="/var/tmp")
+        self.addCleanup(shutil.rmtree, top, True)
+        self.assertIn(execfanwatch.start("/"), ("full", "partial"))
+        self.addCleanup(execfanwatch.stop)
+        self.assertFalse(execfanwatch.missed(time.monotonic(), privwatch.SYSTEM_DIRS))
+        for _ in range(2):
+            subprocess.run(["mount", "-t", "tmpfs", "arx-uso", top], check=True)
+            try:
+                before, end = time.monotonic(), time.monotonic() + 10
+                while execfanwatch.missed(time.monotonic(), (top + "/",)) and time.monotonic() < end:
+                    time.sleep(0.02)
+                self.assertFalse(execfanwatch.missed(time.monotonic(), (top + "/",)))
+                self.assertTrue(execfanwatch.missed(before - 1, (top + "/",)))
+            finally:
+                subprocess.run(["umount", top], check=True)
 
     def test_the_cgroup_of_this_session(self):
         """De ahí sale quién administra: con cgroup2 solo y con el árbol híbrido, la de una sesión es la misma."""

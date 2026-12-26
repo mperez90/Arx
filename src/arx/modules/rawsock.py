@@ -94,7 +94,7 @@ def _owner(pid: int, proc: str = "/proc") -> dict | None:
     except OSError:
         exe = comm
     who, label = imds.principal({"uid": uid, "via": "host"}, path, netcover.image_of)
-    return {"who": who, "label": label, "program": comm, "pid": pid, "exe": exe, "path": path, "born": born, "alone": None}
+    return {"who": who, "label": label, "program": comm, "pid": pid, "exe": exe, "path": path, "born": born, "alone": None, "uid": uid}
 
 
 def _alone(pid: int, path: str, proc: str = "/proc") -> bool:
@@ -238,7 +238,8 @@ def findings(known, learning: bool = False, now: float | None = None) -> list[di
 
 
 def _target(of: dict, kinds: list[str]) -> dict:
-    return {"principal": of["who"], **{k: of[k] for k in ("label", "program", "exe", "pid")}, "sockets": kinds}
+    return {"principal": of["who"], **{k: of[k] for k in ("label", "program", "exe", "pid")},
+            **({"uid": of["uid"]} if of.get("uid") is not None else {}), "sockets": kinds}
 
 
 def _told(items: list[str], detail: str, target: dict) -> dict:

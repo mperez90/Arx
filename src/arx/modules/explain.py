@@ -106,6 +106,20 @@ def actions_for(incident: dict) -> list[str]:
     return out
 
 
+def offered(incident: dict) -> list[str]:
+    """Lo que se le ofrece ahora: las órdenes del incidente (las guardadas con él, o las de su tipo) y, si algo de lo
+    que Arx hizo por él sigue en vigor, la que lo suelta."""
+    acts = list(incident.get("actions") or actions_for(incident))
+    if any(a.startswith(("arx unlock ", "arx unblock ", "arx undo ")) for a in acts):
+        return acts   # ya dice cómo se suelta
+    from arx.modules.response import blocking
+    try:
+        ref = blocking.undo_ref(str(incident.get("fp") or ""))
+    except (OSError, ValueError, TypeError, AttributeError):   # sin permiso para leer el registro: explicar sigue
+        ref = None
+    return [f"arx undo {ref}", *acts] if ref else acts
+
+
 # ── búsqueda por id / prefijo ────────────────────────────────────────────────
 def _ids(inc: dict) -> set[str]:
     return {str(inc[k]) for k in ("fp", "pending_id") if inc.get(k)}
@@ -283,7 +297,7 @@ def alert_text(incident: dict, channel: str = "telegram", limit: int = ALERT_LIM
         blocks.append(san(intel.line(rep) or ""))
     if incident.get("why"):
         blocks.append(tr("Why it matters: {why}", why=san(incident["why"])))
-    actions = actions_for(incident)
+    actions = offered(incident)
     if actions:
         blocks.append(tr("What you can do:") + "\n" + "\n".join(f"  {san(a)}" for a in actions))
     blocks.append(tail)
@@ -505,7 +519,7 @@ def render_json(incident: dict, incidents: list[dict]) -> dict:
         "detail": incident.get("detail"), "kind": incident.get("finding_kind") or incident.get("kind"),
         "why": incident.get("why"), "tier": incident.get("tier"), "status": incident.get("status"),
         "evidence": incident.get("evidence") or {}, "model": incident.get("model") or {},
-        "actions": incident.get("actions") or actions_for(incident),
+        "actions": offered(incident),
         "related": [{"fp": r.get("fp"), "at": r.get("at"), "detail": r.get("detail")}
                     for r in related(incidents, incident)],
         "history": [{"kind": h.get("kind"), "at": h.get("at"), "detail": h.get("detail")}
@@ -575,7 +589,7 @@ def render(incident: dict, incidents: list[dict], color: bool = False) -> str:
                           how=tr(" (shadow mode: not executed)") if model.get("shadow")
                           else tr(" (executed)") if model.get("executed") else ""))
         out += [f"    {safe_term(ln)}" for ln in textlines(str(model["analysis"]))[:40]]
-    actions = incident.get("actions") or actions_for(incident)
+    actions = offered(incident)
     if actions:
         out.append(tr("  what you can do:"))
         out += [f"    {paint('command', a)}" for a in actions]

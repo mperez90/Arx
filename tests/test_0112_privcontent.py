@@ -362,6 +362,23 @@ class BriefPrograms(Base):
         self.assertFalse(self.runs(tool))                   # ejecutó otra cosa después
         self.assertIsNone(self.reason(su))
 
+    def test_several_in_a_row(self):
+        """`doas su -`: los del mismo proceso, por orden y cada uno hasta que se abre el siguiente."""
+        paths = [self.program(n) for n in ("doas", "su", "sudo", "newgrp", "pkexec")]
+        for i, path in enumerate(paths, 1):
+            self.runs(path)
+            runs, read = pc.gave(60, 500)
+            self.assertEqual(([r["path"] for r in runs], read), (paths[max(0, i - pc.RAN_CHAIN):i], True))
+            self.assertEqual([r["then"] for r in runs], [r["ns"] for r in runs[1:]] + [None])
+        self.assertFalse(self.runs(self.program("tool", mode=0o755)))
+        self.assertIsNotNone(pc.gave(60, 500)[0][-1]["then"])
+        self.assertEqual(pc.gave(60, 501)[0], [])           # otro proceso con ese número
+        with mock.patch.object(privwatch, "_stat", lambda pid, proc=None: (1, 501)):
+            self.runs(paths[0])
+        self.assertEqual([r["path"] for r in pc.gave(60, 501)[0]], paths[:1])
+        with mock.patch.object(execfanwatch, "caught_up", lambda *a, **k: False):
+            self.assertFalse(pc.gave(60, 501)[1])
+
     def test_a_file_that_is_not_the_one_of_its_path_is_no_reason(self):
         su, other = self.program(), self.program("copy", data=b"c" * 60)
         self.paths[os.stat(other).st_ino] = su              # se ve con esa ruta en otro espacio de montajes

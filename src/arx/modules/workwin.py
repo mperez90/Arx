@@ -280,7 +280,9 @@ LOCK = "work-windows"
 # always. Being done in a window never accepts anything by itself and never turns a detection off.
 B_KINDS = frozenset({"suid_new", "sgid_new", "file_caps_new", "firewall_weakened", "firewall_reset", "mac_weakened",
                      "sysctl_weakened", "kernel_module_new", "account_new_powerful", "privileged_files",
-                     "integrity"})   # every integrity group is a door or a persistence
+                     "integrity",   # every integrity group is a door or a persistence
+                     # a way out that the count of the traffic does not see: nobody's work asks for it without saying so
+                     "net_tunnel", "raw_socket", "box_address"})
 
 
 def _unix_user(loginuid) -> str | None:

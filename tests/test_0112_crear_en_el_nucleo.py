@@ -21,7 +21,7 @@ from arx.modules import bpflsm, kshield, piprun, selfprotect, webopen  # noqa: E
 
 CALLS = {("modules/bpflsm.py", "map_create"), ("modules/bpflsm.py", "prog_load"), ("modules/bpflsm.py", "_prog_load"),
          ("modules/bpflsm.py", "sec_map_create"),      # los árboles: un mapa del conjunto, con su tipo
-         ("modules/bpflsm.py", "attach"),
+         ("modules/bpflsm.py", "attach"), ("modules/bpflsm.py", "inode_storage_create"),
          ("modules/kshield.py", "_raw_load"), ("modules/kshield.py", "_raw_attach"), ("modules/ownmark.py", "_link"),
          ("modules/sysctlguard.py", "load"), ("modules/sysctlguard.py", "attach")}
 ONLY_OF_ITS_MODULE = {"attach", "_link", "load"}     # nombres de muchos: cuentan solo si se sabe de qué módulo son
@@ -31,7 +31,7 @@ OF_THE_GATE = {
     ("modules/kguard.py", "SessionMaps"), ("modules/kguard.py", "KernelCover"), ("modules/kshield.py", "ValuableBrake"),
     ("modules/kshield.py", "Lineage"), ("modules/kshield.py", "ShieldMaps"), ("modules/modguard.py", "ModGuard"),
     ("modules/readerlog.py", "ReaderLog"), ("modules/selfprotect.py", "Keeper"), ("modules/gate.py", "Gate"),
-    ("modules/sysctlguard.py", "SysctlGuard"),
+    ("modules/sysctlguard.py", "SysctlGuard"), ("modules/sealedcopy.py", "Answers"),
 }
 NOT_BUILDING = {"selfprotect.Keeper._mine"}          # se le pregunta a la clase, sin construirla
 WHERE_THE_GATE_STARTS = {"modules/gate.py", "modules/gaterelay.py"}
