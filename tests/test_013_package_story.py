@@ -255,6 +255,22 @@ class Story(World):
         self.windows = {}
         self.assertEqual([f["kind"] for f in self.sweep(self.listen())], ["listen_ports"])
 
+    def test_a_port_it_already_knew_counts_in_the_new_install(self):
+        self.sweep(self.listen())
+        pkgstory._load()["runs"].clear()
+        self.assertIn("puerto local 6379", self.sweep(self.listen())[0]["detail"])
+
+    def test_a_file_being_placed_waits(self):
+        now = time.time()
+        path = os.path.join(self.tmp.name, "exim4.dpkg-new")
+        Path(path).write_text("x")
+        run = {"t0": now - 5, "t1": None}
+        self.assertTrue(pkgstory._half_placed(path, run, now))
+        self.assertTrue(pkgstory._half_placed(os.path.join(self.tmp.name, "gone.dpkg-new"), {**run, "t1": now}, now))
+        self.assertFalse(pkgstory._half_placed(path[:-9], run, now))
+        self.assertFalse(pkgstory._half_placed(path, {**run, "t1": now - 60}, now))
+        self.assertFalse(pkgstory._half_placed(path, {**run, "t0": now + 60}, now))   # ya estaba
+
     def test_undecided_waits(self):
         self.strict["/usr/bin/redis-server"] = "pending"
         self.assertTrue(self.sweep(self.service())[0]["postponed"])

@@ -268,6 +268,20 @@ def _item(f: dict, run: dict, now: float, base: dict) -> tuple[str, dict]:
     return "no", {}
 
 
+def _half_placed(path: str, run: dict, now: float) -> bool:
+    """El fichero que el gestor está dejando en su sitio (`cron.daily/x.dpkg-new`), nacido en una instalación en marcha:
+    en un momento tiene su nombre y se juzga con él. Si se queda, avisa."""
+    from arx.modules import pkgtx
+    if pkgtx._stem(path) == path or run["t1"] is not None and now - run["t1"] > RUN_GAP_S:
+        return False
+    try:
+        return os.lstat(path).st_ctime >= run["t0"] - 5
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def _known_port(f: dict) -> bool:
     """Un puerto ya contado: sigue abierto por el mismo programa de paquete, en la misma unidad. Si no, vuelve a avisar."""
     known = _load()["ports"].get(str(f.get("item")))
@@ -464,8 +478,8 @@ def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict) -> 
     sale una sola vez. «no»: sigue su camino."""
     from arx.modules import pkgaccounts
     kind = f.get("kind")
-    if kind == "listen_ports" and _known_port(f):
-        return "ok"
+    if kind == "listen_ports" and not runs:
+        return "ok" if _known_port(f) else "no"
     if f.get("postponed") or not runs or kind not in ("services", "executables", "listen_ports", "account_new",
                                                       "integrity", "auditd"):
         return "no"
@@ -484,7 +498,10 @@ def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict) -> 
             have.append(item)
     target = f.get("target") or {}
     if kind == "integrity":
-        return _passwd(f, base) if target.get("path") == "/etc/passwd" else "no"
+        path = str(target.get("path") or "")
+        if path == "/etc/passwd":
+            return _passwd(f, base)
+        return "pending" if _half_placed(path, runs[-1], now) and not barred(runs[-1]) else "no"
     if kind == "account_new":
         if f.get("sev") not in ("info", "low"):
             return "no"
@@ -511,4 +528,6 @@ def _place(f: dict, runs: list[dict], blocked: dict, now: float, base: dict) -> 
                     add(run, key, item)
             return "ok"
         verdicts.append(v)
+    if kind == "listen_ports" and _known_port(f):   # (lo último: un puerto que ya se conocía también cuenta en la nueva)
+        return "ok"
     return "pending" if "pending" in verdicts else "no"
