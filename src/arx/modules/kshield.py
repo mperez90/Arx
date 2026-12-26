@@ -3700,16 +3700,36 @@ TOOL_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib/systemd", "/lib
              "/usr/libexec/udisks2", "/usr/lib/udisks2", "/usr/libexec/fwupd", "/usr/lib/fwupd")
 
 
+_names: dict = {}              # directorio → (su firma, lo que tiene)
+
+
+def _names_in(d: str) -> frozenset:
+    """Los nombres que hay en un directorio, leídos otra vez solo si cambió."""
+    sig = statsig.settling_at(d)
+    if sig is None:
+        return frozenset()
+    hit = _names.get(d)
+    if hit is None or hit[0] != sig:
+        try:
+            hit = (sig, frozenset(os.listdir(d)))
+        except OSError:
+            return frozenset()
+        _names[d] = hit
+    return hit[1]
+
+
 def find_tools(names) -> list[str]:
     """Las rutas reales de esos programas en los directorios del sistema, solo si root las puso ahí y nadie más puede
     reescribirlas (procid.trusted_file): una copia en /tmp con el mismo nombre no cuenta."""
     from arx.modules import procid
     out: list[str] = []
+    dirs = [(d, _names_in(d)) for d in dict.fromkeys(os.path.realpath(d) for d in TOOL_DIRS)]     # /bin es /usr/bin: una vez
     for name in names:
-        for d in TOOL_DIRS:
-            p = os.path.join(d, name)
+        for d, there in dirs:
+            if name not in there:
+                continue
             try:
-                real = os.path.realpath(p)
+                real = os.path.realpath(os.path.join(d, name))
             except OSError:
                 continue
             if real in out or not os.path.isfile(real):
@@ -3786,7 +3806,7 @@ def _sig(path: str):
     return statsig.settling_at(path)
 
 
-def exempt_paths(learned: dict | None = None) -> dict[str, int]:
+def exempt_paths(learned: dict | None = None, comms: dict[str, str] | None = None) -> dict[str, int]:
     """{ruta: bits X_*} de lo que se exceptúa: los runtimes de contenedores, los agentes de claves, las herramientas
     de disco para leer el swap y los agentes de eBPF de serie, más lo aprendido (ruta → bits) que pase el mismo filtro.
     Verificación de 5e578fe: de serie, por su nombre, SOLO ficheros de un paquete y como los instaló (python3 copiado
@@ -3798,7 +3818,7 @@ def exempt_paths(learned: dict | None = None) -> dict[str, int]:
                        (X_KCORE, KCORE_TOOLS), (X_PKGMGR, PKG_TOOLS)):
         for p in find_tools(names):
             named[p] = named.get(p, 0) | bit
-    engine = engine_runtimes()   # revisión de L1 (#3): los runtimes que no viven en los directorios de siempre
+    engine = engine_runtimes(comms=comms)   # revisión de L1 (#3): los runtimes que no viven en los directorios de siempre
     for p in engine:
         named[p] = named.get(p, 0) | X_RUNTIME
     ok = verified_files(named) | engine_owned(engine)
@@ -3959,23 +3979,33 @@ def engine_owned(paths, proc: str = "/proc") -> frozenset:
                      and _trusted_chain(p))
 
 
-def engine_runtimes(proc: str = "/proc") -> list[str]:
+def _comms(proc: str = "/proc") -> dict[str, str]:
+    """{pid: su nombre} de todo lo que corre."""
+    out = {}
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        try:
+            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
+                out[pid] = f.read().strip()
+        except OSError:
+            continue
+    return out
+
+
+def engine_runtimes(proc: str = "/proc", comms: dict[str, str] | None = None) -> list[str]:
     """Los runc/crun/youki/runsc de este host que no están en TOOL_DIRS: los que hay junto al ejecutable de un motor de
     contenedores en marcha, los que nombra la configuración de containerd/dockerd/cri-o y los de los sitios de k3s,
     rke2, el snap de docker y microk8s. Solo ficheros de root que nadie más puede reescribir (procid.trusted_file)."""
     import glob
     from arx.modules import procid
     cand: list[str] = []
-    try:
-        pids = [p for p in os.listdir(proc) if p.isdigit()]
-    except OSError:
-        pids = []
-    for pid in pids:
+    for pid, comm in (_comms(proc) if comms is None else comms).items():
+        if comm not in ENGINE_COMMS and not comm.startswith("containerd-shim"):
+            continue
         try:
-            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
-                comm = f.read().strip()
-            if comm not in ENGINE_COMMS and not comm.startswith("containerd-shim"):
-                continue
             exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
         except OSError:
             continue
@@ -4008,21 +4038,16 @@ INNER_MAX = 8
 INNER_MAX_BYTES = 64 << 20
 
 
-def inner_runtimes(proc: str = "/proc") -> list[str]:
+def inner_runtimes(proc: str = "/proc", comms: dict[str, str] | None = None) -> list[str]:
     """Docker-in-Docker: los runc/crun que hay en la raíz de un motor de contenedores que corre DENTRO de un contenedor
     (su espacio de pids no es el inicial). Su runc se ejecutará desde un memfd sellado; su resumen entra en `hashes`. Es
     un fichero en el disco de ese contenedor (lo ve la vigilancia de drift): no abre una vía «sin fichero»."""
     from arx.modules import safepath
     out: list[str] = []
-    try:
-        pids = [p for p in os.listdir(proc) if p.isdigit()]
-    except OSError:
-        return out
-    for pid in pids:
+    for pid, comm in (_comms(proc) if comms is None else comms).items():
+        if comm not in ENGINES:
+            continue
         try:
-            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
-                if f.read().strip() not in ENGINES:
-                    continue
             with open(f"{proc}/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
                 nspid = next((ln.split()[1:] for ln in f if ln.startswith("NSpid:")), [])
         except OSError:
@@ -4072,16 +4097,16 @@ def _on_root_mount(pid: int, path: str, proc: str = "/proc") -> bool:
     return "/" in points and not any(p != "/" and (path == p or path.startswith(p.rstrip("/") + "/")) for p in points)
 
 
-def inner_runtime_verdicts(proc: str = "/proc", upper_root: str = "") -> list[dict]:
-    """Revisión de L1 (punto 5d): Docker dentro de un contenedor (DinD). Su runc interior se VERIFICA en espacio de
-    usuario: vale si es el que trae su imagen (la raíz de ese contenedor es un overlay y el fichero no está en su capa
-    escribible: nadie lo ha tocado desde que se descargó la imagen, cuyas capas van por su resumen). Verificado, su clave (inodo) entra en `exempt` con X_RUNTIME: solo ESE fichero, dentro de ese
+def inner_runtime_verdicts(proc: str = "/proc", upper_root: str = "", comms: dict[str, str] | None = None) -> list[dict]:
+    """Revisión de L1 (punto 5d): Docker dentro de un contenedor (DinD). Su runc interior se VERIFICA
+    en espacio de usuario: vale si es el que trae su imagen (la raíz de ese contenedor es un overlay y el fichero no está
+    en su capa escribible: nadie lo ha tocado desde que se descargó la imagen, cuyas capas van por su resumen). Verificado, su clave (inodo) entra en `exempt` con X_RUNTIME: solo ESE fichero, dentro de ese
     contenedor, puede ejecutar su copia sellada. Su resumen NO entra en `hashes` (una excepción por contenido valdría en
     todo el host, y el contenido lo elige quien hizo la imagen). Sin verificación, no se exime y se dice.
     [{path, pid, key, verified, why}]"""
     from arx.modules import safepath
     out: list[dict] = []
-    for full in inner_runtimes(proc):
+    for full in inner_runtimes(proc, comms):
         head, _, rel = full[len(proc) + 1:].partition("/root")
         pid = int(head)
         got = safepath.stat_as(f"{proc}/{pid}/root", rel)
@@ -4292,7 +4317,10 @@ class ShieldMaps:
     def refresh(self, learned: dict | None = None, mountinfo: str | None = None, suid_pairs=None) -> dict[str, int]:
         """Pone al día las excepciones (claves recalculadas: un fichero retocado deja de valer), los resúmenes de los
         runtimes, los dispositivos de swap y la identidad de Arx. Devuelve las rutas exceptuadas con sus bits."""
-        paths = exempt_paths(learned)
+        from arx.modules import kguard
+        mountinfo = kguard.own_mountinfo() if mountinfo is None else mountinfo      # una vez para todos los ficheros
+        comms = _comms()
+        paths = exempt_paths(learned, comms)
         keys = {}
         for p, bits in paths.items():
             k = exe_key_of(p, mountinfo)
@@ -4300,7 +4328,7 @@ class ShieldMaps:
                 keys[k] = keys.get(k, 0) | bits
         # revisión de L1 (punto 5d): el runc de un Docker dentro de un contenedor, por su inodo y solo si es el de su
         # imagen; nunca por su contenido (antes su resumen entraba en `hashes`, que vale en todo el host)
-        inner = inner_runtime_verdicts()
+        inner = inner_runtime_verdicts(comms=comms)
         for v in inner:
             if v["verified"]:
                 keys[v["key"]] = keys.get(v["key"], 0) | X_RUNTIME
@@ -4333,7 +4361,20 @@ class ShieldMaps:
         paths = getattr(self, "_runtime_paths", None)
         if not paths:
             return False
-        return tuple((p, exe_key_of(p, mountinfo)) for p in paths) != getattr(self, "_rt_sig", None)
+        from arx.modules import kguard, statsig
+        seen = []
+        for p in paths:
+            try:
+                seen.append((p, statsig.sig(os.stat(p))))
+            except OSError:
+                seen.append((p, None))
+        want = getattr(self, "_rt_sig", None)
+        if getattr(self, "_rt_same", None) == (seen, want):
+            return False                     # nada cambió desde que se vio que eran los mismos
+        mountinfo = kguard.own_mountinfo() if mountinfo is None else mountinfo
+        got = tuple((p, exe_key_of(p, mountinfo)) for p in paths) != want
+        self._rt_same = None if got else (seen, want)
+        return got
 
     def learn_runtime(self, path: str) -> bool:
         """Un runtime que se reejecutó desde su copia sellada (self_clone): por su ruta y su clave, para que el gate lo

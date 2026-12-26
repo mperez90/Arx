@@ -152,6 +152,10 @@ class Worker(threading.Thread):
                 update_state(self.name_, last_error=redact.cut(e, 200), last_try=time.time(), broken=True)
                 self.next_try = now + BACKOFF[-1]
                 return False
+            except Transient as e:     # un secreto que aún no avaló una cuenta (sinks.secret): nada avanza
+                update_state(self.name_, last_error=redact.cut(e, 200), last_try=time.time())
+                self.next_try = now + (e.retry_after or BACKOFF[-1])
+                return False
         try:
             self.sink.tick(now)
         except (Transient, Permanent) as e:

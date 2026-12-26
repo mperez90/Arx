@@ -134,7 +134,21 @@ def check_version(c: dict) -> dict:
     if (major, minor) < (3, 10):
         return _check("version", WARN, detail + tr(" · Python older than 3.10 is not supported"),
                       tr("install Python 3.10 or newer"))
+    pkg = check_package(c)
+    if pkg["status"] != OK:   # corte 1: el paquete a medio instalar, con la orden exacta
+        return _check("version", FAIL, detail + " · " + pkg["detail"], pkg["fix"])
     return _check("version", OK, detail)
+
+
+def check_package(c: dict) -> dict:
+    """Corte 1: una transacción del paquete de Arx muerta a mitad deja a dpkg con el paquete a medio instalar, y el gestor
+    de paquetes no instala nada más hasta que se vuelve a instalar: la orden exacta."""
+    from arx.modules import selfprotect
+    if selfprotect.package_half_installed():
+        return _check("package", FAIL, tr("the package of Arx is half installed after a package transaction died: the "
+                                          "package manager installs nothing else until it is installed again"),
+                      selfprotect.repair_command())
+    return _check("package", OK, tr("the package of Arx is whole"))
 
 
 def _restart_order() -> str:
@@ -1249,7 +1263,8 @@ def check_peer_identity(c: dict) -> dict:
                                                 tr("by the pidfd of the connection")),
                       tr("load it:  modprobe unix_diag  (with kernel.modules_disabled=1, at the next boot: Arx leaves it "
                          "in modules-load.d)"))
-    note = tr(" (read-only: kernel.yama.ptrace_scope=3)") if how == "read-only" else ""
+    note = tr(" (read-only: kernel.yama.ptrace_scope=3)") if how == "read-only" else \
+        tr(" (read-only: the gate's unit may not use unshare ({why}))", why=st["peer_no_table"]) if st.get("peer_no_table") else ""
     return _check("peer_identity", OK, tr("who is at the other end of each connection of the gate is checked") + note)
 
 
@@ -1292,7 +1307,14 @@ def check_gate_secrets(c: dict) -> dict:
                                                "previous gate ({why}); the gate tries again by itself", why=m.group(1)),
                       tr("if it lasts, look at  journalctl -u arx-gate"))
     if state.startswith("waiting"):
-        from arx.modules import selfprotect
+        orphaned = selfprotect.secrets_orphaned()
+        if orphaned:   # pinroot (lab): nadie vivo lo sujeta, nadie se lo va a pasar
+            return _check("gate_secrets", FAIL, tr("the gate waits for the set that guards the accounts' code secrets, "
+                                                   "and nobody alive holds it ({sets}): nobody is going to hand it "
+                                                   "over, and meanwhile no account code can be checked",
+                                                   sets=", ".join(os.path.basename(p) for p in orphaned)),
+                          tr("way out: restart the server (keeps every code), or each account makes its code again "
+                             "with its 12 recovery words:  sudo arx account recover <name>"))
         if not selfprotect.guard_running():
             return _check("gate_secrets", FAIL, tr("the gate waits for the set that guards the accounts' code secrets "
                                                    "and Arx's guard, the one that hands it over, is not running: no "
@@ -1301,6 +1323,13 @@ def check_gate_secrets(c: dict) -> dict:
                                                "accounts' code secrets ({state}): meanwhile no account code can be "
                                                "checked", state=state), tr("look at  arx protect status"))
     if state.startswith("unpinned"):
+        if "PermissionError" in state or "Errno 1]" in state:   # pinroot: otro guardaba el sitio al crearlo
+            return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel only while the "
+                                                   "gate runs ({state}): another process held the place of those sets "
+                                                   "when it made its own; the gate tries again by itself",
+                                                   state=state),
+                          tr("look at who made the sets:  ls -l /sys/fs/bpf  and the critical about them in  "
+                             "journalctl -u arx"))
         return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel only while the gate "
                                                "runs ({state})", state=state),
                       tr("mount bpffs at /sys/fs/bpf to keep them guarded when it stops"))
@@ -1336,6 +1365,29 @@ def check_kshield(c: dict) -> dict:
                       tr("what did not load leaves that limit open on this server; send this report "
                          "(arx doctor --json) and look at: sudo arx protect modules status"))
     return _check("kshield", level, count, fix)
+
+
+def check_privileged(c: dict) -> dict:
+    """0.1.2: los programas que dan poderes se comparan antes de que corran (gate en «prevent»). Avisa si alguno sigue con
+    otro contenido, o si el servidor no da para compararlos a tiempo y se repite."""
+    from arx.modules import gate
+    st = config.read_json(gate._state_path(), {}) or {}
+    content = st.get("content") or {}
+    if content.get("stuck"):
+        return _check("privileged", WARN, tr("nobody can run {paths} until its content is the checked one again",
+                                             paths=", ".join(map(str, content["stuck"][:5]))),
+                      tr("end the processes that have it loaded or reboot, and reinstall its package if it still does not "
+                         "match"))
+    if int(content.get("load_episodes") or 0) >= 2:
+        by = ", ".join(f"{gate._account_name(a)} ({n})" for a, n in content.get("load_accounts") or [])
+        return _check("privileged", WARN, tr("{n} runs of programs that give root or part of it went ahead before Arx "
+                                             "compared them, {times} times in a day, because the server was too busy: "
+                                             "{accounts}", n=content.get("load_recent"), times=content["load_episodes"],
+                                             accounts=by),
+                      tr("look at what is using the disk or the processor; Arx compares them just the same while they run"))
+    if st.get("mode") != "prevent" or not content:
+        return _check("privileged", OK, tr("programs that give root are compared on every run"))
+    return _check("privileged", OK, tr("programs that give root are compared before they run"))
 
 
 def check_kernel_switches(c: dict) -> dict:
@@ -1580,9 +1632,9 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("switches", check_kernel_switches), ("kshield", check_kshield), ("valuable", check_valuable),
-          ("own_sockets", check_own_sockets),
-          ("dns_boot", check_dns_boot), ("samba", check_samba), ("yara", check_yara))
+           ("tpm", check_tpm), ("switches", check_kernel_switches), ("kshield", check_kshield),
+           ("privileged", check_privileged), ("valuable", check_valuable), ("own_sockets", check_own_sockets),
+           ("dns_boot", check_dns_boot), ("samba", check_samba), ("yara", check_yara))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

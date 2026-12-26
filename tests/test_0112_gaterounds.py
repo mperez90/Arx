@@ -44,8 +44,8 @@ class _Rounds(unittest.TestCase):
             zones={}, tops=[], top_ids={}, dirwatch_fd=-1, rewalk_due=False, failed=[], authorship=None,
             _walk_due=lambda: False, chosen_dirs=lambda: [])
         g._not_marked = lambda path, why: g.failed.append(f"{path}: {why}")
-        for name in ("mark_data", "mark_files", "mark_canaries", "mark_zones", "_walk_dirs", "_dirwatch_read",
-                     "look_at_tops"):
+        for name in ("mark_data", "mark_files", "mark_privileged", "mark_canaries", "mark_zones", "_walk_dirs",
+                     "_dirwatch_read", "look_at_tops"):
             setattr(g, name, lambda name=name: self.work(name))
         self.r = g.rounds = gaterounds.Rounds(g)
         self.addCleanup(self.end)
@@ -81,9 +81,9 @@ class InTheirOwnThread(_Rounds):
         self.r.start("zones", "canaries", "data", "files")
         self.assertTrue(self.r.first.wait(5))
         self.assertEqual(self.did, ["mark_data", "mark_files", "mark_canaries", "mark_zones"])
-        self.r.ask("canaries")
-        self.assertTrue(until(lambda: len(self.did) == 5))
-        self.assertEqual(self.did[-1], "mark_canaries")
+        self.r.ask("canaries", "privileged")
+        self.assertTrue(until(lambda: len(self.did) == 6))
+        self.assertEqual(self.did[-2:], ["mark_privileged", "mark_canaries"])
 
     def test_the_first_is_done_when_all_of_it_is(self):
         self.hold["mark_zones"] = threading.Event()
@@ -370,7 +370,8 @@ class AStepThatDoesNotComeBack(_Rounds):
 
 
 class TheLoopTouchesNoTree(unittest.TestCase):
-    ROUNDS = {"mark_files", "mark_canaries", "mark_data", "mark_zones", "_walk_dirs", "_dirwatch_read", "mark_new_dirs"}
+    ROUNDS = {"mark_files", "mark_privileged", "mark_canaries", "mark_data", "mark_zones", "_walk_dirs", "_dirwatch_read",
+              "mark_new_dirs"}
 
     def test_the_gate_asks_for_its_rounds(self):
         """Fuera de sí mismos, solo gaterounds los llama."""

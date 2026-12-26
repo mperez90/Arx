@@ -670,29 +670,37 @@ class VF_N3_ForeignLinesInArxUnits(unittest.TestCase):
         keys.start()
         self.addCleanup(keys.stop)
         self.show = {"arx.service": {}, "arx-gate.service": {}}
-        p = mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: dict(self.show[unit]))
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: dict(self.show[unit])),
+                  mock.patch.object(selfprotect, "_identity_units", lambda: selfprotect._UNITS)):   # no las del equipo
+            p.start()
+            self.addCleanup(p.stop)
         self.k = selfprotect.Keeper({"protect": {"enabled": True}})
 
+    def own(self, launch):
+        """Las órdenes que Arx escribe en arx.service con ese programa, como las da `systemctl show`."""
+        form = "{ path=/x ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] }"
+        start = form % (launch + " guard")
+        forms = selfprotect.own_exec_forms("arx.service", {"ExecStart": start})
+        return {"ExecStart": start, **{k: form % a for k, v in forms.items() for a in v}}
+
     def test_arx_own_lines_say_nothing(self):
-        self.show["arx.service"] = {"DropInPaths": selfprotect.DROPIN,
-                                    "ExecStopPost": "{ path=/usr/bin/arx ; argv[]=/usr/bin/arx service stopped ; "
-                                                    "ignore_errors=yes ; start_time=[n/a] }"}
         with mock.patch.object(arxprog, "programs", lambda: {("/usr/bin/arx",)}):
+            self.show["arx.service"] = {"DropInPaths": selfprotect.DROPIN, **self.own("/usr/bin/arx")}
+            self.assertIn("ExecStopPost", self.show["arx.service"])          # testigo
             self.k._audit_units(now=1000.0)
         self.assertEqual(self.k.events, [])
 
     def test_arx_launched_as_a_module_is_also_arx(self):
-        """Verificación de 7db36d6: un ExecStopPost con `python3 -m arx.cli service stopped` salía como ajeno."""
-        for argv, program in (("/usr/bin/python3 -m arx.cli service stopped", ("-m", "arx.cli")),
-                              ("/usr/bin/env python3 /usr/lib/arx/arx.pyz service stopped", (arxprog.PACKAGED,))):
-            self.show["arx.service"] = {"ExecStopPost": "{ path=/usr/bin/python3 ; argv[]=%s ; ignore_errors=yes }" % argv}
+        """Verificación de 7db36d6: con Arx lanzado como `python3 -m arx.cli`, sus propias órdenes salían como ajenas."""
+        for launch, program in (("/usr/bin/python3 -m arx.cli", ("-m", "arx.cli")),
+                                ("/usr/bin/env python3 /usr/lib/arx/arx.pyz", (arxprog.PACKAGED,))):
             self.k.events.clear()
             self.k._units_at = -1e9
             with mock.patch.object(arxprog, "programs", lambda: {program}):
+                self.show["arx.service"] = self.own(launch)
+                self.assertIn("ExecStopPost", self.show["arx.service"], launch)          # testigo
                 self.k._audit_units(now=1000.0)
-            self.assertEqual(self.k.events, [], argv)
+            self.assertEqual(self.k.events, [], launch)
 
     def test_a_foreign_reload_and_drop_in_are_reported(self):
         self.show["arx.service"] = {"DropInPaths": selfprotect.DROPIN + " /etc/systemd/system/arx.service.d/rev.conf",
@@ -806,6 +814,9 @@ class V0c8_TheGateCacheExpires(unittest.TestCase):
 
     def setUp(self):
         self.addCleanup(selfprotect._unit_cache.update, {"on": False, "data": {}, "at": {}})
+        p = mock.patch.object(selfprotect, "_identity_units", lambda: selfprotect._UNITS)   # no las del equipo
+        p.start()
+        self.addCleanup(p.stop)
         selfprotect.forget_identity()
         self.addCleanup(selfprotect.forget_identity)
 

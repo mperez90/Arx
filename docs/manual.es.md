@@ -1835,6 +1835,7 @@ resumen:
 | «… pasó de la cuenta X a root sin ninguna razón del sistema» (crítico) (desde 0.1.2) | Congeló ese proceso en el instante en que el núcleo avisó del cambio (menos de un milisegundo), lo que lanzó y su scope, también sin `--enforce`; la historia de la cuenta lo cuenta como de X (no pasa a ser «de root»), así que con una señal más X queda contenida | Un exploit local: trata el servidor como comprometido (`arx explain <id>`). `sudo arx undo <id>` lo suelta |
 | «… pidió hacerse root con setuid()…» o «… tomó el grupo shadow/disk/docker…» (crítico) (desde 0.1.2) | El núcleo lo negó (a un servicio o a una sesión que no administra) y Arx paró el proceso. Un programa cuya capacidad de fichero se aprendió en la base (el `selinux_child` de SSSD) pasa y solo se apunta | Un programa con una capacidad que no debería tener (`getcap -r /`): quítasela con `setcap -r` |
 | «… lanzó sudo con --chroot (-R) sin administrar» (crítico) (desde 0.1.2) | Congeló ese sudo y lo que lanzó | El exploit de CVE-2025-32463: actualiza sudo a 1.9.17p1 o posterior |
+| «… no es el programa que se comprobó: el contenido que ejecuta el núcleo cambió…» (crítico), y «la cuenta … ejecutó …, y su contenido no es el comprobado» (crítico) (desde 0.1.2) | Para el proceso de la cuenta que lo ejecutó y lo congela con lo que lanzó (root y quien administra reciben el aviso y no se les para), y saca el fichero de la memoria: el aviso dice si el núcleo ya lee otra vez el del disco. En modo `prevent`, mientras no case, el gate se lo niega a todas las cuentas, root incluida | Actualiza el núcleo y reinicia, y compara el programa con su paquete (`dpkg -V`, `rpm -V`; reinstálalo si no casa). Si el aviso dice qué procesos lo mantienen en memoria, termínalos y vuelve a correr. `sudo arx undo <id>` suelta el proceso. Quien lo ejecutó puede no ser quien lo cambió |
 | «… dio root a una cuenta y es un programa set-uid que no instaló ningún paquete …» (alto) (desde 0.1.2) | Avisó, sin parar nada: un set-uid de root fuera de las carpetas del sistema (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) que solo root puede cambiar pasa y se comprueba contra su paquete | Si es tuyo: `sudo arx accept <id>`. Si no lo instalaste, alguien con root plantó una puerta trasera |
 | «… abrió la memoria de sshd/sudo/ssh-agent…» o «… se enganchó a …» (crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; alto desde un servicio de paquete o una sesión que no administra; informativo desde la sesión de un administrador; medio desde una cuenta aún sin comprobar) (desde 0.1.2) | Crítico: suspendió al lector (o lo terminó, si dejó parada a su víctima: sshd sigue atendiendo). Alto (un EDR, KernelCare, CRIU): solo aviso. El núcleo solo lo niega con `kernel.strict: true` | Alguien robando contraseñas o llaves de la memoria: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
 | «… se conectó al agente de SSH de …» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; informativo desde la sesión de un administrador) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde /tmp o /dev/shm. Con `kernel.strict: true` el núcleo lo niega a una sesión que no administra | Alguien usó un agente reenviado para llegar a tus otros servidores: revisa dónde se confía en esas llaves |
@@ -1847,6 +1848,8 @@ resumen:
 | «… puso a mano las fechas de … (touch -r/-d)» (medio), o «sus fechas son falsas» añadido a otra alerta (un nivel más, como mucho alto) cuando se vio touch sobre ese mismo fichero (desde 0.1.2) | Avisó. Un fichero nuevo que solo está modificado antes de crearse (copiado con `tar`, `rsync -a`, `cp -p`) lleva una línea de texto, nada más | Un fichero plantado escondiéndose entre sus vecinos: mira qué más hizo esa cuenta |
 | «hay algo montado sobre /proc/N» (crítico) o «/proc esconde ahora los procesos de las demás cuentas» (alto) (desde 0.1.2) | Avisó | Guarda la evidencia y desmóntalo (`umount`): alguien con root está escondiendo un proceso |
 | «un programa BPF … desde una sesión de X, que no administra» (crítico si se negó) (desde 0.1.2) | El núcleo lo negó; lo que llama el programa se mira al momento | Un rootkit eBPF instalándose: trata el servidor como comprometido |
+| «… ejecuciones de programas que dan root o parte de sus poderes siguieron antes de que Arx pudiera compararlos…» (medio) (desde 0.1.2) | Los comparó igual mientras corrían; el aviso dice cuántas y de qué cuentas | Mira qué está usando el disco o el procesador. Si se repite, lo dice `arx doctor` |
+| «Arx negó … ejecuciones de programas que dan root o parte de sus poderes: la cuenta pidió más…» (medio) (desde 0.1.2) | Negó esas ejecuciones; los procesos de la cuenta siguen corriendo | Mira qué ejecuta esa cuenta: nada normal lanza `sudo` o `su` tan deprisa |
 | «… ya no es lo que instaló su paquete» (crítico) (desde 0.1.2) | Avisó (comprueba cada hora ~50 programas y bibliotecas críticos contra su paquete) | Reinstala ese paquete desde tu distribución y trata el servidor como comprometido |
 | «el núcleo impidió a … cargar un núcleo para kexec desde … sin una ventana abierta» (crítico), o «… cargar un núcleo de volcado (kdump) …» (alto) (desde 0.1.2) | El núcleo lo negó. Con kdump, el aviso dice si sigue habiendo uno de volcado cargado | Si no fuiste tú: alguien con root intentó cambiar el núcleo, trata el servidor como comprometido. Si fuiste tú, o una actualización que reinició kdump: `sudo arx protect modules unlock --minutes 10` desde esa misma sesión y repítelo; si el aviso dice que cambió la configuración o el initramfs de kdump y es tuyo, añade `--kdump` |
 | «… descargó el núcleo de volcado (kdump) desde …» o «se descargó el núcleo de volcado (kdump)» (alto; info con una ventana abierta) (desde 0.1.2) | Avisó, con quién lo descargó | Si no fuiste tú: alguien con root quitó lo que guarda el volcado de un fallo. Si fuiste tú, vuelve a cargarlo con la ventana abierta |
@@ -2608,6 +2611,28 @@ el núcleo nunca avisó (credenciales escritas en memoria) se encuentra cada min
 carpetas del sistema (Oracle, SAP, PBS en /opt) que solo root puede cambiar también es una razón, y se comprueba
 después contra su paquete: si no lo instaló ninguno, llega un aviso alto y no se para nada.
 
+Un programa set-uid es la razón del root que recibe **mientras el núcleo lo carga**, y de nada más. Arx lo lee en el
+orden de los avisos del propio núcleo: el cambio de credenciales y, justo detrás, el final de la carga. Un programa
+cargado sin sus poderes (`no_new_privs`, un proceso trazado, un montaje `nosuid`) no es razón de un root que llega
+después, y tampoco lo es uno que hace otra cosa antes de que su carga termine.
+
+**Un programa que da poderes es una razón solo mientras sea el que se comprobó.** Cada vez que alguien ejecuta un
+programa set-uid o set-gid, o uno con capacidades de fichero, aprendido o no, Arx lee su contenido como lo lee el
+núcleo y lo compara con el que comprobó de ese fichero: el que instaló su paquete (el manifiesto sellado o la cabecera
+firmada de rpm) o el que hay en el disco. La fecha y el tamaño nunca valen como prueba. Se compara al ejecutar el
+programa y otra vez cuando su proceso pasa a ser root del todo. Si es otro, el aviso es crítico, se para el proceso de
+la cuenta que no administra y Arx saca el fichero de la memoria del núcleo: la ejecución siguiente vuelve a leer el del
+disco.
+
+Con el gate en modo `prevent`, lo que el núcleo tiene en memoria al ejecutar el programa se compara antes, para todas
+las cuentas, root incluida. Si es otro contenido, Arx lo saca de la memoria y lo lee otra vez: si casa, corre; si no,
+nadie ejecuta ese programa hasta que case (termina los procesos que lo tienen cargado o reinicia, y reinstala su paquete
+si sigue sin casar). Lo hace un hilo aparte: nada más del servidor espera por ello. Una actualización no es un aviso: la
+versión nueva se comprueba contra su paquete antes de contar. Cada cuenta tiene un cupo de lo que se vuelve a leer por
+ella (32 MiB por segundo, 128 MiB de golpe), muy por encima de cualquier uso normal; pasado, sus ejecuciones esperan su
+turno, un segundo como mucho, y después se niegan. Si el servidor está demasiado ocupado para comparar en ese segundo,
+el programa corre, se compara mientras corre y `arx doctor` dice cuántas y de qué cuentas cuando se repite.
+
 **Qué niega el núcleo y qué solo apunta.** Con el LSM bpf (sección 10.5) y `kernel.guard: enforce` (lo de fábrica):
 
 | | Sesión de quien no administra | Servicio (sin sesión de inicio) | Sesión de un administrador |
@@ -3253,7 +3278,8 @@ modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
 negó algo a Arx), el host (reloj, disco, nftables, cgroup v2, y cada programa que Arx usa y que solo está fuera de las carpetas del
 sistema, como un docker de snap o un zfs compilado a mano, con lo que Arx deja de hacer por eso; un fichero del que saldría el
 proxy o el idioma del sistema y que no es solo de root; y si en /usr/local solo puede escribir root) y que la llave del repositorio de Arx en este servidor
-sea la de esta versión (`repo_keys`). Cada problema viene con el comando que lo
+sea la de esta versión (`repo_keys`), y si los programas que dan root se comparan a tiempo o alguno sigue con otro contenido
+(`privileged`). Cada problema viene con el comando que lo
 arregla. Código de salida: 0 todo
 bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor.
 

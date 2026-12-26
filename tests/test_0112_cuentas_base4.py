@@ -23,7 +23,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx import accounts, config  # noqa: E402
+from arx import accounts, config, obstime  # noqa: E402
 from arx.modules import remote, selfprotect, telegram  # noqa: E402
 from _cuentas_fake import KEY, TestKey, _Gate  # noqa: E402
 
@@ -342,7 +342,7 @@ class TheObservations(_Gate):
 
         def ask(prompt):
             for g in self.k.grants.values():
-                g["exp"] = 0                                 # la persona tardó más de lo que dura el pase
+                g.update(exp=0, plazo=obstime.stamp(-1, persist=False))   # la persona tardó más de lo que dura el pase
             return "s"
         out = io.StringIO()
         with mock.patch.object(accounts, "authorize_creds", lambda *a, **k: creds), mock.patch("sys.stdout", out):

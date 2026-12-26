@@ -501,12 +501,17 @@ class TheGate(_Dirs):
                 ("su número es ya de otro contenedor", self.top, other, (1, 1)),
                 ("o de un proceso del servidor", self.top, "0::/system.slice/cron.service\n", (1, 1)),
                 ("o ya no hay proceso", self.top, None, (1, 1)), ("ni su raíz", None, mine, (1, 1)),
-                ("está entrando: aún con la raíz del servidor", self.top, mine, (dev, self.ino())),
-                ("o en otra carpeta de su disco", self.top, mine, (dev, 1))):
+                ("está entrando: aún con la raíz del servidor", self.top, mine, (dev, self.ino()))):
             with self.subTest(name):
                 self.assertFalse(self.g._mark_fs(self.container(root, cgroup, server=server), key))
                 self.assertEqual((self.g.libc.marks, self.g.zones, self.g.marked, self.g.failed), ([], {}, set(), []))
         self.assertEqual(len(os.listdir(FDS)), before)
+
+    def test_a_container_whose_root_is_on_the_server_is_said(self):
+        z = self.container(self.top, f"0::/system.slice/docker-{BOX}.scope\n", server=(os.stat(self.top).st_dev, 1))
+        self.assertFalse(self.g._mark_fs(z, ("fs", "c")))
+        self.assertEqual((self.g.libc.marks, self.g.zones, self.g.marked), ([], {}, set()))
+        self.assertEqual(self.g.failed, [f"docker:{BOX[:12]}: su raíz es una carpeta del disco del servidor"])
 
     def test_a_container_without_layers_is_said(self):
         mine, dev = f"0::/system.slice/docker-{BOX}.scope\n", os.stat(self.top).st_dev

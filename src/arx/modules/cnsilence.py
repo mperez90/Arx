@@ -3,9 +3,9 @@
 Arx sabe de cada proceso por el conector del núcleo, con dos lectores: el de los exec (`execwatch`) y el de las credenciales
 (`privwatch`). Un lector al que no le llega nada no sabe si es que no nace nadie o que no se lo cuentan. Aquí se comprueba:
 
-  · con BEAT_S sin avisos se mira el último pid que dio el núcleo (/proc/loadavg). Si es el de antes, no nació nadie;
-  · si es otro, el lector crea un hilo suyo: el núcleo avisa de él antes de que `start` vuelva. Si el aviso llega, oye (lo de
-    antes fue un fork que no llegó a completarse, que gasta un pid);
+  · con BEAT_S sin avisos se mira cuántos procesos e hilos han nacido (`procid.births`). Si son los de antes, no nació nadie;
+  · si son más, el lector crea un hilo suyo: el núcleo avisa de él antes de que `start` vuelva. Si el aviso llega, oye (al núcleo
+    le faltó sitio para el de antes);
   · si no llega, se piden los avisos otra vez, cada vez con más insistencia y con una conexión nueva, hasta que vuelven;
     mientras tanto se repasa en /proc lo que nació desde el último, y se dice una vez por episodio.
 
@@ -20,6 +20,7 @@ import threading
 import time
 
 from arx.i18n import tr
+from arx.modules import procid
 
 BEAT_S = 5.0
 TRIES_S = (0.2, 0.3, 0.5)     # las veces que un lector se prueba, y lo que espera cada una (sin memoria libre, un aviso se pierde)
@@ -32,7 +33,7 @@ NAMES = 5
 INIT_PID_NS = 0xEFFFFFFC      # el espacio de pids del sistema: solo a ese le cuenta el núcleo los nacimientos
 
 _lock = threading.Lock()
-_tries = [0]                  # los hilos que crearon los lectores para probarse: gastan pid, y no son de nadie más
+_tries = [0]                  # los hilos que crearon los lectores para probarse: también cuentan, y no son de nadie más
 _ep: dict = {}
 _un: dict = {}
 
@@ -49,27 +50,10 @@ def clock() -> float:
     return time.monotonic() if boot is None else time.clock_gettime(boot)
 
 
-def last_pid() -> int | None:
-    """El último pid que dio el núcleo (también a un hilo), o None si no se sabe."""
-    try:
-        with open("/proc/loadavg", encoding="ascii", newline="\n") as f:
-            return int(f.read().split()[4])
-    except (OSError, ValueError, IndexError):
-        return None
-
-
-def given() -> int | None:
-    """Los pids que el núcleo ha dado, sin contar los de las pruebas de los lectores: si no cambia, no nació nadie."""
-    pid = last_pid()
-    return None if pid is None else pid - _tries[0]
-
-
-def _pid_max() -> int:
-    try:
-        with open("/proc/sys/kernel/pid_max", encoding="ascii", newline="\n") as f:
-            return max(1, int(f.read()))
-    except (OSError, ValueError):
-        return 1 << 22
+def births() -> int | None:
+    """Los que han nacido, sin contar las pruebas de los lectores: si no cambia, no nació nadie. None si no se sabe."""
+    n = procid.births()
+    return None if n is None else n - _tries[0]
 
 
 def _told_here() -> bool:
@@ -97,8 +81,8 @@ class Ear:
 
     def __init__(self, name: str, ask, subscribe, review):
         self.name, self.ask, self.subscribe, self.review = name, ask, subscribe, review
-        self.at = self.checked = self.noted = clock()   # el último aviso, la última comprobación y cuándo se leyó `pid`
-        self.pid = given()                   # hasta dónde se sabe que oía
+        self.at = self.checked = self.noted = clock()   # el último aviso, la última comprobación y cuándo se leyó `n`
+        self.n = births()                    # hasta dónde se sabe que oía
         self.ever = False                    # ¿le llegó algún aviso?
         self.deaf = False
         self.asks = 1
@@ -110,7 +94,7 @@ class Ear:
         if self.deaf:
             self._back()
         if self.at - self.noted >= BEAT_S:
-            self.pid, self.noted = given(), self.at
+            self.n, self.noted = births(), self.at
 
     def quiet(self, sock):
         """No llegó nada en un rato. Devuelve la conexión por la que seguir: la misma, o una nueva."""
@@ -118,16 +102,16 @@ class Ear:
         if now - max(self.at, self.checked) < BEAT_S * 0.9:
             return sock
         self.checked = now
-        pid = given()
+        n = births()
         if not self.deaf:
-            if pid is None or pid == self.pid:
+            if n is None or n == self.n:
                 return sock
-            if self._answers(sock) or not (self.ever or _told_here()):
-                self.pid = pid
+            if not (self.ever or _told_here()) or self._answers(sock):
+                self.n = n
                 return sock
             self._lost()
-        elif pid != self.pid:
-            self.pid = pid
+        elif n != self.n:
+            self.n = n
             self._check()
         try:
             self.ask(sock, self.asks)
@@ -149,12 +133,14 @@ class Ear:
     def _answers(self, sock) -> bool:
         """¿Le llega el nacimiento de un hilo suyo? Sin sitio para crearlo no se puede saber, y se da por bueno."""
         for wait in TRIES_S:
+            with _lock:
+                _tries[0] += 1       # antes de crearlo: el otro lector no lo toma por uno de verdad
             try:
                 threading.Thread(target=int, name="arx-cn-probe", daemon=True).start()
             except RuntimeError:
+                with _lock:
+                    _tries[0] -= 1
                 return True
-            with _lock:
-                _tries[0] += 1
             if _waiting(sock, wait):
                 return True
         return False
@@ -164,7 +150,7 @@ class Ear:
             self.deaf = True
             if not _ep or (_ep["until"] is not None and clock() - _ep["until"] > EPISODE_S):
                 _ep.clear()
-                _ep.update(since=self.at, wall=time.time() - (clock() - self.at), pid=self.pid, born=0, checked=0, times=0,
+                _ep.update(since=self.at, wall=time.time() - (clock() - self.at), n=self.n, born=0, checked=0, times=0,
                            readers=[], deaf=set())
             _ep["times"] += 1
             _ep["until"] = None
@@ -183,11 +169,11 @@ class Ear:
 
     def _check(self) -> None:
         """Lo que nació desde el último aviso, repasado: al darse cuenta, mientras dure y al volver a oír."""
-        n, pid = self.review(_ep["since"]), given()
+        alive, n = self.review(_ep["since"]), births()
         with _lock:
-            _ep["checked"] = max(_ep["checked"], int(n or 0))
-            if pid is not None and _ep["pid"] is not None:
-                _ep["born"] = max(_ep["born"], (pid - _ep["pid"]) % _pid_max())
+            _ep["checked"] = max(_ep["checked"], int(alive or 0))
+            if n is not None and _ep["n"] is not None:
+                _ep["born"] = max(_ep["born"], n - _ep["n"])
             _ep["new"] = True
 
 
@@ -195,7 +181,7 @@ class Unseen:
     """Lo que vive y nació sin aviso, con el lector oyendo."""
 
     def __init__(self):
-        self.at, self.every, self.pid = time.monotonic(), LOOK_S, None
+        self.at, self.every, self.n = time.monotonic(), LOOK_S, None
         self.found: dict[int, int] = {}
         self.told: dict[int, int] = {}
 
@@ -214,10 +200,10 @@ class Unseen:
             return out
         if now - self.at < self.every:
             return []
-        self.at, pid = now, given()
-        if pid is not None and pid == self.pid:   # no nació nadie desde la vez anterior
+        self.at, n = now, births()
+        if n is not None and n == self.n:         # no nació nadie desde la vez anterior
             return []
-        self.pid = pid
+        self.n = n
         missed = born.missed()
         self.told = {p: s for p, s in self.told.items() if missed.get(p) == s}
         self.found = {p: s for p, s in missed.items() if p not in self.told}
@@ -258,7 +244,7 @@ def findings() -> list[dict]:
         else:
             detail = tr("the kernel did not tell Arx about new processes for {s} s, from {at} UTC; it does again",
                         s=round(ep["until"] - ep["since"]), at=at)
-        detail += " · " + tr("{n} pid(s) given meanwhile (threads count); the {m} process(es) still running were checked",
+        detail += " · " + tr("{n} process(es) and thread(s) started meanwhile; the {m} process(es) still running were checked",
                              n=ep["born"], m=ep["checked"])
         out.append({"sev": "high", "kind": "sensor_loss", "fp_key": f"sensor_loss|proc-connector|{int(ep['wall'])}",
                     "detail": detail,

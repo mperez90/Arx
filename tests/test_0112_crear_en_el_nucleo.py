@@ -35,6 +35,7 @@ OF_THE_GATE = {
 NOT_BUILDING = {"selfprotect.Keeper._mine"}          # se le pregunta a la clase, sin construirla
 WHERE_THE_GATE_STARTS = {"modules/gate.py", "modules/gaterelay.py"}
 BY_THE_CALLER = {("modules/ownmark.py", "start"), ("modules/ownmark.py", "Grants"), ("modules/smbprobe.py", "_attach"),
+                 ("modules/bpflsm.py", "set_shape_why"),         # pinroot: selfprotect._set_shape_why, dentro
                  ("modules/smbprobe.py", "_hook_ptrace"), ("modules/smbprobe.py", "_hook_task_free"),
                  ("modules/bpflsm.py", "Cg2Watch"), ("modules/bpfring.py", "Ring"), ("modules/bpfring.py", "urgent")}
 THROUGH = {("modules/ownmark.py", "start"), ("modules/bpfring.py", "urgent")}     # no crean ellas: lo que llaman

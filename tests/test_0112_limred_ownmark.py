@@ -81,6 +81,11 @@ class OwnSocketsAreMarked(unittest.TestCase):
         self.addCleanup(srv.close)
         with open("/proc/self/cgroup", encoding="utf-8", newline="\n") as f:
             was = next(ln for ln in f if ln.startswith("0::")).rstrip("\n")[3:]
+        hybrid = "/sys/fs/cgroup/unified"
+        if os.path.isdir(hybrid):                 # cgroup2, en un árbol híbrido
+            there = mock.patch.object(ownmark, "CGROUP_FS", hybrid)
+            there.start()
+            self.addCleanup(there.stop)
         cg = tempfile.mkdtemp(prefix="arx-marca-", dir=ownmark.CGROUP_FS)
         self.addCleanup(os.rmdir, cg)
 

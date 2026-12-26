@@ -14,7 +14,7 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import born, cnsilence, doctor, execwatch, privwatch, procring  # noqa: E402
+from arx.modules import born, cnsilence, doctor, execwatch, privwatch, procid, procring  # noqa: E402
 from arx.modules.response import tier1  # noqa: E402
 
 
@@ -25,21 +25,22 @@ def fork_msg(child, parent=1, thread_of=None, ns=0):
 
 
 class Kernel:
-    """El conector: un contador de pids, uno de quién escucha, y a cada conexión suscrita su copia de cada aviso."""
+    """El conector: un contador de nacimientos, uno de quién escucha, y a cada conexión suscrita su copia de cada aviso."""
 
     def __init__(self):
-        self.pid, self.listeners, self.socks, self.now, self.threads = 100, 0, [], 1000.0, 0
+        self.n, self.listeners, self.socks, self.now, self.threads = 100, 0, [], 1000.0, 0
         self.room = True
 
     def fork(self, n=1, thread_of=None):
         for _ in range(n):
-            self.pid += 1
+            self.n += 1
             if self.listeners > 0:
                 for s in self.socks:
-                    s.queue.append(fork_msg(self.pid, thread_of=thread_of))
+                    s.queue.append(fork_msg(self.n, thread_of=thread_of))
 
-    def failed_fork(self):
-        self.pid += 1
+    def untold(self):
+        """Uno de cuyo aviso no hubo sitio."""
+        self.n += 1
 
     def thread(self, **kw):
         kernel = self
@@ -80,8 +81,9 @@ class Base(unittest.TestCase):
         self.k = Kernel()
         cnsilence.reset()
         self.addCleanup(cnsilence.reset)
-        for name, value in (("clock", lambda: self.k.now), ("last_pid", lambda: self.k.pid), ("_told_here", lambda: True),
-                            ("_waiting", lambda sock, seconds=0.0: bool(sock.queue)), ("_pid_max", lambda: 32768),
+        for name, value in (("clock", lambda: self.k.now), ("_told_here", lambda: True),
+                            ("_waiting", lambda sock, seconds=0.0: bool(sock.queue)),
+                            ("procid", types.SimpleNamespace(births=lambda: self.k.n)),
                             ("time", types.SimpleNamespace(time=lambda: 1.8e9 + self.k.now, monotonic=lambda: self.k.now,
                                                             strftime=time.strftime, gmtime=time.gmtime)),
                             ("threading", types.SimpleNamespace(Thread=self.k.thread))):
@@ -113,10 +115,17 @@ class Hears(Base):
             self.beat(e)
         self.assertEqual((self.k.threads, cnsilence.findings()), (0, []))
 
-    def test_pids_given_without_a_process_are_one_try_and_no_finding(self):
+    def test_without_the_count_it_does_not_try(self):
+        e = self.ear()
+        with mock.patch.object(cnsilence.procid, "births", lambda: None):
+            for _ in range(3):
+                self.beat(e)
+        self.assertEqual((self.k.threads, e.deaf, cnsilence.findings()), (0, False, []))
+
+    def test_one_whose_notice_did_not_fit_is_one_try_and_no_finding(self):
         e = self.ear()
         for _ in range(3):
-            self.k.failed_fork()
+            self.k.untold()
         self.beat(e)
         self.assertEqual(self.k.threads, 1)
         for _ in range(6):
@@ -127,7 +136,7 @@ class Hears(Base):
         e = self.ear()
         self.k.fork(3)
         self.beat(e, s=8 * 3600)
-        self.k.failed_fork()
+        self.k.untold()
         self.beat(e, s=8 * 3600)
         self.beat(e)
         self.assertEqual((cnsilence.findings(), self.reviews), ([], []))
@@ -135,7 +144,7 @@ class Hears(Base):
     def test_without_room_for_a_thread_nothing_is_said(self):
         e = self.ear()
         self.k.room = False
-        self.k.failed_fork()
+        self.k.untold()
         for _ in range(4):
             self.beat(e)
         self.assertEqual((cnsilence.findings(), e.deaf), ([], False))
@@ -147,17 +156,17 @@ class Hears(Base):
             for _ in range(3):
                 self.k.fork()
                 self.beat(e)
-        self.assertEqual((cnsilence.findings(), e.deaf), ([], False))
+        self.assertEqual((cnsilence.findings(), e.deaf, self.k.threads), ([], False, 0))      # ni se prueba: allí nunca llegaría
 
     def test_one_notice_lost_for_lack_of_memory_is_not_silence(self):
         e = self.ear()
-        self.k.failed_fork()
+        self.k.untold()
         real, tries = self.k.fork, []
 
         def fork(n=1, thread_of=None):
             tries.append(1)
             if len(tries) == 1:
-                self.k.pid += 1
+                self.k.n += 1
             else:
                 real(n, thread_of)
         self.k.fork = fork
@@ -166,14 +175,27 @@ class Hears(Base):
 
     def test_the_tries_of_the_readers_do_not_make_them_try_again(self):
         a, b = self.ear("exec"), self.ear("credentials")
-        self.k.failed_fork()
+        self.k.untold()
         for _ in range(6):
             self.beat(a, b)
         self.assertEqual((self.k.threads, a.deaf, b.deaf), (1, False, False))
 
+    @mock.patch.object(cnsilence, "_tries", [0])
+    def test_a_try_of_one_is_not_a_birth_for_the_other(self):
+        e, seen, fork = self.ear(), [], self.k.fork
+        self.k.untold()
+        self.k.fork = lambda **kw: (fork(**kw), seen.append(cnsilence.births()))       # el otro lector mira en medio
+        self.beat(e)
+        self.beat(e)
+        self.assertEqual((seen, cnsilence.births(), cnsilence._tries), ([101], 101, [1]))
+        self.k.room = False
+        self.k.untold()
+        self.beat(e)
+        self.assertEqual((cnsilence.births(), cnsilence._tries), (102, [1]))           # sin sitio para el hilo no se cuenta
+
     def test_a_short_wait_is_not_a_beat(self):
         e = self.ear()
-        self.k.failed_fork()
+        self.k.untold()
         for _ in range(4):
             self.beat(e, s=1.0)
         self.assertEqual(self.k.threads, 0)
@@ -279,13 +301,14 @@ class Silence(Base):
         self.assertEqual(keys[0], keys[1])
         self.assertNotEqual(keys[1], keys[2])
 
-    def test_the_count_goes_past_the_end_of_the_pids(self):
-        self.k.pid = 32760
+    def test_it_says_how_many_were_born(self):
         e = self.ear()
         self.k.listeners = -10**9
-        self.k.pid = 5
+        self.k.fork(13)
         self.beat(e)
-        self.assertEqual(cnsilence.findings()[0]["target"]["born"], 13)
+        (f,) = cnsilence.findings()
+        self.assertEqual(f["target"]["born"], 13)              # sin los hilos con que se probó el lector
+        self.assertIn("13 procesos e hilos nacieron entretanto", f["detail"])
 
     def test_never_heard_where_it_should_is_said(self):
         self.k.listeners = -10**9
@@ -327,7 +350,7 @@ class Unseen(Base):
         fields = [state, "1"] + ["0"] * 17 + [str(int(at * born.CLK_TCK))] + ["0"] * 5
         with open(os.path.join(self.proc, str(pid), "stat"), "w", encoding="ascii", newline="\n") as f:
             f.write(f"{pid} (a b) c) " + " ".join(fields))
-        self.k.pid = pid
+        self.k.n += 1
 
     def look(self, after=20.0):
         self.mono += after
@@ -391,7 +414,7 @@ class Unseen(Base):
             return {}
         with mock.patch.object(born, "missed", side_effect=slow) as missed:
             for n in range(20):
-                self.k.pid += 1
+                self.k.n += 1
                 self.look()
         self.assertLessEqual(missed.call_count, 3)
 
@@ -499,8 +522,22 @@ class Readers(unittest.TestCase):
                 mock.patch.object(privwatch, "lost") as lost:
             privwatch._read_loop(sock, None, stop=lambda: next(turns))
         self.assertEqual([c.args[0] for c in feed.call_args_list], [b"uno", b"dos"])
-        self.assertEqual((ear.heard.call_count, ear.quiet.call_count, lost.call_count), (3, 1, 1))
-        sock.settimeout.assert_called_with(cnsilence.BEAT_S)
+        self.assertEqual((ear.heard.call_count, ear.quiet.call_count), (3, 1))
+        self.assertEqual(lost.call_args_list, [mock.call(None), mock.call(None, again=True)])    # y otra con la cola vacía
+        self.assertEqual(sock.settimeout.call_args_list, [mock.call(cnsilence.BEAT_S), mock.call(0.0)])
+        new.settimeout.assert_called_once_with(cnsilence.BEAT_S)
+
+    def test_a_new_connection_waits_like_the_one_before(self):
+        sock, new = mock.Mock(), mock.Mock()
+        sock.recv.side_effect = [b"uno", TimeoutError()]
+        new.recv.side_effect = [b"dos"]
+        turns = iter([False] * 3 + [True])
+        with mock.patch.object(cnsilence, "Ear", return_value=mock.Mock(quiet=lambda s: new)), \
+                mock.patch.object(privwatch, "feed") as feed:
+            privwatch._read_loop(sock, None, stop=lambda: next(turns))
+        self.assertEqual([c.args[0] for c in feed.call_args_list], [b"uno", b"dos"])
+        for s in (sock, new):
+            s.settimeout.assert_called_once_with(cnsilence.BEAT_S)
 
     def test_the_credentials_reader_replaces_a_connection_that_fails(self):
         sock, new = mock.Mock(), mock.Mock()
@@ -549,11 +586,20 @@ class Here(unittest.TestCase):
                     mock.patch("builtins.open", mock.mock_open(read_data=text)):
                 self.assertEqual(cnsilence._told_here(), want)
 
-    def test_the_last_pid(self):
-        with mock.patch("builtins.open", mock.mock_open(read_data="0.00 0.01 0.05 2/345 6789\n")):
-            self.assertEqual(cnsilence.last_pid(), 6789)
-        with mock.patch("builtins.open", side_effect=OSError):
-            self.assertIsNone(cnsilence.last_pid())
+    def test_who_has_been_born(self):
+        d = tempfile.mkdtemp(prefix="arx-cns-")
+        self.addCleanup(shutil.rmtree, d, True)
+
+        def there(name, text):
+            with open(f"{d}/{name}", "w", encoding="ascii", newline="\n") as f:
+                f.write(text)
+        there("loadavg", "0.00 0.01 0.05 2/345 6789\n")
+        with mock.patch.object(procid, "PROC", d), mock.patch.object(cnsilence, "_tries", [3]):
+            self.assertIsNone(cnsilence.births())
+            for text, want in (("cpu  1 2\nintr 9 0\nctxt 5\nprocesses 70\nprocs_running 2\n", 70), ("processes 71\n", 71),      # con el mismo último pid
+                               ("cpu  1 2\n", None), ("processes x\n", None), ("processes \n", None)):
+                there("stat", text)
+                self.assertEqual((procid.births(), cnsilence.births()), (want, want and want - 3))
 
     def test_a_real_thread_start_is_seen_by_poll(self):
         import socket

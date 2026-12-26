@@ -15,6 +15,7 @@ os.environ["ARX_LANG"] = "es"
 import collections  # noqa: E402
 import contextlib  # noqa: E402
 import ctypes  # noqa: E402
+import importlib  # noqa: E402
 import inspect  # noqa: E402
 import pathlib  # noqa: E402
 import platform  # noqa: E402
@@ -36,6 +37,7 @@ from arx.modules import (bindtrace, bpflsm, kbrake, kguard, kshield, modguard, o
                          smbprobe, sysctlguard, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
+CGROUP2 = next((p for p in ("/sys/fs/cgroup/unified", "/sys/fs/cgroup") if os.path.isdir(p)), None)     # híbrido o solo él
 LOG_SHOWN = 6000                     # del registro del verificador, lo último: ahí está el motivo
 COST_MAX = 500_000                   # de las instrucciones que el verificador recorre como mucho (un millón), la mitad
 
@@ -45,6 +47,7 @@ COVERED = {
     ("modules/bpflsm.py", "SelfGuard"): "test_self_guard",
     ("modules/bpflsm.py", "SecretGuard"): "test_secret_guard",
     ("modules/bpflsm.py", "Cg2Watch"): "test_cg2_watch",
+    ("modules/bpflsm.py", "set_shape_why"): "test_secret_guard",   # los mismos SEC_PROGRAMS, para comparar sus tags
     ("modules/kshield.py", "Lineage"): "test_lineage_and_cover",
     ("modules/execscript.py", "Scripts"): "test_lineage_and_cover",
     ("modules/kguard.py", "KernelCover"): "test_lineage_and_cover",
@@ -333,6 +336,7 @@ class TheCi(unittest.TestCase):
         for c in cases[:-1]:
             names, body = c.split(")\n", 1)
             known.update({n.strip(): body for n in names.split("|") if n.strip() != "*"})
+        self.assertIn("ubuntu-22.04-hybrid", known)
         self.assertEqual(sorted(self.images()), sorted(known))
         self.assertLessEqual({"debian-13", "debian-sid", "ubuntu-26.04", "fedora"}, set(known))
         for name, body in known.items():
@@ -350,8 +354,9 @@ class TheCi(unittest.TestCase):
         self.assertLess(witness, self.vm.index("scripts/run_tests.py $args"))
 
     def test_the_flow(self):
+        step = self.kernels.replace(" \\\n", " ")      # la orden, en una sola línea
         for what in ("nucleo_carga", "copia_sellada"):
-            self.assertRegex(self.kernels, rf"ci-root-vm\.sh \"\$IMAGE\" \"\$RUNNER_TEMP/kernel-vm\" -v .*-k 'test_0112_{what}_root\.\*'")
+            self.assertRegex(step, rf"ci-root-vm\.sh \"\$IMAGE\" \"\$RUNNER_TEMP/kernel-vm\" -v .*-k 'test_0112_{what}_root\.\*'")
             self.assertIn(f"tests/test_0112_{what}_root.py", self.kernels)
         self.assertIn("fail-fast: false", self.kernels)
         self.assertRegex(self.kernels, r"(?m)^  schedule:\n    - cron: ")
@@ -359,6 +364,16 @@ class TheCi(unittest.TestCase):
         self.assertLessEqual({f"src/arx/{rel}" for rel, _what in COVERED}, set(paths))      # lo que toca un cargador
         for rel in paths:
             self.assertTrue(os.path.isfile(os.path.join(HERE, "..", rel)), rel)
+        chosen = re.findall(r" -k '([^']+)'", self.kernels)
+        self.assertIn("test_0112_nucleo_uso_root.*", chosen)
+        self.assertLessEqual({f"src/arx/modules/{m}.py" for m in ("peerid", "privcontent", "privgate", "privwatch")}, set(paths))
+        for one in chosen:                   # cada una existe: un nombre viejo no correría nada
+            name, _, rest = one.partition(".")
+            self.assertTrue(os.path.isfile(os.path.join(HERE, name + ".py")), one)
+            if rest != "*":
+                cls, _, test = rest.partition(".")
+                klass = getattr(importlib.import_module(name), cls)
+                self.assertTrue(test == "*" or callable(getattr(klass, test)), one)
         when = self.ci.split("\n  kernels:\n", 1)[1].split("\n    uses:", 1)[0]
         for where in ("github.ref_type == 'tag'", "startsWith(github.ref_name, 'release/')", "== 'workflow_dispatch'"):
             self.assertIn(where, when)
@@ -507,14 +522,14 @@ class EveryProgram(unittest.TestCase):
             self.assertIsNotNone(rl.ring_fd)
 
     def test_own_mark(self):
-        cg = tempfile.mkdtemp(prefix="arx-load-", dir="/sys/fs/cgroup")
+        cg = tempfile.mkdtemp(prefix="arx-load-", dir=CGROUP2)
         self.addCleanup(os.rmdir, cg)
         with self.every(*(n.decode() for n in ownmark.NAMES.values())):
             self.closing(ownmark.Grants(cg, 0x41525800))
 
     def test_sysctl_guard(self):
         """En un cgroup vacío (decide sobre lo que haya en él): con sus propios mapas y después con los de un conjunto."""
-        cg = tempfile.mkdtemp(prefix="arx-load-", dir="/sys/fs/cgroup")
+        cg = tempfile.mkdtemp(prefix="arx-load-", dir=CGROUP2)
         self.addCleanup(os.rmdir, cg)
         root = cgroupfs.Root(cg, magic=None)
         self.addCleanup(root.close)

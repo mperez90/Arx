@@ -173,6 +173,10 @@ def is_dns_watch(pid: int | None, main: bool = False) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
     argv = selfprotect._arx_argv(pid)
+    if argv is None and selfprotect._capless():
+        # otro vigía no se deja volcar: sin CAP_SYS_PTRACE su ejecutable no se lee. Su orden, sí; lo que lo prueba es su
+        # cgroup (el que systemd le dio a la unidad) y, con `main`, que systemd lo tiene por principal
+        argv = selfprotect._cmdline_argv(pid)
     if not argv or "dns-watch" not in argv:
         return False
     cg = selfprotect._proc_cgroup(pid)
@@ -307,11 +311,13 @@ class Handover:
 
     def lock_wait(self, budget: float = HANDOVER_LOCK_S) -> bool:
         end = time.monotonic() + budget
-        while not self.lock():
+        for _ in range(max(1, int(budget / 0.1)) + 1):   # también por vueltas: un reloj que no avanza no lo alarga
+            if self.lock():
+                return True
             if time.monotonic() >= end:
                 return False
             time.sleep(0.1)
-        return True
+        return False
 
     def close(self) -> None:
         s, self.sock = self.sock, None
@@ -1295,7 +1301,7 @@ def findings(now: float | None = None) -> list[dict]:
                               "protect unlock (with an account)"),
                     "fp_key": f"self_tamper|dnsearly|{refused}"})
     at = data["at"] if data and data["same_boot"] else None
-    if at is None or now - at > DOWN_S:
+    if at is None or not 0 <= now - at <= DOWN_S:   # C2-3: un latido «del futuro» no lo calla
         from arx.modules import selfprotect
         st = selfprotect.ask_gate({"op": "status"}, timeout=1.5) or {}
         if not (st.get("unlocked_until") and float(st["unlocked_until"]) > now):
@@ -1338,7 +1344,9 @@ TimeoutStartSec=20
 WatchdogSec=60s
 TimeoutStopSec=10s
 OOMScoreAdjust=-900
-MemoryMax=128M
+# Room for two while one hands over to the other (the new one starts before the old one leaves).
+MemoryHigh=192M
+MemoryMax=256M
 TasksMax=8
 # It listens to netlink and writes its own state file; nothing else.
 ProtectSystem=strict

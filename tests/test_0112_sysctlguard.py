@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from _bpfvm import CTX, TASK, VM, HashMap  # noqa: E402
 
+from arx import obstime  # noqa: E402
 from arx.modules import bpflsm, doctor, ftguard, gate, procsys, selfprotect, sysctlguard  # noqa: E402
 
 FTRACE, JIT, SYSRQ = b"kernel/ftrace_enabled", b"net/core/bpf_jit_enable", b"kernel/sysrq"
@@ -881,9 +882,10 @@ class TheSet(Fake):
                         mock.patch.object(bpflsm.SecretGuard, "mend", lambda s, links, b: order.append("mend")):
                     self.assertTrue(g.upgrade_programs())
                     self.assertTrue(g.upgrade_programs())
-                new = {n: g.fds[n] for n in ("knobs", "judged")}
+                new = {n: g.fds[n] for n in ("knobs", "judged", "lead", "gone")}   # y los de pinroot (ROOT_SCHEMA)
                 self.assertNotEqual(new["knobs"], fds["knobs"])     # lo que hubiera con ese nombre no vale
-                self.assertEqual(order, [(new["knobs"], "knobs"), (new["judged"], "judged"), "mend"])
+                self.assertEqual(order, [(new["knobs"], "knobs"), (new["judged"], "judged"), (new["lead"], "lead"),
+                                         (new["gone"], "gone"), "mend"])
                 self.assertEqual(set(self.k.maps[fds["ids"]]), {struct.pack("<I", i) for i in new.values()})
                 self.assertEqual({n: g.ids[n] for n in new}, new)
                 self.assertEqual(self.k.maps[fds["occupied"]][bytes(4)], struct.pack("<I", bpflsm.SET_SCHEMA))
@@ -1055,6 +1057,7 @@ class InTheKeeper(Fake):
         k = self.keeper()
         self.sync(k)
         with mock.patch.object(selfprotect.time, "time", lambda: 5000.0), \
+                mock.patch.object(obstime, "_readings", lambda: (5000.0, 100.0, "arranque")), \
                 mock.patch.object(selfprotect.time, "monotonic_ns", lambda: 7 * 10 ** 9), \
                 mock.patch.object(selfprotect.config, "load_config", dict):
             k._unlock_until(5060.0, 1, "unlock")

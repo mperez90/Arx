@@ -181,17 +181,27 @@ def _caps(resp: dict) -> set:
 
 
 # ── lo que el guardián cuenta al latido ──────────────────────────────────────
-_guard = {"started": time.time(), "last_sweep": None, "sweeps": 0, "interval": None, "enforce": None}
+_guard = {"started": time.time(), "last_sweep": None, "sweeps": 0, "interval": None, "enforce": None,
+          # C2-3: lo mismo en CLOCK_BOOTTIME, que no mueve la pared: lo que decide si el guardián sigue vivo
+          "started_b": time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)), "last_sweep_b": None}
 
 
 def note_sweep(enforce: bool, interval: float) -> None:
     """El guardián, al terminar cada barrido."""
-    _guard.update(last_sweep=time.time(), sweeps=_guard["sweeps"] + 1, interval=interval, enforce=enforce)
+    from arx import obstime
+    _guard.update(last_sweep=time.time(), last_sweep_b=obstime.boot_now(), sweeps=_guard["sweeps"] + 1,
+                  interval=interval, enforce=enforce)
 
 
 def guard_fresh(now: float | None = None, stale: float = WATCHDOG_STALE_S) -> bool:
-    now = time.time() if now is None else now
-    return now - (_guard["last_sweep"] or _guard["started"]) < stale
+    """¿Barrió el guardián hace menos de `stale`? Por CLOCK_BOOTTIME (C2-3): atrasar la pared no lo hace «fresco» ni
+    adelantarla lo da por colgado. `now` (de pared) solo para un registro sin reloj de arranque."""
+    from arx import obstime
+    last_b = _guard.get("last_sweep_b")
+    if last_b is None and _guard["last_sweep"] is not None:   # un barrido sin su reloj de arranque: la pared, acotada
+        now = time.time() if now is None else now
+        return 0 <= now - _guard["last_sweep"] < stale
+    return 0 <= obstime.boot_now() - (last_b if last_b is not None else _guard["started_b"]) < stale
 
 
 def _boot_id() -> str | None:
@@ -247,7 +257,9 @@ def pause_info(now: float | None = None) -> dict | None:
         until = float(p.get("until") or 0)
     except (TypeError, ValueError):
         return None
-    if until <= now:
+    from arx import obstime
+    # C2-2: con su plazo (obstime), la pared no la alarga ni la acorta; una de antes, con la pared y acotada
+    if not obstime.alive({**p, "at": p.get("since")}, ttl_max=MAX_PAUSE_S, now=now):
         return None
     return {"until": min(until, float(p.get("since") or now) + MAX_PAUSE_S), "since": p.get("since"),
             "reason": str(p.get("reason") or "")[:200]}
@@ -258,7 +270,8 @@ def set_pause(seconds: float, reason: str, now: float | None = None) -> dict:
     y el propio testigo te avisa al recibirla: una pausa que no pusiste tú no pasa callada."""
     now = time.time() if now is None else now
     seconds = max(60.0, min(float(seconds), MAX_PAUSE_S))
-    p = {"since": now, "until": now + seconds, "reason": str(reason or "")[:200]}
+    from arx import obstime
+    p = {"since": now, "until": now + seconds, "reason": str(reason or "")[:200], "plazo": obstime.stamp(seconds)}
     config.write_json(_pause_path(), p)
     return p
 

@@ -27,6 +27,14 @@ arx_unit_gone() {
   return 0
 }
 
+# arx_cancel_maint_jobs: the jobs still queued of Arx's maintenance scopes (BindsTo= the guardian): with one of them
+# queued, systemd refuses at once as destructive a transaction that stops the guardian. Cancelled: the scope is the
+# guardian's own work and stops with it
+arx_cancel_maint_jobs() {
+  arx_jobs=$(systemctl list-jobs --no-legend 2>/dev/null | awk '$2 ~ /^arx-maint-.*[.]scope$/ {print $1}') || arx_jobs=""
+  [ -z "$arx_jobs" ] || systemctl cancel $arx_jobs 2>/dev/null || true
+}
+
 # arx_stop_unit UNIT: stop it and say whether it really stopped. Under self-protection the unit refuses a manual stop
 # (RefuseManualStop=yes, its drop-in), and the drop-in is never removed for this: the stop goes through a dependency, a
 # transient unit that conflicts with it (systemd stops it as for any conflict, ExecStop and ExecStopPost included), and
@@ -37,8 +45,24 @@ arx_stop_unit() {
   arx_stop_cg=$(systemctl show -p ControlGroup --value "$1" 2>/dev/null) || arx_stop_cg=""
   if [ "$(systemctl show -p RefuseManualStop --value "$1" 2>/dev/null)" = yes ] && command -v systemd-run >/dev/null 2>&1
   then
-    $arx_to systemd-run --quiet --wait --collect --unit="arx-pkg-stop-$$-$(echo "$1" | tr '.@' '--')" -p Type=oneshot \
-      -p DefaultDependencies=no -p Conflicts="$1" -p After="$1" /bin/true 2>/dev/null || true
+    # A job of a unit bound to it (one of its maintenance scopes, BindsTo=) can be queued right then: systemd refuses the
+    # transaction at once as destructive. That job ends in a moment: a refusal that came at once is tried again, a few
+    # times, while the unit is still there (one that took its time is the unit's own answer)
+    arx_try=0
+    while :; do
+      arx_cancel_maint_jobs
+      arx_try=$((arx_try + 1)); arx_t0=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0); arx_rc=0
+      $arx_to systemd-run --quiet --wait --collect --unit="arx-pkg-stop-$$-$(echo "$1" | tr '.@' '--')" -p Type=oneshot \
+        -p DefaultDependencies=no -p Conflicts="$1" -p After="$1" /bin/true 2>/dev/null || arx_rc=$?
+      [ "$arx_rc" = 0 ] && break
+      [ $(( $(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0) - arx_t0 )) -ge 3 ] && break
+      if [ "$arx_try" -ge 6 ]; then
+        echo "arx: systemd refused at once, $arx_try times, the transaction that stops $1 (a job of a unit bound to it was queued)" >&2
+        break
+      fi
+      arx_unit_gone "$1" "$arx_stop_cg" && break
+      sleep 1
+    done
   else
     $arx_to systemctl stop "$1" 2>/dev/null || true
   fi
@@ -146,5 +170,15 @@ arx_finish_downgrade() {
     : > /var/lib/arx/dnsearly-reenable
     systemctl disable arx-dnsearly.service 2>/dev/null || true
   fi
+  # what the older version does not know stays out of the system: its purge would leave it (this version, when it comes
+  # back, writes it again). The DNS watch's unit, Arx's own slice and the drop-in folders left empty
+  systemctl disable --now arx-txwatch.timer 2>/dev/null || true
+  rm -f /etc/systemd/system/arx-dnsearly.service /etc/systemd/system/arx.slice /etc/systemd/system/arx-txwatch.timer \
+    /etc/systemd/system/arx-txwatch.service /etc/systemd/system/arx-codes-scrub.service
+  for arx_d in /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d \
+      /etc/systemd/system/arx.service.d /etc/systemd/system/arx.slice.d; do
+    rmdir "$arx_d" 2>/dev/null || true
+  done
+  systemctl daemon-reload 2>/dev/null || true
   return 0
 }

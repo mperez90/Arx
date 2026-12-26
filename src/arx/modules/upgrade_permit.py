@@ -29,7 +29,7 @@ import secrets
 import stat
 import time
 
-from arx import __version__, config, runcmd
+from arx import __version__, config, obstime, runcmd
 from arx.i18n import tr
 from arx.modules import fusefence
 
@@ -86,18 +86,38 @@ def _key() -> bytes:
 
 
 def _mac(p: dict) -> str:
-    body = json.dumps({k: p.get(k) for k in ("what", "to", "until", "by")}, sort_keys=True).encode()
+    # C2-2: con su plazo en los relojes que no mueve la pared, también firmado (si no, se alargaría a mano)
+    keys = ("what", "to", "until", "by", *(("plazo",) if "plazo" in p else ()))
+    body = json.dumps({k: p.get(k) for k in keys}, sort_keys=True).encode()
     return hmac.new(_key(), body, hashlib.sha256).hexdigest()
 
 
 def _file_permit(now: float) -> dict | None:
+    """El permiso del fichero, si sigue: solo con su plazo en los relojes que no mueve la pared («plazo», en la MAC).
+    Uno sin él (de una versión anterior) o ya acabado no vale, y el fichero se quita."""
     try:   # revisión rc14 (pista D, B5): un fichero dañado no puede hacer fallar la comprobación
         p = config.read_json(_path(), {}) or {}
-        if not isinstance(p, dict) or not p.get("mac") or float(p.get("until") or 0) <= now:
+        if not isinstance(p, dict) or not p:
+            return None
+        if not obstime.alive_marked(p, ttl_max=TTL_S, now=now):
+            _drop_file()
+            return None
+        if not p.get("mac"):
             return None
         return p if hmac.compare_digest(str(p["mac"]), _mac(p)) else None
     except (TypeError, ValueError, OSError):
         return None
+
+
+def _drop_file() -> None:
+    """Un permiso que ya no vale, fuera del estado (sin él, ni otra versión ni otra hora lo vuelven a leer)."""
+    try:
+        os.unlink(_path())
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        from arx.modules import vitals
+        vitals.swallowed("upgrade_permit._drop_file", e)
 
 
 # ── conceder ─────────────────────────────────────────────────────────────────
@@ -143,7 +163,8 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
             extra += tr(" The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that "
                         "version.", n=n)
     else:
-        p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name}
+        p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name,
+             "plazo": obstime.stamp(TTL_S)}
         p["mac"] = _mac(p)
         config.write_json(_path(), p)
         if what == "downgrade" and selfprotect.totp_back_for(to):
@@ -189,9 +210,12 @@ def downgrade_lockouts(to: str | None) -> tuple[list[str], list[str]]:
     return [n for n in live if readable(d[n])], [n for n in live if not readable(d[n])]
 
 
-def downgrade_notice(to: str | None) -> str | None:
-    """Lo que se dice ANTES de firmar una bajada: quién no podrá entrar en esa versión, por su nombre, y su salida."""
+def downgrade_notice(to: str | None, signer: str | None = None) -> str | None:
+    """Lo que se dice ANTES de firmar una bajada: quién no podrá entrar en esa versión, por su nombre, y su salida. Con
+    `signer` (quien firma, ya dicho), él no va entre «los demás»."""
     words, none = downgrade_lockouts(to)
+    if signer:
+        words, none = [n for n in words if n != signer], [n for n in none if n != signer]
     if not words and not none:
         return None
     parts = [tr("In Arx {to} only the account that signs this gets its code back.", to=to)]
@@ -348,14 +372,17 @@ def genuine(path: str | None, version: str | None) -> tuple[bool, str]:
 
 
 def check(what: str, to: str | None = None, now: float | None = None,
-          background: bool = False, path: str | None = None, ask=None) -> tuple[bool, str]:
+          background: bool = False, path: str | None = None, ask=None, quiet: bool = False) -> tuple[bool, str]:
     """Para los scripts del paquete. «upgrade» a una versión menor cuenta como bajar de versión. Con cuentas, lo que no
     se entiende (una versión vacía o rara) se niega: falla cerrado (revisión rc14, pista D).
 
     `background` (el CLI `--check`, lo que llaman dpkg-guard y los scripts del paquete): el aviso sale aparte y la
     decisión vuelve enseguida. Revisión 0.1.2, S-H3: el aviso iba antes del «negado», con 20 s de presupuesto, y el
     paquete da 20 s a toda la consulta; con un webhook que acepta y no contesta (o un DNS lento, o la salida retenida),
-    el tope se agotaba y el «no contesta» dejaba bajar de versión sin permiso."""
+    el tope se agotaba y el «no contesta» dejaba bajar de versión sin permiso.
+
+    `quiet`: la misma pregunta otra vez (el guardián o el vigía del DNS, que vuelven a decidir cada segundo mientras
+    systemd espera a que paren): la negativa ya se apuntó y se avisó la primera vez; ahora solo se decide."""
     from arx import accounts
     try:
         if what == "upgrade":
@@ -377,9 +404,9 @@ def check(what: str, to: str | None = None, now: float | None = None,
                 _say("🚨 Arx: " + detail + ".", background)
                 if not accounts.governed():
                     return _root_permit(to, now, background)
-                return _check("downgrade", to, now, background, unsigned=True, ask=ask)
+                return _check("downgrade", to, now, background, unsigned=True, ask=ask, quiet=quiet)
             what = "downgrade"
-        return _check(what, to, now, background, ask=ask)
+        return _check(what, to, now, background, ask=ask, quiet=quiet)
     except Exception as e:  # noqa: BLE001 - un fallo de Arx aquí niega (3), no deja pasar
         return False, tr("arx: the permit could not be checked ({name}): refused", name=type(e).__name__)
 
@@ -409,7 +436,7 @@ def _root_permit(to: str, now: float | None, background: bool) -> tuple[bool, st
 def issue_root_unsigned(to: str, now: float | None = None) -> tuple[bool, str]:
     """Sin cuentas: root permite instalar ESA versión no firmada (revisión M5)."""
     now = time.time() if now is None else now
-    p = {"what": "upgrade_unsigned", "to": to, "until": now + TTL_S, "by": "root"}
+    p = {"what": "upgrade_unsigned", "to": to, "until": now + TTL_S, "by": "root", "plazo": obstime.stamp(TTL_S)}
     p["mac"] = _mac(p)
     config.write_json(_path(), p)
     detail = tr("root allowed installing Arx {to}, which the maintainer did not sign, for 15 min", to=to)
@@ -419,7 +446,7 @@ def issue_root_unsigned(to: str, now: float | None = None) -> tuple[bool, str]:
 
 
 def _check(what: str, to: str | None, now: float | None, background: bool = False,
-           unsigned: bool = False, ask=None) -> tuple[bool, str]:
+           unsigned: bool = False, ask=None, quiet: bool = False) -> tuple[bool, str]:
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
     if what == "downgrade" and refused_here():
@@ -451,8 +478,9 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
               if unsigned else tr("someone tried to install Arx {to} again without a permit", to=to)
               if to and same_version(to, __version__) else tr("someone tried to take Arx back to {to} without a permit",
                                                               to=to))
-    _record("upgrade_refused", "high", detail, what=what, to=to)
-    _say("🚨 Arx: " + detail + ".", background)
+    if not quiet:
+        _record("upgrade_refused", "high", detail, what=what, to=to)
+        _say("🚨 Arx: " + detail + ".", background)
     from arx import accounts
     if accounts.gate_silent():
         return False, tr("arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it "

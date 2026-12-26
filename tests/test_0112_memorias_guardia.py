@@ -127,7 +127,7 @@ RULE_EXCEPTIONS = {
     "modules.pkgtx:_windows_cache:clear_cache": "vaciarla",
     "modules.profile:_denied_seen:_reset_cadence": "vaciarla",
     "modules.recon:_sshd_cache:clear_sshd_cache": "vaciarla",
-    "modules.rootcheck:_probe:check_ports": "el estado del sondeo en curso",
+    "modules.rootcheck:_probe:_probing": "el estado del sondeo en curso",
     "modules.selfprotect:_in_force_cache:client_in_force": "desde cuándo va sin nada avalado, no una respuesta",
     "modules.selfprotect:_gate_seen:gate_restart_findings": "el estado de lo avisado del gate",
     "modules.selfprotect:_gate_seen:secrets_handover": "el estado del traspaso de los secretos",

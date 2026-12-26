@@ -85,6 +85,44 @@ ES = {
         "el gate de Arx se volvió a arrancar antes de que se cerrara la ventana de {account}",
     "a stop with an account's window lasts as long as the window":
         "una parada con la ventana de una cuenta dura lo que dura la ventana",
+    "take out of /etc/arx/secrets.json the code secrets Arx's gate holds (its gate runs it)":
+        "quitar de /etc/arx/secrets.json los secretos de los códigos que vuelve a tener el gate de Arx (lo lanza su gate)",
+    "Arx: the secrets of the codes of {names} are out of /etc/arx/secrets.json (Arx's gate holds them)":
+        "Arx: los secretos de los códigos de {names} ya no están en /etc/arx/secrets.json (los tiene el gate de Arx)",
+    "▸ gate: the package transaction that used the permit of {a} to {what} died before it finished ({tool}, pid {pid}); what it stopped starts again: {units}":
+        "▸ gate: la transacción del paquete que usó el permiso de {a} para {what} murió antes de acabar ({tool}, pid {pid}); lo que paró vuelve a arrancar: {units}",
+    "🚨 gate: Arx's guardian did not start again after the package transaction died ({state}); the gate keeps guarding. Fix:  {cmd}":
+        "🚨 gate: el guardián de Arx no volvió a arrancar tras morir la transacción del paquete ({state}); el gate sigue guardando. Arreglo:  {cmd}",
+    "the package transaction that used the permit of {a} to {what} died before it finished ({tool}, pid {pid}): Arx's gate gave the permit up and started again what it had stopped ({units})":
+        "la transacción del paquete que usó el permiso de {a} para {what} murió antes de acabar ({tool}, pid {pid}): el gate de Arx dio el permiso por gastado y volvió a arrancar lo que había parado ({units})",
+    "to go back to that version, ask for the permit again:  sudo arx authorize-upgrade --to <version>":
+        "para volver a esa versión, pide el permiso otra vez:  sudo arx authorize-upgrade --to <versión>",
+    "Arx's guardian did not start again after the package transaction died ({state}): the package is half installed":
+        "el guardián de Arx no volvió a arrancar tras morir la transacción del paquete ({state}): el paquete está a medio instalar",
+    "the lock files of the package database were replaced while a package transaction that uses the permit of an account was running ({files}): Arx's gate does not take it for finished":
+        "los ficheros de cerrojo de la base de paquetes se sustituyeron mientras corría una transacción del paquete que usa el permiso de una cuenta ({files}): el gate de Arx no la da por acabada",
+    "dpkg and rpm do not do that; someone may be trying to make Arx's gate give the permit up in the middle of the transaction":
+        "dpkg y rpm no hacen eso; alguien puede estar intentando que el gate de Arx dé el permiso por gastado a mitad de la transacción",
+    "the package of Arx is half installed after a package transaction died: the package manager installs nothing else until it is installed again":
+        "el paquete de Arx está a medio instalar tras morir una transacción del paquete: el gestor de paquetes no instala nada más hasta volver a instalarlo",
+    "install it again (with the permit of an account):  {cmd}":
+        "vuelve a instalarlo (con el permiso de una cuenta):  {cmd}",
+    "start the DNS watch again if it is enabled and down (arx-revive runs it)":
+        "volver a arrancar el vigía del DNS si está habilitado y parado (lo lanza arx-revive)",
+    "start Arx again after a package transaction of Arx that died with it stopped (arx-txwatch runs it)":
+        "volver a arrancar Arx tras una transacción del paquete de Arx que murió con él parado (lo lanza arx-txwatch)",
+    "Arx: a package transaction of Arx died with Arx stopped; what is enabled starts again with the code on the disk":
+        "Arx: una transacción del paquete de Arx murió con Arx parado; lo habilitado vuelve a arrancar con el código del disco",
+    "the package of Arx is whole":
+        "el paquete de Arx está entero",
+    "  package        ✗ half installed after a package transaction died. Fix:  {cmd}":
+        "  paquete        ✗ a medio instalar tras morir una transacción del paquete. Arreglo:  {cmd}",
+    "Arx's gate keeps guarding. Fix:  {cmd}":
+        "el gate de Arx sigue guardando. Arreglo:  {cmd}",
+    "the permit of {a} to {what} was used by Arx's guardian while no single package manager of the system was installing Arx: it is not tied to any transaction":
+        "el permiso de {a} para {what} lo usó el guardián de Arx sin un único gestor de paquetes del sistema instalando Arx: no queda atado a ninguna transacción",
+    "the DNS watch and the gate leave only for the transaction of a real package manager":
+        "el vigía del DNS y el gate solo se van por la transacción de un gestor de paquetes de verdad",
     "whether arx-revive has to start Arx again (systemd runs it)":
         "si arx-revive tiene que volver a arrancar Arx (lo lanza systemd)",
     "during a shutdown, systemd tried {n} time(s) to freeze, kill or limit Arx through its cgroup; the kernel held it, "
@@ -4459,6 +4497,11 @@ ES = {
         'el sistema de ficheros no contesta',
     "it has no layers of its own: its files are on the server's disk":
         'no tiene capas propias: sus ficheros están en el disco del servidor',
+    "its root is a folder of the server's disk": 'su raíz es una carpeta del disco del servidor',
+    "process {pid} ({what}), which asked Arx's gate for something as Arx, had something that does not finish closing where its connection was a moment before":
+        'el proceso {pid} ({what}), que pidió algo al gate de Arx como si fuera Arx, tenía algo que no se acaba de cerrar donde un momento antes estaba su conexión',
+    "Arx's processes do not do that. The gate goes on (a thread apart waits for it) and checks that process without taking anything from it. Look at:  systemctl status arx arx-gate":
+        'los procesos de Arx no hacen eso. El gate sigue (lo espera un hilo aparte) y comprueba ese proceso sin cogerle nada. Mira:  systemctl status arx arx-gate',
     'served by a program (FUSE) or over the network: the gate does not go in':
         'la sirve un programa (FUSE) o la red: el gate no entra',
     '⚠ gate: {n} file systems do not answer; until one does, the gate looks after no marks':
@@ -6058,6 +6101,30 @@ ES = {
         'alguien intenta parar Arx',
     "Arx: {path} waits for Arx's gate to say which limits an account accepted; it is judged then":
         "Arx: {path} espera a que el gate de Arx diga qué topes aceptó una cuenta; se juzga entonces",
+    "{entry} in secrets.json is not vouched by an Arx account: nothing is sent to {n} until it is":
+        "{entry} de secrets.json no lo avala una cuenta de Arx: a {n} no se envía nada hasta entonces",
+    "  destination secrets (secrets.json): {v}":
+        "  secretos de destino (secrets.json): {v}",
+    "⚠ {entry} in secrets.json is not the one an Arx account set: Arx does not use it. If it was you:  sudo arx protect adopt":
+        "⚠ {entry} en secrets.json no es el que puso una cuenta de Arx: Arx no lo usa. Si fuiste tú:  sudo arx protect adopt",
+    "⚠ secrets.json also has {entries} that no account set: this command does not vouch them, so Arx does not use them. If they are yours:  sudo arx protect adopt":
+        "⚠ secrets.json tiene además {entries}, que no puso ninguna cuenta: esta orden no los avala, así que Arx no los usa. Si son tuyos:  sudo arx protect adopt",
+    "{entries} in secrets.json changed without an Arx account: Arx does not use them (data goes only to the destinations an account vouched)":
+        "{entries} en secrets.json cambiaron sin una cuenta de Arx: Arx no los usa (los datos van solo a los destinos que avaló una cuenta)",
+    "a key or token there decides which account receives Arx's data. If it was you:  sudo arx protect adopt":
+        "una llave o un token de ahí decide qué cuenta recibe los datos de Arx. Si fuiste tú:  sudo arx protect adopt",
+    "with a gate state that cannot be believed, Arx uses none of the destination secrets in secrets.json until an account accepts them:  sudo arx protect adopt":
+        "con un estado del gate que no se puede creer, Arx no usa ninguno de los secretos de destino de secrets.json hasta que una cuenta los acepte:  sudo arx protect adopt",
+    "Arx now keeps a print of the destination secrets in secrets.json ({entries}): from here on only an Arx account changes them (arx ai key set, arx setup, arx protect adopt)":
+        "Arx guarda ahora una huella de los secretos de destino de secrets.json ({entries}): desde aquí solo los cambia una cuenta de Arx (arx ai key set, arx setup, arx protect adopt)",
+    "⚠ Arx's gate did not answer: {entry} in secrets.json is not used until it can check it":
+        "⚠ el gate de Arx no contestó: {entry} de secrets.json no se usa hasta que pueda comprobarlo",
+    "Arx's strict loader does not accept secrets.json: Arx uses none of its destination secrets until it does":
+        "el cargador estricto de Arx no acepta secrets.json: Arx no usa ninguno de sus secretos de destino hasta que lo acepte",
+    "look at the file (a repeated key, a byte order mark), or, if what is there is yours:  sudo arx protect adopt":
+        "mira el fichero (una clave repetida, una marca BOM) o, si lo que hay es tuyo:  sudo arx protect adopt",
+    "⚠ Arx's gate is still checking its state (the TPM has not answered yet): what this command wrote in secrets.json is not vouched yet. Run the command again in a moment.":
+        "⚠ el gate de Arx aún está comprobando su estado (el TPM no ha contestado): lo que esta orden escribió en secrets.json aún no queda avalado. Repite la orden en un momento.",
     'refused (drop-in)':
         'se niega (drop-in)',
     "unknown: systemd did not answer (the drop-in is written):  systemctl show arx -p RefuseManualStop":
@@ -8548,6 +8615,10 @@ ES = {
         '{unit} lleva lo que Arx no puso: {what}',
     "a drop-in or an Exec*= line in Arx's own unit changes how systemd runs Arx, and Arx did not put it there. If it was not you, remove it and run  sudo systemctl daemon-reload":
         'un drop-in o una línea Exec*= en la propia unidad de Arx cambia cómo la ejecuta systemd, y no lo puso Arx. Si no fuiste tú, quítalo y ejecuta  sudo systemctl daemon-reload',
+    "settings for every service or slice of this server also take permissions away from Arx ({units}): {what}":
+        "ajustes para todos los servicios o slices de este servidor también le quitan permisos a Arx ({units}): {what}",
+    "without those permissions Arx may not see or stop part of what it watches: give those settings to the services they are for, each in its own drop-in":
+        "sin esos permisos Arx puede no ver o no parar parte de lo que vigila: pon esos ajustes a los servicios para los que son, cada uno en su propio drop-in",
     "{a} vouched for Arx's gate after its restart with other accounts, and Arx's guardian did not know that account from before the restart: refused":
         '{a} respondió del gate de Arx tras su reinicio con otras cuentas, y el guardián de Arx no conocía esa cuenta de antes del reinicio: rechazado',
     "only an account the guardian saw in the gate before the restart, with the same key or security key, can vouch "
@@ -8697,6 +8768,48 @@ ES = {
         "{exe} (pid {pid}) pasó de la cuenta {who} a root sin ninguna razón del sistema: ni sudo, ni su, ni otro programa set-uid de un paquete, y su padre no era root",
     "becoming root without passing through anything that grants it is what a local exploit does (a kernel bug, an abused capability); Arx stops it the instant the kernel reports the change":
         "hacerse root sin pasar por nada que lo conceda es lo que hace un exploit local (un fallo del núcleo, una capacidad abusada); Arx lo para en el instante en que el núcleo avisa del cambio",
+    "account {who} ran {program} (pid {pid}), which gives root or part of it, and its content is not the one that was checked":
+        "la cuenta {who} ejecutó {program} (pid {pid}), que da root o parte de sus poderes, y su contenido no es el comprobado",
+    "a program that gives privileges is a reason to have them only if it is the one that was installed; whoever ran it may not be who changed it":
+        "un programa que da poderes es una razón para tenerlos solo si es el que se instaló; quien lo ejecutó puede no ser quien lo cambió",
+    "{path} is not the program that was checked: the content the kernel runs changed and the file system recorded no change":
+        "{path} no es el programa que se comprobó: el contenido que ejecuta el núcleo cambió y el sistema de ficheros no apuntó ningún cambio",
+    " · Arx dropped it from memory and the kernel reads the one on the disk again":
+        " · Arx lo sacó de la memoria y el núcleo vuelve a leer el del disco",
+    " · it is still in memory because a process has it loaded (pid {pids})":
+        " · sigue en memoria porque un proceso lo tiene cargado (pid {pids})",
+    "this program gives root (or part of it) to whoever runs it, and nobody changes it that way for a good reason: only a kernel bug allows it. Update the kernel and reboot, and check the program with your package manager (reinstall it if it does not match)":
+        "este programa da root (o parte de sus poderes) a quien lo ejecuta, y nadie lo cambia así con un buen motivo: solo un fallo del núcleo lo permite. Actualiza el núcleo y reinicia, y comprueba el programa con tu gestor de paquetes (reinstálalo si no casa)",
+    "account {who} runs its own set-uid programs so often that Arx is not reading all of them again ({path})":
+        "la cuenta {who} ejecuta sus propios programas set-uid tan seguido que Arx no los lee todos otra vez ({path})",
+    "those programs do not give root: they only give the powers of their owner":
+        "esos programas no dan root: solo dan los poderes de su dueño",
+    "Arx denied {n} runs of programs that give root or part of it: the account asked for more than what can be read again for one account: {accounts}":
+        "Arx negó {n} ejecuciones de programas que dan root o parte de sus poderes: la cuenta pidió más de lo que se puede volver a leer por una sola: {accounts}",
+    "nothing legitimate runs them that fast: look at what that account is running":
+        "nada legítimo los ejecuta tan deprisa: mira qué está corriendo esa cuenta",
+    "{n} runs of programs that give root or part of it went ahead before Arx could compare them, because the server was too busy: {accounts}":
+        "{n} ejecuciones de programas que dan root o parte de sus poderes siguieron antes de que Arx pudiera compararlos, porque el servidor estaba demasiado ocupado: {accounts}",
+    "Arx compares them just the same while they run. If it repeats, look at what is using the disk or the processor (arx doctor counts it)":
+        "Arx los compara igual mientras corren. Si se repite, mira qué está usando el disco o el procesador (arx doctor lo cuenta)",
+    "the account's processes keep running; look at what it runs so often, and at the load of the server":
+        "los procesos de la cuenta siguen corriendo; mira qué ejecuta tan seguido, y la carga del servidor",
+    "nobody can run {paths} until its content is the checked one again":
+        "nadie puede ejecutar {paths} hasta que su contenido vuelva a ser el comprobado",
+    "end the processes that have it loaded or reboot, and reinstall its package if it still does not match":
+        "termina los procesos que lo tienen cargado o reinicia, y reinstala su paquete si sigue sin casar",
+    "{n} runs of programs that give root or part of it went ahead before Arx compared them, {times} times in a day, because the server was too busy: {accounts}":
+        "{n} ejecuciones de programas que dan root o parte de sus poderes siguieron antes de que Arx los comparara, {times} veces en un día, porque el servidor estaba demasiado ocupado: {accounts}",
+    "look at what is using the disk or the processor; Arx compares them just the same while they run":
+        "mira qué está usando el disco o el procesador; Arx los compara igual mientras corren",
+    "programs that give root are compared on every run":
+        "los programas que dan root se comparan en cada ejecución",
+    "programs that give root are compared before they run":
+        "los programas que dan root se comparan antes de que corran",
+    "this program gives root (or part of it) to whoever runs it; reinstall the package from your distribution and find out who changed it":
+        "este programa da root (o parte de sus poderes) a quien lo ejecuta; reinstala el paquete desde tu distribución y averigua quién lo cambió",
+    " · Arx denies it to every account, also to root, until it matches again: end the processes that have it loaded or reboot, and reinstall its package if it still does not match (first refused to {who})":
+        " · Arx se lo niega a todas las cuentas, root incluida, hasta que vuelva a casar: termina los procesos que lo tienen cargado o reinicia, y reinstala su paquete si sigue sin casar (el primero al que se lo negó: {who})",
     "a set-uid root program planted or changed is a backdoor that hands out root":
         "un programa set-uid de root plantado o cambiado es una puerta trasera que reparte root",
     "{path} gave root to an account and it is not the program its package installed":
@@ -11016,10 +11129,56 @@ ES = {
     "only the gate holds those secrets. If nobody stopped it on purpose, start it and look at:  journalctl -u "
     "arx-gate":
         "solo el gate guarda esos secretos. Si nadie lo paró a propósito, arráncalo y mira:  journalctl -u arx-gate",
-    "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them for the gate that was running before, and the guardian could not hand them over ({why})":
-        "el gate de Arx no puede leer los secretos de los códigos de las cuentas: el núcleo los guarda para el gate que corría antes, y el guardián no pudo pasárselos ({why})",
-    "while this lasts nobody can use an Arx account's code. It happens when the gate came back while the guardian was not there to vouch for it (stopped, failed or killed), or when the gate may carry foreign code. Way out: restart the server (keeps every code), or each account makes its code again with its 12 words:  sudo arx account recover <name>  (the codes of the others are then left behind)":
-        "mientras dure, nadie puede usar el código de una cuenta de Arx. Pasa cuando el gate volvió sin el guardián allí para responder por él (parado, caído o muerto), o cuando el gate puede llevar código ajeno. Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código con sus 12 palabras:  sudo arx account recover <nombre>  (los códigos de las demás se quedan atrás)",
+    "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them in a set this gate does not hold (the one of the gate that was running before, or one that is not Arx's), and the guardian could not hand it over ({why})":
+        "el gate de Arx no puede leer los secretos de los códigos de las cuentas: el núcleo los guarda en un conjunto que este gate no tiene (el del gate que corría antes, o uno que no es de Arx), y el guardián no pudo pasárselo ({why})",
+    "while this lasts nobody can use an Arx account's code. It happens when the gate came back while the guardian was not there to vouch for it (stopped, failed or killed), when the gate may carry foreign code, or when the set is not Arx's (look at the critical about the sets in /sys/fs/bpf). Way out: restart the server (keeps every code), or each account makes its code again with its 12 words:  sudo arx account recover <name>  (the codes of the others are then left behind)":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Pasa cuando el gate volvió sin el guardián allí para responder por él (parado, caído o muerto), cuando el gate puede llevar código ajeno, o cuando el conjunto no es de Arx (mira el crítico sobre los conjuntos de /sys/fs/bpf). Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código con sus 12 palabras:  sudo arx account recover <nombre>  (los códigos de las demás se quedan atrás)",
+    "Arx's gate was handed a set that is not the one recorded in its sealed state for this boot ({path}: {why}): it let it go and keeps the secrets of the codes in its own":
+        "al gate de Arx le pasaron un conjunto que no es el anotado en su estado sellado para este arranque ({path}: {why}): lo soltó y guarda los secretos de los códigos en el suyo",
+    "only the set the gate made in this boot is handed over; look at who made that one:  ls -l /sys/fs/bpf":
+        "solo se pasa el conjunto que hizo el gate en este arranque; mira quién hizo ese:  ls -l /sys/fs/bpf",
+    "something is mounted over the bpffs where Arx pins the sets that guard the secrets of the accounts' codes: what is below is not seen":
+        "hay algo montado encima del bpffs donde Arx fija los conjuntos que guardan los secretos de los códigos de las cuentas: lo de debajo no se ve",
+    "a set that guards secrets of Arx's codes is still in the kernel without its directory in sight (the bpffs where it was pinned was unmounted or covered)":
+        "un conjunto que guarda secretos de los códigos de Arx sigue en el núcleo sin su directorio a la vista (el bpffs donde se fijó se desmontó o se tapó)",
+    "nobody does it in normal use: look at  findmnt /sys/fs/bpf  and who mounted there. Arx does not take a set it cannot see, nor a first time while one is there; the way out is to restart the server":
+        "nadie lo hace en uso normal: mira  findmnt /sys/fs/bpf  y quién montó ahí. Arx no toma un conjunto que no ve, ni una primera vez mientras haya uno; la salida es reiniciar el servidor",
+    "there is no bpffs at {path}: Arx's gate keeps the secrets of the accounts' codes guarded in the kernel only while it runs":
+        "no hay un bpffs en {path}: el gate de Arx guarda en el núcleo los secretos de los códigos de las cuentas solo mientras funciona",
+    "mount it there (systemd does it at boot:  mount -t bpf bpf /sys/fs/bpf ); the gate pins its set by itself as soon as it is there":
+        "móntalo ahí (systemd lo hace al arrancar:  mount -t bpf bpf /sys/fs/bpf ); el gate fija su conjunto solo en cuanto esté",
+    "⚠ gate: the set it inherited has no room yet for the maps of this version; it keeps the programs of the gate that made it, which still guard, and tries again when the previous gate's maps are let go":
+        "⚠ gate: el conjunto que heredó aún no tiene sitio para los mapas de esta versión; sigue con los programas del gate que lo hizo, que siguen guardando, y lo vuelve a intentar cuando se suelten los mapas del gate anterior",
+    "the TPM does not answer yet, so Arx's gate cannot keep a new code sealed: nothing was done (no code was used, no new secret was given). Repeat it in a minute":
+        "el TPM aún no responde, así que el gate de Arx no puede guardar sellado un código nuevo: no se hizo nada (no se gastó ningún código ni se dio ningún secreto nuevo). Repítelo en un minuto",
+    "▸ gate: the key of the code secrets is sealed with the TPM: their file is written encrypted":
+        "▸ gate: la llave de los secretos de los códigos está sellada con el TPM: su fichero se escribe cifrado",
+    "Arx's gate does not write the secrets of the accounts' codes until the TPM seals their key: {why}; they are never written unencrypted":
+        "el gate de Arx no escribe los secretos de los códigos de las cuentas hasta que el TPM selle su llave: {why}; nunca se escriben sin cifrar",
+    "the kernel keeps the TPM authorization value for a set that was left behind":
+        "el núcleo guarda el valor de autorización del TPM para un conjunto que se quedó atrás",
+    "the TPM did not answer":
+        "el TPM no contestó",
+    "it tries again by itself and says when it is done. Meanwhile the codes work, but a change of a code made now is lost if the gate restarts before":
+        "lo vuelve a intentar solo y dice cuándo queda. Mientras, los códigos funcionan, pero un cambio de código hecho ahora se pierde si el gate se reinicia antes",
+    "the key of the secrets of the accounts' codes is sealed with the TPM again: their file is written encrypted":
+        "la llave de los secretos de los códigos de las cuentas vuelve a estar sellada con el TPM: su fichero se escribe cifrado",
+    "  on disk        waiting for the key of the code secrets: the kernel keeps the TPM authorization value for a set that was left behind (arx doctor); nothing is written unencrypted, and the gate tries again by itself":
+        "  en el disco     esperando la llave de los secretos de los códigos: el núcleo guarda el valor de autorización del TPM para un conjunto que se quedó atrás (arx doctor); nada se escribe sin cifrar, y el gate lo vuelve a intentar solo",
+    "  on disk        waiting for the TPM to seal the key of the code secrets; nothing is written unencrypted, and the gate tries again by itself":
+        "  en el disco     esperando a que el TPM selle la llave de los secretos de los códigos; nada se escribe sin cifrar, y el gate lo vuelve a intentar solo",
+    "  config         {note}":
+        "  configuración  {note}",
+    "not vouched by an account since the gate's state could not be believed, so the strictest applies and what is critical needs a key: enroll one with your code (sudo arx account key add), then make the configuration yours (sudo arx protect adopt)":
+        "sin avalar por una cuenta desde que el estado del gate no se pudo creer, así que rige lo más estricto y lo crítico pide una llave: da de alta una con tu código (sudo arx account key add) y después haz tuya la configuración (sudo arx protect adopt)",
+    "Arx's configuration is {note}":
+        "la configuración de Arx está {note}",
+    "▸ gate: the accounts' code secrets are now in a pinned set ({path}): they stay guarded also with the gate stopped":
+        "▸ gate: los secretos de los códigos de las cuentas ya están en un conjunto fijado ({path}): siguen guardados también con el gate parado",
+    "Arx's gate now keeps the accounts' code secrets in a pinned set ({path}): they stay guarded also with the gate stopped. It could not pin it at first ({why})":
+        "el gate de Arx ya guarda los secretos de los códigos de las cuentas en un conjunto fijado ({path}): siguen guardados también con el gate parado. Al principio no pudo fijarlo ({why})",
+    "usually another process held the place of those sets when the gate started (look at the critical about the sets in /sys/fs/bpf); the gate tried again by itself":
+        "lo normal es que otro proceso guardara el sitio de esos conjuntos cuando arrancó el gate (mira el crítico sobre los conjuntos de /sys/fs/bpf); el gate lo volvió a intentar solo",
     "Arx's gate cannot open the secrets of the accounts' codes: the TPM does not open the key they are encrypted with (no TPM support, the TPM not ready yet, or another machine); nothing is overwritten":
         "el gate de Arx no puede abrir los secretos de los códigos de las cuentas: el TPM no abre la llave con que van cifrados (sin soporte de TPM, el TPM aún no listo, u otra máquina); no se sobrescribe nada",
     "while this lasts nobody can use an Arx account's code. If the TPM is back, restart the gate:  sudo systemctl restart arx-gate. If it is not coming back, each account makes its code again with its 12 words:  sudo arx account recover <name>":
@@ -11883,6 +12042,14 @@ ES = {
         "el gate espera a que el guardián le pase el conjunto que guarda los secretos de los códigos de las cuentas ({state}): mientras, no se puede comprobar el código de ninguna cuenta",
     "look at  arx protect status":
         "mira  arx protect status",
+    "the gate waits for the set that guards the accounts' code secrets, and nobody alive holds it ({sets}): nobody is going to hand it over, and meanwhile no account code can be checked":
+        "el gate espera el conjunto que guarda los secretos de los códigos de las cuentas, y nadie vivo lo sujeta ({sets}): nadie se lo va a pasar, y mientras no se puede comprobar el código de ninguna cuenta",
+    "way out: restart the server (keeps every code), or each account makes its code again with its 12 recovery words:  sudo arx account recover <name>":
+        "salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código con sus 12 palabras de recuperación:  sudo arx account recover <nombre>",
+    "the accounts' code secrets are guarded in the kernel only while the gate runs ({state}): another process held the place of those sets when it made its own; the gate tries again by itself":
+        "los secretos de los códigos de las cuentas se guardan en el núcleo solo mientras el gate funciona ({state}): otro proceso guardaba el sitio de esos conjuntos cuando hizo el suyo; el gate lo vuelve a intentar solo",
+    "look at who made the sets:  ls -l /sys/fs/bpf  and the critical about them in  journalctl -u arx":
+        "mira quién hizo los conjuntos:  ls -l /sys/fs/bpf  y el crítico sobre ellos en  journalctl -u arx",
     "not checked here (Linux only)":
         "aquí no se comprueba (solo Linux)",
     "the gate cannot tell who holds the other end of its connections ({why}): what only Arx's guardian, the stop of its unit or its relay may ask is refused":
@@ -11901,6 +12068,8 @@ ES = {
         "cárgalo:  modprobe unix_diag  (con kernel.modules_disabled=1, en el arranque siguiente: Arx lo deja en modules-load.d)",
     " (read-only: kernel.yama.ptrace_scope=3)":
         " (de solo lectura: kernel.yama.ptrace_scope=3)",
+    " (read-only: the gate's unit may not use unshare ({why}))":
+        " (de solo lectura: la unidad del gate no puede usar unshare ({why}))",
     "⚠ gate: it cannot tell who holds the other end of a connection ({why}): what only Arx's guardian, the stop of its unit or its relay may ask is refused until it can. Way out: restart the server (see arx doctor)":
         "⚠ gate: no puede saber quién tiene el otro extremo de una conexión ({why}): lo que solo pueden pedir el guardián de Arx, la parada de su unidad o su relevo se niega hasta que pueda. Salida: reiniciar el servidor (mira arx doctor)",
     "who is at the other end of each connection of the gate is checked":
@@ -12680,6 +12849,43 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    # 0.1.2 · pinroot (protect off → protect on)
+    "the set could not be recorded in the gate's sealed state":
+        "el conjunto no se pudo anotar en el estado sellado del gate",
+    "Arx's gate found the set the previous gate was making when it stopped ({path}): it was never put to use and "
+    "guards nothing; the gate keeps the secrets of the codes in its own":
+        "el gate de Arx encontró el conjunto que el gate anterior estaba creando cuando se paró ({path}): nunca se llegó "
+        "a usar y no guarda nada; el gate guarda los secretos de los códigos en el suyo",
+    "Arx's gate had made its own set ({own}) while the one of the previous gate ({path}) still guarded the secrets "
+    "of the codes; the guardian handed that one over, as recorded in the sealed state, and the gate took it: the "
+    "codes work again":
+        "el gate de Arx había creado su propio conjunto ({own}) mientras el del gate anterior ({path}) seguía guardando "
+        "los secretos de los códigos; el guardián le pasó ese, como está anotado en el estado sellado, y el gate lo "
+        "tomó: los códigos vuelven a funcionar",
+    " (not everything its own set held could be passed to it: what was held for a moment, or an anchor, may be "
+    "missing until the gate puts it back)":
+        " (no todo lo que guardaba su propio conjunto se le pudo pasar: lo retenido un momento, o un ancla, puede "
+        "faltar hasta que el gate lo vuelva a poner)",
+    "it happens when the gate starts before it can tell the set is the previous gate's; if it repeats, send this "
+    "report (arx doctor --json)":
+        "pasa cuando el gate arranca antes de poder saber que el conjunto es del gate anterior; si se repite, manda este "
+        "informe (arx doctor --json)",
+    # 0.1.2 · pinroot
+    "make, in bpffs, something named like the sets that guard those secrets":
+        "crear en bpffs algo con el nombre de los conjuntos que guardan esos secretos",
+    "only Arx's gate makes those sets, and the one there keeps the place while Arx runs":
+        "solo el gate de Arx crea esos conjuntos, y el que hay guarda el sitio mientras Arx está en marcha",
+    "Arx's gate found in /sys/fs/bpf a set it did not make and that is not Arx's ({why}): it does not wait for it and "
+    "keeps the secrets of the codes in its own":
+        "el gate de Arx encontró en /sys/fs/bpf un conjunto que no creó y que no es de Arx ({why}): no lo espera y "
+        "guarda los secretos de los códigos en el suyo",
+    "only Arx creates those sets, and only its guardian or its relay hands one over; look at who made it:  ls -l "
+    "/sys/fs/bpf":
+        "solo Arx crea esos conjuntos, y solo su guardián o su relevo pasan uno; mira quién lo creó:  ls -l /sys/fs/bpf",
+    "systemd touched the cgroup of Arx's gate relay while it held the secrets during an update ({n} time(s)); the "
+    "kernel held it, as it holds anyone else":
+        "systemd tocó el cgroup del relevo del gate de Arx mientras sujetaba los secretos en una actualización ({n} "
+        "vez/veces); el núcleo se lo negó, como a cualquiera",
     "only root can ask the kernel to stop telling about processes, and a server has no use for it: look at what ran at that time":
         "solo root puede pedir al núcleo que deje de avisar de los procesos, y en un servidor no sirve para nada: mira qué corrió a esa hora",
     "the kernel did not tell Arx about new processes for {s} s, from {at} UTC; it does again":
@@ -12688,8 +12894,8 @@ ES = {
         "el núcleo no avisa a Arx de los procesos nuevos desde las {at} UTC; Arx sigue pidiéndoselo",
     "the kernel tells about every process that starts: one it did not tell about is worth a look":
         "el núcleo avisa de cada proceso que nace: conviene mirar uno del que no avisó",
-    "{n} pid(s) given meanwhile (threads count); the {m} process(es) still running were checked":
-        "{n} pid dados entretanto (los hilos cuentan); se revisaron los {m} procesos que siguen vivos",
+    "{n} process(es) and thread(s) started meanwhile; the {m} process(es) still running were checked":
+        "{n} procesos e hilos nacieron entretanto; se revisaron los {m} procesos que siguen vivos",
     "{n} process(es) started without the kernel telling Arx, and were checked when found: {names}":
         "{n} proceso(s) nacieron sin que el núcleo avisara a Arx, y se revisaron al encontrarlos: {names}",
     " · the kernel is not telling Arx about new processes now":
@@ -13161,6 +13367,34 @@ ES = {
         "systemd (PID 1) pone las opciones de cgroup2 al arrancar el sistema; nadie más las cambia después, y Arx "
         "conserva las que había. Si fue systemd-remount-fs (/sys/fs/cgroup en /etc/fstab), no se pierde nada: esas "
         "opciones ya están puestas; esa línea puede quitarse de /etc/fstab",
+    "(ro: the whole cgroup tree was read-only, for systemd and for Arx too)":
+        "(ro: el árbol de cgroups entero estaba en solo lectura, también para systemd y para Arx)",
+    "when Arx started, the system's cgroup2 options were not the ones systemd sets at boot ({found} instead of {was}): "
+    "Arx's guardian put them back":
+        "cuando arrancó Arx, las opciones de cgroup2 de todo el sistema no eran las que pone systemd al arrancar "
+        "({found} en vez de {was}): el guardián de Arx las repuso",
+    "when Arx started, the system's cgroup2 options were not the ones systemd sets at boot ({found} instead of {was}) "
+    "and Arx's guardian could not put them back: {err}":
+        "cuando arrancó Arx, las opciones de cgroup2 de todo el sistema no eran las que pone systemd al arrancar "
+        "({found} en vez de {was}) y el guardián de Arx no pudo reponerlas: {err}",
+    "something mounted cgroup2 again before Arx started: a program that handles containers, a line for /sys/fs/cgroup in "
+    "/etc/fstab or somebody by hand. Find out which one, or it will happen at the next boot. Look at:  grep cgroup "
+    "/etc/fstab ; findmnt -t cgroup2 ; journalctl -b":
+        "algo volvió a montar cgroup2 antes de que arrancara Arx: un programa que lleva contenedores, una línea de "
+        "/sys/fs/cgroup en /etc/fstab o alguien a mano. Averigua cuál, o pasará en el próximo arranque. Mira:  grep "
+        "cgroup /etc/fstab ; findmnt -t cgroup2 ; journalctl -b",
+    "{path}, where Arx keeps the cgroup2 options of this boot, was deleted":
+        "{path}, donde Arx apunta las opciones de cgroup2 de este arranque, se borró",
+    "{path}, where Arx keeps the cgroup2 options of this boot, did not say what Arx wrote":
+        "{path}, donde Arx apunta las opciones de cgroup2 de este arranque, no decía lo que escribió Arx",
+    "the guardian wrote it again from its memory":
+        "el guardián lo volvió a escribir desde su memoria",
+    "the guardian could not write it again":
+        "el guardián no pudo volver a escribirlo",
+    "only Arx writes in that directory, and the guardian keeps going by its memory. Look at who was root at that time:  "
+    "last -F ; ls -la --time-style=full-iso /run/arx":
+        "en ese directorio solo escribe Arx, y el guardián sigue con lo que tiene en memoria. Mira quién era root a esa "
+        "hora:  last -F ; ls -la --time-style=full-iso /run/arx",
     "(when {comm}, pid {pid}, mounted cgroup2 again)":
         "(cuando {comm}, pid {pid}, volvió a montar cgroup2)",
     "the set that guards Arx's secrets in the kernel has room for {n} files and one of Arx's signing keys did not fit: "
