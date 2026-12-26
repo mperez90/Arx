@@ -20912,8 +20912,7 @@ def followed_window(st: dict | None) -> bool:
     """¿Dice el gate que hay una ventana abierta (arx protect unlock) y, si hay cuentas, es el gate que se ha seguido?"""
     if not isinstance(st, dict) or not st.get("unlocked_until") or float(st["unlocked_until"]) <= time.time():
         return False
-    # revisión 0.1.2 (S3): con cuentas, la ventana vale si la abrió el gate que el guardián ha seguido, no si coincide
-    # con lo que hay ahora en disco (root lo escribe, reinicia el gate y abre con su propia cuenta)
+    # con cuentas, la ventana vale si la abrió el gate que el guardián ha seguido, no si coincide con lo que hay en disco
     return gate_trusted(st) if st.get("accounts") else True
 
 
