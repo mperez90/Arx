@@ -51,6 +51,7 @@ PULL_EVERY_S, PULL_BOXES_S, GATE_AGAIN_S, PULLS_MAX = 1.0, 2.0, 30.0, 8
 NET_AGAIN_S = 2.0        # como mucho cada tanto se vuelven a mirar las redes por una dirección nueva
 NET_WAIT_S = 6.0         # lo que se espera a saber de quién es: un contenedor que arranca tarda en tener su red a la vista
 NEWS_S, NEWS_AGAIN_S = 2.0, 5.0
+IDLE_S = 60.0            # sin gestor de contenedores y sin avisos del núcleo: cada cuánto se mira si hay alguno
 LIGHT_S, SOON_S = 0.2, 0.5   # tras un aviso: cada cuánto se atiende otro, y cuándo se mira entero el contenedor (ya con procesos)
 TWICE_S, TWICE_MAX = 3.0, 4096
 DRAIN_S = 1.0            # lo que tarda en leerse lo que ya esperaba en la cola
@@ -60,6 +61,7 @@ READ_MAX = 256 * 1024
 PORTS_CROWD = (25, 53)   # correo (listas negras) y resolutores: preguntan por cuenta de otros
 UDP_BOUND, TCP_LISTEN = "07", "0A"
 DOCKER_SOCK = "/run/docker.sock"
+MANAGER_PATHS = (DOCKER_SOCK, "/run/containerd/containerd.sock", "/run/crio/crio.sock", "/run/containers")
 EMBEDDED = "0B00007F"    # 127.0.0.11, el DNS de Docker dentro de cada red
 DOCKERS = ("system.slice/docker.service", "system.slice/snap.docker.dockerd.service")
 RELAYS = (*DOCKERS, "system.slice/containerd.service", "system.slice/podman.service")
@@ -96,7 +98,8 @@ def _fresh() -> dict:
             "young": {},                           # contenedores recién nacidos, aún sin procesos: ruta → (dueño, id, cuándo)
             "gone": {},                            # id de cgroup → (dueño, desde cuándo falta)
             "told": None,                          # los últimos que se le dijeron al gate
-            "marks": {}, "marks_from": None, "marks_at": float("-inf"), "relay_due": True, "docker_root": False,
+            "marks": {}, "marks_from": None, "marks_at": float("-inf"), "relay_due": True,
+            "shared": frozenset(),                 # cuentas con las que salen los contenedores que usan la red del host
             "twice": collections.OrderedDict(),    # (dueño, id, nombre) → (por dónde se vio, cuándo)
             "owned": 0, "unowned": 0, "box_queries": 0, "seen": 0, "kept": 0}
 
@@ -161,13 +164,17 @@ def note(uid, packet: bytes, now: float | None = None, quiet: bool = False, rela
     if not q:
         return
     with _lock:
-        if relay or uid in _state["forwarders"] or \
-                uid in _state["also"] and not (uid == 0 and _state["docker_root"] and _marked(now)):
+        if relay or uid in _state["forwarders"] or uid in _state["also"] or uid == 0 and _coming():
             dnstunnel.note_sent(packet, now)       # su respuesta puede llegar antes de saber de quién es
             _hold(uid, q, packet, now, quiet, relay=relay)
             return
         dnstunnel.note_query(uid, packet, now, quiet=quiet)
         remember(q[1], uid, now, True)
+
+
+def _coming() -> bool:
+    """¿Está llegando un contenedor? Aún no se sabe si algo de este host pregunta por él."""
+    return _state["woken"] or _state["gap"] is not None
 
 
 def note_box(iif, mac, packet: bytes, now: float | None = None) -> None:
@@ -276,6 +283,8 @@ def _fallback(held: dict):
     docker = not _marked(held["at"]) and (_arriving(held["at"]) or
                                           _state["embedded"] and (missed or not _state["boxes_ok"]))   # también por el stub local
     helper = _state["root_forwards"] or _state["helper_root"] and (missed or not _state["clients_ok"])
+    if via in _state["shared"] and (missed or not _state["boxes_ok"] or _state["left_out"]):
+        return UNOWNED + (dnstunnel._user(via) or str(via))    # puede ser de un contenedor que sale con esa cuenta
     if via == 0 and (docker or helper and not _loop(held["packet"])):
         return UNOWNED + "root"
     return via
@@ -410,13 +419,13 @@ def _pull(ask, mono: float, now: float) -> None:
                     _event(ev, ev["at"] / 1e9 + shift)
                 except (KeyError, TypeError, ValueError, IndexError, struct.error) as err:
                     vitals.swallowed("dnsowner.event", err)
-        lost = int(got.get("lost") or 0)
-        if lost > _state["lost"]:                  # entre la vez anterior y esta faltan registros
+        lost, last = int(got.get("lost") or 0), int(got.get("last") or 0)
+        if lost > (_state["lost"] if last >= _state["since"] else 0):    # faltan registros; si el gate empezó de nuevo, su cuenta también
             if before > _state["lost_until"]:
                 _state["lost_from"] = before
             _state["lost_until"] = now
         told = int(got.get("boxes") or 0) + int(got.get("gone") or 0)
-        _state.update(since=int(got.get("last") or 0), clients_ok=bool(got.get("clients")), lost=lost,
+        _state.update(since=last, clients_ok=bool(got.get("clients")), lost=lost,
                       boxes_ok=bool(got.get("can_box")) and told >= len(boxes), gate_why=got.get("why") or {})
         if told < len(boxes) and "boxes" not in req:
             _state["sent"] = None                  # el gate volvió a empezar: se le dicen otra vez
@@ -489,6 +498,15 @@ def _running() -> dict[str, tuple[int, str]]:
         except OSError:                            # terminó entre medias
             continue
     return out
+
+
+def _uids_of(pid: int) -> set[int]:
+    """La cuenta de ese proceso de un contenedor, y root: lo demás que arranque dentro puede ser de cualquiera de las dos."""
+    from arx.modules import containers
+    try:
+        return {0, os.stat(f"{containers.PROC_ROOT}/{pid}").st_uid}
+    except OSError:                                # terminó entre medias
+        return {0}
 
 
 def _cgroup_ids(box: str, most: int = 64) -> list[int]:
@@ -603,9 +621,12 @@ def arrived(mono: float | None = None, now: float | None = None) -> bool:
         _state.update(woken=False, light_at=mono)
     elif mono - _state["news_at"] < NEWS_S:
         return False
-    elif not old and _state["gap"] is None and not _state["manager"] and _watched():
-        _state.update(news_at=mono, checked=now)   # el núcleo habría avisado
-        return False
+    elif not old and _state["gap"] is None and not _state["manager"]:
+        if _watched():
+            _state.update(news_at=mono, checked=now)   # el núcleo habría avisado
+            return False
+        if mono - _state["news_at"] < IDLE_S and not any(os.path.exists(p) for p in MANAGER_PATHS):
+            return False
     try:
         news = {p: old.get(p, (0, mono)) for p in _scopes()}
     except OSError as err:                         # no se pudo mirar: vale lo de la vez anterior
@@ -650,6 +671,7 @@ def look() -> None:
     seen_here = {ns for ns, (n, *_x) in boxnet._state["who"].items() if n in cables}
     service = {u for u in held if 0 < u < 1000 or 61184 <= u <= 65519}    # el resto, cuentas de personas: responden de lo suyo
     also, boxes, ids, crowd, relays, embedded, tables = held - service - {0}, {}, {}, set(), set(), False, {}
+    shared: set[int] = set()
     running = _running()
     for box, (pid, ns) in sorted(running.items()):
         try:
@@ -658,6 +680,8 @@ def look() -> None:
                 ids[n] = owner
         except OSError:
             continue
+        if ns == here:                             # lo que manda sale por las reglas del host, con la cuenta de cada proceso suyo
+            shared |= _uids_of(pid)
         if ns not in tables:
             net = f"{containers.PROC_ROOT}/{pid}/net"
             tables[ns] = ([] if ns == here else
@@ -682,6 +706,7 @@ def look() -> None:
         boxes[p] = ids[ino] = owner
     kept = dict(sorted(boxes.items())[:BOXES_MAX])
     docker = os.path.exists(DOCKER_SOCK)
+    also |= shared
     if 0 in held or root_helper or embedded or docker:
         also.add(0)
     gone = {n: x for n, x in _state["gone"].items() if mono - x[1] < GONE_S and n not in ids}
@@ -691,7 +716,7 @@ def look() -> None:
         _state.update(forwarders=frozenset(fwd | service), also=frozenset(also), root_forwards=0 in held,
                       helper_root=root_helper, embedded=embedded, boxes=kept, left_out=len(boxes) - len(kept), ids=ids,
                       crowd=frozenset(crowd), relays=frozenset(relays), sent=None, young=young, gone=gone, manager=docker,
-                      docker_root=0 not in held and not root_helper)
+                      shared=frozenset(shared))
     _count()
 
 

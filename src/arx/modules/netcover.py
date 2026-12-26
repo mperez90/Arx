@@ -292,6 +292,10 @@ def dispatch(items: list[tuple], now: float | None = None) -> bool:
     return urgent
 
 
+SO_RCVBUFFORCE = getattr(socket, "SO_RCVBUFFORCE", 33)   # x86_64 y arm64 (asm-generic)
+RCVBUF = 8 * 1024 * 1024   # cada paquete ocupa su propio búfer; solo gasta memoria mientras hay cola
+
+
 def _subscribe() -> socket.socket:
     sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, dnswatch.NETLINK_NETFILTER)
     sock.bind((0, 0))
@@ -307,10 +311,12 @@ def _subscribe() -> socket.socket:
         dnswatch._config_checked(sock, socket.AF_UNSPEC, GROUP, attr(dnsearly.NFULA_CFG_QTHRESH, struct.pack("!I", 1)))
     except OSError as _err:
         vitals.swallowed("netcover._subscribe", _err)
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
-    except OSError:
-        pass
+    for opt in (SO_RCVBUFFORCE, socket.SO_RCVBUF):   # con SO_RCVBUF el núcleo lo recorta a rmem_max; root puede pedirlo entero
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, RCVBUF)
+            break
+        except OSError:
+            continue
     sock.settimeout(1.0)
     return sock
 
@@ -519,7 +525,7 @@ def _nested(slices: list[str]) -> None:
 def install() -> dict:
     """Las reglas de las tres partes, cada una por su cuenta (una que el kernel no admita no tumba a las otras). Con
     `socket cgroupv2` si se puede; si no, sin él."""
-    from arx.modules import beacon, cgnames, dnstunnel, imds, response
+    from arx.modules import beacon, cgnames, dnsowner, dnstunnel, imds, response
     if not response._nft_setup():
         return {"imds": False, "dns": False, "beacon": False, "cgroup": False}
     got = {}
@@ -531,6 +537,7 @@ def install() -> dict:
         ok = _nft_text(imds.rules_text(_known(), GROUP, cgroup_key=False))
     got["imds"] = ok
     quiet = dnstunnel.quiet_uids()
+    dnsowner.unmarked()   # antes de que haya reglas: lo que cuenten sin las de los servicios no se da por de root
     ok = _nft_text(dnstunnel.rules_text(_known(), GROUP, cgroup_key=cg, quiet=quiet))
     if not ok and cg:
         ok = _nft_text(dnstunnel.rules_text(_known(), GROUP, cgroup_key=False, quiet=quiet))
@@ -555,9 +562,8 @@ def install() -> dict:
     got["volume"] = _nft_text(volume.rules_text(_known(), cgroup_key=cg)) or \
         (cg and _nft_text(volume.rules_text(_known(), cgroup_key=False)))
     got["boxes"] = _nft_text(volume.box_rules_text(_known()))   # 0.1.3: y lo que mandan los contenedores con su propia red
-    from arx.modules import dnsowner   # 0.1.3: y lo que preguntan al DNS
-    got["dnsbox"] = _nft_text(dnsowner.rules_text(_known(), GROUP))
-    dnsowner.unmarked()
+    got["dnsbox"] = _nft_text(dnsowner.rules_text(_known(), GROUP))   # 0.1.3: y lo que preguntan al DNS
+    dnsowner._state["relay_due"] = True   # quien escucha pudo mirarlo entre medias, aún sin reglas
     from arx.modules import udpwatch   # 0.1.3: el UDP que no es DNS, hora ni HTTP/3 (detrás de `boxes`, que pone sus interfaces)
     got["udp"] = _nft_text(udpwatch.rules_text(_known(), cgroup_key=cg)) or \
         (cg and _nft_text(udpwatch.rules_text(_known(), cgroup_key=False)))

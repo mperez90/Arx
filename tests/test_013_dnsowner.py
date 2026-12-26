@@ -94,14 +94,42 @@ class Managers(Base):
         self.settle(NOW + 2)
         self.assertEqual(self.owners(), {WEB: (1, 1, False), "unowned:root": (1, 1, True)})
 
-    def test_the_rest_of_root_is_its_own_at_once(self):
+    def test_the_rest_of_root_is_its_own(self):
         self.marked({self.DOCKER: 7}, NOW - 60)
-        dnsowner._state.update(also=frozenset({0}), docker_root=True, embedded=True, boxes_ok=False, gap=NOW - 1)
+        dnsowner._state.update(also=frozenset({0}), embedded=True, boxes_ok=False, gap=NOW - 1)
         dnsowner.note(0, query("own.shop.example", 1), NOW)
+        self.settle(NOW + 2)
         self.assertEqual(self.owners(), {0: (1, 1, False)})
 
+    def test_a_container_on_the_network_of_the_host_is_who_asked(self):
+        self.marked({self.DOCKER: 7}, NOW - 60)
+        dnsowner._state.update(also=frozenset({0}), shared=frozenset({0}), checked=NOW + 90)
+        for i in range(20):
+            packet = query(f"h{i}.shop.example", i)
+            dnsowner.note(0, packet, NOW)                        # la regla de salida del host
+            dnsowner._of_box(WEB, packet, NOW + 0.1, "gate")     # el gate, en el cgroup del contenedor
+        dnsowner.note(0, query("own.other.example", 90), NOW)
+        self.settle(NOW + 2)
+        self.assertEqual(self.owners(), {WEB: (20, 20, False), 0: (1, 1, False)})
+
+    def test_with_records_missing_its_account_is_not_the_owner(self):
+        self.marked({self.DOCKER: 7}, NOW - 60)
+        for i, why in enumerate(({"boxes_ok": False}, {"left_out": 1}, {"lost_from": NOW - 1, "lost_until": NOW + 1})):
+            dnsowner._state.update({"shared": frozenset({0}), "boxes_ok": True, "left_out": 0, "lost_until": 0.0, **why})
+            held = {"via": 0, "relay": False, "at": NOW, "packet": query("a.shop.example")}
+            self.assertEqual(dnsowner._fallback(held), "unowned:root", i)
+
+    def test_while_one_arrives_root_waits_with_any_manager(self):
+        for state in ({"woken": True}, {"gap": NOW - 1}):
+            dnsowner.reset()
+            dnsowner._state.update(state, checked=NOW - 1)
+            dnsowner.note(0, query("a.shop.example", 1), NOW)
+            self.assertEqual((self.owners(), len(dnsowner._state["wait"])), ({}, 1))
+        self.settle(NOW + 8)
+        self.assertEqual(self.owners(), {"unowned:root": (1, 1, True)})
+
     def test_while_the_rules_are_not_up_to_date_nobody_is_blamed(self):
-        dnsowner._state.update(also=frozenset({0}), docker_root=True, checked=NOW + 90)
+        dnsowner._state.update(also=frozenset({0}), checked=NOW + 90)
         self.marked({self.DOCKER: 7}, NOW)
         self.marked({self.DOCKER: 7}, NOW + 30)
         self.marked({self.DOCKER: 9}, NOW + 60)                  # volvió a arrancar entre medias
@@ -171,6 +199,28 @@ class Waking(Base):
             self.assertEqual(looks, [1])
             dnsowner.born("system.slice/docker.service")
         self.assertTrue(dnsowner._state["manager"] and dnsowner._state["woken"] and dnsowner._state["relay_due"])
+
+    def test_without_a_manager_nor_warnings_it_looks_each_minute(self):
+        looks, here = [], folder(self)
+        with mock.patch.object(dnsowner, "_scopes", lambda: looks.append(1) or set()), \
+                mock.patch.object(dnsowner, "_watched", lambda: False), mock.patch.object(dnsowner, "DOCKER_SOCK", "/nonexistent"):
+            dnsowner._state.update(manager=False)
+            with mock.patch.object(dnsowner, "MANAGER_PATHS", ("/nonexistent",)):
+                for t in range(0, 121):
+                    dnsowner.arrived(float(t), NOW + t)
+            self.assertEqual(len(looks), 3)
+            self.assertEqual(dnsowner._state["checked"], NOW + 120)
+            with mock.patch.object(dnsowner, "MANAGER_PATHS", (here,)):
+                dnsowner.arrived(123.0, NOW + 123)
+        self.assertEqual(len(looks), 4)
+
+    def test_what_is_missing_is_told_after_the_gate_starts_again(self):
+        reply = {"ok": True, "events": [], "last": 500, "clients": True, "can_box": True, "boxes": 0, "lost": 9}
+        dnsowner._pull(lambda req: reply, 100.0, NOW)
+        dnsowner._pull(lambda req: reply, 105.0, NOW + 5)
+        self.assertEqual(dnsowner._state["lost_until"], NOW)
+        dnsowner._pull(lambda req: {**reply, "last": 3, "lost": 2}, 110.0, NOW + 10)
+        self.assertEqual(dnsowner._state["lost_until"], NOW + 10)
 
     def test_without_containers_the_gate_is_asked_once(self):
         asked = []
@@ -267,6 +317,41 @@ class Gate(unittest.TestCase):
 
 
 class Delivery(Base):
+    def asked(self, refuse=()):
+        from arx.modules import dnswatch, netcover
+        got, sock = [], mock.Mock()
+
+        def option(level, opt, value):
+            if opt in refuse:
+                raise PermissionError(1, "x")
+            got.append((opt, value))
+        sock.setsockopt.side_effect = option
+        with mock.patch.object(netcover.socket, "socket", lambda *a: sock), mock.patch.object(dnswatch, "_config", lambda *a: None), \
+                mock.patch.object(dnswatch, "NETLINK_NETFILTER", 12), \
+                mock.patch.object(netcover.socket, "AF_NETLINK", 16, create=True), \
+                mock.patch.object(dnswatch, "_config_checked", lambda *a: None):
+            netcover._subscribe()
+        return got
+
+    def test_the_queue_does_not_depend_on_the_limit_of_the_system(self):
+        self.assertEqual(self.asked(), [(netcover.SO_RCVBUFFORCE, netcover.RCVBUF)])
+        self.assertEqual(self.asked({netcover.SO_RCVBUFFORCE}), [(socket.SO_RCVBUF, netcover.RCVBUF)])
+
+    def test_nothing_is_counted_before_what_was_known_is_dropped(self):
+        from arx.modules import beacon, imds, response
+        self.addCleanup(netcover._state.update, dict(netcover._state))
+        self.addCleanup(beacon._state.update, dict(beacon._state))
+        order = []
+        with mock.patch.object(response, "_nft_setup", lambda: True), mock.patch.object(netcover, "_known", lambda: ""), \
+                mock.patch.object(netcover, "_nft_text", lambda text: True), mock.patch.object(imds, "rules_text", lambda *a, **k: ""), \
+                mock.patch.object(netcover, "_dns_quiet_sync", lambda **k: None), \
+                mock.patch.object(response, "tracking_epoch", lambda: 1), \
+                mock.patch.object(dnsowner, "unmarked", lambda: order.append("unmarked") or dnsowner._state.update(relay_due=False)), \
+                mock.patch.object(dnstunnel, "rules_text", lambda *a, **k: order.append("rules") or ""):
+            netcover.install()
+        self.assertEqual(order[:2], ["unmarked", "rules"])
+        self.assertTrue(dnsowner._state["relay_due"])
+
     def test_each_packet_is_delivered_as_it_passes(self):
         from arx.modules import dnsearly, dnswatch, netcover
         asked = []
@@ -680,6 +765,16 @@ class Look(unittest.TestCase):
         self.assertEqual(s["forwarders"], {120, 133})
         self.assertEqual(s["also"], {0, 1500})
         self.assertEqual((s["ids"], list(s["boxes"].values()), s["embedded"]), ({321: WEB}, [WEB], True))
+        self.assertEqual(s["shared"], frozenset())
+        os.unlink(f"{root}/50/ns/net")
+        os.symlink("net:[1]", f"{root}/50/ns/net")               # con la red del host
+        with mock.patch.object(containers, "PROC_ROOT", root), mock.patch.object(integrity, "local_accounts", lambda: [account]), \
+                mock.patch.object(boxnet, "_owner", lambda pid: (WEB, "web")), mock.patch.object(dnsowner, "_count", lambda: None), \
+                mock.patch.object(dnsowner, "_cgroup_ids", lambda box: [321]), mock.patch.object(dnsowner, "DOCKER_SOCK", "/nonexistent"):
+            dnsowner.look()
+        self.assertEqual(s["shared"], {0, os.stat(root).st_uid})
+        self.assertLessEqual(s["shared"], s["also"])
+        self.assertEqual(list(s["boxes"].values()), [WEB])
 
 
 class Status(unittest.TestCase):
