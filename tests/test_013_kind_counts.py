@@ -98,6 +98,79 @@ class Counting(Base):
         self.assertEqual(self.m.by_kind(7), {"webshell_file": {"seen": 0, "accepted": 0, "reverted": 1}})
 
 
+class WithoutItsTypeInTheVault(Base):
+    """Una entrada de la cuarentena anterior a que se guardara el tipo: lo dice el registro sellado, o se cuenta aparte."""
+
+    def kept(self, name="x.php", **more):
+        self.f = Path(self.d) / name
+        self.f.write_text("<?php ?>")
+        return os.path.basename(str(self.r.quarantine_file(str(self.f), restorable=True, **more)))
+
+    def back(self, qid, **by):
+        self.r.restore_quarantined(qid, **by)
+        self.assertTrue(self.f.exists())
+        return {k: n["reverted"] for k, n in self.m.by_kind(7).items() if n["reverted"]}, \
+            self.m.compute(7)["reverted_untyped"]
+
+    def test_the_incident_that_names_it_says_the_type(self):
+        q = self.kept()
+        self.r.record({"kind": "incident", "finding_kind": "listen_ports", "detail": f"/srv/{q}", "status": "visto"})
+        self.r.record({"kind": "incident", "finding_kind": "webshell_file", "status": f"movido: {q} (arx restore)"})
+        self.assertEqual(self.back(q, by_hand=True), ({"webshell_file": 1}, 0))
+
+    def test_what_a_person_authorized_takes_the_type_of_its_incident(self):
+        self.r.record({"kind": "incident", "finding_kind": "webshell_file", "detail": "guion en /srv/x.php", "status": "espera"})
+        q = self.kept()
+        self.r.record({"kind": "tier2_executed", "detail": "guion en /srv/x.php", "result": f"movido: {q}"})
+        self.assertEqual(self.back(q, by_hand=True), ({"webshell_file": 1}, 0))
+
+    def test_what_the_operator_did_takes_the_type_of_its_incident(self):
+        self.r.record({"kind": "incident", "finding_kind": "webshell_file", "fp": "abc123", "detail": "uno"})
+        self.r.record({"kind": "incident", "finding_kind": "listen_ports", "fp": "def456", "detail": "otro"})
+        q = self.kept()
+        self.r.record({"kind": "ai_action", "fp": "abc123", "detail": "uno", "result": f"movido: {q}"})
+        self.assertEqual(self.back(q, by_hand=True), ({"webshell_file": 1}, 0))
+
+    def test_the_same_mark_or_the_same_path_say_it_when_no_line_names_it(self):
+        self.r.record({"kind": "incident", "finding_kind": "intrusion", "fp": "intrusion:ana"})
+        self.assertEqual(self.back(self.kept(bfp="intrusion:ana"), by_hand=True), ({"intrusion": 1}, 0))
+        self.r.record({"kind": "incident", "finding_kind": "integrity", "target": {"path": str(self.f)}})
+        self.f.unlink()
+        self.assertEqual(self.back(self.kept(), by_hand=True), ({"integrity": 1, "intrusion": 1}, 0))
+
+    def test_two_types_for_its_path_say_none(self):
+        for kind in ("integrity", "webshell_file"):
+            self.r.record({"kind": "incident", "finding_kind": kind, "target": {"path": str(Path(self.d) / "x.php")}})
+        self.assertEqual(self.back(self.kept(), by_hand=True), ({}, 1))
+
+    def test_a_line_with_no_seal_says_nothing(self):
+        q = self.kept()
+        self.r.record({"kind": "incident", "finding_kind": "listen_ports", "status": "visto"})
+        with (self.config.state_dir() / "incidents.jsonl").open("a") as f:
+            f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "kind": "incident",
+                                "finding_kind": "webshell_file", "status": q}) + "\n")
+        self.assertEqual(self.back(q, by_hand=True), ({}, 1))
+
+    def test_with_nothing_on_record_it_is_counted_apart_and_said(self):
+        from arx import telemetry
+        self.assertEqual(self.back(self.kept(), by_hand=True), ({}, 1))
+        with mock.patch("builtins.print") as out:
+            self.m.run(7)
+        printed = "\n".join(str(a) for c in out.call_args_list for a in c.args)
+        self.assertIn("devueltos por ti, sin tipo de hallazgo en el registro  1", printed)
+        self.assertEqual(telemetry._noise(7)["reverted_untyped"], 1)
+
+    def test_what_arx_puts_back_by_itself_is_not_counted(self):
+        self.assertEqual(self.back(self.kept()), ({}, 0))
+
+    def test_undo_by_its_id_counts_too(self):
+        q = self.kept()
+        self.r.record({"kind": "incident", "finding_kind": "webshell_file", "status": f"movido: {q}"})
+        ok, msg = self.r.undo(q)
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.m.by_kind(7)["webshell_file"]["reverted"], 1)
+
+
 class Report(Base):
     def test_the_report_has_the_counters_and_what_show_prints_is_what_is_sent(self):
         from arx import telemetry
@@ -159,6 +232,11 @@ class Collector(unittest.TestCase):
     def test_the_digest_names_the_types_most_often_refuted(self):
         text = self.c.summarize([self.report(1, port={"seen": 5, "accepted": 2, "reverted": 1})], "t")
         self.assertRegex(text, r"port +seen 5 · accepted 2 · reverted 1")
+        self.assertNotIn("type not on record", text)
+
+    def test_the_digest_says_what_was_undone_with_no_type(self):
+        reports = [dict(self.report(i), noise={"reverted_untyped": n}) for i, n in ((1, 2), (2, 1), (3, "x"))]
+        self.assertIn("undone, type not on record: 3", self.c.summarize(reports, "t"))
 
 
 if __name__ == "__main__":

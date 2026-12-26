@@ -141,6 +141,9 @@ def compute(days: int = 7, now: datetime | None = None) -> dict:
         "accounts_locked_by_model": sum(e.get("kind") == "identity_contained" and bool(e.get("verdict"))
                                         for e in window),
         "high_by_kind": dict(sorted(by_kind.items())),
+        # lo que devolvió una persona de la cuarentena y ni su entrada ni el registro dicen por qué tipo salió: aparte,
+        # para que by_kind no lo pierda en silencio
+        "reverted_untyped": sum(e.get("kind") == "quarantine_restored" and e.get("finding_kinds") == [] for e in window),
         "sweep_failures": _sweep_failures(window),
         **_verdict_numbers(days, now),
         "target_fp_per_day": TARGET_FP_PER_DAY,
@@ -210,6 +213,8 @@ def run(days: int = 7, as_json: bool = False) -> int:
     if m["accounts_locked_by_model"]:
         print(tr("  accounts locked by the model  {accounts_locked_by_model}",
                  accounts_locked_by_model=m['accounts_locked_by_model']))
+    if m["reverted_untyped"]:
+        print(tr("  put back by you, with no finding type on record  {n}", n=m["reverted_untyped"]))
     if m["model_verdicts_asked"]:
         print(tr("  model verdicts        {valid}/{asked} valid  ({absent} missing)",
                  valid=m['model_verdicts_valid'], asked=m['model_verdicts_asked'],

@@ -1004,10 +1004,52 @@ def _not_restored(dest: str, e: OSError) -> str:
         "the path goes through a link someone else controls") if isinstance(e, safepath.UnsafePath) else e.strerror)
 
 
-def restore_quarantined(qid: str) -> str | None:
+def _named(e: dict, qid: str) -> bool:
+    """¿Dice esa línea del registro que lo hecho dejó esta entrada en la cuarentena? Por lo que Arx contó que hizo; no por
+    `detail`, que puede llevar el nombre de un fichero ajeno."""
+    return any(qid in str(e.get(k) or "") for k in ("status", "result"))
+
+
+def _kind_on_record(qid: str, meta: dict) -> str | None:
+    """El tipo de hallazgo por el que Arx apartó un fichero cuya entrada no lo lleva (las anteriores a que se guardara),
+    según las líneas selladas del registro: el incidente o la acción que nombra la entrada; si no, el incidente de su
+    misma huella; si no, los de esa misma ruta de antes de apartarlo, si todos son de un tipo. None si no consta."""
+    from arx import kinds
+    from arx.modules import logchain
+    log, acted = _base._incidents_path(), ("tier2_executed", "ai_action")
+    path, bfp, at = meta.get("quarantined_from"), meta.get("bfp"), str(meta.get("at") or "")
+
+    def same_path(e: dict) -> bool:
+        target = e.get("target")
+        return bool(path) and isinstance(target, dict) and target.get("path") == path and str(e.get("at") or "") <= at
+
+    def same_mark(e: dict) -> bool:
+        return bool(bfp) and bfp in (e.get("fp"), e.get("bfp"))
+
+    def only(found: list[dict]) -> str | None:
+        of = {e.get("finding_kind") for e in found}
+        kind = of.pop() if len(of) == 1 else None
+        return kind if isinstance(kind, str) and kind in kinds.FINDING_KINDS else None
+
+    found = logchain.records(log, ("incident", *acted), pick=lambda e: _named(e, qid) or (
+        e.get("kind") == "incident" and (same_mark(e) or same_path(e))))
+    incidents = [e for e in found if e.get("kind") == "incident"]
+    if kind := only([e for e in incidents if _named(e, qid)]):
+        return kind
+    did = next((e for e in found if e.get("kind") in acted), None)
+    if did is not None:   # la acción que autorizó una persona, o la de la IA: el tipo lo dice su incidente
+        key = "fp" if did.get("fp") else "detail"
+        if did.get(key) and (kind := only(logchain.records(log, ("incident",), pick=lambda e: e.get(key) == did[key]))):
+            return kind
+    return only([e for e in incidents if same_mark(e)]) or only([e for e in incidents if same_path(e)])
+
+
+def restore_quarantined(qid: str, by_hand: bool = False) -> str | None:
     """Devuelve un fichero de la cuarentena a su sitio (la palabra la verifica el llamador).
 
-    Nunca pisa lo que haya ahora en esa ruta. None si no hay nada con ese id.
+    Nunca pisa lo que haya ahora en esa ruta. None si no hay nada con ese id. `by_hand`: lo pide una persona, por su id:
+    cuenta como deshecho en las métricas, por su tipo o, si no consta en ninguna parte, aparte (metrics.compute). Lo que
+    devuelve una orden de Arx que se deshace a sí misma no.
     """
     from arx.modules import safepath
     with config.locked():
@@ -1056,11 +1098,18 @@ def restore_quarantined(qid: str) -> str | None:
         del manifest[q]
         config.write_json(vault._vault_manifest_path(), manifest)
     done = tr("restored to {dest}", dest=printable(dest))
+    kind = meta.get("kind")
+    if not kind and by_hand:
+        try:
+            kind = _kind_on_record(qid, meta)
+        except Exception as _err:  # noqa: BLE001 - ya está devuelto: sin tipo, se cuenta aparte
+            from arx.modules import vitals
+            vitals.swallowed("response._kind_on_record", _err)
     if meta.get("bfp"):  # E5: lo devolviste tú; si el mismo fichero vuelve a aparecer, se avisa sin moverlo
         from arx.ai import decisions
-        decisions.record_reverted(meta["bfp"], "restore", detail=dest, kind=meta.get("kind"))
+        decisions.record_reverted(meta["bfp"], "restore", detail=dest, kind=kind)
     _base.record({"kind": "quarantine_restored", "detail": dest, "result": done,
-                  **({"finding_kinds": [meta["kind"]]} if meta.get("kind") else {})})
+                  **({"finding_kinds": [kind] if kind else []} if kind or by_hand else {})})
     return done
 
 
