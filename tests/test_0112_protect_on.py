@@ -8,8 +8,12 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import json  # noqa: E402
+import subprocess  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import unittest  # noqa: E402
+from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -135,6 +139,137 @@ class WhatTheRestartedGuardianFinds(unittest.TestCase):
         done = self.turn_on(reread_by_someone=True)
         self.assertEqual([d for d in done if isinstance(d, tuple)],
                          [("arx.service", 1, True), ("arx.service", 0, False), ("arx-gate.service", 0, True)])
+
+
+class RenewedWhileStillOff(unittest.TestCase):
+    """Lo que arrancó con la autoprotección puesta y sigue en marcha después de apagarla se reinicia antes de volver a
+    encenderla; lo demás se reinicia como siempre, ya encendida."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.done, self.said, self.disk = [], [], {"protect": {"enabled": False}, "n": 1}
+        self.procs = {"arx.service": [4001, 700], "arx-gate.service": [4002, 701]}
+        self.hangs, self.comes_back = set(), True
+        for target, name, value in (
+                (selfprotect.config, "run_dir", lambda: Path(self.dir.name)),
+                (selfprotect.config, "load_config_disk", lambda: json.loads(json.dumps(self.disk))),
+                (selfprotect.config, "load_config", lambda: dict(self.disk)),
+                (selfprotect.config, "save_config", self.save),
+                (selfprotect, "_stat", lambda pid: next(((1, b) for p, b in self.procs.values() if p == pid), None)),
+                (selfprotect, "_systemd_main", lambda unit: self.procs[unit][0]),
+                (selfprotect.runcmd, "run", self.run_cmd),
+                (selfprotect, "_put_dropins", lambda: True),
+                (selfprotect, "write_dropin", lambda: self.done.append("reload") or True),
+                (selfprotect, "stop_refused", lambda units=None: (True, []) if units is None else (False, [])),
+                (selfprotect, "_wait_gate_set", lambda *a, **k: True),
+                (selfprotect, "_wait_guard_registered", lambda *a, **k: True),
+                (selfprotect, "_protect_in_force", lambda *a, **k: None),
+                (selfprotect.time, "sleep", lambda s: None),
+                (selfprotect, "RENEW_WAIT_S", 0.2)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self._renew = selfprotect._renew_while_off
+        p = mock.patch.object(selfprotect, "_renew_while_off", lambda: self._renew(0.2, lambda s: None))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def save(self, cfg, *a, **k):
+        self.disk = cfg
+        self.done.append("on" if cfg["protect"]["enabled"] else "off")
+
+    def started(self, unit, protected):
+        """Como en su proceso, al poner su manejador de SIGTERM."""
+        with mock.patch.object(selfprotect.os, "getpid", lambda: self.procs[unit][0]):
+            selfprotect._note_start(unit, protected)
+
+    def run_cmd(self, argv, **kw):
+        if argv[:2] != ["systemctl", "try-restart"]:
+            return mock.Mock(returncode=0, stdout="")
+        unit = argv[2]
+        self.done.append(unit)
+        if unit in self.hangs:
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        self.procs[unit] = [self.procs[unit][0] + 10, self.procs[unit][1] + 10]
+        if self.comes_back:
+            self.started(unit, self.disk["protect"]["enabled"])
+        return mock.Mock(returncode=0, stdout="")
+
+    def turn_on(self):
+        with mock.patch("builtins.print", lambda *a, **k: self.said.append(" ".join(map(str, a)))):
+            return selfprotect.run(mock.Mock(protect_cmd="on", minutes=5))
+
+    def test_what_started_protected_is_renewed_before_it_is_on(self):
+        for unit in self.procs:
+            self.started(unit, True)
+        self.assertEqual(self.turn_on(), 0)
+        self.assertEqual(self.done, ["arx.service", "arx-gate.service", "on", "arx.service", "arx-gate.service",
+                                     "reload"])
+        self.assertTrue(all(selfprotect._started_protected(u) for u in self.procs))
+
+    def test_only_the_one_that_did(self):
+        self.started("arx.service", False)
+        self.started("arx-gate.service", True)
+        self.assertEqual(self.turn_on(), 0)
+        self.assertEqual(self.done, ["arx-gate.service", "on", "arx.service", "arx-gate.service", "reload"])
+
+    def test_without_a_note_or_with_one_of_another_process_as_always(self):
+        for note in (False, True):
+            with self.subTest(note=note):
+                self.done, self.disk = [], {"protect": {"enabled": False}}
+                if note:
+                    for unit in self.procs:
+                        self.started(unit, True)
+                    self.procs = {u: [p, b + 1] for u, (p, b) in self.procs.items()}
+                self.assertEqual(self.turn_on(), 0)
+                self.assertEqual(self.done, ["on", "arx.service", "arx-gate.service", "reload"])
+
+    def test_what_changed_in_the_file_meanwhile_is_kept(self):
+        self.started("arx.service", True)
+        run_cmd = self.run_cmd
+
+        def changed(argv, **kw):
+            self.disk = {**self.disk, "n": 2}
+            return run_cmd(argv, **kw)
+        with mock.patch.object(selfprotect.runcmd, "run", changed):
+            self.assertEqual(self.turn_on(), 0)
+        self.assertEqual(self.disk["n"], 2)
+
+    def test_it_stays_off_if_they_cannot_be_renewed(self):
+        for how in ("hangs", "never back"):
+            with self.subTest(how=how):
+                self.done, self.said = [], []
+                self.hangs, self.comes_back = ({"arx.service"} if how == "hangs" else set()), how == "hangs"
+                self.started("arx.service", True)
+                self.assertEqual(self.turn_on(), 1)
+                self.assertEqual(self.done, ["arx.service"])
+                self.assertFalse(self.disk["protect"]["enabled"])
+                self.assertIn("arx.service", self.said[0])
+                self.assertIn("sigue apagada", self.said[-1])
+
+    def test_on_but_a_restart_did_not_finish_is_not_a_done(self):
+        self.hangs = {"arx-gate.service"}
+        self.assertEqual(self.turn_on(), 1)
+        self.assertTrue(self.disk["protect"]["enabled"])
+        self.assertIn("arx-gate.service", self.said[0])
+        self.assertFalse([x for x in self.said if x.startswith("✓")])
+
+    def test_already_on_nothing_is_restarted(self):
+        self.disk["protect"]["enabled"] = True
+        self.started("arx.service", True)
+        self.assertEqual(self.turn_on(), 0)
+        self.assertEqual(self.done, ["on", "reload"])
+
+    def test_the_stop_handler_leaves_the_note(self):
+        with mock.patch.object(selfprotect.os, "getpid", lambda: 4001), \
+                mock.patch.object(selfprotect, "_POLICIES", []), mock.patch.object(selfprotect.signal, "signal"):
+            for enabled in (True, False):
+                with self.subTest(enabled=enabled):
+                    pol = selfprotect.StopPolicy({"protect": {"enabled": enabled}}, unit="arx.service")
+                    pol.install()
+                    self.addCleanup(pol.close)
+                    self.assertIs(selfprotect._started_protected("arx.service"), enabled)
 
 
 class WhatIsMissingIsSaidForWhatItIs(_Replay):

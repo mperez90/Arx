@@ -188,11 +188,12 @@ class TheRunner(unittest.TestCase):
                 "s = importlib.util.spec_from_file_location('rt', 'scripts/run_tests.py')\n"
                 "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
                 "sys.path.insert(0, 'src')\n"
-                "from arx.modules import fsworker, gate\n"
+                "from arx.modules import fsworker, fusefence, gate\n"
                 "with tempfile.TemporaryDirectory() as d:\n"
                 "    m._count_fds('uno')\n"
                 "    [gate._write_events([{'a': 1}], os.path.join(d, str(n))) for n in range(5)]\n"
                 "    fsworker.call({'op': 'stat', 'path': d})\n"
+                "    fusefence._changed()\n"
                 "    had = len(gate._event_fds), len(fsworker._idle)\n"
                 "    m._count_fds(None)\n"
                 "print(had, len(gate._event_fds), len(fsworker._idle), m._FDS_WHAT if m._FDS else {})\n")

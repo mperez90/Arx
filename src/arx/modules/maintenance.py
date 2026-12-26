@@ -90,9 +90,7 @@ def _scope_launch(argv: list[str], cwd: str | None, env: dict | None) -> tuple[l
     if not runner:
         raise MaintenanceUnavailable("systemd-run is unavailable inside arx.service")
     # 0.1.2 · apagado: con el disco en reposo (un apagado en curso, o los directorios de Arx aún sin volver a montarse
-    # tras uno cancelado) no se crea ningún scope: su BindsTo=arx.service arrastraría las dependencias de arx.service
-    # (sysinit.target, local-fs.target), y con un montaje que no puede volver, local-fs.target fallaría y su OnFailure=
-    # pondría el sistema en modo de emergencia. La operación espera a que vuelva el disco.
+    # tras uno cancelado) no se crea ningún scope: la operación espera a que vuelva el disco.
     from arx import config
     if config.disk_resting():
         raise MaintenanceUnavailable("the disk is at rest (a shutdown, or Arx's directories not mounted yet)")
@@ -106,8 +104,11 @@ def _scope_launch(argv: list[str], cwd: str | None, env: dict | None) -> tuple[l
     launch = [
         runner, "--system", "--scope", "--quiet", "--collect",
         f"--unit={scope}", f"--slice={SLICE}", f"--working-directory={cwd}",
-        "--property=BindsTo=arx.service", "--property=After=arx.service",
-        "--property=TimeoutStopSec=15",
+        # se para con el guardián (PartOf=), sin pedir su arranque ni esperar su turno: con BindsTo= y After=, un
+        # trabajo pendiente sobre arx.service (una parada o un reinicio que el guardián niega) dejaba esperando cada
+        # consulta al sistema de paquetes, o systemd la rechazaba. Los de un guardián que murió sin que systemd lo
+        # parase los quita el siguiente al arrancar (stop_left)
+        "--property=PartOf=arx.service", "--property=TimeoutStopSec=15",
     ]
     # En la línea de órdenes solo lo que no es secreto (_ENV_KEYS, LC_*): la ve cualquiera en /proc/<pid>/cmdline y
     # auditd la guarda. Lo demás del entorno preparado (el proxy del sistema, que puede llevar usuario y clave) lo hereda
@@ -399,8 +400,14 @@ def _scope_not_created(stderr) -> bool:
     return _first_line(stderr).startswith("Failed to ")
 
 
-def stop_all() -> list[str]:
-    """Detiene scopes internos que hubieran sobrevivido a una versión anterior o a un fallo."""
+def stop_left() -> list[str]:
+    """Al arrancar el guardián: los scopes que dejó en marcha otro anterior (los de este llevan su pid en el nombre)."""
+    return stop_all(keep=f"arx-maint-{os.getpid()}-")
+
+
+def stop_all(keep: str | None = None) -> list[str]:
+    """Detiene scopes internos que hubieran sobrevivido a una versión anterior o a un fallo (menos los que empiezan por
+    `keep`)."""
     try:
         result = runcmd.run(
             ["systemctl", "list-units", "--type=scope", "--all", "--plain", "--no-legend"],
@@ -411,7 +418,8 @@ def stop_all() -> list[str]:
     if result.returncode == 0:
         for line in textlines(result.stdout):
             fields = line.split()
-            if fields and fields[0].startswith("arx-maint-") and fields[0].endswith(".scope"):
+            if fields and fields[0].startswith("arx-maint-") and fields[0].endswith(".scope") \
+                    and not (keep and fields[0].startswith(keep)):
                 names.append(fields[0])
     for name in names:
         try:
