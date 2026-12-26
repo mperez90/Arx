@@ -1679,6 +1679,19 @@ def _inherit_mark(child: int, m: dict, enforce=None) -> dict | None:
     return f
 
 
+def forgive(pid: int, birth: int) -> None:
+    """La decisión final dejó seguir a ese proceso: ni él ni los de su misma escalada llevan ya la marca (sus hijos, los de
+    ahora y los que vengan, no se paran por venir de ella)."""
+    m = _marked.get(pid)
+    if not m or m.get("birth") != birth:
+        return
+    root = tuple(m.get("root") or (pid, birth))
+    for p, x in list(_marked.items()):
+        if p == pid or tuple(x.get("root") or (p, x.get("birth"))) == root:
+            _marked.pop(p, None)
+    _inherited.pop(root, None)
+
+
 STOP_MARKED_MAX = 64
 
 

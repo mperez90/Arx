@@ -15,7 +15,7 @@ from arx.modules import procid, recon, safepath, vitals
 from arx.modules.response import _base, actuators, blocking, freezer, intents, nft, policy
 from arx.textio import textlines
 
-CGROUP_FS = "/sys/fs/cgroup"
+CGROUP_FS = _base.CGROUP_FS
 
 
 # ── confinamiento (decisión E): el programa sigue, pero no sale a la red ──────

@@ -171,10 +171,28 @@ class WhatSystemdSays(_Fake):
         self.assertEqual(got["InactiveExitTimestampMonotonic"], "381046402")
         self.assertEqual(got["DropInPaths"], "/etc/systemd/system/x.d/a.conf /run/y.conf")
         self.assertEqual(got["InvocationID"], "6e279787545e4fcd99e7de76c2dc0f26")
-        self.assertEqual(got["ExecStopPost"], "{ path=/usr/bin/arx ; argv[]=/usr/bin/arx service stopped ; pid=77 ; }")
+        self.assertEqual(got["ExecStopPost"], "{ path=/usr/bin/arx ; argv[]=/usr/bin/arx service stopped ; ignore_errors=yes ; "
+                                               "pid=77 ; }")
         self.assertEqual(got["ExecReload"], "")
         self.assertEqual(self.sd.calls[0], ("/org/freedesktop/systemd1/unit/arx_2eservice",
                                             "org.freedesktop.systemd1.Unit"))
+
+    def test_the_orders_arx_writes_are_its_own_as_systemd_gives_them(self):
+        """Lo que el gate recibe por el socket de systemd y lo que da `systemctl show` se leen igual."""
+        from arx.modules import selfprotect
+        exe = "/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz"
+        for unit, words in (("arx.service", " guard --enforce"), ("arx-gate.service", " gate run"),
+                            ("arx-dnsearly.service", " service dns-watch")):
+            shown = {}
+            for line in selfprotect.own_unit_text(unit, exe, words.endswith("--enforce")).split("\n"):
+                key, sep, value = line.partition("=")
+                if sep and key in ("ExecStart",) + selfprotect.UNIT_EXEC_PROPS:
+                    argv = selfprotect._unit_line_words(value)
+                    shown[key] = sdbus._text(key, [(argv[0], argv, value.startswith("-"), 0, 0, 0, 0, 4242, 0, 0)])
+            self.assertIn("ExecStart", shown)
+            self.assertEqual(selfprotect.unit_foreign(unit, shown=shown), ([], []), unit)
+            shown["ExecStartPre"] = sdbus._text("ExecStartPre", [("/bin/x", ["/bin/x"], False, 0, 0, 0, 0, 0, 0, 0)])
+            self.assertEqual(selfprotect.unit_foreign(unit, shown=shown), ([], ["ExecStartPre=/bin/x"]))
 
     def test_only_the_unit_interface_if_that_is_enough(self):
         sdbus.show("arx.service", ("ActiveState",), path=self.path)

@@ -163,6 +163,33 @@ class Orders(Units):
             texts = service._units_to_refresh(service.sealed_units())
         self.assertEqual(texts, {p: self.texts[p] for p in (service.UNIT_PATH, service.DOWN_UNIT_PATH)})
 
+    def update(self):
+        quiet = mock.patch.multiple(service, _persist_audit_rules=lambda: None)
+        with mock.patch.object(service.runcmd, "run", lambda *a, **k: mock.Mock(returncode=0)), quiet, \
+                mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}):
+            self.ctl.clear()
+            return service.refresh_maintenance()
+
+    def test_an_update_brings_the_units_that_are_new_in_it(self):
+        new = (service.TXWATCH_UNIT_PATH, service.TXWATCH_TIMER_PATH, service.SCRUB_UNIT_PATH)
+        for p in new:
+            os.unlink(p)
+        config.write_json(config.state_dir() / "self.json", {p: s for p, s in self.seals().items() if p not in new})
+        self.assertEqual(self.update(), 0)
+        self.assertEqual({p: self.read(p).decode() for p in new}, {p: self.texts[p] for p in new})
+        self.assertEqual({p: self.seals()[p] for p in new}, {p: sha(self.texts[p]) for p in new})
+        self.assertIn(("enable", "--now", "arx-txwatch.timer"), self.ctl)
+        self.assertEqual([c for c in self.ctl if c[0] == "enable" and c[-1] != "arx-txwatch.timer"], [])
+        self.assertEqual(service.self_check(dropin_dirs=()), [])
+        self.assertEqual(self.update(), 0)
+        self.assertEqual(self.ctl, [])           # la siguiente ya no trae nada nuevo
+
+    def test_an_update_does_not_put_back_one_that_someone_took_away(self):
+        os.unlink(service.TXWATCH_TIMER_PATH)
+        self.assertEqual(self.update(), 0)
+        self.assertFalse(os.path.exists(service.TXWATCH_TIMER_PATH))
+        self.assertTrue([f for f in service.self_check(dropin_dirs=()) if service.TXWATCH_TIMER_PATH in f["detail"]])
+
     def test_the_gate_and_the_dns_watch_say_so_too(self):
         for mod in (gate, dnsearly):
             with self.full(), mock.patch.object(service, "_seal_extra") as seal:
