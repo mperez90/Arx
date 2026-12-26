@@ -196,7 +196,7 @@ def _parse(lines: list[str]) -> dict[str, list[dict]]:
         if kind == "startup" and at is not None:
             for w in left:
                 if w["t1"] is None:
-                    w["t1"] = max(w["t0"], min(at, seen + DEFER_MAX_S))
+                    w.update(t1=max(w["t0"], min(at, seen + DEFER_MAX_S)), cut=True)
             left = []
         seen = seen if at is None else at
         if len(parts) < 5:
@@ -359,7 +359,7 @@ def transaction(name: str, ts: float, pids=None) -> dict | None:
             open_one = open_one or w
         elif w["t1"] is None:                 # cortada: cubre lo que hizo antes de cortarse, y ya no espera nada
             if ts < end:
-                return {**w, "t1": end}
+                return {**w, "t1": end, "cut": True}
         elif ts < w["t1"] + 1.0:
             return w
     return open_one
@@ -736,7 +736,8 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
                 pending, alive = True, True
                 continue
             return "unexplained", None
-        pending = pending or window["t1"] is None  # sin línea final: aún no se sabe cuándo acaba
+        # sin línea final no se sabe cuándo acaba; si se cortó, tampoco acabó: ninguna de las dos explica nada
+        pending = pending or window["t1"] is None or bool(window.get("cut"))
         owners.setdefault(pkg.partition(":")[0], window)
         if stem not in stems:
             stems.append(stem)

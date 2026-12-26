@@ -332,8 +332,15 @@ class TransactionWindowsTests(Base):
         self.assertFalse(self.covers("foo", t + 60))
         self.assertTrue(self.covers("foo", t + 601))
 
+    def running(self, yes):
+        from arx.modules.response import policy
+        p = mock.patch.object(policy, "_package_manager_running", lambda *a, **k: yes)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_a_transaction_without_a_closing_line_is_open_and_says_so(self):
         """Sin línea final no se sabe cuándo acaba: no hay tope de tiempo que la dé por buena, decide el que mira."""
+        self.running(True)
         self.use_log(["2026-11-22 06:00:00 configure foo:amd64 2.0 <none>",
                       "2026-11-22 06:00:00 status half-configured foo:amd64 2.0"])
         t = self.p._to_epoch("2026-11-22 06:00:00")
@@ -342,6 +349,7 @@ class TransactionWindowsTests(Base):
         self.assertIsNone(self.p.transaction("foo", t + 86400)["t1"])
 
     def test_a_closed_window_that_covers_wins_over_an_open_one(self):
+        self.running(True)
         self.use_log(["2026-11-22 06:00:00 configure foo:amd64 2.0 <none>",
                       "2026-11-22 06:00:05 status installed foo:amd64 2.0",
                       "2026-11-22 06:00:30 configure foo:amd64 2.0 <none>"])  # otra, sin cerrar
@@ -481,6 +489,18 @@ class OpenTransactionTests(Base):
         got = self.s.read_auditd_events()
         self.assertEqual(len(self.high(got)), 9)
         self.assertEqual(self.s.read_auditd_events(), [])  # una vez
+
+    def test_a_run_that_never_finished_explains_nothing(self):
+        """Ni con el registro parado ni cuando el dpkg siguiente cierra lo que quedó a medias."""
+        lines = open_sudo_log()
+        later = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(T0 + 200))
+        for log in (lines, lines + [later + " startup packages configure"]):
+            with self.subTest(lines=len(log)):
+                self.now = T0 + 1
+                self.use_log(log)
+                self.assertEqual(self.info(self.feed(real_records())), [])
+                self.now = T0 + self.p.DEFER_MAX_S + 2
+                self.assertEqual(len(self.high(self.s.read_auditd_events())), 9)
 
     def test_an_event_already_older_than_the_wait_is_not_deferred(self):
         self.use_log(open_sudo_log())
