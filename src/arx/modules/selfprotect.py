@@ -274,6 +274,8 @@ EXPECT_MAX = 8
 # 0.1.2 · lim-confianza (L3-6): también los equipos de `arx remote` (remote.json): root añadía un equipo «de confianza»
 # a mano y el canal le obedecía; ahora un cambio que no anuncie alguien con cuenta es un aviso crítico y lo sensible
 # por ese canal solo vale con la lista que el gate reconoce.
+# lo que da Keeper._sealed_memory: con todo ello se compara si hay algo nuevo que sellar (_persist_if_changed)
+SEALED_KEYS = ("accounts_photo", "photos", "reseal", "returned")
 WATCHED = ("accounts", "config", "mode", "pause", "remote", "pkgseal", "pkgseal-keys", "trusttime", "maintainers")
 CHANGED_UNDER_LOCK_EVERY_S = 300   # K1: el aviso de un fichero cambiado bajo el cerrojo de una orden, como mucho tan a menudo
 # Revisión C2 de L3: el sello de los manifiestos de paquete, la copia de las llaves fijadas y la hora de confianza solo
@@ -1910,9 +1912,7 @@ def _boot_clock() -> float:
 def _stat(pid: int) -> tuple[int, int] | None:
     """(ppid, comienzo en ticks) de /proc/<pid>/stat, o None si ya no existe."""
     try:
-        with open(f"/proc/{int(pid)}/stat", "rb") as f:
-            raw = f.read().decode("utf-8", "replace")
-        rest = raw.rsplit(")", 1)[1].split()
+        rest = arxprog.stat_fields(f"/proc/{int(pid)}/stat")
         return int(rest[1]), int(rest[19])
     except (OSError, ValueError, IndexError):
         return None
@@ -3559,6 +3559,12 @@ def _cgfiles_key(root: str) -> tuple | None:
     key = []
     for unit, _role in PROTECTED_UNITS:
         where = _unit_root(unit, root)
+        seen = unit_view().look(unit, root, procs=False)
+        if seen is not None:
+            if seen[1] != 0:
+                return None
+            key.append((unit, where, seen[0]))
+            continue
         with _cg_view(where) as (r, base, _real):
             if r is None:
                 return None
@@ -4189,6 +4195,7 @@ NEWBORN_S = 10.0
 TRANSIENT_STATES = ("activating", "reloading", "deactivating")
 TRANSIENT_MAX_S = 120.0
 FOREIGN_PASSES = 5
+FOREIGN_FULL_S = 300.0      # sin nada que lo pida, el árbol de la unidad se recorre entero cada esto
 UNIT_CHECK_S = 60.0
 UNIT_EXEC_PROPS = ("ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost")
 
@@ -4202,6 +4209,68 @@ def _tgid(tid: int) -> int | None:
     except (OSError, ValueError, IndexError):
         return None
     return None
+
+
+UNIT_VIEW_BYTES = 65536
+
+
+class UnitView:
+    """El cgroup de cada unidad de Arx, con sus dos ficheros abiertos (cgroupfs.KeptFiles): cuál es (su inodo: systemd,
+    al recrearla, hace otro, y los abiertos dejan de contestar), cuántos cgroups tiene dentro y qué procesos. Lo
+    contesta el núcleo en cada pregunta; lo único que se guarda es el camino hasta él."""
+
+    def __init__(self):
+        from arx import cgroupfs
+        self.files = cgroupfs.KeptFiles()
+        self.root = None
+        self.inos: dict[str, int] = {}
+        self.lock = threading.Lock()
+
+    def _open(self, r, d: str) -> int:
+        ino = r.stat(d).st_ino
+        fd = r.open(_rel(d, "cgroup.stat"), os.O_RDONLY)
+        try:
+            if r.stat(d).st_ino != ino:
+                raise OSError(errno.EAGAIN, "the cgroup changed while it was opened", d)
+        except OSError:
+            os.close(fd)
+            raise
+        self.inos[d] = ino
+        return fd
+
+    def look(self, unit: str, root: str = CGROUP, procs: bool = True) -> tuple[int, int, list[int] | None] | None:
+        """(inodo, cgroups de dentro, procesos), o None si no se puede decir así (sin cgroup2, un árbol de prueba, un
+        fichero que no contesta): entonces se recorre."""
+        with _cg_view(_unit_root(unit, root)) as (r, base, real), self.lock:
+            if r is None or not real:
+                return None
+            if r is not self.root:
+                self.files.close()
+                self.inos.clear()
+                self.root = r
+            d = _rel(base, unit)
+            try:
+                text = self.files.read((d, "stat"), lambda: self._open(r, d), 4096)
+                if not text.startswith("nr_descendants "):
+                    return None
+                inside, pids = int(text[15:text.index("\n")]), None
+                if procs:
+                    text = self.files.read((d, "procs"), lambda: r.open(_rel(d, "cgroup.procs"), os.O_RDONLY),
+                                           UNIT_VIEW_BYTES, whole=True)
+                    if len(text) < UNIT_VIEW_BYTES:
+                        pids = [int(x) for x in text.split()]
+                return self.inos[d], inside, pids
+            except (OSError, ValueError, KeyError):
+                return None
+
+
+_unit_view: list = [None]
+
+
+def unit_view() -> UnitView:
+    if _unit_view[0] is None:
+        _unit_view[0] = UnitView()
+    return _unit_view[0]
 
 
 def _task_ids(pid: int) -> set[int]:
@@ -4972,7 +5041,7 @@ class Keeper:
             self.__dict__.setdefault("_early_events", []).append(
                 {"at": time.time(), "action": "self_state_tampered", "file": "accounts", "what": [], "at_start": True,
                  **self.accts_unknown})
-        self._sealed_last = {k: (getattr(self, "sealed", None) or {}).get(k) for k in ("accounts_photo", "photos")
+        self._sealed_last = {k: (getattr(self, "sealed", None) or {}).get(k) for k in SEALED_KEYS
                              if k in (getattr(self, "sealed", None) or {})}
         if self.accts.get("accounts") and ((getattr(self, "sealed", None) or {}).get("reseal")
                                            or getattr(self, "_reseal_dropped", False)):
@@ -7190,7 +7259,8 @@ class Keeper:
             return
         if unit_cache_stale():       # verificación de c0dbcc0 (baja): sin noticias de systemd, no se barre nada
             return
-        for unit in _identity_units():
+        units = _identity_units()
+        for at, unit in enumerate(units):
             main = _main_pid(unit)
             if main is None or unit in _ambiguous:
                 continue
@@ -7198,6 +7268,17 @@ class Keeper:
             # cualquier otro proceso del cgroup seguiría ahí para siempre); se deja el linaje del de verdad y el del que
             # nombra systemd (matarlo haría que systemd diera la unidad por parada y se llevara al guardián)
             named = _forged.get(unit)
+            # lo de cada vuelta: sin cgroups dentro, los procesos del suyo (de un cgroup sin nada dentro cuyo cgroup.procs
+            # se deja leer no hay hilos sueltos de otros: el núcleo solo los admite en los «threaded», y esos no lo dan).
+            # Con uno que no es de Arx, o una vez en cada tramo de FOREIGN_FULL_S (los de cada unidad empiezan a otra
+            # hora: no se recorren todas en la misma vuelta), se recorre entero
+            lag = FOREIGN_FULL_S * at / len(units)
+            seen, now, full = unit_view().look(unit), time.monotonic(), self.__dict__.setdefault("_foreign_full", {})
+            if seen is not None and seen[1] == 0 and seen[2] is not None and all(p in procs for p in seen[2]) and \
+                    (now + lag) // FOREIGN_FULL_S == (full.get(unit, -1e18) + lag) // FOREIGN_FULL_S:
+                self._note_spared(unit, [])
+                continue
+            full[unit] = now
             done: list[int] = []
             spared: list[int] = []
             gone_dirs: set[str] = set()
@@ -8795,6 +8876,8 @@ class Keeper:
         """SIGCONT (pidfd, con su nacimiento) a lo detenido cuya ventana acabó; lo que ya no está, se olvida."""
         from arx.modules import kshield
         self._vt_resume_load()
+        if not self._vt_resume:
+            return
         now_ns = time.monotonic_ns() if now_ns is None else now_ns
         due = [(k, u) for k, u in self._vt_resume.items() if u <= now_ns]
         if not due:
@@ -8883,6 +8966,9 @@ class Keeper:
         kc = kc if kc is not None else getattr(self, "kc", None)
         if kc is None or not hasattr(kc, "set_valuable_windows"):
             return
+        if not self.windows and not self.__dict__.get("mod_window") and self.__dict__.get("_vt_open") == {} and \
+                self.__dict__.get("_vt_clear") is kc:
+            return                    # ninguna ventana, y así quedó en el núcleo la vuelta anterior
         now = time.time()
         for w in list(self.windows):   # la sesión que la abrió ya acabó: lo que quede de ella no la hereda
             if _window_record_live(w, now) and not _session_alive(w):
@@ -8901,6 +8987,7 @@ class Keeper:
         was = self.__dict__.get("_vt_open", {})
         cur = {(w["loginuid"], w["ses"]): w for w in open_}
         self._vt_open = cur
+        self._vt_clear = kc if not cur else None
         closed = [w for k, w in was.items() if k not in cur]
         if closed:
             self._valuable_window_closed(kc, closed)
@@ -9241,6 +9328,7 @@ class Keeper:
                         at["pkgdb_shield"] = sig
                         self._shield_refresh()
                     at["pkgdb"] = sig
+                    self.accounts.watch = watch if isinstance(watch, kguard.SliceWatch) else None
                     admins_, nonadmins, changed = self.accounts.refresh()
                     if changed or not getattr(self, "_accounts_set", False):
                         maps.set_accounts(admins_, nonadmins, getattr(self.accounts, "last_slices", None))
@@ -9307,6 +9395,8 @@ class Keeper:
 
     def _kc_tell(self, got: list[dict], loads: list[dict]) -> None:
         """Lo que apuntó el núcleo, como eventos del gate: uno que no se pueda contar no se lleva a los demás."""
+        if not got and not loads and not self.__dict__.get("_probes"):
+            return
         unknown = {e.get("loginuid") for e in got + loads if e.get("class") == "unknown"} - {None}
         if unknown and getattr(self, "accounts", None) is not None:
             self.accounts.seen |= unknown   # se comprueban en la vuelta siguiente: lo que venga después ya se sabe
@@ -12047,7 +12137,7 @@ class Keeper:
             # reiniciando arx-gate en el lab); y dos clientes a la vez podían dejar en el disco la más vieja
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
                 d = self._auth_body()
-                sealed = {k: d.get(k) for k in ("accounts_photo", "photos") if k in d}
+                sealed = {k: d.get(k) for k in SEALED_KEYS if k in d}
                 nv = getattr(self, "_auth_nv", None)
                 ending = nv is not None and getattr(self, "_nv_episode", False)
                 d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)

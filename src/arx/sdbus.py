@@ -7,7 +7,8 @@ igual, sin el demonio del bus: es lo que usa `systemctl` cuando corre como root.
 protocolo, solo con la biblioteca estándar:
 
   · autenticación EXTERNAL (el núcleo da el uid del socket), sin descriptores;
-  · una llamada org.freedesktop.DBus.Properties.GetAll por interfaz (Unit y Service) y la respuesta, a{sv};
+  · org.freedesktop.DBus.Properties: Get si de una interfaz (Unit, Service…) se quiere una propiedad y GetAll si se
+    quieren varias; de la respuesta, a{sv}, solo se interpretan las pedidas;
   · el formato de D-Bus (little endian, alineación por tipo) para leer cualquier firma que systemd devuelva.
 
 Devuelve las propiedades con los mismos nombres que `systemctl show`, como texto, para que quien llama no cambie: los
@@ -51,6 +52,8 @@ _ALIGN = {"y": 1, "b": 4, "n": 2, "q": 2, "i": 4, "u": 4, "x": 8, "t": 8, "d": 8
 _FIXED = {"y": ("<B", 1), "b": ("<I", 4), "n": ("<h", 2), "q": ("<H", 2), "i": ("<i", 4), "u": ("<I", 4),
           "x": ("<q", 8), "t": ("<Q", 8), "d": ("<d", 8), "h": ("<I", 4)}
 
+_U32 = struct.Struct("<I")
+
 
 class Error(Exception):
     pass
@@ -92,7 +95,8 @@ def _one_type(sig: str, i: int) -> int:
     raise Error("signature")
 
 
-def _types(sig: str) -> list[str]:
+@functools.lru_cache(maxsize=512)
+def _types(sig: str) -> tuple[str, ...]:
     out, i = [], 0
     try:
         while i < len(sig):
@@ -101,7 +105,7 @@ def _types(sig: str) -> list[str]:
             i = j + 1
     except (IndexError, RecursionError):
         raise Error("signature") from None
-    return out
+    return tuple(out)
 
 
 class _Reader:
@@ -184,6 +188,56 @@ class _Reader:
                 raise Error("struct")
             return tuple(self.read(x) for x in _types(t[1:-1]))
         raise Error(f"type {t}")
+
+    def skip(self, t: str) -> None:
+        """Pasa por encima de un valor sin interpretarlo: un array, por lo que dice que mide. Los mismos límites que `read`:
+        nada fuera del mensaje, y un tipo que no es válido no se salta."""
+        c = t[0]
+        size = _FIXED[c][1] if c in _FIXED else 0
+        if size:
+            self.p += (-self.p) % size + size
+            self.need(0)
+        elif c == "v":
+            kinds = _types(self.read("g"))
+            if len(kinds) != 1:
+                raise Error("variant")
+            self.depth += 1
+            if self.depth > MAX_DEPTH:
+                raise Error("too deep")
+            self.skip(kinds[0])
+            self.depth -= 1
+        elif c == "a":
+            self.p += (-self.p) % 4 + 4
+            self.need(0)
+            n = _U32.unpack_from(self.d, self.p - 4)[0]
+            self.p += (-self.p) % _ALIGN[t[1]] + n
+            self.need(0)
+        elif c in "({":
+            self.align(8)
+            for x in _types(t[1:-1]):
+                self.skip(x)
+        else:
+            self.read(t)
+
+    def pick(self, names) -> dict:
+        """De un a{sv}, solo esas claves: una unidad son cientos de propiedades y quien pregunta quiere tres."""
+        self.align(4)
+        self.need(4)
+        n = _U32.unpack_from(self.d, self.p)[0]
+        self.p += 4
+        self.align(8)
+        self.need(n)
+        end, out = self.p + n, {}
+        while self.p < end:
+            self.align(8)
+            key = self.read("s")
+            if key in names:
+                out[key] = self.read("v")
+            else:
+                self.skip("v")
+        if self.p != end or end != len(self.d):
+            raise Error("array")
+        return out
 
 
 class _Writer:
@@ -687,6 +741,7 @@ _live_lock = threading.Lock()
 
 def _drop_live() -> None:
     s, _live["s"] = _live["s"], None
+    _where.clear()                     # otra conexión puede ser otra versión de systemd
     _heard["last"] = object()          # lo que hubiera en camino por ella ya no llega
     if s is not None:
         try:
@@ -739,21 +794,42 @@ def _session(path: str, deadline: float):
         _live_lock.release()
 
 
-def _get_all(s: socket.socket, serial: int, path: str, iface: str, deadline: float) -> dict:
+def _fetch(s: socket.socket, nxt, deadline: float, wants) -> list:
+    """Lo que contesta systemd a [(objeto, interfaz, propiedades)], todo en una ida y vuelta: un diccionario con las que haya
+    de esas propiedades, o el error (Refused) que dio. De una sola propiedad se pide esa; de varias, la interfaz entera,
+    para que todas sean del mismo instante."""
+    wants = [(obj, iface, tuple(names)) for obj, iface, names in wants]
+    serials = {nxt(): k for k in range(len(wants))}
+    msgs = [_get_message(obj, iface, names[0]) if len(names) == 1 else _all_message(obj, iface) for obj, iface, names in wants]
     s.settimeout(min(TIMEOUT_S, _left(deadline)))
-    s.sendall(_message(serial, path, PROPERTIES, "GetAll", "s", [iface]))
-    while True:
+    s.sendall(b"".join(m[:8] + _U32.pack(n) + m[12:] for n, m in zip(serials, msgs)))
+    out: list = [None] * len(wants)
+    left = set(serials)
+    while left:
         mtype, fields, body = _recv_message(s, deadline)   # el plazo es de la consulta: un río de señales no la alarga
-        if fields.get(5) != serial:
+        n = fields.get(5)
+        if n not in left:
             continue                    # una señal u otra cosa: no es nuestra respuesta
+        k = serials[n]
+        names = wants[k][2]
+        one = len(names) == 1
         if mtype == 3:
-            raise Refused(str(fields.get(4) or "error"))
-        if mtype != 2 or fields.get(8) != "a{sv}":
+            out[k] = Refused(str(fields.get(4) or "error"))
+        elif mtype != 2 or fields.get(8) != ("v" if one else "a{sv}"):
             raise Error("reply")
-        got = _Reader(body).read("a{sv}")
-        if not isinstance(got, dict):
-            raise Error("reply")
-        return got
+        else:
+            out[k] = {names[0]: _Reader(body).read("v")} if one else _Reader(body).pick(names)
+        left.discard(n)
+    return out
+
+
+def _get_all(s: socket.socket, nxt, path: str, iface: str, names, deadline: float) -> dict:
+    """De la interfaz entera de un objeto, esas propiedades (Refused si systemd dice que no)."""
+    names = tuple(names)
+    got = _fetch(s, nxt, deadline, [(path, iface, names if len(names) != 1 else names * 2)])[0]
+    if isinstance(got, Refused):
+        raise got
+    return got
 
 
 def _text(name: str, v) -> str:
@@ -794,19 +870,44 @@ def type_iface(unit: str) -> str:
     return "org.freedesktop.systemd1." + _TYPE_IFACES.get(kind, "Service")
 
 
+UNIT_IFACE = "org.freedesktop.systemd1.Unit"
+_where: dict = {}              # (socket, interfaz del tipo, propiedad) → la interfaz que la tiene, o "" si ninguna; vale para una conexión
+
+
 def _show_once(units: tuple[str, ...], props: tuple[str, ...], path: str, deadline: float) -> dict:
     out = {}
     with _session(path, deadline) as (s, nxt):
-        for unit in units:
-            obj = unit_path(unit)
-            got = _get_all(s, nxt(), obj, "org.freedesktop.systemd1.Unit", deadline)
-            if any(p not in got for p in props):
+        rows = [(unit, unit_path(unit), type_iface(unit)) for unit in units]
+        wants, of = [], []
+        for unit, obj, kind in rows:
+            at = [_where.get((path, kind, p)) for p in props]
+            for iface in (UNIT_IFACE, kind) if None not in at else ():
+                names = tuple(p for p, w in zip(props, at) if w == iface)
+                if names:
+                    wants.append((obj, iface, names))
+                    of.append(unit)
+            if None not in at:
+                out[unit] = {}
+        for unit, (_obj, _iface, names), got in zip(of, wants, _fetch(s, nxt, deadline, wants)):
+            if isinstance(got, Refused) or len(got) != len(set(names)):
+                out[unit] = None        # ya no es como era: se mira otra vez dónde está cada una
+            elif out[unit] is not None:
+                out[unit].update(got)
+        for unit, obj, kind in rows:
+            if out.get(unit) is not None:
+                continue
+            here = _get_all(s, nxt, obj, UNIT_IFACE, props, deadline)
+            there: dict = {}
+            rest = [p for p in props if p not in here]
+            _where.update({(path, kind, p): UNIT_IFACE for p in here})
+            if rest:
                 try:
-                    got = {**_get_all(s, nxt(), obj, type_iface(unit), deadline), **got}
+                    there = _get_all(s, nxt, obj, kind, rest, deadline)
+                    _where.update({(path, kind, p): kind if p in there else "" for p in rest})
                 except Refused:
                     pass
-            out[unit] = {p: _text(p, got[p]) for p in props if p in got}
-    return out
+            out[unit] = {**there, **here}
+    return {unit: {p: _text(p, out[unit][p]) for p in props if p in out[unit]} for unit in units}
 
 
 def _tries(once):
@@ -834,6 +935,11 @@ PROPERTIES = "org.freedesktop.DBus.Properties"
 
 
 @functools.lru_cache(maxsize=64)
+def _all_message(obj: str, iface: str) -> bytes:
+    return _message(0, obj, PROPERTIES, "GetAll", "s", [iface])
+
+
+@functools.lru_cache(maxsize=256)
 def _get_message(obj: str, iface: str, name: str) -> bytes:
     return _message(0, obj, PROPERTIES, "Get", "ss", [iface, name])
 
@@ -874,7 +980,7 @@ def show_raw(units, props: tuple[str, ...], iface: str = "org.freedesktop.system
         with _session(path, deadline) as (s, nxt):
             for unit in units:
                 try:
-                    got = _get_all(s, nxt(), unit_path(unit), iface, deadline)
+                    got = _get_all(s, nxt, unit_path(unit), iface, props, deadline)
                 except Refused:
                     continue
                 out[unit] = {p: got[p] for p in props if p in got}

@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 from arx.i18n import tr
+from arx import textio
 from arx.textio import textlines
 
 try:
@@ -78,7 +79,7 @@ def _resolved(kind: str, env_name: str, system: str, home_tail: tuple) -> Path:
     env = os.environ.get(env_name)
     key = (kind, env, os.geteuid() if hasattr(os, "geteuid") else None)
     hit = _dirs.get(key)
-    if hit is not None and hit.is_dir():
+    if hit is not None and os.path.isdir(hit):
         return hit
     if env:
         p = _env_dir(env)
@@ -660,6 +661,7 @@ _REST_EVENTS = frozenset({"open", "os.mkdir", "os.rename", "os.link", "os.symlin
                           "os.truncate", "os.chmod", "os.chown", "os.utime", "shutil.copyfile", "shutil.copymode",
                           "shutil.copystat", "shutil.copytree", "shutil.rmtree", "shutil.move", "sqlite3.connect"})
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+_READ_MODES = frozenset({"r", "rb", "rt"})
 _rest_guard = {"on": False, "roots": ()}
 _despite = threading.local()
 
@@ -766,14 +768,7 @@ def _within(p: str, roots) -> bool:
 
 def mnt_id(fd: int) -> int | None:
     """El identificador del montaje de un descriptor (/proc/self/fdinfo). None si no se puede saber."""
-    try:
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
-            for line in f:
-                if line.startswith("mnt_id:"):
-                    return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
-    return None
+    return textio.mnt_id(f"/proc/self/fdinfo/{fd}")
 
 
 def _fd_in_place(fd: int, path: str) -> bool:
@@ -837,9 +832,12 @@ def _fd_src(fd: int) -> str | None:
 
 
 def _rest_audit(event: str, args: tuple) -> None:
-    if event not in _REST_EVENTS or getattr(_despite, "on", False):
+    if event not in _REST_EVENTS:
         return
-    if not _rest_guard["roots"]:
+    if event == "open" and not _rest["on"] and len(args) == 3 and type(args[2]) is int \
+            and not args[2] & _WRITE_FLAGS and (args[1] is None or args[1] in _READ_MODES):
+        return                    # abrir para leer, casi todo lo que se abre: con el disco en marcha no hay nada que mirar
+    if getattr(_despite, "on", False) or not _rest_guard["roots"]:
         return
     if not _rest["on"]:
         _cover_check(event, args)

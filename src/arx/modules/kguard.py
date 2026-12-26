@@ -892,6 +892,8 @@ class Accounts:
         self.sig = None
         self.seen: set[int] = set()
         self.told: dict[int, bool] = {}           # lo que dijo el guardián: uid → administra
+        self.watch = None            # la vigilancia de las sesiones del hilo que pregunta (SliceWatch)
+        self.slices_kept: tuple[float, dict[int, int]] | None = None
         self._told_next: dict[int, bool] | None = None
         self._told_seen = 0.0                     # monotonic de la última vez que habló (aunque dijera lo mismo)
         self._told_lock = threading.Lock()
@@ -920,14 +922,20 @@ class Accounts:
 
     def slices(self) -> dict[int, int]:
         """{uid: id del cgroup de su user-<uid>.slice} de las sesiones de ahora, desde la copia del árbol
-        (selfprotect._cg_entries): un montaje encima de user.slice no decide qué id va al núcleo."""
+        (selfprotect._cg_entries): un montaje encima de user.slice no decide qué id va al núcleo. Con la vigilancia del
+        gate puesta (`watch`: SliceWatch), se recorre cuando ella dice que algo apareció o se fue, y cada SLICES_FULL_S."""
         from arx.modules import selfprotect
+        watch, now, kept = self.watch, time.monotonic(), self.slices_kept
+        if watch is not None and not watch.changed() and kept is not None and 0 <= now - kept[0] < SLICES_FULL_S:
+            return dict(kept[1])
         out = {}
+        self.slices_kept = None
         try:
             for name, isdir, ino in selfprotect._cg_entries(os.path.join(self.root, "user.slice")):
                 m = re.fullmatch(r"user-(\d+)\.slice", name)
                 if m and isdir:
                     out[int(m.group(1))] = ino
+            self.slices_kept = (now, dict(out))
         except OSError:
             pass
         return out
@@ -990,7 +998,11 @@ class Accounts:
         return admins_, nonadmins, changed
 
 
-IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE = 0x8, 0x80, 0x100
+IN_CLOSE_WRITE, IN_MOVED_FROM, IN_MOVED_TO, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_MOVE_SELF = \
+    0x8, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800
+IN_Q_OVERFLOW, IN_IGNORED = 0x4000, 0x8000
+SLICES_FULL_S = 300.0   # con la vigilancia puesta y callada, user.slice se recorre entera otra vez cada 5 min
+WATCH_AGAIN_S = 5.0     # sin poder vigilar user.slice (aún no existe, o se quitó), se vuelve a intentar
 SLICE_WATCH = (b.CGROUP_ROOT + "/user.slice", "/run/systemd/users")
 
 
@@ -1001,19 +1013,75 @@ class SliceWatch:
 
     def __init__(self, paths=SLICE_WATCH):
         self.fd = -1
+        self.paths = tuple(paths)
+        self.wds: dict[int, str] = {}     # vigilancia → su ruta
+        self.moved = True                 # ¿pudo cambiar lo de user.slice desde la última vez que se recorrió?
+        self.tried = self.set_at = time.monotonic()
+        self.poller = None
         try:
-            libc = ctypes.CDLL(None, use_errno=True)
-            fd = libc.inotify_init1(0o4000 | 0o2000000)   # IN_NONBLOCK | IN_CLOEXEC
+            self.libc = ctypes.CDLL(None, use_errno=True)
+            fd = self.libc.inotify_init1(0o4000 | 0o2000000)   # IN_NONBLOCK | IN_CLOEXEC
             if fd < 0:
                 return
-            ok = [p for p in paths if libc.inotify_add_watch(fd, os.fsencode(p), IN_CREATE | IN_MOVED_TO |
-                                                             IN_CLOSE_WRITE) >= 0]
-            if ok:
-                self.fd = fd
-            else:
-                os.close(fd)
+            self.fd = fd
+            for p in self.paths:
+                self._add(p)
+            if not self.wds:
+                self.close()
+                return
+            self.poller = select.poll()
+            self.poller.register(fd, select.POLLIN)
         except (OSError, AttributeError):
-            self.fd = -1
+            self.close()
+
+    def _add(self, path: str) -> None:
+        """Vigila `path`; la del árbol de cgroups, por su descriptor de la copia de Arx (selfprotect._cg_opendir): lo
+        que se vigila es esa carpeta, no lo que alguien monte encima de la ruta."""
+        fd, at = None, path
+        if path.startswith(b.CGROUP_ROOT + "/"):
+            from arx.modules import selfprotect
+            try:
+                fd = selfprotect._cg_opendir(path)
+            except OSError:
+                return
+            at = f"/proc/self/fd/{fd}"
+        try:
+            wd = self.libc.inotify_add_watch(self.fd, os.fsencode(at), IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE |
+                                             IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF)
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if wd >= 0:
+            self.wds[wd] = path
+
+    def _again(self) -> None:
+        """Vuelve a poner cada vigilancia sobre la carpeta que hay ahora en su ruta. inotify va por inodo: si es la
+        misma, da la misma vigilancia; si se quitó y se creó otra, una nueva, y la de antes se retira."""
+        had, self.wds = self.wds, {}
+        for p in self.paths:
+            self._add(p)
+        for wd in had.keys() - self.wds.keys():
+            self.libc.inotify_rm_watch(self.fd, wd)
+        if had != self.wds:
+            self.moved = True
+
+    def changed(self) -> bool:
+        """¿Hay que recorrer user.slice? Sí si llegó algo desde la última vez que se preguntó, o si no se la está
+        vigilando. Se pregunta antes de recorrerla: lo que llegue entre medias, para la siguiente. Con algo nuevo, y cada
+        SLICES_FULL_S, se comprueba que lo vigilado sigue siendo lo que hay en su ruta: cgroupfs no avisa de que quitaron
+        la propia carpeta (la user.slice de la última sesión), pero lo de /run/systemd/users sí llega."""
+        now = time.monotonic()
+        if self.fd >= 0 and (self.moved or now - self.set_at >= SLICES_FULL_S):
+            self.set_at = now
+            self._again()
+        if self.paths[0] not in self.wds.values():
+            self.moved = False
+            if self.fd >= 0 and now - self.tried >= WATCH_AGAIN_S:
+                self.tried = now
+                self._add(self.paths[0])
+            return True
+        was, self.moved = self.moved, False
+        return was
 
     def wait(self, timeout: float) -> set[int]:
         """Espera hasta `timeout`; devuelve los uid de las sesiones que aparecieron."""
@@ -1021,16 +1089,21 @@ class SliceWatch:
             time.sleep(timeout)
             return set()
         try:
-            ready, _, _ = select.select([self.fd], [], [], timeout)
-            data = os.read(self.fd, 65536) if ready else b""
+            if not self.poller.poll(timeout * 1000):
+                return set()
+            data = os.read(self.fd, 65536)
         except (OSError, ValueError):
+            self.moved = True
             return set()
+        self.moved = True
         out, off = set(), 0
         while off + 16 <= len(data):
-            _wd, _mask, _cookie, n = struct.unpack_from("iIII", data, off)
+            wd, mask, _cookie, n = struct.unpack_from("iIII", data, off)
+            if mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF):
+                self.wds.pop(wd, None)
             name = data[off + 16:off + 16 + n].split(b"\0", 1)[0].decode("ascii", "replace")
             m = re.fullmatch(r"(?:user-)?(\d+)(?:\.slice)?", name)
-            if m:
+            if m and mask & (IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE):
                 out.add(int(m.group(1)))
             off += 16 + n
         return out
