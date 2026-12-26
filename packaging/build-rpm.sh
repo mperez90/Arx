@@ -490,7 +490,17 @@ PY
 # repositorio publicado fallaba en EL9 y Amazon Linux 2023 con «Package arx.noarch.rpm is not signed». Un paquete v4
 # lo instala y lo verifica todo rpm desde 4.14; un rpm anterior a 6 no conoce la macro y no cambia nada.
 # _binary_payload (0.1.3, A44): la compresión, escrita aquí; la de fábrica cambia con la versión de rpm y la distribución.
-if ! rpmbuild --define "_binary_payload w9.gzdio" --define "_topdir $TOP" --define "_buildhost reproducible" --define "use_source_date_epoch_as_buildtime 1" \
+# _vendor y MAGIC (0.1.3, A44): rpm apunta en la cabecera la plataforma con el nombre de la distribución que construye y,
+# por fichero, la clase que da libmagic, cuyo texto cambia con su versión. Con un nombre fijo y estas reglas, la cabecera
+# solo depende del contenido. La de los guiones conserva la forma «… script … executable»: por ella saca rpm lo que
+# necesita cada intérprete.
+cat > "$TOP/magic" <<'EOF'
+0	string	PK\003\004	Zip archive data
+0	string	\037\213	gzip compressed data
+0	string/t	#!/bin/sh	POSIX shell script text executable
+0	string/t	#!/usr/bin/python3	Python script text executable
+EOF
+if ! MAGIC="$TOP/magic" rpmbuild --define "_vendor pc" --define "_binary_payload w9.gzdio" --define "_topdir $TOP" --define "_buildhost reproducible" --define "use_source_date_epoch_as_buildtime 1" \
      --define "clamp_mtime_to_source_date_epoch 1" --define "_rpmformat 4" -bb "$TOP/SPECS/arx.spec" >"$TOP/build.log" 2>&1; then
   cat "$TOP/build.log" >&2
   exit 1

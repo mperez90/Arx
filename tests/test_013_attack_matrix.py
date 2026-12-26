@@ -12,9 +12,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-_tmp = tempfile.TemporaryDirectory(prefix="arx-matrix-")
-os.environ["ARX_CONFIG_DIR"] = os.path.join(_tmp.name, "config")
-os.environ["ARX_STATE_DIR"] = os.path.join(_tmp.name, "state")
 os.environ["ARX_LANG"] = "es"
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,8 +24,17 @@ matrix = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(matrix)
 
 
-def tearDownModule():
-    _tmp.cleanup()
+_tmp = None
+
+
+def setUpModule():
+    global _tmp
+    _tmp = tmp = tempfile.TemporaryDirectory(prefix="arx-matrix-")
+    unittest.addModuleCleanup(tmp.cleanup)
+    env = mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": os.path.join(tmp.name, "config"),
+                                       "ARX_STATE_DIR": os.path.join(tmp.name, "state")})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 class FromAVaccine(unittest.TestCase):

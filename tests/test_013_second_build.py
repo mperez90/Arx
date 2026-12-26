@@ -168,6 +168,14 @@ class Pipeline(unittest.TestCase):
         self.assertLess(sh.index("apt sources without a fixed date"), sh.index("update -qq"))
         self.assertIn("-e CI ", sh)
 
+    def test_the_rpm_header_does_not_depend_on_the_distribution(self):
+        sh = (REPO / "packaging/build-rpm.sh").read_text(encoding="utf-8")
+        self.assertRegex(sh, r'MAGIC="\$TOP/magic" rpmbuild --define "_vendor pc"')
+        rules = re.search(r"""(?s)cat > "\$TOP/magic" <<'EOF'\n(.*?)\nEOF\n""", sh).group(1)
+        for line in rules.split("\n"):
+            self.assertEqual(len(line.split("\t")), 4, line)
+        self.assertRegex(rules, r"#!/bin/sh\t.* script text executable")
+
 
 if __name__ == "__main__":
     unittest.main()
