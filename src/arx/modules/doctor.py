@@ -490,12 +490,18 @@ def check_maintenance(c: dict) -> dict:
 
 # ── 7. baseline ──────────────────────────────────────────────────────────────
 def check_baseline(c: dict) -> dict:
-    from arx.modules import baseline, response
+    from arx.modules import baseline, response, service
     base = baseline.load()
     if not base:
         return _check("baseline", FAIL, tr("there is no baseline: Arx does not know what is normal here"),
                       tr("sudo arx learn  (a few times, over days)  then  sudo arx learn --seal"))
     meta = base.get("meta") or {}
+    if not meta.get("sealed") and os.path.exists(service.AUTO_TIMER_PATH):   # recién instalado: aprende y se sella solo
+        mt = baseline.maturity(base)
+        return _check("baseline", WARN, tr("still learning ({pct} %, {n} samples): it seals itself when it is mature "
+                                           "(missing: {missing})", pct=mt["pct"], n=meta.get("samples", 0),
+                                           missing="; ".join(mt.get("missing") or []) or "—"),
+                      tr("nothing to do: until then Arx acts on what is unequivocal and does not compare with what is normal"))
     if not meta.get("sealed"):
         return _check("baseline", FAIL, tr("the baseline is not sealed ({n} samples): nothing is being compared yet",
                                            n=meta.get("samples", 0)), "sudo arx learn --seal")

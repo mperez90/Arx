@@ -1015,6 +1015,17 @@ def _install_dnsearly(exec_start: str) -> bool:
         return False
 
 
+def _enable_new(paths: list[str]) -> None:
+    """Lo que `service install` habilita, para las unidades que esta actualización escribió por primera vez aquí."""
+    enable = [(p, now) for p, now in ((EARLY_UNIT_PATH, ()), (REVIVE_TIMER_PATH, ("--now",)),
+                                      (TXWATCH_TIMER_PATH, ("--now",))) if p in paths]
+    if not enable:
+        return
+    systemctl("daemon-reload", check=False, timeout=20)
+    for path, now in enable:
+        systemctl("enable", *now, os.path.basename(path), check=False, timeout=20)
+
+
 @serialized("self_seal")
 def refresh_maintenance() -> int:
     """Una actualización instala el slice sin rearrancar ni resellar units que no escribió."""
@@ -1025,9 +1036,10 @@ def refresh_maintenance() -> int:
         return 0
     sealed = sealed_units()
     exe = (_own_command(sealed) or (_default_exec(),))[0]
-    _done, failed = place_units({**_slice_texts(), **_units_to_refresh(sealed)})
+    done, failed = place_units({**_slice_texts(), **_units_to_refresh(sealed)})
     say_not_written(failed)   # lo que no cupo sigue como estaba: lo demás se hace igual y la orden acaba con error
     whole = not failed
+    _enable_new([p for p in done if p not in sealed])
     _persist_audit_rules()  # 0.1.0: las instalaciones anteriores lo reciben con la actualización
     from arx.modules import dnsearly
     reenable = config.state_dir() / dnsearly.REENABLE_MARK
@@ -1145,13 +1157,18 @@ def _units_to_refresh(sealed: dict) -> dict[str, str]:
     """Una actualización trae unidades nuevas (0.0.9.1: Arx blindado dentro de su techo ante la saturación), pero
     `service install` solo corre la primera vez. Se reescribe cada unidad de Arx que siga EXACTAMENTE como Arx la
     selló, con su misma ruta y su mismo modo (--enforce), y la que quedó vacía o a medias; la que alguien tocó no se
-    toca, y se dice."""
+    toca, y se dice. La que Arx nunca escribió aquí (es de esta versión) se escribe; la que selló y ya no está, no:
+    alguien la quitó, y eso lo dice `self_check`. El gate y el vigía del DNS llegan aparte (_install_gate,
+    _install_dnsearly)."""
     command = _own_command(sealed)
     if command is None:
         return {}
     out = {}
     for path, text in _unit_texts(*command).items():
         now = _sha(path)
+        if now is None and UNIT_PATH in sealed and path not in sealed and path in _units():
+            out[path] = text
+            continue
         if now is None or now == hashlib.sha256(text.encode()).hexdigest():
             continue  # no está, o ya es la de esta versión
         if cut_short(path, text):

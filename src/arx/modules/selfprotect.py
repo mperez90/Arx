@@ -14261,7 +14261,9 @@ def client_in_force(raw: dict) -> dict:
     if vouched is None:
         if _in_force_cache["held_since"] is None:
             _in_force_cache["held_since"] = time.time()
-        if not _in_force_cache["told"] and os.path.exists(SOCK):   # sin socket aún (arrancando antes que el gate): calla
+        from arx.modules import service
+        if not _in_force_cache["told"] and os.path.exists(SOCK) and not service._in_package_script():
+            # sin socket aún (arrancando antes que el gate), o en el script del paquete, que lo paró él: calla
             _in_force_cache["told"] = True
             print(tr("⚠ Arx's gate does not answer and this process never had what it vouched: it goes on with the "
                      "configuration without what loosens"), file=sys.stderr, flush=True)
@@ -16209,13 +16211,21 @@ def _cgroup_inodes(files) -> set:
 
 
 def _slice_thaw(target, root: str = CGROUP) -> str | None:
-    """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (arx.slice) y systemd no lo está congelando
-    (FreezerState «running»)? Entonces lo que pid 1 escribía era el descongelado de cada arranque de un servicio: el
-    nombre del slice. None si no (un intento de congelar sigue siendo crítico)."""
+    """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (arx.slice; system.slice, donde vivía antes de tener el
+    suyo: lo que se le negó a systemd al parar esa versión lo cuenta la que llega con la actualización) y systemd no lo
+    está congelando (FreezerState «running»)? Entonces lo que pid 1 escribía era el descongelado de cada arranque de un
+    servicio: el nombre del slice. None si no (un intento de congelar sigue siendo crítico)."""
     if not isinstance(target, int):
         return None
-    d = root.rstrip("/")
+    d, dirs = root.rstrip("/"), []
     while d and _cg_exists(os.path.join(d, "cgroup.controllers")):
+        dirs.append(d)
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
+    before = os.path.join(os.path.dirname(root.rstrip("/")), "system.slice")
+    for d in [*dirs, *([] if before in dirs else [before])]:
         try:
             hit = _cg_stat(os.path.join(d, "cgroup.freeze")).st_ino == target
         except OSError:
@@ -16228,10 +16238,6 @@ def _slice_thaw(target, root: str = CGROUP) -> str | None:
             except Exception:  # noqa: BLE001
                 state = None
             return unit if state == "running" else None
-        up = os.path.dirname(d)
-        if up == d:
-            break
-        d = up
     return None
 
 
