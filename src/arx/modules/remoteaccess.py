@@ -49,7 +49,7 @@ class Tool(NamedTuple):
 
 
 TOOLS = {
-    "cloudflared": Tool("Cloudflare Tunnel", ("cloudflared",), ("github.com/cloudflare/cloudflared",),
+    "cloudflared": Tool("Cloudflare Tunnel", ("cloudflared",), ("github.com/cloudflare/cloudflared/cmd/cloudflared", "github.com/cloudflare/cloudflared"),
                         hosts=("argotunnel.com", "cftunnel.com", "api.trycloudflare.com")),
     "vscode-tunnel": Tool("VS Code tunnel", ("code-tunnel", "code-tunnel-insiders", "devtunnel"), marks=((b"tunnels.api.visualstudio.com",),),
                           hosts=("tunnels.api.visualstudio.com",)),
@@ -59,7 +59,7 @@ TOOLS = {
     "anydesk": Tool("AnyDesk", ("anydesk",), marks=((b"AnyDesk", b"anynet"),), hosts=("net.anydesk.com",)),
     "rustdesk": Tool("RustDesk", ("rustdesk",), marks=((b"librustdesk.so",), (b"rs-ny.rustdesk.com",)),
                      hosts=("rs-*.rustdesk.com", "relay*.rustdesk.com")),
-    "teamviewer": Tool("TeamViewer", ("teamviewerd", "teamviewer"), marks=((b"TeamViewer GmbH", b"teamviewerd"),),
+    "teamviewer": Tool("TeamViewer", ("teamviewerd", "teamviewer"), marks=((b"configdl.teamviewer.com", b"dyngate"),),
                        hosts=("router*.teamviewer.com", "master*.teamviewer.com")),
     "tailscale": Tool("Tailscale", ("tailscaled",), ("tailscale.com/cmd/tailscaled",),
                       hosts=("controlplane.tailscale.com", "derp*.tailscale.com")),
@@ -496,6 +496,8 @@ def findings(known, learning: bool = False, now: float | None = None) -> list[di
         if (who, tool) in told or item in mine:
             continue
         bad = "account" if _of_a_service(c["uid"]) else ""
+        if not bad and any(tool in i.split(" ")[1:2] for i in known or ()):      # el que ya es normal aquí, al arrancar o al parar
+            continue
         if quiet and not bad:
             learn.append(item)
             continue

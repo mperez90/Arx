@@ -67,7 +67,9 @@ class Contents(unittest.TestCase):
 
     def test_by_its_go_modules(self):
         elf = b"\x7fELF" + bytes(2000)
-        self.assertEqual(self.of(elf + self.go("github.com/cloudflare/cloudflared")), "cloudflared")
+        self.assertEqual(self.of(elf + self.go("github.com/cloudflare/cloudflared/cmd/cloudflared")), "cloudflared")      # así es el de su paquete
+        self.assertEqual(self.of(elf + self.go("tailscale.com/cmd/tailscaled")), "tailscale")
+        self.assertIsNone(self.of(elf + self.go("tailscale.com/cmd/tailscale")))                                          # solo manda órdenes
         self.assertEqual(self.of(elf + self.go("command-line-arguments", "golang.org/x/net", "github.com/jpillora/chisel")), "chisel")
         self.assertIsNone(self.of(elf + self.go("example.com/web", "golang.org/x/net")))
         self.assertIsNone(self.of(self.go("github.com/jpillora/chisel")))        # no es un programa
@@ -220,6 +222,16 @@ class Scan(unittest.TestCase):
         self.program(11, "uid:ana", "/usr/bin/ssh", 2, uid=1000, dport=22)
         self.passes(3)
         self.assertEqual(remoteaccess.findings([]), [])
+
+    def test_a_call_of_one_that_is_normal_here(self):
+        """Llamó y cerró al arrancar o al parar: si ese servicio ya es normal aquí, no es nuevo."""
+        hit = {"who": 0, "box": False, "src": HERE, "sport": 40100, "dst": OUT, "dport": 443, "quic": False, "at": NOW, "said": "",
+               "name": "nyc1.tmate.io"}
+        remoteaccess._watch(hit)
+        self.passes()
+        self.assertEqual([f["sev"] for f in remoteaccess.findings([])], ["med"])
+        self.assertEqual([f["sev"] for f in remoteaccess.findings(["unit:x.service chisel"])], ["med"])
+        self.assertEqual(remoteaccess.findings(["unit:x.service tmate"]), [])
 
     def test_one_that_already_hung_up(self):
         hit = {"who": 33, "box": False, "src": HERE, "sport": 40100, "dst": OUT, "dport": 443, "quic": False, "at": NOW, "said": "",
