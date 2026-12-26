@@ -1650,6 +1650,14 @@ def write_failures() -> dict[str, dict]:
         return {k: dict(v) for k, v in _write_failures.items()}
 
 
+def forget_failures() -> None:
+    """Para las pruebas: nada pendiente de escribir ni ningún fallo apuntado."""
+    with _events_lock:
+        _unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        _unwritable_paths.clear()
+        _write_failures.clear()
+
+
 def _remember_unwritten(key: str, raw: bytes, path: Path) -> None:
     sig = _file_sig(path)
     evicted = []
