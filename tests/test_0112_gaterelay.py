@@ -1832,11 +1832,16 @@ class R2TheChallenge(unittest.TestCase):
                 with c:
                     c.recv(4096)
                     fd = opener()
-                    if fd is None:
-                        c.sendall(b'{"ok": true}\n')
-                        continue
-                    socket.send_fds(c, [b'{"ok": true}\n'], [fd])
-                    os.close(fd)
+                    try:
+                        if fd is None:
+                            c.sendall(b'{"ok": true}\n')
+                        else:
+                            socket.send_fds(c, [b'{"ok": true}\n'], [fd])
+                    except BrokenPipeError:
+                        pass   # el cliente puede colgar sin leer la respuesta
+                    finally:
+                        if fd is not None:
+                            os.close(fd)
         threading.Thread(target=loop, daemon=True).start()
 
     def test_the_keeper_of_the_relay_answers_it_and_the_client_checks_it(self):

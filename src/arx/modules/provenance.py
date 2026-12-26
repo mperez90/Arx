@@ -351,15 +351,17 @@ def _trusted_yes_urls() -> list[str]:
     urls = []
     for f in ["/etc/apt/sources.list", *glob.glob("/etc/apt/sources.list.d/*.list")]:
         try:
-            for line in open(f, encoding="utf-8", errors="replace", newline="\n"):
-                m = re.match(r"^\s*deb(?:-src)?\s+\[([^\]]*)\]\s+(\S+)", line)
-                if m and re.search(r"trusted\s*=\s*yes", m.group(1)):
-                    urls.append(m.group(2).rstrip("/"))
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as f:
+                for line in f:
+                    m = re.match(r"^\s*deb(?:-src)?\s+\[([^\]]*)\]\s+(\S+)", line)
+                    if m and re.search(r"trusted\s*=\s*yes", m.group(1)):
+                        urls.append(m.group(2).rstrip("/"))
         except OSError:
             continue
     for f in glob.glob("/etc/apt/sources.list.d/*.sources"):
         try:
-            text = open(f, encoding="utf-8", errors="replace", newline="\n").read()
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
+                text = fh.read()
         except OSError:
             continue
         for stanza in re.split(r"\n\s*\n", text):
@@ -535,8 +537,8 @@ def source_package(pkg: str) -> str:
 def unit_of(pid: int) -> tuple[str, str] | None:
     """(ruta de cgroup del unit, nombre) si el proceso es de un servicio del sistema."""
     try:
-        line = next((ln for ln in open(f"/proc/{pid}/cgroup", encoding="utf-8", newline="\n")
-                     if ln.startswith("0::")), "")
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8", newline="\n") as f:
+            line = next((ln for ln in f if ln.startswith("0::")), "")
     except OSError:
         return None
     return unit_from_cgroup(line.strip()[3:])
@@ -550,8 +552,8 @@ def system_root(cgroup_of_pid1: str | None = None) -> str:
     fabrique un cgroup llamado `system.slice/…` bajo su propia sesión."""
     if cgroup_of_pid1 is None:
         try:
-            cgroup_of_pid1 = next((ln.strip()[3:] for ln in open("/proc/1/cgroup", encoding="utf-8", newline="\n")
-                                   if ln.startswith("0::")), "")
+            with open("/proc/1/cgroup", encoding="utf-8", newline="\n") as f:
+                cgroup_of_pid1 = next((ln.strip()[3:] for ln in f if ln.startswith("0::")), "")
         except OSError:
             return ""
     path = cgroup_of_pid1.strip("/")
@@ -616,7 +618,8 @@ def _risky_dropins(drops: list[str]) -> list[str]:
         if "/system.control/" in d:
             continue
         try:
-            text = open(d, encoding="utf-8", errors="replace", newline="\n").read()
+            with open(d, encoding="utf-8", errors="replace", newline="\n") as fh:
+                text = fh.read()
         except OSError:
             bad.append(d)  # sin poder leerlo, no se da por bueno
             continue
@@ -634,7 +637,8 @@ def _exe(pid: int) -> str | None:
 
 def _argv(pid: int) -> list[str]:
     try:
-        return open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", "replace").split("\0")[:-1]
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().decode("utf-8", "replace").split("\0")[:-1]
     except OSError:
         return []
 
@@ -744,7 +748,8 @@ def _user_of(pid: int) -> str | None:
 
 def _ppid(pid: int) -> int | None:
     try:
-        raw = open(f"/proc/{pid}/stat", "rb").read().decode("utf-8", "replace")
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            raw = f.read().decode("utf-8", "replace")
         return int(raw.rsplit(")", 1)[1].split()[1])
     except (OSError, IndexError, ValueError):
         return None
@@ -753,7 +758,8 @@ def _ppid(pid: int) -> int | None:
 def _login_user(pid: int) -> str | None:
     import pwd
     try:
-        uid = int(open(f"/proc/{pid}/loginuid", newline="\n").read().strip())
+        with open(f"/proc/{pid}/loginuid", newline="\n") as f:
+            uid = int(f.read().strip())
         return None if uid == 4294967295 else pwd.getpwuid(uid).pw_name
     except (OSError, ValueError, KeyError):
         return None

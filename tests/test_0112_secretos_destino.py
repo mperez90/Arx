@@ -454,7 +454,7 @@ class AGoodStateKeepsItsPrints(_Episode):
         self.k.auth["dest_prints"] = self.k._dest_now()               # avaladas (una cuenta, setup)
         self.save()
         self.assertTrue(self.check())
-        self.fail()
+        self.failed_saves()
         self.restart()
         self.assertEqual(self.k.auth_seal, "rolled_back")
         self.assertEqual(self.tampered(), [])

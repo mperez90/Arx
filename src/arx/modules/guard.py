@@ -250,7 +250,8 @@ def _adopt_old_arx_dropins(now_files: dict) -> None:
         if not path.endswith("/" + profile.DROPIN) or path in integrity.own_artifacts():
             continue
         try:
-            text = open(path, encoding="utf-8", newline="\n").read()
+            with open(path, encoding="utf-8", newline="\n") as f:
+                text = f.read()
         except OSError:
             continue
         if provenance._is_arx_dropin(path, text):
