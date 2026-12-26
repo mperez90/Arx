@@ -644,7 +644,8 @@ class TheGate(_Dirs):
 
     def test_the_kernel_gets_the_folder_that_was_opened(self):
         self.g._walk_dirs()
-        with mock.patch.object(bpflsm, "kernel_dev_of", lambda fd, dev=None: 5):
+        with mock.patch.object(bpflsm, "kernel_dev_of", lambda fd, dev=None: 5), \
+                mock.patch("arx.modules.fusefence.mount_of_fd", lambda fd, pid=None: {"fstype": "ext4"}):
             fd, key, err = self.g._top_key(self.top)
         os.close(fd)
         self.assertEqual((key, err), ((self.ino(), 5, 0), None))

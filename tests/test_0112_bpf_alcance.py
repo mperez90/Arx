@@ -240,7 +240,7 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         for bt in (None, btrfs):
             for by in (None, 7):
                 run(f"gate, por carpeta loop={loop} btrfs={bt is not None} por cuenta={by is not None}",
-                    lambda lo=loop, b_=bt, y=by: bpflsm.program({**known, "btrfs": b_}, 3, 4, 5, 6, 8, 9, 10, loop=lo, by_fd=y))
+                    lambda lo=loop, b_=bt, y=by: bpflsm.program({**known, "btrfs": b_}, 3, 4, 5, 6, 8, 10, loop=lo, by_fd=y))
     for build in (bpflsm.cgfile_program, bpflsm.mkdir_program, bpflsm.setattr_program):
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
     for arg in (0, 1):
@@ -299,9 +299,9 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
     for bt in (None, AnyOff(extra)):
         zoff = AnyOff({**extra, "walk": AnyOff(extra), "btrfs": bt})
         for loop in (bpflsm.ZONE_LOOP_DEPTH, 0):
-            for zsub, zdeep, hb in ((None, None, None), (9, None, None), (9, 10, 11), (None, 10, None)):
-                run(f"gate zonas loop={loop} btrfs={bt is not None} zsub={zsub} zdeep={zdeep} hb={hb}",
-                    lambda o=zoff, lp=loop, s=zsub, d=zdeep, h=hb: bpflsm.program(o, 3, 4, 5, h, 8, s, d, lp))
+            for zdeep, hb in ((None, None), (10, 11), (10, None)):
+                run(f"gate zonas loop={loop} btrfs={bt is not None} zdeep={zdeep} hb={hb}",
+                    lambda o=zoff, lp=loop, d=zdeep, h=hb: bpflsm.program(o, 3, 4, 5, h, 8, d, lp))
     # el resto del freno de los árboles valiosos: los ganchos de traza, la variante sin el kfunc, los guardas
     for kind in ("mkdir", "mkwrite", "mprotect"):
         run(f"valuable {kind}", lambda k=kind: kshield.valuable_program(FO, AnyFds(), k, 0))

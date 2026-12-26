@@ -95,7 +95,7 @@ def _ready() -> bool:
 
 
 class Asked:
-    """Un programa pedido al núcleo: su nombre, cuántas instrucciones, cuántas recorrió el verificador para darlo por bueno
+    """Un programa pedido al núcleo: su nombre, cuántas instrucciones, cuántas recorrió el verificador para decidirlo
     (None: no lo dijo), si entró y, si no, el motivo y el registro."""
 
     def __init__(self, name: str, insns: int, error=None):
@@ -251,6 +251,30 @@ class TheReport(unittest.TestCase):
         self.assertIn("Invalid argument", got[0])
         self.assertIn("arx_one: enganchados 0 de 1", got[1])
 
+    def test_too_dear_for_the_verifier(self):
+        """Lo que recorrió sale de su registro, sin pedir el paso a paso; uno rechazado dice su motivo, no lo que costó."""
+        levels = []
+
+        def ask(cmd, attr):
+            level, size, ptr = struct.unpack_from("<IIQ", attr, 24)
+            levels.append(level)
+            said = f"{'back-edge' + chr(10) if refused else ''}processed {cost} insns (limit 1000000) max_states 3\n".encode()
+            ctypes.memmove(ptr, said + b"\0", min(size, len(said) + 1))
+            if refused:
+                raise bpflsm.BpfError(7, "Argument list too long")
+            return 9
+        for cost, refused, said in ((COST_MAX, False, []), (COST_MAX + 1, False, [f"recorre {COST_MAX + 1} para"]),
+                                    (COST_MAX + 1, True, ["back-edge"])):
+            w = Watch()
+            with self.subTest(cost=cost, refused=refused), mock.patch.object(bpflsm, "_sys", ask), \
+                    mock.patch.object(bpflsm, "attach", lambda fd: 10), w.on():
+                with contextlib.suppress(bpflsm.BpfError):
+                    bpflsm.attach(bpflsm.prog_load(b"\0" * 16, 7, b"arx_one")[0])
+                got = w.wrong(["arx_one"])
+                self.assertEqual([x for x in said if x not in "".join(got)], [], got)
+                self.assertEqual((len(got), w.asked[0].cost), (len(said) + refused, cost))
+        self.assertEqual(levels, [bpflsm.BPF_LOG_STATS] * 3 + [1])
+
     def test_not_asked_and_not_listed(self):
         self.assertEqual(self.run_with(["arx_one", "arx_three"]),
                          ["arx_two: se cargó y no está en la lista de esta prueba", "arx_three: no se pidió al núcleo"])
@@ -381,7 +405,7 @@ class EveryProgram(unittest.TestCase):
             with self.subTest(btrfs=bool(btrfs)), self.every("arx_gate_tmpfs"), \
                     mock.patch.object(bpflsm, "offsets", lambda btf, x=btrfs: {**here(btf), "btrfs": x}):
                 en = self.closing(bpflsm.Enforcer())
-                self.assertEqual((en.walk_mode, en.walk_depth), ("loop", bpflsm.zone_depths(en.off, en.zsub_fd)[0]))
+                self.assertEqual((en.walk_mode, en.walk_depth), ("loop", bpflsm.ZONE_LOOP_DEPTH))
 
     def test_self_guard(self):
         want = ["arx_self_kill", "arx_self_trace", "arx_self_cgf", "arx_self_own", "arx_self_tpm", "arx_self_tpmw",
@@ -541,59 +565,6 @@ class EveryProgram(unittest.TestCase):
                 a.attached |= on and a.name in ("arx_smb_fail", *(("arx_smb_peer",) if live["eperf"] is not None else ()))
             self.assertEqual((on, live["mode"], live["hook_why"], live["free_why"]), (True, "address", None, None),
                              live.get("hook_detail"))
-
-
-@unittest.skipUnless(_ready(), "pide root y el LSM bpf activo")
-class WhatTheWalkCosts(unittest.TestCase):
-    """Lo que recorre el verificador por la subida de carpetas, según cómo se escriba."""
-
-    def said(self, code, hook):
-        out = []
-        real = bpflsm._sys
-
-        def ask(cmd, attr):
-            log, a = ctypes.create_string_buffer(1 << 16), bytearray(attr)
-            struct.pack_into("<IIQ", a, 24, bpflsm.BPF_LOG_STATS, len(log), ctypes.addressof(log))
-            try:
-                return real(cmd, bytes(a))
-            finally:
-                out.append(" | ".join(log.value.decode("ascii", "replace").strip().split("\n")[-3:]))
-        with mock.patch.object(bpflsm, "_sys", ask):
-            try:
-                os.close(bpflsm._prog_load(code, hook)[0])
-            except bpflsm.BpfError:
-                pass
-        return out[0]
-
-    def test_variants(self):
-        level, by, b = bpflsm._zone_level, bpflsm._denied_by, bpflsm
-
-        def nulls(off, zroots_fd, zsub_fd, up):
-            got = level(off, zroots_fd, zsub_fd, up)
-            seen = 0
-            for i, x in enumerate(got):
-                if isinstance(x, tuple) and x[0] == "jeq_imm" and x[2] == 0 and x[3] == up and x[1] in (1, 2, 3) and seen < 2:
-                    got[i], seen = (*x[:3], "allow"), seen + 1
-            return got
-
-        def whole(off, by_fd):
-            got = by(off, by_fd)
-            if not got:
-                return got
-            i = got.index(b.st_w(10, -44, 0))
-            return [*got[:i - 1], b.lsh_imm(0, 32), b.rsh_imm(0, 32), b.stx_dw(10, 0, -48), *got[i + 1:]]
-        with mock.patch.object(b, "offsets", lambda btf, here=b.offsets: {**here(btf), "btrfs": None}):
-            en = b.Enforcer()
-        self.addCleanup(en.close)
-        args = (en.off, en.protect_fd, en.denied_fd, en.zones_fd, en.hb_fd, en.zroots_fd, en.zsub_fd, en.zdeep_fd)
-        for name, lv, bf, by_fd in (("igual", level, by, en.by_fd), ("sin la cuenta", level, by, None),
-                                    ("nulos fuera", nulls, by, en.by_fd), ("clave de una vez", level, whole, en.by_fd),
-                                    ("las dos cosas", nulls, whole, en.by_fd),
-                                    ("nulos fuera y sin la cuenta", nulls, by, None)):
-            for depth in (1024, 512, 256):
-                with mock.patch.object(b, "_zone_level", lv), mock.patch.object(b, "_denied_by", bf):
-                    code = b.program(*args, loop=depth, by_fd=by_fd)
-                print(f"medida {platform.release()} · {name} · {depth}: {self.said(code, en.off['hook'])}", file=sys.stderr)
 
 
 if __name__ == "__main__":
