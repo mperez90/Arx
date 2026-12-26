@@ -26,6 +26,7 @@ para una cuenta de administración la evidencia exigida es mayor; como mucho MAX
 """
 from __future__ import annotations
 
+import itertools
 import os
 import pwd
 import re
@@ -757,11 +758,34 @@ def _when(value) -> datetime | None:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
+def _keep_steps(signals: list[dict], most: int = MAX_SIGNALS) -> list[dict]:
+    """Los pasos que se guardan de una historia cuando no caben todos: por turnos entre tácticas, primero los de más
+    puntos y, a igualdad, desde los dos extremos (el primero, el último, el segundo…). El mismo conjunto da siempre el
+    mismo resultado, y también al volver a juntarlo con los que quedaron fuera (cada barrido repite lo pendiente): una
+    historia que no cambia no se registra otra vez, y muchos pasos pequeños no sacan de ella a uno grave."""
+    if len(signals) <= most:
+        return signals
+    turns: dict[str, list[dict]] = {}
+    for sig in sorted(signals, key=lambda s: (-points(s), str(s.get("at") or ""), str(s.get("fp") or ""))):
+        turns.setdefault(tactic_of(sig), []).append(sig)
+    for tactic, sigs in turns.items():
+        ordered: list[dict] = []
+        for _p, group in itertools.groupby(sigs, key=points):
+            same = list(group)
+            half = (len(same) + 1) // 2
+            first, last = same[:half], same[half:][::-1]
+            ordered += [s for pair in itertools.zip_longest(first, last) for s in pair if s is not None]
+        turns[tactic] = ordered
+    kept = {id(s) for s in itertools.islice(
+        (s for turn in itertools.zip_longest(*turns.values()) for s in turn if s is not None), most)}
+    return [s for s in signals if id(s) in kept]
+
+
 def _prune(d: dict, now: datetime) -> None:
     cut = (now - timedelta(seconds=WINDOW_S)).isoformat()
     for user in list(d["actors"]):
         a = d["actors"][user]
-        a["signals"] = [s for s in a.get("signals") or [] if s.get("at", "") >= cut][-MAX_SIGNALS:]
+        a["signals"] = _keep_steps([s for s in a.get("signals") or [] if s.get("at", "") >= cut])
         a["history"] = [s for s in a.get("history") or [] if s.get("at", "") >= cut][-MAX_SIGNALS:]
         if a.get("contained_at") and a["contained_at"] < cut:
             a.pop("contained_at")          # pasada la ventana, otra intrusión de la misma cuenta se vuelve a contener
@@ -914,7 +938,7 @@ def _end(fi: dict, user: str | None = None) -> str | None:
                  for p in pids) if exe.startswith("/") else 0
     parts = [tr("{n} process(es) of {exe} ended", n=killed, exe=exe)] if killed else []
     if exe.startswith("/") and not response.shared_exe(exe) and _actor_owns_dropper(exe, user):
-        q = response.quarantine_file(exe, bfp=f"intrusion:{user}")   # de esta intrusión (el informe a la red)
+        q = response.quarantine_file(exe, bfp=f"intrusion:{user}", kind="intrusion")   # de esta intrusión (el informe a la red)
         if q:   # lo que de verdad pasó: movido, neutralizado en su sitio o solo copiado (revisión de la pista)
             parts.append(response.kept_text(q, exe))
     return " · ".join(parts) or None
@@ -932,7 +956,7 @@ def _evidence(signals: list[dict], user: str | None = None) -> list[str]:
             if not exe.startswith("/"):
                 break
             q = response.quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False,
-                                         bfp=f"intrusion:{user}" if user else None)
+                                         bfp=f"intrusion:{user}" if user else None, kind="intrusion")
             if q:
                 kept.append(os.path.basename(q))
                 break
@@ -1185,7 +1209,7 @@ def _sweep_drops(user: str, ran=()) -> list[str]:
         # y el sha256 entero de todo lo barrido, con su propio tope de CPU (tercera ronda, O-N8)
         left = max(0.0, SWEEP_HASH_CPU_S - (time.process_time() - t0))
         q = response.quarantine_file(path, no_copy=copies >= SWEEP_KEEP_MAX or response.vault_usage() >= half,
-                                     hash_budget=min(response.HASH_CPU_S, left))
+                                     hash_budget=min(response.HASH_CPU_S, left), kind="intrusion")
         how = getattr(q, "how", "moved") if q else None
         if how in ("moved", "link"):
             moved.append(path)
@@ -1232,7 +1256,7 @@ def _drop_jobs(user: str) -> list[str]:
             st = os.lstat(path)
         except OSError:
             continue
-        q = response.quarantine_file(path, persistence=True) if _stat.S_ISREG(st.st_mode) else None
+        q = response.quarantine_file(path, persistence=True, kind="intrusion") if _stat.S_ISREG(st.st_mode) else None
         if q and getattr(q, "how", "moved") != "copy":
             out.append(tr("its crontab ({p}) moved to quarantine", p=path) if getattr(q, "how", "moved") == "moved"
                        else response.kept_text(q, path))
@@ -1249,7 +1273,7 @@ def _drop_jobs(user: str) -> list[str]:
             except OSError:
                 continue
             if _stat.S_ISREG(st.st_mode) and st.st_uid == uid and not name.startswith(".") \
-                    and (q := response.quarantine_file(path, persistence=True)) \
+                    and (q := response.quarantine_file(path, persistence=True, kind="intrusion")) \
                     and getattr(q, "how", "moved") in ("moved", "neutralized", "renamed"):
                 n += 1
         if n:

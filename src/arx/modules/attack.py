@@ -58,6 +58,7 @@ NAMES = {
     "T1105": "Ingress Tool Transfer",
     "T1110": "Brute Force",
     "T1110.003": "Brute Force: Password Spraying",
+    "T1133": "External Remote Services",
     "T1136.001": "Create Account: Local Account",
     "T1195.001": "Supply Chain Compromise: Compromise Software Dependencies and Development Tools",
     "T1195.002": "Supply Chain Compromise: Compromise Software Supply Chain",
@@ -139,6 +140,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "flow_overflow": ("T1685",),   # 0.1.2 · lim-red (revisión #8): relleno para que el C2 no se siga
     "egress_lasting": ("T1071",),   # 0.1.2 · egreso: un destino a todas horas, sin ritmo
     "egress_volume": ("T1041", "T1030"),    # y mucho más enviado en un día de lo que ese actor le manda
+    "remote_access": ("T1219", "T1572"),    # 0.1.3: un programa que deja entrar desde fuera sin abrir un puerto
     "net_tunnel": ("T1572", "T1090"),    # 0.1.3: un túnel del núcleo hacia otra máquina
     "ca_root_new": ("T1553.004",), "ca_root_gone": ("T1553.004",),   # 0.1.3: en qué autoridades confía el servidor
     # 0.1.3: lo que hace una instalación de dependencias además de instalar
@@ -149,6 +151,8 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "gateway_changed": ("T1557.002",), "gateway_contested": ("T1557.002",), "dhcp_changed": ("T1557.003",),
     "dhcp_rogue": ("T1557.003",), "iface_promiscuous": ("T1040",),
     "box_address": ("T1557",),    # 0.1.3: un contenedor con la dirección de red de otro
+    "mute_listener": ("T1205",),         # 0.1.3: quien recibe y no contesta nunca
+    "nat_port": ("T1133",),               # 0.1.3: una puerta nueva desde fuera
     "raw_socket": ("T1040", "T1095"),    # 0.1.3: un socket de paquete o crudo en un servicio que no lo tenía
     "learned_bad": ("T1071",),   # 0.1.2 · egreso: lo aprendido, vuelto a contrastar
     "table_emptied": ("T1686",), "nft_table_changed": ("T1686",), "cut_late": ("T1686",),   # 0.1.2 · egreso: los servicios vigilados, sin su corte
@@ -162,6 +166,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "reverse_shell": ("T1059.004",),
     "webshell_file": ("T1505.003",),
     "fileless_exec": ("T1620",),
+    "past_root": ("T1543.002", "T1554", "T1620"),    # 0.1.3: programas de root de antes de Arx, sin paquete, cambiados o en memoria
     "ptrace_attach": ("T1055.008",),
     "injected_library": ("T1574.006",),
     "python_module_new": ("T1574",),
@@ -170,6 +175,8 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "exfiltration": ("T1041",),
     "kernel_module_new": ("T1547.006",),
     "kernel_module_request": ("T1068",),
+    "boot_content_foreign": ("T1542",), "boot_content_new": ("T1542",), "boot_unreadable": ("T1542",),   # 0.1.3 (A06)
+    "boot_seal_tampered": ("T1685",),
     "kernel_module_hidden": ("T1014", "T1547.006"),
     "rootkit_taint": ("T1014", "T1547.006"),
     "rootkit_hook": ("T1014",),

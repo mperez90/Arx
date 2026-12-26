@@ -881,6 +881,7 @@ def governed_traces(cfg: dict | None = None, scope: str = "install") -> list[str
         («tpm_unknown»: el TPM no contesta ahora; se vuelve a probar);
       · «pinned_sets»: conjuntos fijados en bpffs que no sujeta nadie vivo;
       · «previous_install»: el registro sellado dice que el gate encontró una instalación anterior.
+    Con «state», las de cuentas sin leer el registro.
     Vacío: una instalación nueva de verdad."""
     c = cfg if cfg is not None else (config.load_config() or {})
     out = []
@@ -901,6 +902,8 @@ def governed_traces(cfg: dict | None = None, scope: str = "install") -> list[str
     held = (d.get("photos") or {}).get("config") if isinstance(d.get("photos"), dict) else None
     if isinstance(held, dict) and (held.get("accounts_since") or (held.get("accounts") or {}).get("require_key")):
         out.append("retained_config")
+    if scope == "state":
+        return out
     log_kinds = LOG_ACCOUNT_KINDS + (("self_tamper",) if scope == "install" else ())
     try:
         from arx.modules import logchain, response

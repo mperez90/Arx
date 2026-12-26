@@ -767,8 +767,8 @@ def _within(p: str, roots) -> bool:
 
 
 def mnt_id(fd: int) -> int | None:
-    """El identificador del montaje de un descriptor (/proc/self/fdinfo). None si no se puede saber."""
-    return textio.mnt_id(f"/proc/self/fdinfo/{fd}")
+    """El identificador del montaje de un descriptor (textio.fd_mnt_id). None si no se puede saber."""
+    return textio.fd_mnt_id(fd)
 
 
 def _fd_in_place(fd: int, path: str) -> bool:
@@ -1435,6 +1435,7 @@ class RestSpool:
         self.name = name
         self.max_bytes = max_bytes
         self._size: dict = {}           # ruta → bytes que lleva (se mira una vez por ruta)
+        self._done: dict = {}           # ruta → (inodo, bytes del principio ya leídos y aún sin borrar)
         self._lock = threading.Lock()
 
     def path(self) -> Path | None:
@@ -1474,7 +1475,8 @@ class RestSpool:
         if p is None:
             return False
         try:
-            return os.lstat(p).st_size > 0
+            st = os.lstat(p)
+            return st.st_size > self._read_already(p, st)
         except OSError:
             return False
 
@@ -1494,7 +1496,7 @@ class RestSpool:
                 if not got:
                     break
                 chunks.append(got)
-            return b"".join(chunks)
+            return b"".join(chunks)[self._read_already(p, st):]
         finally:
             os.close(fd)
 
@@ -1518,29 +1520,54 @@ class RestSpool:
 
     def keep(self, items: list) -> bool:
         """Deja en el fichero solo `items` (lo que aún no se pudo escribir), o lo borra si no queda nada."""
-        from arx.modules import treeops
         p = self.path()
         if p is None:
             return False
+        if items:
+            with self._lock:
+                self._size.pop(str(p), None)
+                return self._write(p, self._lines(items))
         with self._lock:
-            self._size.pop(str(p), None)
-            if not items:
-                with contextlib.suppress(FileNotFoundError):
-                    treeops.remove(p, missing_ok=False)
-                return True
-            return self._write(p, self._lines(items))
+            self._all_read(p)
+        self._drop(p)
+        return True
+
+    def _all_read(self, p: Path) -> None:
+        with contextlib.suppress(OSError):
+            st = os.lstat(p)
+            self._done[str(p)] = st.st_ino, st.st_size
+
+    def _read_already(self, p: Path, st: os.stat_result) -> int:
+        """Lo del principio de ese fichero que ya se dio; de otro fichero con su nombre, o de uno más corto, nada."""
+        ino, size = self._done.get(str(p), (None, 0))
+        return size if ino == st.st_ino and size <= st.st_size else 0
+
+    def _drop(self, p: Path) -> None:
+        """Borra el fichero si desde _all_read no llegó nada más. Sin el cerrojo mientras el gate contesta: quien aparta algo no
+        espera. Si no se puede, lo leído no se vuelve a dar (_done) y se borra la próxima vez."""
+        from arx.modules import treeops
+        def do() -> None:
+            with self._lock:
+                st = os.lstat(p)
+                if (st.st_ino, st.st_size) == self._done.get(str(p)):
+                    os.unlink(p)
+                    self._done.pop(str(p), None)
+                    self._size.pop(str(p), None)
+        try:
+            treeops.remove(p, do=do)
+        except OSError as err:
+            from arx.modules import vitals
+            vitals.swallowed("config.RestSpool", err)
 
     def take(self) -> list:
         """Lo apartado, en orden, y el fichero vacío. Una línea que no se lee se salta."""
-        from arx.modules import treeops
         p = self.path()
         if p is None:
             return []
         with self._lock:
-            self._size.pop(str(p), None)
             raw = self._read(p)
-            with contextlib.suppress(OSError):
-                treeops.remove(p, missing_ok=False)
+            self._all_read(p)
+        self._drop(p)
         return self._parse(raw)
 
     @staticmethod
@@ -1553,6 +1580,7 @@ class RestSpool:
             p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_file(p, data)
             self._size[str(p)] = len(data)
+            self._done.pop(str(p), None)
             return True
         except OSError:
             return False
@@ -1987,6 +2015,28 @@ class NotDurable(OSError):
     (`note_unwritable`): quien tenga otra cosa que cuadra con lo nuevo sigue adelante; deshacerla la descuadraría."""
 
 
+class NotYet(PermissionError):
+    """Lo de Arx que este proceso aún no puede cambiar (hold_writes): no es un fallo del disco; quien escribe lo repite."""
+
+
+_hold: list = [None]
+
+
+def hold_writes(closed) -> None:
+    """En el gate: `closed()` es cierto mientras aún no consta en el conjunto que guarda los árboles de Arx. Hasta entonces, poner
+    algo encima de un fichero de esos árboles ni se intenta: NotYet, y se escribe en la vuelta siguiente. None lo quita."""
+    _hold[0] = closed
+
+
+def _may_replace(path: Path) -> None:
+    closed = _hold[0]
+    if closed is None or not os.path.lexists(path):
+        return
+    p = os.path.abspath(path)
+    if any(p.startswith(f"{t}/") for t in (standing_state_dir(), standing_config_dir())) and closed():
+        raise NotYet(errno.EPERM, "the gate is not registered yet", p)
+
+
 def write_all(fd: int, data: bytes) -> None:
     """Todo `data`: `os.write` puede quedarse corto sin lanzar (el disco se llena a mitad), y lo dice la escritura siguiente."""
     view = memoryview(data)
@@ -2067,6 +2117,7 @@ def writing(path, mode: int = 0o600):
     """Como `write_file`, para lo que llega por trozos (una descarga): da el fichero temporal abierto y, al salir del bloque,
     lo lleva al disco y lo pone en su sitio. Si el bloque lanza, `path` sigue como estaba y del temporal no queda nada."""
     path = Path(path)
+    _may_replace(path)
     tmp = _whole_temp(path, b"", mode)
     try:
         with open(tmp, "r+b") as f:
@@ -2086,6 +2137,7 @@ def write_file(path, data: bytes | str, mode: int = 0o600) -> None:
     mismo directorio → fsync → rename → fsync del directorio. Nunca hay un instante con medio contenido; si algo falla lanza, y
     lo de antes sigue entero (con `NotDurable`, el fichero ya es el nuevo)."""
     path = Path(path)
+    _may_replace(path)
     tmp = _whole_temp(path, data, mode)
     try:
         os.replace(tmp, path)
@@ -2393,6 +2445,7 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
             _forget_overlay(key)
         return True, False
     try:
+        _may_replace(path)
         tmp = _whole_temp(path, raw, 0o600)
         try:
             first = False

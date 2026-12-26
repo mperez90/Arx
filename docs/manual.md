@@ -1057,9 +1057,26 @@ already inside before Arx was installed) is not sealed as normal on its own. `ar
 lists those earlier accesses. If they are yours (an Ansible run once a week, a backup that connects by
 SSH), include the last 30 days with `sudo arx learn --include-history`.
 
+**What was already running as root (0.1.3).** When you install Arx, and once when you update from an earlier version, it
+looks at every program running as root and at what started it. What is the exact copy of its package, or of a signed
+snap, needs nothing from you. The rest goes in one short list, with what it is, since when it runs and which service
+starts it: a program no package brought (your provider's agent, a panel, your own binary), one that is not the file its
+package installed, one whose file was deleted, one that runs only from memory. If you know them, accept them all at once
+with the number the alert gives (`sudo arx accept <id>`); `sudo arx learn --status` shows the whole list. Until someone
+accepts them, they are not sealed as normal, and `arx learn --seal` says so. It is one pass, not a check in each sweep.
+What runs only from memory
+cannot be accepted: whoever creates it chooses its name. If the kernel keeps its own record of what starts
+(`boot:ima-measure`, section 11.5), what started while it was being kept is also compared with it.
+
 **Boot integrity.** The first snapshot fingerprints the critical files (`authorized_keys`, `sudoers`,
 `passwd`, cron, systemd units, `ld.so.preload`, the SUID binaries). If they change while Arx is
 learning, it tells you, so it does not learn an intruder as normal.
+
+**What starts the server** (since 0.1.3). Arx opens each initrd, kernel and GRUB image, also the ones of the EFI
+partition, and compares every file inside with the one of the package it came from. What initramfs-tools, dracut and
+GRUB generate is recognised by its shape or made again and compared. What your own hooks add (dropbear, cryptsetup,
+LVM, multipath, a script of yours) is learned at the seal. It looks again after each kernel or initrd change, in the
+background and with a memory limit, and its result travels to your witness (11.9) with the heartbeat.
 
 **Sealing** (`--seal`, or `--auto` when the baseline is mature) ends learning. It also:
 
@@ -2181,6 +2198,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "Arx denied … runs of programs that give root or part of it: the account asked for more…" (medium) (since 0.1.2) | Those runs were refused; the account's processes keep running | Look at what that account runs: nothing normal starts `sudo` or `su` that fast |
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
 | "the kernel refused … loading a kernel for kexec from … without an open window" (critical), or "… loading a crash kernel (kdump) …" (high) (since 0.1.2) | The kernel refused it. For kdump, the alert says whether a crash kernel is still loaded | Not yours: someone with root tried to swap the kernel, treat the server as compromised. Yours, or an update that restarted kdump: `sudo arx protect modules unlock --minutes 10` from that same session and do it again; if the alert says kdump's configuration or initramfs changed and it was you, add `--kdump` |
+| "…, which starts this server, changed without a package update or anyone rebuilding it: …" (critical if there is code of nobody or a file that is not the one its package brought, high for any other code, medium for data; one level less if Arx was not running at that moment), "… has files that are not the ones of their packages: …" (high), or "… was rebuilt … and has something new: …" (high if a file is not the one its package brought, medium otherwise) (since 0.1.3) | Alert only, said before you reboot. Arx opened that image (the initrd, the kernel, GRUB or a file of the EFI partition) and compared what is inside with your packages; the alert names the files and the command that makes it again from your packages | Yours (a hook you wrote, a module you built, a tool that adds itself to the initrd): `arx accept <id>`. Not yours: do not reboot; run the command the alert gives, see who changed the file with `arx explain <id>`, and treat the server as compromised. A kernel update, or `update-initramfs`, `dracut` or `update-grub` with your own hooks, gives no alert |
 | "… unloaded the crash kernel (kdump) from …" or "the crash kernel (kdump) was unloaded" (high; info with a window open) (since 0.1.2) | Alerted, with who unloaded it | Not yours: someone with root removed what saves the dump of a crash. Yours: load it again with the window open |
 | "the window closed with a kernel for kexec still loaded" (medium if Arx unloaded it or you asked to keep it; high if it could not) (since 0.1.2) | Unloaded it, unless you asked to keep it | To reboot with it, `sudo systemctl kexec` before the window closes, or open it with `--keep-kexec` |
 | "… made the kernel load X, never loaded on this server before" (high if the running kernel has a known flaw in that module; medium for a rare protocol; low for what containers and tunnels use) (since 0.1.2) | Alerted, with who asked, the program and through what (and via which service, if one asked for an account) | High: update the kernel and reboot, and meanwhile `sudo arx proposals`. Yours: `sudo arx accept <id>` |
@@ -2200,6 +2218,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | The same, for a container with its own network or for a tunnel (since 0.1.3) | Alerted only. Each container counts by its image or its pod, according to the cable it comes into the host through. Its first week is learned | Same as above |
 | "a new tunnel: … → …" or "the tunnel … talks to a new machine: …" (medium) (since 0.1.3) | Alerted only: WireGuard, IPsec, GRE, IPIP, VXLAN or a `tun`, on the host or in a container. It says who it talks to and which program holds it or which service created it | A VPN or a link of yours: `sudo arx accept <id>`. Otherwise see who created it and where it goes |
 | "… has a socket that writes its own packets (…), opened by …" (medium) (since 0.1.3) | Alerted only, for a service, a container or a scheduled job that did not have one, and for a program a session left running. The services that carry the network of the server are recognised by their package | A network monitor of yours: `sudo arx accept <id>`. Otherwise see what opened it |
+| "… runs … (…), which gives access to this server from outside without opening a port" (since 0.1.3) | Alerted only: Cloudflare Tunnel, the VS Code tunnel, tmate, ngrok, AnyDesk, RustDesk, TeamViewer, Tailscale, frp, chisel and others, recognised by what the program is, by who it calls and by what it does, whatever its file is called. Installed from its package by whoever administers: informative, once, and it is then normal. Medium for a program without a package; high from a service account, from a temporary folder, with another name or inside a container made for something else | One of yours: `sudo arx accept <id>`. Otherwise stop the program, and see who put it there and what it did |
 | "there is an open socket that writes its own packets (…) and no process shows it as its own" (medium) (since 0.1.3) | Alerted only. It was looked for several times before saying it | See what was installed or started recently and the root processes you do not recognise |
 | "… and … use the same network address on …" or "… uses N network addresses" (medium) (since 0.1.3) | Alerted only, for containers on the same network. What a repeated address sends counts for the whole network | A copy made by hand, or a container with others inside: give it its own address, or `sudo arx accept <id>`. Otherwise see which one started last |
 | "… opens more destinations than Arx notes for one account" (medium), or "the limit of what Arx notes for the whole server was reached" (high) (since 0.1.2) | Alerted. Each account has its own room in what the kernel notes, and there is a reserve for whoever opens little, so the others keep theirs. How much each account opens is learned, and going past twice that is said | A proxy, a crawler or a mail server: `sudo arx accept <id>`. Otherwise see what opens so many connections |
@@ -2600,6 +2619,11 @@ today (grouped incidents, what was adopted while the baseline matured or with a 
 health (auditd, process watch, sensitive files, the model's valid verdicts) and its own consumption;
 what was held during quiet hours; and the 7-day report. To turn it off, set `"daily_report": false`
 inside `"notify"` in `/etc/arx/config.json` ([how to edit it](#711-arx-config-every-setting-from-the-console)).
+
+A scan or a brute force from the internet that Arx has already blocked by itself needs nothing from you: the
+first three of each day are alerted one by one, and the rest are counted in the daily summary. What is
+critical, what comes from your own network or from an address your people also use, and what could not be
+blocked is always alerted. With `"min_sev": "med"`, or with the daily summary off, each one is alerted.
 
 **Quiet hours.** To not be woken up, set inside `"notify"` in the same file:
 
@@ -3447,6 +3471,26 @@ The change to the boot line it makes is not an integrity alert, once: the exact 
 undo it, and the new `/proc/cmdline` on the next boot. Any other change to the same lines, or the same change later,
 is.
 
+**A record of what starts (0.1.3).** The kernel can keep the digest of every program that starts, in a list that can only
+grow (IMA). When it can and does not, Arx offers `boot:ima-measure`:
+
+- **What changes:** Arx's own service gives the kernel the list of what to record, when you accept it and each time the
+  server starts. No reboot is needed and nothing of the boot configuration is touched: no file in `/etc/ima`, no change to
+  the boot line, nothing left behind when Arx is uninstalled. Nothing is blocked: it only records programs, libraries,
+  modules and firmware, not the files root reads.
+- **What it gives:** Arx can tell whether what runs as root is what was started, for everything that starts after Arx's
+  service does, early in the boot.
+- **What it costs:** the first time a program starts it is read once more: 0.16 ms for a 66 KiB one and 19 ms for an 8 MiB
+  one, measured on Ubuntu 24.04 in a two-core virtual machine. From the second start on there was no measurable
+  difference. The record held about 530 entries and 67 KiB after boot, and it only grows with programs, libraries and
+  modules not seen before.
+- **If the kernel does not take it** (it wants the list signed, or it already took one in this boot), everything stays as it
+  was. `arx doctor` and `arx proposals` say why, and Arx tries once more on the next boot, not before.
+- **How to undo it:** `sudo arx proposals revert boot:ima-measure`. The running kernel keeps the record until the next
+  reboot.
+
+It is not offered if the server already keeps that record or has an IMA policy of its own.
+
 **Modules loaded on demand (0.1.2).** Opening a socket of a rare family or asking for an algorithm makes the kernel load
 the module that serves it, whoever asks. When the RUNNING kernel has a known flaw that is reached through one of those
 modules, not fixed yet in it, and this server does not use the module, Arx proposes `modblock:<name>`:
@@ -3692,6 +3736,11 @@ hidden from inside, or a port forwarded elsewhere. If it is yours: `arx witness 
 witness. `arx witness agents` shows the last count. The server does not take its witness's calls for a scan. Only the
 address the beat comes from is scanned, and only if the server has it on an interface. UDP ports are checked by the
 cross-view inside (section 10.5).
+
+Behind a NAT (a home or office router, a cloud public address) the open ports belong to the router, so the witness does
+not scan it unless you say the public address is yours: `arx witness nat-ok <server>` on the witness (`--remove` to
+stop). Then the server notes which of its ports each call of its witness reaches, and learns which public port leads to
+which port inside. `arx witness status` lists them, and Arx alerts (medium) when a new one appears.
 
 **Isolation from the provider.** The cloud firewall is not on the server's machine: nothing on the server can undo it.
 With the provider's token kept on the witness (never on the watched server), when a server reports a critical kernel
@@ -4298,9 +4347,8 @@ It is not the source of truth and it touches nothing:
 
 ### 11.18 `arx verify-disk`: check the disk from outside the server
 
-To check a server whose kernel may lie, look from outside: `arx verify-disk` reads a server's disk cold, without mounting it
-and without trusting anything on it but its bytes, from a rescue system or from another machine with an image of the
-disk:
+To check a server whose kernel may lie, look from outside: `arx verify-disk` reads a server's disk cold,
+without trusting anything on it but its bytes, from a rescue system or from another machine with an image of the disk:
 
 ```bash
 sudo arx verify-disk --make-manifest /root/arx-manifest.json   # on the healthy server; then copy it off the server
@@ -4309,16 +4357,27 @@ sudo arx verify-disk /dev/sda --manifest arx-manifest.json     # and compare wit
 sudo arx verify-disk server-disk.img --json                    # an image, for machines
 ```
 
-It finds the system's ext2/3/4 file system (GPT, MBR or a bare partition; for LVM, activate it first with
-`vgchange -ay` and pass `/dev/mapper/…`) and checks:
+It finds the system's root (GPT, MBR, a bare partition, or the volume on top of them) and joins to it what the server's
+own `/etc/fstab` mounts: `/boot`, the EFI partition, `/home`, the btrfs subvolumes. It never writes to the disk:
+
+- **ext2/3/4:** read from the blocks of the disk, without mounting it.
+- **XFS, btrfs and the EFI partition:** read by the kernel of the system you run it on, mounted read-only over a
+  read-only device, without replaying the journal, in a new private folder that is always unmounted at the end. The
+  report says which ones: run it from a rescue system you trust. What is mounted or in use is not touched.
+- **LVM, RAID and encrypted disks:** activate them first (`vgchange -ay`, `mdadm --assemble --scan`,
+  `cryptsetup open --readonly`) and pass the disk or `/dev/mapper/…`.
+
+And it checks:
 
 - **Packages:** every file of every package against its database (dpkg `md5sums`, or the digests in `rpmdb.sqlite`),
   except configuration files, which their owner changes, and files another package diverted.
 - **Persistence:** `/etc/ld.so.preload`, cron (system and each account), systemd units, `authorized_keys`, `rc.local`,
   profiles, udev rules, kernel modules, PAM modules and SUID/SGID files that no package installed.
+- **What starts it:** each initrd, kernel and GRUB image, also on the EFI partition, opened and compared inside with
+  the packages. What the server itself put in it (a hook of yours) is listed apart, so you can see it is yours.
 - **Your manifest:** the reference is the manifest you kept off the server, not the package database. It holds the
-  sha256 of the system binaries, PAM, SSH and sudo settings, accounts, units and cron, made on the healthy server and,
-  when its root is ext4, read from the disk below the file system.
+  sha256 of the system binaries, PAM, SSH and sudo settings, accounts, units, cron and the images that start the
+  server, made on the healthy server and, when its root is ext4, read from the disk below the file system.
 
 Exit code: 0 nothing out of place, 1 something to look at, 2 the disk could not be read. Measured on clean Ubuntu 24.04,
 Debian 13 and Rocky 9: 30,000-65,000 package files checked in 8-17 s, nothing out of place; a changed package file, a

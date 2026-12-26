@@ -538,7 +538,8 @@ class TheWayOutWhenItMadeItsOwn(_Patched):
             raise OSError(7, "E2BIG")
         adopted.anchor_put = full
         swallowed = []
-        with mock.patch.object(selfprotect.vitals, "swallowed", lambda where, err: swallowed.append(where)):
+        with mock.patch.object(selfprotect.vitals, "swallowed", lambda where, err: swallowed.append(where)), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 1000 + pid)):
             b._end_take(old)
         self.assertNotIn(own_set.path or "-", self.w.sets)
         self.assertEqual(b._attempts_carry, [("denied", 1)], "lo negado aún sin leer, pasado igual")

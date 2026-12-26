@@ -1543,7 +1543,7 @@ class Resume(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "state_dir",
                                                                    return_value=__import__("pathlib").Path(d)):
             k = types.SimpleNamespace(lock=threading.Lock(), events=[])
-            for name in ("_vt_resume_load", "_vt_resume_add", "_vt_resume_save", "_vt_resume_due", "_event"):
+            for name in ("_vt_resume_load", "_vt_resume_add", "_vt_resume_save", "_vt_resume_due", "_event", "_put_state"):
                 setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
             k._vt_resume = None
             k._vt_resume_add(10, 5, 1000)
@@ -1552,7 +1552,7 @@ class Resume(unittest.TestCase):
                 k._vt_resume_due(now_ns=999)
                 self.assertEqual(done, [])
                 k2 = types.SimpleNamespace(lock=threading.Lock(), events=[])      # un gate nuevo
-                for name in ("_vt_resume_load", "_vt_resume_save", "_vt_resume_due", "_event"):
+                for name in ("_vt_resume_load", "_vt_resume_save", "_vt_resume_due", "_event", "_put_state"):
                     setattr(k2, name, types.MethodType(getattr(selfprotect.Keeper, name), k2))
                 k2._vt_resume = None
                 k2._vt_resume_due(now_ns=1000)

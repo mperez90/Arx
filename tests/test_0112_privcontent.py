@@ -128,7 +128,9 @@ class Judge(Base):
         path = self.program(data=b"new" * 900, age=5)
         self.pkg[path] = {md5(b"old" * 900)}               # el fichero nuevo llega antes que su resumen
         self.assertEqual(self.judge(path)["verdict"], "wait")
-        self.assertEqual(pc._check({"fd": os.open(path, os.O_RDONLY), "st": os.stat(path), "runs": []})["verdict"], "wait")
+        fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        self.assertEqual(pc._check({"fd": fd, "st": os.stat(path), "runs": []})["verdict"], "wait")
         self.assertEqual(privwatch.take(), [])
         self.pkg[path] = {md5(b"new" * 900)}
         self.assertEqual(self.judge(path)["verdict"], "ok")
@@ -896,6 +898,7 @@ class GateSide(Base):
         g._reply = lambda efd, allow: order.append((g.fd, allow))
         g.mark_privileged()
         fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, fd)                # aquí debajo, close es de mentira (el grupo también)
         with mock.patch.object(gate, "_uid", return_value=5), mock.patch.object(g.privcheck, "_alive", return_value=True):
             g.handle_privileged(fd, 4242)
         with mock.patch.object(gate, "allow_pending", return_value=0), mock.patch.object(gate.os, "close"):

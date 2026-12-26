@@ -72,6 +72,8 @@ _ENDS = {"install": ("unpacked",), "upgrade": ("unpacked",), "configure": ("inst
          "trigproc": ("installed", *_TRIGGERS), "remove": ("config-files", "not-installed"), "purge": ("not-installed",)}
 # las que dejan ficheros nuevos (dpkg.log, dnf y el plugin de auditoría de rpm)
 _PUTS = frozenset({"install", "upgrade", "reinstall", "downgrade", "installed", "update"})
+# y las que se los llevan
+_TAKES = frozenset({"remove", "purge", "erase", "erased", "obsolete", "obsoleted"})
 _BY_VERSION = ("unpacked", "installed", *_TRIGGERS)  # los demás estados terminales no repiten la versión
 
 _windows_cache: dict = {"sig": None, "windows": {}}
@@ -383,6 +385,18 @@ def changed_since(name: str, ts: float) -> bool | None:
             said = said or w["kind"] != "reinstall" and w.get("old", last) != w["ver"]
         last = w["ver"]
     return said
+
+
+def removed_since(program: str, ts: float) -> bool:
+    """¿Se quitó después de `ts` el paquete de ese programa, que ya no está? Al quitarse, la base ya no dice de quién era su
+    ruta: se busca por el nombre, el del programa o el que lleva en Debian y Ubuntu (python3.12, python3.12-minimal). En rpm,
+    también si cambió de versión el de su rama (python3), que se lleva el de antes."""
+    base = re.match(r"[a-z+]+\d*", program)
+    found, own = windows(), {program, program + "-minimal"}
+    ways = [(w, _TAKES) for name in own for w in found.get(name, ())]
+    if base is not None and base[0] not in own and pkgdb.backend() == "rpm":
+        ways += [(w, _PUTS - {"reinstall", "reinstalled"}) for w in found.get(base[0], ())]
+    return any(w["t1"] is not None and w["t1"] > ts and w["kind"] in kinds for w, kinds in ways)
 
 
 def _impostor(sc: dict) -> bool:

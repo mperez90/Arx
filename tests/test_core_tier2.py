@@ -438,11 +438,14 @@ class ProposalTests(unittest.TestCase):
         self.effective = {"passwordauthentication": "yes", "permitrootlogin": "no"}
         self.dropin = os.path.join(self.d, "00-arx.conf")
         test = self
-        from arx.modules import bootlock, hardening, landlock
+        from arx.modules import bootlock, hardening, imaplan, kdoors, landlock, smbwatch
         for obj, name, value in ((proposals, "_sshd_effective", lambda: dict(test.effective)),
                                  (hardening, "sysctl_proposals", lambda: []),   # no el kernel de quien prueba
                                  (landlock, "proposals", lambda: []),           # ni sus servicios (0.1.2)
                                  (bootlock, "proposals", lambda: []),           # ni su arranque (0.1.2)
+                                 (imaplan, "proposals", lambda: []),            # ni lo que apunta su núcleo (0.1.3)
+                                 (kdoors, "proposals", lambda: []),             # ni sus módulos a demanda
+                                 (smbwatch, "proposals", lambda: []),           # ni su Samba
                                  (proposals, "_includes_dropins", lambda: True),
                                  (proposals, "_reload_sshd", lambda: True),
                                  (proposals, "_admin_with_key", lambda: "ana"),

@@ -372,6 +372,9 @@ def summarize(reports: list[dict], title: str, active_7d: int | None = None) -> 
     lines += ["", "Accepted or undone by kind (top 10)"]
     lines += [f"  {k:<28} seen {per_kind[k]['seen']} · accepted {per_kind[k]['accepted']}"
               f" · reverted {per_kind[k]['reverted']}" for k in worst[:10]] or ["  —"]
+    untyped = [v for r in inst if type(v := g(r, "noise", "reverted_untyped", default=0)) is int and v > 0]
+    if untyped:
+        lines.append(f"  undone, type not on record: {sum(untyped)}")
     return "\n".join(lines) + "\n"
 
 

@@ -34,7 +34,7 @@ USE_KEEP_S = 100 * 86400          # más de un trimestre: lo que se hace cada me
 SAID_KEEP_S = 30 * 86400
 _lock = threading.RLock()
 _book: dict = {"loaded": False, "saved": 0.0}
-_PARTS = ("uses", "hours", "slots", "days", "since", "busy", "listed", "measure")
+_PARTS = ("uses", "hours", "slots", "days", "away", "since", "busy", "listed", "measure", "mute")
 
 
 def _path():

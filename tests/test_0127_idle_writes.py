@@ -96,6 +96,17 @@ class AuditCursor(Base):
         self.assertEqual(len(self.saves), n + 1)
         self.assertEqual(self.saves[-1][2], os.path.getsize(self.log))
 
+    def test_the_cursor_is_replaced_whole_and_synced(self):
+        cur = Path(self.d) / sensors.AUDIT_TAIL_STATE
+        os.mkdir(str(cur) + ".tmp")        # un resto con nombre fijo no estorba: cada escritura usa su temporal
+        synced = []
+        real = os.fsync
+        with mock.patch.object(config.os, "fsync", lambda fd: synced.append(fd) or real(fd)):
+            sensors._audit_save(1, 2, 3)
+        self.assertEqual(json.loads(cur.read_text()), {"dev": 1, "ino": 2, "off": 3})
+        self.assertTrue(synced)
+
+
 def _isolate_env(test):
     d = tempfile.mkdtemp()
     test.addCleanup(shutil.rmtree, d, True)

@@ -164,9 +164,8 @@ def cmd_service(args: argparse.Namespace) -> int:
     # rc14: quitar el servicio es apagar Arx; reinstalarlo cambia su modo: «configure». Quitarlo con el permiso de
     # desinstalación (el prerm del paquete) no vuelve a preguntar
     if args.saction == "uninstall":
-        from arx import accounts
         from arx.modules import upgrade_permit
-        if accounts.governed() and not upgrade_permit.permitted("remove") \
+        if upgrade_permit.governed() and not upgrade_permit.permitted("remove") \
                 and not _account_ok("configure", "service uninstall"):
             return 1
     if args.saction == "install" and os.path.exists("/etc/systemd/system/arx.service") \
@@ -187,9 +186,8 @@ def cmd_accept(args: argparse.Namespace) -> int:
         ok, msg = selfnet.accept_egress(None)
         print(msg)
         return 0 if ok else 1
-    st = response.load_findings()
     if args.fp is None:
-        open_ = [(fp, e) for fp, e in st.items() if e.get("set")]
+        open_ = list(response.acceptable_findings().items())
         if not open_:
             print(tr("No baseline findings waiting to be accepted."))
             return 0
@@ -199,6 +197,7 @@ def cmd_accept(args: argparse.Namespace) -> int:
                      fp=fp, detail=e.get('detail'), seen=e.get('seen'), v=e.get('last_seen', '')[:16]))
         print(tr("\nAccept one with:  arx accept <id>"))
         return 0
+    st = response.load_findings()
     egress = st.get(args.fp) if isinstance(st.get(args.fp), dict) else {}
     if egress.get("set") == "egress_hosts":
         # M1: un servidor de salida del sistema entre los que Arx nunca corta: lo anota el gate en su estado sellado,
@@ -629,6 +628,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             # la memoria, leída ahora de su cgroup (ahogado, el guardián escribe tarde)
             print(tr("  guard health   {v}", v=vitals.summary(vitals.with_live_memory(watch.get("vitals")),
                                                               gate_silenced)))
+            from arx.modules import netcover
+            if rules := netcover.rules_problem(watch):
+                print(f"  {rules}")
     else:
         print(tr("  watch status   not reported by the guard"))
     print(tr("  alerts         {v}", v=', '.join(notify.channels(cfg)) or tr("none  (arx setup)")))
@@ -689,6 +691,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 # H19 (campo rc3): lo que Arx anota de sí mismo (cada cierre de época del sello público, unos 170 al día en el servidor
 # de pruebas, el sello de los paquetes, las vacunas) llenaba «incidentes recientes»: va aparte, contado
 INTERNAL_KINDS = {"log_epoch": N_("public seal of the log"), "pkg_manifest_sealed": N_("package seal"),
+                  "boot_sealed": N_("what starts this server"),
                   "maintainers_pinned": N_("maintainer keys"), "maintainers_rotated": N_("maintainer keys"),
                   "log_rotated": N_("log rotation"), "log_compacted": N_("log compaction"),
                   "vaccine_applied": N_("vaccines"), "valuable_budget_sealed": N_("valuable trees' budgets")}
@@ -845,8 +848,10 @@ def cmd_recover(args: argparse.Namespace) -> int:
         print(tr("Versions kept for ransomware recovery (24 hourly, one a day for 7 days):"))
         for r in rows:
             last = time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["last"])) if r.get("last") else "—"
-            print(tr("  {root}  {kind} · {n} version(s) · last {last} UTC{err}", root=printable(r["root"]),
+            print(tr("  {root}  {kind} · {n} version(s) · last {last} UTC{same}{err}", root=printable(r["root"]),
                      kind=r.get("kind") or tr("none"), n=r["versions"], last=last,
+                     same=tr(" · no changes since then (checked {at} UTC)",
+                             at=time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["checked"]))) if r.get("checked") else "",
                      err=tr(" · ⚠ {e}", e=printable(r["error"])) if r.get("error") else ""))
         print(tr("\nAfter a ransomware alert:  arx recover <id>"))
         return 0
@@ -910,7 +915,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
         done = response.forget_quarantined(args.qid)
         print(("✓ " if done else "⚠ ") + str(done))
         return 0 if done else 1
-    done = response.restore_quarantined(args.qid)
+    done = response.restore_quarantined(args.qid, by_hand=True)
     ok = response.restore_done(done)
     print(("✓ " if ok else "⚠ ") + str(done))
     return 0 if ok else 1
@@ -1533,7 +1538,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help=tr("what memory grows instead of where the CPU goes (tracemalloc, by line of code)"))
     p_vd = sub.add_parser("verify-disk", help=tr("check a server's disk from outside it (a rescue system or "
                                                  "another machine): packages, persistence and your manifest"))
-    p_vd.add_argument("device", nargs="?", help=tr("disk, partition or image (read-only, never mounted)"))
+    p_vd.add_argument("device", nargs="?", help=tr("disk, partition or image (always read-only; XFS, Btrfs and FAT are mounted read-only while they are checked)"))
     p_vd.add_argument("--manifest", metavar="FILE", help=tr("the manifest the healthy server made (arx verify-disk "
                                                             "--make-manifest)"))
     p_vd.add_argument("--make-manifest", metavar="FILE", dest="make_manifest",

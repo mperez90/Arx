@@ -596,21 +596,25 @@ def _homes(suffixes) -> list[str]:
 
 
 def _secrets() -> list[str]:
-    from arx.modules import filewatch, fsworker
-    out = set(filewatch.sensitive_files())
-    for pattern in (*_homes(_EXTRA), *_SITES):
-        for p in fsworker.glob(pattern, 1024) or ():
-            if stat.S_ISREG((fsworker.stat(p) or {}).get("mode") or 0):
-                out.add(p)
-    return sorted(out)[:PATHS_MAX]
+    from arx.modules import filewatch
+    return _some([*filewatch.sensitive_files(), *filewatch.matching((*_homes(_EXTRA), *_SITES), "depinstall._secrets")],
+                 "depinstall._secrets")
 
 
 def _start_places() -> list[str]:
-    from arx.modules import fsworker
-    out = [d for d in _START_DIRS if os.path.isdir(d) and not os.path.islink(d)]
-    for pattern in _homes((*_HOME_DIRS, *(w for w in _ON_THE_WAY if w))):
-        out += [p for p in (fsworker.glob(pattern, 1024) or ()) if (fsworker.stat(p) or {}).get("mode", 0) & 0o170000 == 0o040000]
-    return sorted(set(out))[:PATHS_MAX]
+    from arx.modules import filewatch
+    out = sorted(d for d in _START_DIRS if os.path.isdir(d) and not os.path.islink(d))
+    return _some([*out, *filewatch.matching(_homes((*_HOME_DIRS, *(w for w in _ON_THE_WAY if w))),
+                                            "depinstall._start_places", stat.S_ISDIR)], "depinstall._start_places")
+
+
+def _some(paths: list[str], where: str) -> list[str]:
+    """Las que se pueden vigilar a la vez; si no caben todas, queda dicho."""
+    from arx.modules import vitals
+    out = list(dict.fromkeys(paths))
+    if len(out) > PATHS_MAX:
+        vitals.counted(where, OverflowError(f"{len(out)} > {PATHS_MAX}"))
+    return out[:PATHS_MAX]
 
 
 def _libc():

@@ -212,6 +212,8 @@ class Detached(unittest.TestCase):
         self.assertEqual(binfmt.NAME, "binfmt_misc")
         # la raíz de YARA: un tmpfs vacío que monta el hijo en su propio espacio de montajes, y lo que da a mount(2) su `mount`
         typed = {(os.path.join("modules", "yara.py"), kind) for kind in (b"tmpfs", "fstype")}
+        # verify-disk: el disco que se examina, solo lectura, en su propio espacio de montajes; y quien se lo pide a su `mount`
+        typed |= {(os.path.join("modules", "coldfs.py"), kind) for kind in ("fs", "extra")}
         bad = []
         for path in glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True):
             rel = os.path.relpath(path, SRC)

@@ -76,7 +76,8 @@ def state_facts() -> dossier.Dossier:
     except Exception:  # el chat contesta aunque una pieza del estado no se pueda leer
         pass
     st = response.load_findings()
-    d.add("open_findings", [f"{e.get('sev')} {e.get('detail')}" for e in list(st.values())[-15:]], dossier.ATTACKER)
+    d.add("open_findings", [f"{e.get('sev')} {e.get('detail')}" for e in [x for x in st.values()
+                                                                            if not x.get("gone_at")][-15:]], dossier.ATTACKER)
     d.add("in_force", [f"{i.get('kind')}: {i.get('detail')}" for i in response.undoable()[:15]], dossier.ATTACKER)
     d.add("pending_your_word", [f"{p.get('id')}: {p.get('detail')}" for p in response.list_pending()[:10]],
           dossier.ATTACKER)

@@ -13,6 +13,7 @@ os.environ["ARX_LANG"] = "es"
 import errno  # noqa: E402
 import hashlib  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -325,6 +326,92 @@ class TheCommandSide(_Dirs):
         for r in (None, {"ok": False, "why": "set"}, {"ok": False, "why": "op"}):
             with mock.patch.object(selfprotect, "ask_gate", lambda req, r=r: r):
                 self.assertIsNone(treeops._ask_gate({}))
+
+    def _while_it_restarts(self, answers, unit="active", closed=True):
+        """_ask_gate con el gate reiniciándose: (lo que devuelve, segundos esperados, preguntas hechas). El reloj, suyo."""
+        clock, asked = [1000.0], []
+
+        def ask(req):
+            asked.append(clock[0])
+            return answers(len(asked))
+
+        def sleep(s):
+            clock[0] += s
+        me = (os.getpid(), 77)
+        with mock.patch.object(selfprotect, "ask_gate", ask), mock.patch.object(treeops.time, "sleep", sleep), \
+                mock.patch.object(treeops.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 77)), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda u, props: {"ActiveState": unit}), \
+                mock.patch.object(bpflsm, "secret_sets", lambda *a: ["/s"]), \
+                mock.patch.object(bpflsm, "trees_closed_to", lambda p, who, roles: closed and who == me and set(roles) == {
+                    bpflsm.ROLE_GUARD, bpflsm.ROLE_GATE, bpflsm.ROLE_RELAY}):
+            return treeops._ask_gate({}), clock[0] - 1000.0, len(asked)
+
+    def test_who_leaves_while_it_is_being_looked_at_is_not_known_again(self):
+        """Un hilo pregunta si el gate conoce a este proceso justo cuando se va: la respuesta de antes ya no vale."""
+        def known(_wait):
+            treeops.leaving()
+            return True
+        with mock.patch.object(treeops, "_known", [0]), mock.patch.object(treeops, "_left", [0]), \
+                mock.patch.object(treeops.os, "geteuid", lambda: 0, create=True), mock.patch.object(treeops.os.path, "exists", lambda p: True), \
+                mock.patch.object(selfprotect, "in_own_unit", lambda u: False), mock.patch.object(selfprotect, "known_to_gate", known):
+            self.assertFalse(treeops._direct())
+            self.assertEqual(treeops._known, [0])
+
+    def test_what_is_set_aside_does_not_wait_for_what_is_being_removed(self):
+        """RestSpool: mientras el gate contesta si el fichero se puede quitar, otro hilo sigue apartando; y lo leído no se da dos
+        veces aunque no se pudiera quitar."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "run_dir", lambda: Path(d)):
+            sp = config.RestSpool("x.jsonl")
+            sp.add(1)
+
+            def leave(what, p):
+                self.assertTrue(sp.add(2))                    # sin el cerrojo tomado
+                return True
+            with mock.patch.object(treeops, "_ask_first", leave):
+                self.assertEqual(sp.take(), [1])
+            self.assertEqual((sp.pending(), sp.peek()), (True, [2]))
+            with mock.patch.object(treeops, "_ask_first", side_effect=treeops.Refused("x", "wait")):
+                self.assertEqual((sp.take(), sp.take(), sp.pending()), ([2], [], False))
+                sp.add(3)
+                self.assertEqual((sp.pending(), sp.peek()), (True, [3]))
+                self.assertTrue(sp.give_back([4]))
+            self.assertEqual((sp.take(), os.listdir(d)), ([4, 3], []))
+            sp.add(5)
+            self.assertTrue(sp.keep([]))
+            self.assertEqual(os.listdir(d), [])
+
+    def test_a_gate_that_restarts_is_waited_for_and_asked_again(self):
+        """Mientras el gate se reinicia no contesta y sus árboles siguen cerrados: lo que se intentara se negaría."""
+        with mock.patch.object(treeops, "_no_back", [None]):
+            # calla, luego contesta sin tener aún su conjunto, luego mira quién pregunta, y vale
+            r = self._while_it_restarts(lambda n: None if n < 60 else {"ok": False, "why": "set"} if n < 70 else
+                                        {"ok": False, "why": "wait"} if n < 75 else {"ok": True})
+            self.assertEqual((r[0], r[2]), (None, 75))
+            self.assertGreater(r[1], treeops.WAIT_S)
+            self.assertEqual(self._while_it_restarts(lambda n: None if n < 9 else {"ok": False, "why": "grant"})[0], "grant")
+
+    def test_it_is_not_waited_for_when_nobody_is_coming_or_nothing_is_closed(self):
+        for kw in ({"unit": "inactive"}, {"unit": "failed"}, {"unit": ""}, {"closed": False}):
+            with self.subTest(**kw), mock.patch.object(treeops, "_no_back", [None]):
+                self.assertEqual(self._while_it_restarts(lambda n: None, **kw), (None, 0.0, 1))
+
+    def test_that_wait_is_bounded_and_not_repeated_for_each_file(self):
+        with mock.patch.object(treeops, "_no_back", [None]):
+            why, waited, _n = self._while_it_restarts(lambda n: None)
+            self.assertIsNone(why)                       # se intenta: si se niega, el error lo ve quien llamó
+            self.assertLessEqual(abs(waited - treeops.BACK_S), 0.5)
+            self.assertEqual(self._while_it_restarts(lambda n: None)[1:], (0.0, 1))
+        self.assertLess(treeops.BACK_S, 60)
+
+    def test_without_its_socket_it_is_direct_only_if_there_is_no_set(self):
+        mock.patch.stopall()
+        for sets, want in (([], True), (["/s"], False)):
+            with mock.patch.object(treeops.os, "geteuid", lambda: 0), mock.patch.object(treeops, "_known", [0]), \
+                    mock.patch.object(selfprotect, "SOCK", str(self.d / "no")), \
+                    mock.patch.object(bpflsm, "secret_sets", lambda *a, sets=sets: sets), \
+                    mock.patch.object(selfprotect, "in_own_unit", lambda u: False):
+                self.assertIs(treeops._direct(), want)
 
     def test_outside_the_places_of_arx_nothing_is_asked(self):
         other = self.d / "otro"

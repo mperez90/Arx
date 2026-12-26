@@ -428,7 +428,8 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
     conjunto de antes se daría por actualizado y se quedaría con lo de antes: esta huella lo para. Al cambiarlos: el
     esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
-    PRINTS = {8: "784b629e65204f4d"}   # 6 sysctlguard; 7 pinroot; 8 los árboles de Arx (sus mapas y sus programas)
+    # 6 sysctlguard; 7 pinroot; 8 los árboles de Arx (sus mapas y sus programas); 9 sus programas, los registrados antes
+    PRINTS = {8: "784b629e65204f4d", 9: "06ac0e289f1784a6"}
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
            "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23,
@@ -1394,6 +1395,35 @@ class TheRecordedSetOnly(unittest.TestCase):
         name = order[0][1]
         self.assertEqual(order[:4], [("intent", name), ("create", name, True), "record", "files"],
                          "su nombre anotado, el conjunto con ese nombre, anotado del todo, y solo entonces lo que guarda")
+
+    def new_pinned(self, *results):
+        k = self.keeper(None)
+        k.creating = lambda: contextlib.nullcontext()
+        noted, tried = [], []
+        k._record_intent = lambda name: noted.append(name) or True
+        k._record_set = lambda sec=None: True
+        k._mark_made = lambda sec: None
+
+        def create(me, name=None):
+            tried.append(name)
+            got = results[len(tried) - 1]
+            if isinstance(got, Exception):
+                raise got
+            return got
+        with mock.patch.object(bpflsm.SecretGuard, "create", create):
+            out = k._new_pinned((1, 2))
+        self.assertEqual(noted, tried)                       # cada nombre, anotado antes de usarlo
+        self.assertEqual(len(set(tried)), len(tried))
+        return out, len(tried)
+
+    def test_a_name_that_is_taken_is_left_and_another_one_is_used(self):
+        taken, new = FileExistsError(errno.EEXIST, "File exists"), mock.Mock(path=self.SET)
+        self.assertEqual(self.new_pinned(taken, new), ((new, None), 2))
+        (got, why), n = self.new_pinned(taken, taken)
+        self.assertEqual((got, n), (None, 2))
+        self.assertIn("FileExistsError", why)
+        (got, why), n = self.new_pinned(PermissionError(errno.EPERM, "no"))      # lo demás, como antes: a la siguiente
+        self.assertEqual((got, n), (None, 1))
 
 
 class WhatIsInTheKernelAndNotInSight(unittest.TestCase):

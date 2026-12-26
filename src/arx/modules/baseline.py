@@ -689,6 +689,11 @@ def gauge_ceiling(key: str, g: dict) -> float:
     return g["max"] + max(margin, 1e-9)
 
 
+def _past_pending() -> set[str]:
+    from arx.modules import rootpast
+    return rootpast.pending_paths()
+
+
 def compare(baseline: dict, snap: dict) -> list[dict]:
     """Desvíos de una instantánea contra la base sellada. Lo usa `guard`."""
     anomalies: list[dict] = []
@@ -700,6 +705,8 @@ def compare(baseline: dict, snap: dict) -> list[dict]:
         known = set(sets[key])
         if key == "services":
             known |= _own_services()
+        if key == "executables":   # lo que ya corría y nadie ha aceptado va en su propio aviso (rootpast), una vez
+            known |= _past_pending()
         for item in observed:
             if key == "services" and _TRANSIENT_UNIT.match(str(item)):
                 continue  # `systemd-run` sin nombre (run-r<hex>.service): un instante, no un servicio (dnf en Rocky 9)
@@ -900,7 +907,7 @@ COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_cli
                 "ssh_tunnels", "sensor_busy", "egress_lasting", "egress_volume", "learned_odd",
                 "web_page_modified", "web_memory_code")
 # 0.1.2 · interruptores: lo que calla la auditoría y lo que actúa antes que el cortafuegos
-GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels", "raw_sockets", "box_addresses", "dep_installs", "image_repos",
+GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules", "net_tunnels", "raw_sockets", "remote_access", "box_addresses", "dep_installs", "image_repos",
                 "kube_token_readers", "kube_clients", "kube_changes", "kube_posture",
                 "data_gathering")
 
@@ -941,6 +948,9 @@ def refresh_door_seals(force: bool = False) -> bool:
 
 def accept(key: str, item: str) -> bool:
     """Incorpora a la base un cambio legítimo (p. ej. instalaste nginx → 'tcp 80 all')."""
+    if key == "past_root":   # lo que ya corría como root: el aviso dice varios, y se aceptan esos y ninguno más
+        from arx.modules import rootpast
+        return rootpast.accept(item)
     if key in (*COB_RED_SETS, *GROUPED_SETS) and " + " in item:   # un aviso con varios (egress.grouped, auditmute, nethooks)
         return all([accept(key, x) for x in item.split(" + ") if x])
     if key in ("shadow_marks", "group_seal"):   # rc4 (puertas): la contraseña de una cuenta o un grupo, como están
@@ -978,7 +988,7 @@ def accept(key: str, item: str) -> bool:
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
                    "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
-                   "service_logins", "pkg_trust", "kernel_exempt", "suid_pairs", "root_unexplained", "secret_readers",
+                   "service_logins", "pkg_trust", "boot_content", "kernel_exempt", "suid_pairs", "root_unexplained", "secret_readers",
                    "python_modules", "process_code", "auth_libraries", "ca_roots", "local_network", *GROUPED_SETS,
                    *COB_RED_SETS) and b:
             b.setdefault("sets", {}).setdefault(key, {})
@@ -1271,6 +1281,9 @@ def summary(baseline: dict, show_history: bool = False) -> None:
                 print(f"          {path}")
     else:
         print(tr("  integrity      no changes in critical files ✓"))
+    if show_history:
+        from arx.modules import rootpast
+        rootpast.say_status()
     print()
 
 
@@ -1331,6 +1344,12 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
             _door_seals(baseline, doors.shadow_marks(), doors.group_lines())
         except Exception as _err:  # noqa: BLE001 - las sella el primer barrido
             vitals.swallowed("baseline._door_seals", _err)
+        from arx.modules import rootpast
+        left: list[dict] = []
+        try:   # lo que corría como root antes de Arx sin que nada lo explique no se sella como normal sin que alguien lo acepte
+            left = rootpast.leave_out(baseline)
+        except Exception as _err:  # noqa: BLE001 - lo repite el guardián al arrancar
+            vitals.swallowed("rootpast.leave_out", _err)
         baseline["meta"]["sealed"] = True
         baseline["meta"]["sealed_at"] = _now()  # M3: inicio del periodo de maduración tras sellar
         baseline["meta"]["late_watches"] = True  # sellada con todas las vigilancias: nada se adopta solo
@@ -1365,6 +1384,7 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
             save(baseline)
         print(tr("✓ Baseline SEALED with {samples} samples. Ready for `arx guard`.",
                  samples=baseline['meta']['samples']))
+        rootpast.say_left(left)
         print(tr("✓ Backup of {n} critical file(s) in the vault (enables Tier 2 restore).", n=n))
         if tracked:
             print(tr("✓ nft scan trail active (inet arx: scan4/scan6 + block sets)."))

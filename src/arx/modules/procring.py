@@ -122,6 +122,19 @@ def package_manager(pid) -> bool:
     return False
 
 
+def under_manager(pid: int, ppid: int | None) -> bool:
+    """¿Es ese proceso de root el gestor de paquetes (dpkg, rpm o dnf) o desciende de uno ahora mismo? Un guion de
+    mantenimiento y lo que lanza viven mientras su gestor los espera."""
+    node, up = pid, ppid
+    for _ in range(MAX_DEPTH):
+        if (_exe(node) == DPKG and not _another(node, DPKG)) or package_manager(node):
+            return True
+        if not isinstance(up, int) or up <= 1:
+            return False
+        node, up = up, (_stat(up) or (None,))[0]
+    return False
+
+
 def _env_package(pid: int) -> str | None:
     for item in _read(f"/proc/{pid}/environ", 65536).split(b"\0"):
         if item.startswith(b"DPKG_MAINTSCRIPT_PACKAGE="):

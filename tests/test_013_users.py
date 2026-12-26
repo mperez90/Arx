@@ -1571,6 +1571,25 @@ class Minor(Tree):
                 f.write("una copia de bash")
             self.assertIs(users.packaged_setuid(bwrap, "bubblewrap"), False)
 
+    def test_a_seal_that_is_not_the_one_in_the_log_says_nothing_of_a_package(self):
+        from arx.modules import pkgseal
+        bwrap, _info = self.sealed_host({"bubblewrap": True})
+        other = "AB" * 20
+        self.store["anchors"] = {other: {"how": "package:debian-archive-keyring"}}
+        self.assertIs(users.packaged_setuid(bwrap, "bubblewrap"), True)
+        self.assertTrue(users._official_fpr(other, self.store, "debian"))
+        for says in (True, False, None):                                       # diga lo que diga el sello
+            with self.subTest(says=says), mock.patch.object(pkgseal, "bound", lambda store=None: "tampered"), \
+                    mock.patch.object(pkgseal, "manifest_ok", lambda pkg, path=None, says=says: says):
+                self.assertIsNone(users.packaged_setuid(bwrap, "bubblewrap"))
+                self.assertEqual(users.UNCHECKED_WHY[bwrap], "unverified")
+                self.assertFalse(users._official_fpr(other, self.store, "debian"))
+                self.assertTrue(users._official_fpr(DEB, self.store, "debian"))
+        with open(bwrap, "w") as f:
+            f.write("una copia de bash")
+        with mock.patch.object(pkgseal, "bound", lambda store=None: "tampered"):
+            self.assertIs(users.packaged_setuid(bwrap, "bubblewrap"), False)   # y otro fichero sigue siendo otro
+
     def test_without_a_sealed_record_it_is_a_note_not_a_critical(self):
         bwrap, _info = self.sealed_host({})                                   # pkgseal aún no juzgó bubblewrap
         self.assertIsNone(users.packaged_setuid(bwrap, "?"))

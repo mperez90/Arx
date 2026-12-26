@@ -23,7 +23,7 @@ import threading
 import time
 
 from arx import config, i18n, kinds, redact
-from arx.ai import GUESTS_RULE, autonomy, corpus, decisions, dossier, fingerprint, tools, usage
+from arx.ai import GUESTS_RULE, autonomy, corpus, decisions, dossier, fingerprint, structured, tools, usage
 from arx.ai import privacy as priv
 from arx.ai import verdict as ver
 from arx.i18n import lang, tr
@@ -31,6 +31,7 @@ from arx.statelock import serialized
 
 STEPS = {"crit": 8, "high": 8, "med": 6, "low": 4, "info": 2}
 REUSE_S = 24 * 3600
+UNCONFIRMED_S = 3600     # lo que se recuerda un segundo juicio que no se pudo hacer: el mismo caso no lo repite cada vez
 # Revisión 0.1.2, 02-H1: pasos del operador (consultas al modelo) por hora en este proceso. Sin tope, cientos de
 # incidentes graves distintos tenían el hilo del modelo horas ocupado y la clave gastando; el tope diario de
 # `ai.usage` frena el dinero, este frena la ráfaga. Lo crítico tiene su reserva (el último 20 %), como en el diario.
@@ -183,6 +184,56 @@ def system_prompt() -> str:
     )
 
 
+def _structured_opinion(d: dossier.Dossier, cfg: dict, kind: str, sev: str | None, eng, anon: priv.Anonymizer,
+                        who: str | None = None) -> dict | None:
+    """El segundo juicio, solo con lo estructurado (ai.structured): una respuesta, sin herramientas, del mismo modelo.
+    None si no queda presupuesto o no contestó como se pide."""
+    from arx import engine
+    if steps_left(cfg, sev, who=who) <= 0 or sev in ("low", "med", "info") and usage.over_soft_budget(cfg):
+        return None
+    fence = redact.nonce()
+    text = redact.untrusted("telemetry", anon.text(dossier.render(structured.view(d))), fence)
+    try:
+        obj, _prov, _how = eng.ask_json([{"role": "user", "content": f"{text}\n\n{structured.REQUEST}"}],
+                                        redact.fenced(system_prompt(), fence), step_schema(kind), name="step")
+    except engine.BudgetExhausted:
+        return None
+    except engine.ProviderError:
+        _take_step(who=who)
+        return None
+    _take_step(who=who)
+    if not isinstance(obj, dict) or obj.get("next") != "final":
+        return None
+    return ver.clean({k: anon.restore(obj.get(k)) if isinstance(obj.get(k), str) else obj.get(k)
+                      for k in ver.VERDICT_SCHEMA["required"]})
+
+
+def _settle(v: dict, blind: dict | None) -> tuple[dict, dict]:
+    """(el veredicto que queda, cómo fue el segundo juicio). Gana el más prudente de los dos."""
+    if blind is None:
+        return v, {"asked": True, "agree": None}
+    if not structured.differ(v, blind):
+        return v, {"asked": True, "agree": True, "verdict": blind["verdict"], "action": blind["action"]}
+    info = {"asked": True, "agree": False, "verdict": blind["verdict"], "action": blind["action"],
+            "first": {"verdict": v["verdict"], "action": v["action"]}, "why": structured.disagreement(v, blind)}
+    return {**structured.stands(v, blind), "model": v.get("model")}, info
+
+
+def _to_a_person(dec: dict, v: dict, blind: dict | None, level: int) -> dict:
+    """Si los dos juicios no coincidieron, o si lo que se iba a soltar no se pudo confirmar, decide una persona."""
+    if not blind or blind.get("agree") is True:
+        return dec
+    if blind.get("agree") is None:
+        if dec["proposed"] != "release" or v["verdict"] != "benign":
+            return dec
+        why = structured.unconfirmed()
+    else:
+        why = blind.get("why") or structured.unconfirmed()
+    # con el nivel 0 («solo explica») no se pregunta nada: queda el aviso, con su motivo
+    return {**dec, "action": "escalate" if level else "none", "tier": 0, "would_execute": False, "execute": False,
+            "evident": False, "why_not": why}
+
+
 DELIBERATE_SEV = ("crit", "high")
 
 
@@ -253,9 +304,9 @@ def _trusted_key(bfp: str, d: dossier.Dossier) -> str:
     parts = sorted(f"{f['name']}={json.dumps(f['value'], sort_keys=True, default=str)}"
                    for f in d.facts if f["trust"] != dossier.ATTACKER and not f.get("meta")
                    and (f["trust"] != "arx" or ver.judge_fact(f["name"], f["value"])[1] != 0))
-    # «v3» (0.1.2): la certeza guardada con el veredicto se calcula de otra forma (02-H3); al actualizar, lo juzgado
-    # con la certeza de antes no se reutiliza (revisor de operación: 24 h con la certeza vieja)
-    return hashlib.sha256(("v3\n" + bfp + "\n" + "\n".join(parts)).encode()).hexdigest()[:20]
+    # «v4» (0.1.3): con el veredicto se guarda cómo fue el segundo juicio (ai.structured); al actualizar, lo juzgado de
+    # antes no se reutiliza (como con la «v3» de la 0.1.2, cuando cambió el cálculo de la certeza)
+    return hashlib.sha256(("v4\n" + bfp + "\n" + "\n".join(parts)).encode()).hexdigest()[:20]
 
 
 def _cache_path():
@@ -265,8 +316,11 @@ def _cache_path():
 def _cached(bfp: str, key: str, now: float):
     """La entrada guardada del MISMO comportamiento con los mismos hechos de fiar ({verdict, t, id}), o None."""
     hit = (config.read_json(_cache_path(), {}) or {}).get(bfp)
-    if hit and hit.get("key") == key and now - float(hit.get("t", 0)) < REUSE_S:
-        return hit
+    if hit and hit.get("key") == key:
+        known = hit.get("verdict") if isinstance(hit.get("verdict"), dict) else {}
+        unconfirmed = (known.get("blind") or {"agree": True}).get("agree") is None
+        if now - float(hit.get("t", 0)) < (UNCONFIRMED_S if unconfirmed else REUSE_S):
+            return hit
     return None
 
 
@@ -450,6 +504,7 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
     key = _trusted_key(bfp, d)
     entry, prov, model, steps_used, reused = _cached(bfp, key, now), None, None, 0, False
     hit = (entry or {}).get("verdict")
+    blind = hit.get("blind") if isinstance(hit, dict) else None
     second = None   # E9: la segunda opinión, solo si se consultó al modelo ahora (no al reutilizar un veredicto)
     v, cert = (hit.get("verdict"), hit.get("cert")) if isinstance(hit, dict) and "cert" in hit else (None, None)
     crit_key = (str(config.state_dir()), kind, _who(lead)) if sev == "crit" else None
@@ -478,6 +533,8 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
         steps = min(STEPS.get(sev or "", 4), steps_left(cfg, sev, who=who))   # 02-H1: lo que queda de la hora
         if steps <= 0:
             return None
+        if steps > 1 and steps == steps_left(cfg, sev, who=who) and structured.has_foreign_text(d):
+            steps -= 1   # el último de la hora, para el segundo juicio
         fence = redact.nonce()
         messages = [{"role": "user", "content": _request(d, steps, anon, fence)}]
         obj = None
@@ -509,12 +566,22 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
         if v is None:
             return None
         v["model"] = f"{prov}/{model}" if prov else None
-        if (cfg.get("ai") or {}).get("deliberation") and sev in DELIBERATE_SEV:
+        blind = None
+        if structured.needed(v, d):
+            queried = queries()
+            v, blind = _settle(v, _structured_opinion(d, cfg, kind, sev, eng, anon, who))
+            steps_used += queries() - queried
+        disagree = blind is not None and blind["agree"] is False
+        if (cfg.get("ai") or {}).get("deliberation") and sev in DELIBERATE_SEV and not disagree:
             second = _second_opinion(d, cfg, prov, anon, eng_factory, sev, who)
         # la certeza se calcula con ESTE expediente (sus ids F…) y se guarda con el veredicto: al reutilizarlo no se
         # vuelven a resolver ids de otro expediente (revisión de la fase 2)
         cert = ver.certainty(v, kind, sev, d)
-        _remember(bfp, key, {"verdict": v, "cert": cert}, now, outcome.get("fp"))
+        if blind is not None and blind["agree"] is None and v["verdict"] == "benign":
+            # sin confirmar: no pesa como los demás, y solo se reutiliza un rato (UNCONFIRMED_S)
+            cert = {**cert, "value": min(cert["value"], structured.UNCONFIRMED_CEILING),
+                    "ceiling": min(cert["ceiling"], structured.UNCONFIRMED_CEILING)}
+        _remember(bfp, key, {"verdict": v, "cert": cert, **({"blind": blind} if blind else {})}, now, outcome.get("fp"))
         if crit_key:
             with _crit_lock:
                 _crit_seen.setdefault(crit_key, []).append((time.monotonic(), outcome.get("fp")))
@@ -524,6 +591,7 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
     ctx = {**_context(lead, outcome, base, cfg), "who": who}
     dec = autonomy.decide(v, cert, kind, sev, ctx, cfg)
     dec, deliberation = deliberate(dec, v, second)
+    dec = _to_a_person(dec, v, blind, autonomy.settings(cfg)["levels"].get(sev or "", 0))
     j = {"id": outcome.get("fp"), "bfp": bfp, "kind": kind, "sev": sev, "verdict": v["verdict"],
          "model_confidence": v["confidence"], "certainty": cert["value"], "certainty_parts": cert,
          "proposed": dec["proposed"], "decided": dec["action"], "tier": dec["tier"], "execute": dec["execute"],
@@ -531,10 +599,11 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
          "evident": bool(dec.get("evident")), "impact": autonomy.impact(dec["action"], lead), "summary": v["summary"], "reason": v["reason"],
          "next_step": v["next_step"], "evidence_used": v["evidence_used"], "model": v.get("model"),
          "steps": steps_used, "reused": reused, **({"deliberation": deliberation} if deliberation else {}),
+         **({"blind": blind} if blind else {}),
          **({"reused_from": entry.get("id"), "reused_at": entry.get("t")} if reused and entry else {})}
     corpus.record({**{k: j[k] for k in ("id", "bfp", "kind", "sev", "verdict", "certainty", "proposed", "decided",
                                         "would_execute", "shadow", "evident", "model", "steps", "reused")},
-                   "dossier": d.to_dict()})
+                   **({"blind": blind} if blind else {}), "dossier": d.to_dict()})
     return j
 
 

@@ -1129,6 +1129,10 @@ def refresh_maintenance() -> int:
     except subprocess.TimeoutExpired:
         # Un refresco opcional no puede retener dpkg para siempre si D-Bus/systemd no responde.
         return 1
+    try:
+        selfprotect.dropin_after_install()   # el gate ya contesta: si una cuenta la apagó, nada que niegue la parada
+    except Exception as e:  # noqa: BLE001 - la instalación acaba igual: lo quita el guardián en su barrido
+        vitals.swallowed("service.refresh_maintenance", e)
     return 0 if whole else 1
 
 
@@ -1269,6 +1273,20 @@ def mend_at_boot() -> None:
         return   # sin el estado de este arranque no se sabe qué selló Arx
     if UNIT_PATH in mend_units() and os.path.lexists(f"{os.path.dirname(UNIT_PATH)}/multi-user.target.wants/arx.service"):
         systemctl("start", "--no-block", "arx.service", check=False, timeout=10)
+
+
+def record_programs() -> None:
+    """Entrega al núcleo la política de medida, si una persona la aceptó (imaplan). La unidad que pone el cortafuegos al
+    arrancar es la primera de Arx que puede; si el estado aún no estaba, o se aceptó desde un proceso confinado, arx-revive.
+    Un intento por arranque."""
+    try:
+        from arx.modules import imaplan, selfprotect
+        state = config.existing_state_dir()
+        if state is not None and not selfprotect.mounts_to_come([str(state)]):
+            imaplan.load_due()
+    except Exception as _err:  # noqa: BLE001 - es un registro: nada de lo demás depende de él
+        from arx.modules import vitals
+        vitals.swallowed("service.record_programs", _err)
 
 
 # ── autoprotección (DoD-6): parar o tocar a Arx se avisa fuera del host ───────
@@ -2139,9 +2157,8 @@ def _in_package_script() -> bool:
 def _nothing_to_hold() -> bool:
     """¿Sin cuentas y con el guardián y el gate ya quitados? Entonces nadie puede abrir la ventana (la abre el gate) ni
     queda nada en marcha que proteger: el paquete se puede ir."""
-    from arx import accounts
-    from arx.modules import gate, selfprotect
-    return not accounts.governed() and not any(map(os.path.lexists, (UNIT_PATH, gate.UNIT_PATH))) \
+    from arx.modules import gate, selfprotect, upgrade_permit
+    return not upgrade_permit.governed() and not any(map(os.path.lexists, (UNIT_PATH, gate.UNIT_PATH))) \
         and all(map(selfprotect.unit_gone, ("arx.service", "arx-gate.service")))
 
 
@@ -2356,6 +2373,7 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
         except Exception as _err:  # noqa: BLE001 - la contención ya está puesta: de esto se ocupa después el guardián
             from arx.modules import vitals
             vitals.swallowed("service.mend_at_boot", _err)
+        record_programs()
         return 0
     if action == "mend":
         mend_units()
@@ -2364,7 +2382,9 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
         _rest_if_away()
         return stopped() if action == "stopped" else down()
     if action == "revive-due":
-        return revive_due()
+        due = revive_due()   # primero, si hay que reanimar
+        record_programs()
+        return due
     if action == "scrub-codes":
         return scrub_codes()
     if action == "revive-tx":

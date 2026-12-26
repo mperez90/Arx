@@ -31,6 +31,8 @@ _KEEP_USERS = {"root", "nobody", "daemon", "www-data", "nginx", "apache", "postg
 # like one (a time, 10:30:00) is left as it is by whoever reads the match
 _IP_RE = re.compile(r"((?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\d)"
                     r"|(?<![\w:.])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?!\w|:|\.\d))(/\d{1,3}(?![\w/]|\.\d))?", re.I)
+_HOST_RE = re.compile(r"(?<![\w.@-])[\w-]{1,63}(?:\.[\w-]{1,63}){2,12}(?![\w-])")   # un nombre con algo delante de su dominio
+_OF_EVERYBODY = frozenset(("api", "www", "s3", "storage", "raw", "objects", "codeload", "hooks", "content", "graph", "login", "accounts"))
 _NAME_ORIGIN = re.compile(r"[A-Za-z0-9](?:[\w-]*\.)+[\w-]{2,}")   # an origin sshd wrote by its name (UseDNS)
 ORIGINS_EVERY_S = 600
 _origins = memo.Memo(ORIGINS_EVERY_S, retry=30.0)   # not `stale`: what is not known now is unknown, and is hidden
@@ -321,6 +323,7 @@ class Anonymizer:
         if not self.enabled or not s:
             return s
         s = _IP_RE.sub(self._ip, s)
+        s = _HOST_RE.sub(self._customer, s)
         if _NAME_ORIGIN.search(s):
             self.personal(_login_names())
         for o in self._names:
@@ -330,6 +333,15 @@ class Anonymizer:
         for u in self._users:
             s = re.sub(rf"(?<![\w.-]){re.escape(u)}(?![\w-])", lambda m, u=u: self._token(u, "user"), s)
         return s
+
+    def _customer(self, m) -> str:
+        """In a domain many customers share, what goes before it is the name of this one's bucket or account (0.1.3)."""
+        from arx.modules import tlswire
+        zone = tlswire.zone_of(m.group().lower())
+        if zone is None:
+            return m.group()
+        own, rest = m.group()[:-len(zone) - 1], m.group()[-len(zone):]
+        return m.group() if own.lower() in _OF_EVERYBODY else f"{self._token(own, 'name')}.{rest}"
 
     def personal(self, ips, info=None) -> None:
         """The public addresses a person logs in from are personal data, not an attacker's: they go to the model as

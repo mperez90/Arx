@@ -1310,31 +1310,32 @@ def note_admin_session(pid: int) -> None:
 _UNSET = object()
 
 
-def session_class(pid: int | None, loginuid=_UNSET, proc: str | None = None) -> str:
+def session_class(pid: int | None, loginuid=_UNSET, proc: str | None = None, cgroup: str | None = None) -> str:
     """La clase de quien hace algo, como la decide el núcleo (kguard.classify): «nonadmin» si escaló sin razón o su
     cuenta se comprobó que no administra; «service» sin loginuid; «admin» en una sesión que se hizo root con un su/sudo
     autenticado (tercera ronda, S6: antes que la lista de «no administra») o de una cuenta que administra dentro de su
-    slice; «unknown» solo dentro de su propia user-<lu>.slice (S5: fuera es un servicio que escribió un loginuid)."""
+    slice; «unknown» solo dentro de su propia user-<lu>.slice (S5: fuera es un servicio que escribió un loginuid).
+    `cgroup`: el que tenía un proceso que ya terminó (su número puede llevarlo otro)."""
     lu = _loginuid(pid, proc) if loginuid is _UNSET and pid is not None else (None if loginuid is _UNSET else loginuid)
     if pid is not None and pid in _marked:
         return "nonadmin"
     if lu is None:
         return "service"
-    if pid is not None and admin_session(pid, proc):
+    if pid is not None and admin_session(pid, proc, cgroup):
         return "admin"
     yes = _is_admin(lu)
     if yes is False:
         return "nonadmin"
-    cg = _cgroup(pid, proc) if pid is not None else ""
+    cg = cgroup if cgroup is not None else _cgroup(pid, proc) if pid is not None else ""
     inside = not cg or f"user.slice/user-{lu}.slice/" in cg + "/"   # ya no está: no se puede decir que esté fuera
     if yes:
         return "admin" if inside else "service"
     return "unknown" if inside else "service"
 
 
-def admin_session(pid: int, proc: str | None = None) -> bool:
+def admin_session(pid: int, proc: str | None = None, cgroup: str | None = None) -> bool:
     """¿Está ese proceso en una sesión que se hizo root autenticándose?"""
-    m = _SESSION_SCOPE.match(_cgroup(pid, proc))
+    m = _SESSION_SCOPE.match(_cgroup(pid, proc) if cgroup is None else cgroup.strip("/"))
     return bool(m) and m.group(1) in _admin_scopes
 
 

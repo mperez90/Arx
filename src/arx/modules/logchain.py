@@ -2001,7 +2001,7 @@ COMPACT_KEEP_BYTES = 256 * 1024 * 1024
 COMPACT_KEEP_KINDS_FIRST = frozenset({"log_chain_restart", "log_tamper", "log_epoch", "log_rotated", "log_compacted",
                                       "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
                                       "pkg_manifest_sealed", "self_tamper", "gate_restart", "trusttime_mark"})
-COMPACT_KEEP_KINDS = COMPACT_KEEP_KINDS_FIRST | {"log_rekey", "valuable_budget_sealed", "kernel_switch"}
+COMPACT_KEEP_KINDS = COMPACT_KEEP_KINDS_FIRST | {"log_rekey", "valuable_budget_sealed", "kernel_switch", "boot_sealed"}
 _rot_backoff: dict = {"until": 0.0, "fails": 0}
 _early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
 
@@ -2079,60 +2079,232 @@ def _mac_ok_now(obj: dict) -> bool:
     return hmac.compare_digest(str(chain.get("mac") or ""), mac_of(k[1], obj))
 
 
-def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024) -> list[dict]:
+def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024, pick=None) -> list[dict]:
     """Revisión de L3 (R1): TODAS las líneas selladas de esos tipos, en orden (apartados y actual), de las que siguen la
     cadena: cada una enlaza con la anterior (`prev`) salvo donde la compactación quitó líneas (salta el seq) y, en la
     época de la llave de ahora, con su sello comprobado. Para anclas que no pueden ser «la última línea»: quien las usa
-    decide con todas (la primera fijación, cada rotación firmada, el máximo de las horas)."""
+    decide con todas (la primera fijación, cada rotación firmada, el máximo de las horas). `pick`: solo las que elija."""
     path = Path(path)
-    out: list[dict] = []
-    needles = [json.dumps(k).encode() for k in kinds]
-    held = _held()
-    k = None if held else _read_key()
-    ask: list[dict] = []          # con la llave del gate: las de su época, comprobadas por él al final
+    w = _Walk(kinds, pick)
     try:
-        gate_ep = _gate_state().get("ep") if held else None
-    except Exception:  # noqa: BLE001 - sin respuesta del gate: como una época que ya no se puede comprobar
-        gate_ep = None
-    prev_seq, prev_head = None, None
-    scanned = 0
-    for f in [*rotated_files(path), path]:
+        for f in [*rotated_files(path), path]:
+            try:
+                for _n, raw in lines_of(f):
+                    w.scanned += len(raw) + 1
+                    if w.scanned > max_bytes * 4:
+                        return w.out
+                    w.line(raw)
+            except OSError:
+                continue
+        return w.out
+    finally:
+        w.settle()
+
+
+class _Walk:
+    """El paso por las líneas selladas de `records`: el enlace de cada una con la anterior y lo aceptado hasta ahora.
+    `pick`: qué registros se guardan (sin él, todos los de esos tipos)."""
+
+    def __init__(self, kinds: tuple, pick=None) -> None:
+        self.kinds, self.pick = tuple(kinds), pick
+        self.needles = [json.dumps(k).encode() for k in kinds]
+        self.prev_seq: int | None = None
+        self.prev_head: str | None = None
+        self.out: list[dict] = []
+        self.ask: list[dict] = []      # con la llave del gate: las de su época, comprobadas por él al final
+        self.scanned = 0
+        self.keys()
+
+    def keys(self) -> None:
+        """Con qué llave se comprueban las líneas que vienen ahora (la de la época de ahora)."""
+        self.held = _held()
+        self.k = None if self.held else _read_key()
+        self.sure = True               # ¿se comprobó lo aceptado, salvo lo de épocas anteriores?
         try:
-            for _n, raw in lines_of(f):
-                scanned += len(raw) + 1
-                if scanned > max_bytes * 4:
-                    return out
-                obj = parse(raw)
-                chain = (obj or {}).get(FIELD) if isinstance(obj, dict) else None
-                if not isinstance(chain, dict) or not isinstance(chain.get("seq"), int):
-                    continue
-                seq = chain["seq"]
-                linked = prev_seq is None or seq != prev_seq + 1 or chain.get("prev") == prev_head
-                prev_seq, prev_head = seq, head_of(obj)
-                if not any(nd in raw for nd in needles) or obj.get("kind") not in kinds or "mac" not in chain:
-                    continue
-                if not linked:
-                    continue
-                if k is not None and chain.get("ep") == k[0] and not hmac.compare_digest(
-                        str(chain.get("mac") or ""), mac_of(k[1], obj)):
-                    continue
-                if held and type(gate_ep) is int and chain.get("ep") == gate_ep:
-                    ask.append(obj)
-                out.append(obj)
-        except OSError:
-            continue
-    if ask:
-        from arx.modules import gatesign
-        bad = {id(o) for o, ok in zip(ask, gatesign.lc_check(ask)) if ok is False}
-        out = [o for o in out if id(o) not in bad]
-    return out
+            self.gate_ep = _gate_state().get("ep") if self.held else None
+        except Exception:  # noqa: BLE001 - sin respuesta del gate: como una época que ya no se puede comprobar
+            self.gate_ep = None
+
+    def line(self, raw: bytes) -> None:
+        obj = parse(raw)
+        chain = (obj or {}).get(FIELD) if isinstance(obj, dict) else None
+        if not isinstance(chain, dict) or not isinstance(chain.get("seq"), int):
+            return
+        seq = chain["seq"]
+        linked = self.prev_seq is None or seq != self.prev_seq + 1 or chain.get("prev") == self.prev_head
+        self.prev_seq, self.prev_head = seq, head_of(obj)
+        if not any(nd in raw for nd in self.needles) or obj.get("kind") not in self.kinds or "mac" not in chain:
+            return
+        if not linked or (self.pick is not None and not self.pick(obj)):
+            return
+        ep, now = chain.get("ep"), self.k[0] if self.k is not None else self.gate_ep
+        if type(ep) is not int or type(now) is not int or ep > now:
+            self.sure = False          # sin saber la época de ahora, o de una que aquí aún no consta
+        if self.k is not None and ep == self.k[0] and not hmac.compare_digest(
+                str(chain.get("mac") or ""), mac_of(self.k[1], obj)):
+            return
+        if self.held and type(self.gate_ep) is int and ep == self.gate_ep:
+            self.ask.append(obj)
+        self.out.append(obj)
+
+    def settle(self) -> bool:
+        """Lo que hay que preguntar al gate, preguntado: fuera de `out` lo que no lleva su sello. ¿Contestó a todo?"""
+        if self.ask:
+            from arx.modules import gatesign
+            said = gatesign.lc_check(self.ask)
+            bad = {id(o) for o, ok in zip(self.ask, said) if ok is False}
+            self.sure = self.sure and len(said) == len(self.ask) and None not in said
+            self.out[:] = [o for o in self.out if id(o) not in bad]
+            self.ask = []
+        return self.sure
+
+
+class Follower:
+    """`records(path, kinds)` para quien lo pide a menudo: lo ya leído no se vuelve a leer mientras el registro sea el
+    mismo fichero, siga teniendo donde se dejó la misma última línea y sus apartados no hayan cambiado; solo lo añadido.
+    Cualquier otra cosa (una rotación, una compactación, un fichero más corto o sustituido, otra custodia de la llave, un
+    gate que no contestó), otra lectura entera. `pick`: qué registros interesan (solo esos se guardan)."""
+    BIG = 64 * 1024 * 1024 * 4         # el mismo límite que `records`: más allá, no se guarda nada
+
+    def __init__(self, kinds: tuple, pick=None) -> None:
+        self.kinds, self.pick = tuple(kinds), pick
+        self.lock = threading.Lock()
+        self.walk: _Walk | None = None
+        self.seen: tuple = ()          # (ruta, apartados, dispositivo e inodo del actual)
+        self.last: tuple[int, int, bytes] = (0, 0, b"")      # la última línea leída: de dónde a dónde, y su resumen
+        self.read = 0                  # bytes leídos del registro en total (para saber lo que cuesta)
+
+    @staticmethod
+    def _parts(path: Path) -> tuple:
+        out = []
+        for p in _candidates(path):
+            st = os.lstat(p)
+            out.append((p.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        return tuple(sorted(out))
+
+    def _same(self, f, st: os.stat_result, seen: tuple) -> bool:
+        a, b, digest = self.last
+        if self.walk is None or not b or seen != self.seen or st.st_size < b or self.walk.held != _held():
+            return False
+        f.seek(a)
+        got = f.read(b - a)
+        self.read += len(got)
+        return hashlib.sha256(got).digest() == digest
+
+    def records(self, path: Path) -> list[dict]:
+        path = Path(path)
+        with self.lock:
+            try:
+                with open(path, "rb") as f:
+                    st = os.fstat(f.fileno())
+                    seen = (str(path), self._parts(path), st.st_dev, st.st_ino)
+                    if self._same(f, st, seen):
+                        w, (start, end, digest) = self.walk, self.last
+                        w.keys()
+                    else:
+                        w, (start, end, digest) = _Walk(self.kinds, self.pick), (0, 0, b"")
+                        for old in rotated_files(path):
+                            try:
+                                for _n, raw in lines_of(old):
+                                    w.scanned += len(raw) + 1
+                                    self.read += len(raw) + 1
+                                    w.line(raw)
+                            except OSError:
+                                w.sure = False
+                    self.walk = None                  # hasta acabar bien, nada recordado
+                    f.seek(end)
+                    last = rest = b""
+                    for raw in f:
+                        self.read += len(raw)
+                        if not raw.endswith(b"\n"):
+                            rest = raw                # a medio escribir: cuenta, pero no se da por leída
+                            break
+                        start, end, last = end, end + len(raw), raw
+                        w.scanned += len(raw)
+                        w.line(raw.rstrip(b"\n"))
+                        if w.scanned > self.BIG:
+                            w.settle()
+                            return list(w.out)
+            except OSError:
+                self.walk = None
+                return records(path, self.kinds) if self.pick is None else \
+                    [r for r in records(path, self.kinds) if self.pick(r)]
+            sure = w.settle()
+            out = list(w.out)
+            if rest:
+                t = _Walk(self.kinds, self.pick)
+                t.prev_seq, t.prev_head = w.prev_seq, w.prev_head
+                t.line(rest)
+                t.settle()
+                out += t.out
+            if sure and end:
+                self.walk, self.seen = w, seen
+                self.last = (start, end, hashlib.sha256(last).digest() if last else digest)
+            return out
 
 
 def last_record(path: Path, kind: str, max_bytes: int = 64 * 1024 * 1024) -> dict | None:
     """La última línea sellada (con `mac`) de ese `kind` en el registro y sus apartados, del más nuevo al más viejo,
     leyendo hacia atrás como mucho `max_bytes`. La usan los estados que se atan al registro (pkgseal, trusttime)."""
-    path = Path(path)
     needle = json.dumps(kind).encode()
+    for raw in _backwards(Path(path), max_bytes):
+        if needle not in raw:
+            continue
+        obj = parse(raw)
+        if obj is not None and obj.get("kind") == kind and _is_sealed(obj) and _mac_ok_now(obj):
+            return obj
+    return None
+
+
+def _is_sealed(obj: dict | None) -> bool:
+    chain = (obj or {}).get(FIELD)
+    return isinstance(chain, dict) and "mac" in chain
+
+
+UNSEALED_BACK_LINES = 4096
+UNSEALED_BACK_BYTES = 4 * 1024 * 1024
+
+
+def unsealed_since(path: Path, kind: str) -> list[dict]:
+    """Las líneas de ese `kind` que Arx escribió sin sellar después de la última sellada del mismo tipo, de la más nueva
+    a la más vieja: las que ya ató la sellada que las sigue (con su número y su sha256) y las del final, que atará la
+    próxima. No prueban nada por sí solas: dicen que el guardián pudo escribir esa línea con el gate parado."""
+    out: list[dict] = []
+    run: list[bytes] = []            # la racha sin sellar que se está leyendo, de la más nueva a la más vieja
+    binder: dict | None = None       # la línea sellada que la sigue (None: la racha llega al final del registro)
+    seen = 0
+
+    def bound() -> list[dict]:
+        if binder is not None:
+            h = hashlib.sha256()
+            for raw in reversed(run):
+                h.update(raw + b"\n")
+            if binder[FIELD].get("unsealed") != {"n": len(run), "sha256": h.hexdigest()} or not _mac_ok_now(binder):
+                return []
+        return [o for o in map(parse, run) if o is not None and o.get("kind") == kind]
+
+    for raw in _backwards(Path(path), UNSEALED_BACK_BYTES):
+        if not raw:
+            continue
+        seen += 1
+        if seen > UNSEALED_BACK_LINES:
+            return out                # la racha a medias no se puede comprobar
+        obj = parse(raw)
+        chain = (obj or {}).get(FIELD)
+        if isinstance(chain, dict) and set(chain) == {"error"}:
+            run.append(raw)
+            continue
+        if run:
+            out += bound()
+            run = []
+        if not _is_sealed(obj) or obj.get("kind") == kind:
+            return out
+        binder = obj
+    return out
+
+
+def _backwards(path: Path, max_bytes: int):
+    """Las líneas del registro y sus apartados, de la última a la primera, leyendo como mucho `max_bytes`."""
     scanned = 0
     for f in [path, *reversed(rotated_files(path))]:
         try:
@@ -2145,20 +2317,12 @@ def last_record(path: Path, kind: str, max_bytes: int = 64 * 1024 * 1024) -> dic
                     scanned += end - start
                     lines = chunk.split(b"\n")
                     tail = lines[0] if start > 0 else b""
-                    for raw in reversed(lines[1:] if start > 0 else lines):
-                        if needle not in raw:
-                            continue
-                        obj = parse(raw)
-                        chain = (obj or {}).get(FIELD) if isinstance(obj, dict) else None
-                        if isinstance(obj, dict) and obj.get("kind") == kind and isinstance(chain, dict) \
-                                and "mac" in chain and _mac_ok_now(obj):
-                            return obj
+                    yield from reversed(lines[1:] if start > 0 else lines)
                     end = start
         except OSError:
             continue
         if scanned >= max_bytes:
             break
-    return None
 
 
 def rotated_files(path: Path) -> list[Path]:

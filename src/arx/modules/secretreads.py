@@ -54,6 +54,7 @@ MAX_FILES = 16                     # ficheros que se miran de la línea de órde
 MAX_VALUE = 200
 MAX_ENV = 4 << 20                  # lo que se lee del entorno de un proceso
 MAX_MODULES = 2048                 # lo que Python puede cargar del directorio de un guion
+MAX_PTH = 1024                     # los .pth de cada carpeta de Python
 MAX_NODE = 8192                    # y lo que puede cargar Node: sus paquetes van en muchos ficheros
 PHOTO_S = 3.0                      # lo que se tarda por minuto en mirar qué rodeaba a cada guion en el momento (_photo)
 PER_MINUTE = 60                    # programas que se reconocen por minuto
@@ -599,14 +600,17 @@ def _lib_dirs(exe: str, argv0: str | None, uid) -> list[str]:
     return dirs
 
 
-def _site_code(exe: str, argv0: str | None, uid) -> list[str]:
+def _site_code(exe: str, argv0: str | None, uid) -> list[str] | None:
     """Los ficheros que ese Python ejecuta al arrancar sin que nadie se los nombre: sitecustomize.py, usercustomize.py y
-    los .pth con una línea «import»."""
+    los .pth con una línea «import». None si son más de los que se miran."""
     from arx.modules import fsworker
     out = []
     for d in _lib_dirs(exe, argv0, uid):
         out += fsworker.glob(f"{d}/[su][is][te][er]customize.py") or []
-        for path in fsworker.glob(f"{d}/*.pth") or []:
+        found = fsworker.glob(f"{d}/*.pth", MAX_PTH)
+        if found is not None and fsworker.was_cut(found):
+            return None
+        for path in found or []:
             got = fsworker.read(path, 1 << 16)
             if got is None or any(ln.lstrip().startswith((b"import ", b"import\t")) for ln in got[1].split(b"\n")):
                 out.append(path)
@@ -728,8 +732,10 @@ def identify(e: dict) -> dict:
     if script and not told:                # solo lo dice su línea de órdenes
         return {**_nobody(), "path": path, "tool": tool, "hand": True} if _only_root(path) and not code else _nobody()
     runs = ([runner] if script else []) + commands                 # su intérprete, y la orden que lanzó
-    site = sorted({f for p in {runner, exe} if _lang(p) == "python"
-                   for f in _site_code(p, prog.get("argv0"), e.get("uid"))})
+    sites = [_site_code(p, prog.get("argv0"), e.get("uid")) for p in {runner, exe} if _lang(p) == "python"]
+    if None in sites:
+        return _nobody()
+    site = sorted({f for one in sites for f in one})
     around = hashlib.sha256(repr([[_sig(p) for p in (*parts, *runs, *site)], near]).encode()).hexdigest()[:32]
     out = {"path": path, "tool": tool, "tail": tail, "around": around}
     try:

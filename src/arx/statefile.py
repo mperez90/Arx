@@ -158,6 +158,7 @@ _ENTRIES = (
     StateFile("beacon-obs.json", "beacon", lock="beacon"),
     StateFile("block-decisions.json", "response", run_overlay=True, lock="block_decisions"),
     StateFile("blocks-permanent.json", "response"),
+    StateFile("bootcheck.json", "bootcheck"),
     StateFile("box-programs.json", "boxident"),
     StateFile("canaries.json", "canaries", run_overlay=True),
     StateFile("canary-ops.json", "canaryops"),
@@ -258,6 +259,7 @@ _ENTRIES = (
     StateFile("obstime.json", "obstime"),
     StateFile("own-artifacts.json", "integrity"),
     StateFile("own-identity-writes.json", "response", run_overlay=True),
+    StateFile("past.json", "rootpast"),   # 0.1.3 (A20): what already ran as root, and what somebody accepted
     StateFile("pause.json", "pause"),
     StateFile("pending_tier2.json", "response", locked=True, run_overlay=True),
     StateFile("pkgdebs", "aptchain", shape="dir"),
@@ -281,6 +283,8 @@ _ENTRIES = (
     StateFile("profile-{}.txt", "selfprofile", shape="text"),
     StateFile("profile.request", "selfprofile"),
     StateFile("profile.seed", "profile", shape="bin"),
+    StateFile("secret-bloom.key", "secretbloom", shape="bin"),   # 0.1.3: la llave de ese HMAC
+    StateFile("secret-bloom.bin", "secretbloom", shape="bin"),   # 0.1.3: solo HMAC, nunca valores
     StateFile("profiles", "profile", shape="dir"),
     StateFile("profiles.json", "profile", run_overlay=True),
     StateFile("ransom-canaries.json", "ransomcanary"),

@@ -28,6 +28,8 @@ import struct
 import sys
 import threading
 
+from arx import textio
+
 CGROUP2_SUPER_MAGIC = 0x63677270
 CGROUP_SUPER_MAGIC = 0x27E0EB                     # cgroup v1 (la jerarquía «systemd» de un sistema v1 o híbrido)
 SYS_OPENAT2 = 437                 # el mismo número en x86_64 y aarch64 (la tabla unificada)
@@ -50,8 +52,6 @@ AT_EMPTY_PATH = 0x1000
 MOUNT_ATTR_RDONLY = 0x1
 CGROUP2_ROOT_INO = 1                              # kernfs: la raíz del árbol de cgroup2
 LIMIT_FILES = ("memory.high", "memory.max", "memory.swap.max", "pids.max")
-SYS_STATX = {"x86_64": 332, "aarch64": 291}
-AT_SYMLINK_NOFOLLOW, STATX_MNT_ID = 0x100, 0x1000
 FDINFO = "/proc/self/fdinfo"
 # rev-cgvista3: solo el guardián reconfigura el superbloque de cgroup2 (restore_options); el gate no lo hace nunca
 SYS_FSCONFIG, SYS_FSPICK = 431, 433
@@ -162,33 +162,10 @@ def mount_writable(fd: int) -> None:
 
 
 def mnt_id(fd: int) -> int | None:
-    """El montaje de un descriptor (statx con STATX_MNT_ID, núcleo 5.8; si no, /proc/self/fdinfo), o None."""
+    """El montaje de un descriptor (textio.fd_mnt_id), o None."""
     if not sys.platform.startswith("linux"):
         return None
-    buf = ctypes.create_string_buffer(256)
-    lib = _lib()
-    try:
-        fn = getattr(lib, "statx", None)
-        if fn is not None:
-            r = fn(ctypes.c_int(fd), ctypes.c_char_p(b""), ctypes.c_int(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW),
-                   ctypes.c_uint(STATX_MNT_ID), buf)
-        else:
-            nr = SYS_STATX.get(os.uname().machine)
-            r = -1 if nr is None else lib.syscall(ctypes.c_long(nr), ctypes.c_int(fd), ctypes.c_char_p(b""),
-                                                   ctypes.c_int(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW),
-                                                   ctypes.c_uint(STATX_MNT_ID), buf)
-        if r == 0 and struct.unpack_from("<I", buf.raw, 0)[0] & STATX_MNT_ID:
-            return struct.unpack_from("<Q", buf.raw, 0x90)[0]
-    except (OSError, AttributeError, ValueError):
-        pass
-    try:
-        with open(f"{FDINFO}/{int(fd)}", "rb") as f:
-            for line in f.read(4096).split(b"\n"):
-                if line.startswith(b"mnt_id:"):
-                    return int(line.split(b":", 1)[1])
-    except (OSError, ValueError):
-        pass
-    return None
+    return textio.fd_mnt_id(fd, f"{FDINFO}/{int(fd)}")
 
 
 def _unescape(field: str) -> str:

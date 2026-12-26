@@ -31,8 +31,8 @@ TARGET_KEYS = ("user", "uid", "ip", "src", "dest", "domain", "port", "proto", "e
 def clean(value, limit: int = MAX_TEXT):
     """Texto seguro de sacar: sin secretos, sin controles y acotado. Lo que no es texto se deja como está."""
     if isinstance(value, str):
-        text = redact.printable(redact.scrub(value))
-        return text if len(text) <= limit else redact.cut(text, limit) + "…"
+        text = redact.printable(redact.scrub_free(value))
+        return text if len(text) <= limit else redact.cut(text, limit, free=True) + "…"
     return value
 
 

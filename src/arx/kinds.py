@@ -323,6 +323,15 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.3: un servicio o un contenedor con un socket de paquete o crudo que no tenía
     "raw_socket": (0, N_("log and alert"), True,
                    N_("few services need one: check what opened it and whether it came with an update")),
+    # 0.1.3: un programa que deja entrar desde fuera sin abrir un puerto
+    "remote_access": (0, N_("log and alert"), True,
+                      N_("a remote access program is normal when somebody of yours installed it: check who did and which account it runs as")),
+    # 0.1.3: quien recibe por UDP o por ICMP y no contesta nunca
+    "mute_listener": (0, N_("log and alert"), True,
+                      N_("a collector of logs or metrics works like this: check what opened it and who sends to it")),
+    # 0.1.3: detrás de un NAT, un puerto público que acaba aquí y antes no
+    "nat_port": (0, N_("log and alert"), True,
+                 N_("remove it from the router or the provider's console if nobody here asked for it")),
     # 0.1.3: las autoridades de certificación que acepta el servidor
     "ca_root_new": (0, N_("log and alert"), True,
                     N_("if nobody here added it, delete its file and rebuild the list (update-ca-certificates --fresh, or "
@@ -419,6 +428,13 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # decisión 0.1.2: con lockdown=integrity aprobado, lo que no cargaría tras reiniciar
     "boot_module_unsigned": (0, N_("log and alert"), True,
                              N_("signing the module or undoing the proposal before rebooting is your call")),
+    # 0.1.3 (A06): lo que arranca el servidor, abierto y comparado. Rehacerlo es de quien lo administra
+    "boot_content_foreign": (0, N_("log and alert, with the command that rebuilds it"), True,
+                             N_("rebuilding what starts the server is your call, and it has to be before it restarts")),
+    "boot_content_new": (0, N_("log and alert, with the command that rebuilds it"), True,
+                         N_("a hook or a module of yours is accepted once (arx accept)")),
+    "boot_unreadable": (0, N_("log and alert, with the command that rebuilds it"), True,
+                        N_("what Arx cannot open it compares whole")),
     # 0.1.3 (F1): una cuenta nueva que puede instalar programas o hacerlo todo; F1 solo avisa (contener es F3)
     "account_new_powerful": (0, N_("log and alert"), True,
                              N_("a new account may be one you created: look at it (arx users explain) and decide")),
@@ -474,7 +490,12 @@ _BRAKE.update({"container_escape": "proc", "webshell_invoked": "svc"})
 # hallazgo de estado que deja de verse se cierra, y si vuelve, vuelve a avisar: el mismo puerto reabierto otro día
 # (piloto E) o un sysctl debilitado otra vez tras restaurarlo (ATT&CK A5).
 _SCOPE = {"uid0_account": "uid0", "listen_ports": "ports", "sysctl_weakened": "sysctl", "suid_new": "suid",
-          "sgid_new": "suid", "file_caps_new": "suid", "integrity": "files"}
+          "sgid_new": "suid", "file_caps_new": "suid", "integrity": "files", "mac_weakened": "mac",
+          # lo que dice el sello de paquetes sale en cada barrido mientras dure (pkgseal.findings)
+          **dict.fromkeys(("manifest_mismatch", "manifest_tamper", "pkg_distro_changed", "pkg_distro_mixed",
+                           "pkg_distro_unknown", "pkg_index_unsupported", "pkg_key_revoked", "pkg_replaced_unsigned",
+                           "pkg_script_changed", "pkg_seal_tampered", "pkg_seal_unconfirmed", "pkg_unverified", "repo_key_untrusted",
+                           "repo_unauthenticated", "self_unsigned_build", "unverified_change"), "pkgs")}
 
 # marcas por tipo (response las usa con sus nombres de siempre; el porqué de cada una está allí)
 _TAGS = {
@@ -512,7 +533,7 @@ _TAGS = {
     # 0.1.3: what a program does on the network: the report says whose it is (report._net_owner)
     "network": frozenset({
         "beacon", "box_address", "c2_command", "data_out", "dep_install_dest", "dhcp_changed", "dhcp_rogue", "dns_over_https", "dns_tunnel", "egress_lasting", "egress_profile",
-        "egress_volume", "exfiltration", "gateway_changed", "gateway_contested", "iface_promiscuous", "imds_access", "net_tunnel", "outbound_sweep", "raw_socket", "ssh_lateral"
+        "egress_volume", "exfiltration", "gateway_changed", "gateway_contested", "iface_promiscuous", "imds_access", "mute_listener", "nat_port", "net_tunnel", "outbound_sweep", "raw_socket", "remote_access", "ssh_lateral"
     }),
 }
 
@@ -532,7 +553,7 @@ _NO_PLAN = (
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "kubelet_stale", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
     "log_gate_late", "log_queue_overflow", "log_rekey", "log_rotated", "log_unsealed_bound", "maintainers_tampered", "manifest_mismatch", "pkg_script_changed", "manifest_tamper",
-    "modules_signed", "own_memory", "pkg_distro_changed", "pkg_distro_mixed", "pkg_distro_unknown", "pkg_index_unsupported", "pkg_key_revoked", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
+    "boot_seal_tampered", "modules_signed", "own_memory", "past_root", "pkg_distro_changed", "pkg_distro_mixed", "pkg_distro_unknown", "pkg_index_unsupported", "pkg_key_revoked", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_seal_unconfirmed", "pkg_unverified",
     "privileged_files", "python_module_new", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_guard_incomplete",
     "self_permit", "self_refused",
@@ -558,7 +579,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",
-    "block_untouchable", "boot_restore", "c2_not_cut", "canary_echo_error", "canary_echo_received", "clock_jump",
+    "block_untouchable", "boot_restore", "boot_sealed", "c2_not_cut", "canary_echo_error", "canary_echo_received", "clock_jump",
     "cobred_window_closed", "config_changed", "confinement_lifted", "confinement_restored",
     "console_action_refused", "console_actions", "contained_late", "containment_extended", "containment_extension_undone",
     "crowdsec_off", "crowdsec_on",

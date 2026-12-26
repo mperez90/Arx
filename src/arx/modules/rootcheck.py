@@ -32,6 +32,7 @@ import struct
 import sys
 import time
 
+from arx import fswalk
 from arx.i18n import tr
 from arx.modules import vitals
 from arx.redact import printable
@@ -63,8 +64,9 @@ HIDING_FUNCS = re.compile(
 # función del kernel, mandar señales desde el kernel. (El kernel avisa al cargar uno con bpf_probe_write_user.)
 DANGEROUS_HELPERS = ("bpf_probe_write_user", "bpf_override_return", "bpf_send_signal", "bpf_send_signal_thread")
 BPF_PROG_GET_NEXT_ID, BPF_PROG_GET_FD_BY_ID, BPF_OBJ_GET_INFO_BY_FD = 11, 13, 15
+BPF_OBJ_GET = 7
 BPF_PROG_TYPES = {1: "socket_filter", 2: "kprobe", 3: "sched_cls", 4: "sched_act", 5: "tracepoint", 6: "xdp",
-                  7: "perf_event", 8: "cgroup_skb", 9: "cgroup_sock", 17: "raw_tracepoint", 26: "tracing",
+                  7: "perf_event", 8: "cgroup_skb", 9: "cgroup_sock", 14: "sk_skb", 17: "raw_tracepoint", 26: "tracing",
                   27: "struct_ops", 28: "ext", 29: "lsm", 30: "sk_lookup", 31: "syscall"}
 SYS_GETDENTS64 = {"x86_64": 217, "aarch64": 61, "arm64": 61, "riscv64": 61, "ppc64le": 202, "s390x": 322}
 SYS_BPF = {"x86_64": 321, "aarch64": 280, "arm64": 280, "riscv64": 280, "ppc64le": 361, "s390x": 351}
@@ -381,7 +383,8 @@ def bpf_prog_ids(limit: int = 4096) -> list[int] | None:
 
 
 def bpf_prog_info(prog_id: int) -> dict | None:
-    """Tipo, nombre, uid que lo cargó y los helpers a los que llama (de sus instrucciones traducidas)."""
+    """Tipo, nombre, uid que lo cargó, los helpers a los que llama y los valores fijos con los que compara (de sus instrucciones traducidas)."""
+    from arx.modules import rawsock
     a = bytearray(16)
     struct.pack_into("<I", a, 0, prog_id)
     try:
@@ -398,6 +401,7 @@ def bpf_prog_info(prog_id: int) -> dict | None:
         uid = struct.unpack_from("<I", info, 48)[0]
         name = bytes(info[64:80]).split(b"\0", 1)[0].decode("ascii", "replace")
         calls: list[int] = []
+        wants: set[int] = set()
         if xlen:
             insns = bytearray(xlen)
             info2 = bytearray(256)
@@ -412,10 +416,12 @@ def bpf_prog_info(prog_id: int) -> dict | None:
                     code, regs = insns[i], insns[i + 1]
                     if code == 0x85 and regs >> 4 == 0:       # BPF_JMP|BPF_CALL a un helper (src_reg 0)
                         calls.append(struct.unpack_from("<i", insns, i + 4)[0])
+                    elif code in (0x15, 0x55, 0x16, 0x56):    # ¿igual, o distinto, a este valor?
+                        wants.add(struct.unpack_from("<I", insns, i + 4)[0])
             except OSError:
                 pass
         return {"id": prog_id, "type": BPF_PROG_TYPES.get(ptype, str(ptype)), "name": name, "uid": uid,
-                "calls": calls}
+                "calls": calls, "wants": rawsock.odd_values(wants)}
     finally:
         os.close(fd)
 
@@ -454,8 +460,34 @@ def helper_names(calls: list[int], syms: dict[str, int]) -> list[str]:
     return sorted({by_addr[base + c] for c in calls if base + c in by_addr})
 
 
-def bpf_held(proc_root: str = PROC) -> dict[int, list[int]]:
-    """{id de programa BPF: pids que lo tienen abierto} desde /proc/*/fd y fdinfo."""
+def bpf_pinned(root: str = "/sys/fs/bpf", limit: int = 512) -> dict[int, str]:
+    """{id de programa BPF: dónde está fijado, él o su enlace}."""
+    out: dict[int, str] = {}
+    seen = 0
+    for base, _dirs, names in fswalk.tree(root, limit):
+        for name in sorted(names):
+            seen += 1
+            if seen > limit:
+                return out
+            path = os.path.join(base, name)
+            raw = ctypes.create_string_buffer(os.fsencode(path))
+            a = bytearray(16)
+            struct.pack_into("<Q", a, 0, ctypes.addressof(raw))
+            try:
+                fd = _bpf(BPF_OBJ_GET, a)
+            except OSError:
+                continue
+            try:
+                if m := re.search(r"^prog_id:\s*(\d+)", _read(f"{PROC}/self/fdinfo/{fd}", 4096), re.M):
+                    out.setdefault(int(m.group(1)), path)
+            finally:
+                os.close(fd)
+    return out
+
+
+def bpf_held(proc_root: str = PROC, links: bool = False) -> dict[int, list[int]]:
+    """{id de programa BPF: pids que lo tienen abierto} desde /proc/*/fd y fdinfo. Con `links`, también quien tiene su enlace."""
+    kinds = ("anon_inode:bpf-prog", "anon_inode:bpf_link", "anon_inode:bpf-link") if links else ("anon_inode:bpf-prog",)
     out: dict[int, list[int]] = {}
     try:
         pids = [p for p in os.listdir(proc_root) if p.isdigit()]
@@ -468,7 +500,7 @@ def bpf_held(proc_root: str = PROC) -> dict[int, list[int]]:
             continue
         for fd in fds:
             try:
-                if os.readlink(f"{proc_root}/{p}/fd/{fd}") != "anon_inode:bpf-prog":
+                if os.readlink(f"{proc_root}/{p}/fd/{fd}") not in kinds:
                     continue
             except OSError:
                 continue

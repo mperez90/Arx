@@ -10,10 +10,12 @@ que un lector lineal lo vea como entradas vacías) y datos en línea. Solo lectu
 dispositivo con E/S normal (no O_DIRECT): los metadatos de ext4 viven en la caché del propio dispositivo, así que se
 ve lo último aunque aún no esté en el disco.
 
-Lo que no reconoce se dice (meta_bg: no soportado), y nunca acusa de más.
+Los descriptores de grupo van seguidos tras el superbloque o, con meta_bg, repartidos: uno de sus bloques al principio de
+cada tramo de grupos. Lo que no reconoce se dice, y nunca acusa de más.
 """
 from __future__ import annotations
 
+import io
 import os
 import stat
 import struct
@@ -22,6 +24,7 @@ MAGIC = 0xEF53
 EXTENT_MAGIC = 0xF30A
 ROOT_INO = 2
 INCOMPAT_FILETYPE, INCOMPAT_META_BG, INCOMPAT_EXTENTS, INCOMPAT_64BIT = 0x2, 0x10, 0x40, 0x80
+RO_SPARSE_SUPER, COMPAT_SPARSE_SUPER2 = 0x1, 0x200
 EXTENTS_FL, INLINE_DATA_FL, ENCRYPT_FL = 0x80000, 0x10000000, 0x800
 MAX_DEPTH = 5
 MAX_EXTENTS = 100_000
@@ -33,7 +36,29 @@ class NotExt4(Exception):
     pass
 
 
+class Reader(io.RawIOBase):
+    """Un fichero leído en orden, con `read` y nada más, a partir de sus trozos."""
+
+    def __init__(self, chunks):
+        self._chunks, self._left = chunks, memoryview(b"")
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, into) -> int:
+        while not self._left:
+            piece = next(self._chunks, None)
+            if piece is None:
+                return 0
+            self._left = memoryview(piece)
+        n = min(len(into), len(self._left))
+        into[:n], self._left = self._left[:n], self._left[n:]
+        return n
+
+
 class Ext4:
+    root = ROOT_INO
+
     def __init__(self, fd: int, offset: int = 0):
         self.fd, self.base = fd, offset
         sb = self._pread(1024, 1024)
@@ -47,10 +72,16 @@ class Ext4:
         self.incompat = struct.unpack_from("<I", sb, 0x60)[0]
         self.is64 = bool(self.incompat & INCOMPAT_64BIT)
         self.desc_size = (struct.unpack_from("<H", sb, 0xFE)[0] or 32) if self.is64 else 32
-        if self.incompat & INCOMPAT_META_BG:
-            raise NotExt4("meta_bg not supported")
+        self.meta_bg = bool(self.incompat & INCOMPAT_META_BG)
+        self.first_meta_bg = struct.unpack_from("<I", sb, 0x104)[0] if self.meta_bg else 0
+        self.blocks_per_group = struct.unpack_from("<I", sb, 0x20)[0]
+        self.sparse = bool(struct.unpack_from("<I", sb, 0x64)[0] & RO_SPARSE_SUPER)
+        self.backups = struct.unpack_from("<II", sb, 0x24C) \
+            if struct.unpack_from("<I", sb, 0x5C)[0] & COMPAT_SPARSE_SUPER2 else None
         if not (1024 <= self.block_size <= 65536 and self.inodes_per_group and 128 <= self.inode_size <= 4096
                 and self.desc_size in (32, 64, 128, 256, 512, 1024)):
+            raise NotExt4("implausible superblock")
+        if self.meta_bg and not self.blocks_per_group:
             raise NotExt4("implausible superblock")
         self._tables: dict[int, int] = {}
         self._dirs: dict[int, dict] = {}      # listados por inodo (verify-disk resuelve miles de rutas)
@@ -63,10 +94,38 @@ class Ext4:
         return self._pread(self.block_size * count, n * self.block_size)
 
     # inodos
+    def _has_super(self, group: int) -> bool:
+        """¿Empieza ese grupo con una copia del superbloque?"""
+        if group == 0:
+            return True
+        if self.backups is not None:
+            return group in self.backups
+        if group == 1 or not self.sparse:
+            return True
+        for base in (3, 5, 7):
+            n = base
+            while n < group:
+                n *= base
+            if n == group:
+                return True
+        return False
+
+    def _desc_block(self, group: int) -> int:
+        """El bloque donde está el descriptor de ese grupo."""
+        per = self.block_size // self.desc_size
+        nr = group // per
+        if not self.meta_bg or nr < self.first_meta_bg:
+            return 1024 // self.block_size + 1 + nr       # seguidos, tras el superbloque
+        first = nr * per                                  # el primer grupo del tramo guarda los de todo el tramo
+        after = int(self._has_super(first))
+        if self.block_size == 1024 and nr == 0 and self.first_data_block == 0:
+            after += 1
+        return self.first_data_block + first * self.blocks_per_group + after
+
     def _inode_table(self, group: int) -> int:
         if group not in self._tables:
-            desc_block = self.first_data_block + 1
-            raw = self._pread(self.desc_size, desc_block * self.block_size + group * self.desc_size)
+            at = self._desc_block(group) * self.block_size + group % (self.block_size // self.desc_size) * self.desc_size
+            raw = self._pread(self.desc_size, at)
             lo = struct.unpack_from("<I", raw, 0x8)[0]
             hi = struct.unpack_from("<I", raw, 0x28)[0] if self.is64 and self.desc_size >= 64 else 0
             self._tables[group] = lo | (hi << 32)
@@ -81,7 +140,13 @@ class Ext4:
             raise ValueError("short inode")
         mode = struct.unpack_from("<H", raw, 0)[0]
         size = struct.unpack_from("<I", raw, 0x4)[0] | (struct.unpack_from("<I", raw, 0x6C)[0] << 32)
+        ctime, mtime = struct.unpack_from("<ii", raw, 0xC)
+        cns = mns = 0
+        if len(raw) >= 0x8C and struct.unpack_from("<H", raw, 0x80)[0] >= 0xC:     # los nanosegundos y el siglo
+            cx, mx = struct.unpack_from("<II", raw, 0x84)
+            ctime, cns, mtime, mns = ctime + ((cx & 3) << 32), cx >> 2, mtime + ((mx & 3) << 32), mx >> 2
         return {"ino": ino, "mode": mode, "size": size, "links": struct.unpack_from("<H", raw, 0x1A)[0],
+                "mtime_ns": mtime * 10**9 + mns, "ctime_ns": ctime * 10**9 + cns,
                 "flags": struct.unpack_from("<I", raw, 0x20)[0], "block": raw[0x28:0x28 + 60]}
 
     # dónde están los datos: (bloque lógico, bloque físico, cuántos; inicializado)
@@ -190,7 +255,20 @@ class Ext4:
                 buf[start:start + n] = self.block(phys, (n + bs - 1) // bs)[:n]
         return bytes(buf)
 
+    def target(self, ino: dict) -> bytes:
+        if ino["size"] < 60 and not ino["flags"] & (EXTENTS_FL | INLINE_DATA_FL):
+            return ino["block"][:ino["size"]]             # enlace rápido: el destino va en el propio inodo
+        return self.read(ino, 4096)
+
+    def open(self, ino: dict) -> "Reader":
+        return Reader(self.chunks(ino))
+
     # directorios
+    def child(self, ino: dict, name: str):
+        """El número del inodo de `name` en esa carpeta, o None."""
+        hit = self.listdir(ino, cache=True).get(name)
+        return None if hit is None else hit[0]
+
     def listdir(self, ino: dict, cache: bool = False) -> dict[str, tuple[int, str]]:
         if cache and ino["ino"] in self._dirs:
             return self._dirs[ino["ino"]]

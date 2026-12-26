@@ -972,6 +972,8 @@ ES = {
         "  dentro del objetivo   {verdict}",
     "  automatic actions     {automatic_actions}":
         "  acciones automáticas  {automatic_actions}",
+    "  put back by you, with no finding type on record  {n}":
+        "  devueltos por ti, sin tipo de hallazgo en el registro  {n}",
     "  accounts locked by the model  {accounts_locked_by_model}":
         "  cuentas que bloqueó el modelo  {accounts_locked_by_model}",
     "  model verdicts        {valid}/{asked} valid  ({absent} missing)":
@@ -2642,6 +2644,10 @@ ES = {
         'Consumo de Arx: {rss} MiB RSS · {cpu} s CPU total',
     'Deferred during quiet hours: {d}': 'Diferido en horas de silencio: {d}',
     # ── M7: resumen del día ──
+    'The attacks from the internet that Arx blocks by itself for the rest of today go in the daily summary.':
+        'Los ataques desde internet que Arx bloquea solo durante el resto de hoy van en el resumen diario.',
+    'Attacks from the internet that Arx blocked by itself: {n}, from {ips} address(es).':
+        'Ataques desde internet que Arx bloqueó solo: {n}, desde {ips} dirección(es).',
     'Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.':
         'Hoy: {groups} incidente(s) agrupado(s); adoptados {mat} durante la maduración, {pkg} por actualización.',
     '⚠ Baseline sealed immature ({pct} %): keep learning or arx learn --auto':
@@ -2876,6 +2882,16 @@ ES = {
         'colector inalcanzable ({why})',
     "check this host's outbound network; Arx works without the collector":
         'revisa la red saliente de este host; Arx funciona sin el colector',
+    'the name does not resolve':
+        'el nombre no se resuelve',
+    'no answer in time':
+        'no contesta a tiempo',
+    'connection refused':
+        'conexión rechazada',
+    'no secure connection was possible':
+        'la conexión segura no llegó a establecerse',
+    'the connection failed':
+        'la conexión falló',
     'collector answered {code}':
         'el colector contestó {code}',
     'try again later; Arx works without the collector':
@@ -3546,8 +3562,10 @@ ES = {
         '✓ {host}: el puerto {p} ya no avisa desde fuera',
     '✓ {host}: port {p} alerts again':
         '✓ {host}: el puerto {p} vuelve a avisar',
-    'from outside: not scanned (it reaches this witness through NAT)':
-        'desde fuera: sin escanear (llega a este testigo a través de NAT)',
+    'from outside: not scanned, it is behind a NAT (if that address is yours: arx witness nat-ok {host})':
+        'desde fuera: sin escanear, está detrás de un NAT (si esa dirección es tuya: arx witness nat-ok {host})',
+    'from outside, behind a NAT: not scanned yet': 'desde fuera, detrás de un NAT: aún sin escanear',
+    'from outside, behind a NAT: {o} open · {ago} min ago': 'desde fuera, detrás de un NAT: {o} abiertos · hace {ago} min',
     'from outside: {o} open, {u} undeclared · {ago} min ago':
         'desde fuera: {o} abiertos, {u} sin declarar · hace {ago} min',
     "port {p}/tcp answers from outside, but the server does not list it among its own: a backdoor a rootkit hides "
@@ -3575,8 +3593,8 @@ ES = {
         'de directorios); Arx leyó los bloques de la carpeta directamente del disco',
     "check a server's disk from outside it (a rescue system or another machine): packages, persistence and your manifest":
         'comprueba el disco de un servidor desde fuera de él (un sistema de rescate u otra máquina): paquetes, persistencia y tu manifiesto',
-    'disk, partition or image (read-only, never mounted)':
-        'disco, partición o imagen (solo lectura, nunca se monta)',
+    'disk, partition or image (always read-only; XFS, Btrfs and FAT are mounted read-only while they are checked)':
+        'disco, partición o imagen (siempre en solo lectura; XFS, Btrfs y FAT se montan en solo lectura mientras se comprueban)',
     'the manifest the healthy server made (arx verify-disk --make-manifest)':
         'el manifiesto que hizo el servidor sano (arx verify-disk --make-manifest)',
     'on the healthy server: write the hashes of what a rootkit usually touches, to keep off the server':
@@ -3603,8 +3621,38 @@ ES = {
         '  {f}: {n} llave(s) {c}',
     '  manifest of {h} ({t}): {c} changed, {x} missing, {n} new':
         '  manifiesto de {h} ({t}): {c} cambiados, {x} faltan, {n} nuevos',
-    '  other ext file systems on this disk (not checked): at bytes {v}':
-        '  otros sistemas ext en este disco (sin comprobar): en los bytes {v}',
+    '  other file systems on this disk (not checked): at bytes {v}':
+        '  otros sistemas de ficheros en este disco (sin comprobar): en los bytes {v}',
+    '      {n} of its files could not be compared (see below what was not checked)':
+        '      {n} de sus ficheros no se han podido comparar (abajo, lo que no se ha comprobado)',
+    '  {at} was not checked: {why}': '  {at} no se ha comprobado: {why}',
+    "  read through this system's kernel (mounted read-only, now unmounted): {v}. Run this from a rescue system you "
+    "trust, not from the server itself.":
+        '  leído con el núcleo de este sistema (montado en solo lectura, ya desmontado): {v}. Pásalo desde un sistema de '
+        'rescate en el que confíes, no desde el propio servidor.',
+    'this system has no loop devices ({e})': 'este sistema no tiene dispositivos loop ({e})',
+    'no free loop device': 'no queda ningún dispositivo loop libre',
+    'it takes root on a Linux system': 'hace falta root en un sistema Linux',
+    'no private mounts here: {e}': 'aquí no se puede montar en privado: {e}',
+    'too many file systems': 'demasiados sistemas de ficheros',
+    "this system's kernel cannot read {t}: use a rescue system that can":
+        'el núcleo de este sistema no lee {t}: usa un sistema de rescate que sí',
+    'cannot mount this {t}: {e}': 'no se puede montar este {t}: {e}',
+    '{x} is not here': '{x} no está aquí',
+    'there is more than one {x} here': 'aquí hay más de un {x}',
+    '{x} is in use: check it from a rescue system, or unmount it first':
+        '{x} está en uso: compruébalo desde un sistema de rescate, o desmóntalo antes',
+    'it is {t}': 'es {t}',
+    '  what starts it   {n} images checked, {f} files inside · {c} not from their packages':
+        '  lo que lo arranca   {n} imágenes comprobadas, {f} ficheros dentro · {c} que no son de su paquete',
+    '    {at} cannot be read inside: {why}': '    {at} no se puede leer por dentro: {why}',
+    '  put in it by this server and by no package (check each one is yours):':
+        '  lo que metió en ella este servidor y ningún paquete (comprueba que cada uno es tuyo):',
+    'LVM is not active: run vgchange -ay and try again': 'LVM no está activo: ejecuta vgchange -ay y repite',
+    'the RAID is not active: run mdadm --assemble --scan and try again':
+        'el RAID no está activo: ejecuta mdadm --assemble --scan y repite',
+    'it is encrypted: open it with cryptsetup open --readonly and pass its /dev/mapper/ device':
+        'está cifrado: ábrelo con cryptsetup open --readonly y pasa su dispositivo de /dev/mapper/',
     '\n  {n} thing(s) to look at.':
         '\n  {n} cosa(s) que mirar.',
     '\n  Nothing out of place.':
@@ -3613,10 +3661,12 @@ ES = {
         '✓ manifiesto con {n} ficheros en {p} ({how}). Guárdalo fuera de este servidor: en tu ordenador o en el testigo. Compruébalo después desde un sistema de rescate: arx verify-disk /dev/sdX --manifest {p}',
     'Use: arx verify-disk <disk|partition|image> [--manifest FILE]  ·  arx verify-disk --make-manifest FILE':
         'Uso: arx verify-disk <disco|partición|imagen> [--manifest FICHERO]  ·  arx verify-disk --make-manifest FICHERO',
-    'no ext2/3/4 file system with /etc and /usr on {p}':
-        'no hay un sistema ext2/3/4 con /etc y /usr en {p}',
+    'no file system with /etc and /usr on {p}':
+        'no hay un sistema de ficheros con /etc y /usr en {p}',
     'Cannot read {d}: {e}':
         'No se puede leer {d}: {e}',
+    'Cannot make the manifest: {e}':
+        'No se puede hacer el manifiesto: {e}',
     'Cannot read the manifest: {e}':
         'No se puede leer el manifiesto: {e}',
     'read from the disk below the file system':
@@ -5469,6 +5519,20 @@ ES = {
         'No hay ningún fichero de reglas llamado {n}.',
     '  ✓ {f}: {n} rule(s)':
         '  ✓ {f}: {n} regla(s)',
+    'two judgements did not agree on what to do: with only the measured data the case has to be stopped or asked about, '
+    'and with all the text it did not; the more cautious one stands and it is up to you':
+        'los dos juicios no coincidieron en qué hacer: solo con los datos medidos el caso se frena o se pregunta, y con '
+        'todo el texto no; vale el más prudente y decides tú',
+    'two judgements did not agree: with all the text it was «{a}», with only the measured data it is «{b}»; the more '
+    'cautious one stands and it is up to you':
+        'los dos juicios no coincidieron: con todo el texto salió «{a}» y solo con los datos medidos sale «{b}»; vale el '
+        'más prudente y decides tú',
+    'the judgement rests on text that others can write and could not be repeated without it: it is up to you':
+        'el juicio se apoya en texto que otros pueden escribir y no se pudo repetir sin él: decides tú',
+    'two judgements did not agree: with all the text it chose «{a}» ({va}), with only the measured data it chose «{b}» '
+    '({vb}); it is up to you':
+        'los dos juicios no coincidieron: con todo el texto eligió «{a}» ({va}) y solo con los datos medidos eligió '
+        '«{b}» ({vb}); decides tú',
     'the second model does not agree ({v}, {a}): only what can be undone goes ahead':
         'el segundo modelo no está de acuerdo ({v}, {a}): solo sigue lo que se puede deshacer',
     'the second model does not agree ({v}, {a}): asking you':
@@ -6021,8 +6085,10 @@ ES = {
         'id del incidente de ransomware',
     'No data roots on this server.':
         'No hay raíces de datos en este servidor.',
-    '  {root}  {kind} · {n} version(s) · last {last} UTC{err}':
-        '  {root}  {kind} · {n} versión(es) · la última {last} UTC{err}',
+    '  {root}  {kind} · {n} version(s) · last {last} UTC{same}{err}':
+        '  {root}  {kind} · {n} versión(es) · la última {last} UTC{same}{err}',
+    ' · no changes since then (checked {at} UTC)':
+        ' · sin cambios desde entonces (comprobado {at} UTC)',
     ' · ⚠ {e}':
         ' · ⚠ {e}',
     '✓ Self-protection off. Arx can be stopped like any service; it still reports who stops it.':
@@ -8636,6 +8702,16 @@ ES = {
         'puede que alguien lo parara, o que dejara de contestar. Arreglo:  {cmd}  (mientras, lo que afloja se niega)',
     "arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it ({cmd}) and ask for the permit again":
         'arx: {d}. El gate de Arx no contesta, y es él quien guarda los permisos: arréglalo ({cmd}) y vuelve a pedir el permiso',
+    "arx: {d}. Arx's gate answers, but it has not taken this server's accounts, and without them nobody gives a permit: "
+    "start it again (sudo systemctl restart arx-gate) and ask for the permit again":
+        "arx: {d}. El gate de Arx contesta, pero no ha tomado las cuentas de este servidor, y sin ellas nadie da un "
+        "permiso: vuelve a arrancarlo (sudo systemctl restart arx-gate) y pide otra vez el permiso",
+    "arx: {d}. Arx's gate answers, but it has no accounts and this server had them, and without them nobody gives a "
+    "permit. Get them back with  sudo arx setup  (it asks for the 12 words of the superadmin, or says how to start over) "
+    "and ask for the permit again":
+        "arx: {d}. El gate de Arx contesta, pero no tiene cuentas y este servidor las tuvo, y sin ellas nadie da un "
+        "permiso. Recupéralas con  sudo arx setup  (pide las 12 palabras del superadmin, o dice cómo empezar de nuevo) y "
+        "pide otra vez el permiso",
     "Arx's gate is not answering: the maintenance pause it has not seen is ignored until it is back ({cmd})":
         'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva ({cmd})',
     "Arx's gate killed {n} process(es) that were not Arx inside the cgroup of {unit} (pids {pids})":
@@ -10253,6 +10329,10 @@ ES = {
     # 0.1.2 · lim-confianza · revisión
     "the package manifest seal is not the one in the chained log (rewritten or deleted): Arx judges nothing with it and verifies every package again against the signature":
         "el sello de los manifiestos de paquete no es el del registro encadenado (reescrito o borrado): Arx no juzga nada con él y vuelve a verificar cada paquete contra la firma",
+    "the package manifest seal is still to be confirmed: its line in the log was written while Arx's gate was stopped, so it is not sealed. Arx is verifying every package again against the signature":
+        "el sello de los manifiestos de paquete está por confirmar: su línea del registro se escribió con el gate de Arx parado y no quedó sellada. Arx vuelve a verificar cada paquete contra la firma",
+    "Arx only trusts a seal that the chained log names in a sealed line; until the check ends it judges nothing with this one. There is nothing to do: the notice closes by itself, and a package that does not match gets its own":
+        "Arx solo se fía de un sello que nombre una línea sellada del registro encadenado; hasta que acabe la comprobación no juzga nada con este. No hay que hacer nada: el aviso se cierra solo, y un paquete que no case tendrá el suyo",
     "only root can rewrite Arx's state, and only Arx writes it":
         "solo root puede reescribir el estado de Arx, y solo lo escribe Arx",
     "{n} packages have waited more than {h} h to be verified against the distribution's signature: {pkgs}":
@@ -11504,8 +11584,8 @@ ES = {
         "alguien intentó parar el vigía de DNS de Arx sin una cuenta de Arx ({n} vez/veces): sigue escuchando",
     "stopping what Arx watches is what an intruder does first; to stop it on purpose: arx protect unlock (with an account)":
         "parar lo que vigila Arx es lo primero que hace un intruso; para pararlo a propósito: arx protect unlock (con una cuenta)",
-    "DNS watch: new Arx code installed; restarting while the guard watches DNS":
-        "vigía de DNS: hay código nuevo de Arx instalado; se reinicia mientras el guardián mira el DNS",
+    "DNS watch: new Arx or Python code installed; restarting while the guard watches DNS":
+        "vigía de DNS: hay código nuevo de Arx o de Python instalado; se reinicia mientras el guardián mira el DNS",
     "Arx's DNS watch ({unit}) has not written anything for {age}":
         "el vigía de DNS de Arx ({unit}) no ha escrito nada en {age}",
     "it is what lets Arx judge a connection opened at boot with the DNS answers of that moment":
@@ -11743,6 +11823,105 @@ ES = {
         "sshd -t no respondió en {s} s: el bloque de {a} se ha quitado; vuelve a ejecutar arx remote init",
     "userdel did not answer in {s} s: {a} is still there; remove it with  sudo userdel {a}":
         "userdel no respondió en {s} s: {a} sigue ahí; quítala con  sudo userdel {a}",
+    # 0.1.3 (A20): lo que ya corría como root (rootpast) y el registro del núcleo de lo que se ejecuta (imaplan)
+    "service {unit}":
+        "servicio {unit}",
+    "started by {parent}":
+        "lo lanzó {parent}",
+    "{name}: {why} (running since {since}, {where}, pid {pid})":
+        "{name}: {why} (en marcha desde {since}, {where}, pid {pid})",
+    "Arx takes what already runs for normal, except this. If you know them (your provider's agent, a panel, your own program), accept them once and for all: arx accept. If you do not recognise one, look at its file and at what starts it before accepting: until then it is not part of what is normal here":
+        "Arx da por normal lo que ya corre, menos esto. Si los conoces (el agente de tu proveedor, un panel, un programa tuyo), acéptalos de una vez: arx accept. Si no reconoces alguno, mira su fichero y lo que lo arranca antes de aceptar: hasta entonces no forma parte de lo normal aquí",
+    "  before Arx     ⚠ {n} program(s) already running as root that nothing explains and nobody has accepted (arx accept {id}):":
+        "  antes de Arx   ⚠ {n} programa(s) que ya corrían como root, que nada explica y que nadie ha aceptado (arx accept {id}):",
+    "\n▸ What was already running as root":
+        "\n▸ Lo que ya corría como root",
+    "{n} program(s) were already running as root when Arx arrived, and nothing explains them: {list}":
+        "{n} programa(s) ya corrían como root cuando llegó Arx, y nada los explica: {list}",
+    "⚠ Not sealed as normal: {n} program(s) that were already running as root and nobody has accepted ({names}). See them:  arx learn --status  ·  accept them all:  arx accept {id}":
+        "⚠ No se sellan como normales: {n} programa(s) que ya corrían como root y que nadie ha aceptado ({names}). Verlos:  arx learn --status  ·  aceptarlos todos:  arx accept {id}",
+    "   ✓ {n} program(s) looked at: every one is explained":
+        "   ✓ {n} programa(s) mirados: todos tienen explicación",
+    "   … and {n} more: arx learn --status":
+        "   … y {n} más: arx learn --status",
+    "   If you know them, accept them all at once:  arx accept {id}\n   If you do not recognise one, look at its file and at what starts it. Until someone accepts them, Arx does not take them for normal.":
+        "   Si los conoces, acéptalos todos de una vez:  arx accept {id}\n   Si no reconoces alguno, mira su fichero y lo que lo arranca. Mientras nadie los acepte, Arx no los da por normales.",
+    "   · {n} could not be checked (the package manager keeps no digest of them, or their code is not visible)":
+        "   · {n} no se han podido comprobar (el gestor de paquetes no guarda su resumen, o su código no se ve)",
+    "nothing explains it":
+        "nada lo explica",
+    " (and {n} more: arx learn --status)":
+        " (y {n} más: arx learn --status)",
+    "no package brought it":
+        "ningún paquete lo trajo",
+    "no package brought it, and its file was replaced after it started":
+        "ningún paquete lo trajo, y su fichero se cambió después de arrancar",
+    "no package brought it, and it runs from a directory anyone can write to":
+        "ningún paquete lo trajo, y corre desde un directorio en el que cualquiera puede escribir",
+    "it runs from memory, with no file on disk":
+        "corre desde la memoria, sin fichero en el disco",
+    "the kernel measures every program that starts, and this one is not in its record":
+        "el núcleo mide cada programa que arranca, y este no está en su registro",
+    "it became root from an account without sudo or su":
+        "pasó a root desde una cuenta, sin sudo ni su",
+    "it is not the file its package installed ({pkg})":
+        "no es el fichero que instaló su paquete ({pkg})",
+    "it is not the file its package installed":
+        "no es el fichero que instaló su paquete",
+    "this is a container; the host decides how the kernel boots":
+        "esto es un contenedor; el anfitrión decide cómo arranca el núcleo",
+    "this kernel has no IMA":
+        "este núcleo no tiene IMA",
+    "the kernel already keeps that record":
+        "el núcleo ya lleva ese registro",
+    "what it costs: the first time a program starts it is read once more (0.16 ms measured for 66 KiB, 19 ms for 8 MiB); after that, nothing measurable. The record takes about 70 KiB after boot":
+        "qué cuesta: la primera vez que arranca un programa se lee una vez más (medido: 0,16 ms con 66 KiB, 19 ms con 8 MiB); después, nada medible. El registro ocupa unos 70 KiB tras arrancar",
+    "   · This kernel can keep a record of every program that starts, and today it does not:  arx proposals":
+        "   · Este núcleo puede apuntar cada programa que arranca, y hoy no lo hace:  arx proposals",
+    "its command line does not say which file it runs: the code is in the line itself, or the program rewrote its own title":
+        "su línea de órdenes no dice qué fichero ejecuta: el código va en la propia línea, o el programa cambió su título",
+    "Arx takes what already runs for normal, except this. What runs only from memory cannot be accepted, because whoever creates it chooses its name: find what starts it, and stop it if you do not know it":
+        "Arx da por normal lo que ya corre, menos esto. Lo que corre solo desde la memoria no se puede aceptar, porque su nombre lo elige quien lo crea: busca qué lo arranca, y páralo si no lo conoces",
+    "⚠ Not sealed as normal: {n} program(s) that were already running as root, only from memory ({names}). They cannot be accepted. See them:  arx learn --status":
+        "⚠ No se sellan como normales: {n} programa(s) que ya corrían como root, solo desde la memoria ({names}). No se pueden aceptar. Verlos:  arx learn --status",
+    "  before Arx     ⚠ {n} program(s) already running as root, only from memory:":
+        "  antes de Arx   ⚠ {n} programa(s) que ya corrían como root, solo desde la memoria:",
+    " · the record of what starts is not kept: {why}":
+        " · no se lleva el registro de lo que arranca: {why}",
+    "this server already has its own IMA policy ({where})":
+        "este servidor ya tiene su propia política de IMA ({where})",
+    "the kernel already took a policy in this boot and does not take another":
+        "el núcleo ya tomó una política en este arranque y no admite otra",
+    "this kernel only takes a policy signed with a key it trusts":
+        "este núcleo solo toma una política firmada con una llave de su confianza",
+    "the kernel took it but records nothing":
+        "el núcleo la tomó, pero no apunta nada",
+    "the attempt was interrupted":
+        "el intento se cortó",
+    "the kernel did not accept it ({err})":
+        "el núcleo no la aceptó ({err})",
+    "this boot did not take it: {why}. Arx tries once per boot":
+        "este arranque no la tomó: {why}. Arx lo intenta una vez por arranque",
+    "Arx's service gives it to the kernel the next time it starts":
+        "el servicio de Arx se la entrega al núcleo la próxima vez que arranque",
+    "a record, kept by the kernel, of every program that starts (IMA)":
+        "un registro, que lleva el núcleo, de cada programa que arranca (IMA)",
+    "the kernel keeps the digest of every program that starts, in a list that can only grow. With it, Arx can tell whether what is running as root is what was started":
+        "el núcleo guarda el resumen de cada programa que arranca, en una lista a la que solo se puede añadir. Con ella, Arx puede decir si lo que corre como root es lo que se arrancó",
+    "what changes: Arx's service gives the kernel the list of what to record, now and each time the server starts. No reboot, and nothing of the boot configuration is touched. Nothing is blocked: it only records. The kernel takes one such list per boot":
+        "qué cambia: el servicio de Arx le da al núcleo la lista de lo que hay que apuntar, ahora y cada vez que arranque el servidor. Sin reiniciar y sin tocar nada de la configuración de arranque. No bloquea nada: solo apunta. El núcleo toma una lista así por arranque",
+    "undo: arx proposals revert {pid}; the running kernel keeps the record until the next reboot":
+        "deshacer: arx proposals revert {pid}; el núcleo en marcha sigue apuntando hasta el próximo reinicio",
+    "accepted, but this boot did not take it: {why}. Everything stays as it was, and Arx tries once more the next time the server starts. Undo with:  arx proposals revert {pid}":
+        "aceptada, pero este arranque no la tomó: {why}. Todo sigue como estaba, y Arx lo intenta una vez más la próxima vez que arranque el servidor. Deshacer con:  arx proposals revert {pid}",
+    "done: from now on the kernel records every program that starts. Undo with:  arx proposals revert {pid}":
+        "hecho: desde ahora el núcleo apunta cada programa que arranca. Deshacer con:  arx proposals revert {pid}",
+    "done: Arx's service gives it to the kernel within a few minutes. Undo with:  arx proposals revert {pid}":
+        "hecho: el servicio de Arx se la entrega al núcleo en unos minutos. Deshacer con:  arx proposals revert {pid}",
+    "undone: the next time the server starts, Arx gives the kernel nothing; the running kernel keeps the record until then":
+        "deshecho: la próxima vez que arranque el servidor, Arx no le da nada al núcleo; el que está en marcha sigue apuntando hasta entonces",
+    "   ⚠ What was already running could not be looked at ({e}); the guard does it when it starts":
+        "   ⚠ No se pudo mirar lo que ya corría ({e}); lo hace el guardián al arrancar",
     # decisión 0.1.2: el lockdown del núcleo como propuesta al operador (bootlock)
     "active since this boot":
         "en marcha desde este arranque",
@@ -12401,6 +12580,65 @@ ES = {
         "hay un socket abierto que escribe sus propios paquetes ({kinds}) y ningún proceso lo enseña como suyo",
     "{who} has a socket that writes its own packets ({kinds}), and it could not be checked that {program} is the program of its package":
         "{who} tiene un socket que escribe sus propios paquetes ({kinds}), y no se pudo comprobar que {program} sea el programa de su paquete",
+    "Its filter waits for packets that carry a fixed value of no known protocol ({values}): that is how a program is woken up without "
+    "opening a port":
+        "Su filtro espera paquetes que llevan un valor fijo que no es de ningún protocolo conocido ({values}): así se despierta a un programa "
+        "sin abrir un puerto",
+    "It compares it with a fixed value of no known protocol ({values}): that is how a program is woken up without opening a port":
+        "Lo compara con un valor fijo que no es de ningún protocolo conocido ({values}): así se despierta a un programa sin abrir un puerto",
+    "Its filter is an eBPF program, and what it looks for does not show": "Su filtro es un programa eBPF, y no se ve lo que busca",
+    "What its filter looks for could not be read": "No se pudo leer lo que busca su filtro",
+    "{who} has an eBPF program that sees what arrives before any program does ({types}), loaded by {program}":
+        "{who} tiene un programa eBPF que ve lo que llega antes que ningún programa ({types}), cargado por {program}",
+    "an eBPF program that sees what arrives before any program does ({types}) is kept in {path}, with no process that has it open":
+        "un programa eBPF que ve lo que llega antes que ningún programa ({types}) está guardado en {path}, y ningún proceso lo tiene abierto",
+    "an eBPF program sees what arrives before any program does ({types}), and no process shows it as its own":
+        "un programa eBPF ve lo que llega antes que ningún programa ({types}), y ningún proceso lo enseña como suyo",
+    " (loaded by {who})": " (cargado por {who})",
+    "{who} has listened on UDP port {port} for a day: {n} packets have arrived and it has not answered any, opened by {program}":
+        "{who} lleva un día escuchando en el puerto UDP {port}: le han llegado {n} paquetes y no ha contestado a ninguno, abierto por {program}",
+    "{who} has had a socket open for a day that gets every ping this server receives, and has never sent one, opened by {program}":
+        "{who} lleva un día con un socket abierto que recibe todos los ping de este servidor, y nunca ha mandado ninguno, abierto por {program}",
+    "{who} has had a socket open for a day that gets every ping its container receives ({n}), and has never sent one, opened by {program}":
+        "{who} lleva un día con un socket abierto que recibe todos los ping de su contenedor ({n}), y nunca ha mandado ninguno, abierto por {program}",
+    "port {port} is the usual one for {use}, and that works without answering. If you put it there, arx accept; if you do not know what it is, look "
+    "at the program":
+        "el puerto {port} es el habitual para {use}, y eso funciona sin contestar. Si lo pusiste tú, arx accept; si no sabes qué es, mira el programa",
+    "receiving system logs": "recibir registros del sistema",
+    "receiving traffic statistics": "recibir estadísticas de tráfico",
+    "receiving metrics": "recibir métricas",
+    "receiving application logs": "recibir registros de aplicaciones",
+    "receiving notices from network devices": "recibir avisos de equipos de red",
+    "handing out boot files, which are answered from another port": "repartir ficheros de arranque, que se contestan desde otro puerto",
+    "a VPN, which does not answer whoever has no key": "una VPN, que no contesta a quien no tiene la clave",
+    "a service answers whoever calls it. One that only listens can be waiting for an order, or be a collector of logs or metrics, which works "
+    "like this: if it is yours, arx accept":
+        "un servicio contesta a quien lo llama. Uno que solo escucha puede estar esperando una orden, o ser un recolector de registros o "
+        "métricas, que funciona así: si es tuyo, arx accept",
+    "a collector of logs or metrics works like this: check what opened it and who sends to it":
+        "un recolector de registros o métricas funciona así: mira qué lo abrió y quién le manda",
+    "port {public} of the public address now leads to port {port} of this server":
+        "el puerto {public} de la dirección pública lleva ahora al puerto {port} de este servidor",
+    "a port of the public address now leads to port {port} of this server":
+        "un puerto de la dirección pública lleva ahora al puerto {port} de este servidor",
+    ", where {who} listens": ", donde escucha {who}",
+    "somebody added it in the router or in the provider's console, or a program here asked the router for it (UPnP). If nobody did, remove it "
+    "there and check that program; if it is yours, arx accept":
+        "alguien lo añadió en el router o en la consola del proveedor, o un programa de aquí se lo pidió al router (UPnP). Si no fue nadie, "
+        "quítalo allí y mira ese programa; si es tuyo, arx accept",
+    "remove it from the router or the provider's console if nobody here asked for it":
+        "quítalo del router o de la consola del proveedor si nadie de aquí lo pidió",
+    "behind a NAT · public ports that lead here: {ports} · looked {ago} min ago":
+        "detrás de un NAT · puertos públicos que llevan aquí: {ports} · mirado hace {ago} min",
+    "behind a NAT with no ports towards here · looked {ago} min ago": "detrás de un NAT sin puertos hacia aquí · mirado hace {ago} min",
+    "behind a NAT: the witness has not finished looking from outside yet": "detrás de un NAT: el testigo aún no ha terminado de mirar desde fuera",
+    "behind a NAT: which public ports lead here is not looked at. If the public address is yours, on the witness: arx witness nat-ok {host}":
+        "detrás de un NAT: no se mira qué puertos públicos llevan aquí. Si la dirección pública es tuya, en el testigo: arx witness nat-ok {host}",
+    "the public address of a server behind a NAT is yours: look from outside which of its ports lead to that server":
+        "la dirección pública de un servidor detrás de un NAT es tuya: mirar desde fuera qué puertos suyos llevan a ese servidor",
+    "✓ {host}: this witness looks from outside which public ports lead to it":
+        "✓ {host}: este testigo mira desde fuera qué puertos públicos llevan a él",
+    "✓ {host}: no longer looked at from outside": "✓ {host}: ya no se mira desde fuera",
     "an unknown container": "un contenedor desconocido",
     "{a} and {b} use the same network address on {net}: {mac}": "{a} y {b} usan la misma dirección de red en {net}: {mac}",
     "the interface {name}": "la interfaz {name}",
@@ -12417,6 +12655,18 @@ ES = {
         'la imagen de contenedor {name}',
     'Kubernetes pod {name}':
         'el pod de Kubernetes {name}',
+    'container at {src}':
+        'el contenedor en {src}',
+    'container {runtime} {cid}':
+        'el contenedor {runtime} {cid}',
+    'Kubernetes pod {name} (host network)':
+        'el pod de Kubernetes {name} (red del equipo)',
+    'user service {unit} of {owner}':
+        'el servicio de usuario {unit} de {owner}',
+    'scheduled job of {user}':
+        'la tarea programada de {user}',
+    'login session of {user}':
+        'la sesión de {user}',
     'a program Arx could not identify, through {via},':
         'un programa que Arx no pudo identificar, a través de {via},',
     'off in the configuration ({key})':
@@ -13367,6 +13617,14 @@ ES = {
     "--accept-lockout":
         "Para bloquearla igualmente (si nadie más puede entrar, solo se entrará por la consola de tu proveedor):  "
         "sudo arx authorize {pid} --accept-lockout",
+    "{unit} (process {pid}) still runs the Python from before its package was updated: Arx renews it by itself":
+        "{unit} (proceso {pid}) sigue con el Python de antes de actualizarse su paquete: Arx lo renueva solo",
+    "until then Arx's gate gives that process nothing. Nothing to do: it takes a moment if the guard is watching DNS, and 16 minutes at most":
+        "hasta entonces el gate de Arx no le da nada a ese proceso. No hay que hacer nada: es un momento si el guardián mira el DNS, y 16 minutos como mucho",
+    "Arx's gate has not been able to check process {pid} of {unit} for {n} minutes: the package manager does not say whose its Python is":
+        "el gate de Arx lleva {n} minutos sin poder comprobar el proceso {pid} de {unit}: el gestor de paquetes no dice de quién es su Python",
+    "until it answers, the gate gives that process nothing. It is usually an update that stopped halfway: look at whether dpkg, apt, dnf or rpm is still running, and finish it":
+        "hasta que conteste, el gate no le da nada a ese proceso. Suele ser una actualización que se quedó a medias: mira si dpkg, apt, dnf o rpm sigue en marcha, y acábala",
     "Arx's gate does not take process {pid} as {unit}: {why}":
         "el gate de Arx no toma el proceso {pid} como {unit}: {why}",
     "a process of Arx runs Arx's own program with the system's Python and nothing else, started by a unit whose settings do not change what it runs. If you changed the unit, keep only limits, priorities, order, restarts, isolation or a proxy; if it was not you, look at:  systemctl cat {unit}":
@@ -13941,6 +14199,38 @@ ES = {
         "sin cuenta",
     "a program of this account holds a tunnel towards another network: {detail}":
         "un programa de esta cuenta tiene un túnel hacia otra red: {detail}",
+    "a remote access program is normal when somebody of yours installed it: check who did and which account it runs as":
+        "un programa de acceso remoto es normal cuando lo instaló alguien tuyo: mira quién lo hizo y con qué cuenta corre",
+    "; the connection said it was for {name}, which is not what this server asked for":
+        "; la conexión decía que era para {name}, que no es lo que preguntó este servidor",
+    "its program is in a folder for temporary files, or its file is no longer there":
+        "su programa está en una carpeta de ficheros temporales, o su fichero ya no está",
+    "its file has the name of another program":
+        "su fichero tiene el nombre de otro programa",
+    "it runs as the account of a service":
+        "corre con la cuenta de un servicio",
+    "a service started it that is another program":
+        "lo arrancó un servicio que es otro programa",
+    "it runs inside a container that is made for something else":
+        "corre dentro de un contenedor que está hecho para otra cosa",
+    "the account {name}":
+        "la cuenta {name}",
+    "{who} called {tool}, a service that gives access to this server from outside":
+        "{who} llamó a {tool}, un servicio que da acceso a este servidor desde fuera",
+    "{who} runs {tool} ({program}), which gives access to this server from outside without opening a port":
+        "{who} ejecuta {tool} ({program}), que da acceso a este servidor desde fuera sin abrir un puerto",
+    "{who} runs {program}, which keeps a connection to the outside open and through it enters this same server":
+        "{who} ejecuta {program}, que mantiene abierta una conexión con fuera y por ella entra en este mismo servidor",
+    "Somebody is entering this server through it now":
+        "Alguien está entrando ahora por él en este servidor",
+    "Also, {reason}":
+        "Además, {reason}",
+    "it was installed from its package and is now in the list of what is normal here: if nobody of yours did it, remove it":
+        "se instaló desde su paquete y ya está en la lista de lo normal aquí: si no lo hizo nadie tuyo, quítalo",
+    "whoever controls the other end can enter this server past its firewall: if it is yours, arx accept; if not, stop the program and find out who put it there":
+        "quien controle el otro extremo puede entrar en este servidor sin pasar por su cortafuegos: si es tuyo, arx accept; si no, para el programa y averigua quién lo puso",
+    "a program of this account lets somebody in from outside: {detail}":
+        "un programa de esta cuenta deja entrar a alguien desde fuera: {detail}",
     "a program of this account writes its own network packets: {detail}":
         "un programa de esta cuenta escribe sus propios paquetes de red: {detail}",
     "a program of this account talks with the outside in a way Arx warned about: {detail}":
@@ -16038,4 +16328,61 @@ ES = {
         'antes, escribe el fichero de la política (nivel Metadata, y Request para roles y enlaces de rol) y crea la carpeta del registro; si la API corre como pod (kubeadm), monta los dos en /etc/kubernetes/manifests/kube-apiserver.yaml, o no arrancará; y después añade --audit-policy-file y --audit-log-path=/var/log/kubernetes/audit.log (en k3s, como kube-apiserver-arg en /etc/rancher/k3s/config.yaml)',
     'the cluster chooses the images of its pods: noted, and what each pod does is watched apart':
         'el clúster elige las imágenes de sus pods: apuntada, y lo que hace cada pod se vigila aparte',
+    # 0.1.3 (A06): lo que arranca el servidor
+    'what starts this server, sealed: {n} images':
+        'lo que arranca este servidor, sellado: {n} imágenes',
+    '{n} files inside are of no package and were learned':
+        '{n} ficheros de dentro no son de ningún paquete y quedan aprendidos',
+    'compared whole, because they cannot be read inside: {paths}':
+        'se comparan enteras, porque no se pueden leer por dentro: {paths}',
+    '{tool}, run by uid {uid}':
+        '{tool}, ejecutado por el uid {uid}',
+    '{file} (not the one from package {pkg})':
+        '{file} (no es el del paquete {pkg})',
+    '{file} (from another version of its package)':
+        '{file} (de otra versión de su paquete)',
+    '{file} (a file of {pkg} under another name)':
+        '{file} (un fichero de {pkg} con otro nombre)',
+    '{file} (from package {pkg}, which no repository signs)':
+        '{file} (del paquete {pkg}, que ningún repositorio firma)',
+    '{file} (made on this server, and its recipe could not confirm it)':
+        '{file} (hecho en este servidor, y su receta no ha podido confirmarlo)',
+    '{file} (of no package)':
+        '{file} (de ningún paquete)',
+    'and {n} more':
+        'y {n} más',
+    "{path} changed and cannot be read inside ({why}): no package update and nobody's rebuild explains it":
+        '{path} cambió y no se puede leer por dentro ({why}): no lo explica ninguna actualización de paquetes ni que alguien lo rehiciera',
+    "the links inside {path} changed, and no package update and nobody's rebuild explains it":
+        'cambiaron los enlaces de dentro de {path}, y no lo explica ninguna actualización de paquetes ni que alguien lo rehiciera',
+    '{path}, which starts this server, changed without a package update or anyone rebuilding it: {what}':
+        '{path}, que arranca este servidor, cambió sin una actualización de paquetes y sin que nadie lo rehiciera: {what}',
+    '{path}, which starts this server, has files that are not the ones of their packages: {what}':
+        '{path}, que arranca este servidor, tiene ficheros que no son los de sus paquetes: {what}',
+    '{path}, which starts this server, was rebuilt in a package update and has something new: {what}':
+        '{path}, que arranca este servidor, se rehízo en una actualización de paquetes y trae algo nuevo: {what}',
+    '{path}, which starts this server, was rebuilt ({who}) and has something new: {what}':
+        '{path}, que arranca este servidor, se rehízo ({who}) y trae algo nuevo: {what}',
+    'The same in {paths}: {cmd}':
+        'Lo mismo en {paths}: {cmd}',
+    'To make it clean, before rebooting: {cmd}':
+        'Para rehacerlo limpio, antes de reiniciar: {cmd}',
+    'it runs before anything else, Arx included. If it is yours (a hook, a module you built), accept it':
+        'corre antes que nada, también antes que Arx. Si es tuyo (un gancho, un módulo que compilaste), acéptalo',
+    'it cannot be read':
+        'no se puede leer',
+    'the record of what starts this server is not the one in the chained log (rewritten or deleted): Arx compares every image again with what its packages brought':
+        'el registro de lo que arranca este servidor no es el del registro encadenado (reescrito o borrado): Arx vuelve a comparar cada imagen con lo que trajeron sus paquetes',
+    'what starts this server':
+        'lo que arranca este servidor',
+    'log and alert, with the command that rebuilds it':
+        'registrar y avisar, con la orden que lo rehace',
+    'rebuilding what starts the server is your call, and it has to be before it restarts':
+        'rehacer lo que arranca el servidor es decisión tuya, y tiene que ser antes de que reinicie',
+    'a hook or a module of yours is accepted once (arx accept)':
+        'un gancho o un módulo tuyo se acepta una vez (arx accept)',
+    'the nftables rules that read the name each encrypted connection calls did not load: what is sent is counted by address':
+        'no se han cargado las reglas de nftables que leen a qué nombre llama cada conexión cifrada: lo que se envía se cuenta por dirección',
+    'what Arx cannot open it compares whole':
+        'lo que Arx no puede abrir lo compara entero',
 }

@@ -70,7 +70,7 @@ class Deliberation(_Op):
         self.assertEqual(operator.deliberate(dec, {"verdict": "x", "action": "y"}, None), (dec, None))
 
     def test_only_high_and_critical_and_only_when_on(self):
-        j, eng = self.judge2([final(action="none", verdict="benign")], [final()], sev="med",
+        j, eng = self.judge2([final(action="none", verdict="benign")] * 2, [final()], sev="med",
                              cfg={"ai": {"deliberation": True}})
         self.assertNotIn("second", eng.roles)
         j, eng = self.judge2([final()], [final()], cfg={"ai": {}})

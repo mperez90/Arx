@@ -122,7 +122,8 @@ mkdir -p /run/arx 2>/dev/null && printf '%s\n' "@ARX_PY_VERSION@" > /run/arx/pac
 # O-N1: el permiso solo cuenta para bajar de versión. A una versión mayor no se pregunta: con cuentas, un Arx colgado
 # impediría instalar justo la que lo arregla. Si la sonda (--help) tampoco contesta, cuenta como la consulta.
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
-governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json ||
+  grep -qsE '"governs": *true|"accounts_since": *[0-9]' /var/lib/arx/gate-auth.json; }   # también lo que selló el gate
 @ARX_RECOVERY_CHECK@
 if [ "$1" = "upgrade" ]; then
   rc=0; arx_recovery_check || rc=$?
@@ -338,7 +339,8 @@ set -e
 # (3) aborta: un Arx roto se puede quitar.
 # 05-A10: la consulta del permiso, con un tope de 20 s (si no contesta, no estorba; con cuentas, S-H3, es «negado»)
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
-governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json ||
+  grep -qsE '"governs": *true|"accounts_since": *[0-9]' /var/lib/arx/gate-auth.json; }   # también lo que selló el gate
 @ARX_PKG_STOP@
 late() {   # 124/137: el tope; con cuentas, «negado»
   if governed; then echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; return 0; fi
@@ -410,8 +412,8 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
       rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \
         /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \
         /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/arx.slice \
-        /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \
-        /etc/audit/rules.d/50-arx.rules
+        /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service
+      arx_audit_rules_gone
       rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
       rm -f /etc/systemd/system/arx.service.d/60-arx-limits.conf /etc/systemd/system/arx-gate.service.d/60-arx-limits.conf \
         /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf /etc/systemd/system/arx.slice.d/60-arx-limits.conf \

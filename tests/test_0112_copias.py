@@ -9,9 +9,11 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import contextlib  # noqa: E402
 import errno  # noqa: E402
 import json  # noqa: E402
 import pathlib  # noqa: E402
+import random  # noqa: E402
 import shutil  # noqa: E402
 import sqlite3  # noqa: E402
 import sys  # noqa: E402
@@ -85,7 +87,7 @@ class TheIndexOnDisk(_Base):
         self.addCleanup(idx.close)
         self.assertEqual(idx.get("a/f0")["size"], 1)
         self.assertIsNone(idx.get("a/no-esta"))
-        self.assertEqual(idx.db.execute("SELECT type FROM sqlite_master").fetchall(), [("table",)],
+        self.assertEqual(idx.db.execute("SELECT type FROM sqlite_master").fetchall(), [("table",)] * 3,
                          "cada ruta una vez (WITHOUT ROWID: sin índice aparte)")
         idx.db.execute("PRAGMA query_only = 0")
         with self.assertRaises(sqlite3.OperationalError):    # abierto solo para leer (arx recover no lo cambia)
@@ -301,6 +303,98 @@ class TheRemovalIsBounded(unittest.TestCase):
         self.assertTrue(os.listdir(away), "el enlace se quita, no se sigue")
 
 
+class ListingWhileRemoving(unittest.TestCase):
+    """Un sistema de ficheros que se salta entradas cuando se quita algo de la carpeta que se está listando."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.listed = 0
+
+    def tree(self, name, folders=4, files=30):
+        top = os.path.join(self.d, name)
+        for i in range(folders):
+            os.makedirs(os.path.join(top, f"c{i}", "dentro"))
+            for j in range(files):
+                open(os.path.join(top, f"c{i}", f"f{j}"), "w").close()
+        return top
+
+    @contextlib.contextmanager
+    def skipping(self, rnd):
+        real, me = os.scandir, self
+
+        class Listing:
+            def __init__(self, d):
+                me.listed += 1
+                self.d = d
+                with real(d) as it:
+                    self.names = list(it)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def __iter__(self):
+                full = len(self.names)
+                for e in self.names:
+                    if len(os.listdir(self.d)) < full and rnd.random() < 0.5:
+                        continue           # ya se quitó algo de esta carpeta: esta entrada no sale
+                    yield e
+        with mock.patch.object(fswalk.os, "scandir", Listing):
+            yield
+
+    def test_nothing_is_left_behind(self):
+        for seed in range(200):
+            top = self.tree(f"t{seed}", folders=2, files=12)
+            with self.skipping(random.Random(seed)):
+                gone = fswalk.rmtree(top)
+            self.assertEqual((gone, os.path.exists(top)), (True, False), seed)
+
+    def test_the_real_file_system_many_times(self):
+        for i in range(60):
+            top = self.tree(f"r{i}", folders=3, files=60)
+            self.assertTrue(fswalk.rmtree(top), i)
+            self.assertFalse(os.path.exists(top))
+
+    def test_only_what_cannot_be_removed_stays(self):
+        top = self.tree("t")
+        keep = os.path.join(top, "c1", "f7")
+
+        def unlink(p):
+            if p == keep:
+                raise PermissionError(p)
+            os.unlink(p)
+        with self.skipping(random.Random(1)):
+            self.assertFalse(fswalk.rmtree(top, unlink=unlink))
+        self.assertEqual([os.path.join(r, f) for r, _d, fs in os.walk(top) for f in fs], [keep])
+        self.assertEqual(os.listdir(top), ["c1"])
+        self.assertLess(self.listed, 60)       # lo que no se deja quitar no se intenta sin fin
+
+    def test_a_folder_that_never_empties_ends(self):
+        top = self.tree("t", folders=1, files=1)
+        n = [0]
+
+        def unlink(p):
+            os.unlink(p)
+            n[0] += 1
+            open(os.path.join(os.path.dirname(p), f"otro{n[0]}"), "w").close()
+        with mock.patch.object(fswalk, "RM_PASSES", 20), self.skipping(random.Random(1)):
+            self.assertFalse(fswalk.rmtree(top, unlink=unlink))
+        self.assertLess(self.listed, 60)
+
+    def test_one_listing_when_nothing_was_skipped(self):
+        top = self.tree("t", folders=0)
+        os.makedirs(top)
+        for j in range(30):
+            open(os.path.join(top, f"f{j}"), "w").close()
+        real = os.scandir
+        with mock.patch.object(fswalk.os, "scandir", side_effect=real) as listed:
+            self.assertTrue(fswalk.rmtree(top))
+        self.assertEqual(listed.call_count, 1)
+
+
 class TheBudget(_Base):
     def test_the_index_counts_in_the_budget(self):
         self.files(3)
@@ -342,6 +436,7 @@ class TheBudget(_Base):
             return iter(())
         self.files(1)
         recovery.copy_version(self.b, "arx-20261224T000000", {})
+        os.unlink(recovery._store_note(self.base()))      # sin lo que se apuntó al hacerla
         with mock.patch.object(recovery.fswalk, "spooled", cut):
             self.assertIsNone(recovery._store_bytes(pathlib.Path(self.base())))
             name, why = recovery.copy_version(self.b, "arx-20261224T010000", {})

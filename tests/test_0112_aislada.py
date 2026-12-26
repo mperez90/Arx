@@ -83,6 +83,19 @@ class TheSuiteIsolatesItself(unittest.TestCase):
                 "print(m._say_fds(), sorted(m._FDS.items()))\n")
         self.assertEqual(self.run_bare("-c", code).stdout.strip(), "True [('dos', 3)]")
 
+    def test_the_retired_roots_beyond_the_first_count_as_left_open(self):
+        code = ("import importlib.util, sys, types\n"
+                "s = importlib.util.spec_from_file_location('rt', 'scripts/run_tests.py')\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "sp = sys.modules['arx.modules.selfprotect'] = types.ModuleType('sp')\n"
+                "sp._cgother = {}\n"
+                "for name, n in (('uno', 1), ('dos', 3), ('tres', 20)):\n"
+                "    m._count_fds(name)\n"
+                "    sp._cgroot = {'root': None, 'retired': [object()] * n}\n"
+                "    m._count_fds(None)\n"
+                "print(m._say_fds(), sorted(m._FDS.items()), 'retired' in sp._cgroot)\n")
+        self.assertEqual(self.run_bare("-c", code).stdout.strip(), "False [('dos', 2), ('tres', 19)] False")
+
 
 if __name__ == "__main__":
     unittest.main()

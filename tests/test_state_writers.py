@@ -63,14 +63,16 @@ APPROVED = {
     "modules/selfprotect:Keeper._write_totp": "temporal, fsync y rename con la llave del gate en medio",
     "modules/selfprotect:_unsaved_mark": "la marca es que el fichero exista",
     "modules/yara:_build_root": "la raíz de yara, en un tmpfs que solo existe para esa ejecución",
+    "modules/imaplan:_write": "un fichero del núcleo que solo se abre: una regla por escritura, todas en la misma apertura",
     "modules/landlock:ll_restrict": "un fichero del núcleo que solo se abre",
     "state_migrate:migrate_one": "antes de que el cargador pueda leer: temporal, fsync, rename y fsync del directorio",
     "modules/canaries:_write_local": BAIT, "modules/canaryecho:write_decoy": BAIT, "modules/ransomcanary:place": BAIT,
     "modules/repokeys:upkeep": TEMP, "modules/trust:check_install_scripts": TEMP, "modules/upgrade_permit:Snap.__init__": TEMP,
-    "modules/verifydisk:rpm_check": TEMP, "modules/smbprobe:seccomp_test": TEMP, "modules/doors:_revoked": TEMP,
+    "modules/verifydisk:_copied": TEMP, "modules/smbprobe:seccomp_test": TEMP, "modules/doors:_revoked": TEMP,
     "modules/aptchain:apt_download": TEMP,
     "fswalk:_Spool.__init__": "la cola de un recorrido: sin nombre desde que se abre",
     "modules/upgrade_permit:_detached": DEVICE, "tpmseal:_Tpm.__enter__": DEVICE, "tpmseal:NVCounter._raw": DEVICE,
+    "modules/coldfs:attach": DEVICE,
 }
 WRITE_FLAGS = ("O_WRONLY", "O_RDWR", "O_CREAT", "O_APPEND", "O_TRUNC")
 MODULES_WITH_OPEN = ("os", "io", "gzip", "bz2", "lzma", "codecs", "tarfile", "zipfile")   # la ruta va primero y el modo, segundo

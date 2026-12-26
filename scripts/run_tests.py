@@ -174,10 +174,16 @@ def _open_fds() -> dict[int, str]:
     return out
 
 
-def _close_caches() -> None:
+RETIRED_MAX = 1            # raíces de cgroup2 que un proceso retira: la primera, al conseguir la copia propia
+
+
+def _close_caches() -> int:
     """Lo que Arx deja abierto a propósito mientras vive su proceso: los ficheros donde anota el gate, los trabajadores de
-    fsworker en reposo y la tabla de montajes que vigila fusefence. En las pruebas cada módulo es un Arx distinto: se
-    cierran al acabar el módulo."""
+    fsworker en reposo, la tabla de montajes que vigila fusefence, la base de paquetes de rpmdb, su propio /proc
+    (procsys), su copia del árbol de cgroup2 y su conexión con systemd. En las pruebas cada módulo es un Arx distinto:
+    se cierran al acabar el módulo, y quien los necesite después los abre otra vez. Da cuántas raíces de cgroup2 retiró
+    de más: se cierran igual, pero en un Arx de verdad seguirían abiertas, y cuentan como dejadas."""
+    over = 0
     if (gate := sys.modules.get("arx.modules.gate")) is not None:
         with gate._event_fds_lock:
             while gate._event_fds:
@@ -191,6 +197,31 @@ def _close_caches() -> None:
                 with contextlib.suppress(OSError):
                     os.close(fd)
                 fusefence._watch.update(fd=None, poll=None)
+    if (rpmdb := sys.modules.get("arx.modules.rpmdb")) is not None and isinstance(base := rpmdb._db[0], rpmdb.Db):
+        with base._lock:
+            base._close()                 # la vuelve a abrir quien la consulte
+    if (procsys := sys.modules.get("arx.modules.procsys")) is not None:
+        with procsys._mine_lock:
+            own, procsys._mine[0] = procsys._mine[0], None
+        if isinstance(own, procsys.ProcSys) and own.pid == os.getpid():
+            own.close()
+    roots = []
+    if (cgroupfs := sys.modules.get("arx.cgroupfs")) is not None:
+        roots.append(cgroupfs._own_rw["root"])
+        cgroupfs._own_rw["root"] = None
+    if (selfprotect := sys.modules.get("arx.modules.selfprotect")) is not None:
+        retired = selfprotect._cgroot.pop("retired", [])
+        over = max(0, len(retired) - RETIRED_MAX)
+        roots += [selfprotect._cgroot.get("root"), *retired]
+        selfprotect._cgroot["root"] = None
+        while selfprotect._cgother:
+            roots.append(selfprotect._cgother.popitem()[1][0])
+    for r in roots:
+        if cgroupfs is not None and isinstance(r, cgroupfs.Root):   # una de mentira de la prueba no es de Arx
+            r.close()
+    if (sdbus := sys.modules.get("arx.sdbus")) is not None and sdbus._live["pid"] == os.getpid():
+        sdbus.forget_connection()
+    return over
 
 
 def _count_fds(module: str | None) -> None:
@@ -199,14 +230,15 @@ def _count_fds(module: str | None) -> None:
     if module == _FDS_NOW["module"]:
         return
     if _FDS_NOW["module"] is not None:
-        _close_caches()
+        over = _close_caches()
         gc.collect()                      # lo que solo sujeta un ciclo no se ha quedado
         gc.freeze()                       # lo que queda vivo no se vuelve a recorrer: sin esto, cada cambio de módulo
         now = _open_fds()                 # recorre todo lo cargado hasta ahí (segundos por módulo al final de la suite)
-        if (left := len(now) - len(_FDS_NOW["had"])) > 0:
+        if (left := max(0, len(now) - len(_FDS_NOW["had"])) + over) > 0:
             _FDS[_FDS_NOW["module"]] = left
             new = collections.Counter(re.sub(r"\d+", "N", v) for k, v in now.items() if v and k not in _FDS_NOW["had"])
-            _FDS_WHAT[_FDS_NOW["module"]] = [v if n == 1 else f"{v} ×{n}" for v, n in new.most_common(8)]
+            _FDS_WHAT[_FDS_NOW["module"]] = [v if n == 1 else f"{v} ×{n}" for v, n in new.most_common(8)] + (
+                [f"raíces de cgroup2 retiradas ×{over}"] if over else [])
         _FDS_NOW["had"] = now
     elif _FDS_NOW["had"] is None:
         _FDS_NOW["had"] = _open_fds()

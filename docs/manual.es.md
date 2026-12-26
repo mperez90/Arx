@@ -1081,9 +1081,25 @@ alguien que ya estaba dentro antes de instalar Arx) no se sella como normal por 
 `arx learn --status` lista esos accesos anteriores. Si son tuyos (un Ansible semanal, una copia que
 entra por SSH), incluye los últimos 30 días con `sudo arx learn --include-history`.
 
+**Lo que ya corría como root (0.1.3).** Al instalar Arx, y una vez al actualizar desde una versión anterior, se mira
+cada programa que corre como root y qué lo lanzó. Lo que es la copia exacta de su paquete, o de un snap firmado, no te pide
+nada. El resto va en una sola lista corta, con qué es, desde cuándo corre y qué servicio lo lanza: un programa que ningún
+paquete trajo (el agente de tu proveedor, un panel, un binario tuyo), uno que no es el fichero que instaló su paquete, uno
+cuyo fichero se borró, uno que solo está en memoria. Si los conoces, acéptalos de una vez con el número que da el aviso
+(`sudo arx accept <id>`); `sudo arx learn --status` enseña la lista entera. Mientras nadie los acepte no se sellan como
+normales, y `arx learn --seal` lo dice. Es una pasada, no una comprobación en cada barrido. Lo que solo está en memoria no
+se puede aceptar: su nombre lo elige quien lo crea. Si el propio núcleo lleva un registro de lo que arranca
+(`boot:ima-measure`, sección 11.5), lo que arrancó mientras lo llevaba también se contrasta con él.
+
 **Integridad de arranque.** La primera instantánea toma la huella de los ficheros críticos
 (`authorized_keys`, `sudoers`, `passwd`, cron, unidades de systemd, `ld.so.preload`, los binarios
 SUID). Si cambian mientras Arx aprende, te lo dice, para no aprender a un intruso como normal.
+
+**Lo que arranca el servidor** (desde 0.1.3). Arx abre cada initrd, cada núcleo y cada imagen de GRUB, también los de la
+partición EFI, y compara cada fichero de dentro con el del paquete del que salió. Lo que generan initramfs-tools, dracut
+y GRUB se reconoce por su forma o se rehace y se compara. Lo que añaden tus ganchos (dropbear, cryptsetup, LVM,
+multipath, un guion tuyo) se aprende al sellar. Vuelve a mirar tras cada cambio de núcleo o de initrd, en segundo plano
+y con un tope de memoria, y su resultado viaja a tu testigo (11.9) con el latido.
 
 **Sellar** (`--seal`, o `--auto` cuando la línea base está madura) termina el aprendizaje. Además:
 
@@ -2199,6 +2215,7 @@ resumen:
 | «Arx negó … ejecuciones de programas que dan root o parte de sus poderes: la cuenta pidió más…» (medio) (desde 0.1.2) | Negó esas ejecuciones; los procesos de la cuenta siguen corriendo | Mira qué ejecuta esa cuenta: nada normal lanza `sudo` o `su` tan deprisa |
 | «… ya no es lo que instaló su paquete» (crítico) (desde 0.1.2) | Avisó (comprueba cada hora ~50 programas y bibliotecas críticos contra su paquete) | Reinstala ese paquete desde tu distribución y trata el servidor como comprometido |
 | «el núcleo impidió a … cargar un núcleo para kexec desde … sin una ventana abierta» (crítico), o «… cargar un núcleo de volcado (kdump) …» (alto) (desde 0.1.2) | El núcleo lo negó. Con kdump, el aviso dice si sigue habiendo uno de volcado cargado | Si no fuiste tú: alguien con root intentó cambiar el núcleo, trata el servidor como comprometido. Si fuiste tú, o una actualización que reinició kdump: `sudo arx protect modules unlock --minutes 10` desde esa misma sesión y repítelo; si el aviso dice que cambió la configuración o el initramfs de kdump y es tuyo, añade `--kdump` |
+| «…, que arranca este servidor, cambió sin una actualización de paquetes y sin que nadie lo rehiciera: …» (crítico si hay código que no es de nadie o un fichero distinto del que trajo su paquete, alto si es otro código, medio si son datos; un nivel menos si Arx no estaba en marcha en ese momento), «… tiene ficheros que no son los de sus paquetes: …» (alto) o «… se rehízo … y trae algo nuevo: …» (alto si un fichero no es el que trajo su paquete, medio en lo demás) (desde 0.1.3) | Solo avisa, y antes de que reinicies. Arx abrió esa imagen (el initrd, el núcleo, GRUB o un fichero de la partición EFI) y comparó lo que lleva dentro con tus paquetes; el aviso dice los ficheros y la orden que la rehace desde tus paquetes | Si es tuyo (un gancho que escribiste, un módulo que compilaste, una herramienta que se añade al initrd): `arx accept <id>`. Si no: no reinicies; ejecuta la orden que da el aviso, mira quién cambió el fichero con `arx explain <id>` y trata el servidor como comprometido. Una actualización del núcleo, o `update-initramfs`, `dracut` o `update-grub` con tus propios ganchos, no da ningún aviso |
 | «… descargó el núcleo de volcado (kdump) desde …» o «se descargó el núcleo de volcado (kdump)» (alto; info con una ventana abierta) (desde 0.1.2) | Avisó, con quién lo descargó | Si no fuiste tú: alguien con root quitó lo que guarda el volcado de un fallo. Si fuiste tú, vuelve a cargarlo con la ventana abierta |
 | «la ventana se cerró con un núcleo para kexec aún cargado» (medio si Arx lo descargó o pediste dejarlo; alto si no pudo) (desde 0.1.2) | Lo descargó, salvo que pidieras dejarlo | Para reiniciar con él, `sudo systemctl kexec` antes de que se cierre la ventana, o ábrela con `--keep-kexec` |
 | «… hizo que el núcleo cargara X, que nunca se había cargado en este servidor» (alto si el núcleo en marcha tiene un fallo conocido en ese módulo; medio si es un protocolo poco usado; bajo lo que usan los contenedores y los túneles) (desde 0.1.2) | Avisó, con quién lo pidió, el programa y por qué vía (y a través de qué servicio, si lo pidió uno por una cuenta) | Alto: actualiza el núcleo y reinicia, y mientras tanto `sudo arx proposals`. Si es tuyo: `sudo arx accept <id>` |
@@ -2217,6 +2234,7 @@ resumen:
 | «… mandó N GB a … en las últimas 24 h; su día más alto era de …» (medio) (desde 0.1.2) | Solo avisa, cuando el envío deja de crecer (6 h como mucho), con su tamaño entero. Se compara por quién manda y adónde, en las últimas 24 horas, con su día más alto mientras Arx aprendía o con el tamaño que aceptaste; en la sesión de quien administra se dice a partir de 10 GB | La primera vez de una copia de seguridad nueva: `sudo arx accept <id>` da por normal un día de ese tamaño. Si no, mira qué está mandando esa cuenta o servicio |
 | Lo mismo, de un contenedor con su propia red o de un túnel (desde 0.1.3) | Solo avisa. Cada contenedor cuenta por su imagen o su pod, según el cable por el que entra al host. Su primera semana se aprende | Como el anterior |
 | «un túnel nuevo: … → …» o «el túnel … habla con una máquina nueva: …» (medio) (desde 0.1.3) | Solo avisa: WireGuard, IPsec, GRE, IPIP, VXLAN o un `tun`, en el host o en un contenedor. Dice con quién habla y qué programa lo lleva o qué servicio lo creó | Una VPN o un enlace tuyos: `sudo arx accept <id>`. Si no, mira quién lo creó y adónde va |
+| «… ejecuta … (…), que da acceso a este servidor desde fuera sin abrir un puerto» (desde 0.1.3) | Solo avisa: Cloudflare Tunnel, el túnel de VS Code, tmate, ngrok, AnyDesk, RustDesk, TeamViewer, Tailscale, frp, chisel y otros, reconocidos por lo que es el programa, por a quién llama y por lo que hace, se llame como se llame su fichero. Instalado desde su paquete por quien administra: informativo, una vez, y desde entonces es lo normal. Medio si el programa no es de ningún paquete; alto desde la cuenta de un servicio, desde una carpeta temporal, con otro nombre o dentro de un contenedor hecho para otra cosa | Uno tuyo: `sudo arx accept <id>`. Si no, para el programa, y mira quién lo puso y qué hizo |
 | «… tiene un socket que escribe sus propios paquetes (…), abierto por …» (medio) (desde 0.1.3) | Solo avisa, de un servicio, un contenedor o un trabajo programado que no lo tenía, y de un programa que una sesión dejó corriendo. Los servicios que llevan la red del servidor se reconocen por su paquete | Un monitor de red tuyo: `sudo arx accept <id>`. Si no, mira qué lo abrió |
 | «hay un socket abierto que escribe sus propios paquetes (…) y ningún proceso lo enseña como suyo» (medio) (desde 0.1.3) | Solo avisa. Lo buscó varias veces antes de decirlo | Mira qué se instaló o arrancó hace poco y los procesos de root que no reconozcas |
 | «… y … usan la misma dirección de red en …» o «… usa N direcciones de red» (medio) (desde 0.1.3) | Solo avisa, de contenedores en la misma red. Lo que manda una dirección repetida cuenta para la red entera | Una copia hecha a mano, o un contenedor con otros dentro: dale su dirección, o `sudo arx accept <id>`. Si no, mira cuál arrancó el último |
@@ -2621,6 +2639,11 @@ agrupados, lo adoptado mientras maduraba la línea base o con una actualización
 Arx (auditd, vigilancia de procesos, ficheros sensibles, veredictos válidos del modelo) y su propio
 consumo; lo retenido en las horas de silencio; y el informe de 7 días. Para desactivarlo, pon
 `"daily_report": false` dentro de `"notify"` en `/etc/arx/config.json` ([cómo editarlo](#711-arx-config-toda-la-configuración-desde-la-consola)).
+
+Un escaneo o una fuerza bruta desde internet que Arx ya bloqueó solo no te pide nada: los tres primeros
+de cada día avisan uno a uno y los demás se cuentan en el resumen del día. Lo crítico, lo que viene de tu
+propia red o de una dirección que también usa tu gente y lo que no se pudo bloquear avisa siempre. Con
+`"min_sev": "med"`, o con el resumen del día desactivado, avisa cada uno.
 
 **Horas de silencio.** Para que no te despierte, pon dentro de `"notify"`, en el mismo fichero:
 
@@ -3488,6 +3511,25 @@ El cambio que hace en la línea de arranque no es un aviso de integridad, una so
 al aplicarla o deshacerla, y el `/proc/cmdline` nuevo en el arranque siguiente. Cualquier otro cambio en esas mismas
 líneas, o el mismo más adelante, sí.
 
+**Un registro de lo que arranca (0.1.3).** El núcleo puede guardar la huella de cada programa que arranca, en una lista que
+solo crece (IMA). Cuando puede y no lo hace, Arx ofrece `boot:ima-measure`:
+
+- **Qué cambia:** el propio servicio de Arx le da al núcleo la lista de lo que hay que apuntar, al aceptarla y cada vez que
+  arranca el servidor. No hace falta reiniciar ni se toca nada de la configuración de arranque: ningún fichero en
+  `/etc/ima`, ningún cambio en la línea de arranque, y nada que quede al desinstalar Arx. No bloquea nada: solo apunta
+  programas, bibliotecas, módulos y firmware, no los ficheros que lee root.
+- **Qué aporta:** Arx puede decir si lo que corre como root es lo que se lanzó, en todo lo que arranca después del servicio
+  de Arx, que lo hace al principio del arranque.
+- **Qué cuesta:** la primera vez que arranca un programa se lee una vez más: 0,16 ms uno de 66 KiB y 19 ms uno de 8 MiB,
+  medido en Ubuntu 24.04 en una máquina virtual de dos núcleos. Desde la segunda vez no se midió diferencia. El registro
+  tenía unas 530 entradas y 67 KiB tras arrancar, y solo crece con programas, bibliotecas y módulos no vistos antes.
+- **Si el núcleo no la toma** (la quiere firmada, o ya tomó una en este arranque), todo sigue como estaba. `arx doctor` y
+  `arx proposals` dicen por qué, y Arx lo intenta una vez más en el siguiente arranque, no antes.
+- **Cómo se deshace:** `sudo arx proposals revert boot:ima-measure`. El núcleo en marcha sigue apuntando hasta el próximo
+  reinicio.
+
+No se ofrece si el servidor ya lleva ese registro o tiene una política de IMA propia.
+
 **Módulos que se cargan a demanda (0.1.2).** Abrir un socket de una familia poco usada o pedir un algoritmo hace que el
 núcleo cargue el módulo que lo atiende, lo pida quien lo pida. Cuando el núcleo EN MARCHA tiene un fallo conocido que se
 alcanza por uno de esos módulos, aún sin arreglar en él, y este servidor no usa el módulo, Arx propone
@@ -3741,6 +3783,12 @@ testigo avisa (alto): una puerta trasera escondida por dentro, o un puerto reenv
 witness port-ok <servidor> <puerto>` en el testigo. `arx witness agents` enseña el último recuento. El servidor no
 toma las llamadas de su testigo por un escaneo. Solo se escanea la dirección desde la que llega el latido, y solo si
 el servidor la tiene en una interfaz. Los puertos UDP los comprueba la vista cruzada de dentro (sección 10.5).
+
+Detrás de un NAT (el router de una casa o una oficina, la dirección pública de una nube) los puertos abiertos son del
+router, así que el testigo no lo escanea salvo que digas que la dirección pública es tuya: `arx witness nat-ok
+<servidor>` en el testigo (`--remove` para dejarlo). Entonces el servidor apunta a cuál de sus puertos llega cada
+llamada de su testigo, y sabe qué puerto público lleva a cuál de dentro. `arx witness status` los enseña, y Arx avisa
+(medio) cuando aparece uno nuevo.
 
 **Aislar desde el proveedor.** El cortafuegos de la nube no está en la máquina del servidor: nada en el servidor puede
 deshacerlo. Con el token del proveedor guardado en el testigo (nunca en el servidor vigilado), cuando un servidor
@@ -4366,8 +4414,8 @@ la fuente de verdad y no toca nada:
 
 ### 11.18 `arx verify-disk`: el disco comprobado desde fuera del servidor
 
-Para comprobar un servidor cuyo núcleo puede mentir, mira desde fuera: `arx verify-disk` lee en frío el disco de un servidor, sin montarlo y
-sin fiarse de nada suyo salvo sus bytes, desde un sistema de rescate o desde otra máquina con una imagen del disco:
+Para comprobar un servidor cuyo núcleo puede mentir, mira desde fuera: `arx verify-disk` lee en frío el disco de un servidor, sin
+fiarse de nada suyo salvo sus bytes, desde un sistema de rescate o desde otra máquina con una imagen del disco:
 
 ```bash
 sudo arx verify-disk --make-manifest /root/arx-manifest.json   # en el servidor sano; después cópialo fuera de él
@@ -4376,17 +4424,29 @@ sudo arx verify-disk /dev/sda --manifest arx-manifest.json     # y compararlo co
 sudo arx verify-disk disco-servidor.img --json                 # una imagen, para máquinas
 ```
 
-Encuentra el sistema de ficheros ext2/3/4 del sistema (GPT, MBR o una partición suelta; con LVM, actívalo antes con
-`vgchange -ay` y pásale `/dev/mapper/…`) y comprueba:
+Encuentra la raíz del sistema (GPT, MBR, una partición suelta o el volumen que haya encima) y le junta lo que monta el
+`/etc/fstab` del propio servidor: `/boot`, la partición EFI, `/home`, los subvolúmenes de btrfs. Nunca escribe en el disco:
+
+- **ext2/3/4:** se lee de los bloques del disco, sin montarlo.
+- **XFS, btrfs y la partición EFI:** los lee el núcleo del sistema donde lo ejecutas, montados de solo lectura sobre un
+  dispositivo de solo lectura, sin repasar el diario, en una carpeta nueva y privada que siempre se desmonta al acabar.
+  El informe dice cuáles: ejecútalo desde un rescate del que te fíes. Lo que está montado o en uso no se toca.
+- **LVM, RAID y discos cifrados:** actívalos antes (`vgchange -ay`, `mdadm --assemble --scan`,
+  `cryptsetup open --readonly`) y pásale el disco o `/dev/mapper/…`.
+
+Y comprueba:
 
 - **Paquetes:** cada fichero de cada paquete contra su base (los `md5sums` de dpkg o los digests de `rpmdb.sqlite`),
   salvo los de configuración, que cambia su dueño, y los que otro paquete desvió.
 - **Persistencia:** `/etc/ld.so.preload`, cron (del sistema y de cada cuenta), unidades de systemd, `authorized_keys`,
   `rc.local`, perfiles, reglas de udev, módulos del núcleo, módulos PAM y ficheros SUID/SGID que no instaló ningún
   paquete.
+- **Lo que lo arranca:** cada initrd, cada núcleo y cada imagen de GRUB, también en la partición EFI, abiertos y
+  comparados por dentro con los paquetes. Lo que puso el propio servidor (un gancho tuyo) sale aparte, para que veas que
+  es tuyo.
 - **Tu manifiesto:** la referencia es el manifiesto que guardaste fuera del servidor, no la base de paquetes. Lleva el
-  sha256 de los binarios del sistema, PAM, la configuración de SSH y sudo, las cuentas, las unidades y cron, hecho en el
-  servidor sano y, si su raíz es ext4, leído del disco por debajo del sistema de ficheros.
+  sha256 de los binarios del sistema, PAM, la configuración de SSH y sudo, las cuentas, las unidades, cron y las imágenes
+  que arrancan el servidor, hecho en el servidor sano y, si su raíz es ext4, leído del disco por debajo del sistema de ficheros.
 
 Código de salida: 0 nada fuera de sitio, 1 algo que mirar, 2 no se pudo leer el disco. Medido en Ubuntu 24.04, Debian 13
 y Rocky 9 limpios: de 30.000 a 65.000 ficheros de paquete comprobados en 8-17 s, nada fuera de sitio; un fichero de

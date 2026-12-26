@@ -117,6 +117,7 @@ test_0112_nucleo_carga_root.EveryProgram.test_smb_probe  # corre en el trabajo r
 test_0112_nucleo_carga_root.EveryProgram.test_sysctl_guard  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_tree_brake  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_web_open  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_nucleo_carga_root.TheHandover.test_the_guardian_works_while_there_is_no_gate  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.ThePinnedSet.test_it_keeps_the_name_it_was_given  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.ThePinnedSet.test_the_copy_of_its_mount_in_another_namespace  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_uso_root.AProgramInMemoryAndOnItsDisk.test_the_gate_lets_run_what_was_checked  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
@@ -146,6 +147,26 @@ test_0112_robustez_nflog_root.RealKernel.test_g1_resubscribing_leaves_the_group_
 test_0112_robustez_nflog_root.RealKernel.test_gn1_subscribing_during_a_dns_flood_never_fails  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_gn1_the_receive_buffer_is_big_before_the_group_is_bound  # corre en el trabajo root
 test_0112_zonewalk.InTheKernel.test_the_root_of_a_process_in_another_mount_namespace  # corre en el trabajo root
+test_013_coldfs_root.Btrfs.test_a_pending_journal_is_not_replayed  # corre en el trabajo root
+test_013_coldfs_root.Btrfs.test_one_over_two_disks  # corre en el trabajo root
+test_013_coldfs_root.Btrfs.test_the_root_and_the_home_are_subvolumes  # corre en el trabajo root
+test_013_coldfs_root.Lvm.test_the_root_is_an_active_volume  # corre en el trabajo root
+test_013_coldfs_root.Raid.test_the_root_is_an_active_array  # corre en el trabajo root
+test_013_coldfs_root.Xfs.test_a_device_with_partitions  # corre en el trabajo root
+test_013_coldfs_root.Xfs.test_a_pending_journal_is_not_replayed  # corre en el trabajo root
+test_013_coldfs_root.Xfs.test_an_image_with_its_boot_and_its_esp  # corre en el trabajo root
+test_013_coldfs_root.Xfs.test_one_in_use_is_left_alone  # corre en el trabajo root
+test_013_coldfs_root.Xfs.test_the_folder_is_private_and_nothing_runs_from_it  # corre en el trabajo root
+test_013_destinos_root.TheRulesThatCopy.test_with_the_cgroup  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_destinos_root.TheRulesThatCopy.test_with_the_inner_header  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_destinos_root.TheRulesThatCopy.test_with_the_inner_header_and_the_cgroup  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_destinos_root.TheRulesThatCopy.test_without_any  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_destinos_root.WhoKeepsIt.test_by_its_shape  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_escucha_root.TheFilterOfASocket.test_asked_to_the_socket_of_another_process  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_escucha_root.TheFilterOfASocket.test_from_the_dump  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_escucha_root.TheRulesThatCount.test_the_calls_of_a_witness  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_escucha_root.TheRulesThatCount.test_with_the_cgroup  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_013_escucha_root.TheRulesThatCount.test_without_it  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_013_memint.OnLinux.test_this_interpreter_is_as_its_files_say  # corre en el trabajo root
 test_040_vault_selinux.RealSelinux.test_replace_file_sets_the_label_it_was_given  # SELinux en enforcing: corre en kernels.yml (Fedora y Rocky)
 test_040_vault_selinux.RealSelinux.test_the_policy_default_for_etc_shadow  # SELinux en enforcing: corre en kernels.yml (Fedora y Rocky)

@@ -24,6 +24,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import select
 import signal
 import struct
@@ -71,17 +72,17 @@ def _real(path: str, follow: bool) -> str | None:
         os.close(fd)
 
 
-def _glob(pattern: str, limit: int) -> list[str]:
+def _glob(pattern: str, limit: int) -> tuple[list[str], bool]:
     """Lo que casa con un patrón de sudoers (`*`, `?`, `[…]` en cualquier tramo), tramo a tramo, cada carpeta leída por
     su descriptor de safe_open (nunca dentro de un FUSE que no es de fiar). Como glob: sin ocultos salvo que el patrón
-    empiece por punto."""
+    empiece por punto. (las rutas, si quedó algo por mirar o por contar por ser demasiado)."""
     import fnmatch
     import re as _re
     from arx.modules import fusefence
     wild = _re.compile(r"[*?\[]")
     if not pattern.startswith("/"):
-        return []
-    found = ["/"]
+        return [], False
+    found, cut = ["/"], False
     parts = [x for x in pattern.split("/") if x]
     for i, part in enumerate(parts):
         nxt = []
@@ -101,9 +102,11 @@ def _glob(pattern: str, limit: int) -> list[str]:
             nxt += [os.path.join(base, n) for n in names
                     if fnmatch.fnmatchcase(n, part) and (part.startswith(".") or not n.startswith("."))]
             if len(nxt) > limit * 4:
+                cut = True
                 break
         found = nxt[:limit * 4]
-    return [p for p in found if fusefence.safe_stat(p, follow=False) is not None or fusefence.last_why() == "link"][:limit]
+    out = [p for p in found if fusefence.safe_stat(p, follow=False) is not None or fusefence.last_why() == "link"]
+    return out[:limit], cut or len(out) > limit
 
 
 _IMPORTS = (".py", ".pyc", ".so")
@@ -461,7 +464,8 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
                 cur = os.path.dirname(cur) or "/"
         return {"chain": out}, b""
     if op == "glob":
-        return {"hits": _glob(path, int(req.get("limit") or 256))}, b""
+        hits, cut = _glob(path, int(req.get("limit") or 256))
+        return {"hits": hits, "cut": cut}, b""
     if op == "modules" and req.get("lang") == "node":
         return {"modules": _node_modules(path, [str(h) for h in req.get("homes") or []], int(req.get("limit") or 256),
                                          float(req.get("seconds") or 0.0))}, b""
@@ -857,10 +861,60 @@ def read(path: str, limit: int, follow: bool = True) -> tuple[dict, bytes] | Non
     return got if got and got[0] else None
 
 
-def glob(pattern: str, limit: int = 256) -> list[str] | None:
-    """Las rutas que casan con el patrón (hasta `limit`), o None si no se pudo mirar a tiempo."""
+class Hits(list):
+    """Las rutas de un patrón; `cut` dice si quedaron más."""
+    cut = False
+
+
+def was_cut(hits) -> bool:
+    """¿Quedó algo por mirar? También si no se pudo mirar (None)."""
+    return hits is None or bool(getattr(hits, "cut", False))
+
+
+def glob(pattern: str, limit: int = 256) -> Hits | None:
+    """Las rutas que casan con el patrón (hasta `limit`; con `.cut` si había más), o None si no se pudo mirar a tiempo."""
     got = call({"op": "glob", "path": pattern, "limit": limit})
-    return (got[0] or {}).get("hits") if got and got[0] else None
+    if not got or not got[0] or got[0].get("hits") is None:
+        return None
+    out = Hits(got[0]["hits"])
+    out.cut = bool(got[0].get("cut"))
+    return out
+
+
+def glob_all(pattern: str, most: int = 8192, limit: int = 1024, until: float | None = None) -> Hits | None:
+    """Como glob, sin quedarse en el primer corte: lo que no cabe en una búsqueda se busca carpeta a carpeta, hasta
+    `most` rutas o hasta `until` (reloj monótono). `.cut` si aun así quedó algo."""
+    if until is not None and time.monotonic() >= until:
+        return None
+    hits = glob(pattern, limit)
+    if hits is None or not was_cut(hits):
+        return hits
+    parts = pattern.split("/")
+    wild = [i for i, x in enumerate(parts) if re.search(r"[*?\[]", _LITERAL.sub("", x))]
+    if len(wild) < 2:                      # como mucho una ruta por cada nombre de una carpeta: toda de una vez
+        return hits if most <= limit else glob(pattern, most) or hits
+    at = wild[0]
+    bases = glob_all("/".join(parts[:at + 1]), most, limit, until)
+    if bases is None:
+        return hits
+    out, failed = Hits(), 0
+    out.cut = bases.cut
+    for base in bases:
+        got = glob_all("/".join([_glob_escape(base), *parts[at + 1:]]), most - len(out), limit, until)
+        out.cut = out.cut or was_cut(got)
+        out += got or ()
+        failed += got is None
+        if len(out) >= most or failed > MAX_STUCK:     # el que busca no contesta: no se le espera por cada carpeta
+            out.cut = True
+            break
+    return out
+
+
+_LITERAL = re.compile(r"\[[*?\[]\]")       # un comodín escrito para que valga por sí mismo
+
+
+def _glob_escape(path: str) -> str:
+    return re.sub(r"([*?\[])", r"[\1]", path)
 
 
 def modules(script: str, limit: int = 256, seconds: float = WALK_S, since: float = 0.0) -> list | bool | None:

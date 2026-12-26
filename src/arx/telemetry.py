@@ -175,7 +175,8 @@ def _noise(days: int) -> dict:
 
     m = metrics.compute(days)
     keep = ("days_covered", "findings_new", "alerts_high", "false_positives", "unreviewed_high",
-            "automatic_actions", "accounts_locked_by_model", "high_by_kind", "within_target")
+            "automatic_actions", "accounts_locked_by_model", "high_by_kind",
+            "reverted_untyped", "within_target")
     return {k: m.get(k) for k in keep}
 
 

@@ -15,6 +15,8 @@ import os
 import platform
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -288,7 +290,7 @@ def check_file_watch(c: dict) -> dict:
 def check_vitals(c: dict) -> dict:
     """Sensores muertos o relanzados, detectores que fallan, barridos fallidos y disco: lo que antes solo se veía en el
     journal, si alguien lo miraba."""
-    from arx.modules import gate, guard, vitals
+    from arx.modules import gate, guard, netcover, vitals
     w = guard.watch_status()
     v = w.get("vitals") if isinstance(w, dict) else None
     if not v:
@@ -299,6 +301,8 @@ def check_vitals(c: dict) -> dict:
         gate_silenced = gate.status().get("silenced")
     except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
         gate_silenced = None
+    if rules := netcover.rules_problem(w):
+        warn = [*warn, rules]
     net = _net_watch_problems(w)
     note = vitals.silenced_note(v, gate_silenced)
     if note and (bad or warn or net):
@@ -527,7 +531,7 @@ def check_baseline(c: dict) -> dict:
         status, fix = WARN, tr("sudo arx learn --seal  (it backs the files up again)")
 
     pending = meta.get("integrity_pending") or []
-    waiting = [f for f in response.load_findings().values() if f.get("set")]
+    waiting = response.acceptable_findings()
     if pending:
         parts.append(tr("{n} group(s) waiting for your decision after the migration: {names}", n=len(pending),
                         names=", ".join(pending[:4])))
@@ -763,7 +767,7 @@ def check_accounts(c: dict) -> dict:
 
 def check_witness(c: dict) -> dict:
     """¿Alguien de fuera notaría que Arx se para? Y ¿el registro de incidentes sigue intacto?"""
-    from arx.modules import logchain, response, witness
+    from arx.modules import logchain, natmap, response, witness
     st = witness.status()
     parts, fixes, status = [], [], OK
     head = logchain.head()
@@ -794,6 +798,8 @@ def check_witness(c: dict) -> dict:
             fixes.append(tr("sudo arx witness test  ·  is the guard running? is the witness reachable?"))
         else:
             parts.append(tr("witness {w}: beat accepted {age} ago", w=name, age=_human_age(now - ok_at)))
+            if isinstance(t.get("nat"), dict) and not t["nat"].get("on"):     # 0.1.3: podría mirar desde fuera, y nadie se lo ha pedido
+                parts.append(natmap.told(t))
     dm = st["deadman"]
     if dm.get("url"):
         if dm.get("ok") is False:
@@ -835,6 +841,20 @@ def check_telemetry(c: dict) -> dict:
     return _check("telemetry", status, " · ".join(parts), fix)
 
 
+def _net_why(e: Exception) -> str:
+    """Por qué no se llegó, en palabras: el nombre de la clase del error no le dice nada a quien lo lee."""
+    cause = getattr(e, "reason", e)
+    if isinstance(cause, socket.gaierror):
+        return tr("the name does not resolve")
+    if isinstance(cause, TimeoutError):
+        return tr("no answer in time")
+    if isinstance(cause, ConnectionRefusedError):
+        return tr("connection refused")
+    if isinstance(cause, ssl.SSLError):
+        return tr("no secure connection was possible")
+    return tr("the connection failed")
+
+
 def _healthz(endpoint: str) -> dict:
     parts = urllib.parse.urlsplit(endpoint)
     url = f"{parts.scheme}://{parts.netloc}/healthz"
@@ -843,7 +863,7 @@ def _healthz(endpoint: str) -> dict:
                                     timeout=5) as r:  # noqa: S310 (https fijo)
             code = r.status
     except (urllib.error.URLError, OSError, ValueError) as e:
-        return {"status": WARN, "detail": tr("collector unreachable ({why})", why=type(e).__name__),
+        return {"status": WARN, "detail": tr("collector unreachable ({why})", why=_net_why(e)),
                 "fix": tr("check this host's outbound network; Arx works without the collector")}
     if code != 200:
         return {"status": WARN, "detail": tr("collector answered {code}", code=code),
@@ -1077,7 +1097,7 @@ def check_mac(c: dict) -> dict:
 
 def check_hardening(c: dict) -> dict:
     """W6: la puntuación de endurecimiento, con lo que más la sube."""
-    from arx.modules import hardening
+    from arx.modules import hardening, imaplan
     sc = hardening.score()
     if sc["score"] is None:
         return _check("hardening", OK, tr("nothing to measure on this host"))
@@ -1090,6 +1110,8 @@ def check_hardening(c: dict) -> dict:
         fix = top["fix"] or ""
         if status == WARN:
             fix = (fix + "  ·  " if fix else "") + tr("the full list:  arx proposals")
+    if why := imaplan.refused():
+        detail += tr(" · the record of what starts is not kept: {why}", why=why)
     return _check("hardening", status, detail, fix)
 
 

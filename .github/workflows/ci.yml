@@ -269,6 +269,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -q nftables libcap2-bin util-linux openssh-client qemu-system-x86 qemu-utils \
             cloud-image-utils systemd-container >/dev/null
+          sudo apt-get install -y -q --no-install-recommends xfsprogs btrfs-progs dosfstools lvm2 mdadm >/dev/null   # test_013_coldfs_root
           sudo useradd -m arxlimk
           sudo useradd -m arxcobk
       - name: As root on the runner
@@ -410,9 +411,10 @@ jobs:
         run: sudo bash lab/host-watch.sh start /var/tmp/arxlab-watch
       - name: Lab autoprotección en el host (arx protect on y un reinicio del gate)
         timeout-minutes: 20
-        run: sudo CI=1 bash lab/protect-host-lab.sh
+        run: sudo CI=1 timeout -k 30 1080 bash lab/protect-host-lab.sh
       - name: The runner kept running
         if: always()
+        timeout-minutes: 5
         run: sudo bash lab/host-watch.sh report /var/tmp/arxlab-watch
 
   build-package:

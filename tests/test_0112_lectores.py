@@ -870,8 +870,8 @@ class CodeOfOthers(_Server):
         import fnmatch
         mod = _fresh(secretreads)
         pw = mock.Mock(pw_dir="/home/ana")
-        with mock.patch.object(fsworker, "glob", lambda pat: [p for p in sorted(tree) if fnmatch.fnmatch(p, pat)
-                                                              and p.count("/") == pat.count("/")]), \
+        with mock.patch.object(fsworker, "glob", lambda pat, n=256: [p for p in sorted(tree) if fnmatch.fnmatch(p, pat)
+                                                                 and p.count("/") == pat.count("/")]), \
                 mock.patch.object(fsworker, "read", lambda p, n: (None, tree[p])), mock.patch("pwd.getpwuid", lambda u: pw):
             got = mod._site_code(PY, "/opt/venv/bin/python3", 1003)
         self.assertEqual(got, sorted(p for p in tree if not p.endswith("y.pth")))

@@ -1775,7 +1775,8 @@ MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, 16, 32, 32
 # (IDS_ANY_FD): nadie de fuera lo escribe con un programa suyo para abrir la creación.
 ROOT_SCHEMA = 7
 TREE_SCHEMA = 8            # los árboles de Arx: sus mapas (SEC_NEW_MAPS) y sus programas (tree_<x>)
-SET_SCHEMA = TREE_SCHEMA
+TREE_WHO_SCHEMA = 9        # los mismos árboles; sus programas miran a los registrados antes que nada (_tree_rule)
+SET_SCHEMA = TREE_WHO_SCHEMA
 ROOT_MARK = 246            # 246 = crear en bpffs algo con el nombre de un conjunto de los secretos (247 es EXEW_MARK)
 LEAD_GATE, LEAD_RELAY = 0, 1
 MAX_GONE = 64
@@ -1808,7 +1809,7 @@ def sec_offsets(btf: BTF) -> dict | None:
     # la posición del dentry en inode_setattr cambia con el núcleo (como en self_offsets); el iattr va detrás
     params = (kbrake.func_params(btf, SETATTR_HOOK) or []) if out["tree_setattr"] is not None else []
     extra["setattr_dentry"] = params.index("dentry") if "dentry" in params else None
-    trees = tuple(h for h in SEC_HOOKS if h.startswith("tree_") and h != "tree_free")   # los de los árboles (_tree_trusted)
+    trees = tuple(h for h in SEC_HOOKS if h.startswith("tree_") and h != "tree_free")   # los de los árboles (_tree_rule)
     need = {"s_magic": ROOT_NAME_HOOKS, "d_name": ROOT_NAME_HOOKS + trees, "qstr_name": ROOT_NAME_HOOKS + trees,
             "p_dentry": ROOT_MOUNT_HOOKS + ("tree_ptrunc", "tree_ftrunc"), "d_parent": ROOT_MOUNT_HOOKS + trees,
             "pid": ("free", "tree_free"), "real_parent": trees, "f_path": ("tree_ftrunc",),
@@ -3008,7 +3009,7 @@ def sec_tree_free_program(off: dict, m: dict) -> bytes:
 
 
 def _tree_gate_down(m: dict, deny: str, allow: str) -> list:
-    """Lo primero de cada programa de los árboles (tras la salida rápida por raíces): con el gate o el relevo del
+    """Los árboles de Arx, para quien no está registrado (_tree_rule lo mira antes): con el gate o el relevo del
     conjunto vivos (_sec_lead_live) sigue abajo, a la regla del programa. Sin ellos: se fue con permiso (LEFT_PERMIT) →
     `allow`; murió hace menos de TREE_LEFT_HOLD_NS (LEFT_AT) → `deny`; si no, o sin hora apuntada (un conjunto de antes
     de los árboles) → `allow` (D1). Usa r0-r3 y [r10-64, r10-24); una vez por programa (sus etiquetas son fijas)."""
@@ -3027,13 +3028,22 @@ def _tree_gate_down(m: dict, deny: str, allow: str) -> list:
             "tree_up"]
 
 
-def _tree_trusted(off: dict, m: dict, yes: str) -> list:
-    """Los árboles de Arx: a `yes` si quien corre pasa siempre: el gate, el guardián o el relevo registrados (_sec_who); la ventana de
-    una cuenta abierta (LEFT_WINDOW > ahora); o la transacción verificada del gestor de paquetes: current o uno de sus
-    antecesores por real_parent, hasta TREE_TX_DEPTH, con su (tgid, comienzo) en `tx`. Usa r0-r5, r9 y [r10-96, r10-8];
-    deja el tgid y el comienzo de current en [r10-16]/[r10-8] (los de _sec_who). Una vez por programa."""
-    out = [*_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), yes),
-           st_w(10, -52, LEFT_WINDOW), ld_map_fd(1, m["left"]), mov_reg(2, 10), add_imm(2, -52),
+def _tree_rule(off: dict, m: dict, deny: str, allow: str) -> list:
+    """Los árboles de Arx: quién pasa siempre, y en qué orden se mira. Primero, el gate, el guardián o el relevo registrados (_sec_who):
+    a `allow` también con el gate caído o con el que llega ya registrado y aún sin poner en `lead`. Después, para los
+    demás, si el gate no vive (_tree_gate_down: a `deny` o a `allow`). Y con el gate vivo, la ventana de una cuenta o la
+    transacción del paquete (_tree_granted); si no, sigue abajo. Usa r0-r5, r9 y [r10-96, r10-8]; deja el tgid y el
+    comienzo de current en [r10-16]/[r10-8] (los de _sec_who). Una vez por programa."""
+    return [*_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), allow),
+            *_tree_gate_down(m, deny, allow),
+            *_tree_granted(off, m, allow)]
+
+
+def _tree_granted(off: dict, m: dict, yes: str) -> list:
+    """Los árboles de Arx: a `yes` con la ventana de una cuenta abierta (LEFT_WINDOW > ahora) o en la transacción
+    verificada del gestor de paquetes: current o uno de sus antecesores por real_parent, hasta TREE_TX_DEPTH, con su
+    (tgid, comienzo) en `tx`. Usa r0-r5, r9 y [r10-96, r10-48)."""
+    out = [st_w(10, -52, LEFT_WINDOW), ld_map_fd(1, m["left"]), mov_reg(2, 10), add_imm(2, -52),
            call(HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "tree_nowin"),
            ldx_dw(1, 0, 0), stx_dw(10, 1, -64),
            call(HELPER_KTIME), ldx_dw(1, 10, -64), ("jgt_reg", 1, 0, yes),   # hasta > ahora: abierta
@@ -3079,7 +3089,7 @@ ALLOW_REMOVE, ALLOW_REPLACE = 0, 1
 
 def _tree_allowed_once(off: dict, m: dict, at: int, yes: str, op: int = ALLOW_REMOVE, src_reg: int | None = None) -> list:
     """Los árboles de Arx: con la clave de nombre ya en [r10+at+16, …) (_tree_name_key en at + 16) y el tgid y comienzo de current en
-    [r10-16]/[r10-8] (los de _sec_who o _tree_trusted), mira en `allow` una autorización de una sola vez para `op`:
+    [r10-16]/[r10-8] (los de _sec_who), mira en `allow` una autorización de una sola vez para `op`:
     si está, no ha caducado y (con `src_reg`, el dentry de lo que se mueve) es para ese mismo inodo, la gasta (la quita)
     y salta a `yes`; solo quien consigue quitarla la usa. Usa r0-r3, [r10+at, r10+at+16) y [r10-64, r10-56)."""
     same = [] if src_reg is None else [
@@ -3156,7 +3166,7 @@ def _tree_walk(off: dict, start_reg: int, protected: str, out: str, tmp: str | N
                    ("ja", out)]
 
 
-def tree_unlink_program(off: dict, m: dict) -> bytes:
+def tree_unlink_program(off: dict, m: dict, rule=_tree_rule) -> bytes:
     """inode_unlink / inode_rmdir (dir, dentry): nada de los árboles de Arx ni de sus unidades se quita, salvo quien
     pasa siempre (el gate, el guardián y el relevo registrados, la ventana de una cuenta, la transacción del paquete) o
     con la autorización de una vez que dejó el gate para ESE nombre y ESE proceso. Lo de su .arx-tmp, sí (un temporal).
@@ -3167,8 +3177,7 @@ def tree_unlink_program(off: dict, m: dict) -> bytes:
         *_tree_roots_ptr(m, "allow"),
         *_tree_walk(off, 7, "tree_prot", "allow"),
         "tree_prot",
-        *_tree_gate_down(m, "tree_deny", "allow"),
-        *_tree_trusted(off, m, "allow"),
+        *rule(off, m, "tree_deny", "allow"),
         ldx_dw(9, 6, 0), ("jeq_imm", 9, 0, "tree_deny"),            # el directorio
         *_tree_name_key(off, 9, 7, _TREE_AT + 16),
         *_tree_allowed_once(off, m, _TREE_AT, "allow"),
@@ -3235,11 +3244,11 @@ def _tree_class_a(off: dict, m: dict, dentry_reg: int, yes: str, no: str, unsure
         ("ja", no)]
 
 
-def tree_rename_program(off: dict, m: dict) -> bytes:
+def tree_rename_program(off: dict, m: dict, rule=_tree_rule) -> bytes:
     """inode_rename (old_dir, old_dentry, new_dir, new_dentry, flags): en los árboles de Arx solo se reemplaza con un
     temporal de su .arx-tmp, y nunca lo que no tiene copia sellada (clase a: `store`). Mover lo que está (dentro del
     mismo árbol o fuera), meter algo de fuera, entrar en un .arx-tmp o un intercambio (RENAME_EXCHANGE) con algo de un
-    árbol: solo quien pasa siempre (_tree_trusted), o poner un fichero con la autorización de una vez que dejó el gate
+    árbol: solo quien pasa siempre (_tree_rule), o poner un fichero con la autorización de una vez que dejó el gate
     para ESE nombre, ESE proceso y ESE inodo (una unidad de Arx, que no tiene .arx-tmp). Fuera de los árboles, nada."""
     return assemble([
         mov_reg(6, 1),
@@ -3263,8 +3272,7 @@ def tree_rename_program(off: dict, m: dict) -> bytes:
         ldx_dw(1, 6, 16),                                             # el directorio de destino
         *_tree_class_a(off, m, 7, "tree_prot", "allow"),
         "tree_prot",
-        *_tree_gate_down(m, "tree_deny", "allow"),
-        *_tree_trusted(off, m, "allow"),
+        *rule(off, m, "tree_deny", "allow"),
         ldx_dw(1, 10, _TREE_OVER), ("jeq_imm", 1, 0, "tree_deny"),
         ldx_dw(8, 6, 8), ("jeq_imm", 8, 0, "tree_deny"),            # lo que se mueve
         ldx_dw(9, 6, 16), ("jeq_imm", 9, 0, "tree_deny"),           # el directorio de destino
@@ -3280,7 +3288,7 @@ def tree_rename_program(off: dict, m: dict) -> bytes:
     ])
 
 
-def tree_trunc_program(off: dict, m: dict, file: bool = False, link: bool = False) -> bytes:
+def tree_trunc_program(off: dict, m: dict, file: bool = False, link: bool = False, rule=_tree_rule) -> bytes:
     """path_truncate (path) / file_truncate (file, Linux 6.2+: ftruncate y open con O_TRUNC) / inode_link (old_dentry,
     dir, new_dentry): lo que no tiene copia sellada (clase a: lo del gate, el registro y las llaves, directamente en el
     estado) no se vacía ni se enlaza en otro sitio (un enlace fuera lo dejaría vaciar por ese otro nombre), salvo quien
@@ -3300,8 +3308,7 @@ def tree_trunc_program(off: dict, m: dict, file: bool = False, link: bool = Fals
         ldx_dw(1, 1, off["d_inode"]),
         *_tree_class_a(off, m, 7, "tree_prot", "allow", unsure="allow"),
         "tree_prot",
-        *_tree_gate_down(m, "tree_deny", "allow"),
-        *_tree_trusted(off, m, "allow"),
+        *rule(off, m, "tree_deny", "allow"),
         "tree_deny",
         call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, -16),
         mov_imm(8, 0), ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "tree_target"), ldx_dw(8, 1, off["i_ino"]),
@@ -3326,7 +3333,7 @@ CODE_ANY = ATTR_SIZE
 CODE_OWN = ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_SIZE
 
 
-def tree_code_program(off: dict, m: dict, setattr: bool = False) -> bytes:
+def tree_code_program(off: dict, m: dict, setattr: bool = False, rule=_tree_rule) -> bytes:
     """file_open (file) / inode_setattr ([idmap,] dentry, iattr): los ficheros con el código que corre Arx (`code`, por
     inodo) no se abren para escribir ni se les cambia lo que dice su valor (CODE_ANY, CODE_OWN), salvo quien pasa
     siempre. Lo que no es una apertura para escribir ni un cambio de esos atributos (leerlos, ejecutarlos) sale lo
@@ -3358,8 +3365,7 @@ def tree_code_program(off: dict, m: dict, setattr: bool = False) -> bytes:
         ("jeq_imm", 0, 0, "allow"),
         "listed",
         *listed,
-        *_tree_gate_down(m, "tree_deny", "allow"),
-        *_tree_trusted(off, m, "allow"),
+        *rule(off, m, "tree_deny", "allow"),
         "tree_deny",
         call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, -16),
         ldx_dw(8, 7, off["i_ino"]),
@@ -3952,6 +3958,24 @@ def pin_root() -> str:
     """Donde se fijan los conjuntos. La unidad del gate deja /sys/fs/bpf de escritura con ReadOnlyPaths explícitos del
     resto de /sys (revisión de L1; con ProtectKernelTunables no se podía, medido en systemd 252 y 257)."""
     return PIN_ROOT
+
+
+def trees_closed_to(path: str, me: tuple[int, int], roles: tuple[int, ...] = (ROLE_GATE,)) -> bool:
+    """¿Cierra ese conjunto fijado los árboles al proceso `me` = (tgid, comienzo)? Tiene raíces, alguien lo ocupa y `me` no
+    está en su `who` con ninguno de `roles`. Lo que se lee, para leer (se lo deja a cualquiera); lo que no se pudo mirar no
+    los cierra."""
+    def items(name: str, k: int, v: int, n: int) -> dict:
+        fd = obj_get(os.path.join(path, name), BPF_F_RDONLY)
+        try:
+            return map_items(fd, k, v, n)
+        finally:
+            os.close(fd)
+    try:
+        return any(any(v) for v in items("roots", 4, TREE_ROOT_SIZE * TREE_MAX_ROOTS, 1).values()) and \
+            bool(items("occupied", 4, 4, 1)) and \
+            not {who_key(me[0], r, me[1]) for r in roles} & set(items("who", 16, 4, MAX_WHO))
+    except OSError:
+        return False
 
 
 def secret_sets(root: str | None = None) -> list[str]:
@@ -4758,8 +4782,9 @@ class SecretGuard:
                 fds["p_" + hook] = pfd
                 fds[link] = attach(pfd)
             if pin:
-                path = os.path.join(root or pin_root(), name or new_set_name())
-                os.mkdir(path, 0o700)
+                spot = os.path.join(root or pin_root(), name or new_set_name())
+                os.mkdir(spot, 0o700)
+                path = spot                # suyo solo desde aquí: uno que ya estaba no se quita si algo falla
                 st = os.stat(path)
                 kdev = kernel_dev(st.st_dev)
                 map_update(fds["pins"], file_key(kdev, st.st_ino), struct.pack("<I", 1))
@@ -4829,6 +4854,7 @@ class SecretGuard:
         g.dir_fd = set_dir_fd(path)
         g.unheld = g.hold_links(off)
         g.hold_mount()
+        g.take_lead()
         return g
 
     def hold_mount(self, mountinfo: str = "/proc/1/mountinfo") -> int | None:
@@ -5106,6 +5132,34 @@ class SecretGuard:
             map_delete(fd, key)
         except OSError:
             pass
+
+    def _own_lead(self) -> bytes | None:
+        """La clave de este proceso como gate registrado, si lo está."""
+        mine = [e for e in self.who if e[0] == os.getpid() and e[1] == ROLE_GATE]
+        return who_key(*max(mine)) if mine else None
+
+    def take_lead(self) -> None:
+        """El gate que adopta el conjunto, en `lead` nada más registrarlo quien se lo pasa: hasta entonces los programas de
+        los árboles siguen contando con el anterior, que ya no vive, y no miran las autorizaciones que dé este. Quien lo
+        adopta sin ser el gate no lo toca. Si falla, lo pone la vuelta (set_who)."""
+        key = self._own_lead()
+        if key is None or "lead" not in self.fds:
+            return
+        try:
+            map_update(self.fds["lead"], struct.pack("<I", LEAD_GATE), key)
+        except OSError:
+            pass
+
+    def leads(self) -> bool:
+        """¿Cuentan los programas con este proceso como gate? Lo que diga `lead`; un conjunto de antes, sin él, sí."""
+        if "lead" not in self.fds:
+            return True
+        key = self._own_lead()
+        try:
+            return key is not None and \
+                _elem(BPF_MAP_LOOKUP_ELEM, self.fds["lead"], struct.pack("<I", LEAD_GATE), b"\0" * 16) == key
+        except OSError:
+            return False
 
     def set_lead(self) -> None:
         """pinroot: `lead` con lo que hay en `who` del gate y del relevo (o vacío): lo que mira sec_name_program para

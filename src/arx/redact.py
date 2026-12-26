@@ -157,7 +157,7 @@ _NAME_RUN = re.compile(r"[A-Za-z0-9_.-]{1,65536}")   # una tira seguida de esos 
 # lo que, escrito como valor, no es un secreto (con «:» y sin comillas, un valor que solo tiene letras tampoco:
 # «passwd: password updated» de la propia herramienta)
 _NOT_SECRET = {"", "none", "null", "nil", "true", "false", "yes", "no", "on", "off", "required", "optional", "unset",
-               "redacted", "hidden", "xxx", "xxxx", "***", "****", "changeme", "example", "<redacted>"}
+               "stdin", "redacted", "hidden", "xxx", "xxxx", "***", "****", "changeme", "example", "<redacted>"}
 _WORDISH = re.compile(r"^[A-Za-z_.-]+$")
 # una ruta (un fichero de claves) no es la clave
 _PATHISH = re.compile(r"^(?:/|~/|\./|\.\./)[\w.@+-]*(?:/[\w.@+-]*)*$")
@@ -187,11 +187,33 @@ _PASSWD_TOOLS = {"useradd", "usermod", "groupadd", "groupmod"}
 _SHELL_VAR = re.compile(r"\$\{?[A-Za-z_]\w*\}?")
 _HASHISH = re.compile(r"\$[0-9a-z]{1,8}\$\S+|[./0-9A-Za-z]{13}|[!*]\S*")
 _VAULT_LOGIN_KEYS = {"password", "token", "secret_id", "passcode", "jwt", "role_id"}
+# 0.1.3: lo que lleva la clave sin nombre. Por opción (el argumento siguiente, o pegado) y por sitio: tras estas palabras
+# (sin contar opciones), el argumento número N; con «último», el último que haya
+_SNMP_TOOLS = {"snmpwalk", "snmpget", "snmpgetnext", "snmpbulkwalk", "snmpbulkget", "snmpset", "snmpusm", "snmptable",
+               "snmpstatus", "snmptrap", "snmpinform"}
+_SPRAY_TOOLS = {"nxc", "netexec", "crackmapexec", "evil-winrm"}
+_KEY_OPTS = {"ipmitool": ("-P",), "sqlcmd": ("-P",), "bcp": ("-P",), "tsql": ("-P",), "cqlsh": ("-p",), "hydra": ("-p",),
+             "medusa": ("-p",), "doveadm": ("-p",), "slappasswd": ("-s",), "kadmin": ("-w", "-pw"),
+             "kadmin.local": ("-w", "-pw"), "rdesktop": ("-p",), "caddy": ("-p", "--plaintext"),
+             "xfreerdp": ("/p:",), "xfreerdp3": ("/p:",), "wfreerdp": ("/p:",),
+             **{t: ("-A", "-X", "-c") for t in _SNMP_TOOLS}, **{t: ("-p", "-H") for t in _SPRAY_TOOLS}}
+_LAST = -1
+_REDIS_POS = ((("auth",), _LAST), (("requirepass",), 0), (("masterauth",), 0))
+_KEY_POS = {"mysqladmin": ((("password",), 0),), "mariadb-admin": ((("password",), 0),),
+            "wpa_passphrase": (((), 1),), "redis-cli": _REDIS_POS, "valkey-cli": _REDIS_POS,
+            "rabbitmqctl": ((("add_user",), 1), (("change_password",), 1), (("authenticate_user",), 1)),
+            "rclone": ((("obscure",), 0),), "samba-tool": ((("user", "create"), 1), (("user", "add"), 1)),
+            "ejabberdctl": ((("register",), 2), (("change_password",), 2), (("check_password",), 2)),
+            "ansible-vault": ((("encrypt_string",), 0),), "grafana-cli": ((("reset-admin-password",), 0),),
+            "nmcli": ((("psk",), 0), (("wifi-sec.psk",), 0), (("802-11-wireless-security.psk",), 0))}
+_COMMUNITY = {"public", "private"}   # las comunidades de fábrica de SNMP: evidencia de una mala configuración
+_POS_TOOLS = set(_KEY_OPTS) | set(_KEY_POS) | {"smbpasswd", "smbclient", "mosquitto_passwd", "sqlplus", "kubectl",
+                                               "mkpasswd"}
 _ALL_TOOLS = _MYSQL_TOOLS | _MONGO_TOOLS | _LDAP_TOOLS | _LOGIN_TOOLS | {"sshpass", "curl", "wget", "redis-cli",
                                                                          "openssl", "htpasswd", "ssh-keygen", "zip",
                                                                          "unzip", "7z", "7za", "7zr", "lftp", "az",
                                                                          "net", "vault", "heroku", "expect"} | \
-    _PASSWD_TOOLS
+    _PASSWD_TOOLS | _POS_TOOLS
 # un programa nombrado como ARGUMENTO de otro no es la orden: `find /var/lib/mysql -perm -4000` (revisor de operación)
 _PATH_UTILS = {"find", "ls", "cd", "cat", "grep", "egrep", "rm", "cp", "mv", "chown", "chmod", "du", "stat", "tar",
                "rsync", "scp", "less", "more", "tail", "head", "vi", "vim", "nano", "test", "file", "which", "whereis",
@@ -336,33 +358,147 @@ def _redact_value(tok: str) -> str:
     return f"{q}{redacted()}{q}"
 
 
-def _segment(seg: str) -> str:
-    """Las opciones de clave de las herramientas de siempre, en un trozo de línea de órdenes cuyo PRIMER programa es
-    esa herramienta (no una ruta que la nombra: `find /var/lib/mysql -perm …`)."""
-    allt = [(t.start(), t.end(), t.group(0)) for t in _TOKEN.finditer(seg)]
-    start = None
-    for k, (_a, _b, t) in enumerate(allt):
-        base = t.strip("\"'`($").rsplit("/", 1)[-1]
-        prev = allt[k - 1][2].strip("\"'`($").rsplit("/", 1)[-1] if k else ""
+def _segments(text: str) -> str:
+    """`_segment` en cada trozo. Una clave entre comillas puede llevar dentro lo que separa trozos (`-p 'a;b c'`): si el
+    trozo acaba con sus comillas abiertas, lo que sigue hasta que se cierran es la misma clave."""
+    out, pos = [], 0
+    seg_end, state = 0, [0, ""]
+    while pos < len(text):
+        if pos >= seg_end:
+            m = _SEGMENT.search(text, pos)
+            if m is None:
+                break
+            out.append(text[pos:m.start()])
+            pos, seg_end = m.span()
+        got, quote, pos = _segment(text, pos, seg_end, state)
+        out.append(got)
+        if quote:
+            nl = text.find("\n", pos)
+            end = text.find(quote, pos, nl if nl != -1 else len(text))
+            if end != -1:
+                pos = end + 1
+    out.append(text[pos:])
+    return "".join(out)
+
+
+_QUOTES = re.compile(r"\\.|(?<![A-Za-z0-9])'|'(?![A-Za-z])|[\"\n]", re.S)
+_QUOTE_ENDS = frozenset(" \t,;:}])\r\n")
+
+
+def _open_quote(text: str, to: int, state: list) -> str:
+    """Las comillas de la línea que siguen abiertas en `to` (o nada). `state`: hasta dónde se contó, y con qué."""
+    for m in _QUOTES.finditer(text, state[0], to):
+        c = m.group(0)
+        if c == "\n":
+            state[1] = ""
+        elif len(c) == 1 and state[1] in ("", c):
+            state[1] = "" if state[1] else c
+    state[0] = max(state[0], to)
+    return state[1]
+
+
+def _order_end(text: str, at: int, end: int, outer: str) -> int:
+    """Dónde acaba una orden que va dentro de unas comillas (`outer`) ya abiertas en `at`: donde se cierran. Si se
+    cierran pegadas a otra cosa, el intérprete lo junta: hasta `end`."""
+    inner = ""
+    for m in _QUOTES.finditer(text, at, end):
+        c = m.group(0)
+        if len(c) > 1:
+            continue
+        if c == outer:
+            return m.start() if text[m.end():m.end() + 1] in _QUOTE_ENDS or m.end() == len(text) else end
+        inner = "" if inner == c else inner or c
+    return end
+
+
+def _positional(cmd: str, words: list[str]) -> list[int]:
+    """Qué argumentos de `cmd` son una clave por el sitio en que van (índices en `words`)."""
+    plain = [w.strip("\"'`") for w in words]
+
+    def after(first: int) -> list[int]:
+        return [k for k in range(first, len(words)) if not words[k].startswith("-")]
+    got = []
+    for before, nth in _KEY_POS.get(cmd, ()):
+        n = len(before)
+        at = next((i for i in range(len(plain) - n + 1) if tuple(w.lower() for w in plain[i:i + n]) == before), None)
+        rest = after(at + n) if at is not None else []
+        if nth == _LAST:
+            got += rest[1:2] or rest[:1]
+        elif len(rest) > nth:
+            got.append(rest[nth])
+    if cmd == "smbclient":      # smbclient //servidor/recurso CLAVE
+        got += [k + 1 for k, w in enumerate(plain[:-1]) if w.startswith(("//", "\\\\")) and k + 1 in after(0)][:1]
+    elif cmd == "smbpasswd" and not any(w.startswith(("-U", "-r")) for w in plain):   # smbpasswd [-a] USUARIO CLAVE
+        got += after(0)[1:2]
+    elif cmd == "mosquitto_passwd" and any(re.fullmatch(r"-[A-Za-z]*b", w) for w in plain):   # -b FICHERO USUARIO CLAVE
+        got += after(0)[-1:] if len(after(0)) >= 3 else []
+    elif cmd == "mkpasswd":     # mkpasswd [-m TIPO] CLAVE [SAL]
+        skip = {k + 1 for k, w in enumerate(plain) if w in ("-m", "-S", "-R", "-P", "--method", "--salt", "--rounds")}
+        got += [k for k in after(0) if k not in skip][:1]
+    return got
+
+
+def _segment(text: str, pos: int, end: int, state: list) -> tuple[str, str, int]:
+    """Las opciones de clave de las herramientas de siempre, en un trozo de línea de órdenes (`text[pos:end]`) cuyo
+    PRIMER programa es esa herramienta (no una ruta que la nombra: `find /var/lib/mysql -perm …`). (el trozo ya
+    tapado, las comillas que deja abiertas, hasta dónde llegó: una orden escrita entre comillas acaba con ellas)."""
+    cmd, prev, tool = "", "", 0
+    for m in _TOKEN.finditer(text, pos, end):
+        base = m.group(0).strip("\"'`($[{").rsplit("/", 1)[-1]
         if base in _ALL_TOOLS and prev not in _PATH_UTILS:
-            start, cmd = k, base
+            cmd, tool = base, m.end()
             break
-    if start is None:
-        return seg
-    toks = allt[start + 1:]
+        prev = base
+    if not cmd:
+        return text[pos:end], "", end
+    outer = _open_quote(text, tool, state)
+    if outer:
+        end = _order_end(text, tool, end, outer)
+    seg = text[pos:end]
+    at = tool - pos
+    toks = [(t.start(), t.end(), t.group(0)) for t in _TOKEN.finditer(seg, at)]
     out = {}   # índice del token (en toks) → texto nuevo
     if cmd == "expect":   # revisión L4 (M10): lo que un guion de expect «envía» (send clave\r) es la clave
-        at = allt[start][1]
-        return seg[:at] + re.sub(r"(\bsend\s{1,64})(?![\$\[])([^\s\\\"']{1,1024})", lambda mm: mm.group(1) + redacted(), seg[at:])
+        return seg[:at] + re.sub(r"(\bsend\s{1,64})(?![\$\[])([^\s\\\"']{1,1024})", lambda mm: mm.group(1) + redacted(), seg[at:]), "", end
+
+    open_quote = ""
+
+    def quoted(k, value):
+        """El valor que empieza en el token `k` con unas comillas que no cierra: sigue en los de detrás."""
+        nonlocal open_quote
+        q = value[:1]
+        if q not in ("'", '"') or q in value[1:]:
+            return
+        for j in range(k + 1, len(toks)):
+            here = toks[j][2].find(q)
+            out[j] = "" if here == -1 else toks[j][2][here + 1:]
+            if here != -1:
+                return
+        open_quote = q
+
+    def opens(k, value):
+        """El trozo acaba justo tras abrir las comillas (`-p';clave'`): la clave empieza por lo que separa trozos."""
+        nonlocal open_quote
+        if value not in ("'", '"') or k != len(toks) - 1 or toks[k][1] != len(seg):
+            return False
+        out[k] = toks[k][2] + redacted() + value
+        open_quote = value
+        return True
 
     def nxt(k):
+        if k + 1 < len(toks) and opens(k + 1, toks[k + 1][2]):
+            return
         if k + 1 < len(toks) and not toks[k + 1][2].startswith("-"):
-            out[k + 1] = _redact_value(toks[k + 1][2]) if _value_ok(toks[k + 1][2], False) else toks[k + 1][2]
+            v = toks[k + 1][2]
+            out[k + 1] = _redact_value(v) if _value_ok(v, False) else v
+            if out[k + 1] != v:
+                quoted(k + 1, v)
 
     def attached(k, flag):
         rest = toks[k][2][len(flag):]
-        if rest and _value_ok(rest, False):
+        if not opens(k, rest) and rest and _value_ok(rest, False):
             out[k] = flag + _redact_value(rest)
+            quoted(k, rest)
 
     for k, (_a, _b, t) in enumerate(toks):
         if cmd in _MYSQL_TOOLS and t.startswith("-p") and len(t) > 2 and not t.startswith("--"):
@@ -469,15 +605,48 @@ def _segment(seg: str) -> str:
         need = 2 if "n" in flags else 3
         if "b" in flags and len(pos) >= need:
             out[pos[need - 1]] = _redact_value(toks[pos[need - 1]][2])
+    for flag in _KEY_OPTS.get(cmd, ()):   # 0.1.3: la clave, por su opción o por su sitio
+        for k, (_a, _b, t) in enumerate(toks):
+            if k in out or not t.startswith(flag) or flag == "-c" and _next_word(toks, k) in _COMMUNITY:
+                continue
+            if t == flag:
+                nxt(k)
+            elif flag.endswith(":") or len(flag) == 2 and flag[0] == "-" and cmd not in ("kadmin", "kadmin.local"):
+                attached(k, flag)
+    for k in _positional(cmd, [t for _a, _b, t in toks]) if cmd in _POS_TOOLS else ():
+        t = toks[k][2]
+        if k not in out and _value_ok(t, False):
+            tok = t.rstrip(")\"'`") or t
+            out[k] = _redact_value(tok) + t[len(tok):]
+            if t[:1] in "'\"" and t[:1] not in t[1:]:
+                quoted(k, t)
+    if cmd == "sqlplus":        # sqlplus [-s] USUARIO/CLAVE[@BASE]
+        for k, (_a, _b, t) in enumerate(toks):
+            mm = re.fullmatch(r"([\"']?[A-Za-z][\w$#]{0,127})/([^\s@/]{1,1024})(@\S{0,1024})?", t)
+            if mm:
+                out[k] = f"{mm.group(1)}/{redacted()}{mm.group(3) or ''}"
+                break
+    if cmd == "kubectl" and any(t == "secret" for _a, _b, t in toks):   # create secret … --from-literal=NOMBRE=CLAVE
+        for k, (_a, _b, t) in enumerate(toks):
+            lit = t[len("--from-literal="):] if t.startswith("--from-literal=") else \
+                t if k and toks[k - 1][2] == "--from-literal" else ""
+            name, sep, val = lit.partition("=")
+            if sep and val and not val.startswith("$"):
+                out[k] = t[:len(t) - len(val)] + _redact_value(val)
+                quoted(k, val)
     if not out:
-        return seg
+        return seg, "", end
     parts, last = [], 0
     for k, (a, b, _t) in enumerate(toks):
         if k in out:
             parts += [seg[last:a], out[k]]
             last = b
     parts.append(seg[last:])
-    return "".join(parts)
+    return "".join(parts), open_quote, end
+
+
+def _next_word(toks: list, k: int) -> str:
+    return toks[k + 1][2].strip("\"'").lower() if k + 1 < len(toks) else ""
 
 
 def _private_key_spans(text: str) -> list[tuple[int, int]]:
@@ -645,7 +814,8 @@ def _assign_all(text: str) -> str:
 
 _TOOLS_HINT = ("mysql", "mariadb", "sshpass", "curl", "wget", "redis-cli", "docker", "podman", "buildah", "skopeo",
                "nerdctl", "helm", "oras", "crane", "mongo", "ldap", "openssl", "htpasswd", "ssh-keygen", "zip", "7z",
-               "lftp", "az ", "net ", "vault", "heroku", "expect", "useradd", "usermod", "groupadd", "groupmod")
+               "lftp", "az ", "net ", "vault", "heroku", "expect", "useradd", "usermod", "groupadd", "groupmod",
+               "snmp", *sorted(_POS_TOOLS - _SNMP_TOOLS))
 
 
 # ── secretos sin forma conocida: contexto + entropía (0.1.2 · límites, L4-1) ──────────────────────────────────────────
@@ -708,7 +878,7 @@ _MORE_PREFIXES = [(m, re.compile(rx)) for m, rx in (
 _MORE_MARKERS = tuple(m for m, _p in _MORE_PREFIXES)
 _CTX_TRIGGERS = ("sig", "salt", "hmac", "licen", "bearer", "pw", "sudo -", "<<<", "kinit", "cryptsetup", "stdin",
                  "ssh-keygen", "zip ", "7z", "lftp", "az login", "net user", "openssl", "vault", "heroku", "expect",
-                 "wg ")
+                 "wg ", "snmp", "| su", "|su", *sorted(_POS_TOOLS - _SNMP_TOOLS))
 # dónde puede haber un nombre con raíz de secreto (se busca y se mira alrededor, como `_assign_all`)
 _CTX_KW = re.compile(r"(?i)key|auth|sig|sess|cred|salt|hmac|licen[cs]e|bearer|pw|token|secret|pass")
 _CTX_NAMECH = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
@@ -898,22 +1068,32 @@ def _contextual(text: str) -> str:
 # lo que una orden pasa por la entrada estándar a una herramienta que lee de ahí una clave
 # Revisión L4: los argumentos van SEPARADOS por blancos (antes, «a{n}x» se podía repartir entre las 8 repeticiones de
 # todas las formas: retroceso exponencial); y más herramientas que leen una clave de la entrada (M10)
-_STDIN_ARG = r"(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|[^\s|;&\"']{1,200})"
+# 0.1.3: entre comillas cabe un salto de línea (`printf 'CLAVE\\nCLAVE\\n' | passwd bob`, con los saltos escritos)
+_STDIN_ARG = r"(?:\"[^\"]{0,4096}\"|'[^']{0,4096}'|[^\s|;&\"']{1,200})"
 _STDIN_READERS = (r"\bsudo\s{1,64}(?:-[A-Za-z]{1,32}\s{1,64}){0,16}(?:-[A-Za-z]{0,32}S|--stdin)\b|--password-stdin|"
-                  r"--passin\s{1,64}stdin|-passin\s{1,64}stdin|--with-token|\bc?h?passwd\b|\bchpasswd\b|\bkinit\b|"
+                  r"-pass(?:in)?\s{1,64}(?:stdin|fd:0|file:/dev/stdin)|--with-token|"
+                  r"--passphrase-fd[ =]0\b|--passphrase-file[ =](?:-|/dev/stdin)(?!\S)|\bsaslpasswd2?\b|\bmkpasswd\b|"
+                  r"\bslappasswd\b|\brclone\s{1,64}obscure\s{1,64}-(?!\S)|\bdoveadm\s{1,64}pw\b|"
+                  r"\bssh-add\s{1,64}(?:-|/dev/stdin)(?!\S)|\bsecret\s{1,64}create\b[^;&|\n]{0,200}\s-(?!\S)|"
+                  r"\bc?h?passwd\b|\bchpasswd\b|\bkinit\b|"
                   r"\bhtpasswd\s{1,64}-[A-Za-z]{0,32}i|\bcryptsetup\b|\bsmbpasswd\s{1,64}-s\b|"
                   r"\bvault\s{1,64}login\s{1,64}-(?:\s|$)|\bldappasswd\b[^;&|\n]{0,200}-S\b|\bwg\s{1,64}pubkey\b|"
                   r"\bopenssl\s{1,64}passwd\b[^;&|\n]{0,200}-stdin")
 _STDIN_SECRET = re.compile(
-    r"\b(echo|printf)\s{1,64}(?:-[enE]{1,8}\s{1,64})?(" + _STDIN_ARG + r"(?:[ \t]{1,64}" + _STDIN_ARG + r"){0,7})"
+    r"\b(echo|printf|yes)\s{1,64}(?:-[enE]{1,8}\s{1,64})?(" + _STDIN_ARG + r"(?:[ \t]{1,64}" + _STDIN_ARG + r"){0,7})"
     r"[ \t]{0,64}\|\s{0,64}"
-    r"(?=[^;&|\n]{0,200}?(?:" + _STDIN_READERS + r"))")
+    r"(?=(?:[^;&|\n]{0,200}\|[ \t]{0,64}){0,3}[^;&|\n]{0,200}?(?:" + _STDIN_READERS + r"))")
+# `su` lee de ahí la clave o, si es root quien lo pide, órdenes: una sola palabra es la clave; unas órdenes son evidencia
+_SU = r"(?<![\w./-])(?:/usr)?(?:/bin/)?su(?![\w./-])"
+_SU_SECRET = re.compile(r"\b(echo|printf|yes)\s{1,64}(?:-[enE]{1,8}\s{1,64})?([^\s|;&]{1,200})[ \t]{0,64}\|\s{0,64}"
+                        r"(?=[^;&|\n]{0,200}?" + _SU + r")")
+_SU_HERESTR = re.compile(r"(" + _SU + r"[^;&|\n<]{0,200}<<<\s{0,64})([^\s|;&]{1,200})")
 _HERESTR_SECRET = re.compile(
     r"((?:" + _STDIN_READERS + r")[^;&|\n<]{0,200}<<<\s{0,64})"
-    r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|[^\s|;&\"']{1,200})")
+    r"(\"[^\"]{1,4096}\"|'[^']{1,4096}'|[^\s|;&\"']{1,200})")
 
 
-_ARG = re.compile(r"\"[^\"\n]{0,4096}\"|'[^'\n]{0,4096}'|[^\s\"']{1,4096}")
+_ARG = re.compile(r"\"[^\"]{0,4096}\"|'[^']{0,4096}'|[^\s\"']{1,4096}")
 
 
 def _stdin_secrets(text: str) -> str:
@@ -931,9 +1111,48 @@ def _stdin_secrets(text: str) -> str:
             parts += [whole[last:base + a.start()], _redact_value(v)]
             last = base + a.end()
         return "".join(parts) + whole[last:] if parts else whole
-    text = _STDIN_SECRET.sub(one, text)
-    return _HERESTR_SECRET.sub(lambda m: m.group(1) + (m.group(2) if m.group(2).strip("\"'").startswith("$")
-                                                       else _redact_value(m.group(2))), text)
+
+    def here(m: re.Match) -> str:
+        return m.group(1) + (m.group(2) if m.group(2).strip("\"'").startswith("$") else _redact_value(m.group(2)))
+    text = _HERESTR_SECRET.sub(here, _STDIN_SECRET.sub(one, text))
+    if _SU_WORD.search(text):
+        text = _SU_HERESTR.sub(here, _SU_SECRET.sub(one, text))
+    return _heredocs(text) if "<<" in text else text
+
+
+_SU_WORD = re.compile(_SU)
+_STDIN_HINT = ("stdin", "sudo", "kinit", "token", "cryptsetup", "pass", "wg ", "vault", "obscure", "doveadm", "ssh-add",
+               "secret")
+_STDIN_READER = re.compile(_STDIN_READERS)
+_HEREDOC = re.compile(r"(?<!<)<<-?[ \t]{0,64}([\"']?)([A-Za-z_]\w{0,63})\1(?![\w<])")
+HEREDOC_LINES = 200
+
+
+def _heredoc_body(lines: list[str], at: int, word: str) -> range:
+    """Las líneas del documento que abre la línea `at`, hasta la que lo cierra (o hasta donde llegue el texto)."""
+    end = at + 1
+    while end < len(lines) and end - at <= HEREDOC_LINES and lines[end].strip() != word:
+        end += 1
+    return range(at + 1, end)
+
+
+def _heredocs(text: str) -> str:
+    """Lo mismo cuando la entrada es un documento (`chpasswd <<FIN …`): cada línea es una clave o un usuario:clave. A
+    quien pide solo la suya (`sudo -S`), la primera; lo demás son órdenes o datos: evidencia."""
+    lines, hit = text.split("\n"), False
+    for i, line in enumerate(lines):
+        m = _HEREDOC.search(line) if "<<" in line else None
+        reader = _STDIN_READER.search(line) if m else None
+        if reader is None:
+            continue
+        body = _heredoc_body(lines, i, m.group(2))
+        for j in body if "passwd" in reader.group(0) else body[:1]:
+            user, sep, rest = lines[j].partition(":")
+            if not lines[j].strip() or lines[j].strip().startswith("$"):
+                continue
+            hit = True
+            lines[j] = user + sep + redacted() if sep and rest and "chpasswd" in reader.group(0) else redacted()
+    return "\n".join(lines) if hit else text
 
 
 def _structural(text: str, decode_urls: bool = True) -> str:
@@ -964,6 +1183,11 @@ def _structural(text: str, decode_urls: bool = True) -> str:
     if "cookie" in low:
         text = _COOKIE.sub(lambda m: m.group(1) + red, text)
     _tick()
+    # L4-1: lo que se le pasa por la entrada a quien lee de ahí una clave (antes de tocar las opciones que lo dicen)
+    if ("echo" in low or "printf" in low or "yes " in low or "<<" in text) \
+            and (any(t in low for t in _STDIN_HINT) or _SU_WORD.search(text)):
+        text = _stdin_secrets(text)
+    _tick()
     if "://" in text:
         text = _URL_USERINFO.sub(lambda m: f"{m.group(1)}{m.group(2)}:{red}@", text)
         text = _URL_TOKEN.sub(lambda m: f"{m.group(1)}{red}@", text)
@@ -971,7 +1195,7 @@ def _structural(text: str, decode_urls: bool = True) -> str:
         text = _CHPASSWD.sub(lambda m: m.group(1) + red + m.group(3), text)
     _tick()
     if any(t in low for t in _TOOLS_HINT):
-        text = _SEGMENT.sub(lambda m: _segment(m.group(0)), text)
+        text = _segments(text)
     _tick()
     if "%" in text:
         text = _USER_PCT.sub(_keep_first, text)
@@ -980,11 +1204,6 @@ def _structural(text: str, decode_urls: bool = True) -> str:
     _tick()
     text = _assign_all(text)
     _tick()
-    if ("echo" in low or "printf" in low or "<<<" in text) and ("stdin" in low or "sudo" in low or "kinit" in low
-                                                                or "token" in low or "cryptsetup" in low
-                                                                or "passwd" in low or "wg " in low
-                                                                or "ldappasswd" in low or "vault" in low):
-        text = _stdin_secrets(text)   # L4-1: lo que se le pasa por la entrada a quien lee de ahí una clave
     _tick()
     text = _contextual(text)          # L4-1: un nombre o una opción de secreto con un valor que parece una llave
     if "|" in text or ">" in text:
@@ -1176,7 +1395,7 @@ def _tick() -> None:
 #   · los nombres y opciones de secreto (las raíces de `_KW`, `_FLAG`, `_CTX_KW`, Authorization, Cookie), «://» de una
 #     URL con usuario y clave, y quien lee una clave de la entrada (sudo -S, kinit…, `<<<`);
 _QUICK_WORDS = re.compile(r"(?i)pass|pwd|pw|secret|token|key|auth|cred|cookie|sess|sig|salt|hmac|licen|bearer|sudo|"
-                          r"kinit|cryptsetup|vault|stdin|<<<|://")
+                          r"kinit|cryptsetup|vault|stdin|<<<|://|(?<![\w-])su(?![\w-])")
 #   · una herramienta que lleva la clave en sus opciones (`_segment`), -U/--user de `_USER_PCT` y cualquier -p<valor>;
 _QUICK_TOOLS = re.compile(r"(?<![A-Za-z0-9_-])(?:" + "|".join(re.escape(t) for t in sorted(_ALL_TOOLS, key=len,
                                                                                           reverse=True)) +
@@ -1308,6 +1527,10 @@ def _quick_lines(text: str, lines: list[str], starts: list[int]) -> bytearray:
                 cover[j] = 1
                 j += 1
             yaml_to = j
+        for look in (lines, rd):   # el documento que abre con «<<FIN», entero
+            doc = _HEREDOC.search(look[i]) if "<<" in look[i] else None
+            for j in _heredoc_body(look, i, doc.group(2)) if doc else ():
+                cover[j] = 1
         j, piped = i - 1, lines[i].lstrip().startswith("|") or rd[i].lstrip().startswith("|")   # atrás: por «|»
         while j >= 0 and (_QUICK_PIPE_GAP.fullmatch(lines[j]) or _QUICK_PIPE_GAP.fullmatch(rd[j])):
             piped = piped or "|" in lines[j] or "|" in rd[j]
@@ -1315,7 +1538,22 @@ def _quick_lines(text: str, lines: list[str], starts: list[int]) -> bytearray:
             j -= 1
         if j >= 0 and (piped or lines[j].rstrip().endswith("|") or rd[j].rstrip().endswith("|")):
             cover[j] = 1
+        _quoted_lines(lines, i if j < 0 or not cover[j] else j, i, cover)
     return cover
+
+
+def _quoted_lines(lines: list[str], first: int, last: int, cover: bytearray) -> None:
+    """Las líneas de un texto entre comillas que se cierra en `first` (hacia atrás) o que se abre en `last` (hacia
+    delante): lo que una orden pasa a otra puede ir en varias. Como mucho HEREDOC_LINES."""
+    for at, step in ((first, -1), (last, 1)):
+        for q in "\"'":
+            if lines[at].count(q) % 2 == 0:
+                continue
+            for j in range(at + step, max(-1, at - HEREDOC_LINES) if step < 0 else min(len(lines), at + HEREDOC_LINES), step):
+                if q in lines[j]:
+                    for k in range(min(at, j), max(at, j) + 1):
+                        cover[k] = 1
+                    break
 
 
 EVIDENCE_KEY = "redact-evidence.key"
@@ -1387,6 +1625,11 @@ def scrub(text: str) -> str:
     for sec in known_secrets():
         if sec in text:
             text = text.replace(sec, redacted())
+    try:   # 0.1.3: y las contraseñas que guarda el propio servidor, aunque no tengan forma de secreto
+        from arx.modules import secretbloom
+        text = secretbloom.scrub(text)
+    except Exception:  # noqa: BLE001 - sin filtro (o sin poder leerlo), lo de siempre
+        pass
     token = _DEADLINE.set(time.thread_time() + SCRUB_BUDGET_S)
     try:
         _tick()
@@ -1442,12 +1685,20 @@ def _decoded(tok: str) -> str | None:
     return text
 
 
+def _in_parts(core: str, least: int) -> bool:
+    """¿Un nombre hecho de partes (`Samsung_SSD_970_EVO_1TB`)? Al menos `least`, y casi todas una palabra o una cifra."""
+    parts = core.split("_")
+    return len(parts) >= least and sum(len(_RUNS.findall(p)) <= 2 for p in parts) * 2 > len(parts)
+
+
 def _blob(m: re.Match) -> str:
     tok = m.group(0)
     core = tok.rstrip("=")
     if tok.startswith(("/", "~")) or re.match(r"^[a-z][a-z0-9_.-]{1,15}/", core) or not (
             any(c.isupper() for c in core) and any(c.islower() for c in core) and any(c.isdigit() for c in core)):
         return tok   # una ruta (también relativa: tmp/…), o algo sin la mezcla de una llave aleatoria
+    if _in_parts(core, 4):
+        return tok
     before = m.string[max(0, m.start() - 40):m.start()]
     if _EVIDENCE_BEFORE.search(before) or _SRI.match(tok) or core.startswith("AAAA") or _WALLET.match(core):
         return tok   # una huella, una llave pública o una cartera: evidencia, no secreto
@@ -1457,6 +1708,37 @@ def _blob(m: re.Match) -> str:
                           scrub(text))
         return "«base64: " + printable(inner)[:300] + "»"
     return redacted() if entropy(core) >= BLOB_MIN_ENTROPY else tok
+
+
+# 0.1.3: una tira corta (10-31, o hasta 64 con algún signo, que `_BLOB` no mira) sin nombre ni herramienta. Con tan poco
+# texto la entropía no separa una clave de una palabra rara: decide la mezcla. Letras de los dos tamaños y cifras (o
+# letras, cifras y un signo) que cambian de clase cada dos o tres caracteres; una palabra con su número
+# (`Ubuntu24Server`) cambia mucho menos.
+_LOOSE = re.compile(r"(?<![^\s\"'`=:,;()\[\]{}<>|])[A-Za-z0-9!#$%^&*@~+_?-]{10,64}={0,2}(?=[\s\"'`,;()\[\]{}<>|]|[.:](?:\s|$)|$)")
+_RUNS = re.compile(r"[A-Z]?[a-z]+|[A-Z]+|[0-9]+|[^A-Za-z0-9]+")
+LOOSE_RUN = 2.5     # caracteres por racha, como mucho
+_STRONG_SIGN = re.compile(r"[!#$%^&*?]")     # «~» no: es de las versiones de los paquetes
+# un número hexadecimal (el identificador de una llave), una palabra larga dentro (`1H-kblockd`), un texto URL-codificado o
+# una clase de una expresión regular: no es una clave. Tampoco un nombre hecho de partes (`_in_parts`), una
+# edición de un sistema (`Win10Pro22H2x64`), un fichero temporal ni el identificador de un enlace (`?id=`)
+_LOOSE_NOT = re.compile(r"^(?:0x)?[0-9A-Fa-f]+$|[a-z]{7}|%[0-9A-Fa-f]{2}|A-Z|a-z|0-9|"
+                        r"\d\dH[12]|x(?:64|86)$|^(?i:te?mp)")
+_LINK_ID = re.compile(r"(?i)[?&](?:id|thread|v)=$")
+
+
+def _loose(m: re.Match) -> str:
+    tok = m.group(0)
+    core = tok.rstrip("=")
+    if not _HAS_DIGIT.search(core) or not _HAS_LOWER.search(core) \
+            or not (_HAS_UPPER.search(core) or _STRONG_SIGN.search(core[1:-1])) \
+            or len(core) > 31 and not _STRONG_SIGN.search(core[1:-1]) or _LOOSE_NOT.search(core) or _in_parts(core, 3):
+        return tok
+    if len(core) / len(_RUNS.findall(core)) > LOOSE_RUN or not _looks_random(core) or _UUID.match(core):
+        return tok
+    before = m.string[max(0, m.start() - 40):m.start()]
+    if _EVIDENCE_BEFORE.search(before) or _LINK_ID.search(before) or _WALLET.match(core):
+        return tok
+    return redacted()
 
 
 CUT_MARGIN = 4096   # lo que `cut` tapa más allá de lo que enseña: más que cualquier llave, y su contexto
@@ -1480,11 +1762,11 @@ def cut(text, n: int, free: bool = False, show: bool | str = False) -> str:
 
 
 def scrub_free(text):
-    """`scrub` y además los blobs largos de alta entropía: para el texto libre que pudo escribir un atacante y va al
-    modelo o al chat (02-H8). Acepta también listas y diccionarios (valores de un expediente). Un base64 de texto se
+    """`scrub` y además lo que parece una llave sin nombre, largo (blobs) o corto (`_loose`): para el
+    texto libre que pudo escribir un atacante y va al modelo o al chat (02-H8). Acepta también listas y diccionarios (valores de un expediente). Un base64 de texto se
     enseña decodificado (y filtrado); una huella, una llave pública o una cartera se quedan."""
     if isinstance(text, str):
-        return _BLOB.sub(_blob, scrub(text)) if text else text
+        return _LOOSE.sub(_loose, _BLOB.sub(_blob, scrub(text))) if text else text
     if isinstance(text, dict):
         return {k: scrub_free(v) for k, v in text.items()}
     if isinstance(text, (list, tuple)):

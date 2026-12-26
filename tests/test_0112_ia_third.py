@@ -81,7 +81,7 @@ class CriticalReuse(_State):
     def test_another_incident_of_the_same_kind_and_account_is_judged_on_its_own(self):
         cfg = {"ai": {"shadow": False}}
         eng = FakeEng([final(action="end_process", evidence=[f"F{i}" for i in range(1, 15)]),
-                       final("unknown", 0, "none")])
+                       final("unknown", 0, "escalate")])
         j1 = operator.judge(self.shell(1), {"sets": {}}, cfg, eng_factory=lambda r: eng)
         j2 = operator.judge(self.shell(2, ip="203.0.113.10"), {"sets": {}}, cfg, eng_factory=lambda r: eng)
         self.assertTrue(j1["execute"])
@@ -90,7 +90,7 @@ class CriticalReuse(_State):
         self.assertEqual((j2["verdict"], j2["execute"]), ("unknown", False))
 
     def test_a_decoy_unknown_does_not_silence_the_real_attack(self):
-        eng = FakeEng([final("unknown", 0, "none"), final(evidence=[f"F{i}" for i in range(1, 15)])])
+        eng = FakeEng([final("unknown", 0, "escalate"), final(evidence=[f"F{i}" for i in range(1, 15)])])
         operator.judge(self.shell(1), {"sets": {}}, {"ai": {}}, eng_factory=lambda r: eng)
         real = operator.judge(self.shell(2, ip="203.0.113.10"), {"sets": {}}, {"ai": {}}, eng_factory=lambda r: eng)
         self.assertEqual(real["verdict"], "threat")

@@ -30,9 +30,9 @@ def _execute_tier2(finding: dict, accept_lockout: bool = False) -> str:
     if not _base._is_linux_root():
         return tr("ready to run on the target (requires Linux + root)")
     if kind == "integrity" and target.get("path"):
-        return vault._restore_from_vault(str(target.get("file") or ""), only=str(target["path"]))
+        return vault._restore_from_vault(str(target.get("file") or ""), only=str(target["path"]), kind=kind)
     if kind == "integrity" and target.get("file"):
-        return vault._restore_from_vault(str(target["file"]))
+        return vault._restore_from_vault(str(target["file"]), kind=kind)
     if kind == "login_users" and target.get("user"):
         by = tr("you, with your authorization word")
         reason = accounts_lock._session_only_reason(str(target["user"]).partition("@")[0])
@@ -516,7 +516,8 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
     e = findings_store.load_findings().get(fp)
     if not e or not e.get("set"):
         return None
-    if e["set"] == "gate_habit" and by == "ai":   # lo que un servicio ejecuta de un sitio escribible lo acepta una persona
+    if e["set"] in ("gate_habit", "past_root") and by == "ai":   # lo que ejecuta un servicio desde un sitio escribible, y
+        # lo que ya corría como root, lo acepta una persona
         return None
     from arx.modules import gate, trust
     accepted = (profile.accept(e["item"]) if e["set"] == "egress_profile"
