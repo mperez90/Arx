@@ -206,6 +206,67 @@ class OnTheRealKernel(_Loaded):
         self.assertEqual(got, self.start)
         self.assertEqual(mount_flags(), flags)
 
+    def before_arx(self, *opts) -> subprocess.CompletedProcess:
+        """Un remontaje con esas opciones antes de que Arx mire por primera vez: el guardián, sin base ni fichero."""
+        flags = mount_flags()
+        base = os.path.join(self.rundir.name, selfprotect.CG2_BASE)
+        self.said.clear()
+        with selfprotect._cgopts_lock:                 # el repaso del guardián espera a que hayan cambiado
+            if os.path.exists(base):
+                os.unlink(base)
+            selfprotect._cgopts.update(opts=None, told=None, at=None, start=None, file=None)
+            self.sg.unlock(time.monotonic_ns() + 10_000_000_000)
+            try:
+                r = run("mount", "-o", ",".join(["remount", *opts, *flags.split(",")[1:]]), "none", CG)
+            finally:
+                self.sg.unlock(0)
+            say("antes de la primera mirada:", ",".join(options()) or "—")
+        return r
+
+    def test_what_systemd_set_is_known(self):
+        want = selfprotect._cg2_expected()
+        say("lo que puso systemd:", ",".join(want) or "—", "· el núcleo admite:",
+            ",".join(sorted(cgroupfs.cgroup2_supported())))
+        self.assertLessEqual({"nsdelegate", "memory_recursiveprot"} & set(self.start), set(want))
+        self.assertLessEqual(set(want), set(self.start))
+
+    def test_missing_before_the_first_look(self):
+        want = selfprotect._cg2_expected()
+        if not want:
+            self.skipTest("aquí no se sabe qué puso systemd")
+        self.assertEqual(self.before_arx("rw").returncode, 0)
+        for f in selfprotect.cg_options_findings(force=True):
+            self.said.append(f)
+        self.assertLessEqual(set(want), set(self.settled()))
+        say("dicho:", [f["detail"] for f in self.said])
+        self.assertEqual([f["fp_key"] for f in self.said], ["self_tamper|cgoptions_start"])
+
+    def test_a_read_only_superblock_is_made_writable(self):
+        r = self.before_arx("ro", *self.start)
+        if r.returncode != 0:
+            self.skipTest("alguien tiene un fichero de cgroup2 abierto para escribir: el núcleo no lo deja (EBUSY)")
+        for f in selfprotect.cg_options_findings(force=True):
+            self.said.append(f)
+        self.assertEqual(self.settled(), self.start)
+        say("dicho:", [f["detail"] for f in self.said])
+        group = os.path.join(CG, f"arx-prueba-{os.getpid()}")
+        os.mkdir(group)
+        os.rmdir(group)
+
+    def test_saying_rw_makes_a_superblock_writable(self):
+        """La llamada con la que se reponen, en un superbloque propio (tmpfs), que sí se deja poner en solo lectura."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(os.rmdir, d)
+        self.assertEqual(run("mount", "-t", "tmpfs", "none", d).returncode, 0)
+        self.addCleanup(run, "umount", d)
+
+        def sb() -> str:
+            return run("findmnt", "-no", "FS-OPTIONS", d).stdout.split(",")[0].strip()
+        self.assertEqual(run("mount", "-o", "remount,ro", "none", d).returncode, 0)
+        self.assertEqual(sb(), "ro")
+        cgroupfs._reconfigure([], d)
+        self.assertEqual(sb(), "rw")
+
     def test_cgnames_starts_its_watch(self):
         from arx.modules import cgnames
         self.assertTrue(cgnames.start())
@@ -306,7 +367,7 @@ class ContainersStartWithEverythingOn(_Loaded):
             self.skipTest("sin systemd-nspawn, o sin docker ni podman para hacer su árbol")
         top = tempfile.mkdtemp(prefix="arx-nspawn-")   # el árbol, dentro: nspawn deja su .#<árbol>.lck al lado
         self.addCleanup(shutil.rmtree, top, True)
-        name = os.path.basename(top)
+        name = f"arx-nspawn-{os.getpid()}"   # no el del directorio: mkdtemp puede poner «_», que nspawn no admite
         d = os.path.join(top, name)
         os.mkdir(d)
         os.chmod(d, 0o755)      # es la «/» de la máquina: en 0700, su dbus (con su propia cuenta) no puede entrar
@@ -318,8 +379,9 @@ class ContainersStartWithEverythingOn(_Loaded):
         subprocess.run(["tar", "-x", "-C", d], stdin=exp.stdout, check=True)
         exp.stdout.close()
         self.assertEqual(exp.wait(), 0)
-        up, _denied, why = self.boot(name, d, os.path.join(top, "consola-1"), "1")
+        up, denied, why = self.boot(name, d, os.path.join(top, "consola-1"), "1")
         self.assertTrue(up, why)
+        self.assertEqual(denied, [], why)
         self.assertEqual(self.settled(), self.start)
         # Con SYSTEMD_NSPAWN_USE_CGNS=0 (no es lo de siempre) nspawn monta cgroup2 desde el espacio inicial y sin
         # opciones: se las quitaría a todo el sistema. Se niega, nspawn lo dice y el sistema queda como estaba.
