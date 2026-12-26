@@ -411,14 +411,19 @@ def _rule_present(rule: list[str], current: str) -> bool:
 def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
     """Las reglas de Arx que FALTABAN y se volvieron a poner (por el código de salida de auditctl: una que ya está da
     error, así que un formato de `auditctl -l` distinto no cuenta como «faltaba»). Una regla que se pone por primera
-    vez (una ruta vigilada que acaba de aparecer: el ~/.ssh de una cuenta nueva) no faltaba: no cuenta. Si el fichero
+    vez (una ruta vigilada que acaba de aparecer: el ~/.ssh de una cuenta nueva) no faltaba: no cuenta; tampoco la de una
+    carpeta que se borró y ha vuelto (un paquete purgado, una cuenta): su regla se fue con ella. Si el fichero
     persistente de Arx existe, queda al día con lo que se cargó."""
     current = recon._run(["auditctl", "-l"])
     if current is None:   # G-N6: sin respuesta (colgado o fallando): no se intenta regla a regla (10 s cada una)
         raise OSError(errno.EIO, "auditctl -l did not answer")
     readded = loaded_now = 0
     wanted = _wanted_rules(canary_paths)
+    from arx.modules import auditwake
+    folders = auditwake.take_folders_gone()
+    now_wanted = {" ".join(r) for r in wanted if not (r[0] == "-w" and r[1] in folders)}
     loaded: set = _audit_watch.setdefault("loaded", set())
+    loaded &= now_wanted
     # Lo que este sistema no puede cargar (en aarch64 no hay `chmod` de 64 bits; el auditctl de Rocky 9 no conoce
     # fchmodat2) no se reintenta en cada comprobación: eran tres procesos más por minuto, más otro `auditctl -l` y un
     # `auditctl -s` (rc3 en Rocky 9: 0,70 % de CPU en reposo). Otra vez al cabo de una hora o si auditd se reinicia.

@@ -262,7 +262,9 @@ class UpdatedWithoutRestart(FakeHost):
         self.old = self.binary(self.sys_dirs[0], "sshd (deleted)")     # el inodo de antes, el que corre
 
     def test_a_process_older_than_the_update_is_still_sshd(self):
-        self.assertEqual(procid.protected(None, self.run_as(700, self.old, maps=[self.old])), "sshd")
+        # lo que diga el gestor de paquetes de esta máquina de un fichero de prueba no cuenta aquí
+        with mock.patch.object(exeid, "replaced", lambda link, path, at, ask=True: exeid.UPDATED):
+            self.assertEqual(procid.protected(None, self.run_as(700, self.old, maps=[self.old])), "sshd")
 
     def test_not_if_it_started_after_the_new_file_or_the_old_inode_is_writable(self):
         import time

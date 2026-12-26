@@ -30,6 +30,11 @@ URGENT = (b'key="arx_privbit"', b'key="arx_ptrace"', b'key="arx_denied"')
 # borrar una regla de auditoría deja «type=CONFIG_CHANGE … op=remove_rule key="arx_…"»: la comprobación de las reglas de
 # Arx se adelanta (si no, esperaría al sondeo de 5 min; antes era un `auditctl -l` cada minuto)
 _RULE_GONE = re.compile(rb'type=CONFIG_CHANGE[^\n]*op="?remove_rule"?[^\n]*key="arx_')
+# Si lo borrado es la carpeta vigilada, su regla la quita el núcleo, y lo anota sin decir de quién (sin auid=): un paquete
+# que se desinstala, una cuenta que se borra. Quien usa auditctl sale siempre con su auid.
+_FOLDER_GONE = re.compile(rb'^type=CONFIG_CHANGE msg=audit\([\d.:]+\): op="?remove_rule"? dir=("[^"\n]*"|[0-9A-F]+) '
+                          rb'key="arx_[^\n]*$', re.M)
+FOLDERS_MAX = 256
 # 0.1.2: y poner una que no es de Arx, por si calla algo (auditmute); como mucho cada RULE_NEW_S, quien las ponga en bucle no
 # hace releerlas todas cada vez
 _RULE_NEW = re.compile(rb'type=CONFIG_CHANGE[^\n]*op="?add_rule"?(?![^\n]*key="arx[_-])')
@@ -45,7 +50,27 @@ IN_ONLYDIR, IN_DONT_FOLLOW = 0x01000000, 0x02000000
 IN_NONBLOCK, IN_CLOEXEC = 0o4000, 0o2000000
 _EVENT = struct.Struct("iIII")
 
-_state: dict = {"mode": "off", "error": None, "wakes": 0, "path": None, "rules_removed": False, "audit_off": False, "new_at": None}
+_state: dict = {"mode": "off", "error": None, "wakes": 0, "path": None, "rules_removed": False, "audit_off": False, "new_at": None,
+                "folders_gone": set()}
+
+
+def take_folders_gone() -> set:
+    """Las carpetas borradas desde la última vez cuya regla de Arx quitó el propio núcleo con ellas."""
+    out, _state["folders_gone"] = _state.get("folders_gone") or set(), set()
+    return out
+
+
+def _folders_gone(data: bytes) -> set:
+    out = set()
+    for m in _FOLDER_GONE.finditer(data):
+        raw = m.group(1)
+        if b" auid=" in m.group(0):
+            continue
+        try:
+            out.add(os.fsdecode(raw[1:-1] if raw[:1] == b'"' else bytes.fromhex(raw.decode())))
+        except ValueError:
+            continue
+    return out
 
 
 def take_rules_removed() -> bool:
@@ -146,6 +171,7 @@ class _Watcher:
             _state["audit_off"] = True
         if gone:
             _state["rules_removed"] = True
+            _state["folders_gone"] = set(sorted((_state.get("folders_gone") or set()) | _folders_gone(data[:end]))[:FOLDERS_MAX])
         if off or gone:
             _state["wakes"] += 1
             self.on_event("audit")
@@ -224,4 +250,4 @@ def stop() -> None:
 
 
 def status() -> dict:
-    return dict(_state)
+    return {k: v for k, v in _state.items() if k != "folders_gone"}      # lo que sensors aún no recogió, solo de aquí
