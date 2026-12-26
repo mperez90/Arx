@@ -3642,6 +3642,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # M5.4b: un `journalctl -f`, no uno por barrido (con un apagado sin terminar, no: tiene abierto el diario)
         following = False if resting else _quietly(sensors.follow_start, False)
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
+        from arx.modules import authaudit   # B63: sin journald, los accesos que el núcleo entrega con quien los manda
+        authaudit.arm(_wakeup)
         from arx.modules import crowdsec
         if _quietly(crowdsec.start, False):
             print(tr("  CrowdSec: applying its decisions from {lapi}", lapi=crowdsec.settings()["lapi"]))

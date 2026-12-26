@@ -31,7 +31,7 @@ from pathlib import Path
 
 from arx import config, memo, redact, runcmd
 from arx.i18n import tr
-from arx.modules import authlogs, nftnl, recon, statsig, vitals
+from arx.modules import authaudit, authlogs, nftnl, recon, statsig, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
 from arx.modules import treeops
@@ -3637,6 +3637,9 @@ def _note_login(name: str, verified: bool) -> None:
         vitals.swallowed("sensors._note_login", _err)
 
 
+FILE_LATE_S = 0.3
+
+
 def read_auth_log(now: float | None = None) -> list[dict]:
     """Ráfagas de fallos de autenticación (sshd) y truncado del log de autenticación.
 
@@ -3648,14 +3651,26 @@ def read_auth_log(now: float | None = None) -> list[dict]:
     lines, tampered = _tail_new(path, "authlog") if path else ([], False)
     vanished = _log_vanished(path)
     journal = _journal_sshd_lines()
+    heard, given, loose = None, {}, []
     if journal is not None:
         lines = journal  # el fichero sigue vigilándose solo para detectar que lo vacían
-    elif path is None:
-        return [vanished] if vanished else []
-    else:  # sin journald: el mensaje de sshd de cada línea, tras su etiqueta
+        if authaudit.running():
+            authaudit.stop()
+    else:  # sin journald: lo que el núcleo atribuye a sshd en su auditoría (B63) y, si por ahí no llega, el fichero
+        heard = authaudit.take()
+        if heard is None and path is None:
+            return [vanished] if vanished else []
+        if path and heard and any(a and a["method"] == "publickey" for _line, a in heard["ssh"]):
+            time.sleep(FILE_LATE_S)   # la huella de esa llave solo la trae el fichero, que syslog escribe un poco después
+            more, again = _tail_new(path, "authlog")
+            lines, tampered = [*lines, *more], tampered or again
         lines = [m for m in (_file_sshd_message(line) for line in lines) if m is not None]
-    # M3: verificado solo lo que el journal atribuye a sshd por su _EXE; lo del fichero lo puede escribir cualquiera
-    verified = journal is not None and _journal_verified[0]
+    if heard is not None:
+        loose = authaudit.with_file(heard["ssh"], [a for m in lines if AUTH_OK_RE.match(m) and (a := parse_accepted(m))])
+        lines, given = [line for line, _a in heard["ssh"]], {line: a for line, a in heard["ssh"] if a}
+        _local_auth.extend(heard["local"][:max(0, _LOCAL_AUTH_MAX - len(_local_auth))])
+    # M3: verificado solo lo que el journal (o la auditoría) atribuye a sshd por su binario; en el fichero escribe cualquiera
+    verified = heard is not None or (journal is not None and _journal_verified[0])
     # C2-4: la ventana de los fallos con el tiempo observado (obstime.steady): adelantar la pared no la vacía
     from arx import obstime
     now = now if now is not None else obstime.steady()
@@ -3667,6 +3682,9 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             "fp_key": f"log_tamper|{path} fue truncado (mismo inode, tamaño menor)",
             "why": tr("emptying the authentication log is anti-forensic: someone is wiping traces"),
         })
+    for a in loose:   # solo lo dice el fichero: se avisa, y no toca ninguna cuenta de fallos
+        events.append(login_finding(f"{a['user']}@{a['origin']}", access=a))
+        _note_login(a["user"], False)
     win = _prune(_win_read("auth", {}), now, AUTH_WINDOW_S)
     slow_raw = _win_read("auth_slow", {})
     slow = _slow_prune(slow_raw, now)   # B105: la memoria de 24 h
@@ -3674,7 +3692,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
     for line in lines:
         ok = AUTH_OK_RE.match(line)
         if ok:
-            access = parse_accepted(line)
+            access = given.get(line) or parse_accepted(line)
             if not access or (access["user"], access["origin"]) != (ok.group(1), ok.group(2)):
                 access = {}  # casó con «Accepted» pero no es la línea entera de sshd de esa cuenta: sin identidad
             elif vouched(line):
