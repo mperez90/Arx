@@ -184,13 +184,15 @@ jobs:
           PRIV=(); [ -n "${ARX_PRIVATE_TESTS:-}" ] && PRIV=(-v "$ARX_PRIVATE_TESTS":/priv:ro -v "$ARX_PRIVATE_LOGS":/privlogs)
           docker run --rm -v "$PWD":/src:ro "${PRIV[@]}" -e PY=${{ matrix.py }} "$(scripts/ci-image ${{ matrix.image }})" bash -c '
             set -euo pipefail
-            dnf -y -q install --allowerasing "$PY" rpm-build rpm-sign gnupg2 shadow-utils util-linux procps-ng findutils >/dev/null
+            dnf -y -q install --allowerasing "$PY" rpm-build rpm-sign gnupg2 shadow-utils util-linux procps-ng findutils \
+              openssh-clients openssl git-core perl-interpreter iproute >/dev/null
             useradd -m t
             cp -r /src /home/t/arx
             chown -R t /home/t/arx
             P=off; L=; [ -d /priv/tests ] && P=/priv && L=/privlogs/tests-el.log
             echo "▸ suite como usuario normal con $($PY --version)"
-            S=.github/skips/test.txt
+            S=/home/t/skips.txt   # lo de test y lo que en estos contenedores no puede correr
+            cat /src/.github/skips/test.txt /src/.github/skips/test-el.txt > "$S"
             if ! su t -c "cd /home/t/arx && ARX_PRIVATE_TESTS=$P ARX_PRIVATE_LOG=$L ARX_TESTS_SKIPS=$S ARX_TESTS_JOBS=4 $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
               # lo publico, siempre: sus FAIL/ERROR si los hay, lo que se salta sin estar en la lista y la cola del
               # registro aunque no haya nada de eso (sin el || true, pipefail cortaba aqui cuando grep no encontraba
@@ -334,6 +336,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -q samba smbclient python3-impacket >/dev/null
           sudo python3 lab/lim-varios/smbprobe_lab.py "$PWD"
+      # el último: instala el paquete en el propio runner, y lo quita
+      - name: Lab autoprotección en el host (arx protect on y un reinicio del gate)
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: sudo CI=1 bash lab/protect-host-lab.sh
       - name: Seal the private log
         id: seal
         if: always() && env.ARX_PRIVATE_LOGS != ''

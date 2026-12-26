@@ -629,6 +629,7 @@ class TheGateMends(unittest.TestCase):
         k.lock, k.events, k.totp_wait, k.sec_state = __import__("threading").Lock(), [], False, "kernel"
         k._me = lambda: (1, 2)
         k._registered = lambda: True
+        k._sight_check = lambda: None   # dónde está el bpffs de esta máquina no es lo que se prueba (test_0112_pinroot)
         k.totp_inode = None
         k.sec = mock.Mock(path=SET, unheld=dict(unheld), schema=99)   # el esquema de ahora (no hay que subirlo)
         if fail:

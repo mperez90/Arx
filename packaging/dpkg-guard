@@ -46,7 +46,14 @@ if [ -f "$SCRIPTS_STAMP" ] && [ -n "$(find /var/lib/dpkg/info -maxdepth 1 -cnewe
     if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then (umask 077; printf '%s\n' "$tx" > "$SCRIPTS_WAITED") 2>/dev/null || true; fi
   fi
 fi
-case "${DPKG_HOOK_ACTION:-}" in remove|configure|triggers|trigproc) exit 0 ;; esac
+case "${DPKG_HOOK_ACTION:-}" in configure|triggers|trigproc) exit 0 ;; esac
+# `apt purge arx` son dos dpkg: marca el paquete para purgar, lo quita (--remove, con Arx aún puesto) y, ya sin él, borra
+# lo suyo (--purge --pending). Así que una retirada se mira solo si arx está marcado para purgar
+want=""
+case "${DPKG_HOOK_ACTION:-}" in remove|purge)
+  want=$(dpkg-query -W -f='${Status}\n' arx 2>/dev/null | head -n 1) || want=""; want=${want%% *} ;;
+esac
+[ "${DPKG_HOOK_ACTION:-}" != remove ] || [ "$want" = purge ] || exit 0
 # Con cuentas (revisión 0.1.2, S-H3), un tope agotado es «negado»: la lentitud se puede provocar (un DNS lento, la
 # salida retenida) y «no estorba» solo vale para un Arx roto o ausente. Arx decide antes de avisar, así que el tope solo
 # se agota si Arx de verdad no contesta: se arregla Arx (systemctl status arx) y se repite.
@@ -84,8 +91,17 @@ done
 # termina (negado, un paso que falla, el tope), el purge no sigue y Arx queda instalado: se repite. El tope deja tiempo
 # a un TPM lento. Con un Arx que no arranca: apt remove arx primero (sin Arx, este gancho no estorba).
 UNINSTALL_TIMEOUT=600
-if [ "${DPKG_HOOK_ACTION:-}" = purge ]; then
+# ¿acaba esta orden con Arx purgado? Con `dpkg --purge arx`, siempre. Marcado para purgar: con la retirada que hace apt
+# (--status-fd; un `dpkg -r arx` a mano solo quita) y con las que van por las marcas (--pending, -a), también con --remove
+purges() {
   if printf '%s\n' "$args" | grep -qE '^arx(:[a-z0-9]+)?$'; then
+    [ "$DPKG_HOOK_ACTION" = purge ] || printf '%s\n' "$args" | grep -qE '^--status-fd(=|$)'
+  else
+    [ "$want" = purge ] && printf '%s\n' "$args" | grep -qE '^(-[a-zA-Z]*a[a-zA-Z]*|--pending)$'
+  fi
+}
+case "${DPKG_HOOK_ACTION:-}" in remove|purge)
+  if purges; then
     U=""; command -v timeout >/dev/null 2>&1 && U="timeout -k 10 $UNINSTALL_TIMEOUT"
     rc=0; $U /usr/bin/arx uninstall --package || rc=$?
     if [ "$rc" != 0 ]; then
@@ -93,8 +109,8 @@ if [ "${DPKG_HOOK_ACTION:-}" = purge ]; then
       exit 1
     fi
   fi
-  exit 0
-fi
+  exit 0 ;;
+esac
 
 # 0.1.2 · lim-confianza (L3-1): el .deb que dpkg va a desempaquetar se enlaza en el estado de Arx (pkgdebs) con el
 # nombre con que apt lo guarda. `apt` lo borra al terminar (Keep-Downloaded-Packages 0) y sin él Arx no puede comprobar

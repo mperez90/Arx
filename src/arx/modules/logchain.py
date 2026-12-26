@@ -213,7 +213,10 @@ def _hot(obj: dict) -> bool:
 
 def _advance(st: dict, body: dict) -> None:
     """El estado tras una línea sellada de la cadena: seq, cabeza, la cadena `keep` (C4) y si es grave (7 c)."""
+    was = st.get("seq")
     st["seq"], st["head"] = body[FIELD]["seq"], head_of(body)
+    if "keep" in st and st.get("keep_seq") != was:
+        st["keep_part"] = True       # entre medias escribió una versión que no lo mueve: le faltan sus líneas
     if "keep" in st and keeps(body):
         st["keep"] = keep_step(st["keep"], st["head"])
     if "keep" in st:
@@ -853,8 +856,9 @@ def _refresh_keep(fd: int, size: int, path: Path, st: dict) -> tuple[bool, dict 
     """Antes de firmar una época: `st["keep"]` rehecho desde el registro, desde su último certificado. La primera vez en
     este proceso, además, el fichero entero en busca de certificados que dejaron líneas fuera (se reparan en el
     certificado siguiente). Devuelve (se puede certificar, aviso): se certifica el `keep` de las líneas que hay; si desde
-    el último certificado falta una línea o una cabeza no sigue, no se certifica y es un aviso sellado (el fichero vivo
-    no se compacta: ahí no hay huecos legítimos); sin certificado en el fichero (recién rotado), vale lo guardado solo si
+    el último certificado falta una línea o una cabeza no sigue, es un aviso sellado (el fichero vivo no se compacta: ahí
+    no hay huecos legítimos) y se certifica lo que Arx escribió, el `keep` que llevó línea a línea: el de la copia de un
+    testigo, que las tiene todas; aquí, si lo que falta era de lo que se conserva, no casa y se dice. Sin certificado en el fichero (recién rotado), vale lo guardado solo si
     lo movió hasta aquí un Arx que sabe de `keep`."""
     from arx.modules import vitals
     key = str(path)
@@ -880,7 +884,10 @@ def _refresh_keep(fd: int, size: int, path: Path, st: dict) -> tuple[bool, dict 
         return st.get("keep_seq") == st.get("seq"), None
     if got is None or got["keep"] is None or got["seq"] != st.get("seq") or got["head"] != st.get("head"):
         return False, None                # el final no es el que dice el estado: lo dice ya la comprobación de append
-    st["keep"], st["keep_seq"] = got["keep"], st.get("seq")
+    whole = "keep" in st and st.get("keep_seq") == st.get("seq") and not st.pop("keep_part", None)
+    if got["linked"] or not whole:
+        st["keep"] = got["keep"]
+    st["keep_seq"] = st.get("seq")
     if got["linked"] or st.get("keep_gap_told") == offs[0]:
         return True, None
     # una línea que falta de verdad sigue en rojo en la verificación (su seq o su cabeza no siguen); aquí se dice una

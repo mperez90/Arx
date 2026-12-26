@@ -49,7 +49,9 @@ class _Signed(_Gate):
         # lo que quede esperando al gate en la cola del registro no pasa a la prueba siguiente
         self.addCleanup(logchain._queue.clear)
         self.addCleanup(logchain._gate_wait.update, since=None, unsealed=0, waited=0)
-        for p in (mock.patch.object(gatesign, "proc_started", lambda pid: STARTED.get(pid)),
+        # y un disco lleno que apuntó otra prueba no para aquí el avance de la llave
+        for p in (mock.patch.dict(config._unwritable, since=None), mock.patch.dict(config._unwritable_paths, clear=True),
+                  mock.patch.object(gatesign, "proc_started", lambda pid: STARTED.get(pid)),
                   mock.patch.object(gatesign, "_boot_id", lambda: BOOT),
                   mock.patch.object(selfprotect, "verified_stop_post",
                                     lambda pid, pidfd=None, accepted=None, **kw: pid == STOP),

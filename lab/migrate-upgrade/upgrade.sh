@@ -440,7 +440,7 @@ def announce(*a, **k):   # entre escribir y anunciarlo, el gate se reinicia
 
 
 accounts.announce = announce
-cfg = config.load_config()
+cfg = config.load_config_disk() or {}
 cfg.setdefault("autonomy", {})["decide_after_s"] = 77
 config.save_config(cfg)
 print("guardado")

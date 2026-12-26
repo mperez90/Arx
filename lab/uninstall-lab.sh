@@ -38,7 +38,7 @@ channels() {  # $1 = telegram_api ("" quita los canales)
 import sys
 sys.path.insert(0, "/usr/lib/arx/arx.pyz")
 from arx import config
-cfg, sec = config.load_config() or {}, config.load_secrets() or {}
+cfg, sec = config.load_config_disk() or {}, config.load_secrets() or {}
 keys = ("telegram_chat_id", "telegram_api", "webhook_url")
 cfg["notify"] = {k: v for k, v in (cfg.get("notify") or {}).items() if k not in keys}
 sec.pop("telegram_bot_token", None)

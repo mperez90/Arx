@@ -1,0 +1,15 @@
+# Lo que se salta en el trabajo test-el (contenedores de la familia Red Hat) además de lo de test.txt, y por qué. Todo
+# lo de aquí corre en el trabajo test.
+test_0112_cadena_packaging.DpkgGuardTimeout.test_a_denial_still_stops_dpkg  # el contenedor no lleva dpkg ni dpkg-deb; corre en el trabajo test
+test_0112_cadena_packaging.DpkgGuardTimeout.test_a_newer_arx_goes_through_even_if_arx_hangs  # el contenedor no lleva dpkg ni dpkg-deb; corre en el trabajo test
+test_0112_cadena_packaging.DpkgGuardTimeout.test_a_permit_lets_it_through  # el contenedor no lleva dpkg ni dpkg-deb; corre en el trabajo test
+test_0112_cadena_packaging.DpkgGuardTimeout.test_an_arx_that_does_not_answer_does_not_hang_dpkg  # el contenedor no lleva dpkg ni dpkg-deb; corre en el trabajo test
+test_0112_cadena_packaging.DpkgGuardTimeout.test_arx_is_asked_about_a_newer_one_too  # el contenedor no lleva dpkg ni dpkg-deb; corre en el trabajo test
+test_0112_cadena_packaging.DpkgGuardTimeout.test_with_accounts_an_arx_that_does_not_answer_counts_as_a_refusal  # el contenedor no lleva dpkg ni dpkg-deb; corre en el trabajo test
+test_0112_cadena_packaging.DpkgGuardTimeout.test_with_maintainer_keys_a_newer_one_waits_for_the_answer  # el contenedor no lleva dpkg ni dpkg-deb; corre en el trabajo test
+test_0112_cadena_packaging.PermitOnlyToGoBack.test_deb_preinst_and_prerm  # el contenedor no lleva dpkg ni dpkg-deb; corre en el trabajo test
+test_0112_cadena_packaging.ReproducibleDeb.test_two_builds_in_different_places_give_the_same_deb  # el contenedor no lleva dpkg ni dpkg-deb; corre en el trabajo test
+test_0112_canarios_d1cost.Cost.test_a_capped_counter_costs_the_same_with_100_or_50000_rows  # SQLite de Rocky 9 anterior a la 3.35, sin RETURNING; corre en el trabajo test
+test_0112_canarios_e2e.EndToEnd.test_a_stolen_bait_used_elsewhere_comes_back_to_its_owner  # sin Node 22.13 o posterior; corre en el trabajo test
+test_0112_webworkers.ASiteWithItsOwnAccount.test_the_kernel_names_the_new_directory  # el sistema de ficheros de un contenedor no da los nombres; corre en el trabajo test
+test_install_sh.InstallShTests.test_a_stopped_auditd_gets_one_warning_and_still_one_final_message  # el contenedor no lleva systemd; corre en el trabajo test

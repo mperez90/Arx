@@ -600,7 +600,7 @@ class TurningItOff(_Gate):
         self.assertEqual(selfprotect.keep_dropin(self.cfg), [])
         self.assertEqual(self.wrote, [])
 
-    def _sweep_with(self, answers):
+    def _sweep_with(self, answers, trusted=True):
         """Un barrido que empezó antes de la orden: su primera respuesta del gate (`before`) ya es vieja, y las que pide
         al ir a reponer son `answers`."""
         before, seq = self.ask({"op": "status"}), list(answers)
@@ -608,7 +608,7 @@ class TurningItOff(_Gate):
         self.wrote.clear()
         removed = []
         with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: seq.pop(0)), \
-                mock.patch.object(selfprotect, "gate_trusted", lambda st: True), \
+                mock.patch.object(selfprotect, "gate_trusted", lambda st: trusted), \
                 mock.patch.object(selfprotect, "remove_dropin", lambda: removed.append(1) or True):
             out = selfprotect._keep_dropin(self.cfg, before, wait=False)
         self.assertEqual(seq, [])
@@ -619,6 +619,13 @@ class TurningItOff(_Gate):
         self.assertEqual(self._sweep_with([off]), ([], 0, 0))
         window = {"unlocked_until": time.time() + 60}
         self.assertEqual(self._sweep_with([window]), ([], 0, 0))
+
+    def test_with_accounts_the_window_is_the_one_of_the_gate_that_was_followed(self):
+        window = {"unlocked_until": time.time() + 60, "accounts": "x"}
+        self.assertEqual(self._sweep_with([window]), ([], 0, 0))
+        selfprotect._seen_window["at"] = 0.0
+        out, wrote, removed = self._sweep_with([window, window], trusted=False)
+        self.assertEqual(([f["kind"] for f in out], wrote, removed), (["self_tamper"], 1, 0))
 
     def test_an_order_that_arrives_while_it_is_put_back_takes_it_away_again(self):
         on = {"unlocked_until": 0}

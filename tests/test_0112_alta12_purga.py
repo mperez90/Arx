@@ -149,10 +149,15 @@ class TheDpkgHookOnAPurge(unittest.TestCase):
         with open(self.guard, "w") as f:
             f.write(read("packaging/dpkg-guard").replace("/usr/bin/arx", arx))
 
-    def dpkg(self, rc):
-        env = {**os.environ, "FAKE_RC": str(rc), "DPKG_HOOK_ACTION": "purge", "ARX_CALLS": self.calls}
-        return subprocess.run(["/usr/bin/dpkg", "-c", f"sh {self.guard}; echo GUARD=$?", "--purge", "arx"],
-                              executable="/bin/bash", capture_output=True, text=True, env=env, timeout=60)
+    def dpkg(self, rc, *args, action="purge", want="install"):
+        stub = os.path.join(self.d, "dpkg-query")
+        with open(stub, "w") as f:
+            f.write(f"#!/bin/sh\necho '{want} ok installed'\n")
+        os.chmod(stub, 0o755)
+        env = {**os.environ, "FAKE_RC": str(rc), "DPKG_HOOK_ACTION": action, "ARX_CALLS": self.calls,
+               "PATH": self.d + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")}
+        return subprocess.run(["/usr/bin/dpkg", "-c", f"sh {self.guard}; echo GUARD=$?", *(args or ("--purge", "arx"))],
+                              executable="/bin/bash", env=env, capture_output=True, text=True, timeout=60)
 
     def test_only_a_finished_uninstall_lets_the_purge_go_on(self):
         for rc, want in ((0, "GUARD=0"), (1, "GUARD=1"), (3, "GUARD=1"), (124, "GUARD=1")):
@@ -162,6 +167,31 @@ class TheDpkgHookOnAPurge(unittest.TestCase):
                 if rc:
                     self.assertIn("nothing was purged", r.stderr)
                     self.assertIn("sudo apt purge arx", r.stderr)
+
+    APT = ("--status-fd", "26", "--no-triggers", "--force-depends", "--abort-after=1", "--remove")
+
+    def test_every_order_that_ends_in_a_purge_uninstalls_first(self):
+        """Las líneas que apt 2.4 y 3.0 y dpkg dan de verdad: apt quita con --remove lo que ya marcó para purgar."""
+        for action, want, args in (("remove", "purge", (*self.APT, "arx:amd64")), ("purge", "install", ("-P", "arx")),
+                                   ("purge", "purge", ("--purge", "--pending")), ("remove", "purge", ("-r", "-a")),
+                                   ("remove", "purge", ("--remove", "--pending"))):
+            with self.subTest(args=args):
+                if os.path.exists(self.calls):
+                    os.unlink(self.calls)
+                r = self.dpkg(0, *args, action=action, want=want)
+                self.assertIn("GUARD=0", r.stdout, r.stderr)
+                with open(self.calls) as f:
+                    self.assertEqual(f.read(), "uninstall --package\n")
+                self.assertIn("GUARD=1", self.dpkg(3, *args, action=action, want=want).stdout)
+
+    def test_a_plain_removal_or_another_package_uninstalls_nothing(self):
+        for action, want, args in (("remove", "deinstall", (*self.APT, "arx:amd64")), ("remove", "purge", ("-r", "arx")),
+                                   ("remove", "purge", (*self.APT, "otro:all")), ("purge", "install", ("-P", "otro")),
+                                   ("purge", "install", ("--purge", "--pending"))):
+            with self.subTest(args=args):
+                r = self.dpkg(1, *args, action=action, want=want)
+                self.assertIn("GUARD=0", r.stdout, r.stderr)
+                self.assertFalse(os.path.exists(self.calls))
 
 
 if __name__ == "__main__":

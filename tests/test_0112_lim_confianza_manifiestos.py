@@ -11,12 +11,14 @@ os.environ["ARX_LANG"] = "es"
 import gzip  # noqa: E402
 import hashlib  # noqa: E402
 import io  # noqa: E402
+import json  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tarfile  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
@@ -386,13 +388,29 @@ class AptChain(unittest.TestCase):
         self.r.update()
         self.assertFalse(provenance.signed_origin("dpkg", installed_only=True)[0])
 
-    def test_seal_from_an_earlier_build_learns_the_mark(self):
-        import json
-        self.r.publish(make_deb("tar", "1.35-1", "amd64", {"usr/bin/tar": b"1\n"}), "tar", "1.35-1", "amd64", cache=False)
-        self.r.install(make_deb("tar", "1.35-1", "amd64", {"usr/bin/tar": b"1\n"}), "tar", "1.35-1", "amd64")
-        self.r.update()
-        rec = pkgseal.load()["pkgs"]["tar:amd64"]
-        self.assertEqual((rec["lvl"], rec["first"]), ("tofu", True), json.dumps(rec))
+    def test_a_seal_without_the_mark_gets_it_only_for_the_first_ones(self):
+        pkgs = {f"p{i}:amd64": {"ver": "1", "lvl": "tofu", "at": 100} for i in range(pkgseal.FIRST_SEAL_MIN)}
+        self.assertEqual(pkgseal._first_sealed(pkgs), 100)
+        pkgs.pop("p0:amd64")
+        self.assertIsNone(pkgseal._first_sealed(pkgs))       # pocos con esa hora: no se sabe cuál fue el primero
+        self.assertIsNone(pkgseal._first_sealed({}))
+        self._with_pending_upgrade()
+
+        def without_mark(**extra):
+            store = pkgseal.load()
+            for r in store["pkgs"].values():
+                r.pop("first", None)
+            store["pkgs"]["dpkg:amd64"].update(extra)
+            return store
+        for extra, want in (({}, True), ({"at": 1}, False), ({"txn": True}, False), ({"prev": "1.22-0"}, False)):
+            store = without_mark(**extra)
+            at = store["pkgs"]["openssh-server:amd64"]["at"] if "at" in extra else store["pkgs"]["dpkg:amd64"]["at"]
+            with mock.patch.object(pkgseal, "load", lambda s=store: s), \
+                    mock.patch.object(pkgseal, "bound", lambda s: "ok"), \
+                    mock.patch.object(pkgseal, "_first_sealed", lambda p, at=at: at):
+                pkgseal.update(record=[].append, download=False)
+            with open(os.path.join(self.r.d, "state", "pkgseal.json")) as f:
+                self.assertEqual(bool(json.load(f)["pkgs"]["dpkg:amd64"].get("first")), want, extra)
 
     def test_index_signed_by_unpinned_key_is_not_trusted(self):
         self.r.update()
