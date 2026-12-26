@@ -105,6 +105,7 @@ def _runs(now: float, gone: bool) -> list[dict]:
                 other.setdefault(name, []).append(begin)
     runs: list[dict] = []
     at: dict[str, float] = {}   # la última vez de cada paquete
+    log = None   # lo que anotó apt, leído una vez
     for begin, end, name, w in sorted(acts, key=lambda a: a[0]):
         puts = gone or w["kind"] in pkgtx._PUTS
         last = runs[-1] if runs else None
@@ -113,7 +114,9 @@ def _runs(now: float, gone: bool) -> list[dict]:
             continue
         # configurar o disparar algo de lo que se acaba de poner sigue siendo la misma instalación
         gap = RUN_GAP_S if puts else PORT_AFTER_S
-        who = _who(w, begin) if puts else None
+        if puts and log is None and "pid" not in w:
+            log = _apt_log()
+        who = _who(w, begin, log or []) if puts else None
         if last is None or last["t1"] is not None and begin - last["t1"] > gap or \
                 puts and mine and any(at[name] < t <= begin for t in other.get(name, ())) or \
                 who is not None and last["who"] not in (None, who):
@@ -130,17 +133,18 @@ def _runs(now: float, gone: bool) -> list[dict]:
                 last["packages"][name] = "" if ver == "<none>" else ver
             if w["kind"] not in _UPDATES or w.get("old") == ver:
                 last["fresh"].add(name)
-            if any(t >= begin for t in other.get(name, ())):
+            # (una acción que se quedó a medias no cuenta como hecha y deshecha)
+            if w["t1"] is not None and not w.get("cut") and any(t >= begin for t in other.get(name, ())):
                 last["later"].add(name)
     return [r for r in runs if r["packages"] and (r["t1"] is None or now - r["t1"] < RUN_RECENT_S)]
 
 
-def _who(w: dict, at: float) -> str | None:
+def _who(w: dict, at: float, log: list[dict]) -> str | None:
     """Quién pidió una acción: el usuario de la sesión (rpm) o el que anotó apt; "" si apt anotó que nadie con sudo, None
     si no consta."""
     if "pid" in w:
         return str(w["auid"]) if w.get("auid") is not None else None
-    last = next((e for e in reversed(_apt_log()) if e["start"] <= at), None)
+    last = next((e for e in reversed(log) if e["start"] <= at), None)
     return last["by"] or "" if last and (last["end"] is None or at <= last["end"] + 2) else None
 
 
@@ -677,8 +681,9 @@ def _tell_gone(run: dict, runs: list[dict], now: float) -> dict | None:
         return None
     d = _load()
     # sus puertos, si las unidades que escuchaban ya no existen (con el paquete aún puesto a medias, siguen contando)
+    # (los que se abrieron después son de una instalación posterior)
     ports = [p for p, by in d["ports"].items() if set(by.get("packages") or ()) & set(run["packages"]) and by.get("units")
-             and all(_no_unit(u) for u in by["units"])]
+             and by.get("at", 0) <= run["t1"] + 1 and all(_no_unit(u) for u in by["units"])]
     for p in ports:
         del d["ports"][p]
     guards = sorted(p for p in run["packages"] if p in PROTECTORS)

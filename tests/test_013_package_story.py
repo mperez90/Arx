@@ -643,6 +643,22 @@ class Runs(StoryBase):
         self.windows["redis-server"].pop()
         self.assertEqual(pkgstory.removals(self.now), [])   # la retirada que no llegó a hacerse
 
+    def test_a_removal_that_was_not_finished_is_not_one(self):
+        self.patch(pkgstory, "_installed", lambda n: True)
+        for left in ({"t1": None}, {"cut": True}):
+            self.windows = {}
+            self.act("auditd", "remove", self.now - 100, ver="<none>", **left)
+            self.act("auditd", "upgrade", self.now - 60, ver="2", old="1")
+            with self.subTest(left):
+                self.assertEqual([r["packages"] for r in pkgstory.removals(self.now) if r["t1"] is not None], [])
+
+    def test_the_log_of_apt_is_read_once(self):
+        for i in range(30):
+            self.act(f"p{i}", "upgrade", self.now - 100 + i, 1, ver="2", old="1")
+        with mock.patch.object(pkgstory, "_apt_log", return_value=[]) as read:
+            self.assertEqual(len(pkgstory.installs(self.now)[0]["packages"]), 30)
+        self.assertEqual(read.call_count, 1)
+
     def test_another_person_is_another_one(self):
         self.history((self.now - 101, self.now - 97, "redis-server", "mpz"), (self.now - 91, self.now - 87, "nmap", "ana"))
         self.act("redis-server", "install", self.now - 100)
@@ -854,6 +870,19 @@ class Removed(Story):
             out = self.sweep()
         self.assertIn("puerto", out[0]["detail"])
         self.assertEqual(pkgstory._load()["ports"], {})
+
+    def test_a_port_opened_later_is_of_the_next_removal(self):
+        now, ports = time.time(), pkgstory._load()["ports"]
+        ports["tcp 6379 local"] = {"packages": ["redis-server"], "units": ["redis-server.service"], "at": now - 45}
+        self.windows = {"redis-server": [{"t0": now - 60, "t1": now - 50, "ver": "<none>", "kind": "remove"},
+                                         {"t0": now - 48, "t1": now - 46, "ver": "1", "kind": "install"},
+                                         {"t0": now - 40, "t1": now - 38, "ver": "<none>", "kind": "remove"}]}
+        with mock.patch.object(guard, "_unit_files", lambda u: ("", [])):
+            out = [f for f in self.sweep() if f["kind"] == "package_removed"]
+        self.assertEqual([f["target"]["ports"] for f in out], [["tcp 6379 local"]])
+        first, second = pkgstory.removals(now)
+        self.assertFalse(pkgstory._load()["runs"].get(first["key"], {}).get("ports"))
+        self.assertTrue(pkgstory._load()["runs"][second["key"]]["ports"])
 
     def test_the_words_of_the_command(self):
         now = time.time()
