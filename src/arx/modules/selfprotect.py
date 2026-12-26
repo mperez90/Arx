@@ -15306,11 +15306,12 @@ class StopPolicy:
 
     def __init__(self, cfg: dict | None, record=None, shutdown=None, live_settings: bool = False,
                  unit: str | None = None, on_leave=None, exit_budget: float = EXIT_BUDGET_S,
-                 stop_deadline: float | None = None, ask=None, gate_vouches: bool = False):
+                 stop_deadline: float | None = None, ask=None, gate_vouches: bool = False, before_leave=None):
         """`shutdown`: cómo saber si hay un apagado en curso (True, False o None si no se pudo saber; por defecto, los
         trabajos de systemd). `live_settings`: la protección puesta DESPUÉS de arrancar también cuenta (quitarla en el
         disco no la quita: solo la ventana de una cuenta). `unit`: la unidad de systemd del proceso (por defecto, la de
-        su cgroup). `on_leave(why)`: lo que el proceso quiere hacer justo antes de salir. `exit_budget`: lo más que
+        su cgroup). `before_leave()`: lo que tiene que soltar antes de dejar su registro en el núcleo. `on_leave(why)`:
+        lo que el proceso quiere hacer justo antes de salir. `exit_budget`: lo más que
         tarda la salida (por debajo del TimeoutStopSec de su unidad). `stop_deadline`: lo más que pasa desde el SIGTERM
         hasta que el proceso ya no está (decidir incluido): la salida se acorta a lo que quede. `ask`: a quién se pregunta
         la ventana y los permisos (por defecto, al gate y solo a él: revisión gatepin N1, el guardián se fía del gate que
@@ -15326,7 +15327,7 @@ class StopPolicy:
         self.word = word_print((self.cfg or {}).get("auth_word"))
         self.record = record
         self.unit = unit
-        self.on_leave = on_leave
+        self.on_leave, self.before_leave = on_leave, before_leave
         self.exit_budget = exit_budget
         self.stop_deadline = stop_deadline
         self._term_at: float | None = None
@@ -15600,6 +15601,11 @@ class StopPolicy:
         """Una salida aceptada: no vuelve."""
         with self._leaving:
             self.left = why
+            if self.before_leave is not None:
+                try:
+                    self.before_leave()
+                except Exception as _err:  # noqa: BLE001
+                    vitals.swallowed("selfprotect.StopPolicy.leave", _err)
             try:     # verificación de 0c8abc4: una salida aceptada deja su registro en el conjunto de los secretos
                 guardian_leave_secrets(why)
             except Exception as _err:  # noqa: BLE001
