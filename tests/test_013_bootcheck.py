@@ -175,8 +175,9 @@ class Caso(unittest.TestCase):
             for base, _d, names in os.walk(folder):
                 for n in names:
                     os.utime(f"{base}/{n}", (self.now - 9000,) * 2)
-        os.environ["ARX_STATE_DIR"] = self.tmp + "/estado"
-        self.addCleanup(os.environ.pop, "ARX_STATE_DIR", None)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.tmp + "/estado"})
+        env.start()
+        self.addCleanup(env.stop)
         os.makedirs(self.tmp + "/estado")
         bootcheck._mem.update(path=None, st=None, file=None, log=None)
         bootcheck._look.update(at=None, wall=None, retry=0.0, mounts=None, accepted=False, owed=False, tries={}, disks={},
