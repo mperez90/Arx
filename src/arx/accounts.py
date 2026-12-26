@@ -2358,9 +2358,9 @@ def _gate_auth(name: str, perm: str, action: str, ask, ask_secret, channel: str 
     if not r or not r.get("ok"):
         return _gate_why(name, channel, r), {}
     _GATE.update(grant=r.get("grant"), account=name)
+    _activate_if_pending(name)   # antes que el hash nuevo: el gate ya la tiene activa, y cada escritura parte de lo suyo
     if isinstance(r.get("rehash"), dict):
         _store_rehash(name, r["rehash"])
-    _activate_if_pending(name)
     return None, {**r, "key": pw}
 
 
@@ -2371,7 +2371,7 @@ def _store_rehash(name: str, new: dict) -> None:
         with config.locked("accounts"):
             d = load()
             a = d["accounts"].get(name)
-            if not a:
+            if not a or a.get("status") == "pending":   # sin activar aún (no se pudo escribir): otra vez será
                 return
             a["pw"] = new
             _save(d)

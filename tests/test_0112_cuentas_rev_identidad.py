@@ -193,6 +193,37 @@ class N1_AForgedMainPid(_Base):
         self.assertEqual(selfprotect._forged.get("arx.service"), 910)
         self.assertEqual(selfprotect.arx_procs()[500], bpflsm.ROLE_GUARD)
 
+    def test_the_accepted_one_that_is_finishing_is_not_forged(self):
+        """El guardián termina en un reinicio: ya no tiene programa y systemd lo nombra hasta que lo recoge. Es el que
+        se aceptó. Otro proceso con ese pid, o ese mismo con otro programa, se dice."""
+        self.assertTrue(selfprotect.is_service(500))
+        start = self.f.procs[500][1]
+        self.f.add(950, 1, start=start + 3)                  # el nuevo, el único que parece Arx
+        self.f.main["arx.service"] = 500
+        for began, link, said in ((start, FileNotFoundError(), None), (start, ["/usr/bin/sleep"], 500),
+                                  (start, PermissionError(), 500), (start + 9, FileNotFoundError(), 500)):
+            self.f.procs[500] = (1, began, "", [])
+            seen = list(selfprotect._mains_seen["arx.service"])
+            for d in (selfprotect._main_cache, selfprotect._forged, selfprotect._unresolved):
+                d.clear()
+            with self.subTest(began=began, link=link), mock.patch.object(selfprotect.os, "readlink", side_effect=link):
+                selfprotect._main_pid("arx.service", now=5000.0)
+                self.assertEqual(selfprotect._forged.get("arx.service"), said)
+            selfprotect._mains_seen["arx.service"] = seen
+
+    def test_the_one_that_ended_after_systemd_answered_is_not_forged(self):
+        """systemd nombra al guardián de antes y termina antes de que el gate lo mire: ya no existe y no se dice. Uno
+        que sigue vivo sin que se lea su /proc, sí."""
+        start = self.f.procs.pop(500)[1]
+        self.f.add(950, 1, start=start + 3)
+        self.f.main["arx.service"] = 500
+        for answer, said in ((ProcessLookupError(), None), (None, 500), (PermissionError(), 500)):
+            for d in (selfprotect._main_cache, selfprotect._forged, selfprotect._unresolved):
+                d.clear()
+            with self.subTest(answer=answer), mock.patch.object(selfprotect.os, "kill", side_effect=[answer]):
+                selfprotect._main_pid("arx.service", now=5000.0)
+                self.assertEqual(selfprotect._forged.get("arx.service"), said)
+
     def test_a_fake_born_just_before_a_restart_is_not_a_candidate(self):
         """Variante (a), como la mide systemd 257 (vm_sn1.py): el guardián muere a los 690 s y la unidad sale de
         «inactive» ahí; systemd lanza el nuevo 10 s después y entra en «active» 0,2 ms más tarde. El falso nace ~1,2 s

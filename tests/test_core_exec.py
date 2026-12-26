@@ -1267,17 +1267,28 @@ class ExecWatchTests(unittest.TestCase):
             self.r._release_confinement(revert)
         self.assertEqual(resumed, [4242, 5000, 5001])  # cada uno, comprobado con su propio programa
 
+    def _freeze_with_own_clock(self, descendants, step):
+        """freeze_family con un reloj propio: cada _stat lo adelanta `step` segundos; la carga del equipo no cuenta."""
+        now = [0.0]
+
+        def stat(pid):
+            now[0] += step
+            return (0, pid)
+        clock = mock.Mock(wraps=time)
+        clock.monotonic = lambda: now[0]
+        with mock.patch.object(self.x, "time", clock), mock.patch.object(self.x, "descendants", descendants), \
+                mock.patch.object(self.x, "_stat", stat), \
+                mock.patch.object(self.x.os, "readlink", lambda path: "/usr/bin/sleep"), \
+                mock.patch.object(self.x.procsig, "send", lambda *a, **k: True):
+            return self.x.freeze_family(4242)
+
     def test_a_fork_loop_cannot_hang_arx(self):
         """A#7: el repaso de /proc tiene tope de procesos y de tiempo; lo que quede lo atrapa el cgroup congelado."""
         many = list(range(6000, 9000))
-        with mock.patch.object(self.x, "descendants", lambda pid: many), \
-                mock.patch.object(self.x, "_stat", lambda pid: (0, pid)), \
-                mock.patch.object(self.x.os, "readlink", lambda path: "/usr/bin/sleep"), \
-                mock.patch.object(self.x.os, "kill", lambda pid, sig: None):
-            start = time.monotonic()
-            family = self.x.freeze_family(4242)
-        self.assertLessEqual(len(family), self.x.MAX_FAMILY)
-        self.assertLess(time.monotonic() - start, self.x.FREEZE_BUDGET_S + 1)
+        self.assertEqual(len(self._freeze_with_own_clock(lambda pid: many, 0.0)), self.x.MAX_FAMILY)
+        born = iter(range(6000, 9000))          # en cada repaso aparecen dos más
+        family = self._freeze_with_own_clock(lambda pid: [next(born), next(born)], self.x.FREEZE_BUDGET_S * 0.6)
+        self.assertEqual([m["pid"] for m in family], [6000, 6001])          # gastado el tiempo, no sigue
 
     def test_the_isolated_scope_is_frozen_so_no_outside_sigcont_wakes_it(self):
         froze = []

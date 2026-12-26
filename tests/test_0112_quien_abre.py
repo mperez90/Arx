@@ -276,6 +276,21 @@ class TheGateLooks(unittest.TestCase):
         out = k._who_tried([{"sender": 70, "sig": 253, "n": 2, "target": INO, "uid": 0}])
         self.assertEqual(sorted((e["comm"], e["n"]) for e in out), [("cat", 1), ("restic", 1)])
 
+    def test_the_guardian_of_before_a_restart_is_arx(self):
+        """Su vigía de ransomware recibe un descriptor de cada fichero que el gate reescribe. Se reconoce por lo que
+        apuntó el núcleo (tgid, nacimiento y programa), aunque ya no viva; otro con ese pid, u otro programa, se dice."""
+        image = tuple("0" * 6) + ("1000",) + tuple("0" * 3)
+        with mock.patch.dict(selfprotect._mains_seen, {"arx.service": [(70, 555, image)]}, clear=True), \
+                mock.patch.object(selfprotect, "_clk_tck", lambda: 100):
+            for pid, birth, args, sig, said in ((70, 5_551_234_567, 1000, 253, 0), (70, 5_561_234_567, 1000, 253, 1),
+                                                (70, 5_551_234_567, 1001, 253, 1), (71, 5_551_234_567, 1000, 253, 1),
+                                                (70, 5_551_234_567, 1000, 251, 1)):
+                key, r = rec(pid, args=args, n=2)
+                k = keeper(rl=Log((key, {**r, "birth": birth})))
+                out = k._who_tried([{"sender": pid, "sig": sig, "n": 2, "target": INO, "uid": 0}])
+                self.assertEqual((len(out), getattr(k, "left_guard_tries", 0)), (said, 0 if said else 2),
+                                 (pid, birth, args, sig))
+
     def test_what_the_kernel_did_not_note_says_nobody(self):
         k = keeper(rl=Log(rec(70, n=1)))
         with mock.patch.object(selfprotect, "_exe", lambda pid: "/usr/bin/restic"), \

@@ -49,7 +49,8 @@ class Base(unittest.TestCase):
         self.patch(selfprotect, "_boot_id", lambda: "arranque-1")
         self.ahead = 0.0
         real, mono = obstime._readings, time.monotonic
-        self.patch(obstime, "_readings", lambda: (lambda r: (r[0] + self.ahead, r[1] + self.ahead, r[2]))(real()))
+        # el arranque es fijo: sin /proc se deduce de dos relojes y puede cambiar entre dos lecturas
+        self.patch(obstime, "_readings", lambda: (lambda r: (r[0] + self.ahead, r[1] + self.ahead, "arranque-1"))(real()))
         for m in (gate, gatebreak):
             self.patch(m, "time", mock.Mock(wraps=time, monotonic=lambda: mono() + self.ahead))
         for box in (tpmseal._keys, tpmseal._fresh):

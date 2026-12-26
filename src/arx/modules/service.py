@@ -1903,7 +1903,15 @@ def goodbye(why: str) -> None:
     if why == "memory":
         _final_beat("memory")   # lo demás ya lo registró y avisó el guardián (guard._memory_restart)
         return
-    stopped(in_guardian=True)
+    stopped(in_guardian=True, left=why)
+
+
+def _why_it_left(left: str) -> str:
+    """Por qué se fue el guardián (el motivo de StopPolicy), en palabras."""
+    return {"unlocked": tr("while the window an account opened was open (arx protect unlock)"),
+            "off": tr("self-protection is off (arx protect off)"),
+            "package": tr("for a transaction of the Arx package"),
+            "shutdown": tr("systemd is stopping the system")}.get(left, str(left)[:40])
 
 
 def report_unsaid() -> dict | None:
@@ -1927,7 +1935,7 @@ def report_unsaid() -> dict | None:
     return rec
 
 
-def stopped(env=None, notify_send=None, in_guardian: bool = False) -> int:
+def stopped(env=None, notify_send=None, in_guardian: bool = False, left: str | None = None) -> int:
     """ExecStopPost: Arx se ha parado. Fuera de su desinstalación o de un apagado, se avisa fuera del host."""
     import socket
     env = os.environ if env is None else env
@@ -1993,7 +2001,10 @@ def stopped(env=None, notify_send=None, in_guardian: bool = False) -> int:
         state = runcmd.run(["systemctl", "is-system-running"], capture_output=True, text=True, timeout=5).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         state = ""
-    why = f"{env.get('SERVICE_RESULT', '?')} ({env.get('EXIT_CODE', '?')} {env.get('EXIT_STATUS', '')})".strip()
+    if left:   # lo dice el propio guardián al irse: systemd no le da a él el resultado del servicio
+        why = _why_it_left(left)
+    else:
+        why = f"{env.get('SERVICE_RESULT', '?')} ({env.get('EXIT_CODE', '?')} {env.get('EXIT_STATUS', '')})".strip()
     if bad_mark:   # una marca de reinicio por memoria que no cuadra: ya es una señal de manipulación
         why += " · " + tr("with a memory-restart mark that does not match ({why})", why=bad_mark)
     if state == "stopping":  # un apagado (o un reinicio): se anota, y el testigo sabe que es un apagado

@@ -233,7 +233,8 @@ def _adopt_old_arx_dropins(now_files: dict) -> None:
         if not path.endswith("/" + profile.DROPIN) or path in integrity.own_artifacts():
             continue
         try:
-            text = open(path, encoding="utf-8", newline="\n").read()
+            with open(path, encoding="utf-8", newline="\n") as f:
+                text = f.read()
         except OSError:
             continue
         if provenance._is_arx_dropin(path, text):
@@ -3599,7 +3600,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # 0.1.2: al irse, el guardián dice él lo que antes decía su ExecStopPost (service.goodbye)
         from arx.modules import service as _svcmod
         _goodbye = (lambda why: _svcmod.goodbye(why)) if _unit else None
-        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit, on_leave=_goodbye).install()
+        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit, on_leave=_goodbye,
+                                                  before_leave=ransomware.let_go).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
@@ -3624,7 +3626,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         import signal as _signal
         if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
                 _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
-            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit, on_leave=_goodbye).install(), None)
+            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit, on_leave=_goodbye,
+                                                  before_leave=ransomware.let_go).install(), None)
         if hangguard.in_service() and threading.current_thread() is threading.main_thread():
             _quietly(_ignore_stray_signals, None)
     if pending:

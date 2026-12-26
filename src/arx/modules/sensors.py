@@ -1263,7 +1263,8 @@ def _boot_id() -> str:
     global _BOOT_ID
     if _BOOT_ID is None:
         try:
-            _BOOT_ID = open("/proc/sys/kernel/random/boot_id", newline="\n").read().strip()[:36]
+            with open("/proc/sys/kernel/random/boot_id", newline="\n") as f:
+                _BOOT_ID = f.read().strip()[:36]
         except OSError:
             _BOOT_ID = "?"
     return _BOOT_ID

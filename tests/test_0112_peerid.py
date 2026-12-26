@@ -14,6 +14,7 @@ import contextlib  # noqa: E402
 import ctypes  # noqa: E402
 import errno  # noqa: E402
 import gc  # noqa: E402
+import select  # noqa: E402
 import signal  # noqa: E402
 import socket  # noqa: E402
 import stat  # noqa: E402
@@ -293,6 +294,9 @@ class ItIsNoLongerASocket(unittest.TestCase):
             self.assertIsNone(peerid.holds(_Conn(), 9))
 
 
+LINGER_HZ = 100 if sys.platform == "darwin" else 1      # en macOS SO_LINGER cuenta en centésimas
+
+
 def _table_refused() -> str | None:
     """Por qué no puede un hilo de este proceso tener su propia tabla de descriptores (el filtro de un contenedor)."""
     if not sys.platform.startswith("linux"):
@@ -326,6 +330,7 @@ class TheThreadThatTakes(unittest.TestCase):
         for p in ps:
             p.start()
             self.addCleanup(p.stop)
+        gc.collect()                          # lo que dejaron otras pruebas se cierra antes de contar
         self.open = len(os.listdir("/dev/fd"))
 
     def taker(self):
@@ -358,6 +363,7 @@ class TheThreadThatTakes(unittest.TestCase):
     def test_what_takes_long_to_close_only_keeps_that_thread(self):
         srv = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(srv.close)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)   # fija: que no crezca y vacíe la cola
         ends = []
         for _ in range(peerid.STUCK_EACH):
             self.assertFalse(peerid._hands_off(self.WHO))
@@ -365,10 +371,10 @@ class TheThreadThatTakes(unittest.TestCase):
             b, _ = srv.accept()
             self.addCleanup(b.close)
             ends.append(b)
-            a.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 60))
+            a.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 60 * LINGER_HZ))
             a.setblocking(False)
-            with contextlib.suppress(BlockingIOError):
-                while True:
+            while select.select([], [a], [], 0.1)[1]:          # llena del todo, no solo por un instante
+                with contextlib.suppress(BlockingIOError):
                     a.send(b"x" * 65536)
             a.setblocking(True)
             began = time.monotonic()

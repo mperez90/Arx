@@ -350,6 +350,11 @@ ES = {
         "los ficheros de Arx no coinciden con su paquete: {files}",
     "someone changed Arx itself: it may be an attempt to blind it":
         "alguien ha tocado a Arx: puede ser un intento de dejarlo ciego",
+    "while the window an account opened was open (arx protect unlock)":
+        "con la ventana de una cuenta abierta (arx protect unlock)",
+    "self-protection is off (arx protect off)": "la autoprotección está apagada (arx protect off)",
+    "for a transaction of the Arx package": "por una transacción del paquete de Arx",
+    "systemd is stopping the system": "systemd está parando el sistema",
     "Arx stopped: {why}":
         "Arx se detuvo: {why}",
     "someone tried to stop Arx's gate without an Arx account (SIGTERM from systemd: systemctl stop, restart or kill): "

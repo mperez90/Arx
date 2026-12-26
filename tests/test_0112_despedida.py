@@ -12,12 +12,13 @@ import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import service  # noqa: E402
+from arx.modules import ransomware, selfprotect, service  # noqa: E402
 
 
 class TheStopPostRunsNothingOfArx(unittest.TestCase):
@@ -70,7 +71,7 @@ class TheGuardianSaysItAsItLeaves(unittest.TestCase):
         with mock.patch.object(service, "stopped", mock.Mock(return_value=0)) as st:
             service.goodbye("package")
         self.assertTrue(os.path.exists(service.GOODBYE))
-        st.assert_called_once_with(in_guardian=True)
+        st.assert_called_once_with(in_guardian=True, left="package")
 
     def test_a_memory_restart_gives_its_last_beat(self):
         with mock.patch.object(service, "_final_beat") as fb, mock.patch.object(service, "stopped") as st:
@@ -85,6 +86,20 @@ class TheGuardianSaysItAsItLeaves(unittest.TestCase):
                 mock.patch.object(service, "_final_beat"), mock.patch.object(service, "_restart_job", lambda: True), \
                 mock.patch("arx.modules.response.record"), mock.patch("arx.modules.witness.pause_info", lambda: None):
             self.assertEqual(service.stopped(in_guardian=True), 0)
+
+    def test_the_notice_says_why_it_left(self):
+        for left, said in (("off", "arx protect off"), ("unlocked", "arx protect unlock"), ("package", "paquete de Arx")):
+            recs, sent = [], []
+            with self.subTest(left), mock.patch.object(service, "PLANNED_STOP", os.path.join(self.d, "planned")), \
+                    mock.patch.object(service, "_final_beat"), mock.patch.object(service, "_restart_job", lambda: False), \
+                    mock.patch.object(service.runcmd, "run", lambda *a, **k: mock.Mock(stdout="running\n")), \
+                    mock.patch.object(service, "_notify_and_record", lambda kind, text, send: sent.append(text)), \
+                    mock.patch("arx.modules.response.record", recs.append), \
+                    mock.patch("arx.modules.witness.pause_info", lambda: None):
+                service.goodbye(left)
+            self.assertIn(said, recs[0]["detail"])
+            self.assertIn(said, sent[0])
+            self.assertNotIn("?", recs[0]["detail"])
 
     def test_the_next_start_reports_a_stop_that_was_not_said(self):
         with open(service.UNSAID, "w", encoding="ascii") as f:
@@ -105,11 +120,51 @@ class TheGuardianSaysItAsItLeaves(unittest.TestCase):
             got = service.report_unsaid()
         self.assertEqual((got["result"], got["exit_code"]), ("?", "?"))
 
+    def test_it_lets_go_of_what_it_watches_before_it_leaves_the_kernel_set(self):
+        done = []
+        policy = selfprotect.StopPolicy({}, unit="arx.service", on_leave=lambda why: done.append(("goodbye", why)),
+                                        before_leave=lambda: done.append("let go"))
+        with mock.patch.object(selfprotect, "guardian_leave_secrets", lambda why: done.append(("set", why))), \
+                mock.patch.object(selfprotect, "exit_now", lambda code, budget, first=None: first()):
+            policy.leave("off")
+            self.assertEqual(done, ["let go", ("set", "off"), ("goodbye", "off")])
+            done.clear()
+            policy.before_leave = mock.Mock(side_effect=OSError("x"))
+            policy.leave("off")                                                  # un fallo ahí no impide irse
+            self.assertEqual(done, [("set", "off"), ("goodbye", "off")])
+
+    def test_the_watch_of_writes_lets_go_of_its_group_and_waits_for_its_reader(self):
+        gone, retired = threading.Event(), []
+
+        def reader():
+            gone.wait(5)
+        state = {**ransomware._state, "mode": "on", "fd": 90}
+        self.addCleanup(ransomware._stop.clear)
+        with mock.patch.object(ransomware, "_state", state), mock.patch.object(ransomware, "_reader", [None]), \
+                mock.patch.object(ransomware.fanfd, "retire", lambda fd: (retired.append(fd), gone.set())):
+            self.assertTrue(ransomware.let_go())                                 # sin lector, nada que esperar
+            self.assertEqual(retired, [])
+            ransomware._reader[0] = t = threading.Thread(target=reader, daemon=True)
+            t.start()
+            self.assertTrue(ransomware.let_go())
+            self.assertEqual((retired, t.is_alive(), ransomware._stop.is_set()), ([90], False, True))
+
+    def test_it_does_not_wait_forever_for_that_reader(self):
+        gone = threading.Event()
+        self.addCleanup(gone.set)
+        self.addCleanup(ransomware._stop.clear)
+        t = threading.Thread(target=lambda: gone.wait(5), daemon=True)
+        t.start()
+        with mock.patch.object(ransomware, "_state", {**ransomware._state, "mode": "off"}), \
+                mock.patch.object(ransomware, "_reader", [t]):
+            self.assertFalse(ransomware.let_go(timeout=0.01))
+
     def test_the_guardian_hands_its_leave_to_goodbye(self):
         from arx.modules import guard
         with open(guard.__file__, encoding="utf-8", newline="\n") as f:
             src = f.read()
         self.assertEqual(src.count("on_leave=_goodbye"), 2)
+        self.assertEqual(src.count("before_leave=ransomware.let_go"), 2)
         self.assertIn('service.goodbye("memory")', src)
         self.assertIn("_service.report_unsaid", src)
 
