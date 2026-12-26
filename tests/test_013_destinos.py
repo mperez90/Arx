@@ -103,9 +103,10 @@ def setUpModule():
     """El estado que se escriba, en un directorio de la prueba."""
     tmp = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(tmp.cleanup)
-    env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": tmp.name})
-    env.start()
-    unittest.addModuleCleanup(env.stop)
+    # a mano: un `stopall` de una prueba quitaría el parche del módulo antes de tiempo
+    before = os.environ.get("ARX_STATE_DIR")
+    unittest.addModuleCleanup(lambda: os.environ.pop("ARX_STATE_DIR", None) if before is None else os.environ.update(ARX_STATE_DIR=before))
+    os.environ["ARX_STATE_DIR"] = tmp.name
 
 
 class Hello(unittest.TestCase):
