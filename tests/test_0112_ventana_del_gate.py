@@ -70,7 +70,8 @@ class TheWindowIsOfTheGateThatOpenedIt(unittest.TestCase):
                                or mock.Mock()):
             gate._stop_policy(g, k)
         got["leave"]("off")
-        self.assertEqual(seen, [(None, None)])
+        self.assertEqual([(at is not None, sig) for at, sig in seen], [(True, None)],
+                         "el plazo ya cuenta; la parada empieza después")
         self.assertEqual(g.stop_signal, gate.signal.SIGTERM)
 
     def test_opening_it_says_that_a_restart_of_the_gate_closes_it(self):

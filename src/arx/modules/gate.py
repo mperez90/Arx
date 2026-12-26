@@ -3819,7 +3819,8 @@ WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": 
                 b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "break_ask"', b'"action": "break_open"',
                 b'"action": "secrets_wait"', b'"action": "gate_gave_up"', b'"action": "kernel_switch"')
 # y con estas, solo se apunta qué cuentas tiene el gate (selfprotect.follow_accounts), sin barrer
-ACCOUNT_ACTIONS = (b'"action": "self_account_activated"', b'"action": "self_accounts_adopted"')
+ACCOUNT_ACTIONS = (b'"action": "self_account_activated"', b'"action": "self_accounts_adopted"',
+                   b'"action": "self_accounts_follow"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
@@ -3886,8 +3887,6 @@ def wake_watch_start(wake) -> bool:
             except OSError:
                 continue
             off = size
-            if any(a in chunk for a in ACCOUNT_ACTIONS):
-                follow()
             if any(a in chunk for a in WAKE_ACTIONS):
                 _wake_state["wakes"] += 1
                 try:
@@ -3895,6 +3894,8 @@ def wake_watch_start(wake) -> bool:
                 except Exception as _err:  # noqa: BLE001
                     vitals.swallowed("gate.wake_watch_start.loop", _err)
                     pass
+            if any(a in chunk for a in ACCOUNT_ACTIONS):
+                follow()                     # detrás: puede esperar al gate
         os.close(fd)
 
     _wake_state["mode"] = "on"
@@ -4217,13 +4218,13 @@ def _stop_policy(g: Gate, keeper) -> None:
                 config.write_file(WINDOW_LOST, "1\n")
             except OSError as _err:
                 vitals.counted("gate._stop_policy.leave", _err)
+        if getattr(g.stop, "at", 0) is None:
+            g.stop.at = time.monotonic()   # esperar al guardián también cuenta en el plazo de la parada
         if why != "shutdown":
             try:
                 keeper.wait_followed()     # las cuentas que cambiaron con este gate, apuntadas antes de que otro arranque
             except Exception as _err:  # noqa: BLE001 - esperar al guardián nunca impide parar
                 vitals.swallowed("gate._stop_policy.leave", _err)
-        if getattr(g.stop, "at", 0) is None:
-            g.stop.at = time.monotonic()
         g.stop_signal = signal.SIGTERM
 
     def refused(entry: dict) -> None:

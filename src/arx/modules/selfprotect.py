@@ -6478,14 +6478,17 @@ class Keeper:
         """Antes de irse: si las cuentas cambiaron con este gate, espera (como mucho `limit`) a que el guardián las haya
         apuntado; el gate siguiente arranca con ellas y el guardián lo compara con lo que conocía. Sin guardián en
         marcha no hay a quién esperar. True si no queda nada por contar."""
-        end = time.monotonic() + (ACCOUNTS_FOLLOW_S if limit is None else limit)
+        end, told = time.monotonic() + (ACCOUNTS_FOLLOW_S if limit is None else limit), False
         while True:
             now_ = _accounts_print(self.accts)
             if now_ in (getattr(self, "_accounts_followed", None), getattr(self, "_accounts_start", now_)):
                 return True
             if time.monotonic() >= end or getattr(self, "distrust", None) is not None or \
-                    known_main("arx.service") is None:
+                    known_main("arx.service") is None or (not told and shutting_down()):
                 return False
+            if not told:
+                told = True
+                self._event("self_accounts_follow")     # otra vez, por si el guardián no se enteró del cambio
             time.sleep(0.05)
 
     def _totp_handed_back(self) -> bool:
@@ -18735,8 +18738,8 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
         # verificación S-N1: con el guardián corriendo, nada explica un reinicio del gate (ni el arranque del servidor ni
         # una actualización: ahí se reinician los dos). Es el primer paso para hacerse pasar por Arx: sin gate no hay bpf
         out.append({"sev": "high", "kind": "self_tamper",
-                    "detail": tr("Arx's gate was restarted while the guardian kept running (the Arx accounts are the "
-                                 "same)"),
+                    "detail": tr("Arx's gate was restarted while the guardian kept running (it came back with the same "
+                                 "Arx accounts)"),
                     "why": tr("a gate that hung and systemd restarted, or someone with root restarting it: while it is "
                               "down nothing protects Arx in the kernel. If nobody did it, look at:  journalctl -u "
                               "arx-gate"),
@@ -19467,8 +19470,7 @@ def _refresh_seen(st: dict) -> None:
     if not started or not accts or st.get("totp_wait") or _gate_seen.get("tainted"):
         return
     if _gate_seen.get("started") == started and _gate_seen.get("accounts") != accts:
-        _gate_seen["accounts"] = accts
-        _save_seen()
+        follow_accounts()     # se le vuelve a preguntar: `st` puede ser de antes de lo que otro hilo ya apuntó
 
 
 _set_holds: dict = {}   # en el guardián (pinguard): {ruta del conjunto: {"dir": fd O_PATH, "links": {nombre: (fd, inodo)}}}
