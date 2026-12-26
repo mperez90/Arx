@@ -266,10 +266,10 @@ class Rounds:
             g.counts["path_errors"] += 1
         if self.thread is not me or g.stop.is_set():
             return False
-        self.piece = None
         tell = g.zones is not zones or g.top_ids != tops
         if tell:
             self.zones_new = True
+        self.piece = None                        # con lo que encontró ya apuntado: quien lo vea libre, lo ve
         if piece in self._first_left:
             self._first_left.discard(piece)
             if not self._first_left:
