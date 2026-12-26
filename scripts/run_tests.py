@@ -174,8 +174,9 @@ def _open_fds() -> dict[int, str]:
 
 def _close_caches() -> None:
     """Lo que Arx deja abierto a propósito mientras vive su proceso: los ficheros donde anota el gate, los trabajadores de
-    fsworker en reposo y la tabla de montajes que vigila fusefence. En las pruebas cada módulo es un Arx distinto: se
-    cierran al acabar el módulo."""
+    fsworker en reposo, la tabla de montajes que vigila fusefence, la base de paquetes de rpmdb, su propio /proc
+    (procsys), su copia del árbol de cgroup2 y su conexión con systemd. En las pruebas cada módulo es un Arx distinto:
+    se cierran al acabar el módulo, y quien los necesite después los abre otra vez."""
     if (gate := sys.modules.get("arx.modules.gate")) is not None:
         with gate._event_fds_lock:
             while gate._event_fds:
@@ -189,6 +190,28 @@ def _close_caches() -> None:
                 with contextlib.suppress(OSError):
                     os.close(fd)
                 fusefence._watch.update(fd=None, poll=None)
+    if (rpmdb := sys.modules.get("arx.modules.rpmdb")) is not None and isinstance(base := rpmdb._db[0], rpmdb.Db):
+        with base._lock:
+            base._close()                 # la vuelve a abrir quien la consulte
+    if (procsys := sys.modules.get("arx.modules.procsys")) is not None:
+        with procsys._mine_lock:
+            own, procsys._mine[0] = procsys._mine[0], None
+        if isinstance(own, procsys.ProcSys) and own.pid == os.getpid():
+            own.close()
+    roots = []
+    if (cgroupfs := sys.modules.get("arx.cgroupfs")) is not None:
+        roots.append(cgroupfs._own_rw["root"])
+        cgroupfs._own_rw["root"] = None
+    if (selfprotect := sys.modules.get("arx.modules.selfprotect")) is not None:
+        roots += [selfprotect._cgroot.get("root"), *selfprotect._cgroot.pop("retired", [])]
+        selfprotect._cgroot["root"] = None
+        while selfprotect._cgother:
+            roots.append(selfprotect._cgother.popitem()[1][0])
+    for r in roots:
+        if cgroupfs is not None and isinstance(r, cgroupfs.Root):   # una de mentira de la prueba no es de Arx
+            r.close()
+    if (sdbus := sys.modules.get("arx.sdbus")) is not None and sdbus._live["pid"] == os.getpid():
+        sdbus.forget_connection()
 
 
 def _count_fds(module: str | None) -> None:

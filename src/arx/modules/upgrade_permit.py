@@ -262,9 +262,34 @@ def _gate_permit(what: str, to: str | None, ask=None) -> tuple[bool, dict | None
 
 
 def governed() -> bool:
-    """¿Hay cuentas, según el disco o según el gate?"""
+    """¿Hay cuentas, según el disco, según el gate o según lo que quedó sellado en su estado y en el registro?"""
     from arx import accounts
-    return accounts.governed()
+    return accounts.governed() or _sealed_traces()
+
+
+_traces: dict = {}      # (dónde, tamaño y hora de lo que se mira) → si hay huellas: quien pregunta cada segundo no relee
+
+
+def _sealed_traces() -> bool:
+    """¿Dice el estado del gate (su foto, la configuración que tenía por buena) o el registro sellado que aquí hubo
+    cuentas? Sin poder leer el registro no se da por que sí: un Arx roto en un servidor sin cuentas se tiene que poder
+    quitar. Un borrado de Arx a medias ya comprobó su permiso al empezar (uninstall._permit)."""
+    from arx import accounts, config
+    from arx.modules import response, uninstall
+    if uninstall._unfinished_by() is not None:
+        return False
+    key: list = []
+    for p in (str(config.state_dir() / accounts.GATE_STATE), str(response._incidents_path())):
+        try:
+            st = os.stat(p)
+            key.append((p, st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            key.append((p,))
+    if tuple(key) not in _traces:
+        found = accounts.governed_traces(scope="accounts")
+        _traces.clear()
+        _traces[tuple(key)] = any(t in accounts.ACCOUNT_TRACES for t in found)
+    return _traces[tuple(key)]
 
 
 def permitted(what: str, to: str | None = None, now: float | None = None, ask=None) -> dict | None:
@@ -279,7 +304,8 @@ def permitted(what: str, to: str | None = None, now: float | None = None, ask=No
         # el permiso con el que se fue, sellado por él, y solo para la transacción que lo usó
         return left_permit(what, to, now)
     if not accounts.exist():
-        return {}
+        # sin gate que lo diga y sin cuentas en /etc/arx: lo sellado manda igual que la marca del gate
+        return left_permit(what, to, now) if _sealed_traces() else {}
     p = _file_permit(now)
     if not p or p.get("what") != what:
         return None
@@ -383,10 +409,9 @@ def check(what: str, to: str | None = None, now: float | None = None,
 
     `quiet`: la misma pregunta otra vez (el guardián o el vigía del DNS, que vuelven a decidir cada segundo mientras
     systemd espera a que paren): la negativa ya se apuntó y se avisó la primera vez; ahora solo se decide."""
-    from arx import accounts
     try:
         if what == "upgrade":
-            if (not to or not valid_version(to)) and accounts.governed():
+            if (not to or not valid_version(to)) and governed():
                 _record("upgrade_refused", "high", tr("package: a version Arx cannot read ({to}): refused",
                                                       to=str(to)[:60]), what=what)
                 return False, tr("arx: the package version cannot be read ({to}): refused", to=str(to)[:60])
@@ -402,7 +427,7 @@ def check(what: str, to: str | None = None, now: float | None = None,
                             to=to, why=why)
                 _record("upgrade_unsigned", "crit", detail, what="upgrade", to=to)
                 _say("🚨 Arx: " + detail + ".", background)
-                if not accounts.governed():
+                if not governed():
                     return _root_permit(to, now, background)
                 return _check("downgrade", to, now, background, unsigned=True, ask=ask, quiet=quiet)
             what = "downgrade"
@@ -482,7 +507,7 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
         _record("upgrade_refused", "high", detail, what=what, to=to)
         _say("🚨 Arx: " + detail + ".", background)
     from arx import accounts
-    if accounts.gate_silent():
+    if accounts.gate_silent() or not accounts.governed():
         return False, tr("arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it "
                          "({cmd}) and ask for the permit again", d=detail, cmd=accounts.gate_fix())
     how = "--remove" if what == "remove" else f"--to {to}"
