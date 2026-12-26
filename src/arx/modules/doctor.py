@@ -1079,7 +1079,7 @@ def check_mac(c: dict) -> dict:
 
 def check_hardening(c: dict) -> dict:
     """W6: la puntuación de endurecimiento, con lo que más la sube."""
-    from arx.modules import hardening
+    from arx.modules import hardening, imaplan
     sc = hardening.score()
     if sc["score"] is None:
         return _check("hardening", OK, tr("nothing to measure on this host"))
@@ -1092,6 +1092,8 @@ def check_hardening(c: dict) -> dict:
         fix = top["fix"] or ""
         if status == WARN:
             fix = (fix + "  ·  " if fix else "") + tr("the full list:  arx proposals")
+    if why := imaplan.refused():
+        detail += tr(" · the record of what starts is not kept: {why}", why=why)
     return _check("hardening", status, detail, fix)
 
 
